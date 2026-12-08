@@ -22,9 +22,10 @@ from mstar.engine.state import Array, ArrayStep, Attend, Causal, KVEntry, Read
 from mstar.engine.state.adapters import StateSetup, _resolve, build_handle
 from mstar.engine.state.state_op import bind_state_ops
 from mstar.model.components.qwen3_lm import qk_norm_rope_attend
+from mstar.platforms import current_platform
 
 requires_fp8_cuda = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() < (8, 9),
+    not torch.cuda.is_available() or not current_platform.has_cuda_capability(8, 9),
     reason="Triton casts to e4m3 from compute capability 8.9",
 )
 

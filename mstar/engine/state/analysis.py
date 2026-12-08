@@ -592,8 +592,8 @@ def _sha256(value) -> str:
 
 
 def differing_digests(ours: Mapping[str, str], theirs: Mapping[str, str], *, here: str, there: str) -> dict[str, str]:
-    """Each name whose digest differs between ``here``'s ``ours`` and ``there``'s ``theirs``, in sorted order, mapped
-    to how a message names it: the name, with the process that holds it when only one does."""
+    """The names whose digests differ between ``ours``, from ``here``, and ``theirs``, from ``there``, sorted, each
+    mapped to how a message names it: the name, and the one process that holds it when only one does."""
     return {
         name: name if name in ours and name in theirs else f"{name} (only on the {here if name in ours else there})"
         for name in sorted(ours.keys() | theirs.keys()) if ours.get(name) != theirs.get(name)

@@ -207,8 +207,8 @@ def _kv_scatter_nhd_quant_eager(
     page_idx: torch.Tensor, cache_idx: torch.Tensor,
     *, k_scale: torch.Tensor, v_scale: torch.Tensor, bound: float, quantize: Callable,
 ) -> None:
-    """`_kv_scatter_nhd_eager` for a quantized pool: ``k_scale`` and ``v_scale`` are the layer's rows, one per KV head,
-    ``bound`` the format's clamp, and ``quantize`` its rule on ``(k, v)``, which index_put stores in its place."""
+    """`_kv_scatter_nhd_eager` for a quantized pool. ``k_scale`` and ``v_scale`` are the layer's rows, one per KV head,
+    and ``bound`` is the format's clamp. Where the kernel can't run, the indexed copy stores ``quantize(k, v)``."""
     tokens, heads, head_dim = k.shape
     if _fits_one_launch(layer, k, v, page_idx, cache_idx):
         block = triton.next_power_of_2(heads * head_dim)

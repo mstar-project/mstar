@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, NamedTuple
 
 import torch
 
-from mstar.engine.resources.kv.format import PLAIN_FORMATS, KVQuant, require_format_names
+from mstar.engine.resources.kv.format import KV_FORMATS, PLAIN_FORMATS, KVQuant
 from mstar.engine.resources.spec import (
     NodeResourceSpec,
     ResourceReqConfig,
@@ -61,7 +61,7 @@ class KVConfig(ABC):
     num_kv_heads: int
     head_dim: int
     num_qo_heads: int | None = None
-    # the dtype K and V enter the cache in, which a plain pool stores; None takes the nodes' resolved dtype
+    # the dtype K and V enter the cache in, which a plain pool stores. None takes the nodes' resolved dtype.
     dtype: torch.dtype | None = None
 
     def __post_init__(self):
@@ -424,8 +424,8 @@ class PagedKVConfig(KVConfig):
                 pass
         return placed
 
-    # the formats NHD pages store, checked at import like every list of formats
-    _NHD_FORMATS = require_format_names({*PLAIN_FORMATS, "fp8_e4m3"}, "PagedKVConfig.storable_formats")
+    # the formats NHD pages store: every one
+    _NHD_FORMATS = frozenset({*PLAIN_FORMATS, *KV_FORMATS})
 
     def storable_formats(self, sp: int) -> frozenset[str]:
         """The formats this pool's pages can store on a node of ``sp`` SP ranks.
@@ -457,6 +457,8 @@ class PagedKVConfig(KVConfig):
         try:
             super()._set_dtype(dtype)
         except ValueError as e:
+            if not (dtype.is_floating_point and dtype.itemsize < 2):
+                raise
             raise ValueError(
                 f"{e}. To store K and V in fp8, set `quant: {{format: fp8_e4m3}}` and leave `dtype` as the dtype they "
                 "enter the cache in"

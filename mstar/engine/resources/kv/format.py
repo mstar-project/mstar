@@ -67,7 +67,8 @@ class PlainKV(KVFormat):
 
 @dataclass(frozen=True)
 class KVQuant:
-    """A deployment's choice to store a pool in a quantized ``format``, with K and V scales per layer and KV head.
+    """A deployment's choice to store a pool in a quantized ``format``, with K and V scales per KV head and per layer
+    of the pool, in the order of the Array's layers.
 
     The tables hold every KV head, so every rank hashes the same ``digest``.
     """
@@ -95,10 +96,11 @@ class KVQuant:
 
     @classmethod
     def from_yaml(cls, block: object, num_layers: int, num_kv_heads: int) -> "KVQuant":
-        """A ``resources.<key>.quant`` block, ``{format: ..., scales: unit | {path: ...}}``, for a pool of
-        ``num_layers`` layers and ``num_kv_heads`` unsharded KV heads. Raises a ValueError naming what is wrong."""
+        """The KVQuant a ``resources.<key>.quant`` block, ``{format: ..., scales: unit | {path: ...}}``, asks for,
+        on a pool of ``num_layers`` layers and ``num_kv_heads`` unsharded KV heads. Raises a ValueError naming what is
+        wrong."""
         if not isinstance(block, Mapping) or "format" not in block or block.keys() - {"format", "scales"}:
-            raise ValueError(f"quant takes `format` and `scales`, as {{format: fp8_e4m3, scales: unit}}; got {block!r}")
+            raise ValueError(f"quant takes `format` and `scales`, as {{format: fp8_e4m3, scales: unit}}. Got {block!r}")
         format, scales = block["format"], block.get("scales", "unit")
         if format not in KV_FORMATS:
             raise ValueError(f"quant.format is {format!r}, and the quantized formats are {', '.join(KV_FORMATS)}")
