@@ -94,7 +94,7 @@ def test_a_request_that_asks_no_length_fills_the_cache_rows(tmp_path, monkeypatc
     rows = _rows(model)
     assert rows == model.config.context_limit
 
-    new_request = _dispatched(_conduct(model, _preprocess(model, {}), tmp_path, monkeypatch))
+    new_request = _dispatched(_conduct(model, _preprocess(model, {}, KV_CACHE), tmp_path, monkeypatch))
 
     cap = new_request.loop_caps["decode_loop"]
     # each decode step stores one row
@@ -129,7 +129,7 @@ def test_a_request_with_no_max_tokens_reserves_the_long_context_window(tmp_path,
     rows = _rows(model)
     assert rows == config["max_seq_len"]
 
-    sent = _conduct(model, _preprocess(model, {}), tmp_path, monkeypatch, config)
+    sent = _conduct(model, _preprocess(model, {}, KV_CACHE), tmp_path, monkeypatch, config)
 
     new_requests = [msg.body for msg in sent if getattr(msg.message_type, "name", "") == "NEW_REQUEST"]
     assert len(new_requests) == sum(len(group["ranks"]) for group in config["node_groups"])
@@ -147,7 +147,7 @@ def test_the_most_tokens_the_context_holds_are_admitted(tmp_path, monkeypatch, k
     model = _model(mtp_num_draft_tokens=k)
     max_tokens = model.config.context_limit - PROMPT - (2 * (k + 1) - 1 if k else 0)
 
-    sent = _conduct(model, _preprocess(model, {"max_output_tokens": max_tokens}), tmp_path, monkeypatch)
+    sent = _conduct(model, _preprocess(model, {"max_output_tokens": max_tokens}, KV_CACHE), tmp_path, monkeypatch)
 
     assert _failed(sent) == []
     # the prefill emits the first token
@@ -176,7 +176,7 @@ def test_max_tokens_past_the_rows_its_prompt_leaves_is_a_400(tmp_path, monkeypat
     # the prompt's rows and a row per decode step fill the cache; the last token is never stored
     fits = _rows(model) - PROMPT + 1
 
-    sent = _conduct(model, _preprocess(model, {"max_output_tokens": fits + past}), tmp_path, monkeypatch)
+    sent = _conduct(model, _preprocess(model, {"max_output_tokens": fits + past}, KV_CACHE), tmp_path, monkeypatch)
 
     assert _failed(sent) == ([400] if past else []), f"max_tokens {fits + past}"
     if not past:

@@ -78,7 +78,7 @@ from mstar.utils.ipc_format import (
     WorkerMessage,
     WorkerMessageType,
 )
-from mstar.utils.logging_config import REQUEST_LOGGER, quiet_noisy_loggers
+from mstar.utils.logging_config import REQUEST_LOGGER, configure_request_log, quiet_noisy_loggers
 from mstar.utils.orphan import exit_when_orphaned
 from mstar.utils.profiler import nvtx_enabled, range_pop, range_push
 from mstar.utils.threads import Thread
@@ -329,6 +329,8 @@ def _worker_process_target(
         force=True,
     )
     quiet_noisy_loggers()
+    # the KV pools' admission lines log on the request logger in the workers
+    configure_request_log()
     built: list = []  # the Worker, once it exists
     Thread(
         target=_exit_when_orphaned, args=(worker_id,), daemon=True, name="parent-watch",

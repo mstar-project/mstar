@@ -74,6 +74,7 @@ try:  # rust/src/kv_plan.rs; an older build has none
 except ImportError:
     _rust_packed_addressing = None
 from mstar.utils.knobs import kv_chain_lazy_steps, kv_pinned_indptrs
+from mstar.utils.logging_config import REQUEST_LOGGER
 from mstar.utils.profiler import PhaseLaps
 
 if TYPE_CHECKING:
@@ -88,6 +89,8 @@ if TYPE_CHECKING:
     )
 
 logger = logging.getLogger(__name__)
+# each request's admission line, off unless `MSTAR_LOG_REQUESTS=1` or DEBUG turns it on
+request_log = logging.getLogger(REQUEST_LOGGER)
 
 # Off by default: `assert_pages_conserved` walks every stream of every live
 # request after each admit, commit, reset and remove, and after each change to
@@ -1447,7 +1450,9 @@ class KVManager(AttentionResource):
         self._arena.release(copy)
 
     def _report_admission(self, segment: Segment, stream: CacheStream) -> None:
-        """One line per request that a declared stream admitted."""
+        """One line per request that a declared stream admitted, with what the admit matched, at DEBUG on
+        `REQUEST_LOGGER`: it runs under the lock before the step launches, on every rank, where a disabled logger
+        costs nothing. `mstar_prefix_cache_hit_tokens_total` counts the hits for operators."""
         # silent where the cache is closed: the keys are still on the stream,
         # and a line saying nothing matched would read as a miss
         chain = stream.chain
@@ -1455,7 +1460,7 @@ class KVManager(AttentionResource):
             return
         chain.reported = True
         matched = chain.cursor
-        logger.info(
+        request_log.debug(
             "KV %s: %s/%s matched %d of its %d pages, %d from the host, whole "
             "prompt already cached %s, replica %s",
             self.name, segment.request_id, segment.label,
@@ -1558,6 +1563,19 @@ class KVManager(AttentionResource):
     def keyed_walks(self, label: str) -> frozenset[str]:
         """The walks whose writes under ``label`` the prefix cache keys."""
         return self._keyed_walks.get(label, frozenset())
+
+    def lease_tokens(self, rid: str, label: str) -> int:
+        """The tokens the stream's prefix lease holds, 0 without one."""
+        with self._lock:
+            stream = self._streams.get(rid, {}).get(label)
+            return stream.lease_len if stream is not None and stream.lease is not None else 0
+
+    def prefix_converted(self, rid: str, label: str) -> bool:
+        """Whether an admit took the stream's prefix lease onto the stream and no commit followed:
+        a refused admit leaves the pages there, for the retry's probe to answer."""
+        with self._lock:
+            stream = self._streams.get(rid, {}).get(label)
+            return stream is not None and stream.converted
 
     def chain_key(self, rid: str, label: str, pages: int) -> bytes | None:
         """The index key of the stream's first ``pages`` pages, or None until
@@ -1882,6 +1900,9 @@ class KVManager(AttentionResource):
             self.config.layout.value, self.config.tokens_per_page,
             self.kv_cache.tensor.dtype, self._world_size,
             self.config.prefix_cache_salt,
+            # the aux planes a page holds beside its KV (DSA's index keys)
+            *([sorted((name, aux.num_layers, aux.width) for name, aux in self.config.aux_planes.items())]
+              if self.config.aux_planes else []),
             *(() if cp is None else ("context_parallel", cp.size, type(cp).__name__)),
         )
 
