@@ -176,6 +176,18 @@ An array whose `verify_span` is above 1 takes no read that sees a whole step, be
 The prefix keys of such an array stop at the prompt, which no verify step writes. Keys that grow with the reply (`PrefixKeys(..., growth=True)`) would key entries that a settle drops, so loading refuses them. A verify step on a walk that the prefix cache keys is refused too.
 
 GLM-5.3-Flash's MTP keeps each verify block whole instead, so the next step's plan doesn't wait on this step's counts. A `LatentEntry` with `rope_dim=0` on an array whose `verify_span` is above 1 does this: `settle` marks a row's rejected entries, which every later read skips. Its pool holds `max_len * verify_span` entries per request, and it keeps no positions. A latent array that a read picks through `Selected` is rewound as GLM-5.2's is, whatever its `rope_dim`: DSA plans each row by its position on the host and its keys pool and pick positions, which holes would break. That costs one host wait per verify step for the count, as GLM-5.2's MTP pays. A `Value` with a `verify_span` above 1 takes verify steps through `KimiDelta`, the one update that keeps verify blocks. The step's `settle` comes after that update, and the `Value` can't be read whole, since part of its entry lives in those blocks between steps. `openable(handle)` gives how many more requests can open a label on a `Value`, which at bind is its capacity.
+
+A block drafter that runs inside the node it drafts for is model code on the same calls, as Qwen3's [DSpark drafter](https://github.com/mstar-project/mstar/blob/main/mstar/model/components/dspark/drafter.py) is (on `DeclaredTokenDecoder`). Its layers are layers of the target's array, after the target's, so they share its pages, settles, offload and prefix pages, and the model declares the array's `verify_span` as `k + 1` and `Sampler(verify=k)`. Its propose pass attends through a second read over the drafter's layers, `DraftBlock(hide_last=1)` on decode alone with `scratch_only=True`. A verify step, declared `ArrayStep(verify=True)`, runs in the forward:
+
+```python
+drafts = drafter.propose(anchor)                           # scratch adds on its layers, read both ways
+hidden, taps = model(embed(block), taps=drafter.taps)     # the target over [anchor, d1 .. dk]
+tokens, accepted = verify(self.sampler, model.logits(hidden), drafts)
+settle(self.kv, accepted + 1)                              # every layer keeps the row's accepted + 1
+drafter.observe(taps)                                      # kept adds: the drafter's context of the block
+```
+
+The taps are the residual streams entering a few target layers (`run_layers(..., taps=)`), local to the forward. The settle comes before `observe`, whose adds the array keeps over the same slots, so they too are cut to what the row keeps. A prompt step runs the target with its taps and observes them, so a cached prompt page holds the drafter's context, and `extra_checkpoints` names the drafter's weights in the prefix root.
 </Accordion>
 
 ### In the forward: handle calls {#forward}

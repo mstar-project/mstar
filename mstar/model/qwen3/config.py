@@ -7,6 +7,8 @@ from mstar.model.components.qwen3_lm import Qwen3LMConfig
 
 LLM_NODE = "LLM"
 ATTN = "attn"
+# the read a DSpark drafter's layers propose through
+DRAFT = "draft"
 
 
 @dataclass
