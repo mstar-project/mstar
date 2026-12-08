@@ -1075,8 +1075,11 @@ class Engine:
             if planner is None or walk not in planner.walks:
                 problems.append("it doesn't run on resident tables (resident_walks, MSTAR_RESIDENT_PLANNING; the "
                                 "startup log says why)")
-            elif hosted := planner.host_planned(walk):
-                problems.append(f"its captures {hosted} still plan a resource on the host")
+            else:
+                if hosted := planner.host_planned(walk):
+                    problems.append(f"its captures {hosted} still plan a resource on the host")
+                if refused := getattr(planner, "verify_ahead_refusals", lambda: ())():
+                    problems.extend(refused)
             if runner is None or runner.max_batch_size_for(walk) is None:
                 problems.append("a batch past its captures runs eager, on the host's lengths")
             elif dropped := [key for key in runner.dropped_buckets if key.graph_walk == walk]:

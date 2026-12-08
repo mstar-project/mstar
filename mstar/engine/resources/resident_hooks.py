@@ -39,6 +39,10 @@ class ResidentHooks:
         for one that reads it on a kernel taking whole blocks, else 1."""
         return 1
 
+    def verify_ahead_refusal(self) -> str | None:
+        """Why a verify walk over this resource cannot plan ahead of the last step's counts (lag 2), or None."""
+        return None
+
     def resident_held(self) -> frozenset[int]:
         """The requests whose rows hold state the host can't write back yet: a verify step's correction this
         resource holds, not yet applied, so only the device's table knows the row's length. Such a row keeps its

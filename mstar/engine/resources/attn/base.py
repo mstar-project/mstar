@@ -523,6 +523,7 @@ class AttentionManager(AttentionResource):
                 device=info.device,
                 dtype=dtype,
                 kv_config=kv_config,
+                verify_span=spec.config.verify_span,
             )
 
         if backend == AttnBackend.FLEX:
