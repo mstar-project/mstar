@@ -205,6 +205,28 @@ pub fn chat_wide_integer(json: &[u8]) -> Option<String> {
 /// reads one as a float, where Python keeps it whole. Digits in a string are
 /// text.
 pub fn wide_integer(json: &[u8]) -> Option<&str> {
+    first_number(json, is_wide)
+}
+
+/// Whether the number literal `token` is an integer (Python's json reads it with `int`).
+pub fn is_integer(token: &str) -> bool {
+    !token.contains(['.', 'e', 'E'])
+}
+
+/// Whether the number literal `token` is an integer past 64 bits.
+pub fn is_wide(token: &str) -> bool {
+    is_integer(token) && token.parse::<i64>().is_err() && token.parse::<u64>().is_err()
+}
+
+/// Whether the number literal `token` is a float past a double (`1e400`):
+/// serde reads none, Python's json reads infinity, which `router._json_body`
+/// refuses in the same words as an integer past 64 bits.
+pub fn is_past_double(token: &str) -> bool {
+    !is_integer(token) && !token.parse::<f64>().is_ok_and(f64::is_finite)
+}
+
+/// The first number literal in `json`, which parsed, that `pick` picks.
+pub fn first_number(json: &[u8], pick: impl Fn(&str) -> bool) -> Option<&str> {
     let mut i = 0;
     while i < json.len() {
         match json[i] {
@@ -224,8 +246,7 @@ pub fn wide_integer(json: &[u8]) -> Option<&str> {
                     i += 1;
                 }
                 let token = std::str::from_utf8(&json[start..i]).ok()?;
-                let integer = !token.contains(['.', 'e', 'E']);
-                if integer && token.parse::<i64>().is_err() && token.parse::<u64>().is_err() {
+                if pick(token) {
                     return Some(token);
                 }
             }

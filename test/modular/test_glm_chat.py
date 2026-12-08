@@ -1009,6 +1009,26 @@ def test_process_prompt_ends_with_the_reply_prefix(make, tmp_path):
     assert out.new_input_tensors["text_inputs"][0].tolist() == list(b"hi<t")
 
 
+@pytest.mark.parametrize("make", [_glm52, _glm53])
+def test_count_tokens_counts_the_prompt_process_prompt_renders_past_the_limit_too(make, tmp_path):
+    """``count_prompt_tokens`` (Anthropic's ``count_tokens``) is the length of the ids ``process_prompt`` serves,
+    with the template and in the byte mode, and goes on counting past the prompt limit, where a client counts to
+    learn that a conversation no longer fits."""
+    pytest.importorskip("torch")
+    m = make()
+    mk = adapters.get_adapter("glm52").chat_to_request(
+        _chat(tools=[WEATHER], tool_choice="required"), tmp_path, LIMITS).model_kwargs
+    served = m.process_prompt("ignored", ["text"], ["text"], **mk).new_input_tensors["text_inputs"][0]
+    assert m.count_prompt_tokens("ignored", ["text"], ["text"], **mk) == served.numel() == 4
+    m._tokenizer_mode = "byte"
+    served = m.process_prompt("hi", ["text"], ["text"], reply_prefix="<t").new_input_tensors["text_inputs"][0]
+    assert m.count_prompt_tokens("hi", ["text"], ["text"], reply_prefix="<t") == served.numel() == 4
+    long = "x" * (m.prompt_limit() + 1)
+    with pytest.raises(ValueError, match="served"):
+        m.process_prompt(long, ["text"], ["text"])
+    assert m.count_prompt_tokens(long, ["text"], ["text"]) == m.prompt_limit() + 1
+
+
 @pytest.mark.parametrize("raw", ["1e400", "[1e309]", "-1e999", '{"x": 1e400}'])
 def test_an_overflowing_number_stays_text(raw):
     # json.loads gives inf; dumped back it is "Infinity", which JSON.parse rejects

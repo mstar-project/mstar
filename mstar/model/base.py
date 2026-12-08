@@ -177,6 +177,11 @@ class KeepAdapter(enum.Enum):
 KEEP_ADAPTER = KeepAdapter.KEEP
 
 
+class PromptTooLongError(ValueError):
+    """A prompt past ``Model.prompt_limit``, which ``process_prompt`` refuses: the client's error, a 400 that reads
+    as the refusal, and no failure of the server's."""
+
+
 class ProcessPromptOutput(NamedTuple):
     """Tensors from `process_prompt`, and metadata to carry beside them.
 

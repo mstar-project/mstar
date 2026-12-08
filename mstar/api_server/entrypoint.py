@@ -29,10 +29,12 @@ import torch
 import uvicorn
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.encoders import jsonable_encoder
+from fastapi.exception_handlers import http_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, PlainTextResponse, Response
 from starlette.concurrency import run_in_threadpool
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from mstar.api_server import media_io, ws_frames
 from mstar.api_server.auth import (
@@ -40,6 +42,7 @@ from mstar.api_server.auth import (
     APIKeyMiddleware,
     keep_api_key_from_children,
     resolve_api_key,
+    route_path,
     warn_if_no_api_key,
 )
 from mstar.api_server.body_limit import BodyLimitMiddleware, max_body_bytes
@@ -2290,9 +2293,20 @@ api_server: APIServer | None = None
 # Mount the OpenAI-compatible routes (/v1/*) alongside the native /generate.
 # The router resolves the loaded model's adapter lazily per request, so models
 # without an adapter simply return a 404 there and keep working via /generate.
+from mstar.api_server.openai.router import method_not_allowed  # noqa: E402
 from mstar.api_server.openai.router import router as openai_router  # noqa: E402
 
 app.include_router(openai_router)
+
+
+@app.exception_handler(StarletteHTTPException)
+async def http_exception(request: Request, exc: StarletteHTTPException):
+    """A method an agent route does not take is its 405 in its protocol's shape
+    (``method_not_allowed``), under ``MSTAR_ROOT_PATH``'s prefix too; any other
+    is FastAPI's own answer."""
+    if exc.status_code == 405 and (refusal := method_not_allowed(route_path(request.scope))) is not None:
+        return refusal
+    return await http_exception_handler(request, exc)
 
 
 def _decode_ws_files(

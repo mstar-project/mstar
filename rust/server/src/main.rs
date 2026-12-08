@@ -26,6 +26,7 @@
 //! generator that proves the HTTP/adapter/media/streaming layer standalone).
 
 mod adapters;
+mod anthropic;
 mod auth;
 mod bridge;
 mod client_errors;
@@ -35,6 +36,7 @@ mod protocol;
 mod realtime;
 mod refusals;
 mod reply;
+mod responses;
 mod served_models;
 mod lora_admin;
 mod serving;
@@ -42,6 +44,7 @@ mod sndfile;
 mod speech_chunking;
 mod tokenizer;
 mod transcription;
+mod translate;
 mod unicode_marks;
 mod utf8;
 mod ws;
@@ -212,6 +215,16 @@ async fn main() {
         .route("/v1/images/edits", post(images_edits))
         .route("/v1/videos/generations", post(videos_generations))
         .route("/generate", post(generate))
+        // coding agents' APIs, on the chat path; another method is a 405 in the
+        // protocol's shape, outside the admission cap (a route layer skips a fallback)
+        .route(
+            "/v1/messages",
+            post(anthropic::messages).fallback(anthropic::method_not_allowed),
+        )
+        .route(
+            "/v1/responses",
+            post(responses::responses).fallback(responses::method_not_allowed),
+        )
         .route_layer(axum::middleware::from_fn_with_state(permits, admission));
 
     let api_key = auth::ApiKey::from_env();
@@ -230,6 +243,11 @@ async fn main() {
         .route("/v1/load_lora_adapter", post(lora_admin::load_lora_adapter))
         .route("/v1/unload_lora_adapter", post(lora_admin::unload_lora_adapter))
         .route("/v1/audio/voices", get(audio_voices))
+        // renders a prompt and generates nothing: outside the admission cap
+        .route(
+            "/v1/messages/count_tokens",
+            post(anthropic::count_tokens).fallback(anthropic::method_not_allowed),
+        )
         // long-lived sockets: outside the admission cap, as on the Python frontend
         .route("/", any(ws::openpi::openpi_ws))
         .route("/healthz", get(ws::openpi::healthz))
@@ -243,6 +261,7 @@ async fn main() {
         ))
         .layer(axum::middleware::from_fn_with_state(refusals, refusals::count_refusals))
         .layer(cors)
+        .layer(axum::middleware::from_fn(drain_refused_body))
         .with_state(state);
 
     // Bind host: MSTAR_SERVER_HOST (the launcher forwards --host here);
@@ -339,14 +358,18 @@ async fn admission(
     let permit = match permits.clone().try_acquire_owned() {
         Ok(p) => p,
         Err(_) => {
-            let mut resp = (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({"error": {
-                    "message": "server saturated: too many concurrent requests",
-                    "type": "overloaded_error"
-                }})),
-            )
-                .into_response();
+            let message = "server saturated: too many concurrent requests";
+            // the agent routes refuse in their protocol's shape, as they answer
+            // every other refusal
+            let mut resp = match req.uri().path() {
+                "/v1/messages" => anthropic::error(503, message),
+                "/v1/responses" => error(503, message, error_type(503)),
+                _ => (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({"error": {"message": message, "type": "overloaded_error"}})),
+                )
+                    .into_response(),
+            };
             resp.extensions_mut().insert(refusals::CapRefusal);
             return resp;
         }
@@ -370,6 +393,8 @@ async fn admission(
 
 enum Surface {
     Chat,
+    Messages,
+    Responses,
     Speech,
     Images,
     Videos,
@@ -456,6 +481,85 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
 fn body_too_large() -> String {
     let mb = body_limit_mb();
     format!("request body is larger than the {mb} MiB limit (MSTAR_MAX_BODY_MB)")
+}
+
+/// How long `drain_refused_body` reads and drops a refused body before the 413
+/// goes out; a client still sending after that gets the reset.
+const DRAIN_REFUSED_BODY: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// A request body that goes back to `slot` when the handler drops it unread,
+/// for `drain_refused_body`.
+struct Returnable {
+    body: Option<Body>,
+    slot: Arc<std::sync::Mutex<Option<Body>>>,
+}
+
+impl axum::body::HttpBody for Returnable {
+    type Data = axum::body::Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        match self.body.as_mut() {
+            Some(body) => std::pin::Pin::new(body).poll_frame(cx),
+            None => std::task::Poll::Ready(None),
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.as_ref().is_none_or(axum::body::HttpBody::is_end_stream)
+    }
+
+    // the declared length, which `DefaultBodyLimit` refuses before reading
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.body.as_ref().map_or_else(|| http_body::SizeHint::with_exact(0), axum::body::HttpBody::size_hint)
+    }
+}
+
+impl Drop for Returnable {
+    fn drop(&mut self) {
+        if let Some(body) = self.body.take().filter(|b| !axum::body::HttpBody::is_end_stream(b)) {
+            if let Ok(mut slot) = self.slot.lock() {
+                *slot = Some(body);
+            }
+        }
+    }
+}
+
+/// Reads and drops the rest of a body the route refused as too large (a 413)
+/// before the refusal goes out, for up to `DRAIN_REFUSED_BODY`. hyper closes a
+/// connection whose request bytes are unread, and a client still sending them,
+/// as most send the whole body before reading, then gets a reset or a broken
+/// pipe in place of the 413. Read to its end, the body leaves the connection
+/// clean. A request that sent `Expect: 100-continue` is not drained: its
+/// client reads an answer that comes before its body is sent, and reading on
+/// would ask it for the whole body first. The Python frontend drains the same
+/// (`body_limit.py`).
+async fn drain_refused_body(req: Request<Body>, next: axum::middleware::Next) -> Response {
+    if expects_continue(req.headers()) {
+        return next.run(req).await;
+    }
+    let slot = Arc::new(std::sync::Mutex::new(None));
+    let req = req.map(|body| Body::new(Returnable { body: Some(body), slot: slot.clone() }));
+    let resp = next.run(req).await;
+    if resp.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        let unread = slot.lock().ok().and_then(|mut slot| slot.take());
+        if let Some(body) = unread {
+            let mut rest = body.into_data_stream();
+            let _ = tokio::time::timeout(DRAIN_REFUSED_BODY, async { while let Some(Ok(_)) = rest.next().await {} })
+                .await;
+        }
+    }
+    resp
+}
+
+/// Whether the client sent `Expect: 100-continue`, read as hyper reads it.
+fn expects_continue(headers: &axum::http::HeaderMap) -> bool {
+    headers
+        .get(axum::http::header::EXPECT)
+        .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"100-continue"))
 }
 
 /// A body read that stopped at its limit (`to_bytes` wraps `LengthLimitError`).
@@ -585,6 +689,8 @@ fn resolve_message(st: &AppState, surface: Surface) -> Result<&'static dyn OpenA
     let adapter = adapters::from_python(&st.python_adapter).ok_or(message)?;
     let ok = match surface {
         Surface::Chat => adapter.supports_chat(),
+        Surface::Messages => adapter.supports_messages(),
+        Surface::Responses => adapter.supports_responses(),
         Surface::Speech => adapter.supports_speech(),
         Surface::Images => adapter.supports_images(),
         Surface::Videos => adapter.supports_videos(),
@@ -2074,6 +2180,32 @@ mod tests {
             .unwrap();
         let req = super::strip_root_path("/p", req);
         assert_eq!(req.uri().path_and_query().unwrap().as_str(), "/generate?tokenize=true");
+    }
+
+    /// A body its route refused unread is read to its end before the 413, but
+    /// not for a client that sent `Expect: 100-continue`: it holds the body
+    /// until asked for it, and a read asks.
+    #[tokio::test]
+    async fn a_refused_body_is_drained_unless_its_client_waits_for_100_continue() {
+        use tower::ServiceExt;
+        for (expect, drained) in [(None, 4), (Some("100-continue"), 0), (Some("100-Continue"), 0)] {
+            let read = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let counter = read.clone();
+            let pieces = futures::stream::iter(0..4).map(move |_| {
+                counter.fetch_add(1, Ordering::Relaxed);
+                Ok::<_, Infallible>(Bytes::from_static(b"x"))
+            });
+            let mut req = Request::post("/").body(Body::from_stream(pieces)).unwrap();
+            if let Some(value) = expect {
+                req.headers_mut().insert(axum::http::header::EXPECT, value.parse().unwrap());
+            }
+            let app = Router::new()
+                .route("/", post(|| async { StatusCode::PAYLOAD_TOO_LARGE }))
+                .layer(axum::middleware::from_fn(drain_refused_body));
+            let resp = app.oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+            assert_eq!(read.load(Ordering::Relaxed), drained, "{expect:?}");
+        }
     }
 
     use super::*;
