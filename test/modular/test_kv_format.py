@@ -12,7 +12,6 @@ import pytest
 import torch
 
 from mstar.engine.resources.kv.format import Fp8KV, KVQuant, PlainKV
-from mstar.engine.resources.kv.keys import fingerprint
 
 CPU = torch.device("cpu")
 
@@ -66,14 +65,16 @@ def test_a_tie_rounds_to_the_even_neighbour():
     assert stored == [6.0, -6.0, 0.0, 2.0**-8], f"stored {stored}, and round-to-nearest-even gives 6, -6, 0, 2**-8"
 
 
-def test_rounding_matches_torchs_cast_after_the_divide():
+def test_the_reference_divides_in_fp32_then_clamps_then_casts():
     torch.manual_seed(0)
     scales = torch.rand(2, 4) + 0.1
     # magnitudes from below e4m3's smallest subnormal to past its largest value
     k = (torch.randn(64, 4, 16) * 2.0 ** torch.randint(-12, 10, (64, 4, 16))).to(torch.bfloat16)
     expected = (k.float() / scales[1][:, None]).clamp(-448, 448).to(torch.float8_e4m3fn)
     stored = _fp8(scales).quantize(k, k, 1)[0]
-    assert torch.equal(stored.view(torch.uint8), expected.view(torch.uint8)), "the stored bytes aren't torch's cast"
+    assert torch.equal(stored.view(torch.uint8), expected.view(torch.uint8)), (
+        "the stored bytes aren't the fp32 divide, clamp and cast"
+    )
 
 
 @pytest.mark.parametrize("tp, rank, heads", [(2, 1, [2, 3]), (4, 3, [3]), (8, 5, [2])],
@@ -84,13 +85,6 @@ def test_a_rank_takes_the_scale_rows_of_the_kv_heads_it_holds(tp, rank, heads):
     fmt = _fp8(k_scale, v_scale, tp=tp, rank=rank)
     assert fmt.k_scale.tolist() == k_scale[:, heads].tolist(), f"rank {rank} of {tp} took K scales of other heads"
     assert fmt.v_scale.tolist() == v_scale[:, heads].tolist(), f"rank {rank} of {tp} took V scales of other heads"
-
-
-def test_the_digest_hashes_each_tables_fp32_bytes_in_the_page_key_encoding():
-    k_scale, v_scale = torch.rand(3, 2), torch.rand(3, 2)
-    quant = KVQuant("fp8_e4m3", "static", k_scale, v_scale, path="scales.safetensors")
-    assert quant.digest == fingerprint("fp8_e4m3", "static", k_scale.numpy().tobytes(), v_scale.numpy().tobytes())
-    assert KVQuant.unit("fp8_e4m3", 3, 2).digest == fingerprint("fp8_e4m3", "unit")
 
 
 def test_every_rank_of_a_pool_hashes_one_digest():

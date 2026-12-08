@@ -21,7 +21,7 @@ from mstar.engine.engine import checkpoint_identity
 from mstar.engine.resources.attn.base import AttentionManager
 from mstar.engine.resources.base import EngineResourceInfo
 from mstar.engine.resources.kv import manager as manager_mod
-from mstar.engine.resources.kv.config import PagedKVConfig
+from mstar.engine.resources.kv.config import AuxPlanes, PagedKVConfig
 from mstar.engine.resources.kv.keys import fingerprint
 from mstar.engine.resources.kv.manager import KVManager
 from mstar.engine.resources.position.config import PositionConfig, PosScheme
@@ -98,6 +98,8 @@ def test_a_kv_fingerprint_is_the_same_twice():
 @pytest.mark.parametrize("overrides", [
     {"page_size": 32},
     {"prefix_cache_salt": "another tenant"},
+    # aux planes: DSA's index keys beside the latents
+    {"aux_planes": {"index": AuxPlanes(num_layers=1, width=8)}},
 ])
 def test_a_kv_fingerprint_changes_with_what_a_page_holds(overrides):
     assert _kv().fingerprint() != _kv(**overrides).fingerprint(), (
@@ -117,7 +119,7 @@ def test_a_plain_pool_keeps_the_fingerprint_of_its_dtype(dtype):
     cfg = kv.config
     of_dtype = fingerprint(cfg.layout.value, cfg.tokens_per_page, dtype, kv._world_size, cfg.prefix_cache_salt)
 
-    assert kv.fingerprint() == of_dtype, f"the format moved a plain {dtype} pool's prefix root"
+    assert kv.fingerprint() == of_dtype, f"a plain {dtype} pool's prefix root differs from the one its dtype gives"
 
 
 def test_a_kv_fingerprint_changes_with_the_world_size():

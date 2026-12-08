@@ -25,6 +25,33 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+class VerifyBackend(Enum):
+    """The kernel a verify step (``AttentionStep.verify``) runs on (`AttentionConfig.verify_backend`): a causal
+    one, or a draft block's (``hide_last``) over the keys FlashInfer's host plan cut."""
+    # FA3's wherever it can run the pool's verify steps (on an H200, 1.1 to 9 times as fast per layer as FlashInfer's
+    # default prefill kernel at spans 2 to 8), FlashInfer's elsewhere
+    AUTO = "auto"
+    # FlashAttention-3's paged kernel (`FA3PagedWrapper`): Hopper and the ``flash_attn_3`` wheel, refused at load
+    # where it can't run
+    FA3 = "fa3"
+    # FlashInfer's prefill wrapper, as any other step of more than one query a row
+    FLASHINFER = "flashinfer"
+
+    @classmethod
+    def parse(cls, value: "str | VerifyBackend") -> "VerifyBackend":
+        try:
+            return cls(value)
+        except ValueError:
+            raise ValueError(f"verify_backend must be auto, fa3 or flashinfer, not {value!r}") from None
+
+
+# The widest verify span (k + 1) FA3's paged kernel runs, and the most query rows a span packs per KV
+# head (span x GQA group) it runs: over 128-token pages its causal kernel reads past a row's length
+# beyond that. `test_fa3_paged_spans.py` checks every span and group they allow, on Hopper.
+FA3_VERIFY_MAX_SPAN = 8
+FA3_VERIFY_MAX_ROWS = 128
+
+
 class AttnBackend(Enum):
     # the platform's default, decided when the resource is built
     AUTO = "auto"
@@ -73,18 +100,43 @@ class AttentionConfig:
     layers: tuple[int, ...] | None = None
     # dtype the kernel is planned in; None takes the KV cache's, then the nodes'
     dtype: torch.dtype | None = None
+    # A non-causal step's queries don't see the last ``hide_last`` keys each row appends (the
+    # state contract's `DraftBlock`). FlashInfer cuts them off its host plan; the other backends
+    # refuse it at build.
+    hide_last: int = 0
+    # The most queries a row of a verify step holds: its pool's `Array.verify_span`, which the
+    # state contract's binding copies here. 1: the attention runs no verify step.
+    verify_span: int = 1
+    # FlashInfer only: the kernel its verify steps (``AttentionStep.verify``) run on.
+    verify_backend: VerifyBackend = VerifyBackend.AUTO
 
     def __post_init__(self) -> None:
         if self.sliding_window is not None and (
             type(self.sliding_window) is not int or self.sliding_window <= 0
         ):
             raise ValueError("sliding_window must be a positive integer or None")
+        if type(self.hide_last) is not int or self.hide_last < 0:
+            raise ValueError(f"hide_last must be an int >= 0, got {self.hide_last!r}")
+        if self.hide_last and self.sliding_window is not None:
+            raise ValueError("hide_last cuts a non-causal step's keys, and a sliding_window attends causally")
         if self.layers is not None:
             self.layers = tuple(self.layers)
             if self.sliding_window is None:
                 raise ValueError("layers names the layers a sliding_window keeps; it needs one")
             if not self.layers or len(set(self.layers)) != len(self.layers):
                 raise ValueError(f"layers must be distinct layers, at least one; got {self.layers}")
+        if type(self.verify_span) is not int or self.verify_span < 1:
+            raise ValueError(f"verify_span must be a positive int, got {self.verify_span!r}")
+        self.verify_backend = VerifyBackend.parse(self.verify_backend)
+        self.check_verify_backend()
+
+    def check_verify_backend(self) -> None:
+        """FA3 named for verify spans past the widest it is checked at is refused before anything builds."""
+        if self.verify_backend is VerifyBackend.FA3 and self.verify_span > FA3_VERIFY_MAX_SPAN:
+            raise ValueError(
+                f"verify_backend fa3 runs verify spans up to {FA3_VERIFY_MAX_SPAN}, and KV {self.kv_cache!r} "
+                f"verifies spans of {self.verify_span}: name auto or flashinfer"
+            )
 
 
 # what FlashInfer's paged kernels read on fa2, with an fp8 pool's scales folded into q and the output
@@ -140,6 +192,12 @@ class AttentionSpec(NodeResourceSpec):
     def split_step_refusals(
         self, node: str, shard: "SeqShardSpec", tp: int, sp: int, specs: Mapping[str, NodeResourceSpec],
     ) -> list[str]:
+        if self.config.hide_last:
+            # FlashInferManager sets no supports_split_steps for it, which the engine refuses at build
+            return [
+                f"attention {self.resource_key!r} hides each row's last {self.config.hide_last} keys on its host "
+                f"plan, which a split step's per-rank plans don't follow, so node {node!r} can't split its steps"
+            ]
         # kv_gather plans each rank's contiguous pieces of a row (`SeqRange.row_pieces`), which a
         # ring's striped step doesn't give it; an axis-1 split the pool stored by position refuses
         if shard.stripe_pool is None or self.resolve_exchange(specs) != "kv_gather":
@@ -187,6 +245,7 @@ class AttentionSpec(NodeResourceSpec):
         decode_tensor_cores: bool | None = None,
         decode_fmha: bool | None = None,
         dtype: str | torch.dtype | None = None,
+        verify_backend: str | VerifyBackend | None = None,
     ):
         """Which kernel to run is the deployment's call as much as the
         model's — an image that cannot build FA3 pins FA2 here.
@@ -204,6 +263,9 @@ class AttentionSpec(NodeResourceSpec):
             self.config.decode_fmha = _yaml_bool("decode_fmha", decode_fmha)
         if dtype is not None:
             self.config.dtype = parse_yaml_dtype(dtype)
+        if verify_backend is not None:
+            self.config.verify_backend = VerifyBackend.parse(verify_backend)
+            self.config.check_verify_backend()
 
 
 def derive_kv_groups(name: str, cfg: KVConfig, specs: Mapping[str, NodeResourceSpec]) -> list[str]:
@@ -315,6 +377,12 @@ class CrossAttentionSpec(NodeResourceSpec):
 
         return CrossAttentionManager
 
+    def split_step_refusals(
+        self, node: str, shard: "SeqShardSpec", tp: int, sp: int, specs: Mapping[str, NodeResourceSpec],
+    ) -> list[str]:
+        return [f"cross attention {self.resource_key!r} takes no split steps, so node {node!r} can't split them: run "
+                "it on TP ranks alone"]
+
     def apply_yaml_overrides(
         self,
         backend: str | AttnBackend | None = None,
@@ -354,6 +422,10 @@ class AttentionStep(ResourceStep):
     # ragged resource capture a kernel that bakes the layout into the graph; the
     # other attention resources ignore it.
     fixed_layout: bool = False
+    # A verify step (`ArrayStep.verify`): each row's block of at most the config's ``verify_span``
+    # queries. Its mask is ``causal``'s; FlashInfer runs it on its ``verify_backend``, and the
+    # others run it as any other step.
+    verify: bool = False
 
 
 def refuse_context_only(step: AttentionStep, manager: str) -> None:
@@ -386,6 +458,18 @@ class BlockCausalAttentionSpec(AttentionSpec):
             raise ValueError(f"block_size must be positive, got {self.block_size}")
         if self.config.backend not in (AttnBackend.AUTO, AttnBackend.FLASHINFER):
             raise ValueError(f"block-causal attention runs on flashinfer, not {self.config.backend!r}")
+        if self.config.hide_last:
+            raise ValueError("block-causal attention plans its blocks whole, so it takes no hide_last")
+
+    def split_step_refusals(
+        self, node: str, shard: "SeqShardSpec", tp: int, sp: int, specs: Mapping[str, NodeResourceSpec],
+    ) -> list[str]:
+        # FlashInferBlockCausalManager sets no supports_split_steps, which the engine refuses at build; this says so
+        # from the spec, at validation
+        return [
+            f"block-causal attention {self.resource_key!r} takes no split steps, since its builder sets no sequence "
+            f"shard, so node {node!r} can't split them: run it on TP ranks alone"
+        ]
 
     def _fp8_blockers(self, pool: PagedKVConfig) -> list[str]:
         return ["no GPU run has read fp8 pages through block-causal plans"]

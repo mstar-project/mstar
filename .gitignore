@@ -16,6 +16,8 @@ uv.lock
 !mstar/kernels/tables/*/*.json
 !mstar/model/command_a_plus/tests/fixtures/tiny_config.json
 !test/modular/fixtures/*.json
+# CPU Core's per-file seconds, which shard_plugin.py balances its shards on
+!scripts/ci/shard_durations.json
 profiler/
 traces/
 

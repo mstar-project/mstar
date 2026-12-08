@@ -532,11 +532,13 @@ def media_encoders(encoders: Sequence[MediaEncoder], layout: Mapping) -> list[Me
 
 def media_walks(
     max_iters: int, encoders: Sequence[MediaEncoder] = (), text: bool = True, node: str = "LLM",
+    async_scheduling: bool = True,
 ) -> dict[str, GraphSection]:
     """``prefill_text`` (unless ``text`` is False), one media walk per subset
     of ``encoders``, and ``decode``, over the decoder ``node`` and the
     encoders. ``max_iters`` bounds the decode loop; it is a safety bound, not
-    the per-request budget."""
+    the per-request budget. ``async_scheduling`` False plans each of ``node``'s
+    steps after the last one's postprocess (`GraphNode.enable_async_scheduling`)."""
 
     def emit_first_token() -> GraphEdge:
         return GraphEdge(
@@ -545,7 +547,10 @@ def media_walks(
 
     walks: dict[str, GraphSection] = {}
     if text:
-        walks[PREFILL_TEXT] = GraphNode(name=node, input_names=["text_inputs"], outputs=[emit_first_token()])
+        walks[PREFILL_TEXT] = GraphNode(
+            name=node, input_names=["text_inputs"], outputs=[emit_first_token()],
+            enable_async_scheduling=async_scheduling,
+        )
     for mask in range(1, 1 << len(encoders)):
         present = [e for i, e in enumerate(encoders) if mask >> i & 1]
         nodes = [
@@ -561,6 +566,7 @@ def media_walks(
                 name=node,
                 input_names=["text_inputs", *(e.output for e in present)],
                 outputs=[emit_first_token()],
+                enable_async_scheduling=async_scheduling,
             ),
         ])
     walks["decode"] = Loop(
@@ -572,6 +578,7 @@ def media_walks(
                 GraphEdge(next_node=node, name="text_inputs"),
                 GraphEdge(next_node=EMIT_TO_CLIENT, name="text_inputs", output_modality="text"),
             ],
+            enable_async_scheduling=async_scheduling,
         ),
         max_iters=max_iters,
         outputs=[],

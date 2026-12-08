@@ -294,8 +294,10 @@ class NemotronDuplexModel(Model):
         A session holds a slot in each Value's pool and in ``encoder_kv``, and
         its nano and talker pages, from its first step to its last, so a
         session past any of them waits on admit until another ends, and its
-        frames with it. So ``max_concurrent_requests`` sessions must fit each;
-        the conductor queues the rest.
+        frames with it. So ``max_concurrent_requests`` sessions must fit each
+        slot pool; the conductor queues the rest. A session reserves its pages
+        at admission, so the check asks the page pools to hold one at full
+        length, and the shipped configs size them for the cap.
         """
         talker, window = self.session_positions(self.TALKER_WARMUP_POSITIONS), self.config.eartts.sliding_window
         # The talker reads every layer causally, which Gemma3's sliding layers match only within their window.

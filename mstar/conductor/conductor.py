@@ -12,7 +12,6 @@ from collections import defaultdict, deque
 from dataclasses import dataclass, field, replace
 
 import torch
-import yaml
 from fastapi import HTTPException
 
 from mstar.api_server.request_types import (
@@ -61,6 +60,7 @@ from mstar.profile.worker import GraphTimings
 from mstar.streaming.topology import CLIENT, ClientStream, find_client_streams
 from mstar.utils import knobs
 from mstar.utils.client_errors import client_error_text, scrub_paths
+from mstar.utils.config_yaml import load_config
 from mstar.utils.exitcode import describe_exitcode
 from mstar.utils.gc_freeze import freeze_after_setup
 from mstar.utils.generation_kwargs import check_seed
@@ -79,7 +79,7 @@ from mstar.utils.ipc_format import (
     WorkerMessage,
     WorkerMessageType,
 )
-from mstar.utils.logging_config import REQUEST_LOGGER, quiet_noisy_loggers
+from mstar.utils.logging_config import REQUEST_LOGGER, configure_request_log, quiet_noisy_loggers
 from mstar.utils.orphan import exit_when_orphaned
 from mstar.utils.profiler import nvtx_enabled, range_pop, range_push
 from mstar.utils.threads import Thread
@@ -304,7 +304,8 @@ def _worker_process_target(
     local_worker_devices: list[str] | None = None,
     all_worker_graph_ids_to_instances: dict[int, list[list[str]]] | None = None,
     declaration_digests: dict[str, str] | None = None,
-    quant_digests: dict[str, str] | None = None,
+    *,
+    quant_digests: dict[str, str],
 ):
     """Top-level target for spawned worker processes. Must be module-level for
     picklability. ``status_interval_s`` turns on the worker's metrics;
@@ -331,6 +332,8 @@ def _worker_process_target(
         force=True,
     )
     quiet_noisy_loggers()
+    # the KV pools' admission lines log on the request logger in the workers
+    configure_request_log()
     built: list = []  # the Worker, once it exists
     Thread(
         target=_exit_when_orphaned, args=(worker_id,), daemon=True, name="parent-watch",
@@ -545,8 +548,7 @@ class Conductor:
         self.waiting_queue: list[NewRequestConductor] = []
 
         if model_config is None:
-            with open(model_config_file, "r") as f:
-                model_config = yaml.safe_load(f)
+            model_config = load_config(model_config_file)
         self.model_config = model_config
         # fail here, once, rather than in every worker
         knobs.check(self.model_config.get("knobs"))

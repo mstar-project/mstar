@@ -3,28 +3,37 @@ title: "Port a model"
 description: "Take one prompt from a graph sketch to a response served with real weights."
 ---
 
-Start with one prompt, one output, and a single GPU. For Orpheus, a speech model, success means hearing the final word of a sentence even when its audio arrives in several chunks.
+import { PortMapFigure } from "/snippets/fig-port-map.jsx";
+import { PartitionsFigure } from "/snippets/fig-partitions.jsx";
+import { StepFigure } from "/snippets/fig-step.jsx";
 
-## What you will create {#what-you-will-create}
+Start with one prompt, one output and a single GPU. For Orpheus, a speech model, success means hearing the final word of a sentence even when its audio arrives in several chunks.
 
-Create a package under `mstar/model/<name>/`. Keep checkpoint configuration and weights, the model class, and the node submodules together. A [legacy package](/contributing/legacy-resources) can help you understand a checkpoint. Use the [state contract](/contributing/state-contract) for a new port.
+## Overview {#overview}
 
-### Overview {#overview}
-
-A request takes a sequence of walks through a graph. A node runs a forward. A partition can make progress independently and exchanges streamed items with other partitions. See the [runtime architecture](/architecture).
+A model is a graph of nodes, such as an encoder, an LLM and a decoder. A walk is a named path through some of those nodes, such as prefill or decode. A request runs a series of walks, and each node on a walk runs a forward pass. Walks are grouped into partitions. Each partition has its own walk plan, moves forward on its own and streams its outputs to the others, which is how a speech model plays audio while its LLM is still generating. See [How a request runs](/architecture).
 
 ### Before you start {#before-you-start}
 
-Start with the reference checkpoint, a small input and its expected output. Match these before enabling capture or splitting the model across devices.
+Run the reference checkpoint on a small input and keep its output. Match that output before enabling capture or splitting the model across GPUs.
+
+## What you will create {#what-you-will-create}
+
+Create a package under `mstar/model/<name>/` that holds the checkpoint's config and weight loading, a model class and a submodule for each node. Declare its state with the [state contract](/contributing/state-contract). Packages written before the contract are [legacy packages](/contributing/legacy-resources). Their weight loading is still a useful reference.
+
+<PortMapFigure caption="What a port contains, in the order this page covers it." />
+
+### Implement the Model class {#step-2-implement-the-model-class}
+
+The model class implements four abstract hooks. `process_prompt`, `get_graph_walk_graphs` and `walk_plan` describe the walks a request takes, under [Connect the graph](#step-3-declare-the-computation-graph). `get_submodule` builds a node's module, under [Implement the submodules](#step-4-implement-the-submodules). The [model hook reference](/reference/model-hooks#model-hooks) gives every hook's arguments, results and call order.
 
 ### Base classes {#base-classes}
 
-Use `DeclaredDecoderModel` for text and media prefill, `EncoderDecoderNode` for fixed encoder context, or `DenoiseLoopSubmodule` for a known number of denoise iterations.
+A scaffold implements part of this for you. `DeclaredDecoderModel` is a model class that implements all four hooks for a decoder that prefills text and media. `EncoderDecoderNode` is a node that decodes against a fixed encoder output, and `DenoiseLoopSubmodule` is a node that runs a known number of denoise iterations.
 
-### Ported packages {#ported-packages}
+`DeclaredTokenDecoder` is a node that samples one token per row per step, from a KV cache and a sampler declared under `KV_CACHE` and `SAMPLER`. It writes the handle calls, the step declaration, the captures and the stop check, so a subclass such as Orpheus’s LLM node leaves them out. The state lint refuses a ported node that writes the handle calls again.
 
-Use packages on the state lint’s `PORTED` list as examples. Each declares persistent state with the state contract.
-
+<a id="ported-packages"></a>
 <a id="worked-example-a-vision-language-model-on-the-vlm-scaffold"></a>
 <a id="worked-example-whisper"></a>
 <a id="worked-example-an-image-dit-on-the-diffusion-scaffold"></a>
@@ -33,39 +42,67 @@ Use packages on the state lint’s `PORTED` list as examples. Each declares pers
 
 ### Worked examples {#worked-examples}
 
+Every package listed in `PORTED` in [test_state_lint.py](https://github.com/mstar-project/mstar/blob/main/test/modular/test_state_lint.py) declares its state with the contract and can serve as an example. These five cover the common shapes:
+
 | If your checkpoint… | Start here |
 | --- | --- |
-| Decodes text from a mixture of text and images | [Qwen3.5’s vision-language scaffold](/contributing/worked-examples#worked-example-a-vision-language-model-on-the-vlm-scaffold) |
+| Streams audio tokens through a second decoder | [Orpheus’s two partitions](/contributing/worked-examples#worked-example-orpheus) |
 | Attends to a fixed encoder output while decoding | [Whisper’s two caches](/contributing/worked-examples#worked-example-whisper) |
 | Denoises an image or video over a known number of steps | [FLUX.2’s diffusion scaffold](/contributing/worked-examples#worked-example-an-image-dit-on-the-diffusion-scaffold) |
-| Streams audio tokens through a second decoder | [Orpheus’s two partitions](/contributing/worked-examples#worked-example-orpheus) |
+| Decodes text from a mixture of text and images | [Qwen3.5’s vision-language scaffold](/contributing/worked-examples#worked-example-a-vision-language-model-on-the-vlm-scaffold) |
 | Changes paths with the requested output | [BAGEL’s text and image walks](/contributing/worked-examples#worked-example-bagel) |
 
-## Register the model {#step-1-register-the-model}
+## Connect the graph {#step-3-declare-the-computation-graph}
 
-Register the module and class name in MODEL_REGISTRY, the checkpoint in HF_MODELS and the deployment YAML in DEFAULT_CONFIGS.
+Write down each node’s inputs, its outputs and what ends a loop. Orpheus prefills its LLM with a voice and text, decodes audio tokens, and sends overlapping windows to a SNAC decoder. The decoder returns PCM audio. A streaming edge lets it decode one window while the LLM produces the next.
 
-### Implement the Model class {#step-2-implement-the-model-class}
+Implement `process_prompt`, `get_graph_walk_graphs` and `walk_plan`, or use a scaffold that implements them. The conductor, which moves each request through the graph, follows one walk plan per partition. [Implement nodes and walks](/contributing/graph-and-nodes).
 
-Implement the four abstract model hooks. See the [model hook reference](#model-hooks) for arguments, results and call order.
+The last node of an audio walk consumes codec tokens and emits audio. The edge name must match the key its forward returns.
 
-### Per-request settings {#per-request-settings}
+```python
+from mstar.graph.base import GraphEdge, GraphNode
+from mstar.graph.special_destinations import EMIT_TO_CLIENT
 
-Return resource-specific settings keyed by declaration name. Construct each sampler’s settings from the checkpoint defaults and request overrides.
+audio_output = GraphNode(
+    name="snac_decoder",
+    input_names=["new_token"],
+    outputs=[GraphEdge(
+        next_node=EMIT_TO_CLIENT, name="audio_chunk",
+        output_modality="audio",
+    )],
+)
+```
+
+### Async partitions and streaming {#advanced-async-partitions-and-streaming}
+
+A producer and a consumer in different partitions advance independently. Declare the partitions in `get_partitions`, connect them in `get_partition_topology` and give the producer a `StreamingGraphEdge`. [Stream between partitions](/contributing/graph-and-nodes#streaming) shows Orpheus's. When the consumer has to keep pace with the producer, [let the producer choose the consumer’s walk](/contributing/graph-and-nodes#producer-triggered-walks).
+
+<PartitionsFigure caption="Orpheus’s partitions from get_partitions, joined by its streaming edge." />
+
+### Streams from the client {#streams-from-the-client}
+
+A request can keep receiving input after it starts, such as microphone audio. Declare a topology connection with `from_partition=CLIENT`, as [Stream between partitions](/contributing/graph-and-nodes#streaming) describes.
+
+For OpenAI Realtime conversations, set `turn_tokens = (start_id, end_id)` on the model class. These text token ids open and close a reply. The Rust frontend refuses a conversation when the model sets no turn tokens.
 
 ## Declare state {#step-2a-declare-your-state}
 
-In `declare_state`, name each resource and list all the nodes that share it. Orpheus’s LLM needs a KV cache and a sampler. Its SNAC decoder needs neither. Describe each step’s reads and writes in `declare_step`, then use the bound handles in the forward. [Trace an array from declaration to forward](/contributing/state-contract#example).
+In `declare_state`, declare each array and sampler under a name and list the nodes that share it. Orpheus’s LLM needs a KV cache and a sampler. Its SNAC decoder needs neither. Describe each step’s reads and writes in `declare_step`, then use the bound handles in the forward. [Trace an array from declaration to forward](/contributing/state-contract#example).
+
+### Per-request settings {#per-request-settings}
+
+`get_request_resource_configs` returns the config a new request starts with for each declaration, keyed by its name. A sampler's config is its `SampleSettings`. Orpheus builds them from its checkpoint config with the request's `model_kwargs` over it. List the request keys the model reads in `request_kwargs` ([Prepare a request](/contributing/graph-and-nodes#request-intake)).
 
 ### Resource specs {#resource-specs}
 
-A host-only `Value` stays on the host. A paged array uses its name for the KV pool and the read’s key for attention. The [deployment override table](/contributing/state-contract#resource-notes) lists the resource and YAML keys for each declaration. Each resource resolves one dtype at load, from its declaration or from the nodes that use it. See [resource dtypes](/contributing/state-contract#resource-dtype).
+The engine builds a resource from each declaration. A deployment tunes it under the declaration's name in `resources:`, except an array's attention read, which is tuned under the read's key. The [deployment override table](/reference/config#resource-keys) lists the resource and the keys for each declaration. Each resource resolves one dtype at load, from its declaration or from the nodes that use it. See [resource dtypes](/reference/config#resource-dtype).
 
 ### Layouts {#layouts}
 
-A label names a logical cache stream. A span counts positions written or read in one step. At intake, describe each label’s prompt spans, decode growth and bounds in the request state layout. The engine uses that layout to size admission and index reusable prefixes.
+An append-only array needs a layout for every request, so the engine can reserve memory before the request runs. `process_prompt` returns a `Layout` for each array and [label](/contributing/state-contract#array) under `state_layout` in its metadata. The prefix cache also keys reusable spans of the prompt from it. [Budget pages from a request](/contributing/state-contract#paged-kv) lists its fields and shows Orpheus's.
 
-For attention, decide whether the context [persists across steps](/contributing/state-contract#attention), [exists only within the forward](/contributing/state-contract#ragged-attention), or [has a bounded lifetime](/contributing/state-contract#bounded-kv). For a port with block-causal masking, key padding, or a compaction step, see the [legacy layout comparisons](/contributing/legacy-resources#hand-written-specs).
+For attention, decide whether the context [persists across steps](/contributing/state-contract#attention), [exists only within the forward](/contributing/state-contract#ragged-attention), or [has a bounded lifetime](/contributing/state-contract#bounded-kv). The contract can't declare block-causal masking, key padding or a compacted cache yet. A port that needs one adds it to the contract first, with its binding in `mstar/engine/state/adapters.py`, in its own PR. The [legacy layout comparisons](/contributing/legacy-resources#hand-written-specs) show what each one has to keep.
 
 <a id="cross-request-prefix-reuse"></a>
 <a id="two-samplers-on-one-node"></a>
@@ -89,50 +126,25 @@ For attention, decide whether the context [persists across steps](/contributing/
 | Decoder self-attention over a fixed encoder output | Separate arrays for the two. Write the encoder context once at prefill and declare zero growth on decode. | [Whisper example](/contributing/worked-examples#worked-example-whisper) |
 | Attention inside an encoder tower, with nothing kept | Temporary arrays with `max_len=0`. One segment per image or audio item keeps packed rows from attending to their neighbors. | [Keep attention within one step](/contributing/state-contract#ragged-attention) |
 | Queries in one span attending to another | A `Block` read on the key/value array with queries naming the query array, and aligned segment lengths for each stream. The number of queries can differ from the number of keys. | [Pick an attention read](/contributing/state-contract#attention) |
-| Block-causal attention within a span | A block-causal read, with segments counted in tokens. Tokens within a block attend to each other, and later blocks are masked. | [Pick an attention read](/contributing/state-contract#attention) |
-| Padded keys in a packed segment | A key-prefix read with each segment’s valid key count. Padded keys stay invisible even if queries extend to the end of the packed segment. | [Pick an attention read](/contributing/state-contract#attention) |
-| Block-causal attention over a KV cache | The position of each block boundary with the KV span. Query rows attend to the current block and earlier committed blocks. | [Pick an attention read](/contributing/state-contract#attention) |
-| A long stream read through a fixed window | A bounded cache, which keeps the trailing context for the next chunk. An unbounded stream with a fixed `Window` read holds a slot for its lifetime. | [Bound a stream’s history](/contributing/state-contract#bounded-kv) |
-| A fixed sink plus the trailing window in contiguous storage | The rolling layout, which compacts both for the model’s own attention. | [Legacy layout reference](/contributing/legacy-resources) |
+| Block-causal attention within a span | A `BlockCausal(size)` read on an array with `max_len=0`. Tokens within a block attend to each other, and later blocks are masked. | [Keep attention within one step](/contributing/state-contract#ragged-attention) |
+| Padded keys in a packed segment | Not in the contract yet. The legacy key-prefix mask takes each segment’s valid key count, so padded keys stay invisible even if queries extend to the end of the segment. | [Legacy layout reference](/contributing/legacy-resources#hand-written-specs) |
+| Block-causal attention over a KV cache | Not in the contract yet. The legacy block-causal paged resource takes the position of each block boundary. Query rows attend to the current block and earlier committed blocks. | [Legacy layout reference](/contributing/legacy-resources#hand-written-specs) |
+| A long stream read through a fixed window | An array with `max_len=None` and one `Window` read. Each request gets a fixed ring with the trailing context for the next chunk, and keeps that slot for as long as the stream runs. | [Bound a stream’s history](/contributing/state-contract#bounded-kv) |
+| A fixed sink plus the trailing window in contiguous storage | A `Bidirectional(kept_window=True)` read with the layout's `kept_windows`, as LingBot-World's DiT declares. The engine holds it in the rolling store, which compacts both. | [Pick an attention read](/contributing/state-contract#kept-window) |
+| Frames of a stream read through a window of frames | `FrameWindow` reads, held in a ring of frames per session and read through FlexAttention, as Waypoint's DiT declares. | [Pick an attention read](/contributing/state-contract#kept-window) |
+| Per-request tensors whose shapes follow the request, such as VAE caches | A sized Value (`largest=`), admitted by each request's bytes. | [Per-request tensors sized by the request](/contributing/state-contract#sized-value) |
 | Per-request LoRA adapters | The supported node weight roots, returned from `lora_roots`. The deployment allocates slots and names the adapters under `resources.lora`. | [LoRA weights](/contributing/state-contract#lora-pool) · [Adapter configuration](/models/lora#configure) |
-| Capacity a request holds until it is removed | A lifetime resource that reports demand before the request runs, reserves capacity at admission and releases it on teardown. | [Admission and routing](/contributing/state-contract#admission-hooks) |
-
-## Connect the graph {#step-3-declare-the-computation-graph}
-
-Write down each node’s inputs, its outputs, and what ends a loop. Orpheus prefills its LLM with a voice and text, decodes audio tokens, and sends overlapping windows to a SNAC decoder. The decoder returns PCM audio. A streaming edge lets it decode one window while the LLM produces the next.
-
-Implement `process_prompt`, `get_graph_walk_graphs`, and `walk_plan` on your model or use a scaffold that supplies them. The conductor follows one plan per partition. [Implement nodes and walks](/contributing/graph-and-nodes).
-
-For example, the last node of an audio walk consumes codec tokens and emits audio. The edge name must match the key returned by its forward.
-
-```python
-from mstar.graph.base import GraphEdge, GraphNode
-from mstar.graph.special_destinations import EMIT_TO_CLIENT
-
-audio_output = GraphNode(
-    name="snac_decoder",
-    input_names=["new_token"],
-    outputs=[GraphEdge(next_node=EMIT_TO_CLIENT, name="audio_chunk", output_modality="audio")],
-)
-```
-
-### Advanced: async partitions and streaming {#advanced-async-partitions-and-streaming}
-
-A producer and consumer in different partitions can advance independently. Connect them with a streaming edge and choose a chunk policy for the consumer.
-
-### Streams from the client {#streams-from-the-client}
-
-Declare a topology connection with `from_partition=CLIENT`. Intake tensors under the edge name provide the initial items. For later appends, map each ClientChunk to tensor lists by edge name. The data worker handles appends automatically when every stream declares ClientAudio.
-
-For OpenAI Realtime conversations, declare `turn_tokens = (start_id, end_id)` on the model subclass. These text token IDs open and close a reply. The Rust frontend refuses conversations when the model declares no turn tokens.
+| Capacity a request holds until it is removed | A new resource under `mstar/engine/resources/`, written as engine code, that reports demand before the request runs, reserves capacity at admission and releases it on teardown. | [Admission](/contributing/state-contract#admission-hooks) |
 
 ## Implement the submodules {#step-4-implement-the-submodules}
 
-Load each node’s weights in `get_submodule` so a worker only allocates weights for its nodes. In the submodule, prepare the row’s input tensors and write the forward. Keep stop conditions and request bookkeeping outside the forward. First check a single row against the reference checkpoint. Then [batch rows and declare capture shapes](/contributing/batching-and-placement#capture).
+Load each node’s weights in `get_submodule`, so a worker only allocates weights for its own nodes. In the submodule, prepare the row’s input tensors and write the forward. Keep stop conditions and request bookkeeping outside the forward. First check a single row against the reference checkpoint. [Run a node](/contributing/graph-and-nodes#node-lifecycle) covers each hook.
+
+<StepFigure caption="One decode step. check_stop reads step N after step N+1 has launched." />
 
 ### Declare a step {#step-4a-declare-the-step}
 
-Return a step with the rows, segments, array growth and sampler operations in forward order. The engine admits it, plans its buffers and commits the updates after execution.
+In `declare_step`, return what the step will do: its rows, how much each array grows and what each sampler draws ([On each step](/contributing/state-contract#step)). The engine admits the step, plans its buffers and commits its updates after the forward.
 
 ### Reaching your state {#reaching-your-state}
 
@@ -146,300 +158,191 @@ Return each node’s policy from `get_node_precision(node_name)`. The engine rea
 | --- | --- |
 | `param_dtype` | The dtype floating parameters and buffers are cast to: float16, bfloat16 or float32. `None` keeps the dtypes the node is built in. fp8 and fp4 are refused because they need scales. A tensor that a pre-quantized checkpoint loads in such a format stays as it is. |
 | `fp32_modules` | `fnmatch` globs over module, parameter and buffer names that stay in fp32. A matched module keeps everything under it in fp32. A glob that matches nothing fails at load. |
-| `autocast` | Off by default, so every op runs in its inputs’ dtypes. Where the model needs fp32, such as a softmax, a norm or a timestep embedding, it says so in `fp32_modules` or with `.float()`. `True` wraps every forward, warm-up and capture in `torch.amp.autocast(param_dtype)`. A dtype runs a node with `param_dtype=None` under autocast in that dtype, as GLM-5.2 does. |
+| `autocast` | Off by default, so every op runs in its inputs’ dtypes. Where the model needs fp32, such as a softmax, a norm or a timestep embedding, it says so in `fp32_modules` or with `.float()`. `True` wraps every forward, warm-up and capture in `torch.amp.autocast(param_dtype)`. `autocast` can also be a dtype. A node with `param_dtype=None` then runs under autocast in that dtype, as GLM-5.2 does. |
 
-The default is `NodePrecision(torch.bfloat16)`. Set `autocast=True` only for a node whose reference numbers depend on autocast’s implicit fp32 ops and that has not been checked without them. Under autocast, `rms_norm` and RoPE run in the autocast dtype like other ops. With autocast off, the engine shuts out any enclosing autocast. Nodes that share a module must give its tensors the same dtypes, or loading fails. Orpheus runs its LLM in bf16 and its SNAC decoder in fp32:
+The default is `NodePrecision(torch.bfloat16)`. Orpheus runs its LLM in bf16 and its SNAC decoder in fp32:
 
 ```python
+import torch
+from mstar.engine.precision import NodePrecision
+
 def get_node_precision(self, node_name):
     if node_name == "LLM":
         return NodePrecision(torch.bfloat16)
     return NodePrecision(torch.float32)   # snac_decoder, as the reference
 ```
 
+<Accordion title="When to turn on autocast">
+Set `autocast=True` only for a node whose reference numbers depend on autocast’s implicit fp32 ops and that has not been checked without them. Under autocast, `rms_norm` and RoPE run in the autocast dtype like other ops. With autocast off, the engine shuts out any enclosing autocast. Nodes that share a module must give its tensors the same dtypes, or loading fails.
+</Accordion>
+
 ### Loading weights {#loading-weights}
 
-`get_submodule` receives the node’s policy as `precision`: the model’s `get_node_precision` with the deployment’s `nodes.<name>.precision` block applied. Build the module on the `meta` device, then allocate it with `materialize(module, precision, device)` from `mstar.engine.precision` instead of `to_empty(device)`. Each parameter then exists in its final dtype before the checkpoint loads, so it loads unrounded. When the module is only part of the node, pass its path in the node as `at`, for example `at="model"`, because the policy’s globs name paths in the node. The engine applies the policy to the returned module and refuses a tensor that loaded narrower than the policy gives it, such as an fp32 island loaded in bf16. Pass the sharding groups from `get_submodule` through to the layers and weight loader.
+`get_submodule` receives the node’s policy as `precision`: the model’s `get_node_precision` with the deployment’s `nodes.<name>.precision` block applied. Build the module on the `meta` device, then allocate it with `materialize(module, precision, device)` from `mstar.engine.precision` instead of `to_empty(device)`. Each parameter then exists in its final dtype before the checkpoint loads, so it loads unrounded. Pass the sharding groups from `get_submodule` through to the layers and the weight loader.
+
+<Accordion title="Part of a node, and tensors that load too narrow">
+When the module is only part of the node, pass its path in the node as `at`, for example `at="model"`, because the policy’s globs name paths in the node. The engine applies the policy to the returned module and refuses a tensor that loaded narrower than the policy gives it, such as an fp32 island loaded in bf16.
+</Accordion>
+
+Load the checkpoint with `load_weights(module, source, device=device)` from `mstar.model.loader`, not `load_state_dict`. `source` is a safetensors file or a Hugging Face checkpoint directory, sharded or not. `load_weights` streams the checkpoint’s `(name, tensor)` pairs into the module’s own `load_weights(weights)` method, which returns the names of the parameters it filled.
+
+In that module, return a `CheckpointRules` from `checkpoint_rules()` to say how checkpoint names map to parameters, and load through its `load` method. It calls `load_hf_weights`, which also skips the `rotary_emb` buffers Hugging Face checkpoints carry. Each `StackedParamRule` sends one checkpoint key to a shard of a fused parameter, such as `q_proj`, `k_proj` and `v_proj` to `qkv_proj`. `LLAMA_STACKED_PARAMS` holds the rules for Llama-style attention and MLP projections. `remap` renames a key, or drops it by returning `None`. [LoRA adapters](/contributing/state-contract#lora-pool) are placed by the same rules, so they land where the checkpoint’s weights do. Orpheus’s LLM:
+
+```python
+import torch
+from mstar.engine.precision import materialize
+from mstar.model.loader import LLAMA_STACKED_PARAMS, CheckpointRules, load_weights
+
+# in the Model, building the LLM node for get_submodule
+with torch.device("meta"):
+    language_model = OrpheusForCausalLM(self.config, comm_group=tp_group)
+language_model = materialize(language_model, precision, device, at="model")
+load_weights(language_model, local_dir, device=device)
+
+# on OrpheusForCausalLM
+def checkpoint_rules(self):
+    return CheckpointRules(stacked_params=tuple(LLAMA_STACKED_PARAMS))
+
+def load_weights(self, weights):
+    return self.checkpoint_rules().load(self, weights)
+```
+
+A checkpoint key that matches no parameter is logged, not refused. Compare the returned names with `named_parameters()` and raise on a gap, as Orpheus’s `load_weights` does after tying its head to the embedding.
+
+Each parallel linear layer’s `weight_loader` copies only its rank’s slice of a tensor, and a parameter without a `weight_loader` gets a plain copy. The same `load_weights` therefore loads a node on one GPU and a tensor-parallel shard of it.
+
+<Accordion title="Quantized checkpoints">
+The loader refuses a quantized checkpoint unless the model loads its format. A model that knows only unquantized weights would otherwise load fp8 values unscaled, drop the scales and serve garbage. The loader reads the format from `quantization_config` in `config.json`, ModelOpt’s `hf_quant_config.json`, AutoGPTQ’s `quantize_config.json` or AutoAWQ’s `quant_config.json`. It also refuses a part of a quantized weight, such as `weight_scale_inv` or `qweight`, that no parameter takes. A model that loads a format itself names its `quant_method` in `quant_methods`, as GLM-5.2 and GLM-5.3-Flash pass `quant_methods=("fp8",)` to `load_weights`.
+</Accordion>
 
 ### Batch rows and capture forwards {#step-5}
 
-Implement can_batch and forward_batched together. First verify row order and values eagerly, then return the supported capture shapes from get_accelerator_graph_configs.
+<Note>
+Make a single row match the reference before anything in this section, then check each change against that row ([Checklist](#checklist)).
+</Note>
 
-### Combined walks {#combined-walks}
+Implement `can_batch` and `forward_batched` together. `can_batch` returns `False` by default, so each row runs alone. Check row order and values eagerly first, then return the shapes to capture from `get_accelerator_graph_configs`. [Batch rows and declare capture shapes](/contributing/batching-and-placement#capture).
 
-A node may return named sets of compatible walks. The worker can then batch rows from those walks together. The declaration and output routing still use each row’s real walk.
+The three options below matter only after the port works.
 
-### Device loop back {#device-loop-back}
+<AccordionGroup>
+<a id="combined-walks"></a>
+<Accordion title="Combined walks">
+`get_combined_graph_walks` names, for each node, sets of walks the scheduler may batch together, such as a prefill and a decode. Each row's step declaration and output routing still follow its own walk.
+</Accordion>
 
-For a one-token decode loop, declare the signal the sampler holds on device. The next iteration consumes the token from that slot.
+<a id="device-loop-back"></a>
+<Accordion title="Device loop-back">
+A decode loop normally routes each sampled token back to its node as a tensor. Setting `device_loopback = DeviceLoopback(walk, signal, sampler, buffer)` on the submodule keeps the token on the GPU instead, and the next step reads it off the sampler. `SampledTokenDecoder` declares it for its decode walk, so every node on it takes the loop-back unless it sets `device_loopback = None`, as Canary-Qwen, Command A+ and Orpheus do. A node on another base declares its own, as Whisper, MiniCPM-o and Qwen3-Omni's Thinker do. `MSTAR_DEVICE_LOOPBACK=0` turns it off.
+</Accordion>
 
-### Piecewise CUDA graphs (capturing an inner loop) {#piecewise-cuda-graphs-capturing-an-inner-loop}
+<a id="piecewise-cuda-graphs-capturing-an-inner-loop"></a>
+<Accordion title="Capture only an inner loop">
+To capture only part of a forward, such as the transformer block loop, and keep the code around it eager, return a config per region from `get_piecewise_accelerator_graph_configs`. The forward looks up each region's runner in `engine_inputs.piecewise_runners` and calls it. A region that touches a resource declares that work in its config's own `declare_step`. With `lease_before_step`, the region reserves its replay slot, called a lease, before the outer `declare_step` runs. The outer step can then leave out the resources the region already covers. A batch that `can_lease` refuses gets no lease and runs the region eagerly, and the forward reads `engine_inputs.piecewise_leases` to tell which.
+</Accordion>
+</AccordionGroup>
 
-Return one capture config per inner region. With lease_before_step, replay exactly when the region has a lease in engine_inputs.piecewise_leases. The region owns its own declaration, planning and commit. Exclude its resources from the outer declaration when leased. If can_lease refuses a batch, the outer step declares the eager work.
+## Register the model {#step-1-register-the-model}
 
-## Configure the deployment {#config-yaml}
+Use the same model name everywhere you register it:
 
-Use the same model name in the [registry](https://github.com/mstar-project/mstar/blob/main/mstar/model/registry.py), the YAML’s `model` field, and the CLI’s [DEFAULT_CONFIGS](https://github.com/mstar-project/mstar/blob/main/mstar/cli/main.py). Register the class as a module path and class name for lazy loading. Register its Hugging Face checkpoint in `HF_MODELS` if needed. Add the model name to the first column of a table in `docs/models.rst`, which the registration test reads. Add the deployment to the [Mintlify model catalog](/models) in `docs/mintlify/models.mdx` too.
+- `MODEL_REGISTRY` in [mstar/model/registry.py](https://github.com/mstar-project/mstar/blob/main/mstar/model/registry.py) takes the module path and class name, so the class is imported only when it is served.
+- `HF_MODELS` in the same file takes the Hugging Face checkpoint, if the model downloads one.
+- `DEFAULT_CONFIGS` in [mstar/cli/main.py](https://github.com/mstar-project/mstar/blob/main/mstar/cli/main.py) takes the deployment YAML, so `mstar serve <name>` finds it.
+- `docs/mintlify/models.mdx` takes a row in the [matrix](/models#matrix) with the name in its first column, and the model's page in the Models group takes a recipe section. Add a card in `docs/mintlify/snippets/model-cards-data.jsx` too.
 
-For a first deployment, follow the [single-GPU Orpheus config](https://github.com/mstar-project/mstar/blob/main/configs/orpheus_colocated.yaml). It places both nodes on rank 0.
+`test/modular/test_model_registration.py` checks the first four, and `test/ci/test_model_recipes.py` checks the docs.
+
+### Write a deployment config {#config-yaml}
+
+The YAML's `model` field is the registered name. For a first deployment, follow the [single-GPU Orpheus config](https://github.com/mstar-project/mstar/blob/main/configs/orpheus_colocated.yaml), which places both nodes on rank 0.
 
 ```yaml
 model: orpheus
+max_seq_len: 131072
 node_groups:
-  - node_names: [LLM, snac_decoder]
+  - node_names: [LLM]
     ranks: [0]
+    graph_walks: [prefill, decode]
+  - node_names: [snac_decoder]
+    ranks: [0]
+    graph_walks: [snac_chunk]
 ```
+
+Each node gets its own group on rank 0, and `graph_walks` lists the walks that group runs.
 
 ### Tuning resources per deployment {#tuning-resources-per-deployment}
 
-Set capacities under `resources` using the keys in the [override table](/contributing/state-contract#resource-notes). Once a request works, see [placement and parallelism](/contributing/batching-and-placement#placement) to split the nodes across GPUs.
+Set capacities under `resources` using the keys in the [override table](/reference/config#resource-keys). Once a request works, see [placement and parallelism](/contributing/batching-and-placement#placement) to split the nodes across GPUs.
 
 ### Tuning a node’s precision {#tuning-a-nodes-precision}
 
 A deployment can tighten a node’s policy under `nodes.<name>.precision` but cannot loosen it. The [deployment guide](/serving#node-precision) lists the keys. Build in the `precision` that `get_submodule` receives. A block that asks for fp32 on a tensor the model already allocated in bf16 fails at load, because its weights would load rounded.
 
-### Routing across data-parallel replicas {#routing-across-data-parallel-replicas}
-
-A routing mirror estimates the admission cost on each replica, including any reusable prefix. Actual capacity is checked on the chosen worker.
-
 ### Preprocessing threads {#preprocessing-threads}
 
-For a model with stateless intake, set `PREPROCESS_PARALLEL = True` on the model class. Set preprocess_workers in the deployment for independent CPU work such as decoding uploads. The pool helps work that releases the GIL. Client-stream openings and appends must be processed in order.
+Set `PREPROCESS_PARALLEL = True` on the model class once `process_prompt` and the `load_*` hooks keep no shared state. The data worker then prepares several requests at once and still hands them to the conductor in arrival order. `preprocess_workers` in the deployment sets the pool size. Only work that releases the GIL gains from it. A model with client streams prepares its requests one at a time whatever it sets.
 
-### Tensor parallelism {#tensor-parallelism}
+### Split a node across GPUs {#parallelism}
 
-Set tp_size on the node group and name the sharded node in tp_enabled_nodes. The group’s declared ranks determine the process group passed to the layers.
+A model says which nodes can be split, and the deployment says how far. [Place nodes on ranks](/contributing/batching-and-placement#placement) lists what the model's code must support for each split.
 
-### Guidance (CFG) parallelism {#guidance-cfg-parallelism}
+<AccordionGroup>
+<a id="tensor-parallelism"></a>
+<Accordion title="Tensor parallelism">
+Name the nodes that can shard in `tp_enabled_nodes` of the `ShardingConfig` that `get_default_sharding_config` returns. A deployment sets `tp_size` on the node group. `get_submodule` then receives the node's `tp_group`, and the parallel linear layers and weight loaders shard with it.
+</Accordion>
 
-Declare eligible nodes in cfg_enabled_nodes. Set cfg_size on their node group and gather the branch results before combining guidance.
+<a id="sequence-parallelism"></a>
+<Accordion title="Sequence parallelism">
+Declare a `SeqShard` for the nodes and walks whose steps can split over sequence ranks. A deployment sets `sp_size` on the node group. [Distribute attention](/contributing/state-contract#sequence-parallelism) covers the exchange and context-parallel KV.
+</Accordion>
 
-### Expert parallelism (MoE) {#expert-parallelism-moe}
+<a id="guidance-cfg-parallelism"></a>
+<Accordion title="Guidance (CFG) parallelism">
+Map each node that can split its guidance branches to its branch count in `cfg_enabled_nodes`. A deployment sets `cfg_size` on the node group, which must divide that count. `get_submodule` then receives a `cfg_group`. Each rank runs its share of the branches, and `cfg_group.all_gather` reassembles them before guidance is combined.
+</Accordion>
 
-For a routed MoE, declare eligible nodes and pass the deployment’s moe_parallel argument to the MoE layers. All participants must use the same routing and collective order.
+<a id="expert-parallelism-moe"></a>
+<Accordion title="Expert parallelism (MoE)">
+Name the nodes with routed experts in `ep_enabled_nodes`. A deployment sets `ep_config` on the node group, and `get_submodule` receives it as `moe_parallel`. Build the MoE layers with `instantiate_moe_block`.
+</Accordion>
+
+<a id="routing-across-data-parallel-replicas"></a>
+<Accordion title="Routing across data-parallel replicas">
+A model declares nothing for routing. When a node group has replicas, the conductor sends each request to the replica where it is cheapest, counting any prefix that replica can reuse, and the chosen worker still checks its own capacity. See [data parallelism](/serving#data-parallelism).
+</Accordion>
+</AccordionGroup>
 
 ### Tuned kernel configs {#tuned-kernel-configs}
 
-Use the existing architecture and geometry tables for measured kernel choices. Keep deployment capacity settings under resources.
+Launch configs that depend on the GPU and the shape, such as the fused MoE's tiles, live in one JSON table per GPU under `mstar/kernels/tables/<op>/`. A model on a shared component gets them without code of its own. Where no table has its shape, the component keeps its default config and the server logs the sweep command for that shape. `python -m benchmark.kernels.sweep` measures the candidates and writes the table, and `MSTAR_KERNEL_TABLES` serves a table before it is committed.
 
 ## Check the port {#testing}
 
-Add CPU tests for the prompt, walk choice, step declarations, and output edges. Add the package to `PORTED` in the [state lint](https://github.com/mstar-project/mstar/blob/main/test/modular/test_state_lint.py). From the repository root, check registration and the contract:
+Add CPU tests for the prompt, the walk choice, the step declarations and the output edges. Add the package to `PORTED` in the [state lint](https://github.com/mstar-project/mstar/blob/main/test/modular/test_state_lint.py), which fails a package on neither `PORTED` nor `UNPORTED`. From the repository root, check registration and the contract:
 
 ```bash
-python -m pytest -q test/modular/test_model_registration.py test/modular/test_state_lint.py
+python -m pytest -q test/modular/test_model_registration.py \
+    test/modular/test_state_lint.py
 ```
 
-Install the model’s dependencies and make the checkpoint available. Start `mstar serve <name> --gpus 0`, wait for `/health`, and send your test prompt through the [native API or SDK](/clients). Compare its result with the reference implementation and record the checkpoint, hardware, and outcome. For Orpheus, the [stream test](https://github.com/mstar-project/mstar/blob/main/test/modular/test_orpheus_snac_stream.py) also checks that stitching chunks gives the same audio as decoding the complete sequence.
+Install the model’s dependencies and make the checkpoint available. Start `mstar serve <name> --gpus 0`, wait for `/health`, and send your test prompt through the [native API or SDK](/clients). Compare its result with the reference implementation and record the checkpoint, hardware and outcome. For Orpheus, the [stream test](https://github.com/mstar-project/mstar/blob/main/test/modular/test_orpheus_snac_stream.py) also checks that stitching chunks gives the same audio as decoding the complete sequence.
 
-### Lint rules {#lint-rules}
-
-The state lint checks resource boundaries and the ported model list. New models declare state and join PORTED.
+<a id="lint-rules"></a>
 
 ### Checklist {#checklist}
 
 Verify a single row against the checkpoint, two unequal rows against single-row results, and eager execution against captured execution. Exercise the last chunk and request teardown.
 
-## Model hook reference {#model-hooks}
-
-Signatures omit the bound instance. The worker loads weights only for nodes assigned to it.
-
-### Placement and graph construction {#placement-and-graph-construction}
-
-- `validate_config_yaml(config: dict, config_path: str) → None`. Check a proposed deployment at load time. Return normally on success or raise ValueError with the incompatible setting.
-
-- `get_worker_graphs(config_path: str) → list[WorkerGraph]`. Validate the placement, then split each walk by its applicable `node_groups`. A worker can participate in several returned graphs.
-
-- `get_sharding_config(config_path: str) → ShardingConfig`. Merge the deployment’s groups and shard dimensions with the model defaults. Return the resulting ShardingConfig.
-
-- `get_default_sharding_config() → ShardingConfig`. Return the default tensor-parallel groups, eligible nodes and shard dimensions. The base configuration leaves weights unsharded.
-
-- `nodes → list[str]`. Property listing the distinct node names in the model’s walks, sorted.
-
-- `get_graph_walk_graphs() → dict[str, GraphSection]`. Return a mapping from each walk name to its GraphSection. Reuse a node name across walks to share the submodule.
-
-- `get_partition_topology()`. Return the partitions and streaming connections the conductor needs to route this model.
-
-- `get_partitions() → list[PartitionDefinition]`. Return the partition definitions for the model’s walks.
-
-- `get_walk_priorities() → list[WalkPriority]`. Return WalkPriority entries for walks, nodes or node/walk pairs. Higher priorities run first. Unlisted entries have priority zero.
-
-- `get_combined_graph_walks() → dict[str, dict[str, set[str]]]`. Return the constituent walk names grouped by node and combined walk. Each group can share a batch.
-
-- `combined_walk_of() → dict[tuple[str, str], str]`. Return the validated mapping from each node and real walk to its combined walk.
-
-- `get_chunking_policies() → dict[str, tuple[ChunkingPolicy, ...]]`. Return policies by node. Each policy names the walks, inputs and outputs to split or carry.
-
-- `chunking_policy_of() → dict[tuple[str, str], ChunkingPolicy]`. Return the validated policy index keyed by node and walk.
-
-- `apply_chunking(walk_graphs: dict[str, GraphSection]) → dict[str, GraphSection]`. Return walk graphs with chunkable nodes wrapped in loops. The base class applies this when building the graphs.
-
-- `get_submodule(node_name: str, device='cpu', tp_group=None, precision: NodePrecision=NodePrecision(None), moe_parallel: 'MoeParallelConfig | None'=None, cfg_group=None) → torch.nn.Module | None`. On a worker, construct and load only the named node, using its device, precision policy and parallel groups. Return its module, or None in dummy mode. See [Loading weights](#loading-weights).
-
-- `get_node_precision(node_name: str) → NodePrecision`. Return the node’s precision policy: parameter dtype, fp32 modules and autocast. The default is bf16 parameters without autocast. See [Node precision](#node-precision).
-
-### Resource declarations and admission {#resource-declarations-and-admission}
-
-- `declare_state() → list[Array | Sampler | SeqShard]`. Return the model’s declared arrays, recurrent values, samplers and sequence shards. Each declaration names the nodes that share it.
-
-- `get_node_resources() → list[NodeResourceSpec]`. Return the additional NodeResourceSpec objects the engine must build, including the nodes that use each one. Only the [legacy packages](/contributing/legacy-resources) on `UNPORTED` define it; the state lint refuses it in a ported file.
-
-- `lora_roots() → tuple[LoraRoot, ...]`. Return the weight roots per node eligible for adapter injection. An empty tuple disables model-specific targets.
-
-- `kernel_settings() → dict[str, dict[str, Any]]`. Return default kernel and capacity overrides keyed by declaration, read or update name.
-
-- `checkpoint_path() → str | None`. Return the on-disk checkpoint identity or None. Prefix reuse needs a stable identity.
-
-- `preprocess_fingerprint() → str`. Return the preprocessing identity mixed into a cached prefix root. Change it when identical bytes would produce different inputs.
-
-- `kv_labels() → dict[str, dict[str, KVLabel]]`. Return the writable KV labels per paged resource, including each label’s reads and keying policy.
-
-- `rebuild_policies() → dict[str, RebuildPolicy]`. Return eviction recovery policies by node. Omitting a node forbids dropping its request state for later rebuild.
-
-- `get_request_resource_configs(input_modalities: list[str], output_modalities: list[str], model_kwargs: dict) → dict[str, ResourceReqConfig | SampleSettings]`. At intake, return configuration by resource name for this request, including sampling settings and cache layout.
-
-- `get_sampling_config(node_name: str, model_kwargs: dict | None=None) → SamplingConfig | None`. Resolve the node’s sampling settings for this request and return its SamplingConfig.
-
-### Request preparation, planning and output {#request-preparation-planning-and-output}
-
-- `request_kwargs() → frozenset[str] | None`. Return the model-specific keys accepted at intake, or None to leave the set unspecified. Unknown keys are logged and ignored.
-
-- `load_image(filepath: str, device: str) → TensorAndMetadata`. Decode an uploaded image into TensorAndMetadata for process_prompt.
-
-- `load_decoded_image(image: torch.Tensor, device: str) → TensorAndMetadata`. Accept an already decoded RGB uint8 CHW tensor. Return the same model input representation as load_image.
-
-- `load_audio(filepath: str, device: str) → TensorAndMetadata`. Decode an upload and return the waveform and metadata including sample rate and channel count.
-
-- `load_video(filepath: str, device: str)`. Decode the video and return its frame tensor and timing metadata.
-
-- `max_input_files() → dict[str, int]`. Return a per-modality attachment cap. Unlisted modalities use the deployment-wide media cap.
-
-- `robot_io() → RobotIO | None`. Return the robot observation and action shapes for the openpi bridge, or None.
-
-- `process_prompt(prompt: str | None, input_modalities: list[str], output_modalities: list[str], tensors: NameToTensorList | None=None, prompt_parts: list[PromptPart] | None=None, open_streams: frozenset[str]=frozenset(), **kwargs) → NameToTensorList | ProcessPromptOutput`. After media decoding, return named tensor lists or ProcessPromptOutput with tensors, metadata, optional state layout and adapter selection. Raise ValueError to refuse the request.
-
-- `prompt_tokens(tensors: NameToTensorList, kv_layout: dict[str, dict[str, LabelLayout]]) → int`. Return the number of prompt positions reported in usage, including media positions.
-
-- `prompt_lora_adapters() → frozenset[str]`. Return the adapter names intake may select. Each must be configured at startup.
-
-- `walk_plan(partition_name: str, input_modalities: list[str], output_modalities: list[str], input_signals: dict[str, list[TensorPointerInfo]], model_kwargs: dict) → list[WalkStep]`. At ingest, return ordered WalkStep objects for the named partition. An empty list skips this partition. ValueError refuses the request.
-
-- `get_max_output_tokens(**model_kwargs)`. Resolve the output-token budget from the request and model default.
-
-- `get_loop_caps(**model_kwargs) → dict[str, int]`. Return the maximum iteration count for each bounded loop. A listed cap must be at least one.
-
-- `process_stream_chunk(chunk: ClientChunk) → NameToTensorList`. On a client append, return named lists of tensors, one item per list entry for each declared client edge. All-ClientAudio models can use the built-in decoder.
-
-- `text_output() → TextOutput | None`. Return the token-to-bytes policy, or None for a model that implements text encoding itself.
-
-- `postprocess(output: torch.Tensor, modality: str, request_kwargs: dict | None=None) → bytes`. Encode a modality’s output tensor as bytes for the client. A model emitting another modality supplies the encoder for it.
-
-- `postprocess_inline(values: list[int], modality: str, request_kwargs: list[dict | None]) → list[bytes]`. Encode a batch of scalar outputs and return one byte string per request in the same order.
-
-- `get_output_sample_rate(modality: str='audio') → int`. Return the sample rate in Hz for an emitted audio modality.
-
-- `get_output_audio_channels(modality: str='audio') → int`. Return the channel count for interleaved PCM. The default is mono.
-
-- `get_output_frame_rate(modality: str='video_frame', request_kwargs: dict | None=None) → float`. Return the frame rate for raw video frames. A model that emits frames overrides this method.
-
-- `get_voices() → list[str] | None`. Return available voice IDs or None for a model without a fixed voice list.
-
-- `get_default_voice() → str | None`. Return the voice ID to use when the caller omits it, or None.
-
-- `warmup_preprocess() → None`. Initialize host preprocessing once in the data worker before it accepts requests. Return no value.
-
-## NodeSubmodule hook reference {#node-hooks}
-
-A row is one request’s contribution to a step. The worker selects the rows before the engine plans their reads and writes.
-
-### Input preparation and batch selection {#input-preparation-and-batch-selection}
-
-- `bind_node_resources(resources: dict[str, Any]) → None`. Receive this node’s resources at load time and forward them to the layers that use them. Return no value.
-
-- `bind_node_state(handles: Mapping[str, Any]) → None`. Bind the declared handles by name to the submodule and its layers. Return no value.
-
-- `request_state(request_id: str) → PerRequestState`. Return the per-request record, creating it on first access.
-
-- `get_device()`. Return the device of the node’s parameters.
-
-- `on_request_added(request_id: int, request_info: CurrentForwardPassInfo) → None`. Initialize worker-local state before the request runs its first step. Return no value.
-
-- `prepare_inputs(graph_walk: str, fwd_info: CurrentForwardPassInfo, inputs: NameToTensorList, **kwargs) → NodeInputs | None`. Prepare NodeInputs for one ready row. None declines the row. Declining a final stream chunk completes the node.
-
-- `get_input_sequence_len(graph_walk: str, fwd_info: CurrentForwardPassInfo, inputs: NameToTensorList, **kwargs) → InputSeqLenInfo | None`. Return the row’s length from its input shapes, or None. For a chunkable walk this must match the full prepared input length.
-
-- `split_inputs(graph_walk: str, fwd_info: 'CurrentForwardPassInfo', inputs: NodeInputs, start: int, end: int) → NodeInputs`. Return the prepared inputs restricted to the half-open token interval. Keep the original row’s other settings.
-
-- `can_batch(batch: ExecutingBatch, model_inputs: list[NodeInputs])`. Return True if these rows can run together. The base implementation returns False.
-
-- `max_batch_size(graph_walk: str)`. Return a cap for this walk or None for no model cap.
-
-- `batch_cap_varies(graph_walk: str) → bool`. Return True when the cap must be reread during serving. The scheduler caches a fixed cap.
-
-- `max_rows_in_combined(graph_walk: str) → int | None`. Return this walk’s row limit in a mixed step, or None.
-
-- `step_order(graph_walk: str) → StepOrder`. Return the ordering for ready rows when the cap leaves a backlog.
-
-- `split_batches_by_capture_key(graph_walk: str) → bool`. Return whether the scheduler should separate rows with different capture keys.
-
-- `cg_key_info(graph_walk: str, per_request_info: dict[str, CurrentForwardPassInfo], per_request_input_metadata: Mapping[str, InputMetadata] | None=None, **kwargs: Any) → Any`. Return capture-key information for the proposed batch so the scheduler can select a bucket.
-
-- `uniform_row_inputs(graph_walk: str, has_loopback: bool=False) → NodeInputs | None`. Return common inputs only when every row can use the same prepared values, otherwise None.
-
-- `speculative_input_seq_len(graph_walk: str, fwd_info: CurrentForwardPassInfo, prev_seq_len: int) → int | None`. Estimate the next row’s token span before the in-flight step finishes.
-
-- `step_is_input_free(graph_walk: str) → bool`. Return True only when a template row with the same span yields the identical declaration.
-
-### Step execution and capture {#step-execution-and-capture}
-
-- `preprocess(graph_walk: str, engine_inputs: ModelInputsFromEngine, inputs: list[NodeInputs]) → dict[str, torch.Tensor | Any]`. Collate the selected inputs into the keyword arguments consumed by the forward.
-
-- `declare_step(graph_walk: str, request_ids: list[str], inputs: list[NodeInputs], slot_lease: SlotLease | None=None, piecewise_leases: Mapping[str, SlotLease] | None=None, per_request_info: Mapping[int, CurrentForwardPassInfo] | None=None, **kwargs) → SubmoduleStep | None`. Before execution, return the step’s reads, writes, spans and sampler work. Return None when the outer forward has no resource work.
-
-- `forward(graph_walk: str, engine_inputs: ModelInputsFromEngine, **kwargs) → NameToTensorList | BatchedModelOutput`. Run one row and return its named output tensors or BatchedModelOutput.
-
-- `forward_batched(graph_walk: str, engine_inputs: ModelInputsFromEngine, **kwargs) → dict[str, NameToTensorList] | BatchedModelOutput`. Run compatible rows and return their outputs by request or in a BatchedModelOutput.
-
-- `compile_regions() → Mapping[str, Sequence[tuple]]`. Return the submodules to compile by name with example argument tuples for warmup. Disable whole-node compilation when declaring regions.
-
-- `get_accelerator_graph_configs(device: torch.device, tp_world_size: int=1) → list[AcceleratorGraphConfig]`. Return the capture configurations for whole forwards on this device and TP size. An empty list requests none.
-
-- `get_piecewise_accelerator_graph_configs(device: torch.device, autocast_dtype: torch.dtype, tp_world_size: int=1) → dict[str, PiecewiseAcceleratorGraphConfig]`. Return named configurations for independently captured inner calls. An empty mapping leaves all calls eager. `autocast_dtype` is the dtype the node computes in, or float32 for a node that keeps its build dtypes without autocast. Allocate each static input buffer in the dtype the eager path passes the region.
-
-- `can_use_accelerator_graphs(batch: ExecutingBatch, model_inputs: list[NodeInputs]) → bool`. Return True only when a captured forward supports this batch.
-
-- `warmup_compiles() → None`. Compile remaining eager regions once after graph capture. Resources are bound, but the engine has admitted and planned nothing. The hook must neither read nor modify resource state.
-
-- `resident_walks() → frozenset[str]`. Return walks eligible to plan a captured step from resident row tables. Other walks use ordinary planning.
-
-- `repeat_carry(graph_walk: str, signals: Collection[str]) → dict[str, str] | None`. Return the mapping from loop-back output buffers to static inputs across replays, or None when repeats are unavailable.
-
-- `enable_repeats(walks: Collection[str]) → None`. Record the walks the deployment requests to repeat, before capture. Return no value.
-
-- `device_loopback_signals(graph_walk: str) → frozenset[str]`. Return input signal names the next iteration can read from the device without tensor routing.
-
-- `spanned_outputs(graph_walk: str) → frozenset[str]`. Name the outputs whose rows need trimming. In `forward_batched`, return a `[batch, 2]` device tensor of int64 start and exclusive end indices for each named output in `BatchedModelOutput.output_spans`. Engine postprocessing sees the full rows. After the completion event, the worker slices each row along its last dimension. If the worker could speculate into the consumer before that cut, set `enable_async_scheduling=False` on the producer or consumer.
-
-- `inline_signals(graph_walk: str) → dict[str, str]`. Map scalar output signals to their row-addressed stop buffers so the worker can send the host value inline.
-
-- `unpack_packed_outputs(static_output: dict, request_ids: list[str], real_seq_lens: list[int], inputs: list[NodeInputs], per_request_info: dict[str, CurrentForwardPassInfo]) → dict[str, NameToTensorList]`. Return the per-request slices of captured, packed outputs.
-
-### Completion and teardown {#completion-and-teardown}
-
-- `filter_batched_output(request_info: CurrentForwardPassInfo, outputs: dict[str, list[torch.Tensor]]) → dict[str, list[torch.Tensor]]`. Return only the output keys that belong to this request after a fixed-shape captured forward.
-
-- `record_tokens(graph_walk: str, host_rows: 'HostRows', info_of: Callable[[int], CurrentForwardPassInfo]) → None`. Record the landed host tokens for a node that keeps a token history. Return no value.
-
-- `check_stop(request_id: str, request_info: CurrentForwardPassInfo, outputs: Mapping[str, list[torch.Tensor]]) → set[str] | StopCheck`. Return the names of the loops that finish for this row. END_PARTITION finishes the current partition.
-
-  On an autoregressive node, set `ARNodeSubmodule.token_stop` to a `TokenStop` with the loop name, sampled-token buffer, stop IDs and sampler resource name. It supplies both the per-row and batched checks. A stop ID ends the loop unless that request sets `ignore_eos`. The runtime enforces the token budget through `Model.get_loop_caps`.
-
-- `get_stop_policies(graph_walk: str) → dict[str, StopPolicy] | None`. Return static stop policies by loop name if the runtime can evaluate them, or None for the node’s stop check.
-
-- `check_stop_batched(request_ids: list[str], request_infos: dict[str, CurrentForwardPassInfo], host_rows: HostRows) → dict[str, set[str]] | BatchedStopCheck | None`. Evaluate the host outputs for the whole batch and return the per-request stop decisions.
-
-- `postprocess(request_id: str, request_info: CurrentForwardPassInfo, outputs: dict[str, list[torch.Tensor]], inputs: NodeInputs | None=None, **kwargs)`. Modify the row’s output mapping in place on the GPU thread. Return no value.
-
-- `batch_postprocess(outputs: BatchedModelOutput, request_infos: dict[int, CurrentForwardPassInfo], inputs: list[NodeInputs], piecewise_runners: Mapping[str, PiecewiseAcceleratorGraphRunner] | None=None) → None`. On a rows-only step, modify the batched rows in place. There are no per-request outputs. On other steps, the hook receives only requests whose `postprocess` succeeded, in input order. Raising here fails all those requests.
-
-- `cleanup_request(request_id: str)`. Release the request’s node-local state. Overrides call the base cleanup before the handle can be reused.
+<a id="node-hooks"></a>
+<a id="placement-and-graph-construction"></a>
+<a id="resource-declarations-and-admission"></a>
+<a id="request-preparation-planning-and-output"></a>
+<a id="input-preparation-and-batch-selection"></a>
+<a id="step-execution-and-capture"></a>
+<a id="completion-and-teardown"></a>
+
+## Hook reference {#model-hooks}
+
+Every `Model` and `NodeSubmodule` hook, with when the engine calls it and what it returns, is in [Model and submodule hooks](/reference/model-hooks).

@@ -438,7 +438,8 @@ class EngineManager:
         enable_prof: bool=False,
         device_capability: DeviceCapability | None = None,
         conductor_digests: Mapping[str, str] | None = None,
-        conductor_quant_digests: Mapping[str, str] | None = None,
+        *,
+        conductor_quant_digests: Mapping[str, str],
     ) -> "EngineManager":
         """Build the engine and load this worker's nodes into it.
 
@@ -471,12 +472,11 @@ class EngineManager:
         walk_ladders, region_ladders = _split_token_ladders(ladders, model)
         setup = deployment_setup(model, model_config)
         specs = serving_resources(model, model_config, setup)
-        if conductor_quant_digests is not None:
-            mismatch = quant_mismatch(
-                specs, conductor_quant_digests, here=f"worker {transfer_engine_info.my_entity_id}", there="conductor",
-            )
-            if mismatch is not None:
-                raise RuntimeError(mismatch)
+        mismatch = quant_mismatch(
+            specs, conductor_quant_digests, here=f"worker {transfer_engine_info.my_entity_id}", there="conductor",
+        )
+        if mismatch is not None:
+            raise RuntimeError(mismatch)
 
         # every placed node's policy, this worker's or not (see deployment_precisions)
         policies = deployment_precisions(model, model_config, node_names)

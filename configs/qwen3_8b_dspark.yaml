@@ -1,0 +1,27 @@
+model: "qwen3_8b"
+# Qwen3-8B with DeepSeek's DSpark drafter (deepseek-ai/dspark_qwen3_8b_block7: 5 Qwen3 layers
+# reading the streams entering target layers 2, 10, 18, 26 and 34, a block of 7, a Markov head).
+# Each decode step drafts 7 tokens and verifies them in the same step, synchronously: the next
+# step is planned once this one's tokens are out. Greedy replies are the plain model's, up to
+# near ties; temperature > 0 verifies by speculative sampling. A repetition_penalty is refused.
+# Off: drop `draft`. Docs: docs/mintlify/models/qwen.mdx#options.
+max_seq_len: 40960
+model_kwargs:
+  draft:
+    method: dspark
+    model: deepseek-ai/dspark_qwen3_8b_block7
+    num_draft_tokens: 7
+resources:
+  kv_cache:
+    # target and drafter KV in one pool: 36 + 5 layers x 8 KV heads x 128 dims x K and V x bf16
+    # = 164 KiB a token
+    # 32-token pages: an arrival that hits the prefix cache recomputes at most 31 tokens past its
+    # last full page instead of 127. Same token capacity as 1024 pages of 128.
+    page_size: 32
+    max_num_pages: 4096
+    # host pages to preempt into, ~10.25 GiB of pinned host memory: a drafting node never drops
+    # a request, so with none every request reserves its whole footprint at admission
+    cpu_offload_pages: 2048
+node_groups:
+  - node_names: [LLM]
+    ranks: [0]

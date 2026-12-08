@@ -4,6 +4,7 @@ import queue
 import threading
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from functools import partial
 from typing import TYPE_CHECKING
 
 import torch
@@ -11,7 +12,7 @@ import triton
 import triton.language as tl
 
 from mstar.engine.resources.kv.config import KVLayout, PagedKVConfig
-from mstar.engine.resources.kv.format import KVFormat, PlainKV
+from mstar.engine.resources.kv.format import Fp8KV, KVFormat, PlainKV
 
 if TYPE_CHECKING:
     from mstar.engine.resources.context_parallel import ContextParallel
@@ -206,8 +207,8 @@ def _kv_scatter_nhd_quant_eager(
     page_idx: torch.Tensor, cache_idx: torch.Tensor,
     *, k_scale: torch.Tensor, v_scale: torch.Tensor, bound: float, quantize: Callable,
 ) -> None:
-    """`_kv_scatter_nhd_eager` for a quantized pool: ``k_scale`` and ``v_scale`` are the layer's rows, one per KV head,
-    ``bound`` the format's clamp, and ``quantize`` its rule on ``(k, v)``, which index_put stores in its place."""
+    """`_kv_scatter_nhd_eager` for a quantized pool. ``k_scale`` and ``v_scale`` are the layer's rows, one per KV head,
+    and ``bound`` is the format's clamp. Where the kernel can't run, the indexed copy stores ``quantize(k, v)``."""
     tokens, heads, head_dim = k.shape
     if _fits_one_launch(layer, k, v, page_idx, cache_idx):
         block = triton.next_power_of_2(heads * head_dim)
@@ -225,6 +226,17 @@ def _kv_scatter_nhd_quant_eager(
     layer[page_idx, 1, cache_idx] = v
 
 
+# Each format's write into one layer's NHD pages, by format class, which stores what the format's rule gives. A plain
+# pool's launch takes no scale arguments, since Triton's launcher pays for each one.
+_NHD_WRITES: dict[type[KVFormat], Callable[[KVFormat, int], Callable[..., None]]] = {
+    PlainKV: lambda fmt, layer: _kv_scatter_nhd_eager,
+    Fp8KV: lambda fmt, layer: partial(
+        _kv_scatter_nhd_quant_eager, k_scale=fmt.k_scale[layer], v_scale=fmt.v_scale[layer], bound=fmt.bound,
+        quantize=partial(fmt.quantize, layer=layer),
+    ),
+}
+
+
 class KVCache:
     """Owns the KV storage and all layout-dependent addressing, so that
     consumers (KV transfer, attention) stay layout-agnostic.
@@ -237,13 +249,16 @@ class KVCache:
         self,
         cfg: PagedKVConfig,
         device: torch.device,
+        *,
         format: KVFormat = PlainKV(torch.bfloat16),
         placement: "ContextParallel | None" = None,
     ):
         self.config = cfg
         self.format = format
-        # each layer's write into NHD pages, which the format picks once
-        self._nhd_writes = [format.nhd_write(layer) for layer in range(cfg.num_layers)]
+        # each layer's write into NHD pages, picked once for the format
+        self._nhd_writes = [
+            _NHD_WRITES[type(format)](format, layer) for layer in range(cfg.num_layers)
+        ] if cfg.layout == KVLayout.NHD else []
         self.placement = placement
         slots = self.page_slots
         # layer -> its view; set only when the pool has groups of two page sizes
@@ -268,6 +283,16 @@ class KVCache:
             raise NotImplementedError(
                 f"KV layout {cfg.layout} is not recognized."
             )
+        # per-token planes on the same pages: [layer, page, token, width] each
+        if cfg.aux_planes:
+            self._check_ungrouped("aux_planes")
+        self.aux = {
+            name: torch.zeros(
+                planes.num_layers, cfg.max_num_pages, cfg.tokens_per_page, planes.width,
+                dtype=self.format.stored_dtype, device=device,
+            )
+            for name, planes in cfg.aux_planes.items()
+        }
 
     def _allocate_groups(self, cfg: PagedKVConfig, device: torch.device, dtype) -> None:
         """One buffer of ``num_units`` equal pages, each holding one page of a group's layers
@@ -396,6 +421,18 @@ class KVCache:
             )
         return self.tensor[layer_idx]
 
+    def aux_view(self, name: str, layer_idx: int) -> torch.Tensor:
+        """One layer of the aux planes ``name``: [max_num_pages, page_size, width]."""
+        return self.aux[name][layer_idx]
+
+    def write_aux(
+        self, name: str, layer_idx: int, rows: torch.Tensor,
+        page_idx: torch.Tensor, cache_idx: torch.Tensor,
+    ) -> None:
+        """Scatter per-token rows ([num_tokens, width]) into the aux planes ``name`` at the
+        (page, offset-in-page) slots given by ``page_idx``/``cache_idx``."""
+        _kv_scatter_mla_eager(self.aux[name], layer_idx, rows, page_idx, cache_idx)
+
     def write_tokens(
         self, layer_idx: int,
         k: torch.Tensor, v: torch.Tensor | None,
@@ -462,18 +499,22 @@ class KVCache:
         dst = torch.as_tensor(dst_pages, dtype=torch.long, device=self.device)
         # The gather is materialized before the scatter, so pages may appear
         # in both src and dst.
-        self.tensor[:, dst] = self.tensor[:, src]
+        for t in (self.tensor, *self.aux.values()):
+            t[:, dst] = t[:, src]
 
     def copy_slots(self, src_page: int, dst_page: int, end: int) -> None:
-        """Copy tokens [0, end) of one page onto another, every layer, both K and V."""
+        """Copy tokens [0, end) of one page onto another, every layer (both K and V under
+        NHD) and the aux planes."""
         self._check_ungrouped("copy_slots")
         # Index with slices rather than tensors. Slices need no copy from the host,
         # so the copy doesn't wait on the stream. Logical slots: only one rank caches
         # an image end (`KVManager._cache_image_end`), so no placed pool reaches here.
-        if self.layout == KVLayout.MLA:
+        if self.layout == KVLayout.MLA:  # [layer, page, token, latent]
             self.tensor[:, dst_page, :end] = self.tensor[:, src_page, :end]
-        else:
+        else:  # [layer, page, K/V, token, ...]
             self.tensor[:, dst_page, :, :end] = self.tensor[:, src_page, :, :end]
+        for t in self.aux.values():
+            t[:, dst_page, :end] = t[:, src_page, :end]
 
     def chunk_view(
         self, layer_idx: int, page_idx: int,

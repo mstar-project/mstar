@@ -75,15 +75,17 @@ def test_a_hand_written_pool_is_refused_since_its_writes_and_reads_skip_the_cont
 
 def test_an_mla_pool_is_refused_by_its_layout(tmp_path):
     problems = _problems(_mla_llm(), _cfg(tmp_path, resources=FP8))
-    assert "resources.kv: quant stores the pool in fp8_e4m3, which its MLA pages don't store; they store bfloat16, " \
+    assert "resources.kv: quant stores the pool in fp8_e4m3, which its MLA pages don't store. They store bfloat16, " \
            "float16, float32, float64" in problems, problems
 
 
-def test_a_pool_of_full_and_sliding_layers_is_refused_by_its_layout(tmp_path):
+def test_a_pool_of_full_and_sliding_layers_is_left_to_its_readers(tmp_path):
+    """Each group's pages take the layer's scale rows, so the layout stores fp8 and only the attentions refuse."""
     windowed = _kv(local=Read(mask=Window(4), op=Attend(q_heads=8), layers={2}),
                    full=Read(mask=Causal(), op=Attend(q_heads=8), layers={0, 1, 3}))
     problems = _problems(_Declaring(windowed), _cfg(tmp_path, resources=FP8))
-    assert any("which its NHD pages in 2 groups don't store" in problem for problem in problems), problems
+    assert not any("don't store" in problem for problem in problems), problems
+    assert any("reads it in bfloat16, float16, float32, float64 only" in problem for problem in problems), problems
 
 
 def test_a_pool_stored_by_head_over_two_sp_ranks_is_refused_by_its_layout(tmp_path):
@@ -137,11 +139,16 @@ def test_qwen3_asrs_decoder_cache_is_refused_by_its_attention(tmp_path, monkeypa
              r"it in bfloat16, float16, float32, float64 only")
 
 
+def test_a_state_op_names_plain_formats_only_since_its_target_carries_no_scales():
+    with pytest.raises(ValueError, match=r"PagedNHD.kv_formats names \['fp8_e4m3'\], and a state op's target carries "
+                                         r"no scales"):
+        PagedNHD(kv_formats={"fp8_e4m3"})
+
+
 def test_a_state_op_that_misspells_a_format_fails_at_import():
-    assert PagedNHD(formats={"fp8_e4m3"}).formats == {"fp8_e4m3"}
-    with pytest.raises(ValueError, match=r"PagedNHD.formats names \['fp8_e4m'\], which are not KV formats. The "
+    with pytest.raises(ValueError, match=r"PagedNHD.kv_formats names \['fp8_e4m'\], which are not KV formats. The "
                                          r"formats are .*, fp8_e4m3"):
-        PagedNHD(formats={"fp8_e4m"})
+        PagedNHD(kv_formats={"fp8_e4m"})
 
 
 def test_a_declared_pool_read_by_flashinfer_on_fa2_validates_from_sm89(tmp_path, gpu):

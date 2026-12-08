@@ -240,6 +240,12 @@ class NodeResourceSpec(ABC):
         resource that requests don't size holds any number."""
         return None
 
+    def reserves_footprint(self, rebuilds: bool) -> bool:
+        """Whether every request reserves its whole footprint here at admission, given whether a node of the resource
+        rebuilds (`Model.rebuild_policies`): then more requests than `capacity_problem` allows wait at admission
+        rather than run short mid-decode. False by default."""
+        return False
+
     def prefix_variant(self, model_kwargs: dict) -> bytes | None:
         """What sets a request's KV on this resource apart from another's for the same
         tokens (a LongRoPE table picked per request), from the kwargs ``request_config``

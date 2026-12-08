@@ -1,7 +1,6 @@
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
-from functools import partial
 from typing import Literal
 
 import torch
@@ -10,7 +9,7 @@ from mstar.distributed.utils import kv_heads_of_rank
 from mstar.engine.resources.kv.keys import fingerprint
 from mstar.engine.resources.spec import PLAIN_STORAGE_DTYPES, require_unscaled_dtype
 
-# each plain format's name, as PagedNHD.formats lists it
+# each plain format's dtype, by the name PagedFormat.kv_formats lists it by
 PLAIN_FORMATS = {str(dtype).removeprefix("torch."): dtype for dtype in PLAIN_STORAGE_DTYPES}
 _E4M3_MAX = torch.finfo(torch.float8_e4m3fn).max
 
@@ -32,7 +31,7 @@ def require_format_names(names: Iterable[str] | None, where: str) -> frozenset[s
 class KVFormat(ABC):
     """How a pool stores its entries, decided once per pool.
 
-    ``name`` is the string ``PagedNHD.formats`` lists the format by. ``digest`` covers everything the stored bytes
+    ``name`` is the string ``PagedFormat.kv_formats`` lists the format by. ``digest`` covers everything the stored bytes
     depend on beyond the pool's geometry, and the pool's fingerprint hashes it.
     """
 
@@ -45,17 +44,6 @@ class KVFormat(ABC):
     @property
     @abstractmethod
     def digest(self) -> bytes: ...
-
-    @abstractmethod
-    def quantize(self, k: torch.Tensor, v: torch.Tensor, layer: int) -> tuple[torch.Tensor, torch.Tensor]:
-        """``layer``'s ``k`` and ``v`` ([tokens, KV heads, head_dim]) as the pool stores them: the rule every writer
-        is held to."""
-
-    @abstractmethod
-    def nhd_write(self, layer: int) -> Callable[..., None]:
-        """``layer``'s write into NHD pages, ``(pages, k, v, page_idx, cache_idx)``, which stores what `quantize`
-        gives. `KVCache` binds it once per layer. The writes sit with their kernels in kv/cache.py, which imports this
-        module, so each format imports its write when the cache asks for it."""
 
     @abstractmethod
     def nhd_read(self, attend: Callable[..., torch.Tensor]) -> Callable[..., torch.Tensor]:
@@ -74,21 +62,12 @@ class PlainKV(KVFormat):
 
     @property
     def name(self) -> str:
-        return next(name for name, dtype in PLAIN_FORMATS.items() if dtype == self.stored_dtype)
+        return str(self.stored_dtype).removeprefix("torch.")
 
     @property
     def digest(self) -> bytes:
-        # `fingerprint` hashes a dtype as these bytes, so a plain pool keeps its prefix keys
+        # the bytes `fingerprint` hashes a dtype as, so a plain pool's root is the one its dtype gives
         return str(self.stored_dtype).encode()
-
-    def quantize(self, k: torch.Tensor, v: torch.Tensor, layer: int) -> tuple[torch.Tensor, torch.Tensor]:
-        return k.to(self.stored_dtype), v.to(self.stored_dtype)
-
-    def nhd_write(self, layer: int) -> Callable[..., None]:
-        # a cast needs no scale, so the launch takes no argument for one, since Triton's launcher pays for each
-        from mstar.engine.resources.kv.cache import _kv_scatter_nhd_eager
-
-        return _kv_scatter_nhd_eager
 
     def nhd_read(self, attend: Callable[..., torch.Tensor]) -> Callable[..., torch.Tensor]:
         return attend
@@ -96,7 +75,8 @@ class PlainKV(KVFormat):
 
 @dataclass(frozen=True)
 class KVQuant:
-    """A deployment's choice to store a pool in a quantized ``format``, with K and V scales per layer and KV head.
+    """A deployment's choice to store a pool in a quantized ``format``, with K and V scales per KV head and per layer
+    of the pool, in the order of the Array's layers.
 
     The tables hold every KV head, so every rank hashes the same ``digest``.
     """
@@ -124,10 +104,11 @@ class KVQuant:
 
     @classmethod
     def from_yaml(cls, block: object, num_layers: int, num_kv_heads: int) -> "KVQuant":
-        """A ``resources.<key>.quant`` block, ``{format: ..., scales: unit | {path: ...}}``, for a pool of
-        ``num_layers`` layers and ``num_kv_heads`` unsharded KV heads. Raises a ValueError naming what is wrong."""
+        """The KVQuant a ``resources.<key>.quant`` block, ``{format: ..., scales: unit | {path: ...}}``, asks for,
+        on a pool of ``num_layers`` layers and ``num_kv_heads`` unsharded KV heads. Raises a ValueError naming what is
+        wrong."""
         if not isinstance(block, Mapping) or "format" not in block or block.keys() - {"format", "scales"}:
-            raise ValueError(f"quant takes `format` and `scales`, as {{format: fp8_e4m3, scales: unit}}; got {block!r}")
+            raise ValueError(f"quant takes `format` and `scales`, as {{format: fp8_e4m3, scales: unit}}. Got {block!r}")
         format, scales = block["format"], block.get("scales", "unit")
         if format not in KV_FORMATS:
             raise ValueError(f"quant.format is {format!r}, and the quantized formats are {', '.join(KV_FORMATS)}")
@@ -169,6 +150,8 @@ class Fp8KV(KVFormat):
 
     name = "fp8_e4m3"
     stored_dtype = torch.float8_e4m3fn
+    # the clamp before the cast, e4m3's largest finite value
+    bound = _E4M3_MAX
 
     def __init__(self, quant: KVQuant, tp_size: int, rank: int, device: torch.device, num_qo_heads: int):
         heads = kv_heads_of_rank(quant.k_scale.shape[1], tp_size, rank)
@@ -187,15 +170,9 @@ class Fp8KV(KVFormat):
         return self._digest
 
     def quantize(self, k: torch.Tensor, v: torch.Tensor, layer: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """``layer``'s ``k`` and ``v`` ([tokens, KV heads, head_dim]) as the pool stores them: the rule every writer
+        is held to."""
         return _to_e4m3(k, self.k_scale[layer]), _to_e4m3(v, self.v_scale[layer])
-
-    def nhd_write(self, layer: int) -> Callable[..., None]:
-        from mstar.engine.resources.kv.cache import _kv_scatter_nhd_quant_eager
-
-        return partial(
-            _kv_scatter_nhd_quant_eager, k_scale=self.k_scale[layer], v_scale=self.v_scale[layer], bound=_E4M3_MAX,
-            quantize=partial(self.quantize, layer=layer),
-        )
 
     def nhd_read(self, attend: Callable[..., torch.Tensor]) -> Callable[..., torch.Tensor]:
         def folded(q, label, kv_cache_layer, layer_idx=None):

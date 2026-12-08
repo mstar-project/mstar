@@ -1174,7 +1174,8 @@ class TensorCommunicationManager(ABC):
         dims = tuple(first.shape)
         host = None
         if host_rows is not None:
-            buf = host_rows.buffers.get(name)
+            # None for a buffer a span cuts: its host rows are the uncut ones
+            buf = host_rows.get(name)
             if (
                 torch.is_tensor(buf) and buf.device.type == "cpu"
                 and buf.dim() == len(dims) and buf.dtype == first.dtype

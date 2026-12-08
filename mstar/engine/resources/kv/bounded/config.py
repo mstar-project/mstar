@@ -20,6 +20,7 @@ from mstar.engine.resources.step import ResourceStep
 
 if TYPE_CHECKING:
     from mstar.engine.resources.base import Resource
+    from mstar.engine.resources.sequence_shard import SeqShardSpec
 
 
 class SinkWindow(NamedTuple):
@@ -50,6 +51,9 @@ class BoundedKVConfig:
     # None is its nodes' common dtype (``EngineResourceInfo.resolve_dtype``), settled
     # when the resource is built
     dtype: torch.dtype | None = None
+    # attention on a float32 cache in IEEE fp32 rather than TF32, where ``attend`` is given no ``ieee``; None is IEEE
+    # exactly when the settled dtype is float32, for a cache declared in its nodes' dtype
+    ieee: bool | None = False
     # A step's tokens join the stream last-first. Only for attention that
     # ignores key order, where it decides which of the oldest step's tokens are
     # evicted first: Step-Audio2's flow decoder keeps the front of each chunk.
@@ -116,6 +120,12 @@ class BoundedKVSpec(NodeResourceSpec):
         from mstar.engine.resources.kv.bounded.manager import BoundedKVManager
 
         return BoundedKVManager
+
+    def split_step_refusals(
+        self, node: str, shard: "SeqShardSpec", tp: int, sp: int, specs: Mapping[str, NodeResourceSpec],
+    ) -> list[str]:
+        return [f"bounded KV {self.resource_key!r} takes no split steps, so node {node!r} can't split them: run it on "
+                "TP ranks alone"]
 
     def capacity_problem(
         self, requests: int, request: ResourceReqConfig | None, axis_sizes: Sequence[Mapping[str, int]] = (),

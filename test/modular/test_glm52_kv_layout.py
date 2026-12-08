@@ -1,5 +1,5 @@
 """GLM-5.2 lays out its one paged label, so the preprocess worker and the conductor hold
-each request to the context its prompt leaves (``docs/adding_models.rst``, Paged KV layouts)."""
+each request to the context its prompt leaves (``docs/mintlify/contributing/state-contract.mdx#paged-kv``)."""
 
 from __future__ import annotations
 
@@ -13,7 +13,8 @@ from test_kv_layout_intake import _Comm, _preprocess, _ScriptDoneError
 
 import mstar.conductor.conductor as conductor_mod
 from mstar.conductor.conductor import Conductor
-from mstar.model.glm52.config import KV_RESOURCE
+from mstar.engine.state.adapters import node_resources
+from mstar.model.glm52.config import KV
 from mstar.model.glm52.glm52_model import Glm52Model
 from mstar.utils.ipc_format import ConductorMessage, ConductorMessageType, NewRequestConductor, SetupDone
 from mstar.validation.resources import _undeclared_pools, _unknown_prefix_walks
@@ -62,7 +63,7 @@ def _dispatched(sent: list):
 def test_every_paged_label_is_declared_at_load(kwargs):
     model = _model(**kwargs)
 
-    assert list(_undeclared_pools(model.get_node_resources(), model)) == []
+    assert list(_undeclared_pools(node_resources(model), model)) == []
     assert list(_unknown_prefix_walks(model)) == []
 
 
@@ -87,7 +88,7 @@ def test_the_kv_pool_holds_exactly_the_window(kwargs):
     # the conductor sizes requests by the pool's max_seq_len, so it must be the window the
     # submodule's preprocess guard holds contexts to
     model = _model(**kwargs)
-    [kv] = [spec for spec in model.get_node_resources() if spec.resource_key == KV_RESOURCE]
+    [kv] = [spec for spec in node_resources(model) if spec.resource_key == KV]
     assert kv.config.max_seq_len == model.context_limit()
 
 
@@ -115,3 +116,35 @@ def test_max_tokens_past_the_window_its_prompt_leaves_is_a_400(tmp_path, monkeyp
     assert [body.status for body in failed] == ([400] if past else []), f"max_tokens {fits + past}"
     if not past:
         _dispatched(sent)
+
+
+_MTP = pytest.mark.parametrize(
+    "kwargs", [{}, {"dsa_long_context": True, "max_seq_len": 8192}], ids=["dense", "dsa"],
+)
+
+
+@_MTP
+@pytest.mark.parametrize("asked", [False, True], ids=["no_max_tokens", "max_tokens"])
+def test_under_mtp_a_request_runs_to_the_room_two_verify_blocks_leave(tmp_path, monkeypatch, kwargs, asked):
+    """MTP decode stops two verify blocks short of the window. A request that names no max_tokens is capped there,
+    at the most a max_tokens may ask, so its reply ends on its count ("length") and not on the device's stop short
+    of a cap the window sized ("stop")."""
+    model = _model(mtp_num_draft_tokens=3, **kwargs)
+    room = model.context_limit() - 2 * 4 + 1 - PROMPT
+    request_kwargs = {"max_output_tokens": room} if asked else {}
+
+    new_request = _dispatched(_conduct(model, _preprocess(model, request_kwargs), tmp_path, monkeypatch))
+
+    assert new_request.request_info.max_tokens == room
+    # the prefill emits the first token
+    assert new_request.loop_caps["decode_loop"] == room - 1
+
+
+@_MTP
+def test_under_mtp_a_max_tokens_past_the_room_is_a_400(kwargs):
+    """process_prompt refuses it, in the data worker, rather than the reply being cut short of it."""
+    model = _model(mtp_num_draft_tokens=3, **kwargs)
+    room = model.context_limit() - 2 * 4 + 1 - PROMPT
+
+    with pytest.raises(ValueError, match=f"GLM-5.2 with MTP emits at most {room} tokens"):
+        model.process_prompt("hello", ["text"], ["text"], max_output_tokens=room + 1)

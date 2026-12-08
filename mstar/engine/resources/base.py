@@ -162,6 +162,16 @@ class CachedLease:
     lent: list[int]
 
 
+@dataclass
+class CachedSnapshot:
+    """Rank 0's lease of the recurrent state under a stream's cached prefix, which a TP follower takes as given:
+    the snapshot ``slot`` (None where none fits), the ``tokens`` it restores and the KV cache's ``hit`` it was cut
+    from."""
+    slot: int | None
+    tokens: int
+    hit: int
+
+
 class Residency(IntEnum):
     """Where a request's state on a node is: on the device, copied to the host, or dropped for a rebuild
     from its ids. Ordered by how far the state is from the device."""
@@ -238,6 +248,17 @@ class Resource(ResidentHooks, ABC):
 
     def can_capture(self) -> bool:
         return True
+
+    def can_capture_step(self, step) -> bool:
+        """Whether a graph captured over ``step``, this resource's part of a declared step, replays as it ran:
+        `can_capture`, unless the answer depends on the step."""
+        return self.can_capture()
+
+    @property
+    def deferred_bytes(self) -> int:
+        """Device memory this resource keeps free for tensors it holds none of at load, which the capture plan
+        leaves out of what it gives graphs."""
+        return 0
 
     # this resource's key among the engine's resources, set by `build_resource`
     resource_key: str | None = None
@@ -359,13 +380,16 @@ class Resource(ResidentHooks, ABC):
         """Called for a walk the cache served whole, since that walk never admits or commits."""
         return
 
-    def lease_cached_prefix(self, rid: str, node_name: str, graph_walk: str) -> CachedLease | None:
-        """On rank 0 of a TP node, lease the request's cached prefix as its step is sent and
-        return the lease, or None."""
+    def lease_cached_prefix(
+        self, rid: str, node_name: str, graph_walk: str,
+    ) -> CachedLease | CachedSnapshot | None:
+        """On rank 0 of a TP node, lease the request's cached prefix and return the lease, or None. It leases
+        when the micro scheduler measures a chunkable row (`Engine.unserved_len`), or else when the step is sent;
+        the send then gets back the lease taken first."""
         return None
 
     def adopt_cached_prefix(
-        self, rid: str, node_name: str, graph_walk: str, lease: CachedLease, caught_up: bool,
+        self, rid: str, node_name: str, graph_walk: str, lease: CachedLease | CachedSnapshot, caught_up: bool,
     ) -> bool:
         """On a TP follower, take rank 0's ``lease``. False until this rank holds its pages too, and
         raises if it still lacks them once ``caught_up``."""

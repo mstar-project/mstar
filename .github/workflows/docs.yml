@@ -3,21 +3,35 @@ name: Docs
 on:
   push:
     branches: [main]
+  pull_request:
     paths:
       - "docs/**"
-      - "mstar/**"
-      - "pyproject.toml"
       - ".github/workflows/docs.yml"
   workflow_dispatch:
 
-# Builds the Sphinx site and publishes it to this repo's own gh-pages branch,
-# served as a GitHub Pages project page at https://mstar-project.github.io/mstar/.
-# Uses the built-in GITHUB_TOKEN — no deploy key or PAT to own, rotate, or expire.
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  build-and-publish:
+  validate-mintlify:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Validate Mintlify pages and links
+        working-directory: docs/mintlify
+        run: |
+          npx --yes mint@4.2.1184 validate
+          npx --yes mint@4.2.1184 broken-links --check-anchors
+
+  publish-redirects:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: write
+    concurrency: publish-docs-redirects
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -25,29 +39,18 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-          cache: pip
 
-      - name: Install build dependencies
-        run: |
-          python -m pip install --upgrade pip
-          # CPU-only torch: the API autosummary imports the package, and conf.py
-          # deliberately does not mock torch (PEP 604 annotations break under mocks).
-          pip install torch==2.10.0 torchvision==0.25.0 torchaudio==2.10.0 \
-            --index-url https://download.pytorch.org/whl/cpu
-          # Base install only; GPU-only model extras (flashinfer, transformers, ...)
-          # are not needed for the narrative docs. Modules that import them at module
-          # scope yield autosummary stub pages, which is acceptable for the first site.
-          pip install -e .
-          pip install -r docs/requirements.txt
-
-      - name: Build HTML
-        run: sphinx-build -b html docs docs/_build/html
+      - name: Build redirects
+        env:
+          # unset: https://docs.m-star.org; a MINTLIFY_URL repository variable overrides it
+          MINTLIFY_URL: ${{ vars.MINTLIFY_URL }}
+        run: python scripts/docs/redirect_site.py redirect-site
 
       - name: Publish to gh-pages
-        if: github.ref == 'refs/heads/main'
         uses: peaceiris/actions-gh-pages@v4
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
-          publish_dir: ./docs/_build/html
+          publish_dir: ./redirect-site
           publish_branch: gh-pages
+          keep_files: false
           commit_message: "docs: publish ${{ github.sha }}"

@@ -186,23 +186,29 @@ def test_shipped_yaml_caps_requests_at_what_the_caches_hold(name):
 
 
 def test_a_cap_past_either_cache_is_refused():
+    """With host pages, as the shipped configs give both caches, a request is admitted on its prompt and can run
+    short, so the caches hold the cap's requests at full length."""
     model = _make_model()
     cap = WhisperModel.MAX_CONCURRENT_REQUESTS
+
+    def resources(**caches):
+        keys = (KV_CACHE, CROSS_KV_CACHE)
+        return {"resources": {key: {"cpu_offload_pages": 128, **caches.get(key, {})} for key in keys}}
+
     with pytest.raises(ValueError, match=f"resources.{KV_CACHE} "):
-        model.validate_config_yaml({"max_concurrent_requests": cap + 1}, "x.yaml")
-    roomy_self_kv = {"resources": {KV_CACHE: {"max_num_pages": 4096}}}
+        model.validate_config_yaml({"max_concurrent_requests": cap + 1, **resources()}, "x.yaml")
+    roomy_self_kv = resources(**{KV_CACHE: {"max_num_pages": 4096}})
     with pytest.raises(ValueError, match=CROSS_KV_CACHE):
         model.validate_config_yaml({"max_concurrent_requests": cap + 1, **roomy_self_kv}, "x.yaml")
     # the old 192-page context cache: 16 requests need 16 x 12 pages and the sink
-    old = {"resources": {CROSS_KV_CACHE: {"max_num_pages": 192}}}
+    old = resources(**{CROSS_KV_CACHE: {"max_num_pages": 192}})
     with pytest.raises(ValueError, match="need 193 pages"):
         model.validate_config_yaml({"max_concurrent_requests": 16, **old}, "x.yaml")
     model.validate_config_yaml({"max_concurrent_requests": 15, **old}, "x.yaml")
     # smaller pages: more of them per request
     with pytest.raises(ValueError, match=f"resources.{KV_CACHE} "):
-        model.validate_config_yaml(
-            {"max_concurrent_requests": cap, "resources": {KV_CACHE: {"page_size": 64}}}, "x.yaml",
-        )
+        small_pages = resources(**{KV_CACHE: {"page_size": 64}})
+        model.validate_config_yaml({"max_concurrent_requests": cap, **small_pages}, "x.yaml")
 
 
 def test_a_cap_past_the_decoder_states_slots_is_refused():

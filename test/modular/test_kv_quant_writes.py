@@ -22,9 +22,10 @@ from mstar.engine.state import Array, ArrayStep, Attend, Causal, KVEntry, Read
 from mstar.engine.state.adapters import StateSetup, _resolve, build_handle
 from mstar.engine.state.state_op import bind_state_ops
 from mstar.model.components.qwen3_lm import qk_norm_rope_attend
+from mstar.platforms import current_platform
 
 requires_fp8_cuda = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() < (8, 9),
+    not torch.cuda.is_available() or not current_platform.has_cuda_capability(8, 9),
     reason="Triton casts to e4m3 from compute capability 8.9",
 )
 
@@ -123,6 +124,21 @@ def test_the_triton_scatter_stores_exactly_the_bytes_fp8kv_quantize_gives(heads,
     assert torch.equal(stored_v, expected_v), f"{int((stored_v != expected_v).sum())} V bytes differ from the rule"
 
 
+def test_a_pool_of_full_and_sliding_layers_stores_each_layer_with_its_own_scales():
+    cfg = PagedKVConfig(num_layers=LAYERS, num_kv_heads=2, head_dim=16, max_seq_len=64, max_num_pages=PAGES,
+                        page_size=PAGE)
+    cfg.keep_window(PAGE, (1,))
+    assert len(cfg.groups) == 2
+    fmt = _fp8(2)
+    cache = KVCache(cfg, torch.device("cpu"), format=fmt)
+    k, v = _edges(5, 2, 16), _edges(5, 2, 16).flip(0)
+    page, slot = torch.tensor([1, 1, 1, 2, 2]), torch.tensor([0, 1, 3, 0, 2])
+    for layer in range(LAYERS):
+        cache.write_tokens(layer, k, v, page, slot)
+        stored = _stored_bytes(cache, layer, page, slot)
+        assert all(map(torch.equal, stored, _quantized_bytes(fmt, k, v, layer))), f"layer {layer} took other scales"
+
+
 # Qwen3's fused norm, RoPE and KV write
 
 HEADS, DIM, TOKENS = 2, 8, 3
@@ -164,13 +180,18 @@ def _handle(cache):
     return handle
 
 
-@pytest.mark.parametrize("fmt, fused", [(PlainKV(torch.bfloat16), True), (_fp8(HEADS), False)], ids=["plain", "fp8"])
-def test_qwen3s_fused_write_takes_a_plain_cuda_pool_and_leaves_an_fp8_one_to_its_reference(fmt, fused):
-    cache = SimpleNamespace(layout=KVLayout.NHD, format=fmt, device=torch.device("cuda"), layer_view=lambda i: None)
-    handle = _handle(cache)
-    assert ("qk_norm_rope_attend" in handle.fused_ops) is fused, (
-        "the fused kernel would write an fp8 pool with no scale" if not fused else "a plain pool lost the fused write"
-    )
+def test_qwen3s_fused_write_takes_a_plain_cuda_pool():
+    cache = SimpleNamespace(layout=KVLayout.NHD, format=PlainKV(torch.bfloat16), device=torch.device("cuda"),
+                            layer_view=lambda i: None)
+    assert "qk_norm_rope_attend" in _handle(cache).fused_ops, "a plain pool lost the fused write"
+
+
+def test_no_fused_write_takes_an_fp8_pool():
+    """A fused op's target carries no scales, so every op leaves an fp8 pool to its reference."""
+    cache = SimpleNamespace(layout=KVLayout.NHD, format=_fp8(HEADS), device=torch.device("cuda"),
+                            layer_view=lambda i: None)
+    fused = _handle(cache).fused_ops
+    assert not fused, f"{sorted(fused)} would write an fp8 pool with no scale"
 
 
 def test_qwen3s_reference_stores_its_rotated_k_quantized_on_an_fp8_pool():

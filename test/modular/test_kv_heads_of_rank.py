@@ -1,8 +1,9 @@
 """A TP rank's K/V projections load exactly the KV heads `kv_heads_of_rank` gives that rank.
 
-Anything kept per KV head is sliced with `kv_heads_of_rank`. A projection that loaded other heads would pair each
-head's K and V with another head's entry. With fewer ranks than KV heads, each rank loads a block of heads. With
-more, a block of consecutive ranks loads one head.
+The K/V weight loaders and LoRA's `slice_rows` take a rank's KV heads from `kv_heads_of_rank`, and so do the fp8
+scales the next PR adds. A loader that took other heads would pair each head's K and V with another head's scales.
+With fewer ranks than KV heads, each rank loads a block of heads. With more, a block of consecutive ranks loads one
+head.
 """
 
 from functools import partial

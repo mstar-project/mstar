@@ -3,32 +3,68 @@ title: "MiniMax-H3"
 description: "Generate a video with sound and optional first and last keyframes."
 ---
 
-MiniMax-H3 generates video with audio from a prompt and optional first and last keyframes. Its shipped sequence-parallel layouts need a 141 GB GPU on rank 0, where the conditioner and denoiser share about 117 GiB.
+import { RecipeSummary } from "/snippets/recipe-summary.jsx";
+import { DeployCommand } from "/snippets/deploy-command.jsx";
+import { modelCards } from "/snippets/model-cards-data.jsx";
+import { ModelGraphFigure } from "/snippets/fig-model-graph.jsx";
 
-## Install and start {#serve}
+<RecipeSummary models={modelCards} page="/models/minimax-h3" />
 
-The video generation endpoint uses `ffmpeg` to mux the AAC track and `ffprobe` to check a requested frame rate. The model accepts only 24 fps.
+MiniMax-H3 generates video with audio from a prompt and optional [first and last keyframes](#keyframes).
 
-### `minimax_h3` {#run-minimax-h3}
+<Warning>
+The default config and the other sequence-parallel configs need a 141 GB GPU, such as an H200, as GPU 0 (rank 0). It holds the whole denoiser and the Qwen3-VL-32B prompt encoder, about 117 GiB.
+</Warning>
 
-Text, image → video, audio. The default `minimax_h3.yaml` uses 4 GPUs. Beta. The [weights](https://huggingface.co/MiniMaxAI/MiniMax-H3) use the [MiniMax H3 Community License](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE).
+<ModelGraphFigure
+  nodes={[
+    { name: "text_encoder", role: "enc", walks: [{ name: "encode_text" }, { name: "encode_keyframes" }] },
+    { name: "vae_encoder", role: "enc", walks: [{ name: "encode_keyframes" }] },
+    { name: "dit", role: "llm",
+      walks: [{ name: "generate_av", loop: "once per step" }, { name: "generate_video", loop: true },
+        { name: "generate_audio", loop: true }, { text: "3 more for keyframes" }] },
+    { name: "vae_decoder", role: "dec",
+      walks: [{ name: "generate_av", out: "video" }, { name: "generate_video", out: "video" },
+        { text: "2 more for keyframes" }] },
+    { name: "audio_decoder", role: "dec",
+      walks: [{ name: "generate_av", out: "audio" }, { name: "generate_audio", out: "audio" },
+        { text: "2 more for keyframes" }] },
+  ]}
+  edges={[
+    { from: "text_encoder", to: "dit", kind: "signal" },
+    { from: "vae_encoder", to: "dit", kind: "signal" },
+    { from: "dit", to: "vae_decoder" },
+    { from: "dit", to: "audio_decoder" },
+  ]}
+/>
 
-The SP2 video deployment ran on two H200 GPUs. [PR #1155](https://github.com/mstar-project/mstar/pull/1155).
+## Deploy {#serve}
 
-```bash
-uv pip install --torch-backend=auto "mstar-ai[all]"
-mstar serve minimax_h3
-```
+`/v1/videos/generations` muxes the sound into the MP4 as an AAC track with the `ffmpeg` binary. Without it, that route returns the video without sound. The native API doesn't need it. The model accepts only 24 fps.
 
-[Send the request](#generate-video).
+<a id="run-minimax-h3"></a>
+<a id="configs"></a>
+
+<DeployCommand extra="all" request="generate-video" checkpoints={[
+  {"key": "minimax_h3", "label": "MiniMax-H3", "anchor": "run-minimax-h3", "weights": "https://huggingface.co/MiniMaxAI/MiniMax-H3", "note": "The MiniMax H3 Community License limits where and how the weights may be used.",
+   "configs": [
+     {"file": "minimax_h3.yaml", "gpus": 4, "name": "SP4"},
+     {"file": "minimax_h3_sp8.yaml", "gpus": 8, "name": "SP8", "use": "The lowest latency per clip."},
+     {"file": "minimax_h3_sp2.yaml", "gpus": 2, "name": "SP2", "use": "Two 141 GB GPUs."},
+     {"file": "minimax_h3_2gpu.yaml", "gpus": 2, "name": "Without SP", "layout": "One GPU runs every denoise step", "use": "Comparing against the reference implementation, and short clips at reduced resolution."}]}
+]} />
+
+In the SP configs the video decoder runs in the DiT's SP group on an independent sequence shard, and each rank decodes a share of the clips between denoise steps. `minimax_h3_sp2.yaml` was tested on two H200s ([#1155](https://github.com/mstar-project/mstar/pull/1155)).
+
+To time clips on your GPUs, use the [benchmark client](https://github.com/mstar-project/mstar/blob/main/benchmark/minimax_h3/bench_video.py).
+
+[Choose a layout](/serving#placement) explains what each layout does.
 
 ## Send a request {#request}
 
-Run either client example in a second terminal after `/health` returns 200.
-
 ### Generate a clip {#generate-video}
 
-The native response carries separate MP4 and PCM tracks. The SDK wraps PCM in a WAV file.
+The native response carries an MP4 track and a raw PCM track: 16-bit, 32 kHz, stereo, interleaved. The SDK wraps the PCM in a WAV file.
 
 **Python SDK**
 
@@ -68,20 +104,51 @@ with open("clip.mp4", "wb") as file:
 '
 ```
 
-## Deployment configs {#configs}
+### Animate between keyframes {#keyframes}
 
-| File | GPUs | Parallelism | When to use |
-|---|---|---|---|
-| `configs/minimax_h3.yaml` | 4 | `sp_size: 4` | Default. |
-| `configs/minimax_h3_sp8.yaml` | 8 | `sp_size: 8` | Lowest latency per clip. |
-| `configs/minimax_h3_sp2.yaml` | 2 | `sp_size: 2` | Two 141 GB GPUs. |
-| `configs/minimax_h3_2gpu.yaml` | 2 | none | Parity runs and short clips at reduced resolution; one GPU runs every step. |
+Send the first frame as `first.png` and the last as `last.png`. `keyframe_anchors` names the end of the clip each image fixes, in the order the images are sent. It defaults to `["first", "last"]` for two images and `["first"]` for one. Send one image with `["last"]` to fix only the end.
 
-In the SP configs the video decoder runs in the DiT's SP group on an independent sequence shard, and each rank decodes a share of the clips between denoise steps.
+**Python SDK**
 
-On the earlier sequence-parallel implementation, a 1344×768 clip took 76.8 s on four H200s and 39.4 s on eight. These are medians of three text-only requests after warmup, one at a time, with 124 frames, 49 DiT forwards and seed 0. The measurements predate moving the DiT and decoder onto the sequence shard. [Benchmark client](https://github.com/mstar-project/mstar/blob/main/benchmark/minimax_h3/bench_video.py)
+```python
+from pathlib import Path
+from mstar import MStarClient
 
-To use an alternative, pass `--config configs/<file>` after the launcher name. From a wheel installation, [copy the shipped YAML](/serving#custom-configs) and pass its local path.
+client = MStarClient("http://localhost:8000")
+reply = client.generate(
+    text='A train crosses a stone bridge in mountain fog.',
+    images=['first.png', 'last.png'],
+    input_modalities=('image', 'text'),
+    output_modalities=('video', 'audio'),
+    keyframe_anchors=['first', 'last'],
+)
+reply.audio.to_wav("reply.wav")
+Path("clip.mp4").write_bytes(next(part["bytes"] for part in reply.raw if part["modality"] == "video"))
+```
+
+**curl**
+
+```bash
+curl -fsS http://localhost:8000/generate \
+  --form-string 'text=A train crosses a stone bridge in mountain fog.' \
+  -F files=@first.png \
+  -F files=@last.png \
+  --form-string input_modalities=image,text \
+  --form-string output_modalities=video,audio \
+  --form-string streaming=false \
+  --form-string 'model_kwargs={"keyframe_anchors":["first","last"]}' \
+  | python3 -c '
+import base64, json, sys
+
+outputs = json.load(sys.stdin)["outputs"]
+with open("reply.pcm", "wb") as file:
+    for chunk in outputs["audio"]:
+        file.write(base64.b64decode(chunk["data"]))
+with open("clip.mp4", "wb") as file:
+    for chunk in outputs["video"]:
+        file.write(base64.b64decode(chunk["data"]))
+'
+```
 
 ## Settings and defaults {#options}
 
@@ -92,22 +159,22 @@ To use an alternative, pass `--config configs/<file>` after the launcher name. F
 | `num_inference_steps` | 50 | 2 to 201 sigma points. The default runs 49 denoiser forwards. |
 | `flow_shift`, `audio_flow_shift` | 12, 3 | Positive shifts for the video and audio schedules. |
 
-Set the following deployment options under `model_kwargs` in the config. The SP configs set `compile: true`, `vae_tile_batch: 28` and `vae_compile: true`.
+Set the following deployment options under `model_kwargs` in the config. The default `minimax_h3.yaml` and the other SP configs override three of them: `compile: true`, `vae_tile_batch: 28` and `vae_compile: true`.
 
-| Knob | Default | Effect |
+| Knob | If unset | Effect |
 |---|---|---|
-| `compile` | `false` | Compile the DiT blocks, one graph per row bucket. On H200 at SP2, a new bucket took 5–8 s to compile mid-request. Buckets count against `MSTAR_RECOMPILE_LIMIT` (default 84): past half of it a new bucket runs partly eager, past all of it fully eager. |
+| `compile` | `false` | Compile the DiT blocks, one graph per row bucket. On H200 at SP2, a new bucket took 5 to 8 s to compile mid-request. Buckets count against `MSTAR_RECOMPILE_LIMIT` (default 84): past half of it a new bucket runs partly eager, past all of it fully eager. |
 | `row_bucket` | 256 with `compile`, else 1 | Packed rows pad up to a multiple of this and of the SP size. |
-| `vae_tile_batch` | `1` | 256-pixel tiles per decoder call; 28 is one 768p clip. |
+| `vae_tile_batch` | `1` | 256-pixel tiles per decoder call. 28 is one 768p clip. |
 | `vae_compile` | `false` | Compile the decoder blocks, one graph per tile batch. One H200 decoded its share of a 768p clip in 2.1 s compiled and 3.2 s eager. |
 | `max_packed_rows` | `131072` | Ceiling on prompt, keyframe, audio and video rows. Larger requests are a 400. |
 | `max_prompt_tokens` | text encoder positions (262,144) | Lower prompt cap, keyframe tokens included. |
 
-`backend: sdpa` on the `dit_attn` and `refiner_attn` resources runs the reference's attention kernel; without it FlashInfer runs.
+`backend: sdpa` on the `dit_attn` and `refiner_attn` resources runs the reference's attention kernel. Without it, FlashInfer runs.
 
 ## Limits {#limits}
 
 - One request per denoise step: `max_batch_size` other than 1 is refused at load.
-- A prompt that contains Qwen's vision tokens is a 400, and so is a keyframe outside 1:4 to 4:1. The exception is a request that sets `height` and `width`: its first (or only) keyframe is resized to them.
+- A prompt that contains Qwen's vision tokens gets a 400, and so does a keyframe outside 1:4 to 4:1. The exception is a request that sets `height` and `width`: its first (or only) keyframe is resized to them.
 - `backend: sdpa` on `dit_attn` is refused on SP ranks, which is every shipped config but `minimax_h3_2gpu.yaml`.
 - Not ported: `Ref2VA`, the H3-Context-IR prompt rewriter and the 2K regenerator. No accelerator-graph capture and no tensor parallelism.

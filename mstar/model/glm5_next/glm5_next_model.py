@@ -5,6 +5,7 @@ import logging
 from collections.abc import Mapping
 from pathlib import Path
 from types import MappingProxyType
+from typing import Any
 
 import torch
 from jinja2 import TemplateError
@@ -12,33 +13,27 @@ from jinja2 import TemplateError
 from mstar.communication.tensors import NameToTensorList
 from mstar.conductor.request_info import FINAL_PREFILL
 from mstar.engine.precision import NodePrecision
-from mstar.engine.resources import (
-    AttentionConfig,
-    AttentionSpec,
-    AttnBackend,
-    KVLayout,
-    KVSpec,
-    NodeResourceSpec,
-    PagedKVConfig,
-    ResourceReqConfig,
-    SamplerSpec,
-    SamplingReqConfig,
-)
-from mstar.engine.resources.linear_attn.config import (
-    LinearAttnBackend,
-    LinearAttnConfig,
-    LinearAttnSpec,
-    LinearAttnVariant,
-)
-from mstar.engine.resources.recurrent.config import (
-    DeltaNetGeometry,
-    RecurrentBlockConfig,
-    RecurrentStateConfig,
-    RecurrentStateSpec,
+from mstar.engine.state import (
+    PREFILL_CHUNK_TOKENS,
+    Array,
+    Causal,
+    Entry,
+    KimiDelta,
+    KPoolTopK,
+    LatentAttend,
+    LatentEntry,
+    Layout,
+    Read,
+    Sampler,
+    SampleSettings,
+    Selected,
+    Span,
+    TensorType,
+    Value,
 )
 from mstar.graph.base import GraphEdge, GraphNode, GraphSection, Loop, TensorPointerInfo
-from mstar.graph.special_destinations import EMIT_TO_CLIENT
-from mstar.model.base import KVLabel, LabelLayout, Model, ProcessPromptOutput, Span, WalkStep
+from mstar.graph.special_destinations import EMIT_TO_CLIENT, EMPTY_DESTINATION
+from mstar.model.base import KVLabel, Model, PrefixKeys, ProcessPromptOutput, WalkStep
 from mstar.model.components.request_kwargs import (
     SAMPLING_KEYS,
     generation_config_dir,
@@ -46,23 +41,30 @@ from mstar.model.components.request_kwargs import (
 )
 from mstar.model.glm5_next.config import (
     ATTN,
+    COUNT,
+    INDEX_KEYS,
     KDA,
     KDA_STATE,
     KV_CACHE,
-    MTP_DRAFT,
-    MTP_HIDDEN,
+    MTP_SEED,
+    PROMPT_LEN,
     SAMPLER,
+    TOPK,
     Glm5NextModelConfig,
 )
 from mstar.model.multimodal import TEXT, PromptPart, chat_turns
-from mstar.model.submodule_base import NodeSubmodule
+from mstar.model.submodule_base import ChunkingPolicy, NodeSubmodule
 from mstar.model.utils import (
     ByteLevelTextOutput,
     capture_ladder,
+    check_kv_pools_fit,
     check_loaded,
     load_snapshot_tokenizer,
+    long_context_kwargs,
+    mtp_output_room,
     process_weights_after_loading,
     read_fp8_block_quant_config,
+    refuse_past_mtp_room,
     resolve_checkpoint,
 )
 from mstar.utils.generation_kwargs import normalize_generation_kwargs
@@ -83,6 +85,7 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
     DECODE_LOOP = "decode_loop"
     # the conductor builds the fused-MoE align op before spawning the workers
     prebuild_fused_moe = True
+    INTERNAL_KWARGS = (PROMPT_LEN,)
     # the checkpoint's sampling defaults, under whatever a request sets (set by
     # `__init__`; a model built without it takes the published recipe)
     sampling_defaults: Mapping[str, object] = DEFAULT_SAMPLING
@@ -96,30 +99,27 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
         self.cache_dir = cache_dir
         checkpoint_path = kwargs.get("checkpoint_path")
         self.model_path_hf = checkpoint_path or model_path_hf
+        # the checkpoint the LLM's weights loaded from, which the prefix cache's root names
+        self._checkpoint_dir: str | None = None
         self._config_variant = kwargs.get("config_variant", "full")
         if self._config_variant == "reduced":
             self.config = Glm5NextModelConfig.reduced()
         elif self._config_variant == "reduced_fp8":
             self.config = Glm5NextModelConfig.reduced_fp8()
+        elif self._config_variant == "reduced_long_context":
+            self.config = Glm5NextModelConfig.reduced_long_context()
         else:
             self.config = Glm5NextModelConfig()
-        if kwargs.get("dsa_long_context", False):
-            # rather than serve a long context densely
-            raise NotImplementedError(
-                "dsa_long_context needs the k-pool DSA path, which this build does not serve; "
-                "serve within index_topk (2048), where dense MLA is exact DSA"
-            )
         if "moe_quant_kernel" in kwargs:
             self.config.moe_quant_kernel = str(kwargs["moe_quant_kernel"])
         if "mtp_num_draft_tokens" in kwargs:
             k = kwargs["mtp_num_draft_tokens"]
-            # the cache rows are max_seq_len * (k + 1), and a prompt leaves two verify blocks of
-            # index_topk free: k must leave room for both
+            # a prompt leaves two verify blocks of the context free: k must leave room for both
             if (isinstance(k, bool) or not isinstance(k, int) or k < 0
-                    or self.config.index_topk - 2 * (k + 1) < 1):
+                    or self.config.context_limit - 2 * (k + 1) < 1):
                 raise ValueError(
                     f"mtp_num_draft_tokens must be an integer from 0 (off) to "
-                    f"{(self.config.index_topk - 3) // 2}, got {k!r}")
+                    f"{(self.config.context_limit - 3) // 2}, got {k!r}")
             self.config.mtp_num_draft_tokens = k
         if "prefill_graphs" in kwargs:
             # bool("false") is True
@@ -130,6 +130,12 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
         if kwargs.get("prefill_capture_batch_sizes") is not None:
             self.config.prefill_capture_batch_sizes = capture_ladder(
                 "prefill_capture_batch_sizes", kwargs["prefill_capture_batch_sizes"])
+        if long_context_kwargs(kwargs):
+            # Contexts past index_topk through the k-pool indexer and sparse MLA, a long prompt prefilled in chunks
+            # (get_chunking_policies). Captured prefill buckets take a prompt's first chunk; the rest runs eager.
+            self.config.dsa_long_context = True
+            self.config.max_seq_len = int(kwargs.get("max_seq_len", self.config.max_seq_len))
+        self.config.check_long_context()
         # Requests that may hold KDA state at once (the decode batch cap). The
         # pool holds one more slot, its sink; a serve YAML sets the pool's
         # size, sink included, under ``resources: kda_state: {max_slots: N}``.
@@ -152,94 +158,103 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
         return self._tokenizer
 
     # -------------------------------------------------------------------
-    # Model ABC: KV cache config
+    # Model ABC: state
     # -------------------------------------------------------------------
 
-    def get_node_resources(self) -> list[NodeResourceSpec]:
-        """The LLM node's five resources."""
-        num_kv_layers = len(self.config.full_attn_layer_indices) + (
-            1 if self.config.mtp_num_draft_tokens > 0 else 0
-        )
-        kda_blocks = DeltaNetGeometry(
-            num_k_heads=self.config.linear_num_heads,
-            num_v_heads=self.config.linear_num_heads,
-            head_k_dim=self.config.linear_head_dim,
-            head_v_dim=self.config.linear_head_dim,
-            conv_kernel_size=self.config.linear_conv_kernel_size,
-        ).to_blocks(
-            conv_dtype=self.kda_conv_dtype,
-            # an MTP decode step verifies k + 1 tokens per request
-            speculative_tokens=self.config.mtp_num_draft_tokens,
-        )
-        if self.config.mtp_num_draft_tokens > 0:
-            # the next step's draft seed, in the model's dtype (the KDA projections')
-            kda_blocks[MTP_HIDDEN] = RecurrentBlockConfig(
-                shape=(self.config.hidden_size,), dtype=self.kda_conv_dtype, per_layer=False,
-            )
-            kda_blocks[MTP_DRAFT] = RecurrentBlockConfig(
-                shape=(1,), dtype=torch.long, per_layer=False,
-            )
-        return [
-            KVSpec(
-                resource_key=KV_CACHE,
-                nodes={"LLM"},
-                config=PagedKVConfig(
-                    num_layers=num_kv_layers,
-                    num_kv_heads=1,
-                    head_dim=self.config.kv_lora_rank + self.config.mla_cache_kpe,
-                    max_seq_len=self.config.kv_rows,
-                    num_qo_heads=self.config.num_attention_heads,
-                    layout=KVLayout.MLA,
-                    kv_lora_rank=self.config.kv_lora_rank,
-                    qk_rope_head_dim=self.config.mla_cache_kpe,
-                    # the LLM runs outside autocast; its latents are in the trunk's dtype
-                    dtype=self.kda_conv_dtype,
-                ),
+    def declare_state(self) -> list[Array | Sampler]:
+        cfg, k = self.config, self.config.mtp_num_draft_tokens
+        nodes = frozenset({"LLM"})
+        h, d = cfg.linear_num_heads, cfg.linear_head_dim
+        # dsa_long_context: past index_topk each row attends the pools its layer's indexer picks
+        mask = Selected(of=INDEX_KEYS) if cfg.dsa_long_context else Causal()
+        # the full-attention layers, and with MTP its layer's plane after the trunk's
+        latent_layers = {*cfg.full_attn_layer_indices, *([cfg.num_hidden_layers] if k else [])}
+        state = [
+            Array(
+                # under MTP held with holes, or, picked through under dsa_long_context, rewound (`storage_of`)
+                KV_CACHE, nodes=nodes, layers=latent_layers,
+                # the LLM runs outside autocast, so its latents name the trunk's dtype
+                entry=LatentEntry(rank=cfg.kv_lora_rank, rope_dim=0, dtype=self.kda_conv_dtype),
+                max_len=cfg.context_limit, verify_span=k + 1,
+                reads={ATTN: Read(mask=mask, op=LatentAttend(cfg.num_attention_heads, scale=cfg.softmax_scale))},
             ),
-            AttentionSpec(
-                resource_key=ATTN,
-                nodes={"LLM"},
-                config=AttentionConfig(
-                    kv_cache=KV_CACHE,
-                    backend=AttnBackend.FLASHINFER_MLA,
-                    sm_scale=self.config.qk_head_dim ** -0.5,
-                ),
+            Value(
+                KDA_STATE, nodes=nodes, layers=cfg.kda_layer_indices, verify_span=k + 1,
+                entry=Entry({
+                    "conv": TensorType(
+                        (3 * h * d, cfg.linear_conv_kernel_size - 1), dtype=self.kda_conv_dtype, shard=0,
+                    ),
+                    "state": TensorType((h, d, d), dtype=torch.float32, shard=0),
+                }),
+                updates={KDA: KimiDelta(lower_bound=float(cfg.gate_lower_bound))},
             ),
-            # min-p only where the checkpoint defaults it; elsewhere a request's
-            # min_p > 0 is refused at admission
-            SamplerSpec(
-                resource_key=SAMPLER,
-                nodes={"LLM"},
-                vocab_size=self.config.vocab_size,
-                enable_repetition_penalty=True,
-                enable_min_p=bool(self.sampling_defaults.get("min_p")),
-            ),
-            RecurrentStateSpec(
-                resource_key=KDA_STATE,
-                nodes={"LLM"},
-                config=RecurrentStateConfig(
-                    num_layers=len(self.config.kda_layer_indices),
-                    blocks=kda_blocks,
-                    max_slots=self.kda_max_requests + 1,  # + the sink
-                ),
-            ),
-            LinearAttnSpec(
-                resource_key=KDA,
-                nodes={"LLM"},
-                config=LinearAttnConfig(
-                    recurrent_state=KDA_STATE,
-                    variant=LinearAttnVariant.KDA,
-                    backend=LinearAttnBackend.TRITON,
-                ),
+            # min-p only where the checkpoint defaults it; elsewhere a request's min_p > 0 is refused at admission
+            Sampler(
+                SAMPLER, nodes=nodes, vocab_size=cfg.vocab_size, penalty=True,
+                min_p=bool(self.sampling_defaults.get("min_p")),
             ),
         ]
+        if k:
+            # the token the next verify step verifies first, the state it drafts from, its first draft, and the
+            # reply's budget a verify step cuts its tokens at (the tokens it may still send, and whether a stop token
+            # ends it)
+            state.append(Value(
+                MTP_SEED, nodes=nodes, layers={0},
+                entry=Entry({
+                    "token": TensorType((), dtype=torch.long),
+                    "hidden": TensorType((cfg.hidden_size,), dtype=self.kda_conv_dtype),
+                    "draft": TensorType((), dtype=torch.long),
+                    "budget": TensorType((2,), dtype=torch.long),
+                }),
+            ))
+        if cfg.dsa_long_context:
+            # each full-attention layer's k-pool index keys and gates, the MTP layer's too, on KV_CACHE's pages; they
+            # verify with the latents, whose settle takes a block's rejected rows back, theirs with them
+            key = TensorType((cfg.index_head_dim,), dtype=self.kda_conv_dtype)
+            state.append(Array(
+                INDEX_KEYS, nodes=nodes, layers=latent_layers, max_len=cfg.context_limit, verify_span=k + 1,
+                entry=Entry({"k": key, "gate": key}),
+                reads={TOPK: Read(mask=Causal(), op=KPoolTopK(cfg.index_topk, heads=cfg.index_n_heads,
+                                                              pool=cfg.index_kpool))},
+            ))
+        return state
+
+    def kernel_settings(self) -> dict[str, dict[str, Any]]:
+        # every request holding KDA state takes a slot, and the pool keeps one more, its sink
+        settings = {KDA_STATE: {"max_slots": self.kda_max_requests + 1}}
+        if self.config.mtp_num_draft_tokens:
+            # each request's draft seed sits beside its KDA state, so a YAML that sizes the KDA pool sizes both
+            settings[MTP_SEED] = {"max_slots_of": KDA_STATE}
+        return settings
+
+    def get_chunking_policies(self) -> dict[str, tuple[ChunkingPolicy, ...]]:
+        if not self.config.dsa_long_context:
+            # within index_topk a prompt is one step
+            return {}
+        # a longer prompt prefills in chunks, its latents, index keys and KDA state landing before the next
+        policy = ChunkingPolicy(walks=("prefill",), chunkable=True, max_batch_tokens=PREFILL_CHUNK_TOKENS)
+        return {"LLM": (policy,)}
+
+    def validate_config_yaml(self, config: dict, config_path: str) -> None:
+        check_kv_pools_fit(self, config, config_path, logger)
 
     def kv_labels(self) -> dict[str, dict[str, KVLabel]]:
-        return {KV_CACHE: {"main": KVLabel(growth=(("decode", "decode_loop"),))}}
+        # The prompt's ids key its pages for prefix reuse, the DSA index keys on them and the KDA state's snapshots
+        # beside them. The reply's ids (the stop check's rows) key the pages decode fills only at one rank, since
+        # `KVManager.enable_prefix_cache` keys no growth walk above one, and every shipped GLM-5.3 config runs on four
+        # or eight. Under MTP nothing is keyed yet: a hit would reuse the MTP layer's row for a cached page's last
+        # token, which paired the token after the page as the request that filled it had it.
+        keys = None if self.config.mtp_num_draft_tokens else PrefixKeys("text_inputs", ("prefill",), growth=True)
+        return {KV_CACHE: {"main": KVLabel(growth=(("decode", "decode_loop"),), keys=keys)}}
+
+    def checkpoint_path(self) -> str | None:
+        # the prefix cache's root names the weights this worker loaded (`_create_submodule`); with none loaded (dummy
+        # mode, a test's random weights) a deployment's salt roots it, or it stays shut
+        return self._checkpoint_dir
 
     def get_request_resource_configs(
         self, input_modalities: list[str], output_modalities: list[str], model_kwargs: dict,
-    ) -> dict[str, ResourceReqConfig]:
+    ) -> dict[str, SampleSettings]:
         del input_modalities, output_modalities
         model_kwargs = normalize_generation_kwargs(model_kwargs)
         params = {
@@ -250,46 +265,45 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
             # MTP verifies greedily: a request that names no temperature gets 0, and an
             # explicit one > 0 is refused in process_prompt
             params["temperature"] = 0.0
-        return {SAMPLER: SamplingReqConfig(**params)}
+        return {SAMPLER: SampleSettings(**params)}
 
     # -------------------------------------------------------------------
     # Model ABC: graph walk definitions
     # -------------------------------------------------------------------
 
     def get_graph_walk_graphs(self) -> dict[str, GraphSection]:
-        # MTP keeps this graph: the draft seed lives in the request's KDA slot, and a
-        # verify step's tokens leave on new_token like a decode step's
-        prefill = GraphNode(
-            name="LLM",
-            input_names=["text_inputs"],
-            outputs=[
-                GraphEdge(
-                    next_node=EMIT_TO_CLIENT,
-                    name="new_token",
-                    output_modality="text",
-                    conductor_new_token=True,
-                    persist=True,
-                ),
-            ],
-        )
+        # a verify step's tokens leave on new_token like a decode step's
+        prefill_outputs = [
+            GraphEdge(
+                next_node=EMIT_TO_CLIENT,
+                name="new_token",
+                output_modality="text",
+                conductor_new_token=True,
+                persist=True,
+            ),
+        ]
+        decode_inputs = ["text_inputs"]
+        decode_outputs = [
+            GraphEdge(
+                next_node="LLM",
+                name="text_inputs",
+            ),
+            GraphEdge(
+                next_node=EMIT_TO_CLIENT,
+                name="new_token",
+                output_modality="text",
+            ),
+        ]
+        if self.config.mtp_num_draft_tokens > 0:
+            # the step's input token stays in the seed, so the count is the loop's one loop-back edge
+            prefill_outputs.append(GraphEdge(next_node=EMPTY_DESTINATION, name=COUNT, persist=True))
+            decode_inputs = [COUNT]
+            decode_outputs[0] = GraphEdge(next_node="LLM", name=COUNT)
+        prefill = GraphNode(name="LLM", input_names=["text_inputs"], outputs=prefill_outputs)
 
         decode = Loop(
             name="decode_loop",
-            section=GraphNode(
-                name="LLM",
-                input_names=["text_inputs"],
-                outputs=[
-                    GraphEdge(
-                        next_node="LLM",
-                        name="text_inputs",
-                    ),
-                    GraphEdge(
-                        next_node=EMIT_TO_CLIENT,
-                        name="new_token",
-                        output_modality="text",
-                    ),
-                ],
-            ),
+            section=GraphNode(name="LLM", input_names=decode_inputs, outputs=decode_outputs),
             # Runaway guard; the per-request budget lives in check_stop.
             max_iters=self.max_decode_steps(),
             outputs=[],
@@ -308,10 +322,12 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
         input_signals: dict[str, list[TensorPointerInfo]],
         model_kwargs: dict,
     ) -> list[WalkStep]:
-        # one prefill over the prompt, then decode until the stop check ends it
+        # one prefill over the prompt, then decode until the stop check ends it. Under MTP the first decode step reads
+        # its input token from the seed the prefill wrote.
+        bind = {} if self.config.mtp_num_draft_tokens > 0 else {"text_inputs": "new_token"}
         return [
             WalkStep("prefill", step_metadata={FINAL_PREFILL: True}),
-            WalkStep("decode", bind={"text_inputs": "new_token"}),
+            WalkStep("decode", bind=bind, step_metadata={PROMPT_LEN: model_kwargs[PROMPT_LEN]}),
         ]
 
     # -------------------------------------------------------------------
@@ -357,32 +373,32 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
             input_ids = self.tokenizer(prompt, return_tensors="pt").input_ids[0]
 
         # Decode runs at least one step, and one more may already be scheduled
-        # when it stops, so the prompt leaves two steps' tokens of index_topk
+        # when it stops, so the prompt leaves two steps' tokens of the context
         # free (an MTP step keeps k + 1). A ValueError here reaches the client
         # as a 400.
-        limit = self.config.index_topk - 2 * (self.config.mtp_num_draft_tokens + 1)
+        limit = self.config.context_limit - 2 * (self.config.mtp_num_draft_tokens + 1)
         if input_ids.numel() > limit:
             raise ValueError(
                 f"prompt is {input_ids.numel()} tokens; GLM-5.3-Flash is served "
                 f"with at most {limit}"
             )
         n = input_ids.numel()
-        # a decode step writes one row, or under MTP its whole verify block (the rejected
-        # drafts stay as holes), so the KV pool sizes a request at its worst case
         block = self.config.mtp_num_draft_tokens + 1
-        budget = kwargs.get("max_output_tokens")
-        if block > 1 and budget is not None:
-            # MTP decode stops two blocks short of the window (_mtp_check_stop), so a max_tokens
+        if block > 1:
+            # MTP decode stops two blocks short of the window (_mtp_stops), so a max_tokens
             # past that is refused here rather than cut short
-            room = self.config.index_topk - 2 * block + 1 - n
-            if budget > room:
-                raise ValueError(
-                    f"max_tokens={budget} after a {n}-token prompt: GLM-5.3-Flash with MTP "
-                    f"emits at most {room} tokens after it"
-                )
-        layout = LabelLayout(spans=(Span("ids", "prefill", n, n, "text_inputs"),), growth=(("decode_loop", block),))
+            max_tokens = kwargs.get("max_output_tokens")
+            refuse_past_mtp_room("GLM-5.3-Flash", max_tokens, self.config.context_limit, block, n)
+        prompt = Span("ids", "prefill", n, n, "text_inputs")
+        layouts = {
+            # an entry kept a decode step; the latents' storage adds what a verify block writes past it
+            KV_CACHE: {"main": Layout(spans=(prompt,), growth=(("decode_loop", 1),))},
+            KDA_STATE: {"main": Layout()},
+        }
+        if self.config.mtp_num_draft_tokens:
+            layouts[MTP_SEED] = {"main": Layout()}
         return ProcessPromptOutput(
-            {"text_inputs": [input_ids.to(torch.long)]}, {"kv_layout": {KV_CACHE: {"main": layout}}},
+            {"text_inputs": [input_ids.to(torch.long)]}, {"state_layout": layouts, PROMPT_LEN: n},
         )
 
     def _render_chat(self, prompt: str, prompt_parts: list[PromptPart] | None) -> torch.Tensor:
@@ -411,20 +427,22 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
 
     def max_decode_steps(self) -> int:
         """Decode iterations a one-token prompt can run before its context
-        reaches index_topk or its cache rows reach kv_rows (an MTP step stores
-        k + 1); check_stop stops every request before either."""
-        cfg = self.config
-        return min(cfg.index_topk - 1, (cfg.kv_rows - 1) // (cfg.mtp_num_draft_tokens + 1))
+        reaches the limit; check_stop stops every request before it."""
+        return self.config.context_limit - 1
 
     def get_max_output_tokens(self, **model_kwargs):
-        # A request that names none runs as far as the decode loop can (under MTP the cache
-        # rows bind first), and the conductor fits it to the room its prompt leaves. One that
-        # names more than index_topk, which a one-token prompt's window holds, is refused by
-        # the conductor: its decode loop cap is past max_iters.
-        budget = normalize_generation_kwargs(model_kwargs).get("max_output_tokens", self.config.max_output_tokens)
-        if budget is None:
-            return min(self.config.index_topk, self.max_decode_steps() + 1)
-        return budget
+        # A request that names none runs as far as the decode loop can, and the conductor fits
+        # it to the room its prompt leaves: window - prompt + 1 tokens, the most a max_tokens may
+        # ask too, since the reply's last token takes no position. Under MTP that room is
+        # `mtp_output_room`, once process_prompt has measured the prompt, so the reply ends there
+        # on its count, as at a max_tokens. One that names more than the context, which a
+        # one-token prompt's window holds, is refused by the conductor: its decode loop cap is
+        # past max_iters.
+        kwargs = normalize_generation_kwargs(model_kwargs)
+        limit, block = self.config.context_limit, self.config.mtp_num_draft_tokens + 1
+        if block > 1 and PROMPT_LEN in kwargs:
+            limit = mtp_output_room(limit, block, kwargs[PROMPT_LEN])
+        return kwargs.get("max_output_tokens", limit)
 
     def request_kwargs(self) -> frozenset[str]:
         return frozenset({"max_output_tokens", *SAMPLING_KEYS})
@@ -494,6 +512,7 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
                 "mode (None).", node_name,
             )
             return None
+        self._checkpoint_dir = source
 
         self._maybe_apply_checkpoint_quant_config(source)
 
@@ -510,8 +529,6 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
         self._load_checkpoint(language_model, source, device, tp_group)
         process_weights_after_loading(language_model, torch.device(device))
         language_model.eval()
-        # The declared conv-tail dtype must match the loaded projections.
-        self.kda_conv_dtype = language_model.kda_conv_dtype()
 
         logger.info("Successfully loaded GLM-5.3-Flash submodule for %s", node_name)
         return Glm5NextLLMSubmodule(
