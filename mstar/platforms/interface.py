@@ -8,6 +8,7 @@ from pathlib import Path
 
 import torch
 
+from mstar.platforms import host_memory
 from mstar.platforms.ptxas import blackwell_ptxas_env
 
 BF16_HEADER_FLAG = "-include hip/hip_bf16.h"
@@ -107,6 +108,21 @@ class Platform:
         return frozenset(a for i in range(torch.accelerator.device_count())
                          if (a := self.pci_address(i)) is not None)
 
+    def host_register(self, ptr: int, nbytes: int) -> bool:
+        """Page-lock ``nbytes`` of mapped host memory at ``ptr`` for this
+        process's device copies, which then run directly and asynchronously
+        instead of through the runtime's staging buffer. A range already
+        registered counts. False if this platform cannot or the runtime
+        refused; the memory stays pageable and copies still work. Releases the
+        GIL while the runtime pins the pages.
+        """
+        return False
+
+    def host_unregister(self, ptr: int) -> bool:
+        """Undo ``host_register`` of the range that starts at ``ptr``. Must run
+        before the memory is unmapped. False if it was not registered."""
+        return False
+
     def __repr__(self) -> str:
         return f"{type(self).__name__}()"
 
@@ -169,6 +185,11 @@ class CudaPlatform(Platform):
         # NCCL registering the buffers captured in CUDA graphs gave wrong Cosmos3 SP4 images
         return {"NCCL_GRAPH_REGISTER": "0", **blackwell_ptxas_env()}
 
+    def host_register(self, ptr: int, nbytes: int) -> bool:
+        return host_memory.CUDA_HOST.register(ptr, nbytes)
+
+    def host_unregister(self, ptr: int) -> bool:
+        return host_memory.CUDA_HOST.unregister(ptr)
 
 class RocmPlatform(Platform):
     name = "rocm"
@@ -192,6 +213,11 @@ class RocmPlatform(Platform):
     def pci_address(self, device_index: int) -> str | None:
         return _torch_pci_address(device_index)
 
+    def host_register(self, ptr: int, nbytes: int) -> bool:
+        return host_memory.HIP_HOST.register(ptr, nbytes)
+
+    def host_unregister(self, ptr: int) -> bool:
+        return host_memory.HIP_HOST.unregister(ptr)
 
 class XpuPlatform(Platform):
     name = "xpu"
