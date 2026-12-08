@@ -128,6 +128,91 @@ class MediaPrompt(NamedTuple):
     inputs: NameToTensorList
 
 
+def media_intake(
+    name: str,
+    intakes: Sequence[MediaIntake],
+    prompt_ids: Callable[[list[PromptPart], dict[str, list[torch.Tensor]]], torch.Tensor],
+    prompt: str | None,
+    input_modalities: list[str],
+    tensors: NameToTensorList | None = None,
+    prompt_parts: list[PromptPart] | None = None,
+    input_metadata: Mapping[str, list[dict]] | None = None,
+) -> MediaPrompt:
+    """Render once, tokenize once (``prompt_ids(parts, raw)``, the prompt's
+    host ids with each attachment's placeholders in place), then prepare each
+    attachment in prompt order and expand its placeholders to their tokens.
+    ``name`` names the model in errors, and a bad request is a ``ValueError``
+    (a 400)."""
+    media = {m.modality: m for m in intakes}
+    if prompt is None:
+        # An attachment-only message renders with an empty text span. With
+        # no attachments either, fail here, where it reaches the client as
+        # a 400, not in the conductor, where the request would hang.
+        if not any(m != TEXT for m in input_modalities):
+            choices = ", ".join(["a prompt", *(f"{'an' if m[0] in 'aeiou' else 'a'} {m}" for m in media)])
+            raise ValueError(
+                f"{name} got a request with no text and no attachments; send {choices}, or a mix"
+            )
+        prompt = ""
+    parts = parts_from_modalities(
+        input_modalities,
+        [p.text or "" for p in prompt_parts if p.modality == TEXT]
+        if prompt_parts is not None else prompt,
+        [p.role for p in prompt_parts or ()],
+    )
+    unsupported = {p.modality for p in parts} - {TEXT, *media}
+    if unsupported:
+        *rest, last = [TEXT, *media]
+        taken = f"{', '.join(rest)} and {last} attachments" if rest else "text"
+        raise ValueError(
+            f"{name} here has no {', '.join(sorted(unsupported))} path; {taken} only"
+        )
+    raw = {m: (tensors or {}).get(f"{m}_inputs", []) for m in media}
+    # always, or a named but unsent attachment is quietly dropped
+    check_attachments(parts, {m: len(r) for m, r in raw.items()})
+    loaded = input_metadata or {}
+
+    def metadata(m: str, i: int) -> dict:
+        given = loaded.get(f"{m}_inputs") or ()
+        return given[i] if i < len(given) else {}
+
+    ids = prompt_ids(parts, raw)
+    # before any attachment is prepared: user text that spells a placeholder
+    # (per pad id, which intakes may share)
+    want: dict[int, int] = {}
+    for m, intake in media.items():
+        want[intake.pad] = want.get(intake.pad, 0) + sum(
+            1 if intake.runs is None else intake.runs(raw[m][i], metadata(m, i)) for i in range(len(raw[m]))
+        )
+    for pad, n in want.items():
+        found = int((ids == pad).sum())
+        if found != n:
+            names = " / ".join(m.modality for m in intakes if m.pad == pad)
+            raise ValueError(
+                f"multimodal placement mismatch: the prompt holds {found} {names} "
+                f"placeholders for {n} {names} inputs"
+            )
+    sentinels: dict[int, tuple[int, int]] = {}
+    for m in intakes:
+        if m.sentinels is not None and sentinels.setdefault(m.pad, m.sentinels) != m.sentinels:
+            raise ValueError(f"{name}: intakes sharing placeholder {m.pad} wrap it in different sentinels")
+    inputs: NameToTensorList = {}
+    # per pad id, its runs in prompt order: the nth placeholder of a pad is its nth run
+    pad_runs: dict[int, list[MediaRun]] = {m.pad: [] for m in intakes}
+    for part in parts:
+        intake = media.get(part.modality)
+        if intake is None:
+            continue
+        prepared = intake.prepare(raw[part.modality][part.index], metadata(part.modality, part.index))
+        grids = [()] * len(prepared.tokens) if prepared.grids is None else prepared.grids
+        pad_runs[intake.pad] += [
+            MediaRun(n, intake.encoder.output, grid) for n, grid in zip(prepared.tokens, grids, strict=True)
+        ]
+        for tensor_name, tensor in prepared.inputs.items():
+            inputs.setdefault(tensor_name, []).append(tensor)
+    return MediaPrompt(expand_media_pads(ids, pad_runs, sentinels), inputs)
+
+
 class MultimodalDecoderModel(Model):
     DECODE_LOOP = "decode_loop"
 
@@ -309,77 +394,12 @@ class MultimodalDecoderModel(Model):
         prompt_parts: list[PromptPart] | None = None,
         **kwargs,
     ) -> MediaPrompt:
-        """Render once, tokenize once (`_prompt_ids`), then prepare each
-        attachment in prompt order and expand its placeholders to their
-        tokens. A bad request is a ``ValueError`` (a 400)."""
-        media = {m.modality: m for m in self.media}
-        if prompt is None:
-            # An attachment-only message renders with an empty text span. With
-            # no attachments either, fail here, where it reaches the client as
-            # a 400, not in the conductor, where the request would hang.
-            if not any(m != TEXT for m in input_modalities):
-                choices = ", ".join(["a prompt", *(f"{'an' if m[0] in 'aeiou' else 'a'} {m}" for m in media)])
-                raise ValueError(
-                    f"{self.NAME} got a request with no text and no attachments; send {choices}, or a mix"
-                )
-            prompt = ""
-        parts = parts_from_modalities(
-            input_modalities,
-            [p.text or "" for p in prompt_parts if p.modality == TEXT]
-            if prompt_parts is not None else prompt,
-            [p.role for p in prompt_parts or ()],
+        """`media_intake` over this model's intakes, rendered and tokenized
+        by `_prompt_ids` with ``kwargs``."""
+        return media_intake(
+            self.NAME, self.media, lambda parts, raw: self._prompt_ids(parts, raw, **kwargs),
+            prompt, input_modalities, tensors, prompt_parts, kwargs.get("input_metadata"),
         )
-        unsupported = {p.modality for p in parts} - {TEXT, *media}
-        if unsupported:
-            *rest, last = [TEXT, *media]
-            taken = f"{', '.join(rest)} and {last} attachments" if rest else "text"
-            raise ValueError(
-                f"{self.NAME} here has no {', '.join(sorted(unsupported))} path; {taken} only"
-            )
-        raw = {m: (tensors or {}).get(f"{m}_inputs", []) for m in media}
-        # always, or a named but unsent attachment is quietly dropped
-        check_attachments(parts, {m: len(r) for m, r in raw.items()})
-        loaded = kwargs.get("input_metadata") or {}
-
-        def metadata(m: str, i: int) -> dict:
-            given = loaded.get(f"{m}_inputs") or ()
-            return given[i] if i < len(given) else {}
-
-        ids = self._prompt_ids(parts, raw, **kwargs)
-        # before any attachment is prepared: user text that spells a placeholder
-        # (per pad id, which intakes may share)
-        want: dict[int, int] = {}
-        for m, intake in media.items():
-            want[intake.pad] = want.get(intake.pad, 0) + sum(
-                1 if intake.runs is None else intake.runs(raw[m][i], metadata(m, i)) for i in range(len(raw[m]))
-            )
-        for pad, n in want.items():
-            found = int((ids == pad).sum())
-            if found != n:
-                names = " / ".join(m.modality for m in self.media if m.pad == pad)
-                raise ValueError(
-                    f"multimodal placement mismatch: the prompt holds {found} {names} "
-                    f"placeholders for {n} {names} inputs"
-                )
-        sentinels: dict[int, tuple[int, int]] = {}
-        for m in self.media:
-            if m.sentinels is not None and sentinels.setdefault(m.pad, m.sentinels) != m.sentinels:
-                raise ValueError(f"{self.NAME}: intakes sharing placeholder {m.pad} wrap it in different sentinels")
-        inputs: NameToTensorList = {}
-        # per pad id, its runs in prompt order: the nth placeholder of a pad is its nth run
-        pad_runs: dict[int, list[MediaRun]] = {m.pad: [] for m in self.media}
-        for part in parts:
-            intake = media.get(part.modality)
-            if intake is None:
-                continue
-            prepared = intake.prepare(raw[part.modality][part.index], metadata(part.modality, part.index))
-            grids = [()] * len(prepared.tokens) if prepared.grids is None else prepared.grids
-            pad_runs[intake.pad] += [
-                MediaRun(n, intake.encoder.output, grid) for n, grid in zip(prepared.tokens, grids, strict=True)
-            ]
-            for name, tensor in prepared.inputs.items():
-                inputs.setdefault(name, []).append(tensor)
-        return MediaPrompt(expand_media_pads(ids, pad_runs, sentinels), inputs)
 
     def max_input_files(self) -> dict[str, int]:
         # an attachment no intake takes, refused before any file is decoded
