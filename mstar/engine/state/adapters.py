@@ -1463,15 +1463,25 @@ class _CountTable:
     """A verify step's counts on the host, row 0 the step's number and row r the count of its row r, copied there
     from ``staging`` on the device by a copy a capture records. Past its rows it holds every one of ``ranks`` TP
     ranks' counts, where the debug compare gathers them, gathered on the device into ``gathered`` too. ``landed`` is
-    recorded right after the copies, in the graph when captured, so a read waits for the counts and not for the rest
-    of the forward."""
+    recorded right after the copies inside the captured graph when the platform supports external capture events (so a
+    read waits for the counts rather than the rest of the forward), and on the replay stream at commit otherwise."""
 
     def __init__(self, rows: int, ranks: int, device: torch.device):
+        from mstar.platforms import current_platform
+
         self.rows, self.ranks = rows, ranks
         self.host = torch.zeros(1 + rows * (1 + ranks), dtype=torch.int64, pin_memory=device.type == "cuda")
         self.staging = torch.zeros(rows, dtype=torch.int64, device=device)
         self.gathered = torch.zeros(rows * ranks, dtype=torch.int64, device=device) if ranks else None
-        self.landed = torch.cuda.Event(external=True) if device.type == "cuda" else None
+        self._external_event = current_platform.supports_external_capture_events()
+        self.landed = (
+            torch.cuda.Event(external=self._external_event) if device.type == "cuda" else None
+        )
+
+    @property
+    def external_event(self) -> bool:
+        """Whether ``landed`` is an external capture event recorded inside captured graphs."""
+        return self._external_event
 
     def land(self, source: "_CountTable", number: int, rows: int) -> None:
         """Copy ``source``'s counts of a step of ``rows`` rows, numbered ``number``, from the device, on the current
@@ -1668,7 +1678,10 @@ class RewindRun(VerifyRun):
             self._table.gathered[:gathered.numel()].copy_(gathered)
             start = 1 + self._table.rows
             self._table.host[start:start + gathered.numel()].copy_(gathered, non_blocking=True)
-        if self._table.landed is not None:
+        if self._table.landed is not None and (
+            self._table.external_event
+            or not (torch.cuda.is_available() and torch.cuda.is_current_stream_capturing())
+        ):
             self._table.landed.record()
 
     def end(self, ctx) -> None:
@@ -1689,6 +1702,8 @@ class RewindRun(VerifyRun):
         if rows:
             spans = tuple(segment.span for segment in self._segments)
             table = self._table
+            lease = ctx.slot_lease
+            captured = lease is not None and lease.bucket is not None
             if self.lag > 1:
                 # Commit c's correction applies at the admit of commit c + lag's step, before that step's commit takes
                 # this table again.
@@ -1698,6 +1713,9 @@ class RewindRun(VerifyRun):
                     landed = self._tables[key] = _CountTable(table.rows, self._ranks, self._device)
                 landed.land(table, self._number, len(spans))
                 table = landed
+            elif table.landed is not None and not table.external_event and captured:
+                # Where external events cannot be recorded inside capture, record on the replay stream at commit.
+                table.landed.record()
             # One object for the step, which both resources hold until they apply it, held before this commit counts:
             # the resources' check that a row holds no correction its step's admit should have applied reads the
             # clock that admit read.

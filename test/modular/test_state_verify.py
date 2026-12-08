@@ -71,6 +71,7 @@ from mstar.engine.state.analysis import state_declaration_problems
 from mstar.engine.state.calls import VerifyRun
 from mstar.engine.state.contract import Op
 from mstar.model.base import KVLabel, PrefixKeys
+from mstar.platforms import current_platform
 
 requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="a count event in a graph needs a GPU")
 
@@ -1387,8 +1388,13 @@ def test_the_captured_holed_buffers_never_grow_in_a_recording(monkeypatch):
     _refused("a recording of 4 rows past the captured buffers' 2", lambda: h.add(0, ckv=torch.randn(4, RANK)))
 
 
-@pytest.mark.skipif(not (torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 9),
-                    reason="needs sm90 (FlashInfer MLA)")
+@pytest.mark.skipif(
+    not (
+        torch.cuda.is_available()
+        and (current_platform.cuda_capability() or (0, 0))[0] == 9
+    ),
+    reason="needs NVIDIA sm90 (FlashInfer MLA)",
+)
 @torch.no_grad()
 def test_holes_move_flashinfer_mla_by_at_most_one_bf16_ulp():
     """A verify block's queries over a cache whose rejected rows carry HOLE in the rope
