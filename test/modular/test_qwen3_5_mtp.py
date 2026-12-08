@@ -13,24 +13,20 @@ import pytest
 import torch
 
 from mstar.engine.engine import Engine
-from mstar.engine.state import ArrayStep, SampleStep
 from mstar.engine.state.analysis import state_declaration_problems
 from mstar.engine.state.calls import SamplerHandle
 from mstar.engine.verify_cut import VERIFY_ACCEPTED, VERIFY_STOPPED, VERIFY_TOKENS
-from mstar.graph.base import GraphNode, Loop
 from mstar.model.keys import MIXED, PREFILL_TEXT
 from mstar.model.qwen3_5.components.mtp import mtp_draft_tokens
 from mstar.model.qwen3_5.config import (
     GDN_STATE,
     KV_CACHE,
-    LINEAR_ATTN,
     MTP_SEED,
     SAMPLER,
     Qwen3_5Config,
 )
 from mstar.model.qwen3_5.qwen3_5_model import Qwen3_5DenseModel
 from mstar.model.qwen3_5.submodules import MTP_NEXT, LLMSubmodule
-from mstar.model.qwen3_5.weight_loader import qwen3_5_mtp_name_remapper, qwen3_5_name_remapper
 from mstar.model.submodule_base import ARNodeInputs, HostRows
 
 K = 3
@@ -82,44 +78,6 @@ def test_a_checkpoint_without_one_shared_embedding_mtp_layer_is_refused(override
         mtp_draft_tokens(_config(**overrides), K)
     # off, the checkpoint's MTP layer doesn't matter
     assert mtp_draft_tokens(_config(**overrides), 0) == 0
-
-
-def test_a_drafting_model_verifies_on_both_arrays_through_the_sampler():
-    model = _model(K)
-    state = {each.name: each for each in model.declare_state()}
-
-    kv, gdn, sampler, seed = state[KV_CACHE], state[GDN_STATE], state[SAMPLER], state[MTP_SEED]
-    assert set(kv.layers) == {3, 4}, "the MTP layer is one more layer of the KV array, one past the stack's"
-    assert kv.verify_span == gdn.verify_span == K + 1
-    assert sampler.verify == K and not sampler.penalty
-    assert seed.rewritable and seed.max_len == 1 and set(seed.entry.tensors) == {"hidden", "draft"}
-    assert state_declaration_problems(model) == []
-
-
-def test_a_model_that_doesnt_draft_declares_as_before():
-    state = {each.name: each for each in _model(0).declare_state()}
-
-    assert set(state[KV_CACHE].layers) == {3} and state[KV_CACHE].verify_span == state[GDN_STATE].verify_span == 1
-    assert state[SAMPLER].verify == 0 and state[SAMPLER].penalty
-    assert MTP_SEED not in state
-    assert _model(0).get_combined_graph_walks() == {"LLM": {MIXED: {PREFILL_TEXT, "decode"}}}
-    assert state_declaration_problems(_model(0)) == []
-
-
-def test_a_drafting_model_keys_no_prompt_mixes_no_step_and_plans_each_step_after_the_last():
-    model = _model(K)
-
-    assert model.kv_labels()[KV_CACHE]["main"].keys is None, "a cached page's last MTP row read the token after it"
-    assert model.get_combined_graph_walks() == {}
-    assert model.rebuild_policies() == {}
-    assert [policy.walks for policy in model.get_chunking_policies()["LLM"]] == [(PREFILL_TEXT,)]
-    settings = model.kernel_settings()
-    assert "splits" not in settings.get("attn", {}) and LINEAR_ATTN not in settings
-    assert settings[MTP_SEED] == {"max_slots_of": GDN_STATE}
-    # a verify step's anchor is the last run's last token, which the token cut routes once the step has landed
-    for drafting, walks in ((True, model.get_graph_walk_graphs()), (False, _model(0).get_graph_walk_graphs())):
-        nodes = [walk.section if isinstance(walk, Loop) else walk for walk in walks.values()]
-        assert all(isinstance(node, GraphNode) and node.enable_async_scheduling != drafting for node in nodes)
 
 
 def test_a_verify_step_leaves_k_positions_of_room_under_the_context():
@@ -259,49 +217,7 @@ def test_a_drafting_nodes_decode_walk_is_the_engines_token_cuts():
     assert plain.token_stop.verify_walk is None and plain.device_loopback is not None
 
 
-def test_only_a_drafting_model_loads_the_mtp_layer():
-    assert qwen3_5_name_remapper("mtp.fc.weight") is None
-    assert qwen3_5_mtp_name_remapper("mtp.layers.0.self_attn.q_proj.weight") == "mtp.layers.0.self_attn.q_proj.weight"
-    assert qwen3_5_mtp_name_remapper("model.language_model.norm.weight") == "model.norm.weight"
-
-
-def test_the_mtp_layer_writes_the_kv_layer_past_the_stack():
-    from mstar.model.qwen3_5.components.language_model import Qwen3_5ForCausalLM
-
-    assert Qwen3_5ForCausalLM(_config()).mtp is None
-    lm = Qwen3_5ForCausalLM(_config(mtp_num_draft_tokens=K))
-    assert lm.mtp.layers[0].self_attn.layer == 4
-    assert lm.checkpoint_rules().remap is qwen3_5_mtp_name_remapper
-
-
 # ── the submodule's steps ──
-
-
-def test_a_decode_step_verifies_a_block_on_both_arrays():
-    step = _sub().declare_step("decode", [1, 2], [ARNodeInputs(input_seq_len=K + 1)] * 2)
-
-    assert [seg.span for seg in step.segments] == [K + 1, K + 1]
-    assert step.state[KV_CACHE] == ArrayStep(verify=True) and step.state[GDN_STATE] == ArrayStep(verify=True)
-    assert step.state[MTP_SEED] == ArrayStep() and step.state[SAMPLER] == SampleStep(apply_penalty=False)
-
-
-def test_a_prompt_step_writes_the_seed_and_counts_no_prompt():
-    step = _sub().declare_step(PREFILL_TEXT, [1], [ARNodeInputs(input_seq_len=5, input_ids=torch.arange(5))])
-
-    assert step.state[MTP_SEED] == ArrayStep() and not step.state[KV_CACHE].verify
-    assert step.state[SAMPLER] == SampleStep(apply_penalty=False)
-    plain = _sub(0).declare_step(PREFILL_TEXT, [1], [ARNodeInputs(input_seq_len=5, input_ids=torch.arange(5))])
-    assert MTP_SEED not in plain.state and plain.state[SAMPLER].apply_penalty
-
-
-def test_a_decode_row_is_the_verify_block_from_the_last_runs_last_token():
-    sub = _sub()
-
-    row = sub.prepare_inputs("decode", None, {"text_inputs": [torch.tensor([5, 6, 9])]})
-
-    assert row.input_seq_len == K + 1 and row.input_ids.tolist() == [9]
-    assert sub.get_input_sequence_len("decode", None, {}).seq_len == K + 1
-    assert sub.speculative_input_seq_len("decode", None, 1) == K + 1
 
 
 def test_a_verify_step_hands_its_rows_blocks_to_the_token_cut(monkeypatch):

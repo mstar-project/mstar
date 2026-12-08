@@ -515,10 +515,6 @@ class Qwen3_5DenseModel(DeclaredDecoderModel):
                 load_qwen3_5_vision_weights,
             )
 
-            if self.mtp_k:
-                raise ValueError("a node that drafts with the MTP layer (mtp_num_draft_tokens) takes text prompts "
-                                 "alone, and the deployment asked for a vision_encoder node; drop it from "
-                                 "`node_groups`")
             if self.vision_config is None:
                 raise ValueError(
                     f"{self.model_path_hf} is a text-only checkpoint, but the "
