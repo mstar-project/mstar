@@ -10,7 +10,7 @@ from mstar.distributed.utils import kv_heads_of_rank
 from mstar.engine.resources.kv.keys import fingerprint
 from mstar.engine.resources.spec import PLAIN_STORAGE_DTYPES, require_unscaled_dtype
 
-# each plain format's name, as PagedNHD.formats lists it
+# each plain format's dtype, by the name PagedFormat.kv_formats lists it by
 PLAIN_FORMATS = {str(dtype).removeprefix("torch."): dtype for dtype in PLAIN_STORAGE_DTYPES}
 _E4M3_MAX = torch.finfo(torch.float8_e4m3fn).max
 
@@ -32,7 +32,7 @@ def require_format_names(names: Iterable[str] | None, where: str) -> frozenset[s
 class KVFormat(ABC):
     """How a pool stores its entries, decided once per pool.
 
-    ``name`` is the string ``PagedNHD.formats`` lists the format by. ``digest`` covers everything the stored bytes
+    ``name`` is the string ``PagedFormat.kv_formats`` lists the format by. ``digest`` covers everything the stored bytes
     depend on beyond the pool's geometry, and the pool's fingerprint hashes it.
     """
 
@@ -69,11 +69,11 @@ class PlainKV(KVFormat):
 
     @property
     def name(self) -> str:
-        return next(name for name, dtype in PLAIN_FORMATS.items() if dtype == self.stored_dtype)
+        return str(self.stored_dtype).removeprefix("torch.")
 
     @property
     def digest(self) -> bytes:
-        # `fingerprint` hashes a dtype as these bytes, so a plain pool keeps its prefix keys
+        # the bytes `fingerprint` hashes a dtype as, so a plain pool's root is the one its dtype gives
         return str(self.stored_dtype).encode()
 
     def quantize(self, k: torch.Tensor, v: torch.Tensor, layer: int) -> tuple[torch.Tensor, torch.Tensor]:

@@ -193,8 +193,8 @@ def test_the_decorator_records_each_op_so_a_conformance_test_can_find_it():
     ((PagedNHD(),), _StubKV(), _StubAttn(), True),
     ((PagedNHD(devices={"cpu"}),), _StubKV(), _StubAttn(), True),
     ((PagedNHD(devices={"cuda"}),), _StubKV(), _StubAttn(), False),
-    ((PagedNHD(formats={"bfloat16"}),), _StubKV(), _StubAttn(), True),
-    ((PagedNHD(formats={"float32"}),), _StubKV(), _StubAttn(), False),
+    ((PagedNHD(kv_formats={"bfloat16"}),), _StubKV(), _StubAttn(), True),
+    ((PagedNHD(kv_formats={"float32"}),), _StubKV(), _StubAttn(), False),
     ((PagedNHD(),), _StubKV(layout=KVLayout.MLA), _StubAttn(), False),
     ((PagedLatent(),), _StubKV(), _StubAttn(), False),
     ((PagedNHD(),), _StubKV(), _StubAttn(requires_kv_write=False), False),
@@ -213,8 +213,8 @@ def test_an_op_takes_the_plain_pools_its_formats_list(dtype, listed, fused):
     """An op that lists no formats takes every plain pool, and one that lists formats takes the pools stored in one
     of them."""
     name = PlainKV(dtype).name
-    formats = {"nothing": PagedNHD(), "its format": PagedNHD(formats={name}),
-               "other formats": PagedNHD(formats=PLAIN_FORMATS.keys() - {name})}[listed]
+    formats = {"nothing": PagedNHD(), "its format": PagedNHD(kv_formats={name}),
+               "other formats": PagedNHD(kv_formats=PLAIN_FORMATS.keys() - {name})}[listed]
     _fused_op(formats=(formats,))
     handle = _handle(kv=_StubKV(dtype=dtype))
     state_op_module.bind_state_ops({"kv": handle})

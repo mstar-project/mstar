@@ -113,7 +113,7 @@ def _placed(rank: int) -> KVCache:
         page_size=8, context_parallel=True,
     )
     joint = JointGroups(tp_group=_group(rank, P), sp_group=CommGroup.trivial(), instance=_group(rank, P))
-    return KVCache(config, CPU, PlainKV(torch.float32), config.place(joint, "kv"))
+    return KVCache(config, CPU, format=PlainKV(torch.float32), placement=config.place(joint, "kv"))
 
 
 def _manager(rank: int, cfg: PagedKVConfig) -> KVManager:

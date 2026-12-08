@@ -14,6 +14,7 @@ from mstar.engine.resources import Segment, StepContext
 from mstar.engine.resources.kv import manager as manager_mod
 from mstar.engine.resources.kv.cache import KVCache
 from mstar.engine.resources.kv.config import AuxPlanes, KVLayout, KVStep, PagedKVConfig
+from mstar.engine.resources.kv.format import PlainKV
 from mstar.engine.resources.kv.manager import KVManager
 
 PAGE_SIZE = 4
@@ -80,7 +81,7 @@ def test_write_aux_lands_at_the_steps_kv_slots():
 
 
 def test_page_copies_carry_the_aux_planes():
-    cache = KVCache(_config(), torch.device("cpu"), torch.float32)
+    cache = KVCache(_config(), torch.device("cpu"), format=PlainKV(torch.float32))
     cache.aux["idx"].normal_()
     cache.tensor.normal_()
     want = cache.aux["idx"][:, 2].clone()
@@ -169,7 +170,7 @@ def test_a_retrieve_refuses_aux_planes():
     from mstar.communication.tensors import LocalTransferEngine
     from mstar.engine.resources.kv.transfer import KVTransferManager, TransferEngineInfo
 
-    cache = KVCache(_config(), torch.device("cpu"), torch.float32)
+    cache = KVCache(_config(), torch.device("cpu"), format=PlainKV(torch.float32))
     info = TransferEngineInfo(my_entity_id="w0", my_session_id="w0",
                               transfer_engine=LocalTransferEngine("localhost"))
     transfer = KVTransferManager(info, cache, resource_key="kv", needs_remote_transfer=False)

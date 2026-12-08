@@ -105,7 +105,7 @@ def test_qwen3_asrs_decoder_cache_is_refused_by_its_attention(tmp_path, monkeypa
 
 
 def test_a_state_op_that_misspells_a_format_fails_at_import():
-    assert PagedNHD(formats={"fp8_e4m3"}).formats == {"fp8_e4m3"}
-    with pytest.raises(ValueError, match=r"PagedNHD.formats names \['fp8_e4m'\], which are not KV formats. The "
+    assert PagedNHD(kv_formats={"fp8_e4m3"}).kv_formats == {"fp8_e4m3"}
+    with pytest.raises(ValueError, match=r"PagedNHD.kv_formats names \['fp8_e4m'\], which are not KV formats. The "
                                          r"formats are .*, fp8_e4m3"):
-        PagedNHD(formats={"fp8_e4m"})
+        PagedNHD(kv_formats={"fp8_e4m"})

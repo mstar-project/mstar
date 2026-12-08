@@ -671,7 +671,7 @@ class KVManager(AttentionResource):
                 f"split over TP alone, and they split {cfg._head_shards} ways over {tp_size} TP ranks"
             )
             fmt = KV_FORMATS[cfg.quant.format](cfg.quant, tp_size, rank, device)
-        self.kv_cache = KVCache(cfg, device, fmt, placement)
+        self.kv_cache = KVCache(cfg, device, format=fmt, placement=placement)
         self.name = name
         cp = placement
         logger.info(

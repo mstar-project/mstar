@@ -470,7 +470,7 @@ def test_a_window_pool_holds_the_bytes_of_max_num_pages() -> None:
     cpu = torch.device("cpu")
     fp32 = PlainKV(torch.float32)
     for pool in (windowed, copied):
-        assert KVCache(pool, cpu, fp32).tensor.nbytes == KVCache(whole, cpu, fp32).tensor.nbytes
+        assert KVCache(pool, cpu, format=fp32).tensor.nbytes == KVCache(whole, cpu, format=fp32).tensor.nbytes
 
 
 class _CopyingPool(_FakePool):

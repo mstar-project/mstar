@@ -912,19 +912,22 @@ class Layout:
 
 @dataclass(frozen=True, kw_only=True)
 class PagedFormat:
-    """A storage format a state op can address, by the formats and devices its kernel takes."""
+    """A page layout a state op's kernel can address, for pools in the KV formats ``kv_formats`` names and on the
+    devices ``devices`` names."""
 
-    formats: frozenset[str] = frozenset(PLAIN_FORMATS)
+    kv_formats: frozenset[str] = frozenset(PLAIN_FORMATS)
     devices: frozenset[str] | None = None    # None: any
 
     def __post_init__(self):
-        object.__setattr__(self, "formats", require_format_names(self.formats, f"{type(self).__name__}.formats"))
+        object.__setattr__(
+            self, "kv_formats", require_format_names(self.kv_formats, f"{type(self).__name__}.kv_formats"),
+        )
         if self.devices is not None:
             object.__setattr__(self, "devices", frozenset(self.devices))
 
     def matches(self, name: str, device: str) -> bool:
         """Whether the kernel takes pages in the format named ``name`` on a device of type ``device``."""
-        return name in self.formats and (self.devices is None or device in self.devices)
+        return name in self.kv_formats and (self.devices is None or device in self.devices)
 
 
 class PagedNHD(PagedFormat):
