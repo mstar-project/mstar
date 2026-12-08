@@ -1737,7 +1737,8 @@ def test_a_capture_combining_labels_over_a_placed_pool_is_refused_at_load_if_it_
     )
     joint = JointGroups(tp_group=_group(0, P), sp_group=CommGroup.trivial(), instance=_group(0, P))
     kv = types.SimpleNamespace(
-        can_capture_step=lambda step, spec=None: True, lean_capture=False, placement=PagedKVConfig(
+        can_capture_step=lambda step, spec=None: True, note_capture_buckets=lambda specs, step_tokens: None,
+        lean_capture=False, placement=PagedKVConfig(
             num_layers=1, num_kv_heads=1, head_dim=8, max_seq_len=64, page_size=8, context_parallel=True,
         ).place(joint, "kv"),
     )

@@ -20,7 +20,7 @@ from mstar.engine import accelerator_graph_runner as agr
 from mstar.engine import engine as engine_module
 from mstar.engine.accelerator_graph_config import BatchedAcceleratorGraphConfig
 from mstar.engine.engine import Engine
-from mstar.engine.resources import AttentionStep, Segment, StepContext, SubmoduleStep
+from mstar.engine.resources import AttentionStep, CGSlotSpec, Segment, StepContext, SubmoduleStep
 from mstar.engine.resources.attn.ragged.config import RaggedAttentionConfig, RaggedAttentionSpec
 from mstar.engine.resources.kv import manager as kv_manager
 from mstar.engine.resources.kv.config import KVReqConfig, KVStep, PagedKVConfig
@@ -494,8 +494,8 @@ def _capture_runner(monkeypatch):
     )
     runner._resident = None
     runner._graph_backend = SimpleNamespace(set_device=lambda: None, synchronize=lambda: None)
-    spec = SimpleNamespace(
-        bucket=BucketKey("decode", 1, 1), slot=0, bs=1, num_tokens=1, config_idx=0,
+    spec = CGSlotSpec(
+        bucket=BucketKey("decode", 1, 1), slot=0, config_idx=0,
         config=BatchedAcceleratorGraphConfig(
             capture_graph_walk="decode", capture_batch_sizes=[1],
             single_request_inputs=NodeInputs(tensor_inputs={}, input_seq_len=1),

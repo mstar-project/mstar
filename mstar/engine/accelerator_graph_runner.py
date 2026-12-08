@@ -28,6 +28,8 @@ from mstar.engine.accelerator_graph_config import (
     PiecewiseCaptureShape,
     PiecewiseConfigType,
     apply_token_ladders,
+    forces_prefill,
+    replayed_step_tokens,
 )
 from mstar.engine.resources import BucketKey, CGSlotSpec, KVStep, Resource, SlotLease, StepContext, StepRunner
 from mstar.engine.resources.resident import ResidentPlanner
@@ -311,10 +313,6 @@ def fail_if_required_regions_dropped(missing: list[str]) -> None:
             "accelerator graph capture left out " + ", ".join(missing) + ", which their regions "
             "require (no eager path serves them): free GPU memory, or capture fewer of their shapes"
         )
-
-
-def _is_packed(config: AcceleratorGraphConfig) -> bool:
-    return config.get_config_type() == AcceleratorGraphConfigType.FLASH_INFER_PACKED
 
 
 class CaptureCost(NamedTuple):
@@ -787,6 +785,7 @@ class AcceleratorGraphRunner:
             apply_token_ladders(
                 submodule_name, self._capture_configs, token_ladders, step_tokens, self._batch_sizes,
             )
+        self._step_tokens = step_tokens
         self._resources = resources
         self._step_runner = step_runner
         self._device = device
@@ -950,6 +949,12 @@ class AcceleratorGraphRunner:
             # every plain bucket before any lean twin, each by batch size, then total
             # tokens (largest first), so sizing and capture place the plain ones first
             slot_specs.sort(key=lambda s: (not s.bucket.lean, s.bs, s.num_tokens), reverse=True)
+            step_tokens = {
+                idx: replayed_step_tokens(self._capture_configs[idx], self._step_tokens, self._batch_sizes)
+                for idx in {spec.config_idx for spec in slot_specs}
+            }
+            for resource in self._resources.values():
+                resource.note_capture_buckets(slot_specs, lambda spec: step_tokens[spec.config_idx])
             blocked_configs = set()
             refused: set[BucketKey] = set()
             checked_configs = set()
@@ -973,8 +978,19 @@ class AcceleratorGraphRunner:
                 driven[spec.config_idx] = frozenset(
                     key for key in lean_keys if step is not None and key in step.steps
                 )
-                # each bucket asked over its config's widest step: an answer read off the step holds for the
-                # whole config, and one that depends on the bucket reads its spec
+                # the config's widest step asked alone: a resource that can't capture it drops the config
+                blocked_step = blocked_capture_resources(step, self._resources)
+                if blocked_step:
+                    logger.error(
+                        "Dropping accelerator graph config %s for %s: "
+                        "resources cannot capture: %s",
+                        spec.config_idx, self._submodule_name, blocked_step,
+                    )
+                    blocked_configs.add(spec.config_idx)
+                    continue
+                # then each bucket over that step, for an answer that depends on the bucket. A refused bucket
+                # runs eagerly, even every bucket of the config: it is warmed up, so its eager peak is sized,
+                # and the config still caps its walk's batch at what was sized
                 # (a batch size listed twice is one bucket)
                 buckets = {
                     other.bucket: other for other in slot_specs
@@ -984,14 +1000,6 @@ class AcceleratorGraphRunner:
                     bucket: keys for bucket, other in buckets.items()
                     if (keys := blocked_capture_resources(step, self._resources, other))
                 }
-                if len(blocked) == len(buckets):
-                    logger.error(
-                        "Dropping accelerator graph config %s for %s: "
-                        "resources cannot capture: %s",
-                        spec.config_idx, self._submodule_name, sorted(set().union(*blocked.values())),
-                    )
-                    blocked_configs.add(spec.config_idx)
-                    continue
                 if blocked:
                     # one line per config, naming the plain buckets (a lean twin goes with its plain one)
                     shown = [bucket for bucket in blocked if not bucket.lean] or list(blocked)
@@ -1348,7 +1356,7 @@ class AcceleratorGraphRunner:
                 slot=spec.slot,
                 capture=True,
                 slot_lease=lease,
-                force_prefill=_is_packed(config),
+                force_prefill=spec.forces_prefill,
                 # a lean twin records none of its lean resources' kernels
                 lean=spec.bucket.lean,
             ))
@@ -1643,9 +1651,9 @@ class AcceleratorGraphRunner:
             graph_walk, bs, num_tokens, cg_key_info
         ) is not None
 
-    def is_packed(self, lease: SlotLease) -> bool:
-        """Whether ``lease`` replays a packed capture."""
-        return _is_packed(self._buckets[lease.bucket].config)
+    def forces_prefill(self, lease: SlotLease) -> bool:
+        """Whether a step that replays ``lease`` plans as prefill whatever its rows' lengths (`forces_prefill`)."""
+        return forces_prefill(self._buckets[lease.bucket].config)
 
     def lease_slot(
         self, graph_walk: str, bs: int,
@@ -2147,30 +2155,34 @@ class PiecewiseAcceleratorGraphRunner:
                     self._dummy_rows.handles(self._dummy_key(shape, 0), shape.bs),
                     list(shape.seq_lens), leased=True,
                 )
-                # each shape asked over the region's step at its first (smallest) shape: an answer read off
-                # the step holds for the whole region, and one that depends on the shape reads its spec
-                blocked = {
-                    (s.bs, s.total_tokens): keys for s in shapes
-                    if (keys := blocked_capture_resources(
-                        step, self._resources, CGSlotSpec(bucket=self._bucket(s), slot=0, config=self._config),
-                    ))
+                specs = [CGSlotSpec(bucket=self._bucket(s), slot=0, config=self._config) for s in shapes]
+                for resource in self._resources.values():
+                    # a region's steps run under no budget the runner knows
+                    resource.note_capture_buckets(specs, lambda spec: None)
+                # the region's step at its first (smallest) shape asked alone: a resource that can't capture it
+                # drops the region; then each shape over that step, for an answer that depends on the shape,
+                # and a refused shape runs eagerly, even every shape (see `AcceleratorGraphRunner`)
+                blocked_step = blocked_capture_resources(step, self._resources)
+                blocked = {} if blocked_step else {
+                    (s.bs, s.total_tokens): keys for s, spec in zip(shapes, specs, strict=True)
+                    if (keys := blocked_capture_resources(step, self._resources, spec))
                 }
-                # (a batch size listed twice is one shape)
-                if len(blocked) == len({(s.bs, s.total_tokens) for s in shapes}):
+                if blocked_step:
                     logger.error(
                         "Dropping piecewise accelerator graph config %s: "
-                        "resources cannot capture: %s", self._label, sorted(set().union(*blocked.values())),
+                        "resources cannot capture: %s", self._label, blocked_step,
                     )
                     self.dropped_shapes = [(s.bs, s.total_tokens) for s in shapes]
                     shapes = []
                 elif blocked:
+                    # (a batch size listed twice is one shape)
                     logger.warning(
                         "PiecewiseAcceleratorGraphRunner[%s] runs %d of its %d shapes eagerly, (bs, total_tokens) "
                         "%s: resources cannot capture them: %s", self._label, len(blocked),
                         len({(s.bs, s.total_tokens) for s in shapes}), list(blocked),
                         sorted(set().union(*blocked.values())),
                     )
-                self._refused = frozenset(blocked) if shapes else frozenset()
+                self._refused = frozenset(blocked)
             if shapes:
                 self._size_slots()
                 self._step_runner.build_accelerator_graph_buffers(
@@ -2504,7 +2516,7 @@ class PiecewiseAcceleratorGraphRunner:
             slot=slot,
             capture=capture,
             slot_lease=None if bucket is None else SlotLease(slot=slot, bucket=bucket),
-            force_prefill=self._config.get_config_type() == PiecewiseConfigType.PACKED,
+            force_prefill=forces_prefill(self._config),
             lean=self._lean,
         )
         ctx.set_padded_rids(tuple(request_ids))

@@ -43,9 +43,10 @@ def test_resource_owns_kernel_capture_support(device_type):
     assert not object.__new__(DenseAttentionManager).can_capture()
 
 
-def _runner(resource, piecewise: bool, batch_sizes=(1, 2)):
+def _runner(resource, piecewise: bool, batch_sizes=(1, 2), walks=("decode",), step_tokens=lambda walk, rows: None):
     """A runner over one config of two buckets, batch sizes 1 and 2, whose step is ``resource``'s alone; with its
-    step declaration and step runner."""
+    step declaration and step runner. A whole-forward one has a config per walk of ``walks``, and the scheduler's
+    ``step_tokens``."""
     step = SimpleNamespace(steps={"attention": object()}, state={})
     declare = Mock(return_value=step)
     step_runner = Mock()
@@ -60,18 +61,22 @@ def _runner(resource, piecewise: bool, batch_sizes=(1, 2)):
             autocast_dtype=None, num_slots=2,
         )
     else:
-        config = BatchedAcceleratorGraphConfig(
-            capture_graph_walk="decode", capture_batch_sizes=list(batch_sizes),
-            single_request_inputs=NodeInputs(tensor_inputs={}, input_seq_len=1),
-        )
+        configs = [
+            BatchedAcceleratorGraphConfig(
+                capture_graph_walk=walk, capture_batch_sizes=list(batch_sizes),
+                single_request_inputs=NodeInputs(tensor_inputs={}, input_seq_len=1),
+            )
+            for walk in walks
+        ]
         submodule = SimpleNamespace(
-            get_accelerator_graph_configs=lambda *args: [config], declare_step=declare,
+            get_accelerator_graph_configs=lambda *args: configs, declare_step=declare,
             compiled_entries_per_shape=1,
         )
         runner = AcceleratorGraphRunner(
             submodule_name="llm", submodule=submodule, resources={"attention": resource},
             step_runner=step_runner, device=torch.device("cpu"), autocast_dtype=None,
             joint_comm_group=SimpleNamespace(world_size=1), num_slots=2, head_shards=1,
+            step_tokens=step_tokens,
         )
     return runner, declare, step_runner
 
@@ -134,13 +139,80 @@ def test_a_bucket_a_resource_refuses_runs_eagerly_while_the_rest_of_its_config_c
 
 
 @pytest.mark.parametrize("piecewise", [False, True])
+def test_a_resource_sees_every_bucket_before_it_is_asked_about_any(piecewise):
+    """A resource whose answer for one bucket reads the others (GDN's default captured-prefill bound) is given every
+    bucket of the runner, of every config, once, before `can_capture_step` is asked about any, with the most tokens
+    the scheduler gives a step that replays each (`replayed_step_tokens`: its walk's at the config's widest batch;
+    none a piecewise runner knows). Here it refuses all but the smallest it was given."""
+    calls = []
+
+    def note(specs, step_tokens):
+        calls.append(("note", sorted({(spec.bucket.graph_walk, spec.bucket.bs, step_tokens(spec)) for spec in specs})))
+
+    def ask(step, spec=None):
+        calls.append(("ask", None if spec is None else spec.bucket.bs))
+        noted = [c[1] for c in calls if c[0] == "note"]
+        return spec is None or (bool(noted) and spec.bucket.bs == min(bs for _, bs, _ in noted[-1]))
+
+    resource = make_resource(can_capture_step=ask, note_capture_buckets=note)
+    runner, _, _ = _runner(
+        resource, piecewise, batch_sizes=(1, 2, 4), walks=("decode", "verify_draft"),
+        step_tokens=lambda walk, rows: 100 * rows + len(walk),
+    )
+    runner.prepare_for_capture()
+
+    noted = [(walk, bs, 100 * 4 + len(walk)) for walk in ("decode", "verify_draft") for bs in (1, 2, 4)]
+    if piecewise:
+        noted = [(agr.PIECEWISE_WALK, bs, None) for bs in (1, 2, 4)]
+    assert calls[0] == ("note", sorted(noted)), calls
+    assert [c for c in calls if c[0] == "note"] == [calls[0]], calls
+    asked = sorted(c[1] for c in calls if c[0] == "ask" and c[1] is not None)
+    assert asked == ([1, 2, 4] if piecewise else [1, 1, 2, 2, 4, 4]), calls
+    refused = runner._refused if piecewise else {(bucket.graph_walk, bucket.bs) for bucket in runner._refused}
+    assert refused == (
+        {(2, 8), (4, 16)} if piecewise else {(walk, bs) for walk in ("decode", "verify_draft") for bs in (2, 4)}
+    ), refused
+
+
+@pytest.mark.parametrize("piecewise", [False, True])
 @pytest.mark.parametrize("batch_sizes", [(1, 2), (1, 2, 2)])
-def test_a_config_whose_every_bucket_a_resource_refuses_is_dropped_whole(caplog, piecewise, batch_sizes):
-    """A resource that refuses every bucket of a config, one by one, refuses the config: it is dropped with the
-    error a resource that can't capture at all gets, asked over one step, and nothing is built or warmed up for it.
-    A batch size listed twice is one bucket, so it doesn't keep the config."""
+def test_a_config_whose_every_bucket_a_resource_refuses_still_warms_up_and_caps_its_batch(
+    caplog, piecewise, batch_sizes,
+):
+    """A resource that takes the config's step but refuses each of its buckets (GDN at
+    ``max_captured_prefill_tokens: 0``, which refuses every prefill bucket) leaves the config whole, as one
+    refused bucket does: every bucket keeps its buffers and is warmed up, so its eager peak is sized, and runs
+    eagerly, with one warning and no error, and the config still caps its walk's batch at what was sized. A batch
+    size listed twice is one bucket."""
     resource = make_resource(can_capture_step=lambda step, spec=None: spec is None)
-    runner, declare, step_runner = _runner(resource, piecewise, batch_sizes)
+    runner, _, step_runner = _runner(resource, piecewise, batch_sizes)
+
+    with caplog.at_level("WARNING", logger="mstar.engine.accelerator_graph_runner"):
+        specs = runner.prepare_for_capture()
+
+    step_runner.build_accelerator_graph_buffers.assert_called_once()
+    logs = _runner_logs(caplog)
+    assert len(logs) == 1 and logs[0][0] == "WARNING", logs
+    what = "shapes eagerly, (bs, total_tokens) [(1, 4), (2, 8)]" if piecewise else (
+        "buckets eagerly, (bs, tokens) [(2, 2), (1, 1)]"
+    )
+    assert f"runs 2 of its 2 {what}: resources cannot capture them: ['attention']" in logs[0][1], logs
+    if piecewise:
+        assert {(shape.bs, shape.total_tokens) for shape in specs} == {(1, 4), (2, 8)}
+        assert runner._refused == {(1, 4), (2, 8)} and not runner.dropped_shapes
+    else:
+        assert {spec.bucket.bs for spec in specs} == {1, 2}
+        assert {bucket.bs for bucket in runner._refused} == {1, 2} and not runner.dropped_buckets
+        assert runner.max_batch_size_for("decode") == 2 and runner.captures_walk("decode")
+
+
+@pytest.mark.parametrize("piecewise", [False, True])
+def test_a_config_whose_step_a_resource_refuses_is_dropped_whole(caplog, piecewise):
+    """A resource that refuses the config's step itself (KDA's prefill on the torch reference) refuses the config,
+    whatever it would say of each bucket: it is dropped with one error, asked over one step, and nothing is built
+    or warmed up for it, nor does it cap its walk's batch."""
+    resource = make_resource(can_capture_step=lambda step, spec=None: spec is not None)
+    runner, declare, step_runner = _runner(resource, piecewise)
 
     with caplog.at_level("WARNING", logger="mstar.engine.accelerator_graph_runner"):
         assert not runner.prepare_for_capture()
@@ -226,7 +298,10 @@ def test_a_config_a_resource_blocks_neither_replays_its_walk_nor_caps_its_batch(
 def test_empty_capture_batch_sizes_capture_nothing(piecewise):
     """``capture_batch_sizes=[]`` means no capture in both runners (``None`` is the
     runner's defaults)."""
-    resource = SimpleNamespace(can_capture=lambda: True, force_double_buffer=False, lean_capture=False)
+    resource = SimpleNamespace(
+        can_capture=lambda: True, force_double_buffer=False, lean_capture=False,
+        note_capture_buckets=lambda specs, step_tokens: None,
+    )
     declare = Mock(return_value=SimpleNamespace(steps={"attention": object()}))
     if piecewise:
         runner = PiecewiseAcceleratorGraphRunner(
