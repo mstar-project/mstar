@@ -35,7 +35,6 @@ from mstar.engine.resources.spec import (
     CombinedSplit,
     apply_yaml_overrides,
     resolve_spec_dependencies,
-    spec_dependency_problems,
 )
 from mstar.engine.state import (
     Array,
@@ -641,21 +640,13 @@ def test_a_model_declares_nothing_and_sets_no_kernels_by_default():
     assert Model.declare_state(None) == [] and Model.kernel_settings(None) == {}
 
 
-def test_node_resources_are_the_built_specs_and_then_the_hand_written_ones():
-    specs = node_resources(_Declaring(_kv(), specs=[_SAMPLER]))
-    assert [spec.resource_key for spec in specs] == ["kv", "attn", "sampler"]
+def test_node_resources_are_the_built_specs():
+    assert [spec.resource_key for spec in node_resources(_Declaring(_kv()))] == ["kv", "attn"]
 
 
 def test_node_resources_pass_the_model_kernel_settings():
     specs = node_resources(_Declaring(_kv(), settings={"attn": {"decode_fmha": True}}))
     assert specs[1].config.decode_fmha is True
-
-
-def test_a_declared_name_clashing_with_a_hand_written_key_is_caught_on_the_joined_specs():
-    clash = SamplerSpec(resource_key="kv", nodes={"llm"}, vocab_size=16)
-    assert spec_dependency_problems(node_resources(_Declaring(_kv(), specs=[clash]))) == [
-        "two resources declared under the key 'kv'",
-    ]
 
 
 def test_enabled_resources_builds_from_the_declarations():
