@@ -279,8 +279,8 @@ def _op(monkeypatch):
         def write_latent(kv, layer, ckv, kpe, *, target):
             target.cache[target.page_of_token, target.slot_of_token] = torch.cat([ckv, kpe], -1)
 
-        def reference(kv, layer, ckv, kpe):
-            kv.add(layer, ckv=ckv, kpe=kpe)
+        def reference(kv, layer, ckv, kpe, *, keep=None):
+            kv.add(layer, ckv=ckv, kpe=kpe, keep=keep)
 
         return state_op(adds=("kv",), formats=formats, reference=reference)(kernel or write_latent)
 
@@ -296,11 +296,13 @@ def test_the_latent_handle_takes_the_fused_prep_on_mla_pages(_op):
     h = _handle(kv=_StubMLAPages())
     assert h.takes_fused(write.op), "a latent op would run its reference on the pages it addresses"
     _begin(h)
-    target = h.fused_target(1)
+    target = h.fused_target(1, None)
     assert isinstance(target, PagedLatentTarget) and target.count == TOKENS and target.rope_table is None
     assert target.cache.data_ptr() == h._kv.pages[1].data_ptr() and 1 in h._kept, (
         "the fused op is layer 1's add, into layer 1's pages"
     )
+    h.fused_target(0, False)
+    assert 0 in h._scratch and 0 not in h._kept, "a fused op with keep=False is layer 0's scratch add"
 
 
 def test_a_latent_handle_takes_no_nhd_format(_op):
@@ -354,5 +356,5 @@ def test_conformance_compares_a_latent_kernel_on_the_step_s_slots(_op):
 
 def test_a_handle_with_no_pages_refuses_pool_and_slots():
     h = _NoPages(_latent(), {})
-    for call in (h._pages, lambda: h._slots(0), lambda: h.fused_target(0)):
+    for call in (h._pages, lambda: h._slots(0), lambda: h.fused_target(0, None)):
         _refused(r"no layout yet: \w+ on a _NoPages", call)

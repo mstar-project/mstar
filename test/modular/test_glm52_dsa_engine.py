@@ -146,6 +146,14 @@ def test_model_kwarg_dsa_long_context():
     assert any(f"Array {INDEX_KEYS!r} has other verify_span" in each for each in state_declaration_problems(mtp))
 
 
+def test_mtp_verifies_its_drafts_on_the_sampler():
+    """The decode step verifies k drafts on the sampler, whose block the latent array's verify span holds."""
+    mtp = Glm52Model(model_path_hf="", mtp_num_draft_tokens=2)
+    (sampler,) = [d for d in mtp.declare_state() if d.name == SAMPLER]
+    assert (sampler.verify, sampler.penalty) == (2, False)
+    assert state_declaration_problems(mtp) == []
+
+
 def test_reduced_variant_grows_trunk_for_mtp():
     # reduced() sizes 2 trunk layers, landing the MTP position on a SHARED
     # indexer slot; a reduced-variant serve yaml with MTP on must still
