@@ -70,7 +70,8 @@ gets faster on a GPU without a change to model code.
    `sweep.py`. Its `run_bucket(m, current)` checks and times the candidates at `m` tokens and
    returns a `BucketResult`; its `check(entry)` raises where the kernel's lookup would refuse the
    entry; an op whose rows need more than merging runs of equal winners (`moe_decode`) also
-   assembles them (`rows`).
+   assembles them (`rows`). What it times beyond the op's shape and dtype goes in its
+   `provenance` dict, which the sweep adds to the entry's.
 
 ## The ops
 
@@ -82,7 +83,11 @@ gets faster on a GPU without a change to model code.
   `fused_experts`' per-pair path (Qwen3-Omni): up to which token count it runs, and its tiles
   (`gate_up` `bj, bk, warps`; `down` `bn, bc, warps`; no router). An entry of the `"*"` row
   alone runs the grouped GEMMs at every count. The sweep times fp8 only, so a bf16 entry is
-  measured end to end, its provenance naming how.
+  measured end to end, its provenance naming how. The fp8 kernels run the calling model's SwiGLU
+  clamp, which changes their speed and crossover, and the lookup doesn't read it: the sweep takes
+  the clamp from the configs of the models with the swept shape (`MODELS` in `moe_decode.py`; add
+  a new caller there) and records it as `swiglu_limit`, and `test_kernel_registry.py` fails on an
+  fp8 entry whose recorded clamp isn't every such model's.
 - `ragged_attention`: a cacheless self-attention's kernel by one rank's head geometry
   (`--shape num_qo_heads=...,num_kv_heads=...,head_dim=...`), rows by the longest query segment:
   torch's cuDNN SDPA (`cudnn`) or a FlashInfer ragged backend (`flashinfer`, `{"backend": ...}`),

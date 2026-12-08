@@ -1049,14 +1049,13 @@ def test_shipped_config_passes_startup_validation(config_path, tmp_path, monkeyp
 
 # Shipped configs whose KV pools hold fewer than max_concurrent_requests requests at full length, on purpose, each
 # with why. Startup passes them since each request reserves its footprint at admission and the rest wait there.
-OVERSUBSCRIBED: dict[str, str] = {
-    "glm52_tp8_longctx.yaml": "the pool holds about one 256k-token request beside ~96 GB of weights a rank, and "
-                              "short requests run beside a long one",
-    "glm52_tp8_longctx_mtp.yaml": "glm52_tp8_longctx.yaml's pool, with drafting",
-    "glm5_next_tp8_longctx.yaml": "the pool holds one 1M-token request and ~100k tokens of others beside the weights, "
-                                  "and its 64 KDA slots let short requests run beside a long one",
-    "glm5_next_tp8_longctx_mtp.yaml": "glm5_next_tp8_longctx.yaml's pool, with drafting",
-}
+# (The GLM long-context override's are in test_glm_configs.py.)
+OVERSUBSCRIBED: dict[str, str] = {}
+
+
+def test_oversubscribed_names_shipped_configs():
+    """An entry outlives its config only by mistake, which no other test would see."""
+    assert set(OVERSUBSCRIBED) <= {path.name for path in SHIPPED_CONFIGS}
 
 
 @pytest.mark.parametrize("config_path", SHIPPED_CONFIGS, ids=lambda p: p.name)

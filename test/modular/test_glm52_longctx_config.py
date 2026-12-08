@@ -1,6 +1,9 @@
-"""GLM-5.2's long-context config: the path it builds, the chunks it prefills in, the pages it holds."""
+"""GLM-5.2's long-context override: the path it builds, the chunks it prefills in, the pages it holds."""
 import sys
 from pathlib import Path
+
+from test_glm_configs import GREEDY, LONG
+from test_glm_configs import _config as glm_config
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
@@ -10,12 +13,9 @@ from mstar.model.glm52.glm52_model import Glm52Model  # noqa: E402
 
 
 def test_longctx_config_window_fits_its_pages():
-    """The long-context yaml builds the DSA path, and its cache (the latents and, on the same
-    pages, the index keys) holds a full window."""
-    import yaml
-
-    path = Path(__file__).resolve().parents[2] / "configs" / "glm52_tp8_longctx.yaml"
-    cfg = yaml.safe_load(path.read_text())
+    """glm52_tp8.yaml with the long-context override builds the DSA path, and its cache (the latents and, on the
+    same pages, the index keys) holds a full window."""
+    cfg = glm_config("glm52_tp8.yaml", (LONG,))
     model = Glm52Model("", tokenizer_mode="byte", config_variant="full", **cfg["model_kwargs"])
     assert model.config.dsa_long_context
     assert cfg["resources"][INDEX_KEYS] == {"shard_prefill": True}
@@ -33,15 +33,12 @@ def test_longctx_config_window_fits_its_pages():
 
 
 def test_longctx_mtp_config_drafts_past_index_topk():
-    """The long-context MTP yaml builds the DSA path with drafting: the keys verify with the latents, whose settle
-    takes a rejected block's rows back, an MTP index plane among them; its pool holds a full window, as the
-    long-context yaml's."""
-    import yaml
-
+    """With the MTP override as well it builds the DSA path with drafting: the keys verify with the latents, whose
+    settle takes a rejected block's rows back, an MTP index plane among them; its pool holds a full window, as the
+    long-context override's alone."""
     from mstar.engine.state.adapters import LATENT, storage_of
 
-    path = Path(__file__).resolve().parents[2] / "configs" / "glm52_tp8_longctx_mtp.yaml"
-    cfg = yaml.safe_load(path.read_text())
+    cfg = glm_config("glm52_tp8.yaml", (GREEDY, LONG))
     model = Glm52Model("", tokenizer_mode="byte", config_variant="full", **cfg["model_kwargs"])
     assert model.config.dsa_long_context and model.config.mtp_num_draft_tokens == 3
     declared = {each.name: each for each in model.declare_state()}

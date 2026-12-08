@@ -9,7 +9,6 @@ from fractions import Fraction
 from typing import TYPE_CHECKING, Any, NamedTuple, Type
 
 import torch
-import yaml
 
 from mstar.api_server import media_io
 from mstar.communication.tensors import NameToTensorList
@@ -50,6 +49,7 @@ from mstar.model.submodule_base import (
     chunk_tick_name,
 )
 from mstar.model.utils import TextChunkDetokenizer, TextOutput, drop_stop_tokens
+from mstar.utils.config_yaml import load_config
 
 
 def _wrap_node_in_loop(
@@ -760,8 +760,7 @@ class Model(ABC):
         from mstar.validation import DeploymentError
         from mstar.validation.placement import check_placement
 
-        with open(config_path, "r") as f:
-            config = yaml.safe_load(f)
+        config = load_config(config_path)
         problems = check_placement(self, config)
         if problems:
             raise DeploymentError(config_path, problems)
@@ -775,8 +774,7 @@ class Model(ABC):
         ]
 
     def get_sharding_config(self, config_path: str) -> ShardingConfig:
-        with open(config_path, "r") as f:
-            config = yaml.safe_load(f)
+        config = load_config(config_path)
 
         sharding_config = self.get_default_sharding_config()
 

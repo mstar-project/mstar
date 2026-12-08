@@ -5,12 +5,12 @@ the holed pool keeps."""
 from __future__ import annotations
 
 import sys
-from pathlib import Path
 
 sys.path.insert(0, ".")
 
 import pytest
 import yaml
+from test_glm_configs import LONG, _config
 from test_kv_layout_intake import _Comm, _preprocess, _ScriptDoneError
 
 import mstar.conductor.conductor as conductor_mod
@@ -121,10 +121,10 @@ def test_under_mtp_a_request_that_asks_no_length_runs_to_the_most_max_tokens_may
 
 
 def test_a_request_with_no_max_tokens_reserves_the_long_context_window(tmp_path, monkeypatch):
-    """On the shipped 1M deployment a request that names no max_tokens may run to the end of the window, and the
-    footprint the conductor sends each rank, which its pool reserves at admission, is the whole window. No
-    deployment budget cuts it short."""
-    config = yaml.safe_load((Path(__file__).resolve().parents[2] / "configs/glm5_next_tp8_longctx.yaml").read_text())
+    """On the 1M deployment glm.mdx gives (glm5_next_tp8.yaml with its long-context override) a request that names
+    no max_tokens may run to the end of the window, and the footprint the conductor sends each rank, which its pool
+    reserves at admission, is the whole window. No deployment budget cuts it short."""
+    config = _config("glm5_next_tp8.yaml", (LONG,))
     model = _model(**config["model_kwargs"])
     rows = _rows(model)
     assert rows == config["max_seq_len"]

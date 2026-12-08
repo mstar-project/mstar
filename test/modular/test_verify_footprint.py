@@ -1,8 +1,8 @@
 """A verify step writes its whole block before its settle takes the rejected entries back, and the worker builds the
-next step before a step's stop lands, so on every shipped config that drafts, a request's footprint must cover the most
-its steps write. Each test runs one request in a pool that holds just the footprint admission reserves, from the layout
-the model and its storage give, with the KV manager's debug checks on: the steps that write furthest must each be
-admitted, commit inside the layout and never take a page past the footprint."""
+next step before a step's stop lands, so on every deployment we ship that drafts, a request's footprint must cover the
+most its steps write. Each test runs one request in a pool that holds just the footprint admission reserves, from the
+layout the model and its storage give, with the KV manager's debug checks on: the steps that write furthest must each
+be admitted, commit inside the layout and never take a page past the footprint."""
 
 from __future__ import annotations
 
@@ -15,6 +15,8 @@ sys.path.insert(0, ".")
 import pytest
 import torch
 import yaml
+from test_glm_configs import GREEDY, LONG, PICKER
+from test_glm_configs import _config as glm_config
 from test_kv_prefix_lease import _StubTransfer
 
 from mstar.engine.resources.kv import manager as manager_mod
@@ -31,12 +33,18 @@ LOGGER = "mstar.engine.resources.kv.manager"
 RID = "r"
 
 
-def _drafting() -> list[Path]:
-    """Every shipped config whose model drafts tokens, so verifies them."""
-    return [
-        path for path in sorted(CONFIGS.glob("*.yaml"))
-        if (yaml.safe_load(path.read_text()).get("model_kwargs") or {}).get("mtp_num_draft_tokens")
+def _drafting() -> list:
+    """Every deployment we ship whose model drafts tokens, so verifies them: a config that sets
+    ``mtp_num_draft_tokens``, and each GLM config under glm.mdx's MTP override, alone and with its long-context one."""
+    configs = [
+        pytest.param(deployment, id=path.stem) for path in sorted(CONFIGS.glob("*.yaml"))
+        if ((deployment := yaml.safe_load(path.read_text())).get("model_kwargs") or {}).get("mtp_num_draft_tokens")
     ]
+    overrides = [
+        pytest.param(glm_config(name, chosen), id="-".join((Path(name).stem, *chosen)))
+        for name in PICKER for chosen in ((GREEDY,), (GREEDY, LONG))
+    ]
+    return configs + overrides
 
 
 @pytest.fixture(autouse=True)
@@ -76,9 +84,8 @@ def _write(kv: KVManager, walk: str, label: str, span: int) -> bool:
     return True
 
 
-@pytest.mark.parametrize("path", _drafting(), ids=lambda path: path.stem)
-def test_a_verify_step_writes_inside_the_pages_admission_reserved(path, caplog):
-    deployment = yaml.safe_load(path.read_text())
+@pytest.mark.parametrize("deployment", _drafting())
+def test_a_verify_step_writes_inside_the_pages_admission_reserved(deployment, caplog):
     model = get_model_class(deployment["model"])("", tokenizer_mode="byte", **deployment["model_kwargs"])
     declared = model.declare_state()
     verifying = {each.name: each for each in declared if isinstance(each, Array) and each.verify_span > 1}
@@ -113,25 +120,24 @@ def test_a_verify_step_writes_inside_the_pages_admission_reserved(path, caplog):
                 assert _write(kv, "prefill", label, prompt)
                 for step, kept in enumerate(steps):
                     assert _write(kv, "decode", label, block), (
-                        f"{path.name}: {key}/{label}'s decode step {step} of {len(steps)} writes a {block}-entry "
-                        f"block past the {footprint} pages its footprint reserved (layout {request.kv_layout[label]})"
+                        f"{key}/{label}'s decode step {step} of {len(steps)} writes a {block}-entry block "
+                        f"past the {footprint} pages its footprint reserved (layout {request.kv_layout[label]})"
                     )
                     if kept is not None:
                         kv.correct_len(RID, label, kept - block)
             assert not caplog.records, caplog.text
             assert kv._streams[RID][label].peak <= footprint
             checked += 1
-    assert checked, f"{path.name}: no paged array verifies"
+    assert checked, "no paged array verifies"
 
 
-@pytest.mark.parametrize("path", _drafting(), ids=lambda path: path.stem)
-def test_the_startup_check_refuses_a_pool_a_full_length_request_cannot_reserve(path):
+@pytest.mark.parametrize("deployment", _drafting())
+def test_the_startup_check_refuses_a_pool_a_full_length_request_cannot_reserve(deployment):
     """The startup check sizes a verifying pool's request as admission does, with the rows its verify blocks write
     past the kept entries: the smallest pool it passes admits a request whose loop runs to the pool's last position,
     the most `KVReqConfig.validate` lets a layout hold, and a page fewer, which would refuse that request with a 400,
     fails the deployment's validation instead. A holed pool keeps its blocks inside its rows, so its check is the
     same with and without them."""
-    deployment = yaml.safe_load(path.read_text())
     model = get_model_class(deployment["model"])("", tokenizer_mode="byte", **deployment["model_kwargs"])
     declared = model.declare_state()
     verifying = {each.name for each in declared if isinstance(each, Array) and each.verify_span > 1}
@@ -160,12 +166,12 @@ def test_the_startup_check_refuses_a_pool_a_full_length_request_cannot_reserve(p
         holds = spec.config.pages_of(1 + request.pages(spec.nodes, caps, spec.config), round_up=True)
 
         config, spec = sized(key, holds)
-        model.validate_config_yaml(config, path.name)
+        model.validate_config_yaml(config, "cfg.yaml")
         request.validate(spec)
         config, spec = sized(key, holds - 1)
         with pytest.raises(ValueError, match=f"a request at full length and the sink page need {holds} pages"):
-            model.validate_config_yaml(config, path.name)
+            model.validate_config_yaml(config, "cfg.yaml")
         with pytest.raises(ValueError, match="pages"):
             request.validate(spec)
         checked += 1
-    assert checked, f"{path.name}: no paged array verifies"
+    assert checked, "no paged array verifies"
