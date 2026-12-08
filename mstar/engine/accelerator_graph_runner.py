@@ -867,6 +867,10 @@ class AcceleratorGraphRunner:
     def any_graphs(self):
         return bool(self._buckets)
 
+    @property
+    def any_refused(self) -> bool:
+        return bool(self._refused)
+
     def _batch_sizes(self, config: AcceleratorGraphConfig) -> list[int]:
         # None defers to the defaults; [] captures nothing, as in the piecewise runner
         return self.CAPTURE_BATCH_SIZES if config.capture_batch_sizes is None else config.capture_batch_sizes
@@ -1020,6 +1024,37 @@ class AcceleratorGraphRunner:
                         f"context-parallel KV pools {pools} can't plan: capture it at batch size 1 only, "
                         "or turn context_parallel off"
                     )
+            if self._comm_group.world_size > 1 and slot_specs:
+                config_idxs = sorted({spec.config_idx for spec in slot_specs})
+                ordered_buckets = list(dict.fromkeys(spec.bucket for spec in slot_specs))
+                agreed = self._comm_group.agree(
+                    [int(idx in blocked_configs) for idx in config_idxs]
+                    + [int(bucket in refused) for bucket in ordered_buckets],
+                    ReduceOp.MAX,
+                )
+                n_cfg = len(config_idxs)
+                agreed_blocked = {idx for idx, flag in zip(config_idxs, agreed[:n_cfg], strict=True) if flag}
+                agreed_refused = {
+                    bucket for bucket, flag in zip(ordered_buckets, agreed[n_cfg:], strict=True) if flag
+                }
+                peer_blocked = sorted(agreed_blocked - blocked_configs)
+                if peer_blocked:
+                    logger.error(
+                        "Dropping accelerator graph configs %s for %s: refused on another rank",
+                        peer_blocked, self._submodule_name,
+                    )
+                surviving_buckets = {spec.bucket for spec in slot_specs if spec.config_idx not in agreed_blocked}
+                agreed_refused &= surviving_buckets
+                peer_only = [b for b in ordered_buckets if b in (agreed_refused - refused)]
+                shown_peer = [b for b in peer_only if not b.lean] or peer_only
+                if shown_peer:
+                    logger.warning(
+                        "Accelerator graph runner for %s runs %d additional buckets eagerly, (bs, tokens) %s: "
+                        "refused on another rank",
+                        self._submodule_name, len(shown_peer), [(b.bs, b.num_tokens) for b in shown_peer],
+                    )
+                blocked_configs = agreed_blocked
+                refused = agreed_refused
             self._blocked_buckets = list(dict.fromkeys(
                 spec.bucket for spec in slot_specs if spec.config_idx in blocked_configs and not spec.bucket.lean
             ))
@@ -1030,12 +1065,13 @@ class AcceleratorGraphRunner:
                 spec for spec in slot_specs
                 if spec.config_idx not in blocked_configs and spec.bucket.lean <= driven[spec.config_idx]
             ]
+            captured_specs = [spec for spec in slot_specs if spec.bucket not in refused]
             max_seq_len = max((
-                spec.bucket.num_tokens for spec in slot_specs
+                spec.bucket.num_tokens for spec in captured_specs
             ), default=1)
-            if slot_specs:
+            if captured_specs:
                 self._step_runner.build_accelerator_graph_buffers(
-                    slot_specs, max_bs=self.max_bs, max_seq_len=max_seq_len,
+                    captured_specs, max_bs=max(spec.bs for spec in captured_specs), max_seq_len=max_seq_len,
                     node_name=self._submodule_name,
                 )
             self._prepared_slot_specs = slot_specs
@@ -1055,6 +1091,9 @@ class AcceleratorGraphRunner:
         # walk -> the buckets of it captured so far
         captured: dict[tuple, list[CaptureCost]] = {}
         for spec in self.prepare_for_capture():
+            if spec.slot > 0 and spec.bucket in self._refused:
+                # an eager step has no per-slot capture state; warm slot 0 once for the floor
+                continue
             # the warm-up may hold collectives; every rank sizes these specs, in
             # config order, as it does the captures
             self._comm_group.instance.barrier()
@@ -1341,9 +1380,11 @@ class AcceleratorGraphRunner:
             f"{spec.config_idx}_slot{spec.slot}", spec.bs
         )
         dummy_inputs = config.get_node_inputs(spec.bs, spec.num_tokens)
+        refused = spec.bucket in self._refused
         engine_inputs = self._dummy_engine_inputs(dummy_rids, walk)
-
-        lease = SlotLease(slot=spec.slot, bucket=spec.bucket)
+        if refused:
+            engine_inputs.captured = False
+        lease = None if refused else SlotLease(slot=spec.slot, bucket=spec.bucket)
         step = engine_step(
             self._submodule,
             graph_walk=walk, request_ids=dummy_rids, inputs=dummy_inputs,
@@ -1354,9 +1395,13 @@ class AcceleratorGraphRunner:
                 request_ids=tuple(dummy_rids),
                 graph_walk=walk,
                 slot=spec.slot,
+                # capture=True keeps synthetic dummy rows on stateful pools' sinks;
+                # slot_lease=None routes a refused bucket onto each resource's eager path.
                 capture=True,
                 slot_lease=lease,
-                force_prefill=spec.forces_prefill,
+                # serving sets force_prefill only under a lease (engine.py); a refused
+                # packed bucket runs eagerly without one, so match serving here too.
+                force_prefill=False if refused else spec.forces_prefill,
                 # a lean twin records none of its lean resources' kernels
                 lean=spec.bucket.lean,
             ))
@@ -1386,26 +1431,35 @@ class AcceleratorGraphRunner:
         try:
             static_inputs = prepare()
             # Intern before capture so every bucket of this config records the
-            # same GPU addresses; replay writes real values into them.
-            for key, value in list(static_inputs.items()):
-                if isinstance(value, torch.Tensor):
-                    seq_dim_override = (
-                        config.input_seq_dims.get(key) if config.input_seq_dims else None
-                    )
-                    static_inputs[key] = self._intern_static_buffer(
-                        spec.config_idx, key, value,
-                        seq_len=spec.num_tokens, seq_dim_override=seq_dim_override,
-                    )
+            # same GPU addresses; replay writes real values into them. Refused
+            # buckets never replay, so skip interning to avoid retaining
+            # oversized shared buffers for shapes that only run eagerly.
+            if not refused:
+                for key, value in list(static_inputs.items()):
+                    if isinstance(value, torch.Tensor):
+                        seq_dim_override = (
+                            config.input_seq_dims.get(key) if config.input_seq_dims else None
+                        )
+                        static_inputs[key] = self._intern_static_buffer(
+                            spec.config_idx, key, value,
+                            seq_len=spec.num_tokens, seq_dim_override=seq_dim_override,
+                        )
             static_input_keys = tuple(
                 key for key, value in static_inputs.items()
                 if isinstance(value, torch.Tensor)
             )
 
-            forward = self._forward_for(spec)
+            forward = (
+                self._submodule.forward_batched
+                if refused
+                and spec.config.capture_forward_method != "forward_batched"
+                and hasattr(self._submodule, "forward_batched")
+                else self._forward_for(spec)
+            )
             planner = self._resident
             resident = (
                 planner.capture_step(spec.bucket, spec.slot, step)
-                if planner is not None and planner.covers(spec.bucket)
+                if not refused and planner is not None and planner.covers(spec.bucket)
                 else None
             )
 
@@ -2167,37 +2221,67 @@ class PiecewiseAcceleratorGraphRunner:
                     (s.bs, s.total_tokens): keys for s, spec in zip(shapes, specs, strict=True)
                     if (keys := blocked_capture_resources(step, self._resources, spec))
                 }
-                if blocked_step:
-                    logger.error(
-                        "Dropping piecewise accelerator graph config %s: "
-                        "resources cannot capture: %s", self._label, blocked_step,
+                ordered_keys = list(dict.fromkeys((s.bs, s.total_tokens) for s in shapes))
+                agreed_blocked_step = bool(blocked_step)
+                agreed_refused = set(blocked)
+                if self._comm_group.world_size > 1:
+                    agreed = self._comm_group.agree(
+                        [int(bool(blocked_step))] + [int(key in blocked) for key in ordered_keys],
+                        ReduceOp.MAX,
                     )
+                    agreed_blocked_step = bool(agreed[0])
+                    agreed_refused = {
+                        key for key, flag in zip(ordered_keys, agreed[1:], strict=True) if flag
+                    }
+                if agreed_blocked_step:
+                    if blocked_step:
+                        logger.error(
+                            "Dropping piecewise accelerator graph config %s: "
+                            "resources cannot capture: %s", self._label, blocked_step,
+                        )
+                    else:
+                        logger.error(
+                            "Dropping piecewise accelerator graph config %s: "
+                            "refused on another rank", self._label,
+                        )
                     self.dropped_shapes = [(s.bs, s.total_tokens) for s in shapes]
                     shapes = []
-                elif blocked:
-                    # (a batch size listed twice is one shape)
-                    logger.warning(
-                        "PiecewiseAcceleratorGraphRunner[%s] runs %d of its %d shapes eagerly, (bs, total_tokens) "
-                        "%s: resources cannot capture them: %s", self._label, len(blocked),
-                        len({(s.bs, s.total_tokens) for s in shapes}), list(blocked),
-                        sorted(set().union(*blocked.values())),
-                    )
-                self._refused = frozenset(blocked)
+                    agreed_refused = set()
+                else:
+                    if blocked:
+                        # (a batch size listed twice is one shape)
+                        logger.warning(
+                            "PiecewiseAcceleratorGraphRunner[%s] runs %d of its %d shapes eagerly, (bs, total_tokens) "
+                            "%s: resources cannot capture them: %s", self._label, len(blocked),
+                            len(ordered_keys), list(blocked),
+                            sorted(set().union(*blocked.values())),
+                        )
+                    peer_refused = [key for key in ordered_keys if key in (agreed_refused - set(blocked))]
+                    if peer_refused:
+                        logger.warning(
+                            "PiecewiseAcceleratorGraphRunner[%s] runs %d additional shapes eagerly, (bs, total_tokens) "
+                            "%s: refused on another rank", self._label, len(peer_refused), peer_refused,
+                        )
+                self._refused = frozenset(agreed_refused)
             if shapes:
                 self._size_slots()
-                self._step_runner.build_accelerator_graph_buffers(
-                    [
-                        CGSlotSpec(
-                            bucket=self._bucket(shape), slot=slot,
-                            config=self._config,
-                        )
-                        for shape in shapes
-                        for slot in range(self._num_slots)
-                    ],
-                    max_bs=max(shape.bs for shape in shapes),
-                    max_seq_len=max(shape.total_tokens for shape in shapes),
-                    node_name=self._node_name,
-                )
+                captured_shapes = [
+                    shape for shape in shapes if (shape.bs, shape.total_tokens) not in self._refused
+                ]
+                if captured_shapes:
+                    self._step_runner.build_accelerator_graph_buffers(
+                        [
+                            CGSlotSpec(
+                                bucket=self._bucket(shape), slot=slot,
+                                config=self._config,
+                            )
+                            for shape in captured_shapes
+                            for slot in range(self._num_slots)
+                        ],
+                        max_bs=max(shape.bs for shape in captured_shapes),
+                        max_seq_len=max(shape.total_tokens for shape in captured_shapes),
+                        node_name=self._node_name,
+                    )
             self._prepared_shapes = shapes
         return self._prepared_shapes
 
@@ -2212,6 +2296,8 @@ class PiecewiseAcceleratorGraphRunner:
         captured: list[CaptureCost] = []
         for shape in shapes:
             for slot in range(self._num_slots):
+                if slot > 0 and (shape.bs, shape.total_tokens) in self._refused:
+                    continue
                 self._comm_group.instance.barrier()
                 free = torch.cuda.mem_get_info(self._device)[0]
                 try:
@@ -2414,9 +2500,10 @@ class PiecewiseAcceleratorGraphRunner:
             self._dummy_key(shape, slot), shape.bs
         )
         static_inputs = self._config.make_static_inputs(shape)
+        refused = (shape.bs, shape.total_tokens) in self._refused
         step = self._declare(
-            dummy_rids, shape.seq_lens, self._bucket(shape), capture=True,
-            slot=slot
+            dummy_rids, shape.seq_lens, None if refused else self._bucket(shape),
+            capture=True, slot=slot,
         )
         call = self._call_inputs(static_inputs, dummy_rids, step)
 

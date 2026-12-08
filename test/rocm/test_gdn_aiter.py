@@ -458,21 +458,22 @@ def test_a_prefill_bucket_past_the_bound_is_refused():
 
 
 def test_a_refused_bucket_of_more_rows_than_the_pool_has_warms_up():
-    """A refused bucket warms up on the eager kernel with all its rows on the
-    sink. AITER 0.1.25's HIP hidden-state stage requires
-    ``initial_state.size(0) >= rows``, so a 16-row bucket on an 8-slot pool
+    """A refused bucket warms up on the eager kernel (`lease=None`, `capture=True`)
+    with all its synthetic rows on the sink. AITER 0.1.25's HIP hidden-state stage
+    requires ``initial_state.size(0) >= rows``, so a 16-row bucket on an 8-slot pool
     takes the Triton stage instead of failing startup."""
     pool, manager = build(max_slots=8, max_captured_prefill_tokens=64)
     bucket = BucketKey("prefill", bs=16, num_tokens=128)
     config = PackedAcceleratorGraphConfig(
         capture_graph_walk="prefill", capture_token_lengths=[128], make_node_input=None,
     )
-    manager.build_accelerator_graph_buffers([CGSlotSpec(bucket, 0, config)], max_bs=16, max_seq_len=128)
+    spec = CGSlotSpec(bucket, 0, config)
+    assert not manager.can_capture_step(LinearAttnStep(), spec)
     dummies = [f"__cg_{i}" for i in range(16)]
     for rid in dummies:
         pool.ingest_request(rid)
     plan_step(pool, manager, [(rid, 8) for rid in dummies], walk="prefill",
-              lease=SlotLease(slot=0, bucket=bucket), capture=True)
+              lease=None, capture=True)
     assert type(manager.current_plan()._kernel) is AiterChunkedPrefill
     out = run(manager, pool, inputs(128), weights())
     torch.cuda.synchronize()

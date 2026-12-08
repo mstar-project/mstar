@@ -282,9 +282,9 @@ class Resource(ResidentHooks, ABC):
         so an answer read off ``step`` holds for the whole config, and one that depends on the bucket reads ``spec``
         (`CGSlotSpec.max_row_tokens` bounds the rows a replay of it carries). A bucket some resource refuses is
         warmed up and runs eagerly, even every bucket of a config. Answer from these and the resource's
-        configuration alone, never per-rank state, so every rank refuses the same buckets; an answer that reads
-        the installed kernels (GDN's on AITER read its release) assumes every rank runs the same build, which
-        nothing checks across ranks. ``spec`` is None when
+        configuration alone where possible; the graph runners agree on the union of per-step and per-bucket
+        refusals across ranks before building buffers or warming up, so ranks never diverge on sizing
+        barriers or captures even if a rank-local probe differs. ``spec`` is None when
         the runner asks about the step alone, first: refusing that drops the whole config, which then captures,
         warms up and caps nothing. An answer may also read the buckets `note_capture_buckets` gave before it, which
         every rank is given alike."""

@@ -367,15 +367,15 @@ def test_aiter_refuses_prefill_buckets_past_its_bound(on_platform, aiter_install
     assert captures(manager, batched(4 * bound))
     # asked about a step alone, with no bucket, it refuses nothing
     assert manager.can_capture_step(LinearAttnStep())
-    # a refused bucket warms up on the eager kernel it runs on when serving, a captured one on the bucket's
+    # a refused bucket warms up eagerly (no lease) on the chunked kernel, a captured one on the bucket's
     big, small = packed(1, 2 * bound), packed(8, bound)
     with caplog.at_level("INFO", logger="mstar.engine.resources.linear_attn.gdn"):
-        manager.build_accelerator_graph_buffers([big, small], max_bs=8, max_seq_len=2 * bound)
+        manager.note_capture_buckets([big, small], lambda spec: None)
     # the runner names the refused buckets; the reason, with the setting that moves the bound, is logged here once
     reasons = [r.getMessage() for r in caplog.records if r.name == "mstar.engine.resources.linear_attn.gdn"]
     assert len(reasons) == 1 and "runs 1 capture buckets eagerly" in reasons[0], reasons
     assert "max_captured_prefill_tokens" in reasons[0]
-    assert type(manager._get_wrapper("main", False, lease=SlotLease(0, big.bucket))._kernel) is AiterChunkedPrefill
+    assert type(manager._get_wrapper("main", False, lease=None)._kernel) is AiterChunkedPrefill
     small_kernel = manager._get_wrapper("main", False, lease=SlotLease(0, small.bucket))._kernel
     assert type(small_kernel) is AiterCapturedChunkedPrefill
 
@@ -470,11 +470,10 @@ def test_a_bucket_too_long_for_flydsls_prepare_is_chosen_off_the_chunked_kernel(
     )
     bucket = CGSlotSpec(BucketKey(graph_walk="prefill_text", bs=128, num_tokens=128 * 4096), 0, config)
     assert (bucket.max_row_tokens, bucket.num_tokens) == (4096, limit)
-    wide.note_capture_buckets([bucket], lambda spec: None)
+    with caplog.at_level("INFO", logger="mstar.engine.resources.linear_attn.gdn"):
+        wide.note_capture_buckets([bucket], lambda spec: None)
     assert type(wide._kernels.captured_prefill(128, limit, rows=128)) is AiterSequentialPrefill
     assert not captures(wide, bucket)
-    with caplog.at_level("INFO", logger="mstar.engine.resources.linear_attn.gdn"):
-        wide.build_accelerator_graph_buffers([bucket], max_bs=128, max_seq_len=4096)
     assert "the chunked kernel's prepare takes a bucket of fewer than 524288 tokens" in caplog.text, caplog.text
     # the limit rounds up where the heads don't divide 2**31: 2**31 / (48 x 128) = 349525.3
     heads48 = DeltaNetGeometry(num_k_heads=16, num_v_heads=48, head_k_dim=128, head_v_dim=128, conv_kernel_size=4)
@@ -573,14 +572,14 @@ def test_unset_the_chunked_kernel_captures_the_buckets_a_text_step_fills(on_plat
     ladder += [packed(128, n, walk="mixed", config_idx=2) for n in (1024, 2048, 2176)]
     manager.note_capture_buckets(ladder, lambda spec: 2100)
     assert all(captures(manager, spec) for spec in ladder)
-    # what the warm-up builds agrees: a refused bucket on the eager kernel, a captured one on the bucket's
+    # what the warm-up builds agrees: a refused bucket runs eagerly (no lease), a captured one on the bucket's
     manager = qwen35_manager()
     qwen35_refused(manager, QWEN35_9B)
     kept = packed(4, 2048, walk="prefill_vision", config_idx=3)
     eager = packed(4, 4096, walk="prefill_vision", config_idx=3)
-    manager.build_accelerator_graph_buffers([eager, kept], max_bs=4, max_seq_len=4096)
-    assert manager._eager_buckets == {eager.bucket}
-    assert type(manager._get_wrapper("main", False, lease=SlotLease(0, eager.bucket))._kernel) is AiterChunkedPrefill
+    assert not captures(manager, eager) and captures(manager, kept)
+    manager.build_accelerator_graph_buffers([kept], max_bs=4, max_seq_len=2048)
+    assert type(manager._get_wrapper("main", False, lease=None)._kernel) is AiterChunkedPrefill
     kept_kernel = manager._get_wrapper("main", False, lease=SlotLease(0, kept.bucket))._kernel
     assert type(kept_kernel) is AiterCapturedChunkedPrefill
     # a set bound replaces it, both ways
@@ -607,7 +606,7 @@ def test_the_chunked_bound_of_a_bucket_is_its_own_runners(on_platform, aiter_ins
 
 
 def test_two_runners_that_capture_one_gdn_bucket_fail_at_load(on_platform, aiter_installed):
-    """GDN keeps a bucket's answer, eager set and wrappers by bucket, not by runner, so two runners sharing the
+    """GDN keeps a bucket's answer and wrappers by bucket, not by runner, so two runners sharing the
     resource may not give the same bucket: under the whole-forward runner's bound a mixed bucket of 1024 tokens
     captures the chunked kernel, under a runner with no split walk's bucket it runs eagerly, and one set of wrappers
     can't serve both. No model has such a layout, so the second runner to give the bucket fails, in either order; a
@@ -878,7 +877,8 @@ def test_a_bound_of_zero_keeps_the_prefill_configs_warmed_up_and_eager(on_platfo
     prefill = {(bs, n) for bs in (1, 2) for n in (64, 256)}
     assert {(spec.bs, spec.num_tokens) for spec in specs if spec.bucket.graph_walk == "prefill_text"} == prefill
     assert {(bucket.bs, bucket.num_tokens) for bucket in runner._refused} == prefill
-    assert {(bucket.bs, bucket.num_tokens) for bucket in manager._eager_buckets} == prefill
+    built_slots = step_runner.build_accelerator_graph_buffers.call_args.args[0]
+    assert {spec.bucket.graph_walk for spec in built_slots} == {"decode"}
     assert not runner.dropped_buckets
     assert runner.max_batch_size_for("prefill_text") == 2 and runner.max_batch_size_for("decode") == 4
     errors = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]

@@ -108,8 +108,6 @@ class GDNManager(LinearAttnManager):
         self._cg_max_bs = 0
         self._cg_max_tokens = 0
         self._cg_wrappers: dict[CGSlotKey, GDNWrapper] = {}
-        # buckets `can_capture_step` refuses: warmed on the eager wrappers, which run them when serving
-        self._eager_buckets: set[BucketKey] = set()
         # each capture bucket a runner gave (`note_capture_buckets`) to the longest row of a bucket a step of a
         # split's walks replays, of that runner's buckets; None where the runner gave none of a split walk
         self._split_walk_tokens: dict[BucketKey, int | None] = {}
@@ -235,11 +233,8 @@ class GDNManager(LinearAttnManager):
         """The wrapper this (label, walk) plans into, built once and reused.
 
         Under capture it is keyed per (bucket, slot, label) and sized to the
-        bucket, since the graph holds its buffers' addresses. A bucket that is not
-        captured runs on the eager wrappers, warm-up included.
+        bucket, since the graph holds its buffers' addresses.
         """
-        if lease is not None and lease.bucket in self._eager_buckets:
-            lease = None
         if lease is None:
             # every walk can run eagerly under one label
             kind = "split" if split is not None else ("verify", verify_block) if verify_block is not None else is_decode
@@ -672,18 +667,7 @@ class GDNManager(LinearAttnManager):
     def build_accelerator_graph_buffers(
         self, slots: list[CGSlotSpec], max_bs: int, max_seq_len: int,
     ) -> None:
-        eager = [spec for spec in slots if not self._captures(spec)]
-        if eager:
-            # the runners name the buckets; this says why, once, with the setting that moves the bound
-            first = min(eager, key=lambda spec: spec.max_row_tokens)
-            logger.info(
-                "GDN runs %d capture buckets eagerly: %s", len({spec.bucket for spec in eager}),
-                self._kernels.uncapturable_prefill(
-                    first.max_row_tokens, self._prefill_rows(first), self._split_walk_bound(first),
-                    first.num_tokens,
-                ),
-            )
-        self._eager_buckets.update(spec.bucket for spec in eager)
+        del slots
         # A floor under every capture wrapper's row count, so none reallocates
         # if a wider layout reaches it; announced before any bucket plans.
         self._cg_max_bs = max(self._cg_max_bs, max_bs)
@@ -708,9 +692,9 @@ class GDNManager(LinearAttnManager):
 
         An answer about a bucket reads its own runner's bound (None where that
         runner has no split walk's bucket), whatever order the runners prepare
-        or ask in. Two runners may not give the same bucket: its bound, its
-        place in the eager set and its capture wrappers are kept by bucket,
-        not by runner, so one runner's answer would choose the other's kernel.
+        or ask in. Two runners may not give the same bucket: its bound and its
+        capture wrappers are kept by bucket, not by runner, so one runner's
+        answer would choose the other's kernel.
         No model shares a GDN resource that way (Qwen3.5's is its LLM node's
         alone, captured whole); such a layout fails here, at load."""
         # deferred: the config module imports the resources package
@@ -721,7 +705,7 @@ class GDNManager(LinearAttnManager):
         if shared:
             raise ValueError(
                 f"two capture runners share this GDN resource and both capture {sorted(map(str, shared))[:3]}: "
-                "GDN keeps a bucket's capture answer, eager set and wrappers by bucket, not by runner, so "
+                "GDN keeps a bucket's capture answer and wrappers by bucket, not by runner, so "
                 "one runner would replay the kernel the other's answer chose. Give the runners' captures "
                 "their own walks or key (additional_key_info)"
             )
@@ -739,6 +723,17 @@ class GDNManager(LinearAttnManager):
             rows[held_rung(list(rows), step_tokens(spec))] for spec, rows in ladders.values()
         ), default=None)
         self._split_walk_tokens.update((spec.bucket, bound) for spec in specs)
+        refused = [spec for spec in specs if not self._captures(spec)]
+        if refused:
+            # the runners name the buckets; this says why, once, with the setting that moves the bound
+            first = min(refused, key=lambda spec: spec.max_row_tokens)
+            logger.info(
+                "GDN runs %d capture buckets eagerly: %s", len({spec.bucket for spec in refused}),
+                self._kernels.uncapturable_prefill(
+                    first.max_row_tokens, self._prefill_rows(first), self._split_walk_bound(first),
+                    first.num_tokens,
+                ),
+            )
 
     def _split_walk_bound(self, spec: CGSlotSpec) -> int | None:
         """The bound `note_capture_buckets` kept for ``spec``'s runner, None for a bucket no runner gave."""
@@ -766,7 +761,6 @@ class GDNManager(LinearAttnManager):
 
     def cleanup(self):
         self._cg_wrappers.clear()
-        self._eager_buckets.clear()
         self._eager_wrappers.clear()
         self._current.clear()
         self._split_rows.clear()
