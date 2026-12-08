@@ -1495,8 +1495,8 @@ class NodeSubmodule(torch.nn.Module, ABC):
 
         Runs on the worker's main thread, so host work worth starting early
         belongs on a thread of the submodule's own, and nothing here may touch
-        the device. State goes in :meth:`request_state`, which the removal of
-        the request frees. Default: nothing.
+        the device. What it keeps for the request is freed in `cleanup_request`.
+        Default: nothing.
         """
 
     def cleanup_request(self, request_id: str):
