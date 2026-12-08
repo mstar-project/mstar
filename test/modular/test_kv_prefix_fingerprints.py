@@ -119,7 +119,7 @@ def test_a_plain_pool_keeps_the_fingerprint_of_its_dtype(dtype):
     cfg = kv.config
     of_dtype = fingerprint(cfg.layout.value, cfg.tokens_per_page, dtype, kv._world_size, cfg.prefix_cache_salt)
 
-    assert kv.fingerprint() == of_dtype, f"the format moved a plain {dtype} pool's prefix root"
+    assert kv.fingerprint() == of_dtype, f"a plain {dtype} pool's prefix root differs from the one its dtype gives"
 
 
 def test_a_kv_fingerprint_changes_with_the_world_size():

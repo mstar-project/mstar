@@ -53,9 +53,9 @@ class PlainKV(KVFormat):
 
     @property
     def name(self) -> str:
-        return next(name for name, dtype in PLAIN_FORMATS.items() if dtype == self.stored_dtype)
+        return str(self.stored_dtype).removeprefix("torch.")
 
     @property
     def digest(self) -> bytes:
-        # `fingerprint` hashes a dtype as these bytes, so a plain pool keeps its prefix keys
+        # the bytes `fingerprint` hashes a dtype as, so a plain pool's root is the one its dtype gives
         return str(self.stored_dtype).encode()
