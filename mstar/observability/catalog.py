@@ -170,6 +170,22 @@ REBUILD_HOST_BYTES_TOTAL = Family(
     "Bytes of a worker's rebuild host pool (the serving config's rebuild_host_mb).",
     ("component",),
 )
+# Speculative decoding, counted by the token cut of a node that verifies drafts
+SPEC_DRAFT_TOKENS = Family(
+    "mstar_spec_draft_tokens_total", COUNTER,
+    "Drafts the node's verify steps checked.",
+    ("component",),
+)
+SPEC_ACCEPTED_TOKENS = Family(
+    "mstar_spec_accepted_tokens_total", COUNTER,
+    "Drafts the node's verify steps accepted, before a stop or the budget cut a run.",
+    ("component",),
+)
+SPEC_VERIFY_ROWS = Family(
+    "mstar_spec_verify_rows_total", COUNTER,
+    "Rows of the node's verify steps, one a request a step.",
+    ("component",),
+)
 
 #: ``src`` / ``dst`` of a tensor edge into or out of the graph: the data
 #: worker (a thread of the API server) sends the request's inputs and reads
@@ -212,6 +228,7 @@ WORKER_FAMILIES: dict[str, Family] = {
         KV_PREEMPTED_AGAIN, KV_RETURNS_PREEMPTED, KV_TAKE_BACKS, KV_TAKE_BACK_WAITS, KV_REBUILD_CACHED_PAGES,
         COMPONENT_PENDING_STEPS,
         REBUILD_HOST_BYTES_USED, REBUILD_HOST_BYTES_TOTAL,
+        SPEC_DRAFT_TOKENS, SPEC_ACCEPTED_TOKENS, SPEC_VERIFY_ROWS,
         TRANSFER_BYTES, TRANSFERS, TRANSFER_SECONDS,
     )
 }

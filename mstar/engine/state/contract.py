@@ -187,6 +187,25 @@ class Bidirectional(Mask):
 
 
 @dataclass(frozen=True)
+class DraftBlock(Mask):
+    """Sees {k : k < n - hide_last}, where n is the length of q's row on this array after this layer's latest add:
+    every entry the row keeps, and this step's adds but their last ``hide_last``, both ways. It uses no query position.
+    A block drafter's mask: its block of mask tokens sees itself whole, and the last ``hide_last`` rows only pad the
+    block to the step's span. Each row's step adds at least ``hide_last`` entries, and the row sees at least one."""
+
+    uses_query_position = False
+    sees_step_whole = True
+
+    _: KW_ONLY
+    hide_last: int
+
+    def __post_init__(self):
+        if not _is_positive(self.hide_last):
+            raise ValueError(f"DraftBlock.hide_last must be a positive int, got {self.hide_last!r}; with none hidden "
+                             "it sees what Bidirectional() sees, so declare that")
+
+
+@dataclass(frozen=True)
 class FrameWindow(Mask):
     """Frames are runs of ``tokens`` entries, and q is in frame f = q // ``tokens``. Sees every entry of frame f, and of
     each earlier frame g with f - g < ``frames`` and g a multiple of ``stride``."""
@@ -467,10 +486,16 @@ class Read:
     # and the rest of its T padding.
     packed: bool = True
     segmented: bool = False                 # a request's segments lie end to end in one row
+    # Reads only this step's scratch adds (`add(..., keep=False)`) beside the entries the row keeps, and nothing it
+    # returns feeds an add the step keeps: a drafter's read, which a verifying array may then see the step whole
+    # through. The handle refuses a read of a layer whose latest add in the step isn't scratch; the rest is the model's.
+    scratch_only: bool = False
 
     def __post_init__(self):
         if not isinstance(self.mask, Mask):
             raise ValueError(f"Read.mask must be a Mask, got {self.mask!r}")
+        if type(self.scratch_only) is not bool:
+            raise ValueError(f"Read.scratch_only must be a bool, got {self.scratch_only!r}")
         unset = [name for name in Mask.__annotations__ if not hasattr(type(self.mask), name)]
         if unset:
             raise ValueError(f"Read.mask: {type(self.mask).__name__} leaves {unset} unset, which every mask declares")
@@ -718,6 +743,7 @@ class Sampler:
     draws: int = 1                   # draws in each step that lists it
     repetition_window: int = 0       # the longest repetition_window a request may set
     top_p_first: bool = False        # whether a request may set top_p_first or top_p_min_keep
+    verify: int = 0                  # the drafts a `verify` call checks per row; 0: the sampler only samples
 
     def __post_init__(self):
         object.__setattr__(self, "nodes", frozenset(self.nodes))
@@ -727,6 +753,13 @@ class Sampler:
         if not (type(self.repetition_window) is int and self.repetition_window >= 0):
             raise ValueError(f"Sampler {self.name!r}.repetition_window must be an int >= 0, got "
                              f"{self.repetition_window!r}")
+        if not (type(self.verify) is int and self.verify >= 0):
+            raise ValueError(f"Sampler {self.name!r}.verify must be an int >= 0, got {self.verify!r}")
+        if self.verify and (self.penalty or self.eos_ids or self.repetition_window):
+            # each reads the tokens a row emitted one draw at a time, and a verify draw emits several
+            raise ValueError(f"Sampler {self.name!r}: a sampler that verifies drafts takes no penalty, eos_ids or "
+                             f"repetition_window; got penalty={self.penalty}, eos_ids={self.eos_ids}, "
+                             f"repetition_window={self.repetition_window}")
 
 
 @dataclass(frozen=True)

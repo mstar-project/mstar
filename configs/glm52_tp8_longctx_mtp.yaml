@@ -1,5 +1,5 @@
 model: "glm52"
-# glm52_tp8_longctx.yaml with glm52_tp8_mtp.yaml's drafting (greedy requests only). A verify
+# glm52_tp8_longctx.yaml with glm52_tp8_mtp.yaml's drafting (no repetition penalty). A verify
 # step's settle takes its rejected rows back, latents and index keys alike, before the next step
 # plans, which waits on the host for each verify step's count. The draft module's seed pass
 # selects with its own indexer; its draft passes attend densely. A prompt that fits a captured

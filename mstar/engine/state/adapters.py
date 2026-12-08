@@ -107,6 +107,7 @@ from mstar.engine.state.contract import (
     BlockCausal,
     Causal,
     CausalConv,
+    DraftBlock,
     Entry,
     FrameWindow,
     GatedDeltaNet,
@@ -366,6 +367,7 @@ def _sampler_spec(sampler: Sampler) -> SamplerSpec:
         resource_key=sampler.name, nodes=sampler.nodes, vocab_size=sampler.vocab_size,
         enable_repetition_penalty=sampler.penalty, enable_min_p=sampler.min_p, min_tokens_stop_ids=sampler.eos_ids,
         max_repetition_window=sampler.repetition_window, enable_top_p_first=sampler.top_p_first,
+        verify_draft_tokens=sampler.verify,
     )
 
 
@@ -864,9 +866,9 @@ class PagedAttend(OpBinding):
     kernel_settings = frozenset({"splits", "decode_fmha", "decode_tensor_cores"})
 
     def check(self, array: Array, key: str, read: Read) -> None:
-        if not isinstance(read.mask, Causal | Window | Bidirectional):
-            raise _no_layout(array, f"reads[{key!r}].mask must be Causal, Window or Bidirectional, the masks "
-                                    "AttentionConfig has")
+        if not isinstance(read.mask, Causal | Window | Bidirectional | DraftBlock):
+            raise _no_layout(array, f"reads[{key!r}].mask must be Causal, Window, Bidirectional or DraftBlock, the "
+                                    "masks AttentionConfig has")
         if not read.packed:
             raise _no_layout(array, f"reads[{key!r}].packed is False, and the paged kernels take packed queries")
 
@@ -892,11 +894,14 @@ class PagedAttend(OpBinding):
                 sliding_window=read.mask.size if windowed else None,
                 layers=tuple(kv_layer[layer] for layer in sorted(read_layers(array, read))) if windowed else None,
                 sm_scale=read.op.scale,
+                # a spec field, so a backend that can't hide keys refuses it at startup (`_refuse_unread`)
+                hide_last=read.mask.hide_last if isinstance(read.mask, DraftBlock) else 0,
+                verify_span=array.verify_span,
             ),
         )]
 
     def steps(self, array: Array, key: str, read: Read, declared: ArrayStep, segments, steps: dict[str, Any]) -> None:
-        steps[key] = AttentionStep(segments=segments, causal=read.mask.uses_query_position)
+        steps[key] = AttentionStep(segments=segments, causal=read.mask.uses_query_position, verify=declared.verify)
 
     def apply(self, spec: NodeResourceSpec | None, settings: Mapping[str, Any]) -> None:
         """The decode keys go through the spec's own YAML path and its checks, as they do under `resources:`."""
@@ -1394,6 +1399,17 @@ class _Counter:
         raise _no_layout(self._array, "rope(), and its positions declare no Rope")
 
 
+def _refuse_keyed_rows(handle: ArrayHandle, kv: Any, segments: Sequence[Segment], ctx) -> None:
+    """Refuse a verify step with a real row on a walk whose adds under its label the prefix cache keys, replays
+    included: the analysis lets a verifying array take keys that stop at the prompt, and a settle drops entries such
+    keys would name, after its commit has published their full pages."""
+    for segment in segments:
+        walk = ctx.walk_of(segment.request_id)
+        if ctx.is_real_row(segment.request_id) and walk in kv.keyed_walks(segment.label):
+            raise handle._refusal(f"a verify step on walk {walk!r}, whose adds under label {segment.label!r} the "
+                                  "prefix cache keys, and a settle drops some of them; keys stop at the prompt")
+
+
 class Rewind(OpBinding):
     """Verify steps on a paged pool. The pool keeps each verify block whole, and the KV and position resources each
     move their stream back by what its row didn't keep, before anything reads its length again."""
@@ -1501,6 +1517,7 @@ class RewindRun(VerifyRun):
                           "step's counts")
         if not ctx.replays:
             self._check(declared, segments)
+        _refuse_keyed_rows(self.handle, self._kv, segments, ctx)
         lease = ctx.slot_lease
         captured = lease is not None and lease.bucket is not None
         key = (lease.slot, lease.bucket) if captured else ("eager", (self._number + 1) % 2)
@@ -1612,7 +1629,10 @@ class HolesRun(VerifyRun):
 
     def begin(self, declared: ArrayStep, segments: Sequence[Segment], ctx) -> None:
         self._block = self._marks = None
-        if not declared.verify or ctx.replays:
+        if not declared.verify:
+            return
+        _refuse_keyed_rows(self.handle, self._kv, segments, ctx)
+        if ctx.replays:
             return
         spans, span = sorted({segment.span for segment in segments}), self.handle.array.verify_span
         if len(spans) != 1 or not 1 <= spans[0] <= span:
@@ -2353,9 +2373,11 @@ class PagedArrayHandle(ArrayHandle):
     def fused_ops(self, ops: frozenset[str]) -> None:
         self._fused_ops = ops
 
-    def fused_target(self, layer: int) -> PagedNHDTarget:
-        """Record ``layer``'s add, which a fused op makes, and give where it writes the step's entries."""
-        self._record_add(layer, None)
+    def fused_target(self, layer: int, keep: bool | None) -> PagedNHDTarget:
+        """Record ``layer``'s add, which a fused op makes, and give where it writes the step's entries, a scratch add's
+        as a kept one's: `takes_fused` leaves out every read that takes k and v at its kernel, so `add` writes a
+        scratch add to these pages too."""
+        self._record_add(layer, keep)
         return PagedNHDTarget(*self._kv.write_target(layer_idx=self._pool_layer[layer], label=self.label))
 
     def _pages(self) -> torch.Tensor:
@@ -2489,8 +2511,8 @@ class LatentHandle(PagedArrayHandle):
             positions is not None and positions.cos_sin_table is not None and positions.interleave
         )
 
-    def fused_target(self, layer: int) -> PagedLatentTarget:
-        self._record_add(layer, None)
+    def fused_target(self, layer: int, keep: bool | None) -> PagedLatentTarget:
+        self._record_add(layer, keep)
         pages, slots = self._kv.write_slots(label=self.label)
         table = None if self.positions is None else self.positions.cos_sin_table
         return PagedLatentTarget(self._views[layer], pages, slots, pages.shape[0], table)
@@ -4355,6 +4377,7 @@ BINDINGS: dict[tuple[Storage, type[Op | Positions | Verify | None]], OpBinding] 
     (PAGED, Verify): Rewind(),
     (PAGED_BY_WALK, Attend): PagedAttend(),
     (PAGED_BY_WALK, Positions): PositionsBinding(),
+    (PAGED_BY_WALK, Verify): Rewind(),
     (PAGED_CROSS, Attend): PagedCrossAttend(),
     (PAGED_CROSS, Positions): PositionsBinding(),
     (LATENT, LatentAttend): PagedLatentAttend(),
