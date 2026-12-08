@@ -1178,6 +1178,7 @@ class _StubHoledKV:
     """MLA pages of one row each, written from the first, so a step's slots are its first rows; records counts."""
 
     def __init__(self, keyed=()):
+        self.config = SimpleNamespace(qk_rope_head_dim=adapters.HOLE_SLOT)
         self.pages = torch.zeros(LAYERS, SLOTS, 1, RANK + adapters.HOLE_SLOT)
         self.written = 0
         self.deferred = []

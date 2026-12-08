@@ -62,6 +62,44 @@ class AttnBackend(Enum):
     FLASHINFER_MLA = "flashinfer_mla"
     # ROCm: AITER's Triton unified attention over the paged cache
     AITER = "aiter"
+    # ROCm: Multi-head Latent Attention over a ``KVLayout.MLA`` cache on AITER's Triton MLA
+    # kernels; the same absorbed queries as FLASHINFER_MLA
+    AITER_MLA = "aiter_mla"
+
+
+# The narrowest rope part AITER's Triton MLA kernels accept; a NoPE model keeps a zero slot
+# this wide when targeting AITER_MLA (+3.1% KV row width at rank 512).
+AITER_MLA_MIN_ROPE_DIM = 16
+
+
+def mla_backend(device: torch.device | None = None) -> AttnBackend:
+    """The MLA backend ``AUTO`` resolves to over a ``KVLayout.MLA`` cache on ``device``
+    (``None``: for a spec answering before any resource is built, which the conductor and
+    data worker do too, so it reads the stack torch was built for rather than counting
+    devices). CPU resources keep ``FLASHINFER_MLA`` so tests run its torch fallback even
+    on a ROCm host."""
+    from mstar.platforms import built_for_platform, current_platform
+
+    rocm = (
+        built_for_platform().is_rocm()
+        if device is None
+        else device.type == "cuda" and current_platform.is_rocm()
+    )
+    return AttnBackend.AITER_MLA if rocm else AttnBackend.FLASHINFER_MLA
+
+
+def mla_rope_slot(rope_dim: int, device: torch.device | None = None) -> int:
+    """The width of the rope slot an MLA cache row keeps for a model with ``rope_dim``
+    decoupled dims, resolved for ``device`` via :func:`mla_backend` (``None`` reads the
+    stack torch was built for, avoiding early device discovery on the conductor).
+
+    ``AttnBackend.AITER_MLA`` requires a rope part of at least ``AITER_MLA_MIN_ROPE_DIM``
+    (16) columns, so a NoPE model (``rope_dim == 0``) keeps a 16-wide zero slot; a zero
+    slot against a zero query part leaves the attention scores unchanged.
+    """
+    if rope_dim == 0 and mla_backend(device) is AttnBackend.AITER_MLA:
+        return AITER_MLA_MIN_ROPE_DIM
+    return rope_dim
 
 
 @dataclass

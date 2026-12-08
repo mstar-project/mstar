@@ -92,7 +92,9 @@ def _hand_written(model: Glm5NextModel) -> list:
             shape=(cfg.hidden_size,), dtype=model.kda_conv_dtype, per_layer=False,
         )
         kda_blocks["mtp_draft"] = RecurrentBlockConfig(shape=(1,), dtype=torch.long, per_layer=False)
-    kpe = 64 if k else 0
+    from mstar.engine.resources.attn.config import mla_rope_slot
+
+    kpe = 64 if k else mla_rope_slot(0)
     specs = [
         KVSpec(resource_key=KV_CACHE, nodes={"LLM"}, config=PagedKVConfig(
             num_layers=len(cfg.full_attn_layer_indices) + (1 if k else 0), num_kv_heads=1,
@@ -104,7 +106,7 @@ def _hand_written(model: Glm5NextModel) -> list:
             )} if cfg.dsa_long_context else {},
         )),
         AttentionSpec(resource_key=ATTN, nodes={"LLM"}, config=AttentionConfig(
-            kv_cache=KV_CACHE, backend=AttnBackend.FLASHINFER_MLA, sm_scale=cfg.qk_head_dim ** -0.5,
+            kv_cache=KV_CACHE, backend=AttnBackend.AUTO, sm_scale=cfg.qk_head_dim ** -0.5,
         )),
         SamplerSpec(
             resource_key=SAMPLER, nodes={"LLM"}, vocab_size=cfg.vocab_size, enable_repetition_penalty=True,
@@ -155,8 +157,13 @@ def _reference(model: Glm5NextModel) -> list:
         by_key["dsa"].resource_key = INDEX_KEYS
         if k:
             # rewound latents: no rope slot marking holes, the context's rows, and the MTP layer's index plane
+            from mstar.engine.resources.attn.config import mla_rope_slot
+
+            rope_slot = mla_rope_slot(0)
             kv = by_key[KV_CACHE].config
-            kv.head_dim, kv.qk_rope_head_dim, kv.max_seq_len = cfg.kv_lora_rank, 0, cfg.context_limit
+            kv.head_dim, kv.qk_rope_head_dim, kv.max_seq_len = (
+                cfg.kv_lora_rank + rope_slot, rope_slot, cfg.context_limit,
+            )
             kv.aux_planes = {INDEX_PLANES: AuxPlanes(
                 num_layers=len(cfg.full_attn_layer_indices) + 1, width=3 * cfg.index_head_dim)}
     kda = by_key[KDA_STATE].config
@@ -263,6 +270,9 @@ class _Stub(_StubResource):
 
     num_free_slots = 4
 
+    def __init__(self, config=None):
+        self.config = config
+
     def bind_layer(self, **gates):
         pass
 
@@ -281,7 +291,7 @@ def test_the_prompt_length_rides_the_decode_step_s_metadata(k):
 def _node(model: Glm5NextModel) -> Glm5NextLLMSubmodule:
     media = VISION if model.vision_config is not None else None
     node = Glm5NextLLMSubmodule(Glm5NextForCausalLM(model.config), model.config, media=media)
-    resources = {spec.resource_key: _Stub() for spec in node_resources(model)}
+    resources = {spec.resource_key: _Stub(getattr(spec, "config", None)) for spec in node_resources(model)}
     node.bind_node_state(node_handles(model, "LLM", resources))
     return node
 
