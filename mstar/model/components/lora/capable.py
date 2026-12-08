@@ -147,8 +147,8 @@ _TWINS: dict[tuple[type, type], type] = {}
 
 
 def twin_class(kind: type, mixin: type, prefix: str) -> type:
-    """``mixin`` over ``kind``, named ``<prefix><kind>``: the class a module of ``kind`` swaps to, for LoRA here and
-    for a weight format in ``quant_linear.py``."""
+    """``mixin`` over ``kind``, named ``<prefix><kind>`` and made once per pair: the class a module of ``kind`` swaps
+    to."""
     if (kind, mixin) not in _TWINS:
         _TWINS[kind, mixin] = type(f"{prefix}{kind.__name__}", (mixin, kind), {"__module__": kind.__module__})
     return _TWINS[kind, mixin]

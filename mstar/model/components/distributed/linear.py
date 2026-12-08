@@ -171,7 +171,8 @@ class ColumnParallelLinear(nn.Module, LoraCapable):
         if own is not None:
             return QuantCapability(False, f"{type(self).__name__} has a {own} of its own")
         if self.output_start:
-            return QuantCapability(False, "its output window computes some of its rows, and a format's weight is whole")
+            return QuantCapability(False, "its output window (output_start) fills the rows below it with -inf, and "
+                                          "the format's GEMM computes every row")
         return QuantCapability(True)
 
     def lora_target(self) -> LoraTarget:

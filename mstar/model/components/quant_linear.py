@@ -149,9 +149,8 @@ def check_linear_dtype_steps(steps: int | Sequence[str] | None, linear_dtype: st
 
 
 class QuantWeight:
-    """A linear whose weight a `LinearFormat` holds: the format's buffers in place of a ``weight`` parameter, for a
-    plain linear (`QuantLinear`) or a tensor-parallel one's rank (its kind's ``quant_twin``). Mixed into an
-    ``nn.Module``, whose buffers it registers."""
+    """A linear whose weight is a `LinearFormat`'s buffers in place of a ``weight`` parameter. `QuantLinear` mixes it
+    into an ``nn.Module``, and so does each tensor-parallel kind that names it as its ``quant_twin``."""
 
     fmt: LinearFormat
     # this rank's widths
@@ -159,8 +158,8 @@ class QuantWeight:
     out_features: int
 
     def _hold(self, fmt: LinearFormat, weight: torch.Tensor, input_amax: float | None) -> None:
-        """Quantize ``weight`` (``[N, K]``, this rank's) into ``fmt``'s buffers. Called where a constructor would be:
-        in `QuantLinear`'s, or right after a tensor-parallel linear's class swap, which runs none."""
+        """Quantize ``weight`` (``[N, K]``, this rank's shard) into ``fmt``'s buffers and drop the ``weight``
+        parameter. It stands in for a constructor, which a class swap doesn't run."""
         self.fmt = fmt
         self.out_features, self.in_features = weight.shape
         fmt.check(self.out_features, self.in_features, weight.dtype)
