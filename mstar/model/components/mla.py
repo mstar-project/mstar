@@ -57,7 +57,7 @@ def _prep_attend(kv, layer, fused, q, q_nope, kv_norm_weight, eps, pos_ids, *, k
 
 
 @state_op(
-    adds=("kv",), reads=("kv",), formats=(PagedLatent(formats={"bfloat16"}, devices={"cuda"}, rope_table=True),),
+    adds=("kv",), reads=("kv",), formats=(PagedLatent(kv_formats={"bfloat16"}, devices={"cuda"}, rope_table=True),),
     reference=_prep_attend,
 )
 def mla_prep_attend(kv, layer, fused, q, q_nope, kv_norm_weight, eps, pos_ids, *, target):

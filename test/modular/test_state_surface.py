@@ -159,11 +159,11 @@ SNAPSHOT = {
         ["max_position_embeddings", "POSITIONAL_OR_KEYWORD", None],
     ],
     "PagedFormat": [
-        ["dtypes", "KEYWORD_ONLY", 'None'],
+        ["kv_formats", "KEYWORD_ONLY", "frozenset({'bfloat16', 'float16', 'float32', 'float64'})"],
         ["devices", "KEYWORD_ONLY", 'None'],
     ],
     "PagedLatent": [
-        ["dtypes", "KEYWORD_ONLY", 'None'],
+        ["kv_formats", "KEYWORD_ONLY", "frozenset({'bfloat16', 'float16', 'float32', 'float64'})"],
         ["devices", "KEYWORD_ONLY", 'None'],
         ["rope_table", "KEYWORD_ONLY", 'False'],
     ],
@@ -175,7 +175,7 @@ SNAPSHOT = {
         ["rope_table", "POSITIONAL_OR_KEYWORD", None],
     ],
     "PagedNHD": [
-        ["formats", "KEYWORD_ONLY", "frozenset({'bfloat16', 'float16', 'float32', 'float64'})"],
+        ["kv_formats", "KEYWORD_ONLY", "frozenset({'bfloat16', 'float16', 'float32', 'float64'})"],
         ["devices", "KEYWORD_ONLY", 'None'],
     ],
     "PagedNHDTarget": [

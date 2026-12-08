@@ -6,7 +6,7 @@ import torch
 
 from mstar.engine.resources.spec import PLAIN_STORAGE_DTYPES, require_unscaled_dtype
 
-# each plain format's name, as PagedNHD.formats lists it
+# each plain format's dtype, by the name PagedFormat.kv_formats lists it by
 PLAIN_FORMATS = {str(dtype).removeprefix("torch."): dtype for dtype in PLAIN_STORAGE_DTYPES}
 
 
@@ -27,7 +27,7 @@ def require_format_names(names: Iterable[str] | None, where: str) -> frozenset[s
 class KVFormat(ABC):
     """How a pool stores its entries, decided once per pool.
 
-    ``name`` is the string ``PagedNHD.formats`` lists the format by. ``digest`` covers everything the stored bytes
+    ``name`` is the string ``PagedFormat.kv_formats`` lists the format by. ``digest`` covers everything the stored bytes
     depend on beyond the pool's geometry, and the pool's fingerprint hashes it.
     """
 
