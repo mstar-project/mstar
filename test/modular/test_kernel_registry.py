@@ -477,6 +477,10 @@ def test_the_moe_decode_sweep_records_the_clamp_of_the_models_with_its_shape(fak
 def test_the_moe_decode_sweep_times_the_kernels_under_the_models_clamp(monkeypatch):
     """Every call the sweep times, the reference included, runs the clamp of the models with the
     swept shape, so its tiles and crossover are the ones those models' arithmetic runs at."""
+    from mstar.platforms import current_platform
+
+    if not current_platform.is_cuda():
+        pytest.skip("moe_decode targets NVIDIA float8_e4m3fn kernels")
     pytest.importorskip("triton")
     from benchmark.kernels import moe_decode as plugin
     from mstar.utils.fused_moe import decode
