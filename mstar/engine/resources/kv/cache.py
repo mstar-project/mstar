@@ -440,7 +440,7 @@ class KVCache:
     ) -> None:
         """Scatter per-token K/V ([num_tokens, num_kv_heads, head_dim]) into
         the (page, offset-in-page) slots given by ``page_idx``/``cache_idx``,
-        quantized by the cache's format (`KVFormat.quantize`).
+        as the cache's format stores them.
         Under MLA ``k`` is the per-token latent ``[num_tokens, latent_dim]``
         and ``v`` must be ``None``."""
         if self.layout == KVLayout.MLA:
