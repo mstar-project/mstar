@@ -90,6 +90,8 @@ Signatures omit the bound instance. The worker loads weights only for nodes assi
 
 - `process_prompt(prompt: str | None, input_modalities: list[str], output_modalities: list[str], tensors: NameToTensorList | None=None, prompt_parts: list[PromptPart] | None=None, open_streams: frozenset[str]=frozenset(), **kwargs) → NameToTensorList | ProcessPromptOutput`. After media decoding, return named tensor lists or ProcessPromptOutput with tensors, metadata, optional state layout and adapter selection. Raise ValueError to refuse the request.
 
+- `prompt_limit() → int | None`. Return the longest prompt this deployment serves, in tokens, where `process_prompt` refuses a longer one, or None where it names no limit. A chat model's message, tool and content-part caps are this limit, and the GLM chat refuses to start without one.
+
 - `prompt_tokens(tensors: NameToTensorList, kv_layout: dict[str, dict[str, LabelLayout]]) → int`. Return the number of prompt positions reported in usage, including media positions.
 
 - `session_node(model_kwargs: Mapping[str, Any]) → str | None`. Return the node whose session store this request reads or writes, or None when the request names no session. No request is routed to a replica by its session, so the API server refuses one that names a session when that node runs on more than one replica.
@@ -104,7 +106,7 @@ Signatures omit the bound instance. The worker loads weights only for nodes assi
 
 - `process_stream_chunk(chunk: ClientChunk) → NameToTensorList`. On a client append, return named lists of tensors, one item per list entry for each declared client edge. All-ClientAudio models can use the built-in decoder.
 
-- `text_output() → TextOutput | None`. Return the token-to-bytes policy, or None for a model that implements text encoding itself.
+- `text_output() → TextOutput | None`. Return the token-to-bytes policy, or None for a model that implements text encoding itself. The chat APIs report a reply that used its whole token budget without sampling one of the policy's stop ids as cut (`finish_reason: "length"`; one whose tool calls all closed is still `tool_calls`), so a model that names none is `length` whenever it fills its budget.
 
 - `postprocess(output: torch.Tensor, modality: str, request_kwargs: dict | None=None) → bytes`. Encode a modality’s output tensor as bytes for the client. A model emitting another modality supplies the encoder for it.
 
@@ -214,7 +216,7 @@ The first three hooks run on the GPU thread right after the forward. The worker 
 
 - `check_stop(request_id: str, request_info: CurrentForwardPassInfo, outputs: Mapping[str, list[torch.Tensor]]) → set[str] | StopCheck`. Return the names of the loops that finish for this row. END_PARTITION finishes the current partition.
 
-  On an autoregressive node, set `ARNodeSubmodule.token_stop` to a `TokenStop` with the loop name, sampled-token buffer, stop IDs and sampler resource name. It supplies both the per-row and batched checks. A stop ID ends the loop unless that request sets `ignore_eos`. The runtime enforces the token budget through `Model.get_loop_caps`, except on the walk that `TokenStop.verify_walk` names. A row of that walk emits a run of tokens, and the engine's token cut (`mstar/engine/verify_cut.py`) ends the run at its first stop ID and at the budget the request has left.
+  On an autoregressive node, set `ARNodeSubmodule.token_stop` to a `TokenStop` with the loop name, sampled-token buffer, stop IDs and sampler resource name. It supplies both the per-row and batched checks. A stop ID ends the loop unless that request sets `ignore_eos`. The runtime enforces the token budget through `Model.get_loop_caps`, except on the walk that `TokenStop.verify_walk` names. A row of that walk emits a run of tokens, and the engine's token cut (`mstar/engine/verify_cut.py`) ends the run at its first stop ID and at the budget the request has left. The chat APIs report a reply that used its whole budget without sampling a stop ID as cut (`finish_reason: "length"`), so a model that declares no stop IDs is `length` whenever it fills its budget. A reply whose tool calls all closed is still `tool_calls`.
 
   A verify walk's `TokenStop` sets `runtime_check=False` and no `withhold`. The forward returns each row's whole block and its accepted count as the `verify_tokens` and `verify_accepted` stop buffers, and the block as its `new_token` row output. The cut trims each row's output to `accepted + 1` tokens, then to its first stop ID and its remaining budget, before anything reads it, and `check_stop_batched` reads the cut's verdict. The cut needs the node's sampler on the contract (`Sampler(verify=k)`) and refuses a verify walk inside a combined walk. It counts drafts, accepted drafts and verify rows on the sampler's handle (`SamplerHandle.spec`), which the `mstar_spec_*` [metrics](/reference/metrics) read. A node that cuts its own verify rows, as GLM-5.2's MTP does, counts each step's accepted drafts there itself (`spec.count`).
 

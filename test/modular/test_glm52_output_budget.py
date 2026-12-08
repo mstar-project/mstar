@@ -87,10 +87,11 @@ def test_reduced_variant_cap_tracks_its_smaller_window():
 def test_process_prompt_refuses_a_prompt_without_room():
     """A prompt leaves two rows under the limit (decode runs a step, and the
     next may already be scheduled when it stops); refusing it here is a 400,
-    in the worker a 500, and at limit - 1 it used to fail its decode batch."""
+    in the worker a 500, and at limit - 1 it used to fail its decode batch. The chat caps
+    read the same number (`prompt_limit`)."""
     m = _model()
     n = m.config.max_prompt_tokens
-    assert n == _guard(m.config) - 2
+    assert n == _guard(m.config) - 2 == m.prompt_limit()
     assert len(m.process_prompt("x" * n, ["text"], ["text"]).new_input_tensors["text_inputs"][0]) == n
     with pytest.raises(ValueError, match=f"at most {n}"):
         m.process_prompt("x" * (n + 1), ["text"], ["text"])

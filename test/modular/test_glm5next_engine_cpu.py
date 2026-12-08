@@ -312,11 +312,13 @@ class TestEngineCpu:
 @pytest.mark.parametrize("k", [0, 3])
 def test_prompt_past_the_cap_is_refused_up_front(k):
     """A prompt leaves index_topk room for two decode steps, two verify blocks under MTP;
-    process_prompt refuses a longer one (the client's 400)."""
+    process_prompt refuses a longer one (the client's 400). The chat caps read the same
+    number (`prompt_limit`)."""
     model = Glm5NextModel("x", config_variant="reduced", tokenizer_mode="byte",
                           mtp_num_draft_tokens=k)
     limit = model.config.index_topk - 2 * (k + 1)
+    assert model.prompt_limit() == limit
     out = model.process_prompt("a" * limit, ["text"], ["text"])
     assert out.new_input_tensors["text_inputs"][0].numel() == limit
-    with pytest.raises(ValueError, match="at most"):
+    with pytest.raises(ValueError, match=f"at most {limit}"):
         model.process_prompt("a" * (limit + 1), ["text"], ["text"])
