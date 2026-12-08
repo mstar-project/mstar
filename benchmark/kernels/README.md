@@ -42,12 +42,16 @@ gets faster on a GPU without a change to model code.
 ## How a config is found
 
 - A table file is named for one GPU model (the name `mstar.kernels.device_key()` gives it,
-  non-alphanumerics as `_`) or for an architecture (`sm_90`, `gfx942`). On CUDA that name is
-  `torch.cuda.get_device_name()`; on ROCm it drops a virtual function's " VF", names a tuned GPU
-  that libdrm calls "AMD Radeon Graphics" by its PCI id, and spells "Mi325X" as "MI325X". The
-  sweep's `--out` names its files this way. A lookup searches `MSTAR_KERNEL_TABLES`' directories,
-  then the package's, the GPU's file before its architecture's, and takes the first entry for the
-  dtype and shape. Without one, the kernel keeps its built-in config.
+  non-alphanumerics as `_`) or for an architecture (`sm_90`, `gfx942`). That name is the
+  platform's `device_name()`, `torch.cuda.get_device_name()` but for an Instinct GPU libdrm calls
+  "AMD Radeon Graphics", which the platform names by its PCI id; the table key drops an AMD
+  virtual function's " VF". The sweep names its files this way. A file under that
+  fallback name would apply to every AMD GPU libdrm can't name, so a GPU still under it reads
+  only its architecture's file, and the sweep refuses to write one for it: add the GPU's PCI id
+  to `mstar/platforms/interface.py`, or write the architecture's file (`--arch`). A lookup
+  searches `MSTAR_KERNEL_TABLES`' directories, then the package's, the GPU's file before its
+  architecture's, and takes the first entry for the dtype and shape. Without one, the kernel
+  keeps its built-in config.
 - A row names an implementation and its config, and takes the token counts up to its key; the
   `"*"` row, always last, takes every count above. Rows are checked when a table is read: a
   malformed table raises rather than silently stop applying.

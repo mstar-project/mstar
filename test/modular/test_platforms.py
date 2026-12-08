@@ -6,13 +6,14 @@ import os
 import pickle
 import subprocess
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import torch
 
 from mstar import platforms
-from mstar.platforms import CpuPlatform, CudaPlatform, RocmPlatform, XpuPlatform, current_platform
+from mstar.platforms import CpuPlatform, CudaPlatform, RocmPlatform, XpuPlatform, current_platform, interface
 
 
 @pytest.fixture
@@ -101,6 +102,96 @@ def test_cuda_cpu_device_has_no_capability(monkeypatch):
     assert platform.cuda_capability(torch.device("cpu")) is None
     assert platform.arch(torch.device("cpu")) is None
     assert not platform.has_cuda_capability(9, device=torch.device("cpu"))
+
+
+def test_a_loaded_library_is_found_by_its_mapping(tmp_path):
+    """The file this process mapped, so never another copy on the library path: the prefix is no
+    file's whole name, as ``libamdhip64.so`` isn't (``libamdhip64.so.7``)."""
+    maps = tmp_path / "maps"
+    maps.write_text(
+        "7f00-7f01 r-xp 0 08:01 1 /opt/torch/lib/libamdhip64.so.7\n"
+        "7f02-7f03 r-xp 0 08:01 2 /lib/libc.so.6\n",
+    )
+    assert interface.loaded_rocm_library("libamdhip64.so", maps) == Path("/opt/torch/lib/libamdhip64.so.7")
+    assert interface.loaded_rocm_library("libnot-a-mapped-library", maps) is None
+    if Path("/proc/self/maps").exists():
+        lib = interface.loaded_rocm_library("libc10")
+        assert lib is not None and lib.is_file() and lib.name.startswith("libc10")
+        assert lib.parent.resolve() == (Path(torch.__file__).parent / "lib").resolve()
+        assert interface.loaded_rocm_library("libnot-a-mapped-library") is None
+
+
+@pytest.fixture
+def hip(monkeypatch):
+    """A HIP runtime that knows device 1 at PCI function 1, mapped at ``/opt/torch/lib``; ``hip.opened``
+    lists the ``(path, mode)`` pairs it was opened with."""
+    opened = []
+
+    class Hip:
+        def __init__(self, path, mode=0):
+            opened.append((path, mode))
+
+        def hipDeviceGetPCIBusId(self, buffer, size, device):  # noqa: N802 - HIP's name
+            if device != 1:
+                return 101  # hipErrorInvalidDevice
+            buffer.value = b"0000:83:00.1"
+            return 0
+
+    monkeypatch.setattr(interface.torch.cuda, "init", lambda: None)
+    monkeypatch.setattr(
+        interface, "loaded_rocm_library",
+        lambda prefix: interface.Path("/opt/torch/lib/libamdhip64.so.7") if prefix == "libamdhip64.so" else None,
+    )
+    monkeypatch.setattr(interface.ctypes, "CDLL", Hip)
+    return SimpleNamespace(opened=opened)
+
+
+def test_a_rocm_gpus_pci_address_comes_from_hip_with_its_function(hip, monkeypatch):
+    """torch's properties carry no function, so a GPU at function 1 would read as function 0's
+    device. HIP is asked through the runtime torch loaded."""
+    platform = RocmPlatform()
+    assert platform.pci_address(1) == "0000:83:00.1"
+    assert hip.opened == [("/opt/torch/lib/libamdhip64.so.7", os.RTLD_NOLOAD | os.RTLD_LAZY)]
+    assert platform.pci_address(0) is None  # HIP doesn't know the device
+    monkeypatch.setattr(interface, "loaded_rocm_library", lambda prefix: None)
+    assert platform.pci_address(1) is None  # no HIP runtime mapped
+
+
+@pytest.mark.parametrize(("pci_id", "expected"), [
+    ("0x74b9", "AMD Instinct MI325X VF"),  # the DigitalOcean MI325X: a VF libdrm 2.4.12x can't name
+    ("0x74a5", "AMD Instinct MI325X"),
+    ("0x74b5", "AMD Instinct MI300X VF"),
+    ("0x74a1", "AMD Instinct MI300X"),
+    # an id M* isn't tuned on, or one sysfs doesn't give, keeps libdrm's name
+    ("0x1234", interface.AMD_UNNAMED),
+    (None, interface.AMD_UNNAMED),
+])
+def test_an_amd_gpu_libdrm_cant_name_is_named_by_its_pci_id(hip, monkeypatch, tmp_path, pci_id, expected):
+    """Read from sysfs at the address HIP gives, function included."""
+    monkeypatch.setattr(interface, "_PCI_DEVICES", tmp_path)
+    if pci_id is not None:
+        (tmp_path / "0000:83:00.1").mkdir()
+        (tmp_path / "0000:83:00.1" / "device").write_text(pci_id + "\n")
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda device=None: interface.AMD_UNNAMED)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 1)
+    assert RocmPlatform().device_name(1) == expected
+    assert RocmPlatform().device_name() == expected
+    assert RocmPlatform().device_name(0) == interface.AMD_UNNAMED  # no address: HIP doesn't say
+
+
+def test_a_gpu_libdrm_names_keeps_its_name(monkeypatch):
+    def no_address(self, index):
+        raise AssertionError("asked for the PCI address of a GPU libdrm named")
+
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda device=None: "AMD Instinct MI300X")
+    monkeypatch.setattr(RocmPlatform, "pci_address", no_address)
+    assert RocmPlatform().device_name(0) == "AMD Instinct MI300X"
+    # newer amdgpu.ids files spell "MI325X" as "Mi325X"
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda device=None: "AMD Instinct Mi325X VF")
+    assert RocmPlatform().device_name(0) == "AMD Instinct MI325X VF"
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda device=None: "NVIDIA H200")
+    assert CudaPlatform().device_name(0) == "NVIDIA H200"
+    assert CpuPlatform().device_name() is None
 
 
 @pytest.mark.parametrize(
@@ -319,14 +410,21 @@ def test_rocm_binds_only_the_hip_runtime_torch_already_loaded(monkeypatch):
 
     def cdll(name, mode=0):
         opened.append((name, mode))
-        raise OSError(f"{name}: not loaded")
+        return SimpleNamespace(path=name)
 
     monkeypatch.setattr(torch.version, "hip", "7.2.53211")
-    monkeypatch.setattr(host_memory.ctypes, "CDLL", cdll)
-    with pytest.raises(OSError, match="is loaded in this process"):
+    monkeypatch.setattr(interface, "loaded_rocm_library", lambda prefix: None)
+    with pytest.raises(OSError, match="is mapped in this process"):
         host_memory._load_amdhip()
-    assert [name for name, _ in opened] == ["libamdhip64.so", "libamdhip64.so.7"]
-    assert all(mode & os.RTLD_NOLOAD for _, mode in opened)
+
+    monkeypatch.setattr(
+        interface, "loaded_rocm_library",
+        lambda prefix: Path("/opt/torch/lib/libamdhip64.so.7") if prefix == "libamdhip64.so" else None,
+    )
+    monkeypatch.setattr(interface.ctypes, "CDLL", cdll)
+    lib = host_memory._load_amdhip()
+    assert lib.path == "/opt/torch/lib/libamdhip64.so.7"
+    assert opened == [("/opt/torch/lib/libamdhip64.so.7", os.RTLD_NOLOAD | os.RTLD_LAZY)]
 
 
 @pytest.mark.parametrize(("platform", "registrar"), [(RocmPlatform(), "HIP_HOST"), (CudaPlatform(), "CUDA_HOST")])

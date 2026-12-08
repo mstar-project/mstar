@@ -27,6 +27,7 @@ import torch
 from mstar.kernels import Choice, device_key, get_op, op_names, table_dirs
 from mstar.kernels.registry import KernelOp, describe_rows, reset_lookups
 from mstar.kernels.table import TABLE_DIR, Rows, TableEntry, dtype_name, file_stem, load_table, write_entry
+from mstar.platforms.interface import AMD_UNNAMED
 
 # op -> the class that sweeps it ("module:Class")
 OP_SWEEPS = {
@@ -161,6 +162,10 @@ def sweep(op_name: str, shape: dict[str, int], dtype: torch.dtype, buckets, quic
     cls = _sweeper(op_name)
     device = torch.device("cuda", torch.cuda.current_device())
     dev = device_key(device)
+    if out_dir is not None and not arch and dev.name == AMD_UNNAMED:
+        raise SystemExit(f"libdrm can't name this AMD GPU ({AMD_UNNAMED!r}), and a table under that name would "
+                         "apply to every AMD GPU it can't name: add the GPU's PCI id to _AMD_PCI_NAMES in "
+                         "mstar/platforms/interface.py, or write the architecture's file (--arch)")
     reasons = op.unavailable(op.target(dtype, shape, device))
     if len(reasons) == len(op.impls):
         raise SystemExit(f"{op_name} can't run {dtype_name(dtype)} {shape} here: {reasons}")

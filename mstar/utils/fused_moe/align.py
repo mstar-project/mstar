@@ -111,16 +111,12 @@ def _hip_runtime_ldflags() -> list[str]:
     (a different ROCm, or pip ROCm) the link fails or a second HIP runtime gets
     loaded, which breaks device state.
     """
-    try:
-        with open("/proc/self/maps") as maps:
-            for line in maps:
-                path = line.rsplit(None, 1)[-1]
-                if os.path.basename(path).startswith("libamdhip64.so"):
-                    lib_dir = os.path.dirname(path)
-                    return [f"-L{lib_dir}", f"-Wl,-rpath,{lib_dir}"]
-    except OSError:
-        pass
-    return []
+    from mstar.platforms.interface import loaded_rocm_library
+
+    lib = loaded_rocm_library("libamdhip64.so")
+    if lib is None:
+        return []
+    return [f"-L{lib.parent}", f"-Wl,-rpath,{lib.parent}"]
 
 
 @torch.compiler.assume_constant_result
