@@ -168,7 +168,8 @@ class Fp8KV(KVFormat):
         """Why a pool on ``device`` can't be written in e4m3, or None. None asks about this host's accelerator. The
         Triton scatter casts to e4m3 from compute capability 8.9, and a pool on the CPU writes through the indexed
         copy."""
-        if device.type == "cpu" if device is not None else current_platform.is_cpu():
+        on_cpu = current_platform.is_cpu() if device is None else device.type == "cpu"
+        if on_cpu:
             return None
         capability = current_platform.cuda_capability(device)
         if capability is None:
