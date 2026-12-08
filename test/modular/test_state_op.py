@@ -52,9 +52,9 @@ def _empty_registry(monkeypatch):
     monkeypatch.setattr(state_op_module, "STATE_OPS", {})
 
 
-def _reference(kv, layer, q, k, v):
+def _reference(kv, layer, q, k, v, *, keep=None):
     q.add_(1)
-    kv.add(layer, k=k + 1, v=v)
+    kv.add(layer, k=k + 1, v=v, keep=keep)
 
 
 def _fused_op(**overrides):
@@ -147,6 +147,11 @@ def _tensors():
     ({"formats": (PagedNHD(), PagedLatent())}, "formats must be PagedFormats of one class"),
     ({"reference": lambda kv, layer, q, k: None}, "must take its signature without target"),
     ({"reference": lambda kv, layer, q, k, x: None}, "must take its signature without target"),
+    ({"reference": lambda kv, layer, q, k, v: None}, "without target, and a keyword-only keep=None for its add"),
+    ({"reference": lambda kv, layer, q, k, v, keep=None: None}, "and a keyword-only keep=None for its add"),
+    ({"reference": lambda kv, layer, q, k, v, *, keep=True: None}, "and a keyword-only keep=None for its add"),
+    ({"adds": (), "writes": ("kv",), "reference": lambda kv, layer, q, k, v, *, keep=None: None},
+     "must take its signature without target$"),
     ({"reads": ("q",)}, "no layout yet: an op reads only the array it adds to"),
 ])
 def test_a_bad_declaration_is_refused_at_import_naming_the_op_and_cause(overrides, cause):
@@ -270,6 +275,58 @@ def test_a_step_whose_read_attends_its_own_k_and_v_runs_the_reference():
     assert "write_q" in h.fused_ops, "a step that attends the pages alone runs the kernel"
 
 
+@pytest.mark.parametrize("fused", [False, True], ids=["reference", "kernel"])
+def test_keep_false_makes_the_op_s_add_scratch_as_add_takes_it(fused):
+    call = _fused_op()
+    h = _handle()
+    if fused:
+        state_op_module.bind_state_ops({"kv": h})
+    step = _open(h)
+    q, k, v = _tensors()
+    for _ in range(2):
+        call(h, 0, q, k, v, keep=False)
+        assert 0 in h._scratch and 0 not in h._kept, "a scratch add repeats, and the step's commit keeps none of it"
+    call(h, 0, q, k, v)
+    call(h, 1, q, k, v, keep=True)
+    assert h._kept == {0, 1}
+    h.check_step(step)
+    assert h._kv.writes == ([] if fused else [0, 0, 0, 1]), "each add reaches the pages"
+
+
+def test_keep_on_a_state_op_that_writes_is_refused():
+    @state_op(writes=("kv",), formats=(), reference=lambda kv, layer: None)
+    def rewrite(kv, layer, *, target):
+        pass
+
+    h = _handle()
+    _open(h)
+    with pytest.raises(ValueError, match="state op 'rewrite' with keep=False, and it writes, which keeps or drops"):
+        rewrite(h, 0, keep=False)
+
+
+def test_conformance_holds_a_kernel_to_the_call_s_keep(monkeypatch):
+    call = _attending_op()
+    h = _handle()
+    _open(h)
+    q, k, v = _tensors()
+    assert state_op_module.conformance_problems(call, (h, 0, q, k, v), 0.0, keep=False) == []
+    record = type(h).fused_target
+    monkeypatch.setattr(type(h), "fused_target", lambda self, layer, keep: record(self, layer, None))
+    assert state_op_module.conformance_problems(call, (h, 0, q, k, v), 0.0, keep=False) == [
+        "the kernel's add is kept, and the call passes keep=False in a step with keep=True"
+    ]
+
+    def unrecorded(self, layer, keep):
+        target = record(self, layer, keep)
+        self._scratch.discard(layer)
+        return target
+
+    monkeypatch.setattr(type(h), "fused_target", unrecorded)
+    assert state_op_module.conformance_problems(call, (h, 0, q, k, v), 0.0, keep=False) == [
+        "the kernel's add is unrecorded, and the call passes keep=False in a step with keep=True"
+    ]
+
+
 def test_fused_and_reference_write_the_same_and_the_layer_goes_through_the_normalizer():
     call = _fused_op()
     fused, reference = _handle(), _handle()
@@ -343,7 +400,8 @@ def test_no_fused_op_runs_on_an_array_where_one_layers_read_takes_k_and_v_at_its
 def test_a_compiled_caller_breaks_at_a_state_op(monkeypatch):
     seen = []
 
-    @state_op(adds=("kv",), formats=(), reference=lambda kv, layer: seen.append(torch.compiler.is_compiling()))
+    @state_op(adds=("kv",), formats=(),
+              reference=lambda kv, layer, *, keep=None: seen.append(torch.compiler.is_compiling()))
     def traced(kv, layer, *, target):
         pass
 
@@ -362,8 +420,8 @@ def test_a_compiled_caller_breaks_at_a_state_op(monkeypatch):
 # An op that ends with its layer's read
 
 
-def _reference_attend(kv, layer, q, k, v):
-    _reference(kv, layer, q, k, v)
+def _reference_attend(kv, layer, q, k, v, *, keep=None):
+    _reference(kv, layer, q, k, v, keep=keep)
     return kv.read(layer, q)
 
 
@@ -402,7 +460,7 @@ def test_a_state_op_that_only_adds_to_an_array_with_max_len_0_adds_as_a_direct_a
 
 
 def _bad_op():
-    @state_op(adds=("kv",), formats=(PagedNHD(),), reference=lambda kv, layer: None)
+    @state_op(adds=("kv",), formats=(PagedNHD(),), reference=lambda kv, layer, *, keep=None: None)
     def scribble(kv, layer, *, target):
         target.cache[PAGES - 1, 0, PAGE - 1] = 9
 

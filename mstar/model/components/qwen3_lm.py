@@ -34,15 +34,23 @@ from mstar.model.components.qk_norm_rope import norm_rotate, rope_cos_sin
 
 def _norm_rope_attend(
     kv, layer, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, q_weight: torch.Tensor, k_weight: torch.Tensor,
-    pos_ids: torch.Tensor, theta: float, q_eps: float, k_eps: float,
+    pos_ids: torch.Tensor, theta: float, q_eps: float, k_eps: float, *, keep: bool | None = None,
 ) -> torch.Tensor:
     cos, sin = rope_cos_sin(pos_ids[: q.shape[0]], q.shape[-1], theta)
     cos, sin = cos[:, None], sin[:, None]
     # the angles are fp32, and a backend that takes K/V at its read refuses a k of another dtype than its v
     rotated_k = norm_rotate(k, k_weight, k_eps, cos, sin).to(k.dtype)
     q.copy_(norm_rotate(q, q_weight, q_eps, cos, sin))
-    kv.add(layer, k=rotated_k, v=v)
+    kv.add(layer, k=rotated_k, v=v, keep=keep)
     return kv.read(layer, q)
+
+
+def _norm_rope_add(
+    kv, layer, k: torch.Tensor, v: torch.Tensor, k_weight: torch.Tensor, pos_ids: torch.Tensor, theta: float,
+    k_eps: float, *, keep: bool | None = None,
+) -> None:
+    cos, sin = rope_cos_sin(pos_ids[: k.shape[0]], k.shape[-1], theta)
+    kv.add(layer, k=norm_rotate(k, k_weight, k_eps, cos[:, None], sin[:, None]).to(k.dtype), v=v, keep=keep)
 
 
 # The kernel is CUDA's, so any other device takes the reference.
@@ -62,6 +70,22 @@ def qk_norm_rope_attend(
         min(target.count, q.shape[0]), q_eps, k_eps, theta,
     )
     return kv.read(layer, q)
+
+
+@state_op(adds=("kv",), formats=(PagedNHD(devices={"cuda"}),), reference=_norm_rope_add)
+def qk_norm_rope_add(
+    kv, layer, k: torch.Tensor, v: torch.Tensor, k_weight: torch.Tensor, pos_ids: torch.Tensor, theta: float,
+    k_eps: float, *, target: PagedNHDTarget,
+) -> None:
+    """Per-head k norm and plain RoPE at ``pos_ids``, and this layer's K/V write, in one launch, with no read: the
+    kernel of `qk_norm_rope_attend` with no query heads, so the pages hold what that op would write."""
+    from mstar.utils import attention
+
+    no_q = k.new_empty(k.shape[0], 0, k.shape[2])
+    attention.qk_norm_rope_kv_write(
+        no_q, k, v, k_weight, k_weight, pos_ids, target.cache, target.page_of_token, target.slot_of_token,
+        min(target.count, k.shape[0]), k_eps, k_eps, theta,
+    )
 
 
 def _plain_theta(rope, head_dim: int) -> float | None:
