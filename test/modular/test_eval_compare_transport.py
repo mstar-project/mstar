@@ -656,8 +656,9 @@ def test_an_unreadable_environ_leaves_the_endpoint_namespace(tmp_path, monkeypat
 
 
 def test_an_idle_compile_worker_pool_exiting_is_not_a_server_process_exiting(tmp_path):
-    """A cold start spawns Torch Inductor's compile workers (one per core) in the server's group; they exit once
-    compiles go quiet, which the stress run and the health check counted as a crash."""
+    """A cold start spawns Torch Inductor's compile workers (one per core) in the server's group; they can exit
+    on their own (where the pool's idle retire is on, or as it replaces a crashed one), which the stress run and
+    the health check counted as a crash."""
     pool = tmp_path / "site" / "torch" / "_inductor" / "compile_worker"
     pool.mkdir(parents=True)
     (pool / "__main__.py").write_text("import time; time.sleep(60)\n")

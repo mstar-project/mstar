@@ -15,9 +15,7 @@ triton = pytest.importorskip("triton")
 from torch._inductor.runtime.coordinate_descent_tuner import CoordescTuner  # noqa: E402
 from torch._inductor.runtime.triton_heuristics import CachingAutotuner  # noqa: E402
 
-import mstar.engine.engine as engine_module  # noqa: E402
 from mstar.platforms.compile import keep_split_scans_in_their_workspace  # noqa: E402
-from mstar.testing_utils.engine import make_engine  # noqa: E402
 
 MIN_RBLOCK = 256
 
@@ -117,10 +115,3 @@ def test_a_worker_compiled_split_scan_reloads_its_source_to_recompile():
 def test_other_kernels_launch_their_configs_as_tuned():
     tuner = _autotuner("Grid2D", [MIN_RBLOCK // 2])
     assert _launched(tuner) == [MIN_RBLOCK // 2] and not tuner.compiled
-
-
-def test_the_engine_installs_it(monkeypatch):
-    calls = []
-    monkeypatch.setattr(engine_module, "keep_split_scans_in_their_workspace", lambda: calls.append(1))
-    make_engine()
-    assert calls == [1]
