@@ -136,6 +136,12 @@ def test_the_managers_read_on_an_fp8_pool_takes_each_query_heads_scales_around_i
     )
 
 
+@pytest.mark.parametrize("fp8, planned", [(True, "fa2"), (False, "auto")], ids=["fp8", "plain"])
+def test_flashinfers_auto_plans_fa2_over_an_fp8_pool(fp8, planned):
+    """FlashInfer's auto plans fa3 on SM90, whose kernels read 16-bit pages only."""
+    assert _bound_on_cpu(fp8)._wrapper_kv_kwargs["backend"] == planned
+
+
 def test_the_managers_read_on_a_plain_pool_is_its_kernel_alone():
     q = torch.randn(3, QO, DIM).to(torch.bfloat16)
     assert torch.equal(_bound_on_cpu(fp8=False).run(q, "main", None, layer_idx=1), q)

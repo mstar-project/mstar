@@ -439,18 +439,22 @@ class PagedKVConfig(KVConfig):
             return self._NHD_FORMATS
         return frozenset(PLAIN_FORMATS)
 
-    def unstorable(self, sp: int) -> str | None:
-        """Why this pool's pages can't store its ``quant`` format on a node of ``sp`` SP ranks, or None when they
-        can. Validation and the build both ask it."""
-        if self.quant is None or self.quant.format in (storable := self.storable_formats(sp)):
+    def unstorable(self, sp: int, device: torch.device | None) -> str | None:
+        """Why this pool can't store its ``quant`` format on a node of ``sp`` SP ranks on ``device``, None for this
+        host's accelerator, or None when it can. Validation and the build both ask it."""
+        if self.quant is None:
             return None
-        pages = f"{self.layout.value} pages" + (" with aux planes" if self.aux_planes else "")
-        if sp > 1:
-            pages += f" stored {'by position' if self.context_parallel else 'by head'} over {sp} SP ranks"
-        return (
-            f"quant stores the pool in {self.quant.format}, which its {pages} don't store. They store "
-            f"{', '.join(sorted(storable))}"
-        )
+        if self.quant.format not in (storable := self.storable_formats(sp)):
+            pages = f"{self.layout.value} pages" + (" with aux planes" if self.aux_planes else "")
+            if sp > 1:
+                pages += f" stored {'by position' if self.context_parallel else 'by head'} over {sp} SP ranks"
+            return (
+                f"quant stores the pool in {self.quant.format}, which its {pages} don't store. They store "
+                f"{', '.join(sorted(storable))}"
+            )
+        if reason := KV_FORMATS[self.quant.format].unavailable_reason(device):
+            return f"quant stores the pool in {self.quant.format}, which this GPU can't write: {reason}"
+        return None
 
     def _set_dtype(self, dtype: str | torch.dtype) -> None:
         dtype = parse_yaml_dtype(dtype)

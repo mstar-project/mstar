@@ -8,6 +8,7 @@ import torch
 from mstar.distributed.utils import kv_heads_of_rank
 from mstar.engine.resources.kv.keys import fingerprint
 from mstar.engine.resources.spec import PLAIN_STORAGE_DTYPES, require_unscaled_dtype
+from mstar.platforms import current_platform
 
 # each plain format's dtype, by the name PagedFormat.kv_formats lists it by
 PLAIN_FORMATS = {str(dtype).removeprefix("torch."): dtype for dtype in PLAIN_STORAGE_DTYPES}
@@ -160,6 +161,22 @@ class Fp8KV(KVFormat):
     @property
     def digest(self) -> bytes:
         return self._digest
+
+    @staticmethod
+    def unavailable_reason(device: torch.device | None) -> str | None:
+        """Why a pool on ``device`` can't be written in e4m3, or None. None asks about this host's accelerator. The
+        Triton scatter casts to e4m3 from compute capability 8.9, and a pool on the CPU writes through the indexed
+        copy."""
+        if device.type == "cpu" if device is not None else current_platform.is_cpu():
+            return None
+        capability = current_platform.cuda_capability(device)
+        if capability is None:
+            return (f"the scatter writes e4m3 on an NVIDIA GPU of compute capability 8.9 or newer, not on a "
+                    f"{current_platform.name} GPU")
+        if capability < (8, 9):
+            major, minor = capability
+            return f"the scatter writes e4m3 from compute capability 8.9, and this GPU is {major}.{minor}"
+        return None
 
     def quantize(self, k: torch.Tensor, v: torch.Tensor, layer: int) -> tuple[torch.Tensor, torch.Tensor]:
         """``layer``'s ``k`` and ``v`` ([tokens, KV heads, head_dim]) as the pool stores them: the rule every writer

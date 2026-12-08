@@ -1,12 +1,12 @@
 """A quantized pool that some owner can't serve is refused by ``validate_deployment``, before any worker starts.
 
 Each refusal comes from the owner of the decision: the state adapter for which pools a state-contract Array declares,
-the pool's layout for what its pages store on the node's SP ranks, and every resource over the pool for what it
-reads. A pool off the contract can be written or read from a model's forward, where no format is asked.
+the pool for what its pages store on the node's SP ranks and whether this GPU writes e4m3, and every resource over the
+pool for what it reads. A pool off the contract can be written or read from a model's forward, where no format is
+asked.
 
-FlashInfer's paged attention reads fp8 pages on fa2 alone, with the scales folded around its kernels, on an NVIDIA GPU
-of compute capability 8.9 or newer, where Triton writes e4m3. Validation refuses every other reader and setting, and
-names what blocks fp8, so none of them fails later on a worker.
+FlashInfer's paged attention reads fp8 pages on fa2 alone, with the scales folded around its kernels. Validation
+refuses every other reader and setting, and names what blocks fp8, so none of them fails later on a worker.
 """
 
 import re
@@ -18,8 +18,9 @@ from test_state_build_specs import _gdn
 from test_validate_deployment import _cfg, _mla_llm, _Model, _paged_llm, _problems, _refused, _shard
 
 from mstar import platforms
-from mstar.engine.resources.attn.config import AttentionConfig, AttnBackend, BlockCausalAttentionSpec
+from mstar.engine.resources.attn.config import AttentionConfig, AttentionSpec, AttnBackend, BlockCausalAttentionSpec
 from mstar.engine.resources.dsa.config import DSAConfig, DSASpec
+from mstar.engine.resources.kv.config import PagedKVConfig
 from mstar.engine.state import Array, Attend, Bidirectional, Causal, KVEntry, PagedNHD, Read, Window
 from mstar.model.base import KVLabel
 from mstar.platforms import CudaPlatform, RocmPlatform
@@ -80,12 +81,15 @@ def test_an_mla_pool_is_refused_by_its_layout(tmp_path):
 
 
 def test_a_pool_of_full_and_sliding_layers_is_left_to_its_readers(tmp_path):
-    """Each group's pages take the layer's scale rows, so the layout stores fp8 and only the attentions refuse."""
+    """Each group's pages take the layer's scale rows, so the layout stores fp8 and only the windowed attention
+    refuses."""
     windowed = _kv(local=Read(mask=Window(4), op=Attend(q_heads=8), layers={2}),
                    full=Read(mask=Causal(), op=Attend(q_heads=8), layers={0, 1, 3}))
     problems = _problems(_Declaring(windowed), _cfg(tmp_path, resources=FP8))
-    assert not any("don't store" in problem for problem in problems), problems
-    assert any("reads it in bfloat16, float16, float32, float64 only" in problem for problem in problems), problems
+    assert [problem for problem in problems if "fp8" in problem] == [
+        "resources.kv: quant stores the pool in fp8_e4m3, and resource 'local' (AttentionSpec) reads it in bfloat16, "
+        "float16, float32, float64 only (sliding_window: 4, whose plans no GPU run has read fp8 pages through)"
+    ], problems
 
 
 def test_a_pool_stored_by_head_over_two_sp_ranks_is_refused_by_its_layout(tmp_path):
@@ -107,15 +111,14 @@ def test_a_pool_placed_by_position_over_two_sp_ranks_is_left_to_its_readers(tmp_
 
 
 def test_a_declared_pool_is_refused_by_an_attention_that_reads_plain_formats_only(tmp_path):
-    _refused(_Declaring(_kv()), _cfg(tmp_path, resources=FP8),
+    _refused(_Declaring(_kv()), _cfg(tmp_path, resources={**FP8, "attn": {"backend": "dense"}}),
              r"resources\.kv: quant stores the pool in fp8_e4m3, and resource 'attn' \(AttentionSpec\) reads it in "
              r"bfloat16, float16, float32, float64 only")
 
 
-def test_a_recurrent_pool_over_the_pool_reads_no_stored_value(tmp_path):
-    """Its snapshots are keyed by the pool's pages, so only the attention refuses."""
-    _refused(_Declaring(_kv(layers=frozenset({2, 5, 7, 9})), _gdn()), _cfg(tmp_path, resources=FP8),
-             r"resource 'attn' \(AttentionSpec\) reads it in bfloat16, float16, float32, float64 only")
+def test_a_recurrent_pool_over_the_pool_reads_no_stored_value(tmp_path, gpu):
+    """Its snapshots are keyed by the pool's pages, so the deployment validates."""
+    _validate(_Declaring(_kv(layers=frozenset({2, 5, 7, 9})), _gdn()), _cfg(tmp_path, resources=FP8))
 
 
 def test_a_cross_attention_array_is_refused_by_its_reader(tmp_path):
@@ -127,16 +130,14 @@ def test_a_cross_attention_array_is_refused_by_its_reader(tmp_path):
              r"bfloat16, float16, float32, float64 only")
 
 
-def test_qwen3_asrs_decoder_cache_is_refused_by_its_attention(tmp_path, monkeypatch):
-    """The shipped Qwen3 decoder on the contract: its RoPE resource reads no stored value, so only the attention
-    refuses."""
+def test_qwen3_asrs_decoder_cache_validates_in_fp8(tmp_path, monkeypatch, gpu):
+    """The shipped Qwen3 decoder on the contract: its RoPE resource reads no stored value, and its attention is
+    FlashInfer's."""
     config = yaml.safe_load((ROOT / "configs/qwen3_asr.yaml").read_text())
     config["resources"]["kv_cache"]["quant"] = {"format": "fp8_e4m3", "scales": "unit"}
     path = tmp_path / "cfg.yaml"
     path.write_text(yaml.safe_dump(config))
-    _refused(_qwen3_asr(config["model"], {}, tmp_path, monkeypatch), str(path),
-             r"resources\.kv_cache: quant stores the pool in fp8_e4m3, and resource '\w+' \(AttentionSpec\) reads "
-             r"it in bfloat16, float16, float32, float64 only")
+    _validate(_qwen3_asr(config["model"], {}, tmp_path, monkeypatch), str(path))
 
 
 def test_a_state_op_names_plain_formats_only_since_its_target_carries_no_scales():
@@ -167,14 +168,26 @@ def test_qwen3_5s_shipped_config_validates_with_an_fp8_pool_read_by_flashinfer_o
     _validate(_qwen3_5(config["model"], {}, tmp_path, monkeypatch), str(path))
 
 
+def test_an_attention_left_on_auto_validates(tmp_path, gpu):
+    """``auto`` is FlashInfer on every host that writes e4m3, and FlashInfer's ``auto`` plans fa2 over an fp8 pool."""
+    _validate(_Declaring(_kv()), _cfg(tmp_path, resources=FP8))
+
+
 @pytest.mark.parametrize("attn, why", [
-    ({**FA2, "backend": "auto"}, "backend: auto, needs flashinfer"),
-    ({**FA2, "backend": "dense"}, "backend: dense, needs flashinfer"),
-    ({**FA2, "flashinfer_backend": "fa3"}, "flashinfer_backend: fa3, needs fa2"),
-    ({**FA2, "decode_fmha": True}, "decode_fmha: true, whose trtllm-gen kernel reads bf16 pages only"),
-], ids=["auto", "dense", "fa3", "decode_fmha"])
-def test_an_attention_on_any_backend_or_kernel_but_flashinfer_fa2_is_refused_saying_which(attn, why, tmp_path, gpu):
+    ({**FA2, "backend": "dense"}, "backend: dense, needs flashinfer or auto"),
+    ({**FA2, "flashinfer_backend": "fa3"}, "flashinfer_backend: fa3, needs fa2 or auto"),
+    ({**FA2, "decode_fmha": True}, "decode_fmha: true, whose wrapper is built for bf16 pages only"),
+], ids=["dense", "fa3", "decode_fmha"])
+def test_an_attention_on_another_backend_or_kernel_is_refused_saying_which(attn, why, tmp_path, gpu):
     _refused(_Declaring(_kv()), _cfg(tmp_path, resources={**FP8, "attn": attn}), rf"{READS_PLAIN} \({why}\)$")
+
+
+@pytest.mark.parametrize("span, refused", [(2, True), (1, False)], ids=["verifies", "doesnt_verify"])
+def test_verify_steps_named_on_fa3_are_refused_over_an_fp8_pool(span, refused):
+    """FA3's paged kernel reads 16-bit pages. ``auto`` verifies an fp8 pool on FlashInfer instead."""
+    spec = AttentionSpec("attn", {"llm"}, AttentionConfig("kv", verify_span=span, verify_backend="fa3"))
+    pool = PagedKVConfig(num_layers=1, num_kv_heads=4, head_dim=16, max_seq_len=64, max_num_pages=8, page_size=16)
+    assert ("verify_backend: fa3" in spec.kv_format_refusal(pool)) is refused
 
 
 def test_flashinfer_over_a_context_parallel_pool_is_refused_saying_so(tmp_path, gpu):
@@ -185,21 +198,20 @@ def test_flashinfer_over_a_context_parallel_pool_is_refused_saying_so(tmp_path, 
 
 
 @pytest.mark.parametrize("platform, why", [
-    (RocmPlatform(), "a rocm host, needs an NVIDIA GPU of compute capability 8.9"),
-    (_StubCuda((8, 0)), "compute capability 8.0, needs an NVIDIA GPU of compute capability 8.9"),
+    (RocmPlatform(), "the scatter writes e4m3 on an NVIDIA GPU of compute capability 8.9 or newer, not on a rocm GPU"),
+    (_StubCuda((8, 0)), "the scatter writes e4m3 from compute capability 8.9, and this GPU is 8.0"),
 ], ids=["rocm", "sm80"])
-def test_a_gpu_that_doesnt_write_e4m3_is_refused_saying_which(platform, why, tmp_path, gpu):
+def test_a_gpu_that_doesnt_write_e4m3_is_refused_by_the_pool_saying_which(platform, why, tmp_path, gpu):
     gpu(platform)
-    _refused(_Declaring(_kv()), _cfg(tmp_path, resources={**FP8, "attn": FA2}), rf"{READS_PLAIN} \({why}\)$")
+    _refused(_Declaring(_kv()), _cfg(tmp_path, resources={**FP8, "attn": FA2}),
+             rf"resources\.kv: quant stores the pool in fp8_e4m3, which this GPU can't write: {re.escape(why)}$")
 
 
 def test_every_setting_that_blocks_fp8_is_named(tmp_path, gpu):
-    gpu(_StubCuda((8, 0)))
     attn = {"backend": "dense", "flashinfer_backend": "fa3", "decode_fmha": True}
     _refused(_Declaring(_kv()), _cfg(tmp_path, resources={**FP8, "attn": attn}),
-             rf"{READS_PLAIN} \(backend: dense, needs flashinfer; flashinfer_backend: fa3, needs fa2; "
-             r"decode_fmha: true, whose trtllm-gen kernel reads bf16 pages only; compute capability 8\.0, needs an "
-             r"NVIDIA GPU of compute capability 8\.9\)$")
+             rf"{READS_PLAIN} \(backend: dense, needs flashinfer or auto; flashinfer_backend: fa3, needs fa2 or auto; "
+             r"decode_fmha: true, whose wrapper is built for bf16 pages only\)$")
 
 
 def test_a_block_causal_attention_is_refused_even_on_flashinfer_fa2(tmp_path, gpu):

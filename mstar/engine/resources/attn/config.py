@@ -16,7 +16,6 @@ from mstar.engine.resources.kv.config import KVConfig, KVLayout, PagedKVConfig
 from mstar.engine.resources.kv.format import PLAIN_FORMATS, require_format_names
 from mstar.engine.resources.spec import CombinedSplit, NodeResourceSpec, parse_yaml_dtype
 from mstar.engine.resources.step import ResourceStep
-from mstar.platforms import current_platform
 
 if TYPE_CHECKING:
     from mstar.engine.resources.base import Resource
@@ -219,17 +218,21 @@ class AttentionSpec(NodeResourceSpec):
         return "; ".join(self._fp8_blockers(pool))
 
     def _fp8_blockers(self, pool: PagedKVConfig) -> list[str]:
-        """The settings and platform that keep this attention from reading ``pool`` in fp8, as a refusal names them.
-        Only the worker resolves auto and dense. The Triton scatter writes e4m3 from SM89, and validation reads the
-        conductor's GPU, which shares a host with every worker."""
-        cfg, capability = self.config, current_platform.cuda_capability()
-        gpu = f"compute capability {capability[0]}.{capability[1]}" if capability else f"a {current_platform.name} host"
+        """The settings that keep this attention from reading ``pool`` in fp8, each as the refusal words it. A worker
+        picks dense's kernel by its device, and ``auto`` is FlashInfer on every host that writes e4m3. FlashInfer's
+        ``auto`` plans fa2 over a quantized pool (`FlashInferManager.bind_dependencies`)."""
+        cfg = self.config
         return [why for why, blocks in (
-            (f"backend: {cfg.backend.value}, needs flashinfer", cfg.backend is not AttnBackend.FLASHINFER),
-            (f"flashinfer_backend: {cfg.flashinfer_backend}, needs fa2", cfg.flashinfer_backend != "fa2"),
-            ("decode_fmha: true, whose trtllm-gen kernel reads bf16 pages only", cfg.decode_fmha),
+            (f"backend: {cfg.backend.value}, needs flashinfer or auto",
+             cfg.backend not in (AttnBackend.FLASHINFER, AttnBackend.AUTO)),
+            (f"flashinfer_backend: {cfg.flashinfer_backend}, needs fa2 or auto",
+             cfg.flashinfer_backend not in ("fa2", "auto")),
+            ("decode_fmha: true, whose wrapper is built for bf16 pages only", cfg.decode_fmha),
+            ("verify_backend: fa3, whose paged kernel reads 16-bit pages only",
+             cfg.verify_span > 1 and cfg.verify_backend is VerifyBackend.FA3),
             ("context_parallel: true, whose attention doesn't fold the scales", pool.context_parallel),
-            (f"{gpu}, needs an NVIDIA GPU of compute capability 8.9", capability is None or capability < (8, 9)),
+            (f"sliding_window: {cfg.sliding_window}, whose plans no GPU run has read fp8 pages through",
+             cfg.sliding_window is not None),
         ) if blocks]
 
     @property

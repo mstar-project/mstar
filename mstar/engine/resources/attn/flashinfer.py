@@ -128,18 +128,22 @@ class FlashInferManager(PlacedAttention):
         # walk -> whether its captured decode kernels see a row's length per replay
         self._repeat_walks: dict[str, bool] = {}
 
-        # whether verify steps (causal, or a draft block's) run on FA3's paged kernel, its rows' most queries, and its
-        # eager wrappers by (label, slot)
-        self._verify_fa3 = verify_span > 1 and self._verify_on_fa3(verify_backend, verify_span, sliding_window)
+        # whether verify steps (causal, or a draft block's) run on FA3's paged kernel, decided at bind once the pool's
+        # format is known, its rows' most queries, and its eager wrappers by (label, slot)
+        self._verify_fa3 = False
+        self._verify_backend, self._verify_window = verify_backend, sliding_window
         self._verify_span = verify_span
         self._verify_wrappers: dict[tuple[str, int], "FA3PagedWrapper"] = {}
 
-    def _verify_on_fa3(self, backend: VerifyBackend, span: int, sliding_window: int | None) -> bool:
-        """Whether verify steps run on FA3's paged kernel. ``auto`` takes it wherever it can run
-        this pool's verify steps and FlashInfer elsewhere; ``fa3`` is refused here, at load, where it can't."""
+    def _verify_on_fa3(
+        self, backend: VerifyBackend, span: int, sliding_window: int | None, stored: torch.dtype,
+    ) -> bool:
+        """Whether verify steps run on FA3's paged kernel over pages stored in ``stored``. ``auto`` takes it wherever
+        it can run this pool's verify steps and FlashInfer elsewhere; ``fa3`` is refused here, at load, where it
+        can't."""
         if backend is VerifyBackend.FLASHINFER:
             return False
-        reason = self._fa3_verify_refusal(span, sliding_window)
+        reason = self._fa3_verify_refusal(span, sliding_window, stored)
         if reason is None:
             return True
         if backend is VerifyBackend.FA3:
@@ -152,13 +156,14 @@ class FlashInferManager(PlacedAttention):
             self._kv_cache_name, reason)
         return False
 
-    def _fa3_verify_refusal(self, span: int, sliding_window: int | None) -> str | None:
-        """Why FA3's paged kernel can't run this pool's verify steps of up to ``span`` queries, or None."""
+    def _fa3_verify_refusal(self, span: int, sliding_window: int | None, stored: torch.dtype) -> str | None:
+        """Why FA3's paged kernel can't run this pool's verify steps of up to ``span`` queries over pages stored in
+        ``stored``, or None."""
         from mstar.engine.resources.attn.fa3_paged import fa3_paged_unavailable_reason
 
         cfg = self._kv_config
         group = cfg.num_qo_heads // cfg.num_kv_heads
-        reason = fa3_paged_unavailable_reason(self._device, cfg.head_dim, self._dtype)
+        reason = fa3_paged_unavailable_reason(self._device, cfg.head_dim, stored)
         if reason is not None:
             return reason
         if self._sm_scale is not None:
@@ -181,6 +186,14 @@ class FlashInferManager(PlacedAttention):
         fmt = resources[self._kv_cache_name].kv_cache.format
         self._wrapper_kv_kwargs["kv_data_type"] = fmt.stored_dtype
         self._read = _READS[type(fmt)](self._attend, fmt)
+        if fmt.name not in PLAIN_FORMATS and self._wrapper_kv_kwargs["backend"] == "auto":
+            # FlashInfer's auto plans fa3 on SM90, whose kernels read 16-bit pages only
+            self._wrapper_kv_kwargs["backend"] = "fa2"
+            logger.info("attention over KV %r plans FlashInfer's fa2, which reads its %s pages", self._kv_cache_name,
+                        fmt.name)
+        self._verify_fa3 = self._verify_span > 1 and self._verify_on_fa3(
+            self._verify_backend, self._verify_span, self._verify_window, fmt.stored_dtype,
+        )
         super().bind_dependencies(resources)
         if self._placement is not None and fmt.name not in PLAIN_FORMATS:
             raise ValueError(
