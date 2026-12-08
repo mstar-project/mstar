@@ -305,7 +305,7 @@ def _worker_process_target(
     all_worker_graph_ids_to_instances: dict[int, list[list[str]]] | None = None,
     declaration_digests: dict[str, str] | None = None,
     *,
-    quant_digests: dict[str, str],
+    quant_digests: dict[str, str] | None = None,
 ):
     """Top-level target for spawned worker processes. Must be module-level for
     picklability. ``status_interval_s`` turns on the worker's metrics;

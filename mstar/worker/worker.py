@@ -212,7 +212,7 @@ class Worker:
         all_worker_graph_ids_to_instances: dict[int, list[list[str]]] | None = None,
         declaration_digests: dict[str, str] | None = None,
         *,
-        quant_digests: dict[str, str],
+        quant_digests: dict[str, str] | None = None,
     ):
         # before anything below builds a resource or a submodule that reads one
         knobs.configure((model_config or {}).get("knobs"))

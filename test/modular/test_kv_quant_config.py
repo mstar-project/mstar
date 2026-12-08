@@ -138,19 +138,30 @@ def test_a_pool_whose_pages_cant_store_its_format_is_refused_where_it_is_built(m
         _kv(cfg, monkeypatch)
 
 
-def test_a_worker_whose_scales_file_changed_since_the_conductor_read_it_refuses_before_it_builds(tmp_path, monkeypatch):
-    path = _scales_file(tmp_path / "s.safetensors")
-    spawned = quant_digests([KVSpec("kv", {"LLM"}, _config(format="fp8_e4m3", scales={"path": path}))])
-    _scales_file(tmp_path / "s.safetensors", k_scale=torch.full((LAYERS, HEADS), 0.25))
-    read = KVSpec("kv", {"LLM"}, _config(format="fp8_e4m3", scales={"path": path}))
+def _build_with(read: KVSpec, conductor_quant_digests, monkeypatch):
     monkeypatch.setattr(engine_manager, "deployment_setup", lambda *args: None)
     monkeypatch.setattr(engine_manager, "serving_resources", lambda *args: [read])
     monkeypatch.setattr(engine_manager, "deployment_precisions", lambda *args: pytest.fail("built past the check"))
     model = SimpleNamespace(declare_state=list, kernel_settings=dict, get_graph_walk_graphs=dict,
                             get_combined_graph_walks=dict)
+    engine_manager.EngineManager.build(
+        {"LLM"}, torch.device("cpu"), {}, None, SimpleNamespace(my_entity_id="w0"), model, None,
+        conductor_digests={}, conductor_quant_digests=conductor_quant_digests,
+    )
+
+
+def test_a_worker_whose_scales_file_changed_since_the_conductor_read_it_refuses_before_it_builds(tmp_path, monkeypatch):
+    path = _scales_file(tmp_path / "s.safetensors")
+    spawned = quant_digests([KVSpec("kv", {"LLM"}, _config(format="fp8_e4m3", scales={"path": path}))])
+    _scales_file(tmp_path / "s.safetensors", k_scale=torch.full((LAYERS, HEADS), 0.25))
+    read = KVSpec("kv", {"LLM"}, _config(format="fp8_e4m3", scales={"path": path}))
     with pytest.raises(RuntimeError, match=rf"the worker w0 and the conductor read different KV scales for kv, the "
                                            rf"worker w0 from resources\.kv\.quant\.scales\.path '{path}'"):
-        engine_manager.EngineManager.build(
-            {"LLM"}, torch.device("cpu"), {}, None, SimpleNamespace(my_entity_id="w0"), model, None,
-            conductor_digests={}, conductor_quant_digests=spawned,
-        )
+        _build_with(read, spawned, monkeypatch)
+
+
+def test_a_worker_given_no_scales_digests_refuses_a_quantized_pool(monkeypatch):
+    """A hop that drops the digests leaves the check on, as if the conductor had no quantized pool."""
+    read = KVSpec("kv", {"LLM"}, _config(format="fp8_e4m3"))
+    with pytest.raises(RuntimeError, match=r"read different KV scales for kv \(only on the worker w0\)"):
+        _build_with(read, None, monkeypatch)

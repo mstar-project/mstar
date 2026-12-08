@@ -439,7 +439,7 @@ class EngineManager:
         device_capability: DeviceCapability | None = None,
         conductor_digests: Mapping[str, str] | None = None,
         *,
-        conductor_quant_digests: Mapping[str, str],
+        conductor_quant_digests: Mapping[str, str] | None = None,
     ) -> "EngineManager":
         """Build the engine and load this worker's nodes into it.
 
@@ -472,8 +472,9 @@ class EngineManager:
         walk_ladders, region_ladders = _split_token_ladders(ladders, model)
         setup = deployment_setup(model, model_config)
         specs = serving_resources(model, model_config, setup)
+        # None reads as no quantized pools, so a caller that drops the digests fails a quantized pool here
         mismatch = quant_mismatch(
-            specs, conductor_quant_digests, here=f"worker {transfer_engine_info.my_entity_id}", there="conductor",
+            specs, conductor_quant_digests or {}, here=f"worker {transfer_engine_info.my_entity_id}", there="conductor",
         )
         if mismatch is not None:
             raise RuntimeError(mismatch)
