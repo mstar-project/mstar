@@ -173,11 +173,17 @@ class QuantWeight:
             self.register_buffer(name, tensor)
         self._quantized = {name: tensor.dtype for name, tensor in tensors.items() if tensor is not None}
 
-    def _format_linear(self, x: torch.Tensor) -> torch.Tensor:
+    def _gemm(self, x: torch.Tensor, bias: torch.Tensor | None) -> torch.Tensor:
+        """``x`` times the weight the format holds, plus ``bias`` when given."""
         # the kernels index rows as ``row * K``
         rows = x.reshape(-1, self.in_features).contiguous()
         out = self.fmt.linear(rows, *(getattr(self, name) for name in self.fmt.buffers))
-        return out.reshape(*x.shape[:-1], self.out_features)
+        out = out.reshape(*x.shape[:-1], self.out_features)
+        return out if bias is None else out + bias
+
+    def weight_loader(self, param, loaded_weight, loaded_shard_id=None):
+        raise ValueError(f"{type(self).__name__} holds its weight in {self.fmt.name}, quantized at load, and loads no "
+                         "checkpoint tensor into it")
 
     def quantized_tensors(self) -> Mapping[str, torch.dtype]:
         """Each of the format's buffers, with the dtype the format made it in."""
@@ -219,10 +225,7 @@ class QuantLinear(QuantWeight, nn.Module, LoraCapable):
         return cls(linear.weight, linear.bias, fmt, input_amax=input_amax, lora_target=target)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        out = self._format_linear(x)
-        if self.bias is not None:
-            out = out + self.bias
-        return out
+        return self._gemm(x, self.bias)
 
     def lora_target(self) -> LoraTarget:
         return self._lora_target

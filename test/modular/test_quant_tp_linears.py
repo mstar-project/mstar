@@ -179,6 +179,15 @@ def test_a_quantized_tp_linear_binds_lora_over_its_rank_gemm():
     )
 
 
+@pytest.mark.parametrize("kind", ["column", "row"])
+def test_a_twin_moved_by_to_refuses_a_reload(kind):
+    """After a move the parent attaches its loader again, and a bf16 loader would copy rows into the e4m3 buffer
+    and leave its scales stale."""
+    root = _quantized(kind, CommGroup.trivial()).to("cpu")
+    with pytest.raises(ValueError, match="quantized at load, and loads no checkpoint tensor"):
+        root.proj.weight.weight_loader(root.proj.weight, torch.zeros(root.proj.weight.shape))
+
+
 def test_the_node_policy_leaves_a_twins_scales_fp32():
     root = apply_loaded_precision(_quantized("row", CommGroup.trivial()), NodePrecision(torch.bfloat16))
     assert root.proj.weight_scale_inv.dtype is torch.float32 and root.proj.bias.dtype is torch.bfloat16

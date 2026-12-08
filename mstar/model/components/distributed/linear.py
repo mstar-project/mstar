@@ -27,34 +27,13 @@ class _RowLora(LoraBound):
         return self._reduce(apply_lora(self.lora_delta, input_parallel, output_parallel))
 
 
-class _QuantColumn(QuantWeight):
-    """A column-parallel linear whose rank runs its GEMM in a format, on the format's buffers."""
-
-    def _local(self, input_) -> torch.Tensor:
-        out = self._format_linear(input_)
-        if self.bias is not None and not self.skip_bias_add:
-            out = out + self.bias
-        return out
-
-
-class _QuantRow(QuantWeight):
-    """A row-parallel linear whose rank runs its partial GEMM in a format, on the format's buffers."""
-
-    def _local(self, input_) -> tuple[torch.Tensor, torch.Tensor]:
-        if self.input_is_parallel:
-            input_parallel = input_
-        else:
-            input_parallel = split_tensor_along_last_dim(input_, num_partitions=self.tp_size)[self.tp_rank].contiguous()
-        out = self._format_linear(input_parallel)
-        if self.bias is not None and self.tp_rank == 0 and not self.skip_bias_add:
-            out = out + self.bias
-        return input_parallel, out
-
-
 def _own_gemm(kind: type, family: type) -> str | None:
-    """The first of ``forward`` and ``_local`` that ``kind`` defines over ``family``'s: the twin replaces ``_local``
-    alone, so either one of the kind's own would run outside the format."""
-    return next((name for name in ("forward", "_local") if getattr(kind, name) is not getattr(family, name)), None)
+    """The first of ``forward``, ``_local`` and ``_gemm`` that ``kind`` overrides from ``family``, or None. The twin
+    replaces ``_gemm`` alone, so a kind's own ``_gemm`` would be skipped, and its own ``forward`` or ``_local`` could
+    compute without the format."""
+    return next(
+        (name for name in ("forward", "_local", "_gemm") if getattr(kind, name) is not getattr(family, name)), None,
+    )
 
 
 class ColumnParallelLinear(nn.Module, LoraCapable):
@@ -70,7 +49,7 @@ class ColumnParallelLinear(nn.Module, LoraCapable):
     """
 
     lora_twin = _ColumnLora
-    quant_twin = _QuantColumn
+    quant_twin = QuantWeight
 
     def __init__(
         self,
@@ -175,7 +154,11 @@ class ColumnParallelLinear(nn.Module, LoraCapable):
                 ),
                 (start, 0), value=float("-inf"),
             )
-        return torch.nn.functional.linear(input_, self.weight, bias)
+        return self._gemm(input_, bias)
+
+    def _gemm(self, x: torch.Tensor, bias: torch.Tensor | None) -> torch.Tensor:
+        """``x`` times this rank's weight, plus ``bias`` when given: the step a format's twin replaces."""
+        return torch.nn.functional.linear(x, self.weight, bias)
 
     def _gather(self, output_parallel: torch.Tensor) -> torch.Tensor:
         if self.gather_output and self.tp_size > 1:
@@ -434,7 +417,7 @@ class RowParallelLinear(nn.Module, LoraCapable):
     """
 
     lora_twin = _RowLora
-    quant_twin = _QuantRow
+    quant_twin = QuantWeight
 
     def __init__(
         self,
@@ -546,7 +529,11 @@ class RowParallelLinear(nn.Module, LoraCapable):
         # Only fuse bias add into GEMM for rank 0 (this ensures that
         # bias will not get added more than once in TP>1 case)
         bias_ = None if (self.tp_rank > 0 or self.skip_bias_add) else self.bias
-        return input_parallel, torch.nn.functional.linear(input_parallel, self.weight, bias_)
+        return input_parallel, self._gemm(input_parallel, bias_)
+
+    def _gemm(self, x: torch.Tensor, bias: torch.Tensor | None) -> torch.Tensor:
+        """``x`` times this rank's weight, plus ``bias`` when given: the step a format's twin replaces."""
+        return torch.nn.functional.linear(x, self.weight, bias)
 
     def _reduce(self, output_parallel: torch.Tensor) -> torch.Tensor:
         if self.reduce_results and self.tp_size > 1:
