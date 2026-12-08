@@ -51,7 +51,7 @@ Every model takes native `/generate` requests. The OpenAI column lists the OpenA
 | `ripple_65b` | `ripple_65b_tp4.yaml` | 4 | `bagel` | chat | Experimental | Apache-2.0 | [text → text](/models/ripple#run-ripple-65b) |
 | `command_a_plus` | `command_a_plus_tp4.yaml` | 4 | `command_a_plus` | none | Experimental | Apache-2.0 | [text, image → text](/models/command-a-plus#run-command-a-plus) |
 | `glm52` | `glm52_tp8.yaml` | 8 | `glm` | chat |  | MIT | [text → text](/models/glm#run-glm52) |
-| `glm5_next` | `glm5_next_tp8.yaml` | 8 | `glm` | chat |  | MIT | [text → text](/models/glm#run-glm5-next) |
+| `glm5_next` | `glm5_next_tp8.yaml` | 8 | `glm` | chat |  | MIT | [text, image, video → text](/models/glm#run-glm5-next) |
 | `qwen3_omni` | `qwen3omni_2gpu.yaml` | 2 | `qwen3_omni` | chat, speech | Ran on 2× H200, Nov 2026 | Apache-2.0 | [text, image, audio, video → text, audio](/models/qwen3-omni#run-qwen3-omni) |
 | `minicpm_o` | `minicpm_o.yaml` | 1 | `minicpm_o` | none | Beta | Apache-2.0 | [text, image, audio → text, audio](/models/minicpm-o#run-minicpm-o) |
 | `bagel` | `bagel_single_gpu.yaml` | 1 | `bagel` | chat, images, edits | Ran on H200, Nov 2026 | Apache-2.0 | [text, image → text, image](/models/bagel#run-bagel) |
@@ -164,7 +164,7 @@ Use the native client for Command A+, MiniCPM-o, π0.5, Waypoint, LingBot-World,
 | Muse Glimmer | One 141 GB GPU or two 80 GB GPUs |
 | Qwen3-Omni | Use `qwen3omni_2gpu_h100.yaml` on two 80 GB GPUs |
 | Ripple-65B | Four 80 GB GPUs or two 141 GB GPUs |
-| GLM-5.2 / GLM-5.3-Flash | Eight 141 GB GPUs / eight 80 GB GPUs |
+| GLM-5.2 / GLM-5.3-Flash | Eight 141 GB GPUs / eight 80 GB GPUs; GLM-5.3-Flash with images and video uses `glm5_next_tp2_vision.yaml` on two 288 GB GPUs |
 | MiniMax-H3 | Rank 0 needs 141 GB in the default four-GPU layout |
 | Command A+ | KV sized for GB200. On 141 GB GPUs, set `resources.kv_cache.max_num_pages` to 2,048 |
 

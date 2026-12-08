@@ -10,7 +10,7 @@ import { ModelGraphFigure } from "/snippets/fig-model-graph.jsx";
 
 <RecipeSummary models={modelCards} page="/models/glm" />
 
-Both GLM checkpoints serve text-only chat, GLM-5.2 on eight GPUs and GLM-5.3-Flash on eight or four. Pick `glm52` for GLM-5.2 FP8 or `glm5_next` for GLM-5.3-Flash. The latter combines multi-head latent attention (MLA) with recurrent Kimi Delta Attention (KDA), so its concurrency depends on both KV pages and KDA slots. Its prompts are keyed for prefix reuse, which covers the MLA and index pages and KDA snapshots at page boundaries, and at one rank its replies are keyed too. With MTP on, nothing is keyed. Its configs cap concurrent requests at 64 to fit their recurrent-state pool.
+Both GLM checkpoints serve text-only chat, GLM-5.2 on eight GPUs and GLM-5.3-Flash on eight or four (and [images and video](#vision) on two 288 GB GPUs). Pick `glm52` for GLM-5.2 FP8 or `glm5_next` for GLM-5.3-Flash. The latter combines multi-head latent attention (MLA) with recurrent Kimi Delta Attention (KDA), so its concurrency depends on both KV pages and KDA slots. Its prompts are keyed for prefix reuse, which covers the MLA and index pages and KDA snapshots at page boundaries, and at one rank its replies are keyed too. With MTP on, nothing is keyed. Its configs cap concurrent requests at 64 to fit their recurrent-state pool.
 
 GLM-5.2 uses MLA, which caches one compressed KV head per token, with DSA, a sparse attention whose indexer picks at most `index_topk` (2048) earlier tokens for each query. Both checkpoints include a multi-token prediction (MTP) layer, which the [MTP override](#mtp) turns on to draft tokens.
 
@@ -27,16 +27,18 @@ The configs hold a request's prompt and output to 2048 tokens together. The [lon
 />
 
 <ModelGraphFigure
-  caption="GLM-5.3-Flash"
+  caption="GLM-5.3-Flash. The vision encoder runs only in a vision config."
   nodes={[
+    { name: "vision_encoder", role: "enc", walks: [{ name: "prefill_vision" }] },
     { name: "LLM", role: "llm", keeps: ["KV pages", "recurrent state", "sampler"],
-      walks: [{ name: "prefill" }, { name: "decode", loop: "once per token", out: "text" }] },
+      walks: [{ name: "prefill" }, { name: "prefill_vision" }, { name: "decode", loop: "once per token", out: "text" }] },
   ]}
+  edges={[{ from: "vision_encoder", to: "LLM" }]}
 />
 
 ## Deploy {#serve}
 
-The GLM-5.2 config is sized for eight 141 GB GPUs and roughly 750 GB of weights. The GLM-5.3-Flash default is sized for eight GPUs and roughly 306 GB of weights, and `glm5_next_tp4.yaml` serves it on four 141 GB GPUs. For local weights set `model_kwargs.checkpoint_path`.
+The GLM-5.2 config is sized for eight 141 GB GPUs and roughly 750 GB of weights. The GLM-5.3-Flash default is sized for eight GPUs and roughly 306 GB of weights, `glm5_next_tp4.yaml` serves it on four 141 GB GPUs, and `glm5_next_tp2_vision.yaml` puts the same weights on two 288 GB GPUs, about 153 GB a GPU, with the 1.1 GB vision encoder on the first. For local weights set `model_kwargs.checkpoint_path`.
 
 <a id="run-glm52"></a>
 <a id="run-glm5-next"></a>
@@ -49,7 +51,8 @@ The GLM-5.2 config is sized for eight 141 GB GPUs and roughly 750 GB of weights.
   {"key": "glm5_next", "label": "GLM-5.3-Flash", "anchor": "run-glm5-next", "weights": "https://huggingface.co/zai-org/GLM-5.3-Flash",
    "configs": [
      {"file": "glm5_next_tp8.yaml", "gpus": 8, "name": "Default", "layout": "TP8", "use": "Contexts up to 2048 tokens."},
-     {"file": "glm5_next_tp4.yaml", "gpus": 4, "name": "Four GPUs", "layout": "TP4", "use": "The same deployment on four 141 GB GPUs."}]}
+     {"file": "glm5_next_tp4.yaml", "gpus": 4, "name": "Four GPUs", "layout": "TP4", "use": "The same deployment on four 141 GB GPUs."},
+     {"file": "glm5_next_tp2_vision.yaml", "gpus": 2, "name": "Images and video", "layout": "TP2", "use": "Images and video as well as text, on two 288 GB GPUs. One image, and one whole video, are resized to at most 1024 tokens."}]}
 ]} />
 
 Each config is one deployment, and MTP and long context are overrides of it. To apply one, copy the config as [Use your own config](/serving#custom-configs) shows, set the override's keys in the copy, and pass the copy with `--config`. Put each key into the copy's own block (an override's `model_kwargs` into the config's `model_kwargs`), since the server refuses a config that names a key twice. With both overrides, apply the MTP one first.
@@ -236,6 +239,44 @@ Any `model` name gets the loaded model. With LoRA adapters served, `model` picks
 - **MTP** (`mtp_num_draft_tokens` above 0) verifies greedily. A `temperature` above 0 gets a 400, and a request that sets none runs greedy.
 </Accordion>
 
+### Ask about an image {#vision}
+
+GLM-5.3-Flash reads images and video only in a deployment that sets `model_kwargs.vision: true` and places a `vision_encoder` node, as `glm5_next_tp2_vision.yaml` does. Send them to `/generate`. `/v1/chat/completions` takes text only on `glm5_next`, and refuses `image_url` and `video_url` parts. Save an image as `scene.png`.
+
+**Python SDK**
+
+```python
+from mstar import MStarClient
+
+client = MStarClient("http://localhost:8000")
+print(client.generate(
+    text='Describe this image in one sentence.',
+    images='scene.png',
+    input_modalities=('image', 'text'),
+    output_modalities=('text',),
+).text)
+```
+
+**curl**
+
+```bash
+curl -fsS http://localhost:8000/generate \
+  --form-string 'text=Describe this image in one sentence.' \
+  -F files=@scene.png \
+  --form-string input_modalities=image,text \
+  --form-string output_modalities=text \
+  --form-string streaming=false \
+  | python3 -c '
+import base64, json, sys
+
+outputs = json.load(sys.stdin)["outputs"]
+text = b"".join(base64.b64decode(chunk["data"]) for chunk in outputs["text"])
+print(text.decode())
+'
+```
+
+A video goes the same way, as `video=` in the SDK and with `video` in `input_modalities`. To send video, install FFmpeg's shared libraries so TorchCodec can decode it.
+
 ## Settings and defaults {#options}
 
 Deployment knobs under `model_kwargs`:
@@ -247,6 +288,9 @@ Deployment knobs under `model_kwargs`:
 | `mtp_num_draft_tokens` | both | 0, or 3 in the [MTP override](#mtp) | Draft tokens per decode step from the checkpoint's MTP layer. |
 | `dsa_long_context` | both | `false`, or `true` in the [long-context override](#long-context) | Serve past `index_topk` (2048) up to `model_kwargs.max_seq_len`. Each query row attends the 2048 earlier tokens its indexer scores highest, with the index keys on the KV cache's pages. On `glm5_next` the indexer scores pools of tokens. |
 | `prefill_graphs` | `glm5_next` | `false`, or `true` in the shipped configs | Capture prefill per batch size and token bucket. `false` keeps it eager. |
+| `vision` | `glm5_next` | `false`, or `true` in `glm5_next_tp2_vision.yaml` | Build the vision encoder and accept images and video. The deployment must place a `vision_encoder` node. |
+| `max_image_tokens`, `max_video_tokens` | `glm5_next` | the processors' 8000 and 240000, or 1024 each in `glm5_next_tp2_vision.yaml` | The most tokens one image, and one whole video, is resized to. At least 16. |
+| `num_hidden_layers` | `glm5_next` | all 45 | Serve only the first N text layers, without MTP, to test the serving path on fewer GPUs. Its replies are not the model's. |
 | `checkpoint_path` | both | | A local checkpoint directory. |
 
 With `dsa_long_context`, both models prefill a long prompt in chunks of the serving config's `max_batch_tokens` for `LLM` (8192 by default). A prompt's first chunk up to 4096 tokens replays a captured bucket, and a longer chunk and every later one run eager. So does a GLM-5.3 prefill past a cached prefix, since DSA scores a captured prefill's rows within its bucket. A dense prefill past a cached prefix stays on its captures.
@@ -281,3 +325,7 @@ A GLM-5.3 prefill step takes up to 4 prompts, the largest capture batch. The mod
 - With MTP drafting, GLM-5.3 keys no prompt for prefix reuse yet. A hit would reuse the MTP layer's row for a cached page's last token, which holds the token after the page as the first request had it, and a 482k-token multikey case once answered wrong with both on. Above one rank only the prompt is keyed, not the reply. GLM-5.2 keys nothing.
 - A `min_p` above 0 is refused, since neither checkpoint sets one.
 - Neither model reports logprobs, so a request that sets `return_logprobs` is refused.
+- On `glm5_next`, the 2048-token window holds the whole prompt, images and videos included, and a longer prompt gets a 400. Images are resized and padded as the checkpoint's processor does, within `max_image_tokens`.
+- Videos are sampled at 2 frames a second, and each pair of frames is one group of tokens stamped with its time. A video under half a second gives the processor no frame, so it gets a 400.
+- A deployment without `vision: true` refuses images and video.
+- On two GPUs of a B300 host, NCCL's NVLS setup can fail at startup with CUDA error 401. Set `NCCL_NVLS_ENABLE=0` there.
