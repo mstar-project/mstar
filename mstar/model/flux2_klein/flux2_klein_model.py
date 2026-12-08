@@ -437,14 +437,14 @@ class Flux2KleinModel(Model):
 
                 apply_transformer_loras(transformer, self.loras)
             # after the adapters: those fold into the bf16 weights this quantizes
-            applied = quantize_at_load(transformer, self.linear_settings)
+            linears = quantize_at_load(transformer, self.linear_settings)
             return KleinDenoiseSubmodule(
                 transformer, self.config, loop_name=DENOISE_LOOP,
                 compile_transformer=self.compile_transformer,
                 compile_eager_rounding=self.compile_eager_rounding, compile_exact_ops=self.compile_exact_ops,
                 max_batch_size=self.max_batch_size,
                 capture_buckets=self.capture_buckets(), capture_batch_sizes=self.capture_batch_sizes,
-                step_dtypes=applied.steps, bf16_transformer=applied.bf16_twin,
+                linears=linears,
             )
         logger.warning("FLUX.2 klein has no submodule for node %r; running it dummy", node_name)
         return None

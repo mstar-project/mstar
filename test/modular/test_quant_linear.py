@@ -23,6 +23,7 @@ from mstar.model.components.distributed.linear import ColumnParallelLinear, RowP
 from mstar.model.components.linear import FusedColumnLinear
 from mstar.model.components.lora.capable import LoraOutputAdd, lora_capability
 from mstar.model.components.quant_linear import (
+    AppliedLinears,
     QuantCapability,
     QuantizableLinears,
     QuantLinear,
@@ -490,7 +491,8 @@ class _Loop(DenoiseLoopSubmodule):
     """The smallest denoise loop the base's real methods run on: one parameter for the device, a key per height."""
 
     def __init__(self, step_dtypes=None):
-        super().__init__(loop_name="denoise_loop", capture_buckets=[("gen", 4), ("gen", 8)], step_dtypes=step_dtypes)
+        linears = None if step_dtypes is None else AppliedLinears(("x",), step_dtypes, None)
+        super().__init__(loop_name="denoise_loop", capture_buckets=[("gen", 4), ("gen", 8)], linears=linears)
         self.anchor = nn.Parameter(torch.zeros(1))
         self.seen = []
 
@@ -516,6 +518,24 @@ class _Loop(DenoiseLoopSubmodule):
     def denoise(self, engine_inputs, bucket_key, latents, timestep, sigma, sigma_next, **cond):
         self.seen.append((bucket_key, self.step_dtype))
         return latents + 1
+
+
+def test_a_bf16_step_runs_the_bf16_copy_and_a_quantized_step_the_quantized_transformer():
+    """The base makes this choice for every DiT model, from the step's dtype."""
+    quantized, copy_ = nn.Linear(2, 2), nn.Linear(2, 2)
+    loop = _Loop(StepDtypes(("mxfp8", "bf16")))
+    loop.bf16_transformer, loop.transformer = copy_, quantized
+    assert loop.transformers == (quantized, copy_), "a model would compile one transformer and run the other eager"
+    loop.step_dtype = "bf16"
+    assert loop.step_transformer is copy_, "a bf16 step ran the quantized transformer"
+    loop.step_dtype = "mxfp8"
+    assert loop.step_transformer is quantized, "a quantized step ran the bf16 copy"
+
+
+def test_without_a_schedule_every_step_runs_the_transformer():
+    loop = _Loop()
+    loop.transformer = nn.Linear(2, 2)
+    assert loop.transformers == (loop.transformer,) and loop.step_transformer is loop.transformer
 
 
 def _info(k, h=4, rid=0, metadata=True):
@@ -658,9 +678,10 @@ def _tensors(module):
 @pytest.mark.usefixtures("block_gemm_gpu")
 @pytest.mark.parametrize("model_class", [Flux2KleinModel, ZImageModel])
 @pytest.mark.parametrize("dtype", ["bf16", "mxfp8", "nvfp4"])
-def test_klein_and_z_image_serve_mains_dit_through_quantize_at_load(monkeypatch, model_class, dtype):
-    """The oracle is main's inline select, copy and quantize lines under main's policy for the dit, which kept a
-    quantized one's build dtypes (``NodePrecision(None)``)."""
+def test_klein_and_z_image_build_the_dit_mains_inline_lines_built(monkeypatch, model_class, dtype):
+    """The oracle is main's inline select, copy and quantize lines, run through this branch's `select_linears`, which
+    selects what main's did on a GPU with the GEMM, under main's ``NodePrecision(None)`` for a quantized dit. It pins
+    the move to `quantize_at_load` and the node policy, not main's own code."""
     model, build, weight_loader = _tiny_dit(model_class, linear_dtype=dtype, linear_dtype_steps=1)
     monkeypatch.setattr(weight_loader, "build_transformer", build)
     sub = model._create_submodule("dit", torch.device("cpu"))

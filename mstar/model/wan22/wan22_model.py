@@ -694,10 +694,9 @@ class Wan22Model(Model):
                 self.config, self.model_path_hf, device=device, cache_dir=self.cache_dir,
                 dtype=_NODE_PRECISION["dit"].param_dtype,
             )
-            applied = quantize_at_load(transformer, self.linear_settings)
             return Wan22DitSubmodule(
                 transformer, self.config, cfg_group=cfg_group,
-                step_dtypes=applied.steps, bf16_transformer=applied.bf16_twin,
+                linears=quantize_at_load(transformer, self.linear_settings),
             )
         logger.warning("Wan2.2 has no submodule for node %r; running it dummy.", node_name)
         return None

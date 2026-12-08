@@ -20,6 +20,7 @@ context wraps the call, and the v1 engine supplies no no-grad wrapper.
 
 import logging
 import os
+from collections.abc import Callable
 from contextlib import contextmanager
 from typing import NamedTuple
 
@@ -35,7 +36,7 @@ from mstar.model.components.diffusion.denoise_loop import UniPCDenoiseLoopSubmod
 from mstar.model.components.diffusion.flow_match import FlowMatchSchedule
 from mstar.model.components.diffusion.image_io import truncate_to_uint8
 from mstar.model.components.diffusion.unipc import make_unipc_tables
-from mstar.model.components.quant_linear import BF16, StepDtypes
+from mstar.model.components.quant_linear import AppliedLinears
 from mstar.model.submodule_base import ModelInputsFromEngine, NodeInputs, NodeSubmodule
 from mstar.model.wan22.config import DIT_SHARD, DIT_TOKENS, Wan22Config
 
@@ -286,12 +287,10 @@ class Wan22DitSubmodule(UniPCDenoiseLoopSubmodule):
 
     def __init__(
         self, transformer: nn.Module, config: Wan22Config, cfg_group=None, *,
-        step_dtypes: StepDtypes | None = None, bf16_transformer: nn.Module | None = None,
+        linears: AppliedLinears | None = None,
     ):
-        super().__init__(loop_name=DENOISE_LOOP_NAME, max_batch_size=config.dit_max_batch_size, step_dtypes=step_dtypes)
+        super().__init__(loop_name=DENOISE_LOOP_NAME, max_batch_size=config.dit_max_batch_size, linears=linears)
         self.transformer = transformer
-        # A low-precision transformer's bf16 twin, for the steps a schedule runs in bf16.
-        self.bf16_transformer = bf16_transformer
         self.config = config
         # CFG parallelism (cfg_size: 2; not passed on one GPU, so trivial here):
         # the ranks split the CFG stack (my_rows, then an all-gather), each
@@ -317,14 +316,13 @@ class Wan22DitSubmodule(UniPCDenoiseLoopSubmodule):
         self._compile_dit = bool(config.compile_dit)
         self._compile_grids = config.compile_dit_grids()
         self._compiled_shapes: set[tuple] = set()
-        self._eager_forwards: dict[int, tuple] = {}
+        self._eager_forwards: dict[nn.Module, Callable] = {}
         if self._compile_dit and transformer is not None:
-            limit = recompile_limit_kwargs(step_schedule_recompile_limit(step_dtypes))
-            for module in (transformer, bf16_transformer):
-                if module is not None:
-                    # with the transformer it belongs to: one swapped in later runs its own forward
-                    self._eager_forwards[id(module)] = (module, module.forward)
-                    module.forward = torch.compile(module.forward, fullgraph=False, dynamic=False, **limit)
+            limit = recompile_limit_kwargs(step_schedule_recompile_limit(self.step_dtypes))
+            for module in self.transformers:
+                # by module, so a transformer swapped in later (the tests swap one) runs its own forward
+                self._eager_forwards[module] = module.forward
+                module.forward = torch.compile(module.forward, fullgraph=False, dynamic=False, **limit)
             logger.info(
                 "Wan2.2 DiT: torch.compile enabled on the transformer region "
                 "(fullgraph=False, dynamic=False) for latent (frames, height, width) %s; other "
@@ -471,10 +469,9 @@ class Wan22DitSubmodule(UniPCDenoiseLoopSubmodule):
             encoder_hidden_states = stack[branch_rows.start * rows : branch_rows.stop * rows]
         else:
             encoder_hidden_states = text_embeds_pos
-        transformer = self.bf16_transformer if self.step_dtype == BF16 else self.transformer
-        eager = self._eager_forwards.get(id(transformer))
-        if not compiled and eager is not None and eager[0] is transformer:
-            transformer = eager[1]
+        transformer = self.step_transformer
+        if not compiled and transformer in self._eager_forwards:
+            transformer = self._eager_forwards[transformer]
         out = transformer(
             hidden_states=hidden_states,
             timestep=timestep,
