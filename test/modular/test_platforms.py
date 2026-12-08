@@ -590,3 +590,141 @@ def test_serve_selects_gpus_through_the_platform(device_env):
     with pytest.raises(SelectedError):
         cli.main(["serve", "kokoro", "--gpus", "2,3"])
     assert selected == ["2,3"]
+
+
+# --- FP8, shared memory, and capture event capabilities ---------------------
+
+
+@pytest.mark.parametrize(
+    ("capability", "expected_dtype", "expected_rowwise"),
+    [
+        ((8, 0), None, False),
+        ((8, 9), torch.float8_e4m3fn, False),
+        ((9, 0), torch.float8_e4m3fn, True),
+        ((10, 0), torch.float8_e4m3fn, True),
+    ],
+)
+def test_cuda_fp8_dtype_and_rowwise_gemm(monkeypatch, capability, expected_dtype, expected_rowwise):
+    calls = []
+
+    def get_cap(device=None):
+        calls.append(device)
+        return capability
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", get_cap)
+    platform = CudaPlatform()
+    assert platform.fp8_dtype() is expected_dtype
+    assert platform.has_rowwise_fp8_gemm() is expected_rowwise
+    # repeated queries reuse the cached capability
+    assert platform.fp8_dtype() is expected_dtype
+    assert platform.has_rowwise_fp8_gemm() is expected_rowwise
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("gcn_arch", "expected_dtype", "expected_rowwise"),
+    [
+        ("gfx942:sramecc+:xnack-", torch.float8_e4m3fnuz, True),
+        ("gfx950:sramecc+:xnack-", torch.float8_e4m3fn, True),
+        ("gfx90a", None, False),
+    ],
+)
+def test_rocm_fp8_dtype_and_rowwise_gemm(monkeypatch, gcn_arch, expected_dtype, expected_rowwise):
+    calls = []
+
+    def get_props(device=None):
+        calls.append(device)
+        return SimpleNamespace(gcnArchName=gcn_arch)
+
+    monkeypatch.setattr(torch.cuda, "get_device_properties", get_props)
+    platform = RocmPlatform()
+    assert platform.fp8_dtype() is expected_dtype
+    assert platform.has_rowwise_fp8_gemm() is expected_rowwise
+    # repeated queries reuse the cached arch
+    assert platform.fp8_dtype() is expected_dtype
+    assert platform.has_rowwise_fp8_gemm() is expected_rowwise
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("platform_cls", [CudaPlatform, RocmPlatform])
+@pytest.mark.parametrize("device", [torch.device("cpu"), "cpu", torch.device("meta"), "meta"])
+def test_fp8_and_arch_guard_non_cuda_devices(monkeypatch, platform_cls, device):
+    def fail(*args, **kwargs):
+        raise AssertionError("queried CUDA/HIP for a non-CUDA device")
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", fail)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", fail)
+    platform = platform_cls()
+    assert platform.arch(device) is None
+    assert platform.fp8_dtype(device) is None
+    assert not platform.has_rowwise_fp8_gemm(device)
+
+
+@pytest.mark.parametrize("platform", [CpuPlatform(), XpuPlatform()])
+def test_non_gpu_platforms_report_no_fp8_or_shared_mem(platform):
+    assert platform.fp8_dtype() is None
+    assert not platform.has_rowwise_fp8_gemm()
+    assert platform.max_shared_mem_per_block() is None
+
+
+@pytest.mark.parametrize("platform_cls", [CudaPlatform, RocmPlatform])
+def test_max_shared_mem_prefers_triton_and_caches_per_device(monkeypatch, platform_cls):
+    calls = []
+
+    def triton_props(idx):
+        calls.append(idx)
+        return {"max_shared_mem": 65536 if idx == 0 else 163840}
+
+    fake_triton = SimpleNamespace(
+        runtime=SimpleNamespace(driver=SimpleNamespace(active=SimpleNamespace(
+            utils=SimpleNamespace(get_device_properties=triton_props),
+        ))),
+    )
+    monkeypatch.setitem(sys.modules, "triton", fake_triton)
+    platform = platform_cls()
+    assert platform.max_shared_mem_per_block(0) == 65536
+    assert platform.max_shared_mem_per_block(torch.device("cuda", 0)) == 65536
+    assert platform.max_shared_mem_per_block("cuda:0") == 65536
+    assert platform.max_shared_mem_per_block(1) == 163840
+    assert calls == [0, 1]
+
+
+@pytest.mark.parametrize("platform_cls", [CudaPlatform, RocmPlatform])
+@pytest.mark.parametrize(
+    ("props", "expected"),
+    [
+        (SimpleNamespace(shared_memory_per_block_optin=232448, shared_memory_per_block=49152), 232448),
+        (SimpleNamespace(shared_memory_per_block=65536), 65536),
+    ],
+)
+def test_max_shared_mem_falls_back_to_torch_when_triton_unavailable(monkeypatch, platform_cls, props, expected):
+    calls = []
+
+    def get_props(idx):
+        calls.append(idx)
+        return props
+
+    # stub triton without runtime, as on macOS or CPU-only builds
+    monkeypatch.setitem(sys.modules, "triton", SimpleNamespace())
+    monkeypatch.setattr(torch.cuda, "get_device_properties", get_props)
+    platform = platform_cls()
+    assert platform.max_shared_mem_per_block(0) == expected
+    assert platform.max_shared_mem_per_block("cuda:0") == expected
+    assert calls == [0]
+
+
+@pytest.mark.parametrize("platform_cls", [CudaPlatform, RocmPlatform])
+@pytest.mark.parametrize("device", [torch.device("cpu"), "meta"])
+def test_max_shared_mem_returns_none_for_non_cuda_devices(monkeypatch, platform_cls, device):
+    def fail(*args, **kwargs):
+        raise AssertionError("queried GPU shared memory for a non-CUDA device")
+
+    monkeypatch.setattr(torch.cuda, "get_device_properties", fail)
+    assert platform_cls().max_shared_mem_per_block(device) is None
+
+
+def test_supports_external_capture_events():
+    assert CudaPlatform().supports_external_capture_events() is True
+    assert RocmPlatform().supports_external_capture_events() is False
+    assert XpuPlatform().supports_external_capture_events() is False
+    assert CpuPlatform().supports_external_capture_events() is False

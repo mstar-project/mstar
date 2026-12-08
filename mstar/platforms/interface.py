@@ -71,6 +71,28 @@ class Platform:
         """cuBLASLt's MXFP8 and NVFP4 GEMMs (``torch._scaled_mm``) run on this GPU."""
         return False
 
+    def fp8_dtype(self, device=None) -> torch.dtype | None:
+        """The e4m3 format this GPU's matrix units multiply natively, or None
+        when FP8 matrix multiply is unavailable (including non-GPU devices).
+        AMD gfx942 (MI300X, MI325X) uses FNUZ (max finite 240); gfx950 and
+        NVIDIA Ada+ use OCP (max finite 448)."""
+        return None
+
+    def has_rowwise_fp8_gemm(self, device=None) -> bool:
+        """Rowwise-scaled FP8 GEMMs (``torch._scaled_mm``) run on this GPU."""
+        return False
+
+    def max_shared_mem_per_block(self, device=None) -> int | None:
+        """Per-block shared memory (CUDA opt-in limit) or LDS (ROCm) in bytes,
+        or None for non-GPU devices or platforms that do not report one."""
+        return None
+
+    def supports_external_capture_events(self) -> bool:
+        """Whether an accelerator graph can record an externally created event
+        during capture and synchronize on it after replay (CUDA graphs support
+        external event recording; HIP graphs do not)."""
+        return False
+
     def inductor_overrides(self, num_tokens: int | None = None) -> dict[str, object]:
         """``torch._inductor.config`` values to patch in while the engine
         compiles a forward for ``num_tokens`` tokens, a capture bucket's count,
@@ -184,6 +206,65 @@ def _torch_pci_address(device_index: int) -> str | None:
         return None
 
 
+def _cuda_device_index(device) -> tuple[bool, int | None]:
+    """Resolve a ``torch.cuda`` device argument to ``(is_cuda, device_index)``.
+
+    Returns ``(False, None)`` for non-CUDA devices (such as ``cpu`` or ``meta``).
+    Returns ``(True, index)`` for CUDA devices, with ``index=None`` only when no
+    explicit index was given and ``torch.cuda.current_device()`` is unavailable.
+    """
+    if isinstance(device, int) and not isinstance(device, bool):
+        return True, device
+    if device is not None:
+        dev = torch.device(device)
+        if dev.type != "cuda":
+            return False, None
+        if dev.index is not None:
+            return True, dev.index
+    try:
+        return True, torch.cuda.current_device()
+    except (AssertionError, RuntimeError):
+        return True, None
+
+
+def _cuda_max_shared_mem_per_block(platform: Platform, device=None) -> int | None:
+    """Query and cache per-block shared memory / LDS in bytes for a CUDA/ROCm device.
+
+    Prefers Triton's active driver (opt-in shared memory on NVIDIA, LDS on ROCm)
+    and falls back to ``torch.cuda.get_device_properties`` when Triton is absent.
+    """
+    is_cuda, idx = _cuda_device_index(device)
+    if not is_cuda:
+        return None
+    cache = platform.__dict__.setdefault("_smem_cache", {})
+    if idx in cache:
+        return cache[idx]
+    smem: int | None = None
+    try:
+        import triton
+
+        smem = int(
+            triton.runtime.driver.active.utils.get_device_properties(
+                0 if idx is None else idx,
+            )["max_shared_mem"]
+        )
+    except (ImportError, AttributeError, KeyError, RuntimeError, TypeError):
+        pass
+    if smem is None:
+        try:
+            props = torch.cuda.get_device_properties(idx)
+        except (AssertionError, RuntimeError):
+            return None
+        val = getattr(props, "shared_memory_per_block_optin", None) or getattr(
+            props, "shared_memory_per_block", None
+        )
+        if val is None:
+            return None
+        smem = int(val)
+    cache[idx] = smem
+    return smem
+
+
 class CudaPlatform(Platform):
     name = "cuda"
 
@@ -196,12 +277,32 @@ class CudaPlatform(Platform):
 
     def cuda_capability(self, device=None) -> tuple[int, int] | None:
         # a CPU device (tests that drive GPU resources with stand-ins) has none
-        if device is not None and torch.device(device).type != "cuda":
+        is_cuda, idx = _cuda_device_index(device)
+        if not is_cuda:
             return None
-        return torch.cuda.get_device_capability(device)
+        getter = torch.cuda.get_device_capability
+        cache = self.__dict__.setdefault("_capability_cache", {})
+        key = (idx, getter)
+        if key not in cache:
+            cache[key] = getter(idx)
+        return cache[key]
 
     def has_block_scaled_gemm(self, device=None) -> bool:
         return self.has_cuda_capability(10, 0, device)
+
+    def fp8_dtype(self, device=None) -> torch.dtype | None:
+        # Ada (sm_89) and newer
+        return torch.float8_e4m3fn if self.has_cuda_capability(8, 9, device) else None
+
+    def has_rowwise_fp8_gemm(self, device=None) -> bool:
+        # Hopper (sm_90) and newer
+        return self.has_cuda_capability(9, 0, device)
+
+    def max_shared_mem_per_block(self, device=None) -> int | None:
+        return _cuda_max_shared_mem_per_block(self, device)
+
+    def supports_external_capture_events(self) -> bool:
+        return True
 
     def pci_address(self, device_index: int) -> str | None:
         return _torch_pci_address(device_index)
@@ -233,9 +334,36 @@ class RocmPlatform(Platform):
     def is_rocm(self) -> bool:
         return True
 
-    def arch(self, device=None) -> str:
-        # "gfx942:sramecc+:xnack-": what follows the colon are target features
-        return torch.cuda.get_device_properties(device).gcnArchName.split(":")[0]
+    def arch(self, device=None) -> str | None:
+        is_cuda, idx = _cuda_device_index(device)
+        if not is_cuda:
+            return None
+        getter = torch.cuda.get_device_properties
+        cache = self.__dict__.setdefault("_arch_cache", {})
+        key = (idx, getter)
+        if key not in cache:
+            # "gfx942:sramecc+:xnack-": what follows the colon are target features
+            cache[key] = getter(idx).gcnArchName.split(":")[0]
+        return cache[key]
+
+    # CDNA3 (MI300X, MI325X) multiplies FNUZ e4m3; CDNA4 (MI350X, MI355X) multiplies OCP e4m3
+    FP8_DTYPES: dict[str, torch.dtype] = {
+        "gfx942": torch.float8_e4m3fnuz,
+        "gfx950": torch.float8_e4m3fn,
+    }
+
+    def fp8_dtype(self, device=None) -> torch.dtype | None:
+        arch = self.arch(device)
+        return None if arch is None else self.FP8_DTYPES.get(arch)
+
+    def has_rowwise_fp8_gemm(self, device=None) -> bool:
+        return self.fp8_dtype(device) is not None
+
+    def max_shared_mem_per_block(self, device=None) -> int | None:
+        return _cuda_max_shared_mem_per_block(self, device)
+
+    def supports_external_capture_events(self) -> bool:
+        return False
 
     # Captured buckets up to this many tokens autotune GEMMs over ATen (hipBLASLt) only.
     # Acts only where a capture compiles under max-autotune: at -O2, and at every compile
