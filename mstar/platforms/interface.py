@@ -219,8 +219,18 @@ class RocmPlatform(Platform):
         # "gfx942:sramecc+:xnack-": what follows the colon are target features
         return torch.cuda.get_device_properties(device).gcnArchName.split(":")[0]
 
+    # Captured buckets up to this many tokens autotune GEMMs over ATen (hipBLASLt) only.
+    # Acts only where a capture compiles under max-autotune: at -O2, and at every compile
+    # level for captures that pin max-autotune-no-cudagraphs (e.g. Orpheus, Higgs Audio).
+    # Captures that follow the default -O1 level run no GEMM template search.
+    ATEN_GEMM_MAX_TOKENS = 32
+
     def inductor_overrides(self, num_tokens: int | None = None) -> dict[str, object]:
-        # none until one is measured to help on AMD GPUs
+        # At small decode sizes, Inductor's autotuner timings for Triton GEMM templates vs
+        # hipBLASLt on MI300X sit above in-graph kernel times and vary across compiles, so
+        # restricting small buckets to ATen keeps decode GEMMs on hipBLASLt.
+        if num_tokens is not None and num_tokens <= self.ATEN_GEMM_MAX_TOKENS:
+            return {"max_autotune_gemm_backends": "ATEN"}
         return {}
 
     def compile_pool_overrides(self) -> dict[str, object]:
@@ -233,6 +243,11 @@ class RocmPlatform(Platform):
     def process_env_defaults(self) -> dict[str, str | Callable[[str | None], str]]:
         return {
             "FLASHINFER_EXTRA_CUDAFLAGS": _with_bf16_header,
+            # MIOpen's split-K implicit-GEMM conv solvers are not deterministic. Turning
+            # them off makes same-seed outputs repeat; the backward solver runs transposed
+            # convs (such as LTX-2.5's vocoder upsamplers).
+            "MIOPEN_DEBUG_CONV_IMPLICIT_GEMM_ASM_FWD_GTC_XDLOPS_NHWC": "0",
+            "MIOPEN_DEBUG_CONV_IMPLICIT_GEMM_ASM_BWD_GTC_XDLOPS_NHWC": "0",
         }
 
     def pci_address(self, device_index: int) -> str | None:
