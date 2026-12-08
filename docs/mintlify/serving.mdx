@@ -69,7 +69,7 @@ A pool of slots, such as a recurrent state's `max_slots`, keeps one slot spare f
 
 A replica on one GPU reuses prompt prefixes it has already cached. Under tensor parallelism, prefix reuse works only if you set `prefix_cache_tp: true` and `cpu_offload_pages: 0`, and every node that uses the cache runs in the same group. A recurrent model's state snapshots (`prefix_slots`) follow the KV cache there: rank 0 leases a request's snapshot with its pages, and the other ranks restore the same slot. With [replicas](#data-parallelism), each one keeps its own cache.
 
-To turn prefix reuse off, set `prefix_cache: false` on the cache, or send `prefix_cache: false` in one request's `model_kwargs`. Sliding-window caches can't reuse prefixes, and a model without a checkpoint identity reuses prefixes only once you give it a `prefix_cache_salt`. [Reuse a prefix](/contributing/state-contract#prefix-cache) explains why.
+To turn prefix reuse off, set `prefix_cache: false` on the cache, or send `prefix_cache: false` in one request's `model_kwargs`, which is a top-level field on `/v1/chat/completions`, `/v1/messages` and `/v1/responses`. Sliding-window caches can't reuse prefixes, and a model without a checkpoint identity reuses prefixes only once you give it a `prefix_cache_salt`. [Reuse a prefix](/contributing/state-contract#prefix-cache) explains why.
 
 <Accordion title="Store a cache in another dtype">
 A resource's `dtype` sets the dtype it stores in, or for attention, the dtype its kernels plan in, for example `dtype: bfloat16` (`torch.bfloat16` works too). Paged and ring KV caches, attention, cross-attention, ragged attention and `lora` accept it. It has to be a float type of at least 16 bits. A paged or ring KV cache and `lora` refuse fp8 and fp4 at validation, since a quantized cache needs scales, not a cast, and an attention refuses them at load. A paged cache stores fp8 through `quant` instead (below). FlashInfer and dense attention only take float16 and bfloat16, so a float32 paged cache read through them fails at load too.
@@ -183,6 +183,8 @@ node_groups:
 
 The encoders and the VAE stay on GPU 0, as in the single-GPU config.
 
+Only the KV cache moves from the prefill GPU to the decode GPU. A node that keeps a `Value`, such as a draft seed or a recurrent state, has to run all its walks on the same GPUs, and startup refuses a config that splits them.
+
 ### Split tokens or guidance branches {#sequence-parallelism}
 
 `sp_size` spreads a node's tokens over GPUs, and `cfg_size` gives each classifier-free guidance branch its own GPUs. Each copy of the node needs `cfg_size × sp_size × tp_size` GPUs, with the tensor-parallel ones next to each other. [Wan2.2's four-GPU config](https://github.com/mstar-project/mstar/blob/main/configs/wan22_cfg2_sp2_4gpu.yaml) runs two token shards for each guidance branch.
@@ -203,7 +205,7 @@ Both launchers listen on `0.0.0.0` by default, which means anyone who can reach 
 `--api-key` on the command line overrides the environment, even when it's empty. An `--api-key` that expands to nothing in the shell turns authentication off. The server warns at startup whenever authentication is off.
 </Warning>
 
-The health, metrics and openpi health endpoints stay public. The openpi socket also accepts `Authorization: Api-Key <key>`. Behind Dynamo, authentication happens at the Dynamo frontend or its gateway. See the [HTTP and WebSocket routes](/reference/http-api#routes) for which routes are protected.
+The health, metrics and openpi health endpoints stay public. The openpi socket also accepts `Authorization: Api-Key <key>`. Anthropic's routes (`/v1/messages`, `/v1/messages/count_tokens`) also take the key as `x-api-key: <key>`, which the Anthropic SDKs and Claude Code send for an API key (`ANTHROPIC_API_KEY`). An auth token (`ANTHROPIC_AUTH_TOKEN`) goes as the bearer. These routes refuse a missing or wrong key in Anthropic's error shape (`authentication_error`). Behind Dynamo, authentication happens at the Dynamo frontend or its gateway. See the [HTTP and WebSocket routes](/reference/http-api#routes) for which routes are protected.
 
 ## Move tensors between workers {#tensor-transport}
 

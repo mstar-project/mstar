@@ -1052,6 +1052,21 @@ class GraphRuntime(PhasedPostprocess, ABC):
         pass
 
     @abstractmethod
+    def hold_synchronous(self, node_name: str) -> None:
+        """From here on, schedule ``node_name`` as a node that opts out of
+        async scheduling: none of its steps speculates, nor any step into it.
+        For a node the engine found at startup can't plan ahead
+        (`Engine._plan_verify_ahead`), before any request arrives."""
+        pass
+
+    @abstractmethod
+    def schedules_tp_serially(self, node_name: str) -> bool:
+        """``node_name`` is a parallel node outside TP async scheduling
+        (``set_node_metadata``'s ``tp_async_nodes``, ``tp_async_sched``): its
+        leader never plans a step while the one before it runs."""
+        pass
+
+    @abstractmethod
     def get_output_signals(self, node_name: str, graph_walk: str) -> list[str]:
         """The node's output signal names. Structural: the edge objects are
         per-request copies, but their names are not."""

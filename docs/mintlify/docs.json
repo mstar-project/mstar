@@ -57,6 +57,7 @@
               "models/qwen",
               "models/muse-glimmer",
               "models/phi4mm",
+              "models/deepseek-ocr",
               "models/ripple",
               "models/command-a-plus",
               "models/glm",

@@ -109,7 +109,7 @@ from mstar.model.qwen3_omni.config import (
 from mstar.model.qwen3_omni.video_reader import header_charged, install_budgeted_readers
 from mstar.model.rebuild import RebuildPolicy
 from mstar.model.submodule_base import ChunkingPolicy, NodeSubmodule
-from mstar.model.utils import Operation, TextOutput, WeightConverter, load_generation_defaults
+from mstar.model.utils import Operation, TextOutput, WeightConverter, capture_ladder, load_generation_defaults
 from mstar.streaming.chunk_policy import FixedChunkPolicy
 from mstar.streaming.topology import (
     Connection,
@@ -282,6 +282,9 @@ class Qwen3OmniModel(Model):
         self.config = Qwen3OmniModelConfig.from_pretrained(local_dir)
         self.local_dir = local_dir
         apply_code2wav_serving_overrides(self.config.code2wav, kwargs)
+        if "thinker_capture_batch_sizes" in kwargs:
+            self.config.thinker_capture_batch_sizes = sorted(capture_ladder(
+                "thinker_capture_batch_sizes", kwargs["thinker_capture_batch_sizes"]))
 
         # Tokenizer (Thinker uses a Qwen-family tokenizer). Qwen3-Omni is native
         # in transformers, so no loader here runs code from the checkpoint repo.

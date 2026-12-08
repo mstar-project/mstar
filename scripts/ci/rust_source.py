@@ -59,7 +59,9 @@ def methods(expr):
     if func.type == "field_expression":
         result = methods(func.child_by_field_name("value"))
         name = text(func.child_by_field_name("field"))
-        if name == "layer":
+        # A method router's fallback answers the methods it does not route (the
+        # agent routes' 405 in their API's shape), so it adds no route.
+        if name in {"layer", "fallback"}:
             return result
     else:
         result = set()

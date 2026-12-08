@@ -198,6 +198,14 @@ def _kv_label_problems(kv_labels: Mapping[str, Mapping[str, object]], arrays: Se
             f"kv_labels()[{key!r}][{label!r}]: it is not in Array {key!r}.labels, {sorted(by_name[key].labels)}"
             for label in sorted(labels.keys() - by_name[key].labels)
         ]
+        # a page's name takes the tokens its entries read past it, which a reply's are when keyed
+        if by_name[key].lookahead:
+            problems += [
+                f"Array {key!r}.lookahead: {by_name[key].lookahead}, and kv_labels()[{key!r}][{label!r}] keys grow "
+                "with the label's replies, whose last page's entries read tokens not sampled yet; keys with "
+                "growth=False stop at the prompt"
+                for label, kv_label in sorted(labels.items()) if kv_label.keys is not None and kv_label.keys.growth
+            ]
         # keys that stop at the prompt key no verify step's adds, which a growing label's replies would
         if by_name[key].verify_span > 1:
             problems += [
@@ -206,6 +214,16 @@ def _kv_label_problems(kv_labels: Mapping[str, Mapping[str, object]], arrays: Se
                 "stop at the prompt"
                 for label, kv_label in sorted(labels.items()) if kv_label.keys is not None and kv_label.keys.growth
             ]
+            # a drafter's layers join the array, and one that embeds the next token reads past its own position
+            keyed = sorted(
+                label for label, kv_label in labels.items() if kv_label.keys is not None and not kv_label.keys.growth
+            )
+            if keyed and by_name[key].lookahead is None:
+                problems.append(
+                    f"Array {key!r}.lookahead: undeclared, and the array verifies and kv_labels()[{key!r}] keys "
+                    f"{keyed}; a hit reuses a page only as far as its entries read, so declare how far past its "
+                    "own position an entry reads tokens (0 if none does)"
+                )
     return problems
 
 
@@ -328,7 +346,8 @@ def _reads_input(graphs: Mapping[str, object], walk: str, node: str, tensor: str
 
 def _value_problems(arrays: Sequence[Array], kv_labels: Mapping[str, Mapping[str, object]]) -> list[str]:
     """What a Value's entry can't hold yet. A prefix hit restores a Value's snapshot, and a snapshot carries neither its
-    host fields nor a field its step writes itself, which no kernel writes mid-prefill."""
+    host fields nor a field its step writes itself, which no kernel writes mid-prefill. A Value each prompt's last step
+    writes whole (``prefill_rewrites``) needs no snapshot."""
     plain = [array for array in arrays if written_by_step(array)]
     holders = host_field_holders(arrays)
     if not plain and not holders:
@@ -344,12 +363,12 @@ def _value_problems(arrays: Sequence[Array], kv_labels: Mapping[str, Mapping[str
     problems += [
         f"Array {array.name!r}.entry.host: nodes {sorted(array.nodes & keyed)} have prefix keys, and a prefix hit "
         "wouldn't restore host fields"
-        for array in holders if array.nodes & keyed
+        for array in holders if array.nodes & keyed and not array.prefill_rewrites
     ]
     problems += [
         f"Array {array.name!r}: nodes {sorted(array.nodes & keyed)} have prefix keys, and a prefix hit wouldn't "
         "restore its entry"
-        for array in plain if array.nodes & keyed
+        for array in plain if array.nodes & keyed and not array.prefill_rewrites
     ]
     return problems
 

@@ -299,11 +299,11 @@ def test_a_budget_is_split_among_arenas_and_a_spill_share(budget_mib, entities, 
     assert arena._default_sizing(budget_mib << 20, entities) == sizes
 
 
-def test_the_plan_counts_the_api_server_and_each_arena_worker(monkeypatch, fake_rocm):
+def test_the_plan_counts_the_api_server_and_each_arena_worker(monkeypatch, fake_xpu):
     arena = _fake_dev_shm(monkeypatch, 1024)
     arena.export_arena_plan(["cpu"] * 8)
     assert os.environ[arena.ARENA_PLAN_ENV] == "64x1"  # 1024 MiB // (8 + 1 + 1)
-    arena.export_arena_plan(["cuda:0", "cuda:1"])  # ROCm workers send by files
+    arena.export_arena_plan(["cuda:0", "cuda:1"])  # XPU workers send by files
     assert os.environ[arena.ARENA_PLAN_ENV] == "256x2"  # 1024 MiB // (1 + 1)
     arena.export_arena_plan(None)  # no deployment config
     assert arena.ARENA_PLAN_ENV not in os.environ
@@ -479,40 +479,31 @@ def test_under_four_minimum_segments_free_sends_by_files_without_trying(
 
 
 @pytest.fixture
-def fake_rocm(monkeypatch):
-    """torch reports a ROCm build; ``_cudart`` records any call."""
-    from mstar.communication import arena as arena_mod
-    from mstar.platforms import resolve_platform
+def fake_xpu(monkeypatch):
+    """Run ``current_platform`` as XPU (no copy streams / no arena)."""
+    from mstar import platforms
+    from mstar.platforms import XpuPlatform, resolve_platform
 
-    calls = []
-
-    def cudart():
-        calls.append(1)
-        raise OSError("ROCm has no libcudart")
-
-    monkeypatch.setattr(torch.version, "hip", "6.3.0")
-    monkeypatch.setattr(torch.version, "cuda", None)
-    monkeypatch.setattr(arena_mod, "_cudart", cudart)
-    resolve_platform.cache_clear()
-    yield calls
+    monkeypatch.setattr(platforms, "resolve_platform", XpuPlatform)
+    yield
     resolve_platform.cache_clear()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
-def test_rocm_sends_by_files_and_never_loads_libcudart(
-        monkeypatch, tmp_path, caplog, fake_rocm):
+def test_xpu_sends_by_files_and_never_pins(
+        monkeypatch, tmp_path, caplog, fake_xpu):
     from mstar.communication import arena as arena_mod
 
     assert not arena_mod._arena_supported("cuda:0")
     assert arena_mod._arena_supported("cpu")
-    peer = _manager("rocm_peer", tmp_path)   # a CPU entity keeps its arena
+    peer = _manager("xpu_peer", tmp_path)   # a CPU entity keeps its arena
     with caplog.at_level("INFO", logger=arena_mod.__name__):
         gpu = ArenaShmCommunicationManager(
-            my_entity_id="rocm0", hostname="localhost", device="cuda",
+            my_entity_id="xpu0", hostname="localhost", device="cuda",
             communicator=_NullCommunicator(), shm_dir=str(tmp_path))
     assert gpu._arena is None and not gpu._pin_segments
     assert [r.getMessage() for r in caplog.records if "not used on" in r.getMessage()] == [
-        "ARENA: not used on cuda (rocm); this entity sends by per-uuid files "
+        "ARENA: not used on cuda (xpu); this entity sends by per-uuid files "
         "and reads its peers' arenas"]
 
     x = torch.randn(64, device="cuda")
@@ -528,7 +519,21 @@ def test_rocm_sends_by_files_and_never_loads_libcudart(
     gpu.start_read_tensors("r", [GraphEdge(next_node="B", name="y", tensor_info=[y_info])])
     assert torch.equal(gpu.tensor_store.get_tensor(y_info.uuid).cpu(), y)
     gpu.close()
-    assert not fake_rocm, "loaded libcudart on ROCm"
+
+
+def test_rocm_supports_the_arena(monkeypatch):
+    from mstar.communication import arena as arena_mod
+    from mstar.platforms import resolve_platform
+
+    monkeypatch.setattr(torch.version, "hip", "7.2.0")
+    monkeypatch.setattr(torch.version, "cuda", None)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    resolve_platform.cache_clear()
+    try:
+        assert arena_mod._arena_supported("cuda:0")
+        assert arena_mod._arena_supported("cpu")
+    finally:
+        resolve_platform.cache_clear()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
@@ -1435,7 +1440,7 @@ def test_close_during_a_segment_registration_still_unregisters_it(
 def test_no_host_registration_outlives_a_dropped_arena(tmp_path):
     import gc
 
-    from mstar.communication.arena import _cudart
+    from mstar.platforms import current_platform
 
     os.environ["MSTAR_SHM_ARENA_SEGMENT_MB"] = "1"
     os.environ["MSTAR_SHM_ARENA_MAX_SEGMENTS"] = "4"
@@ -1446,10 +1451,8 @@ def test_no_host_registration_outlives_a_dropped_arena(tmp_path):
     (ptr,) = m._own_pinned
     del m
     gc.collect()
-    lib = _cudart()
-    rc = lib.cudaHostUnregister(ptr)  # 0 if the registration was left behind
-    lib.cudaGetLastError()
-    assert rc != 0
+    # succeeds only if the registration was left behind
+    assert not current_platform.host_unregister(ptr)
 
 
 def _bigger_than_dev_shm() -> int:
@@ -1804,3 +1807,23 @@ def test_the_gather_limits_come_from_the_environment(tmp_path, monkeypatch, env,
     toks = [cons.tensor_store.get_tensor(il[0].uuid) for il in sent.values()]
     assert [t.item() for t in toks] == [7, 8, 9]
     assert (len({t.untyped_storage().data_ptr() for t in toks}) == 1) == gathered
+def test_segments_are_pinned_through_the_platform(monkeypatch):
+    """hipHostRegister on ROCm, cudaHostRegister on CUDA: the arena only asks."""
+    from mstar.communication import arena as arena_mod
+
+    calls = []
+
+    class _Platform:
+        def host_register(self, ptr, nbytes):
+            calls.append(("register", ptr, nbytes))
+            return True
+
+        def host_unregister(self, ptr):
+            calls.append(("unregister", ptr))
+            return True
+
+    monkeypatch.setattr(arena_mod, "current_platform", _Platform())
+    monkeypatch.setattr(arena_mod.torch.cuda, "is_available", lambda: True)
+    assert arena_mod._pin(0x1000, 4096)
+    assert arena_mod._unpin(0x1000)
+    assert calls == [("register", 0x1000, 4096), ("unregister", 0x1000)]

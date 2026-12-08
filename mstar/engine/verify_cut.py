@@ -91,15 +91,20 @@ class SpecCounts:
 
 
 class VerifyCut:
-    """One node's token cut. ``spec``: its sampler's acceptance counts, whose ``k`` is the drafts of a verify row."""
+    """One node's token cut, its correction-holding verify runs, and whether its verify walk plans ahead. ``spec``: its
+    sampler's acceptance counts, whose ``k`` is the drafts of a verify row."""
 
-    def __init__(self, node: str, stop: TokenStop, spec: SpecCounts):
+    def __init__(
+        self, node: str, stop: TokenStop, spec: SpecCounts, *, runs: tuple[object, ...] = (), ahead: bool = False,
+    ):
         if stop.verify_walk is None:
             raise ValueError(f"{node}: its TokenStop names no verify_walk")
         self.node = node
         self.walk = stop.verify_walk
         self.k = spec.k
         self.spec = spec
+        self.runs = tuple(runs)
+        self.ahead = ahead
         self._buffer = stop.buffer
         self._sampler = stop.sampler
         self._stop_ids = np.array(sorted(stop.stop_ids), dtype=np.int64)

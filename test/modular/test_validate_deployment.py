@@ -35,7 +35,12 @@ from mstar.engine.resources.attn.ragged.config import (
     RaggedCrossAttentionSpec,
 )
 from mstar.engine.resources.kv.config import KVLayout, KVSpec, PagedKVConfig, RingKVConfig, RingKVLayerConfig
-from mstar.engine.resources.linear_attn.config import LinearAttnConfig, LinearAttnSpec, LinearAttnVariant
+from mstar.engine.resources.linear_attn.config import (
+    LinearAttnBackend,
+    LinearAttnConfig,
+    LinearAttnSpec,
+    LinearAttnVariant,
+)
 from mstar.engine.resources.recurrent.config import DeltaNetGeometry, RecurrentStateConfig, RecurrentStateSpec
 from mstar.engine.resources.sequence_shard import SeqShardSpec, sequence_parallel_refusals
 from mstar.engine.resources.spec import NodeResourceSpec, apply_yaml_overrides, resolve_spec_dependencies
@@ -375,13 +380,16 @@ def _mla_llm() -> _Model:
 
 
 def _linear(k_heads=2, v_heads=4, k_dim=8, v_dim=8, variant=LinearAttnVariant.GDN) -> list[NodeResourceSpec]:
-    """A gated delta rule layer stack's pool and resource on ``llm``."""
+    """A gated delta rule layer stack's pool and resource on ``llm``, on FlashInfer's kernels: under
+    AUTO a ROCm torch build picks AITER's, whose refusal of every split step comes before the
+    state-passing head-dim check (`LinearAttnSpec.split_step_refusals`)."""
     geometry = DeltaNetGeometry(
         num_k_heads=k_heads, num_v_heads=v_heads, head_k_dim=k_dim, head_v_dim=v_dim, conv_kernel_size=4,
     )
+    config = LinearAttnConfig(recurrent_state="state", variant=variant, backend=LinearAttnBackend.FLASHINFER)
     return [
         RecurrentStateSpec("state", {"llm"}, RecurrentStateConfig(num_layers=1, blocks=geometry.to_blocks())),
-        LinearAttnSpec("linear", {"llm"}, LinearAttnConfig(recurrent_state="state", variant=variant)),
+        LinearAttnSpec("linear", {"llm"}, config),
     ]
 
 
@@ -631,6 +639,8 @@ def _qwen3_5_on_two_sp_ranks(tp, placed, shard, tmp_path, monkeypatch, kv=None, 
         resources["kv_cache"] = {"context_parallel": True}
     if shard is not None:
         resources["llm_shard"] = shard
+        # its steps split, which AITER's GDN kernels (AUTO on a ROCm torch build) refuse
+        resources["linear_attn"] = {"backend": "flashinfer"}
     if kv:
         resources.setdefault("kv_cache", {}).update(kv)
     if state:

@@ -40,7 +40,8 @@ PORTED = (
     "mstar/model/waypoint", "mstar/model/lingbot_world", "mstar/model/minicpm_o", "mstar/model/ripple",
     "mstar/model/muse", "mstar/model/cosyvoice3", "mstar/model/cosmos3", "mstar/model/glm52",
     "mstar/model/glm5_next", "mstar/model/components/kda.py", "mstar/model/components/distributed/kda.py",
-    "mstar/model/components/mla.py", "mstar/model/qwen3",
+    "mstar/model/components/mla.py", "mstar/model/qwen3", "mstar/model/components/dspark",
+    "mstar/model/components/eagle3.py", "mstar/model/components/draft_checkpoint.py", "mstar/model/deepseek_ocr",
 )
 # The list only shrinks: a package leaves it when its port lands, and nothing is added to it.
 UNPORTED = (
@@ -152,6 +153,7 @@ ADAPTER_IMPORTERS = {
     "mstar/conductor/conductor.py": "the conductor converts a request's `SampleSettings` into sampler configs",
     "mstar/validation/__init__.py": "`validate_deployment` checks a deployment's state setup before a worker spawns",
     "mstar/model/utils.py": "`check_kv_pools_fit` sizes each KV pool from a request's declared layouts at load",
+    "mstar/validation/placement.py": "placement refuses a node whose verify steps rewind its pool on walks apart",
     "benchmark/command_a_plus/validate_checkpoint.py": _BY_HAND,
     "benchmark/lora/module_parity.py": _BY_HAND,
     "benchmark/ltx2_5/profile_step.py": _BY_HAND,
@@ -175,6 +177,9 @@ _HOOKS = frozenset({
 # The handle hooks a ported scaffold node still writes itself, by file, class and method.
 OWN_HOOKS = {
     ("mstar/model/qwen3_5/submodules.py", "LLMSubmodule", "node_step"): "the GDN state's step, beside the KV cache's",
+    ("mstar/model/qwen3_5/submodules.py", "LLMSubmodule", "bind_state"): (
+        "under MTP a verify step settles the GDN state and reads and writes the draft seed"
+    ),
 }
 
 

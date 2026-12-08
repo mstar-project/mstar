@@ -9,7 +9,7 @@ Turn metrics on and query them as [Monitor a deployment](/metrics) shows. Open a
 <a id="requests"></a>
 <Accordion title="Requests">
 `mstar_requests_total{model_name, output_modalities, outcome}` <br />
-Counter. Requests that left the API server. Outcomes are `success`, `error`, `abort` and `timeout`. An unread result discarded after its client disconnects is an abort. So is a request that runs past `--timeout` under `mstar-server`, the default frontend, because the frontend cancels it. `timeout` counts the requests the API server times out itself: a live call that gets no input for `--timeout` seconds, and any request under `--python-frontend`.
+Counter. Requests that left the API server. Outcomes are `success`, `error`, `abort` and `timeout`. An unread result discarded after its client disconnects is an abort. So is a request that runs past `--timeout` under `mstar-server`, the default frontend, because the frontend cancels it. `timeout` counts the requests the API server times out itself: a live call that gets no input for `--timeout` seconds, and any request under `--python-frontend`. A chat reply the API server ends itself, at a stop string or at the one tool call `parallel_tool_calls: false` or a named `tool_choice` allows, is a `success`.
 
 `mstar_requests_in_flight{model_name}` <br />
 Gauge. Requests submitted and still held by the API server at scrape time.
@@ -23,7 +23,7 @@ Histogram. Successful requests, from submission to the first result chunk of any
 
 <a id="request-stages"></a>
 <Accordion title="Request stages">
-These successful-request stages use clocks on the same host.
+These successful-request stages use clocks on the same host. A reply the API server ended itself before the engine finished it has none of the conductor's timestamps, so only its preprocess stage is observed.
 
 `mstar_request_preprocess_seconds{model_name, output_modalities}` <br />
 Histogram. Successful requests, from submission to handoff to the conductor. Includes time queued at the data worker.
