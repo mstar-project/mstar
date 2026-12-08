@@ -15,6 +15,7 @@ import re
 import sys
 import weakref
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import Any, NamedTuple
 
 sys.path.insert(0, ".")
@@ -81,6 +82,8 @@ class _StubKV:
     """Holds pages per layer and records the counts it is handed instead of applying them."""
 
     tp_group = None
+    # one KV group, as `Rewind.attach` requires
+    config = SimpleNamespace(groups=(None,))
 
     def __init__(self, keyed=()):
         self.pages = torch.zeros(LAYERS, SLOTS, 2, HEADS, DIM)
@@ -101,6 +104,9 @@ class _StubKV:
 
     def defer_correct_len(self, correction):
         self.corrections.append(correction)
+
+    def resident_settle(self, kept):
+        """No resident tables here."""
 
     @property
     def deferred(self):
@@ -133,12 +139,16 @@ class _Row(NamedTuple):
 
 
 class _Count:
-    """A correction of ``rids`` whose step has run: ``delta`` tokens each, or what the row ``delta`` reads."""
+    """A correction of ``rids`` whose step has run: ``delta`` tokens each, or what the row ``delta`` reads. It is due
+    at the next admit, as a step's is where the next step is planned once its counts land."""
 
     label = "main"
 
     def __init__(self, delta, *rids):
         self._delta, self.rids = delta, rids
+
+    def due(self):
+        return True
 
     def delta(self, rid):
         return self._delta.delta() if isinstance(self._delta, _Row) else self._delta
@@ -444,12 +454,63 @@ def test_a_verify_step_settles_once():
     _refused("settle, and the array declares no verify span", lambda: settle(plain, torch.tensor([1, 1])))
 
 
-def test_settle_refuses_a_count_outside_the_block(monkeypatch):
-    monkeypatch.setattr(adapters, "_DEBUG_ASSERTS", True)
-    for kept, cause in (([0, 2], "keeps 0 entries of row 1"), ([2, 5], "keeps 5 entries of row 2")):
-        h = _handle()
-        h.begin_step(_step(h))
-        _refused(f"{cause}, whose verify block holds 4", lambda h=h, kept=kept: settle(h, torch.tensor(kept)))
+@pytest.mark.parametrize(("kept", "bad"), [([0, 2], (1, 0, 2)), ([3, 2], (1, 3, 2)), ([2, 5], (2, 5, SPAN))],
+                         ids=["none-kept", "past-a-short-block", "past-a-whole-block"])
+def test_a_count_outside_its_row_s_block_is_refused_where_the_host_reads_it(monkeypatch, kept, bad):
+    """Without debug asserts too. Row 1 adds 2 entries of a 4-entry span, so a count of 3 would move its stream one
+    entry past what the step wrote."""
+    monkeypatch.setattr(adapters, "_DEBUG_ASSERTS", False)
+    kv = _StubKV()
+    h = _handle(kv=kv)
+    _verify(h, kept, _step(h, spans=(2, SPAN)))
+    rid, count, block = bad
+    for row_rid, _, row in kv.deferred:
+        if row_rid == rid:
+            with pytest.raises(RuntimeError, match=f"settles {count} kept entries of row {rid}, whose verify block "
+                                                   f"holds {block}"):
+                row.delta()
+        else:
+            assert row.delta() == kept[row_rid - 1] - (2, SPAN)[row_rid - 1], "a good row of the step still applies"
+
+
+def _verifying(storage, monkeypatch) -> tuple[Any, int]:
+    """A handle of ``storage`` in an open verify step, and the step's rows."""
+    if storage == "value":
+        _keeps_blocks(monkeypatch)
+        h, _ = _value_handle()
+        h.begin_step(_value_step(h))
+        return h, 1
+    h = _handle() if storage == "rewind" else _holed_handle()
+    h.begin_step(_step(h))
+    return h, 2
+
+
+@pytest.mark.parametrize("storage", ["rewind", "holed", "value"])
+@pytest.mark.parametrize("shape", ["short", "long", "two-dims", "float"])
+def test_counts_that_aren_t_one_int_per_row_are_refused_at_settle(storage, shape, monkeypatch):
+    # on their way into the count table, the holes' marks or the update's replay lengths, one count would broadcast to
+    # every row, a count past the rows would be dropped, and a float one would truncate
+    h, rows = _verifying(storage, monkeypatch)
+    kept = {
+        "short": torch.full((rows - 1,), 2), "long": torch.full((rows + 1,), 2),
+        "two-dims": torch.full((1, rows), 2), "float": torch.full((rows,), 2.0),
+    }[shape]
+    _refused(re.escape(f"settle with {kept.dtype} counts of shape {tuple(kept.shape)}, and a verify step of {rows} "
+                       "rows takes one int count per row"),
+             lambda: settle(h, kept))
+
+
+def test_a_count_past_a_short_block_leaves_the_stream_where_the_step_wrote(_kv, monkeypatch):
+    monkeypatch.setattr(adapters, "_DEBUG_ASSERTS", False)
+    stub = _StubKV()
+    h = _handle(kv=stub)
+    _verify(h, [3, 1], _step(h, spans=(2, SPAN)))
+    (_, _, row), _ = stub.deferred
+    _grow(_kv, 2)
+    _kv.defer_correct_len(_Count(row, "a"))
+    with pytest.raises(RuntimeError, match="settles 3 kept entries of row 1"):
+        _grow(_kv, 1)
+    assert _stored(_kv) == 2, "the count moved the stream past the 2 entries its step wrote"
 
 
 def test_a_verify_step_whose_capture_repeats_is_refused():
@@ -738,15 +799,27 @@ def test_a_request_left_out_of_the_next_step_still_gets_its_count(_kv):
     assert (_stored(_kv, "a"), _stored(_kv, "b")) == (SPAN, 1), (
         "every admit applies every held count, so b's can't wait until a later step reuses its table"
     )
-    assert _kv._deferred == {}
+    assert not _kv._deferred
 
 
-@pytest.mark.parametrize("unreadable", ["overwritten", "tp_ranks_apart"])
+def _past_its_block_count():
+    """Row 0's count of a verify step whose row 0 added 2 entries and settled 3."""
+    kv = _StubKV()
+    h = _handle(kv=kv)
+    _verify(h, [3, 1], _step(h, spans=(2, SPAN)))
+    return kv.deferred[0][2]
+
+
+@pytest.mark.parametrize("unreadable", ["overwritten", "tp_ranks_apart", "past_its_block"])
 def test_a_count_read_that_raises_keeps_the_count_held(_kv, monkeypatch, unreadable):
     """The pre-plan admit is the first to read a count, and a raise there is logged and the step planned again
     inline. The inline admit has to find the count still held and raise too, or it plans the step past the tokens
     the verify step rejected."""
-    count = _overwritten_count() if unreadable == "overwritten" else _settled_on_two_ranks([3, 1], monkeypatch)
+    count = {
+        "overwritten": _overwritten_count,
+        "tp_ranks_apart": lambda: _settled_on_two_ranks([3, 1], monkeypatch),
+        "past_its_block": _past_its_block_count,
+    }[unreadable]()
     rope = RopeManager(PositionConfig(kv_cache="kv"), torch.device("cpu"))
     rope.ingest_request("a")
     rope.correct_len("a", "main", SPAN)
@@ -761,16 +834,17 @@ def test_a_count_read_that_raises_keeps_the_count_held(_kv, monkeypatch, unreada
         for _ in range(2):
             with pytest.raises(RuntimeError):
                 admit()
-            assert resource._deferred == {"a": held}, "a count read that raises would drop the count"
+            assert resource._deferred._held == {held: {"a"}}, "a count read that raises would drop the count"
     assert (_stored(_kv), rope._counters["a"]["main"]) == (SPAN, SPAN), "the pages and the positions would move apart"
 
 
 def test_a_victim_s_count_is_applied_before_its_offload_or_drop(_kv):
+    _kv._cpu_pool = host._HostPool(64)
     _grow(_kv, SPAN + 2, SPAN + 2)
     _kv.defer_correct_len(_Count(-2, "a"))
     _kv.defer_correct_len(_Count(-1, "b"))
     _kv.offload("a")
-    assert _stored(_kv, "a") == SPAN, "an offload copies the stream at its settled length"
+    assert _hosted(_kv) == SPAN, "an offload copies the stream at its settled length"
     _kv.check_drop("b", SPAN + 1)
     assert _stored(_kv, "b") == SPAN + 1, "a drop is checked against the settled length"
 
@@ -781,7 +855,7 @@ def test_a_32_row_correction_is_held_with_no_object_per_row(_kv):
     for resource in (_kv, rope):
         alive = _left_alive(lambda resource=resource: resource.defer_correct_len(count))
         assert alive < 4, f"holding one step's correction left {alive} objects alive"
-        assert set(resource._deferred.values()) == {count} and len(resource._deferred) == 32
+        assert resource._deferred._held == {count: set(count.rids)}
 
 
 def test_one_request_s_count_is_applied_without_the_rest_of_its_step_s(_kv):
@@ -791,7 +865,7 @@ def test_one_request_s_count_is_applied_without_the_rest_of_its_step_s(_kv):
     _kv.defer_correct_len(count)
     _kv.check_drop("a", SPAN)
     assert (_stored(_kv, "a"), _stored(_kv, "b")) == (SPAN, SPAN + 2), "the drop check moved a stream it wasn't asked"
-    assert _kv._deferred == {"b": count}
+    assert _kv._deferred._held == {count: {"b"}}
     _grow(_kv, 1)
     assert _stored(_kv, "b") == SPAN, "the next admit applies what the step still holds"
 
@@ -869,7 +943,7 @@ def test_a_removed_or_reset_request_leaves_no_count(_kv):
     for resource in (_kv, rope):
         resource.remove_request("a")
         resource.reset_request("b")
-        assert resource._deferred == {}, "a recycled handle must not inherit a count"
+        assert not resource._deferred, "a recycled handle must not inherit a count"
 
 
 def test_position_waits_for_a_pending_count():
@@ -881,7 +955,7 @@ def test_position_waits_for_a_pending_count():
     assert rope.position("a", "main") == 5, "a position read after a verify step waits for its count"
     rope.admit(PositionStep(segments=(Segment("b", "main", 1),)), StepContext(
         request_ids=("b",), graph_walk="decode", slot=0, capture=False))
-    assert rope._counters["b"]["main"] == 5 and rope._deferred == {}, "the next admit applies every held count"
+    assert rope._counters["b"]["main"] == 5 and not rope._deferred, "the next admit applies every held count"
 
 
 # Verify on a Value

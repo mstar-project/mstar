@@ -95,6 +95,7 @@ class FA3PagedWrapper:
     def __init__(
         self, *, page_size: int, table_width: int, device: torch.device, span: int, causal: bool = True,
         batch_size: int | None = None, accelerator_graph: bool = False, dtype: torch.dtype = torch.bfloat16,
+        hidden: int = 0,
     ):
         from mstar.utils.h2d import PinnedStager
 
@@ -103,6 +104,9 @@ class FA3PagedWrapper:
         self.width = table_width
         self.span = span
         self.causal = causal
+        # the last keys of its block each row's queries don't see (`AttentionConfig.hide_last`), which a host plan
+        # has already cut and a resident gather cuts itself
+        self.hidden = hidden
         self.accelerator_graph = accelerator_graph
         self.batch_size = batch_size
         # the cache's: a resident step never plans on the host, so this is the one q is cast to
@@ -169,11 +173,12 @@ class FA3PagedWrapper:
         """A resident step's page table and lengths off the tables, in the graph:
         each row's block table, ``table_width`` columns from ``col``, which is
         exactly the table, and its device KV length plus ``span``, every row
-        adding its whole span. A padding row reads the trash row, all SINK_PAGE
-        at length 0, and attends to its own span."""
+        adding its whole span, less the ``hidden`` keys its queries don't see. A
+        padding row reads the trash row, all SINK_PAGE at length 0, and attends
+        to its own span."""
         columns = store.view(-1, stride)[:, col: col + self.width]
         self._page_table.copy_(columns.index_select(0, slots))
-        self._seqused.copy_(kv_len + self.span)
+        self._seqused.copy_(kv_len + (self.span - self.hidden))
         self._qo_indptr_buf.copy_(self._full_qo)
 
     @torch.compiler.disable
