@@ -139,7 +139,7 @@ def test_compiled_gelu_tanh_ffn_runs_a_quantized_linear_in_through_its_forward()
     torch.manual_seed(0)
     mlp = MLP(256, 512, activation="gelu_tanh", bias=True).to("cuda", torch.bfloat16)
     mlp.linear_in = QuantLinear.from_linear(mlp.linear_in, FP8_BLOCK)
-    FP8_BLOCK.prepare_device(torch.device("cuda"))
+    assert FP8_BLOCK.unavailable_reason(torch.device("cuda")) is None, "the op isn't registered, or can't run here"
     x = torch.randn(3, 256, device="cuda", dtype=torch.bfloat16)
     torch._dynamo.reset()
     out = torch.compile(gelu_tanh_ffn, backend="eager", fullgraph=True)(x, mlp)

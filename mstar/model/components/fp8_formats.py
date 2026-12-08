@@ -47,11 +47,5 @@ class Fp8BlockFormat(LinearFormat):
         # masked load with 0 before the bitcast to e4m3, which doesn't compile on an e4m3 pointer.
         return fp8_block_linear(x, weight.view(torch.uint8), weight_scale_inv, self.block)
 
-    def prepare_device(self, device):
-        if device.type == "cuda":
-            from mstar.utils import dense_fp8  # registers the op before any compile
-
-            dense_fp8.reserve(device)
-
 
 FP8_BLOCK = register_format(Fp8BlockFormat())

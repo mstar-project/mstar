@@ -376,16 +376,6 @@ def test_keep_patterns_win_for_one_deployment(caplog):
     assert "'plain' keeps 1 linears bf16: plain" in caplog.text
 
 
-@pytest.mark.usefixtures("block_gemm_gpu")
-def test_quantize_at_load_prepares_the_device_once_where_the_weights_are(monkeypatch):
-    devices = []
-    monkeypatch.setattr(Mxfp8Format, "prepare_device", lambda self, device: devices.append(device))
-    _apply(_Block(), "bf16")
-    assert devices == [], "nothing quantized, nothing to prepare"
-    _apply(_Block(), "mxfp8")
-    assert devices == [torch.device("cpu")], "a format's kernels would run without the setup prepare_device does"
-
-
 def test_keep_list_validation():
     with pytest.raises(ValueError, match="is a list of module-name patterns"):
         check_linear_keep("single_blocks.*")
