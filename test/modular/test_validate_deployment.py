@@ -1110,3 +1110,47 @@ def test_an_sdpa_read_over_a_split_label_is_reported_only_where_the_node_splits(
     # the YAML's exchange turns the split off, so SDPA reads the label whole; the node's other problem remains
     copied = _problems(model, _cfg(tmp_path, groups, resources={**sdpa, "shard": {"exchange": "none"}}))
     assert copied and not any("backend sdpa over labels" in problem for problem in copied), copied
+
+
+def _verifying_gdn():
+    """A GDN Value on ``llm`` that verifies blocks of up to 4 tokens, at a float32 state, beside the KV array its pool
+    takes its keys from, as Qwen3.5's."""
+    import torch
+
+    from mstar.engine.state import (
+        Array,
+        Attend,
+        Causal,
+        CausalConv,
+        Entry,
+        GatedDeltaNet,
+        KVEntry,
+        Read,
+        TensorType,
+        Value,
+    )
+
+    g = DeltaNetGeometry(num_k_heads=2, num_v_heads=4, head_k_dim=8, head_v_dim=8, conv_kernel_size=4)
+    entry = Entry({
+        "state": TensorType((g.num_v_heads, g.head_k_dim, g.head_v_dim), dtype=torch.float32, shard=0),
+        "conv": TensorType((g.conv_dim, g.conv_kernel_size - 1), dtype=None, shard=0),
+    })
+    kv = Array("kv", nodes={"llm"}, layers={1}, entry=KVEntry(heads=2, head_dim=8), max_len=64,
+               reads={"attn": Read(mask=Causal(), op=Attend(q_heads=2))})
+    return [kv, Value("gdn", nodes={"llm"}, layers={0}, entry=entry,
+                      updates={"conv": CausalConv(), "lin": GatedDeltaNet(qk_l2norm=True)}, verify_span=4)]
+
+
+@pytest.mark.parametrize("group, resources, refusal", [
+    ({"ranks": [0, 1], "tp_size": 2}, {}, "the node runs on 2 ranks"),
+    ({"ranks": [0]}, {"state_dtype": "bfloat16"}, "the pool stores the state in torch.bfloat16"),
+], ids=["ranks", "state_dtype"])
+def test_a_gdn_value_that_verifies_is_refused_what_its_rerun_cant_run_at_validation(group, resources, refusal,
+                                                                                   tmp_path):
+    """The node's ranks and a state_dtype follow from the YAML, so validation refuses them before a worker loads
+    weights, where the resource's bind used to be the first to."""
+    model = _StateModel(_verifying_gdn(), tp_enabled_nodes=["llm"], kv_labels={"kv": {"main": KVLabel()}})
+    pool = {"max_slots": 8}
+    cfg = _cfg(tmp_path, [{"node_names": ["llm"], **group}], resources={"gdn": {**pool, **resources}})
+    _refused(model, cfg, "^" + re.escape(f"Array 'gdn': verify_span 4, and {refusal}"))
+    assert _validate(model, _cfg(tmp_path, resources={"gdn": pool})).worker_graphs, "one rank at float32 validates"

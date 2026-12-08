@@ -25,6 +25,7 @@ from mstar.engine.resources.base import EngineResourceInfo
 from mstar.engine.resources.linear_attn.config import (
     LinearAttnConfig,
     LinearAttnSpec,
+    LinearAttnStep,
     LinearAttnVariant,
 )
 from mstar.engine.resources.linear_attn.gdn import GDNManager
@@ -248,14 +249,17 @@ def test_backend_promotes_against_the_pools_addressing():
     rids = ["a", "b"]
     step = decode_step(rids)
 
+    # the backend's own step, over the pool's segments
+    lin = LinearAttnStep(segments=step.segments)
+
     pre = ctx(rids, is_preplan=True)
     pool.admit(step, pre)
     pre.plan_results[POOL] = pool.plan(step, pre)
-    staged = backend.plan(step, pre)
+    staged = backend.plan(lin, pre)
 
     live = ctx(rids)
     live.plan_results[POOL] = pool.plan(step, live)
-    assert backend.plan(step, live) is staged
+    assert backend.plan(lin, live) is staged
     assert not backend._preplanned
 
 

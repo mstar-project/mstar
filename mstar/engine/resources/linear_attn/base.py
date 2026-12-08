@@ -133,6 +133,8 @@ class LinearAttnManager(AttentionResource):
     _split_exchange: LinearSpExchange = "ulysses"
     # label -> this rank's share of it, for each label this step splits (the managers' `plan`)
     _split_rows: dict[str, SplitRows]
+    # ranks in the node's lockstep instance, set by `build`
+    _world_size: int = 1
 
     @classmethod
     def build(cls, spec: LinearAttnSpec, info: EngineResourceInfo):
@@ -143,6 +145,7 @@ class LinearAttnManager(AttentionResource):
         manager = cls._build_variant(spec, info)
         manager._shard_key = spec.shard_key
         manager._split_exchange = exchange
+        manager._world_size = 1 if group is None else group.world_size
         return manager
 
     @classmethod

@@ -10,13 +10,16 @@ from typing import TYPE_CHECKING, get_origin
 
 import torch
 
+from mstar.engine.resources.linear_attn.config import gdn_verify_refusal
 from mstar.engine.resources.recurrent.config import STATE_BLOCKS
+from mstar.engine.resources.spec import parse_yaml_dtype
 from mstar.engine.state.contract import (
     EMPTY,
     Array,
     Bidirectional,
     Block,
     BlockCausal,
+    GatedDeltaNet,
     KPoolTopK,
     Read,
     Sampler,
@@ -478,9 +481,13 @@ def _combined_walk_problems(array: Array, combined: Mapping[str, Collection[str]
     return problems
 
 
-def deployment_problems(model: "Model", resources: Mapping[str, Mapping[str, object]]) -> list[str]:
-    """What a deployment's ``resources:`` block asks of the declarations that they can't do: of a sampler, of an
-    array whose step writes its state itself, and of an array a kept window reads."""
+def deployment_problems(
+    model: "Model", resources: Mapping[str, Mapping[str, object]], instance: Mapping[str, int] = EMPTY,
+) -> list[str]:
+    """What a deployment's ``resources:`` block and placement ask of the declarations that they can't do: of a
+    sampler, of an array whose step writes its state itself, of an array a kept window reads, and of a GDN Value that
+    verifies. ``instance`` gives each placed node's lockstep instance size, as the engine reads it; a node it leaves
+    out counts at one rank."""
     declarations = model.declare_state()
     problems = [
         f"Sampler {declared.name!r}.draws: enable_logprobs, and draws is {declared.draws}; log-probs take one token "
@@ -501,7 +508,24 @@ def deployment_problems(model: "Model", resources: Mapping[str, Mapping[str, obj
         if kept and longer is not None and array.max_len is not None and longer > array.max_len:
             problems.append(f"Array {array.name!r}: resources.{array.name}.max_seq_len is {longer}, past its max_len "
                             f"of {array.max_len}, which its kept window's requests are checked against; raise max_len")
+        if array.verify_span > 1 and any(isinstance(op, GatedDeltaNet) for op in array.updates.values()):
+            problems += _gdn_verify_problems(array, resources.get(array.name, {}), instance)
     return problems
+
+
+def _gdn_verify_problems(array: Array, block: Mapping[str, object], instance: Mapping[str, int]) -> list[str]:
+    """What a GDN Value that verifies refuses of its deployment (`gdn_verify_refusal`): a stored state other than
+    float32, which only ``block``'s ``state_dtype`` can set here (a declared one is `GDN.check`'s refusal), and a node
+    on more than one rank."""
+    named = block.get("state_dtype")
+    try:
+        stored = torch.float32 if named is None else parse_yaml_dtype(named)
+    except ValueError:
+        # not a dtype, which the overrides' check reports
+        return []
+    ranks = max((instance.get(node, 1) for node in array.nodes), default=1)
+    refusal = gdn_verify_refusal(stored, ranks)
+    return [] if refusal is None else [f"Array {array.name!r}: verify_span {array.verify_span}, and {refusal}"]
 
 
 def split_read_problems(
