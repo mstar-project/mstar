@@ -1,5 +1,6 @@
-//! A reply as events, which an API writes in its own shape: OpenAI chat
-//! ([`chat`]). [`events`] reads a submission's result stream once:
+//! A reply as events, which each API writes in its own shape: OpenAI chat
+//! ([`chat`]), Anthropic Messages (`crate::anthropic`) and OpenAI Responses
+//! (`crate::responses`). [`events`] reads a submission's result stream once:
 //! the adapter's [`OutputParser`] splits the text into reasoning, answer and
 //! tool calls, the request's stop strings end the answer, and other modalities
 //! pass as [`Event::Media`]. [`serve`] answers with a [`WireFormat`], whole or
@@ -22,7 +23,7 @@ use crate::adapters::SubmitArgs;
 use crate::serving::{AppState, Out, OutStream, Outcome};
 use crate::utf8::Utf8Stream;
 use stop::StopMatcher;
-pub use stop::MAX_STOP_CHARS;
+pub use stop::check_stops;
 
 /// A tool call's id and name, on its first [`Delta::Call`].
 #[derive(Debug, Clone, PartialEq)]
@@ -60,6 +61,8 @@ pub trait OutputParser: Send {
     fn done(&self) -> bool;
     /// The reply made tool calls, every one of them whole.
     fn made_calls(&self) -> bool;
+    /// The reply ended inside a call, whose arguments are not whole.
+    fn cut_call(&self) -> bool;
 }
 
 /// A reply's token counts. Text chunks add up `completion` and carry `prompt`
@@ -92,10 +95,18 @@ pub struct Finish {
     pub usage: Usage,
     /// The stop string that ended the reply.
     pub stop_string: Option<String>,
+    /// The reply ended inside its last call's arguments, which are not whole,
+    /// whatever ended it.
+    pub cut_call: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
+    /// Before the first delta or finish: the prompt's token count, which
+    /// Messages reports up front.
+    Start {
+        prompt_tokens: u64,
+    },
     Delta(Delta),
     /// A chunk of another modality than text (audio, an image), in a batch of its own.
     Media { modality: String, data: Vec<u8> },
@@ -171,6 +182,7 @@ struct Reader {
     /// The finish of a reply a stop string or a single call ended, which goes
     /// out in a batch of its own after that chunk's deltas.
     finish_next: Option<Event>,
+    started: bool,
 }
 
 impl Reader {
@@ -203,7 +215,22 @@ impl Reader {
             reason,
             usage: self.usage,
             stop_string,
+            cut_call: self.calls_out && self.parser.as_ref().is_some_and(|p| p.cut_call()),
         })
+    }
+
+    /// `events`, with [`Event::Start`] ahead of the reply's first.
+    fn started(&mut self, mut events: Vec<Event>) -> Vec<Event> {
+        if !self.started && !events.is_empty() {
+            self.started = true;
+            events.insert(
+                0,
+                Event::Start {
+                    prompt_tokens: self.usage.prompt,
+                },
+            );
+        }
+        events
     }
 
     /// The events of the next chunk that makes any; `None` once the reply is told.
@@ -222,7 +249,8 @@ impl Reader {
                 }
                 None => {
                     self.stream = None;
-                    return Some(self.tail());
+                    let tail = self.tail();
+                    return Some(self.started(tail));
                 }
             };
             match chunk.modality.as_str() {
@@ -268,13 +296,13 @@ impl Reader {
                 // flushes rides on a chat's finish chunk
                 let finish = self.finish(stop);
                 if events.is_empty() {
-                    return Some(vec![finish]);
+                    return Some(self.started(vec![finish]));
                 }
                 self.finish_next = Some(finish);
-                return Some(events);
+                return Some(self.started(events));
             }
             if !events.is_empty() {
-                return Some(events);
+                return Some(self.started(events));
             }
         }
     }
@@ -322,6 +350,7 @@ pub fn events(
         usage: Usage::default(),
         calls_out: false,
         finish_next: None,
+        started: false,
     };
     futures::stream::unfold(reader, |mut r| async move {
         r.next().await.map(|events| (events, r))
@@ -408,17 +437,35 @@ impl SseEvent {
             data: data.into(),
         }
     }
+
+    pub fn named(name: &'static str, data: &Value) -> Self {
+        Self {
+            name: Some(name),
+            data: data.to_string(),
+        }
+    }
 }
 
 /// One API's shape of a reply: its whole body, its stream, and its errors.
 pub trait WireFormat: Send + 'static {
+    /// The whole reply's JSON.
+    type Body: serde::Serialize;
     /// The whole reply.
-    fn body(&mut self, events: &[Event]) -> Value;
+    fn body(&mut self, events: &[Event]) -> Self::Body;
     /// The stream's events for one batch of reply events. A failure arrives
     /// after the 200, so it travels in-band.
     fn stream(&mut self, batch: &[Event]) -> Vec<SseEvent>;
     /// What follows the last batch.
     fn end(&mut self) -> Vec<SseEvent> {
+        Vec::new()
+    }
+    /// When the stream, if no batch arrives first, sends `ping`: `None`, the
+    /// default, waits for the next batch however long it takes.
+    fn ping_due(&self) -> Option<tokio::time::Instant> {
+        None
+    }
+    /// What goes out when `ping_due` passes before the next batch.
+    fn ping(&mut self) -> Vec<SseEvent> {
         Vec::new()
     }
     /// The error response before the 200, or for a whole reply that failed.
@@ -452,21 +499,7 @@ pub async fn serve<F: WireFormat>(
         Err((status, message)) => return F::error(status, &message),
     };
     let batches = events(base, outcome, parser, stops);
-    let sse = futures::stream::unfold(
-        (Box::pin(batches), Some(format)),
-        |(mut batches, format)| async move {
-            let mut format = format?;
-            match batches.next().await {
-                Some(batch) => {
-                    let out = format.stream(&batch);
-                    Some((out, (batches, Some(format))))
-                }
-                None => Some((format.end(), (batches, None))),
-            }
-        },
-    )
-    .flat_map(futures::stream::iter)
-    .map(|e| {
+    let sse = streamed(batches, format).map(|e| {
         let event = axum::response::sse::Event::default().data(e.data);
         Ok::<_, Infallible>(match e.name {
             Some(name) => event.event(name),
@@ -476,6 +509,36 @@ pub async fn serve<F: WireFormat>(
     Sse::new(sse)
         .keep_alive(KeepAlive::default())
         .into_response()
+}
+
+/// The stream's events for `batches`, in `format`, with its pings
+/// (`WireFormat::ping_due`).
+pub(crate) fn streamed<F: WireFormat>(
+    batches: impl Stream<Item = Vec<Event>> + Send,
+    format: F,
+) -> impl Stream<Item = SseEvent> + Send {
+    futures::stream::unfold(
+        (Box::pin(batches), Some(format)),
+        |(mut batches, format)| async move {
+            let mut format = format?;
+            let next = match format.ping_due() {
+                // a ping drops the wait, not the batch: `next` is cancel-safe
+                Some(due) => match tokio::time::timeout_at(due, batches.next()).await {
+                    Ok(next) => next,
+                    Err(_) => return Some((format.ping(), (batches, Some(format)))),
+                },
+                None => batches.next().await,
+            };
+            match next {
+                Some(batch) => {
+                    let out = format.stream(&batch);
+                    Some((out, (batches, Some(format))))
+                }
+                None => Some((format.end(), (batches, None))),
+            }
+        },
+    )
+    .flat_map(futures::stream::iter)
 }
 
 #[cfg(test)]
@@ -535,6 +598,7 @@ mod tests {
             usage(4, "length"),
         ];
         let (events, served) = read(chunks, Some(parser), &[]);
+        assert_eq!(events[0], Event::Start { prompt_tokens: 11 });
         // the chunk that closes the reasoning began inside it, so it counts
         let want = Usage {
             prompt: 11,
@@ -642,19 +706,25 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_reply_still_finishes() {
+    fn an_empty_reply_still_starts_and_finishes() {
         let (events, _) = read(vec![text("", 1), usage(1, "stop")], None, &["END"]);
         let want = Usage {
             prompt: 11,
             completion: 1,
             ..Usage::default()
         };
-        let finish = Finish {
-            reason: FinishReason::Stop,
-            usage: want,
-            stop_string: None,
-        };
-        assert_eq!(events, vec![Event::Finish(finish)]);
+        assert_eq!(
+            events,
+            vec![
+                Event::Start { prompt_tokens: 11 },
+                Event::Finish(Finish {
+                    reason: FinishReason::Stop,
+                    usage: want,
+                    stop_string: None,
+                    cut_call: false,
+                })
+            ]
+        );
     }
 
     /// The chat stream's events for `items` and `stops`: each data line's

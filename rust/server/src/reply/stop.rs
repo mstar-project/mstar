@@ -4,6 +4,25 @@
 /// (`adapters.MAX_STOP_CHARS`): each feed scans the held text for every stop.
 pub const MAX_STOP_CHARS: usize = 256;
 
+/// `stops`, sent as the request field `field` (chat's `stop`, Messages'
+/// `stop_sequences`), capped as OpenAI caps `stop`: at most 4, none empty, each
+/// of at most [`MAX_STOP_CHARS`] characters, as every token is matched against
+/// each (`adapters.check_stop_strings`).
+pub fn check_stops(stops: &[String], field: &str) -> Result<(), String> {
+    if stops.len() > 4 {
+        return Err(format!("{field} takes at most 4 strings, got {}", stops.len()));
+    }
+    if stops.iter().any(String::is_empty) {
+        return Err("a stop string cannot be empty".to_string());
+    }
+    if stops.iter().any(|s| s.chars().count() > MAX_STOP_CHARS) {
+        return Err(format!(
+            "a stop string takes at most {MAX_STOP_CHARS} characters"
+        ));
+    }
+    Ok(())
+}
+
 /// Ends a text at the first of its stops to appear. `feed` holds back the end
 /// that may be the start of a stop (at most the longest stop less one
 /// character) and returns the text that may go out, with the stop once one has

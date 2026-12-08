@@ -35,7 +35,7 @@ from mstar.engine.state import (
 )
 from mstar.graph.base import GraphEdge, GraphNode, GraphSection, Loop, TensorPointerInfo
 from mstar.graph.special_destinations import EMIT_TO_CLIENT, EMPTY_DESTINATION
-from mstar.model.base import KVLabel, Model, ProcessPromptOutput, WalkStep
+from mstar.model.base import KVLabel, Model, ProcessPromptOutput, PromptTooLongError, WalkStep
 from mstar.model.components.request_kwargs import (
     SAMPLING_KEYS,
     generation_config_dir,
@@ -53,7 +53,7 @@ from mstar.model.glm52.config import (
     TOPK,
     Glm52ModelConfig,
 )
-from mstar.model.multimodal import PromptPart, render_glm_chat
+from mstar.model.multimodal import GlmPrompt, PromptPart
 from mstar.model.submodule_base import ChunkingPolicy, NodeSubmodule
 from mstar.model.utils import (
     ByteLevelTextOutput,
@@ -86,7 +86,7 @@ QUANT_METHODS = ("fp8",)
 DEFAULT_SAMPLING = MappingProxyType({"temperature": 1.0, "top_p": 0.95})
 
 
-class Glm52Model(ByteLevelTextOutput, Model):
+class Glm52Model(GlmPrompt, ByteLevelTextOutput, Model):
     """GLM-5.2: 753B MoE causal LM (MLA + DSA), text in / text out."""
 
     DECODE_LOOP = "decode_loop"
@@ -366,18 +366,11 @@ class Glm52Model(ByteLevelTextOutput, Model):
             return {}
         # read here, in the data worker: a bad knob is the client's 400 before any work
         self.get_request_resource_configs([], [], kwargs)
-        if self._tokenizer_mode == "byte":
-            # Reduced serve maps UTF-8 bytes directly to token ids, avoiding HF IO;
-            # the reply prefix (a forced tool call) follows the prompt
-            vocab = self.config.vocab_size
-            text = (prompt.encode("utf-8") or b"\0") + (kwargs.get("reply_prefix") or "").encode("utf-8")
-            input_ids = torch.tensor([min(b, vocab - 1) for b in text], dtype=torch.long)
-        else:
-            input_ids = render_glm_chat(self.tokenizer, prompt, prompt_parts, kwargs)
+        input_ids = self.glm_prompt_ids(prompt, prompt_parts, kwargs)
 
-        # here, in the data worker, a ValueError reaches the client as a 400
+        # here, in the data worker, the refusal reaches the client as a 400 in these words
         if input_ids.numel() > self.prompt_limit():
-            raise ValueError(
+            raise PromptTooLongError(
                 f"prompt is {input_ids.numel()} tokens; GLM-5.2 is served with "
                 f"at most {self.prompt_limit()}"
             )

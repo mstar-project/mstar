@@ -105,6 +105,8 @@ impl ChatReply {
 }
 
 impl WireFormat for ChatReply {
+    type Body = Value;
+
     fn body(&mut self, events: &[Event]) -> Value {
         let (mut content, mut reasoning, mut calls) = (String::new(), String::new(), Vec::new());
         for run in runs(events) {
@@ -147,6 +149,7 @@ impl WireFormat for ChatReply {
         let mut out = Vec::new();
         for (i, event) in batch.iter().enumerate() {
             match event {
+                Event::Start { .. } => {}
                 Event::Delta(_) if matches!(batch.get(i + 1), Some(Event::Finish(_))) => {}
                 Event::Delta(delta) => out.push(self.chunk(delta_json(delta), None)),
                 Event::Finish(f) => {

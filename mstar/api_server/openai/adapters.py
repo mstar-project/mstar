@@ -224,6 +224,20 @@ def _is_request_field(key: str) -> bool:
     return key in CHAT_REQUEST_FIELDS or key == LORA_ADAPTER_KWARG or is_server_knob(key)
 
 
+def check_stop_strings(stops: list[str], field: str) -> list[str]:
+    """``stops``, sent as the request field ``field`` (chat's ``stop``, Messages'
+    ``stop_sequences``), capped as OpenAI caps ``stop``: at most 4, none empty,
+    each of at most ``MAX_STOP_CHARS`` characters, as every token is matched
+    against each. mstar-server's ``check_stops``."""
+    if len(stops) > 4:
+        raise ValueError(f"{field} takes at most 4 strings, got {len(stops)}")
+    if "" in stops:
+        raise ValueError("a stop string cannot be empty")
+    if any(len(s) > MAX_STOP_CHARS for s in stops):
+        raise ValueError(f"a stop string takes at most {MAX_STOP_CHARS} characters")
+    return stops
+
+
 def _refuse_tool_calls(mk: dict) -> None:
     """Refuse a chat whose fields ``mk`` ask the model to call a tool, where no
     parser splits a call out of the reply: a client sent plain text takes it
@@ -366,6 +380,12 @@ class OpenAIAdapter:
     supports_videos: bool = False   # POST /v1/videos/generations
     supports_realtime: bool = False  # /v1/realtime (bidirectional speech WebSocket)
     supports_transcriptions: bool = False  # POST /v1/audio/transcriptions
+    # POST /v1/messages (Anthropic) and /v1/responses, translated onto chat: a
+    # text-only chat that serves roles and tools
+    supports_messages: bool = False
+    supports_responses: bool = False
+    # the chat template's reasoning_effort levels, least first, which /v1/responses maps onto
+    reasoning_efforts: tuple[str, ...] = ()
     # Longest clip the model transcribes in one request. Longer uploads are cut
     # into windows of this length by the transcription route (None means unlimited).
     max_audio_seconds: float | None = None
@@ -1819,13 +1839,7 @@ class TextChatAdapter(OpenAIAdapter):
             stops = req.stop
         else:
             raise ValueError("stop must be a string or a list of strings")
-        if len(stops) > 4:
-            raise ValueError(f"stop takes at most 4 strings, got {len(stops)}")
-        if "" in stops:
-            raise ValueError("a stop string cannot be empty")
-        if any(len(s) > MAX_STOP_CHARS for s in stops):
-            raise ValueError(f"a stop string takes at most {MAX_STOP_CHARS} characters")
-        return stops
+        return check_stop_strings(stops, "stop")
 
 
 # Without a grammar the prompt can open a call but not hold its name to the tools offered: a name the
@@ -1838,6 +1852,8 @@ class GlmChatAdapter(TextChatAdapter):
     """GLM-5.2 / GLM-5.3: the messages with their roles, and ``tools``, go to
     the checkpoint's chat template; the reply comes back with
     ``reasoning_content`` and ``tool_calls`` split out (see ``glm_chat``).
+    Anthropic's ``/v1/messages`` and OpenAI's ``/v1/responses`` are translated
+    onto this chat.
 
     ``tool_choice`` is ``"auto"`` (default), ``"none"`` (the tools stay out of
     the prompt), ``"required"`` over one tool or a named function. With no
@@ -1856,11 +1872,15 @@ class GlmChatAdapter(TextChatAdapter):
     under ``chat_template_kwargs`` is a 400 on every chat.
     """
 
+    supports_messages = True
+    supports_responses = True
     serves_tool_calls = True
     serves_stop_strings = True
 
-    def __init__(self, *, always_thinks: bool):
+    def __init__(self, *, always_thinks: bool, reasoning_efforts: tuple[str, ...]):
         self.always_thinks = always_thinks
+        # the template's reasoning_effort levels, least first; it reads any other as the last
+        self.reasoning_efforts = reasoning_efforts
 
     def check_model(self, model) -> None:
         """What a chat lists is capped by the model's prompt limit (`ChatLimits`), so a model naming none is refused."""
@@ -2047,8 +2067,8 @@ ADAPTER_REGISTRY: dict[str, OpenAIAdapter] = {
     "flux2_klein": DiffusionImageAdapter(),
     "flux2_klein_9b": DiffusionImageAdapter(),
     "z_image_turbo": DiffusionImageAdapter(),
-    "glm52": GlmChatAdapter(always_thinks=False),
-    "glm5_next": GlmChatAdapter(always_thinks=True),
+    "glm52": GlmChatAdapter(always_thinks=False, reasoning_efforts=("high", "max")),
+    "glm5_next": GlmChatAdapter(always_thinks=True, reasoning_efforts=("low", "high", "max")),
     # chat with images; reasoning_effort and the sampling defaults are the model's
     "muse_glimmer": Qwen3_5Adapter(),
     # chat with images and audio (image_url, audio_url and input_audio parts)

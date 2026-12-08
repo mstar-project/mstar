@@ -88,6 +88,68 @@ def test_a_deliberate_decoder_refusal_keeps_its_message_without_the_path(tmp_pat
     assert any(path in r.getMessage() for r in caplog.records)
 
 
+def _failed_at_intake(exc: Exception):
+    """The error chunk the data worker answers a request with when ``exc`` stops its intake, and the requests whose
+    state it dropped, through the failed-intake path without its thread."""
+    import queue
+
+    from mstar.api_server.data_worker import PreprocessWorkerThread
+
+    class _Intake:
+        _input_failed = PreprocessWorkerThread._input_failed
+        _fail_request = PreprocessWorkerThread._fail_request
+        upload_dir = None
+
+        def __init__(self):
+            self.out_queue, self.dropped = queue.Queue(), []
+
+        def _cleanup_request_state(self, request_id, force):
+            self.dropped.append(request_id)
+
+        def _removed(self, request_id):
+            pass
+
+    wt = _Intake()
+    wt._input_failed(SimpleNamespace(request_id="r1", file_paths=None), None, exc)
+    return wt.out_queue.get_nowait(), wt.dropped
+
+
+def test_a_prompt_past_the_models_limit_is_a_clean_400_logged_in_one_line(caplog):
+    """The GLMs refuse a prompt past their limit in ``process_prompt``, in the data worker, with a
+    `PromptTooLongError`: the client reads the refusal as it was raised, and the server logs one INFO line, with no
+    traceback, as nothing failed there."""
+    from mstar.model.base import PromptTooLongError
+
+    caplog.set_level("INFO")
+    refusal = "prompt is 70000 tokens; GLM-5.3 is served with at most 65536"
+    chunk, dropped = _failed_at_intake(PromptTooLongError(refusal))
+
+    assert (chunk.data.decode(), chunk.metadata["status"], dropped) == (refusal, 400, ["r1"])
+    (record,) = [r for r in caplog.records if refusal in r.getMessage()]
+    assert (record.levelname, record.exc_info) == ("INFO", None)
+
+
+def test_a_bug_that_raises_a_value_error_at_intake_keeps_its_error_line_and_traceback(caplog):
+    """Only the refusal type is logged as a refusal. A bug in ``process_prompt`` raises a ValueError too, here an
+    unpacking of the wrong length, and its ERROR line and traceback are how it is found."""
+
+    def process_prompt(parts):
+        prompt, kwargs = parts
+        return prompt, kwargs
+
+    caplog.set_level("DEBUG")
+    with pytest.raises(ValueError) as raised:
+        process_prompt(("hi", {}, None))
+    chunk, dropped = _failed_at_intake(raised.value)
+
+    text = chunk.data.decode()
+    assert text.startswith("preprocessing failed: ValueError: too many values to unpack")
+    assert (chunk.metadata["status"], dropped) == (400, ["r1"])
+    (record,) = [r for r in caplog.records if "too many values to unpack" in r.getMessage()]
+    assert record.levelname == "ERROR"
+    assert record.exc_info[1] is raised.value and record.exc_info[2] is not None
+
+
 def test_an_arena_io_error_reaches_the_client_as_an_error_id(caplog):
     segment = f"/dev/shm/mstar_arena_worker_0_{os.getpid()}_9c1e.seg3"
     wt = _data_worker()
@@ -310,6 +372,12 @@ _ROUTES = [
      {"json": {"model": "wan22", "prompt": "a cat"}}),
     ("/v1/images/edits", "bagel", "serving_images", "create_image_edit",
      {"files": {"image": ("in.png", b"\x89PNG")}, "data": {"prompt": "x"}}),
+    ("/v1/messages", "glm52", "serving_messages", "create_message",
+     {"json": {"model": "glm52", "max_tokens": 8, "messages": [{"role": "user", "content": "hi"}]}}),
+    ("/v1/messages/count_tokens", "glm52", "serving_messages", "count_tokens",
+     {"json": {"model": "glm52", "messages": [{"role": "user", "content": "hi"}]}}),
+    ("/v1/responses", "glm52", "serving_responses", "create_response",
+     {"json": {"model": "glm52", "input": "hi"}}),
 ]
 
 

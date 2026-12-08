@@ -18,10 +18,10 @@ import pytest
 pytest.importorskip("mstar_rust")
 
 from test_rust_frontend import BINARY, _Chunk, _model_stack, _StubAPIServer
-from test_rust_openai_adapters import PNG, _normalized, _post
+from test_rust_openai_adapters import PNG, _normalized, _post, _python_request
 
 from mstar.api_server.entrypoint import APIServer
-from mstar.api_server.openai.adapters import ADAPTER_REGISTRY
+from mstar.api_server.openai.adapters import ADAPTER_REGISTRY, ChatLimits
 from mstar.api_server.rust_frontend import CHAT_TEMPLATE_ENV, chat_template_facts
 from mstar.api_server.served_models import ServedModels
 
@@ -366,16 +366,22 @@ def test_mstar_server_refuses_to_start_glm_chat_without_a_prompt_limit(facts):
 
 # ── the reply comes back as the Python chat route split it ──────────────────
 
+# the error chunk a failing engine sends: its text and status
+ENGINE_FAILED = (b"engine failed", 500)
+
+
 class _GlmStub(_StubAPIServer):
     """The data plane answering each submission with ``reply``'s bytes, a
     token a chunk with the prompt's 11, then the ``usage`` chunk; or an
-    ``error`` chunk in place of the rest when ``fail_after`` chunks are out.
-    A reply the frontend should end itself (``ends_early``) waits for its
-    abort instead of a usage chunk, so the abort finds the submission live."""
+    ``error`` chunk in place of the rest when ``fail_after`` chunks are out,
+    its text and status ``error``. A reply the frontend should end itself
+    (``ends_early``) waits for its abort instead of a usage chunk, so the
+    abort finds the submission live."""
 
     def __init__(self):
         super().__init__()
         self.reply, self.finish, self.fail_after, self.ends_early = [b"ok"], "stop", None, False
+        self.error = ENGINE_FAILED
         self.outcomes = {}
         self.finished = set()
 
@@ -391,7 +397,7 @@ class _GlmStub(_StubAPIServer):
 
         for i, data in enumerate(self.reply):
             if i == self.fail_after:
-                yield _Chunk("error", b"engine failed", {"status": 500})
+                yield _Chunk("error", self.error[0], {"status": self.error[1]})
                 return
             yield _Chunk("text", data, num_tokens=1, prompt_tokens=11)
         if self.ends_early:
@@ -407,6 +413,117 @@ class _GlmStub(_StubAPIServer):
         if key is not None:
             self.outcomes.setdefault(key, outcome)
         super().abort_submission(key)
+
+
+class _CountingModel:
+    """``count_prompt_tokens`` as count_tokens calls it: a "prompt" whose length
+    is that of its arguments written out, the template's messages and tools in
+    their order, so two frontends count alike only for the same arguments."""
+
+    def count_prompt_tokens(self, text, input_modalities, output_modalities, prompt_parts=None, **model_kwargs):
+        parts = [asdict(p) for p in prompt_parts or []]
+        kwargs = {k: model_kwargs[k] for k in sorted(model_kwargs)}
+        return len(json.dumps([text, input_modalities, output_modalities, parts, kwargs], ensure_ascii=False))
+
+    def prompt_limit(self):
+        return LIMIT
+
+
+# what differs per request, per frontend: timestamps, and ids, which are held to
+# the same relations (an item_id names the item whose id it is, a call_id the call)
+TIMES = {"created", "created_at"}
+IDS = {"id", "item_id", "call_id"}
+
+
+def _canonical(obj, names: dict):
+    """``obj`` with timestamps blanked and each distinct id named by its kind (the
+    prefix it starts with) and the order it first appears in, keys in sorted order,
+    so two answers compare equal only if their ids relate alike."""
+    import re
+
+    if isinstance(obj, dict):
+        out = {}
+        for k, v in sorted(obj.items()):
+            if k in TIMES:
+                out[k] = "*"
+            elif k in IDS and isinstance(v, str):
+                if v not in names:
+                    names[v] = f"{re.match(r'[A-Za-z]*[_-]?', v).group()}#{len(names)}"
+                out[k] = names[v]
+            else:
+                out[k] = _canonical(v, names)
+        return out
+    if isinstance(obj, list):
+        return [_canonical(v, names) for v in obj]
+    return obj
+
+
+def _answer(status, data: bytes, stream: bool):
+    """The body with timestamps blanked and ids named alike (``_canonical``); a
+    stream as its (event, data) pairs, its ids named across the stream."""
+    names: dict = {}
+    if not stream or status != 200:
+        return status, _canonical(json.loads(data), names)
+    events = []
+    for block in data.decode().split("\n\n"):
+        fields = {}
+        for line in block.splitlines():
+            if line and not line.startswith(":"):
+                name, _, value = line.partition(":")
+                fields[name] = value[1:] if value.startswith(" ") else value
+        if "data" in fields:
+            events.append([fields.get("event"), _canonical(json.loads(fields["data"]), names)])
+    return status, events
+
+
+def _rust_answer(port, stub, path, body, stream=False, headers=None):
+    """mstar-server's answer, the outcomes the bridge stopped the request with,
+    and what it submitted."""
+    import time
+    import urllib.error
+    import urllib.request
+
+    stub.outcomes, before = {}, len(stub.submitted)
+    data = body if isinstance(body, bytes) else json.dumps(body).encode()
+    req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data,
+                                 headers={"Content-Type": "application/json", **(headers or {})})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            status, raw = r.status, r.read()
+    except urllib.error.HTTPError as e:
+        status, raw = e.code, e.read()
+    submitted = None
+    if len(stub.submitted) > before:
+        sub = stub.submitted[-1]
+        deadline = time.time() + 15
+        while sub["rid"] not in stub.finished and time.time() < deadline:
+            time.sleep(0.01)
+        submitted = _submission(sub["text"], sub["in"], sub["out"], sub["mk"], sub["parts"])
+    return _answer(status, raw, stream), sorted(stub.outcomes.values()), submitted
+
+
+def _translated_alike(path, request, answer, submitted, want, model, tmp_path):
+    """mstar-server's answer to ``request``, which another API translates onto
+    chat, held to the Python route's answer to the same request, each through
+    its own translator: refused alike (status and body), or submitted alike.
+    ``want`` is what both should make of it: the chat the live
+    ``GlmChatAdapter`` builds the same submission from (or refuses as it
+    refuses), or the refusal's text."""
+    py = _python_answer(path, request, [b"ok"], "stop")
+    assert (answer, submitted) == (
+        _answer(py.status, py.data, False), _python_submission(py.submitted[-1]) if py.submitted else None)
+    status, body = answer
+    if isinstance(want, dict):
+        try:
+            args = ADAPTER_REGISTRY[model].chat_to_request(_python_request(want), tmp_path, ChatLimits.of(SERVED))
+        except ValueError as e:
+            want = str(e)
+        else:
+            assert status == 200, body
+            mk, parts = args.model_kwargs, args.prompt_parts
+            assert submitted == _submission(args.text, args.input_modalities, args.output_modalities, mk, parts)
+            return
+    assert (status, body["error"]["message"], submitted) == (400, want, None)
 
 
 TIME_CALL = "<tool_call>get_time</tool_call>"
@@ -481,6 +598,11 @@ def _rust_reply(port, stub, body, stream):
     return _normalized(status, data, stream), sorted(stub.outcomes.values())
 
 
+def _collapsed(names):
+    """Event names with each run of one name as one."""
+    return [n for i, n in enumerate(names) if i == 0 or names[i - 1] != n]
+
+
 def _folded(answer):
     """What a client makes of an answer in any chunking: a stream joined into
     its reply, and no usage, whose token counts follow the chunks."""
@@ -489,21 +611,37 @@ def _folded(answer):
         return answer
     if isinstance(body, dict):
         return status, {k: v for k, v in body.items() if k != "usage"}
-    reply = {"reasoning_content": "", "content": "", "tool_calls": [], "finish_reason": None, "tail": []}
-    for event in body:
-        if event == "[DONE]" or "error" in event:
-            reply["tail"].append(event)
-            continue
-        for choice in event["choices"]:
-            delta = choice["delta"]
-            for key in ("reasoning_content", "content"):
-                reply[key] += delta.get(key) or ""
-            for call in delta.get("tool_calls", []):
-                if "id" in call:
-                    reply["tool_calls"].append({"name": call["function"]["name"], "arguments": ""})
-                reply["tool_calls"][call["index"]]["arguments"] += call["function"]["arguments"]
-            reply["finish_reason"] = choice["finish_reason"] or reply["finish_reason"]
-    return status, reply
+    if body and isinstance(body[0], dict | str):  # chat: data lines
+        reply = {"reasoning_content": "", "content": "", "tool_calls": [], "finish_reason": None, "tail": []}
+        for event in body:
+            if event == "[DONE]" or "error" in event:
+                reply["tail"].append(event)
+                continue
+            for choice in event["choices"]:
+                delta = choice["delta"]
+                for key in ("reasoning_content", "content"):
+                    reply[key] += delta.get(key) or ""
+                for call in delta.get("tool_calls", []):
+                    if "id" in call:
+                        reply["tool_calls"].append({"name": call["function"]["name"], "arguments": ""})
+                    reply["tool_calls"][call["index"]]["arguments"] += call["function"]["arguments"]
+                reply["finish_reason"] = choice["finish_reason"] or reply["finish_reason"]
+        return status, reply
+    names = _collapsed([name for name, _ in body])
+    final = [data["response"] for _, data in body if "response" in data]
+    if final:  # responses: the last response object holds every item whole
+        return status, (names, {k: v for k, v in final[-1].items() if k != "usage"})
+    blocks, stop = {}, None  # messages
+    for name, data in body:
+        if name == "content_block_start":
+            blocks[data["index"]] = dict(data["content_block"])
+        elif name == "content_block_delta":
+            for key, value in data["delta"].items():
+                if key != "type":
+                    blocks[data["index"]][key] = blocks[data["index"]].get(key, "") + value
+        elif name in ("message_delta", "error"):
+            stop = data.get("delta", data)
+    return status, (names, blocks, stop)
 
 
 @pytest.mark.parametrize("case", sorted(REPLY_CASES))
@@ -648,6 +786,46 @@ def test_a_plain_chat_stream_that_fails_ends_as_a_glm_one():
     assert ((status_rs, events), outcomes) == (_normalized(status, data, True), py_outcomes)
 
 
+def _refused_in_the_data_worker(exc: Exception) -> tuple[bytes, int]:
+    """The text and status of the error chunk the data worker sends for a request it refuses at intake
+    (``PreprocessWorkerThread._fail_request``), without its thread."""
+    import queue
+
+    from mstar.api_server.data_worker import PreprocessWorkerThread
+
+    worker = type("_Intake", (), {"_fail_request": PreprocessWorkerThread._fail_request})()
+    worker.out_queue = queue.Queue()
+    worker._fail_request("r1", exc, "preprocessing", abort=False, intake=True)
+    chunk = worker.out_queue.get_nowait()
+    return chunk.data, chunk.metadata["status"]
+
+
+def test_a_prompt_the_data_worker_refuses_is_a_400_in_its_own_words_on_every_route():
+    """A prompt past the model's limit is refused in the data worker (the GLMs' ``process_prompt`` raises a
+    `PromptTooLongError`), before any output: chat, Messages and Responses answer a 400 with the refusal as it
+    was raised, alike on both frontends, streamed too."""
+    from mstar.model.base import PromptTooLongError
+
+    refusal = "prompt is 70000 tokens; GLM-5.3 is served with at most 65536"
+    question = [{"role": "user", "content": "weather in Paris?"}]
+    routes = {
+        "/v1/chat/completions": _chat("glm5_next"),
+        "/v1/messages": {"model": "glm5_next", "max_tokens": 256, "messages": question},
+        "/v1/responses": {"model": "glm5_next", "input": question},
+    }
+    stub = _GlmStub()
+    stub.reply, stub.fail_after, stub.error = [b"ok"], 0, _refused_in_the_data_worker(PromptTooLongError(refusal))
+    with _glm_stack("glm5_next", stub) as (port, _upload):
+        for path, body in routes.items():
+            for stream in (False, True):
+                py = _python_answer(path, {**body, "stream": stream}, stub.reply, "stop", 0, error=stub.error)
+                answer, _outcomes, _sent = _rust_answer(port, stub, path, {**body, "stream": stream}, stream)
+                assert answer == _answer(py.status, py.data, stream), (path, stream)
+                if not stream:
+                    status, data = answer
+                    assert (status, data["error"]["message"]) == (400, refusal), path
+
+
 def test_a_client_that_leaves_mid_reply_aborts_it():
     """Leaving mid-stream stops the request in the engine as an abort, not as
     a reply the client had whole."""
@@ -677,11 +855,13 @@ def _python_side(path, body, reply, finish, fail_after=None):
     return _python_answer(path, body, reply, finish, fail_after)[:3]
 
 
-def _python_answer(path, body, reply, finish, fail_after=None, batch=1, served=None, model=SERVED) -> PythonAnswer:
+def _python_answer(path, body, reply, finish, fail_after=None, batch=1, served=None, model=SERVED,
+                   error=ENGINE_FAILED) -> PythonAnswer:
     """What the Python route answers ``body`` with, over a data plane that hands
-    out ``reply``'s chunks as ``_GlmStub`` does, ``batch`` to a batch. ``served``
-    are the served models (none but the GLM by default), and ``model`` the
-    loaded model, whose prompt limit caps a chat, as mstar-server's facts do."""
+    out ``reply``'s chunks as ``_GlmStub`` does, ``batch`` to a batch, its error
+    chunk ``error``. ``served`` are the served models (none but the GLM by
+    default), and ``model`` the loaded model, whose prompt limit caps a chat, as
+    mstar-server's facts do."""
     import tempfile
 
     pytest.importorskip("fastapi")
@@ -719,7 +899,7 @@ def _python_answer(path, body, reply, finish, fail_after=None, batch=1, served=N
             chunks = []
             for i, data in enumerate(reply):
                 if i == fail_after:
-                    chunks.append(_Chunk("error", b"engine failed", {"status": 500}))
+                    chunks.append(_Chunk("error", error[0], {"status": error[1]}))
                     break
                 chunks.append(_Chunk("text", data, num_tokens=1, prompt_tokens=11))
             else:

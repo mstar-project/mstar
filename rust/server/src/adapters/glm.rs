@@ -19,7 +19,7 @@ use serde::Deserialize;
 use super::glm_reply::{self, ReplyParser, Tools};
 use super::*;
 use crate::generation_kwargs as gk;
-use crate::reply::{OutputParser, MAX_STOP_CHARS};
+use crate::reply::{check_stops, OutputParser};
 
 const FACTS_ENV: &str = "MSTAR_CHAT_TEMPLATE";
 
@@ -31,6 +31,9 @@ pub struct TemplateFacts {
     pub always_thinks: bool,
     /// The `chat_template_kwargs` keys the template reads (`GLM_TEMPLATE_KWARGS`).
     pub template_kwargs: Vec<String>,
+    /// Its `reasoning_effort` levels, least first, which `/v1/messages` and
+    /// `/v1/responses` map an effort onto.
+    pub reasoning_efforts: Vec<String>,
     /// The served model's prompt limit, which caps what a chat lists (`ChatLimits`). The
     /// launcher refuses a GLM model that names none (`GlmChatAdapter.check_model`).
     pub max_items: usize,
@@ -40,7 +43,12 @@ fn load_facts() -> Result<TemplateFacts, String> {
     match std::env::var(FACTS_ENV) {
         Ok(s) => serde_json::from_str(&s).map_err(|e| format!("{FACTS_ENV} is not the launcher's facts: {e}")),
         // the unit tests' stand-in for the launcher: a model with a prompt limit
-        Err(_) if cfg!(test) => Ok(TemplateFacts { always_thinks: false, template_kwargs: Vec::new(), max_items: 8192 }),
+        Err(_) if cfg!(test) => Ok(TemplateFacts {
+            always_thinks: false,
+            template_kwargs: Vec::new(),
+            reasoning_efforts: Vec::new(),
+            max_items: 8192,
+        }),
         Err(_) => Err(format!("GLM chat needs {FACTS_ENV}, which the launcher sets (chat_template_facts)")),
     }
 }
@@ -52,6 +60,17 @@ fn facts() -> &'static Result<TemplateFacts, String> {
 
 pub fn template_facts() -> &'static TemplateFacts {
     facts().as_ref().expect("checked at startup (GlmChat::check_startup)")
+}
+
+/// `glm_chat.caps`: the caps on messages, tools, and content parts and past calls,
+/// and the reason a refusal gives. Each is the served model's prompt limit
+/// (`max_items`): every item renders to at least one token, so the work before the
+/// prompt's token limit (translating, copying, flattening, the template's render) is
+/// bounded by more than the body's size. A chat and the agent routes' requests are
+/// held to them.
+pub fn chat_caps() -> ([usize; 3], String) {
+    let n = template_facts().max_items;
+    ([n; 3], format!(", as each takes a token of the model's {n}-token prompt"))
 }
 
 /// Without a grammar the prompt can open a call but not hold its name to the
@@ -76,6 +95,18 @@ impl OpenAIAdapter for GlmChat {
         true
     }
 
+    fn supports_messages(&self) -> bool {
+        true
+    }
+
+    fn supports_responses(&self) -> bool {
+        true
+    }
+
+    fn reasoning_efforts(&self) -> Vec<String> {
+        template_facts().reasoning_efforts.clone()
+    }
+
     fn serves_tool_calls(&self) -> bool {
         true
     }
@@ -96,18 +127,17 @@ impl OpenAIAdapter for GlmChat {
     /// `glm_chat.check_counts`: each cap is the model's prompt limit, as every
     /// message, tool, content part and past call renders to at least one token.
     fn check_chat(&self, req: &ChatCompletionRequest) -> Result<(), String> {
-        let max = template_facts().max_items;
-        let why = format!(", as each takes a token of the model's {max}-token prompt");
-        if req.messages.len() > max {
+        let ([max_messages, max_tools, max_parts], why) = chat_caps();
+        if req.messages.len() > max_messages {
             return Err(format!(
-                "a chat takes at most {max} messages{why}; got {}",
+                "a chat takes at most {max_messages} messages{why}; got {}",
                 req.messages.len()
             ));
         }
         if let Some(Value::Array(tools)) = req.extra.get("tools") {
-            if tools.len() > max {
+            if tools.len() > max_tools {
                 return Err(format!(
-                    "a chat takes at most {max} tools{why}; got {}",
+                    "a chat takes at most {max_tools} tools{why}; got {}",
                     tools.len()
                 ));
             }
@@ -128,9 +158,9 @@ impl OpenAIAdapter for GlmChat {
                 content + calls
             })
             .sum();
-        if parts > max {
+        if parts > max_parts {
             return Err(format!(
-                "a chat takes at most {max} content parts and past calls in all{why}; got {parts}"
+                "a chat takes at most {max_parts} content parts and past calls in all{why}; got {parts}"
             ));
         }
         Ok(())
@@ -217,17 +247,7 @@ impl OpenAIAdapter for GlmChat {
                 .ok_or("stop must be a string or a list of strings")?,
             Some(_) => return Err("stop must be a string or a list of strings".to_string()),
         };
-        if stops.len() > 4 {
-            return Err(format!("stop takes at most 4 strings, got {}", stops.len()));
-        }
-        if stops.iter().any(String::is_empty) {
-            return Err("a stop string cannot be empty".to_string());
-        }
-        if stops.iter().any(|s| s.chars().count() > MAX_STOP_CHARS) {
-            return Err(format!(
-                "a stop string takes at most {MAX_STOP_CHARS} characters"
-            ));
-        }
+        check_stops(&stops, "stop")?;
         Ok(stops)
     }
 

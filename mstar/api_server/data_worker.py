@@ -60,6 +60,7 @@ from mstar.model.base import (
     Model,
     PrefixKeys,
     ProcessPromptOutput,
+    PromptTooLongError,
     Span,
     TensorAndMetadata,
     keyed_labels,
@@ -84,7 +85,7 @@ from mstar.streaming.topology import (
     client_stream_limits,
 )
 from mstar.utils import cpus, profiler
-from mstar.utils.client_errors import client_error_text
+from mstar.utils.client_errors import client_error_text, scrub_paths
 from mstar.utils.ipc_format import (
     AbortRequest,
     ClientStreamRoute,
@@ -1698,19 +1699,29 @@ class PreprocessWorkerThread:
         it happened.
 
         ``intake`` marks a failure while taking client input in (a request or
-        an append), where a ValueError or TypeError refuses it (a 400). Past
-        intake one is a server bug like any other error (a 500).
+        an append), where a ValueError or TypeError refuses it (a 400). A
+        `PromptTooLongError` is a refusal a model raises on purpose: its own
+        words reach the client, as a route's 400 reads them
+        (`exception_status_text`), and the log has one INFO line, since
+        nothing failed in the server. Any other ValueError may be a bug in
+        preprocessing, so it keeps its ERROR line and traceback. Past intake
+        one is a server bug like any other error (a 500).
         """
-        status = 400 if intake and isinstance(exc, (ValueError, TypeError)) else 500
-        text, _ = client_error_text(
-            exc, f"{stage} failed for request {request_id}", log=logger,
-            traceback=traceback, refusal=status < 500,
-        )
+        if intake and isinstance(exc, PromptTooLongError):
+            logger.info("%s refused request %s: %s", stage, request_id, exc)
+            status, text = 400, scrub_paths(str(exc))
+        else:
+            status = 400 if intake and isinstance(exc, (ValueError, TypeError)) else 500
+            text, _ = client_error_text(
+                exc, f"{stage} failed for request {request_id}", log=logger,
+                traceback=traceback, refusal=status < 500,
+            )
+            text = f"{stage} failed: {text}"
         chunks = [
             ResultChunk(
                 request_id=request_id,
                 modality="error",
-                data=f"{stage} failed: {text}".encode("utf-8"),
+                data=text.encode("utf-8"),
                 metadata={"status": status},
             )
             for _ in range(max(count, 1))
