@@ -660,7 +660,7 @@ class KVManager(AttentionResource):
                     "would take pages outside rank 0's order. Serve its walks from the same ranks "
                     "(replicas are fine) or set prefix_cache_tp to false."
                 )
-        self.kv_cache = KVCache(cfg, device, PlainKV(dtype), placement)
+        self.kv_cache = KVCache(cfg, device, format=PlainKV(dtype), placement=placement)
         self.name = name
         cp = placement
         logger.info(

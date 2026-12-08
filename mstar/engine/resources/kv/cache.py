@@ -171,6 +171,7 @@ class KVCache:
         self,
         cfg: PagedKVConfig,
         device: torch.device,
+        *,
         format: KVFormat = PlainKV(torch.bfloat16),
         placement: "ContextParallel | None" = None,
     ):
