@@ -8,8 +8,20 @@ from pathlib import Path
 
 import torch
 
+from mstar.platforms import host_memory
 from mstar.platforms.ptxas import blackwell_ptxas_env
 
+BF16_HEADER_FLAG = "-include hip/hip_bf16.h"
+
+
+def _with_bf16_header(flags: str | None) -> str:
+    """``FLASHINFER_EXTRA_CUDAFLAGS`` with the header amd-flashinfer 0.6.18+amd.1's
+    AITER prefill sources need: their generated config names ``__hip_bfloat16``
+    before anything declares it, since FlashInfer's ``-DUSE_ROCM=1`` turns off
+    the include in torch's ``BFloat16.h``. Later releases include it themselves."""
+    if flags is None:
+        return BF16_HEADER_FLAG
+    return flags if BF16_HEADER_FLAG in flags else f"{flags} {BF16_HEADER_FLAG}"
 
 class Platform:
     """One accelerator stack; ``current_platform`` is the one this process runs.
@@ -66,6 +78,12 @@ class Platform:
         """
         return {}
 
+    def compile_pool_overrides(self) -> dict[str, object]:
+        """``torch._inductor.config`` values in force while a worker builds
+        Inductor's compile pool. Unlike ``inductor_overrides`` these never reach
+        a graph's cache key. Empty keeps inductor's defaults."""
+        return {}
+
     def process_env_defaults(self) -> dict[str, str | Callable[[str | None], str]]:
         """Environment variables for settings a runtime or library reads once
         at init. Workers apply them with ``os.environ.setdefault`` before their
@@ -95,6 +113,21 @@ class Platform:
         platform doesn't report an address."""
         return frozenset(a for i in range(torch.accelerator.device_count())
                          if (a := self.pci_address(i)) is not None)
+
+    def host_register(self, ptr: int, nbytes: int) -> bool:
+        """Page-lock ``nbytes`` of mapped host memory at ``ptr`` for this
+        process's device copies, which then run directly and asynchronously
+        instead of through the runtime's staging buffer. A range already
+        registered counts. False if this platform cannot or the runtime
+        refused; the memory stays pageable and copies still work. Releases the
+        GIL while the runtime pins the pages.
+        """
+        return False
+
+    def host_unregister(self, ptr: int) -> bool:
+        """Undo ``host_register`` of the range that starts at ``ptr``. Must run
+        before the memory is unmapped. False if it was not registered."""
+        return False
 
     def __repr__(self) -> str:
         return f"{type(self).__name__}()"
@@ -158,6 +191,11 @@ class CudaPlatform(Platform):
         # NCCL registering the buffers captured in CUDA graphs gave wrong Cosmos3 SP4 images
         return {"NCCL_GRAPH_REGISTER": "0", **blackwell_ptxas_env()}
 
+    def host_register(self, ptr: int, nbytes: int) -> bool:
+        return host_memory.CUDA_HOST.register(ptr, nbytes)
+
+    def host_unregister(self, ptr: int) -> bool:
+        return host_memory.CUDA_HOST.unregister(ptr)
 
 class RocmPlatform(Platform):
     name = "rocm"
@@ -173,13 +211,26 @@ class RocmPlatform(Platform):
         # none until one is measured to help on AMD GPUs
         return {}
 
-    def process_env_defaults(self) -> dict[str, str]:
-        # none until one is measured to help on AMD GPUs
-        return {}
+    def compile_pool_overrides(self) -> dict[str, object]:
+        # Inductor's sidecar retires a pool that returned nothing for a minute
+        # without waiting for it. A worker of the next pool forked meanwhile
+        # inherits the old pool's shutdown lock held by a thread it doesn't
+        # have, and hangs at its first full GC with the first job it took.
+        return {"quiesce_async_compile_pool": False}
+
+    def process_env_defaults(self) -> dict[str, str | Callable[[str | None], str]]:
+        return {
+            "FLASHINFER_EXTRA_CUDAFLAGS": _with_bf16_header,
+        }
 
     def pci_address(self, device_index: int) -> str | None:
         return _torch_pci_address(device_index)
 
+    def host_register(self, ptr: int, nbytes: int) -> bool:
+        return host_memory.HIP_HOST.register(ptr, nbytes)
+
+    def host_unregister(self, ptr: int) -> bool:
+        return host_memory.HIP_HOST.unregister(ptr)
 
 class XpuPlatform(Platform):
     name = "xpu"

@@ -417,7 +417,8 @@ def test_data_worker_cleanup_drops_all_frame_protocol_state():
         )
     )
 
-    assert worker.request_output_state["reused"] == RequestOutputState()
+    # a fresh state, with the new request's prompt count (no text: 0)
+    assert worker.request_output_state["reused"] == RequestOutputState(prompt_tokens=0)
     assert worker.request_model_kwargs["reused"] == {"world": "new"}
 
 

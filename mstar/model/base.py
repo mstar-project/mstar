@@ -177,6 +177,11 @@ class KeepAdapter(enum.Enum):
 KEEP_ADAPTER = KeepAdapter.KEEP
 
 
+class PromptTooLongError(ValueError):
+    """A prompt past ``Model.prompt_limit``, which ``process_prompt`` refuses: the client's error, a 400 that reads
+    as the refusal, and no failure of the server's."""
+
+
 class ProcessPromptOutput(NamedTuple):
     """Tensors from `process_prompt`, and metadata to carry beside them.
 
@@ -1312,6 +1317,11 @@ class Model(ABC):
 
     def get_max_output_tokens(self, **model_kwargs):
         return model_kwargs.get("max_output_tokens", MAX_OUTPUT_TOKENS)
+
+    def prompt_limit(self) -> int | None:
+        """The longest prompt this deployment serves, in tokens, where it refuses a longer one
+        (``process_prompt`` reads it for that check); None where it names no limit."""
+        return None
 
     # The AR decode loop the token budget caps. Its prefill samples the reply's
     # first token, so the default ``get_loop_caps`` runs it one fewer than

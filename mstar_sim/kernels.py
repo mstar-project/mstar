@@ -125,20 +125,34 @@ def _scatter_cells(cells_ptr, values_ptr, store_ptr, **_):
     store_ptr.index_copy_(0, cells_ptr, values_ptr)
 
 
-def _gather_column(slots_ptr, store_ptr, out_ptr, plus_ptr, STRIDE, COL, PLUS, **_):
-    value = store_ptr.index_select(0, slots_ptr * STRIDE + COL)
-    out_ptr[:slots_ptr.numel()].copy_(value + plus_ptr if PLUS else value)
-
-
-def _advance_column(slots_ptr, store_ptr, STRIDE, COL, TRASH, **_):
-    cells = slots_ptr * STRIDE + COL
-    store_ptr.index_copy_(0, cells, store_ptr.index_select(0, cells) + (slots_ptr != TRASH))
-
-
-def _gather_write_slots(slots_ptr, kv_len_ptr, store_ptr, page_ptr, offset_ptr, STRIDE, BLOCK, PAGE, **_):
+def _gather_column(slots_ptr, store_ptr, out_ptr, plus_ptr, STRIDE, COL, PLUS, SPAN, **_):
     n = slots_ptr.numel()
-    page_ptr[:n].copy_(store_ptr.index_select(0, slots_ptr * STRIDE + BLOCK + kv_len_ptr // PAGE))
-    offset_ptr[:n].copy_(kv_len_ptr % PAGE)
+    value = store_ptr.index_select(0, slots_ptr * STRIDE + COL)
+    if PLUS:
+        value = value + plus_ptr
+    if SPAN == 1:
+        out_ptr[:n].copy_(value)
+    else:  # a verify step's block: each row's value, then the SPAN - 1 after it
+        out_ptr[:n * SPAN].view(n, SPAN).copy_(value[:, None] + torch.arange(SPAN, device=value.device))
+
+
+def _advance_column(slots_ptr, store_ptr, by_ptr, STRIDE, COL, TRASH, BY, **_):
+    cells = slots_ptr * STRIDE + COL
+    live = slots_ptr != TRASH
+    store_ptr.index_copy_(0, cells, store_ptr.index_select(0, cells) + (torch.where(live, by_ptr, 0) if BY else live))
+
+
+def _gather_write_slots(slots_ptr, kv_len_ptr, store_ptr, page_ptr, offset_ptr, STRIDE, BLOCK, PAGE, SPAN, **_):
+    n = slots_ptr.numel()
+    if SPAN == 1:
+        page_ptr[:n].copy_(store_ptr.index_select(0, slots_ptr * STRIDE + BLOCK + kv_len_ptr // PAGE))
+        offset_ptr[:n].copy_(kv_len_ptr % PAGE)
+        return
+    # a verify step's block: entry j of row i goes at the row's length plus j
+    at = (kv_len_ptr[:n, None] + torch.arange(SPAN, device=kv_len_ptr.device)).reshape(-1)
+    rows = slots_ptr.repeat_interleave(SPAN)
+    page_ptr[:n * SPAN].copy_(store_ptr.index_select(0, rows * STRIDE + BLOCK + at // PAGE))
+    offset_ptr[:n * SPAN].copy_(at % PAGE)
 
 
 def _gather_block_rows(slots_ptr, kv_len_ptr, store_ptr, table_ptr, lens_ptr, STRIDE, BLOCK, PAGE, WIDTH, **_):

@@ -33,6 +33,15 @@ export const modelCards = [
     outputs: ["text"],
   },
   {
+    name: "DeepSeek-OCR",
+    vendor: "DeepSeek",
+    logo: "https://cdn-avatars.huggingface.co/v1/production/uploads/6538815d1bdb3c40db94fbfa/xMBly9PUMphrFVMxLX4kq.png",
+    href: "/models/deepseek-ocr",
+    blurb: "Reads page images as plain text or markdown on one GPU.",
+    inputs: ["text", "image"],
+    outputs: ["text"],
+  },
+  {
     name: "Ripple-65B",
     vendor: "ricursiveAI",
     logo: "https://cdn-avatars.huggingface.co/v1/production/uploads/6a050582fa92afcd53714245/NsbOPEPpqLuSzDIpl5Xm7.png",
@@ -55,8 +64,8 @@ export const modelCards = [
     vendor: "Z.ai",
     logo: "https://cdn-avatars.huggingface.co/v1/production/uploads/62dc173789b4cf157d36ebee/i_pxzM2ZDo3Ub-BEgIkE9.png",
     href: "/models/glm",
-    blurb: "Text models on eight or four GPUs, with overrides for long context and MTP drafting.",
-    inputs: ["text"],
+    blurb: "Text models on eight or four GPUs, with overrides for long context and MTP drafting. GLM-5.3-Flash also reads images and video.",
+    inputs: ["text", "image", "video"],
     outputs: ["text"],
   },
   {

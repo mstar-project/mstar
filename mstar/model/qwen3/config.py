@@ -9,6 +9,8 @@ LLM_NODE = "LLM"
 ATTN = "attn"
 # the read a DSpark drafter's layers propose through
 DRAFT = "draft"
+# an EAGLE-3 drafter's seed: its output at each row's last kept position, which the next verify step drafts from
+DRAFT_SEED = "draft_seed"
 
 
 @dataclass

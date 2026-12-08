@@ -1574,6 +1574,11 @@ class ARNodeSubmodule(NodeSubmodule):
     # Set by a submodule whose decode walk reads its last sampled token back on
     # the device; the loop-back hooks below follow from it.
     device_loopback: DeviceLoopback | None = None
+
+    # Set by a submodule whose verify walk is scheduled asynchronously where the
+    # engine can plan each verify step while the last one runs, and synchronously
+    # where it can't (`Engine._plan_verify_ahead`) instead of refusing to start.
+    verify_ahead_optional: bool = False
     # The walks a deployment asks to repeat (``step_repeats:``): their stop is
     # the runtime's. Empty otherwise, so a deployment that doesn't ask runs the
     # node as declared. Whether they also run on resident tables and loop their
@@ -1596,7 +1601,7 @@ class ARNodeSubmodule(NodeSubmodule):
         loopback = self.device_loopback
         return loopback is not None and loopback.covers(graph_walk)
 
-    def _reads_loopback(self, graph_walk: str) -> bool:
+    def reads_loopback(self, graph_walk: str) -> bool:
         """Whether this walk's rows read their token off the slot masters: a
         loop-back walk, the knob on, and a sampler that keeps masters."""
         return (
@@ -1608,12 +1613,12 @@ class ARNodeSubmodule(NodeSubmodule):
         self, graph_walk: str, has_loopback: bool = False,
     ) -> "NodeInputs | None":
         # the loop-back decode row: one token, read in ``preprocess``
-        if has_loopback and self._reads_loopback(graph_walk):
+        if has_loopback and self.reads_loopback(graph_walk):
             return ARNodeInputs(input_seq_len=1)
         return super().uniform_row_inputs(graph_walk, has_loopback)
 
     def device_loopback_signals(self, graph_walk: str) -> frozenset[str]:
-        if self._reads_loopback(graph_walk):
+        if self.reads_loopback(graph_walk):
             return frozenset({self.device_loopback.signal})
         return super().device_loopback_signals(graph_walk)
 

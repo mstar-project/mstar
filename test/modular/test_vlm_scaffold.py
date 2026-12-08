@@ -243,6 +243,40 @@ def test_a_media_row_with_the_wrong_row_count_fails_its_request():
         llm.prepare_inputs("prefill_audio", fwd_info, {"text_inputs": [ids]})
 
 
+def test_a_media_layout_whose_runs_miss_the_prompt_fails_its_request():
+    """Rows that match the runs' total still miss the pads when two runs cover the same tokens, or a run ends past
+    the prompt: the splice would hand some pads another run's rows."""
+    from mstar.model.multimodal import prompt_media
+
+    rows = {"vision_embeds": [torch.zeros(4, 8)]}
+    overlap = {"offset": [1, 2], "tokens": [2, 2], "output": ["vision_embeds"] * 2, "grid": [[], []]}
+    with pytest.raises(ValueError, match="places 4 pads on 3 of its 5 tokens"):
+        prompt_media(overlap, 5, rows, ["vision_embeds"])
+    past = {"offset": [3], "tokens": [4], "output": ["vision_embeds"], "grid": [[]]}
+    with pytest.raises(ValueError, match="places 4 pads on 2 of its 5 tokens"):
+        prompt_media(past, 5, rows, ["vision_embeds"])
+
+
+def test_a_step_packs_each_row_s_media_in_row_order():
+    """`pack_media`, which this scaffold's node and GLM-5.3-Flash's both call: each media row's rows in row order,
+    and one mask over the step's tokens, a row without media masking none of its own; all False, with no rows, when
+    no row has media."""
+    from mstar.model.multimodal import pack_media
+    from mstar.model.submodule_base import ARNodeInputs
+
+    def row(n, media=None):
+        tensors = {} if media is None else {MEDIA_EMBEDS: media[0], MEDIA_MASK: media[1]}
+        return ARNodeInputs(input_ids=torch.zeros(n, dtype=torch.long), input_seq_len=n, tensor_inputs=tensors)
+
+    a = (torch.full((1, 2), 1.0), torch.tensor([False, True, False]))
+    b = (torch.full((2, 2), 2.0), torch.tensor([True, True]))
+    out = pack_media([row(2), row(3, a), row(1), row(2, b)], torch.device("cpu"))
+    assert out[MEDIA_MASK].tolist() == [False, False, False, True, False, False, True, True]
+    assert out[MEDIA_EMBEDS][:, 0].tolist() == [1.0, 2.0, 2.0]
+    plain = pack_media([row(2), row(1)], torch.device("cpu"))
+    assert set(plain) == {MEDIA_MASK} and plain[MEDIA_MASK].tolist() == [False] * 3
+
+
 @pytest.mark.parametrize("tile", [{"tile_embeds": [torch.zeros(0, 1)]}, {}], ids=["empty", "absent"])
 def test_encoders_sharing_a_placeholder_take_their_rows_from_the_layout(tile):
     """The layout, not the pad id, says whose row each token takes, so two

@@ -11,7 +11,7 @@ Read in the API server process that `mstar-serve` starts, whichever frontend ser
 
 | Variable | Default | Meaning |
 |----|----|----|
-| `MSTAR_API_KEY` | unset | Enable bearer authentication. `--api-key` overrides this value. The Python SDK reads it too. [Authentication and public probes](/serving#api-key) |
+| `MSTAR_API_KEY` | unset | Enable bearer authentication (the Anthropic routes also take it as `x-api-key`). `--api-key` overrides this value. The Python SDK reads it too. [Authentication and public probes](/serving#api-key) |
 | `MSTAR_MAX_BODY_MB` | `128` | Maximum request body size. The Rust transcription route allows the larger of this limit and 513 MiB including multipart overhead (512 MiB file cap). Also supplies the default WebSocket message limit. Oversized HTTP requests receive 413. |
 | `MSTAR_LOG_REQUESTS` | unset | `1` logs each request’s lifecycle through `mstar.requests` at any log level. By default the conductor logs a periodic summary. It also turns on each worker rank’s admission line per KV pool (prefix hit, pages taken), written in the admit before the step launches. On GLM-5.3-Flash at TP4 with 64 streams, prefix-cache misses reached their first token 2.7–4.9% later than with the cache off while those lines were written, and 0.9% sooner without them. |
 | `MSTAR_ROOT_PATH` | `""` | Additional URL prefix for a reverse proxy that preserves the prefix. Bare paths still work. |
@@ -180,6 +180,7 @@ These values describe one launch. The launcher supplies them to its child proces
 | `MSTAR_WS_MAX_BYTES` | the body limit | The largest WebSocket message `mstar-server` reads, in bytes: the config's `ws_max_message_mb`. |
 | `MSTAR_CLIENT_STREAMS` | `[]` | The model's client streams, as JSON: on `/generate/ws` a request to a model with any is a live call. |
 | `MSTAR_REALTIME` | unset | What `mstar-server`'s `/v1/realtime` runs with, as JSON. |
+| `MSTAR_CHAT_TEMPLATE` | unset | What `mstar-server`'s GLM chat needs of the model's chat template, as JSON: whether the model always reasons, the `chat_template_kwargs` keys the template reads, its `reasoning_effort` levels, which `/v1/messages` and `/v1/responses` map an effort onto, and the prompt limit that caps a chat. The launcher sets it from `chat_template_facts` for `glm52` and `glm5_next`, and `mstar-server` exits at startup without it. |
 
 </Accordion>
 

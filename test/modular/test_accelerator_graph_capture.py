@@ -13,6 +13,7 @@ on whether a capture succeeded. The batch sizes a bucket list is built from
 
 from __future__ import annotations
 
+import gc
 import sys
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -74,6 +75,7 @@ class _FakeRunner:
     def __init__(
         self, specs, fail: set[tuple[str, int]] = frozenset(), num_slots=2,
         peer_flags: list[bool] | None = None,
+        refuse: frozenset[str] = frozenset(),
     ):
         # only carries the rank-agreement flag vector; nothing is captured here
         self._device = torch.device("cpu")
@@ -88,6 +90,9 @@ class _FakeRunner:
         self._fail = fail
         # every bucket alike, so capture keeps the specs' order
         self._capture_costs = {spec.bucket: CaptureCost(0, 0, 0, num_slots) for spec in specs}
+        # buckets of the walks a resource cannot run inside a graph, as `prepare_for_capture` leaves them
+        self._refused = frozenset(spec.bucket for spec in specs if spec.bucket.graph_walk in refuse)
+        self.attempted: list = []
         self._buckets = {}
         self._memory_pool = None
         self._blocked_buckets = []
@@ -107,6 +112,7 @@ class _FakeRunner:
         AcceleratorGraphRunner.warmup_and_capture(self, {spec.bucket for spec in self._specs})
 
     def _capture_one(self, spec, forwards):
+        self.attempted.append((spec.bucket.graph_walk, spec.slot))
         if (spec.bucket.graph_walk, spec.slot) in self._fail:
             raise RuntimeError("capture failed")
         # stands in for the CudaGraphSlot; identity is what the test checks
@@ -403,6 +409,44 @@ def test_a_dropped_bucket_is_listed_and_logged_as_an_error(caplog):
     assert clean.dropped_buckets == []
 
 
+def test_a_bucket_a_resource_refuses_is_never_captured_and_runs_eagerly(caplog):
+    """A bucket `prepare_for_capture` found refused is not captured: it runs
+    eagerly, and it stays listed, so a deployment that requires every graph
+    still fails, but its refusal was logged there, so it is no capture error.
+    Every rank skips it, barrier, scope and all, as it skips an unplanned bucket."""
+    specs = _specs(walks=("decode", "prefill"))
+    runner = _FakeRunner(specs, refuse=frozenset({"prefill"}))
+
+    with caplog.at_level("WARNING", logger="mstar.engine.accelerator_graph_runner"):
+        runner.warmup_and_capture()
+
+    assert [key.graph_walk for key in runner._buckets] == ["decode"]
+    assert {walk for walk, _ in runner.attempted} == {"decode"}
+    assert [key.graph_walk for key in runner.dropped_buckets] == ["prefill"]
+    decode = len([spec for spec in specs if spec.bucket.graph_walk == "decode"])
+    assert runner.barrier.count == decode
+    assert not [r for r in caplog.records if r.levelname == "ERROR"]
+
+
+def test_the_longest_row_a_bucket_can_hold():
+    """A batched capture gives each row the same share of the bucket's
+    tokens; a packed one may hand one row all of them."""
+    from mstar.engine.accelerator_graph_config import (
+        BatchedAcceleratorGraphConfig,
+        PackedAcceleratorGraphConfig,
+    )
+
+    batched = BatchedAcceleratorGraphConfig(
+        capture_graph_walk="decode", single_request_inputs=SimpleNamespace(input_seq_len=1),
+    )
+    packed = PackedAcceleratorGraphConfig(
+        capture_graph_walk="prefill", capture_token_lengths=[1024], make_node_input=None,
+    )
+    bucket = BucketKey(graph_walk="w", bs=16, num_tokens=1024)
+    assert CGSlotSpec(bucket=bucket, slot=0, config=batched).max_row_tokens == 64
+    assert CGSlotSpec(bucket=bucket, slot=0, config=packed).max_row_tokens == 1024
+
+
 @requires_cuda
 def test_a_failed_capture_leaves_the_pool_and_stream_usable():
     """A capture that dies part way used to leave the allocator recording
@@ -448,6 +492,32 @@ def test_benchmark_is_off_inside_the_capture_and_restored_after(torch_flag, fail
             capture_into_graph(run, AcceleratorGraphPool(torch.cuda.graph_pool_handle()), device, None)
         assert torch.backends.cudnn.benchmark is benchmark, "the caller's setting must come back"
     assert seen == [False, False], "cuDNN must not search inside the capture"
+
+
+@requires_cuda
+@pytest.mark.parametrize("fails", [False, True], ids=["captured", "failed"])
+def test_no_collection_runs_inside_the_capture_and_the_callers_setting_comes_back(fails):
+    """A collection inside a capture frees whatever cycles exist, and a CUDA free there aborts the process
+    (`test_qwen3_dspark_device.py` captures a verify step with one due on every allocation)."""
+    device = torch.device("cuda")
+    x = torch.ones(8, device=device)
+    seen = []
+
+    def run():
+        seen.append(gc.isenabled())
+        # a pageable host-to-device copy is not permitted while capturing
+        return x + torch.tensor([1.0], device=device) if fails else x * 2
+
+    collecting = gc.isenabled()
+    try:
+        for enabled in (True, False):
+            (gc.enable if enabled else gc.disable)()
+            with pytest.raises(RuntimeError) if fails else nullcontext():
+                capture_into_graph(run, AcceleratorGraphPool(torch.cuda.graph_pool_handle()), device, None)
+            assert gc.isenabled() is enabled, "the caller's setting must come back"
+    finally:
+        (gc.enable if collecting else gc.disable)()
+    assert seen == [False, False]
 
 
 def test_required_graphs_turn_a_dropped_bucket_into_a_startup_failure(monkeypatch):

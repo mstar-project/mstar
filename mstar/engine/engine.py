@@ -90,7 +90,6 @@ from mstar.model.submodule_base import (
     BatchedModelOutput,
     BatchedStopCheck,
     ChunkingPolicy,
-    DeviceLoopback,
     HostRows,
     InputMetadata,
     InputSeqLenInfo,
@@ -924,7 +923,7 @@ class Engine:
         # rid -> (node, walk) of its last step here when that step was rows-only,
         # i.e. the sampler's slot master holds the token its next step reads
         self._loopback_steps: dict[int, tuple[str, str]] = {}
-        # node -> the token cut of its verify walk, for each node whose TokenStop names one
+        # node -> the token cut (plus correction-holding verify runs and async-verify flag) of its verify walk
         self._verify_cuts: dict[str, VerifyCut] = {}
         # node -> its verifying sampler's acceptance counts, whoever cuts its verify rows
         self._spec_counts: dict[str, SpecCounts] = {}
@@ -980,7 +979,7 @@ class Engine:
             stop = submodule.token_stop if isinstance(submodule, ARNodeSubmodule) else None
             loopback = submodule.device_loopback if isinstance(submodule, ARNodeSubmodule) else None
             if stop is not None and stop.verify_walk is not None:
-                self._verify_cuts[node_name] = self._verify_cut(model, node_name, stop, handles, loopback)
+                self._verify_cuts[node_name] = self._verify_cut(model, node_name, stop, handles, submodule)
             if loopback is not None:
                 # the sampler keeps its slot masters only for a node that
                 # reads them back on the device (see DeviceLoopback)
@@ -992,10 +991,11 @@ class Engine:
 
     @staticmethod
     def _verify_cut(
-        model: "Model | None", node: str, stop, handles: Mapping[str, Any], loopback: DeviceLoopback | None = None,
+        model: "Model | None", node: str, stop, handles: Mapping[str, Any], submodule: Any = None,
     ) -> VerifyCut:
         """The token cut of ``node``'s ``stop.verify_walk``, refused where its rows could emit anything but a run per
-        row: a sampler off the state contract, a row of a combined walk, a token looped back on the device."""
+        row: a sampler off the state contract, a row of a combined walk, an output kept on the device. A row may read
+        its input off the device (``device_loopback``) as long as its outputs are routed."""
         sampler = handles.get(stop.sampler)
         if sampler is None:
             raise RuntimeError(f"{node}: TokenStop.verify_walk {stop.verify_walk!r} needs the sampler "
@@ -1003,16 +1003,27 @@ class Engine:
         if sampler.spec is None:
             raise RuntimeError(f"{node}: TokenStop.verify_walk {stop.verify_walk!r} with the sampler {stop.sampler!r}, "
                                "which verifies no drafts; declare Sampler(verify=k)")
-        if loopback is not None and loopback.covers(stop.verify_walk):
+        kept = () if submodule is None else (
+            *submodule.device_loopback_signals(stop.verify_walk), *submodule.inline_signals(stop.verify_walk),
+        )
+        if kept:
             # a rows-only step routes one token a row and emits no output for the cut to cut
-            raise RuntimeError(f"{node}: its verify walk {stop.verify_walk!r} loops its token back on the device; a "
-                               "verify row emits a run, which it reads routed (device_loopback None)")
+            raise RuntimeError(f"{node}: its verify walk {stop.verify_walk!r} keeps {sorted(kept)} on the device; a "
+                               "verify row emits a run, which the cut reads routed")
         combined = (model.get_combined_graph_walks() if model is not None else {}).get(node, {})
         mixed = sorted(name for name, walks in combined.items() if stop.verify_walk in walks)
         if mixed:
             raise RuntimeError(f"{node}: its verify walk {stop.verify_walk!r} is in combined walks {mixed}, whose "
                                "steps the token cut doesn't read")
-        return VerifyCut(node, stop, sampler.spec)
+        runs = tuple(
+            run for handle in handles.values()
+            if getattr(run := getattr(handle, "verify", None), "holds_corrections", False)
+        )
+        get_walks = getattr(model, "get_graph_walk_graphs", None)
+        section = None if get_walks is None else get_walks().get(stop.verify_walk)
+        graph_node = None if section is None else section.get_nodes().get(node)
+        ahead = graph_node is not None and graph_node.enable_async_scheduling
+        return VerifyCut(node, stop, sampler.spec, runs=runs, ahead=ahead)
 
     def verify_cuts(self) -> Mapping[str, VerifyCut]:
         """Node -> the token cut of its verify walk (`TokenStop.verify_walk`)."""
@@ -1022,6 +1033,89 @@ class Engine:
         """Node -> its verifying sampler's acceptance counts (`SamplerHandle.spec`), whether the engine's token cut or
         the node itself cuts its verify rows."""
         return MappingProxyType(self._spec_counts)
+
+    def _verify_loops_back(self, batch: ExecutingBatch) -> bool:
+        """Whether ``batch`` is a step of its node's verify walk whose rows read their next anchor off the device."""
+        cut = self._verify_cuts.get(batch.node_name)
+        if cut is None or batch.step_context.graph_walk != cut.walk:
+            return False
+        return self._submodules[batch.node_name].submodule.reads_loopback(cut.walk)
+
+    def _plan_verify_ahead(self) -> None:
+        """After capture: a node whose verify walk is scheduled asynchronously plans each verify step while the one
+        before it runs, before that step's counts reach the host. So its arrays' corrections fall due a commit later
+        (`RewindRun.set_lag`), and each verify step must place its block off the lengths on the device: refused
+        unless every one replays on resident tables with no host plan, its rows reading their anchor off the device,
+        and refused where tensor parallel runs without TP async scheduling, whose leader never plans a step early.
+        A node whose verify ahead is optional (`ARNodeSubmodule.verify_ahead_optional`) is scheduled synchronously
+        where it would be refused, each step planned once the last one is cut, and the startup log says why."""
+        for node_name, cut in sorted(self._verify_cuts.items()):
+            if not cut.ahead or not cut.runs:
+                continue
+            runs = cut.runs
+            mgmt = self._submodules[node_name]
+            walk = cut.walk
+            planner, runner = mgmt.resident, mgmt.accelerator_graph_runner
+            problems, wired = [], True
+            if not mgmt.submodule.reads_loopback(walk):
+                problems.append("its rows don't read their anchor off the device (device_loopback, "
+                                "MSTAR_DEVICE_LOOPBACK, a captured sampler)")
+            elif self._graph_runtime is not None:
+                # the worker gives a row that loops back none of the last step's routed outputs (`_verify_loops_back`),
+                # planned ahead or not: refused even where verify ahead is optional
+                read = mgmt.submodule.device_loopback.signal
+                edges = self._graph_runtime.get_consumed_edges(node_name, node_name, walk)
+                routed = sorted({name for name, _ in edges} - {read})
+                if routed:
+                    wired = False
+                    problems.append(f"its rows read {routed} routed off the last step beside their anchor {read!r}, "
+                                    "and a row that reads its anchor off the device is handed none of them")
+            if planner is None or walk not in planner.walks:
+                problems.append("it doesn't run on resident tables (resident_walks, MSTAR_RESIDENT_PLANNING; the "
+                                "startup log says why)")
+            elif hosted := planner.host_planned(walk):
+                problems.append(f"its captures {hosted} still plan a resource on the host")
+            if runner is None or runner.max_batch_size_for(walk) is None:
+                problems.append("a batch past its captures runs eager, on the host's lengths")
+            elif dropped := [key for key in runner.dropped_buckets if key.graph_walk == walk]:
+                # the scheduler still admits up to the sizes configured, and a batch with no capture runs eager
+                problems.append(f"its captures {dropped} failed, so a batch of their size runs eager, on the host's "
+                                "lengths")
+            if self._graph_runtime is not None and self._graph_runtime.schedules_tp_serially(node_name):
+                # a parallel node's next step is planned during this one only by a leader under TP async scheduling
+                # (`Speculator.can_speculate`); at lag 2 each correction would wait a commit for nothing
+                problems.append("tp_async_sched is off for it, so its TP leader never plans a step while the last "
+                                "one runs (turn tp_async_sched on, or use synchronous verify)")
+            # every rank of the lockstep instance sets the lag, or every one refuses or falls back, so none waits in a
+            # collective for a peer that raised or plans ahead alone
+            ahead, wired = mgmt.joint_comm_group.agree([int(not problems), int(wired)])
+            if not ahead and not problems:
+                problems.append("another rank of its lockstep instance can't (that rank says why)")
+            if problems and wired and mgmt.submodule.verify_ahead_optional:
+                # the rows still read their anchors on the device, which holds the token the last step's run ends with
+                # once that step is cut
+                cut.ahead = False
+                if self._graph_runtime is not None:
+                    self._graph_runtime.hold_synchronous(node_name)
+                logger.info("%s: verify steps on walk %r planned once the last one is cut, each correction due at its "
+                            "own commit: planned ahead, each would be planned before the last one's counts are on "
+                            "the host, and %s", node_name, walk, "; ".join(problems))
+                continue
+            if problems:
+                raise RuntimeError(f"{node_name}: asynchronous verify on walk {walk!r} plans each step before the last "
+                                   f"one's counts are on the host, and " + "; ".join(problems))
+            for run in runs:
+                run.set_lag(2)
+            logger.info("%s: verify steps on walk %r planned ahead, each correction due 2 commits after its step",
+                        node_name, walk)
+
+    def apply_held_corrections(self, node_name: str) -> frozenset:
+        """Apply every verify correction ``node_name``'s arrays hold, due or not (`VerifyRun.apply_held`), and return
+        the requests that held one. After an admit refused for room, on every rank alike: planned ahead, every request
+        holds its last step's correction not due yet, so none can be moved to make room, and no step commits to make
+        it due."""
+        cut = self._verify_cuts.get(node_name)
+        return frozenset().union(*[run.apply_held() for run in cut.runs]) if cut is not None else frozenset()
 
     def cut_verify_step(
         self, batch: ExecutingBatch, outputs: BatchedModelOutput, host_rows: HostRows | None,
@@ -1320,6 +1414,8 @@ class Engine:
             for bs, tokens in runner.dropped_shapes
         ])
 
+        self._plan_verify_ahead()
+
         # torch.compile applied after CUDA graph capture because the cuda
         # graph runner compiles internally
         self._compile_submodules({node: runner.recompile_limit for node, runner in ag_runners.items()})
@@ -1609,13 +1705,13 @@ class Engine:
                     key, self._prefix_model,
                 )
             else:
-                restoring = sorted(
-                    over.resource_key for over in unrestorable(specs_by_key, opened)
-                    if not over.nodes.isdisjoint(spec.nodes)
-                )
+                over = [over for over in unrestorable(specs_by_key, opened) if not over.nodes.isdisjoint(spec.nodes)]
+                restoring = sorted(spec.resource_key for spec in over)
+                reasons = sorted(filter(None, (spec.restore_refusal() for spec in over)))
                 logger.info(
-                    "KV %s: prefix cache off: %s on %s can't restore a cached prefix",
+                    "KV %s: prefix cache off: %s on %s can't restore a cached prefix%s",
                     key, ", ".join(restoring) or "a resource", nodes,
+                    f" ({'; '.join(reasons)})" if reasons else "",
                 )
 
     def prepare_inputs(self, batch: ExecutingBatch) -> None:
@@ -2089,6 +2185,10 @@ class Engine:
                     batch.outputs = self._exec_single(batch)
             laps = PhaseLaps("engine.exec.")
             if batch.admit_error is None:
+                if self._verify_loops_back(batch):
+                    # a verify step routes its runs for the cut and leaves each row's next anchor on the sampler's
+                    # slot master, where the row's next step reads it, planned ahead or not
+                    batch.loopback_rids = frozenset(batch.request_ids)
                 self._record_loopback(batch)
                 batch.outputs.loopback_rids = batch.loopback_rids
             batch.outputs_ready.set()
@@ -2641,8 +2741,11 @@ class Engine:
                 range_push("engine.commit")
             t0 = phase_start()
             try:
-                self._runner.commit(step)
+                # The handles first: a verify step's correction must be held before the pool's commit clears the
+                # step's in-flight mark, which lets an offload claim the stream (or a TP follower replay one) at the
+                # length the correction moves.
                 step.commit_calls()
+                self._runner.commit(step)
                 batch.committed = step
                 if submodule_mgmt.resident is not None:
                     submodule_mgmt.resident.commit(step, ctx)
