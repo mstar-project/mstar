@@ -61,9 +61,10 @@ def state_declaration_problems(model: "Model") -> list[str]:
     problems += _selected_problems(arrays)
     problems += _regrouping_problems(model, arrays, graphs)
     problems += _value_problems(arrays, model.kv_labels())
+    rebuilt = model.rebuild_policies().keys()
     for declared in declarations:
         if isinstance(declared, Sampler):
-            problems += _sampler_problems(declared)
+            problems += _sampler_problems(declared, arrays, rebuilt)
         elif isinstance(declared, SeqShard):
             problems += _shard_problems(declared, arrays, walks, combined)
     return problems
@@ -150,9 +151,19 @@ def _array_problems(array: Array) -> list[str]:
         elif not isinstance(read.mask, Block | BlockCausal) and array.max_len == 0:
             problems.append(f"{where}.reads[{key!r}].mask: every read of an array with max_len 0 is a Block or "
                             f"BlockCausal read, and this one is {type(read.mask).__name__}")
-        if array.verify_span > 1 and read.mask.sees_step_whole:
+        # what a scratch-only read sees is dropped with the step, and nothing the step keeps is computed from it
+        if array.verify_span > 1 and read.mask.sees_step_whole and not read.scratch_only:
             problems.append(f"{where}.verify_span: {array.verify_span} beside reads[{key!r}]. "
-                            f"{read.mask.split_step_change()}, and a settle keeps only part of a verify step's adds")
+                            f"{read.mask.split_step_change()}, and a settle keeps only part of a verify step's adds; "
+                            "a read of only the step's scratch adds declares scratch_only")
+    # the handle checks a layer's reads against its adds by the layer alone, whatever the walk
+    scratch = {layer for read in array.reads.values() if read.scratch_only for layer in read_layers(array, read)}
+    problems += [
+        f"{where}.reads[{key!r}]: it reads layers {sorted(both)} without scratch_only, and another read of them "
+        "declares it; a layer's reads are scratch-only on every walk or on none"
+        for key, read in array.reads.items() if not read.scratch_only
+        for both in (scratch & read_layers(array, read),) if both
+    ]
     if array.positions is not None:
         if array.rewritable or array.max_len == 0:
             problems.append(f"{where}.positions: positions sit only on an append-only array that keeps entries")
@@ -181,11 +192,13 @@ def _kv_label_problems(kv_labels: Mapping[str, Mapping[str, object]], arrays: Se
             f"kv_labels()[{key!r}][{label!r}]: it is not in Array {key!r}.labels, {sorted(by_name[key].labels)}"
             for label in sorted(labels.keys() - by_name[key].labels)
         ]
+        # keys that stop at the prompt key no verify step's adds, which a growing label's replies would
         if by_name[key].verify_span > 1:
             problems += [
-                f"Array {key!r}.verify_span: {by_name[key].verify_span}, and kv_labels()[{key!r}][{label!r}] keys for "
-                "prefix reuse, which would key the entries a settle drops"
-                for label, kv_label in sorted(labels.items()) if kv_label.keys is not None
+                f"Array {key!r}.verify_span: {by_name[key].verify_span}, and kv_labels()[{key!r}][{label!r}] keys "
+                "grow with the label's replies, which would key the entries a settle drops; keys with growth=False "
+                "stop at the prompt"
+                for label, kv_label in sorted(labels.items()) if kv_label.keys is not None and kv_label.keys.growth
             ]
     return problems
 
@@ -334,13 +347,29 @@ def _value_problems(arrays: Sequence[Array], kv_labels: Mapping[str, Mapping[str
     return problems
 
 
-def _sampler_problems(sampler: Sampler) -> list[str]:
+def _sampler_problems(sampler: Sampler, arrays: Sequence[Array], rebuilt: Collection[str]) -> list[str]:
+    """A sampler that verifies ``k`` drafts sits on nodes each with an array whose verify steps hold ``k + 1``
+    entries: the array a verify step settles by the count `verify` returns. None of its nodes is in ``rebuilt``, the
+    nodes with a rebuild policy: `Rebuilds.keep_samples` logs one sampled id a step, and a verify step emits a run of
+    tokens a row, so a rebuild would reprefill a history missing them."""
     where = f"Sampler {sampler.name!r}"
     problems = []
     if sampler.vocab_size < 1:
         problems.append(f"{where}.vocab_size must be at least 1, got {sampler.vocab_size}")
     if sampler.draws < 1:
         problems.append(f"{where}.draws must be at least 1, got {sampler.draws}")
+    if sampler.verify:
+        problems += [
+            f"{where}.verify: {sampler.verify}, and no array on {node!r} has a verify_span of "
+            f"{sampler.verify + 1} or more"
+            for node in sorted(sampler.nodes)
+            if not any(node in array.nodes and array.verify_span > sampler.verify for array in arrays)
+        ]
+        problems += [
+            f"{where}.verify: {sampler.verify}, and {node!r} declares a rebuild policy, whose log of one sampled id "
+            "a step doesn't keep the runs of tokens a verify step emits"
+            for node in sorted(sampler.nodes) if node in rebuilt
+        ]
     return problems
 
 

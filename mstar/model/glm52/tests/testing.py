@@ -9,6 +9,7 @@ import torch
 from mstar.engine.resources import SubmoduleStep
 from mstar.engine.resources.base import AttentionResource, EngineResourceInfo, Resource
 from mstar.engine.resources.runner import StepRunner
+from mstar.engine.resources.sampler.verify import greedy_verify
 from mstar.engine.state import ArrayStep
 from mstar.engine.state.adapters import node_handles, node_resources, state_steps
 from mstar.engine.state.state_op import bind_state_ops
@@ -222,6 +223,10 @@ class GreedySampler(Resource):
     def sample(self, request_ids, logits, **kwargs):
         del request_ids, kwargs
         return logits.argmax(dim=-1)
+
+    def verify(self, request_ids, logits, drafts):
+        del request_ids
+        return greedy_verify(logits, drafts)
 
 
 class _StubTransferManager:

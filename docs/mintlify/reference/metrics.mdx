@@ -115,6 +115,15 @@ Gauge. Bytes of a worker's rebuild host pool that hold kept prompt ids and host 
 `mstar_rebuild_host_bytes_total{model_name, component}` <br />
 Gauge. Bytes of a worker's rebuild host pool (the serving config's `rebuild_host_mb`).
 
+`mstar_spec_draft_tokens_total{model_name, component}` <br />
+Counter. Draft tokens that the verify steps of a speculative decoding node checked, `k` per row.
+
+`mstar_spec_accepted_tokens_total{model_name, component}` <br />
+Counter. Draft tokens those verify steps accepted, counted before a stop ID or the token budget cuts a row's run. The acceptance length, the mean run a verify row keeps before that cut, is `(accepted + verify_rows) / verify_rows`.
+
+`mstar_spec_verify_rows_total{model_name, component}` <br />
+Counter. Rows of those verify steps, one per request per step.
+
 `mstar_step_seconds{model_name, component, graph_walk}` <br />
 Histogram. Worker time per completed step, from handoff to the GPU thread or the previous completion, whichever is later, through postprocess. Overlapped work counts once.
 
