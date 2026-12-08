@@ -919,9 +919,11 @@ class PagedFormat:
     devices: frozenset[str] | None = None    # None: any
 
     def __post_init__(self):
-        object.__setattr__(
-            self, "kv_formats", require_format_names(self.kv_formats, f"{type(self).__name__}.kv_formats"),
-        )
+        where = f"{type(self).__name__}.kv_formats"
+        object.__setattr__(self, "kv_formats", require_format_names(self.kv_formats, where))
+        if quantized := self.kv_formats - PLAIN_FORMATS.keys():
+            raise ValueError(f"{where} names {sorted(quantized)}, and a state op's target carries no scales to write "
+                             "them with")
         if self.devices is not None:
             object.__setattr__(self, "devices", frozenset(self.devices))
 

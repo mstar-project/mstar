@@ -164,13 +164,18 @@ def _handle(cache):
     return handle
 
 
-@pytest.mark.parametrize("fmt, fused", [(PlainKV(torch.bfloat16), True), (_fp8(HEADS), False)], ids=["plain", "fp8"])
-def test_qwen3s_fused_write_takes_a_plain_cuda_pool_and_leaves_an_fp8_one_to_its_reference(fmt, fused):
-    cache = SimpleNamespace(layout=KVLayout.NHD, format=fmt, device=torch.device("cuda"), layer_view=lambda i: None)
-    handle = _handle(cache)
-    assert ("qk_norm_rope_attend" in handle.fused_ops) is fused, (
-        "the fused kernel would write an fp8 pool with no scale" if not fused else "a plain pool lost the fused write"
-    )
+def test_qwen3s_fused_write_takes_a_plain_cuda_pool():
+    cache = SimpleNamespace(layout=KVLayout.NHD, format=PlainKV(torch.bfloat16), device=torch.device("cuda"),
+                            layer_view=lambda i: None)
+    assert "qk_norm_rope_attend" in _handle(cache).fused_ops, "a plain pool lost the fused write"
+
+
+def test_no_fused_write_takes_an_fp8_pool():
+    """A fused op's target carries no scales, so every op leaves an fp8 pool to its reference."""
+    cache = SimpleNamespace(layout=KVLayout.NHD, format=_fp8(HEADS), device=torch.device("cuda"),
+                            layer_view=lambda i: None)
+    fused = _handle(cache).fused_ops
+    assert not fused, f"{sorted(fused)} would write an fp8 pool with no scale"
 
 
 def test_qwen3s_reference_stores_its_rotated_k_quantized_on_an_fp8_pool():
