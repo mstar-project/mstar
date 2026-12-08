@@ -61,8 +61,10 @@ from mstar.model.utils import (
     check_loaded,
     load_snapshot_tokenizer,
     long_context_kwargs,
+    mtp_output_room,
     process_weights_after_loading,
     read_fp8_block_quant_config,
+    refuse_past_mtp_room,
     resolve_checkpoint,
 )
 from mstar.utils.generation_kwargs import normalize_generation_kwargs
@@ -163,9 +165,12 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
         h, d = cfg.linear_num_heads, cfg.linear_head_dim
         # dsa_long_context: past index_topk each row attends the pools its layer's indexer picks
         mask = Selected(of=INDEX_KEYS) if cfg.dsa_long_context else Causal()
+        # the full-attention layers, and with MTP its layer's plane after the trunk's
+        latent_layers = {*cfg.full_attn_layer_indices, *([cfg.num_hidden_layers] if k else [])}
         state = [
             Array(
-                KV_CACHE, nodes=nodes, layers={*cfg.full_attn_layer_indices, *([cfg.num_hidden_layers] if k else [])},
+                # under MTP held with holes, or, picked through under dsa_long_context, rewound (`storage_of`)
+                KV_CACHE, nodes=nodes, layers=latent_layers,
                 # the LLM runs outside autocast, so its latents name the trunk's dtype
                 entry=LatentEntry(rank=cfg.kv_lora_rank, rope_dim=0, dtype=self.kda_conv_dtype),
                 max_len=cfg.context_limit, verify_span=k + 1,
@@ -198,10 +203,11 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
                 }),
             ))
         if cfg.dsa_long_context:
-            # each full-attention layer's k-pool index keys and gates, on KV_CACHE's pages
+            # each full-attention layer's k-pool index keys and gates, the MTP layer's too, on KV_CACHE's pages; they
+            # verify with the latents, whose settle takes a block's rejected rows back, theirs with them
             key = TensorType((cfg.index_head_dim,), dtype=self.kda_conv_dtype)
             state.append(Array(
-                INDEX_KEYS, nodes=nodes, layers=set(cfg.full_attn_layer_indices), max_len=cfg.context_limit,
+                INDEX_KEYS, nodes=nodes, layers=latent_layers, max_len=cfg.context_limit, verify_span=k + 1,
                 entry=Entry({"k": key, "gate": key}),
                 reads={TOPK: Read(mask=Causal(), op=KPoolTopK(cfg.index_topk, heads=cfg.index_n_heads,
                                                               pool=cfg.index_kpool))},
@@ -362,19 +368,15 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
             )
         n = input_ids.numel()
         block = self.config.mtp_num_draft_tokens + 1
-        budget = kwargs.get("max_output_tokens")
-        if block > 1 and budget is not None:
-            # MTP decode stops two blocks short of the window (_mtp_check_stop), so a max_tokens
+        if block > 1:
+            # MTP decode stops two blocks short of the window (_mtp_stops), so a max_tokens
             # past that is refused here rather than cut short
-            room = self.config.context_limit - 2 * block + 1 - n
-            if budget > room:
-                raise ValueError(
-                    f"max_tokens={budget} after a {n}-token prompt: GLM-5.3-Flash with MTP "
-                    f"emits at most {room} tokens after it"
-                )
+            max_tokens = kwargs.get("max_output_tokens")
+            refuse_past_mtp_room("GLM-5.3-Flash", max_tokens, self.config.context_limit, block, n)
         prompt = Span("ids", "prefill", n, n, "text_inputs")
         layouts = {
-            KV_CACHE: {"main": Layout(spans=(prompt,), growth=(("decode_loop", block),))},
+            # an entry kept a decode step; the latents' storage adds what a verify block writes past it
+            KV_CACHE: {"main": Layout(spans=(prompt,), growth=(("decode_loop", 1),))},
             KDA_STATE: {"main": Layout()},
         }
         if self.config.mtp_num_draft_tokens:
@@ -414,10 +416,17 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
 
     def get_max_output_tokens(self, **model_kwargs):
         # A request that names none runs as far as the decode loop can, and the conductor fits
-        # it to the room its prompt leaves. One that names more than the context, which a
+        # it to the room its prompt leaves: window - prompt + 1 tokens, the most a max_tokens may
+        # ask too, since the reply's last token takes no position. Under MTP that room is
+        # `mtp_output_room`, once process_prompt has measured the prompt, so the reply ends there
+        # on its count, as at a max_tokens. One that names more than the context, which a
         # one-token prompt's window holds, is refused by the conductor: its decode loop cap is
         # past max_iters.
-        return normalize_generation_kwargs(model_kwargs).get("max_output_tokens", self.config.context_limit)
+        kwargs = normalize_generation_kwargs(model_kwargs)
+        limit, block = self.config.context_limit, self.config.mtp_num_draft_tokens + 1
+        if block > 1 and PROMPT_LEN in kwargs:
+            limit = mtp_output_room(limit, block, kwargs[PROMPT_LEN])
+        return kwargs.get("max_output_tokens", limit)
 
     def request_kwargs(self) -> frozenset[str]:
         return frozenset({"max_output_tokens", *SAMPLING_KEYS})

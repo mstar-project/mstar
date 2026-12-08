@@ -15,6 +15,7 @@ from test_kv_layout_intake import _Comm, _preprocess, _ScriptDoneError
 
 import mstar.conductor.conductor as conductor_mod
 from mstar.conductor.conductor import Conductor
+from mstar.engine.state.adapters import kv_layouts
 from mstar.model.base import serving_resources
 from mstar.model.glm5_next.config import KV_CACHE
 from mstar.model.glm5_next.glm5_next_model import Glm5NextModel
@@ -80,23 +81,43 @@ def test_the_label_is_declared_and_grows_by_the_block(k):
 
     assert list(_undeclared_pools(serving_resources(model, {}), model)) == []
     assert list(_unknown_prefix_walks(model)) == []
-    layout = model.process_prompt("hello", ["text"], ["text"]).metadata["state_layout"][KV_CACHE]["main"]
+    state_layout = model.process_prompt("hello", ["text"], ["text"]).metadata["state_layout"]
+    layout = state_layout[KV_CACHE]["main"]
     assert [(span.walk, span.length) for span in layout.spans] == [("prefill", PROMPT)]
-    assert layout.growth == (("decode_loop", k + 1),)
+    # the model counts the entry a step keeps; the holed latents' storage makes it the whole block
+    assert layout.growth == (("decode_loop", 1),)
+    assert kv_layouts(model.declare_state(), state_layout, {})[KV_CACHE]["main"].growth == (("decode_loop", k + 1),)
 
 
-@_K
-def test_a_request_that_asks_no_length_fills_the_cache_rows(tmp_path, monkeypatch, k):
-    model = _model(mtp_num_draft_tokens=k)
-    rows, block = _rows(model), k + 1
-    assert rows == model.config.context_limit * block
+def test_a_request_that_asks_no_length_fills_the_cache_rows(tmp_path, monkeypatch):
+    model = _model()
+    rows = _rows(model)
+    assert rows == model.config.context_limit
 
     new_request = _dispatched(_conduct(model, _preprocess(model, {}), tmp_path, monkeypatch))
 
     cap = new_request.loop_caps["decode_loop"]
-    assert PROMPT + block * cap <= rows < PROMPT + block * (cap + 1)
+    # each decode step stores one row
+    assert PROMPT + cap == rows
     assert cap <= model.max_decode_steps()
     assert new_request.request_info.max_tokens == cap + 1
+
+
+@pytest.mark.parametrize(
+    "kwargs", [{}, {"dsa_long_context": True, "max_seq_len": 8192}], ids=["holed", "rewound"],
+)
+def test_under_mtp_a_request_that_asks_no_length_runs_to_the_most_max_tokens_may_ask(tmp_path, monkeypatch, kwargs):
+    """MTP decode stops two verify blocks short of the window, where process_prompt holds a max_tokens. A request
+    that names none is capped there too, so its reply ends on its count ("length") and not on the device's stop short
+    of a cap the cache rows sized ("stop")."""
+    model = _model(mtp_num_draft_tokens=3, **kwargs)
+    room = model.config.context_limit - 2 * 4 + 1 - PROMPT
+
+    new_request = _dispatched(_conduct(model, _preprocess(model, {}), tmp_path, monkeypatch))
+
+    assert new_request.request_info.max_tokens == room
+    # the prefill emits the first token
+    assert new_request.loop_caps["decode_loop"] == room - 1
 
 
 def test_a_request_with_no_max_tokens_reserves_the_long_context_window(tmp_path, monkeypatch):

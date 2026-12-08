@@ -3355,8 +3355,12 @@ class KVManager(AttentionResource):
                 f"{where}: {walk} wrote into span {index}, which its layout gives to "
                 f"{stream.span_cursor.spans[index].walk}"
             )
-        written, bound = stream.stored_len + stream.released, layout.slots(overrides.loop_caps)
-        assert written <= bound, f"{where}: committed {written} slots, past its layout's spans and growth ({bound})"
+        # a verify step commits its whole block, into the layout's scratch, and the next admit takes the rejected
+        # entries back
+        written, bound = stream.stored_len + stream.released, layout.slots(overrides.loop_caps) + layout.scratch
+        assert written <= bound, (
+            f"{where}: committed {written} slots, past its layout's spans, growth and scratch ({bound})"
+        )
 
     # Partial release behind a protected prefix (windowed generation): a
     # request that generates in windows commits each window's K/V and, once

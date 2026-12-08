@@ -62,7 +62,9 @@ from mstar.model.utils import (
     check_kv_pools_fit,
     load_snapshot_tokenizer,
     long_context_kwargs,
+    mtp_output_room,
     read_fp8_block_quant_config,
+    refuse_past_mtp_room,
     resolve_checkpoint,
 )
 from mstar.utils.generation_kwargs import normalize_generation_kwargs
@@ -238,9 +240,11 @@ class Glm52Model(ByteLevelTextOutput, Model):
                     penalty=not k, verify=k),
         ]
         if cfg.dsa_long_context:
-            full = frozenset(i for i in range(cfg.num_hidden_layers) if is_full_indexer_layer(cfg, i))
+            # a plane per FULL layer, the MTP layer's too (it lands FULL, `_check_mtp`), whose seed pass selects; the
+            # keys verify with the latents, whose settle takes a block's rejected rows back, theirs with them
+            full = frozenset(i for i in layers if is_full_indexer_layer(cfg, i))
             state.append(Array(
-                INDEX_KEYS, nodes=nodes, layers=full, max_len=self.context_limit(),
+                INDEX_KEYS, nodes=nodes, layers=full, max_len=self.context_limit(), verify_span=k + 1,
                 entry=Entry({"k": TensorType((cfg.index_head_dim,), dtype=None)}),
                 reads={TOPK: Read(mask=Causal(), op=TopK(count=cfg.index_topk, heads=cfg.index_n_heads))},
             ))
@@ -377,6 +381,12 @@ class Glm52Model(ByteLevelTextOutput, Model):
                 f"at most {self.config.max_prompt_tokens}"
             )
         n = input_ids.numel()
+        block = self.config.mtp_num_draft_tokens + 1
+        if block > 1:
+            # MTP decode stops two blocks short of the window (`_budget`), so a max_tokens past that is refused
+            # here rather than cut short
+            max_tokens = normalize_generation_kwargs(kwargs).get("max_output_tokens")
+            refuse_past_mtp_room("GLM-5.2", max_tokens, self.context_limit(), block, n)
         kv = Layout(spans=(Span("ids", "prefill", n, n, "text_inputs"),), growth=(("decode_loop", 1),))
         layouts = {KV: {"main": kv}}
         if self.config.mtp_num_draft_tokens > 0:
@@ -436,8 +446,15 @@ class Glm52Model(ByteLevelTextOutput, Model):
         return self.context_limit() - 1
 
     def get_max_output_tokens(self, **model_kwargs):
-        # a request that names none runs to the window, cut to its prompt's room by the conductor
-        return normalize_generation_kwargs(model_kwargs).get("max_output_tokens", self.context_limit())
+        # A request that names none runs to the window, cut to its prompt's room by the conductor: window - prompt
+        # + 1 tokens, the most a max_tokens may ask too, since the reply's last token takes no position. Under MTP
+        # that room is `mtp_output_room`, once process_prompt has measured the prompt, so the reply ends there on
+        # its count, as at a max_tokens.
+        kwargs = normalize_generation_kwargs(model_kwargs)
+        limit, block = self.context_limit(), self.config.mtp_num_draft_tokens + 1
+        if block > 1 and PROMPT_LEN in kwargs:
+            limit = mtp_output_room(limit, block, kwargs[PROMPT_LEN])
+        return kwargs.get("max_output_tokens", limit)
 
     # -------------------------------------------------------------------
     # Model ABC: postprocess

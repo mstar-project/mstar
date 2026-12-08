@@ -901,7 +901,8 @@ class Layout:
     """What a request writes to one label of one array, from `process_prompt`'s ``state_layout``."""
 
     spans: tuple[Span, ...] = ()
-    growth: tuple[tuple[str, int], ...] = ()    # (loop, entries per iteration)
+    growth: tuple[tuple[str, int], ...] = ()    # (loop, entries kept per iteration); a verify step's are what it
+                                                # keeps, and the array's storage adds what its block writes past them
     scratch: int = 0                            # most one scratch step writes past the kept length
     max_growth: int | None = None                     # most entries the growth reserves; None: the loops' caps
     kept_windows: Mapping[str, KeptWindow] = EMPTY    # by read key, each kept-window read's sizes
