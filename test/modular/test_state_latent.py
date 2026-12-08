@@ -18,6 +18,7 @@ import torch
 
 from mstar.engine.resources.attn.config import AttentionConfig, AttentionSpec, AttnBackend
 from mstar.engine.resources.kv.config import KVLayout, KVSpec, PagedKVConfig
+from mstar.engine.resources.kv.format import PlainKV
 from mstar.engine.resources.step import Segment, StepContext, SubmoduleStep
 from mstar.engine.state import (
     Array,
@@ -245,7 +246,7 @@ class _StubMLAPages(_StubLatentKV):
     def __init__(self):
         super().__init__()
         self.pages = torch.zeros(LAYERS, 2, SLOTS, RANK + ROPE)
-        self.kv_cache = SimpleNamespace(layout=KVLayout.MLA, dtype=self.pages.dtype, device=self.pages.device,
+        self.kv_cache = SimpleNamespace(layout=KVLayout.MLA, format=PlainKV(self.pages.dtype), device=self.pages.device,
                                         tensor=self.pages)
 
     def write_kv(self, k, v=None, layer_idx=None, label=None, tokens=None):
