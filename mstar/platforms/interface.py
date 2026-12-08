@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -9,7 +10,10 @@ from pathlib import Path
 import torch
 
 from mstar.platforms import host_memory
+from mstar.platforms.colocation import WorkerColocation
 from mstar.platforms.ptxas import blackwell_ptxas_env
+
+logger = logging.getLogger(__name__)
 
 BF16_HEADER_FLAG = "-include hip/hip_bf16.h"
 
@@ -141,6 +145,12 @@ class Platform:
         before the memory is unmapped. False if it was not registered."""
         return False
 
+    def colocated_workers(self) -> WorkerColocation:
+        """How workers sharing a GPU get their kernels to overlap, for a
+        deployment with ``mps: true`` (see ``WorkerColocation``). Raises
+        ValueError where this platform has no way."""
+        raise ValueError(f"mps: true needs an NVIDIA or AMD GPU, not {self!r}")
+
     def __repr__(self) -> str:
         return f"{type(self).__name__}()"
 
@@ -209,6 +219,14 @@ class CudaPlatform(Platform):
     def host_unregister(self, ptr: int) -> bool:
         return host_memory.CUDA_HOST.unregister(ptr)
 
+    def colocated_workers(self) -> WorkerColocation:
+        # a CUDA MPS control daemon of the conductor's own; processes on one
+        # GPU time-slice without it
+        from mstar.conductor.mps import MpsDaemon
+
+        return MpsDaemon()
+
+
 class RocmPlatform(Platform):
     name = "rocm"
 
@@ -274,6 +292,13 @@ class RocmPlatform(Platform):
 
     def host_unregister(self, ptr: int) -> bool:
         return host_memory.HIP_HOST.unregister(ptr)
+
+    def colocated_workers(self) -> WorkerColocation:
+        # AMD GPUs schedule independent hardware queues per process without a daemon;
+        # overlap gains for a given pair of workers are unmeasured on AMD.
+        logger.info("mps: true on ROCm: nothing to start, the GPU schedules the workers' queues itself")
+        return WorkerColocation()
+
 
 class XpuPlatform(Platform):
     name = "xpu"

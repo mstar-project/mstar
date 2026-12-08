@@ -16,6 +16,7 @@ from typing import cast
 
 import torch
 
+from mstar.platforms.colocation import WorkerColocation
 from mstar.platforms.interface import (
     CpuPlatform,
     CudaPlatform,
@@ -29,6 +30,7 @@ __all__ = [
     "CudaPlatform",
     "Platform",
     "RocmPlatform",
+    "WorkerColocation",
     "XpuPlatform",
     "apply_process_env_defaults",
     "apply_visible_devices",
