@@ -1346,7 +1346,12 @@ class Qwen3OmniModel(Model):
         weights = ((k.removeprefix(rules.prefix), v) for k, v in weights)
         rules.load(thinker_model, weights)
         thinker_model.eval()
-
+        if tp_group is not None and tp_group.world_size > 1:
+            # the layers' norms reduce their partial sums in one fused kernel;
+            # collective, and every rank builds the node here
+            tp_group.init_allreduce_fusion(
+                self.config.thinker_text.hidden_size, thinker_model.lm_head.weight.dtype,
+            )
 
         from mstar.model.qwen3_omni.submodules import ThinkerSubmodule
         return ThinkerSubmodule(thinker_model=thinker_model, config=self.config)

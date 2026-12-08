@@ -258,8 +258,8 @@ def test_the_talker_takes_the_stream_entering_its_accept_layer():
     entering = []
 
     def record(module, args):
-        hidden_states, residual = args  # the layer's input stream is their sum
-        entering.append(hidden_states + residual)
+        _, residual = args  # the input norm's output and the stream it normed
+        entering.append(residual.clone())
 
     model.model.layers[2].register_forward_pre_hook(record)
 

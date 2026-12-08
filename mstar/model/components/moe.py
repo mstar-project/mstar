@@ -745,6 +745,10 @@ class ParallelSparseMoeBlock(nn.Module):
     ``token_valid`` (``(tokens,)`` bool) marks padding rows False; they skip every
     routed-expert GEMM.
 
+    ``reduce_results`` False skips the all-reduce and returns this rank's partial sum,
+    for a caller that reduces it in a fused kernel; a shared expert must then return
+    its partial too.
+
     ``track_expert_load`` (EP only, off by default, CUDA-graph safe) accumulates
     per-expert slot counts of the valid rows in the ``expert_load`` buffer; read and
     reset it with :meth:`pop_expert_load`.
@@ -772,6 +776,7 @@ class ParallelSparseMoeBlock(nn.Module):
         self.num_experts_per_tok = num_experts_per_tok
         self.moe_intermediate_size = moe_intermediate_size
         self.expert_parallel = expert_parallel
+        self.reduce_results = True
 
         self.gate = router if router is not None else TopKRouter(
             hidden_size=hidden_size,
@@ -840,7 +845,7 @@ class ParallelSparseMoeBlock(nn.Module):
                 self.comm_group, routing_weights, selected_experts,
             )
         out = self.experts(flat, routing_weights, selected_experts, token_valid=token_valid, alignment=alignment)
-        if self.comm_group.world_size > 1:
+        if self.comm_group.world_size > 1 and self.reduce_results:
             out = self.comm_group.all_reduce(out)
         if shared is not None:
             out = out + torch.sigmoid(self.shared_expert_gate(flat)) * shared
