@@ -11,7 +11,7 @@ same attention as over the dequantized values only if each query head takes the 
 import pytest
 import torch
 
-from mstar.engine.resources.kv.format import Fp8KV, KVQuant, PlainKV
+from mstar.engine.resources.kv.format import Fp8KV, KVQuant
 
 CPU = torch.device("cpu")
 
@@ -144,27 +144,3 @@ def test_the_fold_refuses_a_reader_that_names_no_layer():
     for call in (fmt.fold_q, fmt.unfold_o):
         with pytest.raises(ValueError, match="a reader of an fp8 pool must pass the layer it reads"):
             call(x, None)
-
-
-def test_an_fp8_read_folds_q_before_the_kernel_and_its_output_after_it():
-    torch.manual_seed(0)
-    fmt = _fp8(torch.rand(2, 2) + 0.05, torch.rand(2, 2) + 0.05, num_qo_heads=4)
-    calls = []
-
-    def attend(q, label, kv_cache_layer, layer_idx):
-        calls.append((q, label, kv_cache_layer, layer_idx))
-        return q + 1
-
-    q = torch.randn(5, 4, 16)
-    out = fmt.nhd_read(attend)(q, "main", "pages", 1)
-    ((kernel_q, label, pages, layer),) = calls
-    assert torch.equal(kernel_q, fmt.fold_q(q, 1)), "the kernel got q without the layer's K scales"
-    assert (label, pages, layer) == ("main", "pages", 1), "the kernel got another call's label, pages or layer"
-    assert torch.equal(out, fmt.unfold_o(kernel_q + 1, 1)), "the kernel's output didn't take the layer's V scales"
-
-
-def test_a_plain_pools_attention_calls_its_kernel_with_nothing_around_it():
-    def attend(q, label, kv_cache_layer, layer_idx):
-        return q
-
-    assert PlainKV(torch.bfloat16).nhd_read(attend) is attend, "a plain pool's read adds a call around its kernel"

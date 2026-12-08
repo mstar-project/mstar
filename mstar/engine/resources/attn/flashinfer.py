@@ -1,7 +1,7 @@
 """Paged attention through FlashInfer's prefill/decode wrappers."""
 
 import logging
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -34,6 +34,7 @@ from mstar.engine.resources.attn.wrappers import (
 from mstar.engine.resources.base import CGSlotKey
 from mstar.engine.resources.context_parallel import KeyRows, OwnTokensKernel, RingAttentionWrapper, SPPlacement
 from mstar.engine.resources.kv.config import PagedKVConfig
+from mstar.engine.resources.kv.format import PLAIN_FORMATS, Fp8KV, KVFormat, PlainKV
 from mstar.engine.resources.kv.keys import fingerprint
 from mstar.engine.resources.kv.plan import KVPlanOutputs
 from mstar.engine.resources.resident_hooks import ANY_REPEATS
@@ -103,7 +104,7 @@ class FlashInferManager(PlacedAttention):
         self._cg_plan_states: dict[CGSlotKey, AttentionWrapper] = {}
 
         check_flashinfer_head_dim(kv_config.head_dim, device)     # at load, not at the first plan
-        # until `bind_dependencies` takes the pool's format, pages are read in the planned dtype, FlashInfer's default
+        # a manager not yet bound to its pool attends with nothing around its kernel
         self._read = self._attend
         self._wrapper_kv_kwargs = dict(
             num_qo_heads=kv_config.num_qo_heads,
@@ -179,8 +180,13 @@ class FlashInferManager(PlacedAttention):
         self._wrapper_kv_kwargs["page_size"] = self._group.page_size
         fmt = resources[self._kv_cache_name].kv_cache.format
         self._wrapper_kv_kwargs["kv_data_type"] = fmt.stored_dtype
-        self._read = fmt.nhd_read(self._attend)
+        self._read = _READS[type(fmt)](self._attend, fmt)
         super().bind_dependencies(resources)
+        if self._placement is not None and fmt.name not in PLAIN_FORMATS:
+            raise ValueError(
+                f"attention over KV {self._kv_cache_name!r}: the pool is stored in {fmt.name}, and the reader of a "
+                "pool placed over ranks (context_parallel) doesn't fold its scales"
+            )
         # every attention over the pool: a window's layers are whole on every partner, so not placed,
         # but they prefill in the same node's lockstep steps
         if isinstance(resources[self._kv_cache_name].placement, SPPlacement):
@@ -690,3 +696,20 @@ class _WholeRows(OwnTokensKernel):
     def forget_plan(self) -> None:
         # it skips a layout it already holds (`_RaggedPrefillBase.forget_plan`)
         self._ragged.forget_plan()
+
+
+def _folded(attend: Callable[..., torch.Tensor], fmt: Fp8KV) -> Callable[..., torch.Tensor]:
+    """``attend`` over e4m3 pages, made to attend the values they stand for: q times each query head's K scale
+    before the kernel, and the output times its V scale after."""
+    def read(q, label, kv_cache_layer, layer_idx=None):
+        return fmt.unfold_o(attend(fmt.fold_q(q, layer_idx), label, kv_cache_layer, layer_idx), layer_idx)
+
+    return read
+
+
+# Each format's read through the kernel, by format class: ``(attend, format) -> read``, bound once at
+# `FlashInferManager.bind_dependencies`. A plain pool's read is the kernel's attention itself.
+_READS: dict[type[KVFormat], Callable[[Callable[..., torch.Tensor], KVFormat], Callable[..., torch.Tensor]]] = {
+    PlainKV: lambda attend, fmt: attend,
+    Fp8KV: _folded,
+}

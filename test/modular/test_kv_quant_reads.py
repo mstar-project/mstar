@@ -100,6 +100,47 @@ class _Stack:
         return torch.stack(out)
 
 
+class _ReturnsQ:
+    """A plan's kernel that returns q as the attention output, so whatever the read puts around it shows."""
+
+    def run(self, q, kv_cache_layer):
+        return q.clone()
+
+
+def _bound_on_cpu(fp8: bool):
+    """FlashInfer's manager bound to a CPU pool, fp8 or bf16, with one plan whose kernel returns q."""
+    from mstar.communication.tensors import LocalTransferEngine
+    from mstar.engine.resources.attn.flashinfer import FlashInferManager
+    from mstar.engine.resources.kv.manager import KVManager
+    from mstar.engine.resources.kv.transfer import TransferEngineInfo
+
+    cfg = PagedKVConfig(num_layers=LAYERS, num_qo_heads=QO, num_kv_heads=KV, head_dim=DIM, max_seq_len=64,
+                        page_size=PAGE, max_num_pages=8)
+    if fp8:
+        cfg.quant = KVQuant("fp8_e4m3", "static", K_SCALE, V_SCALE, path="scales.safetensors")
+    kv = KVManager(cfg=cfg, name="kv", joint_comm_group=None,
+                   transfer_engine_info=TransferEngineInfo("h", "h", LocalTransferEngine("h")),
+                   device=torch.device("cpu"), dtype=torch.bfloat16)
+    attn = FlashInferManager(kv_cache="kv", device=torch.device("cpu"), dtype=torch.bfloat16, kv_config=cfg)
+    attn.bind_dependencies({"kv": kv})
+    attn._current_plan_states = {"main": _ReturnsQ()}
+    return attn
+
+
+def test_the_managers_read_on_an_fp8_pool_takes_each_query_heads_scales_around_its_kernel():
+    q = torch.ones(3, QO, DIM, dtype=torch.bfloat16)
+    k_scale, v_scale = (scale[1].repeat_interleave(GROUP) for scale in (K_SCALE, V_SCALE))
+    expected = (k_scale * v_scale)[None, :, None].expand_as(q).to(torch.bfloat16)
+    assert torch.equal(_bound_on_cpu(fp8=True).run(q, "main", None, layer_idx=1), expected), (
+        "the manager's read skipped the scales, or took another layer's or KV head's"
+    )
+
+
+def test_the_managers_read_on_a_plain_pool_is_its_kernel_alone():
+    q = torch.randn(3, QO, DIM).to(torch.bfloat16)
+    assert torch.equal(_bound_on_cpu(fp8=False).run(q, "main", None, layer_idx=1), q)
+
+
 def _packed(t, starts, spans):
     return torch.cat([t[r, :, s:s + n] for r, (s, n) in enumerate(zip(starts, spans, strict=True))], dim=1)
 

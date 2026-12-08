@@ -1,5 +1,5 @@
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Literal
 
@@ -45,11 +45,6 @@ class KVFormat(ABC):
     @abstractmethod
     def digest(self) -> bytes: ...
 
-    @abstractmethod
-    def nhd_read(self, attend: Callable[..., torch.Tensor]) -> Callable[..., torch.Tensor]:
-        """``attend(q, label, kv_cache_layer, layer_idx) -> o``, a kernel's attention over the stored NHD pages, with
-        what this format's pages need around it. An attention binds it once, when it binds to its pool."""
-
 
 @dataclass(frozen=True)
 class PlainKV(KVFormat):
@@ -68,9 +63,6 @@ class PlainKV(KVFormat):
     def digest(self) -> bytes:
         # the bytes `fingerprint` hashes a dtype as, so a plain pool's root is the one its dtype gives
         return str(self.stored_dtype).encode()
-
-    def nhd_read(self, attend: Callable[..., torch.Tensor]) -> Callable[..., torch.Tensor]:
-        return attend
 
 
 @dataclass(frozen=True)
@@ -173,12 +165,6 @@ class Fp8KV(KVFormat):
         """``layer``'s ``k`` and ``v`` ([tokens, KV heads, head_dim]) as the pool stores them: the rule every writer
         is held to."""
         return _to_e4m3(k, self.k_scale[layer]), _to_e4m3(v, self.v_scale[layer])
-
-    def nhd_read(self, attend: Callable[..., torch.Tensor]) -> Callable[..., torch.Tensor]:
-        def folded(q, label, kv_cache_layer, layer_idx=None):
-            return self.unfold_o(attend(self.fold_q(q, layer_idx), label, kv_cache_layer, layer_idx), layer_idx)
-
-        return folded
 
     def fold_q(self, q: torch.Tensor, layer: int | None) -> torch.Tensor:
         """``q`` with each query head times the K scale of the KV head it reads in ``layer``."""
