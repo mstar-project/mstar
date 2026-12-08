@@ -129,6 +129,7 @@ Request knobs go in `model_kwargs` on `/generate` and in `extra_body` on the Ope
 ## Limits {#limits}
 
 - `/v1/audio/speech` returns the audio of the model's spoken reply to `input`, not `input` read aloud. Use a TTS model to read text.
+- The Thinker batches at most 128 requests. Past that, requests queue.
 - The Talker batches at most 32 requests. Past that, requests queue, and a request's playback can pause when the Talker falls below real time.
 - An encoder step past its largest captured bucket (8192 vision patches, about one 1920x1080 image, or 4096 audio tokens) runs eagerly.
 - A clip under 1 s is zero-padded to a full chunk before the encoder's convolutions, so its embeddings differ from Hugging Face's for a clip encoded alone.
