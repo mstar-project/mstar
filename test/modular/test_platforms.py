@@ -1,9 +1,13 @@
 """``mstar.platforms``: which hardware the process runs on."""
 
 import copy
+import importlib.util
 import multiprocessing
 import os
 import pickle
+import shutil
+import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -11,6 +15,7 @@ import torch
 
 from mstar import platforms
 from mstar.platforms import CpuPlatform, CudaPlatform, RocmPlatform, XpuPlatform, current_platform
+from mstar.platforms.interface import BF16_HEADER_FLAG
 
 
 @pytest.fixture
@@ -163,6 +168,60 @@ def test_a_callable_env_default_adds_to_the_value_already_set(monkeypatch):
     assert os.environ["PLATFORM_ENV_TEST_SET"] == "user-default"
 
 
+@pytest.mark.parametrize(
+    ("exported", "expected"),
+    [
+        (None, BF16_HEADER_FLAG),
+        ("-DUSER_FLAG", f"-DUSER_FLAG {BF16_HEADER_FLAG}"),
+        (f"{BF16_HEADER_FLAG} -DUSER_FLAG", f"{BF16_HEADER_FLAG} -DUSER_FLAG"),
+    ],
+)
+def test_rocm_adds_the_bf16_header_to_flashinfer_flags(monkeypatch, exported, expected):
+    monkeypatch.setattr(torch.version, "hip", "7.0")
+    monkeypatch.setenv("FLASHINFER_EXTRA_CUDAFLAGS", "")
+    if exported is None:
+        monkeypatch.delenv("FLASHINFER_EXTRA_CUDAFLAGS")
+    else:
+        monkeypatch.setenv("FLASHINFER_EXTRA_CUDAFLAGS", exported)
+
+    # the conductor applies the defaults, then each worker again
+    platforms.apply_process_env_defaults()
+    platforms.apply_process_env_defaults()
+    assert os.environ["FLASHINFER_EXTRA_CUDAFLAGS"] == expected
+
+
+# aiter's import asks rocminfo for a live GPU; the module generator reads only its path
+_BF16_PREFILL_JIT = """
+import importlib.util, sys, types
+import torch
+aiter = types.ModuleType("aiter")
+aiter.__file__ = importlib.util.find_spec("aiter").origin
+sys.modules["aiter"] = aiter
+from flashinfer.jit.rocm.modules import gen_batch_prefill_module
+bf16 = torch.bfloat16
+gen_batch_prefill_module("aiter", bf16, bf16, bf16, torch.int32, 64, 64, 0, False, False, False).build()
+"""
+
+
+def test_flashinfer_builds_its_bf16_aiter_prefill_with_the_rocm_flags(tmp_path):
+    if importlib.util.find_spec("aiter") is None:
+        pytest.skip("needs AITER")
+    pytest.importorskip("flashinfer.jit.rocm.modules")
+    if shutil.which("amdclang++") is None:
+        pytest.skip("needs amdclang++")
+    env = {
+        **os.environ,
+        "FLASHINFER_EXTRA_CUDAFLAGS": BF16_HEADER_FLAG,
+        "FLASHINFER_ROCM_ARCH_LIST": "gfx942",
+        "FLASHINFER_WORKSPACE_BASE": str(tmp_path),
+    }
+    built = subprocess.run(
+        [sys.executable, "-c", _BF16_PREFILL_JIT],
+        env=env, capture_output=True, text=True, check=False,
+    )
+    assert built.returncode == 0, built.stderr[-2000:] + built.stdout[-2000:]
+
+
 def test_a_worker_sets_its_env_defaults_before_anything_else(monkeypatch):
     from mstar.conductor import conductor
 
@@ -230,3 +289,177 @@ def test_the_conductor_sets_env_defaults_before_spawning_workers(monkeypatch, ro
     conductor.Conductor._launch_workers(spawner)
     assert seen == ["default"] * 4
     assert len(spawner._worker_processes) == 2
+
+
+def _fake_runtime(api: str, register_rc: int = 0, unregister_rc: int = 0):
+    """libcudart / libamdhip64 as far as ``HostRegistrar`` uses it: the three
+    functions, returning scripted codes and recording each call."""
+    calls = []
+
+    def register(ptr, nbytes, flags):
+        calls.append(("register", ptr, nbytes, flags))
+        return register_rc
+
+    def unregister(ptr):
+        calls.append(("unregister", ptr))
+        return unregister_rc
+
+    def get_last_error():
+        calls.append(("get_last_error",))
+        return 0
+
+    lib = SimpleNamespace(**{
+        f"{api}HostRegister": register,
+        f"{api}HostUnregister": unregister,
+        f"{api}GetLastError": get_last_error,
+    })
+    return lib, calls
+
+
+@pytest.mark.parametrize("platform", [CpuPlatform(), XpuPlatform()])
+def test_only_gpu_platforms_page_lock_host_memory(platform):
+    assert not platform.host_register(1 << 20, 4096)
+    assert not platform.host_unregister(1 << 20)
+
+
+@pytest.mark.parametrize("api", ["cuda", "hip"])
+@pytest.mark.parametrize(
+    ("rc", "registered", "error_read"),
+    [(0, True, False), (712, True, True), (1, False, True)],
+)
+def test_host_register_accepts_a_range_already_registered(api, rc, registered, error_read):
+    """712 is the already-registered code of both runtimes. Any nonzero code
+    is read back, or the thread's next kernel launch would raise it."""
+    from mstar.platforms.host_memory import HostRegistrar
+
+    lib, calls = _fake_runtime(api, register_rc=rc)
+    registrar = HostRegistrar(api, lambda: lib)
+    assert registrar.register(0x1000, 4096) is registered
+    assert calls[0] == ("register", 0x1000, 4096, 0)
+    assert (("get_last_error",) in calls) is error_read
+
+
+def test_host_unregister_of_a_range_never_registered_fails_and_clears_the_error():
+    from mstar.platforms.host_memory import HostRegistrar
+
+    lib, calls = _fake_runtime("hip", unregister_rc=713)
+    assert not HostRegistrar("hip", lambda: lib).unregister(0x1000)
+    assert calls == [("unregister", 0x1000), ("get_last_error",)]
+
+
+def test_a_runtime_that_cannot_load_is_reported_once(caplog):
+    from mstar.platforms.host_memory import HostRegistrar
+
+    loads = []
+
+    def load():
+        loads.append(1)
+        raise OSError("not here")
+
+    registrar = HostRegistrar("hip", load)
+    with caplog.at_level("WARNING", logger="mstar.platforms.host_memory"):
+        assert not registrar.register(0x1000, 4096)
+        assert not registrar.register(0x2000, 4096)
+        assert not registrar.unregister(0x1000)
+    assert len(loads) == 1
+    assert [r.getMessage() for r in caplog.records if "cannot load" in r.getMessage()] == [
+        "cannot load the hip runtime to page-lock host memory (not here); copies through such memory stay pageable"
+    ]
+
+
+def test_rocm_binds_only_the_hip_runtime_torch_already_loaded(monkeypatch):
+    """Loading a second HIP runtime (the system ROCm's) would register memory
+    with a runtime torch's copies never consult."""
+    from mstar.platforms import host_memory
+
+    opened = []
+
+    def cdll(name, mode=0):
+        opened.append((name, mode))
+        raise OSError(f"{name}: not loaded")
+
+    monkeypatch.setattr(torch.version, "hip", "7.2.53211")
+    monkeypatch.setattr(host_memory.ctypes, "CDLL", cdll)
+    with pytest.raises(OSError, match="is loaded in this process"):
+        host_memory._load_amdhip()
+    assert [name for name, _ in opened] == ["libamdhip64.so", "libamdhip64.so.7"]
+    assert all(mode & os.RTLD_NOLOAD for _, mode in opened)
+
+
+@pytest.mark.parametrize(("platform", "registrar"), [(RocmPlatform(), "HIP_HOST"), (CudaPlatform(), "CUDA_HOST")])
+def test_each_gpu_platform_registers_through_its_own_runtime(monkeypatch, platform, registrar):
+    from mstar.platforms import host_memory
+
+    api = "hip" if registrar == "HIP_HOST" else "cuda"
+    lib, calls = _fake_runtime(api)
+    monkeypatch.setattr(host_memory, registrar, host_memory.HostRegistrar(api, lambda: lib))
+    assert platform.host_register(0x1000, 8192)
+    assert platform.host_unregister(0x1000)
+    assert calls == [("register", 0x1000, 8192, 0), ("unregister", 0x1000)]
+def test_only_rocm_builds_inductors_compile_pool_without_its_quiesce():
+    assert RocmPlatform().compile_pool_overrides() == {"quiesce_async_compile_pool": False}
+    for platform in (CudaPlatform(), XpuPlatform(), CpuPlatform()):
+        assert platform.compile_pool_overrides() == {}
+
+
+def test_the_compile_pool_keeps_its_settings_out_of_the_cache_key():
+    # a real sidecar, in a process of its own since torch keeps the first pool it builds
+    code = """
+import torch._inductor.config as config
+from torch._inductor.async_compile import AsyncCompile
+from mstar.platforms import RocmPlatform, compile as platform_compile
+
+key = config.save_config_portable()
+platform_compile.current_platform = RocmPlatform()
+platform_compile.start_compile_pool()
+pool = AsyncCompile.process_pool()
+assert pool.timer is None, "the pool would still quiesce"
+assert config.save_config_portable() == key, "a graph's cache key moved"
+pool.shutdown()
+"""
+    subprocess.run([sys.executable, "-c", code], env={**os.environ, "TORCHINDUCTOR_COMPILE_THREADS": "2"}, check=True)
+
+
+@pytest.mark.parametrize(
+    ("platform", "available", "built"),
+    [("RocmPlatform", True, True), ("RocmPlatform", False, False), ("CudaPlatform", True, False)],
+)
+def test_a_worker_builds_the_compile_pool_before_it_touches_the_model(platform, available, built):
+    # a model can compile at load, and the first compile builds the pool under inductor's defaults
+    code = f"""
+from types import SimpleNamespace
+
+import torch
+from torch._inductor.async_compile import AsyncCompile
+
+from mstar import platforms
+from mstar.platforms import compile as platform_compile
+from mstar.worker.engine_manager import EngineManager
+
+
+class ModelTouched(Exception):
+    pass
+
+
+class Model:
+    def __getattr__(self, name):
+        raise ModelTouched
+
+
+platform_compile.current_platform = platforms.{platform}()
+try:
+    EngineManager.build(
+        node_names={{"node"}}, device=torch.device("cpu"), model_config={{}}, parallel_groups=None,
+        transfer_engine_info=None, model=Model(), graph_runtime=None,
+        device_capability=SimpleNamespace(is_available={available}),
+        conductor_digests={{}},
+    )
+except ModelTouched:
+    pass
+assert AsyncCompile.process_pool.cache_info().currsize == {int(built)}
+if {built}:
+    pool = AsyncCompile.process_pool()
+    assert pool.timer is None, "the pool would still quiesce"
+    pool.shutdown()
+"""
+    subprocess.run([sys.executable, "-c", code], env={**os.environ, "TORCHINDUCTOR_COMPILE_THREADS": "2"}, check=True)

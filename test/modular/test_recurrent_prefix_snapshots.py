@@ -24,8 +24,14 @@ from mstar.engine.resources.kv import manager as manager_mod
 from mstar.engine.resources.kv.config import KVSpec, PagedKVConfig, opening_prefix_caches
 from mstar.engine.resources.kv.keys import chain
 from mstar.engine.resources.kv.manager import KVManager
-from mstar.engine.resources.linear_attn.config import LinearAttnConfig, LinearAttnSpec, LinearAttnVariant
+from mstar.engine.resources.linear_attn.config import (
+    LinearAttnBackend,
+    LinearAttnConfig,
+    LinearAttnSpec,
+    LinearAttnVariant,
+)
 from mstar.engine.resources.linear_attn.gdn import GDNManager
+from mstar.engine.resources.linear_attn.gdn_kernels import FlashInferGDNKernels
 from mstar.engine.resources.recurrent.config import (
     DeltaNetGeometry,
     RecurrentBlockConfig,
@@ -380,8 +386,11 @@ def _specs(prefix_slots: int) -> dict[str, NodeResourceSpec]:
             page_size=PAGE, prefix_cache_salt="a salt", prefix_cache_tp=True,
         )),
         "state": RecurrentStateSpec(resource_key="state", nodes={"LLM"}, config=state),
+        # FlashInfer's kernels keep the state checkpoints these cases open caches over.
+        # Under AUTO an AMD GPU picks AITER's, which refuse them, so the node stays shut
+        # (test_the_engine_keeps_a_node_shut_over_a_resource_that_refuses_to_restore).
         "gdn": LinearAttnSpec(resource_key="gdn", nodes={"LLM"}, config=LinearAttnConfig(
-            recurrent_state="state", variant=LinearAttnVariant.GDN,
+            recurrent_state="state", variant=LinearAttnVariant.GDN, backend=LinearAttnBackend.FLASHINFER,
         )),
     }
 
@@ -435,8 +444,9 @@ def _pool_specs(
             num_layers=1, blocks={"state": RecurrentBlockConfig(shape=(3,), dtype=torch.float32)},
             max_slots=4, prefix_slots=prefix_slots, kv_cache=kv_cache,
         )),
+        # pinned as in _specs: AUTO on an AMD GPU refuses the checkpoints
         LinearAttnSpec(resource_key=f"gdn{suffix}", nodes=nodes, config=LinearAttnConfig(
-            recurrent_state=f"state{suffix}", variant=LinearAttnVariant.GDN,
+            recurrent_state=f"state{suffix}", variant=LinearAttnVariant.GDN, backend=LinearAttnBackend.FLASHINFER,
         )),
     ]
 
@@ -525,6 +535,87 @@ def test_a_keyed_node_loads_with_a_recurrent_pool_and_the_resource_over_it():
     assert not list(_unskippable_resources(list(specs.values()), _Keyed())), (
         "a recurrent pool and the resource over it were refused, though the pool restores from snapshots"
     )
+
+
+def _seed(prefill_rewrites: bool) -> RecurrentStateSpec:
+    """The pool the contract builds for a Value beside `_specs`'s, which nothing updates (MTP's draft seed): with
+    ``prefill_rewrites`` each prompt's last step writes it whole, so a hit restores nothing of it."""
+    from mstar.engine.state import Entry, TensorType, Value
+    from mstar.engine.state.adapters import build_specs
+
+    seed = Value("seed", nodes={"LLM"}, layers=frozenset({0}), prefill_rewrites=prefill_rewrites,
+                 entry=Entry(tensors={"token": TensorType((), dtype=torch.long)}))
+    (spec,) = build_specs([seed])
+    assert isinstance(spec, RecurrentStateSpec) and spec.config.prefill_rewrites == prefill_rewrites
+    return spec
+
+
+@pytest.mark.parametrize("prefill_rewrites", [True, False])
+def test_a_value_each_prompt_rewrites_keeps_no_cache_shut(prefill_rewrites):
+    """A pool without snapshots keeps every cache on its node shut and refuses a keyed node at load: a hit would skip
+    tokens its state saw. A Value that declares ``prefill_rewrites`` needs nothing restored, so the node's caches
+    open beside it and the node loads."""
+    specs = {**_specs(prefix_slots=2), "seed": _seed(prefill_rewrites)}
+    assert specs["seed"].restores_prefix is not prefill_rewrites
+    opened = opening_prefix_caches(specs.values(), {"LLM": 1}, checkpoint_named=False)
+    problems = list(_unskippable_resources(list(specs.values()), _Keyed()))
+    if prefill_rewrites:
+        assert opened == {"kv", "state"}
+        assert not problems
+    else:
+        assert opened == set(), "a hit would skip the steps that wrote the seed"
+        assert len(problems) == 1 and "'seed' cannot serve a request" in problems[0], problems
+
+
+@pytest.mark.parametrize("fields, cause", [
+    ({"max_len": 4, "rewritable": False}, "only a Value"),
+    ({"updates": "conv"}, "an update reads the version before it"),
+    ({"largest": {"n": 2}}, "a sized Value"),
+])
+def test_prefill_rewrites_is_refused_where_a_hit_would_need_the_skipped_steps(fields, cause):
+    from mstar.engine.state import Array, CausalConv, Entry, Size, TensorType
+
+    tensors = {"conv": TensorType((4, 3), dtype=torch.float32)}
+    if "largest" in fields:
+        tensors = {"conv": TensorType((Size("n"), 3), dtype=torch.float32)}
+    if "updates" in fields:
+        fields = {**fields, "updates": {"conv": CausalConv()}}
+    declared = {"max_len": 1, "rewritable": True, **fields}
+    with pytest.raises(ValueError, match=cause):
+        Array("seed", nodes={"LLM"}, layers=frozenset({0}), entry=Entry(tensors=tensors), prefill_rewrites=True,
+              **declared)
+
+
+def test_prefill_rewrites_value_refuses_mid_prefill_read():
+    """A prefill_rewrites Value is written by a prompt's last step, so a read on a row still mid-prefill
+    (in ``chunk_tokens_after``) is refused rather than reading stale or zeroed state."""
+    from mstar.engine.state import ArrayStep, Entry, TensorType, Value
+    from mstar.engine.state.adapters import build_specs, node_handles
+    from mstar.model.submodule_base import SubmoduleStep
+
+    seed = Value("seed", nodes={"LLM"}, layers=frozenset({0}), prefill_rewrites=True,
+                 entry=Entry(tensors={"token": TensorType((), dtype=torch.long)}))
+    (spec,) = build_specs([seed])
+    pool = RecurrentStatePool(torch.device("cpu"), spec.config, name="seed")
+    handle = node_handles(SimpleNamespace(declare_state=lambda: [seed]), "LLM", {"seed": pool})["seed"]
+
+    step = SubmoduleStep(segments=[Segment("r", "main", 2)], state={"seed": ArrayStep()})
+    step.set_ctx(StepContext(request_ids=("r",), graph_walk="prefill_text", slot=0, capture=False,
+                             chunk_tokens_after={"r": 4}))
+    handle.begin_step(step)
+    with pytest.raises(ValueError, match="mid-prefill"):
+        handle.read(0)
+    handle.end_step(step)
+
+    step2 = SubmoduleStep(segments=[Segment("r", "main", 1)], state={"seed": ArrayStep()})
+    step2.set_ctx(StepContext(request_ids=("r",), graph_walk="decode", slot=0, capture=False))
+    pool.ingest_request("r", None)
+    rstep = RecurrentStep(segments=(Segment("r", "main", 1),))
+    pool.admit(rstep, step2.ctx)
+    pool.plan(rstep, step2.ctx)
+    handle.begin_step(step2)
+    assert handle.read(0).fields["token"].shape == (1,)
+    handle.end_step(step2)
 
 
 def test_a_keyed_node_refuses_a_pool_whose_backend_writes_no_snapshots():
@@ -965,6 +1056,7 @@ def _gdn() -> tuple[GDNManager, list[tuple]]:
         ),
         geometry=DeltaNetGeometry(num_k_heads=1, num_v_heads=1, head_k_dim=2, head_v_dim=2, conv_kernel_size=2),
         num_layers=1, state_dtype=torch.float32, has_sink=True, device=torch.device("cpu"),
+        kernels=FlashInferGDNKernels(sm_scale=None, qk_l2norm=True, has_sink=True),
     )
     gdn.bind_dependencies({"state": _StubKeyedWalks({WALK})})
     gdn.build_accelerator_graph_buffers([], max_bs=1, max_seq_len=8 * PAGE)
@@ -1006,3 +1098,13 @@ def test_an_eager_prefill_writes_the_checkpoint_buffer_the_graphs_share():
     _plan_gdn(gdn, WALK, 2 * PAGE, captured=True)
     _plan_gdn(gdn, WALK, 6 * PAGE, snapshots=(SnapshotTarget(0, 5 * PAGE, 1),))
     assert plans[1][5] is plans[0][5], "the eager step allocated checkpoints of its own"
+
+
+@pytest.mark.parametrize("refusal", [None, "the kernels keep no state checkpoints"])
+def test_the_engine_keeps_a_node_shut_over_a_resource_that_refuses_to_restore(monkeypatch, refusal):
+    """The same refusal from the spec, before any resource is built: the GDN layer over the pool
+    can't restore a hit, so the pool and the KV cache on its node both stay shut."""
+    specs = _specs(2)
+    monkeypatch.setattr(LinearAttnSpec, "restore_refusal", lambda self: refusal)
+    opened = opening_prefix_caches(specs.values(), {"LLM": 1}, checkpoint_named=True)
+    assert opened == (set() if refusal else {"kv", "state"})

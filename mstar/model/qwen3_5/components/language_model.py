@@ -111,11 +111,15 @@ class Qwen3_5Attention(Attention):
         """Interleaved 3D MRoPE over the partial rotary dim."""
         return apply_partial_mrope(q, k, self.rope_cache.cos, self.rope_cache.sin)
 
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    def _project(
+        self, hidden_states: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor, torch.Tensor]:
+        """q (normed and rotated), the output gate (None without one), k (normed and rotated) and v, by head."""
         num_tokens = hidden_states.shape[0]
         q_dim = self.num_heads * self.head_dim * (2 if self.output_gate else 1)
         kv_dim = self.num_kv_heads * self.head_dim
         q, k, v = self.qkv_proj(hidden_states).split([q_dim, kv_dim, kv_dim], dim=-1)
+        gate = None
         if self.output_gate:
             q, gate = torch.chunk(
                 q.view(num_tokens, self.num_heads, self.head_dim * 2), 2, dim=-1,
@@ -126,10 +130,38 @@ class Qwen3_5Attention(Attention):
         v = v.view(num_tokens, self.num_kv_heads, self.head_dim)
         q, k = self._apply_qk_norm(q, k)
         q, k = self._apply_rope(q, k)
-        out = add_read(self.state, self.layer, q, k=k, v=v).reshape(num_tokens, self.num_heads * self.head_dim)
-        if self.output_gate:
+        return q, gate, k, v
+
+    def _output(self, out: torch.Tensor, gate: torch.Tensor | None) -> torch.Tensor:
+        num_tokens = out.shape[0]
+        out = out.reshape(num_tokens, self.num_heads * self.head_dim)
+        if gate is not None:
             out = out * torch.sigmoid(gate.reshape(num_tokens, -1))
         return self.o_proj(out)
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        q, gate, k, v = self._project(hidden_states)
+        return self._output(add_read(self.state, self.layer, q, k=k, v=v), gate)
+
+    def forward_block_row(
+        self, hidden_states: torch.Tensor, row: int, block: int, rows: dict[str, torch.Tensor],
+    ) -> torch.Tensor:
+        """One query per request at ``row`` of the step's verify block: ``hidden_states`` ``(N, hidden)``, the rotary
+        tables the row's. The step plans ``block`` causal rows per request; the others attend with zero queries,
+        and every row's K/V goes in as a scratch add from ``rows``, this step's rows so far (those past ``row`` are
+        zero, and the next pass or the step's kept add overwrites them). Returns ``(N, hidden)``."""
+        n = hidden_states.shape[0]
+        q, gate, k, v = self._project(hidden_states)
+        k_rows = rows.setdefault("k", k.new_zeros(n, block, *k.shape[1:]))
+        v_rows = rows.setdefault("v", v.new_zeros(n, block, *v.shape[1:]))
+        k_rows[:, row] = k
+        v_rows[:, row] = v
+        q_rows = q.new_zeros(n, block, *q.shape[1:])
+        q_rows[:, row] = q
+        out = add_read(
+            self.state, self.layer, q_rows.flatten(0, 1), k=k_rows.flatten(0, 1), v=v_rows.flatten(0, 1), keep=False,
+        )
+        return self._output(out.view(n, block, *out.shape[1:])[:, row], gate)
 
 
 def _norm(config: Qwen3_5Config) -> RMSNorm:
@@ -273,6 +305,12 @@ class Qwen3_5ForCausalLM(nn.Module):
         if config.tie_word_embeddings:
             # PEFT adapts the head and the embedding apart even when they share a weight
             self.lm_head.weight = self.model.embed_tokens.weight
+        # the checkpoint's MTP layer, built only for a node that drafts with it
+        self.mtp = None
+        if config.mtp_num_draft_tokens:
+            from mstar.model.qwen3_5.components.mtp import Qwen3_5MTP
+
+            self.mtp = Qwen3_5MTP(config, self.model.comm_group)
         # the node's sequence shard, which brackets the layer stack (`bind_state`)
         self.shard = None
 
@@ -281,12 +319,17 @@ class Qwen3_5ForCausalLM(nn.Module):
         self.shard = handles.get(LLM_SHARD)
 
     def checkpoint_rules(self):
-        """How the checkpoint's text tower lands here (the MTP head and the vision tower
-        dropped), for its weight loader and for LoRA adapters."""
+        """How the checkpoint's text tower lands here (the vision tower dropped, and the MTP
+        layer unless this model drafts with it), for its weight loader and for LoRA adapters."""
         from mstar.model.loader import CheckpointRules
-        from mstar.model.qwen3_5.weight_loader import _STACKED_PARAMS, qwen3_5_name_remapper
+        from mstar.model.qwen3_5.weight_loader import (
+            _STACKED_PARAMS,
+            qwen3_5_mtp_name_remapper,
+            qwen3_5_name_remapper,
+        )
 
-        return CheckpointRules(stacked_params=tuple(_STACKED_PARAMS), remap=qwen3_5_name_remapper)
+        remap = qwen3_5_name_remapper if self.mtp is None else qwen3_5_mtp_name_remapper
+        return CheckpointRules(stacked_params=tuple(_STACKED_PARAMS), remap=remap)
 
     # The decoder contract `SampledTokenDecoder` drives (as `Qwen3DenseLM`).
 

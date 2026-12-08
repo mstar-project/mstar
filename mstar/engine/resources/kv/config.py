@@ -168,6 +168,10 @@ class PagedKVConfig(KVConfig):
     # MLA only: the latent is ``[ckv (kv_lora_rank) | kpe (qk_rope_head_dim)]``
     kv_lora_rank: int | None = None
     qk_rope_head_dim: int | None = None
+    # how far past its own position an entry reads tokens (`Array.lookahead`): the prefix index names each
+    # page by the key through the last token its entries read (`keys.page_names`), so a hit takes a page
+    # only from a request whose tokens agree that far
+    lookahead: int = 0
     # MLA: whether num_qo_heads was given. Unset it defaults to the one latent KV head, which
     # the attention backend would plan; a cache only stored (index keys) needs no query heads
     qo_heads_given: bool = field(default=False, init=False, repr=False, compare=False)
@@ -197,7 +201,7 @@ class PagedKVConfig(KVConfig):
 
     def _check_sizes(self) -> None:
         check_sizes({"max_seq_len": self.max_seq_len, "max_num_pages": self.max_num_pages})
-        check_sizes({"cpu_offload_pages": self.cpu_offload_pages}, smallest=0)
+        check_sizes({"cpu_offload_pages": self.cpu_offload_pages, "lookahead": self.lookahead}, smallest=0)
         if self.page_size is not None:
             check_sizes({"page_size": self.page_size})
 
@@ -893,17 +897,20 @@ def instance_size(spec: NodeResourceSpec, instance: Mapping[str, int]) -> int:
 def unrestorable(specs: Mapping[str, NodeResourceSpec], opened: Collection[str]) -> list[NodeResourceSpec]:
     """The resources that can't restore what a hit skips while ``opened`` open:
     those that set `NodeResourceSpec.restores_prefix` and keep no open cache of
-    their own, unless they are over open caches that restore. Each keeps every
-    cache on its nodes shut. A dependency that plans from the step a hit trimmed
+    their own, unless they are over open caches that restore, and those that
+    refuse outright (`restore_refusal`). Each keeps every cache on its nodes shut.
+    A dependency that plans from the step a hit trimmed
     (``prefix_skip_safe``, a sequence shard's say) holds nothing to restore."""
     def held(spec: NodeResourceSpec) -> set[str]:
         return {dep for dep in spec.depends_on() if not specs[dep].resource_class.prefix_skip_safe}
 
     return [
         spec for spec in specs.values()
-        if spec.restores_prefix and spec.resource_key not in opened and not (
-            (deps := held(spec)) and all(dep in opened and specs[dep].restores_prefix for dep in deps)
-        )
+        if spec.restores_prefix and (spec.restore_refusal() is not None or (
+            spec.resource_key not in opened and not (
+                (deps := held(spec)) and all(dep in opened and specs[dep].restores_prefix for dep in deps)
+            )
+        ))
     ]
 
 
@@ -1040,7 +1047,10 @@ class KVSpec(NodeResourceSpec):
             return None
         from mstar.engine.resources.kv.routing import KVRoutingMirror
 
-        return KVRoutingMirror(ctx.num_replicas, self.config.num_units, self.config.tokens_per_page, labels)
+        return KVRoutingMirror(
+            ctx.num_replicas, self.config.num_units, self.config.tokens_per_page, labels,
+            lookahead=self.config.lookahead,
+        )
 
     def derive(self, specs: Mapping[str, NodeResourceSpec]) -> list[str]:
         # the attentions over a pool decide what it keeps, and their module imports this one

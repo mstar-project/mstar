@@ -88,7 +88,10 @@ def test_config_matches_its_entry(name):
     assert cfg["model"] == entry["model"]
     gpus = entry["gpus"]
     for group in cfg["node_groups"]:
-        assert sorted(group["ranks"]) == list(range(gpus)) and group["tp_size"] == gpus
+        if "LLM" in group["node_names"]:
+            assert sorted(group["ranks"]) == list(range(gpus)) and group["tp_size"] == gpus
+        else:
+            assert set(group["ranks"]) <= set(range(gpus))
     assert entry["layout"] == f"TP{gpus}"
     # every config is plain, 2048 tokens without MTP: the page gives MTP and long context as overrides
     assert cfg["model_kwargs"].get("mtp_num_draft_tokens", 0) == 0

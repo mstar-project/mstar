@@ -721,6 +721,13 @@ class StepPipeline:
         self._teardown(self.in_flight_rids.union(referenced_rids))
         node, walk = batch.node_name, batch.graph_walk
         batch_ids = set(batch.request_to_worker_graph)
+        # A request holding a verify correction not due yet can't be moved, so every held one applies first.
+        if self.engine_manager.get_engine(node).apply_held_corrections(node) & batch_ids:
+            # The refused admit counted entries its own rows won't keep: the batch, back in its queue, asks again for
+            # what it needs now, and a refusal then makes room for that. Another request's correction says nothing of
+            # what this batch needs, and every running request holds one at lag 2. Every rank held the same
+            # corrections, so every rank returns here.
+            return
         if not self.lockstep.follows(node) and self.preemption.preempt(node_batch):
             return
         self.admission.relieve(

@@ -249,8 +249,8 @@ def test_scalars_are_read_by_slot_after_a_displacement_and_a_reload(drawn, ingra
     displaced = []
     take = node.planner._displace
 
-    def spy(n, settled):
-        out = take(n, settled)
+    def spy(n, settled, held_rids=frozenset()):
+        out = take(n, settled, held_rids)
         displaced.append(n)
         return out
 
