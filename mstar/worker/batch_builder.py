@@ -242,16 +242,29 @@ class FIFOBatchBuilder(BaseBatchBuilder):
             chain_group = group_of(c.continuing[0])
         # every row fits: the chain's group, else the first row's
         group = _NO_GROUP if ordered else chain_group
+        step = None if c.one_walk is not None else _Composition(c)
+        cap = c.walk_caps.get(c.one_walk) if step is None else None
         if group_of is not None and c.group_order and not c.continuing:
             # Scan in group priority order (stable, so ties keep arrival/backlog
             # order) so a narrower/higher-priority group parked behind older rows
-            # still sets the step's group.
+            # still sets the step's group. A backlog that already fills a step
+            # keeps priority over fresh arrivals so wide groups can't starve.
             rank = {key: i for i, key in enumerate(c.group_order)}
             groups = {rid: group_of(rid) for rid in rows}
-            rows.sort(key=lambda rid: rank.get(groups[rid], len(c.group_order)))
+            backlog_fills = False
+            if cap is not None and len(c.backlog) >= cap:
+                by_group: dict[Any, int] = {}
+                for rid in c.backlog:
+                    g = groups[rid]
+                    by_group[g] = by_group.get(g, 0) + 1
+                backlog_fills = any(cnt >= cap for cnt in by_group.values())
+            if backlog_fills:
+                backlog_sorted = sorted(c.backlog, key=lambda rid: rank.get(groups[rid], len(c.group_order)))
+                queued_sorted = sorted(c.queued, key=lambda rid: rank.get(groups[rid], len(c.group_order)))
+                rows = [*backlog_sorted, *queued_sorted]
+            else:
+                rows.sort(key=lambda rid: rank.get(groups[rid], len(c.group_order)))
             group_of = groups.__getitem__
-        step = None if c.one_walk is not None else _Composition(c)
-        cap = c.walk_caps.get(c.one_walk) if step is None else None
         taken: list[int] = []
         held_back: set[int] = set()
         for rid in rows:

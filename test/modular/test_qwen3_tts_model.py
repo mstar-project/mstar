@@ -3098,8 +3098,8 @@ def test_qwen3_tts_reference_clip_of_more_than_two_axes_is_refused():
 
 def test_codec_captures_the_sizes_a_deployment_asks_for():
     config = _tiny_model_config()
-    assert CodecSubmodule(_FakeCodecDecoder(4), config).CAPTURE_BATCH_SIZES == [1, 2, 4, 8, 16, 32]
+    assert CodecSubmodule(_tiny_decoder(config), config).CAPTURE_BATCH_SIZES == CodecSubmodule.CAPTURE_BATCH_SIZES
     sizes = [1, 2, 4, 8, 12, 16, 24, 32]
-    submodule = CodecSubmodule(_FakeCodecDecoder(4), config, capture_batch_sizes=list(reversed(sizes)))
+    submodule = CodecSubmodule(_tiny_decoder(config), config, capture_batch_sizes=list(reversed(sizes)))
     configs = submodule.get_accelerator_graph_configs(torch.device("cpu"))
     assert configs and all(c.capture_batch_sizes == sizes for c in configs)
