@@ -242,15 +242,34 @@ def test_a_routed_decode_row_is_its_token_and_nothing_else(thinker, walk, token)
     assert row.input_embeds is None and row.custom_pos_ids is None, "the graph builds both"
 
 
-def test_both_decode_captures_take_ids():
+def _capture_configs(batch_sizes=None):
     thinker = ThinkerSubmodule(_Body(), SimpleNamespace(
         im_end_token_id=EOS, thinker_head_dim=128, thinker_hidden_size=HIDDEN,
         thinker_text=SimpleNamespace(rope_theta=1e6),
         vision=SimpleNamespace(deepstack_visual_indexes=[]),
+        thinker_capture_batch_sizes=batch_sizes,
     ))
-    configs = {
+    return {
         config.capture_graph_walk: config for config in thinker.get_accelerator_graph_configs(torch.device("cpu"))
     }
+
+
+@pytest.mark.parametrize("batch_sizes,vision", [
+    (None, [1, 4, 16, 32, 64, 128]),
+    ([1, 2, 4, 8, 24], [1, 4, 24]),
+])
+def test_every_ladder_ends_at_the_deployments_batch_cap(batch_sizes, vision):
+    """The top of each ladder is the batch cap of the walks it replays, and a
+    mixed step replays the prefill or vision captures with its decode rows."""
+    configs = _capture_configs(batch_sizes)
+    ladder = batch_sizes or ThinkerSubmodule.CAPTURE_BATCH_SIZES
+    for walk in (*DECODE_WALKS, "prefill_text"):
+        assert configs[walk].capture_batch_sizes == ladder
+    assert configs["prefill_vision"].capture_batch_sizes == vision
+
+
+def test_both_decode_captures_take_ids():
+    configs = _capture_configs()
     for walk in DECODE_WALKS:
         row = configs[walk].single_request_inputs
         assert row.input_ids.shape == (1,) and row.input_embeds is None and row.custom_pos_ids is None
