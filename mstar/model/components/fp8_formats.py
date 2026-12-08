@@ -15,8 +15,8 @@ from mstar.utils.fp8_block import quantize_fp8_block_weight
 
 
 class Fp8BlockFormat(LinearFormat):
-    """The kernels take a bf16 activation and, past a few tokens, quantize it per 128 columns themselves, so a
-    declared input range doesn't apply."""
+    """``input_amax`` doesn't apply: the kernels take a bf16 activation, and the block-scaled GEMMs quantize it per
+    128 columns themselves."""
 
     name = "fp8_block"
     buffers = ("weight", "weight_scale_inv")
@@ -30,11 +30,12 @@ class Fp8BlockFormat(LinearFormat):
 
     def check(self, out_features: int, in_features: int, dtype: torch.dtype) -> None:
         if dtype != torch.bfloat16:
-            raise ValueError(f"{self.name} replaces a bf16 GEMM; this linear's weight is {dtype}")
+            raise ValueError(f"{self.name} replaces a bf16 GEMM, and this linear's weight is {dtype}")
         bn, bk = self.block
         if out_features % bn or in_features % bk:
             raise ValueError(
-                f"{self.name} needs N a multiple of {bn} and K of {bk}; this linear is {out_features} x {in_features}"
+                f"{self.name} needs N a multiple of {bn} and K a multiple of {bk}, and this linear is "
+                f"{out_features} x {in_features}"
             )
 
     def quantize_weight(self, weight, input_amax):
@@ -43,8 +44,8 @@ class Fp8BlockFormat(LinearFormat):
         return {"weight": q, "weight_scale_inv": scale_inv}
 
     def linear(self, x, weight, weight_scale_inv):
-        # The op's kernels read the weight as uint8, the container `Fp8Linear` keeps it in. Its w8a16 kernel fills a
-        # masked load with 0 before the bitcast to e4m3, which doesn't compile on an e4m3 pointer.
+        # A uint8 view, the container `Fp8Linear` keeps the weight in. The op's w8a16 kernel fills a masked load with 0
+        # before its bitcast to e4m3, which doesn't compile on an e4m3 pointer.
         return fp8_block_linear(x, weight.view(torch.uint8), weight_scale_inv, self.block)
 
 

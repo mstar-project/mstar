@@ -85,9 +85,9 @@ def _target_dtypes(module: torch.nn.Module, precision: NodePrecision, at: str | 
 
     A tensor already in a quantized dtype (fp8, fp4: below 16 bits) is left out:
     a quant pass or a pre-quantized checkpoint put it there with its scales, and
-    a cast would undo it. So is every tensor a module names in
-    ``quantized_tensors()``: a quantized weight's fp32 scales are 32 bits, and a
-    cast would break them just the same."""
+    a cast would undo it. So is every tensor a module lists in
+    ``quantized_tensors()``, since a quantized weight's fp32 scales are 32 bits
+    wide and a cast would round them."""
     islands = fp32_names(module, precision.fp32_modules, at)
 
     def pinned(name: str) -> bool:

@@ -360,8 +360,8 @@ def quantize_linears(module: nn.Module, selection: LinearSelection) -> list[str]
 
 
 class AppliedLinears(NamedTuple):
-    """What `quantize_at_load` replaced, and under a step schedule the schedule and the bf16 copy its bf16 steps run.
-    Both are None when nothing was replaced, since every step is then bf16."""
+    """What `quantize_at_load` replaced, and, under a step schedule, the schedule and the bf16 copy that runs its bf16
+    steps. Both are None when nothing was replaced, since every step is then bf16."""
 
     names: tuple[str, ...]
     steps: StepDtypes | None

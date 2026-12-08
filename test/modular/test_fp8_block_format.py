@@ -52,7 +52,7 @@ def test_a_blocks_largest_value_takes_e4m3s_top_and_a_zero_block_stays_zero():
 
 
 @pytest.mark.parametrize(("n", "k", "dtype", "match"), [
-    (3072, 3000, torch.bfloat16, "K of 128"),
+    (3072, 3000, torch.bfloat16, "K a multiple of 128"),
     (3000, 3072, torch.bfloat16, "N a multiple of 128"),
     (3072, 3072, torch.float32, "replaces a bf16 GEMM"),
 ])
