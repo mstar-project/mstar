@@ -591,20 +591,53 @@ def test_qwen3_5_on_sp_ranks_runs_with_its_kv_positions_placed_over_them(tp, pla
     recurrent layers follow by Ulysses (at a TP size leaving their heads two SP ranks' worth).
     Over KV stored by head it splits only where the deployment opts into Ulysses, which no GPU
     has run: refused by default."""
+    model, path = _qwen3_5_on_two_sp_ranks(tp, placed, shard, tmp_path, monkeypatch)
+    if not placed and shard is None:
+        _refused(model, path, r"node 'LLM' runs on 2 SP ranks, and its steps never split")
+        return
+    assert _validate(model, path).worker_graphs
+
+
+@pytest.mark.parametrize("tp, placed, shard, prefix_cache, refused", [
+    (4, True, None, True, False), (2, True, {"exchange": "all_gather"}, True, True),
+    (1, False, {"exchange": "ulysses"}, True, True), (1, False, {"exchange": "ulysses"}, False, False),
+], ids=["copied", "all_gather", "ulysses", "ulysses_cache_off"])
+def test_qwen3_5_on_sp_ranks_keeps_prefix_snapshots_only_where_its_steps_run_copied(
+    tp, placed, shard, prefix_cache, refused, tmp_path, monkeypatch,
+):
+    """A split step writes no prefix snapshots, so a node whose steps split, by position or by head, refuses a
+    pool that keeps them under a cache open over its ranks (prefix_cache_tp), before any worker starts, rather
+    than failing the first keyed prompt long enough to split. Where its steps run copied the pool keeps them,
+    and with the cache shut it keeps none to refuse."""
+    model, path = _qwen3_5_on_two_sp_ranks(
+        tp, placed, shard, tmp_path, monkeypatch,
+        kv={"prefix_cache_tp": True, "prefix_cache": prefix_cache}, state={"prefix_slots": 8},
+    )
+    if refused:
+        _refused(model, path, r"linear attention 'linear_attn''s pool 'gdn_state' keeps prefix snapshots "
+                              r"\(prefix_slots\) .* node 'LLM' splits its steps over 2 SP ranks, which write none")
+        return
+    assert _validate(model, path).worker_graphs
+
+
+def _qwen3_5_on_two_sp_ranks(tp, placed, shard, tmp_path, monkeypatch, kv=None, state=None):
+    """Qwen3.5-27B's shipped config with its LLM on ``tp`` x 2 SP ranks: its KV placed over them where
+    ``placed``, its sequence shard set to ``shard``, and ``kv`` and ``state`` over its KV and GDN pools."""
     config = yaml.safe_load((ROOT / "configs/qwen3_5_27b_tp4.yaml").read_text())
     llm, = (group for group in config["node_groups"] if group["node_names"] == ["LLM"])
     llm.update(ranks=list(range(2 * tp)), tp_size=tp, sp_size=2)
+    resources = config["resources"]
     if placed:
-        config["resources"]["kv_cache"] = {"context_parallel": True}
+        resources["kv_cache"] = {"context_parallel": True}
     if shard is not None:
-        config["resources"]["llm_shard"] = shard
+        resources["llm_shard"] = shard
+    if kv:
+        resources.setdefault("kv_cache", {}).update(kv)
+    if state:
+        resources["gdn_state"].update(state)
     path = tmp_path / "cfg.yaml"
     path.write_text(yaml.safe_dump(config))
-    model = _qwen3_5(config["model"], {}, tmp_path, monkeypatch)
-    if not placed and shard is None:
-        _refused(model, str(path), r"node 'LLM' runs on 2 SP ranks, and its steps never split")
-        return
-    assert _validate(model, str(path)).worker_graphs
+    return _qwen3_5(config["model"], {}, tmp_path, monkeypatch), str(path)
 
 
 class _CfgModel(_Model):
@@ -1092,3 +1125,47 @@ def test_an_sdpa_read_over_a_split_label_is_reported_only_where_the_node_splits(
     # the YAML's exchange turns the split off, so SDPA reads the label whole; the node's other problem remains
     copied = _problems(model, _cfg(tmp_path, groups, resources={**sdpa, "shard": {"exchange": "none"}}))
     assert copied and not any("backend sdpa over labels" in problem for problem in copied), copied
+
+
+def _verifying_gdn():
+    """A GDN Value on ``llm`` that verifies blocks of up to 4 tokens, at a float32 state, beside the KV array its pool
+    takes its keys from, as Qwen3.5's."""
+    import torch
+
+    from mstar.engine.state import (
+        Array,
+        Attend,
+        Causal,
+        CausalConv,
+        Entry,
+        GatedDeltaNet,
+        KVEntry,
+        Read,
+        TensorType,
+        Value,
+    )
+
+    g = DeltaNetGeometry(num_k_heads=2, num_v_heads=4, head_k_dim=8, head_v_dim=8, conv_kernel_size=4)
+    entry = Entry({
+        "state": TensorType((g.num_v_heads, g.head_k_dim, g.head_v_dim), dtype=torch.float32, shard=0),
+        "conv": TensorType((g.conv_dim, g.conv_kernel_size - 1), dtype=None, shard=0),
+    })
+    kv = Array("kv", nodes={"llm"}, layers={1}, entry=KVEntry(heads=2, head_dim=8), max_len=64,
+               reads={"attn": Read(mask=Causal(), op=Attend(q_heads=2))})
+    return [kv, Value("gdn", nodes={"llm"}, layers={0}, entry=entry,
+                      updates={"conv": CausalConv(), "lin": GatedDeltaNet(qk_l2norm=True)}, verify_span=4)]
+
+
+@pytest.mark.parametrize("group, resources, refusal", [
+    ({"ranks": [0, 1], "tp_size": 2}, {}, "the node runs on 2 ranks"),
+    ({"ranks": [0]}, {"state_dtype": "bfloat16"}, "the pool stores the state in torch.bfloat16"),
+], ids=["ranks", "state_dtype"])
+def test_a_gdn_value_that_verifies_is_refused_what_its_rerun_cant_run_at_validation(group, resources, refusal,
+                                                                                   tmp_path):
+    """The node's ranks and a state_dtype follow from the YAML, so validation refuses them before a worker loads
+    weights, where the resource's bind used to be the first to."""
+    model = _StateModel(_verifying_gdn(), tp_enabled_nodes=["llm"], kv_labels={"kv": {"main": KVLabel()}})
+    pool = {"max_slots": 8}
+    cfg = _cfg(tmp_path, [{"node_names": ["llm"], **group}], resources={"gdn": {**pool, **resources}})
+    _refused(model, cfg, "^" + re.escape(f"Array 'gdn': verify_span 4, and {refusal}"))
+    assert _validate(model, _cfg(tmp_path, resources={"gdn": pool})).worker_graphs, "one rank at float32 validates"

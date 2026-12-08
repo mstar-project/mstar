@@ -33,48 +33,38 @@ def _force_cpu_flashinfer(monkeypatch):
 
 from mstar.engine.resources import StepContext  # noqa: E402
 from mstar.engine.resources.attn.flashinfer_mla import flashinfer_mla_supports  # noqa: E402
+from mstar.engine.resources.dsa.config import INDEX_PLANES  # noqa: E402
 from mstar.engine.resources.dsa.manager import DSAManager  # noqa: E402
-from mstar.model.glm52._testing import build_cpu_resources, install_cpu_rope  # noqa: E402
+from mstar.engine.resources.dsa.prefill import EAGER_PREFILL_KEY, PREFILL_CHUNK_TOKENS  # noqa: E402
+from mstar.engine.state import sample  # noqa: E402
+from mstar.engine.state.analysis import state_declaration_problems  # noqa: E402
 from mstar.model.glm52.components.attention import Glm52MLAAttention  # noqa: E402
 from mstar.model.glm52.components.causal_lm import Glm52ForCausalLM  # noqa: E402
 from mstar.model.glm52.config import (  # noqa: E402
-    ATTN_RESOURCE,
-    DSA_RESOURCE,
-    KV_RESOURCE,
-    POS_RESOURCE,
-    SAMPLER_RESOURCE,
+    ATTN,
+    INDEX_KEYS,
+    KV,
+    SAMPLER,
     Glm52ModelConfig,
 )
 from mstar.model.glm52.glm52_model import Glm52Model  # noqa: E402
 from mstar.model.glm52.submodules import Glm52LLMSubmodule  # noqa: E402
-from mstar.model.submodule_base import ARNodeInputs, ModelInputsFromEngine  # noqa: E402
+from mstar.model.glm52.tests.testing import (  # noqa: E402
+    POSITIONS,
+    bind_cpu_state,
+    build_cpu_resources,
+    close_step,
+    index_topk,
+    install_cpu_rope,
+    open_step,
+)
+from mstar.model.submodule_base import (  # noqa: E402
+    EMPTY_INPUT_METADATA,
+    ARNodeInputs,
+    ModelInputsFromEngine,
+    engine_step,
+)
 from mstar.model.utils import process_weights_after_loading  # noqa: E402
-
-
-def test_cleanup_request_drops_the_request_state():
-    """Retirement leaves NO per-request growth: the engine's request removal calls
-    cleanup_request on every managed submodule, which drops the MTP counters and the MTP token
-    budget (the index keys are the DSA resource's, which remove_request drops)."""
-    sub = object.__new__(Glm52LLMSubmodule)
-    sub.config = Glm52ModelConfig.reduced()
-    sub.request_states = {}
-    sub._mtp_emitted = {"r0": 7}
-    sub._mtp_checked = {"r0": 7}
-    sub._mtp_max_tokens = {"r0": 32}
-    sub._mtp_ignore_eos = {"r0": False}
-    sub._mtp_pending, sub._mtp_verdict, sub._mtp_trimmed = {"r0": (3, 0, 0)}, {"r0": ()}, {"r0": 3}
-    sub._mtp_slot, sub._mtp_free_slots = {"r0": 5}, []
-
-    sub.request_state("r0").add("token_budget", 20)
-    sub.cleanup_request("r0")
-    assert sub.request_states == {}
-    assert sub._mtp_emitted == {}
-    assert sub._mtp_max_tokens == {}
-    assert sub._mtp_ignore_eos == {}
-    assert not (sub._mtp_pending or sub._mtp_verdict or sub._mtp_trimmed or sub._mtp_slot)
-    assert sub._mtp_free_slots == [5]  # the seed slot goes back
-    sub.cleanup_request("r0")  # idempotent, like the base hook
-
 
 # ---------------------------------------------------------------------------
 # preprocess guard, both flag states
@@ -96,6 +86,7 @@ def _make_submodule(config) -> Glm52LLMSubmodule:
 
 def _preprocess(sub, starts, seq_len):
     sub.get_device = lambda: torch.device("cpu")
+    sub.kv = SimpleNamespace(positions=_FakePositions(starts))
     inputs = [
         ARNodeInputs(
             input_ids=torch.zeros(seq_len, dtype=torch.long),
@@ -103,10 +94,7 @@ def _preprocess(sub, starts, seq_len):
         )
         for _ in starts
     ]
-    engine_inputs = SimpleNamespace(
-        request_ids=list(starts),
-        resources={POS_RESOURCE: _FakePositions(starts)},
-    )
+    engine_inputs = SimpleNamespace(request_ids=list(starts))
     return sub.preprocess("prefill", engine_inputs, inputs)
 
 
@@ -133,13 +121,15 @@ def test_guard_flag_on_lifts_cap_to_max_seq_len():
         _preprocess(sub, {"r0": 4096}, seq_len=1)
 
 
-def test_guard_flag_on_prefill_beyond_topk_is_refused_decode_first():
+def test_guard_flag_on_lets_a_prefill_past_topk_through():
+    """The paged DSA path selects for prefill rows too: a prefill past index_topk runs, held to max_seq_len alone."""
     cfg = Glm52ModelConfig()
     cfg.dsa_long_context = True
-    cfg.max_seq_len = 4096  # inside the lifted cap: the topk rule must fire
+    cfg.max_seq_len = 4096
     sub = _make_submodule(cfg)
-    with pytest.raises(RuntimeError, match="decode-only"):
-        _preprocess(sub, {"r0": cfg.index_topk}, seq_len=16)
+    _preprocess(sub, {"r0": cfg.index_topk}, seq_len=16)
+    with pytest.raises(RuntimeError, match="max_seq_len"):
+        _preprocess(sub, {"r0": cfg.max_seq_len - 8}, seq_len=16)
 
 
 # ---------------------------------------------------------------------------
@@ -160,8 +150,20 @@ def test_model_kwarg_dsa_long_context():
 
     with pytest.raises(ValueError, match="mla_absorb"):
         Glm52Model(model_path_hf="", config_variant="reduced", dsa_long_context=True)
-    with pytest.raises(ValueError, match="mutually exclusive"):
-        Glm52Model(model_path_hf="", dsa_long_context=True, mtp_num_draft_tokens=2)
+    # under MTP the keys verify with the latents, a plane for the MTP layer too, whose seed pass selects
+    mtp = Glm52Model(model_path_hf="", dsa_long_context=True, mtp_num_draft_tokens=2)
+    assert state_declaration_problems(mtp) == []
+    declared = {each.name: each for each in mtp.declare_state()}
+    assert declared[INDEX_KEYS].verify_span == declared[KV].verify_span == 3
+    assert mtp.config.num_hidden_layers in declared[INDEX_KEYS].layers
+
+
+def test_mtp_verifies_its_drafts_on_the_sampler():
+    """The decode step verifies k drafts on the sampler, whose block the latent array's verify span holds."""
+    mtp = Glm52Model(model_path_hf="", mtp_num_draft_tokens=2)
+    (sampler,) = [d for d in mtp.declare_state() if d.name == SAMPLER]
+    assert (sampler.verify, sampler.penalty) == (2, False)
+    assert state_declaration_problems(mtp) == []
 
 
 def test_reduced_variant_grows_trunk_for_mtp():
@@ -182,12 +184,17 @@ def test_reduced_variant_grows_trunk_for_mtp():
         Glm52MTPModule(m.config)  # the SHARED-slot guard no longer fires
 
 
-def test_no_cuda_graphs_when_long_context():
-    cfg = Glm52ModelConfig.reduced()  # would otherwise register 2 configs
-    cfg.dsa_long_context = True
-    sub = _make_submodule(cfg)
-    assert sub.get_accelerator_graph_configs(torch.device("cpu")) == []
-    assert sub.get_piecewise_accelerator_graph_configs(torch.device("cpu"), torch.float32) == {}
+def test_long_context_offers_its_captures_which_the_dsa_resource_can_take():
+    """Long context offers the decode and prefill captures the short context does: the DSA resource keeps the index
+    keys on the latents' pages and plans a captured step into its slot's buffers, so it answers that it can capture.
+    A prefill step past its prompt's first chunk takes a key no capture has (`prefill_capture_key`)."""
+    cfg = _longctx_reduced_cfg(topk=4)
+    sub = Glm52LLMSubmodule(language_model=_build_absorbed_model(cfg, seed=0), config=cfg)
+    walks = {config.capture_graph_walk for config in sub.get_accelerator_graph_configs(torch.device("cpu"))}
+    assert walks == {"decode", "prefill"}
+    resources, _ = build_cpu_resources(cfg)
+    assert resources[INDEX_KEYS].can_capture()
+    assert sub.disable_torch_compile, "an uncaptured long-context step would key the compiled frame on its length"
 
 
 # ---------------------------------------------------------------------------
@@ -243,20 +250,23 @@ class _Driver:
     def __init__(self, sub: Glm52LLMSubmodule, cfg: Glm52ModelConfig, rid="r0", page_size=8):
         self.sub, self.rid = sub, rid
         self.resources, self.runner = build_cpu_resources(cfg, [rid], page_size=page_size)
-        sub.bind_node_resources(self.resources)
+        bind_cpu_state(sub, cfg, self.resources)
 
-    def step(self, walk: str, ids: torch.Tensor) -> torch.Tensor:
-        ar = ARNodeInputs(input_ids=ids, input_seq_len=ids.shape[0])
-        step = self.sub.declare_step(walk, [self.rid], [ar])
-        step.set_ctx(StepContext(request_ids=(self.rid,), graph_walk=walk, slot=0, capture=False))
-        assert self.runner.admit(step).ok
-        self.runner.plan(step)
+    def step(self, walk: str, ids: torch.Tensor, chunk_start: int = 0, chunk_total: int | None = None) -> torch.Tensor:
+        """One step of ``ids``; ``chunk_start`` and ``chunk_total`` make it a chunk of a longer prompt, as the engine's
+        split marks one. The declared step is ``last_step``."""
+        ar = ARNodeInputs(input_ids=ids, input_seq_len=ids.shape[0], chunk_start=chunk_start, chunk_total=chunk_total)
+        step = self.last_step = engine_step(self.sub, graph_walk=walk, request_ids=[self.rid], inputs=[ar])
+        ctx = StepContext(request_ids=(self.rid,), graph_walk=walk, slot=0, capture=False)
+        assert open_step(self.runner, step, ctx).ok
         engine_inputs = ModelInputsFromEngine(
             request_ids=[self.rid], per_request_info={}, resources=self.resources, step=step)
         packed = self.sub.preprocess(walk, engine_inputs, [ar])
         with torch.no_grad():
             logits = self.sub.forward(walk, engine_inputs, **packed)["logits"][0]
-        self.runner.commit(step)
+        # the step's one draw, which forward_batched takes and the logits forward leaves
+        sample(self.sub.sampler, logits)
+        close_step(self.runner, step)
         return logits
 
 
@@ -279,21 +289,21 @@ def _longctx_reduced_cfg(topk):
 def test_declared_step_under_dsa_adds_the_dsa_step():
     cfg = _longctx_reduced_cfg(topk=4)
     sub = Glm52LLMSubmodule(language_model=_build_absorbed_model(cfg, seed=0), config=cfg)
+    bind_cpu_state(sub, cfg, build_cpu_resources(cfg)[0])
     ar = ARNodeInputs(input_ids=torch.tensor([1, 2, 3]), input_seq_len=3)
-    step = sub.declare_step("prefill", ["r0"], [ar])
-    assert set(step.keys()) == {
-        KV_RESOURCE, ATTN_RESOURCE, POS_RESOURCE, SAMPLER_RESOURCE, DSA_RESOURCE}
+    step = engine_step(sub, graph_walk="prefill", request_ids=["r0"], inputs=[ar])
+    assert set(step.steps) == {KV, ATTN, POSITIONS, SAMPLER, INDEX_KEYS}
     assert step.segments[0].span == 3
 
 
 def test_full_to_shared_threading_order(monkeypatch):
-    """Layer 1 (SHARED, no indexer weights) must consume the selection layer
-    0 (FULL) published THIS forward — the IndexShare reuse window."""
+    """Layer 1 (SHARED, no indexer weights) must consume the pick layer 0 (FULL) carried
+    THIS forward — the IndexShare reuse window."""
     cfg = _longctx_reduced_cfg(topk=4)
     model = _build_absorbed_model(cfg, seed=0)
     sub = Glm52LLMSubmodule(language_model=model, config=cfg)
     driver = _Driver(sub, cfg)
-    dsa = driver.resources[DSA_RESOURCE]
+    dsa = driver.resources[INDEX_KEYS]
 
     trace = []
     layer = {}
@@ -303,13 +313,13 @@ def test_full_to_shared_threading_order(monkeypatch):
         return torch.zeros_like(q_nope)
 
     monkeypatch.setattr(DSAManager, "attend", spy)
-    attend_selected = Glm52MLAAttention._attend_selected
+    index_pass = Glm52MLAAttention._index_pass
 
     def tagged(self, *args, **kwargs):
         layer["idx"] = self.layer_idx
-        return attend_selected(self, *args, **kwargs)
+        return index_pass(self, *args, **kwargs)
 
-    monkeypatch.setattr(Glm52MLAAttention, "_attend_selected", tagged)
+    monkeypatch.setattr(Glm52MLAAttention, "_index_pass", tagged)
 
     picks = []
     select = DSAManager.select
@@ -332,32 +342,14 @@ def test_full_to_shared_threading_order(monkeypatch):
     assert trace[0][1] is picks[0]
     assert trace[1][1] is picks[0]
 
-    # FULL layer stored prompt + decode token; SHARED layer stored nothing.
-    assert dsa.keys.tokens("r0", 0) == 5
-    assert dsa.keys.tokens("r0", 1) == 0
-    assert driver.resources[KV_RESOURCE]._streams["r0"]["main"].stored_len == 5
+    # the FULL layer's keys sit on the latents' pages, in a plane of its own; the SHARED layer has none
+    kv = driver.resources[KV]
+    assert kv.kv_cache.aux[INDEX_PLANES].shape[0] == 1
+    assert dsa.current().host.pos == [4]
+    assert kv._streams["r0"]["main"].stored_len == 5
 
     driver.runner.remove_request("r0")
-    assert dsa.keys.tracked_requests() == set()
-
-
-def test_a_layer_built_flag_off_refuses_the_dsa_resource():
-    """Flag-off, no indexer was built or loaded: a FULL layer would pass for SHARED."""
-    cfg = _longctx_reduced_cfg(topk=4)
-    resources, _ = build_cpu_resources(cfg)
-    cfg.dsa_long_context = False
-    attn = Glm52MLAAttention(cfg, layer_idx=0)
-    with pytest.raises(RuntimeError, match="dsa_long_context off"):
-        attn.bind_resources(resources)
-
-
-def test_the_naive_path_refuses_the_dsa_resource():
-    cfg = _longctx_reduced_cfg(topk=4)
-    resources, _ = build_cpu_resources(cfg)
-    cfg.mla_absorb = False
-    attn = Glm52MLAAttention(cfg, layer_idx=0)
-    with pytest.raises(RuntimeError, match="mla_absorb"):
-        attn.bind_resources(resources)
+    assert "r0" not in kv._streams, "the keys free with the request's pages"
 
 
 # ---------------------------------------------------------------------------
@@ -382,11 +374,9 @@ def test_decode_across_topk_prefix_property_and_divergence():
     driver = _Driver(sub, cfg, page_size=4)  # the sparse steps span 3 pages
     assert not flashinfer_mla_supports(cfg.kv_lora_rank, cfg.qk_rope_head_dim)
     sparse_logits = _serve_steps(driver, prompt, decode)
-    dsa = driver.resources[DSA_RESOURCE]
-    assert dsa.keys.tokens("r0", 0) == 3 + len(decode)
-    assert driver.resources[KV_RESOURCE]._streams["r0"]["main"].stored_len == 3 + len(decode)
+    assert driver.resources[KV]._streams["r0"]["main"].stored_len == 3 + len(decode)
     driver.runner.remove_request("r0")
-    assert dsa.keys.tracked_requests() == set()
+    assert "r0" not in driver.resources[KV]._streams
 
     cfg.index_topk = 512  # dense comparator: identity regime end to end
     driver2 = _Driver(sub, cfg, page_size=4)  # fresh cache, same weights
@@ -398,3 +388,144 @@ def test_decode_across_topk_prefix_property_and_divergence():
     for i in range(4, 7):  # decode steps 3..5: beyond topk
         assert not torch.equal(sparse_logits[i], dense_logits[i]), f"step {i}"
         assert torch.isfinite(sparse_logits[i]).all()
+
+
+def _slot_positions(slots, pages, page_size):
+    """Request positions of latent-cache slots, by the request's pages."""
+    where = {int(p): j for j, p in enumerate(pages.tolist())}
+    return [where[int(s) // page_size] * page_size + int(s) % page_size for s in slots]
+
+
+def _masked_reference(cache, pages, page_size, n_keys, picked, query, scale, rank):
+    """Dense MQA over a request's first ``n_keys`` cached latents with every position outside
+    ``picked`` masked; shares no code with dsa/paged.py or sparse_mla."""
+    pos = torch.arange(n_keys)
+    flat = cache[pages[pos // page_size].long(), pos % page_size].float()
+    mask = torch.full((n_keys,), float("-inf"))
+    mask[picked] = 0.0
+    weights = ((query.float() @ flat.T) * scale + mask).softmax(-1)
+    return weights @ flat[:, :rank]
+
+
+def test_decode_past_topk_matches_an_independent_reference(monkeypatch):
+    """Past index_topk the FULL layer picks the reference indexer's top index_topk positions over the keys on the
+    latents' pages, and every layer attends a dense softmax masked to them."""
+    cfg = _longctx_reduced_cfg(topk=4)
+    sub = Glm52LLMSubmodule(language_model=_build_absorbed_model(cfg, seed=0), config=cfg)
+    index_pass, attend = Glm52MLAAttention._index_pass, DSAManager.attend
+    selected, attended = [], []
+
+    def checked_index_pass(self, hidden, q_c, position_ids):
+        picks = index_pass(self, hidden, q_c, position_ids)
+        if self.indexer is not None and picks is not None:
+            dsa = self.index._dsa
+            ctx = dsa.current(self.index.label)
+            n, page = ctx.host.pos[0] + 1, ctx.page_size
+            pos = torch.arange(n)
+            plane_idx = self.index._pool_layer[self.index._layer_id(self.layer)]
+            plane = dsa._need_kv().aux_view(INDEX_PLANES, plane_idx)
+            keys = plane[ctx.pages[pos // page].long(), pos % page]
+            q, w = self.indexer.compute_query(q_c, hidden, position_ids)
+            want = index_topk(q, w, keys, position_ids, ctx.topk)[0]
+            assert sorted(_slot_positions(picks[0, :ctx.topk], ctx.pages, page)) == sorted(want.tolist()), n
+            selected.append(n)
+        return picks
+
+    def checked_attend(self, slots, q_nope, q_pe, latent_layer, sm_scale, label=None):
+        out = attend(self, slots, q_nope, q_pe, latent_layer, sm_scale, label)
+        ctx = self.current(label)
+        n, page = ctx.host.pos[0] + 1, ctx.page_size
+        picked = _slot_positions(slots[0, :ctx.topk], ctx.pages, page)
+        assert len(picked) == ctx.topk < n  # a strict subset of the keys the row sees
+        query = torch.cat([q_nope, q_pe], dim=-1)[0]
+        args = (latent_layer, ctx.pages, page, n)
+        ref = _masked_reference(*args, picked, query, sm_scale, q_nope.shape[-1])
+        torch.testing.assert_close(out[0].float(), ref, rtol=1e-5, atol=1e-5)
+        # discrimination: attending every key the row sees must not match
+        dense = _masked_reference(*args, list(range(n)), query, sm_scale, q_nope.shape[-1])
+        assert not torch.allclose(out[0].float(), dense, rtol=1e-3, atol=1e-3)
+        attended.append(n)
+        return out
+
+    monkeypatch.setattr(Glm52MLAAttention, "_index_pass", checked_index_pass)
+    monkeypatch.setattr(DSAManager, "attend", checked_attend)
+    driver = _Driver(sub, cfg, page_size=4)
+    _serve_steps(driver, torch.tensor([5, 9, 2]), torch.tensor([7, 1, 8, 3, 6, 4]))
+    # contexts 5..9 select: the FULL layer picks, the FULL and the SHARED layer attend
+    assert selected == [5, 6, 7, 8, 9]
+    assert attended == [n for n in range(5, 10) for _ in (0, 1)]
+
+
+def test_prefill_score_chunks_join_at_their_boundaries():
+    """Prefill rows score in chunks under ``prefill_score_bytes``: the boundaries move no logit."""
+    cfg = _longctx_reduced_cfg(topk=4)
+    sub = Glm52LLMSubmodule(language_model=_build_absorbed_model(cfg, seed=2), config=cfg)
+    tokens = torch.tensor([5, 9, 2, 7, 1, 8, 3, 6, 4, 11, 13])
+    whole = _Driver(sub, cfg, page_size=4)
+    logits_whole = whole.step("prefill", tokens)
+    whole.runner.remove_request("r0")
+    # 3 rows of 11 keys' scores a chunk: 11 rows in 3, 3, 3, 2
+    driver = _Driver(sub, cfg, page_size=4)
+    driver.resources[INDEX_KEYS].config.prefill_score_bytes = 4 * 11 * 3
+    torch.testing.assert_close(driver.step("prefill", tokens), logits_whole, rtol=0, atol=0)
+
+
+# ---------------------------------------------------------------------------
+# A prefill past topk: whole, in chunks, or topk tokens and a decode of the rest
+# ---------------------------------------------------------------------------
+
+def test_a_prefill_past_topk_equals_its_chunks_and_a_decode_of_its_tail():
+    """Every prefill row selects over its own causal prefix, so a prompt past index_topk prefilled whole, in chunks
+    (each writing its latents and keys before the next selects over them), or as topk tokens and a decode of the rest
+    reaches the same last logits. The whole prefill attends every row sparse, the others some rows dense, so they
+    agree to rounding."""
+    topk = 4
+    cfg = _longctx_reduced_cfg(topk)
+    sub = Glm52LLMSubmodule(language_model=_build_absorbed_model(cfg, seed=5), config=cfg)
+    torch.manual_seed(11)
+    prompt = torch.randint(0, cfg.vocab_size, (13,))
+
+    def last_logits(prefills, decodes):
+        driver = _Driver(sub, cfg, page_size=4)
+        start, total = 0, sum(ids.numel() for ids in prefills)
+        for ids in prefills:
+            logits = driver.step("prefill", ids, start, total if len(prefills) > 1 else None)
+            start += ids.numel()
+            # a chunk short of the prompt's end samples a token nothing takes, which must leave the sampler as it was
+            kept = driver.last_step.steps[SAMPLER].kept_rids
+            assert kept == (None if start == total else frozenset()), (start, kept)
+        for token in decodes:
+            logits = driver.step("decode", token.view(1))
+        driver.runner.remove_request("r0")
+        return logits
+
+    whole = last_logits([prompt], [])
+    chunked = last_logits([prompt[:5], prompt[5:10], prompt[10:]], [])
+    stepwise = last_logits([prompt[:topk]], prompt[topk:])
+    assert torch.allclose(whole, chunked, atol=1e-5), (whole - chunked).abs().max()
+    assert torch.allclose(whole, stepwise, atol=1e-5), (whole - stepwise).abs().max()
+
+
+def test_long_context_chunks_a_long_prompt_and_runs_its_later_chunks_eager():
+    """A long prompt prefills in chunks of the most rows one sparse plan takes. A captured prefill selects within its
+    bucket's rows, so a step with a row past its prompt's first chunk takes a capture key no capture has, read from
+    where the engine says each row's chunk starts."""
+    cfg = _longctx_reduced_cfg(topk=4)
+    (policy,) = Glm52Model(model_path_hf="", dsa_long_context=True).get_chunking_policies()["LLM"]
+    assert policy.chunkable and policy.walks == ("prefill",) and policy.max_batch_tokens == PREFILL_CHUNK_TOKENS
+    assert Glm52Model(model_path_hf="").get_chunking_policies() == {}
+    sub = Glm52LLMSubmodule(language_model=_build_absorbed_model(cfg, seed=0), config=cfg)
+    first, later = (EMPTY_INPUT_METADATA._replace(chunk_start=start) for start in (0, 8))
+    assert sub.cg_key_info("prefill", {7: None}, {7: first}) is None
+    assert sub.cg_key_info("prefill", {7: None, 8: None}, {7: later, 8: first}) == EAGER_PREFILL_KEY
+    assert sub.cg_key_info("decode", {7: None}, {7: later}) is None
+
+    # the step declare_step stamps reads each row's own chunk start, and must name the capture the engine leased
+    def declared(walk, *starts):
+        inputs = [ARNodeInputs(input_ids=torch.tensor([1]), input_seq_len=1, chunk_start=s, chunk_total=s + 9)
+                  for s in starts]
+        return sub.declare_step(walk, [f"r{n}" for n in range(len(starts))], inputs).cg_key_info
+
+    assert declared("prefill", 0, 0) is None
+    assert declared("prefill", 8, 0) == declared("prefill", 0, 8) == EAGER_PREFILL_KEY
+    assert declared("decode", 8) is None

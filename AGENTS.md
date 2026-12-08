@@ -22,7 +22,7 @@ If a hang, crash, or other bug has several plausible causes, the tempting fix is
 | Communication | `mstar/communication/` | ZMQ control mesh, tensor transport (RDMA/TCP/SHM) |
 | Rust | `rust/` | the graph runtime, vendored transport, SHM arena, and the HTTP API server (`rust/server/`, `mstar-server`) |
 
-Background: [docs/architecture.rst](docs/architecture.rst). Model authoring, end to end: [docs/adding_models.rst](docs/adding_models.rst).
+Background: [docs/mintlify/architecture.mdx](docs/mintlify/architecture.mdx). Model authoring, end to end: [docs/mintlify/adding_models.mdx](docs/mintlify/adding_models.mdx).
 
 ## Invariants
 
@@ -63,7 +63,7 @@ The converse matters just as much: **model-level concerns shouldn't leak into en
 
 **A new model package declares its state in `declare_state` and is listed in `PORTED` in `test/modular/test_state_lint.py`, and `UNPORTED` there only shrinks.** Adding a package to it is a regression of the port to the state contract, not a follow-up. When the contract can't declare a model's state yet, the mask or op and its binding in `mstar/engine/state/adapters.py` land first, in their own PR.
 
-Per-deployment sizing goes in the config YAML under `resources:` overrides, not into Python constants. See "Tuning resources per deployment" in [docs/adding_models.rst](docs/adding_models.rst).
+Per-deployment sizing goes in the config YAML under `resources:` overrides, not into Python constants. See "Tuning resources per deployment" in [docs/mintlify/adding_models.mdx](docs/mintlify/adding_models.mdx#tuning-resources-per-deployment).
 
 ### 3. Submodule forwards are mostly tensor-in, tensor-out
 
@@ -122,13 +122,13 @@ To branch on the GPU vendor or architecture, ask `mstar.platforms.current_platfo
 
 ### 9. Update the documentation
 
-**Sphinx and Mintlify**: `docs/*.rst` remains canonical during the migration. When changing a guide that has a counterpart in `docs/mintlify/`, update its `.rst` and `.mdx` files in the same PR. This applies to the model, resource, installation, and environment-variable documentation below. See [docs/mintlify/CONTRIBUTING.md](docs/mintlify/CONTRIBUTING.md) for preview and validation commands; the generated Python API reference remains on Sphinx.
+**Mintlify**: The pages in `docs/mintlify/` are the only documentation source. Update the relevant `.mdx` page in the same PR as the code. This applies to the model, resource, installation, and environment-variable documentation below. See [docs/mintlify/CONTRIBUTING.md](docs/mintlify/CONTRIBUTING.md) for the writing rules and the preview and validation commands, and [.claude/skills/writing-docs/SKILL.md](.claude/skills/writing-docs/SKILL.md) for an agent's steps. Document public client methods in the [SDK reference](docs/mintlify/api.mdx).
 
-**Models and resources**: should be documented in docs/models.rst and docs/adding_models.rst, respectively.
+**Models and resources**: a new model gets a recipe page under docs/mintlify/models/ and a row in docs/mintlify/models.mdx; resources are documented in docs/mintlify/adding_models.mdx.
 
-**Installation**: If the PR adds extra installation procedures (e.g., a package that has to be installed separately from the `pyproject.toml`), that should be documented in docs/installation.rst.
+**Installation**: If the PR adds extra installation procedures (e.g., a package that has to be installed separately from the `pyproject.toml`), that should be documented in docs/mintlify/installation.mdx.
 
-**Environment variables**: `MSTAR_*` knobs are read all over the codebase and are the main deployment interface. A new one must land with a row in [docs/environment_variables.rst](docs/environment_variables.rst) giving its default and its meaning, and should name the function that reads it. Environment variables that don't make sense to include in production (e.g., for A/B testing of a decision where there is a clear winner, or for debugging) should be removed. A tuning value a deployment may reasonably want to change (e.g., a per-step token budget) belongs in the serving config, not in an env var added for testing.
+**Environment variables**: `MSTAR_*` knobs are read all over the codebase and are the main deployment interface. A new one must land with a row in [docs/mintlify/environment_variables.mdx](docs/mintlify/environment_variables.mdx) giving its default and its meaning, and should name the function that reads it. Environment variables that don't make sense to include in production (e.g., for A/B testing of a decision where there is a clear winner, or for debugging) should be removed. A tuning value a deployment may reasonably want to change (e.g., a per-step token budget) belongs in the serving config, not in an env var added for testing.
 
 The same goes for code paths added for performance: A/B them, and delete the ones that don't measurably help an SLO (throughput, latency, streaming viability, host time during a step, etc.) rather than leaving them in behind a switch. On the Qwen3.5 PR, a stream manager and a fused-norm flag both measured neutral and were removed, and segment-count graph buckets were built, measured as no gain, and reverted.
 

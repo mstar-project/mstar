@@ -24,8 +24,6 @@ import shutil
 import signal
 from typing import TYPE_CHECKING, Any, Callable, NamedTuple
 
-import yaml
-
 from mstar.api_server.openai.adapters import get_adapter
 from mstar.integrations.dynamo.bridges import (
     RealtimeBridge,
@@ -33,6 +31,7 @@ from mstar.integrations.dynamo.bridges import (
     TensorBridge,
     get_tensor_spec,
 )
+from mstar.utils.config_yaml import load_config
 from mstar.utils.socket_prefix import per_launch_socket_prefix
 
 if TYPE_CHECKING:
@@ -63,8 +62,7 @@ def build_server(args) -> tuple[APIServer, mp.process.BaseProcess, str]:
     keep_api_key_from_children(None)
     from mstar.model.registry import get_model_class, model_init_kwargs
 
-    with open(args.config) as f:
-        config = yaml.safe_load(f)
+    config = load_config(args.config)
     if config.get("openpi") is not None:
         logger.warning("The openpi WebSocket (`openpi:` in the config) is served by mstar-serve's Python frontend "
                        "only; the Dynamo worker serves without it")
@@ -272,6 +270,7 @@ def _serve_until_shutdown(args) -> None:
     from mstar.api_server.entrypoint import (
         DeadConductorError,
         _data_parallel_replicas,
+        _node_replicas,
         _run_warmup_requests,
         _shutdown_conductor_process,
     )
@@ -282,6 +281,8 @@ def _serve_until_shutdown(args) -> None:
         # Same gate the native server binds behind: every worker has loaded
         # weights, warmed up, and captured CUDA graphs.
         server.finalize_setup()
+        # as the native server counts them, so a session on a replicated node is refused here too
+        server.node_replicas = _node_replicas(server.model, args.config)
         # before Dynamo can route here, as the native server runs them before it binds
         warmups = (server.model_config or {}).get("warmup_requests") or []
         if warmups:

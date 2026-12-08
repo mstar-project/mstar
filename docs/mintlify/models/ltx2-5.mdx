@@ -3,30 +3,57 @@ title: "LTX-2.5"
 description: "Generate an MP4 with synchronized stereo sound from a text prompt."
 ---
 
+import { RecipeSummary } from "/snippets/recipe-summary.jsx";
+import { DeployCommand } from "/snippets/deploy-command.jsx";
+import { modelCards } from "/snippets/model-cards-data.jsx";
+import { ModelGraphFigure } from "/snippets/fig-model-graph.jsx";
+
+<RecipeSummary models={modelCards} page="/models/ltx2-5" />
+
 LTX-2.5 makes a video with synchronized 48 kHz stereo audio from a text prompt. The default recipe uses eight distilled denoising steps.
 
-## Install and start {#serve}
+<ModelGraphFigure
+  nodes={[
+    { name: "text_encoder", role: "enc", walks: [{ name: "encode_text" }] },
+    { name: "dit", role: "llm",
+      walks: [{ name: "generate_av", loop: "once per step" }, { name: "generate_video", loop: true },
+        { name: "generate_audio", loop: true }, { text: "4 more for the two-stage recipe" }] },
+    { name: "vae_decoder", role: "dec",
+      walks: [{ name: "generate_av", out: "video" }, { name: "generate_video", out: "video" },
+        { text: "2 more for the two-stage recipe" }] },
+    { name: "audio_decoder", role: "dec",
+      walks: [{ name: "generate_av", out: "audio" }, { name: "generate_audio", out: "audio" },
+        { text: "2 more for the two-stage recipe" }] },
+  ]}
+  edges={[
+    { from: "text_encoder", to: "dit", kind: "signal" },
+    { from: "dit", to: "vae_decoder" },
+    { from: "dit", to: "audio_decoder" },
+  ]}
+/>
 
-Accept the LTX-2.x Community License for the [gated checkpoint](https://huggingface.co/Lightricks/LTX-2.5-Diffusers). Put `ffmpeg` on the server’s path to mux audio and video. The video generation endpoint uses `ffprobe` to check a requested frame rate. The native API returns video and audio separately.
+## Deploy {#serve}
 
-### `ltx2_5` {#run-ltx2-5}
+`/v1/videos/generations` muxes the sound into the MP4 with the `ffmpeg` binary, and runs `ffprobe` when the request sets `fps`. Without them, that route returns the video without sound. The native API needs neither.
 
-Text → video, audio. The default `ltx2_5.yaml` uses 2 GPUs. Beta. The [weights](https://huggingface.co/Lightricks/LTX-2.5-Diffusers) use LTX-2.x Community License.
+<a id="run-ltx2-5"></a>
+<a id="configs"></a>
 
-```bash
-uv pip install --torch-backend=auto "mstar-ai[all]"
-mstar serve ltx2_5
-```
+<DeployCommand extra="all" request="generate-video" checkpoints={[
+  {"key": "ltx2_5", "label": "LTX-2.5-Diffusers", "anchor": "run-ltx2-5", "weights": "https://huggingface.co/Lightricks/LTX-2.5-Diffusers", "note": "Accept the LTX-2.x Community License on the checkpoint’s Hugging Face page to get download access.",
+   "configs": [
+     {"file": "ltx2_5.yaml", "gpus": 2, "name": "DiT alone", "layout": "The DiT alone on GPU 0, the text encoder and decoders on GPU 1", "use": "One request's encode and decode overlap another's denoise."},
+     {"file": "ltx2_5_tp2.yaml", "gpus": 2, "name": "TP2", "layout": "tp_size: 2 on the DiT", "use": "For two_stage requests. It captures 544x960 and 1088x1920, so both stages replay graphs."},
+     {"file": "ltx2_5_sp2.yaml", "gpus": 2, "name": "SP2", "layout": "sp_size: 2 on the DiT", "use": "For single requests, where it was the fastest layout on two H100s. Each GPU holds the whole DiT and half the video tokens. It captures 544x960 only."}]}
+]} />
 
-[Send the request](#generate-video).
+[Choose a layout](/serving#placement) explains what each layout does.
 
 ## Send a request {#request}
 
-Run either client example in a second terminal after `/health` returns 200.
-
 ### Generate a clip {#generate-video}
 
-The native response carries separate MP4 and PCM tracks. The SDK wraps PCM in a WAV file.
+The native response carries an MP4 track and a raw PCM track: 16-bit, 48 kHz, stereo, interleaved. The SDK wraps the PCM in a WAV file.
 
 **Python SDK**
 
@@ -67,16 +94,6 @@ with open("clip.mp4", "wb") as file:
 '
 ```
 
-## Deployment configs {#configs}
-
-| File | GPUs | Parallelism | When to use |
-|---|---|---|---|
-| `configs/ltx2_5.yaml` | 2 | none | Default. The DiT alone on GPU 0; the text encoder and decoders on GPU 1, so one request's encode and decode overlap another's denoise. |
-| `configs/ltx2_5_tp2.yaml` | 2 | `tp_size: 2` on the DiT | Captures both 544x960 and 1088x1920, so `two_stage` replays graphs in both stages. |
-| `configs/ltx2_5_sp2.yaml` | 2 | `sp_size: 2` on the DiT | Each rank holds the whole DiT and half the video tokens. Captures 544x960 only. |
-
-To use an alternative, pass `--config configs/<file>` after the launcher name. From a wheel installation, [copy the shipped YAML](/serving#custom-configs) and pass its local path.
-
 ## Settings and defaults {#options}
 
 Choose the denoising `recipe` per request. Both recipes require `num_frames` of the form `8k + 1` and default to 121 frames at 24 fps.
@@ -88,14 +105,14 @@ Choose the denoising `recipe` per request. Both recipes require `num_frames` of 
 
 Set the following deployment options under `model_kwargs` in the config.
 
-| Knob | Default | Effect |
+| Knob | If unset | Effect |
 |---|---|---|
 | `compile` | `true` | Compile the DiT. |
 | `accelerator_graph` | `true` | Capture the denoise step for `capture_shapes` and `capture_batch_sizes`. |
 | `capture_shapes` | `[[544, 960, 121, 24]]` | `[height, width, num_frames, fps]` shapes captured. Other shapes run compiled without a graph and pay a compile on first use. |
 | `capture_batch_sizes` | `[1, 2]` | Batch sizes captured per shape. |
 | `max_batch_size` | `4` | Requests per denoise step. |
-| `vae_compile` | `false` | Compile the video VAE decoder for `vae_compile_shapes` (default: the capture shapes). The shipped configs turn it on; set `false` for bit-exact output. |
+| `vae_compile` | `false` | Compile the video VAE decoder for `vae_compile_shapes` (default: the capture shapes). The shipped configs turn it on. Set `false` for bit-exact output. |
 | `vae_tile_min_pixels` | `921600` (1280x720) | Frames larger than this area decode in tiles. |
 | `max_video_tokens` | `65536` | Latent-token ceiling for one request. Larger requests are a 400. |
 | `async_scheduling` | `true` | Build the next step while the current one runs. |
@@ -104,4 +121,4 @@ Set the following deployment options under `model_kwargs` in the config.
 
 - Input is text only. Image or video input returns HTTP 400. The native API can return audio, video or both.
 - The full (non-distilled) transformer, image-to-video and the duration head are not ported.
-- `backend: sdpa` on an attention resource that reads split keys is refused on SP ranks, so `ltx2_5_sp2.yaml` keeps the ragged resources.
+- On sequence-parallel GPUs the attention exchanges tokens between GPUs, so `backend: sdpa` is refused there, and `ltx2_5_sp2.yaml` keeps the default attention.

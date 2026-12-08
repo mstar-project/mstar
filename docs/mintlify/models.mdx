@@ -1,21 +1,30 @@
 ---
 title: "Supported models"
-description: "Look up a model by input and output, GPU count, serving config and API support."
+description: "Browse models by output, then look up a key's GPU count, serving config and API support."
+sidebarTitle: "Find a model"
+mode: "wide"
 ---
+
+import { ModelCards } from "/snippets/model-cards.jsx";
+import { modelCards } from "/snippets/model-cards-data.jsx";
 
 <a id="notes"></a>
 
-Find the key for your task. For example, `mstar serve bagel` starts BAGEL with its single-GPU default. The last column links to the recipe for each launcher name, with install commands, client examples and model limits.
+Each model has a key, such as `bagel` or `kokoro`, and `mstar serve <key>` starts it with its default config. Each card and each row of the matrix links to a recipe with the install command, an example request and the model's limits.
 
-Choose a family by input and output. Use [speech recognition](/asr) for recorded files and live transcripts, [Qwen3-Omni](/models/qwen3-omni) for a spoken answer about a picture, or [BAGEL](/models/bagel) to generate and edit images on one GPU.
+## Browse models {#by-modality}
+
+Filter by the output you need.
+
+<ModelCards models={modelCards} />
 
 ## Model matrix {#matrix}
 
-The GPU count is the number of devices in the default YAML. To change placement or memory limits, start from a [copy of that config](/serving#custom-configs). Install the extra named in the table, for example `uv pip install --torch-backend=auto "mstar-ai[bagel]"`. See [manual installs](/installation#manual-installs) for Qwen3-TTS, OmniVoice and Waypoint.
+The GPU count is how many GPUs the default config uses, which is where it puts the model, not a tested minimum. To place a model differently or change its memory limits, start from a [copy of that config](/serving#custom-configs). Install the extra from the Extra column, for example `uv pip install --torch-backend=auto "mstar-ai[bagel]"`. Qwen3-TTS, OmniVoice and Waypoint need a [manual install](/installation#manual-installs) on top, and LingBot-World needs FlashAttention for its reference numerics.
 
-Status gives the project’s maturity label, Beta or Experimental, and the GPU and month where the recipe’s example last ran. A blank cell has neither. GPU counts describe placement, not validation.
+Status gives the model's maturity label, Beta or Experimental, and the GPU and month of the last run of its recipe. A blank cell means neither is recorded.
 
-Every key accepts native `/generate` requests. In the OpenAI column, `chat` means `/v1/chat/completions`, `speech` means `/v1/audio/speech`, and `transcriptions` means `/v1/audio/transcriptions`. See [clients](/clients) for the image, video and realtime payloads.
+Every model takes native `/generate` requests. The OpenAI column lists the OpenAI-style routes it also serves: `chat` is `/v1/chat/completions`, `speech` is `/v1/audio/speech` and `transcriptions` is `/v1/audio/transcriptions`. The [routes reference](/reference/http-api) covers the image, video, voice and realtime routes, and [Clients](/clients) has example requests.
 
 <a id="qwen3-5-qwen3-8-qwen3-5-qwen3-8-27b"></a>
 <a id="muse-glimmer-muse-glimmer"></a>
@@ -30,6 +39,7 @@ Every key accepts native `/generate` requests. In the OpenAI column, `chat` mean
 
 | Key | Default config | GPUs | Extra | OpenAI routes | Status | Weight license | Input → output and guide |
 | --- | --- | ---: | --- | --- | --- | --- | --- |
+| `qwen3_8b` | `qwen3_8b.yaml` | 1 | `qwen3` | chat |  | Apache-2.0 | [text → text](/models/qwen#run-qwen3-8b) |
 | `qwen3_5_0.8b` | `qwen3_5_0.8b.yaml` | 1 | `bagel` | chat | Ran on H200, Nov 2026 | Apache-2.0 | [text, image, video → text](/models/qwen#run-qwen3-5-0-8b) |
 | `qwen3_5_2b` | `qwen3_5_2b.yaml` | 1 | `bagel` | chat |  | Apache-2.0 | [text, image, video → text](/models/qwen#run-qwen3-5-2b) |
 | `qwen3_5_4b` | `qwen3_5_4b.yaml` | 1 | `bagel` | chat | Ran on H200, Nov 2026 | Apache-2.0 | [text, image, video → text](/models/qwen#run-qwen3-5-4b) |
@@ -57,7 +67,7 @@ Every key accepts native `/generate` requests. In the OpenAI column, `chat` mean
 <a id="omnivoice-notes"></a>
 <a id="nemotron-voicechat-nemotron-duplex-notes"></a>
 
-### Speech generation and conversation {#speech-generation-and-conversation}
+### Speech and voice chat {#speech-generation-and-conversation}
 
 | Key | Default config | GPUs | Extra | OpenAI routes | Status | Weight license | Input → output and guide |
 | --- | --- | ---: | --- | --- | --- | --- | --- |
@@ -108,7 +118,9 @@ Every key accepts native `/generate` requests. In the OpenAI column, `chat` mean
 <a id="cosmos3-edge-reasoner-and-action-loop"></a>
 <a id="cosmos3-streaming-rollout-windowed-video"></a>
 
-### Images, video and world models {#images-video-and-world-models}
+<a id="images-video-and-world-models"></a>
+
+### Images and video {#images-and-video}
 
 | Key | Default config | GPUs | Extra | OpenAI routes | Status | Weight license | Input → output and guide |
 | --- | --- | ---: | --- | --- | --- | --- | --- |
@@ -118,24 +130,32 @@ Every key accepts native `/generate` requests. In the OpenAI column, `chat` mean
 | `wan22` | `wan22.yaml` | 1 | `wan22` | videos | Ran at a reduced size on H200, Nov 2026 | Apache-2.0 | [text, image → video](/models/wan22#run-wan22) |
 | `ltx2_5` | `ltx2_5.yaml` | 2 | `all` | videos | Beta | LTX-2.x Community License | [text → video, audio](/models/ltx2-5#run-ltx2-5) |
 | `minimax_h3` | `minimax_h3.yaml` | 4 | `all` | videos | Beta | MiniMax H3 Community License | [text, image → video, audio](/models/minimax-h3#run-minimax-h3) |
+
+### World models {#world-models}
+
+| Key | Default config | GPUs | Extra | OpenAI routes | Status | Weight license | Input → output and guide |
+| --- | --- | ---: | --- | --- | --- | --- | --- |
 | `cosmos3` | `cosmos3_nano.yaml` | 1 | `cosmos3` | images, videos |  | OpenMDW-1.1 | [text, image, video → image, video, audio, action](/models/cosmos3#run-cosmos3) |
-| `cosmos3_droid` | `cosmos3_droid.yaml` | 1 | `cosmos3` | images, videos |  | OpenMDW-1.1 | [text, image → action, video](/models/cosmos3#run-cosmos3-droid) |
 | `cosmos3_edge` | `cosmos3_edge.yaml` | 1 | `cosmos3` | chat, images, videos | Ran at a reduced size on H200, Nov 2026 | OpenMDW-1.1 | [text, image, video → text, image, video, action](/models/cosmos3#run-cosmos3-edge) |
-| `cosmos3_edge_droid` | `cosmos3_edge_droid.yaml` | 1 | `cosmos3` | chat¹, images, videos |  | OpenMDW-1.1 | [text, image → action, video](/models/cosmos3#run-cosmos3-edge-droid) |
 | `cosmos3_super` | `cosmos3_super_tp2.yaml` | 2 | `cosmos3` | images, videos |  | OpenMDW-1.1 | [text, image, video → image, video, audio](/models/cosmos3#run-cosmos3-super) |
 | `cosmos3_super_i2v_4step` | `cosmos3_super_i2v_4step_tp2.yaml` | 2 | `cosmos3` | images, videos |  | OpenMDW-1.1 | [text, image → video](/models/cosmos3#run-cosmos3-super-i2v-4step) |
 | `cosmos3_super_t2i_4step` | `cosmos3_super_t2i_4step_tp2.yaml` | 2 | `cosmos3` | images, videos |  | OpenMDW-1.1 | [text → image](/models/cosmos3#run-cosmos3-super-t2i-4step) |
-| `waypoint` | `waypoint.yaml` | 1 | `waypoint` | none |  | Apache-2.0 | [image, actions → video frames](/models/world-models#run-waypoint) |
-| `lingbot_world_1_3b` | `lingbot_world_1_3b.yaml` | 1 | `lingbot_world` | none | Ran on H200, Nov 2026 | CC-BY-NC-SA-4.0 | [text, image, camera poses → video frames](/models/world-models#run-lingbot-world-1-3b) |
-| `pi05` | `pi05.yaml` | 1 | `pi05` | none |  | Unverified | [text, image, robot state → action](/models/world-models#run-pi05) |
-| `vjepa2` | `vjepa2.yaml` | 1 | `vjepa2` | none |  | MIT | [video → embeddings](/models/world-models#run-vjepa2) |
-| `vjepa2_ac` | `vjepa2_ac.yaml` | 1 | `vjepa2_ac` | none |  | Unverified for the separately hosted AC weights | [video, actions → embeddings](/models/world-models#run-vjepa2-ac) |
+| `waypoint` | `waypoint.yaml` | 1 | `waypoint` | none |  | Apache-2.0 | [image, actions → video frames](/models/waypoint#run-waypoint) |
+| `lingbot_world_1_3b` | `lingbot_world_1_3b.yaml` | 1 | `lingbot_world` | none | Ran on H200, Nov 2026 | CC-BY-NC-SA-4.0 | [text, image, camera poses → video frames](/models/lingbot-world#run-lingbot-world-1-3b) |
+| `vjepa2` | `vjepa2.yaml` | 1 | `vjepa2` | none |  | MIT | [video → embeddings](/models/vjepa2#run-vjepa2) |
+| `vjepa2_ac` | `vjepa2_ac.yaml` | 1 | `vjepa2_ac` | none |  | None stated for the AC weights | [video, actions → embeddings](/models/vjepa2#run-vjepa2-ac) |
 
-¹ Edge DROID registers the Edge chat route, but its checkpoint has no chat reasoner. Use the [Edge checkpoint](/models/cosmos3#chat) for visual chat.
+### Action models {#action-models}
+
+| Key | Default config | GPUs | Extra | OpenAI routes | Status | Weight license | Input → output and guide |
+| --- | --- | ---: | --- | --- | --- | --- | --- |
+| `pi05` | `pi05.yaml` | 1 | `pi05` | none |  | Gemma | [text, image, robot state → action](/models/pi05#run-pi05) |
+| `cosmos3_droid` | `cosmos3_droid.yaml` | 1 | `cosmos3` | images, videos |  | OpenMDW-1.1 | [text, image → action, video](/models/cosmos3#run-cosmos3-droid) |
+| `cosmos3_edge_droid` | `cosmos3_edge_droid.yaml` | 1 | `cosmos3` | images, videos |  | OpenMDW-1.1 | [text, image → action, video](/models/cosmos3#run-cosmos3-edge-droid) |
 
 ## Native-only models {#no-openai-adapter}
 
-Use the native client for Command A+, MiniCPM-o, Waypoint, LingBot-World, V-JEPA 2 and V-JEPA 2-AC. The pi0.5 DROID layout also speaks the [openpi policy protocol](/clients#openpi-websocket). Nemotron VoiceChat supports [OpenAI Realtime](/clients#realtime-conversation).
+Use the native client for Command A+, MiniCPM-o, π0.5, Waypoint, LingBot-World, V-JEPA 2 and V-JEPA 2-AC. The pi0.5 DROID layout also speaks the [openpi policy protocol](/reference/websocket#openpi-websocket). Nemotron VoiceChat supports [OpenAI Realtime](/clients#realtime-conversation).
 
 ## Size a deployment {#gpu-memory}
 
@@ -146,7 +166,7 @@ Use the native client for Command A+, MiniCPM-o, Waypoint, LingBot-World, V-JEPA
 | Ripple-65B | Four 80 GB GPUs or two 141 GB GPUs |
 | GLM-5.2 / GLM-5.3-Flash | Eight 141 GB GPUs / eight 80 GB GPUs |
 | MiniMax-H3 | Rank 0 needs 141 GB in the default four-GPU layout |
-| Command A+ | KV sized for GB200; on 141 GB GPUs set `resources.kv_cache.max_num_pages` to 2,048 |
+| Command A+ | KV sized for GB200. On 141 GB GPUs, set `resources.kv_cache.max_num_pages` to 2,048 |
 
 ### Per-request LoRA adapters {#per-request-lora-adapters}
 
