@@ -75,6 +75,7 @@ Use your own representative prompts. Most models now read their default sampling
 | Qwen3-Omni speech | The talker can emit the first audio chunk after 12 codec frames. `codec_chunk_schedule: []` restores the former 25-frame first chunk. |
 | Wan2.2 | Configure the shapes you want compiled under `compile_dit_sizes`. Other shapes run eagerly. |
 | Parallel scheduling | TP, SP and CFG nodes use async scheduling by default. Check `tp_async_sched` when comparing older results. |
+| GLM-5.2 with MTP drafting | On main, a request samples at its own settings, which default to the checkpoint's temperature 1.0 and top_p 0.95, as it does without MTP. 0.3.0 decoded such a request greedily and refused a `temperature` above 0. Send `temperature: 0` to keep greedy output. |
 
 ## Port an external model package {#model-code}
 
