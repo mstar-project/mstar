@@ -197,17 +197,18 @@ def test_a_request_without_max_tokens_runs_to_the_window():
     assert _intake(m, {}) == 8192
 
 
-@pytest.mark.parametrize("kwargs", [{"temperature": 0.7}, {"repetition_penalty": 1.1}])
-def test_mtp_refuses_sampling_it_cannot_serve_in_process_prompt(kwargs):
-    with pytest.raises(ValueError, match="greedy only"):
-        _model(mtp_num_draft_tokens=2).process_prompt("Hi", ["text"], ["text"], **kwargs)
-    # without MTP it samples
-    out = _model().process_prompt("Hi", ["text"], ["text"], **kwargs)
-    assert out.new_input_tensors["text_inputs"][0].numel() == 2
+def test_mtp_refuses_a_repetition_penalty_at_intake():
+    # the verifying sampler declares no penalty, so the conductor refuses one as a 400
+    with pytest.raises(ValueError, match="repetition_penalty"):
+        _intake(_model(mtp_num_draft_tokens=2), {"repetition_penalty": 1.1})
+    _intake(_model(), {"repetition_penalty": 1.1})
 
 
-@pytest.mark.parametrize("kwargs", [{}, {"temperature": 0}, {"temperature": None}])
-def test_mtp_serves_greedy(kwargs):
+@pytest.mark.parametrize("kwargs", [{}, {"temperature": 0}, {"temperature": None}, {"temperature": 0.7, "top_k": 20}])
+def test_mtp_samples_as_the_model_does_without_it(kwargs):
+    # the sampler verifies the drafts at the request's own settings, the checkpoint's by default
     m = _model(mtp_num_draft_tokens=2)
+    _intake(m, kwargs)
     assert m.process_prompt("Hi", ["text"], ["text"], **kwargs).new_input_tensors["text_inputs"][0].numel() == 2
-    assert m.get_request_resource_configs([], [], kwargs)[SAMPLER].temperature == 0
+    configs = m.get_request_resource_configs([], [], kwargs)[SAMPLER]
+    assert configs == _model().get_request_resource_configs([], [], kwargs)[SAMPLER]

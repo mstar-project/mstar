@@ -60,6 +60,8 @@ Signatures omit the bound instance. The worker loads weights only for nodes assi
 
 - `checkpoint_path() → str | None`. Return the on-disk checkpoint identity or None. Prefix reuse needs a stable identity.
 
+- `extra_checkpoints() → tuple[str, ...]`. Return the directories of other weights that cached pages depend on, such as a drafter whose layers are layers of the target's array. Each one is hashed into the prefix root beside the checkpoint. The default returns none.
+
 - `preprocess_fingerprint() → str`. Return the preprocessing identity mixed into a cached prefix root. Change it when identical bytes would produce different inputs.
 
 - `kv_labels() → dict[str, dict[str, KVLabel]]`. Return the writable KV labels per paged resource, including each label’s reads and keying policy.
@@ -210,7 +212,9 @@ The first three hooks run on the GPU thread right after the forward. The worker 
 
 - `check_stop(request_id: str, request_info: CurrentForwardPassInfo, outputs: Mapping[str, list[torch.Tensor]]) → set[str] | StopCheck`. Return the names of the loops that finish for this row. END_PARTITION finishes the current partition.
 
-  On an autoregressive node, set `ARNodeSubmodule.token_stop` to a `TokenStop` with the loop name, sampled-token buffer, stop IDs and sampler resource name. It supplies both the per-row and batched checks. A stop ID ends the loop unless that request sets `ignore_eos`. The runtime enforces the token budget through `Model.get_loop_caps`.
+  On an autoregressive node, set `ARNodeSubmodule.token_stop` to a `TokenStop` with the loop name, sampled-token buffer, stop IDs and sampler resource name. It supplies both the per-row and batched checks. A stop ID ends the loop unless that request sets `ignore_eos`. The runtime enforces the token budget through `Model.get_loop_caps`, except on the walk that `TokenStop.verify_walk` names. A row of that walk emits a run of tokens, and the engine's token cut (`mstar/engine/verify_cut.py`) ends the run at its first stop ID and at the budget the request has left.
+
+  A verify walk's `TokenStop` sets `runtime_check=False` and no `withhold`. The forward returns each row's whole block and its accepted count as the `verify_tokens` and `verify_accepted` stop buffers, and the block as its `new_token` row output. The cut trims each row's output to `accepted + 1` tokens, then to its first stop ID and its remaining budget, before anything reads it, and `check_stop_batched` reads the cut's verdict. The cut needs the node's sampler on the contract (`Sampler(verify=k)`) and refuses a verify walk inside a combined walk. It counts drafts, accepted drafts and verify rows on the sampler's handle (`SamplerHandle.spec`), which the `mstar_spec_*` [metrics](/reference/metrics) read. A node that cuts its own verify rows, as GLM-5.2's MTP does, counts each step's accepted drafts there itself (`spec.count`).
 
 - `get_stop_policies(graph_walk: str) → dict[str, StopPolicy] | None`. Return static stop policies by loop name if the runtime can evaluate them, or None for the node’s stop check.
 

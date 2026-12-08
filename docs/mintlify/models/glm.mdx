@@ -1,6 +1,6 @@
 ---
 title: "GLM-5.2 and GLM-5.3-Flash"
-description: "Size an eight-GPU deployment and choose standard, long-context or greedy speculative decoding."
+description: "Size an eight-GPU deployment and choose standard, long-context or speculative decoding."
 ---
 
 import { RecipeSummary } from "/snippets/recipe-summary.jsx";
@@ -46,7 +46,7 @@ The GLM-5.2 default is sized for eight 141 GB GPUs and roughly 750 GB of weights
   {"key": "glm52", "label": "GLM-5.2-FP8", "anchor": "run-glm52", "weights": "https://huggingface.co/zai-org/GLM-5.2-FP8",
    "configs": [
      {"file": "glm52_tp8.yaml", "gpus": 8, "name": "Default", "layout": "TP8", "use": "Contexts up to 2048 tokens, with captured decode."},
-     {"file": "glm52_tp8_mtp.yaml", "gpus": 8, "name": "MTP drafting", "layout": "TP8", "use": "The MTP layer drafts 3 tokens per step. It serves greedy requests only."},
+     {"file": "glm52_tp8_mtp.yaml", "gpus": 8, "name": "MTP drafting", "layout": "TP8", "use": "The MTP layer drafts 3 tokens per step."},
      {"file": "glm52_tp8_longctx.yaml", "gpus": 8, "name": "Long context", "layout": "TP8", "use": "Contexts to 256k tokens through paged DSA, with at most 64 concurrent requests. Decode and a prompt's first chunk to 4096 tokens are captured."}]},
   {"key": "glm5_next", "label": "GLM-5.3-Flash", "anchor": "run-glm5-next", "weights": "https://huggingface.co/zai-org/GLM-5.3-Flash",
    "configs": [
@@ -119,6 +119,6 @@ Request knobs: `temperature`, `top_p`, `top_k`, `repetition_penalty`, `penalize_
 
 - Without `dsa_long_context`, contexts are held to `index_topk` (2048 tokens), where dense MLA computes exactly what the sparse attention does. A request with no `max_tokens` runs to the room its prompt leaves. On `glm5_next`, a `max_tokens` past the window gets a 400, and under MTP so does one past the room the prompt leaves.
 - With `dsa_long_context`, prompts and outputs run to `max_seq_len`: 256k tokens in `glm52_tp8_longctx.yaml` and 1M in `glm5_next_tp8_longctx.yaml`. Neither model combines it with MTP. The KV pool cannot offload or evict, so a request is admitted only once the pages it can grow into, its prompt and its `max_tokens`, fit beside the requests running, and the rest wait at admission for those to finish. A request with no `max_tokens` reserves the whole window, so such requests run about one at a time, and a client that wants its requests to run at once should send `max_tokens`. `python -m benchmark.glm.longctx_probe` measures decode speed and passkey retrieval by prompt length against a running server.
-- With MTP drafting, a request with a `temperature` above 0 or a repetition penalty is refused.
+- With MTP drafting, a request with a repetition penalty is refused. On `glm5_next`, so is a `temperature` above 0. `glm52` verifies its drafts at the request's own sampling settings.
 - A `min_p` above 0 is refused, since neither checkpoint sets one.
 - Neither model reports logprobs, so a request that sets `return_logprobs` is refused.

@@ -171,6 +171,10 @@ A step follows four rules, and the handle raises when one breaks:
 <Accordion title="Verify steps for drafted tokens">
 A verify step, `ArrayStep(verify=True)`, makes each row's adds a verify block of 1 to the array's `verify_span` entries (1 by default), on one label, kept, with no forks or placeholders. The forward calls `settle(handle, kept)` once, and row r keeps the first `kept[r]` entries of its block, as if the rest were never added. A verify step that ends without a `settle` raises. The pool and the position counter apply the counts at their next admit, or sooner where an offload, a drop or `position()` needs them. GLM-5.2's MTP drafting verifies this way: with `k` draft tokens its latent array's `verify_span` is `k + 1`, and a `Value` carries the next verify step's input token and the draft's seed, so the decode loop carries only the count.
 
+An array whose `verify_span` is above 1 takes no read that sees a whole step, because a settle keeps only part of the step's adds. The exception is a read that declares `scratch_only=True`. It reads only its layer's scratch adds in the step, and nothing it returns feeds an add the step keeps, as when a block drafter's layers read their [draft block](#draft-block). The handle refuses that read unless the layer's latest add in the step was scratch (`add(..., keep=False)`). A layer's reads are scratch-only on every walk or on none.
+
+The prefix keys of such an array stop at the prompt, which no verify step writes. Keys that grow with the reply (`PrefixKeys(..., growth=True)`) would key entries that a settle drops, so loading refuses them. A verify step on a walk that the prefix cache keys is refused too.
+
 GLM-5.3-Flash's MTP keeps each verify block whole instead, so the next step's plan doesn't wait on this step's counts. A `LatentEntry` with `rope_dim=0` on an array whose `verify_span` is above 1 does this: `settle` marks a row's rejected entries, which every later read skips. Its pool holds `max_len * verify_span` entries per request, and it keeps no positions. A latent array that a read picks through `Selected` is rewound as GLM-5.2's is, whatever its `rope_dim`: DSA plans each row by its position on the host and its keys pool and pick positions, which holes would break. That costs one host wait per verify step for the count, as GLM-5.2's MTP pays. A `Value` with a `verify_span` above 1 takes verify steps through `KimiDelta`, the one update that keeps verify blocks. The step's `settle` comes after that update, and the `Value` can't be read whole, since part of its entry lives in those blocks between steps. `openable(handle)` gives how many more requests can open a label on a `Value`, which at bind is its capacity.
 </Accordion>
 
@@ -191,6 +195,8 @@ def _attend_state(self, q, k, v):
 ```
 
 Orpheus's node then takes each row's last hidden state with `at_last_token` and samples from it. In a captured batch, a padding row reads and writes the resource's sink, a spare slot no request owns. [Handle calls](https://github.com/mstar-project/mstar/blob/main/mstar/engine/state/calls.py)
+
+A fused [state op](https://github.com/mstar-project/mstar/blob/main/mstar/engine/state/state_op.py) that adds takes `keep` as `add` does, and its reference takes a keyword-only `keep=None` that it passes to its `add`: `attend(self.kv, self.layer, q, k, v, keep=False)` is a scratch add, as a drafter's block makes in a verify step. Qwen3's `qk_norm_rope_add` ([qwen3_lm.py](https://github.com/mstar-project/mstar/blob/main/mstar/model/components/qwen3_lm.py)) runs `qk_norm_rope_attend`'s kernel over no query heads: an add with no read, for K/V that a layer writes and doesn't attend in that step, such as a drafter's context. The pages it writes are bit for bit what the attending op writes.
 
 ## Size and bind resources {#resources}
 
@@ -214,6 +220,10 @@ Two masks keep part of a long stream:
 
 - `Bidirectional(kept_window=True)` sees the first `sink` and last `window` entries the row kept before the step, and every entry the step adds. On an unbounded array a bounded cache holds it ([Bound a stream’s history](#bounded-kv)). On a finite array, the layout's `kept_windows` gives the sizes, as LingBot-World's chunks read their sink and latest window, and the engine holds the array in the rolling store, which hands the read each row's sink, window and step as one range.
 - `FrameWindow(tokens, frames=, stride=1)` sees frames of `tokens` entries: every `stride`-th of the latest `frames`, and the step's own frame. An array whose reads are all frame windows is held in a ring of frames per session, which a compiled region adds to and reads through FlexAttention, as Waypoint's is. Each step adds one frame per row, and `position()` counts the frames a request has committed.
+
+<a id="draft-block"></a>
+
+`DraftBlock(hide_last=)` is the mask of a block drafter, a drafter whose layers draft a block of tokens in one pass. It sees what `Bidirectional()` sees, except the last `hide_last` entries the step adds, which only pad the block to the step's span. Each row adds at least `hide_last` entries and sees at least one. FlashInfer's paged kernel runs it and cuts the hidden keys off its host plan. Every other backend refuses it at startup, and so do a resident step, a split step and a context-parallel pool.
 
 A read with `op=None` takes no queries and returns the entries it reaches as `Reached`, and the model runs attention over them itself. It needs a kept window, as LingBot-World's `reference_numerics` reads one for its FlashAttention-2.
 

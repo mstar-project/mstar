@@ -37,6 +37,7 @@ from mstar.engine.state.calls import (
     selects,
     settle,
     split_range,
+    verify,
 )
 from mstar.engine.state.contract import (
     Array,
@@ -47,6 +48,7 @@ from mstar.engine.state.contract import (
     BlockCausal,
     Causal,
     CausalConv,
+    DraftBlock,
     Entry,
     Fork,
     FrameWindow,
@@ -99,6 +101,7 @@ __all__ = [
     "BlockCausal",
     "Causal",
     "CausalConv",
+    "DraftBlock",
     "Entry",
     "Fork",
     "FrameWindow",
@@ -155,6 +158,7 @@ __all__ = [
     "settle",
     "split_range",
     "state_op",
+    "verify",
 ]
 
 
