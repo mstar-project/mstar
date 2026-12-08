@@ -28,18 +28,30 @@ class HostRows(NamedTuple):
 
     Row i of every buffer belongs to ``request_ids[i]``, the order the forward
     ran the requests in; a padded replay leaves extra rows past the real ones.
+
+    A buffer named like a spanned output (``NodeSubmodule.spanned_outputs``)
+    is cut to each row's span in the per-request rows the stop check also
+    gets, and one batched buffer can't hold rows of several widths, so
+    ``spanned`` names it and ``get`` hides it: a batched reader takes those
+    rows per request instead, cut.
     """
 
     request_ids: tuple
     buffers: dict[str, torch.Tensor]
+    spanned: frozenset[str] = frozenset()
+
+    def get(self, name: str) -> torch.Tensor | None:
+        """Buffer ``name``; None when the step staged none, or a span cuts
+        its rows."""
+        return None if name in self.spanned else self.buffers.get(name)
 
     def first_values(self, name: str, request_ids: Sequence[str]):
         """``(rid, value)`` for each of ``request_ids`` that has a row, where
         ``value`` is the first element of its row of buffer ``name``, off one
-        ``tolist``; None when the step staged no such buffer. A request with
+        ``tolist``; None when ``get`` gives no such buffer. A request with
         no row is skipped, as the per-request stop path skips a request with
         no output."""
-        buffer = self.buffers.get(name)
+        buffer = self.get(name)
         if not torch.is_tensor(buffer) or buffer.dim() == 0:
             return None
         # padded rows past the real ones fall off the zip
@@ -184,6 +196,10 @@ class InputMetadata(NamedTuple):
     # input_name -> where that streamed input's chunk sits in its stream
     stream_chunks: Mapping[str, StreamChunkInfo] = MappingProxyType({})
     dynamic_loop_iter_counts: Mapping[str, int] = MappingProxyType({})
+    # A row the engine cuts from a longer input, a chunk (`ChunkRange`) or a prompt past its cached prefix: where it
+    # starts, the cached prefix included, and whether it ends the input. A row that runs whole starts at 0 and ends it.
+    chunk_start: int = 0
+    is_final_chunk: bool = True
 
     # TODO: fold in prepare_inputs' is_final_stream_chunk kwarg once the Chatterbox work settles.
     # TODO: move step_metadata and dynamic_loop_iter_counts here off CurrentForwardPassInfo (move, don't copy).
@@ -472,8 +488,9 @@ class NodeInputs:
     # The request's real walk, stamped by the engine; None on capture templates
     graph_walk: str | None = None
 
-    # Set by the engine on a chunk of a split input: where it starts, and the
-    # whole input's length. None means not chunked.
+    # Set by the engine on a row it cuts from a longer input, a chunk or a prompt
+    # past its cached prefix: where it starts, and the whole input's length.
+    # None means not cut.
     chunk_start: int = 0
     chunk_total: int | None = None
 

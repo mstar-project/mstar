@@ -1068,11 +1068,17 @@ def test_the_holed_storage_binds_its_read_and_verify_entries():
     _refused(r"reads\['attn'\]\.op must be Attend", lambda: build_specs([_holed(reads={"attn": Read(mask=Causal())})]))
 
 
-@pytest.mark.parametrize("mask", [Window(8), Selected(of="keys")], ids=["window", "selected"])
-def test_a_holed_array_reads_causally(mask):
-    reads = {"attn": Read(mask=mask, op=LatentAttend(HEADS, scale=0.125))}
+def test_a_holed_array_reads_causally():
+    reads = {"attn": Read(mask=Window(8), op=LatentAttend(HEADS, scale=0.125))}
     _refused("mask must be Causal, the one mask a holed array's marks are written for",
              lambda: build_specs([_holed(reads=reads)]))
+
+
+def test_a_latent_a_read_picks_through_is_rewound_not_holed():
+    """DSA plans each row by its position on the host, and its keys pool and pick positions, which holes would break:
+    a latent a `Selected` read picks through settles by rewind, whatever its rope dims."""
+    reads = {"attn": Read(mask=Selected(of="keys"), op=LatentAttend(HEADS, scale=0.125))}
+    assert adapters.storage_of(_holed(reads=reads)) is adapters.LATENT
 
 
 def test_a_holed_array_keeps_no_positions():

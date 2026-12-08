@@ -32,11 +32,13 @@ from mstar.model.submodule_base import BatchedModelOutput, NodeInputs, NodeSubmo
 from mstar.testing_utils.model import StubModel  # noqa: E402
 from mstar.testing_utils.resource import StubResource  # noqa: E402
 from mstar.testing_utils.worker import make_worker  # noqa: E402
+from mstar.utils.device import DeviceCapability  # noqa: E402
 from mstar.worker.engine_manager import (  # noqa: E402
     _inline_streams,
     _refuse_speculated_spans,
     _refuse_unroutable_withholds,
 )
+from mstar.worker.host_copies import HostCopies  # noqa: E402
 from mstar.worker.micro_scheduler import ScheduledBatch  # noqa: E402
 from mstar.worker.step_executor import PendingBatch, StepExecutor  # noqa: E402
 
@@ -152,7 +154,7 @@ def _executor(engine: Engine) -> tuple[StepExecutor, dict]:
     stored: dict = {}
 
     def store(rids, outputs, signals, **kwargs):
-        stored.update({rid: outputs.get(rid) for rid in rids}, signals=signals)
+        stored.update({rid: outputs.get(rid) for rid in rids}, signals=signals, host=kwargs.get("cpu_tensors"))
         raise _ReachedStoreError
 
     worker = make_worker(
@@ -224,6 +226,44 @@ def test_rows_reach_the_stop_check_and_the_store_cut_to_their_spans(batched):
         assert stored[rid]["level"][0].shape == (1,)
     # a span covering the whole row leaves the tensor as it was
     assert stored[2]["audio"][0] is uncut[2]
+
+
+def test_a_spanned_outputs_stop_buffer_is_cut_like_the_output():
+    """A step that also stages a spanned output's rows for the stop check: the check reads
+    each row cut to its span off that host copy, and the store gets the same cut copy for a
+    host transport, so the rows cross to the host once."""
+
+    class _Rows(_SpanningVocoder):
+        def _output(self, rids, padded):
+            spans = super()._output(rids, padded).output_spans
+            return BatchedModelOutput(
+                row_outputs={"audio": padded}, check_stop_buffers={"audio": padded}, output_spans=spans,
+            )
+
+    sub = _Rows()
+    stored, _, _ = _run_step(sub, SAMPLES)
+    for rid, expected in EXPECTED.items():
+        assert sub.stop_check_lengths[rid] == len(expected)
+        sent, host = stored[rid]["audio"][0], stored["host"][rid]["audio"][0]
+        assert host.shape == sent.shape
+        assert host.reshape(-1).tolist() == sent.reshape(-1).tolist() == pytest.approx(expected)
+
+
+def test_the_batched_host_rows_leave_a_spanned_buffer_to_the_cut_rows():
+    """One batched buffer can't hold rows cut to several widths, so the stop check's batched view names a spanned
+    buffer and hides it: its batched readers (a token stop, the inline column, the rebuild log, the prefix chains, a
+    host transport) take those rows per request, cut by the same helper that cuts the output."""
+    outputs = BatchedModelOutput(
+        check_stop_buffers={"tokens": torch.tensor([[1, 2, 3], [4, 5, 6]]), "count": torch.tensor([7, 8])},
+        output_spans={"tokens": torch.tensor([[0, 1], [0, 3]])},
+    )
+    outputs.row_request_ids = outputs.span_request_ids = (10, 11)
+    cpu = torch.device("cpu")
+    per_rid, rows = HostCopies(cpu, DeviceCapability.of(cpu)).prematerialize_for_check_stop(outputs, None)
+    assert [per_rid[rid]["tokens"][0].tolist() for rid in (10, 11)] == [[[1]], [[4, 5, 6]]]
+    assert rows.spanned == {"tokens"}
+    assert rows.get("tokens") is None and rows.first_values("tokens", [10, 11]) is None
+    assert list(rows.first_values("count", [10, 11])) == [(10, 7), (11, 8)]
 
 
 def test_a_row_whose_span_is_empty_is_left_out_of_the_store():

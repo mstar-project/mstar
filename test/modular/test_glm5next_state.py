@@ -1,9 +1,15 @@
-"""GLM-5.3-Flash builds the specs, steps and layouts it wrote by hand, apart from two named differences.
+"""GLM-5.3-Flash builds the specs, steps and layouts it wrote by hand, apart from the named differences.
 
 The hand-written specs and steps below are the reference, copied from the model as it stood before the port, so the
 adapter can't pass by agreeing with itself. The differences: MTP's draft seed is its own Value's pool, where the KDA
-pool held it as two blocks; and on ``reduced`` the latent pool keeps ``64 * (k + 1)`` rows where the hand-written one
-kept ``512 * (k + 1)``, since the declaration holds the context to ``min(index_topk, max_seq_len)``.
+pool held it as two blocks, and it holds the reply's budget as a third (``mtp_budget``); and on ``reduced`` the latent
+pool keeps ``64 * (k + 1)`` rows where the hand-written one kept ``512 * (k + 1)``, since the declaration holds the
+context to ``min(index_topk, max_seq_len)``.
+
+Under ``dsa_long_context`` the reference is #391's hand-written specs (glm/06-glm53-longctx), with one more: the DSA
+resource sits under the key array's name, ``index_keys``, where #391 named it ``dsa``. With MTP as well (#398's
+glm/09-mtp-longctx) the latents are rewound, not held with holes: no rope slot to mark them, a pool of the context's
+rows, not ``k + 1`` a token, and an index plane for the MTP layer too, whose seed pass selects.
 """
 
 from __future__ import annotations
@@ -16,12 +22,14 @@ sys.path.insert(0, "test/modular")
 
 import pytest
 import torch
-import yaml
 from request_walks import walk_runtime
+from test_glm_configs import DEPLOYMENTS as GLM_DEPLOYMENTS
+from test_glm_configs import _config as glm_config
 from test_state_ports import _assert_equal_per_key, _assert_steps_equal, _compute_dtype, _published, _StubResource
 
 from mstar.engine.resources.attn.config import AttentionConfig, AttentionSpec, AttentionStep, AttnBackend
-from mstar.engine.resources.kv.config import KVLayout, KVSpec, KVStep, PagedKVConfig
+from mstar.engine.resources.dsa.config import INDEX_PLANES, DSAConfig, DSASpec
+from mstar.engine.resources.kv.config import AuxPlanes, KVLayout, KVSpec, KVStep, PagedKVConfig
 from mstar.engine.resources.linear_attn.config import (
     LinearAttnBackend,
     LinearAttnConfig,
@@ -44,7 +52,17 @@ from mstar.engine.state.adapters import StateSetup, kv_layouts, node_handles, no
 from mstar.engine.state.analysis import state_declaration_problems
 from mstar.model.base import LabelLayout, enabled_resources, serving_resources
 from mstar.model.glm5_next.components.causal_lm import Glm5NextForCausalLM
-from mstar.model.glm5_next.config import ATTN, COUNT, KDA, KDA_STATE, KV_CACHE, MTP_SEED, PROMPT_LEN, SAMPLER
+from mstar.model.glm5_next.config import (
+    ATTN,
+    COUNT,
+    INDEX_KEYS,
+    KDA,
+    KDA_STATE,
+    KV_CACHE,
+    MTP_SEED,
+    PROMPT_LEN,
+    SAMPLER,
+)
 from mstar.model.glm5_next.glm5_next_model import Glm5NextModel
 from mstar.model.glm5_next.submodules import Glm5NextLLMSubmodule
 from mstar.model.submodule_base import ARNodeInputs, engine_step
@@ -69,12 +87,15 @@ def _hand_written(model: Glm5NextModel) -> list:
         )
         kda_blocks["mtp_draft"] = RecurrentBlockConfig(shape=(1,), dtype=torch.long, per_layer=False)
     kpe = 64 if k else 0
-    return [
+    specs = [
         KVSpec(resource_key=KV_CACHE, nodes={"LLM"}, config=PagedKVConfig(
             num_layers=len(cfg.full_attn_layer_indices) + (1 if k else 0), num_kv_heads=1,
             head_dim=cfg.kv_lora_rank + kpe, max_seq_len=cfg.max_seq_len * (k + 1),
             num_qo_heads=cfg.num_attention_heads, layout=KVLayout.MLA, kv_lora_rank=cfg.kv_lora_rank,
             qk_rope_head_dim=kpe, dtype=model.kda_conv_dtype,
+            aux_planes={INDEX_PLANES: AuxPlanes(
+                num_layers=len(cfg.full_attn_layer_indices), width=3 * cfg.index_head_dim,
+            )} if cfg.dsa_long_context else {},
         )),
         AttentionSpec(resource_key=ATTN, nodes={"LLM"}, config=AttentionConfig(
             kv_cache=KV_CACHE, backend=AttnBackend.FLASHINFER_MLA, sm_scale=cfg.qk_head_dim ** -0.5,
@@ -85,19 +106,34 @@ def _hand_written(model: Glm5NextModel) -> list:
         ),
         RecurrentStateSpec(resource_key=KDA_STATE, nodes={"LLM"}, config=RecurrentStateConfig(
             num_layers=len(cfg.kda_layer_indices), blocks=kda_blocks, max_slots=model.kda_max_requests + 1,
+            kv_cache=KV_CACHE,
         )),
         LinearAttnSpec(resource_key=KDA, nodes={"LLM"}, config=LinearAttnConfig(
             recurrent_state=KDA_STATE, variant=LinearAttnVariant.KDA, backend=LinearAttnBackend.TRITON,
         )),
     ]
+    if cfg.dsa_long_context:
+        specs.append(DSASpec(resource_key="dsa", nodes={"LLM"}, config=DSAConfig(
+            kv_cache=KV_CACHE, topk=cfg.index_topk, kpool=cfg.index_kpool, sm_scale=cfg.softmax_scale,
+            index_head_dim=cfg.index_head_dim, index_heads=cfg.index_n_heads,
+        )))
+    return specs
 
 
 def _reference(model: Glm5NextModel) -> list:
-    """The hand-written specs with the two named differences."""
+    """The hand-written specs with the named differences."""
     cfg, k = model.config, model.config.mtp_num_draft_tokens
     specs = _hand_written(model)
     by_key = {spec.resource_key: spec for spec in specs}
     by_key[KV_CACHE].config.max_seq_len = cfg.context_limit * (k + 1)
+    if cfg.dsa_long_context:
+        by_key["dsa"].resource_key = INDEX_KEYS
+        if k:
+            # rewound latents: no rope slot marking holes, the context's rows, and the MTP layer's index plane
+            kv = by_key[KV_CACHE].config
+            kv.head_dim, kv.qk_rope_head_dim, kv.max_seq_len = cfg.kv_lora_rank, 0, cfg.context_limit
+            kv.aux_planes = {INDEX_PLANES: AuxPlanes(
+                num_layers=len(cfg.full_attn_layer_indices) + 1, width=3 * cfg.index_head_dim)}
     kda = by_key[KDA_STATE].config
     if k:
         del kda.blocks["mtp_hidden"], kda.blocks["mtp_draft"]
@@ -106,6 +142,7 @@ def _reference(model: Glm5NextModel) -> list:
                 "token": RecurrentBlockConfig(shape=(), dtype=torch.long),
                 "hidden": RecurrentBlockConfig(shape=(cfg.hidden_size,), dtype=model.kda_conv_dtype),
                 "draft": RecurrentBlockConfig(shape=(), dtype=torch.long),
+                "budget": RecurrentBlockConfig(shape=(2,), dtype=torch.long),
             },
         )))
     return specs
@@ -118,19 +155,46 @@ def test_specs_equal_the_hand_written_ones_apart_from_the_named_differences(vari
 
 
 def test_the_published_configs_are_the_two_shipped_ones():
-    assert {path.stem for path in _published("Glm5NextModel")} == {"glm5_next_tp8", "glm5_next_tp8_mtp"}, (
+    assert {path.stem for path in _published("Glm5NextModel")} == {"glm5_next_tp8", "glm5_next_tp4"}, (
         "a config here that the port never compares would change with no test noticing"
     )
 
 
-@pytest.mark.parametrize("path", _published("Glm5NextModel"), ids=lambda path: path.stem)
-def test_specs_equal_the_hand_written_ones_on_every_published_config(path):
-    deployment = yaml.safe_load(path.read_text())
+@pytest.mark.parametrize(
+    "name, overrides", [d for d in GLM_DEPLOYMENTS if d.values[0].startswith("glm5_next")],
+)
+def test_specs_equal_the_hand_written_ones_on_every_published_config(name, overrides):
+    """Each shipped config, plain and with each override docs/mintlify/models/glm.mdx gives for it."""
+    deployment = glm_config(name, overrides)
     model = Glm5NextModel("x", **deployment["model_kwargs"])
     expected = _reference(model)
     apply_yaml_overrides(expected, deployment)
     kv_dtype = _compute_dtype(model, deployment, expected)
     _assert_equal_per_key(serving_resources(model, deployment), expected, kv_dtype)
+
+
+@pytest.mark.parametrize(
+    "name, overrides", [d for d in GLM_DEPLOYMENTS if d.values[0].startswith("glm5_next")],
+)
+def test_the_published_configs_open_the_prefix_cache_unless_mtp_is_on(name, overrides):
+    """The shipped configs key the prompts above one rank (``prefix_cache_tp``) and keep KDA snapshots
+    (``prefix_slots``), so their KV cache and KDA pool open. Under MTP the prompts key nothing yet, and the draft seed,
+    which a hit can't restore, keeps the node's caches shut, so the KDA pool allocates no snapshots."""
+    from mstar.engine.resources.kv.config import opening_prefix_caches
+    from mstar.model.base import keyed_labels
+    from mstar.validation.resources import _unskippable_resources
+
+    deployment = glm_config(name, overrides)
+    model = Glm5NextModel("x", **deployment["model_kwargs"])
+    specs = serving_resources(model, deployment)
+    by_key = {spec.resource_key: spec for spec in specs}
+    mtp = model.config.mtp_num_draft_tokens > 0
+    assert by_key[KV_CACHE].config.prefix_cache_tp
+    assert by_key[KDA_STATE].config.prefix_slots == 64
+    assert bool(keyed_labels(model)) is not mtp
+    opened = opening_prefix_caches(specs, {"LLM": deployment["node_groups"][0]["tp_size"]}, checkpoint_named=True)
+    assert opened == (set() if mtp else {KV_CACHE, KDA_STATE})
+    assert list(_unskippable_resources(specs, model)) == []
 
 
 @_MODELS
@@ -227,7 +291,7 @@ def test_a_decode_row_from_prepare_inputs_has_the_template_row_s_span(k):
         request_id="r", resource_configs={}, dynamic_loop_iter_counts={}, step_metadata={PROMPT_LEN: 5},
     )
     # under MTP the row's input token is in the seed, and the loop carries the count alone
-    signals = {COUNT: [torch.tensor([5, 0, 16, 1, 5])]} if k else {"text_inputs": [torch.tensor([7])]}
+    signals = {COUNT: [torch.tensor([[12, 1]])]} if k else {"text_inputs": [torch.tensor([7])]}
     row = node.prepare_inputs("decode", info, signals)
     declared, real = (node.declare_step("decode", ["a"], [one]) for one in (template, row))
     assert (declared.segments, declared.state) == (real.segments, real.state), (
@@ -238,19 +302,33 @@ def test_a_decode_row_from_prepare_inputs_has_the_template_row_s_span(k):
             node.prepare_inputs("decode", info, {"text_inputs": [torch.tensor([7, 8])]})
 
 
-def test_only_the_first_decode_step_reads_the_prompt_length():
-    """The walk plan puts the prompt's length in the decode steps' metadata, and a verify step's stop and its context
-    check both read it. The first decode step puts it on the count edge, where the steps after it read it."""
+class _OnTheDevice:
+    """A count edge's row as the step before left it, on the device: reading it on the host waits for that step."""
+
+    def tolist(self):
+        raise AssertionError("prepare_inputs read the count edge, which waits for the step before it to run")
+
+    def __getattr__(self, name):
+        raise AssertionError(f"prepare_inputs read the count edge's {name}")
+
+
+def test_a_verify_step_checks_its_context_without_reading_the_count_edge():
+    """The count edge is the step before's budget, on the device until that step has run, so preparing the next step
+    reads none of it: the context check counts one token a step (the fewest a step sends) past the prompt's length,
+    which the walk plan puts in the decode steps' metadata."""
     node = _node(_model("reduced", 3, kda_conv_dtype=torch.float32))
+    limit, block = node.config.context_limit, node.mtp_block
     info = SimpleNamespace(
-        request_id="r", resource_configs={}, dynamic_loop_iter_counts={}, step_metadata={PROMPT_LEN: 5},
+        request_id="r", resource_configs={}, dynamic_loop_iter_counts={"decode_loop": 2}, step_metadata={PROMPT_LEN: 5},
     )
-    signals = {COUNT: [torch.tensor([1, -1, 16, 1, -1])]}
-    first = node.prepare_inputs("decode", info, signals)
-    assert first.kwargs == {"emitted": 1, "max_tokens": 16, "ignore_eos": 1, "prompt_len": 5}
-    info.step_metadata = {}
-    later = node.prepare_inputs("decode", info, {**signals, COUNT: [torch.tensor([4, 0, 16, 1, 5])]})
-    assert later.kwargs["prompt_len"] == 5, "a later step would read the prompt's length through its info again"
+    signals = {COUNT: [_OnTheDevice()]}
+    assert node.prepare_inputs("decode", info, signals).input_seq_len == block
+    # two steps in: three tokens sent at least, so the context is the prompt, two of them and the block
+    info.step_metadata = {PROMPT_LEN: limit - 2 - block}
+    node.prepare_inputs("decode", info, signals)
+    info.step_metadata = {PROMPT_LEN: limit - 1 - block}
+    with pytest.raises(RuntimeError, match="exceeds"):
+        node.prepare_inputs("decode", info, signals)
 
 
 def test_an_mtp_decode_row_loops_back_its_count_alone():
@@ -259,6 +337,6 @@ def test_an_mtp_decode_row_loops_back_its_count_alone():
     model = _model("reduced", 3, kda_conv_dtype=torch.float32)
     consumed = walk_runtime(model.get_graph_walk_graphs()).get_consumed_edges("LLM", "LLM", "decode")
     assert {name for name, _ in consumed} == {COUNT}, "the decode loop carries a second edge a row"
-    node, row = _node(model), {"new_token": [torch.tensor([11, 12])], COUNT: [torch.tensor([3, 0, 16, 1, 5])]}
+    node, row = _node(model), {"new_token": [torch.tensor([11, 12])], COUNT: [torch.tensor([[12, 1]])]}
     node.postprocess("r", SimpleNamespace(), row)
     assert set(row) == {"new_token", COUNT}, f"a verify step's row outputs {sorted(row)}"

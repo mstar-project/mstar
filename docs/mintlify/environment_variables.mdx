@@ -13,7 +13,7 @@ Read in the API server process that `mstar-serve` starts, whichever frontend ser
 |----|----|----|
 | `MSTAR_API_KEY` | unset | Enable bearer authentication. `--api-key` overrides this value. The Python SDK reads it too. [Authentication and public probes](/serving#api-key) |
 | `MSTAR_MAX_BODY_MB` | `128` | Maximum request body size. The Rust transcription route allows the larger of this limit and 513 MiB including multipart overhead (512 MiB file cap). Also supplies the default WebSocket message limit. Oversized HTTP requests receive 413. |
-| `MSTAR_LOG_REQUESTS` | unset | `1` logs each request’s lifecycle through `mstar.requests` at any log level. By default the conductor logs a periodic summary. |
+| `MSTAR_LOG_REQUESTS` | unset | `1` logs each request’s lifecycle through `mstar.requests` at any log level. By default the conductor logs a periodic summary. It also turns on each worker rank’s admission line per KV pool (prefix hit, pages taken), written in the admit before the step launches. On GLM-5.3-Flash at TP4 with 64 streams, prefix-cache misses reached their first token 2.7–4.9% later than with the cache off while those lines were written, and 0.9% sooner without them. |
 | `MSTAR_ROOT_PATH` | `""` | Additional URL prefix for a reverse proxy that preserves the prefix. Bare paths still work. |
 | `MSTAR_MAX_IMAGES_PER_REQUEST` | `10` | Upper bound for `n` on an image-generation request. Out-of-range counts return 400 before submission. |
 | `MSTAR_TOKENIZE_PARALLEL` | `1` | Allow the tokenizer to set `TOKENIZERS_PARALLELISM=true` for a long prompt split across chunks. `0` preserves the caller’s setting. |

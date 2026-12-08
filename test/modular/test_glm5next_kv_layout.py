@@ -10,10 +10,12 @@ sys.path.insert(0, ".")
 
 import pytest
 import yaml
+from test_glm_configs import LONG, _config
 from test_kv_layout_intake import _Comm, _preprocess, _ScriptDoneError
 
 import mstar.conductor.conductor as conductor_mod
 from mstar.conductor.conductor import Conductor
+from mstar.engine.state.adapters import kv_layouts
 from mstar.model.base import serving_resources
 from mstar.model.glm5_next.config import KV_CACHE
 from mstar.model.glm5_next.glm5_next_model import Glm5NextModel
@@ -35,10 +37,11 @@ def _rows(model: Glm5NextModel) -> int:
     return pool.config.max_seq_len
 
 
-def _conduct(model: Glm5NextModel, model_kwargs: dict, tmp_path, monkeypatch) -> list:
-    """What the real conductor sends for one request: a NEW_REQUEST, or its refusal."""
+def _conduct(model: Glm5NextModel, model_kwargs: dict, tmp_path, monkeypatch, config: dict | None = None) -> list:
+    """What the real conductor sends for one request: a NEW_REQUEST, or its refusal. ``config`` is the serving
+    config, by default the model's window on one rank."""
     path = tmp_path / "cfg.yaml"
-    path.write_text(yaml.safe_dump({
+    path.write_text(yaml.safe_dump(config or {
         "max_seq_len": model.config.max_seq_len, "node_groups": [{"node_names": ["LLM"], "ranks": [0]}],
     }))
     comm = _Comm()
@@ -78,23 +81,63 @@ def test_the_label_is_declared_and_grows_by_the_block(k):
 
     assert list(_undeclared_pools(serving_resources(model, {}), model)) == []
     assert list(_unknown_prefix_walks(model)) == []
-    layout = model.process_prompt("hello", ["text"], ["text"]).metadata["state_layout"][KV_CACHE]["main"]
+    state_layout = model.process_prompt("hello", ["text"], ["text"]).metadata["state_layout"]
+    layout = state_layout[KV_CACHE]["main"]
     assert [(span.walk, span.length) for span in layout.spans] == [("prefill", PROMPT)]
-    assert layout.growth == (("decode_loop", k + 1),)
+    # the model counts the entry a step keeps; the holed latents' storage makes it the whole block
+    assert layout.growth == (("decode_loop", 1),)
+    assert kv_layouts(model.declare_state(), state_layout, {})[KV_CACHE]["main"].growth == (("decode_loop", k + 1),)
 
 
-@_K
-def test_a_request_that_asks_no_length_fills_the_cache_rows(tmp_path, monkeypatch, k):
-    model = _model(mtp_num_draft_tokens=k)
-    rows, block = _rows(model), k + 1
-    assert rows == model.config.context_limit * block
+def test_a_request_that_asks_no_length_fills_the_cache_rows(tmp_path, monkeypatch):
+    model = _model()
+    rows = _rows(model)
+    assert rows == model.config.context_limit
+
+    new_request = _dispatched(_conduct(model, _preprocess(model, {}, KV_CACHE), tmp_path, monkeypatch))
+
+    cap = new_request.loop_caps["decode_loop"]
+    # each decode step stores one row
+    assert PROMPT + cap == rows
+    assert cap <= model.max_decode_steps()
+    assert new_request.request_info.max_tokens == cap + 1
+
+
+@pytest.mark.parametrize(
+    "kwargs", [{}, {"dsa_long_context": True, "max_seq_len": 8192}], ids=["holed", "rewound"],
+)
+def test_under_mtp_a_request_that_asks_no_length_runs_to_the_most_max_tokens_may_ask(tmp_path, monkeypatch, kwargs):
+    """MTP decode stops two verify blocks short of the window, where process_prompt holds a max_tokens. A request
+    that names none is capped there too, so its reply ends on its count ("length") and not on the device's stop short
+    of a cap the cache rows sized ("stop")."""
+    model = _model(mtp_num_draft_tokens=3, **kwargs)
+    room = model.config.context_limit - 2 * 4 + 1 - PROMPT
 
     new_request = _dispatched(_conduct(model, _preprocess(model, {}), tmp_path, monkeypatch))
 
-    cap = new_request.loop_caps["decode_loop"]
-    assert PROMPT + block * cap <= rows < PROMPT + block * (cap + 1)
-    assert cap <= model.max_decode_steps()
-    assert new_request.request_info.max_tokens == cap + 1
+    assert new_request.request_info.max_tokens == room
+    # the prefill emits the first token
+    assert new_request.loop_caps["decode_loop"] == room - 1
+
+
+def test_a_request_with_no_max_tokens_reserves_the_long_context_window(tmp_path, monkeypatch):
+    """On the 1M deployment glm.mdx gives (glm5_next_tp8.yaml with its long-context override) a request that names
+    no max_tokens may run to the end of the window, and the footprint the conductor sends each rank, which its pool
+    reserves at admission, is the whole window. No deployment budget cuts it short."""
+    config = _config("glm5_next_tp8.yaml", (LONG,))
+    model = _model(**config["model_kwargs"])
+    rows = _rows(model)
+    assert rows == config["max_seq_len"]
+
+    sent = _conduct(model, _preprocess(model, {}, KV_CACHE), tmp_path, monkeypatch, config)
+
+    new_requests = [msg.body for msg in sent if getattr(msg.message_type, "name", "") == "NEW_REQUEST"]
+    assert len(new_requests) == sum(len(group["ranks"]) for group in config["node_groups"])
+    for new_request in new_requests:
+        # the prefill emits the first token, and each decode step stores one row
+        assert new_request.request_info.max_tokens == rows - PROMPT + 1
+        kv = new_request.request_info.resource_configs[KV_CACHE]
+        assert {label: layout.positions(kv.loop_caps) for label, layout in kv.kv_layout.items()} == {"main": rows}
 
 
 @_K
@@ -104,7 +147,7 @@ def test_the_most_tokens_the_context_holds_are_admitted(tmp_path, monkeypatch, k
     model = _model(mtp_num_draft_tokens=k)
     max_tokens = model.config.context_limit - PROMPT - (2 * (k + 1) - 1 if k else 0)
 
-    sent = _conduct(model, _preprocess(model, {"max_output_tokens": max_tokens}), tmp_path, monkeypatch)
+    sent = _conduct(model, _preprocess(model, {"max_output_tokens": max_tokens}, KV_CACHE), tmp_path, monkeypatch)
 
     assert _failed(sent) == []
     # the prefill emits the first token
@@ -133,7 +176,7 @@ def test_max_tokens_past_the_rows_its_prompt_leaves_is_a_400(tmp_path, monkeypat
     # the prompt's rows and a row per decode step fill the cache; the last token is never stored
     fits = _rows(model) - PROMPT + 1
 
-    sent = _conduct(model, _preprocess(model, {"max_output_tokens": fits + past}), tmp_path, monkeypatch)
+    sent = _conduct(model, _preprocess(model, {"max_output_tokens": fits + past}, KV_CACHE), tmp_path, monkeypatch)
 
     assert _failed(sent) == ([400] if past else []), f"max_tokens {fits + past}"
     if not past:
