@@ -104,6 +104,7 @@ class MicroScheduler:
         self.lockstep = lockstep
         self.admission = admission
         self._orders: dict[tuple[str, str], StepOrder] = {}
+        self._group_order_of_key: dict[tuple[str, str], tuple] = {}
         # (node, real walk) -> combined walk; scheduling keys use the combined one
         self.combined_walk_of = layout.combined_walk_of
         self._walks_of_key: dict[tuple[str, str], list[str]] = defaultdict(list)
@@ -905,8 +906,10 @@ class MicroScheduler:
             one_walk = walk
         engine = self.engine_manager.get_engine(node)
         capture_group = None
+        group_order: tuple = ()
         if engine.splits_by_capture_key(node, walk):
             capture_group = self._chain_capture_group(node, walk, continuing, next_iter_of)
+            group_order = self._group_order(key)
         return StepCandidates(
             graph_walk=walk,
             continuing=continuing, own_walk=own_walk,
@@ -915,10 +918,21 @@ class MicroScheduler:
             one_walk=one_walk,
             ready=ready,
             capture_group=capture_group,
+            group_order=group_order,
             walk_caps=self._walk_caps(key),
             walk_row_caps=self._walk_row_caps(key),
             line_order=functools.partial(self._line_order, key),
         )
+
+    def _group_order(self, key: tuple[str, str]) -> tuple:
+        """Capture groups ``key`` runs ahead of oldest-row-first, in order."""
+        order = self._group_order_of_key.get(key)
+        if order is None:
+            engine = self.engine_manager.get_engine(key[0])
+            getter = getattr(engine, "capture_group_order", None)
+            order = tuple(getter(*key)) if getter is not None else ()
+            self._group_order_of_key[key] = order
+        return order
 
     def _readiness(
         self, node_name: str,

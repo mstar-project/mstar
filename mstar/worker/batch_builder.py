@@ -48,6 +48,8 @@ class StepCandidates:
     # `Engine.capture_group` for one rid of this key; None when the key's
     # steps don't split by capture key. The chain's rows share one group.
     capture_group: Callable[[int], Any] | None = None
+    # Capture groups the step takes ahead of its first row's, in this order.
+    group_order: tuple = ()
     # Each real walk's cap (None or absent: uncapped); under `graph_walk`, the
     # cap of a step mixing walks.
     walk_caps: dict[str, int | None] = field(default_factory=dict)
@@ -240,6 +242,14 @@ class FIFOBatchBuilder(BaseBatchBuilder):
             chain_group = group_of(c.continuing[0])
         # every row fits: the chain's group, else the first row's
         group = _NO_GROUP if ordered else chain_group
+        if group_of is not None and c.group_order and not c.continuing:
+            # Scan in group priority order (stable, so ties keep arrival/backlog
+            # order) so a narrower/higher-priority group parked behind older rows
+            # still sets the step's group.
+            rank = {key: i for i, key in enumerate(c.group_order)}
+            groups = {rid: group_of(rid) for rid in rows}
+            rows.sort(key=lambda rid: rank.get(groups[rid], len(c.group_order)))
+            group_of = groups.__getitem__
         step = None if c.one_walk is not None else _Composition(c)
         cap = c.walk_caps.get(c.one_walk) if step is None else None
         taken: list[int] = []
