@@ -617,7 +617,7 @@ def test_the_api_server_pins_digests_and_narrows_targets_in_the_config_it_hands_
 
 def test_a_lora_deployment_still_has_its_kv_pools_checked_against_its_cap(adapters):
     """The `lora:` block is the LoRA specs' own, so the KV-fit check (which reads the
-    specs as a server builds them) still refuses a cap the cache cannot hold."""
+    specs as a server builds them) still refuses a cache that can't hold a request at full length."""
     import logging
 
     from mstar.engine.resources.kv.config import KVSpec, PagedKVConfig
@@ -629,7 +629,7 @@ def test_a_lora_deployment_still_has_its_kv_pools_checked_against_its_cap(adapte
     ))
     model = make_model(get_node_resources=lambda: [kv, make_spec({})])
     config = {"max_concurrent_requests": 8, "resources": {"lora": {"adapters": {"a3": paths["a3"]}}}}
-    with pytest.raises(ValueError, match="max_concurrent_requests"):
+    with pytest.raises(ValueError, match="need 5 pages of resources.kv, which has 4"):
         check_kv_pools_fit(model, config, "cfg.yaml", logging.getLogger(__name__))
 
 

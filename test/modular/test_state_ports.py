@@ -32,6 +32,7 @@ from mstar.engine.precision import deployment_precisions
 from mstar.engine.resources.attn.config import AttentionConfig, AttentionSpec, AttentionStep
 from mstar.engine.resources.attn.ragged.config import RaggedAttentionConfig, RaggedAttentionSpec
 from mstar.engine.resources.base import EngineResourceInfo
+from mstar.engine.resources.kv.bounded import BoundedKVSpec
 from mstar.engine.resources.kv.config import KVSpec, KVStep, PagedKVConfig
 from mstar.engine.resources.linear_attn.config import (
     LinearAttnConfig,
@@ -253,7 +254,10 @@ def _compute_dtype(model, deployment, specs) -> torch.dtype | None:
 
 
 def _stored(spec, kv_dtype: torch.dtype | None):
-    """``spec`` with each block's dtype as the pool stores it, which is how a hand-written spec states it."""
+    """``spec`` with each block's dtype as the pool stores it, which is how a hand-written spec states it, and a bounded
+    KV's ``ieee`` as it attends: None, a read in its nodes' dtype, is IEEE exactly on a float32 cache."""
+    if isinstance(spec, BoundedKVSpec) and spec.config.ieee is None and kv_dtype is not None:
+        return replace(spec, config=replace(spec.config, ieee=(spec.config.dtype or kv_dtype) == torch.float32))
     if not isinstance(spec, RecurrentStateSpec):
         return spec
     info = EngineResourceInfo(device=torch.device("cpu"), compute_dtype=kv_dtype)

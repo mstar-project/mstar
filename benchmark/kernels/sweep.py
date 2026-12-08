@@ -197,8 +197,10 @@ def sweep(op_name: str, shape: dict[str, int], dtype: torch.dtype, buckets, quic
         command += f" --buckets {','.join(map(str, buckets))}"
     try:
         rows = sweeper.rows(chosen) if hasattr(sweeper, "rows") else assemble_rows(chosen)
+        # a plugin's own provenance: what it timed beyond the op, shape and dtype
+        provenance = {**_provenance(dev, command, note), **getattr(sweeper, "provenance", {})}
         new = TableEntry(op=op_name, dtype=dtype_name(dtype), shape=op.shape_key(shape), rows=rows,
-                         provenance=_provenance(dev, command, note), source="this sweep", measured=measured)
+                         provenance=provenance, source="this sweep", measured=measured)
         # what a server would refuse at its first call, refused here instead
         op.check_rows(new.rows, new.source)
         sweeper.check(new)

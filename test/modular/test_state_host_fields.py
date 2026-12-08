@@ -129,6 +129,7 @@ def _engine_run(h, step, forward):
     engine._forward = forward
     mgmt = SimpleNamespace(
         accelerator_graph_runner=None, resources={}, piecewise_runners={}, fp32_precision=None, resident=None,
+        after_forward=None,
         submodule=SimpleNamespace(preprocess=lambda *a, **k: {}),
     )
     batch = SimpleNamespace(

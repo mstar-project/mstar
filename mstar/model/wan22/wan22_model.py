@@ -132,7 +132,7 @@ class Wan22Model(Model):
             vae_decode_fast=vae_decode_fast, vae_decode_fast_sizes=vae_decode_fast_sizes,
         )
         self.config.compile_dit_grids()  # a malformed list fails at startup
-        # the DiT blocks' linears in block FP8, off by default (see docs/models.rst)
+        # the DiT blocks' linears in block FP8, off by default (see docs/mintlify/models/wan22.mdx#options)
         self.linear_settings = check_linear_kwargs(
             QUANTIZABLE_LINEARS, linear_dtype, linear_keep_bf16, linear_dtype_steps, "Wan2.2 DiT",
         )

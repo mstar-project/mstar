@@ -85,7 +85,7 @@ def _prepare(thinker, walk: str, inputs: dict, held: CachedPrefix | None = None,
         _keyed_walks={NODE: {"prefill_text", "prefill_vision", "prefill_audio"}},
     )
     batch = SimpleNamespace(
-        node_name=NODE, cached_rids=set(), per_request_info_wrapped={rid: info},
+        node_name=NODE, cached_rids=set(), per_request_info_wrapped={rid: info}, per_request_input_metadata={},
         step_context=StepContext(request_ids=(rid,), graph_walk=walk, slot=0, capture=False),
     )
     return engine._skip_cached_prefix(batch, rid, prepared)
