@@ -1,7 +1,6 @@
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
-from functools import partial
 from typing import Literal
 
 import torch
@@ -46,17 +45,6 @@ class KVFormat(ABC):
     @abstractmethod
     def digest(self) -> bytes: ...
 
-    @abstractmethod
-    def quantize(self, k: torch.Tensor, v: torch.Tensor, layer: int) -> tuple[torch.Tensor, torch.Tensor]:
-        """``layer``'s ``k`` and ``v`` ([tokens, KV heads, head_dim]) as the pool stores them: the rule every writer
-        is held to."""
-
-    @abstractmethod
-    def nhd_write(self, layer: int) -> Callable[..., None]:
-        """``layer``'s write into NHD pages, ``(pages, k, v, page_idx, cache_idx)``, which stores what `quantize`
-        gives. `KVCache` binds it once per layer. The writes sit with their kernels in kv/cache.py, which imports this
-        module, so each format imports its write when the cache asks for it."""
-
 
 @dataclass(frozen=True)
 class PlainKV(KVFormat):
@@ -75,15 +63,6 @@ class PlainKV(KVFormat):
     def digest(self) -> bytes:
         # the bytes `fingerprint` hashes a dtype as, so a plain pool's root is the one its dtype gives
         return str(self.stored_dtype).encode()
-
-    def quantize(self, k: torch.Tensor, v: torch.Tensor, layer: int) -> tuple[torch.Tensor, torch.Tensor]:
-        return k.to(self.stored_dtype), v.to(self.stored_dtype)
-
-    def nhd_write(self, layer: int) -> Callable[..., None]:
-        # a cast needs no scale, so the launch takes no argument for one, since Triton's launcher pays for each
-        from mstar.engine.resources.kv.cache import _kv_scatter_nhd_eager
-
-        return _kv_scatter_nhd_eager
 
 
 @dataclass(frozen=True)
@@ -161,6 +140,8 @@ class Fp8KV(KVFormat):
 
     name = "fp8_e4m3"
     stored_dtype = torch.float8_e4m3fn
+    # the clamp before the cast, e4m3's largest finite value
+    bound = _E4M3_MAX
 
     def __init__(self, quant: KVQuant, tp_size: int, rank: int, device: torch.device):
         heads = kv_heads_of_rank(quant.k_scale.shape[1], tp_size, rank)
@@ -175,15 +156,9 @@ class Fp8KV(KVFormat):
         return self._digest
 
     def quantize(self, k: torch.Tensor, v: torch.Tensor, layer: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """``layer``'s ``k`` and ``v`` ([tokens, KV heads, head_dim]) as the pool stores them: the rule every writer
+        is held to."""
         return _to_e4m3(k, self.k_scale[layer]), _to_e4m3(v, self.v_scale[layer])
-
-    def nhd_write(self, layer: int) -> Callable[..., None]:
-        from mstar.engine.resources.kv.cache import _kv_scatter_nhd_quant_eager
-
-        return partial(
-            _kv_scatter_nhd_quant_eager, k_scale=self.k_scale[layer], v_scale=self.v_scale[layer], bound=_E4M3_MAX,
-            quantize=partial(self.quantize, layer=layer),
-        )
 
 
 def _to_e4m3(x: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:

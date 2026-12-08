@@ -4,6 +4,7 @@ import queue
 import threading
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from functools import partial
 from typing import TYPE_CHECKING
 
 import torch
@@ -11,7 +12,7 @@ import triton
 import triton.language as tl
 
 from mstar.engine.resources.kv.config import KVLayout, PagedKVConfig
-from mstar.engine.resources.kv.format import KVFormat, PlainKV
+from mstar.engine.resources.kv.format import Fp8KV, KVFormat, PlainKV
 
 if TYPE_CHECKING:
     from mstar.engine.resources.context_parallel import ContextParallel
@@ -225,6 +226,17 @@ def _kv_scatter_nhd_quant_eager(
     layer[page_idx, 1, cache_idx] = v
 
 
+# Each format's write into one layer's NHD pages, by format class, which stores what the format's rule gives. A plain
+# pool's launch takes no scale arguments, since Triton's launcher pays for each one.
+_NHD_WRITES: dict[type[KVFormat], Callable[[KVFormat, int], Callable[..., None]]] = {
+    PlainKV: lambda fmt, layer: _kv_scatter_nhd_eager,
+    Fp8KV: lambda fmt, layer: partial(
+        _kv_scatter_nhd_quant_eager, k_scale=fmt.k_scale[layer], v_scale=fmt.v_scale[layer], bound=fmt.bound,
+        quantize=partial(fmt.quantize, layer=layer),
+    ),
+}
+
+
 class KVCache:
     """Owns the KV storage and all layout-dependent addressing, so that
     consumers (KV transfer, attention) stay layout-agnostic.
@@ -243,8 +255,10 @@ class KVCache:
     ):
         self.config = cfg
         self.format = format
-        # each layer's write into NHD pages, which the format picks once
-        self._nhd_writes = [format.nhd_write(layer) for layer in range(cfg.num_layers)]
+        # each layer's write into NHD pages, picked once for the format
+        self._nhd_writes = [
+            _NHD_WRITES[type(format)](format, layer) for layer in range(cfg.num_layers)
+        ] if cfg.layout == KVLayout.NHD else []
         self.placement = placement
         slots = self.page_slots
         # layer -> its view; set only when the pool has groups of two page sizes
