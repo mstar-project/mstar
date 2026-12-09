@@ -1024,7 +1024,11 @@ class AcceleratorGraphRunner:
                         f"context-parallel KV pools {pools} can't plan: capture it at batch size 1 only, "
                         "or turn context_parallel off"
                     )
-            if self._comm_group.world_size > 1 and getattr(self._comm_group, "cpu_group", True) is not None and slot_specs:
+            if (
+                self._comm_group.world_size > 1
+                and getattr(self._comm_group, "cpu_group", True) is not None
+                and slot_specs
+            ):
                 config_idxs = sorted({spec.config_idx for spec in slot_specs})
                 ordered_buckets = list(dict.fromkeys(spec.bucket for spec in slot_specs))
                 agreed = self._comm_group.agree(
