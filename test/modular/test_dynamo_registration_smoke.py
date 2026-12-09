@@ -55,6 +55,22 @@ def test_every_adapter_surface_maps():
             assert True  # registered separately on the realtime endpoint
 
 
+def test_a_bridge_refusal_is_dynamo_s_invalid_argument():
+    """From ai-dynamo 1.7, the frontend sends the client a handler's error text
+    only for an ``InvalidArgument``; any other exception, ``code`` and
+    ``message`` attributes included, reaches it as "Bad Request" or
+    "Invalid request"."""
+    pytest.importorskip("dynamo.llm")
+    from dynamo.llm.exceptions import InvalidArgument
+
+    from mstar.integrations.dynamo.bridges import _BadRequestError
+
+    refusal = _BadRequestError("n must be between 1 and 10, got 0")
+    assert isinstance(refusal, InvalidArgument)
+    assert isinstance(refusal, ValueError)  # what the bridges and the native routes catch
+    assert str(refusal) == "n must be between 1 and 10, got 0"
+
+
 def _minimal_model_dir(tmp_path):
     """Smallest on-disk model the card loader accepts (config + tokenizer)."""
     (tmp_path / "config.json").write_text(json.dumps({

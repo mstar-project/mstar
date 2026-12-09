@@ -64,6 +64,7 @@ from mstar.api_server.openai.serving_realtime import (
     response_object,
     server_event,
 )
+from mstar.utils.client_errors import scrub_paths
 from mstar.utils.generation_kwargs import offset_seed
 from mstar.utils.utf8_stream import Utf8Stream
 
@@ -113,17 +114,9 @@ def _clean(request: dict) -> dict:
     return {k: v for k, v in request.items() if k not in _STRIP_KEYS}
 
 
-def _inline_result(response_format, n=1) -> None:
-    """``check_inline_result``, refused as a client error."""
-    try:
-        check_inline_result(response_format, n)
-    except ValueError as exc:
-        raise _BadRequestError(str(exc)) from exc
-
-
 def _image_body(request: dict) -> dict:
     """NvCreateImageRequest -> body for the native image request model."""
-    _inline_result(request.get("response_format"))  # n is served, as on the native route
+    check_inline_result(request.get("response_format"))  # n is served, as on the native route
     body = _clean(request)
     body.pop("response_format", None)  # checked above; null would fail the request model
     for key in _IMAGE_NVEXT_KEYS:
@@ -135,7 +128,7 @@ def _image_body(request: dict) -> dict:
 
 def _video_body(request: dict) -> dict:
     """NvCreateVideoRequest -> body for the native video request model."""
-    _inline_result(request.get("response_format"))
+    check_inline_result(request.get("response_format"))
     if request.get("output_format") not in (None, "mp4"):
         raise ValueError(f"unsupported output_format {request['output_format']!r}; only 'mp4'")
     body = _clean(request)
@@ -169,19 +162,35 @@ def _speech_body(request: dict) -> dict:
     return body
 
 
-class _BadRequestError(ValueError):
-    """A 400 whose message reaches the client as written.
+try:
+    from dynamo.llm.exceptions import InvalidArgument as _DynamoInvalidArgument
+except ImportError:  # the bridges are importable (and tested) without the dynamo extra
+    _PUBLIC_400_BASES: tuple[type[Exception], ...] = (ValueError,)
+else:
+    _PUBLIC_400_BASES = (_DynamoInvalidArgument, ValueError)
 
-    Dynamo's worker reads ``code`` and ``message`` off any exception the
-    handler raises; a bare ``ValueError`` is a 400 too, but reaches the client
-    as ``ValueError: <message>``.
+
+class _BadRequestError(*_PUBLIC_400_BASES):
+    """A refusal whose text reaches the client: an HTTP 400, or an error event
+    with code 400 once a stream has started.
+
+    Dynamo shows a handler's error text to the client only when it raised
+    Dynamo's ``InvalidArgument``; any other exception, a ``ValueError``
+    included, reaches the client as a generic message.
     """
 
-    code = 400
 
-    def __init__(self, message: str):
-        super().__init__(message)
-        self.message = message
+@contextlib.contextmanager
+def _refused_as_bad_request():
+    """A ``ValueError`` raised before a request is queued is the client's: it is
+    refused with its text, server paths cut to base names, as the native routes
+    refuse it (``exception_status_text``)."""
+    try:
+        yield
+    except ValueError as exc:
+        if isinstance(exc, _BadRequestError):
+            raise
+        raise _BadRequestError(scrub_paths(str(exc))) from exc
 
 
 class RequestBridge:
@@ -204,7 +213,7 @@ class RequestBridge:
         elif "prompt" in request:
             yield await self._images(request, context)
         else:
-            raise ValueError(
+            raise _BadRequestError(
                 "request has none of 'messages' (chat), 'input' (speech), 'prompt' (images)"
             )
 
@@ -229,8 +238,8 @@ class RequestBridge:
                 modalities,
             )
             body["modalities"] = ["text"]
-        req = ChatCompletionRequest.model_validate(body)
-        try:
+        with _refused_as_bad_request():
+            req = ChatCompletionRequest.model_validate(body)
             # the bridge parses no tool call out of a reply, even where the adapter serves them
             _refuse_tool_calls(req.model_extra or {})
             if self.adapter.stop_strings(req):
@@ -238,8 +247,6 @@ class RequestBridge:
                 # the model's text as it comes and would run past the stop
                 raise ValueError("stop is not supported on this endpoint")
             args = self.adapter.chat_to_request(req, self.server.upload_dir, ChatLimits.of(self.server.model))
-        except ValueError as exc:
-            raise _BadRequestError(str(exc)) from exc
         rid = self._submit(args, prefix="chatcmpl")
         created = int(time.time())
 
@@ -284,39 +291,37 @@ class RequestBridge:
     # ------------------------------------------------------------------
 
     async def _images(self, request: dict, context) -> dict:
-        body = _image_body(request)
-        req = ImageGenerationRequest.model_validate(body)
+        with _refused_as_bad_request():
+            body = _image_body(request)
+            req = ImageGenerationRequest.model_validate(body)
 
-        reference = body.get("input_reference")
-        if reference:
-            from mstar.api_server import media_io
-            # one engine request, as on the native route, which refuses an n it would drop
-            _inline_result(None, req.n)
-            _, path = media_io.resolve_media_ref(reference, self.server.upload_dir)
-            extra = dict(req.model_extra or {})
-            extra.pop("input_reference", None)
-            # seed is a declared field, so model_extra never carries it; the
-            # edit adapter expects it in extra_kwargs (the native multipart
-            # route feeds it from a form field).
-            if req.seed is not None:
-                extra.setdefault("seed", req.seed)
-            submits = [self.adapter.image_edit_to_request(req.prompt, path, extra)]
-        else:
-            # OpenAI ``n``: n engine requests submitted up front, image i
-            # seeded seed + i — the native create_images contract, so image 0
-            # is bit-identical to the same request with n=1.
-            args = self.adapter.image_to_request(req, self.server.upload_dir)
-            try:
+            reference = body.get("input_reference")
+            if reference:
+                from mstar.api_server import media_io
+                # one engine request, as on the native route, which refuses an n it would drop
+                check_inline_result(None, req.n)
+                _, path = media_io.resolve_media_ref(reference, self.server.upload_dir)
+                extra = dict(req.model_extra or {})
+                extra.pop("input_reference", None)
+                # seed is a declared field, so model_extra never carries it; the
+                # edit adapter expects it in extra_kwargs (the native multipart
+                # route feeds it from a form field).
+                if req.seed is not None:
+                    extra.setdefault("seed", req.seed)
+                submits = [self.adapter.image_edit_to_request(req.prompt, path, extra)]
+            else:
+                # OpenAI ``n``: n engine requests submitted up front, image i
+                # seeded seed + i — the native create_images contract, so image 0
+                # is bit-identical to the same request with n=1.
+                args = self.adapter.image_to_request(req, self.server.upload_dir)
                 n = image_count(req)
-            except ValueError as exc:
-                raise _BadRequestError(str(exc)) from exc
-            submits = [args]
-            seed = args.model_kwargs.get("seed")
-            for i in range(1, n):
-                kwargs = dict(args.model_kwargs)
-                if seed is not None:
-                    kwargs["seed"] = offset_seed(int(seed), i)
-                submits.append(dataclasses.replace(args, model_kwargs=kwargs))
+                submits = [args]
+                seed = args.model_kwargs.get("seed")
+                for i in range(1, n):
+                    kwargs = dict(args.model_kwargs)
+                    if seed is not None:
+                        kwargs["seed"] = offset_seed(int(seed), i)
+                    submits.append(dataclasses.replace(args, model_kwargs=kwargs))
 
         rids = [self._submit(args, prefix="img") for args in submits]
         images: list[bytes] = []
@@ -351,14 +356,15 @@ class RequestBridge:
         ``NvAudioSpeechResponse`` out; the frontend unwraps ``b64_json`` into
         a raw audio-bytes response with the codec's content type)."""
         started = time.monotonic()
-        body = _speech_body(request)
-        from mstar.api_server import media_io
-        model = self.server.model
-        sample_rate = model.get_output_sample_rate("audio") if model is not None else 24000
-        # refuse a codec we cannot produce before the request costs GPU time
-        fmt = media_io.check_audio_format(body["response_format"], sample_rate=sample_rate)
-        req = SpeechRequest.model_validate(body)
-        args = self.adapter.speech_request(req, self.server.upload_dir)
+        with _refused_as_bad_request():
+            body = _speech_body(request)
+            from mstar.api_server import media_io
+            model = self.server.model
+            sample_rate = model.get_output_sample_rate("audio") if model is not None else 24000
+            # refuse a codec we cannot produce before the request costs GPU time
+            fmt = media_io.check_audio_format(body["response_format"], sample_rate=sample_rate)
+            req = SpeechRequest.model_validate(body)
+            args = self.adapter.speech_request(req, self.server.upload_dir)
 
         rid = self._submit(args, prefix="speech")
         pcm = bytearray()
@@ -398,10 +404,11 @@ class RequestBridge:
         """Dedicated endpoint handler for ``/v1/videos`` bodies
         (``NvCreateVideoRequest`` in, one ``NvVideosResponse`` out)."""
         started = time.monotonic()
-        body = _video_body(request)
-        req = VideoGenerationRequest.model_validate(body)
-        _inline_result(req.response_format, req.n)  # one engine request, one video
-        args = self.adapter.video_to_request(req, self.server.upload_dir)
+        with _refused_as_bad_request():
+            body = _video_body(request)
+            req = VideoGenerationRequest.model_validate(body)
+            check_inline_result(req.response_format, req.n)  # one engine request, one video
+            args = self.adapter.video_to_request(req, self.server.upload_dir)
 
         rid = self._submit(args, prefix="vid")
         videos: list[bytes] = []
@@ -468,16 +475,19 @@ def _submit(server: APIServer, args: SubmitArgs, prefix: str) -> str:
 
     rid = f"{prefix}-{uuid.uuid4()}"
     try:
-        server.submit_request(
-            text=args.text,
-            file_paths=args.file_paths,
-            input_modalities=args.input_modalities,
-            output_modalities=args.output_modalities,
-            model_kwargs=args.model_kwargs,
-            prompt_parts=args.prompt_parts,
-            streaming=True,
-            request_id=rid,
-        )
+        # its ValueErrors (generation kwargs out of range, an unknown modality)
+        # are raised before the request is queued
+        with _refused_as_bad_request():
+            server.submit_request(
+                text=args.text,
+                file_paths=args.file_paths,
+                input_modalities=args.input_modalities,
+                output_modalities=args.output_modalities,
+                model_kwargs=args.model_kwargs,
+                prompt_parts=args.prompt_parts,
+                streaming=True,
+                request_id=rid,
+            )
     finally:
         # the bridges save each request's media under upload_dir, and nothing
         # downstream deletes it once the request is read. The delay starts at
@@ -1138,7 +1148,8 @@ class TensorBridge:
     async def generate(self, request: dict, context=None):
         named = {t["metadata"]["name"]: t for t in request.get("tensors", [])}
         parameters = request.get("parameters") or {}
-        args = self.spec.submit_args(named, self.server.upload_dir, parameters)
+        with _refused_as_bad_request():
+            args = self.spec.submit_args(named, self.server.upload_dir, parameters)
         # An aggregating spec folds every mapped chunk into ONE response —
         # required for unary ModelInfer when the engine emits multiple
         # chunks per request. Non-aggregating requests get one response
