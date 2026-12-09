@@ -8,7 +8,7 @@ import pytest
 import torch
 
 from mstar.model.qwen3_omni.config import THINKER_KV, THINKER_MIXED, THINKER_SHARD
-from mstar.model.qwen3_omni.submodules import ThinkerSubmodule
+from mstar.model.qwen3_omni.submodules import TalkerSubmodule, ThinkerSubmodule
 from mstar.model.submodule_base import ARNodeInputs, with_segment_steps
 
 HIDDEN = 4
@@ -109,6 +109,17 @@ def test_one_vision_capture_serves_vision_and_mixed_steps(thinker):
     assert len(vision) == 1
     assert vision[0].replay_graph_walks == ["prefill_vision", THINKER_MIXED]
     assert vision[0].additional_key_info == "deepstack"
+
+
+def test_a_step_at_the_token_budget_has_a_capture_of_its_size(thinker):
+    budget = ThinkerSubmodule.MAX_BATCH_TOKENS
+    mixed = [c for c in thinker.get_accelerator_graph_configs(torch.device("cpu"))
+             if THINKER_MIXED in c.replay_graph_walks]
+    assert len(mixed) == 2
+    for config in mixed:
+        assert all(budget in ladder for ladder in config.capture_token_lengths.values())
+    # a Thinker prefill chunk reaches the Talker whole, as one prefill step
+    assert budget in TalkerSubmodule.TALKER_PREFILL_TOKEN_BUCKETS
 
 
 @pytest.mark.parametrize("step_walk,walks", [
