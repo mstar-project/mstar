@@ -133,6 +133,8 @@ ALLOWED_IN_FUNCTION = {
 }
 # what a module defines to be handed the node's built resources, rather than its handles (`bind_state`)
 RESOURCE_BINDS = {"bind_resources", "bind_node_resources"}
+# a hook the engine no longer calls, so an override would be ignored rather than fail
+HAND_WRITTEN_SPECS = {"get_node_resources"}
 # what builds a LoRA spec, which only the bridge's own files do
 LORA_SPEC_BUILDERS = {"declared_lora_spec", "module_lora_spec", "join_lora_specs", "LoraSpec"}
 LORA_BRIDGE = {Path("mstar/model/base.py"), Path("mstar/model/components/lora/modules.py")}
@@ -226,6 +228,8 @@ def _violations(source: str, path: str = "") -> tuple[list[str], set[tuple[str, 
             ]
         elif isinstance(node, ast.FunctionDef) and node.name in RESOURCE_BINDS:
             found.append(f"def {node.name} at line {node.lineno}, which takes the built resources")
+        elif isinstance(node, ast.FunctionDef) and node.name in HAND_WRITTEN_SPECS:
+            found.append(f"def {node.name} at line {node.lineno}, which the engine no longer reads")
         elif isinstance(node, ast.Attribute) and node.attr in FORBIDDEN_ATTRIBUTES:
             found.append(f".{node.attr} at line {node.lineno}")
         elif breaks:
@@ -414,6 +418,7 @@ def test_an_exception_for_one_file_refuses_the_import_in_another(monkeypatch):
     ("def f(self): return self.kv.reads['attn']", ".reads"),
     ("@torch.compiler.disable\ndef f(): pass", "torch.compiler.disable"),
     ("class M:\n    def bind_resources(self, resources): pass", "def bind_resources"),
+    ("class M:\n    def get_node_resources(self): return []", "def get_node_resources"),
     ("from mstar.model.components.lora.modules import module_lora_spec", "module_lora_spec, which is the bridge's"),
     ("from mstar.model.components.lora import modules", "import modules, which is the bridge's"),
     ("from mstar.model.components import lora", "import lora, which is the bridge's"),
