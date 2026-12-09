@@ -177,6 +177,15 @@ export const modelCards = [
     outputs: ["text", "audio"],
   },
   {
+    name: "PersonaPlex",
+    vendor: "NVIDIA",
+    logo: "https://cdn-avatars.huggingface.co/v1/production/uploads/65df9200dc3292a8983e5017/Vs5FPVCH-VZBipV3qKTuy.png",
+    href: "/models/personaplex",
+    blurb: "A recorded conversation replayed, with a time-aligned spoken reply in a preset voice.",
+    inputs: ["audio"],
+    outputs: ["text", "audio"],
+  },
+  {
     name: "Whisper",
     vendor: "OpenAI",
     logo: "https://cdn-avatars.huggingface.co/v1/production/uploads/68783facef79a05727260de3/UPX5RQxiPGA-ZbBmArIKq.png",

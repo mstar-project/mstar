@@ -77,7 +77,8 @@
               "models/fish-s2-pro",
               "models/voxcpm2",
               "models/omnivoice",
-              "models/nemotron-voicechat"
+              "models/nemotron-voicechat",
+              "models/personaplex"
             ]
           },
           {
