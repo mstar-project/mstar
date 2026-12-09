@@ -68,12 +68,12 @@ def tl_compute_type(dtype: torch.dtype) -> tl.dtype:
 
 def runs_per_pair(
     hidden_states: torch.Tensor, w1: torch.Tensor, top_k: int, activation: str = "silu",
-    skip_invalid: bool = False, softcaps: tuple[float, float] | None = None,
+    skip_invalid: bool = False,
 ) -> bool:
     """Whether ``fused_experts``, given no alignment and no LoRA, runs this batch as per-pair
     GEMVs, which read none: a caller that could precompute one has no use for it then. Up to
     the ``moe_decode`` entry's crossover for these experts on this GPU (``decode.routed_tuning``)."""
-    if skip_invalid or activation != "silu" or softcaps is not None or not hidden_states.is_cuda \
+    if skip_invalid or activation != "silu" or not hidden_states.is_cuda \
             or not current_platform.is_cuda():
         return False
     # imported here: it needs triton's CUDA extras, which CPU hosts may lack. Its per-pair
@@ -137,8 +137,9 @@ def fused_experts(
         output before the activation and to the down GEMM's (weighted)
         output before the top-k sum. None when the layer has none bound.
     softcaps : tuple[float, float], optional
-        ``(gate, up)`` caps of the softcapped SwiGLU (``act_and_mul_kernel``),
-        which runs on the grouped path at every batch size.
+        ``(gate, up)`` caps of the softcapped SwiGLU, on either path: the
+        per-pair GEMVs' activation (``decode.routed_experts``) up to the
+        ``moe_decode`` entry's crossover, ``act_and_mul_kernel`` past it.
 
     Returns
     -------
@@ -163,16 +164,14 @@ def fused_experts(
     top_k = topk_ids.shape[1]
     topk_ids = _align_ids(topk_ids)
     topk_weights = topk_weights.contiguous()
-    if alignment is None and lora is None and runs_per_pair(
-        hidden_states, w1, top_k, activation, skip_invalid, softcaps,
-    ):
+    if alignment is None and lora is None and runs_per_pair(hidden_states, w1, top_k, activation, skip_invalid):
         from mstar.utils.fused_moe import decode
 
         # At a few tokens each expert's GEMM tile is mostly padding rows: per-pair GEMVs
         # read the same weights without the sort, the padding or a separate SwiGLU and sum.
         # LoRA deltas join the grouped GEMMs' outputs, which this path has none of.
         return decode.routed_experts(hidden_states, w1, w2, topk_weights, topk_ids,
-                                     reduce=reduce_results)
+                                     reduce=reduce_results, softcaps=softcaps)
 
     # tuned launch options must reach a compiled launch as constants, and the alignment's torch
     # fallback breaks the graph before it, so a compiled call without the CUDA op runs the default

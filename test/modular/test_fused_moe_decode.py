@@ -149,7 +149,8 @@ def test_swiglu_limit_reaches_every_activation(tokens, limit, launches):
     for name, _, args, _ in launches:
         if "gate_up" in name:
             floats = [a for a in args if isinstance(a, float)]
-            assert floats == [7.0 if limit else 0.0]
+            # the clamp's limit, then on the per-pair kernel the up softcap's cap, 0 without one
+            assert floats == [7.0 if limit else 0.0] + ([0.0] if name == "_gate_up_kernel" else [])
 
 
 GROUPED = ("_plan_kernel", "_grouped_gate_up_kernel", "_grouped_down_kernel", "_sum_kernel")
