@@ -42,6 +42,16 @@ def _supports_pdl() -> bool:
     return current_platform.has_cuda_capability(9)
 
 
+@functools.cache
+def _use_decode_kernel() -> bool:
+    """Dedicated single-token width-4 decode kernel: ROCm only.
+
+    NVIDIA Hopper launches the general kernel with PDL, which the decode
+    kernel does not use, so non-ROCm platforms stay on the general kernel.
+    """
+    return current_platform.is_rocm()
+
+
 
 @triton.jit(do_not_specialize_on_alignment=["num_cache_lines"])
 def _causal_conv1d_fwd_kernel(  # continuous batching
@@ -1144,6 +1154,86 @@ def _causal_conv1d_update_kernel(
         tl.store(o_ptrs, acc, mask=mask_1d)
 
 
+@triton.jit
+def _causal_conv1d_decode_kernel(
+    x_ptr, w_ptr, bias_ptr, state_ptr, slots_ptr,
+    dim, stride_x_row, stride_w_dim, stride_w_width, stride_state_slot, stride_state_dim, stride_state_tok,
+    stride_slots, null_slot,
+    HAS_BIAS: tl.constexpr, SILU_ACTIVATION: tl.constexpr, BLOCK_N: tl.constexpr,
+):
+    row = tl.program_id(0)
+    cols = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
+    slot = tl.load(slots_ptr + row * stride_slots).to(tl.int64)
+    if slot == null_slot:
+        return
+    mask = cols < dim
+    state = state_ptr + slot * stride_state_slot + cols * stride_state_dim
+    col0 = tl.load(state, mask=mask, other=0.0)
+    col1 = tl.load(state + stride_state_tok, mask=mask, other=0.0)
+    col2 = tl.load(state + 2 * stride_state_tok, mask=mask, other=0.0)
+    x_ptrs = x_ptr + row * stride_x_row + cols
+    x = tl.load(x_ptrs, mask=mask, other=0.0)
+    w = w_ptr + cols * stride_w_dim
+    if HAS_BIAS:
+        acc = tl.load(bias_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+    else:
+        acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
+    acc += col0 * tl.load(w, mask=mask, other=0.0)
+    acc += col1 * tl.load(w + stride_w_width, mask=mask, other=0.0)
+    acc += col2 * tl.load(w + 2 * stride_w_width, mask=mask, other=0.0)
+    acc += x * tl.load(w + 3 * stride_w_width, mask=mask, other=0.0)
+    tl.store(state, col1, mask=mask)
+    tl.store(state + stride_state_tok, col2, mask=mask)
+    tl.store(state + 2 * stride_state_tok, x, mask=mask)
+    if SILU_ACTIVATION:
+        acc = acc / (1 + tl.exp(-acc))
+    tl.store(x_ptrs, acc, mask=mask)
+
+
+def decode_kernel_fits(
+    x: torch.Tensor,
+    conv_state: torch.Tensor,
+    weight: torch.Tensor,
+    conv_state_indices: torch.Tensor | None = None,
+) -> bool:
+    """Whether ``_causal_conv1d_decode_kernel`` covers these operands."""
+    return (
+        conv_state_indices is not None
+        and x.dim() == 2
+        and x.stride(1) == 1
+        and x.dtype == conv_state.dtype
+        and weight.shape[1] == 4
+        and conv_state.shape[2] == 3
+    )
+
+
+def _causal_conv1d_decode(
+    x: torch.Tensor,
+    conv_state: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    activation: str | None,
+    conv_state_indices: torch.Tensor,
+    null_block_id: int,
+) -> torch.Tensor:
+    """Private single-token width-4 ROCm decode launcher for ``causal_conv1d_update``.
+
+    Callers must normalize ``activation``, handle CPU operands, and verify
+    ``null_block_id is not None`` and ``decode_kernel_fits(...)`` first.
+    """
+    rows, dim = x.shape
+    block_n = 256
+    _causal_conv1d_decode_kernel[(rows, triton.cdiv(dim, block_n))](
+        x, weight, bias, conv_state, conv_state_indices,
+        dim, x.stride(0), weight.stride(0), weight.stride(1),
+        conv_state.stride(0), conv_state.stride(1), conv_state.stride(2),
+        conv_state_indices.stride(0), null_block_id,
+        HAS_BIAS=bias is not None, SILU_ACTIVATION=activation in ("silu", "swish"), BLOCK_N=block_n,
+        num_warps=4,
+    )
+    return x
+
+
 def causal_conv1d_update(
     x: torch.Tensor,
     conv_state: torch.Tensor,
@@ -1216,6 +1306,28 @@ def causal_conv1d_update(
         activation = "silu" if activation is True else None
     elif activation is not None:
         assert activation in ["silu", "swish"]
+
+    if (
+        _use_decode_kernel()
+        and not validate_data
+        and query_start_loc is None
+        and num_accepted_tokens is None
+        and out is None
+        and update_state
+        and block_idx_last_scheduled_token is None
+        and initial_state_idx is None
+        and null_block_id is not None
+        and decode_kernel_fits(x, conv_state, weight, conv_state_indices)
+    ):
+        return _causal_conv1d_decode(
+            x,
+            conv_state,
+            weight,
+            bias=bias,
+            activation=activation,
+            conv_state_indices=conv_state_indices,
+            null_block_id=null_block_id,
+        )
 
     original_x_dtype = x.dtype
     x = x.to(conv_state.dtype)
