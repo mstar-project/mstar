@@ -140,10 +140,10 @@ def test_refuses_a_pool_it_cannot_run(kwargs, match):
 
 
 def test_default_kernels(monkeypatch):
-    """The resource picks the fused kernels where they run the pool and the layers it binds,
-    and the torch reference (no captured prefill) off CUDA, on ROCm (the fused kernels inline
-    PTX), at a head dim they aren't validated for, and for a layer with a full-rank output gate.
-    A spec that leaves the config's default backend builds."""
+    """The resource picks the fused kernels where they run the pool and the layers it binds
+    (a ``"cuda"`` device, NVIDIA's or AMD's), and the torch reference (no captured prefill) off
+    the GPU, at a head dim they aren't validated for, and for a layer with a full-rank output
+    gate. A spec that leaves the config's default backend builds."""
     _, kda = build(backend=LinearAttnBackend.FLASHINFER)
     assert isinstance(kda, KDAManager) and isinstance(kda.kernels, TorchKDAKernels)
     assert not kda.prefill_capturable
@@ -163,10 +163,86 @@ def test_default_kernels(monkeypatch):
     kda = built_on_cuda(dim=128)
     kda.bind_layer(lower_bound=-5.0, full_rank_output_gate=True)
     assert isinstance(kda.kernels, TorchKDAKernels)
-    monkeypatch.setattr(kda_mod.current_platform, "is_rocm", lambda: True)
-    assert isinstance(built_on_cuda(dim=128).kernels, TorchKDAKernels)
-    # the torch reference takes any activation dtype and bound
-    assert isinstance(built_on_cuda(dim=128, conv_dtype=torch.float16).kernels, TorchKDAKernels)
+
+
+@pytest.mark.parametrize(("rocm", "smem", "bv", "expected_stages"), [
+    (False, 228 * 1024, 32, 3),   # H100/H200/B200
+    (False, 228 * 1024, 64, 3),
+    (False, 99 * 1024, 32, 3),    # Ada sm_89 / L40S / sm_86 / sm_120: 3 stages at BV=32
+    (False, 99 * 1024, 64, 2),    # Ada sm_89 / L40S / sm_86 / sm_120: 2 stages at BV=64 (not 1)
+    (True, 64 * 1024, 32, 2),     # gfx942 MI300X: 2 stages fit at BV=32
+    (True, 64 * 1024, 64, 1),     # gfx942 MI300X: 1 stage at BV=64
+    (True, 160 * 1024, 32, 3),    # gfx950
+    (True, 160 * 1024, 64, 3),
+    (False, None, 64, 3),         # CPU / unknown
+])
+def test_kda_prefill_passes_platform_is_rocm_and_smem_stages(
+    monkeypatch, rocm, smem, bv, expected_stages,
+):
+    """``kda_prefill`` passes ``IS_ROCM`` from ``current_platform`` to the kernels that call
+    ``_sigmoid`` (so PTX inline asm is never compiled on ROCm) and derives scan ``STAGES`` from
+    tile bytes against ``current_platform.max_shared_mem_per_block``."""
+    from types import SimpleNamespace
+
+    from mstar import platforms
+    from mstar.engine.resources.linear_attn import kda_triton
+
+    kib = 1024
+    assert kda_triton.scan_stages_for(64 * kib, bv=32) == 2
+    assert kda_triton.scan_stages_for(64 * kib, bv=64) == 1
+    assert kda_triton.scan_stages_for(99 * kib, bv=32) == 3
+    assert kda_triton.scan_stages_for(99 * kib, bv=64) == 2
+    assert kda_triton.scan_stages_for(128 * kib, bv=64) == 3
+    assert kda_triton.scan_stages_for(160 * kib, bv=64) == 3
+    assert kda_triton.scan_stages_for(228 * kib, bv=64) == 3
+    assert kda_triton.scan_stages_for(None, bv=64) == 3
+    assert kda_triton.CONFIG.scan_stages == kda_triton.PrefillConfig().scan_stages == 0
+
+    recorded: dict[str, dict] = {}
+
+    def spy_kernel(name):
+        class _Launcher:
+            def __getitem__(self, grid):
+                def _call(*args, **kwargs):
+                    recorded[name] = kwargs
+                return _call
+        return _Launcher()
+
+    monkeypatch.setattr(
+        platforms, "resolve_platform",
+        lambda: SimpleNamespace(
+            is_rocm=lambda: rocm,
+            max_shared_mem_per_block=lambda device=None: smem,
+        ),
+    )
+    monkeypatch.setattr(kda_triton, "triton", SimpleNamespace(cdiv=lambda a, b: -(-a // b)), raising=False)
+    # 1 span * H=2 * D=128 // 32 = 8 programs: <= 128 picks BV=32, > 1 picks BV=64
+    monkeypatch.setattr(kda_triton, "_num_sms", lambda dev: 128 if bv == 32 else 1)
+    for kname in ("_kda_conv_kernel", "_kda_intra_kernel", "_kda_scan_kernel", "_kda_out_norm_kernel"):
+        monkeypatch.setattr(kda_triton, kname, spy_kernel(kname), raising=False)
+
+    H, D, T = 2, 128, 4
+    P = H * D
+    proj = torch.zeros(T, 3 * P + H + 2 * D, dtype=torch.bfloat16)
+    conv_pool = torch.zeros(2, 3 * P, 3, dtype=torch.bfloat16)
+    conv_w = torch.zeros(3 * P, 4)
+    f_b = torch.zeros(P, D, dtype=torch.bfloat16)
+    g_b = torch.zeros(P, D, dtype=torch.bfloat16)
+    dt_bias = torch.zeros(P)
+    a_log = torch.zeros(H)
+    norm_w = torch.ones(D)
+    state_pool = torch.zeros(2, H, D, D)
+    layout = torch.tensor(kda_triton.varlen_layout([T], chunk=64), dtype=torch.int32)
+    varlen = kda_triton.varlen_view(layout, torch.zeros(1, dtype=torch.int32), 1, T, chunk=64)
+
+    kda_triton.kda_prefill(
+        proj, conv_pool, conv_w, f_b, g_b, dt_bias, a_log, norm_w, state_pool, varlen,
+        num_heads=H, head_dim=D, lower_bound=-5.0, scale=D ** -0.5, norm_eps=1e-5,
+    )
+    assert recorded["_kda_conv_kernel"]["IS_ROCM"] is rocm
+    assert recorded["_kda_out_norm_kernel"]["IS_ROCM"] is rocm
+    assert recorded["_kda_scan_kernel"]["BV"] == bv
+    assert recorded["_kda_scan_kernel"]["STAGES"] == expected_stages
 
 
 def test_what_the_fused_kernels_cant_run_is_refused_at_load(monkeypatch):

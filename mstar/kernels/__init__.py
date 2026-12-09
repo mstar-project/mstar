@@ -8,6 +8,7 @@ code and adds nothing per step.
 """
 
 from mstar.kernels.registry import Impl, KernelOp, Target, Tolerance, get_op, op_names, register
+from mstar.kernels.stages import stages_that_fit
 from mstar.kernels.table import Choice, DeviceKey, TableEntry, device_key, table_dirs
 
 __all__ = [
@@ -22,5 +23,6 @@ __all__ = [
     "get_op",
     "op_names",
     "register",
+    "stages_that_fit",
     "table_dirs",
 ]

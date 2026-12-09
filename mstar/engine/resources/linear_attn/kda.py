@@ -26,7 +26,6 @@ from mstar.engine.resources.linear_attn.config import LinearAttnConfig, LinearAt
 from mstar.engine.resources.recurrent.config import DeltaNetGeometry
 from mstar.engine.resources.recurrent.pool import RecurrentAddressing, RecurrentStatePool
 from mstar.engine.resources.step import Segment, StepContext
-from mstar.platforms import current_platform
 from mstar.utils.h2d import PinnedStager
 
 logger = logging.getLogger(__name__)
@@ -110,8 +109,8 @@ def _default_kernels(device: torch.device, geometry: DeltaNetGeometry, conv_dtyp
     """The fused kernels where they run the pool's shape, else the torch reference. Where they
     would run, a dtype they don't take is a config error, not a slow fallback. A full-rank output
     gate can still move it to the reference (`KDAManager.bind_layer`)."""
-    # the Triton kernels inline NVIDIA PTX
-    if device.type != "cuda" or current_platform.is_rocm() or not kda_triton._HAS_TRITON:
+    # a "cuda" device on ROCm too: the kernels' one NVIDIA PTX op is gated by IS_ROCM
+    if device.type != "cuda" or not kda_triton._HAS_TRITON:
         return kda_torch.TorchKDAKernels()
     if not kda_triton.supported(geometry.head_k_dim):
         reason = f"head dim {geometry.head_k_dim}"
