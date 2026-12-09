@@ -46,7 +46,9 @@ AMD support is being built on main and isn't in the 0.3.0 release, so install fr
 For GLM-5.2 and GLM-5.3 on ROCm:
 
 - **MLA (`aiter_mla`)**: runs AITER's Triton MLA kernels over the paged MLA cache; NoPE models (such as GLM-5.3-Flash) pad a 16-wide zero RoPE slot to meet the kernel's minimum RoPE width.
-- **Unsupported or untested on ROCm**: DSA long context (`dsa_long_context: true`) is unsupported and refused at resource build time because FlashInfer's sparse MLA kernels are NVIDIA-only (dense context up to `index_topk` only); multi-token prediction (MTP / holed latent arrays on `aiter_mla`) is untested.
+- **KDA (`linear_attn`)**: runs its fused Triton kernels on ROCm, sizing the scan pipeline depth to the GPU's per-block LDS.
+- **Block-FP8 MoE**: runs the grouped Triton kernels (`moe_fp8`) on AMD GPUs with native FP8 matrix units. On `gfx942` (MI300X, MI325X), checkpoint `float8_e4m3fn` routed experts are converted in place to `float8_e4m3fnuz` with doubled scales at load time and served through `moe_fp8` at every batch size; tuned MI300X tile rows live in `mstar/kernels/tables/moe_fp8/AMD_Instinct_MI300X.json`.
+- **Unsupported or untested on ROCm**: DSA long context (`dsa_long_context: true`) is unsupported and refused at resource build time because FlashInfer's sparse MLA kernels are NVIDIA-only (dense context up to `index_topk` only); multi-token prediction (MTP / holed latent arrays on `aiter_mla`) and CDNA4 (`gfx950`) are untested.
 
 Configs that set `mps: true` (such as the default `minicpm_o` config) start on ROCm without an MPS daemon: each worker submits to the GPU's hardware queues directly. Whether sharing a GPU between workers improves throughput is unmeasured on AMD.
 
