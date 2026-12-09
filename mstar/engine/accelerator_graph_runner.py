@@ -1467,8 +1467,12 @@ class AcceleratorGraphRunner:
             self._compiled_forwards[spec.config_idx] = torch.compile(
                 forward, **compile_kwargs(spec.config.compile_mode, spec.config.inductor_options),
             )
+        is_packed = getattr(spec.config, "get_config_type", None) is not None and _is_packed(spec.config)
         return with_recompile_limit(with_inductor_overrides(
-            self._compiled_forwards[spec.config_idx], spec.num_tokens,
+            self._compiled_forwards[spec.config_idx],
+            spec.num_tokens,
+            rows=spec.bs,
+            is_packed=is_packed,
         ), self.recompile_limit)
 
     def _dummy_engine_inputs(
@@ -2413,6 +2417,8 @@ class PiecewiseAcceleratorGraphRunner:
             fn = with_inductor_overrides(
                 torch.compile(fn, **compile_kwargs(self._config.compile_mode)),
                 shape.total_tokens,
+                rows=shape.bs,
+                is_packed=self._config.get_config_type() == PiecewiseConfigType.PACKED,
             )
 
         def run_fn():
