@@ -114,6 +114,10 @@ class Platform:
         """
         return None
 
+    def warp_size(self, device=None) -> int:
+        """Hardware warp/wavefront width in lanes (32 on NVIDIA, 64 on CDNA)."""
+        return 32
+
     def supports_external_capture_events(self) -> bool:
         """Whether an accelerator graph can record an externally created event
         during capture and synchronize on it after replay (CUDA graphs support
@@ -304,6 +308,14 @@ def _query_cuda_max_shared_mem(idx: int | None) -> int | None:
     return None if val is None else int(val)
 
 
+def _query_rocm_warp_size(idx: int | None) -> int | None:
+    try:
+        ws = getattr(torch.cuda.get_device_properties(idx), "warp_size", None)
+        return int(ws) if ws else 64
+    except (AssertionError, RuntimeError):
+        return None
+
+
 def _normalize_visible_devices(value: str) -> list[str]:
     """Split a comma-separated device list, ignoring whitespace around entries."""
     return [entry.strip() for entry in value.split(",") if entry.strip()]
@@ -399,6 +411,12 @@ class RocmPlatform(Platform):
         return _cached_cuda_device_query(
             self, "max_shared_mem", device, _query_cuda_max_shared_mem, cache_none=False,
         )
+
+    def warp_size(self, device=None) -> int:
+        ws = _cached_cuda_device_query(
+            self, "warp_size", device, _query_rocm_warp_size, cache_none=False,
+        )
+        return 64 if ws is None else ws
 
     def supports_external_capture_events(self) -> bool:
         return False

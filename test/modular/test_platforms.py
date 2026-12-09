@@ -783,3 +783,28 @@ def test_per_device_cache_keys_by_device_index_only(monkeypatch):
     assert rocm.arch(1) == "gfx950"
     assert prop_calls == [0, 1]
     assert set(rocm._device_cache) == {0, 1}
+
+
+def test_warp_size_per_platform_and_rocm_cache(monkeypatch):
+    def fail(*args, **kwargs):
+        raise AssertionError("CUDA/CPU/XPU warp_size should not query GPU properties")
+
+    monkeypatch.setattr(torch.cuda, "get_device_properties", fail)
+    for plat in (CudaPlatform(), CpuPlatform(), XpuPlatform()):
+        assert plat.warp_size() == 32
+        assert plat.warp_size(torch.device("cuda", 0)) == 32
+
+    calls = []
+
+    def get_props(idx=None):
+        calls.append(idx)
+        return SimpleNamespace(warp_size=64 if idx == 0 else 32)
+
+    monkeypatch.setattr(torch.cuda, "get_device_properties", get_props)
+    rocm = RocmPlatform()
+    assert rocm.warp_size(0) == 64
+    assert rocm.warp_size(torch.device("cuda", 0)) == 64
+    assert rocm.warp_size("cuda:0") == 64
+    assert rocm.warp_size(1) == 32
+    assert calls == [0, 1]
+    assert rocm.warp_size(torch.device("cpu")) == 64

@@ -1,0 +1,88 @@
+{
+  "format": 2,
+  "op": "fused_add_rms_norm",
+  "entries": [
+    {
+      "dtype": "bfloat16",
+      "shape": {"hidden": 1024},
+      "provenance": {"device": "AMD Instinct MI325X", "arch": "gfx942", "date": "2026-11-20", "harness": "pre-harness MI325X bfloat16 Triton 2-D tile sweep (no measured block; re-sweep with python -m benchmark.kernels.sweep fused_add_rms_norm --dtype bfloat16 --shape hidden=1024)"},
+      "rows": {
+        "1": {"impl": "triton", "config": {"elems_per_thread": 2, "rows_per_program": 1, "waves_per_eu": 0}},
+        "4": {"impl": "triton", "config": {"elems_per_thread": 2, "rows_per_program": 1, "waves_per_eu": 1}},
+        "16": {"impl": "triton", "config": {"elems_per_thread": 2, "rows_per_program": 1, "waves_per_eu": 4}},
+        "64": {"impl": "triton", "config": {"elems_per_thread": 2, "rows_per_program": 1, "waves_per_eu": 2}},
+        "128": {"impl": "triton", "config": {"elems_per_thread": 2, "rows_per_program": 1, "waves_per_eu": 4}},
+        "512": {"impl": "triton", "config": {"elems_per_thread": 8, "rows_per_program": 4, "waves_per_eu": 1}},
+        "*": {"impl": "triton", "config": {"elems_per_thread": 8, "rows_per_program": 2, "waves_per_eu": 0}}
+      }
+    },
+    {
+      "dtype": "bfloat16",
+      "shape": {"hidden": 2048},
+      "provenance": {"device": "AMD Instinct MI325X", "arch": "gfx942", "date": "2026-11-20", "harness": "pre-harness MI325X bfloat16 Triton 2-D tile sweep (no measured block; re-sweep with python -m benchmark.kernels.sweep fused_add_rms_norm --dtype bfloat16 --shape hidden=2048)"},
+      "rows": {
+        "4": {"impl": "triton", "config": {"elems_per_thread": 8, "rows_per_program": 1, "waves_per_eu": 0}},
+        "128": {"impl": "triton", "config": {"elems_per_thread": 16, "rows_per_program": 2, "waves_per_eu": 1}},
+        "512": {"impl": "triton", "config": {"elems_per_thread": 8, "rows_per_program": 1, "waves_per_eu": 2}},
+        "2048": {"impl": "triton", "config": {"elems_per_thread": 32, "rows_per_program": 8, "waves_per_eu": 2}},
+        "*": {"impl": "triton", "config": {"elems_per_thread": 8, "rows_per_program": 2, "waves_per_eu": 0}}
+      }
+    },
+    {
+      "dtype": "bfloat16",
+      "shape": {"hidden": 4096},
+      "provenance": {"device": "AMD Instinct MI325X", "arch": "gfx942", "date": "2026-11-20", "harness": "pre-harness MI325X bfloat16 Triton 2-D tile sweep (no measured block; re-sweep with python -m benchmark.kernels.sweep fused_add_rms_norm --dtype bfloat16 --shape hidden=4096)"},
+      "rows": {
+        "1": {"impl": "triton", "config": {"elems_per_thread": 8, "rows_per_program": 1, "waves_per_eu": 1}},
+        "4": {"impl": "triton", "config": {"elems_per_thread": 8, "rows_per_program": 1, "waves_per_eu": 2}},
+        "16": {"impl": "triton", "config": {"elems_per_thread": 8, "rows_per_program": 1, "waves_per_eu": 0}},
+        "64": {"impl": "triton", "config": {"elems_per_thread": 8, "rows_per_program": 1, "waves_per_eu": 0}},
+        "128": {"impl": "triton", "config": {"elems_per_thread": 8, "rows_per_program": 1, "waves_per_eu": 1}},
+        "512": {"impl": "triton", "config": {"elems_per_thread": 32, "rows_per_program": 4, "waves_per_eu": 1}},
+        "2048": {"impl": "triton", "config": {"elems_per_thread": 32, "rows_per_program": 4, "waves_per_eu": 0}},
+        "*": {"impl": "triton", "config": {"elems_per_thread": 8, "rows_per_program": 2, "waves_per_eu": 0}}
+      }
+    },
+    {
+      "dtype": "float16",
+      "shape": {"hidden": 1024},
+      "provenance": {"device": "AMD Instinct MI325X", "arch": "gfx942", "date": "2026-11-20", "harness": "copied from bfloat16 MI325X sweep (float16 not independently swept; re-sweep with python -m benchmark.kernels.sweep fused_add_rms_norm --dtype float16 --shape hidden=1024)"},
+      "rows": {
+        "1": {"impl": "triton", "config": {"elems_per_thread": 2, "rows_per_program": 1, "waves_per_eu": 0}},
+        "4": {"impl": "triton", "config": {"elems_per_thread": 2, "rows_per_program": 1, "waves_per_eu": 1}},
+        "16": {"impl": "triton", "config": {"elems_per_thread": 2, "rows_per_program": 1, "waves_per_eu": 4}},
+        "64": {"impl": "triton", "config": {"elems_per_thread": 2, "rows_per_program": 1, "waves_per_eu": 2}},
+        "128": {"impl": "triton", "config": {"elems_per_thread": 2, "rows_per_program": 1, "waves_per_eu": 4}},
+        "512": {"impl": "triton", "config": {"elems_per_thread": 8, "rows_per_program": 4, "waves_per_eu": 1}},
+        "*": {"impl": "triton", "config": {"elems_per_thread": 8, "rows_per_program": 2, "waves_per_eu": 0}}
+      }
+    },
+    {
+      "dtype": "float16",
+      "shape": {"hidden": 2048},
+      "provenance": {"device": "AMD Instinct MI325X", "arch": "gfx942", "date": "2026-11-20", "harness": "copied from bfloat16 MI325X sweep (float16 not independently swept; re-sweep with python -m benchmark.kernels.sweep fused_add_rms_norm --dtype float16 --shape hidden=2048)"},
+      "rows": {
+        "4": {"impl": "triton", "config": {"elems_per_thread": 8, "rows_per_program": 1, "waves_per_eu": 0}},
+        "128": {"impl": "triton", "config": {"elems_per_thread": 16, "rows_per_program": 2, "waves_per_eu": 1}},
+        "512": {"impl": "triton", "config": {"elems_per_thread": 8, "rows_per_program": 1, "waves_per_eu": 2}},
+        "2048": {"impl": "triton", "config": {"elems_per_thread": 32, "rows_per_program": 8, "waves_per_eu": 2}},
+        "*": {"impl": "triton", "config": {"elems_per_thread": 8, "rows_per_program": 2, "waves_per_eu": 0}}
+      }
+    },
+    {
+      "dtype": "float16",
+      "shape": {"hidden": 4096},
+      "provenance": {"device": "AMD Instinct MI325X", "arch": "gfx942", "date": "2026-11-20", "harness": "copied from bfloat16 MI325X sweep (float16 not independently swept; re-sweep with python -m benchmark.kernels.sweep fused_add_rms_norm --dtype float16 --shape hidden=4096)"},
+      "rows": {
+        "1": {"impl": "triton", "config": {"elems_per_thread": 8, "rows_per_program": 1, "waves_per_eu": 1}},
+        "4": {"impl": "triton", "config": {"elems_per_thread": 8, "rows_per_program": 1, "waves_per_eu": 2}},
+        "16": {"impl": "triton", "config": {"elems_per_thread": 8, "rows_per_program": 1, "waves_per_eu": 0}},
+        "64": {"impl": "triton", "config": {"elems_per_thread": 8, "rows_per_program": 1, "waves_per_eu": 0}},
+        "128": {"impl": "triton", "config": {"elems_per_thread": 8, "rows_per_program": 1, "waves_per_eu": 1}},
+        "512": {"impl": "triton", "config": {"elems_per_thread": 32, "rows_per_program": 4, "waves_per_eu": 1}},
+        "2048": {"impl": "triton", "config": {"elems_per_thread": 32, "rows_per_program": 4, "waves_per_eu": 0}},
+        "*": {"impl": "triton", "config": {"elems_per_thread": 8, "rows_per_program": 2, "waves_per_eu": 0}}
+      }
+    }
+  ]
+}

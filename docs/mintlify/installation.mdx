@@ -138,7 +138,7 @@ Without the extension, the Python tests of the Rust integration are skipped.
 
 ## Install on AMD ROCm {#rocm-flashinfer}
 
-The [AMD backend](/hardware#amd) is still being built, so use current main in a working ROCm PyTorch environment. It needs two AMD packages: AITER (`amd-aiter`), and AMD's fork of FlashInfer, which autoregressive models use for RMSNorm, RoPE and sampling. NVIDIA's FlashInfer and AMD's fork both install as `flashinfer`, so keep NVIDIA's out when you install a model extra:
+The [AMD backend](/hardware#amd) is still being built, so use current main in a working ROCm PyTorch environment. It needs two AMD packages: AITER (`amd-aiter`), and AMD's fork of FlashInfer, which autoregressive models use for standalone RMSNorm, unconfigured fused add+RMSNorm shapes (configured `gfx942` hidden sizes run M\*'s Triton kernel), RoPE and sampling. NVIDIA's FlashInfer and AMD's fork both install as `flashinfer`, so keep NVIDIA's out when you install a model extra:
 
 ```bash
 # From the M* source checkout, in the ROCm environment

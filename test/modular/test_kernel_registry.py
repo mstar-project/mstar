@@ -545,6 +545,10 @@ def test_shipped_tables_are_well_formed(path):
             for _, choice in entry.rows:
                 if choice.impl == "w8a16" and choice.config is not None:
                     assert {"DOT", "BN", "BK", "SPLIT", "STAGES", "num_warps"} <= set(choice.config)
+        if op.name == "fused_add_rms_norm":
+            from benchmark.kernels.fused_add_rms_norm import FusedAddRmsNormSweep
+
+            FusedAddRmsNormSweep.__new__(FusedAddRmsNormSweep).check(entry)
 
 
 @pytest.mark.parametrize("path", sorted(TABLE_DIR.glob("moe_decode/*.json")), ids=lambda p: p.name)
