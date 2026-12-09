@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -112,6 +113,16 @@ class Platform:
         regions and hot dispatch paths (Dynamo bypasses the platform cache and
         cannot trace Triton's C driver query).
         """
+        return None
+
+    def num_xcds(self, device=None) -> int:
+        """Number of Accelerator Complex Dies (XCDs) visible on this device (1 off multi-XCD AMD GPUs)."""
+        return 1
+
+    def hipblaslt_stack(self) -> str | None:
+        """Loaded HIP + ``libhipblaslt`` identifier for guarding tuned hipBLASLt
+        solution indices; None off ROCm or when multiple ``libhipblaslt`` copies
+        are mapped in this process."""
         return None
 
     def supports_external_capture_events(self) -> bool:
@@ -304,6 +315,31 @@ def _query_cuda_max_shared_mem(idx: int | None) -> int | None:
     return None if val is None else int(val)
 
 
+_UNSET = object()
+
+
+def _loaded_hipblaslt_paths(maps_path: Path = Path("/proc/self/maps")) -> frozenset[str] | None:
+    """Distinct resolved paths of mapped ``libhipblaslt.so*`` shared libraries
+    from ``/proc/self/maps``, or None off Linux / when unreadable."""
+    try:
+        text = maps_path.read_text()
+    except OSError:
+        return None
+    paths: set[str] = set()
+    for line in text.splitlines():
+        parts = line.split(None, 5)
+        if len(parts) < 6:
+            continue
+        mapped = parts[5].strip()
+        if mapped.endswith(" (deleted)"):
+            mapped = mapped[: -len(" (deleted)")].strip()
+        if not mapped or "libhipblaslt.so" not in Path(mapped).name:
+            continue
+        resolved = os.path.realpath(mapped) if os.path.exists(mapped) else mapped
+        paths.add(resolved)
+    return frozenset(paths)
+
+
 def _normalize_visible_devices(value: str) -> list[str]:
     """Split a comma-separated device list, ignoring whitespace around entries."""
     return [entry.strip() for entry in value.split(",") if entry.strip()]
@@ -399,6 +435,54 @@ class RocmPlatform(Platform):
         return _cached_cuda_device_query(
             self, "max_shared_mem", device, _query_cuda_max_shared_mem, cache_none=False,
         )
+
+    # gfx942 XCD count by enabled CU count: MI300X/MI325X (304 -> 8), MI300A (228 -> 6), MI308X (80 -> 4).
+    # CPX partitions (38 CUs) and unknown SKUs fall back to 1 (disables XCD remap safely).
+    _GFX942_XCDS_BY_CUS: dict[int, int] = {304: 8, 228: 6, 80: 4}
+
+    def _query_num_xcds(self, idx: int | None) -> int | None:
+        arch = self.arch(idx)
+        if arch is None:
+            return None
+        try:
+            cus = int(torch.cuda.get_device_properties(idx).multi_processor_count)
+        except (AssertionError, AttributeError, RuntimeError):
+            return None
+        if arch == "gfx942":
+            return self._GFX942_XCDS_BY_CUS.get(cus, 1)
+        if arch == "gfx950":
+            return 8 if cus >= 256 else 1
+        return 1
+
+    def num_xcds(self, device=None) -> int:
+        xcds = _cached_cuda_device_query(
+            self, "num_xcds", device, self._query_num_xcds, cache_none=False,
+        )
+        return 1 if xcds is None else xcds
+
+    def hipblaslt_stack(self) -> str | None:
+        cached = self.__dict__.get("_hipblaslt_stack", _UNSET)
+        if cached is not _UNSET:
+            return cached  # type: ignore[return-value]
+        hip = torch.version.hip
+        if not hip:
+            self.__dict__["_hipblaslt_stack"] = None
+            return None
+        paths = _loaded_hipblaslt_paths()
+        if paths is not None and len(paths) > 1:
+            logger.warning(
+                "multiple libhipblaslt libraries mapped (%s); skipping tuned hipBLASLt solutions",
+                ", ".join(sorted(paths)),
+            )
+            self.__dict__["_hipblaslt_stack"] = None
+            return None
+        if paths:
+            soname = Path(next(iter(paths))).name
+            tag = f"hip-{hip}-{soname}".replace("+", "_")
+        else:
+            tag = f"hip-{hip}".replace("+", "_")
+        self.__dict__["_hipblaslt_stack"] = tag
+        return tag
 
     def supports_external_capture_events(self) -> bool:
         return False
