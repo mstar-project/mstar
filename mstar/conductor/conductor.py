@@ -52,7 +52,12 @@ from mstar.model.base import Model, WorkerGraph, serving_resources, streamed_inp
 from mstar.model.submodule_base import chunk_loop_name
 from mstar.observability import catalog
 from mstar.observability.recorders import Gauge, MetricSnapshot, merge
-from mstar.platforms import WorkerColocation, apply_process_env_defaults, current_platform
+from mstar.platforms import (
+    WorkerColocation,
+    apply_process_env_defaults,
+    apply_visible_devices,
+    current_platform,
+)
 from mstar.profile.format import RxInfo, TxInfo
 from mstar.profile.worker import GraphTimings
 from mstar.streaming.topology import CLIENT, ClientStream, find_client_streams
@@ -930,6 +935,7 @@ class Conductor:
         # Set here too. A spawned child imports the model's modules (and their
         # kernel libraries) while unpickling its arguments, before the worker
         # target runs, and it inherits os.environ.
+        apply_visible_devices(None)
         apply_process_env_defaults()
         keep_bootstrap_sockets_on_loopback()
         # JIT-build the fused-MoE CUDA op once here, for a model that asks: its

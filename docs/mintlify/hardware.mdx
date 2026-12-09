@@ -49,9 +49,9 @@ Configs that set `mps: true` (such as the default `minicpm_o` config) start on R
 
 Before spawning workers (and when pytest collects tests under `test/`), M\* applies ROCm platform defaults so serving and GPU tests pick the same kernels. Any value already exported in the environment takes precedence unless noted otherwise:
 
-- `MIOPEN_DEBUG_CONV_IMPLICIT_GEMM_ASM_FWD_GTC_XDLOPS_NHWC=0` and `MIOPEN_DEBUG_CONV_IMPLICIT_GEMM_ASM_BWD_GTC_XDLOPS_NHWC=0`: disables MIOpen's non-deterministic split-K implicit-GEMM forward and backward-data (transposed) convolution solvers so same-seed outputs repeat.
+- `MIOPEN_DEBUG_CONV_IMPLICIT_GEMM_ASM_FWD_GTC_XDLOPS_NHWC=0` and `MIOPEN_DEBUG_CONV_IMPLICIT_GEMM_ASM_BWD_GTC_XDLOPS_NHWC=0`: disables two non-deterministic MIOpen split-K implicit-GEMM XDLOPS convolution solvers (forward and backward-data/transposed). This prevents those solvers from introducing per-call drift in affected convolutions (such as LTX-2.5's transposed-conv vocoder upsamplers), rather than guaranteeing bitwise whole-model repeatability across all ops or library releases.
 - `FLASHINFER_EXTRA_CUDAFLAGS`: appends `-include hip/hip_bf16.h` when compiling AMD FlashInfer AITER prefill sources, preserving any flags you already exported.
-- Small-bucket GEMM autotuning (`ATEN_GEMM_MAX_TOKENS = 32`): for compiled capture buckets of at most 32 tokens under `max-autotune` (at `-O2`, or captures that pin `max-autotune-no-cudagraphs`), Inductor restricts GEMM autotuning to ATen (`hipBLASLt`) via `max_autotune_gemm_backends = "ATEN"`.
+- Small-bucket GEMM autotuning (`ATEN_GEMM_MAX_TOKENS = 32`, compile-time default with no environment variable switch): only acts where a capture compiles under `max-autotune` (at `-O2`, or captures that pin `max-autotune-no-cudagraphs`), where Inductor restricts GEMM autotuning for buckets of at most 32 tokens to ATen (`hipBLASLt`) via `max_autotune_gemm_backends = "ATEN"`. Captures following the default `-O1` compile level run no GEMM template search.
 
 ## Intel XPU {#intel-xpu}
 

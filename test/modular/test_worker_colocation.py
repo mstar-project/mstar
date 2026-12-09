@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from mstar.conductor.mps import MpsDaemon
+from mstar.conductor.mps import MpsDaemon as ConductorMpsDaemon
 from mstar.platforms import (
     CpuPlatform,
     CudaPlatform,
@@ -15,6 +15,7 @@ from mstar.platforms import (
     WorkerColocation,
     XpuPlatform,
 )
+from mstar.platforms.mps import MpsDaemon
 
 
 def test_worker_colocation_client_env_is_per_instance():
@@ -24,6 +25,7 @@ def test_worker_colocation_client_env_is_per_instance():
 
 
 def test_nvidia_gets_an_mps_daemon_of_the_conductors_own():
+    assert ConductorMpsDaemon is MpsDaemon
     colocation = CudaPlatform().colocated_workers()
     assert isinstance(colocation, MpsDaemon) and isinstance(colocation, WorkerColocation)
     assert set(colocation.client_env) == {"CUDA_MPS_PIPE_DIRECTORY", "CUDA_MPS_LOG_DIRECTORY"}

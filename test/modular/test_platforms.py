@@ -544,7 +544,16 @@ def test_gpus_replace_a_leftover_hip_selection_on_rocm(device_env):
 
 
 @pytest.mark.parametrize(
-    ("hip_env", "cuda_env"), [(None, None), ("1", None), (None, "1"), ("0,1", "0,1")],
+    ("hip_env", "cuda_env"),
+    [
+        (None, None),
+        ("1", None),
+        (None, "1"),
+        ("0,1", "0,1"),
+        ("0,1", "0, 1"),
+        (" 0 , 1 ", "0,1"),
+        ("", "  "),
+    ],
 )
 def test_without_gpus_a_consistent_environment_stands(device_env, hip_env, cuda_env):
     device_env.setattr(torch.version, "hip", "7.0")
@@ -557,12 +566,27 @@ def test_without_gpus_a_consistent_environment_stands(device_env, hip_env, cuda_
     assert os.environ.get("CUDA_VISIBLE_DEVICES") == cuda_env
 
 
-def test_without_gpus_conflicting_selections_fail_on_rocm(device_env):
+@pytest.mark.parametrize(
+    ("hip_env", "cuda_env"),
+    [("1", "0"), ("0,1", "1,0"), ("0, 1", "0"), ("", "0")],
+)
+def test_without_gpus_conflicting_selections_fail_on_rocm(device_env, hip_env, cuda_env):
+    device_env.setattr(torch.version, "hip", "7.0")
+    device_env.setenv("HIP_VISIBLE_DEVICES", hip_env)
+    device_env.setenv("CUDA_VISIBLE_DEVICES", cuda_env)
+    with pytest.raises(ValueError, match=f"HIP_VISIBLE_DEVICES={hip_env!r}"):
+        platforms.apply_visible_devices(None)
+
+
+def test_the_conductor_rejects_mismatched_visible_devices_on_rocm(device_env):
+    """Launchers without --gpus (mstar-serve, Dynamo worker) still check via the conductor."""
+    from mstar.conductor import conductor
+
     device_env.setattr(torch.version, "hip", "7.0")
     device_env.setenv("HIP_VISIBLE_DEVICES", "1")
     device_env.setenv("CUDA_VISIBLE_DEVICES", "0")
     with pytest.raises(ValueError, match="HIP_VISIBLE_DEVICES='1'"):
-        platforms.apply_visible_devices(None)
+        conductor.Conductor._launch_workers(SimpleNamespace())
 
 
 def test_without_gpus_cuda_ignores_hip_selection(device_env):
@@ -728,3 +752,34 @@ def test_supports_external_capture_events():
     assert RocmPlatform().supports_external_capture_events() is False
     assert XpuPlatform().supports_external_capture_events() is False
     assert CpuPlatform().supports_external_capture_events() is False
+
+
+def test_per_device_cache_keys_by_device_index_only(monkeypatch):
+    cap_calls = []
+
+    def get_cap(idx=None):
+        cap_calls.append(idx)
+        return (9, 0) if idx == 0 else (10, 0)
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", get_cap)
+    cuda = CudaPlatform()
+    assert cuda.cuda_capability(0) == (9, 0)
+    assert cuda.cuda_capability("cuda:0") == (9, 0)
+    assert cuda.cuda_capability(torch.device("cuda", 0)) == (9, 0)
+    assert cuda.cuda_capability(1) == (10, 0)
+    assert cap_calls == [0, 1]
+    assert set(cuda._device_cache) == {0, 1}
+
+    prop_calls = []
+
+    def get_props(idx=None):
+        prop_calls.append(idx)
+        return SimpleNamespace(gcnArchName="gfx942:sramecc+:xnack-" if idx == 0 else "gfx950")
+
+    monkeypatch.setattr(torch.cuda, "get_device_properties", get_props)
+    rocm = RocmPlatform()
+    assert rocm.arch(0) == "gfx942"
+    assert rocm.arch("cuda:0") == "gfx942"
+    assert rocm.arch(1) == "gfx950"
+    assert prop_calls == [0, 1]
+    assert set(rocm._device_cache) == {0, 1}

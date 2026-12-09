@@ -6,14 +6,17 @@ import logging
 import re
 from collections.abc import Callable, Mapping
 from pathlib import Path
+from typing import TypeVar
 
 import torch
 
 from mstar.platforms import host_memory
 from mstar.platforms.colocation import WorkerColocation
+from mstar.platforms.mps import MpsDaemon
 from mstar.platforms.ptxas import blackwell_ptxas_env
 
 logger = logging.getLogger(__name__)
+_T = TypeVar("_T")
 
 BF16_HEADER_FLAG = "-include hip/hip_bf16.h"
 
@@ -55,11 +58,19 @@ class Platform:
         return False
 
     def arch(self, device=None) -> str | None:
-        """The GPU's architecture, e.g. ``sm_90`` or ``gfx942``; None if unknown."""
+        """The GPU's architecture, e.g. ``sm_90`` or ``gfx942``; None if unknown.
+
+        Cached per device index; resolve outside ``torch.compile``-traced
+        regions and hot dispatch paths (Dynamo bypasses the platform cache).
+        """
         return None
 
     def cuda_capability(self, device=None) -> tuple[int, int] | None:
-        """NVIDIA compute capability; None on any other platform or for a non-CUDA device."""
+        """NVIDIA compute capability; None on any other platform or for a non-CUDA device.
+
+        Cached per device index; resolve outside ``torch.compile``-traced
+        regions and hot dispatch paths (Dynamo bypasses the platform cache).
+        """
         return None
 
     def has_cuda_capability(self, major: int, minor: int = 0, device=None) -> bool:
@@ -75,16 +86,32 @@ class Platform:
         """The e4m3 format this GPU's matrix units multiply natively, or None
         when FP8 matrix multiply is unavailable (including non-GPU devices).
         AMD gfx942 (MI300X, MI325X) uses FNUZ (max finite 240); gfx950 and
-        NVIDIA Ada+ use OCP (max finite 448)."""
+        NVIDIA Ada+ use OCP (max finite 448).
+
+        Resolve outside ``torch.compile``-traced regions and hot dispatch paths
+        (Dynamo bypasses the platform cache).
+        """
         return None
 
     def has_rowwise_fp8_gemm(self, device=None) -> bool:
-        """Rowwise-scaled FP8 GEMMs (``torch._scaled_mm``) run on this GPU."""
+        """Whether this GPU's architecture supports rowwise-scaled FP8 GEMMs
+        (``torch._scaled_mm``): NVIDIA Hopper (sm_90) and newer, or AMD GPUs
+        with native FP8 support (``fp8_dtype() is not None``).
+
+        Answers from GPU architecture/capability only; does not run a live
+        ``torch._scaled_mm`` probe against the installed torch/BLAS build.
+        Resolve outside ``torch.compile``-traced regions.
+        """
         return False
 
     def max_shared_mem_per_block(self, device=None) -> int | None:
         """Per-block shared memory (CUDA opt-in limit) or LDS (ROCm) in bytes,
-        or None for non-GPU devices or platforms that do not report one."""
+        or None for non-GPU devices or platforms that do not report one.
+
+        Cached per device index; resolve outside ``torch.compile``-traced
+        regions and hot dispatch paths (Dynamo bypasses the platform cache and
+        cannot trace Triton's C driver query).
+        """
         return None
 
     def supports_external_capture_events(self) -> bool:
@@ -227,42 +254,59 @@ def _cuda_device_index(device) -> tuple[bool, int | None]:
         return True, None
 
 
-def _cuda_max_shared_mem_per_block(platform: Platform, device=None) -> int | None:
-    """Query and cache per-block shared memory / LDS in bytes for a CUDA/ROCm device.
+def _cached_cuda_device_query(
+    platform: Platform,
+    field: str,
+    device,
+    query: Callable[[int | None], _T],
+    *,
+    cache_none: bool = True,
+    source: object = None,
+) -> _T | None:
+    """Resolve a CUDA/ROCm device index and cache ``query(idx)`` per device on ``platform``."""
+    is_cuda, idx = _cuda_device_index(device)
+    if not is_cuda:
+        return None
+    per_device: dict[int | None, dict[tuple[str, object], object]] = platform.__dict__.setdefault("_device_cache", {})
+    entry = per_device.setdefault(idx, {})
+    key = (field, source)
+    if key in entry:
+        return entry[key]  # type: ignore[return-value]
+    value = query(idx)
+    if value is not None or cache_none:
+        entry[key] = value
+    return value
+
+
+def _query_cuda_max_shared_mem(idx: int | None) -> int | None:
+    """Query per-block shared memory / LDS in bytes for a CUDA/ROCm device.
 
     Prefers Triton's active driver (opt-in shared memory on NVIDIA, LDS on ROCm)
     and falls back to ``torch.cuda.get_device_properties`` when Triton is absent.
     """
-    is_cuda, idx = _cuda_device_index(device)
-    if not is_cuda:
-        return None
-    cache = platform.__dict__.setdefault("_smem_cache", {})
-    if idx in cache:
-        return cache[idx]
-    smem: int | None = None
     try:
         import triton
 
-        smem = int(
+        return int(
             triton.runtime.driver.active.utils.get_device_properties(
                 0 if idx is None else idx,
             )["max_shared_mem"]
         )
     except (ImportError, AttributeError, KeyError, RuntimeError, TypeError):
         pass
-    if smem is None:
-        try:
-            props = torch.cuda.get_device_properties(idx)
-        except (AssertionError, RuntimeError):
-            return None
-        val = getattr(props, "shared_memory_per_block_optin", None) or getattr(
-            props, "shared_memory_per_block", None
-        )
-        if val is None:
-            return None
-        smem = int(val)
-    cache[idx] = smem
-    return smem
+    try:
+        props = torch.cuda.get_device_properties(idx)
+    except (AssertionError, RuntimeError):
+        return None
+    val = getattr(props, "shared_memory_per_block_optin", None) or getattr(
+        props, "shared_memory_per_block", None
+    )
+    return None if val is None else int(val)
+
+
+def _normalize_visible_devices(value: str) -> list[str]:
+    """Split a comma-separated device list, ignoring whitespace around entries."""
+    return [entry.strip() for entry in value.split(",") if entry.strip()]
 
 
 class CudaPlatform(Platform):
@@ -277,15 +321,8 @@ class CudaPlatform(Platform):
 
     def cuda_capability(self, device=None) -> tuple[int, int] | None:
         # a CPU device (tests that drive GPU resources with stand-ins) has none
-        is_cuda, idx = _cuda_device_index(device)
-        if not is_cuda:
-            return None
         getter = torch.cuda.get_device_capability
-        cache = self.__dict__.setdefault("_capability_cache", {})
-        key = (idx, getter)
-        if key not in cache:
-            cache[key] = getter(idx)
-        return cache[key]
+        return _cached_cuda_device_query(self, "capability", device, getter, source=getter)
 
     def has_block_scaled_gemm(self, device=None) -> bool:
         return self.has_cuda_capability(10, 0, device)
@@ -299,7 +336,9 @@ class CudaPlatform(Platform):
         return self.has_cuda_capability(9, 0, device)
 
     def max_shared_mem_per_block(self, device=None) -> int | None:
-        return _cuda_max_shared_mem_per_block(self, device)
+        return _cached_cuda_device_query(
+            self, "max_shared_mem", device, _query_cuda_max_shared_mem, cache_none=False,
+        )
 
     def supports_external_capture_events(self) -> bool:
         return True
@@ -323,8 +362,6 @@ class CudaPlatform(Platform):
     def colocated_workers(self) -> WorkerColocation:
         # a CUDA MPS control daemon of the conductor's own; processes on one
         # GPU time-slice without it
-        from mstar.conductor.mps import MpsDaemon
-
         return MpsDaemon()
 
 
@@ -335,16 +372,15 @@ class RocmPlatform(Platform):
         return True
 
     def arch(self, device=None) -> str | None:
-        is_cuda, idx = _cuda_device_index(device)
-        if not is_cuda:
-            return None
         getter = torch.cuda.get_device_properties
-        cache = self.__dict__.setdefault("_arch_cache", {})
-        key = (idx, getter)
-        if key not in cache:
+        return _cached_cuda_device_query(
+            self,
+            "arch",
+            device,
             # "gfx942:sramecc+:xnack-": what follows the colon are target features
-            cache[key] = getter(idx).gcnArchName.split(":")[0]
-        return cache[key]
+            lambda idx: getter(idx).gcnArchName.split(":")[0],
+            source=getter,
+        )
 
     # CDNA3 (MI300X, MI325X) multiplies FNUZ e4m3; CDNA4 (MI350X, MI355X) multiplies OCP e4m3
     FP8_DTYPES: dict[str, torch.dtype] = {
@@ -360,7 +396,9 @@ class RocmPlatform(Platform):
         return self.fp8_dtype(device) is not None
 
     def max_shared_mem_per_block(self, device=None) -> int | None:
-        return _cuda_max_shared_mem_per_block(self, device)
+        return _cached_cuda_device_query(
+            self, "max_shared_mem", device, _query_cuda_max_shared_mem, cache_none=False,
+        )
 
     def supports_external_capture_events(self) -> bool:
         return False
@@ -389,9 +427,9 @@ class RocmPlatform(Platform):
     def process_env_defaults(self) -> dict[str, str | Callable[[str | None], str]]:
         return {
             "FLASHINFER_EXTRA_CUDAFLAGS": _with_bf16_header,
-            # MIOpen's split-K implicit-GEMM conv solvers are not deterministic. Turning
-            # them off makes same-seed outputs repeat; the backward solver runs transposed
-            # convs (such as LTX-2.5's vocoder upsamplers).
+            # Disable two non-deterministic MIOpen split-K implicit-GEMM XDLOPS conv solvers
+            # (forward and backward-data; transposed convs such as LTX-2.5's vocoder upsamplers
+            # hit the backward-data path).
             "MIOPEN_DEBUG_CONV_IMPLICIT_GEMM_ASM_FWD_GTC_XDLOPS_NHWC": "0",
             "MIOPEN_DEBUG_CONV_IMPLICIT_GEMM_ASM_BWD_GTC_XDLOPS_NHWC": "0",
         }
@@ -408,7 +446,11 @@ class RocmPlatform(Platform):
             return {"CUDA_VISIBLE_DEVICES": devices, "HIP_VISIBLE_DEVICES": devices}
         hip = environ.get("HIP_VISIBLE_DEVICES")
         cuda = environ.get("CUDA_VISIBLE_DEVICES")
-        if hip is not None and cuda is not None and hip != cuda:
+        if (
+            hip is not None
+            and cuda is not None
+            and _normalize_visible_devices(hip) != _normalize_visible_devices(cuda)
+        ):
             raise ValueError(
                 f"HIP_VISIBLE_DEVICES={hip!r} and CUDA_VISIBLE_DEVICES={cuda!r} "
                 "disagree and HIP uses the first. Unset one or pass --gpus"
