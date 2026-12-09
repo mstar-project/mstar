@@ -2994,9 +2994,7 @@ class ValueHandle(ArrayHandle):
         self._layouts = _field_layouts(array, bindings)
         # `_step_written` holds the fields a kept step writes itself, and `_written` those each layer's write set.
         self._step_written = written_by_step(array)
-        from mstar.engine.resources.recurrent.pool import RecurrentStatePool
-
-        if isinstance(self._pool, RecurrentStatePool) and self._pool.config.twin_slots:
+        if getattr(getattr(self._pool, "config", None), "twin_slots", False):
             if (
                 not self._pool.twins_enabled
                 or self._step_written
