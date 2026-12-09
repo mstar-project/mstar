@@ -29,7 +29,6 @@ from mstar.engine.resources.kv.config import KVSpec
 from mstar.engine.resources.linear_attn.config import LinearAttnSpec, LinearAttnVariant
 from mstar.engine.resources.recurrent.config import RecurrentBlockConfig, RecurrentStateSpec
 from mstar.engine.resources.recurrent.pool import RecurrentStatePool
-from mstar.engine.resources.sampler.config import SamplerSpec
 from mstar.engine.resources.sequence_shard import sequence_parallel_refusals
 from mstar.engine.resources.spec import (
     CombinedSplit,
@@ -617,11 +616,11 @@ def test_a_key_naming_nothing_lists_the_arrays_among_the_names():
 
 
 class _Declaring(_ToyModel):
-    """Declares ``arrays`` beside the hand-written ``specs``."""
+    """Declares ``arrays``."""
 
-    def __init__(self, *arrays, specs=(), settings=None):
+    def __init__(self, *arrays, settings=None):
         super().__init__(_prefill_decode)
-        self.arrays, self.specs, self.settings = list(arrays), list(specs), settings or {}
+        self.arrays, self.settings = list(arrays), settings or {}
 
     def declare_state(self):
         return self.arrays
@@ -629,11 +628,7 @@ class _Declaring(_ToyModel):
     def kernel_settings(self):
         return self.settings
 
-    def node_specs(self):
-        return list(self.specs)
 
-
-_SAMPLER = SamplerSpec(resource_key="sampler", nodes={"llm"}, vocab_size=16)
 
 
 def test_a_model_declares_nothing_and_sets_no_kernels_by_default():
@@ -650,7 +645,7 @@ def test_node_resources_pass_the_model_kernel_settings():
 
 
 def test_enabled_resources_builds_from_the_declarations():
-    specs = enabled_resources(_Declaring(_kv(), specs=[_SAMPLER]), {}, StateSetup())
+    specs = enabled_resources(_Declaring(_kv(), Sampler("sampler", nodes={"llm"}, vocab_size=16)), {}, StateSetup())
     assert {spec.resource_key for spec in specs} == {"kv", "attn", "sampler"}
 
 

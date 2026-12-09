@@ -233,7 +233,7 @@ def test_model_hook_that_cannot_read_a_resources_block_is_reported_with_the_rest
 def test_a_model_that_cannot_declare_its_resources_is_reported_with_the_rest(tmp_path):
     """A declaration that reads a checkpoint config that isn't there, as LTX-2.5's does."""
     class _MissingCheckpoint(_Model):
-        def node_specs(self):
+        def declare_state(self):
             raise FileNotFoundError(2, "No such file or directory", "ckpt/vae/config.json")
 
     cfg = tmp_path / "cfg.yaml"
@@ -264,7 +264,7 @@ def test_a_checkpoint_read_failing_after_the_declarations_is_reported_with_the_r
 def test_worker_graph_checks_still_run_when_the_declarations_fail(tmp_path):
     """Only the checks that need the specs are skipped."""
     class _MissingCheckpoint(_Model):
-        def node_specs(self):
+        def declare_state(self):
             raise FileNotFoundError(2, "No such file or directory", "ckpt/vae/config.json")
 
     model = _MissingCheckpoint(lambda: {"w": _loop_feeding_post(accumulate=False)})
