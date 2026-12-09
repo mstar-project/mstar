@@ -1024,7 +1024,7 @@ class AcceleratorGraphRunner:
                         f"context-parallel KV pools {pools} can't plan: capture it at batch size 1 only, "
                         "or turn context_parallel off"
                     )
-            if self._comm_group.world_size > 1 and self._comm_group.cpu_group is not None and slot_specs:
+            if self._comm_group.world_size > 1 and getattr(self._comm_group, "cpu_group", True) is not None and slot_specs:
                 config_idxs = sorted({spec.config_idx for spec in slot_specs})
                 ordered_buckets = list(dict.fromkeys(spec.bucket for spec in slot_specs))
                 agreed = self._comm_group.agree(
@@ -2224,7 +2224,7 @@ class PiecewiseAcceleratorGraphRunner:
                 ordered_keys = list(dict.fromkeys((s.bs, s.total_tokens) for s in shapes))
                 agreed_blocked_step = bool(blocked_step)
                 agreed_refused = set(blocked)
-                if self._comm_group.world_size > 1 and self._comm_group.cpu_group is not None:
+                if self._comm_group.world_size > 1 and getattr(self._comm_group, "cpu_group", True) is not None:
                     agreed = self._comm_group.agree(
                         [int(bool(blocked_step))] + [int(key in blocked) for key in ordered_keys],
                         ReduceOp.MAX,
