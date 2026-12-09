@@ -40,7 +40,7 @@ from mstar.engine.state import (
 from mstar.model.base import KVLabel, PrefixKeys, ProcessPromptOutput
 from mstar.model.keys import KV_CACHE, PREFILL_TEXT, SAMPLER
 from mstar.model.multimodal import TEXT, PromptPart, chat_turns
-from mstar.model.multimodal_decoder import MIXED_SPLIT, DeclaredDecoderModel
+from mstar.model.multimodal_decoder import MIXED_SPLIT, MultimodalDecoderModel
 from mstar.model.qwen3.config import ATTN, DRAFT, DRAFT_SEED, LLM_NODE, qwen3_lm_config
 from mstar.model.submodule_base import NodeSubmodule
 from mstar.utils.fast_tokenize import encode_ids
@@ -55,7 +55,7 @@ EAGLE3 = "eagle3"
 SYNCHRONOUS, ASYNCHRONOUS, AUTO = "synchronous", "asynchronous", "auto"
 
 
-class Qwen3Model(DeclaredDecoderModel):
+class Qwen3Model(MultimodalDecoderModel):
     NAME = "Qwen3"
     # the tokenizer prefers chat_template.jinja to tokenizer_config.json's template,
     # and some repos keep theirs nowhere else
@@ -234,7 +234,7 @@ class Qwen3Model(DeclaredDecoderModel):
             # a verify step draws once per row and can't penalize each draft by the ones before it
             Sampler(
                 SAMPLER, nodes=nodes, vocab_size=cfg.vocab_size, penalty=not k, verify=k,
-                min_p=self._sampler_spec(cfg.vocab_size).enable_min_p,
+                min_p=bool(self.sampling_defaults.get("min_p")),
             ),
             *seed,
         ]

@@ -22,7 +22,7 @@ from mstar.model.deepseek_ocr.config import ATTN, IMAGE_TOKEN, MODES, DeepseekOC
 from mstar.model.deepseek_ocr.preprocessing import image_views, num_image_tokens, to_pil
 from mstar.model.keys import KV_CACHE, SAMPLER
 from mstar.model.multimodal import MediaEncoder, PromptPart
-from mstar.model.multimodal_decoder import MIXED_SPLIT, DeclaredDecoderModel, MediaIntake, PreparedMedia
+from mstar.model.multimodal_decoder import MIXED_SPLIT, MediaIntake, MultimodalDecoderModel, PreparedMedia
 from mstar.model.submodule_base import NodeSubmodule
 
 TEXT_WEIGHTS = ("model.embed_tokens.", "model.layers.", "model.norm.", "lm_head.")
@@ -32,7 +32,7 @@ VISION_WEIGHTS = ("model.sam_model.", "model.vision_model.", "model.projector.",
 PROMPT_TEXT_ROOM = 64
 
 
-class DeepseekOCRModel(DeclaredDecoderModel):
+class DeepseekOCRModel(MultimodalDecoderModel):
     NAME = "DeepSeek-OCR"
     METADATA_FILES = ("config.json", "tokenizer.json", "tokenizer_config.json", "special_tokens_map.json")
     # The API server cuts a page's views with PIL (~100 ms a page, the GIL released);
@@ -106,7 +106,7 @@ class DeepseekOCRModel(DeclaredDecoderModel):
             ),
             Sampler(
                 SAMPLER, nodes=nodes, vocab_size=config.vocab_size, penalty=True,
-                min_p=self._sampler_spec(config.vocab_size).enable_min_p,
+                min_p=bool(self.sampling_defaults.get("min_p")),
             ),
         ]
 

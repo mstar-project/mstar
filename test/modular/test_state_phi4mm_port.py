@@ -20,7 +20,7 @@ sys.path.insert(0, "test/modular")
 import torch
 import yaml
 from test_startup_graph_validation import _FACTORIES
-from test_state_ports import _assert_equal_per_key, _assert_steps_equal, _bind
+from test_state_ports import _assert_equal_per_key, _assert_steps_equal, _bind, _lay_out
 
 from mstar.engine.resources.attn.config import AttentionConfig, AttentionSpec, AttentionStep
 from mstar.engine.resources.attn.ragged.config import RaggedAttentionConfig, RaggedAttentionSpec, RaggedAttnBackend
@@ -33,9 +33,9 @@ from mstar.engine.resources.step import Segment, SubmoduleStep
 from mstar.engine.state import SampleSettings, Span
 from mstar.engine.state.adapters import StateSetup, kv_layouts
 from mstar.engine.state.analysis import state_declaration_problems
-from mstar.model.base import LabelLayout, ProcessPromptOutput, enabled_resources, serving_resources
+from mstar.model.base import LabelLayout, enabled_resources, serving_resources
 from mstar.model.keys import MIXED
-from mstar.model.multimodal_decoder import MIXED_SPLIT, MultimodalDecoderModel
+from mstar.model.multimodal_decoder import MIXED_SPLIT
 from mstar.model.phi4mm.components.language_model import Phi4MiniLM
 from mstar.model.phi4mm.submodules import Phi4MMLLMSubmodule
 from mstar.model.phi4mm.vision import Phi4MMVisionEncoderSubmodule
@@ -208,11 +208,9 @@ def test_phi4mm_vision_capture_check_reads_the_ceiling_in_effect():
 
 def test_phi4mm_process_prompt_hands_on_the_scaffolds_layout_and_the_prompt_length(monkeypatch):
     model = _phi4mm()
-    span = Span("ids", "prefill_text", 7, 7, "text_inputs")
+    span = Span("ids", "prefill_text", 3, 3, "text_inputs")
     scaffold = LabelLayout(spans=(span,), growth=(("decode_loop", 1),))
-    out = ProcessPromptOutput({"text_inputs": [torch.arange(7)]}, {"kv_layout": {"kv_cache": {"main": scaffold}}})
-    monkeypatch.setattr(MultimodalDecoderModel, "process_prompt", lambda self, *args, **kwargs: out)
+    _lay_out(monkeypatch, scaffold)
     metadata = model.process_prompt("hello", ["text"], ["text"], {"text_inputs": []}).metadata
-    assert "kv_layout" not in metadata, "a ported model returns its layout under state_layout"
     assert kv_layouts(model.declare_state(), metadata["state_layout"], {}) == {"kv_cache": {"main": scaffold}}
-    assert metadata[MAX_POSITION_KWARG] == 7, "the request's LongRoPE table would no longer follow its prompt length"
+    assert metadata[MAX_POSITION_KWARG] == 3, "the request's LongRoPE table would no longer follow its prompt length"
