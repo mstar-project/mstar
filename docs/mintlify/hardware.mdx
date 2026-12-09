@@ -41,7 +41,7 @@ On Blackwell `sm_100` or `sm_103`, if Triton's bundled ptxas predates 13.1.115, 
 
 ## AMD Instinct {#amd}
 
-AMD support is being built on main and isn't in the 0.3.0 release, so install from a checkout of main. It needs a ROCm build of PyTorch and AMD's attention libraries. The [source installation guide](/installation#rocm-flashinfer) covers both. M\* uses AITER for the paged, cross and ragged attention it supports, and AMD's FlashInfer fork for windowed attention and some page sizes.
+AMD support is being built on main and isn't in the 0.3.0 release, so install from a checkout of main. It needs a ROCm build of PyTorch and AMD's attention libraries. The [source installation guide](/installation#rocm-flashinfer) covers both. M\* uses AITER for the paged, cross and ragged attention it supports, and AMD's FlashInfer fork for windowed attention and some page sizes. AITER paged and cross attention support host-plan-free resident planning for captured decode and synchronous verify steps; asynchronous lag-2 verify plan-ahead remains disabled on AITER.
 
 Configs that set `mps: true` (such as the default `minicpm_o` config) start on ROCm without an MPS daemon: each worker submits to the GPU's hardware queues directly. Whether sharing a GPU between workers improves throughput is unmeasured on AMD.
 

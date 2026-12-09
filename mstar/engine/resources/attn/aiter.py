@@ -23,7 +23,7 @@ import functools
 import importlib
 import inspect
 import logging
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
 import torch
@@ -34,8 +34,12 @@ from mstar.engine.resources.attn.cross import CrossAttentionManager
 from mstar.engine.resources.base import CGSlotKey
 from mstar.engine.resources.kv.config import PagedKVConfig
 from mstar.engine.resources.kv.plan import SINK_PAGE, KVPlanOutputs, PagedIndptrs
-from mstar.engine.resources.step import SlotLease, StepContext
+from mstar.engine.resources.resident_hooks import ANY_REPEATS
+from mstar.engine.resources.step import BucketKey, SlotLease, StepContext
 from mstar.utils.h2d import PinnedStager
+
+if TYPE_CHECKING:
+    from mstar.engine.resources.resident import CapturedResidentStep
 
 logger = logging.getLogger(__name__)
 
@@ -323,10 +327,46 @@ class _UnifiedPlans:
 
     _device: torch.device
     _dtype: torch.dtype
+    _kv_config: PagedKVConfig
     _scale: float
     _cg_images: dict
     _eager_images: dict
     _stager: PinnedStager
+    _resident_qo: dict[tuple[int, int], torch.Tensor]
+    _resident_cols: dict[int, torch.Tensor]
+
+    def _gather_resident_staged(
+        self,
+        staged: _Staged,
+        step: "CapturedResidentStep",
+        pool: str,
+        seqused_k: torch.Tensor,
+        span: int,
+    ) -> None:
+        table = step.block_tables[pool]
+        assert table.view is not None and table.width <= staged.block_table.shape[1], (
+            f"resident block table width {table.width} exceeds staged table width {staged.block_table.shape[1]}"
+        )
+        page_size = self._kv_config.tokens_per_page
+        gathered = table.view.index_select(0, step.slots)
+        num_pages = (seqused_k + (page_size - 1)) // page_size
+        cols = self._resident_cols.get(table.width)
+        if cols is None:
+            cols = self._resident_cols[table.width] = torch.arange(
+                table.width, dtype=torch.int32, device=self._device,
+            )
+        masked = torch.where(cols.unsqueeze(0) < num_pages.unsqueeze(1), gathered, SINK_PAGE)
+        staged.block_table[:, :table.width].copy_(masked)
+        staged.seqused_k.copy_(seqused_k)
+        rows = staged.seqused_k.shape[0]
+        qo_key = (rows, span)
+        full_qo = self._resident_qo.get(qo_key)
+        if full_qo is None:
+            full_qo = self._resident_qo[qo_key] = torch.arange(
+                0, (rows + 1) * span, span, dtype=torch.int32, device=self._device,
+            )
+        staged.cu_seqlens_q.copy_(full_qo)
+        step.reads_tables = True
 
     def _eager_image(self, label: str, slot: int, numel: int) -> _PlanImage:
         key = EagerSlotKey(label=label, slot=slot)
@@ -392,12 +432,14 @@ class AiterPagedAttentionManager(_UnifiedPlans, AttentionManager):
         device: torch.device,
         dtype: torch.dtype,
         kv_config: PagedKVConfig,
+        verify_span: int = 1,
     ):
         check_aiter_paged(kv_config, dtype)
         self._kv_cache_name = kv_cache
         self._device = device
         self._dtype = dtype
         self._kv_config = kv_config
+        self._verify_span = verify_span
         self._scale = kv_config.head_dim ** -0.5
         self._pad_cols = -(-_TILE_TOKENS // kv_config.tokens_per_page)
 
@@ -407,6 +449,12 @@ class AiterPagedAttentionManager(_UnifiedPlans, AttentionManager):
         # the (kernel rows, max_seqlen_q) or fallback each captured key was
         # first planned with, since a replay must run what its capture recorded
         self._cg_kinds: dict[CGSlotKey, object] = {}
+        # captured staged views per (bucket, slot, label) for resident gather
+        self._cg_staged: dict[CGSlotKey, _Staged] = {}
+        self._resident_qo: dict[tuple[int, int], torch.Tensor] = {}
+        self._resident_cols: dict[int, torch.Tensor] = {}
+        # cached per graph walk: whether every capture on the walk can repeat
+        self._repeat_walks: dict[str, bool] = {}
 
         self._current_plans: dict[str, object] = {}
         self._preplan_plans: dict[str, object] = {}
@@ -414,6 +462,42 @@ class AiterPagedAttentionManager(_UnifiedPlans, AttentionManager):
         self._preplan_delegated = False
         # FlashInfer manager for non-causal steps with multi-query rows
         self._fallback: AttentionManager | None = None
+
+    def resident_refusal(self) -> str | None:
+        return None
+
+    def resident_span(self) -> int:
+        return self._verify_span
+
+    def verify_ahead_refusal(self) -> str | None:
+        """Unconditional refusal across the planner until AITER lag-2 is validated.
+
+        Collected over every owner in ``ResidentPlanner`` regardless of which
+        walk this resource serves.
+        """
+        return "AITER verify has not been validated for asynchronous lag-2 plan-ahead"
+
+    def max_repeats(self, step, ctx) -> int:
+        if not step.causal or step.verify:
+            return 1
+        walk = ctx.graph_walk
+        allowed = self._repeat_walks.get(walk)
+        if allowed is None:
+            kinds = [kind for key, kind in self._cg_kinds.items() if key.bucket.graph_walk == walk]
+            allowed = self._repeat_walks[walk] = bool(kinds) and all(
+                kind != "flashinfer fa2" and not (isinstance(kind, tuple) and kind[1] > 1)
+                for kind in kinds
+            )
+        return ANY_REPEATS if allowed else 1
+
+    def resident_gather(self, step: "CapturedResidentStep") -> None:
+        pool, stream = self._kv_cache_name, step.streams[self._kv_cache_name]
+        key = CGSlotKey(bucket=step.bucket, slot=step.slot, label=stream.label)
+        staged = self._cg_staged.get(key)
+        if staged is None or stream.reads:
+            step.host_planned = True
+            return
+        self._gather_resident_staged(staged, step, pool, step.buffers.kv_len[pool] + stream.span, stream.span)
 
     @property
     def supports_preplan(self):
@@ -443,9 +527,11 @@ class AiterPagedAttentionManager(_UnifiedPlans, AttentionManager):
         return self._fallback
 
     def plan(self, step: AttentionStep, ctx: StepContext):
+        lease = ctx.slot_lease
+        if ctx.resident is not None and lease is not None and lease.bucket in ctx.resident.host_plan_free:
+            return
         refuse_context_only(step, type(self).__name__)
         self.reset_default_cursors()
-        lease = ctx.slot_lease
         assert not ctx.is_preplan or lease is not None, (
             "preplan requires a cuda graph step: eager buffers are per slot, "
             "like the captured ones"
@@ -499,8 +585,11 @@ class AiterPagedAttentionManager(_UnifiedPlans, AttentionManager):
 
     def _check_kind(self, lease: SlotLease, label: str, kind: object) -> None:
         key = CGSlotKey(bucket=lease.bucket, slot=lease.slot, label=label)
-        first = self._cg_kinds.setdefault(key, kind)
-        if first != kind:
+        first = self._cg_kinds.get(key)
+        if first is None:
+            self._cg_kinds[key] = kind
+            self._repeat_walks.pop(lease.bucket.graph_walk, None)
+        elif first != kind:
             raise RuntimeError(
                 f"AITER attention: bucket {lease.bucket} label {label!r} was "
                 f"captured as {first} and is now planned as {kind}; the graph "
@@ -513,7 +602,9 @@ class AiterPagedAttentionManager(_UnifiedPlans, AttentionManager):
         num_rows = rows.qo_indptr.shape[0] - 1
         # a decode bucket always has one token per row, while one row of a
         # packed bucket can hold all of its tokens, even when the bucket has
-        # as many rows as tokens and replays mixed steps (`force_prefill`)
+        # as many rows as tokens and replays mixed steps (`force_prefill`);
+        # non-decode buckets keep the static bucket upper bound so every replay
+        # layout under the same key selects the same kernel variant
         num_tokens = lease.bucket.num_tokens
         max_q = 1 if num_rows == num_tokens and not force_prefill else num_tokens
         if max_q == 1 and not single_query_rows(rows.qo_indptr):
@@ -525,10 +616,12 @@ class AiterPagedAttentionManager(_UnifiedPlans, AttentionManager):
         # per bucket, so its image keeps one size (`_cg_image`)
         width = _row_pages(self._kv_config, num_tokens) + self._pad_cols
         image = self._cg_image(lease, label, _image_numel(num_rows, width))
-        return stage_plan(
+        staged = stage_plan(
             image, rows, width, self._pad_cols,
             max_q, self._kv_config.max_seq_len,
         )
+        self._cg_staged[CGSlotKey(bucket=lease.bucket, slot=lease.slot, label=label)] = staged
+        return staged
 
     def _stage_eager(self, label: str, rows: _Rows, slot: int) -> _Staged:
         num_rows = rows.qo_indptr.shape[0] - 1
@@ -600,6 +693,7 @@ class AiterCrossManager(_UnifiedPlans, CrossAttentionManager):
         dtype: torch.dtype,
         kv_config: PagedKVConfig,
     ):
+        super().__init__()
         check_aiter_paged(kv_config, dtype)
         self._kv_cache_name = kv_cache
         self._query_kv_cache_name = query_kv_cache
@@ -616,11 +710,47 @@ class AiterCrossManager(_UnifiedPlans, CrossAttentionManager):
         self._cg_width = _row_pages(kv_config) + self._pad_cols
 
         self._cg_images: dict[CGSlotKey, _PlanImage] = {}
+        self._cg_staged: dict[CGSlotKey, _Staged] = {}
+        self._resident_qo: dict[tuple[int, int], torch.Tensor] = {}
+        self._resident_cols: dict[int, torch.Tensor] = {}
+        self._host_planned_buckets: set[BucketKey] = set()
         self._eager_images: dict[EagerSlotKey, _PlanImage] = {}
         self._stager = PinnedStager(torch.int32)
         self._current_plans: dict[str, _Staged] = {}
         self._preplan_plans: dict[str, _Staged] = {}
         self._preplanned = False
+
+    def resident_refusal(self) -> str | None:
+        if self._query_kv_cache_name == self._kv_cache_name:
+            return "a context in the query's own pool would be a second stream on one resident row"
+        return None
+
+    def max_repeats(self, step, ctx) -> int:
+        # a read-only context doesn't grow and a replay's queries pack as its step's,
+        # so one plan serves every replay unless this manager fell back to host planning
+        # (e.g. an appending context stream, multi-token query span, or cacheless queries)
+        if self._query_kv_cache_name is None:
+            return 1
+        lease = ctx.slot_lease
+        if lease is not None and lease.bucket is not None and lease.bucket in self._host_planned_buckets:
+            return 1
+        if any(b.graph_walk == ctx.graph_walk for b in self._host_planned_buckets):
+            return 1
+        return ANY_REPEATS
+
+    def resident_gather(self, step: "CapturedResidentStep") -> None:
+        if self._query_kv_cache_name is None:
+            step.host_planned = True
+            self._host_planned_buckets.add(step.bucket)
+            return
+        pool, query = self._kv_cache_name, step.streams[self._query_kv_cache_name]
+        key = CGSlotKey(bucket=step.bucket, slot=step.slot, label=query.label)
+        staged = self._cg_staged.get(key)
+        if staged is None or query.span != 1 or not step.streams[pool].reads:
+            step.host_planned = True
+            self._host_planned_buckets.add(step.bucket)
+            return
+        self._gather_resident_staged(staged, step, pool, step.buffers.kv_len[pool].clamp(min=1), span=1)
 
     @property
     def supports_preplan(self):
@@ -631,9 +761,11 @@ class AiterCrossManager(_UnifiedPlans, CrossAttentionManager):
         return True
 
     def plan(self, step: AttentionStep, ctx: StepContext):
+        lease = ctx.slot_lease
+        if ctx.resident is not None and lease is not None and lease.bucket in ctx.resident.host_plan_free:
+            return
         refuse_context_only(step, type(self).__name__)
         self.reset_default_cursors()
-        lease = ctx.slot_lease
         assert not ctx.is_preplan or lease is not None, (
             "preplan requires a cuda graph step: eager buffers are per slot"
         )
@@ -659,10 +791,12 @@ class AiterCrossManager(_UnifiedPlans, CrossAttentionManager):
                 image = self._cg_image(
                     lease, plan_label, _image_numel(num_rows, self._cg_width),
                 )
-                plans[plan_label] = stage_plan(
+                staged = stage_plan(
                     image, per_query_rows(request_rows, num_rows),
                     self._cg_width, self._pad_cols, 1, self._kv_config.max_seq_len,
                 )
+                plans[plan_label] = staged
+                self._cg_staged[CGSlotKey(bucket=lease.bucket, slot=lease.slot, label=plan_label)] = staged
                 continue
             rows = per_query_rows(request_rows)
             num_rows = rows.qo_indptr.shape[0] - 1

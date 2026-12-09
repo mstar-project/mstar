@@ -68,6 +68,10 @@ class QueryPacking(NamedTuple):
 class CrossAttentionManager(AttentionResource):
     prefix_skip_safe = True
 
+    def __init__(self) -> None:
+        # resident steps' host query indptr, keyed by row count (or (rows, span) when span > 1)
+        self._resident_qo_indptr: dict[int | tuple[int, int], torch.Tensor] = {}
+
     # Remains abstract except for build; will build based
     # on the attention backend
 
@@ -155,14 +159,18 @@ class CrossAttentionManager(AttentionResource):
         if self._query_kv_cache_name is None:
             return self._step_query_packings(step)
         if ctx.resident is not None:
-            # one query token a row, in the step's row order; the query pool's
+            # uniform query tokens a row, in the step's row order; the query pool's
             # plan of a resident step may carry no views
             rids = ctx.padded_request_ids
-            qo = self._resident_qo_indptr.get(len(rids))
+            stream = ctx.resident_plan.writes.streams[self._query_kv_cache_name]
+            span = stream.span
+            key = len(rids) if span == 1 else (len(rids), span)
+            qo = self._resident_qo_indptr.get(key)
             if qo is None:
-                qo = self._resident_qo_indptr[len(rids)] = torch.arange(len(rids) + 1, dtype=torch.int32)
-            label = ctx.resident_plan.writes.streams[self._query_kv_cache_name].label
-            return {label: QueryPacking(request_ids=list(rids), qo_indptr=qo)}
+                qo = self._resident_qo_indptr[key] = torch.arange(
+                    0, (len(rids) + 1) * span, span, dtype=torch.int32,
+                )
+            return {stream.label: QueryPacking(request_ids=list(rids), qo_indptr=qo)}
 
         plan_outputs: KVPlanOutputs = ctx.plan_results.get(
             self._query_kv_cache_name
@@ -311,6 +319,7 @@ class FlashInferCrossManager(CrossAttentionManager):
         backend: str = "auto",
         decode_tensor_cores: bool = True,
     ):
+        super().__init__()
         self._kv_cache_name = kv_cache
         self._query_kv_cache_name = query_kv_cache
         self._decode_tensor_cores = decode_tensor_cores
@@ -326,8 +335,6 @@ class FlashInferCrossManager(CrossAttentionManager):
 
         # the lengths a resident step's wrapper last scheduled, by wrapper key
         self._scheduled_lens: dict = {}
-        # a resident step's query indptr, by row count
-        self._resident_qo_indptr: dict[int, torch.Tensor] = {}
         self._preplan_states: dict[str, AttentionWrapper] = {}
         self._preplanned = False
         # the wrapper keys a pending preplan planned, whose cached plans a

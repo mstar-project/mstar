@@ -35,7 +35,9 @@ def _engine(reads=True, resident=True, hosted=(), capped=True, ahead=True, dropp
     hold synchronous."""
     kv = _StubKV()
     run = RewindRun(_handle(kv=kv), kv)
-    planner = SimpleNamespace(walks=frozenset({WALK}), host_planned=lambda walk: list(hosted)) if resident else None
+    planner = SimpleNamespace(
+        walks=frozenset({WALK}), host_planned=lambda walk: list(hosted), verify_ahead_refusals=lambda: (),
+    ) if resident else None
     mgmt = SimpleNamespace(
         submodule=SimpleNamespace(reads_loopback=lambda walk: reads and walk == WALK,
                                   device_loopback=SimpleNamespace(signal="text_inputs"),

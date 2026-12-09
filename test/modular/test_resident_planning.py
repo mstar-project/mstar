@@ -1964,7 +1964,7 @@ def test_cross_attention_over_its_own_context_pool_runs_on_the_planner():
     assert "second stream" in manager.resident_refusal()
     manager._query_kv_cache_name = "kv"
     manager._cg_plan_states = {}
-    streams = {"kv": SimpleNamespace(label="main")}
+    streams = {"kv": SimpleNamespace(label="main", span=1)}
     step = SimpleNamespace(
         reads_tables=False, host_planned=False, bucket="b", slot=0, streams=streams, lengths_only=set(),
     )
@@ -2332,7 +2332,7 @@ def test_cross_attention_packs_a_resident_steps_queries_off_its_rows():
     cross = FlashInferCrossManager.__new__(FlashInferCrossManager)
     cross._kv_cache_name, cross._query_kv_cache_name = "ctx", "kv"
     cross._resident_qo_indptr = {}
-    plan = SimpleNamespace(writes=SimpleNamespace(streams={"kv": SimpleNamespace(label="main")}))
+    plan = SimpleNamespace(writes=SimpleNamespace(streams={"kv": SimpleNamespace(label="main", span=1)}))
     ctx = SimpleNamespace(resident=object(), resident_plan=plan, padded_request_ids=[3, 5, 9])
     packings = cross._query_packings(SimpleNamespace(), ctx)
     assert list(packings) == ["main"]
@@ -2355,7 +2355,7 @@ def test_cross_attention_schedules_a_context_once_per_lengths():
     cross._wrapper_for = lambda *args, **kwargs: ("key", wrapper)
     lease = SimpleNamespace(bucket="bucket", slot=0)
     resident = SimpleNamespace(lengths_only={("bucket", "ctx")})
-    streams = {"kv": SimpleNamespace(label="main")}
+    streams = {"kv": SimpleNamespace(label="main", span=1)}
 
     def plan(lens):
         out = SimpleNamespace(cpu_indptrs=SimpleNamespace(
