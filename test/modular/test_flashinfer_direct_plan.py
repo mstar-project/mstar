@@ -21,13 +21,18 @@ from mstar.engine.resources.attn.wrappers import FlashInferDecodeWrapper  # noqa
 PAGE, BS, QO, KV, HD, PAGES = 16, 8, 8, 2, 128, 512
 
 
-def _wrapper(use_tensor_cores=True, qo=QO, kv=KV, backend="auto"):
+def _wrapper(use_tensor_cores=True, qo=QO, kv=KV, backend="auto", kv_data_type=torch.bfloat16):
     ws = Workspace(torch.empty(128 * 1024 * 1024, dtype=torch.uint8, device="cuda"), "test")
     return FlashInferDecodeWrapper(
         ws, num_qo_heads=qo, num_kv_heads=kv, head_dim=HD, page_size=PAGE,
         batch_size=BS, max_num_pages=PAGES, device=torch.device("cuda"), accelerator_graph=True,
-        use_tensor_cores=use_tensor_cores, backend=backend,
+        use_tensor_cores=use_tensor_cores, backend=backend, kv_data_type=kv_data_type,
     )
+
+
+requires_e4m3 = pytest.mark.skipif(
+    torch.cuda.get_device_capability() < (8, 9), reason="FlashInfer reads e4m3 pages from compute capability 8.9",
+)
 
 
 def _batch(rng):
@@ -41,19 +46,22 @@ def _batch(rng):
                 paged_kv_last_page_len=t(last), kv_lens=t(lens.astype(np.int32)))
 
 
-@pytest.mark.parametrize("use_tensor_cores,qo,kv,backend", [
-    (True, QO, KV, "auto"),
+@pytest.mark.parametrize("use_tensor_cores,qo,kv,backend,kv_data_type", [
+    (True, QO, KV, "auto", torch.bfloat16),
     # CUDA-core decode: GQA, and MHA (Whisper), which keeps it for its kernel,
     # under "auto" and under "fa2" (a model that picks fa2 for its prefills)
-    (False, QO, KV, "auto"),
-    (False, QO, QO, "auto"),
-    (False, QO, QO, "fa2"),
+    (False, QO, KV, "auto", torch.bfloat16),
+    (False, QO, QO, "auto", torch.bfloat16),
+    (False, QO, QO, "fa2", torch.bfloat16),
+    # an fp8 pool, read on fa2 by both decode kernels
+    pytest.param(True, QO, KV, "fa2", torch.float8_e4m3fn, marks=requires_e4m3),
+    pytest.param(False, QO, KV, "fa2", torch.float8_e4m3fn, marks=requires_e4m3),
 ])
-def test_direct_plan_matches_flashinfer_plan(use_tensor_cores, qo, kv, backend):
+def test_direct_plan_matches_flashinfer_plan(use_tensor_cores, qo, kv, backend, kv_data_type):
     rng = np.random.default_rng(0)
-    full = _wrapper(use_tensor_cores, qo, kv, backend)
-    direct = _wrapper(use_tensor_cores, qo, kv, backend)
-    cache = torch.randn(PAGES, 2, PAGE, kv, HD, dtype=torch.bfloat16, device="cuda")
+    full = _wrapper(use_tensor_cores, qo, kv, backend, kv_data_type)
+    direct = _wrapper(use_tensor_cores, qo, kv, backend, kv_data_type)
+    cache = torch.randn(PAGES, 2, PAGE, kv, HD, device="cuda").to(kv_data_type)
     for step in range(12):
         batch = _batch(rng)
         full._planner_args = None  # forget the direct planner: a full FlashInfer plan
@@ -71,12 +79,12 @@ def test_direct_plan_matches_flashinfer_plan(use_tensor_cores, qo, kv, backend):
         assert torch.equal(full.run(q, cache), direct.run(q, cache))
 
 
-def _prefill_wrapper(backend):
+def _prefill_wrapper(backend, kv_data_type):
     ws = Workspace(torch.empty(128 * 1024 * 1024, dtype=torch.uint8, device="cuda"), "test")
     return wrappers.FlashInferPrefillWrapper(
         ws, num_qo_heads=QO, num_kv_heads=KV, head_dim=HD, page_size=PAGE,
         batch_size=BS, max_total_tokens=TOKENS, max_num_pages=PAGES,
-        device=torch.device("cuda"), accelerator_graph=True, backend=backend,
+        device=torch.device("cuda"), accelerator_graph=True, backend=backend, kv_data_type=kv_data_type,
     )
 
 
@@ -106,12 +114,17 @@ def _prefill_batch(rng, short=False):
     )
 
 
-# fa2 is what "auto" resolves to before Hopper; it takes four more planner arguments than fa3
-@pytest.mark.parametrize("backend", ["auto", "fa2"])
-def test_prefill_direct_plan_matches_flashinfer_plan(backend):
+# fa2 is what "auto" resolves to before Hopper, and it takes four more planner arguments than fa3.
+# An fp8 pool is read on fa2 only.
+@pytest.mark.parametrize("backend,kv_data_type", [
+    ("auto", torch.bfloat16),
+    ("fa2", torch.bfloat16),
+    pytest.param("fa2", torch.float8_e4m3fn, marks=requires_e4m3),
+])
+def test_prefill_direct_plan_matches_flashinfer_plan(backend, kv_data_type):
     rng = np.random.default_rng(1)
-    full, direct = _prefill_wrapper(backend), _prefill_wrapper(backend)
-    cache = torch.randn(PAGES, 2, PAGE, KV, HD, dtype=torch.bfloat16, device="cuda")
+    full, direct = _prefill_wrapper(backend, kv_data_type), _prefill_wrapper(backend, kv_data_type)
+    cache = torch.randn(PAGES, 2, PAGE, KV, HD, device="cuda").to(kv_data_type)
     for step in range(12):
         batch = _prefill_batch(rng, short=step % 2 == 1)
         full._planner_key = None  # forget the direct planner: a full FlashInfer plan

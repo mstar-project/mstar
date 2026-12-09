@@ -1,7 +1,7 @@
 """Paged attention through FlashInfer's prefill/decode wrappers."""
 
 import logging
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -34,6 +34,7 @@ from mstar.engine.resources.attn.wrappers import (
 from mstar.engine.resources.base import CGSlotKey
 from mstar.engine.resources.context_parallel import KeyRows, OwnTokensKernel, RingAttentionWrapper, SPPlacement
 from mstar.engine.resources.kv.config import PagedKVConfig
+from mstar.engine.resources.kv.format import PLAIN_FORMATS, Fp8KV, KVFormat, PlainKV
 from mstar.engine.resources.kv.keys import fingerprint
 from mstar.engine.resources.kv.plan import KVPlanOutputs
 from mstar.engine.resources.resident_hooks import ANY_REPEATS
@@ -103,6 +104,8 @@ class FlashInferManager(PlacedAttention):
         self._cg_plan_states: dict[CGSlotKey, AttentionWrapper] = {}
 
         check_flashinfer_head_dim(kv_config.head_dim, device)     # at load, not at the first plan
+        # a manager not yet bound to its pool attends with nothing around its kernel
+        self._read = self._attend
         self._wrapper_kv_kwargs = dict(
             num_qo_heads=kv_config.num_qo_heads,
             num_kv_heads=kv_config.num_kv_heads,
@@ -125,18 +128,22 @@ class FlashInferManager(PlacedAttention):
         # walk -> whether its captured decode kernels see a row's length per replay
         self._repeat_walks: dict[str, bool] = {}
 
-        # whether verify steps (causal, or a draft block's) run on FA3's paged kernel, its rows' most queries, and its
-        # eager wrappers by (label, slot)
-        self._verify_fa3 = verify_span > 1 and self._verify_on_fa3(verify_backend, verify_span, sliding_window)
+        # whether verify steps (causal, or a draft block's) run on FA3's paged kernel, decided at bind once the pool's
+        # format is known, its rows' most queries, and its eager wrappers by (label, slot)
+        self._verify_fa3 = False
+        self._verify_backend, self._verify_window = verify_backend, sliding_window
         self._verify_span = verify_span
         self._verify_wrappers: dict[tuple[str, int], "FA3PagedWrapper"] = {}
 
-    def _verify_on_fa3(self, backend: VerifyBackend, span: int, sliding_window: int | None) -> bool:
-        """Whether verify steps run on FA3's paged kernel. ``auto`` takes it wherever it can run
-        this pool's verify steps and FlashInfer elsewhere; ``fa3`` is refused here, at load, where it can't."""
+    def _verify_on_fa3(
+        self, backend: VerifyBackend, span: int, sliding_window: int | None, stored: torch.dtype,
+    ) -> bool:
+        """Whether verify steps run on FA3's paged kernel over pages stored in ``stored``. ``auto`` takes it wherever
+        it can run this pool's verify steps and FlashInfer elsewhere; ``fa3`` is refused here, at load, where it
+        can't."""
         if backend is VerifyBackend.FLASHINFER:
             return False
-        reason = self._fa3_verify_refusal(span, sliding_window)
+        reason = self._fa3_verify_refusal(span, sliding_window, stored)
         if reason is None:
             return True
         if backend is VerifyBackend.FA3:
@@ -149,13 +156,14 @@ class FlashInferManager(PlacedAttention):
             self._kv_cache_name, reason)
         return False
 
-    def _fa3_verify_refusal(self, span: int, sliding_window: int | None) -> str | None:
-        """Why FA3's paged kernel can't run this pool's verify steps of up to ``span`` queries, or None."""
+    def _fa3_verify_refusal(self, span: int, sliding_window: int | None, stored: torch.dtype) -> str | None:
+        """Why FA3's paged kernel can't run this pool's verify steps of up to ``span`` queries over pages stored in
+        ``stored``, or None."""
         from mstar.engine.resources.attn.fa3_paged import fa3_paged_unavailable_reason
 
         cfg = self._kv_config
         group = cfg.num_qo_heads // cfg.num_kv_heads
-        reason = fa3_paged_unavailable_reason(self._device, cfg.head_dim, self._dtype)
+        reason = fa3_paged_unavailable_reason(self._device, cfg.head_dim, stored)
         if reason is not None:
             return reason
         if self._sm_scale is not None:
@@ -175,7 +183,23 @@ class FlashInferManager(PlacedAttention):
         # the pool, built, has paged its groups for its placement (`PagedKVConfig.placed_groups`)
         self._group = self._kv_config.groups[self._group_idx]
         self._wrapper_kv_kwargs["page_size"] = self._group.page_size
+        fmt = resources[self._kv_cache_name].kv_cache.format
+        self._wrapper_kv_kwargs["kv_data_type"] = fmt.stored_dtype
+        self._read = _READS[type(fmt)](self._attend, fmt)
+        if fmt.name not in PLAIN_FORMATS and self._wrapper_kv_kwargs["backend"] == "auto":
+            # FlashInfer's auto plans fa3 on SM90, whose kernels read 16-bit pages only
+            self._wrapper_kv_kwargs["backend"] = "fa2"
+            logger.info("attention over KV %r plans FlashInfer's fa2, which reads its %s pages", self._kv_cache_name,
+                        fmt.name)
+        self._verify_fa3 = self._verify_span > 1 and self._verify_on_fa3(
+            self._verify_backend, self._verify_span, self._verify_window, fmt.stored_dtype,
+        )
         super().bind_dependencies(resources)
+        if self._placement is not None and fmt.name not in PLAIN_FORMATS:
+            raise ValueError(
+                f"attention over KV {self._kv_cache_name!r}: the pool is stored in {fmt.name}, and the reader of a "
+                "pool placed over ranks (context_parallel) doesn't fold its scales"
+            )
         # every attention over the pool: a window's layers are whole on every partner, so not placed,
         # but they prefill in the same node's lockstep steps
         if isinstance(resources[self._kv_cache_name].placement, SPPlacement):
@@ -655,7 +679,7 @@ class FlashInferManager(PlacedAttention):
             label = self._default_label
         if self._placement is not None:
             return self._attend_placed(label, q, kv_cache_layer, k, v)
-        return self._attend(q, label, kv_cache_layer, layer_idx)
+        return self._read(q, label, kv_cache_layer, layer_idx)
 
     @torch.compiler.disable
     def _attend(
@@ -699,3 +723,20 @@ class _WholeRows(OwnTokensKernel):
     def forget_plan(self) -> None:
         # it skips a layout it already holds (`_RaggedPrefillBase.forget_plan`)
         self._ragged.forget_plan()
+
+
+def _folded(attend: Callable[..., torch.Tensor], fmt: Fp8KV) -> Callable[..., torch.Tensor]:
+    """``attend`` over e4m3 pages, made to attend the values they stand for: q times each query head's K scale
+    before the kernel, and the output times its V scale after."""
+    def read(q, label, kv_cache_layer, layer_idx=None):
+        return fmt.unfold_o(attend(fmt.fold_q(q, layer_idx), label, kv_cache_layer, layer_idx), layer_idx)
+
+    return read
+
+
+# Each format's read through the kernel, by format class: ``(attend, format) -> read``, bound once at
+# `FlashInferManager.bind_dependencies`. A plain pool's read is the kernel's attention itself.
+_READS: dict[type[KVFormat], Callable[[Callable[..., torch.Tensor], KVFormat], Callable[..., torch.Tensor]]] = {
+    PlainKV: lambda attend, fmt: attend,
+    Fp8KV: _folded,
+}

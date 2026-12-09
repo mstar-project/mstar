@@ -2489,12 +2489,13 @@ class PagedArrayHandle(ArrayHandle):
         cache = self._kv.kv_cache
         dense = any(not attn.requires_kv_write for attn in self._attn.values())
         return bool(op.adds) and cache.layout is self.page_layout and not dense and any(
-            type(fmt) is self.page_format and fmt.matches(cache.dtype, cache.device.type) and self._takes_format(fmt)
+            type(fmt) is self.page_format and fmt.matches(cache.format.name, cache.device.type)
+            and self._takes_format(fmt)
             for fmt in op.formats
         )
 
     def _takes_format(self, fmt: PagedFormat) -> bool:
-        """Whether the handle has what ``fmt`` asks for past its pages' dtype and device."""
+        """Whether the handle has what ``fmt`` asks for past its pages' format and device."""
         return True
 
     @property
@@ -4504,6 +4505,15 @@ def storage_of(array: Array) -> Storage:
     if any(read.queries is not None for read in array.reads.values()):
         return PAGED_CROSS
     return PAGED_BY_WALK if reads_differ_by_walk(array) else PAGED
+
+
+def paged_pools(declarations: Sequence[Array | Sampler | SeqShard]) -> frozenset[str]:
+    """The keys of the KV pools ``declarations`` build, one per array kept in pages. Every write and read of these
+    pools goes through the contract's calls."""
+    return frozenset(
+        declared.name for declared in declarations
+        if isinstance(declared, Array) and isinstance(storage_of(declared), PagedStorage)
+    )
 
 
 def _keeps_window(mask: Mask) -> bool:

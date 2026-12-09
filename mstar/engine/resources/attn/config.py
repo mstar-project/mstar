@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Literal
 import torch
 
 from mstar.engine.resources.kv.config import KVConfig, KVLayout, PagedKVConfig
+from mstar.engine.resources.kv.format import PLAIN_FORMATS, require_format_names
 from mstar.engine.resources.spec import CombinedSplit, NodeResourceSpec, parse_yaml_dtype
 from mstar.engine.resources.step import ResourceStep
 
@@ -137,6 +138,9 @@ class AttentionConfig:
             )
 
 
+# what FlashInfer's paged kernels read on fa2, with an fp8 pool's scales folded into q and the output
+_FA2_FORMATS = require_format_names({*PLAIN_FORMATS, "fp8_e4m3"}, "AttentionSpec.kv_formats")
+
 # how a split step's tokens reach an attention (`sequence_shard`); "kv_gather" is what one over
 # layers every SP rank stores whole takes wherever its node splits, never a deployment's choice
 SpExchange = Literal["none", "ulysses", "all_gather", "ring", "kv_gather"]
@@ -206,6 +210,30 @@ class AttentionSpec(NodeResourceSpec):
 
     def combined_splits(self) -> tuple[CombinedSplit, ...]:
         return self.config.splits
+
+    def kv_formats(self, pool: PagedKVConfig) -> frozenset[str]:
+        return super().kv_formats(pool) if self._fp8_blockers(pool) else _FA2_FORMATS
+
+    def kv_format_refusals(self, pool: PagedKVConfig) -> list[str]:
+        return self._fp8_blockers(pool)
+
+    def _fp8_blockers(self, pool: PagedKVConfig) -> list[str]:
+        """The settings that keep this attention from reading ``pool`` in fp8, each as the refusal words it. A worker
+        picks dense's kernel by its device, and ``auto`` is FlashInfer on every host that writes e4m3. FlashInfer's
+        ``auto`` plans fa2 over a quantized pool (`FlashInferManager.bind_dependencies`)."""
+        cfg = self.config
+        return [why for why, blocks in (
+            (f"backend: {cfg.backend.value}, needs flashinfer or auto",
+             cfg.backend not in (AttnBackend.FLASHINFER, AttnBackend.AUTO)),
+            (f"flashinfer_backend: {cfg.flashinfer_backend}, needs fa2 or auto",
+             cfg.flashinfer_backend not in ("fa2", "auto")),
+            ("decode_fmha: true, whose wrapper is built for bf16 pages only", cfg.decode_fmha),
+            ("verify_backend: fa3, whose paged kernel reads 16-bit pages only",
+             cfg.verify_span > 1 and cfg.verify_backend is VerifyBackend.FA3),
+            ("context_parallel: true, whose attention doesn't fold the scales", pool.context_parallel),
+            (f"sliding_window: {cfg.sliding_window}, whose plans no GPU run has read fp8 pages through",
+             cfg.sliding_window is not None),
+        ) if blocks]
 
     @property
     def resource_class(self) -> "type[Resource]":
@@ -447,6 +475,9 @@ class BlockCausalAttentionSpec(AttentionSpec):
             f"block-causal attention {self.resource_key!r} takes no split steps, since its builder sets no sequence "
             f"shard, so node {node!r} can't split them: run it on TP ranks alone"
         ]
+
+    def _fp8_blockers(self, pool: PagedKVConfig) -> list[str]:
+        return ["no GPU run has read fp8 pages through block-causal plans"]
 
     @property
     def resource_class(self) -> "type[Resource]":

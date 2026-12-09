@@ -17,6 +17,7 @@ from mstar.engine.resources.step import ResourceStep
 
 if TYPE_CHECKING:
     from mstar.engine.resources.base import Resource
+    from mstar.engine.resources.kv.config import PagedKVConfig
 
 
 class PosBackend(Enum):
@@ -166,6 +167,10 @@ class PositionSpec(NodeResourceSpec):
         if self.shard_key is not None:
             keys.add(self.shard_key)
         return keys
+
+    def kv_formats(self, pool: "PagedKVConfig") -> None:
+        # RoPE reads positions from the pool's plan, never its stored values
+        return None
 
     def derive(self, specs: Mapping[str, NodeResourceSpec]) -> list[str]:
         from mstar.engine.resources.sequence_shard import take_shard_edge

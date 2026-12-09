@@ -41,6 +41,7 @@ from mstar.engine.resources.kv.config import (
     step_end,
 )
 from mstar.engine.resources.kv.cpu_page_pool import CPUPagePool, PageCopies
+from mstar.engine.resources.kv.format import KV_FORMATS, PlainKV
 from mstar.engine.resources.kv.host_writes import HostWrites
 from mstar.engine.resources.kv.keys import PageItem, fingerprint, page_items, page_key, page_names
 from mstar.engine.resources.kv.plan import (
@@ -676,7 +677,17 @@ class KVManager(AttentionResource):
                     "would take pages outside rank 0's order. Serve its walks from the same ranks "
                     "(replicas are fine) or set prefix_cache_tp to false."
                 )
-        self.kv_cache = KVCache(cfg, device, dtype, placement)
+        if cfg.quant is None:
+            fmt = PlainKV(dtype)
+        else:
+            sp = 1 if joint_comm_group is None else joint_comm_group.sp_group.world_size
+            if refusal := cfg.unstorable(sp, device):
+                raise ValueError(f"KV {name}: {refusal}")
+            tp_size, rank = (1, 0) if joint_comm_group is None else (
+                joint_comm_group.tp_group.world_size, joint_comm_group.tp_group.rank,
+            )
+            fmt = KV_FORMATS[cfg.quant.format](cfg.quant, tp_size, rank, device, cfg.num_qo_heads)
+        self.kv_cache = KVCache(cfg, device, format=fmt, placement=placement)
         self.name = name
         cp = placement
         logger.info(
@@ -2201,7 +2212,7 @@ class KVManager(AttentionResource):
         cp = self.placement
         return fingerprint(
             self.config.layout.value, self.config.tokens_per_page,
-            self.kv_cache.tensor.dtype, self._world_size,
+            self.kv_cache.format.digest, self._world_size,
             self.config.prefix_cache_salt,
             # the aux planes a page holds beside its KV (DSA's index keys)
             *([sorted((name, aux.num_layers, aux.width) for name, aux in self.config.aux_planes.items())]

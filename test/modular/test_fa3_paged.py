@@ -28,6 +28,7 @@ from mstar.engine.resources.attn.config import (
 )
 from mstar.engine.resources.attn.fa3_paged import FA3PagedWrapper, fa3_install_hint, fa3_paged_unavailable_reason
 from mstar.engine.resources.kv.config import PagedKVConfig
+from mstar.engine.resources.kv.format import Fp8KV, KVQuant, PlainKV
 from mstar.engine.resources.kv.plan import SequenceView, build_paged_indptrs
 
 PAGE = 4
@@ -156,10 +157,13 @@ def test_a_backend_that_ignores_verify_backend_refuses_it(backend):
     AttentionManager._refuse_unread(spec, AttnBackend.FLASHINFER)
 
 
-def _manager(monkeypatch, fa3_reason=None, verify_backend="fa3", span=4, heads=(2, 1), **kwargs):
-    """A CPU FlashInferManager whose FlashInfer wrappers are stand-ins, FA3 reported runnable unless
-    ``fa3_reason``."""
-    monkeypatch.setattr(fa3_paged, "fa3_paged_unavailable_reason", lambda *args: fa3_reason)
+def _manager(monkeypatch, fa3_reason=None, verify_backend="fa3", span=4, heads=(2, 1), fmt=None, **kwargs):
+    """A CPU FlashInferManager bound to a pool in ``fmt`` (bf16 by default), whose FlashInfer wrappers are stand-ins,
+    FA3 reported runnable over 16-bit pages unless ``fa3_reason``."""
+    def reason(device, head_dim, dtype):
+        return fa3_reason if dtype.itemsize == 2 else f"paged FA3 reads 16-bit pages, not {dtype}"
+
+    monkeypatch.setattr(fa3_paged, "fa3_paged_unavailable_reason", reason)
     monkeypatch.setattr(fi_mod, "FlashInferPrefillWrapper", _Planned)
     monkeypatch.setattr(fi_mod, "FlashInferDecodeWrapper", _Planned)
     kv_config = PagedKVConfig(
@@ -168,6 +172,8 @@ def _manager(monkeypatch, fa3_reason=None, verify_backend="fa3", span=4, heads=(
     )
     manager = fi_mod.FlashInferManager("kv", CPU, torch.bfloat16, kv_config, verify_span=span,
                                        verify_backend=VerifyBackend.parse(verify_backend), **kwargs)
+    pool = types.SimpleNamespace(placement=None, kv_cache=types.SimpleNamespace(format=fmt or PlainKV(torch.bfloat16)))
+    manager.bind_dependencies({"kv": pool})
     manager._workspaces = types.SimpleNamespace(get=lambda label, slot: None)
     return manager
 
@@ -304,6 +310,18 @@ def test_fa3_named_where_it_cant_run_is_refused_at_load(monkeypatch, reason, kwa
         _manager(monkeypatch, fa3_reason=reason, **kwargs)
     # a node that runs no verify step never asks
     _manager(monkeypatch, fa3_reason=reason, span=1, **kwargs)
+
+
+def _fp8(heads=(2, 1)):
+    return Fp8KV(KVQuant.unit("fp8_e4m3", 1, heads[1]), 1, 0, CPU, heads[0])
+
+
+def test_auto_verifies_an_fp8_pool_on_flashinfer_and_fa3_named_over_one_is_refused(monkeypatch):
+    """FA3's paged kernel reads 16-bit pages, so over e4m3 pages verify steps stay on FlashInfer, which folds the
+    scales."""
+    assert not _manager(monkeypatch, verify_backend="auto", fmt=_fp8())._verify_fa3, "an fp8 pool verifies on FA3"
+    with pytest.raises(ValueError, match="verify_backend fa3, but paged FA3 reads 16-bit pages"):
+        _manager(monkeypatch, verify_backend="fa3", fmt=_fp8())
 
 
 def test_fa3_runs_a_span_whose_rows_per_kv_head_reach_the_cap(monkeypatch):

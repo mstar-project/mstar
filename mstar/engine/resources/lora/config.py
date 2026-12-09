@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, NamedTuple
 
 import torch
 
-from mstar.distributed.utils import kv_head_replicas
+from mstar.distributed.utils import kv_heads_of_rank
 from mstar.engine.resources.spec import (
     NodeResourceSpec,
     ResourceReqConfig,
@@ -280,13 +280,10 @@ class LoraTarget:
         if self.parallel != "column" or world_size == 1:
             return 0, rows
         units = rows if self.slice_units is None else self.slice_units[slice_idx]
-        if units < world_size:
-            # replicated: each group of consecutive ranks holds one unit, as the base loads it
-            _, replicas = kv_head_replicas(units, world_size)
-            size = rows // units
-            return (rank // replicas) * size, size
-        size = _divide(rows, world_size)
-        return rank * size, size
+        # as the base layers split KV heads: with fewer units than ranks, a block of consecutive ranks holds one unit
+        held = kv_heads_of_rank(units, world_size, rank)
+        size = rows // units
+        return held.start * size, len(held) * size
 
     def input_cols(self, rank: int, world_size: int) -> tuple[int, int]:
         """``(start, size)`` of ``rank``'s input columns."""

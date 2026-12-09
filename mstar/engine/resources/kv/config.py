@@ -15,12 +15,14 @@ from typing import TYPE_CHECKING, NamedTuple
 
 import torch
 
+from mstar.engine.resources.kv.format import KV_FORMATS, PLAIN_FORMATS, KVQuant
 from mstar.engine.resources.spec import (
     NodeResourceSpec,
     ResourceReqConfig,
     RoutingContext,
     check_sizes,
     parse_yaml_dtype,
+    require_unscaled_dtype,
 )
 from mstar.engine.resources.step import ResourceStep
 
@@ -59,7 +61,7 @@ class KVConfig(ABC):
     num_kv_heads: int
     head_dim: int
     num_qo_heads: int | None = None
-    # storage dtype of the pages or ring; None takes the nodes' resolved dtype
+    # the dtype K and V enter the cache in, which a plain pool stores. None takes the nodes' resolved dtype.
     dtype: torch.dtype | None = None
 
     def __post_init__(self):
@@ -107,6 +109,11 @@ class KVConfig(ABC):
         the rest raise — a paged key against a ring config is a typo, and the
         spec's contract is that a typo is loud.
         """
+
+    def _set_dtype(self, dtype: str | torch.dtype) -> None:
+        # A quantized dtype is refused here and not only at build, so validation
+        # reports it with the deployment's other problems.
+        self.dtype = require_unscaled_dtype(parse_yaml_dtype(dtype), "dtype")
 
     def capacity_problem(
         self, spec: "KVSpec", requests: int, request: "KVReqConfig | None",
@@ -179,6 +186,8 @@ class PagedKVConfig(KVConfig):
     groups: tuple["KVGroup", ...] = field(default=(), init=False, repr=False, compare=False)
     # the groups as `keep_window` derived them, which a placement re-pages (`placed_groups`)
     _kept_groups: tuple["KVGroup", ...] = field(default=(), init=False, repr=False, compare=False)
+    # set from ``resources.<key>.quant``. None stores the pool in ``dtype``.
+    quant: KVQuant | None = field(default=None, init=False)
 
     def __post_init__(self):
         self._check_sizes()
@@ -419,6 +428,50 @@ class PagedKVConfig(KVConfig):
                 pass
         return placed
 
+    # the formats NHD pages store: every one
+    _NHD_FORMATS = frozenset({*PLAIN_FORMATS, *KV_FORMATS})
+
+    def storable_formats(self, sp: int) -> frozenset[str]:
+        """The formats this pool's pages can store on a node of ``sp`` SP ranks.
+
+        A quantized format needs NHD pages whose KV heads split over TP alone, since each rank takes its TP rank's
+        scale rows. They do on a node of one SP rank, or on a pool that places positions over the SP ranks
+        (``context_parallel``). Aux planes are written in the stored dtype with no scale, so a pool with them stores
+        plain formats only.
+        """
+        if self.layout == KVLayout.NHD and not self.aux_planes and (sp == 1 or self.context_parallel):
+            return self._NHD_FORMATS
+        return frozenset(PLAIN_FORMATS)
+
+    def unstorable(self, sp: int, device: torch.device | None) -> str | None:
+        """Why this pool can't store its ``quant`` format on a node of ``sp`` SP ranks with its pages on ``device``
+        (None: this host's accelerator), or None when it can. Validation and the build both ask it."""
+        if self.quant is None:
+            return None
+        if self.quant.format not in (storable := self.storable_formats(sp)):
+            pages = f"{self.layout.value} pages" + (" with aux planes" if self.aux_planes else "")
+            if sp > 1:
+                pages += f" stored {'by position' if self.context_parallel else 'by head'} over {sp} SP ranks"
+            return (
+                f"quant stores the pool in {self.quant.format}, which its {pages} don't store. They store "
+                f"{', '.join(sorted(storable))}"
+            )
+        if reason := KV_FORMATS[self.quant.format].unavailable_reason(device):
+            return f"quant stores the pool in {self.quant.format}, which this GPU can't write: {reason}"
+        return None
+
+    def _set_dtype(self, dtype: str | torch.dtype) -> None:
+        dtype = parse_yaml_dtype(dtype)
+        try:
+            super()._set_dtype(dtype)
+        except ValueError as e:
+            if not (dtype.is_floating_point and dtype.itemsize < 2):
+                raise
+            raise ValueError(
+                f"{e}. To store K and V in fp8, set `quant: {{format: fp8_e4m3}}` and leave `dtype` as the dtype they "
+                "enter the cache in"
+            ) from None
+
     @property
     def latent_dim(self) -> int:
         """Per-token cache width under MLA."""
@@ -436,10 +489,13 @@ class PagedKVConfig(KVConfig):
         prefix_cache_tp: bool | None = None,
         dtype: str | torch.dtype | None = None,
         context_parallel: bool | None = None,
+        quant: Mapping[str, object] | None = None,
     ) -> None:
-        """How much cache this deployment gets, how it is cut up, and its dtype."""
+        """How much cache this deployment gets, how it is cut up, its dtype and whether it is quantized."""
         if dtype is not None:
-            self.dtype = parse_yaml_dtype(dtype)
+            self._set_dtype(dtype)
+        if quant is not None:
+            self.quant = KVQuant.from_yaml(quant, self.num_layers, self._unsharded_kv_heads)
         for name, value in (
             ("max_num_pages", max_num_pages),
             ("page_size", page_size),
@@ -544,7 +600,7 @@ class RingKVConfig(KVConfig):
                 f"got {sorted(kwargs)}"
             )
         if dtype is not None:
-            self.dtype = parse_yaml_dtype(dtype)
+            self._set_dtype(dtype)
         if num_sessions is not None:
             if (
                 not isinstance(num_sessions, int)
@@ -1051,6 +1107,19 @@ class KVSpec(NodeResourceSpec):
         from mstar.engine.resources.attn.config import derive_kv_groups
 
         return derive_kv_groups(self.resource_key, self.config, specs)
+
+
+def quantized_pools(specs: Iterable[NodeResourceSpec]) -> list[KVSpec]:
+    """The paged KV pools in ``specs`` that the deployment quantized (``PagedKVConfig.quant``)."""
+    return [
+        spec for spec in specs
+        if isinstance(spec, KVSpec) and isinstance(spec.config, PagedKVConfig) and spec.config.quant is not None
+    ]
+
+
+def quant_digests(specs: Iterable[NodeResourceSpec]) -> dict[str, str]:
+    """Each quantized pool's `KVQuant.digest` in ``specs``, as hex, by resource key."""
+    return {pool.resource_key: pool.config.quant.digest.hex() for pool in quantized_pools(specs)}
 
 
 @dataclass(frozen=True)

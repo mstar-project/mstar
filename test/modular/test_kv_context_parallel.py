@@ -61,6 +61,7 @@ from mstar.engine.resources.convenience import AttentionCallable
 from mstar.engine.resources.kv import manager as manager_mod
 from mstar.engine.resources.kv.cache import KVCache, _kv_scatter_nhd_eager
 from mstar.engine.resources.kv.config import KVLayout, KVReqConfig, KVSpec, KVStep, PagedKVConfig
+from mstar.engine.resources.kv.format import Fp8KV, KVQuant, PlainKV
 from mstar.engine.resources.kv.manager import KVManager
 from mstar.engine.resources.kv.plan import SINK_PAGE, KVPlanOutput, KVPlanOutputs, SequenceView, build_paged_indptrs
 from mstar.engine.resources.kv.transfer import KVReadInfo, ShmKVTransferEngine
@@ -112,7 +113,7 @@ def _placed(rank: int) -> KVCache:
         page_size=8, context_parallel=True,
     )
     joint = JointGroups(tp_group=_group(rank, P), sp_group=CommGroup.trivial(), instance=_group(rank, P))
-    return KVCache(config, CPU, torch.float32, config.place(joint, "kv"))
+    return KVCache(config, CPU, format=PlainKV(torch.float32), placement=config.place(joint, "kv"))
 
 
 def _manager(rank: int, cfg: PagedKVConfig) -> KVManager:
@@ -546,9 +547,11 @@ def _cp_attention(
     )
     attn = AttentionManager.build(spec, info)
     placement = kv.config.place(joint, "kv")
-    # by default the KV resource's one field attention reads
-    resource = types.SimpleNamespace(placement=placement, bind_sequence_shard=lambda shard: None) \
-        if kv_resource is None else kv_resource(placement)
+    # by default the KV resource's fields attention reads
+    resource = types.SimpleNamespace(
+        placement=placement, bind_sequence_shard=lambda shard: None,
+        kv_cache=types.SimpleNamespace(format=PlainKV(dtype)),
+    ) if kv_resource is None else kv_resource(placement)
     attn.bind_dependencies({"kv": resource, "shard": shard})
     return attn, placement
 
@@ -591,7 +594,7 @@ class _PlacedKV:
             ready=None, token_to_page=page, token_to_cache=slot, total_tokens=len(logical),
         )}
         self.writes = 0
-        self.kv_cache = types.SimpleNamespace(write_tokens=self._write_tokens)
+        self.kv_cache = types.SimpleNamespace(write_tokens=self._write_tokens, format=PlainKV(self.cache.dtype))
 
     def _write_tokens(self, layer_idx, k, v, page_idx, cache_idx):
         self.writes += 1
@@ -814,7 +817,8 @@ def _window_split(group: CommGroup) -> None:
     assert attn._split_exchange == "kv_gather"
     shard = SequenceShard.build(specs["shard"], info)
     placement = kv.config.place(joint, "kv")
-    attn.bind_dependencies({"kv": types.SimpleNamespace(placement=placement, bind_sequence_shard=lambda s: None),
+    attn.bind_dependencies({"kv": types.SimpleNamespace(placement=placement, bind_sequence_shard=lambda s: None,
+                                                        kv_cache=types.SimpleNamespace(format=PlainKV(torch.float32))),
                             "shard": shard})
     whole = SPPlacement(1, 0, CommGroup.trivial())
 
@@ -954,6 +958,21 @@ class _OneSlotPrefill(PagedKernel):
             for (a, b), (c, d) in zip(itertools.pairwise(self.qo), itertools.pairwise(self.kv), strict=True)
         ]
         return torch.cat([out for out, _ in parts]), torch.cat([lse for _, lse in parts])
+
+
+def test_an_fp8_pool_placed_over_ranks_is_refused_where_its_attention_binds(monkeypatch):
+    """The placed read runs the context-parallel kernels, which don't take the pool's scales."""
+    monkeypatch.setitem(sys.modules, "flashinfer", reference_flashinfer())
+    monkeypatch.setenv("MSTAR_WORKSPACE_BUFFER_MB", "1")
+    joint = JointGroups(tp_group=_group(0, P), sp_group=CommGroup.trivial(), instance=_group(0, P))
+    fp8 = Fp8KV(KVQuant.unit("fp8_e4m3", 1, 1), P, 0, CPU, Q_HEADS)
+
+    def kv(placement):
+        return types.SimpleNamespace(placement=placement, bind_sequence_shard=lambda shard: None,
+                                     kv_cache=types.SimpleNamespace(format=fp8))
+
+    with pytest.raises(ValueError, match=r"stored in fp8_e4m3, and the reader of a pool placed over ranks"):
+        _cp_attention(joint, CPU, torch.float32, kv_resource=kv)
 
 
 def test_placed_attention_refuses_a_kernel_outside_its_contract(monkeypatch):
@@ -1861,7 +1880,9 @@ def test_fa2_over_an_sp_placed_pool_holds_for_a_windows_layers(
     info = EngineResourceInfo(device=torch.device("cuda", 0), joint_comm_group=joint, compute_dtype=torch.bfloat16,
                               replicated_over_sp=over_sp, dependencies={"kv": kv})
     attn = AttentionManager.build(window, info)
-    resources = {"kv": types.SimpleNamespace(placement=kv.config.place(joint, "kv"))}
+    resources = {"kv": types.SimpleNamespace(
+        placement=kv.config.place(joint, "kv"), kv_cache=types.SimpleNamespace(format=PlainKV(torch.bfloat16)),
+    )}
     with caplog.at_level(logging.WARNING, logger=fi_mod.logger.name):
         attn.bind_dependencies(resources)
     assert attn._placement is None
