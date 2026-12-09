@@ -167,15 +167,18 @@ class VisionEncoderSubmodule(PackedBlockLoopEncoder):
     call. Grid maths runs in ``prepare_inputs`` and each frame is one segment
     of the node's ragged-attention step, so the only size the tower sees
     change is its patch count. The block loop is captured (eager, the tower
-    is launch-bound), one request per replay; a request with more frames than
-    a replay plans runs it eagerly. On top of the shared encoder, the
+    is launch-bound), the step's requests packed in one replay; a step with
+    more frames than a replay plans runs it eagerly. On top of the shared encoder, the
     captured region also returns the hidden states after each deepstack block.
     """
 
-    # Patch-count buckets, one request per replay. A larger request runs eagerly.
+    # Patch-count buckets of one replay. A larger step runs eagerly.
     # 8192 covers 1920x1080; sizing a 16384 or 32768 graph doesn't fit beside
     # the Thinker on an 80 GB GPU.
     BLOCK_LOOP_PATCH_BUCKETS = [256, 512, 1024, 2048, 4096, 8192]
+    # Requests share one replay, as Qwen3.5's encoder: a burst of image requests
+    # pays the tower's per-step cost once per this many, not per image.
+    MAX_BATCH_SIZE = 8
     # Not compiled: the block loop is captured, and around it the forward
     # takes the frame lengths, so a compiled wrapper would recompile per
     # frame count while the prefix cache holds what earlier graphs computed.
