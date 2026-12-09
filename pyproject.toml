@@ -94,7 +94,7 @@ qwen3 = [
 ]
 
 dev = [
-    "ruff<=0.16",
+    "ruff==0.16.0",  # CI's ruff (scripts/ci/constraints.txt); CPU Core fails to resolve if they differ
     "pytest>=9.0.3",
     "pytest-timeout",  # a per-test limit, so a stuck test is named rather than holding the suite
     "pydub",  # the OmniVoice silence trim's test oracle

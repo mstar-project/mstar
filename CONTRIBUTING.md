@@ -109,9 +109,10 @@ The setting does not affect GitHub or other jobs.
 The local installation and check scripts follow the existing GitHub jobs, with
 Python 3.12 and a separate environment for each check. The local image uses
 Debian ARM while GitHub uses Ubuntu x86. Some dependencies and Rust stable are
-unpinned; resolved packages and tool versions are recorded per run. When
-updating CI dependencies, update `scripts/ci/install.sh` and
-`scripts/ci/cpu-torch.txt` alongside `.github/workflows/ci.yml`.
+unpinned; resolved packages and tool versions are recorded per run. Both take
+their versions from `scripts/ci/constraints.txt`, so a version changes there
+only; a package added to `.github/workflows/ci.yml` goes in
+`scripts/ci/install.sh` too.
 
 #### Source, reports and caches
 
