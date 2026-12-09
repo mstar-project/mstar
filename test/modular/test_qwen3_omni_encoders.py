@@ -281,12 +281,13 @@ def test_a_vision_row_refuses_pixels_its_grid_does_not_count(vision_pair):
         sub.prepare_inputs("prefill_vision", _fwd(grid=[1, 4, 6]), {"pixel_values": [torch.randn(20, patch_numel)]})
 
 
-def test_two_requests_in_one_vision_step_each_get_their_rows(vision_pair):
+@pytest.mark.parametrize("replayed", [False, True], ids=["eager", "replayed"])
+def test_two_requests_in_one_vision_step_each_get_their_rows(vision_pair, replayed):
     """Packed in one step, each request gets its own slice of the embeddings
-    and of every deepstack feature. Qwen3-Omni serves one request a step; this
-    pins the shared encoder's split (Qwen3.5 packs eight) on the outputs a
-    tower with deepstack adds."""
+    and of every deepstack feature, the block loop run eagerly or replayed
+    once for both."""
     hf, sub, ragged = vision_pair
+    assert sub.max_batch_size("prefill_vision") > 1
     patch_numel = 3 * VISION["temporal_patch_size"] * VISION["patch_size"] ** 2
     grids = [[1, 4, 6], [3, 4, 4]]
     pixels = [torch.randn(math.prod(g), patch_numel) for g in grids]
@@ -298,7 +299,12 @@ def test_two_requests_in_one_vision_step_each_get_their_rows(vision_pair):
     ragged.plan(step)
     with torch.no_grad(), _opened(sub, step, "ab"):
         packed = sub.preprocess("prefill_vision", None, rows)
-        out = sub.forward_batched("prefill_vision", _engine_inputs("ab"), **packed)
+        engine_inputs, runner = _engine_inputs("ab"), RegionRunner(sub)
+        engine_inputs.piecewise_runners = {VISION_BLOCK_LOOP: runner}
+        if replayed:
+            engine_inputs.piecewise_leases = {VISION_BLOCK_LOOP: object()}
+        out = sub.forward_batched("prefill_vision", engine_inputs, **packed)
+        assert [c["request_ids"] for c in runner.calls] == ([["a", "b"]] if replayed else [])
         for rid, p, g in zip("ab", pixels, grids, strict=True):
             want = hf(p, grid_thw=torch.tensor([g]))
             torch.testing.assert_close(out[rid]["vision_embeds"][0], want.pooler_output, atol=1e-4, rtol=1e-4)
