@@ -226,7 +226,7 @@ The engine builds a resource from each declaration, and a deployment tunes it un
 
 ### Pick an attention read {#attention}
 
-For ordinary self-attention, use `Read(mask=Causal(), op=Attend(...))`. `Attend` takes the number of query heads, a multiple of the entry's heads, and an optional softmax `scale`, which defaults to `head_dim ** -0.5`. A read with `queries=` attends to a separate context: Whisper writes its encoder context once with `eager_add=True` and reads the same pages on later steps. A paged array with a `Window(N)` read keeps only the recent window for those layers. For an endless stream, use `max_len=None` with one `Window` read instead, which keeps a fixed ring per request ([Bound a stream’s history](#bounded-kv)). The engine can run the same read with a different kernel on each accelerator.
+For ordinary self-attention, use `Read(mask=Causal(), op=Attend(...))`. `Attend` takes the number of query heads, a multiple of the entry's heads, and an optional softmax `scale`, which defaults to `head_dim ** -0.5`. A read with `queries=` attends to a separate context: Whisper writes its encoder context once with `eager_add=True` and reads the same pages on later steps. A paged array with a `Window(N)` read keeps only the recent window for those layers and prefix caches both global and sliding layers (unless paired with `cpu_offload_pages`). For an endless stream, use `max_len=None` with one `Window` read instead, which keeps a fixed ring per request ([Bound a stream’s history](#bounded-kv)). The engine can run the same read with a different kernel on each accelerator.
 
 <a id="kept-window"></a>
 

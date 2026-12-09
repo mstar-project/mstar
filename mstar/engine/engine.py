@@ -52,7 +52,6 @@ from mstar.engine.resources import (
 )
 from mstar.engine.resources.base import (
     CachedLease,
-    CachedSnapshot,
     EngineResourceInfo,
     KeyedWalks,
     StepAllowance,
@@ -2007,7 +2006,7 @@ class Engine:
                     keys=keys,
                 )
 
-    def decide_cached_prefix(self, batch: ExecutingBatch) -> dict[str, dict[str, CachedLease | CachedSnapshot]]:
+    def decide_cached_prefix(self, batch: ExecutingBatch) -> dict[str, dict[str, CachedLease]]:
         """Rank 0's cached-prefix leases for the step it is sending, by wire id, taken now so the
         followers can take the same pages before they build it."""
         keyed = self._keyed_walks.get(batch.node_name)
