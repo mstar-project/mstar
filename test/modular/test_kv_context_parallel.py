@@ -21,6 +21,7 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+from _gloo_pool import run_gloo
 from flashinfer_reference import reference_attention, reference_flashinfer
 from test_kv_prefix_correctness import NODE, PAGE_SIZE, ROOT
 from test_kv_prefix_lease import _StubTransfer
@@ -614,6 +615,21 @@ class _PlacedKV:
 
 
 def _over_ranks(rank, world, backend, store, over_sp, rows, captured=False, padding=(0, 0), causal=True, split=None):
+    dist.init_process_group(backend, init_method=f"file://{store}", rank=rank, world_size=world)
+    torch.set_num_threads(1)
+    try:
+        _over_ranks_impl(rank, world, backend, over_sp, rows, captured, padding, causal, split)
+    finally:
+        dist.destroy_process_group()
+
+
+def _over_ranks_gloo(rank, world, over_sp, rows, captured=False, padding=(0, 0), causal=True, split=None):
+    _over_ranks_impl(rank, world, "gloo", over_sp, rows, captured, padding, causal, split)
+
+
+def _over_ranks_impl(
+    rank, world, backend, over_sp, rows, captured=False, padding=(0, 0), causal=True, split=None,
+):
     """One rank of a ``world``-rank placement running ``rows`` through ``FlashInferManager.run``
     against one rank attending every key; every rank issues the same collectives, same shapes.
     ``captured`` (NCCL only) does what production does for a graph bucket: captures ``run`` with
@@ -624,8 +640,6 @@ def _over_ranks(rank, world, backend, store, over_sp, rows, captured=False, padd
     the step runs through a sequence shard instead (``_split_step``), whose ring hops pair up rank
     by rank rather than match."""
     os.environ["MSTAR_WORKSPACE_BUFFER_MB"] = "64" if backend == "nccl" else "1"
-    dist.init_process_group(backend, init_method=f"file://{store}", rank=rank, world_size=world)
-    torch.set_num_threads(1)
     cuda = backend == "nccl"
     device = torch.device("cuda", rank) if cuda else CPU
     if cuda:
@@ -723,7 +737,6 @@ def _over_ranks(rank, world, backend, store, over_sp, rows, captured=False, padd
         # clear our reference so destroy drops the group's last one and joins gloo's threads,
         # whatever else holds the group
         group.device_group = None
-        dist.destroy_process_group()
 
 
 def _split_step(joint: JointGroups, device: torch.device, dtype: torch.dtype, split: str, causal: bool) -> None:
@@ -770,10 +783,8 @@ def _split_step(joint: JointGroups, device: torch.device, dtype: torch.dtype, sp
         assert last.flatten().tolist() == (np.cumsum([new for _, new in PREFILL_ROWS]) - 1).tolist()
 
 
-def _on_sp_ranks(rank, world, store, body, *args):
+def _on_sp_ranks(rank, world, body, *args):
     """``body(group, *args)`` on one of ``world`` gloo ranks, over FlashInfer's CPU reference."""
-    dist.init_process_group("gloo", init_method=f"file://{store}", rank=rank, world_size=world)
-    torch.set_num_threads(1)
     sys.modules["flashinfer"] = reference_flashinfer()
     group = _group(rank, world)
     group.device_group, group.initialized = dist.group.WORLD, True
@@ -781,7 +792,6 @@ def _on_sp_ranks(rank, world, store, body, *args):
         body(group, *args)
     finally:
         group.device_group = None
-        dist.destroy_process_group()
 
 
 WINDOW = 3
@@ -856,8 +866,8 @@ def _window_split(group: CommGroup) -> None:
             assert last.flatten().tolist() == (np.cumsum([new for _, new in rows]) - 1).tolist()
 
 
-def test_sp_ranks_split_a_sliding_window_step_over_a_placed_pool_like_one_rank(tmp_path):
-    mp.spawn(_on_sp_ranks, args=(P, str(tmp_path / "store"), _window_split), nprocs=P)
+def test_sp_ranks_split_a_sliding_window_step_over_a_placed_pool_like_one_rank():
+    run_gloo(_on_sp_ranks, P, _window_split)
 
 
 def _assert_paired(everyone: list) -> None:
@@ -876,9 +886,8 @@ def _assert_paired(everyone: list) -> None:
 @pytest.mark.parametrize("causal", [True, False])
 @pytest.mark.parametrize("world", [2, 4])
 @pytest.mark.parametrize("split", ["all_gather", "ring"])
-def test_sp_ranks_split_a_step_over_a_placed_pool_like_one_rank(tmp_path, split, world, causal):
-    mp.spawn(_over_ranks, nprocs=world,
-             args=(world, "gloo", str(tmp_path / "store"), True, PREFILL_ROWS, False, (0, 0), causal, split))
+def test_sp_ranks_split_a_step_over_a_placed_pool_like_one_rank(split, world, causal):
+    run_gloo(_over_ranks_gloo, world, True, PREFILL_ROWS, False, (0, 0), causal, split)
 
 
 def test_a_ring_plans_each_partners_first_query_apart_where_it_sees_no_key_here(monkeypatch):
@@ -1063,7 +1072,7 @@ class _OneRank:
         return self.case.want()
 
 
-def _layer_over_ranks(rank, world, store, split=None):
+def _layer_over_ranks(rank, world, split=None):
     """One rank of an SP placement running a Qwen3.5 attention layer through its KV handle on a
     prefill, bracketed by the handle on Qwen3.5's declared sequence shard, against the same layer
     attending every key on one rank. The shard's declared exchange, none, runs the step copied; with
@@ -1079,8 +1088,6 @@ def _layer_over_ranks(rank, world, store, split=None):
     from mstar.model.qwen3_5.config import ATTN
 
     os.environ["MSTAR_WORKSPACE_BUFFER_MB"] = "1"
-    dist.init_process_group("gloo", init_method=f"file://{store}", rank=rank, world_size=world)
-    torch.set_num_threads(1)
     sys.modules["flashinfer"] = reference_flashinfer()
     group = CommGroup(rank, rank, list(range(world)))
     group.device_group, group.initialized = dist.group.WORLD, True
@@ -1154,14 +1161,13 @@ def _layer_over_ranks(rank, world, store, split=None):
         assert pool.writes == 1, "the step's k and v are written once"
     finally:
         group.device_group = None
-        dist.destroy_process_group()
 
 
 @pytest.mark.parametrize("split", [None, "all_gather", "ring"], ids=["copied", "all-gather", "ring"])
-def test_a_qwen3_5_layer_attends_a_placed_pool_through_its_handle_like_one_rank(tmp_path, split):
+def test_a_qwen3_5_layer_attends_a_placed_pool_through_its_handle_like_one_rank(split):
     # a prefill attends its own tokens from the k and v the layer adds, beside the pool; a split one
     # writes and attends them through the shard's exchange, bracketed by its declared handle
-    mp.spawn(_layer_over_ranks, args=(P, str(tmp_path / "store"), split), nprocs=P)
+    run_gloo(_layer_over_ranks, P, split)
 
 
 @pytest.mark.parametrize("attention, refused", [
@@ -1300,8 +1306,8 @@ STEPS = pytest.mark.parametrize("rows, causal", [
 
 @STEPS
 @pytest.mark.parametrize("over_sp", [False, True], ids=["tp", "sp"])
-def test_two_ranks_attend_a_placed_pool_like_one_rank_with_the_same_collectives(tmp_path, over_sp, rows, causal):
-    mp.spawn(_over_ranks, args=(P, "gloo", str(tmp_path / "store"), over_sp, rows, False, (0, 0), causal), nprocs=P)
+def test_two_ranks_attend_a_placed_pool_like_one_rank_with_the_same_collectives(over_sp, rows, causal):
+    run_gloo(_over_ranks_gloo, P, over_sp, rows, False, (0, 0), causal)
 
 
 def test_a_split_label_reached_outside_an_exchange_is_refused():
@@ -1517,7 +1523,7 @@ def _cosmos3_steps(sub, resources, handles, statics, latents, timesteps) -> tupl
     return out, runner
 
 
-def _cosmos3_over_ranks(rank, world, store):
+def _cosmos3_over_ranks(rank, world):
     """Two SP ranks against one rank over a stand-in attention (SDPA over stored K/V): the copied
     prefill writes each rank's heads (a head slice, the Edge K re-written through the callable),
     the denoise steps split their tokens and attend by Ulysses. After them, outside a step, the
@@ -1531,9 +1537,8 @@ def _cosmos3_over_ranks(rank, world, store):
     from mstar.model.cosmos3.submodules import COND_LABEL, UNCOND_LABEL, _warmup_kv
     from mstar.model.cosmos3.tests.test_engine_cache import _SdpaResources, dit_handles
 
-    dist.init_process_group("gloo", init_method=f"file://{store}", rank=rank, world_size=world)
-    torch.set_num_threads(1)
     sys.modules["flashinfer"] = reference_flashinfer()
+    orig_transfer = manager_mod.KVTransferManager
     manager_mod.KVTransferManager = _StubTransfer
     group = CommGroup(rank, rank, list(range(world)))
     group.device_group, group.initialized = dist.group.WORLD, True
@@ -1591,11 +1596,11 @@ def _cosmos3_over_ranks(rank, world, store):
         assert graphs[0] > 0 and graphs[0::2] == graphs[1::2], graphs
     finally:
         group.device_group = None
-        dist.destroy_process_group()
+        manager_mod.KVTransferManager = orig_transfer
 
 
-def test_two_sp_ranks_run_cosmos3s_dit_like_one_rank(tmp_path):
-    mp.spawn(_cosmos3_over_ranks, args=(P, str(tmp_path / "store")), nprocs=P)
+def test_two_sp_ranks_run_cosmos3s_dit_like_one_rank():
+    run_gloo(_cosmos3_over_ranks, P)
 
 
 def test_cosmos3s_reasoner_shares_the_dits_sequence_shard_and_plans_it(monkeypatch):
@@ -1906,7 +1911,7 @@ THINKER_STORAGE = pytest.mark.parametrize("placed, exchange", [
 ])
 
 
-def _thinker_over_ranks(rank, world, store, placed, exchange):
+def _thinker_over_ranks(rank, world, placed, exchange):
     """One SP rank of a small Qwen3-Omni Thinker (its real layers: a dense one, MoE ones masking the
     step's last rows as padding, deepstack, the Talker's layer-N states) over the model's own Thinker
     declarations, built and bound as the engine builds them. Three steps (a first prefill, one over
@@ -1931,9 +1936,8 @@ def _thinker_over_ranks(rank, world, store, placed, exchange):
     from mstar.model.qwen3_omni.qwen3_omni_model import Qwen3OmniModel
     from mstar.model.qwen3_omni.submodules import ThinkerSubmodule
 
-    dist.init_process_group("gloo", init_method=f"file://{store}", rank=rank, world_size=world)
-    torch.set_num_threads(1)
     sys.modules["flashinfer"] = reference_flashinfer()
+    orig_transfer = manager_mod.KVTransferManager
     manager_mod.KVTransferManager = _StubTransfer
     group = CommGroup(rank, rank, list(range(world)))
     group.device_group, group.initialized = dist.group.WORLD, True
@@ -2049,9 +2053,9 @@ def _thinker_over_ranks(rank, world, store, placed, exchange):
                 torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-5)
     finally:
         group.device_group = None
-        dist.destroy_process_group()
+        manager_mod.KVTransferManager = orig_transfer
 
 
 @THINKER_STORAGE
-def test_two_ranks_split_the_thinkers_steps_like_they_run_copied(tmp_path, placed, exchange):
-    mp.spawn(_thinker_over_ranks, args=(P, str(tmp_path / "store"), placed, exchange), nprocs=P)
+def test_two_ranks_split_the_thinkers_steps_like_they_run_copied(placed, exchange):
+    run_gloo(_thinker_over_ranks, P, placed, exchange)

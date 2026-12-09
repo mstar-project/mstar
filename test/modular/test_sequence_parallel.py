@@ -19,6 +19,7 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+from _gloo_pool import run_gloo
 from flashinfer_reference import reference_attention, reference_flashinfer
 
 from mstar.distributed import communication
@@ -63,16 +64,8 @@ def _group(rank: int, world: int) -> CommGroup:
 
 
 def _run(fn, world, store_path, *args):
-    mp.spawn(_entry, args=(fn, world, str(store_path), args), nprocs=world)
-
-
-def _entry(rank, fn, world, store_path, args):
-    dist.init_process_group("gloo", init_method=f"file://{store_path}", rank=rank, world_size=world)
-    torch.set_num_threads(1)
-    try:
-        fn(rank, world, *args)
-    finally:
-        dist.destroy_process_group()
+    del store_path
+    run_gloo(fn, world, *args)
 
 
 def _layout(batched: bool) -> tuple[int, int]:
