@@ -1,0 +1,131 @@
+---
+title: "Inkling 2 Mini"
+description: "Serve the looped mixture-of-experts model on one GPU, ask it about images and set its thinking effort."
+---
+
+import { RecipeSummary } from "/snippets/recipe-summary.jsx";
+import { DeployCommand } from "/snippets/deploy-command.jsx";
+import { modelCards } from "/snippets/model-cards-data.jsx";
+import { ModelGraphFigure } from "/snippets/fig-model-graph.jsx";
+
+<RecipeSummary models={modelCards} page="/models/inkling2" />
+
+Inkling 2 Mini is a looped mixture-of-experts model with 26.4B parameters, 3.4B of them active per token. It stores 24 layers and runs the middle 12 three times for each token. Its attention uses a learned bias over the distance between tokens in place of rotary position embeddings. It reads text and images and answers in text. Its vision encoder turns each 40-pixel tile of an image into one token without resizing the image, so a larger image takes more tokens.
+
+The checkpoint stores its experts in NVFP4 and MXFP8. M* expands them to BF16 while loading, so the model takes about 53 GB of GPU memory.
+
+<ModelGraphFigure
+  nodes={[
+    { name: "vision_encoder", role: "enc", walks: [{ name: "prefill_vision" }] },
+    { name: "LLM", role: "llm", keeps: ["KV pages", "convolution states", "sampler"],
+      walks: [{ name: "prefill_text" }, { name: "prefill_vision" }, { name: "decode", loop: "once per token", out: "text" }] },
+  ]}
+  edges={[{ from: "vision_encoder", to: "LLM" }]}
+/>
+
+## Deploy {#serve}
+
+The default config runs on one 80 GB GPU.
+
+<a id="run-inkling2-mini"></a>
+<a id="configs"></a>
+
+<DeployCommand extra="qwen3" request="reply" checkpoints={[
+  {"key": "inkling2_mini", "label": "Inkling-2-Mini", "anchor": "run-inkling2-mini", "weights": "https://huggingface.co/thinkingmachines/Inkling-2-Mini",
+   "configs": [
+     {"file": "inkling2_mini.yaml", "gpus": 1, "name": "Default", "layout": "1 GPU", "use": "Contexts up to 32768 tokens and up to 64 requests at a time, with prompt and decode steps captured."}]}
+]} />
+
+## Send a request {#request}
+
+### Generate text {#reply}
+
+Read the text answer from the response. `reasoning_effort` sets how much the model thinks before it answers.
+
+**Python SDK**
+
+```python
+from mstar import MStarClient
+
+client = MStarClient("http://localhost:8000")
+print(client.generate(
+    text='Write a short explanation of a solar eclipse.',
+    output_modalities=('text',),
+    reasoning_effort='low',
+).text)
+```
+
+**curl**
+
+```bash
+curl -fsS http://localhost:8000/generate \
+  --form-string 'text=Write a short explanation of a solar eclipse.' \
+  --form-string output_modalities=text \
+  --form-string streaming=false \
+  --form-string 'model_kwargs={"reasoning_effort": "low"}' \
+  | python3 -c '
+import base64, json, sys
+
+outputs = json.load(sys.stdin)["outputs"]
+text = b"".join(base64.b64decode(chunk["data"]) for chunk in outputs["text"])
+print(text.decode())
+'
+```
+
+### Ask about an image {#describe-image}
+
+Supply a photograph as `scene.png` and read the model's description.
+
+**Python SDK**
+
+```python
+from mstar import MStarClient
+
+client = MStarClient("http://localhost:8000")
+print(client.generate(
+    text='Describe this image in one sentence.',
+    images='scene.png',
+    input_modalities=('image', 'text'),
+    output_modalities=('text',),
+    reasoning_effort='low',
+).text)
+```
+
+**curl**
+
+```bash
+curl -fsS http://localhost:8000/generate \
+  --form-string 'text=Describe this image in one sentence.' \
+  -F files=@scene.png \
+  --form-string input_modalities=image,text \
+  --form-string output_modalities=text \
+  --form-string streaming=false \
+  --form-string 'model_kwargs={"reasoning_effort": "low"}' \
+  | python3 -c '
+import base64, json, sys
+
+outputs = json.load(sys.stdin)["outputs"]
+text = b"".join(base64.b64decode(chunk["data"]) for chunk in outputs["text"])
+print(text.decode())
+'
+```
+
+## Settings and defaults {#options}
+
+Request knobs:
+
+| Knob | Default | Effect |
+|---|---|---|
+| `reasoning_effort` | `high` (0.9) | How much the model thinks before it answers. A name, `none`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`, or a number from 0 to 0.99. `enable_thinking: false` is the same as `none`. |
+| `temperature`, `top_p`, `top_k`, `repetition_penalty`, `penalize_prompt`, `ignore_eos` | the checkpoint's temperature 1.0 | Sampling. The defaults come from `generation_config.json`. |
+
+The reply keeps the model's own markers, such as `<|content_thinking|>` before its reasoning.
+
+## Limits {#limits}
+
+- Text and images only. Audio and video inputs are refused.
+- A transparent image is drawn on a grey checkerboard before the model sees it, as Thinking Machines' processor does.
+- No prefix caching. Each request prefills its whole prompt.
+- One GPU. The model has no tensor-parallel layers yet.
+- A `min_p` above 0 is refused, since the checkpoint sets none.
+- Logprobs are off in the default config, so a request that sets `return_logprobs` is refused.

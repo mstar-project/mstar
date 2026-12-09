@@ -14,6 +14,7 @@ import errno
 import os
 import struct
 import threading
+from collections.abc import Callable
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import NamedTuple
@@ -478,14 +479,17 @@ def _on_white(image: torch.Tensor) -> torch.Tensor:
     return ((rgb * alpha + 255 * (255 - alpha) + 127) // 255).to(torch.uint8)
 
 
-def read_image(filepath: str, *, rgb: bool = False) -> torch.Tensor:
+def read_image(
+    filepath: str, *, rgb: bool = False, composite: Callable[[torch.Tensor], torch.Tensor] | None = None,
+) -> torch.Tensor:
     """A request image as uint8 ``[C, H, W]``, refused first if it is too large
     and then if it does not decode.
 
-    ``rgb`` forces three channels, with any transparency composited on white
-    as the Qwen-VL reference preprocessing does for RGBA (dropping the alpha
-    would turn a transparent background black); otherwise the file's own
-    channels are kept, as ``torchvision.io.decode_image`` does. A GIF or an
+    ``rgb`` forces three channels, with any transparency composited by
+    ``composite`` (uint8 RGBA ``[4, H, W]`` to RGB), on white by default as the
+    Qwen-VL reference preprocessing does for RGBA (dropping the alpha would
+    turn a transparent background black); otherwise the file's own channels
+    are kept, as ``torchvision.io.decode_image`` does. A GIF or an
     animated WebP is read with Pillow, as its first frame in RGB: torchvision's
     GIF decoder is not safe on untrusted files before torchvision 0.28, and its
     WebP decoder refuses animation and ignores EXIF, so a WebP stored rotated
@@ -502,7 +506,7 @@ def read_image(filepath: str, *, rgb: bool = False) -> torch.Tensor:
 
         with decoding_upload(filepath, "the image"), open_upright_image(filepath) as image:
             array = np.array(image.convert("RGBA"))
-        return _on_white(torch.from_numpy(array).permute(2, 0, 1))
+        return (composite or _on_white)(torch.from_numpy(array).permute(2, 0, 1))
     if not rgb:
         mode = torchvision.io.ImageReadMode.UNCHANGED
     else:
@@ -515,7 +519,7 @@ def read_image(filepath: str, *, rgb: bool = False) -> torch.Tensor:
         # a 16-bit PNG: its high byte, as Pillow reads a 16-bit RGB PNG
         image = (image.to(torch.int32) >> 8).to(torch.uint8)
     if rgb and image.shape[0] == 4:
-        image = _on_white(image)
+        image = (composite or _on_white)(image)
     return image
 
 

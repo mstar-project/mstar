@@ -70,6 +70,8 @@ SNAPSHOT = {
     "Attend": [
         ["q_heads", "POSITIONAL_OR_KEYWORD", None],
         ["scale", "KEYWORD_ONLY", 'None'],
+        ["distance_bias", "KEYWORD_ONLY", 'None'],
+        ["sinks", "KEYWORD_ONLY", 'False'],
     ],
     "Bidirectional": [
         ["kept_window", "KEYWORD_ONLY", 'False'],
