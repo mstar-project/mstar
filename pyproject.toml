@@ -150,7 +150,7 @@ vad = [
 # (python -m mstar.integrations.dynamo). Nothing outside
 # mstar/integrations/dynamo/ imports these.
 dynamo = [
-    "ai-dynamo>=1.4.0,<1.5",
+    "ai-dynamo>=1.7.0,<1.8",
     "uvloop",
 ]
 
