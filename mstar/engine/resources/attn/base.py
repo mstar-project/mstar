@@ -524,6 +524,7 @@ class AttentionManager(AttentionResource):
                 dtype=dtype,
                 kv_config=kv_config,
                 verify_span=spec.config.verify_span,
+                decode_max_seqlen_k_pin=spec.config.decode_max_seqlen_k_pin,
             )
 
         if backend == AttnBackend.FLEX:

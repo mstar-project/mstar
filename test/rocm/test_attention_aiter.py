@@ -773,3 +773,33 @@ def test_resident_cross_attention_matches_fp32_attention():
     torch.cuda.synchronize()
     err, nonfinite = max_err(out_buf[:1], reference(q, [(1, k_ctx, v_ctx)], d ** -0.5, causal=False))
     assert nonfinite == 0 and err < 1, (err, nonfinite)
+
+
+@pytest.mark.parametrize("keys", [40, 300, 5000, 20000])
+@pytest.mark.parametrize("rows", [1, 4, 64])
+def test_the_decode_segment_pin_reads_every_key(rows, keys):
+    """A row past the pin is covered by wider segments, not cut: the same answer as the cache's whole context."""
+    from mstar.engine.resources.attn.aiter import _aiter_unified_attention
+
+    if rows * keys > 400000:
+        pytest.skip("more KV than this test needs")
+    page = 128
+    g = torch.Generator(device=DEV).manual_seed(rows + keys)
+    pages = rows * (keys // page + 1) + 2
+    cache = torch.randn(pages, 2, page, 4, 256, device=DEV, generator=g).to(torch.bfloat16)
+    q = torch.randn(rows, 8, 256, device=DEV, generator=g).to(torch.bfloat16)
+    lens = torch.full((rows,), keys, dtype=torch.int32, device=DEV)
+    table = torch.zeros(rows, pages + 2, dtype=torch.int32, device=DEV)
+    for r in range(rows):
+        n = keys // page + 1
+        table[r, :n] = torch.arange(1 + r * n, 1 + (r + 1) * n, dtype=torch.int32, device=DEV)
+    qptr = torch.arange(rows + 1, dtype=torch.int32, device=DEV)
+    outs = []
+    for pin in (32768, 4096):
+        out = torch.empty_like(q)
+        _aiter_unified_attention(
+            q, cache[:, 0], cache[:, 1], out, qptr, lens, table, 1, pin, 256 ** -0.5,
+        )
+        outs.append(out.float())
+    torch.cuda.synchronize()
+    torch.testing.assert_close(outs[1], outs[0], rtol=1e-2, atol=1e-2)

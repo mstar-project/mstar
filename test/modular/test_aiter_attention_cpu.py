@@ -21,7 +21,11 @@ from mstar.engine.resources.attn.aiter import (
     per_query_rows,
     stage_plan,
 )
-from mstar.engine.resources.attn.config import AttentionStep
+from mstar.engine.resources.attn.config import (
+    AttentionConfig,
+    AttentionSpec,
+    AttentionStep,
+)
 from mstar.engine.resources.attn.ragged import aiter as rocm_ragged
 from mstar.engine.resources.attn.ragged.aiter import AiterRaggedCrossManager, AiterRaggedManager
 from mstar.engine.resources.attn.ragged.config import (
@@ -107,7 +111,7 @@ def test_a_captured_decode_step_pins_the_kernel_variant_and_keeps_its_buffers():
     first = [view("a", [3], 5, 1), view("pad", [SINK_PAGE], 1, 1)]
     m.plan(AttentionStep(), context(first, lease(2, 2)))
     plan = m._current_plans["main"]
-    # one query per row, and the cache's max context instead of the batch's
+    # one query per row, and the pinned decode context (here max_seq_len=512 < default 4096 pin)
     assert (plan.max_seqlen_q, plan.max_seqlen_k) == (1, 512)
     # a row can hold every page of a max_seq_len stream, here the whole pool
     assert 512 // PAGE == POOL
@@ -571,3 +575,141 @@ def test_ragged_cross_pairs_plan_their_own_key_layout():
     assert plan.cu_seqlens_q.tolist() == [0, 8, 12]
     assert plan.cu_seqlens_k.tolist() == [0, 3, 8]
     assert (plan.max_seqlen_q, plan.max_seqlen_k, plan.causal) == (8, 5, False)
+
+
+def _long_context(views, page_size=128, lease=None, force_prefill=False) -> StepContext:
+    ctx = StepContext(
+        request_ids=[v.request_id for v in views],
+        graph_walk="w",
+        slot=0,
+        capture=False,
+        slot_lease=lease,
+        force_prefill=force_prefill,
+    )
+    ctx.plan_results = {"kv": KVPlanOutputs(
+        {"main": KVPlanOutput(cpu_indptrs=build_paged_indptrs(views, page_size), views=views)},
+    )}
+    return ctx
+
+
+def test_captured_decode_pin_defaults_off_and_explicit_pin_scopes_to_decode_only():
+    page = 128
+    cfg = PagedKVConfig(
+        num_layers=1, num_kv_heads=4, head_dim=128, num_qo_heads=8,
+        max_seq_len=32768, max_num_pages=512, page_size=page,
+    )
+    decode_views = [view("a", [3, 4], 200, 1), view("b", [5], 40, 1)]
+
+    # Default is None (opt-in off): captured decode stages full max_seq_len (32768), preserving main bits.
+    default_mgr = AiterPagedAttentionManager("kv", CPU, torch.bfloat16, cfg)
+    default_mgr.plan(AttentionStep(), _long_context(decode_views, page_size=page, lease=lease(2, 2)))
+    plan = default_mgr._current_plans["main"]
+    assert (plan.max_seqlen_q, plan.max_seqlen_k) == (1, 32768)
+
+    # Explicit opt-in pin=4096 caps captured decode buckets only.
+    m = AiterPagedAttentionManager("kv", CPU, torch.bfloat16, cfg, decode_max_seqlen_k_pin=4096)
+    m.plan(AttentionStep(), _long_context(decode_views, page_size=page, lease=lease(2, 2)))
+    plan = m._current_plans["main"]
+    assert (plan.max_seqlen_q, plan.max_seqlen_k) == (1, 4096)
+
+    # Captured packed bucket (multi-query) stages the full max_seq_len (32768).
+    packed_views = [view("a", [3, 4], 200, 30), view("b", [5], 40, 2)]
+    m.plan(AttentionStep(), _long_context(packed_views, page_size=page, lease=lease(2, 64)))
+    plan = m._current_plans["main"]
+    assert (plan.max_seqlen_q, plan.max_seqlen_k) == (64, 32768)
+
+    # Captured packed bucket with one token per row (force_prefill) also stages 32768.
+    m.plan(
+        AttentionStep(),
+        _long_context(decode_views, page_size=page, lease=lease(2, 2, slot=1), force_prefill=True),
+    )
+    plan = m._current_plans["main"]
+    assert (plan.max_seqlen_q, plan.max_seqlen_k) == (2, 32768)
+
+    # Captured verify bucket (multi-token span > 1) stages static max_q=6 and 32768.
+    verify_views = [view("a", [3, 4], 200, 3), view("b", [5], 40, 3)]
+    m.plan(AttentionStep(verify=True), _long_context(verify_views, page_size=page, lease=lease(2, 6)))
+    plan = m._current_plans["main"]
+    assert (plan.max_seqlen_q, plan.max_seqlen_k) == (6, 32768)
+
+    # Eager step stages the batch maximum (7000), ignoring both the pin and max_seq_len.
+    pages_7000 = list(range(10, 10 + -(-7000 // page)))
+    eager_views = [view("a", [3, 4], 200, 1), view("b", pages_7000, 7000, 1)]
+    m.plan(AttentionStep(), _long_context(eager_views, page_size=page, lease=None))
+    plan = m._current_plans["main"]
+    assert (plan.max_seqlen_q, plan.max_seqlen_k) == (1, 7000)
+
+
+def test_singleton_packed_prefill_bucket_is_never_pinned():
+    """A packed (1 row, 1 token) prefill bucket has max_q == 1 because num_tokens == 1,
+    but force_prefill=True marks it as packed prefill so decode_max_seqlen_k_pin must not apply."""
+    page = 128
+    cfg = PagedKVConfig(
+        num_layers=1, num_kv_heads=4, head_dim=128, num_qo_heads=8,
+        max_seq_len=32768, max_num_pages=512, page_size=page,
+    )
+    m = AiterPagedAttentionManager("kv", CPU, torch.bfloat16, cfg, decode_max_seqlen_k_pin=4096)
+    singleton = [view("a", [3, 4], 200, 1)]
+    m.plan(
+        AttentionStep(),
+        _long_context(singleton, page_size=page, lease=lease(1, 1), force_prefill=True),
+    )
+    plan = m._current_plans["main"]
+    assert (plan.max_seqlen_q, plan.max_seqlen_k) == (1, 32768)
+
+
+def test_decode_max_seqlen_k_pin_is_configurable_and_validated(monkeypatch):
+    from mstar import platforms
+    from mstar.engine.resources.base import EngineResourceInfo, build_resource
+    from mstar.engine.resources.kv.config import KVSpec
+    from mstar.platforms import RocmPlatform
+
+    page = 128
+    cfg = PagedKVConfig(
+        num_layers=1, num_kv_heads=4, head_dim=128, num_qo_heads=8,
+        max_seq_len=32768, max_num_pages=512, page_size=page,
+    )
+    decode_views = [view("a", [3, 4], 200, 1), view("b", [5], 40, 1)]
+
+    custom = AiterPagedAttentionManager("kv", CPU, torch.bfloat16, cfg, decode_max_seqlen_k_pin=4096)
+    custom.plan(AttentionStep(), _long_context(decode_views, page_size=page, lease=lease(2, 2)))
+    assert custom._current_plans["main"].max_seqlen_k == 4096
+
+    disabled = AiterPagedAttentionManager("kv", CPU, torch.bfloat16, cfg, decode_max_seqlen_k_pin=None)
+    disabled.plan(AttentionStep(), _long_context(decode_views, page_size=page, lease=lease(2, 2)))
+    assert disabled._current_plans["main"].max_seqlen_k == 32768
+
+    spec = AttentionSpec("attn", {"LLM"}, AttentionConfig(kv_cache="kv"))
+    assert spec.config.decode_max_seqlen_k_pin is None
+    spec.apply_yaml_overrides(backend="aiter")
+    assert spec.config.decode_max_seqlen_k_pin is None
+
+    monkeypatch.setattr(platforms, "resolve_platform", RocmPlatform)
+    info = EngineResourceInfo(
+        device=CPU, compute_dtype=torch.bfloat16,
+        dependencies={"kv": KVSpec(resource_key="kv", nodes={"LLM"}, config=cfg)},
+    )
+    built_default = build_resource(spec, info)
+    assert isinstance(built_default, AiterPagedAttentionManager)
+    built_default.plan(AttentionStep(), _long_context(decode_views, page_size=page, lease=lease(2, 2)))
+    assert built_default._current_plans["main"].max_seqlen_k == 32768
+
+    spec.apply_yaml_overrides(decode_max_seqlen_k_pin=4096)
+    assert spec.config.decode_max_seqlen_k_pin == 4096
+    built_pinned = build_resource(spec, info)
+    built_pinned.plan(AttentionStep(), _long_context(decode_views, page_size=page, lease=lease(2, 2)))
+    assert built_pinned._current_plans["main"].max_seqlen_k == 4096
+
+    spec.apply_yaml_overrides(decode_max_seqlen_k_pin=None)
+    assert spec.config.decode_max_seqlen_k_pin is None
+    built_disabled = build_resource(spec, info)
+    built_disabled.plan(AttentionStep(), _long_context(decode_views, page_size=page, lease=lease(2, 2)))
+    assert built_disabled._current_plans["main"].max_seqlen_k == 32768
+
+    for bad in (512, 256, 0, -1, True, "4096"):
+        with pytest.raises(ValueError, match="decode_max_seqlen_k_pin"):
+            AttentionConfig(kv_cache="kv", decode_max_seqlen_k_pin=bad)
+        with pytest.raises(ValueError, match="decode_max_seqlen_k_pin"):
+            spec.apply_yaml_overrides(decode_max_seqlen_k_pin=bad)
+        with pytest.raises(ValueError, match="decode_max_seqlen_k_pin"):
+            AiterPagedAttentionManager("kv", CPU, torch.bfloat16, cfg, decode_max_seqlen_k_pin=bad)
