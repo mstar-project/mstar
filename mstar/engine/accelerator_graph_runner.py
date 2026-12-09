@@ -1024,7 +1024,7 @@ class AcceleratorGraphRunner:
                         f"context-parallel KV pools {pools} can't plan: capture it at batch size 1 only, "
                         "or turn context_parallel off"
                     )
-            if self._comm_group.world_size > 1 and slot_specs:
+            if self._comm_group.world_size > 1 and self._comm_group.cpu_group is not None and slot_specs:
                 config_idxs = sorted({spec.config_idx for spec in slot_specs})
                 ordered_buckets = list(dict.fromkeys(spec.bucket for spec in slot_specs))
                 agreed = self._comm_group.agree(
@@ -1380,7 +1380,7 @@ class AcceleratorGraphRunner:
             f"{spec.config_idx}_slot{spec.slot}", spec.bs
         )
         dummy_inputs = config.get_node_inputs(spec.bs, spec.num_tokens)
-        refused = spec.bucket in self._refused
+        refused = spec.bucket in getattr(self, "_refused", ())
         engine_inputs = self._dummy_engine_inputs(dummy_rids, walk)
         if refused:
             engine_inputs.captured = False
@@ -2224,7 +2224,7 @@ class PiecewiseAcceleratorGraphRunner:
                 ordered_keys = list(dict.fromkeys((s.bs, s.total_tokens) for s in shapes))
                 agreed_blocked_step = bool(blocked_step)
                 agreed_refused = set(blocked)
-                if self._comm_group.world_size > 1:
+                if self._comm_group.world_size > 1 and self._comm_group.cpu_group is not None:
                     agreed = self._comm_group.agree(
                         [int(bool(blocked_step))] + [int(key in blocked) for key in ordered_keys],
                         ReduceOp.MAX,
@@ -2500,7 +2500,8 @@ class PiecewiseAcceleratorGraphRunner:
             self._dummy_key(shape, slot), shape.bs
         )
         static_inputs = self._config.make_static_inputs(shape)
-        refused = (shape.bs, shape.total_tokens) in self._refused
+        refused_set = getattr(self, "_refused", ())
+        refused = bool(refused_set) and (shape.bs, shape.total_tokens) in refused_set
         step = self._declare(
             dummy_rids, shape.seq_lens, None if refused else self._bucket(shape),
             capture=True, slot=slot,
