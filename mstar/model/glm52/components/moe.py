@@ -19,9 +19,11 @@ from mstar.model.components.moe import (
     _gate_up_fp8_weight_loader,
     _gate_up_weight_loader,
     dispatch_experts_fused,
+    prepare_fp8_experts_,
 )
 from mstar.model.glm52.config import KERNELS, Glm52ModelConfig
-from mstar.utils.fp8_block import dequantize_fp8_block_weight
+from mstar.platforms import current_platform
+from mstar.utils.fp8_block import FP8_DTYPE, dequantize_fp8_block_weight
 
 logger = logging.getLogger(__name__)
 
@@ -31,9 +33,12 @@ _FUSED_FP8_BLOCK = (128, 128)
 
 
 def fused_fp8_available(device: torch.device, block_size: tuple[int, int]) -> bool:
-    """Whether fused_experts_fp8 can serve these experts: CUDA, an importable
-    kernel, and the scale block it compiles for."""
+    """Whether fused_experts_fp8 can serve these experts: CUDA (on an AMD GPU, one with
+    native fp8 matrix units: gfx942 or gfx950), an importable kernel, and the scale block
+    it compiles for."""
     if device.type != "cuda" or tuple(block_size) != _FUSED_FP8_BLOCK:
+        return False
+    if current_platform.is_rocm() and current_platform.fp8_dtype(device) is None:
         return False
     try:
         from mstar.utils.fused_moe import fused_experts_fp8  # noqa: F401
@@ -85,10 +90,13 @@ class Glm52SparseMoeBlock(nn.Module):
         self._use_fused = False
         # the decode chain (w8a16, fp32 routing weights) and the router kernel (ids can differ
         # at exact ties, weights by an ulp) change numerics, so only kernels: auto takes them;
-        # the prefill kernels keep the runner's bits, so every fused block does
+        # the prefill kernels keep the runner's bits at their built-in tiles (e4m3fn), so every
+        # fused block does
         self._decode_kernel = tuned
         self._router_kernel = tuned
         self._prefill_kernel = True
+        # the e4m3 format of the expert bytes: the checkpoint's, or the GPU's after loading
+        self.fp8_dtype = FP8_DTYPE
 
         self.gate = NoAuxTcRouter(
             hidden_size=config.hidden_size,
@@ -211,7 +219,10 @@ class Glm52SparseMoeBlock(nn.Module):
         # topk_weights stay fp32 into the combine, as in HF's experts.
         topk_weights, topk_ids, _ = self.gate(flat)
         if self.fp8_experts:
-            if self._use_fused and self._prefill_kernel and flat.shape[0] > _DECODE_MAX_TOKENS:
+            # the runner (fused_experts_fp8) reads e4m3fn bytes only: FNUZ ones take the prefill
+            # kernels at every size
+            if self._use_fused and (self.fp8_dtype != FP8_DTYPE or (
+                    self._prefill_kernel and flat.shape[0] > _DECODE_MAX_TOKENS)):
                 routed = self._dispatch_prefill(flat, topk_weights, topk_ids)
                 if self.tp_size > 1 and not self._sum_partials:
                     routed = self.comm_group.all_reduce(routed)
@@ -312,14 +323,15 @@ class Glm52SparseMoeBlock(nn.Module):
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
     ) -> torch.Tensor:
-        """fused_experts_fp8's output from the fused_moe prefill kernels (same bits)."""
+        """fused_experts_fp8's output from the fused_moe prefill kernels (the same bits at
+        their built-in tiles; a moe_fp8 table's tiles, or FNUZ experts, sum in another order)."""
         from mstar.utils.fused_moe import prefill as moe_prefill
 
         exp = self.experts
         return moe_prefill.experts(
             flat, exp.gate_up_proj_fp8, exp.down_proj_fp8, exp.gate_up_proj_scale_inv,
             exp.down_proj_scale_inv, topk_weights, topk_ids, block_size=self.block_size,
-            swiglu_limit=None)
+            swiglu_limit=None, fp8_dtype=self.fp8_dtype)
 
     def _dispatch_fp8_reference(
         self,
@@ -342,12 +354,12 @@ class Glm52SparseMoeBlock(nn.Module):
             tokens = flat[token_idx]
 
             gate_up_w = dequantize_fp8_block_weight(
-                self.experts.gate_up_proj_fp8[e],
+                self.experts.gate_up_proj_fp8[e].view(self.fp8_dtype),
                 self.experts.gate_up_proj_scale_inv[e],
                 block_size=self.block_size, out_dtype=flat.dtype,
             )
             down_w = dequantize_fp8_block_weight(
-                self.experts.down_proj_fp8[e],
+                self.experts.down_proj_fp8[e].view(self.fp8_dtype),
                 self.experts.down_proj_scale_inv[e],
                 block_size=self.block_size, out_dtype=flat.dtype,
             )
@@ -366,17 +378,23 @@ class Glm52SparseMoeBlock(nn.Module):
         dev = torch.device(device) if device is not None else torch.device("cpu")
         self._use_fused = (self.fp8_experts and self.kernels == "auto"
                            and fused_fp8_available(dev, self.block_size))
-        self.gate.finalize_weights(topk_kernel=self._use_fused and self._router_kernel)
         if not self.fp8_experts:
+            self.gate.finalize_weights(topk_kernel=False)
             return
+        dispatch = prepare_fp8_experts_(self.experts, self.fp8_dtype, dev, use_fused=self._use_fused)
+        self.fp8_dtype = dispatch.fp8_dtype
+        if self._use_fused:
+            self._decode_kernel = self._decode_kernel and dispatch.use_decode_chain
+            self._router_kernel = self._router_kernel and dispatch.use_decode_chain
+        self.gate.finalize_weights(topk_kernel=self._use_fused and self._router_kernel)
         global _BACKEND_LOGGED
         if not _BACKEND_LOGGED:
             logger.info(
                 "Glm52SparseMoeBlock routed-expert backend: %s "
-                "(kernels=%s, decode kernels=%s, block_size=%s, tp_size=%d).",
+                "(kernels=%s, decode kernels=%s, block_size=%s, experts in %s, tp_size=%d).",
                 "fused_experts_fp8 W8A8" if self._use_fused
                 else "fp8-resident reference dispatch",
                 self.kernels, self._decode_kernel and self._use_fused, self.block_size,
-                self.tp_size,
+                self.fp8_dtype, self.tp_size,
             )
             _BACKEND_LOGGED = True

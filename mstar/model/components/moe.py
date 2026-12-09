@@ -52,7 +52,7 @@ flag on the block.
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import torch
 import torch.nn.functional as F
@@ -62,7 +62,8 @@ from mstar.distributed.communication import CommGroup
 from mstar.distributed.utils import divide
 from mstar.engine.resources.lora.config import LoraTarget
 from mstar.model.components.lora.capable import LoraBound, LoraCapable
-from mstar.utils.fp8_block import FP8_DTYPE
+from mstar.platforms import current_platform
+from mstar.utils.fp8_block import FP8_DTYPE, check_e4m3fn_no_nan, e4m3fn_to_e4m3fnuz_
 
 if TYPE_CHECKING:
     from mstar.engine.resources.lora.pool import ExpertRows, LoraLayerDelta
@@ -726,6 +727,62 @@ def _down_proj_fp8_weight_loader(
             f"the full {full_cols} or the per-rank {cols}"
         )
     param.data[expert_idx, :, :] = loaded_weight
+
+
+def moe_decode_runs_on(device: torch.device) -> bool:
+    """Whether the small-batch NVIDIA decode chain (``fused_moe.decode``) and its router
+    kernel run on ``device``.
+
+    Kept outside ``fused_moe.decode`` so checking it on ROCm does not import
+    ``triton.language.extra.cuda``.
+    """
+    return torch.device(device).type == "cuda" and current_platform.is_cuda()
+
+
+def to_native_fp8_(experts: nn.Module, fp8_dtype: torch.dtype, native: torch.dtype | None) -> torch.dtype:
+    """Convert fp8-resident experts (``gate_up_proj_fp8`` / ``down_proj_fp8`` and their
+    ``*_scale_inv``) from the checkpoint's e4m3fn to ``native``, the format their GPU
+    multiplies (``current_platform.fp8_dtype``), once: a gfx942 takes FNUZ only, and Triton
+    would otherwise upcast every e4m3fn dot to f16. ``fp8_dtype`` is their format now;
+    returns their format after.
+
+    Scans both ``gate_up_proj_fp8`` and ``down_proj_fp8`` for e4m3fn NaN bytes
+    (0x7f/0xff) before mutating either tensor or scale, so a rejected checkpoint
+    leaves the entire expert block untouched."""
+    if fp8_dtype != FP8_DTYPE or native != torch.float8_e4m3fnuz:
+        return fp8_dtype
+    check_e4m3fn_no_nan(experts.gate_up_proj_fp8)
+    check_e4m3fn_no_nan(experts.down_proj_fp8)
+    e4m3fn_to_e4m3fnuz_(experts.gate_up_proj_fp8, experts.gate_up_proj_scale_inv, check_nan=False)
+    e4m3fn_to_e4m3fnuz_(experts.down_proj_fp8, experts.down_proj_scale_inv, check_nan=False)
+    return torch.float8_e4m3fnuz
+
+
+class Fp8MoeDispatch(NamedTuple):
+    """Load-time format and decode-chain dispatch resolved for block-fp8 routed experts."""
+
+    fp8_dtype: torch.dtype
+    use_decode_chain: bool
+
+
+def prepare_fp8_experts_(
+    experts: nn.Module,
+    fp8_dtype: torch.dtype,
+    device: torch.device,
+    *,
+    use_fused: bool,
+) -> Fp8MoeDispatch:
+    """Resolve load-time native fp8 conversion and decode-chain availability for block-fp8
+    routed experts.
+
+    When ``use_fused`` is True, converts checkpoint e4m3fn expert weights to the GPU's
+    native e4m3 format (FNUZ on gfx942) once, and reports whether the NVIDIA-only decode
+    chain and router kernel run on ``device``.
+    """
+    if not use_fused:
+        return Fp8MoeDispatch(fp8_dtype=fp8_dtype, use_decode_chain=False)
+    converted = to_native_fp8_(experts, fp8_dtype, current_platform.fp8_dtype(device))
+    return Fp8MoeDispatch(fp8_dtype=converted, use_decode_chain=moe_decode_runs_on(device))
 
 
 class ParallelSparseMoeBlock(nn.Module):

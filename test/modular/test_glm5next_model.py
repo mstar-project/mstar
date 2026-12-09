@@ -919,24 +919,63 @@ def test_moe_quant_kernel_resolution_and_clamp_guard(monkeypatch):
     cfg_triton = Glm5NextModelConfig.reduced_fp8()
     cfg_triton.moe_quant_kernel = "triton"
     blk_triton = Glm5NextSparseMoeBlock(cfg_triton)
-    with pytest.raises(RuntimeError, match="needs CUDA"):
+    with pytest.raises(RuntimeError, match="sm89"):
         blk_triton.process_weights_after_loading("cpu")
 
-    # no NVIDIA fp8 dots by the platform's word, though the device reports a CUDA-style 9.4
-    # (an MI300X) and the fused kernels import
-    from mstar.model.glm5_next.components import moe as moe_mod
+    # no fp8 dots by the platform's word, though the device reports a CUDA-style 9.4 and the
+    # fused kernels import
+    from mstar import platforms
 
     fake = types.ModuleType("mstar.utils.fused_moe")
     fake.fused_experts_fp8 = lambda *args, **kwargs: None
     monkeypatch.setitem(sys.modules, "mstar.utils.fused_moe", fake)
+    # ensure checking decode-chain availability on ROCm never imports fused_moe.decode
+    monkeypatch.delitem(sys.modules, "mstar.utils.fused_moe.decode", raising=False)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (9, 4))
-    monkeypatch.setattr(moe_mod, "current_platform", types.SimpleNamespace(
-        has_cuda_capability=lambda major, minor=0, device=None: False))
+    dots = types.SimpleNamespace(value=False)
+    monkeypatch.setattr(
+        platforms, "resolve_platform",
+        lambda: types.SimpleNamespace(
+            is_cuda=lambda: False,
+            is_rocm=lambda: True,
+            fp8_dtype=lambda device=None: torch.float8_e4m3fnuz if dots.value else None,
+        ),
+    )
     blk_no_dots = Glm5NextSparseMoeBlock(cfg_auto)
     blk_no_dots.process_weights_after_loading("cuda")
     assert blk_no_dots._use_fused is False
     with pytest.raises(RuntimeError, match="sm89"):
         Glm5NextSparseMoeBlock(cfg_triton).process_weights_after_loading("cuda")
+
+    # An AMD gfx942: fp8 dots, but the decode chain and its router run on NVIDIA only, so
+    # every batch takes the grouped kernels, routed by torch, on experts converted to FNUZ.
+    dots.value = True
+    blk_amd = Glm5NextSparseMoeBlock(cfg_auto)
+    exp = blk_amd.experts
+    w = torch.randint(0, 256, exp.gate_up_proj_fp8.shape, dtype=torch.uint8)
+    w[0, 0, :4] = torch.tensor([0x80, 0x00, 0x7E, 0xFE], dtype=torch.uint8)
+    w = w.masked_fill((w & 0x7F) == 0x7F, 0x01)  # e4m3fn NaN bytes
+    with torch.no_grad():
+        exp.gate_up_proj_fp8.copy_(w)
+        exp.down_proj_fp8.fill_(0x80)
+        exp.gate_up_proj_scale_inv.uniform_(0.5, 2.0)
+        exp.down_proj_scale_inv.fill_(0.25)
+    want = blk_amd._expert_weights(1, torch.float32)
+    scales = exp.gate_up_proj_scale_inv.clone()
+    blk_amd.process_weights_after_loading("cuda")
+    assert "mstar.utils.fused_moe.decode" not in sys.modules
+    assert blk_amd._use_fused is True and blk_amd._decode_kernels is False
+    assert blk_amd.gate._route_op is None and blk_amd.gate._topk_op is None
+    assert not blk_amd._use_decode(torch.zeros(1, cfg_auto.hidden_size, dtype=torch.bfloat16))
+    # the same values in FNUZ: half each byte's value, twice each scale; -0 (NaN in FNUZ) is 0
+    assert blk_amd.fp8_dtype == torch.float8_e4m3fnuz
+    assert exp.gate_up_proj_fp8[0, 0, :4].tolist() == [0x00, 0x00, 0x7E, 0xFE]
+    assert torch.equal(exp.gate_up_proj_fp8, w.masked_fill(w == 0x80, 0))
+    assert not exp.down_proj_fp8.any() and bool((exp.down_proj_scale_inv == 0.5).all())
+    for got, ref in zip(blk_amd._expert_weights(1, torch.float32), want, strict=True):
+        assert torch.equal(got, ref)
+    blk_amd.process_weights_after_loading("cuda")  # once only
+    assert torch.equal(exp.gate_up_proj_scale_inv, scales * 2)
 
     cfg_bf16 = Glm5NextModelConfig.reduced()  # no quantization_config
     cfg_bf16.moe_quant_kernel = "auto"

@@ -2,22 +2,65 @@
 rank at hundreds to thousands of tokens, the SwiGLU fused into the activation quant, and a
 one-pass down GEMM at two quant groups.
 
-The tile rows stay the runner's, which keeps its bits: other rows change the fp8 dot's
-summation order.
+The built-in tile rows stay the runner's, which keeps its bits: other rows change the fp8
+dot's summation order. A GPU whose ``moe_fp8`` table has the shape takes its tiles instead
+(AMD GPUs, which run these kernels at every batch size).
 """
 from __future__ import annotations
+
+import bisect
+from typing import NamedTuple
 
 import torch
 import triton
 import triton.language as tl
 
+from mstar.kernels import Impl, KernelOp, Tolerance, register
+from mstar.kernels.registry import on_reset, row_bounds
+from mstar.platforms import current_platform
 from mstar.utils.fused_moe.align import moe_align_block_size
 from mstar.utils.fused_moe.kernels import (
     _grid_rows,
     invoke_fused_moe_kernel_fp8_w8a8,
+    max_fp8_stages,
     moe_sum_reduce_triton,
 )
 from mstar.utils.quant_fp8 import FP8_DTYPE
+
+
+def _native_fp8_unavailable(target) -> str | None:
+    if target.device.type != "cuda":
+        return f"needs a GPU, not {target.device.type}"
+    native = current_platform.fp8_dtype(target.device)
+    return None if target.dtype == native else f"this GPU multiplies {native} fp8, not {target.dtype}"
+
+
+# A row's config: the gate/up GEMM's tiles (fused_moe_kernel_fp8_w8a8; on AMD GPUs Triton's HIP
+# options too), and under "down" the down kernel's (_down_kernel: BN, SPLIT, num_warps, STAGES,
+# HIP options). The two share BLOCK_SIZE_M, the alignment's row block.
+MOE_FP8 = register(KernelOp(
+    name="moe_fp8", shape=("H", "E", "I", "K"), bucket="M",
+    impls=(Impl("triton", _native_fp8_unavailable, Tolerance(1e-2),
+                doc="the grouped kernels here, in the weights' e4m3 format"),),
+    doc="the block-fp8 MoE's grouped kernels (fused_moe.prefill) at two 128-wide quant groups of "
+        "intermediate: hidden H, E experts of per-rank intermediate I = 256, top-K; keyed by the "
+        "weights' e4m3 format; rows by token count",
+))
+# (device, fp8 dtype, H, E, I, K) -> the table's (row bounds, configs), or None without an entry
+_ROWS: dict[tuple, tuple[tuple[int, ...], tuple] | None] = {}
+on_reset(_ROWS.clear)
+_HIP_KEYS = frozenset({"waves_per_eu", "matrix_instr_nonkdim", "kpack"})
+_UP_KEYS = frozenset({"BLOCK_SIZE_M", "BLOCK_SIZE_N", "GROUP_SIZE_M", "num_warps", "num_stages"})
+_DOWN_KEYS = frozenset({"BN", "SPLIT", "STAGES", "num_warps"})
+
+
+class Tiles(NamedTuple):
+    """One call's launch configs: the gate/up GEMM's, the runner-shaped down GEMM's (any
+    intermediate), and the two-group down kernel's (``_down``)."""
+
+    gate_up: dict
+    down: dict
+    down_pair: dict
 
 
 @triton.jit
@@ -57,18 +100,17 @@ def _down_kernel(a, a_scale, w, w_scale, topk_w, sorted_ids, expert_ids, padded,
 
 
 def _down(a, a_scale, w2, s2, topk_weights, ids, sorted_ids, expert_ids, padded, rows, out,
-          block_size):
+          block_size, cfg):
     """``out (pairs, N)`` = the weighted down projection of every routed pair. At two K steps a
     runner program is mostly setup; here one program loads an expert tile's activations once
-    and walks a quarter of the output columns, so the weight loads pipeline across N tiles."""
+    and walks 1 / SPLIT of the output columns, so the weight loads pipeline across N tiles."""
     num_experts, n, _ = w2.shape
     assert a.is_contiguous() and a_scale.is_contiguous() and s2.stride(2) == 1
     em = _grid_rows(sorted_ids, ids, rows)
-    _down_kernel[(triton.cdiv(em, rows), 4)](
+    _down_kernel[(triton.cdiv(em, rows), cfg["SPLIT"])](
         a, a_scale, w2, s2, topk_weights, sorted_ids, expert_ids, padded, out, ids.numel(),
         w2.stride(0), w2.stride(1), s2.stride(0), s2.stride(1),
-        N=n, BM=rows, BN=64, BK=block_size[1], GN=block_size[0], SPLIT=4, STAGES=3,
-        num_warps=4,
+        N=n, BM=rows, BK=block_size[1], GN=block_size[0], **cfg,
     )
 
 
@@ -138,17 +180,17 @@ def _sum_add_kernel(h3, shared, out, T, K: tl.constexpr, H: tl.constexpr, BD: tl
     tl.store(out + t * H + d, total.to(out.dtype.element_ty))
 
 
-def _group_quant(x, group, *, swiglu=False, limit=None):
-    """(e4m3 values, fp32 scales per group) of ``x``, or with ``swiglu`` of
+def _group_quant(x, group, *, fp8_dtype=FP8_DTYPE, swiglu=False, limit=None):
+    """(``fp8_dtype`` values, fp32 scales per group) of ``x``, or with ``swiglu`` of
     ``act_and_mul(x)``, clamped at ``limit`` unless it is None."""
     rows, width = x.shape
     if swiglu:
         width //= 2
-    q = torch.empty(rows, width, dtype=FP8_DTYPE, device=x.device)
+    q = torch.empty(rows, width, dtype=fp8_dtype, device=x.device)
     s = torch.empty(rows, width // group, dtype=torch.float32, device=x.device)
     ng = width // group
     br = max(1, 4096 // triton.next_power_of_2(width))
-    fp8 = torch.finfo(FP8_DTYPE)
+    fp8 = torch.finfo(fp8_dtype)
     args = (rows, 1e-10, fp8.min, fp8.max)
     kw = dict(G=group, NG=ng, NGP=triton.next_power_of_2(ng), BR=br, num_warps=4)
     if not swiglu:
@@ -160,23 +202,67 @@ def _group_quant(x, group, *, swiglu=False, limit=None):
     return q, s
 
 
-def tiles(num_tokens: int, num_experts: int, block_k: int) -> tuple[dict, dict]:
-    """(gate/up, down) launch configs: the runner's tile rows (16 up to one token per expert,
-    64 above), wider N tiles and deeper pipelines than its defaults, and a K tile of one quant
-    group, as the kernel requires."""
+def row_configs(entry) -> tuple[tuple[dict, dict], ...]:
+    """A ``moe_fp8`` entry's rows as (gate/up, down) configs. A row whose tiles miss a key or
+    carry an unknown one (HIP options aside), or whose down tiles don't divide the hidden size
+    (the down kernel would skip columns), raises."""
+    hidden = dict(entry.shape)["H"]
+    configs = []
+    for m, choice in entry.rows:
+        up = dict(choice.config or {})
+        down = up.pop("down", {})
+        if (set(up) - _HIP_KEYS != _UP_KEYS or set(down) - _HIP_KEYS != _DOWN_KEYS
+                or hidden % (down["SPLIT"] * down["BN"])):
+            raise ValueError(f"{entry.source}: moe_fp8 row {m or '*'} needs the gate/up tiles "
+                             f"{sorted(_UP_KEYS)} and down tiles {sorted(_DOWN_KEYS)} that divide "
+                             f"H={hidden}, HIP options aside: {choice.config}")
+        configs.append((up, down))
+    return tuple(configs)
+
+
+def _table_rows(device, fp8_dtype, hidden, num_experts, inter, top_k):
+    """The moe_fp8 table's (row bounds, configs) for this shape on ``device``, looked up once,
+    or None."""
+    key = (device, fp8_dtype, hidden, num_experts, inter, top_k)
+    if key not in _ROWS:
+        entry = MOE_FP8.lookup(fp8_dtype, {"H": hidden, "E": num_experts, "I": inter, "K": top_k}, device)
+        _ROWS[key] = None if entry is None else (row_bounds(entry.rows), row_configs(entry))
+    return _ROWS[key]
+
+
+def tiles(num_tokens: int, num_experts: int, block_k: int, *, hidden: int | None = None,
+          inter: int | None = None, top_k: int | None = None, fp8_dtype: torch.dtype = FP8_DTYPE,
+          device: torch.device | None = None) -> Tiles:
+    """The launch configs for ``num_tokens``: the row of this GPU's ``moe_fp8`` table entry for
+    the shape (two-group intermediates, given the shape and device), else the built-in ones: the
+    runner's tile rows (16 up to one token per expert, 64 above), wider N tiles and deeper
+    pipelines than its defaults. The K tile is one quant group, as the kernel requires."""
+    rows = None
+    if device is not None and inter == 2 * block_k:
+        rows = _table_rows(device, fp8_dtype, hidden, num_experts, inter, top_k)
+    if rows is not None:
+        bounds, configs = rows
+        up, down_pair = configs[bisect.bisect_left(bounds, num_tokens)]
+        gate_up = dict(up, BLOCK_SIZE_K=block_k)
+        return Tiles(gate_up, dict(gate_up), dict(down_pair))
     rows = 16 if num_tokens <= num_experts else 64
+    cap = max_fp8_stages(device)
     gate_up = dict(BLOCK_SIZE_M=rows, BLOCK_SIZE_N=128, BLOCK_SIZE_K=block_k, GROUP_SIZE_M=8,
-                   num_warps=4, num_stages=4)
-    return gate_up, dict(gate_up, num_stages=3)
+                   num_warps=4, num_stages=min(4, cap))
+    return Tiles(gate_up, dict(gate_up, num_stages=min(3, cap)),
+                 dict(BN=64, SPLIT=4, STAGES=min(3, cap), num_warps=4))
 
 
 def experts(x, w13, w2, s13, s2, topk_weights, topk_ids, *, block_size, swiglu_limit=None,
-            shared=None):
+            shared=None, fp8_dtype=FP8_DTYPE):
     """``fused_experts_fp8``: the routed experts of ``x (T, H)``, weighted and summed per
     token, with ``tiles``; plus ``shared (T, H)`` when given. ``swiglu_limit`` clamps the
-    SwiGLU's inputs, None: no clamp."""
+    SwiGLU's inputs, None: no clamp. ``fp8_dtype`` is the e4m3 format of the weight bytes,
+    which the activations are quantized to as well (``e4m3fn_to_e4m3fnuz_`` makes FNUZ ones
+    for a gfx942's fp8 dots)."""
     return torch.ops.mstar.fused_moe_prefill_experts(
-        x, w13, w2, s13, s2, topk_weights, topk_ids, list(block_size), swiglu_limit, shared)
+        x, w13, w2, s13, s2, topk_weights, topk_ids, list(block_size), swiglu_limit, shared,
+        fp8_dtype)
 
 
 # One opaque op to dynamo, as runner.fused_experts_fp8: traced inline, the launch path's
@@ -194,20 +280,24 @@ def _experts_op(
     block_size: list[int],
     swiglu_limit: float | None,
     shared: torch.Tensor | None,
+    fp8_dtype: torch.dtype,
 ) -> torch.Tensor:
     return _experts(x, w13, w2, s13, s2, topk_weights, topk_ids, tuple(block_size),
-                    swiglu_limit, shared)
+                    swiglu_limit, shared, fp8_dtype)
 
 
 @_experts_op.register_fake
-def _(x, w13, w2, s13, s2, topk_weights, topk_ids, block_size, swiglu_limit, shared):
+def _(x, w13, w2, s13, s2, topk_weights, topk_ids, block_size, swiglu_limit, shared, fp8_dtype):
     return torch.empty_like(x)
 
 
-def _experts(x, w13, w2, s13, s2, topk_weights, topk_ids, block_size, swiglu_limit, shared):
+def _experts(x, w13, w2, s13, s2, topk_weights, topk_ids, block_size, swiglu_limit, shared,
+             fp8_dtype):
     T, H = x.shape
     top_k = topk_ids.shape[1]
-    w13, w2 = w13.view(FP8_DTYPE), w2.view(FP8_DTYPE)
+    # bytes, or weights already typed in fp8_dtype: a typed e4m3fn weight is not FNUZ
+    assert w13.dtype in (torch.uint8, fp8_dtype) and w2.dtype in (torch.uint8, fp8_dtype)
+    w13, w2 = w13.view(fp8_dtype), w2.view(fp8_dtype)
     num_experts, inter = w2.shape[0], w2.shape[2]
     # what fused_experts_fp8 asserts: these kernels index x, shared and the scales as dense
     # rows and write bf16
@@ -221,27 +311,29 @@ def _experts(x, w13, w2, s13, s2, topk_weights, topk_ids, block_size, swiglu_lim
                               and shared.is_contiguous())
     ids = topk_ids.to(torch.int32).contiguous()
     topk_weights = topk_weights.contiguous()
-    gate_up, down = tiles(T, num_experts, block_size[1])
+    t = tiles(T, num_experts, block_size[1], hidden=H, inter=inter, top_k=top_k,
+              fp8_dtype=fp8_dtype, device=x.device)
+    gate_up = t.gate_up
     sorted_ids, expert_ids, padded = moe_align_block_size(
         ids, gate_up["BLOCK_SIZE_M"], num_experts)
     routing = dict(topk_weights=topk_weights, topk_ids=ids, sorted_token_ids=sorted_ids,
                    expert_ids=expert_ids, num_tokens_post_padded=padded,
                    compute_type=tl.bfloat16, block_shape=block_size)
 
-    a, a_scale = _group_quant(x, block_size[1])
+    a, a_scale = _group_quant(x, block_size[1], fp8_dtype=fp8_dtype)
     h1 = x.new_empty(T * top_k, 2 * inter)
     invoke_fused_moe_kernel_fp8_w8a8(A=a, B=w13, C=h1, A_scale=a_scale, B_scale=s13,
                                      mul_routed_weight=False, top_k=top_k, config=gate_up,
                                      **routing)
-    a, a_scale = _group_quant(h1, block_size[1], swiglu=True, limit=swiglu_limit)
+    a, a_scale = _group_quant(h1, block_size[1], fp8_dtype=fp8_dtype, swiglu=True, limit=swiglu_limit)
     h3 = x.new_empty(T, top_k, H)
-    if inter == 2 * block_size[1] and H % (4 * 64) == 0:
+    if inter == 2 * block_size[1] and H % (t.down_pair["SPLIT"] * t.down_pair["BN"]) == 0:
         _down(a, a_scale, w2, s2, topk_weights, ids, sorted_ids, expert_ids, padded,
-              gate_up["BLOCK_SIZE_M"], h3, block_size)
+              gate_up["BLOCK_SIZE_M"], h3, block_size, t.down_pair)
     else:
         invoke_fused_moe_kernel_fp8_w8a8(A=a, B=w2, C=h3.view(T * top_k, H), A_scale=a_scale,
                                          B_scale=s2, mul_routed_weight=True, top_k=1,
-                                         config=down, **routing)
+                                         config=t.down, **routing)
     out = torch.empty_like(x)
     if shared is not None and H % 2048 == 0:
         _sum_add_kernel[(T, H // 2048)](h3, shared, out, T, K=top_k, H=H, BD=2048,

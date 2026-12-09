@@ -24,6 +24,7 @@ from mstar.utils.fused_moe.kernels import (
     get_default_config,
     invoke_fused_moe_kernel,
     invoke_fused_moe_kernel_fp8_w8a8,
+    max_fp8_stages,
     moe_sum_reduce_triton,
 )
 from mstar.utils.quant_fp8 import FP8_DTYPE, per_token_group_quant_fp8
@@ -388,13 +389,14 @@ def _fused_experts_fp8_impl(
     # the gate/up tiles; at decode shapes each launch gets its own
     # sweep-picked tiles instead (benchmark/glm52/bench_fused_moe_config.py).
     config_down = dict(config)
+    cap = max_fp8_stages(hidden_states.device)
     if num_tokens <= 16:
-        config.update(BLOCK_SIZE_N=64, GROUP_SIZE_M=8, num_warps=4, num_stages=5)
-        config_down.update(BLOCK_SIZE_N=128, GROUP_SIZE_M=1, num_warps=4, num_stages=2)
+        config.update(BLOCK_SIZE_N=64, GROUP_SIZE_M=8, num_warps=4, num_stages=min(5, cap))
+        config_down.update(BLOCK_SIZE_N=128, GROUP_SIZE_M=1, num_warps=4, num_stages=min(2, cap))
     else:
         # The usual block-fp8 tile defaults. BLOCK_SIZE_M stays shape-picked: both
         # launches read the same alignment, so it must match across them.
-        config.update(BLOCK_SIZE_N=128, GROUP_SIZE_M=32, num_warps=4, num_stages=3)
+        config.update(BLOCK_SIZE_N=128, GROUP_SIZE_M=32, num_warps=4, num_stages=min(3, cap))
         config_down = dict(config)
     compute_type = tl_compute_type(hidden_states.dtype)
 

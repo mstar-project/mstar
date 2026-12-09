@@ -91,6 +91,12 @@ gets faster on a GPU without a change to model code.
   the clamp from the configs of the models with the swept shape (`MODELS` in `moe_decode.py`; add
   a new caller there) and records it as `swiglu_limit`, and `test_kernel_registry.py` fails on an
   fp8 entry whose recorded clamp isn't every such model's.
+- `moe_fp8`: the block-fp8 MoE's grouped kernels (`mstar.utils.fused_moe.prefill`, which AMD GPUs
+  run at every batch size and NVIDIA ones above the decode chain's 64 tokens) at a two-group
+  intermediate (`--dtype` the weights' e4m3 format, `float8_e4m3fnuz` on a gfx942; `--shape
+  H=...,E=...,I=256,K=...`). A row holds the gate/up GEMM's tiles and, under `"down"`, the down
+  kernel's (`BN, SPLIT, STAGES, num_warps`); the two share `BLOCK_SIZE_M`. Without an entry the
+  kernels keep the runner's tile rows, which keep its bits.
 - `ragged_attention`: a cacheless self-attention's kernel by one rank's head geometry
   (`--shape num_qo_heads=...,num_kv_heads=...,head_dim=...`), rows by the longest query segment:
   torch's cuDNN SDPA (`cudnn`) or a FlashInfer ragged backend (`flashinfer`, `{"backend": ...}`),

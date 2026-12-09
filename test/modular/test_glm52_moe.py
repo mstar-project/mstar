@@ -277,6 +277,96 @@ def test_default_dispatch_is_fused_where_the_kernel_runs(monkeypatch):
     assert block._use_fused is False
 
 
+def test_fnuz_experts_take_the_prefill_kernels_at_every_size(monkeypatch):
+    """Where the GPU multiplies FNUZ fp8 (a gfx942), loading converts the experts once and
+    every batch takes the prefill kernels: the runner reads e4m3fn bytes only."""
+    import mstar.model.glm52.components.moe as moe_mod
+    from mstar import platforms
+
+    fnuz = torch.float8_e4m3fnuz
+    monkeypatch.setattr(moe_mod, "fused_fp8_available", lambda dev, block: True)
+    monkeypatch.setattr(
+        platforms, "resolve_platform",
+        lambda: types.SimpleNamespace(is_cuda=lambda: False, is_rocm=lambda: True, fp8_dtype=lambda device=None: fnuz),
+    )
+    torch.manual_seed(7)
+    block = _bf16_block(Glm52ModelConfig.reduced_fp8(block=BLOCK))
+    exp = block.experts
+    exp.gate_up_proj_fp8.data.random_(0, 256)
+    exp.gate_up_proj_fp8.data.masked_fill_((exp.gate_up_proj_fp8.data & 0x7F) == 0x7F, 0x01)
+    exp.gate_up_proj_fp8.data[0, 0, 0] = 0x80
+    exp.down_proj_fp8.data.fill_(0x38)  # 1.0 in e4m3fn, 0.5 in FNUZ
+    exp.down_proj_scale_inv.data.fill_(0.5)
+    gate_up = exp.gate_up_proj_fp8.data.clone()
+    block.process_weights_after_loading("cuda")
+    block.process_weights_after_loading("cuda")  # converts once
+    assert block._use_fused and block.fp8_dtype == fnuz
+    assert not block._decode_kernel and not block._router_kernel
+    assert torch.equal(exp.gate_up_proj_fp8.data, gate_up.masked_fill(gate_up == 0x80, 0))
+    assert bool((exp.down_proj_scale_inv == 1.0).all())
+
+    seen = []
+    monkeypatch.setattr(block, "_dispatch_prefill", lambda flat, w, ids: seen.append(flat.shape[0]) or
+                        torch.zeros_like(flat))
+    fake = types.ModuleType("mstar.utils.fused_moe")
+    fake.fused_experts_fp8 = lambda *a, **k: pytest.fail("the runner read FNUZ bytes")
+    monkeypatch.setitem(sys.modules, "mstar.utils.fused_moe", fake)
+    for tokens in (1, 64, 65):
+        block(torch.randn(tokens, block.hidden_size).bfloat16())
+    assert seen == [1, 64, 65]
+
+
+def test_e4m3fn_to_e4m3fnuz_exact_and_refuses_nan_bytes():
+    """All 254 finite e4m3fn bytes + -0 (0x80) convert exactly; NaN bytes (0x7f, 0xff) are refused."""
+    from mstar.utils.fp8_block import e4m3fn_to_e4m3fnuz_
+
+    # All 254 non-NaN byte values
+    valid = torch.tensor([b for b in range(256) if (b & 0x7F) != 0x7F], dtype=torch.uint8).view(1, -1)
+    scale = torch.tensor([[0.5]], dtype=torch.float32)
+    ref = valid.view(torch.float8_e4m3fn).float() * scale
+    w = valid.clone()
+    s = scale.clone()
+    e4m3fn_to_e4m3fnuz_(w, s)
+    got = w.view(torch.float8_e4m3fnuz).float() * s
+    assert torch.equal(got, ref)
+    assert not (w == 0x80).any()
+
+    # NaN bytes (0x7f, 0xff) must raise ValueError without mutating either tensor
+    for nan_byte in (0x7F, 0xFF):
+        bad_w = torch.tensor([[0x80, 0x38], [0x00, nan_byte]], dtype=torch.uint8)
+        bad_s = torch.tensor([[0.5], [1.0]], dtype=torch.float32)
+        orig_w, orig_s = bad_w.clone(), bad_s.clone()
+        with pytest.raises(ValueError, match="NaN"):
+            e4m3fn_to_e4m3fnuz_(bad_w, bad_s)
+        assert torch.equal(bad_w, orig_w) and torch.equal(bad_s, orig_s)
+
+
+def test_to_native_fp8_scans_both_weights_before_mutating():
+    """A NaN byte in down_proj_fp8 must reject the whole expert block without mutating
+    gate_up_proj_fp8 (including its 0x80 bytes) or either scale tensor."""
+    from mstar.model.components.moe import to_native_fp8_
+
+    for nan_byte in (0x7F, 0xFF):
+        experts = torch.nn.Module()
+        experts.gate_up_proj_fp8 = torch.tensor([[[0x80, 0x38], [0x00, 0x40]]], dtype=torch.uint8)
+        experts.gate_up_proj_scale_inv = torch.tensor([[[0.5]]], dtype=torch.float32)
+        experts.down_proj_fp8 = torch.tensor([[[0x80, 0x38], [0x00, nan_byte]]], dtype=torch.uint8)
+        experts.down_proj_scale_inv = torch.tensor([[[1.25]]], dtype=torch.float32)
+
+        orig_gu_w = experts.gate_up_proj_fp8.clone()
+        orig_gu_s = experts.gate_up_proj_scale_inv.clone()
+        orig_dn_w = experts.down_proj_fp8.clone()
+        orig_dn_s = experts.down_proj_scale_inv.clone()
+
+        with pytest.raises(ValueError, match="NaN"):
+            to_native_fp8_(experts, torch.float8_e4m3fn, torch.float8_e4m3fnuz)
+
+        assert torch.equal(experts.gate_up_proj_fp8, orig_gu_w)
+        assert torch.equal(experts.gate_up_proj_scale_inv, orig_gu_s)
+        assert torch.equal(experts.down_proj_fp8, orig_dn_w)
+        assert torch.equal(experts.down_proj_scale_inv, orig_dn_s)
+
+
 def test_fused_kernel_needs_its_scale_block():
     cpu, cuda = torch.device("cpu"), torch.device("cuda")
     from mstar.model.glm52.components.moe import fused_fp8_available

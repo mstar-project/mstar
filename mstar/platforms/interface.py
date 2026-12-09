@@ -6,6 +6,7 @@ import logging
 import re
 from collections.abc import Callable, Mapping
 from pathlib import Path
+from types import MappingProxyType
 from typing import TypeVar
 
 import torch
@@ -19,6 +20,13 @@ logger = logging.getLogger(__name__)
 _T = TypeVar("_T")
 
 BF16_HEADER_FLAG = "-include hip/hip_bf16.h"
+
+# Cached read-only Triton launch kwargs for programmatic dependent launch (PDL);
+# avoids per-launch dict allocation on eager paths and omits launch_pdl on HIP
+# builds whose Triton JIT rejects the keyword even when False.
+_NO_LAUNCH_KWARGS: Mapping[str, bool] = MappingProxyType({})
+_PDL_FALSE_KWARGS: Mapping[str, bool] = MappingProxyType({"launch_pdl": False})
+_PDL_TRUE_KWARGS: Mapping[str, bool] = MappingProxyType({"launch_pdl": True})
 
 
 def _with_bf16_header(flags: str | None) -> str:
@@ -136,6 +144,15 @@ class Platform:
         Inductor's compile pool. Unlike ``inductor_overrides`` these never reach
         a graph's cache key. Empty keeps inductor's defaults."""
         return {}
+
+    def triton_pdl_kwargs(self, pdl: bool) -> Mapping[str, bool]:
+        """Extra Triton launch kwargs for programmatic dependent launch (PDL).
+
+        NVIDIA's Triton backend takes ``launch_pdl``; HIP's JIT rejects the
+        option even when ``False``. Returns a constant read-only mapping with no
+        per-launch allocation.
+        """
+        return _NO_LAUNCH_KWARGS
 
     def process_env_defaults(self) -> dict[str, str | Callable[[str | None], str]]:
         """Environment variables for settings a runtime or library reads once
@@ -348,6 +365,9 @@ class CudaPlatform(Platform):
 
     def reachable_pci_addresses(self) -> frozenset[str]:
         return _nvidia_reachable()
+
+    def triton_pdl_kwargs(self, pdl: bool) -> Mapping[str, bool]:
+        return _PDL_TRUE_KWARGS if pdl else _PDL_FALSE_KWARGS
 
     def process_env_defaults(self) -> dict[str, str | Callable[[str | None], str]]:
         # NCCL registering the buffers captured in CUDA graphs gave wrong Cosmos3 SP4 images

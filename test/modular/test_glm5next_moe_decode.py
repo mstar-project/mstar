@@ -10,11 +10,13 @@ from mstar.model.glm5_next import fused_decode
 from mstar.model.glm5_next.components import moe as moe_module
 from mstar.model.glm5_next.components.moe import Glm5NextSparseMoeBlock
 from mstar.model.glm5_next.config import Glm5NextModelConfig
+from mstar.platforms import current_platform
 from mstar.utils.fp8_block import Fp8BlockQuantConfig, dequantize_fp8_block_weight
 
 pytestmark = pytest.mark.skipif(
-    not (torch.cuda.is_available() and fused_decode._HAS_TRITON),
-    reason="moe_decode kernels need CUDA + triton",
+    not (torch.cuda.is_available() and fused_decode._HAS_TRITON and current_platform.is_cuda()),
+    reason="the moe_decode kernels run on NVIDIA GPUs (moe_decode_runs_on); AMD's run the grouped "
+           "kernels, test/rocm/test_glm_fp8_moe.py",
 )
 
 

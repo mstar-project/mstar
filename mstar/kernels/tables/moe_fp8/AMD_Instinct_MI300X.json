@@ -1,0 +1,76 @@
+{
+  "format": 2,
+  "op": "moe_fp8",
+  "entries": [
+    {
+      "dtype": "float8_e4m3fnuz",
+      "shape": {"E": 256, "H": 6144, "I": 256, "K": 8},
+      "provenance": {"device": "AMD Instinct MI300X", "arch": "gfx942", "date": "2026-12-01", "harness": "python -m benchmark.kernels.sweep moe_fp8 --dtype float8_e4m3fnuz --shape H=6144,E=256,I=256,K=8 --quick --fresh", "mstar": "6310e70f9e", "torch": "2.12.1+rocm7.2", "triton": "3.7.1", "note": "GLM-5.2's routed experts at one TP8 rank, on a DigitalOcean MI300X VF (ROCm 7.2); the mstar commit is on the AMD integration branch, not on main"},
+      "rows": {
+        "1": {"impl": "triton", "config": {"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 16, "GROUP_SIZE_M": 1, "num_warps": 2, "num_stages": 2, "waves_per_eu": 1, "matrix_instr_nonkdim": 16, "down": {"BN": 32, "SPLIT": 64, "num_warps": 2, "STAGES": 2, "waves_per_eu": 1, "matrix_instr_nonkdim": 16}}},
+        "2": {"impl": "triton", "config": {"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 16, "GROUP_SIZE_M": 1, "num_warps": 2, "num_stages": 2, "down": {"BN": 32, "SPLIT": 64, "num_warps": 2, "STAGES": 2}}},
+        "4": {"impl": "triton", "config": {"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 32, "GROUP_SIZE_M": 1, "num_warps": 2, "num_stages": 2, "waves_per_eu": 2, "matrix_instr_nonkdim": 16, "down": {"BN": 32, "SPLIT": 64, "num_warps": 2, "STAGES": 2}}},
+        "8": {"impl": "triton", "config": {"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 16, "GROUP_SIZE_M": 1, "num_warps": 2, "num_stages": 2, "down": {"BN": 64, "SPLIT": 16, "num_warps": 2, "STAGES": 1}}},
+        "16": {"impl": "triton", "config": {"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 64, "GROUP_SIZE_M": 1, "num_warps": 2, "num_stages": 1, "down": {"BN": 32, "SPLIT": 64, "num_warps": 2, "STAGES": 2, "waves_per_eu": 0, "matrix_instr_nonkdim": 16}}},
+        "32": {"impl": "triton", "config": {"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 32, "GROUP_SIZE_M": 1, "num_warps": 2, "num_stages": 2, "waves_per_eu": 0, "matrix_instr_nonkdim": 16, "down": {"BN": 128, "SPLIT": 16, "num_warps": 4, "STAGES": 1}}},
+        "64": {"impl": "triton", "config": {"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 128, "GROUP_SIZE_M": 1, "num_warps": 2, "num_stages": 2, "waves_per_eu": 0, "matrix_instr_nonkdim": 16, "down": {"BN": 128, "SPLIT": 16, "num_warps": 4, "STAGES": 1}}},
+        "128": {"impl": "triton", "config": {"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 32, "GROUP_SIZE_M": 1, "num_warps": 2, "num_stages": 2, "waves_per_eu": 0, "matrix_instr_nonkdim": 16, "down": {"BN": 128, "SPLIT": 4, "num_warps": 8, "STAGES": 2}}},
+        "256": {"impl": "triton", "config": {"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 256, "GROUP_SIZE_M": 1, "num_warps": 2, "num_stages": 1, "waves_per_eu": 2, "matrix_instr_nonkdim": 16, "down": {"BN": 128, "SPLIT": 4, "num_warps": 8, "STAGES": 2}}},
+        "512": {"impl": "triton", "config": {"BLOCK_SIZE_M": 32, "BLOCK_SIZE_N": 128, "GROUP_SIZE_M": 1, "num_warps": 2, "num_stages": 1, "waves_per_eu": 2, "matrix_instr_nonkdim": 16, "down": {"BN": 128, "SPLIT": 16, "num_warps": 4, "STAGES": 1, "waves_per_eu": 0, "matrix_instr_nonkdim": 16}}},
+        "1024": {"impl": "triton", "config": {"BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 128, "GROUP_SIZE_M": 1, "num_warps": 4, "num_stages": 2, "waves_per_eu": 0, "matrix_instr_nonkdim": 32, "down": {"BN": 128, "SPLIT": 16, "num_warps": 4, "STAGES": 2, "waves_per_eu": 0, "matrix_instr_nonkdim": 16}}},
+        "2048": {"impl": "triton", "config": {"BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 128, "GROUP_SIZE_M": 1, "num_warps": 4, "num_stages": 2, "down": {"BN": 128, "SPLIT": 4, "num_warps": 8, "STAGES": 1, "waves_per_eu": 0, "matrix_instr_nonkdim": 16}}},
+        "*": {"impl": "triton", "config": {"BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 128, "GROUP_SIZE_M": 1, "num_warps": 2, "num_stages": 1, "waves_per_eu": 2, "matrix_instr_nonkdim": 16, "down": {"BN": 128, "SPLIT": 4, "num_warps": 8, "STAGES": 1, "waves_per_eu": 0, "matrix_instr_nonkdim": 16}}}
+      },
+      "measured": {
+        "1": {"us": 33.68, "default_us": 79.27, "triton_us": 33.68},
+        "2": {"us": 38.95, "default_us": 80.77, "triton_us": 38.95},
+        "4": {"us": 49.61, "default_us": 85.49, "triton_us": 49.61},
+        "8": {"us": 85.48, "default_us": 103.62, "triton_us": 85.48},
+        "16": {"us": 145.2, "default_us": 172.02, "triton_us": 145.2},
+        "32": {"us": 238.41, "default_us": 268.38, "triton_us": 238.41},
+        "64": {"us": 310.96, "default_us": 331.78, "triton_us": 310.96},
+        "128": {"us": 374.71, "default_us": 399.86, "triton_us": 374.71},
+        "256": {"us": 391.76, "default_us": 414.89, "triton_us": 391.76},
+        "512": {"us": 428.81, "default_us": 471.23, "triton_us": 428.81},
+        "1024": {"us": 496.49, "default_us": 531.33, "triton_us": 496.49},
+        "2048": {"us": 727.83, "default_us": 789.5, "triton_us": 727.83},
+        "4096": {"us": 1097.82, "default_us": 1230.61, "triton_us": 1097.82}
+      }
+    },
+    {
+      "dtype": "float8_e4m3fnuz",
+      "shape": {"E": 288, "H": 4096, "I": 256, "K": 8},
+      "provenance": {"device": "AMD Instinct MI300X", "arch": "gfx942", "date": "2026-12-01", "harness": "python -m benchmark.kernels.sweep moe_fp8 --dtype float8_e4m3fnuz --shape H=4096,E=288,I=256,K=8 --quick --fresh", "mstar": "6310e70f9e", "torch": "2.12.1+rocm7.2", "triton": "3.7.1", "note": "GLM-5.3-Flash's routed experts at one TP8 rank, on a DigitalOcean MI300X VF (ROCm 7.2); the mstar commit is on the AMD integration branch, not on main"},
+      "rows": {
+        "1": {"impl": "triton", "config": {"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 16, "GROUP_SIZE_M": 1, "num_warps": 2, "num_stages": 2, "waves_per_eu": 0, "matrix_instr_nonkdim": 16, "down": {"BN": 64, "SPLIT": 64, "num_warps": 4, "STAGES": 2, "waves_per_eu": 0, "matrix_instr_nonkdim": 16}}},
+        "2": {"impl": "triton", "config": {"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 16, "GROUP_SIZE_M": 1, "num_warps": 2, "num_stages": 2, "waves_per_eu": 2, "matrix_instr_nonkdim": 16, "down": {"BN": 64, "SPLIT": 16, "num_warps": 4, "STAGES": 2, "waves_per_eu": 0, "matrix_instr_nonkdim": 16}}},
+        "4": {"impl": "triton", "config": {"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 32, "GROUP_SIZE_M": 1, "num_warps": 2, "num_stages": 2, "waves_per_eu": 2, "matrix_instr_nonkdim": 16, "down": {"BN": 64, "SPLIT": 64, "num_warps": 4, "STAGES": 1}}},
+        "8": {"impl": "triton", "config": {"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 16, "GROUP_SIZE_M": 1, "num_warps": 2, "num_stages": 2, "down": {"BN": 64, "SPLIT": 64, "num_warps": 2, "STAGES": 1}}},
+        "16": {"impl": "triton", "config": {"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 64, "GROUP_SIZE_M": 1, "num_warps": 2, "num_stages": 2, "waves_per_eu": 0, "matrix_instr_nonkdim": 16, "down": {"BN": 64, "SPLIT": 64, "num_warps": 2, "STAGES": 1}}},
+        "32": {"impl": "triton", "config": {"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 128, "GROUP_SIZE_M": 1, "num_warps": 2, "num_stages": 2, "waves_per_eu": 2, "matrix_instr_nonkdim": 16, "down": {"BN": 64, "SPLIT": 64, "num_warps": 2, "STAGES": 1}}},
+        "64": {"impl": "triton", "config": {"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 256, "GROUP_SIZE_M": 1, "num_warps": 2, "num_stages": 1, "waves_per_eu": 2, "matrix_instr_nonkdim": 16, "down": {"BN": 64, "SPLIT": 4, "num_warps": 4, "STAGES": 2}}},
+        "128": {"impl": "triton", "config": {"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 256, "GROUP_SIZE_M": 1, "num_warps": 2, "num_stages": 1, "waves_per_eu": 0, "matrix_instr_nonkdim": 16, "down": {"BN": 128, "SPLIT": 4, "num_warps": 4, "STAGES": 2}}},
+        "256": {"impl": "triton", "config": {"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 256, "GROUP_SIZE_M": 1, "num_warps": 2, "num_stages": 1, "waves_per_eu": 2, "matrix_instr_nonkdim": 16, "down": {"BN": 128, "SPLIT": 16, "num_warps": 4, "STAGES": 1}}},
+        "512": {"impl": "triton", "config": {"BLOCK_SIZE_M": 32, "BLOCK_SIZE_N": 128, "GROUP_SIZE_M": 1, "num_warps": 2, "num_stages": 1, "waves_per_eu": 2, "matrix_instr_nonkdim": 16, "down": {"BN": 128, "SPLIT": 4, "num_warps": 4, "STAGES": 2, "waves_per_eu": 0, "matrix_instr_nonkdim": 16}}},
+        "1024": {"impl": "triton", "config": {"BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 128, "GROUP_SIZE_M": 1, "num_warps": 2, "num_stages": 1, "waves_per_eu": 2, "matrix_instr_nonkdim": 16, "down": {"BN": 128, "SPLIT": 16, "num_warps": 4, "STAGES": 2, "waves_per_eu": 2, "matrix_instr_nonkdim": 16}}},
+        "2048": {"impl": "triton", "config": {"BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 128, "GROUP_SIZE_M": 1, "num_warps": 4, "num_stages": 2, "waves_per_eu": 0, "matrix_instr_nonkdim": 32, "down": {"BN": 128, "SPLIT": 16, "num_warps": 8, "STAGES": 2, "waves_per_eu": 0, "matrix_instr_nonkdim": 16}}},
+        "*": {"impl": "triton", "config": {"BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 128, "GROUP_SIZE_M": 1, "num_warps": 2, "num_stages": 1, "waves_per_eu": 2, "matrix_instr_nonkdim": 16, "down": {"BN": 128, "SPLIT": 16, "num_warps": 4, "STAGES": 2, "waves_per_eu": 2, "matrix_instr_nonkdim": 16}}}
+      },
+      "measured": {
+        "1": {"us": 24.49, "default_us": 54.44, "triton_us": 24.49},
+        "2": {"us": 27.77, "default_us": 56.02, "triton_us": 27.77},
+        "4": {"us": 36.16, "default_us": 59.59, "triton_us": 36.16},
+        "8": {"us": 56.16, "default_us": 69.84, "triton_us": 56.16},
+        "16": {"us": 103.0, "default_us": 123.4, "triton_us": 103.0},
+        "32": {"us": 172.59, "default_us": 199.0, "triton_us": 172.59},
+        "64": {"us": 240.06, "default_us": 273.55, "triton_us": 240.06},
+        "128": {"us": 278.71, "default_us": 301.75, "triton_us": 278.71},
+        "256": {"us": 289.49, "default_us": 315.04, "triton_us": 289.49},
+        "512": {"us": 330.53, "default_us": 381.0, "triton_us": 330.53},
+        "1024": {"us": 374.52, "default_us": 409.94, "triton_us": 374.52},
+        "2048": {"us": 487.1, "default_us": 528.73, "triton_us": 487.1},
+        "4096": {"us": 763.05, "default_us": 821.97, "triton_us": 763.05}
+      }
+    }
+  ]
+}

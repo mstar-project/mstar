@@ -783,3 +783,20 @@ def test_per_device_cache_keys_by_device_index_only(monkeypatch):
     assert rocm.arch(1) == "gfx950"
     assert prop_calls == [0, 1]
     assert set(rocm._device_cache) == {0, 1}
+
+
+def test_triton_pdl_kwargs():
+    cuda = CudaPlatform()
+    assert cuda.triton_pdl_kwargs(True) == {"launch_pdl": True}
+    assert cuda.triton_pdl_kwargs(False) == {"launch_pdl": False}
+    # returns constant read-only mappings with no per-launch allocation
+    assert cuda.triton_pdl_kwargs(True) is cuda.triton_pdl_kwargs(True)
+    assert cuda.triton_pdl_kwargs(False) is cuda.triton_pdl_kwargs(False)
+    with pytest.raises(TypeError):
+        cuda.triton_pdl_kwargs(True)["launch_pdl"] = False  # type: ignore[index]
+    for platform in (RocmPlatform(), XpuPlatform(), CpuPlatform()):
+        assert platform.triton_pdl_kwargs(True) == {}
+        assert platform.triton_pdl_kwargs(False) == {}
+        assert platform.triton_pdl_kwargs(True) is platform.triton_pdl_kwargs(False)
+        with pytest.raises(TypeError):
+            platform.triton_pdl_kwargs(True)["launch_pdl"] = True  # type: ignore[index]

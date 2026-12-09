@@ -127,7 +127,7 @@ def q_norm(fused: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tenso
         _q_norm_kernel[(T,)](
             fused, fused.stride(0), weight.to(fused.dtype), out, eps,
             Q=Q, QP=triton.next_power_of_2(Q), PDL=pdl, num_warps=4 if T <= 64 else 1,
-            launch_pdl=pdl)
+            **current_platform.triton_pdl_kwargs(pdl))
     return out
 
 
@@ -164,5 +164,5 @@ def kv_write_q_rope(
             q, q.stride(0), q.stride(1), q_pe,
             Q=fused.shape[1] - L - R, L=L, LP=triton.next_power_of_2(L), R=R,
             NOPE=q.shape[2] - R, H=H, HP=triton.next_power_of_2(H), PDL=pdl, num_warps=1,
-            launch_pdl=pdl)
+            **current_platform.triton_pdl_kwargs(pdl))
     return q_pe
