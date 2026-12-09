@@ -13,10 +13,8 @@ through ``Conductor.__init__`` (workers and sockets stubbed, no weights) so
 none of them trips the new checks, and checks that each config's KV pools
 hold its cap at full length.
 """
-import importlib.util
 import json
 import logging
-import sys
 import types
 import urllib.error
 from pathlib import Path
@@ -861,10 +859,6 @@ def _ripple(name, model_kwargs, tmp_path, monkeypatch):
 
 
 def _qwen3_omni(name, model_kwargs, tmp_path, monkeypatch):
-    # The talker imports flashinfer at module level; none of it runs here.
-    if importlib.util.find_spec("flashinfer") is None:
-        monkeypatch.setitem(sys.modules, "flashinfer", types.ModuleType("flashinfer"))
-        _STUBBED_IMPORTS.append(set(sys.modules))
     from mstar.model.qwen3_omni.config import Qwen3OmniModelConfig
     from mstar.model.qwen3_omni.qwen3_omni_model import Qwen3OmniModel
     return _bare(Qwen3OmniModel, config=Qwen3OmniModelConfig())
@@ -1028,20 +1022,7 @@ _FACTORIES = {
     # VJepa2Model, VJepa2ACModel, Wan22Model, WaypointModel
 }
 
-_STUBBED_IMPORTS: list[set[str]] = []
-
 SHIPPED_CONFIGS = sorted((ROOT / "configs").glob("*.yaml"))
-
-
-@pytest.fixture
-def _drop_stubbed_imports():
-    """Modules imported against the flashinfer stub must not outlive it."""
-    yield
-    while _STUBBED_IMPORTS:
-        before = _STUBBED_IMPORTS.pop()
-        for mod in set(sys.modules) - before:
-            if mod.startswith("mstar.model.qwen3_omni"):
-                del sys.modules[mod]
 
 
 def test_qwen3_5s_prefix_caches_open_beside_its_sequence_shard(tmp_path, monkeypatch):
@@ -1082,7 +1063,7 @@ def _shipped_model(config_path: Path, tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("config_path", SHIPPED_CONFIGS, ids=lambda p: p.name)
-def test_shipped_config_passes_startup_validation(config_path, tmp_path, monkeypatch, _drop_stubbed_imports):
+def test_shipped_config_passes_startup_validation(config_path, tmp_path, monkeypatch):
     _, model = _shipped_model(config_path, tmp_path, monkeypatch)
     conductor = _start_conductor(model, str(config_path), tmp_path, monkeypatch)
     assert conductor.worker_graphs
@@ -1104,7 +1085,7 @@ def test_oversubscribed_names_shipped_configs():
 
 
 @pytest.mark.parametrize("config_path", SHIPPED_CONFIGS, ids=lambda p: p.name)
-def test_shipped_config_holds_its_cap_at_full_length(config_path, tmp_path, monkeypatch, caplog, _drop_stubbed_imports):
+def test_shipped_config_holds_its_cap_at_full_length(config_path, tmp_path, monkeypatch, caplog):
     """Startup passes a pool that holds one request at full length where admission reserves each request's footprint,
     so a pool shrunk by accident would still start, with requests waiting at admission. Every shipped config's pools
     hold its cap at full length, then, unless `OVERSUBSCRIBED` names it with why."""
@@ -1153,7 +1134,7 @@ def _split_a_values_walks(model, config: dict) -> tuple[dict, str]:
 
 @pytest.mark.parametrize("name", SPLITTABLE_VALUE_CONFIGS)
 def test_a_deployment_that_runs_a_values_walks_on_two_instances_is_refused(
-    name, tmp_path, monkeypatch, _drop_stubbed_imports,
+    name, tmp_path, monkeypatch,
 ):
     config, model = _shipped_model(ROOT / "configs" / name, tmp_path, monkeypatch)
     split, value = _split_a_values_walks(model, config)
