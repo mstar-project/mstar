@@ -20,7 +20,7 @@ mstar serve <model> [options]
 | `--api-key` | `MSTAR_API_KEY`, else no check | Bearer credential. An empty value disables the check. [Public probes and auth](/serving#api-key) |
 | `--gpus` | unchanged | Sets `CUDA_VISIBLE_DEVICES`, for example `0` or `0,1`. It sets no other variable. |
 | `-O`, `--compile-level` | `MSTAR_COMPILE_LEVEL`, else `1` | Startup compile tuning, from `0` (shortest) through `2` (most tuning). [Compile levels](/cold-start#compile-levels) |
-| `--config` | the model's default | Path to your own deployment YAML. The command exits if the path does not exist. |
+| `--config` | the model's default | Path to your own deployment YAML. A `configs/<file>` path that doesn't exist here falls back to the repo's configs, which a pip install ships. Any other missing path exits. |
 | `--cache-dir` | Hugging Face default | Weight cache directory. |
 | `--socket-path-prefix` | `/tmp/mstar_<user>_<port>/` | ZMQ IPC socket prefix. Use a distinct prefix per running server. A prefix already held by another deployment is refused. |
 | `--upload-dir` | `/tmp/mstar_uploads_<user>/` | Temporary directory for uploaded media. |

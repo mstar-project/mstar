@@ -106,21 +106,9 @@ def _repo_root() -> Path:
     return Path(mstar.__file__).resolve().parent.parent
 
 
-def _resolve_config(model: str, override: str | None) -> str:
-    if override:
-        p = Path(override)
-        if not p.exists():
-            sys.exit(f"error: --config path not found: {override}")
-        return str(p)
-    if model not in DEFAULT_CONFIGS:
-        avail = ", ".join(sorted(DEFAULT_CONFIGS))
-        sys.exit(f"error: unknown model {model!r}. Known models: {avail}\n"
-                 f"       (or pass --config <path.yaml> for a custom deployment)")
-    name = DEFAULT_CONFIGS[model]
-    # A pip install ships the default configs as package data under
-    # mstar/default_configs/; find them there first so `mstar serve <model>`
-    # works without a checkout. (A source checkout has only the marker there
-    # and falls through to the repo configs/ below.)
+def _shipped_config(name: str) -> str | None:
+    """Where this install has the repo config ``name``: package data under
+    mstar/default_configs/ in a pip install, configs/ in a checkout."""
     try:
         from importlib.resources import files
         packaged = files("mstar.default_configs") / name
@@ -128,10 +116,29 @@ def _resolve_config(model: str, override: str | None) -> str:
             return str(packaged)
     except (ModuleNotFoundError, FileNotFoundError, TypeError):
         pass
-    # Repo checkout: <repo>/configs/.
     candidate = _repo_root() / "configs" / name
-    if candidate.exists():
-        return str(candidate)
+    return str(candidate) if candidate.exists() else None
+
+
+def _resolve_config(model: str, override: str | None) -> str:
+    if override:
+        p = Path(override)
+        if p.exists():
+            return str(p)
+        # The docs name a repo config as configs/<name>.yaml, which a pip install has only as package data.
+        shipped = _shipped_config(p.name) if p.parent in (Path("configs"), Path(".")) else None
+        if shipped is None:
+            sys.exit(f"error: --config path not found: {override}")
+        return shipped
+    if model not in DEFAULT_CONFIGS:
+        avail = ", ".join(sorted(DEFAULT_CONFIGS))
+        sys.exit(f"error: unknown model {model!r}. Known models: {avail}\n"
+                 f"       (or pass --config <path.yaml> for a custom deployment)")
+    name = DEFAULT_CONFIGS[model]
+    shipped = _shipped_config(name)
+    if shipped is not None:
+        return shipped
+    candidate = _repo_root() / "configs" / name
     # Fall back to a CWD-relative configs/ (e.g. running from a checkout).
     cwd_candidate = Path("configs") / name
     if cwd_candidate.exists():
