@@ -733,3 +733,30 @@ def test_moe_decode_entries_are_per_pair_rows_then_the_grouped_star_row(rows, ma
     with pytest.raises(ValueError, match=match):
         registry.get_op("moe_decode").check_rows(entry.rows, "t")
         decode._from_entry(entry)
+
+
+@pytest.mark.parametrize(("smem", "expected"), [
+    (64 * 1024, 2),    # gfx942 (64 KiB LDS)
+    (99 * 1024, 8),    # Ada sm_89 / Ampere sm_86 / Blackwell sm_120 (99 KiB) stays uncapped
+    (128 * 1024, 8),   # >=128 KiB stays uncapped
+    (160 * 1024, 8),   # gfx950 (160 KiB LDS)
+    (228 * 1024, 8),   # H100/H200
+    (None, 8),         # CPU / unknown
+])
+def test_stages_that_fit_and_max_fp8_stages(monkeypatch, smem, expected):
+    from types import SimpleNamespace
+
+    from mstar import platforms
+    from mstar.kernels.stages import max_fp8_stages, stages_that_fit
+
+    assert stages_that_fit(64 * 1024, 28 * 1024, want=3, fixed_bytes=4 * 1024) == 2
+    assert stages_that_fit(64 * 1024, 32 * 1024, want=3, fixed_bytes=8 * 1024) == 1
+    assert stages_that_fit(99 * 1024, 28 * 1024, want=3, fixed_bytes=4 * 1024) == 3
+    assert stages_that_fit(99 * 1024, 32 * 1024, want=3, fixed_bytes=8 * 1024) == 2
+    assert stages_that_fit(None, 32 * 1024, want=3, fixed_bytes=8 * 1024) == 3
+
+    monkeypatch.setattr(
+        platforms, "resolve_platform",
+        lambda: SimpleNamespace(max_shared_mem_per_block=lambda device=None: smem),
+    )
+    assert max_fp8_stages(torch.device("cuda", 0)) == expected

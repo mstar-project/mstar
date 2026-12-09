@@ -37,6 +37,7 @@ logger = logging.getLogger(__name__)
 _OP_MODULES = {
     "moe_gemm": "mstar.utils.fused_moe.kernels",
     "moe_decode": "mstar.utils.fused_moe.decode",
+    "moe_fp8": "mstar.utils.fused_moe.prefill",
     "fp8_linear": "mstar.utils.dense_fp8",
     "ragged_attention": "mstar.engine.resources.attn.ragged.kernels",
 }

@@ -88,6 +88,38 @@ class Fp8BlockQuantConfig:
         )
 
 
+def check_e4m3fn_no_nan(weight: torch.Tensor) -> None:
+    """Raise ``ValueError`` if ``weight`` (a ``uint8`` container of e4m3fn bytes) contains any
+    e4m3fn NaN byte (``0x7f`` or ``0xff``), which would decode as finite +-240 in e4m3fnuz."""
+    assert weight.dtype == torch.uint8, weight.dtype
+    for chunk in weight.view(weight.shape[0], -1).split(16):  # 16 experts' mask at a time
+        if ((chunk & 0x7F) == 0x7F).any():
+            raise ValueError(
+                "e4m3fn_to_e4m3fnuz_: weight contains e4m3fn NaN byte(s) (0x7f/0xff), "
+                "which would silently become finite values in e4m3fnuz"
+            )
+
+
+def e4m3fn_to_e4m3fnuz_(
+    weight: torch.Tensor, scale_inv: torch.Tensor, *, check_nan: bool = True,
+) -> None:
+    """Re-express block-scale e4m3fn bytes (a ``uint8`` container) as e4m3fnuz, in place: the
+    same bits are half the value in FNUZ (exponent bias 8, not 7), so the scales double, which
+    is exact; 0x80 (-0 in e4m3fn, NaN in FNUZ) becomes 0.
+
+    When ``check_nan`` is True (default), raises ``ValueError`` before mutating if any e4m3fn
+    NaN byte (0x7f or 0xff) is present. Multi-tensor callers can run :func:`check_e4m3fn_no_nan`
+    across every tensor first and then pass ``check_nan=False`` so conversion is atomic across
+    the whole block without scanning twice.
+    """
+    assert weight.dtype == torch.uint8, weight.dtype
+    if check_nan:
+        check_e4m3fn_no_nan(weight)
+    for chunk in weight.view(weight.shape[0], -1).split(16):  # 16 experts' mask at a time
+        chunk.masked_fill_(chunk == 0x80, 0)
+    scale_inv.mul_(2)
+
+
 def dequantize_fp8_block_weight(
     weight_fp8: torch.Tensor,
     scale_inv: torch.Tensor,

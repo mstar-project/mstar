@@ -1,6 +1,8 @@
 """The shared prefill fp8 MoE path (fused_moe.prefill) against the fused_experts_fp8 runner:
 same kernels, other tiles, so the outputs must be identical. The SwiGLU switch on any host,
 the rest on CUDA + triton."""
+import json
+
 import pytest
 import torch
 
@@ -105,11 +107,88 @@ def test_down_kernel_takes_two_k_groups(inter, calls, monkeypatch):
 
 
 def test_tiles_keep_the_runner_rows():
-    small, _ = prefill.tiles(288, 288, 128)
-    large, down = prefill.tiles(289, 288, 128)
+    small = prefill.tiles(288, 288, 128).gate_up
+    large, down, _ = prefill.tiles(289, 288, 128)
     assert small["BLOCK_SIZE_M"] == 16 and large["BLOCK_SIZE_M"] == 64
     # both GEMMs read one alignment, so they share its tile rows
     assert down["BLOCK_SIZE_M"] == large["BLOCK_SIZE_M"] and large["BLOCK_SIZE_K"] == 128
+
+
+FLASH = {"H": 4096, "E": 288, "I": 256, "K": 8}
+ROW = {"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 32, "GROUP_SIZE_M": 1, "num_warps": 2, "num_stages": 2,
+       "down": {"BN": 64, "SPLIT": 32, "num_warps": 4, "STAGES": 2}}
+
+
+@pytest.fixture
+def moe_fp8_table(tmp_path, monkeypatch):
+    """Lookups on a fake GPU ("Test GPU", gfx000) that read one moe_fp8 table from tmp_path:
+    call it with the entry's rows."""
+    from mstar.kernels import DeviceKey, registry, table
+
+    monkeypatch.setenv(table.TABLES_ENV, str(tmp_path))
+    monkeypatch.setattr(table, "TABLE_DIR", tmp_path / "package")
+    monkeypatch.setattr(registry, "device_key", lambda device: DeviceKey("Test GPU", "gfx000"))
+    registry.reset_lookups()
+
+    def write(rows, dtype="float8_e4m3fnuz", shape=FLASH):
+        path = tmp_path / "moe_fp8" / "Test_GPU.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"format": 2, "op": "moe_fp8", "entries": [
+            {"dtype": dtype, "shape": shape, "rows": rows,
+             "provenance": {"device": "Test GPU", "date": "2026-12-01", "harness": "test"}}]}))
+        registry.reset_lookups()
+    yield write
+    registry.reset_lookups()
+
+
+def _tiles(m, fp8_dtype=torch.float8_e4m3fnuz, inter=256):
+    return prefill.tiles(m, FLASH["E"], 128, hidden=FLASH["H"], inter=inter, top_k=FLASH["K"],
+                         fp8_dtype=fp8_dtype, device=torch.device("cuda", 0))
+
+
+def test_tiles_take_the_table_row_of_the_shape_and_format(moe_fp8_table):
+    star = {**ROW, "BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 256, "down": {**ROW["down"], "SPLIT": 4}}
+    moe_fp8_table({"8": {"impl": "triton", "config": ROW}, "*": {"impl": "triton", "config": star}})
+    up, down, pair = _tiles(8)
+    assert up == {k: v for k, v in ROW.items() if k != "down"} | {"BLOCK_SIZE_K": 128}
+    assert down == up and pair == ROW["down"]
+    assert _tiles(9).gate_up["BLOCK_SIZE_N"] == 256 and _tiles(9).down_pair["SPLIT"] == 4
+    # the checkpoint's format, another intermediate or no device: the built-in tiles
+    builtin = prefill.tiles(8, FLASH["E"], 128)
+    assert _tiles(8, torch.float8_e4m3fn) == builtin
+    assert _tiles(8, inter=384) == builtin
+    assert prefill.tiles(8, FLASH["E"], 128, hidden=4096, inter=256, top_k=8) == builtin
+
+
+@pytest.mark.parametrize("row", [
+    {**ROW, "down": {"BN": 64, "SPLIT": 128, "num_warps": 4, "STAGES": 2}},  # 4096 / 128 < 64: skips columns
+    {**ROW, "down": {"BN": 64, "SPLIT": 4, "num_warps": 4}},
+    {**ROW, "down": {"BN": 64, "SPLIT": 4, "num_warps": 4, "STAGES": 2, "BLOCK_SIZE_N": 64}},
+    {k: v for k, v in ROW.items() if k != "num_stages"},
+    {**ROW, "BLOCK_SIZE_K": 64},
+])
+def test_a_row_the_kernels_cant_take_is_refused(moe_fp8_table, row):
+    moe_fp8_table({"*": {"impl": "triton", "config": row}})
+    with pytest.raises(ValueError, match="down tiles"):
+        _tiles(1)
+    # HIP options ride along
+    moe_fp8_table({"*": {"impl": "triton", "config": {**ROW, "waves_per_eu": 2, "down": {
+        **ROW["down"], "matrix_instr_nonkdim": 16}}}})
+    assert _tiles(1).gate_up["waves_per_eu"] == 2 and _tiles(1).down_pair["matrix_instr_nonkdim"] == 16
+
+
+def test_shipped_moe_fp8_tables_parse_and_fit():
+    """Every shipped row reaches launches the kernels accept, HIP options in AMD tables only."""
+    from mstar.kernels import table
+
+    hip = {"waves_per_eu", "matrix_instr_nonkdim", "kpack"}
+    paths = sorted((table.TABLE_DIR / "moe_fp8").glob("*.json"))
+    for path in paths:
+        for entry in table.load_table(path, "moe_fp8"):
+            prefill.MOE_FP8.check_rows(entry.rows, entry.source)
+            for up, down in prefill.row_configs(entry):
+                assert not (hip & {*up, *down}) or path.stem.startswith(("AMD_", "gfx")), path.stem
+                assert up["BLOCK_SIZE_M"] in (16, 32, 64, 128) and "BLOCK_SIZE_K" not in up
 
 
 def test_one_opaque_op_to_dynamo():
@@ -152,4 +231,4 @@ def test_a_strided_shared_output_is_refused():
     shared = torch.zeros(4, 512, dtype=torch.bfloat16)[:, :256]
     with pytest.raises(AssertionError):
         prefill._experts(x, w13, w2, s13, s2, torch.ones(4, 1), torch.zeros(4, 1, dtype=torch.int64),
-                         (128, 128), None, shared)
+                         (128, 128), None, shared, torch.float8_e4m3fn)
