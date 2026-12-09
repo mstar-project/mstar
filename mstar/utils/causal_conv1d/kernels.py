@@ -824,6 +824,7 @@ def _causal_conv1d_update_kernel(
     bias_ptr,
     conv_state_ptr,
     conv_state_indices_ptr,
+    write_indices_ptr,
     num_accepted_tokens_ptr,
     query_start_loc_ptr,  # (batch + 1)
     block_idx_last_scheduled_token,  # (batch,)
@@ -845,6 +846,7 @@ def _causal_conv1d_update_kernel(
     stride_conv_state_dim: tl.constexpr,
     stride_conv_state_tok: tl.constexpr,
     stride_state_indices: tl.constexpr,
+    stride_write_indices: tl.constexpr,
     stride_o_seq: tl.constexpr,
     stride_o_dim: tl.constexpr,
     stride_o_token: tl.int64,
@@ -862,6 +864,7 @@ def _causal_conv1d_update_kernel(
     BLOCK_N: tl.constexpr,
     launch_pdl: tl.constexpr,
     UPDATE_STATE: tl.constexpr,
+    HAS_WRITE_INDICES: tl.constexpr,
 ):
     if launch_pdl:
         tl.extra.cuda.gdc_wait()
@@ -1001,9 +1004,14 @@ def _causal_conv1d_update_kernel(
 
     # Get the state from the initial_state_idx
     # cache_idx
-    conv_states_offset = tl.load(
-        conv_state_indices_ptr + idx_seq * stride_state_indices + current_last_index
-    ).to(tl.int64)
+    if HAS_WRITE_INDICES:
+        conv_states_offset = tl.load(
+            write_indices_ptr + idx_seq * stride_write_indices + current_last_index
+        ).to(tl.int64)
+    else:
+        conv_states_offset = tl.load(
+            conv_state_indices_ptr + idx_seq * stride_state_indices + current_last_index
+        ).to(tl.int64)
     conv_state_ptrs_target = (
         conv_state_ptr
         + (conv_states_offset * stride_conv_state_seq)  # Offset from seq
@@ -1156,10 +1164,11 @@ def _causal_conv1d_update_kernel(
 
 @triton.jit
 def _causal_conv1d_decode_kernel(
-    x_ptr, w_ptr, bias_ptr, state_ptr, slots_ptr,
+    x_ptr, w_ptr, bias_ptr, state_ptr, slots_ptr, write_slots_ptr,
     dim, stride_x_row, stride_w_dim, stride_w_width, stride_state_slot, stride_state_dim, stride_state_tok,
-    stride_slots, null_slot,
+    stride_slots, stride_write_slots, null_slot,
     HAS_BIAS: tl.constexpr, SILU_ACTIVATION: tl.constexpr, BLOCK_N: tl.constexpr,
+    HAS_WRITE_INDICES: tl.constexpr,
 ):
     row = tl.program_id(0)
     cols = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
@@ -1182,9 +1191,14 @@ def _causal_conv1d_decode_kernel(
     acc += col1 * tl.load(w + stride_w_width, mask=mask, other=0.0)
     acc += col2 * tl.load(w + 2 * stride_w_width, mask=mask, other=0.0)
     acc += x * tl.load(w + 3 * stride_w_width, mask=mask, other=0.0)
-    tl.store(state, col1, mask=mask)
-    tl.store(state + stride_state_tok, col2, mask=mask)
-    tl.store(state + 2 * stride_state_tok, x, mask=mask)
+    if HAS_WRITE_INDICES:
+        write_slot = tl.load(write_slots_ptr + row * stride_write_slots).to(tl.int64)
+        dst = state_ptr + write_slot * stride_state_slot + cols * stride_state_dim
+    else:
+        dst = state
+    tl.store(dst, col1, mask=mask)
+    tl.store(dst + stride_state_tok, col2, mask=mask)
+    tl.store(dst + 2 * stride_state_tok, x, mask=mask)
     if SILU_ACTIVATION:
         acc = acc / (1 + tl.exp(-acc))
     tl.store(x_ptrs, acc, mask=mask)
@@ -1215,6 +1229,7 @@ def _causal_conv1d_decode(
     activation: str | None,
     conv_state_indices: torch.Tensor,
     null_block_id: int,
+    write_indices: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Private single-token width-4 ROCm decode launcher for ``causal_conv1d_update``.
 
@@ -1225,10 +1240,14 @@ def _causal_conv1d_decode(
     block_n = 256
     _causal_conv1d_decode_kernel[(rows, triton.cdiv(dim, block_n))](
         x, weight, bias, conv_state, conv_state_indices,
+        write_indices if write_indices is not None else conv_state_indices,
         dim, x.stride(0), weight.stride(0), weight.stride(1),
         conv_state.stride(0), conv_state.stride(1), conv_state.stride(2),
-        conv_state_indices.stride(0), null_block_id,
+        conv_state_indices.stride(0),
+        write_indices.stride(0) if write_indices is not None else 0,
+        null_block_id,
         HAS_BIAS=bias is not None, SILU_ACTIVATION=activation in ("silu", "swish"), BLOCK_N=block_n,
+        HAS_WRITE_INDICES=write_indices is not None,
         num_warps=4,
     )
     return x
@@ -1250,6 +1269,7 @@ def causal_conv1d_update(
     validate_data=False,
     out: torch.Tensor | None = None,
     update_state: bool = True,
+    write_indices: torch.Tensor | None = None,
 ):
     """
     x: Input tensor which can take the following shapes:
@@ -1298,6 +1318,7 @@ def causal_conv1d_update(
         return cpu.causal_conv1d_update(
             x, conv_state, weight, bias, activation, conv_state_indices, null_block_id, out,
             query_start_loc=query_start_loc, num_accepted_tokens=num_accepted_tokens, update_state=update_state,
+            write_indices=write_indices,
         )
     if validate_data:
         assert null_block_id is not None
@@ -1327,6 +1348,7 @@ def causal_conv1d_update(
             activation=activation,
             conv_state_indices=conv_state_indices,
             null_block_id=null_block_id,
+            write_indices=write_indices,
         )
 
     original_x_dtype = x.dtype
@@ -1369,6 +1391,10 @@ def causal_conv1d_update(
             assert batch == conv_state_indices.shape[0], (
                 f"ERROR: conv_state_indices should have shape ({batch},*) but got {conv_state_indices.shape}"
             )
+        if write_indices is not None:
+            assert batch == write_indices.shape[0], (
+                f"ERROR: write_indices should have shape ({batch},*) but got {write_indices.shape}"
+            )
 
         assert num_cache_lines >= batch
         assert weight.stride(1) == 1  # Need this
@@ -1390,6 +1416,9 @@ def causal_conv1d_update(
     stride_state_indices = (
         conv_state_indices.stride(0) if conv_state_indices is not None else 0
     )
+    stride_write_indices = (
+        write_indices.stride(0) if write_indices is not None else 0
+    )
     if num_accepted_tokens is not None:
         state_len = width - 1 + (seqlen - 1)  # effective state_len needed
     else:
@@ -1409,6 +1438,7 @@ def causal_conv1d_update(
         bias,
         conv_state,
         conv_state_indices,
+        write_indices if write_indices is not None else conv_state_indices,
         num_accepted_tokens,
         query_start_loc,
         block_idx_last_scheduled_token,
@@ -1430,6 +1460,7 @@ def causal_conv1d_update(
         stride_istate_dim,
         stride_istate_token,
         stride_state_indices,
+        stride_write_indices,
         stride_o_seq,
         stride_o_dim,
         stride_o_token,
@@ -1447,6 +1478,7 @@ def causal_conv1d_update(
         BLOCK_N=256,
         launch_pdl=_supports_pdl(),
         UPDATE_STATE=update_state,
+        HAS_WRITE_INDICES=write_indices is not None,
     )
     if unsqueeze:
         out = out.squeeze(-1)

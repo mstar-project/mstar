@@ -30,7 +30,7 @@ from mstar.engine.resources.linear_attn.config import (
     LinearSpExchange,
 )
 from mstar.engine.resources.recurrent.config import DeltaNetGeometry, Mamba2Geometry
-from mstar.engine.resources.recurrent.pool import RecurrentAddressing
+from mstar.engine.resources.recurrent.pool import RecurrentAddressing, RecurrentStatePool
 from mstar.engine.resources.sequence_shard import (
     ConvHalo,
     SeqRange,
@@ -255,7 +255,21 @@ class LinearAttnManager(AttentionResource):
             keys.add(self._shard_key)
         return keys
 
+    # Whether this manager's decode path reads one twin slot and writes the other.
+    _supports_twin_slots: bool = False
+
+    def _writes_twins_for(self, step, ctx: StepContext) -> bool:
+        """Whether this consumer writes out-of-place twin slots for ``step``/``ctx``."""
+        return False
+
     def bind_dependencies(self, resources: Mapping[str, Resource]) -> None:
+        pool = resources.get(self._pool_key)
+        if isinstance(pool, RecurrentStatePool) and pool.config.twin_slots:
+            if not self._supports_twin_slots:
+                raise ValueError(
+                    f"{self._pool_key!r} declares twin_slots, but {type(self).__name__} updates slots in place"
+                )
+            pool.enable_twins(type(self).__name__, writes_twins=self._writes_twins_for)
         if self._shard_key is None or not resources[self._shard_key].can_split:
             return
         self._shard = resources[self._shard_key]

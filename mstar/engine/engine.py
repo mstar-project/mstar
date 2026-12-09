@@ -1637,6 +1637,8 @@ class Engine:
         for key, spec in specs_by_key.items():
             if key in self._resources and spec.depends_on() <= self._resources.keys():
                 self._resources[key].bind_dependencies({dep: self._resources[dep] for dep in spec.depends_on()})
+        for resource in self._resources.values():
+            resource.post_bind_validate()
         for key, resource in self._resources.items():
             if key not in opened:
                 resource.close_prefix_cache()

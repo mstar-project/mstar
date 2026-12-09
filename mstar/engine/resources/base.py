@@ -347,6 +347,10 @@ class Resource(ResidentHooks, ABC):
         """The live resources this one's spec names in `depends_on`, once all are built."""
         return
 
+    def post_bind_validate(self) -> None:
+        """Validate invariants that depend on every consumer having run ``bind_dependencies``."""
+        return
+
     def resolve_cached_prefix(
         self, rid: str, node_name: str, graph_walk: str, inputs: Any,
     ) -> CachedPrefix | None:

@@ -91,6 +91,21 @@ def _advance_column_kernel(
     tl.store(store_ptr + cell, tl.load(store_ptr + cell) + tl.where(slot != TRASH, by, 0))
 
 
+@triton.jit
+def _swap_columns_kernel(
+    slots_ptr, store_ptr, STRIDE: tl.constexpr, COL_A: tl.constexpr, COL_B: tl.constexpr, TRASH: tl.constexpr,
+):
+    i = tl.program_id(0)
+    slot = tl.load(slots_ptr + i)
+    if slot != TRASH:
+        cell_a = slot * STRIDE + COL_A
+        cell_b = slot * STRIDE + COL_B
+        a = tl.load(store_ptr + cell_a)
+        b = tl.load(store_ptr + cell_b)
+        tl.store(store_ptr + cell_a, b)
+        tl.store(store_ptr + cell_b, a)
+
+
 def scatter_cells(store: torch.Tensor, cells: torch.Tensor) -> None:
     """``store[cells[0]] = cells[1]``."""
     if store.is_cuda:
@@ -134,6 +149,25 @@ def advance_column(
         cells = slots * stride + col
         live = slots != TRASH_SLOT
         store.index_copy_(0, cells, store.index_select(0, cells) + (live if by is None else torch.where(live, by, 0)))
+
+
+def swap_columns(
+    store: torch.Tensor, slots: torch.Tensor, stride: int, col_a: int, col_b: int,
+) -> None:
+    """Swap ``store[slots[i], col_a]`` and ``store[slots[i], col_b]`` for every non-trash row."""
+    if store.is_cuda:
+        _swap_columns_kernel[(slots.numel(),)](
+            slots, store, STRIDE=stride, COL_A=col_a, COL_B=col_b, TRASH=TRASH_SLOT, num_warps=1,
+        )
+    else:
+        live_slots = slots[slots != TRASH_SLOT].long()
+        if live_slots.numel():
+            cells_a = live_slots * stride + col_a
+            cells_b = live_slots * stride + col_b
+            vals_a = store.index_select(0, cells_a).clone()
+            vals_b = store.index_select(0, cells_b).clone()
+            store.index_copy_(0, cells_a, vals_b)
+            store.index_copy_(0, cells_b, vals_a)
 
 
 class ResidentTable:

@@ -112,3 +112,30 @@ def test_captured_replay_matches_eager_steps():
         graph.replay()
         torch.cuda.synchronize()
         assert torch.equal(x1, buf) and torch.equal(s1, s2)
+
+
+def test_write_indices_decode_kernel_matches_general_bit_equal():
+    rows, dim = 16, 6144
+    g = torch.Generator(device=DEV).manual_seed(17)
+    wide = torch.randn(rows, dim, device=DEV, generator=g).to(DT)
+    state = torch.randn(2 * rows + 3, dim, 3, device=DEV, generator=g).to(DT)
+    weight = (torch.randn(dim, 4, device=DEV, generator=g) * 0.5).to(DT)
+    bias = (torch.randn(dim, device=DEV, generator=g) * 0.1).to(DT)
+    read_slots = torch.arange(1, rows + 1, device=DEV, dtype=torch.int32)
+    write_slots = torch.arange(rows + 1, 2 * rows + 1, device=DEV, dtype=torch.int32)
+    read_slots[[2, 11]] = 0
+    write_slots[[2, 11]] = 0
+
+    x1, s1 = wide.clone(), state.clone()
+    x2, s2 = wide.clone(), state.clone()
+    common = dict(
+        bias=bias, activation="silu",
+        conv_state_indices=read_slots, write_indices=write_slots, null_block_id=0,
+    )
+    _general_update(x1, s1, weight, **common)
+    causal_conv1d_update(x2, s2, weight, **common)
+    torch.cuda.synchronize()
+    assert torch.equal(x1, x2) and torch.equal(s1, s2)
+    # Read slots and null slot remain untouched
+    assert torch.equal(s2[read_slots], state[read_slots])
+    assert torch.equal(s2[0], state[0])

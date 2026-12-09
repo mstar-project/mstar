@@ -212,3 +212,42 @@ def test_decode_launcher_is_private():
     assert "causal_conv1d_decode" not in conv_pkg.__all__
     assert not hasattr(conv_pkg, "causal_conv1d_decode")
     assert hasattr(conv_kernels, "_causal_conv1d_decode")
+
+
+def test_write_indices_uses_decode_kernel_on_rocm_and_general_on_cuda(monkeypatch, recorders):
+    """Twin-slot decode passes write_indices != conv_state_indices: ROCm keeps the fast
+    width-4 decode kernel with HAS_WRITE_INDICES=True, while CUDA stays on the general
+    update kernel with launch_pdl=True."""
+    decode_rec, general_rec = recorders
+    x, state, weight, bias, slots = _meta_operands(rows=2, dim=512)
+    write_slots = torch.empty((2,), dtype=torch.int32, device="meta")
+
+    monkeypatch.setattr(conv_kernels, "current_platform", RocmPlatform())
+    conv_kernels._use_decode_kernel.cache_clear()
+    causal_conv1d_update(
+        x, state, weight, bias=bias, activation="silu",
+        conv_state_indices=slots, null_block_id=0, write_indices=None,
+    )
+    assert len(decode_rec.calls) == 1 and len(general_rec.calls) == 0
+    assert decode_rec.calls[-1]["kwargs"]["HAS_WRITE_INDICES"] is False
+
+    causal_conv1d_update(
+        x, state, weight, bias=bias, activation="silu",
+        conv_state_indices=slots, null_block_id=0, write_indices=write_slots,
+    )
+    assert len(decode_rec.calls) == 2 and len(general_rec.calls) == 0
+    assert decode_rec.calls[-1]["kwargs"]["HAS_WRITE_INDICES"] is True
+    assert decode_rec.calls[-1]["args"][5] is write_slots
+
+    cuda = CudaPlatform()
+    monkeypatch.setattr(cuda, "cuda_capability", lambda device=None: (9, 0))
+    monkeypatch.setattr(conv_kernels, "current_platform", cuda)
+    conv_kernels._use_decode_kernel.cache_clear()
+    conv_kernels._supports_pdl.cache_clear()
+    causal_conv1d_update(
+        x, state, weight, bias=bias, activation="silu",
+        conv_state_indices=slots, null_block_id=0, write_indices=write_slots,
+    )
+    assert len(decode_rec.calls) == 2 and len(general_rec.calls) == 1
+    assert general_rec.calls[0]["kwargs"]["HAS_WRITE_INDICES"] is True
+    assert general_rec.calls[0]["kwargs"]["launch_pdl"] is True
