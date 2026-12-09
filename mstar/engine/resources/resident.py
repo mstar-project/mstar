@@ -395,7 +395,12 @@ class ResidentPlanner:
         return sorted((b for b in self._streams if b.graph_walk == walk and b not in self.host_plan_free), key=repr)
 
     def verify_ahead_refusals(self) -> list[str]:
-        """Reasons any resource refuses lag-2 asynchronous verify plan-ahead."""
+        """Reasons any resource refuses lag-2 asynchronous verify plan-ahead.
+
+        Collected unconditionally over every owner in this planner regardless of
+        which walk a resource serves, so an unvalidated backend (such as AITER)
+        refuses lag-2 anywhere on the planner until validated.
+        """
         return [
             f"resource {key!r}: {reason}"
             for key, resource in zip(self._keys, self._owners, strict=True)

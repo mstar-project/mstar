@@ -30,6 +30,13 @@ from mstar.engine.resources.attn.config import AttentionStep  # noqa: E402
 from mstar.engine.resources.kv import manager as kv_manager  # noqa: E402
 from mstar.engine.resources.kv.config import KVReqConfig, KVStep, PagedKVConfig  # noqa: E402
 from mstar.engine.resources.kv.manager import KVManager  # noqa: E402
+from mstar.engine.resources.kv.plan import (  # noqa: E402
+    SINK_PAGE,
+    KVPlanOutput,
+    KVPlanOutputs,
+    SequenceView,
+    build_paged_indptrs,
+)
 from mstar.engine.resources.resident import ResidentPlanner  # noqa: E402
 from mstar.engine.resources.resident_hooks import ANY_REPEATS, ResidentHooks  # noqa: E402
 from mstar.engine.resources.step import BucketKey, Segment, SlotLease, StepContext, SubmoduleStep  # noqa: E402
@@ -48,7 +55,11 @@ def stub_aiter_and_kv_transfer(monkeypatch):
     monkeypatch.setattr(
         kv_manager,
         "KVTransferManager",
-        lambda *a, **kw: SimpleNamespace(get_kv_transfer_info=lambda **kw: None, cleanup=lambda: None),
+        lambda *a, **kw: SimpleNamespace(
+            get_kv_transfer_info=lambda **kw: None,
+            cleanup=lambda: None,
+            remove_request=lambda *a, **kw: None,
+        ),
     )
 
 
@@ -187,7 +198,9 @@ def test_paged_resident_decode_gathers_lengths_and_pages_across_page_crossings(m
         assert call["seqused_k"] == [n + step_idx for n in init_lens]
         for row, rid in enumerate(real_rids):
             pages = kv._streams[rid]["main"].page_indices
-            assert call["block_table"][row][: len(pages)] == list(pages)
+            n_live = (call["seqused_k"][row] + PAGE - 1) // PAGE
+            assert call["block_table"][row][:n_live] == list(pages[:n_live])
+            assert all(p == SINK_PAGE for p in call["block_table"][row][n_live:])
 
     assert stager_calls == 0, "host-plan-free decode replays must not stage attention plans on host"
 
@@ -238,11 +251,13 @@ def test_paged_resident_verify_span_3_full_and_partial_acceptance(monkeypatch):
 
         call = recorded[-1]
         assert call["cu_seqlens_q"] == [0, span, 2 * span]
-        assert call["max_seqlen_q"] == span
+        assert call["max_seqlen_q"] == 2 * span
         assert call["seqused_k"] == [n + span for n in lens]
         for row, rid in enumerate(real_rids):
             pages = kv._streams[rid]["main"].page_indices
-            assert call["block_table"][row][: len(pages)] == list(pages)
+            n_live = (call["seqused_k"][row] + PAGE - 1) // PAGE
+            assert call["block_table"][row][:n_live] == list(pages[:n_live])
+            assert all(p == SINK_PAGE for p in call["block_table"][row][n_live:])
 
         for idx, (rid, kept) in enumerate(zip(real_rids, kept_vals, strict=True)):
             kv.correct_len(rid, "main", kept - span)
@@ -289,10 +304,105 @@ def test_paged_resident_decode_repeats_3_each_replay_sees_own_length(monkeypatch
         assert call["cu_seqlens_q"] == [0, 1, 2]
         for row, rid in enumerate(real_rids):
             pages = kv._streams[rid]["main"].page_indices
-            assert call["block_table"][row][: len(pages)] == list(pages)
+            n_live = (call["seqused_k"][row] + PAGE - 1) // PAGE
+            assert call["block_table"][row][:n_live] == list(pages[:n_live])
+            assert all(p == SINK_PAGE for p in call["block_table"][row][n_live:])
 
     kv.commit(step.steps["kv"], rctx)
     planner.commit(step, rctx)
+
+
+def test_captured_non_decode_bucket_keeps_static_max_q_across_layouts():
+    """A 2-row 6-token non-decode bucket must derive the same static max_seqlen_q (6)
+    for both uniform [0, 3, 6] and non-uniform [0, 2, 6] query layouts without crashing _check_kind."""
+    cfg, _ = _make_kv()
+    attn = AiterPagedAttentionManager("kv", CPU, torch.bfloat16, cfg)
+    bucket = BucketKey("decode", bs=2, num_tokens=6)
+    lease = SlotLease(slot=0, bucket=bucket)
+
+    def _plan(spans):
+        views = [
+            SequenceView(request_id=i, label="main", page_idxs=[i + 1], length=span, to_compute=span)
+            for i, span in enumerate(spans)
+        ]
+        ctx = StepContext(request_ids=[0, 1], graph_walk="decode", slot=0, capture=False, slot_lease=lease)
+        ctx.plan_results = {
+            "kv": KVPlanOutputs({"main": KVPlanOutput(cpu_indptrs=build_paged_indptrs(views, PAGE), views=views)})
+        }
+        attn.plan(AttentionStep(causal=True), ctx)
+        return attn._current_plans["main"]
+
+    uniform = _plan([3, 3])
+    assert uniform.cu_seqlens_q.tolist() == [0, 3, 6]
+    assert uniform.max_seqlen_q == 6
+
+    non_uniform = _plan([2, 4])
+    assert non_uniform.cu_seqlens_q.tolist() == [0, 2, 6]
+    assert non_uniform.max_seqlen_q == 6
+
+
+def test_paged_resident_gather_masks_poisoned_tail_pages_on_recycled_short_row(monkeypatch):
+    """Recycled long->short resident rows can leave stale page IDs past a short row's live
+    page count; _gather_resident_staged must mask every tail entry past num_pages to SINK_PAGE."""
+    recorded = _record_unified(monkeypatch)
+    cfg, kv = _make_kv(max_seq_len=128, max_num_pages=64, page_size=16)
+    attn = AiterPagedAttentionManager("kv", CPU, torch.bfloat16, cfg)
+    planner, bucket, lease, captured = _capture_paged(kv, attn, bs=2, span=1)
+    assert bucket in planner.host_plan_free
+
+    # Run a long request (50 tokens -> 4 pages) in slot row 0, then release it and recycle
+    # the resident slot for a short request (5 tokens -> 1 page), poisoning stale tail columns.
+    _prefill_kv(kv, 1, 50)
+    _prefill_kv(kv, 2, 20)
+    q = torch.zeros(2, cfg.num_qo_heads, cfg.head_dim, dtype=torch.bfloat16)
+    layer = kv.layer_view(0)
+
+    def _run_step(rids):
+        segs = tuple(Segment(rid, "main", 1) for rid in rids)
+        step = SubmoduleStep(
+            segments=segs,
+            steps={"kv": KVStep(segments=segs), "attn": AttentionStep(segments=segs, causal=True)},
+        )
+        rctx = StepContext(
+            request_ids=rids, graph_walk="decode", slot=0, capture=False, slot_lease=lease, resident=planner,
+        )
+        assert kv.admit(step.steps["kv"], rctx).ok
+        planner.plan(step, rctx)
+        kv.plan(step.steps["kv"], rctx)
+        attn.plan(step.steps["attn"], rctx)
+        planner.flush(rctx.resident_plan)
+        planner.gather(captured)
+        attn.run(q, "main", layer)
+        planner.commit_in_graph(captured)
+        kv.commit(step.steps["kv"], rctx)
+        planner.commit(step, rctx)
+        return rctx.resident_plan
+
+    long_plan = _run_step([1, 2])
+    recycled_slot = int(long_plan.slots[0])
+
+    # Release rid 1 and poison the resident block table tail for that slot.
+    planner.release(1)
+    kv.remove_request(1)
+    table = captured.block_tables["kv"]
+    assert table.view is not None
+    table.view[recycled_slot, 1:].fill_(999)
+
+    # Short request (5 tokens + 1 decode token = 6 -> 1 page) takes the recycled slot.
+    _prefill_kv(kv, 3, 5)
+    short_plan = _run_step([3, 2])
+    assert int(short_plan.slots[0]) == recycled_slot
+    # Confirm the resident table itself still held poisoned tail entries after the short prefix write.
+    assert table.view[recycled_slot, 2].item() == 999
+
+    call = recorded[-1]
+    assert call["seqused_k"][0] == 6
+    live_pages = kv._streams[3]["main"].page_indices
+    assert len(live_pages) == 1
+    assert call["block_table"][0][:1] == list(live_pages)
+    assert all(p == SINK_PAGE for p in call["block_table"][0][1:]), (
+        f"stale page IDs leaked into staged tail: {call['block_table'][0]}"
+    )
 
 
 # --- AiterCrossManager resident planning (F1, F9, F10) ----------------------------
@@ -398,17 +508,27 @@ def test_cross_resident_non_host_plan_free_plans_without_attribute_error(query_s
         assert staged.block_table[row, : len(ctx_pages)].tolist() == list(ctx_pages)
 
 
-def test_cross_resident_appending_context_stream_is_host_planned():
-    """F9 regression: an appending context stream (span > 0) must mark the bucket host-planned
-    instead of attending one key short in resident_gather."""
-    _, _, _, planner, bucket, _, _ = _setup_cross(ctx_span=1, query_span=1)
+def test_cross_resident_appending_context_stream_is_host_planned_and_refuses_repeats():
+    """F9 / repeat-gate regression: an appending context stream (span > 0) must mark the bucket
+    host-planned and refuse repeats so replay 2+ cannot reuse stale context lengths/addresses."""
+    _, _, cross, planner, bucket, lease, _ = _setup_cross(ctx_span=1, query_span=1)
     assert bucket not in planner.host_plan_free
+    probe_ctx = StepContext(
+        request_ids=[100, 101], graph_walk="decode", slot=0, capture=False, slot_lease=lease, resident=planner,
+    )
+    assert cross.max_repeats(AttentionStep(causal=False), probe_ctx) == 1
+    walk_only_ctx = StepContext(request_ids=[100, 101], graph_walk="decode", slot=0, capture=False)
+    assert cross.max_repeats(AttentionStep(causal=False), walk_only_ctx) == 1
 
 
 def test_cross_resident_readonly_context_is_host_plan_free_and_clamps_padding(monkeypatch):
     recorded = _record_unified(monkeypatch)
     q_kv, ctx_kv, cross, planner, bucket, lease, captured = _setup_cross(ctx_span=0, query_span=1)
     assert bucket in planner.host_plan_free
+    probe_ctx = StepContext(
+        request_ids=[100, 101], graph_walk="decode", slot=0, capture=False, slot_lease=lease, resident=planner,
+    )
+    assert cross.max_repeats(AttentionStep(causal=False), probe_ctx) == ANY_REPEATS
 
     _prefill_kv(ctx_kv, 1, 25, label="context")
     q_kv.ingest_request(1, KVReqConfig())
@@ -494,7 +614,7 @@ def test_aiter_verify_refuses_lag2_plan_ahead_while_keeping_lag1_resident_verify
         assert run.lag == 1
 
 
-# --- F3 / F8: RewindRun ROCm event lifecycle (lag 1, piecewise, eager, lag 2) -----
+# --- F3 / F8: RewindRun ROCm event lifecycle (lag 1, eager, lag 2) --------------
 
 
 class _FakeEvent:
@@ -551,9 +671,9 @@ def _verify_ctx(rids, *, capture: bool = False, lease: SlotLease | None = None):
     [(RocmPlatform(), False), (CudaPlatform(), True)],
     ids=["rocm", "cuda"],
 )
-def test_rewind_run_event_recording_across_lag1_piecewise_eager_and_lag2(monkeypatch, platform, expect_external):
+def test_rewind_run_event_recording_across_lag1_eager_and_lag2(monkeypatch, platform, expect_external):
     """Verify RewindRun records events at commit on platforms without external capture events
-    (ROCm) and never during capture, across lag 1, piecewise, eager, and lag 2."""
+    (ROCm) and never during capture, across lag-1 leased replays, eager steps, and lag-2."""
     events = _install_fake_events(monkeypatch, platform)
     capturing = {"flag": False}
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
@@ -581,10 +701,10 @@ def test_rewind_run_event_recording_across_lag1_piecewise_eager_and_lag2(monkeyp
     run.commit(cap_ctx)
     assert slot_table.landed.records == (1 if expect_external else 0)
 
-    # 2. Lag-1 leased replay (and piecewise replay, which also passes a bucketed SlotLease):
+    # 2. Lag-1 leased replays (both whole-graph and piecewise pass a bucketed SlotLease):
     # Graph replay performs the D2H in-graph without Python calling settle; commit records on ROCm only.
     capturing["flag"] = False
-    for _ in range(2):  # once for whole-graph replay, once for piecewise replay
+    for _ in range(2):  # two consecutive leased replays
         before = slot_table.landed.records
         rep_ctx = _verify_ctx([1, 2], capture=False, lease=lease)
         run.begin(declared, segs, rep_ctx)

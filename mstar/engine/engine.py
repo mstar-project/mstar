@@ -1078,7 +1078,7 @@ class Engine:
             else:
                 if hosted := planner.host_planned(walk):
                     problems.append(f"its captures {hosted} still plan a resource on the host")
-                if refused := getattr(planner, "verify_ahead_refusals", lambda: ())():
+                if refused := planner.verify_ahead_refusals():
                     problems.extend(refused)
             if runner is None or runner.max_batch_size_for(walk) is None:
                 problems.append("a batch past its captures runs eager, on the host's lengths")

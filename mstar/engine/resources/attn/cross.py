@@ -163,7 +163,7 @@ class CrossAttentionManager(AttentionResource):
             # plan of a resident step may carry no views
             rids = ctx.padded_request_ids
             stream = ctx.resident_plan.writes.streams[self._query_kv_cache_name]
-            span = getattr(stream, "span", 1)
+            span = stream.span
             key = len(rids) if span == 1 else (len(rids), span)
             qo = self._resident_qo_indptr.get(key)
             if qo is None:
