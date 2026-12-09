@@ -487,7 +487,7 @@ def test_a_transcription_whose_decode_fails_in_the_frontend_answers_with_an_erro
         raise RuntimeError(f"Could not open input file: {path} ({SECRET})")
 
     monkeypatch.setattr(media_io, "decode_media_capped", ffmpeg_fails)
-    monkeypatch.setattr(media_limits, "ffmpeg_unavailable", lambda: "it failed to load")
+    monkeypatch.setattr(media_limits, "ffmpeg_unavailable", lambda *_args: "it failed to load")
     response = _openai_client(monkeypatch, "whisper_large", tmp_path).post(
         "/v1/audio/transcriptions", files={"file": ("lecture.flac", _corrupt_flac(40))},
     )

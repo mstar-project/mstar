@@ -1088,10 +1088,16 @@ def test_undecodable_upload_is_a_400(client_and_stub, monkeypatch):
 
     # the header reads fine, the payload does not: libsndfile and FFmpeg (torchcodec where it works,
     # else PyAV) both refuse it, and an FFmpeg decoder is there to refuse, so the file is the client's error
+    from mstar.model.components import media_io as model_media
+
     monkeypatch.setattr(serving_transcriptions.media_io, "read_soundfile_capped", refuse)
-    decoders = types.SimpleNamespace(AudioDecoder=object)
+    decoders = types.SimpleNamespace(AudioDecoder=object, VideoDecoder=object)
     monkeypatch.setitem(sys.modules, "torchcodec", types.SimpleNamespace(decoders=decoders))
     monkeypatch.setitem(sys.modules, "torchcodec.decoders", decoders)
+    monkeypatch.setattr(
+        model_media, "_decoders",
+        lambda: model_media._Decoders(model_media._TorchcodecAudio(), model_media._TorchcodecVideo()),
+    )
     monkeypatch.setattr(serving_transcriptions.media_io, "decode_media_capped", ffmpeg_refuses)
     data = {"model": "whisper_large", "long_form": "parallel"}
     r = _post(client, data, filename="long.wav", content=_wav_bytes(61))

@@ -263,6 +263,7 @@ def test_irfft_as_a_matmul_is_torch_irfft(n):
 @pytest.mark.parametrize("ffmpeg, error", [
     ("import fails", RuntimeError),  # older torchcodec without FFmpeg
     ("no libraries", RuntimeError),  # newer torchcodec without FFmpeg
+    ("video only", RuntimeError),    # video-only torchcodec FFmpeg and no PyAV
     ("loaded", ValueError),
     ("no version", ValueError),  # older torchcodec that imports
 ])
@@ -270,24 +271,35 @@ def test_a_decode_failure_blames_the_upload_only_where_ffmpeg_loads(monkeypatch,
     import sys
     import types
 
-    from mstar.model.components import audio_features
+    from mstar.model.components import audio_features, media_io
 
     def refuse(*args, **kwargs):
         raise RuntimeError("Invalid data found")
 
-    decoders = types.SimpleNamespace(AudioDecoder=object)
+    def audio_decoder(*args, **kwargs):
+        if ffmpeg == "video only":
+            raise RuntimeError("Invalid data found when processing input")
+        return types.SimpleNamespace(
+            get_all_samples=lambda: types.SimpleNamespace(data=torch.zeros(1, 1), sample_rate=16000),
+        )
+
+    decoders = types.SimpleNamespace(AudioDecoder=audio_decoder, VideoDecoder=object)
     torchcodec = types.SimpleNamespace(decoders=decoders)
-    if ffmpeg in ("no libraries", "loaded"):
+    if ffmpeg in ("no libraries", "video only", "loaded"):
         torchcodec.ffmpeg_major_version = None if ffmpeg == "no libraries" else 7
     monkeypatch.setitem(sys.modules, "torchcodec", torchcodec)
     monkeypatch.setitem(sys.modules, "torchcodec.decoders", None if ffmpeg == "import fails" else decoders)
     # without torchcodec's FFmpeg the decoder falls back to PyAV: no fallback here either
     monkeypatch.setitem(sys.modules, "av", None)
+    media_io._decoders.cache_clear()
     monkeypatch.setattr(audio_features, "_decode", refuse)
     upload = tmp_path / "x.m4a"
     upload.write_bytes(b"")
-    with pytest.raises(error):
-        load_speech_file(str(upload), 16_000, 10.0)
+    try:
+        with pytest.raises(error):
+            load_speech_file(str(upload), 16_000, 10.0)
+    finally:
+        media_io._decoders.cache_clear()
 
 
 def test_load_speech_file_blames_the_upload_only_for_decoding(monkeypatch, tmp_path):
@@ -303,7 +315,7 @@ def test_load_speech_file_blames_the_upload_only_for_decoding(monkeypatch, tmp_p
     upload.write_bytes(b"")
     path = str(upload)
     # the decoders ran and refused the file: the client's error
-    monkeypatch.setattr(media_limits, "ffmpeg_unavailable", lambda: None)
+    monkeypatch.setattr(media_limits, "ffmpeg_unavailable", lambda *_args: None)
     monkeypatch.setattr(audio_features, "_decode", raises(RuntimeError("Invalid data found")))
     with pytest.raises(ValueError):
         load_speech_file(path, 16_000, 10.0)
@@ -317,7 +329,7 @@ def test_load_speech_file_blames_the_upload_only_for_decoding(monkeypatch, tmp_p
     monkeypatch.setattr(audio_features, "_resample", raises(RuntimeError("can't allocate memory")))
     with pytest.raises(RuntimeError):
         load_speech_file(path, 16_000, 10.0)
-    monkeypatch.setattr(media_limits, "ffmpeg_unavailable", lambda: "it failed to load")
+    monkeypatch.setattr(media_limits, "ffmpeg_unavailable", lambda *_args: "it failed to load")
     monkeypatch.setattr(audio_features, "_decode", raises(RuntimeError("Could not load libtorchcodec")))
     with pytest.raises(RuntimeError):
         load_speech_file(path, 16_000, 10.0)

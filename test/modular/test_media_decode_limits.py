@@ -398,11 +398,11 @@ def test_the_installed_torchcodec_still_has_the_keyframe_index():
     assert callable(getattr(VideoDecoder, "_get_key_frame_indices", None))
 
 
-def _mp4(path, frames, side=64):
+def _mp4(path, frames, side=64, *, options=None):
     av = pytest.importorskip("av")
     import numpy as np
 
-    with av.open(str(path), "w") as out:
+    with av.open(str(path), "w", options=options) as out:
         stream = out.add_stream("mpeg4", rate=30)
         stream.width = stream.height = side
         stream.pix_fmt = "yuv420p"
@@ -517,7 +517,7 @@ def test_qwen3_omni_without_a_header_count_decodes_with_the_counting_reader(tmp_
     _media_io_with_torchcodec(monkeypatch)
     monkeypatch.setitem(sys.modules, "torchcodec.decoders", None)
 
-    mkv = _mp4(tmp_path / "clip.mkv", frames=10)
+    mkv = _mp4(tmp_path / "clip.mkv", frames=10, options={"live": "1"})
     assert probe_video(mkv) is None
     load_video = qwen3_omni_model.Qwen3OmniModel.load_video
     monkeypatch.setenv("MSTAR_MAX_VIDEO_PIXELS", str(64 * 64 * 4))
@@ -855,3 +855,393 @@ def test_a_16_bit_png_reads_as_uint8(tmp_path, color_type, channels):
         assert torch.equal(image, torch.from_numpy(np.asarray(Image.open(path).convert("RGB"))).permute(2, 0, 1))
     loaded = Model.load_image(None, path, "cpu").data
     assert 0.0 <= loaded.min() and loaded.max() <= 1.0
+
+
+def test_cosmos3_retries_pyav_on_torchcodec_clip_decode_error(tmp_path, monkeypatch):
+    """When torchcodec is selected for the process but refuses a specific clip,
+    Cosmos3 retries through PyAV with a fresh budget, while keeping missing
+    files, OOMs, budget refusals and missing-PyAV corrupt clips distinct."""
+    import errno
+    import os
+
+    from mstar.model.cosmos3.cosmos3_model import Cosmos3Model
+    from mstar.model.media_limits import UndecodableMediaError
+
+    clip = tmp_path / "clip.mp4"
+    clip.write_bytes(b"fake video bytes")
+    model = object.__new__(Cosmos3Model)
+
+    # 1. Clip-decode error in torchcodec retries PyAV and charges budget cleanly once
+    pyav_calls = []
+
+    def torchcodec_refuses(self, source, indices, device, on_frames=None):
+        if on_frames is not None:
+            on_frames(64, 64, 2)  # partial charge before failure
+        raise RuntimeError("Unsupported codec in system FFmpeg")
+
+    def pyav_succeeds(self, source, indices, device, on_frames=None):
+        pyav_calls.append(source)
+        for _ in range(4):
+            if on_frames is not None:
+                on_frames(64, 64, 1)
+        data = torch.full((4, 3, 64, 64), 255, dtype=torch.uint8, device=device)
+        return media_io.VideoFrames(data, {"num_frames": 4, "average_fps": 12.0})
+
+    _media_io_with_torchcodec(monkeypatch)
+    monkeypatch.setattr(media_io._TorchcodecVideo, "decode", torchcodec_refuses)
+    monkeypatch.setattr(media_io._PyAVVideo, "decode", pyav_succeeds)
+    monkeypatch.setenv("MSTAR_MAX_VIDEO_PIXELS", str(64 * 64 * 4))
+
+    req_budget = RequestMediaBudget(num_files=1)
+    with req_budget.file():
+        out = model.load_video(str(clip), "cpu")
+    assert pyav_calls == [str(clip)]
+    assert out.data.shape == (4, 3, 64, 64) and out.data.dtype == torch.float32
+    assert float(out.data.min()) == 1.0 and out.metadata["average_fps"] == 12.0
+    assert req_budget.used["video"] == 64 * 64 * 4
+
+    # 2. Missing file does NOT retry PyAV
+    pyav_calls.clear()
+    missing = tmp_path / "missing.mp4"
+
+    def raise_missing(*_args, **_kwargs):
+        raise FileNotFoundError(str(missing))
+
+    monkeypatch.setattr(media_io._TorchcodecVideo, "decode", raise_missing)
+    with pytest.raises(FileNotFoundError):
+        model.load_video(str(missing), "cpu")
+    assert pyav_calls == []
+
+    # 3. OOM (MemoryError / ENOMEM RuntimeError) does NOT retry PyAV
+    for exc in (MemoryError("oom"), RuntimeError(os.strerror(errno.ENOMEM))):
+        def raise_oom(*_args, _exc=exc, **_kwargs):
+            raise _exc
+
+        monkeypatch.setattr(media_io._TorchcodecVideo, "decode", raise_oom)
+        with pytest.raises(type(exc)):
+            model.load_video(str(clip), "cpu")
+        assert pyav_calls == []
+
+    # 4. Budget refusal (plain ValueError) does NOT retry PyAV
+    def over_budget(self, source, indices, device, on_frames=None):
+        on_frames(64, 64, 5)
+
+    monkeypatch.setattr(media_io._TorchcodecVideo, "decode", over_budget)
+    with pytest.raises(ValueError, match="MSTAR_MAX_VIDEO_PIXELS"):
+        model.load_video(str(clip), "cpu")
+    assert pyav_calls == []
+
+    # 5. If PyAV is not installed, a corrupt clip stays UndecodableMediaError (400)
+    monkeypatch.setattr(media_io._TorchcodecVideo, "decode", torchcodec_refuses)
+
+    def pyav_missing(*_args, **_kwargs):
+        raise ModuleNotFoundError("No module named 'av'")
+
+    monkeypatch.setattr(media_io._PyAVVideo, "decode", pyav_missing)
+    with pytest.raises(UndecodableMediaError):
+        model.load_video(str(clip), "cpu")
+
+
+def _stub_pyav_for_read(monkeypatch, frame_specs):
+    """Stub ``av`` with one packet decoding frames of ``(height, width, fill)``."""
+    from fractions import Fraction
+
+    import numpy as np
+
+    class _FFmpegError(Exception):
+        pass
+
+    class _Frame:
+        def __init__(self, height, width, fill):
+            self.height = height
+            self.width = width
+            self.rotation = 0
+            self.format = types.SimpleNamespace(name="rgb24")
+            self.colorspace = 1
+            self.color_range = 1
+            self._fill = fill
+
+        def to_ndarray(self):
+            return np.full((self.height, self.width, 3), self._fill, dtype=np.uint8)
+
+    class _Packet:
+        pts = 0
+        dts = 0
+        size = 10
+        is_discard = False
+        duration = 1
+
+        def decode(self):
+            return [_Frame(h, w, fill) for h, w, fill in frame_specs]
+
+    stream = types.SimpleNamespace(
+        time_base=Fraction(1, 30),
+        base_rate=Fraction(30, 1),
+        sample_aspect_ratio=None,
+        duration=len(frame_specs),
+        start_time=0,
+        index=0,
+        frames=len(frame_specs),
+        codec_context=types.SimpleNamespace(
+            thread_count=1, bit_rate=None, codec=types.SimpleNamespace(canonical_name="h264"),
+            name="h264", width=frame_specs[0][1], height=frame_specs[0][0],
+            format=types.SimpleNamespace(name="yuv420p"),
+        ),
+    )
+
+    class _Container:
+        streams = types.SimpleNamespace(video=[stream])
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def demux(self, _stream):
+            yield _Packet()
+
+    fake_av = types.ModuleType("av")
+    fake_av.FFmpegError = _FFmpegError
+    fake_av.open = lambda *_a, **_kw: _Container()
+    monkeypatch.setitem(sys.modules, "av", fake_av)
+    return fake_av
+
+
+def test_pyav_duplicate_indices_charge_full_output_count_before_allocating(monkeypatch):
+    """_PyAVVideo decodes unique frames once but charges on_frames for all
+    output repetitions before allocating the stacked tensor."""
+    _stub_pyav_for_read(monkeypatch, [(64, 64, 10), (64, 64, 20), (64, 64, 30)])
+    converted = []
+    real_to_tensor = media_io._RgbConverter.to_tensor
+
+    def spy_to_tensor(self, frame):
+        converted.append(frame._fill)
+        return real_to_tensor(self, frame)
+
+    monkeypatch.setattr(media_io._RgbConverter, "to_tensor", spy_to_tensor)
+    told = []
+    out = media_io._PyAVVideo().decode("clip.mp4", indices=[0, 0, 1], device="cpu", on_frames=lambda *f: told.append(f))
+    assert out.data.shape == (3, 3, 64, 64)
+    assert out.data[:, 0, 0, 0].tolist() == [10, 10, 20]
+    assert converted == [10, 20]
+    assert told == [(64, 64, 2), (64, 64, 1)]
+    assert sum(count for _, _, count in told) == 3
+
+    # Budget with capacity 2 refuses [0, 0, 1] before allocating the 3-frame tensor
+    monkeypatch.setenv("MSTAR_MAX_VIDEO_PIXELS", str(64 * 64 * 2))
+    stacked = []
+    real_stack = torch.stack
+    monkeypatch.setattr(torch, "stack", lambda tensors: stacked.append(len(tensors)) or real_stack(tensors))
+    with pytest.raises(ValueError, match="MSTAR_MAX_VIDEO_PIXELS"):
+        media_io._PyAVVideo().decode("clip.mp4", indices=[0, 0, 1], device="cpu", on_frames=VideoBudget().add)
+    assert stacked == []
+
+
+def test_pyav_on_frames_charges_each_frames_changed_dimensions(monkeypatch):
+    """When frame dimensions change mid-stream, each kept frame (including
+    duplicates) is charged at its own (height, width)."""
+    _stub_pyav_for_read(monkeypatch, [(64, 64, 10), (96, 128, 20)])
+    told = []
+    out = media_io._PyAVVideo().decode("clip.mp4", indices=[1, 1], device="cpu", on_frames=lambda *f: told.append(f))
+    assert out.data.shape == (2, 3, 96, 128)
+    assert told == [(96, 128, 2)]
+
+    # Budget fits two 64x64 frames but not two 96x128 frames
+    monkeypatch.setenv("MSTAR_MAX_VIDEO_PIXELS", str(64 * 64 * 2))
+    with pytest.raises(ValueError, match="MSTAR_MAX_VIDEO_PIXELS"):
+        media_io._PyAVVideo().decode("clip.mp4", indices=[1, 1], device="cpu", on_frames=VideoBudget().add)
+
+
+def test_pyav_video_memory_error_propagates_directly(monkeypatch, tmp_path):
+    """av.error.MemoryError (subclass of both av.FFmpegError and MemoryError)
+    must propagate as MemoryError rather than RuntimeError."""
+    from mstar.model.media_limits import decoding_upload
+
+    class _FFmpegError(Exception):
+        pass
+
+    class _AvMemoryError(_FFmpegError, MemoryError):
+        pass
+
+    fake_av = types.ModuleType("av")
+    fake_av.FFmpegError = _FFmpegError
+
+    def raise_oom(*_args, **_kwargs):
+        raise _AvMemoryError("Cannot allocate memory")
+
+    fake_av.open = raise_oom
+    monkeypatch.setitem(sys.modules, "av", fake_av)
+    clip = tmp_path / "clip.mp4"
+    clip.write_bytes(b"fake")
+    with pytest.raises(MemoryError):
+        with decoding_upload(str(clip), "the video", ffmpeg="video"):
+            media_io._PyAVVideo().decode(str(clip), indices=None, device="cpu")
+
+
+def test_rgb_converter_passes_colorspace_and_range_to_buffer(monkeypatch):
+    """_RgbConverter passes frame colorspace and color_range in the libavfilter
+    buffer args and rebuilds the graph when either changes."""
+    from fractions import Fraction
+
+    import numpy as np
+
+    added = []
+
+    class _Node:
+        def link_to(self, _other):
+            pass
+
+    class _Graph:
+        def add(self, name, args=None):
+            added.append((name, args))
+            return _Node()
+
+        def configure(self):
+            pass
+
+        def push(self, frame):
+            self._frame = frame
+
+        def pull(self):
+            return types.SimpleNamespace(
+                to_ndarray=lambda: np.zeros((self._frame.height, self._frame.width, 3), dtype=np.uint8),
+            )
+
+    fake_av = types.ModuleType("av")
+    fake_av.filter = types.SimpleNamespace(Graph=_Graph)
+    monkeypatch.setitem(sys.modules, "av", fake_av)
+
+    conv = media_io._RgbConverter(Fraction(1, 30))
+    f1 = types.SimpleNamespace(
+        width=64, height=48, format=types.SimpleNamespace(name="yuv420p10le"),
+        colorspace=1, color_range=1, rotation=0,
+    )
+    f2 = types.SimpleNamespace(
+        width=64, height=48, format=types.SimpleNamespace(name="yuv420p10le"),
+        colorspace=9, color_range=2, rotation=0,
+    )
+    assert conv.to_tensor(f1).shape == (3, 48, 64)
+    assert conv.to_tensor(f1).shape == (3, 48, 64)  # cached
+    assert conv.to_tensor(f2).shape == (3, 48, 64)  # rebuilt for new colorspace/range
+    buffers = [args for name, args in added if name == "buffer"]
+    assert len(buffers) == 2
+    assert "colorspace=1" in buffers[0] and "range=1" in buffers[0]
+    assert "colorspace=9" in buffers[1] and "range=2" in buffers[1]
+
+
+def test_probe_video_pyav_falls_back_to_container_duration(monkeypatch):
+    """When stream.frames is 0 and stream.duration is None (as in WebM),
+    probe_video computes the frame count from container.duration."""
+    from fractions import Fraction
+
+    monkeypatch.setitem(sys.modules, "torchcodec.decoders", None)
+    stream = types.SimpleNamespace(
+        average_rate=Fraction(24, 1), guessed_rate=None, base_rate=None,
+        frames=0, duration=None, time_base=Fraction(1, 1000),
+        codec_context=types.SimpleNamespace(height=360, width=640),
+    )
+
+    class _Container:
+        duration = 2_000_000
+        streams = types.SimpleNamespace(video=[stream])
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    fake_av = types.ModuleType("av")
+    fake_av.time_base = 1_000_000
+    fake_av.open = lambda *_a, **_kw: _Container()
+    monkeypatch.setitem(sys.modules, "av", fake_av)
+    assert probe_video("clip.webm") == (48, 24.0, 360, 640)
+
+
+def test_read_video_whole_budgeted_converts_through_rgb_converter(monkeypatch):
+    """read_video_whole_budgeted converts frames via _RgbConverter instead of
+    frame.to_ndarray(format='rgb24')."""
+    from fractions import Fraction
+
+    converted = []
+
+    class _Frame:
+        height = 48
+        width = 64
+        time = 0.0
+        rotation = 0
+
+        def to_ndarray(self, *args, **kwargs):
+            raise AssertionError("must convert through _RgbConverter, not frame.to_ndarray(format='rgb24')")
+
+    stream = types.SimpleNamespace(average_rate=Fraction(4, 1), time_base=Fraction(1, 4))
+
+    class _Container:
+        streams = types.SimpleNamespace(video=[stream])
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def decode(self, _stream):
+            return [_Frame() for _ in range(4)]
+
+    fake_av = types.ModuleType("av")
+    fake_av.open = lambda *_a, **_kw: _Container()
+    monkeypatch.setitem(sys.modules, "av", fake_av)
+    monkeypatch.setattr(
+        media_io._RgbConverter, "to_tensor",
+        lambda self, frame: converted.append(frame) or torch.zeros(3, 48, 64, dtype=torch.uint8),
+    )
+    vision = types.ModuleType("qwen_omni_utils.v2_5.vision_process")
+    vision.smart_nframes = lambda ele, total_frames, video_fps: 2
+    for name in ("qwen_omni_utils", "qwen_omni_utils.v2_5"):
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    monkeypatch.setitem(sys.modules, "qwen_omni_utils.v2_5.vision_process", vision)
+
+    video, meta, _ = read_video_whole_budgeted({"video": "clip.webm"})
+    assert len(converted) == 4
+    assert video.shape == (2, 3, 48, 64) and meta["total_num_frames"] == 4
+
+
+def test_ffmpeg_unavailable_separates_audio_and_video_for_partial_installs(tmp_path, monkeypatch):
+    """A host with video-only torchcodec and a broken (OSError) PyAV install
+    reports FFmpeg available for video (400 on corrupt video) but unavailable
+    for audio (500 on audio decode failure)."""
+    from mstar.model.media_limits import UndecodableMediaError, decoding_upload, ffmpeg_unavailable
+
+    def refuse(*_args, **_kwargs):
+        raise RuntimeError("Invalid data found")
+
+    decoders = types.ModuleType("torchcodec.decoders")
+    decoders.AudioDecoder = refuse
+    decoders.VideoDecoder = refuse
+    tc = types.ModuleType("torchcodec")
+    tc.decoders, tc.ffmpeg_major_version = decoders, 7
+    monkeypatch.setitem(sys.modules, "torchcodec", tc)
+    monkeypatch.setitem(sys.modules, "torchcodec.decoders", decoders)
+
+    broken_av = tmp_path / "broken_av" / "av"
+    broken_av.mkdir(parents=True)
+    (broken_av / "__init__.py").write_text('raise OSError("libfoo.so: cannot open shared object file")\n')
+    monkeypatch.syspath_prepend(str(tmp_path / "broken_av"))
+    monkeypatch.delitem(sys.modules, "av", raising=False)
+    media_io._decoders.cache_clear()
+    try:
+        assert ffmpeg_unavailable("video") is None
+        assert ffmpeg_unavailable("audio") is not None
+
+        clip = tmp_path / "clip.bin"
+        clip.write_bytes(b"corrupt")
+        with pytest.raises(UndecodableMediaError):
+            with decoding_upload(str(clip), "the video", ffmpeg="video"):
+                raise RuntimeError("Invalid data found")
+        with pytest.raises(RuntimeError) as exc_info:
+            with decoding_upload(str(clip), "the audio", ffmpeg="audio"):
+                raise RuntimeError("could not decode audio")
+        assert not isinstance(exc_info.value, UndecodableMediaError)
+    finally:
+        media_io._decoders.cache_clear()

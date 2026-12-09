@@ -1196,7 +1196,7 @@ class Model(ABC):
     def load_video(self, filepath: str, device: str):
         from mstar.model.components.media_io import decode_video
 
-        with decoding_upload(filepath, "the video", ffmpeg=True):
+        with decoding_upload(filepath, "the video", ffmpeg="video"):
             frames = decode_video(filepath, device=device, on_frames=VideoBudget().add)
         metadata = frames.metadata
         video = frames.data.float().div_(255.0)

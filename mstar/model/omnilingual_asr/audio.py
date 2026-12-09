@@ -74,7 +74,7 @@ def decode_file(path: str) -> tuple[torch.Tensor, int]:
             return _decode_pcm_wav(path)
         except ValueError as exc:
             logger.debug("the WAV reader could not decode %s (%s); trying FFmpeg", path, exc)
-    with decoding_upload(path, "the audio", ffmpeg=True):
+    with decoding_upload(path, "the audio", ffmpeg="audio"):
         samples = media_samples_capped(path, MAX_AUDIO_SECONDS)
     data = samples.data  # (channels, time)
     data = data[0] if data.shape[0] == 1 else data.transpose(0, 1).contiguous()

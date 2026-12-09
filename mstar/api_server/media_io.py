@@ -252,7 +252,7 @@ def check_ref_audio(path: str, decoder: str) -> None:
     """
     try:
         if decoder == "torchcodec":
-            _check_ref_audio_torchcodec(path)
+            _check_ref_audio_media(path)
         elif decoder == "soundfile":
             _check_ref_audio_soundfile(path)
         else:
@@ -270,27 +270,6 @@ def check_ref_audio(path: str, decoder: str) -> None:
         raise ValueError(
             f"ref_audio must be audio the model can decode, at {MIN_REF_AUDIO_SAMPLE_RATE} Hz or more"
         ) from exc
-
-
-def _check_ref_audio_torchcodec(path: str) -> None:
-    from torchcodec.decoders import AudioDecoder
-
-    header = AudioDecoder(path).metadata
-    _require_ref_audio_rate(header.sample_rate)
-    _require_ref_audio_seconds(header.duration_seconds_from_header)
-    with _ref_audio_decodes:
-        # Mono at a fixed rate: a small compressed upload can declare many
-        # channels at a high rate, and decoding it natively takes gigabytes.
-        # The model's own loader caps the same decode, so the two measure the
-        # clip alike.
-        try:
-            samples = torchcodec_samples_capped(
-                path, MAX_REF_AUDIO_SECONDS, sample_rate=_REF_AUDIO_PROBE_RATE, num_channels=1,
-            )
-        except AudioTooLongError:
-            raise RefAudioTooLongError(_REF_AUDIO_TOO_LONG) from None
-    if samples.duration_seconds == 0:
-        raise ValueError("reference audio has no samples in its first seconds")
 
 
 def _check_ref_audio_media(path: str) -> None:
@@ -769,19 +748,6 @@ def read_soundfile_capped(path: str, max_seconds: float = MAX_AUDIO_SECONDS) -> 
             # length-1 axis costs ~10x the copy
             parts.append(data[:, 0] if data.shape[1] == 1 else data.mean(axis=1))
     return (np.concatenate(parts) if parts else np.zeros(0, dtype=np.float32)), rate
-
-
-def decode_torchcodec_capped(path: str, sample_rate: int, max_seconds: float = MAX_AUDIO_SECONDS):
-    """FFmpeg (torchcodec) decode of ``path``: a float32 mono tensor at
-    ``sample_rate``, the same samples ``get_all_samples()`` returns.
-
-    The decode stops just past ``max_seconds`` of play time, and the audio is
-    refused with :class:`AudioTooLongError` when it plays longer or holds
-    more samples than that. The decoder resamples every frame to
-    ``sample_rate``, so what is counted is decoded output, not the rate or
-    duration the container declares.
-    """
-    return torchcodec_samples_capped(path, max_seconds, sample_rate=sample_rate, num_channels=1).data[0]
 
 
 def torchcodec_samples_capped(path: str, max_seconds: float = MAX_AUDIO_SECONDS, **decoder_args):

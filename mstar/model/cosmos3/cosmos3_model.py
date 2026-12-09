@@ -150,6 +150,7 @@ from mstar.model.cosmos3.submodules import (
     sound_frames,
 )
 from mstar.model.keys import MIXED, VISION_ATTN
+from mstar.model.media_limits import UndecodableMediaError, VideoBudget, decoding_upload
 from mstar.model.multimodal import (
     MEDIA_LAYOUT,
     TEXT,
@@ -1267,6 +1268,31 @@ class Cosmos3Model(Model):
             MEDIA_LAYOUT: layout,
             "state_layout": {KV_CACHE: {REASONER_LABEL: main, UNCOND_LABEL: Layout(kept_windows=self._kept_windows())}},
         })
+
+    def load_video(self, filepath: str, device: str):
+        """Decode a conditioning / reasoner video to ``[T, C, H, W]`` in [0, 1].
+
+        Delegates to :meth:`Model.load_video`. When torchcodec is selected for
+        the process but refuses a specific clip (e.g. system FFmpeg lacks a
+        decoder for the stream), retries once through PyAV's bundled FFmpeg
+        using a fresh video budget."""
+        from mstar.model.base import TensorAndMetadata
+        from mstar.model.components.media_io import decode_video_pyav, uses_torchcodec
+
+        try:
+            return super().load_video(filepath, device)
+        except UndecodableMediaError as exc:
+            if not uses_torchcodec():
+                raise
+            cause = exc.__cause__ or exc
+            reason = str(cause).strip().splitlines()[0] if str(cause).strip() else type(cause).__name__
+            logger.warning("torchcodec video decode failed (%s); retrying with PyAV.", reason)
+            try:
+                with decoding_upload(filepath, "the video", ffmpeg="video"):
+                    frames = decode_video_pyav(filepath, device=device, on_frames=VideoBudget().add)
+            except ImportError:
+                raise exc from None
+            return TensorAndMetadata(data=frames.data.float().div_(255.0), metadata=frames.metadata)
 
     def postprocess(self, output: torch.Tensor, modality: str, request_kwargs: dict | None = None) -> bytes:
         if modality == "text":

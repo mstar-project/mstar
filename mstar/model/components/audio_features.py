@@ -481,7 +481,7 @@ def load_speech_file(path: str, sample_rate: int, max_seconds: float) -> torch.T
     (HTTP 400). A missing decoder or memory, and anything after the decode, is
     the server's, and stays as it is."""
     # decoded at its own rate, so a resampling failure isn't blamed on the file
-    with decoding_upload(path, "the audio", ffmpeg=True):
+    with decoding_upload(path, "the audio", ffmpeg="audio"):
         waveform, rate = _decode(path, sample_rate, max_seconds)
     return _resample(waveform, rate, sample_rate)
 

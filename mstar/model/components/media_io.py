@@ -20,6 +20,7 @@ import io
 import logging
 import os
 import wave
+from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import asdict
 from fractions import Fraction
@@ -101,6 +102,15 @@ def decode_video(
     front at the stream's size.
     """
     return _decoders().video.decode(source, indices, device, on_frames)
+
+
+def decode_video_pyav(
+    source: MediaSource, indices: Sequence[int] | None = None, device: str | torch.device = "cpu",
+    on_frames: FramesHook | None = None,
+) -> VideoFrames:
+    """Decode ``source`` through PyAV even when torchcodec is selected for this
+    process, e.g. as a per-clip retry when system FFmpeg refuses a stream."""
+    return _PyAVVideo().decode(source, indices, device, on_frames)
 
 
 def sample_video(
@@ -592,16 +602,19 @@ class _PyAVVideo(_VideoDecoder):
     ) -> VideoFrames:
         import av
 
-        if indices is not None and len(set(indices)) != len(indices):
-            # torchcodec returns repeated indices as repeated frames
-            unique = sorted({int(i) for i in indices})
-            frames = self._read(source, unique, device, on_frames)
-            pick = torch.tensor([unique.index(int(i)) for i in indices], dtype=torch.long)
-            return VideoFrames(frames.data[pick.to(frames.data.device)], frames.metadata)
-        wanted = None if indices is None else {int(i): pos for pos, i in enumerate(indices)}
+        if indices is None:
+            int_indices = None
+            wanted = None
+            counts = None
+            kept: list[torch.Tensor | None] = []
+        else:
+            int_indices = [int(i) for i in indices]
+            unique = list(dict.fromkeys(int_indices))
+            wanted = {idx: pos for pos, idx in enumerate(unique)}
+            counts = Counter(int_indices)
+            kept = [None] * len(unique)
         # always decode frame 0, PyAV only exposes the rotation on frames
         last = None if wanted is None else max(wanted, default=0)
-        kept: list[torch.Tensor | None] = [None] * len(wanted) if wanted is not None else []
         scan = _PacketScan()
         decoded = 0
         rotation = None
@@ -627,14 +640,15 @@ class _PyAVVideo(_VideoDecoder):
                             rotation = float(frame.rotation)
                         keep = wanted is None or decoded in wanted
                         if keep and on_frames is not None:
-                            on_frames(frame.height, frame.width, 1)
+                            # Charge output repetitions for duplicate indices before allocating.
+                            on_frames(frame.height, frame.width, 1 if counts is None else counts[decoded])
                         if wanted is None:
                             kept.append(rgb.to_tensor(frame))
                         elif keep:
                             kept[wanted[decoded]] = rgb.to_tensor(frame)
                         decoded += 1
                 metadata = _pyav_metadata(stream, scan, rotation)
-        except FileNotFoundError:
+        except (FileNotFoundError, MemoryError):
             raise
         except av.FFmpegError as exc:
             # Wrap FFmpegError (e.g. InvalidDataError, a ValueError subclass) as
@@ -649,7 +663,10 @@ class _PyAVVideo(_VideoDecoder):
                 raise RuntimeError("no video frames decoded")
             dims = (0, 3, metadata["height"] or 0, metadata["width"] or 0)
             return VideoFrames(torch.empty(dims, dtype=torch.uint8, device=device), metadata)
-        return VideoFrames(torch.stack(kept).to(device), metadata)
+        out_frames = kept if int_indices is None or len(kept) == len(int_indices) else [
+            kept[wanted[i]] for i in int_indices
+        ]
+        return VideoFrames(torch.stack(out_frames).to(device), metadata)
 
 
 class _RgbConverter:
@@ -674,9 +691,17 @@ class _RgbConverter:
                 import av
 
                 graph = av.filter.Graph()
-                src = graph.add_buffer(
-                    width=frame.width, height=frame.height, format=frame.format, time_base=self._time_base,
-                )
+                buf_args = [
+                    f"video_size={frame.width}x{frame.height}",
+                    f"pix_fmt={frame.format.name}",
+                    f"time_base={self._time_base.numerator}/{self._time_base.denominator}",
+                    "pixel_aspect=1/1",
+                ]
+                if frame.colorspace is not None:
+                    buf_args.append(f"colorspace={int(frame.colorspace)}")
+                if frame.color_range is not None:
+                    buf_args.append(f"range={int(frame.color_range)}")
+                src = graph.add("buffer", ":".join(buf_args))
                 fmt = graph.add("format", "rgb24")
                 sink = graph.add("buffersink")
                 src.link_to(fmt)

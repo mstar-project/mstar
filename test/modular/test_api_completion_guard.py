@@ -255,6 +255,26 @@ def _no_ffmpeg_at_decode(monkeypatch, tmp_path):
     monkeypatch.setitem(sys.modules, "av", None)
 
 
+def _video_only_torchcodec_broken_pyav(monkeypatch, tmp_path):
+    """torchcodec can decode video (ffmpeg_major_version=7), but its audio
+    decoder fails the startup WAV probe and PyAV fails to load with OSError."""
+    from mstar.model.components import media_io
+
+    decoders = types.ModuleType("torchcodec.decoders")
+    decoders.AudioDecoder = _refuse
+    decoders.VideoDecoder = _refuse
+    package = types.ModuleType("torchcodec")
+    package.decoders, package.ffmpeg_major_version = decoders, 7
+    monkeypatch.setitem(sys.modules, "torchcodec", package)
+    monkeypatch.setitem(sys.modules, "torchcodec.decoders", decoders)
+    broken_av = tmp_path / "broken_av" / "av"
+    broken_av.mkdir(parents=True)
+    (broken_av / "__init__.py").write_text('raise OSError("libfoo.so: cannot open shared object file")\n')
+    monkeypatch.syspath_prepend(str(tmp_path / "broken_av"))
+    monkeypatch.delitem(sys.modules, "av", raising=False)
+    media_io._decoders.cache_clear()
+
+
 def _allocation_fails(monkeypatch, tmp_path):
     import torchvision
 
@@ -306,6 +326,9 @@ def test_an_upload_that_will_not_decode_is_a_400(tmp_path, monkeypatch, model, m
     ("base", "audio", "garbage.m4a", _no_ffmpeg_at_decode),
     ("vjepa2", "video", "garbage.mp4", _no_ffmpeg_at_decode),
     ("omnilingual_asr", "audio", "garbage.wav", _no_ffmpeg_at_decode),
+    ("base", "audio", "garbage.m4a", _video_only_torchcodec_broken_pyav),
+    ("chatterbox", "audio", "garbage.m4a", _video_only_torchcodec_broken_pyav),
+    ("omnilingual_asr", "audio", "garbage.wav", _video_only_torchcodec_broken_pyav),
     ("base", "image", "image.png", _allocation_fails),
     ("base", "audio", "garbage.m4a", _allocation_fails),
     ("chatterbox", "audio", "garbage.m4a", _allocation_fails),
@@ -321,3 +344,12 @@ def test_a_server_fault_while_decoding_an_upload_is_a_500(tmp_path, monkeypatch,
     fault(monkeypatch, tmp_path)
     chunk, _ = _preprocess_failure(loader, {modality: [path]})
     assert chunk.metadata["status"] == 500, chunk.data
+
+
+def test_video_only_torchcodec_with_broken_pyav_still_400s_corrupt_video(tmp_path, monkeypatch):
+    """On a host with video-only torchcodec and a broken PyAV install, corrupt
+    video uploads still answer 400 because torchcodec decodes video."""
+    _video_only_torchcodec_broken_pyav(monkeypatch, tmp_path)
+    chunk, cleaned = _preprocess_failure(MODELS["base"](), {"video": [_path(tmp_path, "garbage.mp4")]})
+    assert chunk.metadata["status"] == 400, chunk.data
+    assert cleaned == ["r1"]

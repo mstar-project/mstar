@@ -588,7 +588,7 @@ class ChatterboxModel(Model):
             raise
         except Exception as exc:  # noqa: BLE001 - any decode failure falls through
             logger.debug("soundfile could not decode %s (%s); trying FFmpeg", filepath, exc)
-            with decoding_upload(filepath, "the reference audio", ffmpeg=True):
+            with decoding_upload(filepath, "the reference audio", ffmpeg="audio"):
                 return decode_media_capped(filepath, S3GEN_SR).float()
         if wav.numel() == 0:
             # before the resampler, which cannot reshape an empty clip

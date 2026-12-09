@@ -172,7 +172,8 @@ def test_on_frames_hears_of_each_kept_frame_and_can_stop_the_decode(tmp_path):
     assert told == [(48, 64, 1)] * 8
     told.clear()
     media_io.sample_video(path, lambda _meta: [7, 0, 3, 3], on_frames=lambda *frames: told.append(frames))
-    assert told == [(48, 64, 1)] * 3
+    assert told == [(48, 64, 1), (48, 64, 2), (48, 64, 1)]
+    assert sum(count for _, _, count in told) == 4
 
     def over_two(*frames):
         told.append(frames)
@@ -183,6 +184,22 @@ def test_on_frames_hears_of_each_kept_frame_and_can_stop_the_decode(tmp_path):
     with pytest.raises(ValueError, match="over budget"):
         media_io.decode_video(path, on_frames=over_two)
     assert len(told) == 3
+
+
+def test_duplicate_video_indices_charge_full_frame_count(tmp_path, monkeypatch):
+    """Repeated indices decode each unique frame once, but on_frames charges
+    the full output frame count (including duplicates) before allocating."""
+    from mstar.model.media_limits import MIN_FRAME_PIXELS, VideoBudget
+
+    path = _clip(tmp_path / "a.mp4")
+    told = []
+    out = media_io.decode_video(path, indices=[0, 0, 1], on_frames=lambda *f: told.append(f))
+    assert out.data.shape == (3, 3, 48, 64)
+    assert told == [(48, 64, 2), (48, 64, 1)]
+    assert sum(count for _, _, count in told) == 3
+    monkeypatch.setenv("MSTAR_MAX_VIDEO_PIXELS", str(MIN_FRAME_PIXELS * 2))
+    with pytest.raises(ValueError, match="MSTAR_MAX_VIDEO_PIXELS"):
+        media_io.decode_video(path, indices=[0, 0, 1], on_frames=VideoBudget().add)
 
 
 def test_decode_video_from_bytes(tmp_path):
@@ -494,7 +511,8 @@ def test_pyav_corrupt_and_truncated_video_give_scrubbed_undecodable_error(tmp_pa
 
 
 def test_pyav_10bit_video_decodes_cleanly(tmp_path):
-    """10-bit yuv420p10le converts through libavfilter format=rgb24."""
+    """10-bit yuv420p10le converts through libavfilter's bicubic rgb24 path,
+    not PyAV's direct bilinear swscale (which diverges at sharp colour edges)."""
     path = str(tmp_path / "tenbit.mp4")
     with av.open(path, "w") as out:
         stream = out.add_stream("libx264", rate=4)
@@ -515,6 +533,69 @@ def test_pyav_10bit_video_decodes_cleanly(tmp_path):
     assert meta["pixel_format"] == "yuv420p10le"
     # Red/green/blue stripes survived 10-bit conversion cleanly
     assert frames[0, 0, 24, 8] > 200 and frames[0, 1, 24, 24] > 200 and frames[0, 2, 24, 40] > 200
+
+    # Colour-edge regression: reverting _RgbConverter.to_tensor to
+    # frame.to_ndarray(format="rgb24") diverges from libavfilter's bicubic path
+    # at the red/green and green/blue stripe boundaries.
+    with av.open(path) as container:
+        stream = container.streams.video[0]
+        raw = next(container.decode(stream))
+        swscale_rgb = torch.from_numpy(raw.to_ndarray(format="rgb24")).permute(2, 0, 1)
+        graph = av.filter.Graph()
+        src = graph.add_buffer(template=stream)
+        scale = graph.add("scale", "flags=bicubic")
+        fmt = graph.add("format", "rgb24")
+        sink = graph.add("buffersink")
+        src.link_to(scale)
+        scale.link_to(fmt)
+        fmt.link_to(sink)
+        graph.configure()
+        graph.push(raw)
+        bicubic_rgb = torch.from_numpy(graph.pull().to_ndarray()).permute(2, 0, 1)
+    # Confirm the clip itself separates bicubic from bilinear at the colour edge
+    assert (bicubic_rgb[:, 24, 14:18].int() - swscale_rgb[:, 24, 14:18].int()).abs().max() > 5
+    assert torch.equal(frames[0], bicubic_rgb)
+    assert (frames[0, :, 24, 14:18].int() - swscale_rgb[:, 24, 14:18].int()).abs().max() > 5
+
+
+def test_probe_video_mkv_falls_back_to_container_duration_and_whole_reader_uses_rgb_converter(tmp_path, monkeypatch):
+    """Matroska/WebM leaves stream.duration empty while setting container.duration;
+    probe_video falls back to container.duration, and read_video_whole_budgeted
+    converts 10-bit frames through _RgbConverter matching media_io.decode_video."""
+    from mstar.model.media_limits import probe_video
+    from mstar.model.qwen3_omni.video_reader import read_video_whole_budgeted
+
+    mkv = _clip(tmp_path / "clip.mkv", frames=8, fps=4)
+    probed = probe_video(mkv)
+    assert probed is not None
+    probed_frames, probed_fps, probed_h, probed_w = probed
+    assert (round(probed_fps), probed_h, probed_w) == (4, 48, 64)
+    assert 7 <= probed_frames <= 9
+
+    tenbit = str(tmp_path / "tenbit.mp4")
+    with av.open(tenbit, "w") as out:
+        stream = out.add_stream("libx264", rate=4)
+        stream.width, stream.height, stream.pix_fmt = 64, 48, "yuv420p10le"
+        stream.options = {"threads": "1", "crf": "0"}
+        for _ in range(4):
+            img = np.zeros((48, 64, 3), np.uint8)
+            img[:, :16] = [255, 0, 0]
+            img[:, 16:32] = [0, 255, 0]
+            img[:, 32:48] = [0, 0, 255]
+            for packet in stream.encode(av.VideoFrame.from_ndarray(img, format="rgb24")):
+                out.mux(packet)
+        for packet in stream.encode():
+            out.mux(packet)
+
+    vision = types.ModuleType("qwen_omni_utils.v2_5.vision_process")
+    vision.smart_nframes = lambda ele, total_frames, video_fps: 2
+    for name in ("qwen_omni_utils", "qwen_omni_utils.v2_5"):
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    monkeypatch.setitem(sys.modules, "qwen_omni_utils.v2_5.vision_process", vision)
+
+    whole_video, whole_meta, _ = read_video_whole_budgeted({"video": tenbit})
+    expected = media_io.decode_video(tenbit, indices=whole_meta["frames_indices"].tolist()).data
+    assert torch.equal(whole_video, expected)
 
 
 def test_qwen3_omni_install_budgeted_readers_selects_media_io_without_torchcodec(tmp_path, monkeypatch):

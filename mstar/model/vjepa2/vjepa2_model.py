@@ -629,7 +629,7 @@ class VJepa2Model(Model):
         from mstar.model.components.media_io import decode_video, video_metadata
 
         # torchcodec where it loads, else PyAV (`media_io`)
-        with decoding_upload(filepath, "the video", ffmpeg=True):
+        with decoding_upload(filepath, "the video", ffmpeg="video"):
             metadata = dict(video_metadata(filepath))
             indices = self._sample_indices(metadata.get("num_frames"), filepath)
             height, width = metadata.get("height"), metadata.get("width")

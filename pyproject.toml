@@ -455,7 +455,6 @@ asr = [
 
 # GLM-5.x
 glm = [
-    "av>=19",
     "flashinfer-python==0.7.2",
     "huggingface-hub",
     "mooncake-transfer-engine>=0.3.13.post1",

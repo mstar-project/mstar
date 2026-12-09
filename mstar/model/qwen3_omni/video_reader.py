@@ -82,8 +82,10 @@ def install_budgeted_readers(backends: dict, vision_process=None) -> None:
     When torchcodec cannot decode video in this process, registers
     :func:`read_video_media_io` under ``"media_io"`` (and ``"torchcodec"``)
     and points ``vision_process.get_video_reader_backend`` at ``"media_io"``
-    unless ``FORCE_QWENVL_VIDEO_READER`` overrides it, so ``fetch_video`` uses
-    ``media_io`` even when torchcodec is not installed.
+    unless ``FORCE_QWENVL_VIDEO_READER`` overrides it. The selector patch is
+    only needed when ``torchcodec`` is not installed; otherwise
+    ``qwen-omni-utils`` already selects ``"torchcodec"``, which maps to
+    :func:`read_video_media_io`.
     """
     import os
 
@@ -122,6 +124,8 @@ def read_video_whole_budgeted(ele: dict) -> tuple[torch.Tensor, dict, float]:
     import av
     from qwen_omni_utils.v2_5.vision_process import smart_nframes
 
+    from mstar.model.components.media_io import _RgbConverter
+
     path = ele["video"]
     if path.startswith("file://"):
         path = path[len("file://"):]
@@ -131,13 +135,14 @@ def read_video_whole_budgeted(ele: dict) -> tuple[torch.Tensor, dict, float]:
     with av.open(path) as container:
         stream = container.streams.video[0]
         fps = float(stream.average_rate) if stream.average_rate else 0.0
+        rgb = _RgbConverter(stream.time_base)
         for frame in container.decode(stream):
             if frame.time is not None and frame.time < start:
                 continue
             if end is not None and frame.time is not None and frame.time > end:
                 break
             budget.add(frame.height, frame.width)
-            frames.append(torch.from_numpy(frame.to_ndarray(format="rgb24")).permute(2, 0, 1))
+            frames.append(rgb.to_tensor(frame))
     if not frames:
         raise ValueError("no video frames could be decoded")
     total = len(frames)

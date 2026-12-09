@@ -216,7 +216,7 @@ def test_torchcodec_counts_decoded_samples_not_play_time(monkeypatch, clip):
 
     monkeypatch.setattr(sys.modules["torchcodec.decoders"], "AudioDecoder", Overfull)
     with pytest.raises(AudioTooLongError):
-        media_io.decode_torchcodec_capped(clip, 16000, max_seconds=10)
+        media_io.decode_media_capped(clip, 16000, max_seconds=10)
 
 
 @pytest.mark.parametrize("play, refused", [(60, False), (MAX_AUDIO_SECONDS, False), (MAX_AUDIO_SECONDS + 1, True)])
@@ -240,9 +240,9 @@ def test_torchcodec_play_time_counts_from_the_first_timestamp(monkeypatch, clip,
     monkeypatch.setattr(sys.modules["torchcodec.decoders"], "AudioDecoder", Offset)
     if refused:
         with pytest.raises(AudioTooLongError):
-            media_io.decode_torchcodec_capped(clip, 16000)
+            media_io.decode_media_capped(clip, 16000)
     else:
-        assert media_io.decode_torchcodec_capped(clip, 16000).numel() == play * 16000
+        assert media_io.decode_media_capped(clip, 16000).numel() == play * 16000
     assert calls["stops"] == [(1800.0, 1800.0 + MAX_AUDIO_SECONDS + 1.0)]
 
 
