@@ -153,6 +153,8 @@ node_groups:
   - {node_names: [LLM], ranks: [0, 1], tp_size: 2}
 ```
 
+On AMD GPUs a TP group can fuse its all-reduce with the residual add and RMSNorm in one AITER kernel. With the AITER wheels we tested, that takes a rebuild of one module; see [AITER's all-reduce for tensor parallelism](/installation#rocm-aiter-allreduce).
+
 ### Separate prefill and decode {#disaggregation}
 
 `graph_walks` limits a `node_groups` entry to some of its nodes' walks, so a node's prompt processing can run on one GPU and its generation on another. [BAGEL's disaggregated config](https://github.com/mstar-project/mstar/blob/main/configs/bagel_pd_disaggregated.yaml) places the LLM twice. Its prefill walks run on GPU 0, and decode and image generation on GPU 1:
