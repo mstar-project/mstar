@@ -29,6 +29,7 @@ from mstar.engine.accelerator_graph_config import (
     BatchedAcceleratorGraphConfig,
     PackedAcceleratorGraphConfig,
     PiecewiseCallInputs,
+    decode_rows_then_prompt,
 )
 from mstar.engine.engine import ExecutingBatch
 from mstar.engine.state import (
@@ -967,8 +968,11 @@ class ThinkerSubmodule(ARNodeSubmodule):
         self, device: torch.device, tp_world_size: int = 1,
     ) -> list[AcceleratorGraphConfig]:
         vision_input = functools.partial(self._vision_capture_input, device)
+        text_input = functools.partial(self._text_capture_input, device)
         batch_sizes = self.config.thinker_capture_batch_sizes or self.CAPTURE_BATCH_SIZES
         vision_batch_sizes = [b for b in batch_sizes if b in self.VISION_CAPTURE_RUNGS or b == batch_sizes[-1]]
+        # one-token rows first, then the prompt rows
+        mixed = {"capture_token_lengths": self.PREFILL_TOKEN_BUCKETS, "token_layout": decode_rows_then_prompt}
         return [
             *(BatchedAcceleratorGraphConfig(
                 capture_graph_walk=walk,
@@ -981,37 +985,40 @@ class ThinkerSubmodule(ARNodeSubmodule):
             ) for walk in (THINKER_TEXT_DECODE, "thinker_decode")),
             PackedAcceleratorGraphConfig(
                 capture_graph_walk="prefill_text",
-                replay_graph_walks=["prefill_text", "prefill_audio", THINKER_MIXED],
-                # text rows, so padded text and mixed steps keep the broadcast
-                # positions; an audio row brings its own
-                make_node_input=lambda n: ARNodeInputs(
-                    input_seq_len=n,
-                    input_ids=torch.zeros((n,), dtype=torch.long, device=device),
-                    input_embeds=torch.zeros(
-                        (n, self.config.thinker_hidden_size),
-                        device=device, dtype=self._embed_dtype,
-                    ),
-                    tensor_inputs={
-                        "masks_for_talker": torch.zeros(
-                            (2, n),
-                            dtype=torch.float,
-                            device=device,
-                        ),
-                    }
-                ),
+                replay_graph_walks=["prefill_text", "prefill_audio"],
+                make_node_input=text_input,
                 capture_token_lengths=self.PREFILL_TOKEN_BUCKETS,
                 capture_batch_sizes=batch_sizes,
             ),
             # any step holding a vision row: the packed forward plus deepstack
             PackedAcceleratorGraphConfig(
                 capture_graph_walk="prefill_vision",
-                replay_graph_walks=["prefill_vision", THINKER_MIXED],
                 additional_key_info=self.DEEPSTACK_KEY,
                 capture_token_lengths=self.PREFILL_VISION_TOKEN_BUCKETS,
                 capture_batch_sizes=vision_batch_sizes,
                 make_node_input=vision_input,
             ),
+            # Mixed steps replay captures of their own, laid out as decode rows then a prompt: the attention
+            # resource plans `THINKER_MIXED_SPLIT` by the capture's walk, so a mixed step replaying a prefill
+            # capture would run its decode rows on the prefill kernel.
+            PackedAcceleratorGraphConfig(
+                capture_graph_walk=THINKER_MIXED, make_node_input=text_input,
+                capture_batch_sizes=[b for b in batch_sizes if b > 1], **mixed,
+            ),
+            PackedAcceleratorGraphConfig(
+                capture_graph_walk=THINKER_MIXED, additional_key_info=self.DEEPSTACK_KEY, make_node_input=vision_input,
+                capture_batch_sizes=[b for b in vision_batch_sizes if b > 1], **mixed,
+            ),
         ]
+
+    def _text_capture_input(self, device: torch.device, n: int) -> ARNodeInputs:
+        # a text row, so padded text and mixed steps keep the broadcast positions; an audio row brings its own
+        return ARNodeInputs(
+            input_seq_len=n,
+            input_ids=torch.zeros((n,), dtype=torch.long, device=device),
+            input_embeds=torch.zeros((n, self.config.thinker_hidden_size), device=device, dtype=self._embed_dtype),
+            tensor_inputs={"masks_for_talker": torch.zeros((2, n), dtype=torch.float, device=device)},
+        )
 
     def cg_key_info(
         self, graph_walk: str,
