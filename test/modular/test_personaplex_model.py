@@ -140,6 +140,23 @@ def test_partitions_stream_agent_frames_to_the_codec():
         cfg.STREAM_CHUNK_SCHEDULE, cfg.STREAM_CHUNK_FRAMES, 0)
 
 
+def test_chunk_schedule_comes_from_model_kwargs():
+    model = PersonaPlexModel(stream_chunk_schedule=[2, 6], stream_chunk_frames=10, skip_weight_loading=True)
+    policy = model.get_partition_topology().connections[0].chunk_policy_factory()
+    assert (policy._schedule, policy._chunk, policy._left_context) == ((2, 6), 10, 0)
+    assert PersonaPlexModel(stream_chunk_schedule=[], skip_weight_loading=True).stream_chunk_schedule == ()
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"stream_chunk_schedule": [4, 0]}, {"stream_chunk_schedule": 4}, {"stream_chunk_schedule": [4.0]},
+    {"stream_chunk_frames": 0}, {"stream_chunk_frames": True}, {"stream_chunk_frames": 26},
+    {"stream_chunk_schedule": [4, 26]},
+])
+def test_bad_chunk_schedule_is_refused_at_construction(kwargs):
+    with pytest.raises(ValueError, match="stream_chunk_schedule and stream_chunk_frames"):
+        PersonaPlexModel(skip_weight_loading=True, **kwargs)
+
+
 COUNTS = {"num_voice_embeddings": 4, "num_text_tokens": 9, "num_user_frames": 21,
           "num_samples": 1920 * 20 + 7, "conditioning_frames": 4 + 12 + 9}
 

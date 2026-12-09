@@ -906,7 +906,7 @@ def test_decoder_blocks_match_the_chunks_the_stream_releases(total):
     from mstar.model.personaplex.personaplex_model import PersonaPlexModel
     from mstar.streaming.stream_buffer import StreamBuffer
 
-    connection = PersonaPlexModel.get_partition_topology(None).connections[0]
+    connection = PersonaPlexModel(skip_weight_loading=True).get_partition_topology().connections[0]
     buffer = StreamBuffer(request_id="r", edge_name="agent_frame", from_partition=cfg.LM_PARTITION,
                           policy=connection.chunk_policy_factory())
     released = []

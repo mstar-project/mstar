@@ -98,6 +98,7 @@ with open("reply.pcm", "wb") as file:
 | `greedy` | request | `false` | Greedy text and audio. Seeded sampled output does not reproduce NVIDIA's, whose random stream differs. |
 | `max_batch_size` | deployment `model_kwargs` | 32 in `personaplex.yaml`, 8 without a config | Requests the LM and the decoder run together in one step. 1 runs each request alone. |
 | `voice_dir` | deployment `model_kwargs` | `null` | A local directory of `.pt` voice presets instead of the repository's `voices.tgz`. |
+| `stream_chunk_schedule`, `stream_chunk_frames` | deployment `model_kwargs` | `[4, 8, 16]`, 25 | Agent frames (80 ms each) per decoded audio chunk: the first chunks follow the schedule, then each holds `stream_chunk_frames`. Smaller first chunks send the first audio sooner, and larger ones mean fewer decodes. The decoder keeps its own state, so the audio is the same up to floating-point rounding. Sizes run from 1 to 25 frames, the widest measured; other schedules have not been measured. |
 
 ## Limits {#limits}
 

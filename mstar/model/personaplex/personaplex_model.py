@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import logging
 import math
+from collections.abc import Sequence
 from pathlib import Path
 
 import torch
@@ -101,11 +102,25 @@ class PersonaPlexModel(Model):
         cache_dir: str | None = None,
         voice_dir: str | None = None,
         max_batch_size: int = cfg.DEFAULT_MAX_BATCH_SIZE,
+        stream_chunk_schedule: Sequence[int] = cfg.STREAM_CHUNK_SCHEDULE,
+        stream_chunk_frames: int = cfg.STREAM_CHUNK_FRAMES,
         skip_weight_loading: bool = False,
         **kwargs,
     ):
         if isinstance(max_batch_size, bool) or not isinstance(max_batch_size, int) or max_batch_size < 1:
             raise ValueError(f"max_batch_size must be an integer >= 1, got {max_batch_size!r}")
+        if not isinstance(stream_chunk_schedule, (list, tuple)) or any(
+            isinstance(n, bool) or not isinstance(n, int) or not 1 <= n <= cfg.STREAM_CHUNK_FRAMES
+            for n in (*stream_chunk_schedule, stream_chunk_frames)
+        ):
+            # The decoder pads a batch to its widest chunk, so its memory grows with the chunk; the
+            # shipped config's peak was measured at the default, the widest chunk allowed.
+            raise ValueError(
+                f"stream_chunk_schedule and stream_chunk_frames must be integers from 1 to {cfg.STREAM_CHUNK_FRAMES}, "
+                f"got {stream_chunk_schedule!r} and {stream_chunk_frames!r}"
+            )
+        self.stream_chunk_schedule = tuple(stream_chunk_schedule)
+        self.stream_chunk_frames = stream_chunk_frames
         self.model_path_hf = model_path_hf or DEFAULT_REPO
         self.cache_dir = cache_dir
         self.voice_dir = voice_dir
@@ -244,14 +259,14 @@ class PersonaPlexModel(Model):
         ]
 
     def get_partition_topology(self) -> PartitionTopology:
-        # Chunks of STREAM_CHUNK_SCHEDULE, then STREAM_CHUNK_FRAMES new frames, with no
+        # Chunks of stream_chunk_schedule, then stream_chunk_frames new frames, with no
         # overlap: the decoder keeps its own left context. The stream ends with the LM
         # partition, after its generate walk.
         return PartitionTopology(partitions=[cfg.LM_PARTITION, cfg.CODEC_PARTITION], connections=[
             Connection(
                 from_partition=cfg.LM_PARTITION, to_partition=cfg.CODEC_PARTITION, edge_name="agent_frame",
                 chunk_policy_factory=lambda: ScheduledLeftContextChunkPolicy(
-                    schedule=cfg.STREAM_CHUNK_SCHEDULE, chunk=cfg.STREAM_CHUNK_FRAMES, left_context=0),
+                    schedule=self.stream_chunk_schedule, chunk=self.stream_chunk_frames, left_context=0),
             ),
         ])
 

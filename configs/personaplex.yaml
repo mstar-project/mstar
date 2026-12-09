@@ -30,6 +30,13 @@ model_kwargs:
   # Requests the LM and the decoder run together in one step, up to
   # max_concurrent_requests. 1 runs each request alone.
   max_batch_size: 32
+  # Agent frames (80 ms each) per decoded audio chunk: the first chunks follow
+  # the schedule, then every chunk holds stream_chunk_frames. Smaller first
+  # chunks send the first audio sooner, larger ones mean fewer decodes. The
+  # audio is the same either way, up to floating-point rounding. Each size is
+  # 1 to 25 frames: the decoder's memory was measured up to 25.
+  # stream_chunk_schedule: [4, 8, 16]
+  # stream_chunk_frames: 25
 
 # Single GPU: every node on rank 0.
 node_groups:

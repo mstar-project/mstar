@@ -171,7 +171,8 @@ GENERATE_AUDIO_WALK = "generate_audio"  # generate without emitting text
 CONDITIONING_LOOP, DECODE_LOOP = "cond_loop", "decode_loop"
 # The reply's audio streams from the LM partition to the codec partition one agent frame at a time.
 LM_PARTITION, CODEC_PARTITION, CODEC_WALK = "LM", "Codec", "codec_chunk"
-# New agent frames per audio chunk the stream releases: 4 frames (320 ms of audio) first, then growing
+# Default new agent frames per audio chunk the stream releases (model_kwargs stream_chunk_schedule and
+# stream_chunk_frames override them): 4 frames (320 ms of audio) first, then growing
 # to 25 frames (2 s), a ramp like Qwen3-TTS's for its 12 Hz codec, so a running stream costs few
 # decodes. Whatever the grouping, the decode equals a whole-track one up to floating-point rounding
 # (``IncrementalMimiDecoder``).
