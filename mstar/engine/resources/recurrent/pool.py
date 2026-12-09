@@ -10,7 +10,7 @@ from __future__ import annotations
 import logging
 import threading
 from collections import OrderedDict
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -32,7 +32,7 @@ from mstar.engine.resources.recurrent.config import (
     RecurrentStateSpec,
     RecurrentStep,
 )
-from mstar.engine.resources.resident import gather_column
+from mstar.engine.resources.resident import gather_column, swap_columns
 from mstar.engine.resources.resident_hooks import ANY_REPEATS
 from mstar.engine.resources.spec import ResourceReqConfig
 from mstar.engine.resources.step import (
@@ -81,6 +81,8 @@ class SlotState:
     generation: int = 0
     # tokens the state has taken in, which places its page boundaries
     tokens: int = 0
+    # with twin_slots, the slot a decode step writes (swaps with `index` on commit)
+    twin: int | None = None
 
 
 class SnapshotLease(NamedTuple):
@@ -143,6 +145,9 @@ class RecurrentAddressing:
     snapshot_every: int = 0
     # scatter_'s int64 copy of slot_indices, keyed by whether a graph capture made it
     scatter_index: dict[bool, torch.Tensor] = field(default_factory=dict, compare=False, repr=False)
+    # Under a decode step with twin slots, where each row writes (`slot_indices`
+    # is what it reads). None where rows update their slot in place.
+    write_slot_indices: torch.Tensor | None = None
 
 
 class RecurrentStatePool(Resource):
@@ -154,6 +159,7 @@ class RecurrentStatePool(Resource):
     # the node's planner and this pool's table of slots, once bound
     _resident: "ResidentPlanner | None" = None
     _resident_table: "ResidentTable | None" = None
+    _resident_twin_table: "ResidentTable | None" = None
 
     @classmethod
     def build(
@@ -189,17 +195,21 @@ class RecurrentStatePool(Resource):
         # the resource key, for errors
         self._name = name
         self._world_size = world_size
+        # twin-capable consumer opt-in and immutable per-(bucket, slot, label) contract
+        self._twin_consumer: str | None = None
+        self._twin_writes_predicate: Callable[[RecurrentStep, StepContext], bool] | None = None
+        self._cg_writes_twins: dict[CGSlotKey, bool] = {}
         # the start `set_start` gave, by block and layer, or None before it is called
         self._start: dict[tuple[str, int | None], torch.Tensor] | None = None
 
-        # One [num_layers, max_slots + prefix_slots, *shape] tensor per block. Layer-major so
+        # One [num_layers, allocated_slots + prefix_slots, *shape] tensor per block. Layer-major so
         # `blocks[name][layer]` is contiguous: FlashInfer's pool paths assert
         # the slot-major view is K-contiguous (stride(-1) == 1). A block that
-        # is not per layer is [max_slots + prefix_slots, *shape].
+        # is not per layer is [allocated_slots + prefix_slots, *shape].
         self._blocks: dict[str, torch.Tensor] = {
             name: torch.zeros(
                 (*((config.num_layers,) if block.per_layer else ()),
-                 config.max_slots + config.prefix_slots, *block.shape),
+                 config.allocated_slots + config.prefix_slots, *block.shape),
                 dtype=block.resolved_dtype(info or EngineResourceInfo(device=device), name),
                 device=device,
             )
@@ -211,7 +221,7 @@ class RecurrentStatePool(Resource):
         # rid -> label -> slot. Mirrors `KVManager._streams`.
         self._slots: dict[str, dict[str, SlotState]] = {}
         # reversed so `pop` hands out ascending ids, as the page allocator does
-        self._free: list[int] = list(reversed(range(config.max_slots)))
+        self._free: list[int] = list(reversed(range(config.allocated_slots)))
         if not config.disable_sink_slot:
             sink = self._free.pop()
             assert sink == SINK_SLOT, f"expected slot {SINK_SLOT} first, got {sink}"
@@ -242,9 +252,9 @@ class RecurrentStatePool(Resource):
         self._cg_max_bs = 0
         self._cg_max_tokens = 0
         self._cg_addressing: dict[CGSlotKey, RecurrentAddressing] = {}
-        # (slot_indices, has_state) mirrors per captured buffer: a steady batch
+        # (slot_indices, has_state, write_slot_indices) mirrors per captured buffer: a steady batch
         # addresses the same slots every step, so its copies are skipped
-        self._cg_mirrors: dict[CGSlotKey, tuple[H2DMirror, H2DMirror]] = {}
+        self._cg_mirrors: dict[CGSlotKey, tuple[H2DMirror, H2DMirror, H2DMirror | None]] = {}
         # copy-only H2D for the addressing, see `_build_addressing`
         self._index_stager = PinnedStager(torch.int32)
         self._state_stager = PinnedStager(torch.bool)
@@ -265,7 +275,7 @@ class RecurrentStatePool(Resource):
         # `filed` counts the snapshots ever filed, which can lower what a request waiting for KV pages needs.
         self._kv: KVManager | None = None
         self.filed = 0
-        first = config.max_slots
+        first = config.allocated_slots
         self._snap_free = list(reversed(range(first, first + config.prefix_slots)))
         self._snap_by_key: dict[bytes, int] = {}
         self._snap_meta: OrderedDict[int, tuple[bytes, bool]] = OrderedDict()
@@ -304,18 +314,19 @@ class RecurrentStatePool(Resource):
         # from the blocks, not the config: a dtype=None block is sized as resolved
         total_bytes = sum(t.nbytes for t in self._blocks.values())
         logger.info(
-            "recurrent state pool: %d usable slots (+%d sink, +%d snapshot) x "
+            "recurrent state pool: %d usable slots%s (+%d sink, +%d snapshot) x "
             "%d layers, %.2f MiB (%.2f KiB/slot), blocks=%s",
-            config.usable_slots, config.max_slots - config.usable_slots,
+            config.usable_slots, " (twin)" if config.twin_slots else "",
+            config.max_slots - config.usable_slots,
             config.prefix_slots, config.num_layers,
-            total_bytes / 2**20, total_bytes / (config.max_slots + config.prefix_slots) / 2**10,
+            total_bytes / 2**20, total_bytes / (config.allocated_slots + config.prefix_slots) / 2**10,
             {n: tuple(b.shape) for n, b in config.blocks.items()},
         )
 
     # Storage access
 
     def block(self, name: str, layer_idx: int | None = None) -> torch.Tensor:
-        """One layer's contiguous slot-major view of a block: ``[max_slots + prefix_slots, *shape]``.
+        """One layer's contiguous slot-major view of a block: ``[allocated_slots + prefix_slots, *shape]``.
         A block that is not per layer takes no ``layer_idx``."""
         per_layer = self.config.blocks[name].per_layer
         if per_layer == (layer_idx is None):
@@ -387,7 +398,8 @@ class RecurrentStatePool(Resource):
         capturing = torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
         index = rows.scatter_index.get(capturing)
         if index is None:
-            index = rows.scatter_index[capturing] = rows.slot_indices[: rows.num_rows].long()
+            target = rows.slot_indices if rows.write_slot_indices is None else rows.write_slot_indices
+            index = rows.scatter_index[capturing] = target[: rows.num_rows].long()
         self.block(name, layer_idx).index_copy_(0, index, value)
 
     def _need_sink(self, op: str) -> None:
@@ -402,7 +414,7 @@ class RecurrentStatePool(Resource):
 
     @property
     def num_free_slots(self) -> int:
-        return len(self._free)
+        return len(self._free) // self.config.slots_per_request
 
     @property
     def pad_index(self) -> int:
@@ -462,6 +474,10 @@ class RecurrentStatePool(Resource):
                 self._zero_slot(slot.index)
                 if free:
                     self._free.append(slot.index)
+                if slot.twin is not None:
+                    self._zero_slot(slot.twin)
+                    if free:
+                        self._free.append(slot.twin)
             if free:
                 labels.clear()
             else:
@@ -494,21 +510,25 @@ class RecurrentStatePool(Resource):
             slot = labels.get(label)
             if slot is not None:
                 return slot
+            per = self.config.slots_per_request
             kept = self._reserved.get(rid, 0)
-            if label not in self.config.labels or len(self._free) - self._kept + bool(kept) <= 0:
+            use_kept = min(kept, per)
+            if label not in self.config.labels or len(self._free) - self._kept + use_kept < per:
                 # an undeclared label, or every free slot is kept for an admitted request
                 return None
-            if kept:
-                self._kept -= 1
-                if kept == 1:
+            if use_kept:
+                self._kept -= use_kept
+                if kept <= use_kept:
                     del self._reserved[rid]
                 else:
-                    self._reserved[rid] = kept - 1
+                    self._reserved[rid] = kept - use_kept
             # Slot ids must be unique across the batch: kernels assume it rather
             # than check, and a scatter with two rows on one slot is
             # nondeterministic. The free list guarantees it.
-            slot = labels[label] = SlotState(index=self._free.pop())
-            self._admit_taken[(rid, label)] = (slot.index, bool(kept))
+            index = self._free.pop()
+            twin = self._free.pop() if self.config.twin_slots else None
+            slot = labels[label] = SlotState(index=index, twin=twin)
+            self._admit_taken[(rid, label)] = (slot.index, use_kept > 0)
             self._version += 1
             return slot
 
@@ -540,7 +560,8 @@ class RecurrentStatePool(Resource):
     def _reserve(self, rid: str, requests: int) -> int | None:
         """Reserve ``rid``'s slots when there is room for ``requests`` requests' slots."""
         with self._lock:
-            need, room = len(self.config.labels), len(self._free) - self._kept
+            need = len(self.config.labels) * self.config.slots_per_request
+            room = len(self._free) - self._kept
             if need * requests > room:
                 return room
             self._reserved[rid] = need
@@ -635,11 +656,15 @@ class RecurrentStatePool(Resource):
             if slot is None or slot.index != index:
                 continue  # reset or removed under us; the slot went with it
             del labels[label]
-            self._zero_slot(index)
-            self._free.append(index)
+            if slot.twin is not None:
+                self._zero_slot(slot.twin)
+                self._free.append(slot.twin)
+            self._zero_slot(slot.index)
+            self._free.append(slot.index)
             if reserved:
-                self._reserved[rid] = self._reserved.get(rid, 0) + 1
-                self._kept += 1
+                per = self.config.slots_per_request
+                self._reserved[rid] = self._reserved.get(rid, 0) + per
+                self._kept += per
             self._version += 1
 
     def _refused(self, rid: str, label: str) -> AdmitOutcome:
@@ -704,6 +729,8 @@ class RecurrentStatePool(Resource):
             "recurrent preplan is already pending; clear_preplan before "
             "planning a different step ahead"
         )
+        if self.config.twin_slots:
+            self.check_twin_consumer()
         if ctx.resident is not None:
             # the replay's kernels read the buffers its graph fills from the
             # table; the addressing memo is left to host-planned steps
@@ -727,14 +754,82 @@ class RecurrentStatePool(Resource):
             self._apply_restores(step)
 
         self._current = {}
+        lease = ctx.slot_lease
+        cg_bucket = lease.bucket if lease is not None else None
+        twins = self._writes_twins(step, ctx) if self.config.twin_slots else False
         for label, segments in self._group_by_label(step.segments or ()).items():
+            if self.config.twin_slots and cg_bucket is not None:
+                key = CGSlotKey(bucket=cg_bucket, slot=lease.slot, label=label)
+                recorded = self._cg_writes_twins.get(key)
+                if recorded is None:
+                    self._cg_writes_twins[key] = twins
+                elif recorded != twins:
+                    raise RuntimeError(
+                        f"recurrent pool {self._name!r}: bucket {cg_bucket} label {label!r} "
+                        f"was captured with twin_writes={recorded} and is now planned with {twins}; "
+                        "host and device would advance out of sync"
+                    )
             self._current[label] = self._build_addressing(
-                label, segments, ctx, pending,
+                label, segments, ctx, pending, twins=twins,
             )
         if ctx.is_preplan:
             self._preplanned = True
             self._cached_plan_output = self._current
         return self._current
+
+    @property
+    def twins_enabled(self) -> bool:
+        """Whether a twin-capable consumer has opted into out-of-place twin writes on this pool."""
+        return self._twin_consumer is not None
+
+    def enable_twins(
+        self,
+        consumer: str,
+        *,
+        writes_twins: Callable[[RecurrentStep, StepContext], bool],
+    ) -> None:
+        """Register the twin-capable consumer and its twin-write predicate for this pool."""
+        if not self.config.twin_slots:
+            raise ValueError(f"{self._name!r}: enable_twins called on a pool without twin_slots")
+        if self._twin_consumer is not None and self._twin_consumer != consumer:
+            raise ValueError(
+                f"{self._name!r}: twin_slots already enabled by {self._twin_consumer!r}, "
+                f"cannot rebind to {consumer!r}"
+            )
+        self._twin_consumer = consumer
+        self._twin_writes_predicate = writes_twins
+
+    def check_twin_consumer(self) -> None:
+        """Refuse a twin_slots pool with no bound twin-capable consumer."""
+        if self.config.twin_slots and self._twin_consumer is None:
+            raise ValueError(
+                f"{self._name!r} declares twin_slots, but no twin-capable consumer bound to it"
+            )
+
+    def post_bind_validate(self) -> None:
+        self.check_twin_consumer()
+
+    def _writes_twins(self, step: RecurrentStep, ctx: StepContext) -> bool:
+        """Ask the registered twin consumer whether this step writes out-of-place twins."""
+        if not self.config.twin_slots:
+            return False
+        self.check_twin_consumer()
+        assert self._twin_writes_predicate is not None
+        return bool(self._twin_writes_predicate(step, ctx))
+
+    def _commit_writes_twins(self, step: RecurrentStep, ctx: StepContext, label: str) -> bool:
+        """Single source of truth for whether ``commit`` swaps twins on ``label``.
+
+        Leased steps follow the immutable per-(bucket, slot, label) decision
+        recorded at capture/first plan (matching resident_gather and
+        resident_commit); eager steps query the registered consumer predicate.
+        """
+        lease = ctx.slot_lease
+        if lease is not None and lease.bucket is not None:
+            recorded = self._cg_writes_twins.get(CGSlotKey(bucket=lease.bucket, slot=lease.slot, label=label))
+            if recorded is not None:
+                return recorded
+        return self._writes_twins(step, ctx)
 
     def clear_preplan(self):
         """Drop the staged plan and give back the slots its pre-plan pass took.
@@ -769,12 +864,33 @@ class RecurrentStatePool(Resource):
             # walk is keyed (`KVManager.enable_prefix_cache`).
             page = self._kv.config.tokens_per_page if self._kv is not None and self._world_size == 1 else 0
             slots, is_pad, repeats = self._slots, ctx.is_padding_row, ctx.repeats
+            twin_slots = self.config.twin_slots
+            odd_repeats = twin_slots and repeats % 2 == 1
+            # A host-planned twin swap moved the request's slots without updating
+            # its resident table row (`ResidentPlanner._note_host_step` treats
+            # span-1 rows as moved, not stale); mark them stale once unlocked.
+            mark_stale: list[str] | None = None
+            need_stale = odd_repeats and ctx.resident is None and self._resident is not None
+            label_swaps: dict[str, bool] | None = {} if odd_repeats else None
             for segment in step.segments or ():
                 if segment.span <= 0 or is_pad(segment.request_id):
                     continue
                 labels = slots.get(segment.request_id)
                 slot = labels.get(segment.label) if labels else None
                 if slot is not None:
+                    if odd_repeats:
+                        swap = label_swaps.get(segment.label)
+                        if swap is None:
+                            swap = label_swaps[segment.label] = self._commit_writes_twins(step, ctx, segment.label)
+                        if swap:
+                            # before anything below reads the slot; the next plan
+                            # reads what this step wrote
+                            slot.index, slot.twin = slot.twin, slot.index
+                            self._version += 1
+                            if need_stale:
+                                if mark_stale is None:
+                                    mark_stale = []
+                                mark_stale.append(segment.request_id)
                     if not slot.has_state:
                         # the backend already wrote the pool; a later step resumes
                         slot.has_state = True
@@ -788,6 +904,10 @@ class RecurrentStatePool(Resource):
                 self._file_writes(step)
             if self._unkeyed:
                 self._file_decodes()
+
+        if mark_stale:
+            for rid in mark_stale:
+                self._resident.mark_stale(rid)
 
         for rid in self._fork_rids(step):
             if ctx.is_padding_row(rid):
@@ -1295,27 +1415,29 @@ class RecurrentStatePool(Resource):
     def _build_addressing(
         self, label: str, segments: list[Segment], ctx: StepContext,
         pending_forks: dict[tuple[str, str], bool] | None = None,
+        twins: bool = False,
     ) -> RecurrentAddressing:
         pad = self.pad_index
         memo_key = None
         if not pending_forks:
             memo_key = (
-                self._version, ctx.capture, tuple(ctx.request_ids),
+                self._version, ctx.capture, twins, tuple(ctx.request_ids),
                 tuple([seg.request_id for seg in segments]), tuple([seg.span > 0 for seg in segments]),
             )
             memo = self._addressing_memo.get(label)
             if memo is not None and memo[0] == memo_key:
-                if self._holds_staged(label, memo[3], ctx):
+                if self._holds_staged(label, memo[4], ctx):
                     # a capture records its own cast of the index (`scatter_`)
-                    memo[3].scatter_index.pop(True, None)
-                    return memo[3]
-                return self._stage_memoized(label, segments, ctx, *memo[:3])
+                    memo[4].scatter_index.pop(True, None)
+                    return memo[4]
+                return self._stage_memoized(label, segments, ctx, *memo[:4])
         else:
             # staged over the memo's buffers with the forks pending, which is no later step's addressing
             self._addressing_memo.pop(label, None)
         pending_forks = pending_forks or {}
         indices = []
         has_state = []
+        writes: list[int] | None = [] if twins else None
         for seg in segments:
             slot = (
                 None if ctx.capture or ctx.is_padding_row(seg.request_id)
@@ -1326,24 +1448,28 @@ class RecurrentStatePool(Resource):
                 # sink (or the sentinel), which nothing reads back
                 indices.append(pad)
                 has_state.append(False)
+                if writes is not None:
+                    writes.append(pad)
             else:
                 indices.append(slot.index)
                 has_state.append(
                     pending_forks.get((seg.request_id, label), slot.has_state)
                 )
+                if writes is not None:
+                    writes.append(slot.twin)
         if memo_key is None:
-            return self._stage_addressing(label, segments, ctx, indices, has_state)
-        return self._stage_memoized(label, segments, ctx, memo_key, indices, has_state)
+            return self._stage_addressing(label, segments, ctx, indices, has_state, writes)
+        return self._stage_memoized(label, segments, ctx, memo_key, indices, has_state, writes)
 
     def _stage_memoized(
         self, label: str, segments: list[Segment], ctx: StepContext, memo_key: tuple,
-        indices: list[int], has_state: list[bool],
+        indices: list[int], has_state: list[bool], writes: list[int] | None,
     ) -> RecurrentAddressing:
         """Stage the addressing and keep it with its memo, for the next step addressed the same way."""
-        staged = self._stage_addressing(label, segments, ctx, indices, has_state)
+        staged = self._stage_addressing(label, segments, ctx, indices, has_state, writes)
         # Only an eager buffer holds what its last staging wrote: a resident replay fills a captured one itself.
         kept = staged if ctx.slot_lease is None and not ctx.capture and not staged.snapshots else None
-        self._addressing_memo[label] = (memo_key, indices, has_state, kept)
+        self._addressing_memo[label] = (memo_key, indices, has_state, writes, kept)
         return staged
 
     def _holds_staged(self, label: str, staged: RecurrentAddressing | None, ctx: StepContext) -> bool:
@@ -1355,7 +1481,7 @@ class RecurrentStatePool(Resource):
 
     def _stage_addressing(
         self, label: str, segments: list[Segment], ctx: StepContext,
-        indices: list[int], has_state: list[bool],
+        indices: list[int], has_state: list[bool], writes: list[int] | None,
     ) -> RecurrentAddressing:
         pad = self.pad_index
         snapshots = ()
@@ -1382,6 +1508,10 @@ class RecurrentStatePool(Resource):
         self._state_stager.copy_(
             target.has_state, has_state, pad_value=False, mirror=mirrors[1],
         )
+        if writes is not None:
+            self._index_stager.copy_(
+                target.write_slot_indices, writes, pad_value=pad, mirror=mirrors[2],
+            )
         return RecurrentAddressing(
             slot_indices=target.slot_indices,
             has_state=target.has_state,
@@ -1396,11 +1526,12 @@ class RecurrentStatePool(Resource):
                 self._checkpoint_every(segments, ctx) if snapshots
                 else self._kv.config.tokens_per_page if self._kv is not None else 0
             ),
+            write_slot_indices=target.write_slot_indices if writes is not None else None,
         )
 
     def _addressing_buffers(
         self, label: str, ctx: StepContext, num_rows: int,
-    ) -> tuple[RecurrentAddressing, tuple[H2DMirror | None, H2DMirror | None]]:
+    ) -> tuple[RecurrentAddressing, tuple[H2DMirror | None, H2DMirror | None, H2DMirror | None]]:
         """The buffers this step fills, and their mirrors (captured buffers only).
 
         Under capture they are static per (bucket, slot, label) and sized to the
@@ -1411,14 +1542,14 @@ class RecurrentStatePool(Resource):
             buf = self._eager_addressing.get(label)
             if buf is None or buf.slot_indices.numel() < num_rows:
                 buf = self._eager_addressing[label] = self._new_buffers(num_rows)
-            return buf, (None, None)
+            return buf, (None, None, None)
 
         key = CGSlotKey(bucket=lease.bucket, slot=lease.slot, label=label)
         buf = self._cg_addressing.get(key)
         if buf is None:
             size = max(self._cg_max_bs, lease.bucket.bs, num_rows)
             buf = self._cg_addressing[key] = self._new_buffers(size)
-            self._cg_mirrors[key] = (H2DMirror(), H2DMirror())
+            self._cg_mirrors[key] = (H2DMirror(), H2DMirror(), H2DMirror() if self.config.twin_slots else None)
         assert buf.slot_indices.numel() >= num_rows, (
             f"recurrent addressing for {key} holds "
             f"{buf.slot_indices.numel()} rows but this step planned {num_rows}"
@@ -1432,6 +1563,10 @@ class RecurrentStatePool(Resource):
             ),
             has_state=torch.zeros(size, dtype=torch.bool, device=self._device),
             num_rows=0,
+            write_slot_indices=(
+                torch.full((size,), self.pad_index, dtype=torch.int32, device=self._device)
+                if self.config.twin_slots else None
+            ),
         )
 
     def addressing(self, label: str = "main") -> RecurrentAddressing:
@@ -1448,9 +1583,13 @@ class RecurrentStatePool(Resource):
     # Resident planning
 
     def max_repeats(self, step, ctx) -> int:
-        """A row's state is updated in place, at its slot. While prefix snapshots
-        are on, a run ends on each keyed row's next page boundary, where commit
-        snapshots it: a replay can't stop to copy the state mid-run."""
+        """A row's state is updated in place, or swaps twins in-graph on a
+        resident step. Without resident planning, a repeating graph cannot swap
+        twins between replays. While prefix snapshots are on, a run ends on each
+        keyed row's next page boundary, where commit snapshots it: a replay
+        can't stop to copy the state mid-run."""
+        if self.config.twin_slots and ctx.resident is None:
+            return 1
         if self._kv is None:
             return ANY_REPEATS
         page = self._kv.config.tokens_per_page
@@ -1474,9 +1613,22 @@ class RecurrentStatePool(Resource):
         self._resident = planner
         self._resident_key = key
         self._resident_table = planner.table()
+        self._resident_twin_table = planner.table() if self.config.twin_slots else None
 
     def resident_row(self, rid: int, slot: int, row: list[int], writes: "ResidentWrites") -> None:
-        row[self._resident_table.col] = self._slots[rid][writes.streams[self._resident_key].label].index
+        st = self._slots[rid][writes.streams[self._resident_key].label]
+        row[self._resident_table.col] = st.index
+        if self._resident_twin_table is not None:
+            row[self._resident_twin_table.col] = st.twin
+
+    def _resident_writes_twins(self, step: "CapturedResidentStep") -> bool:
+        if self._resident_twin_table is None:
+            return False
+        stream = step.streams.get(self._resident_key)
+        if stream is None:
+            return False
+        key = CGSlotKey(bucket=step.bucket, slot=step.slot, label=stream.label)
+        return self._cg_writes_twins.get(key, False)
 
     def resident_gather(self, step: "CapturedResidentStep") -> None:
         stream = step.streams[self._resident_key]
@@ -1484,12 +1636,22 @@ class RecurrentStatePool(Resource):
             raise ValueError(f"recurrent pool {self._resident_key!r}: a resident step advances its state, not reads it")
         key = CGSlotKey(bucket=step.bucket, slot=step.slot, label=stream.label)
         table = self._resident_table
+        addr = self._cg_addressing[key]
         # a padding row reads the trash row's zero, which is SINK_SLOT
-        gather_column(self._resident.store, step.slots, table.stride, table.col, self._cg_addressing[key].slot_indices)
+        gather_column(self._resident.store, step.slots, table.stride, table.col, addr.slot_indices)
+        if self._resident_writes_twins(step) and addr.write_slot_indices is not None:
+            wtable = self._resident_twin_table
+            gather_column(self._resident.store, step.slots, wtable.stride, wtable.col, addr.write_slot_indices)
         # A replay never writes `has_state`, which the capture left False on every row. A resident row reads its own
         # slot, which holds zeros until its first write, as the default start does, so the capture's `gather` selects
         # no start.
         self._current[stream.label] = replace(self._current[stream.label], every_row_has_state=True)
+
+    def resident_commit(self, step: "CapturedResidentStep") -> None:
+        if not self._resident_writes_twins(step):
+            return
+        table, wtable = self._resident_table, self._resident_twin_table
+        swap_columns(self._resident.store, step.slots, table.stride, table.col, wtable.col)
 
     # Engine lifecycle
 
@@ -1522,5 +1684,6 @@ class RecurrentStatePool(Resource):
         self._slot_views.clear()
         self._cg_addressing.clear()
         self._cg_mirrors.clear()
+        self._cg_writes_twins.clear()
         self._eager_addressing.clear()
         self._current.clear()

@@ -318,6 +318,11 @@ class RecurrentStateConfig:
     # `prefill_rewrites`), so a prefix hit, which skips only steps before that one, restores nothing here.
     prefill_rewrites: bool = False
 
+    # Two slots per (request, label): a decode step reads one and writes the
+    # other, swapping them on commit. Doubles state memory; supported only with
+    # a twin-capable consumer (e.g. AITER FlyDSL GDN decode) and refused otherwise.
+    twin_slots: bool = False
+
     def __post_init__(self):
         if not self.blocks:
             raise ValueError("a recurrent state pool must declare a block")
@@ -346,6 +351,17 @@ class RecurrentStateConfig:
     def usable_slots(self) -> int:
         """Slots requests can hold; the sink is not one of them."""
         return self.max_slots - (0 if self.disable_sink_slot else 1)
+
+    @property
+    def slots_per_request(self) -> int:
+        """Backing pool slots held per (request, label)."""
+        return 2 if self.twin_slots else 1
+
+    @property
+    def allocated_slots(self) -> int:
+        """Backing slots allocated in the tensors (excluding prefix snapshots)."""
+        sink = 0 if self.disable_sink_slot else 1
+        return sink + self.usable_slots * self.slots_per_request
 
     def shard(self, num_shards: int) -> None:
         """Narrow every block's sharded axes. Idempotent, so the pool and its
@@ -430,10 +446,12 @@ class RecurrentStateSpec(NodeResourceSpec):
     def apply_yaml_overrides(
         self, max_slots: int | None = None, state_dtype: str | None = None,
         prefix_slots: int | None = None, max_slots_of: str | None = None,
+        twin_slots: bool | None = None,
     ):
         """How many slots this deployment gets, or the pool it takes them
-        from, the state's dtype, and how many snapshots it keeps for prefix
-        reuse. A ``max_slots`` here wins over ``max_slots_of``.
+        from, the state's dtype, how many snapshots it keeps for prefix
+        reuse, and whether each request holds twin slots for out-of-place
+        decode updates. A ``max_slots`` here wins over ``max_slots_of``.
 
         Block shapes are the model's and not tunable. The dtype trades
         accumulated precision against bandwidth and decides which kernels the
@@ -445,6 +463,8 @@ class RecurrentStateSpec(NodeResourceSpec):
             self.config.max_slots, self.config.max_slots_of = max_slots, None
         if prefix_slots is not None:
             self.config.prefix_slots = prefix_slots
+        if twin_slots is not None:
+            self.config.twin_slots = bool(twin_slots)
         self.config.check_slots()
         if state_dtype is not None:
             dtype = parse_yaml_dtype(state_dtype)

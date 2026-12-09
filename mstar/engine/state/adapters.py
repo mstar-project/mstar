@@ -2994,6 +2994,16 @@ class ValueHandle(ArrayHandle):
         self._layouts = _field_layouts(array, bindings)
         # `_step_written` holds the fields a kept step writes itself, and `_written` those each layer's write set.
         self._step_written = written_by_step(array)
+        if getattr(getattr(self._pool, "config", None), "twin_slots", False):
+            if (
+                not self._pool.twins_enabled
+                or self._step_written
+                or any(not getattr(r, "_supports_twin_slots", False) for r in self._runners.values())
+            ):
+                raise ValueError(
+                    f"{array.name!r} declares twin_slots, but Value handle has fields or ops "
+                    "that update slots in place rather than through a twin-capable consumer"
+                )
         for bound in bindings:
             if bound.key == array.name:
                 bound.binding.attach(self, bound.key, runs[bound.key])

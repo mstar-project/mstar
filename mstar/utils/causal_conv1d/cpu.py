@@ -62,6 +62,7 @@ def causal_conv1d_update(
     null_block_id: int = 0,
     out: torch.Tensor | None = None,
     update_state: bool = True,
+    write_indices: torch.Tensor | None = None,
     **unused,
 ) -> torch.Tensor:
     """``x`` ``[batch, dim]``, one token a row, or ``[batch, dim, seqlen]``: each row's slot window
@@ -91,5 +92,6 @@ def causal_conv1d_update(
                 y = y + bias.float()
             outs[row, :, t] = _activate(y, activation).to(out.dtype)
         if update_state:
-            conv_state[slot] = seq[:, seq.shape[1] - taps:]
+            dst = slot if write_indices is None else int(write_indices[row])
+            conv_state[dst] = seq[:, seq.shape[1] - taps:]
     return out.to(dtype)

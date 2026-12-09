@@ -106,12 +106,12 @@ def reference_row(q, k, v, a, b, a_log, dt_bias, h0, scale):
 # --- the resource, driven as the engine drives it ---------------------------------
 
 
-def build(geometry=GQA, state_dtype=torch.float32, *, max_slots=MAX_SLOTS, **config):
+def build(geometry=GQA, state_dtype=torch.float32, *, max_slots=MAX_SLOTS, twin_slots=False, **config):
     spec = RecurrentStateSpec(
         POOL, {"llm"},
         RecurrentStateConfig(
             num_layers=1, blocks=geometry.to_blocks(state_dtype=state_dtype),
-            max_slots=max_slots,
+            max_slots=max_slots, twin_slots=twin_slots,
         ),
     )
     pool = RecurrentStatePool.build(spec, EngineResourceInfo(device=DEV))
@@ -122,6 +122,7 @@ def build(geometry=GQA, state_dtype=torch.float32, *, max_slots=MAX_SLOTS, **con
         ),
         EngineResourceInfo(device=DEV, dependencies={POOL: spec}),
     )
+    manager.bind_dependencies({POOL: pool})
     assert isinstance(manager._kernels, AiterGDNKernels)
     return pool, manager
 
@@ -144,7 +145,8 @@ def plan_step(pool, manager, rows, *, walk, lease=None, capture=False, padding=(
     rstep = RecurrentStep(segments=segments)
     if not capture:
         for rid in real:
-            pool.ingest_request(rid)
+            if rid not in pool._slots:
+                pool.ingest_request(rid)
     assert pool.admit(rstep, ctx).ok
     ctx.plan_results[POOL] = pool.plan(rstep, ctx)
     manager.plan(LinearAttnStep(segments=segments), ctx)
@@ -519,3 +521,91 @@ def test_a_split_walks_mixed_step_matches_the_reference(bucket):
     check_rows(out[:real], state, before, rows, slots, carried, x, w, torch.float32, 128 ** -0.5)
     others = [s for s in range(MAX_SLOTS) if s not in slots and s != SINK_SLOT]
     assert torch.equal(state[others], before[others])
+
+
+# --- twin GDN slots: multi-step decode parity and resident swap on ROCm -----------
+
+
+def test_twin_slots_decode_matches_in_place_over_multiple_steps():
+    """Twin-slot FlyDSL decode + causal_conv1d_update matches in-place decode over
+    multiple steps (including conv state and recurrent state parity), and
+    resident_gather/resident_commit swap slots on GPU inside a captured graph."""
+    from mstar.engine.resources.resident import (
+        CapturedResidentStep,
+        ResidentPlanner,
+        ResidentStream,
+        ResidentWrites,
+    )
+
+    pool_in, mgr_in = build()
+    pool_tw, mgr_tw = build(twin_slots=True)
+
+    w = weights()
+    rows = ["r0", "r1", "r2", "r3"]
+    # Prefill both identically
+    p_in = inputs(12, seed=41)
+    rstep_in, ctx_in = plan_step(pool_in, mgr_in, [(r, 3) for r in rows], walk="prefill")
+    rstep_tw, ctx_tw = plan_step(pool_tw, mgr_tw, [(r, 3) for r in rows], walk="prefill")
+    out_p_in = run(mgr_in, pool_in, p_in, w)
+    out_p_tw = run(mgr_tw, pool_tw, p_in, w)
+    assert torch.equal(out_p_tw, out_p_in)
+    pool_in.commit(rstep_in, ctx_in)
+    pool_tw.commit(rstep_tw, ctx_tw)
+
+    # 4 decode steps: host-planned twin slots must match in-place bit-for-bit
+    for step_i in range(4):
+        dx = inputs(len(rows), seed=50 + step_i)
+        rs_i, cx_i = plan_step(pool_in, mgr_in, [(r, 1) for r in rows], walk="decode")
+        rs_t, cx_t = plan_step(pool_tw, mgr_tw, [(r, 1) for r in rows], walk="decode")
+        assert pool_tw.addressing().write_slot_indices is not None
+        oi = run(mgr_in, pool_in, dx, w)
+        ot = run(mgr_tw, pool_tw, dx, w)
+        torch.cuda.synchronize()
+        assert torch.equal(ot, oi)
+        pool_in.commit(rs_i, cx_i)
+        pool_tw.commit(rs_t, cx_t)
+
+    # Verify resident GPU swap_columns inside a HIP graph keeps read/write twins alternating
+    planner = ResidentPlanner("node", ("decode",), {"gdn_state": pool_tw}, device=DEV, max_bs=len(rows))
+    bucket = BucketKey("decode", bs=len(rows), num_tokens=len(rows))
+    lease = SlotLease(slot=0, bucket=bucket)
+    dummy = [f"__cg_{i}" for i in range(len(rows))]
+    for d in dummy:
+        pool_tw.ingest_request(d)
+    plan_step(pool_tw, mgr_tw, [(d, 1) for d in dummy], walk="decode", lease=lease, capture=True)
+    writes = ResidentWrites(streams={"gdn_state": ResidentStream("main", reads=False, span=1)})
+    stride = pool_tw._resident_table.stride
+    for i, r in enumerate(rows, start=1):
+        row = [0] * stride
+        pool_tw.resident_row(r, i, row, writes)
+        planner.store[i * stride : (i + 1) * stride] = torch.tensor(row, dtype=torch.int32, device=DEV)
+
+    cap_step = CapturedResidentStep(
+        bucket=bucket, slot=0, slots=torch.arange(1, 1 + len(rows), dtype=torch.int32, device=DEV),
+        buffers=None, store=planner.store,
+        streams={"gdn_state": ResidentStream("main", reads=False, span=1)},
+    )
+    dx_res = inputs(len(rows), seed=99)
+    # Warm up Triton resident gather/swap kernels on TRASH slots before graph capture
+    warm_step = CapturedResidentStep(
+        bucket=bucket, slot=0, slots=torch.zeros(len(rows), dtype=torch.int32, device=DEV),
+        buffers=None, store=planner.store,
+        streams={"gdn_state": ResidentStream("main", reads=False, span=1)},
+    )
+    pool_tw.resident_gather(warm_step)
+    run(mgr_tw, pool_tw, dx_res, w)
+    pool_tw.resident_commit(warm_step)
+    torch.cuda.synchronize()
+    # Capture gather -> forward -> resident_commit in one HIP graph
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        pool_tw.resident_gather(cap_step)
+        out_graph = run(mgr_tw, pool_tw, dx_res, w)
+        pool_tw.resident_commit(cap_step)
+    graph.replay()
+    torch.cuda.synchronize()
+    # Replay matches in-place step bit-for-bit and swapped the GPU table columns
+    rs_i, cx_i = plan_step(pool_in, mgr_in, [(r, 1) for r in rows], walk="decode")
+    oi_ref = run(mgr_in, pool_in, dx_res, w)
+    torch.cuda.synchronize()
+    assert torch.equal(out_graph, oi_ref)

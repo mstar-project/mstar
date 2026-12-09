@@ -7,6 +7,7 @@ import pytest
 import torch
 
 from mstar.engine.resources.linear_attn.gdn import GDNManager
+from mstar.engine.resources.recurrent.pool import RecurrentAddressing
 from mstar.model.keys import MIXED
 from mstar.model.qwen3_5.config import SAMPLER
 from mstar.model.qwen3_5.qwen3_5_model import Qwen3_5DenseModel
@@ -61,9 +62,11 @@ class _Recorder(GDNManager):
 def test_the_kernel_follows_a_packed_capture_not_the_spans(force_prefill, spans, kind):
     gdn = _Recorder()
     segments = [SimpleNamespace(span=s) for s in spans]
-    addressing = SimpleNamespace(slot_indices=torch.zeros(4, dtype=torch.long),
-                                 has_state=torch.zeros(4, dtype=torch.bool),
-                                 snapshots=(), snapshot_every=0)
+    addressing = RecurrentAddressing(
+        slot_indices=torch.zeros(4, dtype=torch.long),
+        has_state=torch.zeros(4, dtype=torch.bool),
+        num_rows=len(spans),
+    )
     ctx = SimpleNamespace(force_prefill=force_prefill, slot_lease=None, graph_walk="decode")
 
     gdn._build_plan("main", segments, addressing, ctx)
