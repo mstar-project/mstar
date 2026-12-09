@@ -400,8 +400,8 @@ class Qwen3OmniModel(Model):
                 "workspace_mb": 256,
             },
             VISION_ATTN: {
-                # Frames of 256 patches or more fill the largest captured bucket at this many; a step with more
-                # frames runs the block loop eagerly (`PackedBlockLoopEncoder._fits_capture`).
+                # Frames of 256 patches or more fill the largest captured bucket at this many, however many
+                # requests share the step; a request with more runs alone and eagerly (`cg_key_info`).
                 "max_segments_per_step": VisionEncoderSubmodule.BLOCK_LOOP_PATCH_BUCKETS[-1] // 256,
                 # FA2's split-KV partials at the 8192-patch bucket: ~95 MB.
                 "workspace_mb": 128,
