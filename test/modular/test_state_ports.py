@@ -78,7 +78,7 @@ from mstar.model.command_a_plus.command_a_plus_model import CommandAPlusModel
 from mstar.model.command_a_plus.submodules import CommandAPlusLLMSubmodule
 from mstar.model.components.block_loop_encoder import VISION_BLOCK_LOOP
 from mstar.model.components.request_kwargs import sampler_capabilities
-from mstar.model.components.sampled_token_decoder import DeclaredTokenDecoder
+from mstar.model.components.sampled_token_decoder import SampledTokenDecoder
 from mstar.model.keys import MIXED, PREFILL_TEXT, ROPE
 from mstar.model.multimodal import media_walk_names, vision_encoder
 from mstar.model.multimodal_decoder import DeclaredDecoderModel, MultimodalDecoderModel
@@ -873,7 +873,7 @@ def test_a_qwen3_5_step_counts_the_scaffolds_draw_through_its_handle():
 
 
 def test_the_handle_path_binds_and_steps_the_array_its_class_names():
-    class _Node(DeclaredTokenDecoder):
+    class _Node(SampledTokenDecoder):
         KV_CACHE = "kv"
 
     node = _Node(None, SimpleNamespace(stop_token_ids=frozenset()))
@@ -1047,8 +1047,7 @@ class _StubMasters:
 
 def test_a_node_given_a_loop_back_by_step_repeats_reads_its_token_through_the_samplers_handle(tmp_path):
     """Command A+ reads the routed token until a deployment's ``step_repeats:`` gives its decode walk a loop-back.
-    Its decode step then reads each row's token through the sampler's handle, where `SampledTokenDecoder` reads it
-    off the engine's inputs."""
+    Its decode step then reads each row's token through the sampler's handle, not off the engine's inputs."""
     model = _command_a_plus(tmp_path)
     node = _bind(CommandAPlusLLMSubmodule(torch.nn.Module(), model.config, (model.image_encoder,)), model)
     masters = _StubMasters({3: 41, 5: 43})

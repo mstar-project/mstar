@@ -4,7 +4,7 @@ The contract freezes that one surface, so a ported model that also imports a res
 engine's inputs, can break with no contract change, and later PRs can't move what it reached for. Nothing at run time
 would notice, so this reads each package's source. The base classes are the bridge, so they aren't read. Each exception
 says why it stands or which PR deletes it, and an exception nothing uses any more fails too, so the list only shrinks.
-A scaffold node takes its handle calls from `DeclaredTokenDecoder` rather than writing them again.
+A scaffold node takes its handle calls from `SampledTokenDecoder` rather than writing them again.
 
 Every model package is ported, so a new model arrives on the contract. ``MODEL_REGISTRY`` loads a model only from a
 listed package, so a model can't sit where that rule doesn't look. The adapters that bind a declaration to a resource
@@ -264,16 +264,13 @@ def _hook_violations(
     ``bases`` gives the bases of the classes the ported files define, so a node under a ported scaffold node counts
     too."""
     found, used = [], set()
-    declared = _descendants(bases, "DeclaredTokenDecoder")
-    sampled = _descendants(bases, "SampledTokenDecoder") | declared
+    sampled = _descendants(bases, "SampledTokenDecoder")
     for node in ast.walk(ast.parse(source)):
         if not isinstance(node, ast.ClassDef):
             continue
         own = {ast.unparse(base).rsplit(".", 1)[-1] for base in node.bases}
         if not own & sampled:
             continue
-        if not own & declared:
-            found.append(f"{node.name} subclasses SampledTokenDecoder")
         for item in node.body:
             if isinstance(item, ast.FunctionDef) and item.name in _HOOKS:
                 if (path, node.name, item.name) in OWN_HOOKS:
@@ -371,13 +368,13 @@ def test_a_ported_scaffold_node_writes_no_handle_hook_itself():
         in_file, used_in_file = _hook_violations(path.read_text(), str(path), bases)
         found += [f"{path}: {violation}" for violation in in_file]
         used |= used_in_file
-    assert not found, f"these repeat DeclaredTokenDecoder's handle calls: {found}"
+    assert not found, f"these repeat SampledTokenDecoder's handle calls: {found}"
     assert OWN_HOOKS.keys() <= used, f"delete these exceptions: {sorted(OWN_HOOKS.keys() - used)}"
 
 
 def test_a_node_under_a_ported_scaffold_node_is_checked_too():
     source = "class CanaryDecoderSubmodule(EncoderDecoderNode):\n    def node_step(self):\n        pass\n"
-    bases = {"EncoderDecoderNode": {"DeclaredTokenDecoder"}, "CanaryDecoderSubmodule": {"EncoderDecoderNode"}}
+    bases = {"EncoderDecoderNode": {"SampledTokenDecoder"}, "CanaryDecoderSubmodule": {"EncoderDecoderNode"}}
     found, _ = _hook_violations(source, "x.py", bases)
     assert found == ["CanaryDecoderSubmodule.node_step at line 2"], "a hook under EncoderDecoderNode would pass"
 

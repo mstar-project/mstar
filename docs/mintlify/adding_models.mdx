@@ -31,7 +31,7 @@ The model class implements four abstract hooks. `process_prompt`, `get_graph_wal
 
 A scaffold implements part of this for you. `DeclaredDecoderModel` is a model class that implements all four hooks for a decoder that prefills text and media. `EncoderDecoderNode` is a node that decodes against a fixed encoder output, and `DenoiseLoopSubmodule` is a node that runs a known number of denoise iterations.
 
-`DeclaredTokenDecoder` is a node that samples one token per row per step, from a KV cache and a sampler declared under `KV_CACHE` and `SAMPLER`. It writes the handle calls, the step declaration, the captures and the stop check, so a subclass such as Orpheus’s LLM node leaves them out. The state lint refuses a ported node that writes the handle calls again.
+`SampledTokenDecoder` is a node that samples one token per row per step, from a KV cache and a sampler declared under `KV_CACHE` and `SAMPLER`. It writes the handle calls, the step declaration, the captures and the stop check, so a subclass such as Orpheus’s LLM node leaves them out. The state lint refuses a ported node that writes the handle calls again.
 
 <a id="ported-packages"></a>
 <a id="worked-example-a-vision-language-model-on-the-vlm-scaffold"></a>

@@ -6,7 +6,7 @@ declared on the state contract.
 (`mstar.model.components.dspark`) or an EAGLE-3 one
 (`mstar.model.components.eagle3`): the drafter's layers follow the target's in
 its KV array, and every decode step drafts ``num_draft_tokens`` tokens and
-verifies them in the same step (`DeclaredTokenDecoder`). Without the block the
+verifies them in the same step (`SampledTokenDecoder`). Without the block the
 model is plain Qwen3.
 """
 from __future__ import annotations

@@ -1,6 +1,6 @@
 """Muse Glimmer's node submodules: the LLM and the vision encoder.
 
-Both build on the shared scaffolds (`DeclaredTokenDecoder`,
+Both build on the shared scaffolds (`SampledTokenDecoder`,
 `PackedBlockLoopEncoder`). Positions are plain 1D and advance one per token,
 images included, so the position resource's own counters place every step.
 """
@@ -18,7 +18,7 @@ from mstar.engine.state import (
     kernel_setting,
 )
 from mstar.model.components.block_loop_encoder import PackedBlockLoopEncoder
-from mstar.model.components.sampled_token_decoder import DeclaredTokenDecoder
+from mstar.model.components.sampled_token_decoder import SampledTokenDecoder
 from mstar.model.muse.components.vision import tower_inputs
 from mstar.model.muse.config import (
     VISION_ATTN,
@@ -30,7 +30,7 @@ from mstar.model.muse.config import (
 from mstar.model.submodule_base import NodeInputs
 
 
-class LLMSubmodule(DeclaredTokenDecoder):
+class LLMSubmodule(SampledTokenDecoder):
     pass
 
 

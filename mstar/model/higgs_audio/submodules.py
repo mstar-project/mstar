@@ -23,7 +23,7 @@ from mstar.engine.accelerator_graph_config import (
     PiecewiseCallInputs,
 )
 from mstar.engine.engine import ExecutingBatch
-from mstar.model.components.sampled_token_decoder import DeclaredTokenDecoder
+from mstar.model.components.sampled_token_decoder import SampledTokenDecoder
 from mstar.model.higgs_audio.config import HiggsAudioModelConfig
 from mstar.model.multimodal import MEDIA_LAYOUT, media_grids
 from mstar.model.submodule_base import ModelInputsFromEngine, NodeInputs, NodeSubmodule
@@ -220,7 +220,7 @@ class HiggsAudioEncoderSubmodule(NodeSubmodule):
         return self.forward_batched(graph_walk, engine_inputs, **kwargs)[rid]
 
 
-class HiggsAudioLLMSubmodule(DeclaredTokenDecoder):
+class HiggsAudioLLMSubmodule(SampledTokenDecoder):
     # the ladders higgs captured before moving onto the scaffold
     PREFILL_MEDIA_TOKEN_BUCKETS = [64, 128, 256, 512, 1024, 2048]
     PREFILL_MEDIA_CAPTURE_BATCH_SIZES = [1, 2, 4, 8]

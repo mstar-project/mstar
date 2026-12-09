@@ -1,5 +1,5 @@
 """DeepSeek-OCR's two nodes: the DeepEncoder over image views, which keeps no
-state, and the decoder on the shared `DeclaredTokenDecoder`."""
+state, and the decoder on the shared `SampledTokenDecoder`."""
 
 from collections.abc import Sequence
 from typing import Any
@@ -13,7 +13,7 @@ from mstar.engine.accelerator_graph_config import (
     PiecewiseBatchedConfig,
     PiecewiseCallInputs,
 )
-from mstar.model.components.sampled_token_decoder import DeclaredTokenDecoder
+from mstar.model.components.sampled_token_decoder import SampledTokenDecoder
 from mstar.model.deepseek_ocr.components.deepencoder import DeepEncoder
 from mstar.model.deepseek_ocr.components.language_model import DeepseekOCRLanguageModel
 from mstar.model.deepseek_ocr.config import DeepseekOCRTextConfig
@@ -126,7 +126,7 @@ class DeepseekOCRVisionSubmodule(NodeSubmodule):
         return {rid: {self.output: [r]} for rid, r in zip(engine_inputs.request_ids, rows, strict=True)}
 
 
-class DeepseekOCRLLMSubmodule(DeclaredTokenDecoder):
+class DeepseekOCRLLMSubmodule(SampledTokenDecoder):
     """``model`` is a `DeepseekOCRLanguageModel` that attends through the node's ``kv_cache`` array."""
 
     # Decode and the prefills replay CUDA graphs of the eager kernels;

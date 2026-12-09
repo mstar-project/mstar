@@ -2,7 +2,7 @@
 
 Two nodes: ``vision_encoder`` (DeepEncoder: SAM-B + CLIP-L + projector) turns
 a request's image views into the rows of its ``<image>`` tokens, and ``LLM``
-(a DeepSeek-V2 MoE decoder with plain attention, a `DeclaredTokenDecoder`)
+(a DeepSeek-V2 MoE decoder with plain attention, a `SampledTokenDecoder`)
 splices them in and prefills the prompt as one row, then decodes. The views
 are cut on the API server, as the model card's ``infer`` cuts them; see
 ``preprocessing``. The decoder's KV cache and sampler are declared in
