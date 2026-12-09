@@ -31,6 +31,8 @@ Text-only mode:
 """
 
 import logging
+import math
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -122,6 +124,14 @@ logger = logging.getLogger(__name__)
 
 # In a prefill schedule entry: how many of the step's text tensors lead its attachment
 TEXT_BEFORE = "text_before"
+# Each image's and video's (T, H, W) grid, and each video's seconds per grid,
+# as host values: process_prompt records them per request, and walk_plan gives
+# each vision step its attachment's, so the step's nodes never read a grid off
+# the device.
+VISION_GRIDS = "vision_grids"
+VIDEO_SECONDS_PER_GRID = "video_seconds_per_grid"
+VISION_GRID = "vision_grid"
+SECONDS_PER_GRID = "seconds_per_grid"
 # the vision tower's rotary frequencies, as the vision_encoder node holds the tower
 VISION_ROTARY_FREQS = "model.rotary_pos_emb.inv_freq"
 
@@ -224,12 +234,21 @@ def _thinker_steps(plan: list[PromptPart]) -> list[ThinkerStep]:
     return steps
 
 
+class ThinkerPrefill(NamedTuple):
+    """A Thinker prefill walk: its signal bindings, how many text spans lead
+    its attachment, and the attachment (None for a text-only step)."""
+    walk: str
+    bind: dict[str, str]
+    text_before: int
+    item: PromptPart | None
+
+
 class ImageSpan(NamedTuple):
     length: int
     advance: int
 
 
-def image_span(grid_thw: torch.Tensor, merge_size: int) -> ImageSpan:
+def image_span(grid_thw: Sequence[int], merge_size: int) -> ImageSpan:
     """An image's tokens share one temporal position and sit on the merged
     grid, so it advances the position by the grid's longer side."""
     t, h, w = (int(n) for n in grid_thw)
@@ -245,6 +264,7 @@ class Qwen3OmniModel(Model):
     """Qwen3-Omni: Thinker + Talker + Code2Wav 3-partition streaming model."""
 
     LENGTH_KWARGS = ("max_output_tokens", "talker_max_output_tokens")
+    INTERNAL_KWARGS = (VISION_GRIDS,)
     PREPROCESS_PARALLEL = True
 
     def __init__(
@@ -594,10 +614,7 @@ class Qwen3OmniModel(Model):
         prefill_vision = Sequential([
             GraphNode(
                 name="vision_encoder",
-                # image_grid_thw / video_grid_thw carries the (T, H, W) grid
-                # dimensions per image/video, used by the encoder to compute
-                # spatial position IDs and patch counts.
-                input_names=["pixel_values", "image_grid_thw"],
+                input_names=["pixel_values"],
                 outputs=[
                     GraphEdge(next_node="Thinker", name="vision_embeds"),
                     GraphEdge(next_node="Thinker", name="deepstack")
@@ -605,7 +622,7 @@ class Qwen3OmniModel(Model):
             ),
             GraphNode(
                 name="Thinker",
-                input_names=["vision_embeds", "deepstack", "video_second_per_grid", "image_grid_thw", "text_inputs"],
+                input_names=["vision_embeds", "deepstack", "text_inputs"],
                 outputs=[
                     GraphEdge(
                         next_node=EMIT_TO_CLIENT,
@@ -844,12 +861,14 @@ class Qwen3OmniModel(Model):
         if partition_name == "Thinker":
             thinker = {"audio_output": audio_output}
             prefills = self._build_thinker_prefill_schedule(input_modalities)
+            grids = model_kwargs.get(VISION_GRIDS)
             # the last prefill samples the reply's first token
             return [
-                WalkStep(walk, bind=bind, step_metadata={
-                    **thinker, TEXT_BEFORE: text_before, FINAL_PREFILL: k == len(prefills) - 1,
+                WalkStep(prefill.walk, bind=prefill.bind, step_metadata={
+                    **thinker, TEXT_BEFORE: prefill.text_before, FINAL_PREFILL: k == len(prefills) - 1,
+                    **self._vision_metadata(prefill.item, grids),
                 })
-                for k, (walk, bind, text_before) in enumerate(prefills)
+                for k, prefill in enumerate(prefills)
             ] + [WalkStep(self._decode_walk(audio_output), bind={"text_inputs": "new_token"}, step_metadata=thinker)]
         if partition_name not in ("Talker", "Code2Wav"):
             raise ValueError(f"Unknown partition: {partition_name!r}")
@@ -868,51 +887,53 @@ class Qwen3OmniModel(Model):
         ]
 
     @staticmethod
+    def _vision_metadata(item: PromptPart | None, grids: Mapping[str, list] | None) -> dict[str, Any]:
+        """A vision step's grid, and a video's seconds per grid, from ``VISION_GRIDS``."""
+        if item is None or item.modality not in ("image", "video"):
+            return {}
+        if grids is None:
+            raise ValueError(f"a {item.modality} prefill needs {VISION_GRIDS!r}, which process_prompt sets")
+        metadata = {VISION_GRID: grids[item.modality][item.index]}
+        if item.modality == "video":
+            metadata[SECONDS_PER_GRID] = grids[VIDEO_SECONDS_PER_GRID][item.index]
+        return metadata
+
+    @staticmethod
     def _decode_walk(audio_output: bool) -> str:
         return "thinker_decode" if audio_output else THINKER_TEXT_DECODE
 
     # Per-modality walk name and the signals it binds: the walk's input names
-    # (primary feature tensor first, then that encoder's auxiliary tensors) to
-    # the prompt lists whose entries fill them. Video rides the vision encoder,
-    # so its tensors arrive under the vision input names.
+    # to the prompt lists whose entries fill them. Video rides the vision
+    # encoder, so its frames arrive under the image input name; grids ride the
+    # step's metadata (``VISION_GRIDS``).
     _MM_WALKS: dict[str, tuple[str, dict[str, str]]] = {
         "audio": ("prefill_audio", {"audio_features": "audio_features"}),
-        "image": ("prefill_vision", {
-            "pixel_values": "pixel_values",
-            "image_grid_thw": "image_grid_thw",
-        }),
-        "video": ("prefill_vision", {
-            "pixel_values": "pixel_values_videos",
-            "image_grid_thw": "video_grid_thw",
-            "video_second_per_grid": "video_second_per_grid",
-        }),
+        "image": ("prefill_vision", {"pixel_values": "pixel_values"}),
+        "video": ("prefill_vision", {"pixel_values": "pixel_values_videos"}),
     }
     # the attachment lists whose entries each prefill in a walk of their own
     MEDIA_SPANS = tuple(sorted({key for _, keys in _MM_WALKS.values() for key in keys.values()}))
 
-    def _build_thinker_prefill_schedule(self, input_modalities: list[str]) -> list[tuple[str, dict[str, str], int]]:
+    def _build_thinker_prefill_schedule(self, input_modalities: list[str]) -> list[ThinkerPrefill]:
         """The Thinker's prefill walks, an entry per step of ``_thinker_steps``
-        (so a prompt of text, a clip and text is one step), each as
-        ``(walk_name, {input_name: signal}, text_before)``.
+        (so a prompt of text, a clip and text is one step).
 
         Step ``k``'s text arrives as signal ``text_inputs.k``, the spans around
         its attachment, ``text_before`` of them leading it; each attachment's
-        tensors arrive as signals of their own (`split_spans`), and a modality
-        walk binds every tensor its walk's nodes need: the auxiliary tensors
-        alongside the primary feature tensor. ``process_prompt`` split the
+        features arrive as a signal of their own (`split_spans`). ``process_prompt`` split the
         prompt against the same plan, and failed at intake any request whose
         tensors don't fill it.
         """
-        schedule: list[tuple[str, dict[str, str], int]] = []
+        schedule: list[ThinkerPrefill] = []
         for k, step in enumerate(_thinker_steps(prefill_plan(parts_from_modalities(input_modalities)))):
             bind = {"text_inputs": span_name("text_inputs", k)}
             if step.walk == "prefill_text":
-                schedule.append((step.walk, bind, 0))
+                schedule.append(ThinkerPrefill(step.walk, bind, 0, None))
                 continue
             at = next(i for i, part in enumerate(step.parts) if part.modality != TEXT)
             item = step.parts[at]
             bind |= {name: span_name(key, item.index) for name, key in self._MM_WALKS[item.modality][1].items()}
-            schedule.append((step.walk, bind, at))
+            schedule.append(ThinkerPrefill(step.walk, bind, at, item))
         return schedule
 
     # -----------------------------------------------------------------------
@@ -990,7 +1011,7 @@ class Qwen3OmniModel(Model):
            ``<|im_start|>assistant\\n`` suffix and knows to start the
            assistant response.
         3. Run the image_processor / feature_extractor on the raw modality
-           tensors to produce ``pixel_values`` / ``image_grid_thw`` /
+           tensors to produce ``pixel_values`` / ``VISION_GRIDS`` /
            ``audio_features``.
         4. Expand the single ``<|image_pad|>`` / ``<|audio_pad|>`` /
            ``<|video_pad|>`` placeholder in the tokenized text to N copies
@@ -1075,11 +1096,9 @@ class Qwen3OmniModel(Model):
         result["text_inputs"] = segments
 
         result["pixel_values"] = []
-        result["image_grid_thw"] = []
         result["audio_features"] = []
-        result["video_second_per_grid"] = []
-        result["video_grid_thw"] = []
         result["pixel_values_videos"] = []
+        grids: dict[str, list] = {"image": [], "video": [], VIDEO_SECONDS_PER_GRID: []}
 
         # Run image_processor / feature_extractor SEPARATELY for the
         # modality outputs.  These don't touch text_inputs.
@@ -1088,7 +1107,7 @@ class Qwen3OmniModel(Model):
             # inferred, a 1, 3 or 4 px tall image would be read as channels first
             img_out = img_proc(images=[img], return_tensors="pt", input_data_format="channels_last")
             result["pixel_values"].append(img_out["pixel_values"])
-            result["image_grid_thw"] += img_out["image_grid_thw"]
+            grids["image"] += img_out["image_grid_thw"].tolist()
 
         for audio in np_audios:
             feat_extractor = self._processor.feature_extractor
@@ -1123,15 +1142,15 @@ class Qwen3OmniModel(Model):
                     "longest_edge": 768 * 32 * 32,
                 }
             )
-            result["video_second_per_grid"].append(
-                torch.tensor([self._processor.video_processor.temporal_patch_size / fps])
-            )
-            result["video_grid_thw"] += vid_out["video_grid_thw"]
+            grids[VIDEO_SECONDS_PER_GRID].append(self._processor.video_processor.temporal_patch_size / fps)
+            grids["video"] += torch.as_tensor(vid_out["video_grid_thw"]).tolist()
             result["pixel_values_videos"].append(vid_out["pixel_values_videos"])
 
         if not attached:
             return ProcessPromptOutput(self._split_steps(result, plan), {})
-        metadata = self._state_layout(plan, result, "audio" in output_modalities)
+        metadata = self._state_layout(plan, result, grids, "audio" in output_modalities)
+        if grids["image"] or grids["video"]:
+            metadata[VISION_GRIDS] = grids
         return ProcessPromptOutput(self._split_steps(result, plan), metadata)
 
     def _split_steps(self, tensors: NameToTensorList, plan: list[PromptPart]) -> NameToTensorList:
@@ -1149,7 +1168,9 @@ class Qwen3OmniModel(Model):
         # text_inputs leaves out each attachment, whose span in the Thinker's layout counts its sentinels and rows
         return sum(span.length for span in kv_layout[THINKER_KV]["main"].spans)
 
-    def _state_layout(self, plan: list[PromptPart], tensors: NameToTensorList, audio_output: bool) -> dict:
+    def _state_layout(
+        self, plan: list[PromptPart], tensors: NameToTensorList, grids: Mapping[str, list], audio_output: bool,
+    ) -> dict:
         """What each Thinker prefill step writes and, with audio out, what the Talker writes of it.
 
         The Talker prefills every step's rows except those of a system or earlier
@@ -1175,13 +1196,13 @@ class Qwen3OmniModel(Model):
                     span = Span("digest", step.walk, rows, rows, ("audio", part.index))
                     kept = rows
                 elif part.modality == "image":
-                    image = image_span(tensors["image_grid_thw"][part.index], merge)
+                    image = image_span(grids["image"][part.index], merge)
                     span = Span("digest", step.walk, image.length, image.advance, ("image", part.index))
                     kept = image.length
                 else:
-                    grid = tensors["video_grid_thw"][part.index]
-                    per_grid = tensors["video_second_per_grid"][part.index].item()
-                    rows = int(grid.prod()) // merge ** 2 + 2
+                    grid = grids["video"][part.index]
+                    per_grid = grids[VIDEO_SECONDS_PER_GRID][part.index]
+                    rows = math.prod(grid) // merge ** 2 + 2
                     # the walk moves the counter one past its end sentinel, which follows the grid's largest position
                     positions = get_rope_index_vision(
                         grid, position + 1, self.config.thinker.position_id_per_seconds,
