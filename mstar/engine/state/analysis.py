@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, get_origin
 
 import torch
 
+from mstar.engine.resources.kv.config import quant_digests, quantized_pools
 from mstar.engine.resources.linear_attn.config import gdn_verify_refusal
 from mstar.engine.resources.recurrent.config import STATE_BLOCKS
 from mstar.engine.resources.spec import parse_yaml_dtype
@@ -31,6 +32,7 @@ from mstar.engine.state.contract import (
 )
 
 if TYPE_CHECKING:
+    from mstar.engine.resources.spec import NodeResourceSpec
     from mstar.model.base import Model
 
 
@@ -608,16 +610,37 @@ def _sha256(value) -> str:
     return hashlib.sha256(json.dumps(_canonical(value), sort_keys=True).encode()).hexdigest()
 
 
+def differing_digests(ours: Mapping[str, str], theirs: Mapping[str, str], *, here: str, there: str) -> dict[str, str]:
+    """The names whose digests differ between ``ours``, from ``here``, and ``theirs``, from ``there``, sorted, each
+    mapped to how a message names it: the name, and the one process that holds it when only one does."""
+    return {
+        name: name if name in ours and name in theirs else f"{name} (only on the {here if name in ours else there})"
+        for name in sorted(ours.keys() | theirs.keys()) if ours.get(name) != theirs.get(name)
+    }
+
+
 def digest_mismatch(ours: Mapping[str, str], theirs: Mapping[str, str], *, here: str, there: str) -> str | None:
     """None when the two processes built the same declarations, or which ones differ."""
-    differ = [
-        name if name in ours and name in theirs else f"{name} (only on the {here if name in ours else there})"
-        for name in sorted(ours.keys() | theirs.keys()) if ours.get(name) != theirs.get(name)
-    ]
+    differ = differing_digests(ours, theirs, here=here, there=there)
     if not differ:
         return None
-    return (f"the {here} and the {there} declare different state: {', '.join(differ)}. A declaration that follows the "
-            "deployment reads it in get_worker_graphs, which every process calls before declare_state")
+    return (f"the {here} and the {there} declare different state: {', '.join(differ.values())}. A declaration that "
+            "follows the deployment reads it in get_worker_graphs, which every process calls before declare_state")
+
+
+def quant_mismatch(
+    specs: Sequence["NodeResourceSpec"], theirs: Mapping[str, str], *, here: str, there: str,
+) -> str | None:
+    """None when both processes read the same scales for every quantized pool in ``specs``, or the pools that differ
+    and the file each pool's scales came from."""
+    differ = differing_digests(quant_digests(specs), theirs, here=here, there=there)
+    if not differ:
+        return None
+    paths = {pool.resource_key: pool.config.quant.path for pool in quantized_pools(specs)}
+    files = [f"resources.{key}.quant.scales.path {paths[key]!r}" for key in differ if paths.get(key) is not None]
+    read = f", the {here} from {', '.join(files)}" if files else ""
+    return (f"the {here} and the {there} read different KV scales for {', '.join(differ.values())}{read}. A scales "
+            "file that changes while the deployment starts would leave ranks storing a pool with different scales")
 
 
 def _canonical(value):

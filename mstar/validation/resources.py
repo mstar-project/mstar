@@ -1,10 +1,10 @@
 """Resource checks: the model's declarations and the deployment's ``resources:``
 overrides, as every worker's engine would build them."""
 
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from typing import Any
 
-from mstar.engine.resources.kv.config import KVSpec, PagedKVConfig
+from mstar.engine.resources.kv.config import KVSpec, PagedKVConfig, quantized_pools
 from mstar.engine.resources.lora.config import LoraSpec
 from mstar.engine.resources.position.config import PositionSpec, PosScheme
 from mstar.engine.resources.recurrent.config import RecurrentStateSpec
@@ -209,6 +209,29 @@ def _unknown_prefix_walks(model: Model) -> Iterator[str]:
                         f"{type(model).__name__} declares {key!r}/{label!r} growing on "
                         f"{loop!r}, which {walk!r} doesn't run; its loops are {sorted(loops)}"
                     )
+
+
+def kv_format_problems(
+    specs: Sequence[NodeResourceSpec], declared: Collection[str], sp_sizes: Mapping[str, int],
+) -> list[str]:
+    """Why each quantized pool in ``specs`` can't take its format: no Array declares it (``declared``, from
+    `paged_pools`), its pages can't store the format on its nodes' SP ranks (``sp_sizes``, by node), or a resource
+    over it doesn't read the format (`NodeResourceSpec.kv_formats`)."""
+    problems = []
+    for pool in quantized_pools(specs):
+        key, cfg = pool.resource_key, pool.config
+        asks = f"resources.{key}: quant stores the pool in {cfg.quant.format}"
+        if key not in declared:
+            problems.append(f"{asks}, and only a pool a state-contract Array declares can be quantized, so that "
+                            "every write and read goes through its format. This one is declared by hand")
+        if refusal := cfg.unstorable(max((sp_sizes.get(node, 1) for node in pool.nodes), default=1)):
+            problems.append(f"resources.{key}: {refusal}")
+        for spec in specs:
+            if key in spec.depends_on() and (formats := spec.kv_formats(cfg)) is not None:
+                if cfg.quant.format not in formats:
+                    problems.append(f"{asks}, and resource {spec.resource_key!r} ({type(spec).__name__}) reads it "
+                                    f"in {', '.join(sorted(formats))} only")
+    return problems
 
 
 def _undeclared_pools(specs: Sequence[NodeResourceSpec], model: Model) -> Iterator[str]:

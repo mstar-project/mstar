@@ -18,6 +18,8 @@ import torch
 from mstar.distributed.communication import WorkerParallelGroups
 from mstar.engine import engine as engine_module
 from mstar.engine.resources.kv.config import KVLayout
+from mstar.engine.resources.kv.format import PLAIN_FORMATS, PlainKV
+from mstar.engine.resources.spec import PLAIN_STORAGE_DTYPES
 from mstar.engine.resources.step import Segment, StepContext, SubmoduleStep
 from mstar.engine.state import (
     Array,
@@ -74,7 +76,7 @@ class _StubKV:
 
     def __init__(self, layout=KVLayout.NHD, device="cpu", dtype=torch.bfloat16, tokens=3):
         pages = torch.zeros(2, PAGES, 2, PAGE, HEADS, DIM, dtype=dtype)
-        self.kv_cache = SimpleNamespace(layout=layout, dtype=dtype, device=torch.device(device), tensor=pages)
+        self.kv_cache = SimpleNamespace(layout=layout, format=PlainKV(dtype), device=torch.device(device), tensor=pages)
         self.tokens = tokens
         self.writes = []
 
@@ -191,18 +193,45 @@ def test_the_decorator_records_each_op_so_a_conformance_test_can_find_it():
     ((PagedNHD(),), _StubKV(), _StubAttn(), True),
     ((PagedNHD(devices={"cpu"}),), _StubKV(), _StubAttn(), True),
     ((PagedNHD(devices={"cuda"}),), _StubKV(), _StubAttn(), False),
-    ((PagedNHD(dtypes={torch.bfloat16}),), _StubKV(), _StubAttn(), True),
-    ((PagedNHD(dtypes={torch.float32}),), _StubKV(), _StubAttn(), False),
+    ((PagedNHD(kv_formats={"bfloat16"}),), _StubKV(), _StubAttn(), True),
+    ((PagedNHD(kv_formats={"float32"}),), _StubKV(), _StubAttn(), False),
     ((PagedNHD(),), _StubKV(layout=KVLayout.MLA), _StubAttn(), False),
     ((PagedLatent(),), _StubKV(), _StubAttn(), False),
     ((PagedNHD(),), _StubKV(), _StubAttn(requires_kv_write=False), False),
     ((), _StubKV(), _StubAttn(), False),
 ])
-def test_the_match_reads_layout_dtype_device_and_where_the_read_takes_its_keys(formats, kv, attn, fused):
+def test_the_match_reads_layout_format_device_and_where_the_read_takes_its_keys(formats, kv, attn, fused):
     _fused_op(formats=formats)
     handle = _handle(kv=kv, attn=attn)
     state_op_module.bind_state_ops({"kv": handle})
     assert ("write_q" in handle.fused_ops) is fused
+
+
+@pytest.mark.parametrize("listed, fused", [("nothing", True), ("its format", True), ("other formats", False)])
+@pytest.mark.parametrize("dtype", PLAIN_STORAGE_DTYPES, ids=str)
+def test_an_op_takes_the_plain_pools_its_formats_list(dtype, listed, fused):
+    """An op that lists no formats takes every plain pool, and one that lists formats takes the pools stored in one
+    of them."""
+    name = PlainKV(dtype).name
+    formats = {"nothing": PagedNHD(), "its format": PagedNHD(kv_formats={name}),
+               "other formats": PagedNHD(kv_formats=PLAIN_FORMATS.keys() - {name})}[listed]
+    _fused_op(formats=(formats,))
+    handle = _handle(kv=_StubKV(dtype=dtype))
+    state_op_module.bind_state_ops({"kv": handle})
+    assert ("write_q" in handle.fused_ops) is fused, (
+        f"an op listing {listed} {'did not fuse' if fused else 'fused'} on a {dtype} pool"
+    )
+
+
+def test_an_op_that_lists_no_formats_leaves_a_pool_in_another_format_to_its_reference():
+    """A fused kernel that lists no formats would write a quantized pool's pages with no scale, so on such a pool the
+    op runs its reference."""
+    _fused_op(formats=(PagedNHD(),))
+    kv = _StubKV()
+    kv.kv_cache.format = SimpleNamespace(name="fp8_e4m3")
+    handle = _handle(kv=kv)
+    state_op_module.bind_state_ops({"kv": handle})
+    assert "write_q" not in handle.fused_ops, "the fused kernel would write a quantized pool it never listed"
 
 
 def test_the_engine_binds_a_nodes_state_ops_with_its_handles(monkeypatch):

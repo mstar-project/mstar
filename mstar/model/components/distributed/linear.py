@@ -2,7 +2,7 @@ import torch
 from torch import nn
 
 from mstar.distributed.communication import CommGroup
-from mstar.distributed.utils import divide, kv_head_replicas, split_tensor_along_last_dim
+from mstar.distributed.utils import divide, kv_head_replicas, kv_heads_of_rank, split_tensor_along_last_dim
 from mstar.engine.resources.lora.config import LoraTarget
 from mstar.model.components.lora.capable import LoraBound, LoraCapable, apply_lora
 from mstar.model.components.quant_linear import QuantCapability
@@ -282,7 +282,7 @@ class QKVParallelLinear(ColumnParallelLinear):
         # Divide the weight matrix along the last dimension.
         tp_size = comm_group.world_size
         self.num_heads = divide(self.total_num_heads, tp_size)
-        self.num_kv_heads, self.num_kv_head_replicas = kv_head_replicas(self.total_num_kv_heads, tp_size)
+        self.num_kv_heads = kv_head_replicas(self.total_num_kv_heads, tp_size)[0]
         input_size = self.hidden_size
         output_size = (
             self.num_heads * self.head_size
@@ -339,20 +339,14 @@ class QKVParallelLinear(ColumnParallelLinear):
             src_start = self.tp_rank * per_partition
             offset_in_param = 0
         elif loaded_shard_id == "k":
-            per_partition = self.num_kv_heads * self.head_size
-            if self.num_kv_head_replicas > 1:
-                kv_head_idx = self.tp_rank // self.num_kv_head_replicas
-                src_start = kv_head_idx * per_partition
-            else:
-                src_start = self.tp_rank * per_partition
+            heads = kv_heads_of_rank(self.total_num_kv_heads, self.tp_size, self.tp_rank)
+            per_partition = len(heads) * self.head_size
+            src_start = heads.start * self.head_size
             offset_in_param = self.num_heads * self.head_size
         else:  # "v"
-            per_partition = self.num_kv_heads * self.v_head_size
-            if self.num_kv_head_replicas > 1:
-                kv_head_idx = self.tp_rank // self.num_kv_head_replicas
-                src_start = kv_head_idx * per_partition
-            else:
-                src_start = self.tp_rank * per_partition
+            heads = kv_heads_of_rank(self.total_num_kv_heads, self.tp_size, self.tp_rank)
+            per_partition = len(heads) * self.v_head_size
+            src_start = heads.start * self.v_head_size
             offset_in_param = (
                 self.num_heads * self.head_size
                 + self.num_kv_heads * self.head_size
@@ -558,7 +552,7 @@ class KVColumnParallelLinear(ColumnParallelLinear):
         tp_size = comm_group.world_size
         self.head_size = head_size
         self.total_num_kv_heads = total_num_kv_heads
-        self.num_kv_heads, self.num_kv_head_replicas = kv_head_replicas(total_num_kv_heads, tp_size)
+        self.num_kv_heads = kv_head_replicas(total_num_kv_heads, tp_size)[0]
         super().__init__(
             comm_group=comm_group,
             input_size=input_size,
@@ -575,14 +569,8 @@ class KVColumnParallelLinear(ColumnParallelLinear):
         loaded_shard_id: int | str | None = None,
     ):
         assert loaded_shard_id is None
-        per_partition = self.num_kv_heads * self.head_size
-        # ranks sharing a head read the same slice
-        index = (
-            self.tp_rank // self.num_kv_head_replicas
-            if self.num_kv_head_replicas > 1
-            else self.tp_rank
-        )
-        shard = loaded_weight.narrow(0, index * per_partition, per_partition)
+        heads = kv_heads_of_rank(self.total_num_kv_heads, self.tp_size, self.tp_rank)
+        shard = loaded_weight.narrow(0, heads.start * self.head_size, len(heads) * self.head_size)
         assert param.data.shape == shard.shape, (
             f"weight_loader shape mismatch: param {tuple(param.data.shape)} "
             f"vs shard {tuple(shard.shape)}"

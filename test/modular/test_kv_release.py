@@ -32,6 +32,7 @@ from mstar.engine.resources.kv.config import (
     opening_prefix_caches,
 )
 from mstar.engine.resources.kv.cpu_page_pool import CPUPagePool
+from mstar.engine.resources.kv.format import PlainKV
 from mstar.engine.resources.kv.manager import KVManager
 from mstar.engine.resources.kv.plan import SINK_PAGE
 from mstar.engine.resources.kv.prefix_index import PrefixIndex
@@ -467,8 +468,9 @@ def test_a_window_pool_holds_the_bytes_of_max_num_pages() -> None:
     # a copy declares what the original did, so it derives the same page and bytes again
     copied = _windowed(dataclasses.replace(windowed), (1, 2, 3))
     cpu = torch.device("cpu")
+    fp32 = PlainKV(torch.float32)
     for pool in (windowed, copied):
-        assert KVCache(pool, cpu, torch.float32).tensor.nbytes == KVCache(whole, cpu, torch.float32).tensor.nbytes
+        assert KVCache(pool, cpu, format=fp32).tensor.nbytes == KVCache(whole, cpu, format=fp32).tensor.nbytes
 
 
 class _CopyingPool(_FakePool):
