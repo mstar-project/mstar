@@ -39,6 +39,7 @@ _OP_MODULES = {
     "moe_decode": "mstar.utils.fused_moe.decode",
     "fp8_linear": "mstar.utils.dense_fp8",
     "ragged_attention": "mstar.engine.resources.attn.ragged.kernels",
+    "decode_gemm": "mstar.kernels.rocm_gemm",
 }
 
 _OPS: dict[str, KernelOp] = {}
