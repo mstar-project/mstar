@@ -1149,7 +1149,8 @@ class Qwen3OmniModel(Model):
         if not attached:
             return ProcessPromptOutput(self._split_steps(result, plan), {})
         metadata = self._state_layout(plan, result, grids, "audio" in output_modalities)
-        metadata[VISION_GRIDS] = grids
+        if grids["image"] or grids["video"]:
+            metadata[VISION_GRIDS] = grids
         return ProcessPromptOutput(self._split_steps(result, plan), metadata)
 
     def _split_steps(self, tensors: NameToTensorList, plan: list[PromptPart]) -> NameToTensorList:

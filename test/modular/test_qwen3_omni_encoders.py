@@ -273,6 +273,14 @@ def test_vision_frames_and_deepstack_match_hf(vision_pair, grid, replayed):
         torch.testing.assert_close(got, ref, atol=1e-4, rtol=1e-4)
 
 
+def test_a_vision_row_refuses_pixels_its_grid_does_not_count(vision_pair):
+    _, sub, _ = vision_pair
+    patch_numel = 3 * VISION["temporal_patch_size"] * VISION["patch_size"] ** 2
+    assert sub.grids(_fwd(grid=[1, 4, 6])) == [(1, 4, 6)]
+    with pytest.raises(AssertionError, match="patches of pixels"):
+        sub.prepare_inputs("prefill_vision", _fwd(grid=[1, 4, 6]), {"pixel_values": [torch.randn(20, patch_numel)]})
+
+
 def test_two_requests_in_one_vision_step_each_get_their_rows(vision_pair):
     """Packed in one step, each request gets its own slice of the embeddings
     and of every deepstack feature. Qwen3-Omni serves one request a step; this

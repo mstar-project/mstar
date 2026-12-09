@@ -455,6 +455,11 @@ def test_each_vision_step_carries_its_own_attachments_grid(model):
     )
 
 
+def test_a_prompt_without_images_or_video_carries_no_grids(model):
+    out = _prompt(model, ["audio", "text"], {"audio_inputs": [_CLIP]})
+    assert VISION_GRIDS not in out.metadata
+
+
 def test_a_videos_walk_moves_the_counter_as_far_as_the_layout_says(thinker, model):
     out = _prompt(model, ["video", "text"], {"video_inputs": [_VIDEO]}, **_VIDEO_INPUTS)
     (video,) = [span for span in out.metadata["state_layout"][THINKER_KV]["main"].spans if span.kind == "digest"]

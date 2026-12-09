@@ -196,6 +196,10 @@ class VisionEncoderSubmodule(PackedBlockLoopEncoder):
     def max_segments_per_step(self) -> int:
         return kernel_setting(self.vision, VISION_ATTN, "max_segments_per_step")
 
+    def grids(self, fwd_info: CurrentForwardPassInfo) -> list[tuple[int, int, int]]:
+        """The step's one image or video grid, off its metadata (``VISION_GRID``)."""
+        return [tuple(fwd_info.step_metadata[VISION_GRID])]
+
     def prepare_inputs(
         self,
         graph_walk: str,
@@ -208,16 +212,21 @@ class VisionEncoderSubmodule(PackedBlockLoopEncoder):
         step's metadata."""
         device = self.get_device()
         merge = self.config.spatial_merge_size
-        grid = [tuple(fwd_info.step_metadata[VISION_GRID])]
+        grid = self.grids(fwd_info)
+        pixel_values = torch.cat(list(inputs["pixel_values"]), dim=0)
+        patches = sum(t * h * w for t, h, w in grid)
+        assert pixel_values.shape[0] == patches, (
+            f"{pixel_values.shape[0]} patches of pixels for a grid of {patches}"
+        )
         # Built here, not in the forward, so the tower reads nothing off the host;
         # and built on the host, as Qwen3.5's encoder does: on the device, the
         # grid upload and the per-patch index maths each block on the stream.
         indices, weights = vision_interpolation(grid, self.config.num_grid_per_side, merge)
         return NodeInputs(
             # what the engine leases the captured block loop's bucket by
-            input_seq_len=sum(t * h * w for t, h, w in grid),
+            input_seq_len=patches,
             tensor_inputs={
-                "pixel_values": torch.cat(list(inputs["pixel_values"]), dim=0),
+                "pixel_values": pixel_values,
                 "indices": to_device_nonblocking(indices, device),
                 "weights": to_device_nonblocking(weights, device),
                 "position_ids": to_device_nonblocking(vision_grid_position_ids(grid, merge), device),
