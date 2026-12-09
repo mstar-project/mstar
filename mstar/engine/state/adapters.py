@@ -2489,12 +2489,13 @@ class PagedArrayHandle(ArrayHandle):
         cache = self._kv.kv_cache
         dense = any(not attn.requires_kv_write for attn in self._attn.values())
         return bool(op.adds) and cache.layout is self.page_layout and not dense and any(
-            type(fmt) is self.page_format and fmt.matches(cache.dtype, cache.device.type) and self._takes_format(fmt)
+            type(fmt) is self.page_format and fmt.matches(cache.format.name, cache.device.type)
+            and self._takes_format(fmt)
             for fmt in op.formats
         )
 
     def _takes_format(self, fmt: PagedFormat) -> bool:
-        """Whether the handle has what ``fmt`` asks for past its pages' dtype and device."""
+        """Whether the handle has what ``fmt`` asks for past its pages' format and device."""
         return True
 
     @property
