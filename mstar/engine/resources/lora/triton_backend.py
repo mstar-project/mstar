@@ -56,6 +56,7 @@ from mstar.engine.resources.lora.ops import (
     lora_experts_apply_,
     lora_shrink,
 )
+from mstar.platforms import current_platform
 from mstar.utils.fused_moe.kernels import invoke_fused_moe_kernel
 from mstar.utils.fused_moe.runner import tl_compute_type
 
@@ -108,8 +109,12 @@ def _expand_smem(t: _Tiles, block_r: int, elsize: int) -> int:
 
 
 @functools.cache
-def _smem_limit(device_index: int) -> int:
-    return torch.cuda.get_device_properties(device_index).shared_memory_per_block_optin
+def _smem_limit(device_index: int | None) -> int:
+    """Per-block shared memory limit in bytes (opt-in on NVIDIA, LDS on AMD)."""
+    limit = current_platform.max_shared_mem_per_block(device_index)
+    if limit is None:
+        raise RuntimeError(f"per-block shared memory limit unavailable for device {device_index!r}")
+    return limit
 
 
 @functools.cache

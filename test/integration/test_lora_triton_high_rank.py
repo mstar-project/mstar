@@ -202,8 +202,11 @@ def test_launch_config_fits_shared_memory(gpu, dtype, monkeypatch):
     smaller tiles until its estimate fits, compiles within the limit and still matches the
     reference."""
     limit = SMEM_LIMITS[gpu]
-    monkeypatch.setattr(tb, "_smem_limit", lambda index: limit)
     device = torch.device("cuda", torch.cuda.current_device())
+    own = tb._smem_limit(device.index)
+    if limit > own:
+        pytest.skip(f"this GPU has {own} bytes of shared memory a block, under {gpu}'s {limit}")
+    monkeypatch.setattr(tb, "_smem_limit", lambda index: limit)
     for tokens, max_rank in [(32, 16), (32, 64), (32, 320), (300, 16), (2048, 64), (2048, 320)]:
         cfg = tb._tiles(tokens, max_rank, dtype, device)
         block_r = tb._rank_tiles(max_rank)[0]
@@ -221,9 +224,15 @@ def test_launch_config_fits_shared_memory(gpu, dtype, monkeypatch):
 @pytest.mark.parametrize("max_rank", [16, 32, 64, 320])
 def test_every_candidate_compiles_within_its_estimate(max_rank, dtype):
     """The estimates a config is chosen by bound the compiled kernels' shared memory, for every
-    candidate (a Triton upgrade that allocates more fails here, not on a smaller GPU)."""
+    candidate (a Triton upgrade that allocates more fails here, not on a smaller GPU). A candidate
+    whose estimate is over this GPU's shared memory is never chosen on it (an MI300X has 64 KiB
+    of LDS a block), so it is not compiled here; shrinks and expands are chosen apart, so each
+    list drops only its own."""
     block_r = tb._rank_tiles(max_rank)[0]
+    device_limit = tb._smem_limit(torch.cuda.current_device())
     for shrinks, expands in ((tb._DECODE_SHRINK, tb._DECODE_EXPAND), (tb._PREFILL_SHRINK, tb._PREFILL_EXPAND)):
+        shrinks = [t for t in shrinks if tb._shrink_smem(t, block_r, dtype.itemsize) <= device_limit]
+        expands = [t for t in expands if tb._expand_smem(t, block_r, dtype.itemsize) <= device_limit]
         for i in range(max(len(shrinks), len(expands))):
             cfg = tb._Config(shrinks[min(i, len(shrinks) - 1)], expands[min(i, len(expands) - 1)])
             est = {"shrink": tb._shrink_smem(cfg.shrink, block_r, dtype.itemsize),
@@ -237,8 +246,9 @@ def test_every_candidate_compiles_within_its_estimate(max_rank, dtype):
 
 def test_an_fp32_pool_on_a_small_gpu_through_the_op(monkeypatch):
     """``lora_apply_`` in fp32 at prefill width and a tiled rank, as an sm86 / sm89 GPU would pick
-    its configs, against the reference."""
-    monkeypatch.setattr(tb, "_smem_limit", lambda index: SMEM_LIMITS["sm86"])
+    its configs (or this GPU, when it has less shared memory), against the reference."""
+    limit = min(SMEM_LIMITS["sm86"], tb._smem_limit(torch.cuda.current_device()))
+    monkeypatch.setattr(tb, "_smem_limit", lambda index: limit)
     max_rank, in_features, slices, tokens = 320, 3072, (3072, 1024, 1024), 2048
     a, b, scalings, ranks, token_slots, order, indptr, x, y0 = case(max_rank, in_features, slices, tokens, 13)
     want = reference(a, b, scalings, ranks, token_slots, x, y0, slices, torch.float32)

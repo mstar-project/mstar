@@ -36,6 +36,7 @@ from mstar.model.components.decoder_layer import DecoderLayer
 from mstar.model.components.distributed import ParallelGatedMLP
 from mstar.model.components.distributed.attention import ParallelAttention
 from mstar.model.components.norm import RMSNorm
+from mstar.platforms import current_platform
 from mstar.utils.attention import rms_norm_rope
 
 # Row stats of a residual stream are kept as one partial sum of squares per
@@ -54,10 +55,11 @@ EMBED_BLOCK = 256
 
 @functools.cache
 def _shared_memory_per_block(device: torch.device) -> int:
-    """The shared memory limit Triton compiles against: the opt-in per-block
-    limit on NVIDIA (torch's ``shared_memory_per_block`` is the 48 KB default),
-    the per-block LDS on AMD."""
-    return triton.runtime.driver.active.utils.get_device_properties(device.index)["max_shared_mem"]
+    """Per-block shared memory limit in bytes (opt-in on NVIDIA, LDS on AMD)."""
+    limit = current_platform.max_shared_mem_per_block(device)
+    if limit is None:
+        raise RuntimeError(f"per-block shared memory limit unavailable for device {device!r}")
+    return limit
 
 
 def _stages_that_fit(
