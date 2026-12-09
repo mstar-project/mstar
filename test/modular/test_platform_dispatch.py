@@ -13,7 +13,15 @@ import torch
 import torch._inductor.config as inductor_config
 
 from mstar import platforms
-from mstar.engine.accelerator_graph_runner import AcceleratorGraphRunner
+from mstar.engine.accelerator_graph_config import (
+    AcceleratorGraphConfigType,
+    PiecewiseCaptureShape,
+    PiecewiseConfigType,
+)
+from mstar.engine.accelerator_graph_runner import (
+    AcceleratorGraphRunner,
+    PiecewiseAcceleratorGraphRunner,
+)
 from mstar.engine.engine import Engine
 from mstar.platforms import CpuPlatform, CudaPlatform, Platform, RocmPlatform, XpuPlatform
 from mstar.platforms.compile import with_inductor_overrides
@@ -180,7 +188,96 @@ def test_rocm_keeps_small_buckets_gemms_on_aten(num_tokens, aten_only):
 
 
 def test_cuda_keeps_inductors_defaults():
-    assert all(CudaPlatform().inductor_overrides(n) == {} for n in (1, 32, 1024, None))
+    assert all(CudaPlatform().inductor_overrides(n) == {} for n in (1, 16, 32, 64, 1024, None))
+
+
+def test_rocm_num_xcds_from_arch_and_cu_count_and_caches_per_device(monkeypatch):
+    for arch, cus, expected in (
+        ("gfx942", 304, 8),  # MI300X / MI325X
+        ("gfx942", 228, 6),  # MI300A
+        ("gfx942", 80, 4),   # MI308X
+        ("gfx942", 38, 1),   # CPX partition
+        ("gfx950", 256, 8),  # MI350X / MI355X
+        ("gfx90a", 104, 1),
+    ):
+        plat = RocmPlatform()
+        calls = []
+
+        def get_props(idx=None, a=arch, c=cus, calls=calls):
+            calls.append(idx)
+            return SimpleNamespace(gcnArchName=f"{a}:sramecc+:xnack-", multi_processor_count=c)
+
+        monkeypatch.setattr(torch.cuda, "get_device_properties", get_props)
+        assert plat.num_xcds(torch.device("cuda", 0)) == expected
+        # Repeated queries for the same device index reuse the per-device cache
+        calls_after_first = len(calls)
+        assert plat.num_xcds(0) == expected
+        assert plat.num_xcds("cuda:0") == expected
+        assert len(calls) == calls_after_first
+    assert RocmPlatform().num_xcds(torch.device("cpu")) == 1
+    assert CudaPlatform().num_xcds(torch.device("cuda", 0)) == 1
+
+
+def test_rocm_hipblaslt_stack_keys_on_hip_soname_multi_copy_guard_and_caches(monkeypatch, tmp_path):
+    from mstar.platforms import interface as plat_iface
+
+    orig_loaded_paths = plat_iface._loaded_hipblaslt_paths
+    monkeypatch.setattr(torch.version, "hip", "7.2.53211")
+    maps_one = tmp_path / "maps_one"
+    maps_one.write_text(
+        "7f0000-7f1000 r-xp 00000000 08:01 123 /opt/rocm-7.2.0/lib/libhipblaslt.so.1.0.70200\n"
+        "7f1000-7f2000 r--p 00001000 08:01 123 /opt/rocm-7.2.0/lib/libhipblaslt.so.1.0.70200\n"
+    )
+    assert orig_loaded_paths(maps_one) == frozenset({
+        "/opt/rocm-7.2.0/lib/libhipblaslt.so.1.0.70200",
+    })
+
+    # Multiple segments of one copy produce a cached stack key (single /proc/self/maps read)
+    reads = []
+
+    def read_one():
+        reads.append(1)
+        return orig_loaded_paths(maps_one)
+
+    monkeypatch.setattr(plat_iface, "_loaded_hipblaslt_paths", read_one)
+    plat1 = RocmPlatform()
+    s1 = plat1.hipblaslt_stack()
+    assert s1 == "hip-7.2.53211-libhipblaslt.so.1.0.70200"
+    assert "triton" not in s1
+    assert plat1.hipblaslt_stack() == s1
+    assert len(reads) == 1
+
+    # Host hipBLASLt upgrade changes the stack key even when torch.version.hip stays the same
+    monkeypatch.setattr(
+        plat_iface, "_loaded_hipblaslt_paths",
+        lambda: frozenset({"/opt/rocm-7.3.0/lib/libhipblaslt.so.1.1.70300"}),
+    )
+    assert RocmPlatform().hipblaslt_stack() == "hip-7.2.53211-libhipblaslt.so.1.1.70300" != s1
+
+    # Two distinct libhipblaslt copies mapped -> returns None safely (skips tuned indices)
+    maps_two = tmp_path / "maps_two"
+    maps_two.write_text(
+        "7f0000-7f1000 r-xp 00000000 08:01 123 /venv/lib/python3.12/site-packages/torch/lib/libhipblaslt.so\n"
+        "7f2000-7f3000 r-xp 00000000 08:01 456 /opt/rocm-7.2.0/lib/libhipblaslt.so.1.0.70200\n"
+    )
+    two_reads = []
+
+    def read_two():
+        two_reads.append(1)
+        return orig_loaded_paths(maps_two)
+
+    monkeypatch.setattr(plat_iface, "_loaded_hipblaslt_paths", read_two)
+    plat_two = RocmPlatform()
+    assert plat_two.hipblaslt_stack() is None
+    assert plat_two.hipblaslt_stack() is None
+    assert len(two_reads) == 1
+
+    # Off Linux / unmapped libhipblaslt falls back cleanly to hip-<version>
+    monkeypatch.setattr(plat_iface, "_loaded_hipblaslt_paths", lambda: None)
+    assert RocmPlatform().hipblaslt_stack() == "hip-7.2.53211"
+    monkeypatch.setattr(torch.version, "hip", None)
+    assert RocmPlatform().hipblaslt_stack() is None
+    assert CudaPlatform().hipblaslt_stack() is None
 
 
 def test_overrides_hold_inside_the_call_only(on_platform):
@@ -249,13 +346,23 @@ class _GraphRunner:
         self._compiled_forwards = {}
 
 
-def _bucket(num_tokens: int):
+def _bucket(num_tokens: int, bs: int | None = None, *, packed: bool = False):
+    cfg_type = (
+        AcceleratorGraphConfigType.FLASH_INFER_PACKED
+        if packed
+        else AcceleratorGraphConfigType.BASIC_BATCHED
+    )
     return SimpleNamespace(
         config=SimpleNamespace(
-            compile=True, compile_mode=None, inductor_options=None, capture_forward_method="forward_batched",
+            compile=True,
+            compile_mode=None,
+            inductor_options=None,
+            capture_forward_method="forward_batched",
+            get_config_type=lambda t=cfg_type: t,
         ),
         config_idx=0,
         num_tokens=num_tokens,
+        bs=num_tokens if bs is None else bs,
     )
 
 
@@ -268,15 +375,76 @@ def test_a_capture_without_overrides_gets_the_compiled_forward(on_platform, fake
     assert len(fake_compile) == 1
 
 
-def test_each_capture_runs_under_its_buckets_overrides(on_platform, fake_compile):
+def test_each_capture_runs_under_its_buckets_overrides(on_platform, fake_compile, monkeypatch):
+    from mstar.kernels import rocm_gemm
+
     platform = on_platform(_SmallGemmsOnAten())
+    pass_queries: list[tuple[int | None, int | None, bool]] = []
+    monkeypatch.setattr(
+        rocm_gemm,
+        "inductor_pass_overrides",
+        lambda num_tokens=None, rows=None, *, is_packed=False: (
+            pass_queries.append((num_tokens, rows, is_packed)) or {}
+        ),
+    )
     runner = _GraphRunner()
-    large = runner._forward_for(_bucket(64))
-    small = runner._forward_for(_bucket(16))
+    large = runner._forward_for(_bucket(64, bs=64))
+    small = runner._forward_for(_bucket(16, bs=16))
+    packed_singleton = runner._forward_for(_bucket(1, bs=1, packed=True))
     assert large is runner._compiled_forwards[0]
     assert small()[0] == "ATEN"
-    assert platform.queries == [64, 16]
+    assert packed_singleton()[0] == "ATEN"
+    assert platform.queries == [64, 16, 1]
+    assert pass_queries == [(64, 64, False), (16, 16, False), (1, 1, True)]
     assert len(fake_compile) == 1, "buckets share one compiled forward"
+
+
+def test_piecewise_runner_passes_rows_and_packed_flag_to_inductor_overrides(
+    on_platform, fake_compile, monkeypatch,
+):
+    from mstar.kernels import rocm_gemm
+
+    on_platform(_SmallGemmsOnAten())
+    pass_queries: list[tuple[int | None, int | None, bool]] = []
+    monkeypatch.setattr(
+        rocm_gemm,
+        "inductor_pass_overrides",
+        lambda num_tokens=None, rows=None, *, is_packed=False: (
+            pass_queries.append((num_tokens, rows, is_packed)) or {}
+        ),
+    )
+
+    class _PiecewiseStub:
+        _warmed = PiecewiseAcceleratorGraphRunner._warmed
+
+        def __init__(self, cfg_type: PiecewiseConfigType):
+            self._dummy_rows = SimpleNamespace(ensure=lambda key, n: list(range(n)), reset=lambda rids: None)
+            self._dummy_key = lambda shape, slot: (shape.bs, shape.total_tokens, slot)
+            self._config = SimpleNamespace(
+                compile=True,
+                compile_mode=None,
+                capture_fn=lambda call: call,
+                make_static_inputs=lambda shape: {},
+                get_config_type=lambda: cfg_type,
+            )
+            self._declare = lambda *a, **k: None
+            self._bucket = lambda shape: (shape.bs, shape.total_tokens)
+            self._call_inputs = lambda static_inputs, dummy_rids, step: static_inputs
+            self._plan = lambda step, shape: None
+            self._graph_backend = SimpleNamespace(synchronize=lambda: None)
+            self._normalize_output = lambda out: out
+            self._device = torch.device("cpu")
+            self._autocast_dtype = None
+
+    with _PiecewiseStub(PiecewiseConfigType.BATCHED)._warmed(
+        PiecewiseCaptureShape(bs=64, seq_lens=[1] * 64, total_tokens=64), slot=0, forwards=0,
+    ):
+        pass
+    with _PiecewiseStub(PiecewiseConfigType.PACKED)._warmed(
+        PiecewiseCaptureShape(bs=1, seq_lens=[1], total_tokens=1), slot=0, forwards=0,
+    ):
+        pass
+    assert pass_queries == [(64, 64, False), (1, 1, True)]
 
 
 @pytest.mark.parametrize("overrides", [False, True])
