@@ -50,7 +50,7 @@ MODEL_OPTIONS = {
     "qwen3_tts_base": {"x_vector_only_mode"},
     "kokoro": {"voice"}, "orpheus": {"voice"}, "voxcpm2": {"instruct", "instructions"},
     "whisper_large": {"language"}, "qwen3_asr": {"language"}, "canary": {"language"},
-    "parakeet": {"language"}, "nemotron_asr": {"language"},
+    "parakeet": {"language"}, "nemotron_asr": {"language"}, "personaplex": {"voice"},
 }
 
 # Native wire modalities for the deployments with /generate examples. V-JEPA
@@ -58,9 +58,9 @@ MODEL_OPTIONS = {
 NATIVE_OUTPUTS = {
     "text": ("command_a_plus", "glm52", "glm5_next", "ripple_65b", "muse_glimmer", "qwen3_8b", "qwen3_5",
              "qwen3_8", "phi4mm", "qwen3_omni", "minicpm_o", "nemotron_duplex", "cosmos3_edge",
-             "deepseek_ocr"),
+             "deepseek_ocr", "personaplex"),
     "audio": ("qwen3_tts", "cosyvoice3", "fish_s2_pro", "qwen3_omni", "minicpm_o", "nemotron_duplex",
-              "ltx2_5", "minimax_h3", "cosmos3", "cosmos3_super"),
+              "ltx2_5", "minimax_h3", "cosmos3", "cosmos3_super", "personaplex"),
     "video": ("wan22", "vjepa2", "ltx2_5", "minimax_h3", "cosmos3", "cosmos3_droid", "cosmos3_edge",
               "cosmos3_edge_droid", "cosmos3_super", "cosmos3_super_i2v_4step"),
     "image": ("cosmos3", "cosmos3_edge", "cosmos3_super"),
