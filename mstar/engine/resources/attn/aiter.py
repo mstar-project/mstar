@@ -29,7 +29,11 @@ import numpy as np
 import torch
 
 from mstar.engine.resources.attn.base import AttentionManager, EagerSlotKey, flashinfer_kwargs
-from mstar.engine.resources.attn.config import AttentionStep, refuse_context_only
+from mstar.engine.resources.attn.config import (
+    AttentionStep,
+    refuse_context_only,
+    validate_decode_max_seqlen_k_pin,
+)
 from mstar.engine.resources.attn.cross import CrossAttentionManager
 from mstar.engine.resources.base import CGSlotKey
 from mstar.engine.resources.kv.config import PagedKVConfig
@@ -410,14 +414,28 @@ class _UnifiedPlans:
 # marks a plan label that the non-causal fallback runs this step
 _DELEGATED = object()
 
+# Opt-in ``max_seqlen_k`` pin note (``AttentionConfig.decode_max_seqlen_k_pin``,
+# default ``None`` = disabled):
+#
+# On AITER 0.1.25 gfx942 at page size 128, passing e.g. 4096 instead of a 32768
+# pool context lowers ``compute_segment_params``'s ``NUM_SEGMENTS`` cap from 128
+# to 64 when ``rows * kv_heads <= 75`` (above that batch size it changes nothing,
+# and at page size <= 32 it has no effect). It does not select a 1-segment kernel
+# variant and does not truncate rows longer than the pin: ``kernel_unified_attention_3d``
+# and ``reduce_segments`` compute each row's ``tiles_per_segment`` from ``seqused_k``,
+# widening segments to read every key. Must stay > 512 (<= 512 switches to the 2D
+# kernel) and >= 2048 on tuning tables keyed by ``SKLT`` (< 2048).
+
 
 class AiterPagedAttentionManager(_UnifiedPlans, AttentionManager):
     """Paged attention on AITER's unified attention (see the module docstring).
 
     A captured step stages into static buffers per (bucket, slot, label). The
-    block table is as wide as a row of the bucket can be (``_row_pages``), and ``max_seqlen_q``/``max_seqlen_k``
-    are pinned to the bucket's query length and the cache's max context, so
-    every replay needs the kernel variant its capture recorded. An eager step
+    block table is as wide as a row of the bucket can be (``_row_pages``), and
+    ``max_seqlen_q`` is pinned to the bucket's static query upper bound while
+    ``max_seqlen_k`` defaults to ``max_seq_len`` (or ``min(max_seq_len,
+    decode_max_seqlen_k_pin)`` on single-query decode buckets when opted in),
+    so every replay uses the kernel variant its capture recorded. An eager step
     stages into per-(label, slot) buffers sized to the step, with the batch's
     own maxima.
     """
@@ -433,6 +451,7 @@ class AiterPagedAttentionManager(_UnifiedPlans, AttentionManager):
         dtype: torch.dtype,
         kv_config: PagedKVConfig,
         verify_span: int = 1,
+        decode_max_seqlen_k_pin: int | None = None,
     ):
         check_aiter_paged(kv_config, dtype)
         self._kv_cache_name = kv_cache
@@ -440,6 +459,7 @@ class AiterPagedAttentionManager(_UnifiedPlans, AttentionManager):
         self._dtype = dtype
         self._kv_config = kv_config
         self._verify_span = verify_span
+        self._decode_max_seqlen_k_pin = validate_decode_max_seqlen_k_pin(decode_max_seqlen_k_pin)
         self._scale = kv_config.head_dim ** -0.5
         self._pad_cols = -(-_TILE_TOKENS // kv_config.tokens_per_page)
 
@@ -616,9 +636,17 @@ class AiterPagedAttentionManager(_UnifiedPlans, AttentionManager):
         # per bucket, so its image keeps one size (`_cg_image`)
         width = _row_pages(self._kv_config, num_tokens) + self._pad_cols
         image = self._cg_image(lease, label, _image_numel(num_rows, width))
+        # The decode pin only applies to decode-mode buckets (never packed prefills,
+        # including singleton 1-row/1-token packed buckets where force_prefill is True),
+        # and only caps AITER's host-side split count; longer rows are covered in full
+        # via per-row ``seqused_k`` tiles per segment.
+        max_k = self._kv_config.max_seq_len
+        pin = self._decode_max_seqlen_k_pin
+        if max_q == 1 and not force_prefill and pin is not None:
+            max_k = min(max_k, pin)
         staged = stage_plan(
             image, rows, width, self._pad_cols,
-            max_q, self._kv_config.max_seq_len,
+            max_q, max_k,
         )
         self._cg_staged[CGSlotKey(bucket=lease.bucket, slot=lease.slot, label=label)] = staged
         return staged

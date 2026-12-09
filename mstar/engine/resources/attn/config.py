@@ -49,6 +49,19 @@ class VerifyBackend(Enum):
 FA3_VERIFY_MAX_SPAN = 8
 FA3_VERIFY_MAX_ROWS = 128
 
+_UNSET = object()
+
+
+def validate_decode_max_seqlen_k_pin(value: int | None) -> int | None:
+    """Validate ``AttentionConfig.decode_max_seqlen_k_pin``: an int > 512, or None to disable."""
+    if value is None:
+        return None
+    if type(value) is not int or value <= 512:
+        raise ValueError(
+            f"decode_max_seqlen_k_pin must be an int > 512 or None, got {value!r}"
+        )
+    return value
+
 
 class AttnBackend(Enum):
     # the platform's default, decided when the resource is built
@@ -107,6 +120,10 @@ class AttentionConfig:
     verify_span: int = 1
     # FlashInfer only: the kernel its verify steps (``AttentionStep.verify``) run on.
     verify_backend: VerifyBackend = VerifyBackend.AUTO
+    # AITER paged-attention only (ignored by cross-attention and other backends):
+    # opt-in cap on ``max_seqlen_k`` staged for captured single-query decode buckets
+    # (``None`` disables the cap and stages the pool's ``max_seq_len``). Must be > 512.
+    decode_max_seqlen_k_pin: int | None = None
 
     def __post_init__(self) -> None:
         if self.sliding_window is not None and (
@@ -127,6 +144,7 @@ class AttentionConfig:
             raise ValueError(f"verify_span must be a positive int, got {self.verify_span!r}")
         self.verify_backend = VerifyBackend.parse(self.verify_backend)
         self.check_verify_backend()
+        self.decode_max_seqlen_k_pin = validate_decode_max_seqlen_k_pin(self.decode_max_seqlen_k_pin)
 
     def check_verify_backend(self) -> None:
         """FA3 named for verify spans past the widest it is checked at is refused before anything builds."""
@@ -221,6 +239,7 @@ class AttentionSpec(NodeResourceSpec):
         decode_fmha: bool | None = None,
         dtype: str | torch.dtype | None = None,
         verify_backend: str | VerifyBackend | None = None,
+        decode_max_seqlen_k_pin: int | None | object = _UNSET,
     ):
         """Which kernel to run is the deployment's call as much as the
         model's — an image that cannot build FA3 pins FA2 here.
@@ -241,6 +260,10 @@ class AttentionSpec(NodeResourceSpec):
         if verify_backend is not None:
             self.config.verify_backend = VerifyBackend.parse(verify_backend)
             self.config.check_verify_backend()
+        if decode_max_seqlen_k_pin is not _UNSET:
+            self.config.decode_max_seqlen_k_pin = validate_decode_max_seqlen_k_pin(
+                decode_max_seqlen_k_pin
+            )
 
 
 def derive_kv_groups(name: str, cfg: KVConfig, specs: Mapping[str, NodeResourceSpec]) -> list[str]:
