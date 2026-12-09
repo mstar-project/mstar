@@ -721,6 +721,27 @@ def test_a_request_submit_request_refuses_is_a_400_with_its_text(tmp_path):
     assert str(refused.value) == "num_inference_steps must be an integer >= 1; got 0"
 
 
+@pytest.mark.parametrize("status,refused", [(400, True), (409, False), (503, False)])
+def test_submit_request_s_400_http_exception_is_a_refusal(tmp_path, status, refused):
+    """``submit_request`` raises an ``HTTPException`` for an unknown LoRA adapter (400),
+    a request id in use (409) and a failed engine (503); only the 400 is the client's."""
+    from fastapi import HTTPException
+    server = _FakeRealtimeServer([], tmp_path)
+
+    def refuse(**kwargs):
+        raise HTTPException(status_code=status, detail="unknown LoRA adapter 'x'")
+    server.submit_request = refuse
+    bridge = RequestBridge(server, ADAPTER_REGISTRY["ltx2_5"], "ltx2_5")
+
+    async def drain():
+        return [r async for r in bridge.videos({"prompt": "x", "model": "ltx2_5"}, _Ctx())]
+    with pytest.raises(Exception) as failed:
+        asyncio.run(drain())
+    assert isinstance(failed.value, _BadRequestError) == refused
+    if refused:
+        assert str(failed.value) == "unknown LoRA adapter 'x'"
+
+
 def test_a_refusal_s_server_paths_are_cut_to_base_names(tmp_path):
     """As on the native routes (``exception_status_text``)."""
     server = _FakeRealtimeServer([], tmp_path)
@@ -737,15 +758,28 @@ def test_a_refusal_s_server_paths_are_cut_to_base_names(tmp_path):
     assert "/srv/mstar" not in str(refused.value) and "frame.png" in str(refused.value)
 
 
-def test_an_engine_error_after_submit_stays_private(tmp_path):
-    """Text from the engine can name internals, so it is not a client refusal; this
-    guards the end of the refused region."""
-    server = _FakeRealtimeServer([_chunk("error", b"CUDA error at /opt/mstar/kernel.cu:12")], tmp_path)
-    bridge = RequestBridge(server, ADAPTER_REGISTRY["orpheus"], "orpheus")
-    with pytest.raises(RuntimeError) as failed:
-        asyncio.run(bridge._speech({"input": "hi", "model": "orpheus"}, _Ctx()))
-    assert str(failed.value) == "CUDA error at /opt/mstar/kernel.cu:12"
+@pytest.mark.parametrize("model,run", [
+    ("orpheus", lambda b: asyncio.run(b._speech({"input": "hi", "model": "orpheus"}, _Ctx()))),
+    ("ltx2_5", lambda b: asyncio.run(_drain(b.videos({"prompt": "x", "model": "ltx2_5"}, _Ctx())))),
+])
+def test_an_engine_error_after_submit_stays_private(tmp_path, model, run):
+    """A ``ValueError`` while the engine's results are read is the server's, not a
+    refusal: its text can name internals."""
+    server = _FakeRealtimeServer([], tmp_path)
+
+    async def failing(request_id):
+        raise ValueError("bad frame in /opt/mstar/cache/kernel.bin")
+        yield
+    server.iter_result_chunks = failing
+    bridge = RequestBridge(server, ADAPTER_REGISTRY[model], model)
+    with pytest.raises(ValueError) as failed:
+        run(bridge)
+    assert not isinstance(failed.value, _BadRequestError)
     assert server.submitted
+
+
+async def _drain(stream):
+    return [r async for r in stream]
 
 
 def test_videos_mux_the_audio_off_the_event_loop(tmp_path, monkeypatch):
@@ -885,7 +919,7 @@ def test_a_submit_schedules_its_uploads_for_cleanup(tmp_path, monkeypatch, refus
     server = Server([], tmp_path)
     args = SubmitArgs(text="hi", file_paths={"image": [str(tmp_path / "a.png")]}, input_modalities=["image", "text"])
     if refused:
-        with pytest.raises(ValueError, match="refused"):
+        with pytest.raises(_BadRequestError, match="refused"):
             _submit(server, args, "req")
     else:
         _submit(server, args, "req")
@@ -1127,7 +1161,7 @@ def test_vjepa2_missing_inputs_error(tmp_path):
     server = _FakeRealtimeServer([], tmp_path)
     request = _vjepa2_request()
     request["tensors"] = request["tensors"][:2]  # drop states
-    with pytest.raises(ValueError, match="states"):
+    with pytest.raises(_BadRequestError, match="states"):
         _run_vjepa2(server, request)
     assert not server.submitted and not server.aborted
 
@@ -1136,7 +1170,7 @@ def test_vjepa2_bad_trajectory_shape_error(tmp_path):
     server = _FakeRealtimeServer([], tmp_path)
     request = _vjepa2_request()
     request["tensors"][1]["metadata"]["shape"] = [28]  # flattened, not [n, d]
-    with pytest.raises(ValueError, match="timesteps"):
+    with pytest.raises(_BadRequestError, match="timesteps"):
         _run_vjepa2(server, request)
     assert not server.submitted
 
@@ -1145,14 +1179,14 @@ def test_vjepa2_trajectory_mismatch_error(tmp_path):
     server = _FakeRealtimeServer([], tmp_path)
     actions, states = _vjepa2_trajectories(rows=3)
     request = _vjepa2_request(actions=actions, states=states[:2])
-    with pytest.raises(ValueError, match="share"):
+    with pytest.raises(_BadRequestError, match="share"):
         _run_vjepa2(server, request)
     assert not server.submitted
 
 
 def test_vjepa2_empty_video_error(tmp_path):
     server = _FakeRealtimeServer([], tmp_path)
-    with pytest.raises(ValueError, match="empty"):
+    with pytest.raises(_BadRequestError, match="empty"):
         _run_vjepa2(server, _vjepa2_request(video=b""))
     assert not server.submitted
 

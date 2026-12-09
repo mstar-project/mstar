@@ -56,10 +56,7 @@ def test_every_adapter_surface_maps():
 
 
 def test_a_bridge_refusal_is_dynamo_s_invalid_argument():
-    """From ai-dynamo 1.7, the frontend sends the client a handler's error text
-    only for an ``InvalidArgument``; any other exception, ``code`` and
-    ``message`` attributes included, reaches it as "Bad Request" or
-    "Invalid request"."""
+    """From ai-dynamo 1.7, only an ``InvalidArgument``'s text reaches the client."""
     pytest.importorskip("dynamo.llm")
     from dynamo.llm.exceptions import InvalidArgument
 

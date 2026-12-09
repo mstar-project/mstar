@@ -184,13 +184,18 @@ class _BadRequestError(*_PUBLIC_400_BASES):
 def _refused_as_bad_request():
     """A ``ValueError`` raised before a request is queued is the client's: it is
     refused with its text, server paths cut to base names, as the native routes
-    refuse it (``exception_status_text``)."""
+    refuse one (``exception_status_text``). So is a 400 ``HTTPException``, which
+    ``submit_request`` raises for an unknown LoRA adapter."""
     try:
         yield
+    except _BadRequestError:
+        raise
     except ValueError as exc:
-        if isinstance(exc, _BadRequestError):
-            raise
         raise _BadRequestError(scrub_paths(str(exc))) from exc
+    except Exception as exc:
+        if getattr(exc, "status_code", None) != 400:
+            raise
+        raise _BadRequestError(scrub_paths(str(getattr(exc, "detail", exc)))) from exc
 
 
 class RequestBridge:
@@ -475,8 +480,8 @@ def _submit(server: APIServer, args: SubmitArgs, prefix: str) -> str:
 
     rid = f"{prefix}-{uuid.uuid4()}"
     try:
-        # its ValueErrors (generation kwargs out of range, an unknown modality)
-        # are raised before the request is queued
+        # its refusals (generation kwargs out of range, an unknown modality or
+        # LoRA adapter) are raised before the request is queued
         with _refused_as_bad_request():
             server.submit_request(
                 text=args.text,
