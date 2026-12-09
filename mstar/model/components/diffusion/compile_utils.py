@@ -11,15 +11,16 @@ scaffold rather than in a model package so a model never imports a sibling model
 from __future__ import annotations
 
 import functools
-import inspect
 import logging
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any
 
 import torch
 from torch import nn
 
 from mstar.model.components.diffusion.exact_norm import exact_rms_norm
+from mstar.utils.dynamo import recompile_limit as default_recompile_limit
+from mstar.utils.dynamo import with_recompile_limit
 
 logger = logging.getLogger(__name__)
 
@@ -102,45 +103,67 @@ def compile_transformer_forward(
     (PSNR measured in #1140, Z-Image's cost in #287; ``compile_exact_ops`` in
     docs/mintlify/models/flux-z-image.mdx#options).
 
-    ``recompile_limit`` replaces the process-wide limit for this forward only, where ``torch.compile`` takes it
-    (torch 2.12 and up); an older torch gets the process-wide limit raised to it instead, since the keyword would
-    raise at load. Past the limit a frame silently runs uncompiled, inside the captured graphs too."""
+    ``recompile_limit`` raises Dynamo's ``recompile_limit`` and ``accumulated_recompile_limit``
+    for this forward's calls via :func:`~mstar.utils.dynamo.with_recompile_limit`, so plans past
+    Dynamo's 256 accumulated cap still compile without passing a torch-2.12-only keyword to
+    ``torch.compile`` or raising the limit process-wide. Past either limit a frame silently runs
+    uncompiled, inside the captured graphs too."""
     types = exact_op_types(exact_ops)
     if types:
         kept = exclude_from_compile(transformer, types)
         logger.info("compiled transformer keeps %d modules (%s) on the eager result", kept,
                     "all classes" if exact_ops is True else ", ".join(exact_ops))
-    kwargs: dict[str, object] = {}
-    if recompile_limit is not None:
-        if _compile_takes_recompile_limit():
-            kwargs["recompile_limit"] = recompile_limit
-        else:
-            import torch._dynamo.config as dynamo_config
-
-            dynamo_config.recompile_limit = max(dynamo_config.recompile_limit, recompile_limit)
-            logger.info("torch.compile on torch %s takes no recompile_limit; the process-wide limit is %d",
-                        torch.__version__, dynamo_config.recompile_limit)
-    transformer.forward = with_inductor_rounding(
-        torch.compile(transformer.forward, fullgraph=False, dynamic=False, **kwargs),
+    compiled = with_inductor_rounding(
+        torch.compile(transformer.forward, fullgraph=False, dynamic=False),
         eager_rounding=bool(eager_rounding),
     )
+    transformer.forward = with_recompile_limit(compiled, recompile_limit)
 
 
-def _compile_takes_recompile_limit() -> bool:
-    """Whether this torch's ``torch.compile`` takes ``recompile_limit`` (added in 2.12)."""
-    params = inspect.signature(torch.compile).parameters
-    return "recompile_limit" in params or any(p.kind is p.VAR_KEYWORD for p in params.values())
+# Uncaptured shapes and prompts outside the capture buckets compile at run time on the same code
+# objects; 48 matches the headroom main's default Z-Image plan (36 entries under an 84 limit) leaves.
+_RECOMPILE_HEADROOM = 48
+
+
+def capture_plan_recompile_limit(
+    capture_buckets: Sequence[tuple[str, Any]],
+    capture_batch_sizes: Sequence[int],
+    attention_segments: Callable[[Any], Mapping[str, Sequence[tuple[str, int]]]],
+    step_dtypes=None,
+    *,
+    headroom: int = _RECOMPILE_HEADROOM,
+) -> int | None:
+    """Estimate an upper bound on Dynamo's recompile limit for a DiT capture plan and optional
+    step schedule.
+
+    Shared block classes (e.g. Z-Image's refiners and main layers, or a step schedule's bf16 twin)
+    compile onto the same code objects, so each distinct ``(array, label, span)`` attention segment
+    across ``capture_buckets`` can contribute up to one entry per captured batch size. This is an
+    upper bound rather than an exact guard count (arrays whose spans coincide can share entries,
+    while uncaptured shapes and extra guards are absorbed by ``headroom``). Scales by the step
+    schedule's dtype count and returns ``None`` when the engine's default limit already covers it.
+    """
+    default = default_recompile_limit()
+    dtypes = 1 if step_dtypes is None else len(step_dtypes.dtypes)
+    distinct_keys = {key for _, key in capture_buckets}
+    segment_shapes = {
+        (array_name, label, span)
+        for key in distinct_keys
+        for array_name, spans in attention_segments(key).items()
+        for label, span in spans
+    }
+    per_batch = max(len(segment_shapes), len(distinct_keys))
+    plan_entries = len(set(capture_batch_sizes)) * per_batch
+    need = dtypes * max(default, plan_entries + headroom)
+    return need if need > default else None
 
 
 def step_schedule_recompile_limit(step_dtypes) -> int | None:
-    """The recompile limit for transformers run under a step schedule (``StepDtypes``): one per dtype compiles the
-    same code objects, so Dynamo's entries per frame grow with the dtypes (3 capture sizes x 8 batch sizes is 48
-    entries, 96 with a bf16 twin, past the default 84). None without a schedule."""
+    """Thin wrapper over :func:`capture_plan_recompile_limit` for callers that size only by a
+    step schedule (``StepDtypes``) without a capture plan. Returns ``None`` without a schedule."""
     if step_dtypes is None:
         return None
-    from mstar.engine import recompile_limit
-
-    return len(step_dtypes.dtypes) * recompile_limit()
+    return capture_plan_recompile_limit((), (), lambda _: {}, step_dtypes=step_dtypes, headroom=0)
 
 
 def with_inductor_rounding(compiled, *, eager_rounding: bool):

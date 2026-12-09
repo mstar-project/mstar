@@ -35,6 +35,7 @@ from mstar.model.components.diffusion.image_io import OUTPUT_FORMAT_KWARGS, enco
 from mstar.model.components.diffusion.qwen3.submodule import TEXT_INPUTS
 from mstar.model.components.quant_linear import (
     BF16,
+    LinearKeep,
     check_linear_dtype,
     check_linear_dtype_steps,
     check_linear_keep,
@@ -93,7 +94,7 @@ class ZImageModel(Model):
         vae_compile: bool = False,
         async_scheduling: bool = True,
         linear_dtype: str = "bf16",
-        linear_keep_bf16: list[str] | None = None,
+        linear_keep_bf16: LinearKeep | None = None,
         linear_dtype_steps: int | list[str] | None = None,
         **kwargs,
     ):
