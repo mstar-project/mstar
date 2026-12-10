@@ -170,6 +170,15 @@ class QuantWeight:
         for name, tensor in tensors.items():
             self.register_buffer(name, tensor)
         self._quantized = {name: tensor.dtype for name, tensor in tensors.items() if tensor is not None}
+        self._attach_weight_loaders()
+
+    def _attach_weight_loaders(self) -> None:
+        """Give the format's buffers and the bias the loader that refuses. A tensor-parallel kind runs this again
+        after a move, which would otherwise attach its bf16 loaders."""
+        for name in (*self.fmt.buffers, "bias"):
+            tensor = getattr(self, name, None)
+            if tensor is not None:
+                tensor.weight_loader = self.weight_loader
 
     def _gemm(self, x: torch.Tensor, bias: torch.Tensor | None) -> torch.Tensor:
         """``x`` times the weight the format holds, plus ``bias`` when given."""
