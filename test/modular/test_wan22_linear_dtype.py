@@ -118,15 +118,21 @@ def test_a_bf16_step_runs_the_twin_and_a_quantized_step_the_quantized_dit():
     assert (quantized.calls, twin.calls) == (1, 1), "a quantized step ran the bf16 twin"
 
 
-def test_both_transformers_compile_under_the_schedules_recompile_limit(monkeypatch):
-    compiled = []
-    monkeypatch.setattr(torch, "compile", lambda fn, **kwargs: compiled.append(kwargs) or fn)
+def test_both_transformers_run_compiled_under_the_schedules_recompile_limit(monkeypatch):
+    import torch._dynamo.config as dynamo_config
+
+    seen = []
+    monkeypatch.setattr(torch, "compile", lambda fn, **kwargs: lambda: seen.append(dynamo_config.recompile_limit))
     steps = StepDtypes(("bf16", "fp8_block"))
-    Wan22DitSubmodule(_Recording(), Wan22Config(in_channels=4), linears=AppliedLinears(("x",), steps, _Recording()))
-    limit = step_schedule_recompile_limit(steps)
-    assert [kwargs.get("recompile_limit") for kwargs in compiled] == [limit, limit], (
-        "past the limit a frame runs uncompiled"
+    node = Wan22DitSubmodule(
+        _Recording(), Wan22Config(in_channels=4), linears=AppliedLinears(("x",), steps, _Recording()),
     )
+    with dynamo_config.patch(recompile_limit=8):  # restores by assignment, unlike monkeypatch
+        for module in node.transformers:
+            module.forward()
+        assert dynamo_config.recompile_limit == 8, "the limit stayed raised for every other compiled frame"
+    limit = step_schedule_recompile_limit(steps)
+    assert seen == [limit, limit], "past the limit a frame runs uncompiled"
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="gelu_tanh_ffn fuses linear_in only compiled on CUDA")
