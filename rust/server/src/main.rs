@@ -681,8 +681,8 @@ fn resolve_message(st: &AppState, surface: Surface) -> Result<&'static dyn OpenA
         format!("Model '{}' has no OpenAI-compatible adapter; use POST /generate", st.model_name)
     } else {
         format!(
-            "Model '{}' has an OpenAI adapter ({}) the Rust frontend does not serve; \
-             use POST /generate, or serve with --python-frontend",
+            "Model '{}' has an OpenAI adapter ({}) mstar-server does not serve; \
+             use POST /generate",
             st.model_name, st.python_adapter
         )
     };

@@ -4,8 +4,8 @@ the Rust frontend translates requests with its port of that class.
 
 Checks, against ``ADAPTER_REGISTRY`` itself: every class and surface the Rust
 frontend serves or lists as not ported yet; for each chat class, that a chat
-reaches the backend as the Python adapter builds it; and, where fastapi is
-installed, that both frontends answer a chat with the same status and body.
+reaches the backend as the Python adapter builds it; and that ``mstar-server``
+answers chats and ``/v1/audio/voices`` per its OpenAI HTTP contract.
 Skipped unless the ``mstar_rust`` extension is installed and the server binary
 is built."""
 import base64
@@ -27,14 +27,12 @@ pytest.importorskip("mstar_rust")
 from test_rust_frontend import (
     _USAGE,
     BINARY,
-    _Chunk,
     _free_port,
     _model_stack,
     _StubAPIServer,
     _wait_healthy,
 )
 
-from mstar.api_server.entrypoint import APIServer
 from mstar.api_server.openai.adapters import ADAPTER_REGISTRY, CHAT_REQUEST_FIELDS, ChatLimits, OpenAIAdapter
 from mstar.api_server.rust_frontend import (
     CHAT_TEMPLATE_ENV,
@@ -42,7 +40,6 @@ from mstar.api_server.rust_frontend import (
     chat_template_facts,
     openai_adapter_class,
 )
-from mstar.api_server.served_models import ServedModels
 
 pytestmark = pytest.mark.skipif(BINARY is None, reason="mstar-server binary not built")
 
@@ -329,36 +326,7 @@ def test_an_image_chat_takes_the_data_urls_the_python_adapter_takes(cls, tmp_pat
             assert _files(sub["files"]) == _files(want.file_paths) == {"image": [base64.b64decode(PNG)]}, name
 
 
-# ── both frontends answer a chat the same way ────────────────────────────────
-
-class _PythonServer:
-    """What the Python routes call on APIServer, replying as the stub does."""
-
-    open_result_stream = APIServer.open_result_stream
-    lora_kwargs = APIServer.lora_kwargs
-
-    def __init__(self, model_name, upload_dir):
-        self.model_name, self.upload_dir, self.model = model_name, upload_dir, None
-        self.served_models = ServedModels.of(model_name, None)
-        self.tail = []
-
-    def submit_request(self, **kwargs):
-        if kwargs.get("report_usage"):
-            self.tail = [_Chunk("usage", b"", _USAGE)]
-        return kwargs["request_id"]
-
-    def submission_key(self, request_id):
-        return request_id
-
-    def abort_submission(self, key, outcome="abort"):
-        pass
-
-    async def collect_results(self, request_id, raw_request=None):
-        return [_Chunk("text", b"Hello "), _Chunk("text", b"world"), *self.tail]
-
-    async def iter_result_chunk_batches(self, request_id):
-        yield [_Chunk("text", b"Hello ")]
-        yield [_Chunk("text", b"world"), *self.tail]
+# ── chat HTTP/SSE response and refusal contracts ─────────────────────────────
 
 
 def _normalized(status, data: bytes, stream: bool):
@@ -398,26 +366,83 @@ PARITY_CASES = {
     "server-path-image": (_image_chat("/etc/hosts"), False),
 }
 
+_CHAT_REFUSALS = {
+    "tool-call": "tool calling is not supported for this model",
+    "json-mode": "response_format needs constrained decoding; only {'type': 'text'} is served",
+    "nested-logprobs": "logprobs is a request field, not a template variable: chat_template_kwargs can't carry it",
+    "bad-role": "a message's role must be system, developer, user or assistant, not 'tool'",
+    "remote-image": (
+        "Remote media fetch is disabled on this server: send the media inline as a data: URL "
+        "(MSTAR_ALLOW_REMOTE=1 lets a server fetch http(s) URLs)"
+    ),
+    "server-path-image": "server file paths are refused; send media as a data URL or a file upload",
+}
+
+_EXPECTED_USAGE = {
+    "prompt_tokens": _USAGE["prompt_tokens"],
+    "completion_tokens": _USAGE["completion_tokens"],
+    "total_tokens": _USAGE["prompt_tokens"] + _USAGE["completion_tokens"],
+}
+
 
 @pytest.mark.parametrize("case", sorted(PARITY_CASES))
 @pytest.mark.parametrize("model", ["qwen3_5_0.8b", "cosmos3_edge", "pi05"])
-def test_both_frontends_answer_a_chat_with_the_same_status_and_body(case, model, tmp_path, monkeypatch):
-    pytest.importorskip("fastapi")
-    from fastapi.testclient import TestClient
-
-    from mstar.api_server import entrypoint
-
+def test_both_frontends_answer_a_chat_with_the_same_status_and_body(case, model, monkeypatch):
     monkeypatch.delenv("MSTAR_ALLOW_REMOTE", raising=False)
     body, stream = PARITY_CASES[case]
-    monkeypatch.setattr(entrypoint, "api_server", _PythonServer(model, tmp_path))
-    py = TestClient(entrypoint.app).post("/v1/chat/completions", json=body)
-    with _model_stack(model, _StubAPIServer()) as (port, _upload):
+    stub = _StubAPIServer()
+    with _model_stack(model, stub) as (port, _upload):
         rust = _post(port, "/v1/chat/completions", body, timeout=30)
-    assert _normalized(*rust, stream) == _normalized(py.status_code, py.content, stream)
-    if (case, model) == ("remote-image", "qwen3_5_0.8b"):
-        # the refusal says what to send instead, and how the operator turns fetching on
-        assert py.status_code == 400
-        assert "send the media inline as a data: URL" in py.text and "MSTAR_ALLOW_REMOTE=1" in py.text
+    status, payload = _normalized(*rust, stream)
+    if model == "pi05":
+        assert (status, payload) == (404, {"error": {
+            "message": "Model 'pi05' has no OpenAI-compatible adapter; use POST /generate",
+            "type": "model_not_found",
+            "code": 404,
+        }})
+        assert not stub.submitted
+        return
+    if case in _CHAT_REFUSALS:
+        assert (status, payload) == (400, {"error": {
+            "message": _CHAT_REFUSALS[case],
+            "type": "invalid_request_error",
+            "code": 400,
+        }})
+        assert not stub.submitted
+        return
+    if not stream:
+        assert (status, payload) == (200, {
+            "id": "*",
+            "object": "chat.completion",
+            "created": "*",
+            "model": model,
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": "Hello world"},
+                "finish_reason": _USAGE["finish_reason"],
+            }],
+            "usage": _EXPECTED_USAGE,
+        })
+        return
+    assert status == 200
+    assert payload[-1] == "[DONE]"
+    chunks = payload[:-1]
+    assert all(
+        c["id"] == "*" and c["created"] == "*"
+        and c["object"] == "chat.completion.chunk" and c["model"] == model
+        for c in chunks
+    )
+    if case == "chat-stream-usage":
+        assert chunks[-1]["choices"] == [] and chunks[-1]["usage"] == _EXPECTED_USAGE
+        choice_chunks = chunks[:-1]
+        assert all(c.get("usage") is None for c in choice_chunks)
+    else:
+        choice_chunks = chunks
+        assert all(c["choices"] for c in choice_chunks)
+        assert all(c.get("usage") is None for c in chunks)
+    assert choice_chunks[0]["choices"][0]["delta"]["role"] == "assistant"
+    assert "".join(c["choices"][0]["delta"].get("content", "") for c in choice_chunks) == "Hello world"
+    assert choice_chunks[-1]["choices"][0]["finish_reason"] == _USAGE["finish_reason"]
 
 
 # ── GET /v1/audio/voices ─────────────────────────────────────────────────────
@@ -443,29 +468,39 @@ def _get(port, path, timeout=15):
 
 @pytest.mark.parametrize("model,voiced", [("orpheus", True), ("orpheus", False), ("qwen3_5_0.8b", True)],
                          ids=["voices", "no-voice-list", "not-a-speech-model"])
-def test_both_frontends_list_the_voices_alike(model, voiced, tmp_path, monkeypatch):
-    """Both ask the model (``serving_speech.list_voices``) per request, so a voice
-    added while serving shows on both; a model with none, or no speech surface,
-    gets the same 404."""
-    pytest.importorskip("fastapi")
-    from fastapi.testclient import TestClient
-
-    from mstar.api_server import entrypoint
-
-    server = _PythonServer(model, tmp_path)
+def test_both_frontends_list_the_voices_alike(model, voiced):
+    """``/v1/audio/voices`` queries the model per request, so a voice added while
+    serving appears immediately; a model with no voice list or no speech surface
+    answers 404."""
     stub = _StubAPIServer()
-    server.model = stub.model = _VoicedModel() if voiced else None
-    monkeypatch.setattr(entrypoint, "api_server", server)
-    py = TestClient(entrypoint.app)
+    stub.model = _VoicedModel() if voiced else None
     with _model_stack(model, stub) as (port, _upload):
         for added in ([], ["nova"]):
             if voiced:
-                server.model.voices += added
-            expected = py.get("/v1/audio/voices")
+                stub.model.voices += added
             status, body = _get(port, "/v1/audio/voices")
-            assert (status, json.loads(body)) == (expected.status_code, expected.json())
+            payload = json.loads(body)
+            if model != "orpheus":
+                assert (status, payload) == (404, {"error": {
+                    "message": f"Model '{model}' does not support this endpoint",
+                    "type": "invalid_request_error",
+                    "code": 404,
+                }})
+            elif not voiced:
+                assert (status, payload) == (404, {"error": {
+                    "message": f"Model '{model}' does not publish a voice list",
+                    "type": "invalid_request_error",
+                    "code": 404,
+                }})
+            else:
+                want_voices = [{"id": v, "name": v} for v in stub.model.voices]
+                assert (status, payload) == (200, {
+                    "object": "list",
+                    "voices": want_voices,
+                    "default_voice": "tara",
+                })
     if voiced and model == "orpheus":
-        assert expected.json()["voices"][-1] == {"id": "nova", "name": "nova"}
+        assert payload["voices"][-1] == {"id": "nova", "name": "nova"}
 
 
 # ── text-only chat (TextChatAdapter) ─────────────────────────────────────────

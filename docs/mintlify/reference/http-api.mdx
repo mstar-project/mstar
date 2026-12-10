@@ -85,12 +85,11 @@ Use the [model matrix](/models#matrix) to find a key’s supported routes, then 
 
 ## Health {#health}
 
-`GET /health` checks the serving backend. Use it for readiness after worker setup and configured warmups. Before the frontend binds, clients receive a connection error. Under `--python-frontend`, `/health` reports only a recorded fatal error. [Startup sequence](/cold-start#startup-sequence)
+`GET /health` checks the serving backend. Use it for readiness after worker setup and configured warmups. Before the frontend binds, clients receive a connection error. [Startup sequence](/cold-start#startup-sequence)
 
 | Response | Interpretation |
 | --- | --- |
 | 200 `{"status":"healthy"}` | The serving path answered the probe. |
-| 503 `{"status":"unhealthy","reason":"backend bridge unreachable"}` | The Rust frontend could not obtain a backend reply. |
-| 503 `{"detail":"…"}` | The Python frontend recorded a fatal error. |
+| 503 `{"status":"unhealthy","reason":"backend bridge unreachable"}` | `mstar-server` could not obtain a backend reply. |
 
 On an openpi deployment, `/healthz` returns plain `OK` for a healthy policy. Other deployments return 404 on that route.
