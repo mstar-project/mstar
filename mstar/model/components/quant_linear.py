@@ -30,7 +30,6 @@ from typing import ClassVar, NamedTuple
 import torch
 from torch import nn
 
-from mstar.distributed.communication import CommGroup
 from mstar.engine.resources.lora.config import LoraTarget
 from mstar.model.components.lora.capable import LoraCapable, LoraOutputAdd, twin_class
 
@@ -428,10 +427,5 @@ def quantize_at_load(module: nn.Module, settings: LinearSettings) -> AppliedLine
         return AppliedLinears((), None, None)
     twin = None
     if settings.steps is not None:
-        # Build the memo inline, holding the comm groups so the copy shares them. A memo keeps every original it
-        # copies, so one held in a variable would keep each bf16 weight alive after its linear is quantized.
-        twin = copy.deepcopy(module, {
-            id(value): value
-            for layer in module.modules() for value in vars(layer).values() if isinstance(value, CommGroup)
-        })
+        twin = copy.deepcopy(module)
     return AppliedLinears(tuple(quantize_linears(module, selection)), settings.steps, twin)

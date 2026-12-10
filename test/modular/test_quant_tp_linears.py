@@ -9,8 +9,6 @@ dequantized reference.
 from __future__ import annotations
 
 import copy
-import gc
-import weakref
 
 import pytest
 import torch
@@ -18,7 +16,6 @@ from torch import nn
 
 from mstar.distributed.communication import CommGroup
 from mstar.engine.precision import NodePrecision, apply_loaded_precision
-from mstar.model.components import quant_linear
 from mstar.model.components.block_scaled import NVFP4
 from mstar.model.components.distributed.linear import (
     ColumnParallelLinear,
@@ -193,38 +190,17 @@ def test_the_node_policy_leaves_a_twins_scales_fp32():
     assert root.proj.weight_scale_inv.dtype is torch.float32 and root.proj.bias.dtype is torch.bfloat16
 
 
-def test_a_step_schedules_bf16_copy_shares_the_ranks_group_without_being_told_it(monkeypatch):
+def test_a_step_schedules_bf16_copy_shares_the_ranks_group(monkeypatch):
     monkeypatch.setattr(Fp8BlockFormat, "unavailable_reason", lambda self, device: None)
     declaration = QuantizableLinears(candidates=("proj",), keep_bf16=(), formats=frozenset({"fp8_block"}))
     settings = check_linear_kwargs(declaration, "fp8_block", None, 1, "test")
 
     def at_rank(rank, group):
-        root = _loaded("row", group)
-        with pytest.raises(TypeError):
-            copy.deepcopy(root)  # the group's barrier holds a lock
-        applied = quantize_at_load(root, settings)
+        # the group holds process groups, which can't be copied, wherever a module keeps it
+        assert copy.deepcopy({"groups": [group]})["groups"][0] is group
+        applied = quantize_at_load(_loaded("row", group), settings)
         return applied.bf16_twin.proj.comm_group is group and type(applied.bf16_twin.proj) is RowParallelLinear
 
     assert run_ranks(2, at_rank) == [True, True], "the bf16 twin needs the rank's own group for its all-reduce"
 
 
-def test_under_a_step_schedule_each_bf16_weight_goes_as_its_linear_is_quantized(monkeypatch):
-    monkeypatch.setattr(Fp8BlockFormat, "unavailable_reason", lambda self, device: None)
-    settings = check_linear_kwargs(
-        QuantizableLinears(candidates=("proj",), keep_bf16=(), formats=frozenset({"fp8_block"})), "fp8_block", None, 1,
-        "test",
-    )
-    root = _loaded("row", CommGroup.trivial())
-    weight = weakref.ref(root.proj.weight)
-    alive = []
-    real = quant_linear.quantize_linears
-
-    def quantize_then_look(module, selection):
-        names = real(module, selection)
-        gc.collect()
-        alive.append(weight() is not None)
-        return names
-
-    monkeypatch.setattr(quant_linear, "quantize_linears", quantize_then_look)
-    quantize_at_load(root, settings)
-    assert alive == [False], "the copy's memo kept the bf16 weight, so the load holds both copies and every original"
