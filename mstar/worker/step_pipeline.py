@@ -761,7 +761,7 @@ class StepPipeline:
         ``(outputs or None, armed head or yield-away or None)``. Once N is done
         this never returns without a decision: going serial early strands the
         leader. A yield-away the leader built during N is built here during N
-        too, or left to the serial path once N is done."""
+        too, or left to the serial path if it is here but not buildable once N is done."""
         s = pending.tp_seq
         outputs: BatchedModelOutput | None = None
         t_done = last_warn = 0.0
@@ -771,9 +771,11 @@ class StepPipeline:
                 t_done = last_warn = _time.perf_counter()
             if self.lockstep.is_no_spec(s):
                 yield_away = self._follow_yield_away(pending)
-                if yield_away is not None or outputs is not None or self.lockstep.yield_away_after(s) < 0:
+                if yield_away is not None or self.lockstep.yield_away_after(s) < 0:
                     return outputs, yield_away
-                # its head or its inputs are still on the way, and N still runs
+                # The leader sends the yield-away right behind its marker, so wait for it even once N is done.
+                if outputs is not None and self.lockstep.follow_head() is not None:
+                    return outputs, None
                 self.communicator.wait_for_work(20)
                 self.ingest.poll()
                 continue

@@ -867,6 +867,20 @@ def test_await_waits_during_N_for_the_yield_away_the_marker_names():
     assert s.communicator.waits == 2
 
 
+def test_await_waits_for_the_yield_away_behind_a_marker_that_lands_after_N_is_done():
+    """The marker wakes the follower before the step sent right behind it lands."""
+    s = _stub()
+    spec = _spec()
+    s.yield_away_results = [spec]
+    s.communicator.deliveries = {2: [_nospec_then(4, 5)], 3: [_plain(["r1"], 5)]}
+    # as the real one: nothing to build until the step it names is here
+    build = s.speculator.follow_yield_away
+    s.speculator.follow_yield_away = lambda pending: build(pending) if s.lockstep.follow_head() else None
+    out = _output()
+    assert _await(s, _pending(4, _future(s, out, done_after=1))) == (out, spec)
+    assert s.communicator.waits == 3
+
+
 def test_await_retries_a_yield_away_not_yet_buildable_while_N_runs():
     s = _stub()
     spec = _spec()
