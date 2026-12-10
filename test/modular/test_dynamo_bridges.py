@@ -819,16 +819,18 @@ def test_a_tensor_request_s_400_error_chunk_is_a_refusal(tmp_path):
     assert str(refused.value) == "state has 3 values; expected 8"
 
 
-def test_a_type_error_before_submit_is_a_refusal_too(tmp_path):
-    """The native routes refuse a ``TypeError`` from client input as a 400 too."""
+def test_a_type_error_before_submit_is_a_refusal_too(tmp_path, caplog):
+    """The native routes refuse a ``TypeError`` from client input as a 400 too, logging its traceback."""
     server = _FakeRealtimeServer([], tmp_path)
 
     def refuse(**kwargs):
         raise TypeError("guidance_scale must be a number, got 'high'")
     server.submit_request = refuse
-    with pytest.raises(_BadRequestError) as refused:
-        _VIDEOS[1](RequestBridge(server, ADAPTER_REGISTRY["ltx2_5"], "ltx2_5"))
+    with caplog.at_level("ERROR", logger="mstar.integrations.dynamo.bridges"):
+        with pytest.raises(_BadRequestError) as refused:
+            _VIDEOS[1](RequestBridge(server, ADAPTER_REGISTRY["ltx2_5"], "ltx2_5"))
     assert str(refused.value) == "guidance_scale must be a number, got 'high'"
+    assert any(r.exc_info is not None and "guidance_scale" in r.getMessage() for r in caplog.records)
 
 
 def test_a_400_without_a_detail_is_refused_with_its_own_text(tmp_path):
@@ -853,13 +855,20 @@ _ONE_TURN = [
 ]
 
 
-@pytest.mark.parametrize("status,kind", [(400, "invalid_request_error"), (500, "server_error")])
-def test_a_realtime_turn_s_error_is_labeled_by_whose_it_is(tmp_path, status, kind):
-    """As the native realtime route labels a step's error: a 4xx the client's."""
-    server = _FakeRealtimeServer([_error_chunk("Prompt too long", status)], tmp_path)
+@pytest.mark.parametrize(
+    "status,kind,message",
+    [
+        (400, "invalid_request_error", "bad input at foo.wav"),
+        (500, "server_error", "generation failed"),
+    ],
+    ids=["400", "500"],
+)
+def test_a_realtime_turn_s_error_is_labeled_by_whose_it_is(tmp_path, status, kind, message):
+    """A 400 keeps its scrubbed refusal text; a server error hides internal text."""
+    server = _FakeRealtimeServer([_error_chunk("bad input at /srv/mstar/foo.wav", status)], tmp_path)
     out = _run_connection(server, _ONE_TURN)
     (error,) = [e for e in out if e["type"] == "error"]
-    assert error["error"]["type"] == kind and error["error"]["message"] == "Prompt too long"
+    assert error["error"]["type"] == kind and error["error"]["message"] == message
     done = [e for e in out if e["type"] == "response.done"][-1]
     assert done["response"]["status_details"]["error"]["type"] == kind
 

@@ -36,6 +36,7 @@ import asyncio
 import base64
 import contextlib
 import dataclasses
+import importlib.util
 import logging
 import time
 import uuid
@@ -163,11 +164,12 @@ def _speech_body(request: dict) -> dict:
     return body
 
 
-try:
-    from dynamo.llm.exceptions import InvalidArgument as _DynamoInvalidArgument
-except ImportError:  # the bridges are importable (and tested) without the dynamo extra
+if importlib.util.find_spec("dynamo") is None:
+    # the bridges are importable (and tested) without the dynamo extra
     _PUBLIC_400_BASES: tuple[type[Exception], ...] = (ValueError,)
 else:
+    from dynamo.llm.exceptions import InvalidArgument as _DynamoInvalidArgument
+
     _PUBLIC_400_BASES = (_DynamoInvalidArgument, ValueError)
 
 
@@ -191,7 +193,12 @@ def _refused_as_bad_request():
         yield
     except _BadRequestError:
         raise
-    except (ValueError, TypeError) as exc:
+    except ValueError as exc:
+        raise _BadRequestError(scrub_paths(str(exc))) from exc
+    except TypeError as exc:
+        # Match native routes (400 via exception_status_text) while logging the traceback so
+        # internal signature drift or adapter TypeErrors are never silently swallowed.
+        logger.error("dynamo bridge TypeError refused as 400: %s", exc, exc_info=exc)
         raise _BadRequestError(scrub_paths(str(exc))) from exc
     except Exception as exc:
         if getattr(exc, "status_code", None) != 400:
@@ -203,11 +210,11 @@ def _refused_as_bad_request():
 def _error_chunk_error(chunk: ResultChunk) -> Exception:
     """The exception for an engine's error chunk. One with status 400 is a refusal
     the server made on purpose (a prompt too long, input preprocessing refused):
-    its text, already fit for the client, reaches it as on the native routes. Any
-    other status is a server failure, whose text Dynamo keeps from the client."""
+    its text, with server paths scrubbed, reaches the client as on the native routes.
+    Any other status is a server failure, whose text Dynamo keeps from the client."""
     text = chunk.data.decode("utf-8", "replace")
     if (chunk.metadata or {}).get("status") == 400:
-        return _BadRequestError(text)
+        return _BadRequestError(scrub_paths(text))
     return RuntimeError(text)
 
 
@@ -745,11 +752,11 @@ class RealtimeBridge:
             # client's, as the native realtime route labels it; anything else the server's
             if isinstance(exc, _BadRequestError):
                 logger.info("realtime turn %s refused: %s", turn.response_id, exc)
-                kind = "invalid_request_error"
+                kind, message = "invalid_request_error", str(exc)
             else:
                 logger.exception("realtime turn %s failed", turn.response_id)
-                kind = "server_error"
-            await events.put(error_event(str(exc), kind=kind, code="generation_error"))
+                kind, message = "server_error", "generation failed"
+            await events.put(error_event(message, kind=kind, code="generation_error"))
             await events.put(server_event("response.done", response=response_object(
                 turn.response_id, "failed", modalities,
                 status_details={
