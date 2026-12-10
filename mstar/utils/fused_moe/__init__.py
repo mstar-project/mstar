@@ -12,7 +12,30 @@ vendored CUDA kernel (JIT-built on first use) with a torch fallback.
 """
 from __future__ import annotations
 
-from mstar.utils.fused_moe.kernels import moe_sum_reduce_triton
-from mstar.utils.fused_moe.runner import MoeAlignment, fused_experts, fused_experts_fp8, moe_block_m
+from mstar.utils.fused_moe.nvfp4_mxfp8 import (
+    dequant_mxfp8,
+    dequant_nvfp4,
+    fused_experts_mxfp8,
+    fused_experts_nvfp4,
+)
 
-__all__ = ["MoeAlignment", "fused_experts", "fused_experts_fp8", "moe_block_m", "moe_sum_reduce_triton"]
+try:
+    import triton as _triton  # noqa: F401
+    from triton.language.extra.cuda import gdc_launch_dependents as _gdc_check  # noqa: F401
+except ImportError:
+    __all__ = ["dequant_mxfp8", "dequant_nvfp4", "fused_experts_mxfp8", "fused_experts_nvfp4"]
+else:
+    from mstar.utils.fused_moe.kernels import moe_sum_reduce_triton
+    from mstar.utils.fused_moe.runner import MoeAlignment, fused_experts, fused_experts_fp8, moe_block_m
+
+    __all__ = [
+        "MoeAlignment",
+        "dequant_mxfp8",
+        "dequant_nvfp4",
+        "fused_experts",
+        "fused_experts_fp8",
+        "fused_experts_mxfp8",
+        "fused_experts_nvfp4",
+        "moe_block_m",
+        "moe_sum_reduce_triton",
+    ]

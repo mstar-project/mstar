@@ -7,7 +7,8 @@ from safetensors.torch import save_file
 from torch import nn
 
 from mstar.model.components.linear import FusedColumnLinear
-from mstar.model.inkling2.weight_loader import load_inkling2_weights
+from mstar.model.components.moe import FusedExperts
+from mstar.model.inkling2.weight_loader import detect_expert_formats, load_inkling2_weights
 
 H, Q, KV, HEADS, REL, E, INTER = 64, 32, 16, 4, 8, 2, 32
 PREFIX = "model.llm.layers.0."
@@ -94,3 +95,73 @@ def test_a_tensor_in_two_files_is_an_error(tmp_path):
     save_file({key: tensors[key]}, str(tmp_path / "model-extra.safetensors"))
     with pytest.raises(ValueError, match="in two checkpoint files"):
         load_inkling2_weights(_Model(), tmp_path)
+
+
+def _nvfp4_tensors(rows: int, cols: int, seed: int):
+    g = torch.Generator().manual_seed(seed)
+    weight = torch.randint(0, 256, (E, rows, cols // 2), dtype=torch.uint8, generator=g)
+    scale = (torch.rand((E, rows, cols // 16), generator=g) * 2.0 + 0.25).to(torch.float8_e4m3fn)
+    amax = torch.rand((E,), generator=g) * 4.0 + 0.5
+    denom = torch.full((E,), 6.0 * 448.0, dtype=torch.float32)
+    return weight, scale, amax, denom
+
+
+def _mixed_expert_checkpoint(tmp_path):
+    g = torch.Generator().manual_seed(7)
+    w13_4, s13_4, a13_4, d13_4 = _nvfp4_tensors(2 * INTER, H, 1)
+    w2_4, s2_4, a2_4, d2_4 = _nvfp4_tensors(H, INTER, 2)
+    w13_8 = (torch.randn((E, 2 * INTER, H), generator=g) * 0.5).to(torch.float8_e4m3fn)
+    s13_8 = torch.randint(123, 130, (E, 2 * INTER, H // 32), dtype=torch.uint8, generator=g)
+    w2_8 = (torch.randn((E, H, INTER), generator=g) * 0.5).to(torch.float8_e4m3fn)
+    s2_8 = torch.randint(123, 130, (E, H, INTER // 32), dtype=torch.uint8, generator=g)
+    tensors = {
+        "model.llm.layers.0.mlp.experts.w13_weight": w13_4,
+        "model.llm.layers.0.mlp.experts.w13_weight_scale": s13_4,
+        "model.llm.layers.0.mlp.experts.w13_weight_amax": a13_4,
+        "model.llm.layers.0.mlp.experts.w13_weight_outer_scale_denominator": d13_4,
+        "model.llm.layers.0.mlp.experts.w2_weight": w2_4,
+        "model.llm.layers.0.mlp.experts.w2_weight_scale": s2_4,
+        "model.llm.layers.0.mlp.experts.w2_weight_amax": a2_4,
+        "model.llm.layers.0.mlp.experts.w2_weight_outer_scale_denominator": d2_4,
+        "model.llm.layers.1.mlp.experts.w13_weight": w13_8,
+        "model.llm.layers.1.mlp.experts.w13_weight_scale": s13_8,
+        "model.llm.layers.1.mlp.experts.w2_weight": w2_8,
+        "model.llm.layers.1.mlp.experts.w2_weight_scale": s2_8,
+    }
+    keys = sorted(tensors)
+    save_file({k: tensors[k] for k in keys[::2]}, str(tmp_path / "model-00001-of-00002.safetensors"))
+    save_file({k: tensors[k] for k in keys[1::2]}, str(tmp_path / "model-00002-of-00002.safetensors"))
+
+
+class _ExpertsOnlyModel(nn.Module):
+    def __init__(self, formats: dict[int, str]):
+        super().__init__()
+        self.model = nn.Module()
+        layers = []
+        for i in range(2):
+            layer = nn.Module()
+            layer.experts = FusedExperts(
+                num_experts=E, hidden_size=H, intermediate_size=INTER,
+                softcaps=(4.0, 25.0), weight_format=formats.get(i),
+            )
+            layers.append(layer)
+        self.model.layers = nn.ModuleList(layers)
+
+
+def test_detect_expert_formats_and_packed_load_match_dequantized(tmp_path):
+    _mixed_expert_checkpoint(tmp_path)
+    formats = detect_expert_formats(tmp_path)
+    assert formats == {0: "nvfp4", 1: "mxfp8"}
+
+    packed = _ExpertsOnlyModel(formats)
+    bf16 = _ExpertsOnlyModel({}).to(torch.bfloat16)
+    load_inkling2_weights(packed, tmp_path)
+    load_inkling2_weights(bf16, tmp_path)
+
+    x = torch.randn(4, H, dtype=torch.bfloat16)
+    ids = torch.tensor([[0, 1], [1, 0], [0, 1], [1, 0]], dtype=torch.int64)
+    weights = torch.tensor([[0.6, 0.4], [0.3, 0.7], [0.5, 0.5], [0.2, 0.8]], dtype=torch.float32)
+    for i in range(2):
+        got = packed.model.layers[i].experts(x, weights, ids)
+        want = bf16.model.layers[i].experts(x, weights, ids)
+        torch.testing.assert_close(got, want, rtol=0, atol=0)

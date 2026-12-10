@@ -84,6 +84,30 @@ _CONTROLLER = re.compile(r"controllers\.(\w+)\.(\w+)")
 _EXPERTS = re.compile(r"layers\.(\d+)\.mlp\.experts\.(w13|w2)_weight(.*)")
 
 
+def detect_expert_formats(weights_dir: str | Path) -> dict[int, str]:
+    """Detect per-layer routed-expert format (``"nvfp4"`` or ``"mxfp8"``) from safetensors
+    headers alone (zero tensor reads). Returns ``{}`` if no ``model*.safetensors`` exist."""
+    files = sorted(Path(weights_dir).glob("model*.safetensors"))
+    if not files:
+        return {}
+    suffixes: dict[int, set[str]] = {}
+    for file in files:
+        with safe_open(str(file), framework="pt") as handle:
+            for full in handle.keys():
+                if not full.startswith(_LLM):
+                    continue
+                if m := _EXPERTS.fullmatch(full[len(_LLM):]):
+                    if m[2] == "w13":
+                        suffixes.setdefault(int(m[1]), set()).add(m[3])
+    formats: dict[int, str] = {}
+    for layer, parts in sorted(suffixes.items()):
+        if "_amax" in parts:
+            formats[layer] = "nvfp4"
+        elif "_scale" in parts:
+            formats[layer] = "mxfp8"
+    return formats
+
+
 def _param_name(key: str) -> tuple[str, str | None] | None:
     """The parameter a checkpoint tensor ``key`` (under ``model.llm.``) fills, and the shard of it where the
     parameter is fused; None for the tensors that take more (experts, message queries, the head)."""
@@ -183,6 +207,7 @@ def load_inkling2_weights(model: nn.Module, path: str | Path, device: torch.devi
     (`_copy`'s keys); raises on any parameter or shard left unfilled or text-stack tensor left unread. The
     vision tower's tensors and the draft head's file are not read."""
     params = dict(model.named_parameters())
+    modules = dict(model.named_modules())
     files = sorted(Path(path).glob("model*.safetensors"))
     if not files:
         raise FileNotFoundError(f"no model*.safetensors under {path}")
@@ -225,14 +250,43 @@ def load_inkling2_weights(model: nn.Module, path: str | Path, device: torch.devi
             )
             _copy(params, "model.message_input.query", merged, filled)
         for (layer, which), parts in sorted(experts.items()):
-            target = f"model.layers.{layer}.experts.{'gate_up_proj' if which == 'w13' else 'down_proj'}"
+            prefix = f"model.layers.{layer}.experts"
+            is_w13 = which == "w13"
+            proj = "gate_up" if is_w13 else "down"
+            fmt = getattr(modules.get(prefix), "weight_format", None)
             got = {name: get(key) for name, key in parts.items()}
-            value = dequantize_experts(
-                got["weight"], got["_scale"], got.get("_amax"), got.get("_outer_scale_denominator"),
-                params[target].dtype,
-            )
-            _copy(params, target, _deinterleave_rows(value) if which == "w13" else value, filled)
-            del value, got
+            if fmt == "nvfp4":
+                if "_amax" not in got or "_outer_scale_denominator" not in got:
+                    raise ValueError(f"{prefix}: expected nvfp4 checkpoint tensors for {which}, got {sorted(got)}")
+                w = got["weight"].view(torch.uint8)
+                s = got["_scale"]
+                gs = got["_amax"].float() / got["_outer_scale_denominator"].float()
+                if is_w13:
+                    w = _deinterleave_rows(w)
+                    s = _deinterleave_rows(s)
+                _copy(params, f"{prefix}.{proj}_proj", w, filled)
+                _copy(params, f"{prefix}.{proj}_scale", s, filled)
+                _copy(params, f"{prefix}.{proj}_global_scale", gs, filled)
+                del w, s, gs, got
+            elif fmt == "mxfp8":
+                if "_amax" in got:
+                    raise ValueError(f"{prefix}: expected mxfp8 checkpoint tensors for {which}, got nvfp4 (_amax)")
+                w = got["weight"]
+                s = got["_scale"].view(torch.uint8)
+                if is_w13:
+                    w = _deinterleave_rows(w)
+                    s = _deinterleave_rows(s)
+                _copy(params, f"{prefix}.{proj}_proj", w, filled)
+                _copy(params, f"{prefix}.{proj}_scale", s, filled)
+                del w, s, got
+            else:
+                target = f"{prefix}.{proj}_proj"
+                value = dequantize_experts(
+                    got["weight"], got["_scale"], got.get("_amax"), got.get("_outer_scale_denominator"),
+                    params[target].dtype,
+                )
+                _copy(params, target, _deinterleave_rows(value) if is_w13 else value, filled)
+                del value, got
     if unused:
         raise ValueError(f"{len(unused)} checkpoint tensor(s) map to no parameter, e.g. {unused[:5]}")
     missing = sorted(_expected(model) - filled)

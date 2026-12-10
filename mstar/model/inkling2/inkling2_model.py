@@ -2,7 +2,8 @@
 images; this serves text in, text out.
 
 24 stored decoder layers, the middle 12 run three times a token, 48 visits in all (see `config`).
-Served in bf16: the checkpoint's NVFP4 and MXFP8 experts are dequantized at load (`weight_loader`).
+Dense weights run in bf16; the checkpoint's NVFP4 and MXFP8 routed experts stay packed in their native
+formats (`weight_loader`, `FusedExperts`).
 
 State, per request:
 
@@ -209,11 +210,13 @@ class Inkling2Model(DeclaredDecoderModel):
             raise ValueError("Inkling 2 runs on one GPU: the LLM node has no tensor-parallel layers yet")
         from mstar.model.inkling2.components.language_model import Inkling2ForCausalLM
         from mstar.model.inkling2.submodules import LLMSubmodule
-        from mstar.model.inkling2.weight_loader import load_inkling2_weights
+        from mstar.model.inkling2.weight_loader import detect_expert_formats, load_inkling2_weights
 
         c = self.config
-        model = self._build(lambda: Inkling2ForCausalLM(c), precision, device, "model")
-        load_inkling2_weights(model, self._resolve_weights(), device=device)
+        weights_dir = self._resolve_weights()
+        expert_formats = detect_expert_formats(weights_dir)
+        model = self._build(lambda: Inkling2ForCausalLM(c, expert_formats=expert_formats), precision, device, "model")
+        load_inkling2_weights(model, weights_dir, device=device)
         from mstar.model.inkling2.components.language_model import StaticConv
 
         for layer in model.model.layers:

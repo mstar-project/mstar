@@ -23,7 +23,8 @@ distance bias reaches the read as its two factors, and the read multiplies them 
 from __future__ import annotations
 
 import math
-from typing import NamedTuple
+from collections.abc import Mapping
+from typing import Literal, NamedTuple
 
 import torch
 import torch.nn.functional as F
@@ -286,7 +287,13 @@ class Inkling2Attention(nn.Module):
 
 
 class Inkling2DecoderLayer(nn.Module):
-    def __init__(self, config: Inkling2Config, layer: int, mix: StateMix):
+    def __init__(
+        self,
+        config: Inkling2Config,
+        layer: int,
+        mix: StateMix,
+        expert_format: Literal["nvfp4", "mxfp8"] | None = None,
+    ):
         super().__init__()
         c = config
         self.layer = layer
@@ -310,7 +317,7 @@ class Inkling2DecoderLayer(nn.Module):
         )
         self.experts = FusedExperts(
             num_experts=c.num_experts, hidden_size=c.hidden_size, intermediate_size=c.moe_intermediate_size,
-            softcaps=(c.mlp_gate_softcap, c.mlp_up_softcap),
+            softcaps=(c.mlp_gate_softcap, c.mlp_up_softcap), weight_format=expert_format,
         )
         self.gates = None
         if c.is_loop_layer(layer):
@@ -361,13 +368,17 @@ class Inkling2DecoderLayer(nn.Module):
 
 
 class Inkling2TextModel(nn.Module):
-    def __init__(self, config: Inkling2Config):
+    def __init__(self, config: Inkling2Config, expert_formats: Mapping[int, str] | None = None):
         super().__init__()
         c = self.config = config
+        formats = expert_formats or {}
         self.embed_tokens = nn.Embedding(c.vocab_size, c.hidden_size)
         self.embed_norm = RMSNorm(c.hidden_size, c.rms_norm_eps)
         self.state_mix = mix = StateMix()
-        self.layers = nn.ModuleList(Inkling2DecoderLayer(c, layer, mix) for layer in range(c.num_hidden_layers))
+        self.layers = nn.ModuleList(
+            Inkling2DecoderLayer(c, layer, mix, expert_format=formats.get(layer))
+            for layer in range(c.num_hidden_layers)
+        )
         self.message_input = MessageResidual(c.num_loop_layers, c.hidden_size, mix)
         self.final_input = AttnResidual(c.hidden_size, mix)
         self.norm = RMSNorm(c.hidden_size, c.rms_norm_eps)
@@ -407,10 +418,10 @@ class Inkling2TextModel(nn.Module):
 class Inkling2ForCausalLM(nn.Module):
     """The decoder contract `SampledTokenDecoder` drives: ``embed``, ``forward`` and ``logits``."""
 
-    def __init__(self, config: Inkling2Config):
+    def __init__(self, config: Inkling2Config, expert_formats: Mapping[int, str] | None = None):
         super().__init__()
         self.config = config
-        self.model = Inkling2TextModel(config)
+        self.model = Inkling2TextModel(config, expert_formats=expert_formats)
         self.lm_head = nn.Linear(config.hidden_size, config.unpadded_vocab_size, bias=False)
         self.kv = None
 
