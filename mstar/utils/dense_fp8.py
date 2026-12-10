@@ -222,6 +222,8 @@ def _w8a16_kernel(x, w, s, out, part, cnt, M, N_OUT,
                   STAGES: tl.constexpr):
     """Program (output tile, K split, token tile): BN output columns (and their up rows under
     GLU) for TB tokens over K / SPLIT."""
+    # e4m3 or its uint8 view, read as bytes: a masked load's 0 doesn't cast to e4m3
+    w = w.to(tl.pointer_type(tl.uint8))
     pid_n = tl.program_id(0)
     pid_k = tl.program_id(1)
     pid_m = tl.program_id(2)

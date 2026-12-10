@@ -9,7 +9,6 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from mstar.model.components import fp8_formats, fp8_linear
 from mstar.model.components.fp8_formats import FP8_BLOCK
 from mstar.model.components.quant_linear import QuantLinear
 from mstar.platforms import CudaPlatform
@@ -84,19 +83,3 @@ def test_fp8_block_runs_only_where_the_cublas_probe_ran(monkeypatch, probed):
 
 def test_fp8_block_is_refused_on_the_host():
     assert FP8_BLOCK.unavailable_reason(torch.device("cpu")) is not None, "the host has no block-scaled GEMM"
-
-
-def test_the_op_gets_the_weight_in_the_uint8_container_its_kernels_read(monkeypatch):
-    """Handed e4m3, the op's w8a16 kernel fails to compile ("cannot cast int32 to fp8e4nv") at the few-token counts
-    it serves, which only a GPU shows, while the buffer itself stays e4m3 for the node's precision policy."""
-    seen = []
-
-    def record(x, weight, scale, block_size):
-        seen.append(weight.dtype)
-        return fp8_linear.fp8_block_linear(x, weight, scale, block_size)
-
-    monkeypatch.setattr(fp8_formats, "fp8_block_linear", record)
-    quantized = QuantLinear.from_linear(nn.Linear(256, 128, dtype=torch.bfloat16), FP8_BLOCK)
-    quantized(torch.randn(2, 256, dtype=torch.bfloat16))
-    assert quantized.weight.dtype == FP8_DTYPE
-    assert seen == [torch.uint8], "the w8a16 kernel's masked load doesn't compile on an e4m3 weight"
