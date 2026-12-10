@@ -599,12 +599,13 @@ def test_qwen_schedule_walks_the_plan():
     schedule = Qwen3OmniModel._build_thinker_prefill_schedule(model, mods)
     # each attachment's walk takes its own tensors and its step's text, the
     # text before it (one span) and, for the last, the text after it
-    assert schedule == [
-        ("prefill_vision", {"text_inputs": "text_inputs.0", "pixel_values": "pixel_values.0",
-                            "image_grid_thw": "image_grid_thw.0"}, 1),
-        ("prefill_vision", {"text_inputs": "text_inputs.1", "pixel_values": "pixel_values.1",
-                            "image_grid_thw": "image_grid_thw.1"}, 1),
+    assert [(prefill.walk, prefill.bind, prefill.text_before) for prefill in schedule] == [
+        ("prefill_vision", {"text_inputs": "text_inputs.0", "pixel_values": "pixel_values.0"}, 1),
+        ("prefill_vision", {"text_inputs": "text_inputs.1", "pixel_values": "pixel_values.1"}, 1),
         ("prefill_audio", {"text_inputs": "text_inputs.2", "audio_features": "audio_features.0"}, 1),
+    ]
+    assert [(prefill.item.modality, prefill.item.index) for prefill in schedule] == [
+        ("image", 0), ("image", 1), ("audio", 0),
     ]
 
 

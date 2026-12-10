@@ -139,7 +139,13 @@ def serve(server: APIServer, model_name: str, args) -> None:
     """Register with the Dynamo runtime and serve until shutdown."""
     import uvloop
     from dynamo.llm import ModelInput, ModelType, WorkerType, register_model
+    from dynamo.llm.exceptions import InvalidArgument
     from dynamo.runtime import DistributedRuntime, dynamo_worker
+
+    from mstar.integrations.dynamo.bridges import _BadRequestError
+
+    if not issubclass(_BadRequestError, InvalidArgument):
+        raise RuntimeError("_BadRequestError must subclass dynamo.llm.exceptions.InvalidArgument")
 
     adapter = get_adapter(model_name)
     model_type = _model_type(adapter) if adapter is not None else None

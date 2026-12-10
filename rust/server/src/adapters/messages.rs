@@ -180,21 +180,32 @@ pub(super) fn text_chat(
 
 /// A chat whose `chat_template_kwargs` keys are read as flat ones, as
 /// `_flatten_template_kwargs` reads them (Qwen3.5, Cosmos3-Edge): how vLLM-style
-/// clients send template variables. A flat key wins, except one the refusal
-/// dropped as off. Read before the attachments are saved, since a malformed
+/// clients send template variables. A flat key wins; a request field nested
+/// there was refused. Read before the attachments are saved, since a malformed
 /// value refuses the request.
 pub(super) fn template_kwargs_chat(req: &ChatCompletionRequest, upload_dir: &Path, allow_remote: bool) -> Result<SubmitArgs, String> {
     let mut req = req.clone();
-    let template_kwargs = match req.extra.remove("chat_template_kwargs") {
-        Some(Value::Object(m)) => m,
-        Some(v) if truthy(&v) => return Err("chat_template_kwargs must be an object".to_string()),
-        _ => Map::new(),
-    };
+    let template_kwargs = template_kwargs_object(req.extra.remove("chat_template_kwargs"))?;
     let mut args = text_chat(&req, upload_dir, allow_remote)?;
-    for (key, value) in template_kwargs {
-        set_default(&mut args.model_kwargs, &key, value);
-    }
+    flatten_template_kwargs(&mut args.model_kwargs, template_kwargs);
     Ok(args)
+}
+
+/// A request's `chat_template_kwargs`: an object, or nothing where it is unset or falsy.
+pub(super) fn template_kwargs_object(value: Option<Value>) -> Result<Map<String, Value>, String> {
+    match value {
+        Some(Value::Object(m)) => Ok(m),
+        Some(v) if truthy(&v) => Err("chat_template_kwargs must be an object".to_string()),
+        _ => Ok(Map::new()),
+    }
+}
+
+/// `_flatten_template_kwargs`: each `chat_template_kwargs` key onto a flat one in `mk`, which
+/// wins. Every chat that reads them goes through here, so all read them by one rule.
+pub(super) fn flatten_template_kwargs(mk: &mut Map<String, Value>, template_kwargs: Map<String, Value>) {
+    for (key, value) in template_kwargs {
+        set_default(mk, &key, value);
+    }
 }
 
 /// `TextChatAdapter.chat_to_request`: text-only LLMs, which refuse what they
@@ -260,17 +271,68 @@ const UNSERVED_CHAT_FIELDS: [&str; 6] =
 const CHAT_ENVELOPE_FIELDS: [&str; 6] =
     ["stream_options", "parallel_tool_calls", "user", "store", "metadata", "service_tier"];
 
+/// The tool fields, and the deprecated names of the first two.
+const TOOL_FIELDS: [&str; 4] = ["tools", "tool_choice", "functions", "function_call"];
+
+/// [`ChatCompletionRequest`]'s declared fields.
+pub(super) const DECLARED_CHAT_FIELDS: [&str; 13] = [
+    "messages", "model", "temperature", "top_p", "max_tokens", "max_completion_tokens", "n", "stop", "seed",
+    "stream", "stream_options", "modalities", "audio",
+];
+
+/// Whether a chat's top level carries `field` for the server to read, or set
+/// (`reply_prefix`, from tool_choice), itself: the declared fields and the ones the
+/// chat refusal and the adapters read, a generation knob (`top_k`,
+/// `talker_temperature`), or the LoRA adapter to run under. None is a template
+/// variable. `_is_request_field` in `api_server/openai/adapters.py`.
+pub(super) fn is_request_field(field: &str) -> bool {
+    DECLARED_CHAT_FIELDS
+        .iter()
+        .chain(&UNSERVED_CHAT_FIELDS)
+        .chain(&["best_of", "response_format", "reply_prefix", crate::served_models::LORA_ADAPTER_KWARG])
+        .chain(&TOOL_FIELDS)
+        .chain(&CHAT_ENVELOPE_FIELDS)
+        .any(|f| *f == field)
+        || crate::generation_kwargs::is_server_knob(field)
+}
+
+/// `_refuse_nested_request_fields`: a request field under `chat_template_kwargs`
+/// is refused, naming it. The template's variables are read as flat keys, so a
+/// nested field would be a second spelling of one the server reads at the top
+/// level only (`tools` reaching the template but not the reply parser). The 400
+/// gives no place to send it, since a field the server sets itself
+/// (`reply_prefix` on GLM) is refused at the top level too.
+fn refuse_nested_request_fields(mk: &BTreeMap<String, Value>) -> Result<(), String> {
+    let Some(Value::Object(nested)) = mk.get("chat_template_kwargs") else {
+        return Ok(());
+    };
+    match nested.keys().filter(|k| is_request_field(k)).min() {
+        Some(field) => {
+            Err(format!("{field} is a request field, not a template variable: chat_template_kwargs can't carry it"))
+        }
+        None => Ok(()),
+    }
+}
+
 /// Refuse a chat that asks for more than one plain reply: more choices, stop
 /// sequences, log probs, sampling penalties, a response format, or a tool
-/// call. The rules are `_refuse_unserved_chat` in
-/// `api_server/openai/adapters.py`. `mk` is the request's passthrough; an off
-/// value of one of these fields (`logprobs: false`, `tools: []`) is dropped
-/// from it, before any `chat_template_kwargs` key is merged in.
-pub(super) fn refuse_unserved_chat(req: &ChatCompletionRequest, mk: &mut BTreeMap<String, Value>) -> Result<(), String> {
+/// call, or that sends a request field under `chat_template_kwargs`. The
+/// rules are `_refuse_unserved_chat` in `api_server/openai/adapters.py`. `mk`
+/// is the request's passthrough; an off value of one of these fields
+/// (`logprobs: false`, `tools: []`) is dropped from it. An adapter that serves
+/// tool calls keeps the tool fields and `parallel_tool_calls` and checks them
+/// itself; one that serves stop strings takes `stop`.
+pub(super) fn refuse_unserved_chat(
+    req: &ChatCompletionRequest,
+    mk: &mut BTreeMap<String, Value>,
+    serves_tool_calls: bool,
+    serves_stop_strings: bool,
+) -> Result<(), String> {
+    refuse_nested_request_fields(mk)?;
     if let Some(n) = req.n.filter(|&n| n != 1) {
         return Err(format!("n={n}: this model returns one choice"));
     }
-    if req.stop.as_ref().is_some_and(truthy) {
+    if !serves_stop_strings && req.stop.as_ref().is_some_and(truthy) {
         return Err(
             "stop sequences are not supported; the reply ends at a stop token or max_tokens".to_string(),
         );
@@ -307,16 +369,22 @@ pub(super) fn refuse_unserved_chat(req: &ChatCompletionRequest, mk: &mut BTreeMa
         Some(Value::String(c)) => c != "none" && c != "auto",
         Some(_) => true,
     };
-    if (listed("tools") && !says_none("tool_choice"))
-        || (listed("functions") && !says_none("function_call"))
-        || choice
-        || function_call
+    if !serves_tool_calls
+        && ((listed("tools") && !says_none("tool_choice"))
+            || (listed("functions") && !says_none("function_call"))
+            || choice
+            || function_call)
     {
         return Err("tool calling is not supported for this model".to_string());
     }
-    let off = ["best_of", "response_format", "tools", "tool_choice", "functions", "function_call"];
-    for name in UNSERVED_CHAT_FIELDS.iter().chain(&off).chain(&CHAT_ENVELOPE_FIELDS) {
+    let tool_fields: &[&str] = if serves_tool_calls { &[] } else { &TOOL_FIELDS };
+    for name in UNSERVED_CHAT_FIELDS.iter().chain(&["best_of", "response_format"]).chain(tool_fields) {
         mk.remove(*name);
+    }
+    for name in CHAT_ENVELOPE_FIELDS {
+        if !(serves_tool_calls && name == "parallel_tool_calls") {
+            mk.remove(name);
+        }
     }
     Ok(())
 }

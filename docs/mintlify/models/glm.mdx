@@ -10,7 +10,7 @@ import { ModelGraphFigure } from "/snippets/fig-model-graph.jsx";
 
 <RecipeSummary models={modelCards} page="/models/glm" />
 
-Both GLM checkpoints serve text-only chat, GLM-5.2 on eight GPUs and GLM-5.3-Flash on eight or four. Pick `glm52` for GLM-5.2 FP8 or `glm5_next` for GLM-5.3-Flash. The latter combines multi-head latent attention (MLA) with recurrent Kimi Delta Attention (KDA), so its concurrency depends on both KV pages and KDA slots. Its prompts are keyed for prefix reuse, which covers the MLA and index pages and KDA snapshots at page boundaries, and at one rank its replies are keyed too. With MTP on, nothing is keyed. Its configs cap concurrent requests at 64 to fit their recurrent-state pool.
+Both GLM checkpoints serve text-only chat, GLM-5.2 on eight GPUs and GLM-5.3-Flash on eight or four (and [images and video](#vision) on two 288 GB GPUs). Pick `glm52` for GLM-5.2 FP8 or `glm5_next` for GLM-5.3-Flash. The latter combines multi-head latent attention (MLA) with recurrent Kimi Delta Attention (KDA), so its concurrency depends on both KV pages and KDA slots. Its prompts are keyed for prefix reuse, which covers the MLA and index pages and KDA snapshots at page boundaries, and at one rank its replies are keyed too. With MTP on, nothing is keyed. Its configs cap concurrent requests at 64 to fit their recurrent-state pool.
 
 GLM-5.2 uses MLA, which caches one compressed KV head per token, with DSA, a sparse attention whose indexer picks at most `index_topk` (2048) earlier tokens for each query. Both checkpoints include a multi-token prediction (MTP) layer, which the [MTP override](#mtp) turns on to draft tokens.
 
@@ -27,16 +27,18 @@ The configs hold a request's prompt and output to 2048 tokens together. The [lon
 />
 
 <ModelGraphFigure
-  caption="GLM-5.3-Flash"
+  caption="GLM-5.3-Flash. The vision encoder runs only in a vision config."
   nodes={[
+    { name: "vision_encoder", role: "enc", walks: [{ name: "prefill_vision" }] },
     { name: "LLM", role: "llm", keeps: ["KV pages", "recurrent state", "sampler"],
-      walks: [{ name: "prefill" }, { name: "decode", loop: "once per token", out: "text" }] },
+      walks: [{ name: "prefill" }, { name: "prefill_vision" }, { name: "decode", loop: "once per token", out: "text" }] },
   ]}
+  edges={[{ from: "vision_encoder", to: "LLM" }]}
 />
 
 ## Deploy {#serve}
 
-The GLM-5.2 config is sized for eight 141 GB GPUs and roughly 750 GB of weights. The GLM-5.3-Flash default is sized for eight GPUs and roughly 306 GB of weights, and `glm5_next_tp4.yaml` serves it on four 141 GB GPUs. For local weights set `model_kwargs.checkpoint_path`.
+The GLM-5.2 config is sized for eight 141 GB GPUs and roughly 750 GB of weights. The GLM-5.3-Flash default is sized for eight GPUs and roughly 306 GB of weights, `glm5_next_tp4.yaml` serves it on four 141 GB GPUs, and `glm5_next_tp2_vision.yaml` puts the same weights on two 288 GB GPUs, about 153 GB a GPU, with the 1.1 GB vision encoder on the first. For local weights set `model_kwargs.checkpoint_path`.
 
 <a id="run-glm52"></a>
 <a id="run-glm5-next"></a>
@@ -49,7 +51,8 @@ The GLM-5.2 config is sized for eight 141 GB GPUs and roughly 750 GB of weights.
   {"key": "glm5_next", "label": "GLM-5.3-Flash", "anchor": "run-glm5-next", "weights": "https://huggingface.co/zai-org/GLM-5.3-Flash",
    "configs": [
      {"file": "glm5_next_tp8.yaml", "gpus": 8, "name": "Default", "layout": "TP8", "use": "Contexts up to 2048 tokens."},
-     {"file": "glm5_next_tp4.yaml", "gpus": 4, "name": "Four GPUs", "layout": "TP4", "use": "The same deployment on four 141 GB GPUs."}]}
+     {"file": "glm5_next_tp4.yaml", "gpus": 4, "name": "Four GPUs", "layout": "TP4", "use": "The same deployment on four 141 GB GPUs."},
+     {"file": "glm5_next_tp2_vision.yaml", "gpus": 2, "name": "Images and video", "layout": "TP2", "use": "Images and video as well as text, on two 288 GB GPUs. One image, and one whole video, are resized to at most 1024 tokens."}]}
 ]} />
 
 Each config is one deployment, and MTP and long context are overrides of it. To apply one, copy the config as [Use your own config](/serving#custom-configs) shows, set the override's keys in the copy, and pass the copy with `--config`. Put each key into the copy's own block (an override's `model_kwargs` into the config's `model_kwargs`), since the server refuses a config that names a key twice. With both overrides, apply the MTP one first.
@@ -176,6 +179,104 @@ print(text.decode())
 '
 ```
 
+### Chat {#chat}
+
+`POST /v1/chat/completions` renders each message in its role through the checkpoint's chat template. The roles are `system`, `developer` (as `system`), `user`, `assistant` with its `tool_calls`, and `tool`, and another role gets a 400. The reply splits into `reasoning_content`, `content` and `tool_calls` (`finish_reason: "tool_calls"`).
+
+- `tools` (function tools) and `tool_choice`: `auto` (the default), `none`, which leaves the tools out of the prompt, or `required` or a named function, which the prompt forces by opening the call, so that reply does not reason. `parallel_tool_calls: false` ends the reply at its first call, and a named function's call ends the reply too. A call to a function the request did not offer stays text where it was written, in the reasoning or the answer, and the deprecated `functions` and `function_call` get a 400 unless they are off (`functions: []`, `function_call: "auto"` or `"none"`).
+- A chat lists no more messages, tools, or content parts and past calls in all than the served prompt limit has tokens, since each renders to at least one; a 400 names the limit. A checkpoint whose tokenizer has no chat template refuses a chat.
+- `stop` takes up to 4 strings of up to 256 characters, matched on the answer.
+- `enable_thinking`, `reasoning_effort` and `clear_thinking` reach the template, flat in the body or under `chat_template_kwargs`, whose other keys are read as flat ones; a request field (`tools`, `tool_choice`) or a generation knob (`temperature`) there gets a 400. GLM-5.3-Flash always reasons, so `enable_thinking: false` gets a 400 there.
+
+### Connect a coding agent {#coding-agents}
+
+<Warning>
+No shipped config serves these agents yet. Every GLM config takes a prompt of at most 2,048 tokens (`index_topk`), and Claude Code's or Codex's system prompt and tools alone outgrow that. `glm52_tp8_longctx.yaml` lets GLM-5.2 decode on to `max_seq_len`, but it still prefills within `index_topk` ([Limits](#limits)). The routes wait on [#391](https://github.com/mstar-project/mstar/pull/391) (GLM-5.3, 1M tokens) and [#392](https://github.com/mstar-project/mstar/pull/392) (GLM-5.2, 256k tokens) for a window that holds an agent's prompt.
+</Warning>
+
+Both GLMs serve the three APIs coding agents use: `POST /v1/chat/completions`, Anthropic's `POST /v1/messages` and `POST /v1/messages/count_tokens` for Claude Code, and OpenAI's `POST /v1/responses` for Codex. All three run one chat path, on `mstar-server` and the Python frontend alike. The messages and `tools` go to the checkpoint's chat template, and the reply comes back with its reasoning and tool calls split out, streamed or whole. Claude Code asks for 32,000 output tokens, and `CLAUDE_CODE_MAX_OUTPUT_TOKENS` lowers that.
+
+**Claude Code** sends the key as `x-api-key`, which the Anthropic routes take ([API key](/serving#api-key)):
+
+```bash
+export ANTHROPIC_BASE_URL=http://localhost:8000
+export ANTHROPIC_API_KEY=<the server's --api-key, or anything without one>
+export ANTHROPIC_MODEL=glm-5.3   # any name: the server answers with the model it loaded
+claude                           # or headless: claude -p "fix the failing test"
+```
+
+**Codex** reads `~/.codex/config.toml`. Its web search runs on OpenAI's side, and its sub-agent tools come as a `namespace` tool. `/v1/responses` takes function tools only and refuses both, so turn them off:
+
+```toml
+model = "glm-5.3"                # any name, as for Claude Code
+model_provider = "mstar"
+model_context_window = 2048      # the served prompt limit, which Codex's own prompt outgrows
+web_search = "disabled"
+
+[features]
+multi_agent = false
+
+[model_providers.mstar]
+name = "M-star"
+base_url = "http://localhost:8000/v1"
+env_key = "MSTAR_API_KEY"        # read from the environment as the bearer token
+wire_api = "responses"
+```
+
+Then run `codex`, or `codex exec "fix the failing test"`.
+
+<Accordion title="What the agent routes accept and refuse">
+Any `model` name gets the loaded model. With LoRA adapters served, `model` picks one, as on chat completions, and names no other, in counting too. `count_tokens` counts the prompt as the same request would render it, past the serving limit too, and responses are stateless. Each route answers a refusal in its API's error shape. That includes a body over `MSTAR_MAX_BODY_MB`, a method other than `POST`, and `mstar-server`'s concurrency cap. A stream that fails after it started ends with an error event in its API's shape. Chat completions then sends `[DONE]`, a Messages stream has no `message_stop`, and a Responses stream ends in `response.failed`.
+
+- **Stop strings.** `stop` (chat completions) and `stop_sequences` (Messages, which go through chat's `stop`) take at most 4 of at most 256 characters, and match the answer only, not the reasoning or a call's arguments. The first to appear ends the reply before it (`finish_reason: "stop"`, `stop_reason: "stop_sequence"`, after a whole call too) and stops the request in the engine.
+- **Forced calls.** `tool_choice` `"required"` or a named function (Messages: `any` or `tool`) ends the prompt with the opening of the call, so the reply is that call, without reasoning. Asking for thinking as well gets a 400. With several tools, `"required"` leaves the name to the model. Nothing constrains the arguments, and a `strict` tool gets a 400.
+- **One call.** `parallel_tool_calls: false` (Messages: `tool_choice` with `disable_parallel_tool_use`) ends the reply, and the request, at the end of its first call.
+- **Reasoning.** GLM-5.3 always reasons, so turning it off (`enable_thinking: false`, `thinking: {"type": "disabled"}`, `reasoning.effort: "none"`) gets a 400. A Messages request without `thinking` gets the model's default, and `thinking.budget_tokens` is checked as Anthropic checks it but not enforced. `output_config.effort` (Messages) and `reasoning.effort` (Responses) pick the template's level by name. `high`, Claude Code's default, and `medium` are GLM's `high`, and `max` and `xhigh` are its `max`. `context_management` is served for keeping every thinking block, and other edits get a 400. Claude Code's deferred tools (`defer_loading`) and its tool search's `tool_reference` results go to the template, which lists a deferred tool once a result references it, beside text too. Thinking blocks carry an empty `signature`, and a streamed one ends in a `signature_delta` of it. A past turn's thinking is read whatever its signature. `thinking.display: "omitted"` sends thinking blocks empty, and `summarized` and `updates` send the reasoning whole. A Responses reply carries its reasoning as a `reasoning` item's text.
+- **Cut calls.** A reply cut inside a call's arguments, by the token budget or by the model, does not hand that call to a client to run. Messages leaves it out of the message and the stream, which holds a `tool_use` block until its call is whole, sending a `ping` every 10 s meanwhile so a long call is not a silence a proxy cuts. On Responses the reply is `incomplete`, and so is that call; `incomplete_details` names `max_output_tokens` only for the budget.
+- **Responses.** `usage.input_tokens_details.cached_tokens` is 0.
+- **Images and documents.** The model reads text. One in an earlier turn or in a tool's result (a PNG Claude Code reads, Codex's `view_image`) reaches it as `[image removed: this model can't view images]` (a document or a file: `[document removed: this model can't read documents]`), so the session goes on; one in the last user message is a 400.
+- **Refused, not dropped.** On `/v1/messages` and `/v1/responses`, these get a 400: fields the route does not know, an image or a document in the last user message, server tools, a reply prefilled with a final assistant turn, what needs stored state (`previous_response_id`, `store: true`, `background`), a boolean where a number goes, an integer past 64 bits outside a `tool_use` input (a call sent back keeps the model's integers) or past 4,300 digits anywhere, a number past a double (`1e400`), `NaN` or `Infinity` anywhere, and a lone surrogate's escape (`"\ud800"`) in a call sent back (a `tool_use` input, or a `function_call` item's `arguments`). A reply's call holds a number past a double or a lone surrogate's escape as text, which a client can send back. As a chat, a request lists no more messages or input items, content blocks or parts in all, or tools and tool references than the served prompt limit has tokens, and a `count_tokens` request too; the 400 names the limit. `/v1/messages` drops `metadata` and a block's `cache_control`, and a top-level `cache_control` is a field it does not know. `/v1/responses` echoes `metadata` in the response and drops `prompt_cache_key`, `client_metadata`, `user`, `safety_identifier` and `stream_options`.
+- **MTP** (`mtp_num_draft_tokens` above 0) verifies greedily. A `temperature` above 0 gets a 400, and a request that sets none runs greedy.
+</Accordion>
+
+### Ask about an image {#vision}
+
+GLM-5.3-Flash reads images and video only in a deployment that sets `model_kwargs.vision: true` and places a `vision_encoder` node, as `glm5_next_tp2_vision.yaml` does. Send them to `/generate`. `/v1/chat/completions` takes text only on `glm5_next`, and refuses `image_url` and `video_url` parts. Save an image as `scene.png`.
+
+**Python SDK**
+
+```python
+from mstar import MStarClient
+
+client = MStarClient("http://localhost:8000")
+print(client.generate(
+    text='Describe this image in one sentence.',
+    images='scene.png',
+    input_modalities=('image', 'text'),
+    output_modalities=('text',),
+).text)
+```
+
+**curl**
+
+```bash
+curl -fsS http://localhost:8000/generate \
+  --form-string 'text=Describe this image in one sentence.' \
+  -F files=@scene.png \
+  --form-string input_modalities=image,text \
+  --form-string output_modalities=text \
+  --form-string streaming=false \
+  | python3 -c '
+import base64, json, sys
+
+outputs = json.load(sys.stdin)["outputs"]
+text = b"".join(base64.b64decode(chunk["data"]) for chunk in outputs["text"])
+print(text.decode())
+'
+```
+
+A video goes the same way, as `video=` in the SDK and with `video` in `input_modalities`. To send video, install FFmpeg's shared libraries so TorchCodec can decode it.
+
 ## Settings and defaults {#options}
 
 Deployment knobs under `model_kwargs`:
@@ -187,6 +288,9 @@ Deployment knobs under `model_kwargs`:
 | `mtp_num_draft_tokens` | both | 0, or 3 in the [MTP override](#mtp) | Draft tokens per decode step from the checkpoint's MTP layer. |
 | `dsa_long_context` | both | `false`, or `true` in the [long-context override](#long-context) | Serve past `index_topk` (2048) up to `model_kwargs.max_seq_len`. Each query row attends the 2048 earlier tokens its indexer scores highest, with the index keys on the KV cache's pages. On `glm5_next` the indexer scores pools of tokens. |
 | `prefill_graphs` | `glm5_next` | `false`, or `true` in the shipped configs | Capture prefill per batch size and token bucket. `false` keeps it eager. |
+| `vision` | `glm5_next` | `false`, or `true` in `glm5_next_tp2_vision.yaml` | Build the vision encoder and accept images and video. The deployment must place a `vision_encoder` node. |
+| `max_image_tokens`, `max_video_tokens` | `glm5_next` | the processors' 8000 and 240000, or 1024 each in `glm5_next_tp2_vision.yaml` | The most tokens one image, and one whole video, is resized to. At least 16. |
+| `num_hidden_layers` | `glm5_next` | all 45 | Serve only the first N text layers, without MTP, to test the serving path on fewer GPUs. Its replies are not the model's. |
 | `checkpoint_path` | both | | A local checkpoint directory. |
 
 With `dsa_long_context`, both models prefill a long prompt in chunks of the serving config's `max_batch_tokens` for `LLM` (8192 by default). A prompt's first chunk up to 4096 tokens replays a captured bucket, and a longer chunk and every later one run eager. So does a GLM-5.3 prefill past a cached prefix, since DSA scores a captured prefill's rows within its bucket. A dense prefill past a cached prefix stays on its captures.
@@ -221,3 +325,7 @@ A GLM-5.3 prefill step takes up to 4 prompts, the largest capture batch. The mod
 - With MTP drafting, GLM-5.3 keys no prompt for prefix reuse yet. A hit would reuse the MTP layer's row for a cached page's last token, which holds the token after the page as the first request had it, and a 482k-token multikey case once answered wrong with both on. Above one rank only the prompt is keyed, not the reply. GLM-5.2 keys nothing.
 - A `min_p` above 0 is refused, since neither checkpoint sets one.
 - Neither model reports logprobs, so a request that sets `return_logprobs` is refused.
+- On `glm5_next`, the 2048-token window holds the whole prompt, images and videos included, and a longer prompt gets a 400. Images are resized and padded as the checkpoint's processor does, within `max_image_tokens`.
+- Videos are sampled at 2 frames a second, and each pair of frames is one group of tokens stamped with its time. A video under half a second gives the processor no frame, so it gets a 400.
+- A deployment without `vision: true` refuses images and video.
+- On two GPUs of a B300 host, NCCL's NVLS setup can fail at startup with CUDA error 401. Set `NCCL_NVLS_ENABLE=0` there.

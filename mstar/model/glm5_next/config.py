@@ -21,6 +21,8 @@ INDEX_KEYS = "index_keys"
 TOPK = "topk"
 # With MTP, the MTP state that drafts the next step's first token, and that draft
 MTP_SEED = "mtp_seed"
+# With vision, the tower's keys and values within one step, which its `mstar.model.keys.VISION_ATTN` read attends
+VISION_TOKENS = "vision_tokens"
 # The one cache stream label glm5_next uses (single-label model).
 LABEL = "main"
 # the prompt's length, which `process_prompt` hands to the walk's step metadata
@@ -545,3 +547,85 @@ class Glm5NextModelConfig:
         cfg = cls.reduced()
         cfg.quantization_config = Fp8BlockQuantConfig(weight_block_size=block)
         return cfg
+
+
+@dataclass(frozen=True)
+class Glm5NextVisionConfig:
+    """The ViT and its projector (config.json ``vision_config``), and the ids that place its tokens in a prompt.
+
+    Every image, and every temporal group of two frames of a video, fills a run of ``<|image|>`` pads, one per
+    ``spatial_merge_size ** 2`` patches. The text model is NoPE, so a run takes plain positions.
+    """
+
+    depth: int = 24
+    hidden_size: int = 1024
+    num_heads: int = 16
+    intermediate_size: int = 4096
+    hidden_act: str = "silu"
+    in_channels: int = 3
+    patch_size: int = 14
+    temporal_patch_size: int = 2
+    spatial_merge_size: int = 2
+    # the LLM's width
+    out_hidden_size: int = 4096
+    projection_intermediate_size: int = 10240
+    rms_norm_eps: float = 1e-5
+    # silu(gate.clamp(max=limit)) * up.clamp(-limit, limit), in the blocks and the projector
+    swiglu_limit: float = 10.0
+    # axial 2D rope over the patch grid
+    rope_theta: float = 10000.0
+    image_token_id: int = 154854
+    image_start_token_id: int = 154830
+    image_end_token_id: int = 154831
+    video_start_token_id: int = 154832
+    video_end_token_id: int = 154833
+
+    @property
+    def head_dim(self) -> int:
+        return self.hidden_size // self.num_heads
+
+    @classmethod
+    def from_hf_config(cls, hf_config: dict) -> "Glm5NextVisionConfig | None":
+        """The checkpoint's tower, or None for a config.json without one."""
+        vision = hf_config.get("vision_config")
+        if vision is None:
+            return None
+        rope = vision.get("rope_parameters") or {}
+        if rope.get("rope_type", "axial") != "axial":
+            raise ValueError(f"GLM-5.3-Flash's ViT takes axial rope only; config.json names {rope['rope_type']!r}")
+        if vision.get("hidden_act", "silu") != "silu" or not vision.get("attention_bias", True):
+            raise ValueError("GLM-5.3-Flash's ViT is a SwiGLU tower with biased attention; config.json differs")
+        top = {
+            name: int(hf_config[name]) for name in (
+                "image_token_id", "image_start_token_id", "image_end_token_id",
+                "video_start_token_id", "video_end_token_id",
+            ) if name in hf_config
+        }
+        # a key config.json leaves out takes transformers' Glm5NextVisionConfig default, as there
+        return cls(
+            depth=int(vision.get("depth", 24)),
+            hidden_size=int(vision.get("hidden_size", 1024)),
+            num_heads=int(vision.get("num_heads", 16)),
+            intermediate_size=int(vision.get("intermediate_size", 4096)),
+            in_channels=int(vision.get("in_channels", 3)),
+            patch_size=int(vision.get("patch_size", 14)),
+            temporal_patch_size=int(vision.get("temporal_patch_size", 2)),
+            spatial_merge_size=int(vision.get("spatial_merge_size", 2)),
+            out_hidden_size=int(vision.get("out_hidden_size", 1536)),
+            projection_intermediate_size=int(vision.get("projection_intermediate_size", 10240)),
+            rms_norm_eps=float(vision.get("rms_norm_eps", 1e-5)),
+            swiglu_limit=float(vision.get("swiglu_limit", 10.0)),
+            rope_theta=float(rope.get("rope_theta", vision.get("rope_theta", 10000.0))),
+            **top,
+        )
+
+    @classmethod
+    def reduced(cls, out_hidden_size: int = 128) -> "Glm5NextVisionConfig":
+        """Tiny-dim variant for CPU tests, ``out_hidden_size`` the reduced LLM's width."""
+        return cls(
+            depth=2, hidden_size=64, num_heads=4, intermediate_size=96,
+            out_hidden_size=out_hidden_size, projection_intermediate_size=160,
+            # in the reduced LLM's 256-token vocab, clear of its stop ids
+            image_token_id=240, image_start_token_id=241, image_end_token_id=242,
+            video_start_token_id=243, video_end_token_id=244,
+        )

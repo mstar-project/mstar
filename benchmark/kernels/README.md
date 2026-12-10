@@ -41,10 +41,13 @@ gets faster on a GPU without a change to model code.
 
 ## How a config is found
 
-- A table file is named for one GPU model (its `torch.cuda.get_device_name()`, non-alphanumerics
-  as `_`) or for an architecture (`sm_90`, `gfx942`). A lookup searches `MSTAR_KERNEL_TABLES`'
-  directories, then the package's, the GPU's file before its architecture's, and takes the first
-  entry for the dtype and shape. Without one, the kernel keeps its built-in config.
+- A table file is named for one GPU model (the name `mstar.kernels.device_key()` gives it,
+  non-alphanumerics as `_`) or for an architecture (`sm_90`, `gfx942`). On CUDA that name is
+  `torch.cuda.get_device_name()`; on ROCm it drops a virtual function's " VF", names a tuned GPU
+  that libdrm calls "AMD Radeon Graphics" by its PCI id, and spells "Mi325X" as "MI325X". The
+  sweep's `--out` names its files this way. A lookup searches `MSTAR_KERNEL_TABLES`' directories,
+  then the package's, the GPU's file before its architecture's, and takes the first entry for the
+  dtype and shape. Without one, the kernel keeps its built-in config.
 - A row names an implementation and its config, and takes the token counts up to its key; the
   `"*"` row, always last, takes every count above. Rows are checked when a table is read: a
   malformed table raises rather than silently stop applying.

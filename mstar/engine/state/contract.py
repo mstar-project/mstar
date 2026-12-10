@@ -132,8 +132,9 @@ class Causal(Mask):
 
 @dataclass(frozen=True)
 class Window(Mask):
-    """Sees {k : q - size < k <= q}. A read through `Attend` may pass ``distance_bias``, (rows, q_heads, T, size), whose
-    entry d is added to the score of the key at distance d before the op's scale."""
+    """Sees {k : q - size < k <= q}. On a bounded array, a read through `Attend` may pass ``distance_bias``, (rows,
+    q_heads, T, size), whose entry d is added to the score of the key at distance d before the op's scale; on a paged
+    array the `Attend` declares a bias instead (`Attend.position_bias`), added after it."""
 
     uses_query_position = True
     sees_step_whole = False
@@ -284,16 +285,33 @@ class Op:
 
 @dataclass(frozen=True)
 class Attend(Op):
+    """Attention with the model's query heads. With ``position_bias=(R, E)``, each read also passes the two factors of
+    a learned relative position: ``bias_query``, (tokens, q_heads, R), and ``bias_table``, (R, E). The score of the key
+    at distance d (the query's position minus the key's) gains ``bias_query[t, h] @ bias_table[:, d]`` after
+    ``scale``, for d < E, and nothing past. With ``sinks``, each read passes ``sinks``, (tokens, q_heads): one more
+    logit per query that joins the softmax and weighs no value. Either one runs only on an array that keeps entries in
+    pages, through `Causal` or `Window`."""
+
     reads = ("k", "v")
     q_heads: int    # a multiple of the heads of the entry's k and v
     _: KW_ONLY
     scale: float | None = None    # the softmax scale; None: head_dim ** -0.5
+    position_bias: tuple[int, int] | None = None    # (rank, distances) of each read's bias; None: no bias
+    sinks: bool = False    # each read passes a sink logit per query and head
 
     def check(self, where: str, entry: Entry) -> None:
         if not _is_positive(self.q_heads):
             raise ValueError(f"{where}.q_heads must be a positive int, got {self.q_heads!r}")
         if self.scale is not None and not (type(self.scale) in (int, float) and self.scale > 0):
             raise ValueError(f"{where}.scale must be None or a positive number, got {self.scale!r}")
+        if self.position_bias is not None and not (
+            type(self.position_bias) is tuple and len(self.position_bias) == 2
+            and all(_is_positive(n) for n in self.position_bias)
+        ):
+            raise ValueError(f"{where}.position_bias must be None or (rank, distances), two positive ints, got "
+                             f"{self.position_bias!r}")
+        if type(self.sinks) is not bool:
+            raise ValueError(f"{where}.sinks must be a bool, got {self.sinks!r}")
         k, v = entry.tensors["k"], entry.tensors["v"]
         if len(k.shape) != 2 or len(v.shape) != 2 or k.shape[0] != v.shape[0]:
             raise ValueError(f"{where}: Attend needs entry fields k (h, d_k) and v (h, d_v)")
@@ -302,6 +320,12 @@ class Attend(Op):
                              f"got {k.dtype}, {v.dtype} and {k.shard}, {v.shard}")
         if self.q_heads % k.shape[0]:
             raise ValueError(f"{where}: q_heads {self.q_heads} is not a multiple of k's {k.shape[0]} heads")
+
+    @property
+    def read_args(self) -> frozenset[str]:
+        """The arguments beyond ``q`` that each read through this op passes."""
+        return frozenset(({"bias_query", "bias_table"} if self.position_bias is not None else set())
+                         | ({"sinks"} if self.sinks else set()))
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -567,6 +591,15 @@ class Array:
     A Value with ``largest`` is sized: its fields' `Size` axes take each request's sizes from its layout, and the
     engine holds each request's tensors from admission to its end. A request whose fields take more bytes than at
     ``largest`` is refused at intake, whatever each size is.
+    An append-only array whose entry at a position is computed from the tokens up to ``lookahead`` positions past it,
+    as a layer that embeds the next token beside its own position's hidden state is (EAGLE-3, MTP), declares that. Its
+    pool names each cached page by the key through the last token the page's entries read, so a prefix hit takes a
+    page only from a request whose tokens agree that far, and a page whose entries read past its prompt is never
+    shared. Its keys stop at the prompt. An array that verifies and keys its prompt declares it, 0 included, since the
+    layers that read ahead are drafters', which join a verifying array.
+    A Value with ``prefill_rewrites`` is written whole by the step that ends each prompt, before any step reads it, as
+    MTP's draft seed is. A prefix hit skips only steps before that one, so it needs nothing of the Value restored, and
+    the prefix caches on its nodes can open beside it.
     """
 
     name: str
@@ -584,6 +617,8 @@ class Array:
     kept_windows: Mapping[str, "KeptWindow"] = EMPTY   # with max_len None: by read key, each kept window's base
     verify_span: int = 1    # the most entries one verify step adds per row (1: no verify step)
     largest: Mapping[str, int] = EMPTY    # a sized Value: the sizes of the request whose fields take the most bytes
+    lookahead: int | None = None    # how far past its own position an entry reads tokens (None: undeclared, as 0)
+    prefill_rewrites: bool = False    # a Value each prompt's last step writes whole before any read of it
 
     def __post_init__(self):
         object.__setattr__(self, "largest", FrozenMap(self.largest))
@@ -608,8 +643,13 @@ class Array:
             raise ValueError(f"{where}.verify_span must be a positive int, got {self.verify_span!r}")
         if self.verify_span > 1 and self.max_len == 0:
             raise ValueError(f"{where}.verify_span: max_len 0 keeps nothing for a verify step to settle")
+        if not (self.lookahead is None or type(self.lookahead) is int and self.lookahead >= 0):
+            raise ValueError(f"{where}.lookahead must be None or an int >= 0, got {self.lookahead!r}")
+        if self.lookahead and (self.rewritable or self.max_len == 0):
+            raise ValueError(f"{where}.lookahead: only an append-only array that keeps its entries has prefix pages")
         self._check_entry()
         self._check_starts()
+        self._check_prefill_rewrites()
         for key, read in self.reads.items():
             self._check_read(key, read)
         for key, update in self.updates.items():
@@ -647,6 +687,19 @@ class Array:
         for key, kept in self.kept_windows.items():
             if not isinstance(kept, KeptWindow):
                 raise ValueError(f"{where}.kept_windows[{key!r}] must be a KeptWindow, got {kept!r}")
+
+    def _check_prefill_rewrites(self) -> None:
+        if not self.prefill_rewrites:
+            return
+        where = f"Array {self.name!r}.prefill_rewrites"
+        if not is_value(self):
+            raise ValueError(f"{where}: only a Value (rewritable, max_len 1) is written whole in one step")
+        if self.updates:
+            # a delta rule or a conv continues the version the skipped steps wrote
+            raise ValueError(f"{where}: an update reads the version before it, which a prefix hit's skipped steps "
+                             f"wrote; {sorted(self.updates)} need it restored")
+        if self.largest:
+            raise ValueError(f"{where}: a sized Value's store takes no prefix hits yet")
 
     def _check_read(self, key: str, read: Read) -> None:
         where = f"Array {self.name!r}.reads[{key!r}]"
@@ -723,11 +776,11 @@ def read_layers(array: Array, read: Read) -> frozenset[int]:
     return read.layers or array.layers
 
 
-def Value(name, *, nodes, layers, entry, updates=EMPTY, verify_span=1, largest=EMPTY) -> Array:
+def Value(name, *, nodes, layers, entry, updates=EMPTY, verify_span=1, largest=EMPTY, prefill_rewrites=False) -> Array:
     """A rewritable array of one entry."""
     return Array(
         name, nodes=nodes, layers=layers, entry=entry, updates=updates, max_len=1, rewritable=True,
-        verify_span=verify_span, largest=largest,
+        verify_span=verify_span, largest=largest, prefill_rewrites=prefill_rewrites,
     )
 
 

@@ -177,6 +177,49 @@ def test_a_read_s_scale_is_its_attention_s_softmax_scale():
     assert specs["global"].config.sm_scale is None
 
 
+def test_an_attend_with_a_bias_and_sinks_declares_them_on_its_attention():
+    specs = _by_key(_kv(reads={
+        "local": _read(mask=Window(6), op=Attend(q_heads=8, position_bias=(4, 6), sinks=True), layers={2}),
+        "global": _read(op=Attend(q_heads=8, position_bias=(4, 32)), layers={5, 7, 9}),
+    }))
+    local, full = specs["local"].config, specs["global"].config
+    assert (local.position_bias, local.sinks, local.sliding_window, local.layers) == ((4, 6), True, 6, (0,))
+    assert (full.position_bias, full.sinks, full.sliding_window) == ((4, 32), False, None)
+
+
+def test_an_attend_with_a_bias_reads_its_two_factors():
+    assert Attend(q_heads=8, position_bias=(4, 6), sinks=True).read_args == {"bias_query", "bias_table", "sinks"}
+    assert Attend(q_heads=8).read_args == frozenset()
+
+
+def test_a_plain_read_declares_no_position_bias():
+    config = _by_key(_kv())["attn"].config
+    assert config.position_bias is None and not config.sinks
+
+
+@pytest.mark.parametrize("mask", [Bidirectional(), BlockCausal(4)])
+def test_a_bias_takes_causal_or_window_only(mask):
+    with pytest.raises(ValueError, match="Causal or Window"):
+        build_specs([_kv(reads={"attn": _read(mask=mask, op=Attend(q_heads=8, position_bias=(4, 4)))})])
+
+
+@pytest.mark.parametrize("bias", [(0, 8), (4, 0), 8, (4, 8, 1)])
+def test_a_position_bias_is_two_positive_ints(bias):
+    with pytest.raises(ValueError, match=r"position_bias must be None or \(rank, distances\)"):
+        build_specs([_kv(reads={"attn": _read(op=Attend(q_heads=8, position_bias=bias))})])
+
+
+def test_only_a_paged_array_takes_a_bias_or_sinks():
+    """Every other kind of memory that runs `Attend` refuses the two settings at load, rather than ignoring them."""
+    tower = Array("tower", nodes={"llm"}, layers={0}, entry=KVEntry(heads=4, head_dim=16), max_len=0,
+                  reads={"attn": Read(mask=Block(), op=Attend(q_heads=4, sinks=True))})
+    stream = Array("stream", nodes={"llm"}, layers={0}, entry=KVEntry(heads=4, head_dim=16), max_len=None,
+                   reads={"attn": Read(mask=Window(8), op=Attend(q_heads=4, position_bias=(4, 8)), packed=False)})
+    for array in (tower, stream):
+        with pytest.raises(ValueError, match="only a paged read through Causal or Window runs"):
+            build_specs([array])
+
+
 def test_a_value_becomes_one_pool_and_one_linear_attention_under_the_delta_key():
     specs = _by_key(_kv(), _gdn())
     assert set(specs) == {"kv", "attn", "gdn", "delta"}, "a CausalConv runs through the delta's spec and has none"

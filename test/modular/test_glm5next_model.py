@@ -402,6 +402,7 @@ def _specs_by_key(model: Glm5NextModel) -> dict:
     return specs
 
 
+
 def test_glm5next_refuses_a_seed_pool_short_of_the_cap():
     """Each MTP request holds a draft seed slot beside its KDA slot, so a YAML that sizes the seed pool below the cap
     is refused at load."""

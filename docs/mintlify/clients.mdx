@@ -66,12 +66,14 @@ print(reply.choices[0].message.content)
 
 <Accordion title="What the chat route accepts and refuses">
 
-- Refused with a 400 when set (`0`, `false` or empty counts as unset): `n` or `best_of` above 1, `stop`, `stop_token_ids`, `logprobs`, `top_logprobs`, `logit_bias`, `presence_penalty`, `frequency_penalty`, and a `response_format` other than `{"type": "text"}`.
-- Tool calling is refused: a non-empty `tools` (or `functions`) unless `tool_choice` (or `function_call`) is `"none"`, a `tool_choice` of `"required"`, or a named function. An empty `tools` and `tool_choice: "auto"` are accepted.
-- `parallel_tool_calls`, `user`, `store`, `metadata` and `service_tier` are accepted and change nothing.
+- Refused with a 400 when set (`0`, `false` or empty counts as unset): `n` or `best_of` above 1, `stop` (except on `glm52` and `glm5_next`), `stop_token_ids`, `logprobs`, `top_logprobs`, `logit_bias`, `presence_penalty`, `frequency_penalty`, and a `response_format` other than `{"type": "text"}`.
+- Tool calling is refused, except on `glm52` and `glm5_next` ([GLM chat](/models/glm#chat)): a non-empty `tools` (or `functions`) unless `tool_choice` (or `function_call`) is `"none"`, a `tool_choice` of `"required"`, or a named function. An empty `tools` and `tool_choice: "auto"` are accepted.
+- `parallel_tool_calls`, `user`, `store`, `metadata` and `service_tier` are accepted and change nothing, except `parallel_tool_calls` on the GLMs, where `false` ends the reply at its first call.
 - `stream_options: {"include_usage": true}` ends a stream with one chunk whose `choices` is empty and which carries `usage`.
-- On the Qwen3.5-family adapters (`qwen3_5_*`, `qwen3_8_27b`, `muse_glimmer`, `phi4mm`) and on `cosmos3_edge`, each `chat_template_kwargs` key is read as a flat `model_kwargs` key, and a flat key sent beside it wins. `extra_body={"chat_template_kwargs": {"enable_thinking": False}}` turns off Qwen's `<think>` block.
+- A request field under `chat_template_kwargs` (`tools`, `tool_choice`, `logprobs`, `max_tokens` and the other fields above, a [generation knob](/reference/generation-parameters) such as `top_k`, or `lora_adapter`) gets a 400 that names it, on every model: send it at the top level. `enable_thinking` is a template variable and goes either way.
+- On the Qwen3.5-family adapters (`qwen3_5_*`, `qwen3_8_27b`, `muse_glimmer`, `phi4mm`) and on `cosmos3_edge`, each other `chat_template_kwargs` key (a template variable such as `enable_thinking`) is read as a flat `model_kwargs` key, and a flat key sent beside it wins. `extra_body={"chat_template_kwargs": {"enable_thinking": False}}` turns off Qwen's `<think>` block.
 - `qwen3_omni` also speaks when `modalities` includes `"audio"`. `audio.format` is `wav` (the default) or `pcm16`, or `mp3`, `flac` and `opus` with `mstar-ai[audio]` installed. A stream sends `pcm16`.
+- `glm52` and `glm5_next` also serve Anthropic's `POST /v1/messages` and OpenAI's `POST /v1/responses` on the same chat path, for Claude Code and Codex ([Coding agents](/models/glm#coding-agents)).
 
 </Accordion>
 

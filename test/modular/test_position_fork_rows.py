@@ -10,6 +10,7 @@ a later chunk, sharing a step with another prompt's first chunk, had its
 
 import pytest
 
+from mstar.engine.resources.corrections import HeldCorrections
 from mstar.engine.resources.kv.plan import KVPlanOutputs
 from mstar.engine.resources.position.config import PositionStep
 from mstar.engine.resources.position.manager import RopeManager
@@ -22,7 +23,7 @@ def _rope(counters) -> RopeManager:
     rope = RopeManager.__new__(RopeManager)
     rope._kv_cache_name = "kv"
     rope._counters = counters
-    rope._deferred = {}
+    rope._deferred = HeldCorrections()
     return rope
 
 

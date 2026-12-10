@@ -27,6 +27,9 @@ VISION_TOKENS = "vision_tokens"
 VISION_ATTN = keys.VISION_ATTN
 # the GDN state's conv update, with no spec of its own: the `LinearAttnSpec` under `LINEAR_ATTN` runs both kernels
 CONV = "gdn_conv"
+# Speculative decoding with the checkpoint's MTP layer (`Qwen3_5Config.mtp_num_draft_tokens`): the Value holding the
+# MTP layer's output at a verify step's anchor, which it drafts from, and its first draft
+MTP_SEED = "mtp_seed"
 
 
 # The ViT tower's config is the shared Qwen one (read off ``config.json``'s
@@ -71,7 +74,11 @@ class Qwen3_5Config:
     mrope_interleaved: bool = False
     partial_rotary_factor: float = 1.0
     mtp_num_hidden_layers: int = 0
+    mtp_use_dedicated_embeddings: bool = False
     mamba_ssm_dtype: str = "float32"
+    # Not the checkpoint's: the drafts each decode step verifies, from the deployment's `model_kwargs`. 0 serves
+    # without the MTP layer.
+    mtp_num_draft_tokens: int = 0
     # Filled from the tokenizer at model construction; see `stop_token_ids`.
     extra_stop_token_ids: tuple[int, ...] = ()
 
@@ -115,6 +122,11 @@ class Qwen3_5Config:
     @property
     def full_layer_indices(self) -> list[int]:
         return [i for i, t in enumerate(self.layer_types) if t == FULL_ATTENTION]
+
+    @property
+    def mtp_layer(self) -> int:
+        """The MTP layer's id in the KV array, one past the stack's."""
+        return self.num_hidden_layers
 
     @property
     def rotary_dim(self) -> int:

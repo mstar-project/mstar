@@ -114,6 +114,21 @@ def test_a_verify_step_whose_calls_dont_settle_is_refused():
         _hstep(h, pool, manager, {1: T.K + 1}, T.VERIFY, T._inputs(T.K + 1, seed=2), verify=True)
 
 
+@pytest.mark.parametrize("kept", [torch.tensor([2.0]), torch.tensor([2, 2]), torch.tensor([[2]])],
+                         ids=["float", "two-rows", "two-dims"])
+def test_counts_that_aren_t_one_int_per_row_are_refused_before_the_gdn_settle(kept):
+    """The rerun would truncate a fractional count, or broadcast or drop counts over rows: the contract refuses them
+    before the resource sees them, and the step stays unsettled for its guard."""
+    pool, manager = T._build()
+    h = _handle(pool, manager)
+    T._add(pool, 1)
+    _hstep(h, pool, manager, {1: 5}, T.PREFILL, T._inputs(5, seed=1))
+    with pytest.raises(ValueError, match=r"settle with .* counts of shape .*, and a verify step of 1 rows takes one "
+                                         "int count per row"):
+        _hstep(h, pool, manager, {1: T.K + 1}, T.VERIFY, T._inputs(T.K + 1, seed=2), kept=kept)
+    assert not h.verify._settled and manager._kept_delta, "the GDN settle never ran its rerun"
+
+
 def test_a_settle_the_gdn_plan_didnt_prepare_raises_and_leaves_the_step_unsettled():
     """A resource that planned no verify step under a Value step that says it verifies (here: the resource's plan
     given a plain step by hand) raises at the settle, and the step stays unsettled for the contract's guard."""

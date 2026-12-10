@@ -38,7 +38,8 @@ def _drafting() -> list:
     ``mtp_num_draft_tokens``, and each GLM config under glm.mdx's MTP override, alone and with its long-context one."""
     configs = [
         pytest.param(deployment, id=path.stem) for path in sorted(CONFIGS.glob("*.yaml"))
-        if ((deployment := yaml.safe_load(path.read_text())).get("model_kwargs") or {}).get("mtp_num_draft_tokens")
+        if (deployment := yaml.safe_load(path.read_text())).get("model") in ("glm52", "glm5_next")
+        and (deployment.get("model_kwargs") or {}).get("mtp_num_draft_tokens")
     ]
     overrides = [
         pytest.param(glm_config(name, chosen), id="-".join((Path(name).stem, *chosen)))

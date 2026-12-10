@@ -277,6 +277,34 @@ def test_the_tool_fields_clients_send_by_default_pass(tmp_path, adapter, fields)
     assert set(fields).isdisjoint(sa.model_kwargs)
 
 
+# one adapter of each chat class the registry serves, so a new one is held to the shared refusal too
+_REGISTRY_CHATS = {type(a).__name__: a for a in adapters.ADAPTER_REGISTRY.values() if a.supports_chat}
+
+
+# what the server reads flat besides the chat fields: generation knobs, a stage's, and the LoRA adapter
+NESTED_KNOBS = ("top_k", "min_p", "repetition_penalty", "max_output_tokens", "max_new_tokens", "talker_temperature",
+                "ignore_eos", "lora_adapter")
+
+
+@pytest.mark.parametrize("cls", sorted(_REGISTRY_CHATS))
+@pytest.mark.parametrize("field", sorted(adapters.CHAT_REQUEST_FIELDS) + list(NESTED_KNOBS))
+def test_a_request_field_under_chat_template_kwargs_is_refused_on_every_chat(cls, field, tmp_path):
+    """Read flat, a nested ``tools`` reached the template but not the reply parser, a nested ``logprobs: true``
+    got a 200 without them, and a nested ``top_k`` set sampling where a nested ``temperature`` was refused;
+    whatever its value, the 400 names the field."""
+    req = ChatCompletionRequest(messages=[{"role": "user", "content": "hi"}],
+                                chat_template_kwargs={"current_date": "2026-11-08", field: False})
+    with pytest.raises(ValueError, match=f"^{field} is a request field, not a template variable: "
+                                         "chat_template_kwargs can't carry it$"):
+        _REGISTRY_CHATS[cls].chat_to_request(req, tmp_path, adapters.ChatLimits(4096))
+
+
+@pytest.mark.parametrize("key", ["enable_thinking", "talker_enable_thinking", "current_date", "reasoning_effort"])
+def test_a_template_variable_is_not_a_request_field(key):
+    """``enable_thinking`` is checked as a knob, but the template reads it."""
+    assert not adapters._is_request_field(key)
+
+
 def test_qwen3_chat_audio_url_input(tmp_path):
     raw = b"RIFFfakewavbytes"
     url = "data:audio/wav;base64," + base64.b64encode(raw).decode()
@@ -368,7 +396,7 @@ def test_text_chat_coerces_numeric_extra_body(tmp_path):
 
 
 @pytest.mark.parametrize("field", [
-    {"n": 2}, {"stop": "\n"}, {"stop": ["END"]}, {"logprobs": True}, {"top_logprobs": 5},
+    {"n": 2}, {"stop": ["a", "b", "c", "d", "e"]}, {"stop": ["END", ""]}, {"logprobs": True}, {"top_logprobs": 5},
     {"logit_bias": {"100": -100}}, {"presence_penalty": 1.5}, {"frequency_penalty": 0.5},
     {"best_of": 2}, {"response_format": {"type": "json_object"}}, {"stop_token_ids": [2]},
 ])

@@ -19,6 +19,7 @@ def thinker():
     thinker = object.__new__(ThinkerSubmodule)
     thinker.__dict__["config"] = SimpleNamespace(
         vision=SimpleNamespace(deepstack_visual_indexes=[1, 2]), thinker_hidden_size=HIDDEN,
+        thinker_capture_batch_sizes=None,
     )
     return thinker
 

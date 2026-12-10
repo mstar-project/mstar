@@ -7,10 +7,13 @@ enforces the same variable with the same default (``DefaultBodyLimit``).
 """
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
 import os
 import re
 
+from mstar.api_server.auth import ANTHROPIC_PATHS
 from mstar.api_server.openai.serving_transcriptions import MAX_UPLOAD_BYTES as TRANSCRIPTIONS_MAX_UPLOAD_BYTES
 
 DEFAULT_MAX_BODY_MB = 128
@@ -18,6 +21,9 @@ DEFAULT_MAX_BODY_MB = 128
 # about 330 MiB, so that route keeps its own larger file cap
 TRANSCRIPTIONS_PATH = "/v1/audio/transcriptions"
 _FORM_FIELDS_SLACK = 2**20
+# how long a refused body is read and dropped before the 413 goes out (`_drain`); a client still sending after that
+# gets the reset, as from mstar-server (``DRAIN_REFUSED_BODY``)
+DRAIN_REFUSED_BODY_S = 10.0
 
 
 def max_body_bytes() -> int:
@@ -77,6 +83,7 @@ class BodyLimitMiddleware:
                 except ValueError:
                     break
                 if declared > limit:
+                    await _drain(scope, receive)
                     await _reject(send, path, limit)
                     return
                 break
@@ -84,13 +91,16 @@ class BodyLimitMiddleware:
         received = 0
         exceeded = False
         started = False
+        # the client has more of the body to send
+        more = True
 
         async def limited_receive():
-            nonlocal received, exceeded
+            nonlocal received, exceeded, more
             if exceeded:
                 raise BodyTooLargeError(limit)
             message = await receive()
             if message["type"] == "http.request":
+                more = message.get("more_body", False)
                 received += len(message.get("body", b""))
                 if received > limit:
                     exceeded = True
@@ -111,12 +121,39 @@ class BodyLimitMiddleware:
             if not exceeded:
                 raise
         if exceeded and not started:
+            if more:
+                await _drain(scope, receive)
             await _reject(send, path, limit)
+
+
+def _expects_continue(scope) -> bool:
+    """Whether the client sent ``Expect: 100-continue``, read as uvicorn reads it."""
+    return any(name == b"expect" and value.lower() == b"100-continue" for name, value in scope.get("headers", ()))
+
+
+async def _drain(scope, receive) -> None:
+    """Read and drop the rest of a refused body, for up to `DRAIN_REFUSED_BODY_S`, before the 413 goes out. The 413
+    closes the connection, and closed with request bytes unread it is reset: a client still sending them, as most
+    send the whole body before reading, gets a broken pipe in place of the 413. A request that sent
+    ``Expect: 100-continue`` is not drained: its client reads an answer that comes before its body is sent, and
+    reading on would ask it for the whole body first. mstar-server drains the same (``drain_refused_body``)."""
+    if _expects_continue(scope):
+        return
+
+    async def rest():
+        while (message := await receive())["type"] == "http.request" and message.get("more_body", False):
+            pass
+
+    with contextlib.suppress(TimeoutError):
+        await asyncio.wait_for(rest(), DRAIN_REFUSED_BODY_S)
 
 
 async def _reject(send, path: str, limit: int) -> None:
     message = BodyTooLargeError(limit).detail
-    if path.startswith("/v1/"):
+    if path in ANTHROPIC_PATHS:
+        # Anthropic's shape, as these routes answer every other refusal, and as mstar-server answers this one
+        payload = {"type": "error", "error": {"type": "request_too_large", "message": message}}
+    elif path.startswith("/v1/"):
         payload = {"error": {"message": message, "type": "invalid_request_error", "code": 413}}
     else:
         payload = {"detail": message}

@@ -221,6 +221,16 @@ def test_an_unread_key_warns_once_per_set_of_keys(caplog):
     assert {r.levelname for r in caplog.records if "does not read" in r.getMessage()} == {"WARNING"}
 
 
+def test_a_key_the_models_preprocessing_reads_is_not_reported(monkeypatch, caplog):
+    # a GLM chat sends its messages and tools as model_kwargs, which process_prompt reads
+    server = _RecordingServer()
+    monkeypatch.setattr(_Model, "PREPROCESS_ONLY_KWARGS", ("messages", "tools"), raising=False)
+    with caplog.at_level("WARNING", logger=entrypoint.logger.name):
+        server._report_ignored_params({"messages": [], "tools": [], "temperature": 1.0})
+        server._report_ignored_params({"messages": [], "temprature": 1.0})
+    assert _reported(caplog) == [["temprature"]]
+
+
 def test_the_reported_sets_hold_digests_and_stay_bounded(caplog):
     server = _RecordingServer()
     with caplog.at_level("WARNING", logger=entrypoint.logger.name):

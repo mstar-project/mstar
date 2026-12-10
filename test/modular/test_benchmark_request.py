@@ -96,6 +96,15 @@ def test_a_failed_request_counts_in_no_figure():
     assert (agg.total_text_tokens, agg.total_input_tokens, agg.text_token_throughput) == (10, 10, 10.0)
 
 
+def test_off_length_counts_the_requests_that_missed_their_forced_length():
+    """A server that ignored ignore_eos or max_tokens shows up in off_length, not in tok/s."""
+    forced = [_metrics(i, ok=True, ttft=0.1, tokens=n) for i, n in enumerate((256, 255, 256))]
+    for m in forced:
+        m.expected_text_tokens = 256
+    assert aggregate_metrics(forced, wall_time=1.0).off_length == 1
+    assert aggregate_metrics([_metrics(0, ok=True, ttft=0.1, tokens=3)], wall_time=1.0).off_length is None
+
+
 def test_an_audio_chunk_with_completion_tokens_zero_keeps_the_text_count():
     """vllm-omni and sglang-omni send completion_tokens=0 on audio chunks (#1045)."""
     m = RequestMetrics(request_id=0, type=RequestType.T2S)
