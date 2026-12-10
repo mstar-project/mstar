@@ -830,7 +830,9 @@ def test_transfers_reach_metrics_from_the_conductor_and_the_data_worker(served, 
 
     served.conductor.inbox.put(wire.decode(wire.encode(
         APIServerMessage("conductor_status", conductor._status()))))
-    samples = _scrape_until(served, _transfers)
+    samples = _scrape_until(
+        served, lambda s: ("mstar_transfers_total", "enc", "llm", "SHM") in _transfers(s),
+    )
     got = _transfers(samples)
     sums = [v for k, v in got.items() if k[0] == "mstar_transfer_seconds_sum"]
     assert len(sums) == 2 and all(s > 0 for s in sums)
