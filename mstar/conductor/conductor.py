@@ -569,11 +569,13 @@ class Conductor:
             "max_concurrent_requests", None
         )
         self._unpausable_outputs = frozenset(self.model_config.get("unpausable_outputs", model.UNPAUSABLE_OUTPUTS))
-        # Optional ``mps: true``: workers sharing a GPU overlap their kernels
-        # instead of time-slicing, the way the platform does it (a CUDA MPS
-        # daemon the conductor owns; nothing to start on ROCm).
-        # validate_deployment checked the value.
-        self._mps_requested = self.model_config.get("mps", False)
+        # Optional ``colocate_workers: true`` (or its legacy alias ``mps: true``):
+        # workers sharing a GPU overlap their kernels instead of time-slicing,
+        # the way the platform does it (a CUDA MPS daemon the conductor owns;
+        # nothing to start on ROCm). validate_deployment checked the value.
+        self._colocate_workers = bool(
+            self.model_config.get("colocate_workers", self.model_config.get("mps", False))
+        )
         self._colocation: WorkerColocation | None = None
 
         self.default_sharding_config = deployment.sharding_config
@@ -946,7 +948,7 @@ class Conductor:
             _cuda_op_available()
         ctx = mp.get_context("spawn")
         atexit.register(self.shutdown)
-        if self._mps_requested:
+        if self._colocate_workers:
             # a host check, not a config one: shipped configs validate on any machine
             self._colocation = current_platform.colocated_workers()
             self._colocation.start()
@@ -987,8 +989,8 @@ class Conductor:
             self._worker_processes.append(p)
 
     def shutdown(self):
-        """Terminate and join all worker processes, then whatever ``mps: true``
-        started (the MPS daemon on NVIDIA)."""
+        """Terminate and join all worker processes, then whatever ``colocate_workers``
+        / ``mps: true`` started (the MPS daemon on NVIDIA)."""
         try:
             self._stop_workers()
         finally:

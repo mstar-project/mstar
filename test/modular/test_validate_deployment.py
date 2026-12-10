@@ -143,6 +143,11 @@ def test_missing_max_seq_len_is_refused(tmp_path):
 
 def test_mps_that_is_not_a_bool_is_refused(tmp_path):
     _refused(_Model(), _cfg(tmp_path, mps="yes"), r"mps must be true or false, got 'yes'")
+    _refused(_Model(), _cfg(tmp_path, colocate_workers="yes"), r"colocate_workers must be true or false, got 'yes'")
+    _refused(
+        _Model(), _cfg(tmp_path, colocate_workers=True, mps=False),
+        r"colocate_workers and mps disagree",
+    )
 
 
 def test_unpausable_outputs_that_are_not_a_list_are_refused(tmp_path):

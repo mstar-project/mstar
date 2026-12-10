@@ -27,6 +27,7 @@ import torch
 
 from mstar.platforms import current_platform, resolve_platform
 from mstar.platforms.dispatch import PlatformDispatch
+from mstar.utils.aiter import unavailable_reason as aiter_unavailable_reason
 
 # --- torch._dynamo.config stub --------------------------------------------
 
@@ -140,6 +141,7 @@ def torch_flag():
 def _reset_platform_state():
     resolve_platform.cache_clear()
     PlatformDispatch.reset_all()
+    aiter_unavailable_reason.cache_clear()
     # a monkeypatch on the proxy itself leaves the restored bound method in its __dict__, which
     # would answer for the platform cached at that time from then on
     vars(current_platform).clear()

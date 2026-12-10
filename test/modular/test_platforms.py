@@ -8,13 +8,14 @@ import pickle
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import torch
 
 from mstar import platforms
-from mstar.platforms import CpuPlatform, CudaPlatform, RocmPlatform, XpuPlatform, current_platform
+from mstar.platforms import CpuPlatform, CudaPlatform, RocmPlatform, XpuPlatform, current_platform, interface
 from mstar.platforms.interface import BF16_HEADER_FLAG
 
 
@@ -283,7 +284,7 @@ def test_the_conductor_sets_env_defaults_before_spawning_workers(monkeypatch, ro
         _dist_init_method="", model=None, enable_nvtx=False, enable_prof=False, device_type="cuda",
         _worker_devices=["cuda:0", "cuda:1"], log_level="INFO", tensor_comm_protocol=None, tcp_transfer_device="",
         _status_interval_s=None,
-        _mps_requested=False, _colocation=None, _declaration_digests={},
+        _colocate_workers=False, _colocation=None, _declaration_digests={},
         shutdown=None,
     )
     conductor.Conductor._launch_workers(spawner)
@@ -465,33 +466,34 @@ if {built}:
     subprocess.run([sys.executable, "-c", code], env={**os.environ, "TORCHINDUCTOR_COMPILE_THREADS": "2"}, check=True)
 
 
-# forward convs, and backward-data convs (what a transposed conv runs)
-MIOPEN_SPLIT_K = (
+# MIOpen split-K conv determinism + StaticTritonLauncher workaround on ROCm
+ROCM_ZERO_DEFAULTS = (
     "MIOPEN_DEBUG_CONV_IMPLICIT_GEMM_ASM_FWD_GTC_XDLOPS_NHWC",
     "MIOPEN_DEBUG_CONV_IMPLICIT_GEMM_ASM_BWD_GTC_XDLOPS_NHWC",
+    "TORCHINDUCTOR_USE_STATIC_CUDA_LAUNCHER",
 )
 
 
-@pytest.mark.parametrize("solver", MIOPEN_SPLIT_K)
-def test_only_rocm_turns_off_miopens_split_k_conv_solvers(solver):
-    assert RocmPlatform().process_env_defaults()[solver] == "0"
+@pytest.mark.parametrize("var", ROCM_ZERO_DEFAULTS)
+def test_only_rocm_sets_its_miopen_and_static_launcher_defaults(var):
+    assert RocmPlatform().process_env_defaults()[var] == "0"
     for platform in (CudaPlatform(), XpuPlatform(), CpuPlatform()):
-        assert solver not in platform.process_env_defaults()
+        assert var not in platform.process_env_defaults()
 
 
-@pytest.mark.parametrize("solver", MIOPEN_SPLIT_K)
+@pytest.mark.parametrize("var", ROCM_ZERO_DEFAULTS)
 @pytest.mark.parametrize(("exported", "expected"), [(None, "0"), ("1", "1")])
-def test_the_miopen_solver_default_keeps_an_exported_value(monkeypatch, solver, exported, expected):
+def test_rocm_env_defaults_keep_exported_values(monkeypatch, var, exported, expected):
     monkeypatch.setattr(torch.version, "hip", "7.0")
     # set first, so teardown restores the variable whatever the call does
-    for name in MIOPEN_SPLIT_K:
+    for name in ROCM_ZERO_DEFAULTS:
         monkeypatch.setenv(name, "")
     if exported is None:
-        monkeypatch.delenv(solver)
+        monkeypatch.delenv(var)
     else:
-        monkeypatch.setenv(solver, exported)
+        monkeypatch.setenv(var, exported)
     platforms.apply_process_env_defaults()
-    assert os.environ[solver] == expected
+    assert os.environ[var] == expected
 
 
 # --- device selection (mstar serve --gpus) ----------------------------------
@@ -783,3 +785,113 @@ def test_per_device_cache_keys_by_device_index_only(monkeypatch):
     assert rocm.arch(1) == "gfx950"
     assert prop_calls == [0, 1]
     assert set(rocm._device_cache) == {0, 1}
+
+
+# --- loaded_rocm_libraries, warp_size, KFD num_xcds, hipblaslt_stack --------
+
+
+def test_loaded_rocm_libraries_deduplicates_symlinks_and_deleted_entries(tmp_path):
+    real_lib = tmp_path / "libhipblaslt.so.1.0"
+    real_lib.write_text("")
+    symlink_lib = tmp_path / "libhipblaslt.so.1"
+    symlink_lib.symlink_to(real_lib)
+    maps = tmp_path / "maps"
+    maps.write_text(
+        f"7f00-7f01 r-xp 0 08:01 1 {real_lib}\n"
+        f"7f01-7f02 r-xp 0 08:01 1 {symlink_lib}\n"
+        "7f02-7f03 r-xp 0 08:01 2 /opt/other/libhipblaslt.so.1 (deleted)\n"
+        "7f03-7f04 r-xp 0 08:01 3 /lib/libc.so.6\n"
+    )
+    assert interface.loaded_rocm_libraries("libhipblaslt.so", maps) == frozenset({
+        real_lib.resolve(),
+        Path("/opt/other/libhipblaslt.so.1"),
+    })
+    assert interface.loaded_rocm_libraries("libhipblaslt.so", tmp_path / "missing") == frozenset()
+
+
+def test_warp_size_defaults_and_rocm_probe(monkeypatch):
+    assert CudaPlatform().warp_size() == 32
+    assert CpuPlatform().warp_size() == 32
+    assert XpuPlatform().warp_size() == 32
+
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda idx=None: SimpleNamespace(warp_size=32))
+    rocm = RocmPlatform()
+    assert rocm.warp_size(0) == 32
+    # reset_cache clears cached device properties
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda idx=None: SimpleNamespace(warp_size=64))
+    assert rocm.warp_size(0) == 32
+    rocm.reset_cache()
+    assert rocm.warp_size(0) == 64
+
+
+def test_rocm_num_xcds_reads_kfd_sysfs_by_pci_address(monkeypatch, tmp_path):
+    """KFD sysfs matches (domain, location_id = (bus << 8) | (dev << 3) | func)."""
+    # CPU node (no num_xcc), MI300X PF at 0000:83:00.0 (0x8300 = 33536), VF at 0000:83:00.1 (0x8301 = 33537)
+    (tmp_path / "0").mkdir()
+    (tmp_path / "0" / "properties").write_text("domain 0\nlocation_id 0\n")
+    (tmp_path / "1").mkdir()
+    (tmp_path / "1" / "properties").write_text("domain 0\nlocation_id 33536\nnum_xcc 8\n")
+    (tmp_path / "2").mkdir()
+    (tmp_path / "2" / "properties").write_text("domain 0\nlocation_id 33537\nnum_xcc 4\n")
+    monkeypatch.setattr(interface, "_KFD_NODES", tmp_path)
+
+    addrs = {0: "0000:83:00.0", 1: "0000:83:00.1"}
+    rocm = RocmPlatform()
+    monkeypatch.setattr(rocm, "pci_address", addrs.get)
+    # never needs torch.cuda.get_device_properties when KFD answers
+    monkeypatch.setattr(
+        torch.cuda, "get_device_properties", lambda idx=None: (_ for _ in ()).throw(AssertionError("unexpected")),
+    )
+    assert rocm.num_xcds(0) == 8
+    assert rocm.num_xcds(1) == 4
+
+
+@pytest.mark.parametrize(
+    ("gcn_arch", "cus", "expected"),
+    [
+        ("gfx942:sramecc+:xnack-", 304, 8),
+        ("gfx942", 228, 6),
+        ("gfx942", 80, 4),
+        ("gfx942", 38, 1),
+        ("gfx950", 256, 8),
+        ("gfx950", 128, 1),
+        ("gfx90a", 104, 1),
+    ],
+)
+def test_rocm_num_xcds_falls_back_to_cu_count_when_kfd_unreadable(monkeypatch, tmp_path, gcn_arch, cus, expected):
+    monkeypatch.setattr(interface, "_KFD_NODES", tmp_path / "missing")
+    monkeypatch.setattr(
+        torch.cuda, "get_device_properties",
+        lambda idx=None: SimpleNamespace(gcnArchName=gcn_arch, multi_processor_count=cus),
+    )
+    rocm = RocmPlatform()
+    monkeypatch.setattr(rocm, "pci_address", lambda idx: "0000:83:00.0")
+    assert rocm.num_xcds(0) == expected
+    assert CudaPlatform().num_xcds(0) == 1
+
+
+def test_hipblaslt_stack_and_reset_cache(monkeypatch, caplog):
+    assert CudaPlatform().hipblaslt_stack() is None
+    monkeypatch.setattr(torch.version, "hip", "7.2+rocm")
+    rocm = RocmPlatform()
+
+    monkeypatch.setattr(interface, "loaded_rocm_libraries", lambda prefix: frozenset())
+    assert rocm.hipblaslt_stack() == "hip-7.2_rocm"
+
+    # cached until reset_cache() is called (e.g. after AITER maps libhipblaslt)
+    monkeypatch.setattr(
+        interface, "loaded_rocm_libraries", lambda prefix: frozenset({Path("/opt/lib/libhipblaslt.so.1")}),
+    )
+    assert rocm.hipblaslt_stack() == "hip-7.2_rocm"
+    rocm.reset_cache()
+    assert rocm.hipblaslt_stack() == "hip-7.2_rocm-libhipblaslt.so.1"
+
+    # multiple mapped copies warn and return None
+    rocm.reset_cache()
+    monkeypatch.setattr(
+        interface, "loaded_rocm_libraries",
+        lambda prefix: frozenset({Path("/a/libhipblaslt.so.1"), Path("/b/libhipblaslt.so.1")}),
+    )
+    with caplog.at_level("WARNING", logger="mstar.platforms.interface"):
+        assert rocm.hipblaslt_stack() is None
+    assert "multiple libhipblaslt libraries mapped" in caplog.text

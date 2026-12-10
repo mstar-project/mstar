@@ -2344,7 +2344,7 @@ def test_mps_daemon_runs_its_lifecycle_on_the_drivers_stand_in(tmp_path):
     it runs, quits on ``quit``, and fails a command once it is gone."""
     script = tmp_path / "mps.py"
     script.write_text(textwrap.dedent("""
-        from mstar.conductor.mps import MpsDaemon
+        from mstar.platforms.mps import MpsDaemon
         daemon = MpsDaemon()
         daemon.start(timeout_s=120)  # each Python it starts installs the emulator: slow on a loaded box
         assert daemon._command("get_server_list")

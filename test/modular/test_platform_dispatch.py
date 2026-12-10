@@ -147,10 +147,12 @@ class _SmallGemmsOnAten(RocmPlatform):
 
     def __init__(self):
         self.queries: list[int | None] = []
+        self.calls: list[tuple[int | None, int | None, bool]] = []
 
-    def inductor_overrides(self, num_tokens=None):
+    def inductor_overrides(self, num_tokens=None, *, rows=None, is_packed=False):
         self.queries.append(num_tokens)
-        if num_tokens is not None and num_tokens <= 32:
+        self.calls.append((num_tokens, rows, is_packed))
+        if num_tokens is not None and num_tokens <= 32 and not is_packed:
             return {"max_autotune_gemm_backends": "ATEN"}
         return {}
 
@@ -193,7 +195,9 @@ def test_overrides_hold_inside_the_call_only(on_platform):
     assert wrapped(1, key=2) == ("ATEN", (1,), {"key": 2})
     assert inductor_config.max_autotune_gemm_backends == before
     assert with_inductor_overrides(_read_gemm_backends, 64) is _read_gemm_backends
-    assert platform.queries == [16, 64]
+    assert with_inductor_overrides(_read_gemm_backends, 16, rows=2, is_packed=True) is _read_gemm_backends
+    assert platform.queries == [16, 64, 16]
+    assert platform.calls == [(16, None, False), (64, None, False), (16, 2, True)]
 
 
 def test_overrides_are_undone_when_the_call_raises(on_platform):
@@ -213,8 +217,9 @@ def test_overrides_are_undone_when_the_call_raises(on_platform):
 
 
 class _EverythingOnAten(_SmallGemmsOnAten):
-    def inductor_overrides(self, num_tokens=None):
+    def inductor_overrides(self, num_tokens=None, *, rows=None, is_packed=False):
         self.queries.append(num_tokens)
+        self.calls.append((num_tokens, rows, is_packed))
         return {"max_autotune_gemm_backends": "ATEN"}
 
 

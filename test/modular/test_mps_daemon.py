@@ -9,7 +9,7 @@ import time
 
 import pytest
 
-from mstar.conductor.mps import MpsDaemon
+from mstar.platforms.mps import MpsDaemon
 
 # Daemon mode (-f) runs until a client sends quit; client mode answers only while it runs.
 FAKE_CONTROL = """#!/bin/bash
@@ -111,7 +111,7 @@ def test_the_daemon_does_not_outlive_a_killed_conductor(fake_control, tmp_path):
     pid_file = tmp_path / "pid"
     conductor = subprocess.Popen([sys.executable, "-c", f"""
 import time
-from mstar.conductor.mps import MpsDaemon
+from mstar.platforms.mps import MpsDaemon
 mps = MpsDaemon({str(tmp_path / "mps")!r})
 mps.start()
 open({str(pid_file)!r}, "w").write(str(mps._proc.pid))

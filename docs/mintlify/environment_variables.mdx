@@ -81,6 +81,7 @@ The data worker validates these limits on startup. They apply across all files i
 | `NCCL_GRAPH_REGISTER` | `0` | Register NCCL buffers in CUDA graphs. Workers normally disable it because it affected captured Cosmos3 SP4 outputs. |
 | `MIOPEN_DEBUG_CONV_IMPLICIT_GEMM_ASM_FWD_GTC_XDLOPS_NHWC` | `0` (ROCm) | Disable MIOpen's non-deterministic forward split-K implicit-GEMM XDLOPS convolution solver on ROCm. Exported values take precedence. [AMD platform defaults](/hardware#amd-defaults) |
 | `MIOPEN_DEBUG_CONV_IMPLICIT_GEMM_ASM_BWD_GTC_XDLOPS_NHWC` | `0` (ROCm) | Disable MIOpen's non-deterministic backward-data (transposed) split-K implicit-GEMM XDLOPS convolution solver on ROCm. Exported values take precedence. [AMD platform defaults](/hardware#amd-defaults) |
+| `TORCHINDUCTOR_USE_STATIC_CUDA_LAUNCHER` | `0` (ROCm) | Disable Inductor's `StaticTritonLauncher` on ROCm to avoid `hipErrorFileNotFound` (301) during graph capture on `torch 2.12.1+rocm7.2` + `triton 3.7.1`. Exported values take precedence. [AMD platform defaults](/hardware#amd-defaults) |
 | `GLOO_SOCKET_IFNAME` | `lo` | PyTorch's variable for the Gloo groups. The conductor sets `lo` for its workers unless you set it. |
 
 ## Models {#models}

@@ -1,5 +1,6 @@
-"""``mps: true``: the platform says how workers sharing a GPU get their kernels
-to overlap (``Platform.colocated_workers``), and the conductor runs that."""
+"""``colocate_workers: true`` (and its alias ``mps: true``): the platform says
+how workers sharing a GPU get their kernels to overlap
+(``Platform.colocated_workers``), and the conductor runs that."""
 
 import logging
 import os
@@ -7,7 +8,6 @@ from types import SimpleNamespace
 
 import pytest
 
-from mstar.conductor.mps import MpsDaemon as ConductorMpsDaemon
 from mstar.platforms import (
     CpuPlatform,
     CudaPlatform,
@@ -24,8 +24,8 @@ def test_worker_colocation_client_env_is_per_instance():
     assert second.client_env == {}
 
 
-def test_nvidia_gets_an_mps_daemon_of_the_conductors_own():
-    assert ConductorMpsDaemon is MpsDaemon
+def test_nvidia_gets_an_mps_daemon_of_the_conductors_own(monkeypatch):
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     colocation = CudaPlatform().colocated_workers()
     assert isinstance(colocation, MpsDaemon) and isinstance(colocation, WorkerColocation)
     assert set(colocation.client_env) == {"CUDA_MPS_PIPE_DIRECTORY", "CUDA_MPS_LOG_DIRECTORY"}
@@ -44,11 +44,11 @@ def test_rocm_starts_nothing_and_says_so(caplog):
 
 @pytest.mark.parametrize("platform", [XpuPlatform(), CpuPlatform()])
 def test_platforms_without_a_way_refuse(platform):
-    with pytest.raises(ValueError, match="mps: true"):
+    with pytest.raises(ValueError, match="colocate_workers / mps: true"):
         platform.colocated_workers()
 
 
-def _spawner(mps: bool):
+def _spawner(colocate: bool):
     workers = ["w0", "w1"]
     return SimpleNamespace(
         _sorted_ranks=[0, 1], worker_ids=workers, _worker_devices=["cuda:0", "cuda:1"], _worker_processes=[],
@@ -59,7 +59,7 @@ def _spawner(mps: bool):
         _all_worker_graph_ids_to_dyn_loops={}, hostname="host", socket_path_prefix="/tmp/x",
         _dist_init_method="", model=None, enable_nvtx=False, enable_prof=False, device_type="cuda",
         rank_devices={1: 0}, log_level="INFO", tensor_comm_protocol=None, tcp_transfer_device="",
-        _status_interval_s=None, _mps_requested=mps, _colocation=None, _declaration_digests={}, shutdown=None,
+        _status_interval_s=None, _colocate_workers=colocate, _colocation=None, _declaration_digests={}, shutdown=None,
     )
 
 
@@ -89,7 +89,7 @@ def test_the_conductor_runs_the_platforms_colocation(monkeypatch):
     monkeypatch.setattr(conductor, "mp", SimpleNamespace(get_context=lambda method: SimpleNamespace(Process=Process)))
     monkeypatch.setattr(conductor, "atexit", SimpleNamespace(register=lambda fn: None))
     monkeypatch.setattr(conductor, "current_platform", SimpleNamespace(colocated_workers=Colocation))
-    spawner = _spawner(mps=True)
+    spawner = _spawner(colocate=True)
     conductor.Conductor._launch_workers(spawner)
     assert envs == [{"COLOCATION": "1"}] * 2 and started == ["start"]
     # shutdown stops it after the workers
@@ -97,10 +97,10 @@ def test_the_conductor_runs_the_platforms_colocation(monkeypatch):
     conductor.Conductor.shutdown(spawner)
     assert started == ["start", "workers stopped", "stop"]
 
-    # without mps: true the platform is not asked and the workers get no env
+    # without colocate_workers / mps: true the platform is not asked and the workers get no env
     envs.clear()
     monkeypatch.setattr(conductor, "current_platform", SimpleNamespace())
-    conductor.Conductor._launch_workers(_spawner(mps=False))
+    conductor.Conductor._launch_workers(_spawner(colocate=False))
     assert envs == [None, None]
 
 
@@ -110,6 +110,6 @@ def test_a_platform_without_a_way_fails_the_launch(monkeypatch):
     monkeypatch.setattr(conductor, "mp", SimpleNamespace(get_context=lambda method: SimpleNamespace()))
     monkeypatch.setattr(conductor, "atexit", SimpleNamespace(register=lambda fn: None))
     monkeypatch.setattr(conductor, "current_platform", CpuPlatform())
-    with pytest.raises(ValueError, match="mps: true"):
-        conductor.Conductor._launch_workers(_spawner(mps=True))
+    with pytest.raises(ValueError, match="colocate_workers / mps: true"):
+        conductor.Conductor._launch_workers(_spawner(colocate=True))
     assert "CUDA_MPS_PIPE_DIRECTORY" not in os.environ

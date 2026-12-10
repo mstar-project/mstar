@@ -1,4 +1,5 @@
-"""CUDA MPS for a deployment that runs several workers on one GPU (``mps: true``).
+"""CUDA MPS for a deployment that runs several workers on one GPU
+(``colocate_workers: true`` / ``mps: true``).
 
 Without MPS, kernels from different processes on one NVIDIA GPU time-slice; under
 MPS they overlap. Each deployment runs its own control daemon in a private pipe
@@ -58,7 +59,9 @@ class MpsDaemon(WorkerColocation):
 
     def start(self, timeout_s: float = 10.0) -> None:
         if shutil.which(CONTROL) is None:
-            raise RuntimeError(f"mps: true needs {CONTROL} on PATH (it ships with the NVIDIA driver)")
+            raise RuntimeError(
+                f"colocate_workers / mps: true needs {CONTROL} on PATH (it ships with the NVIDIA driver)"
+            )
         for path in self._daemon_env.values():
             os.makedirs(path, exist_ok=True)
         # Foreground mode keeps the daemon our child, so stop() can reap it by PID.
