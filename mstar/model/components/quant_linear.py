@@ -57,6 +57,8 @@ class LinearFormat:
     name: ClassVar[str]
     # the QuantLinear buffers ``linear`` takes after the activation, in order
     buffers: ClassVar[tuple[str, ...]]
+    # the weight rows one scale covers
+    n_block: ClassVar[int] = 1
 
     def unavailable_reason(self, device: torch.device) -> str | None:
         """None when this process runs the format's GEMM on ``device``; otherwise why not."""
@@ -373,12 +375,16 @@ def select_linears(module: nn.Module, settings: LinearSettings) -> LinearSelecti
         if not capability.capable:
             raise ValueError(f"{what}: {name!r} can't run {linear_dtype}: {capability.reason}")
         out_features, in_features = linears[name].weight.shape
-        # A merged or QKV linear's parts on this rank. With each part whole blocks, a block never spans two of them,
-        # so a rank quantizes the same blocks TP 1 does.
-        parts = getattr(linears[name], "output_partition_sizes", (out_features,))
+        # A merged or QKV linear's parts on this rank. With each part whole blocks of rows, no block spans two parts,
+        # so a rank groups its rows into the blocks TP 1 does.
+        parts = getattr(linears[name], "output_partition_sizes", ())
         try:
-            for part in parts:
-                fmt.check(part, in_features, linears[name].weight.dtype)
+            fmt.check(out_features, in_features, linears[name].weight.dtype)
+            if any(part % fmt.n_block for part in parts):
+                raise ValueError(
+                    f"{fmt.name} scales {fmt.n_block} rows at a time, and this linear's parts on this rank are "
+                    f"{list(parts)} rows"
+                )
         except ValueError as error:
             raise ValueError(f"{what}: {name!r}: {error}") from None
     return LinearSelection(fmt, names, tuple(declaration.amax_of(name) for name in names))

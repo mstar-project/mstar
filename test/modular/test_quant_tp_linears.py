@@ -133,15 +133,15 @@ def _settings(linear_dtype="fp8_block"):
 def test_a_merged_part_that_isnt_whole_blocks_is_refused(monkeypatch):
     monkeypatch.setattr(Fp8BlockFormat, "unavailable_reason", lambda self, device: None)
     root = _Root(MergedColumnParallelLinear(CommGroup.trivial(), K, [192, 64], dtype=DTYPE))
-    with pytest.raises(ValueError, match=r"'proj': fp8_block needs N a multiple of 128 .* this linear is 192 x 256"):
+    with pytest.raises(ValueError, match=r"'proj': fp8_block scales 128 rows at a time, .* \[192, 64\] rows"):
         select_linears(root, _settings())
 
     def at_rank(rank, group):
-        # whole blocks at TP 1, 128 and 64 rows a rank at TP 2
-        linear = MergedColumnParallelLinear(group, K, [256, 128], dtype=DTYPE)
+        # whole blocks at TP 1, 192 and 64 rows a rank at TP 2
+        linear = MergedColumnParallelLinear(group, K, [384, 128], dtype=DTYPE)
         return select_linears(_Root(linear), _settings())
 
-    with pytest.raises(ValueError, match=r"this linear is 64 x 256"):
+    with pytest.raises(ValueError, match=r"\[192, 64\] rows"):
         run_ranks(2, at_rank)
 
 
