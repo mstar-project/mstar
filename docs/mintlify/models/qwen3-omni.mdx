@@ -51,9 +51,9 @@ The default uses two GPUs. Two 80 GB GPUs such as the H100 need the 80 GB config
      {"file": "qwen3omni_pd_2gpu.yaml", "gpus": 2, "name": "Prefill and decode apart", "layout": "Thinker prefill on GPU 0 with the other stages, Thinker decode on GPU 1"},
      {"file": "qwen3omni.yaml", "gpus": 3, "name": "One stage per GPU", "layout": "Encoders and Code2Wav on one GPU, the Thinker and the Talker on one each"},
      {"file": "qwen3omni_pd_disaggregated.yaml", "gpus": 3, "name": "Prefill, decode and Talker apart", "layout": "Thinker prefill on GPU 0, Thinker decode on GPU 1, Talker on GPU 2"},
-     {"file": "qwen3omni_thinker_tp2.yaml", "gpus": 3, "name": "Thinker TP2", "layout": "The Thinker and the vision encoder split over two GPUs"},
+     {"file": "qwen3omni_thinker_tp2.yaml", "gpus": 3, "name": "Thinker TP2", "layout": "The Thinker split over two GPUs"},
      {"file": "qwen3omni_thinker_ep2.yaml", "gpus": 3, "name": "Thinker EP2", "layout": "The Thinker at TP2 with expert-parallel MoE", "use": "Each Thinker GPU holds 64 of the 128 experts at full width, and attention stays TP."},
-     {"file": "qwen3omni_full_tp2.yaml", "gpus": 4, "name": "Thinker and Talker TP2", "layout": "Both LLMs split over two GPUs each, the vision encoder over the Thinker's"},
+     {"file": "qwen3omni_full_tp2.yaml", "gpus": 4, "name": "Thinker and Talker TP2", "layout": "Both LLMs split over two GPUs each"},
      {"file": "qwen3omni_thinker_tp4_sp2.yaml", "gpus": 8, "name": "Long prompts", "layout": "The Thinker at TP4 × SP2", "use": "A prefill of at least 16384 tokens splits over each SP pair."}]}
 ]} />
 

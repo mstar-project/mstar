@@ -5,12 +5,7 @@ node_groups:
     ranks: [0, 1]
     tp_size: 2
   
-  # sharded like the Thinker, so rank 1 doesn't idle through an image
-  - node_names: [vision_encoder]
-    ranks: [0, 1]
-    tp_size: 2
-
-  - node_names: [audio_encoder]
+  - node_names: [audio_encoder, vision_encoder]
     ranks: [0]
 
   - node_names: [Talker]
