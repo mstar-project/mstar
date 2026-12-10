@@ -236,6 +236,13 @@ _NHD_WRITES: dict[type[KVFormat], Callable[[KVFormat, int], Callable[..., None]]
     ),
 }
 
+# Each format's K and V scale rows for one layer, which a kernel that writes the pages itself divides each KV head's
+# entries by. A plain pool has none.
+_WRITE_SCALES: dict[type[KVFormat], Callable[[KVFormat, int], tuple[torch.Tensor | None, torch.Tensor | None]]] = {
+    PlainKV: lambda fmt, layer: (None, None),
+    Fp8KV: lambda fmt, layer: (fmt.k_scale[layer], fmt.v_scale[layer]),
+}
+
 
 class KVCache:
     """Owns the KV storage and all layout-dependent addressing, so that
@@ -259,6 +266,8 @@ class KVCache:
         self._nhd_writes = [
             _NHD_WRITES[type(format)](format, layer) for layer in range(cfg.num_layers)
         ] if cfg.layout == KVLayout.NHD else []
+        # each layer's scale rows for a state op's fused write (`PagedNHDTarget`)
+        self.write_scales = [_WRITE_SCALES[type(format)](format, layer) for layer in range(cfg.num_layers)]
         self.placement = placement
         slots = self.page_slots
         # layer -> its view; set only when the pool has groups of two page sizes

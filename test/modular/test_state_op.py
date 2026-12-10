@@ -76,7 +76,8 @@ class _StubKV:
 
     def __init__(self, layout=KVLayout.NHD, device="cpu", dtype=torch.bfloat16, tokens=3):
         pages = torch.zeros(2, PAGES, 2, PAGE, HEADS, DIM, dtype=dtype)
-        self.kv_cache = SimpleNamespace(layout=layout, format=PlainKV(dtype), device=torch.device(device), tensor=pages)
+        self.kv_cache = SimpleNamespace(layout=layout, format=PlainKV(dtype), device=torch.device(device), tensor=pages,
+                                        write_scales=[(None, None)] * 2)
         self.tokens = tokens
         self.writes = []
 

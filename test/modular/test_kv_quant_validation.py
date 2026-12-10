@@ -21,7 +21,7 @@ from mstar import platforms
 from mstar.engine.resources.attn.config import AttentionConfig, AttentionSpec, AttnBackend, BlockCausalAttentionSpec
 from mstar.engine.resources.dsa.config import DSAConfig, DSASpec
 from mstar.engine.resources.kv.config import PagedKVConfig
-from mstar.engine.state import Array, Attend, Bidirectional, Causal, KVEntry, PagedNHD, Read, Window
+from mstar.engine.state import Array, Attend, Bidirectional, Causal, KVEntry, PagedLatent, PagedNHD, Read, Window
 from mstar.model.base import KVLabel
 from mstar.platforms import CudaPlatform, RocmPlatform
 
@@ -140,10 +140,10 @@ def test_qwen3_asrs_decoder_cache_validates_in_fp8(tmp_path, monkeypatch, gpu):
     _validate(_qwen3_asr(config["model"], {}, tmp_path, monkeypatch), str(path))
 
 
-def test_a_state_op_names_plain_formats_only_since_its_target_carries_no_scales():
-    with pytest.raises(ValueError, match=r"PagedNHD.kv_formats names \['fp8_e4m3'\], and a state op's target carries "
+def test_a_latent_state_op_names_plain_formats_only_since_its_target_carries_no_scales():
+    with pytest.raises(ValueError, match=r"PagedLatent.kv_formats names \['fp8_e4m3'\], and a latent target carries "
                                          r"no scales"):
-        PagedNHD(kv_formats={"fp8_e4m3"})
+        PagedLatent(kv_formats={"fp8_e4m3"})
 
 
 def test_a_state_op_that_misspells_a_format_fails_at_import():

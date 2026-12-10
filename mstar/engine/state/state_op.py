@@ -147,6 +147,18 @@ def _call(op: StateOp, args: Sequence[Any], keep: bool | None) -> Any:
     return result
 
 
+def _steps_apart(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """How many steps of their one-byte float dtype separate each pair in ``a`` and ``b``: 0 for equal values, 1 for
+    neighbors."""
+
+    def rank(x: torch.Tensor) -> torch.Tensor:
+        # a sign bit over a magnitude, so a negative value's rank counts down from zero
+        code = x.view(torch.uint8).to(torch.int16)
+        return torch.where(code >= 128, 128 - code, code)
+
+    return (rank(a) - rank(b)).abs()
+
+
 def _check_only_slots_changed(
     op: StateOp, handle: ArrayHandle, array: torch.Tensor, before: torch.Tensor, layer: int,
 ) -> None:
@@ -163,7 +175,10 @@ def conformance_problems(
     ``keep``: the mutated arguments, what it returns and the step's slots within ``tolerance``, absolute and relative as
     rounding is, every other byte of the array unchanged, every tensor argument it doesn't list as mutated unchanged, a
     read of the layer on each side exactly when it declares ``reads``, and an add on each side that the step keeps
-    exactly when ``keep`` says so."""
+    exactly when ``keep`` says so.
+
+    In a one-byte dtype a slot may also hold the value next to the reference's, since the two sides can round to
+    neighboring e4m3 values."""
     op: StateOp = call.op
     handle: ArrayHandle = args[op.target_at]
     if not handle.takes_fused(op):
@@ -208,9 +223,12 @@ def conformance_problems(
         if not torch.allclose(actual.float(), expected.float(), atol=tolerance, rtol=tolerance):
             problems.append(f"{what}: largest difference {(actual.float() - expected.float()).abs().max()}")
     slots = handle._slots(layer_id)
-    written, expected = fused_array[slots].float(), reference_array[slots].float()
-    if not torch.allclose(written, expected, atol=tolerance, rtol=tolerance):
-        problems.append(f"the step's slots: largest difference {(written - expected).abs().max()}")
+    written, expected = fused_array[slots], reference_array[slots]
+    close = torch.isclose(written.float(), expected.float(), atol=tolerance, rtol=tolerance)
+    if written.element_size() == 1:
+        close |= _steps_apart(written, expected) <= 1
+    if not close.all():
+        problems.append(f"the step's slots: largest difference {(written.float() - expected.float()).abs().max()}")
     outside = fused_array.clone()
     outside[slots] = start[slots]
     if not torch.equal(outside, start):
