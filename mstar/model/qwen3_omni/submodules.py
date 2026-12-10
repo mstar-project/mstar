@@ -167,10 +167,11 @@ class VisionEncoderSubmodule(PackedBlockLoopEncoder):
     call. Grid maths runs in ``prepare_inputs`` and each frame is one segment
     of the node's ragged-attention step, so the only size the tower sees
     change is its patch count. The block loop is captured (eager, the tower
-    is launch-bound), the step's requests packed in one replay. A request too
-    large for a replay gets a step of its own (`cg_key_info`) and runs its
-    block loop eagerly. On top of the shared encoder, the captured region
-    also returns the hidden states after each deepstack block.
+    is launch-bound), the step's requests packed in one replay. A request over
+    an eighth of a replay gets a step of its own (`cg_key_info`), and one too
+    large for a replay runs its block loop eagerly. On top of the shared
+    encoder, the captured region also returns the hidden states after each
+    deepstack block.
     """
 
     # Patch-count buckets of one replay. A larger request runs eagerly.
@@ -208,15 +209,17 @@ class VisionEncoderSubmodule(PackedBlockLoopEncoder):
         return True
 
     def cg_key_info(self, graph_walk: str, per_request_info: dict, **kwargs: Any) -> Any:
-        """The scheduler's group: requests that each fit a replay pack together
-        (None); one too large (most videos) is a group of its own, as in
-        Qwen3.5's encoder, so its eager step holds back no other request's
-        embeddings."""
-        def too_large(info: CurrentForwardPassInfo) -> bool:
+        """The scheduler's group: requests small enough that any full step of
+        them fits one replay pack together (None); a larger one gets a step of
+        its own, replayed if it fits a replay alone. A step past a replay runs
+        its requests back to back (`can_batch`), which holds every request's
+        embeddings until the last one is encoded."""
+        def packs(info: CurrentForwardPassInfo) -> bool:
             grid = self.grids(info)
-            return not self._fits_replay(sum(t * h * w for t, h, w in grid), sum(t for t, _, _ in grid))
+            patches, frames = sum(t * h * w for t, h, w in grid), sum(t for t, _, _ in grid)
+            return self._fits_replay(patches * self.MAX_BATCH_SIZE, frames * self.MAX_BATCH_SIZE)
 
-        return tuple(rid for rid, info in per_request_info.items() if too_large(info)) or None
+        return tuple(rid for rid, info in per_request_info.items() if not packs(info)) or None
 
     def prepare_inputs(
         self,
