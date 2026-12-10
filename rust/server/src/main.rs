@@ -46,6 +46,7 @@ mod tokenizer;
 mod transcription;
 mod translate;
 mod unicode_marks;
+mod unicode_printable;
 mod utf8;
 mod ws;
 
