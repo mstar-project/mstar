@@ -140,11 +140,11 @@ def test_a_pool_of_full_and_sliding_layers_stores_each_layer_with_its_own_scales
 
 # Qwen3's fused norm, RoPE and KV write
 
-HEADS, DIM, TOKENS = 2, 8, 3
+HEADS, DIM, TOKENS = 2, 16, 20
 
 
 class _StubKV:
-    """Writes into a real cache at one step's slots, the first ``TOKENS`` of page 0."""
+    """Writes into a real cache at one step's slots, the first ``TOKENS`` slots of the pool."""
 
     def __init__(self, cache):
         self.kv_cache = cache
@@ -153,7 +153,11 @@ class _StubKV:
         return self.kv_cache.layer_view(i)
 
     def write_kv(self, k, v, layer_idx=None, label=None):
-        self.kv_cache.write_tokens(layer_idx, k, v, torch.zeros(TOKENS, dtype=torch.long), torch.arange(TOKENS))
+        self.kv_cache.write_tokens(layer_idx, k, v, *self.write_target(layer_idx)[1:3])
+
+    def write_target(self, layer_idx=None, label=None):
+        flat = torch.arange(TOKENS, device=self.kv_cache.tensor.device)
+        return self.kv_cache.layer_view(layer_idx), flat // PAGE, flat % PAGE, TOKENS
 
     def opens_label(self, rid, label):
         return True
@@ -192,21 +196,59 @@ def test_qwen3s_fused_writes_take_an_fp8_cuda_pool():
     assert {"qk_norm_rope_attend", "qk_norm_rope_add"} <= fused, f"an fp8 pool fuses only {sorted(fused)}"
 
 
-def test_qwen3s_reference_stores_its_rotated_k_quantized_on_an_fp8_pool():
-    torch.manual_seed(0)
-    q, k, v = (torch.randn(TOKENS, HEADS, DIM, dtype=torch.bfloat16) * 50 for _ in range(3))
-    weights, pos_ids = (torch.rand(DIM) + 0.5, torch.rand(DIM) + 0.5), torch.arange(TOKENS)
+def test_a_fused_ops_target_carries_its_layers_scale_rows():
     fmt = _fp8(HEADS)
+    handle = _handle(_cache(fmt, HEADS, DIM))
+    _open(handle)
+    target = handle.fused_target(1, None)
+    assert torch.equal(target.k_scale, fmt.k_scale[1]) and torch.equal(target.v_scale, fmt.v_scale[1]), (
+        "the target carries another layer's scales"
+    )
+    plain = _handle(_cache(PlainKV(torch.bfloat16), HEADS, DIM))
+    _open(plain)
+    assert plain.fused_target(1, None)[4:] == (None, None), "a plain pool's target carries scales"
+
+
+def _open(handle) -> None:
+    step = SubmoduleStep(segments=(Segment(1, "main", TOKENS),), state={handle.name: ArrayStep()})
+    step.set_ctx(StepContext(request_ids=[1], graph_walk="prefill", slot=0, capture=False))
+    step.set_state_handles((handle,))
+    step.begin_calls()
+
+
+def _stored_by_qwen3s_op(device: str, k_weight: float) -> tuple[torch.Tensor, ...]:
+    """What `qk_norm_rope_attend` stores on a bf16 pool and on an fp8 pool, from the same inputs, and the fp8 bytes
+    `Fp8KV.quantize` gives for the bf16 pool's entries. ``k_weight`` scales k's norm, so a large one saturates."""
+    torch.manual_seed(0)
+    q, k = (torch.randn(TOKENS, HEADS, DIM, dtype=torch.bfloat16, device=device) * 50 for _ in range(2))
+    v = _edges(TOKENS, HEADS, DIM).to(device)
+    weights = tuple((torch.rand(DIM, device=device) + 0.5) * scale for scale in (1.0, k_weight))
+    pos_ids = torch.arange(TOKENS, device=device)
+    fmt = _fp8(HEADS, device)
     stored = {}
     for name, pool_format in (("plain", PlainKV(torch.bfloat16)), ("fp8", fmt)):
-        cache = _cache(pool_format, HEADS, DIM)
+        cache = _cache(pool_format, HEADS, DIM, device)
         handle = _handle(cache)
-        step = SubmoduleStep(segments=(Segment(1, "main", TOKENS),), state={handle.name: ArrayStep()})
-        step.set_ctx(StepContext(request_ids=[1], graph_walk="prefill", slot=0, capture=False))
-        step.set_state_handles((handle,))
-        step.begin_calls()
+        assert ("qk_norm_rope_attend" in handle.fused_ops) is (device == "cuda"), f"the {name} pool took the other path"
+        _open(handle)
         qk_norm_rope_attend(handle, 1, q.clone(), k, v, *weights, pos_ids, 1e6, 1e-6, 1e-6)
-        stored[name] = cache.layer_view(1)[0, :, :TOKENS]
-    expected = _quantized_bytes(fmt, stored["plain"][0], stored["plain"][1], 1)
-    assert torch.equal(stored["fp8"][0].view(torch.uint8), expected[0]), "K wasn't quantized as Fp8KV.quantize does"
-    assert torch.equal(stored["fp8"][1].view(torch.uint8), expected[1]), "V wasn't quantized as Fp8KV.quantize does"
+        view, page, slot, _ = handle._kv.write_target(1)
+        stored[name] = view[page, 0, slot], view[page, 1, slot]
+    expected = _quantized_bytes(fmt, *stored["plain"], 1)
+    return stored["fp8"][0].view(torch.uint8).cpu(), stored["fp8"][1].view(torch.uint8).cpu(), *expected
+
+
+def test_qwen3s_reference_stores_its_rotated_k_quantized_on_an_fp8_pool():
+    stored_k, stored_v, expected_k, expected_v = _stored_by_qwen3s_op("cpu", 1.0)
+    assert torch.equal(stored_k, expected_k), "K wasn't quantized as Fp8KV.quantize does"
+    assert torch.equal(stored_v, expected_v), "V wasn't quantized as Fp8KV.quantize does"
+
+
+@requires_fp8_cuda
+@pytest.mark.parametrize("k_weight", [1.0, 4000.0], ids=["in_range", "saturating"])
+def test_qwen3s_fused_write_stores_exactly_the_bytes_fp8kv_quantize_gives(k_weight):
+    """The kernel rounds k to its dtype before it divides, so it stores the bf16 pool's entry quantized, byte for
+    byte."""
+    stored_k, stored_v, expected_k, expected_v = _stored_by_qwen3s_op("cuda", k_weight)
+    assert torch.equal(stored_k, expected_k), f"{int((stored_k != expected_k).sum())} K bytes differ from the rule"
+    assert torch.equal(stored_v, expected_v), f"{int((stored_v != expected_v).sum())} V bytes differ from the rule"
