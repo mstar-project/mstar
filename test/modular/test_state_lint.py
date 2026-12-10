@@ -42,6 +42,7 @@ PORTED = (
     "mstar/model/glm5_next", "mstar/model/components/kda.py", "mstar/model/components/distributed/kda.py",
     "mstar/model/components/mla.py", "mstar/model/qwen3", "mstar/model/components/dspark",
     "mstar/model/components/eagle3.py", "mstar/model/components/draft_checkpoint.py", "mstar/model/deepseek_ocr",
+    "mstar/model/inkling2",
 )
 # The list only shrinks: a package leaves it when its port lands, and nothing is added to it.
 UNPORTED = (
@@ -178,6 +179,7 @@ OWN_HOOKS = {
     ("mstar/model/qwen3_5/submodules.py", "LLMSubmodule", "bind_state"): (
         "under MTP a verify step settles the GDN state and reads and writes the draft seed"
     ),
+    ("mstar/model/inkling2/submodules.py", "LLMSubmodule", "node_step"): "the conv Value's step, beside the KV cache's",
 }
 
 
