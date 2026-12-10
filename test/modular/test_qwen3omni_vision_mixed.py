@@ -115,6 +115,26 @@ def test_mixed_steps_replay_captures_of_their_own_laid_out_for_the_split(thinker
     assert len(vision) == 1 and vision[0].additional_key_info == "deepstack"
 
 
+def test_an_unchunked_deployment_captures_mixed_steps_as_far_as_vision_prefill(thinker):
+    """Chunking is off on an SP Thinker, so a mixed step can hold a whole vision prompt; its serving config
+    takes the mixed captures to the vision ladder's top rather than leaving such steps eager."""
+    from pathlib import Path
+
+    import yaml
+
+    from mstar.engine.accelerator_graph_config import apply_token_ladders
+
+    path = Path(__file__).resolve().parents[2] / "configs" / "qwen3omni_thinker_tp4_sp2.yaml"
+    ladders = yaml.safe_load(path.read_text())["prefill_token_buckets"]["Thinker"]
+    configs = thinker.get_accelerator_graph_configs(torch.device("cpu"))
+    # no budget on the node: nothing trims the ladder
+    apply_token_ladders("Thinker", configs, ladders, lambda walk, rows: None, lambda c: c.capture_batch_sizes)
+    mixed = [c for c in configs if c.capture_graph_walk == THINKER_MIXED]
+    assert len(mixed) == 2
+    for config in mixed:
+        assert config.capture_token_lengths[1][-1] == ThinkerSubmodule.PREFILL_VISION_TOKEN_BUCKETS[-1]
+
+
 def test_a_step_at_the_token_budget_has_a_capture_of_its_size(thinker):
     budget = ThinkerSubmodule.MAX_BATCH_TOKENS
     mixed = [c for c in thinker.get_accelerator_graph_configs(torch.device("cpu"))
