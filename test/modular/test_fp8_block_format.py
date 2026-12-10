@@ -12,6 +12,7 @@ from torch import nn
 from mstar.model.components import fp8_formats, fp8_linear
 from mstar.model.components.fp8_formats import FP8_BLOCK
 from mstar.model.components.quant_linear import QuantLinear
+from mstar.platforms import CudaPlatform
 from mstar.utils import dense_fp8
 from mstar.utils.fp8_block import FP8_DTYPE, dequantize_fp8_block_weight, quantize_fp8_block_weight
 
@@ -76,7 +77,7 @@ def test_quant_linear_wires_its_buffers_block_and_bias_into_the_op():
 def test_fp8_block_runs_only_where_the_cublas_probe_ran(monkeypatch, probed):
     """A 9.x GPU whose cuBLAS has no block-scaled GEMM (a cu128 torch) would run every large GEMM in w8a16."""
     device = torch.device("cuda", 0)
-    monkeypatch.setattr(dense_fp8, "reserve", lambda device: None)
+    monkeypatch.setattr(dense_fp8, "current_platform", CudaPlatform())
     monkeypatch.setitem(dense_fp8._W8A8_OK, device, probed)
     assert (FP8_BLOCK.unavailable_reason(device) is None) is probed
 

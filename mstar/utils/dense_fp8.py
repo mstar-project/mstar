@@ -56,17 +56,18 @@ def _fi_unavailable(target) -> str | None:
 
 
 def _cublas_unavailable(target) -> str | None:
-    return cublas_unavailable(target.device)
+    reserve(target.device)
+    return None if _W8A8_OK.get(target.device) else "cuBLAS's block-scaled GEMM does not run here"
 
 
 def cublas_unavailable(device: torch.device) -> str | None:
     """Why cuBLAS's block-scaled GEMM, which takes every GEMM above ``_FI_MAX_TOKENS`` tokens, doesn't run on
-    ``device``, as its probe found. None where it runs."""
+    ``device``, as its probe found. None where it runs. Unlike `reserve` it allocates no split-K counters."""
     device = _resolved(device)
-    if device.type != "cuda":
-        return f"cuBLAS's block-scaled GEMM needs a GPU, not {device.type}"
-    reserve(device)
-    return None if _W8A8_OK.get(device) else "cuBLAS's block-scaled GEMM does not run here"
+    # ROCm's devices are "cuda" too
+    if device.type != "cuda" or not current_platform.is_cuda():
+        return "cuBLAS's block-scaled GEMM needs an NVIDIA GPU"
+    return None if _w8a8_ok(device) else "cuBLAS's block-scaled GEMM does not run here"
 
 
 FP8_LINEAR = register(KernelOp(
@@ -268,7 +269,13 @@ def reserve(device: torch.device | str) -> None:
     if device.type == "cuda" and device not in _COUNTERS:
         _COUNTERS[device] = torch.zeros(_MAX_TILES, dtype=torch.int32, device=device)
         _FI_OK[device] = _probe_fi(device)
+        _w8a8_ok(device)
+
+
+def _w8a8_ok(device: torch.device) -> bool:
+    if device not in _W8A8_OK:
         _W8A8_OK[device] = _probe_w8a8(device)
+    return _W8A8_OK[device]
 
 
 def _resolved(device: torch.device | str) -> torch.device:

@@ -39,7 +39,11 @@ class Fp8BlockFormat(LinearFormat):
             )
 
     def quantize_weight(self, weight, input_amax):
+        from mstar.utils import dense_fp8
+
         del input_amax
+        # at load, outside any graph capture, as `Fp8Linear` reserves its kernels' counters
+        dense_fp8.reserve(weight.device)
         q, scale_inv = quantize_fp8_block_weight(weight, self.block)
         return {"weight": q, "weight_scale_inv": scale_inv}
 
