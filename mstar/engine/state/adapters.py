@@ -22,6 +22,7 @@ from mstar.engine.resources.attn.config import (
     BlockCausalAttentionSpec,
     CrossAttentionConfig,
     CrossAttentionSpec,
+    mla_rope_slot,
 )
 from mstar.engine.resources.attn.ragged.config import (
     RaggedAttentionConfig,
@@ -150,8 +151,9 @@ if TYPE_CHECKING:
     from mstar.model.base import LabelLayout, Model
 
 
-# A holed array writes HOLE into a rejected entry's 64-wide rope slot, the slot FlashInfer's MLA kernel takes beside
-# rank 512. Its reads pass a rope query of ones, so the entry scores 64 * HOLE and softmax takes it to zero.
+# A holed array writes HOLE into a rejected entry's 64-wide rope slot beside rank 512 (valid for both FlashInfer's
+# and AITER's MLA kernels). Its reads pass a rope query of ones, so the entry scores 64 * HOLE and softmax takes it
+# to zero.
 HOLE, HOLE_SLOT = -1.0e4, 64
 
 
@@ -1183,21 +1185,21 @@ class PagedRead(Protocol):
 
 
 class PagedLatentAttend(OpBinding):
-    """`LatentAttend` on a latent array: FlashInfer's MLA attention over the array's pool."""
+    """`LatentAttend` on a latent array: the platform's MLA attention over the array's pool."""
 
     def check(self, array: Array, key: str, read: Read) -> None:
         if not isinstance(read.mask, Causal | Selected):
             raise _no_layout(array, f"reads[{key!r}].mask must be Causal or Selected, the masks a latent read plans")
         if read.walks is not None:
-            raise _no_layout(array, f"reads[{key!r}].walks must be None, since FlashInfer's MLA plan has no walk")
+            raise _no_layout(array, f"reads[{key!r}].walks must be None, since an MLA plan has no walk")
         if not read.packed:
-            raise _no_layout(array, f"reads[{key!r}] declares packed=False, and FlashInfer's MLA kernel takes packed "
+            raise _no_layout(array, f"reads[{key!r}] declares packed=False, and MLA kernels take packed "
                                     "queries")
 
     def specs(self, array: Array, key: str, read: Read) -> list[NodeResourceSpec]:
         return [AttentionSpec(
             resource_key=key, nodes=array.nodes,
-            config=AttentionConfig(kv_cache=array.name, backend=AttnBackend.FLASHINFER_MLA, sm_scale=read.op.scale),
+            config=AttentionConfig(kv_cache=array.name, backend=AttnBackend.AUTO, sm_scale=read.op.scale),
         )]
 
     def steps(
@@ -1254,7 +1256,7 @@ class HoledLatentAttend(PagedLatentAttend):
 
 class SelectedLatentAttend(PagedLatentAttend):
     """`LatentAttend` through a `Selected` mask: DSA's attention over each row's picks, on the DSA resource of the array
-    ``of`` names, and FlashInfer's MLA plan for a step whose rows reach no more than they pick."""
+    ``of`` names, and the platform's MLA plan for a step whose rows reach no more than they pick."""
 
     def bind(self, array: Array, key: str, resources: Mapping[str, Any]) -> "_SelectedRead":
         # ``key`` is the first read on this resource, and the reads sharing it share its mask and scale
@@ -2632,7 +2634,31 @@ class LatentHandle(PagedArrayHandle):
     ):
         super().__init__(array, resources, bindings, resolved)
         self._rank, self._rope_dim = self.storage._latent(array)
+        kv_cfg = getattr(self._kv, "config", None)
+        self._rope_slot = kv_cfg.qk_rope_head_dim if kv_cfg is not None else self._rope_dim
         self._fields = {"ckv", "kpe"} if self._rope_dim else {"ckv"}
+        # staging buffers keyed by whether the step is a capture (used by NoPE padding and HoledHandle)
+        self._staging: dict[bool, torch.Tensor] = {}
+        self._zeros: dict[bool, torch.Tensor] = {}
+        # captured buffers a later capture's warm-up outgrew: a graph recorded before it may still address them
+        self._outgrown: list[torch.Tensor] = []
+
+    def _rows(self, buffers: dict[bool, torch.Tensor], rows: int, make: Callable[[int], torch.Tensor]) -> torch.Tensor:
+        held = buffers.get(self._capturing)
+        if held is None or held.shape[0] < rows:
+            if self._capturing and torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+                raise self._refusal(f"a recording of {rows} rows past the captured buffers' "
+                                    f"{0 if held is None else held.shape[0]}, and every kept graph records them at "
+                                    "one address")
+            if self._capturing and held is not None:
+                self._outgrown.append(held)
+            held = buffers[self._capturing] = make(rows)
+        return held[:rows]
+
+    def takes_fused(self, op: "StateOp") -> bool:
+        if self._rope_slot > self._rope_dim:
+            return False
+        return super().takes_fused(op)
 
     def _check_labels(self, labels: set[str], segments) -> None:
         raise self._no_layout(f"a step touches labels {sorted(labels)}, and an MLA plan holds one label")
@@ -2664,7 +2690,15 @@ class LatentHandle(PagedArrayHandle):
         if fields.keys() != self._fields:
             raise self._refusal(f"an add of fields {sorted(fields)}, and the latent entry holds {sorted(self._fields)}")
         self._record_add(layer, keep)
-        row = torch.cat([fields["ckv"], fields["kpe"]], -1) if self._rope_dim else fields["ckv"]
+        if self._rope_dim:
+            row = torch.cat([fields["ckv"], fields["kpe"]], -1)
+        elif self._rope_slot:
+            ckv = fields["ckv"]
+            width = self._rank + self._rope_slot
+            row = self._rows(self._staging, ckv.shape[0], lambda rows: ckv.new_zeros(rows, width))
+            row[:, :self._rank].copy_(ckv)
+        else:
+            row = fields["ckv"]
         self._kv.write_kv(row, None, layer_idx=self._pool_layer[layer], label=self.label)
 
     @torch.compiler.disable
@@ -2683,7 +2717,10 @@ class LatentHandle(PagedArrayHandle):
                                 f"{self._rope_dim}, which takes q_pe exactly when it holds kpe")
         self._record_read(layer)
         if q_pe is None:
-            q_pe = q.new_empty(*q.shape[:2], 0)
+            if self._rope_slot:
+                q_pe = self._rows(self._zeros, q.shape[0], lambda rows: q.new_zeros(rows, q.shape[1], self._rope_slot))
+            else:
+                q_pe = q.new_empty(*q.shape[:2], 0)
         return self._attn[layer].run(q, label=self.label, kv_cache_layer=self._views[layer], q_pe=q_pe, **mask_args)
 
 
@@ -2696,27 +2733,11 @@ class HoledHandle(LatentHandle):
         self, array: Array, resources: Mapping[str, Any], bindings: tuple[BoundOp, ...], resolved: "Resolved",
     ):
         super().__init__(array, resources, bindings, resolved)
-        # each keyed by whether the step is a capture
-        self._staging: dict[bool, torch.Tensor] = {}
         self._ones: dict[bool, torch.Tensor] = {}
-        # captured buffers a later capture's warm-up outgrew: a graph recorded before it may still address them
-        self._outgrown: list[torch.Tensor] = []
 
     def takes_fused(self, op: "StateOp") -> bool:
         """Never: no format names the rope slot, which a kept entry keeps at zero."""
         return False
-
-    def _rows(self, buffers: dict[bool, torch.Tensor], rows: int, make: Callable[[int], torch.Tensor]) -> torch.Tensor:
-        held = buffers.get(self._capturing)
-        if held is None or held.shape[0] < rows:
-            if self._capturing and torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
-                raise self._refusal(f"a recording of {rows} rows past the captured buffers' "
-                                    f"{0 if held is None else held.shape[0]}, and every kept graph records them at "
-                                    "one address")
-            if self._capturing and held is not None:
-                self._outgrown.append(held)
-            held = buffers[self._capturing] = make(rows)
-        return held[:rows]
 
     @torch.compiler.disable
     def add(self, layer: int | torch.Tensor, *, keep: bool | None = None, **fields: torch.Tensor) -> None:
@@ -3961,7 +3982,7 @@ class PagedCrossStorage(PagedStorage):
 
 
 class LatentStorage(PagedStorage):
-    """An append-only array of MLA latents, in a pool of KV pages in FlashInfer's MLA layout, one row per token."""
+    """An append-only array of MLA latents, in a pool of KV pages in the MLA layout, one row per token."""
 
     handle_class = LatentHandle
 
@@ -3980,9 +4001,10 @@ class LatentStorage(PagedStorage):
 
     def _pool_config(self, array: Array, geometry: tuple, q_heads: int | None) -> PagedKVConfig:
         rank, rope_dim, dtype = geometry
+        rope_slot = mla_rope_slot(rope_dim)
         return PagedKVConfig(
-            num_layers=len(array.layers), num_qo_heads=q_heads, num_kv_heads=1, head_dim=rank + rope_dim,
-            max_seq_len=array.max_len, layout=KVLayout.MLA, kv_lora_rank=rank, qk_rope_head_dim=rope_dim,
+            num_layers=len(array.layers), num_qo_heads=q_heads, num_kv_heads=1, head_dim=rank + rope_slot,
+            max_seq_len=array.max_len, layout=KVLayout.MLA, kv_lora_rank=rank, qk_rope_head_dim=rope_slot,
             dtype=dtype, lookahead=array.lookahead or 0,
         )
 

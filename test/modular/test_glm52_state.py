@@ -69,7 +69,7 @@ def _main_specs(model: Glm52Model) -> list:
             max_seq_len=model.context_limit(), num_qo_heads=cfg.num_attention_heads, layout=KVLayout.MLA,
             kv_lora_rank=cfg.kv_lora_rank, qk_rope_head_dim=cfg.qk_rope_head_dim,
         )
-        attn = AttentionConfig(kv_cache="kv", backend=AttnBackend.FLASHINFER_MLA, sm_scale=cfg.softmax_scale)
+        attn = AttentionConfig(kv_cache="kv", backend=AttnBackend.AUTO, sm_scale=cfg.softmax_scale)
     else:
         kv = PagedKVConfig(
             num_layers=num_kv_layers, num_kv_heads=cfg.num_attention_heads, head_dim=cfg.padded_head_dim,

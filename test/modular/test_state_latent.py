@@ -53,6 +53,7 @@ class _StubLatentKV:
     """Holds real MLA pages per layer and records writes instead of touching a plan."""
 
     def __init__(self, width=RANK + ROPE):
+        self.config = SimpleNamespace(qk_rope_head_dim=width - RANK)
         self.pages = torch.zeros(LAYERS, SLOTS, width)
         self.writes = []
 
@@ -165,8 +166,21 @@ def test_a_latent_array_builds_the_mla_pool_and_attention_glm_writes():
         layout=KVLayout.MLA, kv_lora_rank=RANK, qk_rope_head_dim=ROPE,
     )), "the pool should be the MLA config GLM-5.2 writes by hand"
     assert specs["attn"] == AttentionSpec(resource_key="attn", nodes=frozenset({"LLM"}), config=AttentionConfig(
-        kv_cache="kv", backend=AttnBackend.FLASHINFER_MLA, sm_scale=SCALE,
-    )), "the read should run FlashInfer's MLA attention at the declared scale"
+        kv_cache="kv", backend=AttnBackend.AUTO, sm_scale=SCALE,
+    )), "the read should select the platform's MLA backend at the declared scale"
+
+
+def test_a_nope_latent_pads_zero_rope_slot_when_pool_has_one():
+    kv = _StubLatentKV(RANK + 16)
+    attn = _StubMLA()
+    h = _handle(_latent(rope_dim=0), kv=kv, attn=attn)
+    _begin(h)
+    ckv = torch.randn(TOKENS, RANK)
+    h.add(0, ckv=ckv)
+    assert torch.equal(kv.pages[0, :TOKENS, :RANK], ckv)
+    assert torch.all(kv.pages[0, :TOKENS, RANK:] == 0)
+    h.read(0, torch.randn(TOKENS, HEADS, RANK))
+    assert attn.runs == [("main", torch.Size([TOKENS, HEADS, 16]))]
 
 
 def test_a_latent_s_dtype_is_its_pool_s():

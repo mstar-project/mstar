@@ -85,6 +85,24 @@ def test_the_resource_plans_this_ranks_query_heads():
     assert _manager(world_size=2).num_heads == HEADS // 2
 
 
+def test_dsa_build_refused_on_rocm_and_allowed_on_cuda(monkeypatch):
+    """DSA's FlashInfer sparse MLA kernels are NVIDIA-only: ROCm GPU builds are refused cleanly."""
+    from mstar import platforms
+    from mstar.engine.resources.attn import flashinfer_mla
+    from mstar.platforms import CudaPlatform, RocmPlatform
+
+    monkeypatch.setattr(flashinfer_mla, "_flashinfer_at_least", lambda version: True)
+    monkeypatch.setattr(platforms, "resolve_platform", RocmPlatform)
+    with pytest.raises(RuntimeError, match="not supported on ROCm.*FlashInfer sparse MLA"):
+        _manager(device="cuda")
+    # CPU stand-ins still build on a ROCm host
+    assert isinstance(_manager(device="cpu"), DSAManager)
+
+    monkeypatch.setattr(platforms, "resolve_platform", CudaPlatform)
+    mgr = _manager(device="cuda")
+    assert isinstance(mgr, DSAManager) and mgr._device == torch.device("cuda")
+
+
 @pytest.mark.parametrize("kpool, width, head_dim", [
     (1, 3 * D, D),      # kpool 1: a row is one key
     (4, D, D),          # kpool 4: [key | gate | pool key]
