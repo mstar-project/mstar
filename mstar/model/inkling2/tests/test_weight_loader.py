@@ -10,8 +10,15 @@ from mstar.model.components.linear import FusedColumnLinear
 from mstar.model.components.moe import FusedExperts
 from mstar.model.inkling2.weight_loader import detect_expert_formats, load_inkling2_weights
 
-H, Q, KV, HEADS, REL, E, INTER = 64, 32, 16, 4, 8, 2, 32
+H, Q, KV, HEADS, REL, E, INTER, RANK = 64, 32, 16, 4, 8, 2, 32, 8
 PREFIX = "model.llm.layers.0."
+
+
+class _Gate(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.down_proj = nn.Linear(2 * H, RANK, bias=False)
+        self.up_proj = FusedColumnLinear(RANK, {"forget": H, "gain": H})
 
 
 class _Attn(nn.Module):
@@ -33,6 +40,7 @@ class _Layer(nn.Module):
         super().__init__()
         self.attn = _Attn()
         self.experts = _Experts()
+        self.gates = nn.ModuleDict({"q": _Gate()})
 
 
 class _Model(nn.Module):
@@ -59,6 +67,11 @@ def _checkpoint(tmp_path, drop: str | None = None):
     w2, s2 = _mxfp8(H, INTER, 0.25)
     tensors |= {f"{PREFIX}mlp.experts.w13_weight": w13, f"{PREFIX}mlp.experts.w13_weight_scale": s13,
                 f"{PREFIX}mlp.experts.w2_weight": w2, f"{PREFIX}mlp.experts.w2_weight_scale": s2}
+    tensors |= {
+        f"{PREFIX}controllers.attn.down_weight": torch.randn(RANK, 2 * H),
+        f"{PREFIX}controllers.attn.forget_weight": torch.randn(H, RANK),
+        f"{PREFIX}controllers.attn.gain_weight": torch.randn(H, RANK),
+    }
     if drop:
         tensors.pop(f"{PREFIX}attn.{drop}.weight")
     # every other tensor in the second file: an expert's codes and its scales apart
@@ -78,9 +91,16 @@ def test_a_checkpoint_in_two_files_fills_the_fused_shards_and_the_experts(tmp_pa
     torch.testing.assert_close(attn.query_proj.weight.data, want_query)
     want_kv = torch.cat([tensors[f"{PREFIX}attn.{n}.weight"] for n in ("wk_dv", "wv_dv")])
     torch.testing.assert_close(attn.kv_proj.weight.data, want_kv)
+    want_gate_up = torch.cat([
+        tensors[f"{PREFIX}controllers.attn.forget_weight"],
+        tensors[f"{PREFIX}controllers.attn.gain_weight"],
+    ])
+    torch.testing.assert_close(model.model.layers[0].gates["q"].up_proj.weight.data, want_gate_up)
     experts = model.model.layers[0].experts
     assert torch.all(experts.gate_up_proj == 0.5) and torch.all(experts.down_proj == 0.25)
     assert "model.layers.0.attn.query_proj.weight:sink" in filled
+    assert "model.layers.0.gates.q.up_proj.weight:forget" in filled
+    assert "model.layers.0.gates.q.up_proj.weight:gain" in filled
 
 
 def test_a_missing_shard_is_an_error(tmp_path):

@@ -62,7 +62,7 @@ logger = logging.getLogger(__name__)
 # the checkpoint), the routers, and the message gates' output projections, which take an fp32 input; and the
 # decode convolutions' folded taps (`StaticConv.finalize`), which the prompt steps compute in fp32
 _FP32_MODULES = ("*.attention_input", "*.mlp_input", "*.final_input", "*.message_input", "*.router",
-                 "*.forget_proj", "*.gain_proj", "*.folded")
+                 "*.gates.*.up_proj", "*.folded")
 
 
 class Inkling2Model(DeclaredDecoderModel):
@@ -110,10 +110,7 @@ class Inkling2Model(DeclaredDecoderModel):
             Value(
                 SCONV, nodes={"LLM"}, layers=frozenset(range(c.num_visits)),
                 entry=Entry({
-                    "k": TensorType((kv_channels, conv), dtype=torch.float32),
-                    "v": TensorType((kv_channels, conv), dtype=torch.float32),
-                    "attn": TensorType((c.hidden_size, conv), dtype=torch.float32),
-                    "mlp": TensorType((c.hidden_size, conv), dtype=torch.float32),
+                    "state": TensorType((2 * kv_channels + 2 * c.hidden_size, conv), dtype=torch.float32),
                 }),
             ),
             Sampler(
@@ -219,8 +216,9 @@ class Inkling2Model(DeclaredDecoderModel):
         load_inkling2_weights(model, weights_dir, device=device)
         from mstar.model.inkling2.components.language_model import StaticConv
 
+        topk_kernel = torch.device(device).type == "cuda"
         for layer in model.model.layers:
-            layer.router.finalize_weights()
+            layer.router.finalize_weights(topk_kernel=topk_kernel)
         for module in model.modules():
             if isinstance(module, StaticConv):
                 module.finalize()

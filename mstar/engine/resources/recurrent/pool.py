@@ -141,8 +141,9 @@ class RecurrentAddressing:
     # keeps no snapshots.
     snapshots: Sequence[SnapshotTarget] = ()
     snapshot_every: int = 0
-    # scatter_'s int64 copy of slot_indices, keyed by whether a graph capture made it
+    # scatter_'s int64 copy of slot_indices and gather's ~has_state, keyed by whether a graph capture made them
     scatter_index: dict[bool, torch.Tensor] = field(default_factory=dict, compare=False, repr=False)
+    fresh_mask: dict[bool, torch.Tensor] = field(default_factory=dict, compare=False, repr=False)
 
 
 class RecurrentStatePool(Resource):
@@ -364,7 +365,13 @@ class RecurrentStatePool(Resource):
         # select a replay's fresh rows need.
         if rows.every_row_has_state:
             return out
-        fresh = ~rows.has_state[: rows.num_rows].view(-1, *(1,) * (out.dim() - 1))
+        # ~has_state once per step, not per block and layer. A capture records its own
+        # mask, so a replay recomputes it from that replay's plan.
+        capturing = torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+        fresh = rows.fresh_mask.get(capturing)
+        if fresh is None:
+            fresh = rows.fresh_mask[capturing] = ~rows.has_state[: rows.num_rows]
+        fresh = fresh.view(-1, *(1,) * (out.dim() - 1))
         start = None if self._start is None else self._start.get((name, layer_idx))
         return torch.where(fresh, 0 if start is None else start, out)
 
@@ -1306,8 +1313,9 @@ class RecurrentStatePool(Resource):
             memo = self._addressing_memo.get(label)
             if memo is not None and memo[0] == memo_key:
                 if self._holds_staged(label, memo[3], ctx):
-                    # a capture records its own cast of the index (`scatter_`)
+                    # a capture records its own cast of the index (`scatter_`) and fresh mask (`gather`)
                     memo[3].scatter_index.pop(True, None)
+                    memo[3].fresh_mask.pop(True, None)
                     return memo[3]
                 return self._stage_memoized(label, segments, ctx, *memo[:3])
         else:

@@ -31,6 +31,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from mstar.engine.state import add_read, at_last_token, positions
+from mstar.model.components.decoder_layer import eager_frame
 from mstar.model.components.linear import FusedColumnLinear
 from mstar.model.components.moe import FusedExperts, NoAuxTcRouter
 from mstar.model.components.norm import RMSNorm, rms_norm_no_weight
@@ -41,6 +42,19 @@ from mstar.utils.causal_conv1d import causal_conv1d_update
 def _rms(x: torch.Tensor, eps: float) -> torch.Tensor:
     """Unweighted RMS norm in fp32, the reference's ``UnweightedRMSNorm`` on an fp32 input."""
     return rms_norm_no_weight(x.float(), eps)
+
+
+def _rms_norm_cast(
+    x: torch.Tensor, weight: torch.Tensor, eps: float, out_dtype: torch.dtype,
+) -> torch.Tensor:
+    """Traceable fp32 RMSNorm cast to ``out_dtype`` (exact ``_rms_norm_portable`` math, fusable by Inductor)."""
+    xf = x.float()
+    variance = xf.pow(2).mean(dim=-1, keepdim=True)
+    return (xf * torch.rsqrt(variance + eps) * weight.float()).to(out_dtype)
+
+
+def _log_scale(pos: torch.Tensor, alpha: float, n_floor: int) -> torch.Tensor:
+    return 1.0 + alpha * torch.log(((pos + 1) / n_floor).clamp(min=1.0))
 
 
 def _l2_clip(x: torch.Tensor, threshold: float) -> torch.Tensor:
@@ -55,20 +69,22 @@ def _softcap(x: torch.Tensor, cap: float) -> torch.Tensor:
 
 
 class StateMix(nn.Module):
-    """Each query's softmax mix of the normed states, fp32 ``(tokens, queries, hidden)``. One instance serves
-    every residual, and the engine compiles it as a region (``LLMSubmodule.compile_regions``): it takes the
-    states stacked and the queries as a plain tensor, so how many there are is a dynamic size rather than a
-    recompile."""
+    """Each query's softmax mix of the pre-normed block states and ``partial``, fp32 ``(tokens, queries, hidden)``."""
 
-    def forward(self, query: torch.Tensor, stacked: torch.Tensor) -> torch.Tensor:
-        stacked = _rms(stacked, 1e-6)  # (tokens, n, hidden)
-        scores = torch.einsum("tnh,qh->tqn", stacked, query.float()) * stacked.shape[-1] ** -0.5
-        weights = scores.softmax(dim=-1, dtype=torch.float32)
-        return torch.einsum("tqn,tnh->tqh", weights, stacked)
+    def forward(
+        self, query: torch.Tensor, normed_blocks: torch.Tensor, partial: torch.Tensor,
+    ) -> torch.Tensor:
+        q = query.float()
+        scale = partial.shape[-1] ** -0.5
+        p = _rms(partial, 1e-6)  # (tokens, hidden) fp32
+        block_scores = torch.einsum("tbh,qh->tqb", normed_blocks, q) * scale
+        partial_scores = torch.einsum("th,qh->tq", p, q).unsqueeze(-1) * scale
+        weights = torch.cat([block_scores, partial_scores], dim=-1).softmax(dim=-1, dtype=torch.float32)
+        return torch.einsum("tqb,tbh->tqh", weights[..., :-1], normed_blocks) + weights[..., -1:] * p[:, None, :]
 
 
 class AttnResidual(nn.Module):
-    """``queries`` learned queries attending over the normed block states and the partial sum: one fp32
+    """``queries`` learned queries attending over the pre-normed block states and the partial sum: one fp32
     output per query, each a softmax mix of the normed states."""
 
     def __init__(self, hidden_size: int, mix: StateMix, queries: int = 1):
@@ -76,21 +92,23 @@ class AttnResidual(nn.Module):
         self.query = nn.Parameter(torch.zeros(queries, hidden_size))
         self.mix = mix
 
-    def forward(self, block_states: list[torch.Tensor], partial: torch.Tensor) -> tuple[torch.Tensor, ...]:
-        return self.mix(self.query.detach(), torch.stack([*block_states, partial], dim=-2)).unbind(1)
+    def forward(self, normed_blocks: torch.Tensor, partial: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        return self.mix(self.query.detach(), normed_blocks, partial).unbind(1)
 
 
 class MessageResidual(nn.Module):
-    """The four messages (query, key, value, MLP) each core layer takes from the previous pass: its last
-    block state and its output, mixed by four learned queries per core layer."""
+    """The four messages (query, key, value, MLP) every core layer takes from the previous pass: its last
+    block states and its output, mixed in one batched call ``(num_loop_layers, 4, tokens, hidden)``."""
 
     def __init__(self, num_loop_layers: int, hidden_size: int, mix: StateMix):
         super().__init__()
         self.query = nn.Parameter(torch.zeros(num_loop_layers, 4, hidden_size))
         self.mix = mix
 
-    def forward(self, block_states: list[torch.Tensor], output: torch.Tensor, loop_layer: int):
-        return self.mix(self.query[loop_layer].detach(), torch.stack([*block_states, output], dim=-2)).unbind(1)
+    def forward(self, normed_blocks: torch.Tensor, output: torch.Tensor) -> torch.Tensor:
+        q = self.query.detach().reshape(-1, self.query.shape[-1])
+        mixed = self.mix(q, normed_blocks, output)  # (tokens, num_loop_layers * 4, hidden)
+        return mixed.view(output.shape[0], self.query.shape[0], 4, -1).permute(1, 2, 0, 3).contiguous()
 
 
 class MessageGate(nn.Module):
@@ -100,30 +118,28 @@ class MessageGate(nn.Module):
     def __init__(self, hidden_size: int, rank: int, eps: float):
         super().__init__()
         self.down_proj = nn.Linear(2 * hidden_size, rank, bias=False)
-        self.forget_proj = nn.Linear(rank, hidden_size, bias=False)
-        self.gain_proj = nn.Linear(rank, hidden_size, bias=False)
+        self.up_proj = FusedColumnLinear(rank, {"forget": hidden_size, "gain": hidden_size})
         self.eps = eps
 
     def forward(self, x: torch.Tensor, message: torch.Tensor) -> torch.Tensor:
         x, message = x.float(), message.float()
         g = torch.cat([_rms(x, self.eps), _rms(message, self.eps)], dim=-1)
         g = self.down_proj(g.to(self.down_proj.weight.dtype)).float()
-        forget = torch.tanh(self.forget_proj(g.to(self.forget_proj.weight.dtype)).float())
-        gain = torch.tanh(self.gain_proj(g.to(self.gain_proj.weight.dtype)).float())
+        forget, gain = torch.tanh(self.up_proj(g.to(self.up_proj.weight.dtype)).float()).chunk(2, dim=-1)
         return (1 - forget) * x + gain * message
 
 
 class ConvIndex(NamedTuple):
     """Where a step's convolutions read, into ``cat(state rows, tokens)``: each token's window, lag ``j``
-    at column ``j``, and each row's new state, oldest first. Built once a step (`conv_index`). A decode step
-    (one token a row) also carries each row's index into its states, which the static convolutions' kernel
-    takes (`StaticConv`)."""
+    at column ``j``, and each row's new state, oldest first. Built once a prefill/mixed step (`conv_index`).
+    A decode step (one token a row) skips `conv_index` and carries only each row's index into its states."""
 
-    window: torch.Tensor  # (tokens, kernel)
-    state: torch.Tensor  # (rows, kernel - 1)
+    window: torch.Tensor | None = None  # (tokens, kernel), None on decode
+    state: torch.Tensor | None = None  # (rows, kernel - 1), None on decode
     decode_rows: torch.Tensor | None = None  # (rows,) int32, a decode step's
 
 
+@eager_frame
 def conv_index(cu_seqlens: torch.Tensor, num_tokens: int, kernel: int) -> ConvIndex:
     """`ConvIndex` for packed rows ``cu_seqlens`` (rows + 1,) and ``num_tokens`` tokens, which may pass
     the rows' last (a bucket's padding, whose windows read tokens and whose outputs go unread)."""
@@ -174,11 +190,11 @@ class StaticConv(nn.Module):
 
     def forward(self, x: torch.Tensor, state: torch.Tensor, idx: ConvIndex) -> tuple[torch.Tensor, torch.Tensor]:
         if idx.decode_rows is not None:
-            # in fp32, the states' dtype, which the kernel computes in; it shifts each row's state in place. Every
-            # row is the step's own (no slot 0 to skip as the kernel's null block)
+            # the kernel reads x directly, computes and shifts each row's fp32 state in place, and writes x.dtype.
+            # Every row is the step's own (no slot 0 to skip as the kernel's null block)
             out = causal_conv1d_update(x, state, self.folded, conv_state_indices=idx.decode_rows,
                                        null_block_id=None)
-            return out.to(x.dtype), state
+            return out, state
         xf = x.float()
         windows, new_state = _windows(xf, state, idx)
         # the checkpoint's tap k multiplies the input kernel - 1 - k back
@@ -203,7 +219,12 @@ class DynamicConv(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         tokens, channels = x.shape
         xf = x.float()
-        windows, new_state = _windows(xf, state, idx)
+        if idx.decode_rows is not None:
+            # decode has one token per row (T == rows): lag 0 is xf, lags 1..K-1 are state newest-first
+            windows = torch.cat([xf.unsqueeze(1), state.flip(-1).transpose(1, 2)], dim=1)
+            new_state = torch.cat([state[:, :, 1:], xf.unsqueeze(-1)], dim=-1)
+        else:
+            windows, new_state = _windows(xf, state, idx)
         # (tokens, heads, kernel) -> (tokens, kernel, heads, 1), beside the static taps (kernel, heads, head_dim)
         dynamic = self.weight_proj(dynamic_input).float().view(tokens, self.heads, self.kernel).transpose(1, 2)
         weights = self.static_weight.float().view(self.kernel, self.heads, -1) + dynamic[..., None]
@@ -258,10 +279,11 @@ class Inkling2Attention(nn.Module):
             out = (out.float() * step.log_scale[: out.shape[0], None, None]).to(x.dtype)
         return out
 
-    def forward(
-        self, xq: torch.Tensor, xk: torch.Tensor, xv: torch.Tensor, visit: int, k_state: torch.Tensor,
+    def project(
+        self, xq: torch.Tensor, xk: torch.Tensor, xv: torch.Tensor, k_state: torch.Tensor,
         v_state: torch.Tensor, step: StepInputs,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
+               torch.Tensor, torch.Tensor]:
         tokens = xq.shape[0]
         q_x, rel_x, sinks, gate_x = self.query_proj(xq).split(self.query_split, dim=-1)
         if xk is xv:
@@ -280,10 +302,19 @@ class Inkling2Attention(nn.Module):
         v = _rms(v.view(tokens, self.kv_heads, self.head_dim), self.eps).to(xv.dtype)
         # the distance bias as its two factors, rel @ rel_logits, which the read adds after the softmax scale
         rel = self._scaled_clip(rel_x.view(tokens, self.heads, -1), self.rel_scale, self.rel_clip, step)
-        out = add_read(self.kv, visit, q, k=k, v=v, bias_query=rel, bias_table=self.rel_logits, sinks=sinks)
+        return q, k, v, rel, sinks, gate_x, k_state, v_state
+
+    def finish(self, attn_out: torch.Tensor, gate_x: torch.Tensor, out_dtype: torch.dtype) -> torch.Tensor:
         gate = torch.sigmoid(gate_x.float())
-        out = (out.reshape(tokens, -1).float() * gate).to(xq.dtype)
-        return self.o_proj(out), k_state, v_state
+        out = (attn_out.reshape(attn_out.shape[0], -1).float() * gate).to(out_dtype)
+        return self.o_proj(out)
+
+
+@torch.compiler.disable
+def _mark_dynamic(*tensors: torch.Tensor | None, dim: int = 0) -> None:
+    for tensor in tensors:
+        if tensor is not None:
+            torch._dynamo.maybe_mark_dynamic(tensor, dim)
 
 
 class Inkling2DecoderLayer(nn.Module):
@@ -299,6 +330,7 @@ class Inkling2DecoderLayer(nn.Module):
         self.layer = layer
         self.full = not c.is_sliding(layer)
         self.boundary = c.is_block_boundary(layer)
+        self.eps = c.rms_norm_eps
         self.attention_input = AttnResidual(c.hidden_size, mix, 3 if self.full else 1) if layer > 0 else None
         self.mlp_input = AttnResidual(c.hidden_size, mix)
         self.attn = Inkling2Attention(c, layer)
@@ -329,42 +361,137 @@ class Inkling2DecoderLayer(nn.Module):
     def bind_state(self, handles) -> None:
         self.sconv = handles[SCONV]
 
-    def _inputs(self, x: torch.Tensor, block_states: list[torch.Tensor], messages) -> tuple[torch.Tensor, ...]:
+    def _inputs(
+        self, x: torch.Tensor, normed_blocks: torch.Tensor, messages: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """The query, key and value inputs, bf16."""
         dt = x.dtype
         if self.full:
-            xq, xk, xv = self.attention_input(block_states, x)
+            xq, xk, xv = self.attention_input(normed_blocks, x)
             if messages is not None:
-                xq, xk, xv = (self.gates[n](t, m) for n, t, m in zip("qkv", (xq, xk, xv), messages[:3], strict=True))
-            return self.q_input_norm(xq).to(dt), self.k_input_norm(xk).to(dt), self.v_input_norm(xv).to(dt)
-        h = x if self.attention_input is None else self.attention_input(block_states, x)[0]
+                xq = self.gates["q"](xq, messages[0])
+                xk = self.gates["k"](xk, messages[1])
+                xv = self.gates["v"](xv, messages[2])
+            return (
+                _rms_norm_cast(xq, self.q_input_norm.weight, self.eps, dt),
+                _rms_norm_cast(xk, self.k_input_norm.weight, self.eps, dt),
+                _rms_norm_cast(xv, self.v_input_norm.weight, self.eps, dt),
+            )
+        h = x if self.attention_input is None else self.attention_input(normed_blocks, x)[0]
         if messages is None:
-            shared = self.input_norm(h).to(dt)
+            shared = _rms_norm_cast(h, self.input_norm.weight, self.eps, dt)
             return shared, shared, shared
-        return tuple(self.input_norm(self.gates[n](h, m)).to(dt) for n, m in zip("qkv", messages[:3], strict=True))
+        w = self.input_norm.weight
+        return (
+            _rms_norm_cast(self.gates["q"](h, messages[0]), w, self.eps, dt),
+            _rms_norm_cast(self.gates["k"](h, messages[1]), w, self.eps, dt),
+            _rms_norm_cast(self.gates["v"](h, messages[2]), w, self.eps, dt),
+        )
 
-    def forward(
-        self, x: torch.Tensor, block_states: list[torch.Tensor], messages, visit: int, step: StepInputs,
-    ) -> torch.Tensor:
+    def _pre_attn_body(
+        self, x: torch.Tensor, normed_blocks: torch.Tensor, messages: torch.Tensor | None,
+        state: torch.Tensor, step: StepInputs,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
+               torch.Tensor | None, torch.Tensor | None]:
+        xq, xk, xv = self._inputs(x, normed_blocks, messages)
+        kv = self.attn.kv_dim
+        k_in, v_in = state[:, :kv], state[:, kv : 2 * kv]
+        q, k, v, rel, sinks, gate_x, k_out, v_out = self.attn.project(xq, xk, xv, k_in, v_in, step)
+        if step.conv.decode_rows is not None:
+            if self.full:
+                k_in.copy_(k_out)
+                v_in.copy_(v_out)
+            return q, k, v, rel, sinks, gate_x, None, None
+        return q, k, v, rel, sinks, gate_x, k_out, v_out
+
+    # Distinct code objects so Dynamo caches full vs sliding pre-attn and gated vs ungated post-attn
+    # independently without cross-guarding `self.full` or `messages is None` on one shared frame.
+    def _pre_attn_full(
+        self, x: torch.Tensor, normed_blocks: torch.Tensor, messages: torch.Tensor | None,
+        state: torch.Tensor, step: StepInputs,
+    ):
+        return self._pre_attn_body(x, normed_blocks, messages, state, step)
+
+    def _pre_attn_sliding(
+        self, x: torch.Tensor, normed_blocks: torch.Tensor, messages: torch.Tensor | None,
+        state: torch.Tensor, step: StepInputs,
+    ):
+        return self._pre_attn_body(x, normed_blocks, messages, state, step)
+
+    def _post_attn_body(
+        self, x: torch.Tensor, attn: torch.Tensor, gate_x: torch.Tensor, normed_blocks: torch.Tensor,
+        messages: torch.Tensor | None, state: torch.Tensor, step: StepInputs,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
         dt = x.dtype
-        state = self.sconv.read(visit).fields
-        xq, xk, xv = self._inputs(x, block_states, messages)
-        attn, k_state, v_state = self.attn(xq, xk, xv, visit, state["k"], state["v"], step)
-        attn, attn_state = self.attn_conv(attn, state["attn"], step.conv)
+        attn = self.attn.finish(attn, gate_x, dt)
+        kv = self.attn.kv_dim
+        attn_in = state[:, 2 * kv : 2 * kv + x.shape[-1]]
+        attn, attn_out = self.attn_conv(attn, attn_in, step.conv)
         residual = h = attn.float()
         if self.boundary:
-            block_states = [*block_states, x]
+            normed_blocks = torch.cat([normed_blocks, _rms(x, 1e-6).unsqueeze(1)], dim=1)
         else:
             residual = h = x.float() + h
-        m = self.mlp_input(block_states, h)[0]
+        m = self.mlp_input(normed_blocks, h)[0]
         if messages is not None:
             m = self.gates["mlp"](m, messages[3])
-        m = self.post_attention_norm(m).to(dt)
+        m = _rms_norm_cast(m, self.post_attention_norm.weight, self.eps, dt)
         weights, experts, _ = self.router(m)
+        attn_ret = None if step.conv.decode_rows is not None else attn_out
+        return residual, normed_blocks, m, weights, experts, attn_ret
+
+    def _post_attn_to_router(
+        self, x: torch.Tensor, attn: torch.Tensor, gate_x: torch.Tensor, normed_blocks: torch.Tensor,
+        state: torch.Tensor, step: StepInputs,
+    ):
+        return self._post_attn_body(x, attn, gate_x, normed_blocks, None, state, step)
+
+    def _post_attn_to_router_gated(
+        self, x: torch.Tensor, attn: torch.Tensor, gate_x: torch.Tensor, normed_blocks: torch.Tensor,
+        messages: torch.Tensor, state: torch.Tensor, step: StepInputs,
+    ):
+        return self._post_attn_body(x, attn, gate_x, normed_blocks, messages, state, step)
+
+    def _post_moe(
+        self, residual: torch.Tensor, moe: torch.Tensor, state: torch.Tensor,
+        k_state: torch.Tensor | None, v_state: torch.Tensor | None, attn_state: torch.Tensor | None,
+        step: StepInputs,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        kv = self.attn.kv_dim
+        mlp_in = state[:, 2 * kv + moe.shape[-1] :]
+        moe, mlp_out = self.mlp_conv(moe, mlp_in, step.conv)
+        out = (residual + moe.float()).to(moe.dtype)
+        if step.conv.decode_rows is not None:
+            return out, None
+        return out, torch.cat([k_state, v_state, attn_state, mlp_out], dim=1)
+
+    @eager_frame
+    def forward(
+        self, x: torch.Tensor, normed_blocks: torch.Tensor, messages: torch.Tensor | None,
+        visit: int, step: StepInputs,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        state = self.sconv.read(visit).fields["state"]
+        _mark_dynamic(normed_blocks, dim=1)
+        _mark_dynamic(x, normed_blocks, state, dim=0)
+        _mark_dynamic(messages, dim=1)
+        pre_attn = self._pre_attn_full if self.full else self._pre_attn_sliding
+        q, k, v, rel, sinks, gate_x, k_state, v_state = pre_attn(x, normed_blocks, messages, state, step)
+        attn = add_read(self.attn.kv, visit, q, k=k, v=v, bias_query=rel, bias_table=self.attn.rel_logits, sinks=sinks)
+        _mark_dynamic(attn, gate_x, dim=0)
+        if messages is None:
+            residual, normed_blocks, m, weights, experts, attn_state = self._post_attn_to_router(
+                x, attn, gate_x, normed_blocks, state, step,
+            )
+        else:
+            residual, normed_blocks, m, weights, experts, attn_state = self._post_attn_to_router_gated(
+                x, attn, gate_x, normed_blocks, messages, state, step,
+            )
+        _mark_dynamic(m, weights, experts, dim=0)
         moe = self.experts(m, weights, experts)
-        moe, mlp_state = self.mlp_conv(moe, state["mlp"], step.conv)
-        self.sconv.write(visit, k=k_state, v=v_state, attn=attn_state, mlp=mlp_state)
-        return (residual + moe.float()).to(dt)
+        _mark_dynamic(residual, moe, k_state, v_state, attn_state, dim=0)
+        out, new_state = self._post_moe(residual, moe, state, k_state, v_state, attn_state, step)
+        self.sconv.write(visit, state=state if new_state is None else new_state)
+        return out, normed_blocks
 
 
 class Inkling2TextModel(nn.Module):
@@ -386,33 +513,43 @@ class Inkling2TextModel(nn.Module):
     def embed(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_norm(self.embed_tokens(input_ids))
 
-    def _run(self, layers, h, block_states, step, loop_pass=0, previous=None):
-        """``layers`` from ``h``, appending each block boundary's input to ``block_states``; on a later pass
-        each core layer takes its messages from ``previous`` (the last pass's last block states, output)."""
+    def _finish(self, normed_blocks: torch.Tensor, h: torch.Tensor, out_dtype: torch.dtype) -> torch.Tensor:
+        return _rms_norm_cast(self.final_input(normed_blocks, h)[0], self.norm.weight, self.norm.variance_epsilon,
+                              out_dtype)
+
+    @eager_frame
+    def _run(self, layers, h, normed_blocks, step, loop_pass=0, all_messages=None):
+        """``layers`` from ``h``; each boundary layer appends its normed input to ``normed_blocks``, and on a
+        later pass each core layer slices its 4 messages from the pass's batched ``all_messages``."""
         c = self.config
         for layer in layers:
-            messages = None
-            if previous is not None:
-                messages = self.message_input(*previous, layer - c.core_start)
-            out = self.layers[layer](h, block_states, messages, c.visit(layer, loop_pass), step)
-            if c.is_block_boundary(layer):
-                block_states = [*block_states, h]
-            h = out
-        return h, block_states
+            messages = None if all_messages is None else all_messages[layer - c.core_start]
+            h, normed_blocks = self.layers[layer](
+                h, normed_blocks, messages, c.visit(layer, loop_pass), step,
+            )
+        return h, normed_blocks
 
+    @eager_frame
     def forward(self, embeds: torch.Tensor, step: StepInputs) -> torch.Tensor:
         c = self.config
-        h, block_states = self._run(range(c.core_start), embeds, [], step)
-        start_h, start_states = h, block_states
+        _mark_dynamic(embeds, step.log_scale, step.conv.decode_rows, step.conv.window, step.conv.state, dim=0)
+        normed_blocks = embeds.new_empty((embeds.shape[0], 0, embeds.shape[1]), dtype=torch.float32)
+        h, normed_blocks = self._run(range(c.core_start), embeds, normed_blocks, step)
+        start_h, start_normed = h, normed_blocks
+        start_blocks = start_normed.shape[1]
         core = range(c.core_start, c.core_end)
-        h, block_states = self._run(core, h, block_states, step)
+        h, normed_blocks = self._run(core, h, normed_blocks, step)
         for loop_pass in range(1, c.num_passes):
             # the pass's blocks past its first, which restates the input to the core
-            previous = (block_states[len(start_states) + 1:], h)
-            h, block_states = self._run(core, start_h, start_states, step, loop_pass, previous)
-        h, block_states = self._run(range(c.core_end, c.num_hidden_layers), h, block_states, step)
-        h = self.final_input(block_states, h)[0]
-        return self.norm(h).to(embeds.dtype)
+            prev_blocks = normed_blocks[:, start_blocks + 1 :]
+            _mark_dynamic(prev_blocks, dim=1)
+            _mark_dynamic(prev_blocks, h, dim=0)
+            all_messages = self.message_input(prev_blocks, h)
+            h, normed_blocks = self._run(core, start_h, start_normed, step, loop_pass, all_messages)
+        h, normed_blocks = self._run(range(c.core_end, c.num_hidden_layers), h, normed_blocks, step)
+        _mark_dynamic(normed_blocks, dim=1)
+        _mark_dynamic(h, normed_blocks, dim=0)
+        return self._finish(normed_blocks, h, embeds.dtype)
 
 
 class Inkling2ForCausalLM(nn.Module):
@@ -435,25 +572,26 @@ class Inkling2ForCausalLM(nn.Module):
     def embed(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed(input_ids)
 
+    @torch.compiler.disable
     def step_inputs(self, decode: bool, num_tokens: int) -> StepInputs:
         c = self.config
         device = self.lm_head.weight.device
-        tokens = torch.arange(num_tokens, device=device)
+        pos = positions(self.kv)[:num_tokens].float()
+        log_scale = _log_scale(pos, c.log_scaling_alpha, c.log_scaling_n_floor)
         if decode:
-            # one token a row, padding rows too
-            cu_seqlens = torch.arange(num_tokens + 1, dtype=torch.int32, device=device)
+            # one token a row, padding rows too: skip conv_index() completely
+            conv = ConvIndex(decode_rows=torch.arange(num_tokens, dtype=torch.int32, device=device))
         else:
             # each row's last token, as the step's plan places it (a capture's padding row, empty, gets the
             # previous row's): the rows' token offsets, in the step's own buffers, so a replay reads its own
+            tokens = torch.arange(num_tokens, device=device)
             last = at_last_token(self.kv, tokens)
             cu_seqlens = torch.cat([last.new_zeros(1), last + 1]).to(torch.int32)
-        pos = positions(self.kv)[:num_tokens].float()
-        log_scale = 1.0 + c.log_scaling_alpha * torch.log(((pos + 1) / c.log_scaling_n_floor).clamp(min=1.0))
-        conv = conv_index(cu_seqlens, num_tokens, c.conv_kernel_size)
-        if decode:
-            conv = conv._replace(decode_rows=torch.arange(num_tokens, dtype=torch.int32, device=device))
+            conv = conv_index(cu_seqlens, num_tokens, c.conv_kernel_size)
+            _mark_dynamic(log_scale, conv.window, conv.state, dim=0)
         return StepInputs(conv, log_scale)
 
+    @eager_frame
     def forward(self, input_embeds: torch.Tensor, *, label: str, decode: bool = False) -> torch.Tensor:
         """``(tokens, hidden)`` embeddings in, the stack's normed output out. ``decode``: every row is one token,
         as a decode step's are. ``label`` goes unread: every row's label comes from the step's segments."""

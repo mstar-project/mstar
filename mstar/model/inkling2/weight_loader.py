@@ -72,7 +72,11 @@ _FUSED = {
 }
 # the message gate a controller feeds: ``attn`` gates the query input
 _CONTROLLERS = {"attn": "q", "k": "k", "v": "v", "mlp": "mlp"}
-_CONTROLLER_WEIGHTS = {"down_weight": "down_proj", "forget_weight": "forget_proj", "gain_weight": "gain_proj"}
+_CONTROLLER_WEIGHTS = {
+    "down_weight": ("down_proj.weight", None),
+    "forget_weight": ("up_proj.weight", "forget"),
+    "gain_weight": ("up_proj.weight", "gain"),
+}
 _TOP = {
     "embed.weight": "model.embed_tokens.weight",
     "embed_norm.weight": "model.embed_norm.weight",
@@ -127,7 +131,8 @@ def _param_name(key: str) -> tuple[str, str | None] | None:
         name, shard = _FUSED[rest]
         return f"model.layers.{layer}.{name}", shard
     if c := _CONTROLLER.fullmatch(rest):
-        return f"model.layers.{layer}.gates.{_CONTROLLERS[c[1]]}.{_CONTROLLER_WEIGHTS[c[2]]}.weight", None
+        name, shard = _CONTROLLER_WEIGHTS[c[2]]
+        return f"model.layers.{layer}.gates.{_CONTROLLERS[c[1]]}.{name}", shard
     return None
 
 
