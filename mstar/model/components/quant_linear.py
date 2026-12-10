@@ -4,7 +4,7 @@ Three pieces, each declared once:
 
 - a format (``LinearFormat``) owns its weight quantization, its activation quantization and its GEMM, as one
   ``mstar::<format>_linear`` op with a fake implementation, so a compiled forward sees one opaque node per linear;
-  ``block_scaled.py`` declares ``mxfp8`` and ``nvfp4``;
+  ``fp8_rowwise.py`` declares ``fp8_rowwise``, ``block_scaled.py`` ``mxfp8`` and ``nvfp4``;
 - a linear kind says whether it takes a format (``quant_capability``), as ``lora_capability`` does for LoRA:
   ``nn.Linear`` and ``FusedColumnLinear`` do, and a kind that can't says why, so a declared linear is never skipped
   silently;
@@ -37,6 +37,7 @@ logger = logging.getLogger(__name__)
 BF16 = "bf16"
 # a format's name -> the module that declares it, imported on first use (it registers its ops)
 _FORMAT_MODULES = {
+    "fp8_rowwise": "mstar.model.components.fp8_rowwise",
     "mxfp8": "mstar.model.components.block_scaled",
     "nvfp4": "mstar.model.components.block_scaled",
 }
@@ -99,14 +100,47 @@ def check_linear_dtype(linear_dtype: str) -> str:
     return linear_dtype
 
 
-def check_linear_keep(keep: Sequence[str] | None, knob: str = "linear_keep_bf16") -> tuple[str, ...]:
-    """A config's keep list: a list of patterns. A bare string would iterate as one-character patterns, and its
-    ``*`` would keep every linear."""
+LinearKeep = Sequence[str] | Mapping[str, Sequence[str]]
+
+
+def _known_formats() -> tuple[str, ...]:
+    return tuple(dict.fromkeys((*_FORMAT_MODULES, *_FORMATS)))
+
+
+def _check_keep_patterns(keep: Sequence[str] | None, knob: str) -> tuple[str, ...]:
     if keep is None:
         return ()
-    if isinstance(keep, str) or not all(isinstance(p, str) for p in keep):
+    if isinstance(keep, str | bytes) or not isinstance(keep, Sequence) or not all(
+        isinstance(p, str) for p in keep
+    ):
         raise ValueError(f"{knob} is a list of module-name patterns, got {keep!r}")
     return tuple(keep)
+
+
+def check_linear_keep(
+    keep: LinearKeep | None, knob: str = "linear_keep_bf16",
+) -> tuple[str, ...] | dict[str, tuple[str, ...]]:
+    """A config's keep list: a list of patterns applied to any low-precision ``linear_dtype``, or
+    a mapping keyed by registered format name (``{format: [patterns]}``) where only the entry
+    matching the active ``linear_dtype`` applies. A bare string would iterate as one-character
+    patterns, and its ``*`` would keep every linear."""
+    if keep is None:
+        return ()
+    if isinstance(keep, Mapping):
+        known = _known_formats()
+        parsed: dict[str, tuple[str, ...]] = {}
+        for fmt_name, patterns in keep.items():
+            if not isinstance(fmt_name, str) or fmt_name not in known:
+                raise ValueError(f"{knob} keys must be registered linear formats {known}, got {fmt_name!r}")
+            parsed[fmt_name] = _check_keep_patterns(patterns, f"{knob}[{fmt_name!r}]")
+        return parsed
+    return _check_keep_patterns(keep, knob)
+
+
+def _resolve_keep(keep: tuple[str, ...] | dict[str, tuple[str, ...]], linear_dtype: str) -> tuple[str, ...]:
+    if isinstance(keep, Mapping):
+        return keep.get(linear_dtype, ())
+    return keep
 
 
 @dataclass(frozen=True)
@@ -276,28 +310,32 @@ class LinearSelection(NamedTuple):
 
 
 def select_linears(
-    module: nn.Module, linear_dtype: str, declaration: QuantizableLinears, keep: Sequence[str] = (),
+    module: nn.Module, linear_dtype: str, declaration: QuantizableLinears, keep: LinearKeep | None = (),
     what: str = "transformer",
 ) -> LinearSelection:
     """The linears of ``module`` (weights loaded) that ``linear_dtype`` would replace, checked: a keep pattern that
     names none of the candidates, or a selected linear whose kind or widths the format can't take, raises before
-    anything is replaced. ``bf16``, or a GPU without the format's GEMM, selects nothing."""
+    anything is replaced. ``keep`` may be a flat sequence of patterns (applied to any low-precision format) or a
+    mapping keyed by format name (only the entry for ``linear_dtype`` applies). ``bf16``, or a GPU without the
+    format's GEMM, selects nothing."""
     check_linear_dtype(linear_dtype)
-    keep = check_linear_keep(keep)
+    parsed_keep = check_linear_keep(keep)
     linears: dict[str, nn.Module] = {}
     for name, child in module.named_modules():
         if quant_capability(child) is not None:
             linears[name] = child
     candidates = [name for name in linears if declaration.selected(name)]
-    for pattern in keep:
+    active_keep = _resolve_keep(parsed_keep, linear_dtype)
+    for pattern in active_keep:
         kept = [name for name in candidates if matches(name, pattern)]
         if not kept:
             raise ValueError(f"{what}: linear_keep_bf16 entry {pattern!r} names none of its candidate linears")
-        logger.info("%s: linear_keep_bf16 %r keeps %d linears bf16: %s", what, pattern, len(kept), ", ".join(kept))
+        if linear_dtype != BF16:
+            logger.info("%s: linear_keep_bf16 %r keeps %d linears bf16: %s", what, pattern, len(kept), ", ".join(kept))
     if linear_dtype == BF16:
         return LinearSelection(None, ())
     fmt = linear_format(linear_dtype)
-    names = tuple(name for name in candidates if declaration.selected(name, keep))
+    names = tuple(name for name in candidates if declaration.selected(name, active_keep))
     if not names:
         logger.info("%s: linear_dtype %s selects no linear; staying bf16", what, linear_dtype)
         return LinearSelection(fmt, ())
@@ -330,7 +368,7 @@ def quantize_linears(module: nn.Module, selection: LinearSelection) -> list[str]
 
 
 def apply_linear_dtype(
-    module: nn.Module, linear_dtype: str, declaration: QuantizableLinears, keep: Sequence[str] = (),
+    module: nn.Module, linear_dtype: str, declaration: QuantizableLinears, keep: LinearKeep | None = (),
     what: str = "transformer",
 ) -> list[str]:
     """``select_linears`` then ``quantize_linears``: serve ``module``'s declared linears in ``linear_dtype``.

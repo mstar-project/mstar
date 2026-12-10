@@ -67,6 +67,7 @@ import torch
 from mstar.communication.tensors import NameToTensorList
 from mstar.conductor.request_info import CurrentForwardPassInfo
 from mstar.engine.state import ArrayStep, Segment, SlotLease, SubmoduleStep
+from mstar.model.components.diffusion.compile_utils import capture_plan_recompile_limit
 from mstar.model.components.diffusion.flow_match import FlowMatchSchedule
 from mstar.model.components.diffusion.unipc import (
     LAST_SAMPLE,
@@ -312,6 +313,13 @@ class DenoiseLoopSubmodule(NodeSubmodule):
         """``(label, span)`` for each segment one request brings to each array its layers attend through. Whole on every
         rank, since the engine cuts each read's share. Default: none, for a loop with no declared arrays."""
         return {}
+
+    def transformer_recompile_limit(self) -> int | None:
+        """Upper-bound Dynamo recompile limit sized to this node's capture plan and step schedule,
+        or None when the engine's default suffices."""
+        return capture_plan_recompile_limit(
+            self.capture_buckets, self.capture_batch_sizes, self.attention_segments, self.step_dtypes,
+        )
 
     # --------------------------------------------------------------- helpers
     def layout(self, bucket_key: Hashable, device: torch.device) -> Any:

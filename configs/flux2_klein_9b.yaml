@@ -25,6 +25,21 @@ model_kwargs:
   # GroupNorm it was 3x faster at 1024^2 and ~56 dB from eager, and the autotuner may pick other conv kernels in another
   # server process (~64 dB apart). vae_compile: false for bit-exact, repeatable output
   vae_compile: true
+  # Opt-in rowwise FP8 (measured on MI325X (#1099); MI300X unit-tested; gfx950 and NVIDIA Hopper+ support the
+  # kernel path via torch._scaled_mm but are unmeasured; see docs/mintlify/models/flux-z-image.mdx#options):
+  # linear_dtype: fp8_rowwise
+  # Per-format keep-list: only applies when linear_dtype matches the key (default bf16, mxfp8, and nvfp4 are
+  # unaffected; fp8_rowwise keeps 83 sensitive linears in bf16 and quantizes 29 of 112 candidates).
+  linear_keep_bf16:
+    fp8_rowwise:
+      - double_blocks.*.attn.*
+      - double_blocks.*.img_ff.*
+      - double_blocks.*.txt_ff.*
+      - single_blocks.0-13.out
+      - single_blocks.15-16.out
+      - single_blocks.18.out
+      - single_blocks.0.qkv_mlp
+      - single_blocks.3.qkv_mlp
   # async_scheduling (default true): the worker assembles the next denoise step while the current one runs and merges
   # newly ready requests into it; `false` = lockstep, within a few percent (measured in #287)
 

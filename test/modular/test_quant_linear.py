@@ -360,14 +360,47 @@ def test_keep_patterns_win_for_one_deployment(caplog):
     assert "'plain' keeps 1 linears bf16: plain" in caplog.text
 
 
+@pytest.mark.usefixtures("block_gemm_gpu")
+def test_keep_mapping_applies_only_to_matching_format(caplog):
+    keep = {"mxfp8": ["plain"]}
+    with caplog.at_level(logging.INFO):
+        assert apply_linear_dtype(_Block(), "bf16", _DECLARED, keep=keep) == []
+        assert apply_linear_dtype(_Block(), "nvfp4", _DECLARED, keep=keep) == ["fused", "plain"]
+    assert "linear_keep_bf16" not in caplog.text
+
+    caplog.clear()
+    block = _Block()
+    with caplog.at_level(logging.INFO):
+        assert apply_linear_dtype(block, "mxfp8", _DECLARED, keep=keep) == ["fused"]
+    assert isinstance(block.plain, nn.Linear)
+    assert "'plain' keeps 1 linears bf16: plain" in caplog.text
+
+    # Flat keep-list under bf16 validates patterns without emitting vacuous keep logs.
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        assert apply_linear_dtype(_Block(), "bf16", _DECLARED, keep=("plain",)) == []
+    assert "linear_keep_bf16" not in caplog.text
+
+
 def test_keep_list_validation():
     with pytest.raises(ValueError, match="is a list of module-name patterns"):
         check_linear_keep("single_blocks.*")
     with pytest.raises(ValueError, match="is a list of module-name patterns"):
         check_linear_keep([3])
     assert check_linear_keep(None) == ()
+    assert check_linear_keep({"fp8_rowwise": ["plain"]}) == {"fp8_rowwise": ("plain",)}
+    with pytest.raises(ValueError, match="registered linear formats"):
+        check_linear_keep({"fp8": ["plain"]})
+    with pytest.raises(ValueError, match="registered linear formats"):
+        check_linear_keep({"bf16": ["plain"]})
+    with pytest.raises(ValueError, match="is a list of module-name patterns"):
+        check_linear_keep({"mxfp8": "plain"})
+    with pytest.raises(ValueError, match="is a list of module-name patterns"):
+        check_linear_keep({"mxfp8": [3]})
     with pytest.raises(ValueError, match="'nothing.here' names none of its candidate linears"):
         select_linears(_Block(), "mxfp8", _DECLARED, keep=("nothing.here",))
+    with pytest.raises(ValueError, match="'nothing.here' names none of its candidate linears"):
+        select_linears(_Block(), "mxfp8", _DECLARED, keep={"mxfp8": ["nothing.here"]})
     # a declared-bf16 linear isn't a candidate, so keeping it again names nothing
     with pytest.raises(ValueError, match="'keep' names none"):
         select_linears(_Block(), "bf16", _DECLARED, keep=("keep",))
@@ -375,6 +408,10 @@ def test_keep_list_validation():
         Flux2KleinModel(skip_weight_loading=True, linear_keep_bf16="*")
     with pytest.raises(ValueError, match="is a list of module-name patterns"):
         ZImageModel(skip_weight_loading=True, linear_keep_bf16="*")
+    with pytest.raises(ValueError, match="registered linear formats"):
+        Flux2KleinModel(skip_weight_loading=True, linear_keep_bf16={"unknown": ["plain"]})
+    with pytest.raises(ValueError, match="registered linear formats"):
+        ZImageModel(skip_weight_loading=True, linear_keep_bf16={"unknown": ["plain"]})
 
 
 def test_patterns_match_segment_by_segment_with_index_ranges():

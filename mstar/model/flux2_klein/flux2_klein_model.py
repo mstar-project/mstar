@@ -55,6 +55,7 @@ from mstar.model.components.diffusion.qwen3.submodule import (
 )
 from mstar.model.components.quant_linear import (
     BF16,
+    LinearKeep,
     check_linear_dtype,
     check_linear_dtype_steps,
     check_linear_keep,
@@ -116,7 +117,7 @@ class Flux2KleinModel(Model):
         async_scheduling: bool = True,
         lora: list | None = None,
         linear_dtype: str = "bf16",
-        linear_keep_bf16: list[str] | None = None,
+        linear_keep_bf16: LinearKeep | None = None,
         linear_dtype_steps: int | list[str] | None = None,
         **kwargs,
     ):
@@ -156,9 +157,9 @@ class Flux2KleinModel(Model):
         self.async_scheduling = bool(async_scheduling)
         # LoRA adapters folded into the transformer at load time (static merge).
         self.loras = [LoraFile.parse(item) for item in (lora or [])]
-        # The transformer's block linears in a low-precision format (mxfp8, nvfp4), with this deployment's extra
-        # bf16 patterns on top of the model's declaration, and optionally some denoise steps in bf16 on a twin.
-        # Trades image fidelity for speed; see docs/mintlify/models/flux-z-image.mdx#options.
+        # The transformer's block linears in a low-precision format (fp8_rowwise, mxfp8, nvfp4), with this
+        # deployment's extra bf16 patterns on top of the model's declaration, and optionally some denoise steps in
+        # bf16 on a twin. Trades image fidelity for speed; see docs/mintlify/models/flux-z-image.mdx#options.
         self.linear_dtype = check_linear_dtype(linear_dtype)
         self.linear_keep_bf16 = check_linear_keep(linear_keep_bf16)
         self.step_dtypes = check_linear_dtype_steps(linear_dtype_steps, self.linear_dtype)

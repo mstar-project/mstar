@@ -143,6 +143,40 @@ def test_capture_shapes_cover_sizes_times_caption_buckets():
     assert _make_model(accelerator_graph=False).capture_buckets() == []
 
 
+def test_capture_plan_recompile_limit_covers_all_attention_segments_with_headroom(monkeypatch):
+    """Z-Image's refiners and main layers share one block class, so a capture plan needs one
+    Dynamo entry per batch size for every distinct attention segment plus uncaptured headroom."""
+    from mstar.model.components.quant_linear import StepDtypes
+    from mstar.model.z_image.submodules import ZImageDenoiseSubmodule
+
+    monkeypatch.delenv("MSTAR_RECOMPILE_LIMIT", raising=False)
+
+    def limit_for(sizes, caps, batch_sizes, step_dtypes=None):
+        model = _make_model(
+            capture_sizes=sizes, capture_caption_lengths=caps, capture_batch_sizes=batch_sizes,
+        )
+        node = ZImageDenoiseSubmodule(
+            None, model.config, loop_name=DENOISE_LOOP, compile_transformer=False,
+            capture_buckets=model.capture_buckets(), capture_batch_sizes=model.capture_batch_sizes,
+            step_dtypes=step_dtypes,
+        )
+        return node.transformer_recompile_limit()
+
+    # Shipped default: 1 size x 4 caps x 4 bs = 4 * (1 + 4 + 4) = 36 entries; +48 headroom = 84 -> default suffices
+    assert limit_for([[1024, 1024]], [32, 64, 96, 128], [1, 2, 4, 8]) is None
+    # 1 size x 8 caps x 8 bs: 8 * (1 + 8 + 8) = 136 entries (> 128!), +48 headroom = 184
+    assert limit_for([[1024, 1024]], [32 * i for i in range(1, 9)], list(range(1, 9))) == 184
+    # 2 disjoint sizes x 4 caps x 8 bs: 8 * (2 + 4 + 8) = 112 entries, +48 headroom = 160
+    assert limit_for([[1024, 1024], [512, 512]], [32, 64, 96, 128], list(range(1, 9))) == 160
+    # 2 sizes where two joint totals coincide (4032+96 == 4096+32): 8 * (2 + 4 + 6) = 96 + 48 = 144 > 112
+    assert limit_for([[1024, 1024], [768, 1344]], [32, 64, 96, 128], list(range(1, 9))) == 144
+    # 1 size x 16 caps x 8 bs: 8 * (1 + 16 + 16) = 264 entries (> 256!), +48 headroom = 312
+    assert limit_for([[1024, 1024]], [32 * i for i in range(1, 17)], list(range(1, 9))) == 312
+    # Step schedule doubles the per-dtype budget
+    two_dtypes = StepDtypes(("bf16", "mxfp8"))
+    assert limit_for([[1024, 1024]], [32, 64, 96, 128], [1, 2, 4, 8], step_dtypes=two_dtypes) == 168
+
+
 def test_postprocess_png_and_adapter():
     model = _make_model()
     assert model.postprocess(torch.zeros(1, 3, 16, 16, dtype=torch.uint8), "image")[:4] == b"\x89PNG"

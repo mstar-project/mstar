@@ -31,9 +31,19 @@ model_kwargs:
   vae_compile: true
   # async_scheduling (default true): the worker assembles the next denoise step while the current one runs and merges
   # newly ready requests into it; `false` = lockstep, within a few percent (measured in #287)
-  # linear_dtype: bf16 (default), mxfp8 or nvfp4 runs the block linears through a block-scaled GEMM, faster and
-  # further from the bf16 image of the same seed; linear_keep_bf16 and linear_dtype_steps keep some linears or steps
-  # in bf16. See docs/mintlify/models/flux-z-image.mdx#options before turning it on
+  # linear_dtype: bf16 (default), fp8_rowwise (opt-in; measured on MI325X (#1099); MI300X unit-tested;
+  # gfx950 and NVIDIA Hopper+ support the kernel path via torch._scaled_mm but are unmeasured), mxfp8 or nvfp4
+  # (Blackwell) runs the block linears through an fp8/block-scaled GEMM, faster and further from the bf16 image
+  # of the same seed; linear_keep_bf16 and linear_dtype_steps keep some linears or steps in bf16. See
+  # docs/mintlify/models/flux-z-image.mdx#options before turning it on.
+  # linear_dtype: fp8_rowwise
+  # Per-format keep-list: only applies when linear_dtype matches the key (default bf16, mxfp8, and nvfp4 are
+  # unaffected; fp8_rowwise keeps the 20 text-stream linears in bf16 and quantizes 60 of 80 candidates, the
+  # measured setup).
+  linear_keep_bf16:
+    fp8_rowwise:
+      - double_blocks.*.attn.txt_*
+      - double_blocks.*.txt_ff.*
   # LoRA adapters folded into the transformer at load (diffusers / PEFT or BFL-layout
   # safetensors; ``scale`` multiplies the adapter). Example:
   # lora:
