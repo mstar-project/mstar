@@ -117,8 +117,8 @@ def skip_vision_and_mtp_keys(
         yield name, tensor
     if skipped_vision:
         logger.info(
-            "GLM-5.3 load: skipped %d vision-tower keys (glm5_next_text is "
-            "text-only).", skipped_vision,
+            "GLM-5.3 load: skipped %d vision-tower keys (a vision_encoder "
+            "node loads them where the deployment places one).", skipped_vision,
         )
     if skipped_mtp:
         logger.info("GLM-5.3 load: skipped %d MTP-layer keys.", skipped_mtp)

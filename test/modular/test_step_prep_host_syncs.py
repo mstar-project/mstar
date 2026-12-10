@@ -708,6 +708,34 @@ def test_qwen3_omni_audio_encoder_prep_reads_no_tensor():
         assert row.input_seq_len == int(_get_feat_extract_output_lengths(torch.tensor(frames)))
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="sync-debug mode needs a GPU")
+def test_qwen3_omni_vision_encoder_prep_takes_no_host_sync():
+    """The vision encoder reads its attachment's grid off the step's metadata
+    (``VISION_GRIDS``), so preparing a row with its patches on the device
+    takes no host sync after a warm call."""
+    from mstar.model.qwen3_omni.config import Qwen3OmniModelConfig
+    from mstar.model.qwen3_omni.qwen3_omni_model import VISION_GRID
+    from mstar.model.qwen3_omni.submodules import VisionEncoderSubmodule
+
+    device = torch.device("cuda")
+    sub = VisionEncoderSubmodule.__new__(VisionEncoderSubmodule)
+    nn.Module.__init__(sub)
+    sub.config = Qwen3OmniModelConfig().vision
+    sub.__dict__["_cached_device"] = device
+    for grid in ([1, 4, 6], [3, 4, 4]):
+        fwd = _fwd("r", "prefill_vision", {VISION_GRID: grid})
+        inputs = {"pixel_values": [torch.zeros(grid[0] * grid[1] * grid[2], 8, device=device)]}
+        sub.prepare_inputs("prefill_vision", fwd, inputs)
+        torch.cuda.synchronize()
+        previous = torch.cuda.get_sync_debug_mode()
+        torch.cuda.set_sync_debug_mode("error")
+        try:
+            row = sub.prepare_inputs("prefill_vision", fwd, inputs)
+        finally:
+            torch.cuda.set_sync_debug_mode(previous)
+        assert row.input_seq_len == grid[0] * grid[1] * grid[2]
+
+
 class _ScalarWrites(TorchFunctionMode):
     """Records every index write of a Python scalar into a tensor: on a CUDA
     tensor it copies the scalar from the host, which waits for queued work."""
@@ -744,19 +772,17 @@ def _qwen3_omni_thinker(device: torch.device):
 def _qwen3_omni_prefill_rows(device: torch.device):
     """An audio and an image row, each between a text span before it and one after it."""
     texts = [torch.tensor([9, 10, 11], device=device), torch.tensor([12, 13], device=device)]
-    grid = torch.tensor([1, 4, 6], device=device)
     return [
         ("prefill_audio", {"audio_embeds": [torch.zeros(7, 8, device=device)], "text_inputs": texts}),
         ("prefill_vision", {"vision_embeds": [torch.zeros(6, 8, device=device)],
-                            "deepstack": [torch.zeros(6, 8, device=device)] * 2, "image_grid_thw": [grid],
-                            "text_inputs": texts}),
+                            "deepstack": [torch.zeros(6, 8, device=device)] * 2, "text_inputs": texts}),
     ]
 
 
 def _qwen3_omni_fwd(walk: str):
-    from mstar.model.qwen3_omni.qwen3_omni_model import TEXT_BEFORE
+    from mstar.model.qwen3_omni.qwen3_omni_model import TEXT_BEFORE, VISION_GRID
 
-    return _fwd(0, walk, step_metadata={TEXT_BEFORE: 1})
+    return _fwd(0, walk, step_metadata={TEXT_BEFORE: 1, VISION_GRID: [1, 4, 6]})
 
 
 def test_qwen3_omni_thinker_prefill_prep_writes_no_scalar():
@@ -770,12 +796,13 @@ def test_qwen3_omni_thinker_prefill_prep_writes_no_scalar():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="sync-debug mode needs a GPU")
-def test_qwen3_omni_thinker_audio_prep_takes_no_host_sync():
-    """An audio row prepares with no host sync after a warm call. An image row
-    reads its grid on the host, so only the CPU test above covers it."""
+@pytest.mark.parametrize("row", [0, 1], ids=["audio", "image"])
+def test_qwen3_omni_thinker_prefill_prep_takes_no_host_sync(row):
+    """An audio or image row prepares with no host sync after a warm call: an
+    image's grid comes from the step's metadata, not off the device."""
     device = torch.device("cuda")
     thinker = _qwen3_omni_thinker(device)
-    walk, inputs = _qwen3_omni_prefill_rows(device)[0]
+    walk, inputs = _qwen3_omni_prefill_rows(device)[row]
     thinker.prepare_inputs(walk, _qwen3_omni_fwd(walk), inputs)
     torch.cuda.synchronize()
     previous = torch.cuda.get_sync_debug_mode()

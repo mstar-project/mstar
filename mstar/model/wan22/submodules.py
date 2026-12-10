@@ -30,7 +30,7 @@ from torch import nn
 from mstar.communication.tensors import NameToTensorList
 from mstar.conductor.request_info import CurrentForwardPassInfo
 from mstar.distributed.communication import CommGroup, my_rows
-from mstar.model.components.diffusion.compile_utils import recompile_limit_kwargs, step_schedule_recompile_limit
+from mstar.model.components.diffusion.compile_utils import compile_transformer_forward, step_schedule_recompile_limit
 from mstar.model.components.diffusion.decode_utils import latent_affine, wan_vae_decode_dtype
 from mstar.model.components.diffusion.denoise_loop import UniPCDenoiseLoopSubmodule
 from mstar.model.components.diffusion.flow_match import FlowMatchSchedule
@@ -318,11 +318,11 @@ class Wan22DitSubmodule(UniPCDenoiseLoopSubmodule):
         self._compiled_shapes: set[tuple] = set()
         self._eager_forwards: dict[nn.Module, Callable] = {}
         if self._compile_dit and transformer is not None:
-            limit = recompile_limit_kwargs(step_schedule_recompile_limit(self.step_dtypes))
+            limit = step_schedule_recompile_limit(self.step_dtypes)
             for module in self.transformers:
                 # by module, so a transformer swapped in later (the tests swap one) runs its own forward
                 self._eager_forwards[module] = module.forward
-                module.forward = torch.compile(module.forward, fullgraph=False, dynamic=False, **limit)
+                compile_transformer_forward(module, eager_rounding=False, recompile_limit=limit)
             logger.info(
                 "Wan2.2 DiT: torch.compile enabled on the transformer region "
                 "(fullgraph=False, dynamic=False) for latent (frames, height, width) %s; other "

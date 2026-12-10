@@ -232,7 +232,7 @@ class StepHandle(ABC):
 
     @abstractmethod
     def commit_step(self, step: "SubmoduleStep") -> None:
-        """Apply what the handle itself holds of a step the resources just committed."""
+        """Apply what the handle itself holds of a step the resources commit right after."""
 
     def begin_region(self, step: "SubmoduleStep") -> None:
         """Answer for ``step``, a region's step run eagerly inside the open step, until `end_region`, as a replay of

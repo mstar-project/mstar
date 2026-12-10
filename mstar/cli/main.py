@@ -39,6 +39,7 @@ DEFAULT_CONFIGS: dict[str, str] = {
     "chatterbox_multilingual": "chatterbox_multilingual.yaml",
     "chatterbox_turbo": "chatterbox_turbo.yaml",
     "cosyvoice3": "cosyvoice3.yaml",
+    "deepseek_ocr": "deepseek_ocr.yaml",
     "voxcpm2": "voxcpm2.yaml",
     "orpheus": "orpheus_colocated.yaml",
     "qwen3_omni": "qwen3omni_2gpu.yaml",
@@ -59,6 +60,7 @@ DEFAULT_CONFIGS: dict[str, str] = {
     "qwen3_asr_realtime": "qwen3_asr_realtime.yaml",
     "higgs_audio": "higgs_audio.yaml",
     "phi4mm": "phi4mm.yaml",
+    "inkling2_mini": "inkling2_mini.yaml",
     "omnilingual_asr_ctc_300m": "omnilingual_asr_ctc_300m.yaml",
     "omnilingual_asr_ctc_1b": "omnilingual_asr_ctc_1b.yaml",
     "omnilingual_asr_ctc_3b": "omnilingual_asr_ctc_3b.yaml",
@@ -174,6 +176,8 @@ def _next_steps(model: str, host: str, port: int, api_key_set: bool = False) -> 
     # These three also chat on /generate, with no OpenAI adapter.
     if chat or model in ("bagel_cfg_parallel", "command_a_plus", "minicpm_o"):
         lines.append("    print(client.chat(\"Hello!\").text)")
+    if model == "deepseek_ocr":
+        lines.append("    print(client.chat(\"Free OCR.\", images=[\"page.png\"]).text)")
     if model in ("bagel", "bagel_cfg_parallel"):
         lines.append("    open(\"out.png\",\"wb\").write(client.generate_image(\"a cat in a hat\"))")
     if model in ("cosmos3", "cosmos3_super"):

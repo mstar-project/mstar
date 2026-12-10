@@ -9,9 +9,9 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from mstar.model.components import fp8_formats, fp8_linear
 from mstar.model.components.fp8_formats import FP8_BLOCK
 from mstar.model.components.quant_linear import QuantLinear
+from mstar.platforms import CudaPlatform, RocmPlatform
 from mstar.utils import dense_fp8
 from mstar.utils.fp8_block import FP8_DTYPE, dequantize_fp8_block_weight, quantize_fp8_block_weight
 
@@ -29,8 +29,9 @@ def _per_element(scale_inv, rows, cols):
     return scale_inv.repeat_interleave(128, 0).repeat_interleave(128, 1)[:rows, :cols]
 
 
-def test_each_element_rounds_by_at_most_half_an_e4m3_step_of_its_own_binade():
-    w = _weight()
+@pytest.mark.parametrize(("rows", "cols"), [(256, 384), (200, 300)], ids=["whole_blocks", "padded"])
+def test_each_element_rounds_by_at_most_half_an_e4m3_step_of_its_own_binade(rows, cols):
+    w = _weight(rows, cols)
     q, scale_inv = quantize_fp8_block_weight(w)
     assert q.dtype == FP8_DTYPE and scale_inv.dtype == torch.float32 and scale_inv.shape == (2, 3)
     scale = _per_element(scale_inv, *w.shape)
@@ -76,7 +77,7 @@ def test_quant_linear_wires_its_buffers_block_and_bias_into_the_op():
 def test_fp8_block_runs_only_where_the_cublas_probe_ran(monkeypatch, probed):
     """A 9.x GPU whose cuBLAS has no block-scaled GEMM (a cu128 torch) would run every large GEMM in w8a16."""
     device = torch.device("cuda", 0)
-    monkeypatch.setattr(dense_fp8, "reserve", lambda device: None)
+    monkeypatch.setattr(dense_fp8, "current_platform", CudaPlatform())
     monkeypatch.setitem(dense_fp8._W8A8_OK, device, probed)
     assert (FP8_BLOCK.unavailable_reason(device) is None) is probed
 
@@ -85,17 +86,28 @@ def test_fp8_block_is_refused_on_the_host():
     assert FP8_BLOCK.unavailable_reason(torch.device("cpu")) is not None, "the host has no block-scaled GEMM"
 
 
-def test_the_op_gets_the_weight_in_the_uint8_container_its_kernels_read(monkeypatch):
-    """Handed e4m3, the op's w8a16 kernel fails to compile ("cannot cast int32 to fp8e4nv") at the few-token counts
-    it serves, which only a GPU shows, while the buffer itself stays e4m3 for the node's precision policy."""
-    seen = []
+def test_fp8_block_is_refused_on_rocm_without_probing(monkeypatch):
+    """ROCm's devices are "cuda" too. The probe there would run cuBLAS's e4m3 GEMM on an AMD GPU."""
+    monkeypatch.setattr(dense_fp8, "current_platform", RocmPlatform())
+    monkeypatch.setattr(dense_fp8, "_probe_w8a8", lambda device: pytest.fail("probed on ROCm"))
+    assert "NVIDIA" in FP8_BLOCK.unavailable_reason(torch.device("cuda", 0))
 
-    def record(x, weight, scale, block_size):
-        seen.append(weight.dtype)
-        return fp8_linear.fp8_block_linear(x, weight, scale, block_size)
 
-    monkeypatch.setattr(fp8_formats, "fp8_block_linear", record)
-    quantized = QuantLinear.from_linear(nn.Linear(256, 128, dtype=torch.bfloat16), FP8_BLOCK)
-    quantized(torch.randn(2, 256, dtype=torch.bfloat16))
-    assert quantized.weight.dtype == FP8_DTYPE
-    assert seen == [torch.uint8], "the w8a16 kernel's masked load doesn't compile on an e4m3 weight"
+def test_the_check_probes_once_and_reserves_no_counters(monkeypatch):
+    probes = []
+    monkeypatch.setattr(dense_fp8, "current_platform", CudaPlatform())
+    monkeypatch.setattr(dense_fp8, "_W8A8_OK", {})
+    monkeypatch.setattr(dense_fp8, "_COUNTERS", {})
+    monkeypatch.setattr(dense_fp8, "_probe_w8a8", lambda device: probes.append(device) or True)
+    device = torch.device("cuda", 0)
+    assert FP8_BLOCK.unavailable_reason(device) is None and FP8_BLOCK.unavailable_reason(device) is None
+    assert probes == [device]
+    assert dense_fp8._COUNTERS == {}, "a check that is refused afterwards would leave the counters allocated"
+
+
+def test_quantizing_a_weight_reserves_the_kernels_counters_on_its_device(monkeypatch):
+    """At load, so that the first use inside a graph capture finds them."""
+    reserved = []
+    monkeypatch.setattr(dense_fp8, "reserve", reserved.append)
+    QuantLinear.from_linear(nn.Linear(256, 128, dtype=torch.bfloat16), FP8_BLOCK)
+    assert reserved == [torch.device("cpu")]

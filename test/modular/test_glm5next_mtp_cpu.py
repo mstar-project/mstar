@@ -280,15 +280,15 @@ def _oracle(sub, reference, wrong_every: int | None):
             given[rid] = [t] if fresh else [*given[rid], t]
         return torch.tensor(tokens, dtype=torch.long)
 
-    def prefill(graph_walk, engine_inputs, *args):
+    def prefill(graph_walk, engine_inputs, *args, **kwargs):
         if graph_walk == "prefill":
             where.update(rids=list(engine_inputs.request_ids), row=None)
             done.update(dict.fromkeys(engine_inputs.request_ids, 1))
-        return real_forward(graph_walk, engine_inputs, *args)
+        return real_forward(graph_walk, engine_inputs, *args, **kwargs)
 
-    def decode(engine_inputs, *args):
+    def decode(engine_inputs, *args, **kwargs):
         where.update(rids=list(engine_inputs.request_ids), row=0)
-        return real_decode(engine_inputs, *args)
+        return real_decode(engine_inputs, *args, **kwargs)
 
     def draft(hidden, prev):
         rids = where["rids"]

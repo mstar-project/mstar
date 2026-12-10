@@ -18,6 +18,7 @@ from mstar.engine.resources import KVSpec
 from mstar.engine.resources.kv.config import PagedKVConfig
 from mstar.engine.resources.kv.transfer import TransferEngineInfo
 from mstar.model.components.block_scaled import MXFP8, NVFP4
+from mstar.model.components.fp8_linear import Fp8Linear
 from mstar.model.components.quant_linear import QuantLinear
 from mstar.model.submodule_base import NodeSubmodule
 from mstar.testing_utils.model import StubModel
@@ -273,6 +274,14 @@ def test_quantized_tensors_survive_the_cast():
     apply_precision(node, NodePrecision(torch.bfloat16))
     assert node.blocks[0].proj.weight.dtype is torch.float8_e4m3fn
     assert node.blocks[1].proj.weight.dtype is torch.bfloat16
+
+
+def test_an_fp8_linears_block_scales_stay_fp32_under_a_bf16_policy():
+    node = _Node()
+    node.head = Fp8Linear(256, 128, (128, 128))
+    apply_loaded_precision(node, NodePrecision(torch.bfloat16))
+    assert node.head.weight.dtype is torch.uint8
+    assert node.head.weight_scale_inv.dtype is torch.float32, "a bf16 scale would scale every block wrong"
 
 
 def test_a_quantized_linears_tensors_keep_the_dtypes_their_format_made():

@@ -140,10 +140,10 @@ def _engine_run(h, step, forward):
     return order
 
 
-def test_the_engine_applies_a_steps_writes_after_its_resources_commit():
+def test_the_engine_applies_a_steps_writes_as_its_handles_commit_before_its_resources():
     h = _handle()
     step = _step(h, host={(RID, "main", 0): {"sent": True}})
-    assert _engine_run(h, step, lambda *a, **k: {}) == [False], "the resources commit first"
+    assert _engine_run(h, step, lambda *a, **k: {}) == [True], "the handles commit first"
     assert host(h, RID, "main", 0)["sent"]
 
 

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 
 from fastapi import APIRouter, Request, WebSocket
 from fastapi.responses import JSONResponse, PlainTextResponse
@@ -17,12 +18,14 @@ from mstar.api_server.body_limit import max_body_bytes
 from mstar.api_server.openai import (
     serving_chat,
     serving_images,
+    serving_messages,
     serving_realtime,
+    serving_responses,
     serving_speech,
     serving_transcriptions,
     serving_videos,
 )
-from mstar.api_server.openai._util import MediaJSONResponse, check_inline_result, error_type, now
+from mstar.api_server.openai._util import MediaJSONResponse, RawJSON, check_inline_result, error_type, now
 from mstar.api_server.openai.adapters import get_adapter
 from mstar.api_server.openai.protocol import (
     ChatCompletionRequest,
@@ -70,8 +73,24 @@ def _error(status: int, message: str, type_: str | None = None) -> JSONResponse:
     )
 
 
+class RouteError(Exception):
+    """Why a route refuses a request, before any protocol shapes it: ``_error``
+    writes OpenAI's envelope and ``_anthropic_error`` Anthropic's. ``type`` is
+    OpenAI's error type where it is not the status's own."""
+
+    def __init__(self, status: int, message: str, type_: str | None = None):
+        super().__init__(message)
+        self.status, self.message, self.type = status, message, type_
+
+
 def _exception_error(e: Exception, route: str) -> JSONResponse:
-    """The error envelope for an exception a route's handler raised.
+    """OpenAI's error envelope for an exception a route's handler raised (:func:`_route_error`)."""
+    err = _route_error(e, route)
+    return _error(err.status, err.message, err.type)
+
+
+def _route_error(e: Exception, route: str) -> RouteError:
+    """The status and message for an exception a route's handler raised.
 
     An ``HTTPException`` was raised on purpose and keeps its status and
     detail. A ``ValueError`` is a refusal: a 400 with server paths cut to
@@ -83,25 +102,32 @@ def _exception_error(e: Exception, route: str) -> JSONResponse:
     id, with the full error logged under it. An exception class that names
     its own ``status_code`` (``AudioTooLongError`` is a 413) keeps that status.
     """
-    return _error(*exception_status_text(e, route, log=logger))
+    return RouteError(*exception_status_text(e, route, log=logger))
 
 
-def _resolve(require: str):
-    """Return (api, model_name, adapter, error_response). ``error`` is non-None
-    when the loaded model can't serve ``require`` (e.g. 'supports_chat')."""
+def _serving(require: str):
+    """(api, model_name, adapter) of the loaded model, or a :class:`RouteError`
+    when it can't serve ``require`` (e.g. 'supports_chat')."""
     api = _api()
     if api is None:
-        return None, None, None, _error(503, "Server not ready")
+        raise RouteError(503, "Server not ready")
     adapter = get_adapter(api.model_name)
     if adapter is None:
-        return api, api.model_name, None, _error(
+        raise RouteError(
             404, f"Model {api.model_name!r} has no OpenAI-compatible adapter; use POST /generate", "model_not_found"
         )
     if not getattr(adapter, require, False):
-        return api, api.model_name, adapter, _error(
-            404, f"Model {api.model_name!r} does not support this endpoint"
-        )
-    return api, api.model_name, adapter, None
+        raise RouteError(404, f"Model {api.model_name!r} does not support this endpoint")
+    return api, api.model_name, adapter
+
+
+def _resolve(require: str):
+    """``_serving`` for a route that answers in OpenAI's shape: (api, model_name,
+    adapter, error_response), the error non-None when the model can't serve it."""
+    try:
+        return (*_serving(require), None)
+    except RouteError as e:
+        return None, None, None, _error(e.status, e.message, e.type)
 
 
 @router.get("/v1/models")
@@ -154,6 +180,150 @@ async def chat_completions(request: ChatCompletionRequest, raw_request: Request)
     if request.stream:
         return result  # serving_chat builds the streaming response
     return JSONResponse(result)
+
+
+class _Wide(int):
+    """An integer past 64 bits, as the body wrote it."""
+
+
+def _json_body(raw: bytes, inputs: bool = False):
+    """The body as JSON proper: Python's json also reads NaN, Infinity and 1e400
+    (as inf), which no JSON encoder writes back, and a response object echoes
+    its request. An integer past 64 bits is refused too: mstar-server would read
+    it as a float (translate::json refuses it there in the same words). With
+    ``inputs`` (a Messages body) both an integer past 64 bits and a number past
+    a double are kept in a message's ``content[*].input`` object, the latter as
+    its text (RawJSON, which ``serving_messages._input_text`` writes back),
+    which mstar-server reads from its text (anthropic/body.rs). A tool_use
+    input we sent may hold the integer. The number goes on as written to the
+    chat adapter, which refuses it in a call's arguments
+    (``glm_arguments.json_text``) and names it as the client wrote it."""
+    held = False  # the body holds a _Wide or a RawJSON: only then is there one for _first_wide to find
+
+    def finite(text: str) -> float:
+        nonlocal held
+        value = float(text)
+        if math.isfinite(value):
+            return value
+        if inputs:
+            held = True
+            return RawJSON(text)  # refused below but in an input
+        raise ValueError(f"{text} is out of range")
+
+    def integer(text: str) -> int:
+        nonlocal held
+        value = int(text)
+        if -2**63 <= value < 2**64:
+            return value
+        held = True
+        return _Wide(value)
+
+    def constant(name: str):
+        raise ValueError(f"{name} is not JSON")
+
+    try:
+        body = json.loads(raw, parse_float=finite, parse_int=integer, parse_constant=constant)
+    except RecursionError:
+        # the decoder recurses once per nesting level
+        raise ValueError("it nests too deeply") from None
+    if held and (wide := _first_wide(body, inputs)) is not None:
+        raise ValueError(f"{int(wide) if isinstance(wide, _Wide) else wide} is out of range")
+    return body
+
+
+def _first_wide(body, inputs: bool):
+    """The first integer past 64 bits (or, with ``inputs``, number past a double) in ``body``, in
+    the body's order, past each message's ``content[*].input`` object with ``inputs``
+    (anthropic/body.rs reads the same apart)."""
+    # each value with where it is: the body, its messages list, a message, its content list, a block
+    stack = [(body, "body" if inputs else None)]
+    while stack:
+        value, at = stack.pop()
+        if isinstance(value, (_Wide, RawJSON)):
+            return value
+        if isinstance(value, dict):
+            inner = {("body", "messages"): "messages", ("message", "content"): "content"}
+            stack += [(v, inner.get((at, k))) for k, v in reversed(value.items())
+                      if not (at == "block" and k == "input" and isinstance(v, dict))]
+        elif isinstance(value, list):
+            stack += [(v, {"messages": "message", "content": "block"}.get(at)) for v in reversed(value)]
+    return None
+
+
+def _anthropic_error(status: int, message: str) -> JSONResponse:
+    return JSONResponse(status_code=status, content=serving_messages.error_body(status, message))
+
+
+async def _anthropic(require: str, raw_request: Request, handle):
+    """Runs ``handle(api, model_name, adapter, body)`` for an Anthropic route,
+    its errors in Anthropic's shape. The body is read first, so one past the
+    body limit is its 413 whatever the model serves, as mstar-server answers it."""
+    raw = await raw_request.body()
+    try:
+        api, model_name, adapter = _serving(require)
+    except RouteError as e:
+        return _anthropic_error(e.status, e.message)
+    try:
+        body = _json_body(raw, inputs=True)
+    except ValueError as e:
+        return _anthropic_error(400, f"the request body is not JSON: {e}")
+    try:
+        result = await handle(api, model_name, adapter, body)
+    except Exception as e:  # noqa: BLE001 — surface as an Anthropic error
+        err = _route_error(e, raw_request.url.path)
+        return _anthropic_error(err.status, err.message)
+    if isinstance(result, dict):
+        return MediaJSONResponse(result)  # a reply's tool_use inputs are RawJSON
+    return result  # serving_messages builds the streaming response
+
+
+@router.post("/v1/messages")
+async def messages(raw_request: Request):
+    """Anthropic's Messages API, on the chat path (see ``serving_messages``)."""
+    return await _anthropic("supports_messages", raw_request, lambda api, name, adapter, body: (
+        serving_messages.create_message(api, name, adapter, body, raw_request)))
+
+
+@router.post("/v1/messages/count_tokens")
+async def messages_count_tokens(raw_request: Request):
+    return await _anthropic("supports_messages", raw_request, lambda api, name, adapter, body: (
+        serving_messages.count_tokens(api, adapter, body)))
+
+
+@router.post("/v1/responses")
+async def responses(raw_request: Request):
+    """OpenAI's Responses API, stateless, on the chat path (see ``serving_responses``).
+    The body is read first, as on the Anthropic routes."""
+    raw = await raw_request.body()
+    api, model_name, adapter, err = _resolve("supports_responses")
+    if err is not None:
+        return err
+    try:
+        body = _json_body(raw)
+    except ValueError as e:
+        return _error(400, f"the request body is not JSON: {e}")
+    try:
+        result = await serving_responses.create_response(api, model_name, adapter, body, raw_request)
+    except Exception as e:  # noqa: BLE001 — surface as an OpenAI error envelope
+        return _exception_error(e, "/v1/responses")
+    if isinstance(result, dict):
+        return JSONResponse(result)
+    return result  # serving_responses builds the streaming response
+
+
+def method_not_allowed(path: str) -> JSONResponse | None:
+    """An agent route's 405 for a method it does not take, in its protocol's shape, as
+    mstar-server answers it, rather than the framework's ``{"detail": ...}``; None off
+    those routes. It answers the framework's 405 (``entrypoint.http_exception``), as a
+    method router's fallback does in mstar-server, so no route serves it."""
+    if path in ("/v1/messages", "/v1/messages/count_tokens"):
+        response = _anthropic_error(405, "Method Not Allowed")
+    elif path == "/v1/responses":
+        response = _error(405, "Method Not Allowed")
+    else:
+        return None
+    response.headers["allow"] = "POST"
+    return response
 
 
 @router.post("/v1/audio/speech")

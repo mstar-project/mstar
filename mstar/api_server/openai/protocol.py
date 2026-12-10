@@ -39,7 +39,9 @@ class ChatCompletionRequest(BaseModel):
     max_completion_tokens: int | None = None
     n: int | None = 1
     seed: int | None = None
-    stop: str | list[str] | None = None
+    # a string or a list of them, checked by the adapter that takes it (``stop_strings``),
+    # with the words mstar-server's adapters use
+    stop: Any = None
     stream: bool | None = False
     # {"include_usage": true} ends a stream with a chunk that carries ``usage``
     stream_options: StreamOptions | None = None

@@ -1,0 +1,98 @@
+---
+title: "DeepSeek-OCR"
+description: "Read a page image as plain text or markdown on one GPU."
+---
+
+import { RecipeSummary } from "/snippets/recipe-summary.jsx";
+import { DeployCommand } from "/snippets/deploy-command.jsx";
+import { modelCards } from "/snippets/model-cards-data.jsx";
+import { ModelGraphFigure } from "/snippets/fig-model-graph.jsx";
+
+<RecipeSummary models={modelCards} page="/models/deepseek-ocr" />
+
+DeepSeek-OCR reads page images and returns their text: scans, screenshots and rendered PDF pages. DeepEncoder (SAM-B into CLIP-L, then a projector) encodes each page, and a 3B DeepSeek-V2 MoE decoder (570M active) writes the text.
+
+<ModelGraphFigure
+  nodes={[
+    { name: "vision_encoder", role: "enc", walks: [{ name: "prefill_vision" }] },
+    { name: "LLM", role: "llm", keeps: ["KV pages", "sampler"],
+      walks: [{ name: "prefill_text" }, { name: "prefill_vision" }, { name: "decode", loop: "once per token", out: "text" }] },
+  ]}
+  edges={[{ from: "vision_encoder", to: "LLM" }]}
+/>
+
+## Deploy {#serve}
+
+The default puts the encoder and the decoder on one GPU. The encoder runs once per page and then idles.
+
+<a id="run-deepseek-ocr"></a>
+<a id="configs"></a>
+
+<DeployCommand extra="bagel" request="read-page" checkpoints={[
+  {"key": "deepseek_ocr", "label": "DeepSeek-OCR", "anchor": "run-deepseek-ocr", "weights": "https://huggingface.co/deepseek-ai/DeepSeek-OCR",
+   "configs": [{"file": "deepseek_ocr.yaml", "gpus": 1, "name": "Default", "use": "The only shipped config. The encoder and the decoder run on one GPU, with an 8192-token context and gundam views of up to 9 tiles.", "tested": "H200, Nov 2026"}]}
+]} />
+
+To change the view mode, [copy the shipped YAML](/serving#custom-configs), edit its `model_kwargs` and pass `--config` with its path.
+
+## Send a request {#request}
+
+### Read a page {#read-page}
+
+Supply a page image as `page.png` and print its text. `Free OCR.` asks for plain text. For markdown, send the model card's `<|grounding|>Convert the document to markdown.` instead.
+
+**Python SDK**
+
+```python
+from mstar import MStarClient
+
+client = MStarClient("http://localhost:8000")
+print(client.generate(
+    text='Free OCR.',
+    images='page.png',
+    input_modalities=('image', 'text'),
+    output_modalities=('text',),
+).text)
+```
+
+**curl**
+
+```bash
+curl -fsS http://localhost:8000/generate \
+  --form-string 'text=Free OCR.' \
+  -F files=@page.png \
+  --form-string input_modalities=image,text \
+  --form-string output_modalities=text \
+  --form-string streaming=false \
+  | python3 -c '
+import base64, json, sys
+
+outputs = json.load(sys.stdin)["outputs"]
+text = b"".join(base64.b64decode(chunk["data"]) for chunk in outputs["text"])
+print(text.decode())
+'
+```
+
+On `/v1/chat/completions`, send the page as an `image_url` part and the instruction as a text part.
+
+## Settings and defaults {#options}
+
+The view settings are deployment knobs in the YAML's `model_kwargs`. The API server cuts the views with PIL, as the model card's `infer` does.
+
+| Knob | Default | Effect |
+|---|---|---|
+| `image_mode` | `gundam` | The model card's view modes. `tiny`, `small`, `base` and `large` cut one view. `gundam` cuts a 1024 px padded global view plus 640 px tiles. |
+| `max_crops` | 9 | The most tiles `gundam` cuts. The model card's `infer` allows 9 and vLLM allows 6; A4 and Letter pages get the same 2x3 grid either way. Other modes refuse it. |
+
+Decoding is greedy unless the request sets `temperature`, as the model card decodes. `max_output_tokens` defaults to 4096, and a request whose prompt plus `max_output_tokens` exceeds the 8192-token context is refused.
+
+The images go first in the prompt, each as `<image>` on its own line, then the text, whatever order the chat parts arrive in. With the instruction before the page, the model mostly loops. Text that already holds `<image>` is used as written.
+
+Decode, image prefills packed up to 5120 tokens, and the encoder replay CUDA graphs. The encoder has one graph per view size and count, up to 8 views a call. Decode loops each token back on the GPU. `test/deepseek_ocr/parity_deepseek_ocr.py` checks the encoder rows, prefill logits and greedy ids against the checkpoint's remote code.
+
+## Limits {#limits}
+
+- There is no n-gram repetition ban yet (the model card's `no_repeat_ngram_size`, vLLM's `NGramPerReqLogitsProcessor`), so a page that loops runs to `max_output_tokens`.
+- Video and audio input are refused.
+- The chat route refuses tool calls, `n` above 1, stop sequences and OpenAI `logprobs`.
+- `baidu/Unlimited-OCR` shares the architecture but attends with R-SWA: generated tokens see the whole prompt plus the last 128 generated tokens. No read on the state contract keeps that yet, so its checkpoint is refused at load.

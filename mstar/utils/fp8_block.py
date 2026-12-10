@@ -119,7 +119,9 @@ def quantize_fp8_block_weight(
     bo, bi = block_size
     out_f, in_f = weight.shape
     nbo, nbi = _ceil_div(out_f, bo), _ceil_div(in_f, bi)
-    padded = torch.nn.functional.pad(weight.float(), (0, nbi * bi - in_f, 0, nbo * bo - out_f))
+    padded = weight.float()
+    if (out_f, in_f) != (nbo * bo, nbi * bi):
+        padded = torch.nn.functional.pad(padded, (0, nbi * bi - in_f, 0, nbo * bo - out_f))
     blocks = padded.view(nbo, bo, nbi, bi)
     fp8_max = torch.finfo(FP8_DTYPE).max
     scale_inv = (blocks.abs().amax(dim=(1, 3)) / fp8_max).clamp_min(torch.finfo(torch.float32).tiny)

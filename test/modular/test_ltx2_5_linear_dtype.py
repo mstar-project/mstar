@@ -81,15 +81,19 @@ class _Recording(nn.Module):
         return torch.float32
 
 
-def test_both_transformers_compile_under_the_schedules_recompile_limit(monkeypatch):
-    compiled = []
-    monkeypatch.setattr(torch, "compile", lambda fn, **kwargs: compiled.append(kwargs) or fn)
+def test_both_transformers_run_compiled_under_the_schedules_recompile_limit(monkeypatch):
+    import torch._dynamo.config as dynamo_config
+
+    seen = []
+    monkeypatch.setattr(torch, "compile", lambda fn, **kwargs: lambda: seen.append(dynamo_config.recompile_limit))
     steps = StepDtypes(("bf16", "fp8_block"))
-    LTXDenoiseSubmodule(
+    node = LTXDenoiseSubmodule(
         _Recording(), LTX25Config(), loop_name=DENOISE_LOOP, compile_transformer=True,
         linears=AppliedLinears(("x",), steps, _Recording()),
     )
+    with dynamo_config.patch(recompile_limit=8):  # restores by assignment, unlike monkeypatch
+        for module in node.transformers:
+            module.forward()
+        assert dynamo_config.recompile_limit == 8, "the limit stayed raised for every other compiled frame"
     limit = step_schedule_recompile_limit(steps)
-    assert [kwargs.get("recompile_limit") for kwargs in compiled] == [limit, limit], (
-        "past the limit a frame runs uncompiled"
-    )
+    assert seen == [limit, limit], "past the limit a frame runs uncompiled"

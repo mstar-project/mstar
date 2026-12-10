@@ -316,7 +316,7 @@ A model declares nothing for routing. When a node group has replicas, the conduc
 
 ### Tuned kernel configs {#tuned-kernel-configs}
 
-Launch configs that depend on the GPU and the shape, such as the fused MoE's tiles, live in one JSON table per GPU under `mstar/kernels/tables/<op>/`. A model on a shared component gets them without code of its own. Where no table has its shape, the component keeps its default config and the server logs the sweep command for that shape. `python -m benchmark.kernels.sweep` measures the candidates and writes the table, and `MSTAR_KERNEL_TABLES` serves a table before it is committed.
+Launch configs that depend on the GPU and the shape, such as the fused MoE's tiles, live in one JSON table per GPU under `mstar/kernels/tables/<op>/`. A model on a shared component gets them without code of its own. Where no table has its shape, the component keeps its default config and the server logs the sweep command for that shape. `python -m benchmark.kernels.sweep` measures the candidates and writes the table (on AMD GPUs it tunes Triton's HIP compiler options too), and `MSTAR_KERNEL_TABLES` serves a table before it is committed.
 
 ## Check the port {#testing}
 

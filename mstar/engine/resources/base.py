@@ -44,6 +44,21 @@ class CGSlotSpec:
     def num_tokens(self):
         return self.bucket.num_tokens
 
+    @property
+    def max_row_tokens(self) -> int:
+        """The most tokens one row of this bucket can carry: a batched capture
+        gives every row the same share, a packed one may give one row all."""
+        # deferred: the config module reaches back here through the submodule base
+        from mstar.engine.accelerator_graph_config import (
+            AcceleratorGraphConfigType,
+            PiecewiseConfigType,
+        )
+
+        kind = self.config.get_config_type()
+        if kind in (AcceleratorGraphConfigType.BASIC_BATCHED, PiecewiseConfigType.BATCHED):
+            return self.bucket.num_tokens // max(self.bucket.bs, 1)
+        return self.bucket.num_tokens
+
     def __str__(self) -> str:
         return f"{self.bucket} slot={self.slot}"
 
@@ -154,16 +169,15 @@ class CachedPrefix(NamedTuple):
     position: int
 
 
-@dataclass
+@dataclass(slots=True)
 class CachedLease:
-    """Rank 0's lease of a stream's cached prefix, which a TP follower takes as given: its ``pages``, and the
-    ones it ``lent``, which another request holds and so take no room."""
-    pages: list[int]
-    lent: list[int]
+    """Rank 0's lease of a resource's cached prefix, which a TP follower takes as given. Each resource that
+    leases subclasses it with what its followers need, as an ``@dataclass(slots=True)`` with a tag in
+    ``wire_types._TYPES``, so the wire carries it by that tag."""
 
 
-@dataclass
-class CachedSnapshot:
+@dataclass(slots=True)
+class CachedSnapshot(CachedLease):
     """Rank 0's lease of the recurrent state under a stream's cached prefix, which a TP follower takes as given:
     the snapshot ``slot`` (None where none fits), the ``tokens`` it restores and the KV cache's ``hit`` it was cut
     from."""
@@ -249,9 +263,17 @@ class Resource(ResidentHooks, ABC):
     def can_capture(self) -> bool:
         return True
 
-    def can_capture_step(self, step) -> bool:
+    def can_capture_step(self, step, spec: CGSlotSpec | None = None) -> bool:
         """Whether a graph captured over ``step``, this resource's part of a declared step, replays as it ran:
-        `can_capture`, unless the answer depends on the step."""
+        `can_capture`, unless the answer depends on the step.
+
+        The graph runners ask once per capture bucket, ``spec``, over one step of the bucket's config (its widest
+        bucket's in `AcceleratorGraphRunner`, its region's first shape's in `PiecewiseAcceleratorGraphRunner`),
+        so an answer read off ``step`` holds for the whole config, and one that depends on the bucket reads ``spec``
+        (`CGSlotSpec.max_row_tokens` bounds the rows a replay of it carries). A bucket some resource refuses is
+        warmed up and runs eagerly; a config whose every bucket is refused captures nothing. Answer from these and
+        the resource's configuration alone, never per-rank state, so every rank refuses the same buckets.
+        ``spec`` is None when the caller asks about the step alone."""
         return self.can_capture()
 
     @property
@@ -382,17 +404,17 @@ class Resource(ResidentHooks, ABC):
 
     def lease_cached_prefix(
         self, rid: str, node_name: str, graph_walk: str,
-    ) -> CachedLease | CachedSnapshot | None:
+    ) -> CachedLease | None:
         """On rank 0 of a TP node, lease the request's cached prefix and return the lease, or None. It leases
         when the micro scheduler measures a chunkable row (`Engine.unserved_len`), or else when the step is sent;
-        the send then gets back the lease taken first."""
+        the send then gets back the lease taken first. The followers' `adopt_cached_prefix` takes it back as it is."""
         return None
 
     def adopt_cached_prefix(
-        self, rid: str, node_name: str, graph_walk: str, lease: CachedLease | CachedSnapshot, caught_up: bool,
+        self, rid: str, node_name: str, graph_walk: str, lease: CachedLease, caught_up: bool,
     ) -> bool:
-        """On a TP follower, take rank 0's ``lease``. False until this rank holds its pages too, and
-        raises if it still lacks them once ``caught_up``."""
+        """On a TP follower, take rank 0's ``lease``, the pages it counts lent included. False until this rank
+        holds its pages too, and raises if it still lacks them once ``caught_up``."""
         return True
 
     def release_cached_prefix(self, rid: str, node_name: str, graph_walk: str) -> None:
