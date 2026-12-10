@@ -1,4 +1,4 @@
-"""The Qwen3-ViT blocks sharded over two gloo ranks match them unsharded.
+"""The Qwen3-ViT blocks and Omni's mergers sharded over two gloo ranks match them unsharded.
 
 CPU, a tiny Qwen3-Omni tower with random weights: each rank loads the same
 checkpoint into a tower built with the TP group, runs the block loop and the
@@ -80,6 +80,7 @@ def _rank(rank: int, store: str, out_dir: str):
         "outputs": _run(tower),
         "heads": [block.attn.num_heads for block in tower.blocks],
         "block_numel": sum(p.numel() for p in tower.blocks.parameters()),
+        "merger_numel": sum(p.numel() for p in tower.merger.parameters()),
     }
     torch.save(result, os.path.join(out_dir, f"rank{rank}.pt"))
     dist.destroy_process_group()
@@ -94,11 +95,13 @@ def test_two_ranks_reproduce_the_unsharded_tower(tmp_path):
     check_loaded(whole, load_hf_weights(whole, _checkpoint().items()), "tower")
     want = _run(whole)
     whole_block_numel = sum(p.numel() for p in whole.blocks.parameters())
+    whole_merger_numel = sum(p.numel() for p in whole.merger.parameters())
     for r in range(2):
         got = torch.load(tmp_path / f"rank{r}.pt")
         assert got["heads"] == [VISION["num_heads"] // 2] * VISION["depth"]
         # the linears halve; norms and the row-parallel biases (kept whole, added once) don't
         assert got["block_numel"] < whole_block_numel * 0.6
+        assert got["merger_numel"] < whole_merger_numel * 0.6
         for g, w in zip(got["outputs"], want, strict=True):
             torch.testing.assert_close(g, w, atol=1e-5, rtol=1e-5)
 
