@@ -38,9 +38,10 @@ def test_registration_vocabulary():
     assert str(ModelType.Chat | ModelType.Audios) == "chat,audios"
     assert str(ModelType.Videos) == "videos"
     assert str(ModelType.Realtime) == "realtime"
+    assert str(ModelType.Transcriptions) == "transcriptions"
     assert str(ModelType.TensorBased) == "tensor"
     for name in ("Chat", "Completions", "Embedding", "Images", "Videos",
-                 "Audios", "Realtime", "TensorBased"):
+                 "Audios", "Realtime", "TensorBased", "Transcriptions"):
         assert hasattr(ModelType, name), name
     for name in ("Text", "Tokens", "Tensor"):
         assert hasattr(ModelInput, name), name
@@ -210,6 +211,17 @@ def test_register_model_in_process(tmp_path):
                 speech,
                 model_dir,
                 "citest-tts",
+                worker_type=WorkerType.Aggregated,
+                needs=[],
+            )
+            # Transcriptions: on their own endpoint, as an ASR model registers them.
+            transcriptions = runtime.endpoint("mstar.citest_asr.generate_transcriptions")
+            await register_model(
+                ModelInput.Text,
+                ModelType.Transcriptions,
+                transcriptions,
+                model_dir,
+                "citest-asr",
                 worker_type=WorkerType.Aggregated,
                 needs=[],
             )

@@ -595,6 +595,9 @@ async def create_transcription(
     api, model_name, adapter, req, audio_bytes: bytes, filename: str | None,
     raw_request=None,
 ):
+    # The Dynamo integration's transcription bridge serves its requests through
+    # this too (mstar/integrations/dynamo/bridges.py), so it outlives the Python
+    # frontend's routes.
     fmt = (req.response_format or "json").lower()
     if fmt not in RESPONSE_FORMATS:
         raise HTTPException(
