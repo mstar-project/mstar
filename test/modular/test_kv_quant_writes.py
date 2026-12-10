@@ -1,9 +1,8 @@
 """Every write into an fp8 pool stores exactly the bytes `Fp8KV.quantize` gives.
 
 The pool's readers dequantize what is stored, so a writer that rounds, scales or saturates any other way changes what
-attention sees with no error. `write_tokens` writes through a Triton scatter on CUDA and an indexed copy elsewhere,
-and both are held to the rule. Qwen3's fused state op writes the pages itself, unscaled, so on an fp8 pool it runs
-its reference, which writes through `add`.
+attention sees with no error. `write_tokens` writes through a Triton scatter on CUDA and an indexed copy elsewhere, and
+Qwen3's fused state op writes the pages itself with the scales its target carries. All three are held to the rule.
 """
 
 from __future__ import annotations
@@ -186,12 +185,11 @@ def test_qwen3s_fused_write_takes_a_plain_cuda_pool():
     assert "qk_norm_rope_attend" in _handle(cache).fused_ops, "a plain pool lost the fused write"
 
 
-def test_no_fused_write_takes_an_fp8_pool():
-    """A fused op's target carries no scales, so every op leaves an fp8 pool to its reference."""
+def test_qwen3s_fused_writes_take_an_fp8_cuda_pool():
     cache = SimpleNamespace(layout=KVLayout.NHD, format=_fp8(HEADS), device=torch.device("cuda"),
                             layer_view=lambda i: None)
     fused = _handle(cache).fused_ops
-    assert not fused, f"{sorted(fused)} would write an fp8 pool with no scale"
+    assert {"qk_norm_rope_attend", "qk_norm_rope_add"} <= fused, f"an fp8 pool fuses only {sorted(fused)}"
 
 
 def test_qwen3s_reference_stores_its_rotated_k_quantized_on_an_fp8_pool():

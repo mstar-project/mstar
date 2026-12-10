@@ -20,7 +20,7 @@ import torch
 from torch import nn
 
 from mstar.distributed.communication import CommGroup
-from mstar.engine.state import PagedNHD, PagedNHDTarget, positions, state_op
+from mstar.engine.state import PagedNHDTarget, positions, state_op
 from mstar.model.components.decoder_layer import DecoderLayer, no_cursor, run_layers
 from mstar.model.components.distributed import (
     ColumnParallelLinear,
@@ -29,7 +29,7 @@ from mstar.model.components.distributed import (
     VocabParallelEmbedding,
 )
 from mstar.model.components.norm import RMSNorm
-from mstar.model.components.qk_norm_rope import norm_rotate, rope_cos_sin
+from mstar.model.components.qk_norm_rope import FUSED_WRITE_PAGES, norm_rotate, rope_cos_sin
 
 
 def _norm_rope_attend(
@@ -53,10 +53,7 @@ def _norm_rope_add(
     kv.add(layer, k=norm_rotate(k, k_weight, k_eps, cos[:, None], sin[:, None]).to(k.dtype), v=v, keep=keep)
 
 
-# The kernel is CUDA's, so any other device takes the reference.
-@state_op(
-    adds=("kv",), reads=("kv",), mutates=("q",), formats=(PagedNHD(devices={"cuda"}),), reference=_norm_rope_attend,
-)
+@state_op(adds=("kv",), reads=("kv",), mutates=("q",), formats=(FUSED_WRITE_PAGES,), reference=_norm_rope_attend)
 def qk_norm_rope_attend(
     kv, layer, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, q_weight: torch.Tensor, k_weight: torch.Tensor,
     pos_ids: torch.Tensor, theta: float, q_eps: float, k_eps: float, *, target: PagedNHDTarget,
@@ -67,12 +64,12 @@ def qk_norm_rope_attend(
 
     attention.qk_norm_rope_kv_write(
         q, k, v, q_weight, k_weight, pos_ids, target.cache, target.page_of_token, target.slot_of_token,
-        min(target.count, q.shape[0]), q_eps, k_eps, theta,
+        min(target.count, q.shape[0]), q_eps, k_eps, theta, target.k_scale, target.v_scale,
     )
     return kv.read(layer, q)
 
 
-@state_op(adds=("kv",), formats=(PagedNHD(devices={"cuda"}),), reference=_norm_rope_add)
+@state_op(adds=("kv",), formats=(FUSED_WRITE_PAGES,), reference=_norm_rope_add)
 def qk_norm_rope_add(
     kv, layer, k: torch.Tensor, v: torch.Tensor, k_weight: torch.Tensor, pos_ids: torch.Tensor, theta: float,
     k_eps: float, *, target: PagedNHDTarget,
@@ -84,7 +81,7 @@ def qk_norm_rope_add(
     no_q = k.new_empty(k.shape[0], 0, k.shape[2])
     attention.qk_norm_rope_kv_write(
         no_q, k, v, k_weight, k_weight, pos_ids, target.cache, target.page_of_token, target.slot_of_token,
-        min(target.count, k.shape[0]), k_eps, k_eps, theta,
+        min(target.count, k.shape[0]), k_eps, k_eps, theta, target.k_scale, target.v_scale,
     )
 
 

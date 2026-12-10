@@ -13,6 +13,7 @@ import triton.language as tl
 
 from mstar.engine.resources.kv.config import KVLayout, PagedKVConfig
 from mstar.engine.resources.kv.format import Fp8KV, KVFormat, PlainKV
+from mstar.utils.attention import divide_and_clamp
 
 if TYPE_CHECKING:
     from mstar.engine.resources.context_parallel import ContextParallel
@@ -191,11 +192,8 @@ def _kv_scatter_nhd_quant_kernel(
     dst = layer_ptr + page * stride_page + slot * stride_slot + offs
     k = tl.load(k_ptr + token * stride_kt + head * stride_kh + dim, mask=mask).to(tl.float32)
     v = tl.load(v_ptr + token * stride_vt + head * stride_vh + dim, mask=mask).to(tl.float32)
-    k_scale = tl.load(k_scale_ptr + head, mask=mask, other=1.0)
-    v_scale = tl.load(v_scale_ptr + head, mask=mask, other=1.0)
-    # div_rn rounds the divide as torch does, where / would approximate it
-    k = tl.clamp(tl.math.div_rn(k, k_scale), -BOUND, BOUND, propagate_nan=tl.PropagateNan.ALL)
-    v = tl.clamp(tl.math.div_rn(v, v_scale), -BOUND, BOUND, propagate_nan=tl.PropagateNan.ALL)
+    k = divide_and_clamp(k, tl.load(k_scale_ptr + head, mask=mask, other=1.0), BOUND)
+    v = divide_and_clamp(v, tl.load(v_scale_ptr + head, mask=mask, other=1.0), BOUND)
     tl.store(dst, k.to(layer_ptr.dtype.element_ty), mask=mask)
     tl.store(dst + stride_kv, v.to(layer_ptr.dtype.element_ty), mask=mask)
 
