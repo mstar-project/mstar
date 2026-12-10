@@ -11,7 +11,7 @@ from torch import nn
 
 from mstar.model.components.fp8_formats import FP8_BLOCK
 from mstar.model.components.quant_linear import QuantLinear
-from mstar.platforms import CudaPlatform
+from mstar.platforms import CudaPlatform, RocmPlatform
 from mstar.utils import dense_fp8
 from mstar.utils.fp8_block import FP8_DTYPE, dequantize_fp8_block_weight, quantize_fp8_block_weight
 
@@ -29,8 +29,9 @@ def _per_element(scale_inv, rows, cols):
     return scale_inv.repeat_interleave(128, 0).repeat_interleave(128, 1)[:rows, :cols]
 
 
-def test_each_element_rounds_by_at_most_half_an_e4m3_step_of_its_own_binade():
-    w = _weight()
+@pytest.mark.parametrize(("rows", "cols"), [(256, 384), (200, 300)], ids=["whole_blocks", "padded"])
+def test_each_element_rounds_by_at_most_half_an_e4m3_step_of_its_own_binade(rows, cols):
+    w = _weight(rows, cols)
     q, scale_inv = quantize_fp8_block_weight(w)
     assert q.dtype == FP8_DTYPE and scale_inv.dtype == torch.float32 and scale_inv.shape == (2, 3)
     scale = _per_element(scale_inv, *w.shape)
@@ -83,3 +84,30 @@ def test_fp8_block_runs_only_where_the_cublas_probe_ran(monkeypatch, probed):
 
 def test_fp8_block_is_refused_on_the_host():
     assert FP8_BLOCK.unavailable_reason(torch.device("cpu")) is not None, "the host has no block-scaled GEMM"
+
+
+def test_fp8_block_is_refused_on_rocm_without_probing(monkeypatch):
+    """ROCm's devices are "cuda" too. The probe there would run cuBLAS's e4m3 GEMM on an AMD GPU."""
+    monkeypatch.setattr(dense_fp8, "current_platform", RocmPlatform())
+    monkeypatch.setattr(dense_fp8, "_probe_w8a8", lambda device: pytest.fail("probed on ROCm"))
+    assert "NVIDIA" in FP8_BLOCK.unavailable_reason(torch.device("cuda", 0))
+
+
+def test_the_check_probes_once_and_reserves_no_counters(monkeypatch):
+    probes = []
+    monkeypatch.setattr(dense_fp8, "current_platform", CudaPlatform())
+    monkeypatch.setattr(dense_fp8, "_W8A8_OK", {})
+    monkeypatch.setattr(dense_fp8, "_COUNTERS", {})
+    monkeypatch.setattr(dense_fp8, "_probe_w8a8", lambda device: probes.append(device) or True)
+    device = torch.device("cuda", 0)
+    assert FP8_BLOCK.unavailable_reason(device) is None and FP8_BLOCK.unavailable_reason(device) is None
+    assert probes == [device]
+    assert dense_fp8._COUNTERS == {}, "a check that is refused afterwards would leave the counters allocated"
+
+
+def test_quantizing_a_weight_reserves_the_kernels_counters_on_its_device(monkeypatch):
+    """At load, so that the first use inside a graph capture finds them."""
+    reserved = []
+    monkeypatch.setattr(dense_fp8, "reserve", reserved.append)
+    QuantLinear.from_linear(nn.Linear(256, 128, dtype=torch.bfloat16), FP8_BLOCK)
+    assert reserved == [torch.device("cpu")]
