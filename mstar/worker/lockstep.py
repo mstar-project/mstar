@@ -5,8 +5,9 @@ Rank 0 of an instance decides what runs and broadcasts each step as a
 from its own copy of the inputs (AGENTS.md invariant 11). This holds what that
 takes on each side, except the choice between the follow head and a
 colocated node, which is ``MicroScheduler``'s. ``build_follow_step`` opens the
-head on the serial path; ``Worker._try_follow_speculation`` repeats that
-sequence by hand on the async path, popping only the fresh rows.
+head on the serial path, and during the step before it for a yield-away;
+``Speculator.follow`` repeats that sequence by hand for a speculative head,
+popping only the fresh rows.
 """
 from __future__ import annotations
 
@@ -139,6 +140,8 @@ class Lockstep:
         # leader steps that will NOT be followed by a head; the leader said so
         # (TPNoSpeculation) or this rank closed the step
         self._no_spec: RecentSet[int] = RecentSet(_TP_NOSPEC_KEEP)
+        # step seq -> the yield-away its marker said comes next (``TPNoSpeculation.yield_away_seq``)
+        self._yield_away_after: dict[int, int] = {}
         self._leader_gap_warned = False
         # rank 0's moves this rank has yet to replay, on any of the nodes it follows
         self._pending_delta = OffloadDelta.new()
@@ -318,9 +321,18 @@ class Lockstep:
         """If this worker leads ``pending`` and no head went out for it (nothing
         speculated, or a non-parallel target, never broadcast), tell the
         followers none will, so each step they await settles on exactly one of
-        {head, marker}."""
+        {head, marker}.
+
+        When ``speculation`` is a yield-away of a node this worker leads, the
+        caller broadcasts it next, and the marker names its seq to the followers
+        that receive it, so they build it during ``pending`` as this rank did."""
         if not self.leads_async(pending.node_name) or (speculation is not None and speculation.tp_seq >= 0):
             return
+        yield_away_seq, takers = -1, ()
+        if speculation is not None and speculation.is_yield_away:
+            takers = self._followers.get(speculation.node_batch.node_name, ())
+            if takers:
+                yield_away_seq = self._broadcast_seq
         # Not ``pending.node_batch.request_ids``: the GPU thread may be
         # ``drop_rids``-ing that list right now (empty at B=1 on a veto).
         sample_rid = next(iter(pending.batch.request_to_worker_graph))
@@ -335,6 +347,7 @@ class Lockstep:
                         node_name=pending.node_name,
                         graph_walk=pending.graph_walk,
                         spec_from_seq=pending.tp_seq,
+                        yield_away_seq=yield_away_seq if worker in takers else -1,
                     )
                 )
             )
@@ -439,6 +452,15 @@ class Lockstep:
         """The leader sends no head from its step ``spec_from_seq``."""
         if self.async_for(message.node_name):
             self._no_spec.add(message.spec_from_seq)
+            if message.yield_away_seq >= 0:
+                after = self._yield_away_after
+                after[message.spec_from_seq] = message.yield_away_seq
+                if len(after) > _TP_NOSPEC_KEEP:
+                    del after[next(iter(after))]
+
+    def yield_away_after(self, seq: int) -> int:
+        """The seq of the yield-away the leader built during step ``seq`` and sent after its marker, or -1."""
+        return self._yield_away_after.get(seq, -1)
 
     def forward_teardown(self, rid: int, message: WorkerMessage) -> None:
         """Fan a DRAIN or a REMOVE out to the followers of each TP group this
@@ -562,6 +584,30 @@ class Lockstep:
             # leave the other ranks stuck in its collective.
             raise SystemExit(f"TP ranks diverged: {exc}") from exc
 
+    def settle_behind(self, in_flight: PendingBatch | None, serial_fallback: bool = False) -> bool:
+        """``settle_delta`` for a head built while step ``in_flight`` may still run here (None: none does). A move
+        owed to its commit (``awaits_commit``) waits for that commit, which follows the step's launch; any other
+        unsettled move is False, to retry. One still unsettled after the commit is a divergence, unless the head has
+        a serial path (``serial_fallback``), which retries it as it always has."""
+        if in_flight is None:
+            return self.settle_delta(caught_up=True)
+        committed = in_flight.node_batch.commit_done
+        caught_up = committed.is_set()
+        while not self.settle_delta(caught_up):
+            if not self.awaits_commit(in_flight.node_batch.request_ids):
+                return False
+            if caught_up:
+                if serial_fallback:
+                    return False
+                raise SystemExit(
+                    f"TP ranks diverged: rank 0's moves still wait on step seq {in_flight.tp_seq} "
+                    "after it committed here"
+                )
+            # every exit of the step releases its commit
+            committed.wait()
+            caught_up = True
+        return True
+
     def pop_follow_head(self) -> ScheduleTPNode:
         """Sole exit for a queued follow step: every consumer (the serial path
         and the async follower's build path) pops here. `void_follow_head`
@@ -672,12 +718,13 @@ class Lockstep:
             )
         return result
 
-    def build_follow_step(self) -> ScheduledBatch | None:
-        """The step at the head of the FIFO, popped, on the serial path: readiness
-        for every rid so it pops all or none, under the leader's graph walk. No
-        step of the node is in flight here. None to wait: every pending move has
-        to land before the step is built."""
-        if not self.settle_delta(caught_up=True):
+    def build_follow_step(self, in_flight: PendingBatch | None = None) -> ScheduledBatch | None:
+        """The step at the head of the FIFO, popped: readiness for every rid so it
+        pops all or none, under the leader's graph walk. On the serial path no step
+        is in flight here; a yield-away is built during ``in_flight``, none of whose
+        rows it holds. None to wait: every pending move has to land before the step
+        is built."""
+        if not self.settle_behind(in_flight, serial_fallback=True):
             return None
         head = self.follow_head()
         if not head.request_ids:

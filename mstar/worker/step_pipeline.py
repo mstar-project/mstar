@@ -758,8 +758,10 @@ class StepPipeline:
         self, pending: PendingBatch,
     ) -> tuple[BatchedModelOutput | None, Speculation | None]:
         """Wait for step N and settle the leader's decision about N+1. Returns
-        ``(outputs or None, armed head or None)``. Once N is done this never
-        returns without a decision: going serial early strands the leader."""
+        ``(outputs or None, armed head or yield-away or None)``. Once N is done
+        this never returns without a decision: going serial early strands the
+        leader. A yield-away the leader built during N is built here during N
+        too, or left to the serial path once N is done."""
         s = pending.tp_seq
         outputs: BatchedModelOutput | None = None
         t_done = last_warn = 0.0
@@ -768,7 +770,13 @@ class StepPipeline:
                 outputs = self._step_result(pending)
                 t_done = last_warn = _time.perf_counter()
             if self.lockstep.is_no_spec(s):
-                return outputs, None
+                yield_away = self._follow_yield_away(pending)
+                if yield_away is not None or outputs is not None or self.lockstep.yield_away_after(s) < 0:
+                    return outputs, yield_away
+                # its head or its inputs are still on the way, and N still runs
+                self.communicator.wait_for_work(20)
+                self.ingest.poll()
+                continue
             head = self.lockstep.follow_head()
             if head is not None and head.speculative and head.spec_from_seq == s:
                 void = self.speculator.step_voids_head(pending) if outputs is not None else None
@@ -784,16 +792,7 @@ class StepPipeline:
                 # leader pre-plans every head it sends and this rank's pages must move as the leader's do.
                 spec = self.speculator.follow(pending)
                 if spec is not None:
-                    # Its rids count as in flight now, so a remove landing before
-                    # submit is deferred like any other; ``_set_pending`` re-derives
-                    # the set on submit.
-                    self._hold_rows(
-                        CHAIN_LANE,
-                        self._rows_by_lane.get(CHAIN_LANE, frozenset()).union(
-                            spec.scheduled_batch.request_to_worker_graph,
-                        ),
-                    )
-                    self._arm(spec)
+                    self._arm_followed(spec)
                     return outputs, spec
                 # Not buildable yet (fresh rid / stream chunk): poll and retry.
             elif head is not None and head.spec_seq > s:
@@ -814,6 +813,28 @@ class StepPipeline:
                         self.worker_id, s, now - t_done,
                         head is not None and head.spec_from_seq == s,
                     )
+
+    def _follow_yield_away(self, pending: PendingBatch) -> Speculation | None:
+        """The yield-away N's marker names, built and armed if it is at the head of the FIFO and buildable now."""
+        seq = self.lockstep.yield_away_after(pending.tp_seq)
+        head = self.lockstep.follow_head()
+        if seq < 0 or head is None or head.spec_seq != seq:
+            return None
+        # Rank 0 tore these down before it built the step.
+        self._teardown(self.in_flight_rids)
+        spec = self.speculator.follow_yield_away(pending)
+        if spec is not None:
+            self._arm_followed(spec)
+        return spec
+
+    def _arm_followed(self, spec: Speculation) -> None:
+        # Its rids count as in flight now, so a remove landing before submit is
+        # deferred like any other; ``_set_pending`` re-derives the set on submit.
+        self._hold_rows(
+            CHAIN_LANE,
+            self._rows_by_lane.get(CHAIN_LANE, frozenset()).union(spec.scheduled_batch.request_to_worker_graph),
+        )
+        self._arm(spec)
 
     def _handle_error(
         self,
