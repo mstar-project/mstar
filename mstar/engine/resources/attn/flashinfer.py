@@ -370,18 +370,18 @@ class FlashInferManager(PlacedAttention):
                 dict(batch_size=num_rows, accelerator_graph=True, **kv_kwargs), bucket.num_tokens,
             )
         elif split is not None:
-            # its own workspaces: both wrappers are planned for the one step
-            decode_workspace = self._workspaces.get(f"{label}.split_decode", lease.slot)
+            # Both halves run on the slot's workspace, as every other capture of the slot does: they run one after
+            # the other on one stream, and what each plan keeps between plan and run is in its own int buffer.
             wrapper = FlashInferMixedWrapper(
-                decode_workspace=decode_workspace,
-                prefill_workspace=self._workspaces.get(f"{label}.split_prefill", lease.slot),
+                decode_workspace=workspace,
+                prefill_workspace=workspace,
                 batch_size=num_rows,
                 max_total_tokens=bucket.num_tokens,
                 max_prefill_rows=split.max_prefill_rows(
                     self._max_rows_in_combined, num_rows,
                 ),
                 use_tensor_cores=self._decode_tensor_cores,
-                decode_wrapper=self._fmha_wrapper(decode_workspace, num_rows),
+                decode_wrapper=self._fmha_wrapper(workspace, num_rows),
                 **kv_kwargs,
             )
         elif one_token_rows(bucket.bs, bucket.num_tokens, force_prefill):
