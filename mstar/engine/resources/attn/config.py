@@ -62,6 +62,9 @@ class AttnBackend(Enum):
     FLASHINFER_MLA = "flashinfer_mla"
     # ROCm: AITER's Triton unified attention over the paged cache
     AITER = "aiter"
+    # Triton paged attention with a per-query distance bias and per-query sinks
+    # (`rel_bias.RelBiasAttentionManager`), which AUTO picks for an attention that declares either
+    REL_BIAS = "rel_bias"
 
 
 @dataclass
@@ -107,8 +110,19 @@ class AttentionConfig:
     verify_span: int = 1
     # FlashInfer only: the kernel its verify steps (``AttentionStep.verify``) run on.
     verify_backend: VerifyBackend = VerifyBackend.AUTO
+    # (rank, distances): each call passes a bias in two factors, ``bias_query`` (rank values per
+    # query and head) and ``bias_table`` (rank x distances); the key at distance d gains their
+    # product's column d after the scale (`Attend.position_bias`). None passes none.
+    position_bias: tuple[int, int] | None = None
+    # Each call passes one more logit per query and head, which joins the softmax and weighs no value.
+    sinks: bool = False
 
     def __post_init__(self) -> None:
+        if self.position_bias is not None and not (
+            type(self.position_bias) is tuple and len(self.position_bias) == 2
+            and all(type(n) is int and n > 0 for n in self.position_bias)
+        ):
+            raise ValueError("position_bias must be None or (rank, distances), two positive integers")
         if self.sliding_window is not None and (
             type(self.sliding_window) is not int or self.sliding_window <= 0
         ):
@@ -243,6 +257,10 @@ class AttentionSpec(NodeResourceSpec):
             self.config.check_verify_backend()
 
 
+# the backends that read the pages of a pool group that keeps a window (`PagedKVConfig.keep_window`)
+WINDOW_POOL_BACKENDS = (AttnBackend.AUTO, AttnBackend.FLASHINFER, AttnBackend.REL_BIAS)
+
+
 def derive_kv_groups(name: str, cfg: KVConfig, specs: Mapping[str, NodeResourceSpec]) -> list[str]:
     """Pool ``name``'s groups (`PagedKVConfig.keep_window`), from the attentions over it whose
     ``sliding_window`` is shorter than its ``max_seq_len`` (a longer one keeps every token),
@@ -283,9 +301,9 @@ def derive_kv_groups(name: str, cfg: KVConfig, specs: Mapping[str, NodeResourceS
         for key, reader in readers.items():
             if isinstance(reader, CrossAttentionSpec):
                 problems.append(f"keeps a window, whose pages cross attention {key!r} doesn't read")
-            elif reader.config.backend not in (AttnBackend.AUTO, AttnBackend.FLASHINFER):
+            elif reader.config.backend not in WINDOW_POOL_BACKENDS:
                 problems.append(
-                    f"keeps a window, whose pages only the flashinfer backend reads, "
+                    f"keeps a window, whose pages only the flashinfer and rel_bias backends read, "
                     f"not attention {key!r}'s {reader.config.backend.value}"
                 )
     if not paged:

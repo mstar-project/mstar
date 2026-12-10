@@ -69,6 +69,21 @@ def test_matches_the_shared_runner(tokens, limit, hidden):
 
 
 @gpu
+@pytest.mark.parametrize("rows, width", [(1, 1152), (300, 384)])
+def test_softcapped_swiglu_matches_its_formula(rows, width):
+    """``cap(gate, 4) * sigmoid(gate) * cap(up, 25)``, ``cap(x, c) = c * tanh(x / c)``, on inputs past both caps."""
+    from mstar.utils.fused_moe.kernels import act_and_mul_triton
+
+    torch.manual_seed(0)
+    h1 = (torch.randn(rows, 2 * width, device="cuda") * 40).to(torch.bfloat16)
+    h2 = torch.empty(rows, width, device="cuda", dtype=torch.bfloat16)
+    act_and_mul_triton(h1, h2, activation="silu", softcaps=(4.0, 25.0))
+    g, u = h1.float().chunk(2, dim=1)
+    want = 4 * torch.tanh(g / 4) * torch.sigmoid(g) * 25 * torch.tanh(u / 25)
+    torch.testing.assert_close(h2.float(), want.to(torch.bfloat16).float(), rtol=1e-2, atol=1e-2)
+
+
+@gpu
 @pytest.mark.parametrize("rows, width", [(1, 4096), (300, 4096), (2401, 256), (77, 384)])
 @pytest.mark.parametrize("limit", [10.0, None])
 def test_glue_kernels_match_the_shared_ones(rows, width, limit):
