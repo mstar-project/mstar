@@ -504,8 +504,6 @@ class FlashInferManager(PlacedAttention):
         if ctx.resident is not None and ctx.slot_lease.bucket in ctx.resident.host_plan_free:
             return
         refuse_context_only(step, type(self).__name__)
-        if self._window_left >= 0 and not step.causal:
-            raise ValueError("sliding_window requires causal attention")
         if self._hide_last and step.causal:
             raise ValueError("hide_last hides keys of a non-causal step, and this step is causal")
         self.reset_default_cursors()
@@ -542,6 +540,10 @@ class FlashInferManager(PlacedAttention):
             # not on a pre-plan: the step in flight may still read its own
             self._step_qo.clear()
         laps = PhaseLaps(f"{ctx.plan_phase}.attn.")
+        # When `hide_last` trims each row's KV length on the host, FlashInfer's bottom-right alignment
+        # shifts query positions left by `hide_last`; shrinking `window_left` by the same amount keeps
+        # each query's left boundary at `q_pos - (sliding_window - 1)`.
+        window_left = self._window_left - self._hide_last if self._window_left >= 0 else -1
         for label, kv_out in plan_outputs.items():
             indptrs = kv_out.cpu_indptrs
             if self._hide_last:
@@ -553,9 +555,11 @@ class FlashInferManager(PlacedAttention):
                 # this rank's own queries over the whole step's keys, every rank storing the
                 # group whole (eager only, `SeqShardSpec.eager`)
                 assert lease is None, "a leased step split under kv_gather"
+                if not step.causal and window_left >= 0:
+                    raise ValueError("non-causal sliding_window is unsupported under kv_gather split steps")
                 own = own_queries(indptrs, r, self._group.page_size, step.causal)
                 wrapper = self._eager_wrapper(label, False, ctx.slot)
-                wrapper.plan(causal=step.causal, dtype=self._dtype, window_left=self._window_left,
+                wrapper.plan(causal=step.causal, dtype=self._dtype, window_left=window_left,
                              **own.to_kwargs_dict())
                 self._step_qo[label] = to_device_nonblocking(indptrs.qo_indptr, self._device)
                 plan_states[label] = wrapper
@@ -600,7 +604,7 @@ class FlashInferManager(PlacedAttention):
             laps.lap("wrapper")
             # TODO: cache the latest plan state
             wrapper.plan(
-                causal=step.causal, dtype=self._dtype, window_left=self._window_left,
+                causal=step.causal, dtype=self._dtype, window_left=window_left,
                 **kwargs,
             )
             laps.lap("wrapper_plan")

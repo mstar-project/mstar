@@ -30,7 +30,7 @@ from mstar.engine.resources.attn.aiter import (
 )
 from mstar.engine.resources.attn.base import AttentionManager, EagerSlotKey
 from mstar.engine.resources.attn.config import AttentionStep, refuse_context_only
-from mstar.engine.resources.attn.rel_bias_kernels import rel_paged_attention, window_first_page
+from mstar.engine.resources.attn.rel_bias_kernels import decode_splits, rel_paged_attention, window_first_page
 from mstar.engine.resources.base import CGSlotKey
 from mstar.engine.resources.kv.config import PagedKVConfig
 from mstar.engine.resources.kv.plan import KVPlanOutputs
@@ -90,10 +90,10 @@ class RelBiasAttentionManager(AttentionManager):
         self._cg_images: dict[CGSlotKey, _PlanImage] = {}
         self._eager_images: dict[EagerSlotKey, _PlanImage] = {}
         self._stager = PinnedStager(torch.int32)
-        # whether each captured key planned one query a row, which its replays must too
-        self._cg_kinds: dict[CGSlotKey, bool] = {}
-        self._current_plans: dict[str, tuple[_Staged, bool]] = {}
-        self._preplan_plans: dict[str, tuple[_Staged, bool]] = {}
+        # whether each captured key planned (single_query_rows, split_k), which its replays must too
+        self._cg_kinds: dict[CGSlotKey, tuple[bool, bool]] = {}
+        self._current_plans: dict[str, tuple[_Staged, bool, bool]] = {}
+        self._preplan_plans: dict[str, tuple[_Staged, bool, bool]] = {}
         self._preplanned = False
 
     @property
@@ -151,16 +151,18 @@ class RelBiasAttentionManager(AttentionManager):
             if self._window:
                 rows = window_rows(rows, self._window, page)
             if lease is not None:
-                plans[label] = self._stage_captured(label, rows, lease, ctx.force_prefill)
+                plans[label] = self._stage_captured(label, rows, lease, ctx.force_prefill, step.verify)
             else:
-                plans[label] = self._stage_eager(label, rows, ctx.slot)
+                plans[label] = self._stage_eager(label, rows, ctx.slot, step.verify)
         if ctx.is_preplan:
             self._preplan_plans = plans
             self._preplanned = True
         else:
             self._current_plans = plans
 
-    def _stage_captured(self, label: str, rows, lease: SlotLease, force_prefill: bool) -> tuple[_Staged, bool]:
+    def _stage_captured(
+        self, label: str, rows, lease: SlotLease, force_prefill: bool, verify: bool = False,
+    ) -> tuple[_Staged, bool, bool]:
         num_rows = rows.qo_indptr.shape[0] - 1
         num_tokens = lease.bucket.num_tokens
         # a decode bucket has one token a row; a packed bucket's row can hold all of its tokens,
@@ -169,11 +171,13 @@ class RelBiasAttentionManager(AttentionManager):
         if single and not single_query_rows(rows.qo_indptr):
             raise RuntimeError(f"rel_bias attention: decode bucket {lease.bucket} planned a row with more than one "
                                "query token")
+        split_k = single or verify
         key = CGSlotKey(bucket=lease.bucket, slot=lease.slot, label=label)
-        first = self._cg_kinds.setdefault(key, single)
-        if first != single:
+        kind = (single, split_k)
+        first = self._cg_kinds.setdefault(key, kind)
+        if first != kind:
             raise RuntimeError(f"rel_bias attention: bucket {lease.bucket} label {label!r} was captured with "
-                               f"single_query_rows={first} and is now planned with {single}")
+                               f"(single_query_rows, split_k)={first} and is now planned with {kind}")
         width = self._row_width(num_tokens)
         numel = _image_numel(num_rows, width)
         image = self._cg_images.get(key)
@@ -182,9 +186,9 @@ class RelBiasAttentionManager(AttentionManager):
         elif image.numel != numel:
             raise RuntimeError(f"rel_bias attention: bucket {lease.bucket} label {label!r} now plans a different "
                                "number of rows than it was captured with")
-        return stage_plan(image, rows, width, 0, 1, 1), single
+        return stage_plan(image, rows, width, 0, 1, 1), single, split_k
 
-    def _stage_eager(self, label: str, rows, slot: int) -> tuple[_Staged, bool]:
+    def _stage_eager(self, label: str, rows, slot: int, verify: bool = False) -> tuple[_Staged, bool, bool]:
         num_rows = rows.qo_indptr.shape[0] - 1
         width = int(np.diff(rows.kv_indptr).max()) if num_rows else 1
         numel = _image_numel(num_rows, width)
@@ -192,7 +196,8 @@ class RelBiasAttentionManager(AttentionManager):
         image = self._eager_images.get(key)
         if image is None or image.numel < numel:
             image = self._eager_images[key] = _PlanImage(max(numel, 4096), self._device, self._stager)
-        return stage_plan(image, rows, width, 0, 1, 1), single_query_rows(rows.qo_indptr)
+        single = single_query_rows(rows.qo_indptr)
+        return stage_plan(image, rows, width, 0, 1, 1), single, single or verify
 
     def clear_preplan(self):
         # rebind instead of clear, since a consumed preplan dict is the live one
@@ -234,13 +239,14 @@ class RelBiasAttentionManager(AttentionManager):
 
     @torch.compiler.disable
     def _attend(self, q, label, kv_cache_layer, bias_query, bias_table, sinks) -> torch.Tensor:
-        plan, single = self._current_plans[label]
+        plan, single, split_k = self._current_plans[label]
         assert q.shape[0] >= plan.num_tokens, (
             f"rel_bias attention: q has {q.shape[0]} tokens, the plan covers {plan.num_tokens}"
         )
         qk = q if q.dtype == self._dtype else q.to(self._dtype)
+        splits = decode_splits(plan.block_table.shape[0], kv_cache_layer.shape[3], qk.device) if split_k else 1
         return rel_paged_attention(
             qk, kv_cache_layer[:, 0], kv_cache_layer[:, 1], plan.block_table, plan.cu_seqlens_q, plan.seqused_k,
             scale=self._scale, window=self._window, bias_query=bias_query, bias_table=bias_table, sinks=sinks,
-            single_query_rows=single,
+            single_query_rows=single, splits=splits,
         ).to(q.dtype)

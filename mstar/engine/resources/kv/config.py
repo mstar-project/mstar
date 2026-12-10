@@ -199,14 +199,20 @@ class PagedKVConfig(KVConfig):
         if self.page_size is not None:
             check_sizes({"page_size": self.page_size})
 
-    def keep_window(self, window: int | None, layers: tuple[int, ...]) -> None:
+    def keep_window(self, window: int | None, layers: tuple[int, ...], verify_span: int = 1) -> None:
         """Keep about ``window`` tokens per request of ``layers``, some of the pool's, and every
         token of the rest; ``layers`` empty keeps every token of every layer.
 
         A page of either group is the same bytes, so both draw from one arena: with F full and
         S sliding layers, a page holds ``tokens_per_page`` tokens of the full layers or
         ``tokens_per_page·F/S`` of the sliding ones. Derived, it is (S/g)·k, g = gcd(F, S), for
-        the smallest k that puts at least MIN_GROUP_PAGE tokens in a page of either group."""
+        the smallest k that puts at least MIN_GROUP_PAGE tokens in a page of either group.
+
+        ``verify_span`` adds a retention margin of ``max(verify_span - 1, 0)`` tokens so a
+        speculative verify commit never evicts visible window pages before ``correct_len``
+        rewinds the rejected tail."""
+        if type(verify_span) is not int or verify_span < 1:
+            raise ValueError(f"verify_span must be a positive int, got {verify_span!r}")
         full = tuple(i for i in range(self.num_layers) if i not in layers)
         if layers and not full:
             raise ValueError("every layer keeps a window; a pool keeps one only beside layers that keep every token")
@@ -227,8 +233,10 @@ class PagedKVConfig(KVConfig):
                     f"pages; use a multiple of {step}"
                 )
             page = tokens * len(full) // len(layers)
-            # the window in whole pages: a stream releases its front pages past it at commit
-            groups += (KVGroup(tuple(layers), page, RetentionPolicy(context_budget=-(-window // page) * page)),)
+            # the window plus the largest unsettled verify tail, in whole pages: a stream
+            # releases its front pages past it at commit
+            budget = window + max(verify_span - 1, 0)
+            groups += (KVGroup(tuple(layers), page, RetentionPolicy(context_budget=-(-budget // page) * page)),)
         self.groups = self._kept_groups = groups
 
     @property

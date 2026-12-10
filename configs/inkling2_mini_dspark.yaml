@@ -1,0 +1,17 @@
+model: "inkling2_mini"
+# Inkling 2 Mini with its bundled 3-layer DSpark drafter (mtp.safetensors, 7 drafts per step).
+# Native NVFP4/MXFP8 routed experts keep weights ~20 GB; draft_kv adds 3 small KV layers.
+max_seq_len: 32768
+model_kwargs:
+  draft:
+    method: dspark
+node_groups:
+  - node_names: [LLM]
+    ranks: [0]
+resources:
+  kv_cache:
+    max_num_pages: 640
+  draft_kv:
+    max_num_pages: 640
+  sconv:
+    max_slots: 65

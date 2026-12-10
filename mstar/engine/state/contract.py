@@ -189,21 +189,30 @@ class Bidirectional(Mask):
 
 @dataclass(frozen=True)
 class DraftBlock(Mask):
-    """Sees {k : k < n - hide_last}, where n is the length of q's row on this array after this layer's latest add:
-    every entry the row keeps, and this step's adds but their last ``hide_last``, both ways. It uses no query position.
-    A block drafter's mask: its block of mask tokens sees itself whole, and the last ``hide_last`` rows only pad the
-    block to the step's span. Each row's step adds at least ``hide_last`` entries, and the row sees at least one."""
+    """Sees {k : k < n - hide_last} (and, with ``window``, {k : q - window < k < n - hide_last}), where n is the
+    length of q's row on this array after this layer's latest add: every entry the row keeps (within ``window``),
+    and this step's adds but their last ``hide_last``, both ways. A block drafter's mask: its block of mask tokens
+    sees itself whole, and the last ``hide_last`` rows only pad the block to the step's span. Each row's step adds
+    at least ``hide_last`` entries, and the row sees at least one."""
 
     uses_query_position = False
     sees_step_whole = True
 
     _: KW_ONLY
     hide_last: int
+    window: int | None = None
 
     def __post_init__(self):
-        if not _is_positive(self.hide_last):
-            raise ValueError(f"DraftBlock.hide_last must be a positive int, got {self.hide_last!r}; with none hidden "
-                             "it sees what Bidirectional() sees, so declare that")
+        if self.window is not None and not _is_positive(self.window):
+            raise ValueError(f"DraftBlock.window must be None or a positive int, got {self.window!r}")
+        if self.window is None:
+            if not _is_positive(self.hide_last):
+                raise ValueError(f"DraftBlock.hide_last must be a positive int, got {self.hide_last!r}; with none "
+                                 "hidden it sees what Bidirectional() sees, so declare that")
+        elif type(self.hide_last) is not int or self.hide_last < 0:
+            raise ValueError(f"DraftBlock.hide_last must be an int >= 0, got {self.hide_last!r}")
+        elif self.hide_last >= self.window:
+            raise ValueError(f"DraftBlock.window ({self.window}) must be greater than hide_last ({self.hide_last})")
 
 
 @dataclass(frozen=True)

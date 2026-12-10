@@ -225,11 +225,17 @@ class KVCache:
         buf = torch.zeros(cfg.num_units, unit, dtype=dtype, device=device)
         self.tensor = buf.unsqueeze(0)
         self._layers = [None] * cfg.num_layers
+        self._group_views: list[tuple[torch.Tensor, int]] = [None] * cfg.num_layers  # type: ignore[list-item]
         for g, group in enumerate(cfg.groups):
             slots = self.page_slots if g == 0 else group.page_size
             view = buf.view(cfg.num_units, len(group.layers), 2, slots, heads, dim).transpose(0, 1)
             for j, layer in enumerate(group.layers):
                 self._layers[layer] = view[j]
+                self._group_views[layer] = (view, j)
+
+    def group_view(self, layer_idx: int) -> tuple[torch.Tensor, int]:
+        """The whole pool viewed in ``layer_idx``'s group layout and the layer's index in it."""
+        return self._group_views[layer_idx]
 
     def _check_ungrouped(self, what: str) -> None:
         # these index ``tensor`` by layer and token, which a page of two groups doesn't have

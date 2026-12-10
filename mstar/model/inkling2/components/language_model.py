@@ -233,11 +233,13 @@ class DynamicConv(nn.Module):
 
 
 class StepInputs(NamedTuple):
-    """What every layer of one step shares: the convolutions' index and the full-attention layers' log
-    scale per token (``1 + alpha * log(max((position + 1) / n_floor, 1))``)."""
+    """What every layer of one step shares: the convolutions' index, the full-attention layers' log
+    scale per token (``1 + alpha * log(max((position + 1) / n_floor, 1))``), and the verify block span
+    (1 outside speculative verification)."""
 
     conv: ConvIndex
     log_scale: torch.Tensor  # (tokens,) fp32
+    verify_span: int = 1
 
 
 class Inkling2Attention(nn.Module):
@@ -302,6 +304,8 @@ class Inkling2Attention(nn.Module):
         v = _rms(v.view(tokens, self.kv_heads, self.head_dim), self.eps).to(xv.dtype)
         # the distance bias as its two factors, rel @ rel_logits, which the read adds after the softmax scale
         rel = self._scaled_clip(rel_x.view(tokens, self.heads, -1), self.rel_scale, self.rel_clip, step)
+        if step.verify_span > 1:
+            return q, k, v, rel, sinks, gate_x, k_x, v_x
         return q, k, v, rel, sinks, gate_x, k_state, v_state
 
     def finish(self, attn_out: torch.Tensor, gate_x: torch.Tensor, out_dtype: torch.dtype) -> torch.Tensor:
@@ -423,10 +427,10 @@ class Inkling2DecoderLayer(nn.Module):
         messages: torch.Tensor | None, state: torch.Tensor, step: StepInputs,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
         dt = x.dtype
-        attn = self.attn.finish(attn, gate_x, dt)
+        attn_pre = self.attn.finish(attn, gate_x, dt)
         kv = self.attn.kv_dim
         attn_in = state[:, 2 * kv : 2 * kv + x.shape[-1]]
-        attn, attn_out = self.attn_conv(attn, attn_in, step.conv)
+        attn, attn_out = self.attn_conv(attn_pre, attn_in, step.conv)
         residual = h = attn.float()
         if self.boundary:
             normed_blocks = torch.cat([normed_blocks, _rms(x, 1e-6).unsqueeze(1)], dim=1)
@@ -437,7 +441,12 @@ class Inkling2DecoderLayer(nn.Module):
             m = self.gates["mlp"](m, messages[3])
         m = _rms_norm_cast(m, self.post_attention_norm.weight, self.eps, dt)
         weights, experts, _ = self.router(m)
-        attn_ret = None if step.conv.decode_rows is not None else attn_out
+        if step.conv.decode_rows is not None:
+            attn_ret = None
+        elif step.verify_span > 1:
+            attn_ret = attn_pre
+        else:
+            attn_ret = attn_out
         return residual, normed_blocks, m, weights, experts, attn_ret
 
     def _post_attn_to_router(
@@ -459,16 +468,19 @@ class Inkling2DecoderLayer(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         kv = self.attn.kv_dim
         mlp_in = state[:, 2 * kv + moe.shape[-1] :]
-        moe, mlp_out = self.mlp_conv(moe, mlp_in, step.conv)
-        out = (residual + moe.float()).to(moe.dtype)
+        moe_conv, mlp_out = self.mlp_conv(moe, mlp_in, step.conv)
+        out = (residual + moe_conv.float()).to(moe_conv.dtype)
         if step.conv.decode_rows is not None:
             return out, None
+        if step.verify_span > 1:
+            # Raw (tokens, 6656) bf16 conv inputs across the verify block, settled after verify()
+            return out, torch.cat([k_state, v_state, attn_state, moe], dim=-1)
         return out, torch.cat([k_state, v_state, attn_state, mlp_out], dim=1)
 
     @eager_frame
     def forward(
         self, x: torch.Tensor, normed_blocks: torch.Tensor, messages: torch.Tensor | None,
-        visit: int, step: StepInputs,
+        visit: int, step: StepInputs, sconv_pending: list[tuple[int, torch.Tensor, torch.Tensor]] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         state = self.sconv.read(visit).fields["state"]
         _mark_dynamic(normed_blocks, dim=1)
@@ -490,7 +502,11 @@ class Inkling2DecoderLayer(nn.Module):
         moe = self.experts(m, weights, experts)
         _mark_dynamic(residual, moe, k_state, v_state, attn_state, dim=0)
         out, new_state = self._post_moe(residual, moe, state, k_state, v_state, attn_state, step)
-        self.sconv.write(visit, state=state if new_state is None else new_state)
+        if sconv_pending is not None:
+            # Verify step: keep only the last 2 prior taps (kept = accepted + 1 >= 1 never needs tap 0)
+            sconv_pending.append((visit, state[:, :, 1:], new_state))
+        else:
+            self.sconv.write(visit, state=state if new_state is None else new_state)
         return out, normed_blocks
 
 
@@ -518,38 +534,88 @@ class Inkling2TextModel(nn.Module):
                               out_dtype)
 
     @eager_frame
-    def _run(self, layers, h, normed_blocks, step, loop_pass=0, all_messages=None):
+    def _run(
+        self, layers, h, normed_blocks, step, loop_pass=0, all_messages=None,
+        tap_set: frozenset[int] = frozenset(), collected: dict[int, torch.Tensor] | None = None,
+        sconv_pending: list[tuple[int, torch.Tensor, torch.Tensor]] | None = None,
+    ):
         """``layers`` from ``h``; each boundary layer appends its normed input to ``normed_blocks``, and on a
         later pass each core layer slices its 4 messages from the pass's batched ``all_messages``."""
         c = self.config
         for layer in layers:
+            visit = c.visit(layer, loop_pass)
+            if collected is not None and visit in tap_set:
+                collected[visit] = h
             messages = None if all_messages is None else all_messages[layer - c.core_start]
             h, normed_blocks = self.layers[layer](
-                h, normed_blocks, messages, c.visit(layer, loop_pass), step,
+                h, normed_blocks, messages, visit, step, sconv_pending=sconv_pending,
             )
         return h, normed_blocks
 
     @eager_frame
-    def forward(self, embeds: torch.Tensor, step: StepInputs) -> torch.Tensor:
+    def forward(
+        self, embeds: torch.Tensor, step: StepInputs, *,
+        taps: tuple[int, ...] = (),
+        sconv_pending: list[tuple[int, torch.Tensor, torch.Tensor]] | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         c = self.config
+        tap_set = frozenset(taps)
+        collected: dict[int, torch.Tensor] | None = {} if taps else None
         _mark_dynamic(embeds, step.log_scale, step.conv.decode_rows, step.conv.window, step.conv.state, dim=0)
         normed_blocks = embeds.new_empty((embeds.shape[0], 0, embeds.shape[1]), dtype=torch.float32)
-        h, normed_blocks = self._run(range(c.core_start), embeds, normed_blocks, step)
+        h, normed_blocks = self._run(
+            range(c.core_start), embeds, normed_blocks, step,
+            tap_set=tap_set, collected=collected, sconv_pending=sconv_pending,
+        )
         start_h, start_normed = h, normed_blocks
         start_blocks = start_normed.shape[1]
         core = range(c.core_start, c.core_end)
-        h, normed_blocks = self._run(core, h, normed_blocks, step)
+        h, normed_blocks = self._run(
+            core, h, normed_blocks, step,
+            tap_set=tap_set, collected=collected, sconv_pending=sconv_pending,
+        )
         for loop_pass in range(1, c.num_passes):
             # the pass's blocks past its first, which restates the input to the core
             prev_blocks = normed_blocks[:, start_blocks + 1 :]
             _mark_dynamic(prev_blocks, dim=1)
             _mark_dynamic(prev_blocks, h, dim=0)
             all_messages = self.message_input(prev_blocks, h)
-            h, normed_blocks = self._run(core, start_h, start_normed, step, loop_pass, all_messages)
-        h, normed_blocks = self._run(range(c.core_end, c.num_hidden_layers), h, normed_blocks, step)
+            h, normed_blocks = self._run(
+                core, start_h, start_normed, step, loop_pass, all_messages,
+                tap_set=tap_set, collected=collected, sconv_pending=sconv_pending,
+            )
+        h, normed_blocks = self._run(
+            range(c.core_end, c.num_hidden_layers), h, normed_blocks, step,
+            tap_set=tap_set, collected=collected, sconv_pending=sconv_pending,
+        )
         _mark_dynamic(normed_blocks, dim=1)
         _mark_dynamic(h, normed_blocks, dim=0)
-        return self._finish(normed_blocks, h, embeds.dtype)
+        out = self._finish(normed_blocks, h, embeds.dtype)
+        if collected is not None:
+            if c.num_visits in tap_set:
+                collected[c.num_visits] = out
+            return out, torch.stack([collected[v] for v in taps], dim=1)
+        return out
+
+    @eager_frame
+    def settle_sconv(
+        self, sconv_pending: list[tuple[int, torch.Tensor, torch.Tensor]], accepted: torch.Tensor,
+    ) -> None:
+        """Settle each visit's 3-tap SCONV state from its deferred verify-block inputs using each row's
+        ``accepted`` count (0..k): ``ext = [t=-2, t=-1, x_0..x_k]`` -> ``ext[:, :, accepted : accepted + 3]``."""
+        if not sconv_pending:
+            return
+        bs = accepted.shape[0]
+        held = self.config.conv_kernel_size - 1
+        offsets = torch.arange(held, dtype=torch.int64, device=accepted.device)
+        base_idx = accepted.to(torch.int64)[:, None, None] + offsets[None, None, :]
+        sconv = self.layers[0].sconv
+        for visit, tail, block_x in sconv_pending:
+            channels = tail.shape[1]
+            span = block_x.shape[0] // bs
+            ext = torch.cat([tail, block_x.view(bs, span, channels).transpose(1, 2).float()], dim=-1)
+            new_state = ext.gather(2, base_idx.expand(bs, channels, held)).contiguous()
+            sconv.write(visit, state=new_state)
 
 
 class Inkling2ForCausalLM(nn.Module):
@@ -573,14 +639,19 @@ class Inkling2ForCausalLM(nn.Module):
         return self.model.embed(input_ids)
 
     @torch.compiler.disable
-    def step_inputs(self, decode: bool, num_tokens: int) -> StepInputs:
+    def step_inputs(self, decode: bool, num_tokens: int, verify_span: int = 1) -> StepInputs:
         c = self.config
         device = self.lm_head.weight.device
         pos = positions(self.kv)[:num_tokens].float()
         log_scale = _log_scale(pos, c.log_scaling_alpha, c.log_scaling_n_floor)
-        if decode:
+        if decode and verify_span == 1:
             # one token a row, padding rows too: skip conv_index() completely
             conv = ConvIndex(decode_rows=torch.arange(num_tokens, dtype=torch.int32, device=device))
+        elif verify_span > 1:
+            rows = num_tokens // verify_span
+            cu_seqlens = torch.arange(0, (rows + 1) * verify_span, verify_span, dtype=torch.int32, device=device)
+            conv = conv_index(cu_seqlens, num_tokens, c.conv_kernel_size)
+            _mark_dynamic(log_scale, conv.window, conv.state, dim=0)
         else:
             # each row's last token, as the step's plan places it (a capture's padding row, empty, gets the
             # previous row's): the rows' token offsets, in the step's own buffers, so a replay reads its own
@@ -589,13 +660,19 @@ class Inkling2ForCausalLM(nn.Module):
             cu_seqlens = torch.cat([last.new_zeros(1), last + 1]).to(torch.int32)
             conv = conv_index(cu_seqlens, num_tokens, c.conv_kernel_size)
             _mark_dynamic(log_scale, conv.window, conv.state, dim=0)
-        return StepInputs(conv, log_scale)
+        return StepInputs(conv, log_scale, verify_span=verify_span)
 
     @eager_frame
-    def forward(self, input_embeds: torch.Tensor, *, label: str, decode: bool = False) -> torch.Tensor:
-        """``(tokens, hidden)`` embeddings in, the stack's normed output out. ``decode``: every row is one token,
-        as a decode step's are. ``label`` goes unread: every row's label comes from the step's segments."""
-        return self.model(input_embeds, self.step_inputs(decode, input_embeds.shape[0]))
+    def forward(
+        self, input_embeds: torch.Tensor, *, label: str, decode: bool = False,
+        taps: tuple[int, ...] = (), verify_span: int = 1,
+        sconv_pending: list[tuple[int, torch.Tensor, torch.Tensor]] | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        """``(tokens, hidden)`` embeddings in, the stack's normed output out (and stacked ``taps`` when given).
+        ``decode``: every row is one token, as a non-verify decode step's are. ``verify_span > 1``: each row
+        holds ``verify_span`` tokens and defers ``SCONV`` writes into ``sconv_pending``."""
+        step = self.step_inputs(decode, input_embeds.shape[0], verify_span=verify_span)
+        return self.model(input_embeds, step, taps=taps, sconv_pending=sconv_pending)
 
     def logits(self, hidden: torch.Tensor) -> torch.Tensor:
         return _softcap(self.lm_head(hidden).float(), self.config.final_logit_softcap)

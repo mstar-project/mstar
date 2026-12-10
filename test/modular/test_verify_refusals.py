@@ -87,8 +87,7 @@ class _GroupedKV(_StubKV):
     config = SimpleNamespace(groups=(None, None))
 
 
-def test_a_rewound_pool_grouped_by_an_attention_beside_the_contract_is_refused_at_load():
-    # a sliding-window AttentionSpec the node declares itself groups the pool where `Rewind.check` can't see it
-    with pytest.raises(ValueError, match="verify_span 4 over pool 'kv', which keeps 2 KV groups, and "
-                                         "`KVManager.correct_len` moves no grouped stream"):
-        _handle(kv=_GroupedKV())
+def test_a_rewound_pool_grouped_by_an_attention_beside_the_contract_attaches():
+    # grouped pools now rewind every group's stream in `KVManager.correct_len`
+    handle = _handle(kv=_GroupedKV())
+    assert handle.verify is not None

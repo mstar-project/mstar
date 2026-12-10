@@ -172,17 +172,12 @@ class SlidingWindowTests(unittest.TestCase):
                         self.assertIs(manager._current_plan_states["main"], wrapper)
                         self.assertEqual(wrapper.attn_wrapper.plan.call_count, 2)
 
-    def test_noncausal_rejected_even_when_promoting_preplan(self):
+    def test_noncausal_sliding_window_plans_with_window_left(self):
         manager = build_manager(4)
-        ctx = context([7, 5], [1, 1], captured=True, preplan=True)
-        manager.plan(AttentionStep(), ctx)
-        ctx.is_preplan = False
-        with self.assertRaisesRegex(ValueError, "causal"):
-            manager.plan(AttentionStep(causal=False), ctx)
-        planned = manager._preplan_states["main"]
-        manager.plan(AttentionStep(), ctx)
-        self.assertIs(manager._current_plan_states["main"], planned)
-        self.assertEqual(planned.attn_wrapper.plan.call_count, 1)
+        manager.plan(AttentionStep(causal=False), context([7, 5], [7, 5]))
+        args = manager._current_plan_states["main"].attn_wrapper.plan.call_args.kwargs
+        self.assertFalse(args["causal"])
+        self.assertEqual(args["window_left"], 3)
 
     def test_unbounded_noncausal_prefill_still_supported(self):
         manager = build_manager(None)

@@ -3514,9 +3514,6 @@ class KVManager(AttentionResource):
             stream = self._streams.get(rid, {}).get(label)
             if stream is None:
                 raise KeyError(f"KV {self.name}: no stream {label!r} for request {rid}")
-            if len(self._groups) > 1:
-                # each group would rewind its own pages; no grouped cache serves MTP yet
-                raise NotImplementedError(f"KV {self.name}: correct_len on a cache with KV groups")
             # an admitted step's addressing was planned from the old length
             assert not stream.step_in_flight, (
                 f"KV {self.name}: correct_len on {rid}/{label} between admit and commit"
@@ -3524,15 +3521,16 @@ class KVManager(AttentionResource):
             if delta == 0:
                 return
             before = stream.stored_len
-            stream.stored_len = max(0, before + delta)
-            stream.generation += 1
+            for part in stream.groups:
+                part.stored_len = max(0, part.stored_len + delta)
+                part.generation += 1
             # The read-only plans no longer describe the stream. Its resident row does, but for the host's copy of its
             # length: a resident verify step advanced the row's length on the device by what it kept, and a
             # host-planned one left the row to be written whole (`ResidentPlanner._note_host_step`).
             self._touch_plan_cache(rid, row=False)
             if self._resident is not None:
                 self._resident.correct(rid, stream.stored_len - before)
-            if delta < 0:
+            if delta < 0 and len(self._groups) == 1:
                 self._drop_sealed_tail(rid, label, stream)
             if _DEBUG_ASSERTS:
                 self.assert_pages_conserved()

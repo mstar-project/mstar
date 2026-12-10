@@ -403,11 +403,11 @@ def test_a_verify_span_where_nothing_settles_has_no_layout(arrays, storage):
              lambda: build_specs(arrays))
 
 
-def test_a_rewound_pool_with_kv_groups_has_no_verify_layout():
+def test_a_rewound_pool_with_kv_groups_has_a_verify_layout():
     reads = {"local": Read(mask=Window(8), op=ATTEND, layers={0}),
              "global": Read(mask=Causal(), op=ATTEND, layers={1})}
-    _refused("beside Window reads \\['local'\\], whose pool keeps KV groups",
-             lambda: build_specs([_array(reads=reads)]))
+    specs = build_specs([_array(reads=reads)])
+    assert any(getattr(spec.config, "sliding_window", None) == 8 for spec in specs)
 
 
 @pytest.mark.parametrize("reads, cause", [

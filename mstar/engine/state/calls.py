@@ -466,7 +466,7 @@ class ArrayHandle(StepHandle):
         writes the step's entries."""
         raise self._unsupported("fused_target")
 
-    def _pages(self) -> torch.Tensor:
+    def _pages(self, layer: int | None = None) -> torch.Tensor:
         """The whole pool a fused op writes into, which the debug check and `conformance_problems` copy."""
         raise self._unsupported("_pages")
 

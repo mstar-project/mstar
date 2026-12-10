@@ -905,15 +905,21 @@ class PagedAttend(OpBinding):
         return super().for_mask(mask)
 
     def specs(self, array: Array, key: str, read: Read) -> list[NodeResourceSpec]:
-        windowed = isinstance(read.mask, Window)
+        if isinstance(read.mask, Window):
+            window = read.mask.size
+        elif isinstance(read.mask, DraftBlock):
+            window = read.mask.window
+        else:
+            window = None
         # AttentionConfig.layers counts among the pool's layers
         kv_layer = pool_layers(array)
         return [AttentionSpec(
             resource_key=key, nodes=array.nodes,
             config=AttentionConfig(
                 kv_cache=array.name,
-                sliding_window=read.mask.size if windowed else None,
-                layers=tuple(kv_layer[layer] for layer in sorted(read_layers(array, read))) if windowed else None,
+                sliding_window=window,
+                layers=tuple(kv_layer[layer] for layer in sorted(read_layers(array, read)))
+                if window is not None else None,
                 sm_scale=read.op.scale,
                 # a spec field, so a backend that can't hide keys refuses it at startup (`_refuse_unread`)
                 hide_last=read.mask.hide_last if isinstance(read.mask, DraftBlock) else 0,
@@ -1449,10 +1455,6 @@ class Rewind(OpBinding):
     move their stream back by what its row didn't keep, before anything reads its length again."""
 
     def check(self, array: Array, key: str, verify: Verify) -> None:
-        windowed = sorted(name for name, read in array.reads.items() if isinstance(read.mask, Window))
-        if windowed:
-            raise _no_layout(array, f"verify_span {verify.span} beside Window reads {windowed}, whose pool keeps KV "
-                                    "groups, and `KVManager.correct_len` moves no grouped stream")
         if len(array.nodes) > 1:
             raise _no_layout(array, f"verify_span {verify.span} on nodes {sorted(array.nodes)}: a step publishes its "
                                     "lengths before the next admit takes its rejected entries back, so another node "
@@ -1471,12 +1473,6 @@ class Rewind(OpBinding):
 
     def attach(self, handle: ArrayHandle, key: str, run: Any) -> None:
         """Give ``handle`` the run of its verify steps over ``run``, the array's pool."""
-        # `check` sees only the array's own reads, and a sliding-window attention the node declares beside them groups
-        # the pool too
-        groups = len(run.config.groups)
-        if groups > 1:
-            raise _no_layout(handle.array, f"verify_span {handle.array.verify_span} over pool {key!r}, which keeps "
-                                           f"{groups} KV groups, and `KVManager.correct_len` moves no grouped stream")
         handle.verify = RewindRun(handle, run)
 
 
@@ -2551,13 +2547,21 @@ class PagedArrayHandle(ArrayHandle):
         self._record_add(layer, keep)
         return PagedNHDTarget(*self._kv.write_target(layer_idx=self._pool_layer[layer], label=self.label))
 
-    def _pages(self) -> torch.Tensor:
+    def _pages(self, layer: int | None = None) -> torch.Tensor:
+        if layer is not None and self._kv.kv_cache._layers is not None:
+            return self._kv.kv_cache.group_view(self._pool_layer[layer])[0]
         return self._kv.kv_cache.tensor
 
     def _slots(self, layer: int) -> tuple:
-        target = PagedNHDTarget(*self._kv.write_target(layer_idx=self._pool_layer[layer], label=self.label))
+        pool_layer = self._pool_layer[layer]
+        target = PagedNHDTarget(*self._kv.write_target(layer_idx=pool_layer, label=self.label))
         pages, slots = target.page_of_token[:target.count], target.slot_of_token[:target.count]
-        return self._pool_layer[layer], pages, slice(None), slots
+        slot_layer = (
+            self._kv.kv_cache.group_view(pool_layer)[1]
+            if self._kv.kv_cache._layers is not None
+            else pool_layer
+        )
+        return slot_layer, pages, slice(None), slots
 
 
 class PagedByWalkHandle(PagedArrayHandle):

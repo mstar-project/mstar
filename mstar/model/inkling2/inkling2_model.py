@@ -30,18 +30,29 @@ from mstar.engine.precision import NodePrecision
 from mstar.engine.state import (
     Array,
     Attend,
+    Bidirectional,
     Causal,
+    DraftBlock,
     Entry,
     KVEntry,
     Layout,
     Positions,
     Read,
+    Rope,
     Sampler,
     TensorType,
     Value,
     Window,
 )
 from mstar.model.base import KVLabel, ProcessPromptOutput
+from mstar.model.inkling2.components.dspark import (
+    DRAFT_ATTN_FULL,
+    DRAFT_ATTN_SWA,
+    DRAFT_KV,
+    DRAFT_RNN,
+    Inkling2DSpark,
+    Inkling2DSparkConfig,
+)
 from mstar.model.inkling2.config import (
     ATTN_FULL,
     ATTN_SWA,
@@ -75,7 +86,10 @@ class Inkling2Model(DeclaredDecoderModel):
         "chat_template.jinja",
     )
 
-    def __init__(self, model_path_hf: str, cache_dir: str | None = None, **kwargs: Any):
+    def __init__(
+        self, model_path_hf: str, cache_dir: str | None = None,
+        draft: dict[str, Any] | None = None, **kwargs: Any,
+    ):
         super().__init__(model_path_hf, cache_dir)
         config = Inkling2Config.from_hf(self.local_dir)
         self.tokenizer = AutoTokenizer.from_pretrained(self.local_dir, cache_dir=cache_dir)
@@ -84,17 +98,33 @@ class Inkling2Model(DeclaredDecoderModel):
         if eos is not None and eos not in config.stop_token_ids:
             config = replace(config, stop_token_ids=(*config.stop_token_ids, eos))
         self.config = config
+        self._drafter: Inkling2DSpark | None = None
+        self._k = 0
+        if draft is not None:
+            if not isinstance(draft, dict):
+                raise ValueError(f"draft must be a mapping, got {type(draft).__name__}")
+            method = draft.get("method", "dspark")
+            if method != "dspark":
+                raise ValueError(f"Inkling 2 supports draft.method='dspark' only, got {method!r}")
+            dspark_cfg = Inkling2DSparkConfig.from_hf(self.local_dir)
+            k = int(draft.get("num_draft_tokens", dspark_cfg.max_draft_tokens))
+            if max(dspark_cfg.taps) > config.num_visits:
+                raise ValueError(
+                    f"DSpark target_layer_ids {dspark_cfg.taps} exceed Inkling 2's {config.num_visits} visits"
+                )
+            self._drafter = Inkling2DSpark(dspark_cfg, k, self.local_dir)
+            self._k = k
 
     # -----------------------------------------------------------------------
     # State
     # -----------------------------------------------------------------------
 
     def declare_state(self) -> list[Array | Sampler]:
-        c = self.config
+        c, k = self.config, self._k
         heads = dict(q_heads=c.num_attention_heads, sinks=True)
         conv = c.conv_kernel_size - 1
         kv_channels = c.num_key_value_heads * c.head_dim
-        return [
+        state: list[Array | Sampler] = [
             Array(
                 KV_CACHE, nodes={"LLM"}, layers=frozenset(range(c.num_visits)),
                 entry=KVEntry(heads=c.num_key_value_heads, head_dim=c.head_dim),
@@ -106,6 +136,7 @@ class Inkling2Model(DeclaredDecoderModel):
                                    op=Attend(**heads, position_bias=(c.d_rel, c.sliding_window)),
                                    layers=c.sliding_visits),
                 },
+                verify_span=k + 1,
             ),
             Value(
                 SCONV, nodes={"LLM"}, layers=frozenset(range(c.num_visits)),
@@ -114,10 +145,45 @@ class Inkling2Model(DeclaredDecoderModel):
                 }),
             ),
             Sampler(
-                SAMPLER, nodes={"LLM"}, vocab_size=c.unpadded_vocab_size, penalty=True,
+                SAMPLER, nodes={"LLM"}, vocab_size=c.unpadded_vocab_size, penalty=not k, verify=k,
                 min_p=self._sampler_spec(c.unpadded_vocab_size).enable_min_p,
             ),
         ]
+        if self._drafter is not None:
+            dc = self._drafter.config
+            draft_attend = Attend(q_heads=dc.num_attention_heads)
+            draft_reads: dict[str, Read] = {}
+            if dc.full_layers:
+                draft_reads[DRAFT_ATTN_FULL] = Read(
+                    mask=Bidirectional(), op=draft_attend, layers=dc.full_layers,
+                    walks=frozenset({"decode"}), scratch_only=True,
+                )
+            if dc.sliding_layers:
+                # FlashInfer's causal=False, window_left=(window - 1) anchors the left edge per query
+                # (so the anchor sees up to k extra older keys past kv_len > window; draft-only).
+                draft_reads[DRAFT_ATTN_SWA] = Read(
+                    mask=DraftBlock(hide_last=0, window=dc.draft_sliding_window), op=draft_attend,
+                    layers=dc.sliding_layers, walks=frozenset({"decode"}), scratch_only=True,
+                )
+            state.extend([
+                Array(
+                    DRAFT_KV, nodes={"LLM"}, layers=frozenset(range(dc.num_layers)),
+                    entry=KVEntry(heads=dc.num_key_value_heads, head_dim=dc.head_dim),
+                    max_len=dc.max_position_embeddings, positions=Positions(rope=Rope(theta=dc.rope_theta)),
+                    reads=draft_reads, verify_span=k + 1, lookahead=0,
+                ),
+                Value(
+                    DRAFT_RNN, nodes={"LLM"}, layers=frozenset({0}),
+                    entry=Entry({"f_rnn": TensorType((dc.hidden_size,), dtype=torch.bfloat16)}),
+                    prefill_rewrites=True,
+                ),
+            ])
+        return state
+
+    def kernel_settings(self) -> dict[str, dict[str, Any]]:
+        if not self._k:
+            return super().kernel_settings()
+        return {DRAFT_RNN: {"max_slots_of": KV_CACHE}}
 
     def get_chunking_policies(self) -> dict[str, tuple[ChunkingPolicy, ...]]:
         """A prompt is cut into steps of at most `LLMSubmodule.MAX_BATCH_TOKENS` tokens; the convolution states and
@@ -125,23 +191,31 @@ class Inkling2Model(DeclaredDecoderModel):
         from mstar.model.inkling2.submodules import LLMSubmodule
 
         budget = LLMSubmodule.MAX_BATCH_TOKENS
-        return {"LLM": (
-            ChunkingPolicy(walks=(LLMSubmodule.PREFILL_WALK,), chunkable=True, max_batch_tokens=budget),
-            ChunkingPolicy(walks=(MIXED,), max_batch_tokens=budget),
-        )}
+        policies = [ChunkingPolicy(walks=(LLMSubmodule.PREFILL_WALK,), chunkable=True, max_batch_tokens=budget)]
+        if not self._k:
+            policies.append(ChunkingPolicy(walks=(MIXED,), max_batch_tokens=budget))
+        return {"LLM": tuple(policies)}
 
     def kv_labels(self) -> dict[str, dict[str, KVLabel]]:
         # no prefix keys: the node's SCONV Value can't sit beside them
-        return {KV_CACHE: {"main": KVLabel(growth=(("decode", "decode_loop"),))}}
+        labels = {KV_CACHE: {"main": KVLabel(growth=(("decode", "decode_loop"),))}}
+        if self._k:
+            labels[DRAFT_KV] = {"main": KVLabel(growth=(("decode", "decode_loop"),))}
+        return labels
 
     def kv_layout(self, layout: dict, length: int) -> dict:
-        # the base's, with no span keyed (`kv_labels`)
-        main = super().kv_layout(layout, length)[KV_CACHE]["main"]
-        return {KV_CACHE: {"main": main._replace(keyed_spans=0)}}
+        # the base's, with no span keyed (`kv_labels`); mirror onto DRAFT_KV when drafting
+        base = super().kv_layout(layout, length)
+        out = {name: {"main": labels["main"]._replace(keyed_spans=0)} for name, labels in base.items()}
+        if self._k:
+            out[DRAFT_KV] = out[KV_CACHE]
+        return out
 
     def process_prompt(self, *args: Any, **kwargs: Any) -> ProcessPromptOutput:
         out = super().process_prompt(*args, **kwargs)
         out.metadata["state_layout"][SCONV] = {"main": Layout()}
+        if self._k:
+            out.metadata["state_layout"][DRAFT_RNN] = {"main": Layout()}
         return out
 
     # -----------------------------------------------------------------------
@@ -224,7 +298,12 @@ class Inkling2Model(DeclaredDecoderModel):
                 module.finalize()
         model.requires_grad_(False).eval()
         logger.info("Loaded Inkling 2 LLM onto %s", device)
-        return LLMSubmodule(model, self.config)
+        drafter = None
+        if self._drafter is not None:
+            drafter = self._drafter.build(device=torch.device(device), precision=precision)
+            self._drafter.load(drafter, device=torch.device(device), target=model)
+            logger.info("Loaded Inkling 2 DSpark drafter (k=%d) onto %s", self._k, device)
+        return LLMSubmodule(model, self.config, drafter=drafter)
 
 
 def _template_messages(messages: list) -> list:

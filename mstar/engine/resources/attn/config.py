@@ -129,8 +129,10 @@ class AttentionConfig:
             raise ValueError("sliding_window must be a positive integer or None")
         if type(self.hide_last) is not int or self.hide_last < 0:
             raise ValueError(f"hide_last must be an int >= 0, got {self.hide_last!r}")
-        if self.hide_last and self.sliding_window is not None:
-            raise ValueError("hide_last cuts a non-causal step's keys, and a sliding_window attends causally")
+        if self.hide_last and self.sliding_window is not None and self.sliding_window <= self.hide_last:
+            raise ValueError(
+                f"sliding_window ({self.sliding_window}) must be greater than hide_last ({self.hide_last})"
+            )
         if self.layers is not None:
             self.layers = tuple(self.layers)
             if self.sliding_window is None:
@@ -309,8 +311,9 @@ def derive_kv_groups(name: str, cfg: KVConfig, specs: Mapping[str, NodeResourceS
     if not paged:
         return problems
     window, layers = (windows[0], tuple(sorted(window_of))) if window_of and not problems else (None, ())
+    verify_span = max((getattr(reader.config, "verify_span", 1) for reader in readers.values()), default=1)
     try:
-        cfg.keep_window(window, layers)
+        cfg.keep_window(window, layers, verify_span=verify_span)
     except ValueError as e:
         problems.append(str(e))
         cfg.keep_window(None, ())
