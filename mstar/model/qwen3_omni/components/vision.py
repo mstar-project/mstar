@@ -13,7 +13,8 @@ import torch
 from torch import nn
 
 from mstar.distributed.communication import CommGroup
-from mstar.model.components.qwen3_vit import VisionBlock, VisionPatchEmbed, VisionRotaryEmbedding
+from mstar.model.components.distributed.linear import ColumnParallelLinear, RowParallelLinear
+from mstar.model.components.qwen3_vit import VisionBlock, VisionPatchEmbed, VisionRotaryEmbedding, tensor_parallel
 from mstar.model.qwen3_omni.config import VisionEncoderConfig
 
 
@@ -21,19 +22,22 @@ class OmniPatchMerger(nn.Module):
     """Folds each ``m x m`` block of patches into one Thinker-width token.
 
     The main merger normalizes each patch before folding; the deepstack ones
-    (``postshuffle``) normalize the folded vector.
+    (``postshuffle``) normalize the folded vector. Under a TP group of more
+    than one rank the MLP splits by column, then by row.
     """
 
-    def __init__(self, config: VisionEncoderConfig, postshuffle: bool):
+    def __init__(self, config: VisionEncoderConfig, postshuffle: bool, comm_group: CommGroup | None = None):
         super().__init__()
         self.merged_size = config.hidden_size * config.merge_unit
         self.postshuffle = postshuffle
         self.ln_q = nn.LayerNorm(self.merged_size if postshuffle else config.hidden_size, eps=1e-6)
-        self.mlp = nn.ModuleList([
-            nn.Linear(self.merged_size, self.merged_size),
-            nn.GELU(),
-            nn.Linear(self.merged_size, config.out_hidden_size),
-        ])
+        if tensor_parallel(comm_group):
+            up = ColumnParallelLinear(comm_group, self.merged_size, self.merged_size, bias=True)
+            down = RowParallelLinear(comm_group, self.merged_size, config.out_hidden_size, bias=True)
+        else:
+            up = nn.Linear(self.merged_size, self.merged_size)
+            down = nn.Linear(self.merged_size, config.out_hidden_size)
+        self.mlp = nn.ModuleList([up, nn.GELU(), down])
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x = x.view(-1, self.merged_size) if self.postshuffle else x
@@ -44,8 +48,8 @@ class OmniPatchMerger(nn.Module):
 
 
 class Qwen3OmniVisionTower(nn.Module):
-    """Under a TP group of more than one rank the blocks shard; the patch and
-    position embeddings, the rotary table and the mergers stay whole on each rank."""
+    """Under a TP group of more than one rank the blocks and the mergers shard; the
+    patch and position embeddings and the rotary table stay whole on each rank."""
 
     def __init__(self, config: VisionEncoderConfig, attn_key: str, array: str, comm_group: CommGroup | None = None):
         super().__init__()
@@ -59,9 +63,9 @@ class Qwen3OmniVisionTower(nn.Module):
             VisionBlock(config, attn_key, array=array, layer=layer, comm_group=comm_group)
             for layer in range(config.depth)
         )
-        self.merger = OmniPatchMerger(config, postshuffle=False)
+        self.merger = OmniPatchMerger(config, postshuffle=False, comm_group=comm_group)
         self.merger_list = nn.ModuleList(
-            OmniPatchMerger(config, postshuffle=True) for _ in config.deepstack_visual_indexes
+            OmniPatchMerger(config, postshuffle=True, comm_group=comm_group) for _ in config.deepstack_visual_indexes
         )
 
     def embed(
