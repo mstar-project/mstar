@@ -359,7 +359,8 @@ def test_a_cache_every_engine_holding_it_keeps_shut_is_not_keyed():
     # qwen3omni_thinker_tp2's placement: rank 2 holds none of the cache's nodes
     config = {"node_groups": [
         {"node_names": ["Thinker"], "ranks": [0, 1], "tp_size": 2},
-        {"node_names": ["audio_encoder", "vision_encoder"], "ranks": [0]},
+        {"node_names": ["vision_encoder"], "ranks": [0, 1], "tp_size": 2},
+        {"node_names": ["audio_encoder"], "ranks": [0]},
         {"node_names": ["Talker"], "ranks": [2]},
         {"node_names": ["Code2Wav"], "ranks": [2]},
     ]}
