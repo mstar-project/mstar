@@ -1,8 +1,8 @@
 model: "qwen3_omni"
 max_seq_len: 32768
 # qwen3omni_thinker_tp2.yaml with the vision encoder sharded over the Thinker's two ranks, so rank 1 doesn't idle
-# through an image; its output is replicated, so each rank keeps its copy. At image + text c=64-128 on H200 this
-# measured slower than the whole tower on rank 0 (see the PR), so it is not the default.
+# through an image; its output is replicated, so each rank keeps its copy. It pays once vision steps hold several
+# images: with one image a step, the all-reduces cost more than the split saves.
 node_groups:
   - node_names: [Thinker]
     ranks: [0, 1]
