@@ -769,12 +769,25 @@ class StepPipeline:
             if outputs is None and pending.future.done():
                 outputs = self._step_result(pending)
                 t_done = last_warn = _time.perf_counter()
+            elif outputs is not None and (now := _time.perf_counter()) - last_warn > 2.0:
+                last_warn = now
+                head = self.lockstep.follow_head()
+                logger.warning(
+                    "Worker %s: still waiting for the leader's decision on "
+                    "step seq %d, %.1fs after it finished (head queued: %s)",
+                    self.worker_id, s, now - t_done,
+                    head is not None and head.spec_from_seq == s,
+                )
             if self.lockstep.is_no_spec(s):
                 yield_away = self._follow_yield_away(pending)
-                if yield_away is not None or self.lockstep.yield_away_after(s) < 0:
+                seq = self.lockstep.yield_away_after(s)
+                if yield_away is not None or seq < 0:
                     return outputs, yield_away
                 # The leader sends the yield-away right behind its marker, so wait for it even once N is done.
-                if outputs is not None and self.lockstep.follow_head() is not None:
+                # One that came with no rows is off the FIFO already.
+                if outputs is not None and (
+                    self.lockstep.follow_head() is not None or self.lockstep.last_consumed_seq >= seq
+                ):
                     return outputs, None
                 self.communicator.wait_for_work(20)
                 self.ingest.poll()
@@ -805,16 +818,6 @@ class StepPipeline:
             self._report_failures()
             # Rank 0 released these before it sends the head this loop waits for.
             self._teardown(self.in_flight_rids)
-            if outputs is not None:
-                now = _time.perf_counter()
-                if now - last_warn > 2.0:
-                    last_warn = now
-                    logger.warning(
-                        "Worker %s: still waiting for the leader's decision on "
-                        "step seq %d, %.1fs after it finished (head queued: %s)",
-                        self.worker_id, s, now - t_done,
-                        head is not None and head.spec_from_seq == s,
-                    )
 
     def _follow_yield_away(self, pending: PendingBatch) -> Speculation | None:
         """The yield-away N's marker names, built and armed if it is at the head of the FIFO and buildable now."""

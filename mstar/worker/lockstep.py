@@ -457,6 +457,9 @@ class Lockstep:
                 after[message.spec_from_seq] = message.yield_away_seq
                 if len(after) > _TP_NOSPEC_KEEP:
                     del after[next(iter(after))]
+            else:
+                # a second marker, the leader's after it failed to send the step the first one named
+                self._yield_away_after.pop(message.spec_from_seq, None)
 
     def yield_away_after(self, seq: int) -> int:
         """The seq of the yield-away the leader built during step ``seq`` and sent after its marker, or -1."""

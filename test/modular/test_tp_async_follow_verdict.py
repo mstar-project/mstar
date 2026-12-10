@@ -881,6 +881,27 @@ def test_await_waits_for_the_yield_away_behind_a_marker_that_lands_after_N_is_do
     assert s.communicator.waits == 3
 
 
+def test_await_stops_waiting_for_a_yield_away_the_leader_failed_to_send():
+    """The leader's error handler sends N's marker again, naming no step."""
+    s = _stub()
+    s.lockstep.enqueue_no_spec(_nospec_then(4, 5))
+    s.communicator.deliveries = {2: [_nospec(4)]}
+    out = _output()
+    assert _await(s, _pending(4, _future(s, out, done_after=1))) == (out, None)
+    assert s.communicator.waits == 2
+
+
+def test_await_does_not_wait_for_a_yield_away_that_came_with_no_rows():
+    """The builder takes such a step off the FIFO and builds nothing."""
+    s = _stub()
+    s.speculator.follow_yield_away = lambda pending: s.lockstep.pop_follow_head() and None
+    s.lockstep.enqueue_no_spec(_nospec_then(4, 5))
+    s.lockstep.enqueue_follow(_plain([], 5))
+    out = _output()
+    assert _await(s, _pending(4, _future(s, out, done_after=1))) == (out, None)
+    assert s.communicator.waits == 1
+
+
 def test_await_retries_a_yield_away_not_yet_buildable_while_N_runs():
     s = _stub()
     spec = _spec()
