@@ -592,7 +592,7 @@ class ThinkerSubmodule(ARNodeSubmodule):
             },
         )
 
-    # Tokens per prefill chunk and per mixed step, and so per Talker prefill step. 2,048 fills the largest text
+    # Tokens per prefill chunk and per mixed step, and so per Talker prefill row. 2,048 fills the largest text
     # bucket; a deployment sets its own with the serving config's `max_batch_tokens`.
     MAX_BATCH_TOKENS = 2048
 
@@ -1698,7 +1698,8 @@ class TalkerSubmodule(ARNodeSubmodule):
     def max_batch_size(self, graph_walk):
         return self.MAX_BATCH_SIZE
 
-    # Each Thinker prefill chunk is one Talker prefill step, so this ladder reaches the Thinker's `MAX_BATCH_TOKENS`.
+    # Each Thinker prefill chunk is one Talker prefill row, so this ladder reaches the Thinker's `MAX_BATCH_TOKENS`.
+    # Rows that pass its top together run eagerly.
     TALKER_PREFILL_TOKEN_BUCKETS = [128, 256, 512, 1024, 2048]
     TALKER_PREFILL_CAPTURE_BATCH_SIZES = [1, 2, 4]
 

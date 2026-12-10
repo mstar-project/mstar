@@ -118,7 +118,7 @@ def test_a_step_at_the_token_budget_has_a_capture_of_its_size(thinker):
     assert len(mixed) == 2
     for config in mixed:
         assert all(budget in ladder for ladder in config.capture_token_lengths.values())
-    # a Thinker prefill chunk reaches the Talker whole, as one prefill step
+    # a Thinker prefill chunk reaches the Talker whole, as one prefill row
     assert budget in TalkerSubmodule.TALKER_PREFILL_TOKEN_BUCKETS
 
 
