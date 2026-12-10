@@ -199,6 +199,34 @@ def test_ragged_spec_builds_its_backend_without_flash_attn(monkeypatch):
     assert "flash_attn" not in sys.modules
 
 
+def test_a_sharded_tower_attends_with_the_heads_its_resource_plans(monkeypatch):
+    """At TP2 the vision node's ragged resource narrows the declared heads to the
+    rank's share, which is what each sharded attention layer computes."""
+    from mstar.distributed.communication import CommGroup, JointGroups
+
+    built = {}
+
+    class FakeManager:
+        def __init__(self, device, dtype, config, key):
+            built["config"] = config
+
+    monkeypatch.setitem(
+        sys.modules, "mstar.engine.resources.attn.ragged.flashinfer", SimpleNamespace(FlashInferRaggedManager=FakeManager),
+    )
+    model = object.__new__(Qwen3OmniModel)
+    config = VisionEncoderConfig.from_dict(VISION)
+    model.config = Qwen3OmniModelConfig(vision=config)
+    spec = next(s for s in node_resources(model) if s.resource_key == VISION_ATTN)
+    group = CommGroup(0, 0, [0, 1])
+    joint = JointGroups(tp_group=group, sp_group=CommGroup.trivial(), instance=group)
+    build_resource(spec, EngineResourceInfo(device=torch.device("cpu"), compute_dtype=torch.bfloat16, joint_comm_group=joint))
+
+    tower = Qwen3OmniVisionTower(config, attn_key=VISION_ATTN, array=VISION_TOKENS, comm_group=group)
+    heads = {block.attn.num_heads for block in tower.blocks}
+    assert heads == {VISION["num_heads"] // 2}
+    assert (built["config"].num_qo_heads, built["config"].num_kv_heads) == (VISION["num_heads"] // 2,) * 2
+
+
 def test_audio_windows_match_hf(audio_pair):
     """Three clips packed in one forward, every window a declared segment:
     each clip's embeddings match HF's encoder on that clip alone."""
