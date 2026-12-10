@@ -123,15 +123,20 @@ impl AsyncEnabledChecker{
         self.parallel_leader_nodes = parallel_leader_nodes;
     }
 
+    /// Into a parallel node only from a TP-async lockstep node: every rank of
+    /// the target's instance runs that step, so a follower builds the head
+    /// during it. A worker's lockstep nodes share one instance (placement's
+    /// `_worker_parallelism`), so any two of them qualify.
     fn can_speculate(
         &self, curr_node: u32, new_node: u32
     ) -> bool {
-        self.async_scheduling_enabled_nodes.contains(&curr_node) 
-            & (!self.parallel_nodes.contains(&new_node) 
+        self.async_scheduling_enabled_nodes.contains(&curr_node)
+            & (!self.parallel_nodes.contains(&new_node)
                 || (
                     self.tp_async_nodes.contains(&new_node)
                         && self.parallel_leader_nodes.contains(&new_node)
-                        && curr_node == new_node
+                        && self.parallel_nodes.contains(&curr_node)
+                        && self.tp_async_nodes.contains(&curr_node)
                 )
             )
     }
@@ -2535,23 +2540,37 @@ impl GraphRuntime {
     ///
     /// A follower cannot use speculate_node: that filter requires the node be
     /// a parallel LEADER node, and a follower by definition is not. The leader
-    /// already decided; this reports what the target is.
+    /// already decided; this reports what the target is, from the graph alone:
+    /// no row's readiness is asked, as a row whose read failed on this rank
+    /// still runs the leader's step (its read check takes it out), and another
+    /// node's inputs read here may be missing for it.
     fn get_spec_target(
-        &mut self,
+        &self,
         curr_node_name: &str,
         spec_node_name: &str,
         graph_walk: &str,
-        sample_rid: u32,
     ) -> Option<(String, String, bool, Option<String>, Vec<String>)> {
         let wg = self.owner_of(curr_node_name, graph_walk)?;
         let source = self.nid(wg, curr_node_name)?;
         let want = self.nid(wg, spec_node_name)?;
-        let spec_nodes = self.spec_targets(wg, source, sample_rid)?;
         let g = self.graphs[wg as usize].clone();
-        spec_nodes
-            .into_iter()
-            .find(|sn| sn.node == want)
-            .map(|sn| self.spec_output(&g, graph_walk, &sn))
+        let src_loop = g.node(source).loop_id;
+        let mut feeds = false;
+        let mut is_new_loop_iter = false;
+        // as `RequestState::ingest_for_speculation` labels the source's edges
+        for e in &g.node(source).outputs {
+            if !matches!(e.dest, Dest::Local(d) if d == want) || g.node(want).slot_of(e.name).is_none() {
+                continue;
+            }
+            feeds = true;
+            if let Some(lid) = src_loop {
+                is_new_loop_iter |= g.lp(lid).loop_back.contains(&(e.name, e.dest_sym));
+            }
+        }
+        feeds.then(|| {
+            let sn = SpecNode { node: want, is_new_loop_iter, loop_id: g.node(want).loop_id };
+            self.spec_output(&g, graph_walk, &sn)
+        })
     }
 
     /// Ingest each rid's stream chunks, check readiness, gather inputs.

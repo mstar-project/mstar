@@ -582,12 +582,9 @@ class RustGraphRuntime(GraphRuntime):
         ]
 
     def get_spec_target(
-        self, curr_node_name: str, spec_node_name: str,
-        graph_walk: str, sample_rid: int,
+        self, curr_node_name: str, spec_node_name: str, graph_walk: str,
     ) -> SpeculationOutput | None:
-        out = self._rust.get_spec_target(
-            curr_node_name, spec_node_name, graph_walk, sample_rid
-        )
+        out = self._rust.get_spec_target(curr_node_name, spec_node_name, graph_walk)
         if out is None:
             return None
         node_name, walk, new_iter, loop_name, signals = out
