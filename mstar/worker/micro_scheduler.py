@@ -5,7 +5,7 @@ import time
 from collections import Counter, defaultdict
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from mstar.engine.chunking import ChunkRange
 from mstar.engine.resources import Residency
@@ -38,6 +38,9 @@ from mstar.worker.scheduled_batch import (  # noqa: F401 (re-exported)
 )
 from mstar.worker.scheduling_policy import Priority, RoundRobin, SchedulingPolicy
 from mstar.worker.services import WorkerLayout, WorkerServices
+
+if TYPE_CHECKING:
+    from mstar.worker.step_executor import PendingBatch
 
 logger = logging.getLogger(__name__)
 
@@ -365,9 +368,10 @@ class MicroScheduler:
         )
 
     def _try_schedule_tp_follow(
-        self, exclude_target: tuple[str, str] | None = None,
+        self, exclude_target: tuple[str, str] | None = None, in_flight: "PendingBatch | None" = None,
     ) -> ScheduledBatch | None:
-        """The follow head's step, unless the turn goes to a colocated node."""
+        """The follow head's step, unless the turn goes to a colocated node. ``in_flight``: the step still running
+        here, when the head is built during it (``Lockstep.build_follow_step``)."""
         head = self.lockstep.follow_head()
         if head is None:
             return None
@@ -377,9 +381,18 @@ class MicroScheduler:
         if self.num_consec_tp_follower_batches >= self.max_consec_tp_follower_batches and \
                 self.has_ready_excluding(head_key):
             return None
-        batch = self.lockstep.build_follow_step()
+        batch = self.lockstep.build_follow_step(in_flight)
         if batch is not None:
             self.note_follow_pop(head_key)
+        return batch
+
+    def build_follow_during(self, in_flight: "PendingBatch") -> ScheduledBatch | None:
+        """The follow head built while ``in_flight`` runs: the yield-away the leader built during it. Counted as
+        ``next_batch`` counts a follow step; None leaves the head to ``next_batch``."""
+        self.admission.let_rows_back()
+        batch = self._try_schedule_tp_follow(in_flight=in_flight)
+        if batch is not None:
+            self.num_consec_tp_follower_batches += 1
         return batch
 
     def note_follow_pop(self, key: tuple[str, str]) -> None:

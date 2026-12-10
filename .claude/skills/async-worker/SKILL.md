@@ -40,7 +40,7 @@ The loop is circular, so this starts at an arbitrary point: **batch N is running
 
 **3. Arm pre-plan.** `StepExecutor.arm_preplan` hands N+1 to the plan thread *now*. It waits on N's **commit event and nothing else**, then reserves a slot and pre-plans — while the main thread sits in `await_gpu` with the GIL released and N's kernels are still running.
 
-**4. Wait for GPU(N)'s CPU side.** `await_gpu` returns when the GPU thread has finished its CPU work for N: all kernels launched, output shapes known. **The GPU is still running.** For TP followers, `follow_await` runs first, watching for the leader's head during N so the leader's decision is settled before N is post-processed.
+**4. Wait for GPU(N)'s CPU side.** `await_gpu` returns when the GPU thread has finished its CPU work for N: all kernels launched, output shapes known. **The GPU is still running.** For TP followers, `follow_await` runs first, watching for the leader's head during N so the leader's decision is settled before N is post-processed. When the leader's marker for N names a yield-away it built during N, the follower builds and arms that step there too, as the leader did, or leaves it to the serial path if it can't before N's outputs are in.
 
 **5. Reconcile, then roll back on failure.** Thread N's outputs into the speculative batch (`Speculator.thread_outputs`), and handle N's failures. Three branches, and they clear speculation for different reasons:
 
