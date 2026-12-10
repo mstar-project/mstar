@@ -12,6 +12,7 @@ from __future__ import annotations
 import torch
 from torch import nn
 
+from mstar.distributed.communication import CommGroup
 from mstar.model.components.qwen3_vit import VisionBlock, VisionPatchEmbed, VisionRotaryEmbedding
 from mstar.model.qwen3_omni.config import VisionEncoderConfig
 
@@ -43,7 +44,10 @@ class OmniPatchMerger(nn.Module):
 
 
 class Qwen3OmniVisionTower(nn.Module):
-    def __init__(self, config: VisionEncoderConfig, attn_key: str, array: str):
+    """Under a TP group of more than one rank the blocks shard; the patch and
+    position embeddings, the rotary table and the mergers stay whole on each rank."""
+
+    def __init__(self, config: VisionEncoderConfig, attn_key: str, array: str, comm_group: CommGroup | None = None):
         super().__init__()
         self.config = config
         self.patch_embed = VisionPatchEmbed(config)
@@ -52,7 +56,8 @@ class Qwen3OmniVisionTower(nn.Module):
         # the far patches of a large image rotate by visibly wrong angles
         self.rotary_pos_emb = VisionRotaryEmbedding(config, keep_fp32=True)
         self.blocks = nn.ModuleList(
-            VisionBlock(config, attn_key, array=array, layer=layer) for layer in range(config.depth)
+            VisionBlock(config, attn_key, array=array, layer=layer, comm_group=comm_group)
+            for layer in range(config.depth)
         )
         self.merger = OmniPatchMerger(config, postshuffle=False)
         self.merger_list = nn.ModuleList(

@@ -8,10 +8,15 @@ node_groups:
     ranks: [0, 1]
     tp_size: 2
 
-  # Stateless encoders run only on rank 0; their outputs (audio_embeds,
-  # vision_embeds, deepstack) are replicated tensors, so the conductor
-  # fan-out sends one copy to Thinker rank 1.
-  - node_names: [audio_encoder, vision_encoder]
+  # The ViT shards on the Thinker's ranks, so rank 1 doesn't idle through an
+  # image, and each rank hands its replicated output to its own Thinker rank.
+  - node_names: [vision_encoder]
+    ranks: [0, 1]
+    tp_size: 2
+
+  # The audio encoder runs only on rank 0; its replicated output is sent to
+  # Thinker rank 1 by the conductor fan-out.
+  - node_names: [audio_encoder]
     ranks: [0]
 
   # Talker LLM on 2 GPUs, TP=2.
