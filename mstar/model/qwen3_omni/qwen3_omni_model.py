@@ -1275,7 +1275,7 @@ class Qwen3OmniModel(Model):
         # The Thinker's routed experts can also run EP; the Talker's
         # shared-expert block has no EP variant.
         return ShardingConfig(
-            groups=[], tp_enabled_nodes={"Thinker", "Talker"}, shard_dim={},
+            groups=[], tp_enabled_nodes={"Thinker", "Talker", "vision_encoder"}, shard_dim={},
             ep_enabled_nodes={"Thinker"},
         )
 
@@ -1342,7 +1342,7 @@ class Qwen3OmniModel(Model):
         elif node_name == "audio_encoder":
             return self._create_audio_encoder_submodule(device, precision)
         elif node_name == "vision_encoder":
-            return self._create_vision_encoder_submodule(device, precision)
+            return self._create_vision_encoder_submodule(device, precision, tp_group=tp_group)
         return None
 
     def _create_thinker_submodule(
@@ -1505,8 +1505,10 @@ class Qwen3OmniModel(Model):
         encoder.load_weights((k.removeprefix(prefix), v) for k, v in weights)
         return AudioEncoderSubmodule(encoder.eval(), self.config)
 
-    def _create_vision_encoder_submodule(self, device: str, precision: NodePrecision) -> NodeSubmodule:
-        """The ViT (``thinker.visual``) with its deepstack mergers."""
+    def _create_vision_encoder_submodule(
+        self, device: str, precision: NodePrecision, tp_group=None,
+    ) -> NodeSubmodule:
+        """The ViT (``thinker.visual``) with its deepstack mergers, its blocks sharded over ``tp_group``."""
         from mstar.model.loader import load_hf_weights
         from mstar.model.loader.iterators import iter_safetensors_shards
         from mstar.model.qwen3_omni.components.vision import Qwen3OmniVisionTower
@@ -1515,7 +1517,9 @@ class Qwen3OmniModel(Model):
 
         # built on the device, not on meta: the rotary table is a computed buffer
         with torch.device(device):
-            tower = Qwen3OmniVisionTower(self.config.vision, attn_key=VISION_ATTN, array=VISION_TOKENS)
+            tower = Qwen3OmniVisionTower(
+                self.config.vision, attn_key=VISION_ATTN, array=VISION_TOKENS, comm_group=tp_group,
+            )
         # before the weights load, so the fp32 rotary table is never rounded
         tower = apply_precision(tower, precision, at="model")
         prefix = "thinker.visual."
