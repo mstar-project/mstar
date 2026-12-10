@@ -249,29 +249,49 @@ def _capture_configs(batch_sizes=None):
         vision=SimpleNamespace(deepstack_visual_indexes=[]),
         thinker_capture_batch_sizes=batch_sizes,
     ))
-    return {
-        config.capture_graph_walk: config for config in thinker.get_accelerator_graph_configs(torch.device("cpu"))
-    }
+    configs = thinker.get_accelerator_graph_configs(torch.device("cpu"))
+    by_key = {(config.capture_graph_walk, config.additional_key_info): config for config in configs}
+    assert len(by_key) == len(configs)
+    return thinker, by_key
 
 
-@pytest.mark.parametrize("batch_sizes,vision", [
-    (None, [1, 4, 16, 32, 64, 128]),
-    ([1, 2, 4, 8, 24], [1, 4, 24]),
+@pytest.mark.parametrize("batch_sizes,vision,mixed", [
+    (None, [1, 4, 16, 32, 64, 128], [4, 16, 64, 128]),
+    ([1, 2, 4, 8, 24], [1, 4, 24], [4, 24]),
 ])
-def test_every_ladder_ends_at_the_deployments_batch_cap(batch_sizes, vision):
-    """The top of each ladder is the batch cap of the walks it replays, and a
-    mixed step replays the prefill or vision captures with its decode rows."""
-    configs = _capture_configs(batch_sizes)
+def test_every_ladder_ends_at_the_deployments_batch_cap(batch_sizes, vision, mixed):
+    """The top of each ladder is the batch cap of the walks it replays. A mixed
+    step replays captures of its own, with and without deepstack."""
+    thinker, configs = _capture_configs(batch_sizes)
     ladder = batch_sizes or ThinkerSubmodule.CAPTURE_BATCH_SIZES
     for walk in (*DECODE_WALKS, "prefill_text"):
-        assert configs[walk].capture_batch_sizes == ladder
-    assert configs["prefill_vision"].capture_batch_sizes == vision
+        assert configs[(walk, None)].capture_batch_sizes == ladder
+    assert configs[("prefill_vision", "deepstack")].capture_batch_sizes == vision
+    for key in (None, "deepstack"):
+        assert configs[(THINKER_MIXED, key)].replay_graph_walks == [THINKER_MIXED]
+        assert configs[(THINKER_MIXED, key)].capture_batch_sizes == mixed
+    assert thinker.max_batch_size(THINKER_MIXED) == ladder[-1]
+
+
+def test_a_one_row_cap_captures_no_mixed_step_and_takes_a_ladder_for_it():
+    """A mixed step holds two rows at least, so under a one-row cap the node captures none, and a serving
+    config's ladder for the mixed walk is skipped rather than sized against no batch."""
+    from mstar.engine.accelerator_graph_config import apply_token_ladders
+
+    thinker, configs = _capture_configs([1])
+    assert all(walk != THINKER_MIXED for walk, _ in configs)
+    assert thinker.max_batch_size(THINKER_MIXED) == 1
+    apply_token_ladders(
+        "Thinker", list(configs.values()), {"prefill_text": [128, 4096], THINKER_MIXED: [128, 4096]},
+        lambda walk, rows: None, lambda config: config.capture_batch_sizes,
+    )
+    assert configs[("prefill_text", None)].capture_token_lengths == {1: [128, 4096]}
 
 
 def test_both_decode_captures_take_ids():
-    configs = _capture_configs()
+    _, configs = _capture_configs()
     for walk in DECODE_WALKS:
-        row = configs[walk].single_request_inputs
+        row = configs[(walk, None)].single_request_inputs
         assert row.input_ids.shape == (1,) and row.input_embeds is None and row.custom_pos_ids is None
 
 
