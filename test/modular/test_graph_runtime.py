@@ -847,9 +847,9 @@ def test_a_node_held_synchronous_is_scheduled_as_one_that_opted_out_of_async(hel
 
 
 def test_speculate_node_refuses_a_parallel_target_without_tp_async():
-    """A parallel node is only a valid target as a leader-side same-node
-    loop-back under TP async; a transition INTO one gives a follower no
-    in-flight batch to rebuild a head from."""
+    """A parallel node is only a valid target on its leader under TP async, from
+    a lockstep node of the same instance; a transition into one from a node the
+    followers don't run gives them no in-flight batch to rebuild a head from."""
     mgr, runtime, rid = _build(
         _make_ar_walk_graph(), 0, "decode",
         nodes={"prefill", "ar_decode"}, loops={"ar_loop"},
@@ -863,8 +863,7 @@ def test_speculate_node_refuses_a_parallel_target_without_tp_async():
     )
     assert _spec_targets(runtime, "prefill", "decode", rid) == []
 
-    # Even with TP async on, a TRANSITION into the parallel node is refused:
-    # only a same-node loop-back qualifies.
+    # Even with TP async on, a transition from a node outside the instance is refused.
     runtime.set_node_metadata(
         parallel_nodes={"ar_decode"},
         parallel_leader_nodes={"ar_decode"},

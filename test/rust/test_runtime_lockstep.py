@@ -398,6 +398,45 @@ def test_speculation_targets_across_a_loop(lock):
         assert _spec(lock.rt, "ar_decode", rid) == next_iteration
 
 
+BOTH = frozenset({"prefill", "ar_decode"})
+DECODE = frozenset({"ar_decode"})
+
+
+@pytest.mark.parametrize(("parallel", "leads", "tp_async", "offered"), [
+    # prefill runs on this rank alone: a follower has no step of it to build the head during
+    (DECODE, DECODE, DECODE, False),
+    # both lockstep, so on this worker's one instance, and this rank leads it
+    (BOTH, BOTH, BOTH, True),
+    # prefill's followers schedule it serially, so they await no head for it
+    (BOTH, BOTH, DECODE, False),
+    # a follower never speculates; it builds what its leader sends
+    (BOTH, frozenset(), BOTH, False),
+])
+def test_speculation_into_a_lockstep_node_needs_a_lockstep_source(lock, parallel, leads, tp_async, offered):
+    rid = lock.admit()
+    lock.put(101)
+    lock.ingest(rid, "prompt", "prefill", [101])
+    lock.rt.set_node_metadata(parallel_nodes=set(parallel), parallel_leader_nodes=set(leads),
+                              tp_async_nodes=set(tp_async))
+    into_the_loop = [("ar_decode", WALK, False, "ar_loop", ("token",))]
+    assert _spec(lock.rt, "prefill", rid) == (into_the_loop if offered else [])
+
+
+def test_a_follower_gets_a_target_its_rows_are_not_ready_for():
+    """The follower's lookup of the leader's target reads the graph, not a row: a row whose read of the LLM's
+    other input failed on this rank still runs the leader's step, for its read check to take out."""
+    graph = Sequential(sections=[
+        GraphNode(name="encoder", input_names={"pixels"}, outputs=[GraphEdge(name="embeds", next_node="LLM")]),
+        GraphNode(
+            name="LLM", input_names={"embeds", "text"}, outputs=[GraphEdge(name="token", next_node=EMIT_TO_CLIENT)],
+        ),
+    ])
+    rt, _book, _store = _build(graph)
+    target = rt.get_spec_target("encoder", "LLM", WALK)
+    assert (target.node_name, target.is_new_loop_iter, tuple(target.output_signals)) == ("LLM", False, ("token",))
+    assert rt.get_spec_target("LLM", "encoder", WALK) is None
+
+
 def _external_input_loop_graph():
     """The wan22 / waypoint shape: the loop node has an external input ``ctx``
     the loop re-injects every iteration, next to its own loop-back ``token``."""

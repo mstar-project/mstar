@@ -923,9 +923,9 @@ class Speculator:
             # From some other step: the serial path gets it in FIFO order.
             return None
         key = self.scheduler._key
-        if head.node_name != pending.node_name or \
-                key(head.node_name, head.graph_walk) != key(pending.node_name, pending.graph_walk):
-            # Leaders only speculate same-node loop-backs; leave it serial.
+        same_node = head.node_name == pending.node_name
+        if same_node and key(head.node_name, head.graph_walk) != key(pending.node_name, pending.graph_walk):
+            # A loop-back stays in its node's scheduling key; leave it serial.
             logger.warning(
                 "Worker %s: speculative head %s/%s (seq %d) does not match its "
                 "parent batch %s/%s; leaving it for the serial path",
@@ -962,7 +962,8 @@ class Speculator:
         # N's rows mid-prefill loop back on nothing of N's: as on the leader,
         # their next chunk is cut from the input held since their first. N's
         # chunks came from the leader, so every rank splits these out alike.
-        mid_prefill = {r for r in in_n if r in held} if held else set()
+        # Only a same-node head continues them (`ScheduledBatch.get_continuing_rows`).
+        mid_prefill = {r for r in in_n if r in held} if held and same_node else set()
         continuing = [r for r in in_n if r not in unread and r not in mid_prefill]
         fresh = [r for r in head_rids if r not in in_batch and r not in unread and r not in rebuild]
         if not in_n:
@@ -971,9 +972,7 @@ class Speculator:
         # The leader already chose the target; this just reports its loop
         # context. speculate_node's eligibility filter cannot run here -- it
         # requires the node be a parallel LEADER node.
-        spec_target_info = self._graph_runtime.get_spec_target(
-            batch_N.node_name, head.node_name, spec_walk, in_n[0],
-        )
+        spec_target_info = self._graph_runtime.get_spec_target(batch_N.node_name, head.node_name, spec_walk)
         if spec_target_info is None:
             return None
 
@@ -1091,7 +1090,7 @@ class Speculator:
             consumed_streaming_edges,
             [r for r in in_n if r not in mid_prefill] if mid_prefill else in_n,
             fresh_final_edges,
-            is_same_node=True, spec_id=prep.spec_id, tp_seq=head.spec_seq,
+            is_same_node=same_node, spec_id=prep.spec_id, tp_seq=head.spec_seq,
             request_walks=request_walks,
             chunk_ranges=chunk_ranges,
             incomplete_node_rids=unfinished_chunk_rids(chunk_ranges),

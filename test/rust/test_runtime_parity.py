@@ -612,9 +612,6 @@ def test_a_recycled_handle_does_not_inherit_a_loop_stop(pair):
         lambda rt, r: _spec_targets(rt, "prefill", WALK, r),
         id="speculate_node"),
     pytest.param(
-        lambda rt, r: rt.get_spec_target("prefill", "ar_decode", WALK, r),
-        id="get_spec_target"),
-    pytest.param(
         lambda rt, r: rt.has_pending_loop_stop(r, WALK, "ar_loop"),
         id="has_pending_loop_stop"),
     pytest.param(
@@ -1706,7 +1703,7 @@ def test_the_follower_target_reports_the_same_signals(pair):
     cannot call speculate_node, and it builds the same ScheduledBatch."""
     rt, _book, _store = pair
     rid = _admit(rt)
-    target = rt.get_spec_target("prefill", "ar_decode", WALK, rid)
+    target = rt.get_spec_target("prefill", "ar_decode", WALK)
     assert target is not None
     assert tuple(target.output_signals) == tuple(
         rt.get_output_signals("ar_decode", WALK)

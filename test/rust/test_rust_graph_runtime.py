@@ -592,7 +592,7 @@ def test_speculate_refuses_a_node_that_opted_out(runtime):
         parallel_nodes={"ar_decode"}, parallel_leader_nodes=set(),
         tp_async_nodes=set(),
     )
-    # A parallel target is only valid as a leader-side same-node loop-back.
+    # A parallel target is only valid on its leader, from a lockstep node.
     assert _spec_targets(runtime, "prefill", WALK, rid) == []
 
 
@@ -605,14 +605,14 @@ def test_get_spec_target_reports_a_target_chosen_elsewhere(runtime):
         tp_async_nodes=set(),
     )
     assert _spec_targets(runtime, "ar_decode", WALK, rid) == []
-    got = runtime.get_spec_target("ar_decode", "ar_decode", WALK, rid)
+    got = runtime.get_spec_target("ar_decode", "ar_decode", WALK)
     assert got is not None and got.node_name == "ar_decode"
     assert got.is_new_loop_iter is True
 
 
 def test_get_spec_target_returns_none_for_an_unreachable_node(runtime):
-    rid = _admit(runtime)
-    assert runtime.get_spec_target("prefill", "prefill", WALK, rid) is None
+    _admit(runtime)
+    assert runtime.get_spec_target("prefill", "prefill", WALK) is None
 
 
 # --- speculation prep --------------------------------------------------------
