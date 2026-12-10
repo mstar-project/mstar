@@ -490,6 +490,131 @@ def test_kernel_refuses_a_head_dim_it_cannot_tile():
         bounded_attention(q, q, q, cache, None, torch.zeros(1, ROW_INTS, dtype=torch.int32))
 
 
+@pytest.mark.parametrize(
+    ("gpu_label", "smem", "expected_by_row_bytes"),
+    [
+        # 64 KiB (MI300X / MI325X LDS, T4 sm_75): 48 KiB fits at <=256 B/row;
+        # 512 B/row (72 KiB at N=64) shrinks to 32 (40 KiB); 1024 B/row shrinks to 16 (48 KiB).
+        ("64KiB-mi300x", 64 * 1024, {128: 64, 256: 64, 512: 32, 1024: 16}),
+        # 99 KiB (L40S / L4 / A10 / RTX 4090 / sm_120, 101376 B): keeps 64 through 512 B/row
+        # (72 KiB <= 99 KiB); only fp32 D=256 (1024 B/row, 144 KiB at N=64) shrinks to 32 (80 KiB).
+        ("99KiB-ada", 99 * 1024, {128: 64, 256: 64, 512: 64, 1024: 32}),
+        # 160 KiB (gfx950, and A100 at 163 KiB): keeps 64 across all (dtype, D) up to fp32 D=256 (144 KiB).
+        ("160KiB-gfx950-a100", 160 * 1024, {128: 64, 256: 64, 512: 64, 1024: 64}),
+        # 228 KiB class (H100 / H200 opt-in 232448 B): keeps 64 across all (dtype, D).
+        ("228KiB-h100-h200", 232448, {128: 64, 256: 64, 512: 64, 1024: 64}),
+        # unknown / non-GPU defaults to 64.
+        ("unknown", None, {128: 64, 256: 64, 512: 64, 1024: 64}),
+    ],
+    ids=lambda x: x if isinstance(x, str) else "",
+)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32], ids=["bf16", "fp16", "fp32"])
+@pytest.mark.parametrize("head_dim", [64, 128, 256], ids=["d64", "d128", "d256"])
+def test_block_n_scales_with_shared_memory(monkeypatch, gpu_label, smem, expected_by_row_bytes, dtype, head_dim):
+    del gpu_label
+    pytest.importorskip("triton")
+    from types import SimpleNamespace
+
+    from mstar.engine.resources.kv.bounded import kernels
+
+    asked = []
+
+    def max_shared_mem_per_block(device=None):
+        asked.append(device)
+        return smem
+
+    monkeypatch.setattr(
+        kernels, "current_platform",
+        SimpleNamespace(max_shared_mem_per_block=max_shared_mem_per_block),
+    )
+    row_bytes = head_dim * dtype.itemsize
+    dev = torch.device("cpu")
+    got = kernels._block_n(row_bytes, dev)
+    assert got == expected_by_row_bytes[row_bytes]
+    assert asked == [dev]
+    if smem is not None:
+        max_block_m = 64 if row_bytes <= 256 else 16
+        assert kernels._tile_smem_bytes(max_block_m, got, row_bytes) <= smem
+
+
+def test_block_n_byte_budget_boundaries():
+    pytest.importorskip("triton")
+    from mstar.engine.resources.kv.bounded import kernels
+
+    # row_bytes=512, max_block_m=16: N=64 needs (16 + 128) * 512 = 72 KiB
+    assert kernels._block_n_for_smem(512, 72 * 1024 - 1) == 32
+    assert kernels._block_n_for_smem(512, 72 * 1024) == 64
+    # row_bytes=1024, max_block_m=16: N=64 needs 144 KiB, N=32 needs 80 KiB
+    assert kernels._block_n_for_smem(1024, 80 * 1024 - 1) == 16
+    assert kernels._block_n_for_smem(1024, 80 * 1024) == 32
+    assert kernels._block_n_for_smem(1024, 144 * 1024 - 1) == 32
+    assert kernels._block_n_for_smem(1024, 144 * 1024) == 64
+
+
+@pytest.mark.parametrize(
+    ("is_rocm", "smem", "expected_block_n"),
+    [
+        (True, 64 * 1024, 32),   # MI300X: 64 KiB LDS shrinks fp32 D=128 tile (72 KiB > 64 KiB), splits loads
+        (False, 99 * 1024, 64),  # Ada/L40S: 99 KiB keeps 64-key tile for fp32 D=128 (72 KiB <= 99 KiB)
+        (True, 160 * 1024, 64),  # gfx950: 160 KiB LDS keeps 64-key tile, splits loads
+        (False, 232448, 64),     # NVIDIA H100/H200: keeps 64-key tile and single load path
+    ],
+    ids=["rocm-mi300x", "cuda-ada-99k", "rocm-gfx950", "cuda-h100"],
+)
+def test_bounded_attention_passes_smem_block_n_and_rocm_split_loads(
+    monkeypatch, is_rocm, smem, expected_block_n,
+):
+    pytest.importorskip("triton")
+    from types import SimpleNamespace
+
+    from mstar.engine.resources.kv.bounded import kernels
+    from mstar.engine.resources.kv.bounded.layout import ROW_INTS
+
+    launched = {}
+    smem_queries = 0
+    rocm_queries = 0
+
+    class _FakeKernel:
+        def __getitem__(self, grid):
+            launched["grid"] = grid
+
+            def run(*args, **kwargs):
+                launched["kwargs"] = kwargs
+
+            return run
+
+    def query_smem(device=None):
+        nonlocal smem_queries
+        smem_queries += 1
+        return smem
+
+    def query_rocm():
+        nonlocal rocm_queries
+        rocm_queries += 1
+        return is_rocm
+
+    monkeypatch.setattr(
+        kernels, "current_platform",
+        SimpleNamespace(is_rocm=query_rocm, max_shared_mem_per_block=query_smem),
+    )
+    monkeypatch.setattr(kernels, "_bounded_attention_kernel", _FakeKernel())
+    kernels._launch_policy.cache_clear()
+    try:
+        # fp32 at D=128 -> row_bytes = 512
+        q = torch.randn(1, 1, 4, 128, dtype=torch.float32)
+        cache = torch.zeros(1, 1, 1, 4, 256, dtype=torch.float32)
+        table = torch.zeros(1, ROW_INTS, dtype=torch.int32)
+        kernels.bounded_attention(q, q, q, cache, None, table)
+        assert launched["kwargs"]["BLOCK_N"] == expected_block_n
+        assert launched["kwargs"]["SPLIT_LOADS"] is is_rocm
+        # Repeated eager calls with the same (device, dtype, head_dim) hit the cache.
+        kernels.bounded_attention(q, q, q, cache, None, table)
+        assert smem_queries == 1
+        assert rocm_queries == 1
+    finally:
+        kernels._launch_policy.cache_clear()
+
+
 def test_the_kernels_tile_a_head_dim_that_is_a_power_of_two_from_16():
     from mstar.engine.resources.kv.bounded.layout import tiles_head_dim
 

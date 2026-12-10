@@ -10,11 +10,14 @@ unless ``ieee``.
 
 from __future__ import annotations
 
+import functools
+
 import torch
 import triton
 import triton.language as tl
 
 from mstar.engine.resources.kv.bounded.layout import NUM_READS, NUM_WRITES, ROW_HEAD, ROW_INTS, tiles_head_dim
+from mstar.platforms import current_platform
 
 
 @triton.jit
@@ -39,6 +42,7 @@ def _bounded_attention_kernel(
     ROWS: tl.constexpr, HAS_SOURCE: tl.constexpr, HAS_ROW_SOURCE: tl.constexpr, HAS_BIAS: tl.constexpr,
     PER_QUERY: tl.constexpr, ROW_INTS: tl.constexpr, HEAD: tl.constexpr,
     BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, D: tl.constexpr, PRECISION: tl.constexpr,
+    SPLIT_LOADS: tl.constexpr,
 ):
     pid_m = tl.program_id(0)
     pid_nh = tl.program_id(1)
@@ -135,11 +139,22 @@ def _bounded_attention_kernel(
               tl.where(j < e3, s2 + j - e2,
               tl.where(j < e4, s3 + j - e3, s4 + j - e4))))
         ptrs = slot_base + pos[:, None] * s_cp + offs_d[None, :]
-        if HAS_SOURCE:
+        if HAS_SOURCE and SPLIT_LOADS:
+            # Work around AMD Triton 3.7's TritonAMDGPUCanonicalizePointers
+            # assert on a single load through a pointer select between two bases.
             source_ptrs = source_base + pos[:, None] * s_pos + offs_d[None, :]
-            ptrs = tl.where(in_source[:, None], source_ptrs, ptrs)
-        k = tl.load(ptrs, mask=valid[:, None], other=0.0)
-        v = tl.load(ptrs + D, mask=valid[:, None], other=0.0)
+            from_source = valid[:, None] & in_source[:, None]
+            from_slot = valid[:, None] & ~in_source[:, None]
+            k = tl.where(from_source, tl.load(source_ptrs, mask=from_source, other=0.0),
+                         tl.load(ptrs, mask=from_slot, other=0.0))
+            v = tl.where(from_source, tl.load(source_ptrs + D, mask=from_source, other=0.0),
+                         tl.load(ptrs + D, mask=from_slot, other=0.0))
+        else:
+            if HAS_SOURCE:
+                source_ptrs = source_base + pos[:, None] * s_pos + offs_d[None, :]
+                ptrs = tl.where(in_source[:, None], source_ptrs, ptrs)
+            k = tl.load(ptrs, mask=valid[:, None], other=0.0)
+            v = tl.load(ptrs + D, mask=valid[:, None], other=0.0)
         seen = mask_m[:, None] & valid[None, :]
         if PER_QUERY:
             rel = total + offs_m[:, None] - j[None, :]
@@ -193,6 +208,48 @@ def _bounded_store_kernel(
         dst = cache_ptr + slot * s_cs + c * s_cr + h * s_ch + (start + offs_t)[:, None] * s_cp + offs_d[None, :]
         tl.store(dst, k, mask=mask[:, None])
         tl.store(dst + D, v, mask=mask[:, None])
+
+
+_BLOCK_N_CANDIDATES = (64, 32, 16)
+
+
+def _tile_smem_bytes(block_m: int, block_n: int, row_bytes: int) -> int:
+    """One-stage operand-tile shared-memory footprint in bytes: Q ``[BLOCK_M, D]``,
+    K ``[BLOCK_N, D]``, and V ``[BLOCK_N, D]`` at ``row_bytes = D * element_size``."""
+    return (block_m + 2 * block_n) * row_bytes
+
+
+def _block_n_for_smem(row_bytes: int, smem: int | None) -> int:
+    """Largest key tile width in ``(64, 32, 16)`` whose one-stage Q+K+V tile
+    footprint fits ``smem`` bytes at the largest ``BLOCK_M`` used for
+    ``row_bytes`` (64 when ``row_bytes <= 256``, else 16).
+
+    Examples (``BLOCK_N=64`` one-stage tile bytes):
+    - ``row_bytes <= 256`` (bf16/fp16 D<=128, fp32 D<=64): <= 48 KiB -> 64 on >= 64 KiB GPUs.
+    - ``row_bytes == 512`` (bf16/fp16 D=256, fp32 D=128): 72 KiB -> 64 on >= 99 KiB GPUs
+      (Ada/L40S, A100, H100/H200, gfx950); 32 (40 KiB) on 64 KiB GPUs (MI300X, T4).
+    - ``row_bytes == 1024`` (fp32 D=256): 144 KiB -> 64 on >= 160 KiB GPUs (gfx950, A100,
+      H100/H200); 32 (80 KiB) on 99 KiB GPUs (Ada/L40S); 16 (48 KiB) on 64 KiB GPUs.
+    """
+    if smem is None:
+        return 64
+    max_block_m = 64 if row_bytes <= 256 else 16
+    for candidate in _BLOCK_N_CANDIDATES:
+        if _tile_smem_bytes(max_block_m, candidate, row_bytes) <= smem:
+            return candidate
+    return _BLOCK_N_CANDIDATES[-1]
+
+
+def _block_n(row_bytes: int, device: torch.device) -> int:
+    """Key tile width derived from ``device``'s per-block shared-memory budget."""
+    return _block_n_for_smem(row_bytes, current_platform.max_shared_mem_per_block(device))
+
+
+@functools.cache
+def _launch_policy(device: torch.device, dtype: torch.dtype, head_dim: int) -> tuple[int, bool]:
+    """Cached ``(BLOCK_N, SPLIT_LOADS)`` for ``(device, dtype, head_dim)`` so eager
+    launches avoid per-call ``current_platform`` queries."""
+    return _block_n(head_dim * dtype.itemsize, device), current_platform.is_rocm()
 
 
 def bounded_attention(
@@ -253,7 +310,9 @@ def bounded_attention(
     # programs idle SMs, and past 256 bytes per head row (fp32 at D=128) one
     # overflows shared memory under TF32 and spills thousands of registers under
     # IEEE (H100), where a 16-query tile fits with no spills.
-    block_m = 64 if t > 16 and n * h >= 128 and d * q.element_size() <= 256 else 16
+    row_bytes = d * q.element_size()
+    block_m = 64 if t > 16 and n * h >= 128 and row_bytes <= 256 else 16
+    block_n, split_loads = _launch_policy(q.device, q.dtype, d)
     grid = (triton.cdiv(t, block_m), n * h)
     _bounded_attention_kernel[grid](
         q, k, v, out, cache, source, row_storage, row_slots, table, rel_bias,
@@ -266,7 +325,8 @@ def bounded_attention(
         *s_bias,
         ROWS=rows, HAS_SOURCE=has_source, HAS_ROW_SOURCE=has_row_source, HAS_BIAS=has_bias,
         PER_QUERY=window is not None, ROW_INTS=ROW_INTS, HEAD=ROW_HEAD,
-        BLOCK_M=block_m, BLOCK_N=64, D=d, PRECISION="ieee" if ieee else "tf32",
+        BLOCK_M=block_m, BLOCK_N=block_n, D=d, PRECISION="ieee" if ieee else "tf32",
+        SPLIT_LOADS=split_loads,
     )
     return out
 
