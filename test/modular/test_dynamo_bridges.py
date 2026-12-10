@@ -19,6 +19,7 @@ from mstar.integrations.dynamo.bridges import (
     RealtimeBridge,
     RequestBridge,
     TensorBridge,
+    _BadRequestError,
     _clean,
     _image_body,
     _speech_body,
@@ -540,16 +541,14 @@ def test_a_chat_that_asks_for_an_unserved_field_is_a_400_with_the_adapters_messa
     """Stripped before the adapter, the fields left a chat that ran and ignored them.
     The bridge parses no call out of a reply, so GLM's adapter, which serves them, is refused too.
 
-    Dynamo's worker sends the client the ``code`` and ``message`` it finds on the exception.
+    Dynamo sends the client the text of a refusal raised as its ``InvalidArgument``.
     """
     server = _FakeRealtimeServer([_chunk("text", b"hi")], tmp_path)
     # the worker's APIServer refuses at startup a GLM that names no prompt limit (GlmChatAdapter.check_model)
     server.model = SimpleNamespace(prompt_limit=lambda: 4096)
-    with pytest.raises(ValueError) as refused:
+    with pytest.raises(_BadRequestError) as refused:
         _chat_through_bridge(server, fields, ADAPTER_REGISTRY[model])
-    assert (refused.value.code, refused.value.message) == (400, message), (
-        "the client gets a 400 without the adapter's own message"
-    )
+    assert str(refused.value) == message, "the client gets a 400 without the adapter's own message"
     assert not server.submitted, "the chat reached the model, which ignores the field"
 
 
@@ -557,9 +556,9 @@ def test_a_chat_with_a_stop_string_is_a_400(tmp_path):
     """The bridge streams the model's text as it comes and applies no stop string, so it
     refuses a chat that sends one."""
     server = _FakeRealtimeServer([_chunk("text", b"hi")], tmp_path)
-    with pytest.raises(ValueError) as refused:
+    with pytest.raises(_BadRequestError) as refused:
         _chat_through_bridge(server, {"stop": ["\n"]}, ADAPTER_REGISTRY["glm52"])
-    assert (refused.value.code, refused.value.message) == (400, "stop is not supported on this endpoint")
+    assert str(refused.value) == "stop is not supported on this endpoint"
     assert not server.submitted
 
 
@@ -620,9 +619,9 @@ def test_images_n_outside_one_to_the_cap_is_400_before_submit(tmp_path, monkeypa
     monkeypatch.delenv("MSTAR_MAX_IMAGES_PER_REQUEST", raising=False)
     server = _FakeRealtimeServer([_chunk("image", b"png-bytes")], tmp_path)
     bridge = RequestBridge(server, ADAPTER_REGISTRY["bagel"], "bagel")
-    with pytest.raises(ValueError) as refused:
+    with pytest.raises(_BadRequestError) as refused:
         asyncio.run(bridge._images({"prompt": "a cat", "model": "bagel", "n": n}, _Ctx()))
-    assert (refused.value.code, refused.value.message) == (400, f"n must be between 1 and 10, got {n}")
+    assert str(refused.value) == f"n must be between 1 and 10, got {n}"
     assert not server.submitted
 
 
@@ -652,10 +651,10 @@ def test_images_edit_refuses_n_it_would_drop(tmp_path):
     server = _FakeRealtimeServer([_chunk("image", b"png-bytes")], tmp_path)
     bridge = RequestBridge(server, ADAPTER_REGISTRY["bagel"], "bagel")
     ref = "data:image/png;base64," + base64.b64encode(b"\x89PNG\r\n\x1a\nfake").decode()
-    with pytest.raises(ValueError) as refused:
+    with pytest.raises(_BadRequestError) as refused:
         asyncio.run(bridge._images(
             {"prompt": "make it night", "model": "bagel", "input_reference": ref, "n": 2}, _Ctx()))
-    assert (refused.value.code, refused.value.message) == (400, "n=2: this route returns one result per request")
+    assert str(refused.value) == "n=2: this route returns one result per request"
     assert not server.submitted
     assert not list(tmp_path.iterdir())  # refused before the reference image is saved
 
@@ -667,9 +666,227 @@ def test_videos_refuse_n_they_would_drop(tmp_path):
     async def drain():
         return [r async for r in bridge.videos({"prompt": "x", "model": "ltx2_5", "n": 2}, _Ctx())]
 
-    with pytest.raises(ValueError) as refused:
+    with pytest.raises(_BadRequestError) as refused:
         asyncio.run(drain())
-    assert (refused.value.code, refused.value.message) == (400, "n=2: this route returns one result per request")
+    assert str(refused.value) == "n=2: this route returns one result per request"
+    assert not server.submitted
+
+
+def _speech_refusal(bridge):
+    return asyncio.run(bridge._speech({"input": "hi", "model": "orpheus", "data_source": "url"}, _Ctx()))
+
+
+def _video_refusal(bridge):
+    async def drain():
+        return [r async for r in bridge.videos({"prompt": "x", "model": "ltx2_5", "output_format": "webm"}, _Ctx())]
+    return asyncio.run(drain())
+
+
+def _body_refusal(bridge):
+    async def drain():
+        return [r async for r in bridge.generate({"model": "orpheus"}, _Ctx())]
+    return asyncio.run(drain())
+
+
+@pytest.mark.parametrize("model,refuse,message", [
+    ("orpheus", _speech_refusal, "data_source 'url' needs a media store; use 'b64_json'"),
+    ("ltx2_5", _video_refusal, "unsupported output_format 'webm'; only 'mp4'"),
+    ("orpheus", _body_refusal, "request has none of 'messages' (chat), 'input' (speech), 'prompt' (images)"),
+])
+def test_a_request_refused_before_submit_is_a_400_with_its_text(tmp_path, model, refuse, message):
+    """Dynamo shows the client a handler's error text only for its ``InvalidArgument``,
+    which ``_BadRequestError`` is when the dynamo extra is installed; a plain
+    ``ValueError`` reaches the client as "Invalid request"."""
+    server = _FakeRealtimeServer([_chunk("audio", b"\x00\x00")], tmp_path)
+    bridge = RequestBridge(server, ADAPTER_REGISTRY[model], model)
+    with pytest.raises(_BadRequestError) as refused:
+        refuse(bridge)
+    assert str(refused.value) == message
+    assert not server.submitted
+
+
+def test_a_request_submit_request_refuses_is_a_400_with_its_text(tmp_path):
+    """``submit_request`` checks generation kwargs before it queues the request."""
+    server = _FakeRealtimeServer([], tmp_path)
+
+    def refuse(**kwargs):
+        raise ValueError("num_inference_steps must be an integer >= 1; got 0")
+    server.submit_request = refuse
+    bridge = RequestBridge(server, ADAPTER_REGISTRY["ltx2_5"], "ltx2_5")
+
+    async def drain():
+        return [r async for r in bridge.videos({"prompt": "x", "model": "ltx2_5"}, _Ctx())]
+    with pytest.raises(_BadRequestError) as refused:
+        asyncio.run(drain())
+    assert str(refused.value) == "num_inference_steps must be an integer >= 1; got 0"
+
+
+@pytest.mark.parametrize("status,refused", [(400, True), (409, False), (503, False)])
+def test_submit_request_s_400_http_exception_is_a_refusal(tmp_path, status, refused):
+    """``submit_request`` raises an ``HTTPException`` for an unknown LoRA adapter (400),
+    a request id in use (409) and a failed engine (503); only the 400 is the client's."""
+    from fastapi import HTTPException
+    server = _FakeRealtimeServer([], tmp_path)
+
+    def refuse(**kwargs):
+        raise HTTPException(status_code=status, detail="unknown LoRA adapter 'x'")
+    server.submit_request = refuse
+    bridge = RequestBridge(server, ADAPTER_REGISTRY["ltx2_5"], "ltx2_5")
+
+    async def drain():
+        return [r async for r in bridge.videos({"prompt": "x", "model": "ltx2_5"}, _Ctx())]
+    with pytest.raises(Exception) as failed:
+        asyncio.run(drain())
+    assert isinstance(failed.value, _BadRequestError) == refused
+    if refused:
+        assert str(failed.value) == "unknown LoRA adapter 'x'"
+
+
+def test_a_refusal_s_server_paths_are_cut_to_base_names(tmp_path):
+    """As on the native routes (``exception_status_text``)."""
+    server = _FakeRealtimeServer([], tmp_path)
+
+    def refuse(**kwargs):
+        raise ValueError("cannot read '/srv/mstar/uploads/abc/frame.png'")
+    server.submit_request = refuse
+    bridge = RequestBridge(server, ADAPTER_REGISTRY["ltx2_5"], "ltx2_5")
+
+    async def drain():
+        return [r async for r in bridge.videos({"prompt": "x", "model": "ltx2_5"}, _Ctx())]
+    with pytest.raises(_BadRequestError) as refused:
+        asyncio.run(drain())
+    assert "/srv/mstar" not in str(refused.value) and "frame.png" in str(refused.value)
+
+
+@pytest.mark.parametrize("model,run", [
+    ("orpheus", lambda b: asyncio.run(b._speech({"input": "hi", "model": "orpheus"}, _Ctx()))),
+    ("ltx2_5", lambda b: asyncio.run(_drain(b.videos({"prompt": "x", "model": "ltx2_5"}, _Ctx())))),
+])
+def test_an_engine_error_after_submit_stays_private(tmp_path, model, run):
+    """A ``ValueError`` while the engine's results are read is the server's, not a
+    refusal: its text can name internals."""
+    server = _FakeRealtimeServer([], tmp_path)
+
+    async def failing(request_id):
+        raise ValueError("bad frame in /opt/mstar/cache/kernel.bin")
+        yield
+    server.iter_result_chunks = failing
+    bridge = RequestBridge(server, ADAPTER_REGISTRY[model], model)
+    with pytest.raises(ValueError) as failed:
+        run(bridge)
+    assert not isinstance(failed.value, _BadRequestError)
+    assert server.submitted
+
+
+async def _drain(stream):
+    return [r async for r in stream]
+
+
+def _error_chunk(text, status):
+    return SimpleNamespace(modality="error", data=text.encode(), metadata={"status": status})
+
+
+_CHAT = ("qwen3_omni", lambda b: asyncio.run(_drain(b.generate(
+    {"messages": [{"role": "user", "content": "hi"}], "model": "q3o"}, _Ctx()))))
+_SPEECH = ("orpheus", lambda b: asyncio.run(b._speech({"input": "hi", "model": "orpheus"}, _Ctx())))
+_VIDEOS = ("ltx2_5", lambda b: asyncio.run(_drain(b.videos({"prompt": "x", "model": "ltx2_5"}, _Ctx()))))
+
+
+@pytest.mark.parametrize("model,run", [_CHAT, _SPEECH, _VIDEOS], ids=["chat", "speech", "videos"])
+def test_an_engine_s_400_error_chunk_is_a_refusal_with_its_text(tmp_path, model, run):
+    """The data worker answers a prompt too long, or input its preprocessing refused,
+    with an error chunk of status 400 whose text is meant for the client."""
+    message = "Prompt too long: 9000 tokens exceeds max_seq_len 8192"
+    server = _FakeRealtimeServer([_error_chunk(message, 400)], tmp_path)
+    with pytest.raises(_BadRequestError) as refused:
+        run(RequestBridge(server, ADAPTER_REGISTRY[model], model))
+    assert str(refused.value) == message
+
+
+@pytest.mark.parametrize("model,run", [_CHAT, _SPEECH, _VIDEOS], ids=["chat", "speech", "videos"])
+@pytest.mark.parametrize("metadata", [{"status": 500}, {}], ids=["500", "no-status"])
+def test_an_engine_s_other_error_chunks_stay_private(tmp_path, model, run, metadata):
+    chunk = SimpleNamespace(modality="error", data=b"internal error (error id abc)", metadata=metadata)
+    server = _FakeRealtimeServer([chunk], tmp_path)
+    with pytest.raises(RuntimeError):
+        run(RequestBridge(server, ADAPTER_REGISTRY[model], model))
+
+
+def test_a_tensor_request_s_400_error_chunk_is_a_refusal(tmp_path):
+    server = _FakeRealtimeServer([_error_chunk("state has 3 values; expected 8", 400)], tmp_path)
+    with pytest.raises(_BadRequestError) as refused:
+        _run_tensor(server, _pi05_request(_pi05_frames()))
+    assert str(refused.value) == "state has 3 values; expected 8"
+
+
+def test_a_type_error_before_submit_is_a_refusal_too(tmp_path, caplog):
+    """The native routes refuse a ``TypeError`` from client input as a 400 too, logging its traceback."""
+    server = _FakeRealtimeServer([], tmp_path)
+
+    def refuse(**kwargs):
+        raise TypeError("guidance_scale must be a number, got 'high'")
+    server.submit_request = refuse
+    with caplog.at_level("ERROR", logger="mstar.integrations.dynamo.bridges"):
+        with pytest.raises(_BadRequestError) as refused:
+            _VIDEOS[1](RequestBridge(server, ADAPTER_REGISTRY["ltx2_5"], "ltx2_5"))
+    assert str(refused.value) == "guidance_scale must be a number, got 'high'"
+    assert any(r.exc_info is not None and "guidance_scale" in r.getMessage() for r in caplog.records)
+
+
+def test_a_400_without_a_detail_is_refused_with_its_own_text(tmp_path):
+    class _RefusedError(Exception):
+        status_code = 400
+        detail = None
+
+    server = _FakeRealtimeServer([], tmp_path)
+
+    def refuse(**kwargs):
+        raise _RefusedError("unknown LoRA adapter 'x'")
+    server.submit_request = refuse
+    with pytest.raises(_BadRequestError) as refused:
+        _VIDEOS[1](RequestBridge(server, ADAPTER_REGISTRY["ltx2_5"], "ltx2_5"))
+    assert str(refused.value) == "unknown LoRA adapter 'x'"
+
+
+_ONE_TURN = [
+    {"type": "session.update", "session": {"type": "realtime", "model": "q3o"}},
+    {"type": "input_audio_buffer.append", "audio": base64.b64encode(PCM).decode("ascii")},
+    {"type": "input_audio_buffer.commit"},
+]
+
+
+@pytest.mark.parametrize(
+    "status,kind,message",
+    [
+        (400, "invalid_request_error", "bad input at foo.wav"),
+        (500, "server_error", "generation failed"),
+    ],
+    ids=["400", "500"],
+)
+def test_a_realtime_turn_s_error_is_labeled_by_whose_it_is(tmp_path, status, kind, message):
+    """A 400 keeps its scrubbed refusal text; a server error hides internal text."""
+    server = _FakeRealtimeServer([_error_chunk("bad input at /srv/mstar/foo.wav", status)], tmp_path)
+    out = _run_connection(server, _ONE_TURN)
+    (error,) = [e for e in out if e["type"] == "error"]
+    assert error["error"]["type"] == kind and error["error"]["message"] == message
+    done = [e for e in out if e["type"] == "response.done"][-1]
+    assert done["response"]["status_details"]["error"]["type"] == kind
+
+
+@pytest.mark.parametrize("raised,kind,message", [
+    (ValueError("instructions must be a string"), "invalid_request_error", "instructions must be a string"),
+    (RuntimeError("tokenizer at /srv/mstar/tok failed"), "server_error", "building the utterance request failed"),
+], ids=["refused", "failed"])
+def test_a_realtime_utterance_that_cannot_be_built(tmp_path, monkeypatch, raised, kind, message):
+    """A refusal keeps its text; a server failure's text, which can name internals, is
+    not sent. Either way the session stays usable."""
+    def build(self, session, pcm):
+        raise raised
+    monkeypatch.setattr(RealtimeBridge, "_utterance_args", build)
+    server = _FakeRealtimeServer([], tmp_path)
+    out = _run_connection(server, _ONE_TURN)
+    (error,) = [e for e in out if e["type"] == "error"]
+    assert error["error"] == {"type": kind, "message": message}
     assert not server.submitted
 
 
@@ -810,7 +1027,7 @@ def test_a_submit_schedules_its_uploads_for_cleanup(tmp_path, monkeypatch, refus
     server = Server([], tmp_path)
     args = SubmitArgs(text="hi", file_paths={"image": [str(tmp_path / "a.png")]}, input_modalities=["image", "text"])
     if refused:
-        with pytest.raises(ValueError, match="refused"):
+        with pytest.raises(_BadRequestError, match="refused"):
             _submit(server, args, "req")
     else:
         _submit(server, args, "req")
@@ -834,7 +1051,7 @@ def test_tensor_missing_inputs_error(tmp_path):
     request = {"id": "r", "model": "pi05", "tensors": [
         _tensor("prompt", "Bytes", [1], [list(b"x")]),
     ]}
-    with pytest.raises(ValueError, match="images"):
+    with pytest.raises(_BadRequestError, match="images"):
         _run_tensor(server, request)
     assert not server.submitted and not server.aborted
 
@@ -843,7 +1060,7 @@ def test_tensor_bad_images_shape_error(tmp_path):
     server = _FakeRealtimeServer([], tmp_path)
     request = _pi05_request(_pi05_frames(cameras=1))
     request["tensors"][0]["metadata"]["shape"] = [4, 5, 3]  # missing camera dim
-    with pytest.raises(ValueError, match="cameras"):
+    with pytest.raises(_BadRequestError, match="cameras"):
         _run_tensor(server, request)
     assert not server.submitted
 
@@ -1052,7 +1269,7 @@ def test_vjepa2_missing_inputs_error(tmp_path):
     server = _FakeRealtimeServer([], tmp_path)
     request = _vjepa2_request()
     request["tensors"] = request["tensors"][:2]  # drop states
-    with pytest.raises(ValueError, match="states"):
+    with pytest.raises(_BadRequestError, match="states"):
         _run_vjepa2(server, request)
     assert not server.submitted and not server.aborted
 
@@ -1061,7 +1278,7 @@ def test_vjepa2_bad_trajectory_shape_error(tmp_path):
     server = _FakeRealtimeServer([], tmp_path)
     request = _vjepa2_request()
     request["tensors"][1]["metadata"]["shape"] = [28]  # flattened, not [n, d]
-    with pytest.raises(ValueError, match="timesteps"):
+    with pytest.raises(_BadRequestError, match="timesteps"):
         _run_vjepa2(server, request)
     assert not server.submitted
 
@@ -1070,14 +1287,14 @@ def test_vjepa2_trajectory_mismatch_error(tmp_path):
     server = _FakeRealtimeServer([], tmp_path)
     actions, states = _vjepa2_trajectories(rows=3)
     request = _vjepa2_request(actions=actions, states=states[:2])
-    with pytest.raises(ValueError, match="share"):
+    with pytest.raises(_BadRequestError, match="share"):
         _run_vjepa2(server, request)
     assert not server.submitted
 
 
 def test_vjepa2_empty_video_error(tmp_path):
     server = _FakeRealtimeServer([], tmp_path)
-    with pytest.raises(ValueError, match="empty"):
+    with pytest.raises(_BadRequestError, match="empty"):
         _run_vjepa2(server, _vjepa2_request(video=b""))
     assert not server.submitted
 
