@@ -782,6 +782,105 @@ async def _drain(stream):
     return [r async for r in stream]
 
 
+def _error_chunk(text, status):
+    return SimpleNamespace(modality="error", data=text.encode(), metadata={"status": status})
+
+
+_CHAT = ("qwen3_omni", lambda b: asyncio.run(_drain(b.generate(
+    {"messages": [{"role": "user", "content": "hi"}], "model": "q3o"}, _Ctx()))))
+_SPEECH = ("orpheus", lambda b: asyncio.run(b._speech({"input": "hi", "model": "orpheus"}, _Ctx())))
+_VIDEOS = ("ltx2_5", lambda b: asyncio.run(_drain(b.videos({"prompt": "x", "model": "ltx2_5"}, _Ctx()))))
+
+
+@pytest.mark.parametrize("model,run", [_CHAT, _SPEECH, _VIDEOS], ids=["chat", "speech", "videos"])
+def test_an_engine_s_400_error_chunk_is_a_refusal_with_its_text(tmp_path, model, run):
+    """The data worker answers a prompt too long, or input its preprocessing refused,
+    with an error chunk of status 400 whose text is meant for the client."""
+    message = "Prompt too long: 9000 tokens exceeds max_seq_len 8192"
+    server = _FakeRealtimeServer([_error_chunk(message, 400)], tmp_path)
+    with pytest.raises(_BadRequestError) as refused:
+        run(RequestBridge(server, ADAPTER_REGISTRY[model], model))
+    assert str(refused.value) == message
+
+
+@pytest.mark.parametrize("model,run", [_CHAT, _SPEECH, _VIDEOS], ids=["chat", "speech", "videos"])
+@pytest.mark.parametrize("metadata", [{"status": 500}, {}], ids=["500", "no-status"])
+def test_an_engine_s_other_error_chunks_stay_private(tmp_path, model, run, metadata):
+    chunk = SimpleNamespace(modality="error", data=b"internal error (error id abc)", metadata=metadata)
+    server = _FakeRealtimeServer([chunk], tmp_path)
+    with pytest.raises(RuntimeError):
+        run(RequestBridge(server, ADAPTER_REGISTRY[model], model))
+
+
+def test_a_tensor_request_s_400_error_chunk_is_a_refusal(tmp_path):
+    server = _FakeRealtimeServer([_error_chunk("state has 3 values; expected 8", 400)], tmp_path)
+    with pytest.raises(_BadRequestError) as refused:
+        _run_tensor(server, _pi05_request(_pi05_frames()))
+    assert str(refused.value) == "state has 3 values; expected 8"
+
+
+def test_a_type_error_before_submit_is_a_refusal_too(tmp_path):
+    """The native routes refuse a ``TypeError`` from client input as a 400 too."""
+    server = _FakeRealtimeServer([], tmp_path)
+
+    def refuse(**kwargs):
+        raise TypeError("guidance_scale must be a number, got 'high'")
+    server.submit_request = refuse
+    with pytest.raises(_BadRequestError) as refused:
+        _VIDEOS[1](RequestBridge(server, ADAPTER_REGISTRY["ltx2_5"], "ltx2_5"))
+    assert str(refused.value) == "guidance_scale must be a number, got 'high'"
+
+
+def test_a_400_without_a_detail_is_refused_with_its_own_text(tmp_path):
+    class _RefusedError(Exception):
+        status_code = 400
+        detail = None
+
+    server = _FakeRealtimeServer([], tmp_path)
+
+    def refuse(**kwargs):
+        raise _RefusedError("unknown LoRA adapter 'x'")
+    server.submit_request = refuse
+    with pytest.raises(_BadRequestError) as refused:
+        _VIDEOS[1](RequestBridge(server, ADAPTER_REGISTRY["ltx2_5"], "ltx2_5"))
+    assert str(refused.value) == "unknown LoRA adapter 'x'"
+
+
+_ONE_TURN = [
+    {"type": "session.update", "session": {"type": "realtime", "model": "q3o"}},
+    {"type": "input_audio_buffer.append", "audio": base64.b64encode(PCM).decode("ascii")},
+    {"type": "input_audio_buffer.commit"},
+]
+
+
+@pytest.mark.parametrize("status,kind", [(400, "invalid_request_error"), (500, "server_error")])
+def test_a_realtime_turn_s_error_is_labeled_by_whose_it_is(tmp_path, status, kind):
+    """As the native realtime route labels a step's error: a 4xx the client's."""
+    server = _FakeRealtimeServer([_error_chunk("Prompt too long", status)], tmp_path)
+    out = _run_connection(server, _ONE_TURN)
+    (error,) = [e for e in out if e["type"] == "error"]
+    assert error["error"]["type"] == kind and error["error"]["message"] == "Prompt too long"
+    done = [e for e in out if e["type"] == "response.done"][-1]
+    assert done["response"]["status_details"]["error"]["type"] == kind
+
+
+@pytest.mark.parametrize("raised,kind,message", [
+    (ValueError("instructions must be a string"), "invalid_request_error", "instructions must be a string"),
+    (RuntimeError("tokenizer at /srv/mstar/tok failed"), "server_error", "building the utterance request failed"),
+], ids=["refused", "failed"])
+def test_a_realtime_utterance_that_cannot_be_built(tmp_path, monkeypatch, raised, kind, message):
+    """A refusal keeps its text; a server failure's text, which can name internals, is
+    not sent. Either way the session stays usable."""
+    def build(self, session, pcm):
+        raise raised
+    monkeypatch.setattr(RealtimeBridge, "_utterance_args", build)
+    server = _FakeRealtimeServer([], tmp_path)
+    out = _run_connection(server, _ONE_TURN)
+    (error,) = [e for e in out if e["type"] == "error"]
+    assert error["error"] == {"type": kind, "message": message}
+    assert not server.submitted
+
+
 def test_videos_mux_the_audio_off_the_event_loop(tmp_path, monkeypatch):
     from mstar.api_server import media_io
 

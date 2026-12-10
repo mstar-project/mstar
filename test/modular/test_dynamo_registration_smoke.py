@@ -9,6 +9,7 @@ rather than in a deployment. All tests skip when the bindings aren't
 installed."""
 
 import asyncio
+import importlib.metadata
 import json
 
 import pytest
@@ -16,8 +17,19 @@ import pytest
 from mstar.api_server.openai.adapters import ADAPTER_REGISTRY
 
 
+def _needs_dynamo():
+    """Skip where the bindings aren't installed. Where they are, as in the
+    dynamo-smoke CI job, a ``dynamo.llm`` that fails to import fails the test
+    rather than skipping it."""
+    try:
+        importlib.metadata.distribution("ai-dynamo-runtime")
+    except importlib.metadata.PackageNotFoundError:
+        pytest.skip("ai-dynamo-runtime is not installed")
+    import dynamo.llm  # noqa: F401
+
+
 def test_registration_vocabulary():
-    pytest.importorskip("dynamo.llm")
+    _needs_dynamo()
     from dynamo.llm import ModelInput, ModelType, WorkerType
 
     # Members and combinators the worker's registration path touches. The
@@ -37,7 +49,7 @@ def test_registration_vocabulary():
 
 
 def test_every_adapter_surface_maps():
-    pytest.importorskip("dynamo.llm")
+    _needs_dynamo()
     from mstar.integrations.dynamo.worker import _model_type
 
     # Every adapter surface flag must translate into a registration mask;
@@ -57,7 +69,7 @@ def test_every_adapter_surface_maps():
 
 def test_a_bridge_refusal_is_dynamo_s_invalid_argument():
     """From ai-dynamo 1.7, only an ``InvalidArgument``'s text reaches the client."""
-    pytest.importorskip("dynamo.llm")
+    _needs_dynamo()
     from dynamo.llm.exceptions import InvalidArgument
 
     from mstar.integrations.dynamo.bridges import _BadRequestError
@@ -97,7 +109,7 @@ def _minimal_model_dir(tmp_path):
 
 
 def test_register_model_in_process(tmp_path):
-    pytest.importorskip("dynamo.llm")
+    _needs_dynamo()
     from dynamo.llm import ModelInput, ModelType, WorkerType, register_model
     from dynamo.runtime import DistributedRuntime
 

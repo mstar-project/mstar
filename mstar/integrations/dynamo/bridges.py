@@ -70,6 +70,7 @@ from mstar.utils.utf8_stream import Utf8Stream
 
 if TYPE_CHECKING:
     from mstar.api_server.entrypoint import APIServer
+    from mstar.api_server.request_types import ResultChunk
 
 logger = logging.getLogger(__name__)
 
@@ -182,20 +183,32 @@ class _BadRequestError(*_PUBLIC_400_BASES):
 
 @contextlib.contextmanager
 def _refused_as_bad_request():
-    """A ``ValueError`` raised before a request is queued is the client's: it is
-    refused with its text, server paths cut to base names, as the native routes
-    refuse one (``exception_status_text``). So is a 400 ``HTTPException``, which
-    ``submit_request`` raises for an unknown LoRA adapter."""
+    """A ``ValueError`` or ``TypeError`` raised before a request is queued is the
+    client's: it is refused with its text, server paths cut to base names, as the
+    native routes refuse one (``exception_status_text``). So is a 400
+    ``HTTPException``, which ``submit_request`` raises for an unknown LoRA adapter."""
     try:
         yield
     except _BadRequestError:
         raise
-    except ValueError as exc:
+    except (ValueError, TypeError) as exc:
         raise _BadRequestError(scrub_paths(str(exc))) from exc
     except Exception as exc:
         if getattr(exc, "status_code", None) != 400:
             raise
-        raise _BadRequestError(scrub_paths(str(getattr(exc, "detail", exc)))) from exc
+        detail = getattr(exc, "detail", None)
+        raise _BadRequestError(scrub_paths(str(exc if detail is None else detail))) from exc
+
+
+def _error_chunk_error(chunk: ResultChunk) -> Exception:
+    """The exception for an engine's error chunk. One with status 400 is a refusal
+    the server made on purpose (a prompt too long, input preprocessing refused):
+    its text, already fit for the client, reaches it as on the native routes. Any
+    other status is a server failure, whose text Dynamo keeps from the client."""
+    text = chunk.data.decode("utf-8", "replace")
+    if (chunk.metadata or {}).get("status") == 400:
+        return _BadRequestError(text)
+    return RuntimeError(text)
 
 
 class RequestBridge:
@@ -274,7 +287,7 @@ class RequestBridge:
                     if content := text.feed(chunk.data):
                         yield envelope({"role": "assistant", "content": content})
                 elif chunk.modality == "error":
-                    raise RuntimeError(chunk.data.decode("utf-8", "replace"))
+                    raise _error_chunk_error(chunk)
                 else:
                     dropped.add(chunk.modality)
             cancelled = _client_gone(context)
@@ -336,7 +349,7 @@ class RequestBridge:
                     if chunk.modality == "image":
                         images.append(chunk.data)
                     elif chunk.modality == "error":
-                        raise RuntimeError(chunk.data.decode("utf-8", "replace"))
+                        raise _error_chunk_error(chunk)
                 if _client_gone(context):
                     break
         finally:
@@ -378,7 +391,7 @@ class RequestBridge:
                 if chunk.modality == "audio":
                     pcm.extend(chunk.data)
                 elif chunk.modality == "error":
-                    raise RuntimeError(chunk.data.decode("utf-8", "replace"))
+                    raise _error_chunk_error(chunk)
         finally:
             self.server.abort_request(rid)
 
@@ -425,7 +438,7 @@ class RequestBridge:
                 elif chunk.modality == "audio":
                     audios.append(chunk)
                 elif chunk.modality == "error":
-                    raise RuntimeError(chunk.data.decode("utf-8", "replace"))
+                    raise _error_chunk_error(chunk)
         finally:
             self.server.abort_request(rid)
 
@@ -708,7 +721,7 @@ class RealtimeBridge:
                             "response.output_audio.delta", turn.response_id, turn.item_id,
                             delta=base64.b64encode(chunk.data).decode("ascii")))
                     elif chunk.modality == "error":
-                        raise RuntimeError(chunk.data.decode("utf-8", "replace"))
+                        raise _error_chunk_error(chunk)
                 stopped = _client_gone(context)
             finally:
                 self.server.abort_request(rid)
@@ -728,13 +741,20 @@ class RealtimeBridge:
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 — engine failures travel in-band
-            logger.exception("realtime turn %s failed", turn.response_id)
-            await events.put(error_event(str(exc), kind="server_error", code="generation_error"))
+            # a refusal (one submit_request raised, or an engine's 400) is the
+            # client's, as the native realtime route labels it; anything else the server's
+            if isinstance(exc, _BadRequestError):
+                logger.info("realtime turn %s refused: %s", turn.response_id, exc)
+                kind = "invalid_request_error"
+            else:
+                logger.exception("realtime turn %s failed", turn.response_id)
+                kind = "server_error"
+            await events.put(error_event(str(exc), kind=kind, code="generation_error"))
             await events.put(server_event("response.done", response=response_object(
                 turn.response_id, "failed", modalities,
                 status_details={
                     "type": "failed",
-                    "error": {"code": "generation_error", "type": "server_error"},
+                    "error": {"code": "generation_error", "type": kind},
                 })))
         finally:
             await events.put(None)
@@ -826,11 +846,17 @@ class RealtimeBridge:
                                 code="input_audio_buffer_commit_empty"))
                             continue
                         try:
-                            args = self._utterance_args(session, bytes(pcm[:whole]))
-                        except Exception as exc:  # noqa: BLE001 — keep the session usable
+                            with _refused_as_bad_request():
+                                args = self._utterance_args(session, bytes(pcm[:whole]))
+                        except _BadRequestError as exc:  # the session asked for what can't be served
+                            logger.info("realtime: utterance refused: %s", exc)
+                            out_stream.put_nowait(error_event(str(exc), kind="invalid_request_error"))
+                            pcm = pcm[whole:]
+                            continue
+                        except Exception:  # noqa: BLE001 — keep the session usable
                             logger.exception("realtime: building the utterance request failed")
                             out_stream.put_nowait(error_event(
-                                str(exc), kind="invalid_request_error"))
+                                "building the utterance request failed", kind="server_error"))
                             pcm = pcm[whole:]
                             continue
                         pcm = pcm[whole:]
@@ -1166,7 +1192,7 @@ class TensorBridge:
         try:
             async for chunk in _stream_chunks(self.server, rid, context):
                 if chunk.modality == "error":
-                    raise RuntimeError(chunk.data.decode("utf-8", "replace"))
+                    raise _error_chunk_error(chunk)
                 tensors = self.spec.output_tensors(chunk)
                 if not tensors:
                     continue
