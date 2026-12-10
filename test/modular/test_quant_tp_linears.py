@@ -16,7 +16,7 @@ from torch import nn
 
 from mstar.distributed.communication import CommGroup
 from mstar.engine.precision import NodePrecision, apply_loaded_precision
-from mstar.model.components.block_scaled import NVFP4
+from mstar.model.components.block_scaled import NVFP4, Mxfp8Format
 from mstar.model.components.distributed.linear import (
     ColumnParallelLinear,
     MergedColumnParallelLinear,
@@ -24,7 +24,7 @@ from mstar.model.components.distributed.linear import (
     RowParallelLinear,
 )
 from mstar.model.components.fp8_formats import FP8_BLOCK, Fp8BlockFormat
-from mstar.model.components.lora.capable import lora_capability
+from mstar.model.components.lora.capable import lora_capability, make_lora_capable
 from mstar.model.components.quant_linear import (
     LinearSelection,
     QuantCapability,
@@ -122,8 +122,8 @@ def _assert_columns(out: torch.Tensor, want: torch.Tensor, kind: str, tp: int) -
     torch.testing.assert_close(out, want, atol=0, rtol=0)
 
 
-def _settings(linear_dtype="fp8_block"):
-    declaration = QuantizableLinears(candidates=("proj",), keep_bf16=(), formats=frozenset({"fp8_block"}))
+def _settings(linear_dtype="fp8_block", formats=frozenset({"fp8_block"})):
+    declaration = QuantizableLinears(candidates=("proj",), keep_bf16=(), formats=frozenset(formats))
     return check_linear_kwargs(declaration, linear_dtype, None, None, "test")
 
 
@@ -140,6 +140,23 @@ def test_a_merged_part_that_isnt_whole_blocks_is_refused(monkeypatch):
 
     with pytest.raises(ValueError, match=r"\[192, 64\] rows"):
         run_ranks(2, at_rank)
+
+
+def test_a_format_that_scales_along_k_alone_takes_parts_of_any_whole_width(monkeypatch):
+    monkeypatch.setattr(Mxfp8Format, "unavailable_reason", lambda self, device: None)
+    # 16-row multiples overall, and neither part is one
+    root = _Root(MergedColumnParallelLinear(CommGroup.trivial(), K, [8, 24], dtype=DTYPE))
+    assert select_linears(root, _settings("mxfp8", {"mxfp8"})).names == ("proj",)
+
+
+def test_the_gated_qkvs_gate_is_a_part_of_its_own(monkeypatch):
+    """Its q region holds q and the gate, so q's 64 rows and the gate's would share a block."""
+    from mstar.model.muse.components.text import GatedQKVParallelLinear
+
+    monkeypatch.setattr(Fp8BlockFormat, "unavailable_reason", lambda self, device: None)
+    proj = GatedQKVParallelLinear(CommGroup.trivial(), K, 64, total_num_heads=1, total_num_kv_heads=2).to(DTYPE)
+    with pytest.raises(ValueError, match=r"\[64, 64, 128, 128\] rows"):
+        select_linears(_Root(proj), _settings())
 
 
 class _OwnLocal(ColumnParallelLinear):
@@ -176,13 +193,51 @@ def test_a_quantized_tp_linear_binds_lora_over_its_rank_gemm():
     )
 
 
+class _StubDelta:
+    """``y + x @ a.T @ b.T``, a bound ``LoraLayerDelta``'s arithmetic without the pool."""
+
+    def __init__(self, a: torch.Tensor, b: torch.Tensor):
+        self.a, self.b = a, b
+
+    def __call__(self, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+        return y + (x @ self.a.T) @ self.b.T
+
+
+@pytest.mark.parametrize("tp", [1, 2])
 @pytest.mark.parametrize("kind", ["column", "row"])
-def test_a_twin_moved_by_to_refuses_a_reload(kind):
-    """After a move the parent attaches its loader again, and a bf16 loader would copy rows into the e4m3 buffer
-    and leave its scales stale."""
-    root = _quantized(kind, CommGroup.trivial()).to("cpu")
-    with pytest.raises(ValueError, match="quantized at load, and loads no checkpoint tensor"):
-        root.proj.weight.weight_loader(root.proj.weight, torch.zeros(root.proj.weight.shape))
+def test_a_delta_bound_to_a_quantized_tp_linear_adds_to_the_whole_output_once(kind, tp):
+    """Column ranks add the delta's rows before the gather, and row ranks their partial before the all-reduce."""
+    g = torch.Generator().manual_seed(2)
+    in_features, out_features = (512, K) if _rows(kind) else (K, 512)
+    a = (torch.randn(4, in_features, generator=g) * 0.05).to(DTYPE)
+    b = (torch.randn(out_features, 4, generator=g) * 0.05).to(DTYPE)
+    x = _x(kind)
+    want = _whole(kind) + (x @ a.T) @ b.T
+
+    def at_rank(rank, group):
+        proj = make_lora_capable(_quantized(kind, group).proj)
+        if _rows(kind):
+            proj.lora_delta = _StubDelta(a.chunk(tp, dim=1)[rank], b)
+        else:
+            proj.lora_delta = _StubDelta(a, b.chunk(tp, dim=0)[rank])
+        return proj(_rank_input(kind, rank, tp))
+
+    for out in run_ranks(tp, at_rank):
+        torch.testing.assert_close(out, want, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.parametrize("moved", [False, True])
+@pytest.mark.parametrize("kind", ["column", "row"])
+def test_every_tensor_of_a_twin_refuses_a_reload_before_and_after_a_move(kind, moved):
+    """A bf16 loader would copy rows into the e4m3 buffer and leave its scales stale, and after a move the parent
+    attaches its loaders again."""
+    root = _quantized(kind, CommGroup.trivial())
+    if moved:
+        # every tensor reallocated, as a move to another device does
+        root = root.to_empty(device="cpu")
+    for tensor in (root.proj.weight, root.proj.weight_scale_inv, root.proj.bias):
+        with pytest.raises(ValueError, match="quantized at load, and loads no checkpoint tensor"):
+            tensor.weight_loader(tensor, torch.zeros(tensor.shape))
 
 
 def test_the_node_policy_leaves_a_twins_scales_fp32():
