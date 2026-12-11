@@ -161,6 +161,18 @@ class DSAManager(Resource):
                              f"{sparse_mla.MAX_ROWS} rows; cap the node's prefill ladder there")
         for spec in slots:
             self._cg_buffer(spec.bucket, spec.slot)
+        if self._device.type == "cuda" and slots:
+            # the pinned slots all graph plans share, at the largest bucket's size before any
+            # plan takes a view of them: capture goes by batch size first, so a decode plan
+            # comes before a long one-request prefill would have grown them
+            need = max(spec.num_tokens for spec in slots) * self._sparse_width
+            if self._planned_slots is None or self._planned_slots.numel() < need:
+                self._planned_slots = torch.zeros(need, dtype=torch.int32, pin_memory=True)
+
+    @property
+    def _sparse_width(self) -> int:
+        """Slots a row's sparse plan attends: its top pools' tokens and its tail."""
+        return self.config.topk + self.config.kpool - 1
 
     def seal_capture_buffers(self) -> None:
         # a workspace a plan outgrew would move, and a captured graph holds its address
@@ -246,7 +258,7 @@ class DSAManager(Resource):
     def _graph_plan(self, walk: str, slot: int, rows: int,
                     lens: list[int]) -> sparse_mla.SparseGraphPlan:
         """The capture slot's sparse plan for ``rows`` rows, re-planned with ``lens``."""
-        width = self.config.topk + self.config.kpool - 1
+        width = self._sparse_width
         key = (walk, slot, rows)
         sparse_plan = self._sparse_plans.get(key)
         if sparse_plan is None:
@@ -257,7 +269,8 @@ class DSAManager(Resource):
                 indices = self._sparse_indices[key[:2]] = torch.zeros(
                     rows * width + 1, dtype=torch.int32, device=self._device)
             if self._planned_slots is None or self._planned_slots.numel() < rows * width:
-                self._planned_slots = torch.zeros(rows * width, dtype=torch.int32, pin_memory=True)
+                raise RuntimeError(f"DSA: a graph plan of {rows} rows past the pinned slots "
+                                   "build_accelerator_graph_buffers sized for its buckets")
             sparse_plan = self._sparse_plans[key] = sparse_mla.SparseGraphPlan(
                 rows, width, self._workspaces.get(walk, slot), indices, self._planned_slots)
         sparse_plan.plan(lens, self.num_heads, self.kv_lora_rank, self.kpe, self.config.sm_scale)
