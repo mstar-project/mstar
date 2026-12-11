@@ -151,6 +151,15 @@ def test_cuda_semantics():
             raise SystemExit("a scale for a rounded-up N was accepted")
         except ValueError as e:
             assert "208 torch.float32 elements" in str(e)
+        bf16 = torch.empty(16, 16, dtype=torch.bfloat16, device="cuda")
+        one = torch.ones((), device="cuda")
+        tensorwise = F.ScalingType.TensorWise.value
+        try:  # scales right for the recipe, operands not fp8
+            torch._scaled_mm_v2(bf16, bf16, [one], [tensorwise], [none], [one], [tensorwise], [none], None,
+                                torch.bfloat16)
+            raise SystemExit("bf16 operands were accepted")
+        except ValueError as e:
+            assert "fp8 or fp4" in str(e)
         # mstar's custom ops run on the emulated GPU, kept operands included (their torch.empty
         # scratch is a cuda buffer, not host garbage), and a kept storage shares like any other
         @torch.library.custom_op("mstar_sim_test::plus_one", mutates_args=())

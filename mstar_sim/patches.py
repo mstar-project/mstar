@@ -460,11 +460,11 @@ _META_LIBS: list = []  # the meta kernels registered here (dropping one unregist
 
 def check_scaled_mm_scales() -> None:
     """torch 2.14's meta for scaled fp8/fp4 GEMMs (``_scaled_mm_v2``) infers the output's
-    shape only: the scale checks run in the C++ meta and the CUDA kernel, which the emulator
-    never reaches. Here the meta checks what they do of each recipe's scales: count and dtype,
-    and the shape and strides of DeepSeek's 1x128 / 128x128 blocks (a partial last 128-block
-    of N takes a ceil-div scale). Row-wise strides, swizzles, contiguity and the GPU
-    generation are not checked."""
+    shape only: the operand and scale checks run in the C++ meta and the CUDA kernel, which the
+    emulator never reaches. Here the meta checks what they do of the operands, fp8 or fp4 both,
+    and of each recipe's scales: count and dtype, and the shape and strides of DeepSeek's
+    1x128 / 128x128 blocks (a partial last 128-block of N takes a ceil-div scale). Row-wise
+    strides, swizzles, contiguity and the GPU generation are not checked."""
     import warnings
 
     import torch._meta_registrations as mr
@@ -477,6 +477,8 @@ def check_scaled_mm_scales() -> None:
                                   st.BlockWise1x32.value, st.BlockWise1x128.value, st.BlockWise128x128.value)
     recipes = {((tw,), (tw,)), ((rw,), (rw,)), ((nv,), (nv,)), ((mx,), (mx,)), ((nv, tw), (nv, tw)),
                ((row,), (row,)), ((row,), (block,)), ((block,), (row,))}
+    operands = {torch.float8_e4m3fn, torch.float8_e5m2, torch.float8_e4m3fnuz, torch.float8_e5m2fnuz,
+                torch.float4_e2m1fn_x2}
 
     def up(x: int, b: int) -> int:
         return -(-x // b) * b
@@ -498,6 +500,9 @@ def check_scaled_mm_scales() -> None:
             raise ValueError(f"scale_{side} must have {numel} {dtype} elements, got {scale.numel()} {scale.dtype}")
 
     def checked(self, mat2, scale_a, recipe_a, swizzle_a, scale_b, recipe_b, *args, **kwargs):
+        if self.dtype not in operands or mat2.dtype not in operands:
+            raise ValueError(f"Expected both inputs to be fp8 or fp4 types but got self.dtype={self.dtype} "
+                             f"and mat2.dtype={mat2.dtype}")
         if (tuple(recipe_a), tuple(recipe_b)) not in recipes:
             raise ValueError(f"Invalid scaling configuration for _scaled_mm_v2: unsupported recipe(s) "
                              f"{list(recipe_a)} and {list(recipe_b)}")
