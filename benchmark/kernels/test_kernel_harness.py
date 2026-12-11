@@ -241,8 +241,8 @@ def test_knob_rules_follow_the_device():
 
 def test_search_order_puts_known_winners_first_under_a_budget():
     points = cands.space({"a": (1, 2, 3, 4)}, MI300X)
-    order = cands.search_order(points, seeds=[{"a": 3}, {"a": 9}], budget=2)
-    assert order[0] == {"a": 3} and len(order) == 2
+    order = cands.search_order(points, seeds=[{"a": 3}, {"a": 3}, {"a": 9}], budget=2)
+    assert order[0] == {"a": 3} and len(order) == 2 and order[1] != {"a": 3}
     assert cands.search_order(points, seed=1) == cands.search_order(points, seed=1)
     assert cands.label("triton", {"b": 2, "a": 1}) == "triton[a=1,b=2]"
 

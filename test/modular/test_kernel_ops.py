@@ -303,6 +303,26 @@ def test_warm_resolves_the_implementation_for_an_accelerator_device(declare, on_
     assert op.warm(device="meta") == [{"n": 2}, {"n": 300}]
     assert factory.calls == 1
 
+    # failing factory without warm_shapes still raises in warm()
+    def broken():
+        raise ImportError("no kernel")
+
+    broken_op = declare(factories={"cuda": broken})
+    with pytest.raises(RuntimeError, match="no kernel"):
+        broken_op.warm(device="meta")
+
+    # default device follows XpuPlatform instead of hardcoding cuda
+    on_platform(XpuPlatform())
+    seen_devices = []
+
+    def xpu_inputs(shape, dtype, device, generator=None):
+        seen_devices.append(device)
+        return (torch.zeros(shape["n"], dtype=dtype, device="meta"), 2.0)
+
+    xpu_op = declare(factories={"xpu": _Impl("xpu")}, inputs=xpu_inputs, warm_shapes=({"n": 2},))
+    assert xpu_op.warm() == [{"n": 2}]
+    assert seen_devices == [torch.device("xpu")]
+
 
 def test_describe_lists_what_a_listing_shows(declare, on_platform):
     on_platform(RocmPlatform())

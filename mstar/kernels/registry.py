@@ -380,9 +380,17 @@ class KernelOp:
         """Resolve the implementation and run the op once on synthetic inputs of each
         shape (``warm_shapes`` by default) on ``device`` (the current GPU by default),
         so imports, JIT builds and autotuning happen now and not inside a captured graph."""
-        device = torch.device(device if device is not None else "cuda")
+        if device is None:
+            device_type = "xpu" if current_platform.is_xpu() else ("cpu" if current_platform.is_cpu() else "cuda")
+            device = torch.device(device_type)
+        else:
+            device = torch.device(device)
         if device.type != "cpu":
-            self.implementation()
+            rt = self._runtime()
+            impl = self.implementation()
+            key = rt.dispatch.selected_key()
+            if not self.fallback_to_reference and key in rt.failures:
+                impl()
         if self.inputs is None:
             return []
         dtype = dtype or self.warm_dtypes[0]

@@ -152,6 +152,19 @@ def test_large_int64_values_compare_exactly_without_float64_rounding():
     assert not res.ok and res.mismatched == 1 and res.max_abs == 1.0
 
 
+def test_non_floating_outputs_reject_out_of_range_nonfinite_and_complex():
+    assert not compare(torch.tensor([0], dtype=torch.int8), torch.tensor([256.0], dtype=torch.float64),
+                       Tolerance.exact()).ok
+    assert not compare(torch.tensor([0], dtype=torch.int64), torch.tensor([float("inf")], dtype=torch.float64),
+                       Tolerance.exact()).ok
+    assert not compare(torch.tensor([0], dtype=torch.int64), torch.tensor([1e30], dtype=torch.float64),
+                       Tolerance.exact()).ok
+    assert not compare(torch.tensor([True]), torch.tensor([2.0], dtype=torch.float64), Tolerance.exact()).ok
+    assert compare(torch.tensor([True, False]), torch.tensor([1.0, 0.0], dtype=torch.float64), Tolerance.exact()).ok
+    with pytest.raises(ValueError, match="complex"):
+        compare(torch.zeros(2, dtype=torch.complex64), torch.zeros(2, dtype=torch.complex64), Tolerance.exact())
+
+
 def test_expected_dtype_mismatch_is_rejected():
     from mstar.kernels.numerics import expected_dtypes
 

@@ -70,6 +70,8 @@ def compare(
         raise ValueError(f"output shape {tuple(out.shape)} != reference {tuple(ref.shape)}")
     if expected_dtype is not None and out.dtype != expected_dtype:
         raise ValueError(f"output dtype {out.dtype} != expected {expected_dtype}")
+    if out.dtype.is_complex or ref.dtype.is_complex:
+        raise ValueError(f"complex dtype ({out.dtype}, {ref.dtype}) is not supported")
     numel = out.numel()
     if numel == 0:
         return Comparison(True, 0, 0, 0.0, 0.0, 0.0)
@@ -77,12 +79,38 @@ def compare(
         got_i = out.detach().to("cpu")
         ref_i = ref.detach().to("cpu")
         if ref_i.dtype.is_floating_point:
-            if not bool(torch.equal(ref_i, ref_i.trunc())):
-                mismatched = int((got_i.to(torch.float64) != ref_i.to(torch.float64)).sum())
-                max_abs = float((got_i.to(torch.float64) - ref_i.to(torch.float64)).abs().max())
-                return Comparison(mismatched == 0, numel, mismatched, max_abs, 0.0, 0.0)
-            ref_i = ref_i.to(got_i.dtype)
-        mismatched = int((got_i != ref_i).sum())
+            ref64 = ref_i.to(torch.float64)
+            if got_i.dtype == torch.bool:
+                in_range = (ref64 == 0.0) | (ref64 == 1.0)
+                equal = in_range & (got_i.to(torch.float64) == ref64)
+                safe_ref = None
+            else:
+                info = torch.iinfo(got_i.dtype)
+                in_range = torch.isfinite(ref64) & (ref64 == ref64.trunc()) & (ref64 >= info.min)
+                in_range = in_range & (ref64 < float(1 << 63) if got_i.dtype == torch.int64 else ref64 <= info.max)
+                safe_ref = torch.where(in_range, ref64, torch.zeros_like(ref64)).to(got_i.dtype)
+                equal = in_range & (got_i == safe_ref)
+            mismatched = int((~equal).sum())
+            if mismatched == 0:
+                max_abs = 0.0
+            else:
+                diff = (got_i.to(torch.float64) - ref64).abs()
+                if not bool(torch.isfinite(diff).all()):
+                    max_abs = float("inf")
+                else:
+                    diff_f = float(diff.max())
+                    if diff_f > 0.0 or safe_ref is None:
+                        max_abs = diff_f
+                    else:
+                        max_abs = float((got_i.to(torch.int64) - safe_ref.to(torch.int64)).abs().max())
+            return Comparison(mismatched == 0, numel, mismatched, max_abs, 0.0, 0.0)
+        if got_i.dtype == torch.bool and ref_i.dtype != torch.bool:
+            equal = ((ref_i == 0) | (ref_i == 1)) & (got_i.to(ref_i.dtype) == ref_i)
+        elif ref_i.dtype == torch.bool and got_i.dtype != torch.bool:
+            equal = ((got_i == 0) | (got_i == 1)) & (got_i == ref_i.to(got_i.dtype))
+        else:
+            equal = got_i == ref_i
+        mismatched = int((~equal).sum())
         if mismatched == 0:
             max_abs = 0.0
         elif torch.bool in (got_i.dtype, ref_i.dtype):

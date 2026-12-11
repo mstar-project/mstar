@@ -78,7 +78,11 @@ def search_order(
     """``seeds`` that are in ``points`` first (earlier winners), then the rest
     in a seeded random order, at most ``budget`` in all."""
     pool = [dict(p) for p in points]
-    first = [dict(s) for s in seeds if dict(s) in pool]
+    first: list[dict[str, Any]] = []
+    for s in seeds:
+        point = dict(s)
+        if point in pool and point not in first:
+            first.append(point)
     rest = [p for p in pool if p not in first]
     random.Random(seed).shuffle(rest)
     ordered = first + rest
