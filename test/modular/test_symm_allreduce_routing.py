@@ -620,6 +620,8 @@ def test_flashinfer_without_a_workspace_falls_back_to_nccl(monkeypatch, flashinf
     (_Matrix((1, 4096)), True),
     (_Matrix((65, 4096)), False),
     (_Matrix((8192, 4096)), False),  # a prefill chunk's, past what FlashInfer's own check takes
+    (_Matrix((1, 4097)), False),  # MNNVL reads rows in 16-byte vectors
+    (_Matrix((0, 4096)), False),  # and launches a block per row
     (_Matrix((4096,)), False),
     (_Matrix((8, 4096), dtype=torch.float32), False),
     (_Matrix((8, 4096), contiguous=False), False),
