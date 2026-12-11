@@ -17,6 +17,7 @@ Adapted from VoxServe's flashinfer_utils.py for our KV cache layout:
 import functools
 import logging
 import math
+import sys
 from abc import ABC, abstractmethod
 
 import numpy as np
@@ -42,14 +43,23 @@ logger = logging.getLogger(__name__)
 DIRECT_PLAN_FLASHINFER_VERSIONS = frozenset({"0.7.6.post1"})
 
 
-@functools.cache
-def _direct_plan_supported() -> bool:
-    import flashinfer
-
-    # a stand-in module (CPU tests) has no version: not a checked one
-    version = getattr(flashinfer, "__version__", None)
+def _direct_plan_supported(wrapper) -> bool:
+    """Whether FlashInfer ``wrapper`` comes from a version the direct planner calls were
+    checked against. It asks the package the wrapper's class is defined in, not the
+    ``flashinfer`` the process imported first, so a stand-in's wrapper (CPU tests) and a real
+    one in the same process each get their own answer."""
+    package = sys.modules.get(type(wrapper).__module__.partition(".")[0])
+    if getattr(package, "__name__", None) != "flashinfer":
+        return False  # a stand-in's wrapper
+    version = getattr(package, "__version__", None)
     if version in DIRECT_PLAN_FLASHINFER_VERSIONS:
         return True
+    _warn_unchecked(version)
+    return False
+
+
+@functools.cache  # once per version
+def _warn_unchecked(version: str | None) -> None:
     checked = ", ".join(sorted(DIRECT_PLAN_FLASHINFER_VERSIONS))
     logger.warning(
         "FlashInfer %s is not a version the attention wrappers' direct planner calls were "
@@ -60,7 +70,6 @@ def _direct_plan_supported() -> bool:
             key=lambda v: tuple(int(p) for p in v.split(".") if p.isdigit()),
         ),
     )
-    return False
 
 
 # The head dims FlashInfer instantiates its paged prefill/decode kernels (and
@@ -95,7 +104,7 @@ def _prefill_plan_is_direct(w) -> bool:
     fa3 under a graph, no custom mask, prefix items, window, soft cap or
     position encoding, a 16-bit KV."""
     return (
-        _direct_plan_supported()
+        _direct_plan_supported(w)
         and w._backend in ("fa2", "fa3") and w.is_cuda_graph_enabled and w._jit_module is None
         and w._cached_module is not None and w._custom_mask_buf is None
         and w._prefix_len_ptr is None and w._window_left == -1
@@ -119,7 +128,7 @@ def _decode_direct_variant(w) -> str | None:
     row, no window, no soft cap. None otherwise. CUDA-core decode takes the
     generic module under "auto" (unless it resolved to cuDNN) and "fa2" alike."""
     if not (
-        _direct_plan_supported() and w.is_cuda_graph_enabled
+        _direct_plan_supported(w) and w.is_cuda_graph_enabled
         and not getattr(w, "_uses_cudnn", False) and w._jit_module is None
         and getattr(w, "_q_len_per_req", 1) in (None, 1) and w._window_left == -1
     ):

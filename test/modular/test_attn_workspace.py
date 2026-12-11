@@ -547,7 +547,7 @@ def test_a_grown_workspace_attends_as_a_roomy_one_and_a_graph_replays_it():
 def test_a_captured_paged_wrapper_grows_on_its_first_plan_and_its_later_plans_go_direct(monkeypatch):
     pytest.importorskip("flashinfer")
     # the direct path reads the workspace off the planner arguments, whatever the installed version
-    monkeypatch.setattr(wrappers_mod, "_direct_plan_supported", lambda: True)
+    monkeypatch.setattr(wrappers_mod, "_direct_plan_supported", lambda wrapper: True)
     workspace = _small_workspace()
     # a kv length that takes the split path; a one-row bucket of 4096 tokens at 24 heads wants tens of MiB
     wrapper = FlashInferPrefillWrapper(

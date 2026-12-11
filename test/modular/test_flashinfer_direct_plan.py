@@ -142,14 +142,21 @@ def test_prefill_direct_plan_matches_flashinfer_plan(backend):
 
 def test_an_unchecked_flashinfer_version_plans_with_flashinfer(monkeypatch):
     monkeypatch.setattr(wrappers, "DIRECT_PLAN_FLASHINFER_VERSIONS", frozenset({"0.0.0"}))
-    wrappers._direct_plan_supported.cache_clear()
-    try:
-        w = _wrapper()
-        for batch in (_batch(np.random.default_rng(s)) for s in range(3)):
-            w.plan(dtype=torch.bfloat16, **batch)
-        assert w._planner_args is None
-    finally:
-        wrappers._direct_plan_supported.cache_clear()
+    w = _wrapper()
+    for batch in (_batch(np.random.default_rng(s)) for s in range(3)):
+        w.plan(dtype=torch.bfloat16, **batch)
+    assert w._planner_args is None
+
+
+def test_the_gate_answers_for_the_flashinfer_a_wrapper_comes_from():
+    """A stand-in's wrapper (CPU tests) and a real one, in one process and either order,
+    each get their own answer: the direct planner would restate private arguments a
+    stand-in doesn't have."""
+    from flashinfer_reference import reference_flashinfer
+
+    real = _wrapper().attn_wrapper
+    stand_in = reference_flashinfer().BatchDecodeWithPagedKVCacheWrapper(None)
+    assert [wrappers._direct_plan_supported(w) for w in (real, stand_in, real)] == [True, False, True]
 
 
 def test_direct_plan_only_takes_host_int32_lengths(monkeypatch):
