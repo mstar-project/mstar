@@ -18,20 +18,20 @@ from mstar.engine.resources.attn import wrappers  # noqa: E402
 from mstar.engine.resources.attn.workspace import Workspace  # noqa: E402
 from mstar.engine.resources.attn.wrappers import FlashInferDecodeWrapper  # noqa: E402
 
-PAGE, BS, QO, KV, HD, PAGES = 16, 8, 8, 2, 128, 512
+PAGE, BS, QO, KV, HD, PAGES = 16, 8, 8, 2, 128, 4096
 
 
-def _wrapper(use_tensor_cores=True, qo=QO, kv=KV, backend="auto"):
+def _wrapper(use_tensor_cores=True, qo=QO, kv=KV, backend="auto", bs=BS):
     ws = Workspace(torch.empty(128 * 1024 * 1024, dtype=torch.uint8, device="cuda"), "test")
     return FlashInferDecodeWrapper(
         ws, num_qo_heads=qo, num_kv_heads=kv, head_dim=HD, page_size=PAGE,
-        batch_size=BS, max_num_pages=PAGES, device=torch.device("cuda"), accelerator_graph=True,
+        batch_size=bs, max_num_pages=PAGES, device=torch.device("cuda"), accelerator_graph=True,
         use_tensor_cores=use_tensor_cores, backend=backend,
     )
 
 
-def _batch(rng):
-    lens = rng.integers(1, 300, BS)
+def _batch(rng, bs=BS):
+    lens = rng.integers(1, 300, bs)
     npages = (lens + PAGE - 1) // PAGE
     indptr = np.concatenate(([0], np.cumsum(npages))).astype(np.int32)
     indices = rng.permutation(PAGES)[: int(npages.sum())].astype(np.int32)
@@ -41,21 +41,24 @@ def _batch(rng):
                 paged_kv_last_page_len=t(last), kv_lens=t(lens.astype(np.int32)))
 
 
-@pytest.mark.parametrize("use_tensor_cores,qo,kv,backend", [
-    (True, QO, KV, "auto"),
+@pytest.mark.parametrize("use_tensor_cores,qo,kv,backend,bs", [
+    (True, QO, KV, "auto", BS),
+    # more query tiles than two per SM (a tile a request and KV head), where the
+    # tensor-core planner splits differently for a fixed query count
+    (True, QO, KV, "auto", 160),
     # CUDA-core decode: GQA, and MHA (Whisper), which keeps it for its kernel,
     # under "auto" and under "fa2" (a model that picks fa2 for its prefills)
-    (False, QO, KV, "auto"),
-    (False, QO, QO, "auto"),
-    (False, QO, QO, "fa2"),
+    (False, QO, KV, "auto", BS),
+    (False, QO, QO, "auto", BS),
+    (False, QO, QO, "fa2", BS),
 ])
-def test_direct_plan_matches_flashinfer_plan(use_tensor_cores, qo, kv, backend):
+def test_direct_plan_matches_flashinfer_plan(use_tensor_cores, qo, kv, backend, bs):
     rng = np.random.default_rng(0)
-    full = _wrapper(use_tensor_cores, qo, kv, backend)
-    direct = _wrapper(use_tensor_cores, qo, kv, backend)
+    full = _wrapper(use_tensor_cores, qo, kv, backend, bs)
+    direct = _wrapper(use_tensor_cores, qo, kv, backend, bs)
     cache = torch.randn(PAGES, 2, PAGE, kv, HD, dtype=torch.bfloat16, device="cuda")
     for step in range(12):
-        batch = _batch(rng)
+        batch = _batch(rng, bs)
         full._planner_args = None  # forget the direct planner: a full FlashInfer plan
         full.plan(dtype=torch.bfloat16, **batch)
         direct.plan(dtype=torch.bfloat16, **batch)
@@ -67,7 +70,7 @@ def test_direct_plan_matches_flashinfer_plan(use_tensor_cores, qo, kv, backend):
             assert torch.equal(getattr(a, name), getattr(b, name)), name
         n = batch["paged_kv_indices"].shape[0]
         assert torch.equal(a._paged_kv_indices_buf[:n], b._paged_kv_indices_buf[:n])
-        q = torch.randn(BS, qo, HD, dtype=torch.bfloat16, device="cuda")
+        q = torch.randn(bs, qo, HD, dtype=torch.bfloat16, device="cuda")
         assert torch.equal(full.run(q, cache), direct.run(q, cache))
 
 
