@@ -106,8 +106,12 @@ def _prefill_batch(rng, short=False):
     )
 
 
-# fa2 is what "auto" resolves to before Hopper; it takes four more planner arguments than fa3
-@pytest.mark.parametrize("backend", ["auto", "fa2"])
+# fa2 takes five more planner arguments than fa3. "auto" resolves to fa2 before Hopper, and on Hopper
+# too when no row has more than 64 queries, as here, so fa3 is named
+@pytest.mark.parametrize("backend", [
+    "auto", "fa2",
+    pytest.param("fa3", marks=pytest.mark.skipif(torch.cuda.get_device_capability()[0] != 9, reason="SM90 only")),
+])
 def test_prefill_direct_plan_matches_flashinfer_plan(backend):
     rng = np.random.default_rng(1)
     full, direct = _prefill_wrapper(backend), _prefill_wrapper(backend)
@@ -123,7 +127,8 @@ def test_prefill_direct_plan_matches_flashinfer_plan(backend):
         assert list(a._plan_info) == list(b._plan_info)
         for name in ("_qo_indptr_buf", "_paged_kv_indptr_buf", "_paged_kv_last_page_len_buf"):
             assert torch.equal(getattr(a, name), getattr(b, name)), name
-        for name in ("_qo_indptr_last", "_max_q_len", "_max_kv_len"):
+        # _pin_buffer_idx: whose turn it is of the two page-locked staging buffers
+        for name in ("_qo_indptr_last", "_max_q_len", "_max_kv_len", "_pin_buffer_idx"):
             assert getattr(a, name) == getattr(b, name), name
         n = batch["paged_kv_indices"].shape[0]
         assert torch.equal(a._paged_kv_indices_buf[:n], b._paged_kv_indices_buf[:n])

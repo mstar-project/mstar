@@ -90,6 +90,17 @@ class DockerPinTests(unittest.TestCase):
         self.assertEqual(len(floors), 1, pins)
         self.assertRegex(floors.pop(), r"^Pillow>=\d")
 
+    def test_every_flashinfer_requirement_pins_a_direct_plan_version(self):
+        # captured attention wrappers call FlashInfer's planner directly only on the versions that
+        # call was checked against; an extra resolving another version plans each step with plan()
+        source = (REPO_ROOT / "mstar/engine/resources/attn/wrappers.py").read_text()
+        checked = re.search(r"^DIRECT_PLAN_FLASHINFER_VERSIONS = frozenset\(\{(.*)\}\)$", source, re.MULTILINE)
+        allowed = {f"flashinfer-python=={v}" for v in re.findall(r'"([^"]+)"', checked.group(1))}
+        extras = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())["project"]["optional-dependencies"]
+        pins = {name: d for name, deps in extras.items() for d in deps if re.match(r"flashinfer-python\b", d)}
+        self.assertTrue(pins)
+        self.assertEqual({name: d for name, d in pins.items() if d not in allowed}, {})
+
     def test_alias_packages_share_the_setuptools_build_floor(self):
         def floor(path):
             requires = tomllib.loads(path.read_text())["build-system"]["requires"]

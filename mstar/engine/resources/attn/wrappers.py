@@ -39,7 +39,7 @@ logger = logging.getLogger(__name__)
 # and test_attn_mixed_split.py have compared with ``plan()`` on a GPU; on any
 # other, a captured wrapper plans with ``plan()``. pyproject.toml pins the
 # same version.
-DIRECT_PLAN_FLASHINFER_VERSIONS = frozenset({"0.7.2"})
+DIRECT_PLAN_FLASHINFER_VERSIONS = frozenset({"0.7.6.post1"})
 
 
 @functools.cache
@@ -430,7 +430,8 @@ class FlashInferPrefillWrapper(PagedKernel):
         if not _prefill_plan_is_direct(w):
             return None
         args = [
-            w._float_workspace_buffer, w._int_workspace_buffer, w._pin_memory_int_workspace_buffer,
+            w._float_workspace_buffer, w._int_workspace_buffer,
+            None,  # the page-locked staging buffer, one of two in turn (``_plan_direct``)
             None, None, None,
             w._max_total_num_rows, w._fixed_batch_size,
             self.num_qo_heads, self.num_kv_heads, self.page_size, True,
@@ -444,6 +445,7 @@ class FlashInferPrefillWrapper(PagedKernel):
                 False,  # disable_split_kv (FlashInfer sets it for an NVFP4 KV only)
                 0,  # num_colocated_ctas
                 0,  # uniform_q_len
+                False,  # fixed_uniform_q_len
             ]
         return args
 
@@ -451,7 +453,8 @@ class FlashInferPrefillWrapper(PagedKernel):
         """What FlashInfer's ``plan`` does per step on the path
         ``_direct_planner_args`` checked: its checks, the four index copies
         into the captured buffers, the per-step lengths it keeps, then its
-        planner. Not its ``_kv_lens_buffer`` copy, which fa2/fa3 do not read."""
+        planner, staged through the page-locked buffer whose last upload has
+        landed. Not its ``_kv_lens_buffer`` copy, which fa2/fa3 do not read."""
         w = self.attn_wrapper
         n = indices.shape[0]
         qo = qo_indptr.numpy()
@@ -469,11 +472,22 @@ class FlashInferPrefillWrapper(PagedKernel):
         w._qo_indptr_last = total
         w._max_q_len = int((qo[1:] - qo[:-1]).max())
         w._max_kv_len = int(kv_lens.numpy().max())
+        # The planner writes the schedule into a page-locked buffer and uploads it on the
+        # stream. Planning ahead of the GPU, it must not rewrite a buffer whose upload is
+        # still queued, so FlashInfer alternates two and waits for the one it takes; the
+        # turn is shared with its own plan().
+        turn = w._pin_buffer_idx % 2
+        uploaded = w._pin_memory_copy_events[turn]
+        if not uploaded.query():
+            uploaded.synchronize()
         args = self._planner_args
+        args[2] = w._pin_memory_int_workspace_buffer = w._pin_memory_int_workspace_buffers[turn]
         args[3] = qo_indptr
         args[4] = kv_indptr
         args[5] = kv_lens
         w._plan_info = w._cached_module.plan(*args)
+        uploaded.record(torch.cuda.current_stream(w.device))
+        w._pin_buffer_idx += 1
 
     @torch.compiler.disable
     def run(
@@ -711,7 +725,8 @@ class FlashInferDecodeWrapper(PagedKernel):
             -1,  # fixed_split_size
             False,  # disable_split_kv
             0,  # num_colocated_ctas
-            0,  # uniform_q_len
+            1,  # uniform_q_len: one query row per request
+            True,  # fixed_uniform_q_len
         ]
 
     def _plan_direct(self, indptr, indices, last_page_len, kv_lens) -> None:

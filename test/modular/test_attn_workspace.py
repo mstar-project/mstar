@@ -496,9 +496,10 @@ def test_flashinfers_overflow_reads_as_the_bytes_it_needs():
     per_segment = TOKENS // SEGMENTS
     cu = torch.arange(SEGMENTS + 1, dtype=torch.int32) * per_segment
     lens = torch.full((SEGMENTS,), per_segment, dtype=torch.int32)
+    # the fa2 module's arguments as FlashInfer's own caller passes them, defaults included
     need, _ = module.workspace_size(
         workspace.tensor, cu, cu, lens, TOKENS, SEGMENTS, HEADS, HEADS, 1, True, HEAD_DIM, HEAD_DIM,
-        False, -1, -1, False, 0, 0,
+        False, -1, -1, False, 0, 0, False,
     )
     # at least what FlashInfer's own query says, and less than a MiB over it
     assert need <= workspace.tensor.numel() < need + MIB
