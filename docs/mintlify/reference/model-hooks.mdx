@@ -128,7 +128,7 @@ A row is one request’s contribution to a step. The worker selects the rows bef
 
 ### Input preparation and batch selection {#input-preparation-and-batch-selection}
 
-- `bind_node_resources(resources: dict[str, Any]) → None`. Receive this node’s resources at load time and forward them to each layer’s `bind_resources`. Return no value. No model overrides it or defines `bind_resources`, and the state lint refuses both.
+- `bind_node_resources(resources: dict[str, Any]) → None`. Receive this node’s resources at load time and forward them to each layer’s `bind_resources`. Return no value. A model package neither overrides it nor defines `bind_resources`, and the state lint refuses both. The shared layers in `mstar/model/components` still define `bind_resources`.
 
 - `bind_node_state(handles: Mapping[str, Any]) → None`. Bind the declared handles by name to the submodule and its layers. Return no value. It calls `bind_state` on every module that defines one, so a port implements `bind_state` instead.
 

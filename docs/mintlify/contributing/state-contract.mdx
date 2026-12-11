@@ -61,6 +61,8 @@ An `Array` can also keep a position counter for each request and label, with `Po
 
 For rotary embeddings, add `Rope(...)` and call `rope(handle, q, k)` in the layer, and the engine picks the kernel. `rope(handle, q, None, at=ids)` rotates `q` alone, at positions the model passes. On AMD, leaving `Rope` off a node that doesn't rotate saves building its tables. Match the checkpoint's partial rotary dimensions, interleaving and scaling. With `LongRoPE`, switch between the short and long tables at the length the reference implementation uses, and make that choice part of the prefix identity.
 
+<a id="hand-written-specs"></a>
+
 ## Pick a declaration {#names}
 
 | What the node needs | Declare | What the forward does |
@@ -106,6 +108,8 @@ def declare_state(self):
 
 Each declaration has a name, here `KV_CACHE`, `ATTN` and `SAMPLER`, and a deployment tunes it under that name. Node names must match the graph, and layer ids must match the layers that use the handle.
 
+<a id="layouts"></a>
+
 ### When a request arrives: its layout {#paged-kv}
 
 Before a request runs, the engine needs to know how much it will write, so it can reserve pages for it. `process_prompt` returns a `Layout` for each label under `state_layout` in its metadata. A layout lists:
@@ -135,6 +139,8 @@ return ProcessPromptOutput(
 Name each label of a paged array in `kv_labels()` too, with the walk and loop that grow it after the prompt. Orpheus gives `main` the growth `("decode", "decode_loop")` and `PrefixKeys` over `text_inputs`, which opts it into prefix reuse. A paged array with no labels in `kv_labels()` fails at load.
 
 The engine turns the layout and the request's loop caps into pages. A request that can pause reserves only its prompt. One that can't, such as a reply that is already speaking, reserves everything it can grow into ([Limit concurrent requests](/serving#kv-admission)). A request that wouldn't fit even in an empty pool fails at once. An encoder context written during prefill holds its pages for the whole decode, even though later steps add nothing to it. [Whisper's worked example](/contributing/worked-examples#worked-example-whisper) sizes its two pools this way.
+
+<a id="steps"></a>
 
 ### On each step: `declare_step` {#step}
 
@@ -191,6 +197,8 @@ drafter.observe(taps)                                      # kept adds: the draf
 
 The taps are the residual streams entering a few target layers (`run_layers(..., taps=)`), local to the forward. The settle comes before `observe`, whose adds the array keeps over the same slots, so they too are cut to what the row keeps. A prompt step runs the target with its taps and observes them, so a cached prompt page holds the drafter's context, and `extra_checkpoints` names the drafter's weights in the prefix root.
 </Accordion>
+
+<a id="binding"></a>
 
 ### In the forward: handle calls {#forward}
 

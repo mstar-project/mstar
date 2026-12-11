@@ -203,11 +203,12 @@ Paths are on `main`; grep the symbol if a file has moved.
   the API request into the first edges, once.
 - Examples: Qwen3-Omni (thinker → talker), `nemotron_duplex`, Orpheus, fish_s2_pro.
 
-**State** (`mstar/engine/resources/`)
-- `Resource` (`base.py`): engine-owned state a node declares in `Model.declare_state`
-  (`NodeResourceSpec`, `spec.py`); each step's effect in `NodeSubmodule.declare_step`. The engine
-  runs admit → plan → forward → commit (`step.py`); admission failure is backpressure the scheduler
-  resolves by eviction or offload. Cross-request hooks: `fingerprint()`, the prefix-cache contract,
+**State** (`mstar/engine/state/`, built into `mstar/engine/resources/`)
+- A node declares its state in `Model.declare_state` (`Array`, `Value`, `Sampler`, `SeqShard`,
+  `state/contract.py`) and each step's effect in `NodeSubmodule.declare_step`. The engine builds a
+  `Resource` (`resources/base.py`) for each declaration (`state/adapters.py`) and runs admit →
+  plan → forward → commit (`step.py`); admission failure is backpressure the scheduler resolves by
+  eviction or offload. Cross-request hooks: `fingerprint()`, the prefix-cache contract,
   `offload`/`reload`. Resources pre-plan step N+1 during step N (`supports_preplan`); one that copies
   H2D into fixed buffers sets `force_double_buffer`. Sizing goes in the config's `resources:`
   overrides.
