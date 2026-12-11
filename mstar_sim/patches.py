@@ -469,8 +469,8 @@ def check_scaled_mm_scales() -> None:
 
     import torch._meta_registrations as mr
 
-    if hasattr(mr, "_check_scaled_mm_sizes_v2") or _META_LIBS:
-        return  # torch before 2.14 checks them in its meta
+    if _META_LIBS:
+        return  # registered already
     meta = mr.meta_scaled_mm_v2
     st = torch.nn.functional.ScalingType
     tw, rw, nv, mx, row, block = (st.TensorWise.value, st.RowWise.value, st.BlockWise1x16.value,
