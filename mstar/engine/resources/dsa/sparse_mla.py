@@ -37,7 +37,7 @@ def _plan(workspace: Workspace, wrapper, indices: torch.Tensor, lens: list[int],
     # pages a run may read, and refuse a run on a cache short of those. A captured plan gives
     # placeholders on the host (`SparseGraphPlan`). An eager one gives its device buffer before
     # _pack fills it, so that buffer only ever holds slots of the cache (zeros, then what _pack
-    # writes), and the read waits for the work queued on the stream.
+    # writes), and reads it on a stream of its own (`EagerSparsePlans`).
     qo = torch.arange(len(lens) + 1, dtype=torch.int32)
     kv = torch.zeros(len(lens) + 1, dtype=torch.int32)
     kv[1:] = torch.tensor(lens, dtype=torch.int32).cumsum(0)
@@ -139,10 +139,12 @@ class SparseChunk(NamedTuple):
 
 class EagerSparsePlan:
     """An eager forward's plan (``EagerSparsePlans.plan``): a wrapper per ``MAX_ROWS`` rows,
-    which run in turn. Every layer attends with the same lengths, so it is planned once."""
+    which run in turn. Every layer attends with the same lengths, so it is planned once.
+    ``ran`` is recorded after each layer's runs, which the set's next plan waits for."""
 
-    def __init__(self, chunks: list[SparseChunk]):
+    def __init__(self, chunks: list[SparseChunk], ran: torch.cuda.Event):
         self.chunks = chunks
+        self._ran = ran
 
     def attend(self, q_nope, q_pe, latent, slots) -> torch.Tensor:
         q_nope, q_pe, ckv, kpe = _split(q_nope, q_pe, latent)
@@ -151,22 +153,31 @@ class EagerSparsePlan:
             rows = slice(chunk.r0, chunk.r1)
             _pack(chunk.indices, slots[rows], chunk.indptr, chunk.lens)
             out[rows] = chunk.wrapper.run(q_nope[rows], q_pe[rows], ckv, kpe)
+        self._ran.record()
         return out
 
 
 class EagerSparsePlans:
     """Eager plans a resource reuses across forwards and a long prefill's windows: one
-    workspace, and two sets of chunk wrappers taken in turn. FlashInfer copies a plan to the
-    device out of a pinned buffer its wrapper keeps, so re-planning a set waits for that set's
-    last copy (an event recorded after it); after the first plans nothing is allocated or freed
-    under a copy in flight. FlashInfer 0.7.6.post1's plan itself waits for the stream, reading
-    the slots (`_plan`)."""
+    workspace, and two sets of chunk wrappers taken in turn, a set planned again only after
+    the forward that used it has queued all its runs.
+
+    FlashInfer 0.7.6.post1's plan reads the slots buffer it is given (`_plan`) and waits on
+    the host for that read, which on the forward's stream would wait for every kernel queued
+    before it. So the plans run on a stream of their own, which waits only for the set's last
+    runs (`EagerSparsePlan`'s ``ran``), and the forward's stream waits for the plans. That
+    read drains the plans' stream, so FlashInfer's pinned staging (one buffer per plan) has
+    been copied out before the next plan frees it. What a plan allocates on the device there
+    (the index buffers, FlashInfer's int workspace) is freed into that stream's pool when the
+    set's next plan replaces it, so it is reused only by plans queued after the runs that
+    read it."""
 
     def __init__(self, workspaces: WorkspacePool):
         self._workspaces = workspaces
         # per set: (wrapper, index buffer) per chunk of MAX_ROWS rows
         self._sets: tuple[list, list] = ([], [])
-        self._planned: list[torch.cuda.Event | None] = [None, None]
+        self._ran: tuple[torch.cuda.Event, ...] = ()  # per set, at its first plan
+        self._stream: torch.cuda.Stream | None = None
         self._turn = 0
         self._stager = PinnedStager(torch.int32)
 
@@ -175,36 +186,38 @@ class EagerSparsePlans:
         import flashinfer
 
         turn, self._turn = self._turn, 1 - self._turn
-        if self._planned[turn] is not None:
-            self._planned[turn].synchronize()
         workspace = self._workspaces.get("eager")  # allocated at the first eager plan
         device = workspace.tensor.device
+        if self._stream is None:
+            self._stream = torch.cuda.Stream(device)
+            self._ran = (torch.cuda.Event(), torch.cuda.Event())
+        self._stream.wait_event(self._ran[turn])  # a no-op until the set has run
         wrappers = self._sets[turn]
         lens = _lens(lens, width)
         chunks = []
         for i, r0 in enumerate(range(0, len(lens), MAX_ROWS)):
             r1 = min(r0 + MAX_ROWS, len(lens))
             need = (r1 - r0) * width + 1  # + the spare entry _pack writes the unused slots to
-            if i == len(wrappers):
-                wrappers.append((
-                    flashinfer.mla.BatchMLAPagedAttentionWrapper(workspace.tensor, backend="auto"),
-                    torch.zeros(MAX_ROWS * width + 1, dtype=torch.int32, device=device)))
-            wrapper, indices = wrappers[i]
-            if indices.numel() < need:  # a wider plan than the buffer's first
-                indices = torch.zeros(MAX_ROWS * width + 1, dtype=torch.int32, device=device)
-                wrappers[i] = (wrapper, indices)
             chunk = torch.tensor(lens[r0:r1], dtype=torch.int32)
             indptr = torch.cat([chunk.new_zeros(1), chunk.cumsum(0, dtype=torch.int32)])
-            _plan(workspace, wrapper, indices[:need], lens[r0:r1], heads, kv_lora_rank, kpe,
-                  sm_scale)
+            with torch.cuda.stream(self._stream):
+                if i == len(wrappers):
+                    wrappers.append((flashinfer.mla.BatchMLAPagedAttentionWrapper(
+                        workspace.tensor, backend="auto"), None))
+                wrapper, indices = wrappers[i]
+                if indices is None or indices.numel() < need:  # new, or a wider plan than its first
+                    indices = torch.zeros(MAX_ROWS * width + 1, dtype=torch.int32, device=device)
+                    wrappers[i] = (wrapper, indices)
+                _plan(workspace, wrapper, indices[:need], lens[r0:r1], heads, kv_lora_rank, kpe,
+                      sm_scale)
             # the plan's offsets, then its lengths: one pinned copy
             staged = torch.empty(indptr.numel() + chunk.numel(), dtype=torch.int32, device=device)
             self._stager.copy_(staged, torch.cat([indptr, chunk]).numpy())
             chunks.append(SparseChunk(r0, r1, wrapper, indices[:need],
                                       staged[:indptr.numel()], staged[indptr.numel():]))
-        self._planned[turn] = torch.cuda.Event()
-        self._planned[turn].record()
-        return EagerSparsePlan(chunks)
+        # the plans' copies to the device, before the runs
+        torch.cuda.current_stream(device).wait_stream(self._stream)
+        return EagerSparsePlan(chunks, self._ran[turn])
 
 
 def reference(q_nope: torch.Tensor, q_pe: torch.Tensor, latent: torch.Tensor,
