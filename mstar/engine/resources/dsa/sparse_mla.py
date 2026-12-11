@@ -36,8 +36,9 @@ def _plan(workspace: Workspace, wrapper, indices: torch.Tensor, lens: list[int],
     # FlashInfer 0.7.6.post1's fa2 and fa3 plans also read the slots they're given, for the
     # pages a run may read, and refuse a run on a cache short of those. A captured plan gives
     # placeholders on the host (`SparseGraphPlan`). An eager one gives its device buffer before
-    # _pack fills it, so that buffer only ever holds slots of the cache (zeros, then what _pack
-    # writes), and reads it on a stream of its own (`EagerSparsePlans`).
+    # _pack fills it, and reads it on a stream of its own (`EagerSparsePlans`). Within the rows
+    # any plan describes, that buffer holds only slots of the cache: zeros, then what _pack lays
+    # out; _pack's spare, where unused slots go, is the buffer's last entry, past them all.
     qo = torch.arange(len(lens) + 1, dtype=torch.int32)
     kv = torch.zeros(len(lens) + 1, dtype=torch.int32)
     kv[1:] = torch.tensor(lens, dtype=torch.int32).cumsum(0)
@@ -63,13 +64,11 @@ def _lens(lens: list[int], width: int) -> list[int]:
 def _pack(dst: torch.Tensor, slots: torch.Tensor, indptr: torch.Tensor,
           lens: torch.Tensor) -> None:
     """``slots [rows, width]`` into ``dst`` as the plan's CSR: row r's first ``lens[r]`` at
-    ``dst[indptr[r]:]``, and for the rest slot 0 to ``dst``'s spare last entry, which a later
-    plan of more rows reads (`_plan`). Fixed shapes, so it captures."""
+    ``dst[indptr[r]:]``, the rest to ``dst``'s spare last entry. Fixed shapes, so it captures."""
     rows, width = slots.shape
     j = torch.arange(width, dtype=torch.int32, device=slots.device)
-    used = j < lens[:rows, None]
-    pos = torch.where(used, indptr[:rows, None] + j, dst.numel() - 1)
-    dst.scatter_(0, pos.reshape(-1).long(), torch.where(used, slots, 0).reshape(-1).to(dst.dtype))
+    pos = torch.where(j < lens[:rows, None], indptr[:rows, None] + j, dst.numel() - 1)
+    dst.scatter_(0, pos.reshape(-1).long(), slots.reshape(-1).to(dst.dtype))
 
 
 def _split(q_nope: torch.Tensor, q_pe: torch.Tensor, latent: torch.Tensor):
@@ -201,7 +200,8 @@ class EagerSparsePlans:
         chunks = []
         for i, r0 in enumerate(range(0, len(lens), MAX_ROWS)):
             r1 = min(r0 + MAX_ROWS, len(lens))
-            need = (r1 - r0) * width + 1  # + the spare entry _pack writes the unused slots to
+            need = (r1 - r0) * width + 1  # + the spare entry _pack writes the unused slots to,
+            # the buffer's last, so no later plan of more rows covers it (`_plan`)
             chunk = torch.tensor(lens[r0:r1], dtype=torch.int32)
             indptr = torch.cat([chunk.new_zeros(1), chunk.cumsum(0, dtype=torch.int32)])
             with torch.cuda.stream(self._stream):
@@ -217,8 +217,8 @@ class EagerSparsePlans:
             # the plan's offsets, then its lengths: one pinned copy
             staged = torch.empty(indptr.numel() + chunk.numel(), dtype=torch.int32, device=device)
             self._stager.copy_(staged, torch.cat([indptr, chunk]).numpy())
-            chunks.append(SparseChunk(r0, r1, wrapper, indices[:need],
-                                      staged[:indptr.numel()], staged[indptr.numel():]))
+            chunks.append(SparseChunk(r0, r1, wrapper, indices, staged[:indptr.numel()],
+                                      staged[indptr.numel():]))
         # the plans' copies to the device, before the runs
         torch.cuda.current_stream(device).wait_stream(self._stream)
         return EagerSparsePlan(chunks, self._ran[turn])
