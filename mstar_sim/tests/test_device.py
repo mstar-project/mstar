@@ -127,39 +127,6 @@ def test_cuda_semantics():
         v, g = torch.empty(512, 256, 3, device="cuda"), torch.randn(512, 1, 1).cuda()
         assert torch._weight_norm(v, g, 0).shape == v.shape  # a composite's same-device check
         assert torch.stack([x.sum(), torch.ones((), device="cuda")]).shape == (2,)
-        # a block-scaled fp8 GEMM takes a partial last 128-block of N; no other bad scale
-        F, fp8 = torch.nn.functional, torch.float8_e4m3fn
-        a, w = torch.empty(128, 256, dtype=fp8, device="cuda"), torch.empty(208, 256, dtype=fp8, device="cuda").t()
-        rows, blocks = F.ScalingType.BlockWise1x128.value, F.ScalingType.BlockWise128x128.value
-        none = F.SwizzleType.NO_SWIZZLE.value
-        a_scale = torch.empty_strided((128, 2), (1, 128), dtype=torch.float32, device="cuda")
-        w_scale = torch.empty_strided((4, 2), (1, 4), dtype=torch.float32, device="cuda")
-
-        def scaled_mm(scale):
-            return torch._scaled_mm_v2(a, w, [a_scale], [rows], [none], [scale], [blocks], [none], None, torch.bfloat16)
-
-        assert scaled_mm(w_scale).shape == (128, 208)
-        try:
-            scaled_mm(w_scale.t())
-            raise SystemExit("a transposed scale was accepted")
-        except ValueError as e:
-            assert "scale_b must have shape 4 x 2" in str(e)
-        rowwise = F.ScalingType.RowWise.value
-        try:  # a recipe with no 128-blocks takes no padded scale
-            torch._scaled_mm_v2(a, w, [torch.empty(128, 1, device="cuda")], [rowwise], [none],
-                                [torch.empty(256, device="cuda")], [rowwise], [none], None, torch.bfloat16)
-            raise SystemExit("a scale for a rounded-up N was accepted")
-        except ValueError as e:
-            assert "208 torch.float32 elements" in str(e)
-        bf16 = torch.empty(16, 16, dtype=torch.bfloat16, device="cuda")
-        one = torch.ones((), device="cuda")
-        tensorwise = F.ScalingType.TensorWise.value
-        try:  # scales right for the recipe, operands not fp8
-            torch._scaled_mm_v2(bf16, bf16, [one], [tensorwise], [none], [one], [tensorwise], [none], None,
-                                torch.bfloat16)
-            raise SystemExit("bf16 operands were accepted")
-        except ValueError as e:
-            assert "fp8 or fp4" in str(e)
         # mstar's custom ops run on the emulated GPU, kept operands included (their torch.empty
         # scratch is a cuda buffer, not host garbage), and a kept storage shares like any other
         @torch.library.custom_op("mstar_sim_test::plus_one", mutates_args=())
@@ -199,6 +166,85 @@ def test_cuda_semantics():
         print("ok")
     """)
     assert out.strip() == "ok"
+
+
+def test_scaled_mm_takes_the_scales_and_operands_its_recipe_does():
+    """torch's meta for ``_scaled_mm_v2`` checks shapes only; the emulator refuses what the CUDA
+    kernel would."""
+    run_sim("""
+        import torch
+        F, fp8, fp4 = torch.nn.functional, torch.float8_e4m3fn, torch.float4_e2m1fn_x2
+        none = F.SwizzleType.NO_SWIZZLE.value
+
+        def refused(a, b, scale_a, recipe_a, scale_b, recipe_b, why):
+            try:
+                torch._scaled_mm_v2(a, b, scale_a, recipe_a, [none] * len(recipe_a), scale_b, recipe_b,
+                                    [none] * len(recipe_b), None, torch.bfloat16)
+                raise SystemExit(f"accepted: {why}")
+            except ValueError as e:
+                assert why in str(e), e
+
+        # a block-scaled fp8 GEMM takes a partial last 128-block of N; no other bad scale
+        a, w = torch.empty(128, 256, dtype=fp8, device="cuda"), torch.empty(208, 256, dtype=fp8, device="cuda").t()
+        rows, blocks = F.ScalingType.BlockWise1x128.value, F.ScalingType.BlockWise128x128.value
+        a_scale = torch.empty_strided((128, 2), (1, 128), dtype=torch.float32, device="cuda")
+        w_scale = torch.empty_strided((4, 2), (1, 4), dtype=torch.float32, device="cuda")
+        assert torch._scaled_mm_v2(a, w, [a_scale], [rows], [none], [w_scale], [blocks], [none], None,
+                                   torch.bfloat16).shape == (128, 208)
+        refused(a, w, [a_scale], [rows], [w_scale.t()], [blocks], "scale_b must have shape 4 x 2")
+        # a recipe with no 128-blocks takes no padded scale
+        rowwise = F.ScalingType.RowWise.value
+        refused(a, w, [torch.empty(128, 1, device="cuda")], [rowwise], [torch.empty(256, device="cuda")], [rowwise],
+                "208 torch.float32 elements")
+        # scales right for the recipe, operands not: bf16, packed fp4 under tensorwise, fp8 under NVFP4
+        one, tensorwise = torch.ones((), device="cuda"), F.ScalingType.TensorWise.value
+        bf16 = torch.empty(16, 16, dtype=torch.bfloat16, device="cuda")
+        refused(bf16, bf16, [one], [tensorwise], [one], [tensorwise], "fp8 or fp4")
+        packed = torch.empty(128, 64, dtype=fp4, device="cuda")
+        refused(packed, packed.t(), [one], [tensorwise], [one], [tensorwise], "take float8 operands")
+        nvfp4, e4m3 = F.ScalingType.BlockWise1x16.value, torch.float8_e4m3fn
+        square = torch.empty(128, 128, dtype=fp8, device="cuda")
+        nv_scale = torch.empty(128 * 8, dtype=e4m3, device="cuda")
+        refused(square, square.t(), [nv_scale], [nvfp4], [nv_scale], [nvfp4], "take float4 (packed 2x) operands")
+        print("ok")
+    """)
+
+
+def test_flashinfers_mla_wrapper_refuses_as_post1_does():
+    """FlashInfer 0.7.6.post1's MLA plan counts a workspace's bytes before its first 16-byte
+    boundary against the partials, and its run checks ``q_pe`` against ``q_nope``."""
+    run_sim("""
+        import torch, flashinfer
+        i32 = dict(dtype=torch.int32)
+
+        def planned(workspace):
+            w = flashinfer.mla.BatchMLAPagedAttentionWrapper(workspace, backend="fa2")
+            w.plan(torch.tensor([0, 1], **i32), torch.tensor([0, 1], **i32), torch.tensor([0], **i32),
+                   torch.tensor([1], **i32), 16, 512, 64, 1, False, 0.1, torch.bfloat16, torch.bfloat16)
+            return w
+
+        def short(workspace) -> int:
+            try:
+                planned(workspace)
+            except ValueError as e:
+                return int(str(e).split("needs ")[1].split()[0])
+            raise SystemExit(f"a {workspace.numel()}-byte workspace held the plan")
+
+        probe = torch.empty(32, dtype=torch.uint8, device="cuda")
+        need = short(probe[-probe.data_ptr() % 16:][:16])
+        base = torch.empty(need + 32, dtype=torch.uint8, device="cuda")
+        start = -base.data_ptr() % 16
+        w = planned(base[start:start + need])  # on a boundary, exactly enough
+        assert short(base[start + 1:start + 1 + need]) == need + 15
+        q_nope = torch.empty(1, 16, 512, dtype=torch.bfloat16, device="cuda")
+        ckv, kpe = (torch.empty(1, 1, d, dtype=torch.bfloat16, device="cuda") for d in (512, 64))
+        try:
+            w.run(q_nope, torch.empty(2, 16, 64, dtype=torch.bfloat16, device="cuda"), ckv, kpe)
+            raise SystemExit("a q_pe of other rows than q_nope's was accepted")
+        except ValueError as e:
+            assert "must match before the last axis" in str(e), e
+        print("ok")
+    """)
 
 
 def test_a_parameter_given_another_gpus_data_is_on_that_gpu():

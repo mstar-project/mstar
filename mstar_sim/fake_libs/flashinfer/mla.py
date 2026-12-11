@@ -92,14 +92,16 @@ class BatchMLAPagedAttentionWrapper:
         # every backend plans as fa2/fa3's MLA planner does (auto's choice on Hopper), which
         # refuses a float workspace short of its partials before it allocates anything
         allocations = mla_allocations(qo_host, batch, num_heads, head_dim_ckv)
-        need = sum(size for buffer, _, size, _ in allocations if buffer == "float")
+        # its partials start at the workspace's first 16-byte boundary
+        pad = -self._float_workspace_buffer.data_ptr() % 16
+        need = pad + sum(size for buffer, _, size, _ in allocations if buffer == "float")
         if buffer_bytes(self._float_workspace_buffer) < need:
             names = [self._backend] if self._backend in ("fa2", "fa3") else ["fa3", "fa2"]
             reasons = [f"{name} MLA needs {need} float workspace bytes for partial outputs and LSE."
                        for name in names]
             raise gpu_error(ValueError(reasons[0] if len(names) == 1 else "No supported planned MLA backend: "
                                        + "; ".join(f"{n}: {r}" for n, r in zip(names, reasons, strict=True))))
-        allocate(allocations, buffer_bytes(self._float_workspace_buffer))
+        allocate(allocations, buffer_bytes(self._float_workspace_buffer) - pad)
         if self._use_cuda_graph:
             if batch + 1 != len(self._qo_indptr_buf):
                 raise gpu_error(ValueError(
@@ -154,6 +156,12 @@ class BatchMLAPagedAttentionWrapper:
             _not_supported("mla run(kv_len=, page_table=) (the trtllm-gen path)")
         if ckv_scale is not None or ckv_scale_arr is not None or kpe_scale is not None:
             _not_supported("mla run with fp8 latent scales")
+        if q_nope.ndim != 3 or q_pe.ndim != 3:
+            raise gpu_error(ValueError("split q tensors must have rank 3."))
+        if q_nope.shape[:-1] != q_pe.shape[:-1]:
+            raise gpu_error(ValueError("split q tensor shapes must match before the last axis."))
+        if (q_nope.shape[-1], q_pe.shape[-1]) != (self._head_dim_ckv, self._head_dim_kpe):
+            raise gpu_error(ValueError("split q last dimensions do not match planned widths."))
         if tuple(q_nope.shape[:2]) != self._planned_query_shape:
             raise gpu_error(ValueError("q_nope rows and heads must match the planned query shape."))
         if out is None:
