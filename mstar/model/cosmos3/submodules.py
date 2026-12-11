@@ -71,7 +71,6 @@ from mstar.engine.state import (
     SlotLease,
     SubmoduleStep,
     host,
-    kernel_setting,
     positions,
 )
 from mstar.engine.windowing import WindowSchedule
@@ -106,10 +105,9 @@ from mstar.model.cosmos3.constants import (
     VIDEO_GEN_AR_WALK,
     VIDEO_GEN_WALK,
     VIDEO_SOUND_GEN_WALK,
-    VISION_TOKENS,
 )
 from mstar.model.cosmos3.sessions import SessionStore
-from mstar.model.keys import MIXED, VISION_ATTN
+from mstar.model.keys import MIXED
 from mstar.model.multimodal import MediaEncoder
 from mstar.model.submodule_base import (
     ARNodeInputs,
@@ -3266,18 +3264,6 @@ class Cosmos3VisionEncoderSubmodule(PackedBlockLoopEncoder):
         self.model_config = config
         self._position_tables = _Memo(self.POSITION_TABLE_BYTES, largest=self.POSITION_TABLE_BYTES // 8)
         self.vision = None
-
-    def bind_state(self, handles: Mapping[str, Any]) -> None:
-        self.vision = handles[VISION_TOKENS]
-
-    def _declare(
-        self, rows: Sequence[tuple[Any, Mapping[str, Sequence[int]]]], attention: bool = True,
-    ) -> SubmoduleStep:
-        state = {VISION_TOKENS: ArrayStep()} if attention else {}
-        return SubmoduleStep(segments=super()._declare(rows).segments, state=state)
-
-    def max_segments_per_step(self) -> int:
-        return kernel_setting(self.vision, VISION_ATTN, "max_segments_per_step")
 
     def _position_table(self, h: int, w: int) -> torch.Tensor:
         """The frame's resized position grid, built on the device once per (h, w)."""

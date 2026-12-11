@@ -30,7 +30,7 @@ import torch.nn.functional as F
 from mstar.communication.tensors import NameToTensorList
 from mstar.engine.accelerator_graph_config import PiecewiseAcceleratorGraphConfig
 from mstar.engine.precision import NodePrecision
-from mstar.engine.state import Array, ArrayStep, Attend, Block, KVEntry, Read, SubmoduleStep, kernel_setting
+from mstar.engine.state import Array, Attend, Block, KVEntry, Read
 from mstar.model.components.block_loop_encoder import PackedBlockLoopEncoder
 from mstar.model.keys import VISION_ATTN
 from mstar.model.multimodal import MediaEncoder, as_uint8_chw
@@ -314,18 +314,6 @@ class Phi4MMVisionEncoderSubmodule(PackedBlockLoopEncoder):
     def __init__(self, model: Phi4MMVisionModel, config: Phi4MMVisionConfig):
         super().__init__(model, _NodeConfig(config.hidden_size, config.head_dim), output=VISION_OUTPUT)
         self.vision_config = config
-
-    def bind_state(self, handles: Mapping[str, Any]) -> None:
-        self.vision = handles[VISION_TOKENS]
-
-    def _declare(
-        self, rows: Sequence[tuple[Any, Mapping[str, Sequence[int]]]], attention: bool = True,
-    ) -> SubmoduleStep:
-        state = {VISION_TOKENS: ArrayStep()} if attention else {}
-        return SubmoduleStep(segments=super()._declare(rows).segments, state=state)
-
-    def max_segments_per_step(self) -> int:
-        return kernel_setting(self.vision, VISION_ATTN, "max_segments_per_step")
 
     def get_piecewise_accelerator_graph_configs(self, *args, **kwargs) -> dict[str, PiecewiseAcceleratorGraphConfig]:
         # the block loop runs eagerly until its capture has a parity test

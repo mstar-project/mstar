@@ -33,7 +33,7 @@ AUDIO_ATTN = "audio_attn"
 # the shared ViT node (`PackedBlockLoopEncoder`) reads `keys`' one
 VISION_ATTN = keys.VISION_ATTN
 # What each encoder's attention reads, and what the Talker keeps per request.
-AUDIO_TOKENS, VISION_TOKENS = "audio_tokens", "vision_tokens"
+AUDIO_TOKENS, VISION_TOKENS = "audio_tokens", keys.VISION_TOKENS
 TALKER_TEXT = "talker_text"
 
 THINKER_POS = "thinker_pos"
