@@ -211,9 +211,11 @@ class MultimemAllReduce(SymmMemAllReduce):
 
 
 class FlashInferAllReduce(AllReduce):
-    """FlashInfer's one-kernel all-reduce for 2-D bf16 messages that fit its
-    workspace, NCCL for the rest. The workspace is sized in bytes, so one serves
-    any hidden size."""
+    """FlashInfer's one-kernel all-reduce for 2-D bf16 messages of up to
+    ``max_bytes``, NCCL for the rest. The workspace is sized in bytes, so one
+    serves any hidden size. FlashInfer pads that one-row workspace's two-shot
+    buffer to ``world_size`` rows, so its own fit check takes messages up to
+    ``world_size`` times ``max_bytes``: the size check here is the cap."""
 
     mode = "flashinfer"
 
@@ -221,6 +223,7 @@ class FlashInferAllReduce(AllReduce):
         from mstar.distributed.ar_fusion import create_workspace
 
         self.world_size = group.world_size
+        self.max_bytes = max_bytes
         self.ws_id = create_workspace(
             group, 1, max_bytes // 2, torch.bfloat16,
         )
@@ -234,6 +237,7 @@ class FlashInferAllReduce(AllReduce):
             not torch.compiler.is_compiling()
             and input_.dim() == 2 and input_.dtype == torch.bfloat16
             and input_.is_cuda and input_.is_contiguous()
+            and input_.shape[0] * input_.shape[1] * input_.dtype.itemsize <= self.max_bytes
             and _WORKSPACES[self.ws_id].is_buffer_size_sufficient(self.world_size, *input_.shape, input_.dtype)
         ):
             return allreduce_oneshot(input_, self.ws_id)

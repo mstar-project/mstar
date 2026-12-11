@@ -563,11 +563,14 @@ class _Matrix:
 
 
 class _Workspace:
+    """FlashInfer's workspace as the backend builds it, one token of ``max_bytes``: its two-shot
+    buffer holds ``tp_size`` times that, so it takes messages past the cap."""
+
     def __init__(self, max_bytes):
         self.max_bytes = max_bytes
 
     def is_buffer_size_sufficient(self, tp_size, num_tokens, hidden_dim, dtype):
-        return num_tokens * hidden_dim * dtype.itemsize <= self.max_bytes
+        return num_tokens * hidden_dim * dtype.itemsize <= tp_size * self.max_bytes
 
 
 @pytest.fixture
