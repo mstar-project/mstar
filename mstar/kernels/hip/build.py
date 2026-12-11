@@ -174,13 +174,18 @@ class JitExtension:
 
     def _digest(self) -> str:
         h = hashlib.sha256()
-        for orig, rel in self._relative_paths():
+        num_sources = len(self.sources)
+        for idx, (orig, rel) in enumerate(self._relative_paths()):
+            kind = b"source\0" if idx < num_sources else b"header\0"
+            data = orig.read_bytes()
+            h.update(kind)
             h.update(rel.as_posix().encode())
-            h.update(orig.read_bytes())
+            h.update(f"\0{len(data)}\0".encode())
+            h.update(data)
         toolkit = torch.version.hip or torch.version.cuda or "cpu"
         h.update(json.dumps([
             self.extra_cflags, self.extra_cuda_cflags, self.extra_ldflags, list(self.target_archs()),
-            torch.__version__, toolkit,
+            self.is_python_module, torch.__version__, toolkit,
         ]).encode())
         return h.hexdigest()[:12]
 

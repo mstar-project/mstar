@@ -99,13 +99,6 @@ class Tolerance:
         """The worst deviation as a fraction of what is allowed: at most 1 passes."""
         if out.shape != ref.shape:
             return math.inf
-        if self.kind == "accumulated" and self.rel_norm is None:
-            out_f, ref_f = out.float(), ref.float()
-            if not bool(torch.isfinite(out_f).all()):
-                return math.inf
-            worst = float((out_f - ref_f).abs().max()) if out_f.numel() else 0.0
-            allowed = self.rtol * (float(ref_f.abs().max()) if ref_f.numel() else 0.0) + self.atol
-            return worst / allowed if allowed > 0 else (0.0 if worst == 0 else math.inf)
 
         from mstar.kernels.numerics import compare
 
@@ -117,10 +110,11 @@ class Tolerance:
         if self.kind == "rounded_once":
             elem_err = cmp.max_ulps
         else:
-            out_f, ref_f = out.float(), ref.float()
-            worst = float((out_f - ref_f).abs().max()) if out_f.numel() else 0.0
-            allowed = self.rtol * (float(ref_f.abs().max()) if ref_f.numel() else 0.0) + self.atol
-            elem_err = worst / allowed if allowed > 0 else (0.0 if worst == 0 else math.inf)
+            ref_cpu = ref.detach().to("cpu", torch.float64)
+            finite = torch.isfinite(ref_cpu.to(out.dtype))
+            max_ref = float(ref_cpu.abs()[finite].max()) if bool(finite.any()) else 0.0
+            allowed = self.rtol * max_ref + self.atol
+            elem_err = cmp.max_abs / allowed if allowed > 0 else (0.0 if cmp.max_abs == 0 else math.inf)
         norm_err = 0.0
         if self.rel_norm is not None:
             norm_err = cmp.rel_norm / self.rel_norm if self.rel_norm > 0 else (

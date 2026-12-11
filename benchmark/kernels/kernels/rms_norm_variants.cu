@@ -6,6 +6,7 @@
 // Written in CUDA; on ROCm torch's cpp_extension hipifies it.
 
 #include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <cub/cub.cuh>
 #include <cuda_bf16.h>
@@ -92,7 +93,10 @@ bool launch_threads(int64_t threads, int64_t vec, const at::Tensor& x, const at:
 }
 
 at::Tensor rms_norm_variant(const at::Tensor& x, const at::Tensor& w, double eps, int64_t threads, int64_t vec) {
-  TORCH_CHECK(x.dim() == 2 && x.stride(1) == 1 && w.is_contiguous(), "2-D input with contiguous rows");
+  TORCH_CHECK(x.is_cuda() && w.is_cuda() && x.device() == w.device(), "x and w must be on the same CUDA device");
+  TORCH_CHECK(x.dim() == 2 && x.stride(1) == 1 && x.size(1) > 0, "2-D input with contiguous non-empty rows");
+  TORCH_CHECK(w.dim() == 1 && w.is_contiguous() && w.size(0) == x.size(1), "1-D contiguous weight matching hidden size");
+  TORCH_CHECK(w.scalar_type() == x.scalar_type(), "x and w must have the same dtype");
   auto out = at::empty_like(x);
   if (x.size(0) == 0) {
     return out;
@@ -105,6 +109,7 @@ at::Tensor rms_norm_variant(const at::Tensor& x, const at::Tensor& w, double eps
     launched = launch_threads<__half>(threads, vec, x, w, out, eps);
   }
   TORCH_CHECK(launched, "no variant for threads=", threads, " vec=", vec, " dtype=", x.scalar_type());
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
   return out;
 }
 

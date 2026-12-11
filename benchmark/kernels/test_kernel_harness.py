@@ -148,10 +148,11 @@ def test_records_are_keyed_by_arch_product_stack_and_shape(clock, tmp_path):
     shape = {"rows": 64, "hidden": 256}
     path = store.path(MI300X, "scale", shape, torch.bfloat16)
     assert path.relative_to(tmp_path / "store").parts == (
-        "gfx942", "mi300x", "torch-test-hip-test-triton-test", "scale", "rows64-hidden256-bfloat16.json",
+        "gfx942", "mi300x", "torch-test-hip-test-triton-test", "scale", "hidden256-rows64-bfloat16.json",
     )
     record = json.loads(path.read_text())
     assert record["kernel"] == "scale"
+    assert store.read(MI300X, "scale", record["shape"], torch.bfloat16) == record
     assert store.read(MI355X, "scale", shape, torch.bfloat16) is None, "another product keeps its own"
 
 
@@ -217,7 +218,7 @@ def test_the_table_compares_the_best_with_the_baseline(clock, tmp_path):
     assert set(rows[0]["failed"]) == {"broken", "truncating", "unbuildable"}
     text = search.table(rows, "scale on a fake device")
     assert text.splitlines()[0] == "scale on a fake device"
-    assert "| rows1-hidden256-bfloat16 |" in text and "| torch | 5.00 |" in text
+    assert "| hidden256-rows1-bfloat16 |" in text and "| torch | 5.00 |" in text
 
 
 # --- knob spaces ---------------------------------------------------------------
@@ -316,6 +317,14 @@ def test_captured_mutating_bench_keeps_cloned_arg_sets_alive_for_replay(monkeypa
             if self.replayed > 1:
                 alive_at_replay.extend(ref() is not None for ref in refs)
 
+    entered_devices = []
+
+    @contextlib.contextmanager
+    def fake_device(dev):
+        entered_devices.append(dev)
+        yield
+
+    monkeypatch.setattr(torch.cuda, "device", fake_device)
     monkeypatch.setattr(torch.cuda, "Stream", _FakeStream)
     monkeypatch.setattr(torch.cuda, "current_stream", lambda device=None: _FakeStream())
     monkeypatch.setattr(torch.cuda, "stream", lambda s: contextlib.nullcontext())
@@ -333,6 +342,7 @@ def test_captured_mutating_bench_keeps_cloned_arg_sets_alive_for_replay(monkeypa
     timings = bench.time({"a": capture_ref, "b": capture_ref}, [(orig,)], capture=True, mutates=True)
     assert isinstance(timings["a"], Timing) and timings["a"].captured
     assert refs and alive_at_replay and all(alive_at_replay)
+    assert entered_devices and all(d == torch.device("cuda", 0) for d in entered_devices)
 
 
 def test_zero_duration_timing_does_not_divide_by_zero(tmp_path):
@@ -536,7 +546,8 @@ def test_the_built_in_specs_list_their_candidates(capsys, tmp_path):
     assert search.main(["--spec", "rms_norm", "--list", "--families", "registry,triton", "--budget", "2"]) == 0
     names = capsys.readouterr().out.split()
     assert names[0] == "registry" and len([n for n in names if n.startswith("triton[")]) == 2
-    assert shape_key({"rows": 1, "n": 4096}, torch.bfloat16) == "rows1-n4096-bfloat16"
+    assert shape_key({"rows": 1, "n": 4096}, torch.bfloat16) == "n4096-rows1-bfloat16"
+    assert shape_key({"n": 4096, "rows": 1}, torch.bfloat16) == "n4096-rows1-bfloat16"
 
     empty = tmp_path / "empty_shapes.json"
     empty.write_text(json.dumps({"model": "m", "sources": [], "ops": {}}))
@@ -570,3 +581,13 @@ def test_proftrigger_default_target_exists():
     assert cls_node is not None, f"missing class {cls_name} in {mod_file}"
     methods = {n.name for n in cls_node.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
     assert method_name in methods, f"missing method {cls_name}.{method_name} in {mod_file}"
+
+
+def test_cpu_bench_on_cuda_host_does_not_call_empty_cache(clock, tmp_path, monkeypatch):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+
+    def fail_empty_cache():
+        raise AssertionError("empty_cache must not be called for a CPU Bench")
+
+    monkeypatch.setattr(torch.cuda, "empty_cache", fail_empty_cache)
+    _run(clock, tmp_path, budget=1)

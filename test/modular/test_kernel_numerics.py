@@ -128,3 +128,17 @@ def test_reference_outputs_run_in_fp64_and_return_mutated_args():
     assert doubled.dtype == mutated.dtype == torch.float64
     assert mutated.tolist() == [1.5] * 3 and doubled.tolist() == [1.0] * 3
     assert out.tolist() == [1.0] * 3, "the caller's tensors are left alone"
+
+    out64 = torch.ones(3, dtype=torch.float64)
+    x64 = torch.full((3,), 0.5, dtype=torch.float64)
+    _, mutated64 = reference_outputs(add_into, [out64, x64], mutated=(0,))
+    assert mutated64.tolist() == [1.5] * 3
+    assert out64.tolist() == [1.0] * 3, "CPU fp64 inputs are copied, not mutated in place"
+
+
+def test_accumulated_error_matches_compare_rounded_reference():
+    ref = torch.tensor([1.0 + 1e-4, -2.0], dtype=torch.float64)
+    out = ref.to(torch.bfloat16)
+    tol = Tolerance.accumulated(rtol=0.0, atol=0.0)
+    assert compare(out, ref, tol).ok
+    assert tol.error(out, ref) == 0.0

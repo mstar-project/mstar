@@ -103,8 +103,8 @@ def compare(out: torch.Tensor, ref: torch.Tensor, tol: Tolerance) -> Comparison:
 
 def _to_fp64_cpu(value: Any) -> Any:
     if isinstance(value, torch.Tensor):
-        moved = value.detach().to("cpu")
-        return moved.to(torch.float64) if moved.dtype.is_floating_point else moved.clone()
+        target = torch.float64 if value.dtype.is_floating_point else value.dtype
+        return value.detach().to(device="cpu", dtype=target, copy=True)
     if isinstance(value, (list, tuple)):
         return type(value)(_to_fp64_cpu(v) for v in value)
     return value

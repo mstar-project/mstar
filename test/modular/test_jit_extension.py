@@ -42,16 +42,18 @@ def test_two_checkouts_of_one_source_share_a_build(ext_root):
 
 def test_what_a_build_is_named_by(ext_root):
     source = _source(ext_root, "wt", "// v1\n")
+    header = _source(ext_root, "wt", "#pragma once\n", "op.cuh")
     names = {
         JitExtension("_mstar_test", [source]).build_name(),
+        JitExtension("_mstar_test", [source], is_python_module=True).build_name(),
         JitExtension("_mstar_test", [source], extra_cuda_cflags=["-O3"]).build_name(),
         JitExtension("_mstar_test", [source], archs=["gfx942"]).build_name(),
         JitExtension("_mstar_test", [source], archs=["gfx942", "gfx950"]).build_name(),
         JitExtension("_mstar_test", [_source(ext_root, "wt", "// v2\n", "other.cu")]).build_name(),
-        JitExtension("_mstar_test", [source], headers=[_source(ext_root, "wt", "#pragma once\n", "op.cuh")])
-        .build_name(),
+        JitExtension("_mstar_test", [source], headers=[header]).build_name(),
+        JitExtension("_mstar_test", [source, header]).build_name(),
     }
-    assert len(names) == 6
+    assert len(names) == 8
 
 
 def test_headers_are_staged_beside_the_sources_under_their_names(ext_root):

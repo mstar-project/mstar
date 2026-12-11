@@ -132,41 +132,43 @@ class Bench:
     def _runner(self, fn, arg_sets, calls, capture) -> _Runner:
         """``fn`` captured (or else eager) over ``calls`` calls, after a warm-up
         that runs every operand set once, outside any capture."""
-        side = torch.cuda.Stream(self.device)
-        side.wait_stream(torch.cuda.current_stream(self.device))
-        with torch.cuda.stream(side):
-            for args in arg_sets:
-                fn(*args)
-        torch.cuda.current_stream(self.device).wait_stream(side)
-        torch.cuda.synchronize(self.device)
-        note = ""
-        if capture:
-            try:
-                graph = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(graph):
-                    for i in range(calls):
-                        fn(*arg_sets[i % len(arg_sets)])
-                graph.replay()
-                torch.cuda.synchronize(self.device)
-                return _Runner(lambda: self._elapsed_ms(graph.replay), True, note, arg_sets)
-            except Exception as exc:  # noqa: BLE001  timed eagerly instead
-                note = f"not capturable ({type(exc).__name__}: {str(exc)[:200]})"
-                torch.cuda.synchronize(self.device)
+        with torch.cuda.device(self.device):
+            side = torch.cuda.Stream(self.device)
+            side.wait_stream(torch.cuda.current_stream(self.device))
+            with torch.cuda.stream(side):
+                for args in arg_sets:
+                    fn(*args)
+            torch.cuda.current_stream(self.device).wait_stream(side)
+            torch.cuda.synchronize(self.device)
+            note = ""
+            if capture:
+                try:
+                    graph = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(graph):
+                        for i in range(calls):
+                            fn(*arg_sets[i % len(arg_sets)])
+                    graph.replay()
+                    torch.cuda.synchronize(self.device)
+                    return _Runner(lambda: self._elapsed_ms(graph.replay), True, note, arg_sets)
+                except Exception as exc:  # noqa: BLE001  timed eagerly instead
+                    note = f"not capturable ({type(exc).__name__}: {str(exc)[:200]})"
+                    torch.cuda.synchronize(self.device)
 
-        def eager():
-            for i in range(calls):
-                fn(*arg_sets[i % len(arg_sets)])
+            def eager():
+                for i in range(calls):
+                    fn(*arg_sets[i % len(arg_sets)])
 
-        eager()
-        return _Runner(lambda: self._elapsed_ms(eager), False, note, arg_sets)
+            eager()
+            return _Runner(lambda: self._elapsed_ms(eager), False, note, arg_sets)
 
     def _elapsed_ms(self, run: Callable[[], Any]) -> float:
-        start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
-        start.record()
-        run()
-        end.record()
-        end.synchronize()
-        return start.elapsed_time(end)
+        with torch.cuda.device(self.device):
+            start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+            start.record()
+            run()
+            end.record()
+            end.synchronize()
+            return start.elapsed_time(end)
 
     def _time_cpu(self, fn, arg_sets, calls) -> Timing | str:
         try:

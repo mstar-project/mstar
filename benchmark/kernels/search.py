@@ -195,8 +195,9 @@ def run(
 ) -> list[dict[str, Any]]:
     """The search; returns the records written (or that would be, without a store)."""
     facts = facts or device_facts()
-    device = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
-    bench = bench or Bench(device, rotate_bytes=2 * facts.mall_bytes if facts.mall_bytes else None)
+    if bench is None:
+        device = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
+        bench = Bench(device, rotate_bytes=2 * facts.mall_bytes if facts.mall_bytes else None)
     seeds = {}
     if store is not None:
         for family in ("triton", "hip"):
@@ -216,7 +217,7 @@ def run(
             row = summarize(record)
             logger.info("%s: best %s %s us (baseline %s %s us)", row["shape"], row["best"],
                         _fmt(row["best_us"]), row["baseline"], _fmt(row["baseline_us"]))
-            if device.type == "cuda":
+            if bench.device.type == "cuda":
                 torch.cuda.empty_cache()
     return records
 

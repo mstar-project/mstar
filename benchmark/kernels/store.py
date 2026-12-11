@@ -43,7 +43,7 @@ def stack_key() -> str:
 
 
 def shape_key(shape: Mapping[str, int], dtype: torch.dtype) -> str:
-    dims = "-".join(f"{k}{v}" for k, v in shape.items())
+    dims = "-".join(f"{k}{v}" for k, v in sorted(shape.items()))
     return f"{dims}-{str(dtype).removeprefix('torch.')}"
 
 
