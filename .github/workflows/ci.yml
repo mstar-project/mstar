@@ -132,11 +132,11 @@ jobs:
           # workers don't each compile them (mstar's own -e sources still compile on first import).
           UV_COMPILE_BYTECODE: "1"
         run: |
-          uv pip install torch==2.10.0 torchvision==0.25.0 torchaudio==2.10.0 \
+          uv pip install torch==2.14.1 torchvision==0.29.1 torchaudio==2.11.0 \
             --index-url https://download.pytorch.org/whl/cpu
           # flex_attention imports torch._inductor, which needs Triton even on
-          # CPU; 3.6.0 is the version torch 2.10.0 pins.
-          uv pip install triton==3.6.0
+          # CPU; 3.8.0 is the version torch 2.14.1 pins.
+          uv pip install triton==3.8.0
           uv pip install -e ".[dev,waypoint,metrics]"
           # BAGEL's CPU graph/KV tests import these model modules without
           # loading weights or requiring the CUDA-only BAGEL extras.
@@ -226,7 +226,7 @@ jobs:
       - name: Install mstar with the dynamo extra (cpu torch)
         run: |
           python -m pip install --upgrade pip
-          pip install torch==2.10.0 torchvision==0.25.0 torchaudio==2.10.0 \
+          pip install torch==2.14.1 torchvision==0.29.1 torchaudio==2.11.0 \
             --index-url https://download.pytorch.org/whl/cpu
           pip install -e ".[dynamo]" pytest==9.2.0
       - name: Bridge + registration tests
@@ -317,9 +317,9 @@ jobs:
           # torchaudio: load_speech_file resamples with it, which the
           # transcription parity cases reach on their 44.1 kHz upload. Pinned
           # as CPU Core pins them.
-          pip install torch==2.10.0 torchaudio==2.10.0 \
+          pip install torch==2.14.1 torchaudio==2.11.0 \
             --index-url https://download.pytorch.org/whl/cpu
-          pip install triton==3.6.0
+          pip install triton==3.8.0
           # the package itself, without its remaining (heavy) deps
           pip install --no-deps -e .
           # the row store needs the columnar tensor store; CPU Core skips most of it

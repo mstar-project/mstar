@@ -39,12 +39,14 @@ dependencies = [
     "msgpack",
     "python-multipart>=0.0.31",
     "requests",
-    "torch>=2.10.0,<2.13.0",
-    "torchvision>=0.25.0",
-    # torchaudio 2.11.1 needs a newer torch than its metadata says (torch>=2.11): its
-    # libtorchaudio.so needs stable-ABI symbols torch 2.11 and 2.12 don't export, so it
-    # fails to load, and `mstar serve` exits with it, since transformers imports torchaudio.
-    "torchaudio>=2.10.0,!=2.11.1",
+    # vLLM's torch, so the Triton kernels M* shares with vLLM build with the same Triton (3.8).
+    # Triton 3.7.1, which torch 2.12.1 and 2.13 pin, miscompiles a reduction over a reshaped
+    # block in one- and two-warp programs.
+    "torch>=2.14.0,<2.15",
+    "torchvision>=0.29.0",
+    # torchaudio's last minor, which loads and runs its compiled ops beside torch 2.14. PyTorch's
+    # cu130 and CPU indexes stop at 2.11.0
+    "torchaudio>=2.11.0",
     "uvicorn",
     # uvicorn serves WebSockets (/v1/realtime) only with a ws library installed
     "websockets",
@@ -432,12 +434,9 @@ asr = [
     "safetensors",
     # decodes WAV / FLAC / OGG / MP3 uploads without FFmpeg (torchcodec takes the rest)
     "soundfile",
-    # torchcodec doesn't declare its torch requirement and loads only next to the torch
-    # it was built for, so the extra pins the set the Dockerfiles ship (torch 2.10 with
-    # torchcodec 0.10, and torchaudio 2.10, since 2.11 is built for torch 2.11)
-    "torch>=2.10.0,<2.11",
-    "torchaudio==2.10.*",
-    "torchcodec==0.10.*",
+    # torchcodec declares no torch requirement. Before 1.0 a release loaded only next to the
+    # torch minor it was built for; 1.0 is built on torch's stable ABI and decodes beside 2.14
+    "torchcodec>=1.0",
     "transformers",
     "datasets",
     "jiwer",  # WER computation for asr_eval.py

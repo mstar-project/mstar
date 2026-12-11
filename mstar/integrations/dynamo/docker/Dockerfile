@@ -9,14 +9,13 @@
 # stage adds the mstar-ai[dynamo] extra, so the ai-dynamo version pin lives in
 # pyproject.toml only.
 #
-# The default is CUDA 13, which needs an r580+ driver: flash-attn publishes
-# its torch 2.10 wheel only for CUDA 13. For an r570 host, override these
-# together and supply a flash-attn wheel built from source for cu12 and
-# torch 2.10 (docs/mintlify/installation.mdx#manual-installs):
-#   --build-arg CUDA_IMAGE=docker.io/nvidia/cuda:12.8.1-devel-ubuntu24.04
-#   --build-arg TORCH_INDEX=https://download.pytorch.org/whl/cu128
-#   --build-arg FLASH_ATTN_WHEEL=<your cu12 torch2.10 wheel>
+# The default is CUDA 13, which needs an r580+ driver. PyTorch 2.14's only
+# CUDA 12 build is cu126, which has no Blackwell kernels; for an r570 host
+# with older GPUs, override these together:
+#   --build-arg CUDA_IMAGE=docker.io/nvidia/cuda:12.6.3-devel-ubuntu24.04
+#   --build-arg TORCH_INDEX=https://download.pytorch.org/whl/cu126
 #   --build-arg MOONCAKE_PACKAGE=mooncake-transfer-engine
+# and a FLASH_ATTN_WHEEL built for cu126, if you set one.
 
 # A -devel base is required at runtime, not just at build time: the vendored
 # MoE align kernel and FlashInfer both JIT-compile CUDA kernels on first use
@@ -27,17 +26,17 @@ ARG CUDA_IMAGE=docker.io/nvidia/cuda:13.0.2-devel-ubuntu24.04
 FROM ${CUDA_IMAGE} AS serve
 
 ARG TORCH_INDEX=https://download.pytorch.org/whl/cu130
-# Keep torch below 2.13 when overriding: newer Inductor buffer allocation
-# breaks CUDA-graph capture.
-ARG TORCH_VERSION=2.10.0
-ARG TORCHVISION_VERSION=0.25.0
-ARG TORCHAUDIO_VERSION=2.10.0
-# torchcodec releases pair with torch minors (0.10.x <-> torch 2.10); a newer
-# torchcodec against this torch fails at runtime with undefined symbols.
-ARG TORCHCODEC_VERSION=0.10.0
-# flash-attn ships no PyPI wheels; install the GitHub release wheel whose
-# cu1x / torchX.Y / cpXY tags match the torch above (docs/mintlify/installation.mdx#manual-installs).
-ARG FLASH_ATTN_WHEEL=https://github.com/Dao-AILab/flash-attention/releases/download/v2.8.3/flash_attn-2.8.3+cu13torch2.10cxx11abiTRUE-cp312-cp312-linux_x86_64.whl
+ARG TORCH_VERSION=2.14.1
+ARG TORCHVISION_VERSION=0.29.1
+ARG TORCHAUDIO_VERSION=2.11.0
+# torchcodec 1.0 is built on torch's stable ABI; a release before it loads
+# only next to the torch minor it was built for.
+ARG TORCHCODEC_VERSION=1.0.0
+# flash-attn publishes no wheel for torch 2.11 or later, so the image installs
+# none unless this names one built for the torch above
+# (docs/mintlify/installation.mdx#manual-installs). BAGEL's vision encoder
+# runs on SDPA without it; LingBot-World's reference_numerics needs it.
+ARG FLASH_ATTN_WHEEL=
 # Mooncake publishes one wheel per CUDA major: -cuda13 here, plain
 # mooncake-transfer-engine (the extras' default) for CUDA 12.
 ARG MOONCAKE_PACKAGE=mooncake-transfer-engine-cuda13
@@ -67,7 +66,9 @@ RUN uv venv --python 3.12 --seed /opt/mstar/venv \
         torch==${TORCH_VERSION} \
         torchvision==${TORCHVISION_VERSION} \
         torchaudio==${TORCHAUDIO_VERSION} \
-    && uv pip install --python /opt/mstar/venv/bin/python ${FLASH_ATTN_WHEEL}
+    && if [ -n "${FLASH_ATTN_WHEEL}" ]; then \
+        uv pip install --python /opt/mstar/venv/bin/python "${FLASH_ATTN_WHEEL}"; \
+    fi
 
 WORKDIR /opt/mstar/src
 COPY . .
@@ -78,8 +79,8 @@ COPY . .
 ARG EN_CORE_WEB_SM_VERSION=3.8.0
 
 # The torch/torchcodec pins ride along so the resolver can't upgrade them
-# (breaking the flash-attn wheel match or the torch pairing) to satisfy a
-# newer extra; the installed +cu12x/+cu13x builds already satisfy them.
+# (breaking a flash-attn wheel's match) to satisfy a newer extra; the
+# installed +cu12x/+cu13x builds already satisfy them.
 # setuptools arrives with torch from the torch index, which serves 78.1.0
 # (CVE-2025-47273, fixed in 78.1.1); the floor pulls a fixed one from PyPI.
 RUN uv pip install --python /opt/mstar/venv/bin/python -e ".[all]" \

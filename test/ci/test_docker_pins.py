@@ -19,7 +19,7 @@ def version(text):
 
 
 def build_args(path):
-    return dict(re.findall(r"^ARG (\w+)=(\S+)$", path.read_text(), re.MULTILINE))
+    return dict(re.findall(r"^ARG (\w+)=(\S*)$", path.read_text(), re.MULTILINE))
 
 
 def mstar_install(path):
@@ -47,10 +47,6 @@ class DockerPinTests(unittest.TestCase):
         deps = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())["project"]["dependencies"]
         floor = next(d for d in deps if d.startswith("torch>="))
         self.assertGreaterEqual(version(args["TORCH_VERSION"]), version(floor.split(">=")[1].split(",")[0]))
-        torch_minor = version(args["TORCH_VERSION"])[1]
-        # torchcodec 0.N pairs with torch 2.N
-        self.assertEqual(version(args["TORCHCODEC_VERSION"])[1], torch_minor)
-        self.assertIn(f"+cu{cuda_major(args)}torch2.{torch_minor}cxx11", args["FLASH_ATTN_WHEEL"])
 
     def test_runtime_setuptools_meets_the_build_floor(self):
         # torch pulls setuptools from the torch index, whose copy is older than the build floor
@@ -61,19 +57,13 @@ class DockerPinTests(unittest.TestCase):
             self.assertIsNotNone(pin, f"{path.name}: no setuptools floor in the .[all] install")
             self.assertGreaterEqual(version(pin.group(1)), build_floor, path.name)
 
-    def test_asr_pins_the_images_torch_stack(self):
-        # torchcodec declares no torch requirement and fails to load next to another torch
-        # (0.17 on torch 2.10, 0.10 on torch 2.12), and torchaudio 2.11.0 declares no torch
-        # requirement either, so torch 2.10 took it; the extra pins all three as the images do
+    def test_torchcodec_is_a_stable_abi_release(self):
+        # torchcodec declares no torch requirement, and before 1.0 a release failed to load next to
+        # another torch minor (0.17 on torch 2.10, 0.10 on torch 2.12); 1.0 is built on the stable ABI
         args = build_args(DOCKERFILES[0])
+        self.assertGreaterEqual(version(args["TORCHCODEC_VERSION"]), (1, 0))
         extras = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())["project"]["optional-dependencies"]
-        asr = extras["asr"]
-        major, minor = version(args["TORCH_VERSION"])[:2]
-        self.assertIn(f"torch>={args['TORCH_VERSION']},<{major}.{minor + 1}", asr)
-        audio_major, audio_minor = version(args["TORCHAUDIO_VERSION"])[:2]
-        self.assertIn(f"torchaudio=={audio_major}.{audio_minor}.*", asr)
-        codec_minor = version(args["TORCHCODEC_VERSION"])[1]
-        self.assertIn(f"torchcodec==0.{codec_minor}.*", asr)
+        self.assertIn("torchcodec>=1.0", extras["asr"])
 
     def test_no_requirement_names_triton(self):
         # CUDA torch pins the Triton it was built with; a bare "triton" beside it let uv's
@@ -141,10 +131,9 @@ class DockerPinTests(unittest.TestCase):
     def test_the_cuda_12_override_names_every_cuda_dependent_arg(self):
         header = "\n".join(line for line in DOCKERFILES[0].read_text().splitlines() if line.startswith("#"))
         overrides = dict(re.findall(r"--build-arg (\w+)=(\S+)", header))
-        self.assertTrue(overrides["TORCH_INDEX"].endswith("/cu128"))
+        self.assertTrue(overrides["TORCH_INDEX"].endswith("/cu126"))  # torch 2.14's only CUDA 12 build
         self.assertEqual(overrides["MOONCAKE_PACKAGE"], MOONCAKE_WHEELS["12"])
         self.assertIn("CUDA_IMAGE", overrides)
-        self.assertIn("FLASH_ATTN_WHEEL", overrides)
 
 
 if __name__ == "__main__":

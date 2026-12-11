@@ -52,7 +52,7 @@ Each model has an extra that installs what it needs. You'll find it in the **Ext
 The `all` extra doesn't include every model's dependencies, so install the extra for the model you serve.
 
 <Accordion title="PyTorch and Python versions">
-M\* works with PyTorch 2.10 to 2.12, and the `asr` extra pins PyTorch 2.10. On PyTorch 2.10, install torchvision and torchaudio from the same PyTorch wheel index, then run `uv pip install "torchcodec==0.10.*"` for media decoding.
+M\* works with PyTorch 2.14, the version vLLM runs. Its CUDA builds are for CUDA 12.6, 13.0 and 13.2, and only the CUDA 13 builds run on Blackwell GPUs, which takes an r580 or newer driver. Media decoding needs torchcodec 1.0 or newer: earlier releases load only next to the PyTorch they were built for.
 
 Two models depend on the Python version. Kokoro turns text into phonemes with a package that needs Python 3.12, so on 3.13 and later it only accepts phonemes from the caller. Waypoint runs on Python 3.14 without `tensordict`, which only its parity tests use.
 
@@ -196,13 +196,15 @@ python -c 'import torch; print(torch.__version__, torch.version.cuda)'
 nvcc --version
 ```
 
-The usual cause is `--torch-backend=auto`, which picks PyTorch by driver. A driver that supports CUDA 13 gets a CUDA 13 PyTorch, even when `nvcc` reports 12.9. PyPI's PyTorch 2.12 wheel is a [CUDA 13.0 build](https://dev-discuss.pytorch.org/t/introducing-cuda-13-2-and-deprecating-cuda-12-8-release-2-12/3337) too. Reinstall into a fresh environment and name the backend, for example `uv pip install --torch-backend=cu129 'mstar-ai[bagel]'`. If you have more than one toolkit, set `CUDA_HOME` to the one that matches.
+The usual cause is `--torch-backend=auto`, which picks PyTorch by driver. A driver that supports CUDA 13 gets a CUDA 13 PyTorch, even when `nvcc` reports 12.9. PyPI's PyTorch 2.14 wheel is a CUDA 13.0 build too. Install a CUDA 13 toolkit, or, on a GPU older than Blackwell, reinstall into a fresh environment with PyTorch's CUDA 12 build: `uv pip install --torch-backend=cu126 'mstar-ai[bagel]'`. If you have more than one toolkit, set `CUDA_HOME` to the one that matches.
+
+FlashInfer's kernels compile on first use too. `flashinfer download-kernels` installs prebuilt ones for your FlashInfer and CUDA versions, which skips most of those builds. They come as the `flashinfer-cubin` and `flashinfer-jit-cache` wheels, which aren't on PyPI.
 </Accordion>
 
 <Accordion title="FlashAttention won't install or import" id="flash-attention">
-A FlashAttention wheel has to match your Python, PyTorch, CUDA version and platform. An undefined-symbol error at import usually means the wheel was built for another PyTorch or CUDA. On PyTorch 2.10 with CUDA 13, install the matching wheel [by its direct URL](/models/lingbot-world#lingbot-install), because `--find-links` can pick a CUDA 13 build on a CUDA 12 system.
+A FlashAttention wheel has to match your Python, PyTorch, CUDA version and platform. An undefined-symbol error at import usually means the wheel was built for another PyTorch or CUDA. FlashAttention publishes no wheel for PyTorch 2.11 or later, so build it from source.
 
-To build it from source on Hopper, build against your local PyTorch and for Hopper only. With CUDA 12.8 or newer, 2.8.3 [also builds the Blackwell targets](https://github.com/Dao-AILab/flash-attention/blob/v2.8.3/setup.py#L186-L191) by default, and their backward kernels [can crash nvcc](https://github.com/Dao-AILab/flash-attention/issues/2361):
+To build it on Hopper, build against your local PyTorch and for Hopper only. With CUDA 12.8 or newer, 2.8.3 [also builds the Blackwell targets](https://github.com/Dao-AILab/flash-attention/blob/v2.8.3/setup.py#L186-L191) by default, and their backward kernels [can crash nvcc](https://github.com/Dao-AILab/flash-attention/issues/2361):
 
 ```bash
 uv pip install psutil
