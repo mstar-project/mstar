@@ -161,18 +161,30 @@ class DSAManager(Resource):
                              f"{sparse_mla.MAX_ROWS} rows; cap the node's prefill ladder there")
         for spec in slots:
             self._cg_buffer(spec.bucket, spec.slot)
-        if self._device.type == "cuda" and slots:
-            # the pinned slots all graph plans share, at the largest bucket's size before any
-            # plan takes a view of them: capture goes by batch size first, so a decode plan
-            # comes before a long one-request prefill would have grown them
-            need = max(spec.num_tokens for spec in slots) * self._sparse_width
-            if self._planned_slots is None or self._planned_slots.numel() < need:
-                self._planned_slots = torch.zeros(need, dtype=torch.int32, pin_memory=True)
+        # the pinned slots all graph plans share, at the largest planning bucket's size before
+        # any plan takes a view of them: capture goes by batch size first, so a decode plan
+        # comes before a long one-request prefill would have grown them
+        planned = [spec.num_tokens for spec in slots
+                   if any(self._graph_plans_sparse(walk, spec.num_tokens) for walk in spec.walks)]
+        need = max(planned, default=0) * self._sparse_width
+        if need and (self._planned_slots is None or self._planned_slots.numel() < need):
+            self._planned_slots = torch.zeros(need, dtype=torch.int32, pin_memory=True)
 
     @property
     def _sparse_width(self) -> int:
         """Slots a row's sparse plan attends: its top pools' tokens and its tail."""
         return self.config.topk + self.config.kpool - 1
+
+    def _graph_selects(self, walk: str, rows: int) -> bool:
+        """Whether a captured step of ``rows`` rows on ``walk`` selects top pools: a decode
+        row may sit anywhere in the serving window, a captured prefill's within its bucket."""
+        return walk != "prefill" or rows > self.config.topk
+
+    def _graph_plans_sparse(self, walk: str, rows: int) -> bool:
+        """Whether that step has a sparse plan (``_graph_plan``): when it selects, and always
+        without ``dense_below_topk``."""
+        return self._device.type == "cuda" and (
+            self._graph_selects(walk, rows) or not self.config.dense_below_topk)
 
     def seal_capture_buffers(self) -> None:
         # a workspace a plan outgrew would move, and a captured graph holds its address
@@ -241,10 +253,11 @@ class DSAManager(Resource):
                 if pos and max(pos) >= rows:
                     raise RuntimeError(f"a captured prefill row sits at {max(pos)}, past its "
                                        f"{rows}-token bucket")
-                max_pools, needs_selection = rows // kpool, rows > topk
+                max_pools = rows // kpool
             else:
-                max_pools, needs_selection = self.kv_rows // kpool, True
-            if (needs_selection or not self.config.dense_below_topk) and self._device.type == "cuda":
+                max_pools = self.kv_rows // kpool
+            needs_selection = self._graph_selects(walk, rows)
+            if self._graph_plans_sparse(walk, rows):
                 sparse_plan = self._graph_plan(walk, step_ctx.slot, rows,
                                                attn_lens(pos, topk, kpool))
         return DSAContext(
