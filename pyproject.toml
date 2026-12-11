@@ -39,9 +39,10 @@ dependencies = [
     "msgpack",
     "python-multipart>=0.0.31",
     "requests",
-    # vLLM's torch, so the Triton kernels M* shares with vLLM build with the same Triton (3.8).
-    # Triton 3.7.1, which torch 2.12.1 and 2.13 pin, miscompiles a reduction over a reshaped
-    # block in one- and two-warp programs.
+    # 2.14 for its Triton, 3.8: Triton 3.7.1, which torch 2.12.1 and 2.13 pin, miscompiles a
+    # reduction over a permuted, reshaped block in one- and two-warp programs, giving wrong
+    # results without an error. Below 2.15, which drops the CUDA 12.6 and 13.0 builds, moves to
+    # Triton 3.9 and makes the rewritten NCCL backend the default: a move of its own.
     "torch>=2.14.0,<2.15",
     "torchvision>=0.29.0",
     # torchaudio's last minor, which loads and runs its compiled ops beside torch 2.14. PyTorch's
