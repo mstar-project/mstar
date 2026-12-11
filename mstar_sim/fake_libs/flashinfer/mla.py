@@ -160,6 +160,10 @@ class BatchMLAPagedAttentionWrapper:
             raise gpu_error(ValueError("split q tensors must have rank 3."))
         if q_nope.shape[:-1] != q_pe.shape[:-1]:
             raise gpu_error(ValueError("split q tensor shapes must match before the last axis."))
+        for leaf, name in ((q_nope, "q_nope"), (q_pe, "q_pe")):
+            if leaf.dtype != self._cached_q_data_type:
+                raise gpu_error(ValueError(f"{name}.dtype={leaf.dtype} does not match the planned "
+                                           f"q_data_type={self._cached_q_data_type}."))
         if (q_nope.shape[-1], q_pe.shape[-1]) != (self._head_dim_ckv, self._head_dim_kpe):
             raise gpu_error(ValueError("split q last dimensions do not match planned widths."))
         if tuple(q_nope.shape[:2]) != self._planned_query_shape:

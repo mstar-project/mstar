@@ -196,23 +196,32 @@ def test_scaled_mm_takes_the_scales_and_operands_its_recipe_does():
         rowwise = F.ScalingType.RowWise.value
         refused(a, w, [torch.empty(128, 1, device="cuda")], [rowwise], [torch.empty(256, device="cuda")], [rowwise],
                 "208 torch.float32 elements")
-        # scales right for the recipe, operands not: bf16, packed fp4 under tensorwise, fp8 under NVFP4
+        # scales right for the recipe, operands not: bf16, two e5m2, packed fp4 under tensorwise,
+        # fp8 under NVFP4. Operands too large to keep values are value-less and meet only the
+        # meta; small kept ones would go to torch's CPU kernel, which has checks of its own.
         one, tensorwise = torch.ones((), device="cuda"), F.ScalingType.TensorWise.value
-        bf16 = torch.empty(16, 16, dtype=torch.bfloat16, device="cuda")
-        refused(bf16, bf16, [one], [tensorwise], [one], [tensorwise], "fp8 or fp4")
-        packed = torch.empty(128, 64, dtype=fp4, device="cuda")
+
+        def square(dtype, k=128):
+            return torch.empty(128, k, dtype=dtype, device="cuda")
+
+        refused(square(torch.bfloat16), square(torch.bfloat16).t(), [one], [tensorwise], [one], [tensorwise],
+                "fp8 or fp4")
+        e5m2 = square(torch.float8_e5m2)
+        refused(e5m2, e5m2.t(), [one], [tensorwise], [one], [tensorwise], "two Float8_e5m2 matrices")
+        packed = square(fp4, k=64)
         refused(packed, packed.t(), [one], [tensorwise], [one], [tensorwise], "take float8 operands")
         nvfp4, e4m3 = F.ScalingType.BlockWise1x16.value, torch.float8_e4m3fn
-        square = torch.empty(128, 128, dtype=fp8, device="cuda")
         nv_scale = torch.empty(128 * 8, dtype=e4m3, device="cuda")
-        refused(square, square.t(), [nv_scale], [nvfp4], [nv_scale], [nvfp4], "take float4 (packed 2x) operands")
+        refused(square(fp8), square(fp8).t(), [nv_scale], [nvfp4], [nv_scale], [nvfp4],
+                "take float4 (packed 2x) operands")
         print("ok")
     """)
 
 
 def test_flashinfers_mla_wrapper_refuses_as_post1_does():
     """FlashInfer 0.7.6.post1's MLA plan counts a workspace's bytes before its first 16-byte
-    boundary against the partials, and its run checks ``q_pe`` against ``q_nope``."""
+    boundary against the partials, and its run checks ``q_pe`` against ``q_nope`` and the
+    planned query dtype."""
     run_sim("""
         import torch, flashinfer
         i32 = dict(dtype=torch.int32)
@@ -238,11 +247,13 @@ def test_flashinfers_mla_wrapper_refuses_as_post1_does():
         assert short(base[start + 1:start + 1 + need]) == need + 15
         q_nope = torch.empty(1, 16, 512, dtype=torch.bfloat16, device="cuda")
         ckv, kpe = (torch.empty(1, 1, d, dtype=torch.bfloat16, device="cuda") for d in (512, 64))
-        try:
-            w.run(q_nope, torch.empty(2, 16, 64, dtype=torch.bfloat16, device="cuda"), ckv, kpe)
-            raise SystemExit("a q_pe of other rows than q_nope's was accepted")
-        except ValueError as e:
-            assert "must match before the last axis" in str(e), e
+        for rows, dtype, why in ((2, torch.bfloat16, "must match before the last axis"),
+                                 (1, torch.float32, "q_pe.dtype=torch.float32 does not match the planned")):
+            try:
+                w.run(q_nope, torch.empty(rows, 16, 64, dtype=dtype, device="cuda"), ckv, kpe)
+                raise SystemExit(f"a q_pe of {rows} {dtype} rows was accepted")
+            except ValueError as e:
+                assert why in str(e), e
         print("ok")
     """)
 
