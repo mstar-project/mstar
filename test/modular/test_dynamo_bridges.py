@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from mstar.api_server.errors import APIError
 from mstar.api_server.openai.adapters import ADAPTER_REGISTRY, Qwen3_5Adapter
 from mstar.api_server.openai.protocol import ImageGenerationRequest, SpeechRequest, VideoGenerationRequest
 from mstar.integrations.dynamo.bridges import (
@@ -754,11 +755,10 @@ def test_a_request_submit_request_refuses_is_a_400_with_its_text(tmp_path):
 def test_submit_request_s_400_http_exception_is_a_refusal(tmp_path, status, refused):
     """``submit_request`` raises an ``HTTPException`` for an unknown LoRA adapter (400),
     a request id in use (409) and a failed engine (503); only the 400 is the client's."""
-    from fastapi import HTTPException
     server = _FakeRealtimeServer([], tmp_path)
 
     def refuse(**kwargs):
-        raise HTTPException(status_code=status, detail="unknown LoRA adapter 'x'")
+        raise APIError(status, "unknown LoRA adapter 'x'")
     server.submit_request = refuse
     bridge = RequestBridge(server, ADAPTER_REGISTRY["ltx2_5"], "ltx2_5")
 
@@ -1467,9 +1467,9 @@ def test_the_worker_counts_each_node_s_replicas_before_it_serves(monkeypatch):
 
 
 class _TranscriptionServer:
-    """Seam double for the native route's ``create_transcription``: records
-    submits and releases, answers every window with ``chunks``, and polls the
-    disconnect check as ``collect_results`` does."""
+    """Seam double for ``transcription_driver``'s API server: records submits and
+    releases, answers every window with ``chunks`` (text, or a chunk as is), and
+    polls the disconnect check as ``collect_results`` does."""
 
     def __init__(self, chunks, upload_dir, collect_error=None):
         self.chunks = chunks
@@ -1490,7 +1490,8 @@ class _TranscriptionServer:
         if raw_request is not None and await raw_request.is_disconnected():
             self.released.append(request_id)
             return []
-        return [SimpleNamespace(modality="text", data=c.encode(), metadata={}) for c in self.chunks]
+        return [SimpleNamespace(modality="text", data=c.encode(), metadata={}) if isinstance(c, str) else c
+                for c in self.chunks]
 
     def release_request(self, request_id):
         self.released.append(request_id)
@@ -1545,7 +1546,7 @@ def test_a_verbose_json_transcription_carries_language_segments_and_usage(tmp_pa
     assert [(s["start"], s["end"], s["text"]) for s in body["segments"]] == [
         (0.0, 0.8, "Hallo"), (0.8, 1.4, "Welt"),
     ]
-    assert body["words"] == []
+    assert body["words"] == []  # the stub's text carries no word timings
     assert body["usage"]["type"] == "duration"
     assert server.submitted[0]["model_kwargs"]["timestamps"] == "word"
 
@@ -1554,9 +1555,10 @@ def test_a_verbose_json_transcription_carries_language_segments_and_usage(tmp_pa
     ({"audio_b64": None}, "transcription request has no 'audio_b64'"),
     ({"audio_b64": "not base64!"}, "'audio_b64' is not base64"),
     ({"audio_b64": "===="}, "'audio_b64' is not base64"),
+    ({"audio_b64": "  \n"}, "audio/transcriptions received an empty 'file'"),
     ({"response_format": "srt"}, "response_format must be one of ['json', 'verbose_json']; got 'srt'"),
     ({"temperature": "hot"}, "temperature"),
-], ids=["no-audio", "not-base64", "padding-only", "srt", "temperature"])
+], ids=["no-audio", "not-base64", "padding-only", "whitespace-only", "srt", "temperature"])
 def test_a_transcription_refused_before_submit_is_a_400_with_its_text(tmp_path, fields, message):
     server = _TranscriptionServer(["hi"], tmp_path)
     with pytest.raises(_BadRequestError) as refused:
@@ -1566,9 +1568,7 @@ def test_a_transcription_refused_before_submit_is_a_400_with_its_text(tmp_path, 
 
 
 def test_an_engine_s_400_on_a_transcription_keeps_its_text(tmp_path):
-    from fastapi import HTTPException
-
-    refusal = HTTPException(status_code=400, detail="Prompt too long: read /srv/mstar/uploads/a_speech.wav")
+    refusal = APIError(400, "Prompt too long: read /srv/mstar/uploads/a_speech.wav")
     server = _TranscriptionServer([], tmp_path, collect_error=refusal)
     with pytest.raises(_BadRequestError) as refused:
         _transcribe(server)
@@ -1577,26 +1577,36 @@ def test_an_engine_s_400_on_a_transcription_keeps_its_text(tmp_path):
 
 
 def test_a_server_error_on_a_transcription_stays_private(tmp_path):
-    from fastapi import HTTPException
-
-    timed_out = HTTPException(status_code=500, detail="Request timed out")
+    timed_out = APIError(500, "Request timed out")
     server = _TranscriptionServer([], tmp_path, collect_error=timed_out)
-    with pytest.raises(HTTPException) as failed:
+    with pytest.raises(APIError) as failed:
         _transcribe(server)
     assert not isinstance(failed.value, _BadRequestError)
     assert _no_files_left(server)
 
 
+@pytest.mark.parametrize("status,refused", [(400, True), (500, False)])
+def test_an_engine_s_error_chunk_on_a_transcription(tmp_path, status, refused):
+    """An error chunk among a window's results: a 400 keeps its text, any other is the server's."""
+    server = _TranscriptionServer([_error_chunk("preprocessing failed: /srv/mstar/a.wav", status)], tmp_path)
+    with pytest.raises(Exception) as failed:
+        _transcribe(server)
+    assert isinstance(failed.value, _BadRequestError) == refused
+    if refused:
+        assert str(failed.value) == "preprocessing failed: a.wav"
+    assert server.submitted and _no_files_left(server)
+
+
 def test_an_upload_over_the_duration_limit_is_a_400_with_its_text(tmp_path, monkeypatch):
     """A 413 on the native route; Dynamo shows the text of a 400 only."""
-    from mstar.api_server.openai import serving_transcriptions
+    from mstar.api_server.openai import audio_windows
 
     path = tmp_path / "probe.wav"
     path.write_bytes(base64.b64decode(_wav_upload()))
-    if serving_transcriptions.audio_duration_seconds(str(path)) is None:
+    if audio_windows.audio_duration_seconds(str(path)) is None:
         pytest.skip("reading an upload's duration needs soundfile or torchcodec")
     path.unlink()
-    monkeypatch.setattr(serving_transcriptions, "MAX_DURATION_SECONDS", 0.5)
+    monkeypatch.setattr(audio_windows, "MAX_DURATION_SECONDS", 0.5)
     server = _TranscriptionServer(["hi"], tmp_path)
     with pytest.raises(_BadRequestError) as refused:
         _transcribe(server)
@@ -1618,26 +1628,25 @@ def test_a_window_submit_request_refuses_is_a_400_with_its_text(tmp_path):
 
 
 def test_a_window_submit_request_s_409_stays_private(tmp_path):
-    from fastapi import HTTPException
-
     server = _TranscriptionServer(["hi"], tmp_path)
 
     def refuse(**kwargs):
-        raise HTTPException(status_code=409, detail="request id in use")
+        raise APIError(409, "request id in use")
     server.submit_request = refuse
-    with pytest.raises(HTTPException) as failed:
+    with pytest.raises(APIError) as failed:
         _transcribe(server)
     assert not isinstance(failed.value, _BadRequestError)
+    assert _no_files_left(server)
 
 
 def test_a_value_error_from_the_route_is_a_400_as_on_the_native_route(tmp_path, monkeypatch):
     """``exception_status_text`` answers a ``ValueError`` with a 400 and its text, server
     paths cut to base names; a bare one would reach the client as "Invalid request"."""
-    from mstar.api_server.openai import serving_transcriptions
+    from mstar.api_server.openai import transcription_driver
 
     def refuse(*args, **kwargs):
         raise ValueError("bad window in /srv/mstar/uploads/x_w0001.wav")
-    monkeypatch.setattr(serving_transcriptions, "merge_windows", refuse)
+    monkeypatch.setattr(transcription_driver, "merge_windows", refuse)
     server = _TranscriptionServer(["<|en|>", " Hello"], tmp_path)
     with pytest.raises(_BadRequestError) as refused:
         _transcribe(server)
@@ -1655,14 +1664,14 @@ def test_uploads_share_the_server_s_window_budget(tmp_path):
     assert server.window_share is share and share.uploads == 0
 
 
-def test_a_long_upload_is_windowed_and_every_window_released(tmp_path):
+def test_a_long_upload_is_windowed_and_its_files_deleted(tmp_path):
     """Whisper hears 30 s: a 70 s upload goes to the engine as windows, whose texts are
     joined and whose files are deleted."""
-    from mstar.api_server.openai import serving_transcriptions
+    from mstar.api_server.openai import audio_windows
 
     path = tmp_path / "probe.wav"
     path.write_bytes(base64.b64decode(_wav_upload()))
-    if serving_transcriptions.audio_duration_seconds(str(path)) is None:
+    if audio_windows.audio_duration_seconds(str(path)) is None:
         pytest.skip("windowing an upload needs soundfile or torchcodec")
     path.unlink()
     server = _TranscriptionServer(["<|en|>", " part"], tmp_path)
@@ -1676,9 +1685,30 @@ def test_a_long_upload_is_windowed_and_every_window_released(tmp_path):
 
 def test_a_transcription_whose_client_left_releases_its_window_and_cleans_up(tmp_path):
     ctx = _Ctx()
-    ctx.stopped = True
     server = _TranscriptionServer(["<|en|>", " Hello"], tmp_path)
+    submit = server.submit_request
+
+    def submit_then_leave(**kwargs):
+        ctx.stopped = True  # the client leaves once its window is queued
+        return submit(**kwargs)
+    server.submit_request = submit_then_leave
     with pytest.raises(RuntimeError, match="request cancelled"):
         _transcribe(server, context=ctx)
     assert server.released == [server.submitted[0]["request_id"]]
     assert _no_files_left(server)
+
+
+def test_a_transcription_whose_client_left_while_it_was_planned_submits_nothing(tmp_path, monkeypatch):
+    from mstar.api_server.openai import transcription_driver
+
+    ctx = _Ctx()
+    check_planned = transcription_driver.check_planned
+
+    async def leave_while_planned(planner):
+        ctx.stopped = True
+        await check_planned(planner)
+    monkeypatch.setattr(transcription_driver, "check_planned", leave_while_planned)
+    server = _TranscriptionServer(["hi"], tmp_path)
+    with pytest.raises(RuntimeError, match="request cancelled"):
+        _transcribe(server, context=ctx)
+    assert not server.submitted and _no_files_left(server)

@@ -21,7 +21,12 @@ pytest.importorskip("httpx")
 from fastapi import FastAPI  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
-from mstar.api_server.openai import adapters, serving_transcriptions  # noqa: E402
+from mstar.api_server.openai import (  # noqa: E402
+    adapters,
+    audio_windows,
+    serving_transcriptions,
+    transcription_driver,
+)
 from mstar.api_server.openai.protocol import TranscriptionRequest  # noqa: E402
 
 
@@ -92,7 +97,7 @@ def _text(*parts):
 @pytest.mark.parametrize("started", [False, True], ids=["unstarted", "collecting"])
 def test_cancelled_window_releases_only_windows_not_already_collected(started):
     stub = _StubAPI()
-    window = serving_transcriptions.Window("window.wav", 0, 1, request_id="current")
+    window = audio_windows.Window("window.wav", 0, 1, request_id="current")
     inflight = {"current", "unread"}
 
     async def cancel():
@@ -107,7 +112,7 @@ def test_cancelled_window_releases_only_windows_not_already_collected(started):
                 raise
 
         stub.collect_results = collect
-        task = asyncio.create_task(serving_transcriptions._collect(stub, window, inflight))
+        task = asyncio.create_task(transcription_driver._collect(stub, window, inflight))
         if started:
             await waiting.wait()
         task.cancel()
@@ -116,7 +121,7 @@ def test_cancelled_window_releases_only_windows_not_already_collected(started):
 
     asyncio.run(cancel())
     assert inflight == ({"unread"} if started else {"current", "unread"})
-    serving_transcriptions._release(stub, inflight)
+    transcription_driver._release(stub, inflight)
     assert sorted(stub.released) == ["current", "unread"]
     assert not inflight
 
@@ -138,7 +143,7 @@ def _can_read_audio_duration() -> bool:
     with tempfile.NamedTemporaryFile(suffix=".wav") as f:
         f.write(_wav_bytes(1))
         f.flush()
-        return serving_transcriptions.audio_duration_seconds(f.name) is not None
+        return audio_windows.audio_duration_seconds(f.name) is not None
 
 
 # Long-form windowing reads the upload's duration with soundfile or torchcodec;
@@ -260,7 +265,7 @@ def test_srt_and_vtt_rendering():
 
 
 def test_save_upload_keeps_extension_and_drops_directories(tmp_path):
-    path = serving_transcriptions.save_upload(b"x", "../../evil.flac", tmp_path)
+    path = transcription_driver.save_upload(b"x", "../../evil.flac", tmp_path)
     assert Path(path).parent == tmp_path and path.endswith("_evil.flac")
     assert Path(path).read_bytes() == b"x"
 
@@ -384,7 +389,7 @@ def test_transcription_stream_reports_an_unexpected_error_in_band(client_and_stu
         def fixed(self):
             raise OSError("disk full")
 
-        monkeypatch.setattr(serving_transcriptions.WindowPlanner, "fixed", fixed)
+        monkeypatch.setattr(audio_windows.WindowPlanner, "fixed", fixed)
     else:
         async def iter_result_chunks(request_id):
             yield _Chunk("text", b" Hello")
@@ -398,6 +403,22 @@ def test_transcription_stream_reports_an_unexpected_error_in_band(client_and_stu
     ) as r:
         lines = [ln for ln in r.iter_lines() if ln.startswith("data:")]
     assert json.loads(lines[-2][len("data: "):])["error"]["code"] == 500
+    assert lines[-1] == "data: [DONE]"
+
+
+@requires_audio_duration
+def test_a_sequential_stream_reports_an_engine_refusal_in_band(client_and_stub):
+    """A sequential window's error chunk ends the stream with its status and text."""
+    client, stub = client_and_stub
+    stub.next_chunks = [_Chunk("error", b"bad language", {"status": 400})]
+    with client.stream(
+        "POST", "/v1/audio/transcriptions",
+        data={"model": "whisper_large", "stream": "true", "long_form": "sequential"},
+        files={"file": ("long.wav", _wav_bytes(61), "audio/wav")},
+    ) as r:
+        lines = [ln for ln in r.iter_lines() if ln.startswith("data:")]
+    error = json.loads(lines[-2][len("data: "):])["error"]
+    assert (error["code"], error["message"]) == (400, "bad language")
     assert lines[-1] == "data: [DONE]"
 
 
@@ -451,13 +472,13 @@ def test_plan_windows_cuts_only_bounded_models(tmp_path):
 
     path = tmp_path / "long.wav"
     sf.write(path, np.zeros(16_000 * 75, dtype="float32"), 16_000)
-    whole = serving_transcriptions.plan_windows(str(path), None, tmp_path)
+    whole = audio_windows.plan_windows(str(path), None, tmp_path)
     assert len(whole) == 1 and whole[0].path == str(path) and whole[0].duration == pytest.approx(75.0)
-    windows = serving_transcriptions.plan_windows(str(path), 30.0, tmp_path)
+    windows = audio_windows.plan_windows(str(path), 30.0, tmp_path)
     assert [w.offset for w in windows] == [0.0, 30.0, 60.0]
     assert [round(w.duration, 3) for w in windows] == [30.0, 30.0, 15.0]
     assert all(Path(w.path).exists() for w in windows)
-    short = serving_transcriptions.plan_windows(str(path), 80.0, tmp_path)
+    short = audio_windows.plan_windows(str(path), 80.0, tmp_path)
     assert len(short) == 1
 
 
@@ -468,7 +489,7 @@ def test_higgs_audio_windows_a_long_upload(tmp_path):
 
     path = tmp_path / "long.wav"
     sf.write(path, np.zeros(16_000 * 45, dtype="float32"), 16_000)
-    assert len(serving_transcriptions.planner_for(adapters.HiggsAudioAdapter(), str(path), tmp_path).fixed()) > 1
+    assert len(transcription_driver.planner_for(adapters.HiggsAudioAdapter(), str(path), tmp_path).fixed()) > 1
 
 
 def test_plan_windows_drops_a_tail_too_short_to_hold_speech(tmp_path):
@@ -478,9 +499,9 @@ def test_plan_windows_drops_a_tail_too_short_to_hold_speech(tmp_path):
     path = tmp_path / "long.wav"
     # silence cuts at the boundary, leaving 10 ms that a model would refuse
     sf.write(path, np.zeros(16_000 * 60 + 160, dtype="float32"), 16_000)
-    windows = serving_transcriptions.plan_windows(str(path), 30.0, tmp_path)
+    windows = audio_windows.plan_windows(str(path), 30.0, tmp_path)
     assert [round(w.duration, 3) for w in windows] == [30.0, 30.0]
-    planner = serving_transcriptions.WindowPlanner(str(path), 30.0, tmp_path)
+    planner = audio_windows.WindowPlanner(str(path), 30.0, tmp_path)
     assert planner.done(60.0) and not planner.done(59.9)
 
 
@@ -491,10 +512,10 @@ def test_windows_without_timestamps_are_one_segment_each(adapter):
     the captions are timed to the windows."""
     req = TranscriptionRequest(model="higgs_audio", response_format="srt")
     windows = [
-        serving_transcriptions.Window(path="", offset=0.0, duration=30.0, raw_text="one"),
-        serving_transcriptions.Window(path="", offset=30.0, duration=15.0, raw_text="two"),
+        audio_windows.Window(path="", offset=0.0, duration=30.0, raw_text="one"),
+        audio_windows.Window(path="", offset=30.0, duration=15.0, raw_text="two"),
     ]
-    t = serving_transcriptions.merge_windows(windows, adapter, req)
+    t = transcription_driver.merge_windows(windows, adapter, req)
     assert t.text == "one two"
     assert [(s["start"], s["end"], s["text"]) for s in t.segments] == [(0.0, 30.0, "one"), (30.0, 45.0, "two")]
 
@@ -505,8 +526,8 @@ def test_cleanup_while_a_thread_cuts_leaves_no_files(tmp_path, monkeypatch):
 
     path = tmp_path / "long.wav"
     sf.write(path, np.zeros(16_000 * 75, dtype="float32"), 16_000)
-    planner = serving_transcriptions.WindowPlanner(str(path), 30.0, tmp_path)
-    write = serving_transcriptions.media_io.write_wav
+    planner = audio_windows.WindowPlanner(str(path), 30.0, tmp_path)
+    write = audio_windows.media_io.write_wav
 
     def disconnect_after_a_window(*args, **kwargs):
         # a client disconnect runs the request's cleanup while the thread cuts on
@@ -514,7 +535,7 @@ def test_cleanup_while_a_thread_cuts_leaves_no_files(tmp_path, monkeypatch):
         planner.cleanup()
         return out
 
-    monkeypatch.setattr(serving_transcriptions.media_io, "write_wav", disconnect_after_a_window)
+    monkeypatch.setattr(audio_windows.media_io, "write_wav", disconnect_after_a_window)
     with pytest.raises(RuntimeError):
         planner.fixed()
     assert not list(tmp_path.iterdir())
@@ -642,7 +663,7 @@ def test_client_gone_after_a_parallel_tail_releases_it_and_submits_nothing_more(
     monkeypatch.setattr(Request, "is_disconnected", is_disconnected)
     # window 0 stopped inside a segment, so it has a tail to decode
     # fewer than the upload's 20 windows, so some are left unsubmitted
-    monkeypatch.setattr(serving_transcriptions, "PARALLEL_INFLIGHT", 8)
+    monkeypatch.setattr(transcription_driver, "PARALLEL_INFLIGHT", 8)
     stub.queued_chunks = [_text("<|en|>", "<|0.00|>", " One.", "<|20.00|>", "<|20.40|>", " cut off")]
     stub.queued_chunks += [_text("<|0.00|>", f" w{i}.", "<|29.00|>") for i in range(1, 30)]
     r = _post(client, {"model": "whisper_large", "long_form": "parallel", "language": "en",
@@ -805,8 +826,8 @@ def test_short_seek_or_no_closed_segment_takes_the_whole_window(client_and_stub)
 def test_repetitive_window_first_drops_the_prompt_then_warms_up(client_and_stub):
     client, stub = client_and_stub
     loop = " the apostle and" * 60
-    assert serving_transcriptions.compression_ratio(loop) > 2.4
-    assert serving_transcriptions.compression_ratio("He hoped there would be stew for dinner.") < 2.4
+    assert transcription_driver.compression_ratio(loop) > 2.4
+    assert transcription_driver.compression_ratio("He hoped there would be stew for dinner.") < 2.4
     stub.queued_chunks = [
         _text("<|en|>", "<|0.00|>", " Hello there.", "<|20.00|>"),
         _text("<|0.00|>", loop, "<|29.00|>"),           # window 2: greedy with the prompt loops
@@ -928,9 +949,9 @@ def test_a_finished_tail_frees_its_place_in_the_share(client_and_stub, monkeypat
     """Tails are read as they land, so an upload whose windows all stop inside a
     segment keeps its share instead of falling back to one window at a time."""
     client, stub = client_and_stub
-    monkeypatch.setattr(serving_transcriptions, "PARALLEL_INFLIGHT", 4)
+    monkeypatch.setattr(transcription_driver, "PARALLEL_INFLIGHT", 4)
     tails, windows_out, seen = set(), [], []
-    real_tail, real_submit, collect = serving_transcriptions._tail, serving_transcriptions._submit, stub.collect_results
+    real_tail, real_submit, collect = transcription_driver._tail, transcription_driver._submit, stub.collect_results
 
     async def tail(*args):
         window = await real_tail(*args)
@@ -951,8 +972,8 @@ def test_a_finished_tail_frees_its_place_in_the_share(client_and_stub, monkeypat
         await asyncio.sleep(0)
         return await collect(request_id, raw_request)
 
-    monkeypatch.setattr(serving_transcriptions, "_tail", tail)
-    monkeypatch.setattr(serving_transcriptions, "_submit", submit)
+    monkeypatch.setattr(transcription_driver, "_tail", tail)
+    monkeypatch.setattr(transcription_driver, "_submit", submit)
     stub.collect_results = collect_window
     stub.next_chunks = _text("<|0.00|>", " Done.", "<|20.00|>", "<|20.40|>", " cut off")
     r = _post(client, {"model": "whisper_large", "long_form": "parallel", "language": "en",
@@ -993,7 +1014,7 @@ def test_a_failed_tail_fails_the_upload(client_and_stub):
 
 def test_parallel_bounds_windows_in_flight(client_and_stub, monkeypatch):
     client, stub = client_and_stub
-    monkeypatch.setattr(serving_transcriptions, "PARALLEL_INFLIGHT", 2)
+    monkeypatch.setattr(transcription_driver, "PARALLEL_INFLIGHT", 2)
     seen = []
     collect = stub.collect_results
 
@@ -1010,9 +1031,9 @@ def test_parallel_bounds_windows_in_flight(client_and_stub, monkeypatch):
 
 
 def test_uploads_split_the_concurrency_cap():
-    share = serving_transcriptions.WindowShare
-    assert share(cap=None, uploads=3).per_upload() == serving_transcriptions.PARALLEL_INFLIGHT
-    assert share(cap=64, uploads=1).per_upload() == serving_transcriptions.PARALLEL_INFLIGHT
+    share = transcription_driver.WindowShare
+    assert share(cap=None, uploads=3).per_upload() == transcription_driver.PARALLEL_INFLIGHT
+    assert share(cap=64, uploads=1).per_upload() == transcription_driver.PARALLEL_INFLIGHT
     assert share(cap=64, uploads=4).per_upload() == 16
     assert share(cap=64, uploads=100).per_upload() == 1
 
@@ -1023,7 +1044,7 @@ def test_an_upload_beside_another_keeps_its_half_of_the_cap(client_and_stub, str
     """Windows past the cap would wait in the conductor with their audio staged,
     so a second upload holds back the first's lookahead to its share."""
     client, stub = client_and_stub
-    stub.window_share = serving_transcriptions.WindowShare(cap=4, uploads=1)
+    stub.window_share = transcription_driver.WindowShare(cap=4, uploads=1)
     seen = []
     collect, chunks = stub.collect_results, stub.iter_result_chunks
 
@@ -1052,7 +1073,7 @@ def test_parallel_failure_releases_the_other_windows(client_and_stub):
     stub.queued_chunks = [[_Chunk("error", b"bad language", {"status": 400})], _text(" two"), _text(" three")]
 
     async def collect(request_id, raw_request=None):
-        return serving_transcriptions._text_of(stub._chunks[request_id]) and []
+        return transcription_driver._text_of(stub._chunks[request_id]) and []
 
     stub.collect_results = collect
     r = _post(client, {"model": "whisper_large", "long_form": "parallel"},
@@ -1088,7 +1109,7 @@ def test_undecodable_upload_is_a_400(client_and_stub, monkeypatch):
             raise RuntimeError("decode_av_frame: /src/torchcodec/_core/SingleStreamDecoder.cpp")
 
     # the header reads fine, the payload does not: libsndfile and FFmpeg both refuse it
-    monkeypatch.setattr(serving_transcriptions.media_io, "read_soundfile_capped", refuse)
+    monkeypatch.setattr(audio_windows.media_io, "read_soundfile_capped", refuse)
     decoders = types.SimpleNamespace(AudioDecoder=_Decoder)
     monkeypatch.setitem(sys.modules, "torchcodec", types.SimpleNamespace(decoders=decoders))
     monkeypatch.setitem(sys.modules, "torchcodec.decoders", decoders)
@@ -1104,7 +1125,7 @@ def test_undecodable_upload_is_a_400(client_and_stub, monkeypatch):
 @requires_audio_duration
 def test_upload_longer_than_the_cap_is_rejected(client_and_stub, monkeypatch):
     client, stub = client_and_stub
-    monkeypatch.setattr(serving_transcriptions, "MAX_DURATION_SECONDS", 60)
+    monkeypatch.setattr(audio_windows, "MAX_DURATION_SECONDS", 60)
     r = _post(client, {"model": "whisper_large"}, filename="long.wav", content=_wav_bytes(61))
     assert r.status_code == 413 and not stub.submits
     assert not list(stub.upload_dir.iterdir())
@@ -1119,7 +1140,7 @@ def test_client_gone_mid_long_form_stops_submitting(client_and_stub, monkeypatch
     from starlette.requests import Request
 
     # fewer than the upload's 20 windows, so some are left unsubmitted
-    monkeypatch.setattr(serving_transcriptions, "PARALLEL_INFLIGHT", 8)
+    monkeypatch.setattr(transcription_driver, "PARALLEL_INFLIGHT", 8)
     client, stub = client_and_stub
     gone = False
     collect = stub.collect_results

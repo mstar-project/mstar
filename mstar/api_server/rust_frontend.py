@@ -42,7 +42,7 @@ late is sent later as a ``chunk`` (modality ``late``) on the socket's
 ``notice`` route, its ``tag`` echoed in the metadata.
 
 A ``windows`` request is one operation on a transcription upload's
-``WindowPlanner`` (``serving_transcriptions``), kept here under the frontend's
+``WindowPlanner`` (``audio_windows``), kept here under the frontend's
 ``plan`` id: ``plan`` makes it (and decodes an upload that will be windowed),
 ``fixed``, ``at`` and ``cut`` cut windows, and ``close`` deletes the upload
 and its windows, with no reply. The model's own loader decodes the upload,
@@ -848,7 +848,7 @@ class RustFrontendBridge:
     def _windows(self, msg: dict) -> None:
         """One operation on a transcription upload's ``WindowPlanner``, off this
         loop since it decodes and writes. A failure is answered as the Python
-        route answers it: its status and message (an ``HTTPException``'s, or
+        route answers it: its status and message (an ``APIError``'s, or
         ``client_error_text``'s), and the exception's type for a stream's
         ``transcription failed (<type>)``."""
         try:
@@ -859,10 +859,7 @@ class RustFrontendBridge:
         reply = {"t": "windows", "rid": msg.get("rid"), "sub": msg.get("sub"), "data": b"", "metadata": {}}
 
         async def run() -> None:
-            from fastapi import HTTPException
-
-            from mstar.api_server import media_io
-            from mstar.api_server.openai import serving_transcriptions as st
+            from mstar.api_server.openai import audio_windows as aw
 
             if op is WindowOp.CLOSE:
                 planner = self._planners.pop(plan, None)
@@ -880,12 +877,12 @@ class RustFrontendBridge:
                     if not self._in_uploads(path):
                         raise RuntimeError(f"upload {path} is outside the upload directory")
                     planner = await asyncio.to_thread(
-                        st.WindowPlanner, str(path), msg["max_seconds"], Path(self.server.upload_dir),
+                        aw.WindowPlanner, str(path), msg["max_seconds"], Path(self.server.upload_dir),
                         balanced=bool(msg["balanced"]), search_seconds=msg["search_seconds"],
                         frame_seconds=msg["frame_seconds"], whole_seconds=msg["whole_seconds"],
                     )
                     self._planners[plan] = planner
-                    windows = await self._prepare(planner, plan, st, media_io)
+                    windows = await self._prepare(planner, plan)
                 else:
                     planner = self._planners[plan]
                     if op is WindowOp.FIXED:
@@ -900,7 +897,9 @@ class RustFrontendBridge:
                 }
             except Exception as exc:  # noqa: BLE001 — the request fails, the bridge goes on
                 status, detail = getattr(exc, "status_code", None), getattr(exc, "detail", None)
-                if isinstance(status, int) and detail is not None:
+                # a refusal that carries its status (check_planned's APIError): a stream shows its detail
+                http = isinstance(status, int) and detail is not None
+                if http:
                     message = str(detail)
                 else:
                     message, _ = client_error_text(
@@ -909,34 +908,21 @@ class RustFrontendBridge:
                         status = 400 if isinstance(exc, (ValueError, TypeError)) else 500
                 reply["metadata"] = {"error": {
                     "status": status, "message": message,
-                    "http": isinstance(exc, HTTPException), "type": type(exc).__name__,
+                    "http": http, "type": type(exc).__name__,
                 }}
             self._send(reply)
 
         self.loop.create_task(run())
 
-    async def _prepare(self, planner, plan, st, media_io) -> list:
-        """``create_transcription``'s checks on a new upload: past the cap by its
-        header, then decoded when it will be windowed; a refusal deletes it."""
-        from fastapi import HTTPException
+    async def _prepare(self, planner, plan) -> list:
+        """``transcription_driver.check_planned`` on a new upload; a refusal
+        forgets the plan, whose files it deleted."""
+        from mstar.api_server.openai import transcription_driver
 
-        def refuse(status: int, detail: str):
-            self._planners.pop(plan, None)
-            planner.cleanup()
-            return HTTPException(status_code=status, detail=detail)
-
-        if planner.duration is not None and planner.duration > st.MAX_DURATION_SECONDS:
-            raise refuse(413, f"audio is {planner.duration:.0f} s; the limit is {st.MAX_DURATION_SECONDS} s")
         try:
-            if planner.decodes:
-                await asyncio.to_thread(planner.prepare)
-        except media_io.AudioTooLongError:
-            raise refuse(413, f"audio is longer than the {st.MAX_DURATION_SECONDS} s limit") from None
-        except ValueError as exc:
-            raise refuse(400, str(exc)) from None
+            await transcription_driver.check_planned(planner)
         except BaseException:
             self._planners.pop(plan, None)
-            planner.cleanup()
             raise
         return []
 

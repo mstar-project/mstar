@@ -93,7 +93,7 @@ The worker loads the deployment as `mstar-serve` does, runs its `warmup_requests
 | `--gpus` | — | Use `CUDA_VISIBLE_DEVICES`. |
 | `-O`, `--compile-level` | — | Use `MSTAR_COMPILE_LEVEL`. |
 | `--config` | required | Path to the deployment YAML. |
-| `--model-path` | required | Local Hugging Face snapshot directory that Dynamo's frontend builds the model card from. |
+| `--model-path` | required | Local Hugging Face snapshot directory that Dynamo's frontend builds the model card from. Transcriptions need a `config.json` in it. Omnilingual ASR has no snapshot, so give it a directory whose `config.json` holds `{}`. |
 | `--served-model-name` | the config's `model` | Name the model registers under, which clients send as `model`. |
 | `--namespace`, `--component`, `--endpoint` | `mstar`, `backend`, `generate` | The Dynamo endpoint, `<namespace>.<component>.<endpoint>`. Video, transcription, realtime and tensor endpoints register on the same name with `_videos`, `_transcriptions`, `_realtime` or `_tensor` appended. |
 | `--tensor-comm-protocol` | `RDMA` | As on `mstar-serve`. |

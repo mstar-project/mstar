@@ -105,7 +105,7 @@ Request fields, the same on `/v1/audio/transcriptions` and in `/generate`'s `mod
 | `canary`, `canary_qwen` | `temperature` | Greedy unless above 0, when `top_p` and `top_k` apply. |
 | `canary`, `canary_qwen` | `max_output_tokens` | At most 1014 on Canary and 1024 on Canary-Qwen. A larger value is refused. |
 
-Behind the [Dynamo worker](/reference/cli#dynamo), only `language`, `prompt`, `response_format`, `temperature` and `timestamp_granularities` reach the model, so `target_language`, `task` and `punctuation` have no effect there.
+Behind the [Dynamo worker](/reference/cli#dynamo), only `language`, `prompt`, `response_format`, `temperature` and `timestamp_granularities` reach the model, so the other fields above, such as `target_language`, `task` and `punctuation`, have no effect there.
 
 Deployment `model_kwargs`:
 

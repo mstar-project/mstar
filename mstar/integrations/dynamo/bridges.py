@@ -29,8 +29,8 @@ the same per-model adapters the native ``/v1`` routes use, submitted via
   response by default, one response per rollout step when the
   request parameters ask for ``stream_rollout``.
 - transcriptions: Dynamo's ``NvCreateAudioTranscriptionRequest`` (the upload
-  as ``audio_b64``) served by the native route's ``create_transcription``,
-  so long uploads are windowed, limited and cleaned up as there; one
+  as ``audio_b64``) transcribed by ``transcription_driver``, as on the
+  native route, so long uploads are windowed, limited and cleaned up as there; one
   ``NvAudioTranscriptionResponse``-shaped dict (``json`` or
   ``verbose_json``) comes back, on its own endpoint.
 """
@@ -42,7 +42,6 @@ import base64
 import contextlib
 import dataclasses
 import importlib.util
-import json
 import logging
 import time
 import uuid
@@ -192,10 +191,11 @@ class _BadRequestError(*_PUBLIC_400_BASES):
 
 @contextlib.contextmanager
 def _refused_as_bad_request(statuses: tuple[int, ...] = (400,)):
-    """A ``ValueError`` or ``TypeError`` raised before a request is queued is the
-    client's: it is refused with its text, server paths cut to base names, as the
-    native routes refuse one (``exception_status_text``). So is a 400
-    ``HTTPException``, which ``submit_request`` raises for an unknown LoRA adapter."""
+    """A ``ValueError`` or ``TypeError`` is the client's: it is refused with its
+    text, server paths cut to base names, as the native routes refuse one
+    (``exception_status_text``). So is an exception carrying one of ``statuses``
+    (an ``HTTPException`` or ``APIError``): ``submit_request`` raises a 400 for
+    an unknown LoRA adapter, and a transcription a 400 or 413."""
     try:
         yield
     except _BadRequestError:
@@ -208,19 +208,10 @@ def _refused_as_bad_request(statuses: tuple[int, ...] = (400,)):
         logger.error("dynamo bridge TypeError refused as 400: %s", exc, exc_info=exc)
         raise _BadRequestError(scrub_paths(str(exc))) from exc
     except Exception as exc:
-        refusal = _http_refusal(exc, statuses)
-        if refusal is None:
+        if getattr(exc, "status_code", None) not in statuses:
             raise
-        raise refusal from exc
-
-
-def _http_refusal(exc: Exception, statuses: tuple[int, ...] = (400,)) -> _BadRequestError | None:
-    """``exc`` as a refusal when it carries one of ``statuses`` (an
-    ``HTTPException``), its detail with server paths cut to base names."""
-    if getattr(exc, "status_code", None) not in statuses:
-        return None
-    detail = getattr(exc, "detail", None)
-    return _BadRequestError(scrub_paths(str(exc if detail is None else detail)))
+        detail = getattr(exc, "detail", None)
+        raise _BadRequestError(scrub_paths(str(exc if detail is None else detail))) from exc
 
 
 def _error_chunk_error(chunk: ResultChunk) -> Exception:
@@ -512,24 +503,34 @@ class RequestBridge:
     async def transcriptions(self, request: dict, context=None):
         """Dedicated endpoint handler for ``/v1/audio/transcriptions``
         (``NvCreateAudioTranscriptionRequest`` in, one
-        ``NvAudioTranscriptionResponse`` out), served by the native route's
-        ``create_transcription``."""
-        from mstar.api_server.openai import serving_transcriptions
+        ``NvAudioTranscriptionResponse`` out), transcribed by
+        ``transcription_driver`` as on the native route."""
+        from mstar.api_server.openai import transcription_driver
 
         with _refused_as_bad_request():
             # off the event loop: an upload is up to 23 MiB of base64
             upload = await asyncio.to_thread(_transcription_upload, request)
-        # as the native route answers them (exception_status_text): a ValueError,
-        # TypeError or 4xx keeps its text; any other error is the server's
+        # a ValueError, TypeError, 400 or 413 keeps its text as a 400; anything
+        # else is the server's
         with _refused_as_bad_request(_TRANSCRIPTION_REFUSALS):
-            response = await serving_transcriptions.create_transcription(
-                self.server, self.served_model_name, self.adapter, upload.req,
-                upload.audio, upload.filename, raw_request=_ContextDisconnect(context),
+            planned = await transcription_driver.plan_upload(
+                self.server, self.adapter, upload.req, upload.audio, upload.filename,
+            )
+        req = upload.req
+        # the upload is saved: neither its base64 nor its bytes outlive planning
+        del request, upload
+        if _client_gone(context):
+            # it left while the upload was decoded and planned: nothing goes to the engine
+            planned.planner.cleanup()
+            raise RuntimeError("request cancelled")
+        with _refused_as_bad_request(_TRANSCRIPTION_REFUSALS):
+            result = await transcription_driver.run(
+                self.server, self.adapter, req, planned, raw_request=_ContextDisconnect(context),
             )
         if _client_gone(context):
             raise RuntimeError("request cancelled")
         # NvAudioTranscriptionResponse has no id, model or created, unlike the other routes' bodies
-        yield json.loads(response.body)
+        yield transcription_driver.response_body(result, req)
 
     # ------------------------------------------------------------------
 
@@ -540,7 +541,7 @@ class RequestBridge:
 # the formats Dynamo's route accepts; both come back as JSON
 _TRANSCRIPTION_FORMATS = ("json", "verbose_json")
 _TRANSCRIPTION_FIELDS = ("language", "prompt", "response_format", "temperature", "timestamp_granularities")
-# create_transcription's refusals: a 413 (an upload over the duration limit) keeps
+# transcription_driver's refusals: a 413 (an upload over the duration limit) keeps
 # its text as a 400, since Dynamo shows the text of no other status
 _TRANSCRIPTION_REFUSALS = (400, 413)
 
@@ -575,8 +576,8 @@ def _transcription_upload(request: dict) -> _TranscriptionUpload:
 
 
 class _ContextDisconnect:
-    """The ``is_disconnected`` that ``collect_results`` polls on a native
-    request, read off the Dynamo request context."""
+    """The ``is_disconnected`` that ``collect_results`` polls, read off the
+    Dynamo request context."""
 
     def __init__(self, context):
         self.context = context
