@@ -427,7 +427,7 @@ def test_a_headerless_upload_longer_than_the_clip_is_windowed(monkeypatch, clien
 
 
 def test_an_unknown_soundfile_length_is_not_a_duration(monkeypatch, tmp_path):
-    from mstar.api_server.openai.serving_transcriptions import audio_duration_seconds
+    from mstar.api_server.openai.audio_windows import audio_duration_seconds
 
     sf = _FakeSoundfile(120)
     sf.header_frames = 2**63 - 1  # libsndfile's value for "length not in the header"

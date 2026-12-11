@@ -93,9 +93,9 @@ The worker loads the deployment as `mstar-serve` does, runs its `warmup_requests
 | `--gpus` | — | Use `CUDA_VISIBLE_DEVICES`. |
 | `-O`, `--compile-level` | — | Use `MSTAR_COMPILE_LEVEL`. |
 | `--config` | required | Path to the deployment YAML. |
-| `--model-path` | required | Local Hugging Face snapshot directory that Dynamo's frontend builds the model card from. |
+| `--model-path` | required | Local Hugging Face snapshot directory that Dynamo's frontend builds the model card from. Transcriptions need a `config.json` in it. Omnilingual ASR has no snapshot, so give it a directory whose `config.json` holds `{}`. |
 | `--served-model-name` | the config's `model` | Name the model registers under, which clients send as `model`. |
-| `--namespace`, `--component`, `--endpoint` | `mstar`, `backend`, `generate` | The Dynamo endpoint, `<namespace>.<component>.<endpoint>`. Video, realtime and tensor endpoints register on the same name with `_videos`, `_realtime` or `_tensor` appended. |
+| `--namespace`, `--component`, `--endpoint` | `mstar`, `backend`, `generate` | The Dynamo endpoint, `<namespace>.<component>.<endpoint>`. Video, transcription, realtime and tensor endpoints register on the same name with `_videos`, `_transcriptions`, `_realtime` or `_tensor` appended. |
 | `--tensor-comm-protocol` | `RDMA` | As on `mstar-serve`. |
 | `--socket-path-prefix` | a new `/tmp/mstar_<user>_*` directory | ZMQ IPC socket prefix. The default directory is removed at exit. |
 | `--upload-dir` | `/tmp/mstar_uploads` | Temporary directory for uploaded media. |
@@ -103,4 +103,4 @@ The worker loads the deployment as `mstar-serve` does, runs its `warmup_requests
 | `--timeout` | `600` | Per-request timeout in seconds. |
 | `--log-level` | `INFO` | `DEBUG`, `INFO`, `WARNING` or `ERROR`. |
 
-Dynamo registers chat, speech, image, video and realtime routes, or the tensor interface for `pi05` and `vjepa2_ac`. Any other model, such as an ASR model or `command_a_plus`, exits after loading. The Dynamo frontend owns authentication. The openpi policy socket requires the standalone launcher. [Adapter coverage](/reference/http-api#openai-coverage) · [Authentication](/serving#api-key)
+Dynamo registers chat, speech, image, video, transcription and realtime routes, or the tensor interface for `pi05` and `vjepa2_ac`. Any other model, such as `command_a_plus`, exits after loading. Transcriptions answer `json` or `verbose_json`. They don't stream. The ai-dynamo 1.7 frontend accepts request bodies up to 23 MiB, or less when `DYN_HTTP_BODY_LIMIT_MB` is lower. It passes on only `language`, `prompt`, `response_format`, `temperature` and `timestamp_granularities`, so other transcription fields such as `task`, `target_language` and `window_seconds` have no effect. An upload over the duration limit is refused with a 400, not a 413. The Dynamo frontend owns authentication. The openpi policy socket requires the standalone launcher. [Adapter coverage](/reference/http-api#openai-coverage) · [Authentication](/serving#api-key)

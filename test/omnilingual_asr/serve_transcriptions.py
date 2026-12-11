@@ -54,7 +54,7 @@ def offline_windows(paths: list[str], checkpoint: str, tokenizer: str, size: str
     """What the server should return for over-40 s uploads: the route's own
     windows, each transcribed alone by the offline model, joined by a space."""
     from mstar.api_server.openai.adapters import OmnilingualASRAdapter
-    from mstar.api_server.openai.serving_transcriptions import planner_for
+    from mstar.api_server.openai.transcription_driver import planner_for
     from mstar.model.omnilingual_asr import audio, config, weight_loader
     from mstar.model.omnilingual_asr import tokenizer as tok_mod
     from mstar.model.omnilingual_asr.components.wav2vec2 import Wav2Vec2CTC

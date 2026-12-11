@@ -28,6 +28,11 @@ the same per-model adapters the native ``/v1`` routes use, submitted via
   same shape and returns predicted latent grids — one batched
   response by default, one response per rollout step when the
   request parameters ask for ``stream_rollout``.
+- transcriptions: Dynamo's ``NvCreateAudioTranscriptionRequest`` (the upload
+  as ``audio_b64``) transcribed by ``transcription_driver``, as on the
+  native route, so long uploads are windowed, limited and cleaned up as there; one
+  ``NvAudioTranscriptionResponse``-shaped dict (``json`` or
+  ``verbose_json``) comes back, on its own endpoint.
 """
 
 from __future__ import annotations
@@ -41,7 +46,7 @@ import logging
 import time
 import uuid
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 from mstar.api_server.openai._util import check_inline_result
 from mstar.api_server.openai.adapters import (
@@ -55,6 +60,7 @@ from mstar.api_server.openai.protocol import (
     ChatCompletionRequest,
     ImageGenerationRequest,
     SpeechRequest,
+    TranscriptionRequest,
     VideoGenerationRequest,
 )
 from mstar.api_server.openai.serving_images import image_count
@@ -184,11 +190,12 @@ class _BadRequestError(*_PUBLIC_400_BASES):
 
 
 @contextlib.contextmanager
-def _refused_as_bad_request():
-    """A ``ValueError`` or ``TypeError`` raised before a request is queued is the
-    client's: it is refused with its text, server paths cut to base names, as the
-    native routes refuse one (``exception_status_text``). So is a 400
-    ``HTTPException``, which ``submit_request`` raises for an unknown LoRA adapter."""
+def _refused_as_bad_request(statuses: tuple[int, ...] = (400,)):
+    """A ``ValueError`` or ``TypeError`` is the client's: it is refused with its
+    text, server paths cut to base names, as the native routes refuse one
+    (``exception_status_text``). So is an exception carrying one of ``statuses``
+    (an ``HTTPException`` or ``APIError``): ``submit_request`` raises a 400 for
+    an unknown LoRA adapter, and a transcription a 400 or 413."""
     try:
         yield
     except _BadRequestError:
@@ -201,7 +208,7 @@ def _refused_as_bad_request():
         logger.error("dynamo bridge TypeError refused as 400: %s", exc, exc_info=exc)
         raise _BadRequestError(scrub_paths(str(exc))) from exc
     except Exception as exc:
-        if getattr(exc, "status_code", None) != 400:
+        if getattr(exc, "status_code", None) not in statuses:
             raise
         detail = getattr(exc, "detail", None)
         raise _BadRequestError(scrub_paths(str(exc if detail is None else detail))) from exc
@@ -490,9 +497,93 @@ class RequestBridge:
         }
 
     # ------------------------------------------------------------------
+    # transcriptions
+    # ------------------------------------------------------------------
+
+    async def transcriptions(self, request: dict, context=None):
+        """Dedicated endpoint handler for ``/v1/audio/transcriptions``
+        (``NvCreateAudioTranscriptionRequest`` in, one
+        ``NvAudioTranscriptionResponse`` out), transcribed by
+        ``transcription_driver`` as on the native route."""
+        from mstar.api_server.openai import transcription_driver
+
+        with _refused_as_bad_request():
+            # off the event loop: an upload is up to 23 MiB of base64
+            upload = await asyncio.to_thread(_transcription_upload, request)
+        # a ValueError, TypeError, 400 or 413 keeps its text as a 400; anything
+        # else is the server's
+        with _refused_as_bad_request(_TRANSCRIPTION_REFUSALS):
+            planned = await transcription_driver.plan_upload(
+                self.server, self.adapter, upload.req, upload.audio, upload.filename,
+            )
+        req = upload.req
+        # the upload is saved: neither its base64 nor its bytes outlive planning
+        del request, upload
+        if _client_gone(context):
+            # it left while the upload was decoded and planned: nothing goes to the engine
+            planned.planner.cleanup()
+            raise RuntimeError("request cancelled")
+        with _refused_as_bad_request(_TRANSCRIPTION_REFUSALS):
+            result = await transcription_driver.run(
+                self.server, self.adapter, req, planned, raw_request=_ContextDisconnect(context),
+            )
+        if _client_gone(context):
+            raise RuntimeError("request cancelled")
+        # NvAudioTranscriptionResponse has no id, model or created, unlike the other routes' bodies
+        yield transcription_driver.response_body(result, req)
+
+    # ------------------------------------------------------------------
 
     def _submit(self, args: SubmitArgs, prefix: str) -> str:
         return _submit(self.server, args, prefix)
+
+
+# the formats Dynamo's route accepts; both come back as JSON
+_TRANSCRIPTION_FORMATS = ("json", "verbose_json")
+_TRANSCRIPTION_FIELDS = ("language", "prompt", "response_format", "temperature", "timestamp_granularities")
+# transcription_driver's refusals: a 413 (an upload over the duration limit) keeps
+# its text as a 400, since Dynamo shows the text of no other status
+_TRANSCRIPTION_REFUSALS = (400, 413)
+
+
+class _TranscriptionUpload(NamedTuple):
+    audio: bytes
+    filename: str | None
+    req: TranscriptionRequest
+
+
+def _transcription_upload(request: dict) -> _TranscriptionUpload:
+    """A Dynamo transcription request's audio, file name and validated fields.
+    Its ``model`` is the served name, which selects no LoRA adapter here, as on
+    the bridges' other routes."""
+    encoded = request.get("audio_b64")
+    if not isinstance(encoded, str) or not encoded:
+        raise ValueError("transcription request has no 'audio_b64'")
+    try:
+        audio = decode_base64(encoded)
+    except ValueError:
+        raise ValueError("'audio_b64' is not base64") from None
+    if not audio:
+        raise ValueError("audio/transcriptions received an empty 'file'")
+    req = TranscriptionRequest.model_validate(
+        {k: request[k] for k in _TRANSCRIPTION_FIELDS if request.get(k) is not None}
+    )
+    if req.response_format not in _TRANSCRIPTION_FORMATS:
+        raise ValueError(
+            f"response_format must be one of {list(_TRANSCRIPTION_FORMATS)}; got {req.response_format!r}"
+        )
+    return _TranscriptionUpload(audio, request.get("filename"), req)
+
+
+class _ContextDisconnect:
+    """The ``is_disconnected`` that ``collect_results`` polls, read off the
+    Dynamo request context."""
+
+    def __init__(self, context):
+        self.context = context
+
+    async def is_disconnected(self) -> bool:
+        return _client_gone(self.context)
 
 
 def _submit(server: APIServer, args: SubmitArgs, prefix: str) -> str:

@@ -1,7 +1,7 @@
-//! The long-form drivers of `serving_transcriptions.py`: the upload's windows
+//! The long-form drivers of `transcription_driver.py`: the upload's windows
 //! on the engine, parallel (`_parallel`, `_tail`) or sequential
 //! (`_sequential`, openai-whisper's loop with its temperature fallback), each
-//! non-streamed (`create_transcription`) or streamed (`_stream`).
+//! non-streamed (`run`) or streamed (`serving_transcriptions.py`'s `_stream`).
 
 use std::collections::VecDeque;
 use std::convert::Infallible;
@@ -35,8 +35,8 @@ const MIN_TAIL_SECONDS: f64 = 0.02;
 const PARALLEL_INFLIGHT: usize = 32;
 
 /// A failure, with what each mode answers it with: the non-streamed route the
-/// status and message (an `HTTPException`'s, or `client_error_text`'s), the
-/// stream an `HTTPException`'s detail or `transcription failed (<type>)`.
+/// status and message (an `APIError`'s, or `client_error_text`'s), the
+/// stream an `APIError`'s detail or `transcription failed (<type>)`.
 #[derive(Debug)]
 pub struct OpError {
     pub status: u16,

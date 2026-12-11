@@ -23,7 +23,7 @@ from fastapi import FastAPI  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 from mstar.api_server import media_io  # noqa: E402
-from mstar.api_server.openai import serving_transcriptions  # noqa: E402
+from mstar.api_server.openai import audio_windows  # noqa: E402
 
 # a leading space, five 3-byte CJK characters and a 4-byte emoji
 TEXT = " 真正的存在😀"
@@ -84,7 +84,7 @@ def client_and_stub(monkeypatch):
     fake_ep.api_server = stub
     monkeypatch.setitem(sys.modules, "mstar.api_server.entrypoint", fake_ep)
     monkeypatch.setattr(mstar.api_server, "entrypoint", fake_ep, raising=False)
-    monkeypatch.setattr(serving_transcriptions, "audio_duration_seconds", _wav_seconds)
+    monkeypatch.setattr(audio_windows, "audio_duration_seconds", _wav_seconds)
     monkeypatch.setattr(media_io, "decode_audio", _read_wav)
 
     from mstar.api_server.openai.router import router

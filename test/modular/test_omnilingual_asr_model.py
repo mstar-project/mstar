@@ -1044,7 +1044,7 @@ def test_uploads_up_to_20_s_are_heard_whole_and_longer_ones_in_16_s_windows(wind
 
 def test_the_planner_takes_the_adapters_window_policy(tmp_path):
     from mstar.api_server.openai.adapters import OmnilingualASRAdapter
-    from mstar.api_server.openai.serving_transcriptions import planner_for
+    from mstar.api_server.openai.transcription_driver import planner_for
 
     path = tmp_path / "a.wav"
     path.write_bytes(_wav_bytes(np.zeros(16000)))
