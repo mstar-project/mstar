@@ -124,15 +124,23 @@ def search_shape(
         record_cands[name] = entry
         if entry["oracle"]["ok"]:
             passing[name] = fn
-    timings = bench.time(passing, arg_sets, capture=spec.capture) if passing else {}
+    timings = bench.time(passing, arg_sets, capture=spec.capture, mutates=bool(spec.mutated)) if passing else {}
     for name, timing in timings.items():
         entry = record_cands[name]
         if not isinstance(timing, Timing):
             entry["error"] = f"timing: {timing}"
             continue
-        entry.update(us=timing.us, runs_us=timing.runs_us, captured=timing.captured, calls=timing.calls,
-                     copies=timing.copies, note=timing.note, pct_of_floor=line.pct_of_floor(timing.us),
-                     gbps=line.bytes_moved / timing.us / 1e3, tflops=line.flops / timing.us / 1e6)
+        entry.update(
+            us=timing.us,
+            runs_us=timing.runs_us,
+            captured=timing.captured,
+            calls=timing.calls,
+            copies=timing.copies,
+            note=timing.note,
+            pct_of_floor=line.pct_of_floor(timing.us),
+            gbps=line.bytes_moved / timing.us / 1e3 if timing.us > 0 else None,
+            tflops=line.flops / timing.us / 1e6 if timing.us > 0 else None,
+        )
         cand, fn = built[name].candidate, built[name].fn
         if cand.isa is not None:
             try:
@@ -233,6 +241,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
 
     shapes = load_shapes(args.shapes, args.spec) if args.shapes else None
+    if args.shapes and not shapes:
+        parser.error(f"{args.shapes} has no shapes for {args.spec!r}")
     spec = SPECS[args.spec](shapes)
     if args.max_shapes:
         spec = dataclasses.replace(spec, shapes=spec.shapes[: args.max_shapes])

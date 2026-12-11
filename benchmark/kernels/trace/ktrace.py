@@ -181,7 +181,7 @@ def _kind_text(n_kernels: int, table: dict) -> list[str]:
     w, b = table["wall_us"], table["busy_us"]
     out = ["", f"== step kind: {n_kernels} kernels, {table['steps']} steps ==",
            f"wall/step {w:9.1f} us   GPU busy/step {b:9.1f} us   kernels-sum/step "
-           f"{sum(r['us'] for r in table['categories']):9.1f} us   idle {1 - b / w:.1%}"]
+           f"{sum(r['us'] for r in table['categories']):9.1f} us   idle {1 - b / w if w > 0 else 0.0:.1%}"]
     walls = table["walls_us"]
     if len(walls) >= 6:
         q = sorted(walls)
@@ -189,7 +189,10 @@ def _kind_text(n_kernels: int, table: dict) -> list[str]:
                 f"wall even/odd steps: {statistics.median(walls[0::2]):.1f} / {statistics.median(walls[1::2]):.1f}"
                 f" us; p10/p50/p90 {q[len(q) // 10]:.1f}/{statistics.median(q):.1f}/{q[len(q) * 9 // 10]:.1f}"]
     out.append(f"{'category':12s} {'us/step':>9s} {'share':>6s} {'kernels':>7s}")
-    out += [f"{r['category']:12s} {r['us']:9.1f} {r['us'] / b:6.1%} {r['kernels']:7d}" for r in table["categories"]]
+    out += [
+        f"{r['category']:12s} {r['us']:9.1f} {r['us'] / b if b > 0 else 0.0:6.1%} {r['kernels']:7d}"
+        for r in table["categories"]
+    ]
     out.append("by launch: " + "  ".join(f"{k}: {v['kernels']} kernels {v['us']:.1f} us"
                                          for k, v in table["launches"].items()))
     out.append(f"{'category/launch':22s} {'us/step':>9s} {'kernels':>7s}")
@@ -213,8 +216,9 @@ def report(trace_dir: str, anchor: str = "embedding", top: int = 30) -> tuple[st
         raise SystemExit("empty trace")
     wall = rows[-1][1] - rows[0][0]
     busy = union([(a, b) for a, b, _, _ in rows])
+    busy_frac = busy / wall if wall > 0 else 0.0
     out += ["", f"process {os.path.relpath(path, trace_dir)}: {len(rows)} kernels over {wall / 1e6:.1f} ms, "
-                f"GPU busy {busy / wall:.1%}",
+                f"GPU busy {busy_frac:.1%}",
             "", "most frequent kernels (pick an anchor that runs once per forward):"]
     out += [f"  {c:7d}  {name}" for name, c in collections.Counter(short(n) for _, _, n, _ in rows).most_common(12)]
     steps = cut_steps(rows, anchor)
@@ -223,7 +227,7 @@ def report(trace_dir: str, anchor: str = "embedding", top: int = 30) -> tuple[st
     kinds = collections.Counter(s["n"] for s in steps)
     out += ["", f"{len(steps)} steps; kernel counts per step (count: steps): "
             + ", ".join(f"{n}: {c}" for n, c in kinds.most_common(8))]
-    result = {"trace": path, "wall_ms": wall / 1e6, "busy_frac": busy / wall, "kinds": {}}
+    result = {"trace": path, "wall_ms": wall / 1e6, "busy_frac": busy_frac, "kinds": {}}
     for n_kernels, n_steps in kinds.most_common(3):
         if n_steps < 3:
             continue

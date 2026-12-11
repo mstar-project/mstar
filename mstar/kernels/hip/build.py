@@ -133,14 +133,15 @@ class JitExtension:
 
     def target_archs(self) -> tuple[str, ...]:
         """The architectures the build is keyed by: explicit ``archs`` if given,
-        else ``(current_platform.arch(),)`` on CUDA/ROCm, and ``()`` off GPU.
-        (``_arch_flags`` stays empty on CUDA without explicit ``archs``, letting
-        ``cpp_extension`` pick its own flags while still keying the build on the
-        device's architecture.)"""
+        else ``(current_platform.arch(),)`` on CUDA/ROCm (when non-empty), and
+        ``()`` off GPU. (``_arch_flags`` stays empty on CUDA without explicit
+        ``archs``, letting ``cpp_extension`` pick its own flags while still
+        keying the build on the device's architecture.)"""
         if self.archs is not None:
             return self.archs
         if current_platform.is_rocm() or current_platform.is_cuda():
-            return (current_platform.arch(),)
+            arch = current_platform.arch()
+            return (arch,) if arch else ()
         return ()
 
     def _arch_flags(self) -> list[str]:
@@ -150,7 +151,7 @@ class JitExtension:
             archs = self.target_archs()
         else:
             archs = self.archs
-        if torch.version.hip is not None:
+        if current_platform.is_rocm():
             return [f"--offload-arch={arch}" for arch in archs]
         flags = []
         for arch in archs:
@@ -158,11 +159,24 @@ class JitExtension:
             flags.append(f"-gencode=arch=compute_{sm},code=sm_{sm}")
         return flags
 
+    def _relative_paths(self) -> list[tuple[Path, Path]]:
+        """``(original, relative)`` pairs for all sources and headers, keeping
+        relative subdirectories under their common root."""
+        all_paths = [*self.sources, *self.headers]
+        if not all_paths:
+            return []
+        resolved = [p.resolve() for p in all_paths]
+        try:
+            base = Path(os.path.commonpath([p.parent for p in resolved]))
+        except ValueError:
+            return [(p, Path(p.name)) for p in all_paths]
+        return [(orig, res.relative_to(base)) for orig, res in zip(all_paths, resolved, strict=True)]
+
     def _digest(self) -> str:
         h = hashlib.sha256()
-        for path in [*self.sources, *self.headers]:
-            h.update(path.name.encode())
-            h.update(path.read_bytes())
+        for orig, rel in self._relative_paths():
+            h.update(rel.as_posix().encode())
+            h.update(orig.read_bytes())
         toolkit = torch.version.hip or torch.version.cuda or "cpu"
         h.update(json.dumps([
             self.extra_cflags, self.extra_cuda_cflags, self.extra_ldflags, list(self.target_archs()),
@@ -176,20 +190,22 @@ class JitExtension:
 
     def stage(self) -> list[str]:
         """Copy the sources and headers under the extensions root, keyed by the
-        hash, and return the staged sources' paths. Writes are atomic, so a
-        racing rank sees a whole file or none."""
+        hash, and return the staged sources' paths. Relative subdirectories under
+        their common root are preserved, and writes are atomic so a racing rank
+        sees a whole file or none."""
         digest = self._digest()
         # beside the build directories, under TORCH_EXTENSIONS_DIR or its default
         src_dir = self.build_dir().parent / f"{self.name}_src" / digest
         staged = []
-        for path in [*self.sources, *self.headers]:
-            dest = src_dir / path.name
+        num_sources = len(self.sources)
+        for idx, (orig, rel) in enumerate(self._relative_paths()):
+            dest = src_dir / rel
             if not dest.exists():
-                src_dir.mkdir(parents=True, exist_ok=True)
+                dest.parent.mkdir(parents=True, exist_ok=True)
                 tmp = dest.with_name(f"{dest.name}.{os.getpid()}.tmp")
-                tmp.write_bytes(path.read_bytes())
+                tmp.write_bytes(orig.read_bytes())
                 os.replace(tmp, dest)
-            if path in self.sources:
+            if idx < num_sources:
                 staged.append(str(dest))
         return staged
 
@@ -222,7 +238,7 @@ class JitExtension:
         from torch.utils.cpp_extension import load
 
         ldflags = list(self.extra_ldflags)
-        if torch.version.hip is not None:
+        if current_platform.is_rocm():
             ldflags += hip_runtime_ldflags()
         cuda_cflags = [*self.extra_cuda_cflags, *self._arch_flags()]
         last_error: Exception | None = None

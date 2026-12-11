@@ -7,8 +7,8 @@ Three sources, merged with a count per shape:
 
 - ``--hf-config``: a Qwen3.5 text config (``model_type`` qwen3_5*), from which
   the decode step's linears and norms follow for each of ``--rows``;
-- ``--server-log``: the "skinny GEMM: rows=.. k=.. n=.." lines the ROCm GEMM
-  pass logs, one per compiled decode linear;
+- ``--server-log``: optional ``"skinny GEMM: rows=.. k=.. n=.."`` lines logged
+  by skinny-GEMM passes, if present;
 - ``--trace``: a chrome trace taken with ``KTRACE_SHAPES=1`` (``proftrigger``),
   whose CPU ops carry their input shapes (eager steps only: a replayed graph
   launches kernels without them).

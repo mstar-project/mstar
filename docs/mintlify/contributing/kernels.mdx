@@ -53,8 +53,8 @@ MY_NORM = register(
 )
 ```
 
-- Calling `register(op)` on a `KernelOp` with a `schema` defines `mstar::<name>` once on the shared `torch.library.Library("mstar", "FRAGMENT")` with `pt2_compliant_tag`, so a traced or compiled caller sees one opaque node, and registers `CUDA`, `XPU`, `CompositeExplicitAutograd` (the portable `reference`), and the `fake`.
-- `factories` maps platform keys (`"cuda"`, `"rocm"`, `"xpu"`, `"cpu"`, `"default"`) to zero-argument factories; `archs` maps `"<platform>:<arch>"` (e.g. `"rocm:gfx950"`, `"cuda:sm_100"`) to factories that win over the platform's factory on that architecture. Factories run lazily on first accelerator use or `op.warm()`, so declaring an op loads no kernel library.
+- Calling `register(op)` on a `KernelOp` with a `schema` defines `mstar::<name>` once via `torch.library.custom_op` (which sets `pt2_compliant_tag` and registers `Autograd`, `ADInplaceOrView`, and `CompositeExplicitAutograd` for the portable `reference`), then registers the `CUDA` and `XPU` accelerator dispatch and the `fake`.
+- `factories` maps platform keys (`"cuda"`, `"rocm"`, `"xpu"`, `"default"`) to zero-argument factories; `archs` maps `"<platform>:<arch>"` (e.g. `"rocm:gfx950"`, `"cuda:sm_100"`) to factories that win over the platform's factory on that architecture. CPU tensors always run `reference`. Factories run lazily on first accelerator use or `op.warm()`, so declaring an op loads no kernel library.
 - Without `fallback_to_reference=True`, a platform whose factory fails (or that has none) raises when called there, naming the op, platform, and cause; `op.unavailable_reason()` reports the same at build time so a resource can refuse configurations it cannot serve.
 - Nothing is built inside a captured graph: warm-up runs every op before capture, and `op.warm(shapes)` resolves and executes the op explicitly.
 - Add the declaring module to `_OP_MODULES` in `mstar/kernels/registry.py`; `test/modular/test_kernel_ops.py` fails on any module that registers a `KernelOp` without listing it there.

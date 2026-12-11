@@ -29,7 +29,7 @@ def main() -> None:
             print(f"  tolerance: {row['tolerance']['kind']}   warm shapes: {row['warm_shapes']}")
             if args.probe:
                 print(
-                    f"  on {row['platform']}: runs {row['runs']}"
+                    f"  on {row['platform']}: runs {row['runs'] or 'none'}"
                     + (f" ({row['unavailable_reason']})" if row["unavailable_reason"] else "")
                 )
         else:

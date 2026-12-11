@@ -74,8 +74,9 @@ def compare(out: torch.Tensor, ref: torch.Tensor, tol: Tolerance) -> Comparison:
     # the best the output dtype can hold
     rounded = ref.to(out.dtype).to(torch.float64)
     err = (got - rounded).abs()
-    nonfinite = int((torch.isfinite(got) != torch.isfinite(rounded)).sum())
     finite = torch.isfinite(rounded) & torch.isfinite(got)
+    same_nonfinite = (got == rounded) | (torch.isnan(got) & torch.isnan(rounded))
+    nonfinite = int((~finite & ~same_nonfinite).sum())
     err = torch.where(finite, err, torch.zeros_like(err))
     max_abs = float(err.max())
     ulps = err / ulp(rounded, out.dtype)

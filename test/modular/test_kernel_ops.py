@@ -104,7 +104,7 @@ def test_declaring_runs_no_factory_and_resolves_no_platform(declare, monkeypatch
 
 def test_the_op_gets_kernels_for_accelerators_and_a_composite_reference(declare):
     op = declare(factories={"cuda": _Impl("cuda")})
-    for key in ("CUDA", "XPU", "CompositeExplicitAutograd"):
+    for key in ("CUDA", "XPU", "CompositeExplicitAutograd", "Autograd"):
         assert torch._C._dispatch_has_kernel_for_dispatch_key(op.qualname, key), key
     assert torch.Tag.pt2_compliant_tag in op.op.default.tags
 
@@ -156,6 +156,8 @@ def test_a_name_is_declared_once_and_keys_are_checked(declare):
         KernelOp(name="_bad_schema", schema="(Tensor x) -> Tensor")
     with pytest.raises(ValueError, match="unknown implementation keys"):
         declare(factories={"tpu": _Impl("tpu")})
+    with pytest.raises(ValueError, match="unknown implementation keys"):
+        declare(factories={"cpu": _Impl("cpu")})
     with pytest.raises(ValueError, match="'<platform>:<arch>'"):
         declare(archs={"rocm:": _Impl("rocm")})
 
@@ -166,6 +168,7 @@ def test_mutated_args_come_from_the_schema(declare):
 
     op = declare("(Tensor(a!) out, Tensor x) -> ()", reference=fill, fake=lambda out, x: None)
     assert op.mutated_args() == (0,)
+    assert torch._C._dispatch_has_kernel_for_dispatch_key(op.qualname, "ADInplaceOrView")
     out = torch.zeros(3)
     op(out, torch.ones(3))
     assert torch.equal(out, torch.ones(3))
@@ -201,6 +204,7 @@ def test_a_failing_factory_names_the_op_platform_and_cause(declare, on_platform)
     factory = _Impl("rocm", error=cause)
     op = declare(factories={"rocm": factory})
     assert op.unavailable_reason() == "ImportError: No module named 'flashinfer'"
+    assert op.describe(probe=True)["runs"] is None
     with pytest.raises(RuntimeError, match=f"{op.qualname} cannot run on rocm: ImportError") as excinfo:
         op.implementation()(None, 1.0)
     assert excinfo.value.__cause__ is cause
@@ -385,6 +389,27 @@ def test_rms_norm_is_one_node_under_dynamo():
     torch.testing.assert_close(compiled(x), fn(x))
     assert len(graphs) == 1
     assert any(n.target in (torch.ops.mstar.rms_norm, torch.ops.mstar.rms_norm.default) for n in graphs[0].graph.nodes)
+
+
+def test_rms_norm_ops_pass_opcheck_and_aot_eager_compile():
+    x = torch.randn(4, 16)
+    r = torch.randn(4, 16)
+    w = torch.randn(16)
+    torch.library.opcheck(torch.ops.mstar.rms_norm, (x, w, 1e-6, None))
+    torch.library.opcheck(torch.ops.mstar.fused_add_rms_norm, (x.clone(), r.clone(), w, 1e-6, False))
+
+    wp = torch.nn.Parameter(w.clone())
+
+    def stream(h, res):
+        torch.ops.mstar.fused_add_rms_norm(h, res, wp, 1e-6, False)
+        return torch.ops.mstar.rms_norm(h, wp, 1e-6, None), res
+
+    torch._dynamo.reset()
+    with torch.no_grad():
+        want_h, want_r = stream(x.clone(), r.clone())
+        compiled = torch.compile(stream, backend="aot_eager", fullgraph=True)
+        got_h, got_r = compiled(x.clone(), r.clone())
+    assert torch.equal(got_h, want_h) and torch.equal(got_r, want_r)
 
 
 def test_cli_lists_ops_as_json():

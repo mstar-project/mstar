@@ -256,13 +256,3 @@ FUSED_ADD_RMS_NORM = register(
 )
 
 fused_add_rms_norm = FUSED_ADD_RMS_NORM.op
-
-
-def _fused_add_rms_norm_cuda(
-    x: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor, eps: float, gemma_mode: bool,
-) -> None:
-    """Apply the CUDA/ROCm dtype guard before dispatching to the fused kernel."""
-    if x.dtype not in _FUSED_DTYPES or not x.dtype == residual.dtype == weight.dtype:
-        _unfused_add_rms_norm(x, residual, weight, eps, gemma_mode)
-        return
-    FUSED_ADD_RMS_NORM.dispatch(x, residual, weight, eps, gemma_mode)

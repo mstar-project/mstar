@@ -121,7 +121,7 @@ def candidates(facts: DeviceFacts, budget: int | None = None, seeds=None) -> lis
 def spec(shapes=None) -> KernelSpec:
     return KernelSpec.for_op(
         "rms_norm",
-        shapes=tuple(shapes or SHAPES),
+        shapes=SHAPES if shapes is None else tuple(shapes),
         dtypes=(torch.bfloat16,),
         bytes_moved=_bytes,
         flops=lambda shape, dtype: 0.0,

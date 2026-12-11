@@ -88,6 +88,18 @@ def test_a_nan_where_the_reference_is_finite_fails():
     assert math.isinf(tol.error(out, ref))
 
 
+def test_nonfinite_values_must_match_in_kind_and_sign():
+    tol = Tolerance.rounded_once(rel_norm=1.0)
+    pos_inf = torch.tensor([1.0, float("inf")], dtype=torch.float64)
+    neg_inf = torch.tensor([1.0, float("-inf")], dtype=torch.bfloat16)
+    nan_val = torch.tensor([1.0, float("nan")], dtype=torch.bfloat16)
+    same_inf = torch.tensor([1.0, float("inf")], dtype=torch.bfloat16)
+    assert not compare(neg_inf, pos_inf, tol).ok
+    assert not compare(nan_val, pos_inf, tol).ok
+    assert compare(same_inf, pos_inf, tol).ok
+    assert compare(nan_val, torch.tensor([1.0, float("nan")], dtype=torch.float64), tol).ok
+
+
 def test_integer_outputs_compare_exactly():
     ref = torch.arange(10)
     assert compare(ref.int(), ref, Tolerance.rounded_once()).ok

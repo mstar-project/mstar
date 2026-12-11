@@ -35,21 +35,47 @@ def test_fused_add_rms_norm_portable_kernel_is_the_unfused_add_and_norm(gemma_mo
     torch.testing.assert_close(x, expected)
 
 
-def test_fused_add_rms_norm_cuda_kernel_runs_a_dtype_mix_unfused():
+@pytest.mark.parametrize("platform_cls", ["cuda", "rocm"])
+def test_fused_add_rms_norm_cuda_kernel_runs_a_dtype_mix_unfused(monkeypatch, platform_cls):
     """FlashInfer's fused kernel reads ``residual`` and ``weight`` as ``x``'s
-    dtype, so the CUDA kernel hands any other mix (here an fp32 weight) to the
-    unfused add and norm, which casts the weight."""
-    from mstar.engine.resources.rms_norm.rms_norm import _fused_add_rms_norm_cuda
+    dtype, so the CUDA/ROCm dispatch hands any other mix (here an fp32 weight)
+    to the unfused add and norm, which casts the weight without invoking the
+    fused kernel."""
+    import sys
+    import types
 
-    torch.manual_seed(0)
-    x, residual = torch.randn(3, 8, dtype=torch.bfloat16), torch.randn(3, 8, dtype=torch.bfloat16)
-    weight = torch.randn(8)
-    want_x, want_residual = x.clone(), residual.clone()
-    torch.ops.mstar.fused_add_rms_norm(want_x, want_residual, weight, 1e-6, False)  # the portable kernel
+    from mstar import platforms
+    from mstar.engine.resources.rms_norm.rms_norm import FUSED_ADD_RMS_NORM
+    from mstar.platforms import CudaPlatform, RocmPlatform
 
-    _fused_add_rms_norm_cuda(x, residual, weight, 1e-6, False)
+    def fail(*args, **kwargs):
+        raise AssertionError("fused kernel must not run on mixed dtypes")
 
-    assert torch.equal(residual, want_residual) and torch.equal(x, want_x)
+    fi = types.ModuleType("flashinfer")
+    fi.norm = types.SimpleNamespace(fused_add_rmsnorm=fail, gemma_fused_add_rmsnorm=fail)
+    monkeypatch.setitem(sys.modules, "flashinfer", fi)
+    monkeypatch.setitem(sys.modules, "flashinfer.norm", fi.norm)
+    if platform_cls == "rocm":
+        fi.rocm = types.ModuleType("flashinfer.rocm")
+        monkeypatch.setitem(sys.modules, "flashinfer.rocm", fi.rocm)
+        monkeypatch.delitem(sys.modules, "mstar.engine.resources.rms_norm.rocm", raising=False)
+        monkeypatch.setattr(platforms, "resolve_platform", RocmPlatform)
+    else:
+        monkeypatch.setattr(platforms, "resolve_platform", CudaPlatform)
+    FUSED_ADD_RMS_NORM.dispatch.reset()
+    try:
+        torch.manual_seed(0)
+        x, residual = torch.randn(3, 8, dtype=torch.bfloat16), torch.randn(3, 8, dtype=torch.bfloat16)
+        weight = torch.randn(8)
+        want_x, want_residual = x.clone(), residual.clone()
+        torch.ops.mstar.fused_add_rms_norm(want_x, want_residual, weight, 1e-6, False)  # the portable kernel
+
+        FUSED_ADD_RMS_NORM.dispatch(x, residual, weight, 1e-6, False)
+
+        assert torch.equal(residual, want_residual) and torch.equal(x, want_x)
+    finally:
+        FUSED_ADD_RMS_NORM.dispatch.reset()
+        sys.modules.pop("mstar.engine.resources.rms_norm.rocm", None)
 
 
 def test_rms_norm_operator_has_backend_neutral_name():

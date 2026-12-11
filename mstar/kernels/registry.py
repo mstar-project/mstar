@@ -33,10 +33,6 @@ from mstar.platforms.dispatch import Factory, PlatformDispatch
 logger = logging.getLogger(__name__)
 
 NAMESPACE = "mstar"
-# One fragment for every schema-bearing op registered here. Ops are defined through
-# `Library` rather than `torch.library.custom_op`, whose Python wrapper costs more per
-# eager call.
-_LIB = torch.library.Library(NAMESPACE, "FRAGMENT")
 
 # Ops whose module registers them on import, so a tool can find one by name alone.
 _OP_MODULES = {
@@ -48,7 +44,7 @@ _OP_MODULES = {
     "fused_add_rms_norm": "mstar.engine.resources.rms_norm.rms_norm",
 }
 
-_ARCH_PLATFORMS = ("cuda", "rocm", "xpu", "cpu")
+_ARCH_PLATFORMS = ("cuda", "rocm", "xpu")
 _PLATFORM_KEYS = (*_ARCH_PLATFORMS, "default")
 
 _OPS: dict[str, KernelOp] = {}
@@ -427,7 +423,12 @@ class KernelOp:
                 info["platform"] = current_platform.name
                 info["implementation"] = key
                 info["unavailable_reason"] = reason
-                info["runs"] = "reference" if key == "reference" or (reason and self.fallback_to_reference) else key
+                if key == "reference" or (reason and self.fallback_to_reference):
+                    info["runs"] = "reference"
+                elif reason:
+                    info["runs"] = None
+                else:
+                    info["runs"] = key
         else:
             info["impls"] = [impl.name for impl in self.impls]
             if probe:
@@ -494,18 +495,25 @@ def _bind_schema_op(op: KernelOp) -> _OpRuntime:
         **guarded_factories,
     )
 
-    # pt2-compliant, as torch.library.custom_op tags its ops
-    _LIB.define(op.name + op.schema, tags=(torch.Tag.pt2_compliant_tag, *op.tags))
-
     def accelerated(*args, **kwargs):
         return dispatch(*args, **kwargs)
 
     accelerated.__name__ = f"{op.name}_accelerated"
+    parsed = torch._C.parse_schema(op.qualname + op.schema)
+    mutated = tuple(
+        arg.name for arg in parsed.arguments if arg.alias_info is not None and arg.alias_info.is_write
+    )
+    op_def = torch.library.custom_op(
+        op.qualname,
+        op.reference,
+        mutates_args=mutated,
+        schema=op.schema,
+        tags=op.tags or None,
+    )
     # torch calls AMD GPUs "cuda" devices too: the dispatch picks by platform
-    _LIB.impl(op.name, accelerated, "CUDA")
-    _LIB.impl(op.name, accelerated, "XPU")
-    _LIB.impl(op.name, op.reference, "CompositeExplicitAutograd")
-    torch.library.register_fake(op.qualname, op.fake, lib=_LIB)
+    op_def.register_kernel("cuda")(accelerated)
+    op_def.register_kernel("xpu")(accelerated)
+    op_def.register_fake(op.fake)
     return _OpRuntime(dispatch=dispatch, failures=failures, default_is_reference=default_is_reference)
 
 

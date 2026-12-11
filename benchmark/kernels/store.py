@@ -26,7 +26,7 @@ from typing import Any
 import torch
 
 from benchmark.kernels.roofline import DeviceFacts
-from mstar.kernels.table import TABLE_DIR, Choice, TableEntry, file_stem, write_entry
+from mstar.kernels.table import TABLE_DIR, Choice, TableEntry, _amd_device_name, file_stem, write_entry
 
 DEFAULT_ROOT = Path(__file__).resolve().parent / "results"
 
@@ -138,14 +138,17 @@ class ResultsStore:
         if not grouped:
             raise ValueError(f"no passing {family} results for {kernel} on {facts.arch}/{facts.product}")
 
+        device_name = facts.name
+        if device_name and facts.platform == "rocm":
+            device_name = _amd_device_name(device_name, None)
         stem_source = (
-            (facts.name or facts.product or facts.arch or "unknown")
+            (device_name or facts.product or facts.arch or "unknown")
             if per_product
-            else (facts.arch or facts.name or facts.product or "unknown")
+            else (facts.arch or device_name or facts.product or "unknown")
         )
         path = Path(root or TABLE_DIR) / kernel / f"{file_stem(stem_source)}.json"
         prov: dict[str, Any] = {
-            "device": facts.name or facts.product or facts.arch or "unknown",
+            "device": device_name or facts.product or facts.arch or "unknown",
             "date": datetime.date.today().isoformat(),
             "harness": f"benchmark.kernels.search ({self.stack})",
             **({"arch": facts.arch} if facts.arch else {}),

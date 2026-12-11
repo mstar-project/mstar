@@ -62,6 +62,18 @@ def test_headers_are_staged_beside_the_sources_under_their_names(ext_root):
     assert sorted(os.listdir(os.path.dirname(staged))) == ["op.cu", "op.cuh"]
 
 
+def test_nested_headers_preserve_relative_paths_across_checkouts(ext_root):
+    src_a = _source(ext_root, "wt_a", '#include "sub/op.cuh"\n')
+    hdr_a = _source(ext_root, "wt_a/sub", "#pragma once\n", "op.cuh")
+    src_b = _source(ext_root, "wt_b", '#include "sub/op.cuh"\n')
+    hdr_b = _source(ext_root, "wt_b/sub", "#pragma once\n", "op.cuh")
+    ext_a = JitExtension("_mstar_test", [src_a], headers=[hdr_a])
+    ext_b = JitExtension("_mstar_test", [src_b], headers=[hdr_b])
+    assert ext_a.build_name() == ext_b.build_name()
+    (staged,) = ext_a.stage()
+    assert os.path.isfile(os.path.join(os.path.dirname(staged), "sub", "op.cuh"))
+
+
 class _Rocm(RocmPlatform):
     def arch(self, device=None):
         return "gfx942"
@@ -93,6 +105,25 @@ def test_cuda_keeps_its_own_arch_choice_unless_archs_are_named(ext_root, monkeyp
     assert named._arch_flags() == [
         "-gencode=arch=compute_90a,code=sm_90a", "-gencode=arch=compute_100,code=sm_100",
     ]
+
+
+def test_arch_flags_follow_current_platform_not_torch_version_hip(ext_root, monkeypatch):
+    monkeypatch.setattr(platforms, "resolve_platform", CpuPlatform)
+    monkeypatch.setattr(torch.version, "hip", "7.2.0")
+    source = _source(ext_root, "wt", "// v1\n")
+    assert JitExtension("_mstar_test", [source], archs=["sm_90"])._arch_flags() == [
+        "-gencode=arch=compute_90,code=sm_90",
+    ]
+
+
+def test_target_archs_omits_empty_platform_arch(ext_root, monkeypatch):
+    class _EmptyArch(CudaPlatform):
+        def arch(self, device=None):
+            return ""
+
+    monkeypatch.setattr(platforms, "resolve_platform", _EmptyArch)
+    source = _source(ext_root, "wt", "// v1\n")
+    assert JitExtension("_mstar_test", [source]).target_archs() == ()
 
 
 class _Load:

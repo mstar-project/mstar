@@ -184,6 +184,14 @@ def test_promotion_writes_a_format_v2_table_the_registry_reads(clock, tmp_path):
     )
     assert prod_path == tmp_path / "tables" / "scale" / "AMD_Instinct_MI300X.json"
 
+    vf_facts = facts_for("rocm", name="AMD Instinct MI300X VF", arch="gfx942", compute_units=304, warp_size=64)
+    vf_path = store.promote(
+        vf_facts, "scale", "triton", bucket="rows", root=tmp_path / "tables_vf", per_product=True,
+    )
+    assert vf_path == tmp_path / "tables_vf" / "scale" / "AMD_Instinct_MI300X.json"
+    (vf_entry,) = parse_table(json.loads(vf_path.read_text()), "scale", str(vf_path))
+    assert vf_entry.provenance["device"] == "AMD Instinct MI300X"
+
     with pytest.raises(ValueError, match="no passing broken results"):
         store.promote(MI300X, "scale", "broken", bucket="rows", root=tmp_path / "tables")
 
@@ -246,6 +254,47 @@ def test_the_cpu_bench_times_with_its_clock(clock):
     assert isinstance(timings["fast"], Timing) and timings["fast"].us == pytest.approx(2.0)
     assert timings["slow"].us == pytest.approx(7.0) and timings["slow"].calls == 10
     assert bench.node_floor_us() is None
+
+
+def test_mutating_bench_isolates_candidate_inputs(clock):
+    seen = []
+
+    def mutator(tag):
+        def run(x):
+            seen.append((tag, float(x.item())))
+            x.add_(1.0)
+            clock.now += 1e-6
+
+        return run
+
+    bench = Bench(torch.device("cpu"), calls=1, rounds=1, timer=clock)
+    orig = torch.zeros(1)
+    bench.time({"a": mutator("a"), "b": mutator("b")}, [(orig,)], mutates=True)
+    assert orig.item() == 0.0
+    first_b = next(v for tag, v in seen if tag == "b")
+    assert first_b == 0.0
+
+
+def test_zero_duration_timing_does_not_divide_by_zero(tmp_path):
+    zero_clock = Clock()
+    bench = Bench(torch.device("cpu"), calls=4, rounds=1, rotate_bytes=4096, timer=zero_clock)
+    spec = KernelSpec(
+        name="noop",
+        shapes=({"rows": 1, "hidden": 8},),
+        dtypes=(torch.bfloat16,),
+        inputs=_inputs,
+        reference=_reference,
+        tolerance=Tolerance.rounded_once(),
+        bytes_moved=lambda s, d: 32.0,
+        flops=lambda s, d: 64.0,
+        candidates=lambda facts, budget=None, seeds=None: [
+            cands.Candidate("torch", {}, lambda: lambda x, scale: (x.float() * scale).to(x.dtype)),
+        ],
+    )
+    (record,) = search.run(spec, bench=bench, facts=MI300X)
+    assert record["candidates"]["torch"]["us"] == 0.0
+    assert record["candidates"]["torch"]["gbps"] is None
+    assert record["candidates"]["torch"]["tflops"] is None
 
 
 def test_the_roofline_bound():
@@ -417,8 +466,41 @@ def test_harvest_from_a_config_a_server_log_and_a_trace(tmp_path):
     )
 
 
-def test_the_built_in_specs_list_their_candidates(capsys):
+def test_the_built_in_specs_list_their_candidates(capsys, tmp_path):
     assert search.main(["--spec", "rms_norm", "--list", "--families", "registry,triton", "--budget", "2"]) == 0
     names = capsys.readouterr().out.split()
     assert names[0] == "registry" and len([n for n in names if n.startswith("triton[")]) == 2
     assert shape_key({"rows": 1, "n": 4096}, torch.bfloat16) == "rows1-n4096-bfloat16"
+
+    empty = tmp_path / "empty_shapes.json"
+    empty.write_text(json.dumps({"model": "m", "sources": [], "ops": {}}))
+    with pytest.raises(SystemExit) as excinfo:
+        search.main(["--spec", "rms_norm", "--shapes", str(empty), "--list"])
+    assert excinfo.value.code == 2
+
+
+def test_proftrigger_default_target_exists():
+    import ast
+    from pathlib import Path
+
+    repo = Path(__file__).resolve().parents[2]
+    site = repo / "benchmark/kernels/trace/proftrigger/sitecustomize.py"
+    tree = ast.parse(site.read_text())
+    default_target = None
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(getattr(t, "id", None) == "_TARGET" for t in node.targets):
+            if isinstance(node.value, ast.Call) and len(node.value.args) >= 2:
+                default_target = ast.literal_eval(node.value.args[1])
+    assert default_target is not None
+    mod_name, attr = default_target.split(":")
+    cls_name, method_name = attr.split(".")
+    mod_file = repo / Path(*mod_name.split(".")).with_suffix(".py")
+    assert mod_file.is_file(), f"missing target module {mod_file}"
+    mod_tree = ast.parse(mod_file.read_text())
+    cls_node = next(
+        (n for n in mod_tree.body if isinstance(n, ast.ClassDef) and n.name == cls_name),
+        None,
+    )
+    assert cls_node is not None, f"missing class {cls_name} in {mod_file}"
+    methods = {n.name for n in cls_node.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    assert method_name in methods, f"missing method {cls_name}.{method_name} in {mod_file}"

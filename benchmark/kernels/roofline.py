@@ -176,10 +176,13 @@ def facts_for(
 
 @functools.cache
 def _gpu_facts(platform_name: str, arch: str | None, index: int) -> DeviceFacts:
+    from mstar.kernels.table import _amd_device_name
+
     props = torch.cuda.get_device_properties(index)
+    name = _amd_device_name(props.name, index) if platform_name == "rocm" else props.name
     return facts_for(
         platform_name,
-        name=props.name,
+        name=name,
         arch=arch,
         compute_units=props.multi_processor_count,
         lds_bytes=getattr(props, "shared_memory_per_multiprocessor", None) or None,

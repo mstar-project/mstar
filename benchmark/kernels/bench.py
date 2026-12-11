@@ -87,17 +87,29 @@ class Bench:
         return [first, *(make(i) for i in range(1, count))]
 
     def time(
-        self, fns: Mapping[str, Callable[..., Any]], arg_sets: Sequence[tuple], capture: bool = True,
+        self,
+        fns: Mapping[str, Callable[..., Any]],
+        arg_sets: Sequence[tuple],
+        capture: bool = True,
+        mutates: bool = False,
     ) -> dict[str, Timing | str]:
-        """Each of ``fns`` over ``arg_sets``: its Timing, or why it could not run."""
+        """Each of ``fns`` over ``arg_sets``: its Timing, or why it could not run.
+        When ``mutates`` is True, each candidate receives its own cloned operand
+        sets so an in-place kernel cannot corrupt the next candidate's inputs."""
         calls = max(len(arg_sets), self.calls // len(arg_sets) * len(arg_sets))
+
+        def candidate_args() -> Sequence[tuple]:
+            if not mutates:
+                return arg_sets
+            return [tuple(a.clone() if isinstance(a, torch.Tensor) else a for a in args) for args in arg_sets]
+
         if self.device.type != "cuda":
-            return {name: self._time_cpu(fn, arg_sets, calls) for name, fn in fns.items()}
+            return {name: self._time_cpu(fn, candidate_args(), calls) for name, fn in fns.items()}
         runners: dict[str, _Runner] = {}
         results: dict[str, Timing | str] = {}
         for name, fn in fns.items():
             try:
-                runners[name] = self._runner(fn, arg_sets, calls, capture)
+                runners[name] = self._runner(fn, candidate_args(), calls, capture)
             except Exception as exc:  # noqa: BLE001  recorded per candidate
                 results[name] = f"{type(exc).__name__}: {exc}"[:500]
         runs: dict[str, list[float]] = {name: [] for name in runners}

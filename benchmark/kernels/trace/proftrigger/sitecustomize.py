@@ -2,8 +2,8 @@
 
 Put this directory on the worker's ``PYTHONPATH`` and set ``KTRACE_TRIGGER``
 to a path prefix. Once the module of ``KTRACE_TARGET`` (``module:Class.method``,
-default the worker's ``_postprocess_batch``, which its main thread runs once a
-step) is imported, that method is wrapped: when ``<prefix>.on`` appears, or
+default ``mstar.worker.step_executor:StepExecutor.postprocess``, which the
+worker's main thread runs once a step) is imported, that method is wrapped: when ``<prefix>.on`` appears, or
 is touched again (its content: the window in ms), the wrapper starts a
 profiler on that thread (kineto refuses other threads), stops it after the
 window, and writes ``<prefix>.<pid>.json`` (a chrome trace; kernels launched
@@ -15,7 +15,7 @@ replayed graph does not. ``benchmark.kernels.trace.ktrace`` reads the trace.
 import os
 
 _PREFIX = os.environ.get("KTRACE_TRIGGER")
-_TARGET = os.environ.get("KTRACE_TARGET", "mstar.worker.worker:Worker._postprocess_batch")
+_TARGET = os.environ.get("KTRACE_TARGET", "mstar.worker.step_executor:StepExecutor.postprocess")
 
 if _PREFIX:
     import sys
