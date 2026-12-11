@@ -96,6 +96,9 @@ class _Engine:
     def get_step_order(self, node_name, graph_walk):
         return StepOrder.ARRIVAL
 
+    def step_capacity(self, node_name, graph_walk):
+        return None
+
     def splits_by_capture_key(self, node_name, graph_walk):
         return False
 

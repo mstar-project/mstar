@@ -205,17 +205,18 @@ class PackedBlockLoopEncoder(NodeSubmodule):
             max(sum(len(inp.resource_step_info[label]) for inp in inputs) for label in self.SEGMENT_LABELS),
         )
 
-    def _fits_replay(self, patches: int, segments: int) -> bool:
-        """Whether a step of this many patches and attention segments fits one
-        replay: the top patch bucket of the ladder the region takes, and the
-        attention plan's per-step segment ceiling, read from the resource so a
-        YAML override holds."""
+    def _replay_limits(self) -> tuple[int, int]:
+        """The most patches and attention segments one replay takes: the top
+        patch bucket of the ladder the region takes, and the attention plan's
+        per-step segment ceiling, read from the resource so a YAML override
+        holds."""
         buckets = self.BLOCK_LOOP_PATCH_BUCKETS if self._block_loop is None else self._block_loop.total_tokens
         # the whole step replays as one row (`one_row_per_step`)
-        return (
-            patches <= max(buckets)
-            and segments <= self.max_segments_per_step()
-        )
+        return max(buckets), self.max_segments_per_step()
+
+    def _fits_replay(self, patches: int, segments: int) -> bool:
+        max_patches, max_segments = self._replay_limits()
+        return patches <= max_patches and segments <= max_segments
 
     def _capture_block_loop(self, inp: PiecewiseCallInputs) -> dict[str, torch.Tensor]:
         """The captured region: reads the runner's buffers, never rebinds."""

@@ -3260,6 +3260,12 @@ class Engine:
         cg_runner = submodule_mgmt.accelerator_graph_runner
         return cg_runner is not None and cg_runner.captures_walk(graph_walk)
 
+    def step_capacity(self, node_name: str, graph_walk: str) -> tuple[int, ...] | None:
+        return self._submodules[node_name].submodule.step_capacity(graph_walk)
+
+    def step_load(self, node_name: str, graph_walk: str, request_info: CurrentForwardPassInfo) -> tuple[int, ...]:
+        return self._submodules[node_name].submodule.step_load(graph_walk, request_info)
+
     def capture_group(
         self, node_name: str, graph_walk: str, request_id: int,
         request_info: CurrentForwardPassInfo,

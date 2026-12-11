@@ -168,11 +168,10 @@ class VisionEncoderSubmodule(PackedBlockLoopEncoder):
     call. Grid maths runs in ``prepare_inputs`` and each frame is one segment
     of the node's ragged-attention step, so the only size the tower sees
     change is its patch count. The block loop is captured, its blocks compiled
-    (`compile_regions`), the step's requests packed in one replay. A request
-    over an eighth of a replay gets a step of its own (`cg_key_info`), and one
-    too large for a replay runs its block loop uncaptured. On top of the shared
-    encoder, the captured region also returns the hidden states after each
-    deepstack block.
+    (`compile_regions`), as many requests as fit packed in one replay
+    (`step_capacity`). One too large for a replay runs its block loop
+    uncaptured. On top of the shared encoder, the captured region also returns
+    the hidden states after each deepstack block.
     """
 
     # Patch-count buckets of one replay. A larger request runs eagerly.
@@ -213,21 +212,14 @@ class VisionEncoderSubmodule(PackedBlockLoopEncoder):
         """The step's one image or video grid, off its metadata (``VISION_GRID``)."""
         return [tuple(fwd_info.step_metadata[VISION_GRID])]
 
-    def split_batches_by_capture_key(self, graph_walk: str) -> bool:
-        return True
+    def step_capacity(self, graph_walk: str) -> tuple[int, int]:
+        """One replay's patches and frames: a step past it runs its requests back to back (`can_batch`), which holds
+        every request's embeddings until the last one is encoded."""
+        return self._replay_limits()
 
-    def cg_key_info(self, graph_walk: str, per_request_info: dict, **kwargs: Any) -> Any:
-        """The scheduler's group: requests small enough that any full step of
-        them fits one replay pack together (None); a larger one gets a step of
-        its own, replayed if it fits a replay alone. A step past a replay runs
-        its requests back to back (`can_batch`), which holds every request's
-        embeddings until the last one is encoded."""
-        def packs(info: CurrentForwardPassInfo) -> bool:
-            grid = self.grids(info)
-            patches, frames = sum(t * h * w for t, h, w in grid), sum(t for t, _, _ in grid)
-            return self._fits_replay(patches * self.MAX_BATCH_SIZE, frames * self.MAX_BATCH_SIZE)
-
-        return tuple(rid for rid, info in per_request_info.items() if not packs(info)) or None
+    def step_load(self, graph_walk: str, request_info: CurrentForwardPassInfo) -> tuple[int, int]:
+        grids = self.grids(request_info)
+        return sum(t * h * w for t, h, w in grids), sum(t for t, _, _ in grids)
 
     def prepare_inputs(
         self,

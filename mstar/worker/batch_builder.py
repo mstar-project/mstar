@@ -12,6 +12,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
+from operator import add, gt
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 if TYPE_CHECKING:
@@ -48,6 +49,9 @@ class StepCandidates:
     # `Engine.capture_group` for one rid of this key; None when the key's
     # steps don't split by capture key. The chain's rows share one group.
     capture_group: Callable[[int], Any] | None = None
+    # `NodeSubmodule.step_capacity`, and each rid's `step_load` against it; None for no such limit.
+    capacity: tuple[int, ...] | None = None
+    load_of: Callable[[int], tuple[int, ...]] | None = None
     # Each real walk's cap (None or absent: uncapped); under `graph_walk`, the
     # cap of a step mixing walks.
     walk_caps: dict[str, int | None] = field(default_factory=dict)
@@ -181,7 +185,8 @@ class FIFOBatchBuilder(BaseBatchBuilder):
     row of another group then waits for a step of its own: under TURNS the
     rows behind it pass it, since it leads the next step; under ARRIVAL they
     don't, or rows that came later would join the step's holders and keep it
-    from it.
+    from it. A row the step's capacity has no room for waits the same way, but
+    a chain doesn't end for it.
 
     Under a combined walk a step of one walk takes that walk's cap and a mixed
     step the combined walk's own, or with none the smallest of the caps of the
@@ -189,13 +194,13 @@ class FIFOBatchBuilder(BaseBatchBuilder):
     join in order; one whose walk would cap the step at or below the rows
     already in it is left out.
 
-    Of the rows ``build_batch`` gets, a fresh row the cap pushed out goes back
-    to its ready queue **only on a step that served a backlog**. Parking it
-    would refill the backlog from the queues on every pass, so it would never
-    drain, and since a key holding a backlog is served before any other node,
-    that node starves the rest: on ``wan22.yaml`` with ``dit`` capped at 1 a
-    fifth request's ``text_encoder`` waited 48.7 s for its first step against
-    0.2 s before backlogs were topped up. With no backlog it parks, so a split
+    Of the rows ``build_batch`` gets, a fresh row the cap or the capacity
+    pushed out goes back to its ready queue **only on a step that served a
+    backlog**. Parking it would refill the backlog from the queues on every
+    pass, so it would never drain, and since a key holding a backlog is served
+    before any other node, that node starves the rest: on ``wan22.yaml`` with
+    ``dit`` capped at 1 a fifth request's ``text_encoder`` waited 48.7 s for its
+    first step against 0.2 s before backlogs were topped up. With no backlog it parks, so a split
     set drains before anything new starts. A row held back for any other
     reason -- OOM backoff, pending remove, a foreign capture group, a walk the
     combined cap left out -- always parks: it cannot run this step whoever
@@ -222,7 +227,8 @@ class FIFOBatchBuilder(BaseBatchBuilder):
             rows.sort(key=line.key)  # stable: ties keep the order above
             strict = line.strict
         group_of = c.capture_group
-        if not ordered and group_of is None and c.one_walk is not None:
+        capacity = c.capacity
+        if not ordered and group_of is None and capacity is None and c.one_walk is not None:
             # every row fits and nothing splits them: the chain keeps its rows
             # as they are, and the others join if ready
             ready = c.ready
@@ -244,6 +250,7 @@ class FIFOBatchBuilder(BaseBatchBuilder):
         cap = c.walk_caps.get(c.one_walk) if step is None else None
         taken: list[int] = []
         held_back: set[int] = set()
+        load = (0,) * len(capacity) if capacity is not None else ()
         for rid in rows:
             in_chain = rid in chain
             if step is None:
@@ -269,6 +276,14 @@ class FIFOBatchBuilder(BaseBatchBuilder):
                         break
                     held_back.add(rid)
                     continue
+            if capacity is not None:
+                with_row = tuple(map(add, load, c.load_of(rid)))
+                # the first row in line always runs, over the capacity if it must
+                if taken and not in_chain and any(map(gt, with_row, capacity)):
+                    if strict:
+                        break
+                    continue
+                load = with_row
             if step is not None:
                 step.add(walk)
             taken.append(rid)
