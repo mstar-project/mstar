@@ -200,6 +200,20 @@ def _in_lora_package(name: str) -> bool:
     return name == LORA_PACKAGE or name.startswith(f"{LORA_PACKAGE}.")
 
 
+def _writes_layout(node: ast.AST) -> bool:
+    """Whether ``node`` writes a ``kv_layout`` entry: a dict key, a ``dict`` or ``update`` keyword, or an assigned
+    subscript."""
+    if isinstance(node, ast.Dict):
+        return any(isinstance(key, ast.Constant) and key.value == HAND_WRITTEN_LAYOUT for key in node.keys)
+    if isinstance(node, ast.Call):
+        name = node.func.id if isinstance(node.func, ast.Name) else getattr(node.func, "attr", None)
+        return name in {"dict", "update"} and any(keyword.arg == HAND_WRITTEN_LAYOUT for keyword in node.keywords)
+    return (
+        isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Store)
+        and isinstance(node.slice, ast.Constant) and node.slice.value == HAND_WRITTEN_LAYOUT
+    )
+
+
 def _violations(source: str, path: str = "") -> tuple[list[str], set[tuple[str, ...]]]:
     """What ``source``, the file at ``path``, does that the lint refuses, and the exceptions it used."""
     found, used = [], set()
@@ -234,8 +248,9 @@ def _violations(source: str, path: str = "") -> tuple[list[str], set[tuple[str, 
             found.append(f"def {node.name} at line {node.lineno}, which takes the built resources")
         elif isinstance(node, ast.FunctionDef) and node.name in HAND_WRITTEN_SPECS:
             found.append(f"def {node.name} at line {node.lineno}, which the engine no longer reads")
-        elif isinstance(node, ast.Constant) and node.value == HAND_WRITTEN_LAYOUT:
-            found.append(f"{node.value!r} at line {node.lineno}, where a model returns its layout under state_layout")
+        elif _writes_layout(node):
+            found.append(f"{HAND_WRITTEN_LAYOUT} written at line {node.lineno}, where a model returns its layout "
+                         "under state_layout")
         elif isinstance(node, ast.Attribute) and node.attr in FORBIDDEN_ATTRIBUTES:
             found.append(f".{node.attr} at line {node.lineno}")
         elif breaks:
@@ -422,7 +437,10 @@ def test_an_exception_for_one_file_refuses_the_import_in_another(monkeypatch):
     ("@torch.compiler.disable\ndef f(): pass", "torch.compiler.disable"),
     ("class M:\n    def bind_resources(self, resources): pass", "def bind_resources"),
     ("class M:\n    def get_node_resources(self): return []", "def get_node_resources"),
-    ("def f(): return {'kv_layout': {}}", "'kv_layout' at line 1"),
+    ("def f(): return {'kv_layout': {}}", "kv_layout written at line 1"),
+    ("def f(): return dict(kv_layout={})", "kv_layout written at line 1"),
+    ("def f(m): m.update(kv_layout={})", "kv_layout written at line 1"),
+    ("def f(m): m['kv_layout'] = {}", "kv_layout written at line 1"),
     ("from mstar.model.components.lora.modules import module_lora_spec", "module_lora_spec, which is the bridge's"),
     ("from mstar.model.components.lora import modules", "import modules, which is the bridge's"),
     ("from mstar.model.components import lora", "import lora, which is the bridge's"),
@@ -433,6 +451,10 @@ def test_an_exception_for_one_file_refuses_the_import_in_another(monkeypatch):
 def test_the_lint_catches_each_way_past_the_contract(source, expected):
     found, _ = _violations(source)
     assert len(found) == 1 and expected in found[0], found
+
+
+def test_the_lint_passes_a_read_of_kv_layout():
+    assert _violations("def f(m): return m.get('kv_layout'), m['kv_layout']") == ([], set())
 
 
 def test_the_lint_passes_the_contract_itself():
