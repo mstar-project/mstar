@@ -2345,7 +2345,7 @@ def _decode_ws_files(
             path.unlink(missing_ok=True)
         for entry in files or []:  # the ones not reached
             if isinstance(entry, dict) and isinstance(entry.get("data"), ws_frames.SavedUpload):
-                Path(entry["data"].claim()).unlink(missing_ok=True)
+                entry["data"].discard()
         raise
     return file_paths, parts
 
@@ -2643,7 +2643,9 @@ async def generate_ws(websocket: WebSocket):
             raise
         except Exception as exc:  # noqa: BLE001 — reported in-band, the socket stays up
             # before the send, which can wait on the socket: the call's appends
-            # and the next message wait on these
+            # and the next message wait on these, and any unclaimed pool-saved
+            # uploads must be gone before the client sees the refusal
+            ws_frames.discard_saved(message)
             if call is not None and not call.done():
                 call.set_result(None)
             release_turn()
@@ -2676,6 +2678,7 @@ async def generate_ws(websocket: WebSocket):
                 appends.pop(request_id, None)
             if file_paths:
                 _schedule_upload_cleanup(file_paths)
+            ws_frames.discard_saved(message)
             release_turn()   # cancelled before submitting
 
     async def append_one(
@@ -2695,6 +2698,7 @@ async def generate_ws(websocket: WebSocket):
         # checked before decoding, so a bad append to a call that has ended is
         # answered as late rather than ending anything
         if key is None or not api_server.taking_input(key):
+            ws_frames.discard_saved(message)
             reply(late, binary)
             return
         try:
@@ -2729,6 +2733,7 @@ async def generate_ws(websocket: WebSocket):
             else:
                 reply(late, binary)  # the call ended meanwhile: leave it be
         except Exception as exc:  # noqa: BLE001 — reported in-band, the socket stays up
+            ws_frames.discard_saved(message)
             if isinstance(exc, ValueError):  # the client's fault: no traceback
                 text, status = scrub_paths(str(exc)), 400
                 logger.info("generate/ws append for %s refused: %s", request_id, text)
@@ -2743,6 +2748,7 @@ async def generate_ws(websocket: WebSocket):
             if not api_server.reject_input(key, error, status):
                 reply(late, binary)
         finally:
+            ws_frames.discard_saved(message)
             unlink_files(file_paths)
 
     previous_turn: asyncio.Future | None = None
@@ -2775,15 +2781,18 @@ async def generate_ws(websocket: WebSocket):
                 del message["request_id"]
             request_id = message.get("request_id")
             if request_id is not None and not isinstance(request_id, str):
+                ws_frames.discard_saved(message)
                 reply({"request_id": None, "error": "request_id must be a string"}, binary)
                 continue
             try:
                 check_request_id(request_id)
             except ValueError as exc:
+                ws_frames.discard_saved(message)
                 reply({"request_id": request_id, "error": str(exc), "status": 400}, binary)
                 continue
             if _ws_is_append(message):
                 if request_id not in live:
+                    ws_frames.discard_saved(message)
                     reply({"request_id": request_id, "append": True,
                            "error": f"request {request_id!r} is not taking input on this socket"}, binary)
                     continue
@@ -2799,6 +2808,7 @@ async def generate_ws(websocket: WebSocket):
                 continue
             if request_id in live:
                 # refused as any id in flight is, and the call goes on
+                ws_frames.discard_saved(message)
                 reply({"request_id": request_id, "error": request_id_in_use(request_id),
                        "status": 409}, binary)
                 continue
@@ -2806,6 +2816,7 @@ async def generate_ws(websocket: WebSocket):
             if api_server.takes_stream_input and message.get("end_input") not in (None, True):
                 # a live call: appends find it by id, from the moment it is read
                 if request_id is None:
+                    ws_frames.discard_saved(message)
                     reply({"request_id": None, "error": "a live call needs a request_id"}, binary)
                     continue
                 call = live[request_id] = asyncio.get_running_loop().create_future()
