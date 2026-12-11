@@ -429,12 +429,18 @@ def test_rocm_and_cuda_device_facts_read_properties_then_table(fake_gpu, monkeyp
     assert (facts.memory_bytes, facts.l2_bytes, facts.hbm_gbps) == (192 * 1024 ** 3, 4 * MiB, 5300.0)
     assert device_facts(0) is facts, "cached per device"
 
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (9, 0))
+    seen_devices = []
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_capability",
+        lambda device=None: (seen_devices.append(device), (9, 0))[1],
+    )
     fake_gpu(
         CudaPlatform(), name="NVIDIA H100 80GB HBM3", multi_processor_count=132,
         total_memory=80 * 1024 ** 3, shared_memory_per_multiprocessor=233472, warp_size=32,
     )
     h100 = device_facts(0)
+    assert seen_devices == [torch.device("cuda", 0)]
     assert (h100.arch, h100.product, h100.lds_bytes, h100.l2_bytes) == ("sm_90", "h100-80gb-hbm3", 233472, 50 * MiB)
 
 

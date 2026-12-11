@@ -82,6 +82,18 @@ def test_rms_norm_operator_has_backend_neutral_name():
     assert hasattr(torch.ops.mstar, "rms_norm")
 
 
+@pytest.mark.parametrize("weight_bias", [0.0, 1.0])
+def test_comm_group_unfused_rms_norm_matches_unsharded_in_fp64(weight_bias):
+    from mstar.distributed.communication import _rms_norm
+    from mstar.engine.resources.rms_norm import gemma_rms_norm
+
+    torch.manual_seed(0)
+    x = torch.randn(4, 32, dtype=torch.float64)
+    w = torch.randn(32, dtype=torch.float64) * 0.1
+    expected = gemma_rms_norm(x, w, 1e-6) if weight_bias == 1.0 else run_rms_norm(x, w, 1e-6)
+    torch.testing.assert_close(_rms_norm(x, w, 1e-6, weight_bias), expected, rtol=0, atol=0)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="the fused add+norm is the CUDA path")
 def test_fused_add_rms_norm_compiles_without_a_graph_break():
     """FlashInfer's fused add+norm wrapper is plain Python, so traced it breaks

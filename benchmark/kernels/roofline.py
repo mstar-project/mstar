@@ -204,7 +204,7 @@ def device_facts(device=None, *, platform: Platform | None = None) -> DeviceFact
     index = device if isinstance(device, int) else (torch.device(device).index if device is not None else None)
     if index is None:
         index = torch.cuda.current_device()
-    return _gpu_facts(platform.name, platform.arch(index), index)
+    return _gpu_facts(platform.name, platform.arch(torch.device("cuda", index)), index)
 
 
 _PEAK_KEY = {
