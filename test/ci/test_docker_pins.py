@@ -5,6 +5,8 @@ import tomllib
 import unittest
 from pathlib import Path
 
+from packaging.requirements import Requirement
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DOCKER_DIR = REPO_ROOT / "mstar/integrations/dynamo/docker"
 DOCKERFILES = [DOCKER_DIR / "Dockerfile", DOCKER_DIR / "Dockerfile.dynamo-base"]
@@ -58,16 +60,16 @@ class DockerPinTests(unittest.TestCase):
             self.assertGreaterEqual(version(pin.group(1)), build_floor, path.name)
 
     def test_torchcodec_loads_beside_this_torch(self):
-        # torchcodec declares no torch requirement, and an older release fails to load beside a
-        # newer torch (0.17 on torch 2.10, 0.10 on torch 2.12); 0.17 and 1.0 load beside 2.14
-        args = build_args(DOCKERFILES[0])
-        self.assertGreaterEqual(version(args["TORCHCODEC_VERSION"]), (0, 17))
-        # every extra but XPU's, whose image pins the 0.16 build paired with its torch
+        # torchcodec declares no torch requirement, and a release before 0.12 loads only beside
+        # the torch it was built for (0.11 fails beside 2.14); 0.12 on build on torch's stable ABI
         extras = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())["project"]["optional-dependencies"]
-        pins = {name: d for name, deps in extras.items() if not name.endswith("_xpu")
-                for d in deps if re.match(r"torchcodec\b", d)}
-        self.assertIn("asr", pins)
-        self.assertEqual(set(pins.values()), {"torchcodec>=0.17"}, pins)
+        ranges = {name: req.specifier for name, deps in extras.items()
+                  for req in map(Requirement, deps) if req.name == "torchcodec"}
+        self.assertLessEqual({"asr", "all"}, ranges.keys())  # transcription decodes uploads with it
+        images = {build_args(path)["TORCHCODEC_VERSION"] for path in DOCKERFILES}
+        for name, accepted in ranges.items():
+            self.assertNotIn("0.11.0", accepted, name)
+            self.assertTrue(all(pin in accepted for pin in images), name)
 
     def test_no_requirement_names_triton(self):
         # CUDA torch pins the Triton it was built with; a bare "triton" beside it let uv's

@@ -32,8 +32,9 @@ ARG TORCH_INDEX=https://download.pytorch.org/whl/cu130
 ARG TORCH_VERSION=2.14.1
 ARG TORCHVISION_VERSION=0.29.1
 ARG TORCHAUDIO_VERSION=2.11.0
-# An older torchcodec fails to load beside a newer torch; 0.17 and 1.0 load
-# beside 2.14. It comes from the torch index, which has the build for its CUDA.
+# torchcodec before 0.12 loads only beside the torch it was built for; 1.0
+# (and 0.17 on cu126) is checked beside 2.14. It comes from the torch index,
+# which has the build for its CUDA.
 ARG TORCHCODEC_VERSION=1.0.0
 # flash-attn publishes no wheel for torch 2.11 or later, so the image installs
 # none unless this names one built for the torch above

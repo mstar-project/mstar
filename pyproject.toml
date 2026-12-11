@@ -166,7 +166,7 @@ minicpm_o = [
     "safetensors",
     "soundfile",
     "torchaudio",
-    "torchcodec>=0.17",
+    "torchcodec>=0.12",
     "transformers",
 ]
 
@@ -180,7 +180,7 @@ bagel = [
     "safetensors",
     "torchvision",
     "torchaudio",
-    "torchcodec>=0.17",
+    "torchcodec>=0.12",
     "transformers",
 ]
 
@@ -193,9 +193,9 @@ bagel_xpu = [
     "safetensors",
     "torchvision",
     "torchaudio",
-    # no floor: docker/Dockerfile.xpu pins torchcodec and torchcodec-xpu 0.16, the pair it
-    # checks with its PyTorch 2.13
-    "torchcodec",
+    # docker/Dockerfile.xpu pins torchcodec and torchcodec-xpu 0.16, the pair it checks with its
+    # PyTorch 2.13
+    "torchcodec>=0.12",
     "transformers",
     "vllm-xpu-kernels==0.1.15.4",
 ]
@@ -218,7 +218,7 @@ cosmos3 = [
     "Pillow>=12.3.0",
     "safetensors",
     "torchvision",
-    "torchcodec>=0.17",
+    "torchcodec>=0.12",
     "transformers",
 ]
 
@@ -236,7 +236,7 @@ qwen3_omni = [
     "numba>=0.61",
     "torchvision",
     "torchaudio",
-    "torchcodec>=0.17",
+    "torchcodec>=0.12",
     # the vision encoder builds its grid inputs with transformers.vision_utils
     "transformers>=5.18",
     "datasets",
@@ -296,7 +296,7 @@ chatterbox = [
     "safetensors",
     "setuptools<82",
     "tokenizers",
-    "torchcodec>=0.17",
+    "torchcodec>=0.12",
     "transformers",
 ]
 chatterbox_multilingual = [
@@ -314,7 +314,7 @@ cosyvoice3 = [
     "mooncake-transfer-engine>=0.3.13.post1",
     "safetensors",
     "soundfile",
-    "torchcodec>=0.17",
+    "torchcodec>=0.12",
     "transformers",
 ]
 
@@ -351,7 +351,7 @@ vjepa2 = [
     "huggingface-hub",
     "mooncake-transfer-engine>=0.3.13.post1",
     "safetensors",
-    "torchcodec>=0.17",
+    "torchcodec>=0.12",
 ]
 
 wan22 = [
@@ -425,7 +425,7 @@ vjepa2_ac = [
     "huggingface-hub",
     "mooncake-transfer-engine>=0.3.13.post1",
     "safetensors",
-    "torchcodec>=0.17",
+    "torchcodec>=0.12",
 ]
 
 # ASR models: Whisper-large-v3, Higgs Audio
@@ -437,10 +437,10 @@ asr = [
     "safetensors",
     # decodes WAV / FLAC / OGG / MP3 uploads without FFmpeg (torchcodec takes the rest)
     "soundfile",
-    # torchcodec declares no torch requirement, and an older release fails to load beside a
-    # newer torch (0.10 on torch 2.12). 0.17, the newest on PyTorch's CUDA 12 index, decodes
-    # beside torch 2.14, as 1.0 (CUDA 13 only) does
-    "torchcodec>=0.17",
+    # torchcodec declares no torch requirement. Each release before 0.12 was built for one
+    # torch and fails to load beside another (0.11 beside 2.14); 0.12 on build against
+    # torch's stable ABI from 2.11
+    "torchcodec>=0.12",
     "transformers",
     "datasets",
     "jiwer",  # WER computation for asr_eval.py
@@ -459,7 +459,7 @@ glm = [
     # GLM-5.3-Flash's image and video processors, which the API process runs
     "transformers>=5.17",
     # the video loader samples frames with it, as transformers does
-    "torchcodec>=0.17",
+    "torchcodec>=0.12",
 ]
 
 all = [
@@ -480,7 +480,7 @@ all = [
     "safetensors",
     "torchvision",
     "torchaudio",
-    "torchcodec>=0.17",
+    "torchcodec>=0.12",
     # Qwen3-TTS's speech tokenizer (qwen-tts, installed --no-deps) needs check_model_inputs,
     # and Qwen3-Omni's vision encoder needs transformers.vision_utils
     "transformers>=5.18",
