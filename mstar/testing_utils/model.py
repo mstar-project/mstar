@@ -36,14 +36,16 @@ class StubModel(Model):
 
 def make_model(**overrides) -> StubModel:
     """A ``StubModel`` with ``overrides`` replacing its methods and attributes by name;
-    a name ``Model`` does not have raises ``TypeError``. A real class holds them, so the
+    a name ``StubModel`` does not have raises ``TypeError``. A real class holds them, so the
     chunk wrapping of ``get_graph_walk_graphs`` applies as it does for a real model."""
     return stub_with(StubModel, overrides)
 
 
 def add_node_specs(monkeypatch) -> None:
     """Has the engine build a `StubModel`'s `node_specs` beside the specs it declares. Every model on the contract
-    declares its state, so this is how a test hands the engine a spec no declaration builds."""
+    declares its state, so this is how a test hands the engine a spec no declaration builds. It replaces
+    `adapters.node_resources`, so it reaches the callers that import it when they run, as `enabled_resources` does,
+    and test/modular's conftest applies it to the tests there."""
     from mstar.engine.state import adapters
 
     declared = adapters.node_resources

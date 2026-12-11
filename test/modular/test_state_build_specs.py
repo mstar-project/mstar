@@ -56,6 +56,7 @@ from mstar.engine.state import (
     TensorType,
     Value,
     Window,
+    adapters,
     position,
 )
 from mstar.engine.state.adapters import (
@@ -743,12 +744,12 @@ def test_validate_deployment_refuses_log_probs_on_several_draws(tmp_path):
     )
 
 
-def test_validate_deployment_skips_building_specs_after_a_declaration_problem(tmp_path):
-    class _NoSpecs(_Declaring):
-        def node_specs(self):
-            raise AssertionError("specs were built from a declaration with a problem")
+def test_validate_deployment_skips_building_specs_after_a_declaration_problem(tmp_path, monkeypatch):
+    def build_specs(*args, **kwargs):
+        raise AssertionError("specs were built from a declaration with a problem")
 
-    problems = _validation_problems(_NoSpecs(_kv(nodes={"dit"})), tmp_path)
+    monkeypatch.setattr(adapters, "build_specs", build_specs)
+    problems = _validation_problems(_Declaring(_kv(nodes={"dit"})), tmp_path)
     assert len(problems) == 2 and problems[0].startswith("Array 'kv'.nodes"), problems
 
 
