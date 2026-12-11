@@ -89,8 +89,17 @@ class BatchMLAPagedAttentionWrapper:
         qo_host = [int(x) for x in qo_indptr.tolist()]
         lens_host = [int(x) for x in kv_len_arr.tolist()]
         batch = len(qo_host) - 1
-        # every backend plans as fa2/fa3's MLA planner does (auto's choice on Hopper)
-        allocate(mla_allocations(qo_host, batch, num_heads, head_dim_ckv), buffer_bytes(self._float_workspace_buffer))
+        # every backend plans as fa2/fa3's MLA planner does (auto's choice on Hopper), which
+        # refuses a float workspace short of its partials before it allocates anything
+        allocations = mla_allocations(qo_host, batch, num_heads, head_dim_ckv)
+        need = sum(size for buffer, _, size, _ in allocations if buffer == "float")
+        if buffer_bytes(self._float_workspace_buffer) < need:
+            names = [self._backend] if self._backend in ("fa2", "fa3") else ["fa3", "fa2"]
+            reasons = [f"{name} MLA needs {need} float workspace bytes for partial outputs and LSE."
+                       for name in names]
+            raise gpu_error(ValueError(reasons[0] if len(names) == 1 else "No supported planned MLA backend: "
+                                       + "; ".join(f"{n}: {r}" for n, r in zip(names, reasons, strict=True))))
+        allocate(allocations, buffer_bytes(self._float_workspace_buffer))
         if self._use_cuda_graph:
             if batch + 1 != len(self._qo_indptr_buf):
                 raise gpu_error(ValueError(
@@ -109,6 +118,7 @@ class BatchMLAPagedAttentionWrapper:
             self._kv_indices_buf = _copy(kv_indices, self.device)
             self._kv_len_arr_buf = _copy(kv_len_arr, self.device)
         self._batch_size = batch
+        self._planned_query_shape = (qo_host[batch], num_heads)
         self._num_heads = num_heads
         self._head_dim_ckv = head_dim_ckv
         self._head_dim_kpe = head_dim_kpe
@@ -144,6 +154,8 @@ class BatchMLAPagedAttentionWrapper:
             _not_supported("mla run(kv_len=, page_table=) (the trtllm-gen path)")
         if ckv_scale is not None or ckv_scale_arr is not None or kpe_scale is not None:
             _not_supported("mla run with fp8 latent scales")
+        if tuple(q_nope.shape[:2]) != self._planned_query_shape:
+            raise gpu_error(ValueError("q_nope rows and heads must match the planned query shape."))
         if out is None:
             out = torch.empty(q_nope.shape, dtype=self._cached_q_data_type, device=q_nope.device)
         if return_lse and lse is None:
