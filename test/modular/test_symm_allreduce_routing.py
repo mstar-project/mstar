@@ -570,7 +570,10 @@ class _Workspace:
         self.max_bytes = max_bytes
 
     def is_buffer_size_sufficient(self, tp_size, num_tokens, hidden_dim, dtype):
-        return num_tokens * hidden_dim * dtype.itemsize <= tp_size * self.max_bytes
+        fits = num_tokens * hidden_dim * dtype.itemsize <= tp_size * self.max_bytes
+        if not fits:  # as FlashInfer's check does, for each message it turns away
+            logging.getLogger("flashinfer").warning("Workspace is insufficient for problem size.")
+        return fits
 
 
 @pytest.fixture
@@ -616,17 +619,22 @@ def test_flashinfer_without_a_workspace_falls_back_to_nccl(monkeypatch, flashinf
     (_Matrix((64, 4096)), True),  # 512 KiB, the max
     (_Matrix((1, 4096)), True),
     (_Matrix((65, 4096)), False),
+    (_Matrix((8192, 4096)), False),  # a prefill chunk's, past what FlashInfer's own check takes
     (_Matrix((4096,)), False),
     (_Matrix((8, 4096), dtype=torch.float32), False),
     (_Matrix((8, 4096), contiguous=False), False),
     (_Matrix((8, 4096), is_cuda=False), False),
 ])
-def test_flashinfer_routing(nccl_calls, flashinfer, message, kernel):
+def test_flashinfer_routing(nccl_calls, flashinfer, caplog, message, kernel):
     g, _, routed = flashinfer
     g._all_reduce = AllReduce.new(g, "flashinfer")
-    assert g.all_reduce(message) is message
+    with caplog.at_level(logging.WARNING):
+        assert g.all_reduce(message) is message
     assert routed == ([message] if kernel else [])
     assert nccl_calls == ([] if kernel else [(message, g.device_group)])
+    # past the cap the backend goes to NCCL before FlashInfer's check, which warns on each
+    # message it turns away: a prefill's worth of lines a step
+    assert caplog.records == []
 
 
 def test_compiled_flashinfer_goes_nccl(monkeypatch, nccl_calls, flashinfer):

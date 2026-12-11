@@ -237,6 +237,7 @@ class FlashInferAllReduce(AllReduce):
             not torch.compiler.is_compiling()
             and input_.dim() == 2 and input_.dtype == torch.bfloat16
             and input_.is_cuda and input_.is_contiguous()
+            # the cap before FlashInfer's check, which logs a warning for each message it turns away
             and input_.shape[0] * input_.shape[1] * input_.dtype.itemsize <= self.max_bytes
             and _WORKSPACES[self.ws_id].is_buffer_size_sufficient(self.world_size, *input_.shape, input_.dtype)
         ):
