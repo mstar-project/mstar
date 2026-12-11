@@ -1,37 +1,42 @@
-"""Kernel ops by name: their implementations, and the once-per-shape table lookup.
+"""Kernel ops by name: torch.library dispatch, parity bar, and tuned-config table lookup.
 
-An op is declared next to its kernels and registered under a stable name. It names the static
-dimensions its tuned configs are keyed by (its shape) and the dynamic one its rows are keyed by
-(its bucket, a token count), and lists its implementations::
+An op is declared next to its kernels and registered under a stable name. It may declare
 
-    MOE_GEMM = register(KernelOp(
-        name="moe_gemm", shape=("E", "N", "K", "top_k"), bucket="M",
-        impls=(Impl("triton", check=_triton_unavailable, tolerance=Tolerance(1e-2, 1e-3)),),
-    ))
+- tuned-config table metadata: the static dimensions its configs are keyed by (``shape``),
+  the dynamic one its rows are keyed by (``bucket``), and its table implementations
+  (``impls``), looked up once per process with :meth:`KernelOp.lookup`;
+- a ``torch.library`` operator (when ``schema`` is set): its schema, fake, portable
+  reference, per-platform/per-arch factories picked lazily by :class:`PlatformDispatch`,
+  its parity bar (:class:`Tolerance`), and synthetic inputs/warm shapes for warm-up, parity
+  tests, and the kernel harness.
 
-An implementation says why it can't run a :class:`Target`, and how far a candidate config's output
-may sit from the reference output its sweep compares it with. The code that launches an op asks
-:meth:`KernelOp.lookup` for the tuned entry of its (dtype, shape) on its GPU and keeps its
-built-in config where there is none. A lookup reads the tables once per process and logs what it
-found, or the sweep command that would tune the shape. Its inputs (the package's tables,
-``MSTAR_KERNEL_TABLES`` and the GPU model) are the same on every rank of a node, so the ranks of
-a lockstep instance pick the same configs.
+``python -m mstar.kernels [--probe] [--json]`` lists every op.
 """
 
 from __future__ import annotations
 
 import bisect
+import dataclasses
 import importlib
 import logging
 import math
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
+from typing import Any
 
 import torch
 
 from mstar.kernels.table import Choice, Rows, TableEntry, device_key, dtype_name, find_entries, load_table
+from mstar.platforms import current_platform
+from mstar.platforms.dispatch import Factory, PlatformDispatch
 
 logger = logging.getLogger(__name__)
+
+NAMESPACE = "mstar"
+# One fragment for every schema-bearing op registered here. Ops are defined through
+# `Library` rather than `torch.library.custom_op`, whose Python wrapper costs more per
+# eager call.
+_LIB = torch.library.Library(NAMESPACE, "FRAGMENT")
 
 # Ops whose module registers them on import, so a tool can find one by name alone.
 _OP_MODULES = {
@@ -39,9 +44,15 @@ _OP_MODULES = {
     "moe_decode": "mstar.utils.fused_moe.decode",
     "fp8_linear": "mstar.utils.dense_fp8",
     "ragged_attention": "mstar.engine.resources.attn.ragged.kernels",
+    "rms_norm": "mstar.engine.resources.rms_norm.rms_norm",
+    "fused_add_rms_norm": "mstar.engine.resources.rms_norm.rms_norm",
 }
 
+_ARCH_PLATFORMS = ("cuda", "rocm", "xpu", "cpu")
+_PLATFORM_KEYS = (*_ARCH_PLATFORMS, "default")
+
 _OPS: dict[str, KernelOp] = {}
+_RUNTIMES: dict[str, _OpRuntime] = {}
 _LOOKUPS: dict[tuple, TableEntry | None] = {}
 _RESET_HOOKS: list[Callable[[], None]] = []
 
@@ -57,20 +68,71 @@ class Target:
 
 @dataclass(frozen=True)
 class Tolerance:
-    """How close a candidate's output must sit to the reference output for the sweep to time it:
-    every element finite, and max |out - ref| <= rtol * max |ref| + atol."""
+    """How close a candidate's output must sit to the reference output.
 
-    rtol: float
+    - ``accumulated`` (default): every element finite, and
+      ``max |out - ref| <= rtol * max |ref| + atol`` (plus optional ``rel_norm``).
+    - ``rounded_once``: fp32 math rounded once to nearest even — every element within one
+      ulp of the fp64 reference rounded to the output dtype, and relative L2 distance
+      ``<= rel_norm``.
+    - ``exact``: bit for bit identical after rounding the reference to the output dtype.
+    """
+
+    rtol: float = 0.0
     atol: float = 0.0
+    kind: str = "accumulated"
+    rel_norm: float | None = None
+
+    def __post_init__(self) -> None:
+        if self.kind not in ("accumulated", "rounded_once", "exact"):
+            raise ValueError(f"unknown tolerance kind {self.kind!r}")
+
+    @classmethod
+    def rounded_once(cls, rel_norm: float = 1e-4) -> Tolerance:
+        return cls(rtol=0.0, atol=0.0, kind="rounded_once", rel_norm=rel_norm)
+
+    @classmethod
+    def accumulated(cls, rtol: float = 1.6e-2, atol: float = 0.0, rel_norm: float | None = None) -> Tolerance:
+        return cls(rtol=rtol, atol=atol, kind="accumulated", rel_norm=rel_norm)
+
+    @classmethod
+    def exact(cls) -> Tolerance:
+        return cls(rtol=0.0, atol=0.0, kind="exact", rel_norm=None)
 
     def error(self, out: torch.Tensor, ref: torch.Tensor) -> float:
         """The worst deviation as a fraction of what is allowed: at most 1 passes."""
-        out, ref = out.float(), ref.float()
-        if out.shape != ref.shape or not bool(torch.isfinite(out).all()):
+        if out.shape != ref.shape:
             return math.inf
-        worst = float((out - ref).abs().max()) if out.numel() else 0.0
-        allowed = self.rtol * (float(ref.abs().max()) if ref.numel() else 0.0) + self.atol
-        return worst / allowed if allowed > 0 else (0.0 if worst == 0 else math.inf)
+        if self.kind == "accumulated" and self.rel_norm is None:
+            out_f, ref_f = out.float(), ref.float()
+            if not bool(torch.isfinite(out_f).all()):
+                return math.inf
+            worst = float((out_f - ref_f).abs().max()) if out_f.numel() else 0.0
+            allowed = self.rtol * (float(ref_f.abs().max()) if ref_f.numel() else 0.0) + self.atol
+            return worst / allowed if allowed > 0 else (0.0 if worst == 0 else math.inf)
+
+        from mstar.kernels.numerics import compare
+
+        if out.dtype.is_floating_point and not bool(torch.isfinite(out).all()):
+            return math.inf
+        cmp = compare(out, ref, self)
+        if not out.dtype.is_floating_point or self.kind == "exact":
+            return 0.0 if cmp.ok else math.inf
+        if self.kind == "rounded_once":
+            elem_err = cmp.max_ulps
+        else:
+            out_f, ref_f = out.float(), ref.float()
+            worst = float((out_f - ref_f).abs().max()) if out_f.numel() else 0.0
+            allowed = self.rtol * (float(ref_f.abs().max()) if ref_f.numel() else 0.0) + self.atol
+            elem_err = worst / allowed if allowed > 0 else (0.0 if worst == 0 else math.inf)
+        norm_err = 0.0
+        if self.rel_norm is not None:
+            norm_err = cmp.rel_norm / self.rel_norm if self.rel_norm > 0 else (
+                0.0 if cmp.rel_norm == 0 else math.inf
+            )
+        if cmp.mismatched > 0 and max(elem_err, norm_err) <= 1.0:
+            return math.inf
+        return max(elem_err, norm_err)
 
 
 EXACT = Tolerance(0.0)
@@ -94,6 +156,15 @@ class Impl:
         return None if self.check is None else self.check(target)
 
 
+@dataclass
+class _OpRuntime:
+    """Per-op dispatch state bound when a schema-bearing ``KernelOp`` is registered."""
+
+    dispatch: PlatformDispatch
+    failures: dict[str, str]
+    default_is_reference: bool
+
+
 def describe_rows(rows: Rows) -> str:
     """``1-2 triton {...}, 3+ triton {...}``: the token counts each row takes."""
     if len(rows) == 1:
@@ -114,22 +185,49 @@ def row_bounds(rows: Rows) -> tuple[int, ...]:
 
 @dataclass(frozen=True)
 class KernelOp:
-    """A stable kernel signature: the static dimensions that key its tuned configs (``shape``),
-    the dynamic one its rows are keyed by (``bucket``, None for one row per shape), the
-    implementations its rows may name, and the dtypes its sweep times (``sweep_dtypes``, None
-    for every one; an entry of another dtype is measured end to end)."""
+    """A stable kernel op: tuned-config table metadata, an optional ``mstar::<name>``
+    ``torch.library`` operator, or both."""
 
     name: str
-    shape: tuple[str, ...]
-    bucket: str | None
-    impls: tuple[Impl, ...]
+    shape: tuple[str, ...] = ()
+    bucket: str | None = None
+    impls: tuple[Impl, ...] = ()
     doc: str = ""
     sweep_dtypes: tuple[str, ...] | None = None
+    # Optional torch.library op declaration
+    schema: str | None = None
+    fake: Callable[..., Any] | None = None
+    reference: Callable[..., Any] | None = None
+    factories: Mapping[str, Factory] | None = None
+    archs: Mapping[str, Factory] | None = None
+    fallback_to_reference: bool = False
+    tags: tuple[torch.Tag, ...] = ()
+    inputs: Callable[..., tuple] | None = None
+    warm_shapes: tuple[Mapping[str, int], ...] = ()
+    warm_dtypes: tuple[torch.dtype, ...] = (torch.bfloat16,)
+    tolerance: Tolerance = Tolerance.rounded_once()
 
     def __post_init__(self) -> None:
         names = [impl.name for impl in self.impls]
-        if not names or len(set(names)) != len(names):
+        if self.schema is None:
+            if not names or len(set(names)) != len(names):
+                raise ValueError(f"op {self.name!r} needs implementations with distinct names, got {names}")
+            return
+        if len(set(names)) != len(names):
             raise ValueError(f"op {self.name!r} needs implementations with distinct names, got {names}")
+        if self.fake is None or self.reference is None:
+            raise ValueError(f"{self.qualname}: a schema-bearing op needs both fake and reference")
+        if self.factories:
+            unknown = [k for k in self.factories if k not in _PLATFORM_KEYS]
+            if unknown:
+                raise ValueError(f"{self.qualname}: unknown implementation keys {unknown}")
+        if self.archs:
+            for key in self.archs:
+                platform, _, arch = key.partition(":")
+                if platform not in _ARCH_PLATFORMS or not arch:
+                    raise ValueError(f"{self.qualname}: {key!r} is not a '<platform>:<arch>' key")
+
+    # --- table metadata & lookup --------------------------------------------
 
     def impl(self, name: str) -> Impl:
         for impl in self.impls:
@@ -218,6 +316,198 @@ class KernelOp:
                     entry.provenance.get("date"))
         return entry
 
+    # --- torch.library op dispatch ------------------------------------------
+
+    @property
+    def qualname(self) -> str:
+        return f"{NAMESPACE}::{self.name}"
+
+    @property
+    def factory_keys(self) -> tuple[str, ...]:
+        return (*(self.factories or ()), *(self.archs or ()))
+
+    def _runtime(self) -> _OpRuntime:
+        rt = _RUNTIMES.get(self.name)
+        if rt is None:
+            raise RuntimeError(f"kernel op {self.name!r} has no bound torch.library schema")
+        return rt
+
+    @property
+    def op(self) -> torch._ops.OpOverloadPacket:
+        self._runtime()
+        return getattr(getattr(torch.ops, NAMESPACE), self.name)
+
+    @property
+    def dispatch(self) -> PlatformDispatch:
+        """What accelerator tensors reach: the implementation for this process's
+        platform and architecture, called with the op's arguments."""
+        return self._runtime().dispatch
+
+    def __call__(self, *args, **kwargs):
+        return self.op(*args, **kwargs)
+
+    def implementation_key(self) -> str | None:
+        """Which implementation this process runs: a factory/arch key, ``"reference"``,
+        or None when calling it on a GPU would raise. Runs no factory."""
+        rt = self._runtime()
+        key = rt.dispatch.selected_key()
+        if key == "default" and rt.default_is_reference:
+            return "reference"
+        return key
+
+    def implementation(self) -> Callable[..., Any]:
+        """The callable accelerator tensors reach, running its factory on first use."""
+        return self._runtime().dispatch.resolve()
+
+    def unavailable_reason(self) -> str | None:
+        """None when an implementation (not the reference fallback) serves this
+        platform; otherwise why not. Runs the factory, so call it at build time,
+        never inside a capture."""
+        rt = self._runtime()
+        key = rt.dispatch.selected_key()
+        if key is None:
+            return f"no implementation for platform {current_platform.name}"
+        if key == "default" and rt.default_is_reference:
+            return f"no implementation for platform {current_platform.name}; runs the reference"
+        rt.dispatch.resolve()
+        return rt.failures.get(key)
+
+    def mutated_args(self) -> tuple[int, ...]:
+        """Positions of the arguments the op writes in place."""
+        schema = self.op.default._schema
+        return tuple(
+            i for i, arg in enumerate(schema.arguments)
+            if arg.alias_info is not None and arg.alias_info.is_write
+        )
+
+    def warm(
+        self,
+        shapes: Iterable[Mapping[str, int]] | None = None,
+        *,
+        dtype: torch.dtype | None = None,
+        device: torch.device | str | None = None,
+    ) -> list[Mapping[str, int]]:
+        """Resolve the implementation and run the op once on synthetic inputs of each
+        shape (``warm_shapes`` by default) on ``device`` (the current GPU by default),
+        so imports, JIT builds and autotuning happen now and not inside a captured graph."""
+        device = torch.device(device if device is not None else "cuda")
+        if device.type != "cpu":
+            self.implementation()
+        if self.inputs is None:
+            return []
+        dtype = dtype or self.warm_dtypes[0]
+        ran = []
+        for shape in self.warm_shapes if shapes is None else shapes:
+            self.op(*self.inputs(shape, dtype, device, None))
+            ran.append(shape)
+        return ran
+
+    def describe(self, probe: bool = False) -> dict[str, Any]:
+        """Structured summary for ``python -m mstar.kernels``."""
+        info: dict[str, Any] = {
+            "name": self.name,
+            "op": self.qualname if self.schema is not None else self.name,
+            "schema": self.schema,
+            "shape": list(self.shape),
+            "bucket": self.bucket,
+            "table_impls": [impl.name for impl in self.impls],
+        }
+        if self.schema is not None:
+            assert self.reference is not None
+            info.update(
+                impls=list(self.factory_keys),
+                reference=f"{self.reference.__module__}.{self.reference.__qualname__}",
+                fallback_to_reference=self.fallback_to_reference,
+                tolerance=dataclasses.asdict(self.tolerance),
+                warm_shapes=[dict(s) for s in self.warm_shapes],
+            )
+            if probe:
+                reason = self.unavailable_reason()
+                key = self.implementation_key()
+                info["platform"] = current_platform.name
+                info["implementation"] = key
+                info["unavailable_reason"] = reason
+                info["runs"] = "reference" if key == "reference" or (reason and self.fallback_to_reference) else key
+        else:
+            info["impls"] = [impl.name for impl in self.impls]
+            if probe:
+                info["platform"] = current_platform.name
+        return info
+
+
+def _reference_factory(op: KernelOp, reason: str) -> Factory:
+    assert op.reference is not None
+    reference = op.reference
+
+    def build():
+        logger.warning("%s runs its torch reference on %s: %s", op.qualname, current_platform.name, reason)
+        return reference
+
+    return build
+
+
+def _guard_factory(op: KernelOp, key: str, factory: Factory, failures: dict[str, str]) -> Factory:
+    """``factory``, recording why it failed; a failure leaves the reference (with
+    ``fallback_to_reference``) or a callable that raises."""
+
+    def build():
+        try:
+            impl = factory()
+        except Exception as exc:  # noqa: BLE001  any import or build error
+            error = exc
+        else:
+            failures.pop(key, None)
+            return impl
+        reason = f"{type(error).__name__}: {error}"
+        failures[key] = reason
+        if op.fallback_to_reference:
+            return _reference_factory(op, reason)()
+
+        def unavailable(*args, **kwargs):
+            raise RuntimeError(f"{op.qualname} cannot run on {key}: {reason}") from error
+
+        return unavailable
+
+    return build
+
+
+def _bind_schema_op(op: KernelOp) -> _OpRuntime:
+    assert op.schema is not None and op.fake is not None and op.reference is not None
+    failures: dict[str, str] = {}
+    guarded_factories = {
+        key: _guard_factory(op, key, factory, failures)
+        for key, factory in (op.factories or {}).items()
+    }
+    guarded_archs = {
+        key: _guard_factory(op, key, factory, failures)
+        for key, factory in (op.archs or {}).items()
+    }
+    default = guarded_factories.pop("default", None)
+    default_is_reference = default is None and op.fallback_to_reference
+    if default_is_reference:
+        default = _reference_factory(op, "no implementation for this platform")
+    dispatch = PlatformDispatch(
+        op.qualname,
+        default=default,
+        archs=guarded_archs,
+        on_reset=failures.clear,
+        **guarded_factories,
+    )
+
+    # pt2-compliant, as torch.library.custom_op tags its ops
+    _LIB.define(op.name + op.schema, tags=(torch.Tag.pt2_compliant_tag, *op.tags))
+
+    def accelerated(*args, **kwargs):
+        return dispatch(*args, **kwargs)
+
+    accelerated.__name__ = f"{op.name}_accelerated"
+    # torch calls AMD GPUs "cuda" devices too: the dispatch picks by platform
+    _LIB.impl(op.name, accelerated, "CUDA")
+    _LIB.impl(op.name, accelerated, "XPU")
+    _LIB.impl(op.name, op.reference, "CompositeExplicitAutograd")
+    torch.library.register_fake(op.qualname, op.fake, lib=_LIB)
+    return _OpRuntime(dispatch=dispatch, failures=failures, default_is_reference=default_is_reference)
+
 
 def _device(device: torch.device | int | str | None) -> torch.device:
     """The device a lookup is for: an index or an index-less ``cuda`` means that GPU or the
@@ -233,16 +523,22 @@ def _device(device: torch.device | int | str | None) -> torch.device:
 
 
 def register(op: KernelOp) -> KernelOp:
-    """Add ``op`` under its name. A second op with the same name is a bug, not an override."""
+    """Add ``op`` under its name. A second op with the same name is a bug, not an override.
+    If ``op.schema`` is set, binds ``mstar::<name>`` on the shared ``torch.library`` fragment."""
     existing = _OPS.get(op.name)
-    if existing is not None and existing != op:
-        raise ValueError(f"kernel op {op.name!r} is already registered")
+    if existing is not None:
+        if existing != op:
+            raise ValueError(f"kernel op {op.name!r} is already registered")
+        return existing
+    if op.schema is not None:
+        _RUNTIMES[op.name] = _bind_schema_op(op)
     _OPS[op.name] = op
     return op
 
 
 def get_op(name: str) -> KernelOp:
-    """The op registered as ``name``, importing the module that declares it if needed."""
+    """The op registered as ``name`` (or ``"mstar::<name>"``), importing its module if needed."""
+    name = name.removeprefix(f"{NAMESPACE}::")
     if name not in _OPS and name in _OP_MODULES:
         importlib.import_module(_OP_MODULES[name])
     try:
@@ -255,10 +551,27 @@ def op_names() -> list[str]:
     return sorted(set(_OPS) | set(_OP_MODULES))
 
 
+def load_all(*, ignore_import_errors: bool = False) -> list[KernelOp]:
+    """Import every module in ``_OP_MODULES``, then return all registered ops sorted by name."""
+    for module in dict.fromkeys(_OP_MODULES.values()):
+        try:
+            importlib.import_module(module)
+        except ImportError as exc:
+            if not ignore_import_errors:
+                raise
+            logger.debug("skipping kernel module %s: %s", module, exc)
+    return [_OPS[name] for name in sorted(_OPS)]
+
+
 def on_reset(hook: Callable[[], None]) -> Callable[[], None]:
     """Run ``hook`` in :func:`reset_lookups`: for a module's own cache of what it looked up."""
     _RESET_HOOKS.append(hook)
     return hook
+
+
+def reset_dispatches() -> None:
+    """Drop every op's cached platform implementation and failure record."""
+    PlatformDispatch.reset_all()
 
 
 def reset_lookups() -> None:

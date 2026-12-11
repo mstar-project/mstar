@@ -125,6 +125,7 @@
           "contributing/graph-and-nodes",
           "contributing/state-contract",
           "contributing/batching-and-placement",
+          "contributing/kernels",
           "contributing/worked-examples",
           "evaluation/compare",
           "contributing/legacy-resources"
