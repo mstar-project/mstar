@@ -476,18 +476,22 @@ def test_flashinfers_planner_runs_short_of_a_small_workspace():
             raise SystemExit("a short workspace re-planned")
         except RuntimeError:
             unplanned()
-        # auto takes fa3, which keeps no partials, only where its kernels serve the plan
-        rows, pages = torch.tensor([0, 16, 32], dtype=torch.int32), torch.tensor([0, 2, 4], dtype=torch.int32)
-        for head_dim, kv_dtype, overflows in ((128, torch.bfloat16, False), (80, torch.bfloat16, True),
-                                              (128, torch.float8_e4m3fn, True)):
+        # auto takes fa3, which keeps no partials, only where its kernels serve the plan and some
+        # row has more than 64 queries
+        pages = torch.tensor([0, 5, 10], dtype=torch.int32)
+        for queries, head_dim, kv_dtype, overflows in ((80, 128, torch.bfloat16, False),
+                                                       (16, 128, torch.bfloat16, True),
+                                                       (80, 80, torch.bfloat16, True),
+                                                       (80, 128, torch.float8_e4m3fn, True)):
             auto = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
                 torch.empty(1024, dtype=torch.uint8, device="cuda"), "NHD", use_cuda_graph=True,
                 qo_indptr_buf=torch.zeros(3, **i32), paged_kv_indptr_buf=torch.zeros(3, **i32),
-                paged_kv_indices_buf=torch.zeros(8, **i32), paged_kv_last_page_len_buf=torch.ones(2, **i32))
+                paged_kv_indices_buf=torch.zeros(10, **i32), paged_kv_last_page_len_buf=torch.ones(2, **i32))
+            rows = torch.tensor([0, queries, 2 * queries], dtype=torch.int32)
             try:
-                auto.plan(rows, pages, torch.arange(4, dtype=torch.int32), torch.tensor([16, 16], dtype=torch.int32),
+                auto.plan(rows, pages, torch.arange(10, dtype=torch.int32), torch.tensor([16, 16], dtype=torch.int32),
                           8, 8, head_dim, 16, causal=True, q_data_type=torch.bfloat16, kv_data_type=kv_dtype)
-                assert not overflows, (head_dim, kv_dtype)
+                assert not overflows, (queries, head_dim, kv_dtype)
             except RuntimeError as e:
                 assert overflows and "allocating memory for batch_prefill_tmp_v" in str(e), e
         # tensor-core decode's auto is fa2, or the rule's answer when fp8 is in play
@@ -582,7 +586,7 @@ def test_flashinfers_planner_port_answers_as_flashinfers_own():
             if c["planner"] == "fa2":
                 return prefill_allocations(c["qo"], c["kv"], c["rows"], batch, *c["heads"], c["page"], c["graph"],
                                            *c["hd"], c["window"], c["fixed"], c["disable"], c["colocated"],
-                                           c["uniform"], kv_bytes=c["kv_bytes"])
+                                           c["uniform"], c["fixed_uniform"], kv_bytes=c["kv_bytes"])
             if c["planner"] == "fa3":
                 return fa3_allocations(c["qo"], c["rows"], batch, c["heads"][0], c["graph"], c["hd"][1])
             if c["planner"] == "mla":
