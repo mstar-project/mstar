@@ -109,6 +109,9 @@ class DSAManager(Resource):
         self._sparse_plans: dict[tuple[str, int, int], sparse_mla.SparseGraphPlan] = {}
         # (walk, capture slot) -> the index buffer its plans share
         self._sparse_indices: dict[tuple[str, int], torch.Tensor] = {}
+        # the pinned zeros every graph plan hands FlashInfer for slots (`SparseGraphPlan`), one
+        # allocation for all of them: at 8192 rows x 2048 slots it is 64 MiB of page-locked memory
+        self._planned_slots: torch.Tensor | None = None
         # an eager step's sparse plans, reused
         self._eager = (sparse_mla.EagerSparsePlans(self._workspaces)
                        if device.type == "cuda" else None)
@@ -253,8 +256,10 @@ class DSAManager(Resource):
                 # plan's spare index entry
                 indices = self._sparse_indices[key[:2]] = torch.zeros(
                     rows * width + 1, dtype=torch.int32, device=self._device)
+            if self._planned_slots is None or self._planned_slots.numel() < rows * width:
+                self._planned_slots = torch.zeros(rows * width, dtype=torch.int32, pin_memory=True)
             sparse_plan = self._sparse_plans[key] = sparse_mla.SparseGraphPlan(
-                rows, width, self._workspaces.get(walk, slot), indices)
+                rows, width, self._workspaces.get(walk, slot), indices, self._planned_slots)
         sparse_plan.plan(lens, self.num_heads, self.kv_lora_rank, self.kpe, self.config.sm_scale)
         return sparse_plan
 

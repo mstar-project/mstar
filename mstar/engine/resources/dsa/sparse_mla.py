@@ -82,10 +82,12 @@ def _split(q_nope: torch.Tensor, q_pe: torch.Tensor, latent: torch.Tensor):
 class SparseGraphPlan:
     """A CUDA-graph wrapper for ``rows`` query rows of up to ``width`` slots: owned length
     buffers and a view of the capture slot's index buffer (``rows * width + 1`` entries, the
-    last a spare for ``_pack``), planned outside the graph every step and read by the replay."""
+    last a spare for ``_pack``), planned outside the graph every step and read by the replay.
+    ``planned_slots``, pinned int32 zeros of at least ``rows * width``, is what each plan hands
+    FlashInfer for slots; nothing writes it, so every plan can share one."""
 
     def __init__(self, rows: int, width: int, workspace: Workspace,
-                 indices: torch.Tensor | None = None):
+                 indices: torch.Tensor | None = None, planned_slots: torch.Tensor | None = None):
         import flashinfer
 
         device = workspace.tensor.device
@@ -93,6 +95,7 @@ class SparseGraphPlan:
         self.rows, self.width = rows, width
         size = rows * width + 1
         assert indices is None or indices.numel() >= size, (indices.numel(), size)
+        assert planned_slots is None or planned_slots.numel() >= size - 1, (planned_slots.numel(), size)
         self.indices = (torch.zeros(size, dtype=torch.int32, device=device)
                         if indices is None else indices[:size])
         self._qo = torch.zeros(rows + 1, dtype=torch.int32, device=device)
@@ -104,7 +107,8 @@ class SparseGraphPlan:
         # the slots a plan gives FlashInfer, which reads them on the host, where it needn't wait
         # for the GPU, and copies them into ``indices``; the replay's _pack overwrites them, and
         # zeros are slots of any cache
-        self._planned_slots = torch.zeros(size - 1, dtype=torch.int32, pin_memory=True)
+        self._planned_slots = (torch.zeros(size - 1, dtype=torch.int32, pin_memory=True)
+                               if planned_slots is None else planned_slots[:size - 1])
         self._planned: torch.cuda.Event | None = None
 
     def plan(self, lens: list[int], heads: int, kv_lora_rank: int, kpe: int,
