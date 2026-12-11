@@ -167,15 +167,20 @@ class VisionEncoderSubmodule(PackedBlockLoopEncoder):
     call. Grid maths runs in ``prepare_inputs`` and each frame is one segment
     of the node's ragged-attention step, so the only size the tower sees
     change is its patch count. The block loop is captured (eager, the tower
-    is launch-bound), one request per replay; a request with more frames than
-    a replay plans runs it eagerly. On top of the shared encoder, the
-    captured region also returns the hidden states after each deepstack block.
+    is launch-bound), the step's requests packed in one replay. A request over
+    an eighth of a replay gets a step of its own (`cg_key_info`), and one too
+    large for a replay runs its block loop eagerly. On top of the shared
+    encoder, the captured region also returns the hidden states after each
+    deepstack block.
     """
 
-    # Patch-count buckets, one request per replay. A larger request runs eagerly.
+    # Patch-count buckets of one replay. A larger request runs eagerly.
     # 8192 covers 1920x1080; sizing a 16384 or 32768 graph doesn't fit beside
     # the Thinker on an 80 GB GPU.
     BLOCK_LOOP_PATCH_BUCKETS = [256, 512, 1024, 2048, 4096, 8192]
+    # Requests share one replay, as Qwen3.5's encoder: a burst of image requests
+    # pays the tower's per-step cost once per this many, not per image.
+    MAX_BATCH_SIZE = 8
     # Not compiled: the block loop is captured, and around it the forward
     # takes the frame lengths, so a compiled wrapper would recompile per
     # frame count while the prefix cache holds what earlier graphs computed.
@@ -199,6 +204,22 @@ class VisionEncoderSubmodule(PackedBlockLoopEncoder):
     def grids(self, fwd_info: CurrentForwardPassInfo) -> list[tuple[int, int, int]]:
         """The step's one image or video grid, off its metadata (``VISION_GRID``)."""
         return [tuple(fwd_info.step_metadata[VISION_GRID])]
+
+    def split_batches_by_capture_key(self, graph_walk: str) -> bool:
+        return True
+
+    def cg_key_info(self, graph_walk: str, per_request_info: dict, **kwargs: Any) -> Any:
+        """The scheduler's group: requests small enough that any full step of
+        them fits one replay pack together (None); a larger one gets a step of
+        its own, replayed if it fits a replay alone. A step past a replay runs
+        its requests back to back (`can_batch`), which holds every request's
+        embeddings until the last one is encoded."""
+        def packs(info: CurrentForwardPassInfo) -> bool:
+            grid = self.grids(info)
+            patches, frames = sum(t * h * w for t, h, w in grid), sum(t for t, _, _ in grid)
+            return self._fits_replay(patches * self.MAX_BATCH_SIZE, frames * self.MAX_BATCH_SIZE)
+
+        return tuple(rid for rid, info in per_request_info.items() if not packs(info)) or None
 
     def prepare_inputs(
         self,
