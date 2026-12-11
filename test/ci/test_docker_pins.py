@@ -12,6 +12,9 @@ DOCKER_DIR = REPO_ROOT / "mstar/integrations/dynamo/docker"
 DOCKERFILES = [DOCKER_DIR / "Dockerfile", DOCKER_DIR / "Dockerfile.dynamo-base"]
 PIN_ARGS = ("TORCH_INDEX", "TORCH_VERSION", "TORCHVISION_VERSION", "TORCHAUDIO_VERSION",
             "TORCHCODEC_VERSION", "FLASH_ATTN_WHEEL", "MOONCAKE_PACKAGE")
+# the extras whose models decode or encode audio or video with torchcodec
+MEDIA_EXTRAS = {"all", "asr", "bagel", "bagel_xpu", "chatterbox", "cosmos3", "cosyvoice3", "glm", "minicpm_o",
+                "qwen3_omni", "vjepa2", "vjepa2_ac"}
 # Mooncake's wheel per CUDA major; the extras name the CUDA 12 one (#480)
 MOONCAKE_WHEELS = {"12": "mooncake-transfer-engine", "13": "mooncake-transfer-engine-cuda13"}
 
@@ -22,6 +25,12 @@ def version(text):
 
 def build_args(path):
     return dict(re.findall(r"^ARG (\w+)=(\S*)$", path.read_text(), re.MULTILINE))
+
+
+def cuda_12_overrides(path):
+    """The build args the header comment sets for a CUDA 12 image."""
+    header = "\n".join(line for line in path.read_text().splitlines() if line.startswith("#"))
+    return dict(re.findall(r"--build-arg (\w+)=(\S+)", header))
 
 
 def mstar_install(path):
@@ -65,11 +74,13 @@ class DockerPinTests(unittest.TestCase):
         extras = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())["project"]["optional-dependencies"]
         ranges = {name: req.specifier for name, deps in extras.items()
                   for req in map(Requirement, deps) if req.name == "torchcodec"}
-        self.assertLessEqual({"asr", "all"}, ranges.keys())  # transcription decodes uploads with it
-        images = {build_args(path)["TORCHCODEC_VERSION"] for path in DOCKERFILES}
+        self.assertLessEqual(MEDIA_EXTRAS, ranges.keys())
+        # the floor, and the images' pins, the CUDA 12 override's included
+        checked = {"0.12.0", cuda_12_overrides(DOCKERFILES[0])["TORCHCODEC_VERSION"],
+                   *(build_args(path)["TORCHCODEC_VERSION"] for path in DOCKERFILES)}
         for name, accepted in ranges.items():
             self.assertNotIn("0.11.0", accepted, name)
-            self.assertTrue(all(pin in accepted for pin in images), name)
+            self.assertEqual({v for v in checked if v not in accepted}, set(), name)
 
     def test_no_requirement_names_triton(self):
         # CUDA torch pins the Triton it was built with; a bare "triton" beside it let uv's
@@ -135,8 +146,7 @@ class DockerPinTests(unittest.TestCase):
             self.assertIn(package, apt.split())
 
     def test_the_cuda_12_override_names_every_cuda_dependent_arg(self):
-        header = "\n".join(line for line in DOCKERFILES[0].read_text().splitlines() if line.startswith("#"))
-        overrides = dict(re.findall(r"--build-arg (\w+)=(\S+)", header))
+        overrides = cuda_12_overrides(DOCKERFILES[0])
         self.assertTrue(overrides["TORCH_INDEX"].endswith("/cu126"))  # torch 2.14's only CUDA 12 build
         self.assertEqual(overrides["MOONCAKE_PACKAGE"], MOONCAKE_WHEELS["12"])
         self.assertIn("CUDA_IMAGE", overrides)
