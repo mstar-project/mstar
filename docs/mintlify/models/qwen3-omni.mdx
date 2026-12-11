@@ -121,6 +121,7 @@ Request knobs go in `model_kwargs` on `/generate` and in `extra_body` on the Ope
 | `model_kwargs.codec_chunk_schedule` | `[12, 13]` | The sizes of the first streamed audio chunks, in codec frames. The first holds 12 frames (0.96 s) and the second 13. After them, each chunk holds `codec_chunk_frames` (25) new frames. Code2Wav decodes each chunk with up to `codec_left_context_frames` (25) earlier frames as context. `[]` starts with a 25-frame chunk: first audio comes later, and the Talker needs less headroom over real time. |
 | `resources.thinker_kv.max_num_pages`, `cpu_offload_pages` | per config | Thinker KV pool in 128-token pages, and host pages a full pool moves a request to. |
 | `max_concurrent_requests` | unset | A full GPU pool moves a running request to the host pages. Where that can free nothing (no host pages, as in `large_kv`, or full ones), requests wait until they time out, so set the cap to the GPU pages over the pages of the longest request. For requests of up to 32k tokens: 8 for `large_kv`, 4 for the default, 2 for the H100 config. |
+| `model_kwargs.thinker_capture_batch_sizes` | `[1, 2, 4, 8, 16, 32, 64, 128]` | The Thinker's captured batch sizes for decode and prefill. The largest is how many requests the Thinker batches. A smaller one leaves graph memory and startup time to the other nodes on a shared GPU. |
 | `prefill_token_buckets` | `{Thinker: {prefill_text: [128 ... 2048]}}` | The Thinker's captured text and audio prefill ladder. A longer step runs eagerly. See [Config reference](/reference/config). |
 | `resources.vision_attn.flashinfer_backend`, `resources.audio_attn.flashinfer_backend` | unset | The encoders' FlashInfer kernel, such as `cutlass`. Unset, the GPU's kernel table or FlashInfer's own `auto` picks. |
 
@@ -129,6 +130,7 @@ Request knobs go in `model_kwargs` on `/generate` and in `extra_body` on the Ope
 ## Limits {#limits}
 
 - `/v1/audio/speech` returns the audio of the model's spoken reply to `input`, not `input` read aloud. Use a TTS model to read text.
+- The Thinker batches at most 128 requests by default (`thinker_capture_batch_sizes`). Past that, requests queue.
 - The Talker batches at most 32 requests. Past that, requests queue, and a request's playback can pause when the Talker falls below real time.
 - An encoder step past its largest captured bucket (8192 vision patches, about one 1920x1080 image, or 4096 audio tokens) runs eagerly.
 - A clip under 1 s is zero-padded to a full chunk before the encoder's convolutions, so its embeddings differ from Hugging Face's for a clip encoded alone.
