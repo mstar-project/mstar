@@ -57,13 +57,17 @@ class DockerPinTests(unittest.TestCase):
             self.assertIsNotNone(pin, f"{path.name}: no setuptools floor in the .[all] install")
             self.assertGreaterEqual(version(pin.group(1)), build_floor, path.name)
 
-    def test_torchcodec_is_a_stable_abi_release(self):
-        # torchcodec declares no torch requirement, and before 1.0 a release failed to load next to
-        # another torch minor (0.17 on torch 2.10, 0.10 on torch 2.12); 1.0 is built on the stable ABI
+    def test_torchcodec_loads_beside_this_torch(self):
+        # torchcodec declares no torch requirement, and an older release fails to load beside a
+        # newer torch (0.17 on torch 2.10, 0.10 on torch 2.12); 0.17 and 1.0 load beside 2.14
         args = build_args(DOCKERFILES[0])
-        self.assertGreaterEqual(version(args["TORCHCODEC_VERSION"]), (1, 0))
+        self.assertGreaterEqual(version(args["TORCHCODEC_VERSION"]), (0, 17))
+        # every extra but XPU's, whose image pins the 0.16 build paired with its torch
         extras = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())["project"]["optional-dependencies"]
-        self.assertIn("torchcodec>=1.0", extras["asr"])
+        pins = {name: d for name, deps in extras.items() if not name.endswith("_xpu")
+                for d in deps if re.match(r"torchcodec\b", d)}
+        self.assertIn("asr", pins)
+        self.assertEqual(set(pins.values()), {"torchcodec>=0.17"}, pins)
 
     def test_no_requirement_names_triton(self):
         # CUDA torch pins the Triton it was built with; a bare "triton" beside it let uv's
