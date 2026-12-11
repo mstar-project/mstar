@@ -32,7 +32,12 @@ def uses_kernel(q_nope: torch.Tensor, latent: torch.Tensor) -> bool:
 def _plan(workspace: Workspace, wrapper, indices: torch.Tensor, lens: list[int], heads: int,
           kv_lora_rank: int, kpe: int, sm_scale: float) -> None:
     # packed: row r's slots at indices[sum(lens[:r]):], which FlashInfer >= 0.7 checks each
-    # row's page count against; _pack lays them out to match, lens already held to the width
+    # row's page count against; _pack lays them out to match, lens already held to the width.
+    # FlashInfer 0.7.6.post1's fa2 and fa3 plans also read the slots they're given, for the
+    # pages a run may read, and refuse a run on a cache short of those. A captured plan gives
+    # placeholders on the host (`SparseGraphPlan`). An eager one gives its device buffer before
+    # _pack fills it, so that buffer only ever holds slots of the cache (zeros, then what _pack
+    # writes), and the read waits for the work queued on the stream.
     qo = torch.arange(len(lens) + 1, dtype=torch.int32)
     kv = torch.zeros(len(lens) + 1, dtype=torch.int32)
     kv[1:] = torch.tensor(lens, dtype=torch.int32).cumsum(0)
@@ -58,11 +63,13 @@ def _lens(lens: list[int], width: int) -> list[int]:
 def _pack(dst: torch.Tensor, slots: torch.Tensor, indptr: torch.Tensor,
           lens: torch.Tensor) -> None:
     """``slots [rows, width]`` into ``dst`` as the plan's CSR: row r's first ``lens[r]`` at
-    ``dst[indptr[r]:]``, the rest to ``dst``'s spare last entry. Fixed shapes, so it captures."""
+    ``dst[indptr[r]:]``, and for the rest slot 0 to ``dst``'s spare last entry, which a later
+    plan of more rows reads (`_plan`). Fixed shapes, so it captures."""
     rows, width = slots.shape
     j = torch.arange(width, dtype=torch.int32, device=slots.device)
-    pos = torch.where(j < lens[:rows, None], indptr[:rows, None] + j, dst.numel() - 1)
-    dst.scatter_(0, pos.reshape(-1).long(), slots.reshape(-1).to(dst.dtype))
+    used = j < lens[:rows, None]
+    pos = torch.where(used, indptr[:rows, None] + j, dst.numel() - 1)
+    dst.scatter_(0, pos.reshape(-1).long(), torch.where(used, slots, 0).reshape(-1).to(dst.dtype))
 
 
 def _split(q_nope: torch.Tensor, q_pe: torch.Tensor, latent: torch.Tensor):
@@ -94,6 +101,10 @@ class SparseGraphPlan:
         self.wrapper = flashinfer.mla.BatchMLAPagedAttentionWrapper(
             workspace.tensor, use_cuda_graph=True, qo_indptr=self._qo, kv_indptr=self._kv,
             kv_indices=self.indices, kv_len_arr=self._lens, backend="auto")
+        # the slots a plan gives FlashInfer, which reads them on the host, where it needn't wait
+        # for the GPU, and copies them into ``indices``; the replay's _pack overwrites them, and
+        # zeros are slots of any cache
+        self._planned_slots = torch.zeros(size - 1, dtype=torch.int32, pin_memory=True)
         self._planned: torch.cuda.Event | None = None
 
     def plan(self, lens: list[int], heads: int, kv_lora_rank: int, kpe: int,
@@ -102,7 +113,8 @@ class SparseGraphPlan:
         if self._planned is not None:
             # the last plan's copy out of the wrapper's pinned buffer may still be queued
             self._planned.synchronize()
-        _plan(self._workspace, self.wrapper, self.indices, _lens(lens, self.width), heads,
+        lens = _lens(lens, self.width)
+        _plan(self._workspace, self.wrapper, self._planned_slots[:sum(lens)], lens, heads,
               kv_lora_rank, kpe, sm_scale)
         self._planned = torch.cuda.Event()
         self._planned.record()
@@ -146,8 +158,9 @@ class EagerSparsePlans:
     """Eager plans a resource reuses across forwards and a long prefill's windows: one
     workspace, and two sets of chunk wrappers taken in turn. FlashInfer copies a plan to the
     device out of a pinned buffer its wrapper keeps, so re-planning a set waits for that set's
-    last copy (an event recorded after it), not for the stream; after the first plans nothing
-    is allocated or freed under a copy in flight."""
+    last copy (an event recorded after it); after the first plans nothing is allocated or freed
+    under a copy in flight. FlashInfer 0.7.6.post1's plan itself waits for the stream, reading
+    the slots (`_plan`)."""
 
     def __init__(self, workspaces: WorkspacePool):
         self._workspaces = workspaces
@@ -175,10 +188,10 @@ class EagerSparsePlans:
             if i == len(wrappers):
                 wrappers.append((
                     flashinfer.mla.BatchMLAPagedAttentionWrapper(workspace.tensor, backend="auto"),
-                    torch.empty(MAX_ROWS * width + 1, dtype=torch.int32, device=device)))
+                    torch.zeros(MAX_ROWS * width + 1, dtype=torch.int32, device=device)))
             wrapper, indices = wrappers[i]
             if indices.numel() < need:  # a wider plan than the buffer's first
-                indices = torch.empty(MAX_ROWS * width + 1, dtype=torch.int32, device=device)
+                indices = torch.zeros(MAX_ROWS * width + 1, dtype=torch.int32, device=device)
                 wrappers[i] = (wrapper, indices)
             chunk = torch.tensor(lens[r0:r1], dtype=torch.int32)
             indptr = torch.cat([chunk.new_zeros(1), chunk.cumsum(0, dtype=torch.int32)])

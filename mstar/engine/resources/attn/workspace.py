@@ -21,18 +21,25 @@ _OVERFLOW = re.compile(
 # What a plan takes from the workspace we pass. The rest of its allocations are in the int
 # workspace FlashInfer allocates itself, far larger than a plan's indices.
 _FLOAT_ALLOCATIONS = ("tmp_v", "tmp_s", "partial_o", "partial_lse")
+# FlashInfer 0.7.6.post1's MLA wrapper sizes its fa2 and fa3 planners' two allocations before
+# it plans and reports both at once, as a ValueError, once for each backend it tried.
+_MLA_SHORT = re.compile(r"\bfa[23] MLA needs (\d+) float workspace bytes for partial outputs and LSE")
 # A plan makes at most two allocations here, a partial output and then its log-sum-exp (tmp_v
 # and tmp_s, or partial_o and partial_lse), and each plan that runs short grows the workspace
 # by the one that failed, so the third plan has room for both.
 _PLANS = 3
 
 
-def _float_overflow(exc: RuntimeError) -> tuple[str, int, int] | None:
-    """(allocation, its bytes, the bytes left) when ``exc`` is a plan short of float workspace."""
+def _float_shortfall(exc: Exception, have: int) -> tuple[str, int] | None:
+    """(what ran short, the bytes the plan asks for in all) when ``exc`` is a plan short of
+    a float workspace of ``have`` bytes."""
     match = _OVERFLOW.search(str(exc))
-    if match is None or not match[1].endswith(_FLOAT_ALLOCATIONS):
-        return None
-    return match[1], int(match[2]), int(match[3])
+    if match is not None and match[1].endswith(_FLOAT_ALLOCATIONS):
+        return f"{match[1]} ({match[2]} bytes)", have - int(match[3]) + int(match[2])
+    asks = [int(need) for need in _MLA_SHORT.findall(str(exc))]
+    if asks:
+        return f"partial outputs and LSE ({max(asks)} bytes)", max(asks)
+    return None
 
 
 class Workspace:
@@ -63,25 +70,24 @@ class Workspace:
         self.sealed = True
 
     def plan(self, plan: Callable, *args, **kwargs):
-        """``plan(*args, **kwargs)``. One that runs short of room grows this workspace to the
-        bytes it had taken plus the allocation that failed, and runs again."""
+        """``plan(*args, **kwargs)``. One that runs short of room grows this workspace to what
+        it asks for, the bytes it had taken plus the allocation that failed, and runs again."""
         short_of = []
         while True:
             try:
                 return plan(*args, **kwargs)
-            except RuntimeError as exc:
-                overflow = _float_overflow(exc)
-                if overflow is None:
+            except (RuntimeError, ValueError) as exc:
+                shortfall = _float_shortfall(exc, self.tensor.numel())
+                if shortfall is None:
                     raise
-                allocation, size, left = overflow
-                asked = self.tensor.numel() - left + size
-                short_of.append(f"{allocation} ({size} bytes)")
+                what, asked = shortfall
+                short_of.append(what)
                 if len(short_of) == _PLANS:
                     why = f"{_PLANS} plans ran short, of {', '.join(short_of)}"
                     raise RuntimeError(self._short(asked, why) + self._floor_hint(asked)) from exc
                 self._grow(asked, exc)
 
-    def _grow(self, asked: int, cause: RuntimeError) -> None:
+    def _grow(self, asked: int, cause: Exception) -> None:
         have = self.tensor.numel()
         if self.sealed:
             why = "it can't grow once a captured graph can hold its address"

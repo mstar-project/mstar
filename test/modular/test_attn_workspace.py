@@ -2,7 +2,7 @@
 
 The planner stands in for FlashInfer's: it takes its allocations off the buffer it was handed
 and reports a short one in the words of AlignedAllocator. The GPU tests at the bottom run the
-real one, which is what keeps `workspace._OVERFLOW` honest for a new FlashInfer."""
+real ones, which is what keeps `workspace`'s reading of their reports honest for a new FlashInfer."""
 
 from __future__ import annotations
 

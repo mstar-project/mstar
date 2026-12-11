@@ -77,8 +77,8 @@ def test_graph_plan_replays_each_steps_lengths(kpe):
 
 @pytest.mark.parametrize("max_rows", [8192, 3])  # one launch; row chunks of 3
 def test_reused_eager_plans_keep_each_windows_plan(max_rows, monkeypatch):
-    """The resource's eager plans (two sets of wrappers taken in turn, re-planned without a
-    stream sync): windows queued behind other work each attend with their own plan."""
+    """The resource's eager plans (two sets of wrappers taken in turn, each re-planned once its
+    last copy is done): windows queued behind other work each attend with their own plan."""
     monkeypatch.setattr(sparse_mla, "MAX_ROWS", max_rows)
     cases = [_case(rows, 64, seed) for rows, seed in ((4, 7), (2, 8), (5, 9))]
     scale = 192 ** -0.5
