@@ -54,12 +54,14 @@ def test_eager_plan_matches_the_reference(kpe, max_rows, monkeypatch):
 def test_graph_plan_replays_each_steps_lengths(kpe):
     rows, scale = 5, 192 ** -0.5
     latent, _, _, _, _ = _case(rows, kpe, seed=2)
-    workspaces = _workspaces()
+    # short of the planner's partials, so the first plan reads FlashInfer's own shortfall and grows it
+    workspaces = WorkspacePool(DEV, size_mb=1, owner="dsa")
     plan = sparse_mla.SparseGraphPlan(rows, WIDTH, workspaces.get("decode", 0))
     q_nope = torch.zeros(rows, HEADS, CKV, dtype=torch.bfloat16, device=DEV)
     q_pe = torch.zeros(rows, HEADS, kpe, dtype=torch.bfloat16, device=DEV)
     slots = torch.zeros(rows, WIDTH, dtype=torch.int32, device=DEV)
     plan.plan([1] * rows, HEADS, CKV, kpe, scale)
+    assert workspaces.get("decode", 0).tensor.numel() > 1 << 20
     plan.attend(q_nope, q_pe, latent, slots)  # warm up before capture
     torch.cuda.synchronize()
     workspaces.seal()  # as the engine does: the graph holds the workspace's address
