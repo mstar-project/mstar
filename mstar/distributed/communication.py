@@ -234,8 +234,9 @@ class CommGroup:
         same arguments. The lockstep nodes of an instance share its group, so
         it uses one workspace per ``(dtype, hidden)``. A larger ``max_tokens``
         builds another if it can and leaves the old one allocated, outside torch's
-        allocator: 512 MiB per rank in each shape measured at TP2 on H200, with
-        the MNNVL backend FlashInfer 0.7.2's "auto" chose. Other inputs take the
+        allocator: 512 MiB per rank in each shape measured at TP2 on H200 with
+        FlashInfer 0.7.2, whose "auto" chose the MNNVL backend, as 0.7.6.post1's
+        does on H200 too. Other inputs take the
         group's ``all_reduce`` and a separate norm.
         """
         if self.world_size == 1:
