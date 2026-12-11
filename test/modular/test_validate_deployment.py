@@ -78,7 +78,7 @@ class _Model(_ToyModel):
         self._kv_labels = kv_labels or {}
         self._refuse_yaml = refuse_yaml
 
-    def get_node_resources(self):
+    def node_specs(self):
         return list(self._specs)
 
     def kv_labels(self):
@@ -231,9 +231,9 @@ def test_model_hook_that_cannot_read_a_resources_block_is_reported_with_the_rest
 
 
 def test_a_model_that_cannot_declare_its_resources_is_reported_with_the_rest(tmp_path):
-    """LTX-2.5 reads checkpoint configs in ``get_node_resources``."""
+    """A declaration that reads a checkpoint config that isn't there, as LTX-2.5's does."""
     class _MissingCheckpoint(_Model):
-        def get_node_resources(self):
+        def declare_state(self):
             raise FileNotFoundError(2, "No such file or directory", "ckpt/vae/config.json")
 
     cfg = tmp_path / "cfg.yaml"
@@ -264,7 +264,7 @@ def test_a_checkpoint_read_failing_after_the_declarations_is_reported_with_the_r
 def test_worker_graph_checks_still_run_when_the_declarations_fail(tmp_path):
     """Only the checks that need the specs are skipped."""
     class _MissingCheckpoint(_Model):
-        def get_node_resources(self):
+        def declare_state(self):
             raise FileNotFoundError(2, "No such file or directory", "ckpt/vae/config.json")
 
     model = _MissingCheckpoint(lambda: {"w": _loop_feeding_post(accumulate=False)})
@@ -533,7 +533,7 @@ def test_a_node_storing_kv_by_position_keeps_its_window_layers_whole(resources, 
 def test_a_split_without_exchanges_beside_an_attention_is_refused(attention, pattern):
     """A split nothing exchanges can give a rank no tokens, which no attention over them can take."""
     shard = SeqShardSpec("shard", {"llm"}, ("main",), 1, exchanges=False)
-    refusals = sequence_parallel_refusals(_paged_llm(shard, attention()).get_node_resources(), "llm", 1, 4)
+    refusals = sequence_parallel_refusals(_paged_llm(shard, attention()).node_specs(), "llm", 1, 4)
     assert any(re.search(pattern, refusal) for refusal in refusals), refusals
 
 
@@ -548,7 +548,7 @@ def test_a_deployment_sets_an_independent_shards_exchange_to_auto_or_none(exchan
 
 
 def test_expert_parallelism_on_a_node_that_splits_its_steps_is_refused():
-    specs = _paged_llm(_shard(), _attention()).get_node_resources()
+    specs = _paged_llm(_shard(), _attention()).node_specs()
     assert sequence_parallel_refusals(specs, "llm", 1, 2, MoeParallelConfig(parallel="ep")) == [
         "node 'llm' splits tokens over SP ranks, which expert parallelism (ep_config) can't",
     ]

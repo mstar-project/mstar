@@ -829,16 +829,6 @@ class Model(ABC):
             for node in graph.get_nodes()
         })
 
-    def get_node_resources(self) -> list[NodeResourceSpec]:
-        """Declare the resources the engine builds, and which nodes share each.
-
-        The whole declaration, apart from what `declare_state` declares: a KV
-        cache's shape, the attention backend over it, positions, samplers. The
-        engine builds one resource per spec and hands each node the subset naming it.
-        Per-request LoRA adapters are declared in `lora_roots`.
-        """
-        return []
-
     def lora_roots(self) -> "tuple[LoraRoot, ...]":
         """The weights roots per-request LoRA adapters may reach, one per node, from which the bridge builds the
         opt-in LoRA spec. LoRA stands outside `declare_state`: adapters are weights that no request writes, and a

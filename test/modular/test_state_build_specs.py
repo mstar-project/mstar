@@ -29,13 +29,11 @@ from mstar.engine.resources.kv.config import KVSpec
 from mstar.engine.resources.linear_attn.config import LinearAttnSpec, LinearAttnVariant
 from mstar.engine.resources.recurrent.config import RecurrentBlockConfig, RecurrentStateSpec
 from mstar.engine.resources.recurrent.pool import RecurrentStatePool
-from mstar.engine.resources.sampler.config import SamplerSpec
 from mstar.engine.resources.sequence_shard import sequence_parallel_refusals
 from mstar.engine.resources.spec import (
     CombinedSplit,
     apply_yaml_overrides,
     resolve_spec_dependencies,
-    spec_dependency_problems,
 )
 from mstar.engine.state import (
     Array,
@@ -58,6 +56,7 @@ from mstar.engine.state import (
     TensorType,
     Value,
     Window,
+    adapters,
     position,
 )
 from mstar.engine.state.adapters import (
@@ -661,11 +660,11 @@ def test_a_key_naming_nothing_lists_the_arrays_among_the_names():
 
 
 class _Declaring(_ToyModel):
-    """Declares ``arrays`` beside the hand-written ``specs``."""
+    """Declares ``arrays``."""
 
-    def __init__(self, *arrays, specs=(), settings=None):
+    def __init__(self, *arrays, settings=None):
         super().__init__(_prefill_decode)
-        self.arrays, self.specs, self.settings = list(arrays), list(specs), settings or {}
+        self.arrays, self.settings = list(arrays), settings or {}
 
     def declare_state(self):
         return self.arrays
@@ -673,20 +672,15 @@ class _Declaring(_ToyModel):
     def kernel_settings(self):
         return self.settings
 
-    def get_node_resources(self):
-        return list(self.specs)
 
-
-_SAMPLER = SamplerSpec(resource_key="sampler", nodes={"llm"}, vocab_size=16)
 
 
 def test_a_model_declares_nothing_and_sets_no_kernels_by_default():
     assert Model.declare_state(None) == [] and Model.kernel_settings(None) == {}
 
 
-def test_node_resources_are_the_built_specs_and_then_the_hand_written_ones():
-    specs = node_resources(_Declaring(_kv(), specs=[_SAMPLER]))
-    assert [spec.resource_key for spec in specs] == ["kv", "attn", "sampler"]
+def test_node_resources_are_the_built_specs():
+    assert [spec.resource_key for spec in node_resources(_Declaring(_kv()))] == ["kv", "attn"]
 
 
 def test_node_resources_pass_the_model_kernel_settings():
@@ -694,15 +688,8 @@ def test_node_resources_pass_the_model_kernel_settings():
     assert specs[1].config.decode_fmha is True
 
 
-def test_a_declared_name_clashing_with_a_hand_written_key_is_caught_on_the_joined_specs():
-    clash = SamplerSpec(resource_key="kv", nodes={"llm"}, vocab_size=16)
-    assert spec_dependency_problems(node_resources(_Declaring(_kv(), specs=[clash]))) == [
-        "two resources declared under the key 'kv'",
-    ]
-
-
 def test_enabled_resources_builds_from_the_declarations():
-    specs = enabled_resources(_Declaring(_kv(), specs=[_SAMPLER]), {}, StateSetup())
+    specs = enabled_resources(_Declaring(_kv(), Sampler("sampler", nodes={"llm"}, vocab_size=16)), {}, StateSetup())
     assert {spec.resource_key for spec in specs} == {"kv", "attn", "sampler"}
 
 
@@ -757,12 +744,12 @@ def test_validate_deployment_refuses_log_probs_on_several_draws(tmp_path):
     )
 
 
-def test_validate_deployment_skips_building_specs_after_a_declaration_problem(tmp_path):
-    class _NoSpecs(_Declaring):
-        def get_node_resources(self):
-            raise AssertionError("specs were built from a declaration with a problem")
+def test_validate_deployment_skips_building_specs_after_a_declaration_problem(tmp_path, monkeypatch):
+    def build_specs(*args, **kwargs):
+        raise AssertionError("specs were built from a declaration with a problem")
 
-    problems = _validation_problems(_NoSpecs(_kv(nodes={"dit"})), tmp_path)
+    monkeypatch.setattr(adapters, "build_specs", build_specs)
+    problems = _validation_problems(_Declaring(_kv(nodes={"dit"})), tmp_path)
     assert len(problems) == 2 and problems[0].startswith("Array 'kv'.nodes"), problems
 
 
