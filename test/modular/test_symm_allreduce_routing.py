@@ -8,7 +8,7 @@ import logging
 import pickle
 import sys
 import weakref
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
 
 import pytest
@@ -554,12 +554,19 @@ class _Matrix:
     dtype: torch.dtype = torch.bfloat16
     contiguous: bool = True
     is_cuda: bool = True
+    address: int = 0
 
     def dim(self):
         return len(self.shape)
 
     def is_contiguous(self):
         return self.contiguous
+
+    def data_ptr(self):
+        return self.address
+
+    def clone(self):  # into a fresh, aligned allocation
+        return replace(self, address=0)
 
 
 class _Workspace:
@@ -622,6 +629,10 @@ def test_flashinfer_without_a_workspace_falls_back_to_nccl(monkeypatch, flashinf
     (_Matrix((8192, 4096)), False),  # a prefill chunk's, past what FlashInfer's own check takes
     (_Matrix((1, 4097)), False),  # MNNVL reads rows in 16-byte vectors
     (_Matrix((0, 4096)), False),  # and launches a block per row
+    (_Matrix((1, 0)), False),
+    (_Matrix((1, 65536)), True),  # one-shot's widest row: 8 CTAs x 1024 threads x 8 bf16
+    (_Matrix((1, 65544)), False),
+    (_Matrix((1, 4096), address=2), True),  # misaligned: the kernel gets an aligned copy
     (_Matrix((4096,)), False),
     (_Matrix((8, 4096), dtype=torch.float32), False),
     (_Matrix((8, 4096), contiguous=False), False),
@@ -631,8 +642,13 @@ def test_flashinfer_routing(nccl_calls, flashinfer, caplog, message, kernel):
     g, _, routed = flashinfer
     g._all_reduce = AllReduce.new(g, "flashinfer")
     with caplog.at_level(logging.WARNING):
-        assert g.all_reduce(message) is message
-    assert routed == ([message] if kernel else [])
+        out = g.all_reduce(message)
+    if kernel:
+        (sent,) = routed
+        assert out is sent and sent.shape == message.shape and sent.data_ptr() % 16 == 0
+        assert (sent is message) == (message.data_ptr() % 16 == 0)  # copied only if misaligned
+    else:
+        assert out is message and routed == []
     assert nccl_calls == ([] if kernel else [(message, g.device_group)])
     # past the cap the backend goes to NCCL before FlashInfer's check, which warns on each
     # message it turns away: a prefill's worth of lines a step
