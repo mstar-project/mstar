@@ -20,6 +20,11 @@ resources:
     # slower at 4K to 8K. A captured prefill splits on its bucket's size, not its prompt's.
     min_tokens: 16384
     exchange: all_gather
+# With chunking off, a step mixing decode rows with a vision prompt carries the whole prompt, so the mixed
+# captures run as far as the vision prefill's do.
+prefill_token_buckets:
+  Thinker:
+    thinker_mixed: [128, 256, 512, 1024, 2048, 4096, 8192, 16384]
 node_groups:
   # TP groups {0..3} and {4..7}; SP pairs {0,4}, {1,5}, {2,6}, {3,7}
   - node_names: [Thinker]
