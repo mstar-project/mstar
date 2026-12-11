@@ -499,8 +499,9 @@ all = [
     # lingbot_world: camera trajectory resampling and prompt cleaning
     "scipy",
     "ftfy",
-    # flash-attn is intentionally omitted (Qwen3-Omni needs it) — install it
-    # separately, see docs/mintlify/installation.mdx#manual-installs.
+    # flash-attn (LingBot-World's reference attention; BagelViT's eager varlen path)
+    # has no wheel for this PyTorch, so it is built separately, see
+    # docs/mintlify/installation.mdx#manual-installs.
     # flash-attn-4 (waypoint's default flex attention backend) is also installed
     # separately, see docs/mintlify/installation.mdx#manual-installs.
     "jiwer",
