@@ -1331,6 +1331,19 @@ class NodeSubmodule(torch.nn.Module, ABC):
     def max_batch_size(self, graph_walk: str):
         return None
 
+    def step_capacity(self, graph_walk: str) -> tuple[int, ...] | None:
+        """What one step holds, a number per limit (a vision tower's patches and attention segments, say), beside
+        ``max_batch_size``. The scheduler gives a step requests whose ``step_load`` fits it together, and one over it
+        a step of its own. Rows a loop carries from one step to the next stay
+        whatever they load it with. None: no other limit."""
+        del graph_walk
+        return None
+
+    def step_load(self, graph_walk: str, request_info: CurrentForwardPassInfo) -> tuple[int, ...]:
+        """What a request takes of each ``step_capacity`` limit. The scheduler asks per waiting row, before the
+        row's inputs exist, so it reads request metadata alone."""
+        raise NotImplementedError
+
     def batch_cap_varies(self, graph_walk: str) -> bool:
         """Whether ``max_batch_size(graph_walk)`` follows state that changes while
         serving (free slots, say). The scheduler caches every other cap."""

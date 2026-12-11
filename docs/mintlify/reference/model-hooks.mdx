@@ -152,6 +152,10 @@ A row is one request’s contribution to a step. The worker selects the rows bef
 
 - `batch_cap_varies(graph_walk: str) → bool`. Return True when the cap must be reread during serving. The scheduler caches a fixed cap.
 
+- `step_capacity(graph_walk: str) → tuple[int, ...] | None`. Return what one step holds beyond a row cap, such as a vision tower’s patches and frames, or None. The scheduler fills a step up to it. A row over it on its own gets a step of its own.
+
+- `step_load(graph_walk: str, request_info: CurrentForwardPassInfo) → tuple[int, ...]`. Return what one request takes of each `step_capacity` limit, from its metadata alone.
+
 - `max_rows_in_combined(graph_walk: str) → int | None`. Return this walk’s row limit in a mixed step, or None.
 
 - `step_order(graph_walk: str) → StepOrder`. Return the ordering for ready rows when the cap leaves a backlog.

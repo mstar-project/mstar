@@ -95,6 +95,7 @@ def _scheduler(runtime: _Runtime, order: StepOrder) -> tuple[MicroScheduler, Sim
         get_max_rows_in_combined=lambda node, walk: None,
         get_step_order=lambda node, walk: order,
         splits_by_capture_key=lambda node, walk: False,
+        step_capacity=lambda node, walk: None,
         check_ready=lambda node, rid, fwd_info, allow_reload=True: (
             runtime.checked.append(rid) or FULL_ADMIT_OK
         ),
