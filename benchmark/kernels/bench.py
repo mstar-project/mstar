@@ -35,10 +35,12 @@ class Timing:
 
 
 class _Runner(NamedTuple):
-    """One candidate, ready to time: ``run()`` times a pass in ms."""
+    """One candidate, ready to time: ``run()`` times a pass in ms. ``arg_sets``
+    keeps the candidate's operand tensors alive for the lifetime of a captured graph."""
     run: Callable[[], float]
     captured: bool
     note: str
+    arg_sets: Sequence[tuple]
 
 
 def tensor_bytes(args: Sequence[Any]) -> int:
@@ -146,7 +148,7 @@ class Bench:
                         fn(*arg_sets[i % len(arg_sets)])
                 graph.replay()
                 torch.cuda.synchronize(self.device)
-                return _Runner(lambda: self._elapsed_ms(graph.replay), True, note)
+                return _Runner(lambda: self._elapsed_ms(graph.replay), True, note, arg_sets)
             except Exception as exc:  # noqa: BLE001  timed eagerly instead
                 note = f"not capturable ({type(exc).__name__}: {str(exc)[:200]})"
                 torch.cuda.synchronize(self.device)
@@ -156,7 +158,7 @@ class Bench:
                 fn(*arg_sets[i % len(arg_sets)])
 
         eager()
-        return _Runner(lambda: self._elapsed_ms(eager), False, note)
+        return _Runner(lambda: self._elapsed_ms(eager), False, note, arg_sets)
 
     def _elapsed_ms(self, run: Callable[[], Any]) -> float:
         start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)

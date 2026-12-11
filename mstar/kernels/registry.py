@@ -532,7 +532,7 @@ def _device(device: torch.device | int | str | None) -> torch.device:
 
 def register(op: KernelOp) -> KernelOp:
     """Add ``op`` under its name. A second op with the same name is a bug, not an override.
-    If ``op.schema`` is set, binds ``mstar::<name>`` on the shared ``torch.library`` fragment."""
+    If ``op.schema`` is set, defines ``mstar::<name>`` via ``torch.library.custom_op``."""
     existing = _OPS.get(op.name)
     if existing is not None:
         if existing != op:

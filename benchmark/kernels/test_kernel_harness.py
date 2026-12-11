@@ -196,6 +196,20 @@ def test_promotion_writes_a_format_v2_table_the_registry_reads(clock, tmp_path):
         store.promote(MI300X, "scale", "broken", bucket="rows", root=tmp_path / "tables")
 
 
+def test_offline_promote_with_unnamed_amd_gpu_does_not_probe_local_cuda(clock, tmp_path, monkeypatch):
+    unnamed = facts_for("rocm", name="AMD Radeon Graphics", arch="gfx950", compute_units=256, warp_size=64)
+    store = ResultsStore(tmp_path / "store", stack="torch-test-hip-test-triton-test")
+    bench = Bench(torch.device("cpu"), calls=4, rounds=1, rotate_bytes=4096, timer=clock)
+    search.run(_spec(clock), store=store, bench=bench, facts=unnamed, meta={"job": "test", "sha": "abc"})
+    monkeypatch.setattr(
+        torch.cuda, "current_device", lambda: (_ for _ in ()).throw(AssertionError("must not probe local GPU")),
+    )
+    path = store.promote(unnamed, "scale", "triton", bucket="rows", root=tmp_path / "tables", per_product=True)
+    assert path == tmp_path / "tables" / "scale" / "AMD_Radeon_Graphics.json"
+    (entry,) = parse_table(json.loads(path.read_text()), "scale", str(path))
+    assert entry.provenance["device"] == "AMD Radeon Graphics"
+
+
 def test_the_table_compares_the_best_with_the_baseline(clock, tmp_path):
     _, records = _run(clock, tmp_path)
     rows = [search.summarize(r) for r in records]
@@ -273,6 +287,52 @@ def test_mutating_bench_isolates_candidate_inputs(clock):
     assert orig.item() == 0.0
     first_b = next(v for tag, v in seen if tag == "b")
     assert first_b == 0.0
+
+
+def test_captured_mutating_bench_keeps_cloned_arg_sets_alive_for_replay(monkeypatch):
+    """A captured CUDA graph holds raw pointers into its operands, so ``_Runner``
+    must retain strong references to the cloned ``arg_sets`` until replay finishes."""
+    import contextlib
+    import gc
+    import weakref
+
+    refs: list[weakref.ReferenceType] = []
+    alive_at_replay: list[bool] = []
+
+    class _FakeStream:
+        def __init__(self, device=None):
+            pass
+
+        def wait_stream(self, other):
+            pass
+
+    class _FakeGraph:
+        def __init__(self):
+            self.replayed = 0
+
+        def replay(self):
+            self.replayed += 1
+            gc.collect()
+            if self.replayed > 1:
+                alive_at_replay.extend(ref() is not None for ref in refs)
+
+    monkeypatch.setattr(torch.cuda, "Stream", _FakeStream)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device=None: _FakeStream())
+    monkeypatch.setattr(torch.cuda, "stream", lambda s: contextlib.nullcontext())
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device=None: None)
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", _FakeGraph)
+    monkeypatch.setattr(torch.cuda, "graph", lambda g: contextlib.nullcontext())
+
+    bench = Bench(torch.device("cuda", 0), calls=1, rounds=2)
+    monkeypatch.setattr(bench, "_elapsed_ms", lambda run: (run(), 0.001)[1])
+
+    def capture_ref(x):
+        refs.append(weakref.ref(x))
+
+    orig = torch.zeros(4)
+    timings = bench.time({"a": capture_ref, "b": capture_ref}, [(orig,)], capture=True, mutates=True)
+    assert isinstance(timings["a"], Timing) and timings["a"].captured
+    assert refs and alive_at_replay and all(alive_at_replay)
 
 
 def test_zero_duration_timing_does_not_divide_by_zero(tmp_path):

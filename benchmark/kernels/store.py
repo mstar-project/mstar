@@ -26,7 +26,7 @@ from typing import Any
 import torch
 
 from benchmark.kernels.roofline import DeviceFacts
-from mstar.kernels.table import TABLE_DIR, Choice, TableEntry, _amd_device_name, file_stem, write_entry
+from mstar.kernels.table import TABLE_DIR, Choice, TableEntry, file_stem, normalize_amd_device_name, write_entry
 
 DEFAULT_ROOT = Path(__file__).resolve().parent / "results"
 
@@ -140,7 +140,7 @@ class ResultsStore:
 
         device_name = facts.name
         if device_name and facts.platform == "rocm":
-            device_name = _amd_device_name(device_name, None)
+            device_name = normalize_amd_device_name(device_name)
         stem_source = (
             (device_name or facts.product or facts.arch or "unknown")
             if per_product
