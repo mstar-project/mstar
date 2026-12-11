@@ -12,10 +12,13 @@
 # The default is CUDA 13, which needs an r580+ driver. PyTorch 2.14's only
 # CUDA 12 build is cu126, which has no Blackwell kernels; for an r570 host
 # with older GPUs, override these together:
-#   --build-arg CUDA_IMAGE=docker.io/nvidia/cuda:12.6.3-devel-ubuntu24.04
+#   --build-arg CUDA_IMAGE=docker.io/nvidia/cuda:12.9.1-devel-ubuntu24.04
 #   --build-arg TORCH_INDEX=https://download.pytorch.org/whl/cu126
+#   --build-arg TORCHCODEC_VERSION=0.17.0
 #   --build-arg MOONCAKE_PACKAGE=mooncake-transfer-engine
-# and a FLASH_ATTN_WHEEL built for cu126, if you set one.
+# and a FLASH_ATTN_WHEEL built for cu126, if you set one. The toolkit, which
+# compiles FlashInfer's kernels, is 12.9, the CUDA 12 FlashInfer builds and
+# tests; torchcodec 0.17 is the newest on the cu126 index (1.0 is CUDA 13 only).
 
 # A -devel base is required at runtime, not just at build time: the vendored
 # MoE align kernel and FlashInfer both JIT-compile CUDA kernels on first use
@@ -29,8 +32,8 @@ ARG TORCH_INDEX=https://download.pytorch.org/whl/cu130
 ARG TORCH_VERSION=2.14.1
 ARG TORCHVISION_VERSION=0.29.1
 ARG TORCHAUDIO_VERSION=2.11.0
-# torchcodec 1.0 is built on torch's stable ABI; a release before it loads
-# only next to the torch minor it was built for.
+# An older torchcodec fails to load beside a newer torch; 0.17 and 1.0 load
+# beside 2.14. It comes from the torch index, which has the build for its CUDA.
 ARG TORCHCODEC_VERSION=1.0.0
 # flash-attn publishes no wheel for torch 2.11 or later, so the image installs
 # none unless this names one built for the torch above
@@ -66,6 +69,7 @@ RUN uv venv --python 3.12 --seed /opt/mstar/venv \
         torch==${TORCH_VERSION} \
         torchvision==${TORCHVISION_VERSION} \
         torchaudio==${TORCHAUDIO_VERSION} \
+        torchcodec==${TORCHCODEC_VERSION} \
     && if [ -n "${FLASH_ATTN_WHEEL}" ]; then \
         uv pip install --python /opt/mstar/venv/bin/python "${FLASH_ATTN_WHEEL}"; \
     fi
