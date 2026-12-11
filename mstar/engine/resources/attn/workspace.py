@@ -22,7 +22,10 @@ _OVERFLOW = re.compile(
 # workspace FlashInfer allocates itself, far larger than a plan's indices.
 _FLOAT_ALLOCATIONS = ("tmp_v", "tmp_s", "partial_o", "partial_lse")
 # FlashInfer 0.7.6.post1's MLA wrapper sizes its fa2 and fa3 planners' two allocations before
-# it plans and reports both at once, as a ValueError, once for each backend it tried.
+# it plans and reports both at once, as a ValueError, once for each backend it tried. Under
+# backend="auto" a short workspace only moves auto on to its next backend, and it raises when
+# none can plan: on SM90 every candidate is fa3 or fa2, so this message comes back, but on
+# SM100 auto may plan on trtllm-gen or CuTe DSL instead, and the workspace doesn't grow.
 _MLA_SHORT = re.compile(r"\bfa[23] MLA needs (\d+) float workspace bytes for partial outputs and LSE")
 # A plan makes at most two allocations here, a partial output and then its log-sum-exp (tmp_v
 # and tmp_s, or partial_o and partial_lse), and each plan that runs short grows the workspace

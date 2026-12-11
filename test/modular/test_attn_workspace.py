@@ -1,8 +1,9 @@
 """A FlashInfer workspace grows to what a plan asks for, until a graph can hold its address.
 
 The planner stands in for FlashInfer's: it takes its allocations off the buffer it was handed
-and reports a short one in the words of AlignedAllocator. The GPU tests at the bottom run the
-real ones, which is what keeps `workspace`'s reading of their reports honest for a new FlashInfer."""
+and reports a short one in the words of AlignedAllocator. The GPU tests at the bottom run
+FlashInfer's own planners, fa2 for every wrapper but MLA's, which plans on auto. They are what
+keeps `workspace`'s reading of those planners' reports honest for a new FlashInfer."""
 
 from __future__ import annotations
 
