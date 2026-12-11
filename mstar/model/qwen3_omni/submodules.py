@@ -167,10 +167,10 @@ class VisionEncoderSubmodule(PackedBlockLoopEncoder):
     A request's images (or one video's frames) go through packed, in one
     call. Grid maths runs in ``prepare_inputs`` and each frame is one segment
     of the node's ragged-attention step, so the only size the tower sees
-    change is its patch count. The block loop is captured (eager, the tower
-    is launch-bound), the step's requests packed in one replay. A request over
-    an eighth of a replay gets a step of its own (`cg_key_info`), and one too
-    large for a replay runs its block loop eagerly. On top of the shared
+    change is its patch count. The block loop is captured, its blocks compiled
+    (`compile_regions`), the step's requests packed in one replay. A request
+    over an eighth of a replay gets a step of its own (`cg_key_info`), and one
+    too large for a replay runs its block loop uncaptured. On top of the shared
     encoder, the captured region also returns the hidden states after each
     deepstack block.
     """
@@ -201,6 +201,13 @@ class VisionEncoderSubmodule(PackedBlockLoopEncoder):
 
     def max_segments_per_step(self) -> int:
         return kernel_setting(self.vision, VISION_ATTN, "max_segments_per_step")
+
+    def compile_regions(self) -> dict[str, list[tuple]]:
+        """Each block compiles on its own, dynamic in the patch count, as Qwen3.5's blocks do: uncompiled, the
+        captured block loop replays the fp32 rope, norms and activations one kernel at a time. The blocks take no
+        example (they need a planned attention step), so they compile in the block loop's capture warm-up, or on
+        the first image when capture is off."""
+        return {f"model.blocks.{i}": [] for i in range(len(self.model.blocks))}
 
     def grids(self, fwd_info: CurrentForwardPassInfo) -> list[tuple[int, int, int]]:
         """The step's one image or video grid, off its metadata (``VISION_GRID``)."""
