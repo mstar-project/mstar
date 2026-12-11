@@ -211,18 +211,17 @@ class SampledTokenDecoder(TokenStepNode, ARNodeSubmodule):
             runtime_check=True,
         )
         self.drafter = drafter
-        if drafter is None:
-            if asynchronous:
-                raise ValueError(f"{type(self).__name__}: asynchronous verify needs a drafter")
-            return
-        self._asynchronous = asynchronous
-        self.verify_ahead_optional = asynchronous and fallback
-        if encoders:
-            raise ValueError(f"{type(self).__name__}: a drafter verifies on a text-only node, and this one has "
-                             f"encoders {[e.node for e in encoders]}")
-        self._drafts = drafter.k
-        # a verify row emits a run, which the engine's token cut ends; the runtime's check reads one token
-        self.token_stop = replace(self.token_stop, runtime_check=False, verify_walk=self.DECODE_WALK)
+        if drafter is not None:
+            if encoders:
+                raise ValueError(f"{type(self).__name__}: a drafter verifies on a text-only node, and this one has "
+                                 f"encoders {[e.node for e in encoders]}")
+            self._drafts = drafter.k
+            self._asynchronous = asynchronous
+            self.verify_ahead_optional = asynchronous and fallback
+            # a verify row emits a run, which the engine's token cut ends; the runtime's check reads one token
+            self.token_stop = replace(self.token_stop, runtime_check=False, verify_walk=self.DECODE_WALK)
+        elif asynchronous:
+            raise ValueError(f"{type(self).__name__}: asynchronous verify needs a drafter")
 
     @functools.cached_property
     def device_loopback(self) -> DeviceLoopback | None:
@@ -731,6 +730,6 @@ class SampledTokenDecoder(TokenStepNode, ARNodeSubmodule):
     # ------------------------------------------------------------------
 
     def step_is_input_free(self, graph_walk: str) -> bool:
-        # decode rows are one token each; the prefill walks feed
-        # `prefill_tokens` from the inputs
+        # every decode row spans one token, and its drafts after it on a node that verifies; a prefill step hands the
+        # sampler its prompt's tokens from the inputs (`SampleStep.prompt_tokens`)
         return graph_walk == self.DECODE_WALK

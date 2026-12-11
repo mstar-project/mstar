@@ -290,10 +290,10 @@ class MultimodalDecoderModel(Model):
 
     @functools.cached_property
     def verify_draft_tokens(self) -> int:
-        """The drafts each decode step of the LLM verifies, as its sampler declares them; 0 on an LLM that only
-        samples."""
+        """The drafts each decode step of the LLM verifies, as its sampler under ``SAMPLER`` declares them; 0 on an
+        LLM that only samples."""
         return next(
-            (state.verify for state in self.declare_state() if isinstance(state, Sampler) and "LLM" in state.nodes), 0,
+            (state.verify for state in self.declare_state() if isinstance(state, Sampler) and state.name == SAMPLER), 0,
         )
 
     def get_combined_graph_walks(self) -> dict[str, dict[str, set[str]]]:
@@ -362,7 +362,7 @@ class MultimodalDecoderModel(Model):
         return self._resolve_weights()
 
     def kv_layout(self, layout: dict, length: int) -> dict:
-        """`process_prompt`'s ``kv_layout`` for a prompt of ``length`` tokens
+        """The layout `process_prompt` returns under ``state_layout``, for a prompt of ``length`` tokens
         and its ``MEDIA_LAYOUT``: the whole prompt, written by its one prefill
         walk, then a slot per decode step. A media prompt's runs of pads are
         ``rows`` spans, which the encoders' outputs fill, and the text around
