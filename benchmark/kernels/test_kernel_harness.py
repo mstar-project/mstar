@@ -591,3 +591,17 @@ def test_cpu_bench_on_cuda_host_does_not_call_empty_cache(clock, tmp_path, monke
 
     monkeypatch.setattr(torch.cuda, "empty_cache", fail_empty_cache)
     _run(clock, tmp_path, budget=1)
+
+
+def test_rms_norm_torch_candidate_passes_oracle_and_wrong_dtype_fails():
+    from benchmark.kernels.specs.rms_norm import _torch
+    from benchmark.kernels.specs.rms_norm import spec as rms_norm_spec
+
+    rms_spec = rms_norm_spec()
+    args = rms_spec.inputs({"rows": 64, "hidden": 256}, torch.bfloat16, torch.device("cpu"),
+                           torch.Generator().manual_seed(0))
+    expected = search.references(rms_spec, args)
+    assert search.check(rms_spec, _torch(), args, expected)["ok"]
+    wrong_dtype = search.check(rms_spec, lambda x, w, eps, norm_dtype=None: _torch()(x, w, eps, norm_dtype).float(),
+                               args, expected)
+    assert not wrong_dtype["ok"] and "dtype" in wrong_dtype["error"]

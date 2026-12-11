@@ -10,7 +10,7 @@ import pytest
 import torch
 
 from mstar.kernels import registry
-from mstar.kernels.numerics import as_tensors, compare, reference_outputs
+from mstar.kernels.numerics import as_tensors, compare, expected_dtypes, reference_outputs
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 
@@ -47,9 +47,10 @@ def test_op_matches_its_reference(op, shape, dtype):
     generator = torch.Generator(device="cuda").manual_seed(0)
     args = op.inputs(shape, dtype, torch.device("cuda"), generator)
     expected = reference_outputs(op.reference, args, op.mutated_args())
+    dtypes = expected_dtypes(op.reference, args, op.mutated_args())
     got = _outputs(op, op.op(*args), args)
-    for out, ref in zip(got, expected, strict=True):
-        result = compare(out, ref, op.tolerance)
+    for out, ref, exp_dtype in zip(got, expected, dtypes, strict=True):
+        result = compare(out, ref, op.tolerance, expected_dtype=exp_dtype)
         assert result.ok, f"{op.qualname} {dict(shape)} {dtype}: {result.summary()}"
 
 

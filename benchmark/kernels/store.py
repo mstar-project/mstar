@@ -18,6 +18,8 @@ from __future__ import annotations
 import datetime
 import json
 import os
+import threading
+import uuid
 from collections.abc import Mapping
 from pathlib import Path
 from types import MappingProxyType
@@ -73,9 +75,13 @@ class ResultsStore:
         candidates = {**stored.get("candidates", {}), **record.get("candidates", {})}
         merged = {**stored, **record, "candidates": candidates, "best": best_name(candidates)}
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-        tmp.write_text(json.dumps(merged, indent=1, sort_keys=True, default=str))
-        os.replace(tmp, path)
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp")
+        try:
+            tmp.write_text(json.dumps(merged, indent=1, sort_keys=True, default=str))
+            os.replace(tmp, path)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
         return path
 
     def records(self, facts: DeviceFacts, kernel: str) -> list[dict[str, Any]]:

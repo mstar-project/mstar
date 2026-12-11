@@ -33,16 +33,27 @@ def _registry():
     return torch.ops.mstar.rms_norm
 
 
-def _torch():
-    from mstar.engine.resources.rms_norm.rms_norm import _rms_norm_reference
+def _torch_rms_norm(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    norm_dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    from mstar.engine.resources.rms_norm.rms_norm import _prepare_inputs
 
-    return _rms_norm_reference
+    x, weight, orig_dtype = _prepare_inputs(x, weight, norm_dtype)
+    acc_dtype = torch.float64 if x.dtype == torch.float64 else torch.float32
+    x_acc = x.to(acc_dtype)
+    variance = x_acc.pow(2).mean(dim=-1, keepdim=True)
+    return (x_acc * torch.rsqrt(variance + eps) * weight.to(acc_dtype)).to(orig_dtype)
+
+
+def _torch():
+    return _torch_rms_norm
 
 
 def _inductor():
-    from mstar.engine.resources.rms_norm.rms_norm import _rms_norm_reference
-
-    return torch.compile(_rms_norm_reference, dynamic=False)
+    return torch.compile(_torch_rms_norm, dynamic=False)
 
 
 def _triton(knobs):

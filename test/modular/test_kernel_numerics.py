@@ -142,3 +142,22 @@ def test_accumulated_error_matches_compare_rounded_reference():
     tol = Tolerance.accumulated(rtol=0.0, atol=0.0)
     assert compare(out, ref, tol).ok
     assert tol.error(out, ref) == 0.0
+
+
+def test_large_int64_values_compare_exactly_without_float64_rounding():
+    big = torch.tensor([1 << 53, (1 << 60) + 1], dtype=torch.int64)
+    off_by_one = torch.tensor([(1 << 53) + 1, (1 << 60) + 1], dtype=torch.int64)
+    assert compare(big, big.clone(), Tolerance.exact()).ok
+    res = compare(off_by_one, big, Tolerance.exact())
+    assert not res.ok and res.mismatched == 1 and res.max_abs == 1.0
+
+
+def test_expected_dtype_mismatch_is_rejected():
+    from mstar.kernels.numerics import expected_dtypes
+
+    ref = _ref(16)
+    with pytest.raises(ValueError, match="dtype"):
+        compare(ref.float(), ref, Tolerance.rounded_once(), expected_dtype=torch.bfloat16)
+
+    x = torch.ones(4, dtype=torch.bfloat16)
+    assert expected_dtypes(lambda t: t * 2, [x]) == [torch.bfloat16]

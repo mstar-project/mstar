@@ -76,6 +76,17 @@ def test_nested_headers_preserve_relative_paths_across_checkouts(ext_root):
     assert os.path.isfile(os.path.join(os.path.dirname(staged), "sub", "op.cuh"))
 
 
+def test_concurrent_staging_across_threads_does_not_collide(ext_root):
+    from concurrent.futures import ThreadPoolExecutor
+
+    source = _source(ext_root, "wt_conc", "// concurrent\n")
+    ext = JitExtension("_mstar_test", [source])
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(lambda _: ext.stage(), range(16)))
+    assert all(r == results[0] for r in results)
+    assert open(results[0][0]).read() == "// concurrent\n"
+
+
 class _Rocm(RocmPlatform):
     def arch(self, device=None):
         return "gfx942"

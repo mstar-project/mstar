@@ -34,7 +34,7 @@ from benchmark.kernels.candidates import Candidate
 from benchmark.kernels.roofline import DeviceFacts, device_facts, roofline
 from benchmark.kernels.spec import KernelSpec, load_shapes
 from benchmark.kernels.store import DEFAULT_ROOT, ResultsStore, best_name, shape_key, stack_key
-from mstar.kernels.numerics import as_tensors, compare, reference_outputs
+from mstar.kernels.numerics import as_tensors, compare, expected_dtypes, reference_outputs
 
 logger = logging.getLogger(__name__)
 BASELINES = ("registry", "torch")
@@ -63,14 +63,24 @@ def references(spec: KernelSpec, args: Sequence[Any]) -> list[torch.Tensor]:
     return [*as_tensors(result), *(upcast[i] for i in spec.mutated)]
 
 
-def check(spec: KernelSpec, fn: Callable[..., Any], args: Sequence[Any], expected) -> dict[str, Any]:
+def check(
+    spec: KernelSpec,
+    fn: Callable[..., Any],
+    args: Sequence[Any],
+    expected,
+    dtypes: Sequence[torch.dtype] | None = None,
+) -> dict[str, Any]:
     """The oracle's verdict on ``fn``: every output within the spec's tolerance."""
     try:
+        exp_dtypes = list(dtypes) if dtypes is not None else expected_dtypes(spec.reference, args, spec.mutated)
         run_args = _clone(args)
         got = [*as_tensors(fn(*run_args)), *(run_args[i] for i in spec.mutated)]
         if len(got) != len(expected):
             return {"ok": False, "error": f"{len(got)} outputs, the reference has {len(expected)}"}
-        results = [compare(out, ref, spec.tolerance) for out, ref in zip(got, expected, strict=True)]
+        results = [
+            compare(out, ref, spec.tolerance, expected_dtype=exp_dtype)
+            for out, ref, exp_dtype in zip(got, expected, exp_dtypes, strict=True)
+        ]
     except Exception as exc:  # noqa: BLE001  a candidate that cannot run fails the oracle
         return {"ok": False, "error": f"{type(exc).__name__}: {exc}"[:500]}
     worst = max(results, key=lambda r: (not r.ok, r.max_ulps))
@@ -112,6 +122,7 @@ def search_shape(
 
     arg_sets = bench.operand_sets(make)
     expected = references(spec, arg_sets[0])
+    exp_dtypes = expected_dtypes(spec.reference, arg_sets[0], spec.mutated)
     line = roofline(spec.bytes_moved(shape, dtype), spec.flops(shape, dtype), dtype, facts)
     record_cands: dict[str, dict[str, Any]] = {}
     passing: dict[str, Callable] = {}
@@ -120,7 +131,7 @@ def search_shape(
         if fn is None:
             record_cands[name] = {**entry, "error": f"build: {error}"}
             continue
-        entry["oracle"] = check(spec, fn, arg_sets[0], expected)
+        entry["oracle"] = check(spec, fn, arg_sets[0], expected, exp_dtypes)
         record_cands[name] = entry
         if entry["oracle"]["ok"]:
             passing[name] = fn

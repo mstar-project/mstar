@@ -58,19 +58,42 @@ def ulp(values: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
     return torch.where(values == 0, torch.full_like(values, subnormal), spacing.clamp_min(subnormal))
 
 
-def compare(out: torch.Tensor, ref: torch.Tensor, tol: Tolerance) -> Comparison:
+def compare(
+    out: torch.Tensor,
+    ref: torch.Tensor,
+    tol: Tolerance,
+    *,
+    expected_dtype: torch.dtype | None = None,
+) -> Comparison:
     """``out``, a kernel's output, against ``ref``, the reference's in fp64."""
     if out.shape != ref.shape:
         raise ValueError(f"output shape {tuple(out.shape)} != reference {tuple(ref.shape)}")
-    got = out.detach().to("cpu", torch.float64)
-    ref = ref.detach().to("cpu", torch.float64)
-    numel = got.numel()
+    if expected_dtype is not None and out.dtype != expected_dtype:
+        raise ValueError(f"output dtype {out.dtype} != expected {expected_dtype}")
+    numel = out.numel()
     if numel == 0:
         return Comparison(True, 0, 0, 0.0, 0.0, 0.0)
     if not out.dtype.is_floating_point:
-        mismatched = int((got != ref).sum())
-        max_abs = float((got - ref).abs().max())
+        got_i = out.detach().to("cpu")
+        ref_i = ref.detach().to("cpu")
+        if ref_i.dtype.is_floating_point:
+            if not bool(torch.equal(ref_i, ref_i.trunc())):
+                mismatched = int((got_i.to(torch.float64) != ref_i.to(torch.float64)).sum())
+                max_abs = float((got_i.to(torch.float64) - ref_i.to(torch.float64)).abs().max())
+                return Comparison(mismatched == 0, numel, mismatched, max_abs, 0.0, 0.0)
+            ref_i = ref_i.to(got_i.dtype)
+        mismatched = int((got_i != ref_i).sum())
+        if mismatched == 0:
+            max_abs = 0.0
+        elif torch.bool in (got_i.dtype, ref_i.dtype):
+            max_abs = 1.0
+        else:
+            diff_f = float((got_i.to(torch.float64) - ref_i.to(torch.float64)).abs().max())
+            diff_i = float((got_i.to(torch.int64) - ref_i.to(torch.int64)).abs().max())
+            max_abs = diff_f if diff_f > 0.0 else diff_i
         return Comparison(mismatched == 0, numel, mismatched, max_abs, 0.0, 0.0)
+    got = out.detach().to("cpu", torch.float64)
+    ref = ref.detach().to("cpu", torch.float64)
     # the best the output dtype can hold
     rounded = ref.to(out.dtype).to(torch.float64)
     err = (got - rounded).abs()
@@ -108,6 +131,40 @@ def _to_fp64_cpu(value: Any) -> Any:
     if isinstance(value, (list, tuple)):
         return type(value)(_to_fp64_cpu(v) for v in value)
     return value
+
+
+def _clone_value(value: Any) -> Any:
+    if isinstance(value, torch.Tensor):
+        return value.detach().clone()
+    if isinstance(value, (list, tuple)):
+        return type(value)(_clone_value(v) for v in value)
+    return value
+
+
+def expected_dtypes(
+    reference: Callable[..., Any], args: Sequence[Any], mutated: Sequence[int] = (),
+) -> list[torch.dtype]:
+    """Output dtypes ``reference`` produces for ``args`` at their actual dtypes."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    mode = FakeTensorMode()
+
+    def to_fake(value: Any) -> Any:
+        if isinstance(value, torch.Tensor):
+            return mode.from_tensor(value)
+        if isinstance(value, (list, tuple)):
+            return type(value)(to_fake(v) for v in value)
+        return value
+
+    try:
+        with mode:
+            fake_args = [to_fake(a) for a in args]
+            result = reference(*fake_args)
+            return [t.dtype for t in [*as_tensors(result), *(fake_args[i] for i in mutated)]]
+    except Exception:  # noqa: BLE001  fall back to evaluating on real clones
+        real_args = [_clone_value(a) for a in args]
+        result = reference(*real_args)
+        return [t.dtype for t in [*as_tensors(result), *(real_args[i] for i in mutated)]]
 
 
 def reference_outputs(

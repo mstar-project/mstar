@@ -30,6 +30,7 @@ import logging
 import os
 import threading
 import time
+import uuid
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
@@ -207,9 +208,13 @@ class JitExtension:
             dest = src_dir / rel
             if not dest.exists():
                 dest.parent.mkdir(parents=True, exist_ok=True)
-                tmp = dest.with_name(f"{dest.name}.{os.getpid()}.tmp")
-                tmp.write_bytes(orig.read_bytes())
-                os.replace(tmp, dest)
+                tmp = dest.with_name(f"{dest.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp")
+                try:
+                    tmp.write_bytes(orig.read_bytes())
+                    os.replace(tmp, dest)
+                except BaseException:
+                    tmp.unlink(missing_ok=True)
+                    raise
             if idx < num_sources:
                 staged.append(str(dest))
         return staged
