@@ -18,7 +18,7 @@ The checkpoint stores its experts in NVFP4 and MXFP8, and M* keeps them that way
   caption="Only deployments with vision enabled run the image encoder."
   nodes={[
     { name: "vision_encoder", role: "enc", walks: [{ name: "prefill_vision" }] },
-    { name: "LLM", role: "llm", keeps: ["KV pages", "convolution states", "sampler", "DSpark drafter's KV pages and state"],
+    { name: "LLM", role: "llm", keeps: ["KV pages", "convolution states", "sampler", "DSpark KV pages", "DSpark recurrent state"],
       walks: [{ name: "prefill_text" }, { name: "prefill_vision" }, { name: "decode", loop: "once per token", out: "text" }] },
   ]}
   edges={[{ from: "vision_encoder", to: "LLM" }]}
