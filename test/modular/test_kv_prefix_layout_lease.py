@@ -465,6 +465,31 @@ def test_a_repeat_with_another_question_is_served_the_whole_image_and_the_slots_
     )
 
 
+def test_a_cache_capped_to_state_snapshots_keeps_no_image_end():
+    """A snapshot pool restores at page boundaries only, so a partial page filed for an image's end would serve no
+    hit."""
+    node = _TextNode.__new__(_Node)
+    _TextNode.__init__(node)
+    node.kv.enable_prefix_cache(ROOT, {"main": KeyedWalks((TEXT_WALK, IMAGE_WALK), ("decode",))})
+    node.kv.bind_snapshots(SimpleNamespace(restorable=len))
+    for rid, ask in (("seed", ASK), (RID, OTHER_ASK)):
+        node.runner.ingest_request(rid, {"kv": _config([TEXT, IMAGE, ask])})
+        if rid == "seed":
+            for walk, length in _walks([TEXT, IMAGE, ask]):
+                node.step(rid, length, walk)
+
+    answers = [node.walk(walk, length) for walk, length in _walks([TEXT, IMAGE, OTHER_ASK])]
+
+    assert answers == [len(TEXT), 3 * PAGE_SIZE - len(TEXT), 0]
+
+
+def test_the_cache_says_where_a_prompts_last_image_ends():
+    node = _Node([TEXT, IMAGE, ASK], [TEXT])
+
+    assert node.kv.last_item_end("seed", "main") == len(TEXT) + IMAGE
+    assert (node.kv.last_item_end(RID, "main"), node.kv.last_item_end("gone", "main")) == (0, 0)
+
+
 def test_a_window_pool_serves_a_repeat_up_to_the_page_before_the_image_end():
     """A hit inside a page would need that page of the window too, so a window pool caches no image end and
     serves the whole pages before it: 48 slots, whose window (16-48) is cached."""

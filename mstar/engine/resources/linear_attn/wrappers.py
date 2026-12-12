@@ -21,6 +21,7 @@ from mstar.engine.resources.linear_attn.gdn_kernels import (
     GDNPrefillPlan,
     gdn_kernel,
 )
+from mstar.engine.resources.recurrent.config import ROW_SNAPSHOTS
 from mstar.platforms.compile import compiled
 from mstar.utils.h2d import to_device_nonblocking
 
@@ -334,9 +335,9 @@ class GDNPrefillWrapper(GDNWrapper):
         for span in spans:
             starts.append(starts[-1] + span)
             checkpoint_cu.append(checkpoint_cu[-1] + span // every)
-        # under capture `rows` is the bucket's row count, and a row keeps at most two snapshots
+        # under capture `rows` is the bucket's row count
         capacity = (
-            min(2 * rows, self._max_num_tokens // every) if self._accelerator_graph else len(snapshots)
+            min(ROW_SNAPSHOTS * rows, self._max_num_tokens // every) if self._accelerator_graph else len(snapshots)
         )
         assert len(snapshots) <= capacity, f"{len(snapshots)} snapshots in a step captured for {capacity}"
         pad = capacity - len(snapshots)

@@ -1923,6 +1923,7 @@ class Engine:
                     prefix = prefix._replace(tokens=0, position=prefix.position - prefix.tokens)
                 # a declined or uncuttable walk writes over the lease (prefix None)
                 self._runner.apply_cached_prefix(rid, batch.node_name, walk, full, prefix)
+                full.cached_prefix = start
         part = submodule.split_inputs(
             walk, batch.per_request_info_wrapped[rid], full, start, end,
         )
@@ -2106,6 +2107,7 @@ class Engine:
         if matched >= inputs.input_seq_len:
             batch.cached_rids.add(rid)
             return None
+        inputs.cached_prefix = matched
         part = self._submodules[batch.node_name].submodule.split_inputs(
             walk, batch.per_request_info_wrapped[rid], inputs,
             matched, inputs.input_seq_len,
@@ -2126,11 +2128,9 @@ class Engine:
             "for prefix reuse, but that walk's inputs are not a sequence to cut"
         )
         submodule = self._submodules[node_name].submodule
-        return not (
-            inputs.kwargs or inputs.resource_step_info or (
-                inputs.tensor_inputs
-                and not getattr(submodule, "cuts_tensor_inputs", False)
-            )
+        return not inputs.kwargs and (
+            getattr(submodule, "cuts_tensor_inputs", False)
+            or not (inputs.tensor_inputs or inputs.resource_step_info)
         )
 
     def exec(

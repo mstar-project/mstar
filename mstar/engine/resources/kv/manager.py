@@ -1676,7 +1676,8 @@ class KVManager(AttentionResource):
             chain.cursor += 1
         if filed and self._windows:
             self._index_window_pages(stream, start, filed)
-        if ended is not None and not self._windows:
+        # a hit capped to a snapshot pool's states ends on a page, so it never takes an image's end inside one
+        if ended is not None and not self._windows and not self._snapshots:
             self._cache_image_end(stream, chain, *ended)
 
     def _index_window_pages(self, stream: CacheStream, start: int, filed: list[tuple[bytes, int | None]]) -> None:
@@ -1871,6 +1872,19 @@ class KVManager(AttentionResource):
         with self._lock:
             stream = self._streams.get(rid, {}).get(label)
             return stream is not None and stream.converted
+
+    def last_item_end(self, rid: str, label: str) -> int:
+        """Where the last image or clip of the prompt ``label`` keys ends, in tokens; 0 with none."""
+        with self._lock:
+            stream = self._streams.get(rid, {}).get(label)
+            if stream is None or stream.chain is None:
+                return 0
+            end = at = 0
+            for span in stream.chain.spans:
+                at += span.length
+                if span.digest is not None:
+                    end = at
+            return end
 
     def chain_key(self, rid: str, label: str, pages: int) -> bytes | None:
         """The index key of the stream's first ``pages`` pages, or None until

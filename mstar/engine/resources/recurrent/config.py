@@ -20,6 +20,10 @@ if TYPE_CHECKING:
     from mstar.engine.resources.spec import Storage
 
 
+# The most snapshots a prefill row keeps, which the kernels that write them are built for.
+ROW_SNAPSHOTS = 2
+
+
 @dataclass
 class RecurrentBlockConfig:
     """One per-slot, per-layer tensor block.

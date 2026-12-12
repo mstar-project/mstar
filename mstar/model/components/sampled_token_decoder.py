@@ -165,7 +165,6 @@ class SampledTokenDecoder(TokenStepNode, ARNodeSubmodule):
     # ``ChunkingPolicy`` on its media walks): their lengths are then reported
     # before prepare, so a token budget can cut them (`split_inputs`).
     CHUNKS_MEDIA: bool = False
-
     # False: only decode is captured, and every prefill (text, media, mixed)
     # runs eagerly, for a model whose prefill captures are unmeasured
     CAPTURE_PREFILL = True
@@ -222,6 +221,14 @@ class SampledTokenDecoder(TokenStepNode, ARNodeSubmodule):
             self.token_stop = replace(self.token_stop, runtime_check=False, verify_walk=self.DECODE_WALK)
         elif asynchronous:
             raise ValueError(f"{type(self).__name__}: asynchronous verify needs a drafter")
+
+    @property
+    def cuts_tensor_inputs(self) -> bool:
+        """`split_inputs` cuts a media row's rows, mask and position advance, for
+        a model that places the row's positions itself (`prompt_positions`). A
+        prefix hit leaves the counter at the row's start, so a cut row whose
+        positions come off the counter would start over there."""
+        return type(self).prompt_positions is not SampledTokenDecoder.prompt_positions
 
     @functools.cached_property
     def device_loopback(self) -> DeviceLoopback | None:
@@ -499,7 +506,9 @@ class SampledTokenDecoder(TokenStepNode, ARNodeSubmodule):
         media rows that part marks (the mask's count before ``start`` to its
         count before ``end``, host values), and the part of the row's position
         advance its tokens place: the advance through ``end`` less that
-        through ``start``, so a row's chunks advance by the whole row's."""
+        through ``start``, so a row's chunks advance by the whole row's. A
+        cached prefix leaves the counter at the row's start, so the part right
+        after one advances past it too."""
         if graph_walk not in self._media_walks:
             return super().split_inputs(graph_walk, fwd_info, inputs, start, end)
         cut = super().split_inputs(
@@ -513,8 +522,8 @@ class SampledTokenDecoder(TokenStepNode, ARNodeSubmodule):
             if b > a:
                 cut.tensor_inputs = {MEDIA_EMBEDS: inputs.tensor_inputs[MEDIA_EMBEDS][a:b], MEDIA_MASK: mask[start:end]}
         if inputs.resource_step_info is not None:
-            through = self._advance_through(layout, inputs, end) - self._advance_through(layout, inputs, start)
-            cut.resource_step_info = through
+            moved = 0 if start <= inputs.cached_prefix else self._advance_through(layout, inputs, start)
+            cut.resource_step_info = self._advance_through(layout, inputs, end) - moved
         return cut
 
     def _advance_through(self, layout: Mapping, inputs: ARNodeInputs, t: int) -> int:

@@ -579,7 +579,9 @@ class Span(NamedTuple):
     change the tensors made from the file. A ``rows`` span writes KV made from
     anything else, such as another node's outputs, and is never keyed.
     ``scratch`` is the most a non-committing step writes before the span
-    commits into those slots, as a denoised window does.
+    commits into those slots, as a denoised window does. ``offset`` is set for an
+    ids span whose entry holds its whole step's ids, an attachment's placeholders
+    included: where in the entry its own start.
     """
     kind: SpanKind
     walk: str
@@ -589,6 +591,7 @@ class Span(NamedTuple):
     params: tuple = ()
     scratch: int = 0
     opens_step: bool = True
+    offset: int | None = None
 
 
 @dataclass(frozen=True)

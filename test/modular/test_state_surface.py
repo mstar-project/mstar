@@ -286,6 +286,7 @@ SNAPSHOT = {
         ["params", "POSITIONAL_OR_KEYWORD", '()'],
         ["scratch", "POSITIONAL_OR_KEYWORD", '0'],
         ["opens_step", "POSITIONAL_OR_KEYWORD", 'True'],
+        ["offset", "POSITIONAL_OR_KEYWORD", 'None'],
     ],
     "TensorType": [
         ["shape", "POSITIONAL_OR_KEYWORD", None],
