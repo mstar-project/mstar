@@ -286,6 +286,11 @@ class KVCache:
         # per-token planes on the same pages: [layer, page, token, width] each
         if cfg.aux_planes:
             self._check_ungrouped("aux_planes")
+            if not isinstance(self.format, PlainKV):
+                raise ValueError(
+                    f"aux planes {sorted(cfg.aux_planes)} are written with no scale (`write_aux`), so their pool "
+                    f"stores a plain format, not {self.format.name}"
+                )
         self.aux = {
             name: torch.zeros(
                 planes.num_layers, cfg.max_num_pages, cfg.tokens_per_page, planes.width,
