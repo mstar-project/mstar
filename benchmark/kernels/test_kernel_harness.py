@@ -431,6 +431,18 @@ def fake_gpu(monkeypatch):
     roofline_mod._gpu_facts.cache_clear()
 
 
+def test_device_facts_use_the_supplied_rocm_platform_on_a_cpu_host(fake_gpu):
+    fake_gpu(CpuPlatform(), multi_processor_count=304, total_memory=192 * 1024 ** 3)
+    platform = SimpleNamespace(
+        name="rocm", is_cuda=lambda: False, is_rocm=lambda: True, arch=lambda device: "gfx942",
+        device_name=lambda index: ("AMD Instinct MI300X", "AMD Instinct Mi325X VF")[index],
+    )
+    facts = device_facts(1, platform=platform)
+    assert (facts.name, facts.product, facts.hbm_gbps) == ("AMD Instinct MI325X", "mi325x", 6000.0)
+    assert device_facts(0, platform=platform).product == "mi300x"
+    assert device_facts(1, platform=platform) is facts
+
+
 def test_rocm_and_cuda_device_facts_read_properties_then_table(fake_gpu, monkeypatch):
     fake_gpu(
         RocmPlatform(), name="AMD Instinct MI300X", gcnArchName="gfx942:sramecc+:xnack-",
