@@ -230,7 +230,7 @@ def kv_format_problems(
             if key in spec.depends_on() and (formats := spec.kv_formats(cfg)) is not None:
                 if cfg.quant.format not in formats:
                     problems.append(f"{asks}, and resource {spec.resource_key!r} ({type(spec).__name__}) reads it "
-                                    f"in {', '.join(sorted(formats))} only")
+                                    f"in {', '.join(sorted(map(str, formats)))} only")
     return problems
 
 

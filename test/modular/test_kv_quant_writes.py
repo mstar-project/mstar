@@ -16,7 +16,7 @@ import torch
 from mstar.engine.resources.kv import cache as kv_cache
 from mstar.engine.resources.kv.cache import KVCache
 from mstar.engine.resources.kv.config import KVLayout, PagedKVConfig
-from mstar.engine.resources.kv.format import Fp8KV, KVQuant, PlainKV
+from mstar.engine.resources.kv.format import Fp8KV, KVFormatName, KVQuant, PlainKV
 from mstar.engine.resources.step import Segment, StepContext, SubmoduleStep
 from mstar.engine.state import Array, ArrayStep, Attend, Causal, KVEntry, Read
 from mstar.engine.state.adapters import StateSetup, _resolve, build_handle
@@ -35,7 +35,7 @@ LAYERS, PAGES, PAGE = 2, 6, 4
 def _fp8(heads: int, device="cpu") -> Fp8KV:
     """K scales from 1/32 to 8, a different one for each KV head of a layer, and V's three times K's."""
     k_scale = 2.0 ** (torch.arange(LAYERS * heads, dtype=torch.float32).view(LAYERS, heads) % 9 - 5)
-    quant = KVQuant("fp8_e4m3", "static", k_scale, 3 * k_scale, path="scales.safetensors")
+    quant = KVQuant(KVFormatName.FP8_E4M3, "static", k_scale, 3 * k_scale, path="scales.safetensors")
     return Fp8KV(quant, 1, 0, torch.device(device))
 
 

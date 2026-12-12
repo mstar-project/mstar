@@ -20,6 +20,7 @@ if TYPE_CHECKING:
     from mstar.engine.resources.attn.config import SpExchange
     from mstar.engine.resources.base import Resource
     from mstar.engine.resources.kv.config import PagedKVConfig
+    from mstar.engine.resources.kv.format import KVFormatName
     from mstar.engine.resources.sequence_shard import SeqShardSpec
 
 logger = logging.getLogger(__name__)
@@ -189,7 +190,7 @@ class NodeResourceSpec(ABC):
         From raw fields, as ``resolve_exchange``."""
         return False
 
-    def kv_formats(self, pool: "PagedKVConfig") -> frozenset[str] | None:
+    def kv_formats(self, pool: "PagedKVConfig") -> frozenset["KVFormatName"] | None:
         """The formats in which this resource can read ``pool``'s stored values, or None if it reads none of them. The
         plain formats by default, so a new reader is refused a quantized pool until it lists the format."""
         from mstar.engine.resources.kv.format import PLAIN_FORMATS

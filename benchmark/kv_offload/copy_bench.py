@@ -97,7 +97,7 @@ def main():
         max_num_pages=2 * max(counts) + 1, max_seq_len=args.page_size * 2 * max(counts),
         cpu_offload_pages=max(counts),
     )
-    kv = KVCache(cfg, torch.device("cuda"), PlainKV(getattr(torch, args.dtype)))
+    kv = KVCache(cfg, torch.device("cuda"), format=PlainKV(getattr(torch, args.dtype)))
     kv.tensor.normal_()
     pool = cpu_page_pool.CPUPagePool(cfg, kv, new_page_arena(max(counts)))
     page_bytes = kv.tensor[:, 0].numel() * kv.tensor.element_size()

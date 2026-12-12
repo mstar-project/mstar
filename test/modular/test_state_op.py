@@ -18,7 +18,7 @@ import torch
 from mstar.distributed.communication import WorkerParallelGroups
 from mstar.engine import engine as engine_module
 from mstar.engine.resources.kv.config import KVLayout
-from mstar.engine.resources.kv.format import PLAIN_FORMATS, PlainKV
+from mstar.engine.resources.kv.format import PLAIN_FORMATS, KVFormatName, PlainKV
 from mstar.engine.resources.spec import PLAIN_STORAGE_DTYPES
 from mstar.engine.resources.step import Segment, StepContext, SubmoduleStep
 from mstar.engine.state import (
@@ -193,8 +193,8 @@ def test_the_decorator_records_each_op_so_a_conformance_test_can_find_it():
     ((PagedNHD(),), _StubKV(), _StubAttn(), True),
     ((PagedNHD(devices={"cpu"}),), _StubKV(), _StubAttn(), True),
     ((PagedNHD(devices={"cuda"}),), _StubKV(), _StubAttn(), False),
-    ((PagedNHD(kv_formats={"bfloat16"}),), _StubKV(), _StubAttn(), True),
-    ((PagedNHD(kv_formats={"float32"}),), _StubKV(), _StubAttn(), False),
+    ((PagedNHD(kv_formats={KVFormatName.BFLOAT16}),), _StubKV(), _StubAttn(), True),
+    ((PagedNHD(kv_formats={KVFormatName.FLOAT32}),), _StubKV(), _StubAttn(), False),
     ((PagedNHD(),), _StubKV(layout=KVLayout.MLA), _StubAttn(), False),
     ((PagedLatent(),), _StubKV(), _StubAttn(), False),
     ((PagedNHD(),), _StubKV(), _StubAttn(requires_kv_write=False), False),
