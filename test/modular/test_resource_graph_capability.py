@@ -483,7 +483,7 @@ def test_refusal_agreement_requires_the_cpu_group(piecewise):
 
 
 @pytest.mark.parametrize("piecewise", [False, True])
-def test_ranks_agree_on_refused_buckets_and_blocked_configs_before_building_buffers(piecewise):
+def test_ranks_agree_on_refused_buckets_and_blocked_configs_before_building_buffers(piecewise, monkeypatch):
     """When rank 0 refuses a bucket/shape (or whole step) and rank 1 does not, both ranks agree on the union
     in ``prepare_for_capture`` before building capture buffers or warming anything."""
     import threading
@@ -553,6 +553,9 @@ def test_ranks_agree_on_refused_buckets_and_blocked_configs_before_building_buff
         assert {spec.bucket.bs for spec in built} == {1}
 
     # Case 2: rank 0 refuses the step itself, rank 1 refuses nothing -> both drop the config whole
+    # A combined plan over a placed pool would fail validation on rank 1 before rank 0's vote arrived.
+    combined_pools = Mock(return_value=["kv"])
+    monkeypatch.setattr(agr, "placed_combined_pools", combined_pools)
     g0, g1 = _make_pair()
     r0, _, sr0 = _runner(
         make_resource(can_capture_step=lambda step, spec=None: spec is not None),
@@ -563,6 +566,7 @@ def test_ranks_agree_on_refused_buckets_and_blocked_configs_before_building_buff
         piecewise, joint_comm_group=g1,
     )
     s0, s1 = _run_both(r0, r1)
+    combined_pools.assert_not_called()
     assert not s0 and not s1
     assert not r0._refused and not r1._refused
     sr0.build_accelerator_graph_buffers.assert_not_called()

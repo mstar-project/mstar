@@ -33,7 +33,7 @@ from mstar.engine.accelerator_graph_config import (
 )
 from mstar.engine.resources import BucketKey, CGSlotSpec, KVStep, Resource, SlotLease, StepContext, StepRunner
 from mstar.engine.resources.resident import ResidentPlanner
-from mstar.engine.resources.step import PIECEWISE_WALK, lean_subsets
+from mstar.engine.resources.step import PIECEWISE_WALK, SubmoduleStep, lean_subsets
 from mstar.engine.state.adapters import check_capture, state_steps
 from mstar.engine.state.calls import ShardHandle
 from mstar.engine.state.contract import EMPTY
@@ -961,15 +961,14 @@ class AcceleratorGraphRunner:
                 resource.note_capture_buckets(slot_specs, lambda spec: step_tokens[spec.config_idx])
             blocked_configs = set()
             refused: set[BucketKey] = set()
-            checked_configs = set()
+            widest_steps: dict[int, tuple[CGSlotSpec, SubmoduleStep | None]] = {}
             # config -> the lean resources its step drives: a twin leaving lean one it
             # doesn't would record the plain bucket's kernels again
             lean_keys = [key for key, resource in self._resources.items() if resource.lean_capture]
             driven: dict[int, frozenset[str]] = {}
             for spec in slot_specs:
-                if spec.config_idx in checked_configs:
+                if spec.config_idx in widest_steps:
                     continue
-                checked_configs.add(spec.config_idx)
                 rids = self._dummy_rows.handles(f"{spec.config_idx}_slot0", spec.bs)
                 step = engine_step(
                     self._submodule,
@@ -979,6 +978,7 @@ class AcceleratorGraphRunner:
                     slot_lease=SlotLease(slot=0, bucket=spec.bucket),
                     per_request_info=dummy_metadata(rids, spec.bucket.graph_walk),
                 )
+                widest_steps[spec.config_idx] = (spec, step)
                 driven[spec.config_idx] = frozenset(
                     key for key in lean_keys if step is not None and key in step.steps
                 )
@@ -1016,16 +1016,8 @@ class AcceleratorGraphRunner:
                         sorted(set().union(*blocked.values())),
                     )
                 refused.update(blocked)
-                # the config's widest capture, as the specs run widest first; one row never pads
-                if spec.bs > 1 and (pools := placed_combined_pools(step, self._resources)):
-                    raise ValueError(
-                        f"{self._submodule_name}: the capture of {spec.bucket.graph_walk!r} at batch size "
-                        f"{spec.bs} combines labels into one plan, whose padding rows attention over "
-                        f"context-parallel KV pools {pools} can't plan: capture it at batch size 1 only, "
-                        "or turn context_parallel off"
-                    )
             if self._comm_group.world_size > 1 and slot_specs:
-                config_idxs = sorted({spec.config_idx for spec in slot_specs})
+                config_idxs = sorted(widest_steps)
                 ordered_buckets = list(dict.fromkeys(spec.bucket for spec in slot_specs))
                 agreed = self._comm_group.agree(
                     [int(idx in blocked_configs) for idx in config_idxs]
@@ -1055,6 +1047,18 @@ class AcceleratorGraphRunner:
                     )
                 blocked_configs = agreed_blocked
                 refused = agreed_refused
+            # Raising before agreement would strand a peer that blocked the config.
+            # Check the widest step of each surviving config. One row never pads.
+            for spec, step in widest_steps.values():
+                if spec.config_idx in blocked_configs:
+                    continue
+                if spec.bs > 1 and (pools := placed_combined_pools(step, self._resources)):
+                    raise ValueError(
+                        f"{self._submodule_name}: the capture of {spec.bucket.graph_walk!r} at batch size "
+                        f"{spec.bs} combines labels into one plan, whose padding rows attention over "
+                        f"context-parallel KV pools {pools} can't plan: capture it at batch size 1 only, "
+                        "or turn context_parallel off"
+                    )
             self._blocked_buckets = list(dict.fromkeys(
                 spec.bucket for spec in slot_specs if spec.config_idx in blocked_configs and not spec.bucket.lean
             ))
