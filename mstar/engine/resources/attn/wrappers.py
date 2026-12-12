@@ -17,6 +17,7 @@ Adapted from VoxServe's flashinfer_utils.py for our KV cache layout:
 import functools
 import logging
 import math
+import sys
 from abc import ABC, abstractmethod
 
 import numpy as np
@@ -25,6 +26,9 @@ import triton
 import triton.language as tl
 
 from mstar.engine.resources.attn.workspace import Workspace
+from mstar.engine.resources.kv.cache import kv_planes
+from mstar.engine.resources.kv.config import KVLayout
+from mstar.engine.resources.kv.resident import gather_rows
 from mstar.platforms import current_platform
 
 logger = logging.getLogger(__name__)
@@ -39,17 +43,26 @@ logger = logging.getLogger(__name__)
 # and test_attn_mixed_split.py have compared with ``plan()`` on a GPU; on any
 # other, a captured wrapper plans with ``plan()``. pyproject.toml pins the
 # same version.
-DIRECT_PLAN_FLASHINFER_VERSIONS = frozenset({"0.7.2"})
+DIRECT_PLAN_FLASHINFER_VERSIONS = frozenset({"0.7.6.post1"})
 
 
-@functools.cache
-def _direct_plan_supported() -> bool:
-    import flashinfer
-
-    # a stand-in module (CPU tests) has no version: not a checked one
-    version = getattr(flashinfer, "__version__", None)
+def _direct_plan_supported(wrapper) -> bool:
+    """Whether FlashInfer ``wrapper`` comes from a version the direct planner calls were
+    checked against. It asks the package the wrapper's class is defined in, not the
+    ``flashinfer`` the process imported first, so a stand-in's wrapper (CPU tests) and a real
+    one in the same process each get their own answer."""
+    package = sys.modules.get(type(wrapper).__module__.partition(".")[0])
+    if getattr(package, "__name__", None) != "flashinfer":
+        return False  # a stand-in's wrapper
+    version = getattr(package, "__version__", None)
     if version in DIRECT_PLAN_FLASHINFER_VERSIONS:
         return True
+    _warn_unchecked(version)
+    return False
+
+
+@functools.cache  # once per version
+def _warn_unchecked(version: str | None) -> None:
     checked = ", ".join(sorted(DIRECT_PLAN_FLASHINFER_VERSIONS))
     logger.warning(
         "FlashInfer %s is not a version the attention wrappers' direct planner calls were "
@@ -60,7 +73,6 @@ def _direct_plan_supported() -> bool:
             key=lambda v: tuple(int(p) for p in v.split(".") if p.isdigit()),
         ),
     )
-    return False
 
 
 # The head dims FlashInfer instantiates its paged prefill/decode kernels (and
@@ -95,7 +107,7 @@ def _prefill_plan_is_direct(w) -> bool:
     fa3 under a graph, no custom mask, prefix items, window, soft cap or
     position encoding, a 16-bit KV."""
     return (
-        _direct_plan_supported()
+        _direct_plan_supported(w)
         and w._backend in ("fa2", "fa3") and w.is_cuda_graph_enabled and w._jit_module is None
         and w._cached_module is not None and w._custom_mask_buf is None
         and w._prefix_len_ptr is None and w._window_left == -1
@@ -119,7 +131,7 @@ def _decode_direct_variant(w) -> str | None:
     row, no window, no soft cap. None otherwise. CUDA-core decode takes the
     generic module under "auto" (unless it resolved to cuDNN) and "fa2" alike."""
     if not (
-        _direct_plan_supported() and w.is_cuda_graph_enabled
+        _direct_plan_supported(w) and w.is_cuda_graph_enabled
         and not getattr(w, "_uses_cudnn", False) and w._jit_module is None
         and getattr(w, "_q_len_per_req", 1) in (None, 1) and w._window_left == -1
     ):
@@ -430,7 +442,8 @@ class FlashInferPrefillWrapper(PagedKernel):
         if not _prefill_plan_is_direct(w):
             return None
         args = [
-            w._float_workspace_buffer, w._int_workspace_buffer, w._pin_memory_int_workspace_buffer,
+            w._float_workspace_buffer, w._int_workspace_buffer,
+            None,  # the page-locked staging buffer, one of two in turn (``_plan_direct``)
             None, None, None,
             w._max_total_num_rows, w._fixed_batch_size,
             self.num_qo_heads, self.num_kv_heads, self.page_size, True,
@@ -444,6 +457,7 @@ class FlashInferPrefillWrapper(PagedKernel):
                 False,  # disable_split_kv (FlashInfer sets it for an NVFP4 KV only)
                 0,  # num_colocated_ctas
                 0,  # uniform_q_len
+                False,  # fixed_uniform_q_len
             ]
         return args
 
@@ -451,7 +465,8 @@ class FlashInferPrefillWrapper(PagedKernel):
         """What FlashInfer's ``plan`` does per step on the path
         ``_direct_planner_args`` checked: its checks, the four index copies
         into the captured buffers, the per-step lengths it keeps, then its
-        planner. Not its ``_kv_lens_buffer`` copy, which fa2/fa3 do not read."""
+        planner, staged through the page-locked buffer whose last upload has
+        landed. Not its ``_kv_lens_buffer`` copy, which fa2/fa3 do not read."""
         w = self.attn_wrapper
         n = indices.shape[0]
         qo = qo_indptr.numpy()
@@ -469,11 +484,22 @@ class FlashInferPrefillWrapper(PagedKernel):
         w._qo_indptr_last = total
         w._max_q_len = int((qo[1:] - qo[:-1]).max())
         w._max_kv_len = int(kv_lens.numpy().max())
+        # The planner writes the schedule into a page-locked buffer and uploads it on the
+        # stream. Planning ahead of the GPU, it must not rewrite a buffer whose upload is
+        # still queued, so FlashInfer alternates two and waits for the one it takes; the
+        # turn is shared with its own plan().
+        turn = w._pin_buffer_idx % 2
+        uploaded = w._pin_memory_copy_events[turn]
+        if not uploaded.query():
+            uploaded.synchronize()
         args = self._planner_args
+        args[2] = w._pin_memory_int_workspace_buffer = w._pin_memory_int_workspace_buffers[turn]
         args[3] = qo_indptr
         args[4] = kv_indptr
         args[5] = kv_lens
         w._plan_info = w._cached_module.plan(*args)
+        uploaded.record(torch.cuda.current_stream(w.device))
+        w._pin_buffer_idx += 1
 
     @torch.compiler.disable
     def run(
@@ -711,7 +737,8 @@ class FlashInferDecodeWrapper(PagedKernel):
             -1,  # fixed_split_size
             False,  # disable_split_kv
             0,  # num_colocated_ctas
-            0,  # uniform_q_len
+            1,  # uniform_q_len: one query row per request
+            True,  # fixed_uniform_q_len
         ]
 
     def _plan_direct(self, indptr, indices, last_page_len, kv_lens) -> None:
@@ -946,10 +973,7 @@ class FmhaDecodeWrapper:
 
         return trtllm_batch_decode_with_kv_cache(
             query=q.to(self.dtype),
-            kv_cache=(
-                kv_cache_layer[:, 0].transpose(1, 2),
-                kv_cache_layer[:, 1].transpose(1, 2),
-            ),
+            kv_cache=tuple(plane.transpose(1, 2) for plane in kv_planes(kv_cache_layer, KVLayout.NHD)),
             workspace_buffer=self._workspace,
             block_tables=self._table,
             seq_lens=self._lens,
@@ -984,6 +1008,36 @@ class FmhaDecodeWrapper:
             )
             return False
         return True
+
+
+class FmhaBlockWrapper(FmhaDecodeWrapper):
+    """trtllm-gen's decode kernel over a block whose queries all see the same keys, each query a row of its own (the
+    kernel's multi-query form masks causally). Picked on Blackwell for captures of uniform blocks (`_block_wrapper`)."""
+
+    def __init__(
+        self, workspace_buffer: Workspace, num_qo_heads: int, num_kv_heads: int, head_dim: int, page_size: int,
+        batch_size: int, max_seq_len: int, device: torch.device, span: int, window: int = 0,
+        sm_scale: float | None = None,
+    ):
+        # a windowed query's keys start in its window's first page, so its row spans the window and a page more
+        reach = min(max_seq_len, window + page_size - 1) if window else max_seq_len
+        super().__init__(workspace_buffer, num_qo_heads, num_kv_heads, head_dim, page_size, batch_size * span, reach,
+                         device, sm_scale)
+        self.span = span
+        self._window = window
+        self._window_left = window - 1
+
+    def plan(self, *args, window_left: int = -1, **kwargs):
+        if window_left != self._window_left:
+            raise ValueError(f"FmhaBlockWrapper: planned with window_left {window_left}, built for "
+                             f"{self._window_left}")
+        super().plan(*args, window_left=window_left, **kwargs)
+
+    def gather_block(self, store: torch.Tensor, slots: torch.Tensor, kv_len: torch.Tensor, group) -> None:
+        """Inside a resident step's capture: each query's row off ``group``'s table (`kv.resident.GroupTable`), and
+        its key count."""
+        gather_rows(store, slots, kv_len, group.table, group.ring, self._page_size, self.span, self._window, True,
+                    self._table, self._lens)
 
 
 def fmha_decode_applies(device: torch.device) -> bool:

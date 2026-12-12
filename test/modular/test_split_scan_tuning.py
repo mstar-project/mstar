@@ -75,7 +75,8 @@ def _autotuner(grid_type: str, rblocks: list[int], *, from_worker: bool = False)
     building launchers, with compilation stubbed so it runs on the CPU."""
     tuner = object.__new__(CachingAutotuner)
     tuner.inductor_meta = _meta(grid_type)
-    tuner.triton_meta = {"device": 0}
+    tuner.device_props = SimpleNamespace(type="cuda", index=0)
+    tuner.triton_meta = {"device": tuner.device_props.index}
     tuner.compile_results = [_Result(triton.Config({"R0_BLOCK": r}, num_warps=4)) for r in rblocks]
     tuner.launchers = []
     tuner.fn = SimpleNamespace(fn=None if from_worker else "source")

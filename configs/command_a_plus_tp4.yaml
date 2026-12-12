@@ -4,9 +4,10 @@ model_kwargs:
   max_seq_len: 65536
   # Optional: checkpoint_dir: /path/to/an/already-downloaded/checkpoint
 
-# FlashInfer's one-kernel all-reduce for up to 2048 tokens of hidden size 4096
+# FlashInfer's one-kernel all-reduce for up to 512 tokens of hidden size 4096
 tp_allreduce: flashinfer
-tp_allreduce_max_kb: 16384
+# 4x H200, FlashInfer 0.7.6.post1: its all-reduce beats NCCL to 4 MiB (59 vs 65 us), NCCL from 5 MiB (68 vs 75 us)
+tp_allreduce_max_kb: 4096
 
 resources:
   kv_cache:

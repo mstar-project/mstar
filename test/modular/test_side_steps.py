@@ -660,9 +660,6 @@ def test_a_cpu_build_that_asks_for_the_lane_fails_at_startup():
         def kernel_settings(self):
             return {}
 
-        def get_node_resources(self):
-            return []
-
         def chunking_policy_of(self):
             return {}
 

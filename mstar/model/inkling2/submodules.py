@@ -13,14 +13,15 @@ from typing import Any
 
 import torch
 
-from mstar.engine.state import ArrayStep, SampleStep, Segment, SubmoduleStep, settle, verify
-from mstar.model.components.sampled_token_decoder import DeclaredTokenDecoder
+from mstar.engine.accelerator_graph_config import DETERMINISTIC_COMPILE_MODE
+from mstar.engine.state import ArrayStep, SampleStep, Segment, SubmoduleStep, draft_args, settle, verify
+from mstar.model.components.sampled_token_decoder import SampledTokenDecoder
 from mstar.model.inkling2.components.dspark import DRAFT_KV
 from mstar.model.inkling2.config import SCONV
 from mstar.model.submodule_base import ModelInputsFromEngine
 
 
-class LLMSubmodule(DeclaredTokenDecoder):
+class LLMSubmodule(SampledTokenDecoder):
     # the SCONV pool's slots cap a step's rows (configs/inkling2_mini.yaml: 65)
     DECODE_CAPTURE_BATCH_SIZES = [1, 2, 4, 8, 16, 32, 48, 64]
     MIXED_CAPTURE_BATCH_SIZES = [4, 16, 64]
@@ -28,31 +29,27 @@ class LLMSubmodule(DeclaredTokenDecoder):
     # prompt bucket, so every prompt step replays, and a step's memory stays below what one 30k-token step took
     MAX_BATCH_TOKENS = 8192
 
-    def __init__(self, model: torch.nn.Module, config: Any, drafter: torch.nn.Module | None = None):
-        # Grouped KV (full + sliding) has no resident planner yet, so verify runs synchronously.
-        super().__init__(model, config, drafter=drafter, asynchronous=False)
-        self.draft_kv = None
-
-    def bind_state(self, handles: Mapping[str, Any]) -> None:
-        super().bind_state(handles)
-        self.draft_kv = handles.get(DRAFT_KV)
-        if self.drafter is not None:
-            self.drafter.bind_state(handles)
+    def resident_walks(self) -> frozenset[str]:
+        # an asynchronous verify step's rows read their positions, KV pages (both groups' of each pool) and state
+        # slots off the resources' tables, so the engine can plan it while the last one runs
+        # (`Engine._plan_verify_ahead`); a synchronous one's host plans them
+        return frozenset({self.DECODE_WALK}) if self._asynchronous else super().resident_walks()
 
     def capture_compile_mode(self, graph_walk: str) -> str | None:
-        # Inductor fusion + cuBLAS GEMMs + Triton MoE without coordinate-descent tuning;
-        # Inkling's looped sub-block stack compiles cleanly in ~1 min instead of >15 min at -O1.
+        # Inductor fusion + cuBLAS GEMMs without coordinate-descent tuning (the looped sub-block stack compiles in
+        # ~1 min instead of >15 min at -O1), in Inductor's deterministic mode: torch.compile's default mode times a
+        # reduction kernel's candidate configs on the device and keeps the fastest, so two server processes ran the
+        # same norms with different reduction orders and parted on greedy text within ~100 tokens.
         del graph_walk
-        return "default"
+        return DETERMINISTIC_COMPILE_MODE
 
     def node_step(
         self, segments: list[Segment], prefill_tokens: Mapping[int, torch.Tensor], advance: tuple[int, ...] | None,
     ) -> SubmoduleStep:
-        sampled = SampleStep(apply_penalty=False) if self._drafts else SampleStep(prompt_tokens=prefill_tokens)
         state: dict[str, Any] = {
             self.KV_CACHE: ArrayStep(advance=advance),
             SCONV: ArrayStep(),
-            self.SAMPLER: sampled,
+            self.SAMPLER: SampleStep(prompt_tokens=prefill_tokens),
             **self._drafter_state(),
         }
         if self._drafts:
@@ -72,9 +69,11 @@ class LLMSubmodule(DeclaredTokenDecoder):
             ],
             state={
                 self.KV_CACHE: ArrayStep(verify=True),
-                DRAFT_KV: ArrayStep(verify=True),
-                SCONV: ArrayStep(),
-                self.SAMPLER: SampleStep(apply_penalty=False),
+                # every row a block of k + 1, a capture's padding rows too (`_decode_capture_row`), so the drafter's
+                # full and window reads can plan their blocks off the resident tables
+                DRAFT_KV: ArrayStep(verify=True, fixed_layout=True),
+                SCONV: ArrayStep(verify=True),
+                self.SAMPLER: SampleStep(),
                 **self._drafter_state(),
             },
         )
@@ -91,18 +90,17 @@ class LLMSubmodule(DeclaredTokenDecoder):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         drafter, model = self.drafter, self.model
         anchor = input_ids.reshape(-1)
-        drafts = drafter.propose(anchor)
+        # each draft sampled at its request's temperature, as the checkpoint's DSpark drafts; verify keeps a draft
+        # with probability min(1, p / q) against the distribution it came from. The step's draft parameters come
+        # once, before the drafter's loop, so the loop and its draws compile in the node's frame.
+        drafts, draft_logits = drafter.propose(anchor, draw=draft_args(self.sampler).draw)
         block = torch.cat([anchor[:, None], drafts], dim=1).reshape(-1)
         decoder_kwargs = self.decoder_kwargs(self.DECODE_WALK, engine_inputs, block.shape[0], **tensors)
-        sconv_pending: list[tuple[int, torch.Tensor, torch.Tensor]] = []
-        hidden, taps = model(
-            model.embed(block), label="main", taps=drafter.taps, sconv_pending=sconv_pending, **decoder_kwargs,
-        )
-        tokens, accepted = verify(self.sampler, model.logits(hidden), drafts)
+        hidden, taps = model(model.embed(block), label="main", taps=drafter.taps, **decoder_kwargs)
+        tokens, accepted = verify(self.sampler, model.logits(hidden), drafts, draft_logits=draft_logits)
         settle(self.kv, accepted + 1)
-        settle(self.draft_kv, accepted + 1)
-        model.model.settle_sconv(sconv_pending, accepted)
+        # the drafter's array, which this node's steps list and the drafter binds for its own calls
+        settle(self.state_handles[DRAFT_KV], accepted + 1)
+        settle(model.sconv, accepted + 1)
         drafter.verified(taps, tokens, accepted)
         return tokens, accepted
-
-

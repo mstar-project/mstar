@@ -92,10 +92,30 @@ def on_pages(groups: Sequence[GroupPages], pages: list[int]) -> tuple[GroupPages
     return tuple(moved)
 
 
+def kv_planes(layer: torch.Tensor, layout: KVLayout) -> tuple[torch.Tensor, torch.Tensor]:
+    """The keys and the values of one layer's pages (`KVCache.layer_view`) in ``layout``, each
+    ``[pages, page_size, kv_heads, head_dim]``: strided views with the same strides, which a kernel
+    takes at those strides."""
+    if layout is KVLayout.NHD:  # [pages, 2, page_size, kv_heads, head_dim]
+        return layer[:, 0], layer[:, 1]
+    if layout is KVLayout.INTERLEAVED:  # [pages, page_size, kv_heads, 2, head_dim]
+        return layer[..., 0, :], layer[..., 1, :]
+    raise NotImplementedError(f"the {layout.value} layout keeps no keys and values")
+
+
+def _kv_page(layout: KVLayout, slots: int, heads: int, head_dim: int) -> tuple[int, ...]:
+    """The shape of one layer's page of keys and values in ``layout``."""
+    if layout is KVLayout.NHD:
+        return 2, slots, heads, head_dim
+    if layout is KVLayout.INTERLEAVED:
+        return slots, heads, 2, head_dim
+    raise NotImplementedError(f"the {layout.value} layout keeps no keys and values")
+
+
 @triton.jit
-def _kv_scatter_nhd_kernel(
-    layer_ptr, k_ptr, v_ptr, page_idx_ptr, cache_idx_ptr,
-    stride_page, stride_kv, stride_slot,
+def _kv_scatter_kernel(
+    k_cache_ptr, v_cache_ptr, k_ptr, v_ptr, page_idx_ptr, cache_idx_ptr,
+    stride_page, stride_slot, stride_head,
     stride_kt, stride_kh, stride_vt, stride_vh,
     num_pages, page_size,
     HEADS: tl.constexpr, HEAD_DIM: tl.constexpr, BLOCK: tl.constexpr,
@@ -109,11 +129,11 @@ def _kv_scatter_nhd_kernel(
     offs = tl.arange(0, BLOCK)
     mask = offs < HEADS * HEAD_DIM
     head, dim = offs // HEAD_DIM, offs % HEAD_DIM
-    dst = layer_ptr + page * stride_page + slot * stride_slot + offs
+    dst = page * stride_page + slot * stride_slot + head * stride_head + dim
     k = tl.load(k_ptr + token * stride_kt + head * stride_kh + dim, mask=mask)
     v = tl.load(v_ptr + token * stride_vt + head * stride_vh + dim, mask=mask)
-    tl.store(dst, k.to(layer_ptr.dtype.element_ty), mask=mask)
-    tl.store(dst + stride_kv, v.to(layer_ptr.dtype.element_ty), mask=mask)
+    tl.store(k_cache_ptr + dst, k.to(k_cache_ptr.dtype.element_ty), mask=mask)
+    tl.store(v_cache_ptr + dst, v.to(v_cache_ptr.dtype.element_ty), mask=mask)
 
 
 @torch.compiler.disable
@@ -126,36 +146,40 @@ def _kv_scatter_mla_eager(
 
 
 @torch.compiler.disable
-def _kv_scatter_nhd_eager(
-    layer: torch.Tensor,
+def _kv_scatter_eager(
+    k_cache: torch.Tensor, v_cache: torch.Tensor,
     k: torch.Tensor, v: torch.Tensor,
     page_idx: torch.Tensor, cache_idx: torch.Tensor,
 ) -> None:
+    """Write ``k`` and ``v`` ([tokens, kv_heads, head_dim]) to one layer's key and value pages (`kv_planes`) at the
+    (page, slot) of each token."""
     tokens, heads, head_dim = k.shape
     if (
-        layer.is_cuda and tokens > 0
+        k_cache.is_cuda and tokens > 0
         and k.stride(2) == 1 and v.stride(2) == 1
-        and layer.stride(3) == head_dim and layer.stride(4) == 1
+        and k_cache.stride() == v_cache.stride() and k_cache.stride(3) == 1
         and page_idx.is_contiguous() and cache_idx.is_contiguous()
         # index_put rejects these; the kernel would read or write out of bounds.
-        and v.shape == k.shape and layer.shape[-2:] == (heads, head_dim)
+        and v.shape == k.shape and k_cache.shape == v_cache.shape and k_cache.shape[-2:] == (heads, head_dim)
         and page_idx.numel() == tokens and cache_idx.numel() == tokens
-        and all(t.device == layer.device for t in (k, v, page_idx, cache_idx))
+        and all(t.device == k_cache.device for t in (v_cache, k, v, page_idx, cache_idx))
     ):
         block = triton.next_power_of_2(heads * head_dim)
         # One launch for K and V instead of two index_put kernels.
-        _kv_scatter_nhd_kernel[(tokens,)](
-            layer, k, v, page_idx, cache_idx,
-            layer.stride(0), layer.stride(1), layer.stride(2),
+        _kv_scatter_kernel[(tokens,)](
+            k_cache, v_cache, k, v, page_idx, cache_idx,
+            k_cache.stride(0), k_cache.stride(1), k_cache.stride(2),
             k.stride(0), k.stride(1), v.stride(0), v.stride(1),
-            layer.shape[0], layer.shape[2],
+            k_cache.shape[0], k_cache.shape[1],
             HEADS=heads, HEAD_DIM=head_dim, BLOCK=block,
             # On H100, more warps only pay off past a 2048-wide block (32+ KV heads).
             num_warps=max(4, min(16, block // 512)),
         )
         return
-    layer[page_idx, 0, cache_idx] = k.to(layer.dtype)
-    layer[page_idx, 1, cache_idx] = v.to(layer.dtype)
+    # the pages keep values, as the kernel writes them, not autograd's history: a write that kept it would leave the
+    # other plane, a view taken before it, a view of a leaf that now requires grad, which index_put refuses
+    k_cache[page_idx, cache_idx] = k.detach().to(k_cache.dtype)
+    v_cache[page_idx, cache_idx] = v.detach().to(v_cache.dtype)
 
 
 class KVCache:
@@ -180,10 +204,9 @@ class KVCache:
         self._layers: list[torch.Tensor] | None = None
         if len(cfg.groups) > 1:
             self._allocate_groups(cfg, device, dtype)
-        elif cfg.layout == KVLayout.NHD:
+        elif cfg.layout in (KVLayout.NHD, KVLayout.INTERLEAVED):
             self.tensor = torch.zeros(
-                cfg.num_layers, cfg.max_num_pages, 2,
-                slots, cfg.num_kv_heads, cfg.head_dim,
+                cfg.num_layers, cfg.max_num_pages, *_kv_page(cfg.layout, slots, cfg.num_kv_heads, cfg.head_dim),
                 dtype=dtype, device=device,
             ).contiguous()
         elif cfg.layout == KVLayout.MLA:
@@ -211,9 +234,9 @@ class KVCache:
 
     def _allocate_groups(self, cfg: PagedKVConfig, device: torch.device, dtype) -> None:
         """One buffer of ``num_units`` equal pages, each holding one page of a group's layers
-        (`PagedKVConfig.groups`). Each group sees it layer-major (``[layers, pages, 2,
-        page_size, heads, head_dim]``), so a layer's view is a page-strided tensor the kernels
-        take as they take any other, and ``tensor`` is ``[1, pages, page_bytes]``, so a
+        (`PagedKVConfig.groups`). Each group sees it layer-major (``[layers, pages, ...]``, a
+        layer's page as `_kv_page` lays it out), so a layer's view is a page-strided tensor the
+        kernels take as they take any other, and ``tensor`` is ``[1, pages, page_bytes]``, so a
         whole-page copy (offload) moves any group. Under a placement the first group's page holds
         this rank's slots of it (``page_slots``); a window group's is whole (`placed_groups`)."""
         heads, dim = cfg.num_kv_heads, cfg.head_dim
@@ -225,17 +248,11 @@ class KVCache:
         buf = torch.zeros(cfg.num_units, unit, dtype=dtype, device=device)
         self.tensor = buf.unsqueeze(0)
         self._layers = [None] * cfg.num_layers
-        self._group_views: list[tuple[torch.Tensor, int]] = [None] * cfg.num_layers  # type: ignore[list-item]
         for g, group in enumerate(cfg.groups):
             slots = self.page_slots if g == 0 else group.page_size
-            view = buf.view(cfg.num_units, len(group.layers), 2, slots, heads, dim).transpose(0, 1)
+            view = buf.view(cfg.num_units, len(group.layers), *_kv_page(cfg.layout, slots, heads, dim)).transpose(0, 1)
             for j, layer in enumerate(group.layers):
                 self._layers[layer] = view[j]
-                self._group_views[layer] = (view, j)
-
-    def group_view(self, layer_idx: int) -> tuple[torch.Tensor, int]:
-        """The whole pool viewed in ``layer_idx``'s group layout and the layer's index in it."""
-        return self._group_views[layer_idx]
 
     def _check_ungrouped(self, what: str) -> None:
         # these index ``tensor`` by layer and token, which a page of two groups doesn't have
@@ -286,7 +303,8 @@ class KVCache:
     ) -> tuple[list[int], int]:
         """Byte pointers to the contiguous chunks holding tokens
         [token_start, token_end) of one page of one layer, plus the size of
-        each chunk. One pointer per chunk (K and V are separate under NHD).
+        each chunk: one chunk under NHD each for K and V, one under the
+        layouts that keep a slot's entries together.
 
         ``base_ptr`` addresses a remote cache with this same layout/config;
         it defaults to this cache's own storage.
@@ -296,50 +314,27 @@ class KVCache:
         if token_start == token_end:
             # under context parallelism a range can hold none of this rank's slots
             return [], 0
-        if self.layout == KVLayout.MLA:
-            layer_stride, page_stride, token_stride = self.tensor.stride()[:3]
-            element_size = self.tensor.element_size()
-            nbytes = (token_end - token_start) * token_stride * element_size
-            if base_ptr is None:
-                base_ptr = self.data_ptr()
-            ptr = base_ptr + (
-                layer_idx * layer_stride + page_idx * page_stride + token_start * token_stride
-            ) * element_size
-            return [ptr], nbytes
-        if self.layout != KVLayout.NHD:
-            raise NotImplementedError(
-                f"chunk_ptrs is not implemented for layout {self.layout}."
-            )
-
-        layer_stride, page_stride, kv_stride, token_stride = self.tensor.stride()[:4]
+        layer_stride, page_stride = self.tensor.stride()[:2]
+        if self.layout is KVLayout.NHD:  # [layer, page, K/V, token, ...]
+            kv_stride, token_stride = self.tensor.stride()[2:4]
+            chunks = (0, kv_stride)
+        else:  # [layer, page, token, ...]
+            token_stride, chunks = self.tensor.stride(2), (0,)
         element_size = self.tensor.element_size()
-
-        # token_stride = num_kv_heads * head_dim
-        nbytes = (token_end - token_start) * token_stride * element_size
-
         if base_ptr is None:
             base_ptr = self.data_ptr()
-
-        ptrs = [
-            base_ptr + (
-                layer_idx * layer_stride +
-                page_idx * page_stride +
-                kv_idx * kv_stride +
-                token_start * token_stride
-            ) * element_size for kv_idx in [0, 1]
-        ]
-        return ptrs, nbytes
+        start = layer_idx * layer_stride + page_idx * page_stride + token_start * token_stride
+        nbytes = (token_end - token_start) * token_stride * element_size
+        return [base_ptr + (start + chunk) * element_size for chunk in chunks], nbytes
 
     def layer_view(self, layer_idx: int) -> torch.Tensor:
         """One layer's pages, in this cache's layout — what an attention
         kernel consumes. NHD: [max_num_pages, 2, page_size, num_kv_heads,
-        head_dim]. MLA: [max_num_pages, page_size, latent_dim]."""
+        head_dim]. INTERLEAVED: [max_num_pages, page_size, num_kv_heads, 2,
+        head_dim]. MLA: [max_num_pages, page_size, latent_dim]. A kernel
+        takes the keys and values as `kv_planes` of it."""
         if self._layers is not None:
             return self._layers[layer_idx]
-        if self.layout not in (KVLayout.NHD, KVLayout.MLA):
-            raise NotImplementedError(
-                f"layer_view is not implemented for layout {self.layout}."
-            )
         return self.tensor[layer_idx]
 
     def aux_view(self, name: str, layer_idx: int) -> torch.Tensor:
@@ -367,13 +362,7 @@ class KVCache:
             assert v is None, "MLA caches one latent per token; pass it as k"
             _kv_scatter_mla_eager(self.tensor, layer_idx, k, page_idx, cache_idx)
             return
-        if self.layout != KVLayout.NHD:
-            raise NotImplementedError(
-                f"write_tokens is not implemented for layout {self.layout}."
-            )
-        _kv_scatter_nhd_eager(
-            self.layer_view(layer_idx), k, v, page_idx, cache_idx,
-        )
+        _kv_scatter_eager(*kv_planes(self.layer_view(layer_idx), self.layout), k, v, page_idx, cache_idx)
 
     def layer_rows(
         self, layer_start: int, layer_end: int, page_idx: int,
@@ -382,21 +371,17 @@ class KVCache:
     ) -> list[torch.Tensor]:
         """Tokens [token_start, token_end) of one page over layers
         [layer_start, layer_end), as views of shape ``[layers, ...]`` whose
-        rows are each contiguous: one view for a whole page or an MLA token
-        range, one each for K and V otherwise. ``tensor`` is as for
-        `chunk_view`."""
+        rows are each contiguous: one view for a whole page or a token range
+        of a layout that keeps a slot's entries together, one each for K and
+        V under NHD. ``tensor`` is as for `chunk_view`."""
         self._check_ungrouped("layer_rows")
-        if self.layout not in (KVLayout.NHD, KVLayout.MLA):
-            raise NotImplementedError(
-                f"layer_rows is not implemented for layout {self.layout}."
-            )
         if tensor is None:
             tensor = self.tensor
         token_start, token_end = self._slots(token_start, token_end)
         if token_start == token_end:
             return []
         page = tensor[layer_start:layer_end, page_idx]
-        if self.layout == KVLayout.MLA:
+        if self.layout is not KVLayout.NHD:  # [layers, token, ...]
             return [page[:, token_start:token_end]]
         if token_start == 0 and token_end == self.page_slots:
             return [page]
@@ -412,29 +397,25 @@ class KVCache:
             )
         if not src_pages:
             return
-        if self.layout not in (KVLayout.NHD, KVLayout.MLA):
-            raise NotImplementedError(
-                f"copy_pages is not implemented for layout {self.layout}."
-            )
-
         src = torch.as_tensor(src_pages, dtype=torch.long, device=self.device)
         dst = torch.as_tensor(dst_pages, dtype=torch.long, device=self.device)
-        # The gather is materialized before the scatter, so pages may appear
-        # in both src and dst.
+        # Every layout keeps a layer's pages on dim 1. The gather is
+        # materialized before the scatter, so pages may appear in both src
+        # and dst.
         for t in (self.tensor, *self.aux.values()):
             t[:, dst] = t[:, src]
 
     def copy_slots(self, src_page: int, dst_page: int, end: int) -> None:
-        """Copy tokens [0, end) of one page onto another, every layer (both K and V under
-        NHD) and the aux planes."""
+        """Copy tokens [0, end) of one page onto another, every layer (both K and V) and the
+        aux planes."""
         self._check_ungrouped("copy_slots")
         # Index with slices rather than tensors. Slices need no copy from the host,
         # so the copy doesn't wait on the stream. Logical slots: only one rank caches
         # an image end (`KVManager._cache_image_end`), so no placed pool reaches here.
-        if self.layout == KVLayout.MLA:  # [layer, page, token, latent]
-            self.tensor[:, dst_page, :end] = self.tensor[:, src_page, :end]
-        else:  # [layer, page, K/V, token, ...]
+        if self.layout is KVLayout.NHD:  # [layer, page, K/V, token, ...]
             self.tensor[:, dst_page, :, :end] = self.tensor[:, src_page, :, :end]
+        else:  # [layer, page, token, ...]
+            self.tensor[:, dst_page, :end] = self.tensor[:, src_page, :end]
         for t in self.aux.values():
             t[:, dst_page, :end] = t[:, src_page, :end]
 
@@ -451,10 +432,6 @@ class KVCache:
         if tensor is None:
             tensor = self.tensor
         token_start, token_end = self._slots(token_start, token_end)
-        if self.layout == KVLayout.MLA:
-            return tensor[layer_idx, page_idx, token_start:token_end]
-        if self.layout != KVLayout.NHD:
-            raise NotImplementedError(
-                f"chunk_view is not implemented for layout {self.layout}."
-            )
-        return tensor[layer_idx, page_idx, :, token_start:token_end]
+        if self.layout is KVLayout.NHD:  # [layer, page, K/V, token, ...]
+            return tensor[layer_idx, page_idx, :, token_start:token_end]
+        return tensor[layer_idx, page_idx, token_start:token_end]

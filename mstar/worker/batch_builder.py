@@ -9,7 +9,7 @@ queues (``build_batch``).
 """
 
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING, Any, NamedTuple
@@ -103,6 +103,11 @@ class BatchBuildRequest:
     # declare (`Engine.chunk_alignment`), so its next chunk starts on it;
     # ``min_chunk_tokens`` is one too.
     chunk_alignment: int = 1
+    # The rows the alignment doesn't bind, which cut anywhere: no resource keeps
+    # their state at a chunk end (`Engine.aligns_chunks`). Their floor is the
+    # node's floor without the alignment.
+    unaligned: frozenset[int] = frozenset()
+    unaligned_min_chunk_tokens: int = 1
     # Rows already mid-prefill -> when their first chunk was cut; lower is older.
     start_order: dict[int, int] = field(default_factory=dict)
 
@@ -316,13 +321,14 @@ class FIFOBatchBuilder(BaseBatchBuilder):
         take, dropped = self.share_token_budget(
             list(scheduled.request_to_worker_graph), request.row_tokens,
             request.chunkable, request.max_batch_tokens, request.min_chunk_tokens,
-            request.start_order, request.chunk_alignment,
+            request.start_order, request.chunk_alignment, request.unaligned,
+            request.unaligned_min_chunk_tokens,
         )
         if request.walk_max_tokens:
             _cap_walks(
                 scheduled, take, dropped, request.chunkable, request.walk_max_tokens,
                 self.share_token_budget, request.min_chunk_tokens, request.start_order,
-                request.chunk_alignment,
+                request.chunk_alignment, request.unaligned, request.unaligned_min_chunk_tokens,
             )
         chunk_tokens = {
             rid: n for rid, n in take.items() if n < request.row_tokens.get(rid, n)
@@ -338,12 +344,13 @@ class FIFOBatchBuilder(BaseBatchBuilder):
     @staticmethod
     def share_token_budget(
         rids: list[int], tokens: dict[int, int], chunkable: set[int], budget: int,
-        min_chunk: int, start_order: dict[int, int], align: int = 1,
+        min_chunk: int, start_order: dict[int, int], align: int = 1, unaligned: Collection[int] = (),
+        unaligned_min: int = 1,
     ) -> tuple[dict[int, int], set[int]]:
         """How the step's rows share its token budget: (rid -> tokens taken,
         rids left out)."""
         return fill_token_budget_in_start_order(
-            rids, tokens, chunkable, budget, min_chunk, start_order, align,
+            rids, tokens, chunkable, budget, min_chunk, start_order, align, unaligned, unaligned_min,
         )
 
 
@@ -355,17 +362,25 @@ class FairShareBatchBuilder(FIFOBatchBuilder):
     @staticmethod
     def share_token_budget(
         rids: list[int], tokens: dict[int, int], chunkable: set[int], budget: int,
-        min_chunk: int, start_order: dict[int, int], align: int = 1,
+        min_chunk: int, start_order: dict[int, int], align: int = 1, unaligned: Collection[int] = (),
+        unaligned_min: int = 1,
     ) -> tuple[dict[int, int], set[int]]:
-        return fill_token_budget(rids, tokens, chunkable, budget, min_chunk, align)
+        return fill_token_budget(rids, tokens, chunkable, budget, min_chunk, align, unaligned, unaligned_min)
 
 
 def _take_whole(
-    rids: list[int], tokens: dict[int, int], budget: int,
+    rids: list[int], tokens: dict[int, int], budget: int, first: int | None = None, keep: int = 0,
+    chunkable: Collection[int] = (), line: list[int] | None = None,
 ) -> tuple[dict[int, int], int, list[int]]:
     """The rows of ``rids`` under an equal share of ``budget``, taken whole,
     the share recomputed over the rest until none fits. Returns (rid ->
-    tokens taken, the budget left, the rows not taken)."""
+    tokens taken, the budget left, the rows not taken).
+
+    If ``first``, the first prompt in line, is not taken and what is left is
+    under ``keep``, its part of the budget, prompts taken whole give theirs
+    back, the last in ``line`` first, until it is not: short prompts that
+    each fit a share would leave it under its floor in every step, and it
+    would never run. Decode rows (not ``chunkable``) keep theirs."""
     take: dict[int, int] = {}
     left = budget
     pending = list(rids)
@@ -378,12 +393,38 @@ def _take_whole(
             take[rid] = tokens.get(rid, 0)
             left -= take[rid]
         pending = [rid for rid in pending if rid not in take]
+    if first is not None and first not in take and left < keep:
+        for rid in reversed(line if line is not None else rids):
+            if left >= keep:
+                break
+            if rid in take and rid in chunkable:
+                left += take.pop(rid)
+        pending = [rid for rid in rids if rid not in take]
     return take, left, pending
+
+
+def _floor(rid: int, min_chunk: int, unaligned: Collection[int], unaligned_min: int) -> int:
+    """The fewest tokens ``rid`` is cut to: ``min_chunk``, a multiple of the
+    alignment, or ``unaligned_min`` for a row the alignment doesn't bind."""
+    return unaligned_min if rid in unaligned else min_chunk
+
+
+def _kept(
+    rid: int | None, tokens: dict[int, int], room: int, min_chunk: int,
+    unaligned: Collection[int], unaligned_min: int,
+) -> int:
+    """Reserve the first prompt's floor if it fits. A shorter remainder
+    only needs room to finish, even when the floor wouldn't fit."""
+    if rid is None:
+        return 0
+    need = min(_floor(rid, min_chunk, unaligned, unaligned_min), tokens.get(rid, 0))
+    return need if room >= need else 0
 
 
 def _run_head(
     rids: list[int], tokens: dict[int, int], chunkable: set[int], budget: int,
     min_chunk: int, take: dict[int, int], dropped: set[int], align: int = 1,
+    unaligned: Collection[int] = (), unaligned_min: int = 1,
 ) -> None:
     """Never an empty step while a row exists: the first of ``rids`` runs
     over budget if it must. Updates ``take`` and ``dropped`` in place."""
@@ -392,7 +433,8 @@ def _run_head(
     head = rids[0]
     need = tokens.get(head, 0)
     if head in chunkable:
-        cap = max(budget, min_chunk, 1)
+        cap = max(budget, _floor(head, min_chunk, unaligned, unaligned_min), 1)
+        align = 1 if head in unaligned else align
         take[head] = min(need, max(cap - cap % align, align))
     else:
         take[head] = need
@@ -402,6 +444,7 @@ def _run_head(
 def fill_token_budget_in_start_order(
     rids: list[int], tokens: dict[int, int], chunkable: set[int], budget: int,
     min_chunk: int = 1, start_order: dict[int, int] | None = None, align: int = 1,
+    unaligned: Collection[int] = (), unaligned_min: int = 1,
 ) -> tuple[dict[int, int], set[int]]:
     """``budget`` over ``rids`` first come, first served. Rows under an equal
     share go in whole, and then any row that can finish in what is left,
@@ -411,22 +454,26 @@ def fill_token_budget_in_start_order(
     of what is left, so a prompt finishes before the next one starts and its
     first token does not wait on every other prompt's prefill. The first that
     does not fit is cut to what is left, rounded down to a multiple of
-    ``align``, if that is at least ``min_chunk`` tokens, and otherwise waits
+    ``align``, if that is at least ``min_chunk`` tokens (one ``unaligned``
+    cuts anywhere, to at least ``unaligned_min``), and otherwise waits
     for the next step; one that cannot be cut sits out without holding up the
     rows behind it. Never empty while a row exists: the first row runs over
     budget if it must.
 
     The first prompt in line (the oldest mid-prefill, else the first not
-    started) keeps ``min_chunk`` of the budget from the other prompts in the
-    finishing pass, so a steady stream of short prompts cannot starve it,
-    before its first chunk or after. Returns (rid -> tokens taken, rids left
-    out)."""
-    take, left, pending = _take_whole(rids, tokens, budget)
+    started) keeps its floor of the budget from the other prompts, in the
+    equal shares (`_take_whole`) and the finishing pass, so a steady stream
+    of short prompts cannot starve it, before its first chunk or after.
+    Returns (rid -> tokens taken, rids left out)."""
     start_order = start_order or {}
-    started = sorted((rid for rid in pending if rid in start_order), key=start_order.__getitem__)
-    line = started + [rid for rid in pending if rid not in start_order]
+    started = sorted((rid for rid in rids if rid in start_order), key=start_order.__getitem__)
+    line = started + [rid for rid in rids if rid not in start_order]
     oldest = next((rid for rid in line if rid in chunkable), None)
-    reserved = min(min_chunk, tokens.get(oldest, 0)) if oldest is not None and left >= min_chunk else 0
+    keep = _kept(oldest, tokens, budget, min_chunk, unaligned, unaligned_min)
+    take, left, pending = _take_whole(rids, tokens, budget, oldest, keep, chunkable, line)
+    line = [rid for rid in line if rid not in take]
+    oldest = next((rid for rid in line if rid in chunkable), None)
+    reserved = _kept(oldest, tokens, left, min_chunk, unaligned, unaligned_min)
     for rid in sorted(pending, key=lambda rid: tokens.get(rid, 0)):
         need = tokens.get(rid, 0)
         if need > left - (reserved if rid != oldest and rid in chunkable else 0):
@@ -443,50 +490,62 @@ def fill_token_budget_in_start_order(
     dropped: set[int] = set()
     cut = False
     for rid in order:
-        need = tokens.get(rid, 0)
+        need, rounding = tokens.get(rid, 0), 1 if rid in unaligned else align
         if need <= left:
             take[rid] = need
             left -= need
-        elif rid in chunkable and not cut and left - left % align >= max(min_chunk, 1):
+        elif (
+            rid in chunkable and not cut
+            and left - left % rounding >= max(_floor(rid, min_chunk, unaligned, unaligned_min), 1)
+        ):
             # the one row cut. Not to the floor past the budget: a step over
             # its budget pays for the next capture bucket up
             cut = True
-            take[rid] = left - left % align
-            left %= align
+            take[rid] = left - left % rounding
+            left %= rounding
         else:
             dropped.add(rid)
-    _run_head(order, tokens, chunkable, budget, min_chunk, take, dropped, align)
+    _run_head(order, tokens, chunkable, budget, min_chunk, take, dropped, align, unaligned, unaligned_min)
     return take, dropped
 
 
 def fill_token_budget(
     rids: list[int], tokens: dict[int, int], chunkable: set[int], budget: int,
-    min_chunk: int = 1, align: int = 1,
+    min_chunk: int = 1, align: int = 1, unaligned: Collection[int] = (), unaligned_min: int = 1,
 ) -> tuple[dict[int, int], set[int]]:
     """Max-min fair share of ``budget`` over ``rids``: rows under an equal share
     go in whole, the rest split what is left (chunkable rows) or sit out.
     A cut row takes at least ``min_chunk`` tokens, or all it has left if that
-    is fewer: when the share is smaller, only as many rows as what is left
-    holds are cut, and if it holds none, they wait for the next step.
+    is fewer, a multiple of ``align`` (one ``unaligned`` cuts anywhere, to at
+    least ``unaligned_min``): when the share is smaller, only as many rows as
+    what is left holds are cut, and if it holds none, they wait for the next
+    step. The first prompt that can be cut keeps its floor from the other
+    prompts' equal shares (`_take_whole`), so short prompts that each fit one
+    cannot starve it.
     Never empty while a row exists: the first row runs over budget if it must.
     Returns (rid -> tokens taken, rids left out)."""
-    take, left, pending = _take_whole(rids, tokens, budget)
+    first = next((rid for rid in rids if rid in chunkable), None)
+    keep = _kept(first, tokens, budget, min_chunk, unaligned, unaligned_min)
+    take, left, pending = _take_whole(rids, tokens, budget, first, keep, chunkable)
     dropped = {rid for rid in pending if rid not in chunkable}
     cut = [rid for rid in pending if rid in chunkable]
     share = left // len(pending) if pending else 0
-    if cut and share < min_chunk:
-        n = min(len(cut), max(left, 0) // min_chunk)
-        share = max(left // n, min_chunk) if n else 0
+    floor = max((_floor(rid, min_chunk, unaligned, unaligned_min) for rid in cut), default=1)
+    if cut and share < floor:
+        n = min(len(cut), max(left, 0) // floor)
+        if not n and _kept(cut[0], tokens, left, min_chunk, unaligned, unaligned_min):
+            n = 1
+        share = left // n if n else 0
         dropped.update(cut[n:])
         cut = cut[:n]
     for rid in cut:
         need = tokens.get(rid, 0)
-        n = need if need <= share else share - share % align
+        n = need if need <= share else share - share % (1 if rid in unaligned else align)
         if n >= 1:
             take[rid] = n
         else:
             dropped.add(rid)
-    _run_head(rids, tokens, chunkable, budget, min_chunk, take, dropped, align)
+    _run_head(rids, tokens, chunkable, budget, min_chunk, take, dropped, align, unaligned, unaligned_min)
     return take, dropped
 
 
@@ -495,6 +554,7 @@ def _cap_walks(
     chunkable: set[int], caps: dict[str, int],
     share: Callable[..., tuple[dict[int, int], set[int]]],
     min_chunk: int = 1, start_order: dict[int, int] | None = None, align: int = 1,
+    unaligned: Collection[int] = (), unaligned_min: int = 1,
 ) -> None:
     """Hold each capped walk's rows to its cap as well as the step's budget:
     those rows share the cap as ``share`` (the builder's) shares a budget,
@@ -507,7 +567,8 @@ def _cap_walks(
         # the floor stays a multiple of ``align`` under a cap that isn't one
         walk_take, walk_dropped = share(
             rids, {rid: take[rid] for rid in rids}, chunkable, cap,
-            min(min_chunk, max(cap - cap % align, align)), start_order or {}, align,
+            min(min_chunk, max(cap - cap % align, align)), start_order or {}, align, unaligned,
+            min(unaligned_min, max(cap, 1)),
         )
         for rid in rids:
             del take[rid]

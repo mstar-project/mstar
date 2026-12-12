@@ -3,16 +3,21 @@ images; this serves text in, text out.
 
 24 stored decoder layers, the middle 12 run three times a token, 48 visits in all (see `config`).
 Dense weights run in bf16; the checkpoint's NVFP4 and MXFP8 routed experts stay packed in their native
-formats (`weight_loader`, `FusedExperts`).
+formats and quantize their activations as the checkpoint requires (`weight_loader`, `Inkling2Experts`).
 
 State, per request:
 
 - ``KV_CACHE``: k and v of every visit, read through an `Attend` with a per-query distance bias and
   sinks, causally by the 8 full-attention visits and through a 1024-token window by the 40
   sliding-window ones. One pool keeps every token of the first and a window of the second.
-- ``SCONV``: each visit's four short-convolution states (key, value, after attention, after the
-  MLP), the last ``kernel - 1`` inputs each, which the layers read whole and write back each step.
-  A node with such a Value keeps no prefix keys, so the prefix cache is off.
+- ``SCONV``: each visit's four short-convolution inputs (key, value, after attention, after the
+  MLP) by position, a ring a row that holds a verify block and the taps before it (`ShortConv`),
+  which the convolution kernels read and write in place. A prompt step's kernels also write the
+  rings of the prefix snapshots it keeps (`ShortConv.writes_snapshots`, `snapshot_rows`), so a
+  prefix hit restores the ring as a cold run left it at the hit's boundary.
+
+A prompt is keyed for the prefix cache, its replies too where nothing drafts. A drafting deployment's keys stop at
+the prompt, since a verify step's entries past what it keeps are gone only at the next admit.
 """
 
 from __future__ import annotations
@@ -20,10 +25,10 @@ from __future__ import annotations
 import json
 import logging
 from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
 import torch
-from jinja2 import TemplateError
 from transformers import AutoTokenizer
 
 from mstar.engine.precision import NodePrecision
@@ -38,13 +43,13 @@ from mstar.engine.state import (
     Layout,
     Positions,
     Read,
-    Rope,
     Sampler,
+    ShortConv,
     TensorType,
     Value,
     Window,
 )
-from mstar.model.base import KVLabel, ProcessPromptOutput
+from mstar.model.base import KVLabel, PrefixKeys, ProcessPromptOutput
 from mstar.model.inkling2.components.dspark import (
     DRAFT_ATTN_FULL,
     DRAFT_ATTN_SWA,
@@ -59,32 +64,36 @@ from mstar.model.inkling2.config import (
     KV_CACHE,
     SAMPLER,
     SCONV,
+    SHORT_CONV,
     Inkling2Config,
 )
-from mstar.model.keys import MIXED
+from mstar.model.inkling2.prompt import InklingPrompt
+from mstar.model.keys import MIXED, PREFILL_TEXT
 from mstar.model.multimodal import PromptPart, messages_from_parts
-from mstar.model.multimodal_decoder import DeclaredDecoderModel
+from mstar.model.multimodal_decoder import MultimodalDecoderModel
 from mstar.model.submodule_base import ChunkingPolicy, NodeSubmodule
-from mstar.utils.fast_tokenize import encode_ids
 
 logger = logging.getLogger(__name__)
 
 # fp32 in the reference, and fp32 here: the attention residuals' queries and the message queries (fp32 in
-# the checkpoint), the routers, and the message gates' output projections, which take an fp32 input; and the
-# decode convolutions' folded taps (`StaticConv.finalize`), which the prompt steps compute in fp32
-_FP32_MODULES = ("*.attention_input", "*.mlp_input", "*.final_input", "*.message_input", "*.router",
-                 "*.gates.*.up_proj", "*.folded")
+# the checkpoint) and their scaled copies. The message gates' output projections are bf16 in the checkpoint, and
+# their bf16 GEMMs accumulate in fp32. The routers' bf16 weight and fp32 score bias are the experts' own dtypes
+# (`Inkling2Experts.quantized_tensors`), as vLLM's Inkling2Gate keeps them.
+_FP32_MODULES = ("*.attention_input", "*.mlp_input", "*.final_input", "*.message_input")
 
 
-class Inkling2Model(DeclaredDecoderModel):
+class Inkling2Model(MultimodalDecoderModel):
     NAME = "Inkling 2"
     METADATA_FILES = (
         "config.json",
         "tokenizer_config.json",
         "tokenizer.json",
         "special_tokens_map.json",
-        "chat_template.jinja",
+        # the unembedding's output precision (`Inkling2Config.from_hf`)
+        "hf_quant_config.json",
     )
+    # planned ahead: +21-39% output tok/s over synchronous at c 1-64, same acceptance (1x B300, throughput_1k, T=1)
+    DRAFT_MODE = "auto"
 
     def __init__(
         self, model_path_hf: str, cache_dir: str | None = None,
@@ -93,27 +102,16 @@ class Inkling2Model(DeclaredDecoderModel):
         super().__init__(model_path_hf, cache_dir)
         config = Inkling2Config.from_hf(self.local_dir)
         self.tokenizer = AutoTokenizer.from_pretrained(self.local_dir, cache_dir=cache_dir)
+        self.prompt = InklingPrompt.from_tokenizer(self.tokenizer)
         # a chat turn ends on the tokenizer's eos, which config.json may not name
         eos = self.tokenizer.eos_token_id
         if eos is not None and eos not in config.stop_token_ids:
             config = replace(config, stop_token_ids=(*config.stop_token_ids, eos))
+        logger.info("Inkling 2: %s logits (hf_quant_config.json)", "fp32" if config.unembed_fp32 else "bf16")
         self.config = config
-        self._drafter: Inkling2DSpark | None = None
-        self._k = 0
-        if draft is not None:
-            if not isinstance(draft, dict):
-                raise ValueError(f"draft must be a mapping, got {type(draft).__name__}")
-            method = draft.get("method", "dspark")
-            if method != "dspark":
-                raise ValueError(f"Inkling 2 supports draft.method='dspark' only, got {method!r}")
-            dspark_cfg = Inkling2DSparkConfig.from_hf(self.local_dir)
-            k = int(draft.get("num_draft_tokens", dspark_cfg.max_draft_tokens))
-            if max(dspark_cfg.taps) > config.num_visits:
-                raise ValueError(
-                    f"DSpark target_layer_ids {dspark_cfg.taps} exceed Inkling 2's {config.num_visits} visits"
-                )
-            self._drafter = Inkling2DSpark(dspark_cfg, k, self.local_dir)
-            self._k = k
+        self._drafter = dspark_drafter(draft, self.local_dir, config)
+        self._k = 0 if self._drafter is None else self._drafter.k
+        self.set_draft_mode(draft)
 
     # -----------------------------------------------------------------------
     # State
@@ -121,32 +119,41 @@ class Inkling2Model(DeclaredDecoderModel):
 
     def declare_state(self) -> list[Array | Sampler]:
         c, k = self.config, self._k
-        heads = dict(q_heads=c.num_attention_heads, sinks=True)
-        conv = c.conv_kernel_size - 1
-        kv_channels = c.num_key_value_heads * c.head_dim
+        # the read applies the output gate and the sink before its one rounding, as vLLM's kernels do
+        heads = dict(q_heads=c.num_attention_heads, sinks=True, gate=True)
+        # each row's ring of convolution inputs: a verify block and the taps before it, k + kernel entries
+        # (`ShortConv`), to a power of two, as vLLM's conv_mix takes its cache blocks
+        ring = 1 << (k + c.conv_kernel_size - 1).bit_length()
         state: list[Array | Sampler] = [
             Array(
                 KV_CACHE, nodes={"LLM"}, layers=frozenset(range(c.num_visits)),
                 entry=KVEntry(heads=c.num_key_value_heads, head_dim=c.head_dim),
                 max_len=c.max_position_embeddings, positions=Positions(),
                 reads={
-                    ATTN_FULL: Read(mask=Causal(), op=Attend(**heads, position_bias=(c.d_rel, c.rel_extent)),
+                    ATTN_FULL: Read(mask=Causal(), op=Attend(**heads, position_bias=c.rel_extent),
                                     layers=c.full_visits),
-                    ATTN_SWA: Read(mask=Window(c.sliding_window),
-                                   op=Attend(**heads, position_bias=(c.d_rel, c.sliding_window)),
+                    ATTN_SWA: Read(mask=Window(c.sliding_window), op=Attend(**heads, position_bias=c.sliding_window),
                                    layers=c.sliding_visits),
                 },
-                verify_span=k + 1,
+                # Relative attention and the drafter's per-step RoPE have no fixed table at the context boundary.
+                verify_span=k + 1, lookahead=0, verify_past_end=bool(k),
             ),
             Value(
                 SCONV, nodes={"LLM"}, layers=frozenset(range(c.num_visits)),
-                entry=Entry({
-                    "state": TensorType((2 * kv_channels + 2 * c.hidden_size, conv), dtype=torch.float32),
-                }),
+                # each KV head's columns: its key and value head, then its share of the attention and MLP streams, in
+                # the compute dtype they arrive in (bf16 when served), so the ring holds them exactly at any precision
+                entry=Entry({"conv": TensorType((c.num_key_value_heads, ring, c.sconv_width), dtype=None)}),
+                # a prompt step's kernels write the snapshot rings too (`Inkling2ForCausalLM.step_inputs`)
+                updates={SHORT_CONV: ShortConv(kernel=c.conv_kernel_size, writes_snapshots=True)},
+                verify_span=k + 1,
             ),
+            # the checkpoint's requests sample at temperature 1.0 and filter nothing (generation_config.json): its
+            # lean twin serves them, where the filters were 3.4 of a sampled verify's 3.96 ms at batch 64 (job
+            # 7690), and a greedy step replays the rejection kernels, 14-22 us over the argmax's verify at 1-64 rows
+            # (Qwen3-8B's vocabulary at k = 7, job 8188)
             Sampler(
-                SAMPLER, nodes={"LLM"}, vocab_size=c.unpadded_vocab_size, penalty=not k, verify=k,
-                min_p=self._sampler_spec(c.unpadded_vocab_size).enable_min_p,
+                SAMPLER, nodes={"LLM"}, vocab_size=c.unpadded_vocab_size, verify=k,
+                min_p=bool(self.sampling_defaults.get("min_p")), unfiltered_lean=bool(k),
             ),
         ]
         if self._drafter is not None:
@@ -159,18 +166,19 @@ class Inkling2Model(DeclaredDecoderModel):
                     walks=frozenset({"decode"}), scratch_only=True,
                 )
             if dc.sliding_layers:
-                # FlashInfer's causal=False, window_left=(window - 1) anchors the left edge per query
-                # (so the anchor sees up to k extra older keys past kv_len > window; draft-only).
+                # every block query sees the last sliding_window + block_size keys, the block's own included, as the
+                # checkpoint's drafter was trained
                 draft_reads[DRAFT_ATTN_SWA] = Read(
                     mask=DraftBlock(hide_last=0, window=dc.draft_sliding_window), op=draft_attend,
                     layers=dc.sliding_layers, walks=frozenset({"decode"}), scratch_only=True,
                 )
             state.extend([
                 Array(
-                    DRAFT_KV, nodes={"LLM"}, layers=frozenset(range(dc.num_layers)),
+                    DRAFT_KV, nodes={"LLM"}, layers=frozenset(range(dc.num_hidden_layers)),
                     entry=KVEntry(heads=dc.num_key_value_heads, head_dim=dc.head_dim),
-                    max_len=dc.max_position_embeddings, positions=Positions(rope=Rope(theta=dc.rope_theta)),
-                    reads=draft_reads, verify_span=k + 1, lookahead=0,
+                    # a counter: the drafter rotates its queries and keys itself, as vLLM's does (`_DraftAttention`)
+                    max_len=dc.max_position_embeddings, positions=Positions(),
+                    reads=draft_reads, verify_span=k + 1, lookahead=0, verify_past_end=True,
                 ),
                 Value(
                     DRAFT_RNN, nodes={"LLM"}, layers=frozenset({0}),
@@ -197,16 +205,18 @@ class Inkling2Model(DeclaredDecoderModel):
         return {"LLM": tuple(policies)}
 
     def kv_labels(self) -> dict[str, dict[str, KVLabel]]:
-        # no prefix keys: the node's SCONV Value can't sit beside them
-        labels = {KV_CACHE: {"main": KVLabel(growth=(("decode", "decode_loop"),))}}
+        # a prompt is keyed, and its replies extend the keys where nothing drafts: a verify step's entries past what
+        # it keeps are gone only at the next admit, so a drafting deployment's keys stop at the prompt, on both pools
+        label = KVLabel(growth=(("decode", "decode_loop"),),
+                        keys=PrefixKeys("text_inputs", (PREFILL_TEXT,), growth=not self._k))
+        labels = {KV_CACHE: {"main": label}}
         if self._k:
-            labels[DRAFT_KV] = {"main": KVLabel(growth=(("decode", "decode_loop"),))}
+            labels[DRAFT_KV] = {"main": label}
         return labels
 
     def kv_layout(self, layout: dict, length: int) -> dict:
-        # the base's, with no span keyed (`kv_labels`); mirror onto DRAFT_KV when drafting
-        base = super().kv_layout(layout, length)
-        out = {name: {"main": labels["main"]._replace(keyed_spans=0)} for name, labels in base.items()}
+        # the base's, mirrored onto DRAFT_KV when drafting
+        out = super().kv_layout(layout, length)
         if self._k:
             out[DRAFT_KV] = out[KV_CACHE]
         return out
@@ -222,45 +232,24 @@ class Inkling2Model(DeclaredDecoderModel):
     # Prompt
     # -----------------------------------------------------------------------
 
-    # a chat's turns, tools and forced call's opening (`InklingChatAdapter`), read by `_prompt_ids` alone
-    PREPROCESS_ONLY_KWARGS = ("messages", "tools", "reply_prefix")
+    # a chat's turns, tool fields and continuation (`InklingChatAdapter`), read by `_prompt_ids` alone
+    PREPROCESS_ONLY_KWARGS = ("messages", "tools", "tool_choice", "parallel_tool_calls", "continue_final_message")
 
     def request_kwargs(self) -> frozenset[str]:
         return super().request_kwargs() | {"reasoning_effort", "chat_template_kwargs", *self.PREPROCESS_ONLY_KWARGS}
 
     def _prompt_ids(self, parts: list[PromptPart], raw: dict[str, list[torch.Tensor]], **kwargs) -> torch.Tensor:
-        """The chat template's prompt: a chat's ``messages`` (each turn in its role, past reasoning and calls)
-        and ``tools`` where the chat route sends them, else the prompt's parts as turns; then ``reply_prefix``,
-        a forced call's opening. ``reasoning_effort`` (a name, ``none`` to ``max``, or a number in
-        [0, 0.99]) sets the thinking effort, the template's default where unset; ``enable_thinking=False``
-        is effort ``none``. Either may also come in ``chat_template_kwargs``, as vLLM-style clients send
-        template variables; a top-level one wins."""
-        nested = kwargs.get("chat_template_kwargs") or {}
-        if not isinstance(nested, dict):
-            raise ValueError("chat_template_kwargs must be an object")
-        kwargs = {**nested, **{k: v for k, v in kwargs.items() if v is not None}}
-        effort = kwargs.get("reasoning_effort")
-        if effort is None and kwargs.get("enable_thinking") is False:
-            effort = "none"
-        template_kwargs = {} if effort is None else {"reasoning_effort": effort}
+        """The chat's prompt (`prompt.InklingPrompt`): ``messages`` where the chat route sends them, else the
+        prompt's parts as turns, with the tools, ``tool_choice``'s instruction and the thinking effort."""
         messages = kwargs.get("messages")
         if messages is not None and not isinstance(messages, list):
             raise ValueError("messages must be a list of chat messages")
-        tools = kwargs.get("tools")
         try:
-            text = self.tokenizer.apply_chat_template(
-                _template_messages(messages) if messages else messages_from_parts(parts), tools=tools,
-                tokenize=False, add_generation_prompt=True, **template_kwargs,
-            )
-        except TemplateError as exc:
-            raise ValueError(f"Inkling 2's chat template refused the chat: {exc}") from exc
+            ids = self.prompt.render(messages or messages_from_parts(parts), kwargs)
         except RecursionError:
-            # tojson on a value a client sent nested past Python's recursion: the client's to fix, as a 400
-            raise ValueError("the chat template could not render the chat: a value nests too deeply") from None
-        prefix = kwargs.get("reply_prefix")
-        if prefix is not None and not isinstance(prefix, str):
-            raise ValueError("reply_prefix must be a string")
-        return torch.tensor(encode_ids(self.tokenizer, text + (prefix or "")), dtype=torch.long)
+            # a value a client sent nested past Python's recursion: the client's to fix, as a 400
+            raise ValueError("Inkling 2's prompt could not render the chat: a value nests too deeply") from None
+        return torch.tensor(ids, dtype=torch.long)
 
     # -----------------------------------------------------------------------
     # Submodules
@@ -286,16 +275,14 @@ class Inkling2Model(DeclaredDecoderModel):
         c = self.config
         weights_dir = self._resolve_weights()
         expert_formats = detect_expert_formats(weights_dir)
+        from mstar.model.inkling2.components.experts import check_device
+
+        check_device(device)  # before the checkpoint loads
         model = self._build(lambda: Inkling2ForCausalLM(c, expert_formats=expert_formats), precision, device, "model")
         load_inkling2_weights(model, weights_dir, device=device)
-        from mstar.model.inkling2.components.language_model import StaticConv
-
-        topk_kernel = torch.device(device).type == "cuda"
         for layer in model.model.layers:
-            layer.router.finalize_weights(topk_kernel=topk_kernel)
-        for module in model.modules():
-            if isinstance(module, StaticConv):
-                module.finalize()
+            layer.experts.finalize()
+        model.model.finalize()
         model.requires_grad_(False).eval()
         logger.info("Loaded Inkling 2 LLM onto %s", device)
         drafter = None
@@ -303,31 +290,29 @@ class Inkling2Model(DeclaredDecoderModel):
             drafter = self._drafter.build(device=torch.device(device), precision=precision)
             self._drafter.load(drafter, device=torch.device(device), target=model)
             logger.info("Loaded Inkling 2 DSpark drafter (k=%d) onto %s", self._k, device)
-        return LLMSubmodule(model, self.config, drafter=drafter)
+        return LLMSubmodule(model, self.config, drafter=drafter, asynchronous=self.asynchronous,
+                            fallback=self.verify_ahead_fallback)
 
 
-def _template_messages(messages: list) -> list:
-    """``messages`` with each past call's ``arguments`` as the object the template iterates: both chat frontends
-    pass on the JSON text a client sends (checked there, ``glm_chat.template_messages``), and the template
-    writes each value back with ``tojson``."""
-    out = []
-    for m in messages:
-        calls = m.get("tool_calls") if isinstance(m, dict) else None
-        if isinstance(calls, list):
-            m = {**m, "tool_calls": [_call_object(c) for c in calls]}
-        out.append(m)
-    return out
-
-
-def _call_object(call):
-    fn = call.get("function") if isinstance(call, dict) else None
-    if not isinstance(fn, dict) or not isinstance(fn.get("arguments"), str):
-        return call
-    try:
-        args = json.loads(fn["arguments"]) if fn["arguments"].strip() else {}
-    except ValueError:
-        raise ValueError(f"tool call arguments are not JSON: {fn['arguments']!r}") from None
-    if not isinstance(args, dict):
-        raise ValueError(f"tool call arguments must be a JSON object, got {fn['arguments']!r}")
-    return {**call, "function": {**fn, "arguments": args}}
-
+def dspark_drafter(
+    draft: dict[str, Any] | None, local_dir: str | Path, config: Inkling2Config,
+) -> Inkling2DSpark | None:
+    """The bundled DSpark drafter a deployment's ``draft`` block asks for, from the checkpoint's ``mtp_config``
+    alone (no weights), or None without one."""
+    if draft is None:
+        return None
+    if not isinstance(draft, dict):
+        raise ValueError(f"draft must be a mapping, got {type(draft).__name__}")
+    method = draft.get("method", "dspark")
+    if method != "dspark":
+        raise ValueError(f"Inkling 2 supports draft.method='dspark' only, got {method!r}")
+    unknown = sorted(set(draft) - {"method", "mode"})
+    if unknown:
+        raise ValueError(f"Inkling 2's draft takes method and mode, got {unknown}: DSpark drafts the checkpoint's "
+                         "block_size - 1 tokens a step")
+    mtp = json.loads((Path(local_dir) / "config.json").read_text()).get("mtp_config")
+    if mtp is None:
+        raise ValueError("Inkling 2's config.json has no 'mtp_config', the DSpark drafter's")
+    dspark_cfg = Inkling2DSparkConfig.from_hf(mtp, config)
+    dspark_cfg.check_taps(config.num_visits)
+    return Inkling2DSpark(dspark_cfg, local_dir)

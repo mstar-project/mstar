@@ -16,7 +16,7 @@ pytest.importorskip("transformers")
 
 import torch  # noqa: E402
 
-from mstar.api_server.openai import adapters, serving_messages, serving_responses  # noqa: E402
+from mstar.api_server.openai import adapters  # noqa: E402
 from mstar.api_server.openai.protocol import ChatCompletionRequest  # noqa: E402
 from mstar.model.multimodal import GlmPrompt  # noqa: E402
 
@@ -31,12 +31,6 @@ SYSTEM, QUESTION = "Be brief.", "Weather in Oslo?"
 
 CHAT = {"model": "glm", "messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": QUESTION}],
         "tools": [{"type": "function", "function": tool} for tool in (WEATHER, SEARCH)]}
-# the same request as Claude Code sends it on Messages, and as Codex sends it on Responses
-MESSAGES = {"model": "glm", "max_tokens": 256, "system": SYSTEM, "messages": [{"role": "user", "content": QUESTION}],
-            "tools": [{("input_schema" if key == "parameters" else key): value for key, value in tool.items()}
-                      for tool in (WEATHER, SEARCH)]}
-RESPONSES = {"model": "glm", "instructions": SYSTEM, "input": [{"role": "user", "content": QUESTION}],
-             "tools": [{"type": "function", **tool, "strict": False} for tool in (WEATHER, SEARCH)]}
 LIMITS = adapters.ChatLimits(4096)
 
 
@@ -67,11 +61,4 @@ def test_the_same_tools_render_the_same_prompt_on_every_route(model, tmp_path):
                                      tokenize=False)
     # the template writes each tool's keys as they come
     assert '{"name": "get_weather", "description": ' in direct and '{"name": "search", "parameters": ' in direct
-    efforts = adapters.get_adapter(model).reasoning_efforts
-    routes = {
-        "chat": ChatCompletionRequest(**CHAT),
-        "messages": serving_messages.to_chat_request(MESSAGES, limits=LIMITS, efforts=efforts),
-        "responses": serving_responses.to_chat_request(RESPONSES, efforts, LIMITS),
-    }
-    for route, req in routes.items():
-        assert _served_prompt(model, tok, req, tmp_path) == direct, route
+    assert _served_prompt(model, tok, ChatCompletionRequest(**CHAT), tmp_path) == direct

@@ -68,11 +68,6 @@ def build_parser() -> argparse.ArgumentParser:
         "--enable-metrics", action="store_true",
         help="Serve Prometheus metrics at /metrics (needs mstar-ai[metrics])",
     )
-    parser.add_argument(
-        "--python-frontend", action="store_true",
-        help="Serve HTTP from the deprecated uvicorn/FastAPI frontend instead "
-             "of mstar-server, the default",
-    )
     # the default since mstar-server became it; kept so existing commands run
     parser.add_argument("--rust-frontend", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument(
@@ -86,8 +81,6 @@ def build_parser() -> argparse.ArgumentParser:
 
 def parse_args(parser: argparse.ArgumentParser, argv: list[str] | None = None) -> argparse.Namespace:
     args = parser.parse_args(argv)
-    if args.python_frontend and (args.rust_frontend or args.rust_frontend_bin):
-        parser.error("--python-frontend serves without mstar-server, so it takes no --rust-frontend(-bin)")
     if args.socket_path_prefix is None:
         args.socket_path_prefix = per_port_socket_prefix(args.port)
     return args

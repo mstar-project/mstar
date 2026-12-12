@@ -19,12 +19,11 @@ from types import SimpleNamespace
 
 import pytest
 from api_server_helpers import StandInSocket, make_test_api_server
-from fastapi import HTTPException
 
 from mstar.api_server import entrypoint
 from mstar.api_server.data_worker import PreprocessWorkerThread, ResultQueue
 from mstar.api_server.entrypoint import PendingRequest
-from mstar.api_server.openai.serving_videos import _stream_ndjson as _stream_video_ndjson
+from mstar.api_server.errors import APIError
 from mstar.api_server.request_types import PreprocessInput, ResultChunk, ResultTensors
 from mstar.communication.event import EventWakeup
 from mstar.graph.base import GraphEdge
@@ -261,20 +260,18 @@ def test_stream_carries_error_as_final_chunk():
     assert chunks[-1].metadata["status"] == 500
 
 
-@pytest.mark.parametrize("route", ["generate", "videos"])
-def test_a_stream_that_times_out_mid_body_ends_with_an_error_line(route):
-    """The 200 is already sent, so the timeout has to arrive in band, on every
-    route that streams the request's chunks; the request is still aborted."""
+def test_a_stream_that_times_out_mid_body_ends_with_an_error_line():
+    """The 200 is already sent, so the timeout has to arrive in band; the
+    request is still aborted."""
     pw = _StubPreprocessWorker()
     server = _api_server_stub(pw)
     server.timeout_seconds = 0.3
     req = _pending_request()
     req.chunks.append(ResultChunk(request_id="r3", modality="text", data=b"partial"))
     _register(server, "r3", req)
-    stream = server.async_stream_results("r3") if route == "generate" else _stream_video_ndjson(server, "r3")
 
     async def _collect():
-        return [json.loads(line) async for line in stream]
+        return [json.loads(line) async for line in server.async_stream_results("r3")]
 
     lines = asyncio.run(_collect())
     assert [line["modality"] for line in lines] == ["text", "error"]
@@ -414,7 +411,7 @@ def test_collect_results_still_times_out(generating):
         _feed_tokens(server, req, "r9")
 
     start = time.perf_counter()
-    with pytest.raises(HTTPException) as e:
+    with pytest.raises(APIError) as e:
         asyncio.run(server.collect_results("r9", _Client()))
     assert time.perf_counter() - start < 1.5
     assert e.value.status_code == 500

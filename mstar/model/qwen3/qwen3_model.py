@@ -6,7 +6,7 @@ declared on the state contract.
 (`mstar.model.components.dspark`) or an EAGLE-3 one
 (`mstar.model.components.eagle3`): the drafter's layers follow the target's in
 its KV array, and every decode step drafts ``num_draft_tokens`` tokens and
-verifies them in the same step (`DeclaredTokenDecoder`). Without the block the
+verifies them in the same step (`SampledTokenDecoder`). Without the block the
 model is plain Qwen3.
 """
 from __future__ import annotations
@@ -40,7 +40,7 @@ from mstar.engine.state import (
 from mstar.model.base import KVLabel, PrefixKeys, ProcessPromptOutput
 from mstar.model.keys import KV_CACHE, PREFILL_TEXT, SAMPLER
 from mstar.model.multimodal import TEXT, PromptPart, chat_turns
-from mstar.model.multimodal_decoder import MIXED_SPLIT, DeclaredDecoderModel
+from mstar.model.multimodal_decoder import MIXED_SPLIT, MultimodalDecoderModel
 from mstar.model.qwen3.config import ATTN, DRAFT, DRAFT_SEED, LLM_NODE, qwen3_lm_config
 from mstar.model.submodule_base import NodeSubmodule
 from mstar.utils.fast_tokenize import encode_ids
@@ -48,26 +48,27 @@ from mstar.utils.hf_snapshot import resolve_snapshot_dir
 
 logger = logging.getLogger(__name__)
 
-# the draft block's keys, its methods, and its modes
+# the draft block's keys and its methods
 DRAFT_KEYS = frozenset({"method", "model", "num_draft_tokens", "mode"})
 DSPARK = "dspark"
 EAGLE3 = "eagle3"
-SYNCHRONOUS, ASYNCHRONOUS, AUTO = "synchronous", "asynchronous", "auto"
 
 
-class Qwen3Model(DeclaredDecoderModel):
+class Qwen3Model(MultimodalDecoderModel):
     NAME = "Qwen3"
     # the tokenizer prefers chat_template.jinja to tokenizer_config.json's template,
     # and some repos keep theirs nowhere else
     METADATA_FILES = (
         "config.json", "tokenizer.json", "tokenizer_config.json", "vocab.json", "merges.txt", "chat_template.jinja",
     )
+    # its verify steps plan ahead only on FA3's paged verify kernel (Hopper), and auto sizes and captures for that
+    # everywhere: the shipped draft configs name auto
+    DRAFT_MODE = "synchronous"
 
     def __init__(self, model_path_hf: str, cache_dir: str | None = None, draft: Mapping[str, Any] | None = None):
         """``draft``: the deployment's ``model_kwargs.draft`` block, ``method`` (``dspark`` or ``eagle3``), the
-        drafter checkpoint as ``model`` (a hub id or a directory), ``num_draft_tokens``, and ``mode``: ``synchronous``
-        (the default) plans each verify step once the last one's run is cut, ``asynchronous`` while it runs, ``auto``
-        while it runs where the engine's startup checks allow it and once it's cut elsewhere; None decodes plainly."""
+        drafter checkpoint as ``model`` (a hub id or a directory), ``num_draft_tokens``, and ``mode``
+        (`set_draft_mode`, ``synchronous`` by default); None decodes plainly."""
         super().__init__(model_path_hf, cache_dir)
         hf = json.loads((Path(self.local_dir) / "config.json").read_text())
         self.config = qwen3_lm_config(hf)
@@ -75,14 +76,7 @@ class Qwen3Model(DeclaredDecoderModel):
         # the draft block's method, which `_drafter` checks
         self.draft_method = None
         self.drafter = None if draft is None else self._drafter(draft)
-        mode = SYNCHRONOUS if draft is None else draft.get("mode", SYNCHRONOUS)
-        if mode not in (SYNCHRONOUS, ASYNCHRONOUS, AUTO):
-            raise ValueError(f"draft.mode: {SYNCHRONOUS!r}, {ASYNCHRONOUS!r} or {AUTO!r}, got {mode!r}")
-        # auto is built as asynchronous, so every process sizes and captures it alike: its rows read each anchor on the
-        # device, and its loops leave 2k + 1 of room. Only the engine, after capture, knows whether it can plan ahead
-        # (`Engine._plan_verify_ahead`), and plans each step once the last one is cut where it can't.
-        self.asynchronous = mode != SYNCHRONOUS
-        self.auto = mode == AUTO
+        self.set_draft_mode(draft)
 
     def _drafter(self, draft: Mapping[str, Any]):
         """The drafter the draft block names, from its checkpoint's config alone, refused where its layers can't join
@@ -94,11 +88,6 @@ class Qwen3Model(DeclaredDecoderModel):
         if not draft.get("model"):
             raise ValueError("draft.model: name the drafter checkpoint, a hub id or a directory")
         self.draft_method = draft["method"]
-        penalty = self.sampling_defaults.get("repetition_penalty", 1)
-        if penalty not in (None, 1, 1.0):
-            # every request's default, and a verify step draws without one
-            raise ValueError(f"the checkpoint defaults repetition_penalty to {penalty}, which a drafting node can't "
-                             "apply")
         directory = resolve_snapshot_dir(draft["model"], cache_dir=self.cache_dir, allow_patterns=["*.json"])
         hf = json.loads((directory / "config.json").read_text())
         # `checkpoint_dir`, where the block's `model` resolved, is what the weights load from and what the prefix
@@ -231,10 +220,9 @@ class Qwen3Model(DeclaredDecoderModel):
                 max_len=cfg.max_position_embeddings, positions=Positions(rope=Rope(theta=cfg.rope_theta)),
                 reads=reads, verify_span=k + 1, lookahead=lookahead,
             ),
-            # a verify step draws once per row and can't penalize each draft by the ones before it
             Sampler(
-                SAMPLER, nodes=nodes, vocab_size=cfg.vocab_size, penalty=not k, verify=k,
-                min_p=self._sampler_spec(cfg.vocab_size).enable_min_p,
+                SAMPLER, nodes=nodes, vocab_size=cfg.vocab_size, verify=k,
+                min_p=bool(self.sampling_defaults.get("min_p")),
             ),
             *seed,
         ]
@@ -344,4 +332,5 @@ class Qwen3Model(DeclaredDecoderModel):
         """The node around a loaded target and, when the model drafts, its loaded drafter."""
         from mstar.model.qwen3.submodules import Qwen3LMSubmodule
 
-        return Qwen3LMSubmodule(lm, self.config, drafter=drafter, asynchronous=self.asynchronous, fallback=self.auto)
+        return Qwen3LMSubmodule(lm, self.config, drafter=drafter, asynchronous=self.asynchronous,
+                                fallback=self.verify_ahead_fallback)

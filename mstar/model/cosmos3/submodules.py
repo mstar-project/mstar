@@ -29,7 +29,7 @@ Nodes:
                                  packed image/video patches to text-space
                                  tokens for the reasoner prefill.
   Cosmos3ReasonerSubmodule    -- the understanding tower as a causal VLM, a
-                                 ``DeclaredTokenDecoder`` on the VLM scaffold
+                                 ``SampledTokenDecoder`` on the VLM scaffold
                                  (shares the DiT's transformer instance and
                                  kv/attn resources, plus its own sampler and
                                  positions): ``prefill_text`` /
@@ -86,7 +86,7 @@ from mstar.model.components.diffusion.unipc import (
     unipc_step,
 )
 from mstar.model.components.mrope import layout_position_ids, mrope_position_ids
-from mstar.model.components.sampled_token_decoder import DeclaredTokenDecoder
+from mstar.model.components.sampled_token_decoder import SampledTokenDecoder
 from mstar.model.cosmos3.components.packing import (
     action_start_frame_offset,
     build_action_static_inputs,
@@ -3349,7 +3349,7 @@ class Cosmos3TextTower(torch.nn.Module):
         return self.transformer.lm_head(hidden).float()
 
 
-class Cosmos3ReasonerSubmodule(DeclaredTokenDecoder):
+class Cosmos3ReasonerSubmodule(SampledTokenDecoder):
     """The understanding tower served as a causal VLM, on the VLM scaffold.
 
     Shares the DiT node's ``Cosmos3OmniTransformer`` instance and its ``kv``

@@ -11,7 +11,7 @@ on a checked FlashInfer version, prices the same step. ``run`` is one kernel
 prices whatever the last plan was.
 
 A planner lays its scratch out as FlashInfer's does (``allocate``), sized by FlashInfer's own
-arithmetic (``prefill_allocations``, ``fa3_allocations``, ``decode_allocations``; 0.7.2's
+arithmetic (``prefill_allocations``, ``fa3_allocations``, ``decode_allocations``; 0.7.6.post1's
 ``scheduler.cuh``), so a workspace too small for a plan raises FlashInfer's overflow where
 FlashInfer would.
 
@@ -142,11 +142,13 @@ def prefill_allocations(qo: list[int], kv: list[int], total_num_rows: int, batch
                         num_kv_heads: int, page_size: int, cuda_graph: bool, head_dim_qk: int,
                         head_dim_vo: int, window_left: int, fixed_split_size: int = -1,
                         disable_split_kv: bool = False, num_colocated_ctas: int = 0,
-                        uniform_q_len: int = 0, kv_bytes: int = 2) -> list:
+                        uniform_q_len: int = 0, fixed_uniform_q_len: bool = False,
+                        kv_bytes: int = 2) -> list:
     """What FlashInfer's fa2 prefill planner (``PrefillPlanImpl`` over
     ``PrefillSplitQOKVIndptr``) allocates for ``qo`` rows and ``kv`` pages per request, for a
     module of ``kv_bytes`` KV elements: the float workspace holds the split-KV partials, only when
-    it splits."""
+    it splits. ``fixed_uniform_q_len`` (tensor-core decode's promise that every plan of a graph has
+    ``uniform_q_len`` rows a request) drops the split when the query tiles alone fill the grid."""
     gqa = num_qo_heads // num_kv_heads
     max_grid = max(0, 2 * torch.cuda.get_device_properties().multi_processor_count - num_colocated_ctas)
     max_batch_if_split = max_grid // num_kv_heads
@@ -185,6 +187,8 @@ def prefill_allocations(qo: list[int], kv: list[int], total_num_rows: int, batch
             else:
                 high = mid
         split, chunk = cuda_graph or low < longest, low
+        if fixed_uniform_q_len and uniform_q_len > 0 and tiles_q > max_batch_if_split:
+            split = False
     chunks = [1 if chunk is None else _ceil(max(n, 1), chunk) for n in effective]
     if fixed_split_size > 0 and not disable_split_kv:
         split = split or any(c > 1 for c in chunks)
@@ -502,7 +506,7 @@ class PagedAttention:
         self._planned = False  # a planner that raises leaves this half-written plan unrunnable
 
         as_tensor = lambda x: torch.tensor(x, dtype=torch.int32)  # noqa: E731 - host arrays, as FlashInfer's
-        workspaces = (self._float_workspace_buffer, self._int_workspace_buffer, self._pin_memory_int_workspace_buffer)
+        workspaces = (self._float_workspace_buffer, self._int_workspace_buffer, self._take_pinned_buffer())
         if self._cuda_core_decode():
             self._cached_module = self._cached_module or DecodePlanner(self)
             self._plan_info = self._cached_module.plan(
@@ -514,11 +518,21 @@ class PagedAttention:
             args = [*workspaces, as_tensor(qo_host), as_tensor(kv_host), as_tensor(lens),
                     self._max_total_num_rows or total_rows, batch, num_qo_heads, num_kv_heads, page_size,
                     self._use_cuda_graph, head_dim_qk, self._head_dim_vo, self._causal, self._window_left]
-            if self._backend == "fa2":  # fixed_split_size, disable_split_kv, num_colocated_ctas, uniform_q_len
-                args += [fixed_split_size or -1, disable_split_kv, 0,
-                         q_len_per_req if qo_indptr is None and q_len_per_req > 1 else 0]
+            if self._backend == "fa2":
+                # fixed_split_size, disable_split_kv, num_colocated_ctas, uniform_q_len, fixed_uniform_q_len:
+                # decode builds its own qo_indptr, so it promises q_len_per_req rows a request in every plan
+                decode = qo_indptr is None
+                args += [fixed_split_size or -1, disable_split_kv, 0, q_len_per_req if decode else 0, decode]
             self._plan_info = self._cached_module.plan(*args)
+        self._staged_pinned_buffer()
         self._planned = True
+
+    def _take_pinned_buffer(self) -> torch.Tensor:
+        """The page-locked buffer this plan's planner stages its schedule in."""
+        return self._pin_memory_int_workspace_buffer
+
+    def _staged_pinned_buffer(self) -> None:
+        """After the planner queued the staged schedule's upload."""
 
     def _cuda_core_decode(self) -> bool:
         """Whether this wrapper plans with FlashInfer's batch decode module (CUDA-core

@@ -189,11 +189,12 @@ class Bidirectional(Mask):
 
 @dataclass(frozen=True)
 class DraftBlock(Mask):
-    """Sees {k : k < n - hide_last} (and, with ``window``, {k : q - window < k < n - hide_last}), where n is the
-    length of q's row on this array after this layer's latest add: every entry the row keeps (within ``window``),
-    and this step's adds but their last ``hide_last``, both ways. A block drafter's mask: its block of mask tokens
-    sees itself whole, and the last ``hide_last`` rows only pad the block to the step's span. Each row's step adds
-    at least ``hide_last`` entries, and the row sees at least one."""
+    """Sees {k : k < n - hide_last} (and, with ``window``, {k : n - hide_last - window <= k < n - hide_last}), where
+    n is the length of q's row on this array after this layer's latest add: every entry the row keeps (its last
+    ``window`` of them), and this step's adds but their last ``hide_last``, both ways. A block drafter's mask: its
+    block of mask tokens sees itself whole, every query the same entries, and the last ``hide_last`` rows only pad
+    the block to the step's span. Each row's step adds at least ``hide_last`` entries, and the row sees at least
+    one."""
 
     uses_query_position = False
     sees_step_whole = True
@@ -294,33 +295,37 @@ class Op:
 
 @dataclass(frozen=True)
 class Attend(Op):
-    """Attention with the model's query heads. With ``position_bias=(R, E)``, each read also passes the two factors of
-    a learned relative position: ``bias_query``, (tokens, q_heads, R), and ``bias_table``, (R, E). The score of the key
-    at distance d (the query's position minus the key's) gains ``bias_query[t, h] @ bias_table[:, d]`` after
-    ``scale``, for d < E, and nothing past. With ``sinks``, each read passes ``sinks``, (tokens, q_heads): one more
-    logit per query that joins the softmax and weighs no value. Either one runs only on an array that keeps entries in
-    pages, through `Causal` or `Window`."""
+    """Attention with the model's query heads. With ``position_bias=E``, each read also passes a learned relative
+    position, ``bias_logits``: the score of the key at distance d (the query's position minus the key's) gains its
+    bias after ``scale``, for d < E, and nothing past. The bias comes sheared as tml-fa4 reads it, (tokens + 128,
+    q_heads, E + 256), distance d of token t at column ``bias_columns(t) - d``
+    (`mstar.engine.resources.attn.rel_bias_reference.bias_columns`), from the rows the step's read attends
+    (`read_rows`). With ``sinks``, each read passes ``sinks``, (tokens, q_heads): one more logit per query that joins
+    the softmax and weighs no value. With ``gate`` too, each read passes ``gate``, (tokens, q_heads * v's head_dim),
+    and returns ``out * sigmoid(gate)``, rounded once. Each runs only on an array that keeps entries in pages, through
+    `Causal` or `Window`."""
 
     reads = ("k", "v")
     q_heads: int    # a multiple of the heads of the entry's k and v
     _: KW_ONLY
     scale: float | None = None    # the softmax scale; None: head_dim ** -0.5
-    position_bias: tuple[int, int] | None = None    # (rank, distances) of each read's bias; None: no bias
+    position_bias: int | None = None    # the distances each read's bias spans; None: no bias
     sinks: bool = False    # each read passes a sink logit per query and head
+    gate: bool = False    # with sinks: each read passes an output gate logit per query channel
 
     def check(self, where: str, entry: Entry) -> None:
         if not _is_positive(self.q_heads):
             raise ValueError(f"{where}.q_heads must be a positive int, got {self.q_heads!r}")
         if self.scale is not None and not (type(self.scale) in (int, float) and self.scale > 0):
             raise ValueError(f"{where}.scale must be None or a positive number, got {self.scale!r}")
-        if self.position_bias is not None and not (
-            type(self.position_bias) is tuple and len(self.position_bias) == 2
-            and all(_is_positive(n) for n in self.position_bias)
-        ):
-            raise ValueError(f"{where}.position_bias must be None or (rank, distances), two positive ints, got "
+        if self.position_bias is not None and not _is_positive(self.position_bias):
+            raise ValueError(f"{where}.position_bias must be None or the distances, a positive int, got "
                              f"{self.position_bias!r}")
         if type(self.sinks) is not bool:
             raise ValueError(f"{where}.sinks must be a bool, got {self.sinks!r}")
+        if type(self.gate) is not bool or (self.gate and not self.sinks):
+            raise ValueError(f"{where}.gate must be a bool, and True only with sinks (the kernels apply both in one "
+                             f"epilogue), got gate={self.gate!r} with sinks={self.sinks!r}")
         k, v = entry.tensors["k"], entry.tensors["v"]
         if len(k.shape) != 2 or len(v.shape) != 2 or k.shape[0] != v.shape[0]:
             raise ValueError(f"{where}: Attend needs entry fields k (h, d_k) and v (h, d_v)")
@@ -333,8 +338,8 @@ class Attend(Op):
     @property
     def read_args(self) -> frozenset[str]:
         """The arguments beyond ``q`` that each read through this op passes."""
-        return frozenset(({"bias_query", "bias_table"} if self.position_bias is not None else set())
-                         | ({"sinks"} if self.sinks else set()))
+        return frozenset(({"bias_logits"} if self.position_bias is not None else set())
+                         | ({"sinks"} if self.sinks else set()) | ({"gate"} if self.gate else set()))
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -506,6 +511,37 @@ class Mamba2(Op):
 
 
 @dataclass(frozen=True, kw_only=True)
+class ShortConv(Op):
+    """A short causal convolution of ``kernel`` taps whose inputs a row keeps by position: ``conv``, (heads, ring,
+    width), holds the input at position p in entry ``p % ring``, its channels head-major. The caller's kernels write
+    each token's input at its position and read the ``kernel - 1`` before it there (vLLM's conv-state cache layout,
+    one cache block per row), in place at the row's slot (`short_conv`, `row_slots`).
+
+    Nothing settles a verify step: a rejected token's entry lies past the row's length, where the next step writes
+    before any read. So ``ring`` must hold a verify block and the taps before it, ``verify_span + kernel - 1``
+    entries, or a block's writes would land on the taps it reads.
+
+    ``writes_snapshots``: the caller's kernels also write the prefix snapshots a prompt step keeps, at the slots
+    `snapshot_rows` gives, so the pool keeps them, keyed by the pages of the paged array on its nodes, and a prefix
+    hit restores the ring. Off, the pool keeps none, needs no paged array, and a prefix cache on its nodes stays
+    shut."""
+
+    reads = ("conv",)
+    writes = ("conv",)
+    kernel: int
+    writes_snapshots: bool = False
+
+    def check(self, where: str, entry: Entry) -> None:
+        if not (_is_positive(self.kernel) and self.kernel >= 2):
+            raise ValueError(f"{where}.kernel must be an int >= 2, got {self.kernel!r}")
+        if type(self.writes_snapshots) is not bool:
+            raise ValueError(f"{where}.writes_snapshots must be a bool, got {self.writes_snapshots!r}")
+        if len(entry.tensors["conv"].shape) != 3:
+            raise ValueError(f"{where}: ShortConv needs entry field conv of shape (heads, ring, width), got "
+                             f"{entry.tensors['conv'].shape}")
+
+
+@dataclass(frozen=True, kw_only=True)
 class Read:
     """A view of the entries a row has kept. ``mask`` says which entries each query can still reach, so the engine
     can free the rest and tell when two requests can share a prefix. A read leaves the entries as they were."""
@@ -625,6 +661,8 @@ class Array:
     start_lengths: range | None = None                 # with max_len None: the lengths a row's start may have
     kept_windows: Mapping[str, "KeptWindow"] = EMPTY   # with max_len None: by read key, each kept window's base
     verify_span: int = 1    # the most entries one verify step adds per row (1: no verify step)
+    # A final verify may write temporary entries beyond max_len. Only for models whose positions support it.
+    verify_past_end: bool = False
     largest: Mapping[str, int] = EMPTY    # a sized Value: the sizes of the request whose fields take the most bytes
     lookahead: int | None = None    # how far past its own position an entry reads tokens (None: undeclared, as 0)
     prefill_rewrites: bool = False    # a Value each prompt's last step writes whole before any read of it
@@ -652,6 +690,8 @@ class Array:
             raise ValueError(f"{where}.verify_span must be a positive int, got {self.verify_span!r}")
         if self.verify_span > 1 and self.max_len == 0:
             raise ValueError(f"{where}.verify_span: max_len 0 keeps nothing for a verify step to settle")
+        if self.verify_past_end and (self.verify_span == 1 or self.rewritable or not self.max_len):
+            raise ValueError(f"{where}.verify_past_end needs a bounded, append-only array that verifies")
         if not (self.lookahead is None or type(self.lookahead) is int and self.lookahead >= 0):
             raise ValueError(f"{where}.lookahead must be None or an int >= 0, got {self.lookahead!r}")
         if self.lookahead and (self.rewritable or self.max_len == 0):
@@ -806,6 +846,11 @@ class Sampler:
     repetition_window: int = 0       # the longest repetition_window a request may set
     top_p_first: bool = False        # whether a request may set top_p_first or top_p_min_keep
     verify: int = 0                  # the drafts a `verify` call checks per row; 0: the sampler only samples
+    # A verifying sampler's lean capture twin, one per batched capture, serves steps whose rows filter nothing (no
+    # top-k, top-p or min-p), greedy or not, and verifies them against each row's temperature softmax; by default it
+    # serves steps whose rows all sample greedily, and verifies them by the argmax. One twin can't do both: a model
+    # whose requests sample unfiltered by default takes this one, and its greedy steps replay the rejection kernels.
+    unfiltered_lean: bool = False
 
     def __post_init__(self):
         object.__setattr__(self, "nodes", frozenset(self.nodes))
@@ -817,10 +862,14 @@ class Sampler:
                              f"{self.repetition_window!r}")
         if not (type(self.verify) is int and self.verify >= 0):
             raise ValueError(f"Sampler {self.name!r}.verify must be an int >= 0, got {self.verify!r}")
-        if self.verify and (self.penalty or self.eos_ids or self.repetition_window):
-            # each reads the tokens a row emitted one draw at a time, and a verify draw emits several
-            raise ValueError(f"Sampler {self.name!r}: a sampler that verifies drafts takes no penalty, eos_ids or "
-                             f"repetition_window; got penalty={self.penalty}, eos_ids={self.eos_ids}, "
+        if self.unfiltered_lean and not self.verify:
+            raise ValueError(f"Sampler {self.name!r}.unfiltered_lean is a verifying sampler's lean step; it verifies "
+                             "no drafts")
+        if self.verify and (self.eos_ids or self.repetition_window):
+            # each reads the tokens a row emitted one draw at a time, and a verify draw emits several (its penalty
+            # counts the drafts before each row of the block itself, `SamplerResource.verify`)
+            raise ValueError(f"Sampler {self.name!r}: a sampler that verifies drafts takes no eos_ids or "
+                             f"repetition_window; got eos_ids={self.eos_ids}, "
                              f"repetition_window={self.repetition_window}")
 
 

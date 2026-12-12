@@ -43,7 +43,7 @@ import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from mstar.api_server.openai._util import check_inline_result
+from mstar.api_server.openai._util import check_inline_result, image_count
 from mstar.api_server.openai.adapters import (
     CHAT_ENVELOPE_KEYS,
     ChatLimits,
@@ -57,8 +57,7 @@ from mstar.api_server.openai.protocol import (
     SpeechRequest,
     VideoGenerationRequest,
 )
-from mstar.api_server.openai.serving_images import image_count
-from mstar.api_server.openai.serving_realtime import (
+from mstar.api_server.openai.realtime_events import (
     content_event,
     decode_base64,
     error_event,
@@ -188,7 +187,7 @@ def _refused_as_bad_request():
     """A ``ValueError`` or ``TypeError`` raised before a request is queued is the
     client's: it is refused with its text, server paths cut to base names, as the
     native routes refuse one (``exception_status_text``). So is a 400
-    ``HTTPException``, which ``submit_request`` raises for an unknown LoRA adapter."""
+    ``APIError``, which ``submit_request`` raises for an unknown LoRA adapter."""
     try:
         yield
     except _BadRequestError:

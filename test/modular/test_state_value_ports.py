@@ -47,7 +47,7 @@ from mstar.model.fish_s2_pro.components.incremental_dac import FRAMES, Increment
 from mstar.model.fish_s2_pro.fish_s2_pro_model import FishS2ProModel
 from mstar.model.fish_s2_pro.submodules import ARSubmodule
 from mstar.model.fish_s2_pro.submodules import CodecSubmodule as FishCodecSubmodule
-from mstar.model.multimodal_decoder import MultimodalDecoderModel
+from mstar.model.multimodal import MEDIA_LAYOUT
 from mstar.model.parakeet.config import ParakeetModelConfig
 from mstar.model.parakeet.parakeet_model import ParakeetModel
 from mstar.model.parakeet.submodules import TransducerSubmodule
@@ -342,10 +342,6 @@ def test_specs_equal_the_hand_written_ones_on_every_published_config(path, tmp_p
     _assert_equal_per_key(serving_resources(model, deployment), expected, kv_dtype)
 
 
-def test_qwen3_tts_writes_no_spec_by_hand():
-    assert _tts().get_node_resources() == []
-
-
 def test_canary_qwen_differs_only_in_a_page_size_that_means_the_same_pages():
     """The hand-written spec set 128 where the declaration leaves ``page_size`` None, whose default is 128. With no
     window the two give the same pages, arena and bytes, and `configs/canary_qwen.yaml` sets only ``max_num_pages``."""
@@ -589,10 +585,9 @@ def test_qwen3_asr_layout_converts_to_the_scaffolds():
     from test_qwen3_asr_model import _make_model
 
     model = _make_model()
-    args = (None, ["audio", "text"], ["text"], {"audio_inputs": [torch.zeros(16000)]})
-    scaffold = MultimodalDecoderModel.process_prompt(model, *args).metadata["kv_layout"]
-    metadata = model.process_prompt(*args).metadata
-    assert "kv_layout" not in metadata, "a ported model returns its layout under state_layout"
+    out = model.process_prompt(None, ["audio", "text"], ["text"], {"audio_inputs": [torch.zeros(16000)]})
+    metadata = out.metadata
+    scaffold = model.kv_layout(metadata[MEDIA_LAYOUT], int(out.new_input_tensors["text_inputs"][0].numel()))
     assert kv_layouts(model.declare_state(), metadata["state_layout"], metadata["keyed_spans"]) == scaffold
 
 

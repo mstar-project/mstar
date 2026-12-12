@@ -1,7 +1,8 @@
 import logging
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict
 
+import numpy as np
 import torch
 
 from mstar.distributed.communication import JointGroups
@@ -27,9 +28,18 @@ from mstar.engine.resources.sampler.utils import (
     SamplingConfig,
     SamplingRows,
     _rng_offset_stride,
+    filters_softmax,
     samples_greedy,
 )
-from mstar.engine.resources.sampler.verify import chain_verify, filtered_probs, greedy_verify
+from mstar.engine.resources.sampler.verify import (
+    DraftArgs,
+    draft_seen,
+    filtered_probs,
+    greedy_verify,
+    sampled_verify,
+    target_tokens,
+    verify_rows,
+)
 from mstar.engine.resources.step import ASKS, AdmitOutcome, SlotLease, StepContext
 from mstar.utils.device import DeviceCapability
 from mstar.utils.h2d import PinnedStager
@@ -66,17 +76,20 @@ class SamplerResource(Resource):
         enable_processed_logprobs: bool = False,
         greedy_capture: bool | None = None,
         verify_draft_tokens: int = 0,
+        unfiltered_lean: bool = False,
     ):
         self.verify_draft_tokens = verify_draft_tokens
+        self._unfiltered_lean = unfiltered_lean
         self._track_seen_tokens = enable_repetition_penalty
         self._loopback_state = dict(loopback_state or {})
         self._enable_min_p = enable_min_p
         self._enable_logprobs = enable_logprobs
         self._enable_processed_logprobs = enable_processed_logprobs
         self._vocab_size = vocab_size if self._track_seen_tokens else None
-        # A step whose rows all sample greedily runs lean, taking each row's argmax
-        # (`lean_for`). By default only where the full sampler is the multi-kernel
-        # one: a narrower vocabulary draws in one kernel already.
+        # A step whose rows all sample greedily runs lean, taking each row's argmax;
+        # with ``unfiltered_lean``, one whose rows filter nothing, without the
+        # filters (`lean_for`). By default only where the full sampler is the
+        # multi-kernel one: a narrower vocabulary draws in one kernel already.
         self.lean_capture = (
             vocab_size is not None and vocab_size > FUSED_SAMPLE_MAX_VOCAB
             if greedy_capture is None else greedy_capture
@@ -142,8 +155,13 @@ class SamplerResource(Resource):
         # a step over the rest runs lean. Kept like the two sets above, and read
         # per step only when it isn't empty.
         self._sampled_rids: set[str] = set()
-        # whether the step planned last runs lean, taking each row's argmax
+        # Resident requests that don't draw from their temperature softmax itself: their top-k, top-p or min-p filters
+        # it (`filters_softmax`), or a penalty moves it. With ``unfiltered_lean``, a step over the rest runs lean,
+        # without the filters and the penalty.
+        self._filtering_rids: set[str] = set()
+        # whether the step planned last runs lean: taking each row's argmax, or without the filters
         self._greedy_this_step = False
+        self._unfiltered_this_step = False
         self._sampled_this_step = False
         self._device = device
         self._comm_group = comm_group
@@ -212,6 +230,7 @@ class SamplerResource(Resource):
             enable_processed_logprobs=spec.enable_processed_logprobs,
             greedy_capture=spec.greedy_capture,
             verify_draft_tokens=spec.verify_draft_tokens,
+            unfiltered_lean=spec.unfiltered_lean,
         )
 
     def build_accelerator_graph_buffers(
@@ -289,11 +308,15 @@ class SamplerResource(Resource):
             self._penalty_rids.add(rid)
         if resolved.return_logprobs:
             self._logprob_rids.add(rid)
+        # a re-ingest replaces the request's config
         if samples_greedy(resolved):
-            # a re-ingest replaces the request's config
             self._sampled_rids.discard(rid)
         else:
             self._sampled_rids.add(rid)
+        if filters_softmax(resolved) or resolved.presence_penalty != 1.0:
+            self._filtering_rids.add(rid)
+        else:
+            self._filtering_rids.discard(rid)
         if self._history is not None:
             self._history.register(rid)
         if self._cg_buffers is not None and not self._cg_buffers.ingraph_scatter:
@@ -377,6 +400,7 @@ class SamplerResource(Resource):
         self._penalty_rids.discard(rid)
         self._logprob_rids.discard(rid)
         self._sampled_rids.discard(rid)
+        self._filtering_rids.discard(rid)
         self._cached_prefix.pop(rid, None)
         if self._history is not None:
             self._history.unregister(rid)
@@ -433,8 +457,14 @@ class SamplerResource(Resource):
 
     def lean_for(self, rids) -> bool:
         """Whether every one of ``rids`` samples greedily (``samples_greedy``),
-        so a step over them may take each row's argmax. From the configs set at
-        ingest, which are the same on every rank of a lockstep instance."""
+        so a step over them may take each row's argmax. With
+        ``unfiltered_lean``, whether none of them filters (``filters_softmax``)
+        or takes a penalty, so a step over them may leave both out: its verify
+        reads each row's temperature softmax, at 0 too, and the filters cost it
+        most of its time. From the configs set at ingest, which are the same on
+        every rank of a lockstep instance."""
+        if self._unfiltered_lean:
+            return not self._filtering_rids or self._filtering_rids.isdisjoint(rids)
         return not self._sampled_rids or self._sampled_rids.isdisjoint(rids)
 
     def lean_captures(self, config_type) -> bool:
@@ -444,21 +474,34 @@ class SamplerResource(Resource):
 
         return config_type == AcceleratorGraphConfigType.BASIC_BATCHED
 
-    def _set_greedy_flag(self, ctx: StepContext) -> None:
-        """Whether this step takes each row's argmax: the engine names this
-        sampler lean in it, from `lean_for`. Such a step also skips the
-        seen-token traffic, as its rows' penalties are all 1.0."""
-        self._greedy_this_step = greedy = self.resource_key in ctx.lean
-        if not greedy:
-            return
-        if not ctx.capture and not self.lean_for(ctx.request_ids):
-            # its sampled rows would take the argmax silently
-            raise RuntimeError(
-                f"sampler: a greedy step "
-                f"({ctx.slot_lease.bucket if ctx.slot_lease is not None else 'eager'}) has rows that don't "
-                f"sample greedily: {sorted(self._sampled_rids.intersection(ctx.request_ids))}"
+    def _set_lean_flags(self, ctx: StepContext) -> None:
+        """What this step leaves out where the engine names this sampler lean
+        in it, from `lean_for`. A greedy step takes each row's argmax and skips
+        the seen-token traffic, as its rows' penalties are all 1.0. With
+        ``unfiltered_lean`` the lean step leaves the filters and the penalty
+        out, which none of its rows takes; an eager one
+        whose rows all sample greedily is a greedy step too, which verifies on
+        any device, while a captured one replays its kernels whatever the rows."""
+        lean = self.resource_key in ctx.lean
+        if lean and not ctx.capture and not self.lean_for(ctx.request_ids):
+            # its sampled rows would take the argmax silently, or its filtering rows draw unfiltered
+            step, odd, why = (
+                ("an unfiltered", self._filtering_rids, "leave their filters off") if self._unfiltered_lean
+                else ("a greedy", self._sampled_rids, "sample greedily")
             )
-        self._penalty_needed_this_step = False
+            raise RuntimeError(
+                f"sampler: {step} step ({ctx.slot_lease.bucket if ctx.slot_lease is not None else 'eager'}) has "
+                f"rows that don't {why}: {sorted(odd.intersection(ctx.request_ids))}"
+            )
+        self._unfiltered_this_step = lean and self._unfiltered_lean
+        self._greedy_this_step = lean and (
+            not self._unfiltered_lean
+            or (not ctx.capture and ctx.slot_lease is None and self._sampled_rids.isdisjoint(ctx.request_ids))
+        )
+        if self._unfiltered_this_step:
+            self._apply_filters_this_step = self._apply_penalty_this_step = self._penalty_needed_this_step = False
+        if self._greedy_this_step:
+            self._penalty_needed_this_step = False
 
     def _assert_penalty_inert(self, ctx: StepContext) -> None:
         """Skipping the mask is sound only while every penalty in the step is 1.0.
@@ -512,8 +555,9 @@ class SamplerResource(Resource):
             planner.node, key, ", ".join(f.name for f in self._cells.fields),
         )
 
-    def resident_row(self, rid: int, slot: int, row: list[int], writes: ResidentWrites) -> None:
-        self._cells.row(rid, slot, self._cg_buffers.slot_of(rid), row)
+    def resident_rows(self, rids: Sequence[int], slots: np.ndarray, rows: np.ndarray, writes: ResidentWrites) -> None:
+        slot_of = self._cg_buffers.slot_of
+        self._cells.rows(rids, slots, [slot_of(rid) for rid in rids], rows)
 
     def resident_stage(self, plan: ResidentPlan) -> None:
         self._cells.stage(plan)
@@ -588,7 +632,7 @@ class SamplerResource(Resource):
         laps = PhaseLaps(f"{ctx.plan_phase}.sampler.")
         self._set_penalty_flags(step, ctx)
         if not ctx.is_preplan:
-            self._set_greedy_flag(ctx)
+            self._set_lean_flags(ctx)
             self._kept_rids = self._kept_rids_of(step, ctx)
             self._sampled_this_step = False
             # a step of several iterations keeps no log-prob row: `max_repeats` let it
@@ -768,6 +812,8 @@ class SamplerResource(Resource):
             if self._sampled_this_step:
                 raise RuntimeError("log-probs need one sample() per step, and this node's forward samples again")
             self._sampled_this_step = True
+        if self.verify_draft_tokens and not self._greedy_this_step:
+            return self._draw(request_ids, logits)
         if self._cg_sampler is not None:
             # The capability flag, not the liveness one. Under a replay this
             # argument is inert (the kernel variant was baked at capture), and
@@ -796,6 +842,85 @@ class SamplerResource(Resource):
                                 tokens)
         return tokens
 
+    def _draw(self, request_ids: list[str], logits: torch.Tensor) -> torch.Tensor:
+        """A verifying sampler's `sample`: each row's token drawn as `verify` draws its tokens, at the row's own seed
+        and offset (`target_tokens`), so a request draws the same token in any batch, its prompt's token as its
+        verified ones (`sample`'s FlashInfer draw, past the one-kernel vocabulary, reads row 0's seed and offset)."""
+        n = logits.shape[0]
+        offset, slots = self._verify_offsets(request_ids, n, logits.device, sampled=True)
+        settings = self._verify_settings(request_ids, n, logits.device)
+        penalty = self._penalty(request_ids, n, logits)
+        target, filtered = self._target(logits, settings, 1, penalty)
+        token = self._sampler._broadcast_tokens(target_tokens(target, settings.temperature, settings.seed, offset,
+                                                              filtered))
+        if penalty is not None:
+            self._count(request_ids, token[:, None])
+        self._land(request_ids, token, 1, offset, slots)
+        return token
+
+    def _target(
+        self, logits: torch.Tensor, settings: SamplingRows, width: int,
+        penalty: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> tuple[torch.Tensor, bool]:
+        """What the draw kernels read for ``logits``, ``width`` rows a request, and whether it is filtered. A step
+        that filters (top-k / top-p, or min-p where the node has it) or penalizes (``penalty``: each request's
+        repetition penalty and the tokens each row of logits counts) draws from the distribution `sample` draws from,
+        through its kernels, as log-probabilities; else the kernels take the logits and apply the temperature
+        themselves. A lean step's rows filter nothing."""
+        filters = self._apply_filters_this_step and not self._unfiltered_this_step
+        if penalty is None and not (filters or (settings.min_p is not None and not self._unfiltered_this_step)):
+            return logits, False
+
+        def rows(t: torch.Tensor) -> torch.Tensor:
+            # each request's setting on each of its rows of logits, stored: the filters index it by row
+            return t[:, None].expand(-1, width).contiguous().view(-1)
+
+        top_k, top_p = settings.top_k, settings.top_p
+        if not filters:
+            # top-k 0 and top-p 1 are off, as `sample` writes them on a step without the filters
+            top_k, top_p = torch.zeros_like(top_k), torch.ones_like(top_p)
+        order = settings.order
+        return filtered_probs(
+            logits, rows(settings.temperature), rows(top_k), rows(top_p),
+            None if settings.min_p is None else rows(settings.min_p),
+            None if order is None else FilterOrder(rows(order.top_p_first), rows(order.min_keep)),
+            None if penalty is None else rows(penalty[0]), None if penalty is None else penalty[1],
+        ).log_(), True
+
+    def _penalty(
+        self, request_ids: list[str], n: int, logits: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """The step's repetition penalty per row and the tokens each row's mask holds (``[n, V]`` bool), where the step
+        applies one: the graph sampler's under capture (inert at 1.0 on a replay whose rows take none), else the eager
+        sampler's rows."""
+        cg = self._cg_sampler
+        if cg is not None:
+            if not self._apply_penalty_this_step or cg.seen_tokens_buf is None:
+                return None
+            return cg.rep_penalty_buf[:n], cg.seen_tokens_buf[:n]
+        if not self._penalty_needed_this_step:
+            return None
+        configs = self._sampler._sampling_config
+        penalties = torch.tensor([configs[rid].presence_penalty for rid in request_ids], device=logits.device)
+        return penalties, self._sampler.seen_rows(request_ids, logits.shape[1])
+
+    def _count(self, request_ids: list[str], tokens: torch.Tensor, accepted: torch.Tensor | None = None) -> None:
+        """The tokens each row emitted (``tokens`` ``[n, w]``, a verify's first ``accepted + 1``) into its seen-token
+        mask, which the next step's penalty reads: the graph sampler's rows, which the commit copies back to the
+        kept rows' masks (`sync_seen_token_masks`), else each kept row's mask."""
+        if accepted is not None:
+            # past its emitted run a row repeats its last emitted token, which it holds anyway
+            last = tokens.gather(1, accepted[:, None])
+            tokens = torch.where(torch.arange(tokens.shape[1], device=tokens.device) <= accepted[:, None], tokens, last)
+        cg = self._cg_sampler
+        if cg is not None:
+            # a scalar scatter, which a capture takes (an indexed assignment isn't)
+            cg.seen_tokens_buf[: tokens.shape[0]].scatter_(1, tokens, True)
+            return
+        for i, rid in enumerate(request_ids):
+            if self._kept_rids is None or rid in self._kept_rids:
+                self._sampler.get_token_mask(rid).add_tokens(tokens[i])
+
     def _advance_eager(self, request_ids, slots, offsets, stride: int, tokens: torch.Tensor) -> None:
         """After an eager draw at the slots' counters: the step's kept rows move their offsets by ``stride``, and with
         no per-step row to scatter from, the masters take ``tokens`` by request, so the next step can still read its
@@ -807,39 +932,62 @@ class SamplerResource(Resource):
         if self._keep_last_token:
             bufs.write_last_tokens(request_ids, tokens, kept_rids=kept)
 
+    def draft_args(self, request_ids: list[str]) -> DraftArgs:
+        """Each row's draft parameters for the step (`DraftArgs`): its temperature, seed and offset, as `verify` reads
+        them back, so a draft drawn with them is one `verify` recomputes from its logits. The rows of a greedy step
+        are at temperature 0, where a draft is the argmax. Moves no offset: the verify that checks the drafts does.
+        Called from the forward with its padded rows, once a step, before its `verify`."""
+        n = len(request_ids)
+        offset, _ = self._verify_offsets(request_ids, n, self._device, sampled=True)
+        settings = self._verify_settings(request_ids, n, self._device)
+        return DraftArgs(settings.temperature, settings.seed, offset)
+
     def verify(
         self, request_ids: list[str], logits: torch.Tensor, drafts: torch.Tensor,
+        draft_logits: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Verify ``drafts`` ``[n, k]`` against the target's ``logits`` ``[n * (k + 1), V]`` (row ``i``'s block from
         ``i * (k + 1)``) with each request's own settings, as `sample` would draw from them (`sampler.verify`).
         Returns the tokens ``[n, k + 1]`` and the drafts accepted per row ``[n]``, rank 0's on every rank. The token
         after each row's accepted drafts goes where `sample` puts its token, and each kept row's offset moves by
-        ``k + 1``, the numbers a verify row draws. Called from the forward with its padded rows, as `sample` is."""
+        ``k + 1``, the numbers a verify row draws. Called from the forward with its padded rows, as `sample` is.
+
+        Drafts drawn with `draft_args` come with ``draft_logits`` ``[n, k, V']``, the logits each was drawn from, over
+        the target's vocabulary or its first ``V'`` tokens (the rest then have no draft probability); without them the
+        drafts are argmaxes (point masses)."""
         n, k = drafts.shape
         if k != self.verify_draft_tokens or len(request_ids) != n or logits.shape[0] != n * (k + 1):
             raise ValueError(f"sampler {self.resource_key!r} verifies {self.verify_draft_tokens} drafts a row of the "
                              f"step's {len(request_ids)}, and got {k} drafts over {n} rows for {logits.shape[0]} rows "
                              "of logits")
+        vocab = logits.shape[1]
+        if draft_logits is not None and (
+            draft_logits.ndim != 3 or tuple(draft_logits.shape[:2]) != (n, k) or draft_logits.shape[2] > vocab
+        ):
+            raise ValueError(f"sampler {self.resource_key!r}: sampled drafts come with the logits they were drawn "
+                             f"from, [{n}, {k}, V] with V at most the target's {vocab}, and got "
+                             f"{tuple(draft_logits.shape)}")
         offset, slots = self._verify_offsets(request_ids, n, logits.device, sampled=not self._greedy_this_step)
+        penalty = None
         if self._greedy_this_step:
             tokens, accepted = greedy_verify(logits, drafts)
         else:
             settings = self._verify_settings(request_ids, n, logits.device)
-
-            def rows(t: torch.Tensor) -> torch.Tensor:
-                # each request's setting on each of its k + 1 rows of logits, stored: the kernels index it by row
-                return t[:, None].expand(-1, k + 1).contiguous().view(-1)
-
-            order = settings.order
-            probs = filtered_probs(
-                logits, rows(settings.temperature), rows(settings.top_k), rows(settings.top_p),
-                None if settings.min_p is None else rows(settings.min_p),
-                None if order is None else FilterOrder(rows(order.top_p_first), rows(order.min_keep)),
+            # row j of a block counts what its request emitted and the j drafts before it, as one-token steps through
+            # those drafts would have
+            penalty = self._penalty(request_ids, n, logits)
+            target, filtered = self._target(
+                logits, settings, k + 1, None if penalty is None else (penalty[0], draft_seen(penalty[1], drafts)),
             )
-            tokens, accepted = chain_verify(probs, drafts, settings.seed, offset)
+            tokens, accepted = sampled_verify(
+                target, drafts, verify_rows(n, k, offset), settings.temperature, settings.seed, draft_logits,
+                filtered=filtered,
+            )
         # one broadcast for the whole verdict, as `sample` broadcasts its token
         verdict = self._sampler._broadcast_tokens(torch.cat([tokens, accepted[:, None]], 1))
         tokens, accepted = verdict[:, : k + 1], verdict[:, k + 1]
+        if penalty is not None:
+            self._count(request_ids, tokens, accepted)
         self._land(request_ids, tokens.gather(1, accepted[:, None]).squeeze(1), k + 1, offset, slots)
         return tokens, accepted
 

@@ -1182,6 +1182,13 @@ def samples_greedy(cfg: "SamplingConfig") -> bool:
     )
 
 
+def filters_softmax(cfg: "SamplingConfig") -> bool:
+    """Whether ``cfg``'s top-k, top-p or min-p can drop a token from its temperature softmax; a row whose filters are
+    off draws from ``softmax(logits / T)`` itself. A greedy row's filters are off (`canonical_sampling_values`)."""
+    _, top_k, top_p, min_p = canonical_sampling_values(cfg.temperature, cfg.top_k, cfg.top_p, cfg.min_p)
+    return top_k > 0 or top_p < 1 or min_p > 0
+
+
 def canonical_sampling_values(
     temperature, top_k, top_p, min_p,
 ) -> tuple[float, int, float, float]:
@@ -1401,6 +1408,14 @@ class Sampler(BaseSampler):
 
     def get_token_mask(self, request_id: str):
         return self._seen_token_mask[request_id]
+
+    def seen_rows(self, request_ids: list[str], vocab_size: int) -> torch.Tensor:
+        """``[n, V]`` bool: each request's seen-token mask, sized to ``vocab_size`` where it isn't yet, as `sample`
+        sizes it."""
+        for rid in request_ids:
+            if self._seen_token_mask[rid]._seen_token_mask is None:
+                self._seen_token_mask[rid] = SeenTokenMask.new(rid, vocab_size=vocab_size, device=self.device)
+        return torch.stack([self._seen_token_mask[rid]._seen_token_mask for rid in request_ids])
 
     def remove_request(self, request_id: str):
         if request_id in self._sampling_config:
@@ -3027,7 +3042,7 @@ class SamplerBuffers:
         if slot not in self._pending_init:
             self._write_master_row(slot, sampling_config)
         if self.cells is not None:
-            # its resident row is rewritten whole by the next step that reads it
+            # the next step that reads its resident row compares it with these cells and writes the ones that differ
             self.cells.set_config(rid, sampling_config, windowed=self.window is not None, stale=True)
 
     def stage_seen_token_masks(

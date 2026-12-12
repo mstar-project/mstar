@@ -1,7 +1,7 @@
 """What a verify step's settle can't serve is refused at load.
 
 A rewound array's verify counts sit on a host table until the next admit moves the streams back by them, so its pool
-publishes each row's length as the step wrote it until then, and `KVManager.correct_len` moves no grouped stream.
+publishes each row's length as the step wrote it until then.
 """
 
 from __future__ import annotations
@@ -15,7 +15,7 @@ sys.path.insert(0, "test/modular")
 import pytest
 import yaml
 from test_state_declaration_checks import _StubModel
-from test_state_verify import _array, _handle, _holed, _StubKV
+from test_state_verify import _array, _holed
 
 from mstar.distributed.base import ShardingConfig
 from mstar.graph.base import GraphEdge, GraphNode
@@ -81,13 +81,3 @@ def test_walks_apart_pass_where_no_verify_step_rewinds_the_pool(array):
     # a holed pool publishes only what each row kept
     graphs = [_graph([0], "prefill"), _graph([1], "decode")]
     assert _apart(_StubModel(array), graphs) == []
-
-
-class _GroupedKV(_StubKV):
-    config = SimpleNamespace(groups=(None, None))
-
-
-def test_a_rewound_pool_grouped_by_an_attention_beside_the_contract_attaches():
-    # grouped pools now rewind every group's stream in `KVManager.correct_len`
-    handle = _handle(kv=_GroupedKV())
-    assert handle.verify is not None

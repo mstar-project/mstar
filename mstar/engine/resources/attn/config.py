@@ -24,15 +24,15 @@ logger = logging.getLogger(__name__)
 
 
 class VerifyBackend(Enum):
-    """The kernel a verify step (``AttentionStep.verify``) runs on (`AttentionConfig.verify_backend`): a causal
-    one, or a draft block's (``hide_last``) over the keys FlashInfer's host plan cut."""
-    # FA3's wherever it can run the pool's verify steps (on an H200, 1.1 to 9 times as fast per layer as FlashInfer's
-    # default prefill kernel at spans 2 to 8), FlashInfer's elsewhere
+    """The kernel a verify step (``AttentionStep.verify``) runs on (`AttentionConfig.verify_backend`)."""
+    # FA3 for causal reads and blocks hiding keys where it can run them (on an H200, 1.1 to 9 times as fast per
+    # layer as FlashInfer's default prefill kernel at spans 2 to 8), a block kernel for fixed blocks hiding none
+    # (`FlashInferManager._block_kernel`), FlashInfer's paged kernels elsewhere
     AUTO = "auto"
     # FlashAttention-3's paged kernel (`FA3PagedWrapper`): Hopper and the ``flash_attn_3`` wheel, refused at load
     # where it can't run
     FA3 = "fa3"
-    # FlashInfer's prefill wrapper, as any other step of more than one query a row
+    # FlashInfer's paged kernels or its trtllm-gen kernel for fixed blocks
     FLASHINFER = "flashinfer"
 
     @classmethod
@@ -41,6 +41,26 @@ class VerifyBackend(Enum):
             return cls(value)
         except ValueError:
             raise ValueError(f"verify_backend must be auto, fa3 or flashinfer, not {value!r}") from None
+
+
+class PrefillBackend(Enum):
+    """The kernel the rel_bias backend runs a prompt or mixed step on (`AttentionConfig.prefill_backend`); its
+    decode and verify steps run vLLM's decode kernels where they can (`rel_bias.decode_refusal`), else this one."""
+    # tml-fa4's on SM100 and SM103 where it can take the attention's bias and window (`rel_bias.fa4_refusal`), vLLM's
+    # Triton kernel elsewhere, as in vLLM. On those GPUs a missing tml-fa4 fails at load rather than prefill on Triton
+    AUTO = "auto"
+    # vLLM's Triton kernel (`rel_bias_vllm_sm90.rel_attention`), on any NVIDIA GPU, for an attention with a bias
+    TRITON = "triton"
+    # tml-fa4's FlashAttention-4 forward with a relative bias (github.com/vllm-project/tml-fa4, the kernel vLLM
+    # prefills Inkling 2 with), refused at load where it can't run
+    FA4 = "fa4"
+
+    @classmethod
+    def parse(cls, value: "str | PrefillBackend") -> "PrefillBackend":
+        try:
+            return cls(value)
+        except ValueError:
+            raise ValueError(f"prefill_backend must be auto, triton or fa4, not {value!r}") from None
 
 
 # The widest verify span (k + 1) FA3's paged kernel runs, and the most query rows a span packs per KV
@@ -62,7 +82,7 @@ class AttnBackend(Enum):
     FLASHINFER_MLA = "flashinfer_mla"
     # ROCm: AITER's Triton unified attention over the paged cache
     AITER = "aiter"
-    # Triton paged attention with a per-query distance bias and per-query sinks
+    # paged attention with a per-query distance bias and per-query sinks on vLLM's kernels for Inkling 2
     # (`rel_bias.RelBiasAttentionManager`), which AUTO picks for an attention that declares either
     REL_BIAS = "rel_bias"
 
@@ -108,21 +128,30 @@ class AttentionConfig:
     # The most queries a row of a verify step holds: its pool's `Array.verify_span`, which the
     # state contract's binding copies here. 1: the attention runs no verify step.
     verify_span: int = 1
+    # Its steps aren't causal: every query of a row sees the same keys, the ones its row holds
+    # once the step's are on it (the state contract's `Bidirectional`, or `DraftBlock` with its
+    # window counted back from the row's end), as a drafter's block reads them. A fixed block
+    # can run on trtllm-gen, one row per query, or vLLM's Triton kernel, one per block. The state
+    # contract sets it only where it changes the plan: a window, or a verify block.
+    block_queries: bool = False
     # FlashInfer only: the kernel its verify steps (``AttentionStep.verify``) run on.
     verify_backend: VerifyBackend = VerifyBackend.AUTO
-    # (rank, distances): each call passes a bias in two factors, ``bias_query`` (rank values per
-    # query and head) and ``bias_table`` (rank x distances); the key at distance d gains their
-    # product's column d after the scale (`Attend.position_bias`). None passes none.
-    position_bias: tuple[int, int] | None = None
+    # rel_bias only: the kernel its prompt and mixed steps run on.
+    prefill_backend: PrefillBackend = PrefillBackend.AUTO
+    # The distances of the bias each call passes, sheared as tml-fa4 reads it (``bias_logits``); the
+    # key at distance d gains its column after the scale (`Attend.position_bias`). None passes none.
+    position_bias: int | None = None
     # Each call passes one more logit per query and head, which joins the softmax and weighs no value.
     sinks: bool = False
+    # Each call passes, with its sinks, a gate logit per query and channel: the output is
+    # ``out * sigmoid(gate)`` before its one rounding (`Attend.gate`).
+    output_gate: bool = False
 
     def __post_init__(self) -> None:
-        if self.position_bias is not None and not (
-            type(self.position_bias) is tuple and len(self.position_bias) == 2
-            and all(type(n) is int and n > 0 for n in self.position_bias)
-        ):
-            raise ValueError("position_bias must be None or (rank, distances), two positive integers")
+        if self.output_gate and not self.sinks:
+            raise ValueError("output_gate applies with sinks, in one epilogue; declare both")
+        if self.position_bias is not None and not (type(self.position_bias) is int and self.position_bias > 0):
+            raise ValueError("position_bias must be None or the distances, a positive integer")
         if self.sliding_window is not None and (
             type(self.sliding_window) is not int or self.sliding_window <= 0
         ):
@@ -143,6 +172,15 @@ class AttentionConfig:
             raise ValueError(f"verify_span must be a positive int, got {self.verify_span!r}")
         self.verify_backend = VerifyBackend.parse(self.verify_backend)
         self.check_verify_backend()
+        self.prefill_backend = PrefillBackend.parse(self.prefill_backend)
+
+    @property
+    def runs_rel_bias(self) -> bool:
+        """Whether it runs `AttnBackend.REL_BIAS`: named, or AUTO for an attention that declares a bias or sinks, on
+        any device."""
+        return self.backend is AttnBackend.REL_BIAS or (
+            self.backend is AttnBackend.AUTO and (self.position_bias is not None or self.sinks)
+        )
 
     def check_verify_backend(self) -> None:
         """FA3 named for verify spans past the widest it is checked at is refused before anything builds."""
@@ -178,6 +216,12 @@ class AttentionSpec(NodeResourceSpec):
         from mstar.engine.resources.sequence_shard import take_shard_edge
 
         return take_shard_edge(self, specs)
+
+    @property
+    def runs_rel_bias(self) -> bool:
+        """Whether its builder runs the rel_bias backend, as its config names it after a deployment's overrides: the
+        one decision `AttentionManager.build` and its pool's layout (`derive_kv_groups`) both read."""
+        return self.config.runs_rel_bias
 
     def resolve_exchange(self, specs: Mapping[str, NodeResourceSpec]) -> SpExchange:
         """Its node's sequence shard's ``exchange`` over its pool's storage; over KV every rank
@@ -237,6 +281,7 @@ class AttentionSpec(NodeResourceSpec):
         decode_fmha: bool | None = None,
         dtype: str | torch.dtype | None = None,
         verify_backend: str | VerifyBackend | None = None,
+        prefill_backend: str | PrefillBackend | None = None,
     ):
         """Which kernel to run is the deployment's call as much as the
         model's — an image that cannot build FA3 pins FA2 here.
@@ -257,28 +302,54 @@ class AttentionSpec(NodeResourceSpec):
         if verify_backend is not None:
             self.config.verify_backend = VerifyBackend.parse(verify_backend)
             self.config.check_verify_backend()
+        if prefill_backend is not None:
+            self.config.prefill_backend = PrefillBackend.parse(prefill_backend)
 
 
 # the backends that read the pages of a pool group that keeps a window (`PagedKVConfig.keep_window`)
 WINDOW_POOL_BACKENDS = (AttnBackend.AUTO, AttnBackend.FLASHINFER, AttnBackend.REL_BIAS)
+# The keys vLLM's decode and verify kernel for the rel_bias backend (`rel_bias_vllm.rel_decode_attention`) loads
+# from one page at a time: its 128-key block, or a whole shorter page
+REL_BIAS_KEY_BLOCK = 128
+
+
+def _draft_reader(reader: "AttentionSpec | CrossAttentionSpec", head_dim: int) -> bool:
+    """A verify block whose fixed captures can use vLLM and whose other reads can use strided FA2 pages."""
+    if type(reader) is not AttentionSpec or reader.runs_rel_bias:
+        return False
+    config = reader.config
+    return (
+        config.block_queries and config.verify_span > 1 and not config.hide_last
+        and config.backend in (AttnBackend.AUTO, AttnBackend.FLASHINFER)
+        and config.verify_backend is VerifyBackend.AUTO and config.flashinfer_backend in ("auto", "fa2")
+        and not config.decode_fmha and config.sm_scale in (None, head_dim ** -0.5)
+    )
 
 
 def derive_kv_groups(name: str, cfg: KVConfig, specs: Mapping[str, NodeResourceSpec]) -> list[str]:
-    """Pool ``name``'s groups (`PagedKVConfig.keep_window`), from the attentions over it whose
-    ``sliding_window`` is shorter than its ``max_seq_len`` (a longer one keeps every token),
-    and what about them no pool can serve, before anything builds or sizes from it; a pool
-    with a problem keeps every token. A pool that keeps a window beside a host tier doesn't
-    prefix cache, so its ``prefix_cache`` goes off. Run by `KVSpec.derive`."""
+    """Pool ``name``'s layout and groups (`PagedKVConfig.keep_window`), from the attentions over
+    it, and what about them no pool can serve, before anything builds or sizes from it. A pool
+    the rel_bias backend reads lays out each slot and head's key and value side by side
+    (`KVLayout.INTERLEAVED`), in pages its decode kernel loads whole (`REL_BIAS_KEY_BLOCK`).
+    The attentions whose ``sliding_window`` is shorter than its ``max_seq_len`` (a longer one
+    keeps every token) cut its groups; a pool with a problem keeps every token. A pool that
+    keeps a window beside a host tier doesn't prefix cache, so its ``prefix_cache`` goes off.
+    Run by `KVSpec.derive`."""
     readers = {key: spec for key, spec in specs.items()
                if isinstance(spec, (AttentionSpec, CrossAttentionSpec)) and spec.config.kv_cache == name}
-    paged = isinstance(cfg, PagedKVConfig) and cfg.layout == KVLayout.NHD
     problems: list[str] = []
+    rel_bias = sorted(key for key, reader in readers.items()
+                      if isinstance(reader, AttentionSpec) and reader.runs_rel_bias)
+    if rel_bias and isinstance(cfg, PagedKVConfig) and cfg.layout is KVLayout.NHD:
+        cfg.layout = KVLayout.INTERLEAVED
+    paged = isinstance(cfg, PagedKVConfig) and cfg.layout in (KVLayout.NHD, KVLayout.INTERLEAVED)
     window_of: dict[int, int] = {}  # layer -> its window
     reads_full = False
     for key, reader in readers.items():
         window = getattr(reader.config, "sliding_window", None)
         if window is not None and not paged:
-            problems.append(f"attention {key!r} declares a sliding_window, which only a paged NHD pool keeps")
+            problems.append(f"attention {key!r} declares a sliding_window, which only a paged pool of keys and "
+                            "values keeps")
         elif isinstance(reader, AttentionSpec) and (window is None or window >= cfg.max_seq_len):
             reads_full = True
         elif window is not None and reader.config.layers is None:
@@ -313,9 +384,24 @@ def derive_kv_groups(name: str, cfg: KVConfig, specs: Mapping[str, NodeResourceS
     window, layers = (windows[0], tuple(sorted(window_of))) if window_of and not problems else (None, ())
     verify_span = max((getattr(reader.config, "verify_span", 1) for reader in readers.values()), default=1)
     try:
-        cfg.keep_window(window, layers, verify_span=verify_span)
+        cfg.keep_window(window, layers, verify_span=verify_span, key_block=REL_BIAS_KEY_BLOCK if rel_bias else None)
     except ValueError as e:
         problems.append(str(e))
+        cfg.keep_window(None, ())
+        return problems
+    # Never re-page a pool to fit a block kernel. A windowed pool stays on one instance, and its FlashInfer
+    # reads already use FA2 on SM10x, which accepts strided K and V for eager and variable-length steps.
+    draft = (
+        window is not None and cfg.head_dim == 128 and not cfg.context_parallel
+        and all(_draft_reader(reader, cfg.head_dim) for reader in readers.values())
+        and all(g.page_size % REL_BIAS_KEY_BLOCK == 0 or REL_BIAS_KEY_BLOCK % g.page_size == 0 for g in cfg.groups)
+    )
+    cfg.draft_span = verify_span if draft else 0
+    apart = ", ".join(repr(key) for key in readers if key not in rel_bias)
+    if apart and cfg.layout is KVLayout.INTERLEAVED and not draft:
+        why = f"the rel_bias backend ({', '.join(map(repr, rel_bias))}) reads" if rel_bias else "its layout declares"
+        problems.append(f"has pages that interleave keys and values, as {why}, and is read by {apart}, whose backends "
+                        "read them apart")
         cfg.keep_window(None, ())
         return problems
     if window is not None and cfg.prefix_cache and cfg.cpu_offload_pages:
@@ -418,7 +504,7 @@ class AttentionStep(ResourceStep):
     # bucket plans the layout the bucket was captured with (a DiT's denoise step,
     # where every row, padding rows included, spans its bucket's tokens). Lets a
     # ragged resource capture a kernel that bakes the layout into the graph; the
-    # other attention resources ignore it.
+    # same holds for a draft block whose queries see the same keys (`block_queries`).
     fixed_layout: bool = False
     # A verify step (`ArrayStep.verify`): each row's block of at most the config's ``verify_span``
     # queries. Its mask is ``causal``'s; FlashInfer runs it on its ``verify_backend``, and the
@@ -454,10 +540,22 @@ class BlockCausalAttentionSpec(AttentionSpec):
     def __post_init__(self):
         if self.block_size < 1:
             raise ValueError(f"block_size must be positive, got {self.block_size}")
-        if self.config.backend not in (AttnBackend.AUTO, AttnBackend.FLASHINFER):
-            raise ValueError(f"block-causal attention runs on flashinfer, not {self.config.backend!r}")
+        if self.config.position_bias is not None or self.config.sinks:
+            raise ValueError("block-causal attention runs on flashinfer, which takes no position_bias or sinks")
         if self.config.hide_last:
             raise ValueError("block-causal attention plans its blocks whole, so it takes no hide_last")
+
+    @property
+    def runs_rel_bias(self) -> bool:
+        # its builder runs FlashInfer alone (`BlockCausalAttentionManager`), so its pool's pages are laid out for it
+        return False
+
+    def derive(self, specs: Mapping[str, NodeResourceSpec]) -> list[str]:
+        problems = super().derive(specs)
+        # the backend a deployment's overrides leave it, which its builder runs on FlashInfer or not at all
+        if self.config.backend not in (AttnBackend.AUTO, AttnBackend.FLASHINFER):
+            problems = [*problems, f"block-causal attention runs on flashinfer, not {self.config.backend.value}"]
+        return problems
 
     def split_step_refusals(
         self, node: str, shard: "SeqShardSpec", tp: int, sp: int, specs: Mapping[str, NodeResourceSpec],

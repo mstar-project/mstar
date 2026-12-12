@@ -23,8 +23,8 @@ case "$job" in
             --index-url https://download.pytorch.org/whl/cpu
         if [[ $job == cpu-smoke ]]; then
             # flex_attention imports torch._inductor, which needs Triton even
-            # on CPU; 3.6.0 is the version torch 2.10.0 pins.
-            python -m pip install triton==3.6.0
+            # on CPU; 3.8.0 is the version torch 2.14.1 pins.
+            python -m pip install triton==3.8.0
             python -m pip install -e '.[dev,waypoint]'
             python -m pip install pytest==9.2.0
             # BAGEL's CPU graph/KV tests need these without the CUDA extras.
@@ -47,9 +47,9 @@ case "$job" in
         # The tensor-transport stack imports torch and Triton, and the
         # transcription parity cases resample with torchaudio: the versions
         # rust-transport pins, and a minimal mstar installation.
-        python -m pip install torch==2.10.0 torchaudio==2.10.0 \
+        python -m pip install torch==2.14.1 torchaudio==2.11.0 \
             --index-url https://download.pytorch.org/whl/cpu
-        python -m pip install triton==3.6.0
+        python -m pip install triton==3.8.0
         python -m pip install --no-deps -e .
         ;;
 esac

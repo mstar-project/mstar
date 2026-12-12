@@ -9,9 +9,8 @@ import pytest
 
 pytest.importorskip("pydantic")
 
-from mstar.api_server.openai import adapters, glm_chat, serving_chat  # noqa: E402
+from mstar.api_server.openai import adapters, glm_chat  # noqa: E402
 from mstar.api_server.openai.protocol import ChatCompletionRequest  # noqa: E402
-from mstar.api_server.openai.reply import Finish, OutputParser, Usage  # noqa: E402
 
 WEATHER = {"type": "function", "function": {"name": "get_weather", "parameters": {
     "type": "object",
@@ -28,9 +27,20 @@ def _parser(thinking=True, tools=TOOLS):
 
 
 def _message(parser, text) -> dict:
-    """A whole reply's chat ``message``, as the chat handler builds it from the parser's deltas."""
-    events = [*parser.feed(text), *parser.finish(), Finish(parser.finish_reason, Usage())]
-    return serving_chat._text_response("glm52", "chatcmpl-0", events)["choices"][0]["message"]
+    """A whole reply's chat ``message``, assembled from ``parser``'s deltas."""
+    deltas = [*parser.feed(text), *parser.finish()]
+    reasoning = "".join(d.get("reasoning_content", "") for d in deltas)
+    content = "".join(d.get("content", "") for d in deltas)
+    calls = _calls(deltas)
+    msg: dict = {"role": "assistant", "content": content or (None if calls else "")}
+    if reasoning:
+        msg["reasoning_content"] = reasoning
+    if calls:
+        msg["tool_calls"] = [
+            {"id": c["id"], "type": "function", "function": c["function"]}
+            for c in calls
+        ]
+    return msg
 
 
 def _calls(deltas):
@@ -136,13 +146,6 @@ def test_a_call_streams_as_it_is_written():
     assert p.feed("a <") == [{"tool_calls": [{"index": 0, "function": {"arguments": "a "}}]}]
     assert p.feed("b> </arg_v") == [{"tool_calls": [{"index": 0, "function": {"arguments": "<b> "}}]}]
     assert p.feed("alue></tool_call>") == [{"tool_calls": [{"index": 0, "function": {"arguments": '"}'}}]}]
-
-
-def test_the_glm_parser_is_the_output_parser_the_reply_reads():
-    """`reply.OutputParser` names every member `reply_events` reads, and GLM's adapter returns one."""
-    parser = adapters.get_adapter("glm52").make_output_parser(_chat(tools=[WEATHER]))
-    assert isinstance(parser, OutputParser)
-    assert not isinstance(object(), OutputParser)
 
 
 def test_a_single_call_parser_is_done_at_the_end_of_its_call():
@@ -1072,127 +1075,6 @@ def test_the_chat_stays_in_the_data_worker(make, tmp_path):
     assert not {"messages", "tools", "reply_prefix"} & set(sent)
     body = NewRequestConductor("r", {}, ["text"], ["text"], {}, sent)
     wire.encode(ConductorMessage(message_type=ConductorMessageType.NEW_REQUEST, body=body))
-
-
-@pytest.mark.parametrize("stops, text, want, stop", [
-    (["END"], "abcENDdef", "abc", "END"),
-    (["END"], "abcENdef", "abcENdef", None),
-    (["xyz", "y"], "axyz", "ax", "y"),  # the stop that completes first wins
-    (["bc", "abc"], "zabcd", "z", "abc"),  # of two ending together, the longer
-    (["\n\n"], "a\nb\n\nc", "a\nb", "\n\n"),
-])
-def test_a_stop_string_ends_the_text_in_any_chunking(stops, text, want, stop):
-    from mstar.api_server.openai.reply import StopMatcher
-
-    for pieces in (1, 2, 3, len(text)):
-        m, out, got = StopMatcher(stops), "", None
-        for i in range(0, len(text), pieces):
-            emitted, got = m.feed(text[i:i + pieces])
-            out += emitted
-            if got is not None:
-                break
-        if got is None:
-            out += m.flush()
-        assert (out, got) == (want, stop)
-
-
-def test_a_stop_string_holds_back_only_what_may_start_it():
-    from mstar.api_server.openai.reply import StopMatcher
-
-    m = StopMatcher(["</answer>"])
-    assert m.feed("plain text") == ("plain text", None)
-    assert m.feed(" and </ans") == (" and ", None)
-    assert m.feed("wer") == ("", None) and m.feed(">!") == ("", "</answer>")
-
-
-def _reply_events(pieces, parser, stops, finish="stop"):
-    """Every event ``reply_events`` makes of a reply arriving as ``pieces``, a
-    token each, then the usage chunk that closes it."""
-    import asyncio
-
-    from mstar.api_server.openai import reply
-    from mstar.api_server.request_types import USAGE, ResultChunk
-
-    chunks = [ResultChunk(request_id="r", modality="text", data=p.encode(), metadata={}, num_tokens=1,
-                          prompt_tokens=3) for p in pieces]
-    chunks.append(ResultChunk(request_id="r", modality=USAGE, data=b"", metadata={
-        "prompt_tokens": 3, "completion_tokens": len(pieces), "finish_reason": finish}))
-
-    async def batches():
-        for c in chunks:
-            yield [c]
-
-    async def run():
-        return [e async for batch in reply._events(batches(), lambda: None, parser, stops, reply.Usage())
-                for e in batch]
-
-    return asyncio.run(run())
-
-
-@pytest.mark.parametrize("pieces", [["Done.\n\n<tool_call>get_time</tool_call>"],
-                                    ["Done.\n", "\n<tool_call>get_time</tool_call>"]])
-def test_a_stop_in_the_space_before_a_call_ends_the_reply_before_it(pieces):
-    """The parser drops the space that ends the answer when the call starts; a
-    stop that ends in it still ends the reply, so the call never goes out."""
-    from mstar.api_server.openai import reply
-
-    tools = glm_chat.tool_parameters([{"type": "function", "function": {"name": "get_time"}}])
-    events = _reply_events(pieces, _parser(thinking=False, tools=tools), ["\n\n"])
-    assert [(r.kind, r.text) for r in reply.runs(events)] == [("content", "Done.")]
-    assert (events[-1].reason, events[-1].stop_string) == ("stop", "\n\n")
-    # a space no stop ends in drops as before, and the call goes out
-    events = _reply_events(["Done. \n<tool_call>get_time</tool_call>"], _parser(thinking=False, tools=tools),
-                           ["\n\n"])
-    assert [r.kind for r in reply.runs(events)] == ["content", "call"] and events[-1].reason == "tool_calls"
-    assert reply.runs(events)[0].text == "Done."
-
-
-def test_a_stop_finishes_with_an_empty_chunk_however_the_chunks_were_batched():
-    """As mstar-server sends it, which reads a chunk at a time: the text before
-    the stop in its own chunk, then an empty finish chunk, then [DONE]."""
-    import asyncio
-
-    from mstar.api_server.openai import reply
-    from mstar.api_server.request_types import ResultChunk
-
-    chunks = [ResultChunk(request_id="r", modality="text", data=t, metadata={}, num_tokens=1, prompt_tokens=3)
-              for t in (b"OK", b"END")]
-
-    async def batches():
-        yield chunks  # both drained at once
-
-    async def run():
-        events = reply._events(batches(), lambda: None, _parser(thinking=False), ["END"], reply.Usage())
-        return "".join([s async for s in serving_chat._stream_events(events, "glm52", "r")])
-
-    sse = asyncio.run(run())
-    data = [json.loads(b[len("data: "):]) for b in sse.split("\n\n") if b.startswith("data: {")]
-    assert [(d["choices"][0]["delta"], d["choices"][0]["finish_reason"]) for d in data] == [
-        ({"role": "assistant", "content": "OK"}, None), ({}, "stop")]
-    assert sse.endswith("data: [DONE]\n\n")
-
-
-def test_a_chat_stream_sends_no_modality_but_text_audio_and_images():
-    """As on main: a chunk of another modality goes nowhere, rather than out as an image."""
-    import asyncio
-
-    from mstar.api_server.openai import reply
-
-    async def events():
-        yield [reply.Media("video_frame", b"\0\1")]
-        yield [{"content": "hi"}, Finish("stop", Usage())]
-
-    async def run():
-        return "".join([s async for s in serving_chat._stream_events(events(), "m", "r")])
-
-    data = [json.loads(b[len("data: "):]) for b in asyncio.run(run()).split("\n\n") if b.startswith("data: {")]
-    assert [(d["choices"][0]["delta"], d["choices"][0]["finish_reason"]) for d in data] == [
-        ({"role": "assistant", "content": "hi"}, "stop")]
-
-
-def test_a_stop_at_the_end_of_a_reply_the_budget_cut_is_its_finish():
-    events = _reply_events(["Done.", "\n\n"], _parser(thinking=False), ["\n\n"], finish="length")
-    assert (events[-1].reason, events[-1].stop_string) == ("stop", "\n\n")
 
 
 def test_any_reply_parses_alike_in_any_chunking_and_whole_calls_are_json():

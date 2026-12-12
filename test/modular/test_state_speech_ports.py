@@ -58,10 +58,10 @@ from mstar.engine.state.adapters import (
 from mstar.engine.state.analysis import state_declaration_problems
 from mstar.model.base import LabelLayout, enabled_resources, keyed_labels, serving_resources
 from mstar.model.higgs_audio.config import HiggsAudioModelConfig
-from mstar.model.higgs_audio.higgs_audio_model import HiggsAudioModel, audio_encoder
+from mstar.model.higgs_audio.higgs_audio_model import DEFAULT_SAMPLING, HiggsAudioModel, audio_encoder
 from mstar.model.higgs_audio.submodules import HiggsAudioLLMSubmodule
 from mstar.model.kokoro.kokoro_model import KokoroModel
-from mstar.model.multimodal_decoder import MultimodalDecoderModel
+from mstar.model.multimodal import MEDIA_LAYOUT
 from mstar.model.omnilingual_asr.config import ctc_config
 from mstar.model.omnilingual_asr.omnilingual_asr_model import OmnilingualASRModel
 from mstar.model.omnilingual_asr.submodules import ENCODER_LOOP, OmniASRCTCSubmodule
@@ -456,10 +456,9 @@ def test_higgs_layout_converts_to_the_scaffolds_with_no_keys():
     from test_model_kv_layouts import _higgs as _higgs_with_a_processor
 
     model = _higgs_with_a_processor()
-    args = ("transcribe", ["audio"], ["text"], {"audio_inputs": [torch.zeros(16000)]})
-    scaffold = MultimodalDecoderModel.process_prompt(model, *args).metadata["kv_layout"]
-    metadata = model.process_prompt(*args).metadata
-    assert "kv_layout" not in metadata, "a ported model returns its layout under state_layout"
+    out = model.process_prompt("transcribe", ["audio"], ["text"], {"audio_inputs": [torch.zeros(16000)]})
+    metadata = out.metadata
+    scaffold = model.kv_layout(metadata[MEDIA_LAYOUT], int(out.new_input_tensors["text_inputs"][0].numel()))
     converted = kv_layouts(model.declare_state(), metadata["state_layout"], metadata.get("keyed_spans", {}))
     assert converted == scaffold and converted[KV_CACHE]["main"].row() == scaffold[KV_CACHE]["main"].row()
     assert converted[KV_CACHE]["main"].keyed_count() == 0, "the text before the clip would be keyed"
@@ -500,10 +499,10 @@ def test_request_settings_equal_the_hand_written_config(build, kwargs, reference
      "ignore_eos": True, "return_logprobs": True, "logprobs_mode": "processed"},
     {},
 ], ids=["knobs", "greedy"])
-def test_higgs_request_settings_equal_the_scaffolds_config(kwargs):
+def test_higgs_request_settings_equal_the_hand_written_config(kwargs):
     model = _higgs()
     configs = sampling_configs(model.get_request_resource_configs([], [], kwargs), model.declare_state())
-    assert configs == {SAMPLER: MultimodalDecoderModel.get_request_resource_configs(model, [], [], kwargs)[SAMPLER]}
+    assert configs == {SAMPLER: SamplingReqConfig(**{**DEFAULT_SAMPLING, **kwargs})}
 
 
 @pytest.mark.parametrize("build", [_orpheus, _higgs, _omnivoice, _omnilingual], ids=lambda build: build.__name__)

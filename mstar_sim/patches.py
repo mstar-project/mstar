@@ -15,7 +15,7 @@ from outside.
 - ``rust_poll``: mstar's poll for other processes is a wait the clock knows
   (:mod:`mstar_sim.waits`).
 - ``no_uvloop``: uvloop's loop waits where the clock can't see, so asyncio's stands in.
-- ``swap_or_assign``, ``relax_blockwise_scaled_mm_meta``: torch's own (every process, mstar
+- ``swap_or_assign``, ``check_scaled_mm_scales``: torch's own (every process, mstar
   or not; ``mstar_sim.device.install`` applies them).
 
 Each patch checks every mstar name it relies on at install, whether or not its
@@ -125,14 +125,14 @@ def kv_scatter() -> None:
 
     cache = importlib.import_module("mstar.engine.resources.kv.cache")
 
-    # (layer, k, v, page_idx, cache_idx); older trees put the cache and a layer index first:
-    # either way k is the fourth from last
-    @clock.kernel_fn("triton._kv_scatter_nhd_kernel", writes_args=True,
+    # (k_cache, v_cache, k, v, page_idx, cache_idx); older trees put one layer, or the cache and a
+    # layer index, first: either way k is the fourth from last
+    @clock.kernel_fn("triton._kv_scatter_kernel", writes_args=True,
                      cost=lambda *a: (0.0, 4.0 * a[-4].numel() * a[-4].element_size()))
-    def scatter_nhd(*args):
+    def scatter(*args):
         return None  # in place
 
-    _replace(cache, "_kv_scatter_nhd_eager", scatter_nhd)
+    _replace(cache, "_kv_scatter_eager", scatter)
 
 
 def conv_kernels() -> None:
@@ -455,38 +455,86 @@ def swap_or_assign() -> None:
     nn.Module._load_from_state_dict = load_one
 
 
-def relax_blockwise_scaled_mm_meta() -> None:
-    """torch 2.10's meta check for block-scaled fp8 GEMMs (``_scaled_mm_v2``, 1x128 x 128x128
-    blocks) floors ``N / 128``, so a weight whose last 128-row block is partial (GLM-5.2's
-    fused q_a + kv_a) fails it, though the CUDA kernel takes it with ceil-div scales. Such a
-    weight on such a recipe is checked as if its last block were whole: every other check
-    still applies."""
+_META_LIBS: list = []  # the meta kernels registered here (dropping one unregisters it)
+
+
+def check_scaled_mm_scales() -> None:
+    """torch 2.14's meta for scaled fp8/fp4 GEMMs (``_scaled_mm_v2``) infers the output's
+    shape only: the operand and scale checks run in the C++ meta and the CUDA kernel, which the
+    emulator never reaches. Here the meta checks what they do of the operands (fp8 or fp4, the
+    pair each recipe takes, never two e5m2) and of each recipe's scales: count and dtype, and the
+    shape and strides of DeepSeek's 1x128 / 128x128 blocks (a partial last 128-block of N takes
+    a ceil-div scale). Row-wise strides, swizzles, contiguity and the GPU generation are not
+    checked."""
+    import warnings
+
     import torch._meta_registrations as mr
 
-    check = getattr(mr, "_check_scaled_mm_sizes_v2", None)
-    if check is None or getattr(check, "_mstar_sim", False):
-        return
+    if _META_LIBS:
+        return  # registered already
+    meta = mr.meta_scaled_mm_v2
+    st = torch.nn.functional.ScalingType
+    tw, rw, nv, mx, row, block = (st.TensorWise.value, st.RowWise.value, st.BlockWise1x16.value,
+                                  st.BlockWise1x32.value, st.BlockWise1x128.value, st.BlockWise128x128.value)
+    recipes = {((tw,), (tw,)), ((rw,), (rw,)), ((nv,), (nv,)), ((mx,), (mx,)), ((nv, tw), (nv, tw)),
+               ((row,), (row,)), ((row,), (block,)), ((block,), (row,))}
+    e4m3, fp4 = torch.float8_e4m3fn, torch.float4_e2m1fn_x2
+    fp8 = {e4m3, torch.float8_e5m2, torch.float8_e4m3fnuz, torch.float8_e5m2fnuz}
+    operands = fp8 | {fp4}
+    # the operand pair each recipe takes, by its first scale (ScaledBlasUtils.cpp's check_*_recipe)
+    pairs = {tw: ("float8", lambda a, b: a in fp8 and b in fp8),
+             rw: ("float8", lambda a, b: a in fp8 and b in fp8),
+             row: ("float8_e4m3fn", lambda a, b: a == b == e4m3),
+             block: ("float8_e4m3fn", lambda a, b: a == b == e4m3),
+             nv: ("float4 (packed 2x)", lambda a, b: a == b == fp4),
+             mx: ("both float8_e4m3fn or both float4 (packed 2x)", lambda a, b: a == b and a in (e4m3, fp4))}
 
-    blocks = torch.nn.functional.ScalingType.BlockWise128x128.value
+    def up(x: int, b: int) -> int:
+        return -(-x // b) * b
 
-    def relaxed(self, mat2, scale_a, recipe_a, scale_b, recipe_b, *args, out_dtype=None, **kwargs):
-        args = (scale_a, recipe_a, scale_b, recipe_b, *args)
-        try:
-            return check(self, mat2, *args, out_dtype=out_dtype, **kwargs)
-        except RuntimeError as refused:
-            n = mat2.shape[1]
-            if n % 128 == 0 or blocks not in recipe_b:
-                raise
-            whole = torch.empty_strided((mat2.shape[0], -(-n // 128) * 128), mat2.stride(), dtype=mat2.dtype,
-                                        device=mat2.device)
-            try:
-                check(self, whole, *args, out_dtype=out_dtype, **kwargs)
-            except RuntimeError:
-                raise refused from None
-            return torch.empty(self.shape[0], n, dtype=out_dtype or self.dtype, device=self.device)
+    def check(side: str, scale: torch.Tensor, recipe: int, rows: int, k: int) -> None:
+        if recipe in (row, block):  # DeepSeek's blocks, outer-dim-major
+            kb = -(-k // 128)
+            shape = (rows, kb) if recipe == row else (up(kb, 4), -(-rows // 128))
+            if scale.dtype != torch.float32 or tuple(scale.shape) != shape:
+                raise ValueError(f"scale_{side} must have shape {shape[0]} x {shape[1]} Float elements, "
+                                 f"got {list(scale.shape)}")
+            if scale.stride(0) != 1 or (scale.stride(1) != shape[0] and not shape[1] == scale.stride(1) == 1):
+                raise ValueError(f"scale_{side} must have strides (1, {shape[0]}); got {tuple(scale.stride())}")
+            return
+        numel, dtype = {tw: (1, torch.float32), rw: (rows, torch.float32),
+                        nv: (up(rows, 128) * up(-(-k // 16), 4), torch.float8_e4m3fn),
+                        mx: (up(rows, 128) * up(-(-k // 32), 4), torch.float8_e8m0fnu)}[recipe]
+        if scale.numel() != numel or scale.dtype != dtype:
+            raise ValueError(f"scale_{side} must have {numel} {dtype} elements, got {scale.numel()} {scale.dtype}")
 
-    relaxed._mstar_sim = True
-    mr._check_scaled_mm_sizes_v2 = relaxed
+    def checked(self, mat2, scale_a, recipe_a, swizzle_a, scale_b, recipe_b, *args, **kwargs):
+        if self.dtype not in operands or mat2.dtype not in operands:
+            raise ValueError(f"Expected both inputs to be fp8 or fp4 types but got self.dtype={self.dtype} "
+                             f"and mat2.dtype={mat2.dtype}")
+        if self.dtype == mat2.dtype == torch.float8_e5m2:  # cuBLASLt's restriction, whatever the recipe
+            raise ValueError("Multiplication of two Float8_e5m2 matrices is not supported")
+        if (tuple(recipe_a), tuple(recipe_b)) not in recipes:
+            raise ValueError(f"Invalid scaling configuration for _scaled_mm_v2: unsupported recipe(s) "
+                             f"{list(recipe_a)} and {list(recipe_b)}")
+        takes, fits = pairs[recipe_a[0]]
+        if not fits(self.dtype, mat2.dtype):
+            raise ValueError(f"Invalid scaling configuration for _scaled_mm_v2: recipe(s) {list(recipe_a)} and "
+                             f"{list(recipe_b)} take {takes} operands, got {self.dtype} and {mat2.dtype}")
+        k = self.shape[1] * (2 if self.dtype == mat2.dtype == torch.float4_e2m1fn_x2 else 1)
+        for side, scales, sides_recipes, rows in (("a", scale_a, recipe_a, self.shape[0]),
+                                                  ("b", scale_b, recipe_b, mat2.shape[1])):
+            if len(scales) != len(sides_recipes):
+                raise ValueError(f"scale_{side} needs {len(sides_recipes)} tensors, got {len(scales)}")
+            for scale, recipe in zip(scales, sides_recipes, strict=True):
+                check(side, scale, recipe, rows, k)
+        return meta(self, mat2, scale_a, recipe_a, swizzle_a, scale_b, recipe_b, *args, **kwargs)
+
+    lib = torch.library.Library("aten", "IMPL", "Meta")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # it overrides torch's meta kernel, as meant
+        lib.impl("_scaled_mm_v2", checked)
+    _META_LIBS.append(lib)
 
 
 def install() -> None:

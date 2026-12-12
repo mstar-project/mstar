@@ -268,8 +268,8 @@ class GreedySampler(Resource):
         del request_ids, kwargs
         return logits.argmax(dim=-1)
 
-    def verify(self, request_ids, logits, drafts):
-        del request_ids
+    def verify(self, request_ids, logits, drafts, draft_logits=None):
+        del request_ids, draft_logits
         return greedy_verify(logits, drafts)
 
 

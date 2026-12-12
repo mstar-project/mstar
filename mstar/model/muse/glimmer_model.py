@@ -24,13 +24,11 @@ from mstar.engine.state import (
     Read,
     Rope,
     Sampler,
-    SampleSettings,
     Window,
 )
 from mstar.model.multimodal import PromptPart, messages_from_parts, vision_encoder
 from mstar.model.multimodal_decoder import (
     MIXED_SPLIT,
-    SAMPLING_KEYS,
     MediaIntake,
     MultimodalDecoderModel,
     PreparedMedia,
@@ -174,7 +172,7 @@ class MuseGlimmerModel(MultimodalDecoderModel):
             ),
             Sampler(
                 SAMPLER, nodes={"LLM"}, vocab_size=cfg.vocab_size, penalty=True,
-                min_p=self._sampler_spec(cfg.vocab_size).enable_min_p,
+                min_p=bool(self.sampling_defaults.get("min_p")),
             ),
             # windows first: both reads plan on the resource of the first, under its key
             tokens(VISION_WINDOW_TOKENS, VISION_ATTN, VISION_WINDOW, windowed),
@@ -195,12 +193,6 @@ class MuseGlimmerModel(MultimodalDecoderModel):
             ATTN_SLIDING: {"splits": (MIXED_SPLIT,)}, ATTN_FULL: {"splits": (MIXED_SPLIT,)},
             VISION_ATTN: {"max_segments_per_step": 4 * (top_bucket // self.vision_config.window_patches ** 2)},
         }
-
-    def get_request_resource_configs(
-        self, input_modalities: list[str], output_modalities: list[str], model_kwargs: dict,
-    ) -> dict[str, SampleSettings]:
-        config = super().get_request_resource_configs(input_modalities, output_modalities, model_kwargs)[SAMPLER]
-        return {SAMPLER: SampleSettings(**{k: getattr(config, k) for k in SAMPLING_KEYS})}
 
     # -----------------------------------------------------------------------
     # I/O

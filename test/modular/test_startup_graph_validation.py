@@ -859,13 +859,24 @@ _INKLING2_TEXT = {
     "sconv_kernel_size": 4, "model_max_length": 1048576,
     "loop_config": {"core_start": 6, "core_end": 18, "num_passes": 3, "gate_rank": 64},
 }
+# and its bundled DSpark drafter's mtp_config
+_INKLING2_MTP = {
+    "hidden_size": 2304, "num_hidden_layers": 3, "num_attention_heads": 24, "num_key_value_heads": 8, "head_dim": 128,
+    "intermediate_size": 9216, "max_position_embeddings": 1048576, "rms_norm_eps": 1e-06, "rope_theta": 1000000.0,
+    "local_layer_ids": [0, 2], "sliding_window_size": 1024, "block_size": 8, "markov_rank": 256,
+    "markov_head_type": "rnn_hidden", "target_layer_ids": [5, 23, 41, 48],
+}
 
 
 def _inkling2(name, model_kwargs, tmp_path, monkeypatch):
     from mstar.model.inkling2.config import Inkling2Config
-    from mstar.model.inkling2.inkling2_model import Inkling2Model
-    (tmp_path / "config.json").write_text(json.dumps({"text_config": _INKLING2_TEXT, "eos_token_id": 200006}))
-    return _bare(Inkling2Model, config=Inkling2Config.from_hf(tmp_path))
+    from mstar.model.inkling2.inkling2_model import Inkling2Model, dspark_drafter
+    (tmp_path / "config.json").write_text(json.dumps(
+        {"text_config": _INKLING2_TEXT, "mtp_config": _INKLING2_MTP, "eos_token_id": 200006}
+    ))
+    config = Inkling2Config.from_hf(tmp_path)
+    drafter = dspark_drafter(model_kwargs.get("draft"), tmp_path, config)
+    return _bare(Inkling2Model, config=config, _drafter=drafter, _k=0 if drafter is None else drafter.k)
 
 
 def _ripple(name, model_kwargs, tmp_path, monkeypatch):
@@ -905,7 +916,7 @@ def _qwen3_tts(name, model_kwargs, tmp_path, monkeypatch):
     kind, size = _QWEN3_TTS_VARIANTS[name]
     return _bare(
         Qwen3TTSModel, config=Qwen3TTSModelConfig(tts_model_type=kind, tts_model_size=size),
-        # get_node_resources sizes the codec state pool in this dtype
+        # the declaration sizes the codec state pool in this dtype
         codec_dtype=codec_dtype(model_kwargs.get("codec_dtype", "float32")),
     )
 
@@ -1138,6 +1149,94 @@ def test_shipped_config_holds_its_cap_at_full_length(config_path, tmp_path, monk
         assert waits, f"{config_path.name} holds its cap at full length; take it out of OVERSUBSCRIBED"
     else:
         assert not waits, f"{waits[0] if waits else ''}; size the pool for the cap, or add the config to OVERSUBSCRIBED"
+
+
+@pytest.mark.parametrize("config_name", ["inkling2_mini.yaml", "inkling2_mini_dspark.yaml"])
+def test_inkling2_window_groups_hold_a_prompt_chunk_past_the_window(config_name, tmp_path, monkeypatch,
+                                                                     _drop_stubbed_imports):
+    """Inkling 2's sliding visits keep ~1,100 tokens of a 1M-token prompt that fills in chunks: its pools count one
+    chunk past each window (`PagedKVConfig.max_chunk_tokens`), so the shipped pools hold ~6 such prompts, where counting
+    the whole prompt in every window group would hold one."""
+    from mstar.model.base import declared_resources
+    from mstar.model.inkling2.submodules import LLMSubmodule
+
+    config, model = _shipped_model(ROOT / "configs" / config_name, tmp_path, monkeypatch)
+    pools = {spec.resource_key: spec.config for spec in declared_resources(model, config)
+             if spec.resource_key in ("kv_cache", "draft_kv")}
+    assert set(pools) == ({"kv_cache", "draft_kv"} if model._k else {"kv_cache"})
+    for key, pool in pools.items():
+        assert pool.max_chunk_tokens == {LLMSubmodule.PREFILL_WALK: LLMSubmodule.MAX_BATCH_TOKENS}, key
+
+
+@pytest.mark.parametrize("config_name", ["inkling2_mini.yaml", "inkling2_mini_dspark.yaml"])
+def test_inkling2_shipped_configs_open_the_prefix_cache(config_name, tmp_path, monkeypatch, _drop_stubbed_imports):
+    """Each shipped Inkling 2 deployment serves a shared prefix from the cache: its KV pools and the SCONV snapshots
+    open, and nothing on the node refuses a hit. Without ``sconv.prefix_slots`` the pool keeps no snapshots and every
+    cache on the node stays shut, with no error."""
+    from mstar.engine.resources.kv.config import opening_prefix_caches
+    from mstar.model.base import declared_resources
+    from mstar.validation.resources import _unskippable_resources
+
+    config, model = _shipped_model(ROOT / "configs" / config_name, tmp_path, monkeypatch)
+    specs = declared_resources(model, config)
+    opened = opening_prefix_caches(specs, {"LLM": 1}, checkpoint_named=True)
+    assert opened >= ({"kv_cache", "draft_kv", "sconv"} if model._k else {"kv_cache", "sconv"}), sorted(opened)
+    assert not list(_unskippable_resources(specs, model))
+    # its snapshots sit where the drafter's pages end too, as a hit skips its tokens there
+    sconv = next(spec for spec in specs if spec.resource_key == "sconv")
+    assert sconv.config.kv_peers == (("draft_kv",) if model._k else ())
+
+
+@pytest.mark.parametrize("mode", ["auto", "synchronous"])
+@pytest.mark.parametrize("room,budget", [(7, 2), (2, 2), (1, 1), (-1, 1), (2, 4)])
+def test_inkling2_dspark_full_context(mode, room, budget, tmp_path, monkeypatch, _drop_stubbed_imports):
+    """Both pools hold the full reply and the final verify writes, including the block already in flight."""
+    from mstar.engine.resources.kv.config import KVReqConfig
+    from mstar.engine.state.adapters import kv_layouts
+    from mstar.model.base import serving_resources, state_layouts
+
+    config, model = _shipped_model(ROOT / "configs" / "inkling2_mini_dspark.yaml", tmp_path, monkeypatch)
+    model.set_draft_mode({"mode": mode})
+    limit = config["max_seq_len"]
+    prompt = limit - room
+    specs = {s.resource_key: s for s in serving_resources(model, config)}
+    layouts = kv_layouts(model.declare_state(), *state_layouts(model.kv_layout({}, prompt)))
+    caps = model.get_loop_caps(max_output_tokens=budget)
+    for key in ("kv_cache", "draft_kv"):
+        spec = specs[key]
+        request = KVReqConfig()
+        request.apply_conductor_config(kv_layout={"main": layouts[key]["main"].row()}, loop_caps=caps)
+        # The first token comes from prefill. Even when that ends the reply the loop cap is at least one.
+        if max(1, budget - 1) > room:
+            with pytest.raises(ValueError, match=f"past the model's context of {limit}"):
+                request.validate(spec)
+            continue
+        request.validate(spec)
+        assert request.loop_room(spec)["decode_loop"] == room
+        if budget > 1:
+            end = prompt + (2 if model.asynchronous else 1) * (model._k + 1)
+            page = spec.config.tokens_per_page
+            assert spec.config.block_table_width(page) * page >= end
+            assert request.kv_layout["main"].pages(caps, page) * page >= end
+        # Leave no room for the sink page beside the request's footprint.
+        spec.config.max_num_pages = spec.config.pages_of(request.pages(spec.nodes, caps, spec.config))
+        with pytest.raises(ValueError, match="pages"):
+            request.validate(spec)
+
+
+@pytest.mark.parametrize("draft_kv", [{"prefix_cache": False}, {"cpu_offload_pages": 64}], ids=["off", "host_tier"])
+def test_inkling2_dspark_opens_no_cache_where_its_drafter_keeps_none(draft_kv, tmp_path, monkeypatch,
+                                                                    _drop_stubbed_imports):
+    """A hit skips its tokens for every pool the walk writes. Where the drafter's KV keeps no cache, turned off or off
+    for its window beside a host tier, the target's would leave the drafter a resend's suffix alone: no cache on the
+    node opens."""
+    from mstar.engine.resources.kv.config import opening_prefix_caches
+    from mstar.model.base import declared_resources
+
+    config, model = _shipped_model(ROOT / "configs" / "inkling2_mini_dspark.yaml", tmp_path, monkeypatch)
+    config.setdefault("resources", {}).setdefault("draft_kv", {}).update(draft_kv)
+    specs = declared_resources(model, config)
+    assert not opening_prefix_caches(specs, {"LLM": 1}, checkpoint_named=True)
 
 
 # shipped configs whose model keeps a Value on a node with more than one walk: recurrent state and EAGLE-3 draft seed

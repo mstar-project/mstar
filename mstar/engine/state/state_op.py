@@ -140,7 +140,7 @@ def _call(op: StateOp, args: Sequence[Any], keep: bool | None) -> Any:
     # A capture records its launches, so the check's host sync can't run in one.
     if not _DEBUG_ASSERTS or handle._capturing:
         return op.fused(*args, target=target)
-    array = handle._pages(layer)
+    array = handle._pages()
     before = array.to("cpu", copy=True)
     result = op.fused(*args, target=target)
     _check_only_slots_changed(op, handle, array.to("cpu"), before, layer)
@@ -171,7 +171,7 @@ def conformance_problems(
     layer_id = handle._layer_id(args[op.layer_at])
     names = list(inspect.signature(op.reference).parameters)
     mutated = [names.index(name) for name in op.mutates]
-    array = handle._pages(layer_id)
+    array = handle._pages()
     start = array.clone()
     others = {
         names[i]: (arg, arg.clone()) for i, arg in enumerate(args) if i not in mutated and isinstance(arg, torch.Tensor)

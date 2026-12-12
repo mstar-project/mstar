@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, overload
 import torch
 
 from mstar.engine.resources.sampler.utils import FUSED_DRAW_MAX_VOCAB, FusedDrawArgs
+from mstar.engine.resources.sampler.verify import DraftArgs
 from mstar.engine.resources.step import PIECEWISE_WALK, Segment, StepHandle
 from mstar.engine.state.contract import (
     EMPTY,
@@ -27,6 +28,7 @@ from mstar.engine.state.contract import (
     Reached,
     Sampler,
     SeqShard,
+    ShortConv,
     read_layers,
 )
 from mstar.engine.verify_cut import SpecCounts
@@ -466,7 +468,7 @@ class ArrayHandle(StepHandle):
         writes the step's entries."""
         raise self._unsupported("fused_target")
 
-    def _pages(self, layer: int | None = None) -> torch.Tensor:
+    def _pages(self) -> torch.Tensor:
         """The whole pool a fused op writes into, which the debug check and `conformance_problems` copy."""
         raise self._unsupported("_pages")
 
@@ -498,6 +500,15 @@ class ArrayHandle(StepHandle):
         resource that runs it and the fields' views, in the order of ``kind.writes``."""
         raise self._unsupported(f"an update of type {kind.__name__}")
 
+    def _row_slots(self) -> tuple[torch.Tensor, int]:
+        raise self._unsupported("row_slots")
+
+    def _snapshot_rows(self) -> torch.Tensor | None:
+        raise self._unsupported("snapshot_rows")
+
+    def _read_rows(self, read: str) -> tuple[torch.Tensor, torch.Tensor]:
+        raise self._unsupported("read_rows")
+
     def _openable(self) -> int:
         raise self._unsupported("openable")
 
@@ -521,6 +532,7 @@ class SamplerHandle(StepHandle):
         self._open = False
         self._drawn = 0
         self._fused = False
+        self._drafted = False  # the open step's drafts were drawn with `draft_args`
         self._step = None  # the open step, whose arrays a `verify` settles
 
     def _refusal(self, cause: str) -> ValueError:
@@ -533,6 +545,7 @@ class SamplerHandle(StepHandle):
         self.rows = step.ctx.padded_request_ids
         self._drawn = 0
         self._fused = False
+        self._drafted = False
         self._step = step
 
     def check_step(self, step) -> None:
@@ -550,6 +563,7 @@ class SamplerHandle(StepHandle):
     def end_step(self, step) -> None:
         self._open = False
         self._fused = False
+        self._drafted = False
         self._step = None
 
 
@@ -670,6 +684,41 @@ def mamba2(
     return run.run(x, dt, b, c, ssm_layer=ssm, a_log=a_log, d=d, dt_bias=dt_bias, label=h.label)
 
 
+@torch.compiler.disable
+def short_conv(h: ArrayHandle, layer: int | torch.Tensor) -> torch.Tensor:
+    """The declared `ShortConv`'s ``conv`` block of ``layer``, (slots, heads, ring, width), which the caller's kernels
+    read and write in place at each row's slot (`row_slots`)."""
+    _, (conv,) = h._update(ShortConv, h._layer_id(layer))
+    return conv
+
+
+@torch.compiler.disable
+def row_slots(h: ArrayHandle) -> tuple[torch.Tensor, int]:
+    """Each row's slot in the blocks `short_conv` returns, (rows,) int32 on the device in the step's row order, and the
+    sink, the slot every row that pads the step holds. No real row holds the sink, so a kernel may write scratch
+    there."""
+    return h._row_slots()
+
+
+@torch.compiler.disable
+def snapshot_rows(h: ArrayHandle) -> torch.Tensor | None:
+    """The prefix snapshots this step's rows keep, which the caller's kernels write as they write the blocks
+    `short_conv` returns: (n, 3) int32 on the device, each a row, the tokens into the row the snapshot ends after, and
+    the slot that takes the row's entry as it stands there (its last ``kernel - 1`` inputs, each at its position's
+    entry), at most two a row. The rest hold (0, 0, the sink), whose writes nothing reads. Under a graph lease the
+    capture's buffer, which each replay's plan refills. None while the engine keeps no prefix cache over the Value."""
+    return h._snapshot_rows()
+
+
+@torch.compiler.disable
+def read_rows(h: ArrayHandle, read: str) -> tuple[torch.Tensor, torch.Tensor]:
+    """The rows this step's read ``read`` attends, as its kernel attends them: the query offsets ``cu_seqlens_q``
+    (rows + 1,) and each row's key count, this step's tokens included (rows,), int32 on the device, for a model that
+    writes a read argument laid out by row (`Attend.position_bias`). Under a graph lease they are the capture's
+    buffers, which each replay's plan refills."""
+    return h._read_rows(read)
+
+
 def scatter(h: ShardHandle, *xs: torch.Tensor | None, dim: int | None = None):
     """This rank's share of each of ``xs``, whole on every rank, along ``dim`` (the shard's axis by default), where
     this step splits the label; ``xs`` as they are otherwise. One tensor in, one out; several in, a tuple out. None
@@ -761,12 +810,36 @@ def sample(s: SamplerHandle, logits: torch.Tensor) -> torch.Tensor:
 
 
 @torch.compiler.disable
-def verify(s: SamplerHandle, logits: torch.Tensor, drafts: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+def draft_args(s: SamplerHandle) -> DraftArgs:
+    """Not frozen yet. Each row's draft parameters for this step, padding rows included, for a drafter that draws in
+    its own forward: `DraftArgs.draw` draws from ``softmax(logits / T)`` at the row's temperature with no filter (the
+    argmax at 0), at its verify block's positions, and the step's `verify` then takes the logits the drafts were drawn
+    from. Once a step, before its verify; it advances no sampling state, and a draft at the same position of another
+    step draws another number."""
+    if not s._open:
+        raise s._refusal("draft_args in a step that doesn't list the sampler")
+    if not s.sampler.verify:
+        raise s._refusal("draft_args on a sampler that declares no drafts to verify")
+    if s._drawn or s._drafted:
+        raise s._refusal("draft_args after the step's draft_args or verify: the step draws its drafts once, "
+                         "before the verify that checks them")
+    s._drafted = True
+    return s.resource.draft_args(list(s.rows))
+
+
+@torch.compiler.disable
+def verify(
+    s: SamplerHandle, logits: torch.Tensor, drafts: torch.Tensor, *, draft_logits: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Speculative sampling: each row's ``drafts`` ``[n, k]`` checked against the target's ``logits`` ``[n * (k + 1),
     V]``, its block of the last token and the drafts, as `sample` would draw from each position. Returns the tokens
     ``[n, k + 1]`` and the drafts accepted per row ``[n]``, the same on every rank: the row emits its first
     ``accepted + 1`` tokens, and a verify step settles its arrays by ``accepted + 1``. One draw of the step's, advancing
-    each kept row's sampling state."""
+    each kept row's sampling state.
+
+    Drafts drawn with the step's `draft_args` come with the logits they were drawn from, ``draft_logits`` ``[n, k,
+    V]``: a draft is then kept with probability ``min(1, p / q)``. Drafts drawn otherwise are argmaxes, point masses,
+    and come without."""
     if not s._open:
         raise s._refusal("verify in a step that doesn't list the sampler")
     if not s.sampler.verify:
@@ -774,10 +847,16 @@ def verify(s: SamplerHandle, logits: torch.Tensor, drafts: torch.Tensor) -> tupl
     if not any(isinstance(declared, ArrayStep) and declared.verify for declared in s._step.state.values()):
         # the rows' entries past what they keep would stay
         raise s._refusal("verify in a step that runs no array's verify step")
+    if s._drafted and draft_logits is None:
+        # a point mass's test and residual are biased for drafts sampled from q
+        raise s._refusal("verify without draft_logits after the step's draft_args: sampled drafts are checked "
+                         "against the logits they were drawn from")
+    if draft_logits is not None and not s._drafted:
+        raise s._refusal("verify with draft_logits, and no draft_args this step drew the drafts")
     s._drawn += 1
     if s._drawn > s.sampler.draws:
         raise s._refusal(f"draw number {s._drawn} in one step, and draws is {s.sampler.draws}")
-    return s.resource.verify(list(s.rows), logits, drafts)
+    return s.resource.verify(list(s.rows), logits, drafts, draft_logits)
 
 
 @torch.compiler.disable

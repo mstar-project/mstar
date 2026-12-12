@@ -1,7 +1,16 @@
 model: "inkling2_mini"
-# Inkling 2 Mini with its bundled 3-layer DSpark drafter (mtp.safetensors, 7 drafts per step).
-# Native NVFP4/MXFP8 routed experts keep weights ~20 GB; draft_kv adds 3 small KV layers.
-max_seq_len: 32768
+# Inkling 2 Mini with its bundled 3-layer DSpark drafter (mtp.safetensors, 7 drafts per step), at the model's whole
+# 1,048,576-token context on one B300. A token costs 32 KiB of kv_cache (the 8 full-attention visits: layers 5, 11
+# and 17 on each of the core's 3 passes, and 23, at 4 KiB each) and 4 KiB of draft_kv (the drafter's one full
+# layer). The 40 sliding visits and the 2 sliding draft layers keep ~1,100 tokens, ~200 MiB a request, and an
+# 8192-token prefill chunk more (~1.5 GiB) while a prompt fills. A 1M-token request so holds ~33.5 GiB of kv_cache
+# and ~4.1 GiB of draft_kv. kv_cache's 8192 pages of 128 tokens of every visit are 192 GiB, 5 such requests or ~45
+# of 128K; draft_kv's 16384 pages of its 3 layers are 24 GiB, as many tokens. Each request's convolution states
+# take a slot (inkling2_mini.yaml has the formula), whose ring of 16 entries holds a verify block and the taps before
+# it: ~10.2 MB a slot, ~665 MB for the 65 slots, and ~1.3 GB (1,248 MiB) for 128 more that keep prefix snapshots (the
+# ring a prompt leaves where a page of kv_cache and of draft_kv both end, which a prefix hit there restores). With
+# weights of ~20 GB they leave ~19 GB of the GPU free after startup.
+max_seq_len: 1048576
 model_kwargs:
   draft:
     method: dspark
@@ -10,8 +19,9 @@ node_groups:
     ranks: [0]
 resources:
   kv_cache:
-    max_num_pages: 640
+    max_num_pages: 8192
   draft_kv:
-    max_num_pages: 640
+    max_num_pages: 16384
   sconv:
     max_slots: 65
+    prefix_slots: 128

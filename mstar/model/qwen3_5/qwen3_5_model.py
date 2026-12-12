@@ -39,8 +39,8 @@ from mstar.model.multimodal import (
 )
 from mstar.model.multimodal_decoder import (
     MIXED_SPLIT,
-    DeclaredDecoderModel,
     MediaIntake,
+    MultimodalDecoderModel,
     PreparedMedia,
 )
 from mstar.model.qwen3_5.components.language_model import Qwen3_5ForCausalLM
@@ -72,7 +72,7 @@ from mstar.utils.fast_tokenize import encode_ids
 logger = logging.getLogger(__name__)
 
 # TODO: implement MoE variants
-class Qwen3_5DenseModel(DeclaredDecoderModel):
+class Qwen3_5DenseModel(MultimodalDecoderModel):
     NAME = "Qwen3.5"
     METADATA_FILES = (
         "config.json",
@@ -149,8 +149,7 @@ class Qwen3_5DenseModel(DeclaredDecoderModel):
             "conv": TensorType((conv_dim, c.linear_conv_kernel_dim - 1), dtype=None, shard=0),
         })
         # With MTP each decode step verifies k drafts: the MTP layer is one more layer of the KV array, both arrays
-        # take verify steps of k + 1 entries a row and settle by the count the sampler's verify keeps, which takes no
-        # repetition penalty.
+        # take verify steps of k + 1 entries a row and settle by the count the sampler's verify keeps.
         state = [
             Array(
                 KV_CACHE, nodes={"LLM"}, layers={*c.full_layer_indices, *([c.mtp_layer] if k else [])},
@@ -165,8 +164,8 @@ class Qwen3_5DenseModel(DeclaredDecoderModel):
                 updates={CONV: CausalConv(), LINEAR_ATTN: GatedDeltaNet(qk_l2norm=True)},
             ),
             Sampler(
-                SAMPLER, nodes={"LLM"}, vocab_size=c.vocab_size, penalty=not k, verify=k,
-                min_p=self._sampler_spec(c.vocab_size).enable_min_p,
+                SAMPLER, nodes={"LLM"}, vocab_size=c.vocab_size, verify=k,
+                min_p=bool(self.sampling_defaults.get("min_p")),
             ),
             # Prefill steps may split over the LLM's SP ranks, and decode never does, so decode's compiled frame
             # traces the bracket straight through. "none" until a deployment opts in: the LLM on SP ranks over KV
@@ -443,7 +442,7 @@ class Qwen3_5DenseModel(DeclaredDecoderModel):
     # runs one block on every row, and a cached page's last MTP row was written
     # with the token after the page, which a hit's prompt may not share. The
     # walks, rebuild policy and loop caps follow from the sampler's `verify`
-    # (`DeclaredDecoderModel.verify_draft_tokens`); the prefix keys are here.
+    # (`MultimodalDecoderModel.verify_draft_tokens`); the prefix keys are here.
 
     def kv_labels(self) -> dict[str, dict[str, KVLabel]]:
         if self.mtp_k:

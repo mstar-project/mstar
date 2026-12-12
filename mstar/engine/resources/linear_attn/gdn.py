@@ -625,8 +625,8 @@ class GDNManager(LinearAttnManager):
 
     # Why GDN reruns the kept tokens in the step instead of replaying them at the next step, as KDA does. First, a
     # replay keeps each slot's last block in the pool between steps, and needs a kernel that reads it back. KDA's own
-    # Triton kernels do. FlashInfer 0.7.2 has one for GDN only on SM100 and SM103, for a float32 state with K = V = 128
-    # and blocks of 3 or more tokens (`gated_delta_rule_mtp(cache_replayssm=True)`, then
+    # Triton kernels do. FlashInfer 0.7.6.post1 has one for GDN only on SM100, SM103 and SM120, for a float32 state
+    # with K = V = 128 and blocks of 3 or more tokens (`gated_delta_rule_mtp(cache_replayssm=True)`, then
     # `gated_delta_rule_replayssm_commit`); on any other GPU, and for shorter blocks or other head dims, GDN would
     # need a kernel of its own. Second, the rerun keeps nothing between steps, so the Value stays readable whole, and
     # it runs the kernel the forward already runs.

@@ -497,7 +497,7 @@ fixes behind flags, hard-coded paths, per-model or undocumented env vars (B7, B9
 numbers (B11).
 
 - **No new exception classes.** mstar raises built-ins: `ValueError` for a bad request or config (the
-  routes map it to 400), `fastapi.HTTPException` for another status, `SystemExit("<why>")` to stop a
+  routes map it to 400), `mstar.api_server.errors.APIError` for another status, `SystemExit("<why>")` to stop a
   worker (the conductor's liveness check fails the deployment from there). A new exception class is
   a P3 finding naming the built-in.
 - **Error paths (C1):** the right 400 vs 500, cleanup in `finally`, the error reaching the client. A
@@ -578,7 +578,7 @@ decision that is a defect is also a finding, and one the PR leaves open is also 
 The live test is a second session that runs after the review, on the GPU box, with a shell there and
 nothing else: no GitHub token and no cloud keys. It follows `.claude/skills/live-pr-test/SKILL.md`
 (cluster mode: the box is already provisioned) end to end: its plan, risk map, reach before results,
-reference parity, both frontends where they apply. It gets the PR, the head commit to test, the
+reference parity. It gets the PR, the head commit to test, the
 review's reason for its call and its focus.
 
 **The review decides whether and what the live test runs**, on every review and re-review, from

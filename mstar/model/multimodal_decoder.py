@@ -3,16 +3,14 @@
 An ``LLM`` node (a `SampledTokenDecoder`) behind the model's media encoders,
 on `mstar.model.multimodal`'s walks. The base owns what every such model
 writes the same way: the walks and the mixed text step, the decode loop's
-cap, media intake, the KV label and layout, the walk plan, the sampler
-(its spec, and each request's config over the checkpoint's
-generation_config defaults), sharding, the submodule cache, and where the
-files come from. A model sets `NAME` and
+cap, media intake, the KV label and layout, the walk plan, each request's
+sampler settings over the checkpoint's generation_config defaults,
+sharding, the submodule cache, and where the files come from. A model sets `NAME` and
 `METADATA_FILES`, and writes its own ``__init__`` (calling this one, then
 setting ``config``, with ``max_position_embeddings`` and ``stop_token_ids``,
 ``tokenizer`` and ``media``, a `MediaIntake` per attachment modality),
-resources (the LLM's sampler from `_sampler_spec`), ``_prompt_ids`` (render
-and tokenize) and ``_create_submodule``. A model on the state contract
-subclasses `DeclaredDecoderModel` instead.
+its state (`declare_state`), ``_prompt_ids`` (render and tokenize) and
+``_create_submodule``.
 
 Not in ``multimodal.py``: ``mstar.model.base`` imports that module, so a
 `Model` subclass there would be a circular import.
@@ -31,9 +29,8 @@ import torch
 from mstar.communication.tensors import NameToTensorList
 from mstar.distributed.base import ShardingConfig
 from mstar.engine.precision import NodePrecision, apply_precision
-from mstar.engine.resources.sampler.config import SamplerSpec, SamplingReqConfig
-from mstar.engine.resources.spec import CombinedSplit, ResourceReqConfig
-from mstar.engine.state import Sampler, SampleSettings
+from mstar.engine.resources.spec import CombinedSplit
+from mstar.engine.state import Array, Sampler, SampleSettings
 from mstar.graph.base import GraphSection, TensorPointerInfo
 from mstar.model.base import (
     KVLabel,
@@ -45,7 +42,6 @@ from mstar.model.base import (
     WalkStep,
     state_layouts,
 )
-from mstar.model.components.request_kwargs import sample_settings
 from mstar.model.keys import KV_CACHE, MIXED, PREFILL_TEXT, SAMPLER
 from mstar.model.multimodal import (
     MEDIA_LAYOUT,
@@ -214,6 +210,10 @@ def media_intake(
 
 
 class MultimodalDecoderModel(Model):
+    """An LLM whose sampler verifies drafts (`Sampler.verify`) takes the walks, rebuild policy and loop caps a verify
+    step needs from that declaration (`verify_draft_tokens`) and from when its steps are planned (`asynchronous`),
+    so a drafting model doesn't restate them."""
+
     DECODE_LOOP = "decode_loop"
 
     # Image preprocessing is a few small ops per request, and a thread per
@@ -241,6 +241,25 @@ class MultimodalDecoderModel(Model):
     # the checkpoint's sampling defaults, under whatever a request sets (set
     # by `__init__`; a model built without it reads none)
     sampling_defaults: Mapping[str, object] = MappingProxyType({})
+    # the draft block's ``mode`` where a deployment names none (`set_draft_mode`); each drafting model declares its own
+    DRAFT_MODE = "synchronous"
+    # a drafting LLM built to have each verify step planned while the last one runs, from the anchor and the lengths it
+    # leaves on the device (`Engine._plan_verify_ahead`), and whether it plans each one once the last is cut where the
+    # engine can't plan ahead, instead of refusing to start
+    asynchronous: bool = False
+    verify_ahead_fallback: bool = False
+
+    def set_draft_mode(self, draft: Mapping[str, Any] | None) -> None:
+        """The deployment's ``draft.mode``: ``synchronous`` plans each verify step once the last one's run is cut,
+        ``asynchronous`` while it runs and refuses to start where it can't, ``auto`` while it runs where the engine's
+        startup checks allow it and once it's cut elsewhere. ``auto`` is built as asynchronous, so every process sizes
+        and captures alike: its rows read each anchor on the device, and it leaves ``2k + 1`` of room even where
+        it falls back. A model that doesn't draft is synchronous."""
+        mode = self.DRAFT_MODE if draft is None else draft.get("mode", self.DRAFT_MODE)
+        if mode not in ("synchronous", "asynchronous", "auto"):
+            raise ValueError(f"draft.mode: 'synchronous', 'asynchronous' or 'auto', got {mode!r}")
+        self.asynchronous = draft is not None and mode != "synchronous"
+        self.verify_ahead_fallback = draft is not None and mode == "auto"
 
     def __init__(self, model_path_hf: str, cache_dir: str | None = None):
         self.model_path_hf = model_path_hf
@@ -285,14 +304,34 @@ class MultimodalDecoderModel(Model):
     # Graph
     # -----------------------------------------------------------------------
 
+    @functools.cached_property
+    def verify_draft_tokens(self) -> int:
+        """The drafts each decode step of the LLM verifies, as its sampler under ``SAMPLER`` declares them; 0 on an
+        LLM that only samples."""
+        return next(
+            (state.verify for state in self.declare_state() if isinstance(state, Sampler) and state.name == SAMPLER), 0,
+        )
+
     def get_combined_graph_walks(self) -> dict[str, dict[str, set[str]]]:
-        return text_combined_walks() if self.TEXT_PROMPTS else {}
+        # a drafting LLM runs no mixed step, whose decode rows would be verify rows
+        return text_combined_walks() if self.TEXT_PROMPTS and not self.verify_draft_tokens else {}
 
     def get_graph_walk_graphs(self) -> dict[str, GraphSection]:
-        # a safety bound on decode, not the per-request budget
-        return media_walks(self.config.max_position_embeddings, self.encoders, text=self.TEXT_PROMPTS)
+        if not self.verify_draft_tokens:
+            # a safety bound on decode, not the per-request budget
+            return media_walks(self.config.max_position_embeddings, self.encoders, text=self.TEXT_PROMPTS)
+        # synchronous: each step is planned once the last one's runs are cut and routed; asynchronous: while it runs,
+        # from the anchor and the lengths it leaves on the device (`Engine._plan_verify_ahead`). The loop's bound
+        # takes the scratch room a request's cap adds (`get_loop_caps`): the KV pool's room, not this bound, is what
+        # fits a reply under the context.
+        return media_walks(self.config.max_position_embeddings + self._verify_scratch, self.encoders,
+                           text=self.TEXT_PROMPTS, async_scheduling=self.asynchronous)
 
     def rebuild_policies(self) -> dict[str, RebuildPolicy]:
+        # a rebuild row reprefills one sampled id a decode step, and a verify step emits a run: a drafting LLM never
+        # drops a request, and moves it to the host or asks again instead
+        if self.verify_draft_tokens:
+            return {}
         # A media prompt is rebuilt from host copies of its encoders' outputs, one embedding per pad. Its layout
         # places them, so a pad id sampled into the rebuild row's tail takes none and needs no `pad_ids`.
         media = media_walk_names(self.encoders)
@@ -301,6 +340,31 @@ class MultimodalDecoderModel(Model):
             walks=frozenset({*text, *media}), ids_input="text_inputs", sample_output="new_token",
             loop="decode_loop", copy_width={walk: self.config.hidden_size for walk in media},
         )}
+
+    def get_loop_caps(self, **model_kwargs) -> dict[str, int]:
+        """The final verify block can write ``k`` entries past the reply, and an asynchronous step already in flight
+        another ``k + 1``. Reserve them inside the context unless every verifying pool has room past it.
+        A one-token reply ends at its prompt step and runs no verify step."""
+        caps = super().get_loop_caps(**model_kwargs)
+        if not self._verify_scratch or self.get_max_output_tokens(**model_kwargs) <= 1:
+            return caps
+        return {loop: cap + self._verify_scratch for loop, cap in caps.items()}
+
+    @functools.cached_property
+    def _verify_past_end(self) -> bool:
+        pools = [
+            a for a in self.declare_state()
+            if isinstance(a, Array) and "LLM" in a.nodes and a.verify_span > 1 and not a.rewritable
+        ]
+        return bool(pools) and all(a.verify_past_end for a in pools)
+
+    @property
+    def _verify_scratch(self) -> int:
+        """Positions the loop must reserve inside the context for the final verify steps."""
+        k = self.verify_draft_tokens
+        if not k or self._verify_past_end:
+            return 0
+        return 2 * k + 1 if self.asynchronous else k
 
     # -----------------------------------------------------------------------
     # KV layout
@@ -321,7 +385,7 @@ class MultimodalDecoderModel(Model):
         return self._resolve_weights()
 
     def kv_layout(self, layout: dict, length: int) -> dict:
-        """`process_prompt`'s ``kv_layout`` for a prompt of ``length`` tokens
+        """The layout `process_prompt` returns under ``state_layout``, for a prompt of ``length`` tokens
         and its ``MEDIA_LAYOUT``: the whole prompt, written by its one prefill
         walk, then a slot per decode step. A media prompt's runs of pads are
         ``rows`` spans, which the encoders' outputs fill, and the text around
@@ -381,10 +445,11 @@ class MultimodalDecoderModel(Model):
         spent = {
             f"{m.modality}_inputs": [] for m in self.media if (tensors or {}).get(f"{m.modality}_inputs")
         }
-        return ProcessPromptOutput(
-            {"text_inputs": [prompt_in.pads.ids], **spent, **prompt_in.inputs},
-            {MEDIA_LAYOUT: layout, "kv_layout": self.kv_layout(layout, int(prompt_in.pads.ids.numel()))},
-        )
+        layouts = state_layouts(self.kv_layout(layout, int(prompt_in.pads.ids.numel())))
+        metadata = {MEDIA_LAYOUT: layout, "state_layout": layouts.state_layout}
+        if layouts.keyed_spans:
+            metadata["keyed_spans"] = layouts.keyed_spans
+        return ProcessPromptOutput({"text_inputs": [prompt_in.pads.ids], **spent, **prompt_in.inputs}, metadata)
 
     def intake(
         self,
@@ -429,25 +494,15 @@ class MultimodalDecoderModel(Model):
     # Sampling
     # -----------------------------------------------------------------------
 
-    def _sampler_spec(self, vocab_size: int) -> SamplerSpec:
-        """The LLM's sampler. Its min-p filter is on only where the checkpoint
-        defaults min_p; elsewhere a request's min_p > 0 is refused at
-        admission (a 400), not dropped."""
-        return SamplerSpec(
-            resource_key=SAMPLER, nodes={"LLM"}, vocab_size=vocab_size,
-            enable_repetition_penalty=True,
-            enable_min_p=bool(self.sampling_defaults.get("min_p")),
-        )
-
     def get_request_resource_configs(
         self, input_modalities: list[str], output_modalities: list[str], model_kwargs: dict,
-    ) -> dict[str, ResourceReqConfig]:
+    ) -> dict[str, SampleSettings]:
         model_kwargs = model_kwargs or {}
         sampling = dict(self.sampling_defaults)
         for k in SAMPLING_KEYS:
             if model_kwargs.get(k) is not None:
                 sampling[k] = model_kwargs[k]
-        return {SAMPLER: SamplingReqConfig(**sampling)}
+        return {SAMPLER: SampleSettings(**sampling)}
 
     def request_kwargs(self) -> frozenset[str]:
         # enable_thinking: what each subclass's chat template reads
@@ -518,76 +573,3 @@ class MultimodalDecoderModel(Model):
             return apply_precision(make().to(device), precision, at)
         finally:
             torch.set_default_dtype(torch.float32)
-
-
-class DeclaredDecoderModel(MultimodalDecoderModel):
-    """A `MultimodalDecoderModel` on the state contract: it returns the layout as ``state_layout`` and a request's
-    sampler settings as `SampleSettings`. It folds into `MultimodalDecoderModel` once no subclass is left on
-    resources.
-
-    An LLM whose sampler verifies drafts (`Sampler.verify`) takes the walks, rebuild policy and loop caps a verify
-    step needs from that declaration (`verify_draft_tokens`) and from when its steps are planned (`asynchronous`),
-    so a drafting model doesn't restate them."""
-
-    # a drafting LLM built to have each verify step planned while the last one runs, from the anchor and the lengths it
-    # leaves on the device (`Engine._plan_verify_ahead`); a model whose draft block asks for it sets it
-    asynchronous: bool = False
-
-    @functools.cached_property
-    def verify_draft_tokens(self) -> int:
-        """The drafts each decode step of the LLM verifies, as its sampler declares them; 0 on an LLM that only
-        samples."""
-        return next(
-            (state.verify for state in self.declare_state() if isinstance(state, Sampler) and "LLM" in state.nodes), 0,
-        )
-
-    def get_combined_graph_walks(self) -> dict[str, dict[str, set[str]]]:
-        # a drafting LLM runs no mixed step, whose decode rows would be verify rows
-        return {} if self.verify_draft_tokens else super().get_combined_graph_walks()
-
-    def get_graph_walk_graphs(self) -> dict[str, GraphSection]:
-        if not self.verify_draft_tokens:
-            return super().get_graph_walk_graphs()
-        # synchronous: each step is planned once the last one's runs are cut and routed; asynchronous: while it runs,
-        # from the anchor and the lengths it leaves on the device (`Engine._plan_verify_ahead`). The loop's bound
-        # takes the scratch room a request's cap adds (`get_loop_caps`): the KV pool's room, not this bound, is what
-        # fits a reply under the context.
-        return media_walks(self.config.max_position_embeddings + self._verify_scratch, self.encoders,
-                           text=self.TEXT_PROMPTS, async_scheduling=self.asynchronous)
-
-    def rebuild_policies(self) -> dict[str, RebuildPolicy]:
-        # a rebuild row reprefills one sampled id a decode step, and a verify step emits a run: a drafting LLM never
-        # drops a request, and moves it to the host or asks again instead
-        return {} if self.verify_draft_tokens else super().rebuild_policies()
-
-    def get_loop_caps(self, **model_kwargs) -> dict[str, int]:
-        """A verify step adds ``k + 1`` entries at positions past what the reply keeps, so a drafting LLM's loop
-        leaves ``k`` past the budget: a request near the context gets ``k`` fewer tokens, and no step reaches past it.
-        A one-token reply ends at its prompt step and runs no verify step. Asynchronous, a step planned before the last
-        one's run is cut can run past the reply's end, ``k + 1`` entries further."""
-        caps = super().get_loop_caps(**model_kwargs)
-        if not self.verify_draft_tokens or self.get_max_output_tokens(**model_kwargs) <= 1:
-            return caps
-        return {loop: cap + self._verify_scratch for loop, cap in caps.items()}
-
-    @property
-    def _verify_scratch(self) -> int:
-        """Positions a drafting request's verify steps may write past its reply (`get_loop_caps`)."""
-        k = self.verify_draft_tokens
-        if not k:
-            return 0
-        return 2 * k + 1 if self.asynchronous else k
-
-    def process_prompt(self, *args: Any, **kwargs: Any) -> ProcessPromptOutput:
-        out = super().process_prompt(*args, **kwargs)
-        layouts = state_layouts(out.metadata.pop("kv_layout"))
-        out.metadata["state_layout"] = layouts.state_layout
-        if layouts.keyed_spans:
-            out.metadata["keyed_spans"] = layouts.keyed_spans
-        return out
-
-    def get_request_resource_configs(
-        self, input_modalities: list[str], output_modalities: list[str], model_kwargs: dict,
-    ) -> dict[str, SampleSettings]:
-        config = super().get_request_resource_configs(input_modalities, output_modalities, model_kwargs)[SAMPLER]
-        return {SAMPLER: sample_settings(config)}

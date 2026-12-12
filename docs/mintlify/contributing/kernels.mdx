@@ -1,0 +1,112 @@
+---
+title: "Adding a kernel"
+description: "Declare a kernel op in mstar.kernels, build C++/CUDA/HIP extensions, tune per-device tables, and measure candidates with the kernel harness."
+---
+
+Kernels are engine-level: a model never calls one by name. A resource or layer component calls an `mstar::<name>` op, and the op runs whichever implementation serves the process's platform and GPU architecture. This page covers declaring an op, building C++/CUDA/HIP sources for it, tuning it per device, and measuring it with the kernel harness.
+
+## Where things live {#where-things-live}
+
+- `mstar/kernels/registry.py` — Unified `KernelOp`, `Impl`, `Target`, `Tolerance`, and `register()`. Holds both tuned-config table ops and `torch.library` ops (schema, fake, reference, per-platform and per-architecture factories, parity bar, warm shapes). Run `python -m mstar.kernels [--probe] [--json]` to list every op.
+- `mstar/kernels/numerics.py` — The fp64 CPU reference evaluation (`reference_outputs`) and parity comparison (`compare`, `ulp`, `Comparison`) against `Tolerance`.
+- `mstar/kernels/table.py` and `mstar/kernels/tables/<op>/<device>.json` — Format-v2 tuned launch tables per op and GPU model (or architecture), read once per process via `KernelOp.lookup()`.
+- `mstar/kernels/hip/build.py` — `JitExtension`: builds C++/CUDA/HIP sources into a torch extension on first use, keyed by source/flag/arch hash.
+- `mstar/platforms/` — Hardware detection (`current_platform`) and `PlatformDispatch` (with per-architecture `archs` overrides). Nothing else branches on the vendor.
+- `benchmark/kernels/` — Sweeps (`sweep.py`, `README.md`) and the kernel search harness (`search.py`, `spec.py`, `candidates.py`, `bench.py`, `roofline.py`, `isa.py`, `store.py`, `trace/`).
+
+## Declaring an op {#declaring-an-op}
+
+```python
+import torch
+from mstar.kernels import KernelOp, Tolerance, register
+
+
+def _reference(x, weight, eps):  # plain torch: CPU tensors, fallback, oracle
+    ...
+
+
+def _fake(x, weight, eps):  # shapes and dtypes only
+    return torch.empty_like(x)
+
+
+def _flashinfer():  # factory: imports lazily, returns the kernel
+    import flashinfer
+
+    return lambda x, weight, eps: flashinfer.norm.rmsnorm(x, weight, eps=eps)
+
+
+MY_NORM = register(
+    KernelOp(
+        name="my_norm",
+        shape=("hidden",),
+        bucket="rows",
+        schema="(Tensor x, Tensor weight, float eps) -> Tensor",
+        fake=_fake,
+        reference=_reference,
+        factories={"cuda": _flashinfer, "rocm": _rocm_norm},
+        archs={"rocm:gfx950": _rocm_norm_gfx950},
+        inputs=_inputs,
+        warm_shapes=({"rows": 1, "hidden": 4096}, {"rows": 64, "hidden": 4096}),
+        warm_dtypes=(torch.bfloat16,),
+        tolerance=Tolerance.rounded_once(),
+    )
+)
+```
+
+- Calling `register(op)` on a `KernelOp` with a `schema` defines `mstar::<name>` once via `torch.library.custom_op` (which sets `pt2_compliant_tag` and registers `Autograd`, `ADInplaceOrView`, and `CompositeExplicitAutograd` for the portable `reference`), then registers the `CUDA` and `XPU` accelerator dispatch and the `fake`.
+- `factories` maps platform keys (`"cuda"`, `"rocm"`, `"xpu"`, `"default"`) to zero-argument factories; `archs` maps `"<platform>:<arch>"` (e.g. `"rocm:gfx950"`, `"cuda:sm_100"`) to factories that win over the platform's factory on that architecture. CPU tensors always run `reference`. Factories run lazily on first accelerator use or `op.warm()`, so declaring an op loads no kernel library.
+- Without `fallback_to_reference=True`, a platform whose factory fails (or that has none) raises when called there, naming the op, platform, and cause; `op.unavailable_reason()` reports the same at build time so a resource can refuse configurations it cannot serve.
+- Nothing is built inside a captured graph: warm-up runs every op before capture, and `op.warm(shapes)` resolves and executes the op explicitly.
+- Add the declaring module to `_OP_MODULES` in `mstar/kernels/registry.py`; `test/modular/test_kernel_ops.py` fails on any module that registers a `KernelOp` without listing it there.
+
+## Numerics {#numerics}
+
+An implementation is checked against its reference evaluated in fp64 on CPU (`mstar.kernels.numerics`):
+
+- `Tolerance.rounded_once(rel_norm=1e-4)` — fp32 math and one round-to-nearest-even per output: every element within 1 ULP of the fp64 result rounded to the output dtype, and relative L2 distance under `rel_norm` (catches truncating stores).
+- `Tolerance.accumulated(rtol=1.6e-2, atol=0.0, rel_norm=None)` — long fp32 reductions (GEMMs): every element within `rtol * max(|ref|) + atol`.
+- `Tolerance.exact()` — bit-for-bit identical after rounding the reference to the output dtype.
+
+`test/modular/test_kernel_ops_parity.py` runs every schema-bearing op on a GPU against its reference on its `warm_shapes` and `warm_dtypes`, and checks that a captured CUDA graph replay matches eager bit-for-bit.
+
+## Building C++ and HIP sources {#building-extensions}
+
+```python
+from mstar.kernels.hip.build import JitExtension
+
+EXT = JitExtension(
+    "_mstar_my_op",
+    [CSRC / "my_op.cu"],
+    headers=[CSRC / "my_op.cuh"],
+    extra_cuda_cflags=["-O3"],
+)
+EXT.unavailable_reason()  # builds once per process; None when loaded
+```
+
+CUDA sources are hipified on ROCm. Code objects target the visible device's architecture on ROCm (or explicit `archs`, e.g. `archs=("gfx942", "gfx950")` for a fat binary). The extension name and staged source directory are keyed by a hash of sources, headers, flags, target architectures, and the PyTorch/toolkit version, so multiple checkouts share one build and any edit rebuilds cleanly.
+
+Set `TORCH_EXTENSIONS_DIR` to choose where builds live. PyTorch 2.14 uses an OS lock that the kernel releases if a builder dies. M* leaves lock files alone unless it recognizes PyTorch's legacy `FileBaton`. Those builds get a separate cache key so they cannot remove a live baton held by an older checkout. M* takes an exclusive `flock` before removing an abandoned baton and holds it until the extension loads and passes its checks.
+
+## Tuned tables {#tuned-tables}
+
+Tuned launch configs are stored as format-v2 JSON tables under `mstar/kernels/tables/<op>/<device>.json` (per GPU model or architecture stem). `op.lookup(dtype, shape)` searches `MSTAR_KERNEL_TABLES` directories first and then the package's tables, preferring the specific GPU file over the architecture file, once per process.
+
+Tables are written either by `python -m benchmark.kernels.sweep` (see `benchmark/kernels/README.md`) or by promoting winners from a harness search (`ResultsStore.promote()`), only after a model-level A/B confirms the improvement.
+
+## Measuring with the harness {#measuring-with-the-harness}
+
+```bash
+python -m benchmark.kernels.search --spec rms_norm --list
+python -m benchmark.kernels.search --spec rms_norm --budget 8 --store <dir> --table out.md
+```
+
+A `KernelSpec` (`benchmark/kernels/specs/`) defines the shapes, inputs, reference, tolerance, byte/FLOP counts, and candidate families on a device (shipped registry op, portable torch, Inductor, and Triton or HIP knob spaces). For each shape, the search drops candidates that fail the fp64 oracle, times passing candidates in interleaved captured graphs with operands rotated past the memory-side cache (`bench.py`), and writes one JSON record per shape to `ResultsStore` (`store.py`) under `<arch>/<product>/<stack>/<kernel>/` with roofline floors (`roofline.py`) and register/LDS statistics (`isa.py`). Stored winners seed subsequent searches. `benchmark/kernels/search.sbatch` runs one search as a self-contained Slurm job.
+
+Served shapes come from `benchmark/kernels/trace/`: `proftrigger` opens a profiler window in a running worker, `ktrace.py` tabulates per-step kernels, and `harvest.py` collects shapes from model configs, server logs, and traces into `benchmark/kernels/shapes/`.
+
+## Checklist {#checklist}
+
+1. Declare and `register()` the `KernelOp` (or add a factory/arch override to an existing one) and list its module in `_OP_MODULES` in `mstar/kernels/registry.py`.
+2. Have the resource calling it check `unavailable_reason()` at build time and refuse configurations it cannot serve.
+3. Run the CPU tests (`test/modular/test_kernel_registry.py`, `test/modular/test_kernel_ops.py`, `test/modular/test_kernel_numerics.py`, `test/modular/test_jit*.py`, `benchmark/kernels/test_kernel_harness.py`) and, on each GPU platform touched, `test/modular/test_kernel_ops_parity.py`.
+4. Measure candidates with the harness on target hardware; promote a table entry only after a model-level A/B on an exclusive node.

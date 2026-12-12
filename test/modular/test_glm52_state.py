@@ -301,7 +301,7 @@ def test_a_verify_steps_rows_reach_the_spec_metrics():
     walk's, so the worker's ``mstar_spec_*`` metrics report its acceptance: before the budget and stop cuts, from
     when counting starts."""
     sub, _ = _verify_step(4)
-    eng = SimpleNamespace(paged_kv_caches=list, spec_counts=lambda: {"LLM": sub.sampler.spec})
+    eng = SimpleNamespace(paged_kv_caches=list, spec_counts=lambda: {"LLM": sub.sampler.spec}, prefix_tokens=dict)
     metrics = WorkerMetrics(
         "worker_0", 3600.0, frozenset({"LLM"}), eng, SimpleNamespace(pending_rows=dict), Rebuilds({}, {}),
         send=[].append, enable_transfers=lambda: EdgeTransfers("SHM"), preemptions={},

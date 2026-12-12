@@ -147,61 +147,6 @@ def fused_experts(
         Shape ``(tokens, hidden)`` if ``reduce_results`` else
         ``(tokens, top_k, hidden)``.
     """
-    if alignment is None and lora is None:
-        return torch.ops.mstar.fused_experts(
-            hidden_states, w1, w2, topk_weights, topk_ids,
-            activation, reduce_results, skip_invalid,
-            None if softcaps is None else [float(softcaps[0]), float(softcaps[1])],
-        )
-    return _fused_experts_impl(
-        hidden_states, w1, w2, topk_weights, topk_ids,
-        activation=activation, reduce_results=reduce_results, skip_invalid=skip_invalid,
-        alignment=alignment, lora=lora, softcaps=softcaps,
-    )
-
-
-# One opaque op to dynamo: traced inline, the launch path's tile lookup, per-pair crossover and
-# 4 Triton kernels break or fail on symbolic token counts (matching `mstar::fused_experts_fp8`).
-@torch.library.custom_op("mstar::fused_experts", mutates_args=())
-def _fused_experts_op(
-    hidden_states: torch.Tensor,
-    w1: torch.Tensor,
-    w2: torch.Tensor,
-    topk_weights: torch.Tensor,
-    topk_ids: torch.Tensor,
-    activation: str,
-    reduce_results: bool,
-    skip_invalid: bool,
-    softcaps: list[float] | None,
-) -> torch.Tensor:
-    return _fused_experts_impl(
-        hidden_states, w1, w2, topk_weights, topk_ids,
-        activation=activation, reduce_results=reduce_results, skip_invalid=skip_invalid,
-        softcaps=None if softcaps is None else (softcaps[0], softcaps[1]),
-    )
-
-
-@_fused_experts_op.register_fake
-def _(hidden_states, w1, w2, topk_weights, topk_ids, activation, reduce_results, skip_invalid, softcaps):
-    tokens, hidden = hidden_states.shape
-    if reduce_results:
-        return hidden_states.new_empty((tokens, hidden))
-    return hidden_states.new_empty((tokens, topk_ids.shape[1], hidden))
-
-
-def _fused_experts_impl(
-    hidden_states: torch.Tensor,
-    w1: torch.Tensor,
-    w2: torch.Tensor,
-    topk_weights: torch.Tensor,
-    topk_ids: torch.Tensor,
-    activation: str = "silu",
-    reduce_results: bool = True,
-    skip_invalid: bool = False,
-    alignment: MoeAlignment | None = None,
-    lora: "ExpertsLora | None" = None,
-    softcaps: tuple[float, float] | None = None,
-) -> torch.Tensor:
     assert hidden_states.is_contiguous(), "hidden_states must be contiguous"
     assert w1.is_contiguous(), "w1 must be contiguous"
     assert w2.is_contiguous(), "w2 must be contiguous"

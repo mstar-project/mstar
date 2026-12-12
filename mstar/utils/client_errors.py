@@ -59,7 +59,7 @@ def client_error_text(
 
 def exception_status_text(exc: BaseException, what: str, *, log: logging.Logger = logger) -> tuple[int, str]:
     """``(status, text)`` an OpenAI route answers ``exc`` with: an exception that
-    carries its own ``status_code`` and ``detail`` (an ``HTTPException``) keeps
+    carries its own ``status_code`` and ``detail`` (an ``APIError``) keeps
     both; a ``ValueError`` is a refusal, a 400 (or its own status) with server
     paths cut to base names, logged as one INFO line; anything else goes through
     :func:`client_error_text` (a ``TypeError`` a 400 that keeps its traceback,
