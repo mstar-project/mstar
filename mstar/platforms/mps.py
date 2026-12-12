@@ -1,9 +1,13 @@
-"""CUDA MPS for a deployment that runs several workers on one GPU (``mps: true``).
+"""CUDA MPS for a deployment that runs several workers on one GPU
+(``colocate_workers: true`` / ``mps: true``).
 
-Without MPS, kernels from different processes on one GPU time-slice; under MPS they
-overlap. Each deployment runs its own control daemon in a private pipe directory, so
-only its workers become MPS clients and other processes on the GPU are unaffected.
+Without MPS, kernels from different processes on one NVIDIA GPU time-slice; under
+MPS they overlap. Each deployment runs its own control daemon in a private pipe
+directory, so only its workers become MPS clients and other processes on the GPU
+are unaffected. ``CudaPlatform.colocated_workers`` hands one to the conductor.
 """
+
+from __future__ import annotations
 
 import logging
 import os
@@ -13,6 +17,8 @@ import sys
 import tempfile
 import threading
 import time
+
+from mstar.platforms.colocation import WorkerColocation
 
 logger = logging.getLogger(__name__)
 
@@ -31,11 +37,12 @@ os.execvp(sys.argv[2], sys.argv[2:])
 """
 
 
-class MpsDaemon:
+class MpsDaemon(WorkerColocation):
     """An ``nvidia-cuda-mps-control`` child of the conductor, and the environment
     its clients need."""
 
     def __init__(self, directory: str | None = None):
+        super().__init__()
         self.directory = directory or tempfile.mkdtemp(prefix="mstar_mps_")
         # the daemon's own: its server sees the deployment's CUDA_VISIBLE_DEVICES
         self._daemon_env = {
@@ -52,7 +59,9 @@ class MpsDaemon:
 
     def start(self, timeout_s: float = 10.0) -> None:
         if shutil.which(CONTROL) is None:
-            raise RuntimeError(f"mps: true needs {CONTROL} on PATH (it ships with the NVIDIA driver)")
+            raise RuntimeError(
+                f"colocate_workers / mps: true needs {CONTROL} on PATH (it ships with the NVIDIA driver)"
+            )
         for path in self._daemon_env.values():
             os.makedirs(path, exist_ok=True)
         # Foreground mode keeps the daemon our child, so stop() can reap it by PID.

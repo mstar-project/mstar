@@ -26,12 +26,12 @@ def test_default_is_sdpa_on_bshd_views():
 
 
 def test_rocm_without_aiter_runs_sdpa(monkeypatch):
-    monkeypatch.setattr(wa.importlib.util, "find_spec", lambda name: None)
+    monkeypatch.setattr(wa, "aiter_unavailable_reason", lambda module, symbols=(): "ModuleNotFoundError: no aiter")
     assert wa._rocm() is wa._sdpa
 
 
 def test_rocm_routes_supported_inputs_to_aiter(monkeypatch):
-    monkeypatch.setattr(wa.importlib.util, "find_spec", lambda name: object())
+    monkeypatch.setattr(wa, "aiter_unavailable_reason", lambda module, symbols=(): None)
     calls = []
     monkeypatch.setattr(wa, "_aiter_window_attention", lambda q, k, v: calls.append(q.dtype) or _reference(q, k, v))
     attend = wa._rocm()

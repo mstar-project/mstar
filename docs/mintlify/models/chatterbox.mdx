@@ -54,7 +54,7 @@ The `chatterbox` extra installs `resemble-perth`, which puts Resemble’s PerTh 
      {"file": "chatterbox_turbo_split.yaml", "gpus": 1, "name": "S3Gen apart", "layout": "S3Gen on a second worker on the same GPU, with mps: true and the same caps", "use": "More throughput at high concurrency, with a later first chunk."}]}
 ]} />
 
-The split configs help only because CUDA MPS lets the two workers' kernels overlap ([Share a GPU between workers](/serving#shared-gpu)).
+On NVIDIA, the split configs help because CUDA MPS lets the two workers' kernels overlap; on AMD ROCm they start without an MPS daemon, though overlap gains are unmeasured ([Share a GPU between workers](/serving#shared-gpu)).
 
 ## Send a request {#request}
 

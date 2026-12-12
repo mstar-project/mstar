@@ -18,7 +18,7 @@ mstar serve <model> [options]
 | `--host` | `0.0.0.0` | Address to bind. If `MSTAR_SERVER_HOST` is set, `mstar-server`, the default HTTP frontend, binds to it instead. |
 | `--port` | `8000` | HTTP port. |
 | `--api-key` | `MSTAR_API_KEY`, else no check | Bearer credential. An empty value disables the check. [Public probes and auth](/serving#api-key) |
-| `--gpus` | unchanged | Sets `CUDA_VISIBLE_DEVICES`, for example `0` or `0,1`. It sets no other variable. |
+| `--gpus` | unchanged | Sets `CUDA_VISIBLE_DEVICES`, for example `0` or `0,1`, and on ROCm `HIP_VISIBLE_DEVICES` too, which HIP reads first. It sets no other variable (if `ROCR_VISIBLE_DEVICES` is also set on ROCm, `--gpus` indexes into the subset it exposes rather than host GPU indices). Without `--gpus` on ROCm, a server whose `HIP_VISIBLE_DEVICES` and `CUDA_VISIBLE_DEVICES` select different device lists (ignoring whitespace around commas) won't start. |
 | `-O`, `--compile-level` | `MSTAR_COMPILE_LEVEL`, else `1` | Startup compile tuning, from `0` (shortest) through `2` (most tuning). [Compile levels](/cold-start#compile-levels) |
 | `--config` | the model's default | Path to your own deployment YAML. The command exits if the path does not exist. |
 | `--cache-dir` | Hugging Face default | Weight cache directory. |
@@ -44,12 +44,12 @@ Readiness begins with a successful `/health` response. [Startup sequence](/cold-
 mstar-serve --config <yaml> [options]
 ```
 
-The direct launcher reads the model from the YAML. Set `CUDA_VISIBLE_DEVICES` to select GPUs and `MSTAR_COMPILE_LEVEL` to set the compile level. It shares the other flags with `mstar serve`, with the differences below. A dash marks an argument the direct launcher does not accept.
+The direct launcher reads the model from the YAML. Set `CUDA_VISIBLE_DEVICES` (and `HIP_VISIBLE_DEVICES` on ROCm, or leave one unset; conflicting lists fail at conductor startup) to select GPUs and `MSTAR_COMPILE_LEVEL` to set the compile level. On ROCm, if `ROCR_VISIBLE_DEVICES` is also exported, `HIP_VISIBLE_DEVICES` and `CUDA_VISIBLE_DEVICES` index into its visible subset. It shares the other flags with `mstar serve`, with the differences below. A dash marks an argument the direct launcher does not accept.
 
 | Flag | Default | Meaning |
 |---|---|---|
 | `model` | — | The YAML identifies the model. |
-| `--gpus` | — | Use `CUDA_VISIBLE_DEVICES`. |
+| `--gpus` | — | Use `CUDA_VISIBLE_DEVICES` (and `HIP_VISIBLE_DEVICES` on ROCm). |
 | `-O`, `--compile-level` | — | Use `MSTAR_COMPILE_LEVEL`. |
 | `--config` | required | Path to the deployment YAML. |
 | `--tensor-comm-protocol` | `RDMA` | `RDMA` needs Mooncake and an RDMA-capable network card. Pass `SHM` to run without them ([Tensor transport](/serving#tensor-transport)). |
@@ -90,7 +90,7 @@ The worker loads the deployment as `mstar-serve` does, runs its `warmup_requests
 | Flag | Default | Meaning |
 |---|---|---|
 | `model` | — | The YAML identifies the model. |
-| `--gpus` | — | Use `CUDA_VISIBLE_DEVICES`. |
+| `--gpus` | — | Use `CUDA_VISIBLE_DEVICES` (and `HIP_VISIBLE_DEVICES` on ROCm). |
 | `-O`, `--compile-level` | — | Use `MSTAR_COMPILE_LEVEL`. |
 | `--config` | required | Path to the deployment YAML. |
 | `--model-path` | required | Local Hugging Face snapshot directory that Dynamo's frontend builds the model card from. |

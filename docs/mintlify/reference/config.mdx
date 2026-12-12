@@ -43,7 +43,7 @@ A group's `ranks` form lockstep instances of `cfg_size * sp_size * tp_size` rank
 |---|---|---|
 | `rank_devices` | rank `n` on device `n` | Mapping of rank to device index, so several ranks share a GPU, for example `{1: 0}`. |
 | `gpu_memory_fraction` | unset | Share of its GPU's memory a worker plans its graph captures within, for workers that share a GPU. It counts PyTorch allocations, not the CUDA context or NCCL buffers. Unset, capture plans against whatever is free. |
-| `mps` | `false` | Run the workers as clients of a CUDA MPS daemon the conductor starts. NVIDIA only, and needs `nvidia-cuda-mps-control` on `PATH`. |
+| `colocate_workers` (alias `mps`) | `false` | Colocate workers sharing one GPU. On NVIDIA, the conductor starts a CUDA MPS daemon (needs `nvidia-cuda-mps-control` on `PATH`). On AMD ROCm, the config starts with no daemon because the GPU schedules each worker's hardware queues directly (overlap gains are unmeasured on AMD). |
 
 ## Model setup {#model-setup}
 

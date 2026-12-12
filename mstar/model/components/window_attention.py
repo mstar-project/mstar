@@ -13,7 +13,6 @@ either way.
 from __future__ import annotations
 
 import functools
-import importlib.util
 import logging
 from collections.abc import Callable
 
@@ -21,6 +20,7 @@ import torch
 import torch.nn.functional as F
 
 from mstar.platforms.dispatch import PlatformDispatch
+from mstar.utils.aiter import unavailable_reason as aiter_unavailable_reason
 
 logger = logging.getLogger(__name__)
 
@@ -50,8 +50,12 @@ def _(q, k, v):
 
 
 def _rocm() -> Callable[..., torch.Tensor]:
-    if importlib.util.find_spec("aiter") is None:
-        logger.warning("AITER is not installed: window attention runs SDPA (AOTriton) on this GPU")
+    reason = aiter_unavailable_reason("aiter", ("flash_attn_func",))
+    if reason is not None:
+        logger.warning(
+            "AITER is unavailable (%s): window attention runs SDPA (AOTriton) on this GPU",
+            reason,
+        )
         return _sdpa
 
     def attend(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
