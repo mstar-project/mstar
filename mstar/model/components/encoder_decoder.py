@@ -21,12 +21,12 @@ from mstar.engine.state import (
     SubmoduleStep,
     positions,
 )
-from mstar.model.components.sampled_token_decoder import DeclaredTokenDecoder
+from mstar.model.components.sampled_token_decoder import SampledTokenDecoder
 from mstar.model.submodule_base import ARNodeInputs, ModelInputsFromEngine
 
 
-class EncoderDecoderNode(DeclaredTokenDecoder):
-    """A `DeclaredTokenDecoder` whose prefill walk also takes the encoder's
+class EncoderDecoderNode(SampledTokenDecoder):
+    """A `SampledTokenDecoder` whose prefill walk also takes the encoder's
     output, ``encoder_states``, and whose decoder cross-attends to it.
 
     It adds the cross-attention part only: the prefill row carries the

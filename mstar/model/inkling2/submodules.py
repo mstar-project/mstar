@@ -15,12 +15,12 @@ import torch
 
 from mstar.engine.accelerator_graph_config import AcceleratorGraphConfig
 from mstar.engine.state import ArrayStep, SampleStep, Segment, SubmoduleStep
-from mstar.model.components.sampled_token_decoder import DeclaredTokenDecoder
+from mstar.model.components.sampled_token_decoder import SampledTokenDecoder
 from mstar.model.inkling2.config import SCONV
 from mstar.model.submodule_base import ModelInputsFromEngine
 
 
-class LLMSubmodule(DeclaredTokenDecoder):
+class LLMSubmodule(SampledTokenDecoder):
     # the SCONV pool's slots cap a step's rows (configs/inkling2_mini.yaml: 65)
     DECODE_CAPTURE_BATCH_SIZES = [1, 2, 4, 8, 16, 32, 48, 64]
     MIXED_CAPTURE_BATCH_SIZES = [4, 16, 64]
