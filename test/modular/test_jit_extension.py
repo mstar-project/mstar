@@ -1,17 +1,20 @@
 """``mstar.kernels.hip.build.JitExtension`` without a compiler: how a build is
 named and staged, which architectures it targets, and how a failed build is
-retried, kept and reported. ``torch.utils.cpp_extension.load`` is stubbed."""
+kept and reported. ``torch.utils.cpp_extension.load`` is stubbed."""
 
+import fcntl
 import itertools
 import os
+from pathlib import Path
 
 import pytest
 import torch
 from torch.utils import cpp_extension
+from torch.utils.file_baton import FileBaton
 
 from mstar import platforms
 from mstar.kernels.hip import build
-from mstar.kernels.hip.build import JitExtension, clear_stale_build_lock, hip_runtime_ldflags
+from mstar.kernels.hip.build import JitExtension, hip_runtime_ldflags
 from mstar.platforms import CpuPlatform, CudaPlatform, RocmPlatform
 
 _unique = itertools.count()
@@ -37,7 +40,11 @@ def test_two_checkouts_of_one_source_share_a_build(ext_root):
     assert a.build_name() == b.build_name() and a.build_name().startswith("_mstar_test_")
     assert a.stage() == b.stage()
     (staged,) = a.stage()
-    assert open(staged).read() == "// v1\n" and "wt_a" not in staged and staged.endswith("/op.cu")
+    assert "wt_a" not in staged and "wt_b" not in staged and staged.endswith("/op.cu")
+
+    b.sources[0].write_text("// v2\n")
+    assert b.build_name() != a.build_name() and b.stage() != [staged]
+    assert open(staged).read() == "// v1\n"
 
 
 def test_what_a_build_is_named_by(ext_root):
@@ -140,14 +147,12 @@ def test_target_archs_omits_empty_platform_arch(ext_root, monkeypatch):
 
 
 class _Load:
-    """Stands in for cpp_extension.load: fails ``failures`` times, then returns a path."""
-
-    def __init__(self, failures=0):
-        self.failures, self.calls = failures, []
+    def __init__(self, fail=False):
+        self.fail, self.calls = fail, []
 
     def __call__(self, **kwargs):
         self.calls.append(kwargs)
-        if len(self.calls) <= self.failures:
+        if self.fail:
             raise RuntimeError(f"Error building extension {kwargs['name']!r}: hipcc failed")
         return f"/built/{kwargs['name']}.so"
 
@@ -161,7 +166,6 @@ def _extension(ext_root, **kwargs):
 def test_a_build_runs_once_per_process(ext_root, monkeypatch):
     load = _Load()
     monkeypatch.setattr(cpp_extension, "load", load)
-    monkeypatch.setattr(build.time, "sleep", lambda s: None)
     checked = []
     extension = _extension(ext_root, check=checked.append)
     assert extension.unavailable_reason() is None
@@ -171,26 +175,19 @@ def test_a_build_runs_once_per_process(ext_root, monkeypatch):
     assert load.calls[0]["sources"] == extension.stage()
 
 
-def test_a_failed_build_is_retried_once_then_kept_as_the_reason(ext_root, monkeypatch):
-    monkeypatch.setattr(build.time, "sleep", lambda s: None)
-    flaky = _Load(failures=1)
-    monkeypatch.setattr(cpp_extension, "load", flaky)
-    assert _extension(ext_root).unavailable_reason() is None
-    assert len(flaky.calls) == 2
-
-    broken = _Load(failures=5)
+def test_a_failed_build_is_kept_as_the_reason(ext_root, monkeypatch):
+    broken = _Load(fail=True)
     monkeypatch.setattr(cpp_extension, "load", broken)
     extension = _extension(ext_root)
     reason = extension.unavailable_reason()
     assert reason.startswith("RuntimeError: Error building extension") and "hipcc failed" in reason
     with pytest.raises(RuntimeError, match="did not build"):
         extension.load()
-    assert len(broken.calls) == 2, "two attempts, then the failure is kept"
+    assert len(broken.calls) == 1
 
 
 def test_a_check_that_fails_makes_the_build_unavailable(ext_root, monkeypatch):
     monkeypatch.setattr(cpp_extension, "load", _Load())
-    monkeypatch.setattr(build.time, "sleep", lambda s: None)
 
     def missing_op(library):
         raise AttributeError("no op moe_align_block_size")
@@ -221,13 +218,58 @@ def test_hip_runtime_ldflags_reads_the_mapped_library(tmp_path):
     assert hip_runtime_ldflags(str(tmp_path / "missing")) == []
 
 
-@pytest.mark.skipif(not os.path.isdir("/proc"), reason="requires Linux /proc")
-def test_a_lock_nobody_holds_is_removed_and_a_held_one_kept(tmp_path):
-    lock = tmp_path / "lock"
-    lock.write_text("")
-    with open(lock) as held:
-        clear_stale_build_lock(tmp_path)
-        assert lock.exists(), "this process holds it open"
-        assert held.readable()
-    clear_stale_build_lock(tmp_path)
-    assert not lock.exists()
+def test_build_preserves_held_torch_lock(ext_root, monkeypatch):
+    # An unknown lock implementation, even alongside a leftover FileBaton import.
+    monkeypatch.delattr(cpp_extension, "FileLock", raising=False)
+    monkeypatch.setattr(cpp_extension, "FileBaton", FileBaton, raising=False)
+    monkeypatch.setattr(cpp_extension, "_jit_compile", lambda: None)
+    extension = _extension(ext_root)
+    lock = extension.build_dir() / "lock"
+
+    def load(**kwargs):
+        assert not (lock.parent / "mstar_build.lock").exists()
+        assert lock.exists()
+        assert lock.stat().st_ino == inode
+
+    monkeypatch.setattr(cpp_extension, "load", load)
+    with lock.open("a") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        inode = os.fstat(held.fileno()).st_ino
+        extension.load()
+
+
+def test_build_removes_abandoned_baton_under_flock(ext_root, monkeypatch):
+    events = []
+
+    def record(event):
+        with (directory / "mstar_build.lock").open("r") as other, pytest.raises(BlockingIOError):
+            fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        events.append(event)
+
+    extension = _extension(ext_root, check=record)
+    # Older M* checkouts used the unsalted name without taking the flock.
+    monkeypatch.setattr(cpp_extension, "_jit_compile", lambda: None)
+    old = extension.build_dir() / "lock"
+    old.touch()
+    monkeypatch.setattr(cpp_extension, "_jit_compile", lambda: FileBaton)
+    directory = extension.build_dir()
+    baton = directory / "lock"
+    assert baton != old
+    baton.touch()
+    unlink = Path.unlink
+
+    def remove(path, **kwargs):
+        if path == baton:
+            record("unlink")
+        unlink(path, **kwargs)
+
+    def load(**kwargs):
+        assert not baton.exists()
+        record("load")
+        return "module"
+
+    monkeypatch.setattr(Path, "unlink", remove)
+    monkeypatch.setattr(cpp_extension, "load", load)
+    extension.load()
+    assert events == ["unlink", "load", "module"]
+    assert old.exists()

@@ -121,8 +121,10 @@ def test_pack_lays_the_slots_out_as_the_plan_describes():
     slots = torch.tensor([[10, 11, 12], [20, 21, 22], [30, 31, 32]], dtype=torch.int32)
     dst = torch.full((3 * 3 + 1,), -7, dtype=torch.int32)
     sparse_mla._pack(dst, slots, seen["kv"], seen["lens"])
-    # what a row leaves unused lands on the spare last entry
+    # what a row leaves unused lands on the spare last entry as it is: _pack only moves slots,
+    # since an op on them would be kernels more per DSA layer in every decode step's graph
     assert dst[:9].tolist() == [10, 11, 20, 21, 22, 30, -7, -7, -7]
+    assert dst[9].item() in (12, 22, 31, 32)
 
 
 def test_a_plan_short_of_workspace_grows_it_until_the_pool_is_sealed():
@@ -136,9 +138,10 @@ def test_a_plan_short_of_workspace_grows_it_until_the_pool_is_sealed():
     class Wrapper:
         def plan(self, *args):
             have = workspace.tensor.numel()
-            if have < need:
-                raise RuntimeError(f"Buffer overflow when allocating memory for tmp_v with size "
-                                   f"{need} and alignment 16, but only {have} bytes available")
+            if have < need:  # as FlashInfer's MLA wrapper reports it, from each backend it tried
+                raise ValueError("No supported planned MLA backend: "
+                                 f"fa3: fa3 MLA needs {need} float workspace bytes for partial outputs and LSE.; "
+                                 f"fa2: fa2 MLA needs {need} float workspace bytes for partial outputs and LSE.")
 
     def plan():
         sparse_mla._plan(workspace, Wrapper(), torch.zeros(4, dtype=torch.int32), [2, 1], 4, 512,

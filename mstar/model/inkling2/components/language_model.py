@@ -23,7 +23,8 @@ distance bias reaches the read as its two factors, and the read multiplies them 
 from __future__ import annotations
 
 import math
-from typing import NamedTuple
+from collections.abc import Mapping
+from typing import Literal, NamedTuple
 
 import torch
 import torch.nn.functional as F
@@ -31,8 +32,8 @@ from torch import nn
 
 from mstar.engine.state import add_read, at_last_token, positions
 from mstar.model.components.linear import FusedColumnLinear
-from mstar.model.components.moe import FusedExperts, NoAuxTcRouter
 from mstar.model.components.norm import RMSNorm, rms_norm_no_weight
+from mstar.model.inkling2.components.experts import Inkling2Experts
 from mstar.model.inkling2.config import KV_CACHE, SCONV, Inkling2Config
 from mstar.utils.causal_conv1d import causal_conv1d_update
 
@@ -286,7 +287,13 @@ class Inkling2Attention(nn.Module):
 
 
 class Inkling2DecoderLayer(nn.Module):
-    def __init__(self, config: Inkling2Config, layer: int, mix: StateMix):
+    def __init__(
+        self,
+        config: Inkling2Config,
+        layer: int,
+        mix: StateMix,
+        expert_format: Literal["nvfp4", "mxfp8"],
+    ):
         super().__init__()
         c = config
         self.layer = layer
@@ -304,13 +311,11 @@ class Inkling2DecoderLayer(nn.Module):
         self.post_attention_norm = RMSNorm(c.hidden_size, c.rms_norm_eps)
         self.attn_conv = StaticConv(c.hidden_size, c.conv_kernel_size)
         self.mlp_conv = StaticConv(c.hidden_size, c.conv_kernel_size)
-        self.router = NoAuxTcRouter(
-            c.hidden_size, c.num_experts, c.num_experts_per_tok, routed_scaling_factor=c.route_scale,
-            norm_topk_prob=True,
-        )
-        self.experts = FusedExperts(
+        # the router and the routed experts in one: they route the tokens themselves
+        self.experts = Inkling2Experts(
             num_experts=c.num_experts, hidden_size=c.hidden_size, intermediate_size=c.moe_intermediate_size,
-            softcaps=(c.mlp_gate_softcap, c.mlp_up_softcap),
+            top_k=c.num_experts_per_tok, route_scale=c.route_scale,
+            softcaps=(c.mlp_gate_softcap, c.mlp_up_softcap), weight_format=expert_format,
         )
         self.gates = None
         if c.is_loop_layer(layer):
@@ -353,21 +358,23 @@ class Inkling2DecoderLayer(nn.Module):
         if messages is not None:
             m = self.gates["mlp"](m, messages[3])
         m = self.post_attention_norm(m).to(dt)
-        weights, experts, _ = self.router(m)
-        moe = self.experts(m, weights, experts)
+        moe = self.experts(m)
         moe, mlp_state = self.mlp_conv(moe, state["mlp"], step.conv)
         self.sconv.write(visit, k=k_state, v=v_state, attn=attn_state, mlp=mlp_state)
         return (residual + moe.float()).to(dt)
 
 
 class Inkling2TextModel(nn.Module):
-    def __init__(self, config: Inkling2Config):
+    def __init__(self, config: Inkling2Config, expert_formats: Mapping[int, str]):
         super().__init__()
         c = self.config = config
         self.embed_tokens = nn.Embedding(c.vocab_size, c.hidden_size)
         self.embed_norm = RMSNorm(c.hidden_size, c.rms_norm_eps)
         self.state_mix = mix = StateMix()
-        self.layers = nn.ModuleList(Inkling2DecoderLayer(c, layer, mix) for layer in range(c.num_hidden_layers))
+        self.layers = nn.ModuleList(
+            Inkling2DecoderLayer(c, layer, mix, expert_format=expert_formats[layer])
+            for layer in range(c.num_hidden_layers)
+        )
         self.message_input = MessageResidual(c.num_loop_layers, c.hidden_size, mix)
         self.final_input = AttnResidual(c.hidden_size, mix)
         self.norm = RMSNorm(c.hidden_size, c.rms_norm_eps)
@@ -407,10 +414,10 @@ class Inkling2TextModel(nn.Module):
 class Inkling2ForCausalLM(nn.Module):
     """The decoder contract `SampledTokenDecoder` drives: ``embed``, ``forward`` and ``logits``."""
 
-    def __init__(self, config: Inkling2Config):
+    def __init__(self, config: Inkling2Config, expert_formats: Mapping[int, str]):
         super().__init__()
         self.config = config
-        self.model = Inkling2TextModel(config)
+        self.model = Inkling2TextModel(config, expert_formats=expert_formats)
         self.lm_head = nn.Linear(config.hidden_size, config.unpadded_vocab_size, bias=False)
         self.kv = None
 

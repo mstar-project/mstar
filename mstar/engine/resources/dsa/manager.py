@@ -109,6 +109,9 @@ class DSAManager(Resource):
         self._sparse_plans: dict[tuple[str, int, int], sparse_mla.SparseGraphPlan] = {}
         # (walk, capture slot) -> the index buffer its plans share
         self._sparse_indices: dict[tuple[str, int], torch.Tensor] = {}
+        # the pinned zeros every graph plan hands FlashInfer for slots (`SparseGraphPlan`), one
+        # allocation for all of them: at 8192 rows x 2048 slots it is 64 MiB of page-locked memory
+        self._planned_slots: torch.Tensor | None = None
         # an eager step's sparse plans, reused
         self._eager = (sparse_mla.EagerSparsePlans(self._workspaces)
                        if device.type == "cuda" else None)
@@ -158,6 +161,30 @@ class DSAManager(Resource):
                              f"{sparse_mla.MAX_ROWS} rows; cap the node's prefill ladder there")
         for spec in slots:
             self._cg_buffer(spec.bucket, spec.slot)
+        # the pinned slots all graph plans share, at the largest planning bucket's size before
+        # any plan takes a view of them: capture goes by batch size first, so a decode plan
+        # comes before a long one-request prefill would have grown them
+        planned = [spec.num_tokens for spec in slots
+                   if any(self._graph_plans_sparse(walk, spec.num_tokens) for walk in spec.walks)]
+        need = max(planned, default=0) * self._sparse_width
+        if need and (self._planned_slots is None or self._planned_slots.numel() < need):
+            self._planned_slots = torch.zeros(need, dtype=torch.int32, pin_memory=True)
+
+    @property
+    def _sparse_width(self) -> int:
+        """Slots a row's sparse plan attends: its top pools' tokens and its tail."""
+        return self.config.topk + self.config.kpool - 1
+
+    def _graph_selects(self, walk: str, rows: int) -> bool:
+        """Whether a captured step of ``rows`` rows on ``walk`` selects top pools: a decode
+        row may sit anywhere in the serving window, a captured prefill's within its bucket."""
+        return walk != "prefill" or rows > self.config.topk
+
+    def _graph_plans_sparse(self, walk: str, rows: int) -> bool:
+        """Whether that step has a sparse plan (``_graph_plan``): when it selects, and always
+        without ``dense_below_topk``."""
+        return self._device.type == "cuda" and (
+            self._graph_selects(walk, rows) or not self.config.dense_below_topk)
 
     def seal_capture_buffers(self) -> None:
         # a workspace a plan outgrew would move, and a captured graph holds its address
@@ -226,10 +253,11 @@ class DSAManager(Resource):
                 if pos and max(pos) >= rows:
                     raise RuntimeError(f"a captured prefill row sits at {max(pos)}, past its "
                                        f"{rows}-token bucket")
-                max_pools, needs_selection = rows // kpool, rows > topk
+                max_pools = rows // kpool
             else:
-                max_pools, needs_selection = self.kv_rows // kpool, True
-            if (needs_selection or not self.config.dense_below_topk) and self._device.type == "cuda":
+                max_pools = self.kv_rows // kpool
+            needs_selection = self._graph_selects(walk, rows)
+            if self._graph_plans_sparse(walk, rows):
                 sparse_plan = self._graph_plan(walk, step_ctx.slot, rows,
                                                attn_lens(pos, topk, kpool))
         return DSAContext(
@@ -243,7 +271,7 @@ class DSAManager(Resource):
     def _graph_plan(self, walk: str, slot: int, rows: int,
                     lens: list[int]) -> sparse_mla.SparseGraphPlan:
         """The capture slot's sparse plan for ``rows`` rows, re-planned with ``lens``."""
-        width = self.config.topk + self.config.kpool - 1
+        width = self._sparse_width
         key = (walk, slot, rows)
         sparse_plan = self._sparse_plans.get(key)
         if sparse_plan is None:
@@ -253,8 +281,11 @@ class DSAManager(Resource):
                 # plan's spare index entry
                 indices = self._sparse_indices[key[:2]] = torch.zeros(
                     rows * width + 1, dtype=torch.int32, device=self._device)
+            if self._planned_slots is None or self._planned_slots.numel() < rows * width:
+                raise RuntimeError(f"DSA: a graph plan of {rows} rows past the pinned slots "
+                                   "build_accelerator_graph_buffers sized for its buckets")
             sparse_plan = self._sparse_plans[key] = sparse_mla.SparseGraphPlan(
-                rows, width, self._workspaces.get(walk, slot), indices)
+                rows, width, self._workspaces.get(walk, slot), indices, self._planned_slots)
         sparse_plan.plan(lens, self.num_heads, self.kv_lora_rank, self.kpe, self.config.sm_scale)
         return sparse_plan
 

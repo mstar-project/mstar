@@ -48,8 +48,11 @@ def test_the_node_precision_keeps_the_folded_taps_fp32(tmp_path):
     from mstar.model.inkling2.inkling2_model import Inkling2Model
 
     shutil.copy(CONFIG, tmp_path / "config.json")
+    config = Inkling2Config.from_hf(tmp_path)
+    # Inkling 2 Mini's: NVFP4 experts, MXFP8 in the last four layers
+    formats = {layer: "nvfp4" if layer < 20 else "mxfp8" for layer in range(config.num_hidden_layers)}
     with torch.device("meta"):
-        model = Inkling2ForCausalLM(Inkling2Config.from_hf(tmp_path))
+        model = Inkling2ForCausalLM(config, formats)
     apply_precision(model, object.__new__(Inkling2Model).get_node_precision("LLM"))
     folded = {name: b.dtype for name, b in model.named_buffers() if name.endswith(".folded")}
     # every StaticConv: the attention and MoE outputs, and the static k and v
