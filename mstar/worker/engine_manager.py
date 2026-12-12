@@ -9,7 +9,6 @@ from mstar.conductor.request_info import CurrentForwardPassInfo
 from mstar.distributed.base import ShardingConfig, ShardingGroup
 from mstar.distributed.communication import WorkerParallelGroups
 from mstar.engine.accelerator_graph_config import check_token_ladder
-from mstar.engine.chunking import DEFAULT_MIN_CHUNK_TOKENS
 from mstar.engine.engine import Engine
 from mstar.engine.precision import (
     NodePrecision,
@@ -91,19 +90,10 @@ def _split_token_ladders(
     return by_walk, by_region
 
 
-def _unchunkable_nodes(
-    submodules: dict, model: Model, parallel_groups: WorkerParallelGroups,
-) -> frozenset[str]:
-    """Check what a chunked walk must declare, and name the nodes this worker
-    turns chunking off for.
-
-    Reporting row lengths is the model's own declaration, so a walk that
-    chunks without ``get_input_sequence_len`` is refused anywhere. Under TP the
-    leader cuts the chunks and the followers run them off its head. Chunking
-    under SP is not supported yet; refusing there would take SP away from
-    every model that chunks, so those nodes run their prefills whole instead.
-    """
-    off = set()
+def _refuse_unmeasured_chunked_walks(submodules: dict, model: Model) -> None:
+    """Reporting row lengths is the model's own declaration, so a walk that
+    chunks without ``get_input_sequence_len`` is refused anywhere, under SP
+    too, where the worker runs its prefills whole (`ChunkingManagement.configure`)."""
     for (node, walk), policy in model.chunking_policy_of().items():
         submodule = submodules.get(node)
         if submodule is None or not policy.chunkable:
@@ -113,14 +103,6 @@ def _unchunkable_nodes(
                 f"{type(model).__name__}: {node!r} chunks {walk!r} but does not "
                 "report get_input_sequence_len"
             )
-        if parallel_groups.get_joint_group_for_node(node).sp_group.world_size > 1:
-            off.add(node)
-    if off:
-        logger.warning(
-            "chunked prefill is off for %s: not supported under SP yet, so "
-            "their prefills run whole", sorted(off),
-        )
-    return frozenset(off)
 
 def _refuse_split_combined_walks(submodules: dict, model: Model) -> None:
     """A combined walk batches its walks together, so it must not split them by capture key."""
@@ -509,7 +491,7 @@ class EngineManager:
             submodules, specs, model, node_names, side_stream_nodes(model_config["node_groups"]),
             parallel_groups, (device_capability or DeviceCapability.of(device)).is_accelerator,
         )
-        no_chunking = _unchunkable_nodes(submodules, model, parallel_groups)
+        _refuse_unmeasured_chunked_walks(submodules, model)
 
         engine = Engine(
             graph_runtime=graph_runtime,
@@ -532,16 +514,12 @@ class EngineManager:
             region_ladders=region_ladders,
             node_precisions=policies,
         )
-        if not all(isinstance(flag, bool) for flag in override_mixed.values()):
-            raise ValueError(f"can_override_mixed_max_tokens takes node -> true/false, not {override_mixed!r}")
-        engine.set_chunking_policies(model.chunking_policy_of())
-        engine.set_token_budgets(
-            budgets, set(model.get_graph_walk_graphs()),
-            combined_walk_of=model.combined_walk_of(),
-            override_mixed={node for node, flag in override_mixed.items() if flag},
-            no_chunking=no_chunking,
-            min_chunk_tokens=model_config.get("min_chunk_tokens", DEFAULT_MIN_CHUNK_TOKENS),
-        )
+        off = engine.configure_chunking(model, model_config)
+        if off:
+            logger.warning(
+                "chunked prefill is off for %s: not supported under SP yet, so "
+                "their prefills run whole", sorted(off),
+            )
         logger.info("Engine loaded on device %s for nodes %s", device, sorted(node_names))
 
         return cls(

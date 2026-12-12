@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, NamedTuple
 import numpy as np
 import torch
 
-from mstar.engine.resources.attn.config import AttentionSpec, AttnBackend, SpExchange, VerifyBackend
+from mstar.engine.resources.attn.config import AttentionSpec, AttnBackend, PrefillBackend, SpExchange, VerifyBackend
 from mstar.engine.resources.attn.workspace import WorkspacePool
 from mstar.engine.resources.attn.wrappers import (
     FlashInferDecodeWrapper,
@@ -207,6 +207,17 @@ def refuse_kernel_dtype(dtype: torch.dtype, backend: AttnBackend, resource_key: 
         )
 
 
+def vllm_decode_geometry_refusal(device: torch.device, head_dim: int, dtype: torch.dtype) -> str | None:
+    """The device and pages vLLM's decode launch takes, for a draft block as for a read with a bias."""
+    if current_platform.cuda_capability(device) is None:
+        return "vLLM's decode kernels run on NVIDIA GPUs"
+    if dtype is not torch.bfloat16:
+        return f"vLLM's decode kernels read bf16 pages, not {dtype}"
+    if head_dim != 128:
+        return f"vLLM's decode kernels are checked at head_dim 128, not {head_dim}"
+    return None
+
+
 class AttentionManager(AttentionResource):
     prefix_skip_safe = True
     # its spec's key, set by `build`, for a refusal that names the attention to change
@@ -327,7 +338,8 @@ class AttentionManager(AttentionResource):
     def _refuse_unread(spec: AttentionSpec, backend: AttnBackend) -> None:
         """A backend that ignores ``sliding_window``, ``sm_scale``, ``hide_last``, ``position_bias``
         or ``sinks`` would attend with the wrong mask, scale or scores, and one that ignores
-        ``verify_backend`` would run a kernel the deployment didn't name; refuse the spec instead."""
+        ``verify_backend`` or ``prefill_backend`` would run a kernel the deployment didn't name; refuse
+        the spec instead."""
         reads_scale = (AttnBackend.FLASHINFER, AttnBackend.FLASHINFER_MLA, AttnBackend.REL_BIAS)
         reads_bias = (AttnBackend.REL_BIAS,)
         for name, set_, readers in (
@@ -335,6 +347,7 @@ class AttentionManager(AttentionResource):
             ("sm_scale", spec.config.sm_scale is not None, reads_scale),
             ("hide_last", bool(spec.config.hide_last), (AttnBackend.FLASHINFER,)),
             ("verify_backend", spec.config.verify_backend is not VerifyBackend.AUTO, (AttnBackend.FLASHINFER,)),
+            ("prefill_backend", spec.config.prefill_backend is not PrefillBackend.AUTO, reads_bias),
             ("position_bias", spec.config.position_bias is not None, reads_bias),
             ("sinks", spec.config.sinks, reads_bias),
         ):
@@ -361,9 +374,7 @@ class AttentionManager(AttentionResource):
 
     @classmethod
     def _build_backend(cls, spec: AttentionSpec, info: EngineResourceInfo):
-        if spec.config.backend is AttnBackend.REL_BIAS or (
-            spec.config.backend is AttnBackend.AUTO and (spec.config.position_bias is not None or spec.config.sinks)
-        ):
+        if spec.runs_rel_bias:
             return cls._build_rel_bias(spec, info)
         window = spec.config.sliding_window
         if spec.config.backend is not AttnBackend.AUTO:
@@ -515,6 +526,9 @@ class AttentionManager(AttentionResource):
                 hide_last=spec.config.hide_last,
                 verify_span=spec.config.verify_span,
                 verify_backend=spec.config.verify_backend,
+                block_queries=spec.config.block_queries,
+                # A draft launch reads the pool's pages even where the attention overrides its own dtype.
+                node_dtype=info.compute_dtype,
                 **flashinfer_kwargs(
                     kv_config, flashinfer_backend, spec.config.decode_tensor_cores,
                 ),
@@ -572,14 +586,16 @@ class AttentionManager(AttentionResource):
     @classmethod
     def _build_rel_bias(cls, spec: AttentionSpec, info: EngineResourceInfo):
         """`AttnBackend.REL_BIAS`, which AUTO is for an attention that declares a distance bias or
-        sinks: the one backend whose kernel takes them, on any accelerator Triton runs on."""
+        sinks: the one backend whose kernels take them, on NVIDIA GPUs (`rel_bias`)."""
         kv_config = info.dependency(spec.config.kv_cache).config
-        if not isinstance(kv_config, PagedKVConfig) or kv_config.layout is not KVLayout.NHD:
-            raise TypeError(f"attention backend 'rel_bias' reads a paged NHD pool, and KV resource "
-                            f"{spec.config.kv_cache!r} holds a {type(kv_config).__name__}")
+        paged = isinstance(kv_config, PagedKVConfig)
+        if not paged or kv_config.layout is not KVLayout.INTERLEAVED:
+            held = f"layout {kv_config.layout.value}" if paged else type(kv_config).__name__
+            raise TypeError(f"attention backend 'rel_bias' reads a paged pool of interleaved keys and values, which "
+                            f"`derive_kv_groups` lays out for it, and KV resource {spec.config.kv_cache!r} holds a "
+                            f"{held}")
+        # the GPU, the head size and the dtype each kernel takes are refused as the kernels resolve, below
         refused = [name for name, set_ in (
-            (f"head_dim {kv_config.head_dim} (its kernel tiles 64, 128 or 256)",
-             kv_config.head_dim not in (64, 128, 256)),
             ("splits", bool(spec.config.splits)),
             ("decode_fmha", spec.config.decode_fmha),
             ("hide_last (a DraftBlock read)", bool(spec.config.hide_last)),
@@ -591,20 +607,35 @@ class AttentionManager(AttentionResource):
             raise ValueError(f"attention {spec.resource_key!r} runs the rel_bias backend, which takes none of: "
                              f"{', '.join(refused)}")
         kv_config.shard(info.head_shards)
-        dtype = cls._planned_dtype(spec, info, kv_config)
-        refuse_kernel_dtype(dtype, AttnBackend.REL_BIAS, spec.resource_key, info.device)
-        from mstar.engine.resources.attn.rel_bias import RelBiasAttentionManager
+        refuse_kernel_dtype(cls._planned_dtype(spec, info, kv_config), AttnBackend.REL_BIAS, spec.resource_key,
+                            info.device)
+        from mstar.engine.resources.attn.rel_bias import (
+            RelBiasAttentionManager,
+            resolve_decode_kernel,
+            resolve_prefill_backend,
+        )
 
+        # the kernels read the pages in the pool's dtype, as the KV resource stores them, whatever the attention
+        # declares; a query in another dtype is cast to it
+        pages = info.resolve_dtype(kv_config.dtype, spec.config.kv_cache)
+        geometry = (info.device, kv_config.head_dim, pages, spec.config.position_bias, spec.config.sliding_window)
+        group = kv_config.num_qo_heads // kv_config.num_kv_heads
+        fa4 = resolve_prefill_backend(spec.config.prefill_backend, spec.resource_key, *geometry, group)
+        decode = resolve_decode_kernel(spec.resource_key, *geometry, spec.config.sinks, spec.config.output_gate)
         return RelBiasAttentionManager(
             kv_cache=spec.config.kv_cache,
             device=info.device,
-            dtype=dtype,
+            dtype=pages,
             kv_config=kv_config,
             position_bias=spec.config.position_bias,
             sinks=spec.config.sinks,
+            output_gate=spec.config.output_gate,
             sliding_window=spec.config.sliding_window,
             layers=spec.config.layers,
             sm_scale=spec.config.sm_scale,
+            verify_span=spec.config.verify_span,
+            fa4=fa4,
+            decode=decode,
         )
 
     @property
@@ -640,6 +671,11 @@ class AttentionManager(AttentionResource):
     def qo_indptr_buf(self, label: str = "main") -> torch.Tensor | None:
         """The current plan's query offsets per request, for backends that plan them."""
         raise NotImplementedError(f"{type(self).__name__} plans no query offsets (qo_indptr_buf)")
+
+    def read_rows(self, label: str) -> tuple[torch.Tensor, torch.Tensor]:
+        """The current plan's query offsets and each row's key count as the kernel attends them, for a read whose
+        arguments the model lays out by row (`Attend.position_bias`)."""
+        raise NotImplementedError(f"{type(self).__name__} exposes no rows (read_rows); position_bias runs on rel_bias")
 
     # Eager as a whole: a break inside it leaves a compiled frame that holds the
     # bucket's static token count beside its row count, which captured forwards

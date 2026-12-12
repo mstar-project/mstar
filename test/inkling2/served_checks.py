@@ -10,7 +10,7 @@ Negative controls: the output must leave the reference's greedy runs with the lo
 distance bias off within ``CONTROL_STEPS`` tokens (the oracle leaves them within 3 to 8).
 
 Contract: streamed text equals non-streamed; two identical requests return the same text; ``max_output_tokens``
-of 1 and 2 return exactly that many tokens; malformed ``model_kwargs`` and a ``reasoning_effort`` the chat template
+of 1 and 2 return exactly that many tokens; malformed ``model_kwargs`` and a ``reasoning_effort`` the prompt
 refuses are each a 400, and the server answers normally afterwards; ``reasoning_effort`` sent in
 ``chat_template_kwargs`` acts as the top-level one; a stream cancelled mid-reply leaves it healthy.
 
@@ -126,7 +126,7 @@ def main() -> int:
                         timeout=60)
     if bad.status_code != 400:
         fails.append(f"a malformed model_kwargs returned {bad.status_code}, not 400")
-    # a value only the model's chat template refuses
+    # a value only the model's prompt refuses
     for effort in ("bogus", 1.5):
         bad = requests.post(f"{BASE}/generate", timeout=60, data={
             "text": sky, "streaming": "false", "model_kwargs": json.dumps({"reasoning_effort": effort})})

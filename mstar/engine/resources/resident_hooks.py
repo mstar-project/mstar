@@ -1,9 +1,13 @@
 """What a resource overrides to take part in resident planning (`resident.py`)."""
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
+from types import MappingProxyType
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    import numpy as np
+
     # `resident.py` imports `Resource`, which inherits from here
     from mstar.engine.resources.resident import (
         CapturedResidentStep,
@@ -39,11 +43,11 @@ class ResidentHooks:
         for one that reads it on a kernel taking whole blocks, else 1."""
         return 1
 
-    def resident_held(self) -> frozenset[int]:
-        """The requests whose rows hold state the host can't write back yet: a verify step's correction this
-        resource holds, not yet applied, so only the device's table knows the row's length. Such a row keeps its
-        slot, and a rewrite of it leaves that state as it is (`ResidentWrites.held`)."""
-        return frozenset()
+    def resident_held(self) -> Mapping[int, frozenset[str]]:
+        """The requests and stream labels with unapplied verify corrections, for the planner's length checks
+        (`ResidentWrites.held`). Only a resident replay needs its slot preserved until the correction applies
+        (`ResidentPlanner._displace`)."""
+        return MappingProxyType({})
 
     def bind_resident(self, planner: ResidentPlanner, key: str) -> None:
         """Declare this resource's tables on the node's planner, once, at load.
@@ -51,10 +55,19 @@ class ResidentHooks:
         stream (`ResidentWrites.streams`, `CapturedResidentStep.streams`)."""
         return
 
-    def resident_row(self, rid: int, slot: int, row: list[int], writes: ResidentWrites) -> None:
-        """Set this resource's cells of ``rid``'s row: it is new or stale. ``row``
-        has the planner's narrow columns; the owner of a wide table queues its
-        used cells as a run of their own (`ResidentWrites.run`)."""
+    def resident_rows(
+        self, rids: Sequence[int], slots: np.ndarray, rows: np.ndarray, writes: ResidentWrites,
+    ) -> None:
+        """Set this resource's narrow cells of the rows of ``rids`` (at ``slots``) from the host's state: something
+        may have changed them other than the rows' resident steps, or they are new to their slots. ``rows`` holds the
+        planner's narrow cells of each as the device has them, a row of the array a request, and the planner writes
+        the ones that differ (`ResidentPlanner._sync`). The owner of a wide table brings that table's columns up
+        itself, from what it keeps of them."""
+        return
+
+    def resident_vacate(self, slot: int) -> None:
+        """``slot`` now stands for another request: forget what this resource keeps of its old tenant's row beyond
+        the planner's narrow cells, whose values the planner compares as they are."""
         return
 
     def resident_stage(self, plan: ResidentPlan) -> None:

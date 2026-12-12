@@ -1982,38 +1982,40 @@ class GlmChatAdapter(TextChatAdapter):
 
 
 class InklingChatAdapter(TextChatAdapter):
-    """Inkling 2: the messages with their roles, past reasoning and calls, and ``tools``, go to the checkpoint's
-    chat template; the reply comes back with ``reasoning_content`` and ``tool_calls`` split out, as vLLM's and
-    SGLang's ``inkling`` parsers split it (`inkling_chat`).
+    """Inkling 2: the messages with their roles, past reasoning and calls, and the tool fields go to the model's
+    prompt (`inkling2.prompt`); the reply comes back with ``reasoning_content`` and ``tool_calls`` split out, as
+    vLLM's and SGLang's ``inkling`` parsers split it (`inkling_chat`).
 
-    ``tool_choice`` is ``"auto"`` (default), ``"none"`` (the tools stay out of the prompt), ``"required"`` over
-    one tool or a named function. With no grammar the prompt forces the call: the reply opens with the call's
-    header and its payload up to the arguments (`inkling_chat.forced_prefix`), as GLM's forced calls open.
-    ``"required"`` over several tools is a 400, since the model would name the function and could name one not
-    offered. ``parallel_tool_calls: false`` ends the request at the end of its first call, as does a named
-    function. ``reasoning_effort`` reaches the template as on the text chat, top level or in
-    ``chat_template_kwargs``.
+    ``tool_choice`` is ``"auto"`` (default), ``"none"`` (the request's tools stay out of the prompt),
+    ``"required"`` or a named function, which the prompt asks for in the reference's words, the named function
+    the only tool it declares. No grammar holds the reply to it, as on vLLM (SGLang can hold it with a
+    structural tag), so a client may get:
+
+    - no call: the reply is text, with ``finish_reason: "stop"``;
+    - under a named function, a call to another function, passed on as the model wrote it;
+    - under ``"required"``, several calls, unless ``parallel_tool_calls`` is false.
+
+    ``parallel_tool_calls: false`` ends the request at the end of its first call, as does a named function, so a
+    second call drops. ``reasoning_effort`` reaches the prompt as on the text chat, top level or in
+    ``chat_template_kwargs``. ``stop`` ends the answer at a stop string, as on GLM's chat.
     """
 
     serves_tool_calls = True
+    serves_stop_strings = True
 
     def chat_to_request(
         self, req: ChatCompletionRequest, upload_dir: Path, limits: ChatLimits | None = None,
     ) -> SubmitArgs:
-        # flatten_messages refuses a tool turn; the template takes each turn's role from the messages below, so
+        # flatten_messages refuses a tool turn; the prompt takes each turn's role from the messages below, so
         # the base checks read a tool result as user text
         checked = req.model_copy(update={"messages": [
             m.model_copy(update={"role": "user"}) if m.role == "tool" else m for m in req.messages
         ]})
         args = super().chat_to_request(checked, upload_dir, limits)
         mk = args.model_kwargs
-        tools, forced = self._options(mk)
-        mk["messages"] = glm_chat.template_messages(req.messages)
-        if tools:
-            mk["tools"] = tools
-        glm_chat.check_numbers([mk["messages"], tools])
-        if forced is not None:
-            mk["reply_prefix"] = inkling_chat.forced_prefix(forced)
+        self._tool_fields(mk)
+        mk["messages"] = glm_chat.template_messages(req.messages, developer="developer")
+        glm_chat.check_numbers([mk["messages"], mk.get("tools")])
         return args
 
     def make_output_parser(self, req: ChatCompletionRequest) -> inkling_chat.InklingReplyParser:
@@ -2022,14 +2024,15 @@ class InklingChatAdapter(TextChatAdapter):
         single_call = mk.get("parallel_tool_calls") is False or isinstance(mk.get("tool_choice"), dict)
         # tools sent with tool_choice none: a call the model writes anyway drops, as vLLM drops it
         calls = not (mk.get("tool_choice") == "none" and mk.get("tools"))
-        _, forced = self._options(mk)
-        return inkling_chat.InklingReplyParser(forced_call=forced, single_call=single_call, calls=calls)
+        return inkling_chat.InklingReplyParser(single_call=single_call, calls=calls)
 
-    def _options(self, mk: dict) -> tuple[list | None, str | None]:
-        """Takes ``tools`` and ``tool_choice`` out of ``mk``; the second is the function a forced
-        ``tool_choice`` opens the reply's call to."""
+    def _tool_fields(self, mk: dict) -> None:
+        """Refuses tool fields of a shape the prompt can't serve, and leaves in ``mk`` what changes the prompt:
+        unless ``tool_choice`` is ``"none"``, the tools, a ``tool_choice`` of ``"required"`` or a named function,
+        and ``parallel_tool_calls: false``. What a choice needs of the tools declared, which a developer message
+        adds to, the prompt checks (`inkling2.prompt`)."""
         if "reply_prefix" in mk:
-            raise ValueError("reply_prefix is not served; tool_choice sets what the reply opens with")
+            raise ValueError("reply_prefix is not served")
         functions, function_call = mk.pop("functions", None), mk.pop("function_call", None)
         if functions not in (None, []) or function_call not in (None, "none", "auto"):
             raise ValueError("functions and function_call are not served; send tools and tool_choice")
@@ -2037,27 +2040,22 @@ class InklingChatAdapter(TextChatAdapter):
         if parallel is not None and not isinstance(parallel, bool):
             raise ValueError(f"parallel_tool_calls must be a boolean, got {parallel!r}")
         tools = mk.pop("tools", None) or None
+        if tools is not None:
+            glm_chat.tool_parameters(tools)
         choice = mk.pop("tool_choice", None)
-        names = list(glm_chat.tool_parameters(tools)) if tools is not None else []
-        forced = None
-        if choice == "none":
-            tools = None
-        elif choice == "required" or isinstance(choice, dict):
-            if not names:
-                raise ValueError(f"tool_choice {choice!r} needs tools")
-            if choice == "required":
-                if len(names) > 1:
-                    raise ValueError(_REQUIRED_OVER_SEVERAL)
-                forced = names[0]
-            else:
-                fn = choice.get("function")
-                forced = fn.get("name") if choice.get("type") == "function" and isinstance(fn, dict) else None
-                if forced not in names:
-                    raise ValueError(f"tool_choice {choice!r} names no function in tools {names}")
-        elif choice not in (None, "auto"):
+        fn = choice.get("function") if isinstance(choice, dict) and choice.get("type") == "function" else None
+        named = isinstance(fn, dict) and isinstance(fn.get("name"), str)
+        if choice not in (None, "auto", "none", "required") and not named:
             raise ValueError(f"tool_choice takes 'auto', 'none', 'required' or "
                              f"{{'type': 'function', 'function': {{'name': ...}}}}; got {choice!r}")
-        return tools, forced
+        if choice == "none":
+            return
+        if tools is not None:
+            mk["tools"] = tools
+        if choice == "required" or named:
+            mk["tool_choice"] = choice
+        if parallel is False:
+            mk["parallel_tool_calls"] = False
 
 
 class OmnilingualASRAdapter(OpenAIAdapter):

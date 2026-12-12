@@ -8,6 +8,7 @@ a linear-attention resource is the wrapper planned against it.
 from __future__ import annotations
 
 import logging
+import math
 import threading
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
@@ -47,6 +48,8 @@ from mstar.engine.resources.step import (
 from mstar.utils.h2d import H2DMirror, PinnedStager
 
 if TYPE_CHECKING:
+    import numpy as np
+
     from mstar.engine.resources.kv.manager import KVManager
     from mstar.engine.resources.resident import (
         CapturedResidentStep,
@@ -141,6 +144,11 @@ class RecurrentAddressing:
     # keeps no snapshots.
     snapshots: Sequence[SnapshotTarget] = ()
     snapshot_every: int = 0
+    # Where the model's kernels write the snapshots themselves (`RecurrentStateConfig.caller_snapshots`): `snapshots`
+    # on the device, (2 * rows, 3) int32, each a row, the tokens into the row a snapshot ends after and its slot, the
+    # rest (0, 0, the sink), at most two a row (`_admit_prefix`). A captured step's buffer, which each replay's plan
+    # refills. None on any other pool.
+    snapshot_rows: torch.Tensor | None = None
     # scatter_'s int64 copy of slot_indices, keyed by whether a graph capture made it
     scatter_index: dict[bool, torch.Tensor] = field(default_factory=dict, compare=False, repr=False)
 
@@ -242,9 +250,9 @@ class RecurrentStatePool(Resource):
         self._cg_max_bs = 0
         self._cg_max_tokens = 0
         self._cg_addressing: dict[CGSlotKey, RecurrentAddressing] = {}
-        # (slot_indices, has_state) mirrors per captured buffer: a steady batch
-        # addresses the same slots every step, so its copies are skipped
-        self._cg_mirrors: dict[CGSlotKey, tuple[H2DMirror, H2DMirror]] = {}
+        # (slot_indices, has_state, snapshot_rows) mirrors per captured buffer: a
+        # steady batch addresses the same slots every step, so its copies are skipped
+        self._cg_mirrors: dict[CGSlotKey, tuple[H2DMirror, H2DMirror, H2DMirror]] = {}
         # copy-only H2D for the addressing, see `_build_addressing`
         self._index_stager = PinnedStager(torch.int32)
         self._state_stager = PinnedStager(torch.bool)
@@ -259,11 +267,14 @@ class RecurrentStatePool(Resource):
 
         # Snapshots:
         # `_kv` is the KV cache whose page keys name them, None while they are off.
+        # `_grid` is the tokens between them: the least common multiple of `_kv`'s pages and every peer's
+        #   (`RecurrentStateConfig.kv_peers`), where the length a hit agrees on ends a page of each.
         # `_snap_meta` maps a filed slot to its key and whether it is a decode snapshot (a reply's),
         # least recently filed or restored first. Eviction takes a reply's first.
         # `_snap_refs` counts the leases and restores holding a slot, which eviction skips.
         # `filed` counts the snapshots ever filed, which can lower what a request waiting for KV pages needs.
         self._kv: KVManager | None = None
+        self._grid = 0
         self.filed = 0
         first = config.max_slots
         self._snap_free = list(reversed(range(first, first + config.prefix_slots)))
@@ -294,10 +305,12 @@ class RecurrentStatePool(Resource):
         # whether it checkpoints into one buffer sized by the largest captured bucket, which
         # bounds the checkpoints a step can write; the blocks it fills, the only ones a
         # snapshot holds; and the chunk its snapshots end on, which a KV page must be a
-        # multiple of.
-        self._buffered_checkpoints = True
+        # multiple of. Kernels the model runs on the blocks (`caller_snapshots`) write each
+        # snapshot themselves, every page, at the targets each step's addressing stages.
+        self._buffered_checkpoints = not config.caller_snapshots
         self._snapshot_blocks = tuple(self._blocks)
         self._snapshot_chunk = 1
+        self._caller_snapshots = config.caller_snapshots and bool(config.prefix_slots)
         # (count, hash) of the snapshot slots taken, for a TP follower to check against rank 0's
         self._trail = (0, 0) if _DEBUG_ASSERTS and world_size > 1 and config.prefix_slots else None
 
@@ -566,7 +579,7 @@ class RecurrentStatePool(Resource):
         if ctx.capture:
             return ADMIT_OK
         slots = self._slots
-        page = self._kv.config.tokens_per_page if self._kv is not None else 0
+        page = self._grid if self._kv is not None else 0
         every: dict[str, int] = {}
         # one critical section for the batch, not one per row
         with self._lock:
@@ -760,14 +773,14 @@ class RecurrentStatePool(Resource):
                 self._forget_taken(ctx.is_real_row)
             if self._admit_restores or self._admit_snaps:
                 self._forget_prefix_admit(lambda key: ctx.is_real_row(key[0]))
-            # A row too short to checkpoint that ends on a page (a decode step) is saved here, after its
+            # A row too short to checkpoint that ends on the snapshot grid (a decode step) is saved here, after its
             # forward, where the KV cache keys its walk: elsewhere no key would ever file it, and it would
             # take a slot from a prefill's snapshot. At one rank only: above one, rank 0 leases the next
             # step's snapshots while this commit runs (`Engine.unserved_len`) and a follower adopts them
             # before or after its own, so a slot evicted for here could differ between the ranks. There
             # only admit takes snapshot slots, with every rank holding the same leases, and no growth
             # walk is keyed (`KVManager.enable_prefix_cache`).
-            page = self._kv.config.tokens_per_page if self._kv is not None and self._world_size == 1 else 0
+            page = self._grid if self._kv is not None and self._world_size == 1 else 0
             slots, is_pad, repeats = self._slots, ctx.is_padding_row, ctx.repeats
             for segment in step.segments or ():
                 if segment.span <= 0 or is_pad(segment.request_id):
@@ -826,16 +839,19 @@ class RecurrentStatePool(Resource):
 
     def bind_dependencies(self, resources: Mapping[str, Resource]) -> None:
         if self.config.kv_cache in resources:
-            self.bind_kv(resources[self.config.kv_cache])
+            self.bind_kv(resources[self.config.kv_cache], [resources[key] for key in self.config.kv_peers])
 
     def keyed_walks(self, label: str) -> frozenset[str]:
         """The walks the KV cache keys under ``label``, none while snapshots are off."""
         return self._kv.keyed_walks(label) if self._kv is not None else frozenset()
 
-    def bind_kv(self, kv: "KVManager") -> None:
-        """Key snapshots by the page chains of ``kv``, the cache `config.kv_cache` names.
-        A pool with no snapshot slots keys none."""
+    def bind_kv(self, kv: "KVManager", peers: Sequence["KVManager"] = ()) -> None:
+        """Key snapshots by the page chains of ``kv``, the cache `config.kv_cache` names, and place them where a hit
+        on it and on each of ``peers`` (`config.kv_peers`) can end: a boundary of every group's pages in each
+        (`KVManager.hit_unit`), which is its page unless it keeps windows in pages of other sizes. A pool with no
+        snapshot slots keys none."""
         self._kv = kv if self.config.prefix_slots else None
+        self._grid = math.lcm(kv.hit_unit, *(peer.hit_unit for peer in peers))
         if self._kv is not None:
             kv.bind_snapshots(self)
         self._check_snapshot_chunk()
@@ -875,9 +891,15 @@ class RecurrentStatePool(Resource):
 
     @property
     def chunk_alignment(self) -> int:
-        """A page while snapshots are kept: checkpoints fall every page from a segment's
-        start, so only a chunk that starts on a page can keep its boundaries."""
-        return self._kv.config.tokens_per_page if self._kv is not None else 1
+        """The snapshot grid while snapshots are kept: checkpoints fall every grid step from a
+        segment's start, so only a chunk that starts on the grid can keep its boundaries."""
+        return self._grid if self._kv is not None else 1
+
+    def aligns_chunks(self, rid: str) -> bool:
+        """Only for a request the KV cache keys, whose probe has run (`resolve_cached_prefix`): no
+        other keeps a snapshot at a chunk end."""
+        with self._lock:
+            return any((rid, label) in self._keyed for label in self.config.labels)
 
     def fingerprint(self) -> bytes:
         """The blocks' shapes and dtypes. The state's dtype changes what the
@@ -1068,17 +1090,17 @@ class RecurrentStatePool(Resource):
             del self._snap_refs[snap]
 
     def _checkpoint_every(self, segments: list[Segment], ctx: StepContext) -> int:
-        """The checkpoint interval of a step over ``segments``: a page, or for a
-        step past the largest captured bucket the smallest page multiple whose
+        """The checkpoint interval of a step over ``segments``: the snapshot grid, or for
+        a step past the largest captured bucket the smallest grid multiple whose
         checkpoints fit that bucket's buffer, which an eager step writes too."""
-        page = self._kv.config.tokens_per_page
+        grid = self._grid
         if not self._cg_max_tokens or not self._buffered_checkpoints:
-            return page
+            return grid
         spans = [seg.span for seg in segments if seg.span > 0 and not ctx.is_padding_row(seg.request_id)]
-        rows = checkpoint_rows(self._cg_max_tokens, self._cg_max_bs, page)
-        every = page
+        rows = checkpoint_rows(self._cg_max_tokens, self._cg_max_bs, grid)
+        every = grid
         while sum(span // every for span in spans) > rows:
-            every += page
+            every += grid
         return every
 
     def _admit_prefix(
@@ -1088,13 +1110,13 @@ class RecurrentStatePool(Resource):
         snapshot slots for the boundaries a prefill row keeps: the row's last
         boundary, and the KV hit's last boundary when the hit runs past the
         restored length, both on the step's checkpoint interval ``every``. A
-        later chunk of a prompt keeps its last boundary too, when it starts on a
-        page (`chunk_alignment`); a decode row keeps none here. A prompt's last
+        later chunk of a prompt keeps its last boundary too, when it starts on the
+        snapshot grid (`chunk_alignment`); a decode row keeps none here. A prompt's last
         boundary is before its last token, which a resend of it runs again; a
         chunk with more of its prompt to come (``mid_prefill``) keeps its own end.
         A pre-plan stages only an unprepared speculative step, which takes
         neither, and `clear_preplan` gives nothing back."""
-        page = self._kv.config.tokens_per_page
+        page = self._grid
         with self._lock:
             start = hit = 0
             lease = self._leases.get(rid)
@@ -1107,7 +1129,7 @@ class RecurrentStatePool(Resource):
                     self._admit_restores.append((rid, label))
                     start = lease.tokens
             elif self._slots[rid][label].has_state:
-                # a later chunk: its checkpoints sit on pages only from a page
+                # a later chunk: its checkpoints sit on the grid only from a grid point
                 start = self._slots[rid][label].tokens
                 if preplan or start % page:
                     return
@@ -1382,6 +1404,12 @@ class RecurrentStatePool(Resource):
         self._state_stager.copy_(
             target.has_state, has_state, pad_value=False, mirror=mirrors[1],
         )
+        if target.snapshot_rows is not None:
+            # padded with zeros, row 0 and offset 0 into the sink (SINK_SLOT), which no real row reads
+            self._index_stager.copy_(
+                target.snapshot_rows, [v for snap in snapshots for v in snap], pad_value=SINK_SLOT,
+                mirror=mirrors[2],
+            )
         return RecurrentAddressing(
             slot_indices=target.slot_indices,
             has_state=target.has_state,
@@ -1394,13 +1422,14 @@ class RecurrentStatePool(Resource):
             snapshots=snapshots,
             snapshot_every=(
                 self._checkpoint_every(segments, ctx) if snapshots
-                else self._kv.config.tokens_per_page if self._kv is not None else 0
+                else self._grid if self._kv is not None else 0
             ),
+            snapshot_rows=target.snapshot_rows,
         )
 
     def _addressing_buffers(
         self, label: str, ctx: StepContext, num_rows: int,
-    ) -> tuple[RecurrentAddressing, tuple[H2DMirror | None, H2DMirror | None]]:
+    ) -> tuple[RecurrentAddressing, tuple[H2DMirror | None, ...]]:
         """The buffers this step fills, and their mirrors (captured buffers only).
 
         Under capture they are static per (bucket, slot, label) and sized to the
@@ -1411,14 +1440,14 @@ class RecurrentStatePool(Resource):
             buf = self._eager_addressing.get(label)
             if buf is None or buf.slot_indices.numel() < num_rows:
                 buf = self._eager_addressing[label] = self._new_buffers(num_rows)
-            return buf, (None, None)
+            return buf, (None, None, None)
 
         key = CGSlotKey(bucket=lease.bucket, slot=lease.slot, label=label)
         buf = self._cg_addressing.get(key)
         if buf is None:
             size = max(self._cg_max_bs, lease.bucket.bs, num_rows)
             buf = self._cg_addressing[key] = self._new_buffers(size)
-            self._cg_mirrors[key] = (H2DMirror(), H2DMirror())
+            self._cg_mirrors[key] = (H2DMirror(), H2DMirror(), H2DMirror())
         assert buf.slot_indices.numel() >= num_rows, (
             f"recurrent addressing for {key} holds "
             f"{buf.slot_indices.numel()} rows but this step planned {num_rows}"
@@ -1432,6 +1461,9 @@ class RecurrentStatePool(Resource):
             ),
             has_state=torch.zeros(size, dtype=torch.bool, device=self._device),
             num_rows=0,
+            snapshot_rows=(
+                torch.zeros((2 * size, 3), dtype=torch.int32, device=self._device) if self._caller_snapshots else None
+            ),
         )
 
     def addressing(self, label: str = "main") -> RecurrentAddressing:
@@ -1449,17 +1481,19 @@ class RecurrentStatePool(Resource):
 
     def max_repeats(self, step, ctx) -> int:
         """A row's state is updated in place, at its slot. While prefix snapshots
-        are on, a run ends on each keyed row's next page boundary, where commit
-        snapshots it: a replay can't stop to copy the state mid-run."""
+        are on, a run ends on the next snapshot grid point of each keyed row whose walk
+        the KV cache keys, where commit snapshots it: a replay can't stop to copy
+        the state mid-run. Keys that stop at the prompt (a verify step's) cut none."""
         if self._kv is None:
             return ANY_REPEATS
-        page = self._kv.config.tokens_per_page
+        page = self._grid
         room = ANY_REPEATS
         with self._lock:
             for segment in step.segments or ():
                 labels = self._slots.get(segment.request_id)
                 slot = labels.get(segment.label) if labels else None
-                if slot is not None and (segment.request_id, segment.label) in self._keyed:
+                if (slot is not None and (segment.request_id, segment.label) in self._keyed
+                        and ctx.walk_of(segment.request_id) in self.keyed_walks(segment.label)):
                     room = min(room, page - slot.tokens % page)
         return room
 
@@ -1475,8 +1509,9 @@ class RecurrentStatePool(Resource):
         self._resident_key = key
         self._resident_table = planner.table()
 
-    def resident_row(self, rid: int, slot: int, row: list[int], writes: "ResidentWrites") -> None:
-        row[self._resident_table.col] = self._slots[rid][writes.streams[self._resident_key].label].index
+    def resident_rows(self, rids: Sequence[int], slots: np.ndarray, rows: np.ndarray, writes: ResidentWrites) -> None:
+        label, held = writes.streams[self._resident_key].label, self._slots
+        rows[:, self._resident_table.col] = [held[rid][label].index for rid in rids]
 
     def resident_gather(self, step: "CapturedResidentStep") -> None:
         stream = step.streams[self._resident_key]

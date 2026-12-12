@@ -24,7 +24,7 @@ from mstar.engine.engine import _common_dtype
 from mstar.engine.resources import BlockCausalAttentionSpec
 from mstar.engine.resources.attn.config import AttentionConfig, AttentionSpec, AttentionStep
 from mstar.engine.resources.base import EngineResourceInfo, build_resource
-from mstar.engine.resources.kv.config import KVSpec, KVStep, PagedKVConfig, opening_prefix_caches
+from mstar.engine.resources.kv.config import KVLayout, KVSpec, KVStep, PagedKVConfig, opening_prefix_caches
 from mstar.engine.resources.position.config import PositionConfig, PositionSpec, PositionStep
 from mstar.engine.resources.recurrent.config import (
     RecurrentBlockConfig,
@@ -220,6 +220,18 @@ def test_the_flow_pool_opens_no_prefix_index():
     nodes = dict.fromkeys({node for spec in specs for node in spec.nodes}, 1)
     assert opening_prefix_caches(specs, nodes, checkpoint_named=True) == frozenset(), "a pool would open its index"
     assert model.checkpoint_path() is None, "and with no checkpoint named, an unsalted pool keeps none of its own"
+
+
+def test_a_deployment_cannot_move_the_flow_attention_off_flashinfer():
+    """The flow's block-causal attention runs on FlashInfer alone, which reads its pool's keys and values apart: a
+    deployment that names it the rel_bias backend is refused at load, and the pool keeps the layout FlashInfer
+    reads rather than the one of a backend its builder never runs."""
+    specs = enabled_resources(_bare(CosyVoice3Model, config=CosyVoice3Config()), {}, StateSetup())
+    with pytest.raises(ValueError, match=f"resource '{FLOW_ATTN}': block-causal attention runs on flashinfer, not "
+                                         "rel_bias"):
+        apply_yaml_overrides(specs, {"resources": {FLOW_ATTN: {"backend": "rel_bias"}}})
+    (pool,) = [spec for spec in specs if spec.resource_key == FLOW_KV]
+    assert pool.config.layout is KVLayout.NHD
 
 
 # Steps

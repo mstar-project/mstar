@@ -31,11 +31,15 @@ from mstar.engine.state.calls import (
     openable,
     position,
     positions,
+    read_rows,  # noqa: F401
     rope,
+    row_slots,
     sample,
     scatter,
     selects,
     settle,
+    short_conv,
+    snapshot_rows,  # noqa: F401
     split_range,
     verify,
 )
@@ -77,6 +81,7 @@ from mstar.engine.state.contract import (
     SampleStep,
     Selected,
     SeqShard,
+    ShortConv,
     Size,
     TensorType,
     TopK,
@@ -91,7 +96,8 @@ from mstar.engine.state.state_op import state_op
 # `drew`, `draw_row` and `draw_row_layout`. They're frozen together once a second model draws in place, or a state op
 # on a sampler replaces `drew`. `MAX_POSITION_KWARG` stays out too: it names the prompt length a `LongRoPE` request
 # picks its table by, until the engine reads that length off the request's layout. `prefill_capture_key` and
-# `PREFILL_CHUNK_TOKENS`, a sparse-attention prefill's capture key and chunk, go with `cg_key_info`.
+# `PREFILL_CHUNK_TOKENS`, a sparse-attention prefill's capture key and chunk, go with `cg_key_info`. One model lays a
+# read's bias out by the rows its kernel attends, with `read_rows`, frozen once a second does.
 __all__ = [
     "Array",
     "ArrayStep",
@@ -132,6 +138,7 @@ __all__ = [
     "Segment",
     "Selected",
     "SeqShard",
+    "ShortConv",
     "Size",
     "SlotLease",
     "Span",
@@ -152,10 +159,12 @@ __all__ = [
     "position",
     "positions",
     "rope",
+    "row_slots",
     "sample",
     "scatter",
     "selects",
     "settle",
+    "short_conv",
     "split_range",
     "state_op",
     "verify",

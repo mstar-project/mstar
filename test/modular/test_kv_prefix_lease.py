@@ -169,8 +169,8 @@ def test_a_request_that_matches_nothing_gets_no_lease():
     _seed(kv, list(range(100)))
     kv.ingest_request("r1", KVReqConfig(prefix_keys={"main": _keys([7] * 100)}, kv_layout=_layout(100)))
 
-    assert kv.resolve_cached_prefix("r1", NODE, WALK, ARNodeInputs(input_seq_len=100)) is None, (
-        "a prompt sharing no page with anything indexed was answered a length"
+    assert kv.resolve_cached_prefix("r1", NODE, WALK, ARNodeInputs(input_seq_len=100)).tokens == 0, (
+        "a prompt sharing no page with anything indexed wasn't answered 0 tokens"
     )
     assert kv._streams["r1"]["main"].lease is None, (
         "a request that matched nothing is holding pages"
@@ -442,7 +442,7 @@ def test_a_lease_is_cut_to_the_smallest_answer_and_the_rest_given_back():
 
     matched = runner.resolve_cached_prefix("r1", NODE, WALK, ARNodeInputs(input_seq_len=100))
     leased = kv._streams["r1"]["main"].lease.pages()
-    runner.apply_cached_prefix("r1", NODE, WALK, None, matched)
+    runner.apply_cached_prefix("r1", NODE, WALK, ARNodeInputs(input_seq_len=100), matched)
 
     assert matched.tokens == PAGE_SIZE, "the runner did not take the smallest answer"
     assert kv._streams["r1"]["main"].lease.pages() == leased[:1], (
@@ -451,6 +451,99 @@ def test_a_lease_is_cut_to_the_smallest_answer_and_the_rest_given_back():
     assert all(kv._arena.owners(page) == 1 for page in leased[1:]), (
         "the pages past the agreed length are held by a lease nobody will convert"
     )
+    kv.assert_pages_conserved()
+
+
+@pytest.mark.parametrize("evicted", ["target", "draft"])
+def test_a_pool_that_lost_the_prompt_answers_0_so_no_pool_skips_it(evicted):
+    """Two pools one walk writes, a drafter's beside its target's, and a resource that serves only the first 32
+    tokens (a recurrent pool's snapshot). When one pool has evicted the prompt and the other still holds it, the miss
+    answers 0 tokens: the resend runs whole in both and files each page under its own key, so a third request, with no
+    cap, matches the whole prompt in both. Were the miss no answer, the holder would decide, the evicted pool would
+    write the suffix from its first slot and file it under the prompt's first keys, and the third request would
+    restore those pages for the prompt's start."""
+    pools = {"target": _manager(), "draft": _manager()}
+    tokens = list(range(100))
+    for pool in pools.values():
+        _write(pool, "a", tokens)
+        pool.remove_request("a")
+    pools[evicted]._evict(pools[evicted].config.num_units)
+    inputs = ARNodeInputs(input_seq_len=100)
+
+    def resend(rid: str, runner: StepRunner) -> int:
+        for pool in pools.values():
+            pool.ingest_request(rid, KVReqConfig(prefix_keys={"main": _keys(tokens)}, kv_layout=_layout(100)))
+        matched = runner.resolve_cached_prefix(rid, NODE, WALK, inputs)
+        runner.apply_cached_prefix(rid, NODE, WALK, inputs, matched)
+        skipped = matched.tokens if matched is not None else 0
+        for pool in pools.values():
+            _grow(pool, rid, 100 - skipped)
+        return skipped
+
+    capped = StepRunner({**pools, "snapshots": _Holding(32)}, node_resources={NODE: [*pools, "snapshots"]})
+    assert resend("b", capped) == 0, f"the resend skipped tokens the {evicted} pool no longer holds"
+    for name, pool in pools.items():
+        assert pool._streams["b"]["main"].stored_len == 100, f"the resend's {name} stream doesn't hold its prompt"
+        pool.remove_request("b")
+    assert resend("c", StepRunner(pools, node_resources={NODE: list(pools)})) == 96, (
+        "the third request doesn't match the whole prompt the resend filed in both pools"
+    )
+    for pool in pools.values():
+        pool.assert_pages_conserved()
+
+
+def test_a_pool_whose_layout_no_longer_describes_the_walk_answers_0_so_no_pool_skips_it():
+    """A drafter whose layout says the walk writes a slot more than it does drops the layout (`_drop_layout`) and
+    lets its lease go, so it holds nothing of the prompt. It answers 0 tokens, as a miss does: were it no answer, its
+    target would decide a skip of 96 and the drafter would write the last 4 tokens from its first slot (a 1,601-token
+    draft layout under a 1,280-token hit left the drafter 320 of a 1,600-token prompt)."""
+    pools = {"target": _manager(), "draft": _manager()}
+    tokens = list(range(100))
+    for pool in pools.values():
+        _write(pool, "a", tokens)
+        pool.remove_request("a")
+    for name, pool in pools.items():
+        layout = _layout(101 if name == "draft" else 100)
+        pool.ingest_request("b", KVReqConfig(prefix_keys={"main": _keys(tokens)}, kv_layout=layout))
+    runner = StepRunner(pools, node_resources={NODE: list(pools)})
+    inputs = ARNodeInputs(input_seq_len=100)
+
+    matched = runner.resolve_cached_prefix("b", NODE, WALK, inputs)
+    runner.apply_cached_prefix("b", NODE, WALK, inputs, matched)
+    skipped = matched.tokens if matched is not None else 0
+    for pool in pools.values():
+        _grow(pool, "b", 100 - skipped)
+
+    assert skipped == 0, "the node skipped tokens the drafter let go of"
+    assert [pool._streams["b"]["main"].stored_len for pool in pools.values()] == [100, 100]
+    for pool in pools.values():
+        pool.assert_pages_conserved()
+
+
+def test_a_skip_past_what_a_pool_holds_is_refused():
+    """Every keyed pool answers what it holds and the runner skips the smallest answer, so a skip past a pool's lease
+    means a resource answered for a walk this pool never agreed to: the step is refused rather than read pages the
+    pool never restored. A miss's 0 tokens and a skip within the lease still run."""
+    kv = _manager()
+    tokens = list(range(100))
+    _write(kv, "a", tokens)
+    kv.remove_request("a")
+    inputs = ARNodeInputs(input_seq_len=100)
+    kv.ingest_request("miss", KVReqConfig(prefix_keys={"main": _keys(list(range(500, 600)))}, kv_layout=_layout(100)))
+    kv.ingest_request("hit", KVReqConfig(prefix_keys={"main": _keys(tokens)}, kv_layout=_layout(100)))
+    miss = kv.resolve_cached_prefix("miss", NODE, WALK, inputs)
+    hit = kv.resolve_cached_prefix("hit", NODE, WALK, inputs)
+    assert (miss.tokens, hit.tokens) == (0, 96)
+
+    kv.apply_cached_prefix("miss", NODE, WALK, inputs, miss)
+    with pytest.raises(RuntimeError, match="would skip 32 tokens, to 32, where this cache holds 0"):
+        kv.apply_cached_prefix("miss", NODE, WALK, inputs, miss._replace(tokens=32))
+    with pytest.raises(RuntimeError, match="would skip 100 tokens, to 100, where this cache holds 96"):
+        kv.apply_cached_prefix("hit", NODE, WALK, inputs, hit._replace(tokens=100))
+    kv.apply_cached_prefix("hit", NODE, WALK, inputs, hit._replace(tokens=64))
+    _grow(kv, "hit", 100 - 64)
+    assert kv._streams["hit"]["main"].stored_len == 100
+    _grow(kv, "miss", 100)
     kv.assert_pages_conserved()
 
 

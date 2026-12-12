@@ -32,18 +32,12 @@ MARKERS = (MESSAGE_MODEL, THINKING, TEXT, TOOL_JSON, TOOL_TEXT, TOOL_ERROR, END_
 _KINDS = {THINKING: "reasoning", TEXT: "content", TOOL_TEXT: "content", TOOL_ERROR: "content", TOOL_JSON: "call"}
 # JSON's whitespace, which a payload's may be (the same set on both frontends, not Python's \s)
 _WS = " \t\r\n"
-# a call's payload up to its arguments: the template writes {"name":NAME,"args":{...}}
+# a call's payload up to its arguments: the model writes {"name":NAME,"args":{...}}, as past calls render
 _CALL_HEAD = re.compile(r'[ \t\r\n]*\{[ \t\r\n]*"name"[ \t\r\n]*:[ \t\r\n]*("(?:[^"\\]|\\.)*")'
                         r'[ \t\r\n]*,[ \t\r\n]*"args"[ \t\r\n]*:[ \t\r\n]*')
 # a call's head must end within this many characters of its payload: a longer payload without one is text, and is
 # no longer searched on every piece; bounding the search by position keeps the split the same however it's cut
 _HEAD_MAX = 1024
-
-
-def forced_prefix(name: str) -> str:
-    """What a reply forced to call ``name`` opens with (``tool_choice`` "required" over one tool, or a named
-    function): the call's header and payload up to its arguments, as the template writes a past call."""
-    return f'{MESSAGE_MODEL}{name}{TOOL_JSON}{{"name":{json.dumps(name, ensure_ascii=False)},"args":'
 
 
 class InklingReplyParser:
@@ -73,17 +67,16 @@ class InklingReplyParser:
 
     Where vLLM's differs: it reads a call's payload whole, so a call with no ``args`` member is a call with
     ``{}``, ``args`` may come before ``name``, and ``args`` that are no object refuse the call; here the payload
-    streams from its head, ``{"name":...,"args":``, as the template writes it, so a call without that head is
+    streams from its head, ``{"name":...,"args":``, as a past call renders, so a call without that head is
     text and any JSON value is the arguments. vLLM also trims the reasoning's trailing whitespace and drops
     whitespace-only text before a call; here both go out as written.
 
-    ``forced_call``: the function the prompt opened a call to (`forced_prefix`), whose arguments the reply
-    begins with; the reply has no reasoning before it. ``single_call``: the reply ends at the end of its first
-    call (``parallel_tool_calls: false`` or a named function); ``done`` turns true, and what follows drops.
-    ``calls``: false drops every call block (tools sent with ``tool_choice: "none"``).
+    ``single_call``: the reply ends at the end of its first call (``parallel_tool_calls: false`` or a named
+    function); ``done`` turns true, and what follows drops. ``calls``: false drops every call block (tools sent
+    with ``tool_choice: "none"``).
     """
 
-    def __init__(self, *, forced_call: str | None = None, single_call: bool = False, calls: bool = True):
+    def __init__(self, *, single_call: bool = False, calls: bool = True):
         self._single_call = single_call
         self._calls_allowed = calls
         self.done = False
@@ -97,14 +90,7 @@ class InklingReplyParser:
         self._sent = 0
         self._headless = False
         self._reset_scan()
-        # deltas due before the reply's first text: a forced call's start
-        self._pending: list[dict] = []
-        if forced_call is None:
-            self._state = "boundary"
-        else:
-            self._state = "call"
-            self._args_at = 0
-            self._pending.append(self._call_start(forced_call))
+        self._state = "boundary"
 
     # -- the protocol `reply.reply_events` reads --------------------------------------------------------
 
@@ -123,7 +109,7 @@ class InklingReplyParser:
         return self._cut
 
     def feed(self, text: str) -> list[dict]:
-        out, self._pending = self._pending, []
+        out: list[dict] = []
         if self.done or self._state == "done":
             return out
         self._buf += text

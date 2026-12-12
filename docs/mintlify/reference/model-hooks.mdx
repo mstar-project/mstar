@@ -182,7 +182,7 @@ A row is one request’s contribution to a step. The worker selects the rows bef
 
 - `warmup_compiles() → None`. Compile remaining eager regions once after graph capture. Resources are bound, but the engine has admitted and planned nothing. The hook must neither read nor modify resource state.
 
-- `resident_walks() → frozenset[str]`. Return walks eligible to plan a captured step from resident row tables. Other walks use ordinary planning.
+- `resident_walks() → frozenset[str]`. Return walks eligible to plan a captured step from resident row tables. Other walks use ordinary planning. At capture, the engine checks that all resident verify walks on a node verify the same set of KV pools. Exclude walks that verify independent groups of pools from `resident_walks()`. On replay, each verifying pool must cover every real request exactly once in batch order, with the stream label and block span captured for that pool. Padding rows may follow the real rows.
 
 - `repeat_carry(graph_walk: str, signals: Collection[str]) → dict[str, str] | None`. Return the mapping from loop-back output buffers to static inputs across replays, or None when repeats are unavailable.
 

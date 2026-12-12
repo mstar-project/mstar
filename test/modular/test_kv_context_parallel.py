@@ -59,7 +59,7 @@ from mstar.engine.resources.context_parallel import (
 )
 from mstar.engine.resources.convenience import AttentionCallable
 from mstar.engine.resources.kv import manager as manager_mod
-from mstar.engine.resources.kv.cache import KVCache, _kv_scatter_nhd_eager
+from mstar.engine.resources.kv.cache import KVCache, _kv_scatter_eager, kv_planes
 from mstar.engine.resources.kv.config import KVLayout, KVReqConfig, KVSpec, KVStep, PagedKVConfig
 from mstar.engine.resources.kv.manager import KVManager
 from mstar.engine.resources.kv.plan import SINK_PAGE, KVPlanOutput, KVPlanOutputs, SequenceView, build_paged_indptrs
@@ -595,7 +595,7 @@ class _PlacedKV:
 
     def _write_tokens(self, layer_idx, k, v, page_idx, cache_idx):
         self.writes += 1
-        _kv_scatter_nhd_eager(self.cache, k, v, page_idx, cache_idx)
+        _kv_scatter_eager(*kv_planes(self.cache, KVLayout.NHD), k, v, page_idx, cache_idx)
 
     def bind_sequence_shard(self, shard):
         self._sequence_shard = shard

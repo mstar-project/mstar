@@ -573,6 +573,9 @@ class ChunkingPolicy:
 
     ``reserve_whole_prefill``: whether a first chunk reserves the KV the
     whole prefill needs, so a part-done row cannot wedge on a full arena.
+    In a pool that keeps a window, the window's layers reserve only the step
+    where the pool keeps allotments, since the pages a window releases stay
+    in the row's allotment for its later chunks (`KVManager._window_span`).
     Counted in tokens, so a walk whose KV grows by something else sets False
     and reserves per chunk.
 
@@ -1122,10 +1125,12 @@ class NodeSubmodule(torch.nn.Module, ABC):
 
     def resident_walks(self) -> frozenset[str]:
         """Walks whose captured steps may read their rows off the resident
-        tables (`mstar.engine.resources.resident`). A walk here runs, for each
-        resource, one stream that takes one token a row or one it only reads
-        (span 0), with no forks or retention, and its `preprocess` reads no
-        planned position or KV location: the forward's graph fills those in.
+        tables (`mstar.engine.resources.resident`). Each resource uses one
+        stream, with no forks or retention. Each row reads the stream (span 0)
+        or appends one token or a fixed-span verify block.
+        Each verifying KV pool covers every real row in replay order on its
+        captured stream and span. The walk's `preprocess` reads no planned
+        position or KV location. The forward's graph fills those in.
         The engine still refuses if a resource can't."""
         return frozenset()
 

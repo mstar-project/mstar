@@ -14,6 +14,7 @@ from mstar.engine.resources.attn.base import (
     captured_page_capacity,
     one_token_rows,
     own_queries,
+    vllm_decode_geometry_refusal,
 )
 from mstar.engine.resources.attn.config import (
     FA3_VERIFY_MAX_ROWS,
@@ -27,26 +28,29 @@ from mstar.engine.resources.attn.wrappers import (
     FlashInferDecodeWrapper,
     FlashInferMixedWrapper,
     FlashInferPrefillWrapper,
+    FmhaBlockWrapper,
     FmhaDecodeWrapper,
     check_flashinfer_head_dim,
     fmha_decode_applies,
 )
 from mstar.engine.resources.base import CGSlotKey
 from mstar.engine.resources.context_parallel import KeyRows, OwnTokensKernel, RingAttentionWrapper, SPPlacement
-from mstar.engine.resources.kv.config import PagedKVConfig
+from mstar.engine.resources.kv.cache import kv_planes
+from mstar.engine.resources.kv.config import KVLayout, PagedKVConfig
 from mstar.engine.resources.kv.keys import fingerprint
-from mstar.engine.resources.kv.plan import KVPlanOutputs
+from mstar.engine.resources.kv.plan import KVPlanOutputs, PagedIndptrs
 from mstar.engine.resources.resident_hooks import ANY_REPEATS
 from mstar.engine.resources.spec import CombinedSplit
-from mstar.engine.resources.step import SlotLease, StepContext
+from mstar.engine.resources.step import BucketKey, SlotLease, StepContext
 from mstar.platforms import current_platform
-from mstar.utils.h2d import to_device_nonblocking
+from mstar.utils.h2d import PinnedStager, to_device_nonblocking
 from mstar.utils.profiler import PhaseLaps
 
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from mstar.engine.resources.attn.fa3_paged import FA3PagedWrapper
+    from mstar.engine.resources.attn.rel_bias import TritonBlockWrapper
     from mstar.engine.resources.context_parallel import ShareCapture
     from mstar.engine.resources.resident import CapturedResidentStep
 
@@ -72,6 +76,8 @@ class FlashInferManager(PlacedAttention):
         hide_last: int = 0,
         verify_span: int = 1,
         verify_backend: VerifyBackend = VerifyBackend.AUTO,
+        block_queries: bool = False,
+        node_dtype: torch.dtype | None = None,
     ):
         super().__init__(kv_cache, device, dtype, kv_config)
         # the keys each row appends that its queries don't see (`AttentionConfig.hide_last`), cut off the host plan
@@ -119,17 +125,77 @@ class FlashInferManager(PlacedAttention):
         )
         self._sm_scale = sm_scale
 
-        # a split label's whole step's qo_indptr, for `select_last_hidden` (`kv_gather` plans this
-        # rank's queries alone)
+        # The step's query offsets by request where its plan's rows aren't its requests, for `select_last_hidden`: a
+        # split label's whole step (`kv_gather` plans this rank's queries alone), and a step planned a query a row
+        # (`PagedIndptrs.per_query`), a capture's in a buffer of its own (`_query_offsets`). A pre-plan's apart, as
+        # its wrappers are.
         self._step_qo: dict[str, torch.Tensor] = {}
+        self._preplan_qo: dict[str, torch.Tensor] = {}
+        self._cg_qo: dict[CGSlotKey, torch.Tensor] = {}
         # walk -> whether its captured decode kernels see a row's length per replay
         self._repeat_walks: dict[str, bool] = {}
 
-        # whether verify steps (causal, or a draft block's) run on FA3's paged kernel, its rows' most queries, and its
-        # eager wrappers by (label, slot)
-        self._verify_fa3 = verify_span > 1 and self._verify_on_fa3(verify_backend, verify_span, sliding_window)
         self._verify_span = verify_span
+        # whether every query of a row sees the same keys (`AttentionConfig.block_queries`)
+        self._block_queries = block_queries
+        page_dtype = kv_config.dtype or node_dtype or dtype
+        kv_config.select_draft_layout(device, page_dtype)
+        self._block_fmha = self._block_kernel(verify_backend, page_dtype)
+        self._block_stager: PinnedStager | None = None
+        # whether causal verify steps or ones hiding keys run on FA3's paged kernel, and its eager wrappers
+        self._verify_fa3 = verify_span > 1 and self._verify_on_fa3(verify_backend, verify_span, sliding_window)
         self._verify_wrappers: dict[tuple[str, int], "FA3PagedWrapper"] = {}
+        # the resident captures (bucket, slot) whose graph fills its block wrapper's plan (`resident_gather`): per slot,
+        # since each slot's capture decided its own wrapper (`_block_wrapper`)
+        self._graph_planned: set[tuple[BucketKey, int]] = set()
+
+    @property
+    def _block_without_hidden_keys(self) -> bool:
+        return self._block_queries and not self._hide_last
+
+    def _block_kernel(
+        self, backend: VerifyBackend, page_dtype: torch.dtype,
+    ) -> "type[FmhaBlockWrapper | TritonBlockWrapper] | None":
+        """The wrapper for captured verify blocks whose queries see the same keys, or None for the paged kernels.
+        Both wrappers plan in the graph off their group's tables, so the walk's verify can plan ahead."""
+        if self._verify_span == 1 or not self._block_without_hidden_keys:
+            return None
+        if fmha_decode_applies(self._device) and self._kv_config.layout is KVLayout.NHD:
+            # trtllm-gen reads a row's keys once per query. On SM10x only interleaved pages support
+            # vLLM's launch, which reads the keys once per block.
+            if self._dtype != torch.bfloat16:
+                return None
+            kernel = FmhaBlockWrapper
+        else:
+            if backend is not VerifyBackend.AUTO:
+                return None
+            reason = self._triton_block_refusal(page_dtype)
+            if reason is not None:
+                logger.info("attention over KV %r: verify blocks stay on the paged kernels, since %s",
+                            self._kv_cache_name, reason)
+                return None
+            from mstar.engine.resources.attn.rel_bias import TritonBlockWrapper
+
+            kernel = TritonBlockWrapper
+        logger.info("attention over KV %r group %d: fixed verify blocks use %s where the capture can run it",
+                    self._kv_cache_name, self._group_idx, kernel.__name__)
+        return kernel
+
+    def _triton_block_refusal(self, page_dtype: torch.dtype) -> str | None:
+        # Check the device before importing the NVIDIA kernels.
+        kv = self._kv_config
+        reason = vllm_decode_geometry_refusal(self._device, kv.head_dim, page_dtype)
+        if reason is not None:
+            return reason
+        if self._sm_scale is not None and self._sm_scale != kv.head_dim ** -0.5:
+            return f"the draft launch takes the default scale, not sm_scale {self._sm_scale}"
+        from mstar.engine.resources.attn.rel_bias_vllm import decode_tile_fits
+
+        # Fitting the whole block in the decode tile also fits one token's heads in the Triton tile.
+        group = kv.num_qo_heads // kv.num_kv_heads
+        if not decode_tile_fits(self._verify_span, group):
+            return f"the decode tile doesn't hold verify span {self._verify_span} x GQA group {group}"
+        return None
 
     def _verify_on_fa3(self, backend: VerifyBackend, span: int, sliding_window: int | None) -> bool:
         """Whether verify steps run on FA3's paged kernel. ``auto`` takes it wherever it can run
@@ -143,6 +209,8 @@ class FlashInferManager(PlacedAttention):
             raise ValueError(
                 f"attention over KV {self._kv_cache_name!r}: verify_backend fa3, but {reason}: name auto or flashinfer"
             )
+        if self._block_fmha:
+            return False
         # on Hopper, where FA3 measured faster than FlashInfer's default kernel, the reason is worth acting on
         log = logger.warning if current_platform.cuda_capability(self._device) == (9, 0) else logger.info
         log("attention over KV %r: verify steps run on FlashInfer, since FA3's paged kernel can't: %s",
@@ -151,6 +219,8 @@ class FlashInferManager(PlacedAttention):
 
     def _fa3_verify_refusal(self, span: int, sliding_window: int | None) -> str | None:
         """Why FA3's paged kernel can't run this pool's verify steps of up to ``span`` queries, or None."""
+        if self._block_without_hidden_keys:
+            return "a non-causal block that hides no keys never runs on FA3"
         from mstar.engine.resources.attn.fa3_paged import fa3_paged_unavailable_reason
 
         cfg = self._kv_config
@@ -243,23 +313,44 @@ class FlashInferManager(PlacedAttention):
         return ANY_REPEATS if allowed else 1
 
     def resident_refusal(self) -> str | None:
+        # Fixed blocks hiding no keys read their group's tables on trtllm-gen (NHD on SM10x) or, under auto,
+        # vLLM's block kernel (`_block_kernel`). Causal verify and blocks hiding keys read
+        # the tables on FA3. FlashInfer's paged kernels plan both kinds of read on the host (`resident_gather`).
+        if self._block_fmha:
+            return None
+        if self._group_idx:
+            # a lengths-only plan of the pool (`KVResidentTables.decode_indptrs`) and FA3's gather hold the first
+            # group's pages
+            return "a group past the first plans its pages on FlashInfer's host plan"
         if self._window_left >= 0:
-            return "a sliding window reads pages a resident row no longer holds"
+            return "a causal sliding window plans its pages on FlashInfer's host plan"
         if self._verify_span > 1 and not self._verify_fa3:
-            return (f"its verify steps of {self._verify_span} entries a row read their pages on FlashInfer's host "
-                    "plan; only FA3's verify kernel takes them off the tables")
+            return f"its verify steps of {self._verify_span} entries a row read their pages on FlashInfer's host plan"
         if self._hide_last and not self._verify_fa3:
             return "hide_last cuts each row's keys on the host plan, which a resident step's graph builds itself"
         return None
 
     def resident_span(self) -> int:
-        # FA3's verify kernel reads a whole block a row off the tables (`resident_refusal`)
+        # The verify kernels read a whole block a row off the tables (`resident_refusal`)
         return self._verify_span
 
     def resident_gather(self, step: "CapturedResidentStep") -> None:
         # planned per label of its KV cache's plan, so its wrapper is under that stream's label
         pool, stream = self._kv_cache_name, step.streams[self._kv_cache_name]
         wrapper = self._cg_plan_states.get(CGSlotKey(bucket=step.bucket, slot=step.slot, label=stream.label))
+        if self._block_fmha:
+            if not isinstance(wrapper, self._block_fmha) or stream.reads or wrapper.span != stream.span:
+                # a capture its plan kept on FlashInfer's paged kernels (`_block_wrapper`): planned on the host, off
+                # its group's pages, so asynchronous verify refuses the walk, and `auto` verifies synchronously
+                step.host_planned = True
+                step.host_pages.add(pool)
+                return
+            group = step.group_tables[pool][self._group_idx]
+            wrapper.gather_block(step.store, step.slots, step.buffers.kv_len[pool], group)
+            step.reads_tables = True
+            # the host plans none of it, even where another resource's plan stays on the host
+            self._graph_planned.add((step.bucket, step.slot))
+            return
         if stream.span > 1 or self._hide_last:
             from mstar.engine.resources.attn.fa3_paged import FA3PagedWrapper
 
@@ -268,16 +359,18 @@ class FlashInferManager(PlacedAttention):
                 raise ValueError(f"attention over KV {pool!r}: a resident step of {stream.span} entries a row on walk "
                                  f"{step.bucket.graph_walk!r}, which only FA3's verify kernel of that span reads")
         if wrapper is not None and wrapper.plans_in_graph and not stream.reads:
-            table = step.block_tables[pool]
+            table = step.group_tables[pool][0].table
             wrapper.gather_resident(step.store, step.slots, step.buffers.kv_len[pool], table.stride, table.col)
             step.reads_tables = True
             return
         step.host_planned = True
         if wrapper is not None and wrapper.supports_gather_resident and not stream.reads:
             # the paged arrays come off the tables; the host plans the schedule alone
-            table = step.block_tables[pool]
+            table = step.group_tables[pool][0].table
             wrapper.gather_resident(step.store, step.slots, step.buffers.kv_len[pool], table.stride, table.col)
             step.lengths_only.add(pool)
+        else:
+            step.host_pages.add(pool)
 
     def _check_layer(self, layer_idx: int) -> None:
         """Over a pool of more than one group, ``layer_idx`` must be a layer this attention runs,
@@ -403,6 +496,69 @@ class FlashInferManager(PlacedAttention):
         self._cg_plan_states[key] = wrapper
         return wrapper
 
+    def _block_wrapper(
+        self, lease: SlotLease, label: str, indptrs: PagedIndptrs,
+    ) -> "FmhaBlockWrapper | TritonBlockWrapper | None":
+        """The block wrapper of a captured verify step (`_block_kernel`), per (bucket, slot, label), or
+        None to keep the step on FlashInfer's paged kernels: a bucket that isn't a block of 2 to `verify_span` queries
+        a row, a step whose rows add fewer (each query reads the token at its slot of its row's block, and a packed
+        step's tokens sit elsewhere), or a geometry trtllm-gen has no kernel for. Decided at the key's first plan,
+        which its capture keeps."""
+        key = CGSlotKey(bucket=lease.bucket, slot=lease.slot, label=label)
+        wrapper, bucket = self._cg_plan_states.get(key), lease.bucket
+        span, rest = divmod(bucket.num_tokens, bucket.bs)
+        added = np.diff(indptrs.qo_indptr.numpy())
+        rows = np.count_nonzero(added)
+        # the bucket's padding rows, past its real ones, add none
+        blocks = bool((added[:rows] == span).all()) and not added[rows:].any()
+        if self._block_fmha is not FmhaBlockWrapper:
+            # The Triton launch holds one row per request, including padding.
+            blocks = blocks and len(added) == bucket.bs
+        if isinstance(wrapper, self._block_fmha):
+            if not blocks:
+                raise ValueError(f"attention over KV {self._kv_cache_name!r}: captured bucket {bucket} runs a verify "
+                                 f"block of {span} queries a row at {label!r}, and a row of this step adds fewer")
+            return wrapper
+        if wrapper is not None or rest or not 1 < span <= self._verify_span or not blocks:
+            return None
+        config = self._kv_config
+        if self._block_fmha is FmhaBlockWrapper:
+            wrapper = FmhaBlockWrapper(
+                workspace_buffer=self._workspaces.get(label, lease.slot), num_qo_heads=config.num_qo_heads,
+                num_kv_heads=config.num_kv_heads, head_dim=config.head_dim, page_size=self._group.page_size,
+                batch_size=bucket.bs, max_seq_len=config.max_seq_len, device=self._device, span=span,
+                window=self._window_left + 1, sm_scale=self._sm_scale,
+            )
+            if not wrapper.has_kernel(config.head_dim, config.num_qo_heads):
+                return None
+        else:
+            if self._block_stager is None:
+                self._block_stager = PinnedStager(torch.int32)
+            wrapper = self._block_fmha(config, self._device, self._group.page_size, bucket.bs, span,
+                                       self._window_left + 1, self._block_stager)
+        self._cg_plan_states[key] = wrapper
+        return wrapper
+
+    def _query_offsets(
+        self, lease: SlotLease | None, label: str, qo_indptr: torch.Tensor | None = None, span: int = 0,
+    ) -> torch.Tensor:
+        """``qo_indptr``, a step's query offsets by request, on the device for `select_last_hidden`, where its plan
+        has a row a query: a capture's in the buffer its graph's select reads, as many as its first plan's (a combined
+        label's outnumber its bucket's rows), which each host plan of it refills. With ``span``, a capture whose every
+        row, padding rows too, is a block of that many on any replay (`_block_wrapper`), set once."""
+        if lease is None:
+            return to_device_nonblocking(qo_indptr, self._device)
+        key = CGSlotKey(bucket=lease.bucket, slot=lease.slot, label=label)
+        buf = self._cg_qo.get(key)
+        if buf is not None and span:
+            return buf
+        if span:
+            qo_indptr = torch.arange(lease.bucket.bs + 1, dtype=torch.int32) * span
+        if buf is None:
+            buf = self._cg_qo[key] = torch.empty_like(qo_indptr, device=self._device)
+        buf.copy_(to_device_nonblocking(qo_indptr, self._device))
+        return buf
+
     def _fmha_wrapper(self, workspace: Workspace, num_rows: int) -> FmhaDecodeWrapper | None:
         """The fmha decode wrapper for a capture at ``num_rows``, or None to
         stay on the paged decode kernel (not asked for, or none for this geometry)."""
@@ -501,11 +657,16 @@ class FlashInferManager(PlacedAttention):
         return True
 
     def plan(self, step: AttentionStep, ctx: StepContext):
-        if ctx.resident is not None and ctx.slot_lease.bucket in ctx.resident.host_plan_free:
+        if ctx.resident is not None and (
+            (capture := (ctx.slot_lease.bucket, ctx.slot_lease.slot)) in ctx.resident.host_plan_free
+            or capture in self._graph_planned
+        ):
             return
         refuse_context_only(step, type(self).__name__)
-        if self._window_left >= 0 and not step.causal:
-            raise ValueError("sliding_window requires causal attention")
+        if self._window_left >= 0 and not step.causal and not self._block_queries:
+            # FlashInfer counts a window back from each query, which on a non-causal step would see the keys after it
+            # as well; only a draft block's window, whose queries see the same keys, plans one (`block_window`)
+            raise ValueError("sliding_window requires causal attention, or a draft block's queries (block_queries)")
         if self._hide_last and step.causal:
             raise ValueError("hide_last hides keys of a non-causal step, and this step is causal")
         self.reset_default_cursors()
@@ -523,8 +684,8 @@ class FlashInferManager(PlacedAttention):
             # KV plan; nothing left to do but promote them (a leased step, so copied)
             self._current_plan_states = self._preplan_states
             self._preplan_states = {}
+            self._step_qo, self._preplan_qo = self._preplan_qo, {}
             self._preplanned = False
-            self._step_qo.clear()
             return
 
         plan_outputs: KVPlanOutputs = ctx.plan_results.get(self._kv_cache_name)
@@ -536,19 +697,55 @@ class FlashInferManager(PlacedAttention):
         # a preplan leases a different cg slot, so its wrappers and workspaces
         # are disjoint from the ones the in-flight forward reads
         plan_states = self._preplan_states if ctx.is_preplan else self._current_plan_states
+        qo_states = self._preplan_qo if ctx.is_preplan else self._step_qo
 
         plan_states.clear()
-        if not ctx.is_preplan:
-            # not on a pre-plan: the step in flight may still read its own
-            self._step_qo.clear()
+        qo_states.clear()
         laps = PhaseLaps(f"{ctx.plan_phase}.attn.")
+        # A draft block's window (`block_queries`, `DraftBlock.window`): every query of a row sees the last
+        # `sliding_window` keys its row keeps, and FlashInfer counts a window back from each query. So each query plans
+        # as a row of its own at its row's end (`PagedIndptrs.per_query`), past the keys `hide_last` cuts (only a
+        # non-causal step hides any): a captured step as many rows as its bucket has tokens, which hold any layout of
+        # its rows a replay brings. Any other window is causal, counted back from each query as FlashInfer's is.
+        block_window = not step.causal and self._block_queries and self._window_left >= 0
+        # this capture's pool plan holds lengths and no page ids (`ResidentPlanner.lengths_only`)
+        lengths_only = ctx.resident is not None and (
+            (lease.bucket, lease.slot, self._kv_cache_name) in ctx.resident.lengths_only
+        )
         for label, kv_out in plan_outputs.items():
+            # this label's split over the shard's ranks; a copied step (`COPIED`) splits none
+            r = None if shard_plan is None else shard_plan.ranges.get(label)
+            if block_window and (r is not None or self._placement is not None):
+                raise ValueError("a draft block's window plans each query as a row of its own, which a split step or "
+                                 "a placed pool doesn't plan")
             indptrs = kv_out.cpu_indptrs
             if self._hide_last:
                 # no split step, placed pool or resident step reaches here (`supports_split_steps`,
                 # `_build_backend`, `resident_refusal`), whose plans don't go through these indptrs
                 indptrs = indptrs.hide_last(self._group.page_size, self._hide_last)
-            r = None if shard_plan is None else shard_plan.ranges.get(label)
+            # Both block kernels take every row of the bucket as one block of a span, which only a capture
+            # whose replays keep its layout guarantees (`AttentionStep.fixed_layout`, as a DSpark verify step's rows
+            # of k + 1 declare); a verify step's rows may otherwise take any span up to the pool's
+            block = (
+                self._block_wrapper(lease, label, indptrs)
+                if self._block_fmha and lease is not None and step.verify and step.fixed_layout and not step.causal
+                and shard_plan is None and self._placement is None else None
+            )
+            if block is not None:
+                if isinstance(block, FmhaBlockWrapper):
+                    # trtllm-gen masks a multi-query row causally, so give each query its own row
+                    window = self._window_left + 1 if self._window_left >= 0 else self._kv_config.max_seq_len + 1
+                    rows = indptrs.per_query(self._group.page_size, window, lease.bucket.num_tokens)
+                    block.plan(window_left=self._window_left, **rows.to_kwargs_dict())
+                    qo_states[label] = self._query_offsets(lease, label, span=block.span)
+                else:
+                    qo_states[label] = block.plan(indptrs)
+                plan_states[label] = block
+                continue
+            if block_window:
+                qo_states[label] = self._query_offsets(lease, label, indptrs.qo_indptr)
+                indptrs = indptrs.per_query(self._group.page_size, self._window_left + 1,
+                                            None if lease is None else lease.bucket.num_tokens)
             if r is not None and self._split_exchange == "kv_gather":
                 # this rank's own queries over the whole step's keys, every rank storing the
                 # group whole (eager only, `SeqShardSpec.eager`)
@@ -557,7 +754,7 @@ class FlashInferManager(PlacedAttention):
                 wrapper = self._eager_wrapper(label, False, ctx.slot)
                 wrapper.plan(causal=step.causal, dtype=self._dtype, window_left=self._window_left,
                              **own.to_kwargs_dict())
-                self._step_qo[label] = to_device_nonblocking(indptrs.qo_indptr, self._device)
+                qo_states[label] = to_device_nonblocking(indptrs.qo_indptr, self._device)
                 plan_states[label] = wrapper
                 continue
             if r is not None and self._split_exchange == "ring":
@@ -570,7 +767,7 @@ class FlashInferManager(PlacedAttention):
                 fa3 = self._verify_wrapper(label, indptrs.qo_indptr.shape[0] - 1, lease, ctx.slot)
                 # A resident step's FA3 took its tables and lengths in the graph (`resident_gather`), and where
                 # another attention reads the pool lengths-only the plan has no pages to stage
-                if ctx.resident is None or (lease.bucket, self._kv_cache_name) not in ctx.resident.lengths_only:
+                if not lengths_only:
                     fa3.plan(dtype=self._dtype, **indptrs.to_kwargs_dict())
                 plan_states[label] = fa3
                 continue
@@ -591,7 +788,7 @@ class FlashInferManager(PlacedAttention):
                 plan_states[label] = wrapper
                 continue
             # a placed pool never runs resident (`KVManager.resident_refusal`)
-            if ctx.resident is not None and (lease.bucket, self._kv_cache_name) in ctx.resident.lengths_only:
+            if lengths_only:
                 wrapper.plan_schedule(indptrs.paged_kv_indptr, indptrs.kv_lens)
                 laps.lap("schedule")
                 plan_states[label] = wrapper
@@ -674,7 +871,13 @@ class FlashInferManager(PlacedAttention):
                     f"KV {self._kv_cache_name!r} has more than one group, so its attention needs the "
                     "layer it runs: set_layer_idx, or run(layer_idx=)"
                 )
-        o = self._current_plan_states[label].run(q, kv_cache_layer)
+        wrapper = self._current_plan_states[label]
+        if self._kv_config.layout is KVLayout.INTERLEAVED and not (
+            self._block_fmha and isinstance(wrapper, self._block_fmha)
+        ):
+            # FlashInfer's paged wrappers take a pair of strided NHD views. No repacking of the cache.
+            kv_cache_layer = kv_planes(kv_cache_layer, self._kv_config.layout)
+        o = wrapper.run(q, kv_cache_layer)
         if o.dtype != q.dtype:
             o = o.to(q.dtype)
         return o
