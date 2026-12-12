@@ -234,12 +234,15 @@ class AttentionSpec(NodeResourceSpec):
 
     def _fp8_blockers(self, pool: PagedKVConfig) -> list[str]:
         """The settings that keep this attention from reading ``pool`` in fp8, each as the refusal words it. A worker
-        picks dense's kernel by its device, and ``auto`` is FlashInfer on every host that writes e4m3. FlashInfer's
-        ``auto`` plans fa2 over a quantized pool (`FlashInferManager.bind_dependencies`)."""
+        picks dense's kernel by its device, and ``auto`` is FlashInfer on every host that writes e4m3, unless the
+        attention has a position bias or sinks. FlashInfer's ``auto`` plans fa2 over a quantized pool
+        (`FlashInferManager.bind_dependencies`)."""
         cfg = self.config
         return [why for why, blocks in (
             (f"backend: {cfg.backend.value}, needs flashinfer or auto",
              cfg.backend not in (AttnBackend.FLASHINFER, AttnBackend.AUTO)),
+            ("position_bias or sinks, which auto runs on rel_bias",
+             cfg.backend is AttnBackend.AUTO and (cfg.position_bias is not None or cfg.sinks)),
             (f"flashinfer_backend: {cfg.flashinfer_backend}, needs fa2 or auto",
              cfg.flashinfer_backend not in ("fa2", "auto")),
             ("decode_fmha: true, whose wrapper is built for bf16 pages only", cfg.decode_fmha),
