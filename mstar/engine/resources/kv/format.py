@@ -122,7 +122,8 @@ class KVQuant:
                 f"quant takes `format` and `scales`, as {{format: fp8_e4m3fn, scales: unit}}. Got {block!r}"
             )
         name, scales = block["format"], block.get("scales", "unit")
-        if (format := _FORMATS_BY_NAME.get(name)) not in KV_FORMATS:
+        # a YAML list or mapping is unhashable, so the name lookup would raise TypeError
+        if not isinstance(name, str) or (format := _FORMATS_BY_NAME.get(name)) not in KV_FORMATS:
             raise ValueError(
                 f"quant.format is {name!r}, and the quantized formats are {', '.join(map(str, KV_FORMATS))}"
             )
