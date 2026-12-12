@@ -187,7 +187,7 @@ def _refused_as_bad_request():
     """A ``ValueError`` or ``TypeError`` raised before a request is queued is the
     client's: it is refused with its text, server paths cut to base names, as the
     native routes refuse one (``exception_status_text``). So is a 400
-    ``HTTPException``, which ``submit_request`` raises for an unknown LoRA adapter."""
+    ``APIError``, which ``submit_request`` raises for an unknown LoRA adapter."""
     try:
         yield
     except _BadRequestError:
