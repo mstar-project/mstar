@@ -12,8 +12,8 @@ from collections import defaultdict, deque
 from dataclasses import dataclass, field, replace
 
 import torch
-from fastapi import HTTPException
 
+from mstar.api_server.errors import APIError
 from mstar.api_server.request_types import (
     APIServerMessage,
     ConductorStatus,
@@ -1338,7 +1338,7 @@ class Conductor:
         An exception here would otherwise reach the run loop, which only logs
         it, and the client would wait for its timeout. Before any worker heard
         of the request, a ``ValueError`` is the client's fault, a 400; an
-        ``HTTPException`` carries its own status; anything else, a plan the
+        ``APIError`` carries its own status; anything else, a plan the
         conductor can't run included, is a 500.
         """
         try:
@@ -1351,7 +1351,7 @@ class Conductor:
                 if isinstance(exc, ValueError):
                     self._reject_request(body.request_id, scrub_paths(str(exc)), status=400)
                     return
-                if isinstance(exc, HTTPException):
+                if isinstance(exc, APIError):
                     self._reject_request(body.request_id, exc.detail, status=exc.status_code)
                     return
                 text, _ = client_error_text(

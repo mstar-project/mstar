@@ -102,7 +102,7 @@ class _Model(StubModel):
     def kernel_settings(self):
         return {}
 
-    def get_node_resources(self):
+    def node_specs(self):
         return [KVSpec(
             resource_key="kv", nodes={"LLM"},
             config=PagedKVConfig(
@@ -348,7 +348,7 @@ def test_a_cache_every_engine_holding_it_keeps_shut_is_not_keyed():
         def kernel_settings(self):
             return {}
 
-        def get_node_resources(self):
+        def node_specs(self):
             return [KVSpec("kv", {"Thinker"}, PagedKVConfig(
                 num_layers=1, num_kv_heads=1, head_dim=8, max_seq_len=64, page_size=PAGE_SIZE,
             ))]
@@ -413,7 +413,7 @@ class _Talking(_ToyModel):
             groups={"LLM": ["prefill", "prefill_image"], "Talker": ["talk"]},
         )
 
-    def get_node_resources(self):
+    def node_specs(self):
         return [KVSpec(resource_key="kv", nodes={"LLM"}, config=PagedKVConfig(
             num_layers=1, num_kv_heads=1, head_dim=8, max_seq_len=64,
         ))]
