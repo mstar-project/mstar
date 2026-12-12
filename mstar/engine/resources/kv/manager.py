@@ -90,6 +90,7 @@ if TYPE_CHECKING:
         ResidentPlanner,
         ResidentWrites,
     )
+    from mstar.engine.resources.spec import NodeResourceSpec
 
 logger = logging.getLogger(__name__)
 # each request's admission line, off unless `MSTAR_LOG_REQUESTS=1` or DEBUG turns it on
@@ -928,6 +929,15 @@ class KVManager(AttentionResource):
             nodes=info.nodes,
             host_allowance=info.host_allowance,
         )
+
+    def read_refusal(self, spec: "NodeResourceSpec") -> str | None:
+        """Why ``spec``, a resource that depends on this pool, can't read the format the pool is stored in, or None.
+        Validation asks the spec the same before anything is built (`kv_format_problems`)."""
+        stored = self.kv_cache.format.name
+        if (formats := spec.kv_formats(self.name, self.config)) is None or stored in formats:
+            return None
+        return (f"KV {self.name}: the pool is stored in {stored}, and resource {spec.resource_key!r} "
+                f"({type(spec).__name__}) reads it in {', '.join(sorted(map(str, formats)))} only")
 
     def build_accelerator_graph_buffers(
         self, slots: list[CGSlotSpec], max_bs: int, max_seq_len: int,
