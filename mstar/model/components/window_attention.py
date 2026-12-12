@@ -6,8 +6,7 @@ Off ROCm this is SDPA, as the encoders called it before. On AMD GPUs SDPA runs
 AOTriton's flash kernel; AITER's FMHA (the kernel family the ragged attention
 resource runs there) is faster at these shapes, and it reads the projections'
 ``[batch, seq, heads, head_dim]`` views as they are, so the transposes around
-SDPA go as well. ``benchmark/asr_perf/whisper_encoder.py`` times the encoder
-either way.
+SDPA go as well.
 """
 
 from __future__ import annotations

@@ -9,6 +9,7 @@ sys.path.insert(0, ".")
 
 import pytest
 import torch
+import triton.language as tl
 
 from mstar.kernels import DeviceKey, registry, table
 from mstar.platforms import current_platform
@@ -68,6 +69,101 @@ def test_a_row_without_its_tiles_is_refused(tuned_table):
     _write(tuned_table, {"*": None})
     with pytest.raises(ValueError, match="needs its tiles"):
         kernels.get_config(M=4, E=8, N=64, K=32, top_k=2)
+
+
+TILE = {"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 32, "GROUP_SIZE_M": 1}
+
+
+@pytest.mark.parametrize("dropped", [(), ("kpack",)], ids=["torch>=2.12", "torch<2.12"])
+def test_a_rows_hip_options_launch_in_a_config_and_plain_rows_at_the_launch(dropped, monkeypatch):
+    """HIP options passed at a traced launch never reach triton.compile, so a row with them
+    launches fused_moe_kernel under a one-config autotune that carries them with the row's warps
+    and stages, one per set of options; a plain row launches the kernel itself, warps and stages
+    at the launch. A row with HIP options but no warps or stages compiles with the HIP backend's,
+    as its eager launch does, not with triton.Config's three stages. An option Inductor would
+    drop from a compiled launch reaches no launch."""
+    monkeypatch.setattr(kernels, "DROPPED_HIP_OPTIONS", dropped)
+    launches = []
+
+    class Kernel:
+        def __init__(self, name):
+            self.name = name
+
+        def __getitem__(self, grid):
+            return lambda *args, **kwargs: launches.append((self.name, kwargs))
+
+    wrapped = []
+    real = kernels._with_launch_options
+    monkeypatch.setattr(kernels, "fused_moe_kernel", Kernel("kernel"))
+    monkeypatch.setattr(kernels, "_with_launch_options", lambda options: (wrapped.append(options), Kernel("tuned"))[1])
+    m, e, n, k, top_k = 4, 8, 64, 32, 2
+    ids = torch.zeros(m, top_k, dtype=torch.int32)
+    tensors = (torch.zeros(m, k), torch.zeros(e, n, k), torch.zeros(m * top_k, n), torch.zeros(m, top_k), ids,
+               torch.zeros(64, dtype=torch.int32), torch.zeros(4, dtype=torch.int32), torch.zeros(1, dtype=torch.int32))
+    hip = {"num_warps": 8, "num_stages": 2, "waves_per_eu": 2, "matrix_instr_nonkdim": 16, "kpack": 2}
+    for options in (hip, {"num_warps": 4, "num_stages": 2}):
+        kernels.invoke_fused_moe_kernel(*tensors, False, top_k, {**TILE, **options}, tl.bfloat16)
+
+    assert wrapped == [tuple((name, value) for name, value in hip.items() if name not in dropped)]
+    (tuned, tuned_kwargs), (plain, plain_kwargs) = launches
+    assert (tuned, plain) == ("tuned", "kernel")
+    assert tuned_kwargs.keys().isdisjoint(hip) and tuned_kwargs.items() >= TILE.items()
+    assert plain_kwargs.items() >= {**TILE, "num_warps": 4, "num_stages": 2}.items()
+
+    monkeypatch.undo()
+    autotuner = real(tuple(hip.items()))
+    assert real(tuple(hip.items())) is autotuner
+    assert autotuner.fn is kernels.fused_moe_kernel and len(autotuner.configs) == 1
+    config = autotuner.configs[0]
+    assert (config.kwargs, config.num_warps, config.num_stages) == (
+        {name: hip[name] for name in kernels.HIP_OPTIONS}, 8, 2)
+    bare = real((("kpack", 2),)).configs[0]
+    assert (bare.kwargs, bare.num_warps, bare.num_stages) == ({"kpack": 2}, 4, 2)
+
+
+def test_every_launch_drops_just_the_hip_options_inductor_drops():
+    """Asked of the installed torch: the options Inductor compiles a HIP config with (triton_heuristics'
+    _create_compile_meta, then _create_compile_options) carry each HIP option of the config but the
+    dropped ones, and none becomes a kernel constant. Were one dropped there but kept here, eager and
+    compiled launches would run different kernels; kept there but dropped here, every launch would
+    lose an option it could keep."""
+    from types import SimpleNamespace
+
+    import triton
+    from torch._inductor.runtime.triton_heuristics import CachingAutotuner
+
+    hip = {"waves_per_eu": 2, "matrix_instr_nonkdim": 16, "kpack": 2}
+    autotuner = SimpleNamespace(triton_meta={"constants": {}}, inductor_meta={},
+                                fn=SimpleNamespace(params=[], arg_names=[]),
+                                device_props=SimpleNamespace(type="hip", cc="gfx942"))
+    cfg = triton.Config({"BLOCK_SIZE_M": 16, **hip}, num_warps=4, num_stages=2)
+    meta = CachingAutotuner._create_compile_meta(autotuner, cfg)
+    options = CachingAutotuner._create_compile_options(autotuner, cfg, meta)
+    assert set(meta["constants"]) == {"BLOCK_SIZE_M"}
+    assert {name for name in hip if options.get(name) == hip[name]} == set(hip) - set(kernels.DROPPED_HIP_OPTIONS)
+    assert set(hip) == set(kernels.HIP_OPTIONS)
+
+
+@pytest.mark.parametrize("gemm", ["gate/up", "down"])
+def test_hip_options_in_a_table_off_rocm_are_refused(gemm, monkeypatch):
+    """In either GEMM's launch, as from an sm_90.json in MSTAR_KERNEL_TABLES copied from an AMD
+    table. On ROCm the same row loads."""
+    from mstar import platforms
+
+    config = {**TILE, "num_warps": 4}
+    if gemm == "down":
+        config["down"] = {"waves_per_eu": 2}
+    else:
+        config["waves_per_eu"] = 2
+    (entry,) = table.parse_table({"format": 2, "op": "moe_gemm", "entries": [{
+        "dtype": "bfloat16", "shape": {"E": 8, "N": 64, "K": 32, "top_k": 2},
+        "provenance": {"device": "NVIDIA H100", "date": "2026-12-06", "harness": "test"},
+        "rows": {"*": {"impl": "triton", "config": config}}}]}, "moe_gemm", "tables/moe_gemm/sm_90.json")
+    monkeypatch.setattr(platforms, "resolve_platform", platforms.CudaPlatform)
+    with pytest.raises(ValueError, match=rf"sm_90.json: row \*'s {gemm} GEMM carries HIP compiler options"):
+        kernels._entry_tiles(entry)
+    monkeypatch.setattr(platforms, "resolve_platform", platforms.RocmPlatform)
+    assert kernels._entry_tiles(entry)
 
 
 @CUDA
@@ -199,7 +295,7 @@ def test_compiled_fused_experts_is_one_graph():
 
 # Launch options only Triton's HIP backend takes. An eager CUDA launch raises on them
 # ("Keyword argument ... was specified but unrecognised").
-HIP_LAUNCH_OPTIONS = frozenset({"waves_per_eu", "matrix_instr_nonkdim", "kpack"})
+HIP_LAUNCH_OPTIONS = frozenset(kernels.HIP_OPTIONS)
 
 
 def _tuned_on_amd(path) -> bool:

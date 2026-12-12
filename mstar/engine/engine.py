@@ -1371,7 +1371,7 @@ class Engine:
             with self._capture_into(plan, node_name) as planned, \
                     fp32_precision_scope(submodule_mgmt.fp32_precision):
                 runner.warmup_and_capture(planned)
-            if plan is not None or runner.any_graphs:
+            if plan is not None or runner.any_graphs or runner.any_refused:
                 submodule_mgmt.capture_runner = runner
             if runner.any_graphs:
                 submodule_mgmt.accelerator_graph_runner = runner
@@ -3627,7 +3627,7 @@ class Engine:
         ctx.resident_plan = None
         if lease is not None:
             batch.lease_slot(lease)
-            ctx.force_prefill = cg_runner.is_packed(lease)
+            ctx.force_prefill = cg_runner.forces_prefill(lease)
             ctx.lean = lease.bucket.lean
         return lease
 

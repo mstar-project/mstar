@@ -318,6 +318,26 @@ def _trim(ladder: list[int], tokens: int | None, at_least: int = 0) -> list[int]
     return rungs[:held + 1]
 
 
+def held_rung(ladder: list[int], tokens: int | None) -> int:
+    """The rung `apply_token_ladders` trims ``ladder`` to for steps of at most
+    ``tokens``: its first that holds them, or its longest (``tokens`` None, or
+    past every rung)."""
+    return _trim(ladder, tokens)[-1]
+
+
+def replayed_step_tokens(
+    config: AcceleratorGraphConfig, step_tokens: Callable[[str, int], int | None],
+    batch_sizes: Callable[[AcceleratorGraphConfig], list[int]],
+) -> int | None:
+    """The most tokens the scheduler gives a step that replays ``config``'s
+    captures: ``step_tokens`` of each of its replay walks at the capture's
+    widest batch (of ``batch_sizes``), None where any walk's steps have no
+    bound."""
+    rows = max(batch_sizes(config))
+    bounds = [step_tokens(walk, rows) for walk in config.replay_graph_walks]
+    return None if None in bounds else max(bounds)
+
+
 def apply_token_ladders(
     node: str, configs: list[AcceleratorGraphConfig], ladders: Mapping[str, Any],
     step_tokens: Callable[[str, int], int | None],
@@ -363,9 +383,7 @@ def apply_token_ladders(
             )
             continue
         for config in targets:
-            rows = max(batch_sizes(config))
-            bounds = [step_tokens(w, rows) for w in config.replay_graph_walks]
-            bound = None if None in bounds else max(bounds)
+            bound = replayed_step_tokens(config, step_tokens, batch_sizes)
             trimmed, top, dropped = {}, 0, []
             for k, rungs in sorted(ladders_by_batch_size(ladder).items()):
                 trimmed[k] = _trim(rungs, bound, top)
@@ -678,3 +696,13 @@ class PiecewisePackedConfig(PiecewiseAcceleratorGraphConfig):
         # zero-length padding rows keep the planned qo_indptr summing to the
         # real token count, so attention skips the padded tail
         return list(seq_lens) + [0] * (shape.bs - real_bs)
+
+
+def forces_prefill(config: AcceleratorGraphConfig | PiecewiseAcceleratorGraphConfig) -> bool:
+    """Whether a step that replays ``config``'s captures, or runs its region
+    eagerly, plans as prefill whatever its rows' lengths
+    (`StepContext.force_prefill`): a packed capture's replays may carry
+    one-token prompts, which a resource would otherwise take for decode rows.
+    The runners set the flag from this alone, and a resource answering for a
+    bucket reads it through `CGSlotSpec.forces_prefill`."""
+    return config.get_config_type() in (AcceleratorGraphConfigType.FLASH_INFER_PACKED, PiecewiseConfigType.PACKED)

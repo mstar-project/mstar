@@ -29,6 +29,7 @@ import torch
 
 from benchmark.kernels.roofline import DeviceFacts
 from mstar.kernels.table import TABLE_DIR, Choice, TableEntry, file_stem, normalize_amd_device_name, write_entry
+from mstar.platforms.interface import AMD_UNNAMED
 
 DEFAULT_ROOT = Path(__file__).resolve().parent / "results"
 
@@ -147,6 +148,11 @@ class ResultsStore:
         device_name = facts.name
         if device_name and facts.platform == "rocm":
             device_name = normalize_amd_device_name(device_name)
+            if per_product and device_name == AMD_UNNAMED:
+                raise ValueError(
+                    f"libdrm can't name this AMD GPU ({AMD_UNNAMED!r}). Add its PCI id to _AMD_PCI_NAMES "
+                    "in mstar/platforms/interface.py or promote by architecture (per_product=False)."
+                )
         stem_source = (
             (device_name or facts.product or facts.arch or "unknown")
             if per_product

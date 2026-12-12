@@ -13,9 +13,11 @@ on whether a capture succeeded. The batch sizes a bucket list is built from
 
 from __future__ import annotations
 
+import ast
 import gc
 import sys
 from contextlib import nullcontext
+from pathlib import Path
 from types import SimpleNamespace
 
 sys.path.insert(0, ".")
@@ -30,6 +32,7 @@ from mstar.engine.accelerator_graph_config import (
     AcceleratorGraphConfigType,
     PiecewiseConfigType,
     PiecewisePackedConfig,
+    forces_prefill,
     geometric_batch_sizes,
 )
 from mstar.engine.accelerator_graph_runner import (
@@ -445,6 +448,53 @@ def test_the_longest_row_a_bucket_can_hold():
     bucket = BucketKey(graph_walk="w", bs=16, num_tokens=1024)
     assert CGSlotSpec(bucket=bucket, slot=0, config=batched).max_row_tokens == 64
     assert CGSlotSpec(bucket=bucket, slot=0, config=packed).max_row_tokens == 1024
+
+
+def test_a_packed_capture_plans_its_steps_as_prefill():
+    """A packed capture's replays, whole-forward or piecewise, may carry
+    one-token prompts, so its steps plan as prefill whatever their rows'
+    lengths; a batched capture's don't. A resource answering for a bucket reads
+    the rule through the bucket (`CGSlotSpec.forces_prefill`)."""
+    bucket = BucketKey(graph_walk="w", bs=4, num_tokens=4)
+    for kind, forced in (
+        (AcceleratorGraphConfigType.FLASH_INFER_PACKED, True), (PiecewiseConfigType.PACKED, True),
+        (AcceleratorGraphConfigType.BASIC_BATCHED, False), (PiecewiseConfigType.BATCHED, False),
+    ):
+        config = SimpleNamespace(get_config_type=lambda kind=kind: kind)
+        assert forces_prefill(config) is forced, kind
+        assert CGSlotSpec(bucket=bucket, slot=0, config=config).forces_prefill is forced, kind
+
+
+def _force_prefill_values(tree: ast.AST):
+    """What each ``StepContext(force_prefill=...)`` and ``<x>.force_prefill = ...`` in ``tree`` sets the flag to."""
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and getattr(node.func, "id", getattr(node.func, "attr", None)) == "StepContext":
+            yield from (keyword.value for keyword in node.keywords if keyword.arg == "force_prefill")
+        elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            if any(isinstance(target, ast.Attribute) and target.attr == "force_prefill" for target in targets):
+                yield node.value
+
+
+def test_every_step_context_takes_force_prefill_from_the_one_rule():
+    """The runners and the engine set ``force_prefill`` from `forces_prefill`
+    alone (directly, through `CGSlotSpec.forces_prefill`, or the runner's
+    `forces_prefill(lease)`). A setter with a rule of its own could plan a
+    step otherwise than a resource's capture answer for its bucket assumed,
+    as GDN's, which captures a bucket of one-token rows on its decode kernel
+    only where the bucket doesn't force prefill."""
+    root = Path(__file__).resolve().parents[2]
+    setters, own_rule = 0, []
+    for path in sorted((root / "mstar").rglob("*.py")):
+        source = path.read_text(encoding="utf-8")
+        if "force_prefill" not in source:
+            continue
+        for value in _force_prefill_values(ast.parse(source, str(path))):
+            setters += 1
+            if "forces_prefill" not in ast.unparse(value):
+                own_rule.append(f"{path.relative_to(root)}:{value.lineno}: {ast.unparse(value)}")
+    assert setters >= 3, "the guard no longer finds the runners' and the engine's setters"
+    assert not own_rule, own_rule
 
 
 @requires_cuda

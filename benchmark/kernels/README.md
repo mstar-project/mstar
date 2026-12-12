@@ -27,27 +27,33 @@ gets faster on a GPU without a change to model code.
    built-in config), the built-in config, the best candidate, and the chosen row, in
    microseconds per call, timed from a CUDA graph with cold weights. A candidate whose output is
    outside its implementation's tolerance of the reference output is dropped before it is timed,
-   so it is never written, and neither is a current row that fails the same check. A bucket
-   keeps its current row unless the best candidate beats it by `--min-gain` (2%), so re-sweeping
-   a GPU rewrites only rows that measurably improve. `--fresh` decides from scratch, against the
-   built-in config. Before writing, the sweep checks the entry the way the kernel's lookup does,
-   so it never writes one a server would refuse.
+   so it is never written, and neither is a current row that fails the same check. Where no
+   choice passes at a bucket, the sweep writes nothing: the rows around it would take its counts.
+   A bucket keeps its current row unless the best candidate beats it by `--min-gain` (2%), so
+   re-sweeping a GPU rewrites only rows that measurably improve. `--fresh` decides from scratch,
+   against the built-in config. Before writing, the sweep checks the entry the way the kernel's
+   lookup does, so it never writes one a server would refuse.
 
 3. Serve with `MSTAR_KERNEL_TABLES=~/kernel-tables` and A/B it against the same build without
    (see `.claude/skills/benchmarking`). Then `--write` puts the entry into the package's table,
-   with the GPU, date, versions, commit and command it came from, to commit with the numbers.
+   with the GPU, date, versions, commit and command it came from (with the flags that chose its
+   rows: `--buckets`, `--quick`, `--fresh`, `--min-gain`), to commit with the numbers.
 
 `--list` prints every op and the shapes each table file covers.
 
 ## How a config is found
 
 - A table file is named for one GPU model (the name `mstar.kernels.device_key()` gives it,
-  non-alphanumerics as `_`) or for an architecture (`sm_90`, `gfx942`). On CUDA that name is
-  `torch.cuda.get_device_name()`; on ROCm it drops a virtual function's " VF", names a tuned GPU
-  that libdrm calls "AMD Radeon Graphics" by its PCI id, and spells "Mi325X" as "MI325X". The
-  sweep's `--out` names its files this way. A lookup searches `MSTAR_KERNEL_TABLES`' directories,
-  then the package's, the GPU's file before its architecture's, and takes the first entry for the
-  dtype and shape. Without one, the kernel keeps its built-in config.
+  non-alphanumerics as `_`) or for an architecture (`sm_90`, `gfx942`). That name is the
+  platform's `device_name()`, `torch.cuda.get_device_name()` but for an Instinct GPU libdrm calls
+  "AMD Radeon Graphics", which the platform names by its PCI id; the table key drops an AMD
+  virtual function's " VF". The sweep names its files this way. A file under that
+  fallback name would apply to every AMD GPU libdrm can't name, so a GPU still under it reads
+  only its architecture's file, and the sweep refuses to write one for it: add the GPU's PCI id
+  to `mstar/platforms/interface.py`, or write the architecture's file (`--arch`). A lookup
+  searches `MSTAR_KERNEL_TABLES`' directories, then the package's, the GPU's file before its
+  architecture's, and takes the first entry for the dtype and shape. Without one, the kernel
+  keeps its built-in config.
 - A row names an implementation and its config, and takes the token counts up to its key; the
   `"*"` row, always last, takes every count above. Rows are checked when a table is read: a
   malformed table raises rather than silently stop applying.
@@ -79,7 +85,11 @@ gets faster on a GPU without a change to model code.
 ## The ops
 
 - `moe_gemm`: `fused_experts`' bf16 grouped GEMMs (Qwen3-Omni, Command A+): tiles per token
-  count.
+  count. On AMD GPUs the sweep also tunes Triton's HIP compiler options (`waves_per_eu`,
+  `matrix_instr_nonkdim`, `kpack`), which ride in the row's config into eager and compiled
+  launches alike. Before torch 2.12, Inductor drops `kpack` from a compiled launch, so there
+  every launch drops it and the sweep doesn't search it: a table carries no option a served
+  launch would lose. Off ROCm a row with HIP options is refused at load.
 - `moe_decode`: the small-batch fp8 MoE's per-pair kernels (`--dtype float8_e4m3fn --shape
   H=...,E=...,I=...,K=...`: hidden, experts, one rank's intermediate, top-k). Its rows are the
   per-pair tiles by token count, then the grouped `"*"` row. Its `bfloat16` entries are

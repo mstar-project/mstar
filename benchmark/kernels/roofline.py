@@ -34,7 +34,7 @@ KiB, MiB, GiB = 1 << 10, 1 << 20, 1 << 30
 @dataclasses.dataclass(frozen=True)
 class DeviceFacts:
     platform: str
-    # as torch reports it, e.g. "AMD Instinct MI300X"
+    # the name used for kernel tables, e.g. "AMD Instinct MI300X"
     name: str | None = None
     # the name normalized, e.g. "mi300x"; products of one arch (MI300X, MI325X)
     # share binaries but not timings
@@ -175,11 +175,12 @@ def facts_for(
 
 
 @functools.cache
-def _gpu_facts(platform_name: str, arch: str | None, index: int) -> DeviceFacts:
-    from mstar.kernels.table import _amd_device_name
+def _gpu_facts(platform_name: str, arch: str | None, index: int, name: str | None) -> DeviceFacts:
+    from mstar.kernels.table import normalize_amd_device_name
 
     props = torch.cuda.get_device_properties(index)
-    name = _amd_device_name(props.name, index) if platform_name == "rocm" else props.name
+    if platform_name == "rocm" and name:
+        name = normalize_amd_device_name(name)
     return facts_for(
         platform_name,
         name=name,
@@ -204,7 +205,7 @@ def device_facts(device=None, *, platform: Platform | None = None) -> DeviceFact
     index = device if isinstance(device, int) else (torch.device(device).index if device is not None else None)
     if index is None:
         index = torch.cuda.current_device()
-    return _gpu_facts(platform.name, platform.arch(torch.device("cuda", index)), index)
+    return _gpu_facts(platform.name, platform.arch(torch.device("cuda", index)), index, platform.device_name(index))
 
 
 _PEAK_KEY = {

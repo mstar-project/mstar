@@ -68,8 +68,9 @@ class GDNWrapper(ABC):
 
     @property
     def takes_strided_inputs(self) -> bool:
-        """Whether the kernel reads strided `v`/`a`/`b` (column views of the
-        fused projection and conv output) as they are, sparing a copy each."""
+        """Whether the kernel reads strided `q`/`k`/`v`/`a`/`b` (column views of
+        the fused projection and conv output) as they are; see
+        `GDNPrefillKernel.takes_strided_inputs`."""
         return self._kernel.takes_strided_inputs
 
     @abstractmethod
@@ -152,6 +153,7 @@ class GDNPrefillWrapper(GDNWrapper):
         null_slot_id: int = 0,
         *,
         kernels: GDNKernels,
+        rows: int | None = None,
     ):
         super().__init__(
             device=device,
@@ -162,8 +164,10 @@ class GDNPrefillWrapper(GDNWrapper):
             null_slot_id=null_slot_id,
         )
         self._has_sink_state = has_sink_state
+        # `rows`: what a captured bucket's steps plan, when fewer than the `bs`
+        # its buffers hold (see `GDNKernels.captured_prefill`)
         self._kernel: GDNPrefillKernel = (
-            kernels.captured_prefill(bs, num_tokens) if accelerator_graph
+            kernels.captured_prefill(bs, num_tokens, rows=rows) if accelerator_graph
             else kernels.chunked_prefill()
         )
 
@@ -711,6 +715,12 @@ class GDNMixedWrapper(GDNWrapper):
     Both halves run the resource's ``GDNKernels``.
     """
 
+    @staticmethod
+    def prefill_rows(max_prefill_rows: int) -> int:
+        """The rows a captured split's prefill half plans: one sequence more
+        than the prompt rows, the decode run's."""
+        return max_prefill_rows + 1
+
     def __init__(
         self,
         device: torch.device,
@@ -739,10 +749,9 @@ class GDNMixedWrapper(GDNWrapper):
         self._staged = kernels.stages_prefill_inputs
         if not self._staged:
             kernels = kernels.without_qk_l2norm()
-        # one sequence more than the prompt rows: the decode run's
         self._prefill = GDNPrefillWrapper(
             device=device, pad_slot_id=pad_slot_id,
-            num_tokens=num_tokens, bs=max_prefill_rows + 1 if accelerator_graph else None,
+            num_tokens=num_tokens, bs=self.prefill_rows(max_prefill_rows) if accelerator_graph else None,
             has_sink_state=has_sink_state, accelerator_graph=accelerator_graph,
             null_slot_id=null_slot_id, kernels=kernels,
         )

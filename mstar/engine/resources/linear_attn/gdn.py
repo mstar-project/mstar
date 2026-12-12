@@ -11,7 +11,7 @@ block as a plain tensor argument to ``run``.
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 
 import torch
 
@@ -108,8 +108,9 @@ class GDNManager(LinearAttnManager):
         self._cg_max_bs = 0
         self._cg_max_tokens = 0
         self._cg_wrappers: dict[CGSlotKey, GDNWrapper] = {}
-        # buckets `can_capture_step` refuses: warmed on the eager wrappers, which run them when serving
-        self._eager_buckets: set[BucketKey] = set()
+        # each capture bucket a runner gave (`note_capture_buckets`) to the longest row of a bucket a step of a
+        # split's walks replays, of that runner's buckets; None where the runner gave none of a split walk
+        self._split_walk_tokens: dict[BucketKey, int | None] = {}
         # The prefills' state checkpoints, sized once to the largest bucket and
         # shared: one forward runs at a time, and each graph holds the address.
         # An eager step fits it (`RecurrentStatePool._checkpoint_every`), and
@@ -232,11 +233,8 @@ class GDNManager(LinearAttnManager):
         """The wrapper this (label, walk) plans into, built once and reused.
 
         Under capture it is keyed per (bucket, slot, label) and sized to the
-        bucket, since the graph holds its buffers' addresses. A bucket that is not
-        captured runs on the eager wrappers, warm-up included.
+        bucket, since the graph holds its buffers' addresses.
         """
-        if lease is not None and lease.bucket in self._eager_buckets:
-            lease = None
         if lease is None:
             # every walk can run eagerly under one label
             kind = "split" if split is not None else ("verify", verify_block) if verify_block is not None else is_decode
@@ -298,6 +296,8 @@ class GDNManager(LinearAttnManager):
                     has_sink_state=self._has_sink,
                     null_slot_id=null_slot_id,
                     kernels=self._kernels,
+                    # a step of the bucket plans its rows (a replay pads to them)
+                    rows=lease.bucket.bs if lease is not None else None,
                 )
         wrapper = store[key]
         # a captured bucket's wrapper is keyed by its slot alone, and a verify step's graph holds its block's buffers
@@ -416,12 +416,11 @@ class GDNManager(LinearAttnManager):
         in_kernel = plan.qk_l2norm_in_kernel and (split is None or self._split_exchange == "ulysses")
         if self.config.qk_l2norm and not in_kernel:
             q, k = compiled(_l2norm_qk, dynamic_args=(0, 1))(q, k)
-        # a split projection gives column views; copy only for a kernel that
-        # needs them contiguous
+        # A split projection gives column views. A kernel that doesn't read them
+        # strided gets each packed, which costs nothing where it already is (q
+        # and k out of the L2 norm above).
         if not plan.takes_strided_inputs:
-            v = v.contiguous()
-            a = a.contiguous()
-            b = b.contiguous()
+            q, k, v, a, b = (t.contiguous() for t in (q, k, v, a, b))
         if isinstance(plan, GDNVerifyWrapper):
             # the forward leaves the slots as they were, which is what the rerun starts from
             out, rerun = plan.verify(q, k, v, a, b, state_layer, a_log, dt_bias)
@@ -668,14 +667,7 @@ class GDNManager(LinearAttnManager):
     def build_accelerator_graph_buffers(
         self, slots: list[CGSlotSpec], max_bs: int, max_seq_len: int,
     ) -> None:
-        eager = [spec for spec in slots if not self._captures(spec)]
-        if eager:
-            # the runners name the buckets; this says why, once, with the setting that moves the bound
-            logger.info(
-                "GDN runs %d capture buckets eagerly: %s", len({spec.bucket for spec in eager}),
-                self._kernels.uncapturable_prefill(min(spec.max_row_tokens for spec in eager)),
-            )
-        self._eager_buckets.update(spec.bucket for spec in eager)
+        del slots
         # A floor under every capture wrapper's row count, so none reallocates
         # if a wider layout reaches it; announced before any bucket plans.
         self._cg_max_bs = max(self._cg_max_bs, max_bs)
@@ -684,18 +676,95 @@ class GDNManager(LinearAttnManager):
     def can_capture_step(self, step: LinearAttnStep, spec: CGSlotSpec | None = None) -> bool:
         return super().can_capture_step(step, spec) and (spec is None or self._captures(spec))
 
+    def note_capture_buckets(
+        self, specs: Sequence[CGSlotSpec], step_tokens: Callable[[CGSlotSpec], int | None],
+    ) -> None:
+        """Keep, for each bucket given, the longest row of a bucket of the
+        same runner that a step of a split's walks replays: a mixed step's and
+        its prompts' own (Qwen3.5's ``mixed`` and ``prefill_text``). Of each
+        capture and batch size, that is the bucket of the rung
+        `apply_token_ladders` would trim its ladder to, the first that holds
+        the most tokens such a step runs (``step_tokens``, the step budget), or
+        the longest where the steps have no bound. It is the chunked kernel's
+        default captured bound (`AiterGDNKernels.captured_prefill_bound`), so a
+        longer bucket, one no text step fills or a media prompt prefilled whole
+        as one row, runs eagerly.
+
+        An answer about a bucket reads its own runner's bound (None where that
+        runner has no split walk's bucket), whatever order the runners prepare
+        or ask in. Two runners may not give the same bucket: its bound and its
+        capture wrappers are kept by bucket, not by runner, so one runner's
+        answer would choose the other's kernel.
+        No model shares a GDN resource that way (Qwen3.5's is its LLM node's
+        alone, captured whole); such a layout fails here, at load."""
+        # deferred: the config module imports the resources package
+        from mstar.engine.accelerator_graph_config import held_rung
+
+        # each runner gives its buckets once, as it prepares (`cleanup` forgets them)
+        shared = {spec.bucket for spec in specs} & self._split_walk_tokens.keys()
+        if shared:
+            raise ValueError(
+                f"two capture runners share this GDN resource and both capture {sorted(map(str, shared))[:3]}: "
+                "GDN keeps a bucket's capture answer and wrappers by bucket, not by runner, so "
+                "one runner would replay the kernel the other's answer chose. Give the runners' captures "
+                "their own walks or key (additional_key_info)"
+            )
+
+        walks = {walk for split in self._splits.values() for walk in (split.combined_walk, *split.prefill_walks)}
+        # (capture, batch size) -> one of its buckets, for the step bound, and its rungs, each
+        # rung's bucket's longest row
+        ladders: dict[tuple[int | None, int], tuple[CGSlotSpec, dict[int, int]]] = {}
+        for spec in specs:
+            if spec.bucket.graph_walk in walks:
+                _, rows = ladders.setdefault((spec.config_idx, spec.bs), (spec, {}))
+                # a rung counts the step's tokens, as the ladder `apply_token_ladders` trims does
+                rows[spec.num_tokens // spec.config.total_tokens_multiplier] = spec.max_row_tokens
+        bound = max((
+            rows[held_rung(list(rows), step_tokens(spec))] for spec, rows in ladders.values()
+        ), default=None)
+        self._split_walk_tokens.update((spec.bucket, bound) for spec in specs)
+        refused = [spec for spec in specs if not self._captures(spec)]
+        if refused:
+            # the runners name the buckets; this says why, once, with the setting that moves the bound
+            first = min(refused, key=lambda spec: spec.max_row_tokens)
+            logger.info(
+                "GDN runs %d capture buckets eagerly: %s", len({spec.bucket for spec in refused}),
+                self._kernels.uncapturable_prefill(
+                    first.max_row_tokens, self._prefill_rows(first), self._split_walk_bound(first),
+                    first.num_tokens,
+                ),
+            )
+
+    def _split_walk_bound(self, spec: CGSlotSpec) -> int | None:
+        """The bound `note_capture_buckets` kept for ``spec``'s runner, None for a bucket no runner gave."""
+        return self._split_walk_tokens.get(spec.bucket)
+
     def _captures(self, spec: CGSlotSpec) -> bool:
-        # one-token rows take the decode kernel, which every backend captures;
-        # a longer row takes the prefill kernel the backend can capture, whose
-        # cost may grow with that row
-        return spec.max_row_tokens <= 1 or self._kernels.uncapturable_prefill(spec.max_row_tokens) is None
+        # A bucket whose steps take the decode kernel alone captures on every
+        # backend: one-token rows (`_build_plan`), outside a packed capture,
+        # which forces the prefill kernel, and a split walk, whose fresh
+        # one-token rows are prompts. Any other takes a prefill kernel, which
+        # captures where the backend can, its cost growing with the longest row.
+        decodes = spec.max_row_tokens <= 1 and not spec.forces_prefill and spec.bucket.graph_walk not in self._splits
+        return decodes or self._kernels.uncapturable_prefill(
+            spec.max_row_tokens, self._prefill_rows(spec), self._split_walk_bound(spec), spec.num_tokens,
+        ) is None
+
+    def _prefill_rows(self, spec: CGSlotSpec) -> int:
+        """How many rows the prefill kernel of a capture of ``spec`` plans, as
+        `_get_wrapper` builds it: a split walk's prefill half
+        (`GDNMixedWrapper.prefill_rows`), otherwise the bucket's rows."""
+        split = self._splits.get(spec.bucket.graph_walk)
+        if split is not None:
+            return GDNMixedWrapper.prefill_rows(split.max_prefill_rows(self._max_rows_in_combined, spec.bs))
+        return spec.bs
 
     def cleanup(self):
         self._cg_wrappers.clear()
-        self._eager_buckets.clear()
         self._eager_wrappers.clear()
         self._current.clear()
         self._split_rows.clear()
+        self._split_walk_tokens.clear()
         self._checkpoints = None
         self._kept_conv, self._kept_delta, self._verify_block = (), (), None
 

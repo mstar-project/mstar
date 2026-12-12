@@ -27,6 +27,7 @@ import torch
 from mstar.kernels import Choice, device_key, get_op, op_names, table_dirs
 from mstar.kernels.registry import KernelOp, describe_rows, reset_lookups
 from mstar.kernels.table import TABLE_DIR, Rows, TableEntry, dtype_name, file_stem, load_table, write_entry
+from mstar.platforms.interface import AMD_UNNAMED
 
 # op -> the class that sweeps it ("module:Class")
 OP_SWEEPS = {
@@ -34,6 +35,7 @@ OP_SWEEPS = {
     "moe_decode": "benchmark.kernels.moe_decode:MoeDecodeSweep",
     "ragged_attention": "benchmark.kernels.ragged_attention:RaggedAttentionSweep",
 }
+MIN_GAIN = 0.02  # --min-gain's default
 
 
 @dataclass
@@ -161,6 +163,10 @@ def sweep(op_name: str, shape: dict[str, int], dtype: torch.dtype, buckets, quic
     cls = _sweeper(op_name)
     device = torch.device("cuda", torch.cuda.current_device())
     dev = device_key(device)
+    if out_dir is not None and not arch and dev.name == AMD_UNNAMED:
+        raise SystemExit(f"libdrm can't name this AMD GPU ({AMD_UNNAMED!r}), and a table under that name would "
+                         "apply to every AMD GPU it can't name: add the GPU's PCI id to _AMD_PCI_NAMES in "
+                         "mstar/platforms/interface.py, or write the architecture's file (--arch)")
     reasons = op.unavailable(op.target(dtype, shape, device))
     if len(reasons) == len(op.impls):
         raise SystemExit(f"{op_name} can't run {dtype_name(dtype)} {shape} here: {reasons}")
@@ -172,12 +178,13 @@ def sweep(op_name: str, shape: dict[str, int], dtype: torch.dtype, buckets, quic
     now = describe_rows(entry.rows) if entry is not None else "built-in configs" + (" (--fresh)" if fresh else "")
     print(f"# now: {now}", flush=True)
     print(f"{op.bucket or 'bucket':>8} {'current':>8} {'default':>8} {'best':>8} {'chosen':>8}  row", flush=True)
-    chosen, measured = [], {}
+    chosen, measured, failed = [], {}, []
     for bucket in buckets:
         r = sweeper.run_bucket(bucket, None if entry is None else op.row_for(entry.rows, bucket))
         picked = pick_row(r, min_gain)
         if picked is None:
-            print(f"{bucket:>8}  no candidate passed the reference check; no row", flush=True)
+            print(f"{bucket:>8}  no choice passed the reference check", flush=True)
+            failed.append(bucket)
             continue
         row, us = picked
         chosen.append((bucket, row))
@@ -190,11 +197,17 @@ def sweep(op_name: str, shape: dict[str, int], dtype: torch.dtype, buckets, quic
                        "chosen": row.to_json(), "timed": r.timed, "rejected": r.rejected})
         print(f"{bucket:>8} {_us(r.current_us):>8} {_us(r.default_us):>8} {_us(r.best_us):>8} {_us(us):>8}  "
               f"{row.describe()}", flush=True)
+    if failed:
+        # whatever was written, the rows around such a bucket would take its counts, unchecked there
+        print(f"# not written: no choice passed the reference check at {failed}", flush=True)
+        return False
     if not chosen:
         print("# no rows: nothing to write", flush=True)
         return True
-    if buckets != tuple(cls.default_buckets):
-        command += f" --buckets {','.join(map(str, buckets))}"
+    # the flags that chose these rows, so the recorded command sweeps them again
+    flags = {f"--buckets {','.join(map(str, buckets))}": buckets != tuple(cls.default_buckets), "--quick": quick,
+             "--fresh": fresh, f"--min-gain {min_gain}": min_gain != MIN_GAIN}
+    command = " ".join([command, *(flag for flag, given in flags.items() if given)])
     try:
         rows = sweeper.rows(chosen) if hasattr(sweeper, "rows") else assemble_rows(chosen)
         # a plugin's own provenance: what it timed beyond the op, shape and dtype
@@ -226,7 +239,7 @@ def main() -> None:
     parser.add_argument("--fresh", action="store_true",
                         help="take the built-in config, not the tables, as what runs now")
     parser.add_argument("--note", help="recorded in the entry's provenance, e.g. the model and TP")
-    parser.add_argument("--min-gain", type=float, default=0.02,
+    parser.add_argument("--min-gain", type=float, default=MIN_GAIN,
                         help="replace a bucket's current row only when the best is this much faster (0.02: 2%%)")
     where = parser.add_mutually_exclusive_group()
     where.add_argument("--out", type=Path, help="write DIR/<op>/<GPU>.json (for MSTAR_KERNEL_TABLES)")

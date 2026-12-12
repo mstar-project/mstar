@@ -61,10 +61,11 @@ def device(request, monkeypatch):
     if request.param == "cuda":
         _needs_cuda()
     else:
-        from mstar.engine.resources.linear_attn import gdn, wrappers
+        from mstar.engine.resources.linear_attn import gdn, gdn_kernels, wrappers
 
         monkeypatch.setattr(wrappers, "compiled", lambda fn, **options: fn)
         monkeypatch.setattr(gdn, "compiled", lambda fn, **options: fn)
+        monkeypatch.setattr(gdn_kernels, "compiled", lambda fn, **options: fn)
     return torch.device(request.param)
 
 

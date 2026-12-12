@@ -52,7 +52,9 @@ from mstar.engine.resources import (
     AttentionSpec,
     AttentionStep,
     AttnBackend,
+    BucketKey,
     KVSpec,
+    SlotLease,
     StepContext,
 )
 from mstar.engine.resources.attn import flex as flex_module
@@ -439,14 +441,20 @@ def test_stage_writes_each_rows_own_visibility_at_its_own_world_and_frame():
             )
 
 
-def test_capture_plan_requires_preallocated_mask_addresses():
+def test_only_a_leased_plan_requires_preallocated_mask_addresses():
     manager = build_attention(AttnBackend.FLEX, ring_config())
     ctx = StepContext(
         request_ids=("r",), graph_walk="rollout", slot=0, capture=True,
+        slot_lease=SlotLease(slot=0, bucket=BucketKey("rollout", bs=1, num_tokens=TPF)),
         plan_results={"kv": RingPlan(("r",), (0,), (0,))},
     )
     with pytest.raises(RuntimeError, match="not allocated before accelerator graph capture"):
         manager.plan(AttentionStep(), ctx)
+
+    # A refused bucket warms with synthetic rows but no lease.
+    ctx.slot_lease = None
+    manager.plan(AttentionStep(), ctx)
+    assert manager._step_masks
 
 
 # ---------------------------------------------------------------------------
