@@ -1,5 +1,5 @@
 """Tests for mstar.model.components.varlen_attention and BAGEL's eager ViT dispatch.
-The AITER kernel itself is tested on ROCm hardware in test/rocm/test_varlen_attention.py."""
+GPU parity is covered in test_varlen_attention.py."""
 
 import sys
 import types
@@ -8,8 +8,9 @@ import pytest
 import torch
 
 from mstar.engine.resources.attn.ragged import aiter as aiter_ragged
+from mstar.engine.resources.attn.ragged import flashinfer as fi_ragged
 from mstar.model.components import varlen_attention as va
-from mstar.platforms import dispatch as platform_dispatch
+from mstar.platforms import CpuPlatform, CudaPlatform, RocmPlatform
 
 
 @pytest.fixture(autouse=True)
@@ -17,46 +18,40 @@ def _reset_varlen_dispatch():
     va._varlen_attention.reset()
     aiter_ragged.aiter_varlen_unavailable_reason.cache_clear()
     yield
+    fi_ragged._eager_wrapper.cache_clear()
+    fi_ragged._eager_workspace.cache_clear()
     va._varlen_attention.reset()
     aiter_ragged.aiter_varlen_unavailable_reason.cache_clear()
 
 
-@pytest.mark.parametrize(("platform", "aiter_state", "expected"), [
-    ("rocm", "ok", True),
-    ("rocm", "missing", False),
-    ("rocm", "broken_import", False),
-    ("cuda", "ok", False),
-    ("cpu", "ok", False),
+@pytest.mark.parametrize(("platform", "package", "symbol", "kernel"), [
+    (RocmPlatform, "aiter", "flash_attn_varlen_func", va.varlen_attention),
+    (CudaPlatform, "flashinfer", "BatchPrefillWithRaggedKVCacheWrapper", fi_ragged.flashinfer_varlen_attention),
+    (CpuPlatform, "flashinfer", "BatchPrefillWithRaggedKVCacheWrapper", None),
 ])
-def test_varlen_kernel_uses_platform_dispatch_and_real_aiter_import(monkeypatch, platform, aiter_state, expected):
-    """Availability dispatches by platform and requires AITER's varlen symbol
-    to actually import (a broken/partial aiter package falls back instead of
-    failing at forward time)."""
-    monkeypatch.setattr(platform_dispatch, "current_platform", types.SimpleNamespace(name=platform))
-    if aiter_state == "ok":
-        fake_aiter = types.ModuleType("aiter")
-        fake_aiter.flash_attn_varlen_func = lambda *a, **k: None
-        monkeypatch.setitem(sys.modules, "aiter", fake_aiter)
-    elif aiter_state == "broken_import":
-        # Package exists in sys.modules (find_spec would say present), but importing the symbol fails.
-        fake_aiter = types.ModuleType("aiter")
-        monkeypatch.setitem(sys.modules, "aiter", fake_aiter)
-    else:
-        monkeypatch.setitem(sys.modules, "aiter", None)
+@pytest.mark.parametrize("state", ["ok", "missing", "broken_import"])
+def test_varlen_kernel_requires_platform_and_import(monkeypatch, platform, package, symbol, kernel, state):
+    monkeypatch.setattr("mstar.platforms.resolve_platform", platform)
+    module = types.ModuleType(package)
+    if state == "ok":
+        setattr(module, symbol, lambda *a, **k: None)
+    monkeypatch.setitem(sys.modules, package, None if state == "missing" else module)
 
-    assert va.varlen_attention_available() is expected
-    assert (va.varlen_attention_kernel() is va.varlen_attention) is expected
+    expected = kernel if state == "ok" else None
+    assert va.varlen_attention_available() is (expected is not None)
+    assert va.varlen_attention_kernel() is expected
 
 
-def test_fake_kernel_shapes():
+@pytest.mark.parametrize("kernel", [va.varlen_attention, fi_ragged.flashinfer_varlen_attention])
+def test_fake_kernel_shapes(kernel):
     from torch._subclasses.fake_tensor import FakeTensorMode
 
     with FakeTensorMode():
-        q = torch.empty(10, 4, 72)
-        v = torch.empty(12, 2, 72)
-        cu = torch.empty(3, dtype=torch.int32)
-        out = torch.ops.mstar.varlen_attention(q, v, v, cu, cu, 6, 7, False, None)
-    assert out.shape == (10, 4, 72)
+        q = torch.empty(10, 4, 72, device="cuda")
+        v = torch.empty(12, 2, 72, device="cuda")
+        cu = torch.empty(3, dtype=torch.int32, device="cuda" if kernel is va.varlen_attention else "cpu")
+        out = kernel(q, v, v, cu, cu, 6, 7, False, None)
+    assert out.shape == (10, 4, 72) and out.device == q.device
 
 
 def test_varlen_op_returns_contiguous_output(monkeypatch):
@@ -78,6 +73,56 @@ class _CudaTensor(torch.Tensor):
     @property
     def is_cuda(self) -> bool:
         return True
+
+
+def test_bagel_vit_attend_cuda(monkeypatch):
+    from mstar.model.bagel.components import vit_encoder
+    from mstar.model.bagel.config import BagelViTConfig
+
+    monkeypatch.setattr("mstar.platforms.resolve_platform", CudaPlatform)
+    cfg = BagelViTConfig(hidden_size=288, num_attention_heads=4, num_hidden_layers=1)
+    attn = vit_encoder.BagelViTAttention(cfg, layer=0)
+    q = torch.randn(5, 4, 72).as_subclass(_CudaTensor)
+    # Shape is available, but a readback of the device offsets raises.
+    device_cu = torch.empty(3, dtype=torch.int32, device="meta")
+    host_cu = torch.tensor([0, 2, 5], dtype=torch.int32)
+    plans = []
+
+    class FlashInfer:
+        def __init__(self, workspace, layout, backend):
+            assert backend == "auto"
+
+        def plan(self, cu_q, cu_k, hq, hk, dim, **kwargs):
+            plans.append((cu_q.tolist(), cu_k.tolist(), hq, hk, dim, kwargs["sm_scale"]))
+
+        def run(self, q, k, v):
+            return q + 1
+
+    fake_fi = types.SimpleNamespace(BatchPrefillWithRaggedKVCacheWrapper=FlashInfer)
+    monkeypatch.setitem(sys.modules, "flashinfer", fake_fi)
+
+    def flash(q, k, v, **kwargs):
+        assert kwargs["cu_seqlens_q"] is kwargs["cu_seqlens_k"] is device_cu
+        return q
+
+    monkeypatch.setattr(vit_encoder, "_FLASH_ATTN_AVAILABLE", True)
+    monkeypatch.setattr(vit_encoder, "flash_attn_varlen_func", flash)
+    assert attn.attend(q, q, q, device_cu, 3, cu_seqlens_cpu=host_cu) is q
+
+    monkeypatch.setattr(vit_encoder, "_FLASH_ATTN_AVAILABLE", False)
+    single = attn.attend(q, q, q, device_cu[:2], 5)
+    assert torch.equal(single, vit_encoder._sdpa_varlen(q, q, q, device_cu[:2], False, None))
+    assert not plans
+
+    for _ in range(2):
+        out = attn.attend(q, q, q, device_cu, 3, scale=0.125, cu_seqlens_cpu=host_cu)
+        assert torch.equal(out, q + 1)
+    assert plans == [([0, 2, 5], [0, 2, 5], 4, 4, 128, 0.125)]
+
+    va._varlen_attention.reset()
+    monkeypatch.setitem(sys.modules, "flashinfer", None)
+    expected = vit_encoder._sdpa_varlen(q, q, q, host_cu, False, None)
+    assert torch.equal(attn.attend(q, q, q, host_cu, 3), expected)
 
 
 def test_bagel_vit_attend_dispatches_to_varlen_op_or_sdpa(monkeypatch):
@@ -110,7 +155,7 @@ def test_bagel_vit_attend_dispatches_to_varlen_op_or_sdpa(monkeypatch):
     fake_aiter = types.ModuleType("aiter")
     fake_aiter.flash_attn_varlen_func = fake_aiter_fn
     monkeypatch.setitem(sys.modules, "aiter", fake_aiter)
-    monkeypatch.setattr(platform_dispatch, "current_platform", types.SimpleNamespace(name="rocm"))
+    monkeypatch.setattr("mstar.platforms.resolve_platform", RocmPlatform)
 
     out = attn.attend(q, k, v, cu, max_seqlen=3, causal=False, scale=0.125)
     assert torch.equal(out, sentinel)
@@ -152,7 +197,7 @@ def test_bagel_vit_attend_cpu_tensors_use_sdpa_on_rocm(monkeypatch):
     fake_aiter = types.ModuleType("aiter")
     fake_aiter.flash_attn_varlen_func = fake_aiter_fn
     monkeypatch.setitem(sys.modules, "aiter", fake_aiter)
-    monkeypatch.setattr(platform_dispatch, "current_platform", types.SimpleNamespace(name="rocm"))
+    monkeypatch.setattr("mstar.platforms.resolve_platform", RocmPlatform)
 
     sdpa_calls = []
     orig_sdpa = vit_encoder._sdpa_varlen
@@ -170,11 +215,11 @@ def test_bagel_vit_attend_cpu_tensors_use_sdpa_on_rocm(monkeypatch):
     assert sdpa_calls == [False]
     assert kernel_calls == []
 
-    # GPU-typed tensors on ROCm host take varlen_attention_kernel()
+    # Even a single image uses AITER on ROCm.
     q_gpu = q_cpu.as_subclass(_CudaTensor)
     k_gpu = k_cpu.as_subclass(_CudaTensor)
     v_gpu = v_cpu.as_subclass(_CudaTensor)
-    gpu_out = attn.attend(q_gpu, k_gpu, v_gpu, cu, max_seqlen=3, causal=False, scale=0.125)
+    gpu_out = attn.attend(q_gpu, k_gpu, v_gpu, cu[[0, -1]], max_seqlen=5, causal=False, scale=0.125)
     assert torch.equal(gpu_out, sentinel)
     assert kernel_calls == [True]
     assert sdpa_calls == [False]

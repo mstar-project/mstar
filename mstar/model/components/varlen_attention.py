@@ -1,21 +1,10 @@
-"""Varlen attention for BAGEL's eager ViT fallback when flash_attn isn't installed.
+"""Eager varlen attention for BAGEL's ViT when flash_attn isn't installed.
 
-BAGEL's ViT has two attention paths: the engine-owned ragged attention resource
-(``use_ragged=True``) used under graph capture, and an eager fallback
-(``BagelViTAttention.attend``) that packs several images into one sequence with
-``cu_seqlens`` without going through the engine's ragged plan lifecycle (for
-example, eager ViT forwards and non-captured steps where FlashInfer has to
-zero-pad SigLIP2's head_dim=72 to 128). Because that eager path runs outside a
-paged/ragged KV engine step when ``flash_attn`` is unavailable, it calls this
-op directly rather than planning through the engine's ragged resource, matching
-:mod:`mstar.model.components.window_attention`.
-
-On CUDA that eager fallback calls ``flash_attn.flash_attn_varlen_func`` when
-installed. On ROCm there is no ``flash_attn`` wheel, so this module dispatches
-through :class:`~mstar.platforms.dispatch.PlatformDispatch` to AITER's
-``flash_attn_varlen_func`` via ``mstar::varlen_attention`` when AITER actually
-imports (:func:`~mstar.engine.resources.attn.ragged.aiter.aiter_varlen_unavailable_reason`).
-With neither available, callers fall back to per-segment SDPA.
+Captured forwards use the engine's ragged resource. In eager mode, BAGEL
+uses FlashInfer ragged prefill for packed images on CUDA and unmasked SDPA
+for one image. On ROCm it uses AITER's flash_attn_varlen_func. If the
+platform kernel can't be imported, BAGEL uses SDPA with a block-diagonal
+mask for packed images.
 """
 
 from __future__ import annotations
@@ -67,6 +56,18 @@ def _unavailable(*_args, **_kwargs) -> torch.Tensor:
     raise RuntimeError("varlen_attention has no kernel on this platform")
 
 
+def _cuda() -> Callable[..., torch.Tensor]:
+    try:
+        from flashinfer import BatchPrefillWithRaggedKVCacheWrapper  # noqa: F401
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("FlashInfer ragged prefill is unavailable (%s)", exc)
+        return _unavailable
+
+    from mstar.engine.resources.attn.ragged.flashinfer import flashinfer_varlen_attention
+
+    return flashinfer_varlen_attention
+
+
 def _rocm() -> Callable[..., torch.Tensor]:
     from mstar.engine.resources.attn.ragged.aiter import aiter_varlen_unavailable_reason
 
@@ -79,15 +80,16 @@ def _rocm() -> Callable[..., torch.Tensor]:
     return varlen_attention
 
 
-_varlen_attention = PlatformDispatch("mstar::varlen_attention", rocm=_rocm, default=lambda: _unavailable)
+_varlen_attention = PlatformDispatch("mstar::varlen_attention", cuda=_cuda, rocm=_rocm, default=lambda: _unavailable)
 
 
 def varlen_attention_kernel() -> Callable[..., torch.Tensor] | None:
-    """This platform's varlen attention kernel, or None when none is available."""
+    """Return the platform kernel or None. Pass CPU offsets to FlashInfer to
+    avoid a layout readback per call, and device offsets to AITER."""
     kernel = _varlen_attention.resolve()
     return None if kernel is _unavailable else kernel
 
 
 def varlen_attention_available() -> bool:
-    """True if :func:`varlen_attention` has a working kernel on this platform."""
+    """True if this platform has a varlen attention kernel."""
     return varlen_attention_kernel() is not None

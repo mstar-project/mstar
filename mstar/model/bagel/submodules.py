@@ -564,9 +564,10 @@ class ViTEncoderSubmodule(NodeSubmodule):
         cu_seqlens: torch.Tensor,
         max_seqlen: int,
         seq_lens: list[int],
+        cu_seqlens_cpu: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """ViT features for a packed batch, through the captured block loop
-        when one fits and eager flash-attn otherwise.
+        when one fits and eager attention otherwise.
 
         Only the replay is kept out of dynamo's reach; ``embed`` and ``encode``
         stay traceable, which is worth ~7% on this tower.
@@ -581,7 +582,7 @@ class ViTEncoderSubmodule(NodeSubmodule):
         if captured is not None:
             return captured
         return vision_model.encode(
-            hidden_states, cu_seqlens, max_seqlen, use_ragged=False, **rope_inputs
+            hidden_states, cu_seqlens, max_seqlen, use_ragged=False, cu_seqlens_cpu=cu_seqlens_cpu, **rope_inputs
         )
 
     @torch.compiler.disable
@@ -649,13 +650,16 @@ class ViTEncoderSubmodule(NodeSubmodule):
         cu_lens_cpu = [0]
         for n in per_image_lens:
             cu_lens_cpu.append(cu_lens_cpu[-1] + n)
-        cu_seqlens = torch.tensor(
-            cu_lens_cpu, dtype=torch.int32, device=packed_pixel_values.device
+        # Keep the host layout for FlashInfer. A tensor lets Dynamo trace
+        # encode without guarding on each offset in the list.
+        cu_seqlens_cpu = torch.tensor(
+            cu_lens_cpu, dtype=torch.int32, device="cpu", pin_memory=packed_pixel_values.is_cuda,
         )
         return {
             "packed_pixel_values": packed_pixel_values,
             "packed_position_ids": packed_position_ids,
-            "cu_seqlens": cu_seqlens,
+            "cu_seqlens": cu_seqlens_cpu.to(packed_pixel_values.device, non_blocking=True),
+            "cu_seqlens_cpu": cu_seqlens_cpu,
             "max_seqlen": max(per_image_lens) if per_image_lens else 0,
             "seq_lens": seq_lens,
         }
@@ -669,6 +673,7 @@ class ViTEncoderSubmodule(NodeSubmodule):
         cu_seqlens: torch.Tensor,
         max_seqlen: int,
         seq_lens: list[int],
+        cu_seqlens_cpu: torch.Tensor | None = None,
         **kwargs,
     ) -> dict[str, NameToTensorList]:
         features = self._encode(
@@ -676,6 +681,7 @@ class ViTEncoderSubmodule(NodeSubmodule):
             packed_pixel_values=packed_pixel_values,
             packed_position_ids=packed_position_ids,
             cu_seqlens=cu_seqlens,
+            cu_seqlens_cpu=cu_seqlens_cpu,
             max_seqlen=max_seqlen,
             seq_lens=seq_lens,
         )
