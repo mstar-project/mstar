@@ -292,6 +292,9 @@ def test_a_refused_bucket_is_warmed_as_an_eager_step_without_a_lease(monkeypatch
     seen = {}
     captured_flags = {}
     resident_calls = []
+    eager = Mock(return_value={"out": torch.zeros(1)})
+    compile_fn = Mock(return_value=Mock(return_value={"out": torch.zeros(1)}))
+    monkeypatch.setattr(torch, "compile", compile_fn)
 
     class _Step:
         steps = {"attention": object()}
@@ -325,8 +328,8 @@ def test_a_refused_bucket_is_warmed_as_an_eager_step_without_a_lease(monkeypatch
 
     specs = runner.prepare_for_capture()
     if piecewise:
-        runner._config.compile = False
-        runner._config.capture_fn = lambda call: {"out": torch.zeros(1)}
+        runner._config.compile = True
+        runner._config.capture_fn = eager
         for shape in specs:
             with runner._warmed(shape, 0, forwards=1):
                 pass
@@ -347,13 +350,16 @@ def test_a_refused_bucket_is_warmed_as_an_eager_step_without_a_lease(monkeypatch
             return {"tokens": torch.zeros(bs, dtype=torch.long)}
 
         runner._submodule.preprocess = _preprocess
-        runner._submodule.forward_batched = lambda **kw: {"out": torch.zeros(1)}
-        runner._forward_for = lambda spec: lambda **kw: {"out": torch.zeros(1)}
+        runner._submodule.forward_batched = eager
         for spec in specs:
             if spec.slot == 0:
                 with runner._warmed(spec, forwards=1):
                     pass
 
+    compile_fn.assert_called_once()
+    eager.assert_called_once()
+    inputs = eager.call_args.args[0].engine_inputs if piecewise else eager.call_args.kwargs["engine_inputs"]
+    assert len(inputs.request_ids) == 2
     assert seen[1][0] is True and seen[1][1] is not None, f"captured bucket should warm with a lease: {seen}"
     assert seen[2] == (True, None), f"refused bucket should warm with synthetic capture=True and no lease: {seen}"
     if not piecewise:

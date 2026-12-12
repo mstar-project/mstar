@@ -1449,13 +1449,7 @@ class AcceleratorGraphRunner:
                 if isinstance(value, torch.Tensor)
             )
 
-            forward = (
-                self._submodule.forward_batched
-                if refused
-                and spec.config.capture_forward_method != "forward_batched"
-                and hasattr(self._submodule, "forward_batched")
-                else self._forward_for(spec)
-            )
+            forward = self._submodule.forward_batched if refused else self._forward_for(spec)
             planner = self._resident
             resident = (
                 planner.capture_step(spec.bucket, spec.slot, step)
@@ -2508,7 +2502,7 @@ class PiecewiseAcceleratorGraphRunner:
         call = self._call_inputs(static_inputs, dummy_rids, step)
 
         fn = self._config.capture_fn
-        if self._config.compile:
+        if self._config.compile and not refused:
             fn = with_inductor_overrides(
                 torch.compile(fn, **compile_kwargs(self._config.compile_mode)),
                 shape.total_tokens,
