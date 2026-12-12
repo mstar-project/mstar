@@ -1,9 +1,9 @@
 """A quantized pool that some owner can't serve is refused by ``validate_deployment``, before any worker starts.
 
 Each refusal comes from the owner of the decision: the state adapter for which pools a state-contract Array declares,
-the pool for what its pages store on the node's SP ranks and whether this GPU writes e4m3, and every resource over the
-pool for what it reads. A pool off the contract can be written or read from a model's forward, where no format is
-asked.
+the pool for what its pages store on the node's SP ranks, and every resource over the pool for what it reads. A pool
+off the contract can be written or read from a model's forward, where no format is asked. Whether a GPU writes e4m3 is
+checked where each worker builds the pool, since validation runs before any GPU is chosen.
 
 FlashInfer's paged attention reads fp8 pages on fa2 alone, with the scales folded around its kernels. Validation
 refuses every other reader and setting, and names what blocks fp8, so none of them fails later on a worker.
@@ -17,39 +17,17 @@ from test_startup_graph_validation import ROOT, _qwen3_5, _qwen3_asr, _validate
 from test_state_build_specs import _gdn
 from test_validate_deployment import _cfg, _mla_llm, _Model, _paged_llm, _problems, _refused, _shard
 
-from mstar import platforms
 from mstar.engine.resources.attn.config import AttentionConfig, AttentionSpec, AttnBackend, BlockCausalAttentionSpec
 from mstar.engine.resources.dsa.config import DSAConfig, DSASpec
 from mstar.engine.resources.kv.config import PagedKVConfig
 from mstar.engine.state import Array, Attend, Bidirectional, Causal, KVEntry, KVFormatName, PagedNHD, Read, Window
 from mstar.model.base import KVLabel
-from mstar.platforms import CudaPlatform, RocmPlatform
 
 FP8 = {"kv": {"quant": {"format": "fp8_e4m3fn"}}}
 FA2 = {"backend": "flashinfer", "flashinfer_backend": "fa2"}
 READS_PLAIN = (r"resources\.kv: quant stores the pool in fp8_e4m3fn, and resource 'attn' \(AttentionSpec\) reads it in "
                r"bfloat16, float16, float32, float64 only")
 
-
-class _StubCuda(CudaPlatform):
-    """An NVIDIA GPU of compute capability ``capability``, with no device to ask."""
-
-    def __init__(self, capability: tuple[int, int]):
-        self.capability = capability
-
-    def cuda_capability(self, device=None):
-        return self.capability
-
-
-@pytest.fixture
-def gpu(monkeypatch):
-    """The conductor's GPU, which validation reads: an H200 unless a test sets another."""
-
-    def on(platform):
-        monkeypatch.setattr(platforms, "resolve_platform", lambda: platform)
-
-    on(_StubCuda((9, 0)))
-    return on
 
 
 class _Declaring(_Model):
@@ -116,7 +94,7 @@ def test_a_declared_pool_is_refused_by_an_attention_that_reads_plain_formats_onl
              r"bfloat16, float16, float32, float64 only")
 
 
-def test_a_recurrent_pool_over_the_pool_reads_no_stored_value(tmp_path, gpu):
+def test_a_recurrent_pool_over_the_pool_reads_no_stored_value(tmp_path):
     """Its snapshots are keyed by the pool's pages, so the deployment validates."""
     _validate(_Declaring(_kv(layers=frozenset({2, 5, 7, 9})), _gdn()), _cfg(tmp_path, resources=FP8))
 
@@ -141,7 +119,7 @@ def test_a_cross_attention_reads_only_the_packing_of_the_pool_its_queries_come_f
     assert any("resource 'attn' (AttentionSpec) reads it in" in problem for problem in problems), problems
 
 
-def test_qwen3_asrs_decoder_cache_validates_in_fp8(tmp_path, monkeypatch, gpu):
+def test_qwen3_asrs_decoder_cache_validates_in_fp8(tmp_path, monkeypatch):
     """The shipped Qwen3 decoder on the contract: its RoPE resource reads no stored value, and its attention is
     FlashInfer's."""
     config = yaml.safe_load((ROOT / "configs/qwen3_asr.yaml").read_text())
@@ -157,13 +135,11 @@ def test_a_state_op_names_plain_formats_only_since_its_target_carries_no_scales(
         PagedNHD(kv_formats={KVFormatName.FP8_E4M3FN})
 
 
-
-def test_a_declared_pool_read_by_flashinfer_on_fa2_validates_from_sm89(tmp_path, gpu):
-    gpu(_StubCuda((8, 9)))
+def test_a_declared_pool_read_by_flashinfer_on_fa2_validates(tmp_path):
     _validate(_Declaring(_kv()), _cfg(tmp_path, resources={**FP8, "attn": FA2}))
 
 
-def test_qwen3_5s_shipped_config_validates_with_an_fp8_pool_read_by_flashinfer_on_fa2(tmp_path, monkeypatch, gpu):
+def test_qwen3_5s_shipped_config_validates_with_an_fp8_pool_read_by_flashinfer_on_fa2(tmp_path, monkeypatch):
     """Its KV pool is an Array of its full-attention layers. Its GDN state is a pool of its own, which keys snapshots by
     the KV pool's pages and reads none of them. The model turns decode_fmha on, so the deployment turns it off."""
     config = yaml.safe_load((ROOT / "configs/qwen3_5_0.8b.yaml").read_text())
@@ -174,7 +150,7 @@ def test_qwen3_5s_shipped_config_validates_with_an_fp8_pool_read_by_flashinfer_o
     _validate(_qwen3_5(config["model"], {}, tmp_path, monkeypatch), str(path))
 
 
-def test_an_attention_left_on_auto_validates(tmp_path, gpu):
+def test_an_attention_left_on_auto_validates(tmp_path):
     """``auto`` is FlashInfer on every host that writes e4m3, and FlashInfer's ``auto`` plans fa2 over an fp8 pool."""
     _validate(_Declaring(_kv()), _cfg(tmp_path, resources=FP8))
 
@@ -184,7 +160,7 @@ def test_an_attention_left_on_auto_validates(tmp_path, gpu):
     ({**FA2, "flashinfer_backend": "fa3"}, "flashinfer_backend: fa3, needs fa2 or auto"),
     ({**FA2, "decode_fmha": True}, "decode_fmha: true, whose wrapper is built for bf16 pages only"),
 ], ids=["dense", "fa3", "decode_fmha"])
-def test_an_attention_on_another_backend_or_kernel_is_refused_saying_which(attn, why, tmp_path, gpu):
+def test_an_attention_on_another_backend_or_kernel_is_refused_saying_which(attn, why, tmp_path):
     _refused(_Declaring(_kv()), _cfg(tmp_path, resources={**FP8, "attn": attn}), rf"{READS_PLAIN} \({why}\)$")
 
 
@@ -196,25 +172,14 @@ def test_verify_steps_named_on_fa3_are_refused_over_an_fp8_pool(span, refused):
     assert any("verify_backend: fa3" in why for why in spec.kv_format_refusals(pool)) is refused
 
 
-def test_flashinfer_over_a_context_parallel_pool_is_refused_saying_so(tmp_path, gpu):
+def test_flashinfer_over_a_context_parallel_pool_is_refused_saying_so(tmp_path):
     resources = {"kv": {**FP8["kv"], "context_parallel": True}, "attn": FA2}
     problems = _problems(_Declaring(_kv()), _cfg(tmp_path, resources=resources))
     why = "context_parallel: true, whose attention doesn't fold the scales"
     assert any(re.search(rf"{READS_PLAIN} \({why}\)$", problem) for problem in problems), problems
 
 
-@pytest.mark.parametrize("platform, why", [
-    (RocmPlatform(), "the scatter casts to e4m3 on an NVIDIA GPU of compute capability 8.9 or newer"),
-    (_StubCuda((8, 0)),
-     "the scatter casts to e4m3 on an NVIDIA GPU of compute capability 8.9 or newer, and this one is 8.0"),
-], ids=["rocm", "sm80"])
-def test_a_gpu_that_doesnt_write_e4m3_is_refused_by_the_pool_saying_which(platform, why, tmp_path, gpu):
-    gpu(platform)
-    _refused(_Declaring(_kv()), _cfg(tmp_path, resources={**FP8, "attn": FA2}),
-             rf"resources\.kv: quant stores the pool in fp8_e4m3fn, which this GPU can't write: {re.escape(why)}$")
-
-
-def test_every_setting_that_blocks_fp8_is_named(tmp_path, gpu):
+def test_every_setting_that_blocks_fp8_is_named(tmp_path):
     attn = {"backend": "dense", "flashinfer_backend": "fa3", "decode_fmha": True}
     problems = _problems(_Declaring(_kv()), _cfg(tmp_path, resources={**FP8, "attn": attn}))
     for why in ("backend: dense, needs flashinfer or auto", "flashinfer_backend: fa3, needs fa2 or auto",
@@ -222,7 +187,7 @@ def test_every_setting_that_blocks_fp8_is_named(tmp_path, gpu):
         assert any(re.search(rf"{READS_PLAIN} \({why}\)$", problem) for problem in problems), (why, problems)
 
 
-def test_a_block_causal_attention_is_refused_even_on_flashinfer_fa2(tmp_path, gpu):
+def test_a_block_causal_attention_is_refused_even_on_flashinfer_fa2(tmp_path):
     block = BlockCausalAttentionSpec(
         "attn", {"llm"}, AttentionConfig("kv", backend=AttnBackend.FLASHINFER, flashinfer_backend="fa2"), block_size=4,
     )
@@ -232,7 +197,7 @@ def test_a_block_causal_attention_is_refused_even_on_flashinfer_fa2(tmp_path, gp
            in problems, problems
 
 
-def test_a_dsa_resource_over_an_mla_pool_is_refused(tmp_path, gpu):
+def test_a_dsa_resource_over_an_mla_pool_is_refused(tmp_path):
     model = _mla_llm()
     model._specs.append(DSASpec("dsa", {"llm"}, DSAConfig("kv", topk=4)))
     problems = _problems(model, _cfg(tmp_path, resources=FP8))

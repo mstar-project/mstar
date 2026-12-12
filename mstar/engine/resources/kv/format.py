@@ -188,13 +188,11 @@ class Fp8KV(KVFormat):
         return self._digest
 
     @staticmethod
-    def unavailable_reason(device: torch.device | None) -> str | None:
-        """Why the scatter can't write e4m3 pages on ``device``, or None. None asks about this host's accelerator. Its
-        Triton cast to e4m3 needs an NVIDIA GPU of compute capability 8.9 or newer, and a pool on the CPU writes through
-        the indexed copy."""
-        if current_platform.is_cpu() if device is None else torch.device(device).type == "cpu":
-            return None
-        if current_platform.has_cuda_capability(8, 9, device):
+    def unavailable_reason(device: torch.device) -> str | None:
+        """Why the scatter can't write e4m3 pages on ``device``, or None. Its Triton cast to e4m3 needs an NVIDIA GPU of
+        compute capability 8.9 or newer, and a pool on the CPU writes through the indexed copy."""
+        device = torch.device(device)
+        if device.type == "cpu" or current_platform.has_cuda_capability(8, 9, device):
             return None
         capability = current_platform.cuda_capability(device)
         return "the scatter casts to e4m3 on an NVIDIA GPU of compute capability 8.9 or newer" + (

@@ -682,7 +682,7 @@ class KVManager(AttentionResource):
             fmt = PlainKV(dtype)
         else:
             sp = 1 if joint_comm_group is None else joint_comm_group.sp_group.world_size
-            if refusal := cfg.unstorable(sp, device):
+            if refusal := cfg.unstorable(sp):
                 raise ValueError(f"KV {name}: {refusal}")
             tp_size, rank = (1, 0) if joint_comm_group is None else (
                 joint_comm_group.tp_group.world_size, joint_comm_group.tp_group.rank,
