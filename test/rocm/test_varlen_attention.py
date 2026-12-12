@@ -8,7 +8,9 @@ import torch.nn.functional as F
 
 from mstar.model.components import varlen_attention as va
 
-pytestmark = pytest.mark.skipif(not va.varlen_attention_available(), reason="needs a ROCm GPU with AITER")
+pytestmark = pytest.mark.skipif(
+    va.varlen_attention_kernel() is not va.varlen_attention, reason="needs a ROCm GPU with AITER",
+)
 
 
 def _reference(q, k, v, cu_q, cu_k, causal, scale):
