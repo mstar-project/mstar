@@ -18,6 +18,9 @@ class RebuildPolicy:
     prompt with images, or the text before the audio in a Higgs Audio prompt, the worker copies to the host when the
     walk prefills a request, and the rebuild row reads it again. ``copy_width`` gives, for each such walk, how many
     values its copies hold per KV slot, each in the dtype the node runs in.
+    Ordinarily the non-id spans count the slots to copy. For a step laid out as one ids span including pads,
+    ``max_copy_slots`` bounds how many of its slots also carry copies. The worker reserves at most the step's
+    length and returns unused room once it records the inputs.
     ``sample_output`` is the output that carries the one id a row samples, and ``loop`` the loop each of
     whose iterations samples one.
 
@@ -33,6 +36,7 @@ class RebuildPolicy:
     loop: str
     copy_width: Mapping[str, int] = field(default_factory=dict)
     pad_ids: frozenset[int] = frozenset()
+    max_copy_slots: Mapping[str, int] = field(default_factory=dict)
 
     def loop_walks(self, node: str, graphs: Mapping[str, GraphSection]) -> frozenset[str]:
         """The walks in which ``loop`` runs ``node``: those a request can be dropped in."""
@@ -50,7 +54,8 @@ class RebuildPolicy:
         every walk runs ``node``, some walk reads ``ids_input``, ``copy_width`` names each walk where ``node`` reads
         more than ``ids_input``, and some walk runs ``node`` inside ``loop``. Also raise when ``node`` reads
         ``ids_input`` in a walk without outputting ``sample_output`` there, since such a walk can end a prompt."""
-        if not self.ids_walks(node, graphs):
+        ids_walks = self.ids_walks(node, graphs)
+        if not ids_walks:
             raise ValueError(
                 f"{node}'s rebuild row carries its ids as {self.ids_input!r}, which {node} reads in none of its walks"
             )
@@ -70,6 +75,11 @@ class RebuildPolicy:
                     f"{node} reads {sorted(copied[walk])} besides its ids in {walk!r}, and its rebuild policy doesn't "
                     "say how many values their host copies hold per slot"
                 )
+        for walk, slots in self.max_copy_slots.items():
+            if not copied.get(walk) or walk not in ids_walks:
+                raise ValueError(f"{node}'s max_copy_slots names {walk!r}, which must read both ids and copies")
+            if type(slots) is not int or slots <= 0:
+                raise ValueError(f"{node}'s max_copy_slots for {walk!r} must be a positive integer")
         if not self.loop_walks(node, graphs):
             raise ValueError(f"{node}'s rebuild policy names loop {self.loop!r}, which runs {node} in no walk")
         return copied

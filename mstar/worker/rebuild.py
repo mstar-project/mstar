@@ -156,7 +156,8 @@ def policies_run_here(
             if (node, walk) in my_walks and not (copied[walk] and node in parallel_nodes)
         )
         if walks and all((node, walk) in my_walks for walk in policy.loop_walks(node, graphs)):
-            here[node] = replace(policy, walks=walks)
+            bounds = {w: n for w, n in policy.max_copy_slots.items() if w in walks}
+            here[node] = replace(policy, walks=walks, max_copy_slots=bounds)
     return here
 
 
@@ -257,23 +258,29 @@ class Rebuilds:
             )
         )
 
-    def _log_room(self, node: str, layouts: Iterable[StreamLayout]) -> HostSlice | None:
-        """The slice ``node``'s log takes for a request of ``layouts``, holding its steps' ids, at most one a slot, and
-        the host copies for its spans other than ids. None when the pool can't hold it, or when the request has spans
-        other than ids and the node's dtype is unknown.
-
-        The ids' dtype isn't known until a step reads them, so each takes 8 B, enough for int64, the widest dtype a
-        step reads ids in. A copied span takes room for ids too, since a step may read a pad id at each slot its host
-        copies fill. What the steps don't use goes back to the pool once the last is recorded."""
+    def _log_room(self, node: str, layouts: Collection[StreamLayout]) -> HostSlice | None:
+        """Reserve the prompt ids and host copies. A copied slot may also hold an id, and each id takes at most
+        8 bytes. Refuse copies when the node's dtype is unknown. Unused room goes back at the last record."""
         spans = [span for layout in layouts for span in layout.spans]
         dtype, width = self._node_dtypes.get(node), self._policies[node].copy_width
         if dtype is None and any(span.kind != SpanKind.IDS for span in spans):
             return None
         nbytes = sum(
             aligned(span.length * torch.long.itemsize)
-            + (0 if span.kind == SpanKind.IDS else span.length * width[span.walk] * dtype.itemsize)
+            + (0 if span.kind == SpanKind.IDS else aligned(span.length * width[span.walk] * dtype.itemsize))
             for span in spans
         )
+        bounds = self._policies[node].max_copy_slots
+        if bounds:
+            # Pads within a single ids span need room for their copies too. Explicit copied spans already have it.
+            for layout in layouts:
+                for step in layout.steps():
+                    span = step[0]
+                    if len(step) == 1 and span.kind == SpanKind.IDS and span.walk in bounds:
+                        if dtype is None:
+                            return None
+                        slots = min(span.length, bounds[span.walk])
+                        nbytes += aligned(slots * width[span.walk] * dtype.itemsize)
         piece = self._pool.take(nbytes, spill=node in self._followed)
         if piece is None and node not in self._logged_full:
             self._logged_full.add(node)
@@ -377,12 +384,16 @@ class Rebuilds:
                 continue
             kept, piece = self._kept[node][rid], self._keeps_ids[node][rid]
             row = kept.rows[len(kept.records)]
-            names = sorted({*([ids_input] if walk in self._ids_walks[node] else ()), *self._copied[node][walk]})
+            # The ids can be wider than the copies. Place them first, then pack the copies in the node's
+            # dtype, aligning only the next row. The copy budget counts values across all tensor segments.
+            names = sorted(self._copied[node][walk])
+            if walk in self._ids_walks[node]:
+                names.insert(0, ids_input)
             tensors = [
                 (name, tensor.reshape(-1) if name == ids_input else tensor)
                 for name in names for tensor in inputs.get(name, ())
             ]
-            nbytes = sum(aligned(tensor.nbytes) for _, tensor in tensors)
+            nbytes = aligned(sum(aligned(t.nbytes) if name == ids_input else t.nbytes for name, t in tensors))
             if (
                 walk != row.walk or (chunk is not None and chunk.total != row.length)
                 or not all(name in inputs for name in names)
@@ -410,7 +421,8 @@ class Rebuilds:
                         tensor.reshape(-1).view(torch.uint8), into, node_batch.completion_event, record,
                     ))
                     record.queued += 1
-                kept.used += aligned(into.nbytes)
+                kept.used += aligned(into.nbytes) if name == ids_input else into.nbytes
+            kept.used = aligned(kept.used)
             kept.records.append(record)
             if len(kept.records) == len(kept.rows):
                 prefilling.discard(rid)
