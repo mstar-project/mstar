@@ -9,6 +9,7 @@ import torch
 from mstar.distributed.utils import kv_heads_of_rank
 from mstar.engine.resources.kv.keys import fingerprint
 from mstar.engine.resources.spec import PLAIN_STORAGE_DTYPES, require_unscaled_dtype
+from mstar.platforms import current_platform
 
 
 class KVFormatName(Enum):
@@ -167,6 +168,8 @@ class Fp8KV(KVFormat):
     bound = _E4M3_MAX
 
     def __init__(self, quant: KVQuant, tp_size: int, rank: int, device: torch.device):
+        if reason := self.unavailable_reason(device):
+            raise ValueError(f"{self.name} pages on {device}: {reason}")
         heads = kv_heads_of_rank(quant.k_scale.shape[1], tp_size, rank)
         # this rank's rows, [layers, its KV heads], moved to the device once
         self.k_scale, self.v_scale = (
@@ -177,6 +180,18 @@ class Fp8KV(KVFormat):
     @property
     def digest(self) -> bytes:
         return self._digest
+
+    @staticmethod
+    def unavailable_reason(device: torch.device) -> str | None:
+        """Why the scatter can't write e4m3 pages on ``device``, or None. Its Triton cast to e4m3 needs an NVIDIA GPU of
+        compute capability 8.9 or newer, and a pool on the CPU writes through the indexed copy."""
+        device = torch.device(device)
+        if device.type == "cpu" or current_platform.has_cuda_capability(8, 9, device):
+            return None
+        capability = current_platform.cuda_capability(device)
+        return "the scatter casts to e4m3 on an NVIDIA GPU of compute capability 8.9 or newer" + (
+            "" if capability is None else f", and this one is {capability[0]}.{capability[1]}"
+        )
 
     def quantize(self, k: torch.Tensor, v: torch.Tensor, layer: int) -> tuple[torch.Tensor, torch.Tensor]:
         """``layer``'s ``k`` and ``v`` ([tokens, KV heads, head_dim]) as the pool stores them: the rule every writer
