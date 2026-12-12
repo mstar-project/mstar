@@ -47,7 +47,7 @@ from mstar.model.components.diffusion.image_io import (
 )
 from mstar.model.components.diffusion.qwen3.submodule import TEXT_EMBEDS
 from mstar.model.components.diffusion.rope import MultiAxisRoPE
-from mstar.model.components.quant_linear import BF16, StepDtypes
+from mstar.model.components.quant_linear import AppliedLinears
 from mstar.model.flux2_klein.config import JOINT_TOKENS, Flux2KleinConfig
 from mstar.model.submodule_base import NodeInputs, NodeSubmodule
 
@@ -151,16 +151,13 @@ class KleinDenoiseSubmodule(DenoiseLoopSubmodule):
         max_batch_size: int = 8,
         capture_buckets=(),
         capture_batch_sizes=(1, 2, 4, 8),
-        step_dtypes: StepDtypes | None = None,
-        bf16_transformer: nn.Module | None = None,
+        linears: AppliedLinears | None = None,
     ):
         super().__init__(
             loop_name=loop_name, max_batch_size=max_batch_size,
-            capture_buckets=capture_buckets, capture_batch_sizes=capture_batch_sizes, step_dtypes=step_dtypes,
+            capture_buckets=capture_buckets, capture_batch_sizes=capture_batch_sizes, linears=linears,
         )
         self.transformer = transformer
-        # A low-precision transformer's bf16 twin, for the steps a schedule runs in bf16.
-        self.bf16_transformer = bf16_transformer
         self.config = config
         self.rope = MultiAxisRoPE(config.transformer.rope_theta, config.transformer.axes_dims_rope)
         self._compiled_shapes: set[tuple] = set()
@@ -168,12 +165,11 @@ class KleinDenoiseSubmodule(DenoiseLoopSubmodule):
         if self._compile:
             # In place, so the module keeps its identity (dtype property, tests' swaps);
             # dynamic=False traces one graph per (batch, shape) — announced per shape.
-            for module in (transformer, bf16_transformer):
-                if module is not None:
-                    compile_transformer_forward(
-                        module, eager_rounding=compile_eager_rounding, exact_ops=compile_exact_ops,
-                        recompile_limit=step_schedule_recompile_limit(step_dtypes),
-                    )
+            for module in self.transformers:
+                compile_transformer_forward(
+                    module, eager_rounding=compile_eager_rounding, exact_ops=compile_exact_ops,
+                    recompile_limit=step_schedule_recompile_limit(self.step_dtypes),
+                )
 
     # hooks -----------------------------------------------------------------
     def bucket_key_for(self, fwd_info: CurrentForwardPassInfo) -> KleinShape:
@@ -235,7 +231,7 @@ class KleinDenoiseSubmodule(DenoiseLoopSubmodule):
             if key not in self._compiled_shapes:
                 self._compiled_shapes.add(key)
                 logger.info("FLUX.2 klein: compiling the transformer for shape %s (one-time pause)", key)
-        transformer = self.bf16_transformer if self.step_dtype == BF16 else self.transformer
+        transformer = self.step_transformer
         velocity = transformer(model_input, text_embeds, timestep_in, rope)
         velocity = velocity[:, : latents.shape[1]]
         return euler_step(latents, velocity, sigma, sigma_next)

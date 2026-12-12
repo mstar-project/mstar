@@ -142,15 +142,20 @@ class LoraPatchConv3d(_LoraPatchConvMixin, nn.Conv3d):
 
 
 _PLAIN = {nn.Linear: LoraLinear, nn.Conv1d: LoraPatchConv1d, nn.Conv2d: LoraPatchConv2d, nn.Conv3d: LoraPatchConv3d}
-# a subclass that keeps its base's forward -> its capable twin, made once per class
-_TWINS: dict[type, type] = {}
+# (a kind, a twin's mixin) -> the mixin over the kind, made once per pair
+_TWINS: dict[tuple[type, type], type] = {}
+
+
+def twin_class(kind: type, mixin: type, prefix: str) -> type:
+    """``mixin`` over ``kind``, named ``<prefix><kind>`` and made once per pair: the class a module of ``kind`` swaps
+    to."""
+    if (kind, mixin) not in _TWINS:
+        _TWINS[kind, mixin] = type(f"{prefix}{kind.__name__}", (mixin, kind), {"__module__": kind.__module__})
+    return _TWINS[kind, mixin]
 
 
 def _twin(kind: type, mixin: type) -> type:
-    found = _PLAIN.get(kind) or _TWINS.get(kind)
-    if found is None:
-        found = _TWINS[kind] = type(f"Lora{kind.__name__}", (mixin, kind), {"__module__": kind.__module__})
-    return found
+    return _PLAIN.get(kind) or twin_class(kind, mixin, "Lora")
 
 
 def _twin_methods(twin: type) -> list[str]:
