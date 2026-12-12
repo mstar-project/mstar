@@ -108,11 +108,15 @@ class SamplerSpec(NodeResourceSpec):
     # (`SamplerResource.lean_for`), in a twin of each batched capture: None
     # decides by the vocabulary (past the one-kernel draw), False never, True
     # always. The twins cost capture memory and time, so a deployment that never
-    # samples greedily turns them off in its ``resources:`` block.
+    # samples greedily turns them off in its ``resources:`` block. With
+    # ``unfiltered_lean`` the twin leaves out the filters instead.
     greedy_capture: bool | None = None
     # The drafts each verify step checks per row (`SamplerResource.verify`), 0 on a node that doesn't verify. Fixed
     # per node, so every rank moves a row's offsets by the same stride.
     verify_draft_tokens: int = 0
+    # A verifying sampler's lean twin serves steps whose rows filter nothing, greedy or not, rather than steps whose
+    # rows all sample greedily (`Sampler.unfiltered_lean`).
+    unfiltered_lean: bool = False
 
     def apply_yaml_overrides(
         self, enable_logprobs: bool | None = None, enable_processed_logprobs: bool | None = None,

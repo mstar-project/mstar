@@ -196,7 +196,7 @@ def test_the_drafters_layers_follow_the_targets_in_one_array(ckpt):
     draft = kv.reads["draft"]
     assert draft.layers == frozenset({3, 4}) and draft.mask == DraftBlock(hide_last=1) and draft.scratch_only
     assert draft.walks == frozenset({"decode"})
-    assert sampler.verify == 3 and not sampler.penalty
+    assert sampler.verify == 3 and sampler.penalty
     sub = build_node(model)
     assert [layer.self_attn.layer.item() for layer in sub.drafter.backbone.layers] == [3, 4]
     assert all(layer.self_attn.keep is False for layer in sub.drafter.backbone.layers)
@@ -204,7 +204,7 @@ def test_the_drafters_layers_follow_the_targets_in_one_array(ckpt):
     step = sub.declare_step("decode", [1, 2], [inputs] * 2)
     assert [s.span for s in step.segments] == [4, 4]
     assert step.state["kv_cache"] == ArrayStep(verify=True)
-    assert step.state["sampler"] == SampleStep(apply_penalty=False)
+    assert step.state["sampler"] == SampleStep()
 
 
 def test_plain_qwen3_declares_what_it_did(ckpt):
@@ -407,12 +407,10 @@ def test_a_drafter_reading_the_last_layers_output_is_refused(tmp_path):
         make_model(target, dspark, 2)
 
 
-def test_a_checkpoint_defaulting_a_repetition_penalty_is_refused_when_drafting(ckpt):
+def test_a_checkpoint_defaulting_a_repetition_penalty_drafts_under_it(ckpt):
     target, dspark = ckpt
     (target / "generation_config.json").write_text(json.dumps({"repetition_penalty": 1.05}))
-    make_model(target)
-    with pytest.raises(ValueError, match="repetition_penalty to 1.05"):
-        make_model(target, dspark, 2)
+    assert make_model(target, dspark, 2).sampling_defaults["repetition_penalty"] == 1.05
 
 
 def _drafter_weights(drafter, drop=(), extra=None) -> dict[str, torch.Tensor]:

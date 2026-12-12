@@ -171,7 +171,7 @@ def test_its_layer_follows_the_targets_under_their_read_and_seeds_a_value(ckpt):
     kv, sampler, seed = model.declare_state()
     assert kv.layers == frozenset(range(4)) and kv.verify_span == 4 and kv.lookahead == 1
     assert set(kv.reads) == {"attn"} and kv.reads["attn"].layers == frozenset(range(4))
-    assert sampler.verify == 3 and not sampler.penalty
+    assert sampler.verify == 3 and sampler.penalty
     assert seed.name == "draft_seed" and seed.prefill_rewrites and set(seed.entry.tensors) == {"hidden"}
     assert seed.entry.tensors["hidden"].shape == (32,)
     assert model.kernel_settings() == {"attn": {"splits": ()}, "draft_seed": {"max_slots_of": "kv_cache"}}
@@ -182,7 +182,7 @@ def test_its_layer_follows_the_targets_under_their_read_and_seeds_a_value(ckpt):
     inputs = sub.prepare_inputs("decode", None, {"text_inputs": [torch.tensor([5])]})
     step = sub.declare_step("decode", [1, 2], [inputs] * 2)
     assert [s.span for s in step.segments] == [4, 4]
-    assert step.state == {"kv_cache": ArrayStep(verify=True), "sampler": SampleStep(apply_penalty=False),
+    assert step.state == {"kv_cache": ArrayStep(verify=True), "sampler": SampleStep(),
                           "draft_seed": ArrayStep()}
     prompt = sub.node_step(step.segments, {}, None)
     assert prompt.state["draft_seed"] == ArrayStep()
@@ -307,11 +307,10 @@ def test_a_drafter_qwen3_cant_serve_is_refused(tmp_path, layer, top, message):
         make_model(target, write_eagle3(tmp_path, top, layer), 3, method=METHOD)
 
 
-def test_a_checkpoint_defaulting_a_repetition_penalty_is_refused_when_drafting(ckpt):
+def test_a_checkpoint_defaulting_a_repetition_penalty_drafts_under_it(ckpt):
     target, _ = ckpt
     (target / "generation_config.json").write_text(json.dumps({"repetition_penalty": 1.05}))
-    with pytest.raises(ValueError, match="repetition_penalty to 1.05"):
-        _model(ckpt)
+    assert _model(ckpt).sampling_defaults["repetition_penalty"] == 1.05
 
 
 def test_eagle3_defaults_omitted_num_draft_tokens_to_trained_depth(tmp_path):

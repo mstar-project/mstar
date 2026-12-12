@@ -661,6 +661,8 @@ class Array:
     start_lengths: range | None = None                 # with max_len None: the lengths a row's start may have
     kept_windows: Mapping[str, "KeptWindow"] = EMPTY   # with max_len None: by read key, each kept window's base
     verify_span: int = 1    # the most entries one verify step adds per row (1: no verify step)
+    # A final verify may write temporary entries beyond max_len. Only for models whose positions support it.
+    verify_past_end: bool = False
     largest: Mapping[str, int] = EMPTY    # a sized Value: the sizes of the request whose fields take the most bytes
     lookahead: int | None = None    # how far past its own position an entry reads tokens (None: undeclared, as 0)
     prefill_rewrites: bool = False    # a Value each prompt's last step writes whole before any read of it
@@ -688,6 +690,8 @@ class Array:
             raise ValueError(f"{where}.verify_span must be a positive int, got {self.verify_span!r}")
         if self.verify_span > 1 and self.max_len == 0:
             raise ValueError(f"{where}.verify_span: max_len 0 keeps nothing for a verify step to settle")
+        if self.verify_past_end and (self.verify_span == 1 or self.rewritable or not self.max_len):
+            raise ValueError(f"{where}.verify_past_end needs a bounded, append-only array that verifies")
         if not (self.lookahead is None or type(self.lookahead) is int and self.lookahead >= 0):
             raise ValueError(f"{where}.lookahead must be None or an int >= 0, got {self.lookahead!r}")
         if self.lookahead and (self.rewritable or self.max_len == 0):
@@ -842,6 +846,11 @@ class Sampler:
     repetition_window: int = 0       # the longest repetition_window a request may set
     top_p_first: bool = False        # whether a request may set top_p_first or top_p_min_keep
     verify: int = 0                  # the drafts a `verify` call checks per row; 0: the sampler only samples
+    # A verifying sampler's lean capture twin, one per batched capture, serves steps whose rows filter nothing (no
+    # top-k, top-p or min-p), greedy or not, and verifies them against each row's temperature softmax; by default it
+    # serves steps whose rows all sample greedily, and verifies them by the argmax. One twin can't do both: a model
+    # whose requests sample unfiltered by default takes this one, and its greedy steps replay the rejection kernels.
+    unfiltered_lean: bool = False
 
     def __post_init__(self):
         object.__setattr__(self, "nodes", frozenset(self.nodes))
@@ -853,10 +862,14 @@ class Sampler:
                              f"{self.repetition_window!r}")
         if not (type(self.verify) is int and self.verify >= 0):
             raise ValueError(f"Sampler {self.name!r}.verify must be an int >= 0, got {self.verify!r}")
-        if self.verify and (self.penalty or self.eos_ids or self.repetition_window):
-            # each reads the tokens a row emitted one draw at a time, and a verify draw emits several
-            raise ValueError(f"Sampler {self.name!r}: a sampler that verifies drafts takes no penalty, eos_ids or "
-                             f"repetition_window; got penalty={self.penalty}, eos_ids={self.eos_ids}, "
+        if self.unfiltered_lean and not self.verify:
+            raise ValueError(f"Sampler {self.name!r}.unfiltered_lean is a verifying sampler's lean step; it verifies "
+                             "no drafts")
+        if self.verify and (self.eos_ids or self.repetition_window):
+            # each reads the tokens a row emitted one draw at a time, and a verify draw emits several (its penalty
+            # counts the drafts before each row of the block itself, `SamplerResource.verify`)
+            raise ValueError(f"Sampler {self.name!r}: a sampler that verifies drafts takes no eos_ids or "
+                             f"repetition_window; got eos_ids={self.eos_ids}, "
                              f"repetition_window={self.repetition_window}")
 
 

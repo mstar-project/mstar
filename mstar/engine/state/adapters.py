@@ -367,7 +367,7 @@ def _sampler_spec(sampler: Sampler) -> SamplerSpec:
         resource_key=sampler.name, nodes=sampler.nodes, vocab_size=sampler.vocab_size,
         enable_repetition_penalty=sampler.penalty, enable_min_p=sampler.min_p, min_tokens_stop_ids=sampler.eos_ids,
         max_repetition_window=sampler.repetition_window, enable_top_p_first=sampler.top_p_first,
-        verify_draft_tokens=sampler.verify,
+        verify_draft_tokens=sampler.verify, unfiltered_lean=sampler.unfiltered_lean,
     )
 
 
@@ -3875,9 +3875,10 @@ class PagedStorage(Storage):
 
     def _pool_config(self, array: Array, geometry: tuple, q_heads: int | None) -> PagedKVConfig:
         heads, head_dim, dtype = geometry
+        scratch = Rewind.scratch(array.verify_span) if array.verify_past_end else 0
         return PagedKVConfig(
             num_layers=len(array.layers), num_qo_heads=q_heads, num_kv_heads=heads, head_dim=head_dim,
-            max_seq_len=array.max_len, dtype=dtype, lookahead=array.lookahead or 0,
+            max_seq_len=array.max_len + scratch, verify_scratch=scratch, dtype=dtype, lookahead=array.lookahead or 0,
         )
 
     def _read_specs(
@@ -4719,6 +4720,8 @@ def _bindings(
             raise _no_layout(array, f"positions, which today's resources don't keep on {type(storage).__name__}")
         bound.append(BoundOp(position_key(array), array.positions, binding))
     if array.verify_span > 1:
+        if array.verify_past_end and storage not in (PAGED, PAGED_BY_WALK):
+            raise _no_layout(array, "verify_past_end requires a paged KV array")
         binding = BINDINGS.get((storage, Verify))
         if binding is None:
             raise _no_layout(array, f"verify_span {array.verify_span}, which today's resources settle on no "

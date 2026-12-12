@@ -13,11 +13,36 @@ from typing import Any
 
 import torch
 
+from mstar.communication.tensors import NameToTensorList
 from mstar.engine.accelerator_graph_config import DETERMINISTIC_COMPILE_MODE
-from mstar.engine.state import ArrayStep, SampleStep, Segment, SubmoduleStep
+from mstar.engine.state import ArrayStep, SampleStep, Segment, SubmoduleStep, draft_args, settle, verify
 from mstar.model.components.sampled_token_decoder import SampledTokenDecoder
+from mstar.model.inkling2.components.dspark import DRAFT_KV
 from mstar.model.inkling2.config import SCONV
-from mstar.model.submodule_base import ModelInputsFromEngine
+from mstar.model.multimodal import MEDIA_LAYOUT, media_grids, vision_encoder
+from mstar.model.submodule_base import ModelInputsFromEngine, NodeInputs, NodeSubmodule
+from mstar.utils.h2d import to_device_nonblocking
+
+
+class VisionSubmodule(NodeSubmodule):
+    """Encode the request's images together, keeping each image's attention independent."""
+
+    disable_torch_compile = True
+    OUTPUT = vision_encoder().output
+
+    def __init__(self, encoder: torch.nn.Module):
+        super().__init__()
+        self.encoder = encoder
+
+    def prepare_inputs(self, graph_walk, fwd_info, inputs, **kwargs) -> NodeInputs:
+        images = inputs["pixel_values"]
+        pixels = images[0] if len(images) == 1 else torch.cat(images)
+        grids = media_grids(fwd_info.step_metadata[MEDIA_LAYOUT], self.OUTPUT)
+        return NodeInputs(tensor_inputs={"pixels": to_device_nonblocking(pixels, self.get_device())},
+                          kwargs={"grids": grids})
+
+    def forward(self, graph_walk, engine_inputs, pixels, grids) -> NameToTensorList:
+        return {self.OUTPUT: [self.encoder(pixels, grids)]}
 
 
 class LLMSubmodule(SampledTokenDecoder):
@@ -27,6 +52,16 @@ class LLMSubmodule(SampledTokenDecoder):
     # The tokens a prompt or mixed step carries (`Inkling2Model.get_chunking_policies`): the largest captured
     # prompt bucket, so every prompt step replays, and a step's memory stays below what one 30k-token step took
     MAX_BATCH_TOKENS = 8192
+    # DSpark keeps the target's taps after image placement, never a fresh embedding of the placeholder ids.
+    DRAFT_MEDIA = True
+    CHUNKS_MEDIA = True
+    PREFILL_MEDIA_TOKEN_BUCKETS = [*SampledTokenDecoder.PREFILL_MEDIA_TOKEN_BUCKETS, MAX_BATCH_TOKENS]
+
+    def resident_walks(self) -> frozenset[str]:
+        # an asynchronous verify step's rows read their positions, KV pages (both groups' of each pool) and state
+        # slots off the resources' tables, so the engine can plan it while the last one runs
+        # (`Engine._plan_verify_ahead`); a synchronous one's host plans them
+        return frozenset({self.DECODE_WALK}) if self._asynchronous else super().resident_walks()
 
     def capture_compile_mode(self, graph_walk: str) -> str | None:
         # Inductor fusion + cuBLAS GEMMs without coordinate-descent tuning (the looped sub-block stack compiles in
@@ -39,16 +74,61 @@ class LLMSubmodule(SampledTokenDecoder):
     def node_step(
         self, segments: list[Segment], prefill_tokens: Mapping[int, torch.Tensor], advance: tuple[int, ...] | None,
     ) -> SubmoduleStep:
+        state: dict[str, Any] = {
+            self.KV_CACHE: ArrayStep(advance=advance),
+            SCONV: ArrayStep(),
+            self.SAMPLER: SampleStep(prompt_tokens=prefill_tokens),
+            **self._drafter_state(),
+        }
+        if self._drafts:
+            state[DRAFT_KV] = ArrayStep(advance=advance)
+        return SubmoduleStep(segments=segments, state=state)
+
+    def declare_step(
+        self, graph_walk: str, request_ids: list[str], inputs: list[Any],
+        per_request_info: Mapping[int, Any] | None = None, **kwargs,
+    ) -> SubmoduleStep:
+        if not self._drafts or graph_walk != self.DECODE_WALK:
+            return super().declare_step(graph_walk, request_ids, inputs, per_request_info, **kwargs)
         return SubmoduleStep(
-            segments=segments,
+            segments=[
+                Segment(request_id=rid, label="main", span=inp.input_seq_len)
+                for rid, inp in zip(request_ids, inputs, strict=True)
+            ],
             state={
-                self.KV_CACHE: ArrayStep(advance=advance),
-                SCONV: ArrayStep(),
-                self.SAMPLER: SampleStep(prompt_tokens=prefill_tokens),
+                self.KV_CACHE: ArrayStep(verify=True),
+                # every row a block of k + 1, a capture's padding rows too (`_decode_capture_row`), so the drafter's
+                # full and window reads can plan their blocks off the resident tables
+                DRAFT_KV: ArrayStep(verify=True, fixed_layout=True),
+                SCONV: ArrayStep(verify=True),
+                self.SAMPLER: SampleStep(),
+                **self._drafter_state(),
             },
         )
 
     def decoder_kwargs(
         self, graph_walk: str, engine_inputs: ModelInputsFromEngine, num_tokens: int, **tensors: torch.Tensor,
     ) -> dict[str, Any]:
+        if self._drafts and graph_walk == self.DECODE_WALK:
+            return {"decode": False, "verify_span": self._drafts + 1}
         return {"decode": graph_walk == self.DECODE_WALK}
+
+    def _verify(
+        self, engine_inputs: ModelInputsFromEngine, input_ids: torch.Tensor, **tensors: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        drafter, model = self.drafter, self.model
+        anchor = input_ids.reshape(-1)
+        # each draft sampled at its request's temperature, as the checkpoint's DSpark drafts; verify keeps a draft
+        # with probability min(1, p / q) against the distribution it came from. The step's draft parameters come
+        # once, before the drafter's loop, so the loop and its draws compile in the node's frame.
+        drafts, draft_logits = drafter.propose(anchor, draw=draft_args(self.sampler).draw)
+        block = torch.cat([anchor[:, None], drafts], dim=1).reshape(-1)
+        decoder_kwargs = self.decoder_kwargs(self.DECODE_WALK, engine_inputs, block.shape[0], **tensors)
+        hidden, taps = model(model.embed(block), label="main", taps=drafter.taps, **decoder_kwargs)
+        tokens, accepted = verify(self.sampler, model.logits(hidden), drafts, draft_logits=draft_logits)
+        settle(self.kv, accepted + 1)
+        # the drafter's array, which this node's steps list and the drafter binds for its own calls
+        settle(self.state_handles[DRAFT_KV], accepted + 1)
+        settle(model.sconv, accepted + 1)
+        drafter.verified(taps, tokens, accepted)
+        return tokens, accepted

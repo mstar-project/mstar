@@ -363,11 +363,12 @@ def test_a_sampler_refuses_a_repetition_window_that_is_not_an_int_of_at_least_ze
         Sampler("s", nodes={"n"}, vocab_size=8, repetition_window=window)
 
 
-@pytest.mark.parametrize("fields", [{"penalty": True}, {"eos_ids": (2,)}, {"repetition_window": 4}])
+@pytest.mark.parametrize("fields", [{"eos_ids": (2,)}, {"repetition_window": 4}])
 def test_a_verifying_sampler_refuses_what_reads_its_tokens_one_draw_at_a_time(fields):
-    with pytest.raises(ValueError, match="a sampler that verifies drafts takes no penalty, eos_ids or"):
-        Sampler("s", nodes={"n"}, vocab_size=8, verify=2, **{"penalty": False, **fields})
-    assert Sampler("s", nodes={"n"}, vocab_size=8, verify=2, penalty=False).verify == 2
+    with pytest.raises(ValueError, match="a sampler that verifies drafts takes no eos_ids or repetition_window"):
+        Sampler("s", nodes={"n"}, vocab_size=8, verify=2, **fields)
+    # its verify penalizes each row of a block by the drafts before it
+    assert Sampler("s", nodes={"n"}, vocab_size=8, verify=2).penalty
 
 
 @pytest.mark.parametrize("verify", [-1, 2.0, None])

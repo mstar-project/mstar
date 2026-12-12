@@ -197,11 +197,12 @@ def test_a_request_without_max_tokens_runs_to_the_window():
     assert _intake(m, {}) == 8192
 
 
-def test_mtp_refuses_a_repetition_penalty_at_intake():
-    # the verifying sampler declares no penalty, so the conductor refuses one as a 400
-    with pytest.raises(ValueError, match="repetition_penalty"):
-        _intake(_model(mtp_num_draft_tokens=2), {"repetition_penalty": 1.1})
-    _intake(_model(), {"repetition_penalty": 1.1})
+@pytest.mark.parametrize("mtp_num_draft_tokens", [0, 2])
+def test_intake_accepts_a_repetition_penalty(mtp_num_draft_tokens):
+    m = _model(mtp_num_draft_tokens=mtp_num_draft_tokens)
+    kwargs = {"repetition_penalty": 1.1}
+    _intake(m, kwargs)
+    assert m.get_request_resource_configs([], [], kwargs)[SAMPLER].repetition_penalty == 1.1
 
 
 @pytest.mark.parametrize("kwargs", [{}, {"temperature": 0}, {"temperature": None}, {"temperature": 0.7, "top_k": 20}])

@@ -170,10 +170,8 @@ class LLMSubmodule(SampledTokenDecoder):
             self.SAMPLER: SampleStep(prompt_tokens=prefill_tokens),
         }
         if self._drafts:
-            # a prompt step seeds the first verify step; the sampler of a node that verifies counts no prompt, as it
-            # takes no repetition penalty
+            # a prompt step seeds the first verify step
             state[MTP_SEED] = ArrayStep()
-            state[self.SAMPLER] = SampleStep(apply_penalty=False)
         return SubmoduleStep(segments=segments, state=state)
 
     # ------------------------------------------------------------------
@@ -321,7 +319,7 @@ class LLMSubmodule(SampledTokenDecoder):
                 self.KV_CACHE: ArrayStep(verify=True),
                 GDN_STATE: ArrayStep(verify=True),
                 MTP_SEED: ArrayStep(),
-                self.SAMPLER: SampleStep(apply_penalty=False),
+                self.SAMPLER: SampleStep(),
             },
         )
 

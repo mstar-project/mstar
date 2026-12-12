@@ -61,6 +61,7 @@ from mstar.engine.state import (
     add_read,
     at_last_token,
     causal_conv,
+    draft_args,
     drew,
     fused_draw_args,
     gated_delta_net,
@@ -616,7 +617,7 @@ def _begin_verify_step(h: SamplerHandle, verifies: bool = True) -> SubmoduleStep
 def test_verify_is_the_steps_draw_over_its_rows():
     h = _verifying_handle()
     seen = []
-    h.resource.verify = lambda rows, logits, drafts: seen.append(rows) or (drafts, drafts[:, 0])
+    h.resource.verify = lambda rows, logits, drafts, *proposal: seen.append(rows) or (drafts, drafts[:, 0])
     step = _begin_verify_step(h)
     drafts = torch.zeros(1, 2, dtype=torch.long)
     verify(h, torch.randn(3, 8), drafts)
@@ -624,6 +625,37 @@ def test_verify_is_the_steps_draw_over_its_rows():
     assert seen == [[1]]
     _refused(r"Sampler 'sampler': draw number 2 in one step, and draws is 1",
              lambda: verify(h, torch.randn(3, 8), drafts))
+
+
+def test_drafts_drawn_with_draft_args_verify_against_their_logits():
+    """A drafter's draws are part of the step's verify draw: `draft_args` once over the step's rows, before the
+    verify, which then takes the logits the drafts were drawn from, and only then: a point mass's test is biased for
+    sampled drafts."""
+    h = _verifying_handle()
+    seen = []
+    h.resource.draft_args = lambda rows: seen.append(rows) or "args"
+    h.resource.verify = lambda rows, logits, drafts, *proposal: seen.append(proposal) or (drafts, drafts[:, 0])
+    drafts, draft_logits = torch.zeros(1, 2, dtype=torch.long), torch.randn(1, 2, 8)
+    step = _begin_verify_step(h)
+    assert draft_args(h) == "args"
+    _refused(r"Sampler 'sampler': draft_args after the step's draft_args", lambda: draft_args(h))
+    _refused(r"Sampler 'sampler': verify without draft_logits after the step's draft_args",
+             lambda: verify(h, torch.randn(3, 8), drafts))
+    verify(h, torch.randn(3, 8), drafts, draft_logits=draft_logits)
+    h.check_step(step)
+    h.end_step(step)
+    assert seen == [[1], (draft_logits,)]
+    step = _begin_verify_step(h)
+    _refused(r"Sampler 'sampler': verify with draft_logits, and no draft_args this step drew the drafts",
+             lambda: verify(h, torch.randn(3, 8), drafts, draft_logits=draft_logits))
+    verify(h, torch.randn(3, 8), drafts)
+    _refused(r"Sampler 'sampler': draft_args after the step's draft_args or verify", lambda: draft_args(h))
+
+
+def test_draft_args_on_a_sampler_that_declares_no_drafts_raises():
+    h = _sampler_handle()
+    _begin(h)
+    _refused(r"Sampler 'sampler': draft_args on a sampler that declares no drafts to verify", lambda: draft_args(h))
 
 
 def test_a_verify_on_a_sampler_that_declares_no_drafts_raises():

@@ -32,7 +32,7 @@ Where this departs from the reference, on purpose:
 
 - ``enable_thinking: false`` is effort 0, the template's ``none``, rather than ignored, since it is the nearest
   the model comes to what the client asked for.
-- An image part is refused: Inkling 2 is served text only here, where the reference renders its image slot.
+- Only prepared attachments can supply image slots. The grid for each image comes from the media loader.
 - A named ``tool_choice`` is ``{"type": "function", "function": {"name": ...}}`` only, not also the flat
   ``{"type": "function", "name": ...}``; the frontends take that one shape.
 - What the reference renders without an instruction is refused, as the model would not be asked for what the
@@ -61,7 +61,10 @@ FRAMING = (*dict.fromkeys(ROLES.values()), *KINDS.values(), END_MESSAGE, END_SAM
 
 EFFORTS = {"none": 0.0, "minimal": 0.1, "low": 0.2, "medium": 0.7, "high": 0.9, "xhigh": 0.99, "max": 0.99}
 DEFAULT_EFFORT = 0.9
-_IMAGE_PARTS = ("image", "input_image", "image_url")
+_IMAGE_PARTS = ("image", "input_image", "image_url", "image_pil")
+# The checkpoint keeps the marker. Only the slots (<|unused_200054|>) take image embeddings.
+IMAGE_MARKER_ID = 200005
+IMAGE_SLOT_ID = 200054
 
 
 def reasoning_effort(value: Any) -> float:
@@ -101,12 +104,16 @@ class InklingPrompt:
         workers receive it."""
         return cls(tokenizer.get_vocab(), partial(encode_texts, tokenizer))
 
-    def render(self, messages: Sequence[Mapping[str, Any]], request: Mapping[str, Any]) -> list:
+    def render(
+        self, messages: Sequence[Mapping[str, Any]], request: Mapping[str, Any], *,
+        image_grids: Sequence[tuple[int, int, int]] = (),
+    ) -> list[int]:
         """``messages`` with the request's ``tools``, ``tool_choice``, ``parallel_tool_calls``,
         ``reasoning_effort``, ``enable_thinking`` and ``continue_final_message``, each top level or in
         ``chat_template_kwargs`` (vLLM-style clients send template variables there), a top-level one winning.
         With ``continue_final_message``, a final assistant message of text alone is left open, for the reply
-        to continue."""
+        to continue. Supply one (1, rows, cols) grid per image in message order. Media intake uses
+        (1, 1, 1) where it expands the single slot itself, after preparing the attachment."""
         nested = request.get("chat_template_kwargs") or {}
         if not isinstance(nested, Mapping):
             raise ValueError("chat_template_kwargs must be an object")
@@ -127,10 +134,11 @@ class InklingPrompt:
             messages.pop()
         tools, instruction = _declared_tools(
             get("tools"), get("tool_choice"), flags["parallel_tool_calls"] is not False, messages)
-        return self._render(messages, tools, instruction, reasoning_effort(effort), prefix)
+        return self._render(messages, tools, instruction, reasoning_effort(effort), prefix, image_grids)
 
     def _render(self, messages: list, tools: list, instruction: str | None, effort: float,
-                prefix: str | None) -> list[int]:
+                prefix: str | None, image_grids: Sequence[tuple[int, int, int]]) -> list[int]:
+        images = iter(image_grids)
         # framing ids, with None where a text goes; the texts are encoded at the end, in one batch
         ids: list[int | None] = []
         texts: list[str] = []
@@ -154,7 +162,16 @@ class InklingPrompt:
                 author = message.get("name") or call_names.get(str(message.get("tool_call_id") or ""))
             blocks = _blocks(message, role, call_names)
             for kind, text, block_author in blocks:
-                self._block(ids, texts, ROLES[role], block_author or author, kind, text)
+                slots = 0
+                if kind == "image":
+                    grid = next(images, None)
+                    if grid is None:
+                        raise ValueError("a message carries an image without a prepared attachment")
+                    t, rows, cols = grid
+                    if t != 1 or rows <= 0 or cols <= 0:
+                        raise ValueError(f"expected an image grid (1, rows, cols), got {grid!r}")
+                    slots = rows * cols
+                self._block(ids, texts, ROLES[role], block_author or author, kind, text, slots)
             if role == "assistant" and blocks:
                 ids.append(self._ids[END_SAMPLING])
         if effort_text is not None:
@@ -162,18 +179,26 @@ class InklingPrompt:
         if prefix is not None:
             ids += [self._ids[MESSAGE_MODEL], self._ids[KINDS["text"]], None]
             texts.append(prefix)
+        if next(images, None) is not None:
+            raise ValueError("more image attachments than image parts in messages")
         encoded = iter(self._encode(texts))
         return [i for slot in ids for i in (next(encoded) if slot is None else (slot,))]
 
-    def _block(self, ids: list, texts: list, role_token: str, author: str | None, kind: str, text: str) -> None:
+    def _block(self, ids: list, texts: list, role_token: str, author: str | None, kind: str, text: str,
+               slots: int = 0) -> None:
         if not isinstance(text, str):
             raise ValueError(f"a message's text must be a string, got {text!r}")
         ids.append(self._ids[role_token])
         if author:
             ids.append(None)
             texts.append(str(author))
-        ids += [self._ids[KINDS[kind]], None, self._ids[END_MESSAGE]]
-        texts.append(text)
+        if kind == "image":
+            ids.append(IMAGE_MARKER_ID)
+            ids.extend([IMAGE_SLOT_ID] * slots)
+        else:
+            ids += [self._ids[KINDS[kind]], None]
+            texts.append(text)
+        ids.append(self._ids[END_MESSAGE])
 
 
 def _declared_tools(tools: Any, choice: Any, parallel: bool, messages: list) -> tuple[list, str | None]:
@@ -311,7 +336,7 @@ def _parts(content: Any) -> list[tuple[str, str]]:
         elif kind == "tool_error":
             out.append(("tool_error", part.get("text") or ""))
         elif kind in _IMAGE_PARTS:
-            raise ValueError("Inkling 2 is served text only here; a message carries an image")
+            out.append(("image", ""))
         else:
             raise ValueError(f"unsupported content part {part!r}")
     return out

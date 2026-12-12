@@ -149,8 +149,7 @@ class Qwen3_5DenseModel(MultimodalDecoderModel):
             "conv": TensorType((conv_dim, c.linear_conv_kernel_dim - 1), dtype=None, shard=0),
         })
         # With MTP each decode step verifies k drafts: the MTP layer is one more layer of the KV array, both arrays
-        # take verify steps of k + 1 entries a row and settle by the count the sampler's verify keeps, which takes no
-        # repetition penalty.
+        # take verify steps of k + 1 entries a row and settle by the count the sampler's verify keeps.
         state = [
             Array(
                 KV_CACHE, nodes={"LLM"}, layers={*c.full_layer_indices, *([c.mtp_layer] if k else [])},
@@ -165,7 +164,7 @@ class Qwen3_5DenseModel(MultimodalDecoderModel):
                 updates={CONV: CausalConv(), LINEAR_ATTN: GatedDeltaNet(qk_l2norm=True)},
             ),
             Sampler(
-                SAMPLER, nodes={"LLM"}, vocab_size=c.vocab_size, penalty=not k, verify=k,
+                SAMPLER, nodes={"LLM"}, vocab_size=c.vocab_size, verify=k,
                 min_p=bool(self.sampling_defaults.get("min_p")),
             ),
             # Prefill steps may split over the LLM's SP ranks, and decode never does, so decode's compiled frame
