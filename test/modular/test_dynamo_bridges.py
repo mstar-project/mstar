@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from mstar.api_server.errors import APIError
 from mstar.api_server.openai.adapters import ADAPTER_REGISTRY, Qwen3_5Adapter
 from mstar.api_server.openai.protocol import ImageGenerationRequest, SpeechRequest, VideoGenerationRequest
 from mstar.integrations.dynamo.bridges import (
@@ -722,14 +723,13 @@ def test_a_request_submit_request_refuses_is_a_400_with_its_text(tmp_path):
 
 
 @pytest.mark.parametrize("status,refused", [(400, True), (409, False), (503, False)])
-def test_submit_request_s_400_http_exception_is_a_refusal(tmp_path, status, refused):
-    """``submit_request`` raises an ``HTTPException`` for an unknown LoRA adapter (400),
+def test_submit_request_s_400_api_error_is_a_refusal(tmp_path, status, refused):
+    """``submit_request`` raises an ``APIError`` for an unknown LoRA adapter (400),
     a request id in use (409) and a failed engine (503); only the 400 is the client's."""
-    from fastapi import HTTPException
     server = _FakeRealtimeServer([], tmp_path)
 
     def refuse(**kwargs):
-        raise HTTPException(status_code=status, detail="unknown LoRA adapter 'x'")
+        raise APIError(status_code=status, detail="unknown LoRA adapter 'x'")
     server.submit_request = refuse
     bridge = RequestBridge(server, ADAPTER_REGISTRY["ltx2_5"], "ltx2_5")
 
