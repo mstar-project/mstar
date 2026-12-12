@@ -30,6 +30,7 @@ from typing import Any, Dict
 import torch
 import triton
 import triton.language as tl
+from packaging.version import Version
 
 from mstar.kernels import Impl, KernelOp, TableEntry, Target, Tolerance, register
 from mstar.kernels.registry import on_reset
@@ -282,7 +283,7 @@ HIP_OPTIONS = ("waves_per_eu", "matrix_instr_nonkdim", "kpack")
 # Inductor never passes kpack on to triton.compile (_create_compile_options in
 # torch/_inductor/runtime/triton_heuristics.py), so a compiled launch would run kpack 1 where an
 # eager one ran the row's. Dropped from both, the two run one kernel; the sweep doesn't search it.
-DROPPED_HIP_OPTIONS = ("kpack",) if torch.__version__ < "2.12" else ()
+DROPPED_HIP_OPTIONS = ("kpack",) if Version(torch.__version__) < Version("2.12") else ()
 _LAUNCH_OPTIONS = ("num_warps", "num_stages", *HIP_OPTIONS)
 # What Triton's HIP backend compiles a launch without warps or stages with (HIPOptions)
 _HIP_WARPS, _HIP_STAGES = 4, 2
