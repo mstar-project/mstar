@@ -123,4 +123,4 @@ Images are tiled as transformers' `Cohere2VisionProcessor` tiles them: up to 12 
 
 - No OpenAI routes. See [Native-only models](/models#no-openai-adapter).
 - A prompt plus `max_output_tokens` longer than `max_seq_len` is refused.
-- No FP8 weights, no prefill graph capture and no prefix cache.
+- No FP8 weights, no prefill graph capture, and no prefix cache (its prompts are not keyed).

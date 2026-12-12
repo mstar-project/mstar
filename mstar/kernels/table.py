@@ -95,6 +95,14 @@ class DeviceKey:
         return tuple(dict.fromkeys(stems))
 
 
+def normalize_amd_device_name(name: str) -> str:
+    """The name an AMD GPU's tables are filed under, from the platform's ``device_name`` or a
+    recorded run's: ``Mi325X`` spelled ``MI325X``, as the tables are, and an SR-IOV virtual
+    function's `` VF`` dropped, since it is the same silicon."""
+    name = re.sub(r"^AMD Instinct Mi(?=\d)", "AMD Instinct MI", name)
+    return name.removesuffix(" VF")
+
+
 def device_key(device: torch.device | int | None = None) -> DeviceKey | None:
     """The table key of a CUDA or ROCm device (the current one by default); None elsewhere,
     where no table applies. An AMD GPU's SR-IOV virtual function ("AMD Instinct MI325X VF")
@@ -109,7 +117,7 @@ def device_key(device: torch.device | int | None = None) -> DeviceKey | None:
         return None
     name = current_platform.device_name(device)
     if current_platform.is_rocm():
-        name = name.removesuffix(" VF")
+        name = normalize_amd_device_name(name)
     return DeviceKey(name, current_platform.arch(device))
 
 

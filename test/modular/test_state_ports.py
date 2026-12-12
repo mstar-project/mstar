@@ -378,10 +378,6 @@ def test_qwen3_5_refuses_a_shape_that_cant_run(overrides, where):
         _qwen3_5(**{**QWEN3_5["9B"], **overrides}).declare_state()
 
 
-def test_qwen3_5_writes_no_spec_by_hand():
-    assert _qwen3_5(**QWEN3_5["9B"]).get_node_resources() == []
-
-
 # The tower of Qwen/Qwen3.5-9B's `config.json`
 _VISION = dict(
     depth=27, hidden_size=1152, intermediate_size=4304, num_heads=16, in_channels=3, patch_size=16,
@@ -949,7 +945,9 @@ def test_command_a_plus_specs_equal_the_hand_written_ones_after_yaml_overrides(t
     kv = {spec.resource_key: spec for spec in specs}[KV_CACHE].config
     expected = {spec.resource_key: spec for spec in reference}[KV_CACHE].config
     assert kv.groups == expected.groups, "groups don't compare in the dataclass, and they hold the window's layers"
-    assert len(kv.groups) == 2 and kv.prefix_cache is False, "the local layers should keep only their window"
+    assert len(kv.groups) == 2 and kv.prefix_cache is True, (
+        "the local layers should keep only their window, and the cache still prefix caches"
+    )
 
 
 @pytest.mark.parametrize("path", _published("CommandAPlusModel"), ids=lambda path: path.stem)
@@ -978,10 +976,6 @@ def test_command_a_plus_global_read_lists_the_layers_outside_the_window(tmp_path
     kv = _command_a_plus(tmp_path, _COMMAND_A_PLUS).declare_state()[0]
     assert kv.reads[_GLOBAL_ATTN].layers == {i for i in range(32) if i % 4 == 3}
     assert kv.reads[_LOCAL_ATTN].layers | kv.reads[_GLOBAL_ATTN].layers == kv.layers, "a layer with no read"
-
-
-def test_command_a_plus_writes_no_spec_by_hand(tmp_path):
-    assert _command_a_plus(tmp_path).get_node_resources() == []
 
 
 def test_command_a_plus_passes_a_shorter_max_seq_len_to_the_array(tmp_path):
@@ -1150,10 +1144,6 @@ def test_ripple_refuses_query_heads_off_its_kv_heads():
         _ripple(num_attention_heads=6, num_key_value_heads=4).declare_state()
 
 
-def test_ripple_writes_no_spec_by_hand():
-    assert _ripple().get_node_resources() == []
-
-
 def test_ripple_declarations_have_no_problems():
     assert state_declaration_problems(_ripple()) == []
 
@@ -1287,10 +1277,6 @@ def test_a_yaml_override_of_muse_s_vision_ceiling_still_holds():
 def test_muse_refuses_query_heads_off_its_kv_heads():
     with pytest.raises(ValueError, match=re.escape("Array 'kv_cache'.reads['attn_sliding'].op")):
         _muse(num_attention_heads=6, num_key_value_heads=4).declare_state()
-
-
-def test_muse_writes_no_spec_by_hand():
-    assert _muse().get_node_resources() == []
 
 
 def test_muse_declarations_have_no_problems():

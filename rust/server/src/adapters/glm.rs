@@ -76,7 +76,7 @@ pub fn chat_caps() -> ([usize; 3], String) {
 /// Without a grammar the prompt can open a call but not hold its name to the
 /// tools offered: a name the model made up would come back as text with a 200,
 /// to a request that required a call (`_REQUIRED_OVER_SEVERAL`).
-const REQUIRED_OVER_SEVERAL: &str = "tool_choice 'required' takes one tool, since the model would name \
+pub(super) const REQUIRED_OVER_SEVERAL: &str = "tool_choice 'required' takes one tool, since the model would name \
     the function and could name one not offered; name it in tool_choice, or use 'auto'";
 
 /// GLM-5.2 and GLM-5.3: chat with roles, tools and reasoning.

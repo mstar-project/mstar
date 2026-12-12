@@ -38,6 +38,7 @@ mod chat;
 mod glm;
 pub mod glm_reply;
 mod images;
+mod inkling;
 mod messages;
 mod speech;
 mod video;
@@ -46,6 +47,7 @@ pub use asr::*;
 pub use chat::*;
 pub use glm::{chat_caps, GlmChat};
 pub use images::*;
+pub use inkling::InklingChat;
 pub use messages::flatten_messages;
 use messages::*;
 pub use speech::*;
@@ -419,6 +421,7 @@ pub static ADAPTERS: &[(&str, &dyn OpenAIAdapter)] = &[
     ("DiffusionImageAdapter", &DiffusionImage),
     ("TextChatAdapter", &TextChat),
     ("GlmChatAdapter", &GlmChat),
+    ("InklingChatAdapter", &InklingChat),
     ("KokoroAdapter", &Kokoro),
     ("ChatterboxAdapter", &Chatterbox),
     ("FishS2ProAdapter", &FishS2Pro),

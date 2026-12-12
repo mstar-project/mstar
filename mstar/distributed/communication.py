@@ -78,7 +78,18 @@ def _barrier(group: dist.ProcessGroup | None = None) -> None:
 
 
 def _rms_norm(r: torch.Tensor, weight: torch.Tensor, eps: float, weight_bias: float) -> torch.Tensor:
-    """The fused kernel's norm, unfused: fp32, scaling by ``weight + weight_bias``."""
+    """The fused kernel's norm, unfused: fp32, scaling by ``weight + weight_bias``.
+    The kernel takes half precision only, so other dtypes get the unsharded
+    ``RMSNorm``'s numerics, and a TP layer stack matches a single-rank one."""
+    if r.dtype not in (torch.float16, torch.bfloat16):
+        if weight_bias == 0:
+            from mstar.engine.resources.rms_norm.rms_norm import run_rms_norm
+
+            return run_rms_norm(r, weight, eps)
+        if weight_bias == 1:
+            from mstar.engine.resources.rms_norm.rms_norm import gemma_rms_norm
+
+            return gemma_rms_norm(r, weight, eps)
     v = r.float()
     v = v * torch.rsqrt(v.pow(2).mean(-1, keepdim=True) + eps)
     return (v * (weight.float() + weight_bias)).to(r.dtype)

@@ -434,7 +434,6 @@
 "test/modular/test_parallel_mlp.py": 0.0,
 "test/modular/test_partition_bookkeeping.py": 0.0,
 "test/modular/test_partition_done.py": 0.0,
-"test/modular/test_per_request_state.py": 0.0,
 "test/modular/test_phase_step_keys.py": 0.0,
 "test/modular/test_pi05_model.py": 0.3,
 "test/modular/test_pi05_reference_equivalence.py": 0.1,

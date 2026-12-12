@@ -517,7 +517,7 @@ class _WholeReadModel(_IntakeModel):
     def __init__(self):
         super().__init__(layout={"kv": {"main": LabelLayout(spans=(Span("ids", "prefill", 100, 100, "text_inputs"),))}})
 
-    def get_node_resources(self):
+    def node_specs(self):
         return []
 
     def declare_state(self):

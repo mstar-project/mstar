@@ -156,14 +156,13 @@ HOLE, HOLE_SLOT = -1.0e4, 64
 
 
 def node_resources(model: "Model", *, setup: "StateSetup | None" = None) -> list[NodeResourceSpec]:
-    """The specs ``model`` declares through `declare_state`, then the ones it writes by hand."""
+    """The specs ``model`` declares through `declare_state`."""
     declarations = model.declare_state()
     setup = _with_walks(model, declarations, setup or StateSetup())
-    specs = build_specs(
+    return build_specs(
         declarations, kernel_settings=model.kernel_settings(), setup=setup,
         combined_walks=model.get_combined_graph_walks(),
     )
-    return specs + list(model.get_node_resources() or [])
 
 
 def _with_walks(model: "Model", declarations: Sequence[Array | Sampler], setup: "StateSetup") -> "StateSetup":
@@ -783,6 +782,8 @@ class OpBinding:
     keeps_window: ClassVar[bool] = False
     # whether the read runs a plan its step builds, so its resource has a spec and its calls need the step open
     plans: ClassVar[bool] = True
+    # whether it runs an `Attend` that declares a position bias or sinks; `_bindings` refuses one anywhere else
+    takes_read_args: ClassVar[bool] = False
 
     @property
     def kept_window_binding(self) -> "OpBinding | None":
@@ -874,9 +875,11 @@ class OpBinding:
 
 
 class PagedAttend(OpBinding):
-    """`Attend` on a paged array: an `AttentionSpec` over the array's pool."""
+    """`Attend` on a paged array: an `AttentionSpec` over the array's pool. An `Attend` that declares a position bias or
+    sinks runs on the attention that takes them (`AttnBackend.REL_BIAS`), causally or through a window."""
 
     kernel_settings = frozenset({"splits", "decode_fmha", "decode_tensor_cores"})
+    takes_read_args = True
 
     def check(self, array: Array, key: str, read: Read) -> None:
         if not isinstance(read.mask, Causal | Window | Bidirectional | DraftBlock):
@@ -884,6 +887,10 @@ class PagedAttend(OpBinding):
                                     "masks AttentionConfig has")
         if not read.packed:
             raise _no_layout(array, f"reads[{key!r}].packed is False, and the paged kernels take packed queries")
+        if read.op.read_args and not isinstance(read.mask, Causal | Window):
+            raise _no_layout(array, f"reads[{key!r}] declares {sorted(read.op.read_args)} through "
+                                    f"{type(read.mask).__name__}, and the kernel that takes them reads through Causal "
+                                    "or Window only")
 
     @property
     def kept_window_binding(self) -> OpBinding:
@@ -910,6 +917,8 @@ class PagedAttend(OpBinding):
                 # a spec field, so a backend that can't hide keys refuses it at startup (`_refuse_unread`)
                 hide_last=read.mask.hide_last if isinstance(read.mask, DraftBlock) else 0,
                 verify_span=array.verify_span,
+                position_bias=read.op.position_bias,
+                sinks=read.op.sinks,
             ),
         )]
 
@@ -931,6 +940,8 @@ class EagerDenseAttend(PagedAttend):
     """`Attend` on a paged array that runs the dense kernel on a step with no slot lease that keeps nothing, and the
     paged one on a leased step, whose graph replays, and on a step that keeps its adds, so every entry the pages keep
     comes from one kernel. The dense kernel is a spec under the read's own key, beside the paged spec of its group."""
+
+    takes_read_args = False
 
     kernel_settings = PagedAttend.kernel_settings | {"eager_backend"}
 
@@ -957,6 +968,8 @@ class EagerDenseAttend(PagedAttend):
 
 class PagedBlockCausal(PagedAttend):
     """`Attend` through `BlockCausal` on a paged array: a `BlockCausalAttentionSpec` over the array's pool."""
+
+    takes_read_args = False
 
     kernel_settings = frozenset()
 
@@ -986,6 +999,8 @@ BLOCK_CAUSAL_ATTEND = PagedBlockCausal()
 class PagedCrossAttend(PagedAttend):
     """`Attend` with ``queries`` on a paged array: a `CrossAttentionSpec` over the array's pool, planned by the queried
     array's segments."""
+
+    takes_read_args = False
 
     kernel_settings = frozenset({"decode_tensor_cores"})
 
@@ -1132,6 +1147,8 @@ class PageWindowAttend(PagedAttend):
     """`Attend` through a kept window cut on the pool's pages. The pool releases whole pages and the read attends
     every entry the row still holds, so it runs on the kernels of a read with no window."""
 
+    takes_read_args = False
+
     keeps_window = True
 
     def check(self, array: Array, key: str, read: Read) -> None:
@@ -1176,7 +1193,10 @@ class PagedRead(Protocol):
     @abstractmethod
     def run(
         self, q: torch.Tensor | None, label: str, kv_cache_layer: torch.Tensor, k=None, v=None, layer_idx: int = 0,
-    ) -> torch.Tensor | Reached: ...
+        **read_args: torch.Tensor,
+    ) -> torch.Tensor | Reached:
+        """``read_args``: what the read's `Attend` declares each read passes, ``bias_query``, ``bias_table`` and
+        ``sinks``, for the one backend that takes them (`AttnBackend.REL_BIAS`)."""
 
     @abstractmethod
     def select_last_hidden(self, x: torch.Tensor, label: str = "main") -> torch.Tensor: ...
@@ -2300,6 +2320,12 @@ class PagedArrayHandle(ArrayHandle):
             layer: self.reads[key]
             for key, read in array.reads.items() for layer in read_layers(array, read)
         }
+        # the arguments a layer's read passes on to its kernel: its `Attend`'s position bias and sinks
+        self._read_args: dict[int, frozenset[str]] = {
+            layer: read.op.read_args
+            for read in array.reads.values() if isinstance(read.op, Attend) and read.op.read_args
+            for layer in read_layers(array, read)
+        }
         self._kv = resources[array.name]
         self._views = {layer: self._kv.layer_view(i) for layer, i in self._pool_layer.items()}
         # each op with its resource, built once since `state_steps` runs on every step, replays too
@@ -2417,20 +2443,26 @@ class PagedArrayHandle(ArrayHandle):
     def read(self, layer: int | torch.Tensor, q: torch.Tensor | None = None, **mask_args: Any) -> torch.Tensor:
         if q is None:
             raise self._no_layout("a read with no op")
+        layer = self._layer_id(layer)
+        takes = self._read_args.get(layer, frozenset())
+        args = {name: mask_args.pop(name) for name in takes if name in mask_args}
         if "distance_bias" in mask_args:
             raise self._no_layout("distance_bias on a paged read")
         if mask_args:
             raise self._no_layout(f"mask arguments {sorted(mask_args)}, which no mask defines")
-        layer = self._layer_id(layer)
+        if args.keys() != takes:
+            raise self._refusal(f"layer {layer}'s Attend declares {sorted(takes)}, and the call passes {sorted(args)}")
         self._record_read(layer)
-        return self._run(layer, q)
+        return self._run(layer, q, **args)
 
     def _check_add_read(self, call: str) -> None:
         """Nothing: a paged add and read run outside the graph already."""
 
-    def _run(self, layer: int, q: torch.Tensor) -> torch.Tensor:
+    def _run(self, layer: int, q: torch.Tensor, **args: torch.Tensor) -> torch.Tensor:
         attn = self._attn[layer]
         if _exchanges(attn, self.label):
+            if args:
+                raise self._no_layout(f"read arguments {sorted(args)} on a step that exchanges its tokens")
             # the add's write and the attention as one call, on the tokens and heads this rank stores
             return attn.exchange(
                 partial(self._attend, layer, self._held_kept), q, *self._take_hold(layer), label=self.label,
@@ -2439,6 +2471,7 @@ class PagedArrayHandle(ArrayHandle):
         k, v = self._take_hold(layer) if self._held is not None or not attn.requires_kv_write else (None, None)
         return attn.run(
             q, label=self.label, kv_cache_layer=self._views[layer], k=k, v=v, layer_idx=self._pool_layer[layer],
+            **args,
         )
 
     def _attend(
@@ -2552,10 +2585,10 @@ class PagedByWalkHandle(PagedArrayHandle):
             self._walk = step.ctx.graph_walk
             self._covered = self.walk_reads.covers[self.walk_reads.key(self._walk)]
 
-    def _run(self, layer: int, q: torch.Tensor) -> torch.Tensor:
+    def _run(self, layer: int, q: torch.Tensor, **args: torch.Tensor) -> torch.Tensor:
         if layer not in self._covered:
             raise self._refusal(f"a read on layer {layer}, which no read covers on walk {self._walk!r}")
-        return super()._run(layer, q)
+        return super()._run(layer, q, **args)
 
     def _last_token_read(self) -> Any:
         # a walk plans only the resources of its own reads
@@ -4620,6 +4653,11 @@ def _bindings(
                                     f"{type(storage).__name__}")
         bound.append(BoundOp(array.name, Verify(array.verify_span), binding))
     for each in bound:
+        declared = each.declared
+        if isinstance(declared, Read) and isinstance(declared.op, Attend) and declared.op.read_args \
+                and not each.binding.takes_read_args:
+            raise _no_layout(array, f"reads[{each.key!r}] declares {sorted(declared.op.read_args)}, which only a "
+                                    f"paged read through Causal or Window runs, not {type(each.binding).__name__}")
         each.binding.check(array, each.key, each.declared)
     return tuple(bound)
 

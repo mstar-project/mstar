@@ -28,7 +28,7 @@ from mstar.engine.resources.context_parallel import (
     TPContextParallelWrapper,
     TPPlacement,
 )
-from mstar.engine.resources.kv.config import KVConfig, KVGroup, PagedKVConfig, RingKVConfig
+from mstar.engine.resources.kv.config import KVConfig, KVGroup, KVLayout, PagedKVConfig, RingKVConfig
 from mstar.engine.resources.kv.keys import fingerprint
 from mstar.engine.resources.kv.plan import HostLens, PagedIndptrs
 from mstar.engine.resources.sequence_shard import (
@@ -60,6 +60,7 @@ _BACKEND_KV_CONFIG: dict[AttnBackend, type[KVConfig]] = {
     AttnBackend.FLEX: RingKVConfig,
     AttnBackend.XPU_PAGED: PagedKVConfig,
     AttnBackend.AITER: PagedKVConfig,
+    AttnBackend.REL_BIAS: PagedKVConfig,
 }
 
 
@@ -187,7 +188,9 @@ def flashinfer_kwargs(kv_config: KVConfig, backend: str, decode_tensor_cores: bo
 
 # backends whose kernels take 16-bit floats only: FlashInfer, and FlashAttention-3
 # (AITER on ROCm), or FlashInfer where it can't run, for dense
-HALF_ONLY_BACKENDS = frozenset({AttnBackend.FLASHINFER, AttnBackend.FLASHINFER_MLA, AttnBackend.DENSE})
+HALF_ONLY_BACKENDS = frozenset({
+    AttnBackend.FLASHINFER, AttnBackend.FLASHINFER_MLA, AttnBackend.DENSE, AttnBackend.REL_BIAS,
+})
 
 
 def refuse_kernel_dtype(dtype: torch.dtype, backend: AttnBackend, resource_key: str, device: torch.device) -> None:
@@ -322,15 +325,18 @@ class AttentionManager(AttentionResource):
 
     @staticmethod
     def _refuse_unread(spec: AttentionSpec, backend: AttnBackend) -> None:
-        """A backend that ignores ``sliding_window``, ``sm_scale`` or ``hide_last`` would
-        attend with the wrong mask or scale, and one that ignores ``verify_backend`` would
-        run a kernel the deployment didn't name; refuse the spec instead."""
-        reads_scale = (AttnBackend.FLASHINFER, AttnBackend.FLASHINFER_MLA)
+        """A backend that ignores ``sliding_window``, ``sm_scale``, ``hide_last``, ``position_bias``
+        or ``sinks`` would attend with the wrong mask, scale or scores, and one that ignores
+        ``verify_backend`` would run a kernel the deployment didn't name; refuse the spec instead."""
+        reads_scale = (AttnBackend.FLASHINFER, AttnBackend.FLASHINFER_MLA, AttnBackend.REL_BIAS)
+        reads_bias = (AttnBackend.REL_BIAS,)
         for name, set_, readers in (
-            ("sliding_window", spec.config.sliding_window is not None, (AttnBackend.FLASHINFER,)),
+            ("sliding_window", spec.config.sliding_window is not None, (AttnBackend.FLASHINFER, AttnBackend.REL_BIAS)),
             ("sm_scale", spec.config.sm_scale is not None, reads_scale),
             ("hide_last", bool(spec.config.hide_last), (AttnBackend.FLASHINFER,)),
             ("verify_backend", spec.config.verify_backend is not VerifyBackend.AUTO, (AttnBackend.FLASHINFER,)),
+            ("position_bias", spec.config.position_bias is not None, reads_bias),
+            ("sinks", spec.config.sinks, reads_bias),
         ):
             if set_ and backend not in readers:
                 raise ValueError(
@@ -355,6 +361,10 @@ class AttentionManager(AttentionResource):
 
     @classmethod
     def _build_backend(cls, spec: AttentionSpec, info: EngineResourceInfo):
+        if spec.config.backend is AttnBackend.REL_BIAS or (
+            spec.config.backend is AttnBackend.AUTO and (spec.config.position_bias is not None or spec.config.sinks)
+        ):
+            return cls._build_rel_bias(spec, info)
         window = spec.config.sliding_window
         if spec.config.backend is not AttnBackend.AUTO:
             # a named backend that would ignore the window or the scale is refused before
@@ -394,7 +404,7 @@ class AttentionManager(AttentionResource):
             if backend != AttnBackend.FLASHINFER:
                 raise ValueError(
                     f"KV {spec.config.kv_cache!r} keeps a window, whose pages only the flashinfer "
-                    f"backend reads, not attention {spec.resource_key!r}'s {backend.value}"
+                    f"and rel_bias backends read, not attention {spec.resource_key!r}'s {backend.value}"
                 )
             flashinfer_backend = cls._check_window_pool(spec, info.device)
             if flashinfer_backend != spec.config.flashinfer_backend:
@@ -558,6 +568,44 @@ class AttentionManager(AttentionResource):
                 kv_config=kv_config,
             )
         raise ValueError(f"Unknown attention backend {backend!r}")
+
+    @classmethod
+    def _build_rel_bias(cls, spec: AttentionSpec, info: EngineResourceInfo):
+        """`AttnBackend.REL_BIAS`, which AUTO is for an attention that declares a distance bias or
+        sinks: the one backend whose kernel takes them, on any accelerator Triton runs on."""
+        kv_config = info.dependency(spec.config.kv_cache).config
+        if not isinstance(kv_config, PagedKVConfig) or kv_config.layout is not KVLayout.NHD:
+            raise TypeError(f"attention backend 'rel_bias' reads a paged NHD pool, and KV resource "
+                            f"{spec.config.kv_cache!r} holds a {type(kv_config).__name__}")
+        refused = [name for name, set_ in (
+            (f"head_dim {kv_config.head_dim} (its kernel tiles 64, 128 or 256)",
+             kv_config.head_dim not in (64, 128, 256)),
+            ("splits", bool(spec.config.splits)),
+            ("decode_fmha", spec.config.decode_fmha),
+            ("hide_last (a DraftBlock read)", bool(spec.config.hide_last)),
+            ("verify_backend", spec.config.verify_backend is not VerifyBackend.AUTO),
+            ("context_parallel on its pool", kv_config.context_parallel),
+            ("a sequence shard over its node", spec.shard_key is not None),
+        ) if set_]
+        if refused:
+            raise ValueError(f"attention {spec.resource_key!r} runs the rel_bias backend, which takes none of: "
+                             f"{', '.join(refused)}")
+        kv_config.shard(info.head_shards)
+        dtype = cls._planned_dtype(spec, info, kv_config)
+        refuse_kernel_dtype(dtype, AttnBackend.REL_BIAS, spec.resource_key, info.device)
+        from mstar.engine.resources.attn.rel_bias import RelBiasAttentionManager
+
+        return RelBiasAttentionManager(
+            kv_cache=spec.config.kv_cache,
+            device=info.device,
+            dtype=dtype,
+            kv_config=kv_config,
+            position_bias=spec.config.position_bias,
+            sinks=spec.config.sinks,
+            sliding_window=spec.config.sliding_window,
+            layers=spec.config.layers,
+            sm_scale=spec.config.sm_scale,
+        )
 
     @property
     def requires_kv_write(self) -> bool:
@@ -782,15 +830,17 @@ def captured_page_capacity(
     ``num_tokens`` tokens, in pages of ``group`` (the pool's first by default).
 
     Per row, since rows that matched one cached prefix all name its pages, and at least the
-    bucket's own sink pages. A pool that keeps a window caches no prefix and forks nothing, so
-    its rows name at most the pool, or in the window's group a window each, plus the step."""
+    bucket's own sink pages. In a pool that keeps a window, the window's group names a window
+    a row plus the step; any other group's rows share cached prefixes too, so each names at
+    most a whole sequence."""
     group = group or kv_config.groups[0]
     step_pages = -(-num_tokens // group.page_size)
     if group.retention is not None:
         # a page more per row, which a row's share of the step can cross into
         return num_rows * (group.retention.max_pages(group.page_size) + 1) + step_pages
     if len(kv_config.groups) > 1:
-        return kv_config.num_units + step_pages + num_rows
+        per_row = min(kv_config.num_units, -(-kv_config.max_seq_len // group.page_size))
+        return max(num_rows * per_row, step_pages + num_rows)
     return max(num_rows * kv_config.max_num_pages, step_pages + num_rows)
 
 
