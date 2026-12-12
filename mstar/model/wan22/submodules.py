@@ -20,6 +20,7 @@ context wraps the call, and the v1 engine supplies no no-grad wrapper.
 
 import logging
 import os
+from collections.abc import Callable
 from contextlib import contextmanager
 from typing import NamedTuple
 
@@ -29,11 +30,13 @@ from torch import nn
 from mstar.communication.tensors import NameToTensorList
 from mstar.conductor.request_info import CurrentForwardPassInfo
 from mstar.distributed.communication import CommGroup, my_rows
+from mstar.model.components.diffusion.compile_utils import recompile_limit_kwargs, step_schedule_recompile_limit
 from mstar.model.components.diffusion.decode_utils import latent_affine, wan_vae_decode_dtype
 from mstar.model.components.diffusion.denoise_loop import UniPCDenoiseLoopSubmodule
 from mstar.model.components.diffusion.flow_match import FlowMatchSchedule
 from mstar.model.components.diffusion.image_io import truncate_to_uint8
 from mstar.model.components.diffusion.unipc import make_unipc_tables
+from mstar.model.components.quant_linear import AppliedLinears
 from mstar.model.submodule_base import ModelInputsFromEngine, NodeInputs, NodeSubmodule
 from mstar.model.wan22.config import DIT_SHARD, DIT_TOKENS, Wan22Config
 
@@ -282,8 +285,11 @@ class Wan22DitSubmodule(UniPCDenoiseLoopSubmodule):
     # the [cond, uncond] stack a guided step forwards (the CFG axis splits it)
     CFG_BRANCHES = 2
 
-    def __init__(self, transformer: nn.Module, config: Wan22Config, cfg_group=None):
-        super().__init__(loop_name=DENOISE_LOOP_NAME, max_batch_size=config.dit_max_batch_size)
+    def __init__(
+        self, transformer: nn.Module, config: Wan22Config, cfg_group=None, *,
+        linears: AppliedLinears | None = None,
+    ):
+        super().__init__(loop_name=DENOISE_LOOP_NAME, max_batch_size=config.dit_max_batch_size, linears=linears)
         self.transformer = transformer
         self.config = config
         # CFG parallelism (cfg_size: 2; not passed on one GPU, so trivial here):
@@ -306,17 +312,17 @@ class Wan22DitSubmodule(UniPCDenoiseLoopSubmodule):
         # request at a new resolution pauses; logged in ``_noise_prediction``);
         # fullgraph=False allows the SDPA graph break, matching cosmos3. Only the
         # latent grids of ``config.compile_dit_sizes`` reach the compiled forward;
-        # every other grid runs ``_eager_forward``, the transformer's own forward.
+        # every other grid runs ``_eager_forwards``, each transformer's own forward.
         self._compile_dit = bool(config.compile_dit)
         self._compile_grids = config.compile_dit_grids()
-        self._compiled_shapes: set[tuple[int, ...]] = set()
-        self._eager_forward = None
+        self._compiled_shapes: set[tuple] = set()
+        self._eager_forwards: dict[nn.Module, Callable] = {}
         if self._compile_dit and transformer is not None:
-            # with the transformer it belongs to: one swapped in later runs its own forward
-            self._eager_forward = (transformer, transformer.forward)
-            transformer.forward = torch.compile(
-                transformer.forward, fullgraph=False, dynamic=False,
-            )
+            limit = recompile_limit_kwargs(step_schedule_recompile_limit(self.step_dtypes))
+            for module in self.transformers:
+                # by module, so a transformer swapped in later (the tests swap one) runs its own forward
+                self._eager_forwards[module] = module.forward
+                module.forward = torch.compile(module.forward, fullgraph=False, dynamic=False, **limit)
             logger.info(
                 "Wan2.2 DiT: torch.compile enabled on the transformer region "
                 "(fullgraph=False, dynamic=False) for latent (frames, height, width) %s; other "
@@ -447,6 +453,9 @@ class Wan22DitSubmodule(UniPCDenoiseLoopSubmodule):
         compiled = self._compile_dit and tuple(hidden_states.shape[2:]) in self._compile_grids
         if compiled:
             shape_key = tuple(hidden_states.shape)
+            if self.step_dtypes is not None:
+                # each dtype's transformer compiles the shape once, so each logs its own pause
+                shape_key = (self.step_dtype, *shape_key)
             if shape_key not in self._compiled_shapes:
                 self._compiled_shapes.add(shape_key)
                 logger.info(
@@ -460,9 +469,9 @@ class Wan22DitSubmodule(UniPCDenoiseLoopSubmodule):
             encoder_hidden_states = stack[branch_rows.start * rows : branch_rows.stop * rows]
         else:
             encoder_hidden_states = text_embeds_pos
-        transformer = self.transformer
-        if not compiled and self._eager_forward is not None and self._eager_forward[0] is transformer:
-            transformer = self._eager_forward[1]
+        transformer = self.step_transformer
+        if not compiled and transformer in self._eager_forwards:
+            transformer = self._eager_forwards[transformer]
         out = transformer(
             hidden_states=hidden_states,
             timestep=timestep,

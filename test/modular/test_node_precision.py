@@ -17,6 +17,8 @@ from mstar.engine.precision import (
 from mstar.engine.resources import KVSpec
 from mstar.engine.resources.kv.config import PagedKVConfig
 from mstar.engine.resources.kv.transfer import TransferEngineInfo
+from mstar.model.components.block_scaled import MXFP8, NVFP4
+from mstar.model.components.quant_linear import QuantLinear
 from mstar.model.submodule_base import NodeSubmodule
 from mstar.testing_utils.model import StubModel
 from mstar.worker.engine_manager import EngineManager
@@ -271,3 +273,24 @@ def test_quantized_tensors_survive_the_cast():
     apply_precision(node, NodePrecision(torch.bfloat16))
     assert node.blocks[0].proj.weight.dtype is torch.float8_e4m3fn
     assert node.blocks[1].proj.weight.dtype is torch.bfloat16
+
+
+def test_a_quantized_linears_tensors_keep_the_dtypes_their_format_made():
+    # NVFP4 holds fp32 tensor scales, which a bf16 policy would otherwise cast like any fp32 buffer
+    node = _Node()
+    node.head = QuantLinear.from_linear(torch.nn.Linear(64, 16, dtype=torch.bfloat16), NVFP4)
+    node.head.bias = node.head.bias.float()
+    made = {name: getattr(node.head, name).dtype for name in NVFP4.buffers if getattr(node.head, name) is not None}
+    assert node.head.quantized_tensors() == made and torch.float32 in made.values()
+    apply_loaded_precision(node, NodePrecision(torch.bfloat16, fp32_modules=("blocks.*.norm",)))
+    assert node.blocks[0].proj.weight.dtype is torch.bfloat16 and node.blocks[0].norm.weight.dtype is torch.float32
+    assert node.head.bias.dtype is torch.bfloat16, "the bias isn't the format's, so the policy casts it"
+    assert {name: getattr(node.head, name).dtype for name in made} == made, "a bf16 scale would scale every block wrong"
+
+
+def test_a_quantized_tensor_cast_before_the_policy_is_refused():
+    node = _Node()
+    node.head = QuantLinear.from_linear(torch.nn.Linear(128, 16, dtype=torch.bfloat16), MXFP8)
+    node.head.to(torch.bfloat16)  # a module-wide cast reaches float8 buffers too
+    with pytest.raises(ValueError, match=r"head\.weight \(torch\.bfloat16, made torch\.float8_e4m3fn\)"):
+        apply_loaded_precision(node, NodePrecision(torch.bfloat16))
