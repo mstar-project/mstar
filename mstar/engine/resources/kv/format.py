@@ -168,7 +168,7 @@ class Fp8KV(KVFormat):
     # the clamp before the cast, e4m3's largest finite value
     bound = _E4M3_MAX
 
-    def __init__(self, quant: KVQuant, tp_size: int, rank: int, device: torch.device, num_qo_heads: int):
+    def __init__(self, quant: KVQuant, tp_size: int, rank: int, device: torch.device):
         if reason := self.unavailable_reason(device):
             raise ValueError(f"{self.name} pages on {device}: {reason}")
         heads = kv_heads_of_rank(quant.k_scale.shape[1], tp_size, rank)
@@ -176,11 +176,6 @@ class Fp8KV(KVFormat):
         self.k_scale, self.v_scale = (
             t[:, heads.start:heads.stop].contiguous().to(device) for t in (quant.k_scale, quant.v_scale)
         )
-        # [layers, query heads]: each query head takes the scale of the KV head it reads. The rows are one
-        # [query heads, 1] view per layer.
-        group = num_qo_heads // len(heads)
-        self.k_scale_qo, self.v_scale_qo = (t.repeat_interleave(group, dim=1) for t in (self.k_scale, self.v_scale))
-        self._k_rows, self._v_rows = (tuple(t[:, :, None]) for t in (self.k_scale_qo, self.v_scale_qo))
         self._digest = quant.digest
 
     @property
@@ -204,25 +199,10 @@ class Fp8KV(KVFormat):
         is held to."""
         return _to_e4m3(k, self.k_scale[layer]), _to_e4m3(v, self.v_scale[layer])
 
-    def fold_q(self, q: torch.Tensor, layer: int | None) -> torch.Tensor:
-        """``q`` with each query head times the K scale of the KV head it reads in ``layer``."""
-        return _times_scale(q, self._k_rows, layer)
-
-    def unfold_o(self, o: torch.Tensor, layer: int | None) -> torch.Tensor:
-        """``o`` with each query head times the V scale of the KV head it read in ``layer``."""
-        return _times_scale(o, self._v_rows, layer)
-
 
 def _to_e4m3(x: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     # torch's cast doesn't saturate, so without the clamp a value past 464 would store NaN
     return (x.float() / scale[:, None]).clamp(-_E4M3_MAX, _E4M3_MAX).to(torch.float8_e4m3fn)
-
-
-def _times_scale(x: torch.Tensor, rows: tuple[torch.Tensor, ...], layer: int | None) -> torch.Tensor:
-    if layer is None:
-        raise ValueError("a reader of an fp8 pool must pass the layer it reads, since each layer has its own scales")
-    # out= keeps x's dtype: the product is taken in fp32 and rounded once, where x * scale would return fp32
-    return torch.mul(x, rows[layer], out=torch.empty_like(x))
 
 
 # the quantized formats by name, each built from a `KVQuant` that names it

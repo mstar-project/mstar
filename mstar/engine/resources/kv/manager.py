@@ -688,7 +688,7 @@ class KVManager(AttentionResource):
                 joint_comm_group.tp_group.world_size, joint_comm_group.tp_group.rank,
             )
             try:
-                fmt = KV_FORMATS[cfg.quant.format](cfg.quant, tp_size, rank, device, cfg.num_qo_heads)
+                fmt = KV_FORMATS[cfg.quant.format](cfg.quant, tp_size, rank, device)
             except ValueError as e:
                 raise ValueError(f"KV {name}: {e}") from None
         self.kv_cache = KVCache(cfg, device, format=fmt, placement=placement)

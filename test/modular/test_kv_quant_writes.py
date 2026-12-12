@@ -37,7 +37,7 @@ def _fp8(heads: int, device="cpu") -> Fp8KV:
     """K scales from 1/32 to 8, a different one for each KV head of a layer, and V's three times K's."""
     k_scale = 2.0 ** (torch.arange(LAYERS * heads, dtype=torch.float32).view(LAYERS, heads) % 9 - 5)
     quant = KVQuant(KVFormatName.FP8_E4M3FN, "static", k_scale, 3 * k_scale, path="scales.safetensors")
-    return Fp8KV(quant, 1, 0, torch.device(device), heads)
+    return Fp8KV(quant, 1, 0, torch.device(device))
 
 
 def _cache(fmt, heads: int, head_dim: int, device="cpu") -> KVCache:

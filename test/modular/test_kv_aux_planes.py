@@ -184,4 +184,4 @@ def test_a_pool_with_aux_planes_refuses_a_quantized_format():
                         page_size=PAGE_SIZE, aux_planes={"idx": AuxPlanes(num_layers=2, width=WIDTH)})
     quant = KVQuant(KVFormatName.FP8_E4M3FN, "unit", torch.ones(2, 1), torch.ones(2, 1), path=None)
     with pytest.raises(ValueError, match=r"aux planes \['idx'\] are written with no scale .* not fp8_e4m3fn"):
-        KVCache(cfg, torch.device("cpu"), format=Fp8KV(quant, 1, 0, torch.device("cpu"), 1))
+        KVCache(cfg, torch.device("cpu"), format=Fp8KV(quant, 1, 0, torch.device("cpu")))

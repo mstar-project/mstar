@@ -965,7 +965,7 @@ def test_an_fp8_pool_placed_over_ranks_is_refused_where_its_attention_binds(monk
     monkeypatch.setitem(sys.modules, "flashinfer", reference_flashinfer())
     monkeypatch.setenv("MSTAR_WORKSPACE_BUFFER_MB", "1")
     joint = JointGroups(tp_group=_group(0, P), sp_group=CommGroup.trivial(), instance=_group(0, P))
-    fp8 = Fp8KV(KVQuant.unit(KVFormatName.FP8_E4M3FN, 1, 1), P, 0, CPU, Q_HEADS)
+    fp8 = Fp8KV(KVQuant.unit(KVFormatName.FP8_E4M3FN, 1, 1), P, 0, CPU)
 
     def kv(placement):
         return types.SimpleNamespace(placement=placement, bind_sequence_shard=lambda shard: None,

@@ -313,7 +313,7 @@ def test_fa3_named_where_it_cant_run_is_refused_at_load(monkeypatch, reason, kwa
 
 
 def _fp8(heads=(2, 1)):
-    return Fp8KV(KVQuant.unit(KVFormatName.FP8_E4M3FN, 1, heads[1]), 1, 0, CPU, heads[0])
+    return Fp8KV(KVQuant.unit(KVFormatName.FP8_E4M3FN, 1, heads[1]), 1, 0, CPU)
 
 
 def test_auto_verifies_an_fp8_pool_on_flashinfer_and_fa3_named_over_one_is_refused(monkeypatch):
