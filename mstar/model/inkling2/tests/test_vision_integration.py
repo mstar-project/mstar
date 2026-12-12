@@ -22,10 +22,71 @@ def make_model(tmp_path, monkeypatch):
     config = SimpleNamespace(hidden_size=3, stop_token_ids=(0,), unembed_fp32=False)
     prompt = InklingPrompt({t: 256 + i for i, t in enumerate(FRAMING)}, lambda texts: [list(t.encode()) for t in texts])
     monkeypatch.setattr(ink.Inkling2Config, "from_hf", lambda *a: config)
-    monkeypatch.setattr(ink.AutoTokenizer, "from_pretrained", lambda *a, **kw: SimpleNamespace(eos_token_id=0))
+    vocab = {"<|content_image|>": IMAGE_MARKER_ID, "<|unused_200054|>": IMAGE_SLOT_ID}
+    tokenizer = SimpleNamespace(eos_token_id=0, convert_tokens_to_ids=vocab.get)
+    monkeypatch.setattr(ink.AutoTokenizer, "from_pretrained", lambda *a, **kw: tokenizer)
     monkeypatch.setattr(InklingPrompt, "from_tokenizer", lambda *a: prompt)
     monkeypatch.setattr(ink, "dspark_drafter", lambda draft, *_: SimpleNamespace(k=7) if draft else None)
     return lambda **kw: ink.Inkling2Model(str(tmp_path), **kw)
+
+
+def test_vision_reads_the_processor_only_when_enabled(make_model, tmp_path):
+    assert "processor_config.json" in ink.Inkling2Model.METADATA_FILES
+    settings = {
+        "image_token": "<|unused_200054|>",
+        "image_processor": {
+            "do_convert_rgb": True, "do_rescale": True, "do_normalize": True,
+            "image_mean": [0.5] * 3, "image_std": [0.5] * 3, "rescale_factor": 1 / 255,
+            "size": {"height": 40, "width": 40},
+        },
+    }
+    path = tmp_path / "processor_config.json"
+    path.write_text(json.dumps(settings))
+    assert make_model(vision=True).vision_config["text_hidden_size"] == 3
+    path.write_text(json.dumps({**settings, "image_token": "<|content_image|>"}))
+    with pytest.raises(ValueError, match="image_token"):
+        make_model(vision=True)
+    for key, value in (("image_processor_type", "Other"),
+                       ("do_rescale", False), ("do_normalize", False), ("do_convert_rgb", False),
+                       ("image_mean", [0.0, 0.5, 0.5]), ("image_std", [1.0] * 3), ("rescale_factor", 1.0),
+                       ("size", {"height": 40, "width": 20})):
+        path.write_text(json.dumps({**settings, "image_processor": {**settings["image_processor"], key: value}}))
+        with pytest.raises(ValueError, match=key):
+            make_model(vision=True)
+    path.write_text('{"image_processor": null}')
+    with pytest.raises(ValueError, match="image_processor"):
+        make_model(vision=True)
+    assert not make_model().encoders
+
+
+def test_image_marker_must_match_the_tokenizer(make_model, monkeypatch):
+    tokenizer = SimpleNamespace(eos_token_id=0, convert_tokens_to_ids=lambda token: IMAGE_SLOT_ID)
+    monkeypatch.setattr(ink.AutoTokenizer, "from_pretrained", lambda *a, **kw: tokenizer)
+    with pytest.raises(ValueError, match="image marker"):
+        make_model(vision=True)
+
+
+@pytest.mark.parametrize("field, value", [
+    ("model_type", "other"), ("hidden_act", "silu"), ("num_channels", 1),
+    ("text_hidden_size", 4), ("adapter_merge_size", 1), ("rope_theta", 5000),
+    ("rope_parameters", {"rope_type": "yarn"}), ("rope_parameters", {"rope_theta": 1234}),
+])
+def test_incompatible_vision_checkpoint_fails_at_startup(make_model, tmp_path, field, value):
+    path = tmp_path / "config.json"
+    raw = json.loads(path.read_text())
+    raw["vision_config"][field] = value
+    path.write_text(json.dumps(raw))
+    with pytest.raises(ValueError, match="vision_config"):
+        make_model(vision=True)
+    assert not make_model().encoders
+
+
+def test_config_image_id_must_match_the_renderer(make_model, tmp_path):
+    path = tmp_path / "config.json"
+    raw = json.loads(path.read_text())
+    path.write_text(json.dumps({**raw, "image_token_id": IMAGE_MARKER_ID}))
+    with pytest.raises(ValueError, match="image_token_id"):
+        make_model(vision=True)
 
 
 def test_text_only_keeps_its_walk_and_refuses_images(make_model):
