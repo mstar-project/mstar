@@ -59,6 +59,16 @@ class CGSlotSpec:
             return self.bucket.num_tokens // max(self.bucket.bs, 1)
         return self.bucket.num_tokens
 
+    @property
+    def walks(self) -> frozenset[str]:
+        """The walks this capture replays on: its own, and a whole forward's other replay walks
+        (a piecewise region replays on its own walk only)."""
+        from mstar.engine.accelerator_graph_config import AcceleratorGraphConfig
+
+        if isinstance(self.config, AcceleratorGraphConfig):
+            return frozenset({self.bucket.graph_walk, *self.config.replay_graph_walks})
+        return frozenset({self.bucket.graph_walk})
+
     def __str__(self) -> str:
         return f"{self.bucket} slot={self.slot}"
 

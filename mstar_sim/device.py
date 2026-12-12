@@ -1444,7 +1444,7 @@ _METADATA = {
     T.shape.__get__, T.dtype.__get__, T.device.__get__, T.ndim.__get__, T.is_cuda.__get__,
     T.layout.__get__, T.requires_grad.__get__, T.is_leaf.__get__, T.itemsize.__get__,
     T.nbytes.__get__, T.is_meta.__get__, T.is_sparse.__get__, T.is_quantized.__get__,
-    T.names.__get__, T.grad_fn.__get__,
+    T.grad_fn.__get__,
 }
 
 # parse a device argument rather than create on it
@@ -1514,7 +1514,7 @@ def install() -> None:
     reductions.rebuild_cuda_tensor = rebuild_cuda_tensor
     from mstar_sim import patches
 
-    patches.relax_blockwise_scaled_mm_meta()
+    patches.check_scaled_mm_scales()
     import faulthandler
 
     # a read through a fake address prints its thread's Python stack (all threads'

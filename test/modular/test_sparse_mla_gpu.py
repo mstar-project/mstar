@@ -1,5 +1,7 @@
 """sparse_mla's FlashInfer plans against the torch reference, at DeepSeek's latent dims (ckv 512,
 kpe 64) and GLM-5.3's NoPE ones (kpe 0)."""
+import time
+
 import pytest
 import torch
 
@@ -52,12 +54,14 @@ def test_eager_plan_matches_the_reference(kpe, max_rows, monkeypatch):
 def test_graph_plan_replays_each_steps_lengths(kpe):
     rows, scale = 5, 192 ** -0.5
     latent, _, _, _, _ = _case(rows, kpe, seed=2)
-    workspaces = _workspaces()
+    # short of the planner's partials, so the first plan reads FlashInfer's own shortfall and grows it
+    workspaces = WorkspacePool(DEV, size_mb=1, owner="dsa")
     plan = sparse_mla.SparseGraphPlan(rows, WIDTH, workspaces.get("decode", 0))
     q_nope = torch.zeros(rows, HEADS, CKV, dtype=torch.bfloat16, device=DEV)
     q_pe = torch.zeros(rows, HEADS, kpe, dtype=torch.bfloat16, device=DEV)
     slots = torch.zeros(rows, WIDTH, dtype=torch.int32, device=DEV)
     plan.plan([1] * rows, HEADS, CKV, kpe, scale)
+    assert workspaces.get("decode", 0).tensor.numel() > 1 << 20
     plan.attend(q_nope, q_pe, latent, slots)  # warm up before capture
     torch.cuda.synchronize()
     workspaces.seal()  # as the engine does: the graph holds the workspace's address
@@ -77,22 +81,32 @@ def test_graph_plan_replays_each_steps_lengths(kpe):
 
 @pytest.mark.parametrize("max_rows", [8192, 3])  # one launch; row chunks of 3
 def test_reused_eager_plans_keep_each_windows_plan(max_rows, monkeypatch):
-    """The resource's eager plans (two sets of wrappers taken in turn, re-planned without a
-    stream sync): windows queued behind other work each attend with their own plan."""
+    """The resource's eager plans (two sets of wrappers taken in turn): windows queued behind
+    other work each attend with their own plan, and a plan waits for the runs over its set's
+    buffers, not for the whole queue."""
     monkeypatch.setattr(sparse_mla, "MAX_ROWS", max_rows)
     cases = [_case(rows, 64, seed) for rows, seed in ((4, 7), (2, 8), (5, 9))]
     scale = 192 ** -0.5
     plans = sparse_mla.EagerSparsePlans(_workspaces())
 
-    def windows():
-        return [plans.plan(lens, WIDTH, HEADS, CKV, 64, scale).attend(q_nope, q_pe, latent, slots)
-                for latent, lens, slots, q_nope, q_pe in cases]
+    def windows(waits):
+        got = []
+        for latent, lens, slots, q_nope, q_pe in cases:
+            start = time.perf_counter()
+            plan = plans.plan(lens, WIDTH, HEADS, CKV, 64, scale)
+            waits.append(time.perf_counter() - start)
+            got.append(plan.attend(q_nope, q_pe, latent, slots))
+        return got
 
-    windows()  # the first plans allocate: no cudaMalloc (a device sync) below
+    for _ in range(2):  # each window on each set: the buffers are allocated, and zeroed, below
+        windows([])
     torch.cuda.synchronize()
-    torch.cuda._sleep(2_000_000_000)  # ~1 s of GPU work ahead of the plans' copies
-    got = windows()
+    torch.cuda._sleep(2_000_000_000)  # ~1 s of GPU work ahead of the plans
+    waits = []
+    got = windows(waits)
     torch.cuda.synchronize()
+    # the third plan takes the first's set, whose runs, queued behind the sleep, go first
+    assert max(waits[:2]) < 0.2 < waits[2], waits
     for (latent, lens, slots, q_nope, q_pe), out in zip(cases, got, strict=True):
         ref = _reference(latent, lens, slots, q_nope, q_pe, scale)
         torch.testing.assert_close(out.float(), ref, rtol=2e-2, atol=2e-2)
