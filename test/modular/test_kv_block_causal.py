@@ -125,7 +125,7 @@ def _wrapper(**overrides):
         block_size=BLOCK, max_seq_len=96,
         workspace_buffer=Workspace(torch.empty(64 << 20, dtype=torch.uint8, device=DEVICE), "test"),
         num_qo_heads=HEADS, num_kv_heads=HEADS, head_dim=HEAD_DIM, page_size=PAGE, device=DEVICE,
-        sm_scale=HEAD_DIM ** -0.5,
+        sm_scale=HEAD_DIM ** -0.5, q_data_type=DTYPE,
     )
     return PagedBlockCausalWrapper(**(kwargs | overrides))
 
