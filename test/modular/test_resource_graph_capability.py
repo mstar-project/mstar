@@ -5,6 +5,7 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from torch.distributed import ReduceOp
 
 from mstar.distributed.communication import CommGroup, JointGroups
 from mstar.engine import accelerator_graph_runner as agr
@@ -500,6 +501,7 @@ def test_ranks_agree_on_refused_buckets_and_blocked_configs_before_building_buff
                 self._rank = rank
 
             def agree(self, values: list[int], op=None) -> list[int]:
+                assert op == ReduceOp.MAX
                 slots[self._rank] = list(values)
                 barrier.wait(timeout=5)
                 if self._rank == 0:
