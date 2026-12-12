@@ -222,8 +222,7 @@ class BagelViTAttention(nn.Module):
         cu_seqlens_cpu: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Eager attention within each image, preferring flash-attn where supported."""
-        cuda = q.is_cuda and current_platform.is_cuda()
-        if cuda and not (q.dtype == k.dtype == v.dtype and q.dtype in (torch.float16, torch.bfloat16)):
+        if not (q.dtype == k.dtype == v.dtype and q.dtype in (torch.float16, torch.bfloat16)):
             return _sdpa_varlen(q, k, v, cu_seqlens, causal=causal, scale=scale)
         if _FLASH_ATTN_AVAILABLE:
             return flash_attn_varlen_func(
@@ -236,6 +235,7 @@ class BagelViTAttention(nn.Module):
                 softmax_scale=scale,
             )
         if q.is_cuda:
+            cuda = current_platform.is_cuda()
             # Unmasked SDPA avoids padding SigLIP2's head width from 72 to 128.
             if cuda and cu_seqlens.numel() == 2 and not causal:
                 return _sdpa_varlen(q, k, v, cu_seqlens, causal=causal, scale=scale)

@@ -34,7 +34,7 @@ BAGEL can answer questions about an image, generate an image from text, or edit 
 
 Start with the single-GPU default. With classifier-free guidance (CFG), each denoising step runs up to three LLM passes, called branches: the main branch, a text-guidance branch and an image-guidance branch. To place the three branches on separate GPUs, use `bagel_cfg_parallel` with `--gpus 0,1,2`.
 
-On NVIDIA GPUs, the eager vision encoder prefers FlashAttention for FP16 and BF16. Without it, the encoder uses PyTorch scaled dot product attention (SDPA) for one image and FlashInfer for packed images. Other precisions use SDPA. On AMD GPUs, the encoder falls back from FlashAttention to AITER. If FlashInfer or AITER is missing, the corresponding fallback is SDPA.
+For FP16 and BF16, the eager vision encoder prefers FlashAttention. Without it, on NVIDIA GPUs the encoder uses PyTorch scaled dot product attention (SDPA) for one image and FlashInfer for packed images, and on AMD GPUs it uses AITER. If FlashInfer or AITER is missing, the fallback is SDPA. Other precisions always use SDPA.
 
 <a id="run-bagel"></a>
 <a id="run-bagel-cfg-parallel"></a>

@@ -1,7 +1,8 @@
 """Eager varlen attention for BAGEL's ViT when flash_attn isn't installed.
 
 CUDA uses FlashInfer for packed fp16/bf16 images and SDPA otherwise.
-ROCm uses AITER. Captured forwards use the engine's ragged resource.
+ROCm uses AITER for fp16/bf16 images and SDPA otherwise.
+Captured forwards use the engine's ragged resource.
 """
 
 from __future__ import annotations

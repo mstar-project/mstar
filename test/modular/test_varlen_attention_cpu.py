@@ -223,15 +223,16 @@ def test_bagel_vit_batched_host_layout(vit_flashinfer):
     assert [plan[0] for plan in vit_flashinfer.plans] == [first, second]
 
 
+@pytest.mark.parametrize("platform", [CudaPlatform, RocmPlatform])
 @pytest.mark.parametrize("flash_attn", [False, True])
-def test_bagel_vit_cuda_fp32_uses_sdpa(monkeypatch, flash_attn):
+def test_bagel_vit_gpu_fp32_uses_sdpa(monkeypatch, platform, flash_attn):
     from mstar.model.bagel.components import vit_encoder
     from mstar.model.bagel.config import BagelViTConfig
 
     def unsupported(*args, **kwargs):
         pytest.fail("fp32 reached a half-precision kernel")
 
-    monkeypatch.setattr("mstar.platforms.resolve_platform", CudaPlatform)
+    monkeypatch.setattr("mstar.platforms.resolve_platform", platform)
     monkeypatch.setattr(vit_encoder, "_FLASH_ATTN_AVAILABLE", flash_attn)
     monkeypatch.setattr(vit_encoder, "flash_attn_varlen_func", unsupported)
     monkeypatch.setattr(vit_encoder, "varlen_attention_kernel", lambda: unsupported)
@@ -255,9 +256,9 @@ def test_bagel_vit_attend_dispatches_to_varlen_op_or_sdpa(monkeypatch):
     attn = vit_encoder.BagelViTAttention(cfg, layer=0)
     monkeypatch.setattr(vit_encoder, "_FLASH_ATTN_AVAILABLE", False)
 
-    q_cpu = torch.randn(5, 4, 72)
-    k_cpu = torch.randn(5, 4, 72)
-    v_cpu = torch.randn(5, 4, 72)
+    q_cpu = torch.randn(5, 4, 72, dtype=torch.bfloat16)
+    k_cpu = torch.randn_like(q_cpu)
+    v_cpu = torch.randn_like(q_cpu)
     q = q_cpu.as_subclass(_CudaTensor)
     k = k_cpu.as_subclass(_CudaTensor)
     v = v_cpu.as_subclass(_CudaTensor)
@@ -301,9 +302,9 @@ def test_bagel_vit_attend_cpu_tensors_use_sdpa_on_rocm(monkeypatch):
     attn = vit_encoder.BagelViTAttention(cfg, layer=0)
     monkeypatch.setattr(vit_encoder, "_FLASH_ATTN_AVAILABLE", False)
 
-    q_cpu = torch.randn(5, 4, 72)
-    k_cpu = torch.randn(5, 4, 72)
-    v_cpu = torch.randn(5, 4, 72)
+    q_cpu = torch.randn(5, 4, 72, dtype=torch.bfloat16)
+    k_cpu = torch.randn_like(q_cpu)
+    v_cpu = torch.randn_like(q_cpu)
     cu = torch.tensor([0, 2, 5], dtype=torch.int32)
 
     kernel_calls = []
