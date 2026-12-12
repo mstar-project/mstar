@@ -190,9 +190,10 @@ class NodeResourceSpec(ABC):
         From raw fields, as ``resolve_exchange``."""
         return False
 
-    def kv_formats(self, pool: "PagedKVConfig") -> frozenset["KVFormatName"] | None:
-        """The formats in which this resource can read ``pool``'s stored values, or None if it reads none of them. The
-        plain formats by default, so a new reader is refused a quantized pool until it lists the format."""
+    def kv_formats(self, key: str, pool: "PagedKVConfig") -> frozenset["KVFormatName"] | None:
+        """The formats in which this resource can read the stored values of ``pool``, its dependency ``key``, or None
+        if it reads none of them. The plain formats by default, so a new reader is refused a quantized pool until it
+        lists the format."""
         from mstar.engine.resources.kv.format import PLAIN_FORMATS
 
         return frozenset(PLAIN_FORMATS)

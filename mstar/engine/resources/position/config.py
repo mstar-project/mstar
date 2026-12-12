@@ -168,7 +168,7 @@ class PositionSpec(NodeResourceSpec):
             keys.add(self.shard_key)
         return keys
 
-    def kv_formats(self, pool: "PagedKVConfig") -> None:
+    def kv_formats(self, key: str, pool: "PagedKVConfig") -> None:
         # RoPE reads positions from the pool's plan, never its stored values
         return None
 
