@@ -1,6 +1,7 @@
 """``mstar.platforms``: which hardware the process runs on."""
 
 import copy
+import ctypes
 import multiprocessing
 import os
 import pickle
@@ -125,32 +126,36 @@ def test_a_loaded_library_is_found_by_its_mapping(tmp_path):
 def hip(monkeypatch):
     """A HIP runtime that knows device 1 at PCI function 1, mapped at ``/opt/torch/lib``; ``hip.opened``
     lists the ``(path, mode)`` pairs it was opened with."""
-    opened = []
+    def get_bus_id(buffer, size, device):
+        if device != 1:
+            return 101  # hipErrorInvalidDevice
+        if size > 0:
+            buffer.value = hip.address[:size - 1]
+        return 0
 
-    class Hip:
-        def __init__(self, path, mode=0):
-            opened.append((path, mode))
+    hip = SimpleNamespace(opened=[], address=b"0000:83:00.1", hipDeviceGetPCIBusId=get_bus_id)
 
-        def hipDeviceGetPCIBusId(self, buffer, size, device):  # noqa: N802 - HIP's name
-            if device != 1:
-                return 101  # hipErrorInvalidDevice
-            buffer.value = b"0000:83:00.1"
-            return 0
+    def cdll(path, mode=0):
+        hip.opened.append((path, mode))
+        return hip
 
-    monkeypatch.setattr(interface.torch.cuda, "init", lambda: None)
+    monkeypatch.setattr(torch.cuda, "init", lambda: pytest.fail("PCI lookup initialized torch.cuda"))
     monkeypatch.setattr(
         interface, "loaded_rocm_library",
         lambda prefix: interface.Path("/opt/torch/lib/libamdhip64.so.7") if prefix == "libamdhip64.so" else None,
     )
-    monkeypatch.setattr(interface.ctypes, "CDLL", Hip)
-    return SimpleNamespace(opened=opened)
+    monkeypatch.setattr(interface.ctypes, "CDLL", cdll)
+    return hip
 
 
 def test_a_rocm_gpus_pci_address_comes_from_hip_with_its_function(hip, monkeypatch):
     """torch's properties carry no function, so a GPU at function 1 would read as function 0's
     device. HIP is asked through the runtime torch loaded."""
     platform = RocmPlatform()
-    assert platform.pci_address(1) == "0000:83:00.1"
+    hip.address = b"FFFFFFFF:83:00.1"
+    assert platform.pci_address(1) == "ffffffff:83:00.1"
+    assert hip.hipDeviceGetPCIBusId.argtypes == [ctypes.c_char_p, ctypes.c_int, ctypes.c_int]
+    assert hip.hipDeviceGetPCIBusId.restype is ctypes.c_int
     assert hip.opened == [("/opt/torch/lib/libamdhip64.so.7", os.RTLD_NOLOAD | os.RTLD_LAZY)]
     assert platform.pci_address(0) is None  # HIP doesn't know the device
     monkeypatch.setattr(interface, "loaded_rocm_library", lambda prefix: None)

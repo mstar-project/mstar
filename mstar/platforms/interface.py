@@ -231,9 +231,12 @@ def _hip_pci_address(device_index: int) -> str | None:
     """A ROCm device's PCI address with its function (``0000:83:00.1``), as
     ``hipDeviceGetPCIBusId`` of the HIP runtime torch loaded gives it; None if that fails."""
     try:
-        torch.cuda.init()  # torch's own init comes first, as for any device call
-        bus_id = ctypes.create_string_buffer(16)  # "0000:83:00.1" and its NUL
-        if load_hip_runtime().hipDeviceGetPCIBusId(bus_id, len(bus_id), device_index) != 0:
+        # The CPU-only API server looks up PCI addresses to pin workers before torch initializes a device.
+        get_bus_id = load_hip_runtime().hipDeviceGetPCIBusId
+        get_bus_id.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_int]
+        get_bus_id.restype = ctypes.c_int
+        bus_id = ctypes.create_string_buffer(64)
+        if get_bus_id(bus_id, len(bus_id), device_index) != 0:
             return None
         return bus_id.value.decode().lower() or None
     except (AssertionError, RuntimeError, OSError, AttributeError, ValueError):

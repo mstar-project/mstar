@@ -187,12 +187,12 @@ def test_always_places_an_amd_gpu_at_pci_function_1_on_its_own_node(tmp_path, mo
         def __init__(self, path, mode=0):
             pass
 
-        def hipDeviceGetPCIBusId(self, buffer, size, device):  # noqa: N802 - HIP's name
+        @staticmethod
+        def hipDeviceGetPCIBusId(buffer, size, device):  # noqa: N802 - HIP's name
             buffer.value = b"0000:83:00.1"
             return 0
 
     monkeypatch.setattr(platforms, "resolve_platform", RocmPlatform)
-    monkeypatch.setattr(interface.torch.cuda, "init", lambda: None)
     monkeypatch.setattr(
         interface.torch.cuda, "get_device_properties",
         lambda index: SimpleNamespace(pci_domain_id=0, pci_bus_id=0x83, pci_device_id=0),
