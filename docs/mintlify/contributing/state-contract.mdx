@@ -61,6 +61,8 @@ An `Array` can also keep a position counter for each request and label, with `Po
 
 For rotary embeddings, add `Rope(...)` and call `rope(handle, q, k)` in the layer, and the engine picks the kernel. `rope(handle, q, None, at=ids)` rotates `q` alone, at positions the model passes. On AMD, leaving `Rope` off a node that doesn't rotate saves building its tables. Match the checkpoint's partial rotary dimensions, interleaving and scaling. With `LongRoPE`, switch between the short and long tables at the length the reference implementation uses, and make that choice part of the prefix identity.
 
+<a id="hand-written-specs"></a>
+
 ## Pick a declaration {#names}
 
 | What the node needs | Declare | What the forward does |
@@ -106,6 +108,8 @@ def declare_state(self):
 
 Each declaration has a name, here `KV_CACHE`, `ATTN` and `SAMPLER`, and a deployment tunes it under that name. Node names must match the graph, and layer ids must match the layers that use the handle.
 
+<a id="layouts"></a>
+
 ### When a request arrives: its layout {#paged-kv}
 
 Before a request runs, the engine needs to know how much it will write, so it can reserve pages for it. `process_prompt` returns a `Layout` for each label under `state_layout` in its metadata. A layout lists:
@@ -135,6 +139,8 @@ return ProcessPromptOutput(
 Name each label of a paged array in `kv_labels()` too, with the walk and loop that grow it after the prompt. Orpheus gives `main` the growth `("decode", "decode_loop")` and `PrefixKeys` over `text_inputs`, which opts it into prefix reuse. A paged array with no labels in `kv_labels()` fails at load.
 
 The engine turns the layout and the request's loop caps into pages. A request that can pause reserves only its prompt. One that can't, such as a reply that is already speaking, reserves everything it can grow into ([Limit concurrent requests](/serving#kv-admission)). A request that wouldn't fit even in an empty pool fails at once. An encoder context written during prefill holds its pages for the whole decode, even though later steps add nothing to it. [Whisper's worked example](/contributing/worked-examples#worked-example-whisper) sizes its two pools this way.
+
+<a id="steps"></a>
 
 ### On each step: `declare_step` {#step}
 
@@ -191,6 +197,8 @@ drafter.observe(taps)                                      # kept adds: the draf
 
 The taps are the residual streams entering a few target layers (`run_layers(..., taps=)`), local to the forward. The settle comes before `observe`, whose adds the array keeps over the same slots, so they too are cut to what the row keeps. A prompt step runs the target with its taps and observes them, so a cached prompt page holds the drafter's context, and `extra_checkpoints` names the drafter's weights in the prefix root.
 </Accordion>
+
+<a id="binding"></a>
 
 ### In the forward: handle calls {#forward}
 
@@ -308,7 +316,7 @@ Ragged `auto` uses FlashInfer on NVIDIA. On the in-progress AMD backend it uses 
 <AccordionGroup>
 <a id="bounded-kv"></a>
 <Accordion title="Bound a stream’s history">
-An unbounded stream with one `Window(size)` read and `max_len=None` can keep its newest entries in a fixed-size ring. The stream holds its slot for as long as it runs. A [kept-window read](#kept-window) instead keeps the sink and the trailing window contiguous in the rolling store, which runs no attention of its own. A [legacy](/contributing/legacy-resources#hand-written-specs) `RollingKVSpec` declares the same store by hand.
+An unbounded stream with one `Window(size)` read and `max_len=None` can keep its newest entries in a fixed-size ring. The stream holds its slot for as long as it runs. A [kept-window read](#kept-window) instead keeps the sink and the trailing window contiguous in the rolling store, which runs no attention of its own.
 
 An unbounded array can take one kept-window read in place of the `Window` read. It keeps a sink and a window of a stream that begins with the row's start: entries kept once and read where they live, as a voice prompt that every request in the voice reads. `start_lengths` is the range of lengths a start may have, and the array's `kept_windows` gives the read's base `KeptWindow(sink, window=, grows=)`, whose `grows` side, `"sink"` or `"window"`, adds the start's length. Either side may be 0. The handle takes the starts once at bind (`set_starts`, each field `(layers, n, *shape)`), and each step names each row's start by index (`ArrayStep.starts`), which a region's step takes from the open step.
 

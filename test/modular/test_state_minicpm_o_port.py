@@ -100,10 +100,6 @@ def test_specs_equal_the_hand_written_ones(tmp_path):
     assert declared == {spec.resource_key: spec for spec in _reference(model)}
 
 
-def test_minicpm_o_writes_no_spec_by_hand(tmp_path):
-    assert not a_model(tmp_path).get_node_resources()
-
-
 def test_the_declarations_have_no_problems(tmp_path):
     assert state_declaration_problems(a_model(tmp_path)) == []
 

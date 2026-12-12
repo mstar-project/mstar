@@ -203,7 +203,7 @@ def test_batched_sound_step_combines_in_fp32() -> None:
         _gen_request(sub, rid, VIDEO_SHAPE, num_sound=5)
         inps[rid] = sub._prepare_video_sound_gen(_fwd(rid, VIDEO_SOUND_GEN_LOOP, seed=i), {}, "cpu").tensor_inputs
     ei = SimpleNamespace(
-        request_ids=rids, per_request_states=None, step=None, resources=None,
+        request_ids=rids, step=None, resources=None,
         per_request_info={rid: _fwd(rid, VIDEO_SOUND_GEN_LOOP) for rid in rids},
     )
     solvers = {name: {rid: inps[rid][name] for rid in rids} for name in sub._solver_state}
@@ -250,7 +250,7 @@ def test_batched_action_step_combines_in_fp32(cfg_branch) -> None:
         inps[rid] = sub._prepare_action_gen(C.ACTION_GEN_WALK, _fwd(rid, ACTION_GEN_LOOP, seed=i), {}, "cpu")
         inps[rid] = inps[rid].tensor_inputs
     ei = SimpleNamespace(
-        request_ids=rids, per_request_states=None, step=None, resources=None,
+        request_ids=rids, step=None, resources=None,
         per_request_info={rid: _fwd(rid, ACTION_GEN_LOOP) for rid in rids},
     )
     solvers = {name: {rid: inps[rid][name] for rid in rids} for name in sub._solver_state}
@@ -294,7 +294,7 @@ def test_eager_image_step_matches_the_captured_tail() -> None:
     inp = sub._prepare_image_gen(C.IMAGE_GEN_WALK, fwd, {}, "cpu").tensor_inputs
     lat, solver = inp["latents"], _solver(sub, inp)
     ei = SimpleNamespace(
-        request_ids=["r"], per_request_states=None, step=None, resources=None, per_request_info={"r": fwd},
+        request_ids=["r"], step=None, resources=None, per_request_info={"r": fwd},
     )
     info = SimpleNamespace(graph_walk=C.IMAGE_GEN_WALK, dynamic_loop_iter_counts=fwd.dynamic_loop_iter_counts)
     for k in range(len(st["scheduler"].timesteps)):
@@ -330,7 +330,7 @@ def test_forwards_run_with_the_engine_autocast_off(walk, monkeypatch) -> None:
         monkeypatch.setattr(sub, name, _record_autocast(seen))
     sub.transformer.prefill_und = _record_autocast(seen)
     ei = SimpleNamespace(
-        request_ids=["r"], per_request_states=None, step=None, resources=None,
+        request_ids=["r"], step=None, resources=None,
         per_request_info={"r": SimpleNamespace(dynamic_loop_iter_counts=defaultdict(int))},
     )
     before = torch.is_autocast_enabled("cuda")

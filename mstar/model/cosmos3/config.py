@@ -569,7 +569,7 @@ class Cosmos3Config:
     # weights is ~9% slower than stock. None (the default) keeps them all eager.
     compile_vae_encode_size: tuple[int, int] | None = None
     # Which attention backends the DiT node declares (see
-    # Cosmos3Model.get_node_resources). "dense_gen" (the default) declares the
+    # Cosmos3Model.declare_state). "dense_gen" (the default) declares the
     # paged FlashInfer backend the understanding prefill and the captured
     # denoise graphs run on, plus a dense FA3 one an eager denoise step runs
     # instead: one varlen pass over [frozen text prefix | fresh gen tokens],

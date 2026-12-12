@@ -52,8 +52,6 @@ Signatures omit the bound instance. The worker loads weights only for nodes assi
 
 - `declare_state() → list[Array | Sampler | SeqShard]`. Return the model’s declared arrays, recurrent values, samplers and sequence shards. Each declaration names the nodes that share it.
 
-- `get_node_resources() → list[NodeResourceSpec]`. Return the additional NodeResourceSpec objects the engine must build, including the nodes that use each one. Only the [legacy packages](/contributing/legacy-resources) on `UNPORTED` define it, and the state lint refuses it in a ported file.
-
 - `lora_roots() → tuple[LoraRoot, ...]`. Return the weight roots per node eligible for adapter injection. An empty tuple disables model-specific targets.
 
 - `kernel_settings() → dict[str, dict[str, Any]]`. Return default kernel and capacity overrides keyed by declaration, read or update name.
@@ -130,11 +128,9 @@ A row is one request’s contribution to a step. The worker selects the rows bef
 
 ### Input preparation and batch selection {#input-preparation-and-batch-selection}
 
-- `bind_node_resources(resources: dict[str, Any]) → None`. Receive this node’s resources at load time and forward them to each layer’s `bind_resources`. Return no value. Only the [legacy packages](/contributing/legacy-resources) override it or define `bind_resources`, and the state lint refuses both in a ported file.
+- `bind_node_resources(resources: dict[str, Any]) → None`. Receive this node’s resources at load time and forward them to each layer’s `bind_resources`. Return no value. A model package neither overrides it nor defines `bind_resources`, and the state lint refuses both. The shared layers in `mstar/model/components` still define `bind_resources`.
 
 - `bind_node_state(handles: Mapping[str, Any]) → None`. Bind the declared handles by name to the submodule and its layers. Return no value. It calls `bind_state` on every module that defines one, so a port implements `bind_state` instead.
-
-- `request_state(request_id: str) → PerRequestState`. Return the per-request record, creating it on first access. Only legacy packages call it, and the state lint refuses `request_state` and `request_states` in a ported file.
 
 - `get_device()`. Return the device of the node’s parameters.
 
