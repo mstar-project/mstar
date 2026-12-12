@@ -110,9 +110,11 @@ uv pip check
 python -c "from flash_attn.cute.interface import _flash_attn_fwd"
 ```
 
-On those GPUs the server refuses to start without it. tml-fa4 installs as `flash_attn.cute`, as upstream FlashAttention-4 does for [Waypoint](/models/waypoint#waypoint-install), so one environment holds one of them.
+On Blackwell, the default deployment checks for tml-fa4 at startup. Both tml-fa4 and upstream FlashAttention-4 for [Waypoint](/models/waypoint#waypoint-install) install as `flash_attn.cute`. Use separate environments for the two packages.
 
 <Accordion title="Running prompt steps on the Triton kernel instead">
+This setting changes the text decoder. On Blackwell the image encoder still needs tml-fa4, even with Triton selected for both decoder attention resources.
+
 The attention resource's `prefill_backend` key picks the kernel: `auto`, the default, as above, `triton` for vLLM's Triton kernel on any NVIDIA GPU, or `fa4`, which fails at startup where it can't run. Startup logs the kernel each attention's prompt steps run on. Set it on both of Inkling 2's attentions:
 
 ```yaml
