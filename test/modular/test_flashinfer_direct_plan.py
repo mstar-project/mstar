@@ -17,6 +17,7 @@ if not torch.cuda.is_available():
 from mstar.engine.resources.attn import wrappers  # noqa: E402
 from mstar.engine.resources.attn.workspace import Workspace  # noqa: E402
 from mstar.engine.resources.attn.wrappers import FlashInferDecodeWrapper  # noqa: E402
+from mstar.platforms import current_platform  # noqa: E402
 
 PAGE, BS, QO, KV, HD, PAGES = 16, 8, 8, 2, 128, 512
 
@@ -31,7 +32,7 @@ def _wrapper(use_tensor_cores=True, qo=QO, kv=KV, backend="auto", kv_data_type=t
 
 
 requires_e4m3 = pytest.mark.skipif(
-    torch.cuda.get_device_capability() < (8, 9), reason="FlashInfer reads e4m3 pages from compute capability 8.9",
+    not current_platform.has_cuda_capability(8, 9), reason="FlashInfer reads e4m3 pages from compute capability 8.9",
 )
 
 

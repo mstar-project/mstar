@@ -32,6 +32,7 @@ from mstar.engine.state import (
     Attend,
     Causal,
     KVEntry,
+    KVFormatName,
     LatentAttend,
     LatentEntry,
     Positions,
@@ -48,9 +49,10 @@ from mstar.model.qwen3_omni.components.rope import compute_3d_cos_sin, compute_r
 needs_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="the fused kernels are CUDA's")
 # an fp8 pool refuses to build on a GPU that can't write e4m3
 needs_e4m3 = pytest.mark.skipif(
-    torch.cuda.is_available() and Fp8KV.unavailable_reason(None) is not None, reason="this GPU can't write e4m3",
+    torch.cuda.is_available() and Fp8KV.unavailable_reason(torch.device("cuda")) is not None,
+    reason="this GPU can't write e4m3",
 )
-FORMATS = ["bfloat16", pytest.param("fp8_e4m3", marks=needs_e4m3)]
+FORMATS = [KVFormatName.BFLOAT16, pytest.param(KVFormatName.FP8_E4M3FN, marks=needs_e4m3)]
 
 HQ, HKV, D, LAYERS, PAGE = 8, 2, 128, 3, 16
 EPS, THETA = 1e-6, 1e6
@@ -65,17 +67,17 @@ def _stub_transfer(monkeypatch):
     monkeypatch.setattr(manager_mod, "KVTransferManager", lambda *args, **kwargs: None, raising=False)
 
 
-def _quant(kv_format: str, layers: int, heads: int) -> KVQuant | None:
+def _quant(kv_format: KVFormatName, layers: int, heads: int) -> KVQuant | None:
     """None for a bf16 pool, or e4m3 scales from 1 to 16, a different one for each layer and KV head, so a kernel
     that takes another layer's or head's rows fails. A scale below 1 would magnify the absolute difference between
     the two sides, which is all the tolerance allows for a value near zero."""
-    if kv_format == "bfloat16":
+    if kv_format is KVFormatName.BFLOAT16:
         return None
     k_scale = 2.0 ** (torch.arange(layers * heads, dtype=torch.float32).view(layers, heads) % 5)
     return KVQuant(kv_format, "static", k_scale, 3 * k_scale, path="scales.safetensors")
 
 
-def _manager(kv_format: str = "bfloat16") -> KVManager:
+def _manager(kv_format: KVFormatName = KVFormatName.BFLOAT16) -> KVManager:
     cfg = PagedKVConfig(
         num_layers=LAYERS, num_kv_heads=HKV, num_qo_heads=HQ, head_dim=D, max_seq_len=256, max_num_pages=64,
         page_size=PAGE,
@@ -198,7 +200,7 @@ def _latent_args(handle: ArrayHandle, layer: int, tokens: int) -> tuple:
     )
 
 
-def _opened_nhd_step(lengths: dict[int, int], kv_format: str) -> ArrayHandle:
+def _opened_nhd_step(lengths: dict[int, int], kv_format: KVFormatName) -> ArrayHandle:
     return _opened_step(_manager(kv_format), lengths)
 
 
@@ -212,7 +214,7 @@ ARGUMENTS = {
 # each op with each of these formats it lists
 CASES = [
     pytest.param(call, name, marks=marks, id=f"{call.op.name}-{name}")
-    for call in ARGUMENTS for name, marks in (("bfloat16", ()), ("fp8_e4m3", needs_e4m3))
+    for call in ARGUMENTS for name, marks in ((KVFormatName.BFLOAT16, ()), (KVFormatName.FP8_E4M3FN, needs_e4m3))
     if any(name in fmt.kv_formats for fmt in call.op.formats)
 ]
 

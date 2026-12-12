@@ -50,7 +50,7 @@ class _Model(StubModel):
     def get_submodule(self, node_name, device="cpu", tp_group=None, precision=NodePrecision(None)):
         return _Node()
 
-    def get_node_resources(self):
+    def node_specs(self):
         kv = PagedKVConfig(
             num_layers=1, num_kv_heads=1, head_dim=8, max_seq_len=16,
             max_num_pages=2, page_size=8, dtype=self._kv_dtype,
@@ -161,7 +161,7 @@ def test_a_worker_resolves_a_shared_resource_from_nodes_it_does_not_host():
 class _Sampling(_Model):
     """A sampler over ``nodes``: a resource no pages move between workers for."""
 
-    def get_node_resources(self):
+    def node_specs(self):
         return [SamplerSpec(resource_key="sampler", nodes=self._nodes, vocab_size=8)]
 
 

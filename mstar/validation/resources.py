@@ -224,13 +224,13 @@ def kv_format_problems(
         if key not in declared:
             problems.append(f"{asks}, and only a pool a state-contract Array declares can be quantized, so that "
                             "every write and read goes through its format. This one is declared by hand")
-        if refusal := cfg.unstorable(max((sp_sizes.get(node, 1) for node in pool.nodes), default=1), None):
+        if refusal := cfg.unstorable(max((sp_sizes.get(node, 1) for node in pool.nodes), default=1)):
             problems.append(f"resources.{key}: {refusal}")
         for spec in specs:
-            if key in spec.depends_on() and (formats := spec.kv_formats(cfg)) is not None:
+            if key in spec.depends_on() and (formats := spec.kv_formats(key, cfg)) is not None:
                 if cfg.quant.format not in formats:
                     reads = (f"{asks}, and resource {spec.resource_key!r} ({type(spec).__name__}) reads it in "
-                             f"{', '.join(sorted(formats))} only")
+                             f"{', '.join(sorted(map(str, formats)))} only")
                     problems += [f"{reads} ({why})" for why in spec.kv_format_refusals(cfg)] or [reads]
     return problems
 

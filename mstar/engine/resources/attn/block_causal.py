@@ -66,11 +66,12 @@ class PagedBlockCausalWrapper(FlashInferPrefillWrapper):
     Captured, ``batch_size`` is the bucket's most blocks: a plan pads to it with
     empty blocks, and the first plan latches FlashInfer's ceilings at the longest
     prefix, which the capture's own layout (no prefix yet) would leave too low.
+    That plan takes q in ``q_data_type``, the dtype steps plan q in.
     """
 
-    def __init__(self, block_size: int, max_seq_len: int, **kwargs):
+    def __init__(self, block_size: int, max_seq_len: int, q_data_type: torch.dtype, **kwargs):
         super().__init__(**kwargs)
-        self.block_size = block_size
+        self.block_size, self.q_data_type = block_size, q_data_type
         self.max_prefix_pages = -(-max_seq_len // self.page_size)
         if self.accelerator_graph:
             self._prime()
@@ -86,8 +87,7 @@ class PagedBlockCausalWrapper(FlashInferPrefillWrapper):
             [i * full for i in range(n + 1)],
             np.zeros(n * full, dtype=np.int32),
             [self.page_size] * n,
-            # steps plan q in the pages' dtype on a plain pool, so the prime builds the FlashInfer module they run
-            self.kv_data_type or torch.bfloat16,
+            self.q_data_type,
         )
 
     def _plan_blocks(self, qo, kv, indices, last, dtype) -> None:
@@ -138,7 +138,9 @@ class FlashInferBlockCausalManager(FlashInferManager):
     def __init__(self, block_size: int, **kwargs):
         super().__init__(**kwargs)
         self._block_size = block_size
-        self._wrapper_block_kwargs = dict(block_size=block_size, max_seq_len=self._kv_config.max_seq_len)
+        self._wrapper_block_kwargs = dict(
+            block_size=block_size, max_seq_len=self._kv_config.max_seq_len, q_data_type=self._dtype,
+        )
 
     @property
     def supports_preplan(self):
@@ -171,6 +173,7 @@ class FlashInferBlockCausalManager(FlashInferManager):
                 accelerator_graph=True,
                 block_size=self._block_size,
                 max_seq_len=longest,
+                q_data_type=self._dtype,
                 **kv_kwargs,
             )
         return wrapper

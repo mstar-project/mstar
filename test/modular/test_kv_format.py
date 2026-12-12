@@ -3,25 +3,24 @@
 torch's cast to e4m3 doesn't saturate: 465 casts to NaN, and a NaN in a page poisons every read that attends it. The
 rule clamps first, so one large K value stores as the largest e4m3 value instead. Each KV head divides by its own
 scale, and a TP rank takes the scale rows of the heads it holds, or it would divide its heads by other heads' scales.
-
-A reader attends the stored values as they are, with K's scales folded into q and V's into its output. That is the
-same attention as over the dequantized values only if each query head takes the scale of the KV head it reads.
 """
 
 import pytest
 import torch
 
-from mstar.engine.resources.kv.format import Fp8KV, KVQuant
+from mstar.engine.resources.kv import format as format_module
+from mstar.engine.resources.kv.format import Fp8KV, KVFormatName, KVQuant
+from mstar.platforms import CudaPlatform, RocmPlatform
 
 CPU = torch.device("cpu")
 
 
 def _fp8(
-    k_scale: torch.Tensor, v_scale: torch.Tensor | None = None, tp: int = 1, rank: int = 0, num_qo_heads: int = 8,
+    k_scale: torch.Tensor, v_scale: torch.Tensor | None = None, tp: int = 1, rank: int = 0, device=CPU,
 ) -> Fp8KV:
     v_scale = k_scale if v_scale is None else v_scale
-    quant = KVQuant("fp8_e4m3", "static", k_scale, v_scale, path="scales.safetensors")
-    return Fp8KV(quant, tp, rank, CPU, num_qo_heads)
+    quant = KVQuant(KVFormatName.FP8_E4M3FN, "static", k_scale, v_scale, path="scales.safetensors")
+    return Fp8KV(quant, tp, rank, device)
 
 
 def _stored(fmt: Fp8KV, k: torch.Tensor, layer: int = 0) -> torch.Tensor:
@@ -96,51 +95,18 @@ def test_every_rank_of_a_pool_hashes_one_digest():
 
 def test_unit_scales_that_arent_all_one_are_refused():
     with pytest.raises(ValueError, match="unit scales are 1.0 for every layer and KV head"):
-        KVQuant("fp8_e4m3", "unit", torch.full((3, 2), 0.5), torch.ones(3, 2))
+        KVQuant(KVFormatName.FP8_E4M3FN, "unit", torch.full((3, 2), 0.5), torch.ones(3, 2))
 
 
-@pytest.mark.parametrize("tp, rank, kv_heads", [(1, 0, [0, 1, 2, 3]), (8, 5, [2])], ids=["tp1", "ranks_share_a_head"])
-def test_each_query_head_takes_the_scale_of_the_kv_head_it_reads(tp, rank, kv_heads):
-    # 4 KV heads and 16 query heads, so four query heads read each KV head
-    k_scale = torch.arange(8, dtype=torch.float32).view(2, 4) + 1
-    fmt = _fp8(k_scale, k_scale + 10, tp=tp, rank=rank, num_qo_heads=16 // tp)
-    want = k_scale[:, kv_heads].repeat_interleave(16 // tp // len(kv_heads), dim=1)
-    assert fmt.k_scale_qo.tolist() == want.tolist(), f"a query head of rank {rank} of {tp} took another KV head's scale"
-    assert fmt.v_scale_qo.tolist() == (want + 10).tolist(), f"a query head of rank {rank} of {tp} took K's scale for V"
-
-
-def _attend(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
-    """Every query over every key in fp32, with ``q``'s heads in groups over ``k``'s."""
-    group = q.shape[1] // k.shape[1]
-    k, v = (t.float().repeat_interleave(group, dim=1).transpose(0, 1) for t in (k, v))
-    scores = q.float().transpose(0, 1) @ k.transpose(-1, -2) / q.shape[-1] ** 0.5
-    return (scores.softmax(-1) @ v).transpose(0, 1)
-
-
-def test_attending_the_stored_values_through_the_fold_matches_attending_them_dequantized():
-    torch.manual_seed(0)
-    k_scale, v_scale = torch.rand(2, 2) + 0.05, torch.rand(2, 2) + 0.05
-    fmt = _fp8(k_scale, v_scale, num_qo_heads=4)
-    k, v = torch.randn(12, 2, 16), torch.randn(12, 2, 16)
-    stored_k, stored_v = fmt.quantize(k, v, 1)
-    q = torch.randn(5, 4, 16)
-    folded = fmt.unfold_o(_attend(fmt.fold_q(q, 1), stored_k, stored_v), 1)
-    dequantized = _attend(q, stored_k.float() * k_scale[1][:, None], stored_v.float() * v_scale[1][:, None])
-    torch.testing.assert_close(folded, dequantized, rtol=1e-5, atol=1e-6)
-
-
-def test_the_fold_rounds_once_to_the_dtype_it_was_given():
-    torch.manual_seed(0)
-    k_scale = torch.rand(2, 2) + 0.05
-    fmt = _fp8(k_scale, 3 * k_scale, num_qo_heads=4)
-    q = torch.randn(5, 4, 16, dtype=torch.bfloat16)
-    per_head = k_scale[1].repeat_interleave(2)[:, None]
-    assert torch.equal(fmt.fold_q(q, 1), (q.float() * per_head).to(torch.bfloat16)), "q was rounded more than once"
-    assert torch.equal(fmt.unfold_o(q, 1), (q.float() * 3 * per_head).to(torch.bfloat16)), "the output took K's scales"
-
-
-def test_the_fold_refuses_a_reader_that_names_no_layer():
-    fmt, x = _fp8(torch.ones(2, 2), num_qo_heads=4), torch.ones(1, 4, 16)
-    for call in (fmt.fold_q, fmt.unfold_o):
-        with pytest.raises(ValueError, match="a reader of an fp8 pool must pass the layer it reads"):
-            call(x, None)
+@pytest.mark.parametrize("platform, capability, refusal", [
+    (RocmPlatform, None, r"pages on cuda:0: the scatter casts to e4m3 on an NVIDIA GPU of compute capability 8\.9 or "
+                         r"newer$"),
+    (CudaPlatform, (8, 0), r"compute capability 8\.9 or newer, and this one is 8\.0$"),
+], ids=["rocm", "sm80"])
+def test_an_fp8_pool_is_refused_on_a_gpu_the_scatter_cant_cast_to_e4m3_on(monkeypatch, platform, capability, refusal):
+    """A KVCache built directly skips validation, so the format checks its device when it is built, not when the
+    scatter first compiles."""
+    monkeypatch.setattr(format_module, "current_platform", platform())
+    monkeypatch.setattr(platform, "cuda_capability", lambda self, device=None: capability)
+    with pytest.raises(ValueError, match=refusal):
+        _fp8(torch.ones(1, 1), device=torch.device("cuda", 0))

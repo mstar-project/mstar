@@ -7,7 +7,7 @@ communicator, its built resources and capture results, and live process
 groups across ranks.
 """
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from typing import Any, NamedTuple
 
 from mstar.distributed.base import ShardingConfig
@@ -81,6 +81,16 @@ def _lora_root_problems(model: Model) -> list[str]:
         f"lora_roots() declares roots on {astray}, which are not nodes of the model: a pool there binds no node, "
         "so an adapter's modules on them would load and never apply"
     ]
+
+
+def node_sp_sizes(worker_graphs: Iterable[WorkerGraph]) -> dict[str, int]:
+    """Each node's SP size, the largest over the worker graphs that run it: a node can split in one walk's graph
+    (its prefill) and not in another's (its decode)."""
+    sizes: dict[str, int] = {}
+    for graph in worker_graphs:
+        for node in graph.section.get_nodes():
+            sizes[node] = max(sizes.get(node, 1), graph.sp_size)
+    return sizes
 
 
 def validate_deployment(
@@ -194,9 +204,7 @@ def validate_deployment(
         problems += _checked("checking the node resources", check_resources, model, specs, checked_config)
         if resources_readable and deployment is not None:
             # from the finished specs (overrides and `derive` applied), as the engine passes them
-            sp_sizes = {
-                node: graph.sp_size for graph in deployment.worker_graphs for node in graph.section.get_nodes()
-            }
+            sp_sizes = node_sp_sizes(deployment.worker_graphs)
             sp_nodes = {node for node, sp in sp_sizes.items() if sp > 1}
             split = {
                 node: spec.labels for spec in specs if isinstance(spec, SeqShardSpec) and spec.splits

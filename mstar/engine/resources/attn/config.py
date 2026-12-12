@@ -13,12 +13,13 @@ from typing import TYPE_CHECKING, Literal
 import torch
 
 from mstar.engine.resources.kv.config import KVConfig, KVLayout, PagedKVConfig
-from mstar.engine.resources.kv.format import PLAIN_FORMATS, require_format_names
+from mstar.engine.resources.kv.format import PLAIN_FORMATS, KVFormatName
 from mstar.engine.resources.spec import CombinedSplit, NodeResourceSpec, parse_yaml_dtype
 from mstar.engine.resources.step import ResourceStep
 
 if TYPE_CHECKING:
     from mstar.engine.resources.base import Resource
+    from mstar.engine.resources.kv.format import KVFormatName
     from mstar.engine.resources.sequence_shard import SeqShardSpec
 
 logger = logging.getLogger(__name__)
@@ -63,6 +64,9 @@ class AttnBackend(Enum):
     FLASHINFER_MLA = "flashinfer_mla"
     # ROCm: AITER's Triton unified attention over the paged cache
     AITER = "aiter"
+    # Triton paged attention with a per-query distance bias and per-query sinks
+    # (`rel_bias.RelBiasAttentionManager`), which AUTO picks for an attention that declares either
+    REL_BIAS = "rel_bias"
 
 
 @dataclass
@@ -108,8 +112,19 @@ class AttentionConfig:
     verify_span: int = 1
     # FlashInfer only: the kernel its verify steps (``AttentionStep.verify``) run on.
     verify_backend: VerifyBackend = VerifyBackend.AUTO
+    # (rank, distances): each call passes a bias in two factors, ``bias_query`` (rank values per
+    # query and head) and ``bias_table`` (rank x distances); the key at distance d gains their
+    # product's column d after the scale (`Attend.position_bias`). None passes none.
+    position_bias: tuple[int, int] | None = None
+    # Each call passes one more logit per query and head, which joins the softmax and weighs no value.
+    sinks: bool = False
 
     def __post_init__(self) -> None:
+        if self.position_bias is not None and not (
+            type(self.position_bias) is tuple and len(self.position_bias) == 2
+            and all(type(n) is int and n > 0 for n in self.position_bias)
+        ):
+            raise ValueError("position_bias must be None or (rank, distances), two positive integers")
         if self.sliding_window is not None and (
             type(self.sliding_window) is not int or self.sliding_window <= 0
         ):
@@ -139,7 +154,7 @@ class AttentionConfig:
 
 
 # what FlashInfer's paged kernels read on fa2, with an fp8 pool's scales folded into q and the output
-_FA2_FORMATS = require_format_names({*PLAIN_FORMATS, "fp8_e4m3"}, "AttentionSpec.kv_formats")
+_FA2_FORMATS = frozenset({*PLAIN_FORMATS, KVFormatName.FP8_E4M3FN})
 
 # how a split step's tokens reach an attention (`sequence_shard`); "kv_gather" is what one over
 # layers every SP rank stores whole takes wherever its node splits, never a deployment's choice
@@ -211,23 +226,25 @@ class AttentionSpec(NodeResourceSpec):
     def combined_splits(self) -> tuple[CombinedSplit, ...]:
         return self.config.splits
 
-    def kv_formats(self, pool: PagedKVConfig) -> frozenset[str]:
-        return super().kv_formats(pool) if self._fp8_blockers(pool) else _FA2_FORMATS
+    def kv_formats(self, key: str, pool: PagedKVConfig) -> frozenset[KVFormatName]:
+        return super().kv_formats(key, pool) if self._fp8_blockers(pool) else _FA2_FORMATS
 
     def kv_format_refusals(self, pool: PagedKVConfig) -> list[str]:
         return self._fp8_blockers(pool)
 
     def _fp8_blockers(self, pool: PagedKVConfig) -> list[str]:
         """The settings that keep this attention from reading ``pool`` in fp8, each as the refusal words it. A worker
-        picks dense's kernel by its device, and ``auto`` is FlashInfer on every host that writes e4m3. FlashInfer's
-        ``auto`` plans fa2 over a quantized pool (`FlashInferManager.bind_dependencies`)."""
+        picks dense's kernel by its device, and ``auto`` is FlashInfer on every host that writes e4m3, unless the
+        attention has a position bias or sinks. FlashInfer's ``auto`` plans fa2 over a quantized pool
+        (`FlashInferManager.bind_dependencies`)."""
         cfg = self.config
         return [why for why, blocks in (
             (f"backend: {cfg.backend.value}, needs flashinfer or auto",
              cfg.backend not in (AttnBackend.FLASHINFER, AttnBackend.AUTO)),
+            ("position_bias or sinks, which auto runs on rel_bias",
+             cfg.backend is AttnBackend.AUTO and (cfg.position_bias is not None or cfg.sinks)),
             (f"flashinfer_backend: {cfg.flashinfer_backend}, needs fa2 or auto",
              cfg.flashinfer_backend not in ("fa2", "auto")),
-            ("decode_fmha: true, whose wrapper is built for bf16 pages only", cfg.decode_fmha),
             ("verify_backend: fa3, whose paged kernel reads 16-bit pages only",
              cfg.verify_span > 1 and cfg.verify_backend is VerifyBackend.FA3),
             ("context_parallel: true, whose attention doesn't fold the scales", pool.context_parallel),
@@ -271,12 +288,16 @@ class AttentionSpec(NodeResourceSpec):
             self.config.check_verify_backend()
 
 
+# the backends that read the pages of a pool group that keeps a window (`PagedKVConfig.keep_window`)
+WINDOW_POOL_BACKENDS = (AttnBackend.AUTO, AttnBackend.FLASHINFER, AttnBackend.REL_BIAS)
+
+
 def derive_kv_groups(name: str, cfg: KVConfig, specs: Mapping[str, NodeResourceSpec]) -> list[str]:
     """Pool ``name``'s groups (`PagedKVConfig.keep_window`), from the attentions over it whose
     ``sliding_window`` is shorter than its ``max_seq_len`` (a longer one keeps every token),
     and what about them no pool can serve, before anything builds or sizes from it; a pool
-    with a problem keeps every token. A pool that keeps a window doesn't prefix cache yet, so
-    its ``prefix_cache`` goes off. Run by `KVSpec.derive`."""
+    with a problem keeps every token. A pool that keeps a window beside a host tier doesn't
+    prefix cache, so its ``prefix_cache`` goes off. Run by `KVSpec.derive`."""
     readers = {key: spec for key, spec in specs.items()
                if isinstance(spec, (AttentionSpec, CrossAttentionSpec)) and spec.config.kv_cache == name}
     paged = isinstance(cfg, PagedKVConfig) and cfg.layout == KVLayout.NHD
@@ -311,9 +332,9 @@ def derive_kv_groups(name: str, cfg: KVConfig, specs: Mapping[str, NodeResourceS
         for key, reader in readers.items():
             if isinstance(reader, CrossAttentionSpec):
                 problems.append(f"keeps a window, whose pages cross attention {key!r} doesn't read")
-            elif reader.config.backend not in (AttnBackend.AUTO, AttnBackend.FLASHINFER):
+            elif reader.config.backend not in WINDOW_POOL_BACKENDS:
                 problems.append(
-                    f"keeps a window, whose pages only the flashinfer backend reads, "
+                    f"keeps a window, whose pages only the flashinfer and rel_bias backends read, "
                     f"not attention {key!r}'s {reader.config.backend.value}"
                 )
     if not paged:
@@ -325,11 +346,13 @@ def derive_kv_groups(name: str, cfg: KVConfig, specs: Mapping[str, NodeResourceS
         problems.append(str(e))
         cfg.keep_window(None, ())
         return problems
-    if window is not None and cfg.prefix_cache:
+    if window is not None and cfg.prefix_cache and cfg.cpu_offload_pages:
+        # a copy from the host walks the first group's keys only, so a window's pages never come back
+        why = "keeps a sliding window and a host tier (cpu_offload_pages), whose copies back skip the window's pages"
         if cfg.prefix_cache_given:
-            problems.append("keeps a sliding window, which doesn't prefix cache yet; drop its prefix_cache: true")
+            problems.append(f"{why}; drop its prefix_cache: true or its cpu_offload_pages")
             return problems
-        logger.info("KV %s keeps a sliding window, which doesn't prefix cache yet: its prefix cache is off", name)
+        logger.info("KV %s %s: its prefix cache is off", name, why)
         cfg.prefix_cache = False
     return problems
 
@@ -373,6 +396,10 @@ class CrossAttentionSpec(NodeResourceSpec):
         if self.config.query_kv_cache is not None:
             keys.add(self.config.query_kv_cache)
         return keys
+
+    def kv_formats(self, key: str, pool: PagedKVConfig) -> frozenset["KVFormatName"] | None:
+        # the decoder's pool gives the queries' packing alone, unless it holds the context too
+        return super().kv_formats(key, pool) if key == self.config.kv_cache else None
 
     @property
     def resource_class(self) -> "type[Resource]":

@@ -378,7 +378,7 @@ class RecurrentStateSpec(NodeResourceSpec):
     def depends_on(self) -> set[str]:
         return {self.config.kv_cache} if self.config.kv_cache else set()
 
-    def kv_formats(self, pool: "PagedKVConfig") -> None:
+    def kv_formats(self, key: str, pool: "PagedKVConfig") -> None:
         # its snapshots are keyed by the pool's pages, whose values it never reads
         return None
 

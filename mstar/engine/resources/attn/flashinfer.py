@@ -185,7 +185,10 @@ class FlashInferManager(PlacedAttention):
         self._wrapper_kv_kwargs["page_size"] = self._group.page_size
         fmt = resources[self._kv_cache_name].kv_cache.format
         self._wrapper_kv_kwargs["kv_data_type"] = fmt.stored_dtype
-        self._read = _READS[type(fmt)](self._attend, fmt)
+        if self._decode_fmha and fmt.stored_dtype != torch.bfloat16:
+            self._decode_fmha = False
+            logger.info("attention over KV %r decodes on FlashInfer's paged kernel although decode_fmha is on: the "
+                        "fmha wrapper reads bf16 pages, and the pool stores %s", self._kv_cache_name, fmt.name)
         if fmt.name not in PLAIN_FORMATS and self._wrapper_kv_kwargs["backend"] == "auto":
             # FlashInfer's auto plans fa3 on SM90, whose kernels read 16-bit pages only
             self._wrapper_kv_kwargs["backend"] = "fa2"
@@ -200,6 +203,7 @@ class FlashInferManager(PlacedAttention):
                 f"attention over KV {self._kv_cache_name!r}: the pool is stored in {fmt.name}, and the reader of a "
                 "pool placed over ranks (context_parallel) doesn't fold its scales"
             )
+        self._read = _READS[type(fmt)](self, fmt)
         # every attention over the pool: a window's layers are whole on every partner, so not placed,
         # but they prefill in the same node's lockstep steps
         if isinstance(resources[self._kv_cache_name].placement, SPPlacement):
@@ -725,18 +729,43 @@ class _WholeRows(OwnTokensKernel):
         self._ragged.forget_plan()
 
 
-def _folded(attend: Callable[..., torch.Tensor], fmt: Fp8KV) -> Callable[..., torch.Tensor]:
-    """``attend`` over e4m3 pages, made to attend the values they stand for: q times each query head's K scale
-    before the kernel, and the output times its V scale after."""
-    def read(q, label, kv_cache_layer, layer_idx=None):
-        return fmt.unfold_o(attend(fmt.fold_q(q, layer_idx), label, kv_cache_layer, layer_idx), layer_idx)
+class _Folded:
+    """A manager's attention over e4m3 pages, made to attend the values they stand for: q times each query head's K
+    scale before the kernel, and the output times its V scale after. Each query head takes the scales of the KV head
+    it reads, by the heads the manager plans its kernel with."""
 
-    return read
+    def __init__(self, manager: "FlashInferManager", fmt: Fp8KV):
+        qo_heads, kv_heads = (manager._wrapper_kv_kwargs[key] for key in ("num_qo_heads", "num_kv_heads"))
+        if fmt.k_scale.shape[1] != kv_heads or qo_heads % kv_heads:
+            raise ValueError(
+                f"attention over KV {manager._kv_cache_name!r} plans {qo_heads} query heads over {kv_heads} KV "
+                f"heads, and the pool's scales are for {fmt.k_scale.shape[1]} KV heads"
+            )
+        # one [query heads, 1] row per layer
+        self._k_rows, self._v_rows = (
+            tuple(t.repeat_interleave(qo_heads // kv_heads, dim=1)[:, :, None]) for t in (fmt.k_scale, fmt.v_scale)
+        )
+        self._manager = manager
+
+    def __call__(self, q, label, kv_cache_layer, layer_idx=None):
+        layer = self._manager._default_layer_idx if layer_idx is None else layer_idx
+        if layer is None:
+            raise ValueError(
+                f"KV {self._manager._kv_cache_name!r} is stored in fp8, whose scales are per layer, so its attention "
+                "needs the layer it runs: set_default_layer_idx, or run(layer_idx=)"
+            )
+        o = self._manager._attend(_times(q, self._k_rows[layer]), label, kv_cache_layer, layer_idx)
+        return _times(o, self._v_rows[layer])
 
 
-# Each format's read through the kernel, by format class: ``(attend, format) -> read``, bound once at
+def _times(x: torch.Tensor, rows: torch.Tensor) -> torch.Tensor:
+    # out= keeps x's dtype in one kernel: the product is taken in fp32 and rounded once
+    return torch.mul(x, rows, out=torch.empty_like(x))
+
+
+# Each format's read through the kernel, by format class: ``(manager, format) -> read``, bound once at
 # `FlashInferManager.bind_dependencies`. A plain pool's read is the kernel's attention itself.
-_READS: dict[type[KVFormat], Callable[[Callable[..., torch.Tensor], KVFormat], Callable[..., torch.Tensor]]] = {
-    PlainKV: lambda attend, fmt: attend,
-    Fp8KV: _folded,
+_READS: dict[type[KVFormat], Callable[["FlashInferManager", KVFormat], Callable[..., torch.Tensor]]] = {
+    PlainKV: lambda manager, fmt: manager._attend,
+    Fp8KV: _Folded,
 }
