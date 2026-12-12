@@ -177,7 +177,7 @@ def test_a_reader_that_doesnt_list_the_pools_format_is_refused_where_it_binds(mo
     attention = AttentionSpec("attn", {"llm"}, AttentionConfig(kv_cache="kv", backend=AttnBackend.DENSE))
     assert kv.read_refusal(attention) == (
         "KV kv: the pool is stored in fp8_e4m3fn, and resource 'attn' (AttentionSpec) reads it in bfloat16, float16, "
-        "float32, float64 only"
+        "float32, float64 only (backend: dense, needs flashinfer or auto)"
     )
     assert kv.read_refusal(PositionSpec("pos", {"llm"}, PositionConfig(kv_cache="kv"))) is None, (
         "RoPE reads positions alone, which every format keeps"

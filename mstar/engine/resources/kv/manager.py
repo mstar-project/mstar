@@ -937,8 +937,9 @@ class KVManager(AttentionResource):
         stored = self.kv_cache.format.name
         if (formats := spec.kv_formats(self.name, self.config)) is None or stored in formats:
             return None
+        whys = "".join(f" ({why})" for why in spec.kv_format_refusals(self.config))
         return (f"KV {self.name}: the pool is stored in {stored}, and resource {spec.resource_key!r} "
-                f"({type(spec).__name__}) reads it in {', '.join(sorted(map(str, formats)))} only")
+                f"({type(spec).__name__}) reads it in {', '.join(sorted(map(str, formats)))} only{whys}")
 
     def build_accelerator_graph_buffers(
         self, slots: list[CGSlotSpec], max_bs: int, max_seq_len: int,
