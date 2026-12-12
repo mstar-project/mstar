@@ -59,7 +59,7 @@ from mstar.model.components.request_kwargs import (
     sampling_defaults,
 )
 from mstar.model.multimodal import TEXT, MediaEncoder, PromptPart
-from mstar.model.multimodal_decoder import DeclaredDecoderModel, MediaIntake, PreparedMedia
+from mstar.model.multimodal_decoder import MediaIntake, MultimodalDecoderModel, PreparedMedia
 from mstar.model.qwen3_asr.config import (
     ASR_TEXT_TAG,
     ATTN,
@@ -85,7 +85,7 @@ def audio_encoder() -> MediaEncoder:
     return MediaEncoder("audio", ENCODER_NODE, ("audio",), "audio_embeds", walk="prefill")
 
 
-class Qwen3ASRModel(DeclaredDecoderModel):
+class Qwen3ASRModel(MultimodalDecoderModel):
     """Qwen3-ASR: AuT encoder + dense Qwen3 decoder."""
 
     NAME = "Qwen3-ASR"

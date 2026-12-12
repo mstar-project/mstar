@@ -138,19 +138,20 @@ Without the extension, the Python tests of the Rust integration are skipped.
 
 ## Install on AMD ROCm {#rocm-flashinfer}
 
-The [AMD backend](/hardware#amd) is still being built, so use current main in a working ROCm PyTorch environment. It needs two AMD packages: AITER (`amd-aiter`), and AMD's fork of FlashInfer, which autoregressive models use for RMSNorm, RoPE and sampling. NVIDIA's FlashInfer and AMD's fork both install as `flashinfer`, so keep NVIDIA's out when you install a model extra:
+The [AMD backend](/hardware#amd) is still being built. Use current main in a ROCm environment with compatible builds of `torch`, `torchvision` and `torchaudio` installed. M* uses AITER (`amd-aiter`) and AMD's fork of FlashInfer for ROCm. NVIDIA's FlashInfer and AMD's fork both install as `flashinfer`, so keep NVIDIA's out when you install a model extra.
 
 ```bash
 # From the M* source checkout, in the ROCm environment
 printf '%s\n' 'flashinfer-python; sys_platform == "never"' > rocm-overrides.txt
-uv pip freeze | grep -E '^(torch|torchvision|torchaudio)==' >> rocm-overrides.txt
-uv pip install --overrides rocm-overrides.txt -e '.[bagel]'
+uv pip list --format freeze | grep -E '^(torch|torchvision|torchaudio)==' >> rocm-overrides.txt
+test "$(grep -c '^torch.*==' rocm-overrides.txt)" -eq 3 &&
+  uv pip install --overrides rocm-overrides.txt -e '.[bagel]'
 git clone --branch 'v0.6.18+amd.2' https://github.com/ROCm/flashinfer.git amd-flashinfer
 SETUPTOOLS_SCM_PRETEND_VERSION_FOR_AMD_FLASHINFER=0.6.18+amd.2 uv pip install ./amd-flashinfer
 python -c 'import aiter; import flashinfer.rocm'
 ```
 
-The second line keeps the environment's ROCm PyTorch, which M\*'s PyTorch 2.14 floor would otherwise replace with PyPI's CUDA build. The AMD kernel tables were tuned on PyTorch 2.12.1 with ROCm 7.2. Then build the two [Rust components](#install-from-source) in the same environment. Pass the overrides file again whenever you change extras. The AMD fork compiles its HIP kernels with `hipcc` the first time they run, and caches them in `~/.cache/flashinfer`.
+The overrides keep all three installed versions, including builds installed from local wheels. Without them, M\*'s PyTorch 2.14 floor can replace ROCm PyTorch with PyPI's CUDA build. The AMD kernel tables were tuned on PyTorch 2.12.1 with ROCm 7.2. Then build the two [Rust components](#install-from-source) in the same environment. Pass the overrides file again whenever you change extras. The AMD fork compiles its HIP kernels with `hipcc` the first time they run, and caches them in `~/.cache/flashinfer`.
 
 <Accordion title="Which attention steps need AMD FlashInfer">
 AITER runs paged, cross and ragged attention for the cases it supports. AMD FlashInfer is needed for power-of-two page sizes up to 64, windowed or scaled paged attention, context parallelism and sequence-parallel split steps. Non-causal multi-query paged steps and block-causal ragged attention may need it too. If they do, you'll see it at warmup or on the first request that uses them.

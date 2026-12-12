@@ -21,8 +21,7 @@ import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from fastapi import HTTPException
-
+from mstar.api_server.errors import APIError
 from mstar.api_server.request_types import LoraAdapterResult
 from mstar.api_server.served_models import ServedModels
 from mstar.engine.resources.lora.config import (
@@ -112,7 +111,7 @@ class LoraAdmin:
             # then. A refusal restores the name as it was (``on_result``).
             digest = self._served.remove(name)
             if digest is None:
-                raise HTTPException(
+                raise APIError(
                     status_code=404, detail=f"The lora adapter '{name}' cannot be found.",
                 )
             await self._request(
@@ -146,7 +145,7 @@ class LoraAdmin:
         true``): the endpoints make the server read paths a client names. Off, they are
         not there, as vLLM's are not without ``VLLM_ALLOW_RUNTIME_LORA_UPDATING``."""
         if self._spec is None or not self._spec.runtime_updates:
-            raise HTTPException(status_code=404, detail="Not Found")
+            raise APIError(status_code=404, detail="Not Found")
 
     def _refuse_unanswered(self, name: str) -> None:
         """An earlier operation on ``name`` timed out here and the conductor has not
@@ -154,7 +153,7 @@ class LoraAdmin:
         disagreeing about whether the adapter is served."""
         with self._ops_lock:
             if any(op.name == name for op in self._ops.values()):
-                raise HTTPException(
+                raise APIError(
                     status_code=409,
                     detail=f"an earlier load or unload of LoRA adapter '{name}' is still in progress",
                 )
@@ -175,14 +174,14 @@ class LoraAdmin:
                 asyncio.wrap_future(future), self._timeout_s,
             )
         except asyncio.TimeoutError as exc:
-            raise HTTPException(
+            raise APIError(
                 status_code=504,
                 detail=f"no answer from the workers within {self._timeout_s:.0f} s; "
                 f"LoRA adapter '{body.lora_name}' may still be "
                 f"{'loaded' if isinstance(body, LoadLoraAdapter) else 'unloaded'} later",
             ) from exc
         if result.error_message is not None:
-            raise HTTPException(status_code=result.status, detail=result.error_message)
+            raise APIError(status_code=result.status, detail=result.error_message)
 
 
 def _op_id() -> str:

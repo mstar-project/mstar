@@ -1,9 +1,9 @@
-"""``/generate/ws`` on mstar-server against the Python route.
+"""``/generate/ws`` on mstar-server.
 
-Each case sends the same frames (JSON text, or msgpack binary) to both
-frontends, served by one scripted data plane that acts as ``APIServer`` does
-for a submission and for a live call's appends, and compares every reply
-(grouped by request, in order) and what each submission and append carried."""
+Each case sends JSON text or msgpack binary frames to mstar-server, served by
+one scripted data plane that acts as ``APIServer`` does for a submission and
+for a live call's appends, and checks every reply (grouped by request, in
+order) and what each submission and append carried."""
 
 import asyncio
 import base64
@@ -21,17 +21,14 @@ from pathlib import Path
 import pytest
 
 pytest.importorskip("mstar_rust")
-pytest.importorskip("fastapi")
 pytest.importorskip("websockets")
 msgpack = pytest.importorskip("msgpack")
 
 import websockets.exceptions
 import websockets.sync.client
-from fastapi.testclient import TestClient
 from test_rust_frontend import BINARY, _Chunk, _free_port, _wait_healthy
 from test_rust_release import IN_USE, _until
 
-from mstar.api_server import entrypoint
 from mstar.api_server.rust_frontend import RustFrontendBridge
 
 pytestmark = pytest.mark.skipif(BINARY is None, reason="mstar-server binary not built")
@@ -195,19 +192,6 @@ def _ended(reply: dict) -> bool:
     return reply.get("finish") is True or ("error" in reply and not reply.get("append"))
 
 
-def _python(server, frames, settle, ending):
-    entrypoint.api_server = server
-    replies = []
-    with TestClient(entrypoint.app).websocket_connect("/generate/ws") as ws:
-        for frame in frames:
-            (ws.send_bytes if isinstance(frame, bytes) else ws.send_text)(frame)
-            if settle:
-                time.sleep(0.05)
-        while len([r for r in replies if _ended(r) or r.get("append")]) < ending:
-            replies.append(_decode(ws.receive_bytes() if isinstance(frames[0], bytes) else ws.receive_text()))
-    return replies
-
-
 def _rust_session(port, frames, settle, ending):
     replies = []
     with websockets.sync.client.connect(f"ws://127.0.0.1:{port}/generate/ws", compression=None, max_size=None) as ws:
@@ -227,21 +211,16 @@ def _by_request(replies):
     return grouped
 
 
-def _both(stacks, monkeypatch, live, messages, *, binary=False, ending=None, settle=False):
-    """Both frontends' replies, grouped by request, and their submissions and appends.
+def _run(stacks, live, messages, *, binary=False, ending=None, settle=False):
+    """Replies grouped by request, plus the submissions and appends ``server`` saw.
     ``ending`` is how many ending replies (finishes, errors, late appends) the session gets."""
     server, port = stacks(live)
     pack = (lambda m: msgpack.packb(m, use_bin_type=True)) if binary else json.dumps
     frames = [m if isinstance(m, (str, bytes)) else pack(m) for m in messages]
     ending = len(frames) if ending is None else ending
-    monkeypatch.setattr(entrypoint, "api_server", server)
     server.reset()
-    py = _python(server, frames, settle, ending)
-    py_record = (list(server.submitted), list(server.appended))
-    server.reset()
-    rust = _rust_session(port, frames, settle, ending)
-    rust_record = (list(server.submitted), list(server.appended))
-    return (_by_request(py), py_record), (_by_request(rust), rust_record)
+    replies = _rust_session(port, frames, settle, ending)
+    return _by_request(replies), list(server.submitted), list(server.appended)
 
 
 PNG = bytes.fromhex("89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489")
@@ -251,8 +230,19 @@ def _file(name, data, binary, **extra):
     return {"name": name, "data": data if binary else base64.b64encode(data).decode(), **extra}
 
 
+def _ok_replies(rid, binary, inputs=()):
+    payload = json.dumps({"inputs": list(inputs)}).encode()
+    encode_bytes = (lambda b: b) if binary else (lambda b: base64.b64encode(b).decode())
+    return [
+        {"request_id": rid, "modality": "text", "data": encode_bytes(payload), "metadata": {}},
+        {"request_id": rid, "modality": "audio", "data": encode_bytes(b"\x00\x01\xff"),
+         "metadata": {"sample_rate": 24000}},
+        {"request_id": rid, "finish": True},
+    ]
+
+
 @pytest.mark.parametrize("binary", [False, True], ids=["json", "msgpack"])
-def test_requests_and_their_files_reach_the_engine_alike(stacks, monkeypatch, binary):
+def test_requests_and_their_files_reach_the_engine(stacks, binary):
     messages = [
         {"request_id": "a", "text": "hello", "model_kwargs": {"temperature": 0.2}},
         {"request_id": "b", "text": "what is it", "output_modalities": ["text", "audio"],
@@ -260,19 +250,31 @@ def test_requests_and_their_files_reach_the_engine_alike(stacks, monkeypatch, bi
         {"text": "no id", "input_modalities": "image,text", "files": [_file("p.png", PNG, binary)]},
         {"request_id": "c", "files": [_file("only.png", PNG, binary)], "model_kwargs": json.dumps({"seed": 3})},
     ]
-    (py, (ps, _)), (rust, (rs, _)) = _both(stacks, monkeypatch, False, messages, binary=binary)
-    assert rs == ps and len(ps) == 4
+    replies, submitted, _ = _run(stacks, False, messages, binary=binary)
+    assert submitted == [
+        {"text": "hello", "in": ["text"], "out": ["text"], "mk": {"temperature": 0.2},
+         "parts": [("text", "hello", 0, None)], "files": {}, "streaming": True, "end_input": True,
+         "file_streams": None},
+        {"text": "what is it", "in": ["image", "audio", "text"], "out": ["text", "audio"], "mk": {},
+         "parts": [("image", None, 0, None), ("audio", None, 0, None), ("text", "what is it", 0, None)],
+         "files": {"image": [("cat.png", PNG)], "audio": [("x.wav", b"RIFF")]},
+         "streaming": True, "end_input": True, "file_streams": None},
+        {"text": "no id", "in": ["image", "text"], "out": ["text"], "mk": {}, "parts": [],
+         "files": {"image": [("p.png", PNG)]}, "streaming": True, "end_input": True, "file_streams": None},
+        {"text": None, "in": ["image"], "out": ["text"], "mk": {"seed": 3},
+         "parts": [("image", None, 0, None)], "files": {"image": [("only.png", PNG)]},
+         "streaming": True, "end_input": True, "file_streams": None},
+    ]
     for rid in ("a", "b", "c"):
-        assert rust[rid] == py[rid]
-        assert rust[rid][-1] == {"request_id": rid, "finish": True}
-    # the message with no id runs under one the server makes, on each side its own
-    (py_other,), (rust_other,) = py.keys() - {"a", "b", "c"}, rust.keys() - {"a", "b", "c"}
-    unnamed = lambda replies: [{k: v for k, v in r.items() if k != "request_id"} for r in replies]  # noqa: E731
-    assert unnamed(rust[rust_other]) == unnamed(py[py_other])
+        assert replies[rid] == _ok_replies(rid, binary)
+    # the message with no id runs under one the server makes
+    (other,) = replies.keys() - {"a", "b", "c"}
+    assert other and other != "None"
+    assert replies[other] == _ok_replies(other, binary)
 
 
 @pytest.mark.parametrize("binary", [False, True], ids=["json", "msgpack"])
-def test_a_refused_message_reads_as_pythons(stacks, monkeypatch, binary):
+def test_refused_messages(stacks, binary):
     messages = [
         {"request_id": "e1"},
         {"request_id": "e2", "text": 5},
@@ -292,24 +294,52 @@ def test_a_refused_message_reads_as_pythons(stacks, monkeypatch, binary):
         {"request_id": "e11", "text": "x", "end_input": "yes"},
         {"request_id": "", "text": "empty id is no id"},
     ]
-    (py, (ps, _)), (rust, (rs, _)) = _both(stacks, monkeypatch, False, messages, binary=binary)
-    assert rs == ps
-    for rid in [f"e{i}" for i in range(1, 12)] + ["x" * 200]:
-        assert rust.get(rid) == py.get(rid), rid
-    assert rust["None"] == py["None"]
+    replies, submitted, _ = _run(stacks, False, messages, binary=binary)
+    assert [s["text"] for s in submitted] == ["fail later", "empty id is no id"]
+    expected = {
+        "e1": [{"request_id": "e1", "error": "message carries neither text nor files", "status": 400}],
+        "e2": [{"request_id": "e2", "error": "text must be a string", "status": 400}],
+        "e3": [{"request_id": "e3", "error": "files must be a list of {name, data} objects", "status": 400}],
+        "e4": [{"request_id": "e4", "error": "Cannot determine modality for file: a.xyz", "status": 400}],
+        "e5": [{"request_id": "e5", "error": "each file needs a string name", "status": 400}],
+        "e6": [{"request_id": "e6", "error": "file 'a.png' carries no data", "status": 400}],
+        "e7": [{"request_id": "e7", "error": "output_modalities must be a comma-separated string or a list of strings",
+                "status": 400}],
+        "e8": [{"request_id": "e8", "error": "model_kwargs must be a JSON object", "status": 400}],
+        "x" * 200: [{"request_id": "x" * 200,
+                     "error": "request_id must be at most 128 characters from [A-Za-z0-9._:-]", "status": 400}],
+        "e9": [{"request_id": "e9", "error": "the model refuses this text", "status": 400}],
+        "e10": [
+            {"request_id": "e10", "modality": "text",
+             "data": b"partial" if binary else base64.b64encode(b"partial").decode(), "metadata": {}},
+            {"request_id": "e10", "error": "the engine gave up", "status": 503},
+        ],
+        "e11": [{"request_id": "e11", "error": "end_input must be true, false or a list of client stream names",
+                 "status": 400}],
+    }
+    for rid, want in expected.items():
+        assert replies.get(rid) == want, rid
+    assert replies["None"] == [
+        {"request_id": None, "error": "request_id must be a string"},
+        {"request_id": None, "error": "message must be an object"},
+        {"request_id": None, "error": "the model refuses this text", "status": 400},
+    ]
+    (generated,) = replies.keys() - expected.keys() - {"None"}
+    assert generated and replies[generated] == _ok_replies(generated, binary)
 
 
-def test_an_undecodable_frame_is_answered_and_the_socket_goes_on(stacks, monkeypatch):
+def test_an_undecodable_frame_is_answered_and_the_socket_goes_on(stacks):
     messages = ["{not json", {"request_id": "ok", "text": "fine"}]
-    (py, _), (rust, _) = _both(stacks, monkeypatch, False, messages)
-    assert rust["ok"] == py["ok"]
-    (bad_py,), (bad_rust,) = py["None"], rust["None"]
-    assert bad_rust.keys() == bad_py.keys() == {"request_id", "error"}
-    assert bad_rust["error"].startswith("undecodable frame: ")
+    replies, submitted, _ = _run(stacks, False, messages)
+    assert replies["ok"] == _ok_replies("ok", False)
+    assert [s["text"] for s in submitted] == ["fine"]
+    (bad,) = replies["None"]
+    assert bad.keys() == {"request_id", "error"} and bad["request_id"] is None
+    assert bad["error"].startswith("undecodable frame: ")
 
 
 @pytest.mark.parametrize("binary", [False, True], ids=["json", "msgpack"])
-def test_a_live_call_takes_appends_until_its_input_ends(stacks, monkeypatch, binary):
+def test_a_live_call_takes_appends_until_its_input_ends(stacks, binary):
     messages = [
         {"request_id": "call", "text": "start", "end_input": False},
         {"request_id": "call", "append": {"text": "more", "files": [_file("a.wav", b"RIFF1", binary, stream="audio")]}},
@@ -318,28 +348,57 @@ def test_a_live_call_takes_appends_until_its_input_ends(stacks, monkeypatch, bin
         {"request_id": "call", "append": {"text": "last", "model_kwargs": {"k": 1}}, "end_input": True},
         {"request_id": "call", "append": {"text": "after the end"}},
     ]
-    (py, (ps, pa)), (rust, (rs, ra)) = _both(stacks, monkeypatch, True, messages, binary=binary, ending=2, settle=True)
-    assert (rs, ra) == (ps, pa) and len(pa) == 4
-    assert rust["call"] == py["call"]
+    replies, submitted, appended = _run(stacks, True, messages, binary=binary, ending=2, settle=True)
+    assert len(submitted) == 1 and submitted[0]["text"] == "start" and submitted[0]["end_input"] is False
+    assert appended == [
+        {"key": "call", "text": "more", "files": {"audio": [("a.wav", b"RIFF1")]},
+         "file_streams": {"audio": ["audio"]}, "mk": None, "end_input": False},
+        {"key": "call", "text": None, "files": {"audio": [("b.wav", b"RIFF2")]},
+         "file_streams": None, "mk": None, "end_input": ["audio"]},
+        {"key": "call", "text": None, "files": {}, "file_streams": None, "mk": {"k": 2}, "end_input": False},
+        {"key": "call", "text": "last", "files": {}, "file_streams": None, "mk": {"k": 1}, "end_input": True},
+    ]
+    assert replies["call"][:3] == _ok_replies("call", binary, inputs=["more", None, None, "last"])
+    assert len(replies["call"]) == 4
+    late = replies["call"][3]
+    assert late["request_id"] == "call" and late["append"] is True
+    assert late["error"].startswith("request 'call' is not taking input")
 
 
-@pytest.mark.parametrize("case", ["unknown-field", "misplaced", "unknown-stream", "bad-text", "empty"])
-def test_a_rejected_append_ends_the_call_with_its_error(stacks, monkeypatch, case):
-    append = {
-        "unknown-field": {"request_id": "r", "append": {"audio": "x"}},
-        "misplaced": {"request_id": "r", "append": {"text": "a"}, "text": "b"},
-        "unknown-stream": {"request_id": "r", "append": [_file("a.wav", b"RIFF", False, stream="video")]},
-        "bad-text": {"request_id": "r", "append": {"text": 3}},
-        "empty": {"request_id": "r", "append": {}},
-    }[case]
+REJECTED_APPENDS = {
+    "unknown-field": (
+        {"request_id": "r", "append": {"audio": "x"}},
+        "append rejected: an append carries only ['files', 'model_kwargs', 'text']; got ['audio']",
+    ),
+    "misplaced": (
+        {"request_id": "r", "append": {"text": "a"}, "text": "b"},
+        "append rejected: an append carries text under 'append'",
+    ),
+    "unknown-stream": (
+        {"request_id": "r", "append": [_file("a.wav", b"RIFF", False, stream="video")]},
+        "append rejected: no client stream named 'video'; this model takes ['audio', 'text']",
+    ),
+    "bad-text": (
+        {"request_id": "r", "append": {"text": 3}},
+        "append rejected: text must be a string",
+    ),
+    "empty": (
+        {"request_id": "r", "append": {}},
+        "append rejected: an append needs text, files, model_kwargs or end_input",
+    ),
+}
+
+
+@pytest.mark.parametrize("case", list(REJECTED_APPENDS))
+def test_a_rejected_append_ends_the_call_with_its_error(stacks, case):
+    append, expected_error = REJECTED_APPENDS[case]
     messages = [{"request_id": "r", "text": "start", "end_input": False}, append]
-    (py, (ps, pa)), (rust, (rs, ra)) = _both(stacks, monkeypatch, True, messages, ending=1, settle=True)
-    assert (rs, ra) == (ps, pa)
-    assert rust["r"] == py["r"]
-    assert py["r"][-1]["error"].startswith("append rejected: ") and py["r"][-1]["status"] == 400
+    replies, submitted, appended = _run(stacks, True, messages, ending=1, settle=True)
+    assert len(submitted) == 1 and appended == []
+    assert replies["r"] == [{"request_id": "r", "error": expected_error, "status": 400}]
 
 
-def test_live_call_refusals_read_as_pythons(stacks, monkeypatch):
+def test_live_call_refusals(stacks):
     messages = [
         {"text": "a live call with no id", "end_input": False},
         {"request_id": "nobody", "append": {"text": "x"}},
@@ -349,31 +408,33 @@ def test_live_call_refusals_read_as_pythons(stacks, monkeypatch):
         {"request_id": "late", "text": "start", "end_input": False},
         {"request_id": "late", "append": {"text": "too late"}, "end_input": True},
     ]
-    (py, (ps, pa)), (rust, (rs, ra)) = _both(stacks, monkeypatch, True, messages, ending=6, settle=True)
-    assert (rs, ra) == (ps, pa)
-    for rid in ("None", "nobody", "once", "empty"):
-        assert rust.get(rid) == py.get(rid), rid
-    assert py["empty"][0]["error"].endswith("(open a live call with end_input: false)")
-    # the late notice and the call's own replies race on either frontend
-    as_set = lambda replies: sorted(json.dumps(r, sort_keys=True) for r in replies)  # noqa: E731
-    assert as_set(rust["late"]) == as_set(py["late"])
-    assert {"request_id": "late", "append": True, "error": "the model's text stream has ended"} in py["late"]
+    replies, submitted, appended = _run(stacks, True, messages, ending=6, settle=True)
+    assert [s["text"] for s in submitted] == ["x", "start"]
+    assert len(appended) == 1 and appended[0]["key"] == "late" and appended[0]["text"] == "too late"
+    assert replies["None"] == [{"request_id": None, "error": "a live call needs a request_id"}]
+    assert replies["nobody"] == [{"request_id": "nobody", "append": True,
+                                  "error": "request 'nobody' is not taking input on this socket"}]
+    assert replies["once"] == _ok_replies("once", False)
+    assert replies["empty"] == [{
+        "request_id": "empty",
+        "error": "message carries neither text nor files (open a live call with end_input: false)",
+        "status": 400,
+    }]
+    # the late notice and the call's own replies can interleave
+    late_notice = {"request_id": "late", "append": True, "error": "the model's text stream has ended"}
+    assert late_notice in replies["late"]
+    assert [r for r in replies["late"] if r != late_notice] == _ok_replies("late", False, inputs=["too late"])
 
 
 @pytest.mark.parametrize("method", ["GET", "POST"])
 @pytest.mark.parametrize("path", ["/", "/generate/ws", "/v1/realtime"])
-def test_a_plain_request_to_a_socket_route_reads_as_pythons(stacks, monkeypatch, method, path):
-    server, port = stacks(False)
-    monkeypatch.setattr(entrypoint, "api_server", server)
-    py = TestClient(entrypoint.app).request(method, path)
+def test_a_plain_request_to_a_socket_route_is_404(stacks, method, path):
+    _, port = stacks(False)
     body = b"" if method == "POST" else None
     request = urllib.request.Request(f"http://127.0.0.1:{port}{path}", method=method, data=body)
-    try:
-        with urllib.request.urlopen(request, timeout=15) as r:
-            rust = (r.status, json.loads(r.read()))
-    except urllib.error.HTTPError as e:
-        rust = (e.code, json.loads(e.read()))
-    assert rust == (py.status_code, py.json())
+    with pytest.raises(urllib.error.HTTPError) as exc:
+        urllib.request.urlopen(request, timeout=15)
+    assert (exc.value.code, json.loads(exc.value.read())) == (404, {"detail": "Not Found"})
 
 
 

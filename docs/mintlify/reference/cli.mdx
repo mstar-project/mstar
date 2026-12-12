@@ -15,7 +15,7 @@ mstar serve <model> [options]
 |---|---|---|
 | `-h`, `--help` | exits | Show usage and exit. |
 | `model` | required | Model key from [Supported models](/models). With `--config`, the YAML's `model` decides what runs, and this key only picks the example commands printed at startup. |
-| `--host` | `0.0.0.0` | Address to bind. If `MSTAR_SERVER_HOST` is set, `mstar-server`, the default HTTP frontend, binds to it instead. |
+| `--host` | `0.0.0.0` | Address to bind. If `MSTAR_SERVER_HOST` is set, `mstar-server` binds to it instead. |
 | `--port` | `8000` | HTTP port. |
 | `--api-key` | `MSTAR_API_KEY`, else no check | Bearer credential. An empty value disables the check. [Public probes and auth](/serving#api-key) |
 | `--gpus` | unchanged | Sets `CUDA_VISIBLE_DEVICES`, for example `0` or `0,1`. It sets no other variable. |
@@ -32,8 +32,7 @@ mstar serve <model> [options]
 | `--enable-metrics` | off | Serve Prometheus metrics at `/metrics`. Needs `mstar-ai[metrics]` ([Metrics](/metrics)). |
 | `--enable-nvtx` | off | Emit NVTX markers for CUDA profiling. Ignored on other devices. |
 | `--timeout` | `600` | Per-request timeout in seconds. |
-| `--python-frontend` | off | Serve HTTP from the deprecated uvicorn/FastAPI frontend instead of `mstar-server`. Cannot be combined with `--rust-frontend-bin`. |
-| `--rust-frontend` | off | Compatibility flag for selecting the default Rust frontend. |
+| `--rust-frontend` | off | Compatibility flag for selecting the Rust frontend. |
 | `--rust-frontend-bin` | lookup | Path to the `mstar-server` binary. Without it the launcher tries `MSTAR_SERVER_BIN`, the environment's scripts directory, `$PATH`, then `rust/server/target/release` ([Frontends](/serving#frontends)). |
 
 Readiness begins with a successful `/health` response. [Startup sequence](/cold-start#startup-sequence)
@@ -65,9 +64,9 @@ mstar-serve --config configs/kokoro.yaml --tensor-comm-protocol SHM --port 8001
 | Status | Meaning |
 |---|---|
 | `0` | Stopped with Ctrl-C. |
-| `1` | A worker or the conductor died, or startup failed: an unknown model, a missing `--config` path, no usable `mstar-server` binary, `--python-frontend` with `--rust-frontend-bin` on `mstar serve`, or an uncaught error. |
-| `2` | Bad arguments, such as a missing `model`, `--enable-metrics` without `mstar-ai[metrics]`, or `--python-frontend` with `--rust-frontend-bin` on `mstar-serve`. |
-| `3` | `mstar-server` exited with an error, for example because it could not bind the port after the model loaded. Under `--python-frontend`, the uvicorn server never started. |
+| `1` | A worker or the conductor died, or startup failed: an unknown model, a missing `--config` path, no usable `mstar-server` binary, or an uncaught error. |
+| `2` | Bad arguments, such as a missing `model` or `--enable-metrics` without `mstar-ai[metrics]`. |
+| `3` | `mstar-server` exited with an error, for example because it could not bind the port after the model loaded. |
 
 ## Other entry points {#other-entry-points}
 

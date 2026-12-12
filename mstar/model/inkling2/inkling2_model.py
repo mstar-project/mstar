@@ -51,7 +51,7 @@ from mstar.model.inkling2.config import (
 )
 from mstar.model.keys import MIXED
 from mstar.model.multimodal import PromptPart, messages_from_parts
-from mstar.model.multimodal_decoder import DeclaredDecoderModel
+from mstar.model.multimodal_decoder import MultimodalDecoderModel
 from mstar.model.submodule_base import ChunkingPolicy, NodeSubmodule
 from mstar.utils.fast_tokenize import encode_ids
 
@@ -64,7 +64,7 @@ _FP32_MODULES = ("*.attention_input", "*.mlp_input", "*.final_input", "*.message
                  "*.forget_proj", "*.gain_proj", "*.folded")
 
 
-class Inkling2Model(DeclaredDecoderModel):
+class Inkling2Model(MultimodalDecoderModel):
     NAME = "Inkling 2"
     METADATA_FILES = (
         "config.json",
@@ -117,7 +117,7 @@ class Inkling2Model(DeclaredDecoderModel):
             ),
             Sampler(
                 SAMPLER, nodes={"LLM"}, vocab_size=c.unpadded_vocab_size, penalty=True,
-                min_p=self._sampler_spec(c.unpadded_vocab_size).enable_min_p,
+                min_p=bool(self.sampling_defaults.get("min_p")),
             ),
         ]
 

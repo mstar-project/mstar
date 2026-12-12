@@ -600,11 +600,146 @@ fn invalid(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, what.to_string())
 }
 
+const SYSTEM_CA_BUNDLES: &[&str] = &[
+    "/etc/ssl/certs/ca-certificates.crt",                  // Debian / Ubuntu / Alpine
+    "/etc/pki/tls/certs/ca-bundle.crt",                    // RHEL / Fedora / CentOS
+    "/etc/ssl/ca-bundle.pem",                              // openSUSE
+    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",   // RHEL / CentOS p11-kit
+    "/etc/ssl/cert.pem",                                   // macOS / FreeBSD / Alpine
+];
+
+const MAX_CA_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Extract every `CERTIFICATE` PEM block from `pem` as DER bytes. Uses the
+/// already-depended `base64` crate rather than pulling an extra PEM crate.
+fn parse_pem_certs(pem: &[u8]) -> Vec<rustls::pki_types::CertificateDer<'static>> {
+    use base64::Engine as _;
+
+    const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
+    const END: &str = "-----END CERTIFICATE-----";
+    let text = String::from_utf8_lossy(pem);
+    let mut rest = text.as_ref();
+    let mut certs = Vec::new();
+    while let Some(start) = rest.find(BEGIN) {
+        let after_begin = &rest[start + BEGIN.len()..];
+        let Some(end) = after_begin.find(END) else {
+            break;
+        };
+        let raw_body = &after_begin[..end];
+        let body = raw_body.rsplit_once(BEGIN).map_or(raw_body, |(_, tail)| tail);
+        let b64: String = body
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace() && *c != '\u{feff}')
+            .collect();
+        if let Ok(der) = base64::engine::general_purpose::STANDARD.decode(&b64) {
+            certs.push(rustls::pki_types::CertificateDer::from(der));
+        }
+        rest = &after_begin[end + END.len()..];
+    }
+    certs
+}
+
+fn read_pem_file_into(path: &Path, roots: &mut rustls::RootCertStore) -> Result<usize, String> {
+    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err("not a regular file".to_string());
+    }
+    if meta.len() > MAX_CA_FILE_BYTES {
+        return Err(format!("exceeds {} byte limit ({} bytes)", MAX_CA_FILE_BYTES, meta.len()));
+    }
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let certs = parse_pem_certs(&bytes);
+    if certs.is_empty() {
+        return Ok(0);
+    }
+    let (added, _) = roots.add_parsable_certificates(certs);
+    Ok(added)
+}
+
+fn load_pem_file_into(path: &Path, roots: &mut rustls::RootCertStore) -> usize {
+    read_pem_file_into(path, roots).unwrap_or(0)
+}
+
+fn load_pem_dir_into(dir: &Path, roots: &mut rustls::RootCertStore) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
+    let mut added = 0;
+    let mut seen = std::collections::HashSet::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > MAX_CA_FILE_BYTES {
+            continue;
+        }
+        // Deduplicate symlinks (e.g. c_rehash links in /etc/ssl/certs) by canonical path.
+        let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        if seen.insert(canonical) {
+            added += load_pem_file_into(&path, roots);
+        }
+    }
+    added
+}
+
+fn build_root_store_with(
+    cert_file: Option<&std::ffi::OsStr>,
+    cert_dir: Option<&std::ffi::OsStr>,
+    system_bundles: &[&str],
+) -> rustls::RootCertStore {
+    let cert_file = cert_file.filter(|v| !v.is_empty());
+    let cert_dir = cert_dir.filter(|v| !v.is_empty());
+    if cert_file.is_some() || cert_dir.is_some() {
+        let mut roots = rustls::RootCertStore::empty();
+        if let Some(file) = cert_file {
+            let path = Path::new(file);
+            match read_pem_file_into(path, &mut roots) {
+                Ok(0) => eprintln!("mstar-server: SSL_CERT_FILE={} loaded no CA certificates", path.display()),
+                Ok(_) => {}
+                Err(err) => eprintln!("mstar-server: SSL_CERT_FILE={} could not be read: {err}", path.display()),
+            }
+        }
+        if let Some(dirs) = cert_dir {
+            let mut loaded = 0;
+            for dir in std::env::split_paths(dirs) {
+                if !dir.as_os_str().is_empty() {
+                    loaded += load_pem_dir_into(&dir, &mut roots);
+                }
+            }
+            if loaded == 0 {
+                eprintln!(
+                    "mstar-server: SSL_CERT_DIR={} loaded no CA certificates",
+                    Path::new(dirs).display()
+                );
+            }
+        }
+        return roots;
+    }
+    let mut roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
+    for bundle in system_bundles {
+        let path = Path::new(bundle);
+        if load_pem_file_into(path, &mut roots) > 0 {
+            break;
+        }
+    }
+    roots
+}
+
+/// Trust the bundled Mozilla roots plus the first available system CA bundle,
+/// or replace the default trust store with `SSL_CERT_FILE` / `SSL_CERT_DIR`
+/// when set (matching OpenSSL override semantics).
+fn build_root_store() -> rustls::RootCertStore {
+    build_root_store_with(
+        std::env::var_os("SSL_CERT_FILE").as_deref(),
+        std::env::var_os("SSL_CERT_DIR").as_deref(),
+        SYSTEM_CA_BUNDLES,
+    )
+}
+
 fn tls_config() -> Arc<rustls::ClientConfig> {
     static CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
     CONFIG
         .get_or_init(|| {
-            let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
+            let roots = build_root_store();
             let config = rustls::ClientConfig::builder_with_provider(
                 rustls::crypto::ring::default_provider().into(),
             )
@@ -1538,5 +1673,60 @@ mod tests {
         for fmt in ["mp3", "MP3", "flac", "opus", "aac", "ogg", "nonsense"] {
             assert!(!is_streamable_audio_format(fmt), "{fmt:?}");
         }
+    }
+
+    #[test]
+    fn custom_ca_pem_is_parsed_and_invalid_blocks_are_skipped() {
+        // Real self-signed EC P-256 test CA certificate (CN=mstar-test-ca).
+        const TEST_CA_PEM: &str = "\
+-----BEGIN CERTIFICATE-----\n\
+MIIBZDCCAQqgAwIBAgIUaZwRmKNg5QkrQmwcSVWt1TvR2dcwCgYIKoZIzj0EAwIw\n\
+GDEWMBQGA1UEAwwNbXN0YXItdGVzdC1jYTAeFw0yNjEyMDkyMzE5MTVaFw0zNjEy\n\
+MDYyMzE5MTVaMBgxFjAUBgNVBAMMDW1zdGFyLXRlc3QtY2EwWTATBgcqhkjOPQIB\n\
+BggqhkjOPQMBBwNCAAR6Sbbv1z561WXZz1IcHX3NHruXdLVLEug2DCg3mX9ZPhUy\n\
+mpjG4MhILbqiBKeGPwsq20YAzY9PknhYvdm/IK3NozIwMDAdBgNVHQ4EFgQUgIa5\n\
+efJtb+VXlyTjOSlZL8vQDVowDwYDVR0TAQH/BAUwAwEB/zAKBggqhkjOPQQDAgNI\n\
+ADBFAiEAmf9x3x0E8EMXZEWNN6L4RrNww2p39RlzYU0DlaGa524CIBq/lSSYgyBR\n\
+7w9ozkxO8JX5GatOn+8JNLVA6Yu9V5Hv\n\
+-----END CERTIFICATE-----\n";
+
+        let dir = std::env::temp_dir().join(format!("mstar-ca-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Valid cert with UTF-8 BOM + private key noise + bogus cert block: adds 1 real CA.
+        let bom_pem = format!(
+            "\u{feff}{TEST_CA_PEM}-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n\
+             -----BEGIN CERTIFICATE-----\nAQID\n-----END CERTIFICATE-----\n"
+        );
+        let cert_file = dir.join("ca.pem");
+        std::fs::write(&cert_file, &bom_pem).unwrap();
+        std::fs::write(dir.join("README.txt"), b"not a pem").unwrap();
+
+        let mut file_store = rustls::RootCertStore::empty();
+        assert_eq!(load_pem_file_into(&cert_file, &mut file_store), 1);
+        assert_eq!(file_store.len(), 1);
+
+        let mut dir_store = rustls::RootCertStore::empty();
+        assert_eq!(load_pem_dir_into(&dir, &mut dir_store), 1);
+        assert_eq!(dir_store.len(), 1);
+
+        // Concatenated PEM without trailing newline and mid-bundle UTF-8 BOM both parse cleanly.
+        let no_nl = TEST_CA_PEM.trim_end();
+        let concat_no_nl = format!("{no_nl}{TEST_CA_PEM}");
+        assert_eq!(parse_pem_certs(concat_no_nl.as_bytes()).len(), 2);
+        let concat_bom = format!("{no_nl}\u{feff}{TEST_CA_PEM}");
+        assert_eq!(parse_pem_certs(concat_bom.as_bytes()).len(), 2);
+
+        // Explicit SSL_CERT_FILE and SSL_CERT_DIR replace webpki-roots (OpenSSL override semantics).
+        let via_file = build_root_store_with(Some(cert_file.as_os_str()), None, &[]);
+        assert_eq!(via_file.len(), 1);
+        let via_dir = build_root_store_with(None, Some(dir.as_os_str()), &[]);
+        assert_eq!(via_dir.len(), 1);
+
+        // Default (neither env var set) trusts webpki-roots.
+        let default_store = build_root_store_with(None, None, &[]);
+        assert_eq!(default_store.len(), webpki_roots::TLS_SERVER_ROOTS.len());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

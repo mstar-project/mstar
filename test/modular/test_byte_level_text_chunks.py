@@ -8,8 +8,6 @@ what ``tokenizer.decode`` gives on the whole reply: special and added tokens
 (``<think>``, ``<|im_end|>`` under ``ignore_eos``) included.
 """
 
-import asyncio
-import json
 import random
 from types import SimpleNamespace
 
@@ -18,6 +16,7 @@ import torch
 
 from mstar.api_server.request_types import ResultChunk
 from mstar.model.utils import TextChunkDetokenizer
+from mstar.utils.utf8_stream import Utf8Stream, decode_joined
 
 tokenizers = pytest.importorskip("tokenizers")
 transformers = pytest.importorskip("transformers")
@@ -175,7 +174,7 @@ def test_cleanup_of_tokenization_spaces_keeps_decode(fast_tokenizer):
 
 
 # ----------------------------------------------------------------------
-# each model's postprocess, end to end through chat completions
+# each model's postprocess, end to end through Utf8Stream / decode_joined
 # ----------------------------------------------------------------------
 
 def _model(name, tokenizer):
@@ -213,46 +212,21 @@ def _chunks(model, ids, request_kwargs=None):
     ]
 
 
-class _BatchAPI:
-    def __init__(self, chunks):
-        self._chunks = chunks
-
-    def submission_key(self, request_id):
-        return request_id
-
-    async def iter_result_chunk_batches(self, request_id):
-        for c in self._chunks:
-            yield [c]
-
-
-def _sse_content(chunks):
-    from mstar.api_server.openai import reply
-    from mstar.api_server.openai.serving_chat import _stream_events
-
-    async def run():
-        return [f async for f in _stream_events(reply.reply_events(_BatchAPI(chunks), "r"), "m", "r")]
-
-    content = ""
-    for frame in asyncio.run(run()):
-        for line in frame.splitlines():
-            if line.startswith("data: ") and line != "data: [DONE]":
-                content += json.loads(line[6:])["choices"][0]["delta"].get("content") or ""
-    return content
+def _stream_decode(chunks):
+    stream = Utf8Stream()
+    return "".join(stream.feed(c.data) for c in chunks) + stream.flush()
 
 
 @pytest.mark.parametrize(("name", "kind"), MODELS)
 def test_a_split_character_comes_through_chat_whole(name, kind, request):
-    pytest.importorskip("fastapi")
-    from mstar.api_server.openai.serving_chat import _build_response
-
     tok = request.getfixturevalue(f"{kind}_tokenizer")
     model = _model(name, tok)
     ids = _ids(tok, REPLY + "<|im_end|>")
     chunks = _chunks(model, ids)
     expected = tok.decode(ids[:-1])
     assert "\ufffd" not in expected
-    assert _sse_content(chunks) == expected
-    assert _build_response("m", "r", chunks, 24000)["choices"][0]["message"]["content"] == expected
+    assert _stream_decode(chunks) == expected
+    assert decode_joined(c.data for c in chunks) == expected
 
 
 @pytest.mark.parametrize(("name", "kind"), MODELS)
