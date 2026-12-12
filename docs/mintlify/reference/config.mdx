@@ -153,7 +153,7 @@ AITER's chunked prefill builds its schedule on the host, so a captured GDN prefi
 
 - The nodes compute in bf16, and K = V = 128.
 - The GPU is gfx942 or gfx950, and AITER's own check lets FlyDSL's prepare serve there.
-- AITER is 0.1.25, whose stages the schedule was checked against, both as the installed distribution and as the package Python imports (that distribution's own copy). As a known limit, an editable install of AITER, once built at 0.1.25, passes this check whatever revision its checkout later moves to, since `aiter/_version.py` changes only when it is rebuilt.
+- The AITER package Python imports records release `0.1.25` in `aiter/_version.py`. A built source tree can pass this check without distribution metadata. If `amd-aiter` is installed, its public version must match and the imported package must be its own copy. An editable install can still pass after you switch revisions because only a rebuild updates `aiter/_version.py`.
 - The bucket has no more rows than the recurrent pool has slots.
 - Its v stays under the `2**31` elements FlyDSL's prepare takes: fewer than 524288 tokens at 32 value heads of 128 on a rank.
 </Accordion>
