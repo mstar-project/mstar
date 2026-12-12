@@ -130,31 +130,41 @@ def test_flashinfer_replans_only_after_its_schedule_copy(monkeypatch, plan_event
     ]
 
 
-def test_bagel_vit_attend_cuda(monkeypatch, plan_events):
+@pytest.fixture
+def vit_flashinfer(monkeypatch, plan_events):
     from mstar.model.bagel.components import vit_encoder
-    from mstar.model.bagel.config import BagelViTConfig
 
     monkeypatch.setattr("mstar.platforms.resolve_platform", CudaPlatform)
-    cfg = BagelViTConfig(hidden_size=288, num_attention_heads=4, num_hidden_layers=1)
-    attn = vit_encoder.BagelViTAttention(cfg, layer=0)
-    q = torch.randn(5, 4, 72, dtype=torch.bfloat16).as_subclass(_CudaTensor)
-    # Shape is available, but a readback of the device offsets raises.
-    device_cu = torch.empty(3, dtype=torch.int32, device="meta")
-    host_cu = torch.tensor([0, 2, 5], dtype=torch.int32)
-    plans = []
+    monkeypatch.setattr(vit_encoder, "_FLASH_ATTN_AVAILABLE", False)
+    calls = types.SimpleNamespace(plans=[], runs=[])
 
     class FlashInfer:
         def __init__(self, workspace, layout, backend):
             assert backend == "auto"
 
         def plan(self, cu_q, cu_k, hq, hk, dim, **kwargs):
-            plans.append((cu_q.tolist(), cu_k.tolist(), hq, hk, dim, kwargs["sm_scale"]))
+            self.layout = cu_q.tolist()
+            calls.plans.append((self.layout, cu_k.tolist(), hq, hk, dim, kwargs["sm_scale"]))
 
         def run(self, q, k, v):
+            calls.runs.append(self.layout)
             return q + 1
 
     fake_fi = types.SimpleNamespace(BatchPrefillWithRaggedKVCacheWrapper=FlashInfer)
     monkeypatch.setitem(sys.modules, "flashinfer", fake_fi)
+    return calls
+
+
+def test_bagel_vit_attend_cuda(monkeypatch, vit_flashinfer):
+    from mstar.model.bagel.components import vit_encoder
+    from mstar.model.bagel.config import BagelViTConfig
+
+    cfg = BagelViTConfig(hidden_size=288, num_attention_heads=4, num_hidden_layers=1)
+    attn = vit_encoder.BagelViTAttention(cfg, layer=0)
+    q = torch.randn(5, 4, 72, dtype=torch.bfloat16).as_subclass(_CudaTensor)
+    # Shape is available, but a readback of the device offsets raises.
+    device_cu = torch.empty(3, dtype=torch.int32, device="meta")
+    host_cu = torch.tensor([0, 2, 5], dtype=torch.int32)
 
     def flash(q, k, v, **kwargs):
         assert kwargs["cu_seqlens_q"] is kwargs["cu_seqlens_k"] is device_cu
@@ -167,17 +177,50 @@ def test_bagel_vit_attend_cuda(monkeypatch, plan_events):
     monkeypatch.setattr(vit_encoder, "_FLASH_ATTN_AVAILABLE", False)
     single = attn.attend(q, q, q, device_cu[:2], 5)
     assert torch.equal(single, vit_encoder._sdpa_varlen(q, q, q, device_cu[:2], False, None))
-    assert not plans
+    assert not vit_flashinfer.plans
 
     for _ in range(2):
         out = attn.attend(q, q, q, device_cu, 3, scale=0.125, cu_seqlens_cpu=host_cu)
         assert torch.equal(out, q + 1)
-    assert plans == [([0, 2, 5], [0, 2, 5], 4, 4, 128, 0.125)]
+    assert vit_flashinfer.plans == [([0, 2, 5], [0, 2, 5], 4, 4, 128, 0.125)]
 
     va._varlen_attention.reset()
     monkeypatch.setitem(sys.modules, "flashinfer", None)
     expected = vit_encoder._sdpa_varlen(q, q, q, host_cu, False, None)
     assert torch.equal(attn.attend(q, q, q, host_cu, 3), expected)
+
+
+@torch.inference_mode()
+def test_bagel_vit_batched_host_layout(vit_flashinfer):
+    from mstar.model.bagel.components.vit_encoder import BagelVisionModel
+    from mstar.model.bagel.config import BagelViTConfig
+    from mstar.model.bagel.submodules import ViTEncoderSubmodule
+    from mstar.model.submodule_base import ModelInputsFromEngine, NodeInputs
+
+    # BAGEL drops the last SigLIP layer, leaving two here.
+    cfg = BagelViTConfig(
+        hidden_size=64, num_attention_heads=1, intermediate_size=64, num_hidden_layers=3, patch_size=2, image_size=8,
+    )
+    vit = BagelVisionModel(cfg).bfloat16()
+    vit.vision_model.embeddings.convert_conv2d_to_linear(cfg)
+    sub = ViTEncoderSubmodule(vit, torch.nn.Identity(), torch.nn.Embedding(16, 64), 2, 4)
+    engine = ModelInputsFromEngine(request_ids=["a", "b"], per_request_info={})
+
+    def image(n):
+        return NodeInputs(
+            tensor_inputs={"packed_pixel_values": torch.randn(n, 12), "packed_position_ids": torch.arange(n)},
+            kwargs={"_num_tokens_per_image_cpu": [n]},
+        )
+
+    for split in (2, 3, 2):
+        batch = sub.preprocess("prefill_vit", engine, [image(split), image(5 - split)])
+        batch["cu_seqlens"] = torch.empty(3, dtype=torch.int32, device="meta")
+        batch["packed_pixel_values"] = batch["packed_pixel_values"].as_subclass(_CudaTensor)
+        sub.forward_batched("prefill_vit", engine, **batch)
+
+    first, second = [0, 2, 5], [0, 3, 5]
+    assert vit_flashinfer.runs == [first, first, second, second, first, first]
+    assert [plan[0] for plan in vit_flashinfer.plans] == [first, second]
 
 
 @pytest.mark.parametrize("flash_attn", [False, True])
