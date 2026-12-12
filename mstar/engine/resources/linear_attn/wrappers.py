@@ -485,10 +485,10 @@ class GDNDecodeWrapper(GDNWrapper):
 
 
 # A rejected token's raw gate inputs in the verify rerun: the decay exp(-exp(A_log) softplus(a + dt_bias)) goes to 1
-# and the rate sigmoid(b) to 0, so the state passes through the token unchanged. Finite, since -inf gives NaN once
-# rows x value heads pass 128: there FlashInfer 0.7.2's gated_delta_rule_mtp runs its warp-specialized kernel, whose
-# softplus is branchless (0 x -inf), where the inline kernel below that branches. test_gdn_verify_device's wide-batch
-# rerun and its all-closed-gates case run that kernel.
+# and the rate sigmoid(b) to 0, so the state passes through the token unchanged. Finite, since -inf gives NaN in a
+# softplus that doesn't branch (0 x -inf): FlashInfer 0.7.2's warp-specialized gated_delta_rule_mtp kernel, which runs
+# once rows x value heads pass 128, had one. 0.7.6.post1's branches, as the inline kernel below 128 does.
+# test_gdn_verify_device's wide-batch rerun and its all-closed-gates case run the warp-specialized kernel.
 CLOSED_GATE = -1e4
 
 

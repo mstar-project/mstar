@@ -3,7 +3,7 @@ images; this serves text in, text out.
 
 24 stored decoder layers, the middle 12 run three times a token, 48 visits in all (see `config`).
 Dense weights run in bf16; the checkpoint's NVFP4 and MXFP8 routed experts stay packed in their native
-formats (`weight_loader`, `FusedExperts`).
+formats and quantize their activations as the checkpoint requires (`weight_loader`, `Inkling2Experts`).
 
 State, per request:
 
@@ -52,20 +52,20 @@ from mstar.model.inkling2.config import (
 )
 from mstar.model.keys import MIXED
 from mstar.model.multimodal import PromptPart, messages_from_parts
-from mstar.model.multimodal_decoder import DeclaredDecoderModel
+from mstar.model.multimodal_decoder import MultimodalDecoderModel
 from mstar.model.submodule_base import ChunkingPolicy, NodeSubmodule
 from mstar.utils.fast_tokenize import encode_ids
 
 logger = logging.getLogger(__name__)
 
 # fp32 in the reference, and fp32 here: the attention residuals' queries and the message queries (fp32 in
-# the checkpoint), the routers, and the message gates' output projections, which take an fp32 input; and the
+# the checkpoint), and the message gates' output projections, which take an fp32 input; and the
 # decode convolutions' folded taps (`StaticConv.finalize`), which the prompt steps compute in fp32
-_FP32_MODULES = ("*.attention_input", "*.mlp_input", "*.final_input", "*.message_input", "*.router",
+_FP32_MODULES = ("*.attention_input", "*.mlp_input", "*.final_input", "*.message_input",
                  "*.forget_proj", "*.gain_proj", "*.folded")
 
 
-class Inkling2Model(DeclaredDecoderModel):
+class Inkling2Model(MultimodalDecoderModel):
     NAME = "Inkling 2"
     METADATA_FILES = (
         "config.json",
@@ -73,6 +73,7 @@ class Inkling2Model(DeclaredDecoderModel):
         "tokenizer.json",
         "special_tokens_map.json",
         "chat_template.jinja",
+        "hf_quant_config.json",
     )
 
     def __init__(self, model_path_hf: str, cache_dir: str | None = None, **kwargs: Any):
@@ -118,7 +119,7 @@ class Inkling2Model(DeclaredDecoderModel):
             ),
             Sampler(
                 SAMPLER, nodes={"LLM"}, vocab_size=c.unpadded_vocab_size, penalty=True,
-                min_p=self._sampler_spec(c.unpadded_vocab_size).enable_min_p,
+                min_p=bool(self.sampling_defaults.get("min_p")),
             ),
         ]
 
@@ -215,12 +216,15 @@ class Inkling2Model(DeclaredDecoderModel):
         c = self.config
         weights_dir = self._resolve_weights()
         expert_formats = detect_expert_formats(weights_dir)
+        from mstar.model.inkling2.components.experts import check_device
+
+        check_device(device)  # before the checkpoint loads
         model = self._build(lambda: Inkling2ForCausalLM(c, expert_formats=expert_formats), precision, device, "model")
         load_inkling2_weights(model, weights_dir, device=device)
+        for layer in model.model.layers:
+            layer.experts.finalize()
         from mstar.model.inkling2.components.language_model import StaticConv
 
-        for layer in model.model.layers:
-            layer.router.finalize_weights()
         for module in model.modules():
             if isinstance(module, StaticConv):
                 module.finalize()

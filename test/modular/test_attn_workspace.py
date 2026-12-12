@@ -1,8 +1,9 @@
 """A FlashInfer workspace grows to what a plan asks for, until a graph can hold its address.
 
 The planner stands in for FlashInfer's: it takes its allocations off the buffer it was handed
-and reports a short one in the words of AlignedAllocator. The GPU tests at the bottom run the
-real one, which is what keeps `workspace._OVERFLOW` honest for a new FlashInfer."""
+and reports a short one in the words of AlignedAllocator. The GPU tests at the bottom run
+FlashInfer's own planners, fa2 for every wrapper but MLA's, which plans on auto. They are what
+keeps `workspace`'s reading of those planners' reports honest for a new FlashInfer."""
 
 from __future__ import annotations
 
@@ -496,9 +497,10 @@ def test_flashinfers_overflow_reads_as_the_bytes_it_needs():
     per_segment = TOKENS // SEGMENTS
     cu = torch.arange(SEGMENTS + 1, dtype=torch.int32) * per_segment
     lens = torch.full((SEGMENTS,), per_segment, dtype=torch.int32)
+    # the fa2 module's arguments as FlashInfer's own caller passes them, defaults included
     need, _ = module.workspace_size(
         workspace.tensor, cu, cu, lens, TOKENS, SEGMENTS, HEADS, HEADS, 1, True, HEAD_DIM, HEAD_DIM,
-        False, -1, -1, False, 0, 0,
+        False, -1, -1, False, 0, 0, False,
     )
     # at least what FlashInfer's own query says, and less than a MiB over it
     assert need <= workspace.tensor.numel() < need + MIB
@@ -545,7 +547,7 @@ def test_a_grown_workspace_attends_as_a_roomy_one_and_a_graph_replays_it():
 def test_a_captured_paged_wrapper_grows_on_its_first_plan_and_its_later_plans_go_direct(monkeypatch):
     pytest.importorskip("flashinfer")
     # the direct path reads the workspace off the planner arguments, whatever the installed version
-    monkeypatch.setattr(wrappers_mod, "_direct_plan_supported", lambda: True)
+    monkeypatch.setattr(wrappers_mod, "_direct_plan_supported", lambda wrapper: True)
     workspace = _small_workspace()
     # a kv length that takes the split path; a one-row bucket of 4096 tokens at 24 heads wants tens of MiB
     wrapper = FlashInferPrefillWrapper(

@@ -11,10 +11,8 @@ Each loader runs with ``soundfile`` when it is installed and with a standard
 library stand-in otherwise (``soundfile`` is the optional ``audio`` extra).
 """
 
-import io
 import math
 import sys
-import tempfile
 import types
 import wave
 from pathlib import Path
@@ -25,6 +23,7 @@ import torch
 import torchaudio
 
 from mstar.api_server import media_io
+from mstar.api_server.openai.audio_windows import WindowPlanner
 
 COMMON_RATES = (8000, 11025, 16000, 22050, 24000, 32000, 44100, 48000, 88200, 96000, 192000)
 PULL_DOWN_RATES = (44056, 47952, 48048)
@@ -187,92 +186,44 @@ def test_common_rates_still_decode(load, target, rate, sf, tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# /v1/audio/transcriptions: an upload over the model's clip length is decoded
-# (and resampled) by the route itself
+# WindowPlanner: uploads over a model's clip length are decoded (and
+# resampled) to cut windows before submission
 # ---------------------------------------------------------------------------
 
-class _StubAPI:
-    def __init__(self):
-        self.model_name = "whisper_large"
-        self.model = None
-        self.upload_dir = Path(tempfile.mkdtemp())
-        self.submits: list = []
 
-    def submit_request(self, **kw):
-        self.submits.append(kw)
-        return kw["request_id"]
-
-    async def collect_results(self, request_id, raw_request=None):
-        return []
-
-    async def iter_result_chunks(self, request_id):
-        return
-        yield
-
-    def release_request(self, request_id):
-        pass
+def test_window_planner_refuses_a_coprime_rate_before_resampling(sf, no_resample, tmp_path):
+    path = _clip(sf, tmp_path / "long.wav", BAD_RATE, seconds=31.0)
+    planner = WindowPlanner(path, 30.0, tmp_path)
+    try:
+        with pytest.raises(ValueError, match=f"unsupported sample rate {BAD_RATE} Hz"):
+            planner.prepare()
+    finally:
+        planner.cleanup()
+    assert list(tmp_path.iterdir()) == []
 
 
-@pytest.fixture
-def client_and_stub(monkeypatch):
-    pytest.importorskip("fastapi")
-    pytest.importorskip("httpx")
-    from fastapi import FastAPI
-    from fastapi.testclient import TestClient
-
-    import mstar.api_server
-
-    fake_ep = types.ModuleType("mstar.api_server.entrypoint")
-    stub = fake_ep.api_server = _StubAPI()
-    monkeypatch.setitem(sys.modules, "mstar.api_server.entrypoint", fake_ep)
-    monkeypatch.setattr(mstar.api_server, "entrypoint", fake_ep, raising=False)
-    from mstar.api_server.openai.router import router
-
-    app = FastAPI()
-    app.include_router(router)
-    return TestClient(app), stub
-
-
-def _long_upload(sf, tmp_path: Path, rate: int) -> bytes:
-    # longer than Whisper's 30 s clip, so the route decodes it to cut windows
-    return Path(_clip(sf, tmp_path / "long.wav", rate, seconds=31.0)).read_bytes()
-
-
-@pytest.mark.parametrize("stream", [False, True])
-def test_transcription_upload_at_a_coprime_rate_is_a_400(stream, sf, no_resample, client_and_stub, tmp_path):
-    client, stub = client_and_stub
-    data = {"model": "whisper_large", "stream": "true" if stream else "false"}
-    files = {"file": ("odd.wav", io.BytesIO(_long_upload(sf, tmp_path, BAD_RATE)), "audio/wav")}
-    r = client.post("/v1/audio/transcriptions", data=data, files=files)
-    assert r.status_code == 400, r.text
-    assert f"unsupported sample rate {BAD_RATE} Hz" in r.text
-    assert stub.submits == []
-    assert list(stub.upload_dir.iterdir()) == []
-
-
-@pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("error", [RuntimeError, ImportError])
-def test_transcription_upload_that_fails_to_decode_is_removed(
-    stream, error, sf, client_and_stub, tmp_path, monkeypatch,
-):
-    # header readable, body not: soundfile's read raises and the torchcodec
-    # fallback raises something other than ValueError
+def test_window_planner_removes_upload_on_decode_error(error, sf, tmp_path, monkeypatch):
     def broken(path, sample_rate, max_seconds):
         raise error("corrupt stream")
 
     monkeypatch.setattr(media_io, "decode_audio", broken)
-    client, stub = client_and_stub
-    data = {"model": "whisper_large", "stream": "true" if stream else "false"}
-    files = {"file": ("corrupt.wav", io.BytesIO(_long_upload(sf, tmp_path, 44100)), "audio/wav")}
-    r = client.post("/v1/audio/transcriptions", data=data, files=files)
-    assert r.status_code == 500, r.text
-    assert stub.submits == []
-    assert list(stub.upload_dir.iterdir()) == []
+    path = _clip(sf, tmp_path / "corrupt.wav", 44100, seconds=31.0)
+    planner = WindowPlanner(path, 30.0, tmp_path)
+    try:
+        with pytest.raises(error, match="corrupt stream"):
+            planner.prepare()
+    finally:
+        planner.cleanup()
+    assert list(tmp_path.iterdir()) == []
 
 
-def test_transcription_upload_at_a_common_rate_is_windowed(sf, client_and_stub, tmp_path):
-    client, stub = client_and_stub
-    files = {"file": ("long.wav", io.BytesIO(_long_upload(sf, tmp_path, 44100)), "audio/wav")}
-    r = client.post("/v1/audio/transcriptions", data={"model": "whisper_large"}, files=files)
-    assert r.status_code == 200, r.text
-    assert len(stub.submits) == 2
+def test_window_planner_cuts_a_common_rate_upload_into_windows(sf, tmp_path):
+    path = _clip(sf, tmp_path / "long.wav", 44100, seconds=31.0)
+    planner = WindowPlanner(path, 30.0, tmp_path)
+    try:
+        windows = planner.fixed()
+        assert len(windows) == 2
+    finally:
+        planner.cleanup()
+    assert list(tmp_path.iterdir()) == []

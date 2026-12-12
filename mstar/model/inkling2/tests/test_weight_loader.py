@@ -1,5 +1,10 @@
-"""Inkling 2's weight loader on a small checkpoint spread over two files: the attention projections into their
-fused weights' shards, an expert whose tensors sit in different files, and every shard required."""
+"""Inkling 2's weight loader. On a small checkpoint spread over two files: the attention projections into their fused
+weights' shards, experts whose codes and scales sit in different files, and every shard required. On a mixed NVFP4 /
+MXFP8 checkpoint: the formats `detect_expert_formats` finds, what it and the loader refuse, and the experts and their
+routers loaded as the checkpoint stores them. The models are built from the formats discovery finds, as
+`Inkling2DecoderLayer` builds its experts."""
+
+import json
 
 import pytest
 import torch
@@ -7,11 +12,32 @@ from safetensors.torch import save_file
 from torch import nn
 
 from mstar.model.components.linear import FusedColumnLinear
-from mstar.model.components.moe import FusedExperts
-from mstar.model.inkling2.weight_loader import detect_expert_formats, load_inkling2_weights
+from mstar.model.inkling2.components.experts import Inkling2Experts
+from mstar.model.inkling2.weight_loader import (
+    EXPERT_RECIPES,
+    QUANT_CONFIG,
+    detect_expert_formats,
+    load_inkling2_weights,
+)
 
-H, Q, KV, HEADS, REL, E, INTER = 64, 32, 16, 4, 8, 2, 32
+# H and INTER: the smallest experts the kernels take (`nvfp4_mxfp8.check_expert_shapes`)
+H, Q, KV, HEADS, REL, E, INTER, RANK = 256, 32, 16, 4, 8, 2, 128, 8
 PREFIX = "model.llm.layers.0."
+# each `Inkling2Experts` parameter's tensor under ``model.llm.layers.N.mlp.``
+_CHECKPOINT_NAMES = {
+    "gate_weight": "gate.weight", "gate_bias": "gate.bias",
+    "gate_up_proj": "experts.w13_weight", "gate_up_scale": "experts.w13_weight_scale",
+    "gate_up_amax": "experts.w13_weight_amax", "gate_up_denominator": "experts.w13_weight_outer_scale_denominator",
+    "down_proj": "experts.w2_weight", "down_scale": "experts.w2_weight_scale",
+    "down_amax": "experts.w2_weight_amax", "down_denominator": "experts.w2_weight_outer_scale_denominator",
+}
+
+
+def _discovered_experts(path, layers: int) -> list[Inkling2Experts]:
+    """Each layer's experts in the format `detect_expert_formats` finds in the checkpoint under ``path``."""
+    formats = detect_expert_formats(path)
+    return [Inkling2Experts(num_experts=E, hidden_size=H, intermediate_size=INTER, top_k=2, route_scale=2.0,
+                            softcaps=(4.0, 25.0), weight_format=formats[layer]) for layer in range(layers)]
 
 
 class _Attn(nn.Module):
@@ -21,56 +47,103 @@ class _Attn(nn.Module):
         self.kv_proj = FusedColumnLinear(H, {"k": KV, "v": KV})
 
 
-class _Experts(nn.Module):
-    def __init__(self):
-        super().__init__()
-        self.gate_up_proj = nn.Parameter(torch.zeros(E, 2 * INTER, H))
-        self.down_proj = nn.Parameter(torch.zeros(E, H, INTER))
-
-
 class _Layer(nn.Module):
-    def __init__(self):
+    def __init__(self, experts: Inkling2Experts):
         super().__init__()
         self.attn = _Attn()
-        self.experts = _Experts()
+        self.experts = experts
 
 
 class _Model(nn.Module):
-    """The parameters the test's tensors fill, at the paths `_param_name` names."""
+    """The parameters the two-file checkpoint's tensors fill, at the paths `_param_name` names."""
 
-    def __init__(self):
+    def __init__(self, path):
         super().__init__()
         self.model = nn.Module()
-        self.model.layers = nn.ModuleList([_Layer()])
+        self.model.layers = nn.ModuleList([_Layer(experts) for experts in _discovered_experts(path, 1)])
 
 
-def _mxfp8(rows: int, cols: int, value: float):
-    """An MXFP8 expert tensor of ``value`` everywhere: e4m3 codes, one E8M0 power of two per 32 values."""
-    weight = torch.full((E, rows, cols), value).to(torch.float8_e4m3fn)
-    scale = torch.full((E, rows, cols // 32), 127, dtype=torch.uint8)  # 2 ** 0
-    return weight, scale
+class _ExpertsOnlyModel(nn.Module):
+    def __init__(self, path, layers: int = 2):
+        super().__init__()
+        self.model = nn.Module()
+        self.model.layers = nn.ModuleList()
+        for experts in _discovered_experts(path, layers):
+            layer = nn.Module()
+            layer.experts = experts
+            self.model.layers.append(layer)
+
+
+def _experts(fmt: str, layer: int, seed: int) -> dict[str, torch.Tensor]:
+    """One layer's checkpoint tensors in ``fmt``: random codes and scales, and the router's bf16 weight and fp32
+    bias."""
+    g = torch.Generator().manual_seed(seed)
+    p = f"model.llm.layers.{layer}.mlp."
+    out = {f"{p}gate.weight": torch.randn(E, H, generator=g).to(torch.bfloat16),
+           f"{p}gate.bias": torch.randn(E, generator=g) * 0.1}
+    for which, (rows, cols) in (("w13", (2 * INTER, H)), ("w2", (H, INTER))):
+        w = f"{p}experts.{which}_weight"
+        if fmt == "nvfp4":
+            out[w] = torch.randint(0, 256, (E, rows, cols // 2), dtype=torch.uint8, generator=g)
+            out[w + "_scale"] = (torch.rand((E, rows, cols // 16), generator=g) * 2.0 + 0.25).to(torch.float8_e4m3fn)
+            out[w + "_amax"] = torch.rand((E,), generator=g) * 4.0 + 0.5
+            out[w + "_outer_scale_denominator"] = torch.full((1,), 6.0 * 448.0)
+        else:
+            out[w] = (torch.randn((E, rows, cols), generator=g) * 0.5).to(torch.float8_e4m3fn)
+            out[w + "_scale"] = torch.randint(118, 130, (E, rows, cols // 32), dtype=torch.uint8, generator=g)
+    return out
+
+
+def _quant_config(path, recipes: dict[int, str], tamper: tuple[str, object] | None = None) -> None:
+    """An ``hf_quant_config.json`` with one parameter group per format, as the checkpoint has."""
+    groups = []
+    for fmt in sorted(set(recipes.values())):
+        group = {"compute_dtype": fmt, "tensors": [
+            f"model.llm.layers.{layer}.mlp.experts.{which}_weight"
+            for layer, f in recipes.items() if f == fmt for which in ("w13", "w2")
+        ]}
+        group |= json.loads(json.dumps(EXPERT_RECIPES[fmt]))
+        if fmt == "mxfp8":
+            group["weight_block_shape"] = [32, 32]
+        if tamper is not None:
+            key, value = tamper
+            if key == "scale_selection_rule" and fmt == "nvfp4":
+                group["required_activation_quantization"][key] = value
+            elif key in group and key != "required_activation_quantization":
+                group[key] = value
+            elif key == "required_activation_quantization":
+                group[key] = value
+        groups.append(group)
+    (path / QUANT_CONFIG).write_text(json.dumps({"model": {"parameter_groups": groups}, "quant_method": "inkling2"}))
 
 
 def _checkpoint(tmp_path, drop: str | None = None):
     torch.manual_seed(0)
     proj = {"wq_du": Q, "wr_du": REL, "attn_sink_proj": HEADS, "gate_attn": Q, "wk_dv": KV, "wv_dv": KV}
     tensors = {f"{PREFIX}attn.{name}.weight": torch.randn(rows, H) for name, rows in proj.items()}
-    w13, s13 = _mxfp8(2 * INTER, H, 0.5)
-    w2, s2 = _mxfp8(H, INTER, 0.25)
-    tensors |= {f"{PREFIX}mlp.experts.w13_weight": w13, f"{PREFIX}mlp.experts.w13_weight_scale": s13,
-                f"{PREFIX}mlp.experts.w2_weight": w2, f"{PREFIX}mlp.experts.w2_weight_scale": s2}
+    tensors |= _experts("mxfp8", 0, seed=1)
     if drop:
         tensors.pop(f"{PREFIX}attn.{drop}.weight")
     # every other tensor in the second file: an expert's codes and its scales apart
     keys = sorted(tensors)
     save_file({k: tensors[k] for k in keys[::2]}, str(tmp_path / "model-00001-of-00002.safetensors"))
     save_file({k: tensors[k] for k in keys[1::2]}, str(tmp_path / "model-00002-of-00002.safetensors"))
+    _quant_config(tmp_path, {0: "mxfp8"})
     return tensors
+
+
+def _assert_experts_are_the_checkpoints(model: nn.Module, tensors: dict[str, torch.Tensor]) -> None:
+    """Every expert parameter holds its checkpoint tensor bit for bit, in its dtype and layout:
+    `Inkling2Experts.finalize` lays them out for the GEMMs."""
+    for layer, module in enumerate(model.model.layers):
+        for name, param in module.experts.named_parameters():
+            want = tensors[f"model.llm.layers.{layer}.mlp.{_CHECKPOINT_NAMES[name]}"]
+            assert param.dtype == want.dtype and torch.equal(param.view(torch.uint8), want.view(torch.uint8)), name
 
 
 def test_a_checkpoint_in_two_files_fills_the_fused_shards_and_the_experts(tmp_path):
     tensors = _checkpoint(tmp_path)
-    model = _Model()
+    model = _Model(tmp_path)
     filled = load_inkling2_weights(model, tmp_path)
     attn = model.model.layers[0].attn
     want_query = torch.cat([tensors[f"{PREFIX}attn.{n}.weight"] for n in ("wq_du", "wr_du", "attn_sink_proj",
@@ -78,15 +151,14 @@ def test_a_checkpoint_in_two_files_fills_the_fused_shards_and_the_experts(tmp_pa
     torch.testing.assert_close(attn.query_proj.weight.data, want_query)
     want_kv = torch.cat([tensors[f"{PREFIX}attn.{n}.weight"] for n in ("wk_dv", "wv_dv")])
     torch.testing.assert_close(attn.kv_proj.weight.data, want_kv)
-    experts = model.model.layers[0].experts
-    assert torch.all(experts.gate_up_proj == 0.5) and torch.all(experts.down_proj == 0.25)
+    _assert_experts_are_the_checkpoints(model, tensors)
     assert "model.layers.0.attn.query_proj.weight:sink" in filled
 
 
 def test_a_missing_shard_is_an_error(tmp_path):
     _checkpoint(tmp_path, drop="attn_sink_proj")
     with pytest.raises(ValueError, match="query_proj.weight:sink"):
-        load_inkling2_weights(_Model(), tmp_path)
+        load_inkling2_weights(_Model(tmp_path), tmp_path)
 
 
 def test_a_tensor_in_two_files_is_an_error(tmp_path):
@@ -94,74 +166,53 @@ def test_a_tensor_in_two_files_is_an_error(tmp_path):
     key = sorted(tensors)[0]
     save_file({key: tensors[key]}, str(tmp_path / "model-extra.safetensors"))
     with pytest.raises(ValueError, match="in two checkpoint files"):
-        load_inkling2_weights(_Model(), tmp_path)
+        load_inkling2_weights(_Model(tmp_path), tmp_path)
 
 
-def _nvfp4_tensors(rows: int, cols: int, seed: int):
-    g = torch.Generator().manual_seed(seed)
-    weight = torch.randint(0, 256, (E, rows, cols // 2), dtype=torch.uint8, generator=g)
-    scale = (torch.rand((E, rows, cols // 16), generator=g) * 2.0 + 0.25).to(torch.float8_e4m3fn)
-    amax = torch.rand((E,), generator=g) * 4.0 + 0.5
-    denom = torch.full((E,), 6.0 * 448.0, dtype=torch.float32)
-    return weight, scale, amax, denom
+def _mixed_checkpoint(tmp_path, extra: dict[str, torch.Tensor] | None = None) -> dict[str, torch.Tensor]:
+    """Layer 0's experts NVFP4, layer 1's MXFP8 (and ``extra``), in one file."""
+    tensors = _experts("nvfp4", 0, seed=1) | _experts("mxfp8", 1, seed=2) | (extra or {})
+    save_file(tensors, str(tmp_path / "model.safetensors"))
+    return tensors
 
 
-def _mixed_expert_checkpoint(tmp_path):
-    g = torch.Generator().manual_seed(7)
-    w13_4, s13_4, a13_4, d13_4 = _nvfp4_tensors(2 * INTER, H, 1)
-    w2_4, s2_4, a2_4, d2_4 = _nvfp4_tensors(H, INTER, 2)
-    w13_8 = (torch.randn((E, 2 * INTER, H), generator=g) * 0.5).to(torch.float8_e4m3fn)
-    s13_8 = torch.randint(123, 130, (E, 2 * INTER, H // 32), dtype=torch.uint8, generator=g)
-    w2_8 = (torch.randn((E, H, INTER), generator=g) * 0.5).to(torch.float8_e4m3fn)
-    s2_8 = torch.randint(123, 130, (E, H, INTER // 32), dtype=torch.uint8, generator=g)
-    tensors = {
-        "model.llm.layers.0.mlp.experts.w13_weight": w13_4,
-        "model.llm.layers.0.mlp.experts.w13_weight_scale": s13_4,
-        "model.llm.layers.0.mlp.experts.w13_weight_amax": a13_4,
-        "model.llm.layers.0.mlp.experts.w13_weight_outer_scale_denominator": d13_4,
-        "model.llm.layers.0.mlp.experts.w2_weight": w2_4,
-        "model.llm.layers.0.mlp.experts.w2_weight_scale": s2_4,
-        "model.llm.layers.0.mlp.experts.w2_weight_amax": a2_4,
-        "model.llm.layers.0.mlp.experts.w2_weight_outer_scale_denominator": d2_4,
-        "model.llm.layers.1.mlp.experts.w13_weight": w13_8,
-        "model.llm.layers.1.mlp.experts.w13_weight_scale": s13_8,
-        "model.llm.layers.1.mlp.experts.w2_weight": w2_8,
-        "model.llm.layers.1.mlp.experts.w2_weight_scale": s2_8,
-    }
-    keys = sorted(tensors)
-    save_file({k: tensors[k] for k in keys[::2]}, str(tmp_path / "model-00001-of-00002.safetensors"))
-    save_file({k: tensors[k] for k in keys[1::2]}, str(tmp_path / "model-00002-of-00002.safetensors"))
+def test_detect_expert_formats_and_the_experts_load_as_the_checkpoint_stores_them(tmp_path):
+    tensors = _mixed_checkpoint(tmp_path)
+    _quant_config(tmp_path, {0: "nvfp4", 1: "mxfp8"})
+    assert detect_expert_formats(tmp_path) == {0: "nvfp4", 1: "mxfp8"}
+    model = _ExpertsOnlyModel(tmp_path)
+    load_inkling2_weights(model, tmp_path)
+    _assert_experts_are_the_checkpoints(model, tensors)
 
 
-class _ExpertsOnlyModel(nn.Module):
-    def __init__(self, formats: dict[int, str]):
-        super().__init__()
-        self.model = nn.Module()
-        layers = []
-        for i in range(2):
-            layer = nn.Module()
-            layer.experts = FusedExperts(
-                num_experts=E, hidden_size=H, intermediate_size=INTER,
-                softcaps=(4.0, 25.0), weight_format=formats.get(i),
-            )
-            layers.append(layer)
-        self.model.layers = nn.ModuleList(layers)
-
-
-def test_detect_expert_formats_and_packed_load_match_dequantized(tmp_path):
-    _mixed_expert_checkpoint(tmp_path)
-    formats = detect_expert_formats(tmp_path)
-    assert formats == {0: "nvfp4", 1: "mxfp8"}
-
-    packed = _ExpertsOnlyModel(formats)
-    bf16 = _ExpertsOnlyModel({}).to(torch.bfloat16)
-    load_inkling2_weights(packed, tmp_path)
-    load_inkling2_weights(bf16, tmp_path)
-
-    x = torch.randn(4, H, dtype=torch.bfloat16)
-    ids = torch.tensor([[0, 1], [1, 0], [0, 1], [1, 0]], dtype=torch.int64)
-    weights = torch.tensor([[0.6, 0.4], [0.3, 0.7], [0.5, 0.5], [0.2, 0.8]], dtype=torch.float32)
-    for i in range(2):
-        got = packed.model.layers[i].experts(x, weights, ids)
-        want = bf16.model.layers[i].experts(x, weights, ids)
-        torch.testing.assert_close(got, want, rtol=0, atol=0)
+def test_detect_and_the_loader_refuse_what_the_kernels_do_not_implement(tmp_path):
+    tensors = _mixed_checkpoint(tmp_path)
+    with pytest.raises(ValueError, match=QUANT_CONFIG):
+        detect_expert_formats(tmp_path)  # no config
+    for tamper, match in (
+        (("scale_selection_rule", "max"), "required_activation_quantization"),
+        (("required_activation_quantization", None), "required_activation_quantization"),
+        (("weight_transform", "cast"), "weight_transform"),
+    ):
+        _quant_config(tmp_path, {0: "nvfp4", 1: "mxfp8"}, tamper)
+        with pytest.raises(ValueError, match=match):
+            detect_expert_formats(tmp_path)
+    _quant_config(tmp_path, {0: "mxfp8", 1: "mxfp8"})  # layer 0's tensors are NVFP4
+    with pytest.raises(ValueError, match="amax"):
+        detect_expert_formats(tmp_path)
+    _quant_config(tmp_path, {0: "nvfp4", 1: "mxfp8"})
+    # dense experts: the kernels are NVFP4 and MXFP8 only, and nothing dequantizes them
+    dense = {f"model.llm.layers.2.mlp.experts.{w}_weight": torch.zeros(E, *shape, dtype=torch.bfloat16)
+             for w, shape in (("w13", (2 * INTER, H)), ("w2", (H, INTER)))}
+    _mixed_checkpoint(tmp_path, dense)
+    with pytest.raises(ValueError, match=r"layers \[2\] have no block scales"):
+        detect_expert_formats(tmp_path)
+    # a scale stored in another dtype is an error, not a silent cast
+    _mixed_checkpoint(tmp_path, {"model.llm.layers.0.mlp.experts.w13_weight_scale":
+                                 tensors["model.llm.layers.0.mlp.experts.w13_weight_scale"].float()})
+    with pytest.raises(ValueError, match="dtype"):
+        load_inkling2_weights(_ExpertsOnlyModel(tmp_path), tmp_path)
+    # and a router weight bf16 cannot hold, not a silent rounding
+    _mixed_checkpoint(tmp_path, {"model.llm.layers.0.mlp.gate.weight": torch.full((E, H), 1.0 + 2.0**-12)})
+    with pytest.raises(ValueError, match="bf16"):
+        load_inkling2_weights(_ExpertsOnlyModel(tmp_path), tmp_path)

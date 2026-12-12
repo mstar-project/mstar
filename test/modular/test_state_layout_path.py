@@ -43,7 +43,7 @@ class _Declaring(_Model):
     def declare_state(self):
         return [_ARRAY]
 
-    def get_node_resources(self):
+    def node_specs(self):
         return []
 
     def get_graph_walk_graphs(self):

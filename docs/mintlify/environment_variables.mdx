@@ -7,12 +7,12 @@ Set deployment-wide variables before starting the server. Most placement, batchi
 
 ## HTTP, authentication and tokenization {#serving-api-server}
 
-Read in the API server process that `mstar-serve` starts, whichever frontend serves HTTP.
+Read in the API server process that `mstar-serve` starts.
 
 | Variable | Default | Meaning |
 |----|----|----|
 | `MSTAR_API_KEY` | unset | Enable bearer authentication (the Anthropic routes also take it as `x-api-key`). `--api-key` overrides this value. The Python SDK reads it too. [Authentication and public probes](/serving#api-key) |
-| `MSTAR_MAX_BODY_MB` | `128` | Maximum request body size. The Rust transcription route allows the larger of this limit and 513 MiB including multipart overhead (512 MiB file cap). Also supplies the default WebSocket message limit. Oversized HTTP requests receive 413. |
+| `MSTAR_MAX_BODY_MB` | `128` | Maximum request body size. The transcription route allows the larger of this limit and 513 MiB including multipart overhead (512 MiB file cap). Also supplies the default WebSocket message limit. Oversized HTTP requests receive 413. |
 | `MSTAR_LOG_REQUESTS` | unset | `1` logs each request’s lifecycle through `mstar.requests` at any log level. By default the conductor logs a periodic summary. It also turns on each worker rank’s admission line per KV pool (prefix hit, pages taken), written in the admit before the step launches. On GLM-5.3-Flash at TP4 with 64 streams, prefix-cache misses reached their first token 2.7–4.9% later than with the cache off while those lines were written, and 0.9% sooner without them. |
 | `MSTAR_ROOT_PATH` | `""` | Additional URL prefix for a reverse proxy that preserves the prefix. Bare paths still work. |
 | `MSTAR_MAX_IMAGES_PER_REQUEST` | `10` | Upper bound for `n` on an image-generation request. Out-of-range counts return 400 before submission. |
@@ -31,7 +31,7 @@ Read when a `/v1/realtime` session turns on server turn detection.
 
 ## Rust frontend and remote media {#serving-rust-frontend}
 
-Read by `mstar-server`, the default HTTP frontend (see [Installation](/installation#rust)).
+Read by `mstar-server`, the HTTP frontend (see [Installation](/installation#rust)).
 
 | Variable | Default | Meaning |
 |----|----|----|
@@ -39,7 +39,7 @@ Read by `mstar-server`, the default HTTP frontend (see [Installation](/installat
 | `MSTAR_SERVER_HOST` | `--host` (default `0.0.0.0`) | Bind address for the Rust frontend. An exported value overrides the launcher’s `--host`. |
 | `MSTAR_REQUEST_TIMEOUT_S` | `600` | Per-request deadline in seconds, set by the launcher from `--timeout`. Zero expires immediately. Invalid or negative values use the default. |
 | `MSTAR_MAX_CONCURRENT_REQUESTS` | `512` | Maximum in-flight generation POSTs at the Rust frontend. Additional POSTs receive 503. The YAML’s `max_concurrent_requests` separately limits conductor admission. |
-| `MSTAR_ALLOW_REMOTE` | `0` | `1` lets requests name `http(s)` media URLs, fetched server-side by both frontends (at most 3 redirects and 30 s, no proxy). A host that resolves to a loopback, private, link-local, multicast or reserved address, cloud metadata included, is refused unless allowlisted. Failures are a 400. `mstar-server` trusts the bundled Mozilla roots, not the system store, so a private CA works only with `--python-frontend`. |
+| `MSTAR_ALLOW_REMOTE` | `0` | `1` lets requests name `http(s)` media URLs, fetched server-side by `mstar-server` (at most 3 redirects and 30 s, no proxy). A host that resolves to a loopback, private, link-local, multicast or reserved address, cloud metadata included, is refused unless allowlisted. Failures are a 400. By default `mstar-server` trusts the bundled Mozilla roots plus the system CA bundle; setting `SSL_CERT_FILE` or `SSL_CERT_DIR` replaces the default trust store with those certificates. |
 | `MSTAR_REMOTE_ALLOWED_HOSTS` | unset | Comma-separated hosts and `*.suffix` patterns (`*.example.com` matches its subdomains, not `example.com`). When set, only these hosts are fetched, on every redirect, and they skip the address check. An entry matches only the canonical spelling of a host, so `127.1` or `0x7f000001` never match. |
 | `MSTAR_REMOTE_MAX_BYTES` | `67108864` (64 MiB) | Maximum downloaded media size, enforced on the declared length and received bytes. |
 | `MSTAR_TOKENIZER` | unset | Path to a `tokenizer.json` for frontend tokenization. Leave it unset: the API server's bridge to `mstar-server` refuses to start while it is set, since the model side owns tokenization. |

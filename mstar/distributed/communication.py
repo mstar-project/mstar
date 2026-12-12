@@ -81,10 +81,15 @@ def _rms_norm(r: torch.Tensor, weight: torch.Tensor, eps: float, weight_bias: fl
     """The fused kernel's norm, unfused: fp32, scaling by ``weight + weight_bias``.
     The kernel takes half precision only, so other dtypes get the unsharded
     ``RMSNorm``'s numerics, and a TP layer stack matches a single-rank one."""
-    if weight_bias == 0 and r.dtype not in (torch.float16, torch.bfloat16):
-        from mstar.engine.resources.rms_norm.rms_norm import run_rms_norm
+    if r.dtype not in (torch.float16, torch.bfloat16):
+        if weight_bias == 0:
+            from mstar.engine.resources.rms_norm.rms_norm import run_rms_norm
 
-        return run_rms_norm(r, weight, eps)
+            return run_rms_norm(r, weight, eps)
+        if weight_bias == 1:
+            from mstar.engine.resources.rms_norm.rms_norm import gemma_rms_norm
+
+            return gemma_rms_norm(r, weight, eps)
     v = r.float()
     v = v * torch.rsqrt(v.pow(2).mean(-1, keepdim=True) + eps)
     return (v * (weight.float() + weight_bias)).to(r.dtype)
@@ -234,8 +239,9 @@ class CommGroup:
         same arguments. The lockstep nodes of an instance share its group, so
         it uses one workspace per ``(dtype, hidden)``. A larger ``max_tokens``
         builds another if it can and leaves the old one allocated, outside torch's
-        allocator: 512 MiB per rank in each shape measured at TP2 on H200, with
-        the MNNVL backend FlashInfer 0.7.2's "auto" chose. Other inputs take the
+        allocator: 512 MiB per rank in each shape measured at TP2 on H200 with
+        FlashInfer 0.7.2, whose "auto" chose the MNNVL backend, as 0.7.6.post1's
+        does on H200 too. Other inputs take the
         group's ``all_reduce`` and a separate norm.
         """
         if self.world_size == 1:

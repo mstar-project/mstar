@@ -82,10 +82,6 @@ def test_deepseek_ocr_specs_equal_the_hand_written_ones_on_its_published_config(
     _assert_equal_per_key(serving_resources(model, deployment), expected)
 
 
-def test_deepseek_ocr_writes_no_spec_by_hand(tmp_path, monkeypatch):
-    assert _deepseek_ocr(tmp_path, monkeypatch).get_node_resources() == []
-
-
 def test_deepseek_ocr_samples_through_the_contracts_settings(tmp_path, monkeypatch):
     configs = _deepseek_ocr(tmp_path, monkeypatch).get_request_resource_configs(
         ["image", "text"], ["text"], {"temperature": 0.5},

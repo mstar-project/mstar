@@ -8,9 +8,11 @@ from mstar_sim import clock
 from mstar_sim.device import gpu_error
 
 from ._paged import (
+    INT_WORKSPACE_BYTES,
     PagedAttention,
     PrefillPlanner,
     _copy,
+    _host,
     _not_supported,
     attention_kernel,
     canonical_dtype,
@@ -75,6 +77,42 @@ class BatchPrefillWithPagedKVCacheWrapper(PagedAttention):
             float_workspace_buffer, kv_layout, use_cuda_graph, qo_indptr_buf,
             paged_kv_indptr_buf, paged_kv_indices_buf, paged_kv_last_page_len_buf, backend,
         )
+        self._requested_backend = backend
+        self._cuda_graph_backend: str | None = None
+        # two page-locked staging buffers taken in turn, each waiting for its last upload
+        self._pin_memory_int_workspace_buffers = [
+            torch.empty(INT_WORKSPACE_BYTES, dtype=torch.uint8, device="cpu", pin_memory=True) for _ in range(2)]
+        self._pin_memory_copy_events = [torch.cuda.Event() for _ in range(2)]
+        self._pin_buffer_idx = 0
+        self._pin_memory_int_workspace_buffer = self._pin_memory_int_workspace_buffers[0]
+
+    def _take_pinned_buffer(self) -> torch.Tensor:
+        uploaded = self._pin_memory_copy_events[self._pin_buffer_idx % 2]
+        if not uploaded.query():
+            uploaded.synchronize()
+        self._pin_memory_int_workspace_buffer = self._pin_memory_int_workspace_buffers[self._pin_buffer_idx % 2]
+        return self._pin_memory_int_workspace_buffer
+
+    def _staged_pinned_buffer(self) -> None:
+        self._pin_memory_copy_events[self._pin_buffer_idx % 2].record(torch.cuda.current_stream(self.device))
+        self._pin_buffer_idx += 1
+
+    def _plan_backend(self, qo_indptr, use_fp16_qk_reduction, q_data_type, kv_data_type, head_dim_qk,
+                      head_dim_vo) -> str:
+        """FlashInfer's backend for this plan: for "auto", chosen again at each plan, fa2 over fa3
+        where no row has more than 64 queries and the queries aren't fp8; under a graph, the
+        first plan's choice."""
+        if self._requested_backend != "auto":
+            return self._requested_backend
+        if self._cuda_graph_backend is not None:
+            return self._cuda_graph_backend
+        backend = _resolve_backend("auto", self.device, use_fp16_qk_reduction, q_data_type, kv_data_type,
+                                   head_dim_qk, head_dim_vo)
+        qo = _host(qo_indptr)
+        fp8 = canonical_dtype(q_data_type) in (torch.float8_e4m3fn, torch.float8_e5m2)
+        if backend == "fa3" and not fp8 and len(qo) > 1 and max(b - a for a, b in zip(qo, qo[1:], strict=False)) <= 64:
+            return "fa2"
+        return backend
 
     def plan(
         self,
@@ -120,8 +158,8 @@ class BatchPrefillWithPagedKVCacheWrapper(PagedAttention):
             prefix_len_ptr=prefix_len_ptr, token_pos_in_items_ptr=token_pos_in_items_ptr,
             max_item_len_ptr=max_item_len_ptr,
         )
-        self._backend = _resolve_backend(self._backend, self.device, use_fp16_qk_reduction, q_data_type, kv_data_type,
-                                         head_dim_qk, head_dim_vo)
+        self._backend = self._plan_backend(qo_indptr, use_fp16_qk_reduction, q_data_type, kv_data_type, head_dim_qk,
+                                           head_dim_vo)
         self._logits_soft_cap = logits_soft_cap or 0.0
         self._set_plan(
             qo_indptr, paged_kv_indptr, paged_kv_indices, paged_kv_last_page_len,
@@ -130,6 +168,8 @@ class BatchPrefillWithPagedKVCacheWrapper(PagedAttention):
             q_data_type=q_data_type, kv_data_type=kv_data_type, o_data_type=o_data_type,
             fixed_split_size=fixed_split_size, disable_split_kv=disable_split_kv,
         )
+        if self._use_cuda_graph and self._requested_backend == "auto" and self._backend in ("fa2", "fa3"):
+            self._cuda_graph_backend = self._backend  # a captured kernel keeps its backend's schedule layout
 
 
 class BatchPrefillWithRaggedKVCacheWrapper:
@@ -249,7 +289,7 @@ class BatchPrefillWithRaggedKVCacheWrapper:
                                          kv_data_type, head_dim_qk, head_dim_vo)
         self._cached_module = PrefillPlanner(self._backend, kv_dtype=kv_data_type or q_data_type)
         self._planned = False
-        fa2_args = [fixed_split_size or -1, disable_split_kv, 0, 0] if self._backend == "fa2" else []
+        fa2_args = [fixed_split_size or -1, disable_split_kv, 0, 0, False] if self._backend == "fa2" else []
         lens = torch.tensor([kv_host[r + 1] - kv_host[r] for r in range(batch)], dtype=torch.int32)
         self._cached_module.plan(  # FlashInfer plans a ragged batch as pages of one token
             self._float_workspace_buffer, None, None, qo_indptr, kv_indptr, lens,

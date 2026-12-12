@@ -26,28 +26,20 @@ classifiers = [
     "Environment :: GPU :: NVIDIA CUDA",
 ]
 dependencies = [
-    "fastapi",
-    # fastapi 0.165 calls opentelemetry's get_logger with positional arguments, which
-    # opentelemetry-api 1.46 refuses, so every request fails with a TypeError.
-    "opentelemetry-api<1.46",
-    # floors for the HTTP stack: the first releases with the published
-    # parser and form-limit fixes
-    "starlette>=1.3.1",
-    "h11>=0.16.0",
     "numpy",
+    "pydantic>=2",
     "PyYAML",
     "msgpack",
-    "python-multipart>=0.0.31",
     "requests",
-    "torch>=2.10.0,<2.13.0",
-    "torchvision>=0.25.0",
-    # torchaudio 2.11.1 needs a newer torch than its metadata says (torch>=2.11): its
-    # libtorchaudio.so needs stable-ABI symbols torch 2.11 and 2.12 don't export, so it
-    # fails to load, and `mstar serve` exits with it, since transformers imports torchaudio.
-    "torchaudio>=2.10.0,!=2.11.1",
-    "uvicorn",
-    # uvicorn serves WebSockets (/v1/realtime) only with a ws library installed
-    "websockets",
+    # 2.14 for its Triton, 3.8: Triton 3.7.1, which torch 2.12.1 and 2.13 pin, miscompiles a
+    # reduction over a permuted, reshaped block in one- and two-warp programs, giving wrong
+    # results without an error. Below 2.15, which drops the CUDA 12.6 and 13.0 builds, moves to
+    # Triton 3.9 and makes the rewritten NCCL backend the default: a move of its own.
+    "torch>=2.14.0,<2.15",
+    "torchvision>=0.29.0",
+    # torchaudio's last minor, which loads and runs its compiled ops beside torch 2.14. PyTorch's
+    # cu130 and CPU indexes stop at 2.11.0
+    "torchaudio>=2.11.0",
     "gdown",
     # Floor only: every release from 2.14.5 caps fsspec, so once a newer fsspec
     # is picked, an unbounded datasets backtracks to 1.2.1, whose tqdm<4.50 pulls
@@ -78,7 +70,7 @@ mstar-serve = "mstar.api_server.entrypoint:main"
 # docs/mintlify/installation.mdx#manual-installs, same as flash-attn.
 omnivoice = []
 command_a_plus = [
-    "flashinfer-python==0.7.2",
+    "flashinfer-python==0.7.6.post1",
     "huggingface-hub>=1.5",
     "mooncake-transfer-engine>=0.3.13.post1",
     "ninja",
@@ -86,11 +78,16 @@ command_a_plus = [
     "transformers>=5.17",
 ]
 qwen3 = [
-    "flashinfer-python==0.7.2",
+    "flashinfer-python==0.7.6.post1",
     "huggingface-hub>=1.5",
     "ninja",
     "safetensors",
     "transformers>=5.17",
+]
+# Inkling 2's NVFP4 / MXFP8 experts on Hopper: Humming's GEMMs, as vLLM runs them (its requirements/cuda.txt pin).
+# Its CUDA 13 build; a CUDA 12 PyTorch takes humming-kernels[cu12] instead (installation.mdx#humming-cuda12)
+humming = [
+    "humming-kernels[cu13]==0.1.20",
 ]
 
 dev = [
@@ -99,6 +96,7 @@ dev = [
     "pytest-timeout",  # a per-test limit, so a stuck test is named rather than holding the suite
     "pydub",  # the OmniVoice silence trim's test oracle
     "audioop-lts; python_version >= '3.13'",  # pydub imports audioop, gone in 3.13
+    "websockets",
 ]
 
 # Optional: non-WAV audio containers (mp3/flac/...) for the OpenAI audio API
@@ -127,6 +125,7 @@ eval = [
     "Pillow>=12.3.0",
     "soundfile",
     "transformers",
+    "websockets",
 ]
 
 # Optional: the opt-in AudioSeal watermark on generated speech
@@ -157,19 +156,19 @@ dynamo = [
 # MiniCPM-o 4.5: the voice-prompt tokenizer and speaker encoder load from the
 # checkpoint's ONNX files without onnxruntime, as CosyVoice3's do.
 minicpm_o = [
-    "flashinfer-python>=0.6.14",
+    "flashinfer-python==0.7.6.post1",
     "huggingface-hub",
     "Pillow>=12.3.0",
     "safetensors",
     "soundfile",
     "torchaudio",
-    "torchcodec",
+    "torchcodec>=0.12",
     "transformers",
 ]
 
 bagel = [
     "einops",
-    "flashinfer-python==0.7.2",
+    "flashinfer-python==0.7.6.post1",
     "huggingface-hub",
     "mooncake-transfer-engine>=0.3.13.post1",
     "Pillow>=12.3.0",
@@ -177,7 +176,7 @@ bagel = [
     "safetensors",
     "torchvision",
     "torchaudio",
-    "torchcodec",
+    "torchcodec>=0.12",
     "transformers",
 ]
 
@@ -190,7 +189,9 @@ bagel_xpu = [
     "safetensors",
     "torchvision",
     "torchaudio",
-    "torchcodec",
+    # docker/Dockerfile.xpu pins torchcodec and torchcodec-xpu 0.16, the pair it checks with its
+    # PyTorch 2.13
+    "torchcodec>=0.12",
     "transformers",
     "vllm-xpu-kernels==0.1.15.4",
 ]
@@ -207,19 +208,19 @@ cosmos3 = [
     # build; on a mismatch the engine runs the dense pass on FlashInfer's
     # ragged prefill instead. See docs/mintlify/models/cosmos3.mdx.
     "fa3-fwd",
-    "flashinfer-python==0.7.2",
+    "flashinfer-python==0.7.6.post1",
     "huggingface-hub",
     "mooncake-transfer-engine>=0.3.13.post1",
     "Pillow>=12.3.0",
     "safetensors",
     "torchvision",
-    "torchcodec",
+    "torchcodec>=0.12",
     "transformers",
 ]
 
 qwen3_omni = [
     "einops",
-    "flashinfer-python==0.7.2",
+    "flashinfer-python==0.7.6.post1",
     "huggingface-hub",
     "mooncake-transfer-engine>=0.3.13.post1",
     "Pillow>=12.3.0",
@@ -231,7 +232,7 @@ qwen3_omni = [
     "numba>=0.61",
     "torchvision",
     "torchaudio",
-    "torchcodec",
+    "torchcodec>=0.12",
     # the vision encoder builds its grid inputs with transformers.vision_utils
     "transformers>=5.18",
     "datasets",
@@ -245,7 +246,7 @@ qwen3_omni = [
 # into one downgrades huggingface-hub under them. See docs/mintlify/installation.mdx#manual-installs.
 qwen3_tts = [
     "einops",
-    "flashinfer-python==0.7.2",
+    "flashinfer-python==0.7.6.post1",
     "huggingface-hub",
     "mooncake-transfer-engine>=0.3.13.post1",
     "safetensors",
@@ -254,7 +255,7 @@ qwen3_tts = [
 ]
 
 fish_s2_pro = [
-    "flashinfer-python==0.7.2",
+    "flashinfer-python==0.7.6.post1",
     "huggingface-hub",
     "mooncake-transfer-engine>=0.3.13.post1",
     "safetensors",
@@ -282,7 +283,7 @@ kokoro = [
 # resemble-perth 1.0.1 (the latest) imports pkg_resources, which setuptools 82
 # removed; without it the package hides its watermarker.
 chatterbox = [
-    "flashinfer-python==0.7.2",
+    "flashinfer-python==0.7.6.post1",
     "huggingface-hub",
     "librosa",
     "mooncake-transfer-engine>=0.3.13.post1",
@@ -291,7 +292,7 @@ chatterbox = [
     "safetensors",
     "setuptools<82",
     "tokenizers",
-    "torchcodec",
+    "torchcodec>=0.12",
     "transformers",
 ]
 chatterbox_multilingual = [
@@ -304,19 +305,19 @@ chatterbox_multilingual = [
 # torchcodec as the fallback); the speech tokenizer and speaker encoder load from
 # the checkpoint's ONNX files without onnxruntime.
 cosyvoice3 = [
-    "flashinfer-python>=0.6.14",
+    "flashinfer-python==0.7.6.post1",
     "huggingface-hub",
     "mooncake-transfer-engine>=0.3.13.post1",
     "safetensors",
     "soundfile",
-    "torchcodec",
+    "torchcodec>=0.12",
     "transformers",
 ]
 
 # VoxCPM2: soundfile reads reference clips and soxr resamples them to 16 kHz
 # the way the reference's librosa.load does.
 voxcpm2 = [
-    "flashinfer-python>=0.6.14",
+    "flashinfer-python==0.7.6.post1",
     "huggingface-hub",
     "mooncake-transfer-engine>=0.3.13.post1",
     "safetensors",
@@ -327,7 +328,7 @@ voxcpm2 = [
 
 orpheus = [
     "einops",
-    "flashinfer-python==0.7.2",
+    "flashinfer-python==0.7.6.post1",
     "huggingface-hub",
     "mooncake-transfer-engine>=0.3.13.post1",
     "safetensors",
@@ -335,7 +336,7 @@ orpheus = [
 ]
 
 pi05 = [
-    "flashinfer-python==0.7.2",
+    "flashinfer-python==0.7.6.post1",
     "huggingface-hub",
     "mooncake-transfer-engine>=0.3.13.post1",
     "safetensors",
@@ -346,7 +347,7 @@ vjepa2 = [
     "huggingface-hub",
     "mooncake-transfer-engine>=0.3.13.post1",
     "safetensors",
-    "torchcodec",
+    "torchcodec>=0.12",
 ]
 
 wan22 = [
@@ -364,7 +365,7 @@ wan22 = [
     # frame conversion threads in video_encode.encode_mp4.
     "av>=19",
     # The DiT's default self-attention runs on the engine's FlashInfer ragged resource.
-    "flashinfer-python==0.7.2",
+    "flashinfer-python==0.7.6.post1",
 ]
 
 waypoint = [
@@ -394,7 +395,7 @@ lingbot_world = [
     "accelerate",
     "diffusers>=0.39",
     "einops",
-    "flashinfer-python>=0.6.14",
+    "flashinfer-python==0.7.6.post1",
     "ftfy",
     "huggingface-hub",
     "regex",
@@ -407,7 +408,7 @@ flux2_klein = [
     # FLUX.2 [klein] 4B/9B: diffusers is the parity oracle in the tests only; serving
     # runs the native ports. transformers provides the Qwen3 tokenizer (chat template).
     "diffusers>=0.39",
-    "flashinfer-python==0.7.2",
+    "flashinfer-python==0.7.6.post1",
     "huggingface-hub",
     "Pillow>=12.3.0",
     "safetensors",
@@ -416,28 +417,26 @@ flux2_klein = [
 ]
 
 vjepa2_ac = [
-    "flashinfer-python==0.7.2",
+    "flashinfer-python==0.7.6.post1",
     "huggingface-hub",
     "mooncake-transfer-engine>=0.3.13.post1",
     "safetensors",
-    "torchcodec",
+    "torchcodec>=0.12",
 ]
 
 # ASR models: Whisper-large-v3, Higgs Audio
 asr = [
     "einops",
-    "flashinfer-python==0.7.2",
+    "flashinfer-python==0.7.6.post1",
     "huggingface-hub",
     "mooncake-transfer-engine>=0.3.13.post1",
     "safetensors",
     # decodes WAV / FLAC / OGG / MP3 uploads without FFmpeg (torchcodec takes the rest)
     "soundfile",
-    # torchcodec doesn't declare its torch requirement and loads only next to the torch
-    # it was built for, so the extra pins the set the Dockerfiles ship (torch 2.10 with
-    # torchcodec 0.10, and torchaudio 2.10, since 2.11 is built for torch 2.11)
-    "torch>=2.10.0,<2.11",
-    "torchaudio==2.10.*",
-    "torchcodec==0.10.*",
+    # torchcodec declares no torch requirement. Each release before 0.12 was built for one
+    # torch and fails to load beside another (0.11 beside 2.14); 0.12 on build against
+    # torch's stable ABI from 2.11
+    "torchcodec>=0.12",
     "transformers",
     "datasets",
     "jiwer",  # WER computation for asr_eval.py
@@ -446,7 +445,7 @@ asr = [
 
 # GLM-5.x
 glm = [
-    "flashinfer-python==0.7.2",
+    "flashinfer-python==0.7.6.post1",
     "huggingface-hub",
     "mooncake-transfer-engine>=0.3.13.post1",
     "ninja",  # speeds up the first-use JIT build of the vendored MoE align kernel
@@ -456,7 +455,7 @@ glm = [
     # GLM-5.3-Flash's image and video processors, which the API process runs
     "transformers>=5.17",
     # the video loader samples frames with it, as transformers does
-    "torchcodec",
+    "torchcodec>=0.12",
 ]
 
 all = [
@@ -469,7 +468,7 @@ all = [
     "diffusers>=0.39",
     "fa3-fwd",
     "einops",
-    "flashinfer-python==0.7.2",
+    "flashinfer-python==0.7.6.post1",
     "huggingface-hub",
     "mooncake-transfer-engine>=0.3.13.post1",
     "Pillow>=12.3.0",
@@ -477,7 +476,7 @@ all = [
     "safetensors",
     "torchvision",
     "torchaudio",
-    "torchcodec",
+    "torchcodec>=0.12",
     # Qwen3-TTS's speech tokenizer (qwen-tts, installed --no-deps) needs check_model_inputs,
     # and Qwen3-Omni's vision encoder needs transformers.vision_utils
     "transformers>=5.18",
@@ -496,8 +495,9 @@ all = [
     # lingbot_world: camera trajectory resampling and prompt cleaning
     "scipy",
     "ftfy",
-    # flash-attn is intentionally omitted (Qwen3-Omni needs it) — install it
-    # separately, see docs/mintlify/installation.mdx#manual-installs.
+    # flash-attn (LingBot-World's reference attention; BagelViT's eager varlen path)
+    # has no wheel for this PyTorch, so it is built separately, see
+    # docs/mintlify/installation.mdx#manual-installs.
     # flash-attn-4 (waypoint's default flex attention backend) is also installed
     # separately, see docs/mintlify/installation.mdx#manual-installs.
     "jiwer",
@@ -524,6 +524,7 @@ exclude = ["tests*", "benchmark*", "examples*", "mstar_sim*"]
 # `mstar serve <model>` works from a pip install.
 [tool.setuptools.package-data]
 "mstar.utils.fused_moe" = ["csrc/*.cu", "csrc/*.cuh", "csrc/*.h", "csrc/*.cpp"]
+"mstar.utils.fused_moe.inkling2" = ["*.cu"]
 "mstar.kernels" = ["tables/*/*.json"]
 "mstar.default_configs" = ["*.yaml"]
 

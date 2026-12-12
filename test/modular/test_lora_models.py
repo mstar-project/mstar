@@ -218,7 +218,7 @@ def test_the_api_server_keeps_the_experts_targets_the_yaml_names_and_refuses_the
     c = stack.config()
     path, _ = H.make_adapter(tmp_path / "a1.safetensors", stack.a1(c), 4, 8.0, 100, stack.embedding,
                              stack.a1_rename)
-    model = make_model(get_node_resources=lambda: [stack.lora_spec(c)])
+    model = make_model(node_specs=lambda: [stack.lora_spec(c)])
     declared = stack.lora_spec(c)
     assert {"experts_gate_up_proj", "experts_down_proj"} == set(declared.dropped_targets)
     named = _declared(declared)

@@ -1,15 +1,13 @@
 """OpenAI's ``/v1/responses`` on mstar-server (``rust/server/src/responses/``),
 stateless, for Codex on the GLMs.
 
-Each request goes to mstar-server over the real bridge. A request is refused
-with the Python route's words, or submitted as the chat the Python route
-translated it into (written out from ``serving_responses``) is submitted by
-the live ``GlmChatAdapter``: the template's messages and tools in their order.
-A reply is held to what the Python route answers (live, over a data plane
-handing out the same chunks): the status and body or every event of the
-stream, and the outcome the request was stopped with; cut into smaller chunks,
-the model's bytes must come to the same reply. Skipped unless
-the ``mstar_rust`` extension is installed and the server binary is built."""
+Each request goes to mstar-server over the real bridge. A request is refused in
+OpenAI's error envelope, or translated into the chat submitted by the live
+``GlmChatAdapter``: the template's messages and tools in their order. A reply
+comes back as an OpenAI response object or its SSE stream with the expected
+output items, status, and outcome; cut into smaller chunks, the model's bytes
+must come to the same reply. Skipped unless the ``mstar_rust`` extension is
+installed and the server binary is built."""
 import contextlib
 import json
 
@@ -22,13 +20,10 @@ from test_rust_glm_chat import (
     CALL,
     LIMIT,
     WEATHER,
-    _answer,
     _folded,
     _glm_stack,
     _GlmStub,
     _pieces,
-    _python_answer,
-    _python_side,
     _rust_answer,
     _translated_alike,
 )
@@ -339,9 +334,9 @@ def _model(body):
 
 
 @pytest.mark.parametrize("case", sorted(REQUEST_CASES))
-def test_a_response_request_is_translated_or_refused_as_python_does(case, servers, tmp_path):
-    """The same Responses request through both routes' translators: refused alike,
-    or submitted alike and answered alike."""
+def test_a_response_request_is_translated_or_refused(case, servers, tmp_path):
+    """A Responses request is refused in OpenAI's error shape or translated into
+    the chat ``GlmChatAdapter`` submits."""
     pytest.importorskip("pydantic")
     body, want = REQUEST_CASES[case]
     port, stub = servers[_model(body)]
@@ -349,30 +344,35 @@ def test_a_response_request_is_translated_or_refused_as_python_does(case, server
     answer, _, submitted = _rust_answer(port, stub, "/v1/responses", body)
     if answer[0] != 200:
         assert (answer[1]["error"]["type"], answer[1]["error"]["code"]) == ("invalid_request_error", 400)
-    _translated_alike("/v1/responses", body, answer, submitted, want, _model(body), tmp_path)
+    else:
+        assert (answer[1]["object"], answer[1]["status"]) == ("response", "completed")
+    _translated_alike(answer, submitted, want, _model(body), tmp_path)
 
 
-def test_an_unknown_adapter_is_refused_alike_with_lora_served():
+def test_an_unknown_adapter_is_refused_with_lora_served():
     """With LoRA served, a model naming an adapter the deployment serves runs under
-    it on both frontends, and any other name is generation's 400 on both."""
+    it, and any other name is refused with a 400."""
     from mstar.api_server.rust_frontend import SERVED_MODELS_ENV, served_models_json
     from mstar.api_server.served_models import ServedModels
 
     served = ServedModels(base=["glm52"], digests={"sql": b"\x01" * 32}, lora=True)
     stub = _GlmStub()
     with _glm_stack("glm52", stub, **{SERVED_MODELS_ENV: served_models_json(served)}) as (port, _upload):
-        for name in ("sql", "no-such-adapter"):
-            answer, _, submitted = _rust_answer(port, stub, "/v1/responses", _codex(model=name))
-            py = _python_answer("/v1/responses", _codex(model=name), [b"ok"], "stop", served=served)
-            assert answer == _answer(py.status, py.data, False), name
-            if name == "sql":
-                assert answer[1]["model"] == "sql"
-                assert submitted["mk"]["lora_adapter"] == py.submitted[-1]["model_kwargs"]["lora_adapter"] == "sql"
-            else:
-                assert answer[0] == 400 and submitted is None and not py.submitted
+        (status, body), _, submitted = _rust_answer(port, stub, "/v1/responses", _codex(model="sql"))
+        assert (status, body["object"], body["model"]) == (200, "response", "sql")
+        assert submitted["mk"]["lora_adapter"] == "sql"
+        (status, body), _, submitted = _rust_answer(port, stub, "/v1/responses", _codex(model="no-such-adapter"))
+        assert (status, body, submitted) == (
+            400,
+            {"error": {
+                "message": "unknown LoRA adapter 'no-such-adapter'; this deployment serves ['sql']",
+                "type": "invalid_request_error",
+                "code": 400,
+            }},
+            None,
+        )
 
 
-TIME_CALL = "<tool_call>get_time</tool_call>"
 # name: (model, request fields, the model's reply, its finish reason, whether the frontend ends it)
 REPLY_CASES = {
     "reasoning-and-text": ("glm52", {}, "Let me think.</think>\n\nHello, Paris.", "stop", False),
@@ -388,10 +388,74 @@ REPLY_CASES = {
 }
 
 
+def _reasoning_item(text: str, status: str = "completed") -> dict:
+    return {"type": "reasoning", "status": status, "summary": [], "content": [{"type": "reasoning_text", "text": text}]}
+
+
+def _message_item(text: str, status: str = "completed") -> dict:
+    return {"type": "message", "status": status, "role": "assistant",
+            "content": [{"type": "output_text", "text": text, "annotations": [], "logprobs": []}]}
+
+
+def _call_item(name: str, arguments: str, status: str = "completed") -> dict:
+    return {"type": "function_call", "status": status, "name": name, "arguments": arguments}
+
+
+_WEATHER_ARGS = '{"city": "Paris", "days": 3, "zip": "75001"}'
+# name: (response status, incomplete_details, output items without ids)
+REPLY_EXPECTED = {
+    "reasoning-and-text": (
+        "completed", None, [_reasoning_item("Let me think."), _message_item("Hello, Paris.")],
+    ),
+    "function-call": (
+        "completed", None, [_reasoning_item("Need the weather."), _call_item("get_weather", _WEATHER_ARGS)],
+    ),
+    "text-then-calls": (
+        "completed", None,
+        [_reasoning_item("Plan"), _message_item("Checking."),
+         _call_item("get_weather", _WEATHER_ARGS), _call_item("get_weather", _WEATHER_ARGS)],
+    ),
+    "incomplete-call": (
+        "incomplete", {"reason": "max_output_tokens"},
+        [_reasoning_item("x"), _call_item("get_weather", '{"city": "Pari', "incomplete")],
+    ),
+    "eos-inside-arguments": (
+        "incomplete", None,
+        [_reasoning_item("x"), _call_item("get_weather", '{"city": "Pari', "incomplete")],
+    ),
+    "single-call": (
+        "completed", None, [_reasoning_item("go"), _call_item("get_weather", _WEATHER_ARGS)],
+    ),
+    "incomplete-reasoning": (
+        "incomplete", {"reason": "max_output_tokens"}, [_reasoning_item("still reasoning", "incomplete")],
+    ),
+    "thinking-off": (
+        "completed", None, [_message_item("Hello </think> there")],
+    ),
+}
+
+
+def _strip_item_ids(items: list[dict]) -> list[dict]:
+    return [{k: v for k, v in item.items() if k not in ("id", "call_id")} for item in items]
+
+
+def _check_response_object(resp: dict, model: str, want_status: str, want_inc, want_items: list[dict]) -> None:
+    assert (resp["object"], resp["model"], resp["status"]) == ("response", model, want_status)
+    assert resp["incomplete_details"] == want_inc
+    assert resp["error"] is None
+    assert _strip_item_ids(resp["output"]) == want_items
+    usage = resp["usage"]
+    assert usage["input_tokens"] == 11 and usage["input_tokens_details"] == {"cached_tokens": 0}
+    assert usage["output_tokens"] > 0 and usage["total_tokens"] == 11 + usage["output_tokens"]
+
+
 @pytest.mark.parametrize("case", sorted(REPLY_CASES))
-def test_a_response_comes_back_as_python_wrote_it(case, servers):
-    """Held to Python with the reply in one chunk; in 3-byte chunks it must come to the same."""
+def test_a_response_reply(case, servers):
+    """Every Responses reply produces the expected items, status, SSE lifecycle,
+    and outcome, whole and streamed; in 3-byte chunks it must come to the same."""
     model, fields, reply, finish, ends_early = REPLY_CASES[case]
+    want_status, want_inc, want_items = REPLY_EXPECTED[case]
+    want_outcomes = ["success"] if ends_early else []
     body = _codex(model, **fields)
     port, stub = servers[model]
     whole = {}
@@ -399,10 +463,19 @@ def test_a_response_comes_back_as_python_wrote_it(case, servers):
         for stream in (False, True):
             stub.reply, stub.finish, stub.ends_early, stub.fail_after = _pieces(reply, size), finish, ends_early, None
             answer, outcomes, _ = _rust_answer(port, stub, "/v1/responses", {**body, "stream": stream}, stream)
+            assert outcomes == want_outcomes, (size, stream)
+            status, payload = answer
+            assert status == 200, (size, stream, payload)
+            if not stream:
+                _check_response_object(payload, model, want_status, want_inc, want_items)
+            else:
+                assert [name for name, _ in payload[:2]] == ["response.created", "response.in_progress"]
+                assert all(data["response"]["status"] == "in_progress" for _, data in payload[:2])
+                assert [data["sequence_number"] for _, data in payload] == list(range(len(payload)))
+                want_terminal = "response.completed" if want_status == "completed" else "response.incomplete"
+                assert payload[-1][0] == want_terminal
+                _check_response_object(payload[-1][1]["response"], model, want_status, want_inc, want_items)
             if size is None:
-                status, data, py_outcomes = _python_side("/v1/responses", {**body, "stream": stream}, stub.reply,
-                                                         finish)
-                assert (answer, outcomes) == (_answer(status, data, stream), py_outcomes), stream
                 whole[stream] = (_folded(answer), outcomes)
             else:
                 assert (_folded(answer), outcomes) == whole[stream], (size, stream)
@@ -411,11 +484,8 @@ def test_a_response_comes_back_as_python_wrote_it(case, servers):
 @pytest.mark.parametrize("value", ['["\\ud800", "\\udc00x"]', "[1e400, -1E+999]"])
 def test_a_call_a_json_library_cannot_send_back_goes_out_as_text_and_comes_back_as_written(value, servers):
     """A lone surrogate's escape and a number past a double in a call: the function_call item's arguments hold
-    the value as text, alike on both frontends. A client that reads the arguments and writes them back with its
-    JSON library, as httpx writes a body, can then send the item back, and the next turn is submitted alike,
-    the value as the model wrote it."""
-    from test_rust_glm_chat import _python_submission
-
+    the value as text. A client that reads the arguments and writes them back with its JSON library, as httpx
+    writes a body, can then send the item back, and the next turn submits the value as the model wrote it."""
     from mstar.model.multimodal import glm_messages
 
     port, stub = servers["glm52"]
@@ -424,21 +494,20 @@ def test_a_call_a_json_library_cannot_send_back_goes_out_as_text_and_comes_back_
     stub.reply, stub.finish, stub.ends_early, stub.fail_after = _pieces(
         f"x</think><tool_call>nest<arg_key>v</arg_key><arg_value>{value}</arg_value></tool_call>", None), "stop", \
         False, None
-    answer, _, _ = _rust_answer(port, stub, "/v1/responses", body)
-    status, data, _ = _python_side("/v1/responses", body, stub.reply, "stop")
-    assert answer == _answer(status, data, False)
-    [call] = [item for item in answer[1]["output"] if item["type"] == "function_call"]
-    assert json.loads(call["arguments"]) == {"v": value}
+    (status, resp), _, _ = _rust_answer(port, stub, "/v1/responses", body)
+    assert (status, resp["object"], resp["status"]) == (200, "response", "completed")
+    [call] = [item for item in resp["output"] if item["type"] == "function_call"]
+    assert call["name"] == "nest" and json.loads(call["arguments"]) == {"v": value}
     sent = json.dumps(json.loads(call["arguments"]), ensure_ascii=False, allow_nan=False)
     turn = {**body, "input": [*body["input"], {**call, "arguments": sent},
                               {"type": "function_call_output", "call_id": call["call_id"], "output": "done"}]}
     raw = json.dumps(turn, ensure_ascii=False, allow_nan=False).encode("utf-8")
     stub.reply = _pieces("x</think>Done.", None)
     (status, _), _, submitted = _rust_answer(port, stub, "/v1/responses", raw)
-    py = _python_answer("/v1/responses", raw, stub.reply, "stop")
-    assert (status, py.status) == (200, 200)
-    assert submitted == _python_submission(py.submitted[-1])
-    [back] = [m for m in glm_messages(py.submitted[-1]["model_kwargs"]["messages"]) if m.get("tool_calls")]
+    assert status == 200 and submitted is not None
+    [call_msg] = [m for m in submitted["mk"]["messages"] if m.get("tool_calls")]
+    assert call_msg["tool_calls"][0]["function"]["arguments"] == sent
+    [back] = [m for m in glm_messages(submitted["mk"]["messages"]) if m.get("tool_calls")]
     assert back["tool_calls"][0]["function"]["arguments"] == {"v": value}  # a string, which the template writes bare
 
 
@@ -447,16 +516,28 @@ def test_a_response_that_fails_is_failed(servers):
     after what went out, the open item closed ``incomplete``."""
     body = _codex(tools=[TOOL])
     pieces = _pieces("plan</think>Checking " + CALL, 7)
-    for stream in (False, True):
-        port, stub = servers["glm52"]
-        stub.reply, stub.finish, stub.ends_early, stub.fail_after = pieces, "stop", False, 4
-        answer, outcomes, _ = _rust_answer(port, stub, "/v1/responses", {**body, "stream": stream}, stream)
-        status, data, py_outcomes = _python_side("/v1/responses", {**body, "stream": stream}, pieces, "stop", 4)
-        assert (answer, outcomes) == (_answer(status, data, stream), py_outcomes)
+    port, stub = servers["glm52"]
+    stub.reply, stub.finish, stub.ends_early, stub.fail_after = pieces, "stop", False, 4
+    answer, outcomes, _ = _rust_answer(port, stub, "/v1/responses", {**body, "stream": False}, False)
+    assert (answer, outcomes) == (
+        (500, {"error": {"message": "engine failed", "type": "server_error", "code": 500}}), [])
+    stub.reply, stub.finish, stub.ends_early, stub.fail_after = pieces, "stop", False, 4
+    (status, events), outcomes, _ = _rust_answer(port, stub, "/v1/responses", {**body, "stream": True}, True)
+    assert (status, outcomes) == (200, [])
+    assert [name for name, _ in events[:2]] == ["response.created", "response.in_progress"]
+    assert [data["sequence_number"] for _, data in events] == list(range(len(events)))
+    assert events[-1][0] == "response.failed"
+    failed = events[-1][1]["response"]
+    assert (failed["status"], failed["error"], failed["usage"]) == (
+        "failed", {"code": "server_error", "message": "engine failed"}, None)
+    assert _strip_item_ids(failed["output"]) == [
+        _reasoning_item("plan", "completed"),
+        _message_item("Checking", "incomplete"),
+    ]
 
 
 def test_a_body_that_is_not_json_is_a_400(servers):
-    """The decoder's own words differ (serde's and Python's json share none)."""
+    """Malformed JSON or non-JSON numbers like Infinity are refused with a 400."""
     port, stub = servers["glm52"]
     for raw in (b"{not json", b'{"temperature": Infinity}'):
         (status, body), _, _ = _rust_answer(port, stub, "/v1/responses", raw)
@@ -464,55 +545,47 @@ def test_a_body_that_is_not_json_is_a_400(servers):
         assert body["error"]["message"].startswith("the request body is not JSON: ")
 
 
-def test_integers_within_64_bits_come_back_whole_and_larger_are_refused_alike(servers):
-    """serde reads an integer past 64 bits as a float, where Python keeps it whole,
-    so both frontends refuse one, in the same words; smaller ones, past a float's
-    53 bits too, echo whole on both."""
+def test_integers_within_64_bits_come_back_whole_and_larger_are_refused(servers):
+    """Integers past 64 bits (which serde would read as floats) and numbers past a
+    double or 4300 digits are refused with a 400; 64-bit integers echo whole."""
     port, stub = servers["glm52"]
     stub.reply, stub.finish, stub.ends_early, stub.fail_after = [b"ok"], "stop", False, None
     for past in ("18446744073709551617", "-9223372036854775809"):
         raw = f'{{"model": "glm52", "input": "hi", "metadata": {{"n": {past}}}}}'.encode()
         (status, body), _, submitted = _rust_answer(port, stub, "/v1/responses", raw)
-        py = _python_answer("/v1/responses", raw, [b"ok"], "stop")
-        assert (status, body) == (py.status, json.loads(py.data)) and submitted is None
-        assert body["error"]["message"] == f"the request body is not JSON: {past} is out of range"
-    # as Python's json reads the body, an integer past 4300 digits or a number past a double, the first in the
-    # text, in a value a key written twice drops too; then the first integer past 64 bits in the body
+        assert (status, body, submitted) == (
+            400,
+            {"error": {"message": f"the request body is not JSON: {past} is out of range",
+                       "type": "invalid_request_error", "code": 400}},
+            None,
+        )
+    # an integer past 4300 digits or a number past a double (the first in the text, even in a
+    # dropped duplicate key), then the first integer past 64 bits in the body
     for metadata, refused in (
         ('{"n": 18446744073709551617, "m": 1e400}', "1e400"),
         ('{"m": 1e400, "m": 1}', "1e400"),
         ('{"n": 18446744073709551617, "m": ' + "9" * 4301 + "}", None),
         ('{"m": ' + "1" * 5000 + ".0e400}", "1" * 5000 + ".0e400"),
         ('{"n": 1, "m": [18446744073709551618], "n": 2}', "18446744073709551618"),
-    ):
-        raw = f'{{"model": "glm52", "input": "hi", "metadata": {metadata}}}'.encode()
-        answer, _, _ = _rust_answer(port, stub, "/v1/responses", raw)
-        py = _python_answer("/v1/responses", raw, [b"ok"], "stop")
-        assert answer == _answer(py.status, py.data, False), metadata
-        if refused is not None:
-            assert answer[1]["error"]["message"] == f"the request body is not JSON: {refused} is out of range"
-        else:
-            assert "Exceeds the limit (4300 digits)" in answer[1]["error"]["message"]
-    # mstar-server reads the integers past 64 bits in the text's order, a value a key written twice drops too:
-    # Python's dict drops it, so Python serves the first two and names the kept 18446744073709551618 in the third
-    for metadata, refused in (
         ('{"n": 18446744073709551617, "n": 1}', "18446744073709551617"),
         ('{"a": ' + "9" * 310 + ', "a": 1}', "9" * 310),
         ('{"m": 1, "n": 18446744073709551617, "m": 18446744073709551618}', "18446744073709551617"),
     ):
         raw = f'{{"model": "glm52", "input": "hi", "metadata": {metadata}}}'.encode()
-        (status, body), _, _ = _rust_answer(port, stub, "/v1/responses", raw)
-        assert (status, body["error"]["message"]) == (400, f"the request body is not JSON: {refused} is out of range")
-        py = _python_answer("/v1/responses", raw, [b"ok"], "stop")
-        assert py.status == (400 if "18446744073709551618" in metadata else 200), metadata
+        (status, body), _, submitted = _rust_answer(port, stub, "/v1/responses", raw)
+        assert (status, body["error"]["type"], body["error"]["code"], submitted) == (
+            400, "invalid_request_error", 400, None), metadata
+        if refused is not None:
+            assert body["error"]["message"] == f"the request body is not JSON: {refused} is out of range"
+        else:
+            assert "Exceeds the limit (4300 digits)" in body["error"]["message"]
     big, small = 12345678901234567891, -9223372036854775807
     tool = {**TOOL, "parameters": {"type": "object", "properties": {"n": {"type": "integer", "maximum": big}}}}
     body = _codex(tools=[tool], metadata={"n": small})
-    answer, _, _ = _rust_answer(port, stub, "/v1/responses", body)
-    py = _python_answer("/v1/responses", body, [b"ok"], "stop")
-    assert answer == _answer(py.status, py.data, False)
-    assert answer[1]["tools"][0]["parameters"]["properties"]["n"]["maximum"] == big
-    assert answer[1]["metadata"] == {"n": small}
+    (status, resp), _, _ = _rust_answer(port, stub, "/v1/responses", body)
+    assert (status, resp["object"], resp["status"]) == (200, "response", "completed")
+    assert resp["tools"][0]["parameters"]["properties"]["n"]["maximum"] == big
+    assert resp["metadata"] == {"n": small}
 
 
 def test_a_client_that_leaves_mid_response_aborts_it():

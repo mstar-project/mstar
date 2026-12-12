@@ -326,8 +326,8 @@ class SlidingWindowTests(unittest.TestCase):
         self.assertEqual([requests(1), requests(2)], [2, 2])
 
     def test_capacity_benchmark_finds_the_pool_a_model_declares_as_state(self):
-        """Command A+ declares its KV pool through `declare_state`, so its `get_node_resources`
-        alone holds none, and `benchmark/kv_capacity.py` raised for every Command A+ config."""
+        """Command A+ declares its KV pool through `declare_state`, and `benchmark/kv_capacity.py` once read only the
+        specs a model wrote by hand, so it raised for every Command A+ config."""
         from benchmark import kv_capacity
 
         fixture = Path(__file__).resolve().parents[2] / "mstar/model/command_a_plus/tests/fixtures/tiny_config.json"

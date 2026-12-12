@@ -52,7 +52,7 @@ flag on the block.
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING
 
 import torch
 import torch.nn.functional as F
@@ -63,9 +63,6 @@ from mstar.distributed.utils import divide
 from mstar.engine.resources.lora.config import LoraTarget
 from mstar.model.components.lora.capable import LoraBound, LoraCapable
 from mstar.utils.fp8_block import FP8_DTYPE
-from mstar.utils.fused_moe.nvfp4_mxfp8 import dequant_mxfp8, dequant_nvfp4
-from mstar.utils.fused_moe.nvfp4_mxfp8 import fused_experts_mxfp8 as _fused_experts_mxfp8
-from mstar.utils.fused_moe.nvfp4_mxfp8 import fused_experts_nvfp4 as _fused_experts_nvfp4
 
 if TYPE_CHECKING:
     from mstar.engine.resources.lora.pool import ExpertRows, LoraLayerDelta
@@ -480,20 +477,11 @@ class FusedExperts(nn.Module, LoraCapable):
         comm_group: CommGroup | None = None,
         expert_parallel: bool = False,
         softcaps: tuple[float, float] | None = None,
-        weight_format: Literal["nvfp4", "mxfp8"] | None = None,
     ) -> None:
         super().__init__()
-        if weight_format not in (None, "nvfp4", "mxfp8"):
-            raise ValueError(f"unsupported expert weight_format {weight_format!r}; expected None, 'nvfp4', or 'mxfp8'")
         group = comm_group or CommGroup.trivial()
-        if weight_format is not None and (group.world_size > 1 or expert_parallel):
-            raise NotImplementedError(
-                f"FusedExperts(weight_format={weight_format!r}) does not yet support TP/EP "
-                f"(world_size={group.world_size}, expert_parallel={expert_parallel})"
-            )
         # ``(gate, up)`` caps of a softcapped SwiGLU (`fused_experts`), None for plain SwiGLU
         self.softcaps = softcaps
-        self.weight_format = weight_format
         self.num_experts = num_experts
         self.hidden_size = hidden_size
         self.intermediate_size = intermediate_size
@@ -505,79 +493,13 @@ class FusedExperts(nn.Module, LoraCapable):
             self.num_local_experts, self.expert_start = num_experts, 0
             local_inter = divide(intermediate_size, group.world_size)
             self.inter_start = group.rank * local_inter
-        e_local = self.num_local_experts
-        if weight_format == "nvfp4":
-            if hidden_size % 16 != 0 or local_inter % 16 != 0:
-                raise ValueError(
-                    f"nvfp4 experts require hidden_size ({hidden_size}) and local intermediate_size "
-                    f"({local_inter}) to be divisible by 16"
-                )
-            self.gate_up_proj = nn.Parameter(
-                torch.empty(e_local, 2 * local_inter, hidden_size // 2, dtype=torch.uint8), requires_grad=False,
-            )
-            self.gate_up_scale = nn.Parameter(
-                torch.empty(e_local, 2 * local_inter, hidden_size // 16, dtype=torch.float8_e4m3fn),
-                requires_grad=False,
-            )
-            self.gate_up_global_scale = nn.Parameter(
-                torch.empty(e_local, dtype=torch.float32), requires_grad=False,
-            )
-            self.down_proj = nn.Parameter(
-                torch.empty(e_local, hidden_size, local_inter // 2, dtype=torch.uint8), requires_grad=False,
-            )
-            self.down_scale = nn.Parameter(
-                torch.empty(e_local, hidden_size, local_inter // 16, dtype=torch.float8_e4m3fn), requires_grad=False,
-            )
-            self.down_global_scale = nn.Parameter(
-                torch.empty(e_local, dtype=torch.float32), requires_grad=False,
-            )
-        elif weight_format == "mxfp8":
-            if hidden_size % 32 != 0 or local_inter % 32 != 0:
-                raise ValueError(
-                    f"mxfp8 experts require hidden_size ({hidden_size}) and local intermediate_size "
-                    f"({local_inter}) to be divisible by 32"
-                )
-            self.gate_up_proj = nn.Parameter(
-                torch.empty(e_local, 2 * local_inter, hidden_size, dtype=torch.float8_e4m3fn), requires_grad=False,
-            )
-            self.gate_up_scale = nn.Parameter(
-                torch.empty(e_local, 2 * local_inter, hidden_size // 32, dtype=torch.uint8), requires_grad=False,
-            )
-            self.down_proj = nn.Parameter(
-                torch.empty(e_local, hidden_size, local_inter, dtype=torch.float8_e4m3fn), requires_grad=False,
-            )
-            self.down_scale = nn.Parameter(
-                torch.empty(e_local, hidden_size, local_inter // 32, dtype=torch.uint8), requires_grad=False,
-            )
-        else:
-            self.gate_up_proj = nn.Parameter(torch.empty(e_local, 2 * local_inter, hidden_size))
-            self.down_proj = nn.Parameter(torch.empty(e_local, hidden_size, local_inter))
+        self.gate_up_proj = nn.Parameter(torch.empty(self.num_local_experts, 2 * local_inter, hidden_size))
+        self.down_proj = nn.Parameter(torch.empty(self.num_local_experts, hidden_size, local_inter))
         self._attach_weight_loaders()
 
-    def quantized_tensors(self) -> dict[str, torch.dtype]:
-        """Quantized weights and scales kept in their native dtypes across precision casts."""
-        if self.weight_format == "nvfp4":
-            return {
-                "gate_up_proj": torch.uint8,
-                "gate_up_scale": torch.float8_e4m3fn,
-                "gate_up_global_scale": torch.float32,
-                "down_proj": torch.uint8,
-                "down_scale": torch.float8_e4m3fn,
-                "down_global_scale": torch.float32,
-            }
-        if self.weight_format == "mxfp8":
-            return {
-                "gate_up_proj": torch.float8_e4m3fn,
-                "gate_up_scale": torch.uint8,
-                "down_proj": torch.float8_e4m3fn,
-                "down_scale": torch.uint8,
-            }
-        return {}
-
     def _attach_weight_loaders(self) -> None:
-        if self.weight_format is None:
-            self.gate_up_proj.weight_loader = self._load_gate_up
-            self.down_proj.weight_loader = self._load_down
+        self.gate_up_proj.weight_loader = self._load_gate_up
+        self.down_proj.weight_loader = self._load_down
 
     def _apply(self, fn, recurse=True):
         # new parameters (a dtype or device move, ``to_empty``) lose their loaders
@@ -688,32 +610,6 @@ class FusedExperts(nn.Module, LoraCapable):
     ) -> torch.Tensor:
         """The fused Triton kernel on a GPU, else the naive loop, over local ids, adding
         ``lora``'s deltas (the bound twin's) after each GEMM."""
-        if self.weight_format is not None:
-            if lora is not None:
-                raise NotImplementedError(f"LoRA is not supported on {self.weight_format} quantized experts")
-            if self.weight_format == "nvfp4":
-                if _HAS_FUSED and hidden_states.is_cuda:
-                    return _fused_experts_nvfp4(
-                        hidden_states, self.gate_up_proj, self.gate_up_scale, self.gate_up_global_scale,
-                        self.down_proj, self.down_scale, self.down_global_scale,
-                        routing_weights, selected_experts, skip_invalid=skip_invalid, softcaps=self.softcaps,
-                    )
-                w13 = dequant_nvfp4(
-                    self.gate_up_proj, self.gate_up_scale, self.gate_up_global_scale, dtype=hidden_states.dtype,
-                )
-                w2 = dequant_nvfp4(self.down_proj, self.down_scale, self.down_global_scale, dtype=hidden_states.dtype)
-            else:
-                if _HAS_FUSED and hidden_states.is_cuda:
-                    return _fused_experts_mxfp8(
-                        hidden_states, self.gate_up_proj, self.gate_up_scale, self.down_proj, self.down_scale,
-                        routing_weights, selected_experts, skip_invalid=skip_invalid, softcaps=self.softcaps,
-                    )
-                w13 = dequant_mxfp8(self.gate_up_proj, self.gate_up_scale, dtype=hidden_states.dtype)
-                w2 = dequant_mxfp8(self.down_proj, self.down_scale, dtype=hidden_states.dtype)
-            return dispatch_experts_fused(
-                hidden_states, w13, w2, self.num_local_experts,
-                selected_experts, routing_weights, skip_invalid=skip_invalid, softcaps=self.softcaps,
-            )
         if _HAS_FUSED and hidden_states.is_cuda:
             return _fused_experts(
                 hidden_states, self.gate_up_proj, self.down_proj,
@@ -944,7 +840,7 @@ class ParallelSparseMoeBlock(nn.Module):
         shared = None if self.shared_expert is None else self.shared_expert(flat)
 
         # the experts move slots to the sentinel under a mask or EP, and TP > 1 doesn't align
-        can_align = token_valid is None and self.comm_group.world_size == 1 and self.experts.weight_format is None
+        can_align = token_valid is None and self.comm_group.world_size == 1
         routing_weights, selected_experts, router_states_next, alignment = _route(
             self.gate, flat, self.experts.gate_up_proj if can_align else None, router_states,
         )

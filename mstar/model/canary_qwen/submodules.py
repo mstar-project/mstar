@@ -4,10 +4,10 @@ in at its placeholders. The encoder node is the shared
 ``FastConformerEncoderSubmodule`` with the projection into the LLM's width."""
 from __future__ import annotations
 
-from mstar.model.components.sampled_token_decoder import DeclaredTokenDecoder
+from mstar.model.components.sampled_token_decoder import SampledTokenDecoder
 
 
-class CanaryQwenLLMSubmodule(DeclaredTokenDecoder):
+class CanaryQwenLLMSubmodule(SampledTokenDecoder):
     # off: with torch.compile, Canary-Qwen's throughput was 7-15% lower at c=1-64 (H100 A/B)
     disable_torch_compile = True
     # the ladder it captured before moving onto the scaffold

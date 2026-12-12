@@ -151,10 +151,6 @@ def test_specs_equal_the_hand_written_ones_after_yaml_overrides():
     _assert_specs_equal(specs, reference)
 
 
-def test_the_port_writes_no_spec_by_hand():
-    assert _model().get_node_resources() == []
-
-
 def test_the_value_of_host_fields_is_on_a_node_with_no_prefix_keys():
     labels = _model().kv_labels()
     assert all(label.keys is None for label in labels[TALKER_KV].values()), "the Talker's host field has no snapshot"

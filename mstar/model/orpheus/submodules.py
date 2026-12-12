@@ -9,7 +9,7 @@ from mstar.communication.tensors import NameToTensorList
 from mstar.conductor.request_info import CurrentForwardPassInfo
 from mstar.engine.accelerator_graph_config import AcceleratorGraphConfig, BatchedAcceleratorGraphConfig
 from mstar.engine.engine import ExecutingBatch
-from mstar.model.components.sampled_token_decoder import DeclaredTokenDecoder
+from mstar.model.components.sampled_token_decoder import SampledTokenDecoder
 from mstar.model.orpheus.config import SNAC_LEFT_REACH_FRAMES, OrpheusModelConfig
 from mstar.model.submodule_base import (
     EMPTY_INPUT_METADATA,
@@ -23,7 +23,7 @@ from mstar.streaming.stream_buffer import StreamChunkInfo
 logger = logging.getLogger(__name__)
 
 
-class OrpheusLLMSubmodule(DeclaredTokenDecoder):
+class OrpheusLLMSubmodule(SampledTokenDecoder):
     """Llama 3.2 3B for Orpheus TTS: samples the audio tokens the SNAC node decodes."""
 
     PREFILL_WALK = "prefill"

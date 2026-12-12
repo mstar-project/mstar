@@ -1,9 +1,10 @@
-"""Prometheus metrics at ``/metrics`` (``--enable-metrics``).
+"""Prometheus metrics rendered by ``ServingMetrics`` (``--enable-metrics``).
 
-Requests go through the FastAPI app and the API server's real message thread;
-the conductor is a stand-in fed the messages the real one sends, and so is the
-data worker except in the data worker's own tests, which run its real thread.
-Each test scrapes ``/metrics`` and reads the samples back.
+Requests go through ``APIServer`` (and ``RustFrontendBridge``) and the API
+server's real message thread; the conductor is a stand-in fed the messages the
+real one sends, and so is the data worker except in the data worker's own
+tests, which run its real thread. Each test renders the metrics registry and
+reads the samples back.
 """
 
 from __future__ import annotations
@@ -18,14 +19,12 @@ import threading
 import time
 import types
 
-import httpx
 import pytest
 from api_server_helpers import StandInSocket, make_test_api_server
-from fastapi import HTTPException
-from fastapi.testclient import TestClient
 
 import mstar.communication.wire_types  # noqa: F401  (registers the wire tags)
 from mstar.api_server import entrypoint
+from mstar.api_server.errors import APIError
 from mstar.api_server.request_types import (
     APIServerMessage,
     ConductorStatus,
@@ -151,10 +150,7 @@ class _Served:
         )))
 
     def scrape(self) -> dict:
-        r = TestClient(entrypoint.app).get("/metrics")
-        assert r.status_code == 200, r.text
-        assert r.headers["content-type"].startswith("text/plain")
-        return _parse(r.text)
+        return _parse(self.server.metrics.render().decode())
 
 
 def _complete(key, conductor_ingest_time=0.0, conductor_finish_time=0.0, **kwargs):
@@ -183,7 +179,6 @@ def _serve(monkeypatch, tmp_path, metrics=True):
     )
     if metrics:
         server.enable_metrics()
-    monkeypatch.setattr(entrypoint, "api_server", server)
     thread = threading.Thread(target=server._process_messages, daemon=True)
     thread.start()
     try:
@@ -224,31 +219,25 @@ def _wait(pred, timeout=5.0):
         time.sleep(0.005)
 
 
-def test_metrics_answer_404_until_enabled(monkeypatch):
-    monkeypatch.setattr(entrypoint, "api_server", make_test_api_server())
-    r = TestClient(entrypoint.app).get("/metrics")
-    assert r.status_code == 404
-    assert "--enable-metrics" in r.json()["detail"]
-
-
 @pytest.mark.parametrize("streaming", [False, True])
 def test_a_generate_request_moves_the_counter_and_both_histograms(served, streaming):
-    form = {"text": "hi", "output_modalities": "text,audio", "streaming": str(streaming).lower()}
     labels = _labels(output_modalities="audio,text")
 
     async def run():
-        transport = httpx.ASGITransport(app=entrypoint.app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-            pending = asyncio.create_task(client.post("/generate", data=form))
-            while not served.data_worker.inputs:
-                await asyncio.sleep(0.005)
-            during = served.scrape()
-            served.answer(served.key())
-            return await pending, during
+        rid = served.server.submit_request(
+            text="hi", input_modalities=["text"], output_modalities=["text", "audio"], streaming=streaming,
+        )
+        during = served.scrape()
+        served.answer(served.key())
+        if streaming:
+            chunks = [c async for c in served.server.iter_result_chunks(rid)]
+        else:
+            chunks = await served.server.collect_results(rid)
+        return chunks, during
 
-    r, during = asyncio.run(run())
+    chunks, during = asyncio.run(run())
 
-    assert r.status_code == 200, r.text
+    assert len(chunks) == 1
     assert during[("mstar_requests_in_flight", _labels())] == 1
     after = served.scrape()
     assert after[("mstar_requests_in_flight", _labels())] == 0
@@ -266,24 +255,6 @@ def test_a_generate_request_moves_the_counter_and_both_histograms(served, stream
     first = after[("mstar_time_to_first_output_seconds_sum", labels)]
     e2e = after[("mstar_e2e_request_latency_seconds_sum", labels)]
     assert 0 < first <= e2e
-
-
-def test_metrics_need_no_api_key_while_generate_still_does(served):
-    """Scrapers carry no key, like the /health probe; the request routes keep it."""
-    from mstar.api_server import auth
-
-    entrypoint.api_key_guard.set("s3cret-key")
-    try:
-        client = TestClient(entrypoint.app)
-        assert client.post("/generate", data={"text": "hi"}).status_code == 401
-        assert client.post("/generate", data={"text": "hi"},
-                           headers={"Authorization": "Bearer wrong"}).status_code == 401
-        assert not served.data_worker.inputs
-        r = client.get("/metrics")
-        assert r.status_code == 200
-        assert "mstar_requests_in_flight" in r.text
-    finally:
-        entrypoint.api_key_guard.set(auth.resolve_api_key())
 
 
 class _BridgeSocket:
@@ -378,135 +349,14 @@ def test_the_rust_bridge_exports_the_frontend_s_refusal_counts(served):
     assert first == {("/generate", "401"): 3, ("unmatched", "404"): 1}
     assert second == {("/generate", "401"): 3, ("/generate", "409"): 1, ("unmatched", "404"): 1}
     assert _refusals(served.scrape()) == second
-
-
-_KEY = {"Authorization": "Bearer s3cret-key"}
-_CHAT = {"model": "dummy", "messages": [{"role": "user", "content": "hi"}]}
-
-
-@pytest.fixture
-def refusing(served, monkeypatch):
-    """The served app with an API key and a 1 MiB body limit."""
-    from mstar.api_server import auth
-
-    monkeypatch.setenv("MSTAR_MAX_BODY_MB", "1")
-    # BodyLimitMiddleware reads the limit when the stack is built.
-    monkeypatch.setattr(entrypoint.app, "middleware_stack", entrypoint.app.build_middleware_stack())
-    entrypoint.api_key_guard.set("s3cret-key")
-    yield TestClient(entrypoint.app)
-    entrypoint.api_key_guard.set(auth.resolve_api_key())
-
-
-def _chunked(total: int):
-    for _ in range(total // 2**16):
-        yield b"x" * 2**16
-
-
-def _in_flight_id(served, client):
-    served.server.submit_request(text="x", request_id="X", streaming=False, **TEXT)
-    return client.post("/generate", data={"text": "hi", "request_id": "X"}, headers=_KEY)
-
-
-@pytest.mark.parametrize("send,status,route", [
-    (lambda s, c: c.post("/generate", data={"text": "hi"}), 401, "/generate"),
-    (lambda s, c: c.post("/no/such/route"), 401, "unmatched"),
-    # Declared Content-Length: refused before routing; chunked: while the route reads it.
-    (lambda s, c: c.post("/v1/chat/completions", content=b"x" * 2**21,
-                         headers={**_KEY, "content-type": "application/json"}), 413, "/v1/chat/completions"),
-    (lambda s, c: c.post("/generate", content=_chunked(2**21),
-                         headers={**_KEY, "content-type": "multipart/form-data; boundary=b"}), 413, "/generate"),
-    (lambda s, c: c.post("/v1/chat/completions", json={"messages": "hi"}, headers=_KEY), 400, "/v1/chat/completions"),
-    (lambda s, c: c.post("/generate", data={"text": "hi", "model_kwargs": "{"}, headers=_KEY), 400, "/generate"),
-    (_in_flight_id, 409, "/generate"),
-    (lambda s, c: c.get("/no/such/route", headers=_KEY), 404, "unmatched"),
-    # The served model has no OpenAI adapter.
-    (lambda s, c: c.post("/v1/chat/completions", json=_CHAT, headers=_KEY), 404, "/v1/chat/completions"),
-    (lambda s, c: c.get("/generate", headers=_KEY), 405, "/generate"),
-], ids=["401", "401-unmatched", "413-declared", "413-chunked", "400-schema", "400", "409", "404-unmatched",
-        "404-no-adapter", "405"])
-def test_a_request_refused_before_the_api_server_counts_by_route_template_and_status(
-        served, refusing, send, status, route):
-    assert send(served, refusing).status_code == status
-    assert _refusals(served.scrape()) == {(route, str(status)): 1}
-    assert len(served.data_worker.inputs) == (1 if status == 409 else 0)
-
-
-def test_every_route_keeps_its_template_when_refused_before_routing(served, refusing):
-    """The API key refuses before the router picks a route; the refusal still
-    carries the route's template, for every route the app serves (a router
-    included later must also be listed in ``RefusalMiddleware``'s routes)."""
-    from mstar.api_server.auth import UNAUTHENTICATED_PATHS
-
-    paths = {path: next(iter(ops)) for path, ops in entrypoint.app.openapi()["paths"].items()
-             if path not in UNAUTHENTICATED_PATHS}
-    assert {"/generate", "/v1/chat/completions", "/v1/images/edits"} <= set(paths)
-    for path, method in paths.items():
-        assert refusing.request(method, path).status_code == 401, path
-    assert _refusals(served.scrape()) == {(path, "401"): 1 for path in paths}
-
-
-def test_a_request_the_engine_fails_is_not_a_refusal_but_one_refused_first_is(served, refusing):
-    """Both answer 400. The submitted one is counted once, as an error in
-    ``mstar_requests_total``; only the other is a refusal."""
-
-    async def run():
-        transport = httpx.ASGITransport(app=entrypoint.app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://test", headers=_KEY) as client:
-            pending = asyncio.create_task(client.post("/generate", data={"text": "hi", "streaming": "false"}))
-            while not served.data_worker.inputs:
-                await asyncio.sleep(0.005)
-            served.fail(served.key(), status=400)
-            failed = await pending
-            refused = await client.post("/generate", data={"text": "hi", "model_kwargs": "[1]"})
-            return failed, refused
-
-    failed, refused = asyncio.run(run())
-
-    assert (failed.status_code, refused.status_code) == (400, 400)
-    samples = served.scrape()
-    assert _refusals(samples) == {("/generate", "400"): 1}
-    assert _count(samples, "error") == 1
-
-
-def test_a_served_request_is_not_a_refusal(served):
-    async def run():
-        transport = httpx.ASGITransport(app=entrypoint.app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-            pending = asyncio.create_task(client.post("/generate", data={"text": "hi", "streaming": "false"}))
-            while not served.data_worker.inputs:
-                await asyncio.sleep(0.005)
-            served.answer(served.key())
-            return await pending
-
-    assert asyncio.run(run()).status_code == 200
-    samples = served.scrape()
-    assert "mstar_http_refusals_total" in TestClient(entrypoint.app).get("/metrics").text
-    assert _refusals(samples) == {}
-    assert _count(samples, "success") == 1
-
-
-def test_refusals_count_from_when_metrics_are_turned_on(monkeypatch):
-    pytest.importorskip("prometheus_client")
-    from mstar.api_server import auth
-
-    server = make_test_api_server(preprocess_worker=_DataWorker())
-    monkeypatch.setattr(entrypoint, "api_server", server)
-    client = TestClient(entrypoint.app)
-    entrypoint.api_key_guard.set("s3cret-key")
-    try:
-        assert client.post("/generate", data={"text": "hi"}).status_code == 401
-        server.enable_metrics()
-        assert client.post("/generate", data={"text": "hi"}).status_code == 401
-    finally:
-        entrypoint.api_key_guard.set(auth.resolve_api_key())
-    assert _refusals(_parse(client.get("/metrics").text)) == {("/generate", "401"): 1}
+    assert "mstar_http_refusals_total" in served.server.metrics.render().decode()
 
 
 def _engine_fails(served):
     async def run():
         served.server.submit_request(text="x", request_id="r", streaming=False, **TEXT)
         served.fail(served.key())
-        with pytest.raises(HTTPException) as e:
+        with pytest.raises(APIError) as e:
             await served.server.collect_results("r")
         assert e.value.status_code == 500
     asyncio.run(run())
@@ -527,7 +377,7 @@ def _non_streaming_times_out(served):
 
     async def run():
         served.server.submit_request(text="x", request_id="r", streaming=False, **TEXT)
-        with pytest.raises(HTTPException, match="timed out"):
+        with pytest.raises(APIError, match="timed out"):
             await served.server.collect_results("r")
     asyncio.run(run())
 
@@ -537,7 +387,7 @@ def _stream_times_out(served):
 
     async def run():
         served.server.submit_request(text="x", request_id="r", **TEXT)
-        with pytest.raises(HTTPException, match="timed out"):
+        with pytest.raises(APIError, match="timed out"):
             async for _ in served.server.iter_result_chunks("r"):
                 pass
     asyncio.run(run())
@@ -566,31 +416,6 @@ def test_each_way_a_request_ends_counts_once_under_its_outcome(served, end, outc
     # Latency histograms hold successful requests only.
     assert samples.get(("mstar_e2e_request_latency_seconds_count", _labels(output_modalities="text")), 0) == 0
     assert samples[("mstar_requests_in_flight", _labels())] == 0
-
-
-@pytest.mark.parametrize("stream", [False, True])
-def test_a_reply_its_handler_ends_whole_counts_as_a_success(served, stream):
-    """A reply the API server ends at a stop string stops its request in the
-    engine, and counts as a success, timed like one."""
-    from mstar.api_server.openai import reply
-
-    async def run():
-        served.server.submit_request(text="x", request_id="r", streaming=stream, **TEXT)
-        events = reply.reply_events(served.server, "r", stops=["STOP"])
-        served.data_worker.chunks.put(ResultChunk(request_id=served.key(), modality="text", data=b"done STOP and on"))
-        if stream:
-            return [e async for batch in events for e in batch]
-        return await reply.collect(events)
-
-    events = asyncio.run(run())
-
-    assert events[-1].stop_string == "STOP"
-    samples = served.scrape()
-    counted = {o: _count(samples, o) for o in metrics_module.OUTCOMES if _count(samples, o)}
-    assert counted == {"success": 1}
-    assert samples[("mstar_e2e_request_latency_seconds_count", _labels(output_modalities="text"))] == 1
-    assert samples[("mstar_requests_in_flight", _labels())] == 0
-    assert served.data_worker.aborted == [served.key()], "the request still stops in the engine"
 
 
 @pytest.mark.parametrize("outcome", ["success", None])
@@ -640,18 +465,15 @@ def test_a_request_s_stages_are_observed_from_its_timestamps(served):
     stamps = {}
 
     async def run():
-        transport = httpx.ASGITransport(app=entrypoint.app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-            pending = asyncio.create_task(client.post("/generate", data={"text": "hi"}))
-            while not served.data_worker.inputs:
-                await asyncio.sleep(0.005)
-            stamps["ingest"] = time.perf_counter()
-            await asyncio.sleep(0.05)
-            stamps["finish"] = time.perf_counter()
-            served.answer(served.key(), ingest=stamps["ingest"], finish=stamps["finish"])
-            return await pending
+        rid = served.server.submit_request(text="hi", streaming=True, **TEXT)
+        stream = served.server.iter_result_chunks(rid)
+        stamps["ingest"] = time.perf_counter()
+        await asyncio.sleep(0.05)
+        stamps["finish"] = time.perf_counter()
+        served.answer(served.key(), ingest=stamps["ingest"], finish=stamps["finish"])
+        return [c async for c in stream]
 
-    assert asyncio.run(run()).status_code == 200
+    assert len(asyncio.run(run())) == 1
 
     s = served.scrape()
     e2e_n, e2e = _hist(s, "mstar_e2e_request_latency_seconds", output_modalities="text")
@@ -692,7 +514,7 @@ def test_output_is_counted_per_modality_and_each_first_chunk_is_timed(served):
     served.server.submit_request(text="y", request_id="e", streaming=False, **TEXT)
     served.data_worker.chunks.put(ResultChunk(
         request_id=served.key(2), modality="error", data=b"bad image", metadata={"status": 400}))
-    with pytest.raises(HTTPException):
+    with pytest.raises(APIError):
         asyncio.run(served.server.collect_results("e"))
 
     s = served.scrape()
@@ -1008,7 +830,9 @@ def test_transfers_reach_metrics_from_the_conductor_and_the_data_worker(served, 
 
     served.conductor.inbox.put(wire.decode(wire.encode(
         APIServerMessage("conductor_status", conductor._status()))))
-    samples = _scrape_until(served, _transfers)
+    samples = _scrape_until(
+        served, lambda s: ("mstar_transfers_total", "enc", "llm", "SHM") in _transfers(s),
+    )
     got = _transfers(samples)
     sums = [v for k, v in got.items() if k[0] == "mstar_transfer_seconds_sum"]
     assert len(sums) == 2 and all(s > 0 for s in sums)
@@ -1158,14 +982,13 @@ class _RealDataWorker:
 
 
 @pytest.fixture
-def real_data_worker(monkeypatch, tmp_path):
+def real_data_worker(tmp_path):
     pytest.importorskip("prometheus_client")
     started = []
 
     def start(**kwargs):
         served = _RealDataWorker(tmp_path, **kwargs)
         started.append(served)
-        monkeypatch.setattr(entrypoint, "api_server", served.server)
         return served
 
     yield start
@@ -1232,11 +1055,12 @@ def test_the_data_worker_times_preprocessing_and_counts_failures_by_input_modali
     served.submit("slow")
     served.submit("describe", [("image", png)], ("image", "text"))
     served.submit("transcribe", [("audio", short)], ("audio", "text"))
-    r = TestClient(entrypoint.app).post(
-        "/generate", data={"text": "describe", "streaming": "false"},
-        files={"files": ("upload.png", corrupt, "image/png")},
-    )
-    assert r.status_code == 400 and "image is not in a format" in r.text, r.text
+    bad_png = tmp_path / "upload.png"
+    bad_png.write_bytes(corrupt)
+    bad_rid = served.submit("describe", [("image", str(bad_png))], ("image", "text"))
+    with pytest.raises(APIError) as err:
+        asyncio.run(served.server.collect_results(bad_rid))
+    assert err.value.status_code == 400 and "image is not in a format" in err.value.detail
     served.submit("compare", [("image", png), ("image", png2)], ("image", "text"))
     served.submit("transcribe", [("audio", long)], ("audio", "text"))
     served.submit("raise")
@@ -1449,74 +1273,6 @@ def test_metrics_start_after_the_warmup_requests_and_before_the_bind(monkeypatch
     assert events == ["setup", "warmup", "metrics", "bind"]
 
 
-def test_python_frontend_serves_from_uvicorn_without_mstar_server(monkeypatch, tmp_path):
-    """``--python-frontend`` binds uvicorn, after the warmups and metrics as
-    mstar-server is, and never looks for an mstar-server build."""
-    from mstar.api_server import rust_frontend
-
-    events = []
-
-    class _Server:
-        fatal_error = None
-        model_config: dict = {}
-
-        def __init__(self, **kwargs):
-            pass
-
-        def finalize_setup(self):
-            events.append("setup")
-            return WorkersReady(declaration_digests={})
-
-        def enable_metrics(self):
-            events.append("metrics")
-
-        def set_on_fatal(self, callback):
-            pass
-
-        def cleanup(self):
-            pass
-
-    class _Uvicorn:
-        started = True
-
-        def __init__(self, config):
-            pass
-
-        def run(self):
-            events.append("bind")
-
-    def no_binary(explicit=None):
-        raise AssertionError("--python-frontend looked for mstar-server")
-
-    cfg = _config(monkeypatch, tmp_path, "model: fake\nwarmup_requests:\n  - text: hi\n")
-    monkeypatch.setattr(rust_frontend, "find_server_binary", no_binary)
-    monkeypatch.setattr(entrypoint, "api_server", None, raising=False)
-    monkeypatch.setattr(entrypoint, "MISSING_DEPENDENCY", None)
-    monkeypatch.setattr(entrypoint, "APIServer", _Server)
-    monkeypatch.setattr(entrypoint.mp, "get_context",
-                        lambda method: types.SimpleNamespace(Process=lambda **kw: types.SimpleNamespace(
-                            pid=1, start=lambda: None)))
-    monkeypatch.setattr(entrypoint, "_data_parallel_replicas",
-                        lambda model, config_path: entrypoint.DataParallelReplicas(1, 1))
-    monkeypatch.setattr(entrypoint, "_run_warmup_requests",
-                        lambda server, specs, replicas, **kw: events.append("warmup"))
-    monkeypatch.setattr(entrypoint.uvicorn, "Server", _Uvicorn)
-    monkeypatch.setattr(entrypoint.ws_frames, "start", lambda: None)
-    monkeypatch.setattr(entrypoint, "_shutdown_conductor_process", lambda proc: None)
-
-    entrypoint.main(["--config", cfg, "--enable-metrics", "--python-frontend"])
-
-    assert events == ["setup", "warmup", "metrics", "bind"]
-
-
-@pytest.mark.parametrize("extra", [["--rust-frontend"], ["--rust-frontend-bin", "/x/mstar-server"]])
-def test_python_frontend_takes_no_mstar_server_flags(monkeypatch, tmp_path, extra):
-    cfg = _config(monkeypatch, tmp_path)
-    with pytest.raises(SystemExit) as exited:
-        entrypoint.main(["--config", cfg, "--python-frontend", *extra])
-    assert exited.value.code == 2
-
-
 def _serve_against(monkeypatch, tmp_path, server_code: str, bridge_runs: bool):
     """Run ``mstar serve`` with a fake model and bridge, and ``server_code`` as
     mstar-server. With ``bridge_runs`` the bridge runs until it is stopped;
@@ -1608,6 +1364,7 @@ def test_mstar_serve_exits_after_mstar_server(monkeypatch, tmp_path):
 def test_the_api_server_reads_the_placement_and_refuses_declarations_the_conductor_doesnt_share(monkeypatch, tmp_path):
     """A declaration can follow the placement, as Bagel's nodes follow its CFG branches, and only `get_worker_graphs`
     reads the placement. The API server reads it before it declares, and stops before the bind on a mismatch."""
+    from mstar.api_server import rust_frontend
     from mstar.model import registry
 
     calls = []
@@ -1651,12 +1408,14 @@ def test_the_api_server_reads_the_placement_and_refuses_declarations_the_conduct
 
     cfg = _config(monkeypatch, tmp_path)
     monkeypatch.setattr(registry, "get_model_class", lambda name: _Placed)
-    monkeypatch.setattr(entrypoint, "api_server", entrypoint.api_server)
+    monkeypatch.setattr(entrypoint, "api_server", getattr(entrypoint, "api_server", None), raising=False)
     monkeypatch.setattr(entrypoint, "MISSING_DEPENDENCY", None)
     monkeypatch.setattr(entrypoint, "APIServer", _Server)
     monkeypatch.setattr(entrypoint.mp, "get_context",
                         lambda method: types.SimpleNamespace(Process=lambda **kw: _Conductor()))
-    monkeypatch.setattr(entrypoint.uvicorn, "Server", lambda config: pytest.fail("bound with a mismatch"))
+    monkeypatch.setattr(
+        rust_frontend, "launch_rust_server", lambda *a, **k: pytest.fail("bound with a mismatch"),
+    )
     monkeypatch.setattr(entrypoint, "_shutdown_conductor_process", lambda proc: None)
 
     with pytest.raises(RuntimeError, match=r"the API server and the conductor declare different state: kv \(only on "
@@ -1683,7 +1442,7 @@ def _conductor_spawn_kwargs(monkeypatch, tmp_path, *argv) -> dict:
             pass
 
     cfg = _config(monkeypatch, tmp_path)
-    monkeypatch.setattr(entrypoint, "api_server", entrypoint.api_server)
+    monkeypatch.setattr(entrypoint, "api_server", getattr(entrypoint, "api_server", None), raising=False)
     monkeypatch.setattr(entrypoint, "MISSING_DEPENDENCY", None)
     monkeypatch.setattr(entrypoint, "APIServer", _Server)
     monkeypatch.setattr(entrypoint.mp, "get_context", lambda method: types.SimpleNamespace(
@@ -1738,7 +1497,7 @@ def test_enable_metrics_with_the_rust_frontend_starts(monkeypatch, tmp_path):
     monkeypatch.setattr(entrypoint, "MISSING_DEPENDENCY", None)
     # main() resolves the binary before loading anything; CI builds none.
     monkeypatch.setattr(rust_frontend, "find_server_binary", lambda explicit=None: "mstar-server")
-    assert _main_until_api_server(monkeypatch, tmp_path, "--enable-metrics", "--rust-frontend")
+    assert _main_until_api_server(monkeypatch, tmp_path, "--enable-metrics")
 
 
 def test_mstar_serve_forwards_enable_metrics(monkeypatch):

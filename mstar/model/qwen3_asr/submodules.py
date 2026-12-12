@@ -21,7 +21,7 @@ from mstar.conductor.request_info import CurrentForwardPassInfo
 from mstar.model.components.audio_features import LogMelSpectrogram
 from mstar.model.components.aut_encoder import AuTEncoder
 from mstar.model.components.aut_submodule import AuTEncoderSubmodule
-from mstar.model.components.sampled_token_decoder import DeclaredTokenDecoder
+from mstar.model.components.sampled_token_decoder import SampledTokenDecoder
 from mstar.model.qwen3_asr.config import AUT_TOKENS, Qwen3ASRModelConfig
 from mstar.model.submodule_base import NodeInputs
 
@@ -76,7 +76,7 @@ class Qwen3ASREncoderSubmodule(AuTEncoderSubmodule):
 # ===================================================================
 
 
-class Qwen3ASRLLMSubmodule(DeclaredTokenDecoder):
+class Qwen3ASRLLMSubmodule(SampledTokenDecoder):
     """Dense Qwen3 decoder. Prefill is captured on packed token buckets, decode
     on batch size."""
 
