@@ -18,7 +18,7 @@ class KVFormatName(Enum):
     BFLOAT16 = "bfloat16"
     FLOAT32 = "float32"
     FLOAT64 = "float64"
-    FP8_E4M3 = "fp8_e4m3"
+    FP8_E4M3FN = "fp8_e4m3fn"
 
     def __str__(self) -> str:
         return self.value
@@ -117,7 +117,9 @@ class KVQuant:
         on a pool of ``num_layers`` layers and ``num_kv_heads`` unsharded KV heads. Raises a ValueError naming what is
         wrong."""
         if not isinstance(block, Mapping) or "format" not in block or block.keys() - {"format", "scales"}:
-            raise ValueError(f"quant takes `format` and `scales`, as {{format: fp8_e4m3, scales: unit}}. Got {block!r}")
+            raise ValueError(
+                f"quant takes `format` and `scales`, as {{format: fp8_e4m3fn, scales: unit}}. Got {block!r}"
+            )
         name, scales = block["format"], block.get("scales", "unit")
         if (format := _FORMATS_BY_NAME.get(name)) not in KV_FORMATS:
             raise ValueError(
@@ -159,7 +161,7 @@ def _read_scales(path: str, shape: tuple[int, int]) -> list[torch.Tensor]:
 class Fp8KV(KVFormat):
     """K and V stored in e4m3, each divided by the scale of its layer and KV head as it is written."""
 
-    name = KVFormatName.FP8_E4M3
+    name = KVFormatName.FP8_E4M3FN
     stored_dtype = torch.float8_e4m3fn
     # the clamp before the cast, e4m3's largest finite value
     bound = _E4M3_MAX

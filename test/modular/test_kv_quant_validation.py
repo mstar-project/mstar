@@ -15,7 +15,7 @@ from test_validate_deployment import _cfg, _mla_llm, _Model, _paged_llm, _proble
 from mstar.engine.state import Array, Attend, Bidirectional, Causal, KVEntry, KVFormatName, PagedNHD, Read, Window
 from mstar.model.base import KVLabel
 
-FP8 = {"kv": {"quant": {"format": "fp8_e4m3"}}}
+FP8 = {"kv": {"quant": {"format": "fp8_e4m3fn"}}}
 
 
 class _Declaring(_Model):
@@ -36,13 +36,13 @@ def _kv(layers=frozenset({0, 1, 2, 3}), **reads) -> Array:
 
 def test_a_hand_written_pool_is_refused_since_its_writes_and_reads_skip_the_contract(tmp_path):
     _refused(_paged_llm(), _cfg(tmp_path, resources=FP8),
-             r"resources\.kv: quant stores the pool in fp8_e4m3, and only a pool a state-contract Array declares can "
+             r"resources\.kv: quant stores the pool in fp8_e4m3fn, and only a pool a state-contract Array declares can "
              r"be quantized")
 
 
 def test_an_mla_pool_is_refused_by_its_layout(tmp_path):
     problems = _problems(_mla_llm(), _cfg(tmp_path, resources=FP8))
-    assert "resources.kv: quant stores the pool in fp8_e4m3, which its MLA pages don't store. They store bfloat16, " \
+    assert "resources.kv: quant stores the pool in fp8_e4m3fn, which its MLA pages don't store. They store bfloat16, " \
            "float16, float32, float64" in problems, problems
 
 
@@ -75,7 +75,7 @@ def test_a_pool_placed_by_position_over_two_sp_ranks_is_left_to_its_readers(tmp_
 
 def test_a_declared_pool_is_refused_by_an_attention_that_reads_plain_formats_only(tmp_path):
     _refused(_Declaring(_kv()), _cfg(tmp_path, resources=FP8),
-             r"resources\.kv: quant stores the pool in fp8_e4m3, and resource 'attn' \(AttentionSpec\) reads it in "
+             r"resources\.kv: quant stores the pool in fp8_e4m3fn, and resource 'attn' \(AttentionSpec\) reads it in "
              r"bfloat16, float16, float32, float64 only")
 
 
@@ -90,23 +90,23 @@ def test_a_cross_attention_array_is_refused_by_its_reader(tmp_path):
                     reads={"x": Read(mask=Bidirectional(), op=Attend(q_heads=8), queries="kv")})
     model = _Declaring(_kv(layers=frozenset({0, 1})), context, pools=("kv", "ctx"))
     _refused(model, _cfg(tmp_path, resources={"ctx": FP8["kv"]}),
-             r"resources\.ctx: quant stores the pool in fp8_e4m3, and resource 'x' \(CrossAttentionSpec\) reads it in "
-             r"bfloat16, float16, float32, float64 only")
+             r"resources\.ctx: quant stores the pool in fp8_e4m3fn, and resource 'x' \(CrossAttentionSpec\) reads it "
+             r"in bfloat16, float16, float32, float64 only")
 
 
 def test_qwen3_asrs_decoder_cache_is_refused_by_its_attention(tmp_path, monkeypatch):
     """The shipped Qwen3 decoder on the contract: its RoPE resource reads no stored value, so only the attention
     refuses."""
     config = yaml.safe_load((ROOT / "configs/qwen3_asr.yaml").read_text())
-    config["resources"]["kv_cache"]["quant"] = {"format": "fp8_e4m3", "scales": "unit"}
+    config["resources"]["kv_cache"]["quant"] = {"format": "fp8_e4m3fn", "scales": "unit"}
     path = tmp_path / "cfg.yaml"
     path.write_text(yaml.safe_dump(config))
     _refused(_qwen3_asr(config["model"], {}, tmp_path, monkeypatch), str(path),
-             r"resources\.kv_cache: quant stores the pool in fp8_e4m3, and resource '\w+' \(AttentionSpec\) reads "
+             r"resources\.kv_cache: quant stores the pool in fp8_e4m3fn, and resource '\w+' \(AttentionSpec\) reads "
              r"it in bfloat16, float16, float32, float64 only")
 
 
 def test_a_state_op_names_plain_formats_only_since_its_target_carries_no_scales():
-    with pytest.raises(ValueError, match=r"PagedNHD.kv_formats names \['fp8_e4m3'\], and a state op's target carries "
+    with pytest.raises(ValueError, match=r"PagedNHD.kv_formats names \['fp8_e4m3fn'\], and a state op's target carries "
                                          r"no scales"):
-        PagedNHD(kv_formats={KVFormatName.FP8_E4M3})
+        PagedNHD(kv_formats={KVFormatName.FP8_E4M3FN})

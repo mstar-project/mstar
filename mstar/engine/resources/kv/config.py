@@ -464,8 +464,8 @@ class PagedKVConfig(KVConfig):
             if not (dtype.is_floating_point and dtype.itemsize < 2):
                 raise
             raise ValueError(
-                f"{e}. To store K and V in fp8, set `quant: {{format: fp8_e4m3}}` and leave `dtype` as the dtype they "
-                "enter the cache in"
+                f"{e}. To store K and V in fp8, set `quant: {{format: fp8_e4m3fn}}` and leave `dtype` as the dtype "
+                "they enter the cache in"
             ) from None
 
     @property

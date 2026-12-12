@@ -15,7 +15,7 @@ CPU = torch.device("cpu")
 
 def _fp8(k_scale: torch.Tensor, v_scale: torch.Tensor | None = None, tp: int = 1, rank: int = 0) -> Fp8KV:
     v_scale = k_scale if v_scale is None else v_scale
-    return Fp8KV(KVQuant(KVFormatName.FP8_E4M3, "static", k_scale, v_scale, path="scales.safetensors"), tp, rank, CPU)
+    return Fp8KV(KVQuant(KVFormatName.FP8_E4M3FN, "static", k_scale, v_scale, path="scales.safetensors"), tp, rank, CPU)
 
 
 def _stored(fmt: Fp8KV, k: torch.Tensor, layer: int = 0) -> torch.Tensor:
@@ -90,4 +90,4 @@ def test_every_rank_of_a_pool_hashes_one_digest():
 
 def test_unit_scales_that_arent_all_one_are_refused():
     with pytest.raises(ValueError, match="unit scales are 1.0 for every layer and KV head"):
-        KVQuant(KVFormatName.FP8_E4M3, "unit", torch.full((3, 2), 0.5), torch.ones(3, 2))
+        KVQuant(KVFormatName.FP8_E4M3FN, "unit", torch.full((3, 2), 0.5), torch.ones(3, 2))
