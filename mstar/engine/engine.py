@@ -52,7 +52,6 @@ from mstar.engine.resources import (
 )
 from mstar.engine.resources.base import (
     CachedLease,
-    CachedSnapshot,
     EngineResourceInfo,
     KeyedWalks,
     StepAllowance,
@@ -93,7 +92,6 @@ from mstar.model.submodule_base import (
     HostRows,
     InputMetadata,
     InputSeqLenInfo,
-    LazyRequestStates,
     ModelInputsFromEngine,
     NodeInputs,
     NodeSubmodule,
@@ -947,8 +945,7 @@ class Engine:
         for node_name, submodule in submodules.items():
             # Inference only. `exec` is under no_grad, but `prepare_inputs` and
             # `postprocess_batch` are not, so anything they derive from a
-            # parameter would build a graph and pin its intermediates — for the
-            # whole request, once stashed in a `PerRequestState`.
+            # parameter would build a graph and pin its intermediates.
             submodule.requires_grad_(False)
             resources = {
                 label: self._resources[label] for label in node_to_resources.get(node_name, [])
@@ -1631,9 +1628,16 @@ class Engine:
                 self._keyed_walks.setdefault(node, set()).update(
                     walk for label in declared[key].values() for walk in label.keys.walks
                 )
+        from mstar.engine.resources.kv.manager import KVManager
+
         for key, spec in specs_by_key.items():
             if key in self._resources and spec.depends_on() <= self._resources.keys():
-                self._resources[key].bind_dependencies({dep: self._resources[dep] for dep in spec.depends_on()})
+                dependencies = {dep: self._resources[dep] for dep in spec.depends_on()}
+                # an engine built without `validate_deployment` checks each reader of a pool here
+                for pool in dependencies.values():
+                    if isinstance(pool, KVManager) and (refusal := pool.read_refusal(spec)):
+                        raise ValueError(refusal)
+                self._resources[key].bind_dependencies(dependencies)
         for key, resource in self._resources.items():
             if key not in opened:
                 resource.close_prefix_cache()
@@ -2007,7 +2011,7 @@ class Engine:
                     keys=keys,
                 )
 
-    def decide_cached_prefix(self, batch: ExecutingBatch) -> dict[str, dict[str, CachedLease | CachedSnapshot]]:
+    def decide_cached_prefix(self, batch: ExecutingBatch) -> dict[str, dict[str, CachedLease]]:
         """Rank 0's cached-prefix leases for the step it is sending, by wire id, taken now so the
         followers can take the same pages before they build it."""
         keyed = self._keyed_walks.get(batch.node_name)
@@ -2677,9 +2681,6 @@ class Engine:
             resources=submodule_mgmt.resources,
             piecewise_runners=submodule_mgmt.piecewise_runners,
             piecewise_leases=ctx.piecewise_leases,
-            # padding rows get their own states, like their cache streams:
-            # the submodule indexes this by step id, not by real rid
-            per_request_states=LazyRequestStates(submodule, rids),
             captured=lease is not None,
             # `inputs` is padded after the real rows under a lease
             real_seq_len=sum(inp.input_seq_len for inp in inputs[:len(request_ids)]),

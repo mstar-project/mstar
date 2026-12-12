@@ -342,10 +342,6 @@ def test_specs_equal_the_hand_written_ones_on_every_published_config(path, tmp_p
     _assert_equal_per_key(serving_resources(model, deployment), expected, kv_dtype)
 
 
-def test_qwen3_tts_writes_no_spec_by_hand():
-    assert _tts().get_node_resources() == []
-
-
 def test_canary_qwen_differs_only_in_a_page_size_that_means_the_same_pages():
     """The hand-written spec set 128 where the declaration leaves ``page_size`` None, whose default is 128. With no
     window the two give the same pages, arena and bytes, and `configs/canary_qwen.yaml` sets only ``max_num_pages``."""

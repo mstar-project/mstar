@@ -26,7 +26,7 @@ from mstar.engine.resources.attn.config import AttentionConfig, AttentionSpec, A
 from mstar.engine.resources.attn.workspace import Workspace
 from mstar.engine.resources.base import EngineResourceInfo
 from mstar.engine.resources.kv.config import KVSpec, KVStep, PagedKVConfig
-from mstar.engine.resources.kv.format import KVQuant
+from mstar.engine.resources.kv.format import KVFormatName, KVQuant
 from mstar.engine.resources.spec import CombinedSplit, resolve_spec_dependencies
 from mstar.engine.resources.step import BucketKey, Segment, SlotLease, StepContext
 from mstar.platforms import current_platform
@@ -65,7 +65,7 @@ class _Stack:
         cfg = PagedKVConfig(num_layers=LAYERS, num_qo_heads=QO, num_kv_heads=KV, head_dim=DIM, max_seq_len=1024,
                             page_size=PAGE, max_num_pages=PAGES)
         if fp8:
-            cfg.quant = KVQuant("fp8_e4m3", "static", K_SCALE, V_SCALE, path="scales.safetensors")
+            cfg.quant = KVQuant(KVFormatName.FP8_E4M3FN, "static", K_SCALE, V_SCALE, path="scales.safetensors")
         kv_spec = KVSpec(resource_key="kv", nodes={"LLM"}, config=cfg)
         attn_spec = AttentionSpec(resource_key="attn", nodes={"LLM"}, config=AttentionConfig(
             "kv", backend=AttnBackend.FLASHINFER, flashinfer_backend="fa2", splits=splits,
@@ -118,7 +118,7 @@ def _bound_on_cpu(fp8: bool):
     cfg = PagedKVConfig(num_layers=LAYERS, num_qo_heads=QO, num_kv_heads=KV, head_dim=DIM, max_seq_len=64,
                         page_size=PAGE, max_num_pages=8)
     if fp8:
-        cfg.quant = KVQuant("fp8_e4m3", "static", K_SCALE, V_SCALE, path="scales.safetensors")
+        cfg.quant = KVQuant(KVFormatName.FP8_E4M3FN, "static", K_SCALE, V_SCALE, path="scales.safetensors")
     kv = KVManager(cfg=cfg, name="kv", joint_comm_group=None,
                    transfer_engine_info=TransferEngineInfo("h", "h", LocalTransferEngine("h")),
                    device=torch.device("cpu"), dtype=torch.bfloat16)

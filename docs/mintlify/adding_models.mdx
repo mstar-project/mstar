@@ -19,7 +19,7 @@ Run the reference checkpoint on a small input and keep its output. Match that ou
 
 ## What you will create {#what-you-will-create}
 
-Create a package under `mstar/model/<name>/` that holds the checkpoint's config and weight loading, a model class and a submodule for each node. Declare its state with the [state contract](/contributing/state-contract). Packages written before the contract are [legacy packages](/contributing/legacy-resources). Their weight loading is still a useful reference.
+Create a package under `mstar/model/<name>/` that holds the checkpoint's config and weight loading, a model class and a submodule for each node. Declare its state with the [state contract](/contributing/state-contract).
 
 <PortMapFigure caption="What a port contains, in the order this page covers it." />
 
@@ -102,7 +102,7 @@ The engine builds a resource from each declaration. A deployment tunes it under 
 
 An append-only array needs a layout for every request, so the engine can reserve memory before the request runs. `process_prompt` returns a `Layout` for each array and [label](/contributing/state-contract#array) under `state_layout` in its metadata. The prefix cache also keys reusable spans of the prompt from it. [Budget pages from a request](/contributing/state-contract#paged-kv) lists its fields and shows Orpheus's.
 
-For attention, decide whether the context [persists across steps](/contributing/state-contract#attention), [exists only within the forward](/contributing/state-contract#ragged-attention), or [has a bounded lifetime](/contributing/state-contract#bounded-kv). The contract can't declare block-causal masking, key padding or a compacted cache yet. A port that needs one adds it to the contract first, with its binding in `mstar/engine/state/adapters.py`, in its own PR. The [legacy layout comparisons](/contributing/legacy-resources#hand-written-specs) show what each one has to keep.
+For attention, decide whether the context [persists across steps](/contributing/state-contract#attention), [exists only within the forward](/contributing/state-contract#ragged-attention), or [has a bounded lifetime](/contributing/state-contract#bounded-kv). The contract can't declare block-causal masking, key padding or a compacted cache yet. A port that needs one adds it to the contract first, with its binding in `mstar/engine/state/adapters.py`, in its own PR.
 
 <a id="cross-request-prefix-reuse"></a>
 <a id="two-samplers-on-one-node"></a>
@@ -127,8 +127,8 @@ For attention, decide whether the context [persists across steps](/contributing/
 | Attention inside an encoder tower, with nothing kept | Temporary arrays with `max_len=0`. One segment per image or audio item keeps packed rows from attending to their neighbors. | [Keep attention within one step](/contributing/state-contract#ragged-attention) |
 | Queries in one span attending to another | A `Block` read on the key/value array with queries naming the query array, and aligned segment lengths for each stream. The number of queries can differ from the number of keys. | [Pick an attention read](/contributing/state-contract#attention) |
 | Block-causal attention within a span | A `BlockCausal(size)` read on an array with `max_len=0`. Tokens within a block attend to each other, and later blocks are masked. | [Keep attention within one step](/contributing/state-contract#ragged-attention) |
-| Padded keys in a packed segment | Not in the contract yet. The legacy key-prefix mask takes each segment’s valid key count, so padded keys stay invisible even if queries extend to the end of the segment. | [Legacy layout reference](/contributing/legacy-resources#hand-written-specs) |
-| Block-causal attention over a KV cache | Not in the contract yet. The legacy block-causal paged resource takes the position of each block boundary. Query rows attend to the current block and earlier committed blocks. | [Legacy layout reference](/contributing/legacy-resources#hand-written-specs) |
+| Padded keys in a packed segment | Not in the contract yet. A port that needs it adds the mask to the contract first, with its binding in `mstar/engine/state/adapters.py`. | [State contract](/contributing/state-contract) |
+| Block-causal attention over a KV cache | Not in the contract yet. A port that needs it adds the read to the contract first, with its binding in `mstar/engine/state/adapters.py`. | [State contract](/contributing/state-contract) |
 | A long stream read through a fixed window | An array with `max_len=None` and one `Window` read. Each request gets a fixed ring with the trailing context for the next chunk, and keeps that slot for as long as the stream runs. | [Bound a stream’s history](/contributing/state-contract#bounded-kv) |
 | A fixed sink plus the trailing window in contiguous storage | A `Bidirectional(kept_window=True)` read with the layout's `kept_windows`, as LingBot-World's DiT declares. The engine holds it in the rolling store, which compacts both. | [Pick an attention read](/contributing/state-contract#kept-window) |
 | Frames of a stream read through a window of frames | `FrameWindow` reads, held in a ring of frames per session and read through FlexAttention, as Waypoint's DiT declares. | [Pick an attention read](/contributing/state-contract#kept-window) |
@@ -320,7 +320,7 @@ Launch configs that depend on the GPU and the shape, such as the fused MoE's til
 
 ## Check the port {#testing}
 
-Add CPU tests for the prompt, the walk choice, the step declarations and the output edges. Add the package to `PORTED` in the [state lint](https://github.com/mstar-project/mstar/blob/main/test/modular/test_state_lint.py), which fails a package on neither `PORTED` nor `UNPORTED`. From the repository root, check registration and the contract:
+Add CPU tests for the prompt, the walk choice, the step declarations and the output edges. Add the package to `PORTED` in the [state lint](https://github.com/mstar-project/mstar/blob/main/test/modular/test_state_lint.py), which fails a package that isn't on `PORTED`. From the repository root, check registration and the contract:
 
 ```bash
 python -m pytest -q test/modular/test_model_registration.py \

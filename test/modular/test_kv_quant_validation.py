@@ -21,13 +21,13 @@ from mstar import platforms
 from mstar.engine.resources.attn.config import AttentionConfig, AttentionSpec, AttnBackend, BlockCausalAttentionSpec
 from mstar.engine.resources.dsa.config import DSAConfig, DSASpec
 from mstar.engine.resources.kv.config import PagedKVConfig
-from mstar.engine.state import Array, Attend, Bidirectional, Causal, KVEntry, PagedNHD, Read, Window
+from mstar.engine.state import Array, Attend, Bidirectional, Causal, KVEntry, KVFormatName, PagedNHD, Read, Window
 from mstar.model.base import KVLabel
 from mstar.platforms import CudaPlatform, RocmPlatform
 
-FP8 = {"kv": {"quant": {"format": "fp8_e4m3"}}}
+FP8 = {"kv": {"quant": {"format": "fp8_e4m3fn"}}}
 FA2 = {"backend": "flashinfer", "flashinfer_backend": "fa2"}
-READS_PLAIN = (r"resources\.kv: quant stores the pool in fp8_e4m3, and resource 'attn' \(AttentionSpec\) reads it in "
+READS_PLAIN = (r"resources\.kv: quant stores the pool in fp8_e4m3fn, and resource 'attn' \(AttentionSpec\) reads it in "
                r"bfloat16, float16, float32, float64 only")
 
 
@@ -70,13 +70,13 @@ def _kv(layers=frozenset({0, 1, 2, 3}), **reads) -> Array:
 
 def test_a_hand_written_pool_is_refused_since_its_writes_and_reads_skip_the_contract(tmp_path):
     _refused(_paged_llm(), _cfg(tmp_path, resources=FP8),
-             r"resources\.kv: quant stores the pool in fp8_e4m3, and only a pool a state-contract Array declares can "
+             r"resources\.kv: quant stores the pool in fp8_e4m3fn, and only a pool a state-contract Array declares can "
              r"be quantized")
 
 
 def test_an_mla_pool_is_refused_by_its_layout(tmp_path):
     problems = _problems(_mla_llm(), _cfg(tmp_path, resources=FP8))
-    assert "resources.kv: quant stores the pool in fp8_e4m3, which its MLA pages don't store. They store bfloat16, " \
+    assert "resources.kv: quant stores the pool in fp8_e4m3fn, which its MLA pages don't store. They store bfloat16, " \
            "float16, float32, float64" in problems, problems
 
 
@@ -87,7 +87,7 @@ def test_a_pool_of_full_and_sliding_layers_is_left_to_its_readers(tmp_path):
                    full=Read(mask=Causal(), op=Attend(q_heads=8), layers={0, 1, 3}))
     problems = _problems(_Declaring(windowed), _cfg(tmp_path, resources=FP8))
     assert [problem for problem in problems if "fp8" in problem] == [
-        "resources.kv: quant stores the pool in fp8_e4m3, and resource 'local' (AttentionSpec) reads it in bfloat16, "
+        "resources.kv: quant stores the pool in fp8_e4m3fn, and resource 'local' (AttentionSpec) reads it in bfloat16, "
         "float16, float32, float64 only (sliding_window: 4, whose plans no GPU run has read fp8 pages through)"
     ], problems
 
@@ -112,7 +112,7 @@ def test_a_pool_placed_by_position_over_two_sp_ranks_is_left_to_its_readers(tmp_
 
 def test_a_declared_pool_is_refused_by_an_attention_that_reads_plain_formats_only(tmp_path):
     _refused(_Declaring(_kv()), _cfg(tmp_path, resources={**FP8, "attn": {"backend": "dense"}}),
-             r"resources\.kv: quant stores the pool in fp8_e4m3, and resource 'attn' \(AttentionSpec\) reads it in "
+             r"resources\.kv: quant stores the pool in fp8_e4m3fn, and resource 'attn' \(AttentionSpec\) reads it in "
              r"bfloat16, float16, float32, float64 only")
 
 
@@ -126,30 +126,36 @@ def test_a_cross_attention_array_is_refused_by_its_reader(tmp_path):
                     reads={"x": Read(mask=Bidirectional(), op=Attend(q_heads=8), queries="kv")})
     model = _Declaring(_kv(layers=frozenset({0, 1})), context, pools=("kv", "ctx"))
     _refused(model, _cfg(tmp_path, resources={"ctx": FP8["kv"]}),
-             r"resources\.ctx: quant stores the pool in fp8_e4m3, and resource 'x' \(CrossAttentionSpec\) reads it in "
-             r"bfloat16, float16, float32, float64 only")
+             r"resources\.ctx: quant stores the pool in fp8_e4m3fn, and resource 'x' \(CrossAttentionSpec\) reads it "
+             r"in bfloat16, float16, float32, float64 only")
+
+
+def test_a_cross_attention_reads_only_the_packing_of_the_pool_its_queries_come_from(tmp_path):
+    """Its queries' pool gives the step its rows, so a quantized decoder pool is refused by the decoder's attention
+    alone."""
+    context = Array("ctx", nodes={"llm"}, layers={2, 3}, entry=KVEntry(heads=4, head_dim=16), max_len=64,
+                    reads={"x": Read(mask=Bidirectional(), op=Attend(q_heads=8), queries="kv")})
+    model = _Declaring(_kv(layers=frozenset({0, 1})), context, pools=("kv", "ctx"))
+    problems = _problems(model, _cfg(tmp_path, resources={**FP8, "attn": {"backend": "dense"}}))
+    assert not any("CrossAttentionSpec" in problem for problem in problems), problems
+    assert any("resource 'attn' (AttentionSpec) reads it in" in problem for problem in problems), problems
 
 
 def test_qwen3_asrs_decoder_cache_validates_in_fp8(tmp_path, monkeypatch, gpu):
     """The shipped Qwen3 decoder on the contract: its RoPE resource reads no stored value, and its attention is
     FlashInfer's."""
     config = yaml.safe_load((ROOT / "configs/qwen3_asr.yaml").read_text())
-    config["resources"]["kv_cache"]["quant"] = {"format": "fp8_e4m3", "scales": "unit"}
+    config["resources"]["kv_cache"]["quant"] = {"format": "fp8_e4m3fn", "scales": "unit"}
     path = tmp_path / "cfg.yaml"
     path.write_text(yaml.safe_dump(config))
     _validate(_qwen3_asr(config["model"], {}, tmp_path, monkeypatch), str(path))
 
 
 def test_a_state_op_names_plain_formats_only_since_its_target_carries_no_scales():
-    with pytest.raises(ValueError, match=r"PagedNHD.kv_formats names \['fp8_e4m3'\], and a state op's target carries "
+    with pytest.raises(ValueError, match=r"PagedNHD.kv_formats names \['fp8_e4m3fn'\], and a state op's target carries "
                                          r"no scales"):
-        PagedNHD(kv_formats={"fp8_e4m3"})
+        PagedNHD(kv_formats={KVFormatName.FP8_E4M3FN})
 
-
-def test_a_state_op_that_misspells_a_format_fails_at_import():
-    with pytest.raises(ValueError, match=r"PagedNHD.kv_formats names \['fp8_e4m'\], which are not KV formats. The "
-                                         r"formats are .*, fp8_e4m3"):
-        PagedNHD(kv_formats={"fp8_e4m"})
 
 
 def test_a_declared_pool_read_by_flashinfer_on_fa2_validates_from_sm89(tmp_path, gpu):
@@ -161,7 +167,7 @@ def test_qwen3_5s_shipped_config_validates_with_an_fp8_pool_read_by_flashinfer_o
     """Its KV pool is an Array of its full-attention layers. Its GDN state is a pool of its own, which keys snapshots by
     the KV pool's pages and reads none of them. The model turns decode_fmha on, so the deployment turns it off."""
     config = yaml.safe_load((ROOT / "configs/qwen3_5_0.8b.yaml").read_text())
-    config["resources"]["kv_cache"] = {"quant": {"format": "fp8_e4m3", "scales": "unit"}}
+    config["resources"]["kv_cache"] = {"quant": {"format": "fp8_e4m3fn", "scales": "unit"}}
     config["resources"]["attn"] = {**FA2, "decode_fmha": False}
     path = tmp_path / "cfg.yaml"
     path.write_text(yaml.safe_dump(config))
@@ -198,13 +204,14 @@ def test_flashinfer_over_a_context_parallel_pool_is_refused_saying_so(tmp_path, 
 
 
 @pytest.mark.parametrize("platform, why", [
-    (RocmPlatform(), "the scatter writes e4m3 on an NVIDIA GPU of compute capability 8.9 or newer, not on a rocm GPU"),
-    (_StubCuda((8, 0)), "the scatter writes e4m3 from compute capability 8.9, and this GPU is 8.0"),
+    (RocmPlatform(), "the scatter casts to e4m3 on an NVIDIA GPU of compute capability 8.9 or newer"),
+    (_StubCuda((8, 0)),
+     "the scatter casts to e4m3 on an NVIDIA GPU of compute capability 8.9 or newer, and this one is 8.0"),
 ], ids=["rocm", "sm80"])
 def test_a_gpu_that_doesnt_write_e4m3_is_refused_by_the_pool_saying_which(platform, why, tmp_path, gpu):
     gpu(platform)
     _refused(_Declaring(_kv()), _cfg(tmp_path, resources={**FP8, "attn": FA2}),
-             rf"resources\.kv: quant stores the pool in fp8_e4m3, which this GPU can't write: {re.escape(why)}$")
+             rf"resources\.kv: quant stores the pool in fp8_e4m3fn, which this GPU can't write: {re.escape(why)}$")
 
 
 def test_every_setting_that_blocks_fp8_is_named(tmp_path, gpu):
@@ -220,8 +227,8 @@ def test_a_block_causal_attention_is_refused_even_on_flashinfer_fa2(tmp_path, gp
         "attn", {"llm"}, AttentionConfig("kv", backend=AttnBackend.FLASHINFER, flashinfer_backend="fa2"), block_size=4,
     )
     problems = _problems(_paged_llm(block), _cfg(tmp_path, resources=FP8))
-    assert "resources.kv: quant stores the pool in fp8_e4m3, and resource 'attn' (BlockCausalAttentionSpec) reads it " \
-           "in bfloat16, float16, float32, float64 only (no GPU run has read fp8 pages through block-causal plans)" \
+    assert "resources.kv: quant stores the pool in fp8_e4m3fn, and resource 'attn' (BlockCausalAttentionSpec) reads " \
+           "it in bfloat16, float16, float32, float64 only (no GPU run has read fp8 pages through block-causal plans)" \
            in problems, problems
 
 
@@ -229,5 +236,5 @@ def test_a_dsa_resource_over_an_mla_pool_is_refused(tmp_path, gpu):
     model = _mla_llm()
     model._specs.append(DSASpec("dsa", {"llm"}, DSAConfig("kv", topk=4)))
     problems = _problems(model, _cfg(tmp_path, resources=FP8))
-    assert "resources.kv: quant stores the pool in fp8_e4m3, and resource 'dsa' (DSASpec) reads it in bfloat16, " \
+    assert "resources.kv: quant stores the pool in fp8_e4m3fn, and resource 'dsa' (DSASpec) reads it in bfloat16, " \
            "float16, float32, float64 only" in problems, problems

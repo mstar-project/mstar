@@ -30,6 +30,7 @@ from mstar.engine.state import (
     GatedDeltaNet,
     KeptWindow,
     KVEntry,
+    KVFormatName,
     Mamba2,
     PagedNHD,
     Positions,
@@ -329,17 +330,18 @@ def test_an_entry_may_hold_only_host_fields():
 
 def test_a_paged_format_is_a_value_whatever_set_it_is_given():
     assert PagedNHD(devices=["cuda"]) == PagedNHD(devices={"cuda"})
-    assert hash(PagedNHD(kv_formats={"bfloat16"})) == hash(PagedNHD(kv_formats=["bfloat16"]))
+    assert hash(PagedNHD(kv_formats={KVFormatName.BFLOAT16})) == hash(PagedNHD(kv_formats=[KVFormatName.BFLOAT16]))
 
 
 @pytest.mark.parametrize("formats, refusal", [
-    ({"bf16"}, r"PagedNHD.kv_formats names \['bf16'\], which are not KV formats"),
-    ({torch.bfloat16, torch.float16}, r"PagedNHD.kv_formats names \['torch.bfloat16', 'torch.float16'\], which are"),
-    (None, "PagedNHD.kv_formats must be a set of format names, got None"),
+    ({"bfloat16"}, r"PagedNHD.kv_formats holds 'bfloat16', which aren't KV formats. The formats are "
+                   r"KVFormatName.FLOAT16, KVFormatName.BFLOAT16"),
+    ({torch.bfloat16, torch.float16}, r"PagedNHD.kv_formats holds torch.bfloat16, torch.float16, which aren't"),
+    (None, "PagedNHD.kv_formats must be a set of KVFormatName, got None"),
 ])
-def test_a_paged_format_refuses_none_and_names_that_arent_formats(formats, refusal):
-    """A state op builds its `PagedNHD` at import, so a misspelt name fails there, and not as an op that runs its
-    reference on every pool."""
+def test_a_paged_format_refuses_none_and_anything_but_a_format(formats, refusal):
+    """A state op builds its `PagedNHD` at import, so a name in place of a `KVFormatName` fails there, and not as an
+    op that runs its reference on every pool."""
     with pytest.raises(ValueError, match=refusal):
         PagedNHD(kv_formats=formats)
 

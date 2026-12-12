@@ -1,9 +1,9 @@
-"""openpi's policy socket at ``/`` on mstar-server against the Python route.
+"""openpi's policy socket at ``/`` on mstar-server.
 
-Each case sends the same frames to both frontends (openpi_client's
-``msgpack_numpy`` encoding) and compares the metadata frame, every reply, what
-reached ``submit_request`` (the images as the model gets them, the state, the
-seed), and, for a refused call, the text frame and the close."""
+Each case sends frames in openpi_client's ``msgpack_numpy`` encoding to
+mstar-server and checks the metadata frame, every reply, what reached
+``submit_request`` (the images as the model gets them, the state, the seed),
+and, for a refused call, the error text frame and the close code."""
 
 import asyncio
 import contextlib
@@ -17,19 +17,16 @@ import threading
 import pytest
 
 pytest.importorskip("mstar_rust")
-pytest.importorskip("fastapi")
 pytest.importorskip("websockets")
 np = pytest.importorskip("numpy")
-torch = pytest.importorskip("torch")
+pytest.importorskip("torch")
 msgpack = pytest.importorskip("msgpack")
 
 import websockets.exceptions
 import websockets.sync.client
-from fastapi.testclient import TestClient
-from starlette.websockets import WebSocketDisconnect
 from test_rust_frontend import BINARY, _free_port, _wait_healthy
 
-from mstar.api_server import entrypoint, openpi
+from mstar.api_server import openpi
 from mstar.api_server.request_types import ResultChunk
 from mstar.api_server.rust_frontend import RustFrontendBridge, openpi_facts
 
@@ -85,7 +82,7 @@ def _actions(i: int) -> bytes:
 
 
 class _Server:
-    """Both frontends' data plane: records each submission (images as the
+    """Data plane for mstar-server: records each submission (images as the
     tensors the model gets) and answers it with one action chunk, or fails it."""
 
     def __init__(self):
@@ -151,26 +148,6 @@ def stack():
         yield server, port
 
 
-def _python_calls(server, frames):
-    """The Python route's metadata frame and its answer to each frame, until it closes."""
-    entrypoint.api_server = server
-    out = []
-    with TestClient(entrypoint.app).websocket_connect("/") as ws:
-        metadata = ws.receive_bytes()
-        for frame in frames:
-            (ws.send_text if isinstance(frame, str) else ws.send_bytes)(frame)
-            message = ws.receive()
-            out.append(message.get("bytes") if message.get("bytes") is not None else message.get("text"))
-            if message.get("text") is not None:
-                try:
-                    closed = ws.receive()
-                    out.append(("close", closed.get("code")))
-                except WebSocketDisconnect as e:
-                    out.append(("close", e.code))
-                break
-    return metadata, out
-
-
 def _rust_calls(port, frames):
     out = []
     with websockets.sync.client.connect(f"ws://127.0.0.1:{port}/", compression=None, max_size=None) as ws:
@@ -188,42 +165,68 @@ def _rust_calls(port, frames):
     return metadata, out
 
 
-def _same_replies(py, rust):
-    assert len(py) == len(rust)
-    for p, r in zip(py, rust, strict=True):
-        if isinstance(p, bytes):
-            pu, ru = _unpack(p), _unpack(r)
-            assert np.array_equal(pu["actions"], ru["actions"]) and pu["actions"].dtype == ru["actions"].dtype
-            assert pu["actions"].shape == (HORIZON, DROID["action_dims"])
-            assert sorted(pu["server_timing"]) == sorted(ru["server_timing"])
-        else:
-            assert p == r
-
-
-def _both(stack, monkeypatch, frames, **server_setup):
+def _run(stack, frames, **server_setup):
     server, port = stack
-    monkeypatch.setattr(entrypoint, "api_server", server)
     for k, v in server_setup.items():
         setattr(server, k, v)
     server.submitted.clear()
-    py_meta, py = _python_calls(server, frames)
-    py_submits = list(server.submitted)
-    server.submitted.clear()
-    rust_meta, rust = _rust_calls(port, frames)
-    rust_submits = list(server.submitted)
-    for k in server_setup:
-        setattr(server, k, None)
-    return (py_meta, py, py_submits), (rust_meta, rust, rust_submits)
+    try:
+        meta, replies = _rust_calls(port, frames)
+        return meta, replies, list(server.submitted)
+    finally:
+        for k in server_setup:
+            setattr(server, k, None)
 
 
-def test_the_metadata_frame_and_each_call_read_as_pythons(stack, monkeypatch):
-    frames = [_pack(_droid_obs(i)) for i in range(3)]
-    (pm, py, ps), (rm, rust, rs) = _both(stack, monkeypatch, frames)
-    assert rm == pm
-    assert _unpack(rm) == DROID["metadata"]
-    _same_replies(py, rust)
-    assert "prev_total_ms" in _unpack(rust[1])["server_timing"]
-    assert rs == ps and len(ps) == 3
+def _expected_image(arr: np.ndarray) -> tuple:
+    if arr.dtype == np.uint8:
+        out = arr
+    elif arr.dtype == np.float16:
+        out = np.trunc(np.float16(255.0) * arr).astype(np.int32).astype(np.uint8)
+    elif arr.dtype == np.float32:
+        out = np.trunc(np.float32(255.0) * arr).astype(np.int32).astype(np.uint8)
+    else:
+        out = np.trunc(255.0 * arr).astype(np.int32).astype(np.uint8)
+    if out.shape[0] != 3:
+        out = np.transpose(out, (2, 0, 1))
+    return (tuple(out.shape), "torch.uint8", out.tobytes())
+
+
+def _expected_submission(obs: dict) -> dict:
+    prompt = obs["prompt"].decode() if isinstance(obs["prompt"], bytes) else obs["prompt"]
+    state = np.concatenate([np.asarray(obs[k], dtype=np.float64).ravel() for k in DROID["state"]]).tolist()
+    mk = {"state": state}
+    if obs.get("seed") is not None:
+        mk["seed"] = int(obs["seed"])
+    return {
+        "text": prompt,
+        "in": ["image", "text"],
+        "out": ["action"],
+        "mk": mk,
+        "streaming": True,
+        "images": [_expected_image(obs[k]) for k in DROID["images"]],
+    }
+
+
+def _expected_actions(call_index: int) -> np.ndarray:
+    full = (np.arange(HORIZON * WIDTH, dtype=np.float32) + 1000 * call_index).reshape(HORIZON, WIDTH)
+    return full[:, : DROID["action_dims"]]
+
+
+def test_the_metadata_frame_and_each_call(stack):
+    observations = [_droid_obs(i) for i in range(3)]
+    meta, replies, submitted = _run(stack, [_pack(o) for o in observations])
+    assert _unpack(meta) == DROID["metadata"]
+    assert len(replies) == len(submitted) == 3
+    for i, (raw, sub, obs) in enumerate(zip(replies, submitted, observations, strict=True)):
+        assert isinstance(raw, bytes)
+        reply = _unpack(raw)
+        assert reply["actions"].dtype == np.float32
+        assert reply["actions"].shape == (HORIZON, DROID["action_dims"])
+        np.testing.assert_array_equal(reply["actions"], _expected_actions(i + 1))
+        want_timing = ["infer_ms"] if i == 0 else ["infer_ms", "prev_total_ms"]
+        assert sorted(reply["server_timing"]) == want_timing
+        assert sub == _expected_submission(obs)
 
 
 def _variant(**changes):
@@ -252,70 +255,87 @@ VARIANTS = {
     "seed-numpy-int": {"seed": np.int32(7)},
 }
 REFUSALS = {
-    "missing-images": {KEY_A: ..., KEY_B: ...},
-    "missing-state": {"observation/gripper_position": ...},
-    "two-dimensional": {KEY_B: np.zeros((24, 32), np.uint8)},
-    "four-channels": {KEY_B: np.zeros((24, 32, 4), np.uint8)},
-    "empty-image": {KEY_B: np.zeros((3, 0, 32), np.uint8)},
-    "int-image": {KEY_B: np.zeros((24, 32, 3), np.int32)},
-    "bool-image": {KEY_B: np.zeros((24, 32, 3), np.bool_)},
-    "image-not-an-array": {KEY_B: [1, 2, 3]},
-    "string-state": {"observation/joint_position": "seven"},
-    "no-prompt": {"prompt": ...},
-    "prompt-not-a-string": {"prompt": 3},
-    "seed-bool": {"seed": True},
-    "seed-float": {"seed": 1.5},
-    "seed-numpy-bool": {"seed": np.bool_(True)},
+    "missing-images": ({KEY_A: ..., KEY_B: ...}, f"the observation has no {KEY_A}, {KEY_B}"),
+    "missing-state": ({"observation/gripper_position": ...}, "the observation has no observation/gripper_position"),
+    "two-dimensional": ({KEY_B: np.zeros((24, 32), np.uint8)}, f"{KEY_B} must be an image array of 3 dimensions"),
+    "four-channels": ({KEY_B: np.zeros((24, 32, 4), np.uint8)},
+                      f"{KEY_B} must be an RGB image, [H, W, 3] or [3, H, W]; got [24, 32, 4]"),
+    "empty-image": ({KEY_B: np.zeros((3, 0, 32), np.uint8)},
+                    f"{KEY_B} must be an RGB image, [H, W, 3] or [3, H, W]; got [3, 0, 32]"),
+    "int-image": ({KEY_B: np.zeros((24, 32, 3), np.int32)}, f"{KEY_B} must be uint8 or float, not int32"),
+    "bool-image": ({KEY_B: np.zeros((24, 32, 3), np.bool_)}, f"{KEY_B} must be uint8 or float, not bool"),
+    "image-not-an-array": ({KEY_B: [1, 2, 3]}, f"{KEY_B} must be an image array of 3 dimensions"),
+    "string-state": ({"observation/joint_position": "seven"}, "observation/joint_position must be numeric"),
+    "no-prompt": ({"prompt": ...}, "the observation needs a prompt string"),
+    "prompt-not-a-string": ({"prompt": 3}, "the observation needs a prompt string"),
+    "seed-bool": ({"seed": True}, "seed must be an integer"),
+    "seed-float": ({"seed": 1.5}, "seed must be an integer"),
+    "seed-numpy-bool": ({"seed": np.bool_(True)}, "seed must be an integer"),
 }
 
 
 @pytest.mark.parametrize("case", sorted(VARIANTS))
-def test_an_observation_reaches_the_model_as_the_python_route_sends_it(stack, monkeypatch, case):
-    (_, py, ps), (_, rust, rs) = _both(stack, monkeypatch, [_pack(_variant(**VARIANTS[case]))])
-    _same_replies(py, rust)
-    assert rs == ps and len(ps) == 1
+def test_observation_variants_reach_the_model(stack, case):
+    obs = _variant(**VARIANTS[case])
+    _, replies, submitted = _run(stack, [_pack(obs)])
+    assert len(replies) == 1 and isinstance(replies[0], bytes)
+    reply = _unpack(replies[0])
+    assert reply["actions"].shape == (HORIZON, DROID["action_dims"])
+    np.testing.assert_array_equal(reply["actions"], _expected_actions(1))
+    assert submitted == [_expected_submission(obs)]
 
 
 @pytest.mark.parametrize("case", sorted(REFUSALS))
-def test_a_refused_observation_is_the_same_text_then_a_close(stack, monkeypatch, case):
-    (_, py, ps), (_, rust, rs) = _both(stack, monkeypatch, [_pack(_variant(**REFUSALS[case]))])
-    assert isinstance(py[0], str), py
-    assert rust == py
-    assert py[-1] == ("close", 1011)
-    assert ps == rs == []
+def test_a_refused_observation_sends_error_text_then_closes(stack, case):
+    changes, expected_error = REFUSALS[case]
+    _, replies, submitted = _run(stack, [_pack(_variant(**changes))])
+    assert replies == [expected_error, ("close", 1011)]
+    assert submitted == []
 
 
 def _raw_array(dtype, shape, data):
     return msgpack.packb({"observation": {b"__ndarray__": True, b"data": data, b"dtype": dtype, b"shape": shape}})
 
 
-@pytest.mark.parametrize("frame", [
-    _raw_array("<f4", [2], b"\0" * 4),
-    _raw_array("<U3", [1], b"\0" * 12),
-    _raw_array("nope", [1], b"\0"),
-    _raw_array(5, [1], b"\0"),
-    _raw_array("<f4", [-1], b""),
-    msgpack.packb({"x": {b"__ndarray__": True, b"data": b""}}),
-    msgpack.packb({"x": {b"__npgeneric__": True, b"data": "a", b"dtype": "<f4"}}),
-    msgpack.packb({"x": {b"__npgeneric__": True, b"data": 300, b"dtype": "|u1"}}),
+@pytest.mark.parametrize(("frame", "expected_error"), [
+    (_raw_array("<f4", [2], b"\0" * 4),
+     "the observation is not openpi's msgpack: an array of shape (2,) and dtype <f4 is not 4 bytes"),
+    (_raw_array("<U3", [1], b"\0" * 12),
+     "the observation is not openpi's msgpack: array dtype <U3 is not bool, integer or float"),
+    (_raw_array("nope", [1], b"\0"),
+     "the observation is not openpi's msgpack: unknown array dtype 'nope'"),
+    (_raw_array(5, [1], b"\0"),
+     "the observation is not openpi's msgpack: an array's dtype must be a dtype string, not 5"),
+    (_raw_array("<f4", [-1], b""),
+     "the observation is not openpi's msgpack: an array needs bytes data and a shape of non-negative ints"),
+    (msgpack.packb({"x": {b"__ndarray__": True, b"data": b""}}),
+     "the observation is not openpi's msgpack: an array needs data, dtype and shape"),
+    (msgpack.packb({"x": {b"__npgeneric__": True, b"data": "a", b"dtype": "<f4"}}),
+     "the observation is not openpi's msgpack: a scalar's data must be a number, not str"),
+    (msgpack.packb({"x": {b"__npgeneric__": True, b"data": 300, b"dtype": "|u1"}}),
+     "the observation is not openpi's msgpack: Python integer 300 out of bounds for uint8"),
 ], ids=["size", "string-dtype", "unknown-dtype", "dtype-not-a-string", "negative-shape", "no-dtype",
         "scalar-not-a-number", "scalar-out-of-range"])
-def test_an_array_the_codec_refuses_is_the_same_text(stack, monkeypatch, frame):
-    (_, py, _), (_, rust, _) = _both(stack, monkeypatch, [frame])
-    assert rust == py and isinstance(py[0], str)
+def test_an_array_the_codec_refuses_closes_with_its_error(stack, frame, expected_error):
+    _, replies, submitted = _run(stack, [frame])
+    assert replies == [expected_error, ("close", 1011)]
+    assert submitted == []
 
 
-def test_a_text_frame_and_an_engine_failure_close_alike(stack, monkeypatch):
-    (_, py, _), (_, rust, _) = _both(stack, monkeypatch, ["not binary"])
-    assert rust == py and py[0] == "an observation is a binary msgpack frame"
-    (_, py, _), (_, rust, _) = _both(stack, monkeypatch, [_pack(_droid_obs())], fail_with="the model refused")
-    assert rust == py and py[0] == "the model refused"
+def test_a_text_frame_and_an_engine_failure_close_the_socket(stack):
+    _, replies, submitted = _run(stack, ["not binary"])
+    assert replies == ["an observation is a binary msgpack frame", ("close", 1011)]
+    assert submitted == []
+    _, replies, submitted = _run(stack, [_pack(_droid_obs())], fail_with="the model refused")
+    assert replies == ["the model refused", ("close", 1011)]
+    assert len(submitted) == 1
 
 
-def test_a_short_action_chunk_is_an_internal_error_on_both(stack, monkeypatch):
-    (_, py, _), (_, rust, _) = _both(stack, monkeypatch, [_pack(_droid_obs())], answer=b"\0" * 8)
-    assert py[0].startswith("internal error (error id ") and rust[0].startswith("internal error (error id ")
-    assert rust[-1] == py[-1] == ("close", 1011)
+def test_a_short_action_chunk_is_an_internal_error(stack):
+    _, replies, submitted = _run(stack, [_pack(_droid_obs())], answer=b"\0" * 8)
+    assert len(replies) == 2 and replies[0].startswith("internal error (error id ")
+    assert replies[1] == ("close", 1011)
+    assert len(submitted) == 1
 
 
 def test_healthz_answers_as_openpi_does(stack):

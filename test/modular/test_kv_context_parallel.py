@@ -61,7 +61,7 @@ from mstar.engine.resources.convenience import AttentionCallable
 from mstar.engine.resources.kv import manager as manager_mod
 from mstar.engine.resources.kv.cache import KVCache, _kv_scatter_nhd_eager
 from mstar.engine.resources.kv.config import KVLayout, KVReqConfig, KVSpec, KVStep, PagedKVConfig
-from mstar.engine.resources.kv.format import Fp8KV, KVQuant, PlainKV
+from mstar.engine.resources.kv.format import Fp8KV, KVFormatName, KVQuant, PlainKV
 from mstar.engine.resources.kv.manager import KVManager
 from mstar.engine.resources.kv.plan import SINK_PAGE, KVPlanOutput, KVPlanOutputs, SequenceView, build_paged_indptrs
 from mstar.engine.resources.kv.transfer import KVReadInfo, ShmKVTransferEngine
@@ -965,13 +965,13 @@ def test_an_fp8_pool_placed_over_ranks_is_refused_where_its_attention_binds(monk
     monkeypatch.setitem(sys.modules, "flashinfer", reference_flashinfer())
     monkeypatch.setenv("MSTAR_WORKSPACE_BUFFER_MB", "1")
     joint = JointGroups(tp_group=_group(0, P), sp_group=CommGroup.trivial(), instance=_group(0, P))
-    fp8 = Fp8KV(KVQuant.unit("fp8_e4m3", 1, 1), P, 0, CPU, Q_HEADS)
+    fp8 = Fp8KV(KVQuant.unit(KVFormatName.FP8_E4M3FN, 1, 1), P, 0, CPU, Q_HEADS)
 
     def kv(placement):
         return types.SimpleNamespace(placement=placement, bind_sequence_shard=lambda shard: None,
                                      kv_cache=types.SimpleNamespace(format=fp8))
 
-    with pytest.raises(ValueError, match=r"stored in fp8_e4m3, and the reader of a pool placed over ranks"):
+    with pytest.raises(ValueError, match=r"stored in fp8_e4m3fn, and the reader of a pool placed over ranks"):
         _cp_attention(joint, CPU, torch.float32, kv_resource=kv)
 
 
@@ -1266,7 +1266,7 @@ def test_the_startup_fit_check_pages_a_placed_pools_window_as_the_worker_does():
         ]
 
     # a node that rebuilds admits a request on its prompt, so the check holds the pool to the cap's requests
-    model = make_model(get_node_resources=resources, rebuild_policies=lambda: {NODE: types.SimpleNamespace()})
+    model = make_model(node_specs=resources, rebuild_policies=lambda: {NODE: types.SimpleNamespace()})
     log = logging.getLogger(__name__)
     for sp, fits in ((1, True), (P, False)):
         config = {"max_concurrent_requests": 2,
@@ -1296,7 +1296,7 @@ def test_the_conductor_counts_a_placed_pools_window_pages_as_the_worker_does():
             )),
         ]
 
-    model = make_model(get_node_resources=resources)
+    model = make_model(node_specs=resources)
     conductor = Conductor.__new__(Conductor)
     conductor.model, conductor.model_config = model, {}
     section = GraphNode(name=NODE, input_names=[], outputs=[])

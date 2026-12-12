@@ -1,12 +1,12 @@
 """An Orpheus request with no text is refused with a 400 before the conductor
-sees it, on both frontends.
+sees it.
 
-FastAPI reads an empty ``text`` form field as missing, so ``/generate`` hands
-``None`` to ``process_prompt``; the Rust frontend passes ``""`` through. Either
-way Orpheus has nothing to speak. Before this check ``process_prompt`` returned
-no ``text_inputs`` for ``None``, the request was admitted, and the LLM's
-``prepare_inputs`` failed with an ``IndexError`` (a 500); ``""`` and blank text
-were admitted and generated from the voice prefix alone.
+An omitted, empty, or whitespace-only prompt hands ``None``, ``""``, or blank
+text to ``process_prompt``. Either way Orpheus has nothing to speak. Before
+this check ``process_prompt`` returned no ``text_inputs`` for ``None``, the
+request was admitted, and the LLM's ``prepare_inputs`` failed with an
+``IndexError`` (a 500); ``""`` and blank text were admitted and generated from
+the voice prefix alone.
 
 The API server and its data worker loop are real, and so is Orpheus's
 ``process_prompt``; only its tokenizer is a stand-in (the checkpoint's is not
@@ -22,14 +22,13 @@ import threading
 import time
 from types import SimpleNamespace
 
-import httpx
 import pytest
 import torch
 from api_server_helpers import StandInSocket, make_test_api_server
 from test_request_id_reuse import _Socket, _TensorManager
 
-from mstar.api_server import entrypoint
 from mstar.api_server.data_worker import PreprocessWorker, PreprocessWorkerThread, ResultQueue
+from mstar.api_server.errors import APIError
 from mstar.communication.event import EventWakeup
 from mstar.model.orpheus.config import OrpheusModelConfig
 from mstar.model.orpheus.orpheus_model import OrpheusModel
@@ -106,53 +105,44 @@ class _Server:
 
 
 @pytest.fixture
-def server(monkeypatch, tmp_path):
+def server(tmp_path):
     s = _Server()
     s.api.upload_dir = tmp_path
-    monkeypatch.setattr(entrypoint, "api_server", s.api)
     yield s
     s.close()
 
 
-def _post(form=None, path="/generate", json_body=None):
-    async def run():
-        transport = httpx.ASGITransport(app=entrypoint.app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-            return await client.post(path, data=form, json=json_body)
-
-    return asyncio.run(run())
+EMPTY_TEXTS = {"empty": "", "omitted": None, "blank": " \n\t"}
 
 
-TEXT_FIELDS = {"empty": {"text": ""}, "omitted": {}, "blank": {"text": " \n\t"}}
+@pytest.mark.parametrize("text", EMPTY_TEXTS.values(), ids=EMPTY_TEXTS.keys())
+def test_submit_without_text_is_a_400(server, text):
+    rid = server.api.submit_request(
+        text=text, input_modalities=["text"], output_modalities=["audio"],
+        streaming=False, model_kwargs={"voice": "tara"},
+    )
+    with pytest.raises(APIError) as err:
+        asyncio.run(server.api.collect_results(rid))
 
-
-@pytest.mark.parametrize("field", TEXT_FIELDS.values(), ids=TEXT_FIELDS.keys())
-def test_generate_without_text_is_a_400(server, field):
-    form = {**field, "output_modalities": "audio", "streaming": "false", "model_kwargs": '{"voice": "tara"}'}
-
-    r = _post(form)
-
-    assert r.status_code == 400, r.text
-    assert REFUSAL in r.json()["detail"]
+    assert err.value.status_code == 400
+    assert REFUSAL in err.value.detail
     assert server.new_requests() == [], "a request with no text reached the conductor"
 
 
-@pytest.mark.parametrize("field", TEXT_FIELDS.values(), ids=TEXT_FIELDS.keys())
-def test_a_streamed_generate_without_text_is_a_400(server, field):
-    """A stream waits for its first chunk, so a preprocess refusal is the status, not a 200."""
-    r = _post({**field, "output_modalities": "audio", "model_kwargs": '{"voice": "tara"}'})
+@pytest.mark.parametrize("text", EMPTY_TEXTS.values(), ids=EMPTY_TEXTS.keys())
+def test_a_streamed_submit_without_text_is_a_400(server, text):
+    """A stream receives the preprocess refusal as an error chunk with status 400."""
+    rid = server.api.submit_request(
+        text=text, input_modalities=["text"], output_modalities=["audio"],
+        streaming=True, model_kwargs={"voice": "tara"},
+    )
 
-    assert r.status_code == 400, r.text
-    assert REFUSAL in r.json()["detail"]
-    assert server.new_requests() == []
+    async def read():
+        return [c async for c in server.api.iter_result_chunks(rid)]
 
-
-@pytest.mark.parametrize("stream", [False, True])
-def test_speech_with_empty_input_is_a_400(server, stream):
-    r = _post(path="/v1/audio/speech", json_body={"input": "", "voice": "tara", "stream": stream})
-
-    assert r.status_code == 400, r.text
-    assert REFUSAL in r.json()["error"]["message"]
+    (chunk,) = asyncio.run(read())
+    assert chunk.modality == "error" and chunk.metadata == {"status": 400}
+    assert REFUSAL in chunk.data.decode()
     assert server.new_requests() == []
 
 

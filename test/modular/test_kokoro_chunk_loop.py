@@ -136,5 +136,3 @@ def test_every_chunk_is_synthesized_before_the_loop_stops():
     for handle, (_, lengths) in requests.items():
         assert prepared[handle] == lengths, f"{requests[handle][0]} synthesized {prepared[handle]} of {lengths}"
         assert stopped_at[handle] == len(lengths) - 1
-
-    assert submodule.request_states == {}, "the loop keeps nothing per request"

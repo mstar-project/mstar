@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, NamedTuple
 
 import torch
 
-from mstar.engine.resources.kv.format import KV_FORMATS, PLAIN_FORMATS, KVQuant
+from mstar.engine.resources.kv.format import KV_FORMATS, PLAIN_FORMATS, KVFormatName, KVQuant
 from mstar.engine.resources.spec import (
     NodeResourceSpec,
     ResourceReqConfig,
@@ -431,7 +431,7 @@ class PagedKVConfig(KVConfig):
     # the formats NHD pages store: every one
     _NHD_FORMATS = frozenset({*PLAIN_FORMATS, *KV_FORMATS})
 
-    def storable_formats(self, sp: int) -> frozenset[str]:
+    def storable_formats(self, sp: int) -> frozenset[KVFormatName]:
         """The formats this pool's pages can store on a node of ``sp`` SP ranks.
 
         A quantized format needs NHD pages whose KV heads split over TP alone, since each rank takes its TP rank's
@@ -454,7 +454,7 @@ class PagedKVConfig(KVConfig):
                 pages += f" stored {'by position' if self.context_parallel else 'by head'} over {sp} SP ranks"
             return (
                 f"quant stores the pool in {self.quant.format}, which its {pages} don't store. They store "
-                f"{', '.join(sorted(storable))}"
+                f"{', '.join(sorted(map(str, storable)))}"
             )
         if reason := KV_FORMATS[self.quant.format].unavailable_reason(device):
             return f"quant stores the pool in {self.quant.format}, which this GPU can't write: {reason}"
@@ -468,8 +468,8 @@ class PagedKVConfig(KVConfig):
             if not (dtype.is_floating_point and dtype.itemsize < 2):
                 raise
             raise ValueError(
-                f"{e}. To store K and V in fp8, set `quant: {{format: fp8_e4m3}}` and leave `dtype` as the dtype they "
-                "enter the cache in"
+                f"{e}. To store K and V in fp8, set `quant: {{format: fp8_e4m3fn}}` and leave `dtype` as the dtype "
+                "they enter the cache in"
             ) from None
 
     @property
@@ -1151,6 +1151,14 @@ class RetentionPolicy:
     def can_release(self, length: int) -> bool:
         """Whether a stream of ``length`` entries holds some the window no longer reaches, which a release frees."""
         return self.protected_prefix + self.context_budget < length
+
+    def released_pages(self, written: int, page_size: int) -> range:
+        """The pages of ``page_size`` a stream that has written ``written`` tokens no longer holds, once each
+        commit has applied this policy (`KVManager._apply_retention`): whole pages from the first past the
+        prefix, until what is left past the prefix is under a page over the budget."""
+        first = -(-self.protected_prefix // page_size)
+        over = (written - self.protected_prefix - self.context_budget) // page_size
+        return range(first, first + max(0, min(over, written // page_size - first)))
 
     def max_pages(self, page_size: int, step: int = 0) -> int:
         """The most pages of ``page_size`` a stream under this policy holds, with a step of

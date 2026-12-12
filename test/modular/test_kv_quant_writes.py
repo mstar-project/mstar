@@ -8,6 +8,7 @@ its reference, which writes through `add`.
 
 from __future__ import annotations
 
+import math
 from types import SimpleNamespace
 
 import pytest
@@ -16,7 +17,7 @@ import torch
 from mstar.engine.resources.kv import cache as kv_cache
 from mstar.engine.resources.kv.cache import KVCache
 from mstar.engine.resources.kv.config import KVLayout, PagedKVConfig
-from mstar.engine.resources.kv.format import Fp8KV, KVQuant, PlainKV
+from mstar.engine.resources.kv.format import Fp8KV, KVFormatName, KVQuant, PlainKV
 from mstar.engine.resources.step import Segment, StepContext, SubmoduleStep
 from mstar.engine.state import Array, ArrayStep, Attend, Causal, KVEntry, Read
 from mstar.engine.state.adapters import StateSetup, _resolve, build_handle
@@ -35,7 +36,7 @@ LAYERS, PAGES, PAGE = 2, 6, 4
 def _fp8(heads: int, device="cpu") -> Fp8KV:
     """K scales from 1/32 to 8, a different one for each KV head of a layer, and V's three times K's."""
     k_scale = 2.0 ** (torch.arange(LAYERS * heads, dtype=torch.float32).view(LAYERS, heads) % 9 - 5)
-    quant = KVQuant("fp8_e4m3", "static", k_scale, 3 * k_scale, path="scales.safetensors")
+    quant = KVQuant(KVFormatName.FP8_E4M3FN, "static", k_scale, 3 * k_scale, path="scales.safetensors")
     return Fp8KV(quant, 1, 0, torch.device(device), heads)
 
 
@@ -47,10 +48,12 @@ def _cache(fmt, heads: int, head_dim: int, device="cpu") -> KVCache:
 
 def _edges(tokens: int, heads: int, head_dim: int) -> torch.Tensor:
     """bf16 K or V from below e4m3's smallest subnormal to past its largest value, after any of `_fp8`'s scales, with
-    zeros, negative zeros, values past 448 and ties."""
+    zeros, negative zeros, values past 448, ties, infinities and NaN."""
     torch.manual_seed(0)
     x = torch.randn(tokens, heads, head_dim) * 2.0 ** torch.randint(-16, 14, (tokens, heads, head_dim))
-    specials = torch.tensor([0.0, -0.0, 448.5, -465.0, 1e4, -1e4, 6.25, -6.25, 2.0**-7, -(2.0**-10), 2.0**-17])
+    specials = torch.tensor([
+        0.0, -0.0, 448.5, -465.0, 1e4, -1e4, 6.25, -6.25, 2.0**-7, -(2.0**-10), 2.0**-17, math.inf, -math.inf, math.nan,
+    ])
     x[0, :, :len(specials)] = specials
     return x.to(torch.bfloat16)
 
