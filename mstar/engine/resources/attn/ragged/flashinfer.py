@@ -80,11 +80,12 @@ def flashinfer_varlen_attention(
 ) -> torch.Tensor:
     """Eager ragged prefill with flash-attn's bottom-right causal alignment.
 
-    Pass CPU offsets. A device-only layout costs a readback on every call,
-    even when the wrapper reuses its last plan. FlashInfer infers both maxima.
-    Calls on one device must be serialized on the same stream.
+    Serialize calls on one stream per device. Device offsets are read back
+    every call. Even with CPU offsets, workspace growth synchronizes the
+    device and FlashInfer 0.7.2 auto/CUTLASS reads a device maximum once
+    per new plan, shared across layers.
     """
-    # Share a single readback between the layout comparison and the native plan.
+    # Read each distinct device tensor once for both lookup and planning.
     if cu_seqlens_q.is_cuda or cu_seqlens_k.is_cuda:
         q_cpu = cu_seqlens_q.cpu()
         cu_seqlens_k = q_cpu if cu_seqlens_k is cu_seqlens_q else cu_seqlens_k.cpu()
