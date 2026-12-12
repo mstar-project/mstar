@@ -1,41 +1,55 @@
 from abc import ABC, abstractmethod
 from collections.abc import Iterable
 from dataclasses import dataclass
+from enum import Enum
 
 import torch
 
 from mstar.engine.resources.spec import PLAIN_STORAGE_DTYPES, require_unscaled_dtype
 
-# each plain format's dtype, by the name PagedFormat.kv_formats lists it by
-PLAIN_FORMATS = {str(dtype).removeprefix("torch."): dtype for dtype in PLAIN_STORAGE_DTYPES}
+
+class KVFormatName(Enum):
+    """The KV formats, each valued by the name a deployment's YAML gives it."""
+
+    FLOAT16 = "float16"
+    BFLOAT16 = "bfloat16"
+    FLOAT32 = "float32"
+    FLOAT64 = "float64"
+
+    def __str__(self) -> str:
+        return self.value
 
 
-def require_format_names(names: Iterable[str] | None, where: str) -> frozenset[str]:
-    """``names`` as a frozenset. Raises ValueError, naming ``where``, if ``names`` is None or holds a name that
-    isn't a format."""
-    if names is None:
-        raise ValueError(f"{where} must be a set of format names, got None")
-    names = frozenset(names)
-    if unknown := names - PLAIN_FORMATS.keys():
+# each plain format's dtype
+PLAIN_FORMATS = {KVFormatName(str(dtype).removeprefix("torch.")): dtype for dtype in PLAIN_STORAGE_DTYPES}
+
+
+def require_formats(formats: Iterable[KVFormatName] | None, where: str) -> frozenset[KVFormatName]:
+    """``formats`` as a frozenset. Raises ValueError, naming ``where``, if ``formats`` is None or holds anything but
+    a `KVFormatName`."""
+    if formats is None:
+        raise ValueError(f"{where} must be a set of KVFormatName, got None")
+    formats = frozenset(formats)
+    if others := [repr(f) for f in formats if not isinstance(f, KVFormatName)]:
         raise ValueError(
-            f"{where} names {sorted(map(str, unknown))}, which are not KV formats. "
-            f"The formats are {', '.join(PLAIN_FORMATS)}"
+            f"{where} holds {', '.join(sorted(others))}, which aren't KV formats. "
+            f"The formats are {', '.join(f'KVFormatName.{f.name}' for f in KVFormatName)}"
         )
-    return names
+    return formats
 
 
 class KVFormat(ABC):
     """How a pool stores its entries, decided once per pool.
 
-    ``name`` is the string ``PagedFormat.kv_formats`` lists the format by. ``digest`` covers everything the stored bytes
-    depend on beyond the pool's geometry, and the pool's fingerprint hashes it.
+    ``name`` is the `KVFormatName` ``PagedFormat.kv_formats`` lists the format by. ``digest`` covers everything the
+    stored bytes depend on beyond the pool's geometry, and the pool's fingerprint hashes it.
     """
 
     stored_dtype: torch.dtype
 
     @property
     @abstractmethod
-    def name(self) -> str: ...
+    def name(self) -> KVFormatName: ...
 
     @property
     @abstractmethod
@@ -52,8 +66,8 @@ class PlainKV(KVFormat):
         require_unscaled_dtype(self.stored_dtype, "PlainKV.stored_dtype")
 
     @property
-    def name(self) -> str:
-        return str(self.stored_dtype).removeprefix("torch.")
+    def name(self) -> KVFormatName:
+        return KVFormatName(str(self.stored_dtype).removeprefix("torch."))
 
     @property
     def digest(self) -> bytes:
