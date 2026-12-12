@@ -88,7 +88,7 @@ resources:
 
 Each K and V entry is divided by the scale of its layer and KV head as it is written. `scales: unit` divides by 1.0. A scales file holds fp32 `k_scale` and `v_scale` tables of shape `[layers, KV heads]`, with one row per layer of the pool, in the order of the array's layers. Leave `dtype` as the dtype K and V enter the cache in.
 
-The cache's attention reads e4m3 on FlashInfer's `fa2`, which `backend: auto` and `flashinfer_backend: auto` pick. `decode_fmha` has to be off. The writes need an NVIDIA GPU of compute capability 8.9 or newer. Validation names each setting that blocks fp8, and refuses MLA caches, caches with aux planes, sliding windows and a cache stored by head over several SP ranks.
+The cache's attention reads e4m3 on FlashInfer's `fa2`, which `backend: auto` and `flashinfer_backend: auto` pick, and decodes on FlashInfer's paged kernel with `decode_fmha` on or off. The writes need an NVIDIA GPU of compute capability 8.9 or newer. Validation names each setting that blocks fp8, and refuses MLA caches, caches with aux planes, sliding windows and a cache stored by head over several SP ranks.
 </Accordion>
 
 ### Set a node's precision {#node-precision}

@@ -185,6 +185,10 @@ class FlashInferManager(PlacedAttention):
         self._wrapper_kv_kwargs["page_size"] = self._group.page_size
         fmt = resources[self._kv_cache_name].kv_cache.format
         self._wrapper_kv_kwargs["kv_data_type"] = fmt.stored_dtype
+        if self._decode_fmha and fmt.stored_dtype != torch.bfloat16:
+            self._decode_fmha = False
+            logger.info("attention over KV %r decodes on FlashInfer's paged kernel although decode_fmha is on: the "
+                        "fmha wrapper reads bf16 pages, and the pool stores %s", self._kv_cache_name, fmt.name)
         self._read = _READS[type(fmt)](self._attend, fmt)
         if fmt.name not in PLAIN_FORMATS and self._wrapper_kv_kwargs["backend"] == "auto":
             # FlashInfer's auto plans fa3 on SM90, whose kernels read 16-bit pages only

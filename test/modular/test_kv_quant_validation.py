@@ -141,10 +141,11 @@ def test_a_declared_pool_read_by_flashinfer_on_fa2_validates(tmp_path):
 
 def test_qwen3_5s_shipped_config_validates_with_an_fp8_pool_read_by_flashinfer_on_fa2(tmp_path, monkeypatch):
     """Its KV pool is an Array of its full-attention layers. Its GDN state is a pool of its own, which keys snapshots by
-    the KV pool's pages and reads none of them. The model turns decode_fmha on, so the deployment turns it off."""
+    the KV pool's pages and reads none of them. The model turns decode_fmha on, which a worker turns off over fp8
+    pages."""
     config = yaml.safe_load((ROOT / "configs/qwen3_5_0.8b.yaml").read_text())
     config["resources"]["kv_cache"] = {"quant": {"format": "fp8_e4m3fn", "scales": "unit"}}
-    config["resources"]["attn"] = {**FA2, "decode_fmha": False}
+    config["resources"]["attn"] = FA2
     path = tmp_path / "cfg.yaml"
     path.write_text(yaml.safe_dump(config))
     _validate(_qwen3_5(config["model"], {}, tmp_path, monkeypatch), str(path))
@@ -158,8 +159,7 @@ def test_an_attention_left_on_auto_validates(tmp_path):
 @pytest.mark.parametrize("attn, why", [
     ({**FA2, "backend": "dense"}, "backend: dense, needs flashinfer or auto"),
     ({**FA2, "flashinfer_backend": "fa3"}, "flashinfer_backend: fa3, needs fa2 or auto"),
-    ({**FA2, "decode_fmha": True}, "decode_fmha: true, whose wrapper is built for bf16 pages only"),
-], ids=["dense", "fa3", "decode_fmha"])
+], ids=["dense", "fa3"])
 def test_an_attention_on_another_backend_or_kernel_is_refused_saying_which(attn, why, tmp_path):
     _refused(_Declaring(_kv()), _cfg(tmp_path, resources={**FP8, "attn": attn}), rf"{READS_PLAIN} \({why}\)$")
 
@@ -180,10 +180,9 @@ def test_flashinfer_over_a_context_parallel_pool_is_refused_saying_so(tmp_path):
 
 
 def test_every_setting_that_blocks_fp8_is_named(tmp_path):
-    attn = {"backend": "dense", "flashinfer_backend": "fa3", "decode_fmha": True}
+    attn = {"backend": "dense", "flashinfer_backend": "fa3"}
     problems = _problems(_Declaring(_kv()), _cfg(tmp_path, resources={**FP8, "attn": attn}))
-    for why in ("backend: dense, needs flashinfer or auto", "flashinfer_backend: fa3, needs fa2 or auto",
-                "decode_fmha: true, whose wrapper is built for bf16 pages only"):
+    for why in ("backend: dense, needs flashinfer or auto", "flashinfer_backend: fa3, needs fa2 or auto"):
         assert any(re.search(rf"{READS_PLAIN} \({why}\)$", problem) for problem in problems), (why, problems)
 
 

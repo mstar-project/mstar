@@ -245,7 +245,6 @@ class AttentionSpec(NodeResourceSpec):
              cfg.backend is AttnBackend.AUTO and (cfg.position_bias is not None or cfg.sinks)),
             (f"flashinfer_backend: {cfg.flashinfer_backend}, needs fa2 or auto",
              cfg.flashinfer_backend not in ("fa2", "auto")),
-            ("decode_fmha: true, whose wrapper is built for bf16 pages only", cfg.decode_fmha),
             ("verify_backend: fa3, whose paged kernel reads 16-bit pages only",
              cfg.verify_span > 1 and cfg.verify_backend is VerifyBackend.FA3),
             ("context_parallel: true, whose attention doesn't fold the scales", pool.context_parallel),
