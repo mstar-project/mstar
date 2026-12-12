@@ -70,6 +70,7 @@ def test_image_marker_must_match_the_tokenizer(make_model, monkeypatch):
     ("model_type", "other"), ("hidden_act", "silu"), ("num_channels", 1),
     ("text_hidden_size", 4), ("adapter_merge_size", 1), ("rope_theta", 5000),
     ("rope_parameters", {"rope_type": "yarn"}), ("rope_parameters", {"rope_theta": 1234}),
+    ("rope_parameters", False), ("rope_parameters", 0), ("rope_parameters", ""), ("rope_parameters", []),
 ])
 def test_incompatible_vision_checkpoint_fails_at_startup(make_model, tmp_path, field, value):
     path = tmp_path / "config.json"
@@ -79,6 +80,15 @@ def test_incompatible_vision_checkpoint_fails_at_startup(make_model, tmp_path, f
     with pytest.raises(ValueError, match="vision_config"):
         make_model(vision=True)
     assert not make_model().encoders
+
+
+@pytest.mark.parametrize("rope", [None, {}, {"rope_type": "axial", "rope_theta": 10000}, {"type": "default"}])
+def test_supported_vision_rope_parameters(make_model, tmp_path, rope):
+    path = tmp_path / "config.json"
+    raw = json.loads(path.read_text())
+    raw["vision_config"]["rope_parameters"] = rope
+    path.write_text(json.dumps(raw))
+    assert make_model(vision=True).vision_config["rope_parameters"] == rope
 
 
 def test_config_image_id_must_match_the_renderer(make_model, tmp_path):

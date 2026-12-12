@@ -39,7 +39,9 @@ def load_vision_config(local_dir: str, tokenizer, text_width: int) -> dict:
     tile = cfg.get("native_patch_size"), cfg.get("adapter_merge_size")
     if any(type(size) is not int or size < 1 for size in tile) or tile[0] * tile[1] != PATCH_SIZE:
         raise ValueError(f"Inkling 2 vision_config must produce {PATCH_SIZE}-pixel merged patches")
-    rope = cfg.get("rope_parameters") or {}
+    rope = cfg.get("rope_parameters")
+    if rope is None:
+        rope = {}
     if (not isinstance(rope, dict) or rope.get("rope_type", rope.get("type", "axial")) not in ("axial", "default")
             or rope.get("rope_theta", cfg.get("rope_theta", 10000)) != 10000):
         raise ValueError("Inkling 2 vision_config must use axial RoPE with theta 10000")
