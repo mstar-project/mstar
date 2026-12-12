@@ -90,6 +90,8 @@ Signatures omit the bound instance. The worker loads weights only for nodes assi
 
 - `prompt_limit() → int | None`. Return the longest prompt this deployment serves, in tokens, where `process_prompt` refuses a longer one, or None where it names no limit. A chat model's message, tool and content-part caps are this limit, and the GLM chat refuses to start without one.
 
+- `prompt_prefix_variant(prompt: ProcessPromptOutput) → bytes | PromptPrefixVariant | None`. Return extra cache identity when the same token IDs can represent different inputs. The default is `None`. Return bytes to key the whole prompt. If all keyed labels share one causal sequence of token IDs, return `PromptPrefixVariant(offset, digest)` to allow reuse of complete pages before the first affected position. Count positions from zero. Include every prepared input that can change the result from that position onward in the digest. For example, [Inkling 2](/models/inkling2#vision) includes all images and their positions, starting at the first image.
+
 - `prompt_tokens(tensors: NameToTensorList, kv_layout: dict[str, dict[str, LabelLayout]]) → int`. Return the number of prompt positions reported in usage, including media positions.
 
 - `session_node(model_kwargs: Mapping[str, Any]) → str | None`. Return the node whose session store this request reads or writes, or None when the request names no session. No request is routed to a replica by its session, so the API server refuses one that names a session when that node runs on more than one replica.

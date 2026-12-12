@@ -182,6 +182,17 @@ class PromptTooLongError(ValueError):
     as the refusal, and no failure of the server's."""
 
 
+class PromptPrefixVariant(NamedTuple):
+    """Extra identity beginning at a zero-based slot of a single causal ids span.
+
+    Every keyed label must have this same slot layout. The digest must cover
+    every non-id input affecting this or any later slot, including an entire
+    image when the encoder sees all its patches together.
+    """
+    offset: int
+    digest: bytes
+
+
 class ProcessPromptOutput(NamedTuple):
     """Tensors from `process_prompt`, and metadata to carry beside them.
 
@@ -898,6 +909,17 @@ class Model(ABC):
         drafter wrote don't match a deployment of another. Called where ``checkpoint_path`` is, in the engine.
         """
         return ()
+
+    def prompt_prefix_variant(self, prompt: ProcessPromptOutput) -> bytes | PromptPrefixVariant | None:
+        """Extra identity when a processed prompt's ids alone are ambiguous.
+
+        Bytes scope the entire prompt. For a causal ids span, a PromptPrefixVariant
+        permits reuse of earlier pages among prompts using that form.
+
+        Only the data worker folds this into the request's keys, alongside any adapter
+        and resource variants. Use the prepared inputs that actually reach the model.
+        """
+        return None
 
     def preprocess_fingerprint(self) -> str:
         """What this model's preprocessing contributes to the cache's root.

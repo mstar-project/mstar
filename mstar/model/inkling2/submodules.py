@@ -55,6 +55,8 @@ class LLMSubmodule(SampledTokenDecoder):
     # DSpark keeps the target's taps after image placement, never a fresh embedding of the placeholder ids.
     DRAFT_MEDIA = True
     CHUNKS_MEDIA = True
+    # split_inputs slices media embeddings by their positions in the expanded prompt.
+    cuts_tensor_inputs = True
     PREFILL_MEDIA_TOKEN_BUCKETS = [*SampledTokenDecoder.PREFILL_MEDIA_TOKEN_BUCKETS, MAX_BATCH_TOKENS]
 
     def resident_walks(self) -> frozenset[str]:
