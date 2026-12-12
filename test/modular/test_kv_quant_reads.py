@@ -15,18 +15,21 @@ it to FlashInfer's own `plan`: captured fp8 decode gives the same output on both
 from __future__ import annotations
 
 import importlib.util
+import types
 
 import numpy as np
 import pytest
 import torch
 
+from mstar.engine.resources.attn import flashinfer as fi_mod
 from mstar.engine.resources.attn import wrappers
 from mstar.engine.resources.attn.base import AttentionManager
 from mstar.engine.resources.attn.config import AttentionConfig, AttentionSpec, AttentionStep, AttnBackend
+from mstar.engine.resources.attn.flashinfer import _Folded
 from mstar.engine.resources.attn.workspace import Workspace
 from mstar.engine.resources.base import EngineResourceInfo
 from mstar.engine.resources.kv.config import KVSpec, KVStep, PagedKVConfig
-from mstar.engine.resources.kv.format import KVFormatName, KVQuant
+from mstar.engine.resources.kv.format import Fp8KV, KVFormatName, KVQuant
 from mstar.engine.resources.spec import CombinedSplit, resolve_spec_dependencies
 from mstar.engine.resources.step import BucketKey, Segment, SlotLease, StepContext
 from mstar.platforms import current_platform
@@ -36,7 +39,7 @@ requires_fp8_flashinfer = pytest.mark.skipif(
     reason="FlashInfer reads e4m3 pages on NVIDIA GPUs of compute capability 8.9 or newer",
 )
 
-CUDA = torch.device("cuda")
+CUDA, CPU = torch.device("cuda"), torch.device("cpu")
 LAYERS, QO, KV, DIM, PAGE, PAGES = 2, 8, 2, 128, 16, 128
 GROUP = QO // KV
 # distinct per layer and KV head, so a query head that took another KV head's scale is off by 2x at least
@@ -108,7 +111,7 @@ class _ReturnsQ:
         return q.clone()
 
 
-def _bound_on_cpu(fp8: bool):
+def _bound_on_cpu(fp8: bool, **kwargs):
     """FlashInfer's manager bound to a CPU pool, fp8 or bf16, with one plan whose kernel returns q."""
     from mstar.communication.tensors import LocalTransferEngine
     from mstar.engine.resources.attn.flashinfer import FlashInferManager
@@ -122,7 +125,7 @@ def _bound_on_cpu(fp8: bool):
     kv = KVManager(cfg=cfg, name="kv", joint_comm_group=None,
                    transfer_engine_info=TransferEngineInfo("h", "h", LocalTransferEngine("h")),
                    device=torch.device("cpu"), dtype=torch.bfloat16)
-    attn = FlashInferManager(kv_cache="kv", device=torch.device("cpu"), dtype=torch.bfloat16, kv_config=cfg)
+    attn = FlashInferManager(kv_cache="kv", device=torch.device("cpu"), dtype=torch.bfloat16, kv_config=cfg, **kwargs)
     attn.bind_dependencies({"kv": kv})
     attn._current_plan_states = {"main": _ReturnsQ()}
     return attn
@@ -146,6 +149,94 @@ def test_flashinfers_auto_plans_fa2_over_an_fp8_pool(fp8, planned):
 def test_the_managers_read_on_a_plain_pool_is_its_kernel_alone():
     q = torch.randn(3, QO, DIM).to(torch.bfloat16)
     assert torch.equal(_bound_on_cpu(fp8=False).run(q, "main", None, layer_idx=1), q)
+
+
+@pytest.mark.parametrize("fp8, fmha", [(True, False), (False, True)], ids=["fp8", "plain"])
+def test_decode_fmha_decodes_on_the_paged_kernel_over_fp8_pages(monkeypatch, fp8, fmha):
+    """Its wrapper reads bf16 pages. Only Blackwell runs it, so the test says the GPU is one."""
+    monkeypatch.setattr(fi_mod, "fmha_decode_applies", lambda device: True)
+    assert _bound_on_cpu(fp8, decode_fmha=True)._decode_fmha is fmha
+
+
+def _fp8(k_scale, v_scale, tp=1, rank=0) -> Fp8KV:
+    return Fp8KV(KVQuant(KVFormatName.FP8_E4M3FN, "static", k_scale, v_scale, path="scales.safetensors"), tp, rank, CPU)
+
+
+def _folded(fmt: Fp8KV, qo_heads: int, kernel, cursor=None) -> _Folded:
+    """The read a manager planning ``qo_heads`` query heads over the pool's KV heads binds, around ``kernel(q)``."""
+    manager = types.SimpleNamespace(
+        _wrapper_kv_kwargs={"num_qo_heads": qo_heads, "num_kv_heads": fmt.k_scale.shape[1]}, _kv_cache_name="kv",
+        _default_layer_idx=cursor, _attend=lambda q, label, kv_cache_layer, layer_idx=None: kernel(q),
+    )
+    return _Folded(manager, fmt)
+
+
+def _attend(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    """Every query over every key in fp32, with ``q``'s heads in groups over ``k``'s."""
+    group = q.shape[1] // k.shape[1]
+    k, v = (t.float().repeat_interleave(group, dim=1).transpose(0, 1) for t in (k, v))
+    scores = q.float().transpose(0, 1) @ k.transpose(-1, -2) / q.shape[-1] ** 0.5
+    return (scores.softmax(-1) @ v).transpose(0, 1)
+
+
+def test_attending_the_stored_values_through_the_fold_matches_attending_them_dequantized():
+    torch.manual_seed(0)
+    k_scale, v_scale = torch.rand(2, 2) + 0.05, torch.rand(2, 2) + 0.05
+    fmt = _fp8(k_scale, v_scale)
+    stored_k, stored_v = fmt.quantize(torch.randn(12, 2, 16), torch.randn(12, 2, 16), 1)
+    q = torch.randn(5, 4, 16)
+    folded = _folded(fmt, 4, lambda q: _attend(q, stored_k, stored_v))(q, "main", None, 1)
+    dequantized = _attend(q, stored_k.float() * k_scale[1][:, None], stored_v.float() * v_scale[1][:, None])
+    torch.testing.assert_close(folded, dequantized, rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.parametrize("tp, rank, kv_heads", [(1, 0, [0, 1, 2, 3]), (8, 5, [2])], ids=["tp1", "ranks_share_a_head"])
+def test_each_query_head_takes_the_scales_of_the_kv_head_it_reads(tp, rank, kv_heads):
+    # 4 KV heads and 16 query heads, so four query heads read each KV head
+    k_scale = torch.arange(8, dtype=torch.float32).view(2, 4) + 1
+    fmt = _fp8(k_scale, k_scale + 10, tp=tp, rank=rank)
+    out = _folded(fmt, 16 // tp, lambda q: q)(torch.ones(1, 16 // tp, 1), "main", None, 1)
+    want = (k_scale[1, kv_heads] * (k_scale[1, kv_heads] + 10)).repeat_interleave(16 // tp // len(kv_heads))
+    assert out.flatten().tolist() == want.tolist(), f"a query head of rank {rank} of {tp} took another KV head's scales"
+
+
+def test_the_fold_rounds_once_to_the_dtype_it_was_given():
+    torch.manual_seed(0)
+    k_scale = torch.rand(2, 2) + 0.05
+    seen = []
+    q = torch.randn(5, 4, 16, dtype=torch.bfloat16)
+    out = _folded(_fp8(k_scale, 3 * k_scale), 4, lambda q: seen.append(q) or q)(q, "main", None, 1)
+    per_head = k_scale[1].repeat_interleave(2)[:, None]
+    assert torch.equal(seen[0], (q.float() * per_head).to(torch.bfloat16)), "q was rounded more than once"
+    assert torch.equal(out, (seen[0].float() * 3 * per_head).to(torch.bfloat16)), "the output took K's scales"
+
+
+def test_a_read_that_names_no_layer_takes_the_managers_cursor_and_is_refused_without_one():
+    k_scale = torch.tensor([[1.0, 1.0], [2.0, 4.0]])
+    q = torch.ones(1, 2, 1)
+    assert _folded(_fp8(k_scale, k_scale), 2, lambda q: q, cursor=1)(q, "main", None).flatten().tolist() == [4, 16]
+    with pytest.raises(ValueError, match="needs the layer it runs: set_default_layer_idx, or run"):
+        _folded(_fp8(k_scale, k_scale), 2, lambda q: q)(q, "main", None)
+
+
+@pytest.mark.parametrize("qo_heads, kv_heads", [(6, 4), (4, 2)], ids=["heads_dont_divide", "scales_of_other_heads"])
+def test_a_manager_whose_heads_dont_fit_the_pools_scales_is_refused(qo_heads, kv_heads):
+    fmt = _fp8(torch.ones(1, 4), torch.ones(1, 4))
+    manager = types.SimpleNamespace(_wrapper_kv_kwargs={"num_qo_heads": qo_heads, "num_kv_heads": kv_heads},
+                                    _kv_cache_name="kv")
+    with pytest.raises(ValueError, match=f"plans {qo_heads} query heads over {kv_heads} KV heads, and the pool's "
+                                         "scales are for 4 KV heads"):
+        _Folded(manager, fmt)
+
+
+def test_the_fold_compiles_around_a_kernel_compile_skips():
+    """A model compiles its layers with the attention's read inside, and FlashInfer's call is left out of the graph."""
+    torch.manual_seed(0)
+    k_scale = torch.rand(2, 2) + 0.05
+    read = _folded(_fp8(k_scale, 2 * k_scale), 4, torch.compiler.disable(lambda q: q.flip(0)), cursor=1)
+    q = torch.randn(5, 4, 16, dtype=torch.bfloat16)
+    compiled = torch.compile(lambda q: read(q, "main", None), backend="aot_eager")
+    assert torch.equal(compiled(q), read(q, "main", None)), "the compiled fold attends other values than eager"
 
 
 def _packed(t, starts, spans):

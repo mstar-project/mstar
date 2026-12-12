@@ -17,6 +17,7 @@ from test_startup_graph_validation import ROOT, _qwen3_5, _qwen3_asr, _validate
 from test_state_build_specs import _gdn
 from test_validate_deployment import _cfg, _mla_llm, _Model, _paged_llm, _problems, _refused, _shard
 
+from mstar import platforms
 from mstar.engine.resources.attn.config import AttentionConfig, AttentionSpec, AttnBackend, BlockCausalAttentionSpec
 from mstar.engine.resources.dsa.config import DSAConfig, DSASpec
 from mstar.engine.resources.kv.config import PagedKVConfig
@@ -135,6 +136,15 @@ def test_a_state_op_names_plain_formats_only_since_its_target_carries_no_scales(
         PagedNHD(kv_formats={KVFormatName.FP8_E4M3FN})
 
 
+def test_validation_asks_no_gpu(tmp_path, monkeypatch):
+    """It runs in the conductor, before `apply_process_env_defaults` and on hosts with no GPU at all."""
+    def no_platform():
+        raise AssertionError("validation resolved the platform")
+
+    monkeypatch.setattr(platforms, "resolve_platform", no_platform)
+    _validate(_Declaring(_kv()), _cfg(tmp_path, resources=FP8))
+
+
 def test_a_declared_pool_read_by_flashinfer_on_fa2_validates(tmp_path):
     _validate(_Declaring(_kv()), _cfg(tmp_path, resources={**FP8, "attn": FA2}))
 
@@ -170,6 +180,14 @@ def test_verify_steps_named_on_fa3_are_refused_over_an_fp8_pool(span, refused):
     spec = AttentionSpec("attn", {"llm"}, AttentionConfig("kv", verify_span=span, verify_backend="fa3"))
     pool = PagedKVConfig(num_layers=1, num_kv_heads=4, head_dim=16, max_seq_len=64, max_num_pages=8, page_size=16)
     assert any("verify_backend: fa3" in why for why in spec.kv_format_refusals(pool)) is refused
+
+
+@pytest.mark.parametrize("bias", [{"sinks": True}, {"position_bias": (2, 8)}], ids=["sinks", "position_bias"])
+def test_an_attention_that_auto_runs_on_rel_bias_refuses_an_fp8_pool(bias):
+    """``auto`` serves a position bias or sinks on rel_bias, whose kernel reads 16-bit pages."""
+    spec = AttentionSpec("attn", {"llm"}, AttentionConfig("kv", **bias))
+    pool = PagedKVConfig(num_layers=1, num_kv_heads=4, head_dim=16, max_seq_len=64, max_num_pages=8, page_size=16)
+    assert spec.kv_format_refusals(pool) == ["position_bias or sinks, which auto runs on rel_bias"]
 
 
 def test_flashinfer_over_a_context_parallel_pool_is_refused_saying_so(tmp_path):
