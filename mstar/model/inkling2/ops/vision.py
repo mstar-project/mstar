@@ -31,7 +31,12 @@ def _varlen_attention(device: torch.device):
     if capability is not None and capability[0] == 10:
         from flash_attn.cute.interface import flash_attn_varlen_func
     elif capability == (9, 0):
-        from fa3_fwd_interface import flash_attn_varlen_func
+        try:
+            from fa3_fwd_interface import flash_attn_varlen_func
+        except ModuleNotFoundError as exc:
+            if exc.name != "fa3_fwd_interface":
+                raise
+            return None
     else:
         return None
     return flash_attn_varlen_func
@@ -57,7 +62,9 @@ def packed_attention(
     parts = []
     for image in qkv.split(lengths):
         q, k, v = image.transpose(0, 2).unbind(1)
-        parts.append(F.scaled_dot_product_attention(q, k, v).transpose(0, 1))
+        # Fused CUDA SDPA requires a batch dimension even for one image.
+        out = F.scaled_dot_product_attention(q[None], k[None], v[None], is_causal=False)
+        parts.append(out[0].transpose(0, 1))
     return torch.cat(parts)
 
 

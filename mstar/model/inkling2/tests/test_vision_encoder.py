@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import sys
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
 import pytest
 import torch
 import torch.nn.functional as F
 from safetensors.torch import save_file
 
 from mstar.model.inkling2.components.vision import Inkling2VisionEncoder, load_vision_weights
+from mstar.model.inkling2.ops import vision
 
 _SMALL = {
     "native_patch_size": 2, "adapter_merge_size": 2, "posemb_grid_size": 3,
@@ -104,3 +109,48 @@ def test_reject_invalid_patches():
             model(pixels, bad)
     with pytest.raises(ValueError, match="bf16"):
         model(pixels.float(), [(1, 1, 2)])
+
+
+@pytest.fixture
+def hopper(monkeypatch):
+    # Exercise dispatch on CPU too, without caching the simulated capability for other tests.
+    monkeypatch.setattr(vision, "current_platform", SimpleNamespace(cuda_capability=lambda device: (9, 0)))
+    monkeypatch.setattr(vision, "_varlen_attention", vision._varlen_attention.__wrapped__)
+
+
+@pytest.mark.parametrize("device", ["cpu"] + (["cuda"] if torch.cuda.is_available() else []))
+def test_hopper_without_fa3_attends_within_each_image(hopper, monkeypatch, device):
+    monkeypatch.setitem(sys.modules, "fa3_fwd_interface", None)
+    lengths = [5, 9]  # CLS plus four or eight patches.
+    qkv = torch.randn(14, 3, 2, 64, generator=torch.Generator().manual_seed(7)).to(device, torch.bfloat16)
+    offsets = torch.tensor([0, 5, 14], device=device, dtype=torch.int32)
+    with patch.object(F, "scaled_dot_product_attention", wraps=F.scaled_dot_product_attention) as sdpa:
+        out = vision.packed_attention(qkv, offsets, 9, lengths)
+    assert [call.args[0].shape for call in sdpa.call_args_list] == [(1, 2, 5, 64), (1, 2, 9, 64)]
+    assert out.dtype == qkv.dtype and out.device == qkv.device
+    expected = []
+    for image in qkv.cpu().float().split(lengths):
+        q, k, v = image.transpose(0, 2).unbind(1)
+        scores = (q @ k.transpose(-1, -2)) / 8
+        expected.append((scores.softmax(-1) @ v).transpose(0, 1))
+    torch.testing.assert_close(out.cpu().float(), torch.cat(expected), atol=0.008, rtol=0.008)
+
+
+def test_hopper_uses_installed_fa3_and_surfaces_failures(hopper, monkeypatch):
+    fa3 = Mock(side_effect=RuntimeError("kernel failed"))
+    monkeypatch.setitem(sys.modules, "fa3_fwd_interface", SimpleNamespace(flash_attn_varlen_func=fa3))
+    qkv = torch.zeros(5, 3, 2, 64, dtype=torch.bfloat16)
+    with pytest.raises(RuntimeError, match="kernel failed"):
+        vision.packed_attention(qkv, torch.tensor([0, 5], dtype=torch.int32), 5, [5])
+    assert fa3.call_args.kwargs["causal"] is False
+
+
+def test_hopper_does_not_hide_broken_fa3_import(hopper, monkeypatch):
+    class BrokenFA3:
+        @property
+        def flash_attn_varlen_func(self):
+            raise ModuleNotFoundError("missing extension", name="fa3_fwd_cuda")
+
+    monkeypatch.setitem(sys.modules, "fa3_fwd_interface", BrokenFA3())
+    with pytest.raises(ModuleNotFoundError, match="missing extension"):
+        vision._varlen_attention(torch.device("cuda"))

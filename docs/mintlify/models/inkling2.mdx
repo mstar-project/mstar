@@ -115,6 +115,8 @@ print(reply.choices[0].message.tool_calls)
 
 Start the server with `inkling2_mini_vision.yaml`, or `inkling2_mini_dspark_vision.yaml` for [speculative decoding](#dspark). Both configs set `model_kwargs.vision: true`, place `vision_encoder` beside `LLM` on one B300 and reserve less KV memory to make room for the encoder. A request cannot turn vision on.
 
+The image encoder uses [tml-fa4](/installation#tml-fa4) on Blackwell. On Hopper it uses `fa3-fwd` when installed and otherwise runs PyTorch scaled dot-product attention separately for each image.
+
 The launch commands above use paths relative to the source checkout. With a wheel install, select the packaged config by name.
 
 ```bash
