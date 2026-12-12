@@ -886,6 +886,84 @@ def test_the_nodes_verify_hands_the_drafts_logits_to_the_sampler():
     assert seen["draft_logits"] is seen["logits"]
 
 
+def test_verify_keeps_the_same_prefix_as_prompting_each_row_through_its_last_accepted_tap():
+    """Keep zero through seven drafts in different rows. The next proposal must see the same context and
+    recurrent input as if the rejected suffixes had never been run."""
+    from mstar.engine.resources.step import StepContext
+    from mstar.engine.state import ArrayStep, Sampler, SampleStep, Segment, SubmoduleStep
+    from mstar.engine.state.calls import SamplerHandle
+    from mstar.model.inkling2.submodules import LLMSubmodule
+
+    cfg = dataclasses.replace(_tiny_config(), block_size=8)
+    accepted = torch.tensor([5, 0, 1, 7, 3, 6, 2, 4])
+    rows, span = len(accepted), cfg.block_size
+    lengths = [13, 2, 15, 9, 16, 1, 6, 14]
+    kept = (accepted + 1).tolist()
+    ends = [a + b for a, b in zip(lengths, kept, strict=True)]
+    g = torch.Generator().manual_seed(1212)
+    target = _StubTarget(cfg, dtype=torch.float32, seed=17).requires_grad_(False).eval()
+    taps = torch.randn(rows, span, len(cfg.target_layer_ids), cfg.hidden_size, generator=g)
+    prefix = [torch.randn(n, *taps.shape[2:], generator=g) for n in lengths]
+
+    def positions(starts, counts):
+        return torch.cat([torch.arange(s, s + n) for s, n in zip(starts, counts, strict=True)])
+
+    def prompted(chunks):
+        drafter = _drafter(cfg, target, dtype=torch.float32, seed=23)
+        kv, rnn = _StubDraftKV(cfg), _StubDraftRNN(dtype=torch.float32)
+        drafter.bind_state({DRAFT_KV: kv, DRAFT_RNN: rnn})
+        counts = [len(x) for x in chunks]
+        kv.begin_step(counts, positions([0] * rows, counts))
+        drafter.prompted(torch.cat(chunks), torch.zeros(sum(counts), dtype=torch.long), torch.arange(rows))
+        return drafter, kv, rnn
+
+    class FixedAcceptance:
+        def draft_args(self, request_rows):
+            return SimpleNamespace(draw=lambda logits, position: logits.argmax(-1))
+
+        def verify(self, request_rows, logits, drafts, draft_logits):
+            return torch.cat([drafts, drafts[:, :1]], 1), accepted.clone()
+
+    class Target:
+        embed = target.embed
+        logits = target.lm_head
+
+        def __call__(self, x, **kwargs):
+            return x, taps.flatten(0, 1)
+
+    def observed(calls):
+        return SimpleNamespace(_check_open=lambda call: None, verify=SimpleNamespace(settle=calls.append))
+
+    draft, kv, rnn = prompted(prefix)
+    kv.begin_step([span] * rows, positions(lengths, [span] * rows))
+    target_calls, draft_calls, conv_calls = [], [], []
+    kv.verify = SimpleNamespace(settle=draft_calls.append)
+    model = Target()
+    model.sconv = observed(conv_calls)
+    sampler = SamplerHandle(Sampler("sampler", nodes={"LLM"}, vocab_size=cfg.unpadded_vocab_size, verify=span - 1),
+                            FixedAcceptance())
+    node = object.__new__(LLMSubmodule)
+    node.__dict__.update(_drafts=span - 1, model=model, drafter=draft, sampler=sampler, kv=observed(target_calls),
+                         state_handles={DRAFT_KV: kv})
+    step = SubmoduleStep(segments=[Segment(r, "main", span) for r in range(rows)],
+                         state={"sampler": SampleStep(), "kv": ArrayStep(verify=True)})
+    step.set_ctx(StepContext(request_ids=tuple(range(rows)), graph_walk="decode", slot=0, capture=False))
+    sampler.begin_step(step)
+    tokens, counts = node._verify(None, torch.arange(rows))
+    assert torch.equal(counts, accepted)
+    for calls in (target_calls, draft_calls, conv_calls):
+        assert len(calls) == 1 and calls[0].tolist() == kept
+    kv.settle(draft_calls[0].tolist())
+    cold, cold_kv, cold_rnn = prompted([torch.cat([p, t[:n]]) for p, t, n in zip(prefix, taps, kept, strict=True)])
+    torch.testing.assert_close(rnn.read(0).fields["f_rnn"], cold_rnn.read(0).fields["f_rnn"])
+    for layer in kv.kept:
+        torch.testing.assert_close(kv.kept[layer], cold_kv.kept[layer])
+    for store in (kv, cold_kv):
+        store.begin_step([span] * rows, positions(ends, [span] * rows))
+    anchor = tokens[torch.arange(rows), accepted]
+    torch.testing.assert_close(draft.propose(anchor), cold.propose(anchor))
+
+
 def test_prompted_uses_target_kv_for_at_last_token():
     """On prefill walks `draft_kv` has no reads declared, so `at_last_token` must use `KV_CACHE` when bound."""
     cfg = _tiny_config()

@@ -126,9 +126,10 @@ class LLMSubmodule(SampledTokenDecoder):
         decoder_kwargs = self.decoder_kwargs(self.DECODE_WALK, engine_inputs, block.shape[0], **tensors)
         hidden, taps = model(model.embed(block), label="main", taps=drafter.taps, **decoder_kwargs)
         tokens, accepted = verify(self.sampler, model.logits(hidden), drafts, draft_logits=draft_logits)
-        settle(self.kv, accepted + 1)
-        # the drafter's array, which this node's steps list and the drafter binds for its own calls
-        settle(self.state_handles[DRAFT_KV], accepted + 1)
-        settle(model.sconv, accepted + 1)
+        # The anchor belongs to every history. The drafter indexes the last kept tap with the zero-based count.
+        kept = accepted + 1
+        settle(self.kv, kept)
+        settle(self.state_handles[DRAFT_KV], kept)
+        settle(model.sconv, kept)
         drafter.verified(taps, tokens, accepted)
         return tokens, accepted
