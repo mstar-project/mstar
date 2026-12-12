@@ -44,7 +44,8 @@ def test_matches_sdpa(dtype, head_dim, causal):
     total, heads = sum(lengths), 16
     q, k, v = (torch.randn(total, heads, head_dim, device="cuda", dtype=dtype) for _ in range(3))
     cu = _cu(lengths)
-    out = kernel(q, k, v, cu, cu, max(lengths), max(lengths), causal, head_dim ** -0.5)
+    # No scale, as BAGEL's ViT calls it: the op must use the true width's, not the padded one's
+    out = kernel(q, k, v, cu, cu, max(lengths), max(lengths), causal, None)
     torch.testing.assert_close(out, _reference(q, k, v, cu, cu, causal, head_dim ** -0.5), atol=2e-2, rtol=2e-2)
 
 

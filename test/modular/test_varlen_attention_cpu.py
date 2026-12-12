@@ -1,5 +1,5 @@
 """Tests for mstar.model.components.varlen_attention and BAGEL's eager ViT dispatch.
-GPU parity is covered in test_varlen_attention.py."""
+GPU parity is covered in test_flashinfer_varlen_attention.py (CUDA) and test/rocm/test_varlen_attention.py (AMD)."""
 
 import sys
 import types
