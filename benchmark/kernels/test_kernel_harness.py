@@ -205,8 +205,10 @@ def test_offline_promote_with_unnamed_amd_gpu_does_not_probe_local_cuda(clock, t
     monkeypatch.setattr(
         torch.cuda, "current_device", lambda: (_ for _ in ()).throw(AssertionError("must not probe local GPU")),
     )
-    path = store.promote(unnamed, "scale", "triton", bucket="rows", root=tmp_path / "tables", per_product=True)
-    assert path == tmp_path / "tables" / "scale" / "AMD_Radeon_Graphics.json"
+    with pytest.raises(ValueError, match="libdrm can't name this AMD GPU"):
+        store.promote(unnamed, "scale", "triton", bucket="rows", root=tmp_path / "tables", per_product=True)
+    path = store.promote(unnamed, "scale", "triton", bucket="rows", root=tmp_path / "tables")
+    assert path == tmp_path / "tables" / "scale" / "gfx950.json"
     (entry,) = parse_table(json.loads(path.read_text()), "scale", str(path))
     assert entry.provenance["device"] == "AMD Radeon Graphics"
 
