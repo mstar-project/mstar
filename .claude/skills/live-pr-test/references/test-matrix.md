@@ -32,7 +32,7 @@ Probes that found bugs our earlier runs missed, from human reviews of the same P
 | `mstar/model/<family>/` only | that family's functional suite and its perf suite at its usual concurrency, PR vs main |
 | new model (new `mstar/model/<family>/`, new `DEFAULT_CONFIGS` entry) | functional suite with media for every request type it serves; competitor benchmark per the benchmarking skill ("Profiling a gap against another engine") |
 | `mstar/worker/`, `mstar/engine/engine.py`, `mstar/engine/accelerator_graph_runner.py`, `mstar/graph/`, `mstar/conductor/` | **worker A/B set** below |
-| `mstar/engine/resources/<kind>` | the worker A/B rows whose models declare that resource (grep `get_node_resources` for the class), plus the PR's own model |
+| `mstar/engine/resources/<kind>` | the worker A/B rows whose models declare that resource (grep the bindings in `mstar/engine/state/adapters.py` for the class), plus the PR's own model |
 | `mstar/distributed/`, `mstar/model/components/distributed/`, anything TP/SP | the TP rows of the worker A/B set |
 | `mstar/communication/`, `rust/`, `mstar/graph/` runtime | worker A/B set, plus a functional smoke over `--tensor-comm-protocol TCP` (untimed). There is one runtime, in `rust/` (AGENTS.md invariant 5); a `rust/` change also runs `test/rust` |
 | `mstar/api_server/` | functional suite for each modality family it routes (text, image, speech, video), including streaming and the OpenAI routes the change touches, on `mstar-server`; the CPU-overhead row if it sits on the request path |

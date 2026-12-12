@@ -142,10 +142,6 @@ def test_specs_equal_the_hand_written_ones_under_a_synthetic_resources_block(pat
     _assert_equal_per_key(serving_resources(model, {**yaml.safe_load(path.read_text()), **SYNTHETIC}), reference)
 
 
-def test_the_port_writes_no_spec_by_hand():
-    assert _bagel().get_node_resources() == []
-
-
 @pytest.mark.parametrize("path", CONFIGS.values(), ids=CONFIGS)
 def test_the_declarations_have_no_problems_on_every_config(path):
     assert state_declaration_problems(_bagel(path)) == []

@@ -847,6 +847,27 @@ def _muse_glimmer(name, model_kwargs, tmp_path, monkeypatch):
     )
 
 
+# Inkling-2-Mini's text_config, as much of it as `Inkling2Config.from_hf` reads
+_INKLING2_TEXT = {
+    "hidden_size": 2304, "num_hidden_layers": 24, "num_attention_heads": 24, "num_key_value_heads": 8,
+    "head_dim": 128, "vocab_size": 201024, "unpadded_vocab_size": 200058, "sliding_window_size": 1024,
+    "local_layer_ids": [0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 18, 19, 20, 21, 22], "d_rel": 16,
+    "rel_extent": 1024, "log_scaling_n_floor": 8192, "log_scaling_alpha": 0.1,
+    "qk_l2_clip_threshold": 22.627416997969522, "rel_l2_clip_threshold": 8.0, "rms_norm_eps": 1e-06,
+    "n_layers_per_attn_res_block": 6, "n_routed_experts": 128, "num_experts_per_tok": 8, "intermediate_size": 1152,
+    "route_scale": 8.0, "mlp_gate_softcap": 4.0, "mlp_up_softcap": 25.0, "final_logit_softcapping": 30.0,
+    "sconv_kernel_size": 4, "model_max_length": 1048576,
+    "loop_config": {"core_start": 6, "core_end": 18, "num_passes": 3, "gate_rank": 64},
+}
+
+
+def _inkling2(name, model_kwargs, tmp_path, monkeypatch):
+    from mstar.model.inkling2.config import Inkling2Config
+    from mstar.model.inkling2.inkling2_model import Inkling2Model
+    (tmp_path / "config.json").write_text(json.dumps({"text_config": _INKLING2_TEXT, "eos_token_id": 200006}))
+    return _bare(Inkling2Model, config=Inkling2Config.from_hf(tmp_path))
+
+
 def _ripple(name, model_kwargs, tmp_path, monkeypatch):
     from mstar.model.ripple.config import RippleConfig
     from mstar.model.ripple.ripple_model import RippleModel
@@ -884,7 +905,7 @@ def _qwen3_tts(name, model_kwargs, tmp_path, monkeypatch):
     kind, size = _QWEN3_TTS_VARIANTS[name]
     return _bare(
         Qwen3TTSModel, config=Qwen3TTSModelConfig(tts_model_type=kind, tts_model_size=size),
-        # get_node_resources sizes the codec state pool in this dtype
+        # the declaration sizes the codec state pool in this dtype
         codec_dtype=codec_dtype(model_kwargs.get("codec_dtype", "float32")),
     )
 
@@ -1013,6 +1034,7 @@ _FACTORIES = {
     "LTX25Model": _ltx2_5,
     "H3Model": _minimax_h3,
     "MuseGlimmerModel": _muse_glimmer,
+    "Inkling2Model": _inkling2,
     "RippleModel": _ripple,
     "OrpheusModel": _orpheus,
     "ParakeetModel": _parakeet,

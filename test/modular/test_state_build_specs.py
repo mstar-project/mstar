@@ -29,13 +29,11 @@ from mstar.engine.resources.kv.config import KVSpec
 from mstar.engine.resources.linear_attn.config import LinearAttnSpec, LinearAttnVariant
 from mstar.engine.resources.recurrent.config import RecurrentBlockConfig, RecurrentStateSpec
 from mstar.engine.resources.recurrent.pool import RecurrentStatePool
-from mstar.engine.resources.sampler.config import SamplerSpec
 from mstar.engine.resources.sequence_shard import sequence_parallel_refusals
 from mstar.engine.resources.spec import (
     CombinedSplit,
     apply_yaml_overrides,
     resolve_spec_dependencies,
-    spec_dependency_problems,
 )
 from mstar.engine.state import (
     Array,
@@ -58,6 +56,7 @@ from mstar.engine.state import (
     TensorType,
     Value,
     Window,
+    adapters,
     position,
 )
 from mstar.engine.state.adapters import (
@@ -175,6 +174,49 @@ def test_a_read_s_scale_is_its_attention_s_softmax_scale():
     }))
     assert specs["local"].config.sm_scale == 0.25, "the backend would attend at head_dim ** -0.5"
     assert specs["global"].config.sm_scale is None
+
+
+def test_an_attend_with_a_bias_and_sinks_declares_them_on_its_attention():
+    specs = _by_key(_kv(reads={
+        "local": _read(mask=Window(6), op=Attend(q_heads=8, position_bias=(4, 6), sinks=True), layers={2}),
+        "global": _read(op=Attend(q_heads=8, position_bias=(4, 32)), layers={5, 7, 9}),
+    }))
+    local, full = specs["local"].config, specs["global"].config
+    assert (local.position_bias, local.sinks, local.sliding_window, local.layers) == ((4, 6), True, 6, (0,))
+    assert (full.position_bias, full.sinks, full.sliding_window) == ((4, 32), False, None)
+
+
+def test_an_attend_with_a_bias_reads_its_two_factors():
+    assert Attend(q_heads=8, position_bias=(4, 6), sinks=True).read_args == {"bias_query", "bias_table", "sinks"}
+    assert Attend(q_heads=8).read_args == frozenset()
+
+
+def test_a_plain_read_declares_no_position_bias():
+    config = _by_key(_kv())["attn"].config
+    assert config.position_bias is None and not config.sinks
+
+
+@pytest.mark.parametrize("mask", [Bidirectional(), BlockCausal(4)])
+def test_a_bias_takes_causal_or_window_only(mask):
+    with pytest.raises(ValueError, match="Causal or Window"):
+        build_specs([_kv(reads={"attn": _read(mask=mask, op=Attend(q_heads=8, position_bias=(4, 4)))})])
+
+
+@pytest.mark.parametrize("bias", [(0, 8), (4, 0), 8, (4, 8, 1)])
+def test_a_position_bias_is_two_positive_ints(bias):
+    with pytest.raises(ValueError, match=r"position_bias must be None or \(rank, distances\)"):
+        build_specs([_kv(reads={"attn": _read(op=Attend(q_heads=8, position_bias=bias))})])
+
+
+def test_only_a_paged_array_takes_a_bias_or_sinks():
+    """Every other kind of memory that runs `Attend` refuses the two settings at load, rather than ignoring them."""
+    tower = Array("tower", nodes={"llm"}, layers={0}, entry=KVEntry(heads=4, head_dim=16), max_len=0,
+                  reads={"attn": Read(mask=Block(), op=Attend(q_heads=4, sinks=True))})
+    stream = Array("stream", nodes={"llm"}, layers={0}, entry=KVEntry(heads=4, head_dim=16), max_len=None,
+                   reads={"attn": Read(mask=Window(8), op=Attend(q_heads=4, position_bias=(4, 8)), packed=False)})
+    for array in (tower, stream):
+        with pytest.raises(ValueError, match="only a paged read through Causal or Window runs"):
+            build_specs([array])
 
 
 def test_a_value_becomes_one_pool_and_one_linear_attention_under_the_delta_key():
@@ -618,11 +660,11 @@ def test_a_key_naming_nothing_lists_the_arrays_among_the_names():
 
 
 class _Declaring(_ToyModel):
-    """Declares ``arrays`` beside the hand-written ``specs``."""
+    """Declares ``arrays``."""
 
-    def __init__(self, *arrays, specs=(), settings=None):
+    def __init__(self, *arrays, settings=None):
         super().__init__(_prefill_decode)
-        self.arrays, self.specs, self.settings = list(arrays), list(specs), settings or {}
+        self.arrays, self.settings = list(arrays), settings or {}
 
     def declare_state(self):
         return self.arrays
@@ -630,20 +672,15 @@ class _Declaring(_ToyModel):
     def kernel_settings(self):
         return self.settings
 
-    def get_node_resources(self):
-        return list(self.specs)
 
-
-_SAMPLER = SamplerSpec(resource_key="sampler", nodes={"llm"}, vocab_size=16)
 
 
 def test_a_model_declares_nothing_and_sets_no_kernels_by_default():
     assert Model.declare_state(None) == [] and Model.kernel_settings(None) == {}
 
 
-def test_node_resources_are_the_built_specs_and_then_the_hand_written_ones():
-    specs = node_resources(_Declaring(_kv(), specs=[_SAMPLER]))
-    assert [spec.resource_key for spec in specs] == ["kv", "attn", "sampler"]
+def test_node_resources_are_the_built_specs():
+    assert [spec.resource_key for spec in node_resources(_Declaring(_kv()))] == ["kv", "attn"]
 
 
 def test_node_resources_pass_the_model_kernel_settings():
@@ -651,15 +688,8 @@ def test_node_resources_pass_the_model_kernel_settings():
     assert specs[1].config.decode_fmha is True
 
 
-def test_a_declared_name_clashing_with_a_hand_written_key_is_caught_on_the_joined_specs():
-    clash = SamplerSpec(resource_key="kv", nodes={"llm"}, vocab_size=16)
-    assert spec_dependency_problems(node_resources(_Declaring(_kv(), specs=[clash]))) == [
-        "two resources declared under the key 'kv'",
-    ]
-
-
 def test_enabled_resources_builds_from_the_declarations():
-    specs = enabled_resources(_Declaring(_kv(), specs=[_SAMPLER]), {}, StateSetup())
+    specs = enabled_resources(_Declaring(_kv(), Sampler("sampler", nodes={"llm"}, vocab_size=16)), {}, StateSetup())
     assert {spec.resource_key for spec in specs} == {"kv", "attn", "sampler"}
 
 
@@ -714,12 +744,12 @@ def test_validate_deployment_refuses_log_probs_on_several_draws(tmp_path):
     )
 
 
-def test_validate_deployment_skips_building_specs_after_a_declaration_problem(tmp_path):
-    class _NoSpecs(_Declaring):
-        def get_node_resources(self):
-            raise AssertionError("specs were built from a declaration with a problem")
+def test_validate_deployment_skips_building_specs_after_a_declaration_problem(tmp_path, monkeypatch):
+    def build_specs(*args, **kwargs):
+        raise AssertionError("specs were built from a declaration with a problem")
 
-    problems = _validation_problems(_NoSpecs(_kv(nodes={"dit"})), tmp_path)
+    monkeypatch.setattr(adapters, "build_specs", build_specs)
+    problems = _validation_problems(_Declaring(_kv(nodes={"dit"})), tmp_path)
     assert len(problems) == 2 and problems[0].startswith("Array 'kv'.nodes"), problems
 
 

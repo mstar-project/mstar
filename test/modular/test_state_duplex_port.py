@@ -441,7 +441,7 @@ def test_the_noise_memo_holds_the_talker_loop_s_cap_plus_one(monkeypatch):
 
 def test_the_talker_refuses_a_noise_row_past_the_loop_s_cap():
     sub = _make_talker_sub()    # 8 rows: a loop cap of 7
-    engine = SimpleNamespace(request_ids=["a"], resources={}, per_request_states=None)
+    engine = SimpleNamespace(request_ids=["a"], resources={})
     last = sub.prepare_inputs("talker_decode", _fwd("a", 7), {"new_token": [torch.tensor([5])]})
     sub.preprocess("talker_decode", engine, [last])
     past = sub.prepare_inputs("talker_decode", _fwd("a", 8), {"new_token": [torch.tensor([5])]})

@@ -11,11 +11,11 @@
 # provide nvcc — the vendored MoE align kernel and FlashInfer JIT-compile
 # CUDA kernels on first use. If it doesn't, use the sibling Dockerfile,
 # which builds on a CUDA -devel image.
-ARG DYNAMO_IMAGE=nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.4.0
+ARG DYNAMO_IMAGE=nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.7.1
 
 FROM ${DYNAMO_IMAGE}
 
-# The Dynamo 1.4 runtime image is CUDA 13.0, as is flash-attn's torch 2.10 wheel.
+# The Dynamo 1.7 runtime image is CUDA 13.0, as is flash-attn's torch 2.10 wheel.
 ARG TORCH_INDEX=https://download.pytorch.org/whl/cu130
 ARG TORCH_VERSION=2.10.0
 ARG TORCHVISION_VERSION=0.25.0

@@ -9,9 +9,8 @@ objects from the stream.
 By default the request is sent twice, under different ids and one explicit
 ``model_kwargs.seed``, so both rollouts draw the same noise. Identical bytes the
 second time show the first request left nothing behind: with ``num_sessions: 1``
-a leaked world fails the second admission outright, and a leaked
-``ChunkedStreamingTAEHV`` in ``PerRequestState.kwargs`` would resume the first
-rollout's stream and change the pixels.
+a leaked world fails the second admission outright, and a leaked decoder
+history would resume the first rollout's stream and change the pixels.
 
 The ids must differ: a worker defers ``REMOVE_REQUEST`` while a step is in
 flight and keys the deferral on the rid alone, so a reused id lets the first

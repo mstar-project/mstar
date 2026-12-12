@@ -6,19 +6,17 @@ would notice, so this reads each package's source. The base classes are the brid
 says why it stands or which PR deletes it, and an exception nothing uses any more fails too, so the list only shrinks.
 A scaffold node takes its handle calls from `DeclaredTokenDecoder` rather than writing them again.
 
-A package that isn't ported has to be on the frozen list of those that predate this rule, so a new model arrives on
-the contract. ``MODEL_REGISTRY`` loads a model only from a listed package, and from one module per unported package,
-so a model can't sit where that rule doesn't look. The adapters that bind a declaration to a resource are imported only
-by the engine outside the state package, the tests and the files listed with a reason, and ``contract.py`` imports
-nothing new from the resources, so the adapters can be replaced without touching a model and importing
-``mstar.engine.state`` never loads them.
+Every model package is ported, so a new model arrives on the contract. ``MODEL_REGISTRY`` loads a model only from a
+listed package, so a model can't sit where that rule doesn't look. The adapters that bind a declaration to a resource
+are imported only by the engine outside the state package, the tests and the files listed with a reason, and
+``contract.py`` imports nothing new from the resources, so the adapters can be replaced without touching a model and
+importing ``mstar.engine.state`` never loads them.
 """
 
 from __future__ import annotations
 
 import ast
 import sys
-from collections import Counter
 from pathlib import Path
 
 sys.path.insert(0, ".")
@@ -42,14 +40,12 @@ PORTED = (
     "mstar/model/glm5_next", "mstar/model/components/kda.py", "mstar/model/components/distributed/kda.py",
     "mstar/model/components/mla.py", "mstar/model/qwen3", "mstar/model/components/dspark",
     "mstar/model/components/eagle3.py", "mstar/model/components/draft_checkpoint.py", "mstar/model/deepseek_ocr",
-)
-# The list only shrinks: a package leaves it when its port lands, and nothing is added to it.
-UNPORTED = (
+    "mstar/model/inkling2",
 )
 # shared code under mstar/model/ that holds no model
 SHARED = ("mstar/model/components", "mstar/model/loader")
 FORBIDDEN_ATTRIBUTES = {
-    "node_resources", "resources", "request_state", "request_states", "per_request_states", "sequence_shard",
+    "node_resources", "resources", "sequence_shard",
     # what a handle holds
     "resource", "positions", "reads", "first_read", "_kv", "_attn", "_cross", "_pool", "_runners", "_views", "_blocks",
     "_bindings", "_layouts", "_update",
@@ -138,7 +134,7 @@ ALLOWED_IN_FUNCTION = {
 }
 # what a module defines to be handed the node's built resources, rather than its handles (`bind_state`)
 RESOURCE_BINDS = {"bind_resources", "bind_node_resources"}
-# what a model defines to write resource specs by hand, rather than declare them (`declare_state`, `lora_roots`)
+# a hook the engine no longer calls, so an override would be ignored rather than fail
 HAND_WRITTEN_SPECS = {"get_node_resources"}
 # what builds a LoRA spec, which only the bridge's own files do
 LORA_SPEC_BUILDERS = {"declared_lora_spec", "module_lora_spec", "join_lora_specs", "LoraSpec"}
@@ -153,6 +149,7 @@ ADAPTER_IMPORTERS = {
     "mstar/conductor/conductor.py": "the conductor converts a request's `SampleSettings` into sampler configs",
     "mstar/validation/__init__.py": "`validate_deployment` checks a deployment's state setup before a worker spawns",
     "mstar/model/utils.py": "`check_kv_pools_fit` sizes each KV pool from a request's declared layouts at load",
+    "mstar/testing_utils/model.py": "a test's stub model hands the engine specs it writes by hand (`add_node_specs`)",
     "mstar/validation/placement.py": "placement refuses a node whose verify steps rewind its pool on walks apart",
     "benchmark/command_a_plus/validate_checkpoint.py": _BY_HAND,
     "benchmark/lora/module_parity.py": _BY_HAND,
@@ -178,6 +175,7 @@ OWN_HOOKS = {
     ("mstar/model/qwen3_5/submodules.py", "LLMSubmodule", "bind_state"): (
         "under MTP a verify step settles the GDN state and reads and writes the draft seed"
     ),
+    ("mstar/model/inkling2/submodules.py", "LLMSubmodule", "node_step"): "the conv Value's step, beside the KV cache's",
 }
 
 
@@ -233,7 +231,7 @@ def _violations(source: str, path: str = "") -> tuple[list[str], set[tuple[str, 
         elif isinstance(node, ast.FunctionDef) and node.name in RESOURCE_BINDS:
             found.append(f"def {node.name} at line {node.lineno}, which takes the built resources")
         elif isinstance(node, ast.FunctionDef) and node.name in HAND_WRITTEN_SPECS:
-            found.append(f"def {node.name} at line {node.lineno}, which writes resource specs by hand")
+            found.append(f"def {node.name} at line {node.lineno}, which the engine no longer reads")
         elif isinstance(node, ast.Attribute) and node.attr in FORBIDDEN_ATTRIBUTES:
             found.append(f".{node.attr} at line {node.lineno}")
         elif breaks:
@@ -304,7 +302,7 @@ def _model_packages() -> list[str]:
 
 
 def _registered_modules() -> dict[str, str]:
-    """The entry PORTED or UNPORTED would name for each module `MODEL_REGISTRY` names. Each string in registry.py
+    """The entry PORTED would name for each module `MODEL_REGISTRY` names. Each string in registry.py
     that starts with ``mstar.`` is such a module, so an entry counts however it is added."""
     tree = ast.parse(Path("mstar/model/registry.py").read_text())
     return {
@@ -362,7 +360,7 @@ def test_a_ported_package_reaches_the_engine_only_through_the_contract(path):
     assert not found, (
         f"{path} reaches past the contract: {found}. Reach the engine through `mstar.engine.state`. An import a model "
         "can't avoid goes in ALLOWED with its reason, and state the contract can't declare yet needs its mask or op "
-        "and binding in adapters.py first, not a spec returned from `get_node_resources`."
+        "and binding in adapters.py first."
     )
 
 
@@ -414,9 +412,6 @@ def test_an_exception_for_one_file_refuses_the_import_in_another(monkeypatch):
     ("import mstar.engine.resources", "import mstar.engine.resources"),
     ("def f(e): return e.resources['kv']", ".resources"),
     ("def f(self): return self.node_resources['kv']", ".node_resources"),
-    ("def f(self, rid): return self.request_state(rid)", ".request_state"),
-    ("def f(self): return self.request_states", ".request_states"),
-    ("def f(e): return e.per_request_states", ".per_request_states"),
     ("def f(self): return self.sampler.resource", ".resource"),
     ("def f(self): return self.kv.positions", ".positions"),
     ("def f(self): return self.kv._kv", "._kv"),
@@ -473,17 +468,17 @@ def test_the_lint_lets_a_named_function_keep_its_break_and_no_other():
 
 
 _NODE = "mstar/model/m/submodules.py"
-_KEPT = (_NODE, "Node.hook", "request_state")
+_KEPT = (_NODE, "Node.hook", "sequence_shard")
 
 
 @pytest.mark.parametrize("path, source, found, used", [
-    (_NODE, "class Node:\n    def hook(self, rid):\n        return self.request_state(rid)\n", [], {_KEPT}),
-    (_NODE, "class Node:\n    def other(self, rid):\n        return self.request_state(rid)\n",
-     [".request_state at line 3"], set()),
-    (_NODE, "class Other:\n    def hook(self, rid):\n        return self.request_state(rid)\n",
-     [".request_state at line 3"], set()),
+    (_NODE, "class Node:\n    def hook(self, rid):\n        return self.sequence_shard.split(rid)\n", [], {_KEPT}),
+    (_NODE, "class Node:\n    def other(self, rid):\n        return self.sequence_shard.split(rid)\n",
+     [".sequence_shard at line 3"], set()),
+    (_NODE, "class Other:\n    def hook(self, rid):\n        return self.sequence_shard.split(rid)\n",
+     [".sequence_shard at line 3"], set()),
     (_NODE, "class Node:\n    def hook(self, rid):\n        return rid\n", [], set()),
-    (_NODE, "class Node:\n    def hook(self, rid):\n        self.request_state(rid)\n"
+    (_NODE, "class Node:\n    def hook(self, rid):\n        self.sequence_shard.split(rid)\n"
      "        return self.node_resources\n", [".node_resources at line 4"], {_KEPT}),
     ("mstar/model/qwen3_omni/components/code2wav.py",
      "class Qwen3OmniMoeCode2WavTransformerModel:\n    def forward(self): pass\n", [], set()),
@@ -506,39 +501,25 @@ def test_the_lint_reads_all_five_reference_packages():
 
 
 @pytest.mark.parametrize("package", _model_packages())
-def test_a_model_package_is_ported_or_on_the_frozen_list(package):
-    assert package in PORTED + UNPORTED, (
+def test_every_model_package_is_ported(package):
+    assert package in PORTED, (
         f"{package} is a new model package that is not on the state contract. Declare its state in `declare_state`, "
         "reach the engine only through `mstar.engine.state`, and add it to PORTED. "
-        "See docs/mintlify/adding_models.mdx#step-2a-declare-your-state. "
-        "UNPORTED only shrinks, as section 2 of AGENTS.md says."
+        "See docs/mintlify/adding_models.mdx#step-2a-declare-your-state."
     )
 
 
-def test_no_package_is_on_both_lists():
-    both = sorted(set(PORTED) & set(UNPORTED))
-    assert not both, f"take {both} off UNPORTED, since PORTED lists them"
-
-
-def test_every_entry_exists_and_every_unported_entry_is_a_package():
-    gone = sorted(entry for entry in PORTED + UNPORTED if not Path(entry).exists())
-    assert not gone, f"take {gone} off PORTED and UNPORTED, since no such file or package exists"
-    not_packages = sorted(set(UNPORTED) - set(_model_packages()))
-    assert not not_packages, f"take {not_packages} off UNPORTED, which lists only model packages under mstar/model/"
+def test_every_entry_exists():
+    gone = sorted(entry for entry in PORTED if not Path(entry).exists())
+    assert not gone, f"take {gone} off PORTED, since no such file or package exists"
 
 
 def test_every_registered_model_lives_in_a_listed_package():
-    stray = sorted(module for module, entry in _registered_modules().items() if entry not in PORTED + UNPORTED)
+    stray = sorted(module for module, entry in _registered_modules().items() if entry not in PORTED)
     assert not stray, (
-        f"MODEL_REGISTRY loads a model from {stray}, which no package on PORTED or UNPORTED holds. Move it into a "
-        "package of its own under mstar/model/."
+        f"MODEL_REGISTRY loads a model from {stray}, which no package on PORTED holds. Move it into a package of its "
+        "own under mstar/model/."
     )
-
-
-def test_an_unported_package_registers_no_second_model_module():
-    counts = Counter(_registered_modules().values())
-    grown = sorted(entry for entry in UNPORTED if counts[entry] > 1)
-    assert not grown, f"{grown} register a second model module. Move it into a package of its own under mstar/model/."
 
 
 def test_only_the_engine_the_tests_and_the_listed_files_import_the_adapters():

@@ -73,7 +73,8 @@ def runs_per_pair(
     """Whether ``fused_experts``, given no alignment and no LoRA, runs this batch as per-pair
     GEMVs, which read none: a caller that could precompute one has no use for it then. Up to
     the ``moe_decode`` entry's crossover for these experts on this GPU (``decode.routed_tuning``)."""
-    if skip_invalid or activation != "silu" or not hidden_states.is_cuda or not current_platform.is_cuda():
+    if skip_invalid or activation != "silu" or not hidden_states.is_cuda \
+            or not current_platform.is_cuda():
         return False
     # imported here: it needs triton's CUDA extras, which CPU hosts may lack. Its per-pair
     # tiles target NVIDIA GPUs, so ROCm keeps the grouped path.
@@ -95,6 +96,7 @@ def fused_experts(
     skip_invalid: bool = False,
     alignment: MoeAlignment | None = None,
     lora: "ExpertsLora | None" = None,
+    softcaps: tuple[float, float] | None = None,
 ) -> torch.Tensor:
     """Grouped-GEMM Triton MoE dispatch.
 
@@ -134,6 +136,10 @@ def fused_experts(
         Per-request LoRA deltas on the experts, added to the gate+up GEMM's
         output before the activation and to the down GEMM's (weighted)
         output before the top-k sum. None when the layer has none bound.
+    softcaps : tuple[float, float], optional
+        ``(gate, up)`` caps of the softcapped SwiGLU, on either path: the
+        per-pair GEMVs' activation (``decode.routed_experts``) up to the
+        ``moe_decode`` entry's crossover, ``act_and_mul_kernel`` past it.
 
     Returns
     -------
@@ -165,7 +171,7 @@ def fused_experts(
         # read the same weights without the sort, the padding or a separate SwiGLU and sum.
         # LoRA deltas join the grouped GEMMs' outputs, which this path has none of.
         return decode.routed_experts(hidden_states, w1, w2, topk_weights, topk_ids,
-                                     reduce=reduce_results)
+                                     reduce=reduce_results, softcaps=softcaps)
 
     # tuned launch options must reach a compiled launch as constants, and the alignment's torch
     # fallback breaks the graph before it, so a compiled call without the CUDA op runs the default
@@ -220,7 +226,7 @@ def fused_experts(
         lora.gate_up_(hidden_states, cache1)
 
     # 4. SwiGLU: cache2[slot] = silu(gate) * up
-    act_and_mul_triton(cache1, cache2, activation=activation)
+    act_and_mul_triton(cache1, cache2, activation=activation, softcaps=softcaps)
 
     # 5. Down GEMM (weighted): cache3[slot] = topk_weight[slot] * (cache2[slot] @ w2[expert].T)
     # top_k=1 for this GEMM so the kernel's offs_token // top_k is identity

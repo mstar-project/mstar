@@ -184,7 +184,7 @@ def test_preprocess_packs_rows_label_major_and_gathers_noise_per_row():
         sub.prepare_inputs("talker_decode", fwd("a"), {"new_token": [torch.tensor([5])]}),
         sub.prepare_inputs("talker_decode", fwd("b", 3), {"new_token": [torch.tensor([7])]}),
     ]
-    eng = SimpleNamespace(request_ids=["a", "b"], resources={}, per_request_states=None)
+    eng = SimpleNamespace(request_ids=["a", "b"], resources={})
     pre = sub.preprocess("talker_decode", eng, inputs)
     total = (P + 1) + 1
     assert pre["x"].shape == (2 * total, e.hidden_size)     # [a cond (38), b cond (1), a uncond (38), b uncond (1)]
@@ -194,7 +194,7 @@ def test_preprocess_packs_rows_label_major_and_gathers_noise_per_row():
     # a steady-state batch is exactly two rows per session
     sub.prev.rows = 1
     inputs2 = [sub.prepare_inputs("talker_decode", fwd("b", 4), {"new_token": [torch.tensor([7])]})]
-    pre2 = sub.preprocess("talker_decode", SimpleNamespace(request_ids=["b"], resources={}, per_request_states=None),
+    pre2 = sub.preprocess("talker_decode", SimpleNamespace(request_ids=["b"], resources={}),
                           inputs2)
     assert pre2["x"].shape == (2, e.hidden_size) and pre2["spans"] == [1]
 

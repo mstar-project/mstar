@@ -25,6 +25,7 @@ MODEL_REGISTRY: dict[str, tuple[str, str]] = {
     "glm52": ("mstar.model.glm52.glm52_model", "Glm52Model"),
     "glm5_next": ("mstar.model.glm5_next.glm5_next_model", "Glm5NextModel"),
     "higgs_audio": ("mstar.model.higgs_audio.higgs_audio_model", "HiggsAudioModel"),
+    "inkling2_mini": ("mstar.model.inkling2.inkling2_model", "Inkling2Model"),
     "minicpm_o": ("mstar.model.minicpm_o.minicpm_o_model", "MiniCPMOModel"),
     "phi4mm": ("mstar.model.phi4mm.phi4mm_model", "Phi4MMModel"),
     "nemotron_duplex": ("mstar.model.nemotron_duplex.nemotron_duplex_model", "NemotronDuplexModel"),
@@ -137,6 +138,9 @@ HF_MODELS: dict[str, dict] = {
     # (The v2 checkpoints are TTS/generation models, not ASR.)
     "higgs_audio": {"model_path_hf": "bosonai/higgs-audio-v3-stt"},
     "phi4mm": {"model_path_hf": "microsoft/Phi-4-multimodal-instruct"},
+    # Inkling 2 Mini: looped MoE (24 stored layers, the middle 12 run three times), 26.4B total and
+    # 3.4B active; NVFP4/MXFP8 experts, served in bf16 (text only for now).
+    "inkling2_mini": {"model_path_hf": "thinkingmachines/Inkling-2-Mini"},
     # NVIDIA NemotronLabs VoiceChat-11B: full-duplex S2S -- Fast-Conformer STT
     # encoder + Nemotron-H hybrid Mamba-2/attn/MLP backbone (9B) + EarTTS
     # (Gemma3 talker + RVQ codec). Single composite ``model.safetensors``.
