@@ -644,7 +644,7 @@ def test_engine_warmup_keeps_batch_cap_for_all_refused_config_without_budget_pla
     from mstar.engine import engine as engine_mod
     from mstar.testing_utils.engine import make_engine, make_mgmt
 
-    monkeypatch.setattr(engine_mod, "install_inductor_fixes", lambda: None)
+    monkeypatch.setattr(engine_mod, "keep_split_scans_in_their_workspace", lambda: None)
     resource = make_resource(can_capture_step=lambda step, spec=None: spec is None)
     config = BatchedAcceleratorGraphConfig(
         capture_graph_walk="decode",

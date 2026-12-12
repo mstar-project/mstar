@@ -1,12 +1,11 @@
-"""The platform's Inductor settings for one compiled callable, and process-wide fixes to
-Inductor's compile pool and its autotuning."""
+"""The platform's Inductor settings for one compiled callable or for the compile pool, and
+a process-wide fix to Inductor's autotuning."""
 
 from __future__ import annotations
 
 import copy
 import functools
 import logging
-import os
 from collections.abc import Callable
 from typing import Any
 
@@ -45,92 +44,23 @@ def with_inductor_overrides(
     return forward
 
 
-def install_inductor_fixes() -> None:
-    """M*'s process-wide fixes to Inductor: split scans kept in their workspace
-    (`keep_split_scans_in_their_workspace`), and compile pools that never retire
-    (`never_retire_compile_pools`). `EngineManager.build` installs them before a worker loads its
-    nodes, since a node can compile as it is built, and `Engine.__init__` for an engine built
-    without it. Each is installed once a process, however often this runs."""
-    keep_split_scans_in_their_workspace()
-    never_retire_compile_pools()
+def start_compile_pool() -> None:
+    """Build Inductor's compile pool under the platform's ``compile_pool_overrides``.
 
-
-@functools.cache
-def never_retire_compile_pools() -> None:
-    """Stop the idle retire of every compile pool Inductor builds in this process, and of any it
-    holds already.
-
-    Inductor's compile sidecar retires a pool that returned nothing for a minute
-    (``SubprocPool.quiesce``, on a timer ``quiesce_async_compile_pool`` turns on) with
-    ``shutdown(wait=False)``, and forks a new one for the next compile (``SubprocMain._start_pool``).
-    A worker of the new pool forked while a thread of the old pool holds one of its locks inherits
-    that lock held, and when it frees the old pool (multiprocessing drops it right after the fork)
-    the pool's weakref callback waits on the lock forever, before the worker takes a job; once
-    every worker of the new pool is stuck, so is the compile waiting on them
-    (pytorch/pytorch#200848). Before CPython 3.12.8 and 3.13.1 the callback took the
-    shutdown lock, which the old pool's manager thread holds while it joins the old workers. Since
-    then it takes the lock of the pool's wakeup pipe, which the manager thread holds while it closes
-    the pipe: a shorter window, not none. So this applies on every Python, until a torch release
-    joins the retired pool before it forks the next (pytorch/pytorch#201530, open).
-
-    Every ``SubprocPool`` has its retire timer stopped as it is built, so torch still builds the
-    pool when it would, at the first compile, and the config is left alone:
-    ``quiesce_async_compile_pool`` is part of every graph's cache key. The patch is on the class,
-    so it holds for the pool torch builds again after ``shutdown_compile_workers`` or in a forked
-    child. A pool built before this ran stops retiring too, unless it already has, which costs
-    its next compile one more fork of the pool.
-
-    One way to the hang remains, and is not new: when a compile process dies (OOM-killed, a
-    segfault), the sidecar drops the broken pool and forks a new one at once
-    (``SubprocMain.submit``), while the broken pool's manager thread may still hold the lock above.
+    Call before the process's first compile, since the first caller builds the
+    one pool. The pool reads these when built, and keeps them after the patch.
+    A value set in the environment would stay in the config instead, and so in
+    every graph's cache key.
     """
-    from torch._inductor import async_compile
-    from torch._inductor.compile_worker.subproc_pool import SubprocPool
-
-    build = SubprocPool.__init__
-
-    @functools.wraps(build)
-    def build_without_the_retire(self, *args, **kwargs) -> None:
-        build(self, *args, **kwargs)
-        _stop_the_retire(self)
-
-    SubprocPool.__init__ = build_without_the_retire
-    for pool in getattr(async_compile, "_pool_set", ()):  # what torch built before this ran
-        if isinstance(pool, SubprocPool):
-            _stop_the_retire(pool)
-    _warn_on_a_compile_subprocess()
-
-
-def _stop_the_retire(pool: Any) -> None:
-    timer = getattr(pool, "timer", None)  # only a pool built with ``quiesce`` has one
-    if timer is not None:
-        timer.quit()
-
-
-def _warn_on_a_compile_subprocess() -> None:
-    """With ``TORCHINDUCTOR_FX_COMPILE_MODE=subprocess`` a spawned child process compiles each
-    graph, and builds a compile pool of its own under this process's config, so that pool retires
-    unless the config turns the retire off. The patch on ``SubprocPool`` doesn't reach the child:
-    it runs only torch's own code before its first graph (``_SubprocessFxCompile.process_pool``
-    builds it, ``_run_in_child_subprocess`` compiles there). Turning the retire off in this
-    process's config would move every graph's cache key, so this only says so."""
-    if "TORCHINDUCTOR_FX_COMPILE_MODE" not in os.environ:  # where torch reads the mode; spares importing compile_fx
+    overrides = current_platform.compile_pool_overrides()
+    if not overrides:
         return
-    import torch._inductor.config as inductor_config
-    from torch._inductor import compile_fx
-    from torch._inductor.async_compile import get_compile_threads
 
-    if (
-        compile_fx.fx_compile_mode is compile_fx.FxCompileMode.SUBPROCESS
-        and get_compile_threads() > 1  # the child's count too: with one it builds no pool
-        and inductor_config.quiesce_async_compile_pool  # the child's, from this process's config
-    ):
-        logger.warning(
-            "TORCHINDUCTOR_FX_COMPILE_MODE has Inductor compile in a child process, whose compile "
-            "pool still retires after a minute without a compile, so a compile after that can hang "
-            "(pytorch/pytorch#200848). Unset it, or set TORCHINDUCTOR_QUIESCE_ASYNC_COMPILE_POOL=0 "
-            "for every process, which moves every graph's cache key.",
-        )
+    import torch._inductor.config as inductor_config
+    from torch._inductor.async_compile import AsyncCompile
+
+    with inductor_config.patch(**overrides):
+        AsyncCompile.warm_pool()
 
 
 def _split_scan_minimum(meta: dict) -> int:
@@ -168,7 +98,7 @@ def _raise_split_scan_blocks(tuner: Any) -> None:
 @functools.cache
 def keep_split_scans_in_their_workspace() -> None:
     """Never launch a split scan with a block size below the one its workspace is sized for.
-    Process-wide; `install_inductor_fixes` installs it before anything compiles.
+    Process-wide; the engine installs it before anything compiles.
 
     A split scan (a long 1-D ``cumsum``) sizes its look-back workspace for blocks of at
     least ``config.triton.min_split_scan_rblock``. Coordinate descent's only lower bound is
