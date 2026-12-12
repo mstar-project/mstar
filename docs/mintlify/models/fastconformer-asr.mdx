@@ -119,4 +119,4 @@ Deployment `model_kwargs`:
 - Canary-Qwen refuses any `language` other than English.
 - Request fields must have their documented types, or the request gets a 400. `min_p` and `repetition_penalty` are refused on Canary and Canary-Qwen. Parakeet and Nemotron ASR decode greedily and log a sent `temperature` as ignored.
 - One GPU per deployment: the encoder and the decoder share it, and there is no tensor parallelism.
-- Uploads that `soundfile` cannot read, such as M4A and WebM, are decoded by `torchcodec`, which needs FFmpeg.
+- Uploads that `soundfile` cannot read, such as M4A and WebM, are decoded by `torchcodec` (which needs FFmpeg’s shared libraries) or, when those are unavailable, by PyAV (`av>=19`, included in the `asr` extra).

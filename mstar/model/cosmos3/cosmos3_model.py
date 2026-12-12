@@ -150,7 +150,7 @@ from mstar.model.cosmos3.submodules import (
     sound_frames,
 )
 from mstar.model.keys import MIXED, VISION_ATTN
-from mstar.model.media_limits import UndecodableMediaError, VideoBudget
+from mstar.model.media_limits import UndecodableMediaError, VideoBudget, decoding_upload
 from mstar.model.multimodal import (
     MEDIA_LAYOUT,
     TEXT,
@@ -1272,38 +1272,27 @@ class Cosmos3Model(Model):
     def load_video(self, filepath: str, device: str):
         """Decode a conditioning / reasoner video to ``[T, C, H, W]`` in [0, 1].
 
-        torchcodec (the base implementation) needs system FFmpeg shared
-        libraries; where they are absent or refuse the file, PyAV — which
-        ships its own — decodes the same frames. The metadata carries the
-        frame rate under ``average_fps`` either way (the reasoner's frame
-        sampling and timestamps read it)."""
+        Delegates to :meth:`Model.load_video`. When torchcodec is selected for
+        the process but refuses a specific clip (e.g. system FFmpeg lacks a
+        decoder for the stream), retries once through PyAV's bundled FFmpeg
+        using a fresh video budget."""
         from mstar.model.base import TensorAndMetadata
+        from mstar.model.components.media_io import decode_video_pyav, uses_torchcodec
 
         try:
             return super().load_video(filepath, device)
-        except (ImportError, RuntimeError, OSError, UndecodableMediaError) as exc:
-            reason = str(exc).strip().splitlines()[0] if str(exc).strip() else type(exc).__name__
-            logger.warning("torchcodec video decode failed (%s); decoding %s with PyAV.", reason, filepath)
-        import av
-
-        budget = VideoBudget()
-        frames = []
-        with av.open(filepath) as container:
-            stream = container.streams.video[0]
-            rate = stream.average_rate or stream.guessed_rate or stream.base_rate
-            fps = float(rate) if rate else None
-            for frame in container.decode(stream):
-                budget.add(frame.height, frame.width)
-                frames.append(torch.from_numpy(frame.to_ndarray(format="rgb24")).permute(2, 0, 1))
-        if not frames:
-            raise ValueError(f"no video frames decoded from {filepath}")
-        video = torch.stack(frames).to(device).float().div_(255.0)
-        metadata = {
-            "num_frames": len(frames), "average_fps": fps,
-            "duration_seconds": (len(frames) / fps) if fps else None,
-            "height": int(video.shape[-2]), "width": int(video.shape[-1]),
-        }
-        return TensorAndMetadata(data=video, metadata=metadata)
+        except UndecodableMediaError as exc:
+            if not uses_torchcodec():
+                raise
+            cause = exc.__cause__ or exc
+            reason = str(cause).strip().splitlines()[0] if str(cause).strip() else type(cause).__name__
+            logger.warning("torchcodec video decode failed (%s); retrying with PyAV.", reason)
+            try:
+                with decoding_upload(filepath, "the video", ffmpeg="video"):
+                    frames = decode_video_pyav(filepath, device=device, on_frames=VideoBudget().add)
+            except ImportError:
+                raise exc from None
+            return TensorAndMetadata(data=frames.data.float().div_(255.0), metadata=frames.metadata)
 
     def postprocess(self, output: torch.Tensor, modality: str, request_kwargs: dict | None = None) -> bytes:
         if modality == "text":

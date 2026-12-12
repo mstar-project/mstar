@@ -40,7 +40,7 @@ curl --fail http://localhost:8000/v1/audio/transcriptions \
 
 Read `text` for the transcript and `words` for start and end times in seconds. Other recognizers can return one segment per audio window in a timed response format. Those segment boundaries describe chunking rather than word alignment.
 
-Uploads may be up to 30 minutes and 512 MiB. The endpoint splits long uploads into windows that end at quiet points ([window settings](/models/whisper-qwen-asr#options)). The native SDK’s `client.transcribe()` sends a single generation request instead. With Whisper it consumes only the first 30 seconds. Use the upload endpoint when you need the whole recording. Files such as M4A or WebM need TorchCodec and FFmpeg’s shared libraries.
+Uploads may be up to 30 minutes and 512 MiB. The endpoint splits long uploads into windows that end at quiet points ([window settings](/models/whisper-qwen-asr#options)). The native SDK’s `client.transcribe()` sends a single generation request instead. With Whisper it consumes only the first 30 seconds. Use the upload endpoint when you need the whole recording. Files such as M4A or WebM are decoded by TorchCodec (with FFmpeg’s shared libraries) or, when those are unavailable, by PyAV (`av>=19`, included in the `asr` extra).
 
 ## Read a live transcript {#realtime}
 

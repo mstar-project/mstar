@@ -241,7 +241,8 @@ def check_ref_audio(path: str, decoder: str) -> None:
     ``decoder`` is the library that ``load_audio`` uses: ``"soundfile"``,
     ``"torchcodec"``, or ``"soundfile+torchcodec"`` for a loader that tries
     libsndfile first and FFmpeg for what it cannot open, as
-    ``Model.load_audio`` does. torchcodec decodes the clip, not just its
+    ``Model.load_audio`` does. FFmpeg means ``mstar.model.components.media_io``:
+    torchcodec where it works, else PyAV. Both decode the clip, not just its
     header: some FFmpeg builds parse a container header (MAT4, MAT5) they
     cannot decode. A clip whose header rate is below
     ``MIN_REF_AUDIO_SAMPLE_RATE``, or whose header duration is over
@@ -251,7 +252,7 @@ def check_ref_audio(path: str, decoder: str) -> None:
     """
     try:
         if decoder == "torchcodec":
-            _check_ref_audio_torchcodec(path)
+            _check_ref_audio_media(path)
         elif decoder == "soundfile":
             _check_ref_audio_soundfile(path)
         else:
@@ -260,7 +261,7 @@ def check_ref_audio(path: str, decoder: str) -> None:
             except RefAudioTooLongError:
                 raise
             except Exception:  # noqa: BLE001 — not a libsndfile container; the loader tries FFmpeg
-                _check_ref_audio_torchcodec(path)
+                _check_ref_audio_media(path)
     except RefAudioTooLongError:
         Path(path).unlink(missing_ok=True)
         raise
@@ -271,24 +272,26 @@ def check_ref_audio(path: str, decoder: str) -> None:
         ) from exc
 
 
-def _check_ref_audio_torchcodec(path: str) -> None:
-    from torchcodec.decoders import AudioDecoder
+def _check_ref_audio_media(path: str) -> None:
+    """Check reference audio rate, header length and a bounded decode through
+    the selected audio decoder (``mstar.model.components.media_io``)."""
+    from mstar.model.components import media_io as model_media
 
-    header = AudioDecoder(path).metadata
+    header = model_media.audio_header(path)
     _require_ref_audio_rate(header.sample_rate)
-    _require_ref_audio_seconds(header.duration_seconds_from_header)
+    _require_ref_audio_seconds(header.duration)
     with _ref_audio_decodes:
         # Mono at a fixed rate: a small compressed upload can declare many
         # channels at a high rate, and decoding it natively takes gigabytes.
         # The model's own loader caps the same decode, so the two measure the
         # clip alike.
         try:
-            samples = torchcodec_samples_capped(
+            samples = model_media.decode_audio_capped(
                 path, MAX_REF_AUDIO_SECONDS, sample_rate=_REF_AUDIO_PROBE_RATE, num_channels=1,
             )
         except AudioTooLongError:
             raise RefAudioTooLongError(_REF_AUDIO_TOO_LONG) from None
-    if samples.duration_seconds == 0:
+    if samples.data.shape[-1] == 0:
         raise ValueError("reference audio has no samples in its first seconds")
 
 
@@ -747,19 +750,6 @@ def read_soundfile_capped(path: str, max_seconds: float = MAX_AUDIO_SECONDS) -> 
     return (np.concatenate(parts) if parts else np.zeros(0, dtype=np.float32)), rate
 
 
-def decode_torchcodec_capped(path: str, sample_rate: int, max_seconds: float = MAX_AUDIO_SECONDS):
-    """FFmpeg (torchcodec) decode of ``path``: a float32 mono tensor at
-    ``sample_rate``, the same samples ``get_all_samples()`` returns.
-
-    The decode stops just past ``max_seconds`` of play time, and the audio is
-    refused with :class:`AudioTooLongError` when it plays longer or holds
-    more samples than that. The decoder resamples every frame to
-    ``sample_rate``, so what is counted is decoded output, not the rate or
-    duration the container declares.
-    """
-    return torchcodec_samples_capped(path, max_seconds, sample_rate=sample_rate, num_channels=1).data[0]
-
-
 def torchcodec_samples_capped(path: str, max_seconds: float = MAX_AUDIO_SECONDS, **decoder_args):
     """``AudioDecoder(path, **decoder_args)``'s samples from the stream's first
     frame, as ``get_all_samples()`` returns them, decoding just past
@@ -776,6 +766,28 @@ def torchcodec_samples_capped(path: str, max_seconds: float = MAX_AUDIO_SECONDS,
     if played > max_seconds or samples.data.shape[-1] > max_seconds * rate:
         raise AudioTooLongError(max_seconds)
     return samples
+
+
+def media_samples_capped(
+    path: str,
+    max_seconds: float = MAX_AUDIO_SECONDS,
+    sample_rate: int | None = None,
+    num_channels: int | None = None,
+):
+    """The selected audio backend's bounded decode of ``path`` (torchcodec
+    where its audio decoder works, else PyAV/soundfile), refusing clips past
+    ``max_seconds`` with :class:`AudioTooLongError`."""
+    from mstar.model.components import media_io as model_media
+
+    return model_media.decode_audio_capped(path, max_seconds, sample_rate=sample_rate, num_channels=num_channels)
+
+
+def decode_media_capped(path: str, sample_rate: int, max_seconds: float = MAX_AUDIO_SECONDS):
+    """The models' FFmpeg-backed decode of ``path`` (torchcodec where its audio
+    decoder works, else PyAV/soundfile), as a float32 mono tensor at
+    ``sample_rate``. Audio past ``max_seconds`` is refused with
+    :class:`AudioTooLongError`."""
+    return media_samples_capped(path, max_seconds, sample_rate=sample_rate, num_channels=1).data[0]
 
 
 def decode_audio(path: str, sample_rate: int = 16000, max_seconds: float = MAX_AUDIO_SECONDS):

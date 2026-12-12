@@ -188,7 +188,7 @@ def check_file_counts(counts: dict[str, int], model_limits: dict[str, int]) -> N
             )
 
 
-def ffmpeg_unavailable() -> str | None:
+def torchcodec_unavailable() -> str | None:
     """Why torchcodec can't decode in this process, or None if it can."""
     try:
         import torchcodec
@@ -203,6 +203,32 @@ def ffmpeg_unavailable() -> str | None:
     return None
 
 
+def _pyav_unavailable() -> str | None:
+    try:
+        import av  # noqa: F401
+    except (ImportError, RuntimeError, OSError) as exc:
+        return f"PyAV failed to load: {exc}"
+    return None
+
+
+def ffmpeg_unavailable(modality: str = "video") -> str | None:
+    """Why no FFmpeg-backed decoder (torchcodec or PyAV) can decode ``modality``
+    (``"audio"`` or ``"video"``) in this process, or None if one can."""
+    from mstar.model.components import media_io
+
+    if modality == "audio":
+        if media_io.uses_torchcodec_audio():
+            return None
+        return _pyav_unavailable()
+    if media_io.uses_torchcodec():
+        return None
+    reason = torchcodec_unavailable()
+    pyav_reason = _pyav_unavailable()
+    if pyav_reason is None:
+        return None
+    return reason or pyav_reason
+
+
 class UndecodableMediaError(ValueError):
     """A request file its decoder refused: the client's error, a 400."""
 
@@ -213,20 +239,27 @@ def _out_of_memory(exc: BaseException) -> bool:
     return isinstance(exc, torch.OutOfMemoryError) or os.strerror(errno.ENOMEM) in str(exc)
 
 
+def _ffmpeg_missing(ffmpeg: bool | str) -> bool:
+    if not ffmpeg:
+        return False
+    return bool(ffmpeg_unavailable("video" if ffmpeg is True else ffmpeg))
+
+
 @contextmanager
-def decoding_upload(filepath: str, what: str, *, ffmpeg: bool = False):
+def decoding_upload(filepath: str, what: str, *, ffmpeg: bool | str = False):
     """Around a loader's decode call: the decoder refusing ``filepath`` is the
     client's error, raised as :class:`UndecodableMediaError`.
 
     Decoders raise RuntimeError (torchvision, torchcodec, libsndfile) or
     OSError (Pillow) for a file they can't read, but also for the server's own
     faults, which are re-raised: a failed allocation, an upload our cleanup
-    removed and, with ``ffmpeg``, a torchcodec that has no FFmpeg.
+    removed and, with ``ffmpeg`` (``"audio"``, ``"video"``, or ``True`` for
+    video), no working FFmpeg decoder for that modality.
     """
     try:
         yield
     except (RuntimeError, OSError) as exc:
-        if _out_of_memory(exc) or not os.path.exists(filepath) or (ffmpeg and ffmpeg_unavailable()):
+        if _out_of_memory(exc) or not os.path.exists(filepath) or _ffmpeg_missing(ffmpeg):
             raise
         # the decoder's message can name the server path
         raise UndecodableMediaError(
@@ -258,19 +291,20 @@ _MIN_SAMPLE_BITS = 4
 def probe_audio_seconds(filepath: str) -> float | None:
     """The duration an audio file's header declares, or None when it declares
     none (a sample count of 0 or libsndfile's "unknown" value) or neither
-    soundfile nor torchcodec can read it."""
+    soundfile nor the loaders' FFmpeg decoders (torchcodec, else PyAV) can
+    read it."""
     try:
         import soundfile
 
         info = soundfile.info(filepath)
         if 0 < info.frames < UNKNOWN_FRAMES and info.samplerate:
             return info.frames / info.samplerate
-    except Exception:  # noqa: BLE001, S110 -- not a libsndfile container: try torchcodec
+    except Exception:  # noqa: BLE001, S110 -- not a libsndfile container: try FFmpeg
         pass
     try:
-        from torchcodec.decoders import AudioDecoder
+        from mstar.model.components import media_io
 
-        seconds = AudioDecoder(filepath).metadata.duration_seconds_from_header
+        seconds = media_io.audio_header(filepath).duration
         if seconds:
             return float(seconds)
     except Exception:  # noqa: BLE001, S110 -- unreadable: the model's loader reports it
@@ -538,9 +572,14 @@ def probe_video(filepath: str) -> tuple[int, float, int, int] | None:
             stream = container.streams.video[0]
             rate = stream.average_rate or stream.guessed_rate or stream.base_rate
             fps = float(rate) if rate else 0.0
-            frames = stream.frames or (
-                int(float(stream.duration * stream.time_base) * fps) if stream.duration and fps else 0
-            )
+            if stream.frames:
+                frames = stream.frames
+            elif stream.duration and stream.time_base and fps:
+                frames = int(float(stream.duration * stream.time_base) * fps)
+            elif container.duration and fps:
+                frames = int((container.duration / av.time_base) * fps)
+            else:
+                frames = 0
             ctx = stream.codec_context
             if frames and fps and ctx.height and ctx.width:
                 return int(frames), fps, int(ctx.height), int(ctx.width)

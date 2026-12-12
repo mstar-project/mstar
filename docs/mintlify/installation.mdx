@@ -151,6 +151,8 @@ python -c 'import aiter; import flashinfer.rocm'
 
 Then build the two [Rust components](#install-from-source) in the same environment. Pass the overrides file again whenever you change extras. The AMD fork compiles its HIP kernels with `hipcc` the first time they run, and caches them in `~/.cache/flashinfer`.
 
+PyPI's `torchcodec` wheels link CUDA and do not load on ROCm, so audio and video decoding falls back to PyAV (`av>=19`, which bundles FFmpeg) and `soundfile`. The media-decoding model extras include `av>=19`; if you install without one, add `uv pip install 'av>=19' soundfile`. Qwen3.5 and GLM-5.x video inputs are an exception: they still decode through `transformers`' `torchcodec` backend and do not have a PyAV fallback yet.
+
 <Accordion title="Which attention steps need AMD FlashInfer">
 AITER runs paged, cross and ragged attention for the cases it supports. AMD FlashInfer is needed for power-of-two page sizes up to 64, windowed or scaled paged attention, context parallelism and sequence-parallel split steps. Non-causal multi-query paged steps and block-causal ragged attention may need it too. If they do, you'll see it at warmup or on the first request that uses them.
 </Accordion>
