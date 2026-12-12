@@ -221,12 +221,10 @@ class BagelViTAttention(nn.Module):
         scale: float | None = None,
         cu_seqlens_cpu: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Eager attention within each image, preferring flash-attn.
-
-        Without flash-attn, CUDA uses FlashInfer for packed images. It pads
-        SigLIP2's width 72 to 128, so one image is faster with unmasked SDPA.
-        ROCm uses AITER for either layout.
-        """
+        """Eager attention within each image, preferring flash-attn where supported."""
+        cuda = q.is_cuda and current_platform.is_cuda()
+        if cuda and not (q.dtype == k.dtype == v.dtype and q.dtype in (torch.float16, torch.bfloat16)):
+            return _sdpa_varlen(q, k, v, cu_seqlens, causal=causal, scale=scale)
         if _FLASH_ATTN_AVAILABLE:
             return flash_attn_varlen_func(
                 q, k, v,
@@ -238,7 +236,7 @@ class BagelViTAttention(nn.Module):
                 softmax_scale=scale,
             )
         if q.is_cuda:
-            cuda = current_platform.is_cuda()
+            # Unmasked SDPA avoids padding SigLIP2's head width from 72 to 128.
             if cuda and cu_seqlens.numel() == 2 and not causal:
                 return _sdpa_varlen(q, k, v, cu_seqlens, causal=causal, scale=scale)
             if (kernel := varlen_attention_kernel()) is not None:

@@ -1,10 +1,7 @@
 """Eager varlen attention for BAGEL's ViT when flash_attn isn't installed.
 
-Captured forwards use the engine's ragged resource. In eager mode, BAGEL
-uses FlashInfer ragged prefill for packed images on CUDA and unmasked SDPA
-for one image. On ROCm it uses AITER's flash_attn_varlen_func. If the
-platform kernel can't be imported, BAGEL uses SDPA with a block-diagonal
-mask for packed images.
+CUDA uses FlashInfer for packed fp16/bf16 images and SDPA otherwise.
+ROCm uses AITER. Captured forwards use the engine's ragged resource.
 """
 
 from __future__ import annotations

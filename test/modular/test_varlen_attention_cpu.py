@@ -137,7 +137,7 @@ def test_bagel_vit_attend_cuda(monkeypatch, plan_events):
     monkeypatch.setattr("mstar.platforms.resolve_platform", CudaPlatform)
     cfg = BagelViTConfig(hidden_size=288, num_attention_heads=4, num_hidden_layers=1)
     attn = vit_encoder.BagelViTAttention(cfg, layer=0)
-    q = torch.randn(5, 4, 72).as_subclass(_CudaTensor)
+    q = torch.randn(5, 4, 72, dtype=torch.bfloat16).as_subclass(_CudaTensor)
     # Shape is available, but a readback of the device offsets raises.
     device_cu = torch.empty(3, dtype=torch.int32, device="meta")
     host_cu = torch.tensor([0, 2, 5], dtype=torch.int32)
@@ -178,6 +178,27 @@ def test_bagel_vit_attend_cuda(monkeypatch, plan_events):
     monkeypatch.setitem(sys.modules, "flashinfer", None)
     expected = vit_encoder._sdpa_varlen(q, q, q, host_cu, False, None)
     assert torch.equal(attn.attend(q, q, q, host_cu, 3), expected)
+
+
+@pytest.mark.parametrize("flash_attn", [False, True])
+def test_bagel_vit_cuda_fp32_uses_sdpa(monkeypatch, flash_attn):
+    from mstar.model.bagel.components import vit_encoder
+    from mstar.model.bagel.config import BagelViTConfig
+
+    def unsupported(*args, **kwargs):
+        pytest.fail("fp32 reached a half-precision kernel")
+
+    monkeypatch.setattr("mstar.platforms.resolve_platform", CudaPlatform)
+    monkeypatch.setattr(vit_encoder, "_FLASH_ATTN_AVAILABLE", flash_attn)
+    monkeypatch.setattr(vit_encoder, "flash_attn_varlen_func", unsupported)
+    monkeypatch.setattr(vit_encoder, "varlen_attention_kernel", lambda: unsupported)
+    cfg = BagelViTConfig(hidden_size=288, num_attention_heads=4, num_hidden_layers=1)
+    attn = vit_encoder.BagelViTAttention(cfg, layer=0)
+    q = torch.randn(5, 4, 72, dtype=torch.float32).as_subclass(_CudaTensor)
+    cu = torch.tensor([0, 2, 5], dtype=torch.int32)
+    out = attn.attend(q, q, q, cu, 3)
+    assert out.dtype == torch.float32
+    assert torch.equal(out, vit_encoder._sdpa_varlen(q, q, q, cu, False, None))
 
 
 def test_bagel_vit_attend_dispatches_to_varlen_op_or_sdpa(monkeypatch):
