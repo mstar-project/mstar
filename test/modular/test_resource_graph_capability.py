@@ -6,6 +6,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from mstar.distributed.communication import CommGroup, JointGroups
 from mstar.engine import accelerator_graph_runner as agr
 from mstar.engine.accelerator_graph_config import (
     BatchedAcceleratorGraphConfig,
@@ -464,6 +465,15 @@ def test_refused_bucket_warmup_with_more_rows_than_recurrent_pool_uses_sink_and_
         assert gdn._eager_wrappers, "refused bucket warmup must plan onto an eager wrapper"
     assert pool.num_free_slots == free_before
     assert runner.any_refused
+
+
+@pytest.mark.parametrize("piecewise", [False, True])
+def test_refusal_agreement_requires_the_cpu_group(piecewise):
+    group = CommGroup(0, 0, [0, 1])
+    joint = JointGroups(tp_group=group, sp_group=CommGroup.trivial(), instance=group)
+    runner, _, _ = _runner(make_resource(), piecewise, joint_comm_group=joint)
+    with pytest.raises(ValueError, match="before init_dist set up their cpu_group"):
+        runner.prepare_for_capture()
 
 
 @pytest.mark.parametrize("piecewise", [False, True])

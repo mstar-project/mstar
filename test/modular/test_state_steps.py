@@ -18,7 +18,7 @@ import torch
 
 from mstar.engine import accelerator_graph_runner as agr
 from mstar.engine import engine as engine_module
-from mstar.engine.accelerator_graph_config import BatchedAcceleratorGraphConfig
+from mstar.engine.accelerator_graph_config import BatchedAcceleratorGraphConfig, PiecewiseCaptureShape
 from mstar.engine.engine import Engine
 from mstar.engine.resources import AttentionStep, CGSlotSpec, Segment, StepContext, SubmoduleStep
 from mstar.engine.resources.attn.ragged.config import RaggedAttentionConfig, RaggedAttentionSpec
@@ -487,6 +487,7 @@ def _capture_runner(monkeypatch):
     step = _driven_step(handle)
     monkeypatch.setattr(agr, "engine_step", lambda *args, **kwargs: step)
     runner = object.__new__(agr.AcceleratorGraphRunner)
+    runner._refused = frozenset()
     runner._dummy_rows = SimpleNamespace(ensure=lambda key, n: [1], reset=lambda rids, free=False: None)
     runner._dummy_engine_inputs = lambda rids, walk: SimpleNamespace(per_request_info={}, step=None)
     runner._step_runner = SimpleNamespace(
@@ -546,6 +547,7 @@ def test_a_piecewise_capture_opens_its_handles_for_each_forward():
     handle = _sampler()
     step = _driven_step(handle, StepContext(request_ids=(1,), graph_walk="decode", slot=0, capture=True))
     runner = object.__new__(agr.PiecewiseAcceleratorGraphRunner)
+    runner._refused = frozenset()
     runner._dummy_rows = SimpleNamespace(ensure=lambda key, n: [1], reset=lambda rids: None)
     runner._dummy_key = lambda shape, slot: "key"
     runner._config = SimpleNamespace(
@@ -556,7 +558,7 @@ def test_a_piecewise_capture_opens_its_handles_for_each_forward():
     runner._graph_backend = SimpleNamespace(synchronize=lambda: None)
     runner._plan = lambda step, shape: None
     runner._normalize_output = lambda out: out
-    shape = SimpleNamespace(bs=1, seq_lens=None)
+    shape = PiecewiseCaptureShape(bs=1, seq_lens=[1], total_tokens=1)
 
     for draws, refused in ((1, False), (0, True)):
         runner._declare = lambda *args, **kwargs: step

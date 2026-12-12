@@ -1750,6 +1750,7 @@ def test_a_capture_combining_labels_over_a_placed_pool_is_refused_at_load_if_it_
         joint_comm_group=joint, num_slots=1, head_shards=1,
     )
     if len(batch_sizes) == 1:
+        joint.instance.agree = lambda values, op: values
         assert runner.prepare_for_capture()
         return
     with pytest.raises(ValueError, match=r"t3: the capture of 'decode' at batch size 2 combines labels.*\['kv'\]"):
