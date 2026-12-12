@@ -6,7 +6,6 @@ extension is installed and the server binary is built
 (``cargo build --release`` in ``rust/server/``)."""
 import base64
 import contextlib
-import dataclasses
 import json
 import socket
 import sysconfig
@@ -31,6 +30,7 @@ from mstar.api_server.rust_frontend import (
     launch_rust_server,
     openai_adapter_class,
 )
+from mstar.model.multimodal import PromptPart
 
 try:
     BINARY = find_server_binary()
@@ -289,55 +289,86 @@ def _frames(body: bytes) -> list[tuple[str, bytes, dict]]:
     return items
 
 
-class _GeneratePython:
-    """What the Python ``/generate`` calls on ``APIServer``, recording the submit."""
-
-    def __init__(self, upload_dir):
-        self.upload_dir, self.submitted = Path(upload_dir), []
-
-    async def wait_for_request_id(self, request_id):
-        return None
-
-    def submit_request(self, **kwargs):
-        self.submitted.append(kwargs)
-        return kwargs["request_id"] or "rid"
-
-    async def collect_results(self, request_id, raw_request=None):
-        return [_Chunk("text", b"ok")]
-
-
 _GENERATE_FILES = [("a.png", b"\x89PNG-a"), ("b.wav", b"RIFF-b"), ("c.png", b"\x89PNG-c")]
 
 
-@pytest.mark.parametrize("fields,files", [
-    ({"text": "describe both"}, _GENERATE_FILES),
-    ({"text": "just text"}, []),
-    ({"text": "hi", "input_modalities": "image"}, _GENERATE_FILES[:1]),
-    ({"input_modalities": "text,image"}, _GENERATE_FILES[:1]),
-    ({"text": "", "input_modalities": "image,text"}, _GENERATE_FILES[:1]),
-    ({"text": "hi", "input_modalities": ""}, _GENERATE_FILES[:1]),
-], ids=["files-then-text", "text-only", "layout-without-text", "layout-text-no-text", "empty-text",
-        "empty-layout"])
-def test_generate_submits_the_layout_python_does(fields, files, tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "fields,files,want_text,want_in,want_parts,want_files",
+    [
+        (
+            {"text": "describe both"},
+            _GENERATE_FILES,
+            "describe both",
+            ["image", "audio", "image", "text"],
+            [
+                PromptPart(modality="image", index=0),
+                PromptPart(modality="audio", index=0),
+                PromptPart(modality="image", index=1),
+                PromptPart(modality="text", text="describe both", index=0),
+            ],
+            {"image": [b"\x89PNG-a", b"\x89PNG-c"], "audio": [b"RIFF-b"]},
+        ),
+        (
+            {"text": "just text"},
+            [],
+            "just text",
+            ["text"],
+            [PromptPart(modality="text", text="just text", index=0)],
+            {},
+        ),
+        (
+            {"text": "hi", "input_modalities": "image"},
+            _GENERATE_FILES[:1],
+            "hi",
+            ["image", "text"],
+            None,
+            {"image": [b"\x89PNG-a"]},
+        ),
+        (
+            {"input_modalities": "text,image"},
+            _GENERATE_FILES[:1],
+            None,
+            ["image"],
+            None,
+            {"image": [b"\x89PNG-a"]},
+        ),
+        (
+            {"text": "", "input_modalities": "image,text"},
+            _GENERATE_FILES[:1],
+            None,
+            ["image"],
+            None,
+            {"image": [b"\x89PNG-a"]},
+        ),
+        (
+            {"text": "hi", "input_modalities": ""},
+            _GENERATE_FILES[:1],
+            "hi",
+            ["image", "text"],
+            [
+                PromptPart(modality="image", index=0),
+                PromptPart(modality="text", text="hi", index=0),
+            ],
+            {"image": [b"\x89PNG-a"]},
+        ),
+    ],
+    ids=[
+        "files-then-text",
+        "text-only",
+        "layout-without-text",
+        "layout-text-no-text",
+        "empty-text",
+        "empty-layout",
+    ],
+)
+def test_generate_submits_the_layout_python_does(fields, files, want_text, want_in, want_parts, want_files):
     """Ordered parts (each file, then the text), the modalities in that order
     with repeats, and an explicit layout taken as given except that a text slot
-    is added for the text and dropped without it, as Python's ``/generate``."""
-    pytest.importorskip("fastapi")
-    from fastapi.testclient import TestClient
-
-    from mstar.api_server import entrypoint
-
+    is added for the text and dropped without it."""
     form = {"output_modalities": "text", "streaming": "false", **fields}
-    uploads = [("files", (name, data)) for name, data in files]
-    python = _GeneratePython(tmp_path)
-    monkeypatch.setattr(entrypoint, "api_server", python)
-    reply = TestClient(entrypoint.app).post("/generate", data=form, files=uploads or None)
-    assert reply.status_code == 200, reply.text
-    (want,) = python.submitted
-
     stub = _StubAPIServer()
     with _model_stack("qwen3_omni", stub) as (port, _upload):
-        if uploads:
+        if files:
             body, ctype = _multipart(form, files)
         else:
             body, ctype = urllib.parse.urlencode(form).encode(), "application/x-www-form-urlencoded"
@@ -347,11 +378,9 @@ def test_generate_submits_the_layout_python_does(fields, files, tmp_path, monkey
         (sub,) = stub.submitted
         got_files = {m: [Path(p).read_bytes() for p in ps] for m, ps in (sub["files"] or {}).items()}
 
-    want_files = {m: [Path(p).read_bytes() for p in ps] for m, ps in (want["file_paths"] or {}).items()}
-    assert sub["text"] == want["text"]
-    assert sub["in"] == want["input_modalities"]
-    parts = lambda ps: None if ps is None else [dataclasses.asdict(p) for p in ps]  # noqa: E731
-    assert parts(sub["parts"]) == parts(want["prompt_parts"])
+    assert sub["text"] == want_text
+    assert sub["in"] == want_in
+    assert sub["parts"] == want_parts
     assert got_files == want_files
 
 
@@ -596,7 +625,7 @@ def test_api_key_guards_every_route_but_health(monkeypatch):
             "Access-Control-Request-Method": "POST",
             "Access-Control-Request-Headers": "authorization,content-type"})
         assert status == 200 and "access-control-allow-origin" in resp_headers
-        # echoed, as Starlette does: a browser won't let a literal "*" cover Authorization
+        # echoed verbatim: a browser won't let a literal "*" cover Authorization
         assert resp_headers.get("access-control-allow-headers") == "authorization,content-type"
 
 
@@ -682,9 +711,9 @@ def test_generate_refuses_video_frame_with_a_400_before_submitting(stack, fields
 
 
 def test_generate_accepts_both_content_types(stack):
-    """The FastAPI /generate accepts multipart AND urlencoded form bodies
+    """``/generate`` accepts multipart AND urlencoded form bodies
     (the latter is what `requests.post(data=...)` sends with no files); the
-    Rust handler must too, or file-less clients regress to 400."""
+    Rust handler must accept both, or file-less clients regress to 400."""
     port, stub, _bridge, _proc = stack
     for urlencoded in (False, True):
         status, _ = _generate(port, urlencoded)
@@ -916,7 +945,7 @@ def test_nonstreaming_backend_error_maps_to_real_status():
                         "messages": [{"role": "user", "content": "hi"}]}).encode())
         assert code == 500, (code, body)
         assert "boom" in body["error"]["message"]
-    # /generate: FastAPI {"detail": ...}, not 200 with the error in outputs.
+    # /generate: {"detail": ...} envelope, not 200 with the error in outputs.
     with _model_stack("qwen3_omni", _ErrorChunkStub(500)) as (port, _up):
         code, body = _generate_nonstream(port)
         assert code == 500, (code, body)
@@ -1188,7 +1217,7 @@ def test_streaming_speech_aborts_the_body_on_a_late_error():
 
 
 class _RefusedError(Exception):
-    """An ``HTTPException`` without fastapi (the CI Rust job installs M* bare)."""
+    """An HTTP-status refusal exception (no ASGI framework needed)."""
 
     def __init__(self, status_code, detail):
         super().__init__(detail)
@@ -1464,17 +1493,13 @@ def test_the_running_environment_s_binary_wins_over_one_on_path(tmp_path, monkey
     ("application/json", b'{"text": "hi"}'),
     ("text/plain", b"hi"),
 ], ids=["json", "plain"])
-def test_generate_refuses_a_body_that_is_not_a_form_as_python_does(ctype, body, tmp_path, monkeypatch):
-    pytest.importorskip("fastapi")
-    from fastapi.testclient import TestClient
-
-    from mstar.api_server import entrypoint
-
-    monkeypatch.setattr(entrypoint, "api_server", _GeneratePython(tmp_path))
-    py = TestClient(entrypoint.app).post("/generate", content=body, headers={"Content-Type": ctype})
-    with _model_stack("qwen3_omni", _StubAPIServer()) as (port, _upload):
+def test_generate_refuses_a_body_that_is_not_a_form_as_python_does(ctype, body):
+    stub = _StubAPIServer()
+    with _model_stack("qwen3_omni", stub) as (port, _upload):
         status, got = _post_raw(port, "/generate", body, content_type=ctype)
-    assert (status, got) == (py.status_code, py.json()) and status == 400
+    assert status == 400
+    assert got == {"detail": f"/generate takes multipart/form-data or urlencoded fields, not {ctype}"}
+    assert stub.submitted == []
 
 
 class _FailsAfterTwoChunksStub(_StubAPIServer):
@@ -1488,57 +1513,46 @@ class _FailsAfterTwoChunksStub(_StubAPIServer):
 
 @pytest.mark.parametrize("binary", [False, True], ids=["ndjson", "frames"])
 def test_a_generate_stream_reads_as_pythons_down_to_a_late_error(binary):
-    """The bytes each frontend writes for the same chunks parse to the same
-    items: NDJSON lines, or ``Accept: application/vnd.mstar.frames`` frames,
-    and a failure after the 200 as Python's in-band ``error`` chunk."""
-    from mstar.api_server.entrypoint import (
-        BINARY_STREAM_MEDIA_TYPE,
-        _chunk_to_binary_frame,
-        _chunk_to_ndjson_payload,
-    )
-
+    """The stream emits NDJSON lines or ``Accept: application/vnd.mstar.frames``
+    length-prefixed frames, including a failure after 200 as an in-band ``error`` chunk."""
+    binary_media_type = "application/vnd.mstar.frames"
     stub = _FailsAfterTwoChunksStub()
-    sent = [
-        _Chunk("text", b"Hel", {"token_ids": [1]}),
-        _Chunk("audio", bytes(range(256)) * 4, {"sample_rate": 24000}),
-        _Chunk("error", b"Error in worker: boom", {"status": 500}),
+    expected = [
+        ("text", b"Hel", {"token_ids": [1]}),
+        ("audio", bytes(range(256)) * 4, {"sample_rate": 24000}),
+        ("error", b"Error in worker: boom", {"status": 500}),
     ]
-    if binary:
-        python_body = b"".join(b"".join(_chunk_to_binary_frame(c)) for c in sent)
-    else:
-        python_body = "".join(_chunk_to_ndjson_payload(c) for c in sent).encode()
-
-    def items(body: bytes):
-        if binary:
-            return _frames(body)
-        return [(m["modality"], m["data"], m["metadata"]) for m in map(json.loads, body.splitlines())]
 
     data = urllib.parse.urlencode({"text": "hi", "output_modalities": "text,audio"}).encode()
     headers = {"Content-Type": "application/x-www-form-urlencoded"}
     if binary:
-        headers["Accept"] = BINARY_STREAM_MEDIA_TYPE
+        headers["Accept"] = binary_media_type
     with _model_stack("qwen3_omni", stub) as (port, _up):
         req = urllib.request.Request(f"http://127.0.0.1:{port}/generate", data=data, headers=headers)
         with urllib.request.urlopen(req, timeout=30) as r:
             ctype, vary, rust_body = r.headers["Content-Type"], r.headers["Vary"], r.read()
-    assert ctype == (BINARY_STREAM_MEDIA_TYPE if binary else "application/x-ndjson")
+    assert ctype == (binary_media_type if binary else "application/x-ndjson")
     assert vary == "Accept"
-    assert items(rust_body) == items(python_body)
+    if binary:
+        assert _frames(rust_body) == expected
+    else:
+        parsed = [json.loads(line) for line in rust_body.splitlines()]
+        got = [(m["modality"], base64.b64decode(m["data"]), m["metadata"]) for m in parsed]
+        assert got == expected
 
 
-@pytest.mark.parametrize("root", ["/proj/job", "/proj/job/"], ids=["bare", "trailing-slash"])
-def test_both_frontends_route_under_a_root_path_alike(root, tmp_path, monkeypatch):
-    """MSTAR_ROOT_PATH as Starlette's ``root_path`` routes it: a path under the
+@pytest.mark.parametrize(
+    "root,want",
+    [
+        ("/proj/job", [200, 200, 404, 404, 404]),
+        ("/proj/job/", [404, 200, 404, 404, 404]),
+    ],
+    ids=["bare", "trailing-slash"],
+)
+def test_both_frontends_route_under_a_root_path_alike(root, want):
+    """MSTAR_ROOT_PATH strips the exact prefix before routing: a path under the
     prefix as set loses it, and any other path is routed as sent."""
-    pytest.importorskip("fastapi")
-    from fastapi.testclient import TestClient
-
-    from mstar.api_server import entrypoint
-
-    monkeypatch.setattr(entrypoint, "api_server", None)
     paths = ["/proj/job/v1/models", "/v1/models", "/proj/jobs/v1/models", "/proj/job", "/proj/jobv1/models"]
-    client = TestClient(entrypoint.app, root_path=root)
-    want = [client.get(p).status_code for p in paths]
     with _model_stack("qwen3_omni", _StubAPIServer(), env={"MSTAR_ROOT_PATH": root}) as (port, _up):
         got = []
         for p in paths:

@@ -9,7 +9,7 @@ import collections
 import types
 
 import pytest
-from fastapi.testclient import TestClient
+from api_server_helpers import make_test_api_server
 
 from mstar.api_server import entrypoint
 from mstar.api_server.entrypoint import APIServer
@@ -118,81 +118,50 @@ class _Model(StubModel):
 
 class _RecordingServer:
     """``APIServer`` with only the submit-side checks real."""
-    submit_request = entrypoint.APIServer.submit_request
+
     _report_ignored_params = entrypoint.APIServer._report_ignored_params
     open_result_stream = entrypoint.APIServer.open_result_stream
-    async_stream_results = entrypoint.APIServer.async_stream_results
-    _stream_ndjson = entrypoint.APIServer._stream_ndjson
-    _chunk_to_ndjson = entrypoint.APIServer._chunk_to_ndjson
     enable_nvtx = False
 
-    def __init__(self, chunks=()):
+    def __init__(self):
         self.model = _Model()
-        self.chunks = list(chunks)
-        self.submitted = []
-
-    async def wait_for_request_id(self, request_id):
-        pass
-
-    def submission_key(self, request_id):
-        return None
-
-    def release_submission(self, key):
-        pass
-
-    def __getattr__(self, name):
-        raise AttributeError(name)
 
 
-def _patch_submit(monkeypatch, server):
-    def submit_request(self, **kwargs):
-        kwargs["model_kwargs"] = normalize_generation_kwargs(kwargs.get("model_kwargs"))
-        self._report_ignored_params(kwargs["model_kwargs"])
-        self.submitted.append(kwargs)
-        return "r1"
-
-    async def iter_result_chunks(self, request_id):
-        for chunk in self.chunks:
-            yield chunk
-
-    monkeypatch.setattr(_RecordingServer, "submit_request", submit_request)
-    monkeypatch.setattr(_RecordingServer, "iter_result_chunks", iter_result_chunks, raising=False)
-    monkeypatch.setattr(entrypoint, "api_server", server)
-
-
-def test_generate_logs_keys_the_model_does_not_read(monkeypatch, caplog):
-    server = _RecordingServer([ResultChunk(request_id="r1", modality="text", data=b"hi")])
-    _patch_submit(monkeypatch, server)
+def test_generate_logs_keys_the_model_does_not_read(caplog):
+    submitted = []
+    server = make_test_api_server(
+        model=_Model(),
+        preprocess_worker=types.SimpleNamespace(new_request=submitted.append),
+    )
     with caplog.at_level("WARNING", logger=entrypoint.logger.name):
-        response = TestClient(entrypoint.app).post(
-            "/generate",
-            data={"model_kwargs": '{"temperature": 0.5, "temprature": 0.5, "seed": 3}',
-                  "streaming": "true"},
+        server.submit_request(
+            text="hi",
+            input_modalities=["text"],
+            output_modalities=["text"],
+            model_kwargs={"temperature": 0.5, "temprature": 0.5, "seed": 3},
+            streaming=True,
         )
-    assert response.status_code == 200
+    assert len(submitted) == 1
     # seed is the server's own; the typo is logged, the request still served
     [record] = [r for r in caplog.records if "does not read" in r.getMessage()]
     assert record.args == (["temprature"], "")
 
 
-def test_generate_rejects_bad_knob_with_400(monkeypatch):
-    _patch_submit(monkeypatch, _RecordingServer())
-    response = TestClient(entrypoint.app).post(
-        "/generate", data={"model_kwargs": '{"top_p": 0}', "streaming": "false"},
+def test_generate_rejects_bad_knob_with_400():
+    submitted = []
+    server = make_test_api_server(
+        model=_Model(),
+        preprocess_worker=types.SimpleNamespace(new_request=submitted.append),
     )
-    assert response.status_code == 400
-    assert "top_p" in response.json()["detail"]
-
-
-def test_a_refused_stream_gets_its_status_not_a_200(monkeypatch):
-    refused = ResultChunk(
-        request_id="r1", modality="error", data=b"this model does not support min_p",
-        metadata={"status": 400},
-    )
-    _patch_submit(monkeypatch, _RecordingServer([refused]))
-    response = TestClient(entrypoint.app).post("/generate", data={"streaming": "true"})
-    assert response.status_code == 400
-    assert "min_p" in response.json()["detail"]
+    with pytest.raises(ValueError, match="top_p"):
+        server.submit_request(
+            text="hi",
+            input_modalities=["text"],
+            output_modalities=["text"],
+            model_kwargs={"top_p": 0},
+            streaming=False,
+        )
+    assert submitted == []
 
 
 @pytest.fixture(autouse=True)

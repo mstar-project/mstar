@@ -934,7 +934,7 @@ models:
     optional: true
     tags: [praxis, vla, image-in, actions, websocket]
     est_min: 10
-    cases: &praxis_droid_cases
+    cases:
       - id: cold_openpi
         modality: Praxis DROID cold actions
         client: praxis_openpi
@@ -952,12 +952,3 @@ models:
         check: {kind: action_diff, tol: 0.05}
         perf: {latency: warm1_p50_s, throughput: call_per_s,
                extra: [cold_p50_s, warm2_p50_s, reset_p50_s]}
-
-  praxis1_droid_python:
-    serve: praxis1_droid
-    family: VLA
-    optional: true
-    serve_args: [--python-frontend]
-    tags: [praxis, vla, image-in, actions, websocket, python-frontend]
-    est_min: 10
-    cases: *praxis_droid_cases
