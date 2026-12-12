@@ -1,5 +1,5 @@
-"""Thinking Machines' Inkling 2 Mini: a looped mixture-of-experts language model. The checkpoint takes text and
-images; this serves text in, text out.
+"""Thinking Machines' Inkling 2 Mini: a looped mixture-of-experts language model. With ``vision: true`` an
+image encoder supplies the embeddings for the prompt's image slots. The reply is text in either case.
 
 24 stored decoder layers, the middle 12 run three times a token, 48 visits in all (see `config`).
 Dense weights run in bf16; the checkpoint's NVFP4 and MXFP8 routed experts stay packed in their native
@@ -16,7 +16,7 @@ State, per request:
   rings of the prefix snapshots it keeps (`ShortConv.writes_snapshots`, `snapshot_rows`), so a
   prefix hit restores the ring as a cold run left it at the hit's boundary.
 
-A prompt is keyed for the prefix cache, its replies too where nothing drafts. A drafting deployment's keys stop at
+A text prompt is keyed for the prefix cache, its replies too where nothing drafts. A drafting deployment's keys stop at
 the prompt, since a verify step's entries past what it keeps are gone only at the next admit.
 """
 
@@ -49,7 +49,7 @@ from mstar.engine.state import (
     Value,
     Window,
 )
-from mstar.model.base import KVLabel, PrefixKeys, ProcessPromptOutput
+from mstar.model.base import KVLabel, PrefixKeys, ProcessPromptOutput, TensorAndMetadata
 from mstar.model.inkling2.components.dspark import (
     DRAFT_ATTN_FULL,
     DRAFT_ATTN_SWA,
@@ -67,10 +67,10 @@ from mstar.model.inkling2.config import (
     SHORT_CONV,
     Inkling2Config,
 )
-from mstar.model.inkling2.prompt import InklingPrompt
+from mstar.model.inkling2.prompt import IMAGE_SLOT_ID, InklingPrompt
 from mstar.model.keys import MIXED, PREFILL_TEXT
-from mstar.model.multimodal import PromptPart, messages_from_parts
-from mstar.model.multimodal_decoder import MultimodalDecoderModel
+from mstar.model.multimodal import PromptPart, media_walk_names, messages_from_parts, vision_encoder
+from mstar.model.multimodal_decoder import MediaIntake, MultimodalDecoderModel, PreparedMedia
 from mstar.model.submodule_base import ChunkingPolicy, NodeSubmodule
 
 logger = logging.getLogger(__name__)
@@ -80,6 +80,14 @@ logger = logging.getLogger(__name__)
 # their bf16 GEMMs accumulate in fp32. The routers' bf16 weight and fp32 score bias are the experts' own dtypes
 # (`Inkling2Experts.quantized_tensors`), as vLLM's Inkling2Gate keeps them.
 _FP32_MODULES = ("*.attention_input", "*.mlp_input", "*.final_input", "*.message_input")
+VISION = vision_encoder()
+
+
+def _prepare_image(image: torch.Tensor, metadata: dict) -> PreparedMedia:
+    from mstar.model.inkling2.image_processor import prepare_images
+
+    pixels, grids = prepare_images([image])
+    return PreparedMedia({"pixel_values": pixels}, [pixels.shape[0]], grids)
 
 
 class Inkling2Model(MultimodalDecoderModel):
@@ -97,7 +105,7 @@ class Inkling2Model(MultimodalDecoderModel):
 
     def __init__(
         self, model_path_hf: str, cache_dir: str | None = None,
-        draft: dict[str, Any] | None = None, **kwargs: Any,
+        draft: dict[str, Any] | None = None, vision: bool = False, **kwargs: Any,
     ):
         super().__init__(model_path_hf, cache_dir)
         config = Inkling2Config.from_hf(self.local_dir)
@@ -112,6 +120,18 @@ class Inkling2Model(MultimodalDecoderModel):
         self._drafter = dspark_drafter(draft, self.local_dir, config)
         self._k = 0 if self._drafter is None else self._drafter.k
         self.set_draft_mode(draft)
+        if not isinstance(vision, bool):
+            raise ValueError("Inkling 2's vision setting must be a boolean")
+        if vision:
+            from mstar.model.inkling2.image_processor import PATCH_SIZE
+
+            cfg = json.loads((Path(self.local_dir) / "config.json").read_text()).get("vision_config")
+            if not isinstance(cfg, dict) or cfg.get("text_hidden_size") != config.hidden_size:
+                raise ValueError("Inkling 2 needs a vision_config matching the decoder's hidden size")
+            if cfg.get("native_patch_size", 0) * cfg.get("adapter_merge_size", 0) != PATCH_SIZE:
+                raise ValueError(f"Inkling 2 expects {PATCH_SIZE}-pixel merged patches")
+            self.vision_config = cfg
+            self.media = (MediaIntake("image", VISION, IMAGE_SLOT_ID, _prepare_image),)
 
     # -----------------------------------------------------------------------
     # State
@@ -199,7 +219,8 @@ class Inkling2Model(MultimodalDecoderModel):
         from mstar.model.inkling2.submodules import LLMSubmodule
 
         budget = LLMSubmodule.MAX_BATCH_TOKENS
-        policies = [ChunkingPolicy(walks=(LLMSubmodule.PREFILL_WALK,), chunkable=True, max_batch_tokens=budget)]
+        walks = (LLMSubmodule.PREFILL_WALK, *media_walk_names(self.encoders))
+        policies = [ChunkingPolicy(walks=walks, chunkable=True, max_batch_tokens=budget)]
         if not self._k:
             policies.append(ChunkingPolicy(walks=(MIXED,), max_batch_tokens=budget))
         return {"LLM": tuple(policies)}
@@ -238,14 +259,32 @@ class Inkling2Model(MultimodalDecoderModel):
     def request_kwargs(self) -> frozenset[str]:
         return super().request_kwargs() | {"reasoning_effort", "chat_template_kwargs", *self.PREPROCESS_ONLY_KWARGS}
 
+    def load_image(self, filepath: str, device: str) -> TensorAndMetadata:
+        from mstar.model.inkling2.image_processor import read_image
+
+        return TensorAndMetadata(read_image(filepath).to(device))
+
     def _prompt_ids(self, parts: list[PromptPart], raw: dict[str, list[torch.Tensor]], **kwargs) -> torch.Tensor:
         """The chat's prompt (`prompt.InklingPrompt`): ``messages`` where the chat route sends them, else the
         prompt's parts as turns, with the tools, ``tool_choice``'s instruction and the thinking effort."""
         messages = kwargs.get("messages")
         if messages is not None and not isinstance(messages, list):
             raise ValueError("messages must be a list of chat messages")
+        images = raw.get("image", ())
+        if images:
+            from mstar.model.inkling2.image_processor import check_image_tokens, image_grid
+
+            slots = 0
+            for image in images:
+                if image.ndim != 3:
+                    raise ValueError("Inkling 2 expects an image of shape [C, H, W]")
+                _, h, w = image_grid(*image.shape[1:])
+                slots += h * w
+            check_image_tokens(slots)
         try:
-            ids = self.prompt.render(messages or messages_from_parts(parts), kwargs)
+            # One placeholder per image. media_intake expands each to its prepared grid's slots.
+            ids = self.prompt.render(messages or messages_from_parts(parts), kwargs,
+                                     image_grids=[(1, 1, 1)] * len(images))
         except RecursionError:
             # a value a client sent nested past Python's recursion: the client's to fix, as a 400
             raise ValueError("Inkling 2's prompt could not render the chat: a value nests too deeply") from None
@@ -264,6 +303,15 @@ class Inkling2Model(MultimodalDecoderModel):
     def _create_submodule(
         self, node_name: str, device: str, precision: NodePrecision, tp_group,
     ) -> NodeSubmodule | None:
+        if node_name == VISION.node and self.media:
+            from mstar.model.inkling2.components.vision import Inkling2VisionEncoder, load_vision_weights
+            from mstar.model.inkling2.submodules import VisionSubmodule
+
+            encoder = self._build(lambda: Inkling2VisionEncoder(self.vision_config, self.config.hidden_size),
+                                  precision, device, "encoder")
+            load_vision_weights(encoder, self._resolve_weights(), device=device)
+            encoder.requires_grad_(False).eval()
+            return VisionSubmodule(encoder)
         if node_name != "LLM":
             return None
         if tp_group is not None and tp_group.world_size > 1:
@@ -290,7 +338,7 @@ class Inkling2Model(MultimodalDecoderModel):
             drafter = self._drafter.build(device=torch.device(device), precision=precision)
             self._drafter.load(drafter, device=torch.device(device), target=model)
             logger.info("Loaded Inkling 2 DSpark drafter (k=%d) onto %s", self._k, device)
-        return LLMSubmodule(model, self.config, drafter=drafter, asynchronous=self.asynchronous,
+        return LLMSubmodule(model, self.config, encoders=self.encoders, drafter=drafter, asynchronous=self.asynchronous,
                             fallback=self.verify_ahead_fallback)
 
 

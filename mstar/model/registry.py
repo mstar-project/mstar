@@ -139,7 +139,7 @@ HF_MODELS: dict[str, dict] = {
     "higgs_audio": {"model_path_hf": "bosonai/higgs-audio-v3-stt"},
     "phi4mm": {"model_path_hf": "microsoft/Phi-4-multimodal-instruct"},
     # Inkling 2 Mini: looped MoE (24 stored layers, the middle 12 run three times), 26.4B total and
-    # 3.4B active; NVFP4/MXFP8 experts, served in bf16 (text only for now).
+    # 3.4B active; NVFP4/MXFP8 experts, served in bf16 with an optional image encoder.
     "inkling2_mini": {"model_path_hf": "thinkingmachines/Inkling-2-Mini"},
     # NVIDIA NemotronLabs VoiceChat-11B: full-duplex S2S -- Fast-Conformer STT
     # encoder + Nemotron-H hybrid Mamba-2/attn/MLP backbone (9B) + EarTTS

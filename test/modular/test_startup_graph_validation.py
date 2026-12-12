@@ -869,14 +869,19 @@ _INKLING2_MTP = {
 
 
 def _inkling2(name, model_kwargs, tmp_path, monkeypatch):
-    from mstar.model.inkling2.config import Inkling2Config
-    from mstar.model.inkling2.inkling2_model import Inkling2Model, dspark_drafter
+    from mstar.model.inkling2.inkling2_model import AutoTokenizer
+    from mstar.model.inkling2.prompt import FRAMING, InklingPrompt
+
+    # Let the constructor select the walks and draft mode for each deployment. Only the tokenizer
+    # stands in for a download, with one token per byte of ordinary text.
+    vision = {"text_hidden_size": 2304, "native_patch_size": 20, "adapter_merge_size": 2}
     (tmp_path / "config.json").write_text(json.dumps(
-        {"text_config": _INKLING2_TEXT, "mtp_config": _INKLING2_MTP, "eos_token_id": 200006}
+        {"text_config": _INKLING2_TEXT, "mtp_config": _INKLING2_MTP, "vision_config": vision, "eos_token_id": 200006}
     ))
-    config = Inkling2Config.from_hf(tmp_path)
-    drafter = dspark_drafter(model_kwargs.get("draft"), tmp_path, config)
-    return _bare(Inkling2Model, config=config, _drafter=drafter, _k=0 if drafter is None else drafter.k)
+    prompt = InklingPrompt({t: 256 + i for i, t in enumerate(FRAMING)}, lambda texts: [list(t.encode()) for t in texts])
+    monkeypatch.setattr(AutoTokenizer, "from_pretrained", lambda *a, **kw: types.SimpleNamespace(eos_token_id=200006))
+    monkeypatch.setattr(InklingPrompt, "from_tokenizer", lambda *a: prompt)
+    return _constructed(name, model_kwargs, model_path_hf=str(tmp_path))
 
 
 def _ripple(name, model_kwargs, tmp_path, monkeypatch):
@@ -1151,7 +1156,10 @@ def test_shipped_config_holds_its_cap_at_full_length(config_path, tmp_path, monk
         assert not waits, f"{waits[0] if waits else ''}; size the pool for the cap, or add the config to OVERSUBSCRIBED"
 
 
-@pytest.mark.parametrize("config_name", ["inkling2_mini.yaml", "inkling2_mini_dspark.yaml"])
+_INKLING2_CONFIGS = [p.name for p in SHIPPED_CONFIGS if p.name.startswith("inkling2_mini")]
+
+
+@pytest.mark.parametrize("config_name", _INKLING2_CONFIGS)
 def test_inkling2_window_groups_hold_a_prompt_chunk_past_the_window(config_name, tmp_path, monkeypatch,
                                                                      _drop_stubbed_imports):
     """Inkling 2's sliding visits keep ~1,100 tokens of a 1M-token prompt that fills in chunks: its pools count one
@@ -1164,13 +1172,16 @@ def test_inkling2_window_groups_hold_a_prompt_chunk_past_the_window(config_name,
     pools = {spec.resource_key: spec.config for spec in declared_resources(model, config)
              if spec.resource_key in ("kv_cache", "draft_kv")}
     assert set(pools) == ({"kv_cache", "draft_kv"} if model._k else {"kv_cache"})
+    walks = {LLMSubmodule.PREFILL_WALK}
+    if config.get("model_kwargs", {}).get("vision"):
+        walks.add("prefill_vision")
     for key, pool in pools.items():
-        assert pool.max_chunk_tokens == {LLMSubmodule.PREFILL_WALK: LLMSubmodule.MAX_BATCH_TOKENS}, key
+        assert pool.max_chunk_tokens == dict.fromkeys(walks, LLMSubmodule.MAX_BATCH_TOKENS), key
 
 
-@pytest.mark.parametrize("config_name", ["inkling2_mini.yaml", "inkling2_mini_dspark.yaml"])
+@pytest.mark.parametrize("config_name", _INKLING2_CONFIGS)
 def test_inkling2_shipped_configs_open_the_prefix_cache(config_name, tmp_path, monkeypatch, _drop_stubbed_imports):
-    """Each shipped Inkling 2 deployment serves a shared prefix from the cache: its KV pools and the SCONV snapshots
+    """Each Inkling 2 deployment serves a shared text prefix from the cache: its KV pools and the SCONV snapshots
     open, and nothing on the node refuses a hit. Without ``sconv.prefix_slots`` the pool keeps no snapshots and every
     cache on the node stays shut, with no error."""
     from mstar.engine.resources.kv.config import opening_prefix_caches

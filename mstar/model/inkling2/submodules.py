@@ -13,12 +13,36 @@ from typing import Any
 
 import torch
 
+from mstar.communication.tensors import NameToTensorList
 from mstar.engine.accelerator_graph_config import DETERMINISTIC_COMPILE_MODE
 from mstar.engine.state import ArrayStep, SampleStep, Segment, SubmoduleStep, draft_args, settle, verify
 from mstar.model.components.sampled_token_decoder import SampledTokenDecoder
 from mstar.model.inkling2.components.dspark import DRAFT_KV
 from mstar.model.inkling2.config import SCONV
-from mstar.model.submodule_base import ModelInputsFromEngine
+from mstar.model.multimodal import MEDIA_LAYOUT, media_grids, vision_encoder
+from mstar.model.submodule_base import ModelInputsFromEngine, NodeInputs, NodeSubmodule
+from mstar.utils.h2d import to_device_nonblocking
+
+
+class VisionSubmodule(NodeSubmodule):
+    """Encode the request's images together, keeping each image's attention independent."""
+
+    disable_torch_compile = True
+    OUTPUT = vision_encoder().output
+
+    def __init__(self, encoder: torch.nn.Module):
+        super().__init__()
+        self.encoder = encoder
+
+    def prepare_inputs(self, graph_walk, fwd_info, inputs, **kwargs) -> NodeInputs:
+        images = inputs["pixel_values"]
+        pixels = images[0] if len(images) == 1 else torch.cat(images)
+        grids = media_grids(fwd_info.step_metadata[MEDIA_LAYOUT], self.OUTPUT)
+        return NodeInputs(tensor_inputs={"pixels": to_device_nonblocking(pixels, self.get_device())},
+                          kwargs={"grids": grids})
+
+    def forward(self, graph_walk, engine_inputs, pixels, grids) -> NameToTensorList:
+        return {self.OUTPUT: [self.encoder(pixels, grids)]}
 
 
 class LLMSubmodule(SampledTokenDecoder):
@@ -28,6 +52,10 @@ class LLMSubmodule(SampledTokenDecoder):
     # The tokens a prompt or mixed step carries (`Inkling2Model.get_chunking_policies`): the largest captured
     # prompt bucket, so every prompt step replays, and a step's memory stays below what one 30k-token step took
     MAX_BATCH_TOKENS = 8192
+    # DSpark keeps the target's taps after image placement, never a fresh embedding of the placeholder ids.
+    DRAFT_MEDIA = True
+    CHUNKS_MEDIA = True
+    PREFILL_MEDIA_TOKEN_BUCKETS = [*SampledTokenDecoder.PREFILL_MEDIA_TOKEN_BUCKETS, MAX_BATCH_TOKENS]
 
     def resident_walks(self) -> frozenset[str]:
         # an asynchronous verify step's rows read their positions, KV pages (both groups' of each pool) and state

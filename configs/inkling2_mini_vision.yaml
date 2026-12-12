@@ -1,0 +1,15 @@
+model: "inkling2_mini"
+# One B300, text and images in, text out. As in inkling2_mini.yaml, with 256 fewer KV
+# pages (6 GiB) for the colocated image encoder and the decoder's media prefill captures.
+max_seq_len: 1048576
+model_kwargs:
+  vision: true
+node_groups:
+  - node_names: [LLM, vision_encoder]
+    ranks: [0]
+resources:
+  kv_cache:
+    max_num_pages: 9216
+  sconv:
+    max_slots: 65
+    prefix_slots: 128

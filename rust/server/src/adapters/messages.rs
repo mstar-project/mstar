@@ -211,26 +211,32 @@ pub(super) fn flatten_template_kwargs(mk: &mut Map<String, Value>, template_kwar
 /// `TextChatAdapter.chat_to_request`: text-only LLMs, which refuse what they
 /// cannot serve rather than dropping it. Remote media is never fetched.
 pub(super) fn text_only_chat(req: &ChatCompletionRequest, upload_dir: &Path) -> Result<SubmitArgs, String> {
+    llm_chat(req, upload_dir, false)
+}
+
+/// Chat with sampling controls and optional uploaded still images. The launcher decides which
+/// modalities the model serves. The template keeps the original message and attachment order.
+pub(super) fn llm_chat(
+    req: &ChatCompletionRequest,
+    upload_dir: &Path,
+    images: bool,
+) -> Result<SubmitArgs, String> {
     let (text, file_paths, in_mods, parts) = flatten_messages(&req.messages, upload_dir, false)?;
-    let refuse = |message: String| {
-        // a refused chat is never submitted, so nothing else removes its attachments
-        for path in file_paths.values().flatten() {
-            let _ = std::fs::remove_file(path);
-        }
-        Err(message)
-    };
-    let other: std::collections::BTreeSet<&str> =
-        in_mods.iter().map(String::as_str).filter(|m| *m != "text").collect();
+    let mut saved = crate::SavedUploads::new(upload_dir);
+    saved.paths = file_paths;
+    let other: std::collections::BTreeSet<&str> = in_mods.iter().map(String::as_str)
+        .filter(|m| *m != "text" && !(images && *m == "image")).collect();
     if !other.is_empty() {
         let listed: Vec<String> = other.iter().map(|m| crate::media::py_repr(m)).collect();
-        return refuse(format!("this model takes text only; the messages carry [{}]", listed.join(", ")));
+        let takes = if images { "text and images" } else { "text only" };
+        return Err(format!("this model takes {takes}; the messages carry [{}]", listed.join(", ")));
     }
-    if text.as_deref().is_none_or(str::is_empty) {
-        return refuse("messages carry no text content".to_string());
+    if text.as_deref().is_none_or(str::is_empty) && saved.paths.is_empty() {
+        return Err("messages carry no text content".to_string());
     }
     for (name, value) in [("max_tokens", req.max_tokens), ("max_completion_tokens", req.max_completion_tokens)] {
         if let Some(v) = value.filter(|v| *v < 1) {
-            return refuse(format!("{name} must be at least 1, got {v}"));
+            return Err(format!("{name} must be at least 1, got {v}"));
         }
     }
     // n, stop and the unserved fields were refused, or dropped, by refuse_unserved_chat
@@ -251,8 +257,7 @@ pub(super) fn text_only_chat(req: &ChatCompletionRequest, upload_dir: &Path) -> 
         tokens: None,
         report_usage: false,
         text,
-        file_paths: BTreeMap::new(),
-        // one per part, all text past the refusal: a model that rebuilds its turns from the modalities keeps them all
+        file_paths: saved.keep(),
         input_modalities: in_mods,
         output_modalities: vec!["text".to_string()],
         model_kwargs: mk,

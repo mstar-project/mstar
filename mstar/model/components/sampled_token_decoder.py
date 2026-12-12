@@ -165,6 +165,8 @@ class SampledTokenDecoder(TokenStepNode, ARNodeSubmodule):
     # ``ChunkingPolicy`` on its media walks): their lengths are then reported
     # before prepare, so a token budget can cut them (`split_inputs`).
     CHUNKS_MEDIA: bool = False
+    # Only for a drafter that consumes media through the target's hidden states.
+    DRAFT_MEDIA = False
 
     # False: only decode is captured, and every prefill (text, media, mixed)
     # runs eagerly, for a model whose prefill captures are unmeasured
@@ -212,7 +214,7 @@ class SampledTokenDecoder(TokenStepNode, ARNodeSubmodule):
         )
         self.drafter = drafter
         if drafter is not None:
-            if encoders:
+            if encoders and not self.DRAFT_MEDIA:
                 raise ValueError(f"{type(self).__name__}: a drafter verifies on a text-only node, and this one has "
                                  f"encoders {[e.node for e in encoders]}")
             self._drafts = drafter.k
@@ -632,6 +634,16 @@ class SampledTokenDecoder(TokenStepNode, ARNodeSubmodule):
     # Forward
     # ------------------------------------------------------------------
 
+    def _embed_inputs(self, input_ids: torch.Tensor, tensors: dict[str, torch.Tensor]) -> torch.Tensor:
+        """Consume the media inputs before forwarding the remaining tensors to `decoder_kwargs`.
+        A drafting node takes its taps from the same spliced prompt as the target."""
+        media, mask = tensors.pop(MEDIA_EMBEDS, None), tensors.pop(MEDIA_MASK, None)
+        embeds = self.model.embed(input_ids)
+        # a host shape: an eager step without media skips it
+        if media is not None and media.shape[0]:
+            embeds = splice_media(embeds, mask, media)
+        return embeds
+
     def _forward(
         self,
         graph_walk: str,
@@ -647,12 +659,8 @@ class SampledTokenDecoder(TokenStepNode, ARNodeSubmodule):
         )
         if input_ids is None:
             input_ids = self.loopback_tokens(engine_inputs)
-        media, mask = tensors.pop(MEDIA_EMBEDS, None), tensors.pop(MEDIA_MASK, None)
+        embeds = self._embed_inputs(input_ids, tensors)
         decoder_kwargs = self.decoder_kwargs(graph_walk, engine_inputs, input_ids.shape[0], **tensors)
-        embeds = self.model.embed(input_ids)
-        # a host shape: an eager step without media skips it
-        if media is not None and media.shape[0]:
-            embeds = splice_media(embeds, mask, media)
         hidden = self.model(embeds, label="main", **decoder_kwargs)
         if graph_walk != self.DECODE_WALK:
             # only the last token of each prefill row feeds the head
@@ -667,8 +675,9 @@ class SampledTokenDecoder(TokenStepNode, ARNodeSubmodule):
         if graph_walk == self.DECODE_WALK:
             raise RuntimeError(f"{type(self).__name__}: a verify step runs batched (`forward_batched`)")
         model = self.model
+        embeds = self._embed_inputs(input_ids, tensors)
         decoder_kwargs = self.decoder_kwargs(graph_walk, engine_inputs, input_ids.shape[0], **tensors)
-        hidden, taps = model(model.embed(input_ids), label="main", taps=self.drafter.taps, **decoder_kwargs)
+        hidden, taps = model(embeds, label="main", taps=self.drafter.taps, **decoder_kwargs)
         sampled = self.sample_tokens(engine_inputs, model.logits(self.last_token_hidden(engine_inputs, hidden)))
         self.drafter.prompted(taps, input_ids, sampled)
         return sampled

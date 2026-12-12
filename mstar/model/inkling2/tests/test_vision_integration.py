@@ -1,0 +1,147 @@
+"""Image intake, routing, chunked embedding placement and DSpark taps, without checkpoint weights."""
+
+import json
+from types import SimpleNamespace
+
+import pytest
+import torch
+from torch import nn
+
+from mstar.model.components.sampled_token_decoder import SampledTokenDecoder
+from mstar.model.inkling2 import inkling2_model as ink
+from mstar.model.inkling2.image_processor import MAX_IMAGE_TOKENS, PATCH_SIZE
+from mstar.model.inkling2.prompt import FRAMING, IMAGE_MARKER_ID, IMAGE_SLOT_ID, InklingPrompt
+from mstar.model.inkling2.submodules import LLMSubmodule, VisionSubmodule
+from mstar.model.multimodal import MEDIA_LAYOUT
+
+
+@pytest.fixture
+def make_model(tmp_path, monkeypatch):
+    vision = {"native_patch_size": 20, "adapter_merge_size": 2, "text_hidden_size": 3}
+    (tmp_path / "config.json").write_text(json.dumps({"vision_config": vision}))
+    config = SimpleNamespace(hidden_size=3, stop_token_ids=(0,), unembed_fp32=False)
+    prompt = InklingPrompt({t: 256 + i for i, t in enumerate(FRAMING)}, lambda texts: [list(t.encode()) for t in texts])
+    monkeypatch.setattr(ink.Inkling2Config, "from_hf", lambda *a: config)
+    monkeypatch.setattr(ink.AutoTokenizer, "from_pretrained", lambda *a, **kw: SimpleNamespace(eos_token_id=0))
+    monkeypatch.setattr(InklingPrompt, "from_tokenizer", lambda *a: prompt)
+    monkeypatch.setattr(ink, "dspark_drafter", lambda draft, *_: SimpleNamespace(k=7) if draft else None)
+    return lambda **kw: ink.Inkling2Model(str(tmp_path), **kw)
+
+
+def test_text_only_keeps_its_walk_and_refuses_images(make_model):
+    plain, vision = make_model(), make_model(vision=True)
+    assert not plain.encoders and plain.max_input_files()["image"] == 0
+    assert plain.get_submodule("vision_encoder") is None
+    with pytest.raises(ValueError, match="no image path"):
+        plain.process_prompt("look", ["image", "text"], ["text"])
+    text = plain.process_prompt("look", ["text"], ["text"])
+    other = vision.process_prompt("look", ["text"], ["text"])
+    assert text.metadata == other.metadata
+    torch.testing.assert_close(text.new_input_tensors, other.new_input_tensors)
+    step, _ = vision.walk_plan("main", ["text"], ["text"], other.new_input_tensors, other.metadata)
+    assert step.walk == "prefill_text"
+
+
+def test_vision_is_opt_in_and_only_adds_images(make_model):
+    with pytest.raises(ValueError, match="boolean"):
+        make_model(vision="false")
+    model = make_model(vision=True)
+    for modality in ("video", "audio"):
+        assert model.max_input_files()[modality] == 0
+        with pytest.raises(ValueError, match=f"no {modality} path"):
+            model.process_prompt("look", [modality, "text"], ["text"])
+
+
+def test_limit_counts_padded_image_tokens_across_attachments_before_allocating(make_model):
+    thin = torch.empty(3, 1, MAX_IMAGE_TOKENS * PATCH_SIZE, dtype=torch.uint8)
+    with pytest.raises(ValueError, match="image tokens per request"):
+        make_model(vision=True).process_prompt(None, ["image"] * 2, ["text"], {"image_inputs": [thin, thin]})
+
+
+class _Encoder(nn.Module):
+    """The first RGB pixel of each patch stands for its projected embedding."""
+    def __init__(self):
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(3))
+
+    def forward(self, pixels, grids):
+        assert grids == [(1, 2, 2), (1, 1, 2)]
+        return pixels[:, 0, 0].float()
+
+
+class _Target(nn.Module):
+    embed_dtype = torch.float32
+
+    def __init__(self):
+        super().__init__()
+        self.seen = []
+
+    def embed(self, ids):
+        return -ids.float()[:, None].expand(-1, 3)
+
+    def forward(self, embeds, *, label, decode, taps=()):
+        assert label == "main" and not decode
+        self.seen.append(embeds)
+        return (embeds, embeds[:, None, :]) if taps else embeds
+
+    def logits(self, hidden):
+        return hidden
+
+
+class _Draft(nn.Module):
+    k = 7
+    taps = (0,)
+
+    def __init__(self):
+        super().__init__()
+        self.seen = []
+
+    def prompted(self, taps, input_ids, sampled):
+        self.seen.append(taps[:, 0])
+
+
+@pytest.mark.parametrize("draft", [False, True])
+def test_image_walk_splices_only_slots_even_across_chunk_boundaries(make_model, draft):
+    model = make_model(vision=True, draft={"method": "dspark"} if draft else None)
+    images = [torch.full((3, 41, 41), 5, dtype=torch.uint8), torch.full((3, 40, 80), 9, dtype=torch.uint8)]
+    modalities = ["image", "text", "image"]
+    out = model.process_prompt("compare", modalities, ["text"], {"image_inputs": images})
+    tensors, meta = out.new_input_tensors, out.metadata
+    step, _ = model.walk_plan("main", modalities, ["text"], tensors, meta)
+    assert step.walk == "prefill_vision" and step.walk in model.get_chunking_policies()["LLM"][0].walks
+    assert not tensors["image_inputs"]
+    assert meta["keyed_spans"]["kv_cache"]["main"] == 0
+    if draft:
+        assert meta["keyed_spans"]["draft_kv"]["main"] == 0
+        assert meta["state_layout"]["draft_kv"] == meta["state_layout"]["kv_cache"]
+    ids = tensors["text_inputs"][0]
+    a, b = meta[MEDIA_LAYOUT]["offset"]
+    assert ids[a - 1:a + 4].tolist() == [IMAGE_MARKER_ID] + [IMAGE_SLOT_ID] * 4
+    assert ids[b - 1:b + 2].tolist() == [IMAGE_MARKER_ID] + [IMAGE_SLOT_ID] * 2
+
+    info = SimpleNamespace(step_metadata=step.step_metadata, rid_handle=0)
+    encoder = VisionSubmodule(_Encoder())
+    inp = encoder.prepare_inputs(step.walk, info, tensors)
+    signals = encoder(step.walk, None, **encoder.preprocess(step.walk, None, [inp]))
+    target, drafter = _Target(), _Draft() if draft else None
+    node = LLMSubmodule(target, model.config, model.encoders, drafter=drafter, asynchronous=draft)
+    captures = {c.capture_graph_walk: c for c in node.get_accelerator_graph_configs(torch.device("cpu"))}
+    assert ("mixed" in captures) is not draft
+    assert node.MAX_BATCH_TOKENS in captures[step.walk].get_total_tokens(1)
+    node.next_position = lambda rid: 0
+    node.last_token_hidden = lambda engine, hidden: hidden[-1:]
+    node.sample_tokens = lambda engine, logits: logits.argmax(-1)
+    row = node.prepare_inputs(step.walk, info, {**signals, "text_inputs": [ids]})
+    # A chunk ending inside the first image, another containing the second, then a text-only tail.
+    for lo, hi in [(0, a + 2), (a + 2, b + 2), (b + 2, len(ids))]:
+        part = node.split_inputs(step.walk, info, row, lo, hi)
+        node.forward_batched(step.walk, None, **node.preprocess(step.walk, None, [part]))
+    expected = target.embed(ids).clone()
+    expected[a:a + 4] = 5
+    expected[b:b + 2] = 9
+    torch.testing.assert_close(torch.cat(target.seen), expected)
+    if draft:
+        torch.testing.assert_close(torch.cat(drafter.seen), expected)
+        # A drafter that doesn't explicitly support media keeps its startup check.
+        with pytest.raises(ValueError, match="text-only node"):
+            SampledTokenDecoder(target, model.config, model.encoders, drafter=drafter)
