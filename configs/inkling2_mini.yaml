@@ -4,10 +4,12 @@ model: "inkling2_mini"
 # ~8 GB. Each request also holds its convolution states (~3.8 MB a slot).
 max_seq_len: 32768
 node_groups:
-  - node_names: [LLM]
+  - node_names: [vision_encoder, LLM]
     ranks: [0]
 resources:
   kv_cache:
+    # the context a request is held to; the top-level max_seq_len alone leaves it at the checkpoint's 1M
+    max_seq_len: 32768
     max_num_pages: 320
   sconv:
     max_slots: 65

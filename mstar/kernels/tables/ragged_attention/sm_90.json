@@ -1,0 +1,23 @@
+{
+  "format": 2,
+  "op": "ragged_attention",
+  "entries": [
+    {
+      "dtype": "bfloat16",
+      "shape": {"head_dim": 64, "num_kv_heads": 16, "num_qo_heads": 16},
+      "provenance": {"device": "NVIDIA H100 80GB HBM3", "arch": "sm_90", "date": "2026-12-10", "harness": "python -m benchmark.kernels.sweep ragged_attention --dtype bfloat16 --shape num_qo_heads=16,num_kv_heads=16,head_dim=64 --buckets 256,1024,4096,8192,16384,32768", "torch": "2.12.1+cu130", "triton": "3.7.1", "mstar": "083ae440f", "note": "Inkling 2 Mini's vision tower (16 heads x 64): one segment per image, a food101 photo ~700 rows, a 12 MP photo ~30,700 (eager past the largest capture). Measured on an H100 and written for the architecture (sm_90), so an H200 uses it too, unmeasured there; re-sweep on an H200 to replace it. Rows: cudnn to 1024 rows, the default (flashinfer) above"},
+      "rows": {
+        "1024": {"impl": "cudnn"},
+        "*": {"impl": "flashinfer"}
+      },
+      "measured": {
+        "256": {"us": 9.62, "default_us": 13.02, "cudnn_us": 9.62, "flashinfer_fa2_us": 28.92, "flashinfer_cudnn_us": 24.51},
+        "1024": {"us": 35.73, "default_us": 43.32, "cudnn_us": 35.73, "flashinfer_fa2_us": 132.8, "flashinfer_cudnn_us": 84.37},
+        "4096": {"us": 408.37, "default_us": 408.37, "cudnn_us": 411.4, "flashinfer_fa2_us": 704.92, "flashinfer_cudnn_us": 708.93},
+        "8192": {"us": 1559.89, "default_us": 1559.89, "cudnn_us": 1565.65, "flashinfer_fa2_us": 2578.48, "flashinfer_cudnn_us": 2699.6},
+        "16384": {"us": 6008.64, "default_us": 6008.64, "cudnn_us": 6398.7, "flashinfer_fa2_us": 9642.62, "flashinfer_cudnn_us": 10615.28},
+        "32768": {"us": 24920.65, "default_us": 24920.65, "cudnn_us": 26638.77, "flashinfer_fa2_us": 37616.16, "flashinfer_cudnn_us": 42323.73}
+      }
+    }
+  ]
+}

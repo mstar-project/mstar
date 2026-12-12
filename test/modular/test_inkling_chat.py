@@ -313,3 +313,76 @@ def test_tool_choice_none_keeps_the_tools_out_of_the_prompt(tmp_path):
 
     req = _chat(messages=[{"role": "user", "content": "hi"}], tools=[WEATHER], tool_choice="none")
     assert "tools" not in ADAPTER_REGISTRY["inkling2_mini"].chat_to_request(req, tmp_path).model_kwargs
+
+
+def _png_url() -> str:
+    import base64
+    import io
+
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", (8, 8), (200, 30, 30)).save(buf, format="PNG")
+    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+
+
+def test_an_image_goes_to_the_template_as_its_placeholder_and_to_intake_as_a_file(tmp_path):
+    """Each image part becomes the empty item the template writes the image token for, in its place among the
+    turn's text, and its bytes a saved file: the data URL never reaches the template."""
+    from mstar.api_server.openai.adapters import ADAPTER_REGISTRY
+
+    req = _chat(messages=[{"role": "user", "content": [
+        {"type": "text", "text": "What is this?"},
+        {"type": "image_url", "image_url": {"url": _png_url()}},
+        {"type": "text", "text": "One word."},
+    ]}], tools=[WEATHER])
+    args = ADAPTER_REGISTRY["inkling2_mini"].chat_to_request(req, tmp_path)
+    assert args.model_kwargs["messages"] == [{"role": "user", "content": [
+        {"type": "text", "text": "What is this?"}, {"type": "image", "image": ""},
+        {"type": "text", "text": "One word."},
+    ]}]
+    assert len(args.file_paths["image"]) == 1 and args.input_modalities.count("image") == 1
+    # an image alone is a prompt too
+    alone = _chat(messages=[{"role": "user", "content": [{"type": "image_url", "image_url": {"url": _png_url()}}]}])
+    assert ADAPTER_REGISTRY["inkling2_mini"].chat_to_request(alone, tmp_path).model_kwargs["messages"][0][
+        "content"] == [{"type": "image", "image": ""}]
+
+
+def test_audio_is_refused_and_its_upload_removed(tmp_path):
+    import base64
+
+    from mstar.api_server.openai.adapters import ADAPTER_REGISTRY
+
+    wav = base64.b64encode(b"RIFF" + b"\0" * 40).decode()
+    req = _chat(messages=[{"role": "user", "content": [
+        {"type": "text", "text": "hi"}, {"type": "input_audio", "input_audio": {"data": wav, "format": "wav"}},
+    ]}])
+    with pytest.raises(ValueError, match="takes text and image only"):
+        ADAPTER_REGISTRY["inkling2_mini"].chat_to_request(req, tmp_path)
+    assert not any(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("body,error", [
+    ({"tools": [WEATHER], "tool_choice": "any"}, "tool_choice takes"),
+    ({"max_tokens": 0}, "at least 1"),
+    ({"reply_prefix": "x"}, "reply_prefix is not served"),
+])
+def test_a_chat_refused_after_its_image_is_saved_leaves_no_upload(tmp_path, body, error):
+    from mstar.api_server.openai.adapters import ADAPTER_REGISTRY
+
+    req = _chat(messages=[{"role": "user", "content": [{"type": "image_url", "image_url": {"url": _png_url()}}]}],
+                **body)
+    with pytest.raises(ValueError, match=error):
+        ADAPTER_REGISTRY["inkling2_mini"].chat_to_request(req, tmp_path)
+    assert not any(p.is_file() for p in tmp_path.rglob("*"))
+
+
+def test_an_image_outside_a_user_or_tool_turn_is_refused(tmp_path):
+    from mstar.api_server.openai.adapters import ADAPTER_REGISTRY
+
+    req = _chat(messages=[{"role": "user", "content": "hi"}, {"role": "assistant", "content": [
+        {"type": "image_url", "image_url": {"url": _png_url()}}]}, {"role": "user", "content": "and?"}])
+    with pytest.raises(ValueError, match="images go in user and tool turns; this chat has one in a turn of role "
+                                         "assistant"):
+        ADAPTER_REGISTRY["inkling2_mini"].chat_to_request(req, tmp_path)
+    assert not any(p.is_file() for p in tmp_path.rglob("*"))

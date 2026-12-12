@@ -15,13 +15,15 @@ from pathlib import Path
 
 from mstar.model.keys import KV_CACHE, SAMPLER
 
-__all__ = ["ATTN_FULL", "ATTN_SWA", "KV_CACHE", "SAMPLER", "SCONV", "Inkling2Config"]
+__all__ = ["ATTN_FULL", "ATTN_SWA", "KV_CACHE", "SAMPLER", "SCONV", "VISION_TOKENS", "Inkling2Config"]
 
 # the reads of the KV of the full-attention visits and of the sliding-window ones
 ATTN_FULL = "attn_full"
 ATTN_SWA = "attn_swa"
 # each visit's short-convolution states: key, value, after attention, after the MLP
 SCONV = "sconv"
+# the vision tower's k and v within a step, read under `mstar.model.keys.VISION_ATTN`
+VISION_TOKENS = "vision_tokens"
 
 
 # text_config fields that select an architecture variant, and the one the port implements: no bias on the query

@@ -46,6 +46,44 @@ def forced_prefix(name: str) -> str:
     return f'{MESSAGE_MODEL}{name}{TOOL_JSON}{{"name":{json.dumps(name, ensure_ascii=False)},"args":'
 
 
+
+def check_images(messages) -> None:
+    """Refuses an image outside a user or tool turn, in a part of another type than ``image_url`` or with no URL.
+    The chat template writes an image token for each, so the request would fail only once submitted."""
+    for m in messages:
+        role, content = (m.get("role"), m.get("content")) if isinstance(m, dict) else (m.role, m.content)
+        for part in content if isinstance(content, list) else ():
+            kind = part.get("type") if isinstance(part, dict) else None
+            if kind in ("image", "input_image"):
+                raise ValueError(f"images go in image_url parts; this chat has a part of type {kind}")
+            if kind != "image_url":
+                continue
+            if role not in ("user", "tool"):
+                raise ValueError(f"images go in user and tool turns; this chat has one in a turn of role {role}")
+            ref = part.get("image_url")
+            if not (isinstance(ref, dict) and ref.get("url")):
+                raise ValueError("an image_url part needs a url")
+
+
+def template_parts(message: dict) -> dict:
+    """A message with its content list as the chat template reads it: text parts as ``{"type", "text"}`` and
+    each image as the empty item the template writes the image token for (`multimodal.messages_from_parts`),
+    so a data URL never reaches the template; intake fills the token with the saved image, in order."""
+    content = message.get("content")
+    if not isinstance(content, list):
+        return message
+    parts = []
+    for part in content:
+        kind = part.get("type") if isinstance(part, dict) else None
+        if kind == "image_url":
+            parts.append({"type": "image", "image": ""})
+        elif kind == "text":
+            parts.append({"type": "text", "text": part.get("text") or ""})
+        else:
+            parts.append(part)
+    return {**message, "content": parts}
+
+
 class InklingReplyParser:
     """Splits a streamed Inkling reply into OpenAI deltas: ``reasoning_content``, ``content`` and
     ``tool_calls``. ``feed`` holds back text that may be the start of a marker; ``finish`` flushes the rest.
