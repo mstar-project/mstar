@@ -18,7 +18,7 @@ def _reset_varlen_dispatch():
     va._varlen_attention.reset()
     aiter_ragged.aiter_varlen_unavailable_reason.cache_clear()
     yield
-    fi_ragged._eager_wrapper.cache_clear()
+    fi_ragged._eager_slots.cache_clear()
     fi_ragged._eager_workspace.cache_clear()
     va._varlen_attention.reset()
     aiter_ragged.aiter_varlen_unavailable_reason.cache_clear()
@@ -75,7 +75,62 @@ class _CudaTensor(torch.Tensor):
         return True
 
 
-def test_bagel_vit_attend_cuda(monkeypatch):
+@pytest.fixture
+def plan_events(monkeypatch):
+    calls = []
+    stream = object()
+
+    class Event:
+        def record(self, current):
+            assert current is stream
+            calls.append(("record", self))
+
+        def synchronize(self):
+            calls.append(("wait", self))
+
+    monkeypatch.setattr(torch.cuda, "Event", Event)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: stream)
+    return calls
+
+
+def test_flashinfer_replans_only_after_its_schedule_copy(monkeypatch, plan_events):
+    class FlashInfer:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def plan(self, cu_q, *args, **kwargs):
+            self.split = cu_q[1].item()
+            plan_events.append(("plan", self))
+
+        def run(self, q, k, v):
+            return torch.full_like(q, self.split)
+
+    fake_fi = types.SimpleNamespace(BatchPrefillWithRaggedKVCacheWrapper=FlashInfer)
+    monkeypatch.setitem(sys.modules, "flashinfer", fake_fi)
+    q = torch.zeros(5, 2, 64, dtype=torch.bfloat16)
+
+    def run(split):
+        cu = torch.tensor([0, split, 5], dtype=torch.int32)
+        longest = max(split, 5 - split)
+        out = fi_ragged.flashinfer_varlen_attention(q, q, q, cu, cu, longest, longest)
+        assert torch.all(out == split)
+
+    for split in (2, 3, 2, 3):
+        run(split)
+    assert [action for action, _ in plan_events] == ["plan", "record", "plan", "record"]
+    first, copied_first, second, copied_second = (obj for _, obj in plan_events)
+    assert first is not second and copied_first is not copied_second
+
+    run(2)  # A hit on the older plan must not change which wrapper is replanned.
+    run(1)
+    run(4)
+    assert plan_events[4:] == [
+        ("wait", copied_first), ("plan", first), ("record", copied_first),
+        ("wait", copied_second), ("plan", second), ("record", copied_second),
+    ]
+
+
+def test_bagel_vit_attend_cuda(monkeypatch, plan_events):
     from mstar.model.bagel.components import vit_encoder
     from mstar.model.bagel.config import BagelViTConfig
 

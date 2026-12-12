@@ -1,6 +1,7 @@
 """Cacheless varlen attention through FlashInfer's ragged prefill wrapper."""
 
 import functools
+from dataclasses import dataclass
 
 import torch
 
@@ -32,15 +33,37 @@ def _eager_workspace(device: torch.device) -> Workspace:
     return Workspace(torch.empty(1 << 20, dtype=torch.uint8, device=device), "eager varlen")
 
 
+@dataclass(slots=True)
+class _EagerSlot:
+    wrapper: FlashInferPrefixedPrefillWrapper
+    copy_done: torch.cuda.Event | None = None
+
+    def plan(self, cu_q: torch.Tensor, cu_k: torch.Tensor, causal: bool) -> None:
+        # FlashInfer rewrites its pinned schedule on the host. With at most two
+        # served steps in flight the copy has already retired on slot reuse,
+        # but a direct caller can plan several layouts within one step.
+        if self.copy_done is None:
+            self.copy_done = torch.cuda.Event()
+        else:
+            self.copy_done.synchronize()
+        try:
+            self.wrapper.plan(cu_q, cu_k, causal)
+        finally:
+            self.copy_done.record(torch.cuda.current_stream(self.wrapper.device))
+
+
 @functools.cache
-def _eager_wrapper(
+def _eager_slots(
     device: torch.device, q_heads: int, kv_heads: int, head_dim: int, dtype: torch.dtype, scale: float | None,
-) -> FlashInferPrefixedPrefillWrapper:
+) -> list[_EagerSlot]:
     # The prefixed wrapper also handles self-attention when the layouts coincide.
-    return FlashInferPrefixedPrefillWrapper(
-        _eager_workspace(device), q_heads, kv_heads, head_dim,
-        device=device, q_data_type=dtype, sm_scale=scale, backend="auto",
-    )
+    return [
+        _EagerSlot(FlashInferPrefixedPrefillWrapper(
+            _eager_workspace(device), q_heads, kv_heads, head_dim,
+            device=device, q_data_type=dtype, sm_scale=scale, backend="auto",
+        ))
+        for _ in range(2)
+    ]
 
 
 @torch.library.custom_op("mstar::flashinfer_varlen_attention", mutates_args=())
@@ -70,9 +93,17 @@ def flashinfer_varlen_attention(
     # StepExecutor submits forwards serially on one GPU thread. BAGEL has no
     # side-stream walks, so the same stream orders all uses of the shared
     # workspace. The pre-plan thread never calls this eager op.
-    wrapper = _eager_wrapper(q.device, q.shape[1], k.shape[1], q.shape[2], q.dtype, softmax_scale)
-    wrapper.plan(cu_seqlens_q, cu_seqlens_k, causal)
-    return wrapper.run(q, k, v).contiguous()
+    slots = _eager_slots(q.device, q.shape[1], k.shape[1], q.shape[2], q.dtype, softmax_scale)
+    layout = _RaggedPrefillBase._layout_key(cu_seqlens_q, cu_seqlens_k, causal)
+    for slot in slots:
+        if slot.wrapper._planned_layout == layout:
+            break
+    else:
+        # Only a plan writes the schedule. A cache hit leaves the order alone.
+        slots.reverse()
+        slot = slots[0]
+        slot.plan(cu_seqlens_q, cu_seqlens_k, causal)
+    return slot.wrapper.run(q, k, v).contiguous()
 
 
 @flashinfer_varlen_attention.register_fake
