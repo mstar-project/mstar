@@ -69,7 +69,6 @@ from mstar.engine.state.analysis import state_declaration_problems
 from mstar.engine.state.calls import causal_conv
 from mstar.model.base import (
     LabelLayout,
-    ProcessPromptOutput,
     enabled_resources,
     serving_resources,
 )
@@ -78,10 +77,10 @@ from mstar.model.command_a_plus.command_a_plus_model import CommandAPlusModel
 from mstar.model.command_a_plus.submodules import CommandAPlusLLMSubmodule
 from mstar.model.components.block_loop_encoder import VISION_BLOCK_LOOP
 from mstar.model.components.request_kwargs import sampler_capabilities
-from mstar.model.components.sampled_token_decoder import DeclaredTokenDecoder
+from mstar.model.components.sampled_token_decoder import SampledTokenDecoder
 from mstar.model.keys import MIXED, PREFILL_TEXT, ROPE
-from mstar.model.multimodal import media_walk_names, vision_encoder
-from mstar.model.multimodal_decoder import DeclaredDecoderModel, MultimodalDecoderModel
+from mstar.model.multimodal import MediaPads, media_walk_names, vision_encoder
+from mstar.model.multimodal_decoder import MediaPrompt, MultimodalDecoderModel
 from mstar.model.muse import config as muse_config
 from mstar.model.muse.components.vision import MuseGlimmerVisionModel
 from mstar.model.muse.config import MuseGlimmerConfig, MuseGlimmerVisionConfig
@@ -378,10 +377,6 @@ def test_qwen3_5_refuses_a_shape_that_cant_run(overrides, where):
         _qwen3_5(**{**QWEN3_5["9B"], **overrides}).declare_state()
 
 
-def test_qwen3_5_writes_no_spec_by_hand():
-    assert _qwen3_5(**QWEN3_5["9B"]).get_node_resources() == []
-
-
 # The tower of Qwen/Qwen3.5-9B's `config.json`
 _VISION = dict(
     depth=27, hidden_size=1152, intermediate_size=4304, num_heads=16, in_channels=3, patch_size=16,
@@ -632,25 +627,26 @@ def test_qwen3_5_hands_on_the_scaffolds_keyed_spans(monkeypatch):
         Span("ids", "prefill_vision", 2, 2, "text_inputs"),
     )
     scaffold = LabelLayout(spans=spans, growth=(("decode_loop", 1),), keyed_spans=0)
-    monkeypatch.setattr(
-        MultimodalDecoderModel, "process_prompt",
-        lambda *args, **kwargs: ProcessPromptOutput({}, {"kv_layout": {KV_CACHE: {"main": scaffold}}}),
-    )
+    _lay_out(monkeypatch, scaffold)
     model = _qwen3_5(**QWEN3_5["9B"])
     metadata = model.process_prompt("hello", ["text", "image"], ["text"]).metadata
     converted = kv_layouts(model.declare_state(), metadata["state_layout"], metadata.get("keyed_spans", {}))
     assert converted == {KV_CACHE: {"main": scaffold}}, "the leading text span would be keyed"
 
 
+def _lay_out(monkeypatch, scaffold: LabelLayout) -> None:
+    """The scaffold takes a three-token prompt without intake and lays it out as ``scaffold``."""
+    pads = MediaPads(torch.arange(3), [], [], [], [])
+    monkeypatch.setattr(MultimodalDecoderModel, "intake", lambda self, *args, **kwargs: MediaPrompt(pads, {}))
+    monkeypatch.setattr(MultimodalDecoderModel, "kv_layout", lambda self, layout, n: {KV_CACHE: {"main": scaffold}})
+
+
 @pytest.mark.parametrize("keyed", [None, 0], ids=["text", "media"])
-def test_a_decoder_model_on_the_contract_returns_its_layout_under_state_layout(monkeypatch, keyed):
+def test_a_decoder_model_returns_its_layout_under_state_layout(monkeypatch, keyed):
     span = Span("ids", "prefill_text", 3, 3, "text_inputs")
     scaffold = LabelLayout(spans=(span,), growth=(("decode_loop", 1),), scratch=2, keyed_spans=keyed)
-    monkeypatch.setattr(
-        MultimodalDecoderModel, "process_prompt",
-        lambda *args, **kwargs: ProcessPromptOutput({}, {"kv_layout": {KV_CACHE: {"main": scaffold}}}),
-    )
-    metadata = object.__new__(DeclaredDecoderModel).process_prompt("hello", ["text"], ["text"]).metadata
+    _lay_out(monkeypatch, scaffold)
+    metadata = object.__new__(MultimodalDecoderModel).process_prompt("hello", ["text"], ["text"]).metadata
     assert metadata["state_layout"] == {
         KV_CACHE: {"main": Layout(spans=(span,), growth=(("decode_loop", 1),), scratch=2)},
     }, "the scaffold's layout would reach the data worker changed"
@@ -877,7 +873,7 @@ def test_a_qwen3_5_step_counts_the_scaffolds_draw_through_its_handle():
 
 
 def test_the_handle_path_binds_and_steps_the_array_its_class_names():
-    class _Node(DeclaredTokenDecoder):
+    class _Node(SampledTokenDecoder):
         KV_CACHE = "kv"
 
     node = _Node(None, SimpleNamespace(stop_token_ids=frozenset()))
@@ -982,10 +978,6 @@ def test_command_a_plus_global_read_lists_the_layers_outside_the_window(tmp_path
     assert kv.reads[_LOCAL_ATTN].layers | kv.reads[_GLOBAL_ATTN].layers == kv.layers, "a layer with no read"
 
 
-def test_command_a_plus_writes_no_spec_by_hand(tmp_path):
-    assert _command_a_plus(tmp_path).get_node_resources() == []
-
-
 def test_command_a_plus_passes_a_shorter_max_seq_len_to_the_array(tmp_path):
     model = _command_a_plus(tmp_path, max_seq_len=32)
     assert model.declare_state()[0].max_len == 32
@@ -1055,8 +1047,7 @@ class _StubMasters:
 
 def test_a_node_given_a_loop_back_by_step_repeats_reads_its_token_through_the_samplers_handle(tmp_path):
     """Command A+ reads the routed token until a deployment's ``step_repeats:`` gives its decode walk a loop-back.
-    Its decode step then reads each row's token through the sampler's handle, where `SampledTokenDecoder` reads it
-    off the engine's inputs."""
+    Its decode step then reads each row's token through the sampler's handle, not off the engine's inputs."""
     model = _command_a_plus(tmp_path)
     node = _bind(CommandAPlusLLMSubmodule(torch.nn.Module(), model.config, (model.image_encoder,)), model)
     masters = _StubMasters({3: 41, 5: 43})
@@ -1152,19 +1143,15 @@ def test_ripple_refuses_query_heads_off_its_kv_heads():
         _ripple(num_attention_heads=6, num_key_value_heads=4).declare_state()
 
 
-def test_ripple_writes_no_spec_by_hand():
-    assert _ripple().get_node_resources() == []
-
-
 def test_ripple_declarations_have_no_problems():
     assert state_declaration_problems(_ripple()) == []
 
 
-def test_ripple_request_settings_convert_to_the_hand_written_ones():
+def test_ripple_request_settings_equal_the_hand_written_config():
     model = _ripple()
     kwargs = {"temperature": 0.5, "top_p": 0.9}
     converted = sampling_configs(model.get_request_resource_configs([], [], kwargs), model.declare_state())
-    assert converted == MultimodalDecoderModel.get_request_resource_configs(model, [], [], kwargs)
+    assert converted == {SAMPLER: SamplingReqConfig(temperature=0.5, top_p=0.9)}
 
 
 def _ripple_reference_step(rids, inputs, prefill_tokens) -> SubmoduleStep:
@@ -1291,19 +1278,15 @@ def test_muse_refuses_query_heads_off_its_kv_heads():
         _muse(num_attention_heads=6, num_key_value_heads=4).declare_state()
 
 
-def test_muse_writes_no_spec_by_hand():
-    assert _muse().get_node_resources() == []
-
-
 def test_muse_declarations_have_no_problems():
     assert state_declaration_problems(_muse()) == []
 
 
-def test_muse_request_settings_convert_to_the_hand_written_ones():
+def test_muse_request_settings_equal_the_hand_written_config():
     model = _muse()
     kwargs = {"temperature": 0.5, "top_p": 0.9}
     converted = sampling_configs(model.get_request_resource_configs([], [], kwargs), model.declare_state())
-    assert converted == MultimodalDecoderModel.get_request_resource_configs(model, [], [], kwargs)
+    assert converted == {SAMPLER: SamplingReqConfig(temperature=0.5, top_p=0.9)}
 
 
 def _muse_reference_step(rids, inputs, prefill_tokens, advance) -> SubmoduleStep:

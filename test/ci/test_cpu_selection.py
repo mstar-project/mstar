@@ -197,6 +197,22 @@ RETIRED = {
         "tested the send stage's stream-consumption report, dropped with stream_tokens_consumed"
     ),
     "test/modular/test_kv_decode_plan_cache.py": "tested the KV decode-plan cache, deleted with it",
+    "test/modular/test_per_request_state.py": "tested PerRequestState, deleted with it",
+    "test/modular/test_body_limit.py": (
+        "tested the retired Python HTTP frontend (covered by mstar-server and test/rust)"
+    ),
+    "test/modular/test_images_n_cap.py": (
+        "tested the retired Python HTTP frontend (covered by mstar-server and test/rust)"
+    ),
+    "test/modular/test_images_n_release.py": (
+        "tested the retired Python HTTP frontend (covered by test/rust/test_rust_release.py)"
+    ),
+    "test/modular/test_openai_realtime.py": (
+        "tested the retired Python HTTP frontend (covered by test/rust/test_rust_realtime*.py)"
+    ),
+    "test/modular/test_transcription_utf8.py": (
+        "migrated to test/rust/test_rust_transcription_utf8.py on mstar-server"
+    ),
 }
 
 

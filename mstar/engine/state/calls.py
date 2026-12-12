@@ -27,6 +27,7 @@ from mstar.engine.state.contract import (
     Reached,
     Sampler,
     SeqShard,
+    ShortConv,
     read_layers,
 )
 from mstar.engine.verify_cut import SpecCounts
@@ -498,6 +499,15 @@ class ArrayHandle(StepHandle):
         resource that runs it and the fields' views, in the order of ``kind.writes``."""
         raise self._unsupported(f"an update of type {kind.__name__}")
 
+    def _row_slots(self) -> tuple[torch.Tensor, int]:
+        raise self._unsupported("row_slots")
+
+    def _snapshot_rows(self) -> torch.Tensor | None:
+        raise self._unsupported("snapshot_rows")
+
+    def _read_rows(self, read: str) -> tuple[torch.Tensor, torch.Tensor]:
+        raise self._unsupported("read_rows")
+
     def _openable(self) -> int:
         raise self._unsupported("openable")
 
@@ -668,6 +678,41 @@ def mamba2(
     head_dim), ``dt`` (tokens, heads) before its bias and softplus, and ``b`` and ``c`` (tokens, groups, state_size)."""
     run, (ssm,) = h._update(Mamba2, h._layer_id(layer))
     return run.run(x, dt, b, c, ssm_layer=ssm, a_log=a_log, d=d, dt_bias=dt_bias, label=h.label)
+
+
+@torch.compiler.disable
+def short_conv(h: ArrayHandle, layer: int | torch.Tensor) -> torch.Tensor:
+    """The declared `ShortConv`'s ``conv`` block of ``layer``, (slots, heads, ring, width), which the caller's kernels
+    read and write in place at each row's slot (`row_slots`)."""
+    _, (conv,) = h._update(ShortConv, h._layer_id(layer))
+    return conv
+
+
+@torch.compiler.disable
+def row_slots(h: ArrayHandle) -> tuple[torch.Tensor, int]:
+    """Each row's slot in the blocks `short_conv` returns, (rows,) int32 on the device in the step's row order, and the
+    sink, the slot every row that pads the step holds. No real row holds the sink, so a kernel may write scratch
+    there."""
+    return h._row_slots()
+
+
+@torch.compiler.disable
+def snapshot_rows(h: ArrayHandle) -> torch.Tensor | None:
+    """The prefix snapshots this step's rows keep, which the caller's kernels write as they write the blocks
+    `short_conv` returns: (n, 3) int32 on the device, each a row, the tokens into the row the snapshot ends after, and
+    the slot that takes the row's entry as it stands there (its last ``kernel - 1`` inputs, each at its position's
+    entry), at most two a row. The rest hold (0, 0, the sink), whose writes nothing reads. Under a graph lease the
+    capture's buffer, which each replay's plan refills. None while the engine keeps no prefix cache over the Value."""
+    return h._snapshot_rows()
+
+
+@torch.compiler.disable
+def read_rows(h: ArrayHandle, read: str) -> tuple[torch.Tensor, torch.Tensor]:
+    """The rows this step's read ``read`` attends, as its kernel attends them: the query offsets ``cu_seqlens_q``
+    (rows + 1,) and each row's key count, this step's tokens included (rows,), int32 on the device, for a model that
+    writes a read argument laid out by row (`Attend.position_bias`). Under a graph lease they are the capture's
+    buffers, which each replay's plan refills."""
+    return h._read_rows(read)
 
 
 def scatter(h: ShardHandle, *xs: torch.Tensor | None, dim: int | None = None):

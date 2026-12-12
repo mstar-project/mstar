@@ -287,25 +287,35 @@ def test_a_step_is_ordered_after_every_plan_streams_pre_plans(monkeypatch) -> No
     assert waits == ["e1", "e2"]
 
 
-def test_an_inline_plan_waits_on_pre_plans_before_the_resident_stage_copies() -> None:
+@pytest.mark.parametrize("raiser", ["runner", "forward"])
+def test_an_inline_plan_waits_on_pre_plans_before_the_resident_stage_copies(raiser) -> None:
     # the resident stage copies into the bucket's cells and slots, which a
-    # dropped pre-plan may still be copying into on its plan stream
+    # dropped pre-plan may still be copying into on its plan stream; a raise
+    # after it, in the plan or the forward, fails the resident plan, whose rows the device may not hold
     from mstar.engine.resources.step import BucketKey, SlotLease, StepContext, SubmoduleStep
 
     calls = []
 
-    def plan(step, phase):
-        calls.append("runner")
-        raise NotImplementedError("reached plan")
+    def reached(name):
+        def call(*args):
+            calls.append(name)
+            if name == raiser:
+                raise NotImplementedError(f"reached {name}")
+        return call
 
-    engine = make_engine(_runner=SimpleNamespace(plan=plan), _order_after_pre_plans=lambda: calls.append("wait"))
+    def resident_plan(step, ctx):
+        calls.append("resident")
+        ctx.resident_plan = "plan"
+
+    engine = make_engine(_runner=SimpleNamespace(plan=reached("runner")), _forward_and_commit=reached("forward"),
+                         _order_after_pre_plans=lambda: calls.append("wait"))
     lease = SlotLease(slot=0, bucket=BucketKey("decode", 1, 1))
     ctx = StepContext(request_ids=[1], graph_walk="decode", slot=0, capture=False, slot_lease=lease)
-    ctx.resident = SimpleNamespace(plan=lambda step, ctx: calls.append("resident"))
+    ctx.resident = SimpleNamespace(plan=resident_plan, fail=lambda plan: calls.append(f"fail {plan}"))
     mgmt = make_mgmt()
-    with pytest.raises(NotImplementedError, match="reached plan"):
+    with pytest.raises(NotImplementedError, match=f"reached {raiser}"):
         engine._drive_step(
             SimpleNamespace(node_name="LLM", preplan_event=None), mgmt, [1], [], {},
             ctx, lease, True, SubmoduleStep(steps={}, cg_key_info=None), False,
         )
-    assert calls == ["wait", "resident", "runner"]
+    assert calls == ["wait", "resident", "runner", "forward"][:3 + (raiser == "forward")] + ["fail plan"]

@@ -905,7 +905,7 @@ def _qwen3_tts(name, model_kwargs, tmp_path, monkeypatch):
     kind, size = _QWEN3_TTS_VARIANTS[name]
     return _bare(
         Qwen3TTSModel, config=Qwen3TTSModelConfig(tts_model_type=kind, tts_model_size=size),
-        # get_node_resources sizes the codec state pool in this dtype
+        # the declaration sizes the codec state pool in this dtype
         codec_dtype=codec_dtype(model_kwargs.get("codec_dtype", "float32")),
     )
 

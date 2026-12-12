@@ -21,7 +21,7 @@ sys.path.insert(0, ".")
 from mstar.engine.resources.kv import manager as manager_mod  # noqa: E402
 from mstar.engine.resources.kv.config import KVReqConfig, KVStep, PagedKVConfig  # noqa: E402
 from mstar.engine.resources.kv.manager import KVManager  # noqa: E402
-from mstar.engine.resources.resident import TRASH_SLOT, ResidentPlanner  # noqa: E402
+from mstar.engine.resources.resident import TRASH_SLOT, ResidentPlanner, scatter_cells  # noqa: E402
 from mstar.engine.resources.sampler import resident as sampler_resident  # noqa: E402
 from mstar.engine.resources.sampler import utils as sampler_utils  # noqa: E402
 from mstar.engine.resources.sampler.config import SamplerStep, SamplingReqConfig  # noqa: E402
@@ -211,7 +211,10 @@ class _Node:
         ids = self.sampler.loopback_tokens(list(padded))
         if self.planner is not None:
             self.planner.flush(ctx.resident_plan)
-            # what the capture recorded: each owner's gathers (the sampler's cells), the sample
+            # what the capture recorded: the planner's scatter of the step's single cells, where a KV pool gave the
+            # capture one, then each owner's gathers (the sampler's cells), the sample
+            if self.planner._length_keys:
+                scatter_cells(self.planner.store, rec.buffers.cells)
             for owner in self.planner._owners:
                 if owner is self.sampler:
                     self.sampler._cells.gather(rec)
@@ -281,8 +284,8 @@ def test_a_config_update_rewrites_its_row_and_the_next_sample_reads_it(drawn, in
     node.bufs.update_request_config(2, new)
     drawn.clear()
     s = node.decode([1, 2])
-    # the one row, written whole by the step after the update
-    assert s.ctx.resident_plan.taken == {2}
+    # the one row, compared with the host by the step after the update
+    assert s.ctx.resident_plan.synced == {2}
     assert drawn[-1][0][0] == pytest.approx(0.5)
     assert drawn[-1][1][:4] == (pytest.approx(0.3), 5, pytest.approx(0.8), 9)
     # and no config version restages a resident step's scalars

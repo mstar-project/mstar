@@ -48,11 +48,12 @@ Each model has an extra that installs what it needs. You'll find it in the **Ext
 - `metrics`: Prometheus metrics
 - `vad`: server-side turn detection for live audio
 - `audio`: compressed audio formats
+- `humming`: Inkling 2's experts on Hopper GPUs, for a CUDA 13 PyTorch ([CUDA 12](#humming-cuda12))
 
 The `all` extra doesn't include every model's dependencies, so install the extra for the model you serve.
 
 <Accordion title="PyTorch and Python versions">
-M\* works with PyTorch 2.10 to 2.12, and the `asr` extra pins PyTorch 2.10. On PyTorch 2.10, install torchvision and torchaudio from the same PyTorch wheel index, then run `uv pip install "torchcodec==0.10.*"` for media decoding.
+M\* works with PyTorch 2.14, whose CUDA builds are for CUDA 12.6, 13.0 and 13.2. Only the CUDA 13 builds run on Blackwell GPUs, which takes an r580 or newer driver. Earlier PyTorch versions bring Triton 3.7.1, which miscompiles some one- and two-warp kernels. PyTorch 2.15 drops the CUDA 12.6 and 13.0 builds, and M\* doesn't support it yet. Media decoding needs torchcodec 0.12 or newer. torchcodec doesn't declare which PyTorch it needs: each release before 0.12 was built for one PyTorch version and fails to load beside any other, while 0.12 and later build against PyTorch's stable ABI and load beside 2.11 and anything newer. torchcodec 1.0 has CUDA 13 builds only, so a CUDA 12 install gets 0.17, the newest on PyTorch's CUDA 12 index.
 
 Two models depend on the Python version. Kokoro turns text into phonemes with a package that needs Python 3.12, so on 3.13 and later it only accepts phonemes from the caller. Waypoint runs on Python 3.14 without `tensordict`, which only its parity tests use.
 
@@ -67,30 +68,59 @@ Two models depend on the Python version. Kokoro turns text into phonemes with a 
 
 ### Packages the extras can't install {#manual-installs}
 
-Four models need a package that their extra can't pull in. Install it after the extra:
+Five models need a package that their extra can't pull in. Install it after the extra:
 
 - [OmniVoice](/models/omnivoice#serve): `uv pip install "git+https://github.com/k2-fsa/OmniVoice.git"`
 - [Qwen3-TTS](/models/qwen3-tts#serve): `uv pip install --no-deps "qwen-tts==0.1.1"`
 - [LingBot-World](/models/lingbot-world#lingbot-install): FlashAttention, for `reference_numerics: true`
 - [Waypoint](/models/waypoint#waypoint-install): a pinned TAEHV decoder, and FlashAttention-4 if you want it
+- [Inkling 2](/models/inkling2#serve) on NVIDIA SM100 and SM103 (B200, B300): tml-fa4, see [below](#tml-fa4)
 
 BAGEL's vision encoder uses FlashAttention when it's installed and PyTorch's SDPA when it isn't. If FlashAttention won't install or import, see [FlashAttention](#flash-attention) below.
 
 ### FlashAttention-3 for verify steps {#flash-attn-3-verify-steps-sm90}
 
-A verify step checks drafted tokens in speculative decoding ([verify steps](/contributing/state-contract#verify-steps)). On an NVIDIA SM90 GPU, a verify step runs on FlashAttention-3's paged kernel when the `flash_attn_3` wheel is installed, and on FlashInfer when it isn't. No extra installs the wheel. `fa3-fwd`, which `.[cosmos3]` and `.[all]` install, is built without paged KV, so it can't run verify steps. This holds for a causal read and for a [`DraftBlock`](/contributing/state-contract#draft-block) read, whose hidden keys FlashInfer's host plan cuts first.
+A [verify step](/contributing/state-contract#verify-steps) checks drafted tokens in speculative decoding. On NVIDIA SM90, the FlashInfer backend uses FlashAttention-3's paged kernel for causal reads and [`DraftBlock` reads that hide keys](/contributing/state-contract#draft-block) when the `flash_attn_3` wheel is installed and the kernel fits. Otherwise it uses FlashInfer's paged kernels. No extra installs the wheel. `fa3-fwd`, which `.[cosmos3]` and `.[all]` install, is built without paged KV.
+
+A fixed block whose queries see the same keys and hide none needs no FlashAttention-3 wheel. With `verify_backend: auto`, captured blocks can use [vLLM's block kernel](/contributing/state-contract#draft-block) on NVIDIA GPUs, including SM100 and SM103.
 
 PyTorch's package index hosts the wheel, one build per CUDA version. Install the build for the CUDA version of your PyTorch (`torch.version.cuda`), not your driver's, because a build for another CUDA version fails to import. `--reinstall-package` replaces a build for another CUDA version that is already installed.
 
 ```bash
-CU=cu$(python -c "import torch; print(torch.version.cuda.replace('.', ''))")   # e.g. cu129
+CU=cu$(python -c "import torch; print(torch.version.cuda.replace('.', ''))")   # e.g. cu130
 uv pip install --no-deps --reinstall-package flash-attn-3 flash_attn_3==3.0.1 \
   --index-url https://download.pytorch.org/whl/$CU
 python -c "from flash_attn_3.flash_attn_interface import flash_attn_with_kvcache"
 ```
 
 <Accordion title="When verify steps run on FlashInfer instead">
-FlashAttention-3 runs a pool's verify steps only when the verify span is at most 8 (7 draft tokens), the verify span times the GQA group (query heads per KV head on a rank) is at most 128, and the pool has no `sm_scale` and isn't context-parallel. Otherwise verify steps run on FlashInfer, and startup logs why, as a warning on Hopper. The attention resource's `verify_backend` key picks the kernel: `auto`, the default, as above, `flashinfer` always, or `fa3`, which fails at startup where it can't run.
+FlashAttention-3 requires a verify span of at most 8 (7 draft tokens). The span times the GQA group (query heads per KV head on a rank) must be at most 128. The read must have no sliding window or `sm_scale`, and the pool can't be context-parallel. When a causal read or a block hiding keys falls back to FlashInfer, startup logs why, as a warning on Hopper.
+
+The attention resource's `verify_backend` defaults to `auto`. Set it to `flashinfer` to keep verify steps on FlashInfer, including trtllm-gen where it fits. Set it to `fa3` to fail at startup if FlashAttention-3 can't run the read.
+</Accordion>
+
+### tml-fa4 for relative-bias prompt steps {#tml-fa4}
+
+Inkling 2's attention adds a learned bias per distance and a sink per query, which runs on M*'s `rel_bias` backend, on vLLM's kernels for Inkling 2. On an NVIDIA SM100 or SM103 GPU its prompt steps run on tml-fa4, the FlashAttention-4 fork that vLLM prefills Inkling 2 with; on other NVIDIA GPUs they run on vLLM's Triton kernel, as in vLLM. No extra installs tml-fa4, since it is not on PyPI. Install it at the commit vLLM builds:
+
+```bash
+uv pip install --no-deps "quack-kernels==0.6.5" \
+  "flash-attn-4-forward @ git+https://github.com/vllm-project/tml-fa4@2133206ae50288d266dd2b82edfc7cf0cca01006"
+python -c "from flash_attn.cute.interface import _flash_attn_fwd"
+```
+
+On those GPUs the server refuses to start without it. tml-fa4 installs as `flash_attn.cute`, as upstream FlashAttention-4 does for [Waypoint](/models/waypoint#waypoint-install), so one environment holds one of them.
+
+<Accordion title="Running prompt steps on the Triton kernel instead">
+The attention resource's `prefill_backend` key picks the kernel: `auto`, the default, as above, `triton` for vLLM's Triton kernel on any NVIDIA GPU, or `fa4`, which fails at startup where it can't run. Startup logs the kernel each attention's prompt steps run on. Set it on both of Inkling 2's attentions:
+
+```yaml
+resources:
+  attn_full:
+    prefill_backend: triton
+  attn_swa:
+    prefill_backend: triton
+```
 </Accordion>
 
 ## Build from source {#install-from-source}
@@ -138,18 +168,20 @@ Without the extension, the Python tests of the Rust integration are skipped.
 
 ## Install on AMD ROCm {#rocm-flashinfer}
 
-The [AMD backend](/hardware#amd) is still being built, so use current main in a working ROCm PyTorch environment. It needs two AMD packages: AITER (`amd-aiter`), and AMD's fork of FlashInfer, which autoregressive models use for RMSNorm, RoPE and sampling. NVIDIA's FlashInfer and AMD's fork both install as `flashinfer`, so keep NVIDIA's out when you install a model extra:
+The [AMD backend](/hardware#amd) is still being built. Use current main in a ROCm environment with compatible builds of `torch`, `torchvision` and `torchaudio` installed. M* uses AITER (`amd-aiter`) and AMD's fork of FlashInfer for ROCm. NVIDIA's FlashInfer and AMD's fork both install as `flashinfer`, so keep NVIDIA's out when you install a model extra.
 
 ```bash
 # From the M* source checkout, in the ROCm environment
 printf '%s\n' 'flashinfer-python; sys_platform == "never"' > rocm-overrides.txt
-uv pip install --overrides rocm-overrides.txt -e '.[bagel]'
+uv pip list --format freeze | grep -E '^(torch|torchvision|torchaudio)==' >> rocm-overrides.txt
+test "$(grep -c '^torch.*==' rocm-overrides.txt)" -eq 3 &&
+  uv pip install --overrides rocm-overrides.txt -e '.[bagel]'
 git clone --branch 'v0.6.18+amd.2' https://github.com/ROCm/flashinfer.git amd-flashinfer
 SETUPTOOLS_SCM_PRETEND_VERSION_FOR_AMD_FLASHINFER=0.6.18+amd.2 uv pip install ./amd-flashinfer
 python -c 'import aiter; import flashinfer.rocm'
 ```
 
-Then build the two [Rust components](#install-from-source) in the same environment. Pass the overrides file again whenever you change extras. The AMD fork compiles its HIP kernels with `hipcc` the first time they run, and caches them in `~/.cache/flashinfer`.
+The overrides keep all three installed versions, including builds installed from local wheels. Without them, M\*'s PyTorch 2.14 floor can replace ROCm PyTorch with PyPI's CUDA build. The AMD kernel tables were tuned on PyTorch 2.12.1 with ROCm 7.2. Then build the two [Rust components](#install-from-source) in the same environment. Pass the overrides file again whenever you change extras. The AMD fork compiles its HIP kernels with `hipcc` the first time they run, and caches them in `~/.cache/flashinfer`.
 
 <Accordion title="Which attention steps need AMD FlashInfer">
 AITER runs paged, cross and ragged attention for the cases it supports. AMD FlashInfer is needed for power-of-two page sizes up to 64, windowed or scaled paged attention, context parallelism and sequence-parallel split steps. Non-causal multi-query paged steps and block-causal ragged attention may need it too. If they do, you'll see it at warmup or on the first request that uses them.
@@ -196,13 +228,15 @@ python -c 'import torch; print(torch.__version__, torch.version.cuda)'
 nvcc --version
 ```
 
-The usual cause is `--torch-backend=auto`, which picks PyTorch by driver. A driver that supports CUDA 13 gets a CUDA 13 PyTorch, even when `nvcc` reports 12.9. PyPI's PyTorch 2.12 wheel is a [CUDA 13.0 build](https://dev-discuss.pytorch.org/t/introducing-cuda-13-2-and-deprecating-cuda-12-8-release-2-12/3337) too. Reinstall into a fresh environment and name the backend, for example `uv pip install --torch-backend=cu129 'mstar-ai[bagel]'`. If you have more than one toolkit, set `CUDA_HOME` to the one that matches.
+The usual cause is `--torch-backend=auto`, which picks PyTorch by driver. A driver that supports CUDA 13 gets a CUDA 13 PyTorch, even when `nvcc` reports 12.9. PyPI's PyTorch 2.14 wheel is a CUDA 13.0 build too. Install a CUDA 13 toolkit, or, on a GPU older than Blackwell, reinstall into a fresh environment with PyTorch's CUDA 12 build: `uv pip install --torch-backend=cu126 'mstar-ai[bagel]'`. If you have more than one toolkit, set `CUDA_HOME` to the one that matches.
+
+FlashInfer's kernels compile on first use too. `flashinfer download-kernels` installs prebuilt ones for your FlashInfer and CUDA versions, which skips most of those builds. They come as the `flashinfer-cubin` and `flashinfer-jit-cache` wheels. PyPI has no `flashinfer-jit-cache`, and no `flashinfer-cubin` for FlashInfer 0.7.
 </Accordion>
 
 <Accordion title="FlashAttention won't install or import" id="flash-attention">
-A FlashAttention wheel has to match your Python, PyTorch, CUDA version and platform. An undefined-symbol error at import usually means the wheel was built for another PyTorch or CUDA. On PyTorch 2.10 with CUDA 13, install the matching wheel [by its direct URL](/models/lingbot-world#lingbot-install), because `--find-links` can pick a CUDA 13 build on a CUDA 12 system.
+A FlashAttention wheel has to match your Python, PyTorch, CUDA version and platform. An undefined-symbol error at import usually means the wheel was built for another PyTorch or CUDA. FlashAttention publishes no wheel for PyTorch 2.11 or later, so build it from source.
 
-To build it from source on Hopper, build against your local PyTorch and for Hopper only. With CUDA 12.8 or newer, 2.8.3 [also builds the Blackwell targets](https://github.com/Dao-AILab/flash-attention/blob/v2.8.3/setup.py#L186-L191) by default, and their backward kernels [can crash nvcc](https://github.com/Dao-AILab/flash-attention/issues/2361):
+To build it on Hopper, build against your local PyTorch and for Hopper only. With CUDA 12.8 or newer, 2.8.3 [also builds the Blackwell targets](https://github.com/Dao-AILab/flash-attention/blob/v2.8.3/setup.py#L186-L191) by default, and their backward kernels [can crash nvcc](https://github.com/Dao-AILab/flash-attention/issues/2361):
 
 ```bash
 uv pip install psutil
@@ -226,6 +260,15 @@ The TCP and RDMA transports use Mooncake, and model extras install its CUDA 12 b
 ```bash
 uv pip uninstall mooncake-transfer-engine
 uv pip install --reinstall --no-deps mooncake-transfer-engine-cuda13
+```
+</Accordion>
+
+<a id="humming-cuda12"></a>
+<Accordion title="Humming on a CUDA 12 PyTorch">
+The `humming` extra installs Humming's CUDA 13 build, which needs a CUDA 13 PyTorch, 2.11 or newer, and brings the CUDA 13 compiler libraries its kernels build with. With a CUDA 12 PyTorch, install Humming's CUDA 12 build instead of the extra:
+
+```bash
+uv pip install 'mstar-ai[qwen3]' 'humming-kernels[cu12]==0.1.20'
 ```
 </Accordion>
 </AccordionGroup>

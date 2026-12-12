@@ -59,7 +59,7 @@ from mstar.engine.resources.context_parallel import (
 )
 from mstar.engine.resources.convenience import AttentionCallable
 from mstar.engine.resources.kv import manager as manager_mod
-from mstar.engine.resources.kv.cache import KVCache, _kv_scatter_nhd_eager
+from mstar.engine.resources.kv.cache import KVCache, _kv_scatter_eager, kv_planes
 from mstar.engine.resources.kv.config import KVLayout, KVReqConfig, KVSpec, KVStep, PagedKVConfig
 from mstar.engine.resources.kv.manager import KVManager
 from mstar.engine.resources.kv.plan import SINK_PAGE, KVPlanOutput, KVPlanOutputs, SequenceView, build_paged_indptrs
@@ -595,7 +595,7 @@ class _PlacedKV:
 
     def _write_tokens(self, layer_idx, k, v, page_idx, cache_idx):
         self.writes += 1
-        _kv_scatter_nhd_eager(self.cache, k, v, page_idx, cache_idx)
+        _kv_scatter_eager(*kv_planes(self.cache, KVLayout.NHD), k, v, page_idx, cache_idx)
 
     def bind_sequence_shard(self, shard):
         self._sequence_shard = shard
@@ -1247,7 +1247,7 @@ def test_the_startup_fit_check_pages_a_placed_pools_window_as_the_worker_does():
         ]
 
     # a node that rebuilds admits a request on its prompt, so the check holds the pool to the cap's requests
-    model = make_model(get_node_resources=resources, rebuild_policies=lambda: {NODE: types.SimpleNamespace()})
+    model = make_model(node_specs=resources, rebuild_policies=lambda: {NODE: types.SimpleNamespace()})
     log = logging.getLogger(__name__)
     for sp, fits in ((1, True), (P, False)):
         config = {"max_concurrent_requests": 2,
@@ -1277,7 +1277,7 @@ def test_the_conductor_counts_a_placed_pools_window_pages_as_the_worker_does():
             )),
         ]
 
-    model = make_model(get_node_resources=resources)
+    model = make_model(node_specs=resources)
     conductor = Conductor.__new__(Conductor)
     conductor.model, conductor.model_config = model, {}
     section = GraphNode(name=NODE, input_names=[], outputs=[])

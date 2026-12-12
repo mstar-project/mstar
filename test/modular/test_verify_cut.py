@@ -248,7 +248,7 @@ def test_the_worker_reports_the_cuts_counters_from_when_counting_starts():
     cut = _cut()
     outputs, host = _step([[1, 2, 3, 4]], accepted=[2])
     cut.cut_step(outputs, host, {0: _info()})
-    eng = SimpleNamespace(paged_kv_caches=list, spec_counts=lambda: {"LLM": cut.spec})
+    eng = SimpleNamespace(paged_kv_caches=list, spec_counts=lambda: {"LLM": cut.spec}, prefix_tokens=dict)
     metrics = WorkerMetrics(
         "worker_0", 3600.0, frozenset({"LLM"}), eng, SimpleNamespace(pending_rows=dict), Rebuilds({}, {}),
         send=[].append, enable_transfers=lambda: EdgeTransfers("SHM"), preemptions={},
@@ -268,3 +268,10 @@ def test_the_worker_reports_the_cuts_counters_from_when_counting_starts():
         catalog.SPEC_ACCEPTED_TOKENS.name: ([["LLM"]], [4]),
         catalog.SPEC_VERIFY_ROWS.name: ([["LLM"]], [2]),
     }
+    # rows [3, 1] accepted: both took draft 0, one took drafts 1 and 2; the step before counting starts is left out
+    per_position = snapshots[catalog.SPEC_ACCEPTED_PER_POSITION.name]
+    assert dict(zip(map(tuple, per_position.label_values), per_position.values, strict=True)) == {
+        ("LLM", "0"): 2, ("LLM", "1"): 1, ("LLM", "2"): 1,
+    }
+    assert cut.spec.accepted_per_position().tolist() == [3, 2, 1]
+    assert sum(per_position.values) == values[catalog.SPEC_ACCEPTED_TOKENS.name][1][0]

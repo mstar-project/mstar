@@ -9,7 +9,8 @@ import torch
 from mstar.engine.resources.attn.base import AttentionManager
 from mstar.engine.resources.attn.config import AttentionStep, refuse_context_only
 from mstar.engine.resources.base import CGSlotKey, CGSlotSpec
-from mstar.engine.resources.kv.config import KVConfig
+from mstar.engine.resources.kv.cache import kv_planes
+from mstar.engine.resources.kv.config import KVConfig, KVLayout
 from mstar.engine.resources.kv.plan import SINK_PAGE, KVPlanOutput, KVPlanOutputs
 from mstar.engine.resources.step import BucketKey, StepContext
 from mstar.utils.h2d import PinnedStager
@@ -231,8 +232,7 @@ class XPUPagedAttentionManager(AttentionManager):
         plan = self._current_plans[label]
         output = flash_attn_varlen_func(
             q,
-            kv_cache_layer[:, 0],
-            kv_cache_layer[:, 1],
+            *kv_planes(kv_cache_layer, KVLayout.NHD),
             max_seqlen_q=plan.max_q,
             cu_seqlens_q=plan.cu_q,
             max_seqlen_k=plan.max_k,

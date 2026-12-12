@@ -480,7 +480,7 @@ def test_each_nodes_pool_reads_the_config_the_conductor_opens_a_request_with():
     spec.nodes = {"LLM", "vision"}
     spec.targets = {"qkv": dataclasses.replace(P.QKV, node="LLM"), "o": dataclasses.replace(P.O, node="vision")}
     conductor = object.__new__(Conductor)
-    conductor.model = make_model(get_node_resources=lambda: [spec], get_request_resource_configs=lambda *a, **kw: {})
+    conductor.model = make_model(node_specs=lambda: [spec], get_request_resource_configs=lambda *a, **kw: {})
     conductor.model_config = {"resources": {LORA_RESOURCE_KEY: {}}}
     conductor._kv_labels = {}
     configs = conductor._get_resource_configs([], [], {LORA_ADAPTER_KWARG: "a1"})

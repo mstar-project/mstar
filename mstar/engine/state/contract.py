@@ -189,21 +189,31 @@ class Bidirectional(Mask):
 
 @dataclass(frozen=True)
 class DraftBlock(Mask):
-    """Sees {k : k < n - hide_last}, where n is the length of q's row on this array after this layer's latest add:
-    every entry the row keeps, and this step's adds but their last ``hide_last``, both ways. It uses no query position.
-    A block drafter's mask: its block of mask tokens sees itself whole, and the last ``hide_last`` rows only pad the
-    block to the step's span. Each row's step adds at least ``hide_last`` entries, and the row sees at least one."""
+    """Sees {k : k < n - hide_last} (and, with ``window``, {k : n - hide_last - window <= k < n - hide_last}), where
+    n is the length of q's row on this array after this layer's latest add: every entry the row keeps (its last
+    ``window`` of them), and this step's adds but their last ``hide_last``, both ways. A block drafter's mask: its
+    block of mask tokens sees itself whole, every query the same entries, and the last ``hide_last`` rows only pad
+    the block to the step's span. Each row's step adds at least ``hide_last`` entries, and the row sees at least
+    one."""
 
     uses_query_position = False
     sees_step_whole = True
 
     _: KW_ONLY
     hide_last: int
+    window: int | None = None
 
     def __post_init__(self):
-        if not _is_positive(self.hide_last):
-            raise ValueError(f"DraftBlock.hide_last must be a positive int, got {self.hide_last!r}; with none hidden "
-                             "it sees what Bidirectional() sees, so declare that")
+        if self.window is not None and not _is_positive(self.window):
+            raise ValueError(f"DraftBlock.window must be None or a positive int, got {self.window!r}")
+        if self.window is None:
+            if not _is_positive(self.hide_last):
+                raise ValueError(f"DraftBlock.hide_last must be a positive int, got {self.hide_last!r}; with none "
+                                 "hidden it sees what Bidirectional() sees, so declare that")
+        elif type(self.hide_last) is not int or self.hide_last < 0:
+            raise ValueError(f"DraftBlock.hide_last must be an int >= 0, got {self.hide_last!r}")
+        elif self.hide_last >= self.window:
+            raise ValueError(f"DraftBlock.window ({self.window}) must be greater than hide_last ({self.hide_last})")
 
 
 @dataclass(frozen=True)
@@ -285,33 +295,37 @@ class Op:
 
 @dataclass(frozen=True)
 class Attend(Op):
-    """Attention with the model's query heads. With ``position_bias=(R, E)``, each read also passes the two factors of
-    a learned relative position: ``bias_query``, (tokens, q_heads, R), and ``bias_table``, (R, E). The score of the key
-    at distance d (the query's position minus the key's) gains ``bias_query[t, h] @ bias_table[:, d]`` after
-    ``scale``, for d < E, and nothing past. With ``sinks``, each read passes ``sinks``, (tokens, q_heads): one more
-    logit per query that joins the softmax and weighs no value. Either one runs only on an array that keeps entries in
-    pages, through `Causal` or `Window`."""
+    """Attention with the model's query heads. With ``position_bias=E``, each read also passes a learned relative
+    position, ``bias_logits``: the score of the key at distance d (the query's position minus the key's) gains its
+    bias after ``scale``, for d < E, and nothing past. The bias comes sheared as tml-fa4 reads it, (tokens + 128,
+    q_heads, E + 256), distance d of token t at column ``bias_columns(t) - d``
+    (`mstar.engine.resources.attn.rel_bias_reference.bias_columns`), from the rows the step's read attends
+    (`read_rows`). With ``sinks``, each read passes ``sinks``, (tokens, q_heads): one more logit per query that joins
+    the softmax and weighs no value. With ``gate`` too, each read passes ``gate``, (tokens, q_heads * v's head_dim),
+    and returns ``out * sigmoid(gate)``, rounded once. Each runs only on an array that keeps entries in pages, through
+    `Causal` or `Window`."""
 
     reads = ("k", "v")
     q_heads: int    # a multiple of the heads of the entry's k and v
     _: KW_ONLY
     scale: float | None = None    # the softmax scale; None: head_dim ** -0.5
-    position_bias: tuple[int, int] | None = None    # (rank, distances) of each read's bias; None: no bias
+    position_bias: int | None = None    # the distances each read's bias spans; None: no bias
     sinks: bool = False    # each read passes a sink logit per query and head
+    gate: bool = False    # with sinks: each read passes an output gate logit per query channel
 
     def check(self, where: str, entry: Entry) -> None:
         if not _is_positive(self.q_heads):
             raise ValueError(f"{where}.q_heads must be a positive int, got {self.q_heads!r}")
         if self.scale is not None and not (type(self.scale) in (int, float) and self.scale > 0):
             raise ValueError(f"{where}.scale must be None or a positive number, got {self.scale!r}")
-        if self.position_bias is not None and not (
-            type(self.position_bias) is tuple and len(self.position_bias) == 2
-            and all(_is_positive(n) for n in self.position_bias)
-        ):
-            raise ValueError(f"{where}.position_bias must be None or (rank, distances), two positive ints, got "
+        if self.position_bias is not None and not _is_positive(self.position_bias):
+            raise ValueError(f"{where}.position_bias must be None or the distances, a positive int, got "
                              f"{self.position_bias!r}")
         if type(self.sinks) is not bool:
             raise ValueError(f"{where}.sinks must be a bool, got {self.sinks!r}")
+        if type(self.gate) is not bool or (self.gate and not self.sinks):
+            raise ValueError(f"{where}.gate must be a bool, and True only with sinks (the kernels apply both in one "
+                             f"epilogue), got gate={self.gate!r} with sinks={self.sinks!r}")
         k, v = entry.tensors["k"], entry.tensors["v"]
         if len(k.shape) != 2 or len(v.shape) != 2 or k.shape[0] != v.shape[0]:
             raise ValueError(f"{where}: Attend needs entry fields k (h, d_k) and v (h, d_v)")
@@ -324,8 +338,8 @@ class Attend(Op):
     @property
     def read_args(self) -> frozenset[str]:
         """The arguments beyond ``q`` that each read through this op passes."""
-        return frozenset(({"bias_query", "bias_table"} if self.position_bias is not None else set())
-                         | ({"sinks"} if self.sinks else set()))
+        return frozenset(({"bias_logits"} if self.position_bias is not None else set())
+                         | ({"sinks"} if self.sinks else set()) | ({"gate"} if self.gate else set()))
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -494,6 +508,37 @@ class Mamba2(Op):
         if not (type(limit) is tuple and len(limit) == 2 and all(type(t) in (int, float) for t in limit)
                 and 0.0 <= limit[0] < limit[1]):
             raise ValueError(f"{where}.time_step_limit must be a tuple (low, high) with 0 <= low < high, got {limit!r}")
+
+
+@dataclass(frozen=True, kw_only=True)
+class ShortConv(Op):
+    """A short causal convolution of ``kernel`` taps whose inputs a row keeps by position: ``conv``, (heads, ring,
+    width), holds the input at position p in entry ``p % ring``, its channels head-major. The caller's kernels write
+    each token's input at its position and read the ``kernel - 1`` before it there (vLLM's conv-state cache layout,
+    one cache block per row), in place at the row's slot (`short_conv`, `row_slots`).
+
+    Nothing settles a verify step: a rejected token's entry lies past the row's length, where the next step writes
+    before any read. So ``ring`` must hold a verify block and the taps before it, ``verify_span + kernel - 1``
+    entries, or a block's writes would land on the taps it reads.
+
+    ``writes_snapshots``: the caller's kernels also write the prefix snapshots a prompt step keeps, at the slots
+    `snapshot_rows` gives, so the pool keeps them, keyed by the pages of the paged array on its nodes, and a prefix
+    hit restores the ring. Off, the pool keeps none, needs no paged array, and a prefix cache on its nodes stays
+    shut."""
+
+    reads = ("conv",)
+    writes = ("conv",)
+    kernel: int
+    writes_snapshots: bool = False
+
+    def check(self, where: str, entry: Entry) -> None:
+        if not (_is_positive(self.kernel) and self.kernel >= 2):
+            raise ValueError(f"{where}.kernel must be an int >= 2, got {self.kernel!r}")
+        if type(self.writes_snapshots) is not bool:
+            raise ValueError(f"{where}.writes_snapshots must be a bool, got {self.writes_snapshots!r}")
+        if len(entry.tensors["conv"].shape) != 3:
+            raise ValueError(f"{where}: ShortConv needs entry field conv of shape (heads, ring, width), got "
+                             f"{entry.tensors['conv'].shape}")
 
 
 @dataclass(frozen=True, kw_only=True)

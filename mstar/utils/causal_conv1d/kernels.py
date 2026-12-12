@@ -984,7 +984,7 @@ def _causal_conv1d_update_kernel(
         & (idx_tokens - VAL < seqlen)[:, None]
         & (idx_feats < dim)[None, :]
     )  # token-index  # token-index  # feature-index
-    loaded_x = tl.load(x_ptrs, mask_x, 0.0).to(conv_state.dtype)
+    loaded_x = tl.load(x_ptrs, mask_x, 0.0)
     tl.debug_barrier()
 
     new_conv_state = tl.where(mask, conv_state, loaded_x)
@@ -1057,7 +1057,7 @@ def _causal_conv1d_update_kernel(
                 if j == 1:  # KERNEL_WIDTH-1:
                     matrix_w = w_col1
                     x_ptrs_1d = x_base_1d + idx_token * stride_x_token  # [BLOCK_N]
-                    matrix_x = tl.load(x_ptrs_1d, mask=mask_x_1d).to(conv_state.dtype)
+                    matrix_x = tl.load(x_ptrs_1d, mask=mask_x_1d)
             elif KERNEL_WIDTH == 3:
                 if j == 1:
                     matrix_w = w_col1
@@ -1065,7 +1065,7 @@ def _causal_conv1d_update_kernel(
                 elif j == 2:
                     matrix_w = w_col2
                     x_ptrs_1d = x_base_1d + idx_token * stride_x_token  # [BLOCK_N]
-                    matrix_x = tl.load(x_ptrs_1d, mask=mask_x_1d).to(conv_state.dtype)
+                    matrix_x = tl.load(x_ptrs_1d, mask=mask_x_1d)
             elif KERNEL_WIDTH == 4:
                 if j == 1:
                     matrix_w = w_col1
@@ -1076,7 +1076,7 @@ def _causal_conv1d_update_kernel(
                 elif j == 3:
                     matrix_w = w_col3
                     x_ptrs_1d = x_base_1d + idx_token * stride_x_token  # [BLOCK_N]
-                    matrix_x = tl.load(x_ptrs_1d, mask=mask_x_1d).to(conv_state.dtype)
+                    matrix_x = tl.load(x_ptrs_1d, mask=mask_x_1d)
             elif KERNEL_WIDTH == 5:
                 if j == 1:
                     matrix_w = w_col1
@@ -1090,7 +1090,7 @@ def _causal_conv1d_update_kernel(
                 elif j == 4:
                     matrix_w = w_col4
                     x_ptrs_1d = x_base_1d + idx_token * stride_x_token  # [BLOCK_N]
-                    matrix_x = tl.load(x_ptrs_1d, mask=mask_x_1d).to(conv_state.dtype)
+                    matrix_x = tl.load(x_ptrs_1d, mask=mask_x_1d)
             elif KERNEL_WIDTH == 6:
                 if j == 1:
                     matrix_w = w_col1
@@ -1107,7 +1107,7 @@ def _causal_conv1d_update_kernel(
                 elif j == 5:
                     matrix_w = w_col5
                     x_ptrs_1d = x_base_1d + idx_token * stride_x_token  # [BLOCK_N]
-                    matrix_x = tl.load(x_ptrs_1d, mask=mask_x_1d).to(conv_state.dtype)
+                    matrix_x = tl.load(x_ptrs_1d, mask=mask_x_1d)
 
             acc += matrix_x * matrix_w  # [BLOCK_N]
 
@@ -1144,77 +1144,92 @@ def _causal_conv1d_update_kernel(
         tl.store(o_ptrs, acc, mask=mask_1d)
 
 
-@torch.library.custom_op("mstar::causal_conv1d_update", mutates_args=("conv_state",))
-def _causal_conv1d_update_op(
+def causal_conv1d_update(
     x: torch.Tensor,
     conv_state: torch.Tensor,
     weight: torch.Tensor,
-    bias: torch.Tensor | None,
-    activation: str | None,
-    conv_state_indices: torch.Tensor | None,
-    num_accepted_tokens: torch.Tensor | None,
-    query_start_loc: torch.Tensor | None,
-    max_query_len: int,
-    null_block_id: int | None,
-    block_idx_last_scheduled_token: torch.Tensor | None,
-    initial_state_idx: torch.Tensor | None,
-    validate_data: bool,
-    update_state: bool,
-) -> torch.Tensor:
-    # A null-block row early-returns untouched, so preserve x for passthrough when a null block is active;
-    # otherwise every row is written and empty_like avoids a copy kernel.
-    out = torch.empty_like(x) if null_block_id is None else x.clone()
+    bias: torch.Tensor | None = None,
+    activation: bool | str | None = None,
+    conv_state_indices: torch.Tensor | None = None,
+    num_accepted_tokens: torch.Tensor | None = None,
+    query_start_loc: torch.Tensor | None = None,
+    max_query_len: int = -1,
+    null_block_id: int = NULL_BLOCK_ID,
+    block_idx_last_scheduled_token: torch.Tensor | None = None,
+    initial_state_idx: torch.Tensor | None = None,
+    validate_data=False,
+    out: torch.Tensor | None = None,
+    update_state: bool = True,
+):
+    """
+    x: Input tensor which can take the following shapes:
+
+    - `[batch, dim]` - single token prediction
+    - `[batch, dim, seqlen]` - single or multiple tokens prediction
+    - `[num_tokens, dim]` - continuous batching, where num_tokens is
+        the total tokens of all sequences in that batch
+
+    conv_state: (..., dim, state_len), where state_len >= width - 1
+    weight: (dim, width)
+    bias: (dim,)
+    conv_state_indices: (batch,), dtype int32
+        If not None, the conv_state is a larger tensor along the batch dim,
+        and we are selecting the batch coords specified by conv_state_indices.
+        Useful for a continuous batching scenario.
+    block_idx_last_scheduled_token: (batch,), dtype int32
+        The pointer into conv_state_indices, where the last cache block to be filled is located.
+    initial_state_idx: (batch,), dtype int32
+        The pointer into conv_state_indices, where the cache block containing the initial state is located.
+    num_accepted_tokens: (batch,), dtype int32
+        If not None, it indicates the number of accepted tokens for each
+        sequence in the batch.
+        This is used in speculative decoding, where the conv_state is updated
+        in a sliding window manner.
+    query_start_loc: (batch + 1,) int32
+        If not None, the inputs is given in a varlen fashion and this indicates
+        the starting index of each sequence in the batch.
+    max_query_len: int
+        If query_start_loc is not None, this indicates the maximum query
+        length in the batch.
+    null_block_id: int
+            Block ID used to identify padded entries in
+            conv_state_indices. Block 0 is the null block.
+            for example: conv_state_indices = [null_block_id, 1, 20, null_block_id]
+            in this case, the kernel will not process entries at
+            indices 0 and 3
+    out: optional output tensor with the same shape as `x`. When omitted,
+        the input is overwritten.
+    update_state: False leaves ``conv_state`` as it was; the outputs are the same.
+    """
     if x.device.type == "cpu":
+        # mstar: a torch stand-in, as `causal_conv1d_fn`'s
         from mstar.utils.causal_conv1d import cpu
 
         return cpu.causal_conv1d_update(
             x, conv_state, weight, bias, activation, conv_state_indices, null_block_id, out,
             query_start_loc=query_start_loc, num_accepted_tokens=num_accepted_tokens, update_state=update_state,
         )
-    return _causal_conv1d_update_impl(
-        x, conv_state, weight, bias, activation, conv_state_indices, num_accepted_tokens,
-        query_start_loc, max_query_len, null_block_id, block_idx_last_scheduled_token,
-        initial_state_idx, validate_data, out, update_state,
-    )
-
-
-@_causal_conv1d_update_op.register_fake
-def _(
-    x, conv_state, weight, bias, activation, conv_state_indices, num_accepted_tokens,
-    query_start_loc, max_query_len, null_block_id, block_idx_last_scheduled_token,
-    initial_state_idx, validate_data, update_state,
-):
-    return torch.empty_like(x)
-
-
-def _causal_conv1d_update_impl(
-    x: torch.Tensor,
-    conv_state: torch.Tensor,
-    weight: torch.Tensor,
-    bias: torch.Tensor | None,
-    activation: str | None,
-    conv_state_indices: torch.Tensor | None,
-    num_accepted_tokens: torch.Tensor | None,
-    query_start_loc: torch.Tensor | None,
-    max_query_len: int,
-    null_block_id: int | None,
-    block_idx_last_scheduled_token: torch.Tensor | None,
-    initial_state_idx: torch.Tensor | None,
-    validate_data: bool,
-    out: torch.Tensor,
-    update_state: bool,
-) -> torch.Tensor:
     if validate_data:
         assert null_block_id is not None
         assert x.stride(1) == 1
-    if out.shape != x.shape:
-        raise ValueError(
-            f"`out` shape {tuple(out.shape)} must match `x` shape {tuple(x.shape)}."
-        )
-    if out.dtype != x.dtype or out.device != x.device:
-        raise ValueError(
-            "`out` must have the same dtype and device as the input `x`."
-        )
+    if isinstance(activation, bool):
+        activation = "silu" if activation is True else None
+    elif activation is not None:
+        assert activation in ["silu", "swish"]
+
+    original_x_dtype = x.dtype
+    x = x.to(conv_state.dtype)
+    if out is None:
+        out = x
+    else:
+        if out.shape != x.shape:
+            raise ValueError(
+                f"`out` shape {tuple(out.shape)} must match `x` shape {tuple(x.shape)}."
+            )
+        if out.dtype != original_x_dtype or out.device != x.device:
+            raise ValueError(
+                "`out` must have the same dtype and device as the input `x`."
+            )
     unsqueeze = query_start_loc is None and x.dim() == 2
     if unsqueeze:
         # make it (batch, dim, seqlen) with seqlen == 1
@@ -1323,90 +1338,4 @@ def _causal_conv1d_update_impl(
     )
     if unsqueeze:
         out = out.squeeze(-1)
-    return out
-
-
-def causal_conv1d_update(
-    x: torch.Tensor,
-    conv_state: torch.Tensor,
-    weight: torch.Tensor,
-    bias: torch.Tensor | None = None,
-    activation: bool | str | None = None,
-    conv_state_indices: torch.Tensor | None = None,
-    num_accepted_tokens: torch.Tensor | None = None,
-    query_start_loc: torch.Tensor | None = None,
-    max_query_len: int = -1,
-    null_block_id: int | None = NULL_BLOCK_ID,
-    block_idx_last_scheduled_token: torch.Tensor | None = None,
-    initial_state_idx: torch.Tensor | None = None,
-    validate_data=False,
-    out: torch.Tensor | None = None,
-    update_state: bool = True,
-):
-    """
-    x: Input tensor which can take the following shapes:
-
-    - `[batch, dim]` - single token prediction
-    - `[batch, dim, seqlen]` - single or multiple tokens prediction
-    - `[num_tokens, dim]` - continuous batching, where num_tokens is
-        the total tokens of all sequences in that batch
-
-    conv_state: (..., dim, state_len), where state_len >= width - 1
-    weight: (dim, width)
-    bias: (dim,)
-    conv_state_indices: (batch,), dtype int32
-        If not None, the conv_state is a larger tensor along the batch dim,
-        and we are selecting the batch coords specified by conv_state_indices.
-        Useful for a continuous batching scenario.
-    block_idx_last_scheduled_token: (batch,), dtype int32
-        The pointer into conv_state_indices, where the last cache block to be filled is located.
-    initial_state_idx: (batch,), dtype int32
-        The pointer into conv_state_indices, where the cache block containing the initial state is located.
-    num_accepted_tokens: (batch,), dtype int32
-        If not None, it indicates the number of accepted tokens for each
-        sequence in the batch.
-        This is used in speculative decoding, where the conv_state is updated
-        in a sliding window manner.
-    query_start_loc: (batch + 1,) int32
-        If not None, the inputs is given in a varlen fashion and this indicates
-        the starting index of each sequence in the batch.
-    max_query_len: int
-        If query_start_loc is not None, this indicates the maximum query
-        length in the batch.
-    null_block_id: int | None
-            Block ID used to identify padded entries in
-            conv_state_indices. Block 0 is the null block.
-            for example: conv_state_indices = [null_block_id, 1, 20, null_block_id]
-            in this case, the kernel will not process entries at
-            indices 0 and 3
-    out: optional output tensor with the same shape as `x`. When omitted,
-        writes in place into `x` eagerly (preserving the historical contract)
-        or returns a fresh tensor when tracing under ``torch.compile``.
-    update_state: False leaves ``conv_state`` as it was; the outputs are the same.
-    """
-    if isinstance(activation, bool):
-        activation = "silu" if activation is True else None
-    elif activation is not None:
-        assert activation in ["silu", "swish"]
-
-    if out is None:
-        if torch.compiler.is_compiling():
-            return torch.ops.mstar.causal_conv1d_update(
-                x, conv_state, weight, bias, activation, conv_state_indices, num_accepted_tokens,
-                query_start_loc, max_query_len, null_block_id, block_idx_last_scheduled_token,
-                initial_state_idx, bool(validate_data), update_state,
-            )
-        out = x
-    if x.device.type == "cpu":
-        # mstar: a torch stand-in, as `causal_conv1d_fn`'s
-        from mstar.utils.causal_conv1d import cpu
-
-        return cpu.causal_conv1d_update(
-            x, conv_state, weight, bias, activation, conv_state_indices, null_block_id, out,
-            query_start_loc=query_start_loc, num_accepted_tokens=num_accepted_tokens, update_state=update_state,
-        )
-    return _causal_conv1d_update_impl(
-        x, conv_state, weight, bias, activation, conv_state_indices, num_accepted_tokens,
-        query_start_loc, max_query_len, null_block_id, block_idx_last_scheduled_token,
-        initial_state_idx, bool(validate_data), out, update_state,
-    )
+    return out.to(original_x_dtype)

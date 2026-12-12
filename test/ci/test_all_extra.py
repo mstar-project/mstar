@@ -18,6 +18,8 @@ NOT_IN_ALL = {
     # not in [all] yet: resemble-perth needs setuptools<82 next to it (#537)
     "chatterbox": {"librosa", "pyloudnorm", "resemble-perth", "setuptools", "tokenizers"},
     "chatterbox_multilingual": {"pykakasi", "spacy-pkuseg"},
+    # Hopper only (Inkling 2's experts); its CUDA toolkit wheels must match torch's CUDA major, which [all] leaves open
+    "humming": {"humming-kernels"},
 }
 
 

@@ -37,10 +37,12 @@ from mstar.engine.resources.kv.config import (
     KVStep,
     PagedKVConfig,
     PrefixSpan,
+    RetentionPolicy,
     StreamLayout,
 )
 from mstar.engine.resources.kv.plan import KVPlanOutput, KVPlanOutputs, SequenceView, build_paged_indptrs
 from mstar.engine.resources.runner import StepRunner
+from mstar.engine.resources.sequence_shard import COPIED
 from mstar.engine.resources.spec import CombinedSplit, resolve_spec_dependencies
 from mstar.engine.resources.step import BucketKey, Segment, SlotLease, StepContext, SubmoduleStep
 from mstar.testing_utils.resource import StubResource
@@ -173,16 +175,34 @@ class SlidingWindowTests(unittest.TestCase):
                         self.assertEqual(wrapper.attn_wrapper.plan.call_count, 2)
 
     def test_noncausal_rejected_even_when_promoting_preplan(self):
-        manager = build_manager(4)
-        ctx = context([7, 5], [1, 1], captured=True, preplan=True)
-        manager.plan(AttentionStep(), ctx)
-        ctx.is_preplan = False
-        with self.assertRaisesRegex(ValueError, "causal"):
-            manager.plan(AttentionStep(causal=False), ctx)
-        planned = manager._preplan_states["main"]
-        manager.plan(AttentionStep(), ctx)
-        self.assertIs(manager._current_plan_states["main"], planned)
-        self.assertEqual(planned.attn_wrapper.plan.call_count, 1)
+        """A window FlashInfer counts back from each query would see later keys on a non-causal step: refused, ahead
+        of a pending pre-plan's promotion. A draft block's window (`block_queries`) plans each query as a row."""
+        for block_queries in (False, True):
+            with self.subTest(block_queries=block_queries):
+                manager = build_manager(4, block_queries=block_queries)
+                if block_queries:
+                    manager.plan(AttentionStep(causal=False), context([7, 5], [7, 5]))
+                    args = manager._current_plan_states["main"].attn_wrapper.plan.call_args.kwargs
+                    self.assertEqual(args["window_left"], 3)
+                    continue
+                ctx = context([7, 5], [1, 1], captured=True, preplan=True)
+                manager.plan(AttentionStep(), ctx)
+                ctx.is_preplan = False
+                with self.assertRaisesRegex(ValueError, "causal"):
+                    manager.plan(AttentionStep(causal=False), ctx)
+                planned = manager._preplan_states["main"]
+                manager.plan(AttentionStep(), ctx)
+                self.assertIs(manager._current_plan_states["main"], planned)
+                self.assertEqual(planned.attn_wrapper.plan.call_count, 1)
+
+    def test_a_draft_blocks_window_plans_a_copied_step_of_a_sharded_node(self):
+        """A step the node's sequence shard copies (`COPIED`) splits no label, so a draft block's window plans it."""
+        manager = build_manager(4, block_queries=True)
+        manager._shard_key, manager._shard = "shard", object()
+        ctx = context([7, 5], [7, 5])
+        ctx.plan_results["shard"] = COPIED
+        manager.plan(AttentionStep(causal=False), ctx)
+        self.assertIn("main", manager._current_plan_states)
 
     def test_unbounded_noncausal_prefill_still_supported(self):
         manager = build_manager(None)
@@ -282,8 +302,8 @@ class SlidingWindowTests(unittest.TestCase):
         layout = StreamLayout(spans=(PrefixSpan(48, 48, "walk"),), growth=(("loop", 1),))
         self.assertEqual(cfg.request_pages, 17)
         self.assertEqual(KVReqConfig(kv_layout={"main": layout}).pages(None, {"loop": 0}, cfg), 9)
-        # the window's pages peak at its budget plus the prompt's step, while the full layer's grow
-        self.assertEqual(KVReqConfig(kv_layout={"main": layout}).pages(None, {"loop": 32}, cfg), 5 + 8)
+        # the window's pages peak at the prompt's 6, all a stream of 48 tokens holds, while the full layer's grow
+        self.assertEqual(KVReqConfig(kv_layout={"main": layout}).pages(None, {"loop": 32}, cfg), 5 + 6)
         self.enterContext(patch.object(manager_mod, "_DEBUG_ASSERTS", True))
         kv = KVManager(cfg=cfg, name="kv", joint_comm_group=None,
                        transfer_engine_info=TransferEngineInfo("h", "h", LocalTransferEngine("h")),
@@ -313,6 +333,214 @@ class SlidingWindowTests(unittest.TestCase):
         kv.rollback_admit(step, ctx)
         self.assertEqual(kv._arena.num_free, free)
 
+    def test_a_chunked_window_pool_allots_its_window_and_a_chunk(self):
+        """Where each step of the prompt's walk writes at most a chunk (`PagedKVConfig.max_chunk_tokens`), a window
+        group holds its window and a chunk, not the whole prompt. The allotment counts that, so two requests that
+        fit the pool only that way are both allotted; a chunked row reserves the rest of its walk in the full layer
+        alone, each later chunk's window pages come back from the pages the window released, and once the prompt is
+        written the window's share drops to the pages it holds. A pool that keeps no allotments (a follower)
+        reserves the whole walk in its window too, and a refusal is sized as each pool reserves."""
+        from mstar.communication.tensors import LocalTransferEngine
+        from mstar.engine.resources.kv import manager as manager_mod
+        from mstar.engine.resources.kv.manager import KVManager
+        from mstar.engine.resources.kv.transfer import TransferEngineInfo
+        from mstar.engine.resources.step import ALL_SET, AdmitRuntimeError, AllocationFailed
+
+        cfg = window_pool(num_qo_heads=1, num_kv_heads=1, head_dim=4)
+        window = cfg.groups[1]
+        layout = StreamLayout(spans=(PrefixSpan(48, 48, "walk"),), growth=(("loop", 1),))
+        other = StreamLayout(spans=(PrefixSpan(48, 48, "other"),), growth=(("loop", 1),))
+        cfg.max_chunk_tokens = {"walk": 16}
+        kept = window.retention.max_pages(window.page_size, 16)
+        self.assertLess(kept, 6)
+        # 3 pages of the full layer, and the window's budget, a page of overrun and a 16-token chunk
+        self.assertEqual(KVReqConfig(kv_layout={"main": layout}).pages(None, {"loop": 0}, cfg), 3 + kept)
+        # a walk with no bound still writes its whole prompt in one step
+        self.assertEqual(KVReqConfig(kv_layout={"main": other}).pages(None, {"loop": 0}, cfg), 9)
+        self.enterContext(patch.object(manager_mod, "_DEBUG_ASSERTS", True))
+
+        def manager(cfg, leads=True):
+            return KVManager(cfg=cfg, name="kv", joint_comm_group=None, leads=leads,
+                             transfer_engine_info=TransferEngineInfo("h", "h", LocalTransferEngine("h")),
+                             device=torch.device("cpu"), dtype=torch.float32)
+
+        def chunk(rid, span, after=0):
+            step, ctx = KVStep(segments=(Segment(rid, "main", span),)), StepContext((rid,), "walk", 0, False)
+            ctx.chunk_tokens_after = {rid: after}
+            ctx.reserve_whole_prefill = ALL_SET
+            return step, ctx
+
+        kv = manager(cfg)
+        for rid in ("a", "b"):
+            kv.ingest_request(rid, KVReqConfig(kv_layout={"main": layout}, loop_caps={"loop": 16}))
+            kv.ask(rid, "LLM", "walk")
+        self.assertIsNone(kv.reserve("a", "LLM", "walk", None))
+        self.assertIsNone(kv.reserve("b", "LLM", "walk", None))
+        # a step past the bound would take room no allotment holds
+        with self.assertRaisesRegex(AssertionError, "past the 16-token chunk"):
+            kv.admit(*chunk("a", 32, after=16))
+
+        def run(rid, span, after=0):
+            step, ctx = chunk(rid, span, after)
+            self.assertTrue(kv.admit(step, ctx).ok)
+            stream = kv._streams[rid]["main"]
+            self.assertLessEqual(len(stream.group(1).page_indices), kept)
+            kv.plan(step, ctx)
+            kv.commit(step, ctx)
+            return stream
+
+        for done in (0, 16, 32):
+            for rid in ("a", "b"):
+                allotted = kv._allotments[rid].pages
+                stream = run(rid, 16, after=32 - done)
+                # the first chunk reserves the whole prompt in the full layer, and no more after
+                self.assertEqual(len(stream.page_indices), 3)
+                # and what the prompt holds comes out of its allotment
+                self.assertLessEqual(kv._held(rid), allotted)
+        for rid in ("a", "b"):
+            self.assertEqual(kv._allotments[rid].pages, kv._held(rid))
+        for _ in range(16):
+            for rid in ("a", "b"):
+                run(rid, 1)
+
+        # A 96-token prompt's first chunk, refused: it needs 6 pages of the full layer and, in a pool that keeps
+        # allotments, 2 of the window, so it is retried; a follower's window takes all 12, past the pool's 17.
+        long = window_pool(num_qo_heads=1, num_kv_heads=1, head_dim=4, max_seq_len=128)
+        long.max_chunk_tokens = {"walk": 16}
+        for leads, refusal in ((True, AllocationFailed), (False, AdmitRuntimeError)):
+            with self.subTest(leads=leads):
+                pool = manager(long, leads)
+                pool.ingest_request("c")
+                step, ctx = chunk("c", 16, after=80)
+                short = AllocationFailed(message="", pages_short=1, label="main", request_id="c")
+                self.assertIsInstance(pool._sized_refusal(step, ctx, short), refusal)
+
+    def test_the_window_models_prompts_run_within_their_allotments(self):
+        """command_a_plus, glimmer and ripple at their layers, windows and pages (configs/*.yaml), and the chunk budget
+        each deployment cuts prompts by (`bound_window_chunks`): none for the first two, whose prompts run whole, and
+        ripple's own policy for `prefill_text` under configs/ripple_65b_tp2.yaml. As many near-context prompts as the
+        pool allots, a count each model keeps, run their steps interleaved, each admitted and holding no more than its
+        allotment, which is at most the whole-prompt one."""
+        from mstar.communication.tensors import LocalTransferEngine
+        from mstar.engine.resources.kv import manager as manager_mod
+        from mstar.engine.resources.kv.manager import KVManager
+        from mstar.engine.resources.kv.transfer import TransferEngineInfo
+        from mstar.engine.resources.step import ALL_SET
+        from mstar.model.base import bound_window_chunks
+        from mstar.model.ripple.ripple_model import RippleModel
+
+        self.enterContext(patch.object(manager_mod, "_DEBUG_ASSERTS", True))
+        # layers, of them sliding, window, max_seq_len, max_num_pages, the model and serving config that cut its
+        # prompts, prompts admitted
+        models = {
+            "command_a_plus": (32, 24, 4096, 65536, 8192, None, 16),
+            "glimmer": (52, 39, 2048, 32768, 2048, None, 8),
+            "ripple": (80, 64, 1024, 131072, 2048, (RippleModel, "ripple_65b_tp2.yaml"), 9),
+        }
+        for name, (layers, sliding, window, max_seq_len, max_num_pages, deployment, admitted) in models.items():
+            with self.subTest(name):
+                cfg = PagedKVConfig(num_layers=layers, num_qo_heads=1, num_kv_heads=1, head_dim=2,
+                                    max_seq_len=max_seq_len, max_num_pages=max_num_pages)
+                cfg.keep_window(window, tuple(range(sliding)))
+                prompt = max_seq_len - 1024
+                layout = {"main": StreamLayout((PrefixSpan(prompt, prompt, "prefill_text"),),
+                                               growth=(("decode", 1),))}
+                request = KVReqConfig(kv_layout=layout, loop_caps={"decode": 1024})
+                whole = request.pages(None, {"decode": 1024}, cfg)
+                if deployment is not None:
+                    model_cls, serving = deployment
+                    model = model_cls.__new__(model_cls)
+                    # Building the walks also reads the sampler and sliding layers from the declaration.
+                    model.config = SimpleNamespace(
+                        max_position_embeddings=max_seq_len, num_hidden_layers=layers,
+                        is_sliding=tuple(i < sliding for i in range(layers)), sliding_window=window,
+                        num_attention_heads=1, num_key_value_heads=1, head_dim=2, rope_theta=10000.0,
+                        vocab_size=100352,
+                    )
+                    serving = yaml.safe_load((Path(__file__).resolve().parents[2] / "configs" / serving).read_text())
+                    bound_window_chunks(model, serving, [KVSpec(resource_key="kv", nodes={"LLM"}, config=cfg)])
+                chunk = cfg.max_chunk_tokens.get("prefill_text")
+                self.assertLessEqual(request.pages(None, {"decode": 1024}, cfg), whole)
+                kv = KVManager(cfg=cfg, name="kv", joint_comm_group=None,
+                               transfer_engine_info=TransferEngineInfo("h", "h", LocalTransferEngine("h")),
+                               device=torch.device("cpu"), dtype=torch.bfloat16)
+                rids = []
+                while True:
+                    rid = f"r{len(rids)}"
+                    kv.ingest_request(rid, KVReqConfig(kv_layout=layout, loop_caps={"decode": 1024}))
+                    kv.ask(rid, "LLM", "prefill_text")
+                    if kv.reserve(rid, "LLM", "prefill_text", None) is not None:
+                        break
+                    rids.append(rid)
+                self.assertEqual((chunk, len(rids)), (deployment and 2048, admitted))
+                step = chunk or prompt
+                for done in range(0, prompt, step):
+                    for rid in rids:
+                        kv_step = KVStep(segments=(Segment(rid, "main", min(step, prompt - done)),))
+                        ctx = StepContext((rid,), "prefill_text", 0, False)
+                        ctx.chunk_tokens_after = {rid: max(prompt - done - step, 0)}
+                        ctx.reserve_whole_prefill = ALL_SET
+                        self.assertTrue(kv.admit(kv_step, ctx).ok)
+                        self.assertLessEqual(kv._held(rid), kv._allotments[rid].pages)
+                        kv.plan(kv_step, ctx)
+                        kv.commit(kv_step, ctx)
+
+    def test_spans_one_chunked_step_writes_hold_what_one_span_of_their_length_does(self):
+        """Text around an attachment, one step of a chunked walk, holds a 1024-token window and an 8192-token chunk of
+        128-token pages as one span of its length does: a span's scratch counts with its chunk's writes, not with every
+        earlier span of the step. And a scratch written early holds no more than the stream has written by then: under
+        an 8192-token window, 4096 tokens of it after the first 6000 hold 79 pages, fewer than the 129 of a chunk."""
+        window, chunks = RetentionPolicy(context_budget=1024), {"walk": 8192}
+        for scratch, want in ((0, 73), (256, 75)):
+            with self.subTest(scratch=scratch):
+                one = StreamLayout(spans=(PrefixSpan(64128, 64128, "walk", scratch=scratch),))
+                two = StreamLayout(spans=(
+                    PrefixSpan(64000, 64000, "walk"), PrefixSpan(128, 128, "walk", scratch=scratch, opens_step=False),
+                ))
+                self.assertEqual(two.pages({}, 128, window, chunks), want)
+                self.assertEqual(one.pages({}, 128, window, chunks), 73)
+        early = StreamLayout(spans=(
+            PrefixSpan(6000, 6000, "walk"), PrefixSpan(64000, 64000, "walk", scratch=4096, opens_step=False),
+        ))
+        self.assertEqual(early.pages({}, 128, RetentionPolicy(context_budget=8192), chunks), 129)
+
+    def test_a_deployment_bounds_a_window_pool_s_steps_by_its_chunk_budget(self):
+        """`bound_window_chunks` sets each walk's chunk budget on a window pool, as a worker cuts the walk's rows
+        (`ChunkingManagement.max_chunk_tokens`): the larger of the walk's budget and that of the combined walk it
+        also runs in, none where the serving config or sequence parallelism leaves its prompts whole, and none on a
+        pool whose nodes don't each admit for themselves."""
+        from mstar.model.base import bound_window_chunks
+        from mstar.model.submodule_base import ChunkingPolicy
+
+        graph = SimpleNamespace(get_nodes=lambda: {"LLM"})
+
+        class Model:
+            def chunking_policy_of(self):
+                return {
+                    ("LLM", "prefill"): ChunkingPolicy(walks=("prefill",), chunkable=True, max_batch_tokens=64),
+                    ("LLM", "mixed"): ChunkingPolicy(max_batch_tokens=96),
+                }
+
+            def get_graph_walk_graphs(self):
+                return {"prefill": graph, "decode": graph}
+
+            def combined_walk_of(self):
+                return {("LLM", "prefill"): "mixed", ("LLM", "decode"): "mixed"}
+
+        group = {"node_names": ["LLM"], "ranks": [0]}
+        for extra, leader, want in (
+            ({}, None, {"prefill": 96}),
+            ({"max_batch_tokens": {"LLM": {"mixed": 32}}}, None, {"prefill": 64}),
+            ({"max_batch_tokens": {"LLM": 32}}, None, {"prefill": 32}),
+            ({"max_batch_tokens": {"LLM": None}}, None, {}),
+            ({"node_groups": [{**group, "ranks": [0, 1], "sp_size": 2}]}, None, {}),
+            ({}, "LLM", {}),
+        ):
+            with self.subTest(extra=extra, leader=leader):
+                spec = KVSpec(resource_key="kv", nodes={"LLM"}, config=window_pool(), leader=leader)
+                bound_window_chunks(Model(), {"node_groups": [group], **extra}, [spec])
+                self.assertEqual(spec.config.max_chunk_tokens, want)
+
     def test_capacity_benchmark_counts_what_admission_lets_in(self):
         """At one rank `benchmark/kv_capacity.py` stops at the request admission makes wait. A
         request's window gives its pages back once its prompt is written, so one rank lets in
@@ -326,8 +554,8 @@ class SlidingWindowTests(unittest.TestCase):
         self.assertEqual([requests(1), requests(2)], [2, 2])
 
     def test_capacity_benchmark_finds_the_pool_a_model_declares_as_state(self):
-        """Command A+ declares its KV pool through `declare_state`, so its `get_node_resources`
-        alone holds none, and `benchmark/kv_capacity.py` raised for every Command A+ config."""
+        """Command A+ declares its KV pool through `declare_state`, and `benchmark/kv_capacity.py` once read only the
+        specs a model wrote by hand, so it raised for every Command A+ config."""
         from benchmark import kv_capacity
 
         fixture = Path(__file__).resolve().parents[2] / "mstar/model/command_a_plus/tests/fixtures/tiny_config.json"

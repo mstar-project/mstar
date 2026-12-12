@@ -88,8 +88,10 @@ class WorkerMetrics:
         self._transfers = EdgeTransfers("")
         # steps whose time starts from then on are counted
         self._counting_since = math.inf
-        # per cache, its prefix_tokens at start_counting(); None before
-        self._prefix_base: list[dict[str, tuple[int, int]]] | None = None
+        # node -> the prefix cache's (looked up, skipped) tokens (`Engine.prefix_tokens`), and their values at
+        # start_counting(); None before
+        self._prefix_tokens = engine.prefix_tokens
+        self._prefix_base: dict[str, tuple[int, int]] | None = None
         # `_preemptions`: the worker's counts per node.
         # `_preemption_base`, `_rebuild_base`: those counts, and each cache's rebuild_pages, at start_counting().
         self._preemptions = preemptions
@@ -130,16 +132,19 @@ class WorkerMetrics:
             Counter(family) for family in (catalog.SPEC_DRAFT_TOKENS, catalog.SPEC_ACCEPTED_TOKENS,
                                            catalog.SPEC_VERIFY_ROWS)
         ]
+        self._spec_position_base: dict[str, list[int]] = {}
+        self._spec_per_position = Counter(catalog.SPEC_ACCEPTED_PER_POSITION)
 
     def start_counting(self) -> None:
         """Count the steps whose time starts from now on (see ``step_done``),
         the prefix-cache lookups after this, and the tensors this rank reads
         from now on."""
         self._counting_since = time.perf_counter()
-        self._prefix_base = [dict(cache.prefix_tokens) for _, _, cache in self._kv]
+        self._prefix_base = dict(self._prefix_tokens())
         self._preemption_base = {node: astuple(counts) for node, counts in self._preemptions.items()}
         self._rebuild_base = [dict(cache.rebuild_pages) for _, _, cache in self._kv]
         self._spec_base = {node: _spec_values(spec) for node, spec in self._specs.items()}
+        self._spec_position_base = {node: spec.accepted_per_position().tolist() for node, spec in self._specs.items()}
         self._transfers = self._enable_transfers()
 
     def step_done(
@@ -177,8 +182,7 @@ class WorkerMetrics:
 
     def snapshot(self) -> list[MetricSnapshot]:
         """Every worker family in ``catalog.WORKER_FAMILIES`` order."""
-        prefix: dict[str, tuple[int, int]] = {}
-        for i, (key, nodes, cache) in enumerate(self._kv):
+        for key, nodes, cache in self._kv:
             counts = cache.page_counts()
             for node in nodes:
                 labels = (node, key)
@@ -186,20 +190,14 @@ class WorkerMetrics:
                 self._kv_total.set(labels, counts.total)
                 self._kv_cached.set(labels, counts.cached)
                 self._kv_lent.set(labels, counts.lent)
-            if self._prefix_base is None:
-                continue
-            base = self._prefix_base[i]
-            # list() first: the GPU thread adds a node's first lookup while this runs
-            for node, (queried, hit) in list(cache.prefix_tokens.items()):
-                if node in self.components:
-                    q0, h0 = base.get(node, (0, 0))
-                    q, h = prefix.get(node, (0, 0))
-                    prefix[node] = (q + queried - q0, h + hit - h0)
-        for node, (queried, hit) in prefix.items():
-            # the caches keep cumulative totals, so these are set, not added
-            self._prefix_query.set((node,), queried)
-            self._prefix_hit.set((node,), hit)
         if self._prefix_base is not None:
+            # list() first: the GPU thread adds a node's first lookup while this runs
+            for node, (queried, hit) in list(self._prefix_tokens().items()):
+                if node in self.components:
+                    q0, h0 = self._prefix_base.get(node, (0, 0))
+                    # the runner keeps cumulative totals, so these are set, not added
+                    self._prefix_query.set((node,), queried - q0)
+                    self._prefix_hit.set((node,), hit - h0)
             for node, counts in self._preemptions.items():
                 if node in self.components:
                     base = self._preemption_base.get(node, (0,) * len(self._preemption_counters))
@@ -214,6 +212,9 @@ class WorkerMetrics:
                 for counter, now, then in zip(self._spec_counters, _spec_values(spec), self._spec_base[node],
                                               strict=True):
                     counter.set((node,), now - then)
+                for position, (now, then) in enumerate(zip(spec.accepted_per_position().tolist(),
+                                                           self._spec_position_base[node], strict=True)):
+                    self._spec_per_position.set((node, str(position)), now - then)
         # a rank leading no node reports only its transfers
         pending = self._scheduler.pending_rows() if self.components else {}
         for node in self.components:
@@ -229,7 +230,7 @@ class WorkerMetrics:
             self._prefix_query.snapshot(), self._prefix_hit.snapshot(),
             *(counter.snapshot() for counter in self._preemption_counters), self._rebuild_pages.snapshot(),
             self._pending.snapshot(), self._host_used.snapshot(), self._host_total.snapshot(),
-            *(counter.snapshot() for counter in self._spec_counters),
+            *(counter.snapshot() for counter in self._spec_counters), self._spec_per_position.snapshot(),
             *self._transfers.snapshot(),
         ]
 

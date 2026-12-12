@@ -16,6 +16,8 @@ import functools
 import numpy as np
 import torch
 
+from mstar.engine.resources.kv.cache import kv_planes
+from mstar.engine.resources.kv.config import KVLayout
 from mstar.platforms import current_platform
 
 try:
@@ -188,7 +190,7 @@ class FA3PagedWrapper:
         if isinstance(kv_cache_layer, (tuple, list)):
             k, v = kv_cache_layer
         else:
-            k, v = kv_cache_layer[:, 0], kv_cache_layer[:, 1]
+            k, v = kv_planes(kv_cache_layer, KVLayout.NHD)
         if q.shape[0] < self._tokens or (q.shape[0] != self._tokens and not self.accelerator_graph):
             # the kernel reads the queries the plan's offsets name
             raise ValueError(f"FA3PagedWrapper planned {self._tokens} queries, got {q.shape[0]}")

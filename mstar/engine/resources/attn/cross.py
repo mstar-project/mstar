@@ -361,19 +361,23 @@ class FlashInferCrossManager(CrossAttentionManager):
     def resident_gather(self, step: "CapturedResidentStep") -> None:
         # the host still plans FlashInfer's schedule
         step.host_planned = True
+        pool = self._kv_cache_name
         if self._query_kv_cache_name is None:
             # its query packing comes off the step's rows, and it plans on the host whole
+            step.host_pages.add(pool)
             return
-        pool, query = self._kv_cache_name, step.streams[self._query_kv_cache_name]
+        query = step.streams[self._query_kv_cache_name]
         wrapper = self._cg_plan_states.get(CGSlotKey(bucket=step.bucket, slot=step.slot, label=query.label))
         if wrapper is not None and wrapper.supports_gather_resident:
             # the context's paged arrays come off the tables
-            table = step.block_tables[pool]
+            table = step.group_tables[pool][0].table
             wrapper.gather_resident(
                 step.store, step.slots, step.buffers.kv_len[pool], table.stride, table.col,
                 appends=not step.streams[pool].reads,
             )
             step.lengths_only.add(pool)
+        else:
+            step.host_pages.add(pool)
 
     @property
     def supports_preplan(self):
@@ -415,6 +419,10 @@ class FlashInferCrossManager(CrossAttentionManager):
         plan_states.clear()
         packings = self._query_packings(step, ctx)
         laps.lap("packing")
+        # this capture's context plan holds lengths and no page ids (`ResidentPlanner.lengths_only`)
+        lengths_only = ctx.resident is not None and (
+            (lease.bucket, lease.slot, self._kv_cache_name) in ctx.resident.lengths_only
+        )
         for plan_label, packing in packings.items():
             qo_indptr = tuple(packing.qo_indptr.tolist())
             num_rows = len(qo_indptr) - 1
@@ -426,7 +434,7 @@ class FlashInferCrossManager(CrossAttentionManager):
             request_ids = tuple(packing.request_ids)
             if ctx.is_preplan:
                 self._preplan_keys.append(state_key)
-            if ctx.resident is not None and (lease.bucket, self._kv_cache_name) in ctx.resident.lengths_only:
+            if lengths_only:
                 # FlashInfer's schedule reads only the lengths, which a context keeps
                 indptrs = context_out.cpu_indptrs
                 lens = indptrs.kv_lens.numpy().tobytes()

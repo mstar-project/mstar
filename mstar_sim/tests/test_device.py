@@ -127,30 +127,6 @@ def test_cuda_semantics():
         v, g = torch.empty(512, 256, 3, device="cuda"), torch.randn(512, 1, 1).cuda()
         assert torch._weight_norm(v, g, 0).shape == v.shape  # a composite's same-device check
         assert torch.stack([x.sum(), torch.ones((), device="cuda")]).shape == (2,)
-        # a block-scaled fp8 GEMM takes a partial last 128-block of N; no other bad scale
-        F, fp8 = torch.nn.functional, torch.float8_e4m3fn
-        a, w = torch.empty(128, 256, dtype=fp8, device="cuda"), torch.empty(208, 256, dtype=fp8, device="cuda").t()
-        rows, blocks = F.ScalingType.BlockWise1x128.value, F.ScalingType.BlockWise128x128.value
-        none = F.SwizzleType.NO_SWIZZLE.value
-        a_scale = torch.empty_strided((128, 2), (1, 128), dtype=torch.float32, device="cuda")
-        w_scale = torch.empty_strided((4, 2), (1, 4), dtype=torch.float32, device="cuda")
-
-        def scaled_mm(scale):
-            return torch._scaled_mm_v2(a, w, [a_scale], [rows], [none], [scale], [blocks], [none], None, torch.bfloat16)
-
-        assert scaled_mm(w_scale).shape == (128, 208)
-        try:
-            scaled_mm(w_scale.t())
-            raise SystemExit("a transposed scale was accepted")
-        except RuntimeError as e:
-            assert "blockwise scaling" in str(e)
-        rowwise = F.ScalingType.RowWise.value
-        try:  # a recipe with no 128-blocks takes no padded scale
-            torch._scaled_mm_v2(a, w, [torch.empty(128, 1, device="cuda")], [rowwise], [none],
-                                [torch.empty(256, device="cuda")], [rowwise], [none], None, torch.bfloat16)
-            raise SystemExit("a scale for a rounded-up N was accepted")
-        except RuntimeError as e:
-            assert "208 elements" in str(e)
         # mstar's custom ops run on the emulated GPU, kept operands included (their torch.empty
         # scratch is a cuda buffer, not host garbage), and a kept storage shares like any other
         @torch.library.custom_op("mstar_sim_test::plus_one", mutates_args=())
@@ -190,6 +166,96 @@ def test_cuda_semantics():
         print("ok")
     """)
     assert out.strip() == "ok"
+
+
+def test_scaled_mm_takes_the_scales_and_operands_its_recipe_does():
+    """torch's meta for ``_scaled_mm_v2`` checks shapes only; the emulator refuses what the CUDA
+    kernel would."""
+    run_sim("""
+        import torch
+        F, fp8, fp4 = torch.nn.functional, torch.float8_e4m3fn, torch.float4_e2m1fn_x2
+        none = F.SwizzleType.NO_SWIZZLE.value
+
+        def refused(a, b, scale_a, recipe_a, scale_b, recipe_b, why):
+            try:
+                torch._scaled_mm_v2(a, b, scale_a, recipe_a, [none] * len(recipe_a), scale_b, recipe_b,
+                                    [none] * len(recipe_b), None, torch.bfloat16)
+                raise SystemExit(f"accepted: {why}")
+            except ValueError as e:
+                assert why in str(e), e
+
+        # a block-scaled fp8 GEMM takes a partial last 128-block of N; no other bad scale
+        a, w = torch.empty(128, 256, dtype=fp8, device="cuda"), torch.empty(208, 256, dtype=fp8, device="cuda").t()
+        rows, blocks = F.ScalingType.BlockWise1x128.value, F.ScalingType.BlockWise128x128.value
+        a_scale = torch.empty_strided((128, 2), (1, 128), dtype=torch.float32, device="cuda")
+        w_scale = torch.empty_strided((4, 2), (1, 4), dtype=torch.float32, device="cuda")
+        assert torch._scaled_mm_v2(a, w, [a_scale], [rows], [none], [w_scale], [blocks], [none], None,
+                                   torch.bfloat16).shape == (128, 208)
+        refused(a, w, [a_scale], [rows], [w_scale.t()], [blocks], "scale_b must have shape 4 x 2")
+        # a recipe with no 128-blocks takes no padded scale
+        rowwise = F.ScalingType.RowWise.value
+        refused(a, w, [torch.empty(128, 1, device="cuda")], [rowwise], [torch.empty(256, device="cuda")], [rowwise],
+                "208 torch.float32 elements")
+        # scales right for the recipe, operands not: bf16, two e5m2, packed fp4 under tensorwise,
+        # fp8 under NVFP4. Operands too large to keep values are value-less and meet only the
+        # meta; small kept ones would go to torch's CPU kernel, which has checks of its own.
+        one, tensorwise = torch.ones((), device="cuda"), F.ScalingType.TensorWise.value
+
+        def square(dtype, k=128):
+            return torch.empty(128, k, dtype=dtype, device="cuda")
+
+        refused(square(torch.bfloat16), square(torch.bfloat16).t(), [one], [tensorwise], [one], [tensorwise],
+                "fp8 or fp4")
+        e5m2 = square(torch.float8_e5m2)
+        refused(e5m2, e5m2.t(), [one], [tensorwise], [one], [tensorwise], "two Float8_e5m2 matrices")
+        packed = square(fp4, k=64)
+        refused(packed, packed.t(), [one], [tensorwise], [one], [tensorwise], "take float8 operands")
+        nvfp4, e4m3 = F.ScalingType.BlockWise1x16.value, torch.float8_e4m3fn
+        nv_scale = torch.empty(128 * 8, dtype=e4m3, device="cuda")
+        refused(square(fp8), square(fp8).t(), [nv_scale], [nvfp4], [nv_scale], [nvfp4],
+                "take float4 (packed 2x) operands")
+        print("ok")
+    """)
+
+
+def test_flashinfers_mla_wrapper_refuses_as_post1_does():
+    """FlashInfer 0.7.6.post1's MLA plan counts a workspace's bytes before its first 16-byte
+    boundary against the partials, and its run checks ``q_pe`` against ``q_nope`` and the
+    planned query dtype."""
+    run_sim("""
+        import torch, flashinfer
+        i32 = dict(dtype=torch.int32)
+
+        def planned(workspace):
+            w = flashinfer.mla.BatchMLAPagedAttentionWrapper(workspace, backend="fa2")
+            w.plan(torch.tensor([0, 1], **i32), torch.tensor([0, 1], **i32), torch.tensor([0], **i32),
+                   torch.tensor([1], **i32), 16, 512, 64, 1, False, 0.1, torch.bfloat16, torch.bfloat16)
+            return w
+
+        def short(workspace) -> int:
+            try:
+                planned(workspace)
+            except ValueError as e:
+                return int(str(e).split("needs ")[1].split()[0])
+            raise SystemExit(f"a {workspace.numel()}-byte workspace held the plan")
+
+        probe = torch.empty(32, dtype=torch.uint8, device="cuda")
+        need = short(probe[-probe.data_ptr() % 16:][:16])
+        base = torch.empty(need + 32, dtype=torch.uint8, device="cuda")
+        start = -base.data_ptr() % 16
+        w = planned(base[start:start + need])  # on a boundary, exactly enough
+        assert short(base[start + 1:start + 1 + need]) == need + 15
+        q_nope = torch.empty(1, 16, 512, dtype=torch.bfloat16, device="cuda")
+        ckv, kpe = (torch.empty(1, 1, d, dtype=torch.bfloat16, device="cuda") for d in (512, 64))
+        for rows, dtype, why in ((2, torch.bfloat16, "must match before the last axis"),
+                                 (1, torch.float32, "q_pe.dtype=torch.float32 does not match the planned")):
+            try:
+                w.run(q_nope, torch.empty(rows, 16, 64, dtype=dtype, device="cuda"), ckv, kpe)
+                raise SystemExit(f"a q_pe of {rows} {dtype} rows was accepted")
+            except ValueError as e:
+                assert why in str(e), e
+        print("ok")
+    """)
 
 
 def test_a_parameter_given_another_gpus_data_is_on_that_gpu():
@@ -476,18 +542,22 @@ def test_flashinfers_planner_runs_short_of_a_small_workspace():
             raise SystemExit("a short workspace re-planned")
         except RuntimeError:
             unplanned()
-        # auto takes fa3, which keeps no partials, only where its kernels serve the plan
-        rows, pages = torch.tensor([0, 16, 32], dtype=torch.int32), torch.tensor([0, 2, 4], dtype=torch.int32)
-        for head_dim, kv_dtype, overflows in ((128, torch.bfloat16, False), (80, torch.bfloat16, True),
-                                              (128, torch.float8_e4m3fn, True)):
+        # auto takes fa3, which keeps no partials, only where its kernels serve the plan and some
+        # row has more than 64 queries
+        pages = torch.tensor([0, 5, 10], dtype=torch.int32)
+        for queries, head_dim, kv_dtype, overflows in ((80, 128, torch.bfloat16, False),
+                                                       (16, 128, torch.bfloat16, True),
+                                                       (80, 80, torch.bfloat16, True),
+                                                       (80, 128, torch.float8_e4m3fn, True)):
             auto = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
                 torch.empty(1024, dtype=torch.uint8, device="cuda"), "NHD", use_cuda_graph=True,
                 qo_indptr_buf=torch.zeros(3, **i32), paged_kv_indptr_buf=torch.zeros(3, **i32),
-                paged_kv_indices_buf=torch.zeros(8, **i32), paged_kv_last_page_len_buf=torch.ones(2, **i32))
+                paged_kv_indices_buf=torch.zeros(10, **i32), paged_kv_last_page_len_buf=torch.ones(2, **i32))
+            rows = torch.tensor([0, queries, 2 * queries], dtype=torch.int32)
             try:
-                auto.plan(rows, pages, torch.arange(4, dtype=torch.int32), torch.tensor([16, 16], dtype=torch.int32),
+                auto.plan(rows, pages, torch.arange(10, dtype=torch.int32), torch.tensor([16, 16], dtype=torch.int32),
                           8, 8, head_dim, 16, causal=True, q_data_type=torch.bfloat16, kv_data_type=kv_dtype)
-                assert not overflows, (head_dim, kv_dtype)
+                assert not overflows, (queries, head_dim, kv_dtype)
             except RuntimeError as e:
                 assert overflows and "allocating memory for batch_prefill_tmp_v" in str(e), e
         # tensor-core decode's auto is fa2, or the rule's answer when fp8 is in play
@@ -582,7 +652,7 @@ def test_flashinfers_planner_port_answers_as_flashinfers_own():
             if c["planner"] == "fa2":
                 return prefill_allocations(c["qo"], c["kv"], c["rows"], batch, *c["heads"], c["page"], c["graph"],
                                            *c["hd"], c["window"], c["fixed"], c["disable"], c["colocated"],
-                                           c["uniform"], kv_bytes=c["kv_bytes"])
+                                           c["uniform"], c["fixed_uniform"], kv_bytes=c["kv_bytes"])
             if c["planner"] == "fa3":
                 return fa3_allocations(c["qo"], c["rows"], batch, c["heads"][0], c["graph"], c["hd"][1])
             if c["planner"] == "mla":

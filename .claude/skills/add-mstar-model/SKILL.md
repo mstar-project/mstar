@@ -17,7 +17,7 @@ Check your own work against both before anything else, because both produce code
 
 **Collapsing the graph onto one node.** The tell is a single node holding the LLM *and* the decoder (or the VAE, or the codec), often named after the model itself. It works, and it throws away disaggregation: nothing in that model can be placed on a separate GPU or scheduled independently again. Fusing stages is a legitimate optimization for capture size — qwen3-omni fuses talker and code predictor deliberately — but it is a choice made after the split, with a reason, not the starting point.
 
-**Drifting to model-owned resources.** State ends up in the submodule because that is the path of least resistance. If you are writing allocation, capacity limits, cleanup or a stable buffer address under `mstar/model/`, that is invariant 1, and the answer is a declaration: state in `declare_state`, anything else in `get_node_resources`.
+**Drifting to model-owned resources.** State ends up in the submodule because that is the path of least resistance. If you are writing allocation, capacity limits, cleanup or a stable buffer address under `mstar/model/`, that is invariant 1, and the answer is a declaration in `declare_state`.
 
 ## Phase 0 — Verify the contract in the checkout, not in the docs
 
@@ -84,7 +84,7 @@ Keep resident capacity separate from one-step batching: a pool may retain many s
 
 **Register it: [registration.md](references/registration.md) is the checklist.** `test/modular/test_model_registration.py` enforces the registry, the CLI default config and the docs row, so CI catches those three. Forgetting the CLI entry means `mstar serve <model>` exits `unknown model` no matter how correct the code is.
 
-If the model gets OpenAI routes, its adapter lands in both frontends: the Python HTTP frontend is being retired, so the Rust port (`rust/server/src/adapters/`) is part of the adapter, not a follow-up (AGENTS.md invariant 15; [registration.md](references/registration.md) §5).
+If the model gets OpenAI routes, its Rust adapter (`rust/server/src/adapters/`) lands in the same PR as its `ADAPTER_REGISTRY` entry (AGENTS.md invariant 15; [registration.md](references/registration.md) §5).
 
 Grep for callers before overriding any base-model or submodule hook — the hook surface contains refactored-out methods that nothing calls, and overriding one is a silent no-op.
 

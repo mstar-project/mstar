@@ -573,6 +573,9 @@ class ChunkingPolicy:
 
     ``reserve_whole_prefill``: whether a first chunk reserves the KV the
     whole prefill needs, so a part-done row cannot wedge on a full arena.
+    In a pool that keeps a window, the window's layers reserve only the step
+    where the pool keeps allotments, since the pages a window releases stay
+    in the row's allotment for its later chunks (`KVManager._window_span`).
     Counted in tokens, so a walk whose KV grows by something else sets False
     and reserves per chunk.
 
@@ -718,91 +721,6 @@ class ARNodeInputs(NodeInputs):
 
 
 @dataclass
-class PerRequestState:
-    """Engine-owned per-request state a submodule persists across forwards.
-
-    Submodules stash whatever a request's later steps need (schedulers,
-    conditioning latents, packing metadata) instead of keeping private
-    ``dict[request_id, ...]`` attributes. The engine owns the lifecycle: it
-    injects the batch's states via ``ModelInputsFromEngine.per_request_states``
-    and drops a request's state when the request is removed — no submodule
-    cleanup code required.
-
-    ``tensors`` vs ``kwargs`` split by value kind: device tensors go in
-    ``tensors``, everything else (numbers, dicts, scheduler objects) in
-    ``kwargs``. ``disag_shared_keys`` is reserved for PD disaggregation —
-    marked keys would travel with the request (tensors via the tensor
-    manager, kwargs with the forward-pass info); no engine implements the
-    transfer yet.
-    """
-
-    tensors: dict[str, torch.Tensor] = field(default_factory=dict)
-    kwargs: dict[str, Any] = field(default_factory=dict)
-    disag_shared_keys: set[str] = field(default_factory=set)
-
-    def add(self, key: str, value) -> None:
-        if isinstance(value, torch.Tensor):
-            self.kwargs.pop(key, None)
-            self.tensors[key] = value
-        else:
-            self.tensors.pop(key, None)
-            self.kwargs[key] = value
-
-    def add_all(self, **kwargs) -> None:
-        for key, value in kwargs.items():
-            self.add(key, value)
-
-    def remove(self, keys) -> None:
-        for key in ([keys] if isinstance(keys, str) else keys):
-            self.tensors.pop(key, None)
-            self.kwargs.pop(key, None)
-
-    def get(self, key: str, default=None):
-        if key in self.tensors:
-            return self.tensors[key]
-        return self.kwargs.get(key, default)
-
-    def __getitem__(self, key: str):
-        if key in self.tensors:
-            return self.tensors[key]
-        return self.kwargs[key]
-
-    def __contains__(self, key: str) -> bool:
-        return key in self.tensors or key in self.kwargs
-
-
-class LazyRequestStates(Mapping):
-    """The batch's ``PerRequestState``s, resolved on first read.
-
-    Only a couple of submodules read these, but the engine builds the view for
-    every step of every node; materialising the dict there is bs dict inserts
-    (and, for a padded step, bs ``PerRequestState`` allocations) per step that
-    nothing usually looks at.
-    """
-
-    __slots__ = ("_submodule", "_rids", "_members")
-
-    def __init__(self, submodule: "NodeSubmodule", rids: "Sequence[str]"):
-        self._submodule = submodule
-        self._rids = rids
-        self._members: set[str] | None = None
-
-    def __getitem__(self, rid: str) -> "PerRequestState":
-        # membership set built on first read, so a step nobody reads pays nothing
-        if self._members is None:
-            self._members = set(self._rids)
-        if rid not in self._members:
-            raise KeyError(rid)
-        return self._submodule.request_state(rid)
-
-    def __iter__(self):
-        return iter(self._rids)
-
-    def __len__(self) -> int:
-        return len(self._rids)
-
-
-@dataclass
 class ModelInputsFromEngine:
     request_ids: list[str]
     per_request_info: dict[str, CurrentForwardPassInfo]
@@ -818,11 +736,6 @@ class ModelInputsFromEngine:
     # here: a bucket that fits is not enough, since ``can_lease`` may have
     # refused the batch, and the step declared its own attention instead.
     piecewise_leases: "Mapping[str, SlotLease]" = field(default_factory=dict)
-
-    # The batch's per-request states, injected by the engine (None on paths
-    # that don't carry them, e.g. CUDA-graph capture with synthetic requests).
-    # Usually a ``LazyRequestStates`` view rather than a materialised dict.
-    per_request_states: "Mapping[str, PerRequestState] | None" = None
 
     # This step's declaration, as ``declare_step`` returned it. A forward
     # that has to agree with its own declaration reads it here rather than
@@ -930,12 +843,6 @@ class NodeSubmodule(torch.nn.Module, ABC):
 
     def __init__(self):
         super().__init__()
-        # Per-request state store. prepare_inputs-time code (no engine inputs
-        # in scope) reaches it via ``request_state``; preprocess/forward read
-        # the engine-injected ``ModelInputsFromEngine.per_request_states`` view
-        # of the same objects. The engine removes a request's entry via
-        # ``cleanup_request`` when the request is removed.
-        self.request_states: dict[str, PerRequestState] = {}
         # Engine-built resources for this submodule's node (KV cache pool,
         # embedder, scratch caches), bound once at load. Empty until then
         # and on engines that build none.
@@ -953,9 +860,9 @@ class NodeSubmodule(torch.nn.Module, ABC):
         A layer body (attention, cross-attention) calls the resources
         directly — ``attn.run``, ``kv.write_kv``, ``pos.apply_qk`` — so it
         needs its own references. It resolves them here, once at load, by the
-        labels the model declared in ``declare_state`` or
-        ``get_node_resources``; a layer that names a label this node doesn't
-        have fails at bind rather than in the middle of a forward.
+        labels the model declared in ``declare_state``; a layer that names a
+        label this node doesn't have fails at bind rather than in the middle of
+        a forward.
         """
         from mstar.engine.resources.sequence_shard import SequenceShard
 
@@ -1036,13 +943,6 @@ class NodeSubmodule(torch.nn.Module, ABC):
         """
         del graph_walk
         return False
-
-    def request_state(self, request_id: str) -> PerRequestState:
-        """The request's state, created on first access."""
-        state = self.request_states.get(request_id)
-        if state is None:
-            state = self.request_states[request_id] = PerRequestState()
-        return state
 
     def get_device(self):
         # Cached rather than read off ``parameters()``, which walks the module
@@ -1225,10 +1125,12 @@ class NodeSubmodule(torch.nn.Module, ABC):
 
     def resident_walks(self) -> frozenset[str]:
         """Walks whose captured steps may read their rows off the resident
-        tables (`mstar.engine.resources.resident`). A walk here runs, for each
-        resource, one stream that takes one token a row or one it only reads
-        (span 0), with no forks or retention, and its `preprocess` reads no
-        planned position or KV location: the forward's graph fills those in.
+        tables (`mstar.engine.resources.resident`). Each resource uses one
+        stream, with no forks or retention. Each row reads the stream (span 0)
+        or appends one token or a fixed-span verify block.
+        Each verifying KV pool covers every real row in replay order on its
+        captured stream and span. The walk's `preprocess` reads no planned
+        position or KV location. The forward's graph fills those in.
         The engine still refuses if a resource can't."""
         return frozenset()
 
@@ -1598,15 +1500,12 @@ class NodeSubmodule(torch.nn.Module, ABC):
 
         Runs on the worker's main thread, so host work worth starting early
         belongs on a thread of the submodule's own, and nothing here may touch
-        the device. State goes in :meth:`request_state`, which the removal of
-        the request frees. Default: nothing.
+        the device. What it keeps for the request is freed in `cleanup_request`.
+        Default: nothing.
         """
 
     def cleanup_request(self, request_id: str):
-        """Remove per-request state when a request completes. The engines call
-        this on request removal; overrides with extra internal state should
-        call super()."""
-        self.request_states.pop(request_id, None)
+        """Drop what the submodule keeps for ``request_id`` when the request is removed. Default: nothing."""
 
 
 def with_segment_steps(step: SubmoduleStep | None, keys: Sequence[str]) -> SubmoduleStep | None:

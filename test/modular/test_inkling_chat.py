@@ -18,7 +18,6 @@ from mstar.api_server.openai.inkling_chat import (
     TOOL_JSON,
     TOOL_TEXT,
     InklingReplyParser,
-    forced_prefix,
 )
 
 
@@ -199,16 +198,12 @@ def test_what_follows_the_arguments_value_drops():
     _, content, calls, parser = _check(reply)
     assert (content, [(c["name"], c["arguments"]) for c in calls]) == ("", [("f", '{"a":"x}","b":[1,{"c":2}]}')])
     assert parser.finish_reason == "tool_calls"
-    _, _, calls, _ = _check(f'{{"city":"Oslo"}}}} and then I said{END_MESSAGE}', forced_call="get_weather")
-    assert calls[0]["arguments"] == '{"city":"Oslo"}'
 
 
 def test_whitespace_before_the_arguments_is_not_theirs():
     """Spaces after ``"args":`` are not the arguments', however the reply is cut into pieces."""
     _, _, calls, _ = _check(f'{MESSAGE_MODEL}f{TOOL_JSON}{{"name":"f","args":  \n {{"a": 1}} }}{END_MESSAGE}')
     assert calls[0]["arguments"] == '{"a": 1}'
-    _, _, calls, _ = _check(f'  {{"city":"Oslo"}}}}{END_MESSAGE}', forced_call="get_weather")
-    assert calls[0]["arguments"] == '{"city":"Oslo"}'
     assert _check(f'{MESSAGE_MODEL}f{TOOL_JSON}{{"name":"f","args": 5 }}{END_MESSAGE}')[2][0]["arguments"] == "5"
 
 
@@ -220,13 +215,6 @@ def test_a_payload_that_never_reaches_its_arguments_stays_text():
     # a head that ends past the bound is text in every chunking, whole too
     long_head = '{"name":"' + "y" * 1100 + '","args":{}}'
     assert _check(f"{MESSAGE_MODEL}{TOOL_JSON}{long_head}{END_MESSAGE}")[1:3] == (long_head, [])
-
-
-def test_a_forced_call_begins_inside_its_arguments():
-    _, content, calls, parser = _check(f'{{"city":"Paris"}}}}{END_MESSAGE}', forced_call="get_weather")
-    assert content == "" and [(c["name"], c["arguments"]) for c in calls] == [("get_weather", '{"city":"Paris"}')]
-    assert parser.finish_reason == "tool_calls"
-    assert forced_prefix("get_weather") == f'{MESSAGE_MODEL}get_weather{TOOL_JSON}{{"name":"get_weather","args":'
 
 
 def test_single_call_ends_the_reply_at_its_first_call():
@@ -264,7 +252,7 @@ WEATHER = {"type": "function", "function": {"name": "get_weather", "parameters":
 TIME = {"type": "function", "function": {"name": "get_time", "parameters": {"type": "object", "properties": {}}}}
 
 
-def test_the_adapter_sends_the_turns_and_tools_to_the_template(tmp_path):
+def test_the_adapter_sends_the_turns_and_tool_fields_to_the_prompt(tmp_path):
     from mstar.api_server.openai.adapters import ADAPTER_REGISTRY
 
     adapter = ADAPTER_REGISTRY["inkling2_mini"]
@@ -274,29 +262,19 @@ def test_the_adapter_sends_the_turns_and_tools_to_the_template(tmp_path):
         {"role": "assistant", "content": None, "tool_calls": [{"id": "call_1", "type": "function", "function": {
             "name": "get_weather", "arguments": '{"city":"Paris"}'}}]},
         {"role": "tool", "tool_call_id": "call_1", "content": "Sunny"},
-    ], tools=[WEATHER])
+    ], tools=[WEATHER, TIME], tool_choice="required", parallel_tool_calls=False)
     mk = adapter.chat_to_request(req, tmp_path).model_kwargs
-    assert [m["role"] for m in mk["messages"]] == ["system", "user", "assistant", "tool"]
-    assert mk["tools"] == [WEATHER] and "reply_prefix" not in mk
-
-
-@pytest.mark.parametrize("choice,forced", [
-    ("required", "get_weather"), ({"type": "function", "function": {"name": "get_weather"}}, "get_weather"),
-])
-def test_a_forced_call_opens_the_reply(tmp_path, choice, forced):
-    from mstar.api_server.openai.adapters import ADAPTER_REGISTRY
-
-    adapter = ADAPTER_REGISTRY["inkling2_mini"]
-    req = _chat(messages=[{"role": "user", "content": "Weather?"}], tools=[WEATHER], tool_choice=choice)
-    assert adapter.chat_to_request(req, tmp_path).model_kwargs["reply_prefix"] == forced_prefix(forced)
+    assert [m["role"] for m in mk["messages"]] == ["developer", "user", "assistant", "tool"]
+    assert (mk["tools"], mk["tool_choice"], mk["parallel_tool_calls"]) == ([WEATHER, TIME], "required", False)
+    # the reply opens as the model writes it: a named function's call is a call like any other
+    req = _chat(messages=req.messages, tools=[WEATHER], tool_choice={"type": "function", "function": {
+        "name": "get_weather"}})
     parser = adapter.make_output_parser(req)
-    assert parser.feed('{"city":"Oslo"}}' + END_MESSAGE)[0]["tool_calls"][0]["function"]["name"] == forced
+    assert parser.feed(MESSAGE_MODEL + _tool_block("get_weather", "{}"))[0]["tool_calls"][0]["function"]["name"] \
+        == "get_weather" and parser.done
 
 
 @pytest.mark.parametrize("body,error", [
-    ({"tools": [WEATHER, TIME], "tool_choice": "required"}, "takes one tool"),
-    ({"tool_choice": "required"}, "needs tools"),
-    ({"tools": [WEATHER], "tool_choice": {"type": "function", "function": {"name": "nope"}}}, "names no function"),
     ({"tools": [WEATHER], "tool_choice": "sometimes"}, "tool_choice takes"),
     ({"tools": [WEATHER], "parallel_tool_calls": "no"}, "must be a boolean"),
 ])

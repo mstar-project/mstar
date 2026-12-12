@@ -22,8 +22,7 @@ import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 
-from fastapi import HTTPException
-
+from mstar.api_server.errors import APIError
 from mstar.api_server.request_types import APIServerMessage, LoraAdapterResult
 from mstar.engine.resources.lora.config import LoraReqConfig, LoraSpec
 from mstar.engine.resources.spec import ResourceReqConfig
@@ -109,7 +108,7 @@ class LoraAdapterOps:
         busy = {op.body.lora_name for op in self._pending.values()}
         for config in configs:
             if isinstance(config, LoraReqConfig) and config.adapter in busy:
-                raise HTTPException(
+                raise APIError(
                     status_code=409,
                     detail=f"LoRA adapter '{config.adapter}' is being loaded or unloaded; retry once that is done",
                 )

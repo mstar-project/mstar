@@ -135,6 +135,7 @@ from mstar.engine.state.contract import (
     SampleStep,
     Selected,
     SeqShard,
+    ShortConv,
     Size,
     TensorType,
     TopK,
@@ -156,14 +157,13 @@ HOLE, HOLE_SLOT = -1.0e4, 64
 
 
 def node_resources(model: "Model", *, setup: "StateSetup | None" = None) -> list[NodeResourceSpec]:
-    """The specs ``model`` declares through `declare_state`, then the ones it writes by hand."""
+    """The specs ``model`` declares through `declare_state`."""
     declarations = model.declare_state()
     setup = _with_walks(model, declarations, setup or StateSetup())
-    specs = build_specs(
+    return build_specs(
         declarations, kernel_settings=model.kernel_settings(), setup=setup,
         combined_walks=model.get_combined_graph_walks(),
     )
-    return specs + list(model.get_node_resources() or [])
 
 
 def _with_walks(model: "Model", declarations: Sequence[Array | Sampler], setup: "StateSetup") -> "StateSetup":
@@ -785,6 +785,11 @@ class OpBinding:
     plans: ClassVar[bool] = True
     # whether it runs an `Attend` that declares a position bias or sinks; `_bindings` refuses one anywhere else
     takes_read_args: ClassVar[bool] = False
+    def writes_snapshots(self, op: Op) -> bool:
+        """Whether the model's kernels that run ``op`` on the pool's blocks write its prefix snapshots too
+        (`snapshot_rows`), where no resource of the update's own does."""
+        del op
+        return False
 
     @property
     def kept_window_binding(self) -> "OpBinding | None":
@@ -905,26 +910,37 @@ class PagedAttend(OpBinding):
         return super().for_mask(mask)
 
     def specs(self, array: Array, key: str, read: Read) -> list[NodeResourceSpec]:
-        windowed = isinstance(read.mask, Window)
+        if isinstance(read.mask, Window):
+            window = read.mask.size
+        elif isinstance(read.mask, DraftBlock):
+            window = read.mask.window
+        else:
+            window = None
         # AttentionConfig.layers counts among the pool's layers
         kv_layer = pool_layers(array)
         return [AttentionSpec(
             resource_key=key, nodes=array.nodes,
             config=AttentionConfig(
                 kv_cache=array.name,
-                sliding_window=read.mask.size if windowed else None,
-                layers=tuple(kv_layer[layer] for layer in sorted(read_layers(array, read))) if windowed else None,
+                sliding_window=window,
+                layers=tuple(kv_layer[layer] for layer in sorted(read_layers(array, read)))
+                if window is not None else None,
                 sm_scale=read.op.scale,
                 # a spec field, so a backend that can't hide keys refuses it at startup (`_refuse_unread`)
                 hide_last=read.mask.hide_last if isinstance(read.mask, DraftBlock) else 0,
                 verify_span=array.verify_span,
+                # where it changes the plan alone, a window counted back from the row's end or a verify block, so a
+                # plain bidirectional read still shares its layers' resource with a causal one
+                block_queries=not read.mask.uses_query_position and (window is not None or array.verify_span > 1),
                 position_bias=read.op.position_bias,
                 sinks=read.op.sinks,
+                output_gate=read.op.gate,
             ),
         )]
 
     def steps(self, array: Array, key: str, read: Read, declared: ArrayStep, segments, steps: dict[str, Any]) -> None:
-        steps[key] = AttentionStep(segments=segments, causal=read.mask.uses_query_position, verify=declared.verify)
+        steps[key] = AttentionStep(segments=segments, causal=read.mask.uses_query_position, verify=declared.verify,
+                                   fixed_layout=declared.fixed_layout)
 
     def apply(self, spec: NodeResourceSpec | None, settings: Mapping[str, Any]) -> None:
         """The decode keys go through the spec's own YAML path and its checks, as they do under `resources:`."""
@@ -1196,11 +1212,15 @@ class PagedRead(Protocol):
         self, q: torch.Tensor | None, label: str, kv_cache_layer: torch.Tensor, k=None, v=None, layer_idx: int = 0,
         **read_args: torch.Tensor,
     ) -> torch.Tensor | Reached:
-        """``read_args``: what the read's `Attend` declares each read passes, ``bias_query``, ``bias_table`` and
-        ``sinks``, for the one backend that takes them (`AttnBackend.REL_BIAS`)."""
+        """``read_args``: what the read's `Attend` declares each read passes, ``bias_logits``, ``sinks`` and
+        ``gate``, for the one backend that takes them (`AttnBackend.REL_BIAS`)."""
 
     @abstractmethod
     def select_last_hidden(self, x: torch.Tensor, label: str = "main") -> torch.Tensor: ...
+
+    def read_rows(self, label: str) -> tuple[torch.Tensor, torch.Tensor]:
+        """The rows the step's read attends, as its kernel sees them (`calls.read_rows`)."""
+        ...
 
 
 class PagedLatentAttend(OpBinding):
@@ -1449,10 +1469,6 @@ class Rewind(OpBinding):
     move their stream back by what its row didn't keep, before anything reads its length again."""
 
     def check(self, array: Array, key: str, verify: Verify) -> None:
-        windowed = sorted(name for name, read in array.reads.items() if isinstance(read.mask, Window))
-        if windowed:
-            raise _no_layout(array, f"verify_span {verify.span} beside Window reads {windowed}, whose pool keeps KV "
-                                    "groups, and `KVManager.correct_len` moves no grouped stream")
         if len(array.nodes) > 1:
             raise _no_layout(array, f"verify_span {verify.span} on nodes {sorted(array.nodes)}: a step publishes its "
                                     "lengths before the next admit takes its rejected entries back, so another node "
@@ -1461,22 +1477,17 @@ class Rewind(OpBinding):
     def resource(self, array: Array, key: str) -> str:
         return array.name
 
+    @staticmethod
+    def scratch(span: int) -> int:
+        """From one entry short of the cap, the final block can write ``span`` entries, and the next block
+        already in flight can write another ``span`` before the stop lands."""
+        return 2 * span - 1
+
     def rows(self, layout: Layout, span: int) -> Layout:
-        """The rows a request's ``layout`` takes in the pool. Its growth counts the entries a row keeps, and a verify
-        block writes ``span`` entries from the kept length before the settle takes the rejected ones back. The worker
-        has built the next step before a step's stop lands, so after a step that keeps ``cap - 1`` entries in all,
-        one that keeps its whole block and stops, the step after it writes ``span`` more: ``2 * span - 1`` past
-        the kept entries, scratch, which admission reserves."""
-        return replace(layout, scratch=max(layout.scratch, 2 * span - 1))
+        return replace(layout, scratch=max(layout.scratch, self.scratch(span)))
 
     def attach(self, handle: ArrayHandle, key: str, run: Any) -> None:
         """Give ``handle`` the run of its verify steps over ``run``, the array's pool."""
-        # `check` sees only the array's own reads, and a sliding-window attention the node declares beside them groups
-        # the pool too
-        groups = len(run.config.groups)
-        if groups > 1:
-            raise _no_layout(handle.array, f"verify_span {handle.array.verify_span} over pool {key!r}, which keeps "
-                                           f"{groups} KV groups, and `KVManager.correct_len` moves no grouped stream")
         handle.verify = RewindRun(handle, run)
 
 
@@ -2282,6 +2293,34 @@ class ConvOnLinearAttn(OpBinding):
         return linear[0]
 
 
+class ShortConvOnValue(OpBinding):
+    """`ShortConv` on a Value. The caller's kernels run it on the pool's blocks in place, at the slots `row_slots`
+    gives, so its key maps to the pool and it has no spec or step of its own. Where the op opts in
+    (`ShortConv.writes_snapshots`) they write the prefix snapshots a prompt step keeps too, at the slots
+    `snapshot_rows` gives. It settles a verify step by doing nothing: each row's entries are kept by position, and a
+    rejected token's lies past the row's length."""
+
+    def writes_snapshots(self, op: ShortConv) -> bool:
+        return op.writes_snapshots
+
+    def check(self, array: Array, key: str, op: ShortConv) -> None:
+        ring = array.entry.tensors["conv"].shape[1]
+        need = array.verify_span + op.kernel - 1
+        if ring < need:
+            raise _no_layout(array, f"updates[{key!r}] keeps {ring} entries a row, and a verify block of "
+                                    f"{array.verify_span} tokens and the {op.kernel - 1} taps before it take {need}, "
+                                    "so the block's writes would land on the taps it reads")
+
+    def resource(self, array: Array, key: str) -> str:
+        return array.name
+
+    def settles(self, array: Array) -> bool:
+        return array.verify_span > 1
+
+    def settle(self, run: Any, kept: torch.Tensor, label: str) -> None:
+        return
+
+
 # Handles
 
 
@@ -2321,7 +2360,7 @@ class PagedArrayHandle(ArrayHandle):
             layer: self.reads[key]
             for key, read in array.reads.items() for layer in read_layers(array, read)
         }
-        # the arguments a layer's read passes on to its kernel: its `Attend`'s position bias and sinks
+        # the arguments a layer's read passes on to its kernel: its `Attend`'s position bias, sinks and gate
         self._read_args: dict[int, frozenset[str]] = {
             layer: read.op.read_args
             for read in array.reads.values() if isinstance(read.op, Attend) and read.op.read_args
@@ -2512,6 +2551,12 @@ class PagedArrayHandle(ArrayHandle):
     def _last_token_read(self) -> Any:
         """The resource whose plan selects each segment's last token."""
         return self.first_read
+
+    def _read_rows(self, read: str) -> tuple[torch.Tensor, torch.Tensor]:
+        self._check_open("read_rows")
+        if read not in self.reads:
+            raise self._refusal(f"read_rows of {read!r}, and the array declares reads {sorted(self.reads)}")
+        return self.reads[read].read_rows(self.label)
 
     def _step_ops(self, walk: str | None) -> Sequence[tuple[str, BoundOp]]:
         return self._ops
@@ -3126,6 +3171,21 @@ class ValueHandle(ArrayHandle):
         for field in kind.writes:
             self._record_update(field, layer)
         return runner, views
+
+    def _row_slots(self) -> tuple[torch.Tensor, int]:
+        self._check_open("row_slots")
+        if ShortConv not in self._runners:
+            raise self._refusal("row_slots, which addresses the blocks a ShortConv's caller runs on, and the array "
+                                "declares no ShortConv")
+        rows = self._pool.addressing(self.label)
+        return rows.slot_indices[: rows.num_rows], self._pool.pad_index
+
+    def _snapshot_rows(self) -> torch.Tensor | None:
+        self._check_open("snapshot_rows")
+        if not any(bound.binding.writes_snapshots(bound.declared) for bound in self._bindings):
+            raise self._refusal("snapshot_rows, which places the snapshots a ShortConv's caller writes, and the array "
+                                "declares no ShortConv that sets writes_snapshots")
+        return self._pool.addressing(self.label).snapshot_rows
 
     def _openable(self) -> int:
         return self._pool.num_free_slots
@@ -4278,15 +4338,23 @@ class ValueStorage(Storage):
     def _specs(self, array: Array, arrays: Sequence[Array]) -> tuple[list[NodeResourceSpec], tuple[BoundOp, ...]]:
         bound = _bindings(self, array)
         ops = _op_specs(array, bound)
-        kv_cache = None
-        if any(spec.writes_prefix_snapshots for spec in ops):
-            # the snapshots its update kernels take are keyed by the pages of the one paged array on its nodes
-            holders = [other for other in arrays if storage_of(other).holds_row_entries and other.nodes & array.nodes]
+        # an update the model's kernels run on the blocks, which write its snapshots there too (`snapshot_rows`)
+        by_caller = any(each.binding.writes_snapshots(each.declared) for each in bound)
+        kv_cache, kv_peers = None, ()
+        if by_caller or any(spec.writes_prefix_snapshots for spec in ops):
+            # the snapshots its update kernels take are keyed by the pages of the one paged array on its nodes, or
+            # where a drafter's array sits beside it, the one over the Value's own layers; they sit where the others'
+            # pages end too, as a hit skips its tokens in each
+            paged = [other for other in arrays if storage_of(other).holds_row_entries and other.nodes & array.nodes]
+            holders = paged
+            if len(paged) > 1:
+                holders = [other for other in paged if other.layers == array.layers] or paged
             if len(holders) != 1 or not array.nodes <= holders[0].nodes:
-                raise _no_layout(array, f"its nodes must hold one append-only array, the one "
+                raise _no_layout(array, f"its nodes must hold one append-only array, or one over its layers, the one "
                                         f"RecurrentStateConfig.kv_cache links to, and they hold "
                                         f"{[other.name for other in holders]}")
             kv_cache = holders[0].name
+            kv_peers = tuple(sorted(other.name for other in paged if other.name != kv_cache))
         layouts = _field_layouts(array, bound)
         blocks = {field: layouts[field].block(tensor) for field, tensor in array.entry.tensors.items()}
         for each in bound:
@@ -4297,6 +4365,8 @@ class ValueStorage(Storage):
                 num_layers=len(array.layers),
                 blocks=blocks,
                 kv_cache=kv_cache,
+                kv_peers=kv_peers,
+                caller_snapshots=by_caller,
                 labels=tuple(sorted(array.labels)),
                 prefill_rewrites=array.prefill_rewrites,
             ),
@@ -4578,6 +4648,7 @@ BINDINGS: dict[tuple[Storage, type[Op | Positions | Verify | None]], OpBinding] 
     (VALUE, Mamba2): SSD(),
     (VALUE, CausalConv): ConvOnLinearAttn(),
     (VALUE, KimiDelta): KDA(),
+    (VALUE, ShortConv): ShortConvOnValue(),
     (VALUE, Verify): UpdateSettle(),
 }
 

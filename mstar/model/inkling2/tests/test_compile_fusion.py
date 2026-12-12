@@ -2,29 +2,35 @@
 
 from __future__ import annotations
 
+import dataclasses
 import math
+from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 import torch
 from torch import nn
 
+from mstar.engine.accelerator_graph_config import DETERMINISTIC_COMPILE_MODE
+from mstar.engine.accelerator_graph_runner import compile_kwargs
 from mstar.engine.precision import apply_precision
-from mstar.engine.resources.rms_norm.rms_norm import _rms_norm_portable
+from mstar.model.components.norm import rms_norm_no_weight
+from mstar.model.inkling2.components import language_model
 from mstar.model.inkling2.components.language_model import (
-    ConvIndex,
-    DynamicConv,
+    AttnResidual,
+    ConvSlots,
     Inkling2ForCausalLM,
     Inkling2TextModel,
-    MessageGate,
+    MessageGates,
     MessageResidual,
-    StateMix,
     StepInputs,
-    _rms,
-    _rms_norm_cast,
-    conv_index,
+    conv_slots,
 )
 from mstar.model.inkling2.config import Inkling2Config
 from mstar.model.inkling2.inkling2_model import Inkling2Model
+from mstar.model.inkling2.ops.attn_res import attn_res
+from mstar.model.inkling2.ops.loop import blend_rms_norm, pair_rms_norm
+from mstar.model.inkling2.ops.norm import rms_norm
 from mstar.model.inkling2.submodules import LLMSubmodule
 from mstar.model.keys import MIXED
 
@@ -65,145 +71,291 @@ def _tiny_config(num_passes: int = 3) -> Inkling2Config:
     )
 
 
-def _ref_state_mix(query: torch.Tensor, states: list[torch.Tensor]) -> torch.Tensor:
-    stacked = _rms(torch.stack(states, dim=-2), 1e-6)
-    scores = torch.einsum("tnh,qh->tqn", stacked, query.float()) * stacked.shape[-1] ** -0.5
-    weights = scores.softmax(dim=-1, dtype=torch.float32)
-    return torch.einsum("tqn,tnh->tqh", weights, stacked)
+def _ref_mix(query: torch.Tensor, states: list[torch.Tensor], norm_weight: torch.Tensor | None = None,
+             eps: float = 1e-6) -> torch.Tensor:
+    """The reference's attention residual in fp64: each query's softmax mix of the RMS-normed ``states`` (each
+    (tokens, hidden)), scored by dot products over sqrt(hidden), then the RMSNorm with ``norm_weight`` (queries,
+    hidden) if given -> (queries, tokens, hidden) fp64."""
+    stacked = torch.stack([s.double() for s in states])  # (n, tokens, hidden)
+    normed = stacked * torch.rsqrt(stacked.pow(2).mean(-1, keepdim=True) + 1e-6)
+    scores = torch.einsum("nth,qh->qtn", normed, query.double()) * stacked.shape[-1] ** -0.5
+    out = torch.einsum("qtn,nth->qth", scores.softmax(-1), normed)
+    if norm_weight is not None:
+        out = out * torch.rsqrt(out.pow(2).mean(-1, keepdim=True) + eps) * norm_weight.double()[:, None]
+    return out
 
 
-def test_rms_norm_cast_matches_portable_fp32_exact():
-    torch.manual_seed(0)
-    x = torch.randn(7, 64, dtype=torch.float32)
-    w = torch.randn(64, dtype=torch.bfloat16)
-    ref = _rms_norm_portable(x, w.to(x.dtype), 1e-6).to(torch.bfloat16)
-    got = _rms_norm_cast(x, w, 1e-6, torch.bfloat16)
-    assert torch.equal(got, ref)
+def _rms(x: torch.Tensor, eps: float) -> torch.Tensor:
+    """Unweighted RMS norm in fp32, the reference's ``UnweightedRMSNorm`` on an fp32 input."""
+    return rms_norm_no_weight(x.float(), eps)
 
 
-def test_fused_message_gate_matches_separate_projections():
+def _ref_gates(x: torch.Tensor, msg: torch.Tensor, down: torch.Tensor, gain: torch.Tensor, forget: torch.Tensor,
+               norm_weight: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+    """One stream's message gate as the reference runs it: the down projection (bf16) of the normed input and
+    message, the gain and forget projections of it in fp32, the blend in fp32, then the sublayer's RMSNorm."""
+    g = torch.cat([_rms(x, 1e-6), _rms(msg, 1e-6)], dim=-1)
+    g = torch.nn.functional.linear(g.to(torch.bfloat16), down).float()
+    blend = (1 - torch.tanh(g @ forget.float().T)) * x + torch.tanh(g @ gain.float().T) * msg
+    return (_rms(blend, eps) * norm_weight.float()).to(torch.bfloat16)
+
+
+def _load_gates(gates: MessageGates, rank: int, hidden: int, device: str = "cpu"):
+    streams = gates.streams
+    down = {s: (torch.randn(rank, 2 * hidden) * 0.1).to(torch.bfloat16) for s in streams}
+    gain = {s: (torch.randn(hidden, rank) * 0.1).to(torch.bfloat16) for s in streams}
+    forget = {s: (torch.randn(hidden, rank) * 0.1).to(torch.bfloat16) for s in streams}
+    gates.to(torch.bfloat16)
+    for s in streams:
+        gates.down_proj.weight.weight_loader(gates.down_proj.weight, down[s], s)
+        gates.up_proj.weight.weight_loader(gates.up_proj.weight, gain[s], f"{s}.gain")
+        gates.up_proj.weight.weight_loader(gates.up_proj.weight, forget[s], f"{s}.forget")
+    gates.to(device)
+    return tuple({s: w.to(device) for s, w in ws.items()} for ws in (down, gain, forget))
+
+
+@pytest.mark.parametrize("broadcast", [False, True])
+def test_stacked_message_gates_match_each_stream_alone(broadcast):
+    """Three streams' gates in one batched call give each stream's own gate and norm: its down projection (bf16) of
+    the normed input and message, its gain and forget rows, also with one input and norm broadcast over the streams
+    (a window layer's shared input)."""
     torch.manual_seed(1)
-    hidden, rank, eps = 64, 16, 1e-6
-    gate = MessageGate(hidden, rank, eps)
-    nn.init.normal_(gate.down_proj.weight, std=0.1)
-    forget_w = torch.randn(hidden, rank) * 0.1
-    gain_w = torch.randn(hidden, rank) * 0.1
-    gate.up_proj.weight.weight_loader(gate.up_proj.weight, forget_w, "forget")
-    gate.up_proj.weight.weight_loader(gate.up_proj.weight, gain_w, "gain")
-    gate.down_proj.to(torch.bfloat16)
-
-    x = torch.randn(5, hidden, dtype=torch.float32)
-    msg = torch.randn(5, hidden, dtype=torch.float32)
-    got = gate(x, msg)
-
-    g = torch.cat([_rms(x, eps), _rms(msg, eps)], dim=-1)
-    g = gate.down_proj(g.to(gate.down_proj.weight.dtype)).float()
-    ref_forget = torch.tanh(torch.nn.functional.linear(g, forget_w))
-    ref_gain = torch.tanh(torch.nn.functional.linear(g, gain_w))
-    ref = (1 - ref_forget) * x + ref_gain * msg
-    torch.testing.assert_close(got, ref, atol=1e-6, rtol=1e-6)
+    hidden, rank = 64, 16
+    gates = MessageGates(("q", "k", "v"), hidden, rank)
+    down, gain, forget = _load_gates(gates, rank, hidden)
+    x = torch.randn(1 if broadcast else 3, 5, hidden).expand(3, 5, hidden)
+    msg = torch.randn(3, 5, hidden)
+    norms = torch.randn(1 if broadcast else 3, hidden).to(torch.bfloat16).expand(3, hidden)
+    got = gates(x, msg, norms, 1e-6)
+    assert got.shape == (3, 5, hidden) and got.dtype == torch.bfloat16
+    for i, s in enumerate(gates.streams):
+        ref = _ref_gates(x[i], msg[i], down[s], gain[s], forget[s], norms[i])
+        torch.testing.assert_close(got[i], ref)
 
 
 @pytest.mark.parametrize("n_blocks", [0, 1, 2, 4])
-def test_prenormed_state_mix_and_batched_message_residual_match_reference(n_blocks):
+def test_attention_residuals_and_message_residual_match_reference(n_blocks):
+    """The mixes of bf16 blocks and a partial (+ addend), fp32 or through the next norm, and each core layer's four
+    messages in one call, against the fp64 reference."""
     torch.manual_seed(2)
     tokens, hidden, loop_layers = 6, 32, 4
     blocks = [torch.randn(tokens, hidden, dtype=torch.bfloat16) for _ in range(n_blocks)]
-    partial = torch.randn(tokens, hidden, dtype=torch.float32)
-    normed_blocks = (
-        torch.stack([_rms(b, 1e-6) for b in blocks], dim=1)
-        if blocks else torch.empty(tokens, 0, hidden, dtype=torch.float32)
-    )
+    stack = torch.stack(blocks) if blocks else torch.empty(0, tokens, hidden, dtype=torch.bfloat16)
+    partial = torch.randn(tokens, hidden, dtype=torch.bfloat16)
+    addend = torch.randn(tokens, hidden, dtype=torch.bfloat16)
 
-    mix = StateMix()
-    query = torch.randn(3, hidden, dtype=torch.float32)
-    got = mix(query, normed_blocks, partial)
-    ref = _ref_state_mix(query, [*blocks, partial])
-    torch.testing.assert_close(got, ref, atol=1e-6, rtol=1e-6)
+    res = AttnResidual(hidden, 3)
+    nn.init.normal_(res.query)
+    res.finalize()
+    got = res(stack, partial)
+    assert got.shape == (3, tokens, hidden) and got.dtype == torch.float32
+    torch.testing.assert_close(got.double(), _ref_mix(res.query, [*blocks, partial]), atol=1e-5, rtol=1e-5)
+    norms = torch.randn(3, hidden).to(torch.bfloat16)
+    got = res(stack, partial, addend, norms, 1e-6)
+    assert got.dtype == torch.bfloat16
+    ref = _ref_mix(res.query, [*blocks, partial.float() + addend.float()], norms)
+    torch.testing.assert_close(got.float(), ref.float(), atol=1e-2, rtol=1e-2)
 
-    msg_res = MessageResidual(loop_layers, hidden, mix)
+    msg_res = MessageResidual(loop_layers, hidden)
     nn.init.normal_(msg_res.query)
-    out = torch.randn(tokens, hidden, dtype=torch.bfloat16)
-    batched = msg_res(normed_blocks, out)
-    assert batched.shape == (loop_layers, 4, tokens, hidden)
-    assert batched.is_contiguous()
+    msg_res.finalize()
     for i in range(loop_layers):
-        ref_i = _ref_state_mix(msg_res.query[i], [*blocks, out]).unbind(1)
-        for j in range(4):
-            torch.testing.assert_close(batched[i, j], ref_i[j], atol=1e-6, rtol=1e-6)
+        # each core layer's four messages, mixed as it runs
+        got = msg_res(stack, partial, i)
+        assert got.shape == (4, tokens, hidden) and got.is_contiguous()
+        ref_i = _ref_mix(msg_res.query[i], [*blocks, partial])
+        torch.testing.assert_close(got.double(), ref_i, atol=1e-5, rtol=1e-5)
 
 
-def test_dynamic_conv_fast_decode_matches_windows_exact():
-    torch.manual_seed(3)
-    rows, heads, head_dim, hidden, kernel = 5, 4, 8, 24, 4
-    channels = heads * head_dim
-    conv = DynamicConv(channels, hidden, heads, kernel)
-    nn.init.normal_(conv.static_weight, std=0.2)
-    nn.init.normal_(conv.weight_proj.weight, std=0.2)
-    conv.to(torch.bfloat16)
+_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="the kernels need a GPU")
 
-    x = torch.randn(rows, channels, dtype=torch.bfloat16)
-    dyn_in = torch.randn(rows, hidden, dtype=torch.bfloat16)
-    state = torch.randn(rows, channels, kernel - 1, dtype=torch.float32)
 
-    cu = torch.arange(rows + 1, dtype=torch.int32)
-    ref_idx = conv_index(cu, rows, kernel)
-    decode_idx = ConvIndex(decode_rows=torch.arange(rows, dtype=torch.int32))
+@_cuda
+@pytest.mark.parametrize("n_blocks,tokens,queries,addend,normed", [
+    # the row form (up to 256 query rows): a decode step's one token, an addend and the norm, a deeper stack
+    (0, 1, 1, False, False),
+    (5, 1, 3, True, True),
+    (9, 64, 1, False, True),
+    # the 3-pass form: 336 and 900 query rows
+    (1, 7, 48, True, False),
+    (5, 300, 3, False, True),
+    (9, 300, 3, True, True),
+])
+def test_the_attn_res_kernel_matches_the_eager_path_and_an_fp64_mix(n_blocks, tokens, queries, addend, normed):
+    """The kernel (its row form for small steps, its 3-pass form past 256 query rows) mixes in fp32 what the
+    reference mixes in fp64, at Inkling 2's width (2304, a power-of-2 head and a tail), over a block stack sliced out
+    of a longer one as the loop's later passes slice theirs, and matches the op's eager path."""
+    from mstar.model.inkling2.ops.attn_res import _attn_res_torch
 
-    ref_out, ref_state = conv(x, dyn_in, state.clone(), ref_idx)
-    dec_out, dec_state = conv(x, dyn_in, state.clone(), decode_idx)
-    assert torch.equal(dec_out, ref_out)
-    assert torch.equal(dec_state, ref_state)
+    torch.manual_seed(5)
+    hidden = 2304
+    stack = (torch.randn(n_blocks + 2, tokens, hidden, device="cuda") * 2).to(torch.bfloat16)[2:]
+    partial = (torch.randn(tokens, hidden, device="cuda") * 3).to(torch.bfloat16)
+    add = (torch.randn(tokens, hidden, device="cuda")).to(torch.bfloat16) if addend else None
+    query = (torch.randn(queries, hidden, device="cuda") * 0.5) * hidden ** -0.5
+    norms = torch.randn(queries, hidden, device="cuda").to(torch.bfloat16) if normed else None
+    got = attn_res(stack, partial, add, query, norms, 1e-6, True)
+    assert got.shape == (queries, tokens, hidden) and got.is_contiguous()
+    assert got.dtype == (torch.bfloat16 if normed else torch.float32)
+    # the eager path serves CPU-only builds; on the GPU its einsums may run in TF32
+    eager = _attn_res_torch(*(None if t is None else t.cpu() for t in (stack, partial, add, query, norms)), 1e-6,
+                            True, 1e-6).cuda()
+    last = partial.float() if add is None else partial.float() + add.float()
+    ref = _ref_mix(query * hidden ** 0.5, [*stack.unbind(0), last], norms)
+    if normed:
+        # one bf16 rounding of the output apart
+        torch.testing.assert_close(got.float(), ref.float(), atol=2e-2, rtol=1.6e-2)
+        torch.testing.assert_close(got.float(), eager.float(), atol=2e-2, rtol=1.6e-2)
+    else:
+        torch.testing.assert_close(got.double(), ref, atol=2e-5, rtol=2e-5)
+        torch.testing.assert_close(got, eager, atol=2e-5, rtol=2e-5)
+
+
+@_cuda
+@pytest.mark.parametrize("streams,broadcast", [(3, False), (3, True), (1, False)])
+@pytest.mark.parametrize("tokens", [1, 8, 100])
+def test_the_message_gate_kernels_match_the_eager_path(streams, broadcast, tokens):
+    """`pair_rms_norm` and `blend_rms_norm` on CUDA against their eager paths, and the whole batched gate against
+    each stream's reference, at Inkling 2's width and gate rank."""
+    torch.manual_seed(6)
+    hidden, rank = 2304, 64
+    x = (torch.randn(1 if broadcast else streams, tokens, hidden, device="cuda") * 2).expand(streams, -1, -1)
+    msg = torch.randn(streams, tokens, hidden, device="cuda")
+    pair = pair_rms_norm(x, msg)
+    torch.testing.assert_close(pair, pair_rms_norm(x.cpu(), msg.cpu()).cuda(), atol=1e-2, rtol=1e-2)
+    gain_forget = torch.randn(streams, tokens, 2 * hidden, device="cuda")
+    norms = torch.randn(streams, hidden, device="cuda").to(torch.bfloat16)
+    got = blend_rms_norm(x, msg, gain_forget, norms, 1e-6)
+    want = blend_rms_norm(x.cpu(), msg.cpu(), gain_forget.cpu(), norms.cpu(), 1e-6).cuda()
+    torch.testing.assert_close(got.float(), want.float(), atol=2e-2, rtol=1.6e-2)
+
+    names = ("q", "k", "v")[:streams] if streams == 3 else ("mlp",)
+    gates = MessageGates(names, hidden, rank)
+    down, gain, forget = _load_gates(gates, rank, hidden, device="cuda")
+    got = gates(x, msg, norms, 1e-6)
+    for i, s in enumerate(names):
+        ref = _ref_gates(x[i], msg[i], down[s], gain[s], forget[s], norms[i])
+        torch.testing.assert_close(got[i].float(), ref.float(), atol=2e-2, rtol=1.6e-2)
+
+
+@_cuda
+@pytest.mark.parametrize("tokens", [1, 5, 300])
+def test_the_rms_norm_kernel_matches_the_eager_path(tokens):
+    torch.manual_seed(7)
+    x = (torch.randn(tokens, 2304, device="cuda") * 3).to(torch.bfloat16)
+    w = torch.randn(2304, device="cuda").to(torch.bfloat16)
+    got = rms_norm(x, w, 1e-6, torch.bfloat16)
+    torch.testing.assert_close(got.float(), rms_norm(x.cpu(), w.cpu(), 1e-6, torch.bfloat16).cuda().float(),
+                               atol=2e-2, rtol=1.6e-2)
+
+
+def test_the_logits_are_the_unpadded_columns_of_the_padded_head():
+    """The head keeps the checkpoint's padded unembedding (aligned GEMM rows); the logits are its first
+    ``unpadded_vocab_size`` columns, softcapped, so no padding row reaches the sampler."""
+    import dataclasses
+
+    c = dataclasses.replace(_tiny_config(), vocab_size=80, unpadded_vocab_size=64)
+    model = Inkling2ForCausalLM(c, _formats(c))
+    assert tuple(model.lm_head.weight.shape) == (80, c.hidden_size)
+    torch.manual_seed(0)
+    with torch.no_grad():
+        model.lm_head.weight.normal_()
+        model.lm_head.weight[64:] = 1e4
+    hidden = torch.randn(5, c.hidden_size)
+    logits = model.logits(hidden)
+    assert logits.shape == (5, 64) and logits.dtype == torch.float32
+    ref = torch.tanh(torch.nn.functional.linear(hidden, model.lm_head.weight[:64]) / 30.0) * 30.0
+    torch.testing.assert_close(logits, ref)
 
 
 def test_precision_policy_and_capture_compile_mode():
     c = _tiny_config()
     with torch.device("meta"):
-        model = Inkling2ForCausalLM(c)
+        model = Inkling2ForCausalLM(c, _formats(c))
     apply_precision(model, object.__new__(Inkling2Model).get_node_precision("LLM"))
     for layer in range(c.core_start, c.core_end):
-        for name in ("q", "k", "v", "mlp"):
+        for name in ("qkv", "mlp"):
             gate = model.model.layers[layer].gates[name]
-            assert gate.up_proj.weight.dtype == torch.float32
+            # bf16 in the checkpoint; the GEMM accumulates in fp32
+            assert gate.up_proj.weight.dtype == torch.bfloat16
             assert gate.down_proj.weight.dtype == torch.bfloat16
+    for layer in model.model.layers:
+        assert layer.mlp_input.scaled_query.dtype == torch.float32
+        assert layer.mlp_input.query.dtype == torch.float32
+    assert model.model.message_input.scaled_query.dtype == torch.float32
+
+    # an fp32 unembedding output (`Inkling2Config.unembed_fp32`) keeps the GEMM's accumulator; bf16 rounds it
+    for device in ("cpu", "cuda") if torch.cuda.is_available() else ("cpu",):
+        torch.manual_seed(0)
+        head = nn.Linear(64, 1000, bias=False, device=device, dtype=torch.bfloat16)
+        hidden = torch.randn(5, 64, device=device).to(torch.bfloat16)
+        want = torch.tanh(hidden.double() @ head.weight.double().t() * 8 / 30) * 30
+        vocab = replace(c, vocab_size=1000, unpadded_vocab_size=1000)
+        err = {fp32: (Inkling2ForCausalLM.logits(SimpleNamespace(config=replace(vocab, unembed_fp32=fp32),
+                                                                 lm_head=head),
+                                                 hidden * 8) - want).abs().max().item() for fp32 in (True, False)}
+        assert err[True] < 1e-3 < err[False], (device, err)
 
     sub = object.__new__(LLMSubmodule)
-    assert sub.capture_compile_mode(LLMSubmodule.DECODE_WALK) == "default"
-    assert sub.capture_compile_mode(LLMSubmodule.PREFILL_WALK) == "default"
-    assert sub.capture_compile_mode(MIXED) == "default"
-    assert "compile_regions" not in LLMSubmodule.__dict__
-    assert "get_accelerator_graph_configs" not in LLMSubmodule.__dict__
-    assert not getattr(LLMSubmodule, "disable_torch_compile", False)
+    # every walk picks its kernels' configs by rule, so every server process runs the same reductions
+    for walk in (LLMSubmodule.DECODE_WALK, LLMSubmodule.PREFILL_WALK, MIXED):
+        assert sub.capture_compile_mode(walk) == DETERMINISTIC_COMPILE_MODE
+        assert compile_kwargs(sub.capture_compile_mode(walk))["options"] == {"deterministic": True}
 
 
-class _FakeReached:
-    def __init__(self, state: torch.Tensor):
-        self.fields = {"state": state}
+# each row's ring of convolution inputs, as a nospec deployment declares it
+RING = 4
 
 
 class _FakeSconv:
-    def __init__(self, num_visits: int, channels: int, taps: int, device: str = "cpu"):
-        self.store = [None] * num_visits
-        self.channels = channels
-        self.taps = taps
-        self.device = device
-        self.rows = 1
+    """The SCONV Value's blocks, one a visit, views of one buffer as the engine's pool keeps them, and the visits that
+    took theirs (`short_conv`)."""
+
+    def __init__(self, config: Inkling2Config, device: str = "cpu", slots: int = 8):
+        self.store = torch.zeros(config.num_visits, slots, config.num_key_value_heads, RING, config.sconv_width,
+                                 dtype=torch.bfloat16, device=device)
         self.seen_visits: list[int] = []
 
-    @torch.compiler.disable
-    def read(self, visit: int) -> _FakeReached:
+    def block(self, visit: int) -> torch.Tensor:
         assert isinstance(visit, int)
         self.seen_visits.append(visit)
-        buf = self.store[visit]
-        if buf is None or buf.shape[0] != self.rows:
-            buf = torch.zeros(self.rows, self.channels, self.taps, dtype=torch.float32, device=self.device)
-        return _FakeReached(buf.clone())
+        return self.store[visit]
 
-    @torch.compiler.disable
-    def write(self, visit: int, *, state: torch.Tensor) -> None:
-        assert isinstance(visit, int)
-        assert state.shape == (self.rows, self.channels, self.taps)
-        self.store[visit] = state.clone()
+
+def _patch_calls(monkeypatch) -> None:
+    """The state calls the decoder layers make, on the fakes."""
+    import mstar.model.inkling2.components.language_model as lm
+
+    monkeypatch.setattr(lm, "add_read", torch.compiler.disable(lambda kv, visit, q, **kw: kv.add_read(visit, q, **kw)))
+    monkeypatch.setattr(lm, "short_conv", torch.compiler.disable(lambda sconv, visit: sconv.block(visit)))
+
+
+def _step(conv: ConvSlots, cu: torch.Tensor, keys: torch.Tensor) -> StepInputs:
+    """A step's inputs, both reads attending rows ``cu`` of ``keys`` keys each."""
+    rows = (cu.int().to(conv.pos.device), keys.int().to(conv.pos.device))
+    return StepInputs(conv, torch.ones(conv.pos.shape[0], device=conv.pos.device), rows, rows)
+
+
+def _decode_step(c: Inkling2Config, rows: int, device: str = "cpu", start: int = 5) -> StepInputs:
+    """A decode step of ``rows`` rows at slots 1.., each at position ``start``."""
+    pos = torch.full((rows,), start, device=device)
+    slots = torch.arange(1, rows + 1, dtype=torch.int32, device=device)
+    return _step(conv_slots(pos, slots, 0, RING, c.conv_kernel_size, span=1), torch.arange(rows + 1),
+                 torch.full((rows,), start + 1))
+
+
+def _prompt_step(c: Inkling2Config, cu: list[int], tokens: int, starts: list[int] | None = None,
+                 device: str = "cpu") -> StepInputs:
+    """A prompt step of rows at slots 1.. with token bounds ``cu``, each from position ``starts`` (0 by default), in
+    ``tokens`` tokens with a bucket's padding."""
+    bounds, t = torch.tensor(cu), torch.arange(tokens)
+    rows = len(cu) - 1
+    row = torch.searchsorted(bounds[1:], t, right=True).clamp(max=rows - 1)
+    start = torch.tensor(starts or [0] * rows)
+    pos = torch.where(t < bounds[-1], start[row] + t - bounds[row], 0).to(device)
+    slots = torch.arange(1, rows + 1, dtype=torch.int32, device=device)
+    s = conv_slots(pos, slots, 0, RING, c.conv_kernel_size, last=(bounds[1:] - 1).to(device))
+    return _step(s, bounds, start + bounds.diff())
 
 
 class _FakeKV:
@@ -218,43 +370,51 @@ class _FakeKV:
 
 
 class _StubExperts(nn.Module):
-    def forward(self, m: torch.Tensor, w: torch.Tensor, e: torch.Tensor) -> torch.Tensor:
-        return m * w.sum(dim=-1, keepdim=True).to(m.dtype)
+    """The tiny configs' experts, too small for the NVFP4 / MXFP8 kernels (`check_expert_shapes`): a graph-safe
+    stand-in, so the tests measure Inkling 2's own frames and fusions, as the one expert op does on a GPU."""
+
+    def __init__(self, **_):
+        super().__init__()
+
+    def forward(self, m: torch.Tensor, padding: torch.Tensor | None = None) -> torch.Tensor:
+        return m * 0.5
+
+
+@pytest.fixture(autouse=True)
+def _stub_experts(monkeypatch):
+    monkeypatch.setattr(language_model, "Inkling2Experts", _StubExperts)
+
+
+def _formats(c: Inkling2Config) -> dict[int, str]:
+    return dict.fromkeys(range(c.num_hidden_layers), "nvfp4")
 
 
 def _wire_model(config: Inkling2Config) -> tuple[Inkling2TextModel, _FakeSconv, _FakeKV]:
     torch.manual_seed(0)
-    model = Inkling2TextModel(config)
-    kv_dim = config.num_key_value_heads * config.head_dim
-    sconv = _FakeSconv(config.num_visits, 2 * kv_dim + 2 * config.hidden_size, config.conv_kernel_size - 1)
+    model = Inkling2TextModel(config, _formats(config))
+    sconv = _FakeSconv(config)
     kv = _FakeKV()
     for layer in model.layers:
         layer.sconv = sconv
         layer.attn.kv = kv
-        layer.attn_conv.finalize()
-        layer.mlp_conv.finalize()
-        if not layer.full:
-            layer.attn.k_conv.finalize()
-            layer.attn.v_conv.finalize()
-        layer.router.finalize_weights(topk_kernel=False)
-        # On CPU, FusedExperts falls back to a data-dependent .nonzero() loop; use a tiny graph-safe
-        # module here so this test measures Inkling 2's own frame count, as mstar::fused_experts does on CUDA.
-        layer.experts = _StubExperts()
     model.to(torch.bfloat16)
-    for m in model.modules():
-        if hasattr(m, "folded"):
-            m.folded = m.folded.float()
+    # the scaled queries, from the bf16 weights
+    model.finalize()
     return model, sconv, kv
 
 
+def _real_weights(model: Inkling2TextModel) -> None:
+    """Weights a forward can run on (norm weights 1, the rest small): the module leaves its own as allocated."""
+    with torch.no_grad():
+        for p in model.parameters():
+            nn.init.ones_(p) if p.dim() == 1 else nn.init.normal_(p, std=0.2)
+    model.finalize()
+
+
 def test_whole_node_compile_has_no_visit_specialization_and_collapses_prefill_shapes(monkeypatch):
-    import mstar.model.inkling2.components.language_model as lm
-
-    @torch.compiler.disable
-    def fake_add_read(kv, visit, q, **kw):
-        return kv.add_read(visit, q, **kw)
-
-    monkeypatch.setattr(lm, "add_read", fake_add_read)
+    """Each visit's SCONV block, a view of one buffer at its own offset, and each new (rows, tokens) bucket of a
+    prompt step reuse the compiled frames."""
+    _patch_calls(monkeypatch)
 
     from torch._dynamo.callback import callback_handler
 
@@ -280,9 +440,8 @@ def test_whole_node_compile_has_no_visit_specialization_and_collapses_prefill_sh
     for num_passes in (2, 4):
         c = _tiny_config(num_passes=num_passes)
         model, sconv, kv = _wire_model(c)
-        sconv.rows = 4
         embeds = torch.randn(4, c.hidden_size, dtype=torch.bfloat16)
-        step = StepInputs(ConvIndex(decode_rows=torch.arange(4, dtype=torch.int32)), torch.ones(4))
+        step = _decode_step(c, 4)
 
         def run_decode(compiled, _compiles, embeds=embeds, step=step, sconv=sconv, kv=kv, c=c):
             sconv.seen_visits.clear()
@@ -305,14 +464,9 @@ def test_whole_node_compile_has_no_visit_specialization_and_collapses_prefill_sh
     model, sconv, kv = _wire_model(c)
 
     def make_prefill(rows: int, tokens: int) -> tuple[torch.Tensor, StepInputs]:
-        sconv.rows = rows
         per = math.ceil(tokens / rows)
-        cu = torch.tensor([min(i * per, tokens) for i in range(rows + 1)], dtype=torch.int32)
-        cu[-1] = tokens
-        return (
-            torch.randn(tokens, c.hidden_size, dtype=torch.bfloat16),
-            StepInputs(conv_index(cu, tokens, c.conv_kernel_size), torch.ones(tokens)),
-        )
+        cu = [min(i * per, tokens) for i in range(rows)] + [tokens]
+        return torch.randn(tokens, c.hidden_size, dtype=torch.bfloat16), _prompt_step(c, cu, tokens)
 
     def run_prefill(compiled, compiles):
         # Warm multi-row symbolic shape
@@ -329,58 +483,96 @@ def test_whole_node_compile_has_no_visit_specialization_and_collapses_prefill_sh
     count_compiles(model, run_prefill)
 
 
-def test_causal_conv1d_update_eager_preserves_inplace_contract():
-    from mstar.utils.causal_conv1d import causal_conv1d_update
+def test_each_core_layer_takes_its_own_loop_messages(monkeypatch):
+    """A later pass gives each core layer the messages of its own four queries: the forward equals one where every
+    message comes from a batched mix of all the core's queries, sliced by layer, and differs from one that hands every
+    layer the first layer's (fp32 summation order differs between the two mixes, so equal to bf16 rounding)."""
+    _patch_calls(monkeypatch)
+    # a core of two blocks, so a later pass mixes a block of the last one beside its output: with the output alone,
+    # every query's mix is the same
+    c = dataclasses.replace(_tiny_config(num_passes=3), num_hidden_layers=8, core_end=6,
+                            sliding_layers=frozenset({0, 1, 2, 4, 6}))
+    model, _, _ = _wire_model(c)
+    msg = model.message_input
+    _real_weights(model)
+    embeds = torch.randn(5, c.hidden_size, dtype=torch.bfloat16)
 
-    x = torch.randn(3, 8, dtype=torch.float32)
-    state = torch.randn(3, 8, 3, dtype=torch.float32)
-    weight = torch.randn(8, 4, dtype=torch.float32)
-    out = causal_conv1d_update(x, state, weight, conv_state_indices=torch.arange(3, dtype=torch.int32),
-                               null_block_id=None)
-    assert out.data_ptr() == x.data_ptr()
+    def forward():
+        # rows from position 0, which read nothing their rings held
+        with torch.no_grad():
+            return model(embeds, _prompt_step(c, [0, 2, 5], 5))
+
+    out = forward()
+    assert torch.isfinite(out).all()
+    layers = msg.query.shape[0]
+
+    def batched(blocks, output, layer):
+        return attn_res(blocks, output, None, msg.scaled_query, None, 0.0, True).view(layers, 4, *output.shape)[layer]
+
+    monkeypatch.setattr(msg, "forward", batched)
+    torch.testing.assert_close(forward(), out, rtol=1.6e-2, atol=1e-2)
+    monkeypatch.setattr(msg, "forward", lambda blocks, output, layer: batched(blocks, output, 0))
+    assert not torch.allclose(forward().float(), out.float(), rtol=1.6e-2, atol=1e-2)
+
+
+@pytest.mark.parametrize("layout", [{}, {"layers_per_block": 4, "core_start": 1, "core_end": 3}],
+                         ids=["core-across-blocks", "core-inside-a-block"])
+def test_a_repeated_tap_fills_each_of_its_columns(monkeypatch, layout):
+    """DSpark may tap a visit twice, the output too: each column holds the visit's input, as a single tap does. In
+    either loop layout the config takes, a core across block boundaries or one inside a block."""
+    _patch_calls(monkeypatch)
+    c = replace(_tiny_config(), **layout)
+    model, _, _ = _wire_model(c)
+    _real_weights(model)
+    embeds = torch.randn(5, c.hidden_size, dtype=torch.bfloat16)
+    with torch.no_grad():
+        # rows from position 0, which read nothing their rings held
+        out, tapped = model(embeds, _prompt_step(c, [0, 2, 5], 5), taps=(1, 4, 1, c.num_visits, c.num_visits))
+        _, single = model(embeds, _prompt_step(c, [0, 2, 5], 5), taps=(1, 4))
+    assert torch.isfinite(out).all()
+    assert torch.equal(tapped[:, :3], single[:, [0, 1, 0]])
+    assert torch.equal(tapped[:, 3], out) and torch.equal(tapped[:, 4], out)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 def test_cuda_compiled_decode_and_mixed_packed_sconv_parity(monkeypatch):
     """Real CUDA compile-vs-eager parity for Inkling2TextModel across singleton (T=1), odd (T=3),
-    even (T=4) decode steps and a padded mixed step, checking both outputs and all 4 packed SCONV slices."""
-    import mstar.model.inkling2.components.language_model as lm
+    even (T=4) decode steps and a padded mixed step continuing rows, then a decode step captured in a CUDA graph and
+    replayed on new inputs, checking the outputs and every SCONV block. At Inkling-2-Mini's hidden size, the one vLLM's
+    fused conv + mix kernel takes besides 4608: the compiled model runs it on Hopper and SM10x, and the eager reference
+    the two kernels it fuses."""
     from mstar.engine import apply_dynamo_config
+    from mstar.model.inkling2.ops import conv_mix as conv_mix_ops
 
     apply_dynamo_config()
+    _patch_calls(monkeypatch)
+    # the prologue's relative logits are a tensor-core product, 16 deep at the least
+    c = replace(_tiny_config(num_passes=2), hidden_size=2304, d_rel=16)
+    fused, ran_fused = conv_mix_ops._fused, []
 
-    @torch.compiler.disable
-    def fake_add_read(kv, visit, q, **kw):
-        return kv.add_read(visit, q, **kw)
+    def spy(*args):
+        ran_fused.append(fused(*args))
+        return ran_fused[-1]
 
-    monkeypatch.setattr(lm, "add_read", fake_add_read)
-
-    c = _tiny_config(num_passes=2)
-    kv_dim = c.num_key_value_heads * c.head_dim
-    channels = 2 * kv_dim + 2 * c.hidden_size
-    taps = c.conv_kernel_size - 1
+    def reference(embeds, step):
+        monkeypatch.setattr(conv_mix_ops, "_fused", lambda *args: False)
+        want = eager_m(embeds, step)
+        monkeypatch.setattr(conv_mix_ops, "_fused", spy)
+        return want
 
     def build():
         torch.manual_seed(42)
-        m = Inkling2TextModel(c)
+        m = Inkling2TextModel(c, _formats(c))
         with torch.no_grad():
             for p in m.parameters():
                 p.normal_(std=0.05)
         m = m.to(device="cuda", dtype=torch.bfloat16)
-        sconv = _FakeSconv(c.num_visits, channels, taps, device="cuda")
+        sconv = _FakeSconv(c, device="cuda")
         kv = _FakeKV()
         for layer in m.layers:
             layer.sconv = sconv
             layer.attn.kv = kv
-            layer.attn_conv.finalize()
-            layer.mlp_conv.finalize()
-            if not layer.full:
-                layer.attn.k_conv.finalize()
-                layer.attn.v_conv.finalize()
-            layer.router.finalize_weights(topk_kernel=True)
-        for mod in m.modules():
-            if hasattr(mod, "folded"):
-                mod.folded = mod.folded.float()
+        m.finalize()
         return m, sconv
 
     eager_m, eager_sconv = build()
@@ -390,41 +582,44 @@ def test_cuda_compiled_decode_and_mixed_packed_sconv_parity(monkeypatch):
 
     try:
         with torch.no_grad():
-            for rows in (1, 3, 4):
-                g = torch.Generator(device="cuda").manual_seed(100 + rows)
-                embeds = torch.randn(rows, c.hidden_size, device="cuda", dtype=torch.bfloat16, generator=g)
-                log_scale = torch.ones(rows, device="cuda", dtype=torch.float32)
-                decode_rows = torch.arange(rows, dtype=torch.int32, device="cuda")
-                step = StepInputs(ConvIndex(decode_rows=decode_rows), log_scale)
-                eager_sconv.rows = comp_sconv.rows = rows
-                init_states = [
-                    torch.randn(rows, channels, taps, device="cuda", dtype=torch.float32, generator=g)
-                    for _ in range(c.num_visits)
-                ]
-                eager_sconv.store = [s.clone() for s in init_states]
-                comp_sconv.store = [s.clone() for s in init_states]
-
-                want = eager_m(embeds, step)
+            # decode steps, then a padded mixed step: 3 rows, continuing from positions 3, 0 and 7, with 8 real
+            # tokens inside a 10-token bucket; each over rings full of earlier inputs
+            steps = [(rows, _decode_step(c, rows, "cuda")) for rows in (1, 3, 4)]
+            steps.append((10, _prompt_step(c, [0, 1, 5, 8], 10, starts=[3, 0, 7], device="cuda")))
+            for tokens, step in steps:
+                g = torch.Generator(device="cuda").manual_seed(100 + tokens)
+                embeds = torch.randn(tokens, c.hidden_size, device="cuda", dtype=torch.bfloat16, generator=g)
+                held = torch.randn(eager_sconv.store.shape, device="cuda", generator=g).bfloat16()
+                eager_sconv.store.copy_(held)
+                comp_sconv.store.copy_(held)
+                want = reference(embeds, step)
                 got = compiled(embeds, step)
-                torch.testing.assert_close(got, want, rtol=2e-2, atol=2e-2)
-                for v in range(c.num_visits):
-                    torch.testing.assert_close(comp_sconv.store[v], eager_sconv.store[v], rtol=2e-2, atol=2e-2)
+                real = min(tokens, 8)
+                torch.testing.assert_close(got[:real], want[:real], rtol=2e-2, atol=2e-2)
+                # past the sink's ring, which a prompt step's tokens race to write and no row reads
+                torch.testing.assert_close(comp_sconv.store[:, 1:], eager_sconv.store[:, 1:], rtol=2e-2, atol=2e-2)
 
-            # Padded mixed step: 3 rows with 8 real tokens inside a 10-token bucket
-            rows, tokens = 3, 10
-            cu = torch.tensor([0, 1, 5, 8], dtype=torch.int32, device="cuda")
-            embeds = torch.randn(tokens, c.hidden_size, device="cuda", dtype=torch.bfloat16)
-            step = StepInputs(conv_index(cu, tokens, c.conv_kernel_size), torch.ones(tokens, device="cuda"))
-            eager_sconv.rows = comp_sconv.rows = rows
-            init_states = [
-                torch.randn(rows, channels, taps, device="cuda", dtype=torch.float32) for _ in range(c.num_visits)
-            ]
-            eager_sconv.store = [s.clone() for s in init_states]
-            comp_sconv.store = [s.clone() for s in init_states]
-            want = eager_m(embeds, step)
-            got = compiled(embeds, step)
-            torch.testing.assert_close(got[:8], want[:8], rtol=2e-2, atol=2e-2)
-            for v in range(c.num_visits):
-                torch.testing.assert_close(comp_sconv.store[v], eager_sconv.store[v], rtol=2e-2, atol=2e-2)
+            rows, step = 4, _decode_step(c, 4, "cuda")
+            static = torch.zeros(rows, c.hidden_size, device="cuda", dtype=torch.bfloat16)
+            side = torch.cuda.Stream()
+            side.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(side):
+                compiled(static, step)
+            torch.cuda.current_stream().wait_stream(side)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                graphed = compiled(static, step)
+            for seed in (1, 2):
+                g = torch.Generator(device="cuda").manual_seed(seed)
+                embeds = torch.randn(rows, c.hidden_size, device="cuda", dtype=torch.bfloat16, generator=g)
+                held = torch.randn(eager_sconv.store.shape, device="cuda", generator=g).bfloat16()
+                eager_sconv.store.copy_(held)
+                comp_sconv.store.copy_(held)
+                static.copy_(embeds)
+                graph.replay()
+                torch.testing.assert_close(graphed, reference(embeds, step), rtol=2e-2, atol=2e-2)
+                torch.testing.assert_close(comp_sconv.store, eager_sconv.store, rtol=2e-2, atol=2e-2)
     finally:
         torch._dynamo.reset()
+    capability = torch.cuda.get_device_capability()
+    assert ran_fused and all(ran_fused) == (capability[0] in (9, 10)), (capability, ran_fused)

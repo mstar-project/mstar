@@ -59,6 +59,16 @@ class CGSlotSpec:
             return self.bucket.num_tokens // max(self.bucket.bs, 1)
         return self.bucket.num_tokens
 
+    @property
+    def walks(self) -> frozenset[str]:
+        """The walks this capture replays on: its own, and a whole forward's other replay walks
+        (a piecewise region replays on its own walk only)."""
+        from mstar.engine.accelerator_graph_config import AcceleratorGraphConfig
+
+        if isinstance(self.config, AcceleratorGraphConfig):
+            return frozenset({self.bucket.graph_walk, *self.config.replay_graph_walks})
+        return frozenset({self.bucket.graph_walk})
+
     def __str__(self) -> str:
         return f"{self.bucket} slot={self.slot}"
 
@@ -367,6 +377,12 @@ class Resource(ResidentHooks, ABC):
         """Tokens a cut prefill chunk is a multiple of, so that each chunk starts on a
         position this resource can keep state at (`Engine.chunk_alignment`). 1 cuts anywhere."""
         return 1
+
+    def aligns_chunks(self, rid: str) -> bool:
+        """Whether ``rid``'s cut chunks take `chunk_alignment`: False for a request whose
+        state this resource keeps at no chunk end (`Engine.aligns_chunks`)."""
+        del rid
+        return True
 
     def apply_cached_prefix(
         self, rid: str, node_name: str, graph_walk: str,

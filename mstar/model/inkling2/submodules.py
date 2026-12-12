@@ -13,13 +13,14 @@ from typing import Any
 
 import torch
 
+from mstar.engine.accelerator_graph_config import DETERMINISTIC_COMPILE_MODE
 from mstar.engine.state import ArrayStep, SampleStep, Segment, SubmoduleStep
-from mstar.model.components.sampled_token_decoder import DeclaredTokenDecoder
+from mstar.model.components.sampled_token_decoder import SampledTokenDecoder
 from mstar.model.inkling2.config import SCONV
 from mstar.model.submodule_base import ModelInputsFromEngine
 
 
-class LLMSubmodule(DeclaredTokenDecoder):
+class LLMSubmodule(SampledTokenDecoder):
     # the SCONV pool's slots cap a step's rows (configs/inkling2_mini.yaml: 65)
     DECODE_CAPTURE_BATCH_SIZES = [1, 2, 4, 8, 16, 32, 48, 64]
     MIXED_CAPTURE_BATCH_SIZES = [4, 16, 64]
@@ -28,10 +29,12 @@ class LLMSubmodule(DeclaredTokenDecoder):
     MAX_BATCH_TOKENS = 8192
 
     def capture_compile_mode(self, graph_walk: str) -> str | None:
-        # Inductor fusion + cuBLAS GEMMs + Triton MoE without coordinate-descent tuning;
-        # Inkling's looped sub-block stack compiles cleanly in ~1 min instead of >15 min at -O1.
+        # Inductor fusion + cuBLAS GEMMs without coordinate-descent tuning (the looped sub-block stack compiles in
+        # ~1 min instead of >15 min at -O1), in Inductor's deterministic mode: torch.compile's default mode times a
+        # reduction kernel's candidate configs on the device and keeps the fastest, so two server processes ran the
+        # same norms with different reduction orders and parted on greedy text within ~100 tokens.
         del graph_walk
-        return "default"
+        return DETERMINISTIC_COMPILE_MODE
 
     def node_step(
         self, segments: list[Segment], prefill_tokens: Mapping[int, torch.Tensor], advance: tuple[int, ...] | None,
@@ -49,5 +52,3 @@ class LLMSubmodule(DeclaredTokenDecoder):
         self, graph_walk: str, engine_inputs: ModelInputsFromEngine, num_tokens: int, **tensors: torch.Tensor,
     ) -> dict[str, Any]:
         return {"decode": graph_walk == self.DECODE_WALK}
-
-

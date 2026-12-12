@@ -123,6 +123,13 @@ class Mxfp8Format(BlockScaledFormat):
 _FP4_TABLE = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 
 
+def e2m1_values(codes: torch.Tensor) -> torch.Tensor:
+    """The fp32 values of e2m1 codes, one per element, the sign in bit 3."""
+    table = torch.tensor(_FP4_TABLE, device=codes.device)
+    values = table[(codes & 7).long()]
+    return torch.where(codes & 8 != 0, -values, values)
+
+
 class Nvfp4Format(BlockScaledFormat):
     """e2m1 values packed two to a byte, low nibble first; one e4m3 scale per 16 values, in units of an fp32 tensor
     scale (see the module docstring for an activation's)."""
@@ -171,10 +178,7 @@ class Nvfp4Format(BlockScaledFormat):
     def dequantize(self, q: BlockQuant) -> torch.Tensor:
         rows, stored = q.data.shape
         raw = q.data.view(torch.uint8)
-        codes = torch.stack([raw & 15, raw >> 4], dim=-1)
-        table = torch.tensor(_FP4_TABLE, device=codes.device)
-        values = table[(codes & 7).long()]
-        values = torch.where(codes & 8 != 0, -values, values).view(rows, stored * 2)
+        values = e2m1_values(torch.stack([raw & 15, raw >> 4], dim=-1)).view(rows, stored * 2)
         scale = self._scales(q) * q.tensor_scale
         return values * scale.repeat_interleave(self.block, dim=1)
 

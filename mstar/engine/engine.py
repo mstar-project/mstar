@@ -92,7 +92,6 @@ from mstar.model.submodule_base import (
     HostRows,
     InputMetadata,
     InputSeqLenInfo,
-    LazyRequestStates,
     ModelInputsFromEngine,
     NodeInputs,
     NodeSubmodule,
@@ -946,8 +945,7 @@ class Engine:
         for node_name, submodule in submodules.items():
             # Inference only. `exec` is under no_grad, but `prepare_inputs` and
             # `postprocess_batch` are not, so anything they derive from a
-            # parameter would build a graph and pin its intermediates — for the
-            # whole request, once stashed in a `PerRequestState`.
+            # parameter would build a graph and pin its intermediates.
             submodule.requires_grad_(False)
             resources = {
                 label: self._resources[label] for label in node_to_resources.get(node_name, [])
@@ -1030,6 +1028,11 @@ class Engine:
         """Node -> the token cut of its verify walk (`TokenStop.verify_walk`)."""
         return MappingProxyType(self._verify_cuts)
 
+    def prefix_tokens(self) -> Mapping[str, tuple[int, int]]:
+        """Node -> (tokens of its keyed walks looked up, tokens the agreed prefix skipped), cumulative
+        (`StepRunner.apply_cached_prefix`)."""
+        return MappingProxyType(self._runner.prefix_tokens)
+
     def spec_counts(self) -> Mapping[str, SpecCounts]:
         """Node -> its verifying sampler's acceptance counts (`SamplerHandle.spec`), whether the engine's token cut or
         the node itself cuts its verify rows."""
@@ -1074,8 +1077,11 @@ class Engine:
             if planner is None or walk not in planner.walks:
                 problems.append("it doesn't run on resident tables (resident_walks, MSTAR_RESIDENT_PLANNING; the "
                                 "startup log says why)")
-            elif hosted := planner.host_planned(walk):
-                problems.append(f"its captures {hosted} still plan a resource on the host")
+            else:
+                if hosted := planner.host_planned(walk):
+                    problems.append(f"its captures {hosted} still plan a resource on the host")
+                if beside := planner.ahead_refusal():
+                    problems.append(beside)
             if runner is None or runner.max_batch_size_for(walk) is None:
                 problems.append("a batch past its captures runs eager, on the host's lengths")
             elif dropped := [key for key in runner.dropped_buckets if key.graph_walk == walk]:
@@ -2631,6 +2637,9 @@ class Engine:
             t0 = phase_start()
             try:
                 self._runner.plan(step, plan_phase)
+            except BaseException:
+                self._fail_resident(ctx)
+                raise
             finally:
                 phase_end(
                     "engine.plan.promoted" if batch.preplan_event is not None
@@ -2646,9 +2655,19 @@ class Engine:
             return self._forward_and_commit(
                 batch, submodule_mgmt, request_ids, inputs, req_info, ctx, lease, running_batched, step, set_launch,
             )
+        except BaseException:
+            self._fail_resident(ctx)
+            raise
         finally:
             if step is not None:
                 step.end_calls()
+
+    @staticmethod
+    def _fail_resident(ctx: StepContext) -> None:
+        """The step raised between its resident plan and its commit, which its batch fails over: what the device holds
+        of its rows isn't known (`ResidentPlanner.fail`)."""
+        if ctx.resident_plan is not None:
+            ctx.resident.fail(ctx.resident_plan)
 
     def _forward_and_commit(
         self,
@@ -2676,9 +2695,6 @@ class Engine:
             resources=submodule_mgmt.resources,
             piecewise_runners=submodule_mgmt.piecewise_runners,
             piecewise_leases=ctx.piecewise_leases,
-            # padding rows get their own states, like their cache streams:
-            # the submodule indexes this by step id, not by real rid
-            per_request_states=LazyRequestStates(submodule, rids),
             captured=lease is not None,
             # `inputs` is padded after the real rows under a lease
             real_seq_len=sum(inp.input_seq_len for inp in inputs[:len(request_ids)]),
@@ -3417,6 +3433,13 @@ class Engine:
         )
         self._check_chunk_alignment()
 
+    def configure_chunking(self, model: "Model", model_config: Mapping[str, Any]) -> frozenset[str]:
+        """`ChunkingManagement.configure` on this engine's nodes, once the caches are open
+        (`_check_chunk_alignment`). Returns the nodes it runs whole under SP."""
+        off = self._chunking.configure(model, model_config)
+        self._check_chunk_alignment()
+        return off
+
     def _check_chunk_alignment(self) -> None:
         """Refuse a budget under its node's `chunk_alignment`, and warn under three of
         them: a cut chunk is a whole number of alignments, so every cut would run past
@@ -3450,6 +3473,16 @@ class Engine:
             align = math.lcm(1, *(r.chunk_alignment for r in mgmt.resources.values())) if mgmt else 1
             self._chunk_alignment[node_name] = align
         return align
+
+    def aligns_chunks(self, node_name: str, rid: str) -> bool:
+        """Whether ``rid``'s cut chunks on ``node_name`` take its `chunk_alignment`: not where
+        no resource that declares one keeps the request's state at a chunk end, as for a
+        request the prefix cache doesn't key (`Resource.aligns_chunks`). Asked after the
+        row's prefix probe."""
+        mgmt = self._submodules.get(node_name)
+        return mgmt is not None and any(
+            r.chunk_alignment > 1 and r.aligns_chunks(rid) for r in mgmt.resources.values()
+        )
 
     def set_chunking_policies(
         self, policies: Mapping[tuple[str, str], ChunkingPolicy],
@@ -3749,9 +3782,8 @@ class Engine:
             try:
                 with stream if stream is not None else nullcontext():
                     self._order_after_pre_plans()
-                    # A raise here takes what a raise from `pre_plan` below takes:
-                    # `StepExecutor._preplan_spec` resets the pre-plan, whose reservation
-                    # stays with its streams for exec's admit to find.
+                    # If either planner raises, `StepExecutor._preplan_spec` resets the stage.
+                    # `StepRunner.clear_preplan` returns its reservation before exec admits again.
                     if ctx.resident is not None:
                         ctx.plan_phase = "res.pre_plan"
                         t0 = phase_start()

@@ -16,7 +16,7 @@ from mstar.model.submodule_base import ARNodeInputs
 
 def _without_config() -> Qwen3_5DenseModel:
     """The model built without its config, which its state declaration needs: it says instead that its LLM verifies
-    no drafts (`DeclaredDecoderModel.verify_draft_tokens`)."""
+    no drafts (`MultimodalDecoderModel.verify_draft_tokens`)."""
     model = object.__new__(Qwen3_5DenseModel)
     model.verify_draft_tokens = 0
     return model

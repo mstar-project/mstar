@@ -32,7 +32,8 @@ from mstar.engine.resources.attn.base import AttentionManager, EagerSlotKey, fla
 from mstar.engine.resources.attn.config import AttentionStep, refuse_context_only
 from mstar.engine.resources.attn.cross import CrossAttentionManager
 from mstar.engine.resources.base import CGSlotKey
-from mstar.engine.resources.kv.config import PagedKVConfig
+from mstar.engine.resources.kv.cache import kv_planes
+from mstar.engine.resources.kv.config import KVLayout, PagedKVConfig
 from mstar.engine.resources.kv.plan import SINK_PAGE, KVPlanOutputs, PagedIndptrs
 from mstar.engine.resources.step import SlotLease, StepContext
 from mstar.utils.h2d import PinnedStager
@@ -209,8 +210,14 @@ class _PlanImage:
         self._stager.copy_(self.dev, self.np[:n])
 
 
+def _image_offsets(rows: int) -> tuple[int, int]:
+    """Where a plan of ``rows`` rows puts its key counts and its block table in an image, past its query offsets."""
+    k_off = _round(rows + 1)
+    return k_off, k_off + _round(rows)
+
+
 def _image_numel(rows: int, width: int) -> int:
-    return _round(rows + 1) + _round(rows) + rows * width
+    return _image_offsets(rows)[1] + rows * width
 
 
 class _Rows(NamedTuple):
@@ -288,8 +295,7 @@ def stage_plan(
             f"a row of {int(counts.max())} pages does not fit a block table "
             f"{width} wide"
         )
-    k_off = _round(num_rows + 1)
-    bt_off = k_off + _round(num_rows)
+    k_off, bt_off = _image_offsets(num_rows)
     host = image.np
     host[:num_rows + 1] = rows.qo_indptr
     host[k_off:k_off + num_rows] = rows.kv_lens
@@ -300,6 +306,15 @@ def stage_plan(
     tails = starts + counts
     host[(tails[:, None] + np.arange(pad_cols)).ravel()] = SINK_PAGE
     image.send(int(tails[-1]) + pad_cols if num_rows else bt_off)
+    return staged_views(image, num_rows, width, max_seqlen_q, max_seqlen_k, int(rows.qo_indptr[-1]))
+
+
+def staged_views(
+    image: _PlanImage, num_rows: int, width: int, max_seqlen_q: int, max_seqlen_k: int, num_tokens: int,
+) -> _Staged:
+    """The device views of ``image`` that `stage_plan` writes a plan of ``num_rows`` rows ``width`` pages wide into,
+    for a resident capture's graph to fill them itself."""
+    k_off, bt_off = _image_offsets(num_rows)
     dev = image.dev
     return _Staged(
         cu_seqlens_q=dev[:num_rows + 1],
@@ -307,7 +322,7 @@ def stage_plan(
         block_table=dev[bt_off:bt_off + num_rows * width].view(num_rows, width),
         max_seqlen_q=max_seqlen_q,
         max_seqlen_k=max_seqlen_k,
-        num_tokens=int(rows.qo_indptr[-1]),
+        num_tokens=num_tokens,
     )
 
 
@@ -360,7 +375,7 @@ class _UnifiedPlans:
         out = torch.empty(qk.shape, dtype=self._dtype, device=qk.device)
         # a plain call: both managers' `_attend` is compiler-disabled, so nothing traced reaches it
         _aiter_unified_attention(
-            qk, kv_cache_layer[:, 0], kv_cache_layer[:, 1], out,
+            qk, *kv_planes(kv_cache_layer, KVLayout.NHD), out,
             plan.cu_seqlens_q, plan.seqused_k, plan.block_table,
             plan.max_seqlen_q, plan.max_seqlen_k, self._scale,
         )

@@ -12,7 +12,7 @@ import { ModelGraphFigure } from "/snippets/fig-model-graph.jsx";
 
 Inkling 2 Mini is a looped mixture-of-experts model with 26.4B parameters, 3.4B of them active per token. It stores 24 layers and runs the middle 12 three times for each token. Its attention uses a learned bias over the distance between tokens in place of rotary position embeddings. M* serves it as text in and text out. The checkpoint also takes images, and M* does not serve its vision tower yet.
 
-The checkpoint stores its experts in NVFP4 and MXFP8. M* expands them to BF16 while loading, so the model takes about 53 GB of GPU memory.
+The checkpoint stores its experts in NVFP4 and MXFP8, and M* keeps them that way, so the weights take less GPU memory than the 20 GB checkpoint. On Blackwell GPUs (B200, B300) the experts compute as the checkpoint requires: their activations are quantized to NVFP4 and MXFP8 too, and the products run on FP4 and FP8 tensor cores. Hopper GPUs (H100, H200) have no FP4 tensor cores, so there the experts take BF16 activations, as vLLM computes them on Hopper.
 
 <ModelGraphFigure
   nodes={[
@@ -23,7 +23,15 @@ The checkpoint stores its experts in NVFP4 and MXFP8. M* expands them to BF16 wh
 
 ## Deploy {#serve}
 
-The default config runs on one 80 GB GPU.
+The default config serves up to 1,048,576 tokens on one B300. It runs without speculative decoding.
+
+On a smaller GPU, lower `max_seq_len` and `resources.kv_cache.max_num_pages` together. For example, on an 80 GB GPU, set them to 32,768 and 320 in the default config. For long requests, set `--timeout` high enough to cover both prompt processing and generation. It defaults to 600 seconds.
+
+Besides the `qwen3` extra, the model needs:
+
+- On a B200 or B300, [tml-fa4](/installation#tml-fa4), which runs prompt steps there. The server refuses to start without it.
+- On Hopper, the `humming` extra: `pip install 'mstar-ai[qwen3,humming]'`. Other GPUs are refused before the weights load.
+- On Hopper and Blackwell, the CUDA toolkit's `nvcc`, found through `CUDA_HOME`, `PATH` or `/usr/local/cuda`. M* compiles vLLM's `conv_mix` kernel, which runs each layer's short convolution fused with the next attention residual, when it first loads the model. The build takes about a minute, and later starts reuse it from the torch extensions cache (`TORCH_EXTENSIONS_DIR`, by default `~/.cache/torch_extensions`). Without the toolkit, the server stops at model load with an error naming it.
 
 <a id="run-inkling2-mini"></a>
 <a id="configs"></a>
@@ -31,7 +39,7 @@ The default config runs on one 80 GB GPU.
 <DeployCommand extra="qwen3" request="reply" checkpoints={[
   {"key": "inkling2_mini", "label": "Inkling-2-Mini", "anchor": "run-inkling2-mini", "weights": "https://huggingface.co/thinkingmachines/Inkling-2-Mini",
    "configs": [
-     {"file": "inkling2_mini.yaml", "gpus": 1, "name": "Default", "layout": "1 GPU", "use": "Contexts up to 32768 tokens and up to 64 requests at a time, with prompt and decode steps captured."}]}
+     {"file": "inkling2_mini.yaml", "gpus": 1, "name": "Default", "layout": "1 GPU", "use": "Contexts up to 1,048,576 tokens and up to 64 requests at a time, with prompt and decode steps captured."}]}
 ]} />
 
 ## Send a request {#request}
@@ -72,10 +80,11 @@ print(text.decode())
 
 ### Chat {#chat}
 
-`POST /v1/chat/completions` renders each message in its role through the checkpoint's chat template: `system`, `developer` (as `system`), `user`, `assistant` with its `reasoning_content` and `tool_calls`, and `tool`; another role gets a 400. The reply splits into `reasoning_content`, `content` and `tool_calls` (`finish_reason: "tool_calls"`), as vLLM's and SGLang's Inkling parsers split it: a thinking block is reasoning, a text block, a tool error or a call written as text is content, and a JSON call is a call, under the name the model gives it.
+`POST /v1/chat/completions` renders each message in its role as Thinking Machines' reference renderer does: `system`, `developer` (as `system`, its `tools` declared after the request's), `user`, `assistant` with its `reasoning_content` and `tool_calls`, and `tool`; another role gets a 400. `continue_final_message: true` leaves a final assistant message of text alone open for the reply to continue. Message text is always text: a special token spelled inside it is not a special token. The reply splits into `reasoning_content`, `content` and `tool_calls` (`finish_reason: "tool_calls"`), as vLLM's and SGLang's Inkling parsers split it: a thinking block is reasoning, a text block, a tool error or a call written as text is content, and a JSON call is a call, under the name the model gives it.
 
-- `tools` (function tools) and `tool_choice`: `auto` (the default), `none`, which leaves the tools out of the prompt and drops any call the model writes anyway, or `required` over one tool or a named function, which the prompt forces by opening the call, so the reply has no reasoning before it. `parallel_tool_calls: false` ends the reply at its first call, and a named function's call ends the reply too. `required` over several tools gets a 400.
-- A call's `arguments` stream as the model writes them. A reply cut off inside a call keeps it as far as it got, with `finish_reason` `length`. A call is read from the head the template writes, `{"name":...,"args":`; vLLM's parser, which reads the payload whole, also takes a call with no `args` (as `{}`) or with `args` first.
+- `tools` (function tools) and `tool_choice`: `auto` (the default), `none`, which leaves the tools out of the prompt and drops any call the model writes anyway, `required`, or a named function, the only tool the prompt then declares. `required`, a named function and `parallel_tool_calls: false` add the reference's instruction to the prompt (`Call at least one of the provided functions in your next response.` and the like). No grammar holds the reply to it, as on vLLM: a reply without a call comes back as text with `finish_reason` `stop`, a named function may get a call to another function, passed on as written, and `required` may get several calls. `parallel_tool_calls: false` ends the reply at its first call, and so does a named function, so a second call drops.
+- A call's `arguments` stream as the model writes them. A reply cut off inside a call keeps it as far as it got, with `finish_reason` `length`. A call is read from its head, `{"name":...,"args":`, as past calls render; vLLM's parser, which reads the payload whole, also takes a call with no `args` (as `{}`) or with `args` first.
+- `stop` takes up to 4 strings of up to 256 characters, matched on the answer only, not the reasoning or a call's arguments.
 - `reasoning_effort` works flat in the body or under `chat_template_kwargs`.
 
 ```python
@@ -98,7 +107,7 @@ Request knobs:
 
 | Knob | Default | Effect |
 |---|---|---|
-| `reasoning_effort` | `high` (0.9) | How much the model thinks before it answers. A name, `none`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`, or a number from 0 to 0.99. `enable_thinking: false` is the same as `none`. |
+| `reasoning_effort` | `high` (0.9) | How much the model thinks before it answers. A name, `none`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`, or a number from 0 to 0.99, which the prompt rounds to two decimals. `enable_thinking: false` is the same as `none`. |
 | `temperature`, `top_p`, `top_k`, `repetition_penalty`, `penalize_prompt`, `ignore_eos` | the checkpoint's temperature 1.0 | Sampling. The defaults come from `generation_config.json`. |
 
 On `/generate` the reply keeps the model's own markers, such as `<|content_thinking|>` before its reasoning; the chat route splits them out ([Chat](#chat)).
@@ -106,7 +115,7 @@ On `/generate` the reply keeps the model's own markers, such as `<|content_think
 ## Limits {#limits}
 
 - Text only. Image inputs are refused.
-- No prefix caching. Each request prefills its whole prompt.
+- The prefix cache keys prompts and replies. Hits restore convolution states at snapshot boundaries.
 - One GPU. The model has no tensor-parallel layers yet.
 - A `min_p` above 0 is refused, since the checkpoint sets none.
 - Logprobs are off in the default config, so a request that sets `return_logprobs` is refused.

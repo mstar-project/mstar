@@ -58,6 +58,15 @@ def test_the_floor_takes_a_short_remainder_whole_not_padded():
     assert take["p"] == 50 and take["q"] == 198 and not dropped
 
 
+@pytest.mark.parametrize("fill", [fill_token_budget_in_start_order, fill_token_budget])
+def test_the_oldest_prompt_keeps_room_to_finish_below_the_chunk_floor(fill):
+    # Taking the newest row back each step would leave the oldest stuck at six tokens.
+    prompts = {"old": 6, "a": 5, "b": 5, "new": 1}
+    take, dropped = fill(list(prompts), prompts, set(prompts), 16, min_chunk=8, align=8)
+    assert take == {"old": 6, "a": 5, "b": 5}
+    assert dropped == {"new"}
+
+
 def test_a_share_under_the_floor_cuts_fewer_rows_within_budget():
     prompts = {f"p{i}": 1000 for i in range(20)}
     take, dropped = fill_token_budget(list(prompts), prompts, set(prompts), 2048, 128)
@@ -1180,43 +1189,24 @@ def _chunking_model():
     })
 
 
-def _groups(sp=1):
-    """The worker's real groups, so the call site can't drift from their API."""
-    from mstar.distributed.communication import CommGroup, WorkerParallelGroups
-
-    groups = WorkerParallelGroups(num_workers=sp, global_rank=0)
-    if sp > 1:
-        sp_group = CommGroup(my_global_rank=0, my_group_rank=0, group_members=list(range(sp)))
-        groups.add("LLM", sp_group, "sp")
-        groups.node_to_instance_comm["LLM"] = sp_group
-    return groups
-
-
-def test_a_node_under_sp_has_its_chunking_turned_off(caplog):
+@pytest.mark.parametrize("sizes, chunks", [({}, True), ({"tp_size": 2}, True), ({"sp_size": 2}, False)])
+def test_a_node_under_sp_has_its_chunking_turned_off(sizes, chunks):
     """Chunked prefill is not supported under SP yet. Refusing to start
     would take SP away from every model that chunks, so the node runs its
-    prefills whole and says so."""
-    from mstar.worker.engine_manager import _unchunkable_nodes
+    prefills whole, and the worker is told to say so. Under TP the leader
+    cuts the chunks and the followers run them."""
+    from mstar.engine.chunking import ChunkingManagement
 
-    with caplog.at_level("WARNING"):
-        off = _unchunkable_nodes({"LLM": _Chunker()}, _chunking_model(), _groups(sp=2))
+    chunking = ChunkingManagement({"LLM": None})
+    off = chunking.configure(_chunking_model(), {"node_groups": [{"node_names": ["LLM"], **sizes}]})
 
-    assert off == frozenset({"LLM"})
-    assert "chunked prefill is off for ['LLM']" in caplog.text
-
-
-def test_a_node_on_one_rank_or_under_tp_keeps_its_chunking():
-    """Under TP the leader cuts the chunks and the followers run them."""
-    from mstar.worker.engine_manager import _unchunkable_nodes
-
-    assert not _unchunkable_nodes({"LLM": _Chunker()}, _chunking_model(), _groups())
+    assert off == (frozenset() if chunks else frozenset({"LLM"}))
+    assert chunking.chunkable("LLM", "prefill") is chunks
 
 
 def test_a_chunked_walk_that_reports_no_row_length_is_refused():
     """The model's own declaration, so it is an error on one rank as well."""
-    import pytest
-
-    from mstar.worker.engine_manager import _unchunkable_nodes
+    from mstar.worker.engine_manager import _refuse_unmeasured_chunked_walks
 
     with pytest.raises(ValueError, match="get_input_sequence_len"):
-        _unchunkable_nodes({"LLM": _Unmeasured()}, _chunking_model(), _groups())
+        _refuse_unmeasured_chunked_walks({"LLM": _Unmeasured()}, _chunking_model())

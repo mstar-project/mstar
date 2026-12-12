@@ -1,24 +1,24 @@
 //! Inkling 2 chat: the port of `InklingChatAdapter` and `inkling_chat.py`. The
-//! messages with their roles, past reasoning and calls, and `tools`, go to the
-//! checkpoint's chat template, which the model's `process_prompt` renders behind
-//! the bridge; the reply comes back through [`ReplyParser`], split into
-//! reasoning, content and tool calls as vLLM's and SGLang's `inkling` parsers
-//! split it.
+//! messages with their roles, past reasoning and calls, and the tool fields go
+//! to the model's prompt (`mstar/model/inkling2/prompt.py`), which renders them
+//! to ids behind the bridge; the reply comes back through [`ReplyParser`], split
+//! into reasoning, content and tool calls as vLLM's and SGLang's `inkling`
+//! parsers split it.
 //!
-//! `tool_choice` is `"auto"` (default), `"none"` (the tools stay out of the
-//! prompt, and a call the model writes anyway drops), `"required"` over one
-//! tool or a named function. With no grammar,
-//! the prompt forces the call: the reply opens with the call's header and its
-//! payload up to the arguments ([`forced_prefix`]). `"required"` over several
-//! tools is a 400, since the model would name the function and could name one
-//! not offered. `parallel_tool_calls: false` ends the request at the end of its
-//! first call, as does a named function.
+//! `tool_choice` is `"auto"` (default), `"none"` (the request's tools stay out
+//! of the prompt, and a call the model writes anyway drops), `"required"` or a
+//! named function, which the prompt asks for in the reference renderer's words,
+//! the named function the only tool it declares. No grammar holds the reply to
+//! it, as on vLLM (`InklingChatAdapter` says what a client gets).
+//! `parallel_tool_calls: false` ends the request at the end of its first call,
+//! as does a named function. `stop` ends the answer at a stop string,
+//! as on GLM's chat ([`chat_stop_strings`]).
 
 use std::sync::OnceLock;
 
 use regex::Regex;
 
-use super::glm::{template_messages, tool_parameters, REQUIRED_OVER_SEVERAL};
+use super::glm::{template_messages, tool_parameters};
 use super::*;
 use crate::generation_kwargs as gk;
 use crate::reply::{CallHead, Delta, OutputParser};
@@ -46,7 +46,7 @@ const WS: &[char] = &[' ', '\t', '\r', '\n'];
 /// A call's head must end within this many characters of its payload (`inkling_chat._HEAD_MAX`).
 const HEAD_MAX: usize = 1024;
 
-/// A call's payload up to its arguments: the template writes `{"name":NAME,"args":{...}}`.
+/// A call's payload up to its arguments: the model writes `{"name":NAME,"args":{...}}`, as past calls render.
 fn call_head() -> &'static Regex {
     static HEAD: OnceLock<Regex> = OnceLock::new();
     HEAD.get_or_init(|| {
@@ -55,13 +55,6 @@ fn call_head() -> &'static Regex {
         )
         .expect("the call head's pattern compiles")
     })
-}
-
-/// What a reply forced to call `name` opens with: the call's header and payload
-/// up to its arguments, as the template writes a past call.
-pub fn forced_prefix(name: &str) -> String {
-    let quoted = serde_json::to_string(name).expect("a string serializes");
-    format!("{MESSAGE_MODEL}{name}{TOOL_JSON}{{\"name\":{quoted},\"args\":")
 }
 
 pub struct InklingChat;
@@ -75,6 +68,10 @@ impl OpenAIAdapter for InklingChat {
         true
     }
 
+    fn serves_stop_strings(&self) -> bool {
+        true
+    }
+
     fn reads_wide_integer(&self) -> bool {
         true
     }
@@ -85,7 +82,7 @@ impl OpenAIAdapter for InklingChat {
         upload_dir: &Path,
         _allow_remote: bool,
     ) -> Result<SubmitArgs, String> {
-        // flatten_messages refuses a tool turn; the template takes each turn's role
+        // flatten_messages refuses a tool turn; the prompt takes each turn's role
         // from template_messages below, so the base checks read a tool result as user text
         let mut checked = req.clone();
         for m in checked.messages.iter_mut().filter(|m| m.role == "tool") {
@@ -98,23 +95,14 @@ impl OpenAIAdapter for InklingChat {
             .map(|(k, v)| (k, gk::Kwarg::Json(v)))
             .collect();
         let mut mk = gk::into_map(gk::normalize(kwargs)?);
-        let (tools, forced) = options(&mut mk)?;
-        let messages = template_messages(&req.messages)?;
+        tool_fields(&mut mk)?;
+        let messages = template_messages(&req.messages, "developer")?;
         if req.wide_integer.is_some() {
             // `glm_chat.check_numbers`: serde read it as a float, where Python keeps the integer, so the two
             // frontends would render it differently
             return Err("integers in messages and tools must be within 64 bits".to_string());
         }
         mk.insert("messages".to_string(), messages);
-        if let Some(tools) = tools {
-            mk.insert("tools".to_string(), tools);
-        }
-        if let Some(name) = forced {
-            mk.insert(
-                "reply_prefix".to_string(),
-                Value::from(forced_prefix(&name)),
-            );
-        }
         args.model_kwargs = mk;
         Ok(args)
     }
@@ -130,24 +118,23 @@ impl OpenAIAdapter for InklingChat {
             .into_iter()
             .map(|(k, v)| (k, gk::Kwarg::Json(v)))
             .collect();
-        let mut mk = gk::into_map(gk::normalize(kwargs)?);
+        let mk = gk::into_map(gk::normalize(kwargs)?);
         let single_call = mk.get("parallel_tool_calls") == Some(&Value::Bool(false))
             || mk.get("tool_choice").is_some_and(Value::is_object);
         // tools sent with tool_choice none: a call the model writes anyway drops, as vLLM drops it
         let calls = !(mk.get("tool_choice") == Some(&Value::from("none"))
             && mk.get("tools").is_some_and(truthy));
-        let (_, forced) = options(&mut mk)?;
-        Ok(Some(Box::new(ReplyParser::new(forced, single_call, calls))))
+        Ok(Some(Box::new(ReplyParser::new(single_call, calls))))
     }
 }
 
-/// Takes `tools` and `tool_choice` out of `mk` (`InklingChatAdapter._options`);
-/// the second is the function a forced `tool_choice` opens the reply's call to.
-fn options(mk: &mut Map<String, Value>) -> Result<(Option<Value>, Option<String>), String> {
+/// Refuses tool fields of a shape the prompt can't serve, and leaves in `mk` what changes the
+/// prompt (`InklingChatAdapter._tool_fields`): unless `tool_choice` is `"none"`, the tools, a
+/// `tool_choice` of `"required"` or a named function, and `parallel_tool_calls: false`. What a
+/// choice needs of the tools declared, which a developer message adds to, the prompt checks.
+fn tool_fields(mk: &mut Map<String, Value>) -> Result<(), String> {
     if mk.contains_key("reply_prefix") {
-        return Err(
-            "reply_prefix is not served; tool_choice sets what the reply opens with".to_string(),
-        );
+        return Err("reply_prefix is not served".to_string());
     }
     let functions = mk.shift_remove("functions").unwrap_or(Value::Null);
     let function_call = mk.shift_remove("function_call").unwrap_or(Value::Null);
@@ -157,62 +144,46 @@ fn options(mk: &mut Map<String, Value>) -> Result<(Option<Value>, Option<String>
             "functions and function_call are not served; send tools and tool_choice".to_string(),
         );
     }
-    match mk.shift_remove("parallel_tool_calls") {
-        None | Some(Value::Null) | Some(Value::Bool(_)) => {}
-        Some(v) => {
-            return Err(format!(
-                "parallel_tool_calls must be a boolean, got {}",
-                py_value_repr(&v)
-            ))
-        }
-    }
-    let mut tools = mk.shift_remove("tools").filter(truthy);
-    let choice = mk.shift_remove("tool_choice").unwrap_or(Value::Null);
-    let names = match &tools {
-        Some(tools) => tool_parameters(tools)?.names,
-        None => Vec::new(),
-    };
-    let mut forced = None;
-    let required = choice == "required";
-    if choice == "none" {
-        tools = None;
-    } else if required || choice.is_object() {
-        if names.is_empty() {
-            return Err(format!(
-                "tool_choice {} needs tools",
-                py_value_repr(&choice)
-            ));
-        }
-        let name = if required {
-            if names.len() > 1 {
-                return Err(REQUIRED_OVER_SEVERAL.to_string());
-            }
-            names[0].clone()
-        } else {
-            let function = choice
-                .get("function")
-                .filter(|f| f.is_object() && choice.get("type") == Some(&Value::from("function")));
-            match function.and_then(|f| f.get("name")).and_then(Value::as_str) {
-                Some(name) if names.iter().any(|n| n == name) => name.to_string(),
-                _ => {
-                    let listed =
-                        Value::Array(names.iter().map(|n| Value::from(n.as_str())).collect());
-                    return Err(format!(
-                        "tool_choice {} names no function in tools {}",
-                        py_value_repr(&choice),
-                        py_value_repr(&listed)
-                    ));
-                }
-            }
-        };
-        forced = Some(name);
-    } else if !(choice.is_null() || choice == "auto") {
+    let parallel = mk
+        .shift_remove("parallel_tool_calls")
+        .filter(|v| !v.is_null());
+    if let Some(v) = parallel.as_ref().filter(|v| !v.is_boolean()) {
         return Err(format!(
-            "tool_choice takes 'auto', 'none', 'required' or {{'type': 'function', 'function': {{'name': ...}}}}; got {}",
-            py_value_repr(&choice)
+            "parallel_tool_calls must be a boolean, got {}",
+            py_value_repr(v)
         ));
     }
-    Ok((tools, forced))
+    let tools = mk.shift_remove("tools").filter(truthy);
+    if let Some(tools) = &tools {
+        tool_parameters(tools)?;
+    }
+    let choice = mk.shift_remove("tool_choice").filter(|v| !v.is_null());
+    let named = |c: &Value| {
+        c.get("type") == Some(&Value::from("function"))
+            && c.get("function")
+                .and_then(|f| f.get("name"))
+                .is_some_and(Value::is_string)
+    };
+    match &choice {
+        Some(c) if c == "none" => return Ok(()),
+        Some(c) if !(c == "auto" || c == "required" || named(c)) => {
+            return Err(format!(
+                "tool_choice takes 'auto', 'none', 'required' or {{'type': 'function', 'function': {{'name': ...}}}}; got {}",
+                py_value_repr(c)
+            ))
+        }
+        _ => {}
+    }
+    if let Some(tools) = tools {
+        mk.insert("tools".to_string(), tools);
+    }
+    if let Some(choice) = choice.filter(|c| c != "auto") {
+        mk.insert("tool_choice".to_string(), choice);
+    }
+    if parallel == Some(Value::Bool(false)) {
+        mk.insert("parallel_tool_calls".to_string(), Value::Bool(false));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -245,7 +216,6 @@ pub struct ReplyParser {
     headless: bool,
     /// Where the arguments' JSON value has been read to, its nesting there, and where it closes once it has.
     scan: Scan,
-    pending: Vec<Delta>,
     state: State,
 }
 
@@ -259,8 +229,8 @@ struct Scan {
 }
 
 impl ReplyParser {
-    pub fn new(forced_call: Option<String>, single_call: bool, calls: bool) -> Self {
-        let mut parser = ReplyParser {
+    pub fn new(single_call: bool, calls: bool) -> Self {
+        ReplyParser {
             single_call,
             calls_allowed: calls,
             done: false,
@@ -273,16 +243,8 @@ impl ReplyParser {
             sent: 0,
             headless: false,
             scan: Scan::default(),
-            pending: Vec::new(),
             state: State::Boundary,
-        };
-        if let Some(name) = forced_call {
-            parser.state = State::Call;
-            parser.args_at = Some(0);
-            let start = parser.call_start(&name);
-            parser.pending.push(start);
         }
-        parser
     }
 
     fn text(&mut self, text: &str, out: &mut Vec<Delta>) {
@@ -458,7 +420,7 @@ impl ReplyParser {
 
 impl OutputParser for ReplyParser {
     fn feed(&mut self, text: &str) -> Vec<Delta> {
-        let mut out = std::mem::take(&mut self.pending);
+        let mut out = Vec::new();
         if self.done || self.state == State::Done {
             return out;
         }
@@ -573,14 +535,9 @@ mod tests {
     fn split(
         reply: &str,
         chunk: Option<usize>,
-        forced: Option<&str>,
         single: bool,
     ) -> (String, String, Vec<(String, String)>, bool) {
-        split_by(
-            reply,
-            chunk,
-            ReplyParser::new(forced.map(str::to_string), single, true),
-        )
+        split_by(reply, chunk, ReplyParser::new(single, true))
     }
 
     fn split_by(
@@ -621,15 +578,11 @@ mod tests {
         (reasoning, content, calls, parser.cut_call())
     }
 
-    fn check(
-        reply: &str,
-        forced: Option<&str>,
-        single: bool,
-    ) -> (String, String, Vec<(String, String)>, bool) {
-        let whole = split(reply, None, forced, single);
+    fn check(reply: &str, single: bool) -> (String, String, Vec<(String, String)>, bool) {
+        let whole = split(reply, None, single);
         for chunk in [1, 2, 3, 7, 64] {
             assert_eq!(
-                split(reply, Some(chunk), forced, single),
+                split(reply, Some(chunk), single),
                 whole,
                 "chunks of {chunk}"
             );
@@ -647,7 +600,7 @@ mod tests {
             "{MESSAGE_MODEL}{THINKING}I should check.{END_MESSAGE}{MESSAGE_MODEL}{TEXT}Let me check.{END_MESSAGE}{MESSAGE_MODEL}{}",
             tool_block("get_weather", r#"{"city":"SF"}"#)
         );
-        let (reasoning, content, calls, cut) = check(&reply, None, false);
+        let (reasoning, content, calls, cut) = check(&reply, false);
         assert_eq!(reasoning, "I should check.");
         assert_eq!(content, "Let me check.");
         assert_eq!(
@@ -665,10 +618,10 @@ mod tests {
         );
         let cut = format!(r#"{MESSAGE_MODEL}{TOOL_JSON}{{"name":"f","args":{{"a""#);
         for (reply, want) in [(reply, ("plan", "visible")), (cut, ("", ""))] {
-            let whole = split_by(&reply, None, ReplyParser::new(None, false, false));
+            let whole = split_by(&reply, None, ReplyParser::new(false, false));
             for chunk in [1, 2, 3, 7, 64] {
                 assert_eq!(
-                    split_by(&reply, Some(chunk), ReplyParser::new(None, false, false)),
+                    split_by(&reply, Some(chunk), ReplyParser::new(false, false)),
                     whole
                 );
             }
@@ -684,23 +637,18 @@ mod tests {
         let reply = format!(
             "{MESSAGE_MODEL}f{TOOL_JSON}{{\"name\":\"f\",\"args\":  \n {{\"a\": 1}} }}{END_MESSAGE}"
         );
-        assert_eq!(check(&reply, None, false).2[0].1, r#"{"a": 1}"#);
-        let forced = format!(r#"  {{"city":"Oslo"}}}}{END_MESSAGE}"#);
-        assert_eq!(
-            check(&forced, Some("get_weather"), false).2[0].1,
-            r#"{"city":"Oslo"}"#
-        );
+        assert_eq!(check(&reply, false).2[0].1, r#"{"a": 1}"#);
         let bare = format!(r#"{MESSAGE_MODEL}f{TOOL_JSON}{{"name":"f","args": 5 }}{END_MESSAGE}"#);
-        assert_eq!(check(&bare, None, false).2[0].1, "5");
+        assert_eq!(check(&bare, false).2[0].1, "5");
     }
 
     #[test]
     fn a_payload_that_never_reaches_its_arguments_stays_text() {
         let payload = format!(r#"{{"name":"{}"#, "x".repeat(3000));
         let reply = format!("{MESSAGE_MODEL}{TOOL_JSON}{payload}{END_MESSAGE}");
-        let (_, content, calls, _) = split_by(&reply, Some(7), ReplyParser::new(None, false, true));
+        let (_, content, calls, _) = split_by(&reply, Some(7), ReplyParser::new(false, true));
         assert_eq!((content, calls.len()), (payload.clone(), 0));
-        let mut parser = ReplyParser::new(None, false, true);
+        let mut parser = ReplyParser::new(false, true);
         for piece in reply.chars().collect::<Vec<_>>().chunks(7) {
             parser.feed(&piece.iter().collect::<String>());
         }
@@ -708,7 +656,7 @@ mod tests {
         // a head that ends past the bound is text in every chunking, whole too
         let long_head = format!(r#"{{"name":"{}","args":{{}}}}"#, "y".repeat(1100));
         let reply = format!("{MESSAGE_MODEL}{TOOL_JSON}{long_head}{END_MESSAGE}");
-        let (_, content, calls, _) = check(&reply, None, false);
+        let (_, content, calls, _) = check(&reply, false);
         assert_eq!((content, calls.len()), (long_head, 0));
     }
 
@@ -717,27 +665,18 @@ mod tests {
         let reply = format!(
             r#"{MESSAGE_MODEL}f{TOOL_JSON}{{"name":"f","args":{{"a":"x}}","b":[1,{{"c":2}}]}}}} then more{END_MESSAGE}"#
         );
-        let (_, content, calls, _) = check(&reply, None, false);
+        let (_, content, calls, _) = check(&reply, false);
         assert_eq!(content, "");
         assert_eq!(
             calls,
             vec![("f".to_string(), r#"{"a":"x}","b":[1,{"c":2}]}"#.to_string())]
-        );
-        let forced = format!(r#"{{"city":"Oslo"}}}} and then I said{END_MESSAGE}"#);
-        assert_eq!(
-            check(&forced, Some("get_weather"), false).2[0].1,
-            r#"{"city":"Oslo"}"#
         );
     }
 
     #[test]
     fn nested_arguments_go_out_as_written() {
         let args = r#"{"q":{"deep":{"list":[{"k":"v"}]}},"s":"a}b"}"#;
-        let (_, _, calls, _) = check(
-            &format!("{MESSAGE_MODEL}{}", tool_block("f", args)),
-            None,
-            false,
-        );
+        let (_, _, calls, _) = check(&format!("{MESSAGE_MODEL}{}", tool_block("f", args)), false);
         assert_eq!(calls[0].1, args);
     }
 
@@ -745,76 +684,48 @@ mod tests {
     fn bare_text_and_header_without_kind_are_content() {
         for suffix in ["", END_MESSAGE, END_SAMPLING] {
             let (_, content, calls, _) =
-                check(&format!("{MESSAGE_MODEL}hello world{suffix}"), None, false);
+                check(&format!("{MESSAGE_MODEL}hello world{suffix}"), false);
             assert_eq!((content.as_str(), calls.len()), ("hello world", 0));
         }
-        assert_eq!(check("just text", None, false).1, "just text");
+        assert_eq!(check("just text", false).1, "just text");
     }
 
     #[test]
     fn tool_text_and_errors_are_content() {
-        assert_eq!(
-            check(
-                &format!("{MESSAGE_MODEL}{TOOL_TEXT}do it{END_MESSAGE}"),
-                None,
-                false
-            )
-            .1,
-            "do it"
-        );
-        assert_eq!(
-            check(
-                &format!("{MESSAGE_MODEL}{TOOL_ERROR}boom{END_MESSAGE}"),
-                None,
-                false
-            )
-            .1,
-            "boom"
-        );
+        for (kind, text) in [(TOOL_TEXT, "do it"), (TOOL_ERROR, "boom")] {
+            let reply = format!("{MESSAGE_MODEL}{kind}{text}{END_MESSAGE}");
+            assert_eq!(check(&reply, false).1, text);
+        }
     }
 
     #[test]
     fn a_cut_call_stays_a_call_and_an_unstarted_one_is_text() {
         let (_, _, calls, cut) = check(
             &format!(r#"{MESSAGE_MODEL}{TOOL_JSON}{{"name":"d","args":{{"k":"v""#),
-            None,
             false,
         );
         assert_eq!(calls, vec![("d".to_string(), r#"{"k":"v""#.to_string())]);
         assert!(cut);
         let (_, content, calls, cut) =
-            check(&format!(r#"{MESSAGE_MODEL}{TOOL_JSON}{{"nam"#), None, false);
+            check(&format!(r#"{MESSAGE_MODEL}{TOOL_JSON}{{"nam"#), false);
         assert_eq!((content.as_str(), calls.len(), cut), (r#"{"nam"#, 0, false));
     }
 
     #[test]
-    fn end_sampling_closes_its_block_and_forced_and_single_calls() {
+    fn end_sampling_closes_its_block_and_single_calls() {
         // read past, as under ignore_eos (`test_the_reply_reads_on_past_end_sampling`)
         let reply = format!(
             "{MESSAGE_MODEL}{TEXT}hi{END_SAMPLING}{MESSAGE_MODEL}{THINKING}more{END_MESSAGE}{MESSAGE_MODEL}{}tail",
             tool_block("f", r#"{"a":1}"#).replace(END_MESSAGE, END_SAMPLING)
         );
-        let (reasoning, content, calls, _) = check(&reply, None, false);
+        let (reasoning, content, calls, _) = check(&reply, false);
         assert_eq!((reasoning.as_str(), content.as_str()), ("more", "hitail"));
         assert_eq!(calls, vec![("f".to_string(), r#"{"a":1}"#.to_string())]);
-        let (_, _, calls, _) = check(
-            &format!("{{\"city\":\"Paris\"}}}}{END_MESSAGE}"),
-            Some("get_weather"),
-            false,
-        );
-        assert_eq!(
-            calls,
-            vec![("get_weather".to_string(), r#"{"city":"Paris"}"#.to_string())]
-        );
         let two = format!(
             "{MESSAGE_MODEL}{}{MESSAGE_MODEL}{}",
             tool_block("a", "{}"),
             tool_block("b", "{}")
         );
-        assert_eq!(check(&two, None, true).2.len(), 1);
-        assert_eq!(
-            forced_prefix("get_weather"),
-            format!(r#"{MESSAGE_MODEL}get_weather{TOOL_JSON}{{"name":"get_weather","args":"#)
-        );
+        assert_eq!(check(&two, true).2.len(), 1);
     }
 }

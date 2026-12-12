@@ -137,10 +137,11 @@ extern "C" const char* golden_error() { return g_error.c_str(); }
 extern "C" int golden_fa2(char* f, size_t fs, char* i, char* pl, size_t is, int32_t* qo, int32_t* kv,
                           uint32_t rows, uint32_t batch, uint32_t qo_heads, uint32_t kv_heads, uint32_t hd_qk,
                           uint32_t hd_vo, uint32_t page, int graph, int32_t window, int32_t fixed, int disable,
-                          int64_t colocated, int64_t uniform, uint32_t kv_bytes) {
+                          int64_t colocated, int64_t uniform, int fixed_uniform, uint32_t kv_bytes) {
   PrefillPlanInfo info;
   GUARDED(PrefillPlan<int32_t>(f, fs, i, pl, is, info, qo, kv, rows, batch, qo_heads, kv_heads, hd_qk, hd_vo, page,
-                               graph, 2, window, fixed, disable, colocated, uniform, nullptr, kv_bytes))
+                               graph, 2, window, fixed, disable, colocated, uniform, fixed_uniform, nullptr,
+                               kv_bytes))
 }
 
 extern "C" int golden_fa3(char* f, size_t fs, char* i, char* pl, size_t is, int32_t* qo, int32_t* kv,
@@ -202,14 +203,14 @@ def _indptr(lengths) -> list[int]:
 
 
 def fa2(name, pins, qo_lens, kv_pages, *, heads=(32, 8), hd=(128, 128), page=16, graph=False, rows=None,
-        window=-1, fixed=-1, disable=False, uniform=0, kv_bytes=2, colocated=0, qo=None):
+        window=-1, fixed=-1, disable=False, uniform=0, fixed_uniform=False, kv_bytes=2, colocated=0, qo=None):
     """A batch prefill (paged and ragged; ragged is page 1) plan of ``qo_lens`` queries over
     ``kv_pages`` pages a request. ``rows`` is the graph's row budget (``total_num_rows``)."""
     qo = qo or _indptr(qo_lens)
     return {"name": f"fa2/{name}", "pins": pins, "planner": "fa2", "qo": qo, "kv": _indptr(kv_pages),
             "rows": rows or qo[-1], "heads": list(heads), "hd": list(hd), "page": page, "graph": graph,
-            "window": window, "fixed": fixed, "disable": disable, "uniform": uniform, "kv_bytes": kv_bytes,
-            "colocated": colocated}
+            "window": window, "fixed": fixed, "disable": disable, "uniform": uniform,
+            "fixed_uniform": fixed_uniform, "kv_bytes": kv_bytes, "colocated": colocated}
 
 
 def fa3(name, pins, qo_lens, kv_lens, *, heads=(32, 8), hd=(128, 128), page=16, graph=False, rows=None):
@@ -267,6 +268,10 @@ def _fa2_cases() -> list[dict]:
         fa2("graph-uniform-mismatch", "a request that breaks uniform_q_len is refused", [4, 5], [6, 6], graph=True,
             uniform=4),
         fa2("uniform-without-graph", "uniform_q_len is ignored outside a graph", [4, 5], [6, 6], uniform=4),
+        fa2("graph-fixed-uniform-past-the-grid", "tensor-core decode's fixed uniform_q_len drops the split where "
+            "its tiles fill the grid", [1] * 512, [8] * 512, graph=True, uniform=1, fixed_uniform=True),
+        fa2("graph-fixed-uniform-splits", "a fixed uniform_q_len within the grid still splits", [1] * 4, [400] * 4,
+            graph=True, uniform=1, fixed_uniform=True),
         fa2("window", "a window bounds the KV the split partitions", [16, 16], [200, 200], window=128),
         fa2("window-page1", "a window over single-token pages", [16, 16], [3000, 3000], window=128, page=1),
         fa2("fixed-split", "a fixed split size chunks the KV", [8, 8], [64, 64], fixed=256),
@@ -420,7 +425,7 @@ def _call(lib, case: dict, float_bytes: int, int_bytes: int, pinned) -> tuple[in
             case["rows"], len(case["qo"]) - 1, *case["heads"], *case["hd"], case["page"])),
             ctypes.c_int(case["graph"]), ctypes.c_int32(case["window"]), ctypes.c_int32(case["fixed"]),
             ctypes.c_int(case["disable"]), ctypes.c_int64(case["colocated"]), ctypes.c_int64(case["uniform"]),
-            ctypes.c_uint32(case["kv_bytes"]))
+            ctypes.c_int(case["fixed_uniform"]), ctypes.c_uint32(case["kv_bytes"]))
     elif kind == "fa3":
         status = lib.golden_fa3(*head, qo, kv, _ints(case["kv_len"]), *map(ctypes.c_uint32, (
             case["rows"], len(case["qo"]) - 1, *case["heads"], *case["hd"], case["page"])), ctypes.c_int(1),

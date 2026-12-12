@@ -1,15 +1,13 @@
 """Anthropic's ``/v1/messages`` and ``/v1/messages/count_tokens`` on mstar-server
 (``rust/server/src/anthropic/``), for Claude Code on the GLMs.
 
-Each request goes to mstar-server over the real bridge. A request is refused
-with the Python route's words, or submitted as the chat the Python route
-translated it into (written out from ``serving_messages``) is submitted by
-the live ``GlmChatAdapter``: the template's messages and tools in their order.
-A reply is held to what the Python route answers (live, over a data plane
-handing out the same chunks): the status and body or every event of the
-stream, and the outcome the request was stopped with; cut into smaller chunks,
-the model's bytes must come to the same reply. Skipped unless
-the ``mstar_rust`` extension is installed and the server binary is built."""
+Each request goes to mstar-server over the real bridge. A request is refused in
+Anthropic's error envelope, or translated into the chat submitted by the live
+``GlmChatAdapter``: the template's messages and tools in their order. A reply
+comes back as an Anthropic message or its SSE stream with the expected content
+blocks, ``stop_reason``, and outcome; cut into smaller chunks, the model's
+bytes must come to the same reply. Skipped unless the ``mstar_rust`` extension
+is installed and the server binary is built."""
 import contextlib
 import json
 
@@ -22,20 +20,18 @@ from test_rust_glm_chat import (
     CALL,
     LIMIT,
     WEATHER,
-    _answer,
     _CountingModel,
     _folded,
     _glm_stack,
     _GlmStub,
+    _Limited,
     _pieces,
-    _python_answer,
-    _python_side,
-    _python_submission,
     _rust_answer,
     _translated_alike,
 )
 
 from mstar.api_server.openai.adapters import ADAPTER_REGISTRY, ChatLimits
+from mstar.api_server.openai.token_counting import prompt_tokens
 
 pytestmark = pytest.mark.skipif(BINARY is None, reason="mstar-server binary not built")
 
@@ -471,9 +467,9 @@ def _model(body):
 
 
 @pytest.mark.parametrize("case", sorted(REQUEST_CASES))
-def test_a_message_request_is_translated_or_refused_as_python_does(case, servers, tmp_path):
-    """The same Messages request through both routes' translators: refused alike, or
-    submitted alike and answered alike."""
+def test_a_message_request_is_translated_or_refused(case, servers, tmp_path):
+    """A Messages request is refused in Anthropic's error shape or translated into
+    the chat ``GlmChatAdapter`` submits."""
     pytest.importorskip("pydantic")
     body, want = REQUEST_CASES[case]
     port, stub = servers[_model(body)]
@@ -481,11 +477,13 @@ def test_a_message_request_is_translated_or_refused_as_python_does(case, servers
     answer, _, submitted = _rust_answer(port, stub, "/v1/messages", body)
     if answer[0] != 200:
         assert (answer[1]["type"], answer[1]["error"]["type"]) == ("error", "invalid_request_error")
-    _translated_alike("/v1/messages", body, answer, submitted, want, _model(body), tmp_path)
+    else:
+        assert (answer[1]["type"], answer[1]["role"]) == ("message", "assistant")
+    _translated_alike(answer, submitted, want, _model(body), tmp_path)
 
 
 # a key written twice in a value mstar-server reads whole (metadata here): the value it drops is read too, so a number
-# serde holds no double of or reads as a float in it is refused, where Python's dict drops it
+# serde holds no double of or reads as a float in it is refused
 DROPPED_CASES = {
     "past-a-double-a-nested-key-drops": (b'{"user_id": [1e400], "user_id": "u"}', "1e400"),
     "an-integer-past-a-double-a-nested-key-drops": (
@@ -495,37 +493,42 @@ DROPPED_CASES = {
 
 
 @pytest.mark.parametrize("case", sorted(DROPPED_CASES))
-def test_a_value_a_nested_key_drops_is_read_by_mstar_server_alone(case, servers):
-    """Python serves the body; mstar-server refuses the number the dropped value holds."""
-    pytest.importorskip("pydantic")
+def test_a_value_a_nested_key_drops_is_refused(case, servers):
+    """mstar-server refuses an out-of-range number even in a duplicate nested key it drops."""
     metadata, token = DROPPED_CASES[case]
     body = _sent_back('{"a": 1}').replace(b'"max_tokens"', b'"metadata": ' + metadata + b', "max_tokens"')
     port, stub = servers["glm52"]
     stub.reply, stub.finish, stub.ends_early, stub.fail_after = [b"ok"], "stop", False, None
     (status, answer), _, submitted = _rust_answer(port, stub, "/v1/messages", body)
-    assert (status, answer["error"]["message"], submitted) == (
-        400, f"the request body is not JSON: {token} is out of range", None)
-    assert _python_answer("/v1/messages", body, [b"ok"], "stop").status == 200
+    assert (status, answer, submitted) == (
+        400,
+        {"type": "error", "error": {"type": "invalid_request_error",
+                                    "message": f"the request body is not JSON: {token} is out of range"}},
+        None,
+    )
 
 
-def test_an_unknown_adapter_is_refused_alike_with_lora_served():
+def test_an_unknown_adapter_is_refused_with_lora_served():
     """With LoRA served, a model naming an adapter the deployment serves runs under
-    it on both frontends, and any other name is generation's 400 on both."""
+    it, and any other name is refused with Anthropic's 400."""
     from mstar.api_server.rust_frontend import SERVED_MODELS_ENV, served_models_json
     from mstar.api_server.served_models import ServedModels
 
     served = ServedModels(base=["glm52"], digests={"sql": b"\x01" * 32}, lora=True)
     stub = _GlmStub()
     with _glm_stack("glm52", stub, **{SERVED_MODELS_ENV: served_models_json(served)}) as (port, _upload):
-        for name in ("sql", "no-such-adapter"):
-            answer, _, submitted = _rust_answer(port, stub, "/v1/messages", _body(model=name))
-            py = _python_answer("/v1/messages", _body(model=name), [b"ok"], "stop", served=served)
-            assert answer == _answer(py.status, py.data, False), name
-            if name == "sql":
-                assert answer[1]["model"] == "sql"
-                assert submitted["mk"]["lora_adapter"] == py.submitted[-1]["model_kwargs"]["lora_adapter"] == "sql"
-            else:
-                assert answer[0] == 400 and submitted is None and not py.submitted
+        (status, body), _, submitted = _rust_answer(port, stub, "/v1/messages", _body(model="sql"))
+        assert (status, body["type"], body["model"]) == (200, "message", "sql")
+        assert submitted["mk"]["lora_adapter"] == "sql"
+        (status, body), _, submitted = _rust_answer(port, stub, "/v1/messages", _body(model="no-such-adapter"))
+        assert (status, body, submitted) == (
+            400,
+            {"type": "error", "error": {
+                "type": "invalid_request_error",
+                "message": "unknown LoRA adapter 'no-such-adapter'; this deployment serves ['sql']",
+            }},
+            None,
+        )
 
 
 # name: (count_tokens body, the chat it asks for or its refusal)
@@ -574,10 +577,10 @@ COUNT_CASES = {
 }
 
 @pytest.mark.parametrize("case", sorted(COUNT_CASES))
-def test_count_tokens_counts_the_prompt_python_renders(case, servers, tmp_path):
+def test_count_tokens_counts_the_prompt(case, servers, tmp_path):
     """Asks the model's ``count_prompt_tokens`` (here one that counts its
-    arguments) for the prompt the chat renders, so the count matches only for
-    the same rendered request: both routes, through their own translators."""
+    arguments) for the prompt ``GlmChatAdapter`` renders, or refuses with
+    Anthropic's 400 envelope."""
     pytest.importorskip("pydantic")
     from test_rust_openai_adapters import _python_request
 
@@ -585,8 +588,6 @@ def test_count_tokens_counts_the_prompt_python_renders(case, servers, tmp_path):
     model = _model(body)
     port, stub = servers[model]
     (status, answer), _, _ = _rust_answer(port, stub, "/v1/messages/count_tokens", body)
-    py = _python_answer("/v1/messages/count_tokens", body, [], "stop", model=_CountingModel())
-    assert (status, answer) == (py.status, json.loads(py.data))
     if isinstance(want, dict):
         try:
             args = ADAPTER_REGISTRY[model].chat_to_request(_python_request(want), tmp_path,
@@ -594,17 +595,17 @@ def test_count_tokens_counts_the_prompt_python_renders(case, servers, tmp_path):
         except ValueError as e:
             want = str(e)
         else:
-            rendered = _CountingModel().count_prompt_tokens(args.text, args.input_modalities, args.output_modalities,
-                                                            prompt_parts=args.prompt_parts, **args.model_kwargs)
+            rendered = prompt_tokens(_CountingModel(), args.text, args.input_modalities, args.output_modalities,
+                                     args.prompt_parts, args.model_kwargs)
             assert (status, answer) == (200, {"input_tokens": rendered})
             return
-    assert (status, answer["error"]["message"]) == (400, want)
+    assert (status, answer) == (400, {"type": "error", "error": {"type": "invalid_request_error", "message": want}})
 
 
 @pytest.mark.parametrize("model", ["glm52", "glm5_next"])
-def test_count_tokens_counts_a_prompt_past_the_serving_limit_on_both(model):
-    """The real GLM, in its reduced byte mode, behind both frontends: a prompt
-    generation refuses is counted, alike."""
+def test_count_tokens_counts_a_prompt_past_the_serving_limit(model):
+    """The real GLM, in its reduced byte mode: a prompt generation would refuse
+    is counted by ``count_tokens``."""
     from mstar.model.glm5_next.glm5_next_model import Glm5NextModel
     from mstar.model.glm52.glm52_model import Glm52Model
 
@@ -614,14 +615,15 @@ def test_count_tokens_counts_a_prompt_past_the_serving_limit_on_both(model):
     else:
         real = Glm5NextModel(model_path_hf="", tokenizer_mode="byte")
         limit = real.config.context_limit
-    body = {"model": model, "messages": [{"role": "user", "content": "x" * (limit + 1)}]}
+    text = "x" * (limit + 1)
+    body = {"model": model, "messages": [{"role": "user", "content": text}]}
     stub = _GlmStub()
     stub.model = real
     with _glm_stack(model, stub, real) as (port, _upload):
         (status, answer), _, submitted = _rust_answer(port, stub, "/v1/messages/count_tokens", body)
-    py = _python_answer("/v1/messages/count_tokens", body, [], "stop", model=real)
-    assert (status, answer) == (py.status, json.loads(py.data))
-    assert status == 200 and answer["input_tokens"] > limit and submitted is None
+    expected = prompt_tokens(real, text, ["text"], ["text"], None, {})
+    assert (status, answer) == (200, {"input_tokens": expected})
+    assert answer["input_tokens"] > limit and submitted is None
 
 
 _ONE_PAST = ", as each takes a token of the model's 8-token prompt; got 9"
@@ -636,33 +638,30 @@ _ONE_PAST = ", as each takes a token of the model's 8-token prompt; got 9"
     ("/v1/responses", {"model": "glm52", "input": [{"role": "user", "content": "hi"}] * 9},
      "input takes at most 8 items" + _ONE_PAST),
 ])
-def test_the_agent_routes_caps_are_the_loaded_models_prompt_limit_on_both(path, over, message):
+def test_the_agent_routes_caps_are_the_loaded_models_prompt_limit(path, over, message):
     """The agent routes hold a request to the chat's caps, the loaded model's prompt limit: one past it is
-    refused alike on both frontends, naming it, before anything is counted or submitted, and one fewer is
-    submitted alike. A model naming no limit keeps the constants (REQUEST_CASES' ``*-past-the-cap``)."""
-    from test_rust_glm_chat import _Limited
-
-    pytest.importorskip("pydantic")
+    refused in the route's error envelope, naming it, before anything is counted or submitted, and one fewer
+    is submitted."""
     loaded = _Limited(8)
     stub = _GlmStub()
+    expected_err = (
+        {"type": "error", "error": {"type": "invalid_request_error", "message": message}}
+        if path.startswith("/v1/messages")
+        else {"error": {"message": message, "type": "invalid_request_error", "code": 400}}
+    )
     with _glm_stack("glm52", stub, loaded) as (port, _upload):
         (status, answer), _, submitted = _rust_answer(port, stub, path, over)
-        py = _python_answer(path, over, [b"ok"], "stop", model=loaded)
-        assert (status, answer) == (py.status, json.loads(py.data))
-        assert status == 400 and answer["error"]["message"] == message
-        assert submitted is None and not py.submitted
+        assert (status, answer, submitted) == (400, expected_err, None)
         if path != "/v1/messages/count_tokens":
             at = {key: value[1:] if isinstance(value, list) and len(value) == 9 else value
                   for key, value in over.items()}
             (status, _), _, submitted = _rust_answer(port, stub, path, at)
-            py = _python_answer(path, at, [b"ok"], "stop", model=loaded)
-            assert (status, py.status) == (200, 200)
-            assert submitted is not None and len(py.submitted) == 1
+            assert status == 200 and submitted is not None
 
 
-def test_count_tokens_checks_the_lora_adapter_on_both():
-    """With LoRA served, an adapter the deployment does not serve is generation's
-    400 on both, and one it serves is counted alike."""
+def test_count_tokens_checks_the_lora_adapter():
+    """With LoRA served, an adapter the deployment does not serve is refused with
+    Anthropic's 400, and one it serves is counted."""
     from mstar.api_server.rust_frontend import SERVED_MODELS_ENV, served_models_json
     from mstar.api_server.served_models import ServedModels
 
@@ -670,12 +669,20 @@ def test_count_tokens_checks_the_lora_adapter_on_both():
     stub = _GlmStub()
     stub.model = _CountingModel()
     with _glm_stack("glm52", stub, **{SERVED_MODELS_ENV: served_models_json(served)}) as (port, _upload):
-        for name in ("sql", "no-such-adapter"):
-            body = {"model": name, "messages": [{"role": "user", "content": "hi"}]}
-            (status, answer), _, _ = _rust_answer(port, stub, "/v1/messages/count_tokens", body)
-            py = _python_answer("/v1/messages/count_tokens", body, [], "stop", served=served, model=_CountingModel())
-            assert (status, answer) == (py.status, json.loads(py.data)), name
-            assert status == (200 if name == "sql" else 400)
+        (status, answer), _, submitted = _rust_answer(
+            port, stub, "/v1/messages/count_tokens", {"model": "sql", "messages": [{"role": "user", "content": "hi"}]})
+        assert status == 200 and set(answer) == {"input_tokens"} and answer["input_tokens"] > 0 and submitted is None
+        (status, answer), _, submitted = _rust_answer(
+            port, stub, "/v1/messages/count_tokens",
+            {"model": "no-such-adapter", "messages": [{"role": "user", "content": "hi"}]})
+        assert (status, answer, submitted) == (
+            400,
+            {"type": "error", "error": {
+                "type": "invalid_request_error",
+                "message": "unknown LoRA adapter 'no-such-adapter'; this deployment serves ['sql']",
+            }},
+            None,
+        )
 
 
 # name: (model, request fields, the model's reply, its finish reason, whether the frontend ends it)
@@ -713,10 +720,76 @@ REPLY_CASES = {
 }
 
 
+_WEATHER_USE = {"type": "tool_use", "name": "get_weather", "input": {"city": "Paris", "days": 3, "zip": "75001"}}
+_DEEP_LIST = json.loads("[" * 300 + "]" * 300)
+# name: (expected blocks without tool_use ids, stop_reason, stop_sequence)
+REPLY_EXPECTED = {
+    "reasoning-and-text": (
+        [{"type": "thinking", "thinking": "Let me think.", "signature": ""}, {"type": "text", "text": "Hello, Paris."}],
+        "end_turn", None,
+    ),
+    "tool-use": (
+        [{"type": "thinking", "thinking": "Need the weather.", "signature": ""}, _WEATHER_USE],
+        "tool_use", None,
+    ),
+    "two-tool-uses": (
+        [{"type": "thinking", "thinking": "Plan", "signature": ""}, _WEATHER_USE, _WEATHER_USE],
+        "tool_use", None,
+    ),
+    "stop-sequence": ([{"type": "text", "text": "plain answer "}], "stop_sequence", "END"),
+    "stop-not-in-thinking": (
+        [{"type": "thinking", "thinking": "an END here", "signature": ""}, {"type": "text", "text": "no stop"}],
+        "end_turn", None,
+    ),
+    "stop-after-a-tool-use": (
+        [{"type": "thinking", "thinking": "x", "signature": ""}, _WEATHER_USE, {"type": "text", "text": "Done. "}],
+        "stop_sequence", "END",
+    ),
+    "thinking-omitted": (
+        [{"type": "thinking", "thinking": "", "signature": ""}, {"type": "text", "text": "Hello, Paris."}],
+        "end_turn", None,
+    ),
+    "cut-call": ([{"type": "thinking", "thinking": "x", "signature": ""}], "max_tokens", None),
+    "cut-between-arguments": ([{"type": "thinking", "thinking": "x", "signature": ""}], "max_tokens", None),
+    "model-ends-inside-a-call": ([{"type": "thinking", "thinking": "x", "signature": ""}], "end_turn", None),
+    "cut-after-a-whole-call": (
+        [{"type": "thinking", "thinking": "x", "signature": ""}, _WEATHER_USE], "max_tokens", None,
+    ),
+    "model-ends-inside-a-call-after-a-whole-one": (
+        [{"type": "thinking", "thinking": "x", "signature": ""}, _WEATHER_USE], "tool_use", None,
+    ),
+    "single-call": ([{"type": "thinking", "thinking": "go", "signature": ""}, _WEATHER_USE], "tool_use", None),
+    "forced-tool": (
+        [{"type": "tool_use", "name": "get_weather", "input": {"city": "Rome"}}], "tool_use", None,
+    ),
+    "max-tokens": ([{"type": "thinking", "thinking": "still reasoning", "signature": ""}], "max_tokens", None),
+    "value-past-serdes-depth": (
+        [{"type": "thinking", "thinking": "x", "signature": ""},
+         {"type": "tool_use", "name": "nest", "input": {"v": _DEEP_LIST}}],
+        "tool_use", None,
+    ),
+    "numbers-as-written": (
+        [{"type": "thinking", "thinking": "x", "signature": ""},
+         {"type": "tool_use", "name": "nest", "input": {"v": [1, 6.02e23, 1e5, 18446744073709551617, 0]}}],
+        "tool_use", None,
+    ),
+}
+
+
+def _block_summary(block: dict, streamed: bool) -> dict:
+    if block["type"] == "tool_use":
+        return {"type": "tool_use", "name": block["name"],
+                "input": json.loads(block["partial_json"]) if streamed else block["input"]}
+    return dict(block)
+
+
 @pytest.mark.parametrize("case", sorted(REPLY_CASES))
-def test_a_message_reply_comes_back_as_python_wrote_it(case, servers):
-    """Held to Python with the reply in one chunk; in 3-byte chunks it must come to the same."""
+def test_a_message_reply(case, servers):
+    """Every Messages reply produces the expected Anthropic blocks, stop_reason,
+    and outcome, whole and streamed; in 3-byte chunks it must come to the same."""
     model, fields, reply, finish, ends_early = REPLY_CASES[case]
+    want_blocks, want_reason, want_seq = REPLY_EXPECTED[case]
+    want_outcomes = ["success"] if ends_early else []
     body = _body(model, **fields)
     port, stub = servers[model]
     whole = {}
@@ -724,10 +797,33 @@ def test_a_message_reply_comes_back_as_python_wrote_it(case, servers):
         for stream in (False, True):
             stub.reply, stub.finish, stub.ends_early, stub.fail_after = _pieces(reply, size), finish, ends_early, None
             answer, outcomes, _ = _rust_answer(port, stub, "/v1/messages", {**body, "stream": stream}, stream)
+            assert outcomes == want_outcomes, (size, stream)
+            status, payload = answer
+            assert status == 200, (size, stream, payload)
+            if not stream:
+                assert (payload["type"], payload["role"], payload["model"]) == ("message", "assistant", model)
+                assert [_block_summary(b, False) for b in payload["content"]] == want_blocks
+                assert (payload["stop_reason"], payload["stop_sequence"]) == (want_reason, want_seq)
+                assert payload["usage"]["input_tokens"] == 11 and payload["usage"]["output_tokens"] > 0
+            else:
+                assert payload[0][0] == "message_start"
+                assert payload[0][1]["message"]["model"] == model
+                assert payload[0][1]["message"]["usage"] == {"input_tokens": 11, "output_tokens": 0}
+                assert payload[-2][0] == "message_delta"
+                assert payload[-2][1]["delta"] == {"stop_reason": want_reason, "stop_sequence": want_seq}
+                assert payload[-2][1]["usage"]["output_tokens"] > 0
+                assert payload[-1] == ["message_stop", {"type": "message_stop"}]
+                _names, blocks, stop = _folded(answer)[1]
+                assert [_block_summary(blocks[i], True) for i in sorted(blocks)] == want_blocks
+                assert stop == {"stop_reason": want_reason, "stop_sequence": want_seq}
+                if case == "thinking-omitted":
+                    assert not any(
+                        name == "content_block_delta" and data["delta"]["type"] == "thinking_delta"
+                        for name, data in payload
+                    )
+                if case == "numbers-as-written":
+                    assert blocks[1]["partial_json"] == '{"v": [1, 6.02e23, 1e5, 18446744073709551617, -0]}'
             if size is None:
-                status, data, py_outcomes = _python_side("/v1/messages", {**body, "stream": stream}, stub.reply,
-                                                         finish)
-                assert (answer, outcomes) == (_answer(status, data, stream), py_outcomes), stream
                 whole[stream] = (_folded(answer), outcomes)
             else:
                 assert (_folded(answer), outcomes) == whole[stream], (size, stream)
@@ -740,9 +836,9 @@ PAST_JSON = ('["\\ud800", "\\udc00x"]', "[1e400, -1E+999]")
 
 @pytest.mark.parametrize("value", ["6.02e23", "123456789012345678901234567890", "-9223372036854775809",
                                    "[" * 300 + "]" * 300, *PAST_JSON])
-def test_a_call_comes_back_through_the_chat_as_both_frontends_render_its_input(value, servers):
+def test_a_call_comes_back_through_the_chat(value, servers):
     """A call goes out as the model wrote it, a number past 64 bits and a value past serde's 128 levels too, and
-    the client's next turn, which sends it back as it came, is served on both frontends with the same prompt.
+    the client's next turn, which sends it back as it came, submits the prompt with the call's arguments intact.
     A lone surrogate's escape and a number past a double go out as text, which a client's JSON library can
     send back, as httpx sends a body: the next prompt then renders them as the model wrote them."""
     from mstar.model.multimodal import glm_messages
@@ -764,11 +860,12 @@ def test_a_call_comes_back_through_the_chat_as_both_frontends_render_its_input(v
         raw = json.dumps(turn).replace(json.dumps(call["input"]), '{"v": ' + value + "}").encode()
     stub.reply = _pieces("x</think>Done.", None)
     (status, _), _, submitted = _rust_answer(port, stub, "/v1/messages", raw)
-    py = _python_answer("/v1/messages", raw, stub.reply, "stop")
-    assert (status, py.status) == (200, 200)
-    assert submitted == _python_submission(py.submitted[-1])
+    assert status == 200 and submitted is not None
+    [call_msg] = [m for m in submitted["mk"]["messages"] if m.get("tool_calls")]
+    expected_args = json.dumps({"v": value if value in PAST_JSON else json.loads(value)}, ensure_ascii=False)
+    assert call_msg["tool_calls"][0]["function"]["arguments"] == expected_args
     if value in PAST_JSON:
-        [sent] = [m for m in glm_messages(py.submitted[-1]["model_kwargs"]["messages"]) if m.get("tool_calls")]
+        [sent] = [m for m in glm_messages(submitted["mk"]["messages"]) if m.get("tool_calls")]
         # a string, which the template writes bare
         assert sent["tool_calls"][0]["function"]["arguments"] == {"v": value}
 
@@ -799,19 +896,17 @@ def _stop_reason(answer):
 ])
 def test_a_call_the_reply_ended_inside_goes_out_in_neither_form(reply, finish, whole_calls, reason, servers):
     """A client would run what it has of a cut call (the SDK reads ``{}`` or the arguments so far): neither the
-    message nor the stream holds one, on either frontend, in any chunking, while a whole call before it goes
-    out (``Finish.cut_call``, as Responses reads it). A model that ended inside a call after a whole one stopped
-    for that tool: Anthropic pairs a ``tool_use`` block with ``stop_reason: "tool_use"`` only."""
+    message nor the stream holds one, in any chunking, while a whole call before it goes out (``Finish.cut_call``).
+    A model that ended inside a call after a whole one stopped for that tool: Anthropic pairs a ``tool_use`` block
+    with ``stop_reason: "tool_use"`` only."""
     body = _body(tools=[TOOL])
     port, stub = servers["glm52"]
     for size in (None, 3):
         for stream in (False, True):
             stub.reply, stub.finish, stub.ends_early, stub.fail_after = _pieces(reply, size), finish, False, None
             answer, _, _ = _rust_answer(port, stub, "/v1/messages", {**body, "stream": stream}, stream)
-            status, data, _ = _python_side("/v1/messages", {**body, "stream": stream}, stub.reply, finish)
-            for got in (answer, _answer(status, data, stream)):
-                assert got[0] == 200 and len(_tool_uses(got)) == whole_calls, (size, stream)
-                assert _stop_reason(got) == reason, (size, stream)
+            assert answer[0] == 200 and len(_tool_uses(answer)) == whole_calls, (size, stream)
+            assert _stop_reason(answer) == reason, (size, stream)
 
 
 def test_a_reply_that_fails_is_an_anthropic_error(servers):
@@ -819,12 +914,21 @@ def test_a_reply_that_fails_is_an_anthropic_error(servers):
     ``error`` event after what went out, and no ``message_stop``."""
     body = _body(tools=[TOOL])
     pieces = _pieces("plan</think>Checking " + CALL, 7)
-    for stream in (False, True):
-        port, stub = servers["glm52"]
-        stub.reply, stub.finish, stub.ends_early, stub.fail_after = pieces, "stop", False, 4
-        answer, outcomes, _ = _rust_answer(port, stub, "/v1/messages", {**body, "stream": stream}, stream)
-        status, data, py_outcomes = _python_side("/v1/messages", {**body, "stream": stream}, pieces, "stop", 4)
-        assert (answer, outcomes) == (_answer(status, data, stream), py_outcomes)
+    err = {"type": "error", "error": {"type": "api_error", "message": "engine failed"}}
+    port, stub = servers["glm52"]
+    stub.reply, stub.finish, stub.ends_early, stub.fail_after = pieces, "stop", False, 4
+    answer, outcomes, _ = _rust_answer(port, stub, "/v1/messages", {**body, "stream": False}, False)
+    assert (answer, outcomes) == ((500, err), [])
+    stub.reply, stub.finish, stub.ends_early, stub.fail_after = pieces, "stop", False, 4
+    answer, outcomes, _ = _rust_answer(port, stub, "/v1/messages", {**body, "stream": True}, True)
+    assert (answer[0], outcomes) == (200, [])
+    names, blocks, stop = _folded(answer)[1]
+    assert names[0] == "message_start" and names[-1] == "error" and "message_stop" not in names
+    assert blocks == {
+        0: {"type": "thinking", "thinking": "plan", "signature": ""},
+        1: {"type": "text", "text": "Checking"},
+    }
+    assert stop == err and answer[1][-1] == ["error", err]
 
 
 # the routes the key guards, how a client sends it, and the status (as the Python middleware answered)
@@ -862,42 +966,23 @@ def test_the_api_key_is_taken_as_x_api_key_on_anthropics_routes_only(case):
         assert answer["error"]["message"] == "missing or invalid API key; send 'Authorization: Bearer <key>'"
 
 
-def _python_413(path, size):
-    """What the Python frontend's body limit answers a ``size``-byte body at ``path`` with, at 1 MiB."""
-    import asyncio
-
-    from mstar.api_server.body_limit import BodyLimitMiddleware
-
-    sent = []
-
-    async def app(scope, receive, send):
-        raise AssertionError("a body over the limit reached the route")
-
-    async def receive():
-        return {"type": "http.request", "body": b"", "more_body": False}
-
-    async def send(message):
-        sent.append(message)
-
-    scope = {"type": "http", "path": path, "headers": [(b"content-length", str(size).encode())]}
-    asyncio.run(BodyLimitMiddleware(app, max_bytes=1 << 20)(scope, receive, send))
-    assert sent[0]["status"] == 413
-    return json.loads(sent[1]["body"])
+def _expected_413(path: str) -> dict:
+    """The 413 body for a 1 MiB limit on ``path``, in its route's error envelope."""
+    message = "request body is larger than the 1 MiB limit (MSTAR_MAX_BODY_MB)"
+    if path.startswith("/v1/messages"):
+        return {"type": "error", "error": {"type": "request_too_large", "message": message}}
+    return {"error": {"message": message, "type": "invalid_request_error", "code": 413}}
 
 
 def test_a_body_over_the_limit_is_an_anthropic_413():
-    """The body limit answers Anthropic's routes in Anthropic's shape, as the
-    Python frontend's does, and comes before the model is asked whether it
-    serves the route."""
+    """The body limit answers Anthropic's routes in Anthropic's shape and comes
+    before the model is asked whether it serves the route."""
     stub = _GlmStub()
     big = json.dumps(_body(system="x" * (2 << 20))).encode()
     with _glm_stack("glm52", stub, MSTAR_MAX_BODY_MB="1") as (port, _upload):
         for path in ("/v1/messages", "/v1/messages/count_tokens"):
             (status, body), _, submitted = _rust_answer(port, stub, path, big)
-            assert (status, body["type"], body["error"]["type"], submitted) == (
-                413, "error", "request_too_large", None)
-            assert "MSTAR_MAX_BODY_MB" in body["error"]["message"]
-            assert body == _python_413(path, len(big))
+            assert (status, body, submitted) == (413, _expected_413(path), None)
 
 
 AGENT_PATHS = ("/v1/messages", "/v1/messages/count_tokens", "/v1/responses")
@@ -921,8 +1006,7 @@ def _send(port, method, path, data=None):
 @pytest.mark.parametrize("model", ["glm52", "qwen3_5_0.8b"])
 def test_a_chunked_body_over_the_limit_is_413_whatever_the_model_serves(model):
     """The body limit comes before the model is asked whether it serves the route,
-    for a chunked body too, which only a read can measure: both frontends read
-    it first (test_body_limit.py holds the Python one to it)."""
+    for a chunked body too, which only a read can measure."""
     from test_rust_frontend import _model_stack, _StubAPIServer
 
     def chunks():
@@ -934,15 +1018,14 @@ def test_a_chunked_body_over_the_limit_is_413_whatever_the_model_serves(model):
     with stack as (port, _upload):
         for path in AGENT_PATHS:
             status, _allow, body = _send(port, "POST", path, chunks())
-            assert (status, body) == (413, _python_413(path, 2 << 20)), path
+            assert (status, body) == (413, _expected_413(path)), path
 
 
 @pytest.mark.parametrize("chunked", [False, True], ids=["content-length", "chunked"])
 def test_a_body_refused_after_expect_100_continue_gets_its_413_without_its_rest(chunked):
     """curl sends ``Expect: 100-continue`` with a body over 1 MiB or a chunked one, and stops sending when the
     answer comes early. One byte past the limit its 413 goes out: ``drain_refused_body`` does not wait for the
-    rest of such a body, which the client here never sends (the Python body limit does the same,
-    test_body_limit.py)."""
+    rest of such a body, which the client here never sends."""
     import socket
 
     limit = 1 << 20
@@ -964,38 +1047,30 @@ def test_a_body_refused_after_expect_100_continue_gets_its_413_without_its_rest(
 
 @pytest.mark.parametrize("root", ["", "/proj/job"], ids=["bare", "under-a-root-path"])
 def test_a_method_the_route_does_not_take_is_its_405_in_the_protocols_shape(root):
-    """As the Python routes answer it, not the framework's empty or {"detail": ...} body, behind an ingress
-    that keeps ``MSTAR_ROOT_PATH``'s prefix too."""
-    pytest.importorskip("fastapi")
-    from fastapi.testclient import TestClient
-
-    from mstar.api_server import entrypoint
-
-    client = TestClient(entrypoint.app, root_path=root)
+    """Disallowed methods answer 405 with ``Allow: POST`` in each route's error
+    envelope, behind an ingress that keeps ``MSTAR_ROOT_PATH``'s prefix too."""
     with _glm_stack("glm52", _GlmStub(), MSTAR_ROOT_PATH=root) as (port, _upload):
         for path in AGENT_PATHS:
+            want_body = (
+                {"type": "error", "error": {"type": "invalid_request_error", "message": "Method Not Allowed"}}
+                if path.startswith("/v1/messages")
+                else {"error": {"message": "Method Not Allowed", "type": "invalid_request_error", "code": 405}}
+            )
             for method in ("GET", "PUT", "DELETE", "PATCH"):
-                py = client.request(method, root + path)
-                want = (py.status_code, py.headers.get("allow"), py.json())
-                assert _send(port, method, root + path) == want, (method, path)
-                assert want[:2] == (405, "POST")
-    assert py.json() == {"error": {"message": "Method Not Allowed", "type": "invalid_request_error", "code": 405}}
+                assert _send(port, method, root + path) == (405, "POST", want_body), (method, path)
 
 
 def test_a_saturated_server_refuses_in_the_protocols_shape():
-    """mstar-server's admission cap (the Python frontend has none): Messages keeps
-    Anthropic's envelope and Responses M*'s, as each route's own writer makes a
-    503; count_tokens runs outside the cap."""
-    from mstar.api_server.openai import router, serving_messages
-
+    """mstar-server's admission cap: Messages keeps Anthropic's envelope and
+    Responses M*'s; count_tokens runs outside the cap."""
     message = "server saturated: too many concurrent requests"
     stub = _GlmStub()
     stub.model = _CountingModel()
     with _glm_stack("glm52", stub, MSTAR_MAX_CONCURRENT_REQUESTS="0") as (port, _upload):
         status, _, body = _send(port, "POST", "/v1/messages", json.dumps(_body()).encode())
-        assert (status, body) == (503, serving_messages.error_body(503, message))
+        assert (status, body) == (503, {"type": "error", "error": {"type": "overloaded_error", "message": message}})
         status, _, body = _send(port, "POST", "/v1/responses", json.dumps({"model": "glm52", "input": "hi"}).encode())
-        assert (status, body) == (503, json.loads(router._error(503, message).body))
+        assert (status, body) == (503, {"error": {"message": message, "type": "server_error", "code": 503}})
         status, _, body = _send(port, "POST", "/v1/messages/count_tokens",
                                 json.dumps({"messages": [{"role": "user", "content": "hi"}]}).encode())
         assert status == 200 and set(body) == {"input_tokens"}
