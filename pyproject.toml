@@ -527,6 +527,7 @@ exclude = ["tests*", "benchmark*", "examples*", "mstar_sim*"]
 "mstar.utils.fused_moe" = ["csrc/*.cu", "csrc/*.cuh", "csrc/*.h", "csrc/*.cpp"]
 "mstar.utils.fused_moe.inkling2" = ["*.cu"]
 "mstar.model.inkling2.ops" = ["csrc/*.cpp", "csrc/*.h", "csrc/inkling2/*.cu"]
+"mstar.model.inkling2.tests" = ["reference_prompts.json"]
 "mstar.kernels" = ["tables/*/*.json"]
 "mstar.default_configs" = ["*.yaml"]
 
