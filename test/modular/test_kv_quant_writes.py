@@ -8,6 +8,7 @@ its reference, which writes through `add`.
 
 from __future__ import annotations
 
+import math
 from types import SimpleNamespace
 
 import pytest
@@ -47,10 +48,12 @@ def _cache(fmt, heads: int, head_dim: int, device="cpu") -> KVCache:
 
 def _edges(tokens: int, heads: int, head_dim: int) -> torch.Tensor:
     """bf16 K or V from below e4m3's smallest subnormal to past its largest value, after any of `_fp8`'s scales, with
-    zeros, negative zeros, values past 448 and ties."""
+    zeros, negative zeros, values past 448, ties, infinities and NaN."""
     torch.manual_seed(0)
     x = torch.randn(tokens, heads, head_dim) * 2.0 ** torch.randint(-16, 14, (tokens, heads, head_dim))
-    specials = torch.tensor([0.0, -0.0, 448.5, -465.0, 1e4, -1e4, 6.25, -6.25, 2.0**-7, -(2.0**-10), 2.0**-17])
+    specials = torch.tensor([
+        0.0, -0.0, 448.5, -465.0, 1e4, -1e4, 6.25, -6.25, 2.0**-7, -(2.0**-10), 2.0**-17, math.inf, -math.inf, math.nan,
+    ])
     x[0, :, :len(specials)] = specials
     return x.to(torch.bfloat16)
 

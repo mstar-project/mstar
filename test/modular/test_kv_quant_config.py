@@ -13,11 +13,14 @@ import torch
 from safetensors.torch import save_file
 from test_validate_deployment import _cfg, _paged_llm, _refused
 
+from mstar.engine.resources.attn.config import AttentionConfig, AttentionSpec
 from mstar.engine.resources.kv import manager as manager_mod
 from mstar.engine.resources.kv.config import KVLayout, KVSpec, PagedKVConfig, quant_digests
 from mstar.engine.resources.kv.format import Fp8KV, PlainKV
 from mstar.engine.resources.kv.keys import fingerprint
 from mstar.engine.resources.kv.manager import KVManager
+from mstar.engine.resources.position.config import PositionConfig, PositionSpec
+from mstar.engine.resources.sequence_shard import SeqShardSpec
 from mstar.worker import engine_manager
 
 LAYERS, HEADS = 2, 4
@@ -79,7 +82,8 @@ def test_the_same_values_in_two_files_give_one_digest(tmp_path):
     ({"format": "fp8_e4m3fn", "scale": "unit"}, r"quant takes `format` and `scales`"),
     ({"format": "fp8_e4m3fn", "scales": "per_tensor"}, r"quant.scales is 'per_tensor', and it takes `unit` or"),
     ({"format": "fp8_e4m3fn", "scales": {"file": "s.safetensors"}}, r"quant.scales is \{'file'"),
-], ids=["format", "plain_format", "no_format", "key", "scale_kind", "scales_key"])
+    ({"format": ["fp8_e4m3fn"]}, r"quant.format is \['fp8_e4m3fn'\], and the quantized formats are"),
+], ids=["format", "plain_format", "no_format", "key", "scale_kind", "scales_key", "list_format"])
 def test_a_quant_block_with_an_unknown_key_format_or_scale_kind_is_refused(quant, refusal):
     with pytest.raises(ValueError, match=refusal):
         _config().apply_yaml_overrides(quant=quant)
@@ -165,3 +169,19 @@ def test_a_worker_given_no_scales_digests_refuses_a_quantized_pool(monkeypatch):
     read = KVSpec("kv", {"LLM"}, _config(format="fp8_e4m3fn"))
     with pytest.raises(RuntimeError, match=r"read different KV scales for kv \(only on the worker w0\)"):
         _build_with(read, None, monkeypatch)
+
+
+def test_a_reader_that_doesnt_list_the_pools_format_is_refused_where_it_binds(monkeypatch):
+    """An engine built without `validate_deployment` asks the pool the same question validation asks the spec."""
+    kv = _kv(_config(format="fp8_e4m3fn"), monkeypatch)
+    attention = AttentionSpec("attn", {"llm"}, AttentionConfig(kv_cache="kv"))
+    assert kv.read_refusal(attention) == (
+        "KV kv: the pool is stored in fp8_e4m3fn, and resource 'attn' (AttentionSpec) reads it in bfloat16, float16, "
+        "float32, float64 only"
+    )
+    assert kv.read_refusal(PositionSpec("pos", {"llm"}, PositionConfig(kv_cache="kv"))) is None, (
+        "RoPE reads positions alone, which every format keeps"
+    )
+    shard = SeqShardSpec("shard", {"llm"}, ("main",), 0)
+    shard.stripe_pool = "kv"
+    assert kv.read_refusal(shard) is None, "a ring's stripes read each row's stored length alone"

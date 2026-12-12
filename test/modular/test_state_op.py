@@ -228,7 +228,7 @@ def test_an_op_that_lists_no_formats_leaves_a_pool_in_another_format_to_its_refe
     op runs its reference."""
     _fused_op(formats=(PagedNHD(),))
     kv = _StubKV()
-    kv.kv_cache.format = SimpleNamespace(name="fp8_e4m3fn")
+    kv.kv_cache.format = SimpleNamespace(name=KVFormatName.FP8_E4M3FN)
     handle = _handle(kv=kv)
     state_op_module.bind_state_ops({"kv": handle})
     assert "write_q" not in handle.fused_ops, "the fused kernel would write a quantized pool it never listed"

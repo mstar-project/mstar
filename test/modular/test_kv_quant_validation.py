@@ -94,6 +94,17 @@ def test_a_cross_attention_array_is_refused_by_its_reader(tmp_path):
              r"in bfloat16, float16, float32, float64 only")
 
 
+def test_a_cross_attention_reads_only_the_packing_of_the_pool_its_queries_come_from(tmp_path):
+    """Its queries' pool gives the step its rows, so a quantized decoder pool is refused by the decoder's attention
+    alone."""
+    context = Array("ctx", nodes={"llm"}, layers={2, 3}, entry=KVEntry(heads=4, head_dim=16), max_len=64,
+                    reads={"x": Read(mask=Bidirectional(), op=Attend(q_heads=8), queries="kv")})
+    model = _Declaring(_kv(layers=frozenset({0, 1})), context, pools=("kv", "ctx"))
+    problems = _problems(model, _cfg(tmp_path, resources=FP8))
+    assert not any("CrossAttentionSpec" in problem for problem in problems), problems
+    assert any("resource 'attn' (AttentionSpec) reads it in" in problem for problem in problems), problems
+
+
 def test_qwen3_asrs_decoder_cache_is_refused_by_its_attention(tmp_path, monkeypatch):
     """The shipped Qwen3 decoder on the contract: its RoPE resource reads no stored value, so only the attention
     refuses."""

@@ -8,14 +8,19 @@ scale, and a TP rank takes the scale rows of the heads it holds, or it would div
 import pytest
 import torch
 
+from mstar.engine.resources.kv import format as format_module
 from mstar.engine.resources.kv.format import Fp8KV, KVFormatName, KVQuant
+from mstar.platforms import CudaPlatform, RocmPlatform
 
 CPU = torch.device("cpu")
 
 
-def _fp8(k_scale: torch.Tensor, v_scale: torch.Tensor | None = None, tp: int = 1, rank: int = 0) -> Fp8KV:
+def _fp8(
+    k_scale: torch.Tensor, v_scale: torch.Tensor | None = None, tp: int = 1, rank: int = 0, device=CPU,
+) -> Fp8KV:
     v_scale = k_scale if v_scale is None else v_scale
-    return Fp8KV(KVQuant(KVFormatName.FP8_E4M3FN, "static", k_scale, v_scale, path="scales.safetensors"), tp, rank, CPU)
+    quant = KVQuant(KVFormatName.FP8_E4M3FN, "static", k_scale, v_scale, path="scales.safetensors")
+    return Fp8KV(quant, tp, rank, device)
 
 
 def _stored(fmt: Fp8KV, k: torch.Tensor, layer: int = 0) -> torch.Tensor:
@@ -91,3 +96,17 @@ def test_every_rank_of_a_pool_hashes_one_digest():
 def test_unit_scales_that_arent_all_one_are_refused():
     with pytest.raises(ValueError, match="unit scales are 1.0 for every layer and KV head"):
         KVQuant(KVFormatName.FP8_E4M3FN, "unit", torch.full((3, 2), 0.5), torch.ones(3, 2))
+
+
+@pytest.mark.parametrize("platform, capability, refusal", [
+    (RocmPlatform, None, r"pages on cuda:0: the scatter casts to e4m3 on an NVIDIA GPU of compute capability 8\.9 or "
+                         r"newer$"),
+    (CudaPlatform, (8, 0), r"compute capability 8\.9 or newer, and this one is 8\.0$"),
+], ids=["rocm", "sm80"])
+def test_an_fp8_pool_is_refused_on_a_gpu_the_scatter_cant_cast_to_e4m3_on(monkeypatch, platform, capability, refusal):
+    """A KVCache built directly skips validation, so the format checks its device when it is built, not when the
+    scatter first compiles."""
+    monkeypatch.setattr(format_module, "current_platform", platform())
+    monkeypatch.setattr(platform, "cuda_capability", lambda self, device=None: capability)
+    with pytest.raises(ValueError, match=refusal):
+        _fp8(torch.ones(1, 1), device=torch.device("cuda", 0))
