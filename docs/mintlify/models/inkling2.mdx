@@ -117,7 +117,7 @@ Start the server with `inkling2_mini_vision.yaml`, or `inkling2_mini_dspark_visi
 
 The vision configs check the checkpoint’s image token IDs, patch size and normalization settings at startup. The image encoder uses [tml-fa4](/installation#tml-fa4) on Blackwell. On Hopper it uses `fa3-fwd` when installed and otherwise runs PyTorch scaled dot-product attention separately for each image.
 
-The launch commands above use paths relative to the source checkout. With a wheel install, select the packaged config by name.
+In a source checkout the launch commands use the `configs/` directory. With a wheel install, select the packaged config by name.
 
 ```bash
 config=$(python -c 'from importlib.resources import files; print(files("mstar.default_configs") / "inkling2_mini_vision.yaml")')
@@ -159,7 +159,7 @@ Request knobs:
 
 | Knob | Default | Effect |
 |---|---|---|
-| `reasoning_effort` | `high` (0.9) | How much the model thinks before it answers. A name, `none`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`, or a number from 0 to 0.99, which the prompt rounds to two decimals. `enable_thinking: false` is the same as `none`. |
+| `reasoning_effort` | `high` (0.9) | How much the model thinks before it answers. A name, `none`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`, or a number from 0 to 0.99, which the prompt rounds to two decimals. `enable_thinking: false` is the same as `none`. At this minimum setting the model can still emit reasoning tokens. |
 | `temperature`, `top_p`, `top_k`, `repetition_penalty`, `penalize_prompt`, `ignore_eos` | the checkpoint's temperature 1.0 | Sampling. The defaults come from `generation_config.json`. |
 
 On `/generate` the reply keeps the model's own markers, such as `<|content_thinking|>` before its reasoning; the chat route splits them out ([Chat](#chat)).
