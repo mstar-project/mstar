@@ -10,6 +10,7 @@
 # This modified file is released under the same license.
 
 
+import functools
 import logging
 
 import torch
@@ -18,6 +19,8 @@ from torch.nn.functional import scaled_dot_product_attention
 from transformers.activations import ACT2FN
 
 from mstar.model.bagel.config import VIT_TOKENS, BagelViTConfig
+from mstar.model.components.varlen_attention import varlen_attention_kernel
+from mstar.platforms import current_platform
 
 logger = logging.getLogger(__name__)
 
@@ -28,9 +31,13 @@ try:
 except ImportError:
     flash_attn_varlen_func = None
     _FLASH_ATTN_AVAILABLE = False
+
+
+@functools.cache
+def _warn_sdpa_fallback() -> None:
     logger.warning(
-        "flash_attn is not available; BagelViT will fall back to torch SDPA "
-        "with a block-diagonal mask. This is slower than flash-attn varlen."
+        "No varlen kernel available for packed BagelViT images. "
+        "Using torch SDPA with a block-diagonal mask."
     )
 
 
@@ -212,14 +219,11 @@ class BagelViTAttention(nn.Module):
         max_seqlen: int,
         causal: bool = False,
         scale: float | None = None,
+        cu_seqlens_cpu: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Varlen attention; ``cu_seqlens`` isolates per-image attention when
-        several images are packed into one forward.
-
-        Flash-attn varlen, preferred when not capturing: FlashInfer has no kernel
-        for SigLIP2's head_dim=72 and has to zero-pad q/k/v to 128, which
-        flash-attn does not.
-        """
+        """Eager attention within each image, preferring flash-attn where supported."""
+        if not (q.dtype == k.dtype == v.dtype and q.dtype in (torch.float16, torch.bfloat16)):
+            return _sdpa_varlen(q, k, v, cu_seqlens, causal=causal, scale=scale)
         if _FLASH_ATTN_AVAILABLE:
             return flash_attn_varlen_func(
                 q, k, v,
@@ -230,6 +234,19 @@ class BagelViTAttention(nn.Module):
                 causal=causal,
                 softmax_scale=scale,
             )
+        if q.is_cuda:
+            cuda = current_platform.is_cuda()
+            # Unmasked SDPA avoids padding SigLIP2's head width from 72 to 128.
+            if cuda and cu_seqlens.numel() == 2 and not causal:
+                return _sdpa_varlen(q, k, v, cu_seqlens, causal=causal, scale=scale)
+            if (kernel := varlen_attention_kernel()) is not None:
+                cu = cu_seqlens_cpu if cuda and cu_seqlens_cpu is not None else cu_seqlens
+                return kernel(
+                    q, k, v, cu, cu, int(max_seqlen), int(max_seqlen),
+                    causal=causal, softmax_scale=scale,
+                )
+        if cu_seqlens.numel() > 2:
+            _warn_sdpa_fallback()
         return _sdpa_varlen(q, k, v, cu_seqlens, causal=causal, scale=scale)
 
     def forward(
@@ -242,6 +259,7 @@ class BagelViTAttention(nn.Module):
         cos_w: torch.Tensor = None,
         sin_w: torch.Tensor = None,
         use_ragged: bool = False,
+        cu_seqlens_cpu: torch.Tensor | None = None,
         **kwargs,
     ) -> torch.Tensor:
 
@@ -278,6 +296,7 @@ class BagelViTAttention(nn.Module):
                 k,
                 v,
                 cu_seqlens=cu_seqlens,
+                cu_seqlens_cpu=cu_seqlens_cpu,
                 max_seqlen=max_seqlen,
                 causal=False,
             )
@@ -322,6 +341,7 @@ class BagelViTEncoderLayer(nn.Module):
         cos_w: torch.Tensor = None,
         sin_w: torch.Tensor = None,
         use_ragged: bool = False,
+        cu_seqlens_cpu: torch.Tensor | None = None,
     ) -> torch.Tensor:
         residual = hidden_states
 
@@ -335,6 +355,7 @@ class BagelViTEncoderLayer(nn.Module):
             cos_w=cos_w,
             sin_w=sin_w,
             use_ragged=use_ragged,
+            cu_seqlens_cpu=cu_seqlens_cpu,
         )
         hidden_states = residual + hidden_states
 
@@ -364,12 +385,16 @@ class BagelViTEncoder(nn.Module):
         cos_w: torch.Tensor = None,
         sin_w: torch.Tensor = None,
         use_ragged: bool = False,
+        cu_seqlens_cpu: torch.Tensor | None = None,
     ) -> torch.Tensor:
 
         hidden_states = inputs_embeds
         for encoder_layer in self.layers:
-            hidden_states = encoder_layer(hidden_states, cu_seqlens, max_seqlen,
-                                          cos_h=cos_h, sin_h=sin_h, cos_w=cos_w, sin_w=sin_w, use_ragged=use_ragged)
+            hidden_states = encoder_layer(
+                hidden_states, cu_seqlens, max_seqlen,
+                cos_h=cos_h, sin_h=sin_h, cos_w=cos_w, sin_w=sin_w,
+                use_ragged=use_ragged, cu_seqlens_cpu=cu_seqlens_cpu,
+            )
 
         return hidden_states
 
@@ -421,6 +446,7 @@ class BagelVisionTransformer(nn.Module):
         cu_seqlens: torch.IntTensor,
         max_seqlen: int,
         use_ragged: bool = False,
+        cu_seqlens_cpu: torch.Tensor | None = None,
         **rope_inputs,
     ) -> torch.Tensor:
         """The capturable tail: encoder block loop plus post-layernorm.
@@ -431,7 +457,7 @@ class BagelVisionTransformer(nn.Module):
         """
         last_hidden_state = self.encoder(
             inputs_embeds=hidden_states, cu_seqlens=cu_seqlens,
-            max_seqlen=max_seqlen, use_ragged=use_ragged, **rope_inputs
+            max_seqlen=max_seqlen, use_ragged=use_ragged, cu_seqlens_cpu=cu_seqlens_cpu, **rope_inputs
         )
         return self.post_layernorm(last_hidden_state)
 
