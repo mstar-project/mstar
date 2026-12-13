@@ -366,6 +366,23 @@ class MuseGlimmer(Model):
         return self._tokenizer
 
 
+class Inkling2Mini(Model):
+    """Inkling 2 Mini (text in, text out as served) benchmark metadata."""
+
+    HF_URL = "thinkingmachines/Inkling-2-Mini"
+
+    def get_hf_url(self):
+        return self.HF_URL
+
+    def get_supported_modalities(self):
+        return {RequestType.T2T}
+
+    def get_model_kwargs(self, request_type: RequestType):
+        # the checkpoint samples at temperature 1 by default; every engine decodes greedily here, so they generate
+        # the same tokens
+        return {"temperature": 0.0}
+
+
 class Qwen3TTS1p7B(Qwen3TTS):
     HF_URL = "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice"
 
@@ -600,6 +617,7 @@ class ModelType(Enum):
     QWEN3_8 = "qwen3.8"
     QWEN3 = "qwen3"
     MUSE_GLIMMER = "muse_glimmer"
+    INKLING2_MINI = "inkling2_mini"
 
     def inst(self, **kwargs) -> Model:
         if self == ModelType.BAGEL:
@@ -650,4 +668,6 @@ class ModelType(Enum):
             return Qwen3Dense(**kwargs)
         if self == ModelType.MUSE_GLIMMER:
             return MuseGlimmer(**kwargs)
+        if self == ModelType.INKLING2_MINI:
+            return Inkling2Mini(**kwargs)
         raise NotImplementedError(f"Unknown model type {self}")

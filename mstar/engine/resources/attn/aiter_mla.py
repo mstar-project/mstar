@@ -28,23 +28,21 @@ context-parallel pool and steps split over SP ranks are refused, as is
 AITER is imported on first use. Nothing here runs on NVIDIA.
 """
 
-import functools
-import logging
 from typing import NamedTuple
 
 import numpy as np
 import torch
 
 from mstar.engine.resources.attn.aiter import (
+    AiterPlanImages,
     _image_numel,
-    _PlanImage,
     _row_pages,
     _Rows,
     _Staged,
     kernel_rows,
     stage_plan,
 )
-from mstar.engine.resources.attn.base import AttentionManager, EagerSlotKey
+from mstar.engine.resources.attn.base import AttentionManager
 from mstar.engine.resources.attn.config import (
     AITER_MLA_MIN_ROPE_DIM as MIN_ROPE_DIM,
 )
@@ -52,13 +50,9 @@ from mstar.engine.resources.attn.config import (
     AttentionStep,
     refuse_context_only,
 )
-from mstar.engine.resources.base import CGSlotKey
 from mstar.engine.resources.kv.config import KVLayout, PagedKVConfig
 from mstar.engine.resources.kv.plan import KVPlanOutputs
 from mstar.engine.resources.step import SlotLease, StepContext
-from mstar.utils.h2d import PinnedStager
-
-logger = logging.getLogger(__name__)
 
 # tokens per kernel tile: a [SUBPAGE, kv_lora_rank] latent load per step of the key loop
 SUBPAGE = 32
@@ -70,17 +64,10 @@ _DTYPES = (torch.bfloat16,)
 _PAD_COLS = 1
 
 
-@functools.cache
 def aiter_mla_unavailable_reason() -> str | None:
-    """Why AITER's Triton MLA kernels can't be imported, or None."""
-    try:
-        from aiter.ops.triton.attention.mla import (  # noqa: F401
-            mla_decode_fwd,
-            mla_prefill_fwd,
-        )
-    except Exception as exc:  # noqa: BLE001
-        return f"{type(exc).__name__}: {exc}"
-    return None
+    from mstar.utils.aiter import unavailable_reason
+
+    return unavailable_reason("aiter.ops.triton.attention.mla", ("mla_decode_fwd", "mla_prefill_fwd"))
 
 
 def subpage_size(page_size: int) -> int:
@@ -106,9 +93,10 @@ def check_aiter_mla(kv_config: PagedKVConfig, dtype: torch.dtype) -> None:
                 "(a NoPE model keeps a rope slot of mla_rope_slot(0) columns)"
             )
     page = kv_config.tokens_per_page
-    if page % subpage_size(page):
+    tile = subpage_size(page)
+    if tile < 16 or tile & (tile - 1) or page % tile:
         raise ValueError(
-            f"attention backend 'aiter_mla': page_size {page} is not a multiple of the {SUBPAGE}-token tile"
+            f"attention backend 'aiter_mla': page_size {page} must be 16 or a multiple of {SUBPAGE}"
         )
     if not kv_config.qo_heads_given:
         raise ValueError("attention backend 'aiter_mla' needs the cache's num_qo_heads, the model's query heads")
@@ -141,7 +129,7 @@ class _MLAPlan(NamedTuple):
     decode: bool
 
 
-class AiterMLAManager(AttentionManager):
+class AiterMLAManager(AiterPlanImages, AttentionManager):
     """Absorbed MLA on AITER's Triton kernels (see the module docstring).
 
     A captured step stages into static buffers per (bucket, slot, label), with
@@ -176,11 +164,7 @@ class AiterMLAManager(AttentionManager):
         self._sub = subpage_size(kv_config.tokens_per_page)
         self._ratio = kv_config.tokens_per_page // self._sub
 
-        self._cg_images: dict[CGSlotKey, _PlanImage] = {}
-        self._eager_images: dict[EagerSlotKey, _PlanImage] = {}
-        self._stager = PinnedStager(torch.int32)
-        # the (rows, max_seqlen_q, decode) each captured key was first planned with
-        self._cg_kinds: dict[CGSlotKey, tuple] = {}
+        self._init_images()
         self._current_plans: dict[str, _MLAPlan] = {}
         self._preplan_plans: dict[str, _MLAPlan] = {}
         self._preplanned = False
@@ -234,10 +218,8 @@ class AiterMLAManager(AttentionManager):
     def _stage_captured(self, label: str, rows: _Rows, lease: SlotLease, force_prefill: bool) -> _MLAPlan:
         num_rows = rows.qo_indptr.shape[0] - 1
         num_tokens = lease.bucket.num_tokens
-        # A decode bucket holds the same few queries in every row (one, or an MTP block). A
-        # packed bucket's rows vary, one of them can hold all of its tokens, and its rows hold
-        # more than MAX_DECODE_QUERIES each on average. Decided by the bucket alone, so every
-        # replay of it runs the kernel its capture recorded.
+        # A packed bucket may replay uneven spans even when capture used a few queries
+        # per row. Only a uniform decode bucket can use the decode kernel.
         decode = (not force_prefill and num_rows > 0 and num_tokens % num_rows == 0
                   and num_tokens // num_rows <= MAX_DECODE_QUERIES)
         max_q = num_tokens // num_rows if decode else num_tokens
@@ -248,16 +230,9 @@ class AiterMLAManager(AttentionManager):
                     f"AITER MLA: decode bucket {lease.bucket} expects {max_q} queries per row "
                     f"across {num_rows} rows, got spans {spans.tolist()}"
                 )
-        key = CGSlotKey(bucket=lease.bucket, slot=lease.slot, label=label)
-        kind = (num_rows, max_q, decode)
-        first = self._cg_kinds.setdefault(key, kind)
-        if first != kind:
-            raise RuntimeError(
-                f"AITER MLA: bucket {lease.bucket} label {label!r} was captured as (rows, max_q, "
-                f"decode) {first} and is now planned as {kind}; the graph would replay the wrong kernel"
-            )
+        self._check_kind(lease, label, (num_rows, max_q, decode))
         width = (_row_pages(self._kv_config, num_tokens) * self._ratio) + _PAD_COLS
-        image = self._cg_image(key, _image_numel(num_rows, width))
+        image = self._cg_image(lease, label, _image_numel(num_rows, width))
         staged = stage_plan(
             image, subpage_rows(rows, self._ratio), width, _PAD_COLS, max_q, self._kv_config.max_seq_len,
         )
@@ -276,24 +251,6 @@ class AiterMLAManager(AttentionManager):
             int(rows.kv_lens.max()) if num_rows else 1,
         )
         return _MLAPlan(staged, decode)
-
-    def _eager_image(self, label: str, slot: int, numel: int) -> _PlanImage:
-        key = EagerSlotKey(label=label, slot=slot)
-        image = self._eager_images.get(key)
-        if image is None or image.numel < numel:
-            image = self._eager_images[key] = _PlanImage(max(numel, 4096), self._device, self._stager)
-        return image
-
-    def _cg_image(self, key: CGSlotKey, numel: int) -> _PlanImage:
-        image = self._cg_images.get(key)
-        if image is None:
-            image = self._cg_images[key] = _PlanImage(numel, self._device, self._stager)
-        elif image.numel != numel:
-            raise RuntimeError(
-                f"AITER MLA: bucket {key.bucket} label {key.label!r} now plans a different number "
-                "of kernel rows than it was captured with"
-            )
-        return image
 
     def clear_preplan(self):
         self._preplanned = False
@@ -333,7 +290,10 @@ class AiterMLAManager(AttentionManager):
         plan, decode = self._current_plans[label]
         n = plan.num_tokens
         # a q shorter than the plan is read past its end, which shows up later as an async fault
-        assert q_nope.shape[0] >= n, f"AITER MLA: q has {q_nope.shape[0]} tokens, the plan covers {n}"
+        if q_nope.shape[0] < n or q_pe.shape[0] < n:
+            raise ValueError(
+                f"AITER MLA: plan covers {n} tokens, got {q_nope.shape[0]} queries and {q_pe.shape[0]} rope rows"
+            )
         q = torch.cat((q_nope[:n].to(self._dtype), q_pe[:n].to(self._dtype)), dim=-1)
         # [pages, page_size, latent] -> [sub-pages, SUBPAGE, 1 kv head, latent]: a view
         kv = kv_cache_layer.view(-1, self._sub, 1, kv_cache_layer.shape[-1])

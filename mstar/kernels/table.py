@@ -118,6 +118,13 @@ def _amd_pci_device_id(device: int | None) -> int | None:
         return None
 
 
+def normalize_amd_device_name(name: str) -> str:
+    """Pure string normalization for AMD GPU table names: spell ``Mi325X`` as
+    ``MI325X`` and drop an SR-IOV virtual function's `` VF`` suffix."""
+    name = re.sub(r"^AMD Instinct Mi(?=\d)", "AMD Instinct MI", name)
+    return name.removesuffix(" VF")
+
+
 def _amd_device_name(name: str, device: int | None) -> str:
     """The name an AMD GPU's tables are filed under: an SR-IOV virtual function ("AMD Instinct
     MI325X VF") reads the bare GPU's table, since it is the same silicon; libdrm's fallback name
@@ -125,8 +132,7 @@ def _amd_device_name(name: str, device: int | None) -> str:
     spelled "MI325X", as the tables are."""
     if name == _AMD_UNNAMED:
         name = _AMD_PCI_NAMES.get(_amd_pci_device_id(device), name)
-    name = re.sub(r"^AMD Instinct Mi(?=\d)", "AMD Instinct MI", name)
-    return name.removesuffix(" VF")
+    return normalize_amd_device_name(name)
 
 
 def device_key(device: torch.device | int | None = None) -> DeviceKey | None:

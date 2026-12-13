@@ -591,7 +591,7 @@ def test_the_api_server_pins_digests_and_narrows_targets_in_the_config_it_hands_
 
     _, paths = adapters
     assert served_lora_targets(make_spec({"a3": paths["a3"]}, runtime_updates=True)) is None
-    model = make_model(get_node_resources=lambda: [make_spec({})])
+    model = make_model(node_specs=lambda: [make_spec({})])
     config = {"resources": {"lora": {"adapters": {"a3": paths["a3"]}, "max_slots": 2}}}
     # the conductor refuses the config before the API server resolved it
     with pytest.raises(ValueError, match=r"\['a3'\] have no pinned digest"):
@@ -627,7 +627,7 @@ def test_a_lora_deployment_still_has_its_kv_pools_checked_against_its_cap(adapte
     kv = KVSpec(resource_key="kv", nodes={"LLM"}, config=PagedKVConfig(
         num_layers=1, num_kv_heads=1, head_dim=8, max_seq_len=64, max_num_pages=4, page_size=16,
     ))
-    model = make_model(get_node_resources=lambda: [kv, make_spec({})])
+    model = make_model(node_specs=lambda: [kv, make_spec({})])
     config = {"max_concurrent_requests": 8, "resources": {"lora": {"adapters": {"a3": paths["a3"]}}}}
     with pytest.raises(ValueError, match="need 5 pages of resources.kv, which has 4"):
         check_kv_pools_fit(model, config, "cfg.yaml", logging.getLogger(__name__))
@@ -641,7 +641,7 @@ def test_a_bad_key_in_the_lora_block_is_a_config_error():
 
     spec = make_spec({})
     spec.nodes = {"LLM", "ViT"}
-    model = make_model(get_node_resources=lambda: [spec])
+    model = make_model(node_specs=lambda: [spec])
     with pytest.raises(ValueError, match="resources.lora"):
         serving_resources(model, {"resources": {"lora": {"max_slot": 2}}})
 

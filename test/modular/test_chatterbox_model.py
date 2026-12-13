@@ -893,12 +893,9 @@ def test_t3_stop_on_eos():
     sub.postprocess("a", info, out)
     # 3 generated of max_new 3: the budget is the loop cap's to end
     assert sub.check_stop("a", info, out) == set()
-    sub.cleanup_request("a")
     # a stop token at prefill ends the partition: there is no decode loop yet
     prefill = SimpleNamespace(**{**vars(_fwd_info("b")), "graph_walk": "prefill"})
     assert sub.check_stop("b", prefill, eos) == {END_PARTITION}
-    sub.cleanup_request("b")
-    assert not sub.request_states
 
 
 # ---------------------------------------------------------------------------

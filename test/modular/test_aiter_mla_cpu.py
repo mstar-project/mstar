@@ -257,6 +257,21 @@ def test_a_packed_bucket_runs_the_prefill_kernel_whatever_its_rows_hold(kernels)
     assert not decode and plan.max_seqlen_q == 64
 
 
+def test_packed_replay_changes_lengths_on_the_same_pages(kernels):
+    m = manager()
+    layer = _layer()
+    bucket = lease(2, 16)
+    q, pe = torch.randn(16, HEADS, RANK), torch.randn(16, HEADS, ROPE)
+    for requests in ([([3], 8, 8), ([4], 8, 8)], [([3], 12, 1), ([4], 9, 7)]):
+        ctx = context([view(str(i), *row) for i, row in enumerate(requests)], bucket)
+        ctx.force_prefill = True
+        m.plan(AttentionStep(), ctx)
+        out = m.run(q, kv_cache_layer=layer, q_pe=pe)
+        expected = _reference(q, pe, layer, requests)
+        torch.testing.assert_close(out[:len(expected)], expected, atol=3e-2, rtol=3e-2)
+    assert kernels == [("prefill", 512), ("prefill", 512)]
+
+
 def test_a_decode_bucket_refuses_rows_of_different_counts():
     m = manager()
     with pytest.raises(RuntimeError, match="expects 2 queries per row"):
@@ -282,6 +297,14 @@ def test_a_padded_q_keeps_its_rows_and_attends_only_the_plans(kernels):
         out[:1], _reference(q_nope[:1], q_pe[:1], layer, [([3], 20, 1)]), atol=3e-2, rtol=3e-2)
 
 
+@pytest.mark.parametrize("q_rows, rope_rows", [(1, 2), (2, 1)])
+def test_a_short_query_cannot_be_read_past_its_end(kernels, q_rows, rope_rows):
+    m = manager()
+    m.plan(AttentionStep(), context([view("a", [3], 20, 2)]))
+    with pytest.raises(ValueError, match="plan covers 2 tokens"):
+        m.run(torch.zeros(q_rows, HEADS, RANK), kv_cache_layer=_layer(), q_pe=torch.zeros(rope_rows, HEADS, ROPE))
+
+
 def test_preplan_is_promoted():
     m = manager()
     m.plan(AttentionStep(), context([view("a", [3], 5, 1)], lease(1, 1), preplan=True, slot=1))
@@ -305,6 +328,8 @@ def test_what_the_kernels_cannot_do_is_refused():
 @pytest.mark.parametrize("kw, match", [
     (dict(rope=0), "qk_rope_head_dim 0"),
     (dict(rope=8), "qk_rope_head_dim 8"),
+    (dict(page=8), "page_size 8"),
+    (dict(page=24), "page_size 24"),
     (dict(page=48), "page_size 48"),
 ])
 def test_a_cache_the_kernels_cannot_read_is_refused(kw, match):

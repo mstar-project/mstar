@@ -66,9 +66,9 @@ def views_for(mix):
     return views
 
 
-def context(views, lease=None):
+def context(views, lease=None, *, force_prefill=False):
     ctx = StepContext(request_ids=[v.request_id for v in views], graph_walk="w", slot=0, capture=False,
-                      is_preplan=False, slot_lease=lease)
+                      is_preplan=False, slot_lease=lease, force_prefill=force_prefill)
     ctx.plan_results = {"kv": KVPlanOutputs(
         {"main": KVPlanOutput(cpu_indptrs=build_paged_indptrs(views, PAGE), views=views)})}
     return ctx
@@ -114,29 +114,39 @@ def test_eager_steps_match_the_reference(rank, rope, heads, mix):
 
 
 @pytest.mark.parametrize("rank, rope, heads", SHAPES)
-def test_a_captured_decode_replays_new_rows(rank, rope, heads):
-    """Capture one decode bucket, then replay it over other requests' pages and lengths."""
+@pytest.mark.parametrize("packed", [False, True], ids=["decode", "packed_prefill"])
+def test_a_captured_bucket_replays_new_rows(rank, rope, heads, packed):
+    """A packed capture looks like an eight-query verify step but replays uneven, shorter spans."""
     m = manager(rank, rope, heads)
     layer = make_layer(rank, rope)
+    if packed:
+        span = 8
+        # Same physical pages across replays, different visible lengths and query offsets.
+        mixes = ([(2, 13), (123, 3), (160, 5), (501, 1)], [(3, 1), (100, 15), (188, 3), (400, 6)])
+    else:
+        span = 1
+        mixes = ([(5, 1), (300, 1), (2000, 1), (127, 1)], [(0, 1), (128, 1), (129, 1), (4000, 1)])
     bs = 4
-    bucket = SlotLease(slot=0, bucket=BucketKey(graph_walk="decode", bs=bs, num_tokens=bs))
-    pad = [SequenceView(request_id=f"p{i}", label="main", page_idxs=[SINK_PAGE], length=1, to_compute=1)
+    tokens = span * bs
+    bucket = SlotLease(slot=0, bucket=BucketKey(graph_walk="w", bs=bs, num_tokens=tokens))
+    pad = [SequenceView(request_id=f"p{i}", label="main", page_idxs=[SINK_PAGE], length=span, to_compute=span)
            for i in range(bs)]
-    m.plan(AttentionStep(), context(pad, bucket))
-    q_nope = torch.zeros(bs, heads, rank, device=DEV, dtype=torch.bfloat16)
-    q_pe = torch.zeros(bs, heads, rope, device=DEV, dtype=torch.bfloat16)
+    m.plan(AttentionStep(), context(pad, bucket, force_prefill=packed))
+    assert m._current_plans["main"].decode is not packed
+    q_nope = torch.zeros(tokens, heads, rank, device=DEV, dtype=torch.bfloat16)
+    q_pe = torch.zeros(tokens, heads, rope, device=DEV, dtype=torch.bfloat16)
     m.run(q_nope, kv_cache_layer=layer, q_pe=q_pe)  # warm the kernels outside the capture
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         out = m.run(q_nope, kv_cache_layer=layer, q_pe=q_pe)
-    for mix in ([(5, 1), (300, 1), (2000, 1), (127, 1)], [(0, 1), (128, 1), (129, 1), (4000, 1)]):
+    for mix in mixes:
         views = views_for(mix)
-        m.plan(AttentionStep(), context(views, bucket))
+        m.plan(AttentionStep(), context(views, bucket, force_prefill=packed))
         q_nope.copy_(torch.randn_like(q_nope))
         q_pe.copy_(torch.randn_like(q_pe))
         graph.replay()
-        torch.testing.assert_close(out.float(), reference(q_nope, q_pe, layer, views, rank, m._scale),
-                                   atol=ATOL, rtol=RTOL)
+        expected = reference(q_nope, q_pe, layer, views, rank, m._scale)
+        torch.testing.assert_close(out[:len(expected)].float(), expected, atol=ATOL, rtol=RTOL)
 
 
 @pytest.mark.parametrize("mix", ["decode", "extend"])

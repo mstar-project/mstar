@@ -4,8 +4,8 @@ Long inputs are split into sentence groups that are synthesized as separate
 requests and played back in order. This keeps every autoregressive
 text-to-speech request inside the length its model was trained for, lets the
 engine batch the pieces of one long input like independent requests, and
-starts the second piece while the first is still streaming (see
-``serving_speech``). Splitting is purely textual and model-agnostic.
+starts the second piece while the first is still streaming. Splitting is
+purely textual and model-agnostic.
 """
 
 from __future__ import annotations
