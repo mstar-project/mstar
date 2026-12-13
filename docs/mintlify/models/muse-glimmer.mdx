@@ -35,7 +35,7 @@ The BF16 weights are about 60 GB. The default layout is sized for one 141 GB GPU
      {"file": "muse_glimmer_tp2.yaml", "gpus": 2, "name": "TP2", "use": "Two 80 GB GPUs. The model has two KV heads, so TP past 2 replicates the KV cache and saves no memory."}]}
 ]} />
 
-Both configs keep 2048 KV pages and set `prefix_cache: false`. Each request holds every token of the global layers but only about the last 2048 tokens of the sliding ones.
+Both configs keep 2048 KV pages. Each request holds every token of the global layers but only about the last 2048 tokens of the sliding ones, and the prefix cache keeps both (set `prefix_cache_tp: true` on TP2).
 
 ## Send a request {#request}
 
@@ -91,5 +91,4 @@ Request knobs go in `model_kwargs` on `/generate` and in `extra_body` on the Ope
 ## Limits {#limits}
 
 - Video input is refused.
-- No prefix cache: a KV pool that keeps a sliding window does not prefix cache yet.
 - Images resize with torchvision's antialiased Lanczos, which needs torchvision 0.27 or newer. An older torchvision falls back to PIL's Lanczos with a warning, and its pixels differ slightly.

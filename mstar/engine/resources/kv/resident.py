@@ -6,11 +6,12 @@ import torch
 import triton
 import triton.language as tl
 
-from mstar.engine.resources.kv.plan import PagedIndptrs
+from mstar.engine.resources.kv.plan import SINK_PAGE, PagedIndptrs
 from mstar.engine.resources.resident import (
     CapturedResidentStep,
     ResidentPlan,
     ResidentPlanner,
+    ResidentTable,
     ResidentWrites,
     advance_column,
     gather_column,
@@ -29,6 +30,52 @@ def _gather_write_slots_kernel(
     n = tl.load(kv_len_ptr + i) + t % SPAN
     tl.store(page_ptr + t, tl.load(store_ptr + tl.load(slots_ptr + i) * STRIDE + BLOCK + n // PAGE))
     tl.store(offset_ptr + t, n % PAGE)
+
+
+@triton.jit
+def _gather_rows_kernel(
+    slots_ptr, kv_len_ptr, store_ptr, table_ptr, lens_ptr, cu_ptr,
+    STRIDE: tl.constexpr, COL: tl.constexpr, COLS: tl.constexpr, WIDTH: tl.constexpr,
+    PAGE: tl.constexpr, SPAN: tl.constexpr, PAD: tl.constexpr, SINK: tl.constexpr,
+):
+    i = tl.program_id(0)
+    slot = tl.load(slots_ptr + i)
+    end = tl.load(kv_len_ptr + i) + SPAN
+    length = tl.maximum(end, 1) if SPAN == 0 else end
+    tl.store(lens_ptr + i, length.to(tl.int32))
+    q_span: tl.constexpr = SPAN if SPAN else 1
+    tl.store(cu_ptr + i + 1, ((i + 1) * q_span).to(tl.int32))
+    if i == 0:
+        tl.store(cu_ptr, 0)
+    pages = (end + PAGE - 1) // PAGE
+    for start in tl.range(0, pages + PAD, 64):
+        j = start + tl.arange(0, 64)
+        values = tl.load(store_ptr + slot * STRIDE + COL + j, mask=(j < pages) & (j < COLS), other=SINK)
+        tl.store(table_ptr + i * WIDTH + j, values.to(tl.int32), mask=(j < pages + PAD) & (j < WIDTH))
+
+
+def gather_rows(
+    store: torch.Tensor, slots: torch.Tensor, kv_len: torch.Tensor, table: ResidentTable, page_size: int,
+    span: int, out_table: torch.Tensor, out_lens: torch.Tensor, out_cu: torch.Tensor, pad: int,
+) -> None:
+    """Gather each row's live pages, a sink tile, key length and query offsets in one launch.
+    A zero span is a single query reading a fixed context. Its empty padding rows see one sink token."""
+    rows, width = out_table.shape
+    if store.is_cuda:
+        _gather_rows_kernel[(rows,)](
+            slots, kv_len, store, out_table, out_lens, out_cu,
+            STRIDE=table.stride, COL=table.col, COLS=table.width, WIDTH=width, PAGE=page_size, SPAN=span,
+            PAD=pad, SINK=SINK_PAGE, num_warps=1,
+        )
+        return
+    end = kv_len + span
+    out_lens.copy_(end if span else end.clamp_min(1))
+    out_cu.copy_(torch.arange(rows + 1, device=store.device) * max(span, 1))
+    pages = (end + page_size - 1) // page_size
+    cols = torch.arange(width, device=store.device)
+    live = (cols < pages[:, None]) & (cols < table.width)
+    indices = slots[:, None] * table.stride + table.col + cols.clamp_max(table.width - 1)
+    out_table.copy_(torch.where(live, store[indices], SINK_PAGE))
 
 
 class KVResidentTables:

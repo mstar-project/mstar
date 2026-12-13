@@ -93,7 +93,7 @@ def _same_bits(a: torch.Tensor, b: torch.Tensor) -> bool:
 
 class DSparkDrafter(nn.Module):
     """``propose`` the drafts of a verify step, and keep the context of a step's rows from the target's taps
-    (`prompted`, `verified`), the drafter protocol of `DeclaredTokenDecoder`.
+    (`prompted`, `verified`), the drafter protocol of `SampledTokenDecoder`.
     Parameter names are the checkpoint's (``fc``, ``hidden_norm``, the backbone's ``embed_tokens`` / ``layers`` /
     ``norm`` / ``lm_head``, ``markov_head.*``)."""
 

@@ -15,15 +15,11 @@ Messages may be pipelined: send the next observation before the current action c
 
 `mstar-server` does not compress WebSocket frames.
 
-<Accordion title="Compression and parsing on the Python frontend">
-
-The deprecated Python frontend (`--python-frontend`) negotiates per-message deflate unless the config sets `ws_per_message_deflate: false`, as the Nemotron VoiceChat configs do. It parses a message on its event loop, or in a helper process past 1 MiB of JSON or 32 MiB of msgpack, and a large message holds up its other requests, so keep bulk data in `files` there.
-
-</Accordion>
-
 A robot policy sends one observation per message and reads back an action chunk. The example below does this for `mstar serve cosmos3_droid`.
 
 <Accordion title="Example: a Cosmos3 DROID action loop">
+
+The example uses `websockets` (`pip install websockets`).
 
 ```python
 import msgpack, numpy as np, websockets.sync.client
@@ -111,7 +107,7 @@ A deployment whose config has an `openpi:` block (`configs/pi05_droid.yaml`, ser
 openpi's DROID example [asserts `shape == (10, 8)`](https://github.com/Physical-Intelligence/openpi/blob/215abfb217dbac7d5f1273282331b9b1866c0479/examples/droid/main.py#L134), the action horizon of `pi0_fast_droid`. `pi05_droid` [has a horizon of 15](https://github.com/Physical-Intelligence/openpi/blob/215abfb217dbac7d5f1273282331b9b1866c0479/src/openpi/training/config.py#L631), so the reply is `(15, 8)`. Change that assertion first.
 </Warning>
 
-On a server with the block, `GET /healthz` answers `OK` without a key, as openpi's server does, and with `--api-key` the handshake takes `Authorization: Api-Key <key>` (what the client sends for `api_key`) as well as `Bearer`. Every other route still takes only `Bearer`. A server without the block has none of this: it refuses the handshake and answers 404 on `/healthz`. Both frontends serve this route. The Dynamo worker doesn't.
+On a server with the block, `GET /healthz` answers `OK` without a key, as openpi's server does, and with `--api-key` the handshake takes `Authorization: Api-Key <key>` (what the client sends for `api_key`) as well as `Bearer`. Every other route still takes only `Bearer`. A server without the block has none of this: it refuses the handshake and answers 404 on `/healthz`. The Dynamo worker does not serve this route.
 
 <Warning>
 The server caps a message at `ws_max_message_mb` (by default `MSTAR_MAX_BODY_MB`), which `openpi_client` does not. A larger observation closes the socket with `1009` and no error frame, so raise the cap for robots that send several raw high-resolution cameras.

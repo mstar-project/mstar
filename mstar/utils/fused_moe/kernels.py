@@ -469,16 +469,22 @@ def act_and_mul_kernel(
     down_input_ptr,
     hidden_size,
     SWIGLU_LIMIT,
+    GATE_CAP,
+    UP_CAP,
     BLOCK_SIZE: tl.constexpr,
     ACTIVATION_TYPE: tl.constexpr,
     HAS_SWIGLU_CLAMP: tl.constexpr,
+    HAS_SOFTCAP: tl.constexpr,
 ):
     """Per-slot SwiGLU activation.
 
     Input ``gateup_output`` has layout ``(M*topk, 2*inter)`` with the
     gate half in columns ``[0:inter]`` and the up half in columns
     ``[inter:2*inter]``.  Writes ``act(gate) * up`` to ``down_input`` of
-    shape ``(M*topk, inter)``.
+    shape ``(M*topk, inter)``. With ``HAS_SOFTCAP`` (silu only) it writes
+    ``cap(gate, GATE_CAP) * sigmoid(gate) * cap(up, UP_CAP)``, ``cap(x, c) =
+    c * tanh(x / c)``: the sigmoid sees the raw gate, and the caps bound its
+    linear factor and ``up``, all in fp32 and rounded once (Inkling 2).
     """
     in_dtype = gateup_output_ptr.dtype.element_ty
     out_dtype = down_input_ptr.dtype.element_ty
@@ -498,8 +504,14 @@ def act_and_mul_kernel(
         if HAS_SWIGLU_CLAMP:
             gate = tl.minimum(gate, SWIGLU_LIMIT)
             up = tl.maximum(tl.minimum(up, SWIGLU_LIMIT), -SWIGLU_LIMIT)
-        activated = _apply_activation(gate, ACTIVATION_TYPE).to(in_dtype)
-        out = activated * up
+        if HAS_SOFTCAP:
+            tl.static_assert(ACTIVATION_TYPE == "silu", "the softcapped SwiGLU caps silu's linear factor")
+            g = gate.to(tl.float32)
+            u = up.to(tl.float32)
+            out = GATE_CAP * _tanh(g / GATE_CAP) * tl.sigmoid(g) * (UP_CAP * _tanh(u / UP_CAP))
+        else:
+            activated = _apply_activation(gate, ACTIVATION_TYPE).to(in_dtype)
+            out = activated * up
         tl.store(out_row + offset, out.to(out_dtype), mask=mask)
 
 
@@ -508,8 +520,10 @@ def act_and_mul_triton(
     down_input: torch.Tensor,
     activation: str = "silu",
     swiglu_limit: float | None = None,
+    softcaps: tuple[float, float] | None = None,
 ) -> None:
-    """Launch SwiGLU with an optional pre-activation clamp."""
+    """Launch SwiGLU with an optional pre-activation clamp, or with ``softcaps``
+    ``(gate, up)`` the softcapped SwiGLU (`act_and_mul_kernel`)."""
     assert gateup_output.is_contiguous()
     assert down_input.is_contiguous()
     assert gateup_output.shape[0] == down_input.shape[0]
@@ -522,9 +536,12 @@ def act_and_mul_triton(
         down_input,
         hidden_size,
         0.0 if swiglu_limit is None else swiglu_limit,
+        1.0 if softcaps is None else float(softcaps[0]),
+        1.0 if softcaps is None else float(softcaps[1]),
         BLOCK_SIZE=512,
         ACTIVATION_TYPE=activation,
         HAS_SWIGLU_CLAMP=swiglu_limit is not None,
+        HAS_SOFTCAP=softcaps is not None,
     )
 
 
