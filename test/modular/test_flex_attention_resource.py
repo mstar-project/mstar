@@ -454,6 +454,51 @@ def test_capture_plan_requires_preallocated_mask_addresses():
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("q_blocks", [1, 4])
+def test_make_block_mask_sorts_single_contiguous_row_and_matches_reference(monkeypatch, q_blocks):
+    """``make_block_mask`` reduces and sorts the 1D KV-block row once (never
+    passing a stride-0 expanded tensor to ``argsort``) and expands the sorted
+    result bit-identically to the dense ``[q_blocks, kv_blocks]`` construction."""
+    orig_argsort = torch.Tensor.argsort
+    seen_inputs = []
+
+    def checked_argsort(self, *args, **kwargs):
+        seen_inputs.append((self.shape, self.stride()))
+        assert self.is_contiguous() and 0 not in self.stride(), (
+            f"argsort received non-contiguous or stride-0 input: stride={self.stride()}"
+        )
+        return orig_argsort(self, *args, **kwargs)
+
+    visible = visible_row((0, 2))
+    kv_blocks = KV_LEN // BLOCK
+    # Reference: main's expanded [q_blocks, kv_blocks] mask (materialized for safe reference).
+    ref_any = visible.view(kv_blocks, BLOCK).any(-1)
+    ref_bm = ref_any[None, :].expand(q_blocks, kv_blocks).contiguous()
+    ref_num_blocks = ref_bm.sum(dim=-1, dtype=torch.int32)[None, None].contiguous()
+    ref_indices = (
+        orig_argsort(ref_bm, dim=-1, descending=True, stable=True)
+        .to(torch.int32)[None, None]
+        .contiguous()
+    )
+
+    monkeypatch.setattr(torch.Tensor, "argsort", checked_argsort)
+    mask = make_block_mask(q_blocks * BLOCK, KV_LEN, visible)
+    assert seen_inputs == [((kv_blocks,), (1,))], (
+        f"expected argsort on single 1D KV-block row ({kv_blocks},), got {seen_inputs}"
+    )
+    assert torch.equal(mask.full_kv_num_blocks, ref_num_blocks)
+    assert mask.full_kv_num_blocks.dtype == ref_num_blocks.dtype
+    assert mask.full_kv_num_blocks.stride() == ref_num_blocks.stride()
+    assert mask.full_kv_num_blocks.is_contiguous()
+    assert torch.equal(mask.full_kv_indices, ref_indices)
+    assert mask.full_kv_indices.dtype == ref_indices.dtype
+    assert mask.full_kv_indices.stride() == ref_indices.stride()
+    assert mask.full_kv_indices.is_contiguous()
+    assert mask.full_kv_num_blocks.tolist() == [[[3] * q_blocks]]
+    for q_idx in range(q_blocks):
+        assert mask.full_kv_indices[0, 0, q_idx, :3].tolist() == [0, 2, 3]
+
+
 def test_make_block_mask_rejects_unaligned_and_non_multiple_lengths():
     """Both constraints are real rather than defensive: the mask has no partial
     blocks, so a length or a row that does not land on a block boundary would
