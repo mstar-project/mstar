@@ -1272,7 +1272,6 @@ def test_the_encoder_and_the_fused_decode_share_only_weights(
     latent = encoder.forward(PRIME_WALK, _engine_inputs(), image)["latent"][0]
     _decode(decoder, graph_walk=PRIME_WALK, seed_latent=latent)
     assert encoder.taehv is decoder.taehv is taehv_weights
-    assert encoder.request_states == {}
     assert _resources(decoder)[DECODER]._slots["r0"]["main"].has_state, "the prime's histories should be kept"
 
 

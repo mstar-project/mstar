@@ -75,7 +75,7 @@ class _ToyModel(StubModel):
         ] if groups else None
         self._connections, self._growth, self._chunked = list(connections), growth, chunked
 
-    def get_node_resources(self):
+    def node_specs(self):
         if not self._growth:
             return []
         return [KVSpec(resource_key="kv", nodes={"llm"}, config=PagedKVConfig(

@@ -243,7 +243,6 @@ class _Engine:
             step += 1
         for rid in prompts:
             self.runner.remove_request(rid)
-            self.sub.request_states.pop(rid, None)  # the engine drops it on removal
         return {rid: s[:MAX_TOKENS] for rid, s in seqs.items()}, step
 
 
