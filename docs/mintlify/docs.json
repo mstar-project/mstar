@@ -60,6 +60,7 @@
               "models/deepseek-ocr",
               "models/ripple",
               "models/command-a-plus",
+              "models/inkling2",
               "models/glm",
               "models/qwen3-omni",
               "models/minicpm-o",
@@ -124,9 +125,9 @@
           "contributing/graph-and-nodes",
           "contributing/state-contract",
           "contributing/batching-and-placement",
+          "contributing/kernels",
           "contributing/worked-examples",
-          "evaluation/compare",
-          "contributing/legacy-resources"
+          "evaluation/compare"
         ]
       },
       {
@@ -165,6 +166,10 @@
     }
   },
   "redirects": [
+    {
+      "source": "/contributing/legacy-resources",
+      "destination": "/contributing/state-contract"
+    },
     {
       "source": "/models/world-models",
       "destination": "/models#world-models"

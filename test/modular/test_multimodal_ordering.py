@@ -1,5 +1,6 @@
 """Ordering guarantees of the multimodal prompt adapter."""
 
+import base64
 import re
 from types import SimpleNamespace
 
@@ -7,7 +8,6 @@ import pytest
 import torch
 
 from mstar.api_server.openai.adapters import flatten_messages
-from mstar.api_server.openai.serving_chat import _build_response
 from mstar.model.multimodal import (
     PromptPart,
     check_attachments,
@@ -465,10 +465,14 @@ def test_an_image_chat_puts_each_turn_in_its_own_role_block(bagel, tmp_path):
 
 def test_a_replys_image_comes_back_in_the_next_user_turn(bagel, tmp_path):
     """A client appends the assistant message a chat response carries and goes on."""
-    reply = _build_response("bagel", "chatcmpl-0", [
-        SimpleNamespace(modality="text", data=b"Here it is."),
-        SimpleNamespace(modality="image", data=b"\x89PNG"),
-    ], 24000)["choices"][0]["message"]
+    png_url = f"data:image/png;base64,{base64.b64encode(b'\\x89PNG').decode('ascii')}"
+    reply = {
+        "role": "assistant",
+        "content": [
+            {"type": "text", "text": "Here it is."},
+            {"type": "image_url", "image_url": {"url": png_url}},
+        ],
+    }
     messages = [
         {"role": "user", "content": "Draw a red cube."},
         reply,
@@ -599,12 +603,13 @@ def test_qwen_schedule_walks_the_plan():
     schedule = Qwen3OmniModel._build_thinker_prefill_schedule(model, mods)
     # each attachment's walk takes its own tensors and its step's text, the
     # text before it (one span) and, for the last, the text after it
-    assert schedule == [
-        ("prefill_vision", {"text_inputs": "text_inputs.0", "pixel_values": "pixel_values.0",
-                            "image_grid_thw": "image_grid_thw.0"}, 1),
-        ("prefill_vision", {"text_inputs": "text_inputs.1", "pixel_values": "pixel_values.1",
-                            "image_grid_thw": "image_grid_thw.1"}, 1),
+    assert [(prefill.walk, prefill.bind, prefill.text_before) for prefill in schedule] == [
+        ("prefill_vision", {"text_inputs": "text_inputs.0", "pixel_values": "pixel_values.0"}, 1),
+        ("prefill_vision", {"text_inputs": "text_inputs.1", "pixel_values": "pixel_values.1"}, 1),
         ("prefill_audio", {"text_inputs": "text_inputs.2", "audio_features": "audio_features.0"}, 1),
+    ]
+    assert [(prefill.item.modality, prefill.item.index) for prefill in schedule] == [
+        ("image", 0), ("image", 1), ("audio", 0),
     ]
 
 

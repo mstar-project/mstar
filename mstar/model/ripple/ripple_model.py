@@ -5,12 +5,12 @@ from pathlib import Path
 import torch
 
 from mstar.engine.precision import NodePrecision
-from mstar.engine.state import Array, Attend, Causal, KVEntry, Positions, Read, Rope, Sampler, SampleSettings, Window
+from mstar.engine.state import Array, Attend, Causal, KVEntry, Positions, Read, Rope, Sampler, Window
 from mstar.model.keys import MIXED
 from mstar.model.loader.base import StackedParamRule, load_weights_into
 from mstar.model.loader.iterators import iter_safetensors_shards
 from mstar.model.multimodal import PromptPart, chat_turns
-from mstar.model.multimodal_decoder import MIXED_SPLIT, SAMPLING_KEYS, MultimodalDecoderModel
+from mstar.model.multimodal_decoder import MIXED_SPLIT, MultimodalDecoderModel
 from mstar.model.rebuild import RebuildPolicy
 from mstar.model.ripple.config import ATTN_FULL, ATTN_SLIDING, KV_CACHE, SAMPLER, RippleConfig
 from mstar.model.submodule_base import ChunkingPolicy, NodeSubmodule
@@ -77,18 +77,12 @@ class RippleModel(MultimodalDecoderModel):
             ),
             Sampler(
                 SAMPLER, nodes={"LLM"}, vocab_size=cfg.vocab_size, penalty=True,
-                min_p=self._sampler_spec(cfg.vocab_size).enable_min_p,
+                min_p=bool(self.sampling_defaults.get("min_p")),
             ),
         ]
 
     def kernel_settings(self) -> dict[str, dict]:
         return {ATTN_SLIDING: {"splits": (MIXED_SPLIT,)}, ATTN_FULL: {"splits": (MIXED_SPLIT,)}}
-
-    def get_request_resource_configs(
-        self, input_modalities: list[str], output_modalities: list[str], model_kwargs: dict,
-    ) -> dict[str, SampleSettings]:
-        config = super().get_request_resource_configs(input_modalities, output_modalities, model_kwargs)[SAMPLER]
-        return {SAMPLER: SampleSettings(**{k: getattr(config, k) for k in SAMPLING_KEYS})}
 
     def get_chunking_policies(self) -> dict[str, tuple[ChunkingPolicy, ...]]:
         from mstar.model.ripple.submodules import RippleLLMSubmodule

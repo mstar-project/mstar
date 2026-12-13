@@ -1,4 +1,4 @@
-"""Phi-4-multimodal's LLM node, on the shared `DeclaredTokenDecoder`.
+"""Phi-4-multimodal's LLM node, on the shared `SampledTokenDecoder`.
 
 The rotation (partial, LongRoPE) is the KV array's declared `Rope` and the modality
 LoRAs are a resource the layers reach by key, so the node declares only its array's
@@ -10,10 +10,10 @@ from __future__ import annotations
 import torch
 
 from mstar.engine.accelerator_graph_config import AcceleratorGraphConfig, check_inductor_options
-from mstar.model.components.sampled_token_decoder import DeclaredTokenDecoder
+from mstar.model.components.sampled_token_decoder import SampledTokenDecoder
 
 
-class Phi4MMLLMSubmodule(DeclaredTokenDecoder):
+class Phi4MMLLMSubmodule(SampledTokenDecoder):
     # An image prompt is ~600-3000 tokens at everyday sizes (up to ~9.7k at 36 crops),
     # so a step of a few of them outgrows the scaffold's 4096-token ladder and ran
     # eagerly (13 of 19 image prefill steps at c=32, ~200 ms each).
