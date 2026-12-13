@@ -244,7 +244,7 @@ def _reads(api, key: str) -> bool:
     return declared is None or key in declared
 
 
-def _submit(api, adapter, req, window: Window, streaming: bool, inflight: set[str]) -> str:
+def _submit(api, adapter, req, window: Window, inflight: set[str]) -> str:
     args = adapter.transcription_to_request(req, window.path)
     args.model_kwargs.pop("long_form", None)
     args.model_kwargs.pop("window_seconds", None)
@@ -256,7 +256,7 @@ def _submit(api, adapter, req, window: Window, streaming: bool, inflight: set[st
         output_modalities=args.output_modalities,
         model_kwargs=args.model_kwargs,
         prompt_parts=args.prompt_parts,
-        streaming=streaming,
+        streaming=False,
         request_id=request_id,
         model=req.model,
     )
@@ -360,7 +360,7 @@ async def _sequential(api, adapter, req, planner: WindowPlanner, inflight: set[s
             # prompt stays greedy whatever the checkpoint defaults to
             if samples:
                 attempt = attempt.model_copy(update={"temperature": temperature})
-            _submit(api, adapter, attempt, window, streaming=False, inflight=inflight)
+            _submit(api, adapter, attempt, window, inflight)
             text = await _collect(api, window, inflight, raw_request)
             if text is None:
                 return  # the client is gone, submit nothing more
@@ -479,7 +479,7 @@ async def run(api, adapter, req, upload: PlannedUpload, raw_request=None) -> Tra
             async for window in _parallel(api, adapter, req, windows, inflight, share, raw_request):
                 tail = await _tail(adapter, req, planner, window)
                 if tail is not None:
-                    _submit(api, adapter, req, tail, streaming=False, inflight=inflight)
+                    _submit(api, adapter, req, tail, inflight)
                     tails[collected] = tail
                     tail_reads[collected] = asyncio.create_task(_collect(api, tail, inflight, raw_request))
                 collected += 1
@@ -564,7 +564,7 @@ async def _parallel(
     submitted = 0
     for index, window in enumerate(windows):
         while submitted < len(windows) and _room(share, inflight, submitted, index):
-            _submit(api, adapter, req, windows[submitted], streaming=False, inflight=inflight)
+            _submit(api, adapter, req, windows[submitted], inflight)
             submitted += 1
         text = await _collect(api, window, inflight, raw_request)
         if text is None:

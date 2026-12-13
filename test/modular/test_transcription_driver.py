@@ -1,6 +1,6 @@
 """transcription_driver without a web framework: the checks before any window
 runs, the windows on the engine and their release, and the response bodies,
-as the Python route and the Dynamo bridge use them."""
+as the Dynamo bridge uses them."""
 
 from __future__ import annotations
 
