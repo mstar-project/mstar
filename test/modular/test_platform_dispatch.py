@@ -376,6 +376,7 @@ def test_piecewise_runner_passes_rows_and_packed_flag_to_inductor_overrides(on_p
         _warmed = PiecewiseAcceleratorGraphRunner._warmed
 
         def __init__(self, cfg_type: PiecewiseConfigType):
+            self._refused = set()
             self._dummy_rows = SimpleNamespace(ensure=lambda key, n: list(range(n)), reset=lambda rids: None)
             self._dummy_key = lambda shape, slot: (shape.bs, shape.total_tokens, slot)
             self._config = SimpleNamespace(
