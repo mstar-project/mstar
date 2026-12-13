@@ -273,6 +273,24 @@ LIBRISPEECH_AUDIO_PROMPTS = [
 ]
 
 
+def _media_source(value: dict):
+    """Undecoded datasets Audio/Video value, as bytes or a path for media_io."""
+    return value["bytes"] if value.get("bytes") is not None else value["path"]
+
+
+def _write_pcm16_wav(value: dict, path: str) -> None:
+    """Write an undecoded datasets Audio value as 16-bit PCM WAV at its own rate."""
+    from mstar.model.components.media_io import decode_audio
+
+    samples = decode_audio(_media_source(value))
+    audio_np = (samples.data.numpy() * 32767).clip(-32768, 32767).astype(np.int16)
+    with wave.open(path, "wb") as wf:
+        wf.setnchannels(audio_np.shape[0])
+        wf.setsampwidth(2)  # int16
+        wf.setframerate(samples.sample_rate)
+        wf.writeframes(audio_np.T.tobytes())  # interleaved (num_samples, num_channels)
+
+
 class LibriSpeechDataset(BaseDataset):
     """
     Dataset loader for openslr/librispeech_asr.
@@ -295,8 +313,7 @@ class LibriSpeechDataset(BaseDataset):
             f"LibriSpeechDataset requires an audio input RequestType, got {req_type}"
         )
 
-        from datasets import load_dataset
-        from torchcodec.decoders import AudioDecoder
+        from datasets import Audio, load_dataset
 
         os.makedirs(local_file_dir, exist_ok=True)
 
@@ -310,33 +327,15 @@ class LibriSpeechDataset(BaseDataset):
             split=split,
             cache_dir=cache_dir,
             trust_remote_code=True,
-        )
+        ).cast_column("audio", Audio(decode=False))
         # Take first 100 rows before building items to avoid loading the whole dataset
         raw = raw.select(range(min(100, len(raw))))
 
         self.items: list[RequestInput] = []
 
         for i, row in enumerate(raw):
-            dec: AudioDecoder = row["audio"]
-
-            # Decode all frames → shape (num_channels, num_samples), float32
-            frames = dec.get_all_samples()
-            audio_data = frames.data  # torch.Tensor
-            sample_rate = frames.sample_rate
-
-            # Convert to int16 PCM for WAV
-            audio_np = (audio_data.numpy() * 32767).clip(-32768, 32767).astype(np.int16)
-
-            # WAV expects interleaved (num_samples, num_channels), then flatten
-            audio_interleaved = audio_np.T.flatten()
-
-            # Write to disk
             audio_path = os.path.join(local_file_dir, f"librispeech_{i:05d}.wav")
-            with wave.open(audio_path, "wb") as wf:
-                wf.setnchannels(audio_np.shape[0])       # num channels
-                wf.setsampwidth(2)                        # 2 bytes = int16
-                wf.setframerate(sample_rate)
-                wf.writeframes(audio_interleaved.tobytes())
+            _write_pcm16_wav(row["audio"], audio_path)
 
             self.items.append(RequestInput(
                 req_type=req_type,
@@ -377,7 +376,7 @@ class LibriSpeechEvalDataset(LibriSpeechDataset):
         self.references: list[str] = []
         self._pending_refs: list[str] = []
 
-        from datasets import load_dataset
+        from datasets import Audio, load_dataset
 
         os.makedirs(local_file_dir, exist_ok=True)
 
@@ -394,31 +393,14 @@ class LibriSpeechEvalDataset(LibriSpeechDataset):
             "clean",
             split=split,
             cache_dir=cache_dir,
-        )
+        ).cast_column("audio", Audio(decode=False))
         raw = raw.select(range(min(num_requests, len(raw))))
-
-        import wave
-
-        import numpy as np
-        from torchcodec.decoders import AudioDecoder
 
         self.items: list[RequestInput] = []
 
         for i, row in enumerate(raw):
-            dec: AudioDecoder = row["audio"]
-            frames = dec.get_all_samples()
-            audio_data = frames.data
-            sample_rate = frames.sample_rate
-
-            audio_np = (audio_data.numpy() * 32767).clip(-32768, 32767).astype(np.int16)
-            audio_interleaved = audio_np.T.flatten()
-
             audio_path = os.path.join(local_file_dir, f"librispeech_eval_{i:05d}.wav")
-            with wave.open(audio_path, "wb") as wf:
-                wf.setnchannels(audio_np.shape[0])
-                wf.setsampwidth(2)
-                wf.setframerate(sample_rate)
-                wf.writeframes(audio_interleaved.tobytes())
+            _write_pcm16_wav(row["audio"], audio_path)
 
             self.items.append(RequestInput(
                 req_type=req_type,
@@ -552,6 +534,49 @@ UCF101_VIDEO_PROMPTS = [
 ]
 
 
+def _decode_partial_video(source, *, clip_index: int):
+    """Decode as many frames as possible from a clip that errors near EOF."""
+    import torch
+
+    from mstar.model.components import media_io
+
+    if media_io.uses_torchcodec():
+        from torchcodec.decoders import VideoDecoder
+
+        dec = VideoDecoder(source if isinstance(source, bytes) else os.fspath(source))
+        metadata = media_io.video_metadata_dict(dec.metadata)
+        partial = []
+        it = iter(dec)
+        while True:
+            try:
+                partial.append(next(it))
+            except (RuntimeError, StopIteration):
+                break
+        assert partial, f"no frames decoded from UCF101 clip {clip_index}"
+        return torch.stack(partial), metadata
+
+    import av
+
+    partial = []
+    scan = media_io._PacketScan()
+    rotation = None
+    with av.open(media_io._readable(source)) as container:
+        stream = container.streams.video[0]
+        rgb = media_io._RgbConverter(stream.time_base)
+        try:
+            for packet in container.demux(stream):
+                scan.add(packet)
+                for frame in packet.decode():
+                    if rotation is None:
+                        rotation = float(frame.rotation)
+                    partial.append(rgb.to_tensor(frame))
+        except (av.FFmpegError, RuntimeError, ValueError):
+            pass
+        metadata = media_io._pyav_metadata(stream, scan, rotation)
+    assert partial, f"no frames decoded from UCF101 clip {clip_index}"
+    return torch.stack(partial), metadata
+
+
 class UCF101Dataset(BaseDataset):
     """
     Dataset loader for sayakpaul/ucf101-subset.
@@ -573,11 +598,11 @@ class UCF101Dataset(BaseDataset):
         assert req_type.get_input_modalities() == "video", (
             f"UCF101Dataset requires a video input RequestType, got {req_type}"
         )
-        import torch
-        from datasets import load_dataset
-        from torchcodec.decoders import VideoDecoder
-        from torchcodec.encoders import VideoEncoder
+        from datasets import Video, load_dataset
 
+        from mstar.model.components.media_io import decode_video, encode_video
+
+        os.makedirs(local_file_dir, exist_ok=True)
         self._num_requests = num_requests
         self.prompt = prompt
         self.local_file_dir = local_file_dir
@@ -587,33 +612,21 @@ class UCF101Dataset(BaseDataset):
             split=split,
             cache_dir=cache_dir,
             trust_remote_code=True,
-        )
+        ).cast_column("video", Video(decode=False))
         raw = raw.select(range(min(100, len(raw))))
 
         self.items: list[RequestInput] = []
         for i, row in enumerate(raw):
-            dec: VideoDecoder = row["video"]
-            fps = dec.metadata.average_fps
-            dec = iter(dec)
-
-            frames = []
-
-            while True:
-                try:
-                    frame = next(dec)
-                    frames.append(frame)
-                except RuntimeError as e:
-                    print("[WARNING]", e)
-                    break
-                except StopIteration:
-                    break
-            assert len(frames) > 0
-            frames = torch.stack(frames)
-
+            source = _media_source(row["video"])
+            try:
+                frames, metadata = decode_video(source)
+            except (RuntimeError, ValueError) as e:
+                # Some UCF101 clips hit a decoder error near EOF; keep the
+                # frames decoded before the error as the original torchcodec loop did.
+                print("[WARNING]", e)
+                frames, metadata = _decode_partial_video(source, clip_index=i)
             video_path = os.path.join(self.local_file_dir, f"ucf101_{i:05d}.mp4")
-
-            encoder = VideoEncoder(frames=frames, frame_rate=fps)
-            encoder.to_file(video_path)
+            encode_video(frames, metadata["average_fps"], video_path)
 
             self.items.append(RequestInput(
                 req_type=req_type,
@@ -696,20 +709,17 @@ def _decode_frames_to_png_and_video(
     ``frame_indices`` are local positions within the chunk file (0-based).
     """
     from PIL import Image as PILImage
-    from torchcodec.decoders import VideoDecoder
 
-    dec = VideoDecoder(video_path)
-    batch = dec.get_frames_at(indices=frame_indices)
-    tensors = batch.data  # [T, C, H, W] uint8
+    from mstar.model.components.media_io import decode_video, encode_video
+
+    tensors = decode_video(video_path, indices=frame_indices).data  # [T, C, H, W] uint8
 
     if png_path is not None:
         arr = tensors[0].permute(1, 2, 0).numpy()  # [H, W, C]
         PILImage.fromarray(arr).save(png_path)
 
     if mp4_path is not None:
-        from torchcodec.encoders import VideoEncoder
-        # VideoEncoder expects [T, C, H, W] — same layout as get_frames_at output.
-        VideoEncoder(frames=tensors, frame_rate=fps).to_file(mp4_path)
+        encode_video(tensors, fps, mp4_path)
 
 
 class DROIDDataset(BaseDataset):
