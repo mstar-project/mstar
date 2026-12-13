@@ -650,11 +650,9 @@ def test_openai_adapter_parses_language_line_and_continues_hypotheses():
     # reference SDK does; the partial parse a realtime step holds text back by
     # is left as it is, so a longer hypothesis still parses to a longer text
     looped = "language English<asr_text>yes" + " no" * 40
-    assert ad.parse_transcript(looped, free).text == "yes" + " no" * 40
-    from mstar.api_server.openai.serving_transcriptions import Window, merge_windows
-
-    merged = merge_windows([Window(path="w.wav", offset=0.0, duration=5.0, raw_text=looped)], ad, free)
-    assert merged.text == "yes no" and merged.language == "en"
+    parsed = ad.parse_transcript(looped, free)
+    assert parsed.text == "yes" + " no" * 40 and parsed.language == "en"
+    assert ad.final_text(parsed.text) == "yes no"
     assert ad.parse_transcript(" plain words ", req).language == "en"
     # the stream shows nothing until the language line has closed, then only the text after the tag
     assert ad.stream_text("language") == "" and ad.stream_text("language English") == ""
@@ -729,8 +727,6 @@ def test_decode_loop_emits_its_one_signal_inline_and_loops_it_back_on_the_device
 def test_the_transcription_route_sees_the_keys_qwen3_asr_reads():
     """The long-form route carries earlier windows' text only to a model that reads
     ``initial_prompt``, and logs any key a model doesn't declare as ignored."""
-    from mstar.api_server.openai.serving_transcriptions import _reads
-
-    api = SimpleNamespace(model=_make_model())
-    assert all(_reads(api, key) for key in ("initial_prompt", "language", "assistant_prefix"))
-    assert not _reads(api, "timestamps")
+    declared = _make_model().request_kwargs()
+    assert {"initial_prompt", "language", "assistant_prefix"} <= declared
+    assert "timestamps" not in declared

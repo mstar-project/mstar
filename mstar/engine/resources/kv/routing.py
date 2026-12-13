@@ -34,6 +34,9 @@ when it is placed and its end, and is approximate for that reason:
   snapshot of that state the pool holds under it (``cap_cached_prefix``), and
   the pool keeps a few per prefill in ``prefix_slots``; the mirror counts the
   KV hit whole, so it over-predicts there.
+- on a pool that keeps a sliding window the mirror tracks full-page keys only
+  (window pages share the same arena on the worker, and a hit ends where both
+  groups hold their pages), so it estimates hits and eviction from full pages.
 
 Only the GPU pool is modelled. With a host pool (``cpu_offload_pages``) a
 cached page the GPU evicted can come back from the host, so it under-predicts

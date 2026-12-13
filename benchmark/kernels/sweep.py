@@ -30,10 +30,10 @@ from mstar.kernels.table import TABLE_DIR, Rows, TableEntry, dtype_name, file_st
 
 # op -> the class that sweeps it ("module:Class")
 OP_SWEEPS = {
+    "fused_add_rms_norm": "benchmark.kernels.fused_add_rms_norm:FusedAddRmsNormSweep",
     "moe_gemm": "benchmark.kernels.moe_gemm:MoeGemmSweep",
     "moe_decode": "benchmark.kernels.moe_decode:MoeDecodeSweep",
     "ragged_attention": "benchmark.kernels.ragged_attention:RaggedAttentionSweep",
-    "fused_add_rms_norm": "benchmark.kernels.fused_add_rms_norm:FusedAddRmsNormSweep",
 }
 
 

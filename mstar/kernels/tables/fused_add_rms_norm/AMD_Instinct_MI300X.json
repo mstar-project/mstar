@@ -1,0 +1,136 @@
+{
+  "format": 2,
+  "op": "fused_add_rms_norm",
+  "entries": [
+    {
+      "dtype": "bfloat16",
+      "shape": {"hidden": 1024},
+      "provenance": {"device": "AMD Instinct MI300X", "arch": "gfx942", "date": "2026-12-13", "harness": "python -m benchmark.kernels.sweep fused_add_rms_norm --dtype bfloat16 --shape hidden=1024 --quick --fresh --min-gain 0.05", "torch": "2.12.1+rocm7.2", "triton": "3.7.1", "note": "MI300X HIP graph, Gemma, 16 launches per replay, median of 3 trials", "gemma": true, "launches_per_graph": 16},
+      "rows": {
+        "1": {"impl": "triton", "config": {"elems_per_thread": 2, "rows_per_program": 1, "waves_per_eu": 4}},
+        "4": {"impl": "triton", "config": {"elems_per_thread": 2, "rows_per_program": 1, "waves_per_eu": 0}},
+        "16": {"impl": "triton", "config": {"elems_per_thread": 2, "rows_per_program": 1, "waves_per_eu": 4}},
+        "64": {"impl": "triton", "config": {"elems_per_thread": 2, "rows_per_program": 1, "waves_per_eu": 0}},
+        "128": {"impl": "triton", "config": {"elems_per_thread": 2, "rows_per_program": 1, "waves_per_eu": 4}},
+        "512": {"impl": "triton", "config": {"elems_per_thread": 16, "rows_per_program": 4, "waves_per_eu": 0}},
+        "2048": {"impl": "triton", "config": {"elems_per_thread": 8, "rows_per_program": 2, "waves_per_eu": 0}},
+        "*": {"impl": "flashinfer"}
+      },
+      "measured": {
+        "1": {"us": 2.28, "default_us": 3.14, "flashinfer_us": 3.14, "triton_us": 2.28},
+        "4": {"us": 2.39, "default_us": 3.31, "flashinfer_us": 3.31, "triton_us": 2.39},
+        "16": {"us": 2.53, "default_us": 3.53, "flashinfer_us": 3.53, "triton_us": 2.53},
+        "64": {"us": 2.64, "default_us": 3.64, "flashinfer_us": 3.64, "triton_us": 2.64},
+        "128": {"us": 2.61, "default_us": 3.56, "flashinfer_us": 3.56, "triton_us": 2.61},
+        "512": {"us": 4.36, "default_us": 7.65, "flashinfer_us": 7.65, "triton_us": 4.36},
+        "2048": {"us": 9.8, "default_us": 11.18, "flashinfer_us": 11.18, "triton_us": 9.8}
+      }
+    },
+    {
+      "dtype": "bfloat16",
+      "shape": {"hidden": 2048},
+      "provenance": {"device": "AMD Instinct MI300X", "arch": "gfx942", "date": "2026-12-13", "harness": "python -m benchmark.kernels.sweep fused_add_rms_norm --dtype bfloat16 --shape hidden=2048 --quick --fresh --min-gain 0.05", "torch": "2.12.1+rocm7.2", "triton": "3.7.1", "note": "MI300X HIP graph, Gemma, 16 launches per replay, median of 3 trials", "gemma": true, "launches_per_graph": 16},
+      "rows": {
+        "1": {"impl": "triton", "config": {"elems_per_thread": 8, "rows_per_program": 1, "waves_per_eu": 0}},
+        "4": {"impl": "triton", "config": {"elems_per_thread": 8, "rows_per_program": 1, "waves_per_eu": 4}},
+        "16": {"impl": "triton", "config": {"elems_per_thread": 8, "rows_per_program": 1, "waves_per_eu": 0}},
+        "64": {"impl": "triton", "config": {"elems_per_thread": 16, "rows_per_program": 2, "waves_per_eu": 0}},
+        "128": {"impl": "triton", "config": {"elems_per_thread": 8, "rows_per_program": 1, "waves_per_eu": 4}},
+        "512": {"impl": "triton", "config": {"elems_per_thread": 8, "rows_per_program": 1, "waves_per_eu": 0}},
+        "2048": {"impl": "triton", "config": {"elems_per_thread": 8, "rows_per_program": 1, "waves_per_eu": 4}},
+        "*": {"impl": "flashinfer"}
+      },
+      "measured": {
+        "1": {"us": 2.39, "default_us": 3.23, "flashinfer_us": 3.23, "triton_us": 2.39},
+        "4": {"us": 2.57, "default_us": 3.48, "flashinfer_us": 3.48, "triton_us": 2.57},
+        "16": {"us": 2.68, "default_us": 3.61, "flashinfer_us": 3.61, "triton_us": 2.68},
+        "64": {"us": 3.14, "default_us": 4.23, "flashinfer_us": 4.23, "triton_us": 3.14},
+        "128": {"us": 3.37, "default_us": 4.44, "flashinfer_us": 4.44, "triton_us": 3.37},
+        "512": {"us": 5.86, "default_us": 6.71, "flashinfer_us": 6.71, "triton_us": 5.86},
+        "2048": {"us": 17.33, "default_us": 18.84, "flashinfer_us": 18.84, "triton_us": 17.33}
+      }
+    },
+    {
+      "dtype": "bfloat16",
+      "shape": {"hidden": 4096},
+      "provenance": {"device": "AMD Instinct MI300X", "arch": "gfx942", "date": "2026-12-13", "harness": "python -m benchmark.kernels.sweep fused_add_rms_norm --dtype bfloat16 --shape hidden=4096 --quick --fresh --min-gain 0.05", "torch": "2.12.1+rocm7.2", "triton": "3.7.1", "note": "MI300X HIP graph, Gemma, 16 launches per replay, median of 3 trials. Trimmed to 128 after a separate 129-row check favored FlashInfer.", "gemma": true, "launches_per_graph": 16},
+      "rows": {
+        "16": {"impl": "triton", "config": {"elems_per_thread": 8, "rows_per_program": 1, "waves_per_eu": 0}},
+        "64": {"impl": "triton", "config": {"elems_per_thread": 8, "rows_per_program": 1, "waves_per_eu": 4}},
+        "128": {"impl": "triton", "config": {"elems_per_thread": 8, "rows_per_program": 1, "waves_per_eu": 0}},
+        "*": {"impl": "flashinfer"}
+      },
+      "measured": {
+        "1": {"us": 2.8, "default_us": 3.66, "flashinfer_us": 3.66, "triton_us": 2.8},
+        "4": {"us": 2.9, "default_us": 3.86, "flashinfer_us": 3.86, "triton_us": 2.9},
+        "16": {"us": 2.93, "default_us": 3.98, "flashinfer_us": 3.98, "triton_us": 2.93},
+        "64": {"us": 3.35, "default_us": 4.24, "flashinfer_us": 4.24, "triton_us": 3.35},
+        "128": {"us": 4.27, "default_us": 5.19, "flashinfer_us": 5.19, "triton_us": 4.27}
+      }
+    },
+    {
+      "dtype": "float16",
+      "shape": {"hidden": 1024},
+      "provenance": {"device": "AMD Instinct MI300X", "arch": "gfx942", "date": "2026-12-13", "harness": "python -m benchmark.kernels.sweep fused_add_rms_norm --dtype float16 --shape hidden=1024 --quick --fresh --min-gain 0.05", "torch": "2.12.1+rocm7.2", "triton": "3.7.1", "note": "MI300X HIP graph, Gemma, 16 launches per replay, median of 3 trials", "gemma": true, "launches_per_graph": 16},
+      "rows": {
+        "4": {"impl": "triton", "config": {"elems_per_thread": 16, "rows_per_program": 1, "waves_per_eu": 0}},
+        "16": {"impl": "triton", "config": {"elems_per_thread": 2, "rows_per_program": 1, "waves_per_eu": 4}},
+        "128": {"impl": "triton", "config": {"elems_per_thread": 16, "rows_per_program": 1, "waves_per_eu": 0}},
+        "512": {"impl": "triton", "config": {"elems_per_thread": 8, "rows_per_program": 4, "waves_per_eu": 0}},
+        "2048": {"impl": "triton", "config": {"elems_per_thread": 16, "rows_per_program": 1, "waves_per_eu": 4}},
+        "*": {"impl": "flashinfer"}
+      },
+      "measured": {
+        "1": {"us": 2.24, "default_us": 2.98, "flashinfer_us": 2.98, "triton_us": 2.24},
+        "4": {"us": 2.4, "default_us": 3.21, "flashinfer_us": 3.21, "triton_us": 2.4},
+        "16": {"us": 2.35, "default_us": 3.17, "flashinfer_us": 3.17, "triton_us": 2.35},
+        "64": {"us": 2.4, "default_us": 3.21, "flashinfer_us": 3.21, "triton_us": 2.4},
+        "128": {"us": 2.84, "default_us": 3.7, "flashinfer_us": 3.7, "triton_us": 2.84},
+        "512": {"us": 3.97, "default_us": 4.94, "flashinfer_us": 4.94, "triton_us": 3.97},
+        "2048": {"us": 9.32, "default_us": 10.57, "flashinfer_us": 10.57, "triton_us": 9.32}
+      }
+    },
+    {
+      "dtype": "float16",
+      "shape": {"hidden": 2048},
+      "provenance": {"device": "AMD Instinct MI300X", "arch": "gfx942", "date": "2026-12-13", "harness": "python -m benchmark.kernels.sweep fused_add_rms_norm --dtype float16 --shape hidden=2048 --quick --fresh --min-gain 0.05", "torch": "2.12.1+rocm7.2", "triton": "3.7.1", "note": "MI300X HIP graph, Gemma, 16 launches per replay, median of 3 trials", "gemma": true, "launches_per_graph": 16},
+      "rows": {
+        "1": {"impl": "triton", "config": {"elems_per_thread": 8, "rows_per_program": 1, "waves_per_eu": 0}},
+        "4": {"impl": "triton", "config": {"elems_per_thread": 8, "rows_per_program": 1, "waves_per_eu": 4}},
+        "16": {"impl": "triton", "config": {"elems_per_thread": 8, "rows_per_program": 1, "waves_per_eu": 0}},
+        "64": {"impl": "triton", "config": {"elems_per_thread": 16, "rows_per_program": 2, "waves_per_eu": 4}},
+        "128": {"impl": "triton", "config": {"elems_per_thread": 8, "rows_per_program": 1, "waves_per_eu": 4}},
+        "512": {"impl": "triton", "config": {"elems_per_thread": 8, "rows_per_program": 1, "waves_per_eu": 0}},
+        "2048": {"impl": "triton", "config": {"elems_per_thread": 16, "rows_per_program": 1, "waves_per_eu": 4}},
+        "*": {"impl": "flashinfer"}
+      },
+      "measured": {
+        "1": {"us": 2.37, "default_us": 3.23, "flashinfer_us": 3.23, "triton_us": 2.37},
+        "4": {"us": 2.45, "default_us": 3.35, "flashinfer_us": 3.35, "triton_us": 2.45},
+        "16": {"us": 2.57, "default_us": 3.44, "flashinfer_us": 3.44, "triton_us": 2.57},
+        "64": {"us": 2.92, "default_us": 3.83, "flashinfer_us": 3.83, "triton_us": 2.92},
+        "128": {"us": 3.15, "default_us": 3.89, "flashinfer_us": 3.89, "triton_us": 3.15},
+        "512": {"us": 5.61, "default_us": 6.49, "flashinfer_us": 6.49, "triton_us": 5.61},
+        "2048": {"us": 17.05, "default_us": 18.32, "flashinfer_us": 18.32, "triton_us": 17.05}
+      }
+    },
+    {
+      "dtype": "float16",
+      "shape": {"hidden": 4096},
+      "provenance": {"device": "AMD Instinct MI300X", "arch": "gfx942", "date": "2026-12-13", "harness": "python -m benchmark.kernels.sweep fused_add_rms_norm --dtype float16 --shape hidden=4096 --quick --fresh --min-gain 0.05", "torch": "2.12.1+rocm7.2", "triton": "3.7.1", "note": "MI300X HIP graph, Gemma, 16 launches per replay, median of 3 trials. Trimmed to 128 after a separate 129-row check favored FlashInfer.", "gemma": true, "launches_per_graph": 16},
+      "rows": {
+        "4": {"impl": "triton", "config": {"elems_per_thread": 8, "rows_per_program": 1, "waves_per_eu": 0}},
+        "64": {"impl": "triton", "config": {"elems_per_thread": 8, "rows_per_program": 1, "waves_per_eu": 4}},
+        "128": {"impl": "triton", "config": {"elems_per_thread": 8, "rows_per_program": 1, "waves_per_eu": 0}},
+        "*": {"impl": "flashinfer"}
+      },
+      "measured": {
+        "1": {"us": 2.58, "default_us": 3.38, "flashinfer_us": 3.38, "triton_us": 2.58},
+        "4": {"us": 2.72, "default_us": 3.59, "flashinfer_us": 3.59, "triton_us": 2.72},
+        "16": {"us": 2.75, "default_us": 3.6, "flashinfer_us": 3.6, "triton_us": 2.75},
+        "64": {"us": 3.19, "default_us": 4.11, "flashinfer_us": 4.11, "triton_us": 3.19},
+        "128": {"us": 3.92, "default_us": 4.77, "flashinfer_us": 4.77, "triton_us": 3.92}
+      }
+    }
+  ]
+}

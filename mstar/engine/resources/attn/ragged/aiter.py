@@ -41,6 +41,7 @@ from mstar.engine.resources.attn.ragged.config import (
 from mstar.engine.resources.attn.ragged.wrappers import zero_unplanned_rows
 from mstar.engine.resources.base import CGSlotKey
 from mstar.engine.resources.step import Segment, SlotLease, StepContext
+from mstar.utils.aiter import unavailable_reason as aiter_unavailable_reason
 from mstar.utils.h2d import PinnedStager
 
 # in int32s, so the second length array starts 64-byte aligned
@@ -48,14 +49,9 @@ _ALIGN = 16
 _MAX_HEAD_DIM = 256
 
 
-@functools.cache
 def aiter_varlen_unavailable_reason() -> str | None:
     """Why AITER's varlen flash attention can't be imported, or None."""
-    try:
-        from aiter import flash_attn_varlen_func  # noqa: F401
-    except Exception as exc:  # noqa: BLE001
-        return f"{type(exc).__name__}: {exc}"
-    return None
+    return aiter_unavailable_reason("aiter", ("flash_attn_varlen_func",))
 
 
 @functools.cache
