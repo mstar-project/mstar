@@ -1374,6 +1374,7 @@ def _pool_rank(monkeypatch, rank: int, cfg: PagedKVConfig | None = None) -> tupl
     engine._submodules = {NODE: SimpleNamespace(resources={"kv": kv}, resident=None, submodule=SimpleNamespace(
         cleanup_request=lambda rid: None))}
     engine._runner, engine._loopback_steps = StepRunner({"kv": kv}), {}
+    engine._encoder_readers, engine._cached_media_end = {}, {}
     engine._resource_planners, engine._state_setup = {}, StateSetup()
     engine._chunking = ChunkingManagement({})
     engine._graph_runtime = SimpleNamespace(

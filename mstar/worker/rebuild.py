@@ -20,6 +20,7 @@ from mstar.engine.resources import Rebuild, StepAllowance
 from mstar.engine.resources.kv.config import SpanKind, StreamLayout, rebuild_refusal
 from mstar.graph.base import GraphSection
 from mstar.model.rebuild import RebuildPolicy
+from mstar.model.submodule_base import EMPTY_INPUT_METADATA
 from mstar.utils.h2d import to_device_nonblocking
 from mstar.worker.host_pool import HostPool, HostSlice, aligned
 
@@ -353,8 +354,8 @@ class Rebuilds:
         recorded from its inputs and its info in ``cached_infos``, which the engine takes out of the step.
 
         A step other than the one the request's layout says comes next, by walk or by length, or one missing an input
-        the node reads, as a row the prefix cache served past its encoder, leaves the request with no log, so it is
-        never dropped. Returns the requests whose logs it forgot."""
+        the node reads, or the rows of media its encoder left out (`InputMetadata.cached_media_end`), leaves the request
+        with no log, so it is never dropped. Returns the requests whose logs it forgot."""
         node = node_batch.node_name
         prefilling, forgot = self._prefilling.get(node), []
         if not prefilling:
@@ -386,6 +387,7 @@ class Rebuilds:
             if (
                 walk != row.walk or (chunk is not None and chunk.total != row.length)
                 or not all(name in inputs for name in names)
+                or node_batch.per_request_input_metadata.get(rid, EMPTY_INPUT_METADATA).cached_media_end
             ):
                 self.forget(rid, node)
                 forgot.append(rid)

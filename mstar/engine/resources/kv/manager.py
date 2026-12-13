@@ -1054,7 +1054,8 @@ class KVManager(AttentionResource):
                 return None
             step = cursor.next_step(graph_walk)
             self._check_positions(step, chain.spans[cursor.done], graph_walk, inputs)
-            if sum(span.length for span in step) != inputs.input_seq_len:
+            # None: the row isn't prepared yet, so nothing but the layout says its length
+            if inputs.input_seq_len is not None and sum(span.length for span in step) != inputs.input_seq_len:
                 self._drop_layout(rid, label, stream, (
                     f"{graph_walk} writes {inputs.input_seq_len} slots where its "
                     f"layout's span {cursor.done} has {chain.spans[cursor.done].walk} "

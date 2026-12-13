@@ -20,7 +20,9 @@ from mstar.model.submodule_base import InputMetadata
 _LOOP_COUNTS = attrgetter("dynamic_loop_iter_counts")
 _NO_STREAM_CHUNKS = MappingProxyType({})
 # loop_counter_snapshots builds InputMetadata positionally, from C
-assert InputMetadata._fields == ("stream_chunks", "dynamic_loop_iter_counts", "chunk_start", "is_final_chunk")
+assert InputMetadata._fields == (
+    "stream_chunks", "dynamic_loop_iter_counts", "chunk_start", "is_final_chunk", "cached_media_end",
+)
 
 
 class DeferredRowInputs(MutableMapping):
@@ -102,5 +104,5 @@ def loop_counter_snapshots(
             c[loop_name] = c.get(loop_name, 0) + 1
     return list(map(
         tuple.__new__, repeat(InputMetadata),
-        zip(repeat(_NO_STREAM_CHUNKS), counts, repeat(0), repeat(True)),
+        zip(repeat(_NO_STREAM_CHUNKS), counts, repeat(0), repeat(True), repeat(0)),
     ))

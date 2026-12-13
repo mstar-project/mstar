@@ -256,8 +256,9 @@ class MultimodalDecoderModel(Model):
     # request.
     TEXT_PROMPTS = True
     # Whether the prefix cache keys a prompt whose attachments are all images (`key_images`), so one that repeats an
-    # image skips the LLM's prefill of what its resources can restore, inside the image too. Its encoder still runs.
-    # Only for a model whose LLM places a media prompt's positions itself (`SampledTokenDecoder.cuts_tensor_inputs`).
+    # image skips the LLM's prefill of what its resources can restore, inside the image too. An encoder that overrides
+    # `NodeSubmodule.cached_media_end` then skips an image held to its end. Only for a model whose LLM places a media
+    # prompt's positions itself (`SampledTokenDecoder.cuts_tensor_inputs`).
     KEYS_IMAGES = False
     # the checkpoint's sampling defaults, under whatever a request sets (set
     # by `__init__`; a model built without it reads none)

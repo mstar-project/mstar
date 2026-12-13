@@ -84,16 +84,19 @@ from mstar.model.multimodal import (
     MEDIA_LAYOUT,
     MEDIA_MASK,
     MediaEncoder,
+    encoded_media,
     media_walk_names,
     pack_media,
     prompt_media,
     splice_media,
 )
 from mstar.model.submodule_base import (
+    EMPTY_INPUT_METADATA,
     ARNodeInputs,
     ARNodeSubmodule,
     BatchedModelOutput,
     DeviceLoopback,
+    InputMetadata,
     InputSeqLenInfo,
     ModelInputsFromEngine,
     TokenStop,
@@ -437,11 +440,13 @@ class SampledTokenDecoder(TokenStepNode, ARNodeSubmodule):
     # ------------------------------------------------------------------
 
     def _media_inputs(
-        self, fwd_info: CurrentForwardPassInfo, inputs: NameToTensorList,
+        self, fwd_info: CurrentForwardPassInfo, inputs: NameToTensorList, cached_media_end: int = 0,
     ) -> ARNodeInputs:
         """A whole multimodal prompt as one row: its ids, and its encoders'
         rows with the mask of the tokens they replace (`prompt_media`, which
         checks each medium's row count and fails this request on a mismatch).
+        Media the encoders left out (`encoded_media`) brings no rows and isn't
+        marked: the engine cuts the row past ``cached_media_end``.
         A model placing its own positions (`prompt_positions`) hands them over
         as ``custom_pos_ids``, and its counter advance as the row's
         ``resource_step_info``; `declare_step` passes that to the array as the
@@ -450,7 +455,9 @@ class SampledTokenDecoder(TokenStepNode, ARNodeSubmodule):
         """
         ids = inputs["text_inputs"][0]
         layout = fwd_info.step_metadata.get(MEDIA_LAYOUT) or {}
-        media = prompt_media(layout, ids.shape[0], inputs, [e.output for e in self._encoders])
+        media = prompt_media(
+            encoded_media(layout, cached_media_end), ids.shape[0], inputs, [e.output for e in self._encoders],
+        )
         # the stream's counter is keyed by the worker's handle (AGENTS.md invariant 14)
         start = self.next_position(fwd_info.rid_handle)
         pos_ids, advance = self.prompt_positions(start, layout, ids.shape[0])
@@ -470,6 +477,7 @@ class SampledTokenDecoder(TokenStepNode, ARNodeSubmodule):
         fwd_info: CurrentForwardPassInfo,
         inputs: NameToTensorList,
         has_loopback: bool = False,
+        input_metadata: InputMetadata = EMPTY_INPUT_METADATA,
         **kwargs: Any,
     ) -> ARNodeInputs:
         if self._drafts and graph_walk == self.DECODE_WALK:
@@ -478,7 +486,7 @@ class SampledTokenDecoder(TokenStepNode, ARNodeSubmodule):
             # the anchor is the last token the row emitted: its prompt's sample, or its last run's
             return ARNodeInputs(input_seq_len=self._drafts + 1, input_ids=inputs["text_inputs"][0].reshape(-1)[-1:])
         if graph_walk in self._media_walks:
-            return self._media_inputs(fwd_info, inputs)
+            return self._media_inputs(fwd_info, inputs, input_metadata.cached_media_end)
         if (row := self.uniform_row_inputs(graph_walk, has_loopback)) is not None:
             # one token per row, read off the sampler's slot master in
             # `preprocess`; the routed signal is empty (or ignored) here

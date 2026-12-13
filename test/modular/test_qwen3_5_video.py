@@ -971,6 +971,7 @@ def test_a_rebuilt_media_prompt_holds_the_slots_and_positions_of_an_uninterrupte
         node_name=NODE, request_ids=[R],
         per_request_info={R: SimpleNamespace(graph_walk=step.walk, step_metadata=metadata)},
         per_request_input_tensors={R: {"text_inputs": [ids], **copied}},
+        per_request_input_metadata={},
         step_context=StepContext((R,), step.walk, 0, False), cached_rids=set(), completion_event=None, chunk_ranges={},
     )
     w._rebuilds.record(prefilled)

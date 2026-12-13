@@ -217,8 +217,9 @@ class PagedKVCache(NamedTuple):
 
 
 class _MeasuredRow(NamedTuple):
-    """What a prefix probe reads of a row before its inputs are prepared."""
-    input_seq_len: int
+    """What a prefix probe reads of a row before its inputs are prepared. A row whose length nothing has measured
+    gives None."""
+    input_seq_len: int | None
     custom_pos_ids: None = None
 
 
@@ -763,6 +764,12 @@ class Engine:
         self._tp_leader_nodes: set[str] = set()
         self._tp_follower_nodes: set[str] = set()
 
+        # encoder -> keyed walk -> the node that reads its output there (`_pair_encoders`)
+        self._encoder_readers: dict[str, dict[str, str]] = {}
+        # rid -> what its encoder leaves out (`InputMetadata.cached_media_end`), from the encoder's readiness check
+        # until the request is removed
+        self._cached_media_end: dict[int, int] = {}
+
         self._enable_nvtx = enable_nvtx
         self._enable_profile = enable_profile
         self.host_allowance = StepAllowance()
@@ -985,6 +992,7 @@ class Engine:
                 resources[loopback.sampler].enable_device_loopback_reader()
         share_slot_rotations(self._submodules.values())
         if model is not None:
+            self._pair_encoders(model, instance)
             self._check_rebuild_policies(model)
             self._check_host_fields(model)
 
@@ -1681,6 +1689,31 @@ class Engine:
                     nodes = model.get_graph_walk_graphs()[walk].get_nodes()
                     self._item_encoders.update(set(nodes) - specs_by_key[key].nodes)
 
+    def _pair_encoders(self, model: "Model", instance: Mapping[str, int]) -> None:
+        """Pair each encoder that can leave out what a prefix cache holds (`NodeSubmodule.cached_media_end`) with the
+        node that reads its output, in each keyed walk. Only where both run on one rank and in one worker graph, which
+        puts every request's two steps on this worker: the cache of another worker can't be asked here, and above one
+        rank the ranks take a lease only as rank 0 sends the reader's step."""
+        graphs = model.get_graph_walk_graphs()
+        for node in self._item_encoders & self._submodules.keys():
+            if type(self._submodules[node].submodule).cached_media_end is NodeSubmodule.cached_media_end:
+                continue
+            for reader, walks in self._keyed_walks.items():
+                if instance[node] != 1 or instance.get(reader) != 1:
+                    continue
+                for walk in walks:
+                    runs = {node, reader} <= set(graphs[walk].get_nodes())
+                    if runs and self._in_one_worker_graph(node, reader, walk):
+                        self._encoder_readers.setdefault(node, {})[walk] = reader
+
+    def _in_one_worker_graph(self, one: str, other: str, walk: str) -> bool:
+        of = self._graph_runtime.get_worker_graph_id_for_node
+        try:
+            return of(one, walk) == of(other, walk)
+        except ValueError:
+            # this worker doesn't run one of them in the walk
+            return False
+
     def _log_shut_caches(
         self, specs_by_key: dict[str, NodeResourceSpec], shut: set[str], opened: frozenset[str],
         instance: Mapping[str, int], checkpoint_named: bool,
@@ -1770,13 +1803,27 @@ class Engine:
                 return
         # a step of one walk probes (or not) for every row alike
         step_probes = not mixed and walk in keyed_walks
+        encodes = batch.node_name in self._encoder_readers
         for i, rid in enumerate(batch.request_ids):
             row_walk = walk_of(rid) if mixed else walk
             probe_prefix = (row_walk in keyed_walks) if mixed else step_probes
             chunk = batch.chunk_ranges.get(rid)
+            cached_end = 0
+            if encodes:
+                # settled from here on: the reader takes rows for what this step encodes
+                cached_end = self._cached_media_end.setdefault(rid, 0)
+            elif probe_prefix:
+                cached_end = self._cached_media_end.get(rid, 0)
+            if cached_end:
+                metadata = batch.per_request_input_metadata
+                metadata = batch.per_request_input_metadata = {
+                    **metadata, rid: metadata.get(rid, EMPTY_INPUT_METADATA)._replace(cached_media_end=cached_end),
+                }
             try:
                 if chunk is not None:
                     req_inputs = self._prepare_chunk(batch, rid, row_walk, chunk)
+                    if cached_end:
+                        self._check_media_cached(batch.node_name, row_walk, req_inputs, cached_end)
                     if req_inputs is None:
                         batch.skipped_rids.add(rid)
                     else:
@@ -1796,6 +1843,8 @@ class Engine:
                 )
                 if req_inputs is not None and probe_prefix:
                     req_inputs = self._skip_cached_prefix(batch, rid, req_inputs)
+                    if cached_end:
+                        self._check_media_cached(batch.node_name, row_walk, req_inputs, cached_end)
                 if req_inputs is not None and (probe_prefix or mixed):
                     # the submodule reads a mixed step's rows by their own walk
                     req_inputs.graph_walk = row_walk
@@ -1804,6 +1853,9 @@ class Engine:
                 continue
             if req_inputs is None:
                 batch.skipped_rids.add(rid)
+                if encodes and cached_end:
+                    # nothing left to encode: the node completes without a forward
+                    batch.cached_rids.add(rid)
             else:
                 node_inputs.append(req_inputs)
 
@@ -1814,6 +1866,36 @@ class Engine:
         batch.running_batched = submodule.can_batch(
             batch=batch, model_inputs=node_inputs
         )
+
+    def _find_cached_media(self, node_name: str, rid: int, info: CurrentForwardPassInfo) -> None:
+        """Before ``rid``'s step on encoder ``node_name``, look up how much of its prompt the node that reads its output
+        has cached, and keep what the encoder can leave out. Once per request: the lookup takes a lease, which keeps
+        those tokens cached until the reader's step.
+
+        The reader's resources admit the request first. They count its whole prompt as pages to come, so a lease taken
+        before that holds pages they don't know of, and requests waiting beside each other's leases are never admitted.
+        Where they have no room yet the encoder doesn't wait, and encodes everything unless a later check comes before
+        its step (`_prepare_inputs` settles it)."""
+        walk = info.graph_walk
+        reader = self._encoder_readers[node_name].get(walk)
+        if reader is None or rid in self._cached_media_end:
+            return
+        outcome = self.check_ready(reader, rid, info, allow_reload=False)
+        if not (outcome.ok and outcome.ready):
+            return
+        prefix = self._runner.resolve_cached_prefix(rid, reader, walk, _MeasuredRow(None))
+        self._cached_media_end[rid] = self._submodules[node_name].submodule.cached_media_end(
+            info, 0 if prefix is None else prefix.tokens,
+        )
+
+    @staticmethod
+    def _check_media_cached(node_name: str, walk: str, inputs: NodeInputs | None, cached_end: int) -> None:
+        """Raise when a row runs tokens whose media its encoder left out, which would read another item's rows."""
+        if inputs is not None and inputs.chunk_start < cached_end:
+            raise RuntimeError(
+                f"{node_name}/{walk}: the encoder left out the media in the prompt's first {cached_end} tokens, which "
+                f"the prefix cache held then, but it now serves {inputs.chunk_start}"
+            )
 
     def _loopback_rows(self, batch: ExecutingBatch) -> list[bool] | None:
         """Per row, whether its input token is on the device (see
@@ -3555,11 +3637,14 @@ class Engine:
                 return FULL_ADMIT_NOT_READY
             if not self.reload_request(node_name, request_id):
                 return FULL_ADMIT_NOT_READY
-        return self._runner.admit_retrieve(
+        outcome = self._runner.admit_retrieve(
             rid=request_id, node_name=node_name,
             graph_walk=request_info.graph_walk,
             published=request_info.resource_publish_info,
         )
+        if node_name in self._encoder_readers and outcome.ok and outcome.ready:
+            self._find_cached_media(node_name, request_id, request_info)
+        return outcome
 
     def admit_request(
         self, node_name: str, request_id: str, request_info: CurrentForwardPassInfo,
@@ -4229,6 +4314,7 @@ class Engine:
         a KV cache whose pages reach the free list or are left to the prefix
         index alone. An offloaded request, or one that never ran, frees none."""
         self._loopback_steps.pop(request_id, None)
+        self._cached_media_end.pop(request_id, None)
         for cut in self._verify_cuts.values():
             cut.remove_request(request_id)
         freed = {

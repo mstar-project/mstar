@@ -769,6 +769,19 @@ def media_grids(layout: Mapping, output: str) -> list[tuple[int, ...]]:
     ]
 
 
+def encoded_media(layout: Mapping, cached_prefix: int) -> Mapping:
+    """``layout``, a prompt's ``MEDIA_LAYOUT``, without the runs that end within its first ``cached_prefix`` tokens,
+    which the LLM's prefix cache holds: what the encoder encodes and the LLM takes rows for. A run cached in part stays,
+    whole."""
+    if not cached_prefix:
+        return layout
+    # the runs are in prompt order, so the ones left out come first
+    cached = sum(
+        offset + tokens <= cached_prefix for offset, tokens in zip(layout["offset"], layout["tokens"], strict=True)
+    )
+    return {name: column[cached:] for name, column in layout.items()}
+
+
 def media_encoders(encoders: Sequence[MediaEncoder], layout: Mapping) -> list[MediaEncoder]:
     """The encoders a prompt's ``MEDIA_LAYOUT`` runs, in declaration order:
     those whose output fills one of its runs. Both the prefill walk and
