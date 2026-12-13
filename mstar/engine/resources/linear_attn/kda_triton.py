@@ -29,6 +29,9 @@ from dataclasses import dataclass
 import torch
 import torch.nn.functional as F
 
+from mstar.kernels.stages import stages_that_fit
+from mstar.platforms import current_platform
+
 try:
     import triton
     import triton.language as tl
@@ -135,6 +138,39 @@ def kda_decode(proj, conv_pool, conv_w, f_b, g_b, dt_bias, a_log, norm_w, state_
     return out
 
 
+def scan_stages_for(
+    shared_mem: int | None,
+    *,
+    chunk: int = 64,
+    head_dim: int = 128,
+    bv: int = 64,
+    elem_bytes: int = 2,
+    want: int = 3,
+) -> int:
+    """Pipeline depth for ``_kda_scan_kernel`` derived from its tile bytes via
+    :func:`stages_that_fit`.
+
+    At GLM-5.3's ``chunk=64, head_dim=128, bf16`` (``28/32 KiB`` per stage plus
+    ``4/8 KiB`` live ``v_new`` scratch at ``BV=32/64``):
+    - 64 KiB (gfx942): 2 stages at ``BV=32``, 1 stage at ``BV=64``;
+    - 99 KiB (Ada sm_89 / Ampere sm_86 / Blackwell sm_120): 3 at ``BV=32``, 2 at ``BV=64``;
+    - >=128 KiB (A100/H100/H200/B200/gfx950) or unknown: full depth (3).
+    """
+    bytes_per_stage = chunk * (head_dim + chunk + bv) * elem_bytes
+    fixed_bytes = chunk * bv * elem_bytes
+    return stages_that_fit(shared_mem, bytes_per_stage, want, fixed_bytes=fixed_bytes, minimum=1)
+
+
+def _scan_stages(device, *, chunk: int, head_dim: int, bv: int, elem_bytes: int) -> int:
+    return scan_stages_for(
+        current_platform.max_shared_mem_per_block(device),
+        chunk=chunk,
+        head_dim=head_dim,
+        bv=bv,
+        elem_bytes=elem_bytes,
+    )
+
+
 @dataclass
 class PrefillConfig:
     """Tile and precision choices; the defaults are tuned on H200 for 8 heads of 128 (one
@@ -150,7 +186,7 @@ class PrefillConfig:
     # programs on the serial path, and 64 above it
     scan_bv: int = 0
     scan_warps: int = 4
-    scan_stages: int = 3
+    scan_stages: int = 0  # 0 picks by the GPU's shared memory (`scan_stages_for`)
     # tl.dot precision: "bf16" rounds the operands; "tf32" / "tf32x3" / "ieee" keep fp32.
     # bf16 everywhere is as accurate as tf32 here, and tf32 in the scan is much slower.
     solve_prec: str = "bf16"
@@ -258,12 +294,16 @@ if _HAS_TRITON:
             return tl.dot(a.to(tl.float32), b.to(tl.float32), input_precision=PREC)
 
     @triton.jit
-    def _sigmoid(x):
-        """1 / (1 + exp(-x)) as two MUFU ops (ex2, rcp.approx): within ~2 ulp of fp32, and
-        every use rounds to bf16 or sums afterwards."""
+    def _sigmoid(x, IS_ROCM: tl.constexpr):
+        """1 / (1 + exp(-x)): fp32 division on ROCm (where PTX inline asm is unavailable),
+        or two MUFU ops (ex2, rcp.approx) on NVIDIA (~2 ulp of fp32; every use rounds to bf16
+        or sums afterwards)."""
         den = 1.0 + tl.exp2(x * -1.4426950408889634)
-        return tl.inline_asm_elementwise("rcp.approx.ftz.f32 $0, $1;", "=r,r", [den],
-                                         dtype=tl.float32, is_pure=True, pack=1)
+        if IS_ROCM:
+            return 1.0 / den
+        else:
+            return tl.inline_asm_elementwise("rcp.approx.ftz.f32 $0, $1;", "=r,r", [den],
+                                             dtype=tl.float32, is_pure=True, pack=1)
 
     @triton.jit
     def _chunk_rows(chunks, starts, lens, ic, C: tl.constexpr):
@@ -313,6 +353,7 @@ if _HAS_TRITON:
         starts, lens, slots, chunks,
         qkv_s, g_s, glast_s, beta_s, T, lower_bound,
         H: tl.constexpr, D: tl.constexpr, C: tl.constexpr, R: tl.constexpr,
+        IS_ROCM: tl.constexpr,
     ):
         """One program per (chunk, part, head). Parts 0-2 (q | k | v): the causal conv + SiLU
         of the head's channels, stored bf16 (like the reference's) head-major in
@@ -347,7 +388,7 @@ if _HAS_TRITON:
                 x4 = tl.load(proj + row_t * stride_proj + ch[None, :], mask=live, other=0.0)
                 x4 = x4.to(tl.float32)
                 acc = w0 * x1 + w1 * x2 + w2 * x3 + w3 * x4
-                tl.store(out + row_t * D, (acc * _sigmoid(acc)).to(tl.bfloat16), mask=live)
+                tl.store(out + row_t * D, (acc * _sigmoid(acc, IS_ROCM)).to(tl.bfloat16), mask=live)
                 x1, x2, x3 = x2, x3, x4
         else:
             n, c, pos, valid, tok = _chunk_rows(chunks, starts, lens, ic, C)
@@ -357,13 +398,13 @@ if _HAS_TRITON:
             fb = tl.load(f_b + (h * D + d)[:, None] * D + d[None, :])
             g = tl.dot(f_a, tl.trans(fb)).to(tl.bfloat16).to(tl.float32)
             g = g + tl.load(dt_bias + h * D + d)[None, :]
-            g = lower_bound * _sigmoid(tl.exp(tl.load(a_log + h)) * g)
+            g = lower_bound * _sigmoid(tl.exp(tl.load(a_log + h)) * g, IS_ROCM)
             G = tl.cumsum(tl.where(vmask, g, 0.0), axis=0) * 1.4426950408889634
             base = h * T + tok
             tl.store(g_s + base[:, None] * D + d[None, :], G, mask=vmask)
             last = tl.arange(0, C)[:, None] == C - 1
             tl.store(glast_s + (ic * H + h) * D + d, tl.sum(tl.where(last, G, 0.0), 0))
-            beta = _sigmoid(tl.load(row + 3 * P + h, mask=valid, other=0.0).to(tl.float32))
+            beta = _sigmoid(tl.load(row + 3 * P + h, mask=valid, other=0.0).to(tl.float32), IS_ROCM)
             tl.store(beta_s + base, beta.to(tl.bfloat16).to(tl.float32), mask=valid)
 
     @triton.jit
@@ -543,7 +584,8 @@ if _HAS_TRITON:
 
     @triton.jit(do_not_specialize=["T"])
     def _kda_out_norm_kernel(o_in, proj, stride_proj, g_b, norm_w, out, T, norm_eps,
-                             H: tl.constexpr, D: tl.constexpr, BT: tl.constexpr):
+                             H: tl.constexpr, D: tl.constexpr, BT: tl.constexpr,
+                             IS_ROCM: tl.constexpr):
         """Output gate g_b(g_a) and the gated RMSNorm over each head, for BT tokens."""
         rows = tl.program_id(0) * BT + tl.arange(0, BT)
         h = tl.program_id(1)
@@ -556,7 +598,7 @@ if _HAS_TRITON:
         gb = tl.load(g_b + (h * D + d)[:, None] * D + d[None, :])
         gate = tl.dot(g_a, tl.trans(gb)).to(tl.bfloat16).to(tl.float32)
         y = o * tl.rsqrt(tl.sum(o * o, 1) / D + norm_eps)[:, None]
-        y = y * tl.load(norm_w + d).to(tl.float32)[None, :] * _sigmoid(gate)
+        y = y * tl.load(norm_w + d).to(tl.float32)[None, :] * _sigmoid(gate, IS_ROCM)
         tl.store(out + rows[:, None] * P + h * D + d[None, :], y.to(out.dtype.element_ty), mask=valid)
 
 
@@ -584,11 +626,12 @@ def kda_prefill(proj, conv_pool, conv_w, f_b, g_b, dt_bias, a_log, norm_w, state
     g_s = torch.empty(H, T, D, dtype=torch.float32, device=dev)
     glast_s = torch.empty(varlen.num_chunks, H, D, dtype=torch.float32, device=dev)
     beta_s = torch.empty(H, T, dtype=torch.float32, device=dev)
+    is_rocm = current_platform.is_rocm()
     _kda_conv_kernel[(varlen.num_chunks, 4, H)](
         proj, proj.stride(0), conv_pool, conv_pool.stride(0), conv_w, f_b, dt_bias, a_log,
         varlen.starts, varlen.lens, varlen.slots, varlen.chunks,
         qkv_s, g_s, glast_s, beta_s, T, float(lower_bound),
-        H=H, D=D, C=C, R=min(cfg.conv_groups, C), num_warps=cfg.conv_warps,
+        H=H, D=D, C=C, R=min(cfg.conv_groups, C), IS_ROCM=is_rocm, num_warps=cfg.conv_warps,
     )
     w_s, u_s, qg_s, kg_s = (torch.empty(H, T, D, dtype=dt, device=dev) for _ in range(4))
     aqk_s = torch.empty(H, T, C, dtype=dt, device=dev)
@@ -607,12 +650,14 @@ def kda_prefill(proj, conv_pool, conv_w, f_b, g_b, dt_bias, a_log, norm_w, state
         proj, proj.stride(0), conv_pool, conv_pool.stride(0), o,
         varlen.starts, varlen.lens, varlen.slots, varlen.chunk_offsets,
         varlen.snap_off if snap else varlen.lens, varlen.snap_slot if snap else varlen.lens, T,
-        H=H, D=D, C=C, BV=bv, PREC=cfg.scan_prec, STAGES=cfg.scan_stages, SNAP=snap,
+        H=H, D=D, C=C, BV=bv, PREC=cfg.scan_prec,
+        STAGES=cfg.scan_stages or _scan_stages(dev, chunk=C, head_dim=D, bv=bv, elem_bytes=dt.itemsize),
+        SNAP=snap,
         num_warps=cfg.scan_warps,
     )
     _kda_out_norm_kernel[(triton.cdiv(T, 64), H)](
         o, proj, proj.stride(0), g_b, norm_w, out, T, float(norm_eps),
-        H=H, D=D, BT=64, num_warps=4,
+        H=H, D=D, BT=64, IS_ROCM=is_rocm, num_warps=4,
     )
     return out
 
@@ -790,7 +835,7 @@ def kda_verify(proj, gpre, conv_pool, conv_w, g_b, dt_bias, a_log, norm_w, state
         )
         _kda_out_norm_kernel[(triton.cdiv(rows, 64), H)](
             o, proj, proj.stride(0), g_b, norm_w, out, rows, float(norm_eps),
-            H=H, D=D, BT=64, num_warps=4,
+            H=H, D=D, BT=64, IS_ROCM=current_platform.is_rocm(), num_warps=4,
         )
     return out
 

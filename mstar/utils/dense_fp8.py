@@ -23,7 +23,7 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 
-from mstar.kernels import Impl, KernelOp, register
+from mstar.kernels import Impl, KernelOp, max_fp8_stages, register
 from mstar.kernels.registry import on_reset, row_bounds
 from mstar.platforms import current_platform
 from mstar.utils.fp8_block import FP8_DTYPE
@@ -365,6 +365,7 @@ def _w8a16(x, w, s, block_size, glu, cfg=None):
     N = w.shape[0] // 2 if glu else w.shape[0]
     bo, bi = block_size
     cfg = dict(cfg or _w8a16_tiles(M, N, K, glu, block_size))
+    cfg["STAGES"] = min(cfg["STAGES"], max_fp8_stages(x.device))
     bn, bk, split, dot = cfg.pop("BN"), cfg.pop("BK"), cfg.pop("SPLIT"), cfg.pop("DOT", True)
     sb = min(bk, bi)  # each dot stays inside one scale block
     assert bk % sb == 0 and bi % sb == 0 and K % (split * bk) == 0 and bo % bn == 0
