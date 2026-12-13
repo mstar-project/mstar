@@ -382,6 +382,12 @@ def test_keep_mapping_applies_only_to_matching_format(caplog):
     assert "linear_keep_bf16" not in caplog.text
 
 
+@pytest.mark.parametrize("dtype", ["bf16", "mxfp8", "nvfp4", "fp8_rowwise"])
+def test_keep_patterns_are_checked_even_for_inactive_formats(dtype):
+    with pytest.raises(ValueError, match="fp8_rowwise.*typo.*names none"):
+        select_linears(_Block(), dtype, _DECLARED, keep={"fp8_rowwise": ["typo"]})
+
+
 def test_keep_list_validation():
     with pytest.raises(ValueError, match="is a list of module-name patterns"):
         check_linear_keep("single_blocks.*")
@@ -397,6 +403,8 @@ def test_keep_list_validation():
         check_linear_keep({"mxfp8": "plain"})
     with pytest.raises(ValueError, match="is a list of module-name patterns"):
         check_linear_keep({"mxfp8": [3]})
+    with pytest.raises(ValueError, match="is a list of module-name patterns"):
+        check_linear_keep({"mxfp8": None})
     with pytest.raises(ValueError, match="'nothing.here' names none of its candidate linears"):
         select_linears(_Block(), "mxfp8", _DECLARED, keep=("nothing.here",))
     with pytest.raises(ValueError, match="'nothing.here' names none of its candidate linears"):

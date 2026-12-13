@@ -1,4 +1,4 @@
-"""``linear_dtype: fp8_rowwise``: the platform's e4m3 format, per-row quantisation, the GEMM op's
+"""``linear_dtype: fp8_rowwise``: the platform's e4m3 format, per-row quantisation, the host
 reference, the format on ``QuantLinear``, and the shipped FLUX.2 klein config keep-lists."""
 
 from __future__ import annotations
@@ -13,10 +13,8 @@ import yaml
 from torch import nn
 
 from mstar import platforms
-from mstar.kernels import fp8_gemm
-from mstar.kernels.fp8_gemm import FP8_ROWWISE_MM, quantize_rows
 from mstar.model.components.block_scaled import Mxfp8Format, Nvfp4Format
-from mstar.model.components.fp8_rowwise import Fp8RowwiseFormat
+from mstar.model.components.fp8_rowwise import FP8_ROWWISE, Fp8RowwiseFormat, quantize_rows
 from mstar.model.components.linear import FusedColumnLinear
 from mstar.model.components.quant_linear import (
     LINEAR_DTYPES,
@@ -87,51 +85,26 @@ def test_unavailable_reason_guards_non_cuda_devices_without_calling_arch(monkeyp
 
     monkeypatch.setattr(platforms, "resolve_platform", _ExplodingArchRocm)
     for dev in (torch.device("cpu"), torch.device("meta")):
-        reason = fp8_gemm.unavailable_reason(dev)
+        reason = FP8_ROWWISE.unavailable_reason(dev)
         assert reason is not None and "GPU device" in reason
 
 
-def test_the_gemm_checks_platform_and_caches_per_device(monkeypatch):
-    cuda0 = torch.device("cuda:0")
-    fp8_gemm.clear_capability_cache()
-    try:
-        monkeypatch.setattr(platforms, "resolve_platform", lambda: _Cuda((8, 9)))
-        with pytest.raises(RuntimeError, match="sm_90 or newer"):
-            fp8_gemm._scaled_mm(cuda0)
-
-        monkeypatch.setattr(platforms, "resolve_platform", lambda: _Rocm("gfx90a"))
-        with pytest.raises(RuntimeError, match="no rowwise fp8 GEMM"):
-            fp8_gemm._scaled_mm(cuda0)
-
-        # once checked on a device index, repeated calls reuse the module-level cache without
-        # re-querying or mutating the Platform object
-        calls = 0
-
-        class _CountingHopper(_Cuda):
-            def has_rowwise_fp8_gemm(self, device=None) -> bool:
-                nonlocal calls
-                calls += 1
-                return super().has_rowwise_fp8_gemm(device)
-
-        platform = _CountingHopper((9, 0))
-        before_dict = set(platform.__dict__)
-        monkeypatch.setattr(platforms, "resolve_platform", lambda: platform)
-        fn1 = fp8_gemm._scaled_mm(cuda0)
-        fn2 = fp8_gemm._scaled_mm(cuda0)
-        assert fn1 is fn2 is fp8_gemm._run_scaled_mm
-        assert calls == 1
-        assert set(platform.__dict__) == before_dict
-
-        # non-cuda devices never hit the cuda device cache
-        with pytest.raises(RuntimeError, match="GPU device"):
-            fp8_gemm._scaled_mm(torch.device("cpu"))
-
-        # clearing the module cache forces a fresh capability check
-        fp8_gemm.clear_capability_cache()
-        assert fp8_gemm._scaled_mm(cuda0) is fp8_gemm._run_scaled_mm
-        assert calls == 2
-    finally:
-        fp8_gemm.clear_capability_cache()
+@pytest.mark.parametrize(("platform", "expected"), [
+    (_Rocm("gfx942"), None),
+    (_Rocm("gfx950"), None),
+    (_Rocm("gfx90a"), "no rowwise fp8 GEMM"),
+    (_Cuda((9, 0)), None),
+    (_Cuda((8, 9)), "sm_90 or newer"),
+    (_Cuda((8, 0)), "no rowwise fp8 GEMM"),
+    (CpuPlatform(), "no rowwise fp8 GEMM"),
+])
+def test_unavailable_reason_reflects_platform_capability(monkeypatch, platform, expected):
+    monkeypatch.setattr(platforms, "resolve_platform", lambda: platform)
+    reason = FP8_ROWWISE.unavailable_reason(torch.device("cuda:0"))
+    if expected is None:
+        assert reason is None
+    else:
+        assert reason is not None and expected in reason
 
 
 @pytest.mark.parametrize("fp8", FP8_DTYPES, ids=str)
@@ -150,11 +123,12 @@ def test_quantize_rows_maps_each_rows_largest_value_to_the_format_max(fp8):
     assert torch.all(((back - t).abs() <= t.abs() * 2 ** -4)[normal])
 
 
-def test_the_ops_reference_is_the_dequantised_product():
+def test_the_host_reference_is_the_dequantised_product():
     torch.manual_seed(0)
-    xq, x_scale = quantize_rows(torch.randn(48, 64), torch.float8_e4m3fnuz)
+    x = torch.randn(48, 64, dtype=torch.bfloat16)
+    xq, x_scale = quantize_rows(x, torch.float8_e4m3fnuz)
     wq, w_scale = quantize_rows(torch.randn(32, 64), torch.float8_e4m3fnuz)
-    out = FP8_ROWWISE_MM(xq, x_scale, wq, w_scale.T.contiguous(), torch.bfloat16)
+    out = FP8_ROWWISE.linear(x, wq, w_scale.T.contiguous())
     expected = (xq.float() * x_scale) @ (wq.float() * w_scale).T
     assert out.dtype == torch.bfloat16 and out.shape == (48, 32)
     torch.testing.assert_close(out, expected.to(torch.bfloat16), rtol=0, atol=0)
@@ -170,11 +144,11 @@ def test_fp8_rowwise_is_a_registered_linear_format():
             check_linear_dtype(bad)
 
 
-def test_without_an_fp8_gemm_the_format_says_why(monkeypatch):
-    monkeypatch.setattr(platforms, "resolve_platform", lambda: _Rocm("gfx90a"))
-    assert "rocm gfx90a has no rowwise fp8 GEMM" in linear_format("fp8_rowwise").unavailable_reason(
-        torch.device("cuda:0")
-    )
+def test_an_amd_device_with_fp8_but_no_rowwise_gemm_reports_its_own_architecture(monkeypatch):
+    platform = _Rocm("gfx942")
+    monkeypatch.setattr(platform, "has_rowwise_fp8_gemm", lambda device: False)
+    monkeypatch.setattr(platforms, "resolve_platform", lambda: platform)
+    assert FP8_ROWWISE.unavailable_reason(torch.device("cuda:0")) == "rocm gfx942 has no rowwise fp8 GEMM"
 
 
 @pytest.mark.parametrize("bias", [False, True])
@@ -208,7 +182,7 @@ def test_a_linear_the_gemm_cannot_take_is_refused(on_gfx942):
         QuantLinear.from_linear(nn.Linear(32, 40).to(torch.bfloat16), linear_format("fp8_rowwise"))
 
 
-def test_an_fp8_rowwise_quant_linear_is_one_op_under_dynamo(on_gfx942):
+def test_fp8_rowwise_compiles_fullgraph(on_gfx942):
     torch.manual_seed(0)
     quantized = QuantLinear.from_linear(nn.Linear(64, 32).to(torch.bfloat16), linear_format("fp8_rowwise"))
     x = torch.randn(3, 64).to(torch.bfloat16)
@@ -348,12 +322,14 @@ gpu = pytest.mark.skipif(not _has_gpu_rowwise_fp8(), reason="needs a GPU with ro
 
 
 @gpu
-def test_a_compiled_fp8_rowwise_linear_replays_in_a_graph():
+def test_a_compiled_fp8_rowwise_linear_replays_in_a_graph(monkeypatch):
     torch.manual_seed(0)
     linear = nn.Linear(1024, 3072, bias=True, device="cuda", dtype=torch.bfloat16)
     quantized = QuantLinear.from_linear(linear, linear_format("fp8_rowwise"))
     x = torch.randn(2, 300, 1024, device="cuda", dtype=torch.bfloat16)
-    eager = quantized(x)
+    with monkeypatch.context() as eager_mode:
+        eager_mode.setattr(torch, "compile", lambda *a, **kw: pytest.fail("eager FP8 called torch.compile"))
+        eager = quantized(x)
     assert _rel(eager, F.linear(x, linear.weight, linear.bias)) < 0.05
     compiled = torch.compile(quantized, fullgraph=True, dynamic=False)
     out = compiled(x)

@@ -2,8 +2,8 @@
 
 Three pieces, each declared once:
 
-- a format (``LinearFormat``) owns its weight quantization, its activation quantization and its GEMM, as one
-  ``mstar::<format>_linear`` op with a fake implementation, so a compiled forward sees one opaque node per linear;
+- a format (``LinearFormat``) owns its weight quantization, activation quantization and GEMM, expressed as
+  native PyTorch operations or a custom op with a fake implementation;
   ``fp8_rowwise.py`` declares ``fp8_rowwise``, ``block_scaled.py`` ``mxfp8`` and ``nvfp4``;
 - a linear kind says whether it takes a format (``quant_capability``), as ``lora_capability`` does for LoRA:
   ``nn.Linear`` and ``FusedColumnLinear`` do, and a kind that can't says why, so a declared linear is never skipped
@@ -107,9 +107,7 @@ def _known_formats() -> tuple[str, ...]:
     return tuple(dict.fromkeys((*_FORMAT_MODULES, *_FORMATS)))
 
 
-def _check_keep_patterns(keep: Sequence[str] | None, knob: str) -> tuple[str, ...]:
-    if keep is None:
-        return ()
+def _check_keep_patterns(keep: Sequence[str], knob: str) -> tuple[str, ...]:
     if isinstance(keep, str | bytes) or not isinstance(keep, Sequence) or not all(
         isinstance(p, str) for p in keep
     ):
@@ -135,12 +133,6 @@ def check_linear_keep(
             parsed[fmt_name] = _check_keep_patterns(patterns, f"{knob}[{fmt_name!r}]")
         return parsed
     return _check_keep_patterns(keep, knob)
-
-
-def _resolve_keep(keep: tuple[str, ...] | dict[str, tuple[str, ...]], linear_dtype: str) -> tuple[str, ...]:
-    if isinstance(keep, Mapping):
-        return keep.get(linear_dtype, ())
-    return keep
 
 
 @dataclass(frozen=True)
@@ -325,13 +317,21 @@ def select_linears(
         if quant_capability(child) is not None:
             linears[name] = child
     candidates = [name for name in linears if declaration.selected(name)]
-    active_keep = _resolve_keep(parsed_keep, linear_dtype)
-    for pattern in active_keep:
-        kept = [name for name in candidates if matches(name, pattern)]
-        if not kept:
-            raise ValueError(f"{what}: linear_keep_bf16 entry {pattern!r} names none of its candidate linears")
-        if linear_dtype != BF16:
-            logger.info("%s: linear_keep_bf16 %r keeps %d linears bf16: %s", what, pattern, len(kept), ", ".join(kept))
+    # Validate every format at startup, even on a deployment using the bf16 default.
+    by_format = parsed_keep if isinstance(parsed_keep, dict) else {linear_dtype: parsed_keep}
+    for fmt_name, patterns in by_format.items():
+        for pattern in patterns:
+            kept = [name for name in candidates if matches(name, pattern)]
+            if not kept:
+                key = f"[{fmt_name!r}]" if isinstance(parsed_keep, dict) else ""
+                raise ValueError(
+                    f"{what}: linear_keep_bf16{key} entry {pattern!r} names none of its candidate linears"
+                )
+            if fmt_name == linear_dtype and linear_dtype != BF16:
+                logger.info(
+                    "%s: linear_keep_bf16 %r keeps %d linears bf16: %s", what, pattern, len(kept), ", ".join(kept),
+                )
+    active_keep = by_format.get(linear_dtype, ())
     if linear_dtype == BF16:
         return LinearSelection(None, ())
     fmt = linear_format(linear_dtype)
