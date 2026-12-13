@@ -870,28 +870,24 @@ def test_rocm_num_xcds_falls_back_to_cu_count_when_kfd_unreadable(monkeypatch, t
     assert CudaPlatform().num_xcds(0) == 1
 
 
-def test_hipblaslt_stack_and_reset_cache(monkeypatch, caplog):
-    assert CudaPlatform().hipblaslt_stack() is None
+def test_hipblaslt_stack_tracks_libraries_loaded_after_first_probe(monkeypatch, caplog):
+    monkeypatch.setattr(torch.version, "hip", None)
+    assert interface.hipblaslt_stack() is None
     monkeypatch.setattr(torch.version, "hip", "7.2+rocm")
-    rocm = RocmPlatform()
 
     monkeypatch.setattr(interface, "loaded_rocm_libraries", lambda prefix: frozenset())
-    assert rocm.hipblaslt_stack() == "hip-7.2_rocm"
+    assert interface.hipblaslt_stack() == "hip-7.2_rocm"
 
-    # cached until reset_cache() is called (e.g. after AITER maps libhipblaslt)
     monkeypatch.setattr(
         interface, "loaded_rocm_libraries", lambda prefix: frozenset({Path("/opt/lib/libhipblaslt.so.1")}),
     )
-    assert rocm.hipblaslt_stack() == "hip-7.2_rocm"
-    rocm.reset_cache()
-    assert rocm.hipblaslt_stack() == "hip-7.2_rocm-libhipblaslt.so.1"
+    assert interface.hipblaslt_stack() == "hip-7.2_rocm-libhipblaslt.so.1"
 
     # multiple mapped copies warn and return None
-    rocm.reset_cache()
     monkeypatch.setattr(
         interface, "loaded_rocm_libraries",
         lambda prefix: frozenset({Path("/a/libhipblaslt.so.1"), Path("/b/libhipblaslt.so.1")}),
     )
     with caplog.at_level("WARNING", logger="mstar.platforms.interface"):
-        assert rocm.hipblaslt_stack() is None
+        assert interface.hipblaslt_stack() is None
     assert "multiple libhipblaslt libraries mapped" in caplog.text

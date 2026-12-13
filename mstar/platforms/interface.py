@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import subprocess
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import TypeVar
@@ -18,7 +19,6 @@ from mstar.platforms.ptxas import blackwell_ptxas_env
 
 logger = logging.getLogger(__name__)
 _T = TypeVar("_T")
-_UNSET = object()
 
 BF16_HEADER_FLAG = "-include hip/hip_bf16.h"
 
@@ -123,12 +123,6 @@ class Platform:
     def num_xcds(self, device=None) -> int:
         """Number of Accelerator Complex Dies (XCDs) visible on this device (1 off multi-XCD AMD GPUs)."""
         return 1
-
-    def hipblaslt_stack(self) -> str | None:
-        """Loaded HIP + ``libhipblaslt`` identifier for guarding tuned hipBLASLt
-        solution indices; None off ROCm or when multiple ``libhipblaslt`` copies
-        are mapped in this process."""
-        return None
 
     def supports_external_capture_events(self) -> bool:
         """Whether an accelerator graph can record an externally created event
@@ -320,7 +314,7 @@ def _query_cuda_max_shared_mem(idx: int | None) -> int | None:
                 0 if idx is None else idx,
             )["max_shared_mem"]
         )
-    except (ImportError, AttributeError, KeyError, RuntimeError, TypeError):
+    except (ImportError, AttributeError, KeyError, RuntimeError, TypeError, OSError, subprocess.SubprocessError):
         pass
     try:
         props = torch.cuda.get_device_properties(idx)
@@ -464,6 +458,22 @@ def _kfd_num_xcds(address: str | None, nodes: Path | None = None) -> int | None:
     return None
 
 
+def hipblaslt_stack() -> str | None:
+    """Identity for tuned ROCm solution IDs. A later import can map another copy."""
+    hip = torch.version.hip
+    if not hip:
+        return None
+    paths = loaded_rocm_libraries("libhipblaslt.so")
+    if len(paths) > 1:
+        logger.warning(
+            "multiple libhipblaslt libraries mapped (%s); skipping tuned hipBLASLt solutions",
+            ", ".join(sorted(str(p) for p in paths)),
+        )
+        return None
+    suffix = f"-{next(iter(paths)).name}" if paths else ""
+    return f"hip-{hip}{suffix}".replace("+", "_")
+
+
 class RocmPlatform(Platform):
     name = "rocm"
 
@@ -513,10 +523,10 @@ class RocmPlatform(Platform):
     def _query_num_xcds(self, idx: int | None) -> int | None:
         if idx is not None and (xcds := _kfd_num_xcds(self.pci_address(idx))) is not None:
             return xcds
-        arch = self.arch(idx)
-        if arch is None:
-            return None
         try:
+            arch = self.arch(idx)
+            if arch is None:
+                return None
             cus = int(torch.cuda.get_device_properties(idx).multi_processor_count)
         except (AssertionError, AttributeError, RuntimeError):
             return None
@@ -531,34 +541,6 @@ class RocmPlatform(Platform):
             self, "num_xcds", device, self._query_num_xcds, cache_none=False,
         )
         return 1 if xcds is None else xcds
-
-    def hipblaslt_stack(self) -> str | None:
-        cached = self.__dict__.get("_hipblaslt_stack", _UNSET)
-        if cached is not _UNSET:
-            return cached  # type: ignore[return-value]
-        hip = torch.version.hip
-        if not hip:
-            self.__dict__["_hipblaslt_stack"] = None
-            return None
-        paths = loaded_rocm_libraries("libhipblaslt.so")
-        if len(paths) > 1:
-            logger.warning(
-                "multiple libhipblaslt libraries mapped (%s); skipping tuned hipBLASLt solutions",
-                ", ".join(sorted(str(p) for p in paths)),
-            )
-            self.__dict__["_hipblaslt_stack"] = None
-            return None
-        if paths:
-            soname = next(iter(paths)).name
-            tag = f"hip-{hip}-{soname}".replace("+", "_")
-        else:
-            tag = f"hip-{hip}".replace("+", "_")
-        self.__dict__["_hipblaslt_stack"] = tag
-        return tag
-
-    def reset_cache(self) -> None:
-        super().reset_cache()
-        self.__dict__.pop("_hipblaslt_stack", None)
 
     def supports_external_capture_events(self) -> bool:
         return False

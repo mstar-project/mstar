@@ -19,8 +19,8 @@ logger = logging.getLogger(__name__)
 def with_inductor_overrides(
     fn: Callable[..., Any],
     num_tokens: int | None = None,
-    rows: int | None = None,
     *,
+    rows: int | None = None,
     is_packed: bool = False,
 ) -> Callable[..., Any]:
     """Wrap ``fn``, a ``torch.compile``'d callable, so it runs under the
