@@ -326,7 +326,18 @@ def test_the_position_resample_matches_interpolate(grid):
     assert torch.allclose(ours, torch.cat(refs), atol=1e-6)
 
 
-def test_expand_video_pads_writes_a_triple_per_group(processor):
+def test_expand_video_pads_writes_a_triple_per_group():
+    # Check the per-video text passed to the processor without a tokenizer or a pixel pass.
+    def replace(texts, *, videos_replacements):
+        (text,) = texts
+        first, *tails = text.split("<|video_pad|>")
+        pairs = zip(videos_replacements, tails, strict=True)
+        return [first + "".join(replacement + tail for replacement, tail in pairs)], {}
+
+    processor = SimpleNamespace(
+        video_token="<|video_pad|>", vision_start_token="<|vision_start|>",
+        vision_end_token="<|vision_end|>", get_text_with_replacements=replace,
+    )
     text = "a<|video_pad|>b<|video_pad|>c"
     out = expand_video_pads(text, processor, [[0.25, 1.5], [3.0]])
     assert out == (

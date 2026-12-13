@@ -110,7 +110,7 @@ metrics = [
 # if the server's should stay lean.
 eval = [
     "aiohttp",
-    "av",
+    "av>=19",
     "datasets",
     "huggingface-hub",
     "matplotlib",
