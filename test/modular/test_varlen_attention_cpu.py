@@ -14,32 +14,33 @@ from mstar.platforms import CpuPlatform, CudaPlatform, RocmPlatform
 
 
 @pytest.fixture(autouse=True)
-def _reset_varlen_dispatch():
-    va._varlen_attention.reset()
-    aiter_ragged.aiter_varlen_unavailable_reason.cache_clear()
+def _drop_flashinfer_slots():
     yield
+    # wrappers built over a fake flashinfer module
     fi_ragged._eager_slots.cache_clear()
     fi_ragged._eager_workspace.cache_clear()
-    va._varlen_attention.reset()
-    aiter_ragged.aiter_varlen_unavailable_reason.cache_clear()
 
 
-@pytest.mark.parametrize(("platform", "package", "symbol", "kernel"), [
-    (RocmPlatform, "aiter", "flash_attn_varlen_func", va.varlen_attention),
-    (CudaPlatform, "flashinfer", "BatchPrefillWithRaggedKVCacheWrapper", fi_ragged.flashinfer_varlen_attention),
-    (CpuPlatform, "flashinfer", "BatchPrefillWithRaggedKVCacheWrapper", None),
+def _aiter_probe(monkeypatch, reason: str | None) -> None:
+    """Answer AITER's probe, so a fake ``aiter`` module never reaches the real
+    probe's process-wide cache."""
+    monkeypatch.setattr(aiter_ragged, "aiter_varlen_unavailable_reason", lambda: reason)
+
+
+@pytest.mark.parametrize(("platform", "kernel"), [
+    (RocmPlatform, va.varlen_attention),
+    (CudaPlatform, fi_ragged.flashinfer_varlen_attention),
+    (CpuPlatform, None),
 ])
 @pytest.mark.parametrize("state", ["ok", "missing", "broken_import"])
-def test_varlen_kernel_requires_platform_and_import(monkeypatch, platform, package, symbol, kernel, state):
+def test_varlen_kernel_requires_platform_and_import(monkeypatch, platform, kernel, state):
     monkeypatch.setattr("mstar.platforms.resolve_platform", platform)
-    module = types.ModuleType(package)
+    _aiter_probe(monkeypatch, None if state == "ok" else f"ImportError: {state}")
+    module = types.ModuleType("flashinfer")
     if state == "ok":
-        setattr(module, symbol, lambda *a, **k: None)
-    monkeypatch.setitem(sys.modules, package, None if state == "missing" else module)
-
-    expected = kernel if state == "ok" else None
-    assert va.varlen_attention_available() is (expected is not None)
-    assert va.varlen_attention_kernel() is expected
+        module.BatchPrefillWithRaggedKVCacheWrapper = object
+    monkeypatch.setitem(sys.modules, "flashinfer", None if state == "missing" else module)
+    assert va.varlen_attention_kernel() is (kernel if state == "ok" else None)
 
 
 @pytest.mark.parametrize("kernel", [va.varlen_attention, fi_ragged.flashinfer_varlen_attention])
@@ -225,12 +226,17 @@ def test_bagel_vit_batched_host_layout(vit_flashinfer):
 
 @pytest.mark.parametrize("platform", [CudaPlatform, RocmPlatform])
 @pytest.mark.parametrize("flash_attn", [False, True])
-def test_bagel_vit_gpu_fp32_uses_sdpa(monkeypatch, platform, flash_attn):
+@pytest.mark.parametrize(("dtype", "head_dim", "step"), [
+    (torch.float32, 72, 1),
+    (torch.bfloat16, 264, 1),  # above the kernels' 256
+    (torch.bfloat16, 72, 2),  # non-unit last stride
+], ids=["fp32", "head_dim", "stride"])
+def test_bagel_vit_unsupported_kernel_inputs_use_sdpa(monkeypatch, platform, flash_attn, dtype, head_dim, step):
     from mstar.model.bagel.components import vit_encoder
     from mstar.model.bagel.config import BagelViTConfig
 
     def unsupported(*args, **kwargs):
-        pytest.fail("fp32 reached a half-precision kernel")
+        pytest.fail("the input reached a kernel that does not take it")
 
     monkeypatch.setattr("mstar.platforms.resolve_platform", platform)
     monkeypatch.setattr(vit_encoder, "_FLASH_ATTN_AVAILABLE", flash_attn)
@@ -238,10 +244,10 @@ def test_bagel_vit_gpu_fp32_uses_sdpa(monkeypatch, platform, flash_attn):
     monkeypatch.setattr(vit_encoder, "varlen_attention_kernel", lambda: unsupported)
     cfg = BagelViTConfig(hidden_size=288, num_attention_heads=4, num_hidden_layers=1)
     attn = vit_encoder.BagelViTAttention(cfg, layer=0)
-    q = torch.randn(5, 4, 72, dtype=torch.float32).as_subclass(_CudaTensor)
+    q = torch.randn(5, 4, head_dim * step, dtype=dtype)[..., ::step].as_subclass(_CudaTensor)
     cu = torch.tensor([0, 2, 5], dtype=torch.int32)
     out = attn.attend(q, q, q, cu, 3)
-    assert out.dtype == torch.float32
+    assert out.dtype == dtype
     assert torch.equal(out, vit_encoder._sdpa_varlen(q, q, q, cu, False, None))
 
 
@@ -276,6 +282,7 @@ def test_bagel_vit_attend_dispatches_to_varlen_op_or_sdpa(monkeypatch):
     fake_aiter.flash_attn_varlen_func = fake_aiter_fn
     monkeypatch.setitem(sys.modules, "aiter", fake_aiter)
     monkeypatch.setattr("mstar.platforms.resolve_platform", RocmPlatform)
+    _aiter_probe(monkeypatch, None)
 
     out = attn.attend(q, k, v, cu, max_seqlen=3, causal=False, scale=0.125)
     assert torch.equal(out, sentinel)
@@ -283,8 +290,7 @@ def test_bagel_vit_attend_dispatches_to_varlen_op_or_sdpa(monkeypatch):
 
     # Unavailable (broken AITER on ROCm): falls back cleanly to _sdpa_varlen
     va._varlen_attention.reset()
-    aiter_ragged.aiter_varlen_unavailable_reason.cache_clear()
-    monkeypatch.setitem(sys.modules, "aiter", types.ModuleType("aiter"))
+    _aiter_probe(monkeypatch, "ImportError: cannot import name 'flash_attn_varlen_func'")
 
     sdpa_out = attn.attend(q, k, v, cu, max_seqlen=3, causal=False, scale=0.125)
     expected = vit_encoder._sdpa_varlen(q_cpu, k_cpu, v_cpu, cu, causal=False, scale=0.125)
@@ -318,6 +324,7 @@ def test_bagel_vit_attend_cpu_tensors_use_sdpa_on_rocm(monkeypatch):
     fake_aiter.flash_attn_varlen_func = fake_aiter_fn
     monkeypatch.setitem(sys.modules, "aiter", fake_aiter)
     monkeypatch.setattr("mstar.platforms.resolve_platform", RocmPlatform)
+    _aiter_probe(monkeypatch, None)
 
     sdpa_calls = []
     orig_sdpa = vit_encoder._sdpa_varlen
@@ -343,3 +350,135 @@ def test_bagel_vit_attend_cpu_tensors_use_sdpa_on_rocm(monkeypatch):
     assert torch.equal(gpu_out, sentinel)
     assert kernel_calls == [True]
     assert sdpa_calls == [False]
+
+
+LENGTHS = [1, 7, 30, 12]  # unequal, with a one-token image
+
+
+def _packed(dtype, lengths=LENGTHS, heads=4, head_dim=72):
+    torch.manual_seed(0)
+    return [torch.randn(sum(lengths), heads, head_dim, dtype=dtype) for _ in range(3)]
+
+
+def _host_cu(lengths):
+    return torch.tensor([0, *lengths]).cumsum(0, dtype=torch.int32)
+
+
+def _meta_cu(lengths):
+    """Device offsets whose shape is known but whose values can't be read back."""
+    return torch.empty(len(lengths) + 1, dtype=torch.int32, device="meta")
+
+
+def _per_image_reference(q, k, v, lengths, scale):
+    outs = []
+    for qi, ki, vi in zip(q.split(lengths), k.split(lengths), v.split(lengths), strict=True):
+        qi, ki, vi = (t.double().transpose(0, 1) for t in (qi, ki, vi))
+        s = qi.shape[-1] ** -0.5 if scale is None else scale
+        weights = torch.softmax(qi @ ki.transpose(1, 2) * s, dim=-1)
+        outs.append((weights @ vi).transpose(0, 1))
+    return torch.cat(outs).to(q.dtype)
+
+
+@pytest.fixture
+def sdpa_calls(monkeypatch):
+    """Query length and mask shape of each SDPA call in BAGEL's ViT."""
+    from mstar.model.bagel.components import vit_encoder
+
+    calls = []
+    real = vit_encoder.scaled_dot_product_attention
+
+    def spy(q, k, v, attn_mask=None, **kwargs):
+        calls.append((q.shape[-2], None if attn_mask is None else tuple(attn_mask.shape)))
+        return real(q, k, v, attn_mask=attn_mask, **kwargs)
+
+    monkeypatch.setattr(vit_encoder, "scaled_dot_product_attention", spy)
+    return calls
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("scale", [None, 0.2])
+def test_sdpa_varlen_splits_unequal_images_by_host_layout(sdpa_calls, dtype, scale):
+    from mstar.model.bagel.components.vit_encoder import _sdpa_varlen
+
+    q, k, v = _packed(dtype)
+    host_cu = _host_cu(LENGTHS)
+    out = _sdpa_varlen(q, k, v, _meta_cu(LENGTHS), False, scale, cu_seqlens_cpu=host_cu)
+    assert sdpa_calls == [(n, None) for n in LENGTHS]
+    assert out.dtype == dtype and out.is_contiguous()
+    tol = {} if dtype == torch.float32 else {"atol": 2e-2, "rtol": 2e-2}
+    torch.testing.assert_close(out, _per_image_reference(q, k, v, LENGTHS, scale), **tol)
+    # the block-diagonal mask it replaces
+    torch.testing.assert_close(out, _sdpa_varlen(q, k, v, host_cu, False, scale), **tol)
+
+
+def test_sdpa_varlen_keeps_images_apart():
+    from mstar.model.bagel.components.vit_encoder import _sdpa_varlen
+
+    q, k, v = _packed(torch.float32)
+    host_cu = _host_cu(LENGTHS)
+    before = _sdpa_varlen(q, k, v, host_cu, False, None, cu_seqlens_cpu=host_cu)
+    lo, hi = sum(LENGTHS[:2]), sum(LENGTHS[:3])
+    for t in (q, k, v):
+        t[lo:hi] = torch.randn_like(t[lo:hi])
+    after = _sdpa_varlen(q, k, v, host_cu, False, None, cu_seqlens_cpu=host_cu)
+    assert torch.equal(before[:lo], after[:lo]) and torch.equal(before[hi:], after[hi:])
+    assert not torch.allclose(before[lo:hi], after[lo:hi])
+
+
+@pytest.mark.parametrize("platform", [CudaPlatform, RocmPlatform])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_bagel_vit_fallback_splits_packed_gpu_images(monkeypatch, sdpa_calls, platform, dtype):
+    """Without a varlen kernel, or for fp32, packed GPU images run SDPA per
+    image from the host layout and never read the device offsets."""
+    from mstar.model.bagel.components import vit_encoder
+    from mstar.model.bagel.config import BagelViTConfig
+
+    monkeypatch.setattr("mstar.platforms.resolve_platform", platform)
+    monkeypatch.setattr(vit_encoder, "_FLASH_ATTN_AVAILABLE", False)
+    monkeypatch.setitem(sys.modules, "flashinfer", None)
+    _aiter_probe(monkeypatch, "ImportError: No module named 'aiter'")
+    cfg = BagelViTConfig(hidden_size=288, num_attention_heads=4, num_hidden_layers=1)
+    attn = vit_encoder.BagelViTAttention(cfg, layer=0)
+    q, k, v = (t.as_subclass(_CudaTensor) for t in _packed(dtype))
+    host_cu = _host_cu(LENGTHS)
+    out = attn.attend(q, k, v, _meta_cu(LENGTHS), max(LENGTHS), scale=0.2, cu_seqlens_cpu=host_cu)
+    assert sdpa_calls == [(n, None) for n in LENGTHS]
+    assert torch.equal(out, vit_encoder._sdpa_varlen(q, k, v, host_cu, False, 0.2, cu_seqlens_cpu=host_cu))
+
+
+@torch.inference_mode()
+def test_bagel_vit_batched_unequal_images_match_each_alone(sdpa_calls):
+    from mstar.model.bagel.components.vit_encoder import BagelVisionModel
+    from mstar.model.bagel.config import BagelViTConfig
+    from mstar.model.bagel.submodules import ViTEncoderSubmodule
+    from mstar.model.submodule_base import ModelInputsFromEngine, NodeInputs
+
+    torch.manual_seed(0)
+    # BAGEL drops the last SigLIP layer, leaving two here.
+    cfg = BagelViTConfig(
+        hidden_size=64, num_attention_heads=2, intermediate_size=64, num_hidden_layers=3, patch_size=2, image_size=8,
+    )
+    vit = BagelVisionModel(cfg)
+    vit.vision_model.embeddings.convert_conv2d_to_linear(cfg)
+    sub = ViTEncoderSubmodule(vit, torch.nn.Identity(), torch.nn.Embedding(16, 64), 2, 4)
+    rids, lengths = ["a", "b", "c"], [3, 16, 7]
+    images = [(torch.randn(n, 12), torch.randperm(16)[:n]) for n in lengths]
+    engine = ModelInputsFromEngine(request_ids=rids, per_request_info={})
+    batch = sub.preprocess("prefill_vit", engine, [
+        NodeInputs(
+            tensor_inputs={"packed_pixel_values": pixels, "packed_position_ids": positions},
+            kwargs={"_num_tokens_per_image_cpu": [len(positions)]},
+        )
+        for pixels, positions in images
+    ])
+    batched = sub.forward_batched("prefill_vit", engine, **batch)
+    assert sdpa_calls == [(n, None) for n in lengths] * 2
+
+    for rid, (pixels, positions) in zip(rids, images, strict=True):
+        n = len(positions)
+        alone = sub.forward(
+            "prefill_vit", ModelInputsFromEngine(request_ids=[rid], per_request_info={}),
+            packed_pixel_values=pixels, packed_position_ids=positions,
+            cu_seqlens=torch.tensor([0, n], dtype=torch.int32), max_seqlen=n,
+        )
+        torch.testing.assert_close(batched[rid]["img_emb"][0], alone["img_emb"][0])

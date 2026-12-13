@@ -29,8 +29,9 @@ def varlen_attention(
     causal: bool = False,
     softmax_scale: float | None = None,
 ) -> torch.Tensor:
-    """Same contract as ``flash_attn_varlen_func``, with ``q`` ``[Tq, Hq, D]``
-    and ``k``/``v`` ``[Tk, Hk, D]``. Causal masks are aligned bottom-right."""
+    """AITER's ``flash_attn_varlen_func`` as an op Dynamo can trace, ROCm only.
+    ``q`` is ``[Tq, Hq, D]`` and ``k``/``v`` ``[Tk, Hk, D]``. Causal masks are
+    aligned bottom-right."""
     from aiter import flash_attn_varlen_func
 
     out = flash_attn_varlen_func(
@@ -82,12 +83,9 @@ _varlen_attention = PlatformDispatch("mstar::varlen_attention", cuda=_cuda, rocm
 
 
 def varlen_attention_kernel() -> Callable[..., torch.Tensor] | None:
-    """Return the platform kernel or None. Pass CPU offsets to FlashInfer to
-    avoid a layout readback per call, and device offsets to AITER."""
+    """Return the platform kernel or None. Both kernels take fp16/bf16 with
+    head_dim <= 256 and a unit last stride, and the caller checks this. Pass CPU
+    offsets to FlashInfer to avoid a layout readback per call, and device
+    offsets to AITER."""
     kernel = _varlen_attention.resolve()
     return None if kernel is _unavailable else kernel
-
-
-def varlen_attention_available() -> bool:
-    """True if this platform has a varlen attention kernel."""
-    return varlen_attention_kernel() is not None

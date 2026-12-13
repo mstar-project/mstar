@@ -650,8 +650,8 @@ class ViTEncoderSubmodule(NodeSubmodule):
         cu_lens_cpu = [0]
         for n in per_image_lens:
             cu_lens_cpu.append(cu_lens_cpu[-1] + n)
-        # Keep the host layout for FlashInfer. A tensor lets Dynamo trace
-        # encode without guarding on each offset in the list.
+        # Keep the host layout for FlashInfer and the SDPA fallback. A tensor
+        # lets Dynamo trace encode without guarding on each offset in the list.
         cu_seqlens_cpu = torch.tensor(
             cu_lens_cpu, dtype=torch.int32, device="cpu", pin_memory=packed_pixel_values.is_cuda,
         )

@@ -42,7 +42,7 @@ late is sent later as a ``chunk`` (modality ``late``) on the socket's
 ``notice`` route, its ``tag`` echoed in the metadata.
 
 A ``windows`` request is one operation on a transcription upload's
-``WindowPlanner`` (``serving_transcriptions``), kept here under the frontend's
+``WindowPlanner`` (``audio_windows``), kept here under the frontend's
 ``plan`` id: ``plan`` makes it (and decodes an upload that will be windowed),
 ``fixed``, ``at`` and ``cut`` cut windows, and ``close`` deletes the upload
 and its windows, with no reply. The model's own loader decodes the upload,
@@ -50,10 +50,9 @@ which no Rust decoder matches.
 
 A ``metrics`` request carries the frontend's cumulative refusal counts as
 three parallel lists (route template, status, count), which the API server
-exports as ``mstar_http_refusals_total``. The reply is what ``GET /metrics``
-serves on the Python frontend: the text rendered from ``APIServer.metrics``
-with its ``content_type`` in ``metadata``, or empty ``metadata`` when metrics
-are off (a 404; the counts are then ignored).
+exports as ``mstar_http_refusals_total``. The reply is the text rendered from
+``APIServer.metrics`` with its ``content_type`` in ``metadata``, or empty
+``metadata`` when metrics are off (a 404; the counts are then ignored).
 
 ``chunks`` carries many submissions' chunks as parallel lists, in order:
 the API server's message thread hands the bridge every chunk it drained in
@@ -85,11 +84,11 @@ only, one map of ``PromptPart``'s fields per part. The bridge mesh lives in
 its own socket dir (private to the frontend/bridge pair), so entity names
 never collide with the conductor/worker mesh.
 
-``mstar-serve`` runs the ``mstar-server`` binary + this loop in place of
-``uvicorn.run`` (unless ``--python-frontend``). Everything else in the process
-(preprocess worker, conductor spawn, tensor transport) is identical. The
-frontend enforces the API key (``--api-key`` / ``MSTAR_API_KEY``) itself; the
-bridge socket is private to the pair.
+``mstar-serve`` runs the ``mstar-server`` binary + this loop. Everything else
+in the process (preprocess worker, conductor spawn, tensor transport) is
+independent of the frontend. The frontend enforces the API key
+(``--api-key`` / ``MSTAR_API_KEY``) itself; the bridge socket is private to the
+pair.
 """
 
 from __future__ import annotations
@@ -596,8 +595,7 @@ class RustFrontendBridge:
         except Exception as e:  # noqa: BLE001 — one bad request must not kill the loop
             status = getattr(e, "status_code", None)
             if isinstance(status, int):
-                # An HTTPException (not imported: this bridge runs without
-                # fastapi), e.g. the 409 for a rid still in flight.
+                # An APIError, e.g. the 409 for a rid still in flight.
                 detail = getattr(e, "detail", e)
                 logger.warning("submit %s refused (%d): %s", rid, status, detail)
                 self._refuse(rid, sub, str(detail), status)
@@ -698,7 +696,7 @@ class RustFrontendBridge:
 
         async def answer() -> None:
             try:
-                from mstar.api_server.openai.serving_speech import list_voices
+                from mstar.api_server.openai.voices import list_voices
 
                 voices = await asyncio.to_thread(list_voices, self.server)
                 if voices is not None:
@@ -795,18 +793,17 @@ class RustFrontendBridge:
 
     def _count_tokens(self, msg: dict) -> None:
         """``/v1/messages/count_tokens``: the tokens the model renders the
-        submission's prompt to, counted as the Python route counts them
-        (``serving_messages.prompt_tokens``, on its counting threads); or the
-        error the Python route answered (``exception_status_text``)."""
-        from mstar.api_server.openai import serving_messages
+        submission's prompt to, counted as ``token_counting.prompt_tokens``
+        does on its counting threads, or answered with ``exception_status_text``."""
+        from mstar.api_server.openai import token_counting
 
         reply = {"t": "count_tokens", "rid": msg.get("rid"), "sub": msg.get("sub"), "data": b"", "metadata": {}}
 
         async def run() -> None:
             try:
                 parts = msg.get("prompt_parts")
-                n = await serving_messages.on_counting_threads(
-                    serving_messages.prompt_tokens, self.server.model, msg.get("text"),
+                n = await token_counting.on_counting_threads(
+                    token_counting.prompt_tokens, self.server.model, msg.get("text"),
                     list(msg.get("input_modalities") or []), list(msg.get("output_modalities") or ["text"]),
                     [PromptPart(**p) for p in parts] if parts else None, dict(msg.get("model_kwargs") or {}))
                 reply["metadata"] = {"input_tokens": n}
@@ -847,10 +844,9 @@ class RustFrontendBridge:
 
     def _windows(self, msg: dict) -> None:
         """One operation on a transcription upload's ``WindowPlanner``, off this
-        loop since it decodes and writes. A failure is answered as the Python
-        route answers it: its status and message (an ``HTTPException``'s, or
-        ``client_error_text``'s), and the exception's type for a stream's
-        ``transcription failed (<type>)``."""
+        loop since it decodes and writes. A failure is answered with its status
+        and message (an ``APIError``'s, or ``client_error_text``'s), and the
+        exception's type for a stream's ``transcription failed (<type>)``."""
         try:
             op = WindowOp(msg.get("op"))
         except ValueError:
@@ -859,10 +855,9 @@ class RustFrontendBridge:
         reply = {"t": "windows", "rid": msg.get("rid"), "sub": msg.get("sub"), "data": b"", "metadata": {}}
 
         async def run() -> None:
-            from fastapi import HTTPException
-
             from mstar.api_server import media_io
-            from mstar.api_server.openai import serving_transcriptions as st
+            from mstar.api_server.errors import APIError
+            from mstar.api_server.openai import audio_windows as aw
 
             if op is WindowOp.CLOSE:
                 planner = self._planners.pop(plan, None)
@@ -880,12 +875,12 @@ class RustFrontendBridge:
                     if not self._in_uploads(path):
                         raise RuntimeError(f"upload {path} is outside the upload directory")
                     planner = await asyncio.to_thread(
-                        st.WindowPlanner, str(path), msg["max_seconds"], Path(self.server.upload_dir),
+                        aw.WindowPlanner, str(path), msg["max_seconds"], Path(self.server.upload_dir),
                         balanced=bool(msg["balanced"]), search_seconds=msg["search_seconds"],
                         frame_seconds=msg["frame_seconds"], whole_seconds=msg["whole_seconds"],
                     )
                     self._planners[plan] = planner
-                    windows = await self._prepare(planner, plan, st, media_io)
+                    windows = await self._prepare(planner, plan, aw, media_io)
                 else:
                     planner = self._planners[plan]
                     if op is WindowOp.FIXED:
@@ -899,39 +894,38 @@ class RustFrontendBridge:
                     "windows": [{"path": w.path, "offset": w.offset, "duration": w.duration} for w in windows],
                 }
             except Exception as exc:  # noqa: BLE001 — the request fails, the bridge goes on
-                status, detail = getattr(exc, "status_code", None), getattr(exc, "detail", None)
-                if isinstance(status, int) and detail is not None:
-                    message = str(detail)
+                is_http = isinstance(exc, APIError)
+                if is_http:
+                    status, message = exc.status_code, str(exc.detail)
                 else:
                     message, _ = client_error_text(
                         exc, "/v1/audio/transcriptions request failed", log=logger, type_name=False)
-                    if not isinstance(status, int):
-                        status = 400 if isinstance(exc, (ValueError, TypeError)) else 500
+                    status = 400 if isinstance(exc, (ValueError, TypeError)) else 500
                 reply["metadata"] = {"error": {
                     "status": status, "message": message,
-                    "http": isinstance(exc, HTTPException), "type": type(exc).__name__,
+                    "http": is_http, "type": type(exc).__name__,
                 }}
             self._send(reply)
 
         self.loop.create_task(run())
 
-    async def _prepare(self, planner, plan, st, media_io) -> list:
+    async def _prepare(self, planner, plan, aw, media_io) -> list:
         """``create_transcription``'s checks on a new upload: past the cap by its
         header, then decoded when it will be windowed; a refusal deletes it."""
-        from fastapi import HTTPException
+        from mstar.api_server.errors import APIError
 
         def refuse(status: int, detail: str):
             self._planners.pop(plan, None)
             planner.cleanup()
-            return HTTPException(status_code=status, detail=detail)
+            return APIError(status_code=status, detail=detail)
 
-        if planner.duration is not None and planner.duration > st.MAX_DURATION_SECONDS:
-            raise refuse(413, f"audio is {planner.duration:.0f} s; the limit is {st.MAX_DURATION_SECONDS} s")
+        if planner.duration is not None and planner.duration > aw.MAX_DURATION_SECONDS:
+            raise refuse(413, f"audio is {planner.duration:.0f} s; the limit is {aw.MAX_DURATION_SECONDS} s")
         try:
             if planner.decodes:
                 await asyncio.to_thread(planner.prepare)
         except media_io.AudioTooLongError:
-            raise refuse(413, f"audio is longer than the {st.MAX_DURATION_SECONDS} s limit") from None
+            raise refuse(413, f"audio is longer than the {aw.MAX_DURATION_SECONDS} s limit") from None
         except ValueError as exc:
             raise refuse(400, str(exc)) from None
         except BaseException:
@@ -1003,12 +997,11 @@ class RustFrontendBridge:
                                      msg.get("t"))
 
     def run(self, frontend: subprocess.Popen | None = None) -> None:
-        """Blocking serve loop (the ``uvicorn.run`` replacement). The first
-        SIGINT or SIGTERM goes on to ``frontend`` (mstar-server), and the loop
-        keeps relaying tokens while it drains its in-flight requests, as
-        uvicorn does on a graceful shutdown; its exit then stops the loop
-        (``_stop_with`` in ``entrypoint.py``). A second signal, or one with no
-        frontend running, stops the loop at once."""
+        """Blocking serve loop. The first SIGINT or SIGTERM goes on to
+        ``frontend`` (mstar-server), and the loop keeps relaying tokens while
+        it drains its in-flight requests on a graceful shutdown; its exit then
+        stops the loop (``_stop_with`` in ``entrypoint.py``). A second signal,
+        or one with no frontend running, stops the loop at once."""
         # with the message thread: tokens pass from it to this loop. The Rust
         # process is already running, so it keeps the process mask. Test doubles
         # stand in for the server without the pin.

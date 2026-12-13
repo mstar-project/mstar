@@ -33,12 +33,23 @@ except ImportError:
     _FLASH_ATTN_AVAILABLE = False
 
 
+# What flash-attn, FlashInfer and AITER all take. Other inputs run SDPA.
+_KERNEL_DTYPES = (torch.float16, torch.bfloat16)
+_KERNEL_MAX_HEAD_DIM = 256
+
+
+def _kernel_supports(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> bool:
+    return (
+        q.dtype == k.dtype == v.dtype
+        and q.dtype in _KERNEL_DTYPES
+        and q.shape[-1] <= _KERNEL_MAX_HEAD_DIM
+        and all(t.stride(-1) == 1 for t in (q, k, v))
+    )
+
+
 @functools.cache
 def _warn_sdpa_fallback() -> None:
-    logger.warning(
-        "No varlen kernel available for packed BagelViT images. "
-        "Using torch SDPA with a block-diagonal mask."
-    )
+    logger.warning("No varlen attention kernel for packed BagelViT images; falling back to torch SDPA.")
 
 
 def _sdpa_varlen(
@@ -48,19 +59,23 @@ def _sdpa_varlen(
     cu_seqlens: torch.Tensor,
     causal: bool,
     scale: float | None,
+    cu_seqlens_cpu: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    # q/k/v: (total_seq_len, num_heads, head_dim). Build a block-diagonal mask
-    # so packed images don't attend across boundaries, then run SDPA.
-    total_len, num_heads, head_dim = q.shape
-    if cu_seqlens.numel() == 2 and not causal:
-        # One image (the unbatched ViT path, when flash-attn is not installed): nothing to
-        # isolate, and without a mask SDPA can take its flash / cuDNN kernels instead of the
-        # masked memory-efficient one.
-        out = scaled_dot_product_attention(
-            q.transpose(0, 1).unsqueeze(0), k.transpose(0, 1).unsqueeze(0),
-            v.transpose(0, 1).unsqueeze(0), scale=scale,
-        )
-        return out.squeeze(0).transpose(0, 1).contiguous()
+    # q/k/v: (total_seq_len, num_heads, head_dim)
+    total_len = q.shape[0]
+    if not causal and (cu_seqlens_cpu is not None or cu_seqlens.numel() == 2):
+        # One image at a time, as Inkling's ViT does: no quadratic mask, no readback of
+        # the device offsets, and without a mask SDPA can take its flash / cuDNN kernels.
+        lengths = [total_len] if cu_seqlens_cpu is None else cu_seqlens_cpu.diff().tolist()
+        parts = []
+        for qi, ki, vi in zip(q.split(lengths), k.split(lengths), v.split(lengths), strict=True):
+            # fused CUDA SDPA wants a batch dimension even for one image
+            out = scaled_dot_product_attention(
+                qi.transpose(0, 1)[None], ki.transpose(0, 1)[None], vi.transpose(0, 1)[None], scale=scale,
+            )
+            parts.append(out[0].transpose(0, 1))
+        return torch.cat(parts)
+    # A block-diagonal mask keeps packed images from attending across boundaries.
     seg_ids = torch.zeros(total_len, dtype=torch.int32, device=q.device)
     seg_ids[cu_seqlens[1:-1].long()] = 1
     seg_ids = torch.cumsum(seg_ids, dim=0)
@@ -221,9 +236,13 @@ class BagelViTAttention(nn.Module):
         scale: float | None = None,
         cu_seqlens_cpu: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Eager attention within each image, preferring flash-attn where supported."""
-        if not (q.dtype == k.dtype == v.dtype and q.dtype in (torch.float16, torch.bfloat16)):
-            return _sdpa_varlen(q, k, v, cu_seqlens, causal=causal, scale=scale)
+        """Eager attention within each image, preferring flash-attn where supported.
+
+        ``cu_seqlens_cpu``, the host copy of ``cu_seqlens``, lets FlashInfer and
+        the SDPA fallback lay out packed images without reading the device back.
+        """
+        if not _kernel_supports(q, k, v):
+            return _sdpa_varlen(q, k, v, cu_seqlens, causal, scale, cu_seqlens_cpu)
         if _FLASH_ATTN_AVAILABLE:
             return flash_attn_varlen_func(
                 q, k, v,
@@ -247,7 +266,7 @@ class BagelViTAttention(nn.Module):
                 )
         if cu_seqlens.numel() > 2:
             _warn_sdpa_fallback()
-        return _sdpa_varlen(q, k, v, cu_seqlens, causal=causal, scale=scale)
+        return _sdpa_varlen(q, k, v, cu_seqlens, causal, scale, cu_seqlens_cpu)
 
     def forward(
         self,
@@ -286,8 +305,8 @@ class BagelViTAttention(nn.Module):
 
         if use_ragged:
             # The only path a capture can hold: flash-attn's varlen entry point is not reliably capturable, and the
-            # SDPA fallback builds its mask from data. The layout is in the plan the piecewise runner makes outside the
-            # graph, so ``cu_seqlens`` goes unread.
+            # SDPA fallback splits or masks by the layout it is given. The layout is in the plan the piecewise runner
+            # makes outside the graph, so ``cu_seqlens`` goes unread.
             self.state.add(self.layer, k=k, v=v)
             attn_output = self.state.read(self.layer, q)
         else:

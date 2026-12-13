@@ -681,8 +681,8 @@ fn resolve_message(st: &AppState, surface: Surface) -> Result<&'static dyn OpenA
         format!("Model '{}' has no OpenAI-compatible adapter; use POST /generate", st.model_name)
     } else {
         format!(
-            "Model '{}' has an OpenAI adapter ({}) the Rust frontend does not serve; \
-             use POST /generate, or serve with --python-frontend",
+            "Model '{}' has an OpenAI adapter ({}) mstar-server does not serve; \
+             use POST /generate",
             st.model_name, st.python_adapter
         )
     };
@@ -3024,7 +3024,8 @@ mod tests {
     }
 
     /// A chat body's text is looked through for an integer past 64 bits only
-    /// for an adapter that reads it, which of the registered ones is GLM's.
+    /// for an adapter that reads it, which of the registered ones are GLM's
+    /// and Inkling's.
     #[tokio::test]
     async fn a_chat_body_is_scanned_for_a_wide_integer_only_for_an_adapter_that_reads_it() {
         const BODY: &str = r#"{"messages": [{"role": "user", "content": "hi"}], "tools": [{"n": 18446744073709551616}]}"#;
@@ -3032,7 +3033,8 @@ mod tests {
         assert_eq!(found, None, "no adapter");
         for (name, adapter) in adapters::ADAPTERS {
             let found = chat_body(chat_request(BODY), &state(None), Some(*adapter)).await.unwrap().wide_integer;
-            let want = (*name == "GlmChatAdapter").then(|| "18446744073709551616".to_string());
+            let want = matches!(*name, "GlmChatAdapter" | "InklingChatAdapter")
+                .then(|| "18446744073709551616".to_string());
             assert_eq!(found, want, "{name}");
         }
     }
