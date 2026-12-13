@@ -330,7 +330,15 @@ class _UnifiedPlans:
     _eager_images: dict
     _stager: PinnedStager
     _graph_planned: set[tuple[BucketKey, int]]
+    _host_planned_walks: set[str]
     _pad_cols: int
+
+    def _require_host_pages(self, step: "CapturedResidentStep", pool: str) -> None:
+        # A host plan cannot refresh a row's lengths or pages between replays.
+        step.host_planned = True
+        step.host_pages.add(pool)
+        self._graph_planned.discard((step.bucket, step.slot))
+        self._host_planned_walks.add(step.bucket.graph_walk)
 
     def _gather_resident_staged(
         self, staged: _Staged, step: "CapturedResidentStep", pool: str, span: int,
@@ -429,6 +437,7 @@ class AiterPagedAttentionManager(_UnifiedPlans, AttentionManager):
         # captured staged views per (bucket, slot, label) for resident gather
         self._cg_staged: dict[CGSlotKey, _Staged] = {}
         self._graph_planned: set[tuple[BucketKey, int]] = set()
+        self._host_planned_walks: set[str] = set()
         # cached per graph walk: whether every capture on the walk can repeat
         self._repeat_walks: dict[str, bool] = {}
 
@@ -454,9 +463,9 @@ class AiterPagedAttentionManager(_UnifiedPlans, AttentionManager):
         return "AITER verify has not been validated for asynchronous lag-2 plan-ahead"
 
     def max_repeats(self, step, ctx) -> int:
-        if not step.causal or step.verify:
-            return 1
         walk = ctx.graph_walk
+        if not step.causal or step.verify or walk in self._host_planned_walks:
+            return 1
         allowed = self._repeat_walks.get(walk)
         if allowed is None:
             kinds = [kind for key, kind in self._cg_kinds.items() if key.bucket.graph_walk == walk]
@@ -471,8 +480,8 @@ class AiterPagedAttentionManager(_UnifiedPlans, AttentionManager):
         key = CGSlotKey(bucket=step.bucket, slot=step.slot, label=stream.label)
         staged = self._cg_staged.get(key)
         if staged is None or stream.reads or staged.seqused_k.shape[0] != step.slots.shape[0]:
-            step.host_planned = True
-            step.host_pages.add(pool)
+            self._require_host_pages(step, pool)
+            self._repeat_walks.pop(step.bucket.graph_walk, None)
             return
         self._gather_resident_staged(staged, step, pool, stream.span)
 
@@ -716,9 +725,7 @@ class AiterCrossManager(_UnifiedPlans, CrossAttentionManager):
             if query.span == 1 and staged is not None and staged.seqused_k.shape[0] == step.slots.shape[0]:
                 self._gather_resident_staged(staged, step, pool, span=0)
                 return
-        step.host_planned = True
-        step.host_pages.add(pool)
-        self._host_planned_walks.add(step.bucket.graph_walk)
+        self._require_host_pages(step, pool)
 
     @property
     def supports_preplan(self):
