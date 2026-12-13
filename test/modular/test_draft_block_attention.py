@@ -36,6 +36,7 @@ from mstar.engine.resources.attn.config import (
 from mstar.engine.resources.attn.fa3_paged import FA3PagedWrapper, fa3_paged_unavailable_reason
 from mstar.engine.resources.attn.flashinfer import FlashInferManager
 from mstar.engine.resources.kv.config import PagedKVConfig
+from mstar.engine.resources.kv.format import PlainKV
 from mstar.engine.resources.kv.plan import KVPlanOutput, KVPlanOutputs, SequenceView, build_paged_indptrs
 from mstar.engine.state import Array, ArrayStep, Attend, Bidirectional, DraftBlock, KVEntry, Read
 from mstar.engine.state.adapters import StateSetup, _resolve, build_handle, build_specs, state_steps
@@ -279,7 +280,8 @@ def test_the_manager_s_plan_attends_as_the_mask_says(
     info = dataclasses.replace(kv_info(config), device=device)
     verifying = {} if verify is None else dict(verify_span=span, verify_backend=VerifyBackend.parse(verify))
     manager = AttentionManager.build(attention_spec(hide_last=hidden, **verifying), info)
-    manager.bind_dependencies({"kv": SimpleNamespace(placement=None)})
+    kv = SimpleNamespace(placement=None, kv_cache=SimpleNamespace(format=PlainKV(torch.bfloat16)))
+    manager.bind_dependencies({"kv": kv})
     views = [SequenceView(i, "main", pages_of[i], length=n + span, to_compute=span) for i, n in enumerate(stored)]
     ctx = StepContext(request_ids=tuple(range(len(stored))), graph_walk="decode", slot=0, capture=False)
     ctx.plan_results["kv"] = KVPlanOutputs({"main": KVPlanOutput(build_paged_indptrs(views, page), views)})

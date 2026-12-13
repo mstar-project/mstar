@@ -17,6 +17,7 @@ import torch
 
 from mstar.engine.resources.attn.config import SP_EXCHANGES
 from mstar.engine.resources.kv.config import Span
+from mstar.engine.resources.kv.format import PLAIN_FORMATS, KVFormatName, require_formats
 from mstar.engine.resources.position.config import LongRoPE
 from mstar.engine.resources.step import Segment
 
@@ -964,19 +965,21 @@ class Layout:
 
 @dataclass(frozen=True, kw_only=True)
 class PagedFormat:
-    """A storage format a state op can address, by the dtypes and devices its kernel takes."""
+    """A page layout a state op's kernel can address, for pools in the KV formats ``kv_formats`` names and on the
+    devices ``devices`` names."""
 
-    dtypes: frozenset[torch.dtype] | None = None    # None: any
-    devices: frozenset[str] | None = None           # None: any
+    kv_formats: frozenset[KVFormatName] = frozenset(PLAIN_FORMATS)
+    devices: frozenset[str] | None = None    # None: any
 
     def __post_init__(self):
-        for name in ("dtypes", "devices"):
-            if getattr(self, name) is not None:
-                object.__setattr__(self, name, frozenset(getattr(self, name)))
+        where = f"{type(self).__name__}.kv_formats"
+        object.__setattr__(self, "kv_formats", require_formats(self.kv_formats, where))
+        if self.devices is not None:
+            object.__setattr__(self, "devices", frozenset(self.devices))
 
-    def matches(self, dtype: torch.dtype, device: str) -> bool:
-        """Whether the kernel takes pages of ``dtype`` on a device of type ``device``."""
-        return (self.dtypes is None or dtype in self.dtypes) and (self.devices is None or device in self.devices)
+    def matches(self, name: KVFormatName, device: str) -> bool:
+        """Whether the kernel takes pages in the format ``name`` on a device of type ``device``."""
+        return name in self.kv_formats and (self.devices is None or device in self.devices)
 
 
 class PagedNHD(PagedFormat):
@@ -989,14 +992,23 @@ class PagedLatent(PagedFormat):
 
     rope_table: bool = False    # the kernel rotates with the table of the array's `Rope`, which must declare one
 
+    def __post_init__(self):
+        super().__post_init__()
+        if quantized := self.kv_formats - PLAIN_FORMATS.keys():
+            raise ValueError(f"PagedLatent.kv_formats names {sorted(map(str, quantized))}, and a latent target carries "
+                             "no scales to write them with")
+
 
 class PagedNHDTarget(NamedTuple):
-    """Where a state op writes this step's entries on one layer of a `PagedNHD` array."""
+    """Where a state op writes this step's entries on one layer of a `PagedNHD` array. On a pool stored in a
+    quantized format the kernel divides each KV head's entries by the layer's scales before it stores them."""
 
     cache: torch.Tensor
     page_of_token: torch.Tensor
     slot_of_token: torch.Tensor
     count: int    # tokens to write
+    k_scale: torch.Tensor | None    # (KV heads,) fp32, None on a plain pool
+    v_scale: torch.Tensor | None
 
 
 class PagedLatentTarget(NamedTuple):

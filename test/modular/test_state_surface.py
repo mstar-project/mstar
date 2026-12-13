@@ -11,6 +11,7 @@ from __future__ import annotations
 import inspect
 import sys
 from collections.abc import Mapping
+from enum import Enum
 
 sys.path.insert(0, ".")
 
@@ -35,6 +36,11 @@ _CALLS = {
     "mamba2", "openable", "position", "positions", "rope", "sample", "scatter", "settle", "split_range", "verify",
 }
 # Each public name's parameters as ``[name, kind, default]``. A dataclass's parameters are its fields.
+# a frozenset of `KVFormatName` members, as `_default` renders one
+_PLAIN_FORMATS = (
+    "frozenset({KVFormatName.BFLOAT16, KVFormatName.FLOAT16, KVFormatName.FLOAT32, KVFormatName.FLOAT64})"
+)
+
 SNAPSHOT = {
     "Array": [
         ["name", "POSITIONAL_OR_KEYWORD", None],
@@ -118,6 +124,13 @@ SNAPSHOT = {
         ["head_dim", "KEYWORD_ONLY", None],
         ["dtype", "KEYWORD_ONLY", 'None'],
     ],
+    "KVFormatName": [
+        ["FLOAT16", "MEMBER", "'float16'"],
+        ["BFLOAT16", "MEMBER", "'bfloat16'"],
+        ["FLOAT32", "MEMBER", "'float32'"],
+        ["FLOAT64", "MEMBER", "'float64'"],
+        ["FP8_E4M3FN", "MEMBER", "'fp8_e4m3fn'"],
+    ],
     "KeptWindow": [
         ["sink", "POSITIONAL_OR_KEYWORD", None],
         ["window", "KEYWORD_ONLY", None],
@@ -163,11 +176,11 @@ SNAPSHOT = {
         ["max_position_embeddings", "POSITIONAL_OR_KEYWORD", None],
     ],
     "PagedFormat": [
-        ["dtypes", "KEYWORD_ONLY", 'None'],
+        ["kv_formats", "KEYWORD_ONLY", _PLAIN_FORMATS],
         ["devices", "KEYWORD_ONLY", 'None'],
     ],
     "PagedLatent": [
-        ["dtypes", "KEYWORD_ONLY", 'None'],
+        ["kv_formats", "KEYWORD_ONLY", _PLAIN_FORMATS],
         ["devices", "KEYWORD_ONLY", 'None'],
         ["rope_table", "KEYWORD_ONLY", 'False'],
     ],
@@ -179,7 +192,7 @@ SNAPSHOT = {
         ["rope_table", "POSITIONAL_OR_KEYWORD", None],
     ],
     "PagedNHD": [
-        ["dtypes", "KEYWORD_ONLY", 'None'],
+        ["kv_formats", "KEYWORD_ONLY", _PLAIN_FORMATS],
         ["devices", "KEYWORD_ONLY", 'None'],
     ],
     "PagedNHDTarget": [
@@ -187,6 +200,8 @@ SNAPSHOT = {
         ["page_of_token", "POSITIONAL_OR_KEYWORD", None],
         ["slot_of_token", "POSITIONAL_OR_KEYWORD", None],
         ["count", "POSITIONAL_OR_KEYWORD", None],
+        ["k_scale", "POSITIONAL_OR_KEYWORD", None],
+        ["v_scale", "POSITIONAL_OR_KEYWORD", None],
     ],
     "Positions": [
         ["rope", "KEYWORD_ONLY", 'None'],
@@ -450,16 +465,25 @@ HANDLE_SNAPSHOT = {
 def _default(parameter: inspect.Parameter) -> str | None:
     if parameter.default is inspect.Parameter.empty:
         return None
+    if isinstance(parameter.default, frozenset) and parameter.default:
+        # sorted, since a set iterates in an order that changes with each process's hash seed
+        return "frozenset({" + ", ".join(sorted(map(_member, parameter.default))) + "})"
     # the type of a mapping is engine-private, so renaming it isn't a change to the surface
     return repr(dict(parameter.default) if isinstance(parameter.default, Mapping) else parameter.default)
 
 
+def _member(value) -> str:
+    return f"{type(value).__name__}.{value.name}" if isinstance(value, Enum) else repr(value)
+
+
 def _surface() -> dict[str, list[list[str | None]]]:
     return {
-        name: [
-            [p.name, p.kind.name, _default(p)]
-            for p in inspect.signature(getattr(state, name)).parameters.values()
-        ]
+        name: (
+            # an enum's surface is its members
+            [[member.name, "MEMBER", repr(member.value)] for member in obj]
+            if isinstance(obj := getattr(state, name), type) and issubclass(obj, Enum)
+            else [[p.name, p.kind.name, _default(p)] for p in inspect.signature(obj).parameters.values()]
+        )
         for name in sorted(state.__all__)
     }
 
@@ -492,7 +516,7 @@ def test_set_start_equals_the_snapshot():
 
 def test_every_field_after_the_first_is_keyword_only():
     positional = {
-        name: [p[0] for p in params[1:] if p[1] != "KEYWORD_ONLY"]
+        name: [p[0] for p in params[1:] if p[1] not in ("KEYWORD_ONLY", "MEMBER")]
         for name, params in _surface().items() if name not in _POSITIONAL | _CALLS
     }
     assert not any(positional.values()), positional

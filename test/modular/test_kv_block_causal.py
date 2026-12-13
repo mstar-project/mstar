@@ -7,6 +7,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from mstar.engine.resources.attn import wrappers
 from mstar.engine.resources.attn.block_causal import (
     PagedBlockCausalWrapper,
     max_blocks,
@@ -47,6 +48,21 @@ def test_block_ceiling_counts_a_partial_block_per_row():
     assert max_blocks(12, 3, BLOCK) == 5
     # rows of 1, 1 and 10 tokens: 1 + 1 + 2 blocks
     assert sum(-(-n // BLOCK) for n in (1, 1, 10)) <= max_blocks(12, 3, BLOCK)
+
+
+def test_a_captured_wrapper_primes_its_plan_with_q_in_the_dtype_steps_plan_it_in(monkeypatch):
+    """The prime builds the FlashInfer module the captured steps run, so it plans q as they do, not as the pages store
+    it."""
+    planned = []
+
+    def init(self, **kwargs):
+        self.page_size, self.batch_size, self.max_total_tokens = PAGE, 2, 2 * BLOCK
+        self.accelerator_graph, self.kv_data_type = True, kwargs["kv_data_type"]
+
+    monkeypatch.setattr(wrappers.FlashInferPrefillWrapper, "__init__", init)
+    monkeypatch.setattr(wrappers.FlashInferPrefillWrapper, "plan", lambda self, *a, dtype, **kw: planned.append(dtype))
+    PagedBlockCausalWrapper(block_size=BLOCK, max_seq_len=32, q_data_type=torch.float16, kv_data_type=torch.bfloat16)
+    assert planned == [torch.float16], f"the prime planned q in {planned}, not the float16 steps plan it in"
 
 
 def test_the_spec_runs_on_flashinfer_only_and_needs_a_block():
@@ -125,7 +141,7 @@ def _wrapper(**overrides):
         block_size=BLOCK, max_seq_len=96,
         workspace_buffer=Workspace(torch.empty(64 << 20, dtype=torch.uint8, device=DEVICE), "test"),
         num_qo_heads=HEADS, num_kv_heads=HEADS, head_dim=HEAD_DIM, page_size=PAGE, device=DEVICE,
-        sm_scale=HEAD_DIM ** -0.5,
+        sm_scale=HEAD_DIM ** -0.5, q_data_type=DTYPE,
     )
     return PagedBlockCausalWrapper(**(kwargs | overrides))
 

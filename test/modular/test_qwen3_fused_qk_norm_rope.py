@@ -217,19 +217,28 @@ def test_rotary_table_variant_applies_the_multimodal_rotation(num_tokens, n_writ
 
 
 @needs_cuda
-def test_the_kv_write_op_passes_opcheck():
+@pytest.mark.parametrize("fp8", [False, True], ids=["bf16", "fp8"])
+def test_the_kv_write_op_passes_opcheck(fp8):
+    from mstar.platforms import current_platform
     from mstar.utils.attention import qk_norm_rope_kv_write
+
+    if fp8 and not current_platform.has_cuda_capability(8, 9):
+        pytest.skip("Triton casts to e4m3 from compute capability 8.9")
 
     def randn(*shape):
         return torch.randn(*shape, device="cuda", dtype=torch.bfloat16)
 
-    pages = torch.zeros(4, 2, 16, HKV, D, device="cuda", dtype=torch.bfloat16)
+    dtype = torch.float8_e4m3fn if fp8 else torch.bfloat16
+    pages = torch.zeros(4, 2, 16, HKV, D, device="cuda", dtype=dtype)
+    scales = (torch.rand(HKV, device="cuda") + 0.5, torch.rand(HKV, device="cuda") + 0.5) if fp8 else ()
+    every = ("test_schema", "test_autograd_registration", "test_faketensor", "test_aot_dispatch_dynamic")
+    # test_schema compares the pages with a multiply that torch has no e4m3 kernel for, and the bf16 case covers it
     torch.library.opcheck(qk_norm_rope_kv_write, (
         randn(3, HQ, D), randn(3, HKV, D), randn(3, HKV, D), randn(D), randn(D),
         torch.arange(3, device="cuda", dtype=torch.int32), pages,
         torch.zeros(3, device="cuda", dtype=torch.int32), torch.arange(3, device="cuda", dtype=torch.int32),
-        3, 1e-6, 1e-6, THETA,
-    ))
+        3, 1e-6, 1e-6, THETA, *scales,
+    ), test_utils=every[1:] if fp8 else every)
 
 
 def test_fused_norm_helpers_refuse_a_gemma_norm():

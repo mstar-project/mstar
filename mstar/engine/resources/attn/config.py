@@ -13,11 +13,13 @@ from typing import TYPE_CHECKING, Literal
 import torch
 
 from mstar.engine.resources.kv.config import KVConfig, KVLayout, PagedKVConfig
+from mstar.engine.resources.kv.format import PLAIN_FORMATS, KVFormatName
 from mstar.engine.resources.spec import CombinedSplit, NodeResourceSpec, parse_yaml_dtype
 from mstar.engine.resources.step import ResourceStep
 
 if TYPE_CHECKING:
     from mstar.engine.resources.base import Resource
+    from mstar.engine.resources.kv.format import KVFormatName
     from mstar.engine.resources.sequence_shard import SeqShardSpec
 
 logger = logging.getLogger(__name__)
@@ -151,6 +153,9 @@ class AttentionConfig:
             )
 
 
+# what FlashInfer's paged kernels read on fa2, with an fp8 pool's scales folded into q and the output
+_FA2_FORMATS = frozenset({*PLAIN_FORMATS, KVFormatName.FP8_E4M3FN})
+
 # how a split step's tokens reach an attention (`sequence_shard`); "kv_gather" is what one over
 # layers every SP rank stores whole takes wherever its node splits, never a deployment's choice
 SpExchange = Literal["none", "ulysses", "all_gather", "ring", "kv_gather"]
@@ -220,6 +225,32 @@ class AttentionSpec(NodeResourceSpec):
 
     def combined_splits(self) -> tuple[CombinedSplit, ...]:
         return self.config.splits
+
+    def kv_formats(self, key: str, pool: PagedKVConfig) -> frozenset[KVFormatName]:
+        return super().kv_formats(key, pool) if self._fp8_blockers(pool) else _FA2_FORMATS
+
+    def kv_format_refusals(self, pool: PagedKVConfig) -> list[str]:
+        return self._fp8_blockers(pool)
+
+    def _fp8_blockers(self, pool: PagedKVConfig) -> list[str]:
+        """The settings that keep this attention from reading ``pool`` in fp8, each as the refusal words it. A worker
+        picks dense's kernel by its device, and ``auto`` is FlashInfer on every host that writes e4m3, unless the
+        attention has a position bias or sinks. FlashInfer's ``auto`` plans fa2 over a quantized pool
+        (`FlashInferManager.bind_dependencies`)."""
+        cfg = self.config
+        return [why for why, blocks in (
+            (f"backend: {cfg.backend.value}, needs flashinfer or auto",
+             cfg.backend not in (AttnBackend.FLASHINFER, AttnBackend.AUTO)),
+            ("position_bias or sinks, which auto runs on rel_bias",
+             cfg.backend is AttnBackend.AUTO and (cfg.position_bias is not None or cfg.sinks)),
+            (f"flashinfer_backend: {cfg.flashinfer_backend}, needs fa2 or auto",
+             cfg.flashinfer_backend not in ("fa2", "auto")),
+            ("verify_backend: fa3, whose paged kernel reads 16-bit pages only",
+             cfg.verify_span > 1 and cfg.verify_backend is VerifyBackend.FA3),
+            ("context_parallel: true, whose attention doesn't fold the scales", pool.context_parallel),
+            (f"sliding_window: {cfg.sliding_window}, whose plans no GPU run has read fp8 pages through",
+             cfg.sliding_window is not None),
+        ) if blocks]
 
     @property
     def resource_class(self) -> "type[Resource]":
@@ -366,6 +397,10 @@ class CrossAttentionSpec(NodeResourceSpec):
             keys.add(self.config.query_kv_cache)
         return keys
 
+    def kv_formats(self, key: str, pool: PagedKVConfig) -> frozenset["KVFormatName"] | None:
+        # the decoder's pool gives the queries' packing alone, unless it holds the context too
+        return super().kv_formats(key, pool) if key == self.config.kv_cache else None
+
     @property
     def resource_class(self) -> "type[Resource]":
         from mstar.engine.resources.attn.cross import CrossAttentionManager
@@ -465,6 +500,9 @@ class BlockCausalAttentionSpec(AttentionSpec):
             f"block-causal attention {self.resource_key!r} takes no split steps, since its builder sets no sequence "
             f"shard, so node {node!r} can't split them: run it on TP ranks alone"
         ]
+
+    def _fp8_blockers(self, pool: PagedKVConfig) -> list[str]:
+        return ["no GPU run has read fp8 pages through block-causal plans"]
 
     @property
     def resource_class(self) -> "type[Resource]":

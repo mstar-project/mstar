@@ -41,6 +41,7 @@ from mstar.engine.resources.kv.config import (
     step_end,
 )
 from mstar.engine.resources.kv.cpu_page_pool import CPUPagePool, PageCopies
+from mstar.engine.resources.kv.format import KV_FORMATS, PlainKV
 from mstar.engine.resources.kv.host_writes import HostWrites
 from mstar.engine.resources.kv.keys import PageItem, fingerprint, page_items, page_key, page_names
 from mstar.engine.resources.kv.plan import (
@@ -89,6 +90,7 @@ if TYPE_CHECKING:
         ResidentPlanner,
         ResidentWrites,
     )
+    from mstar.engine.resources.spec import NodeResourceSpec
 
 logger = logging.getLogger(__name__)
 # each request's admission line, off unless `MSTAR_LOG_REQUESTS=1` or DEBUG turns it on
@@ -676,7 +678,20 @@ class KVManager(AttentionResource):
                     "would take pages outside rank 0's order. Serve its walks from the same ranks "
                     "(replicas are fine) or set prefix_cache_tp to false."
                 )
-        self.kv_cache = KVCache(cfg, device, dtype, placement)
+        if cfg.quant is None:
+            fmt = PlainKV(dtype)
+        else:
+            sp = 1 if joint_comm_group is None else joint_comm_group.sp_group.world_size
+            if refusal := cfg.unstorable(sp):
+                raise ValueError(f"KV {name}: {refusal}")
+            tp_size, rank = (1, 0) if joint_comm_group is None else (
+                joint_comm_group.tp_group.world_size, joint_comm_group.tp_group.rank,
+            )
+            try:
+                fmt = KV_FORMATS[cfg.quant.format](cfg.quant, tp_size, rank, device)
+            except ValueError as e:
+                raise ValueError(f"KV {name}: {e}") from None
+        self.kv_cache = KVCache(cfg, device, format=fmt, placement=placement)
         self.name = name
         cp = placement
         logger.info(
@@ -915,6 +930,16 @@ class KVManager(AttentionResource):
             nodes=info.nodes,
             host_allowance=info.host_allowance,
         )
+
+    def read_refusal(self, spec: "NodeResourceSpec") -> str | None:
+        """Why ``spec``, a resource that depends on this pool, can't read the format the pool is stored in, or None.
+        Validation asks the spec the same before anything is built (`kv_format_problems`)."""
+        stored = self.kv_cache.format.name
+        if (formats := spec.kv_formats(self.name, self.config)) is None or stored in formats:
+            return None
+        whys = "".join(f" ({why})" for why in spec.kv_format_refusals(self.config))
+        return (f"KV {self.name}: the pool is stored in {stored}, and resource {spec.resource_key!r} "
+                f"({type(spec).__name__}) reads it in {', '.join(sorted(map(str, formats)))} only{whys}")
 
     def build_accelerator_graph_buffers(
         self, slots: list[CGSlotSpec], max_bs: int, max_seq_len: int,
@@ -2201,7 +2226,7 @@ class KVManager(AttentionResource):
         cp = self.placement
         return fingerprint(
             self.config.layout.value, self.config.tokens_per_page,
-            self.kv_cache.tensor.dtype, self._world_size,
+            self.kv_cache.format.digest, self._world_size,
             self.config.prefix_cache_salt,
             # the aux planes a page holds beside its KV (DSA's index keys)
             *([sorted((name, aux.num_layers, aux.width) for name, aux in self.config.aux_planes.items())]

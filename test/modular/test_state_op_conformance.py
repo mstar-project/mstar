@@ -1,4 +1,5 @@
-"""Each state op's fused kernel writes what its reference writes, on a real pool, on every format it lists (GPU only).
+"""Each state op's fused kernel writes what its reference writes, on a real pool, in bf16 and, where it lists e4m3, in
+fp8 (GPU only).
 
 A fused kernel addresses the cache by raw page and slot, so a wrong stride or a tensor passed in the wrong place writes
 another request's entries, or attends entries no step wrote, with no error. The reference goes through the contract's
@@ -20,6 +21,7 @@ import torch
 
 from mstar.engine.resources.kv import manager as manager_mod
 from mstar.engine.resources.kv.config import KVLayout, KVReqConfig, KVStep, PagedKVConfig
+from mstar.engine.resources.kv.format import Fp8KV, KVQuant
 from mstar.engine.resources.kv.manager import KVManager
 from mstar.engine.resources.position.config import PositionConfig
 from mstar.engine.resources.position.manager import RopeManager
@@ -30,6 +32,7 @@ from mstar.engine.state import (
     Attend,
     Causal,
     KVEntry,
+    KVFormatName,
     LatentAttend,
     LatentEntry,
     Positions,
@@ -44,6 +47,12 @@ from mstar.model.qwen3_omni.components import attention as omni_attention
 from mstar.model.qwen3_omni.components.rope import compute_3d_cos_sin, compute_rope_freqs
 
 needs_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="the fused kernels are CUDA's")
+# an fp8 pool refuses to build on a GPU that can't write e4m3
+needs_e4m3 = pytest.mark.skipif(
+    torch.cuda.is_available() and Fp8KV.unavailable_reason(torch.device("cuda")) is not None,
+    reason="this GPU can't write e4m3",
+)
+FORMATS = [KVFormatName.BFLOAT16, pytest.param(KVFormatName.FP8_E4M3FN, marks=needs_e4m3)]
 
 HQ, HKV, D, LAYERS, PAGE = 8, 2, 128, 3, 16
 EPS, THETA = 1e-6, 1e6
@@ -58,13 +67,25 @@ def _stub_transfer(monkeypatch):
     monkeypatch.setattr(manager_mod, "KVTransferManager", lambda *args, **kwargs: None, raising=False)
 
 
-def _manager() -> KVManager:
+def _quant(kv_format: KVFormatName, layers: int, heads: int) -> KVQuant | None:
+    """None for a bf16 pool, or e4m3 scales from 1 to 16, a different one for each layer and KV head, so a kernel
+    that takes another layer's or head's rows fails. A scale below 1 would magnify the absolute difference between
+    the two sides, which is all the tolerance allows for a value near zero."""
+    if kv_format is KVFormatName.BFLOAT16:
+        return None
+    k_scale = 2.0 ** (torch.arange(layers * heads, dtype=torch.float32).view(layers, heads) % 5)
+    return KVQuant(kv_format, "static", k_scale, 3 * k_scale, path="scales.safetensors")
+
+
+def _manager(kv_format: KVFormatName = KVFormatName.BFLOAT16) -> KVManager:
+    cfg = PagedKVConfig(
+        num_layers=LAYERS, num_kv_heads=HKV, num_qo_heads=HQ, head_dim=D, max_seq_len=256, max_num_pages=64,
+        page_size=PAGE,
+    )
+    cfg.quant = _quant(kv_format, LAYERS, HKV)
     return KVManager(
-        cfg=PagedKVConfig(
-            num_layers=LAYERS, num_kv_heads=HKV, num_qo_heads=HQ, head_dim=D, max_seq_len=256, max_num_pages=64,
-            page_size=PAGE,
-        ),
-        name="kv", joint_comm_group=None, transfer_engine_info=None, device=torch.device("cuda"), dtype=torch.bfloat16,
+        cfg=cfg, name="kv", joint_comm_group=None, transfer_engine_info=None, device=torch.device("cuda"),
+        dtype=torch.bfloat16,
     )
 
 
@@ -179,13 +200,23 @@ def _latent_args(handle: ArrayHandle, layer: int, tokens: int) -> tuple:
     )
 
 
-# How to open a handle for each op, and how to call the op on it.
+def _opened_nhd_step(lengths: dict[int, int], kv_format: KVFormatName) -> ArrayHandle:
+    return _opened_step(_manager(kv_format), lengths)
+
+
+# How to open a handle for each op in a KV format, and how to call the op on it.
 ARGUMENTS = {
-    omni_attention.qk_norm_rope_table_attend: (lambda lengths: _opened_step(_manager(), lengths), _thinker_args),
-    qwen3_lm.qk_norm_rope_attend: (lambda lengths: _opened_step(_manager(), lengths), _plain_rope_args),
-    qwen3_lm.qk_norm_rope_add: (lambda lengths: _opened_step(_manager(), lengths), _plain_rope_add_args),
-    mla.mla_prep_attend: (_opened_latent_step, _latent_args),
+    omni_attention.qk_norm_rope_table_attend: (_opened_nhd_step, _thinker_args),
+    qwen3_lm.qk_norm_rope_attend: (_opened_nhd_step, _plain_rope_args),
+    qwen3_lm.qk_norm_rope_add: (_opened_nhd_step, _plain_rope_add_args),
+    mla.mla_prep_attend: (lambda lengths, kv_format: _opened_latent_step(lengths), _latent_args),
 }
+# each op with each of these formats it lists
+CASES = [
+    pytest.param(call, name, marks=marks, id=f"{call.op.name}-{name}")
+    for call in ARGUMENTS for name, marks in ((KVFormatName.BFLOAT16, ()), (KVFormatName.FP8_E4M3FN, needs_e4m3))
+    if any(name in fmt.kv_formats for fmt in call.op.formats)
+]
 
 
 def test_every_op_in_the_tree_has_a_conformance_case():
@@ -203,16 +234,16 @@ def test_every_op_in_the_tree_has_a_conformance_case():
 
 
 @needs_cuda
-@pytest.mark.parametrize("call", list(ARGUMENTS), ids=lambda call: call.op.name)
+@pytest.mark.parametrize("call, kv_format", CASES)
 @pytest.mark.parametrize("layer", [0, LAYERS - 1])
 @pytest.mark.parametrize("lengths", [{1: 1}, {1: 7}, {1: 3, 2: 21}, {1: 40, 2: 1, 3: 9}], ids=str)
 # a scratch add (a drafter's) writes the slots a kept one does
 @pytest.mark.parametrize("keep", [None, False], ids=["kept", "scratch"])
-def test_a_fused_kernel_conforms_to_its_reference(call, layer, lengths, keep):
+def test_a_fused_kernel_conforms_to_its_reference(call, kv_format, layer, lengths, keep):
     for fmt in call.op.formats:
         assert fmt.devices is None or "cuda" in fmt.devices, "this test runs on CUDA, so it couldn't cover that format"
     opened, arguments = ARGUMENTS[call]
-    handle = opened(lengths)
+    handle = opened(lengths, kv_format)
     assert call.op.name in handle.fused_ops, "a listed format should run the kernel"
     args = arguments(handle, layer, sum(lengths.values()))
     assert conformance_problems(call, args, TOLERANCE, keep=keep) == []
@@ -225,7 +256,8 @@ _TOY, _QWEN3_8B = (4, 2, 128), (32, 8, 128)
 @needs_cuda
 @pytest.mark.parametrize("heads, kv_heads, head_dim", [_TOY, _QWEN3_8B], ids=["toy", "qwen3_8b"])
 @pytest.mark.parametrize("tokens", [8, 64, 512])
-def test_the_adds_only_kernel_writes_the_pages_the_attending_one_writes(heads, kv_heads, head_dim, tokens):
+@pytest.mark.parametrize("kv_format", FORMATS)
+def test_the_adds_only_kernel_writes_the_pages_the_attending_one_writes(heads, kv_heads, head_dim, tokens, kv_format):
     """Bit for bit, as both run one kernel, the adds-only op over no query heads: a drafter's context K/V, written
     with ``qk_norm_rope_add``, is what the target's attention would write for the same k and v."""
     gen = torch.Generator("cuda").manual_seed(0)
@@ -243,12 +275,13 @@ def test_the_adds_only_kernel_writes_the_pages_the_attending_one_writes(heads, k
     )
     pages = {}
     for op in (qwen3_lm.qk_norm_rope_attend, qwen3_lm.qk_norm_rope_add):
+        cfg = PagedKVConfig(
+            num_layers=1, num_kv_heads=kv_heads, num_qo_heads=heads, head_dim=head_dim, max_seq_len=1024,
+            max_num_pages=128, page_size=PAGE,
+        )
+        cfg.quant = _quant(kv_format, 1, kv_heads)
         kv = KVManager(
-            cfg=PagedKVConfig(
-                num_layers=1, num_kv_heads=kv_heads, num_qo_heads=heads, head_dim=head_dim, max_seq_len=1024,
-                max_num_pages=128, page_size=PAGE,
-            ),
-            name="kv", joint_comm_group=None, transfer_engine_info=None, device=torch.device("cuda"),
+            cfg=cfg, name="kv", joint_comm_group=None, transfer_engine_info=None, device=torch.device("cuda"),
             dtype=torch.bfloat16,
         )
         torch.manual_seed(0)  # the same history in both pools
@@ -258,7 +291,7 @@ def test_the_adds_only_kernel_writes_the_pages_the_attending_one_writes(heads, k
             op(handle, 0, q.clone(), k, v, q_weight, k_weight, pos_ids, THETA, EPS, EPS)
         else:
             op(handle, 0, k, v, k_weight, pos_ids, THETA, EPS)
-        pages[op.op.name] = kv.kv_cache.tensor
+        pages[op.op.name] = kv.kv_cache.tensor.view(torch.uint8)
     assert torch.equal(pages["qk_norm_rope_add"], pages["qk_norm_rope_attend"])
 
 
@@ -270,7 +303,8 @@ def test_the_debug_check_passes_the_thinkers_kernel_on_real_pages(monkeypatch):
 
 
 @needs_cuda
-def test_the_debug_check_passes_the_plain_rope_kernel_on_real_pages(monkeypatch):
+@pytest.mark.parametrize("kv_format", FORMATS)
+def test_the_debug_check_passes_the_plain_rope_kernel_on_real_pages(monkeypatch, kv_format):
     monkeypatch.setattr(sys.modules["mstar.engine.state.state_op"], "_DEBUG_ASSERTS", True)
-    handle = _opened_step(_manager(), {1: 3, 2: 4})
+    handle = _opened_step(_manager(kv_format), {1: 3, 2: 4})
     qwen3_lm.qk_norm_rope_attend(*_plain_rope_args(handle, 1, 7))
