@@ -281,11 +281,11 @@ def _first_token_at_prefill(model_name):
 
 def _bare(cls):
     """``cls`` built without its config. A model on the state contract finds whether its LLM verifies drafts in its
-    state declaration (`DeclaredDecoderModel.verify_draft_tokens`), which needs the config: this one doesn't."""
-    from mstar.model.multimodal_decoder import DeclaredDecoderModel
+    state declaration (`MultimodalDecoderModel.verify_draft_tokens`), which needs the config: this one doesn't."""
+    from mstar.model.multimodal_decoder import MultimodalDecoderModel
 
     model = object.__new__(cls)
-    if isinstance(model, DeclaredDecoderModel):
+    if isinstance(model, MultimodalDecoderModel):
         model.verify_draft_tokens = 0
     return model
 

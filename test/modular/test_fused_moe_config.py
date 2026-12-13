@@ -133,9 +133,13 @@ def test_every_launch_drops_just_the_hip_options_inductor_drops():
     from torch._inductor.runtime.triton_heuristics import CachingAutotuner
 
     hip = {"waves_per_eu": 2, "matrix_instr_nonkdim": 16, "kpack": 2}
-    autotuner = SimpleNamespace(triton_meta={"constants": {}}, inductor_meta={},
-                                fn=SimpleNamespace(params=[], arg_names=[]),
-                                device_props=SimpleNamespace(type="hip", cc="gfx942"))
+    # Inductor uses the kernel signature to distinguish constexprs from backend options in torch 2.14.
+    autotuner = SimpleNamespace(
+        triton_meta={"signature": {"BLOCK_SIZE_M": "constexpr"}, "constants": {}},
+        inductor_meta={},
+        fn=SimpleNamespace(params=[], arg_names=["BLOCK_SIZE_M"]),
+        device_props=SimpleNamespace(type="hip", cc="gfx942"),
+    )
     cfg = triton.Config({"BLOCK_SIZE_M": 16, **hip}, num_warps=4, num_stages=2)
     meta = CachingAutotuner._create_compile_meta(autotuner, cfg)
     options = CachingAutotuner._create_compile_options(autotuner, cfg, meta)
