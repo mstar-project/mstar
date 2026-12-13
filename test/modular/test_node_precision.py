@@ -138,7 +138,7 @@ class _Model(StubModel):
         self.built_with[node_name] = precision
         return _Node()
 
-    def get_node_resources(self):
+    def node_specs(self):
         return self._resources
 
 

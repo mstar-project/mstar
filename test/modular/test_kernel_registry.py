@@ -548,7 +548,7 @@ def test_shipped_tables_are_well_formed(path):
         if op.name == "decode_gemm":
             from benchmark.kernels.decode_gemm import DecodeGemmSweep
 
-            DecodeGemmSweep.__new__(DecodeGemmSweep).check(entry)
+            DecodeGemmSweep.check(entry)
 
 
 @pytest.mark.parametrize("path", sorted(TABLE_DIR.glob("moe_decode/*.json")), ids=lambda p: p.name)

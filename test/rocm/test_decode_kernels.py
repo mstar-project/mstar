@@ -155,10 +155,12 @@ def test_decode_gemm_passes_compile_and_capture_on_rocm(monkeypatch):
         return F.linear(F.silu(gate) * up, w_down)
 
     ref = mlp(x)
-    rocm_gemm._logged.clear()
+    monkeypatch.setattr(rocm_gemm, "_logged", set())
     torch._dynamo.reset()
-    compiled = with_inductor_overrides(torch.compile(mlp, mode="default"), num_tokens=1, rows=1)
-    out = compiled(x)
+    # A disk cache hit reuses the rewritten graph without running the passes under test.
+    with torch._inductor.config.patch(force_disable_caches=True):
+        compiled = with_inductor_overrides(torch.compile(mlp, mode="default"), num_tokens=1, rows=1)
+        out = compiled(x)
     assert rocm_gemm._logged, "decode_gemm passes did not rewrite any linear in the compiled graph"
     assert sum(counts.values()) > 0, "rewritten decode_gemm ops silently fell back to F.linear"
     torch.testing.assert_close(out, ref, rtol=3e-2, atol=3e-2)
@@ -198,7 +200,7 @@ def test_active_device_decode_gemm_table_parity_and_replay(monkeypatch):
             impl = choice.impl
             if impl == "unfused":
                 continue
-            if impl == "hipblaslt_tuned" and not rocm_gemm._entry_solutions_apply(entry):
+            if impl == "hipblaslt_tuned" and not rocm_gemm._entry_solutions_apply(entry, rocm_gemm._stack()):
                 continue
             g_x = torch.Generator(device=DEV).manual_seed(bucket * 13 + k)
             x = torch.randn(bucket, k, dtype=dtype, device=DEV, generator=g_x)
@@ -241,3 +243,22 @@ def test_active_device_decode_gemm_table_parity_and_replay(monkeypatch):
             torch.testing.assert_close(replayed, ref, rtol=3e-2, atol=3e-2)
             checked += 1
     assert checked > 0
+
+
+@pytest.mark.parametrize("use_dot", [False, True])
+def test_uneven_decode_gemv_and_gated_projection(use_dot):
+    """Tail tiles, three live rows, strided input and weights, and distinct bias rows."""
+    from mstar.kernels.triton.gemv import DEFAULT_KNOBS, decode_gemv, decode_gemv_silu_mul
+
+    rows, k, n = 3, 520, 291
+    g = torch.Generator(device=DEV).manual_seed(42)
+    x = torch.randn(rows, 2 * k, dtype=torch.bfloat16, device=DEV, generator=g)[:, ::2]
+    w = (torch.randn(k, 2 * n, dtype=x.dtype, device=DEV, generator=g) * (k ** -0.5)).t()
+    bias = torch.randn(rows, 2 * n, dtype=x.dtype, device=DEV, generator=g)
+    knobs = {**DEFAULT_KNOBS, "block_k": 128, "block_n": 16, "split_k": 2, "use_dot": use_dot}
+
+    out = decode_gemv(x, w, bias, knobs)
+    torch.testing.assert_close(out, F.linear(x, w, bias), rtol=2e-2, atol=2e-2)
+    gate, up = F.linear(x, w).chunk(2, dim=-1)
+    fused = decode_gemv_silu_mul(x, w, knobs)
+    torch.testing.assert_close(fused, F.silu(gate) * up, rtol=2e-2, atol=2e-2)

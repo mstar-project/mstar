@@ -21,7 +21,7 @@ serves each shape comes from the ``decode_gemm`` kernel table
 entry, 1-2 row unbiased ``bfloat16`` linears on ``gfx942`` within the measured
 shape range (``N >= 1024``, ``K <= 12288``, ``rows * K <= 32768``, even ``N``,
 ``K % 8 == 0``) go to AITER and everything else stays on hipBLASLt.
-``with_inductor_overrides`` merges ``inductor_pass_overrides`` on ROCm for
+``RocmPlatform.inductor_overrides`` installs these passes for
 non-packed buckets up to ``DECODE_GEMV_MAX_ROWS`` tokens and for non-packed
 one-token-per-row decode buckets up to ``DECODE_LINEAR_MAX_ROWS`` rows when
 stack-matched wide tuned hipBLASLt entries are active. Set
@@ -35,7 +35,6 @@ from __future__ import annotations
 import bisect
 import functools
 import hashlib
-import importlib.util
 import logging
 import operator
 import os
@@ -55,7 +54,7 @@ from mstar.kernels.registry import (
     register,
     row_bounds,
 )
-from mstar.kernels.table import Choice, TableEntry, device_key, load_table, table_dirs
+from mstar.kernels.table import Choice, TableEntry, candidate_files, device_key, load_table
 
 logger = logging.getLogger(__name__)
 
@@ -114,8 +113,8 @@ def aiter_fits(
         bias_is_none
         and 0 < rows <= max_rows
         and rows * k <= AITER_LDS_ELEMENTS
-        and n % 2 == 0
-        and k % 8 == 0
+        and n > 0 and n % 2 == 0
+        and k >= 8 and k % 8 == 0
     )
 
 
@@ -146,9 +145,10 @@ def _cu_count(device_index: int) -> int:
     return torch.cuda.get_device_properties(device_index).multi_processor_count
 
 
-@functools.cache
 def _have_aiter() -> bool:
-    return importlib.util.find_spec("aiter") is not None
+    from mstar.utils.aiter import unavailable_reason
+
+    return unavailable_reason("aiter.ops.custom", ("wvSpltK",)) is None
 
 
 def _on_aiter_default_arch(device: torch.device | int | None = None) -> bool:
@@ -163,29 +163,42 @@ def _on_aiter_default_arch(device: torch.device | int | None = None) -> bool:
     return arch in _AITER_DEFAULT_ARCHS
 
 
-@functools.cache
-def _stack() -> str | None:
-    """Resolve and cache the HIP + ``libhipblaslt`` stack key once per process,
-    after loading AITER's hipBLASLt extension so load order cannot flip the key."""
-    from mstar.platforms import current_platform
+def _probe_stack() -> str | None:
+    """Only loaded, usable hipBLASLt extensions can run tuned solutions."""
+    if not torch.cuda.is_available() or not _have_aiter():
+        return None
+    from mstar.platforms.interface import hipblaslt_stack
 
-    if current_platform.is_rocm() and torch.cuda.is_available() and _have_aiter():
-        try:
-            _aiter_hipb()
-        except Exception:  # noqa: BLE001
-            logger.debug("aiter hipb_create_extension failed while resolving hipblaslt stack", exc_info=True)
-    return current_platform.hipblaslt_stack()
+    try:
+        _aiter_hipb()
+    except Exception:  # noqa: BLE001
+        logger.warning("AITER hipBLASLt extension unavailable, skipping tuned solutions", exc_info=True)
+        return None
+    return hipblaslt_stack()
 
 
 _stack_warned: set[str] = set()
+_solution_stack: str | None = None
+_SOLUTION_CACHE: dict[tuple, int | None] = {}
 
 
-def _entry_solutions_apply(entry: TableEntry) -> bool:
+def _stack() -> str | None:
+    """Check the mapped libraries at compile time and on the first call per shape.
+
+    A lazy import may load hipBLASLt or map a second copy. Discard solution IDs
+    when that changes, so warm decode calls only need a shape-cache lookup.
+    """
+    global _solution_stack
+    current = _probe_stack()
+    if current != _solution_stack:
+        _SOLUTION_CACHE.clear()
+        _solution_stack = current
+    return current
+
+
+def _entry_solutions_apply(entry: TableEntry, cur: str | None) -> bool:
     """Whether ``entry``'s hipBLASLt solution IDs apply on this HIP + hipBLASLt stack."""
-    if not _have_aiter():
-        return False
     stack = entry.provenance.get("stack")
-    cur = _stack()
     if cur is None or stack != cur:
         if entry.source not in _stack_warned:
             _stack_warned.add(entry.source)
@@ -245,7 +258,8 @@ def gemv_impl(
     if impl == "triton" and rows > DECODE_GEMV_MAX_ROWS:
         return "hipblaslt"
     if impl == "hipblaslt_tuned":
-        if entry is None or bucket != rows or not _entry_solutions_apply(entry):
+        if (has_bias or dtype != torch.bfloat16 or bucket != rows
+                or entry is None or not _entry_solutions_apply(entry, _stack())):
             return "hipblaslt"
     return impl
 
@@ -278,7 +292,8 @@ def _decode_solution(
     rows: int, n: int, k: int, dtype: torch.dtype = torch.bfloat16, device: torch.device | int | None = None,
 ) -> int | None:
     choice, entry, bucket = _choice_for(rows, n, k, gated=0, dtype=dtype, device=device)
-    if choice.impl != "hipblaslt_tuned" or entry is None or bucket != rows or not _entry_solutions_apply(entry):
+    if (choice.impl != "hipblaslt_tuned" or entry is None or bucket != rows
+            or not _entry_solutions_apply(entry, _stack())):
         return None
     if choice.config is None or "solution" not in choice.config:
         return None
@@ -308,11 +323,7 @@ def _aiter_wv_spltk():
 def _aiter_hipb():
     import aiter
 
-    from mstar.platforms import current_platform
-
     aiter.hipb_create_extension()
-    # Refresh any stack key cached before AITER mapped its hipBLASLt library
-    current_platform.__dict__.pop("_hipblaslt_stack", None)
     return aiter.hipb_mm
 
 
@@ -321,6 +332,7 @@ def _run_skinny_gemm(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor |
 
     if (
         bias is not None
+        or not weight.is_contiguous()
         or not (current_platform.is_rocm() and x.is_cuda and _have_aiter())
         or not aiter_fits(x.shape[0], weight.shape[0], x.shape[1], bias_is_none=True, max_rows=AITER_MAX_ROWS)
     ):
@@ -355,7 +367,6 @@ def _skinny_gemm_any_fake(x: torch.Tensor, weight: torch.Tensor, bias: torch.Ten
 
 _TRITON_GEMV_CACHE: dict[tuple, Any] = {}
 _TRITON_SILU_CACHE: dict[tuple, Any] = {}
-_SOLUTION_CACHE: dict[tuple, int | None] = {}
 
 
 def _clear_caches() -> None:
@@ -363,13 +374,10 @@ def _clear_caches() -> None:
     _TRITON_SILU_CACHE.clear()
     _SOLUTION_CACHE.clear()
     _stack_warned.clear()
-    if hasattr(_stack, "cache_clear"):
-        _stack.cache_clear()
-    tunes_wide_decode.cache_clear()
-    decode_gemm_passes.cache_clear()
 
 
 on_reset(_clear_caches)
+on_reset(_cu_count.cache_clear)
 
 
 @torch.library.custom_op("mstar::decode_gemv", mutates_args=())
@@ -414,7 +422,9 @@ def _decode_gemv_silu_mul_fake(x: torch.Tensor, weight: torch.Tensor) -> torch.T
 def decode_linear(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None) -> torch.Tensor:
     from mstar.platforms import current_platform
 
-    if not (current_platform.is_rocm() and x.is_cuda and _have_aiter()):
+    if bias is not None or x.dtype != torch.bfloat16 or not (
+        current_platform.is_rocm() and x.is_cuda and _have_aiter()
+    ):
         return F.linear(x, weight, bias)
     key = (x.device.index or 0, x.dtype, x.shape[0], weight.shape[0], x.shape[1])
     if key not in _SOLUTION_CACHE:
@@ -422,7 +432,7 @@ def decode_linear(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | No
     solution = _SOLUTION_CACHE[key]
     if solution is None:
         return F.linear(x, weight, bias)
-    return _aiter_hipb()(x.contiguous(), weight.t(), solution, bias=bias)
+    return _aiter_hipb()(x.contiguous(), weight.contiguous().t(), solution)
 
 
 @decode_linear.register_fake
@@ -465,7 +475,7 @@ def _shape(x, weight, bias) -> tuple[int, int, int, torch.dtype] | None:
     n, wk = wv.shape
     if not all(isinstance(d, int) for d in (rows, k, n, wk)):
         return None  # symbolic: a forward compiled for any batch
-    if not 1 <= rows <= DECODE_LINEAR_MAX_ROWS or k != wk or k % 8 or n <= 8:
+    if not 1 <= rows <= DECODE_LINEAR_MAX_ROWS or k != wk or k < 8 or k % 8 or n <= 8:
         return None
     if not wv.is_contiguous():
         return None
@@ -557,7 +567,7 @@ def _gated_activation(node: torch.fx.Node):
     if len(split.users) != 2 or len(act.users) != 1:
         return None
     linear = split.args[0]
-    if not _is_call(linear, _LINEAR_TARGETS) or len(linear.users) != 1:
+    if not _is_call(linear, _LINEAR_TARGETS) or not linear.args or len(linear.users) != 1:
         return None
     args = [*linear.args, None, None][:3]
     x, weight = args[0], linear.kwargs.get("weight", args[1])
@@ -581,7 +591,8 @@ def _fuse_gated_activation(graph: torch.fx.Graph, node: torch.fx.Node) -> bool:
     rows, n, k, dtype = info
     if not fuses_silu_mul(rows, n, k, dtype=dtype, device=_operand_device(x, weight)):
         return False
-    with graph.inserting_before(node):
+    # The pre-grad graph may mutate an operand after the linear but before the multiply.
+    with graph.inserting_before(linear):
         new = graph.call_function(torch.ops.mstar.decode_gemv_silu_mul.default, (x, weight))
     new.meta.update(node.meta)
     _log_once("decode_gemv_silu_mul", (rows, n, k))
@@ -603,7 +614,7 @@ class DecodeLinearPrePass(CustomGraphPass):
         for node in list(graph.nodes):
             _fuse_gated_activation(graph, node)
         for node in list(graph.nodes):
-            if node.op != "call_function" or node.target not in _LINEAR_TARGETS:
+            if node.op != "call_function" or node.target not in _LINEAR_TARGETS or not node.args:
                 continue
             args = [*node.args, None, None][:3]
             x = args[0]
@@ -623,10 +634,10 @@ class DecodeGemmPass(CustomGraphPass):
         for node in list(graph.nodes):
             if node.op != "call_function":
                 continue
-            if node.target is aten.mm.default:
+            if node.target is aten.mm.default and len(node.args) == 2 and not node.kwargs:
                 bias, (x, wt) = None, node.args
-            elif node.target is aten.addmm.default and not node.kwargs:
-                bias, x, wt = node.args[:3]
+            elif node.target is aten.addmm.default and len(node.args) == 3 and not node.kwargs:
+                bias, x, wt = node.args
             else:
                 continue
             weight = _weight_of(wt)
@@ -645,13 +656,17 @@ def _device_table_paths() -> tuple[Path, ...]:
     dev = device_key()
     if dev is None:
         return ()
-    paths: list[Path] = []
-    for directory in table_dirs():
-        for stem in dev.stems():
-            path = directory / DECODE_GEMM.name / f"{stem}.json"
-            if path.is_file():
-                paths.append(path)
-    return tuple(paths)
+    return tuple(p for p in candidate_files(DECODE_GEMM.name, dev) if p.is_file())
+
+
+@functools.cache
+def _tuned_entries() -> tuple[TableEntry, ...]:
+    """First entry per shape wins, so a shadowed table cannot activate hipBLASLt."""
+    active = {}
+    for path in _device_table_paths():
+        for entry in load_table(path, DECODE_GEMM.name):
+            active.setdefault((entry.dtype, entry.shape), entry)
+    return tuple(e for e in active.values() if "hipblaslt_tuned" in e.impls())
 
 
 def _pass_hash() -> bytes:
@@ -660,7 +675,8 @@ def _pass_hash() -> bytes:
     availability, so a table or runtime dependency change recompiles."""
     file_hash = get_hash_for_files((__file__, *(str(p) for p in _device_table_paths())))
     digest = hashlib.sha256(file_hash)
-    digest.update(f"|aiter={int(_have_aiter())}|stack={_stack()!r}".encode())
+    stack = _stack() if _tuned_entries() else None
+    digest.update(f"|aiter={int(_have_aiter())}|stack={stack!r}".encode())
     return digest.digest()
 
 
@@ -699,6 +715,11 @@ def inductor_pass_overrides(
     """
     if num_tokens is None or is_packed or _is_disabled():
         return {}
+    from torch._inductor import config
+
+    # User-supplied passes must keep their ordering and ownership of the graph.
+    if config.pre_grad_custom_pass is not None or config.post_grad_custom_post_pass is not None:
+        return {}
     decode = rows is not None and rows == num_tokens
     wide = decode and DECODE_GEMV_MAX_ROWS < num_tokens <= DECODE_LINEAR_MAX_ROWS and tunes_wide_decode()
     if (num_tokens <= DECODE_GEMV_MAX_ROWS or wide) and (passes := decode_gemm_passes()) is not None:
@@ -709,17 +730,24 @@ def inductor_pass_overrides(
     return {}
 
 
-@functools.cache
 def tunes_wide_decode() -> bool:
     """Whether any active ``decode_gemm`` table routes a decode bucket past
     ``DECODE_GEMV_MAX_ROWS`` to a tuned hipBLASLt solution valid on this stack."""
     if decode_gemm_passes() is None or not _have_aiter():
         return False
-    for path in _device_table_paths():
-        for entry in load_table(path, DECODE_GEMM.name):
-            if not _entry_solutions_apply(entry):
-                continue
-            for bucket, choice in entry.rows:
-                if choice.impl == "hipblaslt_tuned" and bucket is not None and bucket > DECODE_GEMV_MAX_ROWS:
-                    return True
-    return False
+    wide = [
+        entry for entry in _tuned_entries()
+        if any(
+            bucket is not None and DECODE_GEMV_MAX_ROWS < bucket <= DECODE_LINEAR_MAX_ROWS
+            and choice.impl == "hipblaslt_tuned"
+            for bucket, choice in entry.rows
+        )
+    ]
+    if not wide:
+        return False
+    current = _stack()
+    return any(_entry_solutions_apply(entry, current) for entry in wide)
+
+
+on_reset(_tuned_entries.cache_clear)
+on_reset(decode_gemm_passes.cache_clear)

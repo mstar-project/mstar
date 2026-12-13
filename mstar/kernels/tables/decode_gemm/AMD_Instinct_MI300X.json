@@ -59,8 +59,8 @@
       "shape": {"K": 1024, "N": 7168, "gated": 1},
       "provenance": {"device": "AMD Instinct MI300X", "arch": "gfx942", "date": "2026-12-08", "harness": "ROCm decode_gemm cold-weight sweep on MI300X (320 MiB weight rotation, 2% margin)", "stack": "hip-7.2.53211-libhipblaslt.so"},
       "rows": {
-        "1": {"impl": "fused", "config": {"block_k": 1024, "block_n": 4, "num_warps": 2, "split_k": 4, "use_dot": false, "waves_per_eu": 0, "xcd_remap": false}},
-        "2": {"impl": "fused", "config": {"block_k": 1024, "block_n": 4, "num_warps": 2, "split_k": 4, "use_dot": false, "waves_per_eu": 0, "xcd_remap": false}},
+        "1": {"impl": "fused", "config": {"block_k": 1024, "block_n": 4, "num_warps": 2, "split_k": 1, "use_dot": false, "waves_per_eu": 0, "xcd_remap": false}},
+        "2": {"impl": "fused", "config": {"block_k": 1024, "block_n": 4, "num_warps": 2, "split_k": 1, "use_dot": false, "waves_per_eu": 0, "xcd_remap": false}},
         "4": {"impl": "fused", "config": {"block_k": 256, "block_n": 16, "num_stages": 1, "num_warps": 2, "split_k": 4, "use_dot": true, "waves_per_eu": 0, "xcd_remap": false}},
         "8": {"impl": "fused", "config": {"block_k": 256, "block_n": 16, "num_stages": 1, "num_warps": 2, "split_k": 4, "use_dot": true, "waves_per_eu": 0, "xcd_remap": false}},
         "16": {"impl": "fused", "config": {"block_k": 256, "block_n": 32, "num_stages": 2, "num_warps": 2, "split_k": 1, "use_dot": true, "waves_per_eu": 0, "xcd_remap": true}},
@@ -131,9 +131,9 @@
       "shape": {"K": 2048, "N": 1024, "gated": 0},
       "provenance": {"device": "AMD Instinct MI300X", "arch": "gfx942", "date": "2026-12-08", "harness": "ROCm decode_gemm cold-weight sweep on MI300X (320 MiB weight rotation, 2% margin)", "stack": "hip-7.2.53211-libhipblaslt.so"},
       "rows": {
-        "1": {"impl": "triton", "config": {"block_k": 2048, "block_n": 2, "num_warps": 4, "split_k": 2, "use_dot": false, "waves_per_eu": 0, "xcd_remap": false}},
-        "2": {"impl": "triton", "config": {"block_k": 2048, "block_n": 2, "num_warps": 4, "split_k": 2, "use_dot": false, "waves_per_eu": 0, "xcd_remap": false}},
-        "4": {"impl": "triton", "config": {"block_k": 2048, "block_n": 2, "num_warps": 4, "split_k": 2, "use_dot": false, "waves_per_eu": 0, "xcd_remap": false}},
+        "1": {"impl": "triton", "config": {"block_k": 2048, "block_n": 2, "num_warps": 4, "split_k": 1, "use_dot": false, "waves_per_eu": 0, "xcd_remap": false}},
+        "2": {"impl": "triton", "config": {"block_k": 2048, "block_n": 2, "num_warps": 4, "split_k": 1, "use_dot": false, "waves_per_eu": 0, "xcd_remap": false}},
+        "4": {"impl": "triton", "config": {"block_k": 2048, "block_n": 2, "num_warps": 4, "split_k": 1, "use_dot": false, "waves_per_eu": 0, "xcd_remap": false}},
         "8": {"impl": "hipblaslt"},
         "16": {"impl": "hipblaslt"},
         "32": {"impl": "hipblaslt"},
@@ -157,7 +157,7 @@
       "shape": {"K": 2048, "N": 2048, "gated": 0},
       "provenance": {"device": "AMD Instinct MI300X", "arch": "gfx942", "date": "2026-12-08", "harness": "ROCm decode_gemm cold-weight sweep on MI300X (320 MiB weight rotation, 2% margin)", "stack": "hip-7.2.53211-libhipblaslt.so"},
       "rows": {
-        "1": {"impl": "triton", "config": {"block_k": 2048, "block_n": 2, "num_warps": 4, "split_k": 2, "use_dot": false, "waves_per_eu": 0, "xcd_remap": false}},
+        "1": {"impl": "triton", "config": {"block_k": 2048, "block_n": 2, "num_warps": 4, "split_k": 1, "use_dot": false, "waves_per_eu": 0, "xcd_remap": false}},
         "2": {"impl": "aiter"},
         "4": {"impl": "hipblaslt"},
         "8": {"impl": "hipblaslt"},
@@ -261,7 +261,7 @@
       "shape": {"K": 2048, "N": 12288, "gated": 1},
       "provenance": {"device": "AMD Instinct MI300X", "arch": "gfx942", "date": "2026-12-08", "harness": "ROCm decode_gemm cold-weight sweep on MI300X (320 MiB weight rotation, 2% margin)", "stack": "hip-7.2.53211-libhipblaslt.so"},
       "rows": {
-        "1": {"impl": "fused", "config": {"block_k": 2048, "block_n": 2, "num_warps": 4, "split_k": 2, "use_dot": false, "waves_per_eu": 0, "xcd_remap": false}},
+        "1": {"impl": "fused", "config": {"block_k": 2048, "block_n": 2, "num_warps": 4, "split_k": 1, "use_dot": false, "waves_per_eu": 0, "xcd_remap": false}},
         "2": {"impl": "fused", "config": {"block_k": 256, "block_n": 16, "num_stages": 1, "num_warps": 2, "split_k": 4, "use_dot": true, "waves_per_eu": 0, "xcd_remap": false}},
         "4": {"impl": "fused", "config": {"block_k": 256, "block_n": 16, "num_stages": 1, "num_warps": 2, "split_k": 4, "use_dot": true, "waves_per_eu": 0, "xcd_remap": false}},
         "8": {"impl": "fused", "config": {"block_k": 256, "block_n": 16, "num_stages": 1, "num_warps": 2, "split_k": 4, "use_dot": true, "waves_per_eu": 0, "xcd_remap": false}},
@@ -307,8 +307,8 @@
       "shape": {"K": 3584, "N": 1024, "gated": 0},
       "provenance": {"device": "AMD Instinct MI300X", "arch": "gfx942", "date": "2026-12-08", "harness": "ROCm decode_gemm cold-weight sweep on MI300X (320 MiB weight rotation, 2% margin)", "stack": "hip-7.2.53211-libhipblaslt.so"},
       "rows": {
-        "1": {"impl": "triton", "config": {"block_k": 4096, "block_n": 2, "num_warps": 4, "split_k": 2, "use_dot": false, "waves_per_eu": 0, "xcd_remap": false}},
-        "2": {"impl": "triton", "config": {"block_k": 4096, "block_n": 2, "num_warps": 4, "split_k": 2, "use_dot": false, "waves_per_eu": 0, "xcd_remap": false}},
+        "1": {"impl": "triton", "config": {"block_k": 4096, "block_n": 2, "num_warps": 4, "split_k": 1, "use_dot": false, "waves_per_eu": 0, "xcd_remap": false}},
+        "2": {"impl": "triton", "config": {"block_k": 4096, "block_n": 2, "num_warps": 4, "split_k": 1, "use_dot": false, "waves_per_eu": 0, "xcd_remap": false}},
         "4": {"impl": "hipblaslt_tuned", "config": {"solution": 205638}},
         "8": {"impl": "hipblaslt_tuned", "config": {"solution": 205638}},
         "16": {"impl": "hipblaslt_tuned", "config": {"solution": 205638}},

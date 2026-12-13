@@ -108,7 +108,7 @@ def _epilogue(
 @triton.jit
 def _decode_gemv(
     x_ptr, w_ptr, out_ptr, bias_ptr, part_ptr,
-    M, N, K, stride_xm, stride_wn, stride_om, stride_bm, up_rows,
+    M, N, K, stride_xm, stride_wn, stride_om, stride_bm, stride_part, up_rows,
     BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr, SPLIT_K: tl.constexpr,
     SILU_MUL: tl.constexpr, HAS_BIAS: tl.constexpr, USE_DOT: tl.constexpr,
     XCD_REMAP: tl.constexpr, NUM_XCDS: tl.constexpr, EVEN: tl.constexpr,
@@ -131,14 +131,15 @@ def _decode_gemv(
     acc = _tile_product(x_ptr, w_rows, offs_m, m_mask, k_start, k_stop, stride_xm, n_mask, K,
                         BLOCK_M, BLOCK_N, BLOCK_K, USE_DOT, EVEN)
     if SILU_MUL:
-        acc_up = _tile_product(x_ptr, w_rows + up_rows * stride_wn, offs_m, m_mask, k_start, k_stop, stride_xm,
-                               n_mask, K, BLOCK_M, BLOCK_N, BLOCK_K, USE_DOT, EVEN)
+        up = w_rows + up_rows.to(tl.int64) * stride_wn
+        acc_up = _tile_product(x_ptr, up, offs_m, m_mask, k_start, k_stop, stride_xm, n_mask, K,
+                               BLOCK_M, BLOCK_N, BLOCK_K, USE_DOT, EVEN)
     else:
         acc_up = acc
     mask = n_mask[:, None] & m_mask[None, :]
     if SPLIT_K > 1:
-        # [SPLIT_K, (gate, up), M, N] partial sums, finished by _split_k_reduce
-        part = part_ptr + split * 2 * M * N + offs_m[None, :] * N + offs_n[:, None]
+        # Only the fused activation needs a second plane per split.
+        part = part_ptr + split.to(tl.int64) * stride_part + offs_m[None, :] * N + offs_n[:, None]
         tl.store(part, acc, mask=mask)
         if SILU_MUL:
             tl.store(part + M * N, acc_up, mask=mask)
@@ -148,7 +149,7 @@ def _decode_gemv(
 
 @triton.jit
 def _split_k_reduce(
-    part_ptr, out_ptr, bias_ptr, M, N, stride_om, stride_bm,
+    part_ptr, out_ptr, bias_ptr, M, N, stride_om, stride_bm, stride_part,
     BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, SPLIT_K: tl.constexpr,
     SILU_MUL: tl.constexpr, HAS_BIAS: tl.constexpr,
 ):
@@ -159,9 +160,9 @@ def _split_k_reduce(
     acc = tl.zeros((BLOCK_N, BLOCK_M), dtype=tl.float32)
     acc_up = tl.zeros((BLOCK_N, BLOCK_M), dtype=tl.float32)
     for s in tl.static_range(SPLIT_K):
-        acc += tl.load(part + s * 2 * M * N, mask=mask, other=0.0)
+        acc += tl.load(part + s * stride_part, mask=mask, other=0.0)
         if SILU_MUL:
-            acc_up += tl.load(part + s * 2 * M * N + M * N, mask=mask, other=0.0)
+            acc_up += tl.load(part + s * stride_part + M * N, mask=mask, other=0.0)
     _epilogue(acc, acc_up, out_ptr, bias_ptr, offs_m, offs_n, mask, stride_om, stride_bm, SILU_MUL, HAS_BIAS)
 
 
@@ -173,6 +174,8 @@ def _launch(x, weight, out, bias, n_out, up_rows, silu_mul, knobs) -> torch.Tens
     rows, k = x.shape
     if x.stride(1) != 1:
         x = x.contiguous()
+    if weight.stride(1) != 1:
+        weight = weight.contiguous()
     block_n, block_k = int(knobs["block_n"]), int(knobs["block_k"])
     use_dot = bool(knobs.get("use_dot", False))
     block_m = max(_DOT_MIN_ROWS if use_dot else 1, triton.next_power_of_2(rows))
@@ -183,7 +186,7 @@ def _launch(x, weight, out, bias, n_out, up_rows, silu_mul, knobs) -> torch.Tens
     remap = bool(knobs.get("xcd_remap", False)) and num_xcds > 1 and programs % num_xcds == 0
     part = out
     if split_k > 1:
-        part = torch.empty((split_k, 2, rows, n_out), dtype=torch.float32, device=x.device)
+        part = torch.empty((split_k, 2 if silu_mul else 1, rows, n_out), dtype=torch.float32, device=x.device)
     if bias is not None:
         stride_bm = bias.stride(0) if bias.dim() == 2 else 0
     else:
@@ -195,14 +198,14 @@ def _launch(x, weight, out, bias, n_out, up_rows, silu_mul, knobs) -> torch.Tens
         options["waves_per_eu"] = int(knobs.get("waves_per_eu", 0))
     _decode_gemv[(programs,)](
         x, weight, out, bias, part,
-        rows, n_out, k, x.stride(0), weight.stride(0), out.stride(0), stride_bm, up_rows,
+        rows, n_out, k, x.stride(0), weight.stride(0), out.stride(0), stride_bm, part.stride(0), up_rows,
         BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=block_k, SPLIT_K=split_k,
         SILU_MUL=silu_mul, HAS_BIAS=has_bias, USE_DOT=use_dot,
         XCD_REMAP=remap, NUM_XCDS=num_xcds, EVEN=even, **options,
     )
     if split_k > 1:
         _split_k_reduce[(triton.cdiv(n_out, _REDUCE_BLOCK_N),)](
-            part, out, bias, rows, n_out, out.stride(0), stride_bm,
+            part, out, bias, rows, n_out, out.stride(0), stride_bm, part.stride(0),
             BLOCK_M=triton.next_power_of_2(rows), BLOCK_N=_REDUCE_BLOCK_N, SPLIT_K=split_k,
             SILU_MUL=silu_mul, HAS_BIAS=has_bias, num_warps=4,
         )

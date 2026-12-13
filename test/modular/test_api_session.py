@@ -9,9 +9,9 @@ from types import SimpleNamespace
 
 import pytest
 from api_server_helpers import make_test_api_server
-from fastapi import HTTPException
 
 from mstar.api_server.entrypoint import _node_replicas
+from mstar.api_server.errors import APIError
 from mstar.model.cosmos3.cosmos3_model import DIT_NODE, Cosmos3Model
 
 
@@ -33,7 +33,7 @@ def _worker_graph(nodes, replicas):
 
 def test_a_session_on_two_replicas_is_refused_at_submission():
     server = make_test_api_server(model=_Sessions(), node_replicas={"dit": 2, "decoder": 1})
-    with pytest.raises(HTTPException) as refused:
+    with pytest.raises(APIError) as refused:
         server.submit_request(
             text="a prompt", input_modalities=["text"], output_modalities=["text"], model_kwargs={"session_id": "s"},
         )

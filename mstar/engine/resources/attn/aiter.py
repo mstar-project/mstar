@@ -35,6 +35,7 @@ from mstar.engine.resources.base import CGSlotKey
 from mstar.engine.resources.kv.config import PagedKVConfig
 from mstar.engine.resources.kv.plan import SINK_PAGE, KVPlanOutputs, PagedIndptrs
 from mstar.engine.resources.step import SlotLease, StepContext
+from mstar.utils.aiter import unavailable_reason as aiter_unavailable_reason
 from mstar.utils.h2d import PinnedStager
 
 logger = logging.getLogger(__name__)
@@ -52,16 +53,11 @@ _MIN_HEAD_DIM, _MAX_HEAD_DIM = 32, 256
 FLASHINFER_ROCM_DECODE_GROUPS = frozenset({1, 2, 3, 4, 8})
 
 
-@functools.cache
 def aiter_paged_unavailable_reason() -> str | None:
     """Why AITER's unified attention can't be imported, or None."""
-    try:
-        from aiter.ops.triton.attention.unified_attention import (  # noqa: F401
-            unified_attention,
-        )
-    except Exception as exc:  # noqa: BLE001
-        return f"{type(exc).__name__}: {exc}"
-    return None
+    return aiter_unavailable_reason(
+        "aiter.ops.triton.attention.unified_attention", ("unified_attention",),
+    )
 
 
 @functools.cache

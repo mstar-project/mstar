@@ -15,14 +15,12 @@ import torch
 import torch.nn.functional as F
 
 from benchmark.kernels.sweep import BucketResult, merge_runs
-from mstar.kernels import Choice, TableEntry
+from mstar.kernels import Choice, TableEntry, rocm_gemm
 from mstar.kernels.rocm_gemm import (
     AITER_MAX_ROWS,
     DECODE_GEMM,
     DECODE_GEMV_MAX_ROWS,
     IMPLS,
-    _have_aiter,
-    _stack,
     aiter_default_applies,
     aiter_fits,
 )
@@ -71,7 +69,7 @@ QUICK_DOT_SPACE = {
 }
 
 
-def triton_candidates(warp_size: int, quick: bool = False) -> list[dict]:
+def triton_candidates(warp_size: int, k: int, quick: bool = False) -> list[dict]:
     """Valid Triton GEMV knob combinations across FMA and matrix-core dot families."""
     fma = QUICK_FMA_SPACE if quick else FMA_SPACE
     dot = QUICK_DOT_SPACE if quick else DOT_SPACE
@@ -80,7 +78,7 @@ def triton_candidates(warp_size: int, quick: bool = False) -> list[dict]:
         fma["block_n"], fma["block_k"], fma["num_warps"], fma["split_k"], fma["xcd_remap"], fma["waves_per_eu"],
     ):
         per_thread = bn * bk / (nw * warp_size)
-        if 8 <= per_thread <= 64:
+        if 8 <= per_thread <= 64 and sk <= -(-k // bk):
             found.append({
                 "block_n": bn, "block_k": bk, "num_warps": nw, "split_k": sk,
                 "xcd_remap": xcd, "waves_per_eu": wpe, "use_dot": False, "num_stages": 1,
@@ -90,7 +88,7 @@ def triton_candidates(warp_size: int, quick: bool = False) -> list[dict]:
         dot["xcd_remap"], dot["waves_per_eu"], dot["num_stages"],
     ):
         per_thread = bn * bk / (nw * warp_size)
-        if 4 <= per_thread <= 64:
+        if 4 <= per_thread <= 64 and sk <= -(-k // bk):
             found.append({
                 "block_n": bn, "block_k": bk, "num_warps": nw, "split_k": sk,
                 "xcd_remap": xcd, "waves_per_eu": wpe, "use_dot": True, "num_stages": stages,
@@ -141,19 +139,6 @@ def _reference(x: torch.Tensor, w: torch.Tensor, gated: bool) -> torch.Tensor:
     return out
 
 
-def _warp_size(device: torch.device) -> int:
-    if hasattr(current_platform, "warp_size"):
-        return current_platform.warp_size(device)
-    default = 64 if current_platform.is_rocm() else 32
-    if device.type != "cuda":
-        return default
-    try:
-        ws = getattr(torch.cuda.get_device_properties(device), "warp_size", None)
-        return int(ws) if ws else default
-    except (AssertionError, RuntimeError):
-        return default
-
-
 class DecodeGemmSweep:
     default_buckets = DEFAULT_BUCKETS
 
@@ -168,8 +153,8 @@ class DecodeGemmSweep:
         self.dtype = dtype
         self.device = device
         self.quick = quick
-        self.warp_size = _warp_size(device)
-        stack = _stack()
+        self.warp_size = current_platform.warp_size(device)
+        stack = rocm_gemm._stack() if not self.gated and dtype == torch.bfloat16 else None
         self.provenance = {"stack": stack} if stack else {}
         self._compiled_silu_mul = None
 
@@ -193,11 +178,8 @@ class DecodeGemmSweep:
             knobs = {**triton_gemv.DEFAULT_KNOBS, **(choice.config or {})}
             return lambda x, w, knobs=knobs: triton_gemv.decode_gemv(x, w, None, knobs=knobs)
         if choice.impl == "hipblaslt_tuned":
-            import aiter
-
-            aiter.hipb_create_extension()
             sol = int((choice.config or {})["solution"])
-            return lambda x, w, sol=sol: aiter.hipb_mm(x, w.t(), sol)
+            return lambda x, w: rocm_gemm._aiter_hipb()(x, w.t(), sol)
         if choice.impl == "fused":
             knobs = {**triton_gemv.DEFAULT_KNOBS, **(choice.config or {})}
             return lambda x, w, knobs=knobs: triton_gemv.decode_gemv_silu_mul(x, w, knobs=knobs)
@@ -222,11 +204,10 @@ class DecodeGemmSweep:
     def _best_hipblaslt_tuned(
         self, x: torch.Tensor, weights: list[torch.Tensor], ref: torch.Tensor,
     ) -> tuple[Choice | None, float]:
-        if not (_have_aiter() and self.dtype == torch.bfloat16):
+        if not self.provenance.get("stack"):
             return None, math.nan
         import aiter
 
-        aiter.hipb_create_extension()
         sols = aiter.hipb_findallsols(x, weights[0].t())
         quick_weights = weights[: min(8, len(weights))]
         ranked: list[tuple[float, int]] = []
@@ -271,6 +252,13 @@ class DecodeGemmSweep:
 
         default = self._default_choice(m)
         current = current or default
+        # A generic table lookup can return the next larger bucket's solution or
+        # one from another stack. Only benchmark a solution the runtime would use.
+        if (
+            current.impl == "hipblaslt_tuned"
+            and rocm_gemm._decode_solution(m, self.n, self.k, self.dtype, self.device) is None
+        ):
+            current = Choice("hipblaslt")
         impl_us: dict[str, float] = {}
         best: Choice | None = None
         best_us = math.nan
@@ -292,7 +280,7 @@ class DecodeGemmSweep:
             base_us = self._score(base, x, weights, ref)
             consider(base, base_us)
             if m <= DECODE_GEMV_MAX_ROWS:
-                for knobs in triton_candidates(self.warp_size, quick=self.quick):
+                for knobs in triton_candidates(self.warp_size, self.k, quick=self.quick):
                     c = Choice("fused", knobs)
                     consider(c, self._score(c, x, weights, ref))
             default_us = base_us
@@ -301,12 +289,12 @@ class DecodeGemmSweep:
             hip_us = self._score(hip_choice, x, weights, ref)
             consider(hip_choice, hip_us)
             aiter_us = math.nan
-            if _have_aiter() and aiter_fits(m, self.n, self.k, bias_is_none=True, max_rows=AITER_MAX_ROWS):
+            if rocm_gemm._have_aiter() and aiter_fits(m, self.n, self.k, bias_is_none=True, max_rows=AITER_MAX_ROWS):
                 aiter_choice = Choice("aiter")
                 aiter_us = self._score(aiter_choice, x, weights, ref)
                 consider(aiter_choice, aiter_us)
             if m <= DECODE_GEMV_MAX_ROWS:
-                for knobs in triton_candidates(self.warp_size, quick=self.quick):
+                for knobs in triton_candidates(self.warp_size, self.k, quick=self.quick):
                     c = Choice("triton", knobs)
                     consider(c, self._score(c, x, weights, ref))
             tuned_choice, tuned_us = self._best_hipblaslt_tuned(x, weights, ref)
@@ -354,7 +342,8 @@ class DecodeGemmSweep:
             merged.append((None, fallback))
         return tuple(merged)
 
-    def check(self, entry: TableEntry) -> None:
+    @staticmethod
+    def check(entry: TableEntry) -> None:
         shape = dict(entry.shape)
         n, k, gated = shape["N"], shape["K"], shape["gated"]
         valid = ("fused", "unfused") if gated else IMPLS
@@ -368,6 +357,11 @@ class DecodeGemmSweep:
                     raise ValueError(f"hipblaslt_tuned row {bucket} lacks 'solution'")
             if choice.impl in ("triton", "fused") and (bucket is None or bucket > DECODE_GEMV_MAX_ROWS):
                 raise ValueError(f"{choice.impl} cannot serve bucket {bucket!r} (> {DECODE_GEMV_MAX_ROWS})")
+            if choice.impl in ("triton", "fused") and choice.config is not None:
+                block_k = choice.config.get("block_k", 256)
+                split_k = choice.config.get("split_k", 1)
+                if block_k < 1 or not 1 <= split_k <= -(-k // block_k):
+                    raise ValueError(f"Invalid block_k={block_k}, split_k={split_k} for K={k}")
             if choice.impl == "aiter":
                 if bucket is None or not aiter_fits(bucket, n, k, bias_is_none=True, max_rows=AITER_MAX_ROWS):
                     raise ValueError(f"aiter row {bucket!r} violates wvSpltK constraints for N={n}, K={k}")

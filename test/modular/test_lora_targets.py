@@ -675,7 +675,7 @@ def test_a_deployment_without_a_lora_block_never_builds_the_root():
         root.layers[0].fc = nn.Linear(HIDDEN, HIDDEN)
         return root
 
-    model = make_model(get_node_resources=lambda: [module_lora_spec(build, nodes={"N"}, root_path="")])
+    model = make_model(node_specs=lambda: [module_lora_spec(build, nodes={"N"}, root_path="")])
     assert serving_resources(model, {"resources": {}}) == [] and not built
     (spec,) = serving_resources(model, {"resources": {"lora": {}}})
     assert set(spec.targets) == {"fc"} and len(built) == 1

@@ -41,7 +41,8 @@ def fake_rocm_tables(tmp_path, monkeypatch):
     monkeypatch.setattr(registry, "device_key", lambda dev: DeviceKey("Test GPU", "gfx942"))
     monkeypatch.setattr(rocm_gemm, "device_key", lambda dev=None: DeviceKey("Test GPU", "gfx942"))
     monkeypatch.setattr(rocm_gemm, "_have_aiter", lambda: True)
-    monkeypatch.setattr(rocm_gemm, "_stack", lambda: "test-stack")
+    monkeypatch.setattr(rocm_gemm, "_aiter_hipb", lambda: None)
+    monkeypatch.setattr(platforms.interface, "hipblaslt_stack", lambda: "test-stack")
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     registry.reset_lookups()
     yield tmp_path
@@ -270,6 +271,7 @@ def test_hipblaslt_tuned_requires_exact_bucket_and_matching_stack(fake_rocm_tabl
         },
     ])
     assert rocm_gemm.gemv_impl(8, 64, 32) == "hipblaslt_tuned"
+    assert rocm_gemm.gemv_impl(8, 64, 32, has_bias=True) == "hipblaslt"
     # intermediate row count must not reuse M=8 hipBLASLt solution
     assert rocm_gemm.gemv_impl(6, 64, 32) == "hipblaslt"
 
@@ -277,9 +279,53 @@ def test_hipblaslt_tuned_requires_exact_bucket_and_matching_stack(fake_rocm_tabl
     assert rocm_gemm.gemv_impl(8, 64, 32) == "hipblaslt"
 
 
+def test_late_hipblaslt_mapping_invalidates_tuned_ids_without_probing_each_decode(fake_rocm_tables, monkeypatch):
+    _write_table(fake_rocm_tables, "decode_gemm", "Test_GPU", [{
+        "dtype": "bfloat16", "shape": {"N": 64, "K": 32, "gated": 0},
+        "provenance": {**PROV, "stack": "test-stack"},
+        "rows": {"32": {"impl": "hipblaslt_tuned", "config": {"solution": 42}}, "*": {"impl": "hipblaslt"}},
+    }])
+    probes, launches = [], []
+
+    def probe():
+        probes.append(stack)
+        return stack
+
+    def hipb(x, wt, solution):
+        launches.append(solution)
+        return x @ wt
+
+    monkeypatch.setattr(platforms.interface, "hipblaslt_stack", probe)
+    monkeypatch.setattr(rocm_gemm, "_aiter_hipb", lambda: hipb)
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda self: True))
+    x = torch.randn(32, 32, dtype=torch.bfloat16)
+    w = torch.randn(64, 32, dtype=torch.bfloat16)
+    stack = "hip-only"  # hipBLASLt not mapped yet
+    assert not rocm_gemm.tunes_wide_decode()
+    stack = "test-stack"
+    assert rocm_gemm.tunes_wide_decode()
+    matched = rocm_gemm.DecodeLinearPrePass().uuid()
+    rocm_gemm.decode_linear(x, w, None)
+    warm = len(probes)
+    rocm_gemm.decode_linear(x, w, None)
+    assert launches == [42, 42] and len(probes) == warm
+
+    stack = None  # a second library was mapped after warmup
+    assert rocm_gemm.DecodeLinearPrePass().uuid() != matched
+    assert not rocm_gemm.tunes_wide_decode()
+    assert rocm_gemm.gemv_impl(32, 64, 32) == "hipblaslt"
+    torch.testing.assert_close(rocm_gemm.decode_linear(x, w, None), F.linear(x, w))
+    assert launches == [42, 42]
+
+
 def test_pass_uuid_changes_with_stack_and_aiter_availability(fake_rocm_tables, monkeypatch):
     """Inductor pass UUIDs incorporate hipblaslt_stack() and _have_aiter() so cache
     entries invalidate automatically in both directions when either changes."""
+    _write_table(fake_rocm_tables, "decode_gemm", "Test_GPU", [{
+        "dtype": "bfloat16", "shape": {"N": 64, "K": 32, "gated": 0},
+        "provenance": {**PROV, "stack": "test-stack"},
+        "rows": {"8": {"impl": "hipblaslt_tuned", "config": {"solution": 42}}, "*": {"impl": "hipblaslt"}},
+    }])
     pre = rocm_gemm.DecodeLinearPrePass()
     post = rocm_gemm.DecodeGemmPass()
 
@@ -339,11 +385,11 @@ def test_passes_use_fx_operand_device(fake_rocm_tables, monkeypatch):
     assert seen_gemv == [torch.device("cuda", 1), torch.device("cuda", 1)]
 
 
-def test_decode_linear_makes_x_contiguous_for_hipb_mm(fake_rocm_tables, monkeypatch):
+def test_decode_linear_makes_inputs_contiguous_for_hipb_mm(fake_rocm_tables, monkeypatch):
     seen_contiguous = []
 
     def fake_hipb(x, wt, sol, bias=None):
-        seen_contiguous.append((x.is_contiguous(), sol))
+        seen_contiguous.append((x.is_contiguous(), wt.t().is_contiguous(), sol))
         return F.linear(x, wt.t(), bias)
 
     monkeypatch.setattr(rocm_gemm, "_aiter_hipb", lambda: fake_hipb)
@@ -353,10 +399,14 @@ def test_decode_linear_makes_x_contiguous_for_hipb_mm(fake_rocm_tables, monkeypa
     x_buf = torch.randn(4, 64, dtype=torch.bfloat16)
     x_strided = x_buf[:, :32]
     assert not x_strided.is_contiguous()
-    w = torch.randn(64, 32, dtype=torch.bfloat16)
+    w = torch.randn(32, 64, dtype=torch.bfloat16).t()
 
     out = rocm_gemm.decode_linear(x_strided, w, None)
-    assert seen_contiguous == [(True, 77)]
+    bias = torch.randn(64, dtype=w.dtype)
+    torch.testing.assert_close(rocm_gemm.decode_linear(x_strided, w, bias), F.linear(x_strided, w, bias))
+    torch.testing.assert_close(rocm_gemm.decode_linear(x_strided.float(), w.float(), None),
+                               F.linear(x_strided.float(), w.float()))
+    assert seen_contiguous == [(True, True, 77)]
     torch.testing.assert_close(out, F.linear(x_strided, w))
 
 
@@ -517,9 +567,7 @@ def test_tunes_wide_decode_reads_table_and_respects_stack(fake_rocm_tables, monk
 
 
 def test_inductor_pass_overrides_decode_and_packed_prefill(monkeypatch):
-    """Platform.inductor_overrides keeps ATEN-only settings; kernel passes are
-    merged via rocm_gemm.inductor_pass_overrides in with_inductor_overrides and
-    exclude packed prefill buckets (including singleton packed prefills)."""
+    """Captured buckets carry their row count. Packed buckets skip both passes."""
     import torch._inductor.config as inductor_config
 
     plat = RocmPlatform()
@@ -528,7 +576,7 @@ def test_inductor_pass_overrides_decode_and_packed_prefill(monkeypatch):
     monkeypatch.setattr(rocm_gemm, "decode_gemm_passes", lambda: fake_passes)
     monkeypatch.setattr(rocm_gemm, "tunes_wide_decode", lambda: True)
 
-    # Platform.inductor_overrides never returns kernel passes
+    # A forward with no capture layout keeps the platform codegen settings.
     assert plat.inductor_overrides(16) == {"max_autotune_gemm_backends": "ATEN"}
     assert plat.inductor_overrides(64) == {}
 
@@ -599,3 +647,83 @@ def test_decode_gemm_sweep_shares_aiter_default_predicate(fake_rocm_tables):
     assert DecodeGemmSweep({"N": 512, "K": 4096, "gated": 0}, torch.bfloat16, GPU)._default_choice(1) == hip
     assert DecodeGemmSweep({"N": 1024, "K": 14336, "gated": 0}, torch.bfloat16, GPU)._default_choice(1) == hip
     assert DecodeGemmSweep({"N": 1024, "K": 4096, "gated": 0}, torch.float16, GPU)._default_choice(1) == hip
+
+
+@pytest.mark.parametrize("mutate", [False, True])
+def test_fused_gate_reads_input_at_original_projection(fake_rocm_tables, mutate):
+    _write_table(fake_rocm_tables, "decode_gemm", "Test_GPU", [{
+        "dtype": "bfloat16", "shape": {"N": 64, "K": 32, "gated": 1},
+        "provenance": PROV, "rows": {"1": {"impl": "fused"}, "*": {"impl": "unfused"}},
+    }])
+
+    def gated(x, w):
+        y = F.linear(x, w)
+        if mutate:
+            x.add_(1)
+        gate, up = y.split(32, dim=-1)
+        return F.silu(gate) * up
+
+    x = torch.zeros(1, 32, dtype=torch.bfloat16)
+    w = torch.zeros(64, 32, dtype=x.dtype)
+    w[:, 0] = 1
+    gm = _trace_with_meta(gated, x.clone(), w)
+    rocm_gemm.DecodeLinearPrePass()(gm.graph)
+    gm.graph.lint()
+    gm.recompile()
+    assert any(n.target == torch.ops.mstar.decode_gemv_silu_mul.default for n in gm.graph.nodes)
+    torch.testing.assert_close(gm(x.clone(), w), gated(x.clone(), w), rtol=0, atol=0)
+
+
+def test_zero_k_stays_on_linear(fake_rocm_tables):
+    assert not rocm_gemm.aiter_fits(1, 1024, 0)
+    x = torch.empty(1, 0, dtype=torch.bfloat16)
+    w = torch.empty(1024, 0, dtype=x.dtype)
+    def linear(x, w):
+        return F.linear(x, w)
+
+    gm = _trace_with_meta(linear, x, w)
+    rocm_gemm.DecodeLinearPrePass()(gm.graph)
+    assert [n.target for n in gm.graph.nodes if n.op == "call_function"] == [F.linear]
+
+
+def test_skinny_gemm_rejects_transposed_weight(fake_rocm_tables, monkeypatch):
+    # flexible_layout allows Inductor to choose the layout of either argument.
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda self: True))
+    monkeypatch.setattr(rocm_gemm, "_aiter_wv_spltk", lambda: pytest.fail("noncontiguous weight reached AITER"))
+    x = torch.randn(1, 32, dtype=torch.bfloat16)
+    w = torch.randn(32, 64, dtype=x.dtype).t()
+    torch.testing.assert_close(rocm_gemm.skinny_gemm_any(x, w, None), F.linear(x, w))
+
+
+def test_no_hipblaslt_extension_for_shadowed_solution(fake_rocm_tables, monkeypatch):
+    entry = {
+        "dtype": "bfloat16", "shape": {"N": 64, "K": 32, "gated": 0},
+        "provenance": {**PROV, "stack": "test-stack"},
+    }
+    _write_table(fake_rocm_tables, "decode_gemm", "gfx942", [{
+        **entry, "rows": {"64": {"impl": "hipblaslt_tuned", "config": {"solution": 42}}, "*": {"impl": "hipblaslt"}},
+    }])
+    _write_table(fake_rocm_tables, "decode_gemm", "Test_GPU", [{**entry, "rows": {"*": {"impl": "hipblaslt"}}}])
+    monkeypatch.setattr(rocm_gemm, "_stack", lambda: pytest.fail("shadowed solution loaded hipBLASLt"))
+    assert not rocm_gemm.tunes_wide_decode()
+    assert isinstance(rocm_gemm.DecodeLinearPrePass().uuid(), bytes)
+
+
+@pytest.mark.parametrize("field", ["pre_grad_custom_pass", "post_grad_custom_post_pass"])
+def test_explicit_inductor_pass_takes_priority(fake_rocm_tables, field):
+    from torch._inductor import config
+
+    user_pass = object()
+    with config.patch(**{field: user_pass}):
+        wrapped = with_inductor_overrides(lambda: getattr(config, field), 1, rows=1)
+        assert wrapped() is user_pass
+        assert rocm_gemm.inductor_pass_overrides(1, rows=1) == {}
+
+
+@pytest.mark.parametrize("quick", [True, False])
+def test_sweep_only_emits_realisable_split_counts(quick):
+    from benchmark.kernels.decode_gemm import triton_candidates
+
+    configs = triton_candidates(64, 1024, quick=quick)
+    assert any(c["split_k"] > 1 for c in configs)
+    assert all(c["split_k"] <= -(-1024 // c["block_k"]) for c in configs)

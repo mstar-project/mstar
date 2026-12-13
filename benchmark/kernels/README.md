@@ -110,7 +110,7 @@ gets faster on a GPU without a change to model code.
   (`mstar.kernels.rocm_gemm`, `--dtype bfloat16 --shape N=...,K=...,gated=0|1`, rows by `M`).
   Linear entries pick among `aiter` (`wvSpltK`, up to 4 rows with `rows * K <= 32768`, even `N`,
   `K % 8 == 0`, unbiased), `triton` (split-K GEMV up to 16 rows), `hipblaslt_tuned` (exact-bucket
-  tuned hipBLASLt solution via AITER, guarded by `RocmPlatform.hipblaslt_stack()` which keys on
+  tuned hipBLASLt solution via AITER, guarded by `mstar.platforms.interface.hipblaslt_stack()` which keys on
   `torch.version.hip` and the single mapped `libhipblaslt` SONAME and skips tuned indices if
   multiple copies are mapped), and `hipblaslt` (`"*"` fallback). Gated entries pick `fused`
   (Triton `decode_gemv_silu_mul` up to 16 rows) or `unfused`. Timed from a captured graph with
