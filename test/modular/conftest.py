@@ -11,9 +11,10 @@ Two stubs that exist purely so test imports survive on local macOS dev:
    minimal stub so the import succeeds; tests that exercise the kernels
    themselves still need a real GPU.
 
-And two autouse fixtures: one clears the cached platform around every test, and one
-keeps a test marked ``gpu_exclusive`` from sharing the GPU with any other test of the
-session (``_gpu_neighbours``).
+And three autouse fixtures: one has the engine build a ``StubModel``'s hand-written specs,
+one clears the cached platform around every test, and one keeps a test marked
+``gpu_exclusive`` from sharing the GPU with any other test of the session
+(``_gpu_neighbours``).
 """
 import fcntl
 import os
@@ -27,6 +28,7 @@ import torch
 
 from mstar.platforms import current_platform, resolve_platform
 from mstar.platforms.dispatch import PlatformDispatch
+from mstar.utils.aiter import unavailable_reason as aiter_unavailable_reason
 
 # --- torch._dynamo.config stub --------------------------------------------
 
@@ -140,9 +142,20 @@ def torch_flag():
 def _reset_platform_state():
     resolve_platform.cache_clear()
     PlatformDispatch.reset_all()
+    aiter_unavailable_reason.cache_clear()
     # a monkeypatch on the proxy itself leaves the restored bound method in its __dict__, which
     # would answer for the platform cached at that time from then on
     vars(current_platform).clear()
+
+
+@pytest.fixture(autouse=True)
+def _node_specs(monkeypatch):
+    """A `StubModel`'s hand-written specs reach the engine (`add_node_specs`)."""
+    try:
+        from mstar.testing_utils.model import add_node_specs
+    except ImportError:  # a job without the engine's dependencies, such as dynamo-smoke, builds no stub
+        return
+    add_node_specs(monkeypatch)
 
 
 @pytest.fixture(autouse=True)

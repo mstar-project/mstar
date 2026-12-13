@@ -16,9 +16,6 @@ try:
     import triton
     import triton.language as tl
 
-    # PDL intrinsics are only reached when PDL=True (Hopper+, never on ROCm).
-    from triton.language.extra.cuda import gdc_launch_dependents, gdc_wait
-
     if _IS_ROCM_BUILD:
         # ROCm's Triton uses backend-resolved libdevice (ocml).
         from triton.language.extra import libdevice
@@ -26,7 +23,7 @@ try:
         from triton.language.extra.cuda import libdevice
 
     _HAS_TRITON = True
-except ImportError:  # no triton, or one without CUDA extras: the torch reference serves
+except ImportError:  # no triton, or one without the backend extras: the torch reference serves
     _HAS_TRITON = False
 
 # tests switch this off to run the torch reference
@@ -55,7 +52,7 @@ if _HAS_TRITON:
         sublayer's ``update_streams`` to ``x`` (the residual) and writes the result. PDL: a
         dependent launch; the first slice of ``fn`` loads before the wait on the kernel ahead."""
         if PDL:
-            gdc_launch_dependents()
+            tl.extra.cuda.gdc_launch_dependents()
         t = tl.program_id(0) * BT + tl.arange(0, BT)
         tmask = (t < T)[:, None, None]
         t = t.to(tl.int64)[:, None, None]
@@ -70,7 +67,7 @@ if _HAS_TRITON:
             w = tl.load(fn + m[None, :] * (HC * HID) + ((k // CH) * HID + k % CH)[:, None]
                         + c0, mask=(m < MIX)[None, :], other=0.0)
             if PDL and step == 0:
-                gdc_wait()
+                tl.extra.cuda.gdc_wait()
             src = x
             if UPDATE:
                 hv = tl.load(h_in + t * HID + i, mask=tmask, other=0.0)
@@ -187,7 +184,7 @@ if _HAS_TRITON:
         that loads its weights before waiting on the mix kernel ahead and unrolls the
         Sinkhorn loop."""
         if PDL:
-            gdc_launch_dependents()
+            tl.extra.cuda.gdc_launch_dependents()
         t = tl.program_id(0).to(tl.int64)
         r = tl.arange(0, HC)
         if tl.program_id(1) == 0:
@@ -197,7 +194,7 @@ if _HAS_TRITON:
                 w = tl.load(norm_w + i).to(tl.float32)
                 pre_scale = tl.load(hc_scale + 0)
                 pre_base = tl.load(hc_base + r)
-                gdc_wait()
+                tl.extra.cuda.gdc_wait()
             xs = tl.load(x + t * HC * HID + rx[:, None] * HID + i[None, :], eviction_policy=EV)
             mix, m = _hc_mix(part, t, rms_eps, HID, HC, MIX, MIXP, NSPLIT)
             pre_w = tl.sum(tl.where(m[None, :] == r[:, None], mix[None, :], 0.0), 1)
@@ -221,7 +218,7 @@ if _HAS_TRITON:
             if PDL:
                 post_scale, comb_scale = tl.load(hc_scale + 1), tl.load(hc_scale + 2)
                 post_base, comb_base = tl.load(hc_base + HC + r), tl.load(hc_base + cidx)
-                gdc_wait()
+                tl.extra.cuda.gdc_wait()
             mix, m = _hc_mix(part, t, rms_eps, HID, HC, MIX, MIXP, NSPLIT)
             post_w = tl.sum(tl.where(m[None, :] == (HC + r)[:, None], mix[None, :], 0.0), 1)
             comb_w = tl.sum(tl.where(m[None, None, :] == cidx[:, :, None], mix[None, None, :],
@@ -282,8 +279,8 @@ if _HAS_TRITON:
         FMA: one explicit fma per j, as the prefill mix does; without it the compiler picks
         which product to fuse, element by element. PDL: lets the next layer's mix start."""
         if PDL:
-            gdc_launch_dependents()
-            gdc_wait()
+            tl.extra.cuda.gdc_launch_dependents()
+            tl.extra.cuda.gdc_wait()
         t = tl.program_id(0).to(tl.int64)
         i = tl.program_id(1) * CH + tl.arange(0, CH)
         hv = tl.load(h_in + t * HID + i).to(tl.float32)

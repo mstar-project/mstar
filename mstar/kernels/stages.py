@@ -45,4 +45,4 @@ def max_fp8_stages(device=None, *, want: int = _FP8_MAX_STAGES) -> int:
     """
     smem = current_platform.max_shared_mem_per_block(device)
     fit = stages_that_fit(smem, _FP8_TILE_STAGE_BYTES, _FP8_REF_STAGES, minimum=2)
-    return want if fit >= _FP8_REF_STAGES else fit
+    return want if fit >= _FP8_REF_STAGES else min(want, fit)

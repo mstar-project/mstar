@@ -9,6 +9,7 @@ dot's summation order. A GPU whose ``moe_fp8`` table has the shape takes its til
 from __future__ import annotations
 
 import bisect
+from collections.abc import Mapping
 from typing import NamedTuple
 
 import torch
@@ -49,7 +50,8 @@ MOE_FP8 = register(KernelOp(
 # (device, fp8 dtype, H, E, I, K) -> the table's (row bounds, configs), or None without an entry
 _ROWS: dict[tuple, tuple[tuple[int, ...], tuple] | None] = {}
 on_reset(_ROWS.clear)
-_HIP_KEYS = frozenset({"waves_per_eu", "matrix_instr_nonkdim", "kpack"})
+HIP_OPTIONS = ("waves_per_eu", "matrix_instr_nonkdim", "kpack")
+_HIP_KEYS = frozenset(HIP_OPTIONS)
 _UP_KEYS = frozenset({"BLOCK_SIZE_M", "BLOCK_SIZE_N", "GROUP_SIZE_M", "num_warps", "num_stages"})
 _DOWN_KEYS = frozenset({"BN", "SPLIT", "STAGES", "num_warps"})
 
@@ -202,20 +204,35 @@ def _group_quant(x, group, *, fp8_dtype=FP8_DTYPE, swiglu=False, limit=None):
     return q, s
 
 
-def row_configs(entry) -> tuple[tuple[dict, dict], ...]:
+def _reject_hip_options(entry, m: int | None, up: dict, down: dict) -> None:
+    """Reject HIP compiler options in either GEMM of a non-ROCm table."""
+    for gemm, config in (("gate/up", up), ("down", down)):
+        stray = [name for name in HIP_OPTIONS if name in config]
+        if stray:
+            raise ValueError(f"{entry.source}: row {'*' if m is None else m}'s {gemm} GEMM carries HIP "
+                             f"compiler options {stray}, which only an AMD GPU's launch takes")
+
+
+def row_configs(entry, *, for_launch: bool = False) -> tuple[tuple[dict, dict], ...]:
     """A ``moe_fp8`` entry's rows as (gate/up, down) configs. A row whose tiles miss a key or
     carry an unknown one (HIP options aside), or whose down tiles don't divide the hidden size
-    (the down kernel would skip columns), raises."""
+    (the down kernel would skip columns), raises. Offline inspection works on any host.
+    Serving and sweeps also reject HIP options for non-ROCm launches."""
+    check_hip = for_launch and not current_platform.is_rocm()
     hidden = dict(entry.shape)["H"]
     configs = []
     for m, choice in entry.rows:
         up = dict(choice.config or {})
         down = up.pop("down", {})
-        if (set(up) - _HIP_KEYS != _UP_KEYS or set(down) - _HIP_KEYS != _DOWN_KEYS
+        if (not isinstance(down, Mapping)
+                or set(up) - _HIP_KEYS != _UP_KEYS or set(down) - _HIP_KEYS != _DOWN_KEYS
+                or any(type(down[k]) is not int or down[k] <= 0 for k in ("SPLIT", "BN"))
                 or hidden % (down["SPLIT"] * down["BN"])):
             raise ValueError(f"{entry.source}: moe_fp8 row {m or '*'} needs the gate/up tiles "
                              f"{sorted(_UP_KEYS)} and down tiles {sorted(_DOWN_KEYS)} that divide "
                              f"H={hidden}, HIP options aside: {choice.config}")
+        if check_hip:
+            _reject_hip_options(entry, m, up, down)
         configs.append((up, down))
     return tuple(configs)
 
@@ -226,7 +243,7 @@ def _table_rows(device, fp8_dtype, hidden, num_experts, inter, top_k):
     key = (device, fp8_dtype, hidden, num_experts, inter, top_k)
     if key not in _ROWS:
         entry = MOE_FP8.lookup(fp8_dtype, {"H": hidden, "E": num_experts, "I": inter, "K": top_k}, device)
-        _ROWS[key] = None if entry is None else (row_bounds(entry.rows), row_configs(entry))
+        _ROWS[key] = None if entry is None else (row_bounds(entry.rows), row_configs(entry, for_launch=True))
     return _ROWS[key]
 
 

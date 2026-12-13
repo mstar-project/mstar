@@ -296,6 +296,7 @@ def dispatch_experts_fused(
     routing_weights: torch.Tensor,
     skip_invalid: bool = False,
     lora: ExpertsLora | None = None,
+    softcaps: tuple[float, float] | None = None,
 ) -> torch.Tensor:
     """Naive per-expert dispatch using the fused HF checkpoint layout.
 
@@ -314,6 +315,8 @@ def dispatch_experts_fused(
             those slots contribute nothing.
         lora: per-request LoRA deltas on the experts, as ``fused_experts``
             adds them.
+        softcaps: ``(gate, up)`` caps of the softcapped SwiGLU, as
+            ``fused_experts`` takes them.
     """
     final_hidden_states = torch.zeros_like(hidden_states)
 
@@ -337,7 +340,12 @@ def dispatch_experts_fused(
             gathered = token_idx * top_k + top_k_pos
             lora.gate_up_(current_state, gate_up, gathered=gathered)
         gate, up = gate_up.chunk(2, dim=-1)
-        act = F.silu(gate) * up
+        if softcaps is None:
+            act = F.silu(gate) * up
+        else:
+            g, u = gate.float(), up.float()
+            act = (softcaps[0] * torch.tanh(g / softcaps[0]) * torch.sigmoid(g)
+                   * softcaps[1] * torch.tanh(u / softcaps[1])).to(gate.dtype)
         current_hidden_states = torch.mm(act, down_proj[expert_idx].T)
         if lora is not None:
             lora.down_(act, current_hidden_states, gathered=gathered)
@@ -469,9 +477,12 @@ class FusedExperts(nn.Module, LoraCapable):
         intermediate_size: int,
         comm_group: CommGroup | None = None,
         expert_parallel: bool = False,
+        softcaps: tuple[float, float] | None = None,
     ) -> None:
         super().__init__()
         group = comm_group or CommGroup.trivial()
+        # ``(gate, up)`` caps of a softcapped SwiGLU (`fused_experts`), None for plain SwiGLU
+        self.softcaps = softcaps
         self.num_experts = num_experts
         self.hidden_size = hidden_size
         self.intermediate_size = intermediate_size
@@ -604,11 +615,11 @@ class FusedExperts(nn.Module, LoraCapable):
             return _fused_experts(
                 hidden_states, self.gate_up_proj, self.down_proj,
                 routing_weights, selected_experts, skip_invalid=skip_invalid, alignment=alignment,
-                lora=lora,
+                lora=lora, softcaps=self.softcaps,
             )
         return dispatch_experts_fused(
             hidden_states, self.gate_up_proj, self.down_proj, self.num_local_experts,
-            selected_experts, routing_weights, skip_invalid=skip_invalid, lora=lora,
+            selected_experts, routing_weights, skip_invalid=skip_invalid, lora=lora, softcaps=self.softcaps,
         )
 
 
@@ -732,9 +743,6 @@ def _down_proj_fp8_weight_loader(
 def moe_decode_runs_on(device: torch.device) -> bool:
     """Whether the small-batch NVIDIA decode chain (``fused_moe.decode``) and its router
     kernel run on ``device``.
-
-    Kept outside ``fused_moe.decode`` so checking it on ROCm does not import
-    ``triton.language.extra.cuda``.
     """
     return torch.device(device).type == "cuda" and current_platform.is_cuda()
 
@@ -802,6 +810,10 @@ class ParallelSparseMoeBlock(nn.Module):
     ``token_valid`` (``(tokens,)`` bool) marks padding rows False; they skip every
     routed-expert GEMM.
 
+    ``reduce_results`` False skips the all-reduce and returns this rank's partial sum,
+    for a caller that reduces it in a fused kernel; a shared expert must then return
+    its partial too.
+
     ``track_expert_load`` (EP only, off by default, CUDA-graph safe) accumulates
     per-expert slot counts of the valid rows in the ``expert_load`` buffer; read and
     reset it with :meth:`pop_expert_load`.
@@ -829,6 +841,7 @@ class ParallelSparseMoeBlock(nn.Module):
         self.num_experts_per_tok = num_experts_per_tok
         self.moe_intermediate_size = moe_intermediate_size
         self.expert_parallel = expert_parallel
+        self.reduce_results = True
 
         self.gate = router if router is not None else TopKRouter(
             hidden_size=hidden_size,
@@ -897,7 +910,7 @@ class ParallelSparseMoeBlock(nn.Module):
                 self.comm_group, routing_weights, selected_experts,
             )
         out = self.experts(flat, routing_weights, selected_experts, token_valid=token_valid, alignment=alignment)
-        if self.comm_group.world_size > 1:
+        if self.comm_group.world_size > 1 and self.reduce_results:
             out = self.comm_group.all_reduce(out)
         if shared is not None:
             out = out + torch.sigmoid(self.shared_expert_gate(flat)) * shared

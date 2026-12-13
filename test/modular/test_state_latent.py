@@ -256,9 +256,9 @@ class _StubMLAPages(_StubLatentKV):
     """Pages in the MLA layout, (pages, page_size, rank + rope_dim) per layer, where a step writes token t to page 0,
     slot t."""
 
-    def __init__(self):
-        super().__init__()
-        self.pages = torch.zeros(LAYERS, 2, SLOTS, RANK + ROPE)
+    def __init__(self, rope_slot=ROPE):
+        super().__init__(RANK + rope_slot)
+        self.pages = torch.zeros(LAYERS, 2, SLOTS, RANK + rope_slot)
         self.kv_cache = SimpleNamespace(layout=KVLayout.MLA, dtype=self.pages.dtype, device=self.pages.device,
                                         tensor=self.pages)
 
@@ -317,6 +317,13 @@ def test_the_latent_handle_takes_the_fused_prep_on_mla_pages(_op):
     )
     h.fused_target(0, False)
     assert 0 in h._scratch and 0 not in h._kept, "a fused op with keep=False is layer 0's scratch add"
+
+
+def test_nope_prep_writes_fused_only_without_padding(_op):
+    write = _op(PagedLatent())
+    for width in (0, 16):
+        h = _handle(_latent(rope_dim=0), kv=_StubMLAPages(rope_slot=width))
+        assert h.takes_fused(write.op) is (width == 0)
 
 
 def test_a_latent_handle_takes_no_nhd_format(_op):

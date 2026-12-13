@@ -7,7 +7,7 @@ import torch
 from mstar.communication.tensors import NameToTensorList
 from mstar.engine.accelerator_graph_config import AcceleratorGraphConfig
 from mstar.model.command_a_plus.components.vision import CommandAPlusVisionEncoder
-from mstar.model.components.sampled_token_decoder import DeclaredTokenDecoder
+from mstar.model.components.sampled_token_decoder import SampledTokenDecoder
 from mstar.model.submodule_base import NodeInputs, NodeSubmodule
 
 
@@ -50,7 +50,7 @@ class CommandAPlusVisionSubmodule(NodeSubmodule):
         }
 
 
-class CommandAPlusLLMSubmodule(DeclaredTokenDecoder):
+class CommandAPlusLLMSubmodule(SampledTokenDecoder):
     """The Command A+ text stack; image rows are spliced in at their pads."""
 
     # Decode replays CUDA graphs of the same eager kernels; torch.compile stays

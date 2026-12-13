@@ -71,6 +71,68 @@ def test_matches_the_shared_runner(tokens, limit, hidden):
 
 
 @gpu
+@pytest.mark.parametrize("rows, width", [(1, 1152), (300, 384)])
+def test_softcapped_swiglu_matches_its_formula(rows, width):
+    """``cap(gate, 4) * sigmoid(gate) * cap(up, 25)``, ``cap(x, c) = c * tanh(x / c)``, on inputs past both caps."""
+    from mstar.utils.fused_moe.kernels import act_and_mul_triton
+
+    torch.manual_seed(0)
+    h1 = (torch.randn(rows, 2 * width, device="cuda") * 40).to(torch.bfloat16)
+    h2 = torch.empty(rows, width, device="cuda", dtype=torch.bfloat16)
+    act_and_mul_triton(h1, h2, activation="silu", softcaps=(4.0, 25.0))
+    g, u = h1.float().chunk(2, dim=1)
+    want = 4 * torch.tanh(g / 4) * torch.sigmoid(g) * 25 * torch.tanh(u / 25)
+    torch.testing.assert_close(h2.float(), want.to(torch.bfloat16).float(), rtol=1e-2, atol=1e-2)
+
+
+@gpu
+@pytest.mark.parametrize("tokens", [1, 4])
+def test_softcapped_experts_at_decode_match_their_formula(tokens, monkeypatch):
+    """Check Inkling's softcapped SwiGLU on inputs past both caps. Supply fitting tiles to
+    exercise the NVIDIA per-pair path. ROCm uses grouped GEMMs with BF16 scratch buffers."""
+    from mstar.platforms import current_platform
+    from mstar.utils.fused_moe.runner import fused_experts, runs_per_pair
+
+    torch.manual_seed(0)
+    # Inkling 2's experts
+    E, H, inter, top_k = 128, 2304, 1152, 8
+    x = (torch.randn(tokens, H, device="cuda") * 2).to(torch.bfloat16)
+    w1 = (torch.randn(E, 2 * inter, H, device="cuda") * 0.2).to(torch.bfloat16)
+    w2 = (torch.randn(E, H, inter, device="cuda") * 0.02).to(torch.bfloat16)
+    ids = torch.stack([torch.randperm(E, device="cuda")[:top_k] for _ in range(tokens)]).int()
+    weights = torch.rand(tokens, top_k, device="cuda")
+    per_pair = current_platform.is_cuda()
+    if per_pair:
+        from mstar.utils.fused_moe import decode
+
+        fitting = decode._Tuning(pair_max_tokens=7, gate_up=((None, dict(bj=4, bk=256, warps=4)),),
+                                 down=((None, dict(bn=32, bc=128, warps=8)),))
+        monkeypatch.setattr(decode, "routed_tuning", lambda *_: fitting)
+    assert runs_per_pair(x, w1, top_k) == per_pair
+
+    def scratch(value):
+        # Grouped experts store the gate/up, activation and weighted down outputs before reduction.
+        return value if per_pair else value.to(x.dtype).float()
+
+    got = fused_experts(x, w1, w2, weights, ids, softcaps=(4.0, 25.0))
+    want = torch.empty(tokens, top_k, H, device="cuda")
+    for t in range(tokens):
+        for k in range(top_k):
+            e = int(ids[t, k])
+            g, u = scratch(x[t].float() @ w1[e].float().T).chunk(2)
+            act = 4 * torch.tanh(g / 4) * torch.sigmoid(g) * 25 * torch.tanh(u / 25)
+            want[t, k] = scratch(weights[t, k] * (scratch(act) @ w2[e].float().T))
+    if per_pair:
+        torch.testing.assert_close(got.float(), want.sum(dim=1), rtol=2e-2, atol=2e-2)
+    else:
+        # Cancellation can magnify one BF16 rounding step in a single expert. Check the
+        # weighted results before cancellation, then require the exact sum of those slots.
+        slots = fused_experts(x, w1, w2, weights, ids, softcaps=(4.0, 25.0), reduce_results=False)
+        torch.testing.assert_close(slots.float(), want, rtol=2e-2, atol=2e-2)
+        torch.testing.assert_close(got, slots.float().sum(dim=1).to(x.dtype), rtol=0, atol=0)
+
+
+@gpu
 @pytest.mark.parametrize("rows, width", [(1, 4096), (300, 4096), (2401, 256), (77, 384)])
 @pytest.mark.parametrize("limit", [10.0, None])
 def test_glue_kernels_match_the_shared_ones(rows, width, limit):
@@ -161,6 +223,10 @@ def test_tiles_take_the_table_row_of_the_shape_and_format(moe_fp8_table):
 
 
 @pytest.mark.parametrize("row", [
+    {**ROW, "down": None},
+    {**ROW, "down": {**ROW["down"], "BN": 0}},
+    {**ROW, "down": {**ROW["down"], "SPLIT": -1}},
+    {**ROW, "down": {**ROW["down"], "SPLIT": "4"}},
     {**ROW, "down": {"BN": 64, "SPLIT": 128, "num_warps": 4, "STAGES": 2}},  # 4096 / 128 < 64: skips columns
     {**ROW, "down": {"BN": 64, "SPLIT": 4, "num_warps": 4}},
     {**ROW, "down": {"BN": 64, "SPLIT": 4, "num_warps": 4, "STAGES": 2, "BLOCK_SIZE_N": 64}},
@@ -171,17 +237,32 @@ def test_a_row_the_kernels_cant_take_is_refused(moe_fp8_table, row):
     moe_fp8_table({"*": {"impl": "triton", "config": row}})
     with pytest.raises(ValueError, match="down tiles"):
         _tiles(1)
-    # HIP options ride along
-    moe_fp8_table({"*": {"impl": "triton", "config": {**ROW, "waves_per_eu": 2, "down": {
-        **ROW["down"], "matrix_instr_nonkdim": 16}}}})
-    assert _tiles(1).gate_up["waves_per_eu"] == 2 and _tiles(1).down_pair["matrix_instr_nonkdim"] == 16
+
+
+@pytest.mark.parametrize("gemm", ["gate/up", "down"])
+@pytest.mark.parametrize(("option", "value"), [("waves_per_eu", 2), ("matrix_instr_nonkdim", 16), ("kpack", 2)])
+def test_fp8_hip_options_in_a_table_off_rocm_are_refused(moe_fp8_table, monkeypatch, gemm, option, value):
+    """A CUDA override copied from an AMD table must fail before reaching either launch."""
+    from mstar import platforms
+
+    row = {**ROW, "down": dict(ROW["down"])}
+    config = row if gemm == "gate/up" else row["down"]
+    config[option] = value
+    moe_fp8_table({"*": {"impl": "triton", "config": row}}, dtype="float8_e4m3fn")
+    monkeypatch.setattr(platforms, "resolve_platform", platforms.CudaPlatform)
+    message = rf"Test_GPU\.json: row \*'s {gemm} GEMM carries HIP compiler options.*{option}"
+    with pytest.raises(ValueError, match=message):
+        _tiles(1, torch.float8_e4m3fn)
+    monkeypatch.setattr(platforms, "resolve_platform", platforms.RocmPlatform)
+    tiles = _tiles(1, torch.float8_e4m3fn)
+    assert (tiles.gate_up if gemm == "gate/up" else tiles.down_pair)[option] == value
 
 
 def test_shipped_moe_fp8_tables_parse_and_fit():
     """Every shipped row reaches launches the kernels accept, HIP options in AMD tables only."""
     from mstar.kernels import table
 
-    hip = {"waves_per_eu", "matrix_instr_nonkdim", "kpack"}
+    hip = set(prefill.HIP_OPTIONS)
     paths = sorted((table.TABLE_DIR / "moe_fp8").glob("*.json"))
     for path in paths:
         for entry in table.load_table(path, "moe_fp8"):

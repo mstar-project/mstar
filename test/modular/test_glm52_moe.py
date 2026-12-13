@@ -277,17 +277,19 @@ def test_default_dispatch_is_fused_where_the_kernel_runs(monkeypatch):
     assert block._use_fused is False
 
 
-def test_fnuz_experts_take_the_prefill_kernels_at_every_size(monkeypatch):
-    """Where the GPU multiplies FNUZ fp8 (a gfx942), loading converts the experts once and
-    every batch takes the prefill kernels: the runner reads e4m3fn bytes only."""
+@pytest.mark.parametrize("native", [torch.float8_e4m3fnuz, torch.float8_e4m3fn], ids=["gfx942", "gfx950"])
+def test_rocm_experts_take_the_grouped_kernels_at_every_size(monkeypatch, native):
+    """Only FNUZ needs a conversion, but both AMD formats use the grouped kernel at decode."""
     import mstar.model.glm52.components.moe as moe_mod
     from mstar import platforms
 
-    fnuz = torch.float8_e4m3fnuz
+    fnuz = native == torch.float8_e4m3fnuz
     monkeypatch.setattr(moe_mod, "fused_fp8_available", lambda dev, block: True)
     monkeypatch.setattr(
         platforms, "resolve_platform",
-        lambda: types.SimpleNamespace(is_cuda=lambda: False, is_rocm=lambda: True, fp8_dtype=lambda device=None: fnuz),
+        lambda: types.SimpleNamespace(
+            is_cuda=lambda: False, is_rocm=lambda: True, fp8_dtype=lambda device=None: native,
+        ),
     )
     torch.manual_seed(7)
     block = _bf16_block(Glm52ModelConfig.reduced_fp8(block=BLOCK))
@@ -300,16 +302,17 @@ def test_fnuz_experts_take_the_prefill_kernels_at_every_size(monkeypatch):
     gate_up = exp.gate_up_proj_fp8.data.clone()
     block.process_weights_after_loading("cuda")
     block.process_weights_after_loading("cuda")  # converts once
-    assert block._use_fused and block.fp8_dtype == fnuz
+    assert block._use_fused and block.fp8_dtype == native
     assert not block._decode_kernel and not block._router_kernel
-    assert torch.equal(exp.gate_up_proj_fp8.data, gate_up.masked_fill(gate_up == 0x80, 0))
-    assert bool((exp.down_proj_scale_inv == 1.0).all())
+    expected = gate_up.masked_fill(gate_up == 0x80, 0) if fnuz else gate_up
+    assert torch.equal(exp.gate_up_proj_fp8.data, expected)
+    assert bool((exp.down_proj_scale_inv == (1.0 if fnuz else 0.5)).all())
 
     seen = []
     monkeypatch.setattr(block, "_dispatch_prefill", lambda flat, w, ids: seen.append(flat.shape[0]) or
                         torch.zeros_like(flat))
     fake = types.ModuleType("mstar.utils.fused_moe")
-    fake.fused_experts_fp8 = lambda *a, **k: pytest.fail("the runner read FNUZ bytes")
+    fake.fused_experts_fp8 = lambda *a, **k: pytest.fail("ROCm bypassed grouped kernels")
     monkeypatch.setitem(sys.modules, "mstar.utils.fused_moe", fake)
     for tokens in (1, 64, 65):
         block(torch.randn(tokens, block.hidden_size).bfloat16())

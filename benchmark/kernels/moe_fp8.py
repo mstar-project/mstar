@@ -93,7 +93,7 @@ class MoeFp8Sweep:
 
     def check(self, entry: TableEntry) -> None:
         """Refuse an entry the kernels' lookup would refuse."""
-        prefill.row_configs(entry)
+        prefill.row_configs(entry, for_launch=True)
 
     def builtin(self, m: int) -> Choice:
         t = prefill.tiles(m, self.E, BLOCK)

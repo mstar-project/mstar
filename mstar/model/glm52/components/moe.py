@@ -95,6 +95,7 @@ class Glm52SparseMoeBlock(nn.Module):
         self._decode_kernel = tuned
         self._router_kernel = tuned
         self._prefill_kernel = True
+        self._grouped_only = False
         # the e4m3 format of the expert bytes: the checkpoint's, or the GPU's after loading
         self.fp8_dtype = FP8_DTYPE
 
@@ -219,9 +220,9 @@ class Glm52SparseMoeBlock(nn.Module):
         # topk_weights stay fp32 into the combine, as in HF's experts.
         topk_weights, topk_ids, _ = self.gate(flat)
         if self.fp8_experts:
-            # the runner (fused_experts_fp8) reads e4m3fn bytes only: FNUZ ones take the prefill
-            # kernels at every size
-            if self._use_fused and (self.fp8_dtype != FP8_DTYPE or (
+            # AMD uses the grouped kernels at every size, even where the native
+            # format is e4m3fn and the runner could read the weights.
+            if self._use_fused and (self._grouped_only or (
                     self._prefill_kernel and flat.shape[0] > _DECODE_MAX_TOKENS)):
                 routed = self._dispatch_prefill(flat, topk_weights, topk_ids)
                 if self.tp_size > 1 and not self._sum_partials:
@@ -383,6 +384,7 @@ class Glm52SparseMoeBlock(nn.Module):
             return
         dispatch = prepare_fp8_experts_(self.experts, self.fp8_dtype, dev, use_fused=self._use_fused)
         self.fp8_dtype = dispatch.fp8_dtype
+        self._grouped_only = self._use_fused and not dispatch.use_decode_chain
         if self._use_fused:
             self._decode_kernel = self._decode_kernel and dispatch.use_decode_chain
             self._router_kernel = self._router_kernel and dispatch.use_decode_chain
@@ -392,7 +394,8 @@ class Glm52SparseMoeBlock(nn.Module):
             logger.info(
                 "Glm52SparseMoeBlock routed-expert backend: %s "
                 "(kernels=%s, decode kernels=%s, block_size=%s, experts in %s, tp_size=%d).",
-                "fused_experts_fp8 W8A8" if self._use_fused
+                "grouped moe_fp8 W8A8" if self._grouped_only
+                else "fused_experts_fp8 W8A8" if self._use_fused
                 else "fp8-resident reference dispatch",
                 self.kernels, self._decode_kernel and self._use_fused, self.block_size,
                 self.fp8_dtype, self.tp_size,

@@ -4,7 +4,7 @@ Covers the waveform preprocessing (resampling, downmix, normalization, the
 40 s cap), the tokenizer and CTC decoding, the checkpoint name mapping and
 weight-norm fold, the encoder's padding masks, the model contract (graph,
 process_prompt, postprocess), the submodule's batched forward, and the
-transcription route end to end through the adapter with the model in-process.
+adapter and audio windowing policy.
 """
 
 import io
@@ -786,7 +786,7 @@ def test_load_audio_returns_16k_mono(tiny_model, tmp_path, monkeypatch):
 
 
 # --------------------------------------------------------------------------
-# adapter and the transcription route, with the model in-process
+# adapter and audio windowing, with the model in-process
 # --------------------------------------------------------------------------
 
 
@@ -808,127 +808,7 @@ def test_adapter_maps_the_request():
     assert ad.parse_transcript(" habari yako ", req).text == "habari yako"
 
 
-class _InProcessAPI:
-    """The APIServer surface the transcription route uses, running the model
-    in-process: load_audio -> process_prompt -> the node -> postprocess."""
-
-    def __init__(self, model, upload_dir):
-        self.model = model
-        self.upload_dir = Path(upload_dir)
-        self.sub = model.get_submodule(ENCODER_NODE, "cpu")
-        self.results: dict[str, list] = {}
-        self.submits: list = []
-
-    def submit_request(self, **kw):
-        self.submits.append(kw)
-        path = kw["file_paths"]["audio"][0]
-        loaded = self.model.load_audio(path, "cpu").data
-        tensors = self.model.process_prompt(
-            kw["text"],
-            kw["input_modalities"],
-            kw["output_modalities"],
-            {"audio_inputs": [loaded]},
-            **kw["model_kwargs"],
-        )
-        ids = _run_node(self.sub, tensors[WAVEFORM])["r0"]
-        text = self.model.postprocess(ids, "text")
-        self.results[kw["request_id"]] = [types.SimpleNamespace(modality="text", data=text, metadata={})]
-        return kw["request_id"]
-
-    async def collect_results(self, request_id, raw_request=None):
-        return self.results.pop(request_id)
-
-    async def iter_result_chunks(self, request_id):
-        for chunk in self.results.pop(request_id):
-            yield chunk
-
-    def release_request(self, request_id):
-        self.results.pop(request_id, None)
-
-
-@pytest.fixture
-def route(tiny_model, tmp_path, monkeypatch):
-    pytest.importorskip("fastapi")
-    pytest.importorskip("httpx")
-    from fastapi import FastAPI
-    from fastapi.testclient import TestClient
-
-    import mstar.api_server
-
-    api = _InProcessAPI(tiny_model, tmp_path / "uploads")
-    api.model_name = KEYS[0]
-    fake_ep = types.ModuleType("mstar.api_server.entrypoint")
-    fake_ep.api_server = api
-    monkeypatch.setitem(sys.modules, "mstar.api_server.entrypoint", fake_ep)
-    monkeypatch.setattr(mstar.api_server, "entrypoint", fake_ep, raising=False)
-    monkeypatch.setitem(sys.modules, "soundfile", None)
-    monkeypatch.setitem(sys.modules, "torchcodec", None)
-    monkeypatch.setitem(sys.modules, "torchcodec.decoders", None)
-    from mstar.api_server.openai.router import router
-
-    app = FastAPI()
-    app.include_router(router)
-    return TestClient(app), api
-
-
-def _wav_upload(seconds: float, rate: int = 16000, seed: int = 0) -> bytes:
-    path = io.BytesIO()
-    samples = np.random.default_rng(seed).uniform(-0.3, 0.3, int(seconds * rate))
-    pcm = np.round(samples * 32767).astype("<i2")
-    with wave.open(path, "wb") as wf:
-        wf.setnchannels(1)
-        wf.setsampwidth(2)
-        wf.setframerate(rate)
-        wf.writeframes(pcm.tobytes())
-    return path.getvalue()
-
-
-def test_transcription_route_end_to_end(route, tiny_model, tmp_path):
-    client, api = route
-    upload = _wav_upload(2.5)
-    r = client.post(
-        "/v1/audio/transcriptions",
-        data={"model": KEYS[0], "language": "yo", "response_format": "json"},
-        files={"file": ("clip.wav", upload, "audio/wav")},
-    )
-    assert r.status_code == 200, r.text
-    # the same text as running the pieces by hand on the same file
-    path = tmp_path / "same.wav"
-    path.write_bytes(upload)
-    wave_in = audio.preprocess(audio.load_waveform(str(path)))
-    expected = tiny_model.postprocess(_run_node(api.sub, [wave_in])["r0"], "text").decode()
-    assert r.json() == {"text": expected.strip()}
-    assert len(api.submits) == 1 and api.submits[0]["input_modalities"] == ["audio"]
-    # no timestamps, and this fixture can't read the upload's duration (no
-    # soundfile/torchcodec), so the one window is untimed: no segments, one srt cue
-    r = client.post(
-        "/v1/audio/transcriptions",
-        data={"model": KEYS[0], "response_format": "verbose_json"},
-        files={"file": ("clip.wav", upload, "audio/wav")},
-    )
-    assert r.status_code == 200, r.text
-    assert r.json()["text"] == expected.strip() and r.json()["segments"] == []
-    r = client.post(
-        "/v1/audio/transcriptions",
-        data={"model": KEYS[0], "response_format": "srt"},
-        files={"file": ("clip.wav", upload, "audio/wav")},
-    )
-    assert r.status_code == 200 and r.text.count(" --> ") == 1, r.text
-
-
-def test_transcription_route_rejects_an_over_cap_clip_it_cannot_window(route):
-    # without soundfile/torchcodec the route cannot read the duration to window
-    # the upload, so the model sees all 41 s and refuses it rather than cutting it
-    client, api = route
-    r = client.post(
-        "/v1/audio/transcriptions",
-        data={"model": KEYS[0]},
-        files={"file": ("long.wav", _wav_upload(41), "audio/wav")},
-    )
-    assert r.status_code == 400 and "at most 40 s" in r.text, (r.status_code, r.text)
-
-
-def test_long_uploads_are_cut_into_balanced_windows(tmp_path):
+def test_long_uploads_are_cut_into_balanced_windows():
     """Windows of at most 15 s, of about equal length before each cut moves
     back (at most 2 s) to a pause: none shorter than half a window less 2 s."""
     from mstar.api_server import media_io
@@ -952,7 +832,7 @@ def test_long_uploads_are_cut_into_balanced_windows(tmp_path):
 
 
 class _WaveSoundfile(types.ModuleType):
-    """``soundfile`` for WAV files over the standard library, so the route can
+    """``soundfile`` for WAV files over the standard library, so the planner can
     read durations and decode windowed uploads where soundfile isn't installed."""
 
     def __init__(self):
@@ -994,12 +874,6 @@ class _WaveSoundFile:
         return block if always_2d or block.shape[1] > 1 else block[:, 0]
 
 
-@pytest.fixture
-def windowing_route(route, monkeypatch):
-    monkeypatch.setitem(sys.modules, "soundfile", _WaveSoundfile())
-    return route
-
-
 def _wav_bytes(samples: np.ndarray, rate: int = 16000) -> bytes:
     buf = io.BytesIO()
     with wave.open(buf, "wb") as wf:
@@ -1010,100 +884,88 @@ def _wav_bytes(samples: np.ndarray, rate: int = 16000) -> bytes:
     return buf.getvalue()
 
 
-def test_a_long_upload_ending_in_silence_is_transcribed(windowing_route):
-    client, api = windowing_route
+def _adapter_planner(audio_path: Path, upload_dir: Path, window_seconds: float | None = None):
+    from mstar.api_server.openai.adapters import OmnilingualASRAdapter
+    from mstar.api_server.openai.audio_windows import WindowPlanner
+
+    ad = OmnilingualASRAdapter()
+    max_s = ad.window_seconds if window_seconds is None else window_seconds
+    whole_s = ad.whole_seconds if window_seconds is None else window_seconds
+    return WindowPlanner(
+        str(audio_path), max_s, upload_dir,
+        balanced=ad.balanced_windows, search_seconds=ad.window_search_seconds,
+        frame_seconds=ad.window_frame_seconds, whole_seconds=whole_s,
+    )
+
+
+def test_a_long_upload_ending_in_silence_is_windowed_and_transcribed(tiny_model, tmp_path, monkeypatch):
+    monkeypatch.setitem(sys.modules, "soundfile", _WaveSoundfile())
+    sub = tiny_model.get_submodule(ENCODER_NODE, "cpu")
     rng = np.random.default_rng(3)
     samples = np.concatenate([rng.uniform(-0.3, 0.3, 38 * 16000), np.zeros(round(2.01 * 16000))])
-    for fields, windows in (({}, 3), ({"window_seconds": "40"}, 2)):
-        api.submits.clear()
-        r = client.post(
-            "/v1/audio/transcriptions",
-            data={"model": KEYS[0], **fields},
-            files={"file": ("long.wav", _wav_bytes(samples), "audio/wav")},
-        )
-        assert r.status_code == 200, r.text
-        assert len(api.submits) >= windows
-        assert all("window_seconds" not in s["model_kwargs"] for s in api.submits)
+    for window_seconds, expected_min in ((None, 3), (40.0, 2)):
+        work = tmp_path / f"w_{window_seconds}"
+        work.mkdir()
+        path = work / "long.wav"
+        path.write_bytes(_wav_bytes(samples))
+        planner = _adapter_planner(path, work, window_seconds)
+        try:
+            windows = planner.fixed()
+            assert len(windows) >= expected_min
+            for win in windows:
+                loaded = tiny_model.load_audio(win.path, "cpu").data
+                tensors = tiny_model.process_prompt("", ["audio"], ["text"], {"audio_inputs": [loaded]})
+                ids = _run_node(sub, tensors[WAVEFORM])["r0"]
+                assert isinstance(tiny_model.postprocess(ids, "text"), bytes)
+        finally:
+            planner.cleanup()
 
 
-def test_uploads_up_to_20_s_are_heard_whole_and_longer_ones_in_16_s_windows(windowing_route):
-    client, api = windowing_route
+def test_uploads_up_to_20_s_are_heard_whole_and_longer_ones_in_16_s_windows(tmp_path, monkeypatch):
+    monkeypatch.setitem(sys.modules, "soundfile", _WaveSoundfile())
     rng = np.random.default_rng(5)
-    for seconds, fields, windows in ((20.0, {}, 1), (21.0, {}, 2), (39.0, {}, 3), (18.0, {"window_seconds": "10"}, 2)):
+    for i, (seconds, override, expected) in enumerate((
+        (20.0, None, 1), (21.0, None, 2), (39.0, None, 3), (18.0, 10.0, 2),
+    )):
         # every frame equally loud, so each cut stays on its nominal boundary
         samples = 0.3 * rng.choice([-1.0, 1.0], int(seconds * 16000))
-        api.submits.clear()
-        r = client.post(
-            "/v1/audio/transcriptions",
-            data={"model": KEYS[0], **fields},
-            files={"file": ("a.wav", _wav_bytes(samples), "audio/wav")},
-        )
-        assert r.status_code == 200, r.text
-        assert len(api.submits) == windows, (seconds, fields, len(api.submits))
+        work = tmp_path / f"case_{i}"
+        work.mkdir()
+        path = work / "a.wav"
+        path.write_bytes(_wav_bytes(samples))
+        planner = _adapter_planner(path, work, override)
+        try:
+            assert len(planner.fixed()) == expected, (seconds, override)
+        finally:
+            planner.cleanup()
 
 
 def test_the_planner_takes_the_adapters_window_policy(tmp_path):
-    from mstar.api_server.openai.adapters import OmnilingualASRAdapter
-    from mstar.api_server.openai.serving_transcriptions import planner_for
-
     path = tmp_path / "a.wav"
     path.write_bytes(_wav_bytes(np.zeros(16000)))
-    planner = planner_for(OmnilingualASRAdapter(), str(path), tmp_path)
+    planner = _adapter_planner(path, tmp_path)
     assert (planner.max_seconds, planner.whole_seconds, planner.balanced) == (16.0, 20.0, True)
     assert (planner.search_seconds, planner.frame_seconds) == (5.0, 0.1)
     # a short window a request asks for searches at most a third of its length
-    planner = planner_for(OmnilingualASRAdapter(), str(path), tmp_path, 6.0)
+    planner = _adapter_planner(path, tmp_path, 6.0)
     assert (planner.max_seconds, planner.whole_seconds, planner.search_seconds) == (6.0, 6.0, 2.0)
 
 
-def test_window_seconds_is_bounded_by_the_clip_cap(windowing_route):
-    client, api = windowing_route
-    for bad in ("4", "41", "nan", "soon"):
-        r = client.post(
-            "/v1/audio/transcriptions",
-            data={"model": KEYS[0], "window_seconds": bad},
-            files={"file": ("a.wav", _wav_bytes(np.zeros(16000)), "audio/wav")},
-        )
-        assert r.status_code == 400 and "window_seconds must be between 5 and 40" in r.text, (bad, r.text)
-    assert api.submits == []
-
-
-def test_a_windowed_upload_at_a_crafted_rate_is_refused_before_resampling(windowing_route, monkeypatch):
-    """Uploads over the window length are decoded by the route, not the model:
-    a 41 s WAV at 100,003 Hz used to build a 1.6G-float resampling kernel there
-    (seconds of a blocked event loop) before any check ran."""
-    client, api = windowing_route
+def test_a_windowed_upload_at_a_crafted_rate_is_refused_before_resampling(tmp_path, monkeypatch):
+    """Uploads over the window length are decoded by ``WindowPlanner``, not the
+    model: a 41 s WAV at 100,003 Hz must be refused before any resampling."""
+    monkeypatch.setitem(sys.modules, "soundfile", _WaveSoundfile())
 
     def no_resample(*args, **kwargs):
         raise AssertionError("resampled from an unsupported rate")
 
     monkeypatch.setattr(torchaudio.functional, "resample", no_resample)
-    r = client.post(
-        "/v1/audio/transcriptions",
-        data={"model": KEYS[0]},
-        files={"file": ("odd.wav", _wav_bytes(np.zeros(41 * 100003), 100003), "audio/wav")},
-    )
-    assert r.status_code == 400 and "unsupported sample rate 100003 Hz" in r.text, r.text
-    assert api.submits == []
-    assert list(api.upload_dir.iterdir()) == []
-
-
-@pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("error", [RuntimeError, ImportError])
-def test_a_windowed_upload_that_fails_to_decode_is_removed(windowing_route, monkeypatch, stream, error):
-    # the header is readable, the body is not: the decode raises something other than ValueError
-    from mstar.api_server import media_io
-
-    def broken(path, sample_rate, max_seconds=None):
-        raise error("corrupt stream")
-
-    monkeypatch.setattr(media_io, "decode_audio", broken)
-    client, api = windowing_route
-    r = client.post(
-        "/v1/audio/transcriptions",
-        data={"model": KEYS[0], "stream": "true" if stream else "false"},
-        files={"file": ("corrupt.wav", _wav_bytes(np.zeros(21 * 16000)), "audio/wav")},
-    )
-    assert r.status_code == 500, r.text
-    assert api.submits == []
-    assert list(api.upload_dir.iterdir()) == []
+    path = tmp_path / "odd.wav"
+    path.write_bytes(_wav_bytes(np.zeros(41 * 100003), 100003))
+    planner = _adapter_planner(path, tmp_path)
+    try:
+        with pytest.raises(ValueError, match="unsupported sample rate 100003 Hz"):
+            planner.prepare()
+    finally:
+        planner.cleanup()
+    assert list(tmp_path.iterdir()) == []

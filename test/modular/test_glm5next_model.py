@@ -901,6 +901,23 @@ def test_swiglu_clamp_engages_on_every_mlp_path():
     assert torch.allclose(block(x), want, atol=1e-5, rtol=0)
 
 
+def test_rocm_fused_paths_import_without_cuda_extras(monkeypatch):
+    """HIP wheels may lack CUDA's PDL intrinsics, even when Triton is present."""
+    import runpy
+
+    from mstar import platforms
+    from mstar.model.glm5_next import fused_decode
+    from mstar.utils import fused_moe
+
+    extra = types.ModuleType("triton.language.extra")
+    extra.libdevice = types.ModuleType("triton.language.extra.libdevice")
+    monkeypatch.setattr(platforms, "built_for_platform", platforms.RocmPlatform)
+    monkeypatch.setitem(sys.modules, "triton.language.extra", extra)
+    monkeypatch.setitem(sys.modules, "triton.language.extra.cuda", None)
+    assert runpy.run_path(fused_decode.__file__)["_HAS_TRITON"]
+    assert "fused_experts_fp8" in runpy.run_path(fused_moe.__file__)
+
+
 def test_moe_quant_kernel_resolution_and_clamp_guard(monkeypatch):
     """'reference', and 'auto' without fp8 dots, take the reference dispatch; 'triton'
     refuses without them."""

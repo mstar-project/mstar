@@ -2,38 +2,13 @@
 
 from __future__ import annotations
 
-import json
-import logging
-import time
+import os
+import re
 import uuid
-
-from starlette.responses import Response
-
-logger = logging.getLogger(__name__)
-
-SSE_DONE = "data: [DONE]\n\n"
-
-
-def now() -> int:
-    return int(time.time())
 
 
 def rid(prefix: str) -> str:
     return f"{prefix}-{uuid.uuid4().hex}"
-
-
-def release_unread(api, request_ids: list[str], read: int) -> None:
-    """Release every submitted request from ``request_ids[read]`` on (not yet read).
-
-    Runs while the caller's own exception is propagating, so a release that
-    raises is logged and skipped: it must neither stop the others nor replace
-    that exception.
-    """
-    for request_id in request_ids[read:]:
-        try:
-            api.release_request(request_id)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("Failed to release request %s: %r", request_id, exc)
 
 
 def check_inline_result(response_format, n=1) -> None:
@@ -46,80 +21,27 @@ def check_inline_result(response_format, n=1) -> None:
         raise ValueError(f"n={n}: this route returns one result per request")
 
 
-def sse(obj: dict, event: str | None = None) -> str:
-    """One server-sent event; ``event`` names its type, as the Anthropic and
-    Responses streams name each of theirs."""
-    data = f"data: {_dumps(obj)}\n\n"
-    return data if event is None else f"event: {event}\n{data}"
+DEFAULT_MAX_IMAGES_PER_REQUEST = 10
 
 
-try:
-    import orjson
-
-    def _dumps(obj: dict) -> str:
-        # ~5x json.dumps; one event per token at tens of thousands a second
-        return orjson.dumps(obj).decode()
-except ImportError:  # pragma: no cover
-    def _dumps(obj: dict) -> str:
-        return json.dumps(obj)
-
-
-class RawJSON(str):
-    """JSON text that `MediaJSONResponse` writes into the body as it is: a tool
-    call's arguments in a Messages reply, as the model wrote them, which
-    Python's json would read and write back otherwise (``6.02e23`` as
-    ``6.02e+23``, and not at all past its recursion)."""
+def max_images_per_request() -> int:
+    """Largest ``n`` one image request may ask for: ``MSTAR_MAX_IMAGES_PER_REQUEST``,
+    default 10 (OpenAI's range for the endpoint), at least 1. The Rust frontend
+    parses it the same way: an ASCII integer, surrounding whitespace allowed,
+    anything else the default."""
+    raw = os.environ.get("MSTAR_MAX_IMAGES_PER_REQUEST", "").strip()
+    if not re.fullmatch(r"[+-]?[0-9]+", raw):
+        return DEFAULT_MAX_IMAGES_PER_REQUEST
+    return max(1, int(raw))
 
 
-class MediaJSONResponse(Response):
-    """The JSON body of an images or videos response, or of a Messages reply.
-    The handlers leave each ``b64_json`` as the bytes ``base64.b64encode``
-    returned, and a bytes value is written into the body as a JSON string
-    unescaped, so it must need no escaping, as base64 never does; a `RawJSON`
-    goes in as the JSON it is. Everything else renders as in ``JSONResponse``,
-    and the body is the one ``JSONResponse`` gives for the same values as str.
-    That one escapes an ``ensure_ascii=False`` string a character at a time on
-    the event loop: ~40 ms for a 1024x1024 PNG and ~160 ms for an 8 MB clip,
-    against 6 and 22 ms here."""
-
-    media_type = "application/json"
-
-    def render(self, content) -> bytes:
-        parts: list[bytes] = []
-        _render_json(content, parts)
-        return b"".join(parts)
-
-
-def _render_json(value, parts: list[bytes]) -> None:
-    if isinstance(value, RawJSON):
-        parts.append(value.encode("utf-8"))
-    elif isinstance(value, bytes):
-        parts += (b'"', value, b'"')
-    elif isinstance(value, dict):
-        parts.append(b"{")
-        for i, (key, item) in enumerate(value.items()):
-            if i:
-                parts.append(b",")
-            parts += (_json_bytes(key), b":")
-            _render_json(item, parts)
-        parts.append(b"}")
-    elif isinstance(value, list):
-        parts.append(b"[")
-        for i, item in enumerate(value):
-            if i:
-                parts.append(b",")
-            _render_json(item, parts)
-        parts.append(b"]")
-    else:
-        parts.append(_json_bytes(value))
-
-
-def _json_bytes(value) -> bytes:
-    # JSONResponse.render's settings
-    return json.dumps(value, ensure_ascii=False, allow_nan=False, indent=None, separators=(",", ":")).encode("utf-8")
-
-
-def error_type(status: int) -> str:
-    """The OpenAI error ``type`` for an HTTP status: a 4xx is the client's
-    (``invalid_request_error``), anything else is ours (``server_error``)."""
-    return "invalid_request_error" if 400 <= status < 500 else "server_error"
+def image_count(req) -> int:
+    """The request's ``n``, 1 when omitted. Outside ``1..max_images_per_request()``
+    it raises ``ValueError`` (a 400), before anything is submitted."""
+    n = getattr(req, "n", None)
+    if n is None:
+        return 1
+    limit = max_images_per_request()
+    if not 1 <= n <= limit:
+        raise ValueError(f"n must be between 1 and {limit}, got {n}")
+    return n

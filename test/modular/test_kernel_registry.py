@@ -760,3 +760,4 @@ def test_stages_that_fit_and_max_fp8_stages(monkeypatch, smem, expected):
         lambda: SimpleNamespace(max_shared_mem_per_block=lambda device=None: smem),
     )
     assert max_fp8_stages(torch.device("cuda", 0)) == expected
+    assert max_fp8_stages(torch.device("cuda", 0), want=1) == 1
