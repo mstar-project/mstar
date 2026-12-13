@@ -773,3 +773,54 @@ def test_resident_cross_attention_matches_fp32_attention():
     torch.cuda.synchronize()
     err, nonfinite = max_err(out_buf[:1], reference(q, [(1, k_ctx, v_ctx)], d ** -0.5, causal=False))
     assert nonfinite == 0 and err < 1, (err, nonfinite)
+
+
+@pytest.mark.parametrize("keys", [40, 300, 5000, 20000])
+@pytest.mark.parametrize("rows", [1, 4, 64])
+def test_the_decode_segment_pin_reads_every_key(rows, keys):
+    """A row past the pin is covered by wider segments, not cut: the same answer as the cache's whole context."""
+    from mstar.engine.resources.attn.aiter import _aiter_unified_attention
+
+    if rows * keys > 400000:
+        pytest.skip("more KV than this test needs")
+    page = 128
+    g = torch.Generator(device=DEV).manual_seed(rows + keys)
+    pages = rows * (keys // page + 1) + 2
+    cache = torch.randn(pages, 2, page, 4, 256, device=DEV, generator=g).to(torch.bfloat16)
+    q = torch.randn(rows, 8, 256, device=DEV, generator=g).to(torch.bfloat16)
+    lens = torch.full((rows,), keys, dtype=torch.int32, device=DEV)
+    table = torch.zeros(rows, pages + 2, dtype=torch.int32, device=DEV)
+    for r in range(rows):
+        n = keys // page + 1
+        table[r, :n] = torch.arange(1 + r * n, 1 + (r + 1) * n, dtype=torch.int32, device=DEV)
+    qptr = torch.arange(rows + 1, dtype=torch.int32, device=DEV)
+    outs = []
+    for pin in (32768, 4096):
+        out = torch.empty_like(q)
+        _aiter_unified_attention(
+            q, cache[:, 0], cache[:, 1], out, qptr, lens, table, 1, pin, 256 ** -0.5,
+        )
+        outs.append(out.float())
+    torch.cuda.synchronize()
+    torch.testing.assert_close(outs[1], outs[0], rtol=1e-2, atol=1e-2)
+
+
+@pytest.mark.parametrize("pin", [None, 4096])
+def test_decode_split_hint_mixed_lengths_against_fp32(pin):
+    from mstar.engine.resources.attn.aiter import AiterPagedAttentionManager
+
+    page, hq, hkv, d = 128, 8, 4, 256
+    cfg = PagedKVConfig(
+        num_layers=1, num_kv_heads=hkv, head_dim=d, num_qo_heads=hq,
+        max_seq_len=8192, max_num_pages=NUM_PAGES, page_size=page,
+    )
+    m = AiterPagedAttentionManager("kv", DEV, torch.bfloat16, cfg, decode_max_seqlen_k_pin=pin)
+    cache = Cache(page, hkv, d)
+    views, rows = layout(cache, [(39, 1), (4999, 1)])
+    lease = SlotLease(slot=0, bucket=BucketKey("w", 2, 2))
+    m.plan(AttentionStep(), plan_context(views, lease, page=page))
+    q = torch.randn(2, hq, d, device=DEV, generator=cache.gen).to(torch.bfloat16)
+    graph, out = _capture(lambda: m.run(q, "main", cache.layer))
+    graph.replay()
+    err, nonfinite = max_err(out, reference(q, rows, d ** -0.5))
+    assert nonfinite == 0 and err < 1, (err, nonfinite)
