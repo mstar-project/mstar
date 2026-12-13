@@ -181,7 +181,7 @@ On a node that supports it, `ep_config: {parallel: ep}` puts whole experts on di
 
 ### Share a GPU between workers {#shared-gpu}
 
-`rank_devices` can put several worker processes on one GPU. On NVIDIA, `mps: true` lets their kernels run at the same time, and needs `nvidia-cuda-mps-control` on your `PATH`. Give each worker a `gpu_memory_fraction` that leaves room for the others, their CUDA contexts and communication buffers. The [Qwen3-TTS split-worker config](https://github.com/mstar-project/mstar/blob/main/configs/qwen3tts_split.yaml) does this.
+`rank_devices` can put several worker processes on one GPU. On NVIDIA, `colocate_workers: true` (or its alias `mps: true`) starts a CUDA MPS daemon so their kernels can run at the same time, and needs `nvidia-cuda-mps-control` on your `PATH`. On AMD ROCm, those configs start without a daemon because the GPU schedules each worker's hardware queues directly, though overlap gains are unmeasured on AMD. Give each worker a `gpu_memory_fraction` that leaves room for the others, their device contexts and communication buffers. The [Qwen3-TTS split-worker config](https://github.com/mstar-project/mstar/blob/main/configs/qwen3tts_split.yaml) does this.
 
 ## Require an API key {#api-key}
 
