@@ -2667,8 +2667,8 @@ class LatentHandle(PagedArrayHandle):
     ):
         super().__init__(array, resources, bindings, resolved)
         self._rank, self._rope_dim = self.storage._latent(array)
-        kv_cfg = getattr(self._kv, "config", None)
-        self._rope_slot = kv_cfg.qk_rope_head_dim if kv_cfg is not None else self._rope_dim
+        # NoPE may reserve a padded rope slot even when the logical field is empty.
+        self._rope_slot = self._kv.config.qk_rope_head_dim
         self._fields = {"ckv", "kpe"} if self._rope_dim else {"ckv"}
         # staging buffers keyed by whether the step is a capture (used by NoPE padding and HoledHandle)
         self._staging: dict[bool, torch.Tensor] = {}
