@@ -5,6 +5,7 @@ from mstar.engine.resources.dsa.prefill import (
     prefill_capture_key,  # noqa: F401
 )
 from mstar.engine.resources.kv.config import Span
+from mstar.engine.resources.kv.format import KVFormatName
 from mstar.engine.resources.position.config import (
     MAX_POSITION_KWARG,  # noqa: F401
     LongRoPE,
@@ -108,6 +109,7 @@ __all__ = [
     "GatedDeltaNet",
     "KPoolTopK",
     "KVEntry",
+    "KVFormatName",
     "KeptWindow",
     "KimiDelta",
     "KimiDeltaWeights",
