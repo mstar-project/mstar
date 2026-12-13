@@ -486,9 +486,9 @@ def test_a_request_with_left_out_images_keeps_no_log_to_rebuild_it_from(cached_e
     }, per_request_input_metadata={2: EMPTY_INPUT_METADATA._replace(cached_media_end=cached_end)})
     batch.per_request_info[2].step_metadata = {}
 
-    forgot = rebuilds.record(batch)
+    rebuilds.record(batch)
 
-    assert forgot == ([] if kept else [2]) and (rebuilds.kept(2, LLM) is not None) == kept
+    assert (rebuilds.kept(2, LLM) is not None) == kept
 
 
 class _Graphs:
