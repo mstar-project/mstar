@@ -43,7 +43,7 @@ On Blackwell `sm_100` or `sm_103`, if Triton's bundled ptxas predates 13.1.115, 
 
 AMD support is being built on main and isn't in the 0.3.0 release, so install from a checkout of main. It needs a ROCm build of PyTorch and AMD's attention libraries. The [source installation guide](/installation#rocm-flashinfer) covers both. M\* uses AITER for the paged, cross and ragged attention it supports, and AMD's FlashInfer fork for windowed attention and some page sizes.
 
-Configs that set `mps: true` (such as the default `minicpm_o` config) start on ROCm without an MPS daemon: each worker submits to the GPU's hardware queues directly. Whether sharing a GPU between workers improves throughput is unmeasured on AMD.
+Configs that set `colocate_workers: true` (or its alias `mps: true`, such as the default `minicpm_o` config) start on ROCm without an MPS daemon: each worker submits to the GPU's hardware queues directly. Whether sharing a GPU between workers improves throughput is unmeasured on AMD.
 
 ### Platform defaults {#amd-defaults}
 
@@ -51,6 +51,7 @@ Before spawning workers (and when pytest collects tests under `test/`), M\* appl
 
 - `MIOPEN_DEBUG_CONV_IMPLICIT_GEMM_ASM_FWD_GTC_XDLOPS_NHWC=0` and `MIOPEN_DEBUG_CONV_IMPLICIT_GEMM_ASM_BWD_GTC_XDLOPS_NHWC=0`: disables two non-deterministic MIOpen split-K implicit-GEMM XDLOPS convolution solvers (forward and backward-data/transposed). This prevents those solvers from introducing per-call drift in affected convolutions (such as LTX-2.5's transposed-conv vocoder upsamplers), rather than guaranteeing bitwise whole-model repeatability across all ops or library releases.
 - `FLASHINFER_EXTRA_CUDAFLAGS`: appends `-include hip/hip_bf16.h` when compiling AMD FlashInfer AITER prefill sources, preserving any flags you already exported.
+- `TORCHINDUCTOR_USE_STATIC_CUDA_LAUNCHER=0`: disables Inductor's `StaticTritonLauncher`, whose `_load_kernel` raises `hipErrorFileNotFound` (CUDA driver error 301) on `torch 2.12.1+rocm7.2` + `triton 3.7.1` during decode graph capture.
 - Small-bucket GEMM autotuning (`ATEN_GEMM_MAX_TOKENS = 32`, compile-time default with no environment variable switch): only acts where a capture compiles under `max-autotune` (at `-O2`, or captures that pin `max-autotune-no-cudagraphs`), where Inductor restricts GEMM autotuning for buckets of at most 32 tokens to ATen (`hipBLASLt`) via `max_autotune_gemm_backends = "ATEN"`. Captures following the default `-O1` compile level run no GEMM template search.
 
 ## Intel XPU {#intel-xpu}

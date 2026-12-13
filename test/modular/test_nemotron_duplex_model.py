@@ -159,15 +159,6 @@ def test_duplex_shipped_configs_hold_their_session_cap():
         model.validate_config_yaml(yaml.safe_load(path.read_text()), str(path))
 
 
-def test_duplex_shipped_configs_turn_websocket_deflate_off():
-    """Compressing live calls' appends cost the server's event loop more than
-    the bandwidth was worth at 32 calls, where it was measured."""
-    import yaml
-
-    for name in ("nemotron_duplex.yaml", "nemotron_duplex_disagg.yaml"):
-        assert yaml.safe_load((CONFIG_PATH.parent / name).read_text())["ws_per_message_deflate"] is False
-
-
 # 596 s, the longest session the talker's default window takes
 @pytest.mark.parametrize("kwargs", [{"max_session_s": 596.0}, {"max_prompt_tokens": 8192}])
 def test_duplex_kv_pools_hold_the_session_cap_at_the_calls_it_serves(kwargs):

@@ -48,10 +48,11 @@ def _direct_plan_supported() -> bool:
 
     # a stand-in module (CPU tests) has no version: not a checked one
     version = getattr(flashinfer, "__version__", None)
-    if version in DIRECT_PLAN_FLASHINFER_VERSIONS:
+    rocm = current_platform.is_rocm()
+    if not rocm and version in DIRECT_PLAN_FLASHINFER_VERSIONS:
         return True
     checked = ", ".join(sorted(DIRECT_PLAN_FLASHINFER_VERSIONS))
-    if current_platform.is_rocm():
+    if rocm:
         # AMD's fork (amd-flashinfer): the checked versions are NVIDIA's package, which a ROCm
         # install must not take, so there is nothing to install; say so once, without a warning
         logger.info(

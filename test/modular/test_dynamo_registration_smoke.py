@@ -9,6 +9,7 @@ rather than in a deployment. All tests skip when the bindings aren't
 installed."""
 
 import asyncio
+import importlib.metadata
 import json
 
 import pytest
@@ -16,8 +17,19 @@ import pytest
 from mstar.api_server.openai.adapters import ADAPTER_REGISTRY
 
 
+def _needs_dynamo():
+    """Skip where the bindings aren't installed. Where they are, as in the
+    dynamo-smoke CI job, a ``dynamo.llm`` that fails to import fails the test
+    rather than skipping it."""
+    try:
+        importlib.metadata.distribution("ai-dynamo-runtime")
+    except importlib.metadata.PackageNotFoundError:
+        pytest.skip("ai-dynamo-runtime is not installed")
+    import dynamo.llm  # noqa: F401
+
+
 def test_registration_vocabulary():
-    pytest.importorskip("dynamo.llm")
+    _needs_dynamo()
     from dynamo.llm import ModelInput, ModelType, WorkerType
 
     # Members and combinators the worker's registration path touches. The
@@ -37,7 +49,7 @@ def test_registration_vocabulary():
 
 
 def test_every_adapter_surface_maps():
-    pytest.importorskip("dynamo.llm")
+    _needs_dynamo()
     from mstar.integrations.dynamo.worker import _model_type
 
     # Every adapter surface flag must translate into a registration mask;
@@ -53,6 +65,80 @@ def test_every_adapter_surface_maps():
             assert True  # registered separately on the videos endpoint
         if getattr(adapter, "supports_realtime", False):
             assert True  # registered separately on the realtime endpoint
+
+
+def test_a_bridge_refusal_is_dynamo_s_invalid_argument():
+    """From ai-dynamo 1.7, only an ``InvalidArgument``'s text reaches the client."""
+    _needs_dynamo()
+    from dynamo.llm.exceptions import InvalidArgument
+
+    from mstar.integrations.dynamo.bridges import _BadRequestError
+
+    refusal = _BadRequestError("n must be between 1 and 10, got 0")
+    assert isinstance(refusal, InvalidArgument)
+    assert isinstance(refusal, ValueError)  # what the bridges and the native routes catch
+    assert str(refusal) == "n must be between 1 and 10, got 0"
+
+
+def test_refusal_crosses_dynamo_wire_as_invalid_argument(tmp_path):
+    """A real in-process Dynamo endpoint round-trip: ``_BadRequestError`` crosses the
+    Rust runtime as ``InvalidArgument`` (both unary and mid-stream), while a server
+    ``RuntimeError`` does not."""
+    _needs_dynamo()
+    from dynamo.llm import ModelInput, ModelType, WorkerType, register_model
+    from dynamo.llm.exceptions import InvalidArgument
+    from dynamo.runtime import DistributedRuntime
+
+    from mstar.integrations.dynamo.bridges import _BadRequestError
+
+    model_dir = str(_minimal_model_dir(tmp_path))
+
+    async def _roundtrip():
+        runtime = DistributedRuntime(asyncio.get_running_loop(), "mem", "tcp")
+        ep = runtime.endpoint("mstar.wiretest.generate")
+
+        async def handler(req, context=None):
+            mode = req["mode"]
+            if mode == "refuse":
+                raise _BadRequestError("n must be between 1 and 10, got 0")
+            if mode == "midstream_refuse":
+                yield {"delta": "partial"}
+                raise _BadRequestError("prompt limit exceeded midstream")
+            raise RuntimeError("internal /srv/mstar boom")
+
+        serve_fut = None
+        try:
+            await register_model(
+                ModelInput.Text, ModelType.Chat, ep, model_dir, "wiretest",
+                worker_type=WorkerType.Aggregated, needs=[],
+            )
+            serve_fut = asyncio.ensure_future(ep.serve_endpoint(handler))
+            client = await ep.client()
+            await client.wait_for_instances()
+
+            with pytest.raises(InvalidArgument, match="n must be between 1 and 10, got 0"):
+                stream = await client.round_robin({"mode": "refuse"})
+                async for _ in stream:
+                    pass
+
+            seen = []
+            with pytest.raises(InvalidArgument, match="prompt limit exceeded midstream"):
+                stream = await client.round_robin({"mode": "midstream_refuse"})
+                async for resp in stream:
+                    seen.append(resp.data())
+            assert seen == [{"delta": "partial"}]
+
+            with pytest.raises(Exception) as exc_info:
+                stream = await client.round_robin({"mode": "server_error"})
+                async for _ in stream:
+                    pass
+            assert not isinstance(exc_info.value, InvalidArgument)
+        finally:
+            if serve_fut is not None:
+                serve_fut.cancel()
+            runtime.shutdown()
+
+    asyncio.run(_roundtrip())
 
 
 def _minimal_model_dir(tmp_path):
@@ -84,7 +170,7 @@ def _minimal_model_dir(tmp_path):
 
 
 def test_register_model_in_process(tmp_path):
-    pytest.importorskip("dynamo.llm")
+    _needs_dynamo()
     from dynamo.llm import ModelInput, ModelType, WorkerType, register_model
     from dynamo.runtime import DistributedRuntime
 

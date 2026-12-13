@@ -12,17 +12,26 @@ import pytest
 from mstar.engine.resources.attn import wrappers
 
 
-@pytest.mark.parametrize("rocm", [False, True], ids=["cuda", "rocm"])
-def test_an_unchecked_version_says_what_to_do_on_its_platform(monkeypatch, caplog, rocm):
-    monkeypatch.setitem(sys.modules, "flashinfer",
-                        types.SimpleNamespace(__version__="0.6.18+amd.2" if rocm else "0.6.0"))
+@pytest.mark.parametrize("rocm,checked,supported", [
+    (False, True, True),
+    (True, True, False),  # a matching version string on AMD still names a different implementation
+    (False, False, False),
+    (True, False, False),
+])
+def test_direct_planner_uses_platform_and_version(monkeypatch, caplog, rocm, checked, supported):
+    package = types.ModuleType("flashinfer")
+    package.__version__ = next(iter(wrappers.DIRECT_PLAN_FLASHINFER_VERSIONS)) if checked else "0.6.0"
+    monkeypatch.setitem(sys.modules, "flashinfer", package)
     monkeypatch.setattr(wrappers, "current_platform", types.SimpleNamespace(is_rocm=lambda: rocm))
     wrappers._direct_plan_supported.cache_clear()
     try:
         with caplog.at_level(logging.INFO, logger=wrappers.logger.name):
-            assert wrappers._direct_plan_supported() is False
+            assert wrappers._direct_plan_supported() is supported
     finally:
         wrappers._direct_plan_supported.cache_clear()
+    if supported:
+        assert not [r for r in caplog.records if "plan()" in r.getMessage()]
+        return
     (record,) = [r for r in caplog.records if "plan()" in r.getMessage()]
     msg = record.getMessage()
     if rocm:
