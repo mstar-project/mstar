@@ -161,6 +161,28 @@ def test_paged_plans_are_per_reader_and_capture_slot():
     assert (bucket, "kv") not in planner.lengths_only
 
 
+@pytest.mark.parametrize("fallback", ["read-only", "row-mismatch"])
+def test_paged_host_fallback_revokes_repeats_and_graph_planning(fallback):
+    cfg, kv = _make_kv()
+    attn = AiterPagedAttentionManager("kv", CPU, torch.bfloat16, cfg)
+    planner, bucket, lease, captured = _capture_paged(kv, attn, bs=2, span=1)
+    ctx = StepContext(request_ids=[1, 2], graph_walk="decode", slot=0, capture=False, slot_lease=lease,
+                      resident=planner)
+    step = AttentionStep(causal=True)
+    assert attn.max_repeats(step, ctx) == ANY_REPEATS
+    assert (bucket, 0) in attn._graph_planned
+
+    if fallback == "read-only":
+        captured.streams["kv"].reads = True
+    else:
+        captured.slots = captured.slots[:1]
+    attn.resident_gather(captured)
+    assert captured.host_planned and "kv" in captured.host_pages
+    assert (bucket, 0) not in attn._graph_planned
+    assert "decode" not in attn._repeat_walks
+    assert attn.max_repeats(step, ctx) == 1
+
+
 def test_paged_resident_decode_gathers_lengths_and_pages_across_page_crossings(monkeypatch):
     recorded = _record_unified(monkeypatch)
     cfg, kv = _make_kv()
@@ -555,6 +577,16 @@ def test_cross_resident_appending_context_stream_is_host_planned_and_refuses_rep
     assert cross.max_repeats(AttentionStep(causal=False), probe_ctx) == 1
     walk_only_ctx = StepContext(request_ids=[100, 101], graph_walk="decode", slot=0, capture=False)
     assert cross.max_repeats(AttentionStep(causal=False), walk_only_ctx) == 1
+
+
+def test_cross_recapture_with_incompatible_rows_revokes_graph_planning():
+    _, _, cross, _, bucket, _, captured = _setup_cross()
+    assert (bucket, 0) in cross._graph_planned
+    captured.slots = captured.slots[:1]
+    cross.resident_gather(captured)
+    assert captured.host_planned and "cross_kv" in captured.host_pages
+    assert (bucket, 0) not in cross._graph_planned
+    assert cross.max_repeats(AttentionStep(causal=False), SimpleNamespace(graph_walk="decode")) == 1
 
 
 def test_cross_resident_readonly_context_is_host_plan_free_and_clamps_padding(monkeypatch):
