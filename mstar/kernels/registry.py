@@ -42,6 +42,7 @@ _OP_MODULES = {
     "ragged_attention": "mstar.engine.resources.attn.ragged.kernels",
     "rms_norm": "mstar.engine.resources.rms_norm.rms_norm",
     "fused_add_rms_norm": "mstar.engine.resources.rms_norm.rms_norm",
+    "decode_gemm": "mstar.kernels.rocm_gemm",
 }
 
 _ARCH_PLATFORMS = ("cuda", "rocm", "xpu")
