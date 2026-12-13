@@ -512,7 +512,7 @@ class RequestBridge:
         # a ValueError, TypeError, 400 or 413 keeps its text as a 400; anything
         # else is the server's
         with _refused_as_bad_request(_TRANSCRIPTION_REFUSALS):
-            planned = await transcription_driver.plan_upload(
+            planner = await transcription_driver.plan_upload(
                 self.server, self.adapter, upload.req, upload.audio, upload.filename,
             )
         req = upload.req
@@ -520,11 +520,11 @@ class RequestBridge:
         del request, upload
         if _client_gone(context):
             # it left while the upload was decoded and planned: nothing goes to the engine
-            planned.planner.cleanup()
+            planner.cleanup()
             raise RuntimeError("request cancelled")
         with _refused_as_bad_request(_TRANSCRIPTION_REFUSALS):
             result = await transcription_driver.run(
-                self.server, self.adapter, req, planned, raw_request=_ContextDisconnect(context),
+                self.server, self.adapter, req, planner, raw_request=_ContextDisconnect(context),
             )
         if _client_gone(context):
             raise RuntimeError("request cancelled")

@@ -886,9 +886,16 @@ def _wav_bytes(samples: np.ndarray, rate: int = 16000) -> bytes:
 
 def _adapter_planner(audio_path: Path, upload_dir: Path, window_seconds: float | None = None):
     from mstar.api_server.openai.adapters import OmnilingualASRAdapter
-    from mstar.api_server.openai.transcription_driver import planner_for
+    from mstar.api_server.openai.audio_windows import WindowPlanner
 
-    return planner_for(OmnilingualASRAdapter(), str(audio_path), upload_dir, window_seconds)
+    ad = OmnilingualASRAdapter()
+    max_s = ad.window_seconds if window_seconds is None else window_seconds
+    whole_s = ad.whole_seconds if window_seconds is None else window_seconds
+    return WindowPlanner(
+        str(audio_path), max_s, upload_dir,
+        balanced=ad.balanced_windows, search_seconds=ad.window_search_seconds,
+        frame_seconds=ad.window_frame_seconds, whole_seconds=whole_s,
+    )
 
 
 def test_a_long_upload_ending_in_silence_is_windowed_and_transcribed(tiny_model, tmp_path, monkeypatch):

@@ -57,11 +57,8 @@ class Window:
     duration: float
     request_id: str | None = None
     raw_text: str = ""
-    # the accepted parse (sequential mode drops an unfinished last segment)
+    # the parse kept, when a tail re-decodes its unfinished last segment
     transcript: Transcript | None = None
-    # the temperature it was accepted at; None where no retry ladder ran (the request's)
-    temperature: float | None = None
-    compression_ratio: float = 0.0
 
 
 class WindowPlanner:
@@ -128,9 +125,6 @@ class WindowPlanner:
                 raise
             except Exception:  # noqa: BLE001 — not decodable here; the data worker reports it
                 pass
-
-    def done(self, offset: float) -> bool:
-        return self.single or offset >= (self.duration or 0.0) - MIN_TAIL_SECONDS
 
     def fixed(self) -> list[Window]:
         if self.single:

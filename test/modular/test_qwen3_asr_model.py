@@ -736,8 +736,3 @@ def test_the_transcription_route_sees_the_keys_qwen3_asr_reads():
     declared = _make_model().request_kwargs()
     assert {"initial_prompt", "language", "assistant_prefix"} <= declared
     assert "timestamps" not in declared
-    from mstar.api_server.openai.transcription_driver import _reads
-
-    api = SimpleNamespace(model=_make_model())
-    assert all(_reads(api, key) for key in ("initial_prompt", "language", "assistant_prefix"))
-    assert not _reads(api, "timestamps")

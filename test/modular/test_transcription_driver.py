@@ -23,8 +23,6 @@ from mstar.api_server.openai import transcription_driver as driver  # noqa: E402
 from mstar.api_server.openai.adapters import ADAPTER_REGISTRY  # noqa: E402
 from mstar.api_server.openai.protocol import TranscriptionRequest  # noqa: E402
 
-LOOP = " the apostle and" * 60
-
 
 def _wav(seconds: float, rate: int = 16_000) -> bytes:
     buf = io.BytesIO()
@@ -140,8 +138,6 @@ def test_a_short_upload_is_one_window_and_both_bodies_read_its_transcript(tmp_pa
 
 
 @pytest.mark.parametrize("fields,message", [
-    ({"long_form": "zigzag"}, "long_form must be one of"),
-    ({"window_seconds": 1}, "window_seconds must be between 5 and 30"),
     ({"top_k": "1.5"}, "top_k"),
 ])
 def test_a_refusal_before_any_window_is_a_400_and_leaves_no_file(tmp_path, fields, message):
@@ -166,7 +162,7 @@ def test_an_upload_over_the_duration_limit_is_a_413(tmp_path, monkeypatch):
 def test_parallel_windows_stay_within_the_upload_s_share(tmp_path, monkeypatch):
     monkeypatch.setattr(driver, "PARALLEL_INFLIGHT", 2)
     server = _Server(tmp_path, [_text(f" w{i}") for i in range(5)])
-    _, result = _transcribe(server, seconds=140, long_form="parallel")
+    _, result = _transcribe(server, seconds=140)
     assert result.transcript.text == "w0 w1 w2 w3 w4"
     assert server.in_flight_at_collect == [2, 2, 2, 2, 1]
     assert server.no_files_left()
@@ -178,7 +174,7 @@ def test_a_window_that_fails_releases_the_others_once_each(tmp_path):
     only the windows still on the engine."""
     server = _Server(tmp_path, [APIError(400, "bad window"), _text(" two"), _text(" three")])
     with pytest.raises(APIError):
-        _transcribe(server, seconds=70, long_form="parallel")
+        _transcribe(server, seconds=70)
     assert len(server.submits) == 3
     assert sorted(server.released) == sorted(s["request_id"] for s in server.submits)
     assert server.no_files_left()
@@ -189,7 +185,7 @@ def test_an_error_chunk_fails_the_upload_and_releases_the_tail_out(tmp_path):
     cut = _text("<|en|>", "<|0.00|>", " One.", "<|20.00|>", "<|20.40|>", " cut off")
     server = _Server(tmp_path, [cut, _error("bad window", 400), _text(" three")])
     with pytest.raises(APIError) as failed:
-        _transcribe(server, seconds=85, long_form="parallel", language="en", response_format="verbose_json")
+        _transcribe(server, seconds=85, language="en", response_format="verbose_json")
     assert (failed.value.status_code, failed.value.detail) == (400, "bad window")
     # the tail went out after window 0 came back, and its read was cancelled with the request
     assert len(server.submits) == 4 and server.submits[3]["request_id"] in server.released
@@ -197,34 +193,7 @@ def test_an_error_chunk_fails_the_upload_and_releases_the_tail_out(tmp_path):
 
 
 @requires_audio_duration
-def test_a_repetitive_window_first_drops_the_prompt_then_warms_up(tmp_path):
-    server = _Server(tmp_path, [
-        _text("<|en|>", "<|0.00|>", " Hello there.", "<|20.00|>"),
-        _text("<|0.00|>", LOOP, "<|29.00|>"),           # window 2: greedy with the prompt loops
-        _text("<|0.00|>", LOOP, "<|29.00|>"),           # greedy without it still loops
-        _text("<|0.00|>", " Fine now.", "<|10.00|>"),   # 0.2 without the prompt: accepted
-        _text("<|0.00|>", " The end.", "<|15.00|>"),
-    ])
-    req, result = _transcribe(server, seconds=75, long_form="sequential", response_format="verbose_json")
-    assert result.transcript.text == "Hello there. Fine now. The end."
-    assert [s["model_kwargs"]["temperature"] for s in server.submits] == [0.0, 0.0, 0.0, 0.2, 0.0]
-    assert [s["model_kwargs"].get("initial_prompt") for s in server.submits] == [
-        None, "Hello there.", None, None, "Hello there. Fine now.",
-    ]
-    segment = driver.response_body(result, req)["segments"][1]
-    assert segment["temperature"] == 0.2 and segment["compression_ratio"] < 2.4
-
-
-@requires_audio_duration
-def test_a_pinned_temperature_is_not_escalated(tmp_path):
-    server = _Server(tmp_path, [_text("<|en|>", "<|0.00|>", LOOP, "<|29.00|>"), _text("<|0.00|>", " two", "<|15.00|>")])
-    _transcribe(server, seconds=45, temperature=0.3, long_form="sequential")
-    assert [s["model_kwargs"]["temperature"] for s in server.submits] == [0.3, 0.3]
-
-
-@requires_audio_duration
-@pytest.mark.parametrize("mode, submitted", [("parallel", 9), ("sequential", 2)])
-def test_a_client_gone_mid_upload_stops_submitting(tmp_path, monkeypatch, mode, submitted):
+def test_a_client_gone_mid_upload_stops_submitting(tmp_path, monkeypatch):
     # fewer than the upload's 20 windows, so some are left unsubmitted
     monkeypatch.setattr(driver, "PARALLEL_INFLIGHT", 8)
     client = _Client()
@@ -236,8 +205,8 @@ def test_a_client_gone_mid_upload_stops_submitting(tmp_path, monkeypatch, mode, 
             client.gone = True
         return await collect(request_id, raw_request)
     server.collect_results = leave_at_the_second_window
-    _transcribe(server, seconds=10 * 60, raw_request=client, long_form=mode)
-    assert len(server.submits) == submitted
+    _transcribe(server, seconds=10 * 60, raw_request=client)
+    assert len(server.submits) == 9
     assert set(server.released) == {s["request_id"] for s in server.submits[1:]}
     assert server.no_files_left()
 
@@ -310,98 +279,11 @@ def test_windows_without_timestamps_are_one_segment_each(model):
 @requires_audio_duration
 def test_parallel_submits_every_window_without_conditioning(tmp_path):
     server = _Server(tmp_path, [_text(" one"), _text(" two"), _text(" three")])
-    _, result = _transcribe(server, seconds=61, long_form="parallel", language="en")
+    _, result = _transcribe(server, seconds=61, language="en")
     assert result.transcript.text == "one two three"
     assert len(server.submits) == 3
     assert all("initial_prompt" not in s["model_kwargs"] for s in server.submits)
-    assert all("long_form" not in s["model_kwargs"] for s in server.submits)
     assert server.no_files_left()
-
-
-@requires_audio_duration
-def test_sequential_carries_language_and_text(tmp_path):
-    server = _Server(tmp_path, [
-        _text("<|en|>", "<|0.00|>", " First window.", "<|29.00|>"),
-        _text("<|0.00|>", " Second window.", "<|10.00|>"),
-        _text("<|0.00|>", " Tail.", "<|5.00|>"),
-    ])
-    req, result = _transcribe(server, seconds=65, long_form="sequential", response_format="verbose_json")
-    body = driver.response_body(result, req)
-    assert (body["text"], body["language"]) == ("First window. Second window. Tail.", "en")
-    assert [(s["start"], s["end"]) for s in body["segments"]] == [(0.0, 29.0), (30.0, 40.0), (60.0, 65.0)]
-    assert body["duration"] == pytest.approx(65.0)
-    # windows 2 and 3 are conditioned on the transcript so far and the detected language
-    assert "initial_prompt" not in server.submits[0]["model_kwargs"]
-    assert server.submits[1]["model_kwargs"]["initial_prompt"] == "First window."
-    assert server.submits[1]["model_kwargs"]["language"] == "en"
-    assert server.submits[2]["model_kwargs"]["initial_prompt"] == "First window. Second window."
-    # each window is its own file
-    assert len({s["file_paths"]["audio"][0] for s in server.submits}) == 3
-    assert server.no_files_left()
-
-
-@requires_audio_duration
-def test_sequential_keeps_higgs_audios_instruction(tmp_path):
-    """Higgs-Audio takes no previous text, so every window keeps the client's instruction."""
-    from mstar.model.higgs_audio.higgs_audio_model import HiggsAudioModel
-
-    server = _Server(tmp_path, [_text(" one"), _text(" two"), _text(" three")])
-    server.model = object.__new__(HiggsAudioModel)
-    _, result = _transcribe(server, seconds=65, model="higgs_audio", long_form="sequential", prompt="Q")
-    assert result.transcript.text == "one two three"
-    assert [s["text"] for s in server.submits] == ["Q", "Q", "Q"]
-
-
-@requires_audio_duration
-def test_sequential_seeks_to_the_last_closed_segment(tmp_path):
-    server = _Server(tmp_path, [
-        # stopped inside a segment: "Sec" is provisional and 20 s is where to resume
-        _text("<|en|>", "<|0.00|>", " First.", "<|20.00|>", "<|20.00|>", " Sec"),
-        _text("<|0.00|>", " Second.", "<|29.00|>"),
-        _text("<|0.00|>", " Third.", "<|15.00|>"),
-    ])
-    req, result = _transcribe(server, seconds=65, long_form="sequential", response_format="verbose_json")
-    assert result.transcript.text == "First. Second. Third."
-    assert [(s[0], s[1]) for s in _segments(req, result)] == [(0.0, 20.0), (20.0, 49.0), (50.0, 65.0)]
-    # the unfinished segment neither reaches the transcript nor conditions the next window
-    assert server.submits[1]["model_kwargs"]["initial_prompt"] == "First."
-    assert server.submits[2]["model_kwargs"]["initial_prompt"] == "First. Second."
-    # window 2 starts at 20 s and is a full window, window 3 starts where it ended (50 s)
-    assert [round(t, 2) for t in server.wav_seconds] == [30.0, 30.0, 15.0]
-
-
-@requires_audio_duration
-def test_sequential_json_decodes_windows_with_timestamps(tmp_path):
-    server = _Server(tmp_path, [
-        _text("<|en|>", "<|0.00|>", " one", "<|29.50|>"), _text("<|0.00|>", " two", "<|15.00|>"),
-    ])
-    _, result = _transcribe(server, seconds=45, long_form="sequential")
-    assert result.transcript.text == "one two"
-    assert all(s["model_kwargs"]["timestamps"] == "segment" for s in server.submits)
-
-
-@requires_audio_duration
-def test_a_short_seek_or_no_closed_segment_takes_the_whole_window(tmp_path):
-    server = _Server(tmp_path, [
-        _text("<|en|>", "<|0.00|>", " open ended"),                  # no closed segment
-        _text("<|0.00|>", " a", "<|0.50|>", "<|0.50|>", " tail"),    # closed too early to seek to
-        _text("<|0.00|>", " last", "<|5.00|>"),
-    ])
-    _, result = _transcribe(server, seconds=65, long_form="sequential")
-    assert result.transcript.text == "open ended a tail last"
-    assert [round(t, 2) for t in server.wav_seconds] == [30.0, 30.0, 5.0]
-
-
-@requires_audio_duration
-def test_a_window_accepted_hot_stops_conditioning_the_next(tmp_path):
-    server = _Server(tmp_path, [_text("<|en|>", "<|0.00|>", " Hello there.", "<|20.00|>")]
-                     + [_text("<|0.00|>", LOOP, "<|29.00|>")] * 5   # prompt, no prompt, 0.2, 0.4, 0.6
-                     + [_text("<|0.00|>", " Warm.", "<|10.00|>"), _text("<|0.00|>", " The end.", "<|15.00|>")])
-    _, result = _transcribe(server, seconds=75, long_form="sequential")
-    assert result.transcript.text == "Hello there. Warm. The end."
-    assert [s["model_kwargs"]["temperature"] for s in server.submits] == [0.0, 0.0, 0.0, 0.2, 0.4, 0.6, 0.8, 0.0]
-    # the window accepted at 0.8 does not condition the one after it
-    assert "initial_prompt" not in server.submits[7]["model_kwargs"]
 
 
 @requires_audio_duration
@@ -415,7 +297,7 @@ def test_a_parallel_window_that_stops_inside_a_segment_decodes_its_tail(tmp_path
         _text("<|0.00|>", " Three.", "<|1.00|>"),
         _text("<|0.00|>", " The tail.", "<|4.00|>"),
     ])
-    req, result = _transcribe(server, seconds=61, long_form="parallel", language="en", response_format="verbose_json")
+    req, result = _transcribe(server, seconds=61, language="en", response_format="verbose_json")
     # the open segment's partial text gives way to the tail's decode
     assert result.transcript.text == "One. The tail. Two. Three."
     assert _segments(req, result)[:2] == [(0.0, 20.0, "One."), (20.0, 24.0, "The tail.")]
@@ -428,13 +310,13 @@ def test_a_parallel_window_that_stops_inside_a_segment_decodes_its_tail(tmp_path
 @pytest.mark.parametrize("last_end", ["0.50", "29.80"])
 def test_an_unfinished_parallel_window_keeps_its_text_when_there_is_no_tail_to_decode(tmp_path, last_end):
     """A seek point under a second in, or a tail under half a second, is left
-    as it is, as sequential mode does with a seek under a second."""
+    as it is."""
     server = _Server(tmp_path, [
         _text("<|en|>", "<|0.00|>", " One.", f"<|{last_end}|>", f"<|{last_end}|>", " open"),
         _text("<|0.00|>", " Two.", "<|29.00|>"),
         _text("<|0.00|>", " Three.", "<|1.00|>"),
     ])
-    _, result = _transcribe(server, seconds=61, long_form="parallel", language="en", response_format="verbose_json")
+    _, result = _transcribe(server, seconds=61, language="en", response_format="verbose_json")
     assert result.transcript.text == "One. open Two. Three."
     assert len(server.submits) == 3
 
@@ -445,7 +327,7 @@ def test_a_failed_tail_fails_the_upload(tmp_path):
     server = _Server(tmp_path, [cut, _text("<|0.00|>", " Two.", "<|29.00|>"), _text("<|0.00|>", " Three.", "<|1.00|>"),
                                 _error("bad tail", 400)])
     with pytest.raises(APIError) as failed:
-        _transcribe(server, seconds=61, long_form="parallel", language="en", response_format="verbose_json")
+        _transcribe(server, seconds=61, language="en", response_format="verbose_json")
     assert (failed.value.status_code, failed.value.detail) == (400, "bad tail")
     assert server.no_files_left()
 
@@ -481,7 +363,7 @@ def test_a_finished_tail_frees_its_place_in_the_share(tmp_path, monkeypatch):
     monkeypatch.setattr(driver, "_tail", tail)
     monkeypatch.setattr(driver, "_submit", submit)
     server.collect_results = collect_window
-    _transcribe(server, seconds=8 * 30 + 25, long_form="parallel", language="en", response_format="verbose_json")
+    _transcribe(server, seconds=8 * 30 + 25, language="en", response_format="verbose_json")
     assert len(tails) >= 7
     # a window's tail holds a place until the next window is awaited, so the
     # lookahead runs one behind 4; counted until read, it would stay at 4
@@ -494,7 +376,7 @@ def test_an_upload_beside_another_keeps_its_half_of_the_cap(tmp_path):
     so a second upload holds back the first's lookahead to its share."""
     server = _Server(tmp_path, [_text(f" w{i}") for i in range(5)])
     server.window_share = driver.WindowShare(cap=4, uploads=1)
-    _, result = _transcribe(server, seconds=140, long_form="parallel")
+    _, result = _transcribe(server, seconds=140)
     assert result.transcript.text == "w0 w1 w2 w3 w4"
     assert server.in_flight_at_collect == [2, 2, 2, 2, 1]
     assert server.window_share.uploads == 1
@@ -519,7 +401,7 @@ def test_a_client_gone_after_a_parallel_tail_releases_it_and_submits_nothing_mor
         return await collect(request_id, raw_request)
 
     server.collect_results = leave_at_the_second_window
-    _transcribe(server, seconds=10 * 60, raw_request=client, long_form="parallel", language="en",
+    _transcribe(server, seconds=10 * 60, raw_request=client, language="en",
                 response_format="verbose_json")
     # the tail went out when window 0 came back, before the disconnect; it
     # counts against the upload's 8, so no ninth window went out
@@ -546,7 +428,7 @@ def test_an_undecodable_upload_is_a_400(tmp_path, monkeypatch):
     monkeypatch.setitem(sys.modules, "torchcodec.decoders", decoders)
     server = _Server(tmp_path)
     with pytest.raises(APIError) as refused:
-        _transcribe(server, seconds=61, long_form="parallel")
+        _transcribe(server, seconds=61)
     assert refused.value.status_code == 400
     assert "could not decode" in refused.value.detail and "torchcodec" not in refused.value.detail
     assert not server.submits and server.no_files_left()
@@ -566,18 +448,6 @@ def test_both_bodies_keep_characters_split_across_chunks(tmp_path):
 
 
 @requires_audio_duration
-def test_sequential_windows_keep_split_characters(tmp_path):
-    server = _Server(tmp_path, [
-        _text("<|zh|>", "<|0.00|>") + _split(" 真正的") + _text("<|29.50|>"),
-        _text("<|0.00|>") + _split(" 存在😀") + _text("<|15.00|>"),
-    ])
-    req, result = _transcribe(server, seconds=45, long_form="sequential", response_format="verbose_json")
-    assert result.transcript.text == "真正的 存在😀"
-    assert [s[2] for s in _segments(req, result)] == ["真正的", "存在😀"]
-    assert server.submits[1]["model_kwargs"]["initial_prompt"] == "真正的"
-
-
-@requires_audio_duration
 def test_a_truncated_character_does_not_continue_into_the_next_window(tmp_path):
     # window 1 stops mid-character; window 2 opening on a stray continuation
     # byte is its own request and must not complete it
@@ -587,5 +457,5 @@ def test_a_truncated_character_does_not_continue_into_the_next_window(tmp_path):
          SimpleNamespace(modality="text", data=cut[2:3], metadata={})],
         [SimpleNamespace(modality="text", data=cut[3:], metadata={})] + _text(" 正"),
     ])
-    _, result = _transcribe(server, seconds=45, long_form="parallel")
+    _, result = _transcribe(server, seconds=45)
     assert result.transcript.text == "� � 正"
