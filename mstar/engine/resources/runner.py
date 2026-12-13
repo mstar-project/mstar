@@ -503,7 +503,7 @@ class StepRunner:
     def _step_key(self, step: SubmoduleStep):
         """What identifies the step a pre-plan was staged for: its walk, the
         rows it runs (padding included), the replay slot it was leased on,
-        its capture key, and every resource's segments."""
+        its capture key, its replay count and every resource's segments."""
         ctx = step.ctx
         lease = ctx.slot_lease
         return (
@@ -511,6 +511,7 @@ class StepRunner:
             tuple(ctx.padded_request_ids),
             None if lease is None else lease.slot,
             step.cg_key_info,
+            ctx.repeats,
             tuple(
                 (key, tuple(step.get(key).segments or ()))
                 for key in self._keys_for(step)

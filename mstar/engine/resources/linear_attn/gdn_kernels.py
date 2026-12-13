@@ -66,6 +66,8 @@ class GDNDecodePlan:
 
     slots: torch.Tensor  # [n] int32, straight off the pool's addressing
     num_rows: int
+    # where each row writes under a pool with twin slots; None for in-place update
+    write_slots: torch.Tensor | None = None
 
 
 def gdn_kernel(name: str, device: torch.device):
@@ -182,6 +184,8 @@ class GDNKernels(ABC):
     # prefix snapshots are copied from. Without them the pool's prefix cache
     # stays shut (`snapshot_refusal`).
     writes_snapshots: bool = False
+    # Whether the decode kernel reads one slot and writes another (twin_slots).
+    writes_twin_slots: bool = False
 
     def without_qk_l2norm(self) -> GDNKernels:
         """These kernels for a caller that normalises q and k itself, as a

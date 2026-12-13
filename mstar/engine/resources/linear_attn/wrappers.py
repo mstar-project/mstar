@@ -455,11 +455,11 @@ class GDNDecodeWrapper(GDNWrapper):
         self._plan_state: GDNDecodePlan | None = None
 
     def plan(
-        self, spans: list[int], slots: torch.Tensor
+        self, spans: list[int], slots: torch.Tensor, write_slots: torch.Tensor | None = None,
     ):
         # No conv metadata: `causal_conv1d_update` is one step per row and
         # takes the slots directly, so there is no varlen grid to precompute.
-        self._plan_state = GDNDecodePlan(slots=slots, num_rows=len(spans))
+        self._plan_state = GDNDecodePlan(slots=slots, num_rows=len(spans), write_slots=write_slots)
 
     def run_conv(
         self,
@@ -478,6 +478,7 @@ class GDNDecodeWrapper(GDNWrapper):
             activation=activation,
             conv_state_indices=self._plan_state.slots,
             null_block_id=self._null_slot_id,
+            write_indices=self._plan_state.write_slots,
         )
 
     def run(self, q, k, v, a, b, state, a_log, dt_bias):

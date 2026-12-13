@@ -144,6 +144,20 @@ class GDNManager(LinearAttnManager):
             "resident decode there is untested"
         )
 
+    @property
+    def supports_twin_slots(self) -> bool:
+        return self._kernels.writes_twin_slots
+
+    def _writes_twins_for(self, step, ctx: StepContext) -> bool:
+        """Single source of truth for when GDN runs its out-of-place decode kernel."""
+        if ctx.force_prefill:
+            return False
+        walk = ctx.slot_lease.bucket.graph_walk if ctx.slot_lease is not None else ctx.graph_walk
+        if walk in self._splits:
+            return False
+        segments = step.segments or ()
+        return bool(segments) and all(seg.span == 1 for seg in segments)
+
     def bind_dependencies(self, resources: Mapping[str, Resource]) -> None:
         super().bind_dependencies(resources)
         self._pool = resources.get(self._pool_key)
@@ -326,6 +340,11 @@ class GDNManager(LinearAttnManager):
         is_decode = not ctx.force_prefill and bool(spans) and all(s == 1 for s in spans)
         walk = ctx.slot_lease.bucket.graph_walk if ctx.slot_lease is not None else ctx.graph_walk
         split = self._splits.get(walk)
+        write_slots = addressing.write_slot_indices
+        if write_slots is not None and (not is_decode or split is not None or verify_block is not None):
+            raise RuntimeError(
+                f"gdn: a {walk!r} step writes twin slots but takes a kernel that updates in place"
+            )
         if verify_block is not None:
             if split is not None:
                 raise ValueError(f"gdn: a verify step on walk {walk!r}, which splits into prompt and decode rows, and "
@@ -356,7 +375,7 @@ class GDNManager(LinearAttnManager):
             return wrapper
         wrapper = self._get_wrapper(label, is_decode, ctx.slot_lease)
         if is_decode:
-            wrapper.plan(spans, slots)
+            wrapper.plan(spans, slots, None if write_slots is None else write_slots[:num_rows])
         else:
             wrapper.plan(
                 spans, slots, addressing.has_state[:num_rows],
@@ -582,6 +601,8 @@ class GDNManager(LinearAttnManager):
         refusal = gdn_verify_refusal(self.state_dtype, self._world_size)
         if refusal is not None:
             return refusal
+        if self._pool is not None and self._pool.config.twin_slots:
+            return "the pool uses twin_slots, and GDN verify updates slots in place"
         if self._pool is not None and self._pool.config.prefix_slots:
             # the settle's kept counts stay on the device, so nothing moves `SlotState.tokens` back to them. Left to
             # the bind: the pool keeps snapshots only where the engine opens its prefix cache (`opening_prefix_caches`,

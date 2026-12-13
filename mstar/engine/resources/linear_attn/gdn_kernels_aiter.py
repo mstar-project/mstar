@@ -20,6 +20,7 @@ AITER is imported on first use, never at module import.
 from __future__ import annotations
 
 import importlib.util
+import inspect
 import logging
 
 import torch
@@ -98,7 +99,24 @@ def _refuse_checkpoints(plan: GDNPrefillPlan) -> None:
         )
 
 
+def _flydsl_decode_supports_write_indices() -> bool:
+    """Whether the installed ``flydsl_gdr_decode`` accepts ``write_indices``."""
+    try:
+        from aiter.ops.flydsl.linear_attention_kernels import flydsl_gdr_decode
+
+        param = inspect.signature(flydsl_gdr_decode).parameters.get("write_indices")
+        return param is not None and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY,
+        )
+    except Exception:  # noqa: BLE001
+        return False
+
+
 class AiterGDNKernels(GDNKernels):
+    @property
+    def writes_twin_slots(self) -> bool:
+        return self.flydsl_decode and _flydsl_decode_supports_write_indices()
+
     def __init__(
         self,
         *,
@@ -434,14 +452,20 @@ class FlyDSLDecode(GDNDecodeKernel):
 
         n = q.shape[0]
         out = torch.empty((n, 1, v.shape[1], v.shape[2]), dtype=q.dtype, device=q.device)
-        # one token per row: the sequence axis is unsqueezed
+        # one token per row: the sequence axis is unsqueezed; omit write_indices
+        # when updating in place so older AITER builds without that parameter work
+        kwargs: dict[str, object] = {
+            "use_qk_l2norm": self._kernels.qk_l2norm,
+            "need_shuffle_state": False,
+        }
+        if plan.write_slots is not None:
+            kwargs["write_indices"] = plan.write_slots
         flydsl_gdr_decode(
             q.unsqueeze(1), k.unsqueeze(1), v.unsqueeze(1),
             a.unsqueeze(1), b.unsqueeze(1),
             self._kernels.dt_bias_as(dt_bias, q.dtype), a_log,
             plan.slots, state, out,
-            use_qk_l2norm=self._kernels.qk_l2norm,
-            need_shuffle_state=False,
+            **kwargs,
         )
         return out.view(n, v.shape[1], v.shape[2])
 

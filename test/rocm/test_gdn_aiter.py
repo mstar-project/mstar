@@ -106,12 +106,12 @@ def reference_row(q, k, v, a, b, a_log, dt_bias, h0, scale):
 # --- the resource, driven as the engine drives it ---------------------------------
 
 
-def build(geometry=GQA, state_dtype=torch.float32, *, max_slots=MAX_SLOTS, **config):
+def build(geometry=GQA, state_dtype=torch.float32, *, max_slots=MAX_SLOTS, twin_slots=False, **config):
     spec = RecurrentStateSpec(
         POOL, {"llm"},
         RecurrentStateConfig(
             num_layers=1, blocks=geometry.to_blocks(state_dtype=state_dtype),
-            max_slots=max_slots,
+            max_slots=max_slots, twin_slots=twin_slots,
         ),
     )
     pool = RecurrentStatePool.build(spec, EngineResourceInfo(device=DEV))
@@ -122,6 +122,7 @@ def build(geometry=GQA, state_dtype=torch.float32, *, max_slots=MAX_SLOTS, **con
         ),
         EngineResourceInfo(device=DEV, dependencies={POOL: spec}),
     )
+    manager.bind_dependencies({POOL: pool})
     assert isinstance(manager._kernels, AiterGDNKernels)
     return pool, manager
 
@@ -144,7 +145,8 @@ def plan_step(pool, manager, rows, *, walk, lease=None, capture=False, padding=(
     rstep = RecurrentStep(segments=segments)
     if not capture:
         for rid in real:
-            pool.ingest_request(rid)
+            if rid not in pool._slots:
+                pool.ingest_request(rid)
     assert pool.admit(rstep, ctx).ok
     ctx.plan_results[POOL] = pool.plan(rstep, ctx)
     manager.plan(LinearAttnStep(segments=segments), ctx)
@@ -519,3 +521,97 @@ def test_a_split_walks_mixed_step_matches_the_reference(bucket):
     check_rows(out[:real], state, before, rows, slots, carried, x, w, torch.float32, 128 ** -0.5)
     others = [s for s in range(MAX_SLOTS) if s not in slots and s != SINK_SLOT]
     assert torch.equal(state[others], before[others])
+
+
+# --- twin GDN slots: multi-step decode parity and resident swap on ROCm -----------
+
+
+def test_twin_slots_decode_matches_in_place_over_multiple_steps():
+    """Host and captured twin-slot GDN decode must match in-place output and state bit-for-bit."""
+    from mstar.engine.resources.resident import TRASH_SLOT, ResidentPlanner
+    from mstar.engine.resources.step import SubmoduleStep
+
+    pool_in, mgr_in = build()
+    pool_tw, mgr_tw = build(twin_slots=True)
+
+    w = weights()
+    rows = ["r0", "r1", "r2", "r3"]
+    # Prefill both identically
+    p_in = inputs(12, seed=41)
+    rstep_in, ctx_in = plan_step(pool_in, mgr_in, [(r, 3) for r in rows], walk="prefill")
+    rstep_tw, ctx_tw = plan_step(pool_tw, mgr_tw, [(r, 3) for r in rows], walk="prefill")
+    out_p_in = run(mgr_in, pool_in, p_in, w)
+    out_p_tw = run(mgr_tw, pool_tw, p_in, w)
+    assert torch.equal(out_p_tw, out_p_in)
+    pool_in.commit(rstep_in, ctx_in)
+    pool_tw.commit(rstep_tw, ctx_tw)
+
+    # 4 decode steps: host-planned twin slots must match in-place bit-for-bit
+    for step_i in range(4):
+        dx = inputs(len(rows), seed=50 + step_i)
+        rs_i, cx_i = plan_step(pool_in, mgr_in, [(r, 1) for r in rows], walk="decode")
+        rs_t, cx_t = plan_step(pool_tw, mgr_tw, [(r, 1) for r in rows], walk="decode")
+        assert pool_tw.addressing().write_slot_indices is not None
+        oi = run(mgr_in, pool_in, dx, w)
+        ot = run(mgr_tw, pool_tw, dx, w)
+        torch.cuda.synchronize()
+        assert torch.equal(ot, oi)
+        pool_in.commit(rs_i, cx_i)
+        pool_tw.commit(rs_t, cx_t)
+
+    # Capture one more row than we replay so every replay has a trash slot.
+    bs = len(rows) + 1
+    planner = ResidentPlanner("node", ("decode",), {POOL: pool_tw}, device=DEV, max_bs=bs)
+    bucket = BucketKey("decode", bs=bs, num_tokens=bs)
+    lease = SlotLease(slot=0, bucket=bucket)
+    warmup, _ = plan_step(
+        pool_tw, mgr_tw, [(f"__cg_{i}", 1) for i in range(bs)], walk="decode", lease=lease, capture=True,
+    )
+    capture = planner.capture_step(bucket, 0, SubmoduleStep(steps={POOL: warmup}))
+    buf = inputs(bs, seed=99)
+
+    def body():
+        with planner.recording(capture):
+            return run(mgr_tw, pool_tw, buf, w)
+
+    body()  # warm up gather and swap on trash slots
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out_graph = body()
+
+    # Both columns of the normal trash row are zero. A different, unused
+    # destination makes an accidental swap visible without reading a real slot.
+    read_col, write_col = pool_tw._resident_table.col, pool_tw._resident_twin_table.col
+    table = planner.store.view(-1, pool_tw._resident_table.stride)
+    table[TRASH_SLOT, write_col] = pool_tw._free[-1]
+    trash = table[TRASH_SLOT].clone()
+    step = RecurrentStep(segments=tuple(Segment(r, "main", 1) for r in rows))
+    sub_step = SubmoduleStep(steps={POOL: step})
+    for i in range(3):
+        ctx = StepContext(
+            request_ids=rows, graph_walk="decode", slot=0, capture=False, slot_lease=lease, resident=planner,
+        )
+        assert pool_tw.admit(step, ctx).ok
+        planner.plan(sub_step, ctx)
+        planner.flush(ctx.resident_plan)
+        slots = ctx.resident_plan.slots
+        read = slots_of(pool_tw, rows)
+        write = [pool_tw._slots[r]["main"].twin for r in rows]
+        dx = inputs(len(rows), seed=100 + i)
+        for name, value in dx.items():
+            buf[name][:len(rows)].copy_(value)
+        graph.replay()
+        pool_tw.commit(step, ctx)
+        planner.commit(sub_step, ctx)
+        rs_i, cx_i = plan_step(pool_in, mgr_in, [(r, 1) for r in rows], walk="decode")
+        ref = run(mgr_in, pool_in, dx, w)
+        pool_in.commit(rs_i, cx_i)
+        torch.cuda.synchronize()
+        assert torch.equal(out_graph[:len(rows)], ref)
+        assert torch.equal(pool_tw.block("state", 0)[write], pool_in.block("state", 0)[slots_of(pool_in, rows)])
+        assert slots_of(pool_tw, rows) == write
+        assert [pool_tw._slots[r]["main"].twin for r in rows] == read
+        assert table[slots, read_col].tolist() == write
+        assert table[slots, write_col].tolist() == read
+        assert torch.equal(table[TRASH_SLOT], trash)
