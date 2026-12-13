@@ -165,6 +165,26 @@ def test_only_a_request_a_drop_can_always_take_off_the_device_borrows():
     assert kv._room_for("p") == kv._room(), "p borrows what g lends once the host sets its footprint aside"
 
 
+def test_a_request_is_guaranteed_only_where_room_no_one_waits_for_covers_its_whole_reply():
+    """a's prompt fills 2 of the 10 pages, and its reply grows into 4 more."""
+    kv = _pool()
+    _request(kv, "a", 2, 0, decodes=4 * PAGE_SIZE)
+    assert not kv.guarantee("a"), "guaranteed before the pool admitted it"
+    assert _ready(kv, "a") and kv._room() == 8
+
+    # of the 8 pages left, 5 are kept for a request that waits
+    kv._kept = 5
+    assert not kv.guarantee("a") and "a" not in kv._guaranteed, "a took room kept for a request ahead of it"
+    kv._kept = 4
+    assert kv.guarantee("a") and kv._room() == 4, "its reply's pages aren't set aside"
+    assert kv.guarantee("a") and kv._room() == 4, "asked again, it set them aside twice"
+
+    _request(kv, "b", 1, 1, decodes=4 * PAGE_SIZE)
+    assert _ready(kv, "b")
+    kv._kept = 0
+    assert not kv.guarantee("b") and kv._room() == 3, "b needs 4 pages past its prompt, and 3 are left"
+
+
 @pytest.mark.parametrize("batched", [False, True])
 def test_a_request_that_turns_guaranteed_asks_for_no_page_its_lender_lent(batched):
     """p1 ran short turning guaranteed and asked for its growth and the 6 pages g lent, 12 pages of a pool of 11. It
