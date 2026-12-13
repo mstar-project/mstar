@@ -155,6 +155,26 @@ Then build the two [Rust components](#install-from-source) in the same environme
 AITER runs paged, cross and ragged attention for the cases it supports. AMD FlashInfer is needed for power-of-two page sizes up to 64, windowed or scaled paged attention, context parallelism and sequence-parallel split steps. Non-causal multi-query paged steps and block-causal ragged attention may need it too. If they do, you'll see it at warmup or on the first request that uses them.
 </Accordion>
 
+### AITER's all-reduce for tensor parallelism {#rocm-aiter-allreduce}
+
+A TP group on ROCm can run its all-reduce, residual add and RMSNorm as one AITER kernel (AITER 0.1.19.post1 or later), once the kernel passes a startup check on every rank. Otherwise the group uses RCCL and a separate norm. The AITER 0.1.25 wheels round the residual toward zero, which drifts over a long decode, so they fail the check. On `gfx942`, rebuild AITER's all-reduce module with round-to-nearest, in the environment the server runs in, with `hipcc` and the venv's `bin/` on `PATH` (the build runs its `ninja`):
+
+```bash
+GPU_ARCHS=gfx942 python - <<'EOF'
+from aiter.jit import core
+md = "module_custom_all_reduce"
+a = core.get_args_of_build(md)
+core.build_module(md, a["srcs"], a["flags_extra_cc"],
+                  a["flags_extra_hip"] + ["-DOPUS_FP32_to_BF16_DEFAULT=0"],
+                  a["blob_gen_cmd"], a["extra_include"], a["extra_ldflags"], a["verbose"],
+                  a["is_python_module"], a["is_standalone"], a["torch_exclude"], a["third_party"])
+EOF
+```
+
+The positional `build_module` call is AITER 0.1.25's. The rebuilt module replaces the wheel's in the package's `aiter/jit/`, so the package has to be writable, as a venv's is. If it isn't, copy the wheel's modules into a directory of your own (`cp <site-packages>/aiter/jit/*.so "$AITER_JIT_DIR"/`) and set `AITER_JIT_DIR` to it for the build and the server alike. On 8x MI325X the check then passed at TP2, TP4 and TP8, except TP2 at hidden size 8192.
+
+A model that sets up the fused path for its TP group, such as Qwen3.5, logs on each rank whether the kernel is on. `all-reduce fusion workspace: AITER CustomAllreduce, up to N tokens ...` means it takes all-reduces of up to N tokens, and the rest run on RCCL. Otherwise the line gives the reason and ends with `using RCCL + separate norm`. Only `residual rounds toward zero` is fixed by this rebuild.
+
 ## Containers {#docker}
 
 From the root of a source checkout, build the CUDA serving image and start BAGEL. The two named volumes keep downloaded weights and compiled kernels across restarts.
