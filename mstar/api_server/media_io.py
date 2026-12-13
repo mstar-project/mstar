@@ -735,12 +735,8 @@ def read_soundfile_capped(path: str, max_seconds: float = MAX_AUDIO_SECONDS) -> 
         except ValueError as exc:
             raise AudioRefusedError(str(exc)) from None
         limit = int(max_seconds * rate)
-        block = max(1, _SOUNDFILE_BLOCK_SECONDS * rate // _SOUNDFILE_BLOCK_ALIGN) * _SOUNDFILE_BLOCK_ALIGN
         parts, frames = [], 0
-        while True:
-            data = f.read(min(block, limit + 1 - frames), dtype="float32", always_2d=True)
-            if not len(data):
-                break
+        for data in soundfile_blocks(f, limit + 1):
             frames += len(data)
             if frames > limit:
                 raise AudioTooLongError(max_seconds)
@@ -748,6 +744,20 @@ def read_soundfile_capped(path: str, max_seconds: float = MAX_AUDIO_SECONDS) -> 
             # length-1 axis costs ~10x the copy
             parts.append(data[:, 0] if data.shape[1] == 1 else data.mean(axis=1))
     return (np.concatenate(parts) if parts else np.zeros(0, dtype=np.float32)), rate
+
+
+def soundfile_blocks(f, limit: int | None = None):
+    """Float32 ``[frames, channels]`` blocks of the open ``soundfile.SoundFile``
+    ``f``, in whole MPEG frames, until its end or ``limit`` frames. Memory
+    follows what decodes, not the length the header declares."""
+    block = max(1, _SOUNDFILE_BLOCK_SECONDS * f.samplerate // _SOUNDFILE_BLOCK_ALIGN) * _SOUNDFILE_BLOCK_ALIGN
+    frames = 0
+    while limit is None or frames < limit:
+        data = f.read(block if limit is None else min(block, limit - frames), dtype="float32", always_2d=True)
+        if not len(data):
+            return
+        frames += len(data)
+        yield data
 
 
 def torchcodec_samples_capped(path: str, max_seconds: float = MAX_AUDIO_SECONDS, **decoder_args):

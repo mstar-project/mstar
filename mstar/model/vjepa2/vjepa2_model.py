@@ -631,7 +631,8 @@ class VJepa2Model(Model):
         # torchcodec where it loads, else PyAV (`media_io`)
         with decoding_upload(filepath, "the video", ffmpeg="video"):
             metadata = dict(video_metadata(filepath))
-            indices = self._sample_indices(metadata.get("num_frames"), filepath)
+            total = int(metadata.get("num_frames") or 0)
+            indices = self._sample_indices(total)
             height, width = metadata.get("height"), metadata.get("width")
             if not (height and width):
                 # a header without the frame size: one frame says
@@ -640,29 +641,24 @@ class VJepa2Model(Model):
         VideoBudget().add(height, width, len(indices))
 
         metadata["sampled_indices"] = indices
-        metadata["original_num_frames"] = int(metadata["num_frames"])
+        metadata["original_num_frames"] = total
         with open(filepath, "rb") as f:  # one copy of the upload, into a writable buffer the tensor shares
             encoded = bytearray(os.fstat(f.fileno()).st_size)
             f.readinto(encoded)
         return TensorAndMetadata(data=torch.frombuffer(encoded, dtype=torch.uint8), metadata=metadata)
 
-    def _sample_indices(self, total: int | None, filepath: str) -> list[int]:
+    def _sample_indices(self, total: int) -> list[int]:
         """The frames ``load_video`` keeps out of ``total``."""
-        if total is None:
-            raise ValueError(f"Video has no frame count: {filepath}")
-        total = int(total)
-        target_frames = self.config.frames_per_clip
+        if total <= 0:
+            raise ValueError("the video has no decodable frames")
         # ``frames_per_clip`` is an architectural config (also feeds
         # ``grid_depth`` for the predictor's attention mask) and must stay
         # at the trained value (64). For AC rollout requests the input
         # video may be much shorter (DROIDDataset sends 8-frame clips), so
         # clamp the target to whatever frames are present.
-        if total <= 0:
-            raise ValueError(f"Video has no decodable frames: {filepath}")
-        target_frames = min(target_frames, total)
+        target_frames = min(self.config.frames_per_clip, total)
         step = total / target_frames
-        indices = torch.arange(0, total, step).to(torch.int64)[:target_frames].tolist()
-        return indices
+        return torch.arange(0, total, step).to(torch.int64)[:target_frames].tolist()
 
     def process_prompt(
         self,

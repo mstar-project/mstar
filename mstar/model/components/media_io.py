@@ -80,11 +80,6 @@ def audio_header(source: MediaSource) -> AudioHeader:
     return _decoders().audio.header(source)
 
 
-def audio_duration(source: MediaSource) -> float | None:
-    """Duration in seconds from the header, or None. Raises if the audio can't be opened."""
-    return _decoders().audio.duration(source)
-
-
 def video_metadata(source: MediaSource) -> dict:
     """Metadata of the first video stream. Decodes at most one frame."""
     return _decoders().video.metadata(source)
@@ -246,9 +241,6 @@ class _AudioDecoder:
             raise AudioTooLongError(max_seconds)
         return samples
 
-    def duration(self, source: MediaSource) -> float | None:
-        raise NotImplementedError
-
     def header(self, source: MediaSource) -> AudioHeader:
         raise NotImplementedError
 
@@ -280,9 +272,6 @@ class _TorchcodecAudio(_AudioDecoder):
         rate = sample_rate or samples.sample_rate
         return AudioSamples(samples.data, int(rate))
 
-    def duration(self, source):
-        return self.header(source).duration
-
     def header(self, source):
         from torchcodec.decoders import AudioDecoder
 
@@ -301,25 +290,26 @@ class _SoundfileAudio(_AudioDecoder):
     def decode(self, source, sample_rate, num_channels, max_seconds=None):
         import soundfile as sf
 
-        frames = -1
-        if max_seconds is not None:
-            frames = int(max_seconds * sf.info(_readable(source)).samplerate)
-        data, rate = sf.read(_readable(source), frames=frames, dtype="float32", always_2d=True)
-        audio = _mix_channels(torch.from_numpy(data).T, num_channels)
+        from mstar.api_server.media_io import AudioRefusedError, check_resample_rate, soundfile_blocks
+
+        with sf.SoundFile(_readable(source)) as f:
+            rate = f.samplerate
+            # before any read: the frame limit scales with the rate, and
+            # torchaudio's sinc kernel with the rates' coprime parts
+            try:
+                check_resample_rate(rate, sample_rate or rate)
+            except ValueError as exc:
+                raise AudioRefusedError(str(exc)) from None
+            limit = None if max_seconds is None else int(max_seconds * rate)
+            blocks = [_mix_channels(torch.from_numpy(b).T, num_channels) for b in soundfile_blocks(f, limit)]
+            audio = torch.cat(blocks, dim=1) if blocks else torch.zeros(num_channels or f.channels, 0)
         if sample_rate is not None and sample_rate != rate:
             if audio.shape[-1]:
                 import torchaudio
 
-                from mstar.api_server.media_io import check_resample_rate
-
-                # torchaudio's sinc kernel grows with the rates' coprime parts
-                check_resample_rate(rate, sample_rate)
                 audio = torchaudio.functional.resample(audio, rate, sample_rate)
             rate = sample_rate
         return AudioSamples(audio.contiguous(), int(rate))
-
-    def duration(self, source):
-        return self.header(source).duration
 
     def header(self, source):
         import soundfile as sf
@@ -344,13 +334,21 @@ class _PyAVAudio(_AudioDecoder):
         import av
         import numpy as np
 
+        from mstar.api_server.media_io import AudioRefusedError, check_resample_rate
+
         chunks = []
         with av.open(_readable(source)) as container:
             if not container.streams.audio:
                 raise ValueError("no audio stream")
             stream = container.streams.audio[0]
+            if not stream.rate:
+                raise ValueError("no audio sample rate")
+            # before any decode: the frame limit scales with the rate
+            try:
+                check_resample_rate(stream.rate, stream.rate)
+            except ValueError as exc:
+                raise AudioRefusedError(str(exc)) from None
             rate = sample_rate or stream.rate
-            channels = num_channels or stream.channels
             limit = None if max_seconds is None else int(max_seconds * rate)
             layout = None if num_channels is None else _LAYOUTS.get(num_channels, f"{num_channels}c")
             resampler = av.AudioResampler(format="fltp", layout=layout, rate=rate)
@@ -364,25 +362,13 @@ class _PyAVAudio(_AudioDecoder):
             else:
                 chunks.extend(out.to_ndarray() for out in resampler.resample(None))
         if not chunks:
-            return AudioSamples(torch.zeros(channels, 0), int(rate))
+            # FFmpeg can find an audio stream in bytes it then can't decode
+            # (or misreads a container libsndfile reads), so let soundfile try
+            raise ValueError("no decodable audio frame")
         audio = np.concatenate(chunks, axis=1)
         if limit is not None and audio.shape[1] > limit:
             audio = np.ascontiguousarray(audio[:, :limit])
         return AudioSamples(torch.from_numpy(audio), int(rate))
-
-    def duration(self, source):
-        import av
-
-        with av.open(_readable(source)) as container:
-            if not container.streams.audio:
-                raise ValueError("no audio stream")
-            stream = container.streams.audio[0]
-            # FFmpeg can find an audio stream in bytes that aren't audio, so check a frame decodes
-            if next(container.decode(stream), None) is None:
-                raise ValueError("no decodable audio frame")
-            if stream.duration is not None and stream.time_base is not None:
-                return float(stream.duration * stream.time_base)
-            return container.duration / av.time_base if container.duration is not None else None
 
     def header(self, source):
         import av
@@ -407,7 +393,8 @@ class _AudioDecodeError(ValueError):
 class _FallbackAudio(_AudioDecoder):
     """PyAV first, since it resamples and mixes like torchcodec. soundfile reads
     PCM/FLAC that needs no conversion (same samples, 0.4 ms instead of 13 ms
-    for a 3.5 s clip) and the formats FFmpeg can't read."""
+    for a 3.5 s clip), the formats FFmpeg can't read, and what it can where av
+    isn't installed. Whichever goes first, the other gets what it fails on."""
     name = "pyav+soundfile"
 
     # formats where soundfile and FFmpeg give identical samples
@@ -419,26 +406,24 @@ class _FallbackAudio(_AudioDecoder):
         self._soundfile = _SoundfileAudio()
 
     def decode(self, source, sample_rate, num_channels, max_seconds=None):
+        from mstar.api_server.media_io import AudioRefusedError
         from mstar.model.media_limits import _out_of_memory
 
-        if self._as_is(source, sample_rate, num_channels):
-            return self._soundfile.decode(source, sample_rate, num_channels, max_seconds)
-        try:
-            return self._pyav.decode(source, sample_rate, num_channels, max_seconds)
-        except (FileNotFoundError, ImportError, MemoryError):
-            raise
-        except Exception as exc:  # noqa: BLE001 — FFmpeg can't read it
-            if _out_of_memory(exc):
+        as_is = self._as_is(source, sample_rate, num_channels)
+        errors = {}
+        for decoder in (self._soundfile, self._pyav) if as_is else (self._pyav, self._soundfile):
+            try:
+                return decoder.decode(source, sample_rate, num_channels, max_seconds)
+            except (FileNotFoundError, MemoryError, AudioRefusedError):
                 raise
-            first = exc
-        try:
-            return self._soundfile.decode(source, sample_rate, num_channels, max_seconds)
-        except MemoryError:
-            raise
-        except Exception as exc:  # noqa: BLE001 — neither works; keep raw decoder paths/text out of client errors
-            if _out_of_memory(exc):
-                raise
-            raise _AudioDecodeError("could not decode audio: unsupported or corrupt file") from first
+            except Exception as exc:  # noqa: BLE001 — this decoder can't read it; try the other
+                if _out_of_memory(exc):
+                    raise
+                errors[decoder.name] = exc
+        if isinstance(errors["pyav"], ImportError):
+            raise errors["pyav"]  # no FFmpeg here: the server's error, not the file's
+        # keep the decoders' text, which can name server paths, out of client errors
+        raise _AudioDecodeError("could not decode audio: unsupported or corrupt file") from errors["pyav"]
 
     def decode_capped(self, source, max_seconds, sample_rate=None, num_channels=None):
         try:
@@ -460,18 +445,6 @@ class _FallbackAudio(_AudioDecoder):
             info.format in self._AS_IS_FORMATS and info.subtype in self._AS_IS_SUBTYPES
             and sample_rate in (None, info.samplerate) and num_channels in (None, info.channels)
         )
-
-    def duration(self, source):
-        try:
-            return self._pyav.duration(source)
-        except FileNotFoundError:
-            raise
-        except Exception as exc:  # noqa: BLE001 — as in decode
-            first = exc
-        try:
-            return self._soundfile.duration(source)
-        except Exception as exc:  # noqa: BLE001 — as in decode
-            raise ValueError(f"cannot read audio: PyAV: {first}; soundfile: {exc}") from first
 
     def header(self, source):
         # libsndfile first: its headers are exact for the formats it reads, some
@@ -654,13 +627,14 @@ class _PyAVVideo(_VideoDecoder):
             # Wrap FFmpegError (e.g. InvalidDataError, a ValueError subclass) as
             # RuntimeError so decoding_upload scrubs it like torchcodec's errors.
             raise RuntimeError(f"PyAV could not decode video: {exc}") from exc
+        if decoded == 0:
+            # a valid header over no decodable frame (e.g. a truncated mdat)
+            raise RuntimeError("no video frames decoded")
         if wanted is not None:
             missing = [i for i, pos in wanted.items() if kept[pos] is None]
             if missing:
                 raise IndexError(f"frame indices {missing[:8]} out of range for a {decoded}-frame video")
-        if not kept:
-            if indices is None:
-                raise RuntimeError("no video frames decoded")
+        if not kept:  # indices=(): the metadata alone
             dims = (0, 3, metadata["height"] or 0, metadata["width"] or 0)
             return VideoFrames(torch.empty(dims, dtype=torch.uint8, device=device), metadata)
         out_frames = kept if int_indices is None or len(kept) == len(int_indices) else [

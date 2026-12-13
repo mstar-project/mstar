@@ -36,10 +36,10 @@ def without_torchcodec(monkeypatch):
     media_io._decoders.cache_clear()
 
 
-def _clip(path, frames=8, fps=4, rotation=None):
+def _clip(path, frames=8, fps=4, rotation=None, container_options=None):
     # a bar that grows 8 columns per frame to check order, and a white
     # square in the top-left corner to check orientation
-    with av.open(str(path), "w") as out:
+    with av.open(str(path), "w", container_options=container_options) as out:
         stream = out.add_stream("libx264", rate=fps)
         stream.width, stream.height, stream.pix_fmt = 64, 48, "yuv420p"
         stream.options = {"threads": "1"}
@@ -249,8 +249,57 @@ def test_audio_needing_no_conversion_is_read_by_libsndfile(monkeypatch):
     assert as_is.data.shape == (1, 16000) and converted.data.shape == (1, 16000)
 
 
-def test_audio_duration():
-    assert media_io.audio_duration(_wav(seconds=1.5)) == pytest.approx(1.5)
+def test_a_libsndfile_failure_falls_through_to_pyav_without_its_text(monkeypatch):
+    """A file read as is whose body libsndfile fails on goes to PyAV; when both
+    fail, the error carries neither decoder's text, which can name the server path."""
+    pytest.importorskip("soundfile")
+    dec = media_io._FallbackAudio()
+    wav = _wav(rate=16000, channels=1)
+
+    def fails(*_args):
+        raise RuntimeError("Error reading '/srv/uploads/alice/clip.wav': Internal psf_fseek() failed.")
+
+    monkeypatch.setattr(dec._soundfile, "decode", fails)
+    assert dec._as_is(wav, 16000, 1)
+    assert dec.decode(wav, 16000, 1).data.shape == (1, 16000)
+    monkeypatch.setattr(dec._pyav, "decode", fails)
+    with pytest.raises(media_io._AudioDecodeError) as err:
+        dec.decode(wav, 16000, 1)
+    assert "/srv" not in str(err.value)
+
+
+def test_without_av_libsndfile_converts_and_what_it_cannot_read_is_the_servers_error(monkeypatch):
+    pytest.importorskip("soundfile")
+    pytest.importorskip("torchaudio")
+    monkeypatch.setitem(sys.modules, "av", None)
+    dec = media_io._FallbackAudio()
+    out = dec.decode(_wav(rate=8000, channels=2), 16000, 1)
+    assert out.sample_rate == 16000 and out.data.shape == (1, 16000)
+    # no FFmpeg for a container libsndfile can't open: a 500, not the file's 400
+    with pytest.raises(ImportError):
+        dec.decode(b"hello world" * 100, 16000, 1)
+
+
+def test_an_out_of_range_header_rate_is_refused_before_decoding():
+    """The frame limit scales with the rate, so a forged one is refused up
+    front, as a refusal neither decoder retries."""
+    from mstar.api_server.media_io import MAX_SAMPLE_RATE, AudioRefusedError
+
+    forged = _wav(rate=MAX_SAMPLE_RATE + 1, seconds=0.01, channels=1)
+    with pytest.raises(AudioRefusedError, match="unsupported sample rate"):
+        media_io._PyAVAudio().decode(forged, None, None, max_seconds=1.0)
+    with pytest.raises(AudioRefusedError, match="unsupported sample rate"):
+        media_io.decode_audio_capped(forged, 1.0)
+
+
+def test_pyav_decoding_nothing_lets_libsndfile_try():
+    """FFmpeg can find an audio stream it decodes nothing from: an error the
+    fallback answers with libsndfile, not an empty clip."""
+    pytest.importorskip("soundfile")
+    empty = _wav(seconds=0, channels=1)
+    with pytest.raises(ValueError, match="no decodable audio frame"):
+        media_io._PyAVAudio().decode(empty, 16000, 1)
+    assert media_io._FallbackAudio().decode(empty, 16000, 1).data.shape == (1, 0)
 
 
 def test_audio_header_reads_the_rate_and_length_without_decoding(monkeypatch):
@@ -448,6 +497,16 @@ def test_video_only_ffmpeg_routes_audio_loaders_to_fallback(monkeypatch, tmp_pat
     assert calls == []
 
 
+def test_the_transcription_planner_reads_an_ffmpeg_header_without_torchcodec(tmp_path):
+    """So a short upload libsndfile can't open is sent whole rather than
+    decoded in the frontend first, as where torchcodec loads."""
+    from mstar.api_server.openai.audio_windows import WindowPlanner, audio_duration_seconds
+
+    path = _m4a(tmp_path / "clip.m4a", seconds=1.5)
+    assert audio_duration_seconds(path) == pytest.approx(1.5, abs=0.2)
+    assert not WindowPlanner(path, 30.0, tmp_path).decodes
+
+
 def test_omnilingual_asr_uses_pyav_without_torchcodec_ffmpeg_and_500s_without_both(monkeypatch, tmp_path):
     """With torchcodec lacking FFmpeg: Omnilingual ASR decodes a valid M4A via
     PyAV when av is installed, and raises a server error (not ValueError/400)
@@ -508,6 +567,31 @@ def test_pyav_corrupt_and_truncated_video_give_scrubbed_undecodable_error(tmp_pa
             msg = str(exc_info.value)
             assert "could not decode the video" in msg.lower()
             assert "InvalidDataError" not in msg and "Errno" not in msg and str(tmp_path) not in msg
+
+
+def test_a_video_without_decodable_frames_is_refused(tmp_path, monkeypatch):
+    """A valid header over no decodable frame (the mdat cut off after a
+    faststart moov) is refused like a corrupt file, never read as an empty
+    video whose frame count of 0 VJEPA2's sampling divides by."""
+    from mstar.model.media_limits import UndecodableMediaError
+    from mstar.model.vjepa2.vjepa2_model import VJepa2Model
+
+    path = tmp_path / "cut.mp4"
+    _clip(path, container_options={"movflags": "faststart"})
+    data = path.read_bytes()
+    path.write_bytes(data[: data.index(b"mdat", data.index(b"moov")) + 4])
+    vjepa2 = VJepa2Model.__new__(VJepa2Model)
+    vjepa2.config = types.SimpleNamespace(frames_per_clip=4)
+    with pytest.raises(RuntimeError):
+        media_io.video_metadata(str(path))
+    with pytest.raises(UndecodableMediaError) as err:
+        vjepa2.load_video(str(path), "cpu")
+    assert str(tmp_path) not in str(err.value)
+    # a header that counts no frames (torchcodec's metadata) is refused before sampling
+    monkeypatch.setattr(media_io, "video_metadata", lambda _path: {"num_frames": 0, "height": 48, "width": 64})
+    with pytest.raises(ValueError, match="no decodable frames") as err:
+        vjepa2.load_video(str(path), "cpu")
+    assert str(tmp_path) not in str(err.value)
 
 
 def test_pyav_10bit_video_decodes_cleanly(tmp_path):

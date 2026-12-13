@@ -124,8 +124,7 @@ HTTP, SDK and hook reference pages, the model recipes and their graph figures ag
 figure's `keeps` needs an entry for its node's arrays, one for its samplers and one per other
 value the node declares. It also checks the
 links into the site, from its pages, the code and the old site's redirects. The redirect
-tests need Node.js. The CPU Core test `test/modular/test_http_route_docs.py` checks the HTTP
-reference against the Python frontend's routes. Read each page you changed in the preview,
+tests need Node.js. Read each page you changed in the preview,
 with its accordions open, and check any figure you changed in light and dark mode.
 
 The pinned CLI is a documentation tool only; it is not a Python runtime dependency.

@@ -30,8 +30,7 @@ from mstar.api_server.openai.adapters import flatten_messages
 
 # Qwen3OmniModel imports transformers at module level.
 pytest.importorskip("transformers")
-from mstar.model.multimodal import span_name  # noqa: E402
-from mstar.model.qwen3_omni.qwen3_omni_model import Qwen3OmniModel  # noqa: E402
+from mstar.model.qwen3_omni.qwen3_omni_model import VISION_GRIDS, Qwen3OmniModel  # noqa: E402
 
 SYSTEM_PROMPT = (
     "You are Qwen, a virtual human developed by the Qwen team, Alibaba Group, "
@@ -369,11 +368,11 @@ def test_schedule_matches_the_spans(model):
     mods = ["image", "text", "image"]
     tensors = model.process_prompt("Between.", mods, ["text"]).new_input_tensors
     schedule = model._build_thinker_prefill_schedule(mods)
-    assert [walk for walk, _, _ in schedule] == ["prefill_vision", "prefill_vision"]
+    assert [prefill.walk for prefill in schedule] == ["prefill_vision", "prefill_vision"]
     # each step binds its own text signal, and the signals hold every span
     texts = [name for name in tensors if name.startswith("text_inputs.")]
-    assert [bind["text_inputs"] for _, bind, _ in schedule] == texts
-    assert sum(len(tensors[bind["text_inputs"]]) for _, bind, _ in schedule) == len(
+    assert [prefill.bind["text_inputs"] for prefill in schedule] == texts
+    assert sum(len(tensors[prefill.bind["text_inputs"]]) for prefill in schedule) == len(
         _new_text_inputs(model, "Between.", mods)
     )
 
@@ -422,7 +421,6 @@ def test_an_image_a_few_pixels_tall_is_read_as_height_width_channels(model, heig
     model._state_layout = lambda *args: {}  # reads the checkpoint config; not what this checks
     image = torch.randint(0, 256, (3, height, 128), dtype=torch.uint8)
     out = model.process_prompt("Describe.", ["image", "text"], ["text"], tensors={"image_inputs": [image]})
-    # each attachment is a signal of its own (`split_spans`)
-    (grid,) = out.new_input_tensors[span_name("image_grid_thw", 0)]
-    _, rows, cols = grid.tolist()
+    (grid,) = out.metadata[VISION_GRIDS]["image"]
+    _, rows, cols = grid
     assert rows < cols, "a wide image's patch grid is wide"

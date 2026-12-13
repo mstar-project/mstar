@@ -326,8 +326,8 @@ class SlidingWindowTests(unittest.TestCase):
         self.assertEqual([requests(1), requests(2)], [2, 2])
 
     def test_capacity_benchmark_finds_the_pool_a_model_declares_as_state(self):
-        """Command A+ declares its KV pool through `declare_state`, so its `get_node_resources`
-        alone holds none, and `benchmark/kv_capacity.py` raised for every Command A+ config."""
+        """Command A+ declares its KV pool through `declare_state`, and `benchmark/kv_capacity.py` once read only the
+        specs a model wrote by hand, so it raised for every Command A+ config."""
         from benchmark import kv_capacity
 
         fixture = Path(__file__).resolve().parents[2] / "mstar/model/command_a_plus/tests/fixtures/tiny_config.json"
@@ -356,9 +356,9 @@ class SlidingWindowTests(unittest.TestCase):
         # a window over a pool its specs never resolved would plan as if it kept every page
         with self.assertRaisesRegex(ValueError, "resolve"):
             build_manager(WINDOW, kv_config=geometry(), layers=(0,))
-        # a window turns the prefix cache off, unless the serving config asked for it
+        # a window beside a host tier turns the prefix cache off, unless the serving config asked for it
         cfg = PagedKVConfig(num_layers=2, num_qo_heads=4, num_kv_heads=2, head_dim=128,
-                            max_seq_len=64, page_size=16, max_num_pages=6)
+                            max_seq_len=64, page_size=16, max_num_pages=6, cpu_offload_pages=2)
         cfg.apply_yaml_overrides(prefix_cache=True)
         with self.assertRaisesRegex(ValueError, "prefix_cache"):
             resolve_spec_dependencies([

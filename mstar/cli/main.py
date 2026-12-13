@@ -60,6 +60,7 @@ DEFAULT_CONFIGS: dict[str, str] = {
     "qwen3_asr_realtime": "qwen3_asr_realtime.yaml",
     "higgs_audio": "higgs_audio.yaml",
     "phi4mm": "phi4mm.yaml",
+    "inkling2_mini": "inkling2_mini.yaml",
     "omnilingual_asr_ctc_300m": "omnilingual_asr_ctc_300m.yaml",
     "omnilingual_asr_ctc_1b": "omnilingual_asr_ctc_1b.yaml",
     "omnilingual_asr_ctc_3b": "omnilingual_asr_ctc_3b.yaml",
@@ -310,11 +311,6 @@ def _serve(args: argparse.Namespace) -> None:
         argv += ["--timeout", str(args.timeout)]
     if args.tcp_transfer_device:
         argv += ["--tcp-transfer-device", args.tcp_transfer_device]
-    if args.python_frontend:
-        if args.rust_frontend or args.rust_frontend_bin:
-            raise SystemExit("mstar: --python-frontend serves without mstar-server, "
-                             "so it takes no --rust-frontend(-bin)")
-        argv += ["--python-frontend"]
     if args.rust_frontend_bin:
         argv += ["--rust-frontend-bin", args.rust_frontend_bin]
 
@@ -392,11 +388,6 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument(
         "--tcp-transfer-device", default=None,
         help="network device for TCP tensor transport (default: auto)",
-    )
-    serve.add_argument(
-        "--python-frontend", action="store_true",
-        help="serve HTTP from the deprecated uvicorn/FastAPI frontend instead "
-             "of mstar-server, the default",
     )
     # the default since mstar-server became it; kept so existing commands run
     serve.add_argument("--rust-frontend", action="store_true", help=argparse.SUPPRESS)

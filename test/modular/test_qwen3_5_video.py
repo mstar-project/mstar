@@ -41,10 +41,8 @@ from mstar.model.qwen3_5.video import (
 
 transformers = pytest.importorskip("transformers")
 
-# transformers 5.10 changed how Qwen3VLProcessor lays out a video: it replaces
-# only the pad and keeps the template's outer sentinels (vLLM and SGLang do the
-# same); earlier versions replaced the whole triple. mstar follows >= 5.10, and
-# `Qwen3_5Model` (for `get_rope_index`) only exists from 5.x.
+# Qwen3VLProcessor owns the outer video wrapper. Compare against its installed
+# behavior, including versions that collapse the wrapper before expansion.
 _NEW_LAYOUT = int(transformers.__version__.split(".")[0]) >= 6 or tuple(
     int(v) for v in transformers.__version__.split(".")[:2]
 ) >= (5, 10)
@@ -328,18 +326,16 @@ def test_the_position_resample_matches_interpolate(grid):
     assert torch.allclose(ours, torch.cat(refs), atol=1e-6)
 
 
-def test_expand_video_pads_writes_a_triple_per_group():
-    text = "a<|vision_start|><|video_pad|><|vision_end|>b<|video_pad|>c"
-    out = expand_video_pads(
-        text, "<|video_pad|>", "<|vision_start|>", "<|vision_end|>", [[0.25, 1.5], [3.0]],
-    )
+def test_expand_video_pads_writes_a_triple_per_group(processor):
+    text = "a<|video_pad|>b<|video_pad|>c"
+    out = expand_video_pads(text, processor, [[0.25, 1.5], [3.0]])
     assert out == (
-        "a<|vision_start|><0.2 seconds><|vision_start|><|video_pad|><|vision_end|>"
-        "<1.5 seconds><|vision_start|><|video_pad|><|vision_end|><|vision_end|>b"
+        "a<0.2 seconds><|vision_start|><|video_pad|><|vision_end|>"
+        "<1.5 seconds><|vision_start|><|video_pad|><|vision_end|>b"
         "<3.0 seconds><|vision_start|><|video_pad|><|vision_end|>c"
     )
     with pytest.raises(ValueError, match="2 video placeholders for 1 videos"):
-        expand_video_pads(text, "<|video_pad|>", "<|vision_start|>", "<|vision_end|>", [[0.0]])
+        expand_video_pads(text, processor, [[0.0]])
 
 
 # ---------------------------------------------------------------------------
@@ -356,6 +352,22 @@ def normalized(model, patches: torch.Tensor) -> torch.Tensor:
     encoder._pixel_normalizer = model.pixel_normalizer()
     assert patches.dtype == torch.uint8
     return VisionEncoderSubmodule._normalize(encoder, patches)
+
+
+@needs_new_layout
+def test_wrapped_and_bare_video_pads_in_one_prompt_match_processor(processor):
+    text = "a<|vision_start|><|video_pad|><|vision_end|>b<|video_pad|>c"
+    clip = torch.zeros((4, 3, 32, 32), dtype=torch.uint8)
+    ref = processor(
+        text=[text], videos=[clip, clip],
+        video_metadata=[{"total_num_frames": 4, "fps": 2.0} for _ in range(2)], return_tensors="pt",
+    )
+    # Each four-frame clip has two groups centered at 0.25 and 1.25 seconds.
+    expanded = expand_video_pads(text, processor, [[0.25, 1.25], [0.25, 1.25]])
+    _, h, w = ref["video_grid_thw"][0].tolist()
+    pads = h * w // processor.video_processor.merge_size**2
+    ids = processor.tokenizer(expanded.replace("<|video_pad|>", "<|video_pad|>" * pads), return_tensors="pt")
+    assert torch.equal(ids["input_ids"], ref["input_ids"])
 
 
 @needs_new_layout

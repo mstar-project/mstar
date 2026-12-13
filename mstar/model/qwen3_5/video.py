@@ -1,10 +1,10 @@
 """Qwen3.5 video input: frame sampling, timestamps and the prompt layout.
 
 Mirrors transformers' ``Qwen3VLProcessor`` / ``Qwen3VLVideoProcessor``, which
-Qwen3.5 checkpoints name. A video renders as its chat-template triple with the
-pad replaced, per temporal group of ``temporal_patch_size`` frames, by
-``<{t:.1f} seconds><|vision_start|><|video_pad|>*n<|vision_end|>``; the outer
-sentinels stay. Only the pads are vision tokens: timestamps and every sentinel
+Qwen3.5 checkpoints name. Each temporal group of ``temporal_patch_size`` frames
+renders as ``<{t:.1f} seconds><|vision_start|><|video_pad|>*n<|vision_end|>``.
+The processor decides whether to retain the chat template's outer sentinels.
+Only the pads are vision tokens: timestamps and every sentinel
 take text positions, and each group is placed in MRoPE like a one-frame image.
 
 Kept free of engine imports so the parts that must match transformers can be
@@ -111,22 +111,17 @@ def group_timestamps(
     ]
 
 
-def expand_video_pads(
-    text: str, pad: str, start: str, end: str, timestamps: Sequence[Sequence[float]],
-) -> str:
-    """Replace the nth ``pad`` in ``text`` with the nth video's groups.
+def expand_video_pads(text: str, processor, timestamps: Sequence[Sequence[float]]) -> str:
+    """Write one pad per temporal group. `expand_media_pads` expands it to the group's tokens later.
 
-    One pad per group, expanded to the group's tokens afterwards
-    (`expand_media_pads`), as an image's pad is.
+    Qwen3VLProcessor keeps the template's outer video sentinels in transformers 5.17
+    and removes them in 5.27. Delegate that choice without preprocessing any pixels.
     """
-    pieces = text.split(pad)
-    if len(pieces) != len(timestamps) + 1:
-        raise ValueError(
-            f"the rendered prompt has {len(pieces) - 1} video placeholders "
-            f"for {len(timestamps)} videos"
-        )
-    out = [pieces[0]]
-    for times, after in zip(timestamps, pieces[1:], strict=True):
-        out += [f"<{t:.1f} seconds>{start}{pad}{end}" for t in times]
-        out.append(after)
-    return "".join(out)
+    pad = processor.video_token
+    count = text.count(pad)
+    if count != len(timestamps):
+        raise ValueError(f"the rendered prompt has {count} video placeholders for {len(timestamps)} videos")
+    group = processor.vision_start_token + pad + processor.vision_end_token
+    replacements = ["".join(f"<{t:.1f} seconds>{group}" for t in times) for times in timestamps]
+    (expanded,), _ = processor.get_text_with_replacements([text], videos_replacements=replacements)
+    return expanded

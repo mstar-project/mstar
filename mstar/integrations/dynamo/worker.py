@@ -1,8 +1,8 @@
 """Embed an M* server and serve it on a Dynamo runtime endpoint.
 
 Launch plumbing mirrors the standalone entrypoint (lightweight model →
-APIServer → conductor process → SETUP_DONE gate); instead of binding
-uvicorn, the server registers with the Dynamo runtime and serves the
+APIServer → conductor process → SETUP_DONE gate); instead of launching
+mstar-server, the server registers with the Dynamo runtime and serves the
 bridge handlers. Registration derives from the model's OpenAI adapter
 capabilities: chat, speech, and images share one endpoint (their bodies
 are distinguishable), video generation gets its own (a minimal video
@@ -64,8 +64,8 @@ def build_server(args) -> tuple[APIServer, mp.process.BaseProcess, str]:
 
     config = load_config(args.config)
     if config.get("openpi") is not None:
-        logger.warning("The openpi WebSocket (`openpi:` in the config) is served by mstar-serve's Python frontend "
-                       "only; the Dynamo worker serves without it")
+        logger.warning("The openpi WebSocket (`openpi:` in the config) is served by mstar-serve only; "
+                       "the Dynamo worker serves without it")
     model_name = config.get("model", "dummy")
     yaml_model_kwargs = config.get("model_kwargs", {}) or {}
 
@@ -139,7 +139,13 @@ def serve(server: APIServer, model_name: str, args) -> None:
     """Register with the Dynamo runtime and serve until shutdown."""
     import uvloop
     from dynamo.llm import ModelInput, ModelType, WorkerType, register_model
+    from dynamo.llm.exceptions import InvalidArgument
     from dynamo.runtime import DistributedRuntime, dynamo_worker
+
+    from mstar.integrations.dynamo.bridges import _BadRequestError
+
+    if not issubclass(_BadRequestError, InvalidArgument):
+        raise RuntimeError("_BadRequestError must subclass dynamo.llm.exceptions.InvalidArgument")
 
     adapter = get_adapter(model_name)
     model_type = _model_type(adapter) if adapter is not None else None

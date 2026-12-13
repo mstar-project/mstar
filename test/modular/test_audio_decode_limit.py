@@ -7,7 +7,6 @@ the real-decoder cases skip when those are not installed.
 """
 
 import sys
-import tempfile
 import types
 import wave
 from pathlib import Path
@@ -18,6 +17,7 @@ import torch
 
 from mstar.api_server import media_io
 from mstar.api_server.media_io import MAX_AUDIO_SECONDS, AudioTooLongError
+from mstar.api_server.openai.audio_windows import WindowPlanner, audio_duration_seconds
 from mstar.model.components import media_io as model_media
 
 # a minute past the limit
@@ -67,7 +67,9 @@ class _FakeSoundfile(types.ModuleType):
         self.SoundFile = SoundFile
 
     def info(self, path):
-        return types.SimpleNamespace(frames=self.header_frames, samplerate=self.rate, channels=self.channels)
+        return types.SimpleNamespace(
+            frames=self.header_frames, samplerate=self.rate, channels=self.channels, format="WAV", subtype="PCM_16",
+        )
 
     def read(self, path, dtype="float64", always_2d=False, **k):
         # the whole-file read main used: hands out every frame
@@ -186,6 +188,20 @@ def test_a_soundfile_rate_past_the_range_is_refused_before_any_read(monkeypatch,
             load()
         assert sf.frames_read == 0
         assert calls["all"] == 0 and not calls["stops"]
+
+
+@pytest.mark.parametrize("rate, target, channels", [
+    (media_io.MAX_SAMPLE_RATE + 1, None, None),  # read as is
+    (media_io.MAX_SAMPLE_RATE + 1, 16000, 1),
+    (48_001, 24_000, 1),  # in range, but torchaudio's kernel for it holds 1.15G floats
+])
+def test_the_fallback_decoders_refuse_a_rate_before_reading(monkeypatch, clip, rate, target, channels):
+    """Where torchcodec does not load (and PyAV cannot open this clip), the
+    refusal is raised as such before any read, not swallowed into "could not decode"."""
+    sf = _use_soundfile(monkeypatch, _FakeSoundfile(1, rate=rate))
+    with pytest.raises(media_io.AudioRefusedError, match=f"unsupported sample rate {rate} Hz"):
+        model_media._FallbackAudio().decode_capped(clip, MAX_AUDIO_SECONDS, target, channels)
+    assert sf.frames_read == 0
 
 
 def test_decode_audio_stops_a_torchcodec_decode_at_the_limit(monkeypatch, clip):
@@ -387,105 +403,58 @@ def test_omnilingual_asr_refuses_a_rate_past_the_range_before_reading(monkeypatc
 
 
 # --------------------------------------------------------------------------
-# /v1/audio/transcriptions
+# transcription window planning (audio_windows)
 # --------------------------------------------------------------------------
 
 
-class _StubAPI:
-    def __init__(self):
-        self.model_name = "whisper_large"
-        self.model = None
-        self.upload_dir = Path(tempfile.mkdtemp())
-        self.submits: list = []
-
-    def submit_request(self, **kw):
-        self.submits.append(kw)
-        return kw["request_id"]
-
-    async def collect_results(self, request_id, raw_request=None):
-        return [types.SimpleNamespace(modality="text", data=b" hi", metadata={})]
-
-    async def iter_result_chunks(self, request_id):
-        yield types.SimpleNamespace(modality="text", data=b" hi", metadata={})
-
-    def release_request(self, request_id):
-        pass
-
-
-@pytest.fixture
-def client(monkeypatch):
-    pytest.importorskip("fastapi")
-    pytest.importorskip("httpx")
-    from fastapi import FastAPI
-    from fastapi.testclient import TestClient
-
-    import mstar.api_server
-
-    fake_ep = types.ModuleType("mstar.api_server.entrypoint")
-    fake_ep.api_server = _StubAPI()
-    monkeypatch.setitem(sys.modules, "mstar.api_server.entrypoint", fake_ep)
-    monkeypatch.setattr(mstar.api_server, "entrypoint", fake_ep, raising=False)
-    from mstar.api_server.openai.router import router
-
-    app = FastAPI()
-    app.include_router(router)
-    return TestClient(app), fake_ep.api_server
-
-
-def _transcribe(client, content=b"RIFFaudio", filename="speech.webm", model="whisper_large"):
-    return client.post(
-        "/v1/audio/transcriptions", data={"model": model}, files={"file": (filename, content, "audio/webm")},
-    )
-
-
-@pytest.mark.parametrize("model", ["whisper_large", "higgs_audio"])
-def test_transcription_without_a_header_duration_is_bounded_by_its_decode(monkeypatch, client, model):
+@pytest.mark.parametrize("max_seconds", [30.0, None], ids=["windowed", "whole"])
+def test_transcription_without_a_header_duration_is_bounded_by_its_decode(monkeypatch, clip, tmp_path, max_seconds):
     # webm-like: soundfile cannot open it and FFmpeg reports no duration; on
     # main the upload went to the data worker undecoded, whatever its length
-    http, api = client
-    api.model_name = model
     _use_soundfile(monkeypatch, _NoSoundfile())
     calls = _fake_torchcodec(monkeypatch, MAX_AUDIO_SECONDS + 60)
-    r = _transcribe(http, model=model)
-    assert r.status_code == 413
-    assert "1800 s" in r.json()["error"]["message"]
-    assert api.submits == [] and calls["all"] == 0
-    assert list(api.upload_dir.iterdir()) == []
+    planner = WindowPlanner(clip, max_seconds, tmp_path)
+    with pytest.raises(AudioTooLongError) as exc:
+        planner.prepare()
+    assert exc.value.status_code == 413
+    assert "1800 s" in str(exc.value)
+    assert calls["all"] == 0
 
 
-def test_windowed_transcription_with_an_understated_header_is_refused(monkeypatch, client):
+def test_windowed_transcription_with_an_understated_header_is_refused(monkeypatch, clip, tmp_path):
     # the header says 60 s, so the header check passes; the decode runs on
-    http, api = client
     _use_soundfile(monkeypatch, _FakeSoundfile(TOO_LONG, header_seconds=60))
     _fake_torchcodec(monkeypatch, TOO_LONG)
-    r = _transcribe(http, filename="speech.wav")
-    assert r.status_code == 413
-    assert api.submits == []
+    planner = WindowPlanner(clip, 30.0, tmp_path)
+    with pytest.raises(AudioTooLongError) as exc:
+        planner.prepare()
+    assert exc.value.status_code == 413
 
 
-def test_transcription_under_the_limit_still_runs(monkeypatch, client):
-    http, api = client
+def test_transcription_under_the_limit_still_runs(monkeypatch, clip, tmp_path):
     _use_soundfile(monkeypatch, _NoSoundfile())
     _fake_torchcodec(monkeypatch, 20)
-    r = _transcribe(http)
-    assert r.status_code == 200, r.text
-    assert len(api.submits) == 1
+    planner = WindowPlanner(clip, 30.0, tmp_path)
+    planner.prepare()
+    assert planner.duration == pytest.approx(20.0)
+    assert len(planner.fixed()) == 1
 
 
-def test_a_headerless_upload_longer_than_the_clip_is_windowed(monkeypatch, client):
+def test_a_headerless_upload_longer_than_the_clip_is_windowed(monkeypatch, clip, tmp_path):
     # once the decode gives the length, a 45 s upload is cut into Whisper's
     # 30 s windows like one whose header gives it (main sent it whole)
-    http, api = client
     _use_soundfile(monkeypatch, _NoSoundfile())
     _fake_torchcodec(monkeypatch, 45)
-    r = _transcribe(http)
-    assert r.status_code == 200, r.text
-    assert len(api.submits) == 2
+    planner = WindowPlanner(clip, 30.0, tmp_path)
+    planner.prepare()
+    try:
+        assert planner.duration == pytest.approx(45.0)
+        assert len(planner.fixed()) == 2
+    finally:
+        planner.cleanup()
 
 
 def test_an_unknown_soundfile_length_is_not_a_duration(monkeypatch, tmp_path):
-    from mstar.api_server.openai.serving_transcriptions import audio_duration_seconds
-
     sf = _FakeSoundfile(120)
     sf.header_frames = 2**63 - 1  # libsndfile's value for "length not in the header"
     _use_soundfile(monkeypatch, sf)
@@ -560,17 +529,22 @@ def _flac_without_length(path: Path, seconds: float, rate: int = 16000) -> None:
     path.write_bytes(bytes(data))
 
 
-def test_flac_without_a_length_is_measured_by_decoding_it(client, tmp_path):
+def test_flac_without_a_length_is_measured_by_decoding_it(tmp_path):
     # main read libsndfile's "unknown" frame count as a duration of about
-    # 5.8e14 s and refused a 2 minute clip with a 413
+    # 5.8e14 s and refused a 2 minute clip with a 413. libsndfile raises at the
+    # end of such a FLAC, so FFmpeg (torchcodec, else PyAV) decodes it.
+    from mstar.model.media_limits import ffmpeg_unavailable
+
     pytest.importorskip("soundfile")
-    try:
-        import torchcodec.decoders  # noqa: F401
-    except Exception as exc:  # noqa: BLE001 — needs FFmpeg's shared libraries too
-        pytest.skip(f"torchcodec cannot load here: {exc}")
-    http, api = client
+    if reason := ffmpeg_unavailable("audio"):
+        pytest.skip(f"no FFmpeg audio decoder here: {reason}")
     path = tmp_path / "speech.flac"
     _flac_without_length(path, 120)
-    r = _transcribe(http, content=path.read_bytes(), filename="speech.flac")
-    assert r.status_code == 200, r.text
-    assert api.submits
+    assert audio_duration_seconds(str(path)) is None
+    planner = WindowPlanner(str(path), 30.0, tmp_path)
+    planner.prepare()
+    try:
+        assert planner.duration == pytest.approx(120.0, abs=0.1)
+        assert len(planner.fixed()) >= 4
+    finally:
+        planner.cleanup()
