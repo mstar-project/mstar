@@ -9,6 +9,7 @@ import io
 import re
 import sys
 import tempfile
+import threading
 import wave
 from pathlib import Path
 from types import SimpleNamespace
@@ -221,6 +222,51 @@ def test_save_upload_keeps_extension_and_drops_directories(tmp_path):
     assert Path(path).read_bytes() == b"x"
 
 
+def test_a_failed_write_removes_the_partial_upload(tmp_path, monkeypatch):
+    write = Path.write_bytes
+
+    def partial(path, data):
+        write(path, data[:10])
+        raise OSError("interrupted write")
+
+    monkeypatch.setattr(Path, "write_bytes", partial)
+    with pytest.raises(OSError, match="interrupted write"):
+        driver.save_upload(_wav(1), "speech.wav", tmp_path)
+    assert not list(tmp_path.iterdir())
+
+
+def test_cancelling_during_the_write_cleans_up_after_the_writer(tmp_path, monkeypatch):
+    started, resume, written = threading.Event(), threading.Event(), threading.Event()
+    write = Path.write_bytes
+
+    def paused(path, data):
+        started.set()
+        assert resume.wait(5)
+        size = write(path, data)
+        written.set()
+        return size
+
+    monkeypatch.setattr(Path, "write_bytes", paused)
+    server = _Server(tmp_path)
+    req = TranscriptionRequest(model="whisper_large")
+
+    async def cancel():
+        task = asyncio.create_task(driver.plan_upload(
+            server, ADAPTER_REGISTRY[req.model], req, _wav(1), "speech.wav",
+        ))
+        try:
+            assert await asyncio.to_thread(started.wait, 5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        finally:
+            resume.set()
+
+    asyncio.run(cancel())  # shuts down the executor, including the paused writer
+    assert written.is_set()
+    assert server.no_files_left() and not server.submits
+
+
 def test_uploads_split_the_concurrency_cap():
     share = driver.WindowShare
     assert share(cap=None, uploads=3).per_upload() == driver.PARALLEL_INFLIGHT
@@ -329,6 +375,72 @@ def test_a_failed_tail_fails_the_upload(tmp_path):
     with pytest.raises(APIError) as failed:
         _transcribe(server, seconds=61, language="en", response_format="verbose_json")
     assert (failed.value.status_code, failed.value.detail) == (400, "bad tail")
+    assert server.no_files_left()
+
+
+@requires_audio_duration
+@pytest.mark.parametrize("cap, expected", [(1, [1, 1, 1, 1]), (3, [3, 2, 1, 1])])
+def test_a_tail_and_fixed_windows_share_the_last_slot(tmp_path, cap, expected):
+    cut = _text("<|en|>", "<|0.00|>", " One.", "<|20.00|>", "<|20.40|>", " cut off")
+    second, third, tail = _text(" Two."), _text(" Three."), _text(" Tail.")
+    server = _Server(tmp_path, [cut, tail, second, third] if cap == 1 else [cut, second, third, tail])
+    share = server.window_share = driver.WindowShare(cap=cap)
+    collect = server.collect_results
+
+    async def shrink_share(request_id, raw_request=None):
+        # With cap 3, two more uploads join after all three fixed windows
+        # went out. The tail has to wait for the outstanding windows.
+        if share.uploads == 1 and cap == 3:
+            share.join()
+            share.join()
+        return await collect(request_id, raw_request)
+
+    server.collect_results = shrink_share
+    _, result = _transcribe(server, seconds=85, language="en", response_format="verbose_json")
+    assert server.in_flight_at_collect == expected
+    assert result.transcript.text == "One. Tail. Two. Three."
+    assert server.no_files_left()
+
+
+@requires_audio_duration
+@pytest.mark.parametrize("cap", [1, 2])
+def test_a_failed_tail_stops_lookahead(tmp_path, cap):
+    cut = _text("<|en|>", "<|0.00|>", " One.", "<|20.00|>", "<|20.40|>", " cut off")
+    server = _Server(tmp_path, [cut] + [_text(" Two.")] * (cap - 1) + [APIError(400, "bad tail")])
+    server.max_concurrent_requests = cap
+    collect = server.collect_results
+
+    async def read(request_id, raw_request=None):
+        if cap == 2 and request_id == server.submits[1]["request_id"]:
+            await asyncio.sleep(0)  # the tail fails during the second fixed window
+        return await collect(request_id, raw_request)
+
+    server.collect_results = read
+    with pytest.raises(APIError, match="bad tail"):
+        _transcribe(server, seconds=85, language="en", response_format="verbose_json")
+    assert len(server.submits) == cap + 1
+    assert server.released == [server.submits[-1]["request_id"]]
+    assert server.no_files_left()
+
+
+@requires_audio_duration
+@pytest.mark.parametrize("method, expected_submits", [("fixed", 0), ("cut", 3)])
+def test_client_leaving_during_a_cut_stops_new_submissions(tmp_path, monkeypatch, method, expected_submits):
+    client = _Client()
+    server = _Server(tmp_path, [_text("<|en|>", "<|0.00|>", " One.", "<|20.00|>", "<|20.40|>", " cut off")])
+    server.max_concurrent_requests = 3
+    cut = getattr(driver.WindowPlanner, method)
+
+    def leave(planner, *args):
+        result = cut(planner, *args)
+        client.gone = True
+        return result
+
+    monkeypatch.setattr(driver.WindowPlanner, method, leave)
+    _, result = _transcribe(server, seconds=85, raw_request=client, language="en", response_format="verbose_json")
+    assert result is None
+    assert len(server.submits) == expected_submits
+    assert sorted(server.released) == sorted(s["request_id"] for s in server.submits[1:])
     assert server.no_files_left()
 
 

@@ -40,6 +40,7 @@ import asyncio
 import math
 import os
 import uuid
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple
@@ -116,8 +117,18 @@ def save_upload(audio_bytes: bytes, filename: str | None, upload_dir: Path) -> s
     upload_dir.mkdir(parents=True, exist_ok=True)
     base = os.path.basename(filename or "") or "audio.wav"
     path = upload_dir / f"{uuid.uuid4()}_{base}"
-    path.write_bytes(audio_bytes)
+    try:
+        path.write_bytes(audio_bytes)
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
     return str(path)
+
+
+def _discard_upload(write: asyncio.Future[str]) -> None:
+    """The writer removes partial files. A completed write has no planner to clean it up."""
+    if not write.cancelled() and write.exception() is None:
+        Path(write.result()).unlink(missing_ok=True)
 
 
 def planner_for(adapter, audio_path: str, upload_dir: Path) -> WindowPlanner:
@@ -259,9 +270,14 @@ async def plan_upload(api, adapter, req, audio_bytes: bytes, filename: str | Non
         adapter.transcription_to_request(req, "")
     except ValueError as exc:
         raise APIError(400, str(exc)) from None
-    # off the event loop: the write and the header probe block for as long as
-    # the upload is large
-    audio_path = await asyncio.to_thread(save_upload, audio_bytes, filename, api.upload_dir)
+    # Keep the write and header probe off the event loop. Cancelling the
+    # waiter cannot stop the writer, so keep its result available for cleanup.
+    write = asyncio.get_running_loop().run_in_executor(None, save_upload, audio_bytes, filename, api.upload_dir)
+    try:
+        audio_path = await asyncio.shield(write)
+    except asyncio.CancelledError:
+        write.add_done_callback(_discard_upload)
+        raise
     try:
         planner = await asyncio.to_thread(planner_for, adapter, audio_path, api.upload_dir)
     except BaseException:
@@ -295,51 +311,30 @@ async def check_planned(planner: WindowPlanner) -> None:
         raise
 
 
-async def run(api, adapter, req, planner: WindowPlanner, raw_request=None) -> Transcription:
+async def run(api, adapter, req, planner: WindowPlanner, raw_request=None) -> Transcription | None:
     """Transcribe a planned upload. Its files are deleted, and every window
     still on the engine released, however this ends. ``raw_request`` needs
-    only an async ``is_disconnected()``: a client that left stops the windows."""
+    only an async ``is_disconnected()``. Return None if the client left."""
     inflight: set[str] = set()
     share = window_share(api).join()
-    tail_reads: dict[int, asyncio.Task] = {}
+    tail_reads: dict[asyncio.Task[str | None], Window] = {}
     try:
-        windows = planner.fixed() if planner.single else await asyncio.to_thread(planner.fixed)
-        # each tail goes to the engine as soon as its window is in, beside
-        # the windows still decoding, and counts against the upload's share
-        # until its text is read, which happens as it lands
-        tails: dict[int, Window] = {}
-        collected = 0
-        async for window in _parallel(api, adapter, req, windows, inflight, share, raw_request):
-            tail = await _tail(adapter, req, planner, window)
-            if tail is not None:
-                _submit(api, adapter, req, tail, inflight)
-                tails[collected] = tail
-                tail_reads[collected] = asyncio.create_task(_collect(api, tail, inflight, raw_request))
-            collected += 1
-        # fewer than all means the client is gone: the tails in flight are released below
-        if collected == len(windows) and tails:
-            for index, tail in tails.items():
-                text = await tail_reads[index]
-                if text is None:
-                    break
-                tail.raw_text = text
-            merged = []
-            for index, window in enumerate(windows):
-                merged += [window, tails[index]] if index in tails else [window]
-            windows = merged
+        windows = await _parallel(api, adapter, req, planner, inflight, tail_reads, share, raw_request)
         duration = planner.duration
     finally:
         # Started reads release themselves on cancellation; _release handles
         # tails whose read task never started.
-        for read in tail_reads.values():
+        for read in tail_reads:
             read.cancel()
         try:
-            await asyncio.gather(*tail_reads.values(), return_exceptions=True)
+            await asyncio.gather(*tail_reads, return_exceptions=True)
         finally:
             # also when a second cancellation interrupts the wait above
             share.leave()
             _release(api, inflight)
             planner.cleanup()
+    if windows is None:
+        return None
     return Transcription(merge_windows(windows, adapter, req), duration)
 
 
@@ -384,24 +379,53 @@ def _usage(duration: float | None) -> dict:
     return {"type": "duration", "seconds": int(math.ceil(duration)) if duration else 0}
 
 
-def _room(share: WindowShare, inflight: set[str], submitted: int, index: int) -> bool:
-    """Whether window ``submitted`` goes to the engine before window ``index`` is
-    read: always if it is that window, else while the upload is under its share."""
-    return submitted <= index or len(inflight) < share.per_upload()
-
-
 async def _parallel(
-    api, adapter, req, windows: list[Window], inflight: set[str], share: WindowShare, raw_request=None,
-):
-    """Collect ``windows`` in order with up to the upload's share on the
-    engine, yielding each once its raw text is in."""
-    submitted = 0
-    for index, window in enumerate(windows):
-        while submitted < len(windows) and _room(share, inflight, submitted, index):
+    api, adapter, req, planner: WindowPlanner, inflight: set[str], tail_reads: dict[asyncio.Task[str | None], Window],
+    share: WindowShare, raw_request=None,
+) -> list[Window] | None:
+    """Read fixed windows in order and tails as they finish, sharing one budget."""
+    windows = planner.fixed() if planner.single else await asyncio.to_thread(planner.fixed)
+    ordered: list[Window] = []
+    ready_tails: deque[Window] = deque()
+    submitted = collected = 0
+    while collected < len(windows) or ready_tails or tail_reads:
+        # Cutting either kind of window can take long enough for the client to leave.
+        if raw_request is not None and await raw_request.is_disconnected():
+            return None
+
+        # Surface tail failures before using the slots those reads freed.
+        for read in [task for task in tail_reads if task.done()]:
+            tail = tail_reads.pop(read)
+            text = read.result()
+            if text is None:
+                return None
+            tail.raw_text = text
+
+        # Prefer tails to lookahead. If the share shrank during a cut, drain
+        # already submitted work before sending anything else.
+        limit = share.per_upload()
+        while ready_tails and len(inflight) < limit:
+            tail = ready_tails.popleft()
+            _submit(api, adapter, req, tail, inflight)
+            read = asyncio.create_task(_collect(api, tail, inflight, raw_request))
+            tail_reads[read] = tail
+        while submitted < len(windows) and len(inflight) < limit:
             _submit(api, adapter, req, windows[submitted], inflight)
             submitted += 1
-        text = await _collect(api, window, inflight, raw_request)
-        if text is None:
-            return  # the client is gone, submit nothing more
-        window.raw_text = text
-        yield window
+
+        if collected < submitted:
+            window = windows[collected]
+            text = await _collect(api, window, inflight, raw_request)
+            if text is None:
+                return None
+            window.raw_text = text
+            ordered.append(window)
+            collected += 1
+            tail = await _tail(adapter, req, planner, window)
+            if tail is not None:
+                ordered.append(tail)
+                ready_tails.append(tail)
+        elif tail_reads:
+            # No fixed window to collect. Only a tail can free a slot.
+            await asyncio.wait(tail_reads, return_when=asyncio.FIRST_COMPLETED)
+    return ordered

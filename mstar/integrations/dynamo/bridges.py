@@ -526,7 +526,7 @@ class RequestBridge:
             result = await transcription_driver.run(
                 self.server, self.adapter, req, planner, raw_request=_ContextDisconnect(context),
             )
-        if _client_gone(context):
+        if result is None or _client_gone(context):
             raise RuntimeError("request cancelled")
         # NvAudioTranscriptionResponse has no id, model or created, unlike the other routes' bodies
         yield transcription_driver.response_body(result, req)
