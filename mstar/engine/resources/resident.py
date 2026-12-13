@@ -264,6 +264,8 @@ class CapturedResidentStep:
     host_planned: bool = False
     # KV pools whose attention builds its page arrays in the graph: the host plans their lengths only
     lengths_only: set[str] = field(default_factory=set)
+    # A reader needing actual host pages takes precedence over a sibling needing only lengths.
+    host_pages: set[str] = field(default_factory=set)
 
 
 def _step_segments(step: SubmoduleStep) -> list:
@@ -318,6 +320,8 @@ class ResidentPlanner:
         # (bucket, pool) whose attention reads its pages off the tables: the
         # pool's KV plan hands it host lengths and no page indices
         self.lengths_only: set[tuple[BucketKey, str]] = set()
+        # Each host-planned bucket and the pools whose readers also need page indices.
+        self._host_pages: dict[BucketKey, set[str]] = {}
 
         self._lock = threading.Lock()
         # rid -> slot. Handle-keyed: `release` purges it.
@@ -393,6 +397,19 @@ class ResidentPlanner:
     def host_planned(self, walk: str) -> list[BucketKey]:
         """The captured buckets of ``walk`` whose steps still plan a resource on the host (`host_plan_free`)."""
         return sorted((b for b in self._streams if b.graph_walk == walk and b not in self.host_plan_free), key=repr)
+
+    def verify_ahead_refusals(self) -> list[str]:
+        """Reasons any resource refuses lag-2 asynchronous verify plan-ahead.
+
+        Collected unconditionally over every owner in this planner regardless of
+        which walk a resource serves, so an unvalidated backend (such as AITER)
+        refuses lag-2 anywhere on the planner until validated.
+        """
+        return [
+            f"resource {key!r}: {reason}"
+            for key, resource in zip(self._keys, self._owners, strict=True)
+            if (reason := resource.verify_ahead_refusal()) is not None
+        ]
 
     # Slots
 
@@ -753,9 +770,16 @@ class ResidentPlanner:
             scatter_cells(self._store, step.buffers.cells)
         for resource in self._owners:
             resource.resident_gather(step)
-        if step.reads_tables and not step.host_planned:
+        # These two shortcuts are keyed by bucket, so a host reader on any slot wins.
+        if step.host_planned:
+            self._host_pages.setdefault(step.bucket, set()).update(step.host_pages)
+            self.host_plan_free.discard(step.bucket)
+            self.lengths_only.difference_update((step.bucket, pool) for pool in step.host_pages)
+        elif step.reads_tables and step.bucket not in self._host_pages:
             self.host_plan_free.add(step.bucket)
-        self.lengths_only.update((step.bucket, pool) for pool in step.lengths_only)
+        for pool in step.lengths_only:
+            if pool not in self._host_pages.get(step.bucket, ()):
+                self.lengths_only.add((step.bucket, pool))
 
     def commit_in_graph(self, step: CapturedResidentStep) -> None:
         for resource in self._owners:

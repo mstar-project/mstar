@@ -494,3 +494,282 @@ def test_ragged_cross_parity():
     out = m.run(q, k, v, cross_label("vid", "txt"))
     err, nonfinite = max_err(out, reference(q, rows, 128 ** -0.5, causal=False))
     assert nonfinite == 0 and err < 1, (err, nonfinite)
+
+
+@pytest.mark.parametrize("span", [1, 4])
+def test_resident_decode_and_verify_match_fp32_attention(span):
+    """AiterPagedAttentionManager gathers block tables and lengths inside the
+    HIP graph (`host_plan_free`) for both single-token decode (with repeats)
+    and multi-token verify spans, matching fp32 attention across page crossings."""
+    from types import SimpleNamespace
+
+    from mstar.communication.tensors import LocalTransferEngine
+    from mstar.engine.resources.attn.aiter import AiterPagedAttentionManager
+    from mstar.engine.resources.kv.config import KVReqConfig, KVStep
+    from mstar.engine.resources.kv.manager import KVManager
+    from mstar.engine.resources.resident import ResidentPlanner
+    from mstar.engine.resources.resident_hooks import ANY_REPEATS
+    from mstar.engine.resources.step import SubmoduleStep
+
+    page_size, hq, hkv, d, bs = 16, 8, 2, 128, 2
+    kv_cfg = PagedKVConfig(
+        num_layers=1, num_kv_heads=hkv, head_dim=d, max_seq_len=128,
+        max_num_pages=64, page_size=page_size, num_qo_heads=hq,
+    )
+    kv = KVManager(
+        kv_cfg, "kv", None, SimpleNamespace(transfer_engine=LocalTransferEngine("localhost"), my_entity_id="w0"), DEV,
+        dtype=torch.bfloat16, needs_remote_transfer=False,
+    )
+    kv._cg_max_seq_len = 64
+    attn = AiterPagedAttentionManager(
+        kv_cache="kv", device=DEV, dtype=torch.bfloat16, kv_config=kv_cfg, verify_span=span,
+    )
+    assert attn.resident_refusal() is None
+    assert attn.resident_span() == span
+
+    planner = ResidentPlanner(
+        "LLM", walks=("decode",), resources={"kv": kv, "attn": attn},
+        device=DEV, max_bs=bs, max_span=span,
+    )
+
+    bucket = BucketKey("decode", bs, bs * span)
+    lease = SlotLease(slot=0, bucket=bucket)
+    cap_rids = [100, 101]
+    cap_segs = tuple(Segment(rid, "main", span) for rid in cap_rids)
+    cap_step = SubmoduleStep(
+        segments=cap_segs,
+        steps={"kv": KVStep(segments=cap_segs), "attn": AttentionStep(segments=cap_segs, causal=True, verify=span > 1)},
+    )
+    check_ctx = StepContext(request_ids=cap_rids, graph_walk="decode", slot=0, capture=False)
+    assert attn.max_repeats(cap_step.steps["attn"], check_ctx) == 1
+
+    cap_ctx = StepContext(
+        request_ids=cap_rids, graph_walk="decode", slot=0, capture=True, slot_lease=lease,
+    )
+    cap_ctx.plan_results["kv"] = kv.plan(cap_step.steps["kv"], cap_ctx)
+    attn.plan(cap_step.steps["attn"], cap_ctx)
+    assert attn.max_repeats(cap_step.steps["attn"], check_ctx) == (
+        ANY_REPEATS if span == 1 else 1
+    )
+    captured = planner.capture_step(bucket, 0, cap_step)
+
+    q_buf = torch.zeros(bs * span, hq, d, dtype=torch.bfloat16, device=DEV)
+    k_buf = torch.zeros(bs * span, hkv, d, dtype=torch.bfloat16, device=DEV)
+    v_buf = torch.zeros(bs * span, hkv, d, dtype=torch.bfloat16, device=DEV)
+    kept_buf = torch.full((bs,), span, dtype=torch.long, device=DEV)
+    layer = kv.layer_view(0)
+
+    def body():
+        planner.gather(captured)
+        kv.write_kv(k_buf, v_buf, layer_idx=0, label="main")
+        out = attn.run(q_buf, "main", layer)
+        if span > 1:
+            kv.resident_settle(kept_buf)
+        planner.commit_in_graph(captured)
+        return out
+
+    graph, out_buf = _capture(body)
+    assert bucket in planner.host_plan_free
+
+    # Seed two real requests at lengths near a page boundary (15 and 30) so replays cross pages
+    real_rids = [1, 2]
+    init_lens = [15, 30]
+    history: dict[int, tuple[list[torch.Tensor], list[torch.Tensor]]] = {}
+    for rid, n in zip(real_rids, init_lens, strict=True):
+        kv.ingest_request(rid, KVReqConfig())
+        k0 = torch.randn(n, hkv, d, device=DEV, dtype=torch.bfloat16)
+        v0 = torch.randn(n, hkv, d, device=DEV, dtype=torch.bfloat16)
+        segs = (Segment(rid, "main", n),)
+        sctx = StepContext(request_ids=[rid], graph_walk="prefill", slot=0, capture=False)
+        kv.admit(KVStep(segments=segs), sctx)
+        kv.plan(KVStep(segments=segs), sctx)
+        kv.write_kv(k0, v0, layer_idx=0, label="main")
+        kv.commit(KVStep(segments=segs), sctx)
+        history[rid] = ([k0], [v0])
+
+    if span == 1:
+        # Replay 3 steps inside a single multi-repeat step (repeats=3) with ZERO host planning between replays
+        segs = tuple(Segment(rid, "main", 1) for rid in real_rids)
+        step = SubmoduleStep(
+            segments=segs,
+            steps={"kv": KVStep(segments=segs), "attn": AttentionStep(segments=segs, causal=True, verify=False)},
+        )
+        rctx = StepContext(
+            request_ids=real_rids, graph_walk="decode", slot=0, capture=False, slot_lease=lease,
+            resident=planner, repeats=3,
+        )
+        kv.admit(step.steps["kv"], rctx)
+        planner.plan(step, rctx)
+        kv.plan(step.steps["kv"], rctx)
+        attn.plan(step.steps["attn"], rctx)
+        planner.flush(rctx.resident_plan)
+        for _ in range(3):
+            q = torch.randn(bs, hq, d, device=DEV, dtype=torch.bfloat16)
+            k = torch.randn(bs, hkv, d, device=DEV, dtype=torch.bfloat16)
+            v = torch.randn(bs, hkv, d, device=DEV, dtype=torch.bfloat16)
+            q_buf.copy_(q)
+            k_buf.copy_(k)
+            v_buf.copy_(v)
+            graph.replay()
+            torch.cuda.synchronize()
+            rows = []
+            for idx, rid in enumerate(real_rids):
+                history[rid][0].append(k[idx: idx + 1])
+                history[rid][1].append(v[idx: idx + 1])
+                rows.append((1, torch.cat(history[rid][0], 0), torch.cat(history[rid][1], 0)))
+            err, nonfinite = max_err(out_buf, reference(q, rows, d ** -0.5, causal=True))
+            assert nonfinite == 0 and err < 1, (span, err, nonfinite)
+        kv.commit(step.steps["kv"], rctx)
+        planner.commit(step, rctx)
+        return
+
+    # Verify span > 1: exercise both partial and full acceptance across page crossings
+    for kept_vals in ([2, 3], [span, 1], [1, span]):
+        segs = tuple(Segment(rid, "main", span) for rid in real_rids)
+        step = SubmoduleStep(
+            segments=segs,
+            steps={"kv": KVStep(segments=segs), "attn": AttentionStep(segments=segs, causal=True, verify=True)},
+        )
+        rctx = StepContext(
+            request_ids=real_rids, graph_walk="decode", slot=0, capture=False, slot_lease=lease,
+            resident=planner,
+        )
+        kv.admit(step.steps["kv"], rctx)
+        planner.plan(step, rctx)
+        kv.plan(step.steps["kv"], rctx)
+        attn.plan(step.steps["attn"], rctx)
+        planner.flush(rctx.resident_plan)
+        q = torch.randn(bs * span, hq, d, device=DEV, dtype=torch.bfloat16)
+        k = torch.randn(bs * span, hkv, d, device=DEV, dtype=torch.bfloat16)
+        v = torch.randn(bs * span, hkv, d, device=DEV, dtype=torch.bfloat16)
+        q_buf.copy_(q)
+        k_buf.copy_(k)
+        v_buf.copy_(v)
+        kept_buf.copy_(torch.tensor(kept_vals, dtype=torch.long, device=DEV))
+        graph.replay()
+        torch.cuda.synchronize()
+        kv.commit(step.steps["kv"], rctx)
+        planner.commit(step, rctx)
+        rows = []
+        for idx, (rid, kept) in enumerate(zip(real_rids, kept_vals, strict=True)):
+            k_block = k[idx * span: (idx + 1) * span]
+            v_block = v[idx * span: (idx + 1) * span]
+            rows.append((span, torch.cat([*history[rid][0], k_block], 0), torch.cat([*history[rid][1], v_block], 0)))
+            # Only the accepted prefix remains in history for subsequent steps
+            history[rid][0].append(k_block[:kept])
+            history[rid][1].append(v_block[:kept])
+            # Mirror RewindRun's host length correction before the next admit
+            kv.correct_len(rid, "main", kept - span)
+        err, nonfinite = max_err(out_buf, reference(q, rows, d ** -0.5, causal=True))
+        assert nonfinite == 0 and err < 1, (span, kept_vals, err, nonfinite)
+
+
+def test_resident_cross_attention_matches_fp32_attention():
+    """AiterCrossManager gathers context block tables and lengths inside the
+    captured graph without host planning, matching FP32 non-causal attention
+    across active and padded rows."""
+    from types import SimpleNamespace
+
+    from mstar.communication.tensors import LocalTransferEngine
+    from mstar.engine.resources.attn.aiter import AiterCrossManager
+    from mstar.engine.resources.kv.config import KVReqConfig, KVStep
+    from mstar.engine.resources.kv.manager import KVManager
+    from mstar.engine.resources.resident import ResidentPlanner
+    from mstar.engine.resources.resident_hooks import ANY_REPEATS
+    from mstar.engine.resources.step import SubmoduleStep
+
+    torch.manual_seed(2)
+    hq, hkv, d, page, bs = 16, 4, 64, 128, 2
+    q_cfg = PagedKVConfig(
+        num_layers=1, num_kv_heads=hkv, head_dim=d, num_qo_heads=hq,
+        max_seq_len=256, max_num_pages=16, page_size=page,
+    )
+    ctx_cfg = PagedKVConfig(
+        num_layers=1, num_kv_heads=hkv, head_dim=d, num_qo_heads=hq,
+        max_seq_len=512, max_num_pages=32, page_size=page,
+    )
+    te = SimpleNamespace(transfer_engine=LocalTransferEngine("localhost"), my_entity_id="w0")
+    q_kv = KVManager(q_cfg, "kv", None, te, DEV, dtype=torch.bfloat16, needs_remote_transfer=False)
+    ctx_kv = KVManager(ctx_cfg, "cross_kv", None, te, DEV, dtype=torch.bfloat16, needs_remote_transfer=False)
+    q_kv._cg_max_seq_len = 64
+    ctx_kv._cg_max_seq_len = 64
+    cross = AiterCrossManager("cross_kv", "kv", "main", DEV, torch.bfloat16, ctx_cfg)
+    assert cross.resident_refusal() is None
+
+    resources = {"kv": q_kv, "cross_kv": ctx_kv, "cross_attn": cross}
+    planner = ResidentPlanner("decoder", walks=("decode",), resources=resources, device=DEV, max_bs=bs, max_span=1)
+
+    bucket = BucketKey("decode", bs, bs)
+    lease = SlotLease(slot=0, bucket=bucket)
+    cap_rids = [100, 101]
+    cap_segs = tuple(Segment(rid, "main", 1) for rid in cap_rids)
+    ctx_segs = tuple(Segment(rid, "main", 0) for rid in cap_rids)
+    cap_step = SubmoduleStep(
+        segments=cap_segs,
+        steps={
+            "kv": KVStep(segments=cap_segs),
+            "cross_kv": KVStep(segments=ctx_segs),
+            "cross_attn": AttentionStep(segments=cap_segs, causal=False),
+        },
+    )
+    check_ctx = StepContext(request_ids=cap_rids, graph_walk="decode", slot=0, capture=False)
+    assert cross.max_repeats(cap_step.steps["cross_attn"], check_ctx) == ANY_REPEATS
+
+    cap_ctx = StepContext(
+        request_ids=cap_rids, graph_walk="decode", slot=0, capture=True, slot_lease=lease,
+    )
+    cap_ctx.plan_results["kv"] = q_kv.plan(cap_step.steps["kv"], cap_ctx)
+    cap_ctx.plan_results["cross_kv"] = ctx_kv.plan(cap_step.steps["cross_kv"], cap_ctx)
+    cross.plan(cap_step.steps["cross_attn"], cap_ctx)
+    captured = planner.capture_step(bucket, 0, cap_step)
+
+    q_buf = torch.zeros(bs, hq, d, dtype=torch.bfloat16, device=DEV)
+    layer = ctx_kv.layer_view(0)
+
+    def body():
+        planner.gather(captured)
+        out = cross.run(q_buf, "main", layer)
+        planner.commit_in_graph(captured)
+        return out
+
+    graph, out_buf = _capture(body)
+    assert bucket in planner.host_plan_free
+
+    # Populate multi-page context for request 1 (200 tokens -> 2 pages), leave row 1 padded
+    q_kv.ingest_request(1, KVReqConfig())
+    ctx_kv.ingest_request(1, KVReqConfig())
+    k_ctx = torch.randn(200, hkv, d, device=DEV, dtype=torch.bfloat16)
+    v_ctx = torch.randn(200, hkv, d, device=DEV, dtype=torch.bfloat16)
+    cseg = (Segment(1, "main", 200),)
+    cctx = StepContext(request_ids=[1], graph_walk="prefill", slot=0, capture=False)
+    ctx_kv.admit(KVStep(segments=cseg), cctx)
+    ctx_kv.plan(KVStep(segments=cseg), cctx)
+    ctx_kv.write_kv(k_ctx, v_ctx, layer_idx=0, label="main")
+    ctx_kv.commit(KVStep(segments=cseg), cctx)
+
+    # Replay with 1 active request + 1 padded row, ZERO host planning on AiterCrossManager
+    r_segs = (Segment(1, "main", 1),)
+    r_ctx_segs = (Segment(1, "main", 0),)
+    step = SubmoduleStep(
+        segments=r_segs,
+        steps={
+            "kv": KVStep(segments=r_segs),
+            "cross_kv": KVStep(segments=r_ctx_segs),
+            "cross_attn": AttentionStep(segments=r_segs, causal=False),
+        },
+    )
+    rctx = StepContext(
+        request_ids=[1], graph_walk="decode", slot=0, capture=False, slot_lease=lease, resident=planner,
+    )
+    q_kv.admit(step.steps["kv"], rctx)
+    planner.plan(step, rctx)
+    q_kv.plan(step.steps["kv"], rctx)
+    ctx_kv.plan(step.steps["cross_kv"], rctx)
+    cross.plan(step.steps["cross_attn"], rctx)
+    planner.flush(rctx.resident_plan)
+    q = torch.randn(1, hq, d, device=DEV, dtype=torch.bfloat16)
+    q_buf[:1].copy_(q)
+    graph.replay()
+    torch.cuda.synchronize()
+    err, nonfinite = max_err(out_buf[:1], reference(q, [(1, k_ctx, v_ctx)], d ** -0.5, causal=False))
+    assert nonfinite == 0 and err < 1, (err, nonfinite)

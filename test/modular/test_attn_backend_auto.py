@@ -774,9 +774,7 @@ def test_rocm_paged_and_cross_managers_declare_what_flashinfers_do(rocm, kind):
         # the node's sequence shard is a dependency, as for FlashInfer's (`AttentionManager.depends_on`)
         aiter._shard_key = flashinfer._shard_key = "seq"
         assert aiter.depends_on() == flashinfer.depends_on() == {"kv", "seq"}
-    # it keeps no resident table, so a resident node runs its steps without one, and the
-    # base class's resident query packing (FlashInfer's `_resident_qo_indptr`) is never reached
-    assert aiter.resident_refusal() is not None
+    assert aiter.resident_refusal() is None
 
 
 def test_yaml_names_the_aiter_backends():
