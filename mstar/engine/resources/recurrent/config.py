@@ -338,6 +338,8 @@ class RecurrentStateConfig:
     def check_slots(self) -> None:
         """A pool must hold at least one request's state, a slot per label, or
         every admit waits forever."""
+        if not isinstance(self.twin_slots, bool):
+            raise ValueError(f"twin_slots must be a bool, got {self.twin_slots!r}")
         check_sizes({"max_slots": self.max_slots})
         check_sizes({"prefix_slots": self.prefix_slots}, smallest=0)
         if self.usable_slots < len(self.labels):
@@ -464,7 +466,7 @@ class RecurrentStateSpec(NodeResourceSpec):
         if prefix_slots is not None:
             self.config.prefix_slots = prefix_slots
         if twin_slots is not None:
-            self.config.twin_slots = bool(twin_slots)
+            self.config.twin_slots = twin_slots
         self.config.check_slots()
         if state_dtype is not None:
             dtype = parse_yaml_dtype(state_dtype)

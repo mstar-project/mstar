@@ -27,10 +27,7 @@ from mstar.engine.resources.recurrent.config import (
 from mstar.engine.resources.recurrent.pool import SINK_SLOT, RecurrentStatePool
 from mstar.engine.resources.resident import (
     TRASH_SLOT,
-    CapturedResidentStep,
     ResidentPlanner,
-    ResidentStream,
-    ResidentWrites,
     swap_columns,
 )
 from mstar.engine.resources.resident_hooks import ANY_REPEATS
@@ -180,26 +177,18 @@ def test_resident_twin_slots_gather_and_commit_swap_in_lockstep():
 
     # Capture warmup allocates static addressing buffers
     cap_ctx = _ctx(["__cg_0", "__cg_1"], walk="decode", lease=lease, capture=True)
-    pool.plan(RecurrentStep(segments=[Segment("__cg_0", "main", 1), Segment("__cg_1", "main", 1)]), cap_ctx)
+    warmup = RecurrentStep(segments=[Segment("__cg_0", "main", 1), Segment("__cg_1", "main", 1)])
+    pool.plan(warmup, cap_ctx)
+    cap_step = planner.capture_step(bucket, 0, SubmoduleStep(steps={"gdn_state": warmup}))
 
-    # Admit real requests and populate resident table rows
-    live_ctx = _ctx(["r0", "r1"], walk="decode", lease=lease)
+    live_ctx = _ctx(["r0", "r1"], walk="decode", lease=lease, resident=planner)
     assert pool.admit(step, live_ctx).ok
     a0, b0 = pool._slots["r0"]["main"].index, pool._slots["r0"]["main"].twin
     a1, b1 = pool._slots["r1"]["main"].index, pool._slots["r1"]["main"].twin
 
-    writes = ResidentWrites(streams={"gdn_state": ResidentStream("main", reads=False, span=1)})
-    stride = pool._resident_table.stride
-    for res_slot, rid in ((1, "r0"), (2, "r1")):
-        row = [0] * stride
-        pool.resident_row(rid, res_slot, row, writes)
-        planner.store[res_slot * stride : (res_slot + 1) * stride] = torch.tensor(row, dtype=torch.int32)
-
-    cap_step = CapturedResidentStep(
-        bucket=bucket, slot=0, slots=torch.tensor([1, 2], dtype=torch.int32),
-        buffers=None, store=planner.store,
-        streams={"gdn_state": ResidentStream("main", reads=False, span=1)},
-    )
+    live_step = SubmoduleStep(steps={"gdn_state": step})
+    planner.plan(live_step, live_ctx)
+    planner.flush(live_ctx.resident_plan)
     key = next(iter(pool._cg_addressing))
     addr = pool._cg_addressing[key]
 
@@ -209,6 +198,10 @@ def test_resident_twin_slots_gather_and_commit_swap_in_lockstep():
     assert addr.write_slot_indices[:2].tolist() == [b0, b1]
     pool.resident_commit(cap_step)
     pool.commit(step, live_ctx)
+    planner.commit(live_step, live_ctx)
+    slots = live_ctx.resident_plan.slots
+    assert pool._resident_table.view[slots, 0].tolist() == [b0, b1]
+    assert pool._resident_twin_table.view[slots, 0].tolist() == [a0, a1]
 
     # Step 2: gather automatically sees swapped (b0, b1) -> (a0, a1), matching host
     pool.resident_gather(cap_step)
@@ -253,6 +246,15 @@ def test_spec_yaml_override_sets_twin_slots():
     assert spec.config.allocated_slots == 1 + 7 * 2
     with pytest.raises(ValueError, match="max_slots"):
         spec.apply_yaml_overrides(max_slots=0)
+
+
+@pytest.mark.parametrize("flag", ["false", "true", 1, 0])
+def test_twin_slots_requires_a_boolean(flag):
+    cfg = _pool().config
+    with pytest.raises(ValueError, match="twin_slots must be a bool"):
+        RecurrentStateConfig(num_layers=1, blocks=cfg.blocks, max_slots=8, twin_slots=flag)
+    with pytest.raises(ValueError, match="twin_slots must be a bool"):
+        RecurrentStateSpec("gdn_state", {"llm"}, cfg).apply_yaml_overrides(twin_slots=flag)
 
 
 def test_host_decode_step_marks_resident_row_stale_so_tables_stay_in_sync():
@@ -348,9 +350,56 @@ def test_resident_repeats_alternate_twins_and_match_host_parity(repeats):
     # Next step's gather matches host slot state after `repeats` swaps
     exp_idx, exp_twin = (b0, a0) if repeats % 2 == 1 else (a0, b0)
     assert (pool._slots["r0"]["main"].index, pool._slots["r0"]["main"].twin) == (exp_idx, exp_twin)
+    slots = ctx.resident_plan.slots
+    assert pool._resident_table.view[slots, 0].tolist() == [exp_idx]
+    assert pool._resident_twin_table.view[slots, 0].tolist() == [exp_twin]
+    # A steady row whose device and host agree needs no writes.
+    planner.plan(sub_step, ctx)
+    assert not ctx.resident_plan.writes.rows and not ctx.resident_plan.writes.cells
     pool.resident_gather(cap_step)
     assert addr.slot_indices[:2].tolist() == [exp_idx, SINK_SLOT]
     assert addr.write_slot_indices[:2].tolist() == [exp_twin, SINK_SLOT]
+
+
+@pytest.mark.parametrize("staged,actual", [(1, 2), (2, 1)])
+def test_a_changed_repeat_count_replans_before_advancing_twins(staged, actual):
+    from mstar.engine.resources.runner import StepRunner
+
+    pool = _pool()
+    resources = {"gdn_state": pool}
+    runner = StepRunner(resources)
+    planner = ResidentPlanner("node", ("decode",), resources, device=torch.device("cpu"), max_bs=1)
+    lease = SlotLease(slot=0, bucket=BucketKey("decode", bs=1, num_tokens=1))
+    decl = RecurrentStep(segments=(Segment("r0", "main", 1),))
+    step = SubmoduleStep(steps={"gdn_state": decl})
+    pool.plan(decl, _ctx(["r0"], lease=lease, capture=True))
+    captured = planner.capture_step(lease.bucket, 0, step)
+    pool.ingest_request("r0")
+    ctx = _ctx(["r0"], lease=lease, resident=planner, repeats=staged)
+    step.set_ctx(ctx)
+    ctx.is_preplan = True
+    assert runner.pre_admit(step).ok
+    planner.plan(step, ctx)
+    runner.pre_plan(step)
+
+    # The same rows and lease need different reservations and swap parity.
+    ctx.is_preplan = False
+    ctx.repeats = actual
+    assert runner.admit(step).ok
+    assert not runner.staged
+    planner.plan(step, ctx)
+    runner.plan(step)
+    planner.flush(ctx.resident_plan)
+    for _ in range(actual):
+        planner.gather(captured)
+        planner.commit_in_graph(captured)
+    runner.commit(step)
+    planner.commit(step, ctx)
+
+    slot = pool._slots["r0"]["main"]
+    row = planner.slot_of("r0")
+    for table, expected in ((pool._resident_table, slot.index), (pool._resident_twin_table, slot.twin)):
+        assert int(planner.store[row * table.stride + table.col]) == expected
 
 
 def test_packed_resident_capture_does_not_swap_twins():
@@ -479,6 +528,8 @@ def test_gdn_and_linear_attn_twin_slot_bind_checks_and_conv_parity():
         cfg, geo, num_layers=1, state_dtype=torch.float32, has_sink=True,
         device=torch.device("cpu"), kernels=_TwinStubKernels(),
     )
+    with pytest.raises(ValueError, match="already enabled"):
+        mgr_in.bind_dependencies({"gdn_state": pool_tw})
     mgr_in.bind_dependencies({"gdn_state": pool_in})
 
     for p in (pool_in, pool_tw):
@@ -595,8 +646,7 @@ def test_flydsl_signature_probe_and_old_aiter_compatibility(monkeypatch):
 
 
 def test_twin_slots_refused_on_bare_pool_and_non_gdn_value_handle():
-    """Reproduces Claude's twin_value_demo: a bare RecurrentStatePool or ValueHandle
-    without a twin-capable consumer must raise instead of silently corrupting state."""
+    """A bare pool or value handle must reject twins without a twin-capable consumer."""
     from mstar.engine.state import Entry, TensorType, Value
     from mstar.engine.state.adapters import ValueHandle
 
@@ -655,6 +705,15 @@ def test_immutable_cg_twin_contract_drives_gather_commit_and_rejects_mismatch():
     pool.plan(cap_step_decl.steps["gdn_state"], _ctx(["__cg_0", "__cg_1"], walk="decode", lease=lease, capture=True))
     cap_step = planner.capture_step(bucket, 0, cap_step_decl)
 
+    # The other capture slot on the same bucket is independent.
+    other = SlotLease(slot=1, bucket=bucket)
+    pool.plan(
+        cap_step_decl.steps["gdn_state"],
+        _ctx(["__cg_0", "__cg_1"], walk="decode", lease=other, force_prefill=True, capture=True),
+    )
+    assert pool.addressing().write_slot_indices is None
+    assert len(pool._cg_writes_twins) == 2
+
     # Re-planning the same captured bucket with force_prefill=True (twins=False vs recorded True) must raise
     with pytest.raises(RuntimeError, match="twin_writes=True"):
         pool.plan(
@@ -688,3 +747,47 @@ def test_immutable_cg_twin_contract_drives_gather_commit_and_rejects_mismatch():
     pool.resident_commit(cap_step)
     pool.commit(rstep, res_ctx)
     assert (pool._slots["r0"]["main"].index, pool._slots["r0"]["main"].twin) == (b0, a0)
+    planner.commit(sub_step, res_ctx)
+    assert pool._resident_table.view[res_ctx.resident_plan.slots, 0].tolist() == [b0]
+
+    # If a capture contract is lost, neither host nor device may silently switch to in-place updates.
+    del pool._cg_writes_twins[next(iter(pool._cg_addressing))]
+    with pytest.raises(KeyError):
+        pool.resident_gather(cap_step)
+    with pytest.raises(KeyError):
+        pool.resident_commit(cap_step)
+    with pytest.raises(KeyError):
+        pool.commit(rstep, res_ctx)
+
+
+def test_flydsl_twin_support_requires_explicit_write_indices(monkeypatch):
+    from mstar.engine.resources.linear_attn import gdn_kernels_aiter as aiter
+
+    _install_fake_flydsl(monkeypatch, lambda **kwargs: None)
+    assert not aiter._flydsl_decode_supports_write_indices()
+
+    def opaque(fn):
+        raise ValueError("unavailable signature")
+
+    monkeypatch.setattr(aiter.inspect, "signature", opaque)
+    assert not aiter._flydsl_decode_supports_write_indices()
+
+
+def test_flydsl_twin_support_probed_only_on_opt_in(monkeypatch):
+    from mstar.engine.resources.linear_attn import gdn_kernels_aiter as aiter
+
+    def unexpected_probe():
+        pytest.fail("default in-place decode must not import FlyDSL during bind")
+
+    monkeypatch.setattr(aiter, "_flydsl_decode_supports_write_indices", unexpected_probe)
+    geo = DeltaNetGeometry(num_k_heads=2, num_v_heads=4, head_k_dim=8, head_v_dim=8, conv_kernel_size=4)
+    kernels = AiterGDNKernels(
+        geometry=geo, state_dtype=torch.float32, sm_scale=None, qk_l2norm=False,
+        max_captured_prefill_tokens=512, flydsl_decode=True,
+    )
+    cfg = LinearAttnConfig(variant=LinearAttnVariant.GDN, recurrent_state="gdn_state", qk_l2norm=False)
+    manager = GDNManager(
+        cfg, geo, num_layers=1, state_dtype=torch.float32, has_sink=True,
+        device=torch.device("cpu"), kernels=kernels,
+    )
+    manager.bind_dependencies({"gdn_state": _pool(twin_slots=False)})

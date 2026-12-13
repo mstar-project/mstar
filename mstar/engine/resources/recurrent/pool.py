@@ -196,7 +196,7 @@ class RecurrentStatePool(Resource):
         self._name = name
         self._world_size = world_size
         # twin-capable consumer opt-in and immutable per-(bucket, slot, label) contract
-        self._twin_consumer: str | None = None
+        self._twin_consumer: object | None = None
         self._twin_writes_predicate: Callable[[RecurrentStep, StepContext], bool] | None = None
         self._cg_writes_twins: dict[CGSlotKey, bool] = {}
         # the start `set_start` gave, by block and layer, or None before it is called
@@ -784,14 +784,14 @@ class RecurrentStatePool(Resource):
 
     def enable_twins(
         self,
-        consumer: str,
+        consumer: object,
         *,
         writes_twins: Callable[[RecurrentStep, StepContext], bool],
     ) -> None:
         """Register the twin-capable consumer and its twin-write predicate for this pool."""
         if not self.config.twin_slots:
             raise ValueError(f"{self._name!r}: enable_twins called on a pool without twin_slots")
-        if self._twin_consumer is not None and self._twin_consumer != consumer:
+        if self._twin_consumer is not None and self._twin_consumer is not consumer:
             raise ValueError(
                 f"{self._name!r}: twin_slots already enabled by {self._twin_consumer!r}, "
                 f"cannot rebind to {consumer!r}"
@@ -826,9 +826,7 @@ class RecurrentStatePool(Resource):
         """
         lease = ctx.slot_lease
         if lease is not None and lease.bucket is not None:
-            recorded = self._cg_writes_twins.get(CGSlotKey(bucket=lease.bucket, slot=lease.slot, label=label))
-            if recorded is not None:
-                return recorded
+            return self._cg_writes_twins[CGSlotKey(bucket=lease.bucket, slot=lease.slot, label=label)]
         return self._writes_twins(step, ctx)
 
     def clear_preplan(self):
@@ -1624,11 +1622,8 @@ class RecurrentStatePool(Resource):
     def _resident_writes_twins(self, step: "CapturedResidentStep") -> bool:
         if self._resident_twin_table is None:
             return False
-        stream = step.streams.get(self._resident_key)
-        if stream is None:
-            return False
-        key = CGSlotKey(bucket=step.bucket, slot=step.slot, label=stream.label)
-        return self._cg_writes_twins.get(key, False)
+        label = step.streams[self._resident_key].label
+        return self._cg_writes_twins[CGSlotKey(bucket=step.bucket, slot=step.slot, label=label)]
 
     def resident_gather(self, step: "CapturedResidentStep") -> None:
         stream = step.streams[self._resident_key]
@@ -1639,7 +1634,7 @@ class RecurrentStatePool(Resource):
         addr = self._cg_addressing[key]
         # a padding row reads the trash row's zero, which is SINK_SLOT
         gather_column(self._resident.store, step.slots, table.stride, table.col, addr.slot_indices)
-        if self._resident_writes_twins(step) and addr.write_slot_indices is not None:
+        if self._resident_writes_twins(step):
             wtable = self._resident_twin_table
             gather_column(self._resident.store, step.slots, wtable.stride, wtable.col, addr.write_slot_indices)
         # A replay never writes `has_state`, which the capture left False on every row. A resident row reads its own

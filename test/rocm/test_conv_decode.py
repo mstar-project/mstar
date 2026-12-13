@@ -35,7 +35,7 @@ def _case(rows, dim, seed=0, gap=0):
 
 
 @pytest.mark.parametrize("rows", [1, 2, 3, 4, 8, 16, 32, 48, 64, 128])
-@pytest.mark.parametrize("dim", [1536, 3072, 6144, 12288])
+@pytest.mark.parametrize("dim", [300, 1536, 3072, 6144, 12288])
 def test_bit_equal(rows, dim):
     wide, state, weight, bias, slots = _case(rows, dim)
     x1, s1 = wide.clone(), state.clone()

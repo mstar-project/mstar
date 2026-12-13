@@ -135,6 +135,32 @@ def _capture_paged(kv: KVManager, attn: AiterPagedAttentionManager, bs: int, spa
 # --- AiterPagedAttentionManager resident decode / verify / repeats ----------------
 
 
+def test_paged_plans_are_per_reader_and_capture_slot():
+    cfg, kv = _make_kv()
+    attn = AiterPagedAttentionManager("kv", CPU, torch.bfloat16, cfg)
+    planner, bucket, lease, captured = _capture_paged(kv, attn, bs=2, span=1)
+    # A sibling needs the pool's lengths. The graph still supplies AITER's pages.
+    captured.host_planned = True
+    captured.lengths_only.add("kv")
+    planner.gather(captured)
+    assert bucket not in planner.host_plan_free
+    assert (bucket, "kv") in planner.lengths_only
+    ctx = StepContext(request_ids=[1, 2], graph_walk="decode", slot=0, capture=False, slot_lease=lease,
+                      resident=planner)
+    attn.plan(AttentionStep(causal=True), ctx)
+    # A second slot must choose its plan independently of slot zero.
+    captured.slot = 1
+    captured.host_pages.clear()
+    planner.gather(captured)
+    assert captured.host_pages == {"kv"}
+    assert (bucket, "kv") not in planner.lengths_only
+    assert (bucket, 1) not in attn._graph_planned
+    captured.slot = 0
+    captured.host_pages.clear()
+    planner.gather(captured)
+    assert (bucket, "kv") not in planner.lengths_only
+
+
 def test_paged_resident_decode_gathers_lengths_and_pages_across_page_crossings(monkeypatch):
     recorded = _record_unified(monkeypatch)
     cfg, kv = _make_kv()
@@ -200,7 +226,7 @@ def test_paged_resident_decode_gathers_lengths_and_pages_across_page_crossings(m
             pages = kv._streams[rid]["main"].page_indices
             n_live = (call["seqused_k"][row] + PAGE - 1) // PAGE
             assert call["block_table"][row][:n_live] == list(pages[:n_live])
-            assert all(p == SINK_PAGE for p in call["block_table"][row][n_live:])
+            assert all(p == SINK_PAGE for p in call["block_table"][row][n_live:n_live + attn._pad_cols])
 
     assert stager_calls == 0, "host-plan-free decode replays must not stage attention plans on host"
 
@@ -257,7 +283,7 @@ def test_paged_resident_verify_span_3_full_and_partial_acceptance(monkeypatch):
             pages = kv._streams[rid]["main"].page_indices
             n_live = (call["seqused_k"][row] + PAGE - 1) // PAGE
             assert call["block_table"][row][:n_live] == list(pages[:n_live])
-            assert all(p == SINK_PAGE for p in call["block_table"][row][n_live:])
+            assert all(p == SINK_PAGE for p in call["block_table"][row][n_live:n_live + attn._pad_cols])
 
         for idx, (rid, kept) in enumerate(zip(real_rids, kept_vals, strict=True)):
             kv.correct_len(rid, "main", kept - span)
@@ -306,7 +332,7 @@ def test_paged_resident_decode_repeats_3_each_replay_sees_own_length(monkeypatch
             pages = kv._streams[rid]["main"].page_indices
             n_live = (call["seqused_k"][row] + PAGE - 1) // PAGE
             assert call["block_table"][row][:n_live] == list(pages[:n_live])
-            assert all(p == SINK_PAGE for p in call["block_table"][row][n_live:])
+            assert all(p == SINK_PAGE for p in call["block_table"][row][n_live:n_live + attn._pad_cols])
 
     kv.commit(step.steps["kv"], rctx)
     planner.commit(step, rctx)
@@ -343,7 +369,7 @@ def test_captured_non_decode_bucket_keeps_static_max_q_across_layouts():
 
 def test_paged_resident_gather_masks_poisoned_tail_pages_on_recycled_short_row(monkeypatch):
     """Recycled long->short resident rows can leave stale page IDs past a short row's live
-    page count; _gather_resident_staged must mask every tail entry past num_pages to SINK_PAGE."""
+    page count; _gather_resident_staged must fill the tail tile with SINK_PAGE."""
     recorded = _record_unified(monkeypatch)
     cfg, kv = _make_kv(max_seq_len=128, max_num_pages=64, page_size=16)
     attn = AiterPagedAttentionManager("kv", CPU, torch.bfloat16, cfg)
@@ -400,22 +426,26 @@ def test_paged_resident_gather_masks_poisoned_tail_pages_on_recycled_short_row(m
     live_pages = kv._streams[3]["main"].page_indices
     assert len(live_pages) == 1
     assert call["block_table"][0][:1] == list(live_pages)
-    assert all(p == SINK_PAGE for p in call["block_table"][0][1:]), (
+    assert all(p == SINK_PAGE for p in call["block_table"][0][1:1 + attn._pad_cols]), (
         f"stale page IDs leaked into staged tail: {call['block_table'][0]}"
     )
 
 
-# --- AiterCrossManager resident planning (F1, F9, F10) ----------------------------
+# --- AiterCrossManager resident planning ----------------------------
 
 
 class _HostPlannedOwner(ResidentHooks):
-    """Stand-in resource (like FlashInfer-ROCm self-attention on small pages) that forces host planning."""
+    """An attention sharing the context pool that needs only lengths on the host."""
+
+    def depends_on(self):
+        return {"cross_kv"}
 
     def resident_refusal(self) -> str | None:
         return None
 
     def resident_gather(self, step) -> None:
         step.host_planned = True
+        step.lengths_only.add("cross_kv")
 
 
 def _setup_cross(
@@ -448,6 +478,8 @@ def _setup_cross(
             "cross_attn": AttentionStep(segments=q_segs, causal=False),
         },
     )
+    if extra_owner is not None:
+        cap_step.steps["self_attn"] = AttentionStep(segments=q_segs, causal=False)
     cap_ctx = StepContext(request_ids=cap_rids, graph_walk="decode", slot=0, capture=True, slot_lease=lease)
     cap_ctx.plan_results["kv"] = q_kv.plan(cap_step.steps["kv"], cap_ctx)
     cap_ctx.plan_results["cross_kv"] = ctx_kv.plan(cap_step.steps["cross_kv"], cap_ctx)
@@ -465,10 +497,8 @@ def _setup_cross(
     [(1, True), (2, False)],
     ids=["other-owner-host-planned", "query-span-2"],
 )
-def test_cross_resident_non_host_plan_free_plans_without_attribute_error(query_span, force_host_planned):
-    """F1 regression: a resident cross-attention bucket not in host_plan_free falls through to
-    CrossAttentionManager._query_packings, which reads self._resident_qo_indptr."""
-    q_kv, ctx_kv, cross, planner, bucket, lease, _ = _setup_cross(
+def test_cross_resident_plans_only_the_reads_requiring_host_pages(query_span, force_host_planned):
+    q_kv, ctx_kv, cross, planner, bucket, lease, captured = _setup_cross(
         query_span=query_span,
         extra_owner=_HostPlannedOwner() if force_host_planned else None,
     )
@@ -497,8 +527,14 @@ def test_cross_resident_non_host_plan_free_plans_without_attribute_error(query_s
     rctx.plan_results["kv"] = q_kv.plan(step.steps["kv"], rctx)
     rctx.plan_results["cross_kv"] = ctx_kv.plan(step.steps["cross_kv"], rctx)
 
-    # Must not raise AttributeError: 'AiterCrossManager' object has no attribute '_resident_qo_indptr'
+    if force_host_planned:
+        assert (bucket, "cross_kv") in planner.lengths_only
+        assert rctx.plan_results["cross_kv"]["context"].cpu_indptrs.paged_kv_indices.numel() == 0
+    else:
+        assert "cross_kv" in captured.host_pages
     cross.plan(step.steps["cross_attn"], rctx)
+    planner.flush(rctx.resident_plan)
+    planner.gather(captured)
     staged = cross._current_plans["main"]
     expected_rows = 2 * query_span
     assert staged.cu_seqlens_q.tolist() == list(range(expected_rows + 1))
@@ -509,7 +545,7 @@ def test_cross_resident_non_host_plan_free_plans_without_attribute_error(query_s
 
 
 def test_cross_resident_appending_context_stream_is_host_planned_and_refuses_repeats():
-    """F9 / repeat-gate regression: an appending context stream (span > 0) must mark the bucket
+    """An appending context stream (span > 0) must mark the bucket
     host-planned and refuse repeats so replay 2+ cannot reuse stale context lengths/addresses."""
     _, _, cross, planner, bucket, lease, _ = _setup_cross(ctx_span=1, query_span=1)
     assert bucket not in planner.host_plan_free
@@ -565,7 +601,7 @@ def test_cross_resident_readonly_context_is_host_plan_free_and_clamps_padding(mo
     assert call["block_table"][0][: len(ctx_pages)] == list(ctx_pages)
 
 
-# --- F6: Engine._plan_verify_ahead refuses lag-2 on AITER -------------------------
+# --- Engine._plan_verify_ahead refuses lag-2 on AITER -------------------------
 
 
 @pytest.mark.parametrize("optional", [True, False], ids=["mode-auto", "mode-async"])
@@ -614,7 +650,7 @@ def test_aiter_verify_refuses_lag2_plan_ahead_while_keeping_lag1_resident_verify
         assert run.lag == 1
 
 
-# --- F3 / F8: RewindRun ROCm event lifecycle (lag 1, eager, lag 2) --------------
+# --- RewindRun ROCm event lifecycle (lag 1, eager, lag 2) --------------
 
 
 class _FakeEvent:

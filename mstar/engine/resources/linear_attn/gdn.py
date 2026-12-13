@@ -145,7 +145,7 @@ class GDNManager(LinearAttnManager):
         )
 
     @property
-    def _supports_twin_slots(self) -> bool:
+    def supports_twin_slots(self) -> bool:
         return self._kernels.writes_twin_slots
 
     def _writes_twins_for(self, step, ctx: StepContext) -> bool:
@@ -159,8 +159,8 @@ class GDNManager(LinearAttnManager):
         return bool(segments) and all(seg.span == 1 for seg in segments)
 
     def bind_dependencies(self, resources: Mapping[str, Resource]) -> None:
-        self._pool = resources.get(self._pool_key)
         super().bind_dependencies(resources)
+        self._pool = resources.get(self._pool_key)
 
     # Step lifecycle
 
@@ -340,6 +340,11 @@ class GDNManager(LinearAttnManager):
         is_decode = not ctx.force_prefill and bool(spans) and all(s == 1 for s in spans)
         walk = ctx.slot_lease.bucket.graph_walk if ctx.slot_lease is not None else ctx.graph_walk
         split = self._splits.get(walk)
+        write_slots = addressing.write_slot_indices
+        if write_slots is not None and (not is_decode or split is not None or verify_block is not None):
+            raise RuntimeError(
+                f"gdn: a {walk!r} step writes twin slots but takes a kernel that updates in place"
+            )
         if verify_block is not None:
             if split is not None:
                 raise ValueError(f"gdn: a verify step on walk {walk!r}, which splits into prompt and decode rows, and "
@@ -369,10 +374,6 @@ class GDNManager(LinearAttnManager):
             )
             return wrapper
         wrapper = self._get_wrapper(label, is_decode, ctx.slot_lease)
-        write_slots = addressing.write_slot_indices
-        assert write_slots is None or is_decode, (
-            f"gdn: a {walk!r} step writes twin slots but takes the prefill kernel, which updates in place"
-        )
         if is_decode:
             wrapper.plan(spans, slots, None if write_slots is None else write_slots[:num_rows])
         else:

@@ -103,15 +103,20 @@ def _flydsl_decode_supports_write_indices() -> bool:
     """Whether the installed ``flydsl_gdr_decode`` accepts ``write_indices``."""
     try:
         from aiter.ops.flydsl.linear_attention_kernels import flydsl_gdr_decode
+
+        param = inspect.signature(flydsl_gdr_decode).parameters.get("write_indices")
+        return param is not None and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY,
+        )
     except Exception:  # noqa: BLE001
         return False
-    params = inspect.signature(flydsl_gdr_decode).parameters
-    return "write_indices" in params or any(
-        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
-    )
 
 
 class AiterGDNKernels(GDNKernels):
+    @property
+    def writes_twin_slots(self) -> bool:
+        return self.flydsl_decode and _flydsl_decode_supports_write_indices()
+
     def __init__(
         self,
         *,
@@ -121,7 +126,6 @@ class AiterGDNKernels(GDNKernels):
         qk_l2norm: bool,
         max_captured_prefill_tokens: int,
         flydsl_decode: bool,
-        writes_twin_slots: bool | None = None,
     ):
         self.geometry = geometry
         self.state_dtype = state_dtype
@@ -131,11 +135,6 @@ class AiterGDNKernels(GDNKernels):
         self.qk_l2norm = qk_l2norm
         self.max_captured_prefill_tokens = max_captured_prefill_tokens
         self.flydsl_decode = flydsl_decode
-        self.writes_twin_slots = (
-            flydsl_decode and _flydsl_decode_supports_write_indices()
-            if writes_twin_slots is None
-            else writes_twin_slots
-        )
         # dt_bias in the activations' dtype, which FlyDSL's decode takes; see
         # `dt_bias_as`
         self._dt_bias: dict[int, tuple[torch.Tensor, int, torch.Tensor]] = {}

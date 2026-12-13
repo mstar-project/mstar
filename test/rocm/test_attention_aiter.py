@@ -803,3 +803,24 @@ def test_the_decode_segment_pin_reads_every_key(rows, keys):
         outs.append(out.float())
     torch.cuda.synchronize()
     torch.testing.assert_close(outs[1], outs[0], rtol=1e-2, atol=1e-2)
+
+
+@pytest.mark.parametrize("pin", [None, 4096])
+def test_decode_split_hint_mixed_lengths_against_fp32(pin):
+    from mstar.engine.resources.attn.aiter import AiterPagedAttentionManager
+
+    page, hq, hkv, d = 128, 8, 4, 256
+    cfg = PagedKVConfig(
+        num_layers=1, num_kv_heads=hkv, head_dim=d, num_qo_heads=hq,
+        max_seq_len=8192, max_num_pages=NUM_PAGES, page_size=page,
+    )
+    m = AiterPagedAttentionManager("kv", DEV, torch.bfloat16, cfg, decode_max_seqlen_k_pin=pin)
+    cache = Cache(page, hkv, d)
+    views, rows = layout(cache, [(39, 1), (4999, 1)])
+    lease = SlotLease(slot=0, bucket=BucketKey("w", 2, 2))
+    m.plan(AttentionStep(), plan_context(views, lease, page=page))
+    q = torch.randn(2, hq, d, device=DEV, generator=cache.gen).to(torch.bfloat16)
+    graph, out = _capture(lambda: m.run(q, "main", cache.layer))
+    graph.replay()
+    err, nonfinite = max_err(out, reference(q, rows, d ** -0.5))
+    assert nonfinite == 0 and err < 1, (err, nonfinite)

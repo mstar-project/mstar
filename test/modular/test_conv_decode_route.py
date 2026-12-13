@@ -1,6 +1,6 @@
 """Host-side routing contract for ``causal_conv1d_update``'s ROCm decode kernel.
 
-Tests ``causal_conv1d_update`` and ``decode_kernel_fits`` directly on meta
+Tests ``causal_conv1d_update`` and ``_decode_kernel_fits`` directly on meta
 tensors with kernel recorders so it runs in CPU Core CI without ROCm or
 Triton hardware.
 """
@@ -15,7 +15,7 @@ from mstar.platforms import CpuPlatform, CudaPlatform, RocmPlatform
 from mstar.utils import causal_conv1d as conv_pkg
 from mstar.utils.causal_conv1d import causal_conv1d_update
 from mstar.utils.causal_conv1d import kernels as conv_kernels
-from mstar.utils.causal_conv1d.kernels import decode_kernel_fits
+from mstar.utils.causal_conv1d.kernels import _decode_kernel_fits
 
 
 class _Recorder:
@@ -106,23 +106,23 @@ def test_update_routes_to_decode_kernel_only_on_rocm(
 
 def test_decode_kernel_fits_checks_each_constraint_independently():
     x, state, weight, _, slots = _meta_operands()
-    assert decode_kernel_fits(x, state, weight, slots)
+    assert _decode_kernel_fits(x, state, weight, slots)
     # strided rows with contiguous feature dimension still fit
     wide = torch.empty(2, 16, dtype=x.dtype, device="meta")
-    assert decode_kernel_fits(wide[:, :8], state, weight, slots)
+    assert _decode_kernel_fits(wide[:, :8], state, weight, slots)
     # strided feature column
-    assert not decode_kernel_fits(wide[:, ::2], state, weight, slots)
+    assert not _decode_kernel_fits(wide[:, ::2], state, weight, slots)
     # 3D input (multi-token)
-    assert not decode_kernel_fits(x.unsqueeze(-1), state, weight, slots)
+    assert not _decode_kernel_fits(x.unsqueeze(-1), state, weight, slots)
     # width=5 with state_len=3 checked independently
-    assert not decode_kernel_fits(x, state, torch.empty(8, 5, dtype=x.dtype, device="meta"), slots)
+    assert not _decode_kernel_fits(x, state, torch.empty(8, 5, dtype=x.dtype, device="meta"), slots)
     # width=4 with state_len=4 checked independently
-    assert not decode_kernel_fits(x, torch.empty(4, 8, 4, dtype=x.dtype, device="meta"), weight, slots)
+    assert not _decode_kernel_fits(x, torch.empty(4, 8, 4, dtype=x.dtype, device="meta"), weight, slots)
     # mismatched dtype
-    assert not decode_kernel_fits(x.to(torch.float32), state, weight, slots)
+    assert not _decode_kernel_fits(x.to(torch.float32), state, weight, slots)
     # missing conv_state_indices
-    assert not decode_kernel_fits(x, state, weight, None)
-    assert not decode_kernel_fits(x, state, weight)
+    assert not _decode_kernel_fits(x, state, weight, None)
+    assert not _decode_kernel_fits(x, state, weight)
 
 
 @pytest.mark.parametrize(

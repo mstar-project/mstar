@@ -17,7 +17,7 @@ from mstar.model.submodule_base import ARNodeInputs
 
 def _without_config() -> Qwen3_5DenseModel:
     """The model built without its config, which its state declaration needs: it says instead that its LLM verifies
-    no drafts (`DeclaredDecoderModel.verify_draft_tokens`)."""
+    no drafts (`MultimodalDecoderModel.verify_draft_tokens`)."""
     model = object.__new__(Qwen3_5DenseModel)
     model.verify_draft_tokens = 0
     return model
@@ -72,6 +72,20 @@ def test_the_kernel_follows_a_packed_capture_not_the_spans(force_prefill, spans,
     gdn._build_plan("main", segments, addressing, ctx)
 
     assert gdn.kinds == [kind]
+
+
+def test_packed_gdn_rejects_out_of_place_decode_slots():
+    gdn = _Recorder()
+    addressing = RecurrentAddressing(
+        slot_indices=torch.tensor([1], dtype=torch.int32),
+        write_slot_indices=torch.tensor([2], dtype=torch.int32),
+        has_state=torch.tensor([True]),
+        num_rows=1,
+    )
+    ctx = SimpleNamespace(force_prefill=True, slot_lease=None, graph_walk="decode")
+    with pytest.raises(RuntimeError, match="twin slots"):
+        gdn._build_plan("main", [SimpleNamespace(span=1)], addressing, ctx)
+    assert not gdn.kinds
 
 
 @pytest.mark.parametrize("walk,inputs,length", [

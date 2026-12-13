@@ -255,8 +255,10 @@ class LinearAttnManager(AttentionResource):
             keys.add(self._shard_key)
         return keys
 
-    # Whether this manager's decode path reads one twin slot and writes the other.
-    _supports_twin_slots: bool = False
+    @property
+    def supports_twin_slots(self) -> bool:
+        """Whether this manager's decode path reads one twin slot and writes the other."""
+        return False
 
     def _writes_twins_for(self, step, ctx: StepContext) -> bool:
         """Whether this consumer writes out-of-place twin slots for ``step``/``ctx``."""
@@ -265,11 +267,11 @@ class LinearAttnManager(AttentionResource):
     def bind_dependencies(self, resources: Mapping[str, Resource]) -> None:
         pool = resources.get(self._pool_key)
         if isinstance(pool, RecurrentStatePool) and pool.config.twin_slots:
-            if not self._supports_twin_slots:
+            if not self.supports_twin_slots:
                 raise ValueError(
                     f"{self._pool_key!r} declares twin_slots, but {type(self).__name__} updates slots in place"
                 )
-            pool.enable_twins(type(self).__name__, writes_twins=self._writes_twins_for)
+            pool.enable_twins(self, writes_twins=self._writes_twins_for)
         if self._shard_key is None or not resources[self._shard_key].can_split:
             return
         self._shard = resources[self._shard_key]

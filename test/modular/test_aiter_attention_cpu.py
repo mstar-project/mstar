@@ -111,7 +111,7 @@ def test_a_captured_decode_step_pins_the_kernel_variant_and_keeps_its_buffers():
     first = [view("a", [3], 5, 1), view("pad", [SINK_PAGE], 1, 1)]
     m.plan(AttentionStep(), context(first, lease(2, 2)))
     plan = m._current_plans["main"]
-    # one query per row, and the pinned decode context (here max_seq_len=512 < default 4096 pin)
+    # one query per row, and the full decode context by default
     assert (plan.max_seqlen_q, plan.max_seqlen_k) == (1, 512)
     # a row can hold every page of a max_seq_len stream, here the whole pool
     assert 512 // PAGE == POOL
@@ -656,6 +656,9 @@ def test_singleton_packed_prefill_bucket_is_never_pinned():
     )
     plan = m._current_plans["main"]
     assert (plan.max_seqlen_q, plan.max_seqlen_k) == (1, 32768)
+    # max_q cannot distinguish singleton packed prefill from pinned decode.
+    with pytest.raises(RuntimeError, match="captured as"):
+        m.plan(AttentionStep(), _long_context(singleton, page_size=page, lease=lease(1, 1)))
 
 
 def test_decode_max_seqlen_k_pin_is_configurable_and_validated(monkeypatch):

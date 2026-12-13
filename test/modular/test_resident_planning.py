@@ -702,6 +702,15 @@ def test_an_abandoned_stage_of_a_steady_batch_is_staged_again(monkeypatch):
     assert not any(dst is buffers.slots for dst in copies)
 
 
+def test_a_changed_repeat_count_rebuilds_the_resident_plan():
+    live, _, planner = _setup({1: 3})
+    staged = _captured_step(live, planner, [1], slot=0, bs=1, preplan=True, run=False, repeats=2)
+    staged.ctx.repeats = 1
+    _replay(live, planner, staged)
+    assert staged.ctx.resident_plan.repeats == 1
+    _assert_row(planner, live, 1)
+
+
 def test_a_promoted_preplan_reuses_its_stage():
     live, ref, planner = _setup({1: 3})
     del ref

@@ -52,7 +52,6 @@ def _use_decode_kernel() -> bool:
     return current_platform.is_rocm()
 
 
-
 @triton.jit(do_not_specialize_on_alignment=["num_cache_lines"])
 def _causal_conv1d_fwd_kernel(  # continuous batching
     # Pointers to matrices
@@ -1204,7 +1203,7 @@ def _causal_conv1d_decode_kernel(
     tl.store(x_ptrs, acc, mask=mask)
 
 
-def decode_kernel_fits(
+def _decode_kernel_fits(
     x: torch.Tensor,
     conv_state: torch.Tensor,
     weight: torch.Tensor,
@@ -1234,7 +1233,7 @@ def _causal_conv1d_decode(
     """Private single-token width-4 ROCm decode launcher for ``causal_conv1d_update``.
 
     Callers must normalize ``activation``, handle CPU operands, and verify
-    ``null_block_id is not None`` and ``decode_kernel_fits(...)`` first.
+    ``null_block_id is not None`` and ``_decode_kernel_fits(...)`` first.
     """
     rows, dim = x.shape
     block_n = 256
@@ -1338,7 +1337,7 @@ def causal_conv1d_update(
         and block_idx_last_scheduled_token is None
         and initial_state_idx is None
         and null_block_id is not None
-        and decode_kernel_fits(x, conv_state, weight, conv_state_indices)
+        and _decode_kernel_fits(x, conv_state, weight, conv_state_indices)
     ):
         return _causal_conv1d_decode(
             x,

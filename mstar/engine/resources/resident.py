@@ -164,8 +164,8 @@ def swap_columns(
         if live_slots.numel():
             cells_a = live_slots * stride + col_a
             cells_b = live_slots * stride + col_b
-            vals_a = store.index_select(0, cells_a).clone()
-            vals_b = store.index_select(0, cells_b).clone()
+            vals_a = store.index_select(0, cells_a)
+            vals_b = store.index_select(0, cells_b)
             store.index_copy_(0, cells_a, vals_b)
             store.index_copy_(0, cells_b, vals_a)
 
@@ -298,6 +298,8 @@ class CapturedResidentStep:
     host_planned: bool = False
     # KV pools whose attention builds its page arrays in the graph: the host plans their lengths only
     lengths_only: set[str] = field(default_factory=set)
+    # A reader needing actual host pages takes precedence over a sibling needing only lengths.
+    host_pages: set[str] = field(default_factory=set)
 
 
 def _step_segments(step: SubmoduleStep) -> list:
@@ -352,6 +354,8 @@ class ResidentPlanner:
         # (bucket, pool) whose attention reads its pages off the tables: the
         # pool's KV plan hands it host lengths and no page indices
         self.lengths_only: set[tuple[BucketKey, str]] = set()
+        # Each host-planned bucket and the pools whose readers also need page indices.
+        self._host_pages: dict[BucketKey, set[str]] = {}
 
         self._lock = threading.Lock()
         # rid -> slot. Handle-keyed: `release` purges it.
@@ -551,7 +555,9 @@ class ResidentPlanner:
         staged = self._staged
         if staged is not None:
             self._staged = None
-            if not ctx.is_preplan and staged.key == key and staged.commits == self._commits:
+            # Replay count determines reservations and the parity of recurrent slot swaps.
+            if (not ctx.is_preplan and staged.key == key and staged.repeats == ctx.repeats
+                    and staged.commits == self._commits):
                 ctx.resident_plan = staged
                 return
             # the step it was for never ran, or something ran first
@@ -800,9 +806,16 @@ class ResidentPlanner:
             scatter_cells(self._store, step.buffers.cells)
         for resource in self._owners:
             resource.resident_gather(step)
-        if step.reads_tables and not step.host_planned:
+        # These two shortcuts are keyed by bucket, so a host reader on any slot wins.
+        if step.host_planned:
+            self._host_pages.setdefault(step.bucket, set()).update(step.host_pages)
+            self.host_plan_free.discard(step.bucket)
+            self.lengths_only.difference_update((step.bucket, pool) for pool in step.host_pages)
+        elif step.reads_tables and step.bucket not in self._host_pages:
             self.host_plan_free.add(step.bucket)
-        self.lengths_only.update((step.bucket, pool) for pool in step.lengths_only)
+        for pool in step.lengths_only:
+            if pool not in self._host_pages.get(step.bucket, ()):
+                self.lengths_only.add((step.bucket, pool))
 
     def commit_in_graph(self, step: CapturedResidentStep) -> None:
         for resource in self._owners:

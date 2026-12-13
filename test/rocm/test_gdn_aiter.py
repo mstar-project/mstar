@@ -527,15 +527,9 @@ def test_a_split_walks_mixed_step_matches_the_reference(bucket):
 
 
 def test_twin_slots_decode_matches_in_place_over_multiple_steps():
-    """Twin-slot FlyDSL decode + causal_conv1d_update matches in-place decode over
-    multiple steps (including conv state and recurrent state parity), and
-    resident_gather/resident_commit swap slots on GPU inside a captured graph."""
-    from mstar.engine.resources.resident import (
-        CapturedResidentStep,
-        ResidentPlanner,
-        ResidentStream,
-        ResidentWrites,
-    )
+    """Host and captured twin-slot GDN decode must match in-place output and state bit-for-bit."""
+    from mstar.engine.resources.resident import TRASH_SLOT, ResidentPlanner
+    from mstar.engine.resources.step import SubmoduleStep
 
     pool_in, mgr_in = build()
     pool_tw, mgr_tw = build(twin_slots=True)
@@ -565,47 +559,59 @@ def test_twin_slots_decode_matches_in_place_over_multiple_steps():
         pool_in.commit(rs_i, cx_i)
         pool_tw.commit(rs_t, cx_t)
 
-    # Verify resident GPU swap_columns inside a HIP graph keeps read/write twins alternating
-    planner = ResidentPlanner("node", ("decode",), {"gdn_state": pool_tw}, device=DEV, max_bs=len(rows))
-    bucket = BucketKey("decode", bs=len(rows), num_tokens=len(rows))
+    # Capture one more row than we replay so every replay has a trash slot.
+    bs = len(rows) + 1
+    planner = ResidentPlanner("node", ("decode",), {POOL: pool_tw}, device=DEV, max_bs=bs)
+    bucket = BucketKey("decode", bs=bs, num_tokens=bs)
     lease = SlotLease(slot=0, bucket=bucket)
-    dummy = [f"__cg_{i}" for i in range(len(rows))]
-    for d in dummy:
-        pool_tw.ingest_request(d)
-    plan_step(pool_tw, mgr_tw, [(d, 1) for d in dummy], walk="decode", lease=lease, capture=True)
-    writes = ResidentWrites(streams={"gdn_state": ResidentStream("main", reads=False, span=1)})
-    stride = pool_tw._resident_table.stride
-    for i, r in enumerate(rows, start=1):
-        row = [0] * stride
-        pool_tw.resident_row(r, i, row, writes)
-        planner.store[i * stride : (i + 1) * stride] = torch.tensor(row, dtype=torch.int32, device=DEV)
+    warmup, _ = plan_step(
+        pool_tw, mgr_tw, [(f"__cg_{i}", 1) for i in range(bs)], walk="decode", lease=lease, capture=True,
+    )
+    capture = planner.capture_step(bucket, 0, SubmoduleStep(steps={POOL: warmup}))
+    buf = inputs(bs, seed=99)
 
-    cap_step = CapturedResidentStep(
-        bucket=bucket, slot=0, slots=torch.arange(1, 1 + len(rows), dtype=torch.int32, device=DEV),
-        buffers=None, store=planner.store,
-        streams={"gdn_state": ResidentStream("main", reads=False, span=1)},
-    )
-    dx_res = inputs(len(rows), seed=99)
-    # Warm up Triton resident gather/swap kernels on TRASH slots before graph capture
-    warm_step = CapturedResidentStep(
-        bucket=bucket, slot=0, slots=torch.zeros(len(rows), dtype=torch.int32, device=DEV),
-        buffers=None, store=planner.store,
-        streams={"gdn_state": ResidentStream("main", reads=False, span=1)},
-    )
-    pool_tw.resident_gather(warm_step)
-    run(mgr_tw, pool_tw, dx_res, w)
-    pool_tw.resident_commit(warm_step)
+    def body():
+        with planner.recording(capture):
+            return run(mgr_tw, pool_tw, buf, w)
+
+    body()  # warm up gather and swap on trash slots
     torch.cuda.synchronize()
-    # Capture gather -> forward -> resident_commit in one HIP graph
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        pool_tw.resident_gather(cap_step)
-        out_graph = run(mgr_tw, pool_tw, dx_res, w)
-        pool_tw.resident_commit(cap_step)
-    graph.replay()
-    torch.cuda.synchronize()
-    # Replay matches in-place step bit-for-bit and swapped the GPU table columns
-    rs_i, cx_i = plan_step(pool_in, mgr_in, [(r, 1) for r in rows], walk="decode")
-    oi_ref = run(mgr_in, pool_in, dx_res, w)
-    torch.cuda.synchronize()
-    assert torch.equal(out_graph, oi_ref)
+        out_graph = body()
+
+    # Both columns of the normal trash row are zero. A different, unused
+    # destination makes an accidental swap visible without reading a real slot.
+    read_col, write_col = pool_tw._resident_table.col, pool_tw._resident_twin_table.col
+    table = planner.store.view(-1, pool_tw._resident_table.stride)
+    table[TRASH_SLOT, write_col] = pool_tw._free[-1]
+    trash = table[TRASH_SLOT].clone()
+    step = RecurrentStep(segments=tuple(Segment(r, "main", 1) for r in rows))
+    sub_step = SubmoduleStep(steps={POOL: step})
+    for i in range(3):
+        ctx = StepContext(
+            request_ids=rows, graph_walk="decode", slot=0, capture=False, slot_lease=lease, resident=planner,
+        )
+        assert pool_tw.admit(step, ctx).ok
+        planner.plan(sub_step, ctx)
+        planner.flush(ctx.resident_plan)
+        slots = ctx.resident_plan.slots
+        read = slots_of(pool_tw, rows)
+        write = [pool_tw._slots[r]["main"].twin for r in rows]
+        dx = inputs(len(rows), seed=100 + i)
+        for name, value in dx.items():
+            buf[name][:len(rows)].copy_(value)
+        graph.replay()
+        pool_tw.commit(step, ctx)
+        planner.commit(sub_step, ctx)
+        rs_i, cx_i = plan_step(pool_in, mgr_in, [(r, 1) for r in rows], walk="decode")
+        ref = run(mgr_in, pool_in, dx, w)
+        pool_in.commit(rs_i, cx_i)
+        torch.cuda.synchronize()
+        assert torch.equal(out_graph[:len(rows)], ref)
+        assert torch.equal(pool_tw.block("state", 0)[write], pool_in.block("state", 0)[slots_of(pool_in, rows)])
+        assert slots_of(pool_tw, rows) == write
+        assert [pool_tw._slots[r]["main"].twin for r in rows] == read
+        assert table[slots, read_col].tolist() == write
+        assert table[slots, write_col].tolist() == read
+        assert torch.equal(table[TRASH_SLOT], trash)

@@ -60,6 +60,15 @@ export const modelCards = [
     outputs: ["text"],
   },
   {
+    name: "Inkling 2 Mini",
+    vendor: "Thinking Machines",
+    logo: "https://cdn-avatars.huggingface.co/v1/production/uploads/680a76de1b8d08640089fab0/r60-JyW_pv4llgjEyDYj9.png",
+    href: "/models/inkling2",
+    blurb: "A looped mixture-of-experts text model on one GPU.",
+    inputs: ["text"],
+    outputs: ["text"],
+  },
+  {
     name: "GLM-5.2 and GLM-5.3-Flash",
     vendor: "Z.ai",
     logo: "https://cdn-avatars.huggingface.co/v1/production/uploads/62dc173789b4cf157d36ebee/i_pxzM2ZDo3Ub-BEgIkE9.png",
