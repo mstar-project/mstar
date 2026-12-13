@@ -211,9 +211,9 @@ Mooncake doesn't authenticate its peers, and each worker picks its ports at star
 
 <a id="restarts-and-the-compile-cache"></a>
 
-## Choose the HTTP frontend {#frontends}
+## HTTP server {#frontends}
 
-M\* starts its Rust HTTP server, `mstar-server`, once the workers are set up and warmed up. The Linux wheel installs it into your environment's scripts directory. In a source checkout, if the binary is missing or out of date, the error prints the command to build it. `--rust-frontend-bin` points at a build of your own, and `--python-frontend` starts the old FastAPI frontend, which is deprecated. Restarts are faster if you [keep compiled kernels](/cold-start#compile-cache) between runs. See the [CLI options](/reference/cli#serve) for the rest.
+M\* starts its Rust HTTP server, `mstar-server`, once the workers are set up and warmed up. The Linux wheel installs it into your environment's scripts directory. In a source checkout, if the binary is missing or out of date, the error prints the command to build it. `--rust-frontend-bin` points at a build of your own. Restarts are faster if you [keep compiled kernels](/cold-start#compile-cache) between runs. See the [CLI options](/reference/cli#serve) for the rest.
 
 <a id="serving-metrics"></a>
 

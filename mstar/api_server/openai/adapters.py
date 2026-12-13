@@ -31,7 +31,7 @@ import ssl
 import urllib.error
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from mstar.api_server import media_io
 from mstar.api_server.openai import glm_chat, inkling_chat
@@ -53,7 +53,6 @@ if TYPE_CHECKING:  # for type checkers / IDEs only (annotations are lazy via __f
         TranscriptionRequest,
         VideoGenerationRequest,
     )
-    from mstar.api_server.openai.reply import OutputParser
 
 
 @dataclass
@@ -421,7 +420,7 @@ class OpenAIAdapter:
     # continue a hypothesis it is handed (see ``realtime_step_request``).
     supports_realtime_transcription: bool = False
 
-    # ``/v1/audio/speech`` sentence chunking (``serving_speech``): inputs of at
+    # ``/v1/audio/speech`` sentence chunking: inputs of at
     # least ``speech_chunk_min_chars`` characters are split into sentence
     # groups of about ``speech_chunk_max_chars`` and synthesized as ordered
     # sub-requests. ``None`` keeps the whole text in one request unless the
@@ -447,7 +446,7 @@ class OpenAIAdapter:
         # emits text, whereas BAGEL chat is text-only.
         raise NotImplementedError("chat is not supported by this model")
 
-    def make_output_parser(self, req: ChatCompletionRequest) -> OutputParser | None:  # noqa: ARG002
+    def make_output_parser(self, req: ChatCompletionRequest) -> Any:  # noqa: ARG002
         """A parser for a chat reply with structure inside its text (reasoning,
         tool calls), or None to return the text as ``content``."""
         return None
@@ -771,9 +770,9 @@ class Qwen3TTSAdapter(OpenAIAdapter):
     ``temperature`` / ``top_p`` / ``seed`` map onto the Talker sampler.
     ``speed`` is not a Qwen3-TTS control and is reported as ignored.
 
-    Inputs of 600+ characters are synthesized as ordered sentence chunks
-    (``serving_speech``): each Talker request stays near the lengths the
-    model was trained on and the chunks batch like independent requests.
+    Inputs of 600+ characters are synthesized as ordered sentence chunks:
+    each Talker request stays near the lengths the model was trained on
+    and the chunks batch like independent requests.
     Benchmark sentences (5-40 words) never reach the threshold.
     """
 

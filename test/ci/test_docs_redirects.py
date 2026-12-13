@@ -188,7 +188,8 @@ class RedirectTests(unittest.TestCase):
                 if target not in pages:
                     self.assertIn(f"/{page}", redirects, "the page is gone and docs.json does not redirect it")
                     link = urlsplit(redirects[f"/{page}"])
-                    target, anchor = guide_file(link.path).resolve(), link.fragment
+                    # a browser keeps the old fragment through a redirect that names none
+                    target, anchor = guide_file(link.path).resolve(), link.fragment or anchor
                     self.assertIn(target, pages, "the redirect's destination page does not exist")
                 if anchor:
                     self.assertIn(anchor, mdx_anchors(target), f"no ID {anchor} on {target.relative_to(SITE)}")

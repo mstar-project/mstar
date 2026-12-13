@@ -9,7 +9,7 @@ Turn metrics on and query them as [Monitor a deployment](/metrics) shows. Open a
 <a id="requests"></a>
 <Accordion title="Requests">
 `mstar_requests_total{model_name, output_modalities, outcome}` <br />
-Counter. Requests that left the API server. Outcomes are `success`, `error`, `abort` and `timeout`. An unread result discarded after its client disconnects is an abort. So is a request that runs past `--timeout` under `mstar-server`, the default frontend, because the frontend cancels it. `timeout` counts the requests the API server times out itself: a live call that gets no input for `--timeout` seconds, and any request under `--python-frontend`. A chat reply the API server ends itself, at a stop string or at the one tool call `parallel_tool_calls: false` or a named `tool_choice` allows, is a `success`.
+Counter. Requests that left the API server. Outcomes are `success`, `error`, `abort` and `timeout`. An unread result discarded after its client disconnects is an abort. So is a request that runs past `--timeout` at `mstar-server`, because the frontend cancels it. `timeout` counts the requests the API server times out itself, such as a live call that gets no input for `--timeout` seconds. A chat reply the API server ends itself, at a stop string or at the one tool call `parallel_tool_calls: false` or a named `tool_choice` allows, is a `success`.
 
 `mstar_requests_in_flight{model_name}` <br />
 Gauge. Requests submitted and still held by the API server at scrape time.
@@ -72,10 +72,10 @@ Gauge. Submitted requests still waiting for the data worker. Excludes requests a
 
 <a id="http-refusals"></a>
 <Accordion title="HTTP refusals">
-Exported by the API server, counted by whichever frontend serves the deployment.
+Exported by the API server, counted by `mstar-server`.
 
 `mstar_http_refusals_total{model_name, route, status}` <br />
-Counter. HTTP requests the frontend answered with an error without submitting them to the API server: `401` (missing or wrong API key), `413` (body over `MSTAR_MAX_BODY_MB`), `422` (body that fails validation), `400` (a bad form field or request), `409` (a `request_id` in flight), `404` (unknown route, or a model without the endpoint), `405` (wrong method), and `503` when the Rust frontend's `MSTAR_MAX_CONCURRENT_REQUESTS` cap turns a request away. WebSocket handshakes are not counted. Unless `--python-frontend` is set, the values are the totals `mstar-server` sent with the latest `/metrics` request.
+Counter. HTTP requests the frontend answered with an error without submitting them to the API server: `401` (missing or wrong API key), `413` (body over `MSTAR_MAX_BODY_MB`), `422` (body that fails validation), `400` (a bad form field or request), `409` (a `request_id` in flight), `404` (unknown route, or a model without the endpoint), `405` (wrong method), and `503` when `mstar-server`'s `MSTAR_MAX_CONCURRENT_REQUESTS` cap turns a request away. WebSocket handshakes are not counted. The values are the totals `mstar-server` sent with the latest `/metrics` request.
 </Accordion>
 
 <a id="conductor"></a>

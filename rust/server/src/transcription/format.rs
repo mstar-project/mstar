@@ -1,6 +1,6 @@
 //! A transcription's windows stitched into one transcript (`merge_windows`), and
-//! the response formats and stream events of `transcription_driver.py` and
-//! `serving_transcriptions.py`.
+//! its response formats and stream events (`transcription_driver.py` builds the
+//! `json` and `verbose_json` bodies the same way).
 
 use axum::response::{IntoResponse, Response};
 use axum::Json;

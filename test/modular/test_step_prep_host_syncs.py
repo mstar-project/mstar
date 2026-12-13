@@ -514,7 +514,7 @@ def _cosmos3_stepper(walk, loop, band, extra, rows, steps, device, wrap=lambda s
             fwds[rid].dynamic_loop_iter_counts[loop] = k
             prepared.append(sub.prepare_inputs(walk, fwds[rid], carried[rid]))
         engine_inputs = SimpleNamespace(
-            request_ids=rids, per_request_info=fwds, per_request_states=None, resources={},
+            request_ids=rids, per_request_info=fwds, resources={},
             step=None, captured=False,
         )
         stacked = sub.preprocess(walk, engine_inputs, prepared)

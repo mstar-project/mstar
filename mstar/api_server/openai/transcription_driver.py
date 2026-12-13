@@ -1,8 +1,8 @@
-"""Transcribes an upload for ``/v1/audio/transcriptions``, without FastAPI.
+"""Transcribes an upload for ``/v1/audio/transcriptions`` behind the Dynamo worker.
 
-The Python frontend's route (``serving_transcriptions``) and the Dynamo
-integration's transcription bridge both hand an upload and its validated
-:class:`TranscriptionRequest` here. The adapter turns them into a
+The Dynamo integration's transcription bridge hands an upload and its
+validated :class:`TranscriptionRequest` here, and the Rust frontend's planner
+hook shares :func:`check_planned`. The adapter turns them into a
 ``submit_request`` and, once the text stream is in, lifts the model's control
 tokens (language, timestamps) into a :class:`Transcript`. A refusal is an
 :class:`~mstar.api_server.errors.APIError` carrying its HTTP status.

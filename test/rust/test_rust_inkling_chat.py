@@ -1,27 +1,22 @@
 """Inkling 2 chat on mstar-server (``InklingChat``, rust/server/src/adapters/inkling.rs).
 
-Each chat goes to both frontends over HTTP, as test_rust_glm_chat.py sends GLM's: a chat reaches the backend as
-the Python route submits it (the messages, tools and a forced call's opening), or is refused alike, status and
-body; and the reply comes back as the Python route writes it, split into reasoning, content and tool calls,
-whole and streamed, event by event, in every chunking of the model's bytes. Skipped unless the ``mstar_rust``
-extension is installed and the server binary is built."""
+Each chat goes to mstar-server over HTTP and the real bridge, as test_rust_glm_chat.py sends GLM's. A chat
+reaches the backend as ``InklingChatAdapter`` builds it (the messages, tools and a forced call's opening), or is
+refused with its 400 in OpenAI's error envelope. The reply comes back split into reasoning, content and tool
+calls, whole and streamed, in every chunking of the model's bytes. Skipped unless the ``mstar_rust`` extension
+is installed and the server binary is built."""
+import json
+
 import pytest
 
 pytest.importorskip("mstar_rust")
 
 from test_rust_frontend import BINARY, _model_stack
-from test_rust_glm_chat import (
-    CHUNKINGS,
-    TIME,
-    WEATHER,
-    _GlmStub,
-    _pieces,
-    _python_answer,
-    _python_submission,
-    _rust_reply,
-    _submission,
-)
-from test_rust_openai_adapters import _normalized, _post
+from test_rust_glm_chat import CHUNKINGS, SERVED, TIME, WEATHER, _folded, _GlmStub, _pieces, _rust_reply, _submission
+from test_rust_openai_adapters import _post, _python_request
+
+from mstar.api_server.openai.adapters import ADAPTER_REGISTRY, ChatLimits
+from mstar.utils.client_errors import scrub_paths
 
 pytestmark = pytest.mark.skipif(BINARY is None, reason="mstar-server binary not built")
 
@@ -83,23 +78,28 @@ def server():
 
 
 @pytest.mark.parametrize("case", sorted(CASES))
-def test_an_inkling_chat_reaches_the_backend_as_the_python_route_submits_it(case, server):
+def test_an_inkling_chat_reaches_the_backend_as_the_adapter_builds_it(case, server, tmp_path):
+    """Refused with ``InklingChatAdapter``'s 400 (paths scrubbed) in OpenAI's error envelope, or submitted as
+    ``InklingChatAdapter`` builds it."""
     pytest.importorskip("pydantic")
     body = CASES[case]
-    py = _python_answer("/v1/chat/completions", body, [b"ok"], "stop")
+    try:
+        want = ADAPTER_REGISTRY[MODEL].chat_to_request(_python_request(body), tmp_path, ChatLimits.of(SERVED))
+        refusal = None
+    except ValueError as e:
+        want, refusal = None, scrub_paths(str(e))
     port, _upload, stub = server
     before = len(stub.submitted)
     status, data = _post(port, "/v1/chat/completions", body, timeout=30)
-    if py.status != 200:
-        import json
-
-        assert (status, json.loads(data)) == (py.status, json.loads(py.data))
-        assert len(stub.submitted) == before and not py.submitted
+    if refusal is not None:
+        assert (status, json.loads(data)) == (
+            400, {"error": {"message": refusal, "type": "invalid_request_error", "code": 400}})
+        assert len(stub.submitted) == before
         return
     assert status == 200, data
     sub = stub.submitted[-1]
-    assert _submission(sub["text"], sub["in"], sub["out"], sub["mk"], sub["parts"]) == \
-        _python_submission(py.submitted[-1])
+    assert _submission(sub["text"], sub["in"], sub["out"], sub["mk"], sub["parts"]) == _submission(
+        want.text, want.input_modalities, want.output_modalities, want.model_kwargs, want.prompt_parts)
 
 
 REPLY_CASES = {
@@ -135,11 +135,36 @@ REPLY_CASES = {
     "spaces-before-the-arguments": ({"tools": [WEATHER]}, f'{M}get_weather{CALL}{{"name":"get_weather","args":'
                                     f'  \n {{"city":"Rome"}} }}{END}', "stop", False),
 }
+_ROME = {"name": "get_weather", "arguments": '{"city":"Rome"}'}
+_OSLO = {"name": "get_weather", "arguments": '{"city":"Oslo"}'}
+# name: (reasoning_content, content, tool_calls, finish_reason)
+REPLY_EXPECTED = {
+    "reasoning-then-text": ("Two plus two.", "It is 4.", [], "stop"),
+    "tool-call": ("Need weather.", "", [{"name": "get_weather", "arguments": '{"city":"Paris"}'}], "tool_calls"),
+    "two-calls-then-text": ("", "Done.", [{"name": "get_weather", "arguments": '{"city":"Paris","days":3}'},
+                                          {"name": "get_time", "arguments": "{}"}], "tool_calls"),
+    "forced-one": ("", "", [_OSLO], "tool_calls"),
+    "forced-named": ("", "", [_OSLO], "tool_calls"),
+    "parallel-off": ("", "", [_ROME], "tool_calls"),
+    "cut-inside-a-call": ("", "", [{"name": "get_weather", "arguments": '{"city":"Pa'}], "length"),
+    "tool-error-and-raw-call": ("", "boomdo it", [], "stop"),
+    "text-after-the-arguments": ("", "", [{"name": "get_weather", "arguments": '{"city":"Pa}ris","n":[1,{"a":2}]}'}],
+                                 "tool_calls"),
+    "forced-then-text": ("", "", [_OSLO], "tool_calls"),
+    "headerless": ("", "just text, é and 中文", [], "stop"),
+    "header-without-kind": ("", "hello", [], "stop"),
+    "past-end-sampling": ("", "himore", [_ROME], "tool_calls"),
+    "none-drops-calls": ("", "visible", [], "stop"),
+    "spaces-before-the-arguments": ("", "", [_ROME], "tool_calls"),
+}
 
 
 @pytest.mark.parametrize("case", sorted(REPLY_CASES))
-def test_both_frontends_split_an_inkling_reply_alike(case):
+def test_mstar_server_splits_an_inkling_reply(case):
+    """Each reply splits into the expected reasoning, content, tool calls and finish_reason, whole and streamed,
+    in every chunking of the model's bytes."""
     fields, reply, finish, ends_early = REPLY_CASES[case]
+    reasoning, content, calls, want_finish = REPLY_EXPECTED[case]
     body = _chat(**fields)
     stub = _GlmStub()
     stub.finish, stub.ends_early = finish, ends_early
@@ -148,8 +173,19 @@ def test_both_frontends_split_an_inkling_reply_alike(case):
             stub.reply = _pieces(reply, size)
             for stream in (False, True):
                 answer, outcomes = _rust_reply(port, stub, body, stream)
-                for batch in (1, 2) if stream else (1,):
-                    py = _python_answer("/v1/chat/completions", {**body, "stream": stream}, stub.reply, finish,
-                                        batch=batch)
-                    assert (answer, outcomes) == (_normalized(py.status, py.data, stream), py.outcomes), (
-                        chunking, stream, batch)
+                assert outcomes == (["success"] if ends_early else []), (chunking, stream)
+                status, payload = answer
+                assert status == 200, (chunking, stream, payload)
+                if stream:
+                    assert _folded(answer)[1] == {"reasoning_content": reasoning, "content": content,
+                                                  "tool_calls": calls, "finish_reason": want_finish,
+                                                  "tail": ["[DONE]"]}, chunking
+                    continue
+                choice = payload["choices"][0]
+                msg = choice["message"]
+                assert msg.get("reasoning_content", "") == reasoning, chunking
+                assert ("reasoning_content" in msg) == bool(reasoning), chunking
+                assert msg["content"] == (None if not content and calls else content), chunking
+                assert [c["function"] for c in msg.get("tool_calls", [])] == calls, chunking
+                assert ("tool_calls" in msg) == bool(calls), chunking
+                assert choice["finish_reason"] == want_finish, chunking

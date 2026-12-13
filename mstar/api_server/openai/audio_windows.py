@@ -51,6 +51,7 @@ def audio_duration_seconds(path: str) -> float | None:
 @dataclass
 class Window:
     """One engine request's worth of audio and where it sits in the upload."""
+
     path: str
     offset: float
     duration: float

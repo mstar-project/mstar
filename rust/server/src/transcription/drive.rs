@@ -1,7 +1,7 @@
 //! The long-form drivers of `transcription_driver.py`: the upload's windows
 //! on the engine, parallel (`_parallel`, `_tail`) or sequential
 //! (`_sequential`, openai-whisper's loop with its temperature fallback), each
-//! non-streamed (`run`) or streamed (`serving_transcriptions.py`'s `_stream`).
+//! non-streamed (`run`) or streamed.
 
 use std::collections::VecDeque;
 use std::convert::Infallible;

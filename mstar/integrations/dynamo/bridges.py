@@ -48,7 +48,7 @@ import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 
-from mstar.api_server.openai._util import check_inline_result
+from mstar.api_server.openai._util import check_inline_result, image_count
 from mstar.api_server.openai.adapters import (
     CHAT_ENVELOPE_KEYS,
     ChatLimits,
@@ -63,8 +63,7 @@ from mstar.api_server.openai.protocol import (
     TranscriptionRequest,
     VideoGenerationRequest,
 )
-from mstar.api_server.openai.serving_images import image_count
-from mstar.api_server.openai.serving_realtime import (
+from mstar.api_server.openai.realtime_events import (
     content_event,
     decode_base64,
     error_event,
@@ -193,9 +192,9 @@ class _BadRequestError(*_PUBLIC_400_BASES):
 def _refused_as_bad_request(statuses: tuple[int, ...] = (400,)):
     """A ``ValueError`` or ``TypeError`` is the client's: it is refused with its
     text, server paths cut to base names, as the native routes refuse one
-    (``exception_status_text``). So is an exception carrying one of ``statuses``
-    (an ``HTTPException`` or ``APIError``): ``submit_request`` raises a 400 for
-    an unknown LoRA adapter, and a transcription a 400 or 413."""
+    (``exception_status_text``). So is an ``APIError`` carrying one of
+    ``statuses``: ``submit_request`` raises a 400 for an unknown LoRA adapter,
+    and a transcription a 400 or 413."""
     try:
         yield
     except _BadRequestError:

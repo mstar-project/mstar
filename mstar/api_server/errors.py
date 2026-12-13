@@ -1,4 +1,4 @@
-"""A framework-free exception carrying an HTTP status."""
+"""Framework-free HTTP-status exception for the API server, conductor, and bridge."""
 
 from __future__ import annotations
 
@@ -9,8 +9,9 @@ from typing import Any
 class APIError(Exception):
     """Error carrying an HTTP status code and client-visible detail.
 
-    ``exception_status_text`` reads it as it reads FastAPI's ``HTTPException``,
-    so code that raises it answers clients without importing a web framework.
+    Raised by :class:`~mstar.api_server.entrypoint.APIServer`,
+    :class:`~mstar.api_server.lora_admin.LoraAdmin`, and the conductor's LoRA
+    and request admission paths so none of them depend on ``fastapi``.
     """
 
     def __init__(self, status_code: int, detail: Any = None) -> None:
