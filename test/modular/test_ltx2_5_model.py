@@ -428,6 +428,22 @@ def test_toy_dit_forward_shapes_and_row_independence():
     assert torch.isfinite(video).all() and torch.isfinite(audio).all()
 
 
+def test_dit_compile_budget_accounts_for_the_six_attention_arrays(monkeypatch):
+    from mstar.model.ltx2_5 import submodules
+
+    monkeypatch.setenv("MSTAR_RECOMPILE_LIMIT", "16")
+    limits = []
+    monkeypatch.setattr(
+        submodules, "compile_transformer_forward", lambda module, **kwargs: limits.append(kwargs["recompile_limit"]),
+    )
+    model = _make_model(capture_shapes=[[544, 960, 121, 24]])
+    LTXDenoiseSubmodule(
+        torch.nn.Identity(), model.config, loop_name=DENOISE_LOOP, compile_transformer=True,
+        capture_buckets=model.capture_buckets(), capture_batch_sizes=(1, 2, 4),
+    )
+    assert limits == [6 * 3 + 48]
+
+
 def test_vae_compile_shapes_are_independent_of_the_dit_captures():
     """The decoder warms the capture shapes by default, and vae_compile_shapes alone when
     given (the SP2 config warms the 1088x1920 decode it never captures)."""

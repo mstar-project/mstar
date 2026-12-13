@@ -27,7 +27,6 @@ from mstar.model.components.batched_rows import BatchedRows
 from mstar.model.components.diffusion.compile_utils import (
     ExactOps,
     compile_transformer_forward,
-    step_schedule_recompile_limit,
 )
 from mstar.model.components.diffusion.decode_utils import (
     VAE_MAX_DECODE_BATCH,
@@ -172,7 +171,7 @@ class KleinDenoiseSubmodule(DenoiseLoopSubmodule):
                 if module is not None:
                     compile_transformer_forward(
                         module, eager_rounding=compile_eager_rounding, exact_ops=compile_exact_ops,
-                        recompile_limit=step_schedule_recompile_limit(step_dtypes),
+                        recompile_limit=self.transformer_recompile_limit(),
                     )
 
     # hooks -----------------------------------------------------------------

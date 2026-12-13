@@ -24,10 +24,7 @@ from torch import nn
 from mstar.communication.tensors import NameToTensorList
 from mstar.conductor.request_info import CurrentForwardPassInfo
 from mstar.engine.accelerator_graph_config import geometric_batch_sizes
-from mstar.model.components.diffusion.compile_utils import (
-    compile_transformer_forward,
-    step_schedule_recompile_limit,
-)
+from mstar.model.components.diffusion.compile_utils import compile_transformer_forward
 from mstar.model.components.diffusion.decode_utils import (
     VAE_MAX_DECODE_BATCH,
     WarmedDecode,
@@ -143,7 +140,7 @@ class ZImageDenoiseSubmodule(DenoiseLoopSubmodule):
                 if module is not None:
                     compile_transformer_forward(
                         module, eager_rounding=compile_eager_rounding, exact_ops=compile_exact_ops,
-                        recompile_limit=step_schedule_recompile_limit(step_dtypes),
+                        recompile_limit=self.transformer_recompile_limit(),
                     )
 
     def bucket_key_for(self, fwd_info: CurrentForwardPassInfo) -> ZShape:

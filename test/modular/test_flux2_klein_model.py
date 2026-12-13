@@ -543,45 +543,43 @@ def test_eager_rounding_is_live_while_tracing_and_does_not_leak(monkeypatch, tor
     assert _make_model(compile_eager_rounding=False).compile_eager_rounding is False
 
 
-def test_the_recompile_limit_reaches_torch_compile_only_where_it_exists(monkeypatch):
-    """``torch.compile`` takes ``recompile_limit`` from 2.12. CI's 2.10 and the H200 boxes' 2.11 raised a
-    TypeError on the keyword, which took klein, Z-Image and LTX-2.5 down at load. Without a limit nothing is
-    passed; with one, it is passed where it exists and raises the process-wide limit where it doesn't."""
+def test_the_recompile_limit_uses_with_recompile_limit_without_passing_kwarg(monkeypatch):
+    """``compile_transformer_forward`` never passes ``recompile_limit`` to ``torch.compile`` (so torch
+    2.10/2.11 never raises TypeError and torch 2.12+ uses one mechanism instead of two): it wraps the
+    compiled forward with ``with_recompile_limit``, scoping both limits to calls without mutating
+    process-wide config."""
     import torch._dynamo.config as dynamo_config
 
     from mstar.model.components.diffusion.compile_utils import compile_transformer_forward
 
     calls = []
+    seen = []
 
     def old_compile(fn, *, fullgraph=False, dynamic=None, backend="inductor", mode=None, options=None,
                     disable=False):
         calls.append({"fullgraph": fullgraph, "dynamic": dynamic})
-        return fn
+
+        def wrapped(x):
+            seen.append((dynamo_config.recompile_limit, dynamo_config.accumulated_recompile_limit))
+            return fn(x)
+
+        return wrapped
 
     monkeypatch.setattr(torch, "compile", old_compile)
     module = torch.nn.Linear(2, 2)
-    compile_transformer_forward(module)
+    compile_transformer_forward(module, eager_rounding=False)
     assert calls[-1] == {"fullgraph": False, "dynamic": False}
-    before = dynamo_config.recompile_limit
+    before = (dynamo_config.recompile_limit, dynamo_config.accumulated_recompile_limit)
     # torch's own patch() restores by assignment. pytest's monkeypatch restores a module entry that is not in
     # __dict__ by deleting it, which torch's config module turns into a hidden key for the rest of the session.
-    with dynamo_config.patch(recompile_limit=8):
-        compile_transformer_forward(module, recompile_limit=96)
-        assert dynamo_config.recompile_limit == 96
-        compile_transformer_forward(module, recompile_limit=10)
-        assert dynamo_config.recompile_limit == 96, "the process-wide limit never falls"
-    assert dynamo_config.recompile_limit == before
-
-    def new_compile(fn, *, fullgraph=False, dynamic=None, backend="inductor", mode=None, options=None,
-                    disable=False, recompile_limit=None):
-        calls.append({"recompile_limit": recompile_limit})
-        return fn
-
-    monkeypatch.setattr(torch, "compile", new_compile)
-    compile_transformer_forward(module, recompile_limit=96)
-    assert calls[-1]["recompile_limit"] == 96
-    compile_transformer_forward(module)
-    assert calls[-1]["recompile_limit"] is None
+    with dynamo_config.patch(recompile_limit=8, accumulated_recompile_limit=256):
+        module = torch.nn.Linear(2, 2)
+        compile_transformer_forward(module, eager_rounding=False, recompile_limit=96)
+        assert dynamo_config.recompile_limit == 8, "compile time does not mutate the global limit"
+        module(torch.zeros(1, 2))
+        assert seen[-1] == (96, 256)
+        assert dynamo_config.recompile_limit == 8, "restored after the call"
+    assert (dynamo_config.recompile_limit, dynamo_config.accumulated_recompile_limit) == before
 
 
 def test_the_dit_recompile_limit_holds_on_an_executor_thread_started_after_warmup(monkeypatch):
@@ -617,6 +615,57 @@ def test_the_dit_recompile_limit_holds_on_an_executor_thread_started_after_warmu
         assert len(compiles) == 9
     finally:
         torch._dynamo.reset()
+
+
+def test_recompile_limit_above_256_raises_accumulated_limit_too(monkeypatch):
+    """Passing recompile_limit > 256 to torch.compile alone leaves accumulated_recompile_limit at
+    256; compile_transformer_forward raises both limits for the forward's calls via
+    with_recompile_limit, Klein shares the capture-plan sizing helper, and
+    step_schedule_recompile_limit stays available as a thin compatibility wrapper."""
+    import torch._dynamo.config as dynamo_config
+
+    from mstar.model.components.diffusion.compile_utils import (
+        compile_transformer_forward,
+        step_schedule_recompile_limit,
+    )
+    from mstar.model.components.quant_linear import StepDtypes
+    from mstar.model.flux2_klein.submodules import KleinDenoiseSubmodule
+
+    monkeypatch.delenv("MSTAR_RECOMPILE_LIMIT", raising=False)
+    model = _make_model(capture_sizes=[[1024, 1024]], capture_batch_sizes=list(range(1, 9)))
+    node = KleinDenoiseSubmodule(
+        None, model.config, loop_name=DENOISE_LOOP, compile_transformer=False,
+        capture_buckets=model.capture_buckets(), capture_batch_sizes=model.capture_batch_sizes,
+    )
+    assert node.transformer_recompile_limit() is None
+    sched = StepDtypes(("bf16", "fp8_rowwise"))
+    node_sched = KleinDenoiseSubmodule(
+        None, model.config, loop_name=DENOISE_LOOP, compile_transformer=False,
+        capture_buckets=model.capture_buckets(), capture_batch_sizes=model.capture_batch_sizes,
+        step_dtypes=sched,
+    )
+    assert node_sched.transformer_recompile_limit() == 168
+    assert step_schedule_recompile_limit(None) is None
+    assert step_schedule_recompile_limit(sched) == 168
+
+    seen = []
+
+    def fake_compile(fn, *, fullgraph=False, dynamic=None, backend="inductor", mode=None, options=None,
+                     disable=False):
+        def wrapped(x):
+            seen.append((dynamo_config.recompile_limit, dynamo_config.accumulated_recompile_limit))
+            return fn(x)
+        return wrapped
+
+    monkeypatch.setattr(torch, "compile", fake_compile)
+    module = torch.nn.Linear(2, 2)
+    with dynamo_config.patch(recompile_limit=84, accumulated_recompile_limit=256):
+        compile_transformer_forward(module, eager_rounding=False, recompile_limit=312)
+        module(torch.zeros(1, 2))
+        assert seen == [(312, 312)]
+        # restored after the call so other nodes are unaffected
+        assert dynamo_config.recompile_limit == 84
+        assert dynamo_config.accumulated_recompile_limit == 256
 
 
 def test_the_vae_decode_asks_for_its_own_rounding_instead_of_inheriting(monkeypatch, torch_flag):

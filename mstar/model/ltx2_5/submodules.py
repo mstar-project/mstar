@@ -234,7 +234,10 @@ class LTXDenoiseSubmodule(DenoiseLoopSubmodule):
             # Fuses the AdaLN modulation, norms, RoPE and gating chains (44% of an eager
             # step's kernel time at 544x960x121) around the GEMMs and attention; one static
             # graph per shape, which the captured graphs then record.
-            compile_transformer_forward(transformer, eager_rounding=compile_eager_rounding)
+            compile_transformer_forward(
+                transformer, eager_rounding=compile_eager_rounding,
+                recompile_limit=self.transformer_recompile_limit(),
+            )
         # the node's sequence shard, which brackets the DiT (`bind_state`)
         self.shard = None
 

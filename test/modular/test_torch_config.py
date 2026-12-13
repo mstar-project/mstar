@@ -36,6 +36,16 @@ def test_the_engine_threads_start_before_a_compiled_call_can_raise_the_limit():
         pool.shutdown()
 
 
+def test_a_high_frame_limit_does_not_hide_a_lower_accumulated_limit():
+    from mstar.engine import with_recompile_limit
+
+    config = torch._dynamo.config
+    with config.patch(recompile_limit=400, accumulated_recompile_limit=256):
+        wrapped = with_recompile_limit(lambda: (config.recompile_limit, config.accumulated_recompile_limit), 312)
+        assert wrapped() == (400, 312)
+        assert (config.recompile_limit, config.accumulated_recompile_limit) == (400, 256)
+
+
 def test_a_raised_recompile_limit_holds_inside_its_calls_only():
     from mstar.engine import with_recompile_limit
 
