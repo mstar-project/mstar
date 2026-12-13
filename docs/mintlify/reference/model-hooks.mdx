@@ -136,7 +136,9 @@ A row is one request’s contribution to a step. The worker selects the rows bef
 
 - `on_request_added(request_id: int, request_info: CurrentForwardPassInfo) → None`. Initialize worker-local state before the request runs its first step. Return no value.
 
-- `prepare_inputs(graph_walk: str, fwd_info: CurrentForwardPassInfo, inputs: NameToTensorList, **kwargs) → NodeInputs | None`. Prepare NodeInputs for one ready row. None declines the row. Declining a final stream chunk completes the node.
+- `prepare_inputs(graph_walk: str, fwd_info: CurrentForwardPassInfo, inputs: NameToTensorList, **kwargs) → NodeInputs | None`. Prepare NodeInputs for one ready row. None declines the row. Declining a final stream chunk completes the node, and so does an encoder's None when the language model has cached all its media.
+
+- `cached_media_end(fwd_info: CurrentForwardPassInfo, cached_prefix: int) → int`. For an encoder that can skip media the node reading its output has cached. Return the prompt position where the last item that ends within the first `cached_prefix` tokens ends, or 0 if none does. The engine gives the result to both nodes' `prepare_inputs` as `input_metadata.cached_media_end`, and the encoder encodes only what comes after it. The base implementation returns 0 and encodes everything.
 
 - `get_input_sequence_len(graph_walk: str, fwd_info: CurrentForwardPassInfo, inputs: NameToTensorList, **kwargs) → InputSeqLenInfo | None`. Return the row’s length from its input shapes, or None. For a chunkable walk this must match the full prepared input length.
 
