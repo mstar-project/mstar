@@ -1807,6 +1807,8 @@ def test_the_gather_limits_come_from_the_environment(tmp_path, monkeypatch, env,
     toks = [cons.tensor_store.get_tensor(il[0].uuid) for il in sent.values()]
     assert [t.item() for t in toks] == [7, 8, 9]
     assert (len({t.untyped_storage().data_ptr() for t in toks}) == 1) == gathered
+
+
 def test_segments_are_pinned_through_the_platform(monkeypatch):
     """hipHostRegister on ROCm, cudaHostRegister on CUDA: the arena only asks."""
     from mstar.communication import arena as arena_mod
@@ -1823,7 +1825,6 @@ def test_segments_are_pinned_through_the_platform(monkeypatch):
             return True
 
     monkeypatch.setattr(arena_mod, "current_platform", _Platform())
-    monkeypatch.setattr(arena_mod.torch.cuda, "is_available", lambda: True)
     assert arena_mod._pin(0x1000, 4096)
     assert arena_mod._unpin(0x1000)
     assert calls == [("register", 0x1000, 4096), ("unregister", 0x1000)]

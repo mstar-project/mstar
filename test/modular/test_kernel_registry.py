@@ -3,6 +3,7 @@ writes them (mstar/kernels, benchmark/kernels)."""
 
 from __future__ import annotations
 
+import itertools
 import json
 import math
 import re
@@ -283,36 +284,48 @@ def test_a_moe_gemm_row_launches_the_tiles_it_was_written_from():
     assert kernels._entry_tiles(entry) == ((), ((tuple(up.items()), tuple(down.items())),))
 
 
+@pytest.mark.parametrize("dropped", [(), ("kpack",)], ids=["torch>=2.12", "torch<2.12"])
 @pytest.mark.parametrize("m", [1, 64, 512, 4096])
-def test_the_moe_gemm_sweep_searches_amd_tiles_at_two_stages_and_their_hip_options(m, monkeypatch):
+def test_the_moe_gemm_sweep_searches_amd_tiles_at_two_stages_and_their_hip_options(m, dropped, monkeypatch):
     """On AMD GPUs the tiles run at two stages on one to eight warps, and each tile's HIP variants
     keep matrix_instr_nonkdim within its row and column blocks. Left to itself, the sweep searches
-    the space of the platform it runs on."""
+    the space of the platform it runs on. An option every launch drops isn't searched."""
     pytest.importorskip("triton")
     from benchmark.kernels.moe_gemm import AMD_OPTIONS, amd_variants, candidates
     from mstar import platforms
+    from mstar.utils.fused_moe import kernels
+
+    monkeypatch.setattr(kernels, "DROPPED_HIP_OPTIONS", dropped)
 
     amd = list(candidates(m, 8, amd=True))
     nvidia = list(candidates(m, 8, amd=False))
     assert amd and {c["num_stages"] for c in amd} == {2}
     assert {c["num_warps"] for c in amd} == {1, 2, 4, 8}
+    # NVIDIA's search is main's: four warps or eight, two to five stages at decode sizes, two to four above
     assert {c["num_warps"] for c in nvidia} == {4, 8}
+    assert {c["num_stages"] for c in nvidia} == ({2, 3, 4, 5} if m <= 128 else {2, 3, 4})
+    quick = list(candidates(m, 8, quick=True, amd=False))
+    assert quick and all(c["num_warps"] == 4 and c["num_stages"] > 2 for c in quick)
     # the platform is set here, so the test reads the same on an AMD GPU as on NVIDIA or CPU
     for platform, space in ((platforms.RocmPlatform(), amd), (platforms.CudaPlatform(), nvidia)):
         monkeypatch.setattr(platforms, "resolve_platform", lambda platform=platform: platform)
         assert list(candidates(m, 8)) == space
+    searched = [name for name in AMD_OPTIONS if name not in dropped]
     for cfg in amd[:: max(1, len(amd) // 20)]:
         variants = list(amd_variants(cfg))
-        assert variants and all(set(AMD_OPTIONS) <= set(v) and v.items() >= cfg.items() for v in variants)
-        assert all(v["matrix_instr_nonkdim"] <= min(cfg["BLOCK_SIZE_M"], cfg["BLOCK_SIZE_N"]) for v in variants)
+        assert variants and all(v.keys() == cfg.keys() | set(searched) and v.items() >= cfg.items() for v in variants)
+        nonk = [k for k in AMD_OPTIONS["matrix_instr_nonkdim"] if k <= min(cfg["BLOCK_SIZE_M"], cfg["BLOCK_SIZE_N"])]
+        assert sorted(tuple(v[name] for name in searched) for v in variants) == sorted(
+            itertools.product(*(nonk if name == "matrix_instr_nonkdim" else AMD_OPTIONS[name] for name in searched)))
 
 
-def test_on_amd_a_moe_gemm_row_takes_hip_options_timed_for_each_gemm(monkeypatch):
-    """On AMD GPUs the plain tiles only seed the HIP-option sweep: a row's gate/up and its down
-    each carry options that were timed for that GEMM, even when a plain tile is the fastest
-    down. Otherwise the down would inherit the gate/up's options, which nobody timed for it.
-    The GPU work is faked on CPU: a plain tile times fastest, then the variant with each GEMM's
-    own waves_per_eu (2 for gate/up, 0 for down)."""
+def test_on_amd_the_best_moe_gemm_candidate_takes_hip_options_timed_for_each_gemm(monkeypatch):
+    """On AMD GPUs the plain tiles only seed the HIP-option sweep: the best candidate's gate/up
+    and its down each carry options that were timed for that GEMM, even when a plain tile is the
+    fastest down. Otherwise the down would inherit the gate/up's options, which nobody timed for
+    it. Whether the best replaces what runs now is pick_row's call. The GPU work is faked on CPU:
+    a plain tile times fastest, then the variant with each GEMM's own waves_per_eu (2 for
+    gate/up, 0 for down)."""
     pytest.importorskip("triton")
     from benchmark.kernels import moe_gemm
     from mstar import platforms
@@ -341,7 +354,9 @@ def test_on_amd_a_moe_gemm_row_takes_hip_options_timed_for_each_gemm(monkeypatch
     result = sweep.run_bucket(512, None)
 
     up, down = sweep.tiles(result.best)
-    assert set(moe_gemm.AMD_OPTIONS) <= set(up) and set(moe_gemm.AMD_OPTIONS) <= set(down)
+    assert tuple(moe_gemm.AMD_OPTIONS) == moe_gemm.kernels.HIP_OPTIONS  # the options a launch carries
+    searched = set(moe_gemm.AMD_OPTIONS) - set(moe_gemm.kernels.DROPPED_HIP_OPTIONS)
+    assert searched <= set(up) and searched <= set(down)
     assert (up["waves_per_eu"], down["waves_per_eu"]) == (2, 0)
     assert up in timed["up"] and down in timed["down"]
 
@@ -505,15 +520,101 @@ def test_the_moe_decode_sweep_times_the_kernels_under_the_models_clamp(monkeypat
     assert pair.config["gate_up"] == tiles[0] and min(pair_us, grouped_us) == result.best_us
 
 
+MOE_SHAPE = {"E": 8, "N": 64, "K": 32, "top_k": 2}
+PREFILL_TILE = {"BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 32, "GROUP_SIZE_M": 8}
+FASTER_TILE = {**PREFILL_TILE, "BLOCK_SIZE_M": 32}
+
+
+@pytest.fixture
+def fake_moe_gemm_sweep(on_gpu, monkeypatch):
+    """benchmark.kernels.sweep.sweep over the real moe_gemm op on a GPU the sweep knows by ``name``:
+    what runs now is the "Test GPU" table's row (PREFILL_TILE without one), as on a GPU, and every
+    bucket's best candidate, FASTER_TILE, times twice as fast as it. At the ``failing`` buckets no
+    choice passes the reference check."""
+    pytest.importorskip("triton")
+    from benchmark.kernels import moe_gemm
+    from benchmark.kernels import sweep as sweep_mod
+
+    failing = set()
+
+    class Sweep(moe_gemm.MoeGemmSweep):
+        def __init__(self, shape, dtype, device, quick=False):
+            pass
+
+        def run_bucket(self, m, current):
+            current = current or Choice("triton", PREFILL_TILE)
+            if m in failing:
+                return sweep_mod.BucketResult(bucket=m, current=current, current_us=math.nan, default_us=math.nan,
+                                              best=None, best_us=math.nan)
+            return sweep_mod.BucketResult(bucket=m, current=current, current_us=2.0,
+                                          default_us=2.0, best=Choice("triton", FASTER_TILE), best_us=1.0)
+
+    monkeypatch.setattr(sweep_mod, "_sweeper", lambda op: Sweep)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+
+    def run(name="Test GPU", arch=False, fresh=False, buckets=(256, 512), fail=(), min_gain=0.02):
+        failing.clear()
+        failing.update(fail)
+        monkeypatch.setattr(sweep_mod, "device_key", lambda device: DeviceKey(name, "gfx942"))
+        return sweep_mod.sweep("moe_gemm", MOE_SHAPE, torch.bfloat16, list(buckets), quick=True, note=None,
+                               out_dir=on_gpu / "out", report=[], min_gain=min_gain, fresh=fresh, arch=arch)
+
+    return run, on_gpu / "out" / "moe_gemm"
+
+
+def _written(out):
+    path = out / "Test_GPU.json"
+    (entry,) = parse_table(json.loads(path.read_text()), "moe_gemm", str(path))
+    return entry, [(key, dict(c.config)) for key, c in entry.rows]
+
+
+def test_a_sweep_writes_nothing_when_no_choice_passes_at_a_bucket(fake_moe_gemm_sweep, on_gpu, capsys):
+    """Written, the rows around that bucket would take its counts, which nothing checked there."""
+    run, out = fake_moe_gemm_sweep
+    _write(on_gpu, "moe_gemm", "Test_GPU", _table("moe_gemm", _entry(shape=MOE_SHAPE, rows={
+        "256": {"impl": "triton", "config": PREFILL_TILE},
+        "*": {"impl": "triton", "config": PREFILL_TILE}})))
+    assert not run(buckets=(256, 512, 1024), fail={512})
+    assert "no choice passed the reference check at [512]" in capsys.readouterr().out
+    assert not out.exists()
+
+
+@pytest.mark.parametrize(("fresh", "min_gain", "flags"), [
+    (False, 0.02, " --buckets 256,512 --quick"),
+    (True, 0.02, " --buckets 256,512 --quick --fresh"),
+    (False, 0.05, " --buckets 256,512 --quick --min-gain 0.05"),
+])
+def test_the_recorded_command_names_the_flags_that_chose_its_rows(fake_moe_gemm_sweep, fresh, min_gain, flags):
+    """Re-running an entry's command must sweep it the way it was swept: a fresh one starts from
+    the built-in config again, and another --min-gain keeps other rows."""
+    run, out = fake_moe_gemm_sweep
+    assert run(fresh=fresh, min_gain=min_gain)
+    entry, rows = _written(out)
+    assert rows == [(None, FASTER_TILE)]
+    assert entry.provenance["harness"].endswith(flags)
+
+
+def test_the_sweep_files_no_table_under_libdrms_name_for_an_amd_gpu_it_cant_name(fake_moe_gemm_sweep):
+    """Every AMD GPU libdrm can't name would read it. The architecture's file is still written."""
+    from mstar.platforms.interface import AMD_UNNAMED
+
+    run, out = fake_moe_gemm_sweep
+    with pytest.raises(SystemExit, match="libdrm can't name this AMD GPU"):
+        run(AMD_UNNAMED)
+    assert not out.exists()
+    assert run(AMD_UNNAMED, arch=True)
+    assert [p.name for p in out.iterdir()] == ["gfx942.json"]
+
+
 # --- the shipped tables and the ops that read them ------------------------------------------
 
 MOE_ROW_KEYS = {"BLOCK_SIZE_M", "BLOCK_SIZE_N", "BLOCK_SIZE_K", "GROUP_SIZE_M"}
 
 
 @pytest.mark.parametrize("path", sorted(TABLE_DIR.glob("*/*.json")), ids=lambda p: f"{p.parent.name}/{p.name}")
-def test_shipped_tables_are_well_formed(path):
+def test_shipped_tables_are_well_formed(path, monkeypatch):
     """Every table in the package parses, is filed under its op, keys its entries by that op's
-    shape, ends each with a '*' row, and holds configs the op's kernels take."""
+    shape, ends each with a '*' row, and holds configs the op's kernels take on its GPUs."""
     op = registry.get_op(path.parent.name)
     entries = parse_table(json.loads(path.read_text()), op.name, str(path))
     assert entries
@@ -522,14 +623,23 @@ def test_shipped_tables_are_well_formed(path):
         op.check_rows(entry.rows, entry.source)
         assert file_stem(entry.provenance["device"]) == path.stem or entry.provenance.get("arch") == path.stem
         if op.name == "moe_gemm":
+            from mstar import platforms
             from mstar.utils.fused_moe import kernels
 
+            # an AMD table's HIP options load where its GPUs read it, on ROCm
+            vendor = platforms.RocmPlatform if path.stem.startswith(("AMD_", "gfx")) else platforms.CudaPlatform
+            monkeypatch.setattr(platforms, "resolve_platform", vendor)
             kernels._entry_tiles(entry)
             for _, choice in entry.rows:
                 assert MOE_ROW_KEYS <= set(choice.config)
                 down = choice.config.get("down", {})
                 assert "BLOCK_SIZE_M" not in down
                 assert all(type(v) is int for k, v in {**choice.config, **down}.items() if k != "down")
+                # nothing a launch would misread, and no MFMA wider than a GEMM's tile
+                up_keys, down_keys = set(choice.config) - {"down"}, set(down)
+                assert up_keys | down_keys <= MOE_ROW_KEYS | {"num_warps", "num_stages", *kernels.HIP_OPTIONS}
+                for gemm in (choice.config, {**choice.config, **down}):
+                    assert gemm.get("matrix_instr_nonkdim", 0) <= min(gemm["BLOCK_SIZE_M"], gemm["BLOCK_SIZE_N"])
         if op.name == "moe_decode":
             pytest.importorskip("triton")
             from mstar.utils.fused_moe import decode

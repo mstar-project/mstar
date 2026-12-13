@@ -83,10 +83,15 @@ class LinearAttnConfig:
     # and prompt rows on the prefill one (`GDNMixedWrapper`)
     splits: tuple[CombinedSplit, ...] = ()
 
-    # The largest prefill capture bucket, in tokens, a backend whose chunked
-    # prefill cannot be captured serves with its sequential kernel; larger
-    # buckets run eagerly. None takes the backend's own bound. A capture-safe
-    # chunked prefill (FlashInfer's) has no bound and ignores this.
+    # The largest prefill capture bucket, in tokens, of a backend whose
+    # captured prefill may be bounded (AITER's); larger buckets run eagerly.
+    # A set bound holds for both of AITER's captured kernels. None takes each
+    # kernel's default: for a bucket the chunked kernel serves, the longest
+    # bucket a step of a mixed step's walks replays (`splits`, up to the step
+    # budget) and never under 512, and 512 for one the sequential kernel
+    # serves or where no split is captured
+    # (`AiterGDNKernels.captured_prefill_bound`).
+    # FlashInfer's chunked prefill captures as is and ignores this.
     max_captured_prefill_tokens: int | None = None
 
 
@@ -164,29 +169,32 @@ class LinearAttnSpec(NodeResourceSpec):
                 "SP ranks, which write none: set prefix_slots to 0, turn prefix_cache_tp off, or store its KV by "
                 "position (context_parallel) with its sequence shard's exchange at auto, so its steps run copied"
             )
-        if shard.axis == 1 or shard.stripe_pool is not None:
-            how = "each row (axis 1)" if shard.axis == 1 else f"by KV {shard.stripe_pool!r}'s stored positions"
-            refusals.append(
-                f"{name} splits a step's rows into contiguous pieces, and node {node!r}'s shard splits {how}"
-            )
+        is_aiter_gdn = False
         if self.config.variant is LinearAttnVariant.GDN:
             from mstar.engine.resources.linear_attn.base import resolve_linear_attn_backend
 
             # from the torch build, as every process answers (`restore_refusal` too)
-            if resolve_linear_attn_backend(self.config.backend) is LinearAttnBackend.AITER:
-                # AITER's prefill raises on a non-contiguous initial_state when it updates it in place,
-                # and has no chunked kernel to hand state on with
-                refusals.append(
-                    f"{name} runs AITER's GDN kernels, which update the state pool in place only where it is "
-                    "contiguous (a Ulysses block of heads isn't) and have no chunked kernel to hand state on "
-                    f"with, so node {node!r} can't split its steps: run it on TP ranks alone, store its KV by "
-                    "position (context_parallel) with its sequence shard's exchange at auto, so its steps run "
-                    "copied, or run it on FlashInfer's GDN kernels (linear_attn.backend: flashinfer) where they "
-                    "exist"
-                )
-                return refusals
-        if (
-            self.split_exchange(pool, tp, sp) == "state_passing" and sp >= 3
+            is_aiter_gdn = resolve_linear_attn_backend(self.config.backend) is LinearAttnBackend.AITER
+        striped = shard.axis == 1 or shard.stripe_pool is not None
+        if striped:
+            how = "each row (axis 1)" if shard.axis == 1 else f"by KV {shard.stripe_pool!r}'s stored positions"
+            refusals.append(
+                f"{name} splits a step's rows into contiguous pieces, and node {node!r}'s shard splits {how}"
+            )
+        if is_aiter_gdn:
+            # AITER's prefill raises on a non-contiguous initial_state when it updates it in place,
+            # and has no chunked kernel to hand state on with
+            refusals.append(
+                f"{name} runs AITER's GDN kernels, which update the state pool in place only where it is "
+                "contiguous (a Ulysses block of heads isn't) and have no chunked kernel to hand state on "
+                f"with, so node {node!r} can't split its steps: run it on TP ranks alone, store its KV by "
+                "position (context_parallel) with its sequence shard's exchange at auto, so its steps run "
+                "copied, or run it on FlashInfer's GDN kernels (linear_attn.backend: flashinfer) where they "
+                "exist"
+            )
+        elif (
+            not striped
+            and self.split_exchange(pool, tp, sp) == "state_passing" and sp >= 3
             and self.config.variant is not LinearAttnVariant.MAMBA2
         ):
             dk, dv = _unsharded_head_dims(pool)

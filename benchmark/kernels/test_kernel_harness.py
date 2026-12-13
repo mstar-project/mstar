@@ -205,8 +205,10 @@ def test_offline_promote_with_unnamed_amd_gpu_does_not_probe_local_cuda(clock, t
     monkeypatch.setattr(
         torch.cuda, "current_device", lambda: (_ for _ in ()).throw(AssertionError("must not probe local GPU")),
     )
-    path = store.promote(unnamed, "scale", "triton", bucket="rows", root=tmp_path / "tables", per_product=True)
-    assert path == tmp_path / "tables" / "scale" / "AMD_Radeon_Graphics.json"
+    with pytest.raises(ValueError, match="libdrm can't name this AMD GPU"):
+        store.promote(unnamed, "scale", "triton", bucket="rows", root=tmp_path / "tables", per_product=True)
+    path = store.promote(unnamed, "scale", "triton", bucket="rows", root=tmp_path / "tables")
+    assert path == tmp_path / "tables" / "scale" / "gfx950.json"
     (entry,) = parse_table(json.loads(path.read_text()), "scale", str(path))
     assert entry.provenance["device"] == "AMD Radeon Graphics"
 
@@ -427,6 +429,18 @@ def fake_gpu(monkeypatch):
 
     yield use
     roofline_mod._gpu_facts.cache_clear()
+
+
+def test_device_facts_use_the_supplied_rocm_platform_on_a_cpu_host(fake_gpu):
+    fake_gpu(CpuPlatform(), multi_processor_count=304, total_memory=192 * 1024 ** 3)
+    platform = SimpleNamespace(
+        name="rocm", is_cuda=lambda: False, is_rocm=lambda: True, arch=lambda device: "gfx942",
+        device_name=lambda index: ("AMD Instinct MI300X", "AMD Instinct Mi325X VF")[index],
+    )
+    facts = device_facts(1, platform=platform)
+    assert (facts.name, facts.product, facts.hbm_gbps) == ("AMD Instinct MI325X", "mi325x", 6000.0)
+    assert device_facts(0, platform=platform).product == "mi300x"
+    assert device_facts(1, platform=platform) is facts
 
 
 def test_rocm_and_cuda_device_facts_read_properties_then_table(fake_gpu, monkeypatch):
