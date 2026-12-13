@@ -19,6 +19,7 @@ from mstar.engine.resources.dsa import paged, sparse_mla
 from mstar.engine.resources.dsa.config import INDEX_PLANES, DSAConfig, DSASpec, DSAStep
 from mstar.engine.resources.dsa.paged import DSAContext, attn_lens
 from mstar.engine.resources.step import BucketKey, StepContext
+from mstar.platforms import current_platform
 from mstar.utils.h2d import PinnedStager
 
 _MAIN = "main"
@@ -59,6 +60,11 @@ class DSAManager(Resource):
             raise ValueError(f"{spec.config.kv_cache} page_size={page}{pools} must be a power "
                              "of two")
         if info.device.type == "cuda":
+            if current_platform.is_rocm():
+                raise RuntimeError(
+                    f"DSA ({spec.resource_key!r}) is not supported on ROCm: "
+                    "FlashInfer sparse MLA kernels run on NVIDIA GPUs only"
+                )
             from mstar.engine.resources.attn.flashinfer_mla import _flashinfer_at_least
 
             # planned against the cache's pages, so the cache's dtype before the nodes'

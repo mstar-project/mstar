@@ -314,15 +314,26 @@ def single_query_rows(qo_indptr: np.ndarray) -> bool:
     )
 
 
-class _UnifiedPlans:
-    """Staging and the kernel call, shared by both AITER managers."""
+class AiterPlanImages:
+    """A shared buffer pool for AITER paged, cross and latent attention plans."""
 
     _device: torch.device
-    _dtype: torch.dtype
-    _scale: float
-    _cg_images: dict
-    _eager_images: dict
-    _stager: PinnedStager
+
+    def _init_images(self) -> None:
+        self._cg_images: dict[CGSlotKey, _PlanImage] = {}
+        self._eager_images: dict[EagerSlotKey, _PlanImage] = {}
+        self._stager = PinnedStager(torch.int32)
+        self._cg_kinds: dict[CGSlotKey, object] = {}
+
+    def _check_kind(self, lease: SlotLease, label: str, kind: object) -> None:
+        key = CGSlotKey(bucket=lease.bucket, slot=lease.slot, label=label)
+        first = self._cg_kinds.setdefault(key, kind)
+        if first != kind:
+            raise RuntimeError(
+                f"AITER attention: bucket {lease.bucket} label {label!r} was "
+                f"captured as {first} and is now planned as {kind}; the graph "
+                "would replay the wrong kernel"
+            )
 
     def _eager_image(self, label: str, slot: int, numel: int) -> _PlanImage:
         key = EagerSlotKey(label=label, slot=slot)
@@ -342,6 +353,13 @@ class _UnifiedPlans:
                 "plans a different number of kernel rows than it was captured with"
             )
         return image
+
+
+class _UnifiedPlans(AiterPlanImages):
+    """The unified attention kernel call, shared by paged and cross attention."""
+
+    _dtype: torch.dtype
+    _scale: float
 
     def _unified(
         self, q: torch.Tensor, plan: _Staged, kv_cache_layer: torch.Tensor,
@@ -397,12 +415,7 @@ class AiterPagedAttentionManager(_UnifiedPlans, AttentionManager):
         self._scale = kv_config.head_dim ** -0.5
         self._pad_cols = -(-_TILE_TOKENS // kv_config.tokens_per_page)
 
-        self._cg_images: dict[CGSlotKey, _PlanImage] = {}
-        self._eager_images: dict[EagerSlotKey, _PlanImage] = {}
-        self._stager = PinnedStager(torch.int32)
-        # the (kernel rows, max_seqlen_q) or fallback each captured key was
-        # first planned with, since a replay must run what its capture recorded
-        self._cg_kinds: dict[CGSlotKey, object] = {}
+        self._init_images()
 
         self._current_plans: dict[str, object] = {}
         self._preplan_plans: dict[str, object] = {}
@@ -492,16 +505,6 @@ class AiterPagedAttentionManager(_UnifiedPlans, AttentionManager):
             self._preplanned = True
         else:
             self._current_plans = plans
-
-    def _check_kind(self, lease: SlotLease, label: str, kind: object) -> None:
-        key = CGSlotKey(bucket=lease.bucket, slot=lease.slot, label=label)
-        first = self._cg_kinds.setdefault(key, kind)
-        if first != kind:
-            raise RuntimeError(
-                f"AITER attention: bucket {lease.bucket} label {label!r} was "
-                f"captured as {first} and is now planned as {kind}; the graph "
-                "would replay the wrong kernel"
-            )
 
     def _stage_captured(
         self, label: str, rows: _Rows, lease: SlotLease, force_prefill: bool,
@@ -611,9 +614,7 @@ class AiterCrossManager(_UnifiedPlans, CrossAttentionManager):
         # Canary's max_context), so a stream-wide table holds them
         self._cg_width = _row_pages(kv_config) + self._pad_cols
 
-        self._cg_images: dict[CGSlotKey, _PlanImage] = {}
-        self._eager_images: dict[EagerSlotKey, _PlanImage] = {}
-        self._stager = PinnedStager(torch.int32)
+        self._init_images()
         self._current_plans: dict[str, _Staged] = {}
         self._preplan_plans: dict[str, _Staged] = {}
         self._preplanned = False
