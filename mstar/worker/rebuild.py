@@ -343,7 +343,7 @@ class Rebuilds:
 
     def record(
         self, node_batch: ExecutingBatch, cached_infos: Mapping[int, CurrentForwardPassInfo] = MappingProxyType({}),
-    ) -> None:
+    ) -> list[int]:
         """Record each row of the step that runs the next prefill step of a request still prefilling here, on the
         row's first chunk, which carries the step's whole input: its ids into the request's slice once the step
         completes, its other inputs queued to follow them (`flush`), and its step metadata. Once the last step is
@@ -354,15 +354,15 @@ class Rebuilds:
 
         A step other than the one the request's layout says comes next, by walk or by length, or one missing an input
         the node reads, as a row the prefix cache served past its encoder, leaves the request with no log, so it is
-        never dropped."""
+        never dropped. Returns the requests whose logs it forgot."""
         node = node_batch.node_name
-        prefilling = self._prefilling.get(node)
+        prefilling, forgot = self._prefilling.get(node), []
         if not prefilling:
-            return
+            return forgot
         # a step of no walk that prefills, such as every decode step, has no row to record
         ctx, walks = node_batch.step_context, self._copied[node]
         if ctx.graph_walk not in walks and walks.keys().isdisjoint(ctx.request_walks.values()):
-            return
+            return forgot
         ids_input = self._policies[node].ids_input
         # The rows that ran or that the cache served: the engine takes a row it skipped or failed out of the step's
         # rows and their infos, but not out of its inputs.
@@ -388,6 +388,7 @@ class Rebuilds:
                 or not all(name in inputs for name in names)
             ):
                 self.forget(rid, node)
+                forgot.append(rid)
                 continue
             assert kept.used + nbytes <= piece.nbytes, (
                 f"{node} read more in {walk!r} than its rebuild policy's copy_width says"
@@ -415,6 +416,7 @@ class Rebuilds:
             if len(kept.records) == len(kept.rows):
                 prefilling.discard(rid)
                 self._trim(node, rid, kept.used)
+        return forgot
 
     def flush(self) -> None:
         """Start the queued copies to the host, oldest first, up to what the step's allowance has left, once the

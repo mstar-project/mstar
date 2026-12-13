@@ -195,11 +195,12 @@ def test_postprocess_appends_kept_samples_and_lands_a_rebuild_row_beside_them():
     assert landed == [R], "the rebuilt request would never be ready to decode again"
 
 
-def test_a_request_with_images_that_samples_a_pad_id_never_leaves_an_older_one_waiting_for_good(monkeypatch):
+@pytest.mark.parametrize("lost", ["it samples a pad id", "its prompt step lacks an input"])
+def test_a_request_that_loses_its_log_never_leaves_an_older_one_waiting_for_good(monkeypatch, lost):
     """A request with images that samples an image pad keeps no ids from then on, since its rebuild row would give
-    the pad an encoder row. Its pool had admitted it as a request a drop frees and was never told otherwise, so
-    with no host pool nothing could move it. An older request that ran short beside it waited for it, and it waited
-    for the older one."""
+    the pad an encoder row, and one whose prompt step came without an input the node reads has nothing to rebuild from.
+    Its pool had admitted it as a request a drop frees and was never told otherwise, so with no host pool nothing could
+    move it. An older request that ran short beside it waited for it, and it waited for the older one."""
     from test_dropped_row_stream_stop import _engine, _ReachedRoutingError, _Runtime, _Sub, _worker
 
     monkeypatch.setattr(manager_mod, "KVTransferManager", _StubTransfer)
@@ -216,14 +217,24 @@ def test_a_request_with_images_that_samples_a_pad_id_never_leaves_an_older_one_w
     media = RowRecord({"text_inputs": [torch.tensor([1, 2, 3])], "embeds": [torch.zeros(1, 2)]}, {"is_prefill": True})
     w._rebuilds._kept = {node: {A: replace(_kept(), records=[media])}}
     w._rebuilds._keeps_ids, w._rebuilds._prefilling = {node: {}}, {node: set()}
-    batch = _step((R, A), walk, node, rebuild=None)
+    batch, sample = _step((R, A), walk, node, rebuild=None), 90
+    if lost == "its prompt step lacks an input":
+        w._rebuilds._copied, w._rebuilds._ids_walks = {node: {walk: frozenset({"embeds"})}}, {node: frozenset({walk})}
+        w._rebuilds._kept, w._rebuilds._prefilling = {node: {A: KeptIds((LayoutRow(walk, 3),))}}, {node: {A}}
+        w._rebuilds._pool = pool = HostPool(1 << 10, torch.device("cpu"))
+        w._rebuilds._keeps_ids = {node: {A: pool.take(64)}}
+        batch, sample = _step((R, A), walk, node, rebuild=None, per_request_input_tensors={
+            A: {"text_inputs": [torch.tensor([1, 2, 3])]},
+        }), 5
     eng.prepare_inputs(batch)
     pending = PendingBatch(ScheduledBatch(node, walk, {R: 0, A: 0}), batch, node, "p", walk, Future())
-    # A samples the image pad
     outputs = BatchedModelOutput(per_rid_outputs={R: {"new_token": [torch.tensor([5])]},
-                                                  A: {"new_token": [torch.tensor([90])]}})
+                                                  A: {"new_token": [torch.tensor([sample])]}})
     with pytest.raises(_ReachedRoutingError):
         w.executor.postprocess(pending, outputs)
+    assert w._rebuilds.kept(A, node) is None and not kv._overrides[A].rebuildable, (
+        "the pool counts A as a request a drop frees, and no drop can rebuild it"
+    )
 
     for _ in range(2):
         _kv_step(kv, R, PAGE_SIZE)

@@ -889,16 +889,19 @@ class StepExecutor:
         # that hands over no block fails its stop check (`TokenStop.verify_walk`).
         if VERIFY_TOKENS in (outputs.check_stop_buffers or ()):
             engine.cut_verify_step(batch_N.node_batch, outputs, host_rows)
-        self._rebuilds.record(batch_N.node_batch, {
+        forgot = self._rebuilds.record(batch_N.node_batch, {
             rid: self.request_state.get_fwd_info(rid, batch_N.partition) for rid in batch_N.node_batch.cached_rids
         })
+        if batch_N.node_name in self._layout.parallel_nodes:
+            # no move would tell the other ranks' pools (`KVManager.refuse_drops`)
+            forgot = []
         # Until its last chunk a row's sampled token is not a real sample, so it
         # keys no prefix and decides no stop (`_check_stops`).
         engine.step_finished(
             batch_N.node_batch, cpu_outputs, host_rows=host_rows,
             skip_rids=batch_N.batch.incomplete_node_rids,
         )
-        forgot = self._rebuilds.keep_samples(
+        forgot += self._rebuilds.keep_samples(
             batch_N.node_batch, cpu_outputs, host_rows, skip_rids=batch_N.batch.incomplete_node_rids,
         )
         self.preemption.refuse_drops(forgot, batch_N.node_name)
