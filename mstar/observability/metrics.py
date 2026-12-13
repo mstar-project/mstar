@@ -438,7 +438,7 @@ class ServingMetrics:
                 self._first_chunk_series[modality] = first_chunk
             first_chunk.observe(first - timing.recv_time)
 
-    def record_chunk(self, modality: str, data: bytes, metadata: dict | None) -> None:
+    def record_chunk(self, modality: str, size: int, metadata: dict | None) -> None:
         """Count one result chunk that reached the API server (not an error chunk)."""
         series = self._chunk_series.get(modality)
         if series is None:
@@ -447,14 +447,14 @@ class ServingMetrics:
             self._chunk_series[modality] = series
         chunks, nbytes = series
         chunks.inc()
-        nbytes.inc(len(data))
+        nbytes.inc(size)
         if modality == "audio" and metadata:
             # Chunks from the result-token path carry no sample rate.
             rate = metadata.get("sample_rate")
             if rate:
                 channels = metadata.get("num_channels") or 1
                 self.output_audio_seconds.inc(
-                    len(data) / (_AUDIO_BYTES_PER_SAMPLE * channels * rate))
+                    size / (_AUDIO_BYTES_PER_SAMPLE * channels * rate))
 
     def record_preprocess(self, profile: DataWorkerProfile) -> None:
         """Record the data worker's numbers for one request it took off its

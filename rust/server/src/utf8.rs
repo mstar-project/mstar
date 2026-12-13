@@ -73,7 +73,8 @@ mod tests {
     fn one_byte_at_a_time() {
         let mut s = Utf8Stream::default();
         let out: String = "a中😀b".as_bytes().iter().map(|b| s.feed(&[*b])).collect();
-        assert_eq!(out + &s.flush(), "a中😀b");
+        // `.as_str()`: serde-json-fmt's smartstring adds a second `String + _`, so `&String` no longer infers
+        assert_eq!(out + s.flush().as_str(), "a中😀b");
     }
 
     #[test]
@@ -97,7 +98,7 @@ mod tests {
         ];
         for (bad, python) in cases {
             let mut s = Utf8Stream::default();
-            let got = s.feed(bad) + &s.flush();
+            let got = s.feed(bad) + s.flush().as_str();
             assert_eq!(got, String::from_utf8_lossy(bad), "{bad:?}");
             assert_eq!(got, python, "{bad:?}");
         }

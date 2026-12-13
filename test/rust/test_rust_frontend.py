@@ -25,6 +25,7 @@ pytest.importorskip("mstar_rust")
 from mstar.api_server.request_types import ResultChunk
 from mstar.api_server.rust_frontend import (
     OPENAI_ADAPTER_ENV,
+    PROMPT_ENV,
     RustFrontendBridge,
     find_server_binary,
     launch_rust_server,
@@ -635,16 +636,6 @@ def test_no_api_key_ignores_an_inherited_env_key(monkeypatch):
         assert _status(port, "GET", "/v1/models")[0] == 200
 
 
-def test_tokenizer_env_fails_fast(tmp_path, monkeypatch):
-    """MSTAR_TOKENIZER set -> the bridge refuses at construction (the model
-    side owns tokenization), instead of 500-ing every request."""
-    from mstar.api_server.rust_frontend import RustFrontendBridge
-
-    monkeypatch.setenv("MSTAR_TOKENIZER", "/some/tokenizer.json")
-    with pytest.raises(RuntimeError, match="MSTAR_TOKENIZER"):
-        RustFrontendBridge(_StubAPIServer(), str(tmp_path))
-
-
 def test_upload_filename_traversal_is_contained(tmp_path):
     """A multipart filename with `../` must not escape the upload dir
     (arbitrary write, amplified to arbitrary delete by cleanup)."""
@@ -762,7 +753,8 @@ def _model_stack(model, stub, env=None):
 
 @contextlib.contextmanager
 def _bridged_stack(model, stub, env=None):
-    """``_model_stack``, also yielding the ``RustFrontendBridge``."""
+    """``_model_stack``, also yielding the ``RustFrontendBridge``, which takes prompt ids when ``env`` has
+    the server render prompts, as the launcher sets it up."""
     import os
     import subprocess
 
@@ -772,7 +764,7 @@ def _bridged_stack(model, stub, env=None):
     env = {OPENAI_ADAPTER_ENV: openai_adapter_class(model), **(env or {})}
     proc = subprocess.Popen(
         [BINARY, model, str(port), bridge_dir, upload_dir], env=dict(os.environ, **env))
-    bridge = RustFrontendBridge(stub, bridge_dir)
+    bridge = RustFrontendBridge(stub, bridge_dir, takes_prompt_ids=PROMPT_ENV in env)
     thread = threading.Thread(target=bridge.run, daemon=True)
     thread.start()
     try:

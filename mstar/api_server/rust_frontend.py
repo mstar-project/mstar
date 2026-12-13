@@ -9,7 +9,8 @@ protocol are untouched):
 
     frontend -> bridge:  {t:"submit", rid, sub, text, file_paths,
                           input_modalities, output_modalities, model_kwargs,
-                          prompt_parts, streaming, accepts_chunks, report_usage}
+                          prompt_parts, prompt_ids, frontend_detok, streaming, accepts_chunks, report_usage}
+                       | {t:"reply_byte_lengths", rid, sub, data(bin)}
                        | {t:"abort", rid, sub, outcome?}
                        | {t:"ping", rid, sub}
                        | {t:"metrics", rid, sub, refusals:{route, status, count}}
@@ -224,6 +225,12 @@ CLIENT_STREAMS_ENV = "MSTAR_CLIENT_STREAMS"
 REALTIME_ENV = "MSTAR_REALTIME"
 #: What a chat adapter's port needs of the model's chat template, as JSON (``chat_template_facts``).
 CHAT_TEMPLATE_ENV = "MSTAR_CHAT_TEMPLATE"
+#: How mstar-server renders the model's prompts, as JSON (``Model.server_prompt`` and the threads it renders on,
+#: ``entrypoint._server_prompt``); unset, the model renders them.
+PROMPT_ENV = "MSTAR_PROMPT"
+#: fastokens' pool for one long encode, which it reads from the environment once: the prompt's
+#: ``tokenizer_threads``, which mstar-server checks against it.
+TOKENIZER_THREADS_ENV = "FASTOKENS_BPE_THREADS"
 
 
 class WindowOp(StrEnum):
@@ -413,7 +420,8 @@ def launch_rust_server(binary: str, model_name: str, port: int,
                        sample_rate: int | None = None, served_models=None,
                        transcription: dict | None = None, openpi: dict | None = None,
                        ws_max_bytes: int | None = None, client_streams=(),
-                       realtime: dict | None = None, chat_template: dict | None = None) -> subprocess.Popen:
+                       realtime: dict | None = None, chat_template: dict | None = None,
+                       prompt: dict | None = None) -> subprocess.Popen:
     """``timeout_s`` is ``--timeout`` and ``sample_rate`` the model's audio output rate
     (``get_output_sample_rate``); ``None`` leaves the frontend's own default.
     ``served_models`` is the API server's ``ServedModels``, whose LoRA adapters a
@@ -421,8 +429,9 @@ def launch_rust_server(binary: str, model_name: str, port: int,
     ``transcription`` is ``transcription_facts``' for the served model, ``openpi``
     ``openpi_facts``' for its policy, ``ws_max_bytes`` the config's WebSocket
     message limit, ``client_streams`` the model's (``APIServer.client_streams``), and
-    ``realtime`` ``realtime_facts``' for its realtime surface, and
-    ``chat_template`` ``chat_template_facts``' for its chat adapter."""
+    ``realtime`` ``realtime_facts``' for its realtime surface,
+    ``chat_template`` ``chat_template_facts``' for its chat adapter, and
+    ``prompt`` the model's ``server_prompt``."""
     # The key goes through the environment, not argv, which any local user
     # can read from the process list. ``api_key`` is the resolved setting, so
     # an inherited MSTAR_API_KEY must not override it.
@@ -455,6 +464,11 @@ def launch_rust_server(binary: str, model_name: str, port: int,
     env.pop(CHAT_TEMPLATE_ENV, None)
     if chat_template is not None:
         env[CHAT_TEMPLATE_ENV] = json.dumps(chat_template)
+    env.pop(PROMPT_ENV, None)
+    env.pop(TOKENIZER_THREADS_ENV, None)
+    if prompt is not None:
+        env[PROMPT_ENV] = json.dumps(prompt)
+        env[TOKENIZER_THREADS_ENV] = str(prompt["tokenizer_threads"])
     env.pop(LIBSNDFILE_ENV, None)
     if (libsndfile := soundfile_library()) is not None:
         env[LIBSNDFILE_ENV] = libsndfile
@@ -465,12 +479,21 @@ def launch_rust_server(binary: str, model_name: str, port: int,
     return proc
 
 
-def _stream_and_raw_inputs(msg: dict) -> dict:
-    """A submit's ``end_input``, ``file_streams`` and ``raw_inputs``, those it
-    carries: the frontend sends each only when set, so the others keep
-    ``submit_request``'s defaults. ``raw_inputs`` arrive as numpy's
-    ``(dtype.str, shape, bytes)`` and go on as the tensors the model loads."""
+def _optional_inputs(msg: dict) -> dict:
+    """A submit's ``end_input``, ``file_streams``, ``raw_inputs``, prompt ids (``prompt_ids``, mstar-server's
+    render of a chat, which go on as ``prompt_ids``) and ``frontend_detok`` (mstar-server writes the reply's
+    ids as text), those it carries: the frontend sends each only when set, so the others keep
+    ``submit_request``'s defaults. ``raw_inputs`` arrive as numpy's ``(dtype.str, shape, bytes)`` and go on as
+    the tensors the model loads; ``prompt_ids`` as one bin of 4-byte little-endian ids, which go on as a 1-D
+    int64 tensor, read without decoding each id."""
     extra = {k: msg[k] for k in ("end_input", "file_streams") if msg.get(k) is not None}
+    if (tokens := msg.get("prompt_ids")) is not None:
+        import numpy as np
+        import torch
+
+        extra["prompt_ids"] = torch.from_numpy(np.frombuffer(tokens, dtype="<u4").astype(np.int64))
+    if msg.get("frontend_detok"):
+        extra["frontend_detok"] = True
     if raw := msg.get("raw_inputs"):
         import numpy as np
         import torch
@@ -488,16 +511,13 @@ def _stream_and_raw_inputs(msg: dict) -> dict:
 class RustFrontendBridge:
     """The serve loop between the Rust frontend and ``APIServer``."""
 
-    def __init__(self, server, bridge_dir: str):
-        # Fail fast: the frontend tokenizes when MSTAR_TOKENIZER is set and
-        # ships token ids, which this backend cannot ingest (it owns
-        # tokenization). Reject at launch rather than 500 every request.
+    def __init__(self, server, bridge_dir: str, takes_prompt_ids: bool = False):
+        """``takes_prompt_ids``: mstar-server renders the model's chats and submits their ids, as the launcher
+        told it to (``launch_rust_server``'s ``prompt``)."""
         if os.getenv("MSTAR_TOKENIZER"):
-            raise RuntimeError(
-                "MSTAR_TOKENIZER is set, but the Rust-frontend bridge does "
-                "not support frontend-tokenized (pre-tokenized) ingest — the "
-                "model side owns tokenization. Unset MSTAR_TOKENIZER.")
+            raise RuntimeError("Pre-tokenized ingest is not supported. Unset MSTAR_TOKENIZER.")
         self.server = server
+        self._takes_prompt_ids = takes_prompt_ids
         # Rust transport with the msgpack codec: we bind as "bridge" in the
         # PRIVATE bridge dir (that is who the frontend sends to). Named
         # "bridge", not "conductor", to avoid confusion with M*'s Conductor.
@@ -564,10 +584,11 @@ class RustFrontendBridge:
     def _submit(self, msg: dict) -> None:
         rid, sub = msg["rid"], msg.get("sub")
         if msg.get("tokens") is not None:
-            # The Python preprocess worker owns tokenization; run the
-            # frontend without MSTAR_TOKENIZER so it sends text.
-            self._refuse(rid, sub, "pre-tokenized ingest is not supported by this "
-                                   "backend (unset MSTAR_TOKENIZER)", 500)
+            self._refuse(rid, sub, "pre-tokenized ingest is not supported by this backend", 500)
+            return
+        if (msg.get("prompt_ids") is not None or msg.get("frontend_detok")) and not self._takes_prompt_ids:
+            # a model without a server_prompt renders the text it is sent
+            self._refuse(rid, sub, "this model renders its own prompts; token ids are not taken", 500)
             return
         try:
             parts = msg.get("prompt_parts")
@@ -581,7 +602,7 @@ class RustFrontendBridge:
                 streaming=bool(msg.get("streaming", True)),
                 request_id=rid,
                 report_usage=bool(msg.get("report_usage")),
-                **_stream_and_raw_inputs(msg),
+                **_optional_inputs(msg),
             )
         except (ValueError, TypeError) as e:
             # a refused input: an in-band error chunk carries its 400 to the client.
@@ -940,6 +961,20 @@ class RustFrontendBridge:
         t = msg.get("t")
         if t == "submit":
             self._submit(msg)
+        elif t == "reply_byte_lengths":
+            # The frontend waits for this acknowledgement before binding HTTP.
+            # Mutate the array shared with the worker thread exactly once.
+            try:
+                lengths = self.server.preprocess_worker.reply_byte_lengths
+                if lengths:
+                    raise ValueError("reply byte lengths already installed")
+                if not msg["data"]:
+                    raise ValueError("empty reply byte length table")
+                lengths.frombytes(msg["data"])  # one little-endian u32 per id
+            except Exception as exc:
+                self._err(msg["rid"], msg["sub"], str(exc))
+            else:
+                self._send({"t": "done", "rid": msg["rid"], "sub": msg["sub"]})
         elif t == "abort":
             self._abort(msg)
         elif t == "ping":

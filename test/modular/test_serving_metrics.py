@@ -530,6 +530,44 @@ def test_output_is_counted_per_modality_and_each_first_chunk_is_timed(served):
     assert 0 < text_first <= audio_first
 
 
+def test_frontend_detokenization_counts_text_bytes_and_times_text():
+    pytest.importorskip("prometheus_client")
+    data = [b"", b"".join(i.to_bytes(4, "little") for i in (8, 9, 10))]
+
+    def drain():
+        server.running = False  # one message-loop pass
+        return [ResultChunk("r", "token", payload, text_bytes=size)
+                for payload, size in zip(data, (0, 4), strict=True)]
+
+    server = make_test_api_server(
+        log_stats=True, communicator=StandInSocket(),
+        preprocess_worker=types.SimpleNamespace(results_wakeup=None, get_profile_updates=lambda: [],
+                                                get_result_chunks=drain),
+        metrics=metrics_module.ServingMetrics("dummy", lambda: 0, lambda: 0),
+    )
+    record = server.metrics.record_chunk
+
+    def fail_first(modality, size, metadata):
+        record(modality, size, metadata)
+        if size == 0:
+            raise RuntimeError("accounting failed after the first chunk")
+
+    server.metrics.record_chunk = fail_first
+    req = entrypoint.PendingRequest(streaming=False, profile=entrypoint.RequestProfile(rid="r"), **TEXT)
+    req.profile.timing.recv_time = time.perf_counter()
+    server.pending_requests["r"] = req
+    server._message_loop()
+    assert [(c.modality, c.data) for c in req.chunks] == [("token", payload) for payload in data]
+    assert req.first_chunk_times["text"] == req.profile.timing.first_chunk_time
+    server.metrics.record(req, "success")
+    samples = _parse(server.metrics.render().decode())
+    assert req.output_totals == {"text": entrypoint.OutputInfo(modality="text", count=2, total_bytes=4)}
+    assert samples[("mstar_output_chunks_total", _labels(modality="text"))] == 2
+    assert samples[("mstar_output_bytes_total", _labels(modality="text"))] == len("€!".encode())
+    assert _hist(samples, "mstar_time_to_first_chunk_seconds", modality="text")[0] == 1
+    assert not any(("modality", "token") in labels for _, labels in samples)
+
+
 def test_with_metrics_off_no_chunk_is_timed(tmp_path):
     data_worker, conductor = _DataWorker(), _Conductor()
     server = make_test_api_server(
@@ -1304,7 +1342,7 @@ def _serve_against(monkeypatch, tmp_path, server_code: str, bridge_runs: bool):
             pass
 
     class _Bridge:
-        def __init__(self, server, bridge_dir):
+        def __init__(self, server, bridge_dir: str, takes_prompt_ids: bool = False):
             self.stopped = threading.Event()
 
         def run(self, frontend=None):

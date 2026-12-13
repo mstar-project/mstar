@@ -583,11 +583,19 @@ pub fn json_text(text: &str) -> Option<&str> {
 }
 
 /// Where JSON's space from `i` ends.
-fn json_space(b: &[u8], mut i: usize) -> usize {
+pub(crate) fn json_space(b: &[u8], mut i: usize) -> usize {
     while matches!(b.get(i), Some(b' ' | b'\t' | b'\n' | b'\r')) {
         i += 1;
     }
     i
+}
+
+/// The name of the object member whose key starts at `i`, and where its value
+/// starts.
+pub(crate) fn member(text: &str, i: usize) -> Option<(String, usize)> {
+    let start = key(text, i)?;
+    let name = serde_json::from_str(&text[i..string_end(text, i)?]).ok()?;
+    Some((name, start))
 }
 
 /// Where the value of the object member whose key starts at `i` starts.
@@ -603,7 +611,7 @@ fn key(text: &str, i: usize) -> Option<usize> {
 /// The end of the JSON string that opens at `start`, if it holds text: serde
 /// reads it, which refuses a lone surrogate's escape as it does any escape or
 /// character RFC 8259 does not write.
-fn string_end(text: &str, start: usize) -> Option<usize> {
+pub(crate) fn string_end(text: &str, start: usize) -> Option<usize> {
     let b = text.as_bytes();
     let mut i = start + 1;
     while *b.get(i)? != b'"' {
@@ -615,7 +623,7 @@ fn string_end(text: &str, start: usize) -> Option<usize> {
 
 /// The end of the JSON number that starts at `start`; one with a fraction or
 /// an exponent must be finite as a double.
-fn number_end(text: &str, start: usize) -> Option<usize> {
+pub(crate) fn number_end(text: &str, start: usize) -> Option<usize> {
     let b = text.as_bytes();
     let digits = |mut i: usize| {
         let from = i;

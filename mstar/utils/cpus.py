@@ -206,6 +206,23 @@ class CpuPlan:
         MB."""
         return max(1, min(4, self.left // 4))
 
+    @property
+    def prompt_render_threads(self) -> int:
+        """Chats ``mstar-server`` renders to ids at once (``Model.server_prompt``) when the config sets none:
+        a sixteenth of the CPUs left, at most 4. Measured on a 64-CPU slice of a Xeon 6767P (2026-12-11, GLM-5.3
+        and Inkling 2 tokenizers, 64 chats at once): with 8 tokenizer threads, 4 renderers took a 128k-token
+        prompt in 9.0 ms at the median, 8 in 6.4 ms, against seconds of prefill, while each thread that encodes
+        holds up to ~100 MiB of fastokens' caches."""
+        return max(1, min(4, self.left // 16))
+
+    @property
+    def prompt_tokenizer_threads(self) -> int:
+        """Threads one long prompt's encode fans out to (fastokens' ``FASTOKENS_BPE_THREADS``, a pool every
+        render shares) when the config sets none: an eighth of the CPUs left, at most 8. Measured as
+        ``prompt_render_threads``: a 128k-token prompt seen for the first time encoded in 2.3 ms on one thread,
+        0.6 ms on 8 and 0.45 ms on 16; prompts up to 8k tokens take the same ~0.25 ms on any count."""
+        return max(1, min(8, self.left // 8))
+
     def prepare_workers(self, threads: int) -> int:
         """Requests the data worker prepares at once, for a model that
         declares ``PREPROCESS_PARALLEL``, when each runs on ``threads``

@@ -102,7 +102,7 @@ pub async fn messages(State(st): State<AppState>, body: Result<Bytes, BytesRejec
     };
     let sub = match crate::chat_submission(&st, adapter, translated.chat).await {
         Ok(sub) => sub,
-        Err(e) => return error(400, &scrub_paths(&e)),
+        Err((status, e)) => return error(status, &scrub_paths(&e)),
     };
     let stream = sub.req.stream.unwrap_or(false);
     let request_id = rid("msg");
@@ -154,6 +154,14 @@ pub async fn count_tokens(State(st): State<AppState>, request: axum::extract::Re
     // count is the prompt's, whichever adapter would run it
     if let Err(e) = st.served.select(model.as_deref(), &mut args.model_kwargs.clone()) {
         return error(400, &scrub_paths(&e));
+    }
+    if let Some(prompts) = &st.prompts {
+        // the prompt renders here, so it is counted here
+        let mut kwargs = args.model_kwargs;
+        return match prompts.render(&mut kwargs).await {
+            Ok(ids) => Json(json!({"input_tokens": ids.len()})).into_response(),
+            Err((status, message)) => error(status, &scrub_paths(&message)),
+        };
     }
     let Some(bridge) = &st.bridge else {
         return error(

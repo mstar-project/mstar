@@ -1373,6 +1373,12 @@ class Model(ABC):
         (``process_prompt`` reads it for that check); None where it names no limit."""
         return None
 
+    def server_prompt(self) -> dict | None:
+        """How ``mstar-server`` renders this model's chats to prompt ids, which ``process_prompt`` then takes as
+        ``prompt_ids``: ``{"renderer": <name>, "checkpoint": <dir with tokenizer.json>}``. None (the default):
+        the model renders its own prompts from the text and messages it is sent."""
+        return None
+
     # The AR decode loop the token budget caps. Its prefill samples the reply's
     # first token, so the default ``get_loop_caps`` runs it one fewer than
     # ``get_max_output_tokens``.

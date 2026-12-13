@@ -319,6 +319,13 @@ class Inkling2Model(MultimodalDecoderModel):
     def request_kwargs(self) -> frozenset[str]:
         return super().request_kwargs() | {"reasoning_effort", "chat_template_kwargs", *self.PREPROCESS_ONLY_KWARGS}
 
+    def server_prompt(self) -> dict | None:
+        """Render text-only deployments in mstar-server. Vision needs the model's image
+        placeholders and grid validation before media intake expands each slot."""
+        if self.media:
+            return None
+        return {"renderer": "inkling2", "checkpoint": str(self.local_dir)}
+
     def load_image(self, filepath: str, device: str) -> TensorAndMetadata:
         from mstar.model.inkling2.image_processor import read_image
 

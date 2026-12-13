@@ -4,6 +4,7 @@ api server's data worker, and the worker's value extraction."""
 from __future__ import annotations
 
 import queue
+import struct
 import threading
 from dataclasses import replace
 from types import SimpleNamespace
@@ -24,6 +25,7 @@ from mstar.engine.resources.sampler.config import SAMPLED_LOGPROB
 from mstar.graph.base import GraphEdge
 from mstar.graph.loop_indices import NestedLoopIndices
 from mstar.model.submodule_base import HostRows
+from mstar.model.utils import TextOutput, drop_stop_tokens
 from mstar.testing_utils.model import StubModel
 from mstar.testing_utils.worker import make_worker
 from mstar.worker.step_executor import StepExecutor
@@ -203,6 +205,54 @@ def test_turn_tokens_stamp_read_text_and_audio_with_their_step():
     text, audio = worker.out_queue.get_nowait(), worker.out_queue.get_nowait()
     assert text.metadata == {"step": 3, "turn": ["start"]}
     assert audio.modality == "audio" and audio.metadata["step"] == 5
+
+
+class _TextModel(_Model):
+    """Text whose tokens are ``<id>`` and whose stop token is 7, as ``text_output`` declares it."""
+
+    def text_output(self):
+        return TextOutput(SimpleNamespace(token_bytes=lambda v: f"<{v}>".encode()), frozenset({7}))
+
+    def postprocess(self, output, modality, request_kwargs=None):
+        return b"".join(f"<{v}>".encode() for v in drop_stop_tokens(output, {7}, request_kwargs))
+
+
+def test_a_request_whose_text_mstar_server_writes_sends_its_ids():
+    """Under ``frontend_detok`` a text chunk goes out as its ids, modality ``token``, 4 bytes little endian an
+    id; a stop token as none, as from the text, unless the request ignores EOS. A read tensor's chunk too.
+    Other requests keep their text."""
+    worker, stop = _thread()
+    worker.model = _TextModel()
+    worker.request_output_state = {"req": RequestOutputState(ids_out=True), "eos": RequestOutputState(ids_out=True)}
+    worker.request_model_kwargs = {"eos": {"ignore_eos": True}}
+    for v in (11, 7):
+        worker.result_tensor_queue.put(InlineTokens(["req", "other", "eos"], [v, v, v], "text"))
+    chunks = _run_until(worker, stop, 6)
+
+    def sent(rid):
+        return [(c.modality, c.data, c.num_tokens, c.stopped) for c in chunks if c.request_id == rid]
+
+    assert sent("req") == [("token", struct.pack("<I", 11), 1, False), ("token", b"", 1, True)]
+    assert sent("other") == [("text", b"<11>", 1, False), ("text", b"", 1, True)]
+    assert sent("eos") == [("token", struct.pack("<I", 11), 1, False), ("token", struct.pack("<I", 7), 1, False)]
+
+    class _ReadTM(_TM):
+        def get_ready_tensors(self):
+            return {"req": [GraphEdge(next_node="api", name="text_output", tensor_info=[SimpleNamespace(uuid="t")])]}
+
+        def get_tensor(self, uuid):
+            return torch.tensor([[5, 70000, 7]])
+
+        def dereference(self, uuid):
+            pass
+
+    worker, _ = _thread()
+    worker.model, worker.tensor_manager = _TextModel(), _ReadTM()
+    worker.request_output_state = {"req": RequestOutputState(order={"t": (0, None)}, next_sequence=1, ids_out=True)}
+    worker.tensor_uuid_to_metadata_per_request = {"req": {"t": {}}}
+    assert worker._process_read_tensors() is True
+    chunk = worker.out_queue.get_nowait()
+    assert (chunk.modality, chunk.data, chunk.num_tokens) == ("token", struct.pack("<2I", 5, 70000), 3)
 
 
 def test_a_draining_request_drops_its_inline_tokens():

@@ -45,6 +45,7 @@ mod video;
 
 pub use asr::*;
 pub use chat::*;
+pub(crate) use glm::tool_function;
 pub use glm::{chat_caps, GlmChat};
 pub use images::*;
 pub use inkling::InklingChat;
@@ -70,10 +71,8 @@ pub struct Part {
 #[derive(Debug, Clone)]
 pub struct SubmitArgs {
     pub text: Option<String>,
-    /// Pre-tokenized prompt (the frontend-tokenizes fast path): when set, the
-    /// model side skips tokenization and the response text streams back as
-    /// raw token ids for the frontend to detokenize off the GIL.
-    pub tokens: Option<Vec<u32>>,
+    /// Only a rendered chat carries its prompt IDs across the bridge.
+    pub prompt_ids: Option<Vec<u32>>,
     /// modality -> list of persisted file paths.
     pub file_paths: BTreeMap<String, Vec<String>>,
     pub input_modalities: Vec<String>,
@@ -105,7 +104,7 @@ impl Default for SubmitArgs {
     fn default() -> Self {
         Self {
             text: None,
-            tokens: None,
+            prompt_ids: None,
             report_usage: false,
             file_paths: BTreeMap::new(),
             input_modalities: Vec::new(),
@@ -276,16 +275,6 @@ pub trait OpenAIAdapter: Send + Sync {
     /// The adapter's `speech_chunk_*` attributes.
     fn speech_chunking(&self) -> SpeechChunking {
         SPEECH_CHUNKING
-    }
-
-    /// Whether this model's prompt processing is expressible in the frontend
-    /// (plain `tokenizer.json`, no custom processor), so the server should
-    /// tokenize and detokenize in Rust and submit token ids. It needs the server
-    /// started with a tokenizer (`MSTAR_TOKENIZER`), and is false for every
-    /// registered model: each needs its own processor or prompt formatting. The
-    /// mechanism is exercised by /generate's `tokenize` field.
-    fn frontend_tokenizes(&self) -> bool {
-        false
     }
 
     /// `chat_to_request`, after the refusal every chat adapter makes

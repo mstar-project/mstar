@@ -16,6 +16,7 @@ Read in the API server process that `mstar-serve` starts.
 | `MSTAR_LOG_REQUESTS` | unset | `1` logs each request’s lifecycle through `mstar.requests` at any log level. By default the conductor logs a periodic summary. It also turns on each worker rank’s admission line per KV pool (prefix hit, pages taken), written in the admit before the step launches. On GLM-5.3-Flash at TP4 with 64 streams, prefix-cache misses reached their first token 2.7–4.9% later than with the cache off while those lines were written, and 0.9% sooner without them. |
 | `MSTAR_ROOT_PATH` | `""` | Additional URL prefix for a reverse proxy that preserves the prefix. Bare paths still work. |
 | `MSTAR_MAX_IMAGES_PER_REQUEST` | `10` | Upper bound for `n` on an image-generation request. Out-of-range counts return 400 before submission. |
+| `MSTAR_FASTOKENS` | unset | Set to `1` to let `mstar-server` render [Inkling 2 text chats](/models/inkling2#chat). The launcher reads this setting in `_server_prompt`. Vision deployments and models without a server renderer keep their usual prompt processing. |
 | `MSTAR_TOKENIZE_PARALLEL` | `1` | Allow the tokenizer to set `TOKENIZERS_PARALLELISM=true` for a long prompt split across chunks. `0` preserves the caller’s setting. |
 | `MSTAR_TOKENIZE_CHUNK_CHARS` | `4096` | Split longer prompts for parallel encoding on supported models. `0` disables splitting. |
 | `MSTAR_TOKENIZE_MAX_CHUNKS` | `8` | Most chunks one prompt is cut into. |
@@ -42,7 +43,6 @@ Read by `mstar-server`, the HTTP frontend (see [Installation](/installation#rust
 | `MSTAR_ALLOW_REMOTE` | `0` | `1` lets requests name `http(s)` media URLs, fetched server-side by `mstar-server` (at most 3 redirects and 30 s, no proxy). A host that resolves to a loopback, private, link-local, multicast or reserved address, cloud metadata included, is refused unless allowlisted. Failures are a 400. By default `mstar-server` trusts the bundled Mozilla roots plus the system CA bundle; setting `SSL_CERT_FILE` or `SSL_CERT_DIR` replaces the default trust store with those certificates. |
 | `MSTAR_REMOTE_ALLOWED_HOSTS` | unset | Comma-separated hosts and `*.suffix` patterns (`*.example.com` matches its subdomains, not `example.com`). When set, only these hosts are fetched, on every redirect, and they skip the address check. An entry matches only the canonical spelling of a host, so `127.1` or `0x7f000001` never match. |
 | `MSTAR_REMOTE_MAX_BYTES` | `67108864` (64 MiB) | Maximum downloaded media size, enforced on the declared length and received bytes. |
-| `MSTAR_TOKENIZER` | unset | Path to a `tokenizer.json` for frontend tokenization. Leave it unset: the API server's bridge to `mstar-server` refuses to start while it is set, since the model side owns tokenization. |
 
 ## Request media {#request-media}
 
@@ -181,6 +181,20 @@ These values describe one launch. The launcher supplies them to its child proces
 | `MSTAR_CLIENT_STREAMS` | `[]` | The model's client streams, as JSON: on `/generate/ws` a request to a model with any is a live call. |
 | `MSTAR_REALTIME` | unset | What `mstar-server`'s `/v1/realtime` runs with, as JSON. |
 | `MSTAR_CHAT_TEMPLATE` | unset | What `mstar-server`'s GLM chat needs of the model's chat template, as JSON: whether the model always reasons, the `chat_template_kwargs` keys the template reads, its `reasoning_effort` levels, which `/v1/messages` and `/v1/responses` map an effort onto, and the prompt limit that caps a chat. The launcher sets it from `chat_template_facts` for `glm52` and `glm5_next`, and `mstar-server` exits at startup without it. |
+| `MSTAR_PROMPT` | unset | The launcher’s `_server_prompt` passes the renderer, checkpoint directory, thread counts, `reply_drops` and `account_reply_bytes` to `mstar-server` as JSON. When unset, the model renders its own prompts. |
+| `MSTAR_TOKENIZER` | unset | Leave this unset. `RustFrontendBridge` refuses to start with a nonempty value. The `/generate` route rejects `tokenize=true`. |
+| `FASTOKENS_BPE_THREADS` | `prompt_tokenizer_threads` | The launcher sets the shared fastokens pool size from the deployment YAML or CPU plan. |
+
+For models that render prompts in `mstar-server`, set these positive integers at the top level of the deployment YAML. The defaults use `left`, the CPU quota remaining after the CPU plan reserves pinned cores.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `prompt_render_threads` | `left // 16`, limited to 1–4 | Number of chats the server renders concurrently. |
+| `prompt_tokenizer_threads` | `left // 8`, limited to 1–8 | Number of threads available to encode a long prompt. All render threads share this pool. |
+
+The server writes replies from token IDs when the model uses the byte-level mapping and fastokens loads the tokenizer with a ByteLevel decoder alone. The launcher lists special token IDs to omit in `reply_drops`. An empty list omits no special tokens. The data worker still filters stop tokens unless the request sets `ignore_eos`. If `reply_drops` is absent or null, the decoder requires other steps, or the tokenizer falls back to Hugging Face, the model sends text.
+
+With metrics or request profiles enabled, the launcher sets `account_reply_bytes`. When replies arrive as token IDs, the server waits for the data worker’s byte length table before accepting requests. Startup fails if the bridge cannot confirm installation.
 
 </Accordion>
 

@@ -378,30 +378,36 @@ pub struct Offered {
     pub names: Vec<String>,
 }
 
+/// The original declaration, also read directly by the prompt renderer.
+pub(crate) fn tool_function(tool: &Value) -> Result<(&Map<String, Value>, &str), String> {
+    let function = tool
+        .as_object()
+        .and_then(|t| t.get("function"))
+        .and_then(Value::as_object);
+    let typed = tool
+        .as_object()
+        .and_then(|t| t.get("type"))
+        .is_none_or(|t| t == "function");
+    let Some((fn_, name)) = function
+        .filter(|_| typed)
+        .and_then(|f| Some((f, f.get("name")?.as_str()?)))
+        .filter(|(_, n)| !n.is_empty())
+    else {
+        return Err(format!(
+            "tools take {{'type': 'function', 'function': {{'name': ...}}}}, got {}",
+            py_value_repr(tool)
+        ));
+    };
+    Ok((fn_, name))
+}
+
 pub fn tool_parameters(tools: &Value) -> Result<Offered, String> {
     let Value::Array(tools) = tools else {
         return Err(format!("tools must be a list, got {}", py_type_name(tools)));
     };
     let (mut params, mut names) = (Tools::new(), Vec::new());
     for tool in tools {
-        let function = tool
-            .as_object()
-            .and_then(|t| t.get("function"))
-            .and_then(Value::as_object);
-        let typed = tool
-            .as_object()
-            .and_then(|t| t.get("type"))
-            .is_none_or(|t| t == "function");
-        let Some((fn_, name)) = function
-            .filter(|_| typed)
-            .and_then(|f| Some((f, f.get("name")?.as_str()?)))
-            .filter(|(_, n)| !n.is_empty())
-        else {
-            return Err(format!(
-                "tools take {{'type': 'function', 'function': {{'name': ...}}}}, got {}",
-                py_value_repr(tool)
-            ));
-        };
+        let (fn_, name) = tool_function(tool)?;
         let properties = match fn_.get("parameters").filter(|p| truthy(p)) {
             None => Some(Map::new()),
             Some(Value::Object(p)) => match p.get("properties").filter(|v| truthy(v)) {

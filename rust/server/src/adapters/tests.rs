@@ -309,6 +309,19 @@ fn a_chat_that_asks_for_a_tool_call_is_refused() {
 }
 
 #[test]
+fn unused_tool_descriptions_are_opaque_to_the_chat_adapter() {
+    let request = chat_with(r#""tool_choice":"none","tools":[{"function":{"name":"f","description":123}}]"#);
+    let mut developer = chat_with(r#""tool_choice":"none""#);
+    developer.messages[0].role = "developer".into();
+    developer.messages[0].extra.insert("tools".into(), request.extra["tools"].clone());
+    for adapter in [&GlmChat as &dyn OpenAIAdapter, &InklingChat] {
+        for req in [&request, &developer] {
+            adapter.chat_to_request(req, Path::new("/unused"), false).unwrap();
+        }
+    }
+}
+
+#[test]
 fn a_chat_asking_for_more_than_one_plain_reply_is_refused() {
     for (fields, err) in [
         (r#""n":2"#, "n=2: this model returns one choice"),
