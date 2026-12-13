@@ -24,7 +24,6 @@ from mstar.engine.state import (
     Segment,
     SubmoduleStep,
     at_last_token,
-    kernel_setting,
     positions,
     sample,
     settle,
@@ -54,8 +53,6 @@ from mstar.model.qwen3_5.components.language_model import Qwen3_5ForCausalLM
 from mstar.model.qwen3_5.config import (
     GDN_STATE,
     MTP_SEED,
-    VISION_ATTN,
-    VISION_TOKENS,
     Qwen3_5Config,
     Qwen3_5VisionConfig,
 )
@@ -440,18 +437,6 @@ class VisionEncoderSubmodule(PackedBlockLoopEncoder):
         super().__init__(model, config, output)
         # per-column (mean, std) for byte patches; see `Qwen3_5DenseModel.pixel_normalizer`
         self._pixel_normalizer = pixel_normalizer
-
-    def bind_state(self, handles: Mapping[str, Any]) -> None:
-        self.vision = handles[VISION_TOKENS]
-
-    def _declare(
-        self, rows: Sequence[tuple[Any, Mapping[str, Sequence[int]]]], attention: bool = True,
-    ) -> SubmoduleStep:
-        state = {VISION_TOKENS: ArrayStep()} if attention else {}
-        return SubmoduleStep(segments=super()._declare(rows).segments, state=state)
-
-    def max_segments_per_step(self) -> int:
-        return kernel_setting(self.vision, VISION_ATTN, "max_segments_per_step")
 
     def cached_media_end(self, fwd_info: CurrentForwardPassInfo, cached_prefix: int) -> int:
         layout = fwd_info.step_metadata.get(MEDIA_LAYOUT) or {}
