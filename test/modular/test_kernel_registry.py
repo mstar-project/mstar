@@ -521,6 +521,19 @@ def test_shipped_tables_are_well_formed(path):
         assert {name for name, _ in entry.shape} == set(op.shape)
         op.check_rows(entry.rows, entry.source)
         assert file_stem(entry.provenance["device"]) == path.stem or entry.provenance.get("arch") == path.stem
+        if op.name == "fused_add_rms_norm":
+            # A winner for the largest measured batch need not work well above it.
+            assert entry.rows[-1] == (None, Choice("flashinfer"))
+            for bound, choice in entry.rows:
+                if choice.impl == "triton":
+                    assert bound in entry.measured
+                    assert entry.measured[bound]["us"] > 0
+            pytest.importorskip("triton")
+            from mstar.kernels.triton.norm import launch_options
+
+            for _, choice in entry.rows:
+                if choice.impl == "triton":  # the check the ROCm kernel's plan runs (an Instinct wave is 64)
+                    launch_options(dict(entry.shape)["hidden"], choice.config, warp_size=64)
         if op.name == "moe_gemm":
             from mstar.utils.fused_moe import kernels
 

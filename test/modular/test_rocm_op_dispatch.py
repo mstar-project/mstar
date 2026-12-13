@@ -2,11 +2,13 @@
 
 The ops' "cuda" kernels serve NVIDIA and AMD GPUs alike (torch calls both
 "cuda" devices), so each picks its implementation from ``current_platform``:
-FlashInfer on NVIDIA, exactly as before, and FlashInfer's ROCm fork on AMD. These
+FlashInfer on NVIDIA, exactly as before, and FlashInfer's ROCm fork on AMD, or
+for ``fused_add_rms_norm`` M*'s Triton kernel where a kernel table picks it. These
 tests point ``current_platform`` at a chosen platform and replace ``flashinfer``
 with a recording stand-in, so they run without a GPU or FlashInfer.
 """
 
+import json
 import sys
 import types
 
@@ -162,6 +164,109 @@ def test_fused_add_rms_norm_is_flashinfers_in_place_kernel(stack, platform, gemm
     [(name, args, _)] = rec.calls
     assert name == ("norm.gemma_fused_add_rmsnorm" if gemma else "norm.fused_add_rmsnorm")
     assert args[0] is h and args[1] is r and args[2] is w and args[3] == 1e-5
+
+
+# --- fused add + RMSNorm's kernel table on AMD --------------------------------
+
+
+def _triton_row(elems_per_thread, rows_per_program, waves_per_eu):
+    return {"impl": "triton", "config": {"elems_per_thread": elems_per_thread,
+                                         "rows_per_program": rows_per_program, "waves_per_eu": waves_per_eu}}
+
+
+@pytest.fixture
+def amd_table(stack, tmp_path, monkeypatch):
+    """``amd_table(rows, hidden=1000)``: ROCm with the recording fork, on a GPU whose only
+    fused_add_rms_norm table is a bfloat16 entry of ``rows`` for ``hidden``, with the Triton
+    launch recorded rather than run. Returns (fork calls, Triton launches)."""
+    pytest.importorskip("triton")
+    from mstar.kernels import DeviceKey, registry, table
+    from mstar.kernels.triton import norm as triton_norm
+
+    def use(rows, hidden=1000):
+        rec = stack(RocmPlatform())
+        path = tmp_path / "fused_add_rms_norm" / "Test_GPU.json"
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(json.dumps({"format": 2, "op": "fused_add_rms_norm", "entries": [{
+            "dtype": "bfloat16", "shape": {"hidden": hidden}, "rows": rows,
+            "provenance": {"device": "Test GPU", "date": "2026-12-12", "harness": "test"}}]}))
+        monkeypatch.setenv(table.TABLES_ENV, str(tmp_path))
+        monkeypatch.setattr(table, "TABLE_DIR", tmp_path / "package")
+        monkeypatch.setattr(registry, "_device", lambda device: torch.device("cuda", 0))
+        monkeypatch.setattr(registry, "device_key", lambda device: DeviceKey("Test GPU", "gfx942"))
+        monkeypatch.setattr(RocmPlatform, "warp_size", lambda self, device=None: 64, raising=False)
+        launches = []
+        monkeypatch.setattr(triton_norm, "fused_add_rms_norm",
+                            lambda h, r, w, eps, gemma, options: launches.append((h, w, gemma, dict(options))))
+        registry.reset_lookups()
+        return rec, launches
+
+    yield use
+    registry.reset_lookups()
+
+
+def _add_norm(rows, hidden=1000, dtype=torch.bfloat16, weight=None, gemma=False):
+    h, r = torch.randn(rows, hidden, dtype=dtype), torch.randn(rows, hidden, dtype=dtype)
+    weight = torch.randn(hidden, dtype=dtype) if weight is None else weight
+    norm_ops.FUSED_ADD_RMS_NORM.dispatch(h, r, weight, 1e-6, gemma)
+
+
+@pytest.mark.parametrize("gemma", [False, True])
+def test_amd_fused_add_rms_norm_runs_the_row_its_table_picks(amd_table, monkeypatch, gemma):
+    from mstar.kernels.triton import norm as triton_norm
+
+    rec, launches = amd_table({"4": _triton_row(2, 1, 0), "512": _triton_row(2, 8, 2), "*": {"impl": "flashinfer"}})
+    checked, launch_options = [], triton_norm.launch_options
+    monkeypatch.setattr(triton_norm, "launch_options", lambda *a, **kw: checked.append(a) or launch_options(*a, **kw))
+    for rows in (3, 4, 5, 512, 513, 1, 600):
+        _add_norm(rows, gemma=gemma)
+    # 1000 columns pad to a 1024-wide tile: 1024 x ROWS / (64 x elems_per_thread) warps, at most 16
+    small = {"BLOCK_N": 1024, "ROWS": 1, "num_warps": 8, "waves_per_eu": 0}
+    large = {"BLOCK_N": 1024, "ROWS": 8, "num_warps": 16, "waves_per_eu": 2}
+    assert [options for *_, options in launches] == [small, small, large, large, small]
+    assert all(g is gemma for _, _, g, _ in launches)
+    fork = "norm.gemma_fused_add_rmsnorm" if gemma else "norm.fused_add_rmsnorm"
+    assert [name for name, *_ in rec.calls] == [fork, fork]  # 513 and 600 tokens: the "*" row
+    assert len(checked) == 2, "each row's config is checked once, when the shape is first planned"
+
+
+def test_amd_fused_add_rms_norm_runs_the_fork_where_triton_doesnt_apply(amd_table):
+    """Another hidden size or dtype has no entry, and 3-D tensors or a strided column or weight
+    aren't the Triton kernel's layout, so the fork runs them. Strided rows are."""
+    rec, launches = amd_table({"*": _triton_row(8, 1, 0)})
+    bf16, w = torch.bfloat16, torch.randn(1000, dtype=torch.bfloat16)
+    rows_apart = torch.randn(4, 1500, dtype=bf16)[:, :1000]
+    norm_ops.FUSED_ADD_RMS_NORM.dispatch(rows_apart, torch.randn(4, 1000, dtype=bf16), w, 1e-6, False)
+    assert len(launches) == 1 and launches[0][0] is rows_apart and rec.calls == []
+
+    _add_norm(4, hidden=2048)
+    _add_norm(4, dtype=torch.float16)
+    norm_ops.FUSED_ADD_RMS_NORM.dispatch(torch.randn(2, 2, 1000, dtype=bf16), torch.randn(2, 2, 1000, dtype=bf16),
+                                         w, 1e-6, False)
+    columns_apart = torch.randn(4, 2000, dtype=bf16)[:, ::2]
+    norm_ops.FUSED_ADD_RMS_NORM.dispatch(columns_apart, torch.randn(4, 1000, dtype=bf16), w, 1e-6, False)
+    strided_w = torch.randn(2000, dtype=bf16)[::2]
+    _add_norm(4, weight=strided_w)
+    assert len(launches) == 1 and len(rec.calls) == 5
+    fork_w = rec.calls[-1][1][2]
+    assert fork_w.is_contiguous() and torch.equal(fork_w, strided_w), "the fork takes a unit-stride weight"
+
+
+@pytest.mark.parametrize("config", [
+    {"elems_per_thread": 3, "rows_per_program": 1, "waves_per_eu": 0},
+    {"elems_per_thread": 2, "rows_per_program": 0, "waves_per_eu": 0},
+    {"elems_per_thread": 2, "rows_per_program": 1, "waves_per_eu": -1},
+    {"elems_per_thread": 2.0, "rows_per_program": 1, "waves_per_eu": 0},
+    {"elems_per_thread": 2, "rows_per_program": 1},
+    None,
+], ids=["elems-not-power-of-2", "rows-0", "negative-waves", "float", "missing-knob", "no-config"])
+def test_amd_fused_add_rms_norm_refuses_a_row_its_kernel_cant_take(amd_table, config):
+    """A table row the Triton kernel can't launch raises at the shape's first call, rather than
+    fall back to a kernel nobody chose."""
+    rec, launches = amd_table({"*": {"impl": "triton", **({} if config is None else {"config": config})}})
+    with pytest.raises(ValueError, match="fused_add_rms_norm config|powers of two"):
+        _add_norm(4)
+    assert launches == [] and rec.calls == []
 
 
 # The op's portable kernel (the unfused add, then mstar::rms_norm) and its use on

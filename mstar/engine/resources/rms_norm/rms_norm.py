@@ -7,14 +7,16 @@ FlashInfer's ROCm fork, XPU vllm-xpu-kernels, and other devices the portable
 PyTorch implementation. The fused kernels take fp16 and bf16 only, so an fp32
 input on a GPU runs the portable path too. ``mstar::fused_add_rms_norm`` is the
 in-place residual add + RMSNorm: the fused kernel in half precision, the
-unfused add and norm elsewhere.
+unfused add and norm elsewhere. On AMD GPUs its kernel table can pick M*'s
+Triton kernel instead, per hidden size and row count (``rocm.py``).
 """
 
 from __future__ import annotations
 
 import torch
 
-from mstar.kernels.registry import KernelOp, Tolerance, register
+from mstar.kernels.registry import Impl, KernelOp, Target, Tolerance, register
+from mstar.platforms import current_platform
 
 _FUSED_DTYPES = (torch.float16, torch.bfloat16)
 _WARM_SHAPES = (
@@ -230,6 +232,10 @@ def _fused_add_inputs(shape, dtype, device, generator=None):
     return hidden_states, residual, weight, 1e-6, False
 
 
+def _table_unavailable(target: Target) -> str | None:
+    return None if current_platform.is_rocm() else "only the ROCm kernel reads fused_add_rms_norm tables"
+
+
 # In place: ``residual += x``, then ``x = rms_norm(residual)`` (Gemma's
 # ``(1 + weight)`` when ``gemma_mode``). The op keeps the fused kernel behind a
 # graph boundary: FlashInfer's wrapper is plain Python, so Dynamo would break
@@ -239,6 +245,14 @@ FUSED_ADD_RMS_NORM = register(
         name="fused_add_rms_norm",
         shape=("hidden",),
         bucket="rows",
+        impls=(
+            Impl("triton", _table_unavailable, Tolerance.rounded_once(),
+                 doc="M*'s 2-D tile kernel (mstar.kernels.triton.norm); config: its KNOBS"),
+            Impl("flashinfer", _table_unavailable, Tolerance.rounded_once(),
+                 doc="AMD FlashInfer's kernel, which shapes without an entry run"),
+        ),
+        doc="the in-place residual add + RMSNorm's kernel on AMD GPUs by hidden size and token count (rms_norm.rocm)",
+        sweep_dtypes=("bfloat16", "float16"),
         schema="(Tensor(a!) x, Tensor(b!) residual, Tensor weight, float eps, bool gemma_mode) -> ()",
         fake=_fused_add_rms_norm_fake,
         reference=_unfused_add_rms_norm,

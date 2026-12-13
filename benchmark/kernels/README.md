@@ -78,6 +78,15 @@ gets faster on a GPU without a change to model code.
 
 ## The ops
 
+- `fused_add_rms_norm`: the in-place residual add + RMSNorm on AMD GPUs
+  (`mstar.engine.resources.rms_norm.rocm`; `--dtype bfloat16|float16 --shape hidden=...`), rows by
+  token count: M\*'s 2-D tile Triton kernel (`triton`, config `elems_per_thread` and
+  `rows_per_program`, powers of two, and `waves_per_eu` >= 0) or AMD FlashInfer's (`flashinfer`,
+  what a shape without an entry runs). A candidate must match the op's fp64 reference (the new
+  residual bit for bit, the output rounded once) before it is timed. The sweep times Gemma's
+  `(1 + weight)` form and records it as `gemma`. The rows serve both forms. Each graph holds 16 in-place
+  launches to amortize HIP graph replay overhead. The sweep reports median time per launch across
+  three trials and keeps FlashInfer above the largest measured bucket.
 - `moe_gemm`: `fused_experts`' bf16 grouped GEMMs (Qwen3-Omni, Command A+): tiles per token
   count.
 - `moe_decode`: the small-batch fp8 MoE's per-pair kernels (`--dtype float8_e4m3fn --shape
