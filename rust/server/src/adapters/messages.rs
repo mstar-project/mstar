@@ -208,10 +208,22 @@ pub(super) fn flatten_template_kwargs(mk: &mut Map<String, Value>, template_kwar
     }
 }
 
-/// `TextChatAdapter.chat_to_request`: text-only LLMs, which refuse what they
-/// cannot serve rather than dropping it. Remote media is never fetched.
+/// `TextChatAdapter`: text-only LLMs, which refuse every attachment. Remote
+/// media is never fetched.
 pub(super) fn text_only_chat(req: &ChatCompletionRequest, upload_dir: &Path) -> Result<SubmitArgs, String> {
-    let (text, file_paths, in_mods, parts) = flatten_messages(&req.messages, upload_dir, false)?;
+    llm_chat(req, upload_dir, &[], false)
+}
+
+/// `LLMChatAdapter.chat_to_request`: an LLM that takes text and `media` (its
+/// `media_modalities`), saved as the VLM chats save theirs, and refuses what it
+/// cannot serve rather than dropping it.
+pub(super) fn llm_chat(
+    req: &ChatCompletionRequest,
+    upload_dir: &Path,
+    media: &[&str],
+    allow_remote: bool,
+) -> Result<SubmitArgs, String> {
+    let (text, file_paths, in_mods, parts) = flatten_messages(&req.messages, upload_dir, allow_remote)?;
     let refuse = |message: String| {
         // a refused chat is never submitted, so nothing else removes its attachments
         for path in file_paths.values().flatten() {
@@ -220,12 +232,13 @@ pub(super) fn text_only_chat(req: &ChatCompletionRequest, upload_dir: &Path) -> 
         Err(message)
     };
     let other: std::collections::BTreeSet<&str> =
-        in_mods.iter().map(String::as_str).filter(|m| *m != "text").collect();
+        in_mods.iter().map(String::as_str).filter(|m| *m != "text" && !media.contains(m)).collect();
     if !other.is_empty() {
         let listed: Vec<String> = other.iter().map(|m| crate::media::py_repr(m)).collect();
-        return refuse(format!("this model takes text only; the messages carry [{}]", listed.join(", ")));
+        let takes = std::iter::once("text").chain(media.iter().copied()).collect::<Vec<_>>().join(" and ");
+        return refuse(format!("this model takes {takes} only; the messages carry [{}]", listed.join(", ")));
     }
-    if text.as_deref().is_none_or(str::is_empty) {
+    if text.as_deref().is_none_or(str::is_empty) && file_paths.is_empty() {
         return refuse("messages carry no text content".to_string());
     }
     for (name, value) in [("max_tokens", req.max_tokens), ("max_completion_tokens", req.max_completion_tokens)] {
@@ -251,8 +264,8 @@ pub(super) fn text_only_chat(req: &ChatCompletionRequest, upload_dir: &Path) -> 
         tokens: None,
         report_usage: false,
         text,
-        file_paths: BTreeMap::new(),
-        // one per part, all text past the refusal: a model that rebuilds its turns from the modalities keeps them all
+        file_paths,
+        // one per part: a model that rebuilds its turns from the modalities keeps them all
         input_modalities: in_mods,
         output_modalities: vec!["text".to_string()],
         model_kwargs: mk,

@@ -64,8 +64,8 @@ export const modelCards = [
     vendor: "Thinking Machines",
     logo: "https://cdn-avatars.huggingface.co/v1/production/uploads/680a76de1b8d08640089fab0/r60-JyW_pv4llgjEyDYj9.png",
     href: "/models/inkling2",
-    blurb: "A looped mixture-of-experts text model on one GPU.",
-    inputs: ["text"],
+    blurb: "A looped mixture-of-experts model that answers about text and images on one GPU.",
+    inputs: ["text", "image"],
     outputs: ["text"],
   },
   {

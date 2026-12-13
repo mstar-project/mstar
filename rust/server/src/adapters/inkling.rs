@@ -83,7 +83,7 @@ impl OpenAIAdapter for InklingChat {
         &self,
         req: &ChatCompletionRequest,
         upload_dir: &Path,
-        _allow_remote: bool,
+        allow_remote: bool,
     ) -> Result<SubmitArgs, String> {
         // flatten_messages refuses a tool turn; the template takes each turn's role
         // from template_messages below, so the base checks read a tool result as user text
@@ -91,32 +91,21 @@ impl OpenAIAdapter for InklingChat {
         for m in checked.messages.iter_mut().filter(|m| m.role == "tool") {
             m.role = "user".to_string();
         }
-        let mut args = text_only_chat(&checked, upload_dir)?;
-        let kwargs = args
-            .model_kwargs
-            .into_iter()
-            .map(|(k, v)| (k, gk::Kwarg::Json(v)))
-            .collect();
-        let mut mk = gk::into_map(gk::normalize(kwargs)?);
-        let (tools, forced) = options(&mut mk)?;
-        let messages = template_messages(&req.messages)?;
-        if req.wide_integer.is_some() {
-            // `glm_chat.check_numbers`: serde read it as a float, where Python keeps the integer, so the two
-            // frontends would render it differently
-            return Err("integers in messages and tools must be within 64 bits".to_string());
+        // images as the VLM chats take them (`InklingChatAdapter.media_modalities`)
+        let mut args = llm_chat(&checked, upload_dir, &["image"], allow_remote)?;
+        match template_kwargs(req, std::mem::take(&mut args.model_kwargs)) {
+            Ok(mk) => {
+                args.model_kwargs = mk;
+                Ok(args)
+            }
+            Err(e) => {
+                // a refused chat is never submitted, so nothing else removes the images it saved
+                for path in args.file_paths.values().flatten() {
+                    let _ = std::fs::remove_file(path);
+                }
+                Err(e)
+            }
         }
-        mk.insert("messages".to_string(), messages);
-        if let Some(tools) = tools {
-            mk.insert("tools".to_string(), tools);
-        }
-        if let Some(name) = forced {
-            mk.insert(
-                "reply_prefix".to_string(),
-                Value::from(forced_prefix(&name)),
-            );
-        }
-        args.model_kwargs = mk;
-        Ok(args)
     }
 
     fn output_parser(
@@ -139,6 +128,97 @@ impl OpenAIAdapter for InklingChat {
         let (_, forced) = options(&mut mk)?;
         Ok(Some(Box::new(ReplyParser::new(forced, single_call, calls))))
     }
+}
+
+/// The model kwargs past `llm_chat`'s checks, in `InklingChatAdapter.chat_to_request`'s order: the
+/// generation knobs normalized, images only in user and tool turns, the tool options, the template's
+/// messages and tools, and a forced call's opening.
+fn template_kwargs(
+    req: &ChatCompletionRequest,
+    model_kwargs: Map<String, Value>,
+) -> Result<Map<String, Value>, String> {
+    let kwargs = model_kwargs
+        .into_iter()
+        .map(|(k, v)| (k, gk::Kwarg::Json(v)))
+        .collect();
+    let mut mk = gk::into_map(gk::normalize(kwargs)?);
+    check_images(req)?;
+    let (tools, forced) = options(&mut mk)?;
+    let messages = match template_messages(&req.messages)? {
+        Value::Array(items) => Value::Array(items.into_iter().map(template_parts).collect()),
+        other => other,
+    };
+    if req.wide_integer.is_some() {
+        // `glm_chat.check_numbers`: serde read it as a float, where Python keeps the integer, so the two
+        // frontends would render it differently
+        return Err("integers in messages and tools must be within 64 bits".to_string());
+    }
+    mk.insert("messages".to_string(), messages);
+    if let Some(tools) = tools {
+        mk.insert("tools".to_string(), tools);
+    }
+    if let Some(name) = forced {
+        mk.insert(
+            "reply_prefix".to_string(),
+            Value::from(forced_prefix(&name)),
+        );
+    }
+    Ok(mk)
+}
+
+/// `inkling_chat.check_images`: an image outside a user or tool turn, in a part of another type than
+/// `image_url` or with no URL, which would fail only once the request had been submitted.
+fn check_images(req: &ChatCompletionRequest) -> Result<(), String> {
+    for m in &req.messages {
+        let Some(Content::Parts(parts)) = &m.content else {
+            continue;
+        };
+        for part in parts {
+            match part.get("type").and_then(Value::as_str) {
+                Some(kind @ ("image" | "input_image")) => {
+                    return Err(format!(
+                        "images go in image_url parts; this chat has a part of type {kind}"
+                    ));
+                }
+                Some("image_url") => {}
+                _ => continue,
+            }
+            if m.role != "user" && m.role != "tool" {
+                return Err(format!(
+                    "images go in user and tool turns; this chat has one in a turn of role {}",
+                    m.role
+                ));
+            }
+            let url = part.pointer("/image_url/url").and_then(Value::as_str);
+            if url.unwrap_or("").is_empty() {
+                return Err("an image_url part needs a url".to_string());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A message with its content list as the chat template reads it (`inkling_chat.template_parts`): text
+/// parts as `{"type", "text"}` and each image as the empty item the template writes the image token for.
+fn template_parts(mut message: Value) -> Value {
+    if let Some(Value::Array(content)) = message.get_mut("content") {
+        for part in content.iter_mut() {
+            let kind = part.get("type").and_then(Value::as_str).map(str::to_string);
+            match kind.as_deref() {
+                Some("image_url") => *part = serde_json::json!({"type": "image", "image": ""}),
+                Some("text") => {
+                    let text = part
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    *part = serde_json::json!({"type": "text", "text": text});
+                }
+                _ => {}
+            }
+        }
+    }
+    message
 }
 
 /// Takes `tools` and `tool_choice` out of `mk` (`InklingChatAdapter._options`);

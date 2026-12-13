@@ -1,6 +1,6 @@
 ---
 title: "Inkling 2 Mini"
-description: "Serve the looped mixture-of-experts text model on one GPU and set its thinking effort."
+description: "Serve the looped mixture-of-experts model on one GPU, ask it about images and set its thinking effort."
 ---
 
 import { RecipeSummary } from "/snippets/recipe-summary.jsx";
@@ -10,15 +10,17 @@ import { ModelGraphFigure } from "/snippets/fig-model-graph.jsx";
 
 <RecipeSummary models={modelCards} page="/models/inkling2" />
 
-Inkling 2 Mini is a looped mixture-of-experts model with 26.4B parameters, 3.4B of them active per token. It stores 24 layers and runs the middle 12 three times for each token. Its attention uses a learned bias over the distance between tokens in place of rotary position embeddings. M* serves it as text in and text out. The checkpoint also takes images, and M* does not serve its vision tower yet.
+Inkling 2 Mini is a looped mixture-of-experts model with 26.4B parameters, 3.4B of them active per token. It stores 24 layers and runs the middle 12 three times for each token. Its attention uses a learned bias over the distance between tokens in place of rotary position embeddings. It reads text and images and answers in text. Its vision encoder turns each 40-pixel tile of an image into one token without resizing the image, so a larger image takes more tokens.
 
 The checkpoint stores its experts in NVFP4 and MXFP8. M* expands them to BF16 while loading, so the model takes about 53 GB of GPU memory.
 
 <ModelGraphFigure
   nodes={[
+    { name: "vision_encoder", role: "enc", walks: [{ name: "prefill_vision" }] },
     { name: "LLM", role: "llm", keeps: ["KV pages", "convolution states", "sampler"],
-      walks: [{ name: "prefill_text" }, { name: "decode", loop: "once per token", out: "text" }] },
+      walks: [{ name: "prefill_text" }, { name: "prefill_vision" }, { name: "decode", loop: "once per token", out: "text" }] },
   ]}
+  edges={[{ from: "vision_encoder", to: "LLM" }]}
 />
 
 ## Deploy {#serve}
@@ -70,12 +72,51 @@ print(text.decode())
 '
 ```
 
+### Ask about an image {#describe-image}
+
+Supply a photograph as `scene.png` and read the model's description.
+
+**Python SDK**
+
+```python
+from mstar import MStarClient
+
+client = MStarClient("http://localhost:8000")
+print(client.generate(
+    text='Describe this image in one sentence.',
+    images='scene.png',
+    input_modalities=('image', 'text'),
+    output_modalities=('text',),
+    reasoning_effort='low',
+).text)
+```
+
+**curl**
+
+```bash
+curl -fsS http://localhost:8000/generate \
+  --form-string 'text=Describe this image in one sentence.' \
+  -F files=@scene.png \
+  --form-string input_modalities=image,text \
+  --form-string output_modalities=text \
+  --form-string streaming=false \
+  --form-string 'model_kwargs={"reasoning_effort": "low"}' \
+  | python3 -c '
+import base64, json, sys
+
+outputs = json.load(sys.stdin)["outputs"]
+text = b"".join(base64.b64decode(chunk["data"]) for chunk in outputs["text"])
+print(text.decode())
+'
+```
+
 ### Chat {#chat}
 
 `POST /v1/chat/completions` renders each message in its role through the checkpoint's chat template: `system`, `developer` (as `system`), `user`, `assistant` with its `reasoning_content` and `tool_calls`, and `tool`; another role gets a 400. The reply splits into `reasoning_content`, `content` and `tool_calls` (`finish_reason: "tool_calls"`), as vLLM's and SGLang's Inkling parsers split it: a thinking block is reasoning, a text block, a tool error or a call written as text is content, and a JSON call is a call, under the name the model gives it.
 
 - `tools` (function tools) and `tool_choice`: `auto` (the default), `none`, which leaves the tools out of the prompt and drops any call the model writes anyway, or `required` over one tool or a named function, which the prompt forces by opening the call, so the reply has no reasoning before it. `parallel_tool_calls: false` ends the reply at its first call, and a named function's call ends the reply too. `required` over several tools gets a 400.
 - A call's `arguments` stream as the model writes them. A reply cut off inside a call keeps it as far as it got, with `finish_reason` `length`. A call is read from the head the template writes, `{"name":...,"args":`; vLLM's parser, which reads the payload whole, also takes a call with no `args` (as `{}`) or with `args` first.
+- `image_url` parts (data URLs; http(s) URLs only with `MSTAR_ALLOW_REMOTE=1`) go in user and tool turns, where they sit among the text, as many as the prompt holds; an image alone is a prompt. An image in a system or assistant turn, or in another kind of part, gets a 400. Audio and video parts get a 400.
 - `reasoning_effort` works flat in the body or under `chat_template_kwargs`.
 
 ```python
@@ -105,7 +146,9 @@ On `/generate` the reply keeps the model's own markers, such as `<|content_think
 
 ## Limits {#limits}
 
-- Text only. Image inputs are refused.
+- Text and images only. Audio and video inputs are refused.
+- An image takes one token per 40 × 40 pixel tile, 16,384 at most (about 26 megapixels); a larger one gets a 400. A prompt's images and text share the 32,768-token context.
+- A transparent image is drawn on a grey checkerboard before the model sees it, as Thinking Machines' processor does.
 - No prefix caching. Each request prefills its whole prompt.
 - One GPU. The model has no tensor-parallel layers yet.
 - A `min_p` above 0 is refused, since the checkpoint sets none.

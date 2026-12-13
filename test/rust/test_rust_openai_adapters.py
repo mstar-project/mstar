@@ -33,7 +33,13 @@ from test_rust_frontend import (
     _wait_healthy,
 )
 
-from mstar.api_server.openai.adapters import ADAPTER_REGISTRY, CHAT_REQUEST_FIELDS, ChatLimits, OpenAIAdapter
+from mstar.api_server.openai.adapters import (
+    ADAPTER_REGISTRY,
+    CHAT_REQUEST_FIELDS,
+    ChatLimits,
+    LLMChatAdapter,
+    OpenAIAdapter,
+)
 from mstar.api_server.rust_frontend import (
     CHAT_TEMPLATE_ENV,
     OPENAI_ADAPTER_ENV,
@@ -211,10 +217,10 @@ def _chat_classes() -> list[str]:
                   if a.supports_chat and (c, "chat") not in NOT_PORTED)
 
 
-# Text-only chat refuses the multimodal CHAT body; its own table is below,
-# GlmChatAdapter's in test_rust_glm_chat.py and InklingChatAdapter's in
-# test_rust_inkling_chat.py.
-TEXT_ONLY_CHAT = {"TextChatAdapter", "GlmChatAdapter", "InklingChatAdapter"}
+# Text-only chat refuses the multimodal CHAT body; its own table is below, and
+# GlmChatAdapter's in test_rust_glm_chat.py. InklingChatAdapter takes images:
+# its tools and reply have their own table in test_rust_inkling_chat.py.
+TEXT_ONLY_CHAT = {"TextChatAdapter", "GlmChatAdapter"}
 CHAT_CLASSES = [c for c in _chat_classes() if c not in TEXT_ONLY_CHAT]
 
 
@@ -265,6 +271,8 @@ def test_a_request_field_under_chat_template_kwargs_is_refused_alike(cls, tmp_pa
 def test_a_chat_reaches_the_backend_as_the_python_adapter_builds_it(cls, fields, tmp_path):
     """``max_completion_tokens: 0`` is kept, not replaced by ``max_tokens``, as in Python."""
     model = _model_of(cls)
+    if fields and isinstance(ADAPTER_REGISTRY[model], LLMChatAdapter):
+        pytest.skip("an LLM chat refuses a budget under 1 (test_rust_inkling_chat.py)")
     stub = _StubAPIServer()
     body = {**CHAT, **fields}
     with _model_stack(model, stub) as (port, _upload):

@@ -367,7 +367,7 @@ class MuseGlimmer(Model):
 
 
 class Inkling2Mini(Model):
-    """Inkling 2 Mini (text in, text out as served) benchmark metadata."""
+    """Inkling 2 Mini (text and image in, text out) benchmark metadata."""
 
     HF_URL = "thinkingmachines/Inkling-2-Mini"
 
@@ -375,7 +375,7 @@ class Inkling2Mini(Model):
         return self.HF_URL
 
     def get_supported_modalities(self):
-        return {RequestType.T2T}
+        return {RequestType.T2T, RequestType.I2T}
 
     def get_model_kwargs(self, request_type: RequestType):
         # the checkpoint samples at temperature 1 by default; every engine decodes greedily here, so they generate

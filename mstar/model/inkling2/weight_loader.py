@@ -1,4 +1,5 @@
-"""Loading the Inkling 2 checkpoint's text stack into `Inkling2ForCausalLM`.
+"""Loading the Inkling 2 checkpoint's text stack into `Inkling2ForCausalLM`, and its vision tower into
+`Inkling2VisionTower` (`load_inkling2_vision_weights`: bf16 there as here, renames only).
 
 The checkpoint names its tensors as Thinking Machines' code does (``model.llm.layers.N.attn.wq_du``);
 `_param_name` maps each to this stack's parameter. Three take more than a rename:
@@ -169,8 +170,10 @@ def _copy(params: dict[str, nn.Parameter], name: str, value: torch.Tensor, fille
 
 
 def _expected(model: nn.Module) -> set[str]:
-    """What a whole load fills (`_copy`'s keys): each parameter, or each shard of a fused one."""
-    fused = {f"{path}.weight": m for path, m in model.named_modules() if isinstance(m, FusedColumnLinear)}
+    """What a whole load fills (`_copy`'s keys): each parameter, or each shard of a fused one (its weight's and,
+    with one, its bias's)."""
+    fused = {f"{path}.{name}": m for path, m in model.named_modules() if isinstance(m, FusedColumnLinear)
+             for name in ("weight", "bias") if getattr(m, name) is not None}
     out = set()
     for name, _ in model.named_parameters():
         out |= {f"{name}:{shard}" for shard in fused[name]._shard_sizes} if name in fused else {name}
@@ -238,4 +241,53 @@ def load_inkling2_weights(model: nn.Module, path: str | Path, device: torch.devi
     missing = sorted(_expected(model) - filled)
     if missing:
         raise ValueError(f"{len(missing)} parameter(s) got no weight, e.g. {missing[:5]}")
+    return filled
+
+
+_VISION = "model.visual."
+
+
+# the checkpoint's attention and MLP names -> the shared ViT blocks' (`qwen3_vit`): q, k and v into one fused
+# weight's shards, the output projection and the MLP renamed
+_VISION_RENAMES = {
+    "self_attn.q_proj": ("self_attn.qkv", "q"), "self_attn.k_proj": ("self_attn.qkv", "k"),
+    "self_attn.v_proj": ("self_attn.qkv", "v"), "self_attn.out_proj": ("self_attn.proj", None),
+    "mlp.c_fc": ("mlp.linear_fc1", None), "mlp.c_proj": ("mlp.linear_fc2", None),
+}
+
+
+def _vision_param_name(key: str) -> tuple[str, str | None]:
+    """A ``model.visual.`` checkpoint suffix as its `Inkling2VisionTower` parameter, and its shard of a fused one."""
+    name = key.removeprefix("backbone.").removeprefix("embeddings.").replace(".gamma", "")
+    for old, (new, shard) in _VISION_RENAMES.items():
+        if f".{old}." in name:
+            return name.replace(f".{old}.", f".{new}."), shard
+    return name, None
+
+
+def load_inkling2_vision_weights(
+    tower: nn.Module, path: str | Path, device: torch.device | str = "cpu",
+) -> set[str]:
+    """Fill every parameter of ``tower`` (an `Inkling2VisionTower`) from the checkpoint's ``model.visual.``
+    tensors, bf16 there as here. Returns the parameter names filled; raises on any parameter left unfilled or
+    tensor left unread."""
+    params = dict(tower.named_parameters())
+    files = sorted(Path(path).glob("model*.safetensors"))
+    if not files:
+        raise FileNotFoundError(f"no model*.safetensors under {path}")
+    filled: set[str] = set()
+    unused: list[str] = []
+    for file in files:
+        with safe_open(str(file), framework="pt", device=str(device)) as f:
+            for full in (k for k in f.keys() if k.startswith(_VISION)):
+                name, shard = _vision_param_name(full[len(_VISION):])
+                if name not in params:
+                    unused.append(full)
+                    continue
+                _copy(params, name, f.get_tensor(full), filled, shard)
+    if unused:
+        raise ValueError(f"{len(unused)} vision tensor(s) map to no parameter, e.g. {unused[:5]}")
+    missing = sorted(_expected(tower) - filled)
+    if missing:
+        raise ValueError(f"{len(missing)} vision parameter(s) got no weight, e.g. {missing[:5]}")
     return filled

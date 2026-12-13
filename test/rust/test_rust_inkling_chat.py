@@ -5,7 +5,9 @@ reaches the backend as ``InklingChatAdapter`` builds it (the messages, tools and
 refused with its 400 in OpenAI's error envelope. The reply comes back split into reasoning, content and tool
 calls, whole and streamed, in every chunking of the model's bytes. Skipped unless the ``mstar_rust`` extension
 is installed and the server binary is built."""
+import base64
 import json
+from pathlib import Path
 
 import pytest
 
@@ -13,7 +15,7 @@ pytest.importorskip("mstar_rust")
 
 from test_rust_frontend import BINARY, _model_stack
 from test_rust_glm_chat import CHUNKINGS, SERVED, TIME, WEATHER, _folded, _GlmStub, _pieces, _rust_reply, _submission
-from test_rust_openai_adapters import _post, _python_request
+from test_rust_openai_adapters import PNG, _files, _post, _python_request
 
 from mstar.api_server.openai.adapters import ADAPTER_REGISTRY, ChatLimits
 from mstar.utils.client_errors import scrub_paths
@@ -54,6 +56,13 @@ CASES = {
     "tool-choice-none": _chat(tools=[WEATHER], tool_choice="none"),
     "parallel-off": _chat(tools=[WEATHER], parallel_tool_calls=False),
     "template-kwargs": _chat(chat_template_kwargs={"reasoning_effort": "high"}),
+    # an image goes to the template as its empty item, in its place among the turn's text
+    "image": {"model": MODEL, "tools": [WEATHER], "messages": [{"role": "user", "content": [
+        {"type": "text", "text": "what is this?"},
+        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{PNG}"}},
+        {"type": "text", "text": "one word"}]}]},
+    "image-alone": {"model": MODEL, "messages": [{"role": "user", "content": [
+        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{PNG}"}}]}]},
     # refusals, in the adapter's order
     "forced-of-two": _chat(tools=[WEATHER, TIME], tool_choice="required"),
     "required-without-tools": _chat(tool_choice="required"),
@@ -67,6 +76,24 @@ CASES = {
         {"role": "assistant", "tool_calls": [{"function": {"name": "f", "arguments": "{oops"}}]}]},
     "role-function": {"model": MODEL, "messages": [{"role": "function", "content": "x"},
                                                    {"role": "user", "content": "hi"}]},
+    # refused after the image is saved: the upload is removed on both (a text chat's budget under 1 too)
+    "image-zero-max": {"model": MODEL, "max_completion_tokens": 0, "messages": [
+        {"role": "user", "content": [{"type": "image_url", "image_url": {"url": f"data:image/png;base64,{PNG}"}}]}]},
+    "image-then-bad-tool-choice": {"model": MODEL, "tools": [WEATHER], "tool_choice": "any", "messages": [
+        {"role": "user", "content": [{"type": "image_url", "image_url": {"url": f"data:image/png;base64,{PNG}"}}]}]},
+    "image-in-an-assistant-turn": {"model": MODEL, "messages": [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": [{"type": "image_url", "image_url": {"url": f"data:image/png;base64,{PNG}"}}]},
+        {"role": "user", "content": "and?"}]},
+    "image-part": {"model": MODEL, "messages": [{"role": "user", "content": [
+        {"type": "text", "text": "what is this?"}, {"type": "image", "image": PNG}]}]},
+    "input-image-part": {"model": MODEL, "messages": [{"role": "user", "content": [
+        {"type": "text", "text": "what is this?"}, {"type": "input_image", "image_url": "x"}]}]},
+    "image-without-a-url": {"model": MODEL, "messages": [{"role": "user", "content": [
+        {"type": "text", "text": "what is this?"}, {"type": "image_url", "image_url": {"url": ""}}]}]},
+    "audio": {"model": MODEL, "messages": [{"role": "user", "content": [
+        {"type": "text", "text": "hi"},
+        {"type": "input_audio", "input_audio": {"data": "UklGRg==", "format": "wav"}}]}]},
 }
 
 
@@ -75,6 +102,13 @@ def server():
     stub = _GlmStub()
     with _model_stack(MODEL, stub) as (port, upload):
         yield port, upload, stub
+
+
+def _images(body: dict) -> dict[str, list[bytes]]:
+    """The image bytes ``body``'s data URLs carry, in order, as a submit's files hold them."""
+    urls = [p["image_url"]["url"] for m in body["messages"] if isinstance(m.get("content"), list)
+            for p in m["content"] if p.get("type") == "image_url"]
+    return {"image": [base64.b64decode(u.split(",", 1)[1]) for u in urls]} if urls else {}
 
 
 @pytest.mark.parametrize("case", sorted(CASES))
@@ -88,18 +122,22 @@ def test_an_inkling_chat_reaches_the_backend_as_the_adapter_builds_it(case, serv
         refusal = None
     except ValueError as e:
         want, refusal = None, scrub_paths(str(e))
-    port, _upload, stub = server
+    port, upload, stub = server
     before = len(stub.submitted)
+    uploads = set(Path(upload).rglob("*"))
     status, data = _post(port, "/v1/chat/completions", body, timeout=30)
     if refusal is not None:
         assert (status, json.loads(data)) == (
             400, {"error": {"message": refusal, "type": "invalid_request_error", "code": 400}})
         assert len(stub.submitted) == before
+        # nothing new; the server removes an accepted chat's uploads a minute on, so some may be gone
+        assert set(Path(upload).rglob("*")) <= uploads, "a refused chat left an upload"
         return
     assert status == 200, data
     sub = stub.submitted[-1]
     assert _submission(sub["text"], sub["in"], sub["out"], sub["mk"], sub["parts"]) == _submission(
         want.text, want.input_modalities, want.output_modalities, want.model_kwargs, want.prompt_parts)
+    assert _files(sub["files"]) == _files(want.file_paths) == _images(body)
 
 
 REPLY_CASES = {

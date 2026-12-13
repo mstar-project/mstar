@@ -1783,11 +1783,14 @@ class HiggsAudioAdapter(OpenAIAdapter):
         )
 
 
-class TextChatAdapter(OpenAIAdapter):
-    """Text-only LLMs: chat messages in, text out. The model's ``process_prompt``
-    applies its own chat template; sampling fields reach it as model_kwargs."""
+class LLMChatAdapter(OpenAIAdapter):
+    """LLM chat: messages in, text out, refusing what the model cannot serve
+    rather than dropping it. The model's ``process_prompt`` applies its own chat
+    template; sampling fields reach it as model_kwargs."""
 
     supports_chat = True
+    # attachments the model takes besides text ("image", say), saved as the VLM chats save them; any other is refused
+    media_modalities: tuple[str, ...] = ()
     # set by a subclass whose output parser splits tool calls out of the reply
     serves_tool_calls = False
     # set by a subclass whose replies the chat handler ends at a stop string
@@ -1801,25 +1804,30 @@ class TextChatAdapter(OpenAIAdapter):
                               serves_stop_strings=self.serves_stop_strings)
         self.stop_strings(req)
         text, file_paths, modalities, parts = flatten_messages(req.messages, upload_dir, allow_remote=False)
-        # an image or audio part was decoded to disk and then dropped: the model
-        # answered as if it had seen it
-        other = sorted(set(modalities) - {"text"})
-        if other:
+        try:
+            # an image or audio part was decoded to disk and then dropped: the model
+            # answered as if it had seen it
+            other = sorted(set(modalities) - {"text", *self.media_modalities})
+            if other:
+                takes = " and ".join(["text", *self.media_modalities])
+                raise ValueError(f"this model takes {takes} only; the messages carry {other}")
+            if not text and not file_paths:
+                raise ValueError("messages carry no text content")
+            for name in ("max_tokens", "max_completion_tokens"):
+                value = getattr(req, name, None)
+                if value is not None and value < 1:
+                    raise ValueError(f"{name} must be at least 1, got {value}")
+            _apply_sampling(req, mk)
+            # extra_body can override max_tokens with anything; a string reached the
+            # conductor's min() and took its whole message batch down
+            mk = normalize_generation_kwargs(mk)
+        except BaseException:
             # nothing submits or cleans up after a refused chat's uploads
             media_io.remove_uploads(file_paths, upload_dir)
-            raise ValueError(f"this model takes text only; the messages carry {other}")
-        if not text:
-            raise ValueError("messages carry no text content")
-        for name in ("max_tokens", "max_completion_tokens"):
-            value = getattr(req, name, None)
-            if value is not None and value < 1:
-                raise ValueError(f"{name} must be at least 1, got {value}")
-        _apply_sampling(req, mk)
-        # extra_body can override max_tokens with anything; a string reached the
-        # conductor's min() and took its whole message batch down
-        mk = normalize_generation_kwargs(mk)
+            raise
         return SubmitArgs(
             text=text,
+            file_paths=file_paths or None,
             input_modalities=modalities,
             output_modalities=["text"],
             model_kwargs=mk,
@@ -1839,6 +1847,10 @@ class TextChatAdapter(OpenAIAdapter):
         else:
             raise ValueError("stop must be a string or a list of strings")
         return check_stop_strings(stops, "stop")
+
+
+class TextChatAdapter(LLMChatAdapter):
+    """Text-only LLMs: every attachment is refused."""
 
 
 # Without a grammar the prompt can open a call but not hold its name to the tools offered: a name the
@@ -1981,7 +1993,7 @@ class GlmChatAdapter(TextChatAdapter):
         return tools, template_kwargs, forced
 
 
-class InklingChatAdapter(TextChatAdapter):
+class InklingChatAdapter(LLMChatAdapter):
     """Inkling 2: the messages with their roles, past reasoning and calls, and ``tools``, go to the checkpoint's
     chat template; the reply comes back with ``reasoning_content`` and ``tool_calls`` split out, as vLLM's and
     SGLang's ``inkling`` parsers split it (`inkling_chat`).
@@ -1992,10 +2004,13 @@ class InklingChatAdapter(TextChatAdapter):
     ``"required"`` over several tools is a 400, since the model would name the function and could name one not
     offered. ``parallel_tool_calls: false`` ends the request at the end of its first call, as does a named
     function. ``reasoning_effort`` reaches the template as on the text chat, top level or in
-    ``chat_template_kwargs``.
+    ``chat_template_kwargs``. Images (``image_url`` parts) go where they sit in their turn: the template gets
+    an empty image item there, as `multimodal.messages_from_parts` writes one, and the image itself is saved
+    as the VLM chats save theirs.
     """
 
     serves_tool_calls = True
+    media_modalities = ("image",)
 
     def chat_to_request(
         self, req: ChatCompletionRequest, upload_dir: Path, limits: ChatLimits | None = None,
@@ -2006,14 +2021,20 @@ class InklingChatAdapter(TextChatAdapter):
             m.model_copy(update={"role": "user"}) if m.role == "tool" else m for m in req.messages
         ]})
         args = super().chat_to_request(checked, upload_dir, limits)
-        mk = args.model_kwargs
-        tools, forced = self._options(mk)
-        mk["messages"] = glm_chat.template_messages(req.messages)
-        if tools:
-            mk["tools"] = tools
-        glm_chat.check_numbers([mk["messages"], tools])
-        if forced is not None:
-            mk["reply_prefix"] = inkling_chat.forced_prefix(forced)
+        try:
+            mk = args.model_kwargs
+            inkling_chat.check_images(req.messages)
+            tools, forced = self._options(mk)
+            mk["messages"] = [inkling_chat.template_parts(m) for m in glm_chat.template_messages(req.messages)]
+            if tools:
+                mk["tools"] = tools
+            glm_chat.check_numbers([mk["messages"], tools])
+            if forced is not None:
+                mk["reply_prefix"] = inkling_chat.forced_prefix(forced)
+        except BaseException:
+            # a refused chat is never submitted, so nothing else removes the images it saved
+            media_io.remove_uploads(args.file_paths or {}, upload_dir)
+            raise
         return args
 
     def make_output_parser(self, req: ChatCompletionRequest) -> inkling_chat.InklingReplyParser:
