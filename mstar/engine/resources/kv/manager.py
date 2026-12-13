@@ -5200,6 +5200,18 @@ class KVManager(AttentionResource):
             len(stream.lent.intersection(stream.leased())) for stream in streams
         )
 
+    def guarantee(self, rid: str) -> bool:
+        """Guarantee ``rid``, which holds an allotment, if the room covers every page it grows into, less what `_kept`
+        keeps for a waiting request, and return whether it is guaranteed. It is never preempted from then on, and the
+        only pages it can wait for are ones it lent, to requests a drop frees. At one rank: no move tells the others."""
+        with self._lock:
+            if rid not in self._guaranteed:
+                allotment, grows = self._allotments.get(rid), self._grows(rid)
+                if allotment is None or grows - allotment.remaining > self._room() - self._kept:
+                    return False
+                self._guarantee_allotted(rid, grows)
+            return True
+
     def _guarantee_allotted(self, rid: str, grows: int) -> None:
         """Guarantee ``rid``, which holds an allotment, with every page it ``grows`` into in the allotment."""
         self._guarantee(rid)

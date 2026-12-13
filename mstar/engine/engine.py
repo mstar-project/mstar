@@ -1823,7 +1823,7 @@ class Engine:
                 if chunk is not None:
                     req_inputs = self._prepare_chunk(batch, rid, row_walk, chunk)
                     if cached_end:
-                        self._check_media_cached(batch.node_name, row_walk, req_inputs, cached_end)
+                        self._check_media_cached(batch.node_name, rid, row_walk, req_inputs, cached_end)
                     if req_inputs is None:
                         batch.skipped_rids.add(rid)
                     else:
@@ -1844,7 +1844,7 @@ class Engine:
                 if req_inputs is not None and probe_prefix:
                     req_inputs = self._skip_cached_prefix(batch, rid, req_inputs)
                     if cached_end:
-                        self._check_media_cached(batch.node_name, row_walk, req_inputs, cached_end)
+                        self._check_media_cached(batch.node_name, rid, row_walk, req_inputs, cached_end)
                 if req_inputs is not None and (probe_prefix or mixed):
                     # the submodule reads a mixed step's rows by their own walk
                     req_inputs.graph_walk = row_walk
@@ -1875,7 +1875,11 @@ class Engine:
         The reader's resources admit the request first. They count its whole prompt as pages to come, so a lease taken
         before that holds pages they don't know of, and requests waiting beside each other's leases are never admitted.
         Where they have no room yet the encoder doesn't wait, and encodes everything unless a later check comes before
-        its step (`_prepare_inputs` settles it)."""
+        its step (`_prepare_inputs` settles it).
+
+        No rebuild has the rows of an item left out, so the request can't be dropped from then on. So it leaves one out
+        only if the reader's pools guarantee it its whole room now: requests no drop can free that run short together
+        wait on each other for good. Where they can't, it encodes everything and can be dropped."""
         walk = info.graph_walk
         reader = self._encoder_readers[node_name].get(walk)
         if reader is None or rid in self._cached_media_end:
@@ -1884,13 +1888,21 @@ class Engine:
         if not (outcome.ok and outcome.ready):
             return
         prefix = self._runner.resolve_cached_prefix(rid, reader, walk, _MeasuredRow(None))
-        self._cached_media_end[rid] = self._submodules[node_name].submodule.cached_media_end(
-            info, 0 if prefix is None else prefix.tokens,
-        )
+        end = self._submodules[node_name].submodule.cached_media_end(info, 0 if prefix is None else prefix.tokens)
+        if end and not self._guarantee(reader, rid):
+            end = 0
+        self._cached_media_end[rid] = end
 
-    @staticmethod
-    def _check_media_cached(node_name: str, walk: str, inputs: NodeInputs | None, cached_end: int) -> None:
-        """Raise when a row runs tokens whose media its encoder left out, which would read another item's rows."""
+    def _guarantee(self, node_name: str, rid: int) -> bool:
+        """Whether every KV pool of ``node_name`` guarantees ``rid`` its whole room (`KVManager.guarantee`)."""
+        return all(kv.cache.guarantee(rid) for kv in self.paged_kv_caches() if node_name in kv.nodes)
+
+    def _check_media_cached(
+        self, node_name: str, rid: int, walk: str, inputs: NodeInputs | None, cached_end: int,
+    ) -> None:
+        """Raise when a row runs tokens whose media its encoder left out, which would read another item's rows, or when
+        its request, which loses its rebuild with this step, could still wait for pages others hold."""
+        assert self._guarantee(node_name, rid), f"{node_name}/{walk}: media left out without its whole room guaranteed"
         if inputs is not None and inputs.chunk_start < cached_end:
             raise RuntimeError(
                 f"{node_name}/{walk}: the encoder left out the media in the prompt's first {cached_end} tokens, which "
