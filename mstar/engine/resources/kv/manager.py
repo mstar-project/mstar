@@ -1873,19 +1873,6 @@ class KVManager(AttentionResource):
             stream = self._streams.get(rid, {}).get(label)
             return stream is not None and stream.converted
 
-    def last_item_end(self, rid: str, label: str) -> int:
-        """Where the last image or clip of the prompt ``label`` keys ends, in tokens; 0 with none."""
-        with self._lock:
-            stream = self._streams.get(rid, {}).get(label)
-            if stream is None or stream.chain is None:
-                return 0
-            end = at = 0
-            for span in stream.chain.spans:
-                at += span.length
-                if span.digest is not None:
-                    end = at
-            return end
-
     def chain_key(self, rid: str, label: str, pages: int) -> bytes | None:
         """The index key of the stream's first ``pages`` pages, or None until
         its chain keys that many whole pages."""

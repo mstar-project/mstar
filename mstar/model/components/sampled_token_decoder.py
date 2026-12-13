@@ -165,6 +165,7 @@ class SampledTokenDecoder(TokenStepNode, ARNodeSubmodule):
     # ``ChunkingPolicy`` on its media walks): their lengths are then reported
     # before prepare, so a token budget can cut them (`split_inputs`).
     CHUNKS_MEDIA: bool = False
+
     # False: only decode is captured, and every prefill (text, media, mixed)
     # runs eagerly, for a model whose prefill captures are unmeasured
     CAPTURE_PREFILL = True

@@ -14,11 +14,8 @@ from mstar.api_server.data_worker import PreprocessWorkerThread, _file_state
 from mstar.engine.chunking import ChunkRange
 from mstar.engine.resources import StepContext, StepRunner
 from mstar.engine.resources.base import CachedPrefix
-from mstar.engine.resources.linear_attn import LinearAttnStep
 from mstar.engine.resources.position.config import PositionConfig
 from mstar.engine.resources.position.manager import RopeManager
-from mstar.engine.resources.recurrent import RecurrentStep
-from mstar.engine.resources.step import BucketKey, Segment, SlotLease
 from mstar.model.components.sampled_token_decoder import SampledTokenDecoder
 from mstar.model.keys import KV_CACHE
 from mstar.model.multimodal import (
@@ -233,32 +230,3 @@ def test_each_image_of_a_request_is_keyed_by_its_own_file():
         ("digest", ("image", 1), None), ("ids", "text_inputs", 32),
     ]
     assert "keyed_spans" not in out.metadata, "a prompt of images keys them all"
-
-
-@pytest.mark.parametrize("rows", [1, 2])
-def test_a_captured_step_plans_a_prompt_that_shares_text_before_its_image(rows):
-    """The shared text's end, the image's and the prompt's are three boundaries, and a captured step's index holds two
-    a row: planned with three, the request failed."""
-    import test_gdn_prefix_snapshots as gdn_test
-
-    pool, gdn = gdn_test._build(torch.device("cpu"))
-    pool._kv.last_item_end = lambda rid, label: 700
-    gdn.build_accelerator_graph_buffers([], max_bs=2, max_seq_len=1024)
-    pool.ingest_request("a")
-    pool.resolve_cached_prefix("a", "llm", "prefill", None)
-    pool.apply_cached_prefix(
-        "a", "llm", "prefill", None, pool.cap_cached_prefix("a", "llm", "prefill", CachedPrefix("main", 256, 0)),
-    )
-    segments = (Segment("a", "main", 1000), Segment("pad", "main", 0))[:rows]
-    ctx = StepContext(
-        request_ids=("a",), graph_walk="prefill", slot=0, capture=False,
-        slot_lease=SlotLease(slot=0, bucket=BucketKey(graph_walk="prefill", bs=rows, num_tokens=1024)),
-    )
-    ctx.set_padded_rids(tuple(segment.request_id for segment in segments))
-    step = RecurrentStep(segments=segments)
-    assert pool.admit(step, ctx).ok
-    ctx.plan_results[gdn_test.POOL] = pool.plan(step, ctx)
-
-    gdn.plan(LinearAttnStep(segments=segments), ctx)
-
-    assert sorted(key[2] for key in pool._snap_writes) == [256, 896]

@@ -483,13 +483,6 @@ def test_a_cache_capped_to_state_snapshots_keeps_no_image_end():
     assert answers == [len(TEXT), 3 * PAGE_SIZE - len(TEXT), 0]
 
 
-def test_the_cache_says_where_a_prompts_last_image_ends():
-    node = _Node([TEXT, IMAGE, ASK], [TEXT])
-
-    assert node.kv.last_item_end("seed", "main") == len(TEXT) + IMAGE
-    assert (node.kv.last_item_end(RID, "main"), node.kv.last_item_end("gone", "main")) == (0, 0)
-
-
 def test_a_window_pool_serves_a_repeat_up_to_the_page_before_the_image_end():
     """A hit inside a page would need that page of the window too, so a window pool caches no image end and
     serves the whole pages before it: 48 slots, whose window (16-48) is cached."""

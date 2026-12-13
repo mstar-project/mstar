@@ -59,7 +59,6 @@ class _StubChains:
     def __init__(self):
         self.config = PagedKVConfig(num_layers=1, num_kv_heads=1, head_dim=8, max_seq_len=4 * PAGE, page_size=PAGE)
         self.keys: dict[str, list[bytes]] = {}
-        self.item_ends: dict[str, int] = {}
 
     def add(self, rid: str, tokens: list[int]) -> None:
         whole = len(tokens) // PAGE * PAGE
@@ -74,9 +73,6 @@ class _StubChains:
 
     def chain_keys(self, rid, label, pages):
         return self.keys.get(rid, [])[:pages]
-
-    def last_item_end(self, rid, label):
-        return self.item_ends.get(rid, 0)
 
     def keyed_walks(self, label):
         return frozenset({WALK})
@@ -693,31 +689,6 @@ def test_a_prefill_whose_kv_hit_runs_past_its_snapshot_keeps_the_hit_end_too(hit
     assert _kept(pool) == {12: 8, 16: 12}
 
 
-# a prompt whose image ends on an earlier page than it does, on its last page, and before its first page's end
-@pytest.mark.parametrize(("item_end", "kept"), [(10, {8: 8, 16: 16}), (17, {16: 16}), (3, {16: 16})])
-def test_a_prompt_with_an_image_keeps_the_last_boundary_inside_it_too(item_end, kept):
-    """A new question about the image parts from this prompt after it, before the prompt's last boundary where the
-    first question runs past a page."""
-    pool = _pool(prefix_slots=3)
-    pool._kv.item_ends["a"] = item_end
-    _prefill(pool, "a", A[:19], hit=None)
-    assert _kept(pool) == kept
-
-
-def test_a_row_keeps_two_snapshots_and_leaves_its_images_to_the_next():
-    """A step writes two a row. The text two prompts share goes first: until it's kept, every prompt after it starts
-    from token 0. The next prompt restores it, so it has the room."""
-    pool = _pool(prefix_slots=4)
-    pool._kv.item_ends.update(dict.fromkeys("ab", 14))
-    step = _prefill(pool, "a", A[:19], hit=4)
-    assert _kept(pool) == {4: 4, 16: 16}
-    pool.plan(step, _ctx("a"))
-    pool.commit(step, _ctx("a"))
-
-    _prefill(pool, "b", [*A[:8], 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100], hit=4)
-    assert _kept(pool) == {12: 8, 16: 12}
-
-
 def test_a_prefill_past_the_largest_bucket_keeps_its_boundaries_on_a_wider_checkpoint_interval():
     """An eager step writes the checkpoint buffer the captured steps share, and one checkpoint per
     page would outgrow it (512 MiB at 32K tokens on Qwen3.5-9B)."""
@@ -1105,7 +1076,7 @@ def _plan_gdn(gdn: GDNManager, walk: str, span: int, snapshots=(), captured: boo
 
 
 def test_a_graph_for_a_walk_the_kv_cache_doesnt_key_writes_no_checkpoints():
-    """Such a walk keeps no snapshots, so checkpointing every row's
+    """Such a walk keeps no snapshots (Qwen3.5's `prefill_vision`), so checkpointing every row's
     state there writes a buffer nothing reads."""
     gdn, plans = _gdn()
     _plan_gdn(gdn, "vision", 2 * PAGE, captured=True)

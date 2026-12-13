@@ -28,7 +28,6 @@ from mstar.engine.resources.base import (
 from mstar.engine.resources.kv.keys import fingerprint
 from mstar.engine.resources.kv.manager import _DEBUG_ASSERTS
 from mstar.engine.resources.recurrent.config import (
-    ROW_SNAPSHOTS,
     RecurrentStateConfig,
     RecurrentStateSpec,
     RecurrentStep,
@@ -1086,12 +1085,9 @@ class RecurrentStatePool(Resource):
         self, rid: str, label: str, span: int, every: int, preplan: bool, mid_prefill: bool = False,
     ) -> None:
         """Turn a hit's lease into a restore for plan to copy in, and reserve
-        snapshot slots for the boundaries a prefill row keeps, `ROW_SNAPSHOTS`
-        at most: the row's last boundary, the KV hit's last boundary when the
-        hit runs past the restored length, then the last one inside the prompt's
-        images, where a new question about them parts from it, all on the step's
-        checkpoint interval ``every``. A row that keeps the hit's end leaves the
-        images' to the next one, which restores there and has the room. A
+        snapshot slots for the boundaries a prefill row keeps: the row's last
+        boundary, and the KV hit's last boundary when the hit runs past the
+        restored length, both on the step's checkpoint interval ``every``. A
         later chunk of a prompt keeps its last boundary too, when it starts on a
         page (`chunk_alignment`); a decode row keeps none here. A prompt's last
         boundary is before its last token, which a resend of it runs again; a
@@ -1118,15 +1114,10 @@ class RecurrentStatePool(Resource):
             if span < page or (rid, label) not in self._keyed:
                 return
             end = start + (span if mid_prefill else span - 1) // every * every
-            keep = []
-            for at in (end, hit, self._kv.last_item_end(rid, label)):
-                boundary = start + (at - start) // every * every
-                filed = self._kv.chain_key(rid, label, boundary // page) in self._snap_by_key
-                if start < boundary <= start + span and boundary not in keep and not filed:
-                    keep.append(boundary)
-            for boundary in sorted(keep[:ROW_SNAPSHOTS]):
-                assert not preplan, "a pre-plan reserved a snapshot write"
-                self._reserve_write(rid, label, boundary, boundary - start, boundary == end)
+            for boundary in sorted({end, start + (hit - start) // every * every}):
+                if start < boundary <= start + span:
+                    assert not preplan, "a pre-plan reserved a snapshot write"
+                    self._reserve_write(rid, label, boundary, boundary - start, boundary == end)
 
     def _reserve_write(self, rid: str, label: str, boundary: int, offset: int, row_end: bool = False) -> None:
         """Caller holds the lock."""
