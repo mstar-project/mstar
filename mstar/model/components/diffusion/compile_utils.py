@@ -154,7 +154,8 @@ def capture_plan_recompile_limit(
     }
     per_batch = max(len(segment_shapes), len(distinct_keys))
     plan_entries = len(set(capture_batch_sizes)) * per_batch
-    need = dtypes * max(default, plan_entries + headroom)
+    per_dtype = max(default, plan_entries + headroom) if plan_entries else default
+    need = dtypes * per_dtype
     return need if need > default else None
 
 

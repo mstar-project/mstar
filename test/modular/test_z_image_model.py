@@ -143,6 +143,18 @@ def test_capture_shapes_cover_sizes_times_caption_buckets():
     assert _make_model(accelerator_graph=False).capture_buckets() == []
 
 
+def test_disabled_capture_respects_a_small_recompile_limit(monkeypatch):
+    from mstar.model.z_image.submodules import ZImageDenoiseSubmodule
+
+    monkeypatch.setenv("MSTAR_RECOMPILE_LIMIT", "16")
+    model = _make_model(accelerator_graph=False)
+    node = ZImageDenoiseSubmodule(
+        None, model.config, loop_name=DENOISE_LOOP, compile_transformer=False,
+        capture_buckets=model.capture_buckets(), capture_batch_sizes=model.capture_batch_sizes,
+    )
+    assert node.transformer_recompile_limit() is None
+
+
 def test_capture_plan_recompile_limit_covers_all_attention_segments_with_headroom(monkeypatch):
     """Z-Image's refiners and main layers share one block class, so a capture plan needs one
     Dynamo entry per batch size for every distinct attention segment plus uncaptured headroom."""

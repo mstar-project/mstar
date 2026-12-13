@@ -33,9 +33,9 @@ def with_recompile_limit(fn, limit: int | None):
     if limit is None:
         return fn
 
-    def forward(*args, **kwargs):
-        from torch._dynamo import config
+    from torch._dynamo import config
 
+    def forward(*args, **kwargs):
         if limit <= config.recompile_limit and limit <= config.accumulated_recompile_limit:
             return fn(*args, **kwargs)
         # and dynamo's cap on a code object's entries in all, which past 256 would hold the
