@@ -1036,6 +1036,7 @@ class PreprocessWorkerThread:
                 tensors.update(prompt_tensors)
             state_layout = model_kwargs.pop("state_layout", None)
             keyed_spans = model_kwargs.pop("keyed_spans", {})
+            # only a test's stub model, which writes its KV specs by hand, returns a kv_layout (test_state_lint.py)
             layouts = (
                 model_kwargs.pop("kv_layout", {}) if state_layout is None
                 else kv_layouts(self._declarations, state_layout, keyed_spans)

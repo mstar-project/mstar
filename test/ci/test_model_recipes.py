@@ -30,6 +30,7 @@ SHARED_EXTRAS = {
     "bagel": ("qwen3_5", "qwen3_8", "muse_glimmer", "ripple_65b", "deepseek_ocr"),
     "all": ("phi4mm", "nemotron_duplex", "ltx2_5", "minimax_h3"),
     "glm": ("glm52", "glm5_next"),
+    "qwen3": ("inkling2",),
     "flux2_klein": ("z_image_turbo",),
 }
 
@@ -45,6 +46,7 @@ MODEL_OPTIONS = {
     "pi05": {"robot_state"}, "waypoint": {"actions"},
     "lingbot_world": {"camera_poses", "intrinsics", "num_frames"},
     "vjepa2": {"skip_predictor"}, "vjepa2_ac": {"rollout_horizon", "actions", "states"},
+    "inkling2": {"reasoning_effort"},
     "qwen3_5": {"enable_thinking", "max_output_tokens"}, "qwen3_8": {"enable_thinking", "max_output_tokens"},
     "qwen3_tts": {"language", "voice"}, "qwen3_tts_voicedesign": {"language", "instruct", "instructions"},
     "qwen3_tts_base": {"x_vector_only_mode"},
@@ -56,8 +58,8 @@ MODEL_OPTIONS = {
 # Native wire modalities for the deployments with /generate examples. V-JEPA
 # encodes features on the video output, while Waypoint and LingBot stream frames.
 NATIVE_OUTPUTS = {
-    "text": ("command_a_plus", "glm52", "glm5_next", "ripple_65b", "muse_glimmer", "qwen3_8b", "qwen3_5",
-             "qwen3_8", "phi4mm", "qwen3_omni", "minicpm_o", "nemotron_duplex", "cosmos3_edge",
+    "text": ("command_a_plus", "glm52", "glm5_next", "inkling2_mini", "ripple_65b", "muse_glimmer", "qwen3_8b",
+             "qwen3_5", "qwen3_8", "phi4mm", "qwen3_omni", "minicpm_o", "nemotron_duplex", "cosmos3_edge",
              "deepseek_ocr"),
     "audio": ("qwen3_tts", "cosyvoice3", "fish_s2_pro", "qwen3_omni", "minicpm_o", "nemotron_duplex",
               "ltx2_5", "minimax_h3", "cosmos3", "cosmos3_super"),
@@ -190,17 +192,17 @@ class ModelRecipeTests(unittest.TestCase):
         cls.methods = {n.name: n.args for n in client.body if isinstance(n, ast.FunctionDef)}
         rust = (ROOT / "rust/server/src/main.rs").read_text()
         cls.rust_posts = set(re.findall(r'^\s*\.route\(\s*"([^"]+)",\s*post\(', rust, re.M))
-        cls.python_posts = {}
-        for file in ("entrypoint.py", "openai/router.py"):
-            for fn in nodes("mstar/api_server/" + file):
-                if isinstance(fn, ast.AsyncFunctionDef):
-                    for dec in fn.decorator_list:
-                        if isinstance(dec, ast.Call) and ast.unparse(dec.func) in {"router.post", "app.post"}:
-                            cls.python_posts[ast.literal_eval(dec.args[0])] = fn
+        generate_fn = rust[rust.index("async fn generate("):]
+        generate_fn = generate_fn[:generate_fn.index("\n}\n")]
+        match_block = generate_fn[generate_fn.index("match name.as_str() {"):]
+        match_block = match_block[:match_block.index("_ => {}")]
+        cls.generate_fields = set(re.findall(r'"(\w+)"\s*=>', match_block))
+        if 'if name == "files"' in generate_fn:
+            cls.generate_fields.add("files")
         cls.schemas = {n.name: {field.target.id for field in n.body if isinstance(field, ast.AnnAssign)}
                        for n in nodes("mstar/api_server/openai/protocol.py") if isinstance(n, ast.ClassDef)}
         [cls.max_images] = [
-            ast.literal_eval(n.value) for n in nodes("mstar/api_server/openai/serving_images.py")
+            ast.literal_eval(n.value) for n in nodes("mstar/api_server/openai/_util.py")
             if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == "DEFAULT_MAX_IMAGES_PER_REQUEST"
         ]
 
@@ -271,14 +273,12 @@ class ModelRecipeTests(unittest.TestCase):
             if flag in {"-X", "--request"}:
                 self.assertEqual(value, "POST", f"{name}: request method for {route}")
         self.assertIn(route, self.rust_posts, f"{name}: unregistered Rust POST route {route}")
-        self.assertIn(route, self.python_posts, f"{name}: unregistered Python POST route {route}")
         self.check_encoding(route, args)
         fields, curl_options = request_fields(args, section)
         values = {kw.arg: kw.value for kw in call.keywords}
         if route == "/generate":
             self.assertIn(method, {"generate", "tts"})
-            native = {arg.arg for arg in self.python_posts[route].args.args} - {"request"}
-            self.assertLessEqual(fields.keys(), native, f"{name}: /generate fields")
+            self.assertLessEqual(fields.keys(), self.generate_fields, f"{name}: /generate fields")
             self.assertTrue({"text", "files"} & fields.keys(), f"{name}: missing native input")
             self.assertLessEqual(curl_options.keys(), options, f"{name}: model_kwargs")
             self.assertEqual(curl_options.keys(), keywords - parameters, f"{name}: SDK/curl model_kwargs")

@@ -7,7 +7,6 @@ These tests pin the framing, the reader's tolerance for short socket reads, and
 — most importantly — that an un-negotiated request still gets the old bytes.
 """
 
-import base64
 import io
 import json
 import threading
@@ -16,14 +15,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 import requests
-from fastapi.testclient import TestClient
 
-from mstar.api_server import entrypoint
 from mstar.api_server.entrypoint import (
     BINARY_STREAM_MEDIA_TYPE,
-    NDJSON_STREAM_MEDIA_TYPE,
     _chunk_to_binary_frame,
-    _chunk_to_ndjson_payload,
 )
 from mstar.api_server.request_types import ResultChunk
 from mstar.client.client import MStarClient
@@ -203,97 +198,3 @@ def test_binary_error_chunk_reaches_the_sdk_error_path():
     (frame,) = iter_binary_frames(io.BytesIO(_wire([chunk])))
     with pytest.raises(RuntimeError, match=r"Server stream failed \(status 500\): capture failed"):
         MStarClient._to_event(frame)
-
-
-# ----------------------------------------------------------------------
-# End to end through the real FastAPI route (no model, no GPU)
-# ----------------------------------------------------------------------
-
-
-class _ChunkServer:
-    """Stand-in for ``APIServer`` that replays canned chunks.
-
-    Borrows the real serialization methods so the route, the framing and the
-    NDJSON fallback are all the production code paths.
-    """
-
-    enable_nvtx = False
-    async_stream_results = entrypoint.APIServer.async_stream_results
-    open_result_stream = entrypoint.APIServer.open_result_stream
-    _stream_ndjson = entrypoint.APIServer._stream_ndjson
-    _stream_binary = entrypoint.APIServer._stream_binary
-    _chunk_to_ndjson = entrypoint.APIServer._chunk_to_ndjson
-
-    def __init__(self, chunks):
-        self._chunks = chunks
-
-    async def wait_for_request_id(self, request_id):
-        pass
-
-    def submit_request(self, **kwargs):
-        return None
-
-    def submission_key(self, request_id):
-        return None
-
-    def release_submission(self, key):
-        pass
-
-    async def iter_result_chunks(self, request_id):
-        for chunk in self._chunks:
-            yield chunk
-
-
-def _post(monkeypatch, chunks, headers=None):
-    monkeypatch.setattr(entrypoint, "api_server", _ChunkServer(chunks))
-    return TestClient(entrypoint.app).post(
-        "/generate",
-        data={"output_modalities": "video_frame", "streaming": "true"},
-        headers=headers or {},
-    )
-
-
-def test_generate_streams_binary_frames_when_negotiated(monkeypatch):
-    chunks = _chunks()
-    response = _post(monkeypatch, chunks, {"Accept": BINARY_STREAM_MEDIA_TYPE})
-
-    assert response.status_code == 200
-    assert response.headers["content-type"].startswith(BINARY_STREAM_MEDIA_TYPE)
-    assert "Accept" in response.headers["vary"].split(", ")
-    frames = list(iter_binary_frames(io.BytesIO(response.content)))
-    assert [f["bytes"] for f in frames] == [c.data for c in chunks]
-    assert len(response.content) < len(b"".join(
-        _chunk_to_ndjson_payload(c).encode() for c in chunks
-    ))
-
-
-def test_generate_defaults_to_unchanged_ndjson(monkeypatch):
-    """Regression gate on the default path: an un-negotiated request must get
-    byte-identical output to what the server produced before this change."""
-    chunks = _chunks()
-    response = _post(monkeypatch, chunks)
-
-    assert response.headers["content-type"].startswith(NDJSON_STREAM_MEDIA_TYPE)
-    expected = "".join(_chunk_to_ndjson_payload(c) for c in chunks).encode()
-    assert response.content == expected
-
-
-def test_generate_ignores_unrelated_accept_headers(monkeypatch):
-    response = _post(monkeypatch, _chunks(), {"Accept": "application/json, */*"})
-    assert response.headers["content-type"].startswith(NDJSON_STREAM_MEDIA_TYPE)
-
-
-def test_generate_binary_and_ndjson_deliver_identical_payloads(monkeypatch):
-    """The property the GPU benchmark checks with SHA-256, asserted here for
-    free: switching protocol must not change a single delivered byte."""
-    chunks = _chunks()
-    binary = _post(monkeypatch, chunks, {"Accept": BINARY_STREAM_MEDIA_TYPE})
-    ndjson = _post(monkeypatch, chunks)
-
-    from_binary = [f["bytes"] for f in iter_binary_frames(io.BytesIO(binary.content))]
-    from_ndjson = [
-        base64.b64decode(json.loads(line)["data"])
-        for line in ndjson.content.decode().splitlines()
-        if line
-    ]
-    assert from_binary == from_ndjson == [c.data for c in chunks]
