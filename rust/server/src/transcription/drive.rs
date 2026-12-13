@@ -1,7 +1,8 @@
-//! The long-form drivers of `transcription_driver.py`: the upload's windows
-//! on the engine, parallel (`_parallel`, `_tail`) or sequential
-//! (`_sequential`, openai-whisper's loop with its temperature fallback), each
-//! non-streamed (`run`) or streamed.
+//! The long-form drivers: the upload's windows on the engine, parallel or
+//! sequential (openai-whisper's loop with its temperature fallback), each
+//! non-streamed or streamed. `transcription_driver.py` runs the same loops,
+//! non-streamed only, for the Dynamo worker (`_parallel`, `_tail`,
+//! `_sequential`, `run`).
 
 use std::collections::VecDeque;
 use std::convert::Infallible;

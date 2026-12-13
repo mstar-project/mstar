@@ -29,8 +29,8 @@ the same per-model adapters the native ``/v1`` routes use, submitted via
   response by default, one response per rollout step when the
   request parameters ask for ``stream_rollout``.
 - transcriptions: Dynamo's ``NvCreateAudioTranscriptionRequest`` (the upload
-  as ``audio_b64``) transcribed by ``transcription_driver``, as on the
-  native route, so long uploads are windowed, limited and cleaned up as there; one
+  as ``audio_b64``) transcribed by ``transcription_driver``, which windows
+  long uploads, limits and cleans them up as mstar-server's route does; one
   ``NvAudioTranscriptionResponse``-shaped dict (``json`` or
   ``verbose_json``) comes back, on its own endpoint.
 """
@@ -503,7 +503,7 @@ class RequestBridge:
         """Dedicated endpoint handler for ``/v1/audio/transcriptions``
         (``NvCreateAudioTranscriptionRequest`` in, one
         ``NvAudioTranscriptionResponse`` out), transcribed by
-        ``transcription_driver`` as on the native route."""
+        ``transcription_driver``."""
         from mstar.api_server.openai import transcription_driver
 
         with _refused_as_bad_request():

@@ -49,8 +49,8 @@ Long uploads
 
 Response bodies
     :func:`response_body` answers ``json`` (text only) or ``verbose_json``
-    (language, duration, segments, words). The route renders the other
-    formats and streams.
+    (language, duration, segments, words), the formats Dynamo's frontend
+    takes; it does not stream.
 """
 
 from __future__ import annotations
@@ -430,8 +430,14 @@ async def plan_upload(api, adapter, req, audio_bytes: bytes, filename: str | Non
     except ValueError as exc:
         raise APIError(400, str(exc)) from None
     window = _window_seconds(adapter, req)
-    audio_path = save_upload(audio_bytes, filename, api.upload_dir)
-    planner = planner_for(adapter, audio_path, api.upload_dir, window)
+    # off the event loop: the write and the header probe block for as long as
+    # the upload is large
+    audio_path = await asyncio.to_thread(save_upload, audio_bytes, filename, api.upload_dir)
+    try:
+        planner = await asyncio.to_thread(planner_for, adapter, audio_path, api.upload_dir, window)
+    except BaseException:
+        Path(audio_path).unlink(missing_ok=True)
+        raise
     await check_planned(planner)
     return PlannedUpload(planner, mode)
 
@@ -502,10 +508,13 @@ async def run(api, adapter, req, upload: PlannedUpload, raw_request=None) -> Tra
         # tails whose read task never started.
         for read in tail_reads.values():
             read.cancel()
-        await asyncio.gather(*tail_reads.values(), return_exceptions=True)
-        share.leave()
-        _release(api, inflight)
-        planner.cleanup()
+        try:
+            await asyncio.gather(*tail_reads.values(), return_exceptions=True)
+        finally:
+            # also when a second cancellation interrupts the wait above
+            share.leave()
+            _release(api, inflight)
+            planner.cleanup()
     return Transcription(merge_windows(windows, adapter, req), duration)
 
 
