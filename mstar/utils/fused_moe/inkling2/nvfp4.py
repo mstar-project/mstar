@@ -12,12 +12,9 @@ only: the routing and SwiGLU kernels quantize with them.)
 import triton
 import triton.language as tl
 
-from . import is_sm120_family, use_sm100_kernels
 from .block_scales import _scale_offsets
 
 FP32_MAX = tl.constexpr(3.4028234663852886e38)
-# Both Blackwell families have native e2m1 conversions; Hopper uses software.
-_HW_E2M1 = tl.constexpr(use_sm100_kernels() or is_sm120_family())
 
 
 @triton.jit
@@ -62,7 +59,8 @@ def _e2m1(x):
 @triton.jit
 def _pack_roundtrip(x):
     low, high = tl.split(x)
-    if not _HW_E2M1:
+    # Select native e2m1 for the Triton compilation target, independent of the device at import.
+    if not tl.target_info.cuda_capability_geq(10):
         low_code, low = _e2m1(low)
         high_code, high = _e2m1(high)
         return (low_code | (high_code << 4)).to(tl.uint8), tl.join(low, high)
@@ -129,7 +127,7 @@ def _quantize_block(x, encoder_scale, decoder_scale, outer_scale, BLOCK: tl.cons
 def _e2m1_pair(a, b):
     """The e2m1x2 byte of `(a, b)` (`a` in the low nibble) and both
     values rounded to e2m1."""
-    if not _HW_E2M1:
+    if not tl.target_info.cuda_capability_geq(10):
         low_code, low = _e2m1(a)
         high_code, high = _e2m1(b)
         return low_code | (high_code << 4), low, high

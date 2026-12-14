@@ -1,5 +1,5 @@
-//! `POST /v1/audio/transcriptions`: a port of `router.audio_transcriptions` and
-//! `openai/serving_transcriptions.py`.
+//! `POST /v1/audio/transcriptions`. The Dynamo worker transcribes through
+//! `openai/transcription_driver.py`, which mirrors this route's windowing.
 //!
 //! The route reads the multipart form (the audio upload and the OpenAI fields),
 //! validates the fields as `TranscriptionRequest` does, saves the upload, and

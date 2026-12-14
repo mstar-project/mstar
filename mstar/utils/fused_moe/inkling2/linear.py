@@ -7,6 +7,8 @@ import torch
 import triton
 import triton.language as tl
 
+from . import cuda_capability
+
 
 @triton.jit
 def _k_group_tile(
@@ -176,7 +178,7 @@ def k_group_partials(
     # SM86/89 and SM12x allow ~99 KiB of shared memory per block; SM80 and
     # SM90+ allow 163-227 KiB.
     small_smem = torch.cuda.get_device_properties(x.device).shared_memory_per_block_optin < 128 * 1024
-    hopper_or_newer = torch.cuda.get_device_capability(x.device) >= (9, 0)
+    hopper_or_newer = cuda_capability(x.device) >= (9, 0)
     if tokens >= TMA_MIN_TOKENS and hopper_or_newer:
         from triton.tools.tensor_descriptor import TensorDescriptor
 
