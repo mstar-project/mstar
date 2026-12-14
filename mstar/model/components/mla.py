@@ -28,7 +28,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from mstar.distributed.communication import CommGroup
-from mstar.engine.state import PagedLatent, add_read, rope, state_op
+from mstar.engine.state import KVFormatName, PagedLatent, add_read, rope, state_op
 from mstar.model.components.distributed import ColumnParallelLinear, RowParallelLinear
 from mstar.model.components.fp8_linear import (
     COLUMN,
@@ -57,7 +57,8 @@ def _prep_attend(kv, layer, fused, q, q_nope, kv_norm_weight, eps, pos_ids, *, k
 
 
 @state_op(
-    adds=("kv",), reads=("kv",), formats=(PagedLatent(dtypes={torch.bfloat16}, devices={"cuda"}, rope_table=True),),
+    adds=("kv",), reads=("kv",),
+    formats=(PagedLatent(kv_formats={KVFormatName.BFLOAT16}, devices={"cuda"}, rope_table=True),),
     reference=_prep_attend,
 )
 def mla_prep_attend(kv, layer, fused, q, q_nope, kv_norm_weight, eps, pos_ids, *, target):
