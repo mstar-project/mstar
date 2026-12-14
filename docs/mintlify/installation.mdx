@@ -48,6 +48,7 @@ Each model has an extra that installs what it needs. You'll find it in the **Ext
 - `metrics`: Prometheus metrics
 - `vad`: server-side turn detection for live audio
 - `audio`: compressed audio formats
+- `humming`: Inkling 2's experts on Hopper GPUs, for a CUDA 13 PyTorch ([CUDA 12](#humming-cuda12))
 
 The `all` extra doesn't include every model's dependencies, so install the extra for the model you serve.
 
@@ -230,6 +231,15 @@ The TCP and RDMA transports use Mooncake, and model extras install its CUDA 12 b
 ```bash
 uv pip uninstall mooncake-transfer-engine
 uv pip install --reinstall --no-deps mooncake-transfer-engine-cuda13
+```
+</Accordion>
+
+<a id="humming-cuda12"></a>
+<Accordion title="Humming on a CUDA 12 PyTorch">
+The `humming` extra installs Humming's CUDA 13 build, which needs a CUDA 13 PyTorch, 2.11 or newer, and brings the CUDA 13 compiler libraries its kernels build with. With a CUDA 12 PyTorch, install Humming's CUDA 12 build instead of the extra:
+
+```bash
+uv pip install 'mstar-ai[qwen3]' 'humming-kernels[cu12]==0.1.20'
 ```
 </Accordion>
 </AccordionGroup>

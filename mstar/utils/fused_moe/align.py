@@ -62,9 +62,6 @@ def _build_cuda_op() -> bool:
     """
     if not torch.cuda.is_available():
         return False
-    # TP workers building together can race on the stale-lock sweep, which
-    # JitExtension retries: the fallback is not graph-capturable, so one losing
-    # rank would run the whole group eager.
     reason = _extension().unavailable_reason()
     if reason is not None:
         logger.warning(
@@ -86,8 +83,8 @@ def moe_align_block_size(
     """Sort ``topk_ids`` into expert-aligned blocks.
 
     ``topk_ids`` must be int32 or int64 and contiguous (the CUDA op reads it directly).
-    Ids ``>= num_experts`` mark skipped slots: they are never placed in
-    ``sorted_token_ids``, so no GEMM tile reads or writes them.
+    Ids outside ``[0, num_experts)`` mark skipped slots (an EP sentinel ``num_experts``, a padding
+    token's -1): they are never placed in ``sorted_token_ids``, so no GEMM tile reads or writes them.
 
     Returns
     -------
@@ -150,8 +147,8 @@ def _moe_align_block_size_torch(
     """Vectorized PyTorch equivalent of the CUDA op, filling the buffers
     in place with the same semantics.
 
-    Ids ``>= num_experts`` are skipped slots, excluded from the counts and
-    the scatter, matching the CUDA kernels.
+    Ids outside ``[0, num_experts)`` are skipped slots, excluded from the counts
+    and the scatter, matching the CUDA kernels.
     """
     device = topk_ids.device
     flat = topk_ids.reshape(-1)
@@ -161,7 +158,7 @@ def _moe_align_block_size_torch(
     expert_ids.zero_()
 
     # Skipped slots go to an extra bucket num_experts, which is never scattered.
-    valid = flat < num_experts
+    valid = (flat >= 0) & (flat < num_experts)
     bucketed = torch.where(valid, flat, num_experts).to(torch.int64)
 
     # Per-expert token counts, each rounded up to a multiple of block_size.

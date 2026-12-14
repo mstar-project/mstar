@@ -79,22 +79,31 @@ def fp32_names(module: torch.nn.Module, globs: tuple[str, ...], at: str | None =
     return matched
 
 
+def _quantized_tensors(module: torch.nn.Module) -> Mapping[str, torch.dtype]:
+    """Tensors ``module`` keeps in its own quantized layout (packed weights,
+    block scales, global scales) and the dtype each must hold."""
+    fn = getattr(module, "quantized_tensors", None)
+    return fn() if callable(fn) else {}
+
+
 def _target_dtypes(module: torch.nn.Module, precision: NodePrecision, at: str | None = None):
     """Each floating param and buffer with its owner, its name in the owner,
     its full name, and the dtype ``precision`` gives it (None: keep it).
 
-    A tensor already in a quantized dtype (fp8, fp4: below 16 bits) is left out:
-    a quant pass or a pre-quantized checkpoint put it there with its scales, and
-    a cast would undo it."""
+    A tensor already in a quantized dtype (fp8, fp4: below 16 bits), or
+    declared by its owner's ``quantized_tensors()`` hook, is left out: a quant
+    pass or a pre-quantized checkpoint put it there with its scales, and a cast
+    would undo it."""
     islands = fp32_names(module, precision.fp32_modules, at)
 
     def pinned(name: str) -> bool:
         return any(name == top or name.startswith(top + ".") for top in islands)
 
     for prefix, child in module.named_modules():
+        held = _quantized_tensors(child)
         for kind in (child._parameters, child._buffers):
             for local, tensor in kind.items():
-                if tensor is None or not tensor.is_floating_point() or tensor.dtype.itemsize < 2:
+                if tensor is None or local in held or not tensor.is_floating_point() or tensor.dtype.itemsize < 2:
                     continue
                 full = ".".join(part for part in (at, prefix, local) if part)
                 yield child, kind, local, full, torch.float32 if pinned(full) else precision.param_dtype
@@ -125,6 +134,22 @@ def materialize(
 
 def apply_loaded_precision(module: torch.nn.Module, precision: NodePrecision) -> torch.nn.Module:
     """`apply_precision` on a node whose weights have loaded. It only narrows."""
+    mismatched: list[str] = []
+    for prefix, child in module.named_modules():
+        for local, expected in _quantized_tensors(child).items():
+            tensor = child._parameters.get(local)
+            if tensor is None:
+                tensor = child._buffers.get(local)
+            full = f"{prefix}.{local}" if prefix else local
+            if tensor is None:
+                mismatched.append(f"{full} (missing, expected {expected})")
+            elif tensor.dtype != expected:
+                mismatched.append(f"{full} ({tensor.dtype}, expected {expected})")
+    if mismatched:
+        raise ValueError(
+            f"{type(module).__name__} quantized tensors do not match their declared dtypes: "
+            f"{mismatched[:5]}{' ...' if len(mismatched) > 5 else ''}"
+        )
     targets = list(_target_dtypes(module, precision))
     widened = [
         f"{full} ({kind[local].dtype}, policy {dtype})"

@@ -2,7 +2,8 @@
 images; this serves text in, text out.
 
 24 stored decoder layers, the middle 12 run three times a token, 48 visits in all (see `config`).
-Served in bf16: the checkpoint's NVFP4 and MXFP8 experts are dequantized at load (`weight_loader`).
+Dense weights run in bf16; the checkpoint's NVFP4 and MXFP8 routed experts stay packed in their native
+formats and quantize their activations as the checkpoint requires (`weight_loader`, `Inkling2Experts`).
 
 State, per request:
 
@@ -58,9 +59,9 @@ from mstar.utils.fast_tokenize import encode_ids
 logger = logging.getLogger(__name__)
 
 # fp32 in the reference, and fp32 here: the attention residuals' queries and the message queries (fp32 in
-# the checkpoint), the routers, and the message gates' output projections, which take an fp32 input; and the
+# the checkpoint), and the message gates' output projections, which take an fp32 input; and the
 # decode convolutions' folded taps (`StaticConv.finalize`), which the prompt steps compute in fp32
-_FP32_MODULES = ("*.attention_input", "*.mlp_input", "*.final_input", "*.message_input", "*.router",
+_FP32_MODULES = ("*.attention_input", "*.mlp_input", "*.final_input", "*.message_input",
                  "*.forget_proj", "*.gain_proj", "*.folded")
 
 
@@ -72,6 +73,7 @@ class Inkling2Model(MultimodalDecoderModel):
         "tokenizer.json",
         "special_tokens_map.json",
         "chat_template.jinja",
+        "hf_quant_config.json",
     )
 
     def __init__(self, model_path_hf: str, cache_dir: str | None = None, **kwargs: Any):
@@ -209,15 +211,20 @@ class Inkling2Model(MultimodalDecoderModel):
             raise ValueError("Inkling 2 runs on one GPU: the LLM node has no tensor-parallel layers yet")
         from mstar.model.inkling2.components.language_model import Inkling2ForCausalLM
         from mstar.model.inkling2.submodules import LLMSubmodule
-        from mstar.model.inkling2.weight_loader import load_inkling2_weights
+        from mstar.model.inkling2.weight_loader import detect_expert_formats, load_inkling2_weights
 
         c = self.config
-        model = self._build(lambda: Inkling2ForCausalLM(c), precision, device, "model")
-        load_inkling2_weights(model, self._resolve_weights(), device=device)
+        weights_dir = self._resolve_weights()
+        expert_formats = detect_expert_formats(weights_dir)
+        from mstar.model.inkling2.components.experts import check_device
+
+        check_device(device)  # before the checkpoint loads
+        model = self._build(lambda: Inkling2ForCausalLM(c, expert_formats=expert_formats), precision, device, "model")
+        load_inkling2_weights(model, weights_dir, device=device)
+        for layer in model.model.layers:
+            layer.experts.finalize()
         from mstar.model.inkling2.components.language_model import StaticConv
 
-        for layer in model.model.layers:
-            layer.router.finalize_weights()
         for module in model.modules():
             if isinstance(module, StaticConv):
                 module.finalize()
