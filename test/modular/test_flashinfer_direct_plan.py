@@ -192,10 +192,16 @@ def test_prefill_replay_remaps_pages_and_grows_rows(backend, causal):
         )
         q = torch.zeros(512, QO, HD, dtype=torch.bfloat16, device="cuda")
         cache = torch.zeros(16, 2, page, KV, HD, dtype=q.dtype, device="cuda")
-        # Every key is zero. Give each row a constant value so any stale page,
-        # truncated query or incorrect boundary is visible in the output.
-        cache[:8, 1].fill_(1)
-        cache[8:, 1].fill_(-1)
+        # Zero scores make attention a prefix mean. Signs distinguish the two
+        # page ranges, and the rising values expose a stale KV length.
+        values = torch.arange(1, 9, device=q.device, dtype=torch.float32)
+        cache[:, 1] = torch.cat((values, -values))[:, None, None, None]
+        tokens = values.repeat_interleave(page)
+        means = tokens.cumsum(0) / torch.arange(1, len(tokens) + 1, device=q.device)
+
+        def row_mean(pages, queries):
+            end = pages * page
+            return means[end - queries:end] if causal else means[end - 1].expand(queries)
 
         def plan(first, left, right, flip):
             a, b = (8, 0) if flip else (0, 8)
@@ -217,6 +223,9 @@ def test_prefill_replay_remaps_pages_and_grows_rows(backend, causal):
             plan(first, left, right, flip)
             out.fill_(float("nan"))
             graph.replay()
-            expected = torch.full_like(q, 1 if flip else -1)
-            expected[:first].neg_()
-            torch.testing.assert_close(out, expected, atol=torch.finfo(q.dtype).eps, rtol=0)
+            expected = torch.cat((row_mean(left, first), -row_mean(right, len(q) - first)))
+            if flip:
+                expected.neg_()
+            torch.testing.assert_close(
+                out.float(), expected[:, None, None].expand_as(out), atol=0, rtol=torch.finfo(q.dtype).eps,
+            )
