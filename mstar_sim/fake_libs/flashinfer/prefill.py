@@ -21,7 +21,24 @@ from ._paged import (
     table_features,
     visible_keys,
 )
-from .utils import determine_attention_backend
+from .utils import _get_trtllm_gen_multi_ctas_kv_counter_buffer, determine_attention_backend, get_device_sm_count
+
+
+def _build_block_tables_from_paged_kv_indices(
+    paged_kv_indptr_host: torch.Tensor, paged_kv_indices: torch.Tensor, batch_size: int,
+    device: torch.device, out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Fill the caller's table in place, clearing the unused tail of every shorter row."""
+    offsets = _host(paged_kv_indptr_host)[:batch_size + 1]
+    spans = list(zip(offsets[:-1], offsets[1:], strict=True))
+    if out is None:
+        width = max(end - start for start, end in spans)
+        out = torch.empty((batch_size, width), device=device, dtype=torch.int32)
+    out.zero_()
+    for row, (start, end) in enumerate(spans):
+        if start < end:
+            out[row, :end - start].copy_(paged_kv_indices[start:end], non_blocking=True)
+    return out
 
 
 def _check_plan_extras(custom_mask, packed_custom_mask, pos_encoding_mode, **extras) -> None:
@@ -170,6 +187,14 @@ class BatchPrefillWithPagedKVCacheWrapper(PagedAttention):
         )
         if self._use_cuda_graph and self._requested_backend == "auto" and self._backend in ("fa2", "fa3"):
             self._cuda_graph_backend = self._backend  # a captured kernel keeps its backend's schedule layout
+        if self._backend in ("cudnn", "trtllm-gen"):
+            self._block_tables = block_tables
+            self._max_q_len = max_token_per_sequence or self._max_q_len
+            self._max_kv_len = max_sequence_kv or self._max_kv_len
+        if self._backend == "trtllm-gen":
+            self._trtllm_gen_multi_ctas_kv_counter_buffer = _get_trtllm_gen_multi_ctas_kv_counter_buffer(
+                self._batch_size, num_qo_heads, get_device_sm_count(self.device), self.device,
+            )
 
 
 class BatchPrefillWithRaggedKVCacheWrapper:

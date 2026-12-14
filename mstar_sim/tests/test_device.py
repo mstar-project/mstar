@@ -483,6 +483,36 @@ def test_graph_replay_costs_its_kernels_and_reprices_value_dependent_ones():
     assert out.strip() == "ok"
 
 
+def test_flashinfer_captured_prefill_reuses_tables_and_counters():
+    run_sim("""
+        import torch
+        from mstar.engine.resources.attn.workspace import Workspace
+        from mstar.engine.resources.attn.wrappers import FlashInferPrefillWrapper
+
+        def ints(values):
+            return torch.tensor(values, dtype=torch.int32)
+
+        for backend in ("cudnn", "trtllm-gen"):
+            ws = Workspace(torch.empty(1 << 20, dtype=torch.uint8, device="cuda"), "test")
+            w = FlashInferPrefillWrapper(
+                ws, 8, 2, 128, 128, batch_size=2, max_total_tokens=128, max_num_pages=8,
+                max_pages_per_row=4, accelerator_graph=True, backend=backend,
+            )
+            w.plan(ints([0, 64, 128]), ints([0, 2, 3]), ints([5, 6, 2]), ints([64, 64]), causal=True)
+            inner = w.attn_wrapper
+            table = inner._block_tables
+            assert table.tolist() == [[5, 6, 0, 0], [2, 0, 0, 0]]
+            if backend == "trtllm-gen":
+                counter = inner._trtllm_gen_multi_ctas_kv_counter_buffer
+            w.plan(ints([0, 8, 128]), ints([0, 1, 4]), ints([1, 2, 4, 7]), ints([8, 120]), causal=True)
+            assert inner._block_tables is table
+            assert table.tolist() == [[1, 0, 0, 0], [2, 4, 7, 0]]
+            assert (inner._max_q_len, inner._max_kv_len) == (128, 512)
+            if backend == "trtllm-gen":
+                assert inner._trtllm_gen_multi_ctas_kv_counter_buffer is counter
+    """, gpu="b200")
+
+
 def test_flashinfers_planner_runs_short_of_a_small_workspace():
     """A plan lays its split-KV partials out in the float workspace as FlashInfer's planner
     does, so one too small for them raises FlashInfer's overflow, and one that holds what
