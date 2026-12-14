@@ -310,11 +310,11 @@ class FlashInferPrefillWrapper(PagedKernel):
             self.token_to_page = None
             self.token_to_cache = None
 
-        self._plan = self.attn_wrapper.plan
+        self._captured_plan = None
         if accelerator_graph and backend in ("trtllm-gen", "cudnn"):
             # A capture's own padding can span more pages than a live row.
             width = max(max_pages_per_row or max_num_pages, -(-max_total_tokens // page_size))
-            self._plan = _CapturedPagedPlan(self.attn_wrapper, batch_size, width, device, max_total_tokens)
+            self._captured_plan = _CapturedPagedPlan(self.attn_wrapper, batch_size, width, device, max_total_tokens)
         self._total_tokens = 0
         # page-locked staging for an inline plan's host arrays (`_stage_pinned`)
         self._pinned: dict[str, torch.Tensor] = {}
@@ -406,7 +406,7 @@ class FlashInferPrefillWrapper(PagedKernel):
             return
         self.dtype = dtype
         self._workspace.plan(
-            self._plan,
+            self._captured_plan or self.attn_wrapper.plan,
             qo_indptr=qo_indptr,
             paged_kv_indptr=paged_kv_indptr,
             paged_kv_indices=paged_kv_indices,
@@ -457,7 +457,7 @@ class FlashInferPrefillWrapper(PagedKernel):
             return
         self._paged_kv_indices_buf[:n].copy_(paged_kv_indices, non_blocking=True)
         self._workspace.plan(
-            self._plan,
+            self._captured_plan or self.attn_wrapper.plan,
             qo_indptr=qo_indptr,
             paged_kv_indptr=paged_kv_indptr,
             paged_kv_indices=self._paged_kv_indices_buf[:n],
