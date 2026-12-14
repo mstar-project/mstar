@@ -164,6 +164,9 @@ CONTRACT = "mstar/engine/state/contract.py"
 CONTRACT_RESOURCE_IMPORTS = {
     ("mstar.engine.resources.attn.config", "SP_EXCHANGES"),
     ("mstar.engine.resources.kv.config", "Span"),
+    ("mstar.engine.resources.kv.format", "KVFormatName"),
+    ("mstar.engine.resources.kv.format", "PLAIN_FORMATS"),
+    ("mstar.engine.resources.kv.format", "require_formats"),
     ("mstar.engine.resources.position.config", "LongRoPE"),
     ("mstar.engine.resources.step", "Segment"),
 }
