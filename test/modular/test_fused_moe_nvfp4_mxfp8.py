@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import math
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -260,15 +261,59 @@ def test_the_experts_run_on_blackwell_and_hopper_only(monkeypatch):
         check_device("cuda")
     monkeypatch.setattr(importlib.util, "find_spec", find_spec)
     _real_triton()
-    from mstar.utils.fused_moe.inkling2 import experts as kernel_experts
+    from mstar.utils.fused_moe.inkling2 import trtllm_bmm
 
-    def no_cubins():
-        raise RuntimeError("no cubins")
-
-    monkeypatch.setattr(kernel_experts, "check_cubins", no_cubins)
+    monkeypatch.setitem(sys.modules, "flashinfer", SimpleNamespace(__version__="test"))
+    monkeypatch.setattr(trtllm_bmm, "cubin_set", lambda: "wrong-set")
     monkeypatch.setattr(experts_module, "current_platform", _nvidia((10, 3)))
-    with pytest.raises(RuntimeError, match="no cubins"):
-        check_device("cuda")
+    with pytest.raises(RuntimeError, match="wrong-set"):
+        check_device("cuda:0")
+    monkeypatch.setattr(experts_module, "current_platform", _nvidia((10, 7)))
+    check_device("cuda:1")
+
+
+def test_expert_plan_tracks_the_tensor_device(monkeypatch, request):
+    """The same shape on Blackwell and Rubin uses different runners, tables and config indices."""
+    _real_triton()
+    from mstar.utils.fused_moe import inkling2
+    from mstar.utils.fused_moe.inkling2 import trtllm_bmm as bmm
+
+    # Isolate the real caches from the GPU tests. Only the extension and its manifest are stubbed.
+    for cached in (inkling2.cuda_capability, bmm.configs, bmm.expert_plan):
+        cached.cache_clear()
+        request.addfinalizer(cached.cache_clear)
+    devices = {torch.device("cuda:0"): (10, 3), torch.device("cuda:1"): (10, 7)}
+    queries = []
+
+    def lookup(device):
+        queries.append(device)
+        return devices[device]
+
+    def module(arch):
+        index = 0 if arch == (10, 3) else 1
+
+        def workspace(nvfp4, tile, config, *args):
+            assert config == index
+            return 0
+
+        return SimpleNamespace(bmm_configs=lambda nvfp4, tile: [index, 1], bmm_workspace_size=workspace), None
+
+    monkeypatch.setattr(inkling2, "current_platform", SimpleNamespace(cuda_capability=lookup))
+    monkeypatch.setattr(bmm, "_module", module)
+    names = [table[True, 8][0] for table in (bmm._KERNELS, bmm._KERNELS_SM107)]
+    monkeypatch.setattr(bmm, "_config_names", lambda path: names)
+
+    def plan(device):
+        return bmm.expert_plan(inkling2.cuda_capability(device), 1, 8, 128, True, ((1024, 2304), (2304, 512)))
+
+    blackwell, rubin = devices
+    first = plan(blackwell)
+    assert first.kernels == (0, 0)
+    assert plan(rubin).kernels == (1, 1)
+    assert plan(blackwell) is first
+    assert queries == [blackwell, rubin]
+    with pytest.raises(ValueError, match="indexed"):
+        inkling2.cuda_capability(torch.device("cuda"))
 
 
 def test_precision_preserves_quantized_tensors_and_validates_dtypes():

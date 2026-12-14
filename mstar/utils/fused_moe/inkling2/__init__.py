@@ -12,6 +12,8 @@ import functools
 import torch
 import triton
 
+from mstar.platforms import current_platform
+
 # Triton 3.7 miscompiles a reduction over a reshaped, permuted block in one- and two-warp programs: the per-32-column
 # max of `moe._load_blocks`' 256-column tail of a 2304-column row comes out wrong (and with it the scales and values
 # quantized from it), where 3.8 gets it right and four warps do too. Under 3.7 the ported kernels launch with at
@@ -21,12 +23,11 @@ MIN_WARPS = 4 if tuple(int(v) for v in triton.__version__.split(".")[:2]) < (3, 
 
 
 @functools.cache
-def use_sm100_kernels() -> bool:
-    """Whether the device is of the sm_100 family (B200, B300): tcgen05, the TRT-LLM-gen expert GEMMs, e2m1
-    conversions."""
-    return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 10
-
-
-@functools.cache
-def is_sm120_family() -> bool:
-    return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 12
+def cuda_capability(device: torch.device) -> tuple[int, int]:
+    """Cache by a tensor's concrete device, never by the unindexed current-device alias."""
+    if device.index is None:
+        raise ValueError(f"Inkling 2 expert kernels require an indexed tensor device, got {device}")
+    capability = current_platform.cuda_capability(device)
+    if capability is None:
+        raise ValueError(f"Inkling 2 expert kernels require an NVIDIA GPU, got {device}")
+    return capability

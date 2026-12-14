@@ -1,9 +1,11 @@
 """``mstar serve`` argument wiring, with the server launch stubbed out."""
 
+import os
 import sys
 import types
 
 import pytest
+import torch
 
 from mstar.cli import main as cli
 
@@ -82,3 +84,26 @@ def test_the_launch_banner_says_the_server_is_starting_and_how_to_tell_it_serves
 def test_the_banner_url_is_one_a_client_can_open(launched, capsys, host, url):
     cli._serve(cli.build_parser().parse_args(["serve", "kokoro", "--host", host]))
     assert f"GET {url}/health returns 200" in capsys.readouterr().err
+
+
+@pytest.fixture
+def rocm_with_mismatched_devices(monkeypatch):
+    """A ROCm build whose two device variables are set to different values."""
+    monkeypatch.setattr(torch.version, "hip", "7.0")
+    monkeypatch.setenv("HIP_VISIBLE_DEVICES", "1")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
+
+
+def test_serve_exits_with_one_line_when_rocms_device_variables_differ(launched, rocm_with_mismatched_devices):
+    with pytest.raises(SystemExit) as exited:
+        cli._serve(cli.build_parser().parse_args(["serve", "kokoro"]))
+    message = exited.value.code
+    assert message.startswith("mstar: HIP_VISIBLE_DEVICES='1' and CUDA_VISIBLE_DEVICES='0'"), message
+    assert "pass --gpus" in message
+    assert launched == []
+
+
+def test_gpus_serves_despite_rocms_device_variables_differing(launched, rocm_with_mismatched_devices):
+    cli._serve(cli.build_parser().parse_args(["serve", "kokoro", "--gpus", "0"]))
+    assert len(launched) == 1
+    assert os.environ["HIP_VISIBLE_DEVICES"] == os.environ["CUDA_VISIBLE_DEVICES"] == "0"

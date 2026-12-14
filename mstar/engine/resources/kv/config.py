@@ -21,6 +21,7 @@ from mstar.engine.resources.spec import (
     RoutingContext,
     check_sizes,
     parse_yaml_dtype,
+    require_unscaled_dtype,
 )
 from mstar.engine.resources.step import ResourceStep
 
@@ -112,6 +113,11 @@ class KVConfig(ABC):
         the rest raise — a paged key against a ring config is a typo, and the
         spec's contract is that a typo is loud.
         """
+
+    def _set_dtype(self, dtype: str | torch.dtype) -> None:
+        # A quantized dtype is refused here and not only at build, so validation
+        # reports it with the deployment's other problems.
+        self.dtype = require_unscaled_dtype(parse_yaml_dtype(dtype), "dtype")
 
     def capacity_problem(
         self, spec: "KVSpec", requests: int, request: "KVReqConfig | None",
@@ -506,7 +512,7 @@ class PagedKVConfig(KVConfig):
     ) -> None:
         """How much cache this deployment gets, how it is cut up, and its dtype."""
         if dtype is not None:
-            self.dtype = parse_yaml_dtype(dtype)
+            self._set_dtype(dtype)
         if max_seq_len is not None and self.verify_scratch:
             check_sizes({"max_seq_len": max_seq_len})
             max_seq_len += self.verify_scratch
@@ -614,7 +620,7 @@ class RingKVConfig(KVConfig):
                 f"got {sorted(kwargs)}"
             )
         if dtype is not None:
-            self.dtype = parse_yaml_dtype(dtype)
+            self._set_dtype(dtype)
         if num_sessions is not None:
             if (
                 not isinstance(num_sessions, int)

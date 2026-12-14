@@ -11,6 +11,7 @@ import torch
 from mstar.engine.resources.attn.config import AttentionConfig, AttentionSpec, derive_kv_groups
 from mstar.engine.resources.kv.cache import KVCache, kv_planes
 from mstar.engine.resources.kv.config import KVLayout, KVSpec, PagedKVConfig
+from mstar.engine.resources.kv.format import PlainKV
 
 LAYOUTS = (KVLayout.NHD, KVLayout.INTERLEAVED)
 DEVICES = ("cpu", *(("cuda",) if torch.cuda.is_available() else ()))
@@ -30,7 +31,7 @@ def _filled(layout: KVLayout, grouped: bool, device: str):
                         page_size=SLOTS, layout=layout)
     if grouped:
         cfg.keep_window(4, (1, 2))
-    cache = KVCache(cfg, torch.device(device), torch.float32)
+    cache = KVCache(cfg, torch.device(device), format=PlainKV(torch.float32))
     written = {}
     for pages, group in zip(([1, 3, 5], [2, 4, 6])[:len(cfg.groups)], cfg.groups, strict=True):
         page = group.page_size
