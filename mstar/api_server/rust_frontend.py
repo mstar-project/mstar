@@ -857,7 +857,6 @@ class RustFrontendBridge:
         reply = {"t": "windows", "rid": msg.get("rid"), "sub": msg.get("sub"), "data": b"", "metadata": {}}
 
         async def run() -> None:
-            from mstar.api_server import media_io
             from mstar.api_server.errors import APIError
             from mstar.api_server.openai import audio_windows as aw
 
@@ -882,7 +881,7 @@ class RustFrontendBridge:
                         frame_seconds=msg["frame_seconds"], whole_seconds=msg["whole_seconds"],
                     )
                     self._planners[plan] = planner
-                    windows = await self._prepare(planner, plan, aw, media_io)
+                    windows = await self._prepare(planner, plan)
                 else:
                     planner = self._planners[plan]
                     if op is WindowOp.FIXED:
@@ -911,28 +910,15 @@ class RustFrontendBridge:
 
         self.loop.create_task(run())
 
-    async def _prepare(self, planner, plan, aw, media_io) -> list:
-        """``create_transcription``'s checks on a new upload: past the cap by its
-        header, then decoded when it will be windowed; a refusal deletes it."""
-        from mstar.api_server.errors import APIError
+    async def _prepare(self, planner, plan) -> list:
+        """``transcription_driver.check_planned`` on a new upload; a refusal
+        forgets the plan, whose files it deleted."""
+        from mstar.api_server.openai import transcription_driver
 
-        def refuse(status: int, detail: str):
-            self._planners.pop(plan, None)
-            planner.cleanup()
-            return APIError(status_code=status, detail=detail)
-
-        if planner.duration is not None and planner.duration > aw.MAX_DURATION_SECONDS:
-            raise refuse(413, f"audio is {planner.duration:.0f} s; the limit is {aw.MAX_DURATION_SECONDS} s")
         try:
-            if planner.decodes:
-                await asyncio.to_thread(planner.prepare)
-        except media_io.AudioTooLongError:
-            raise refuse(413, f"audio is longer than the {aw.MAX_DURATION_SECONDS} s limit") from None
-        except ValueError as exc:
-            raise refuse(400, str(exc)) from None
+            await transcription_driver.check_planned(planner)
         except BaseException:
             self._planners.pop(plan, None)
-            planner.cleanup()
             raise
         return []
 

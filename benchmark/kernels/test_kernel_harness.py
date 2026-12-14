@@ -449,8 +449,10 @@ def test_rocm_and_cuda_device_facts_read_properties_then_table(fake_gpu, monkeyp
         CudaPlatform(), name="NVIDIA H100 80GB HBM3", multi_processor_count=132,
         total_memory=80 * 1024 ** 3, shared_memory_per_multiprocessor=233472, warp_size=32,
     )
-    h100 = device_facts(0)
-    assert seen_devices == [torch.device("cuda", 0)]
+    # The platform normalizes the device to an ordinal before caching the capability.
+    # Request a different GPU from current_device() to catch a lost explicit index.
+    h100 = device_facts(1)
+    assert seen_devices == [1]
     assert (h100.arch, h100.product, h100.lds_bytes, h100.l2_bytes) == ("sm_90", "h100-80gb-hbm3", 233472, 50 * MiB)
 
 

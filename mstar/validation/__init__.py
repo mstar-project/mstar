@@ -98,8 +98,17 @@ def validate_deployment(
     problems = list(check_knobs())
     if "max_seq_len" not in config:
         problems.append("the config must define `max_seq_len`")
-    if not isinstance(mps := config.get("mps", False), bool):
-        problems.append(f"mps must be true or false, got {mps!r}")
+    for key in ("colocate_workers", "mps"):
+        if key in config and not isinstance(config[key], bool):
+            problems.append(f"{key} must be true or false, got {config[key]!r}")
+    if (
+        "colocate_workers" in config
+        and "mps" in config
+        and isinstance(config["colocate_workers"], bool)
+        and isinstance(config["mps"], bool)
+        and config["colocate_workers"] != config["mps"]
+    ):
+        problems.append("colocate_workers and mps disagree; set only colocate_workers")
     unpausable = config.get("unpausable_outputs", [])
     if not isinstance(unpausable, list) or not all(
         isinstance(output, str) and output in SUPPORTED_MODALITIES for output in unpausable

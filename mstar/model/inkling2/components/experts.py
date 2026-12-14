@@ -41,7 +41,7 @@ def check_device(device: torch.device | str) -> None:
     if major == 10:
         from mstar.utils.fused_moe.inkling2.experts import check_cubins
 
-        check_cubins()
+        check_cubins(capability)
     elif major == 9:
         if importlib.util.find_spec("humming") is None:
             raise ImportError("Inkling 2's experts on Hopper run Humming's GEMMs: pip install 'mstar-ai[humming]'")

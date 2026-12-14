@@ -294,7 +294,7 @@ class Rebuilds:
 
     def ingest_request(
         self, rid: int, writes: Mapping[str, Mapping[str, NodeWrites]],
-        layouts: Mapping[str, Collection[StreamLayout]], unpausable: bool,
+        layouts: Mapping[str, Collection[StreamLayout]], unpausable: bool, no_room: Collection[str] = (),
     ) -> Ingested:
         """For each paged KV cache in ``writes``, whether a drop here can free ``rid``'s pages there: rebuild rows
         can lay out the request's ``layouts`` in that cache again, and every node that writes those layouts can redo
@@ -315,6 +315,9 @@ class Rebuilds:
                     written[node] += laid_out
                     writers[key].append(node)
         refused = {node for node, laid_out in written.items() if not self.can_rebuild(node, laid_out)}
+        # Refuse the whole node before reserving a log or lending pages if even one pool can't fit its replay.
+        for key in no_room:
+            refused.update(writers[key])
         taken, unheld = [], set()
         if not unpausable:
             for node in written.keys() - refused:

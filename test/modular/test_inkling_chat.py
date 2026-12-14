@@ -291,3 +291,16 @@ def test_tool_choice_none_keeps_the_tools_out_of_the_prompt(tmp_path):
 
     req = _chat(messages=[{"role": "user", "content": "hi"}], tools=[WEATHER], tool_choice="none")
     assert "tools" not in ADAPTER_REGISTRY["inkling2_mini"].chat_to_request(req, tmp_path).model_kwargs
+
+
+@pytest.mark.parametrize("fields", [{}, {"tools": []}, {"tools": [WEATHER]}])
+@pytest.mark.parametrize("choice", ["auto", "none"])
+def test_tool_choice_controls_calls_declared_by_developer(choice, fields):
+    from mstar.api_server.openai.adapters import ADAPTER_REGISTRY
+
+    messages = [{"role": "developer", "content": "Use a clock.", "tools": [TIME]},
+                {"role": "user", "content": "What time is it?"}]
+    req = _chat(messages=messages, tool_choice=choice, **fields)
+    parser = ADAPTER_REGISTRY["inkling2_mini"].make_output_parser(req)
+    events = parser.feed(MESSAGE_MODEL + _tool_block("get_time", "{}")) + parser.finish()
+    assert any(event.get("tool_calls") for event in events) == (choice == "auto")

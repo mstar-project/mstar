@@ -173,9 +173,8 @@ impl OpenAIAdapter for InklingChat {
         let mk = gk::into_map(gk::normalize(kwargs)?);
         let single_call = mk.get("parallel_tool_calls") == Some(&Value::Bool(false))
             || mk.get("tool_choice").is_some_and(Value::is_object);
-        // tools sent with tool_choice none: a call the model writes anyway drops, as vLLM drops it
-        let calls = !(mk.get("tool_choice") == Some(&Value::from("none"))
-            && mk.get("tools").is_some_and(truthy));
+        // Developer messages can declare tools even when the request has no top-level tools.
+        let calls = mk.get("tool_choice").and_then(Value::as_str) != Some("none");
         Ok(Some(Box::new(ReplyParser::new(single_call, calls))))
     }
 }
@@ -245,7 +244,7 @@ enum State {
     Reasoning,
     Content,
     Call,
-    /// a call block under `tool_choice: "none"` with tools sent: nothing of it goes out
+    /// Drop the entire call block under `tool_choice: "none"`.
     Dropped,
     Done,
 }
