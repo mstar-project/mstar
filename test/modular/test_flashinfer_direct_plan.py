@@ -176,3 +176,47 @@ def test_direct_plan_only_takes_host_int32_lengths(monkeypatch):
         wrapper._planner_args = []  # as if the first plan resolved to the direct path
         wrapper.plan(dtype=torch.bfloat16, **{**batch, "kv_lens": kv_lens})
         assert bool(calls) == direct, (kv_lens.dtype, kv_lens.device)
+
+
+@pytest.mark.skipif(torch.cuda.get_device_capability()[0] != 10, reason="Blackwell paged prefill")
+@pytest.mark.parametrize("backend", ["cudnn", "trtllm-gen"])
+@pytest.mark.parametrize("causal", [True, False])
+def test_prefill_replay_remaps_pages_and_grows_rows(backend, causal):
+    """A replay can grow either row past the first plan's Q and KV lengths."""
+    with torch.cuda.stream(torch.cuda.Stream()):
+        page = 128
+        ws = Workspace(torch.empty(128 << 20, dtype=torch.uint8, device="cuda"), "test")
+        w = wrappers.FlashInferPrefillWrapper(
+            ws, QO, KV, HD, page, batch_size=2, max_total_tokens=512, max_num_pages=16,
+            max_pages_per_row=8, accelerator_graph=True, backend=backend,
+        )
+        q = torch.zeros(512, QO, HD, dtype=torch.bfloat16, device="cuda")
+        cache = torch.zeros(16, 2, page, KV, HD, dtype=q.dtype, device="cuda")
+        # Every key is zero. Give each row a constant value so any stale page,
+        # truncated query or incorrect boundary is visible in the output.
+        cache[:8, 1].fill_(1)
+        cache[8:, 1].fill_(-1)
+
+        def plan(first, left, right, flip):
+            a, b = (8, 0) if flip else (0, 8)
+            w.plan(
+                torch.tensor([0, first, len(q)], dtype=torch.int32),
+                torch.tensor([0, left, left + right], dtype=torch.int32),
+                torch.tensor([*range(a, a + left), *range(b, b + right)], dtype=torch.int32),
+                torch.tensor([page, page], dtype=torch.int32), causal=causal,
+            )
+
+        plan(256, 2, 2, False)
+        for _ in range(3):
+            w.run(q, cache)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=torch.cuda.current_stream()):
+            out = w.run(q, cache)
+
+        for first, left, right, flip in [(256, 2, 2, True), (1, 3, 8, False), (499, 6, 1, True), (256, 2, 2, False)]:
+            plan(first, left, right, flip)
+            out.fill_(float("nan"))
+            graph.replay()
+            expected = torch.full_like(q, 1 if flip else -1)
+            expected[:first].neg_()
+            torch.testing.assert_close(out, expected, atol=torch.finfo(q.dtype).eps, rtol=0)

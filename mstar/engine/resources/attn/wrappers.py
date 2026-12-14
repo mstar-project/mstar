@@ -167,6 +167,46 @@ class PagedKernel(ABC):
         ``[N, H]`` fp32."""
 
 
+class _CapturedPagedPlan:
+    """TRT and cuDNN bake length bounds and the block table address into a graph.
+
+    Plan for the bucket's largest row even if the capture itself has no prefix.
+    Each replay reads current lengths and page IDs from the same device buffers.
+    """
+
+    def __init__(self, wrapper, batch_size: int, width: int, device: torch.device, max_tokens: int):
+        # The table builder and TRT's counter buffer are private to the checked FlashInfer versions.
+        if not _direct_plan_supported(wrapper):
+            raise ValueError("captured cuDNN and trtllm-gen prefill require M*'s pinned FlashInfer")
+        from flashinfer.prefill import _build_block_tables_from_paged_kv_indices
+
+        self._fill = _build_block_tables_from_paged_kv_indices
+        self.wrapper = wrapper
+        self.max_tokens = max_tokens
+        self.table = torch.empty((batch_size, width), dtype=torch.int32, device=device)
+        self._counter = None
+
+    def __call__(self, *, paged_kv_indptr, paged_kv_indices, page_size, **kwargs):
+        rows, width = self.table.shape
+        if paged_kv_indptr.device.type != "cpu" or len(paged_kv_indptr) != rows + 1:
+            raise ValueError(f"captured prefill needs host page offsets for {rows} rows")
+        if np.diff(paged_kv_indptr.numpy()).max() > width:
+            raise ValueError(f"captured prefill allows at most {width} KV pages per row")
+        self._fill(paged_kv_indptr, paged_kv_indices, rows, self.table.device, out=self.table)
+        self.wrapper.plan(
+            paged_kv_indptr=paged_kv_indptr, paged_kv_indices=paged_kv_indices, page_size=page_size,
+            block_tables=self.table, max_token_per_sequence=self.max_tokens, max_sequence_kv=width * page_size,
+            **kwargs,
+        )
+        if self.wrapper._backend == "trtllm-gen":
+            # FlashInfer allocates fresh launch counters per plan. Keep the graph's
+            # allocation alive and reuse it, as the kernel resets it on each run.
+            if self._counter is None:
+                self._counter = self.wrapper._trtllm_gen_multi_ctas_kv_counter_buffer
+            else:
+                self.wrapper._trtllm_gen_multi_ctas_kv_counter_buffer = self._counter
+
+
 class FlashInferPrefillWrapper(PagedKernel):
     """Batched prefill attention with paged KV cache.
 
@@ -207,6 +247,7 @@ class FlashInferPrefillWrapper(PagedKernel):
         enable_nvtx: bool = False,
         backend: str = "auto",
         sm_scale: float | None = None,
+        max_pages_per_row: int | None = None,
     ):
         check_flashinfer_head_dim(head_dim, device)
         self.device = device
@@ -269,6 +310,11 @@ class FlashInferPrefillWrapper(PagedKernel):
             self.token_to_page = None
             self.token_to_cache = None
 
+        self._plan = self.attn_wrapper.plan
+        if accelerator_graph and backend in ("trtllm-gen", "cudnn"):
+            # A capture's own padding can span more pages than a live row.
+            width = max(max_pages_per_row or max_num_pages, -(-max_total_tokens // page_size))
+            self._plan = _CapturedPagedPlan(self.attn_wrapper, batch_size, width, device, max_total_tokens)
         self._total_tokens = 0
         # page-locked staging for an inline plan's host arrays (`_stage_pinned`)
         self._pinned: dict[str, torch.Tensor] = {}
@@ -360,7 +406,7 @@ class FlashInferPrefillWrapper(PagedKernel):
             return
         self.dtype = dtype
         self._workspace.plan(
-            self.attn_wrapper.plan,
+            self._plan,
             qo_indptr=qo_indptr,
             paged_kv_indptr=paged_kv_indptr,
             paged_kv_indices=paged_kv_indices,
@@ -411,7 +457,7 @@ class FlashInferPrefillWrapper(PagedKernel):
             return
         self._paged_kv_indices_buf[:n].copy_(paged_kv_indices, non_blocking=True)
         self._workspace.plan(
-            self.attn_wrapper.plan,
+            self._plan,
             qo_indptr=qo_indptr,
             paged_kv_indptr=paged_kv_indptr,
             paged_kv_indices=self._paged_kv_indices_buf[:n],
@@ -1061,6 +1107,7 @@ class FlashInferMixedWrapper:
         use_tensor_cores: bool = True,
         decode_wrapper: "FmhaDecodeWrapper | None" = None,
         sm_scale: float | None = None,
+        max_pages_per_row: int | None = None,
     ):
         from mstar.engine.resources.kv.plan import SINK_PAGE
 
@@ -1088,7 +1135,7 @@ class FlashInferMixedWrapper:
             # gives each one token. One row carries the outside rows' tokens.
             self._decode = FlashInferPrefillWrapper(
                 workspace_buffer=decode_workspace, batch_size=batch_size,
-                max_total_tokens=batch_size, max_num_pages=max_num_pages,
+                max_total_tokens=batch_size, max_num_pages=max_num_pages, max_pages_per_row=max_pages_per_row,
                 accelerator_graph=True,
                 **{**kv, "backend": "fa2" if backend == "auto" else backend},
             )
@@ -1103,7 +1150,7 @@ class FlashInferMixedWrapper:
         self._prefill = FlashInferPrefillWrapper(
             workspace_buffer=prefill_workspace, batch_size=max_prefill_rows + 2,
             max_total_tokens=max_total_tokens, max_num_pages=max_num_pages,
-            accelerator_graph=True, **kv,
+            max_pages_per_row=max_pages_per_row, accelerator_graph=True, **kv,
         )
         self._dec_mask = torch.zeros(batch_size, dtype=torch.bool, device=device)
         # the whole step's qo_indptr, which `select_last_hidden` reads

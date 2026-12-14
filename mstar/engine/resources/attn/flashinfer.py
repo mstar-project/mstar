@@ -374,6 +374,7 @@ class FlashInferManager(PlacedAttention):
             decode_workspace = self._workspaces.get(f"{label}.split_decode", lease.slot)
             wrapper = FlashInferMixedWrapper(
                 decode_workspace=decode_workspace,
+                max_pages_per_row=self._kv_config.block_table_width(self._group.page_size),
                 prefill_workspace=self._workspaces.get(f"{label}.split_prefill", lease.slot),
                 batch_size=num_rows,
                 max_total_tokens=bucket.num_tokens,
@@ -397,6 +398,7 @@ class FlashInferManager(PlacedAttention):
                 workspace_buffer=workspace,
                 batch_size=num_rows,
                 max_total_tokens=bucket.num_tokens,
+                max_pages_per_row=self._kv_config.block_table_width(self._group.page_size),
                 accelerator_graph=True,
                 **kv_kwargs,
             )
