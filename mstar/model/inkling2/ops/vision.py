@@ -29,7 +29,13 @@ def _varlen_attention(device: torch.device):
     # Same tml-fa4 implementation as Inkling's decoder, here without a KV cache or causal mask.
     capability = current_platform.cuda_capability(device)
     if capability is not None and capability[0] == 10:
-        from flash_attn.cute.interface import flash_attn_varlen_func
+        try:
+            from flash_attn.cute.interface import flash_attn_varlen_func
+        except ModuleNotFoundError as exc:
+            # Blackwell can run the decoder on Triton without FA4. Keep errors inside FA4 visible.
+            if exc.name in ("flash_attn", "flash_attn.cute", "flash_attn.cute.interface"):
+                return None
+            raise
     elif capability == (9, 0):
         try:
             from fa3_fwd_interface import flash_attn_varlen_func

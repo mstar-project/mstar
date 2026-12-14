@@ -106,6 +106,12 @@ def test_an_inkling_chat_reaches_the_backend_as_the_adapter_builds_it(case, serv
         want.text, want.input_modalities, want.output_modalities, want.model_kwargs, want.prompt_parts)
 
 
+_DEVELOPER_TOOLS = [
+    {"role": "developer", "content": "Use a clock.", "tools": [TIME]},
+    {"role": "user", "content": "What time is it?"},
+]
+_CLOCK_REPLY = f"{M}{TEXT}visible{END}" + _call("get_time", "{}")
+
 REPLY_CASES = {
     "reasoning-then-text": ({}, f"{M}{THINK}Two plus two.{END}{M}{TEXT}It is 4.{END}", "stop", False),
     "tool-call": ({"tools": [WEATHER]}, f"{M}{THINK}Need weather.{END}" + _call("get_weather", '{"city":"Paris"}'),
@@ -131,7 +137,10 @@ REPLY_CASES = {
     # read past the stop token, as under ignore_eos: it closes its block as an end of message would
     "past-end-sampling": ({"tools": [WEATHER]}, f"{M}{TEXT}hi{STOP}{M}{TEXT}more{END}"
                           + _call("get_weather", '{"city":"Rome"}').replace(END, STOP), "stop", False),
-    # tools sent with tool_choice none: a call the model writes anyway drops, as vLLM drops it
+    "developer-auto": ({"messages": _DEVELOPER_TOOLS, "tool_choice": "auto"}, _CLOCK_REPLY, "stop", False),
+    "developer-none": ({"messages": _DEVELOPER_TOOLS, "tool_choice": "none"}, _CLOCK_REPLY, "stop", False),
+    "developer-none-empty": ({"messages": _DEVELOPER_TOOLS, "tool_choice": "none", "tools": []},
+                             _CLOCK_REPLY, "stop", False),
     "none-drops-calls": ({"tools": [WEATHER], "tool_choice": "none"},
                          f"{M}{TEXT}visible{END}" + _call("get_weather", '{"city":"Rome"}'), "stop", False),
     "spaces-before-the-arguments": ({"tools": [WEATHER]}, f'{M}get_weather{CALL}{{"name":"get_weather","args":'
@@ -154,6 +163,9 @@ REPLY_EXPECTED = {
     "headerless": ("", "just text, é and 中文", [], "stop"),
     "header-without-kind": ("", "hello", [], "stop"),
     "past-end-sampling": ("", "himore", [_ROME], "tool_calls"),
+    "developer-auto": ("", "visible", [{"name": "get_time", "arguments": "{}"}], "tool_calls"),
+    "developer-none": ("", "visible", [], "stop"),
+    "developer-none-empty": ("", "visible", [], "stop"),
     "none-drops-calls": ("", "visible", [], "stop"),
     "spaces-before-the-arguments": ("", "", [_ROME], "tool_calls"),
 }

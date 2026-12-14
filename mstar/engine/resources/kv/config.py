@@ -21,6 +21,7 @@ from mstar.engine.resources.spec import (
     RoutingContext,
     check_sizes,
     parse_yaml_dtype,
+    require_unscaled_dtype,
 )
 from mstar.engine.resources.step import ResourceStep
 
@@ -112,6 +113,11 @@ class KVConfig(ABC):
         the rest raise — a paged key against a ring config is a typo, and the
         spec's contract is that a typo is loud.
         """
+
+    def _set_dtype(self, dtype: str | torch.dtype) -> None:
+        # A quantized dtype is refused here and not only at build, so validation
+        # reports it with the deployment's other problems.
+        self.dtype = require_unscaled_dtype(parse_yaml_dtype(dtype), "dtype")
 
     def capacity_problem(
         self, spec: "KVSpec", requests: int, request: "KVReqConfig | None",
@@ -506,7 +512,7 @@ class PagedKVConfig(KVConfig):
     ) -> None:
         """How much cache this deployment gets, how it is cut up, and its dtype."""
         if dtype is not None:
-            self.dtype = parse_yaml_dtype(dtype)
+            self._set_dtype(dtype)
         if max_seq_len is not None and self.verify_scratch:
             check_sizes({"max_seq_len": max_seq_len})
             max_seq_len += self.verify_scratch
@@ -614,7 +620,7 @@ class RingKVConfig(KVConfig):
                 f"got {sorted(kwargs)}"
             )
         if dtype is not None:
-            self.dtype = parse_yaml_dtype(dtype)
+            self._set_dtype(dtype)
         if num_sessions is not None:
             if (
                 not isinstance(num_sessions, int)
@@ -876,6 +882,25 @@ class KVReqConfig(ResourceReqConfig):
         """The most arena pages the request holds in ``pool``, shared by ``nodes``, at ``caps``."""
         layouts = self.kv_layout or {}
         return sum(pool.stream_pages(layouts[label], caps) for label in self.opened_labels(nodes) if label in layouts)
+
+    def fits_rebuild(self, nodes: Collection[str], pool: PagedKVConfig) -> bool:
+        """Whether a cold rebuild fits alone, even after the last prefill row has grown by every sampled id.
+
+        Moving growth into that row leaves total slots unchanged but can increase the window held before commit.
+        The row's end and its width up to the walk's chunk limit only grow, so sizing it at the cap covers every
+        earlier drop. A request that fits normally but fails this check must keep its KV on device or on the host.
+        """
+        caps = self.loop_caps or {}
+        remaining = dict.fromkeys(caps, 0)
+        layouts = self.kv_layout or {}
+        pages = 0
+        for label in self.opened_labels(nodes) & layouts.keys():
+            layout = layouts[label]
+            if layout.spans and layout.growth:
+                pages += pool.stream_pages(layout.rebuilt(layout.slots(caps)), remaining)
+            else:
+                pages += pool.stream_pages(layout, caps)
+        return pages <= pool.request_pages
 
     def get_publish_labels(
         self,
@@ -1223,6 +1248,10 @@ class StreamLayout:
         *spans, last = self.spans
         return replace(self, spans=(*spans, replace(last, length=last.length + grown, advance=last.advance + grown)))
 
+    def tail_pages(self, page_size: int, retention: RetentionPolicy) -> int:
+        """The window plus the largest growth step or scratch write past the prompt."""
+        return retention.max_pages(page_size, max([self.scratch, *(slots for _, slots in self.growth)]))
+
     def pages(
         self, caps: Mapping[str, int], page_size: int, retention: "RetentionPolicy | None" = None,
         max_chunk_tokens: Mapping[str, int] | None = None,
@@ -1242,7 +1271,7 @@ class StreamLayout:
             return pages
         # Each write holds the window and the step's tokens live then, and no more than the stream has written by its
         # end. The layout's trailing scratch and a growth loop's step end where the stream's peak does.
-        held = retention.max_pages(page_size, max([self.scratch, *(slots for _, slots in self.growth)]))
+        held = self.tail_pages(page_size, retention)
         start, end, chunk = 0, 0, None
         for span in self.spans:
             # One step writes a span that opens a step and every span after it that doesn't, of one walk.

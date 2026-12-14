@@ -37,10 +37,11 @@ from test_kv_preemption import (  # noqa: F401
     _stub_transfer,
 )
 from test_kv_prefix_lease import WALK, _manager
+from test_kv_release import _window_manager
 from test_runner_admission import _StubPool
 
 from mstar.engine.engine import Engine, PagedKVCache
-from mstar.engine.resources import Residency
+from mstar.engine.resources import Rebuild, Residency
 from mstar.engine.resources.admission import Admission
 from mstar.engine.resources.base import Resource
 from mstar.engine.resources.kv.config import KVReqConfig, KVStep, PrefixSpan, StreamLayout
@@ -831,6 +832,57 @@ def test_a_pool_reserves_growth_only_for_the_loops_its_worker_runs(walks, loops)
     model = SimpleNamespace(kv_labels=lambda: {"kv": {"main": KVLabel(growth=(("decode", "decode"),))}})
     _worker(kv)._set_kv_writes(model, walks)
     assert kv.local_loops == loops, "a guaranteed request would reserve growth its worker never runs"
+
+
+@pytest.mark.parametrize("chunk, max_growth, rebuildable", [
+    (None, None, False), (8, None, True), (None, 12, True),
+], ids=["cold replay too large", "chunked replay", "bounded growth"])
+def test_window_rebuild_must_fit_before_a_request_can_be_dropped(chunk, max_growth, rebuildable):
+    """11 arena pages fit the original 4 full + 4 window, but not a replay of 29 tokens (4 + 8).
+    A smaller chunk or growth bound makes even the largest replay fit."""
+    chunks = {} if chunk is None else {WALK: chunk}
+    kv = _window_manager(max_num_pages=4, config={"max_chunk_tokens": chunks})
+    w = _worker(kv)
+    model = SimpleNamespace(kv_labels=lambda: {"kv": {"main": KVLabel(growth=(("decode", "decode"),))}})
+    w._set_kv_writes(model, {(NODE, WALK), (NODE, "decode")})
+    layout = StreamLayout(
+        spans=(PrefixSpan(9, 9, WALK), PrefixSpan(7, 7, WALK, opens_step=False)),
+        growth=(("decode", 1),), max_growth=max_growth,
+    )
+    config = KVReqConfig(kv_layout={"main": layout}, loop_caps={"decode": 16})
+    assert kv.config.request_pages == 11 and kv.config.stream_pages(layout, config.loop_caps) == 8
+    w._set_rebuildable(1, {"kv": config})
+
+    assert config.rebuildable is rebuildable
+    assert (w._rebuilds.kept(1, NODE) is not None) is rebuildable
+    _runner(kv).ingest_request(1, {"kv": config}, 0)
+    assert _ready(kv, 1)
+    assert kv._allotments[1].pages == (6 if rebuildable else 8)
+
+    def prefill(tokens):
+        width = chunk or tokens
+        for start in range(0, tokens, width):
+            assert _step(kv, 1, min(width, tokens - start)).ok
+
+    prefill(16)
+    if not rebuildable:
+        # The window holds 3 pages after commit. Its fourth must stay reserved for the next decode step.
+        assert kv._allotments[1].pages == 8
+    grown = 11 if max_growth else 13
+    for _ in range(grown):
+        assert _step(kv, 1, 1, walk="decode").ok
+    if rebuildable:
+        _drop(kv, 1)
+        assert _ready(kv, 1)
+        kv.prepare_rebuild(1, Rebuild(range(grown + 1)))
+        prefill(16 + grown)
+        kv.land_rebuild(1)
+    else:
+        assert 1 in kv._guaranteed and kv.check_drop(1, 16 + grown) is not None
+    for _ in range(grown, max_growth or 16):
+        assert _step(kv, 1, 1, walk="decode").ok
+    _remove(kv, 1)
+    kv.assert_pages_conserved()
 
 
 def test_a_node_that_writes_none_of_a_requests_labels_leaves_it_preemptible():
