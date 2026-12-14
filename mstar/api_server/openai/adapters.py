@@ -1994,7 +1994,7 @@ class InklingChatAdapter(TextChatAdapter):
     prompt (`inkling2.prompt`); the reply comes back with ``reasoning_content`` and ``tool_calls`` split out, as
     vLLM's and SGLang's ``inkling`` parsers split it (`inkling_chat`).
 
-    ``tool_choice`` is ``"auto"`` (default), ``"none"`` (the request's tools stay out of the prompt),
+    ``tool_choice`` is ``"auto"`` (default), ``"none"`` (only developer tools remain, calls are suppressed),
     ``"required"`` or a named function, which the prompt asks for in the reference's words, the named function
     the only tool it declares. No grammar holds the reply to it, as on vLLM (SGLang can hold it with a
     structural tag), so a client may get:
@@ -2053,8 +2053,8 @@ class InklingChatAdapter(TextChatAdapter):
         # normalized as chat_to_request's are, so the parser and the prompt agree
         mk = normalize_generation_kwargs(_passthrough(req))
         single_call = mk.get("parallel_tool_calls") is False or isinstance(mk.get("tool_choice"), dict)
-        # tools sent with tool_choice none: a call the model writes anyway drops, as vLLM drops it
-        calls = not (mk.get("tool_choice") == "none" and mk.get("tools"))
+        # Developer messages can declare tools even when the request has no top-level tools.
+        calls = mk.get("tool_choice") != "none"
         return inkling_chat.InklingReplyParser(single_call=single_call, calls=calls)
 
     def _tool_fields(self, mk: dict) -> None:
