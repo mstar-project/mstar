@@ -40,9 +40,9 @@ logger = logging.getLogger(__name__)
 # fast_prefill_plan) with FlashInfer pinned to one version, because the
 # direct call restates FlashInfer's planner arguments and per-plan state.
 # So it runs only on the versions here, which test_flashinfer_direct_plan.py
-# and test_attn_mixed_split.py have compared with ``plan()`` on a GPU; on any
-# other, a captured wrapper plans with ``plan()``. pyproject.toml pins the
-# same version.
+# and test_attn_mixed_split.py have compared with ``plan()`` on a GPU. Other
+# versions use ``plan()``, except captured cuDNN and TRT-LLM Gen prefill,
+# which require the pinned version for stable block tables.
 DIRECT_PLAN_FLASHINFER_VERSIONS = frozenset({"0.7.6.post1"})
 
 
@@ -66,8 +66,8 @@ def _warn_unchecked(version: str | None) -> None:
     checked = ", ".join(sorted(DIRECT_PLAN_FLASHINFER_VERSIONS))
     logger.warning(
         "FlashInfer %s is not a version the attention wrappers' direct planner calls were "
-        "checked against (%s), so captured wrappers plan with FlashInfer's plan(), which is "
-        "slower. Install the pinned version (pip install flashinfer-python==%s) to use them.",
+        "checked against (%s). Direct planning is disabled. Captured cuDNN and TRT-LLM Gen "
+        "prefill require the pinned version (pip install flashinfer-python==%s).",
         version, checked, max(
             DIRECT_PLAN_FLASHINFER_VERSIONS,
             key=lambda v: tuple(int(p) for p in v.split(".") if p.isdigit()),
