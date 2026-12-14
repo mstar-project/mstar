@@ -3813,6 +3813,9 @@ class KVManager(AttentionResource):
         for g, group in self._windows:
             part = stream.group(g)
             kept = max(len(part.page_indices), -(-(part.stored_len + layout.scratch) // group.page_size))
+            if rid in self._guaranteed and layout.growth:
+                # A page-aligned window needs room for the next write before commit releases its oldest page.
+                kept = max(kept, layout.tail_pages(group.page_size, group.retention))
             excess += max(0, layout.pages(caps, group.page_size, group.retention, self.config.max_chunk_tokens) - kept)
         allotment.pages = max(0, allotment.pages - excess)
         self._recount(rid)

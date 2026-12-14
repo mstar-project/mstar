@@ -877,6 +877,25 @@ class KVReqConfig(ResourceReqConfig):
         layouts = self.kv_layout or {}
         return sum(pool.stream_pages(layouts[label], caps) for label in self.opened_labels(nodes) if label in layouts)
 
+    def fits_rebuild(self, nodes: Collection[str], pool: PagedKVConfig) -> bool:
+        """Whether a cold rebuild fits alone, even after the last prefill row has grown by every sampled id.
+
+        Moving growth into that row leaves total slots unchanged but can increase the window held before commit.
+        The row's end and its width up to the walk's chunk limit only grow, so sizing it at the cap covers every
+        earlier drop. A request that fits normally but fails this check must keep its KV on device or on the host.
+        """
+        caps = self.loop_caps or {}
+        remaining = dict.fromkeys(caps, 0)
+        layouts = self.kv_layout or {}
+        pages = 0
+        for label in self.opened_labels(nodes) & layouts.keys():
+            layout = layouts[label]
+            if layout.spans and layout.growth:
+                pages += pool.stream_pages(layout.rebuilt(layout.slots(caps)), remaining)
+            else:
+                pages += pool.stream_pages(layout, caps)
+        return pages <= pool.request_pages
+
     def get_publish_labels(
         self,
         node: str | None,
@@ -1223,6 +1242,10 @@ class StreamLayout:
         *spans, last = self.spans
         return replace(self, spans=(*spans, replace(last, length=last.length + grown, advance=last.advance + grown)))
 
+    def tail_pages(self, page_size: int, retention: RetentionPolicy) -> int:
+        """The window plus the largest growth step or scratch write past the prompt."""
+        return retention.max_pages(page_size, max([self.scratch, *(slots for _, slots in self.growth)]))
+
     def pages(
         self, caps: Mapping[str, int], page_size: int, retention: "RetentionPolicy | None" = None,
         max_chunk_tokens: Mapping[str, int] | None = None,
@@ -1242,7 +1265,7 @@ class StreamLayout:
             return pages
         # Each write holds the window and the step's tokens live then, and no more than the stream has written by its
         # end. The layout's trailing scratch and a growth loop's step end where the stream's peak does.
-        held = retention.max_pages(page_size, max([self.scratch, *(slots for _, slots in self.growth)]))
+        held = self.tail_pages(page_size, retention)
         start, end, chunk = 0, 0, None
         for span in self.spans:
             # One step writes a span that opens a step and every span after it that doesn't, of one walk.
