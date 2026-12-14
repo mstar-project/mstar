@@ -49,8 +49,7 @@ class InklingReplyParser:
     1. A thinking block is reasoning; a text block, a raw tool call (``<|content_invoke_tool_text|>``) and a
        tool error are content.
     2. A JSON tool call is a call, under the name its payload gives, offered or not (neither reference checks
-       it against the request's tools), unless the request sent tools with ``tool_choice: "none"``: then the
-       block drops, as vLLM drops it (``calls=False``).
+       it against the request's tools), unless ``tool_choice: "none"`` suppresses calls (``calls=False``).
     3. Output with no header is content.
     4. A block cut off at the end of the reply is closed as its kind; a call whose payload never reached its
        arguments is content.
@@ -72,8 +71,8 @@ class InklingReplyParser:
     whitespace-only text before a call; here both go out as written.
 
     ``single_call``: the reply ends at the end of its first call (``parallel_tool_calls: false`` or a named
-    function); ``done`` turns true, and what follows drops. ``calls``: false drops every call block (tools sent
-    with ``tool_choice: "none"``).
+    function); ``done`` turns true, and what follows drops. With ``tool_choice: "none"``, ``calls=False`` drops
+    every call block.
     """
 
     def __init__(self, *, single_call: bool = False, calls: bool = True):

@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import builtins
+from unittest.mock import patch
+
 import pytest
 import torch
 import torch.nn.functional as F
 from safetensors.torch import save_file
 
 from mstar.model.inkling2.components.vision import Inkling2VisionEncoder, load_vision_weights
+from mstar.model.inkling2.ops import vision
 
 _SMALL = {
     "native_patch_size": 2, "adapter_merge_size": 2, "posemb_grid_size": 3,
@@ -69,6 +73,26 @@ def test_packed_stills_match_independent_rectangular_grids():
     expected = torch.cat((_single(model, rgb[:6], 2, 3), _single(model, rgb[6:], 2, 1)))
     assert result.shape == (8, 12) and result.dtype == torch.bfloat16
     torch.testing.assert_close(result, expected, atol=0.004, rtol=0.01)
+
+
+def test_blackwell_vision_falls_back_only_when_fa4_is_missing():
+    real_import = builtins.__import__
+
+    def resolve_without(missing):
+        def fake_import(name, *args, **kwargs):
+            if name == "flash_attn.cute.interface":
+                raise ModuleNotFoundError(missing, name=missing)
+            return real_import(name, *args, **kwargs)
+
+        with patch("builtins.__import__", fake_import):
+            # Bypass the device cache so the simulated installation cannot affect later tests.
+            return vision._varlen_attention.__wrapped__(torch.device("cuda"))
+
+    with patch.object(vision.current_platform, "cuda_capability", return_value=(10, 3)):
+        for name in ("flash_attn", "flash_attn.cute", "flash_attn.cute.interface"):
+            assert resolve_without(name) is None
+        with pytest.raises(ModuleNotFoundError, match="cutlass"):
+            resolve_without("cutlass")
 
 
 def test_load_visual_shards_and_refuse_incomplete_qkv(tmp_path):

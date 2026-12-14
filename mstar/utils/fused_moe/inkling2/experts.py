@@ -18,6 +18,7 @@ import weakref
 
 import torch
 
+from . import cuda_capability
 from .activation import swiglu_quantize
 from .moe import NUM_COUNTERS, combine, route
 from .moe_sm90 import HummingExperts, select_experts
@@ -63,7 +64,7 @@ def inkling2_moe(
     nvfp4 = w13.dtype == torch.uint8
     pack = 2 if nvfp4 else 1
     shapes = ((w13.shape[1], w13.shape[2] * pack), (w2.shape[1], w2.shape[2] * pack))
-    plan = expert_plan(tokens, topk, w13.shape[0], nvfp4, shapes)
+    plan = expert_plan(cuda_capability(x.device), tokens, topk, w13.shape[0], nvfp4, shapes)
     routing, quantized = route(
         x, gate_weight, gate_bias, counters, counts, topk, route_scale, expert_bounds, plan, a13, d13, is_padding,
     )

@@ -17,7 +17,7 @@ from dataclasses import dataclass
 
 import torch
 
-from . import use_sm100_kernels
+from . import cuda_capability
 
 _SOURCE = os.path.join(os.path.dirname(__file__), "trtllm_bmm.cu")
 
@@ -39,7 +39,7 @@ def operand(
 
 
 @functools.cache
-def _module():
+def _module(capability: tuple[int, int]):
     from flashinfer.fused_moe.core import get_trtllm_moe_sm100_module
     from flashinfer.jit.core import current_compilation_context, gen_jit_spec
     from flashinfer.jit.fused_moe import gen_trtllm_gen_fused_moe_sm100_module
@@ -47,12 +47,11 @@ def _module():
     # Loads FlashInfer's MoE module (and its cubin loader), whose batched GEMM
     # runner this module calls into.
     get_trtllm_moe_sm100_module()
-    moe = gen_trtllm_gen_fused_moe_sm100_module(
-        enable_rubin=torch.cuda.get_device_capability() == (10, 7)
-    )
+    moe = gen_trtllm_gen_fused_moe_sm100_module(enable_rubin=capability == (10, 7))
     flags = [f for f in moe.extra_cuda_cflags if f.startswith(("-DTLLM", "-DENABLE"))]
     spec = gen_jit_spec(
-        "inkling2_trtllm_bmm",
+        # Each extension owns a static runner map keyed only by format and tile.
+        f"inkling2_trtllm_bmm_sm{capability[0]}{capability[1]}",
         [_SOURCE],
         extra_cuda_cflags=flags
         + current_compilation_context.get_nvcc_flags_list(
@@ -73,11 +72,11 @@ def cubin_set() -> str:
     return ArtifactPath.TRTLLM_GEN_BMM.rstrip("/").rsplit("/", 1)[-1]
 
 
-def check_cubins() -> None:
+def check_cubins(capability: tuple[int, int]) -> None:
     """Raises unless the installed FlashInfer has the cubin set whose kernels `_KERNELS` names."""
     import flashinfer
 
-    if torch.cuda.get_device_capability() != (10, 7) and cubin_set() != CUBIN_SET:
+    if capability != (10, 7) and cubin_set() != CUBIN_SET:
         raise RuntimeError(
             f"Inkling 2's NVFP4 / MXFP8 experts need flashinfer-python==0.7.6.post1 (with flashinfer-cubin of the "
             f"same version): their TRT-LLM-gen GEMMs are in its cubin set {CUBIN_SET}, and the installed flashinfer "
@@ -93,10 +92,10 @@ def _config_names(include_dir) -> list[str]:
 
 
 @functools.cache
-def configs(nvfp4: bool, tile_n: int) -> dict[str, tuple[int, int]]:
+def configs(capability: tuple[int, int], nvfp4: bool, tile_n: int) -> dict[str, tuple[int, int]]:
     """Kernel name -> (config index, B scale layout) of the (format, token
     tile) GEMMs."""
-    module, include_dir = _module()
+    module, include_dir = _module(capability)
     names = _config_names(include_dir)
     flat = list(module.bmm_configs(nvfp4, tile_n))
     return {names[i]: (i, layout) for i, layout in zip(flat[::2], flat[1::2], strict=True)}
@@ -231,6 +230,7 @@ class ExpertPlan:
     """Token tile, launched tiles (an upper bound) and the kernel of each
     projection for a batch."""
 
+    capability: tuple[int, int]
     tile: int
     max_ctas: int
     kernels: tuple[int, int]
@@ -242,6 +242,7 @@ class ExpertPlan:
 
 @functools.cache
 def expert_plan(
+    capability: tuple[int, int],
     tokens: int,
     topk: int,
     num_experts: int,
@@ -256,13 +257,11 @@ def expert_plan(
     # Tiles if the local rows fill as many experts as possible, then pile up.
     rows = tokens * topk
     max_ctas = min(num_experts, rows) + (rows - min(num_experts, rows)) // tile
-    if not use_sm100_kernels():
+    if capability[0] != 10:
         # No TRT-LLM-gen kernels (Hopper): only `route`'s layout.
-        return ExpertPlan(tile, max_ctas, (0, 0))
-    names = configs(nvfp4, tile)
-    table = (
-        _KERNELS_SM107 if torch.cuda.get_device_capability() == (10, 7) else _KERNELS
-    )
+        return ExpertPlan(capability, tile, max_ctas, (0, 0))
+    names = configs(capability, nvfp4, tile)
+    table = _KERNELS_SM107 if capability == (10, 7) else _KERNELS
     keys = table[(nvfp4, tile)]
     kernels = []
     for projection, (n, k) in enumerate(shapes):
@@ -271,7 +270,7 @@ def expert_plan(
         for key in (keys[projection], keys[1 - projection]):
             ((index, layout),) = (v for name, v in names.items() if key in name)
             assert layout == (3 if tile >= 128 else 1)  # R128c4 / R8c4 activations
-            size = _module()[0].bmm_workspace_size(
+            size = _module(capability)[0].bmm_workspace_size(
                 nvfp4, tile, index, n, k, num_experts, max_ctas
             )
             if size == 0:
@@ -279,7 +278,7 @@ def expert_plan(
                 break
         else:
             raise AssertionError(f"no Inkling2 expert GEMM for {(n, k)}, tile {tile}")
-    return ExpertPlan(tile, max_ctas, (kernels[0], kernels[1]))
+    return ExpertPlan(capability, tile, max_ctas, (kernels[0], kernels[1]))
 
 
 def load_kernels(
@@ -289,14 +288,26 @@ def load_kernels(
 ) -> None:
     """Loads the kernels of every batch size's plan by running them on no
     tiles: loading is not allowed while a CUDA graph is captured."""
+    # FlashInfer selects its MoE module on the current device. Prime it and all
+    # the runners on the weights' device, without a guard on every forward.
+    with torch.cuda.device(weights[0].device):
+        _warmup_tiles(weights, weight_scales, topk)
+
+
+def _warmup_tiles(
+    weights: tuple[torch.Tensor, torch.Tensor],
+    weight_scales: tuple[torch.Tensor, torch.Tensor],
+    topk: int,
+) -> None:
     nvfp4 = weights[0].dtype == torch.uint8
     num_experts = weights[0].shape[0]
     pack = 2 if nvfp4 else 1
     shapes = tuple((w.shape[1], w.shape[2] * pack) for w in weights)
     device = weights[0].device
+    capability = cuda_capability(device)
     ones = torch.ones(num_experts, dtype=torch.float32, device=device)
     for _, tile in _TILES:
-        plan = expert_plan(1, topk, num_experts, nvfp4, shapes, tile)
+        plan = expert_plan(capability, 1, topk, num_experts, nvfp4, shapes, tile)
         tiles = torch.zeros(2 * plan.max_ctas + 2, dtype=torch.int32, device=device)
         for projection, (weight, scale) in enumerate(zip(weights, weight_scales, strict=True)):
             k = weight.shape[2]
@@ -333,7 +344,7 @@ def bmm(
     n = weight.shape[1]
     out = operand(plan.rows, n, dtype=torch.bfloat16, device=act.device)
     m = plan.max_ctas
-    _module()[0].bmm_run(
+    _module(plan.capability)[0].bmm_run(
         nvfp4,
         plan.tile,
         plan.kernels[projection],

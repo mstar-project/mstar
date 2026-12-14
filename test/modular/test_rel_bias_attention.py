@@ -50,6 +50,7 @@ def _inkling_pool(units: int, seed: int):
     from mstar.engine.resources.attn.config import REL_BIAS_KEY_BLOCK
     from mstar.engine.resources.kv.cache import KVCache
     from mstar.engine.resources.kv.config import KVLayout, PagedKVConfig
+    from mstar.engine.resources.kv.format import PlainKV
 
     cfg = PagedKVConfig(num_layers=12, num_kv_heads=8, head_dim=128, max_seq_len=1 << 16, max_num_pages=1,
                         layout=KVLayout.INTERLEAVED)
@@ -57,7 +58,7 @@ def _inkling_pool(units: int, seed: int):
     cfg.keep_window(1024, INKLING_WINDOW, verify_span=8, key_block=REL_BIAS_KEY_BLOCK)
     assert [group.page_size for group in cfg.groups] == [640, 128]
     cfg.max_num_pages = cfg.pages_of(units, round_up=True)
-    cache = KVCache(cfg, torch.device("cuda"), torch.bfloat16)
+    cache = KVCache(cfg, torch.device("cuda"), format=PlainKV(torch.bfloat16))
     cache.tensor.normal_(0.0, 0.5, generator=torch.Generator(device="cuda").manual_seed(seed))
     return cfg, cache
 
@@ -340,6 +341,7 @@ def test_a_decode_step_takes_a_one_head_query_view():
     from mstar.engine.resources.attn.rel_bias_reference import shear_bias
     from mstar.engine.resources.kv.cache import KVCache
     from mstar.engine.resources.kv.config import KVLayout, PagedKVConfig
+    from mstar.engine.resources.kv.format import PlainKV
 
     dev, dt = torch.device("cuda"), torch.bfloat16
     if reason := decode_refusal(dev, 128, dt, 1024, None, True, True):
@@ -347,7 +349,7 @@ def test_a_decode_step_takes_a_one_head_query_view():
     cfg = PagedKVConfig(num_layers=1, num_kv_heads=1, head_dim=128, max_seq_len=1024, max_num_pages=4, page_size=128,
                         layout=KVLayout.INTERLEAVED)
     cfg.num_qo_heads = 1
-    cache = KVCache(cfg, dev, dt)
+    cache = KVCache(cfg, dev, format=PlainKV(dt))
     g = torch.Generator(device="cuda").manual_seed(5)
     cache.tensor.normal_(0.0, 0.5, generator=g)
     layer = cache.layer_view(0)
