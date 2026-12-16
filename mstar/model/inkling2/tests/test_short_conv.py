@@ -1,7 +1,7 @@
-"""Inkling 2's short convolutions, vLLM's kernels over each row's ring of inputs by position (`ConvSlots`): each row
-gives what its whole history gives, a verify step's rejected drafts leave a row as if it never ran them, and a prompt
-restored from a prefix snapshot runs as its cold run. The attention prologue that runs the key and value convolutions
-also writes the clipped q and the distance bias, sheared where the read takes it."""
+"""Inkling 2's short convolutions, vLLM's kernels over each row's ring of inputs by position (`ShortConvAddress`):
+each row gives what its whole history gives, a verify step's rejected drafts leave a row as if it never ran them, and a
+prompt restored from a prefix snapshot runs as its cold run. The attention prologue that runs the key and value
+convolutions also writes the clipped q and the distance bias, sheared where the read takes it."""
 
 from dataclasses import replace
 from functools import partial
@@ -15,6 +15,7 @@ from mstar.engine.resources.base import CachedPrefix
 from mstar.engine.resources.kv.config import PagedKVConfig
 from mstar.engine.resources.kv.keys import chain
 from mstar.engine.resources.recurrent.pool import RecurrentStatePool
+from mstar.engine.resources.recurrent.short_conv import address as conv_slots
 from mstar.engine.resources.step import BucketKey, Segment, SlotLease, StepContext, SubmoduleStep
 from mstar.engine.state import (
     Array,
@@ -28,12 +29,12 @@ from mstar.engine.state import (
     TensorType,
     Value,
     settle,
-    snapshot_rows,
+    short_conv_address,
 )
 from mstar.engine.state.adapters import StateSetup, _resolve, build_handle, build_specs, state_steps
 from mstar.engine.state.calls import short_conv as conv_block
 from mstar.model.inkling2.components import language_model
-from mstar.model.inkling2.components.language_model import Inkling2ForCausalLM, conv_slots
+from mstar.model.inkling2.components.language_model import Inkling2ForCausalLM
 from mstar.model.inkling2.ops.sconv import attention_prologue, shift_rel_proj, short_conv
 
 # a toy SCONV entry: per KV head, its key and value head and its share of one hidden stream
@@ -102,9 +103,10 @@ def _run(layer, cache, s, x, dyn, addend, residual, attention=None, rows=None) -
         attention = (zeros(t, Q_HEADS, HEAD_DIM), zeros(t, Q_HEADS, D_REL), zeros(Q_HEADS, HEAD_DIM),
                      zeros(Q_HEADS, D_REL), None, shift_rel_proj(zeros(D_REL, EXTENT), False))
         rows = s.block_table.new_zeros(s.block_table.shape[0] + 1), s.block_table.new_zeros(s.block_table.shape[0])
+    kv_rows = torch.arange(x.shape[0], device=x.device)
     q_out, k_out, v_out, rel = attention_prologue(
         *attention[:2], k, v, *attention[2:], k_w, v_w, dk, dv, cache, s.pos, s.block_table, s.seq_idx,
-        s.slot_mapping, s.query_start, s.tail, s.kv_rows, *rows, CLIP, REL_CLIP, EPS,
+        s.slot_mapping, s.query_start, s.tail, kv_rows, *rows, CLIP, REL_CLIP, EPS,
     )
     y = short_conv(h, w, cache, s.pos, s.block_table, s.seq_idx, s.slot_mapping, s.query_start, s.tail,
                    2 * HEAD_DIM, STREAM, addend, residual)
@@ -269,10 +271,10 @@ def test_rejected_drafts_leave_a_row_as_if_never_run(ring, replay):
 
 @pytest.mark.parametrize("ring, length", [(16, 18), (4, 21)], ids=["dspark", "nospec"])
 def test_a_prompt_restored_from_its_snapshot_runs_as_its_cold_run(ring, length):
-    """A prompt step keeps a prefix snapshot 16 tokens into a row (`snapshot_rows`): the snapshot slot's ring takes the
-    ``kernel - 1`` inputs before it, and a padding target writes only the sink. A later prompt restored from it into a
-    fresh slot, as a prefix hit is, runs the rest of the prompt (under DSpark 2 tokens, fewer than the taps) and then a
-    step past it, a verify block in DSpark's ring of 16 or a decode step in a ring of 4: its ring and that step's
+    """A prompt step keeps a prefix snapshot 16 tokens into a row (`ShortConvAddress`): the snapshot slot's ring takes
+    the ``kernel - 1`` inputs before it, and a padding target writes only the sink. A later prompt restored from it into
+    a fresh slot, as a prefix hit is, runs the rest of the prompt (under DSpark 2 tokens, fewer than the taps) and then
+    a step past it, a verify block in DSpark's ring of 16 or a decode step in a ring of 4: its ring and that step's
     outputs are bit for bit those of the cold run, which ran the whole prompt in one step beside another row's."""
     device = "cuda" if _HAS_CUDA else "cpu"
     g = torch.Generator().manual_seed(3)
@@ -368,7 +370,7 @@ class _Served:
         monkeypatch.setattr(language_model, "at_last_token", lambda kv, tokens: kv.last)
         monkeypatch.setattr(language_model, "read_rows", lambda kv, read: None)
         config = SimpleNamespace(conv_kernel_size=KERNEL, log_scaling_alpha=0.1, log_scaling_n_floor=1)
-        self.model = SimpleNamespace(config=config, kv=self.kv, sconv=self.handle, conv_ring=ring)
+        self.model = SimpleNamespace(config=config, kv=self.kv, sconv=self.handle)
         self.layer, self.device = _layer(True, device), device
 
     def prompt(self, rid: str, ids: list[int], hit: int = 0) -> int:
@@ -467,8 +469,8 @@ class _Served:
 
 def test_a_hit_served_through_the_step_inputs_runs_as_its_cold_run(monkeypatch):
     """The served handoff end to end: the cold prompt step's kernels write the snapshot ring at the slot the pool's
-    plan gives `Inkling2ForCausalLM.step_inputs` (`snapshot_rows`), for the second of its rows, and commit files it;
-    a resend's hit restores it into a fresh slot, and its suffix step's outputs are bit for bit the cold step's for
+    plan gives `Inkling2ForCausalLM.step_inputs` (`short_conv_address`), for the second of its rows, and commit files
+    it; a resend's hit restores it into a fresh slot, and its suffix step's outputs are bit for bit the cold step's for
     those tokens. After a verify block on both rows that keeps 3 of its 8 tokens, the next step's outputs and both
     rings are the same too. Without the snapshot targets in the step inputs the restored ring is the slot's stale
     one."""
@@ -577,9 +579,15 @@ def test_hits_on_the_snapshots_captured_prompt_steps_keep_run_as_their_cold_runs
 
 
 def test_a_short_conv_whose_caller_writes_no_snapshots_has_no_targets_to_give(monkeypatch):
-    """`snapshot_rows` places the rings a ShortConv's caller writes, which only one that sets ``writes_snapshots``
-    does."""
+    """`short_conv_address` appends snapshot tail targets only when the declared `ShortConv` sets
+    ``writes_snapshots``."""
     served = _Served(monkeypatch, "cpu", 16, 8, 16, writes_snapshots=False)
-    served.prompt("a", list(range(4)))
-    with pytest.raises(ValueError, match="no ShortConv that sets writes_snapshots"):
-        served.step({"a": 4}, "prefill", torch.arange(4), None, None, body=lambda: snapshot_rows(served.handle))
+    served.prompt("a", list(range(20)))
+    pos = torch.arange(20)
+    addr = served.step(
+        {"a": 20}, "prefill", pos, None, None,
+        body=lambda: short_conv_address(served.handle, pos, last=torch.tensor([19])),
+    )
+    assert addr.tail is not None
+    # Only the row's own (KERNEL - 1) tail entries, with no snapshot entries appended.
+    assert addr.tail.shape == (3, KERNEL - 1)

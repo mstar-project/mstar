@@ -18,7 +18,7 @@ from mstar.engine.accelerator_graph_config import DETERMINISTIC_COMPILE_MODE
 from mstar.engine.state import ArrayStep, SampleStep, Segment, SubmoduleStep, draft_args, settle, verify
 from mstar.model.components.sampled_token_decoder import SampledTokenDecoder
 from mstar.model.inkling2.components.dspark import DRAFT_KV
-from mstar.model.inkling2.config import SCONV
+from mstar.model.inkling2.config import SCONV, VISION_TOKENS
 from mstar.model.multimodal import MEDIA_LAYOUT, media_grids, vision_encoder
 from mstar.model.submodule_base import ModelInputsFromEngine, NodeInputs, NodeSubmodule
 from mstar.utils.h2d import to_device_nonblocking
@@ -38,8 +38,25 @@ class VisionSubmodule(NodeSubmodule):
         images = inputs["pixel_values"]
         pixels = images[0] if len(images) == 1 else torch.cat(images)
         grids = media_grids(fwd_info.step_metadata[MEDIA_LAYOUT], self.OUTPUT)
-        return NodeInputs(tensor_inputs={"pixels": to_device_nonblocking(pixels, self.get_device())},
-                          kwargs={"grids": grids})
+        merge = self.encoder.merge_size
+        spans = [h * merge * w * merge + 1 for _, h, w in grids]
+        return NodeInputs(
+            tensor_inputs={"pixels": to_device_nonblocking(pixels, self.get_device())},
+            kwargs={"grids": grids},
+            resource_step_info={"main": spans},
+        )
+
+    def declare_step(
+        self, graph_walk: str, request_ids: list[str], inputs: list[NodeInputs], **kwargs,
+    ) -> SubmoduleStep:
+        return SubmoduleStep(
+            segments=[
+                Segment(request_id=rid, label="main", span=span)
+                for rid, inp in zip(request_ids, inputs, strict=True)
+                for span in inp.resource_step_info["main"]
+            ],
+            state={VISION_TOKENS: ArrayStep()},
+        )
 
     def forward(self, graph_walk, engine_inputs, pixels, grids) -> NameToTensorList:
         return {self.OUTPUT: [self.encoder(pixels, grids)]}

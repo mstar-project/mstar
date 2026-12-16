@@ -874,7 +874,10 @@ def _inkling2(name, model_kwargs, tmp_path, monkeypatch):
 
     # Let the constructor select the walks and draft mode for each deployment. Only the tokenizer
     # stands in for a download, with one token per byte of ordinary text.
-    vision = {"text_hidden_size": 2304, "native_patch_size": 20, "adapter_merge_size": 2}
+    vision = {
+        "text_hidden_size": 2304, "native_patch_size": 20, "adapter_merge_size": 2,
+        "hidden_size": 1024, "num_attention_heads": 16, "num_hidden_layers": 23,
+    }
     (tmp_path / "config.json").write_text(json.dumps(
         {"text_config": _INKLING2_TEXT, "mtp_config": _INKLING2_MTP, "vision_config": vision, "eos_token_id": 200006}
     ))
