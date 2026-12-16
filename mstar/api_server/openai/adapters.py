@@ -78,11 +78,14 @@ class ChatLimits:
     """
 
     max_items: int | None = None
+    images: bool = False  # set by the deployment, never by a request
 
     @classmethod
     def of(cls, model) -> ChatLimits:
         """``model``'s limits; none without a model."""
-        return cls(None if model is None else model.prompt_limit())
+        if model is None:
+            return cls()
+        return cls(model.prompt_limit(), any(m.modality == "image" for m in getattr(model, "media", ())))
 
 
 @dataclass
@@ -163,10 +166,15 @@ def flatten_messages(
                     continue
                 ptype = part.get("type")
                 if ptype == "text":
+                    if part.get("text") is not None and not isinstance(part["text"], str):
+                        raise ValueError("a text part needs a string")
                     if part.get("text"):
                         add_text(part["text"], role)
                 elif ptype in ("image_url", "video_url", "audio_url"):  # video and audio are extensions
-                    url = (part.get(ptype) or {}).get("url", "")
+                    ref = part.get(ptype) or {}
+                    if not isinstance(ref, dict) or not isinstance(ref.get("url", ""), str):
+                        raise ValueError(f"{ptype} needs a URL string")
+                    url = ref.get("url", "")
                     if url:
                         mod, path = media_io.resolve_media_ref(url, upload_dir, allow_remote=allow_remote)
                         # a MIME that names no modality (application/octet-stream) takes the part's
@@ -1796,30 +1804,30 @@ class TextChatAdapter(OpenAIAdapter):
     def chat_to_request(
         self, req: ChatCompletionRequest, upload_dir: Path, limits: ChatLimits | None = None,
     ) -> SubmitArgs:
+        return self._llm_chat(req, upload_dir, images=False)
+
+    def _llm_chat(self, req: ChatCompletionRequest, upload_dir: Path, *, images: bool) -> SubmitArgs:
         mk = _passthrough(req)
         _refuse_unserved_chat(req, mk, serves_tool_calls=self.serves_tool_calls,
                               serves_stop_strings=self.serves_stop_strings)
         self.stop_strings(req)
-        text, file_paths, modalities, parts = flatten_messages(req.messages, upload_dir, allow_remote=False)
-        # an image or audio part was decoded to disk and then dropped: the model
-        # answered as if it had seen it
-        other = sorted(set(modalities) - {"text"})
-        if other:
-            # nothing submits or cleans up after a refused chat's uploads
-            media_io.remove_uploads(file_paths, upload_dir)
-            raise ValueError(f"this model takes text only; the messages carry {other}")
-        if not text:
-            raise ValueError("messages carry no text content")
         for name in ("max_tokens", "max_completion_tokens"):
             value = getattr(req, name, None)
             if value is not None and value < 1:
                 raise ValueError(f"{name} must be at least 1, got {value}")
         _apply_sampling(req, mk)
-        # extra_body can override max_tokens with anything; a string reached the
-        # conductor's min() and took its whole message batch down
         mk = normalize_generation_kwargs(mk)
+        text, file_paths, modalities, parts = flatten_messages(req.messages, upload_dir, allow_remote=False)
+        other = sorted(set(modalities) - ({"text", "image"} if images else {"text"}))
+        if other:
+            media_io.remove_uploads(file_paths, upload_dir)
+            takes = "text and images" if images else "text only"
+            raise ValueError(f"this model takes {takes}; the messages carry {other}")
+        if not text and not file_paths:
+            raise ValueError("messages carry no text content")
         return SubmitArgs(
             text=text,
+            file_paths=file_paths or None,
             input_modalities=modalities,
             output_modalities=["text"],
             model_kwargs=mk,
@@ -2011,11 +2019,34 @@ class InklingChatAdapter(TextChatAdapter):
         checked = req.model_copy(update={"messages": [
             m.model_copy(update={"role": "user"}) if m.role == "tool" else m for m in req.messages
         ]})
-        args = super().chat_to_request(checked, upload_dir, limits)
-        mk = args.model_kwargs
-        self._tool_fields(mk)
-        mk["messages"] = glm_chat.template_messages(req.messages, developer="developer")
-        glm_chat.check_numbers([mk["messages"], mk.get("tools")])
+        images = limits is not None and limits.images
+        args = self._llm_chat(checked, upload_dir, images=images)
+        try:
+            mk = args.model_kwargs
+            self._tool_fields(mk)
+            messages = glm_chat.template_messages(req.messages, developer="developer")
+            if images:
+                # Only image positions belong in the prompt. The data worker reads the uploaded files.
+                for message in messages:
+                    content = message.get("content")
+                    if not isinstance(content, list):
+                        continue
+                    for i, part in enumerate(content):
+                        kind = part.get("type") if isinstance(part, dict) else None
+                        if kind == "image_url":
+                            ref = part.get("image_url")
+                            url = ref.get("url") if isinstance(ref, dict) else None
+                            if not isinstance(url, str) or not url.startswith("data:image/"):
+                                raise ValueError("image_url needs an image data URL")
+                            content[i] = {"type": "image"}
+                        elif kind in ("image", "input_image", "image_pil", "audio_url", "video_url", "input_audio"):
+                            raise ValueError("Inkling chat takes images as image_url parts")
+            mk["messages"] = messages
+            glm_chat.check_numbers([messages, mk.get("tools")])
+        except BaseException:
+            if args.file_paths:
+                media_io.remove_uploads(args.file_paths, upload_dir)
+            raise
         return args
 
     def make_output_parser(self, req: ChatCompletionRequest) -> inkling_chat.InklingReplyParser:

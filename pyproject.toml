@@ -81,6 +81,7 @@ qwen3 = [
     "flashinfer-python==0.7.6.post1",
     "huggingface-hub>=1.5",
     "ninja",
+    "Pillow>=12.3.0",  # Inkling 2 vision uploads
     "safetensors",
     "transformers>=5.17",
 ]

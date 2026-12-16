@@ -1,0 +1,96 @@
+"""Inkling 2 images. One decoder slot per 40 by 40 RGB cell, in row-major order.
+
+The reference is vLLM's `models/inkling2/processing.py`. The encoder normalizes
+raw 0..255 values and handles the -1 padding. No resizing or EXIF rotation.
+"""
+
+from __future__ import annotations
+
+import io
+from collections.abc import Sequence
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+import numpy as np
+import torch
+
+from mstar.model.media_limits import IMAGE_FORMATS, check_image_size, decoding_upload
+
+if TYPE_CHECKING:
+    from PIL import Image
+
+PATCH_SIZE = 40  # two native 20-pixel patches per axis
+# 8192 merged patches are 75 MiB of bf16 pixels and 32768 native patches, plus one CLS per image.
+MAX_IMAGE_TOKENS = 8192
+
+
+def check_image_tokens(slots: int) -> None:
+    if slots > MAX_IMAGE_TOKENS:
+        raise ValueError(f"Inkling 2 accepts at most {MAX_IMAGE_TOKENS} image tokens per request, got {slots}")
+
+
+def image_grid(height: int, width: int) -> tuple[int, int, int]:
+    """One still image, with bottom and right padding to whole cells."""
+    if height <= 0 or width <= 0:
+        raise ValueError("Inkling 2 needs an image with positive height and width")
+    return 1, -(-height // PATCH_SIZE), -(-width // PATCH_SIZE)
+
+
+def _rgb(image: Image.Image) -> torch.Tensor:
+    if image.has_transparency_data:
+        from PIL import Image
+
+        # Blend onto 8-pixel squares, with integer rounding to the nearest RGB value.
+        y, x = np.ogrid[:image.height, :image.width]
+        levels = np.where((y // 8) % 2 == (x // 8) % 2, np.uint8(204), np.uint8(153))
+        background = Image.fromarray(levels).convert("RGB")
+        rgba = image.convert("RGBA")
+        image = Image.composite(rgba.convert("RGB"), background, rgba.getchannel("A"))
+    return torch.from_numpy(np.array(image.convert("RGB"))).permute(2, 0, 1)
+
+
+def read_image(filepath: str) -> torch.Tensor:
+    """Decode an upload to uint8 [3, H, W], retaining alpha for Inkling's checkerboard."""
+    from PIL import Image
+
+    fmt, _ = check_image_size(filepath)
+    with decoding_upload(filepath, "the image"):
+        source: str | io.BytesIO = filepath
+        if fmt == "JPEG":
+            # Match the reference decoder for JPEGs missing only the end marker.
+            data = Path(filepath).read_bytes()
+            source = io.BytesIO(data if data.endswith(b"\xff\xd9") else data + b"\xff\xd9")
+        with Image.open(source, formats=IMAGE_FORMATS) as image:
+            # Refuse an image that alone exceeds the request budget before decoding or compositing it.
+            _, rows, cols = image_grid(image.height, image.width)
+            check_image_tokens(rows * cols)
+            return _rgb(image)
+
+
+def prepare_images(images: Sequence[torch.Tensor]) -> tuple[torch.Tensor, list[tuple[int, int, int]]]:
+    """Pack CPU uint8 [C, H, W] inputs as bf16 [cells, 40, 40, 3] and one grid per image."""
+    grids = []
+    for image in images:
+        if (image.device.type != "cpu" or image.dtype != torch.uint8 or image.ndim != 3
+                or image.shape[0] not in (1, 2, 3, 4)):
+            raise ValueError("Inkling 2 expects a CPU uint8 image with shape [C, H, W] and 1 to 4 channels")
+        grids.append(image_grid(*image.shape[1:]))
+    cells = sum(h * w for _, h, w in grids)
+    patches = torch.empty((cells, PATCH_SIZE, PATCH_SIZE, 3), dtype=torch.bfloat16, device="cpu")
+    offset = 0
+    for image, (_, rows, cols) in zip(images, grids, strict=True):
+        if image.shape[0] in (2, 4):  # raw LA or RGBA input
+            from PIL import Image
+
+            image = _rgb(Image.fromarray(image.permute(1, 2, 0).numpy()))
+        _, height, width = image.shape
+        rgb = image.permute(1, 2, 0).expand(height, width, 3)
+        if height % PATCH_SIZE or width % PATCH_SIZE:
+            padded = rgb.new_full((rows * PATCH_SIZE, cols * PATCH_SIZE, 3), -1, dtype=torch.bfloat16)
+            padded[:height, :width].copy_(rgb)
+            rgb = padded
+        grid = rgb.reshape(rows, PATCH_SIZE, cols, PATCH_SIZE, 3).transpose(1, 2)
+        count = rows * cols
+        patches[offset:offset + count].view_as(grid).copy_(grid)
+        offset += count
+    return patches, grids

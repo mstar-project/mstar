@@ -642,6 +642,16 @@ class Speculator:
                 (i for i in ready_for_spec if (i.node_name, i.graph_walk) not in self.chunk_loops.walks),
                 info,
             )
+        # A successor on another node would take this batch's rows as continuing
+        # rows, which bypass the token budget. Let their first chunk enter via
+        # the ready queue so the scheduler can measure and cut each prompt.
+        # Same-node rows mid-prefill already carry their chunk ranges.
+        if (
+            info.node_name != batch.node_name
+            and (info.node_name, info.graph_walk) in self.chunk_loops.walks
+            and self.scheduler.chunks(info.node_name, info.graph_walk)
+        ):
+            return None
         return SpeculationTarget(info, groups[info.graph_walk])
 
     def _try_speculate_next(

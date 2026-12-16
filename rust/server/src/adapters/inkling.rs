@@ -57,9 +57,54 @@ fn call_head() -> &'static Regex {
     })
 }
 
+/// Deployment facts set by the launcher. A client cannot switch a text server to vision.
+fn serves_images() -> Result<bool, String> {
+    #[derive(serde::Deserialize)]
+    struct Facts {
+        images: bool,
+    }
+    static IMAGES: OnceLock<Result<bool, String>> = OnceLock::new();
+    IMAGES.get_or_init(|| match std::env::var("MSTAR_CHAT_TEMPLATE") {
+        Ok(raw) => serde_json::from_str::<Facts>(&raw)
+            .map(|f| f.images)
+            .map_err(|e| format!("invalid Inkling chat template facts: {e}")),
+        Err(_) => Ok(false),
+    }).clone()
+}
+
+/// Only the image position belongs in the prompt. Never forward an encoded upload as model kwargs.
+fn image_markers(messages: &mut Value) -> Result<(), String> {
+    for message in messages.as_array_mut().into_iter().flatten() {
+        let Some(parts) = message.get_mut("content").and_then(Value::as_array_mut) else { continue };
+        for part in parts {
+            match part.get("type").and_then(Value::as_str) {
+                Some("text") if part.get("text").is_some_and(|v| !v.is_null() && !v.is_string()) => {
+                    return Err("a text part needs a string".to_string());
+                }
+                Some("image_url") => {
+                    let url = part.pointer("/image_url/url").and_then(Value::as_str);
+                    if !url.is_some_and(|url| url.starts_with("data:image/")) {
+                        return Err("image_url needs an image data URL".to_string());
+                    }
+                    *part = serde_json::json!({"type": "image"});
+                }
+                Some("image" | "input_image" | "image_pil" | "audio_url" | "video_url" | "input_audio") => {
+                    return Err("Inkling chat takes images as image_url parts".to_string());
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
 pub struct InklingChat;
 
 impl OpenAIAdapter for InklingChat {
+    fn check_startup(&self) -> Result<(), String> {
+        serves_images().map(|_| ())
+    }
+
     fn supports_chat(&self) -> bool {
         true
     }
@@ -88,7 +133,10 @@ impl OpenAIAdapter for InklingChat {
         for m in checked.messages.iter_mut().filter(|m| m.role == "tool") {
             m.role = "user".to_string();
         }
-        let mut args = text_only_chat(&checked, upload_dir)?;
+        let images = serves_images()?;
+        let mut args = llm_chat(&checked, upload_dir, images)?;
+        let mut saved = crate::SavedUploads::new(upload_dir);
+        saved.paths = std::mem::take(&mut args.file_paths);
         let kwargs = args
             .model_kwargs
             .into_iter()
@@ -96,13 +144,17 @@ impl OpenAIAdapter for InklingChat {
             .collect();
         let mut mk = gk::into_map(gk::normalize(kwargs)?);
         tool_fields(&mut mk)?;
-        let messages = template_messages(&req.messages, "developer")?;
+        let mut messages = template_messages(&req.messages, "developer")?;
+        if images {
+            image_markers(&mut messages)?;
+        }
         if req.wide_integer.is_some() {
             // `glm_chat.check_numbers`: serde read it as a float, where Python keeps the integer, so the two
             // frontends would render it differently
             return Err("integers in messages and tools must be within 64 bits".to_string());
         }
         mk.insert("messages".to_string(), messages);
+        args.file_paths = saved.keep();
         args.model_kwargs = mk;
         Ok(args)
     }

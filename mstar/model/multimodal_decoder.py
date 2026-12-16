@@ -22,7 +22,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import torch
 
@@ -30,7 +30,7 @@ from mstar.communication.tensors import NameToTensorList
 from mstar.distributed.base import ShardingConfig
 from mstar.engine.precision import NodePrecision, apply_precision
 from mstar.engine.resources.spec import CombinedSplit
-from mstar.engine.state import Sampler, SampleSettings
+from mstar.engine.state import Array, Sampler, SampleSettings
 from mstar.graph.base import GraphSection, TensorPointerInfo
 from mstar.model.base import (
     KVLabel,
@@ -241,9 +241,25 @@ class MultimodalDecoderModel(Model):
     # the checkpoint's sampling defaults, under whatever a request sets (set
     # by `__init__`; a model built without it reads none)
     sampling_defaults: Mapping[str, object] = MappingProxyType({})
+    # the draft block's ``mode`` where a deployment names none (`set_draft_mode`); each drafting model declares its own
+    DRAFT_MODE = "synchronous"
     # a drafting LLM built to have each verify step planned while the last one runs, from the anchor and the lengths it
-    # leaves on the device (`Engine._plan_verify_ahead`); a model whose draft block asks for it sets it
+    # leaves on the device (`Engine._plan_verify_ahead`), and whether it plans each one once the last is cut where the
+    # engine can't plan ahead, instead of refusing to start
     asynchronous: bool = False
+    verify_ahead_fallback: bool = False
+
+    def set_draft_mode(self, draft: Mapping[str, Any] | None) -> None:
+        """The deployment's ``draft.mode``: ``synchronous`` plans each verify step once the last one's run is cut,
+        ``asynchronous`` while it runs and refuses to start where it can't, ``auto`` while it runs where the engine's
+        startup checks allow it and once it's cut elsewhere. ``auto`` is built as asynchronous, so every process sizes
+        and captures alike: its rows read each anchor on the device, and it leaves ``2k + 1`` of room even where
+        it falls back. A model that doesn't draft is synchronous."""
+        mode = self.DRAFT_MODE if draft is None else draft.get("mode", self.DRAFT_MODE)
+        if mode not in ("synchronous", "asynchronous", "auto"):
+            raise ValueError(f"draft.mode: 'synchronous', 'asynchronous' or 'auto', got {mode!r}")
+        self.asynchronous = draft is not None and mode != "synchronous"
+        self.verify_ahead_fallback = draft is not None and mode == "auto"
 
     def __init__(self, model_path_hf: str, cache_dir: str | None = None):
         self.model_path_hf = model_path_hf
@@ -326,20 +342,27 @@ class MultimodalDecoderModel(Model):
         )}
 
     def get_loop_caps(self, **model_kwargs) -> dict[str, int]:
-        """A verify step adds ``k + 1`` entries at positions past what the reply keeps, so a drafting LLM's loop
-        leaves ``k`` past the budget: a request near the context gets ``k`` fewer tokens, and no step reaches past it.
-        A one-token reply ends at its prompt step and runs no verify step. Asynchronous, a step planned before the last
-        one's run is cut can run past the reply's end, ``k + 1`` entries further."""
+        """The final verify block can write ``k`` entries past the reply, and an asynchronous step already in flight
+        another ``k + 1``. Reserve them inside the context unless every verifying pool has room past it.
+        A one-token reply ends at its prompt step and runs no verify step."""
         caps = super().get_loop_caps(**model_kwargs)
-        if not self.verify_draft_tokens or self.get_max_output_tokens(**model_kwargs) <= 1:
+        if not self._verify_scratch or self.get_max_output_tokens(**model_kwargs) <= 1:
             return caps
         return {loop: cap + self._verify_scratch for loop, cap in caps.items()}
 
+    @functools.cached_property
+    def _verify_past_end(self) -> bool:
+        pools = [
+            a for a in self.declare_state()
+            if isinstance(a, Array) and "LLM" in a.nodes and a.verify_span > 1 and not a.rewritable
+        ]
+        return bool(pools) and all(a.verify_past_end for a in pools)
+
     @property
     def _verify_scratch(self) -> int:
-        """Positions a drafting request's verify steps may write past its reply (`get_loop_caps`)."""
+        """Positions the loop must reserve inside the context for the final verify steps."""
         k = self.verify_draft_tokens
-        if not k:
+        if not k or self._verify_past_end:
             return 0
         return 2 * k + 1 if self.asynchronous else k
 

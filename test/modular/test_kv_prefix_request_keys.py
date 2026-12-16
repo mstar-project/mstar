@@ -184,6 +184,31 @@ def test_a_declared_stream_arrives_as_one_key_a_page():
     ]), "the worker's chain is not the one the manager will recompute"
 
 
+@pytest.mark.parametrize("suffix", ["", "_dspark"])
+def test_inkling2_vision_keeps_text_keys_and_never_keys_a_prompt_with_images(tmp_path, monkeypatch, suffix):
+    from PIL import Image
+    from test_startup_graph_validation import ROOT, _shipped_model
+
+    def worker_for(variant):
+        path = ROOT / "configs" / f"inkling2_mini{suffix}{variant}.yaml"
+        config, model = _shipped_model(path, tmp_path, monkeypatch)
+        return _worker(model, config)
+
+    plain, vision = worker_for(""), worker_for("_vision")
+    text = _run(plain)
+    assert set(text["prefix_keys"]) == ({"kv_cache", "draft_kv"} if suffix else {"kv_cache"})
+    assert _run(vision)["prefix_keys"] == text["prefix_keys"]
+    path = tmp_path / "input.png"
+    Image.new("RGB", (41, 50), color="red").save(path)
+    vision._process_input(PreprocessInput(
+        request_id="picture", text="look " * 100, file_paths={"image": [str(path)]},
+        input_modalities=["text", "image"], output_modalities=["text"], model_kwargs={},
+    ))
+    kwargs = vision.communicator.sent[-1].body.model_kwargs
+    assert kwargs["media_layout"]["tokens"] == [4]
+    assert not {"prefix_keys", "prefix_tail", "prefix_decode"} & kwargs.keys()
+
+
 def test_the_deployments_page_size_is_the_one_that_pages_the_stream():
     worker = _worker(_Model(), _deployment(page_size=32))
 

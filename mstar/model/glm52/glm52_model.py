@@ -237,9 +237,9 @@ class Glm52Model(GlmPrompt, ByteLevelTextOutput, Model):
             Array(KV, nodes=nodes, layers=layers, entry=entry, max_len=self.context_limit(), verify_span=k + 1,
                   reads={ATTN: Read(mask=mask, op=op)}, positions=Positions(rope=rope)),
             # min-p only where the checkpoint defaults it; elsewhere a request's min_p > 0 is refused at admission.
-            # Under MTP a decode step verifies its k drafts on the sampler, which then takes no repetition penalty.
+            # Under MTP a decode step verifies its k drafts on the sampler.
             Sampler(SAMPLER, nodes=nodes, vocab_size=cfg.vocab_size, min_p=bool(self.sampling_defaults.get("min_p")),
-                    penalty=not k, verify=k),
+                    verify=k),
         ]
         if cfg.dsa_long_context:
             # a plane per FULL layer, the MTP layer's too (it lands FULL, `_check_mtp`), whose seed pass selects; the

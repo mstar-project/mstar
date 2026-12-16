@@ -366,8 +366,8 @@ def test_every_rank_keeps_rank_0s_verdict(monkeypatch):
     calls = []
     greedy = GreedySampler.verify
 
-    def rank0(self, request_ids, logits, drafts):
-        tokens, accepted = greedy(self, request_ids, logits, drafts)
+    def rank0(self, request_ids, logits, drafts, draft_logits=None):
+        tokens, accepted = greedy(self, request_ids, logits, drafts, draft_logits)
         calls.append(tokens.shape)
         # a row's first token is the target's after its input token, whatever it accepted
         return tokens, torch.zeros_like(accepted)
