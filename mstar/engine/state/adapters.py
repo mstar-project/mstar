@@ -73,6 +73,8 @@ from mstar.engine.resources.recurrent.config import (
     RecurrentStateSpec,
     RecurrentStep,
 )
+from mstar.engine.resources.recurrent.short_conv import ShortConvAddress
+from mstar.engine.resources.recurrent.short_conv import address as short_conv_ring_address
 from mstar.engine.resources.sampler.config import SamplerSpec, SamplerStep, SamplingReqConfig
 from mstar.engine.resources.sequence_shard import SeqShardSpec
 from mstar.engine.resources.sized import SizedField, SizedValueConfig, SizedValueSpec, SizedValueStep
@@ -2294,11 +2296,10 @@ class ConvOnLinearAttn(OpBinding):
 
 
 class ShortConvOnValue(OpBinding):
-    """`ShortConv` on a Value. The caller's kernels run it on the pool's blocks in place, at the slots `row_slots`
-    gives, so its key maps to the pool and it has no spec or step of its own. Where the op opts in
-    (`ShortConv.writes_snapshots`) they write the prefix snapshots a prompt step keeps too, at the slots
-    `snapshot_rows` gives. It settles a verify step by doing nothing: each row's entries are kept by position, and a
-    rejected token's lies past the row's length."""
+    """`ShortConv` on a Value. The caller's kernels run it on the pool's blocks in place, using the ring addressing
+    `short_conv_address` computes from the pool's slots, ring size, kernel width and (where `ShortConv.writes_snapshots`
+    is set) prefix snapshot targets. It settles a verify step by doing nothing: each row's entries are kept by position,
+    and a rejected token's lies past the row's length."""
 
     def writes_snapshots(self, op: ShortConv) -> bool:
         return op.writes_snapshots
@@ -3053,6 +3054,9 @@ class ValueHandle(ArrayHandle):
         # the updates' runs; the verify entry, under the array's own name, attaches the run of its verify steps
         runs = {bound.key: bound.binding.bind(array, resolved.resource_of[bound.key], resources) for bound in bindings}
         self._runners = {type(bound.declared): runs[bound.key] for bound in bindings if bound.key != array.name}
+        self._short_conv: ShortConv | None = next(
+            (bound.declared for bound in bindings if isinstance(bound.declared, ShortConv)), None,
+        )
         self._layouts = _field_layouts(array, bindings)
         # `_step_written` holds the fields a kept step writes itself, and `_written` those each layer's write set.
         self._step_written = written_by_step(array)
@@ -3173,20 +3177,23 @@ class ValueHandle(ArrayHandle):
             self._record_update(field, layer)
         return runner, views
 
-    def _row_slots(self) -> tuple[torch.Tensor, int]:
-        self._check_open("row_slots")
-        if ShortConv not in self._runners:
-            raise self._refusal("row_slots, which addresses the blocks a ShortConv's caller runs on, and the array "
-                                "declares no ShortConv")
+    def _short_conv_address(
+        self, pos: torch.Tensor, *, span: int | None = None, last: torch.Tensor | None = None,
+    ) -> ShortConvAddress:
+        self._check_open("short_conv_address")
+        if self._short_conv is None:
+            raise self._refusal("short_conv_address, which addresses the blocks a ShortConv's caller runs on, and the "
+                                "array declares no ShortConv")
+        if (span is None) == (last is None):
+            raise self._refusal("short_conv_address requires exactly one of span or last")
+        ring = self.array.entry.tensors["conv"].shape[1]
         rows = self._pool.addressing(self.label)
-        return rows.slot_indices[: rows.num_rows], self._pool.pad_index
-
-    def _snapshot_rows(self) -> torch.Tensor | None:
-        self._check_open("snapshot_rows")
-        if not any(bound.binding.writes_snapshots(bound.declared) for bound in self._bindings):
-            raise self._refusal("snapshot_rows, which places the snapshots a ShortConv's caller writes, and the array "
-                                "declares no ShortConv that sets writes_snapshots")
-        return self._pool.addressing(self.label).snapshot_rows
+        slots = rows.slot_indices[: rows.num_rows]
+        snapshots = rows.snapshot_rows if self._short_conv.writes_snapshots else None
+        return short_conv_ring_address(
+            pos, slots, self._pool.pad_index, ring, self._short_conv.kernel,
+            span=span, last=last, snapshots=snapshots,
+        )
 
     def _openable(self) -> int:
         return self._pool.num_free_slots

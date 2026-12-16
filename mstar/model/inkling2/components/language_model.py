@@ -13,7 +13,7 @@ of its own, and gates its output with a sigmoid of the layer input; keys and val
 short causal convolution first (in the full-attention layers one whose taps also depend on the
 token). The bias and sinks reach the attention as read arguments of an `Attend` that declares them, and each visit's
 convolution inputs live in the ``SCONV`` Value by position, which vLLM's short-conv kernels read and write in place
-(`ConvSlots`).
+(`ShortConvAddress`).
 
 Numerics follow the reference (transformers' ``inkling2_loop``): the residual stream is bf16
 between layers and fp32 within one, the attention residuals, routers, convolutions and message
@@ -35,7 +35,15 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from mstar.engine.state import add_read, at_last_token, positions, read_rows, row_slots, short_conv, snapshot_rows
+from mstar.engine.state import (
+    ShortConvAddress,
+    add_read,
+    at_last_token,
+    positions,
+    read_rows,
+    short_conv,
+    short_conv_address,
+)
 from mstar.model.components.decoder_layer import eager_frame
 from mstar.model.components.linear import FusedColumnLinear
 from mstar.model.components.norm import RMSNorm
@@ -144,60 +152,6 @@ class MessageGates(nn.Module):
         return blend_rms_norm(x, message, gain_forget, norm_weight, norm_eps)
 
 
-class ConvSlots(NamedTuple):
-    """Where a step's short convolutions keep their inputs, in each visit's ``SCONV`` block (`ShortConv`): one ring
-    of entries per row, at the row's slot, the input at position p in entry ``p % ring`` of the ring; vLLM's
-    conv-state cache metadata with one cache block a row. Built once a step (`Inkling2ForCausalLM.step_inputs`).
-
-    A decode or verify step writes each token's input in its row's ring as the kernel convolves it: the taps before
-    the step were written by earlier steps, and those inside it come from the forward, and the ring holds both, so
-    neither write lands on what the other reads. A rejected draft's entry lies past the row's length, where the next
-    step writes before it reads, so nothing settles a verify step. A prompt row may be longer than the ring, so a
-    prompt step's tokens write the sink's ring instead, and ``tail`` then copies each row's last ``kernel - 1``
-    inputs into its own ring. Only rows that pad the step hold the sink, and their tokens neither read nor write
-    (slot -1), so no real row ever reads what lands in the sink's ring, and the writes that race there stay inside
-    its block. A prefix snapshot the step keeps is a ring in a slot of its own (`snapshot_rows`), and ``tail`` copies
-    the ``kernel - 1`` inputs before its boundary there too: all a hit there reads from before its own tokens."""
-
-    pos: torch.Tensor  # (tokens,) int64: each token's position
-    seq_idx: torch.Tensor  # (tokens,) int32: each token's row
-    query_start: torch.Tensor  # (tokens,) int32: the first token of each token's row
-    block_table: torch.Tensor  # (rows, 1) int32: each row's slot, whose ring its taps are read from
-    slot_mapping: torch.Tensor  # (tokens,) int64: slot * ring + position % ring, where a token's input goes; -1: none
-    kv_rows: torch.Tensor  # (tokens,) int64, an arange: the K/V conv's output row of each token (`attention_prologue`)
-    tail: torch.Tensor | None = None  # a prompt step's (3, (rows + snapshots) * (kernel - 1)) int64: token, slot, entry
-
-
-def conv_slots(
-    pos: torch.Tensor, slots: torch.Tensor, sink: int, ring: int, kernel: int, *, span: int | None = None,
-    last: torch.Tensor | None = None, snapshots: torch.Tensor | None = None,
-) -> ConvSlots:
-    """`ConvSlots` for a step of tokens at ``pos`` over rows at ``slots`` (rows,), padding rows on ``sink``: a decode
-    or verify step whose rows hold ``span`` tokens each, padding rows too, or a prompt or mixed step whose rows end at
-    ``last`` (rows,), each row's last token (a padding row, empty, has the previous row's), and keep ``snapshots``
-    (`snapshot_rows`)."""
-    tokens = torch.arange(pos.shape[0], device=pos.device)
-    if span is not None:
-        seq_idx = tokens // span
-        slot = slots[seq_idx]
-        slot_mapping = torch.where(slot == sink, -1, slot.long() * ring + pos % ring)
-        return ConvSlots(pos, seq_idx.int(), (seq_idx * span).int(), slots[:, None], slot_mapping, tokens)
-    cu = torch.cat([last.new_zeros(1), last + 1])
-    # each token's row: the rows that end before it
-    seq_idx = torch.searchsorted(last, tokens).clamp(max=slots.shape[0] - 1)
-    # every token writes the sink's ring, and a bucket's padding past the rows writes nowhere
-    slot_mapping = torch.where(tokens < cu[-1], sink * ring + pos % ring, -1)
-    lags = torch.arange(kernel - 1, device=pos.device)
-    back = torch.maximum(last[:, None] - lags, cu[:-1, None]).clamp(max=pos.shape[0] - 1).flatten()
-    tail = torch.stack([back, slots.long().repeat_interleave(kernel - 1), pos[back] % ring])
-    if snapshots is not None:
-        # a snapshot ``offset`` tokens into its row takes the inputs before it; a (0, 0, sink) one writes the sink
-        row, offset, snap = snapshots.long().unbind(1)
-        before = (cu[row, None] + offset[:, None] - 1 - lags).clamp(min=0).flatten()
-        tail = torch.cat([tail, torch.stack([before, snap.repeat_interleave(kernel - 1), pos[before] % ring])], dim=1)
-    return ConvSlots(pos, seq_idx.int(), cu[seq_idx].int(), slots[:, None], slot_mapping, tokens, tail)
-
-
 class StaticConv(nn.Module):
     """Depthwise causal convolution plus the input, over ``sqrt(kernel + 1)``, in fp32; tap k multiplies the input
     kernel - 1 - k back. Its inputs live in columns ``[offset, offset + channels / heads)`` of each head of a visit's
@@ -214,7 +168,7 @@ class StaticConv(nn.Module):
     # frame around it would only add a variant per visit kind and recompile per token count
     @eager_frame
     def forward(
-        self, x: torch.Tensor, conv: torch.Tensor, slots: ConvSlots, out: torch.Tensor, blocks: torch.Tensor,
+        self, x: torch.Tensor, conv: torch.Tensor, slots: ShortConvAddress, out: torch.Tensor, blocks: torch.Tensor,
         last: torch.Tensor | None, queries: torch.Tensor, norm_weight: torch.Tensor | None, norm_eps: float,
         addend: torch.Tensor | None = None, residual: torch.Tensor | None = None,
     ) -> torch.Tensor:
@@ -247,10 +201,11 @@ class StepInputs(NamedTuple):
     scale per token (``1 + alpha * log(max((position + 1) / n_floor, 1))``), the rows each read attends, by which the
     prologue shears the distance bias (`read_rows`), and which tokens pad the step, which skip the experts."""
 
-    conv: ConvSlots
+    conv: ShortConvAddress
     log_scale: torch.Tensor  # (tokens,) fp32
     full_rows: tuple[torch.Tensor, torch.Tensor]  # the full-attention read's cu_seqlens_q and key counts
     window_rows: tuple[torch.Tensor, torch.Tensor]  # the window read's
+    kv_rows: torch.Tensor  # (tokens,) int64, an arange: the K/V conv's output row of each token (`attention_prologue`)
     padding: torch.Tensor | None = None  # (tokens,) bool; None: no token pads the step
 
 
@@ -318,7 +273,7 @@ class Inkling2Attention(nn.Module):
         q, k, v, rel = sconv_ops.attention_prologue(
             q_x.view(tokens, self.heads, self.head_dim), rel_x.view(tokens, self.heads, -1), k_x, v_x, self.q_scale,
             self.rel_scale, tau, self.rel_proj_shifted, *weights, *dynamic, conv, s.pos, s.block_table, s.seq_idx,
-            s.slot_mapping, s.query_start, s.tail, s.kv_rows, *rows, self.qk_clip, self.rel_clip, self.eps,
+            s.slot_mapping, s.query_start, s.tail, step.kv_rows, *rows, self.qk_clip, self.rel_clip, self.eps,
         )
         return q, k, v, rel, sinks, gate_x
 
@@ -552,7 +507,7 @@ class Inkling2TextModel(nn.Module):
         c = self.config
         s = step.conv
         _mark_dynamic(embeds, step.log_scale, s.pos, s.seq_idx, s.query_start, s.block_table, s.slot_mapping,
-                      s.kv_rows, step.padding, *step.full_rows, *step.window_rows, dim=0)
+                      step.kv_rows, step.padding, *step.full_rows, *step.window_rows, dim=0)
         _mark_dynamic(s.tail, dim=1)
         # every completed block, the embeddings first, then the partial sum of the block a visit runs in: each layer's
         # output lands in place, where a later one reads it as a block (vLLM's loop stack)
@@ -608,12 +563,9 @@ class Inkling2ForCausalLM(nn.Module):
         # of 200058 aren't, which falls back to an SM80 kernel (8 rows 266 vs 138 us, 512 rows 1477 vs 294, B300)
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
         self.kv = self.sconv = None
-        self.conv_ring = 0
 
     def bind_state(self, handles) -> None:
         self.kv, self.sconv = handles[KV_CACHE], handles[SCONV]
-        # the entries each row's ring of convolution inputs holds, as declared (`Inkling2Model.declare_state`)
-        self.conv_ring = self.sconv.array.entry.tensors["conv"].shape[1]
 
     @property
     def embed_dtype(self) -> torch.dtype:
@@ -623,25 +575,21 @@ class Inkling2ForCausalLM(nn.Module):
         return self.model.embed(input_ids)
 
     def step_inputs(self, decode: bool, num_tokens: int, verify_span: int = 1) -> StepInputs:
-        """The step's log scales, where its convolutions keep their inputs (`ConvSlots`) and the rows its reads
+        """The step's log scales, where its convolutions keep their inputs (`ShortConvAddress`) and the rows its reads
         attend, from the step's own buffers (its positions, its rows' slots and last tokens, its reads' plans), so a
         replay reads its own."""
         c = self.config
         pos = positions(self.kv)[:num_tokens]
         log_scale = _log_scale(pos.float(), c.log_scaling_alpha, c.log_scaling_n_floor)
-        slots, sink = row_slots(self.sconv)
         tokens = torch.arange(num_tokens, device=pos.device)
         if decode or verify_span > 1:
-            conv = conv_slots(pos, slots, sink, self.conv_ring, c.conv_kernel_size, span=verify_span)
-            # every row that pads the step holds the sink, and no real row does (`row_slots`)
-            padding = slots[tokens // verify_span] == sink
+            conv = short_conv_address(self.sconv, pos, span=verify_span)
         else:
             # each row's last token, as the step's plan places it (a padding row, empty, has the previous row's)
-            last = at_last_token(self.kv, tokens)
-            conv = conv_slots(pos, slots, sink, self.conv_ring, c.conv_kernel_size, last=last,
-                              snapshots=snapshot_rows(self.sconv))
-            padding = tokens > last[-1]
-        return StepInputs(conv, log_scale, read_rows(self.kv, ATTN_FULL), read_rows(self.kv, ATTN_SWA), padding)
+            conv = short_conv_address(self.sconv, pos, last=at_last_token(self.kv, tokens))
+        return StepInputs(
+            conv, log_scale, read_rows(self.kv, ATTN_FULL), read_rows(self.kv, ATTN_SWA), tokens, conv.padding,
+        )
 
     @eager_frame
     def forward(

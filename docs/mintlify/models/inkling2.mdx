@@ -117,7 +117,7 @@ print(reply.choices[0].message.tool_calls)
 
 Start the server with `inkling2_mini_vision.yaml`, or `inkling2_mini_dspark_vision.yaml` for [speculative decoding](#dspark). Both configs set `model_kwargs.vision: true`, place `vision_encoder` beside `LLM` on one B300 and reserve less KV memory to make room for the encoder. A request cannot turn vision on.
 
-The vision configs check the checkpoint’s image token IDs, patch size and normalization settings at startup. The image encoder uses [tml-fa4](/installation#tml-fa4) on Blackwell. On Hopper it uses `fa3-fwd` when installed and otherwise runs PyTorch scaled dot-product attention separately for each image.
+The vision configs check the checkpoint’s image token IDs, patch size and normalization settings at startup. The image encoder runs per-image bidirectional attention through the engine’s ragged attention resource (`VISION_ATTN`), so it selects FlashInfer or AITER automatically for the GPU without a separate vision kernel install.
 
 In a source checkout the launch commands use the `configs/` directory. With a wheel install, select the packaged config by name.
 

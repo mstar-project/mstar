@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, overload
 
 import torch
 
+from mstar.engine.resources.recurrent.short_conv import ShortConvAddress, store_tail
 from mstar.engine.resources.sampler.utils import FUSED_DRAW_MAX_VOCAB, FusedDrawArgs
 from mstar.engine.resources.sampler.verify import DraftArgs
 from mstar.engine.resources.step import PIECEWISE_WALK, Segment, StepHandle
@@ -500,11 +501,10 @@ class ArrayHandle(StepHandle):
         resource that runs it and the fields' views, in the order of ``kind.writes``."""
         raise self._unsupported(f"an update of type {kind.__name__}")
 
-    def _row_slots(self) -> tuple[torch.Tensor, int]:
-        raise self._unsupported("row_slots")
-
-    def _snapshot_rows(self) -> torch.Tensor | None:
-        raise self._unsupported("snapshot_rows")
+    def _short_conv_address(
+        self, pos: torch.Tensor, *, span: int | None = None, last: torch.Tensor | None = None,
+    ) -> ShortConvAddress:
+        raise self._unsupported("short_conv_address")
 
     def _read_rows(self, read: str) -> tuple[torch.Tensor, torch.Tensor]:
         raise self._unsupported("read_rows")
@@ -687,27 +687,27 @@ def mamba2(
 @torch.compiler.disable
 def short_conv(h: ArrayHandle, layer: int | torch.Tensor) -> torch.Tensor:
     """The declared `ShortConv`'s ``conv`` block of ``layer``, (slots, heads, ring, width), which the caller's kernels
-    read and write in place at each row's slot (`row_slots`)."""
+    read and write in place using the addressing from `short_conv_address`."""
     _, (conv,) = h._update(ShortConv, h._layer_id(layer))
     return conv
 
 
 @torch.compiler.disable
-def row_slots(h: ArrayHandle) -> tuple[torch.Tensor, int]:
-    """Each row's slot in the blocks `short_conv` returns, (rows,) int32 on the device in the step's row order, and the
-    sink, the slot every row that pads the step holds. No real row holds the sink, so a kernel may write scratch
-    there."""
-    return h._row_slots()
+def short_conv_address(
+    h: ArrayHandle, pos: torch.Tensor, *, span: int | None = None, last: torch.Tensor | None = None,
+) -> ShortConvAddress:
+    """Ring-buffer addressing for this step's `ShortConv` kernels on ``h``: pass ``span`` for a fixed-span decode or
+    verify step, or ``last`` (each row's last token, from `at_last_token`) for a prompt or mixed step. Includes prefix
+    snapshot tail copies when the declared `ShortConv` sets ``writes_snapshots``."""
+    return h._short_conv_address(pos, span=span, last=last)
 
 
-@torch.compiler.disable
-def snapshot_rows(h: ArrayHandle) -> torch.Tensor | None:
-    """The prefix snapshots this step's rows keep, which the caller's kernels write as they write the blocks
-    `short_conv` returns: (n, 3) int32 on the device, each a row, the tokens into the row the snapshot ends after, and
-    the slot that takes the row's entry as it stands there (its last ``kernel - 1`` inputs, each at its position's
-    entry), at most two a row. The rest hold (0, 0, the sink), whose writes nothing reads. Under a graph lease the
-    capture's buffer, which each replay's plan refills. None while the engine keeps no prefix cache over the Value."""
-    return h._snapshot_rows()
+def short_conv_store_tail(
+    cache: torch.Tensor, *, x: torch.Tensor, tail: torch.Tensor | None, offset: int, width: int,
+) -> None:
+    """Copy a prompt or mixed step's ring-tail inputs (and any prefix snapshot tails) from ``x`` into ``cache`` at
+    ``offset : offset + width`` per head, using ``tail`` from `short_conv_address`."""
+    store_tail(cache, x=x, tail=tail, offset=offset, width=width)
 
 
 @torch.compiler.disable

@@ -439,3 +439,56 @@ def test_manager_refuses_a_read_that_passes_what_it_did_not_declare():
     gated.plan(AttentionStep(causal=True), ctx)
     with pytest.raises(ValueError, match=r"passes a gate \(10, 768\)"):
         gated.run(q, kv_cache_layer=layer, bias_logits=bias, sinks=sinks, gate=torch.zeros(10, 768, device="cuda"))
+
+
+def test_full_layer_verify_at_256_rows_stays_on_decode_kernel():
+    """At 256 rows on a full layer (work=2048 > 6 * num_sms), verify stays on the single-split decode kernel and
+    matches the fp32 reference inside a captured CUDA graph."""
+    from mstar.engine.resources import AttentionStep, SlotLease, StepContext
+    from mstar.engine.resources.attn.rel_bias import RelBiasAttentionManager, _Kernel, decode_refusal
+    from mstar.engine.resources.attn.rel_bias_reference import shear_bias
+    from mstar.engine.resources.step import BucketKey
+
+    dev, dt = torch.device("cuda"), torch.bfloat16
+    if reason := decode_refusal(dev, 128, dt, 1024, None, True, True):
+        pytest.skip(reason)
+    num_rows, span = 256, 8
+    cfg, cache = _inkling_pool(32, seed=7)
+    page = cfg.groups[0].page_size
+    layer = cache.layer_view(INKLING_FULL[-1])
+    manager = RelBiasAttentionManager(
+        kv_cache="kv", device=dev, dtype=dt, kv_config=cfg, position_bias=1024, sinks=True, output_gate=True,
+        sliding_window=None, layers=None, verify_span=8, decode=True,
+    )
+    g = torch.Generator(device="cuda").manual_seed(7)
+    q_tokens = num_rows * span
+    lease = SlotLease(slot=0, bucket=BucketKey(graph_walk="decode", bs=num_rows, num_tokens=q_tokens))
+
+    def plan(seed):
+        lengths = torch.randint(0, 1200, (num_rows,), generator=torch.Generator().manual_seed(seed)).tolist()
+        rows = _scattered_rows([(n, span) for n in lengths], layer.shape[0], page, g)
+        ctx = StepContext(request_ids=tuple(range(num_rows)), graph_walk="decode", slot=0, capture=False,
+                          plan_results={"kv": _plan_outputs(rows, page, 0)}, slot_lease=lease)
+        manager.plan(AttentionStep(causal=True, verify=True), ctx)
+        return rows
+
+    def inputs():
+        shapes = [(q_tokens, 24, 128), (q_tokens, 24, 1024), (q_tokens, 24), (q_tokens, 24 * 128)]
+        return tuple(torch.randn(*s, device="cuda", dtype=dt, generator=g) for s in shapes)
+
+    rows = plan(0)
+    planned = manager._current_plans["main"]
+    assert (planned.kernel, planned.splits) == (_Kernel.DECODE, 1)
+    q, rel, sinks, gate = inputs()
+    bias_logits = shear_bias(rel, *manager.read_rows("main"), 0)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        got = manager.run(q, kv_cache_layer=layer, bias_logits=bias_logits, sinks=sinks, gate=gate)
+    rows = plan(1)
+    for static, new in zip((q, rel, sinks, gate), inputs(), strict=True):
+        static.copy_(new)
+    bias_logits.copy_(shear_bias(rel, *manager.read_rows("main"), 0))
+    graph.replay()
+
+    want, tokens = _reference(q, layer, rows, rel, sinks, gate, None)
+    _check(got[:tokens], want)
