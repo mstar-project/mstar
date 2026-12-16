@@ -14,17 +14,17 @@ from torch import nn
 from mstar.engine.accelerator_graph_config import DETERMINISTIC_COMPILE_MODE
 from mstar.engine.accelerator_graph_runner import compile_kwargs
 from mstar.engine.precision import apply_precision
+from mstar.engine.resources.recurrent.short_conv import ShortConvAddress
+from mstar.engine.resources.recurrent.short_conv import address as conv_slots
 from mstar.model.components.norm import rms_norm_no_weight
 from mstar.model.inkling2.components import language_model
 from mstar.model.inkling2.components.language_model import (
     AttnResidual,
-    ConvSlots,
     Inkling2ForCausalLM,
     Inkling2TextModel,
     MessageGates,
     MessageResidual,
     StepInputs,
-    conv_slots,
 )
 from mstar.model.inkling2.config import Inkling2Config
 from mstar.model.inkling2.inkling2_model import Inkling2Model
@@ -330,10 +330,11 @@ def _patch_calls(monkeypatch) -> None:
     monkeypatch.setattr(lm, "short_conv", torch.compiler.disable(lambda sconv, visit: sconv.block(visit)))
 
 
-def _step(conv: ConvSlots, cu: torch.Tensor, keys: torch.Tensor) -> StepInputs:
+def _step(conv: ShortConvAddress, cu: torch.Tensor, keys: torch.Tensor) -> StepInputs:
     """A step's inputs, both reads attending rows ``cu`` of ``keys`` keys each."""
     rows = (cu.int().to(conv.pos.device), keys.int().to(conv.pos.device))
-    return StepInputs(conv, torch.ones(conv.pos.shape[0], device=conv.pos.device), rows, rows)
+    kv_rows = torch.arange(conv.pos.shape[0], device=conv.pos.device)
+    return StepInputs(conv, torch.ones(conv.pos.shape[0], device=conv.pos.device), rows, rows, kv_rows)
 
 
 def _decode_step(c: Inkling2Config, rows: int, device: str = "cpu", start: int = 5) -> StepInputs:

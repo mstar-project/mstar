@@ -22,13 +22,14 @@ prologue, which also clips q and r and writes the relative logits sheared as tml
 
 The kernels are vLLM's as they are, less the software e4m3 store of an fp8 KV cache: the prologue writes K and V to a
 buffer of their own dtype, which the KV pool's write copies into its pages. What is M*'s: the torch custom ops around
-them, each with an eager PyTorch path for CPU tensors, and the ``tail`` write of a prompt step (`ConvSlots`).
+them, each with an eager PyTorch path for CPU tensors, and the ``tail`` write of a prompt step (`ShortConvAddress`).
 """
 
 from __future__ import annotations
 
 import torch
 
+from mstar.engine.state import short_conv_store_tail
 from mstar.model.inkling2.ops import HAS_TRITON, kernels_on, pdl
 
 if HAS_TRITON:
@@ -799,15 +800,6 @@ def _store_torch(cache: torch.Tensor, x: torch.Tensor, slot_mapping: torch.Tenso
                                                                                                width)
 
 
-def write_tail(cache: torch.Tensor, x: torch.Tensor, tail: torch.Tensor | None, offset: int, width: int) -> None:
-    """A prompt step's inputs, which its tokens wrote to the sink's ring, into each row's own: ``tail`` (3, n) holds
-    each row's last ``kernel - 1`` tokens, the row's slot and the token's entry (`ConvSlots`)."""
-    if tail is None:
-        return
-    token, slot, entry = tail
-    cache[slot, :, entry, offset : offset + width] = x[token].to(cache.dtype).view(-1, cache.shape[1], width)
-
-
 def _short_conv_torch(
     x: torch.Tensor, weight: torch.Tensor, cache: torch.Tensor, positions: torch.Tensor, block_table: torch.Tensor,
     seq_idx: torch.Tensor, slot_mapping: torch.Tensor, query_start: torch.Tensor, stream_offset: int,
@@ -914,12 +906,12 @@ def short_conv(
     return the static convolution with `(C, W)` taps `weight`.
 
     With `addend`, returns `(residual + addend) + y` accumulated in fp32. With ``tail``, a prompt step's, each row's
-    last inputs then go to its own ring (`ConvSlots`).
+    last inputs then go to its own ring (`ShortConvAddress`).
     """
     if not kernels_on(x.device):
         out = _short_conv_torch(x, weight, cache, positions, block_table, seq_idx, slot_mapping, query_start,
                                 stream_offset, stream_width, addend, residual)
-        write_tail(cache, x, tail, stream_offset, stream_width)
+        short_conv_store_tail(cache, x=x, tail=tail, offset=stream_offset, width=stream_width)
         return out
     num_tokens, channels = x.shape
     out = torch.empty((num_tokens, channels), dtype=cache.dtype, device=x.device)
@@ -974,7 +966,7 @@ def short_conv(
         enable_fp_fusion=False,
         launch_pdl=pdl(x.device),
     )
-    write_tail(cache, x, tail, stream_offset, stream_width)
+    short_conv_store_tail(cache, x=x, tail=tail, offset=stream_offset, width=stream_width)
     return out
 
 
@@ -1171,8 +1163,10 @@ def attention_prologue(
                 enable_fp_fusion=False,
                 launch_pdl=pdl(k.device),
             )
-    write_tail(cache, k, tail, 0, k.shape[1] // cache.shape[1])
-    write_tail(cache, v, tail, k.shape[1] // cache.shape[1], v.shape[1] // cache.shape[1])
+    short_conv_store_tail(cache, x=k, tail=tail, offset=0, width=k.shape[1] // cache.shape[1])
+    short_conv_store_tail(
+        cache, x=v, tail=tail, offset=k.shape[1] // cache.shape[1], width=v.shape[1] // cache.shape[1],
+    )
     return q_out, k_out, v_out, rel_out
 
 
