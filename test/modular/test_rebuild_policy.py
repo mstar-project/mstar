@@ -73,6 +73,8 @@ def _graphs() -> dict:
     ("sample_output", "codes", "doesn't output"),
     ("loop", "talker_loop", "in no walk"),
     ("copy_width", {}, "doesn't say"),
+    ("max_copy_slots", {PREFILL: 4}, "both ids and copies"),
+    ("max_copy_slots", {VISION: 0}, "positive integer"),
 ])
 def test_a_policy_naming_what_the_graph_doesnt_have_is_refused_at_load(field, value, why):
     policy = RebuildPolicy(**{**vars(MEDIA), field: value})
@@ -492,6 +494,85 @@ def test_a_prompt_that_read_a_pad_id_at_each_image_slot_leaves_its_copies_no_slo
     assert rebuilds.tokens(R, NODE, None) == 11, "the rebuild would write other slots than the prompt's KV holds"
 
 
+def test_an_ids_span_with_pads_keeps_bounded_copies_for_a_rebuild_after_a_cache_hit():
+    policy = replace(MEDIA, max_copy_slots={VISION: 5})
+    pool = HostPool(128, torch.device("cpu"))
+    rebuilds = Rebuilds({NODE: policy}, _graphs(), pool, StepAllowance(), DTYPES)
+    assert _ingest(rebuilds, R, (PrefixSpan(11, 11, VISION),))
+    assert pool.nbytes_used() == 128  # eleven int64 ids and up to five two-float rows
+    assert not _ingest(rebuilds, A, PROMPT)
+
+    embeds = torch.arange(6, dtype=torch.float32).reshape(3, 2)
+    step = _ran(VISION, {R: {"text_inputs": [torch.arange(11)], "embeds": [embeds]}})
+    step.chunk_ranges[R] = ChunkRange(8, 10, 11, 10)
+    rebuilds.record(step)
+    rebuilds.flush()
+    assert pool.nbytes_used() == 112
+    rebuilds.kept(R, NODE).sampled.extend([11, 12])
+    rebuilds.start(R, NODE, None)
+    inputs, infos = {R: {}}, {R: CurrentForwardPassInfo(str(R), DECODE, 0, 0, 8)}
+    rebuilds.fill(NODE, {R}, {}, inputs, infos)
+    assert inputs[R]["text_inputs"][0].tolist() == list(range(12))
+    assert torch.equal(inputs[R]["embeds"][0], embeds)
+
+
+@pytest.mark.parametrize("width,dtype,parts", [
+    (1, torch.float32, (1,)),             # a single half-alignment copy
+    (1, torch.float32, (1, 1)),           # two independent one-row copies
+    (2, torch.float32, (1, 1)),           # two tensors contributing to one slot
+    (1, torch.bfloat16, (1, 0, 2, 1)),    # the last segment starts six bytes into the copies
+    (2304, torch.bfloat16, (2304, 4608)),  # Inkling 2 Mini's full-width embeddings
+])
+def test_a_copy_bound_counts_values_across_tensor_segments(width, dtype, parts):
+    slots = sum(parts) // width
+    policy = replace(MEDIA, copy_width={VISION: width}, max_copy_slots={VISION: slots})
+    pool = HostPool(1 << 15, torch.device("cpu"))
+    rebuilds = Rebuilds({NODE: policy}, _graphs(), pool, StepAllowance(), {NODE: dtype})
+    assert _ingest(rebuilds, R, (PrefixSpan(slots, slots, VISION),))
+    reserved = slots * 8 + ((sum(parts) * dtype.itemsize + 7) // 8) * 8
+    assert pool.nbytes_used() == reserved
+    copies = [torch.full((size,), i + 1, dtype=dtype) for i, size in enumerate(parts)]
+    ids = torch.arange(slots)
+    rebuilds.record(_ran(VISION, {R: {"text_inputs": [ids], "embeds": copies}}))
+    rebuilds.flush()
+    record, = rebuilds.kept(R, NODE).records
+    assert record.ready() and pool.nbytes_used() == reserved
+    assert torch.equal(record.inputs["text_inputs"][0], ids)
+    for have, want in zip(record.inputs["embeds"], copies, strict=True):
+        assert have.data_ptr() % dtype.itemsize == 0 and torch.equal(have, want)
+
+
+def test_explicit_copy_spans_leave_the_next_step_aligned():
+    policy = replace(MEDIA, copy_width={VISION: 1})
+    pool = HostPool(64, torch.device("cpu"))
+    rebuilds = Rebuilds({NODE: policy}, _graphs(), pool, StepAllowance(), DTYPES)
+    spans = (PrefixSpan(1, 1, VISION, kind="rows"), PrefixSpan(1, 1, VISION, opens_step=False))
+    assert _ingest(rebuilds, R, spans + spans)
+    for i in range(2):
+        rebuilds.record(_ran(VISION, {R: {"text_inputs": [torch.arange(2)], "embeds": [torch.tensor([i + 0.5])]}}))
+    rebuilds.flush()
+    assert pool.nbytes_used() == 48  # two steps, each with two int64 ids and one padded float32
+    for i, record in enumerate(rebuilds.kept(R, NODE).records):
+        assert record.inputs["text_inputs"][0].tolist() == [0, 1]
+        assert record.inputs["embeds"][0].item() == i + 0.5
+
+
+def test_a_copy_bound_applies_only_to_an_ids_step_and_never_past_its_length():
+    policy = replace(MEDIA, max_copy_slots={VISION: 8})
+    pool = HostPool(256, torch.device("cpu"))
+    rebuilds = Rebuilds({NODE: policy}, _graphs(), pool, StepAllowance(), DTYPES)
+    assert _ingest(rebuilds, R, (PrefixSpan(3, 3, VISION),))
+    assert pool.nbytes_used() == 48
+    assert _ingest(rebuilds, A, IMAGE_CHAT)
+    assert pool.nbytes_used() == 48 + 88 + 48  # six explicit copied slots
+    unknown = Rebuilds({NODE: policy}, _graphs(), pool, StepAllowance())
+    assert not _ingest(unknown, B, (PrefixSpan(3, 3, VISION),))
+
+    here = policies_run_here({NODE: policy}, _graphs(), {(NODE, PREFILL), (NODE, DECODE)}, ())
+    assert not here[NODE].max_copy_slots
+    here[NODE].check(NODE, _graphs())
+
+
 def _vision_step(rids, walks: dict, **fields) -> SimpleNamespace:
     infos = {rid: SimpleNamespace(graph_walk=walks.get(rid, VISION), step_metadata={"prefill_order": (rid,)})
              for rid in rids}
@@ -628,6 +709,28 @@ def test_a_node_that_copies_to_the_host_needs_the_engines_allowance():
     copy engine a second budget."""
     with pytest.raises(AssertionError, match="StepAllowance"):
         Rebuilds({NODE: MEDIA}, _graphs(), HostPool(1 << 10, torch.device("cpu")))
+
+
+def test_a_final_empty_copy_can_start_at_the_end_of_a_full_pool():
+    pool = HostPool(32, torch.device("cpu"))
+    guard = pool.take(8)
+    rebuilds = Rebuilds({NODE: MEDIA}, _graphs(), pool, StepAllowance(), DTYPES)
+    spans = (PrefixSpan(1, 1, VISION, kind="rows"), PrefixSpan(1, 1, VISION, opens_step=False))
+    assert _ingest(rebuilds, R, spans)
+    assert pool.nbytes_used() == pool.nbytes
+
+    # Two int64 ids and one two-float row use the last 24 bytes. The empty input still needs a view.
+    ids = torch.arange(2)
+    copies = [torch.ones((1, 2)), torch.empty((0, 2))]
+    rebuilds.record(_ran(VISION, {R: {"text_inputs": [ids], "embeds": copies}}))
+    rebuilds.flush()
+    record, = rebuilds.kept(R, NODE).records
+    assert record.ready() and torch.equal(record.inputs["text_inputs"][0], ids)
+    for got, want in zip(record.inputs["embeds"], copies, strict=True):
+        assert got.dtype == want.dtype and torch.equal(got, want)
+    rebuilds.forget(R, NODE)
+    pool.give(guard)
+    assert pool.take(32) == HostSlice(0, 32)
 
 
 def test_an_empty_input_queues_no_copy_and_holds_back_none_behind_it():
