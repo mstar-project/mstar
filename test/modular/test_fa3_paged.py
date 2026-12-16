@@ -263,7 +263,7 @@ def test_a_resident_step_whose_pool_is_read_lengths_only_stages_no_fa3_plan(monk
         raise AssertionError("planned on the host")
 
     monkeypatch.setattr(wrapper, "plan", refuse)
-    for lengths_only in ({(LEASE.bucket, "kv")}, set()):
+    for lengths_only in ({(LEASE.bucket, LEASE.slot, "kv")}, set()):
         resident = types.SimpleNamespace(host_plan_free=set(), lengths_only=lengths_only)
         if lengths_only:
             assert _plan(manager, AttentionStep(verify=True), lease=LEASE, resident=resident) is wrapper

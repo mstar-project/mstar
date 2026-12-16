@@ -261,6 +261,25 @@ pub(super) fn text_only_chat(req: &ChatCompletionRequest, upload_dir: &Path) -> 
     })
 }
 
+/// `stop`, as OpenAI takes it: a string or up to 4 (`TextChatAdapter.stop_strings`),
+/// for an adapter that serves stop strings. The chat route matches them on the
+/// decoded answer and ends the request at the first; their length is capped, as
+/// every token is matched against each.
+pub(super) fn chat_stop_strings(req: &ChatCompletionRequest) -> Result<Vec<String>, String> {
+    let stops: Vec<String> = match &req.stop {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::String(s)) => vec![s.clone()],
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|s| s.as_str().map(str::to_string))
+            .collect::<Option<_>>()
+            .ok_or("stop must be a string or a list of strings")?,
+        Some(_) => return Err("stop must be a string or a list of strings".to_string()),
+    };
+    crate::reply::check_stops(&stops, "stop")?;
+    Ok(stops)
+}
+
 /// Fields no chat adapter serves, refused when on (`best_of` and
 /// `response_format` have their own off values).
 const UNSERVED_CHAT_FIELDS: [&str; 6] =

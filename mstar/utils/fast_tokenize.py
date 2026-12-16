@@ -88,8 +88,29 @@ def encode_ids(
     if not cuts:
         return list(tokenizer(text, add_special_tokens=False).input_ids)
     _parallelism_on()
+    # as ``tokenizer`` sets it on each call: an unpickled backend forgets it
+    backend.encode_special_tokens = bool(getattr(tokenizer, "split_special_tokens", False))
     encodings = backend.encode_batch(split_at(text, cuts), add_special_tokens=False)
     ids: list[int] = []
     for enc in encodings:
         ids.extend(enc.ids)
     return ids
+
+
+def encode_texts(tokenizer, texts: list[str]) -> list[list[int]]:
+    """Each text's token ids as plain text: a special token's spelling is its characters, never its id,
+    whatever ``split_special_tokens`` the tokenizer was loaded or unpickled with, and no post-processor
+    tokens. Every text, long ones cut as `encode_ids` cuts them, goes to the Rust backend in one batch."""
+    backend = tokenizer.backend_tokenizer
+    pieces: list[str] = []
+    owners: list[int] = []
+    for i, text in enumerate(texts):
+        for piece in split_at(text, cut_points(text)):
+            pieces.append(piece)
+            owners.append(i)
+    _parallelism_on()
+    backend.encode_special_tokens = True
+    out: list[list[int]] = [[] for _ in texts]
+    for i, enc in zip(owners, backend.encode_batch(pieces, add_special_tokens=False), strict=True):
+        out[i].extend(enc.ids)
+    return out

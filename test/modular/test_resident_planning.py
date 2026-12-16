@@ -8,14 +8,23 @@ set of resources plans the same requests on the host as the reference.
 """
 from __future__ import annotations
 
+import contextlib
+import dataclasses
+import itertools
+import os
 import random
 import sys
 from types import SimpleNamespace
+from unittest import mock
 
+import numpy as np
 import pytest
 import torch
 
 sys.path.insert(0, ".")
+
+from test_resident_verify import _Clock, _Counts  # noqa: E402
+from test_sampler_resident import _cfg  # noqa: E402
 
 from mstar.distributed.communication import CommGroup  # noqa: E402
 from mstar.engine.accelerator_graph_runner import AcceleratorGraphRunner  # noqa: E402
@@ -42,6 +51,8 @@ from mstar.engine.resources.recurrent.config import (  # noqa: E402
 )
 from mstar.engine.resources.recurrent.pool import SINK_SLOT, RecurrentStatePool  # noqa: E402
 from mstar.engine.resources.resident import TRASH_SLOT, ResidentPlanner, build_planner  # noqa: E402
+from mstar.engine.resources.sampler.config import SamplerStep  # noqa: E402
+from mstar.engine.resources.sampler.resource import SamplerResource  # noqa: E402
 from mstar.engine.resources.sequence_shard import SequenceShard  # noqa: E402
 from mstar.engine.resources.spec import resolve_spec_dependencies  # noqa: E402
 from mstar.engine.resources.step import (  # noqa: E402
@@ -147,13 +158,14 @@ def _host_step(res, rids, spans, walk="prefill", advance=None):
     rope = PositionStep(segments=segments, advance=advance)
     assert res["kv"].admit(kv, ctx).ok
     assert res["pool"].admit(pool, ctx).ok
+    assert res["rope"].admit(rope, ctx).ok
     ctx.plan_results["kv"] = res["kv"].plan(kv, ctx)
     res["pool"].plan(pool, ctx)
     res["rope"].plan(rope, ctx)
     res["kv"].commit(kv, ctx)
     res["pool"].commit(pool, ctx)
     res["rope"].commit(rope, ctx)
-    return SubmoduleStep(steps={"kv": kv}, segments=list(segments)), ctx
+    return SubmoduleStep(steps={"kv": kv, "pool": pool, "rope": rope}, segments=list(segments)), ctx
 
 
 def _captured_step(res, planner: ResidentPlanner | None, rids, slot, bs, preplan=False, run=True, repeats=1):
@@ -168,7 +180,7 @@ def _captured_step(res, planner: ResidentPlanner | None, rids, slot, bs, preplan
     ctx.set_padded_rids(padded)
     segments = tuple(Segment(r, "main", 1) for r in padded)
     kv, pool, rope = KVStep(segments=segments), RecurrentStep(segments=segments), PositionStep(segments=segments)
-    step = SubmoduleStep(steps={"kv": kv}, segments=list(segments))
+    step = SubmoduleStep(steps={"kv": kv, "pool": pool, "rope": rope}, segments=list(segments))
     assert res["kv"].admit(kv, ctx).ok
     assert res["pool"].admit(pool, ctx).ok
     # a capture's first plan builds the static buffers on the host
@@ -239,6 +251,14 @@ def _replay(res, planner, s, promote=True):
     if planner is not None:
         planner.commit(s.step, ctx)
     return s
+
+
+def _abandon(res, planner) -> None:
+    """A pre-plan thrown away, as `StepRunner.clear_preplan` does it: each resource's stage, then the planner's."""
+    for key in ("kv", "pool", "rope"):
+        res[key].clear_preplan()
+    if planner is not None:
+        planner.drop_stage()
 
 
 def _setup(
@@ -487,11 +507,10 @@ def test_an_abandoned_plan_that_rewrote_a_row_behind_by_columns_writes_it_again(
             step, ctx = _host_step(res, [1], [1], walk="mixed")
             if res is live:
                 planner.commit(step, ctx)
-    assert 1 in planner._moved
+    assert 1 in planner._touched
     staged = _captured_step(live, planner, [1], slot=1, bs=1, preplan=True, run=False)
-    assert 1 in staged.ctx.resident_plan.taken
-    for key in ("kv", "pool", "rope"):
-        live[key].clear_preplan()
+    assert 1 in staged.ctx.resident_plan.synced
+    _abandon(live, planner)
     c = _captured_step(live, planner, [1], slot=0, bs=1)
     d = _captured_step(ref, None, [1], slot=0, bs=1)
     _same(c, d, 1)
@@ -555,21 +574,22 @@ def test_more_chunks_after_decode_rewrite_the_row():
         step, ctx = _host_step(res, [1], [9], walk="prefill")
         if res is live:
             planner.commit(step, ctx)
-    assert 1 in planner._stale
+    assert 1 in planner._touched
     a = _captured_step(live, planner, [1], slot=1, bs=1)
     b = _captured_step(ref, None, [1], slot=1, bs=1)
     _same(a, b, 1)
     _assert_row(planner, live, 1)
-    assert not planner._stale
+    assert not planner._touched
 
 
-def test_a_fork_marks_the_row_stale():
+def test_a_fork_touches_the_row_and_forgets_its_columns():
     live, ref, planner = _setup({1: 9})
     del ref
     _captured_step(live, planner, [1], slot=0, bs=1)
     kv = live["kv"]
     kv._touch_plan_cache(1)
-    assert 1 in planner._stale
+    assert 1 in planner._touched
+    assert kv._resident.host_cols[planner.slot_of(1)] == 0
 
 
 def test_a_row_whose_pages_moved_is_rewritten():
@@ -583,7 +603,7 @@ def test_a_row_whose_pages_moved_is_rewritten():
     kv._arena.release(stream.page_indices)
     stream.page_indices.assign(moved)
     kv._touch_plan_cache(1)
-    assert 1 in planner._stale
+    assert 1 in planner._touched
     s = _captured_step(live, planner, [1], slot=1, bs=1)
     assert s.pages[0] == moved[-1]
     _assert_row(planner, live, 1)
@@ -613,10 +633,10 @@ def test_a_real_offload_gives_the_slot_up_and_its_reload_is_written_whole():
         planner._slot_of[1] = planner._free.pop()
     assert engine.offload_request("n", 1) > 0
     assert planner.slot_of(1) is None
-    assert not planner._stale
+    assert not planner._touched
     torch.cuda.synchronize()
     assert engine.reload_request("n", 1)
-    assert not planner._stale
+    assert not planner._touched
     assert planner.slot_of(1) is None
 
 
@@ -632,12 +652,10 @@ def test_an_abandoned_preplan_writes_nothing_and_gives_its_rows_back():
             planner.commit(step, ctx)
     table_before = planner.store.clone()
     staged = _captured_step(live, planner, [1], slot=1, bs=1, preplan=True, run=False)
-    assert staged.ctx.resident_plan.taken == {1}
+    assert staged.ctx.resident_plan.synced == {1}
     assert torch.equal(planner.store, table_before)
-    live["kv"].clear_preplan()
-    live["pool"].clear_preplan()
-    live["rope"].clear_preplan()
-    # the next plan is another step: the row comes back, and is written whole then
+    _abandon(live, planner)
+    # the next plan is another step: the row comes back, and is compared with the host then
     c = _captured_step(live, planner, [1], slot=0, bs=1)
     d = _captured_step(ref, None, [1], slot=0, bs=1)
     _same(c, d, 1)
@@ -656,8 +674,7 @@ def test_a_refused_admit_drops_the_stage_naming_its_pages():
         # refused, as `StepRunner.admit` unwinds it
         res["pool"].rollback_admit(s.pool, s.ctx)
         res["kv"].rollback_admit(s.kv, s.ctx)
-        for key in ("kv", "pool", "rope"):
-            res[key].clear_preplan()
+        _abandon(res, p)
         # a teardown frees pages before the retry, so its admit draws another
         for key in ("kv", "pool", "rope"):
             res[key].remove_request(2)
@@ -671,8 +688,7 @@ def test_a_new_row_abandoned_before_its_first_step_is_still_written():
     live, ref, planner = _setup({1: 6})
     staged = _captured_step(live, planner, [1], slot=0, bs=1, preplan=True, run=False)
     assert planner.slot_of(1) is not None
-    for key in ("kv", "pool", "rope"):
-        live[key].clear_preplan()
+    _abandon(live, planner)
     del staged
     c = _captured_step(live, planner, [1], slot=1, bs=1)
     d = _captured_step(ref, None, [1], slot=1, bs=1)
@@ -687,8 +703,7 @@ def test_an_abandoned_stage_of_a_steady_batch_is_staged_again(monkeypatch):
     del ref
     _captured_step(live, planner, [1, 2], slot=0, bs=2)
     _captured_step(live, planner, [1, 2], slot=0, bs=2, preplan=True, run=False)
-    for key in ("kv", "pool", "rope"):
-        live[key].clear_preplan()
+    _abandon(live, planner)
     buffers = planner.buffers(BucketKey(WALK, 2, 2), 0)
     copies = []
     real = planner._stager.copy_
@@ -732,7 +747,7 @@ def test_the_captured_kernels_match_the_torch_ops():
         advance_column(store, slots, 7, 1)
         tables = SimpleNamespace(
             planner=SimpleNamespace(store=store), page_size=4, key="kv",
-            block_table=SimpleNamespace(stride=7, col=3), kv_len=SimpleNamespace(stride=7, col=1),
+            block_table=SimpleNamespace(stride=7, col=3), kv_len=SimpleNamespace(stride=7, col=1), group_tables=tuple,
         )
         store[slots * 7 + 1] = torch.tensor([9, 5, 0, 0], device=device)
         pages = torch.zeros(4, dtype=torch.long, device=device)
@@ -740,13 +755,133 @@ def test_the_captured_kernels_match_the_torch_ops():
         step = SimpleNamespace(
             slots=slots, bucket=SimpleNamespace(bs=4), buffers=SimpleNamespace(
                 cells=torch.zeros((2, 8), dtype=torch.long, device=device), kv_len={"kv": out},
-            ), streams={"kv": resident_mod.ResidentStream("main", reads=False)}, block_tables={},
+            ), streams={"kv": resident_mod.ResidentStream("main", reads=False)}, group_tables={},
         )
         KVResidentTables.gather(tables, step, pages, offsets)
         return [t.tolist() for t in (store, out, small, pages, offsets)]
 
     assert run(torch.device("cuda")) == run(CPU)
 
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="the kernel runs on CUDA")
+@pytest.mark.parametrize("ring", [0, 3])
+def test_the_write_slots_kernel_matches_the_torch_ops_on_a_ring(ring):
+    """A verify block's write slots off a block table, and off a window group's ring, whose column of logical page
+    ``p`` is ``p % ring``: the kernel a capture records gives what the CPU's ops do."""
+    from mstar.engine.resources.kv.resident import _write_slots
+    from mstar.engine.resources.resident import ResidentTable
+
+    def run(device):
+        store = torch.arange(1000, 1000 + 6 * 16, device=device, dtype=torch.long)
+        slots = torch.tensor([4, 1, 2], device=device)
+        kv_len = torch.tensor([3, 9, 0], device=device)
+        pages = torch.full((12,), -1, dtype=torch.long, device=device)
+        offsets = torch.full((12,), -1, dtype=torch.long, device=device)
+        table = ResidentTable(8)
+        table.col, table.stride = 5, 16
+        _write_slots(store, slots, kv_len, table, 4, ring, 4, pages, offsets)
+        return pages.tolist(), offsets.tolist()
+
+    assert run(torch.device("cuda")) == run(CPU)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="the kernel runs on CUDA")
+@pytest.mark.parametrize("pad", [0, 2])
+@pytest.mark.parametrize("block", [False, True])
+@pytest.mark.parametrize(("ring", "window"), [(0, 0), (0, 9), (5, 9)])
+def test_the_row_gather_kernel_matches_the_torch_ops(ring, window, block, pad):
+    """An attention's rows of a resident step (`kv.resident.gather_rows`), a step's rows or a block's queries, off a
+    block table, a windowed one, and a window group's ring: the kernel a capture records gives what the CPU's ops
+    do. ``pad`` columns past each row's pages hold the sink page, the rest what they held."""
+    from mstar.engine.resources.kv.plan import SINK_PAGE
+    from mstar.engine.resources.kv.resident import gather_rows
+    from mstar.engine.resources.resident import ResidentTable
+
+    def run(device, pad):
+        store = torch.arange(1000, 1000 + 6 * 24, device=device, dtype=torch.long)
+        store[:24] = 0  # the trash row
+        slots = torch.tensor([4, 1, 2, 0], device=device)
+        kv_len = torch.tensor([3, 30, 17, 0], device=device)
+        table = ResidentTable(ring or 12)
+        table.col, table.stride = 6, 24
+        rows = 4 * (4 if block else 1)
+        cu = None if block else torch.full((rows + 1,), -1, dtype=torch.int32, device=device)
+        lens = torch.full((rows,), -1, dtype=torch.int32, device=device)
+        out = torch.full((rows, 7), -1, dtype=torch.int32, device=device)
+        gather_rows(store, slots, kv_len, table, ring, 4, 4, window, block, out, lens, cu, pad=pad)
+        return [t.tolist() for t in (out, lens, cu) if t is not None]
+
+    got = run(torch.device("cuda"), pad)
+    assert got == run(CPU, pad)
+    want = run(CPU, 0)[0]
+    for row in want:
+        held = sum(v != -1 for v in row)
+        row[held:held + pad] = [SINK_PAGE] * len(row[held:held + pad])
+    assert got[0] == want
+
+
+@pytest.mark.parametrize(("block", "cu_rows"), [(False, None), (False, 4), (True, 5)])
+def test_the_row_gather_refuses_offsets_that_dont_match_its_rows(block, cu_rows):
+    """A step's rows take ``rows + 1`` query offsets and a block's queries none: on CUDA a missing buffer was the
+    lengths', one past whose end the kernel wrote."""
+    from mstar.engine.resources.kv.resident import gather_rows
+    from mstar.engine.resources.resident import ResidentTable
+
+    table = ResidentTable(12)
+    table.col, table.stride = 0, 12
+    cu = None if cu_rows is None else torch.zeros(cu_rows, dtype=torch.int32)
+    with pytest.raises(ValueError, match="query offsets"):
+        gather_rows(torch.zeros(24, dtype=torch.long), torch.tensor([1] * 4), torch.zeros(4, dtype=torch.long), table,
+                    0, 4, 1, 0, block, torch.zeros(4, 3, dtype=torch.int32), torch.zeros(4, dtype=torch.int32), cu)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="the kernel runs on CUDA")
+@pytest.mark.parametrize(("ring", "window"), [(0, 0), (0, 9), (6, 9)])
+def test_a_resident_block_step_gives_trtllm_the_rows_of_the_host_plan(ring, window):
+    """A draft block's resident rows (`FmhaBlockWrapper.gather_block`), off a block table, a windowed one and a
+    window group's ring: each query's pages and key count are those `PagedIndptrs.per_query` plans on the host over
+    the same pages, the block's keys included."""
+    from mstar.engine.resources.attn.wrappers import FmhaBlockWrapper
+    from mstar.engine.resources.kv.plan import PagedIndptrs
+    from mstar.engine.resources.kv.resident import GroupTable
+    from mstar.engine.resources.resident import ResidentTable
+
+    cuda, page, span, stride, col = torch.device("cuda"), 4, 3, 24, 2
+    store = torch.zeros(6 * stride, dtype=torch.long, device=cuda)
+    lens = {4: 1, 1: 30, 2: 17}
+    slots = [4, 1, 2, 0]  # a padding row last, on the trash row
+    width = ring or 16
+    for slot in lens:
+        store[slot * stride + col: slot * stride + col + width] = torch.arange(100 * slot, 100 * slot + width)
+    kv_len = torch.tensor([lens.get(s, 0) for s in slots], device=cuda)
+    rows = len(slots) * span
+    wrapper = SimpleNamespace(
+        batch_size=rows, span=span, _page_size=page, _window=window,
+        _table=torch.full((rows, 12), -1, dtype=torch.int32, device=cuda),
+        _lens=torch.full((rows,), -1, dtype=torch.int32, device=cuda),
+    )
+    table = ResidentTable(width)
+    table.col, table.stride = col, stride
+    group = GroupTable(table, page, ring)
+    FmhaBlockWrapper.gather_block(wrapper, store, torch.tensor(slots, device=cuda), kv_len, group)
+
+    totals = [n + span for n in kv_len.tolist()]
+    pages = [-(-n // page) for n in totals]
+    cells = store.view(6, stride)[:, col:].cpu()
+    indices = [int(cells[s, p % ring if ring else p]) for s, n in zip(slots, pages, strict=True) for p in range(n)]
+    plan = PagedIndptrs(
+        qo_indptr=torch.arange(len(slots) + 1, dtype=torch.int32) * span,
+        paged_kv_indptr=torch.tensor([0, *itertools.accumulate(pages)], dtype=torch.int32),
+        paged_kv_indices=torch.tensor(indices, dtype=torch.int32),
+        paged_kv_last_page_len=torch.tensor([n - (p - 1) * page for n, p in zip(totals, pages, strict=True)],
+                                            dtype=torch.int32),
+        kv_lens=torch.tensor(totals, dtype=torch.int32),
+    ).per_query(page, window or 10**6, rows)
+    kvp = plan.paged_kv_indptr.tolist()
+    for r in range(rows):
+        want = plan.paged_kv_indices[kvp[r]: kvp[r + 1]].tolist()
+        assert wrapper._table[r, : len(want)].tolist() == want, f"query {r}'s pages"
+        assert int(wrapper._lens[r]) == int(plan.kv_lens[r]), f"query {r}'s key count"
 
 
 def test_the_host_lengths_of_a_graph_indexed_step_match_the_host_plan():
@@ -855,8 +990,7 @@ def test_a_late_commit_cannot_touch_the_next_owner():
     s = _captured_step(live, planner, [1], slot=0, bs=1, preplan=True, run=False)
     old = int(s.ctx.resident_plan.slots[0])
     planner.release(1)
-    for key in ("kv", "pool", "rope"):
-        live[key].clear_preplan()
+    _abandon(live, planner)
     a = _captured_step(live, planner, [2], slot=1, bs=1, preplan=True, run=False)
     assert int(a.ctx.resident_plan.slots[0]) != old
 
@@ -865,10 +999,10 @@ def test_release_purges_the_handle():
     live, ref, planner = _setup({1: 3})
     del ref
     _captured_step(live, planner, [1], slot=0, bs=1)
-    planner.mark_stale(1)
+    planner.touch(1)
     planner.release(1)
     assert planner.slot_of(1) is None
-    assert not planner._stale
+    assert not planner._touched and 1 not in planner._row_set
     assert planner._last_rids is None
 
 
@@ -923,9 +1057,9 @@ def _assert_step_read_its_streams(live, s, rids) -> None:
 
 
 def _assert_held_rows(planner, live) -> None:
-    """A row marked neither stale nor moved holds what its stream says."""
+    """A row nothing touched holds what its stream says."""
     for rid in planner._slot_of:
-        if rid not in planner._stale and rid not in planner._moved:
+        if rid not in planner._touched:
             _assert_row(planner, live, rid)
 
 
@@ -964,8 +1098,7 @@ def test_more_live_requests_than_slots_run_off_the_cache(seed):
             planner.commit(step, ctx)
         elif roll < 0.3:
             _captured_step(live, planner, rows, slot=t % 2, bs=4, preplan=True, run=False)
-            for key in ("kv", "pool", "rope"):
-                live[key].clear_preplan()
+            _abandon(live, planner)
         before = {rid: int(planner._last_read[slot]) for rid, slot in planner._slot_of.items()}
         s = _captured_step(live, planner, rows, slot=t % 2, bs=4, preplan=rng.random() < 0.5)
         _assert_step_read_its_streams(live, s, rows)
@@ -973,7 +1106,7 @@ def test_more_live_requests_than_slots_run_off_the_cache(seed):
             _assert_row(planner, live, rid)
             assert planner.slot_of(rid) != TRASH_SLOT
             if rid in displaced:
-                assert rid in s.ctx.resident_plan.taken
+                assert rid in s.ctx.resident_plan.synced
                 returned += 1
                 displaced.discard(rid)
         gone = before.keys() - planner._slot_of.keys()
@@ -998,7 +1131,7 @@ def test_a_displaced_row_is_written_whole_with_its_lengths():
     s = _captured_step(live, planner, [9], slot=0, bs=4)
     assert planner.slot_of(1) is None
     assert planner.slot_of(9) == victim_slot
-    assert s.ctx.resident_plan.taken == {9}
+    assert s.ctx.resident_plan.synced == {9}
     tables = live["kv"]._resident
     assert tables.host_len[victim_slot] == live["kv"]._streams[9]["main"].stored_len
     _assert_row(planner, live, 9)
@@ -1007,7 +1140,7 @@ def test_a_displaced_row_is_written_whole_with_its_lengths():
     assert planner.slot_of(2) is None and planner.slot_of(3) is not None
     # and the first comes back through the new-request path
     s = _captured_step(live, planner, [1], slot=0, bs=4)
-    assert s.ctx.resident_plan.taken == {1}
+    assert s.ctx.resident_plan.synced == {1}
     _assert_step_read_its_streams(live, s, [1])
     _assert_row(planner, live, 1)
     assert tables.host_len[planner.slot_of(1)] == live["kv"]._streams[1]["main"].stored_len
@@ -1034,13 +1167,13 @@ def test_a_step_keeps_its_own_oldest_row_and_a_victim_leaves_no_marks():
     del ref
     _captured_step(live, planner, [1, 2, 3, 4], slot=0, bs=4)
     _captured_step(live, planner, [5, 6, 7, 8], slot=1, bs=4)
-    planner.mark_stale(2)
-    planner._moved.add(3)
+    planner.touch(2)
+    planner.touch(3)
     # 1 is the oldest and in the step, so the victims come after it
     s = _captured_step(live, planner, [1, 9, 10], slot=0, bs=4)
     assert planner.slot_of(1) is not None
     assert planner.slot_of(2) is None and planner.slot_of(3) is None and planner.slot_of(4) is not None
-    assert not planner._stale and not planner._moved
+    assert not planner._touched and not planner._row_set.keys() & {2, 3}
     _slot_ledger(planner)
     _assert_step_read_its_streams(live, s, [1, 9, 10])
 
@@ -1056,21 +1189,22 @@ def test_plans_that_never_ran_hold_no_slots():
         rid += 4
         s = _captured_step(live, planner, rows, slot=t % 2, bs=4, preplan=True, run=False)
         assert set(s.ctx.resident_plan.rids) == set(rows)
-        for key in ("kv", "pool", "rope"):
-            live[key].clear_preplan()
+        _abandon(live, planner)
         _slot_ledger(planner)
 
 
 def test_no_slot_is_an_invariant_violation_not_a_knob():
     live, ref, planner = _setup({1: 3})
     del ref
-    # every slot read by the step planned just now, which no step can do
+    # All but one slot read by the step planned just now. A two-row failure leaves the last slot for a retry.
     with planner._lock:
-        planner._slot_of.update({100 + i: planner._free.pop() for i in range(8)})
+        planner._slot_of.update({100 + i: planner._free.pop() for i in range(7)})
         planner._last_read[1:] = 5
         planner._plan_seq = 5
         with pytest.raises(RuntimeError, match="accounting is wrong"):
-            planner._take_slots(1, 6)
+            planner._take_slots(2, 6)
+        _slot_ledger(planner)
+        assert len(planner._take_slots(1, 6)) == 1
 
 
 def test_a_rank_whose_release_lands_on_the_other_side_of_a_commit_still_runs():
@@ -1190,15 +1324,260 @@ def test_a_stream_wider_than_a_row_raises():
     tables = kv._resident
     assert tables.block_table.width == 2
     writes = resident_mod.ResidentWrites({"kv": resident_mod.ResidentStream("main", reads=False)})
-    with pytest.raises(ValueError, match="fit a block table row"):
-        tables.row(9, [1, 2, 3], 1, [0] * planner.narrow_cols, writes)
-    plan = SimpleNamespace(
-        repeats=1, slots=torch.tensor([1]).numpy(), rids=(7,), taken=set(), writes=writes, crossed={}, moved=set(),
-    )
-    tables.host_len[1], tables.host_cols[1] = 8, 2
-    with pytest.raises(ValueError, match="fit a block table row"):
-        tables.stage_step(plan, lambda rid: 8, lambda rid: [1, 2, 3], planner.rewrite)
-    assert not plan.writes.cells
+    plan = SimpleNamespace(repeats=1, slots=torch.tensor([1]).numpy(), rids=(7,), writes=writes, crossed={})
+    # a row holding none of its columns, which takes them as a run, and one holding both, which takes a cell
+    for held in (0, 2):
+        tables.host_len[1], tables.host_cols[1], tables.cols_of[1] = 8, held, tables._label("main")
+        with pytest.raises(ValueError, match="fit a block table row"):
+            tables.stage_step(plan, lambda rid: [1, 2, 3], None)
+    assert not plan.writes.cells and not plan.writes.rows
+
+
+def test_a_row_moving_to_another_stream_of_its_request_takes_its_pages_at_an_equal_length():
+    """Two walks appending to streams of different labels of one pool: a row that held one stream moves to the other
+    at the length the first had reached, with room for its next token, and takes the other's pages, where its
+    columns would pass for them; on that stream after, it takes no more than a step's."""
+    kv = _kv(max_seq_len=64, max_num_pages=64)
+    planner = ResidentPlanner("n", {WALK}, {"kv": kv}, CPU, max_bs=1)
+    tables = kv._resident
+    pages = {"a": [5, 6], "b": [9, 10]}
+    for label, stored, want in (("a", 3, [5]), ("b", 4, [9, 10]), ("b", 5, [])):
+        plan = _staged(tables, planner, label, stored, pages[label])
+        assert _staged_pages(plan) == want, label
+        tables.advance(plan)
+
+
+def _staged(tables, planner, label, stored, pages):
+    """A one-row step of a pool's tables alone on ``label`` at ``stored``, its row compared and its columns staged."""
+    writes = resident_mod.ResidentWrites({"kv": resident_mod.ResidentStream(label, reads=False)})
+    slots = torch.tensor([1]).numpy()
+    tables.rows(torch.tensor([stored]).numpy(), slots, torch.zeros(1, planner.narrow_cols).long().numpy(), writes)
+    # what the planner's comparison leaves in the length cell's copy
+    tables.host_len[1] = stored
+    plan = SimpleNamespace(repeats=1, slots=slots, rids=(7,), writes=writes, crossed={})
+    tables.stage_step(plan, lambda rid: pages, None)
+    return plan
+
+
+def _staged_pages(plan) -> list[int]:
+    return plan.writes.values + [page for _, _, run in plan.writes.rows for page in run]
+
+
+@pytest.mark.parametrize("change", ["forgotten", "planned_ahead"])
+def test_a_commit_adds_columns_only_to_a_row_still_on_its_stream(change):
+    """A step that crosses a page holds its new column from its commit on, unless the row's columns changed between
+    its plan and its commit: a post-fork in the pool's commit, which runs before the planner's, forgot them, or the
+    next step, planned ahead of this commit and then dropped, put the row on another stream. The row's next plan
+    stages all of its stream's pages again, which it would take to be held."""
+    kv = _kv(max_seq_len=64, max_num_pages=64)
+    planner = ResidentPlanner("n", {WALK}, {"kv": kv}, CPU, max_bs=1)
+    tables = kv._resident
+    pages = {"a": [5, 6], "b": [9, 10]}
+    step = _staged(tables, planner, "a", 4, pages["a"])
+    assert _staged_pages(step) == [5, 6]
+    if change == "forgotten":
+        tables._forget(1)
+        label = "a"
+    else:
+        _staged(tables, planner, "b", 4, pages["b"])
+        label = "b"
+    tables.advance(step)
+    assert _staged_pages(_staged(tables, planner, label, 5, pages[label])) == pages[label]
+
+
+# each walk's streams, label by resource key: KV pools kv and kv2, positions over kv, a recurrent pool
+_WALKS = {
+    "k": {"kv": "main"},
+    "kr": {"kv": "main", "rope": "main"},
+    "d": {"kv": "decode"},
+    "k1": {"kv": "main", "pool": "one"},
+    "k2": {"kv2": "main", "pool": "two"},
+    # a verify step's block of `_BLOCK` on kv, of which the row keeps one, its correction held past the next plan
+    "v": {"kv": "main"},
+    # the same block on kv and positions, captured on the second slot of v's bucket
+    "vr": {"kv": "main", "rope": "main"},
+    # reads kv's stream, appending nothing
+    "r": {"kv": "main"},
+    # appends to kv reading kv2's stream, as a decoder reads its context; reads kv2's alone
+    "kc": {"kv": "main", "kv2": "main"},
+    "c": {"kv2": "main"},
+    # host-planned steps of one token on kv or kv2 alone, of none on kv, or of one on kv that positions don't take
+    "+k": {"kv": "main"},
+    "+k2": {"kv2": "main"},
+    "+r": {"kv": "main"},
+    "+kr0": {"kv": "main", "rope": "main"},
+}
+_BLOCK = 4
+_SPAN_OF = {"v": _BLOCK, "vr": _BLOCK, "r": 0, "c": 0, "+r": 0}
+# a walk's streams it reads beside others it appends to
+_READS = {"kc": {"kv2"}}
+# a walk captured on another bucket's slot
+_BUCKET_OF = {"vr": ("v", 1)}
+_STEP_OF = {"kv": KVStep, "kv2": KVStep, "pool": RecurrentStep, "rope": PositionStep}
+
+
+class _CountedLookups(dict):
+    """A planner's map of the stream set each row ran last, counting the rows it is asked about."""
+
+    asked = 0
+
+    def get(self, key, default=None):
+        self.asked += 1
+        return super().get(key, default)
+
+
+class _HeldCorrection:
+    """A verify step's correction of a request's ``main`` stream that isn't due by the next plan."""
+
+    label = "main"
+
+    def __init__(self, rid: int, delta: int):
+        self.rids, self._delta = (rid,), delta
+
+    def due(self) -> bool:
+        return False
+
+    def delta(self, rid: int) -> int:
+        return self._delta
+
+
+@pytest.mark.parametrize("walks", [
+    # positions join a row the KV pool wrote, then go stale while it advances alone
+    ("k", "kr", "k", "kr"),
+    # the recurrent pool changes streams as a second KV pool joins
+    ("k1", "k2", "k1"),
+    # another stream of the first pool, the second pool, then positions
+    ("d", "d", "k2", "kr"),
+    # a host step moves kv without positions, kv and not positions on a step of both, or kv2 while kv's correction is
+    # held, as a resident step of kv2's does
+    ("kr", "+k", "kr"),
+    ("kr", "+kr0", "kr"),
+    ("v", "+k2", "v"), ("v", "k2", "v"),
+    # a host step moves kv, a step reading kv2 alone runs, then the step appending to kv
+    ("kc", "+k", "c", "kc"),
+    # positions would join a row whose kv correction is held, on another bucket or another slot of the verify step's
+    # ("!": refused, the plan or the capture). A node whose captures declare a verify step's streams beside others
+    # plans no verify step ahead (`ahead_refusal`). Its correction applies at the next admit on that pool.
+    # A walk on kv2 alone can run while kv still holds the correction.
+    ("v", "!kr"),
+    ("v", "!vr"),
+    # a step that only reads leaves the row as it is, resident or host-planned ("=": the step's plan writes nothing the
+    # row holds, only the pages its token crosses into)
+    ("kr", "r=", "kr="),
+    ("kr", "+r", "kr="),
+    # the last batch again, on one of two sets, nothing touched since (".": its plan asks about no row)
+    ("k", "kr", "kr."),
+], ids="-".join)
+def test_a_request_switching_walks_reads_each_streams_own_state(walks):
+    """One request's resident steps on walks over different resources, and streams of them, and host steps between
+    them: each resident step reads what the host holds for its own streams (KV lengths and pages, positions, recurrent
+    slots) once every correction applies, whatever the steps before it wrote, and a resource it doesn't declare isn't
+    advanced."""
+    res = _resources()
+    kv2 = res["kv2"] = _kv(64, 64)
+    kv2._cg_max_seq_len = 64
+    res["pool"] = RecurrentStatePool(device=CPU, config=RecurrentStateConfig(
+        num_layers=1, max_slots=9, labels=("main", "one", "two"),
+        blocks={"state": RecurrentBlockConfig(shape=(2,), dtype=torch.float32)},
+    ))
+    keys = ("kv", "kv2", "pool", "rope")
+    planner = ResidentPlanner("n", set(_WALKS), {key: res[key] for key in keys}, CPU, max_bs=1, max_span=_BLOCK)
+    _ingest(res, 1)
+    kv2.ingest_request(1, KVReqConfig())
+    _host_step(res, [1], [5])
+    for kv, label in ((res["kv"], "decode"), (kv2, "main")):
+        prompt = KVStep(segments=(Segment(1, label, 5),))
+        ctx = StepContext(request_ids=(1,), graph_walk="prefill", slot=0, capture=False)
+        assert kv.admit(prompt, ctx).ok
+        kv.plan(prompt, ctx)
+        kv.commit(prompt, ctx)
+    # each KV stream's length once every correction applies, which the device's length cell holds
+    truth = {("kv", "main"): 5, ("kv", "decode"): 5, ("kv2", "main"): 5}
+
+    def plan(steps, ctx):
+        for key, step in steps.items():
+            if key.startswith("kv"):
+                ctx.plan_results[key] = res[key].plan(step, ctx)
+            else:
+                res[key].plan(step, ctx)
+
+    for code in walks:
+        walk = code.strip("!=.")
+        streams, span = _WALKS[walk], _SPAN_OF.get(walk, 1)
+        steps = {}
+        for key, label in streams.items():
+            n = 0 if key in _READS.get(walk, ()) else span
+            held = {"advance": (0,)} if key == "rope" and walk == "+kr0" else {}
+            steps[key] = _STEP_OF[key](segments=(Segment(1, label, n),), **held)
+            if key in ("kv", "kv2"):
+                truth[key, label] += min(n, 1)
+        step = SubmoduleStep(steps=steps)
+        if walk.startswith("+"):
+            ctx = StepContext(request_ids=(1,), graph_walk=walk, slot=0, capture=False)
+            for key, resource_step in steps.items():
+                assert res[key].admit(resource_step, ctx).ok
+            plan(steps, ctx)
+            for key, resource_step in steps.items():
+                res[key].commit(resource_step, ctx)
+            planner.commit(step, ctx)
+            continue
+        on, cg = _BUCKET_OF.get(walk, (walk, 0))
+        bucket = BucketKey(on, 1, max(span, 1))
+        lease = SlotLease(slot=cg, bucket=bucket)
+        ctx = StepContext(request_ids=(1,), graph_walk=on, slot=cg, capture=False, slot_lease=lease)
+        ctx.set_padded_rids((1,))
+        for key, resource_step in steps.items():
+            if key != "rope":
+                assert res[key].admit(resource_step, ctx).ok
+        plan(steps, StepContext(request_ids=(1,), graph_walk=on, slot=cg, capture=True, slot_lease=lease))
+        if code.startswith("!"):
+            with pytest.raises(ValueError, match="hold verify corrections|an earlier slot of it"):
+                planner.capture_step(bucket, cg, step)
+                ctx.resident = planner
+                planner.plan(step, ctx)
+            assert (planner.ahead_refusal() is None) == (on == "v"), walk
+            return
+        captured = planner.capture_step(bucket, cg, step)
+        ctx.resident = planner
+        planner._row_set = lookups = _CountedLookups(planner._row_set)
+        planner.plan(step, ctx)
+        writes = ctx.resident_plan.writes
+        if code.endswith("="):
+            stride = planner._stride
+            assert not writes.rows and all(cell % stride >= planner.narrow_cols for cell in writes.cells), code
+        if code.endswith("."):
+            assert not lookups.asked, code
+        plan(steps, ctx)
+        planner.flush(ctx.resident_plan)
+        with planner.recording(captured):
+            if span > 1:
+                res["kv"].resident_settle(torch.tensor([1]))
+            if "rope" in streams:
+                rope = res["rope"]
+                if isinstance(rope, LongRopeManager):
+                    both = rope._static_pos_ids[CGSlotKey(bucket=bucket, slot=cg, label="main#longrope")]
+                    position = int(both.view(2, 1)[0, 0])
+                else:
+                    position = int(rope._static_pos_ids[CGSlotKey(bucket=bucket, slot=cg, label="main")][0])
+                assert position == rope.position(1, "main"), walk
+            if "pool" in streams:
+                pool, label = res["pool"], streams["pool"]
+                addressed = pool._cg_addressing[CGSlotKey(bucket=bucket, slot=cg, label=label)].slot_indices[0]
+                assert int(addressed) == pool._slots[1][label].index, walk
+        if span > 1:
+            # the handles first, as the engine commits them: the correction is held before the pool's commit
+            res["kv"].defer_correct_len(_HeldCorrection(1, 1 - span))
+        for key, resource_step in steps.items():
+            res[key].commit(resource_step, ctx)
+        planner.commit(step, ctx)
+        slot = planner.slot_of(1)
+        for key in ("kv", "kv2"):
+            if key in streams:
+                tables, stream = res[key]._resident, res[key]._streams[1][streams[key]]
+                n = stream.stored_len
+                assert int(tables.kv_len.view[slot, 0]) == truth[key, streams[key]], walk
+                assert int(tables.host_len[slot]) == n, walk
+                assert tables.block_table.view[slot, : -(-n // PAGE)].tolist() == stream.page_indices, walk
 
 
 # ---- what a raise in the plan leaves ----
@@ -1292,12 +1671,15 @@ def test_a_raise_in_the_preplan_gives_its_reservation_back(monkeypatch, raiser):
     free = kv._arena.num_free
     kv.assert_pages_conserved()
 
-    # exec re-drives it and takes the crossing page itself
-    s = _captured_step(res, planner, [1], slot=1, bs=1)
-    assert len(stream.page_indices) == 2 and kv._arena.num_free == free - 1
-    assert s.pages[0] == stream.page_indices[1]
+    # exec re-drives it on the same capture and takes a crossing page itself, another than the one given back, which
+    # a stage left behind would address
+    given_back = kv._arena.acquire(1)
+    s = _captured_step(res, planner, [1], slot=0, bs=1)
+    assert len(stream.page_indices) == 2 and kv._arena.num_free == free - 2
+    assert s.pages[0] == stream.page_indices[1] != given_back[0]
     _assert_step_read_its_streams(res, s, [1])
     _assert_row(planner, res, 1)
+    kv._arena.release(given_back)
     kv.assert_pages_conserved()
 
 
@@ -1305,19 +1687,19 @@ def test_a_plan_that_raises_leaves_its_rows_to_the_next_step(monkeypatch):
     live, ref, planner = _setup({1: 3, 2: 5})
     del ref
     kv = live["kv"]
-    real = kv.resident_row
+    real = kv.resident_rows
 
-    def boom(rid, slot, row, writes):
-        if rid == 2:
+    def boom(rids, slots, rows, writes):
+        if 2 in rids:
             raise ValueError("a row that can't be written")
-        real(rid, slot, row, writes)
+        real(rids, slots, rows, writes)
 
-    monkeypatch.setattr(kv, "resident_row", boom)
+    monkeypatch.setattr(kv, "resident_rows", boom)
     s = _captured_step(live, planner, [1, 2], slot=0, bs=2, run=False)
     with pytest.raises(ValueError, match="can't be written"):
         planner.plan(s.step, s.ctx)
-    assert planner._stale == {1, 2}
-    monkeypatch.setattr(kv, "resident_row", real)
+    assert planner._touched == {1, 2}
+    monkeypatch.setattr(kv, "resident_rows", real)
     _replay(live, planner, s)
     _assert_row(planner, live, 1)
     _assert_row(planner, live, 2)
@@ -1435,7 +1817,7 @@ def test_a_refused_admit_offloads_a_victim_and_its_reload_is_written_whole():
     worker.pipeline._handle_admit_failure(batch, _refused(batch, outcome.reason, outcome.failed_resource))
     assert worker.pushed == [[1, 2]] and list(worker.admission.held_until) == [3]
     assert engine.residency("n", 3) is Residency.ON_HOST
-    assert planner.slot_of(3) is None and 3 not in planner._stale
+    assert planner.slot_of(3) is None and 3 not in planner._touched
 
     # the retry runs on the victim's pages
     s = _captured_step(live, planner, [1, 2], slot=0, bs=2)
@@ -1448,7 +1830,7 @@ def test_a_refused_admit_offloads_a_victim_and_its_reload_is_written_whole():
     assert engine.reload_request("n", 3)
     assert planner.slot_of(3) is None
     s = _captured_step(live, planner, [3], slot=0, bs=1)
-    assert s.ctx.resident_plan.taken == {3}
+    assert s.ctx.resident_plan.synced == {3}
     stream = kv._streams[3]["main"]
     assert stream.stored_len == 13
     assert kv._resident.host_len[planner.slot_of(3)] == stream.stored_len
@@ -1531,16 +1913,16 @@ def test_an_offload_another_node_causes_gives_the_slot_up():
     planner.release(2)
     assert engine.reload_request("n", 3)
     s = _captured_step(live, planner, [3], slot=0, bs=1)
-    assert s.ctx.resident_plan.taken == {3}
+    assert s.ctx.resident_plan.synced == {3}
     assert kv._resident.host_len[planner.slot_of(3)] == kv._streams[3]["main"].stored_len
     _assert_step_read_its_streams(live, s, [3])
     _assert_row(planner, live, 3)
 
 
-def test_a_host_step_of_another_node_over_a_held_row_marks_it():
+def test_a_host_step_of_another_node_over_a_held_row_touches_it():
     """A node sharing the resident node's pool, without a planner, runs a host
-    step: over a row the planner holds it marks the row as the node's own host
-    step would; over other rows nothing."""
+    step: a row the planner holds it touches as the node's own host step would;
+    other rows nothing."""
     live, ref, planner = _setup({1: 9, 2: 9})
     del ref
     _captured_step(live, planner, [1, 2], slot=0, bs=2)
@@ -1548,11 +1930,11 @@ def test_a_host_step_of_another_node_over_a_held_row_marks_it():
     _ingest(live, 3)
     other, ctx = _host_step(live, [3], [5])
     planner.note_foreign_step(other, ctx)
-    assert planner._commits == commits and not planner._moved and not planner._stale
+    assert planner._commits == commits and not planner._touched
     step, ctx = _host_step(live, [1, 2], [1, 4])
     planner.note_foreign_step(step, ctx)
     assert planner._commits == commits
-    assert planner._moved == {1} and planner._stale == {2}
+    assert planner._touched == {1, 2}
 
 
 def test_a_follower_replaying_an_offload_gives_the_slot_up_too():
@@ -1566,6 +1948,436 @@ def test_a_follower_replaying_an_offload_gives_the_slot_up_too():
     delta.add(MoveKind.OFFLOAD, "1", node="n")
     assert engine.apply_resident_delta(delta, Rebuilds({}, {}))
     assert planner.slot_of(1) is None
+
+
+# ---- histories against the host ----
+
+# a history's walks: "a" on kv, positions, the recurrent pool and the sampler, "d" on kv's other stream, "r" reading kv
+# alone, "v" a verify block on kv and positions, "p" the recurrent pool alone
+_HISTORY = {"a": {**_WALKS["kr"], "pool": "main", "sampler": "main"}, "d": {**_WALKS["d"], "attn": "decode"},
+            "r": _WALKS["r"], "v": _WALKS["vr"], "p": {"pool": "main"}}
+# each node's walks, the first the one its pre-plans and failures run, and the commits a verify step's counts take to
+# land: a node verifying beside other walks verifies synchronously (`ResidentPlanner.ahead_refusal`)
+_NODES = {"decode": ("adrp", 1), "verify": ("v", 2), "sync": ("vp", 1), "pool": ("p", 1)}
+
+
+@dataclasses.dataclass
+class _Pending:
+    due: int
+    tails: dict[int, int]
+    replay: bool
+
+
+class _History:
+    """One node's steps over requests 1, 2 and 3 as the engine drives them, each replay checked against the host's
+    state of every cell its walk reads (`_NODES`). An op (`run`) is a walk or an action, then its rows' handles in
+    batch order and an argument: ``v31:24`` verifies 3 and 1, keeping two entries of 3's block and four of 1's."""
+
+    def __init__(self, mode: str, max_bs: int = 3):
+        from mstar.engine.resources.runner import StepRunner
+
+        res = _resources(max_num_pages=128)
+        self.kv, self.rope, self.pool = res["kv"], res["rope"], res["pool"]
+        if mode == "pool":
+            res = {"pool": self.pool}
+        elif mode == "decode":
+            self.sampler = res["sampler"] = SamplerResource(vocab_size=64, enable_repetition_penalty=True, device=CPU)
+            # d's attention reads the resident tables, so kv plans nothing for it on the host
+            res["attn"] = _Attention(reads_tables=True)
+        walks, self.lag = _NODES[mode]
+        self.walk = walks[0]
+        self.planner = ResidentPlanner("n", set(walks), res, CPU, max_bs=max_bs, max_span=_BLOCK if "v" in walks else 1)
+        if mode == "decode":
+            self.sampler.build_accelerator_graph_buffers([SimpleNamespace(slot=i) for i in range(2)], max_bs=3,
+                                                         max_seq_len=1)
+        self.res, self.mode, self.runner = res, mode, StepRunner(res)
+        self.clock, self.replays, self.captures = _Clock(), 0, {}
+        self.pending = {"kv": [], "rope": []} if mode != "pool" else {}
+        for rid, n in ((1, 6), (2, 3), (3, 8)):
+            self.ingest(rid, n)
+
+    def ingest(self, rid: int, n: int) -> None:
+        if self.mode == "pool":
+            self.pool.ingest_request(rid, None)
+            return
+        _ingest(self.res, rid)
+        step, ctx = _host_step(self.res, [rid], [n])
+        self.planner.commit(step, ctx)
+        self.admitted(step.steps)
+        self.clock.commits += 1
+        if self.mode == "decode":
+            self.seed(rid, 41 + rid)
+            if rid != 1:
+                # request 1's first d step makes its stream
+                self.host_kv(rid, 3, "decode")
+
+    def host_kv(self, rid: int, span: int, label: str = "main", forks: tuple = ()) -> None:
+        ctx = StepContext((rid,), "+k", 0, False)
+        step = SubmoduleStep({"kv": KVStep(segments=(Segment(rid, label, span),), post_forks=forks)}, _ctx=ctx)
+        assert self.runner.admit(step).ok
+        self.runner.plan(step)
+        self.runner.commit(step)
+        self.planner.commit(step, ctx)
+        self.admitted(step.steps)
+        self.clock.commits += 1
+
+    def replace(self, rid: int, n: int) -> None:
+        """Tear the request down, as the worker does a failed one, and bring its handle back with a prompt of ``n``."""
+        self.runner.remove_request(rid)
+        self.planner.release(rid)
+        for owner in self.pending:
+            self.forget(owner, rid)
+        self.ingest(rid, n)
+
+    def seed(self, rid: int, seed: int) -> None:
+        """The request's sampling config, from its ingest: one again replaces it (`Sampler.set_config`)."""
+        self.sampler.ingest_request(rid, _cfg(seed))
+        assert not self.sampler._cg_buffers.ingraph_scatter or self.sampler.reserve(rid, "n", "a", None) is None
+
+    def hold(self, kept: dict[int, int], *, replay: bool) -> None:
+        """A verify step's correction, held by the pool and positions as its commit holds it, then counted."""
+        counts = _Counts(self.clock, self.lag, kept)
+        self.kv.defer_correct_len(counts)
+        self.rope.defer_correct_len(counts)
+        for pending in self.pending.values():
+            pending.append(_Pending(self.clock.commits + self.lag, {r: _BLOCK - k for r, k in kept.items()}, replay))
+
+    def admitted(self, steps) -> None:
+        """Only an admitting owner applies its due tails, including those of rows outside this batch."""
+        for owner in self.pending.keys() & steps.keys():
+            self.pending[owner] = [p for p in self.pending[owner] if p.due > self.clock.commits]
+
+    def forget(self, owner, rid) -> None:
+        for p in self.pending[owner]:
+            p.tails.pop(rid, None)
+        self.pending[owner] = [p for p in self.pending[owner] if p.tails]
+
+    def rejected(self, owner, rid) -> int:
+        return sum(p.tails.get(rid, 0) for p in self.pending[owner])
+
+    def check(self, step, captured, committed: bool = False, store: torch.Tensor | None = None) -> None:
+        """Each cell the walk reads against the host, less each verify block's entries whose counts haven't landed."""
+        rows = (self.planner.store if store is None else store).view(self.planner.max_slots, -1).numpy()
+        for i, rid in enumerate(step.ctx.request_ids):
+            assert int(captured.slots[i]) == self.planner.slot_of(rid), rid
+            row, read = rows[int(captured.slots[i])], {}
+            if "kv" in step.steps:
+                seg, tables = step.steps["kv"].segments[i], self.kv._resident
+                stream = self.kv._streams[rid][seg.label]
+                length = stream.stored_len - self.rejected("kv", rid)
+                read["length"] = int(row[tables.kv_len.col]), length
+                # admit reserved the whole block, its tail too
+                cols, at = -(-(stream.stored_len + (0 if committed else seg.span)) // PAGE), tables.block_table.col
+                read["pages"] = row[at:at + cols].tolist(), list(stream.page_indices[:cols])
+                if "rope" in step.steps:
+                    rope = self.rope
+                    delta = rope._counters[rid].get(seg.label, 0) - self.rejected("rope", rid) - length
+                    read["position delta"] = int(row[rope._resident_delta.col]), delta
+                    if isinstance(rope, LongRopeManager):
+                        delta += (rid in rope._long_rids) * rope._max_seq_len
+                        read["table delta"] = int(row[rope._resident_table_delta.col]), delta
+            if "pool" in step.steps:
+                read["recurrent"] = int(row[self.pool._resident_table.col]), self.pool._slots[rid]["main"].index
+            if "sampler" in step.steps:
+                cfg, cells = self.sampler._sampler._sampling_config[rid], self.sampler._cells
+                for field, table in zip(cells.fields, cells._tables, strict=True):
+                    value = getattr(cfg, "repetition_penalty" if field.name == "rep_penalty" else field.name)
+                    read[field.name] = int(row[table.col]), int(
+                        np.float32(value).view(np.int32) if field.dtype == torch.float32 else value)
+                index = cells.gather_view(captured.bucket, captured.slot)
+                read["sampler index"] = int(index[i]), self.sampler._cg_buffers.slot_of(rid)
+            for cell, (device, host) in read.items():
+                assert device == host, f"row {rid} {cell}: the device reads {device}, the host holds {host}"
+
+    def build(self, walk: str, rids: tuple[int, ...], pre: bool = False):
+        span = _SPAN_OF.get(walk, 1)
+        bucket = BucketKey(walk, len(rids), len(rids) * max(1, span))
+        lease = SlotLease(slot=self.replays % 2, bucket=bucket)
+        ctx = StepContext(rids, walk, lease.slot, False, is_preplan=pre, slot_lease=lease)
+        ctx.set_padded_rids(rids)
+        # set with the lease, ahead of the admit (`Engine.reserve_replay_slot`)
+        ctx.resident = self.planner
+        kinds = {**_STEP_OF, "sampler": SamplerStep, "attn": KVStep}
+        steps = {key: kinds[key](segments=tuple(Segment(r, label, span) for r in rids))
+                 for key, label in _HISTORY[walk].items()}
+        step = SubmoduleStep(steps, _ctx=ctx)
+        if (bucket, lease.slot) not in self.captures:
+            # a capture's first plan, on the host, builds its static buffers
+            first = StepContext(rids, walk, lease.slot, True, slot_lease=lease)
+            for key, part in steps.items():
+                first.plan_results[key] = self.res[key].plan(part, first)
+            self.captures[bucket, lease.slot] = self.planner.capture_step(bucket, lease.slot, step)
+        captured = self.captures[bucket, lease.slot]
+        assert (self.runner.pre_admit(step) if pre else self.runner.admit(step)).ok
+        self.admitted(steps)
+        self.planner.plan(step, ctx)
+        if pre:
+            self.runner.pre_plan(step)
+            self.check_unlaunched(step, captured)
+        return step, captured
+
+    def check_unlaunched(self, step, captured) -> None:
+        """What a plan would read were it launched now, the store left as it is: so one never launched is checked
+        before anything after it could repair it."""
+        image = self.planner.store.clone()
+        rows = image.view(self.planner.max_slots, -1)
+        for slot, col, values in step.ctx.resident_plan.writes.rows:
+            rows[slot, col:col + len(values)] = torch.tensor(values)
+        resident_mod.scatter_cells(image, captured.buffers.cells)
+        self.check(step, captured, store=image)
+
+    def claim(self, rid: int) -> None:
+        # Checking for a drop applies this row's due KV correction. Positions wait for their own admit.
+        self.kv.check_drop(rid, 0)
+        self.forget("kv", rid)
+
+    def claim_during_advance(self, step) -> None:
+        """Schedule the claim just after NumPy gathers the old length, or after the write if the lock excludes it."""
+        planner, rid = self.planner, step.ctx.request_ids[0]
+        claim = self.claim
+        gathered = False
+
+        class Mirror(np.ndarray):
+            def __getitem__(self, key):
+                nonlocal gathered
+                old = super().__getitem__(key)
+                if key is step.ctx.resident_plan.slots:
+                    gathered = True
+                    if not planner._lock.locked():
+                        claim(rid)
+                return old
+
+        with mock.patch.object(planner, "_mirror", planner._mirror.view(Mirror)):
+            planner.commit(step, step.ctx)
+        assert gathered
+        if rid in self.kv._deferred.rids():
+            self.claim(rid)
+        slot = planner.slot_of(rid)
+        assert self.kv._resident.host_len[slot] == self.kv._streams[rid]["main"].stored_len
+
+    def replay(self, walk: str, rids: tuple[int, ...], action: str = "", arg: str = ""):
+        pre = action in ("drop", "promote", "change", "promoted_fail")
+        streams = [(rid, label) for rid, labels in self.kv._streams.items() for label in labels]
+        step, captured = self.build(walk, rids, pre)
+        ctx = step.ctx
+        if action == "drop":
+            self.runner.clear_preplan()
+            # the streams its pre-admit made go, and no other
+            assert [(rid, label) for rid, labels in self.kv._streams.items() for label in labels] == streams
+            return
+        if pre:
+            if action == "change":
+                self.seed(rids[0], int(arg))
+            ctx.is_preplan = False
+            assert self.runner.admit(step).ok
+            self.planner.plan(step, ctx)
+        self.runner.plan(step)
+        if action in ("fail", "promoted_fail"):
+            # the step raises before its replay, and the engine fails its plan (`Engine._fail_resident`)
+            self.check_unlaunched(step, captured)
+            self.planner.fail(ctx.resident_plan)
+            return step
+        self.planner.flush(ctx.resident_plan)
+        with self.planner.recording(captured):
+            self.check(step, captured)
+            if walk == "v":
+                kept = dict(zip(rids, map(int, arg or str(_BLOCK) * len(rids)), strict=True))
+                self.kv.resident_settle(torch.tensor(list(kept.values())))
+        if action == "late":
+            self.planner.fail(ctx.resident_plan)
+            return step
+        if walk == "v":
+            self.hold(kept, replay=True)
+        self.replays += 1
+        if "kv" in step.steps:
+            self.clock.commits += 1
+        self.runner.commit(step)
+        if action == "claim":
+            if arg:
+                self.claim_during_advance(step)
+                self.check(step, captured, committed=True)
+                return
+            self.claim(rids[0])
+        self.check(step, captured, committed=True)
+        if action == "ahead":
+            # the other stream's pre-plan before this crossing commits, thrown away
+            self.build("d", rids, pre=True)
+        self.planner.commit(step, ctx)
+        if action == "ahead":
+            self.runner.clear_preplan()
+
+    def run(self, code: str) -> None:
+        op, _, arg = code.partition(":")
+        name = op.rstrip("0123456789")
+        rids = tuple(map(int, op[len(name):]))
+        rid = rids[0] if rids else None
+        kv = self.kv
+        if name == "counts":
+            # every correction held applies, as a refused admit's way out does
+            kv.apply_held_corrections()
+            self.rope.apply_held_corrections()
+            for pending in self.pending.values():
+                pending.clear()
+        elif name in _HISTORY:
+            self.replay(name, rids, arg=arg)
+        elif name in ("drop", "promote", "change", "claim"):
+            # a pre-plan thrown away, promoted (of walk ``arg``, or the node's), or promoted after the request's seed
+            # changed; or a verify step a drop's check runs into (`replay`)
+            self.replay(arg if arg in _HISTORY else self.walk, rids, name, arg)
+        elif name == "ahead":
+            self.replay("r", rids, name)
+        elif name in ("fail", "late", "promoted_fail", "new"):
+            # a step that raises before its replay, after it, or after its promotion, then its teardown and a new
+            # request of a prompt of ``arg``; without one the request stays, the step's admit given back
+            step = self.replay(self.walk, rids, name) if name != "new" else None
+            if arg:
+                self.replace(rid, int(arg))
+            else:
+                self.runner.rollback_admit(step)
+        elif name in ("raise", "clear"):
+            # a pre-plan whose copy of the scatter's cells raises, which the engine drops, then its step inline
+            real = self.planner._stager.copy_
+
+            class ScatterCopyError(RuntimeError):
+                pass
+
+            def copy_(dst, values, **kwargs):
+                if dst.dim() == 2:
+                    if name == "clear":
+                        assert not values.any(), "expected a clear of the previous scatter"
+                    raise ScatterCopyError
+                return real(dst, values, **kwargs)
+
+            # Random plans can skip a clean buffer. The clear history must attempt its empty copy.
+            failure = pytest.raises(ScatterCopyError) if name == "clear" else contextlib.suppress(ScatterCopyError)
+            with mock.patch.object(self.planner._stager, "copy_", copy_), failure:
+                self.build(self.walk, rids, pre=True)
+            self.runner.clear_preplan()
+            self.replay(self.walk, rids, arg=arg)
+        elif name in ("host", "foreign", "zero", "eager"):
+            # a host-planned step of a token, here or on another node, one that moves no position, or a verify block
+            # keeping ``arg`` entries
+            span = _BLOCK if name == "eager" else 1
+            step, ctx = _host_step(self.res, rids, [span] * len(rids), advance=(0,) if name == "zero" else None)
+            (self.planner.note_foreign_step if name == "foreign" else self.planner.commit)(step, ctx)
+            self.admitted(step.steps)
+            if name == "eager":
+                self.hold(dict(zip(rids, map(int, arg), strict=True)), replay=False)
+            self.clock.commits += 1
+        elif name in ("+k", "fork"):
+            # a host step of a token on kv, or one forking its stream onto the other, pages and length
+            self.host_kv(rid, 1, forks=(("main", "decode"),) if name == "fork" else ())
+        elif name == "seed":
+            self.seed(rid, int(arg))
+        elif name == "prefix":
+            self.rope.apply_cached_prefix(rid, "n", "a", None, SimpleNamespace(label="main", position=int(arg)))
+        elif name == "retrieve":
+            assert self.rope.admit_retrieve(rid, "n", "a", SimpleNamespace(counters={"main": int(arg)})).ok
+        else:
+            # a cached prefix's pages adopted by a stream that has written nothing
+            assert name == "adopt" and not kv._streams[rid]["main"].stored_len, code
+            kv._adopt(rid, kv._streams[rid]["main"], [kv._arena.acquire(1)], PAGE)
+        for owner, pending in self.pending.items():
+            held = self.res[owner]._deferred._held
+            assert list(held.values()) == [set(p.tails) for p in pending], (code, owner)
+        if self.pending:
+            for rid, slot in self.planner._slot_of.items():
+                expected = sum(p.replay and rid in p.tails for p in self.pending["kv"])
+                assert kv._resident.awaiting[slot] == expected, (code, rid)
+
+
+def test_an_eager_verify_larger_than_the_slot_cache_leaves_room_for_recurrent_steps():
+    run = _History("sync", max_bs=1)
+    run.ingest(4, 5)
+    for code in ("eager1234:1234", "p1", "p2", "p3", "p4", "v1:2"):
+        run.run(code)
+        _slot_ledger(run.planner)
+    # Request 1's prompt plus the entries kept by the eager block and the replay.
+    slot = run.planner.slot_of(1)
+    assert int(run.kv._resident.kv_len.view[slot, 0]) == 6 + 1 + 2
+    assert int(run.rope._resident_delta.view[slot, 0]) == 0
+
+
+@pytest.mark.parametrize("history", [
+    # an abandoned plan's cells are unknown, and an eager correction leaves them so
+    ("drop1", "eager1:1", "a1"),
+    # a request ends before its verify correction applies, a prompt of the length its copy holds taking the slot
+    ("v1:1", "new1:10", "v1:1"),
+    # a step raises before its replay, after it, or after its promotion, its request kept or torn down and the next
+    # tenant taking the slot once a plan lets it cool
+    ("fail1", "a1"), ("late1", "a1"), ("promoted_fail1:6", "a2", "a1"),
+    # a host-planned verify block's correction, which the device never saw, then the next tenant or another stream
+    ("a1", "eager1:1", "counts", "new1:4", "a1"), ("a2", "eager2:3", "d2"),
+    # the seed changes between a pre-plan and its promotion
+    ("change1:99",),
+    # host writers on a row with a slot: a cached prefix's positions, a retrieve's, the pages an empty stream adopts
+    ("a1", "prefix1:12", "a1"), ("a1", "retrieve1:12", "a1"), ("new1:0", "r1", "adopt1", "r1"),
+    # a pool-only node's abandoned pre-plan, whose retry takes the recurrent slot request 1 gave back
+    ("p1", "drop2", "new1:0", "p2"),
+    # a stream a promoted pre-plan made on a capture kv plans nothing for, then another step's abandoned pre-plan that
+    # admits nothing on kv
+    ("drop1:d",), ("d2", "d2", "promote1:d", "drop2:p", "d1"),
+    # a host write's cells scattered on a capture, then a copy clearing them raises and the step runs inline on it
+    ("a1", "+k1", "a1", "clear1"),
+    # a node verifying synchronously: a walk not on kv while a correction is due, of a row with a slot and of one that
+    # never had one, and a drop's check between the pool's commit and the planner's applying one
+    ("sync", "v1:2", "p1", "eager2:3", "p2", "v1:3"), ("sync", "claim1:1", "claim1", "eager1:1", "v1:1"),
+], ids="-".join)
+@pytest.mark.filterwarnings("error::RuntimeWarning")
+def test_a_history_reads_what_the_host_holds(history):
+    first = history[0].partition(":")[0].rstrip("0123456789")
+    run = _History(first if first in _NODES else {"p": "pool", "v": "verify"}.get(first, "decode"))
+    for code in history[first in _NODES:]:
+        run.run(code)
+
+
+# each kind of node's ops, a decode node's with the lifecycle probes every other history: {r} is a handle, {b} a batch
+# it leads, and {e} the length a prompt of {m}, a decode and a block keeping {k} leave
+_OPS = {
+    "decode": ("a{b}", "a{b}", "a{b}", "d{b}", "r{b}", "p{b}", "promote{b}", "promote{b}:d", "drop{b}", "drop{r}:p",
+               "ahead{r}", "ahead{r} d{r}", "host{r}", "+k{r}", "zero{r}", "foreign{r}", "seed{r}:{s}",
+               "a{b} seed{r}:{s} a{b}", "fork{r}", "new{r}:{t}", "raise{b}"),
+    "probes": ("eager{r}:{k}", "new{r}:{m} a{r} eager{r}:{k} counts new{r}:{e} a{r}", "fail{r}", "fail{r}:{t}",
+               "late{r}", "late{r}:{t}", "promoted_fail{r}:{t}", "change{r}:{s}", "prefix{r}:{p}", "retrieve{r}:{p}",
+               "new{r}:0 r{r} adopt{r}"),
+    "verify": ("v{b}:{kept}",) * 4 + ("counts", "counts fork{r}", "new{r}:{v}", "drop{b}", "promote{b}:{kept}",
+                                       "raise{b}"),
+    "sync": ("v{b}:{kept}",) * 3 + ("p{b}", "eager{r}:{k}", "claim{r}", "drop{b}", "promote{b}:{kept}", "fail{r}",
+                                     "promoted_fail{r}", "new{r}:{v}"),
+    "pool": ("p{r}", "p{r}", "drop{r}", "new{r}:0"),
+}
+
+
+def _histories(rng: random.Random, n: int):
+    for trial in range(n):
+        mode = ("decode", "verify", "decode", "pool", "sync")[trial % 5]
+        ops = _OPS[mode] + (_OPS["probes"] if trial % 5 == 2 else ())
+        history, rid = [], rng.choice("123")
+        for _ in range(20):
+            if rng.random() < 0.55:
+                rid = rng.choice("123")
+            batch = rid + "".join(rng.sample("123".replace(rid, ""), rng.choice((0, 0, 1, 2))))
+            m, k = rng.randint(_BLOCK, 12), rng.randint(1, _BLOCK)
+            history += rng.choice(ops).format(
+                r=rid, b=batch, s=rng.randrange(100, 1000), t=rng.choice(((6, 3, 8)[int(rid) - 1], rng.randint(1, 12))),
+                k=k, p=rng.randint(10, 30), m=m, e=m + 1 + k - _BLOCK, v=rng.randint(4, 16),
+                kept="".join(str(rng.randint(1, _BLOCK)) for _ in batch),
+            ).split()
+        yield mode, history
+
+
+@pytest.mark.parametrize("seed", [7, 42, 1210, 1212])
+@pytest.mark.filterwarnings("error::RuntimeWarning")
+def test_random_histories_read_what_the_host_holds(seed):
+    """32 histories a seed, or RESIDENT_SEQUENCES_PER_SEED."""
+    n = int(os.environ.get("RESIDENT_SEQUENCES_PER_SEED", "32"))
+    for trial, (mode, history) in enumerate(_histories(random.Random(seed), n)):
+        run = _History(mode)
+        for i, code in enumerate(history):
+            try:
+                run.run(code)
+            except Exception as exc:
+                raise AssertionError(f"seed {seed}, history {trial} ({mode}): {history[:i + 1]}: {exc!r}") from None
 
 
 # ---- two KV pools on a node ----
@@ -1714,8 +2526,10 @@ def test_a_self_attention_pool_and_a_context_pool_run_through_captured_steps():
         assert a.lens == {"kv": before + [0], "ctx": contexts + [0]}
         # the padding row
         assert (a.kv_pages[3], a.kv_offsets[3], a.positions[3]) == (SINK_PAGE, 0, 0)
-        assert set(a.plan.crossed) <= {"kv"}
-        crossed += "kv" in a.plan.crossed
+        if t:
+            # past the first step, which writes every column of its new rows
+            assert set(a.plan.crossed) <= {"kv"}
+            crossed += "kv" in a.plan.crossed
         for rid in rids:
             _assert_pool_row(planner, live, "kv", rid)
             _assert_pool_row(planner, live, "ctx", rid)
@@ -1745,19 +2559,24 @@ def test_a_crossing_on_the_appending_pool_writes_its_table_alone():
     _assert_pool_row(planner, live, "ctx", 1)
 
 
-def test_a_stale_row_is_rewritten_whole_with_both_spans():
+def test_a_row_the_host_knows_nothing_of_comes_back_from_the_streams_with_both_spans():
     live, ref, planner = _decoder_setup({1: (3, 9), 2: (6, 13)})
     del ref
     for t in range(3):
         _decoder_step(live, planner, [1, 2], slot=t % 2, bs=2)
     slot = planner.slot_of(2)
     kv, ctx = live["kv"]._resident, live["ctx"]._resident
-    # whatever the device row held, a stale row comes back from the streams
+    # what a plan that never ran leaves: the device row holds anything, the host knows none of its narrow cells,
+    # and each pool forgets its columns
     planner.store.view(planner.max_slots, planner._stride)[slot].fill_(77)
-    planner.mark_stale(2)
+    planner._mirror[slot] = resident_mod._UNKNOWN
+    kv.forget(2)
+    ctx.forget(2)
     s = _decoder_step(live, planner, [1, 2], slot=1, bs=2)
     runs = [(col, len(cells)) for row_slot, col, cells in s.plan.writes.rows if row_slot == slot]
-    assert runs == [(0, 3 + 9 // PAGE + 1), (ctx.block_table.col, 4)]
+    assert runs == [(kv.block_table.col, 9 // PAGE + 1), (ctx.block_table.col, 4)]
+    stride = planner._stride
+    assert sorted(cell - slot * stride for cell in s.plan.writes.cells if cell // stride == slot) == [0, 1, 2]
     assert kv.block_table.col == 3
     _assert_pool_row(planner, live, "kv", 2)
     _assert_pool_row(planner, live, "ctx", 2)
@@ -1765,10 +2584,9 @@ def test_a_stale_row_is_rewritten_whole_with_both_spans():
     _assert_pool_row(planner, live, "kv", 1)
 
 
-def test_a_context_moved_by_a_host_step_is_rewritten_and_an_unmoved_one_is_not():
-    """A host step that ran a row one token leaves it to the next resident step
-    to refresh; the context pool compares its own stream, which nothing but a
-    host step moves, and rewrites the row only if it changed."""
+def test_a_host_step_leaves_the_next_plan_the_cells_it_changed():
+    """A host step that ran each row one token on the streams it appends to, reading the context, and grew one row's
+    context: the next plan compares both rows, and writes each length that moved and the grown context's new page."""
     live, ref, planner = _decoder_setup({1: (3, 9), 2: (6, 13)})
     del ref
     for t in range(2):
@@ -1776,9 +2594,16 @@ def test_a_context_moved_by_a_host_step_is_rewritten_and_an_unmoved_one_is_not()
     # one token on each self stream; request 2's context grows by a page's worth, 1's doesn't
     step, ctx = _decoder_host_step(live, [1, 2], [1, 1], [0, 5], walk="mixed")
     planner.commit(step, ctx)
-    assert planner._moved == {1, 2}
+    assert planner._touched == {1, 2}
     s = _decoder_step(live, planner, [1, 2], slot=0, bs=2)
-    assert s.plan.taken == {2}
+    assert s.plan.synced == {1, 2} and not s.plan.writes.rows
+    kv, ctx = live["kv"]._resident, live["ctx"]._resident
+    one, two = planner.slot_of(1), planner.slot_of(2)
+    # and the step's own crossing: request 2's token, its tenth, goes to its third page
+    assert sorted(s.plan.writes.cells) == sorted([
+        kv.kv_len.cell(one), kv.kv_len.cell(two), ctx.kv_len.cell(two), ctx.block_table.cell(two, 4),
+        kv.block_table.cell(two, 2),
+    ])
     assert s.lens["ctx"] == [9, 18]
     for rid in (1, 2):
         _assert_pool_row(planner, live, "kv", rid)
@@ -1795,7 +2620,7 @@ def test_a_context_the_step_only_reads_never_advances():
     assert int(ctx.kv_len.view[slot, 0]) == int(ctx.host_len[slot]) == 7
     assert int(ctx.host_cols[slot]) == 2
     assert s.captured.streams["ctx"].reads and not s.captured.streams["kv"].reads
-    assert "ctx" in s.captured.block_tables and "kv" in s.captured.block_tables
+    assert "ctx" in s.captured.group_tables and "kv" in s.captured.group_tables
 
 
 @pytest.mark.parametrize("positions", ["kv", "ctx"])
@@ -1810,7 +2635,8 @@ def test_positions_follow_the_pool_their_config_names(positions):
         for key in ("kv", "ctx"):
             assert getattr(a, f"{key}_pages")[:2] == getattr(b, f"{key}_pages")[:2]
             assert getattr(a, f"{key}_offsets")[:2] == getattr(b, f"{key}_offsets")[:2]
-    assert planner.buffers(BucketKey(WALK, 4, 4), 0).cells.shape == (2, 2 * 4 * 2)
+    # four rows, each with its three narrow cells and a new column of each pool
+    assert planner.buffers(BucketKey(WALK, 4, 4), 0).cells.shape == (2, 4 * (3 + 2 * 1))
 
 
 def test_positions_over_a_pool_the_step_only_reads_refuse_at_capture():
@@ -1831,7 +2657,25 @@ def test_capture_takes_a_label_for_each_resource():
     captured = planner.capture_step(BucketKey(WALK, 1, 1), 0, step)
     streams = {key: (s.label, s.reads) for key, s in captured.streams.items()}
     assert streams == {"kv": ("self", False), "ctx": ("context", True), "rope": ("self", False)}
-    assert planner._streams[BucketKey(WALK, 1, 1)] is captured.streams
+    assert planner._set_of[BucketKey(WALK, 1, 1)].streams is captured.streams
+
+
+def test_capture_refuses_independently_verifying_kv_pools():
+    # At width one, A1 B2 C3 or A1 B2 followed by an abandoned recurrent pre-plan for 3 would pin all
+    # three slots before the recurrent step for 4. Both histories must be refused at their first split.
+    res = {key: _pool(key) for key in "abc"}
+    res["p"] = _resources()["pool"]
+    planner = ResidentPlanner("n", set(res), res, CPU, max_bs=1, max_span=_BLOCK)
+
+    def capture(walk, pools):
+        step = SubmoduleStep({key: KVStep() for key in pools}, [Segment(1, "main", _BLOCK)])
+        planner.capture_step(BucketKey(walk, 1, _BLOCK), 0, step)
+
+    capture("a", "a")
+    planner.capture_step(BucketKey("p", 1, 1), 0, SubmoduleStep({"p": RecurrentStep()}, [Segment(3, "main", 1)]))
+    for walk, pools in (("b", "b"), ("c", "c"), ("b", "ab")):
+        with pytest.raises(ValueError, match="same KV pools"):
+            capture(walk, pools)
 
 
 def test_capture_refuses_two_labels_on_one_resource():
@@ -1866,7 +2710,7 @@ def _fmha_manager(pool: str, wrapper):
     from mstar.engine.resources.attn.flashinfer import FlashInferManager
 
     manager = FlashInferManager.__new__(FlashInferManager)
-    manager._kv_cache_name, manager._hide_last = pool, 0
+    manager._kv_cache_name, manager._hide_last, manager._block_fmha = pool, 0, False
     manager._cg_plan_states = {CGSlotKey(bucket=BucketKey(WALK, 2, 2), slot=0, label="main"): wrapper}
     return manager
 
@@ -1949,9 +2793,9 @@ class _Attention(StubResource):
 def test_a_bucket_is_host_plan_free_only_when_every_attention_reads_the_tables(attentions, free):
     resources = {f"attn{i}": _Attention(reads) for i, reads in enumerate(attentions)}
     planner = ResidentPlanner("n", {WALK}, resources, CPU, max_bs=2)
-    step = SubmoduleStep(steps={}, segments=[Segment(1, "main", 1)])
+    step = SubmoduleStep(steps=dict.fromkeys(resources, KVStep()), segments=[Segment(1, "main", 1)])
     planner.gather(planner.capture_step(BucketKey(WALK, 1, 1), 0, step))
-    assert (BucketKey(WALK, 1, 1) in planner.host_plan_free) is free
+    assert ((BucketKey(WALK, 1, 1), 0) in planner.host_plan_free) is free
 
 
 def test_cross_attention_over_its_own_context_pool_runs_on_the_planner():
@@ -1967,9 +2811,10 @@ def test_cross_attention_over_its_own_context_pool_runs_on_the_planner():
     streams = {"kv": SimpleNamespace(label="main")}
     step = SimpleNamespace(
         reads_tables=False, host_planned=False, bucket="b", slot=0, streams=streams, lengths_only=set(),
+        host_pages=set(),
     )
     FlashInferCrossManager.resident_gather(manager, step)
-    assert step.host_planned and not step.reads_tables and not step.lengths_only
+    assert step.host_planned and not step.reads_tables and not step.lengths_only and step.host_pages == {"ctx"}
 
 
 # ---- refusals ----
@@ -2092,18 +2937,58 @@ def test_the_mla_layout_refuses():
     assert planner is None and "MLA" in why
 
 
-def test_a_sliding_window_pool_refuses():
+def _sliding_window_pool() -> KVManager:
     cfg = PagedKVConfig(num_layers=3, num_kv_heads=1, head_dim=8, max_seq_len=512, max_num_pages=64, page_size=8)
     resolve_spec_dependencies([
         KVSpec(resource_key="kv", nodes={"n"}, config=cfg),
         AttentionSpec(resource_key="local", nodes={"n"}, config=AttentionConfig("kv", sliding_window=6, layers=(1, 2))),
         AttentionSpec(resource_key="full", nodes={"n"}, config=AttentionConfig("kv")),
     ])
-    kv = KVManager(
+    return KVManager(
         cfg=cfg, name="kv", joint_comm_group=None, transfer_engine_info=None, device=CPU, dtype=torch.float32,
     )
+
+
+@pytest.mark.parametrize("behind", ["released", "too_far"])
+def test_a_window_ring_a_host_planned_step_left_behind_takes_the_windows_pages_from_its_first(behind):
+    """A row whose first group is current and whose window ring a host-planned step left behind (a larger first-group
+    page holds what crossed several window pages): its ring ends before the window's first page, though no more new
+    pages than a step stages, or short of more than that. Its ring takes the window's pages from the first, not from
+    the page its ring ends at, the window's page before the first being none the stream holds."""
+    kv = _sliding_window_pool()
+    # a verify step's span: a step stages two new pages of a ring, so a ring one page behind the window's first is
+    # no more than a step stages
+    ResidentPlanner("n", {WALK}, {"kv": kv}, CPU, max_bs=4, max_span=4)
+    tables, (group,) = kv._resident, kv._resident.windows
+    slot, n, page, ring = 1, 40, group.page_size, group.ring
+    last = -(-(n + 1) // page)
+    first, start = (last - 1, last - 2) if behind == "released" else (last - 3, last - 3)
+    assert (start < first) != (last - start > group.new_cols)
+    held = list(range(100, 100 + ring))
+    tables.host_len[slot], tables.host_cols[slot] = n, n // tables.page_size + 1
+    tables.host_label[slot] = tables.cols_of[slot] = tables._label("main")
+    group.host_end[slot] = start
+    writes = resident_mod.ResidentWrites({"kv": resident_mod.ResidentStream("main", reads=False)})
+    plan = SimpleNamespace(repeats=1, slots=torch.tensor([slot]).numpy(), rids=(7,), writes=writes, crossed={})
+    tables.stage_step(plan, lambda rid: list(range(last)), lambda rid, g: (first * page, held))
+    ring_cells = {}
+    for row_slot, col, cells in writes.rows:
+        for c, value in enumerate(cells, col - group.table.col):
+            if row_slot == slot and 0 <= c < ring:
+                ring_cells[c] = value
+    for cell, value in zip(writes.cells, writes.values, strict=True):
+        if 0 <= (c := cell - group.table.cell(slot)) < ring:
+            ring_cells[c] = value
+    assert ring_cells == {p % ring: held[p - first] for p in range(first, last)}
+
+
+def test_a_window_group_keeping_a_prefix_refuses():
+    kv = _sliding_window_pool()
+    full, window = kv._groups
+    prefixed = dataclasses.replace(window.retention, protected_prefix=4)
+    kv._groups = (full, dataclasses.replace(window, retention=prefixed))
     planner, why = _build({"kv": kv})
-    assert planner is None and "sliding-window" in why
+    assert planner is None and "keeps a prefix" in why
 
 
 def test_block_positions_refuse():
@@ -2140,8 +3025,15 @@ def test_flashinfer_refuses_a_sliding_window():
 
     manager = FlashInferManager.__new__(FlashInferManager)
     manager._window_left, manager._hide_last, manager._verify_span, manager._verify_fa3 = 5, 0, 1, False
+    manager._block_fmha, manager._group_idx = False, 0
     assert "sliding window" in manager.resident_refusal()
     manager._window_left = -1
+    assert manager.resident_refusal() is None
+    # a group past the first, whose pages its host-planned paths don't gather
+    manager._group_idx = 1
+    assert "past the first" in manager.resident_refusal()
+    # a draft block's window reads its group's ring on trtllm-gen (`FmhaBlockWrapper`)
+    manager._window_left, manager._verify_span, manager._block_fmha = 5, 8, True
     assert manager.resident_refusal() is None
 
 
@@ -2169,10 +3061,10 @@ def test_a_resident_walk_is_one_token_a_row_in_one_stream():
     _, _, planner = _setup({})
     two = [Segment(1, "main", 2)]
     with pytest.raises(ValueError, match="one token per row"):
-        planner.capture_step(BucketKey(WALK, 1, 2), 0, SubmoduleStep(steps={}, segments=two))
+        planner.capture_step(BucketKey(WALK, 1, 2), 0, SubmoduleStep(steps={"kv": KVStep()}, segments=two))
     labels = [Segment(1, "a", 1), Segment(1, "b", 1)]
     with pytest.raises(ValueError, match="one token per row"):
-        planner.capture_step(BucketKey(WALK, 2, 2), 0, SubmoduleStep(steps={}, segments=labels))
+        planner.capture_step(BucketKey(WALK, 2, 2), 0, SubmoduleStep(steps={"kv": KVStep()}, segments=labels))
 
 
 # ---- the engine ----
@@ -2238,14 +3130,14 @@ def test_a_node_with_no_resident_walk_is_left_alone(caplog):
     assert not caplog.text
 
 
-def test_an_eager_step_marks_its_rows():
+def test_an_eager_step_touches_its_rows():
     live, ref, planner = _setup({1: 3})
     del ref
     _captured_step(live, planner, [1], slot=0, bs=1)
     step, ctx = _host_step(live, [1], [1], walk="decode")
     planner.commit(step, ctx)
-    assert 1 in planner._moved
-    assert _captured_step(live, planner, [1], slot=1, bs=1).ctx.resident_plan.moved == {1}
+    assert 1 in planner._touched
+    assert _captured_step(live, planner, [1], slot=1, bs=1).ctx.resident_plan.synced == {1}
     _assert_row(planner, live, 1)
 
 
@@ -2354,7 +3246,7 @@ def test_cross_attention_schedules_a_context_once_per_lengths():
     wrapper = SimpleNamespace(plan_schedule=lambda indptr, lens: planned.append(lens.tolist()))
     cross._wrapper_for = lambda *args, **kwargs: ("key", wrapper)
     lease = SimpleNamespace(bucket="bucket", slot=0)
-    resident = SimpleNamespace(lengths_only={("bucket", "ctx")})
+    resident = SimpleNamespace(lengths_only={("bucket", 0, "ctx")})
     streams = {"kv": SimpleNamespace(label="main")}
 
     def plan(lens):
@@ -2383,9 +3275,9 @@ def test_a_cross_attention_without_a_query_pool_plans_on_the_host():
 
     manager = FlashInferCrossManager.__new__(FlashInferCrossManager)
     manager._query_kv_cache_name, manager._kv_cache_name, manager._cg_plan_states = None, "ctx", {}
-    step = SimpleNamespace(streams={}, host_planned=False, bucket=None, slot=0, lengths_only=set())
+    step = SimpleNamespace(streams={}, host_planned=False, bucket=None, slot=0, lengths_only=set(), host_pages=set())
     manager.resident_gather(step)
-    assert step.host_planned and not step.lengths_only
+    assert step.host_planned and not step.lengths_only and step.host_pages == {"ctx"}
 
 
 def test_a_walk_repeats_only_if_every_captured_wrapper_says_it_sees_each_replays_lengths():

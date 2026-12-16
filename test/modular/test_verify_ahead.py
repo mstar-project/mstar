@@ -26,16 +26,19 @@ NODE, WALK = "LLM", "decode"
 
 
 def _engine(reads=True, resident=True, hosted=(), capped=True, ahead=True, dropped=(), inputs=("text_inputs",),
-            peer=True, peer_wired=True, optional=False, serial=False):
+            peer=True, peer_wired=True, optional=False, serial=False, beside=None):
     """The engine state `_plan_verify_ahead` reads, for one verify node whose verify walk is ``WALK``, whose captures
     of ``dropped`` (walk, batch size) pairs failed, whose steps take ``inputs`` off the node's last step, whose
     lockstep instance has a ``peer`` rank that can (or can't) plan ahead and whose looped-back rows get (or miss,
     ``peer_wired``) their routed reads, whose verify ahead is ``optional`` (``draft.mode: auto``), and which runs
-    tensor parallel without TP async scheduling where ``serial``. Its runtime's ``held`` lists the nodes it was told to
-    hold synchronous."""
+    tensor parallel without TP async scheduling where ``serial``. Its planner refuses to plan ahead with the reason
+    ``beside`` (`ResidentPlanner.ahead_refusal`). Its runtime's ``held`` lists the nodes it was told to hold
+    synchronous."""
     kv = _StubKV()
     run = RewindRun(_handle(kv=kv), kv)
-    planner = SimpleNamespace(walks=frozenset({WALK}), host_planned=lambda walk: list(hosted)) if resident else None
+    planner = SimpleNamespace(
+        walks=frozenset({WALK}), host_planned=lambda walk: list(hosted), ahead_refusal=lambda: beside,
+    ) if resident else None
     mgmt = SimpleNamespace(
         submodule=SimpleNamespace(reads_loopback=lambda walk: reads and walk == WALK,
                                   device_loopback=SimpleNamespace(signal="text_inputs"),
@@ -82,6 +85,8 @@ REFUSALS = [
     (dict(reads=False), "don't read their anchor off the device"),
     (dict(resident=False), "doesn't run on resident tables"),
     (dict(hosted=("bucket-8",)), r"captures \['bucket-8'\] still plan a resource on the host"),
+    # a row moving between a verify step's streams and others' would need its length before the counts land
+    (dict(beside="its resident captures declare the stream sets"), "its resident captures declare the stream sets"),
     (dict(capped=False), "a batch past its captures runs eager"),
     # every rank refuses with it, rather than set the lag and wait in a collective for the rank that raised
     (dict(peer=False), "another rank of its lockstep instance can't"),

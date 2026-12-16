@@ -124,6 +124,9 @@ Counter. Draft tokens those verify steps accepted, counted before a stop ID or t
 `mstar_spec_verify_rows_total{model_name, component}` <br />
 Counter. Rows of those verify steps, one per request per step.
 
+`mstar_spec_accepted_per_position_total{model_name, component, position}` <br />
+Counter. Verify rows that accepted their draft at `position` (0 for the first draft, up to `k - 1`), and so every draft before it, counted before a stop ID or the token budget cuts the run. Divided by `mstar_spec_verify_rows_total`, it is the acceptance rate at each position; summed over positions, it is `mstar_spec_accepted_tokens_total`.
+
 `mstar_step_seconds{model_name, component, graph_walk}` <br />
 Histogram. Worker time per completed step, from handoff to the GPU thread or the previous completion, whichever is later, through postprocess. Overlapped work counts once.
 
@@ -131,10 +134,10 @@ Histogram. Worker time per completed step, from handoff to the GPU thread or the
 Histogram. Engine steps: rows the step's forward ran.
 
 `mstar_prefix_cache_query_tokens_total{model_name, component}` <br />
-Counter. Tokens looked up in the prefix cache, once per eligible request. In a tensor-parallel instance only the lead rank counts.
+Counter. Prompt tokens of the walks the prefix cache keys, counted once per walk a request runs, whatever its hit. A request that opted out (`prefix_cache: false`) isn't counted. In a tensor-parallel instance only the lead rank counts.
 
 `mstar_prefix_cache_hit_tokens_total{model_name, component}` <br />
-Counter. Tokens found in the KV prefix cache at lookup time. A recurrent-state snapshot can shorten the usable prefix afterwards.
+Counter. Of those, the tokens the request skipped: the prefix every cache and state pool on the component could restore, so a recurrent-state snapshot or a drafter's KV that holds less shortens it. Counted once per component, however many KV pools it has.
 
 `mstar_kv_preemptions_total{model_name, component}` <br />
 Counter. Requests selected for host offload or drop when pages are needed.

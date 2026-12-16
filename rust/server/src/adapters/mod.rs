@@ -312,11 +312,14 @@ pub trait OpenAIAdapter: Send + Sync {
         false
     }
 
-    /// The strings the chat route ends the reply at (`stop`); none for an
-    /// adapter that does not serve them.
+    /// The strings the chat route ends the reply at (`stop`, [`chat_stop_strings`]);
+    /// none for an adapter that does not serve them.
     fn stop_strings(&self, req: &ChatCompletionRequest) -> Result<Vec<String>, String> {
-        let _ = req;
-        Ok(Vec::new())
+        if self.serves_stop_strings() {
+            chat_stop_strings(req)
+        } else {
+            Ok(Vec::new())
+        }
     }
 
     /// A parser for a reply with structure inside its text (reasoning, tool
@@ -376,6 +379,7 @@ pub trait OpenAIAdapter: Send + Sync {
         let mut extra = std::mem::take(&mut req.extra);
         let (tool_calls, stop_strings) = (self.serves_tool_calls(), self.serves_stop_strings());
         refuse_unserved_chat(&req, &mut extra, tool_calls, stop_strings)?;
+        self.stop_strings(&req)?;
         req.extra = extra;
         self.chat_args(&req, upload_dir, allow_remote)
     }

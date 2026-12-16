@@ -108,6 +108,37 @@ class PagedIndptrs(NamedTuple):
                              "hidden its queries would see none")
         return self._cut(page_size, lens - hides, self.qo_indptr)
 
+    def per_query(self, page_size: int, window: int, rows: int | None = None) -> "PagedIndptrs":
+        """Each query as a row of its own, in step order, over its row's keys from the page holding the first of the
+        row's last ``window`` on, the pages before dropped. Every query then sits at its row's end, so a window counted
+        back from a query's position counts back from the row's end: a draft block's window, which its queries see
+        alike (`DraftBlock.window`). Then rows of no query, each over one key of the sink page, up to ``rows``: a
+        captured step's are its bucket's tokens, so it plans the same rows whatever layout a replay's rows take (none
+        past the queries by default). Raises ``ValueError`` on more queries than ``rows``."""
+        added = np.diff(self.qo_indptr.numpy())
+        queries = int(added.sum())
+        rows = queries if rows is None else rows
+        if queries > rows:
+            raise ValueError(f"a step of {queries} queries, more than the {rows} rows of one query the plan gives")
+        kvp = self.paged_kv_indptr.numpy().astype(np.int64)
+        lens, npages = self._lens(page_size), np.diff(kvp)
+        skip = np.where(lens > window, (lens - window) // page_size, 0)
+        # each query's pages, its row's from the window's first
+        count = np.repeat(npages - skip, added)
+        within = np.arange(count.sum()) - np.repeat(np.cumsum(count) - count, count)
+        indices = self.paged_kv_indices.numpy()[np.repeat(np.repeat(kvp[:-1] + skip, added), count) + within]
+        one = np.ones(rows - queries, dtype=np.int64)
+        return PagedIndptrs(
+            qo_indptr=torch.from_numpy(np.minimum(np.arange(rows + 1), queries).astype(np.int32)),
+            paged_kv_indptr=torch.from_numpy(np.concatenate([[0], np.cumsum(np.concatenate([count, one]))])
+                                             .astype(np.int32)),
+            paged_kv_indices=torch.from_numpy(np.concatenate([indices, one * SINK_PAGE]).astype(np.int32)),
+            paged_kv_last_page_len=torch.from_numpy(
+                np.concatenate([np.repeat(self.paged_kv_last_page_len.numpy(), added), one]).astype(np.int32)),
+            kv_lens=torch.from_numpy(np.concatenate([np.repeat(lens - skip * page_size, added), one])
+                                     .astype(np.int32)).as_subclass(HostLens),
+        )
+
     def _lens(self, page_size: int) -> np.ndarray:
         """Each row's KV length, from its pages."""
         npages = np.diff(self.paged_kv_indptr.numpy().astype(np.int64))

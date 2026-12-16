@@ -1,13 +1,20 @@
 model: "inkling2_mini"
-# bf16 weights are ~53 GB of an 80 GB GPU. The KV pool keeps every token of the 8 full-attention
-# visits and a 1024-token window of the 40 sliding ones; 320 pages of 128 tokens of every visit are
-# ~8 GB. Each request also holds its convolution states (~3.8 MB a slot).
-max_seq_len: 32768
+# Inkling 2 Mini at the model's whole 1,048,576-token context on one B300. A token costs 32 KiB of KV: the 8
+# full-attention visits (layers 5, 11 and 17 on each of the core's 3 passes, and 23) at 4 KiB each. The 40 sliding
+# visits keep ~1,100 tokens, ~190 MiB a request, and an 8192-token prefill chunk more (~1.5 GiB) while a prompt
+# fills. A 1M-token request so holds ~33.5 GiB. 9472 pages of 128 tokens of every visit are 222 GiB, 6 such
+# requests or ~52 of 128K, and leave ~20 GB of the GPU free after startup. Native NVFP4/MXFP8 routed experts keep
+# weights ~20 GB. Each request also holds a slot of convolution states, 8 KV heads x ring x 832 columns x 2 B x 48
+# visits, the ring 2^bit_length(drafts + kernel - 1) entries: 4 here, ~2.6 MB a slot, ~166 MB for the 65 slots.
+# 128 more slots, ~327 MB (312 MiB), keep prefix snapshots: the ring a prompt or reply leaves at a page boundary,
+# which a prefix hit there restores.
+max_seq_len: 1048576
 node_groups:
   - node_names: [LLM]
     ranks: [0]
 resources:
   kv_cache:
-    max_num_pages: 320
+    max_num_pages: 9472
   sconv:
     max_slots: 65
+    prefix_slots: 128

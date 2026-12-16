@@ -10,7 +10,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import replace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from mstar.engine.resources.admission import Admission, Refusal
 from mstar.engine.resources.base import (
@@ -28,6 +28,9 @@ from mstar.engine.resources.step import (
     SubmoduleStep,
 )
 from mstar.utils.profiler import phase_end, phase_start, range_pop, range_push
+
+if TYPE_CHECKING:
+    from mstar.engine.resources.resident import ResidentPlanner
 
 logger = logging.getLogger(__name__)
 
@@ -149,6 +152,13 @@ class StepRunner:
         self._staged: tuple | None = None
         # (step key, ready, step) of the last pre_admit whose stage is still up
         self._pre_admitted: tuple | None = None
+        # the resident planner of the step pre-planned, whose stage goes with the resources' (`clear_preplan`)
+        self._resident_stage: ResidentPlanner | None = None
+        # node -> (tokens of the keyed walks given a prefix, tokens that prefix skipped), cumulative: what
+        # `mstar_prefix_cache_{query,hit}_tokens_total` count (`apply_cached_prefix`)
+        self.prefix_tokens: dict[str, tuple[int, int]] = {}
+        # rid -> node -> the walk and prefix last counted there, so a step prepared again is not counted twice
+        self._prefix_counted: dict[str, dict[str, tuple]] = {}
 
     def resolve_cached_prefix(
         self, rid: str, node_name: str, graph_walk: str, inputs,
@@ -183,11 +193,26 @@ class StepRunner:
         self, rid: str, node_name: str, graph_walk: str,
         inputs, prefix: CachedPrefix | None,
     ) -> None:
-        """Give every resource the agreed prefix, with the untrimmed inputs."""
+        """Give every resource the agreed prefix, with the untrimmed inputs.
+
+        The node counts the walk's tokens as looked up and the prefix's as
+        skipped, once: the agreed prefix is what the step skips, after every
+        cap and a first chunk's decline. A scheduler's measure only resolves,
+        and a step prepared again applies the same prefix to the same walk.
+        """
         for key in self._sweep(self._node_order, self._order, node_name):
             self._resources[key].apply_cached_prefix(
                 rid, node_name, graph_walk, inputs, prefix,
             )
+        if prefix is None:
+            return
+        counted = self._prefix_counted.setdefault(rid, {})
+        walk = (graph_walk, inputs.input_seq_len, prefix)
+        if counted.get(node_name) != walk:
+            counted[node_name] = walk
+            queried, hit = self.prefix_tokens.get(node_name, (0, 0))
+            # one assignment, so a reader on another thread never sees half of it
+            self.prefix_tokens[node_name] = (queried + inputs.input_seq_len, hit + prefix.tokens)
 
     def lease_cached_prefix(
         self, rid: str, node_name: str, graph_walk: str,
@@ -389,6 +414,7 @@ class StepRunner:
             self._resources[key].ingest_capture_row(rid)
 
     def remove_request(self, rid: str) -> None:
+        self._prefix_counted.pop(rid, None)
         self._admission.remove_request(rid)
         for key in self._order:
             self._resources[key].remove_request(rid)
@@ -540,8 +566,9 @@ class StepRunner:
         return self._staged is not None
 
     def clear_preplan(self) -> None:
-        """Drop the staged pre-plan on every resource, and the record of it. The staged step won't run, so
-        what its pre-admit took goes back as a refused admit's does."""
+        """Drop the staged pre-plan on every resource and on its resident planner, and the record of it. The staged
+        step won't run, so what its pre-admit took goes back as a refused admit's does, and a retry plans afresh
+        instead of promoting rows that name it."""
         if self._pre_admitted is not None:
             step = self._pre_admitted[2]
             self._unwind(step, self._preplan_keys_for(step))
@@ -549,6 +576,9 @@ class StepRunner:
         self._pre_admitted = None
         for key in self._order:
             self._resources[key].clear_preplan()
+        planner, self._resident_stage = self._resident_stage, None
+        if planner is not None:
+            planner.drop_stage()
 
     def _settle_repeats(self, step: SubmoduleStep) -> None:
         """Narrow the step's replays to what its resources allow, before any
@@ -635,25 +665,33 @@ class StepRunner:
         place plan in `step.ctx.plan_results` before next plan runs
         again could possibly move that into `plan` itself"""
         self._drop_stale_preplan(step)
-        if not step.ctx.is_preplan:
-            # the resources promote their staged share below (or plan afresh
-            # if nothing was staged): either way nothing stays staged
-            self._staged = None
-            self._pre_admitted = None
         results = step.ctx.plan_results
         results.clear()
         step.ctx.plan_phase = phase
-        for key in self._keys_for(step):
-            if self._nvtx:
-                range_push(f"{phase}.{key}")
-            t0 = phase_start()
-            try:
-                results[key] = self._resources[key].plan(step.get(key), step.ctx)
-            finally:
-                if t0 is not None:
-                    phase_end(f"{phase}.{key}", t0)
+        try:
+            for key in self._keys_for(step):
                 if self._nvtx:
-                    range_pop()
+                    range_push(f"{phase}.{key}")
+                t0 = phase_start()
+                try:
+                    results[key] = self._resources[key].plan(step.get(key), step.ctx)
+                finally:
+                    if t0 is not None:
+                        phase_end(f"{phase}.{key}", t0)
+                    if self._nvtx:
+                        range_pop()
+        except BaseException:
+            if not step.ctx.is_preplan and self._staged is not None:
+                # a promotion stopped partway: the resources it didn't reach still hold the stage, which the next
+                # step they plan would take as its own
+                self.clear_preplan()
+            raise
+        if not step.ctx.is_preplan:
+            # every resource promoted its staged share (or planned afresh if nothing was staged), and the planner its
+            # own: nothing stays staged
+            self._staged = None
+            self._pre_admitted = None
+            self._resident_stage = None
         return results
 
     def pre_admit(self, step: SubmoduleStep) -> FullAdmitOutcome:
@@ -693,6 +731,8 @@ class StepRunner:
             ready = ready and outcome.ready
         # with a copy of the context, since the batch can drop rows from its own before the stage is thrown away
         self._pre_admitted = (self._step_key(step), ready, replace(step, _ctx=replace(step.ctx)))
+        # the planner stages the step's rows next (`Engine._pre_plan_for_batch`), and its stage goes with this one
+        self._resident_stage = step.ctx.resident
         return FULL_ADMIT_OK if ready else FULL_ADMIT_NOT_READY
 
     def pre_plan(self, step: SubmoduleStep) -> dict[str, Any]:

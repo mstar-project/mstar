@@ -9,6 +9,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field, fields
 from typing import TYPE_CHECKING
 
+import numpy as np
 import torch
 
 from mstar.engine.resources.base import (
@@ -251,6 +252,8 @@ class RopeManager(PositionManager):
         # twice.
         self._deferred = HeldCorrections()
         self._lock = threading.Lock()
+        # the node's planner once bound (`bind_resident`), which a counter moved outside a step must reach
+        self._resident_store: "ResidentPlanner | None" = None
 
         self._static_pos_ids: dict[CGSlotKey, torch.Tensor] = {}
         # Host side of the same addressing, keyed the same way; see
@@ -377,6 +380,12 @@ class RopeManager(PositionManager):
         counters = self._counters.setdefault(rid, {})
         if prefix.position > counters.get(prefix.label, 0):
             counters[prefix.label] = prefix.position
+            self._touch_resident(rid)
+
+    def _touch_resident(self, rid: str) -> None:
+        """A counter moved outside the request's steps: its resident row, if it holds one, is compared again."""
+        if self._resident_store is not None:
+            self._resident_store.touch(rid)
 
     def publish(self, request_id: str) -> "PublishedPositionInfo | None":
         counters = self._counters.get(request_id)
@@ -414,9 +423,13 @@ class RopeManager(PositionManager):
         if published is None:
             return ADMIT_OK
         counters = self._counters.setdefault(rid, {})
+        moved = False
         for label, position in published.counters.items():
             if position > counters.get(label, 0):
                 counters[label] = position
+                moved = True
+        if moved:
+            self._touch_resident(rid)
         return ADMIT_OK
 
     @property
@@ -561,10 +574,12 @@ class RopeManager(PositionManager):
         self._resident_key = key
         self._resident_delta = planner.table()
 
-    def resident_row(self, rid: int, slot: int, row: list[int], writes: "ResidentWrites") -> None:
-        # the KV pool binds ahead of this, its dependent, and sets its length first
+    def resident_rows(self, rids: Sequence[int], slots: np.ndarray, rows: np.ndarray, writes: "ResidentWrites") -> None:
+        # the KV pool binds ahead of this, its dependent, and sets its lengths first
         label = writes.streams[self._resident_key].label
-        row[self._resident_delta.col] = self.position(rid, label) - writes.kv_len[self._kv_cache_name]
+        position = self.position
+        at = np.fromiter((position(rid, label) for rid in rids), dtype=np.int64, count=len(rids))
+        rows[:, self._resident_delta.col] = at - writes.kv_len[self._kv_cache_name]
 
     def resident_gather(self, step: "CapturedResidentStep") -> None:
         key = CGSlotKey(bucket=step.bucket, slot=step.slot, label=self._resident_label(step))
@@ -1006,10 +1021,11 @@ class LongRopeManager(RopeManager):
         super().bind_resident(planner, key)
         self._resident_table_delta = planner.table()
 
-    def resident_row(self, rid: int, slot: int, row: list[int], writes: "ResidentWrites") -> None:
-        super().resident_row(rid, slot, row, writes)
-        half = self._max_seq_len if rid in self._long_rids else 0
-        row[self._resident_table_delta.col] = row[self._resident_delta.col] + half
+    def resident_rows(self, rids: Sequence[int], slots: np.ndarray, rows: np.ndarray, writes: "ResidentWrites") -> None:
+        super().resident_rows(rids, slots, rows, writes)
+        long = self._long_rids
+        half = np.fromiter((rid in long for rid in rids), dtype=np.int64, count=len(rids)) * self._max_seq_len
+        rows[:, self._resident_table_delta.col] = rows[:, self._resident_delta.col] + half
 
     def resident_gather(self, step: "CapturedResidentStep") -> None:
         # the two rows of the buffer `_stage_rows` plans into, which the capture reads

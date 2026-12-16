@@ -378,6 +378,12 @@ class Resource(ResidentHooks, ABC):
         position this resource can keep state at (`Engine.chunk_alignment`). 1 cuts anywhere."""
         return 1
 
+    def aligns_chunks(self, rid: str) -> bool:
+        """Whether ``rid``'s cut chunks take `chunk_alignment`: False for a request whose
+        state this resource keeps at no chunk end (`Engine.aligns_chunks`)."""
+        del rid
+        return True
+
     def apply_cached_prefix(
         self, rid: str, node_name: str, graph_walk: str,
         inputs: Any, prefix: CachedPrefix | None,

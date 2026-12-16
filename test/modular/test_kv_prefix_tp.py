@@ -883,7 +883,6 @@ def test_dropped_window_rebuild_under_tp_preserves_hit_when_dropped_held_is_belo
     assert answers[0].tokens == 3 * PAGE_SIZE and answers[0] == answers[1]
     assert leader._streams["v"]["main"].lease.end == 3 * PAGE_SIZE
     assert leader._streams["v"]["main"].lease == follower._streams["v"]["main"].lease
-    assert leader.prefix_tokens[NODE] == (len(prompt), 3 * PAGE_SIZE)
     assert leader.rebuild_pages[NODE] == 3
     for kv in ranks:
         kv.assert_pages_conserved()

@@ -13,6 +13,7 @@ from torch import nn
 
 from mstar.model.components.linear import FusedColumnLinear
 from mstar.model.inkling2.components.experts import Inkling2Experts
+from mstar.model.inkling2.components.language_model import MessageGates
 from mstar.model.inkling2.weight_loader import (
     EXPERT_RECIPES,
     QUANT_CONFIG,
@@ -43,8 +44,7 @@ def _discovered_experts(path, layers: int) -> list[Inkling2Experts]:
 class _Attn(nn.Module):
     def __init__(self):
         super().__init__()
-        self.query_proj = FusedColumnLinear(H, {"q": Q, "rel": REL, "sink": HEADS, "gate": Q})
-        self.kv_proj = FusedColumnLinear(H, {"k": KV, "v": KV})
+        self.qkv_proj = FusedColumnLinear(H, {"q": Q, "rel": REL, "gate": Q, "sink": HEADS, "k": KV, "v": KV})
 
 
 class _Layer(nn.Module):
@@ -52,6 +52,9 @@ class _Layer(nn.Module):
         super().__init__()
         self.attn = _Attn()
         self.experts = experts
+        self.gates = nn.ModuleDict({
+            "qkv": MessageGates(("q", "k", "v"), H, RANK), "mlp": MessageGates(("mlp",), H, RANK),
+        })
 
 
 class _Model(nn.Module):
@@ -122,6 +125,12 @@ def _checkpoint(tmp_path, drop: str | None = None):
     proj = {"wq_du": Q, "wr_du": REL, "attn_sink_proj": HEADS, "gate_attn": Q, "wk_dv": KV, "wv_dv": KV}
     tensors = {f"{PREFIX}attn.{name}.weight": torch.randn(rows, H) for name, rows in proj.items()}
     tensors |= _experts("mxfp8", 0, seed=1)
+    for controller in ("attn", "k", "v", "mlp"):
+        tensors |= {
+            f"{PREFIX}controllers.{controller}.down_weight": torch.randn(RANK, 2 * H),
+            f"{PREFIX}controllers.{controller}.forget_weight": torch.randn(H, RANK),
+            f"{PREFIX}controllers.{controller}.gain_weight": torch.randn(H, RANK),
+        }
     if drop:
         tensors.pop(f"{PREFIX}attn.{drop}.weight")
     # every other tensor in the second file: an expert's codes and its scales apart
@@ -146,18 +155,30 @@ def test_a_checkpoint_in_two_files_fills_the_fused_shards_and_the_experts(tmp_pa
     model = _Model(tmp_path)
     filled = load_inkling2_weights(model, tmp_path)
     attn = model.model.layers[0].attn
-    want_query = torch.cat([tensors[f"{PREFIX}attn.{n}.weight"] for n in ("wq_du", "wr_du", "attn_sink_proj",
-                                                                        "gate_attn")])
-    torch.testing.assert_close(attn.query_proj.weight.data, want_query)
-    want_kv = torch.cat([tensors[f"{PREFIX}attn.{n}.weight"] for n in ("wk_dv", "wv_dv")])
-    torch.testing.assert_close(attn.kv_proj.weight.data, want_kv)
+    want = torch.cat([tensors[f"{PREFIX}attn.{n}.weight"] for n in ("wq_du", "wr_du", "gate_attn", "attn_sink_proj",
+                                                                  "wk_dv", "wv_dv")])
+    torch.testing.assert_close(attn.qkv_proj.weight.data, want)
+    # the query, key and value controllers' weights stack stream by stream (attn feeds the query input), gain then
+    # forget, the MLP's in a gate of its own
+    qkv = model.model.layers[0].gates["qkv"]
+    streams = ("attn", "k", "v")
+    want_down = torch.cat([tensors[f"{PREFIX}controllers.{s}.down_weight"] for s in streams])
+    torch.testing.assert_close(qkv.down_proj.weight.data, want_down)
+    want_up = torch.cat([tensors[f"{PREFIX}controllers.{s}.{g}_weight"] for s in streams for g in ("gain", "forget")])
+    torch.testing.assert_close(qkv.up_proj.weight.data, want_up)
+    mlp = model.model.layers[0].gates["mlp"]
+    torch.testing.assert_close(mlp.down_proj.weight.data, tensors[f"{PREFIX}controllers.mlp.down_weight"])
     _assert_experts_are_the_checkpoints(model, tensors)
-    assert "model.layers.0.attn.query_proj.weight:sink" in filled
+    assert "model.layers.0.attn.qkv_proj.weight:sink" in filled
+    assert "model.layers.0.gates.qkv.down_proj.weight:k" in filled
+    assert "model.layers.0.gates.qkv.up_proj.weight:q.forget" in filled
+    assert "model.layers.0.gates.qkv.up_proj.weight:v.gain" in filled
+    assert "model.layers.0.gates.mlp.up_proj.weight:mlp.gain" in filled
 
 
 def test_a_missing_shard_is_an_error(tmp_path):
     _checkpoint(tmp_path, drop="attn_sink_proj")
-    with pytest.raises(ValueError, match="query_proj.weight:sink"):
+    with pytest.raises(ValueError, match="qkv_proj.weight:sink"):
         load_inkling2_weights(_Model(tmp_path), tmp_path)
 
 

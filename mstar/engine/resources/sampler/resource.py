@@ -1,7 +1,8 @@
 import logging
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict
 
+import numpy as np
 import torch
 
 from mstar.distributed.communication import JointGroups
@@ -512,8 +513,9 @@ class SamplerResource(Resource):
             planner.node, key, ", ".join(f.name for f in self._cells.fields),
         )
 
-    def resident_row(self, rid: int, slot: int, row: list[int], writes: ResidentWrites) -> None:
-        self._cells.row(rid, slot, self._cg_buffers.slot_of(rid), row)
+    def resident_rows(self, rids: Sequence[int], slots: np.ndarray, rows: np.ndarray, writes: ResidentWrites) -> None:
+        slot_of = self._cg_buffers.slot_of
+        self._cells.rows(rids, slots, [slot_of(rid) for rid in rids], rows)
 
     def resident_stage(self, plan: ResidentPlan) -> None:
         self._cells.stage(plan)

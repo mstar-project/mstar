@@ -31,7 +31,8 @@ from mstar.engine.resources.kv import manager as manager_mod
 from mstar.engine.resources.kv.config import KVReqConfig, KVStep, PrefixSpan, StreamLayout
 from mstar.engine.resources.kv.manager import KVManager, SpanCursor
 from mstar.engine.resources.position.config import PositionStep
-from mstar.engine.resources.step import Segment, SubmoduleStep
+from mstar.engine.resources.resident import ResidentPlanner
+from mstar.engine.resources.step import BucketKey, Segment, SlotLease, SubmoduleStep
 from mstar.model.base import KVLabel, LabelLayout, PrefixKeys, Span
 from mstar.model.submodule_base import ARNodeInputs
 
@@ -99,30 +100,31 @@ class _Node(_TextNode):
     """One request's cache and positions under a real runner, after an earlier
     request ran every walk of ``seeded`` and indexed what it filled."""
 
-    def __init__(self, seeded: list = PARTS, parts: list | None = None, decode: int = 0, window: int | None = None):
+    def __init__(self, seeded: list = PARTS, parts: list | KVReqConfig | None = None,
+                 decode: int = 0, window: int | None = None):
         super().__init__(window=window)
         self.kv.enable_prefix_cache(ROOT, {"main": KeyedWalks((TEXT_WALK, IMAGE_WALK), ("decode",))})
         self.runner.ingest_request("seed", {"kv": _config(seeded, decode=decode)})
         for walk, length in _walks(seeded):
             self.step("seed", length, walk)
-        self.runner.ingest_request(RID, {"kv": _config(parts or seeded)})
+        self.runner.ingest_request(RID, {"kv": parts if isinstance(parts, KVReqConfig) else _config(parts or seeded)})
 
-    def probe(self, walk: str, length: int):
+    def probe(self, walk: str, length: int, rid: str = RID):
         """The engine's probe: every resource answers, then takes the agreed prefix."""
         walk_inputs = ARNodeInputs(input_seq_len=length)
-        prefix = self.runner.resolve_cached_prefix(RID, NODE, walk, walk_inputs)
-        self.runner.apply_cached_prefix(RID, NODE, walk, walk_inputs, prefix)
+        prefix = self.runner.resolve_cached_prefix(rid, NODE, walk, walk_inputs)
+        self.runner.apply_cached_prefix(rid, NODE, walk, walk_inputs, prefix)
         return prefix
 
-    def walk(self, walk: str, length: int) -> int:
+    def walk(self, walk: str, length: int, rid: str = RID) -> int:
         """Drive one walk as the engine does, served whole or run from the hit's end.
         Returns the slots it was served."""
-        prefix = self.probe(walk, length)
+        prefix = self.probe(walk, length, rid)
         tokens = prefix.tokens if prefix is not None else 0
         if tokens == length:
-            self.runner.complete_cached_walk(RID, NODE, walk)
+            self.runner.complete_cached_walk(rid, NODE, walk)
         else:
-            self.step(RID, length - tokens, walk)
+            self.step(rid, length - tokens, walk)
         return tokens
 
     def mixed_step(self, spans: dict[str, int], walks: dict[str, str]) -> None:
@@ -226,7 +228,8 @@ def test_a_whole_row_the_cache_holds_moves_the_counter_past_its_spans():
 def test_a_row_the_layout_does_not_add_up_to_ends_the_chain():
     node, length = _one_row()
 
-    assert node.probe(IMAGE_WALK, length + 1) is None
+    # 0, not None: the stream keeps nothing, so no other resource's answer may skip any of it
+    assert node.probe(IMAGE_WALK, length + 1).tokens == 0
     assert node.stream.chain is None
 
 
@@ -465,6 +468,105 @@ def test_a_repeat_with_another_question_is_served_the_whole_image_and_the_slots_
     )
 
 
+@pytest.mark.parametrize("path", ["host_plan_free", "lengths_only", "pre_fork"])
+@pytest.mark.parametrize("preplan", [False, True], ids=["inline", "promoted"])
+def test_a_question_copies_the_leased_image_end_at_execution(path, preplan):
+    config = _config([TEXT, IMAGE, OTHER_ASK[:1]])
+    forks = (("main", "cfg_text"),) if path == "pre_fork" else ()
+    if forks:
+        config.kv_layout["cfg_text"] = StreamLayout(spans=(PrefixSpan(len(TEXT) + IMAGE, 1, TEXT_WALK),))
+    node = _Node([TEXT, IMAGE, ASK], config)
+    kv = node.kv
+    assert [node.walk(TEXT_WALK, len(TEXT)), node.walk(IMAGE_WALK, IMAGE)] == [len(TEXT), IMAGE]
+    assert not node.probe(TEXT_WALK, 1).tokens
+    pages = kv.kv_cache.tensor
+    src, dst = node.stream.lease.image_page, node.stream.lease.copy_page
+    written = pages[:, src, :, :2].clone()
+    pages[:, dst].fill_(-1)
+
+    bucket = BucketKey(TEXT_WALK, 1, 1)
+    ctx = StepContext((RID,), TEXT_WALK, 0, False, is_preplan=preplan, slot_lease=SlotLease(0, bucket))
+    step = SubmoduleStep({KV: KVStep(pre_forks=forks)}, [Segment(RID, "main", 1)], _ctx=ctx)
+    if forks:
+        kv.build_accelerator_graph_buffers([], max_bs=1, max_seq_len=1)
+    else:
+        ctx.resident = planner = ResidentPlanner(NODE, {TEXT_WALK}, {KV: kv}, torch.device("cpu"), max_bs=1)
+        planner.capture_step(bucket, 0, step)
+        if path == "host_plan_free":
+            planner.host_plan_free.add((bucket, 0))
+        else:
+            planner.lengths_only.add((bucket, 0, KV))
+    if preplan:
+        assert node.runner.pre_admit(step).ok
+        if not forks:
+            planner.plan(step, ctx)
+        node.runner.pre_plan(step)
+        assert node.stream.lease is not None and (pages[:, dst] == -1).all()
+        ctx.is_preplan = False
+    assert node.runner.admit(step).ok
+    if not forks:
+        planner.plan(step, ctx)
+    node.runner.plan(step)
+
+    assert node.stream.page_indices[3] == dst
+    assert torch.equal(pages[:, dst, :, :2], written)
+    assert node.stream.lease is None and not kv._image_ends
+    if forks:
+        fork = kv._streams[RID]["cfg_text"]
+        assert fork.stored_len == len(TEXT) + IMAGE
+        assert torch.equal(pages[:, fork.page_indices[3], :, :2], written)
+
+
+@pytest.mark.parametrize("failure", ["copy_slots", "_release"])
+@pytest.mark.parametrize("fail_at", [1, 2], ids=["first", "middle"])
+def test_pending_image_ends_survive_a_failure_on_another_request(monkeypatch, failure, fail_at):
+    parts = [TEXT, IMAGE, OTHER_ASK[:1]]
+    node = _Node([TEXT, IMAGE, ASK], parts)
+    kv, runner = node.kv, node.runner
+    rids = (RID, "r2", "r3")[:fail_at + 1]
+    for rid in rids[1:]:
+        runner.ingest_request(rid, {"kv": _config(parts)})
+
+    def question(rid, pre=False):
+        node.walk(TEXT_WALK, len(TEXT), rid)
+        node.walk(IMAGE_WALK, IMAGE, rid)
+        assert not node.probe(TEXT_WALK, 1, rid).tokens
+        ctx = StepContext((rid,), TEXT_WALK, 0, False, is_preplan=pre)
+        return SubmoduleStep({KV: KVStep()}, [Segment(rid, "main", 1)], _ctx=ctx)
+
+    for rid in rids[:-1]:
+        assert runner.pre_admit(question(rid, pre=True)).ok
+        runner.clear_preplan()
+    step = question(rids[-1])
+    assert runner.admit(step).ok
+    owner = kv.kv_cache if failure == "copy_slots" else kv
+    original = getattr(owner, failure)
+    calls = 0
+
+    def fail(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == fail_at:
+            raise RuntimeError("image end")
+        return original(*args, **kwargs)
+
+    with monkeypatch.context() as patch, pytest.raises(RuntimeError, match="image end"):
+        patch.setattr(owner, failure, fail)
+        runner.plan(step)
+    assert tuple(rid for rid, _ in kv._image_ends) == rids[fail_at - 1:]
+    assert all(stream.lease is not None for _, stream in kv._image_ends)
+    runner.rollback_admit(step)
+    node.step(RID, 1, TEXT_WALK)
+    assert not kv._image_ends
+    kv.assert_pages_conserved()
+    pages = kv.kv_cache.tensor
+    written = pages[:, kv._streams["seed"]["main"].page_indices[3], :, :2]
+    for rid in rids:
+        stream = kv._streams[rid]["main"]
+        assert stream.lease is None
+        assert torch.equal(pages[:, stream.page_indices[3], :, :2], written)
+
+
 def test_a_window_pool_serves_a_repeat_up_to_the_page_before_the_image_end():
     """A hit inside a page would need that page of the window too, so a window pool caches no image end and
     serves the whole pages before it: 48 slots, whose window (16-48) is cached."""
@@ -476,9 +578,9 @@ def test_a_window_pool_serves_a_repeat_up_to_the_page_before_the_image_end():
 
 
 def test_a_missed_probe_asked_again_hashes_nothing_and_is_served_what_was_cached_since(monkeypatch):
-    # The cache is seeded with another prompt, so the first probe misses.
+    # The cache is seeded with another prompt, so the first probe misses: 0 tokens.
     node = _Node([TAIL], [TEXT, IMAGE, OTHER_ASK])
-    assert node.probe(TEXT_WALK, len(TEXT)) is None
+    assert node.probe(TEXT_WALK, len(TEXT)).tokens == 0
     node.runner.ingest_request("first", {"kv": _config([TEXT, IMAGE, ASK])})
     for walk, length in _walks([TEXT, IMAGE, ASK]):
         node.step("first", length, walk)

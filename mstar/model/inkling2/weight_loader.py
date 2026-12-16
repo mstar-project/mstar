@@ -11,8 +11,8 @@ The checkpoint names its tensors as Thinking Machines' code does (``model.llm.la
   router's weights; its ``finalize`` lays them out as its GEMMs read them.
 - **Message queries** are stored as two (2 * core layers, hidden) tensors, ``[query, mlp]`` and
   ``[key, value]`` per core layer, merged into one (core layers, 4, hidden) in q, k, v, mlp order.
-- **The unembedding** is padded to ``vocab_size`` rows; the head keeps the first
-  ``unpadded_vocab_size``.
+- **The unembedding** is padded to ``vocab_size`` rows; the head keeps all of them, and its logits are the first
+  ``unpadded_vocab_size`` (an aligned GEMM output, `Inkling2ForCausalLM.lm_head`).
 - **The attention projections** fill shards of two fused ones (`_FUSED`): q, rel, sink and gate of the
   query input's, k and v of the key and value inputs'.
 
@@ -63,16 +63,20 @@ _LAYER_RENAMES = {
 }
 # checkpoint suffix under ``layers.N.`` -> (fused parameter under ``model.layers.N.``, its shard)
 _FUSED = {
-    "attn.wq_du.weight": ("attn.query_proj.weight", "q"),
-    "attn.wr_du.weight": ("attn.query_proj.weight", "rel"),
-    "attn.attn_sink_proj.weight": ("attn.query_proj.weight", "sink"),
-    "attn.gate_attn.weight": ("attn.query_proj.weight", "gate"),
-    "attn.wk_dv.weight": ("attn.kv_proj.weight", "k"),
-    "attn.wv_dv.weight": ("attn.kv_proj.weight", "v"),
+    "attn.wq_du.weight": ("attn.qkv_proj.weight", "q"),
+    "attn.wr_du.weight": ("attn.qkv_proj.weight", "rel"),
+    "attn.gate_attn.weight": ("attn.qkv_proj.weight", "gate"),
+    "attn.attn_sink_proj.weight": ("attn.qkv_proj.weight", "sink"),
+    "attn.wk_dv.weight": ("attn.qkv_proj.weight", "k"),
+    "attn.wv_dv.weight": ("attn.qkv_proj.weight", "v"),
 }
-# the message gate a controller feeds: ``attn`` gates the query input
-_CONTROLLERS = {"attn": "q", "k": "k", "v": "v", "mlp": "mlp"}
-_CONTROLLER_WEIGHTS = {"down_weight": "down_proj", "forget_weight": "forget_proj", "gain_weight": "gain_proj"}
+# the message gates (`MessageGates`) and stream a controller feeds: ``attn`` gates the query input
+_CONTROLLERS = {"attn": ("qkv", "q"), "k": ("qkv", "k"), "v": ("qkv", "v"), "mlp": ("mlp", "mlp")}
+_CONTROLLER_WEIGHTS = {
+    "down_weight": ("down_proj.weight", None),
+    "forget_weight": ("up_proj.weight", "forget"),
+    "gain_weight": ("up_proj.weight", "gain"),
+}
 _TOP = {
     "embed.weight": "model.embed_tokens.weight",
     "embed_norm.weight": "model.embed_norm.weight",
@@ -188,7 +192,9 @@ def _param_name(key: str) -> tuple[str, str | None] | None:
         name, shard = _FUSED[rest]
         return f"model.layers.{layer}.{name}", shard
     if c := _CONTROLLER.fullmatch(rest):
-        return f"model.layers.{layer}.gates.{_CONTROLLERS[c[1]]}.{_CONTROLLER_WEIGHTS[c[2]]}.weight", None
+        name, gate = _CONTROLLER_WEIGHTS[c[2]]
+        gates, stream = _CONTROLLERS[c[1]]
+        return f"model.layers.{layer}.gates.{gates}.{name}", stream if gate is None else f"{stream}.{gate}"
     return None
 
 

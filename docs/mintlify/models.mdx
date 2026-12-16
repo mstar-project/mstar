@@ -51,7 +51,7 @@ Every model takes native `/generate` requests. The OpenAI column lists the OpenA
 | `deepseek_ocr` | `deepseek_ocr.yaml` | 1 | `bagel` | chat | Experimental, ran on H200, Nov 2026 | MIT | [text, image → text](/models/deepseek-ocr#run-deepseek-ocr) |
 | `ripple_65b` | `ripple_65b_tp4.yaml` | 4 | `bagel` | chat | Experimental | Apache-2.0 | [text → text](/models/ripple#run-ripple-65b) |
 | `command_a_plus` | `command_a_plus_tp4.yaml` | 4 | `command_a_plus` | none | Experimental | Apache-2.0 | [text, image → text](/models/command-a-plus#run-command-a-plus) |
-| `inkling2_mini` | `inkling2_mini.yaml` | 1 | `qwen3` | chat | Beta, ran on H100, Dec 2026 | Apache-2.0 | [text → text](/models/inkling2#run-inkling2-mini) |
+| `inkling2_mini` | `inkling2_mini.yaml` | 1 | `qwen3` | chat | Beta, ran on B300, Dec 2026 | Apache-2.0 | [text → text](/models/inkling2#run-inkling2-mini) |
 | `glm52` | `glm52_tp8.yaml` | 8 | `glm` | chat |  | MIT | [text → text](/models/glm#run-glm52) |
 | `glm5_next` | `glm5_next_tp8.yaml` | 8 | `glm` | chat |  | MIT | [text, image, video → text](/models/glm#run-glm5-next) |
 | `qwen3_omni` | `qwen3omni_2gpu.yaml` | 2 | `qwen3_omni` | chat, speech | Ran on 2× H200, Nov 2026 | Apache-2.0 | [text, image, audio, video → text, audio](/models/qwen3-omni#run-qwen3-omni) |
@@ -169,6 +169,7 @@ Use the native client for Command A+, MiniCPM-o, π0.5, Waypoint, LingBot-World,
 | GLM-5.2 / GLM-5.3-Flash | Eight 141 GB GPUs / eight 80 GB GPUs; GLM-5.3-Flash with images and video uses `glm5_next_tp2_vision.yaml` on two 288 GB GPUs |
 | MiniMax-H3 | Rank 0 needs 141 GB in the default four-GPU layout |
 | Command A+ | KV sized for GB200. On 141 GB GPUs, set `resources.kv_cache.max_num_pages` to 2,048 |
+| Inkling 2 Mini | KV sized for the full 1M-token context on one 288 GB GPU. On an 80 GB GPU, set `max_seq_len` to 32,768 and `resources.kv_cache.max_num_pages` to 320 |
 
 ### Per-request LoRA adapters {#per-request-lora-adapters}
 
