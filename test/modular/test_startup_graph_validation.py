@@ -882,7 +882,9 @@ def _inkling2(name, model_kwargs, tmp_path, monkeypatch):
         {"text_config": _INKLING2_TEXT, "mtp_config": _INKLING2_MTP, "vision_config": vision, "eos_token_id": 200006}
     ))
     prompt = InklingPrompt({t: 256 + i for i, t in enumerate(FRAMING)}, lambda texts: [list(t.encode()) for t in texts])
-    monkeypatch.setattr(AutoTokenizer, "from_pretrained", lambda *a, **kw: types.SimpleNamespace(eos_token_id=200006))
+    vocab = {"<|content_image|>": 200005, "<|unused_200054|>": 200054}
+    tokenizer = types.SimpleNamespace(eos_token_id=200006, convert_tokens_to_ids=vocab.get)
+    monkeypatch.setattr(AutoTokenizer, "from_pretrained", lambda *a, **kw: tokenizer)
     monkeypatch.setattr(InklingPrompt, "from_tokenizer", lambda *a: prompt)
     return _constructed(name, model_kwargs, model_path_hf=str(tmp_path))
 

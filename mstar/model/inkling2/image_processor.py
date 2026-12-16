@@ -7,6 +7,7 @@ raw 0..255 values and handles the -1 padding. No resizing or EXIF rotation.
 from __future__ import annotations
 
 import io
+import json
 from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -14,6 +15,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 import torch
 
+from mstar.model.inkling2.prompt import IMAGE_MARKER_ID, IMAGE_SLOT_ID
 from mstar.model.media_limits import IMAGE_FORMATS, check_image_size, decoding_upload
 
 if TYPE_CHECKING:
@@ -22,6 +24,50 @@ if TYPE_CHECKING:
 PATCH_SIZE = 40  # two native 20-pixel patches per axis
 # 8192 merged patches are 75 MiB of bf16 pixels and 32768 native patches, plus one CLS per image.
 MAX_IMAGE_TOKENS = 8192
+
+
+def load_vision_config(local_dir: str, tokenizer, text_width: int) -> dict:
+    """Check the tower and processor against the fixed image framing and pixel kernels before loading weights."""
+    root = Path(local_dir)
+    raw = json.loads((root / "config.json").read_text())
+    cfg = raw.get("vision_config")
+    if not isinstance(cfg, dict) or cfg.get("text_hidden_size") != text_width:
+        raise ValueError("Inkling 2 needs a vision_config matching the decoder's hidden size")
+    for key, expected in (("model_type", "inkling2_vision"), ("hidden_act", "gelu"), ("num_channels", 3)):
+        if cfg.get(key, expected) != expected:
+            raise ValueError(f"Inkling 2 expects vision_config.{key} = {expected!r}")
+    tile = cfg.get("native_patch_size"), cfg.get("adapter_merge_size")
+    if any(type(size) is not int or size < 1 for size in tile) or tile[0] * tile[1] != PATCH_SIZE:
+        raise ValueError(f"Inkling 2 vision_config must produce {PATCH_SIZE}-pixel merged patches")
+    rope = cfg.get("rope_parameters")
+    if rope is None:
+        rope = {}
+    if (not isinstance(rope, dict) or rope.get("rope_type", rope.get("type", "axial")) not in ("axial", "default")
+            or rope.get("rope_theta", cfg.get("rope_theta", 10000)) != 10000):
+        raise ValueError("Inkling 2 vision_config must use axial RoPE with theta 10000")
+    if raw.get("image_token_id", IMAGE_SLOT_ID) != IMAGE_SLOT_ID:
+        raise ValueError(f"Inkling 2 expects image_token_id {IMAGE_SLOT_ID}")
+
+    # Older local snapshots may only contain config.json and tokenizer metadata.
+    path = root / "processor_config.json"
+    settings = json.loads(path.read_text()) if path.is_file() else {}
+    if not isinstance(settings, dict) or not isinstance(settings.get("image_processor", {}), dict):
+        raise ValueError("Inkling 2 expects an image_processor object in processor_config.json")
+    token = settings.get("image_token", "<|unused_200054|>")
+    if not isinstance(token, str) or tokenizer.convert_tokens_to_ids(token) != IMAGE_SLOT_ID:
+        raise ValueError(f"Inkling 2 expects the processor's image_token to have ID {IMAGE_SLOT_ID}")
+    if tokenizer.convert_tokens_to_ids("<|content_image|>") != IMAGE_MARKER_ID:
+        raise ValueError(f"Inkling 2 expects the image marker to have ID {IMAGE_MARKER_ID}")
+    image = settings.get("image_processor", {})
+    expected = {
+        "image_processor_type": "Inkling2ImageProcessor",
+        "do_convert_rgb": True, "do_normalize": True, "do_rescale": True, "rescale_factor": 1 / 255,
+        "image_mean": [0.5] * 3, "image_std": [0.5] * 3, "size": {"height": PATCH_SIZE, "width": PATCH_SIZE},
+    }
+    for key, value in expected.items():
+        if image.get(key, value) != value:
+            raise ValueError(f"Inkling 2 expects image_processor.{key} = {value!r}")
+    return cfg
 
 
 def check_image_tokens(slots: int) -> None:

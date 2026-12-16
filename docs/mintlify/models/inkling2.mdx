@@ -18,7 +18,7 @@ The checkpoint stores its experts in NVFP4 and MXFP8, and M* keeps them that way
   caption="Only deployments with vision enabled run the image encoder."
   nodes={[
     { name: "vision_encoder", role: "enc", walks: [{ name: "prefill_vision" }] },
-    { name: "LLM", role: "llm", keeps: ["KV pages", "convolution states", "sampler", "DSpark drafter's KV pages and state"],
+    { name: "LLM", role: "llm", keeps: ["KV pages", "convolution states", "sampler", "DSpark KV pages", "DSpark recurrent state"],
       walks: [{ name: "prefill_text" }, { name: "prefill_vision" }, { name: "decode", loop: "once per token", out: "text" }] },
   ]}
   edges={[{ from: "vision_encoder", to: "LLM" }]}
@@ -114,6 +114,8 @@ print(reply.choices[0].message.tool_calls)
 ### Chat with images {#vision}
 
 Start the server with `inkling2_mini_vision.yaml`, or `inkling2_mini_dspark_vision.yaml` for [speculative decoding](#dspark). Both configs set `model_kwargs.vision: true`, place `vision_encoder` beside `LLM` on one B300 and reserve less KV memory to make room for the encoder. A request cannot turn vision on.
+
+The vision configs check the checkpoint’s image token IDs, patch size and normalization settings at startup. The image encoder runs per-image bidirectional attention through the engine’s ragged attention resource (`VISION_ATTN`), so it selects FlashInfer or AITER automatically for the GPU without a separate vision kernel install.
 
 The launch commands above use paths relative to the source checkout. With a wheel install, select the packaged config by name.
 

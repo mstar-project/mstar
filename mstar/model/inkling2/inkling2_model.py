@@ -118,6 +118,7 @@ class Inkling2Model(MultimodalDecoderModel):
         "tokenizer_config.json",
         "tokenizer.json",
         "special_tokens_map.json",
+        "processor_config.json",
         # the unembedding's output precision (`Inkling2Config.from_hf`)
         "hf_quant_config.json",
     )
@@ -148,14 +149,9 @@ class Inkling2Model(MultimodalDecoderModel):
             raise ValueError("image_prefix_cache must be a boolean and requires vision to be enabled")
         self.image_prefix_cache = image_prefix_cache
         if vision:
-            from mstar.model.inkling2.image_processor import PATCH_SIZE
+            from mstar.model.inkling2.image_processor import load_vision_config
 
-            cfg = json.loads((Path(self.local_dir) / "config.json").read_text()).get("vision_config")
-            if not isinstance(cfg, dict) or cfg.get("text_hidden_size") != config.hidden_size:
-                raise ValueError("Inkling 2 needs a vision_config matching the decoder's hidden size")
-            if cfg.get("native_patch_size", 0) * cfg.get("adapter_merge_size", 0) != PATCH_SIZE:
-                raise ValueError(f"Inkling 2 expects {PATCH_SIZE}-pixel merged patches")
-            self.vision_config = cfg
+            self.vision_config = load_vision_config(self.local_dir, self.tokenizer, config.hidden_size)
             self.media = (MediaIntake("image", VISION, IMAGE_SLOT_ID, _prepare_image),)
 
     # -----------------------------------------------------------------------
