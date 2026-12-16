@@ -20,11 +20,11 @@ import torch.nn.functional as F
 from safetensors import safe_open
 from torch import nn
 
+from mstar.model.inkling2.config import VISION_TOKENS
 from mstar.model.inkling2.ops.vision import (
     apply_rotary_qk_,
     embed_tokens,
     gather_patches,
-    packed_attention,
     scaled_residual_norm_,
 )
 
@@ -50,27 +50,31 @@ class VisionMetadata(NamedTuple):
     pixel_offsets: torch.Tensor
     # Token rows in 2x2-merge order, for the adapter.
     pool_rows: torch.Tensor
-    cu_seqlens: torch.Tensor
-    max_seqlen: int
-    lengths: list[int]  # host lengths for eager attention without a device read
 
 
 class Inkling2VisionAttention(nn.Module):
-    def __init__(self, width: int, num_heads: int) -> None:
+    def __init__(self, width: int, num_heads: int, layer: int) -> None:
         super().__init__()
         if num_heads <= 0 or width % (4 * num_heads):
             raise ValueError("Inkling vision needs a head width divisible by four for 2D RoPE")
         self.num_heads = num_heads
         self.head_dim = width // num_heads
+        self.layer = layer
         self.qkv_proj = _linear(width, 3 * width)
         self.out_proj = _linear(width, width)
+        self.state = None
+
+    def bind_state(self, handles: Mapping[str, Any]) -> None:
+        self.state = handles.get(VISION_TOKENS)
 
     def forward(self, hidden: torch.Tensor, metadata: VisionMetadata) -> torch.Tensor:
+        if self.state is None:
+            raise ValueError(f"the vision tower has no attention plan: declare the array {VISION_TOKENS!r}")
         qkv = self.qkv_proj(hidden)
         apply_rotary_qk_(qkv, metadata.meta, self.num_heads)
-        out = packed_attention(
-            qkv.view(-1, 3, self.num_heads, self.head_dim), metadata.cu_seqlens, metadata.max_seqlen, metadata.lengths
-        )
+        q, k, v = qkv.view(-1, 3, self.num_heads, self.head_dim).unbind(1)
+        self.state.add(self.layer, k=k, v=v)
+        out = self.state.read(self.layer, q)
         return self.out_proj(out.reshape(hidden.shape))
 
 
@@ -91,11 +95,11 @@ class Inkling2VisionLayerScale(nn.Module):
 
 
 class Inkling2VisionLayer(nn.Module):
-    def __init__(self, config: Mapping[str, Any]) -> None:
+    def __init__(self, config: Mapping[str, Any], layer: int) -> None:
         super().__init__()
         width, eps = config["hidden_size"], config["layer_norm_eps"]
         self.ln_1 = nn.LayerNorm(width, eps=eps, dtype=torch.bfloat16)
-        self.self_attn = Inkling2VisionAttention(width, config["num_attention_heads"])
+        self.self_attn = Inkling2VisionAttention(width, config["num_attention_heads"], layer)
         self.ln_2 = nn.LayerNorm(width, eps=eps, dtype=torch.bfloat16)
         self.mlp = Inkling2VisionMLP(width, int(width * config["mlp_ratio"]))
         self.ls_1 = Inkling2VisionLayerScale(width)
@@ -142,7 +146,7 @@ class Inkling2VisionBackbone(nn.Module):
             config["hidden_size"], eps=config["layer_norm_eps"], dtype=torch.bfloat16
         )
         self.layers = nn.ModuleList(
-            Inkling2VisionLayer(config) for _ in range(config["num_hidden_layers"])
+            Inkling2VisionLayer(config, layer) for layer in range(config["num_hidden_layers"])
         )
 
 
@@ -175,7 +179,7 @@ class Inkling2VisionEncoder(nn.Module):
     def metadata(self, grid: Sequence[tuple[int, int, int]], device: torch.device) -> VisionMetadata:
         m, p, side = self.merge_size, self.patch_size, self.merge_size * self.patch_size
         frame = side * side * 3
-        meta, patch_rows, offsets, pool_rows, lengths = [], [], [], [], []
+        meta, patch_rows, offsets, pool_rows = [], [], [], []
         num_tokens = num_patches = num_pixels_rows = 0
         for _, h, w in grid:
             height, width = h * m, w * m
@@ -195,15 +199,12 @@ class Inkling2VisionEncoder(nn.Module):
             pool = np.empty(height * width, np.int64)
             pool[merged] = num_tokens + 1 + np.arange(height * width)
             pool_rows.append(pool)
-            lengths.append(height * width + 1)
             num_tokens += height * width + 1
             num_patches += h * w
             num_pixels_rows += height * width
-        cu_seqlens = np.cumsum([0, *lengths])
         parts = [
             np.concatenate(meta).ravel(),
             *map(np.concatenate, (patch_rows, offsets, pool_rows)),
-            cu_seqlens,
         ]
         packed = np.concatenate(parts)
         if packed.max() >= 2**31:
@@ -213,12 +214,8 @@ class Inkling2VisionEncoder(nn.Module):
             packed_t = packed_t.pin_memory()
         packed_t = packed_t.to(device, non_blocking=True)
         sizes = [part.size for part in parts]
-        meta_t, patch_rows_t, offsets_t, pool_t, cu_t = packed_t.split(sizes)
-        # Same max_seqlen as the reference FA4 launch.
-        max_seqlen = max(257, num_tokens - len(lengths) + 1)
-        return VisionMetadata(
-            meta_t.view(-1, 4), patch_rows_t, offsets_t, pool_t, cu_t, max_seqlen, lengths
-        )
+        meta_t, patch_rows_t, offsets_t, pool_t = packed_t.split(sizes)
+        return VisionMetadata(meta_t.view(-1, 4), patch_rows_t, offsets_t, pool_t)
 
     def forward(self, pixels: torch.Tensor, grid: Sequence[tuple[int, int, int]]) -> torch.Tensor:
         """One output row per merged raw RGB patch. The temporal coordinate of a still image is one."""

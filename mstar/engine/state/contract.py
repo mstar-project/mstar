@@ -516,16 +516,16 @@ class ShortConv(Op):
     """A short causal convolution of ``kernel`` taps whose inputs a row keeps by position: ``conv``, (heads, ring,
     width), holds the input at position p in entry ``p % ring``, its channels head-major. The caller's kernels write
     each token's input at its position and read the ``kernel - 1`` before it there (vLLM's conv-state cache layout,
-    one cache block per row), in place at the row's slot (`short_conv`, `row_slots`).
+    one cache block per row), in place using the ring addressing `short_conv_address` computes (`short_conv`,
+    `short_conv_store_tail`).
 
     Nothing settles a verify step: a rejected token's entry lies past the row's length, where the next step writes
     before any read. So ``ring`` must hold a verify block and the taps before it, ``verify_span + kernel - 1``
     entries, or a block's writes would land on the taps it reads.
 
-    ``writes_snapshots``: the caller's kernels also write the prefix snapshots a prompt step keeps, at the slots
-    `snapshot_rows` gives, so the pool keeps them, keyed by the pages of the paged array on its nodes, and a prefix
-    hit restores the ring. Off, the pool keeps none, needs no paged array, and a prefix cache on its nodes stays
-    shut."""
+    ``writes_snapshots``: `short_conv_address` includes the prefix snapshot targets a prompt step keeps in its
+    ``tail``, so the pool keeps them, keyed by the pages of the paged array on its nodes, and a prefix hit restores
+    the ring. Off, the pool keeps none, needs no paged array, and a prefix cache on its nodes stays shut."""
 
     reads = ("conv",)
     writes = ("conv",)
