@@ -10,6 +10,7 @@ from mstar.engine.resources.position.config import (
     MAX_POSITION_KWARG,  # noqa: F401
     LongRoPE,
 )
+from mstar.engine.resources.recurrent.short_conv import ShortConvAddress
 from mstar.engine.resources.sampler.utils import FusedDrawArgs  # noqa: F401
 from mstar.engine.resources.step import (
     Segment,
@@ -34,13 +35,13 @@ from mstar.engine.state.calls import (
     positions,
     read_rows,  # noqa: F401
     rope,
-    row_slots,
     sample,
     scatter,
     selects,
     settle,
     short_conv,
-    snapshot_rows,  # noqa: F401
+    short_conv_address,
+    short_conv_store_tail,
     split_range,
     verify,
 )
@@ -141,6 +142,7 @@ __all__ = [
     "Selected",
     "SeqShard",
     "ShortConv",
+    "ShortConvAddress",
     "Size",
     "SlotLease",
     "Span",
@@ -161,12 +163,13 @@ __all__ = [
     "position",
     "positions",
     "rope",
-    "row_slots",
     "sample",
     "scatter",
     "selects",
     "settle",
     "short_conv",
+    "short_conv_address",
+    "short_conv_store_tail",
     "split_range",
     "state_op",
     "verify",

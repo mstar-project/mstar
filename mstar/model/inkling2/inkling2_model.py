@@ -13,7 +13,7 @@ State, per request:
 - ``SCONV``: each visit's four short-convolution inputs (key, value, after attention, after the
   MLP) by position, a ring a row that holds a verify block and the taps before it (`ShortConv`),
   which the convolution kernels read and write in place. A prompt step's kernels also write the
-  rings of the prefix snapshots it keeps (`ShortConv.writes_snapshots`, `snapshot_rows`), so a
+  rings of the prefix snapshots it keeps (`ShortConv.writes_snapshots`, `short_conv_address`), so a
   prefix hit restores the ring as a cold run left it at the hit's boundary.
 
 The prefix cache keys the prompt and its replies.
