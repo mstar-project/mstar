@@ -9,7 +9,7 @@ two kernels it fuses, as vLLM's wrapper runs them.
 The kernel is vLLM's as it is, less its sequence-parallel entry point (M* runs
 Inkling on one GPU). What is M*'s: its build at model load
 (`prepare`), the torch custom op around it, and a prompt step's ``tail`` write
-(`ConvSlots`).
+(`ShortConvAddress`).
 """
 
 from __future__ import annotations
@@ -23,10 +23,11 @@ from pathlib import Path
 
 import torch
 
+from mstar.engine.state import short_conv_store_tail
 from mstar.kernels.hip.build import JitExtension
 from mstar.model.inkling2.ops import kernels_on
 from mstar.model.inkling2.ops.attn_res import attn_res
-from mstar.model.inkling2.ops.sconv import short_conv, write_tail
+from mstar.model.inkling2.ops.sconv import short_conv
 from mstar.platforms import current_platform
 
 _CSRC = Path(__file__).with_name("csrc")
@@ -149,7 +150,7 @@ def conv_mix(
     `[*stack, (last +) conv_out]` with each query. Returns the `(Q, T, D)`
     bf16 mix outputs, or without `norm_weight` the fp32 mixes before the
     RMSNorm. ``residual`` may be ``conv_out`` itself. With ``tail``, a prompt
-    step's, each row's last inputs then go to its own ring (`ConvSlots`).
+    step's, each row's last inputs then go to its own ring (`ShortConvAddress`).
     """
     num_tokens, d = conv_out.shape
     if not _fused(x, conv_weight, cache, stack, queries, stream_offset, stream_width):
@@ -208,7 +209,7 @@ def conv_mix(
         norm_eps,
         out,
     )
-    write_tail(cache, x, tail, stream_offset, stream_width)
+    short_conv_store_tail(cache, x=x, tail=tail, offset=stream_offset, width=stream_width)
     return out
 
 

@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Adapted from vLLM 01aeb8a vllm/models/inkling2/nvidia/ops/vision.py
-# Packed attention follows vllm/models/inkling2/nvidia/vision.py at the same revision.
 """Stateless kernels for the Inkling2 vision encoder.
 
 Rows are tokens of the packed images (a CLS row, then the native patches in
@@ -13,65 +12,13 @@ rounded to bf16 at the same points as the eager PyTorch ops they replace.
 import functools
 
 import torch
-import torch.nn.functional as F
 
 from mstar.model.inkling2.ops import HAS_TRITON, kernels_on
-from mstar.platforms import current_platform
 
 if HAS_TRITON:
     import triton
     import triton.language as tl
     import triton.language.extra.libdevice as tldevice
-
-
-@functools.cache
-def _varlen_attention(device: torch.device):
-    # Same tml-fa4 implementation as Inkling's decoder, here without a KV cache or causal mask.
-    capability = current_platform.cuda_capability(device)
-    if capability is not None and capability[0] == 10:
-        try:
-            from flash_attn.cute.interface import flash_attn_varlen_func
-        except ModuleNotFoundError as exc:
-            # Blackwell can run the decoder on Triton without FA4. Keep errors inside FA4 visible.
-            if exc.name in ("flash_attn", "flash_attn.cute", "flash_attn.cute.interface"):
-                return None
-            raise
-    elif capability == (9, 0):
-        try:
-            from fa3_fwd_interface import flash_attn_varlen_func
-        except ModuleNotFoundError as exc:
-            if exc.name != "fa3_fwd_interface":
-                raise
-            return None
-    else:
-        return None
-    return flash_attn_varlen_func
-
-
-def packed_attention(
-    qkv: torch.Tensor, cu_seqlens: torch.Tensor, max_seqlen: int, lengths: list[int]
-) -> torch.Tensor:
-    """Bidirectional attention within each image, including its CLS token. QKV is [tokens, 3, heads, dim]."""
-    varlen = _varlen_attention(qkv.device)
-    if varlen is not None:
-        out = varlen(
-            *qkv.unbind(1),
-            cu_seqlens_q=cu_seqlens,
-            cu_seqlens_k=cu_seqlens,
-            max_seqlen_q=max_seqlen,
-            max_seqlen_k=max_seqlen,
-            softmax_scale=qkv.shape[-1]**-0.5,
-            causal=False,
-        )
-        return out[0] if isinstance(out, tuple) else out
-    # Keep images separate without a quadratic mask or reading cu_seqlens back from the device.
-    parts = []
-    for image in qkv.split(lengths):
-        q, k, v = image.transpose(0, 2).unbind(1)
-        # Fused CUDA SDPA requires a batch dimension even for one image.
-        out = F.scaled_dot_product_attention(q[None], k[None], v[None], is_causal=False)
-        parts.append(out[0].transpose(0, 1))
-    return torch.cat(parts)
 
 
 @functools.cache
