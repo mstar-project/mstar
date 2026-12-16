@@ -24,8 +24,8 @@ from mstar.api_server.data_worker import PreprocessWorkerThread  # noqa: E402
 from mstar.api_server.request_types import PreprocessInput  # noqa: E402
 from mstar.api_server.served_models import ServedModels  # noqa: E402
 from mstar.engine.resources.kv.config import KVReqConfig, KVSpec, PagedKVConfig, PrefixSpan  # noqa: E402
-from mstar.engine.resources.kv.keys import chain, page_key, variant_root  # noqa: E402
-from mstar.engine.resources.kv.manager import PrefixChain  # noqa: E402
+from mstar.engine.resources.kv.keys import chain, fingerprint, page_key, page_names, variant_root  # noqa: E402
+from mstar.engine.resources.kv.manager import KVManager, PrefixChain  # noqa: E402
 from mstar.engine.resources.lora import (  # noqa: E402
     LORA_ADAPTER_KWARG,
     LORA_DIGEST_KWARG,
@@ -44,6 +44,7 @@ from mstar.model.base import (  # noqa: E402
     LabelLayout,
     PrefixKeys,
     ProcessPromptOutput,
+    PromptPrefixVariant,
     Span,
     declared_resources,
     serving_resources,
@@ -400,6 +401,86 @@ def test_prefix_variants_key_apart(adapters):
     chosen, named = run(b"short", model_adapter="a"), run(b"short", client_adapter="a")
     assert chosen["prefix_root"] == named["prefix_root"] == adapter_root
     assert _keys(chosen) == _keys(named) != _keys(short)
+
+
+class _Media(_Choosing):
+    def prompt_prefix_variant(self, prompt):
+        return prompt.metadata.get("media")
+
+
+def test_the_processed_prompts_variant_keys_every_page_under_the_selected_adapter(adapters):
+    config = _deployment(adapters)
+    served = _served(config)
+
+    def run(media, client=None, chosen=KEEP_ADAPTER, table=b"short", **kwargs):
+        spec = _VariantSpec(resource_key="rope", nodes={NODE})
+        model = _Media(chosen, metadata={"media": media, "rope_table": table}, extra_specs=(spec,))
+        return _handed_over(_run(_worker(model, config, served), client, served, **kwargs))
+
+    named = run(b"red", client="a")
+    chosen = run(b"red", chosen="a")
+    adapter = adapter_prefix_root(served.check("a"))
+    root = variant_root(fingerprint("prompt-prefix", adapter, b"red"), "rope", b"short")
+    assert named.prefix_root == chosen.prefix_root == root
+    assert named.prefix_keys == chosen.prefix_keys == {"main": chain(_pages(PROMPT), root=root)}
+    for other in (run(b"blue", client="a"), run(None, client="a"), run(b"red"),
+                  run(b"red", client="b"), run(b"red", client="a", table=b"long")):
+        assert other.prefix_root != root
+        assert set(other.prefix_keys["main"]).isdisjoint(named.prefix_keys["main"])
+
+
+@pytest.mark.parametrize("offset, shared", [(0, 0), (15, 0), (16, 1), (65, 4), (95, 5), (96, 5), (99, 5)])
+def test_prompt_variant_protects_the_suffix_through_page_completion_and_rebuild(adapters, offset, shared):
+    config = _deployment(adapters)
+    served = _served(config)
+    extra = [17] * 12  # fills the prompt's 4-token tail to one full 16-token page
+
+    def run(color, adapter="a"):
+        variant = PromptPrefixVariant(offset, color)
+        model = _Media(metadata={"media": variant})
+        sent = _run(_worker(model, config, served), adapter, served)
+        cfg = _handed_over(sent)
+        cfg.apply_conductor_config(kv_layout=sent["kv_layout"]["kv"], prefix_tail=sent["prefix_tail"]["kv"])
+        layout = cfg.kv_layout["main"]
+        grown = PrefixChain.seed(_keys(sent), list(cfg.prefix_tail["main"]), layout.spans, PAGE_SIZE, cfg.prefix_root)
+        grown.extend(extra, PAGE_SIZE)
+        pool = SimpleNamespace(config=SimpleNamespace(tokens_per_page=PAGE_SIZE))
+        rebuilt = KVManager._rebuilt_keys(pool, cfg, "main", layout, extra)
+        assert grown.keys == rebuilt["prefix_keys"]["main"] and grown.keyed_pages == 7
+        return grown.keys
+
+    red, blue = run(b"red"), run(b"blue")
+    assert red[:shared] == blue[:shared] and set(red[shared:]).isdisjoint(blue[shared:])
+    assert set(red).isdisjoint(run(b"red", adapter="b"))
+    assert set(red).isdisjoint(_keys(_run(_worker(_Model(), config), "a", served)))
+    # A prompt-only cache using lookahead names a page by a later key.
+    affected = max(0, shared - 1)
+    assert page_names(red, 112, PAGE_SIZE, 1)[affected] != page_names(blue, 112, PAGE_SIZE, 1)[affected]
+
+
+def test_a_client_cannot_supply_the_processed_prompts_variant(adapters):
+    config = _deployment(adapters)
+    served = _served(config)
+    worker = _worker(_Media(metadata={"media": b"red"}), config, served)
+    red = _run(worker, "a", served)
+    planted = dict(prefix_root=red["prefix_root"], prefix_keys=red["prefix_keys"], prompt_prefix_variant=b"red",
+                   media=b"red")
+    for model in (_Model(), _Media(), _Media(metadata={"media": b"blue"})):
+        worker = _worker(model, config, served)
+        clean, sent = _run(worker, "a", served), _run(worker, "a", served, **planted)
+        assert sent["prefix_root"] == clean["prefix_root"] != red["prefix_root"]
+        assert _keys(sent) == _keys(clean) != _keys(red)
+
+
+def test_the_prompt_variant_is_only_computed_for_cacheable_requests(adapters):
+    config = _deployment(adapters)
+    served = _served(config)
+    # A malformed hook result would alias b"red" if fingerprint coerced it to bytes.
+    worker = _worker(_Media(metadata={"media": "red"}), config, served)
+    for sent in (_run(worker, "a", served, prefix_cache=False), _run(worker, "a")):
+        assert sent["prefix_cache"] is False
+        assert not {"prefix_keys", "prefix_root"} & sent.keys()
+    assert _refusal(worker, "a", served)[0] == 500
 
 
 def test_a_client_cannot_set_the_longrope_ceiling(adapters):

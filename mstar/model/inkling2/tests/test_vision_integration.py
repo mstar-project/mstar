@@ -57,6 +57,52 @@ def test_vision_is_opt_in_and_only_adds_images(make_model):
             model.process_prompt("look", [modality, "text"], ["text"])
 
 
+@pytest.mark.parametrize("draft", [False, True])
+def test_image_prefix_binds_prepared_pixels_and_positions(make_model, draft):
+    with pytest.raises(ValueError, match="requires vision"):
+        make_model(image_prefix_cache=True)
+    with pytest.raises(ValueError, match="boolean"):
+        make_model(vision=True, image_prefix_cache=1)
+    model = make_model(vision=True, image_prefix_cache=True, draft={"method": "dspark"} if draft else None)
+    assert model.prompt_prefix_variant(model.process_prompt("look", ["text"], ["text"])) is None
+    model.verify_draft_tokens = model._k  # the intake fixture has no decoder layer declarations
+    if not draft:
+        assert model.rebuild_policies()["LLM"].max_copy_slots == {"prefill_vision": MAX_IMAGE_TOKENS}
+    else:
+        assert not model.rebuild_policies()
+
+    def run(*images):
+        return model.process_prompt("compare", ["image"] * len(images) + ["text"], ["text"],
+                                    {"image_inputs": list(images)})
+
+    x = torch.full((3, 80, 80), 5, dtype=torch.uint8)
+    y = torch.full_like(x, 7)
+    out = run(x, y)
+    root = model.prompt_prefix_variant(out)
+    assert root and root == model.prompt_prefix_variant(run(x.clone(), y.clone()))
+    # Identical slots. Changed contents, order and grid must each invalidate all pages.
+    for other in (run(y, x), run(x, x), run(x.view(3, 40, 160), y)):
+        torch.testing.assert_close(out.new_input_tensors["text_inputs"], other.new_input_tensors["text_inputs"])
+        assert model.prompt_prefix_variant(other) != root
+    assert model.prompt_prefix_variant(run(x[:, :39])) != model.prompt_prefix_variant(run(x[:, :40, :78]))
+    layout = out.metadata[MEDIA_LAYOUT]
+    size = len(out.new_input_tensors["text_inputs"][0])
+    layouts = model.kv_layout(layout, size)
+    assert set(layouts) == ({"kv_cache", "draft_kv"} if draft else {"kv_cache"})
+    for resource, labels in layouts.items():
+        main = labels["main"]
+        assert main.keyed_count() == 1 and len(main.spans) == 1
+        span, = main.spans
+        assert span.kind == "ids" and span.length == span.advance == size
+        assert span.walk == "prefill_vision"
+        assert model.kv_labels()[resource]["main"].keys.growth == (not draft)
+    layout["offset"][0] += 1
+    assert model.prompt_prefix_variant(out) != root
+    out.new_input_tensors["pixel_values"].pop()
+    with pytest.raises(ValueError):
+        model.prompt_prefix_variant(out)
+
+
 def test_limit_counts_padded_image_tokens_across_attachments_before_allocating(make_model):
     thin = torch.empty(3, 1, MAX_IMAGE_TOKENS * PATCH_SIZE, dtype=torch.uint8)
     with pytest.raises(ValueError, match="image tokens per request"):

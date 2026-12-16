@@ -22,6 +22,7 @@ the prompt, since a verify step's entries past what it keeps are gone only at th
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 from dataclasses import replace
@@ -50,7 +51,15 @@ from mstar.engine.state import (
     Value,
     Window,
 )
-from mstar.model.base import KVLabel, PrefixKeys, ProcessPromptOutput, TensorAndMetadata
+from mstar.model.base import (
+    KVLabel,
+    LabelLayout,
+    PrefixKeys,
+    ProcessPromptOutput,
+    PromptPrefixVariant,
+    Span,
+    TensorAndMetadata,
+)
 from mstar.model.inkling2.components.dspark import (
     DRAFT_ATTN_FULL,
     DRAFT_ATTN_SWA,
@@ -72,8 +81,16 @@ from mstar.model.inkling2.config import (
 )
 from mstar.model.inkling2.prompt import IMAGE_SLOT_ID, InklingPrompt
 from mstar.model.keys import MIXED, PREFILL_TEXT
-from mstar.model.multimodal import PromptPart, media_walk_names, messages_from_parts, vision_encoder
+from mstar.model.multimodal import (
+    MEDIA_LAYOUT,
+    PromptPart,
+    media_walk_name,
+    media_walk_names,
+    messages_from_parts,
+    vision_encoder,
+)
 from mstar.model.multimodal_decoder import MediaIntake, MultimodalDecoderModel, PreparedMedia
+from mstar.model.rebuild import RebuildPolicy
 from mstar.model.submodule_base import ChunkingPolicy, NodeSubmodule
 
 logger = logging.getLogger(__name__)
@@ -95,6 +112,7 @@ def _prepare_image(image: torch.Tensor, metadata: dict) -> PreparedMedia:
 
 class Inkling2Model(MultimodalDecoderModel):
     NAME = "Inkling 2"
+    image_prefix_cache = False
     METADATA_FILES = (
         "config.json",
         "tokenizer_config.json",
@@ -108,7 +126,8 @@ class Inkling2Model(MultimodalDecoderModel):
 
     def __init__(
         self, model_path_hf: str, cache_dir: str | None = None,
-        draft: dict[str, Any] | None = None, vision: bool = False, **kwargs: Any,
+        draft: dict[str, Any] | None = None, vision: bool = False,
+        image_prefix_cache: bool = False, **kwargs: Any,
     ):
         super().__init__(model_path_hf, cache_dir)
         config = Inkling2Config.from_hf(self.local_dir)
@@ -125,6 +144,9 @@ class Inkling2Model(MultimodalDecoderModel):
         self.set_draft_mode(draft)
         if not isinstance(vision, bool):
             raise ValueError("Inkling 2's vision setting must be a boolean")
+        if not isinstance(image_prefix_cache, bool) or (image_prefix_cache and not vision):
+            raise ValueError("image_prefix_cache must be a boolean and requires vision to be enabled")
+        self.image_prefix_cache = image_prefix_cache
         if vision:
             from mstar.model.inkling2.image_processor import PATCH_SIZE
 
@@ -236,11 +258,47 @@ class Inkling2Model(MultimodalDecoderModel):
             policies.append(ChunkingPolicy(walks=(MIXED,), max_batch_tokens=budget))
         return {"LLM": tuple(policies)}
 
+    def rebuild_policies(self) -> dict[str, RebuildPolicy]:
+        policies = super().rebuild_policies()
+        if self.image_prefix_cache and "LLM" in policies:
+            from mstar.model.inkling2.image_processor import MAX_IMAGE_TOKENS
+
+            # A single ids span no longer gives the rebuild log a count of copied embeddings.
+            policies["LLM"] = replace(
+                policies["LLM"], max_copy_slots={media_walk_name(self.encoders): MAX_IMAGE_TOKENS},
+            )
+        return policies
+
+    def prompt_prefix_variant(self, prompt: ProcessPromptOutput) -> PromptPrefixVariant | None:
+        if not self.image_prefix_cache:
+            return None
+        from mstar.model.inkling2.image_processor import PATCH_SIZE
+
+        layout = prompt.metadata[MEDIA_LAYOUT]
+        images = prompt.new_input_tensors.get("pixel_values", [])
+        if not layout["offset"] and not images:
+            return None
+        # Slot ids carry no content. Bind the suffix to all the images, including the parts
+        # after a cut inside a bidirectionally encoded image. Even equal patches can have
+        # different 2-D positions, and swapping two runs must change the digest.
+        digest = hashlib.sha256(b"inkling2-image-v1")
+        digest.update(json.dumps(layout, sort_keys=True, separators=(",", ":")).encode())
+        for pixels, n, offset, grid, output in zip(
+            images, layout["tokens"], layout["offset"], layout["grid"], layout["output"], strict=True,
+        ):
+            if (pixels.device.type != "cpu" or pixels.dtype != torch.bfloat16
+                    or pixels.shape != (n, PATCH_SIZE, PATCH_SIZE, 3) or output != VISION.output
+                    or len(grid) != 3 or grid[0] != 1 or grid[1] * grid[2] != n or n <= 0 or offset < 0):
+                raise ValueError("Inkling 2 image patches do not match the prompt layout")
+            digest.update(memoryview(pixels.contiguous().view(torch.uint8).numpy()))
+        return PromptPrefixVariant(min(layout["offset"]), digest.digest())
+
     def kv_labels(self) -> dict[str, dict[str, KVLabel]]:
         # a prompt is keyed, and its replies extend the keys where nothing drafts: a verify step's entries past what
         # it keeps are gone only at the next admit, so a drafting deployment's keys stop at the prompt, on both pools
+        walks = (PREFILL_TEXT, *media_walk_names(self.encoders)) if self.image_prefix_cache else (PREFILL_TEXT,)
         label = KVLabel(growth=(("decode", "decode_loop"),),
-                        keys=PrefixKeys("text_inputs", (PREFILL_TEXT,), growth=not self._k))
+                        keys=PrefixKeys("text_inputs", walks, growth=not self._k))
         labels = {KV_CACHE: {"main": label}}
         if self._k:
             labels[DRAFT_KV] = {"main": label}
@@ -248,7 +306,13 @@ class Inkling2Model(MultimodalDecoderModel):
 
     def kv_layout(self, layout: dict, length: int) -> dict:
         # the base's, mirrored onto DRAFT_KV when drafting
-        out = super().kv_layout(layout, length)
+        if self.image_prefix_cache and layout.get("offset"):
+            # All image slots advance by one. A single span keeps the restored position equal
+            # to the skipped token count even when the hit ends partway through an image.
+            span = Span("ids", media_walk_name(self.encoders), length, length, "text_inputs")
+            out = {KV_CACHE: {"main": LabelLayout(spans=(span,), growth=(("decode_loop", 1),))}}
+        else:
+            out = super().kv_layout(layout, length)
         if self._k:
             out[DRAFT_KV] = out[KV_CACHE]
         return out

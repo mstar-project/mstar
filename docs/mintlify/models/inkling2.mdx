@@ -145,7 +145,11 @@ print(reply.choices[0].message.content)
 
 - Each image uses `ceil(height / 40) × ceil(width / 40)` image tokens, plus message framing. An 800 × 600 image uses 300 image tokens. The total across one request is capped at 8,192 image tokens. These count toward the model context. Upload and decoded pixel limits also apply.
 - The loader reads PNG, JPEG, WebP and GIF. It takes the first frame, preserves the stored orientation, composites transparency on a gray checkerboard and pads the right and bottom edges without resizing.
-- A request with images runs the encoder once and skips prefix reuse for the whole prompt, including the draft cache when DSpark is enabled. Text-only requests still use prefix caching.
+- Both vision configs run the image encoder and skip prefix reuse for requests with images by default. Text-only requests still use prefix caching.
+
+To reuse a prefix across requests with images, [copy the vision config](/serving#custom-configs) and add `image_prefix_cache: true` under `model_kwargs`. Keep `vision: true` and leave prefix caching enabled. The encoder still runs for each request.
+
+From the first image onward, reuse requires the same prepared pixels, image order and positions across the whole prompt. If only the second image changes, the server can still reuse [cached text before the first image](#limits). This rule also applies to the DSpark draft cache.
 
 ## Settings and defaults {#options}
 
@@ -188,6 +192,7 @@ The draft count is not a setting. Every request knob in the table above works wi
 
 - Inputs are text and, with [vision](#vision) enabled, still images. Video and audio inputs are unsupported.
 - Prefix caching is on for text-only prompts in all four configs, and a hit restores each short convolution's state from a snapshot (`resources.sconv.prefix_slots`, 128). A hit skips only up to the last snapshot, which sits where a page of every KV pool ends: each `kv_cache` page, or with DSpark each boundary a `kv_cache` page and a `draft_kv` page share. With DSpark, a later turn reuses the earlier prompts but not the replies, since a verify step's rejected drafts stay in its pages until the next step. Without drafting, replies are reused too.
+- The server reserves at least one position for generation. With the default context of 1,048,576 positions, a prompt can use up to 1,048,575 tokens including message framing and image tokens. A larger output budget can reduce that limit.
 - One GPU. The model has no tensor-parallel layers yet.
 - A `min_p` above 0 is refused, since the checkpoint sets none.
 - Logprobs are off in the default config, so a request that sets `return_logprobs` is refused.

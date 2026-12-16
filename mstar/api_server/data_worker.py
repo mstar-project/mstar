@@ -60,6 +60,7 @@ from mstar.model.base import (
     Model,
     PrefixKeys,
     ProcessPromptOutput,
+    PromptPrefixVariant,
     PromptTooLongError,
     Span,
     TensorAndMetadata,
@@ -1024,7 +1025,9 @@ class PreprocessWorkerThread:
                 **model_kwargs,
             )
             root = input.prefix_root
+            processed = None
             if isinstance(prompt_tensors, ProcessPromptOutput):
+                processed = prompt_tensors
                 selected = input.model_kwargs or {}
                 model_kwargs.update(prompt_tensors.metadata)
                 if prompt_tensors.lora_adapter is not KEEP_ADAPTER or any(
@@ -1058,10 +1061,28 @@ class PreprocessWorkerThread:
             if _prefix_cache(model_kwargs):
                 if self._whole_reads:
                     self._check_whole_steps(layouts)
+                suffix = None
+                if processed is not None and self._keyed_labels:
+                    variant = self.model.prompt_prefix_variant(processed)
+                    if isinstance(variant, PromptPrefixVariant):
+                        if (type(variant.offset) is not int or variant.offset < 0
+                                or not isinstance(variant.digest, bytes)):
+                            raise RuntimeError("prompt_prefix_variant requires a nonnegative offset and bytes")
+                        # Keep these chains apart from text-only prompts. With no earlier
+                        # whole page in every pool, bind the whole prompt instead.
+                        root = fingerprint("prompt-prefix-ids", root)
+                        if variant.offset < max(self._prefix_page_sizes.values()):
+                            root = fingerprint("prompt-suffix", root, variant.offset, variant.digest)
+                        else:
+                            suffix = variant
+                    elif isinstance(variant, bytes):
+                        root = fingerprint("prompt-prefix", root, variant)
+                    elif variant is not None:
+                        raise RuntimeError("prompt_prefix_variant expected bytes, PromptPrefixVariant or None")
                 for spec in self._variant_specs:
                     root = self._fold_variant(spec, model_kwargs, root)
                 model_kwargs.update(self._prefix_keys(
-                    tensors, layouts, rows, input.file_paths, file_states, root=root,
+                    tensors, layouts, rows, input.file_paths, file_states, root=root, variant=suffix,
                 ))
         elif input.text is not None:
             # Fallback: encode as UTF-8 bytes -> uint8 tensor
@@ -1483,7 +1504,7 @@ class PreprocessWorkerThread:
     def _prefix_keys(
         self, tensors: dict, layouts: dict, rows: dict, file_paths: dict | None,
         file_states: dict[str, list[tuple[int, int, int]]],
-        root: bytes = b"",
+        root: bytes = b"", variant: PromptPrefixVariant | None = None,
     ) -> dict:
         """Key each page of every label's keyed spans, by resource and label.
 
@@ -1520,9 +1541,18 @@ class PreprocessWorkerThread:
                 pages, items = self._page_layout(
                     kv_label.keys, keyed, digests, tensors, page_size,
                 )
+                total = sum(span.length for span in keyed)
+                if variant is not None:
+                    if len(keyed) != 1 or keyed[0].kind != "ids" or not page_size <= variant.offset < total:
+                        raise RuntimeError("prompt prefix offset must lie in the single keyed ids span")
+                    # A zero-slot item leaves every id in place. PrefixChain.extend
+                    # and rebuild replace a partial key from just the ids, so bind
+                    # the preceding whole page if the variant starts in that tail.
+                    page = min(variant.offset // page_size, total // page_size - 1)
+                    digest = fingerprint("prompt-suffix", variant.offset, variant.digest)
+                    items[page] = [PageItem(0, 0, 0, digest)]
                 page_keys = chain(pages, items, root=root)
                 keys.setdefault(resource_key, {})[label] = page_keys
-                total = sum(span.length for span in keyed)
                 tails.setdefault(resource_key, {})[label] = (
                     pages[-1] if total % page_size else []
                 )

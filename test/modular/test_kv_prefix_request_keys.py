@@ -148,6 +148,7 @@ def _apply_chain(cfg, key: str, model_kwargs: dict | None) -> None:
         prefix_keys=(kwargs.get("prefix_keys") or {}).get(key),
         prefix_tail=(kwargs.get("prefix_tail") or {}).get(key),
         prefix_decode=(kwargs.get("prefix_decode") or {}).get(key),
+        prefix_root=kwargs.get("prefix_root"),
         prefix_cache=kwargs.get("prefix_cache"),
     )
 
@@ -207,6 +208,64 @@ def test_inkling2_vision_keeps_text_keys_and_never_keys_a_prompt_with_images(tmp
     kwargs = vision.communicator.sent[-1].body.model_kwargs
     assert kwargs["media_layout"]["tokens"] == [4]
     assert not {"prefix_keys", "prefix_tail", "prefix_decode"} & kwargs.keys()
+
+
+@pytest.mark.parametrize("suffix", ["", "_dspark"])
+def test_inkling2_image_reuse_keys_both_pools_by_the_ordered_prepared_images(tmp_path, monkeypatch, suffix):
+    import yaml
+    from PIL import Image
+    from test_startup_graph_validation import ROOT, _inkling2
+
+    path = ROOT / "configs" / f"inkling2_mini{suffix}_vision.yaml"
+    config = yaml.safe_load(path.read_text())
+    config["model_kwargs"]["image_prefix_cache"] = True
+    model = _inkling2(config["model"], config["model_kwargs"], tmp_path, monkeypatch)
+    worker = _worker(model, config)
+    assert "prefix_root" not in _run(worker)
+
+    def picture(name, color, size=(80, 80)):
+        path = tmp_path / f"{name}.png"
+        Image.new("RGB", size, color).save(path)
+        return str(path)
+
+    red, blue = picture("red", "red"), picture("blue", "blue")
+    wide = picture("wide", "red", (160, 40))  # identical flattened patches, different grid
+
+    def send(first, second, text="look " * 300, **kwargs):
+        worker._process_input(PreprocessInput(
+            request_id=f"picture{len(worker.communicator.sent)}", text=text, file_paths={"image": [first, second]},
+            input_modalities=["text", "image", "image"], output_modalities=["text"], model_kwargs=kwargs,
+        ))
+        return worker.communicator.sent[-1].body.model_kwargs
+
+    original = send(red, blue)
+    same = send(picture("copy", "red"), blue)
+    assert original["media_layout"]["tokens"] == [4, 4]
+    assert original["prefix_root"] == same["prefix_root"]
+    assert original["prefix_keys"] == same["prefix_keys"]
+    assert set(original["prefix_keys"]) == ({"kv_cache", "draft_kv"} if suffix else {"kv_cache"})
+    spoofed = {k: original[k] for k in ("prefix_root", "prefix_keys", "kv_layout", "media_layout")}
+    changed = send(wide, blue, **spoofed)
+    assert changed["media_layout"] != original["media_layout"]
+    for other in (changed, send(red, red), send(blue, red)):
+        assert other["prefix_root"] == original["prefix_root"]
+        for pool, labels in original["prefix_keys"].items():
+            cfg = _handed_over(other, pool)
+            assert cfg.prefix_root == other["prefix_root"]
+            size = worker._prefix_page_sizes[pool]
+            offset = original["media_layout"]["offset"][0]
+            # Both pools bind the page containing the first image. In a partial
+            # tail, protect its preceding page before decode replaces the tail.
+            whole = len(labels["main"]) - bool(cfg.prefix_tail["main"])
+            shared = min(offset // size, whole - 1)
+            assert shared >= 1
+            before, after = labels["main"], cfg.prefix_keys["main"]
+            assert before[:shared] == after[:shared]
+            assert set(before[shared:]).isdisjoint(after[shared:])
+    shifted = send(red, blue, text="x" + "look " * 300)
+    assert shifted["prefix_keys"] != original["prefix_keys"]
+    disabled = send(red, blue, prefix_cache=False, **spoofed)
+    assert not {"prefix_root", "prefix_keys", "prefix_tail", "prefix_decode"} & disabled.keys()
 
 
 def test_the_deployments_page_size_is_the_one_that_pages_the_stream():
