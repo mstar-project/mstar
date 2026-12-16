@@ -5,8 +5,10 @@ import logging
 import math
 import os
 import queue
+import struct
 import threading
 import time
+from array import array as UIntArray
 from collections import deque
 from collections.abc import Callable, Collection
 from concurrent.futures import Future
@@ -76,7 +78,7 @@ from mstar.model.media_limits import (
     check_file_counts,
     check_media_limits,
 )
-from mstar.model.utils import TextOutput
+from mstar.model.utils import TextOutput, drop_stop_tokens
 from mstar.observability.catalog import STATUS_INTERVAL_S
 from mstar.observability.recorders import EdgeTransfers
 from mstar.profile.format import InputInfo, RxInfo, TxInfo
@@ -132,6 +134,11 @@ def ends_reply(token: int, text: TextOutput | None, request_kwargs: dict | None)
     """Whether a sampled text token ended its reply: one of the model's declared
     stop ids, unless the request set ``ignore_eos``."""
     return text is not None and token in text.stop_token_ids and not (request_kwargs or {}).get("ignore_eos")
+
+
+def id_bytes(ids: list[int]) -> bytes:
+    """Token ids as a ``token`` chunk carries them to mstar-server: 4 bytes little endian an id."""
+    return struct.pack(f"<{len(ids)}I", *ids)
 
 
 def _sha256(path: str) -> bytes:
@@ -349,6 +356,8 @@ class PreprocessWorker:
             copy_workers=cpus.plan().copy_workers,
         )
 
+        # With metrics or profiling, the bridge installs this before the frontend accepts requests.
+        self.reply_byte_lengths = UIntArray("I")
         self.thread = Thread(
             target=_preprocess_loop,
             kwargs=dict(
@@ -367,6 +376,7 @@ class PreprocessWorker:
                 model=model,
                 enable_prof=enable_prof,
                 timing_requested=self.timing_requested,
+                reply_byte_lengths=self.reply_byte_lengths,
                 worker_metrics_requested=self.worker_metrics_requested,
                 model_config=model_config,
                 enable_nvtx=enable_nvtx,
@@ -629,6 +639,9 @@ class RequestOutputState:
     # the prompt's token count, until the request's first text chunk carries it
     # (its readers keep the count they last saw)
     prompt_tokens: int | None = None
+    # mstar-server writes the text from its ids (``frontend_detok``): text
+    # chunks go out as the ids, stop tokens dropped as from the text
+    ids_out: bool = False
 
 
 class EncodedOutput(NamedTuple):
@@ -745,6 +758,7 @@ class PreprocessWorkerThread:
         enable_nvtx: bool=False,
         wakeup: EventWakeup | None = None,
         timing_requested: threading.Event | None = None,
+        reply_byte_lengths: UIntArray | None = None,
         worker_metrics_requested: threading.Event | None = None,
         conductor_outbox: queue.Queue | None = None,
         is_pending: Callable[[str], bool] | None = None,
@@ -809,6 +823,7 @@ class PreprocessWorkerThread:
         self.device = device
         self.model = model
         self.enable_prof = enable_prof
+        self.reply_byte_lengths = reply_byte_lengths if reply_byte_lengths is not None else UIntArray("I")
         # Preprocess-finish times are reported when enable_prof or this is set,
         # the data worker's own metrics only when this is set.
         self.timing_requested = timing_requested if timing_requested is not None else threading.Event()
@@ -1005,15 +1020,17 @@ class PreprocessWorkerThread:
         # Likewise only process_prompt sets the model's INTERNAL_KWARGS and the
         # LongRoPE ceiling (which picks the request's table and prefix variant),
         # and only this worker knows which client streams the opening leaves open.
+        # A prompt's ids come from mstar-server's render alone (``input.prompt_ids``).
         internal = getattr(self.model, "INTERNAL_KWARGS", ())
         for name in (
             "prefix_keys", "prefix_tail", "prefix_decode", "kv_layout", "state_layout", "state_sizes", "keyed_spans",
-            "prefix_root", "stream_lead_items", "open_streams", MAX_POSITION_KWARG, *internal,
+            "prefix_root", "stream_lead_items", "open_streams", "prompt_ids", MAX_POSITION_KWARG, *internal,
         ):
             model_kwargs.pop(name, None)
         open_streams = self._client_edges - input.ends
         num_prompt_tokens = 0
         if self.model is not None:
+            rendered = {} if input.prompt_ids is None else {"prompt_ids": input.prompt_ids}
             prompt_tensors = self.model.process_prompt(
                 input.text,
                 input.input_modalities,
@@ -1022,6 +1039,7 @@ class PreprocessWorkerThread:
                 input_metadata=input_metadata,
                 prompt_parts=input.prompt_parts,
                 open_streams=open_streams,
+                **rendered,
                 **model_kwargs,
             )
             root = input.prefix_root
@@ -1145,7 +1163,10 @@ class PreprocessWorkerThread:
             call.held.append(HeldItems(self._store_held(input.request_id, stream_items), None))
 
         self.request_model_kwargs[input.request_id] = model_kwargs
-        self.request_output_state[input.request_id] = RequestOutputState(prompt_tokens=num_prompt_tokens)
+        self.request_output_state[input.request_id] = RequestOutputState(
+            prompt_tokens=num_prompt_tokens,
+            ids_out=input.frontend_detok and self.model is not None and self.model.text_output() is not None,
+        )
         preprocess_only = getattr(self.model, "PREPROCESS_ONLY_KWARGS", ())
         conductor_kwargs = {k: v for k, v in model_kwargs.items() if k not in preprocess_only}
         msg = ConductorMessage(
@@ -1839,13 +1860,18 @@ class PreprocessWorkerThread:
             logprobs = logprobs and [logprobs[i] for i in keep]
             loops = loops and [loops[i] for i in keep]
         kwargs = self.request_model_kwargs
+        as_ids = [self._as_ids(rid, item.modality) for rid in rids]
+        others = [i for i, ids in enumerate(as_ids) if not ids]
         # one step's values share one call, split evenly across its rows; on
         # a failed call a row is also charged its own retry
         start = time.perf_counter() if self.enable_prof else None
         try:
-            datas = self.model.postprocess_inline(
-                values, item.modality, [kwargs.get(rid) for rid in rids],
-            )
+            datas = {}
+            if others:
+                written = self.model.postprocess_inline(
+                    [values[i] for i in others], item.modality, [kwargs.get(rids[i]) for i in others],
+                )
+                datas = dict(zip(others, written, strict=True))
         except Exception:  # noqa: BLE001 — retried row by row below
             # so a failure fails only the request it belongs to
             datas = None
@@ -1861,7 +1887,11 @@ class PreprocessWorkerThread:
             sequence = state.next_sequence
             state.next_sequence += 1
             try:
-                if datas is None:
+                text_bytes = 0
+                if as_ids[i]:
+                    data, text_bytes = self._pack_reply_ids(
+                        drop_stop_tokens([values[i]], text.stop_token_ids, kwargs.get(request_id)))
+                elif datas is None:
                     row_start = time.perf_counter() if start is not None else None
                     data = self.model.postprocess_inline(
                         [values[i]], item.modality, [kwargs.get(request_id)],
@@ -1881,9 +1911,9 @@ class PreprocessWorkerThread:
                     request_id,
                     sequence,
                     ResultChunk(
-                        request_id=request_id, modality=item.modality, data=data, metadata=metadata,
-                        postprocess_s=postprocess_s, num_tokens=num_tokens,
-                        stopped=ends_reply(values[i], text, kwargs.get(request_id)),
+                        request_id=request_id, modality="token" if as_ids[i] else item.modality, data=data,
+                        metadata=metadata, postprocess_s=postprocess_s, num_tokens=num_tokens,
+                        stopped=ends_reply(values[i], text, kwargs.get(request_id)), text_bytes=text_bytes,
                     ),
                 )
             except Exception as exc:  # noqa: BLE001 — must reach the client
@@ -1891,6 +1921,22 @@ class PreprocessWorkerThread:
                     request_id, exc, f"{item.modality} output postprocessing",
                     sequence=sequence,
                 )
+
+    def _pack_reply_ids(self, ids: list[int]) -> tuple[bytes, int]:
+        """Count the bytes mstar-server writes for these stop-filtered ids. Unknown ids write nothing."""
+        size = 0
+        if self.enable_prof or self.timing_requested.is_set():
+            lengths = self.reply_byte_lengths
+            for token in ids:
+                if token < len(lengths):
+                    size += lengths[token]
+        return id_bytes(ids), size
+
+    def _as_ids(self, request_id: str, modality: str) -> bool:
+        """A text chunk of a request whose text mstar-server writes from its ids
+        (``frontend_detok``): it goes out as those ids, modality ``token``."""
+        state = self.request_output_state.get(request_id)
+        return modality == "text" and state is not None and state.ids_out
 
     def _wants_token_ids(self, request_id: str, modality: str) -> bool:
         """A text chunk of a request that set ``return_token_ids``."""
@@ -1958,10 +2004,16 @@ class PreprocessWorkerThread:
         if self.enable_nvtx:
             profiler.range_push(f"dataworker.postprocess.{modality}")
         start = time.perf_counter() if read_time is not None else None
-        postprocessed = self.model.postprocess(
-            tensor, modality,
-            request_kwargs=self.request_model_kwargs.get(request_id),
-        )
+        request_kwargs = self.request_model_kwargs.get(request_id)
+        text_bytes = 0
+        if self._as_ids(request_id, modality) and not tensor.is_floating_point():
+            text = self.model.text_output()
+            postprocessed, text_bytes = self._pack_reply_ids(
+                drop_stop_tokens(tensor, text.stop_token_ids, request_kwargs))
+            out_modality = "token"
+        else:
+            postprocessed = self.model.postprocess(tensor, modality, request_kwargs=request_kwargs)
+            out_modality = modality
         postprocess_s = time.perf_counter() - start if start is not None else 0.0
         if self.enable_nvtx:
             profiler.range_pop()
@@ -2019,8 +2071,9 @@ class PreprocessWorkerThread:
             sequence,
             ResultChunk(
                 request_id=request_id,
-                modality=modality,
+                modality=out_modality,
                 data=postprocessed,
+                text_bytes=text_bytes,
                 metadata=chunk_metadata,
                 read_time=read_time,
                 postprocess_s=postprocess_s,

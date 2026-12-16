@@ -850,6 +850,8 @@ class APIServer:
         file_streams: dict[str, list[str | None]] | None = None,
         raw_inputs: dict[str, list[torch.Tensor]] | None = None,
         report_usage: bool = False,
+        prompt_ids: torch.Tensor | None = None,
+        frontend_detok: bool = False,
     ) -> str:
         """Build a :class:`NewRequestConductor` and send it to the conductor.
 
@@ -887,6 +889,13 @@ class APIServer:
 
         ``report_usage`` ends a successful request's chunks with a ``usage``
         chunk (:func:`usage_chunk`).
+
+        ``prompt_ids`` are the prompt rendered already, by ``mstar-server`` for a model with a
+        ``server_prompt``, as a 1-D int64 tensor: ``process_prompt`` takes them in place of ``text``.
+
+        ``frontend_detok``: ``mstar-server`` writes the reply's text from its ids, so each text
+        chunk goes out as the ids it would write (modality ``token``, 4 bytes little endian an
+        id), its stop tokens dropped as from the text.
         """
         if raw_inputs is not None:
             _check_raw_inputs(raw_inputs, file_paths)
@@ -971,6 +980,8 @@ class APIServer:
             ends=ending,
             streaming=streaming,
             raw_inputs=raw_inputs,
+            prompt_ids=prompt_ids,
+            frontend_detok=frontend_detok,
         ))
 
         request_log.debug(
@@ -1413,6 +1424,10 @@ class APIServer:
                         result_chunk.modality, result_chunk.request_id
                     )
                     rid = result_chunk.request_id
+                    if metrics is not None or self.log_stats:
+                        modality, size = result_chunk.modality, len(result_chunk.data)
+                        if modality == "token":
+                            modality, size = "text", result_chunk.text_bytes
                     with self.request_lock:
                         req = self.pending_requests.get(rid)
                         if req is None:
@@ -1432,8 +1447,6 @@ class APIServer:
                         req.profile.timing.output_postprocess_s += result_chunk.postprocess_s
                         req.completion_tokens += result_chunk.num_tokens
                         req.stopped |= result_chunk.stopped
-                        if metrics is not None and result_chunk.modality != "error":
-                            req.first_chunk_times.setdefault(result_chunk.modality, now)
                         if req.request_id is not None:
                             result_chunk.request_id = req.request_id
                         if result_chunk.modality == "error":
@@ -1442,13 +1455,15 @@ class APIServer:
                                 rid, req.request_id,
                             ).encode("utf-8")
                         req.chunks.append(result_chunk)
+                        if metrics is not None and modality != "error":
+                            req.first_chunk_times.setdefault(modality, now)
                         if self.log_stats:
-                            info = req.output_totals.get(result_chunk.modality)
+                            info = req.output_totals.get(modality)
                             if info is None:
-                                info = OutputInfo(modality=result_chunk.modality, count=0, total_bytes=0)
-                                req.output_totals[result_chunk.modality] = info
+                                info = OutputInfo(modality=modality, count=0, total_bytes=0)
+                                req.output_totals[modality] = info
                             info.count += 1
-                            info.total_bytes += len(result_chunk.data)
+                            info.total_bytes += len(result_chunk.data) if modality == "error" else size
                         sink = req.sink
                         if sink is not None and result_chunk.modality != "error":
                             batch = to_relay.get(id(sink))
@@ -1474,9 +1489,11 @@ class APIServer:
                             # client lets go of the request.
                             self.recently_completed[rid] = time.time()
                     if metrics is not None and result_chunk.modality != "error":
-                        metrics.record_chunk(
-                            result_chunk.modality, result_chunk.data, result_chunk.metadata,
-                        )
+                        try:
+                            metrics.record_chunk(modality, size, result_chunk.metadata)
+                        except Exception:
+                            # The queue was drained as a batch. All chunks still need delivery and wakeups.
+                            logger.exception("Could not record output metrics for %s", rid)
                 if to_wake:
                     notify_many(to_wake.values())
                 for sink, reqs in to_relay.values():
@@ -2325,6 +2342,31 @@ def _set_preprocess_threads(model, config: dict) -> None:
     torch.set_num_threads(int(threads))
 
 
+def _server_prompt(model, config: dict, *, account_reply_bytes: bool) -> dict | None:
+    """The model's ``server_prompt``, with the threads ``mstar-server`` renders its chats on:
+    ``config.yaml``'s ``prompt_render_threads`` and ``prompt_tokenizer_threads``, else the CPU plan's; and
+    the ids its text output leaves out where the server can write a reply from its ids (``byte_level_drops``),
+    else None. Metrics and profiles require the decoder's byte lengths at startup."""
+    if os.getenv("MSTAR_FASTOKENS") != "1":
+        return None
+
+    from mstar.model.utils import byte_level_drops
+
+    prompt = model.server_prompt()
+    if prompt is None:
+        return None
+    plan = cpus.plan()
+    return {
+        **prompt,
+        "render_threads": positive_int(
+            "prompt_render_threads", config.get("prompt_render_threads", plan.prompt_render_threads)),
+        "tokenizer_threads": positive_int(
+            "prompt_tokenizer_threads", config.get("prompt_tokenizer_threads", plan.prompt_tokenizer_threads)),
+        "reply_drops": byte_level_drops(model.text_output()),
+        "account_reply_bytes": account_reply_bytes,
+    }
+
+
 def main(argv: list[str] | None = None):
     from mstar.utils.config_yaml import load_config
 
@@ -2464,6 +2506,9 @@ def main(argv: list[str] | None = None):
         # default; --host 0.0.0.0 for the multi-node / container case).
         os.environ.setdefault("MSTAR_SERVER_HOST", args.host)
         model = api_server.model
+        prompt = _server_prompt(
+            model, config, account_reply_bytes=log_stats or args.enable_metrics,
+        ) if model is not None else None
         rust_proc = launch_rust_server(
             rust_frontend_bin, model_name,
             args.port, bridge_dir, args.upload_dir, api_key=api_key,
@@ -2475,10 +2520,11 @@ def main(argv: list[str] | None = None):
             ws_max_bytes=_ws_max_size(config),
             client_streams=api_server.client_streams,
             realtime=realtime_facts(api_server, get_adapter(model_name), bridge_dir),
-            chat_template=chat_template_facts(get_adapter(model_name), model))
+            chat_template=chat_template_facts(get_adapter(model_name), model),
+            prompt=prompt)
         logger.info("Starting mstar API server (mstar-server) on port %s",
                     args.port)
-        bridge = RustFrontendBridge(api_server, bridge_dir)
+        bridge = RustFrontendBridge(api_server, bridge_dir, takes_prompt_ids=prompt is not None)
         api_server.set_on_fatal(bridge.stop)
         Thread(target=_stop_with, args=(rust_proc, bridge), name="mstar-server-watch", daemon=True).start()
         bridge.run(frontend=rust_proc)

@@ -32,6 +32,7 @@ mod bridge;
 mod client_errors;
 mod generation_kwargs;
 mod media;
+mod prompt;
 mod protocol;
 mod realtime;
 mod refusals;
@@ -82,7 +83,10 @@ use serving::{
 async fn main() {
     const USAGE: &str = concat!(
         "usage: mstar-server <model_name> [port] [conductor_socket_dir] [upload_dir]\n",
-        "       mstar-server --source-hash",
+        "       mstar-server --source-hash\n",
+        "       mstar-server --check-tokenizer <checkpoint_dir>\n",
+        "       mstar-server --render-prompt <renderer> <checkpoint_dir>\n",
+        "       mstar-server --token-bytes <checkpoint_dir> [<id left out>...]",
     );
     // The content hashes of the rust/ and rust/server/ sources this binary was
     // built from: the rlib's own, then build.rs's. find_server_binary reads
@@ -105,6 +109,93 @@ async fn main() {
     }
     if model_name == "--source-hash" {
         println!("{sources}");
+        return;
+    }
+    if model_name == "--check-tokenizer" {
+        // whether fastokens loads a checkpoint's tokenizer.json, so serving it takes no
+        // fallback (test_rust_prompt holds the shipped checkpoints to it)
+        let Some(dir) = std::env::args().nth(2) else {
+            eprintln!("{USAGE}");
+            std::process::exit(2);
+        };
+        let path = std::path::Path::new(&dir).join("tokenizer.json");
+        match tokenizer::HuggingFaceTokenizer::new_fastokens(&path) {
+            Ok(_) => println!("fastokens loads {}", path.display()),
+            Err(e) => {
+                println!("fastokens refuses {}: {e}", path.display());
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if model_name == "--render-prompt" {
+        // Read one adapter's model_kwargs per line and write the prompt IDs or refusal.
+        // test_rust_prompt checks them against the model's Python renderer.
+        let (Some(name), Some(dir)) = (std::env::args().nth(2), std::env::args().nth(3)) else {
+            eprintln!("{USAGE}");
+            std::process::exit(2);
+        };
+        let dir = std::path::PathBuf::from(dir);
+        let renderer = tokenizer::load(&dir)
+            .map_err(|e| format!("{}: {e}", dir.display()))
+            .and_then(|t| prompt::Renderer::new(&name, t))
+            .unwrap_or_else(|e| {
+                eprintln!("{e}");
+                std::process::exit(2);
+            });
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Chat {
+            model_kwargs: Map<String, Value>,
+        }
+        for line in std::io::stdin().lines() {
+            let line = line.expect("stdin reads");
+            let out = match serde_json::from_str::<Chat>(&line) {
+                Ok(chat) => match renderer.render(&chat.model_kwargs) {
+                    Ok(ids) => json!({"ids": ids}),
+                    Err((status, message)) => json!({"status": status, "error": message}),
+                },
+                Err(e) => json!({"status": 400, "error": e.to_string()}),
+            };
+            println!("{out}");
+        }
+        return;
+    }
+    if model_name == "--token-bytes" {
+        // each id's bytes as the server writes a reply (tokenizer::ByteTable), the ids after the
+        // checkpoint left out (prompt::Facts::reply_drops), in hex, a line an id from 0
+        // (test_rust_prompt checks them against the model's Python text output)
+        let Some(dir) = std::env::args().nth(2) else {
+            eprintln!("{USAGE}");
+            std::process::exit(2);
+        };
+        let drops: Vec<u32> = std::env::args()
+            .skip(3)
+            .map(|id| id.parse())
+            .collect::<Result<_, _>>()
+            .unwrap_or_else(|e| {
+                eprintln!("an id to leave out is not a token id: {e}");
+                std::process::exit(2);
+            });
+        let table = tokenizer::load(std::path::Path::new(&dir))
+            .map_err(|e| format!("{dir}: {e}"))
+            .and_then(|t| {
+                t.byte_table(&drops)
+                    .ok_or_else(|| format!("{dir}: the decoder is not byte-level alone"))
+            })
+            .unwrap_or_else(|e| {
+                eprintln!("{e}");
+                std::process::exit(2);
+            });
+        use std::io::Write as _;
+        let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+        let mut bytes = Vec::new();
+        for id in 0..table.len() as u32 {
+            bytes.clear();
+            table.extend([id], &mut bytes);
+            let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+            writeln!(out, "{hex}").expect("stdout writes");
+        }
         return;
     }
     let port: u16 = std::env::args()
@@ -135,14 +226,12 @@ async fn main() {
         eprintln!("no conductor socket dir given — mock generator (HTTP/adapter/media layer only)");
     }
 
-    // Optional Rust-side tokenizer (the frontend-tokenizes fast path): loaded
-    // from MSTAR_TOKENIZER for adapters that flag frontend_tokenizes() and for
-    // /generate's `tokenize` field. Absent => every model ships text and the
-    // model side tokenizes (the multimodal-safe default).
-    let tok = std::env::var("MSTAR_TOKENIZER").ok().map(|path| {
-        let t = tokenizer::Tok::from_file(&path).expect("load MSTAR_TOKENIZER");
-        eprintln!("tokenizer loaded from {path} ({} vocab)", t.vocab_size());
-        Arc::new(t)
+    // The renderer of a model whose prompts render here (`prompt::Facts`), on
+    // its checkpoint's tokenizer. Without the launcher's facts, every model is
+    // sent text and renders its own prompts.
+    let prompts = load_prompts(bridge.as_deref()).await.unwrap_or_else(|e| {
+        eprintln!("{e}");
+        std::process::exit(2);
     });
 
     let python_adapter = std::env::var("MSTAR_OPENAI_ADAPTER").unwrap_or_default();
@@ -175,7 +264,7 @@ async fn main() {
         sample_rate,
         request_timeout,
         max_images_per_request,
-        tok,
+        prompts,
         bridge,
         refusals: refusals.clone(),
         served,
@@ -301,6 +390,19 @@ async fn main() {
         .await
         .unwrap();
     transcription::remove_local_uploads();
+}
+
+/// Install the decoder's byte lengths before binding HTTP. When replies
+/// already arrive as text the data worker counts their bytes directly.
+async fn load_prompts(bridge: Option<&Bridge>) -> Result<Option<Arc<prompt::Prompts>>, String> {
+    let Some(facts) = prompt::facts()? else { return Ok(None) };
+    let prompts = prompt::Prompts::load(&facts)?;
+    if let Some(table) = prompts.byte_table().filter(|_| facts.account_reply_bytes) {
+        let bridge = bridge.ok_or("reply byte accounting requires a backend bridge")?;
+        bridge.install_reply_byte_lengths(table).await
+            .map_err(|e| format!("could not install reply byte lengths for accounting: {e}"))?;
+    }
+    Ok(Some(Arc::new(prompts)))
 }
 
 /// Exits once the process that launched this one is gone (`mstar serve`
@@ -832,22 +934,24 @@ struct ChatSubmission {
     stops: Vec<String>,
 }
 
-/// `req` translated by `adapter`; a refusal is the 400's text, with any
-/// upload it saved removed. As the Python route answers them, the adapter's
-/// refusals may quote what the client sent, so paths are cut to their base
-/// names, and an unknown LoRA adapter (`lora_kwargs`) is quoted as sent.
+/// `req` translated by `adapter`, and rendered to prompt ids where the server
+/// renders the model's prompts ([`prompt::Prompts`]); a refusal is its status
+/// and text, with any upload it saved removed. As the Python route answers
+/// them, the adapter's refusals may quote what the client sent, so paths are
+/// cut to their base names, and an unknown LoRA adapter (`lora_kwargs`) is
+/// quoted as sent.
 async fn chat_submission(
     st: &AppState,
     adapter: &'static dyn OpenAIAdapter,
     req: ChatCompletionRequest,
-) -> Result<ChatSubmission, String> {
+) -> Result<ChatSubmission, (u16, String)> {
     let (dir, remote) = (st.upload_dir.clone(), st.allow_remote);
     let (req, translated) = blocking(move || {
         let args = adapter.chat_to_request(&req, &dir, remote);
         (req, args)
     })
     .await;
-    let mut args = translated.map_err(|e| scrub_paths(&e))?;
+    let mut args = translated.map_err(|e| (400, scrub_paths(&e)))?;
     let read = adapter
         .output_parser(&req)
         .and_then(|parser| Ok((parser, adapter.stop_strings(&req)?)))
@@ -855,8 +959,13 @@ async fn chat_submission(
         .and_then(|(parser, stops)| {
             // resolved before it is submitted: the response names the adapter that serves it
             Ok((st.served.select(req.model.as_deref(), &mut args.model_kwargs)?, parser, stops))
-        });
-    match read {
+        })
+        .map_err(|e| (400, e));
+    let rendered = match (read, &st.prompts) {
+        (Ok(read), Some(prompts)) => render_chat(prompts, &mut args).await.map(|()| read),
+        (read, _) => read,
+    };
+    match rendered {
         Ok((served, parser, stops)) => {
             let model = served.unwrap_or_else(|| st.model_name.clone());
             Ok(ChatSubmission { req, args, model, parser, stops })
@@ -866,6 +975,19 @@ async fn chat_submission(
             Err(e)
         }
     }
+}
+
+/// A chat's submission as prompt ids: the model kwargs the renderer reads
+/// leave, and the text and parts with them.
+async fn render_chat(prompts: &prompt::Prompts, args: &mut SubmitArgs) -> Result<(), (u16, String)> {
+    let ids = prompts
+        .render(&mut args.model_kwargs)
+        .await
+        .map_err(|(status, e)| (status, scrub_paths(&e)))?;
+    args.prompt_ids = Some(ids);
+    args.text = None;
+    args.parts.clear();
+    Ok(())
 }
 
 async fn chat_completions(State(st): State<AppState>, request: Request<Body>) -> Response {
@@ -892,20 +1014,13 @@ async fn chat_completions(State(st): State<AppState>, request: Request<Body>) ->
         stops,
     } = match chat_submission(&st, adapter, req).await {
         Ok(sub) => sub,
-        Err(e) => return error(400, &e, "invalid_request_error"),
+        Err((status, e)) => return error(status, &e, error_type(status)),
     };
     let include_usage = req
         .stream_options
         .as_ref()
         .and_then(|o| o.include_usage)
         .unwrap_or(false);
-    // Frontend-tokenizes fast path: flagged adapters with a loaded tokenizer
-    // submit token ids and detokenize the reply in Rust, off the GIL.
-    if adapter.frontend_tokenizes() {
-        if let (Some(tok), Some(text)) = (&st.tok, args.text.take()) {
-            args.tokens = Some(tok.encode(&text));
-        }
-    }
     let request_id = rid("chatcmpl");
     let stream = req.stream.unwrap_or(false);
     // Every stream, and a whole reply with structure in its text (reasoning,
@@ -1997,22 +2112,12 @@ async fn generate_finish(
     };
     let request_id = request_id.unwrap_or_else(|| Uuid::new_v4().to_string());
 
-    // `tokenize=true`: encode the text in Rust and submit token ids; the
-    // reply's text streams back as token ids and detokenizes here too.
-    let mut tokens: Option<Vec<u32>> = None;
     if tokenize {
-        let Some(tok) = &st.tok else {
-            return detail_error(400, "tokenize=true requires the server to be started \
-                                      with MSTAR_TOKENIZER");
-        };
-        tokens = Some(tok.encode(text.as_deref().unwrap_or("")));
-        text = None; // the model side must use the ids, not re-tokenize
-        parts.clear();
+        return detail_error(400, "tokenize=true is not supported for /generate");
     }
 
     let args = SubmitArgs {
         text,
-        tokens,
         file_paths: uploads.keep(),
         input_modalities,
         output_modalities,
@@ -2221,7 +2326,7 @@ mod tests {
             sample_rate: 24000,
             request_timeout: std::time::Duration::from_secs(5),
             max_images_per_request: 10,
-            tok: None,
+            prompts: None,
             bridge,
             refusals: Arc::new(refusals::Refusals::default()),
             served: Arc::new(served_models::ServedModels::from_env("m")),
@@ -2515,7 +2620,7 @@ mod tests {
         for (field, value, detail) in [
             ("model_kwargs", "[1]", "model_kwargs must be a JSON object"),
             ("model_kwargs", "{", "model_kwargs must be valid JSON"),
-            ("tokenize", "true", "tokenize=true requires the server to be started with MSTAR_TOKENIZER"),
+            ("tokenize", "true", "tokenize=true is not supported for /generate"),
             ("input_modalities", "video_frame", "'video_frame' is an output-only modality"),
             ("request_id", "a/b", "request_id must be at most 128 characters from [A-Za-z0-9._:-]"),
             ("request_id", long_id.as_str(), "request_id must be at most 128 characters from [A-Za-z0-9._:-]"),

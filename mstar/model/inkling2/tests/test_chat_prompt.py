@@ -11,6 +11,7 @@ import pickle
 from pathlib import Path
 
 import pytest
+import torch
 
 from mstar.model.inkling2.prompt import END_MESSAGE, FRAMING, KINDS, MESSAGE_SYSTEM, InklingPrompt
 
@@ -57,6 +58,31 @@ def test_a_long_text_stays_text(model):
 
 USER = [{"role": "user", "content": "hi"}]
 F = {"type": "function", "function": {"name": "f"}}
+
+
+def test_mstar_servers_render_is_the_prompt(model):
+    """A chat mstar-server rendered (``server_prompt``) arrives as ``prompt_ids``, which are the prompt
+    (`MultimodalDecoderModel.intake`)."""
+    rendered = model.intake(None, ["text"], prompt_parts=[], prompt_ids=torch.tensor([5, 6]), messages=USER)
+    assert rendered.pads.ids.tolist() == [5, 6]
+
+
+def test_mstar_server_renders_from_the_checkpoints_tokenizer(tmp_path):
+    from mstar.model.inkling2.inkling2_model import Inkling2Model
+
+    model = Inkling2Model.__new__(Inkling2Model)
+    model.local_dir = tmp_path
+    assert model.server_prompt() == {"renderer": "inkling2", "checkpoint": str(tmp_path)}
+
+
+def test_vision_keeps_image_positions_and_uploads_in_model_intake(model, monkeypatch):
+    """Rust text rendering would clear prompt parts, dropping the position of each image."""
+    from mstar.model.inkling2.inkling2_model import VISION, _prepare_image
+    from mstar.model.inkling2.prompt import IMAGE_SLOT_ID
+    from mstar.model.multimodal_decoder import MediaIntake
+
+    monkeypatch.setattr(model, "media", (MediaIntake("image", VISION, IMAGE_SLOT_ID, _prepare_image),))
+    assert model.server_prompt() is None
 
 
 @pytest.mark.parametrize("fields,error", [

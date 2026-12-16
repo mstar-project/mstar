@@ -37,6 +37,8 @@ class ResultChunk:
     # ``usage`` chunk (a stream that opens with it, a reply the handler ends at a
     # stop string).
     prompt_tokens: int | None = None
+    # Logical bytes in a token chunk, counted before the ids are packed.
+    text_bytes: int = 0
 
 
 # The modality of the chunk that ends a request submitted with
@@ -194,6 +196,11 @@ class PreprocessInput:
     # in place of that modality's files (an image is RGB uint8 ``[3, H, W]``):
     # each goes to ``Model.load_decoded_<modality>``, with no file between.
     raw_inputs: dict[str, list["torch.Tensor"]] | None = None
+    # The prompt rendered already, by mstar-server for a model with a ``server_prompt``, as a 1-D int64
+    # tensor: ``process_prompt`` takes it as ``prompt_ids``, in place of ``text``.
+    prompt_ids: "torch.Tensor | None" = None
+    # mstar-server writes the reply's text from its ids: text chunks go out as ids (modality ``token``)
+    frontend_detok: bool = False
 
 
 @dataclass

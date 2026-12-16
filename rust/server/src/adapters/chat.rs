@@ -47,7 +47,7 @@ impl OpenAIAdapter for Qwen3Omni {
             mk.insert("voice".to_string(), Value::from(voice));
         }
         Ok(SubmitArgs {
-            tokens: None,
+            prompt_ids: None,
             report_usage: false,
             text,
             file_paths,

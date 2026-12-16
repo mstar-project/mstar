@@ -204,6 +204,28 @@ class _StoppingModel(_Model):
         return TextOutput(SimpleNamespace(token_bytes=lambda i: b"x", to_bytes=lambda ids: b"x" * len(ids)), {STOP_ID})
 
 
+def test_a_request_whose_text_mstar_server_writes_gets_it_as_ids():
+    """``frontend_detok`` marks the request's text to go out as ids, where the model has text output; a model
+    that writes its own text keeps writing it."""
+    for model, wants in ((_StoppingModel(), True), (_Model(), False)):
+        worker = _data_worker(model)
+        for rid, detok in (("text", False), ("ids", True)):
+            worker._process_input(PreprocessInput(
+                request_id=rid, text=PROMPT, file_paths=None, input_modalities=["text"],
+                output_modalities=["text"], model_kwargs={}, frontend_detok=detok,
+            ))
+        assert not worker.request_output_state["text"].ids_out
+        assert worker.request_output_state["ids"].ids_out is wants
+        if wants:
+            worker.timing_requested.set()
+            worker.reply_byte_lengths.extend([0, 3, 7, 1])
+            worker._emit_inline_tokens(InlineTokens(["ids"], [1], "text"))
+            worker.tensor_uuid_to_metadata_per_request["ids"] = {1: {}}
+            worker._postprocess_inline("ids", 1, "text", 1, torch.tensor([0, 3, 999, STOP_ID]), None)
+            # Dropped special, unknown id and stop contribute no bytes.
+            assert [worker.out_queue.get_nowait().text_bytes for _ in range(2)] == [3, 1]
+
+
 def test_a_chunk_that_ends_on_a_stop_token_says_so():
     worker = _data_worker(_StoppingModel())
     worker.request_model_kwargs["i"] = {"ignore_eos": True}

@@ -173,6 +173,26 @@ def test_cleanup_of_tokenization_spaces_keeps_decode(fast_tokenizer):
     assert TextChunkDetokenizer(tok).to_bytes([1]) == b"x"
 
 
+def test_byte_level_drops_name_the_ids_a_byte_level_text_leaves_out(fast_tokenizer):
+    """What mstar-server needs to write a reply from its ids: the ids the text leaves out where each other id
+    is its token's mapped bytes (``ByteLevelDetokenizer`` drops the special tokens, a chunk keeps them), and
+    None where the text is anything else."""
+    from mstar.model.utils import ByteIdDetokenizer, ByteLevelDetokenizer, TextOutput, byte_level_drops
+
+    specials = sorted(fast_tokenizer.all_special_ids)
+    assert len(specials) == 2
+    assert byte_level_drops(TextOutput(ByteLevelDetokenizer(fast_tokenizer))) == specials
+    assert byte_level_drops(TextOutput(TextChunkDetokenizer(fast_tokenizer))) == []
+    assert byte_level_drops(None) is None
+    assert byte_level_drops(TextOutput(ByteIdDetokenizer())) is None
+    cleaned = SimpleNamespace(clean_up_tokenization_spaces=True, backend_tokenizer=fast_tokenizer.backend_tokenizer)
+    assert byte_level_drops(TextOutput(TextChunkDetokenizer(cleaned))) is None
+    # an added token written as itself is not its mapped bytes
+    written = ByteLevelDetokenizer(fast_tokenizer)
+    written.verbatim = {5: b"x"}
+    assert byte_level_drops(TextOutput(written)) is None
+
+
 # ----------------------------------------------------------------------
 # each model's postprocess, end to end through Utf8Stream / decode_joined
 # ----------------------------------------------------------------------

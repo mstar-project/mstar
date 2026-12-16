@@ -460,9 +460,16 @@ class MultimodalDecoderModel(Model):
         **kwargs,
     ) -> MediaPrompt:
         """`media_intake` over this model's intakes, rendered and tokenized
-        by `_prompt_ids` with ``kwargs``."""
+        by `_prompt_ids` with ``kwargs``; a chat mstar-server rendered
+        (`server_prompt`) arrives as ``prompt_ids``, a 1-D int64 tensor, which
+        are the prompt."""
+        rendered = kwargs.get("prompt_ids")
+        if rendered is not None:
+            # the server's render is the whole prompt, so the text it stands for is none
+            prompt = ""
         return media_intake(
-            self.NAME, self.media, lambda parts, raw: self._prompt_ids(parts, raw, **kwargs),
+            self.NAME, self.media,
+            lambda parts, raw: rendered if rendered is not None else self._prompt_ids(parts, raw, **kwargs),
             prompt, input_modalities, tensors, prompt_parts, kwargs.get("input_metadata"),
         )
 

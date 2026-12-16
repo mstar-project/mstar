@@ -81,6 +81,106 @@ def test_the_websocket_facts_are_the_launchers_and_never_inherited(launched, mon
     assert json.loads(env["MSTAR_REALTIME"]) == realtime
 
 
+def test_the_prompt_facts_are_the_launchers_and_never_inherited(launched, monkeypatch):
+    """The prompt facts, and fastokens' pool for one long encode, which it reads from the environment: the
+    launcher's, or neither."""
+    import json
+
+    monkeypatch.setenv("MSTAR_PROMPT", '{"renderer": "inkling2", "checkpoint": "/elsewhere"}')
+    monkeypatch.setenv("FASTOKENS_BPE_THREADS", "32")
+    rust_frontend.launch_rust_server("bin", "kokoro", 8000, "/b", "/u")
+    assert "MSTAR_PROMPT" not in launched["env"]
+    assert "FASTOKENS_BPE_THREADS" not in launched["env"]
+    facts = {"renderer": "inkling2", "checkpoint": "/ckpt", "render_threads": 4, "tokenizer_threads": 8,
+             "account_reply_bytes": False}
+    rust_frontend.launch_rust_server("bin", "inkling2_mini", 8000, "/b", "/u", prompt=facts)
+    assert json.loads(launched["env"]["MSTAR_PROMPT"]) == facts
+    assert launched["env"]["FASTOKENS_BPE_THREADS"] == "8"
+
+
+def test_rendering_chats_does_not_enable_pre_tokenized_ingest(monkeypatch, tmp_path):
+    from unittest.mock import Mock
+
+    monkeypatch.setattr(rust_frontend, "RustZMQCommunicator", Mock())
+    monkeypatch.setenv("MSTAR_TOKENIZER", "/ckpt")
+    with pytest.raises(RuntimeError, match="MSTAR_TOKENIZER"):
+        rust_frontend.RustFrontendBridge(None, str(tmp_path), takes_prompt_ids=True)
+    monkeypatch.delenv("MSTAR_TOKENIZER")
+    bridge = rust_frontend.RustFrontendBridge(None, str(tmp_path), takes_prompt_ids=True)
+    bridge._refuse = Mock()
+    bridge._submit({"rid": "r", "sub": 7, "tokens": b""})
+    bridge._refuse.assert_called_once_with("r", 7, "pre-tokenized ingest is not supported by this backend", 500)
+
+
+@pytest.mark.parametrize("fields", [{"prompt_ids": []}, {"frontend_detok": True}])
+def test_frontend_rendering_requires_model_support(monkeypatch, tmp_path, fields):
+    from unittest.mock import Mock
+
+    monkeypatch.setattr(rust_frontend, "RustZMQCommunicator", Mock())
+    monkeypatch.delenv("MSTAR_TOKENIZER", raising=False)
+    bridge = rust_frontend.RustFrontendBridge(None, str(tmp_path), takes_prompt_ids=False)
+    bridge._refuse = Mock()
+    bridge._submit({"rid": "r", "sub": 7, **fields})
+    bridge._refuse.assert_called_once_with("r", 7, "this model renders its own prompts; token ids are not taken", 500)
+
+
+@pytest.mark.parametrize("setting", [None, "0"])
+def test_fastokens_needs_an_explicit_opt_in(monkeypatch, setting):
+    from mstar.api_server import entrypoint
+
+    if setting is None:
+        monkeypatch.delenv("MSTAR_FASTOKENS", raising=False)
+    else:
+        monkeypatch.setenv("MSTAR_FASTOKENS", setting)
+    assert entrypoint._server_prompt(_Rendering(), {}, account_reply_bytes=True) is None
+
+
+def test_fastokens_respects_the_models_prompt_owner(monkeypatch):
+    from unittest.mock import Mock
+
+    from mstar.api_server import entrypoint
+
+    monkeypatch.setenv("MSTAR_FASTOKENS", "1")
+    model = Mock()
+    model.server_prompt.return_value = None
+    assert entrypoint._server_prompt(model, {}, account_reply_bytes=False) is None
+    model.text_output.assert_not_called()
+
+
+class _Rendering:
+    def server_prompt(self):
+        return {"renderer": "inkling2", "checkpoint": "/ckpt"}
+
+    def text_output(self):
+        return None
+
+
+@pytest.mark.parametrize(("config", "threads"), [
+    ({}, (4, 8)),
+    ({"prompt_render_threads": 2, "prompt_tokenizer_threads": 16}, (2, 16)),
+])
+def test_the_prompt_threads_are_the_configs_else_the_cpu_plans(config, threads, monkeypatch):
+    from mstar.api_server import entrypoint
+    from mstar.utils import cpus
+
+    monkeypatch.setenv("MSTAR_FASTOKENS", "1")
+    monkeypatch.setattr(cpus, "plan", lambda: cpus.CpuPlan(mask=frozenset(range(64)), usable=64))
+    prompt = entrypoint._server_prompt(_Rendering(), config, account_reply_bytes=True)
+    # a model without text output sends no reply as ids
+    assert prompt == {"renderer": "inkling2", "checkpoint": "/ckpt",
+                      "render_threads": threads[0], "tokenizer_threads": threads[1], "reply_drops": None,
+                      "account_reply_bytes": True}
+
+
+@pytest.mark.parametrize("value", [0, -1, 2.5, True, "4"])
+def test_a_prompt_thread_count_must_be_a_positive_integer(value, monkeypatch):
+    from mstar.api_server import entrypoint
+
+    monkeypatch.setenv("MSTAR_FASTOKENS", "1")
+    with pytest.raises(ValueError, match="prompt_render_threads must be a positive integer"):
+        entrypoint._server_prompt(_Rendering(), {"prompt_render_threads": value}, account_reply_bytes=False)
+
+
 def test_the_chat_template_facts_are_the_launchers_and_never_inherited(launched, monkeypatch):
     import json
 

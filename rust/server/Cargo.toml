@@ -16,7 +16,18 @@ path = "src/main.rs"
 mstar-rust = { path = "..", package = "mstar-rust", default-features = false }
 axum = { version = "0.7", features = ["multipart", "ws"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "signal", "sync"] }
-tokenizers = { version = "0.20", default-features = false, features = ["onig"] }
+# The checkpoint's tokenizer (src/tokenizer, vLLM's vllm-tokenizer): fastokens encodes, without
+# hf-hub (no network); `tokenizers` is the fallback for a tokenizer.json fastokens refuses.
+fastokens = { version = "0.3.7", default-features = false }
+tokenizers = { version = "0.22", default-features = false, features = ["onig"] }
+# The tokenizer modules' error type and its macros, as vLLM writes them.
+thiserror = "2"
+thiserror-ext = "0.3"
+# tokenizer_config.json as Python's json reads it (bare NaN and Infinity).
+json5 = "1.3"
+# The threads chats render to ids on (src/prompt); already in the tree through fastokens, whose split of a
+# long text runs on the calling thread's pool, so these threads bound that work too.
+rayon = "1"
 serde = { version = "1", features = ["derive"] }
 # preserve_order: tool schemas and call arguments reach the chat template in the client's key order.
 # float_roundtrip: a float reads as the double Python's json reads (correctly rounded), so both frontends
@@ -55,6 +66,8 @@ ort = { version = "=2.0.0-rc.15", default-features = false, features = ["load-dy
 [dev-dependencies]
 # a paused clock for the upload-cleanup test; the same tokio
 tokio = { version = "1", features = ["test-util"] }
+# the tokenizer modules' tests write tokenizer.json files
+tempfile = "3"
 
 [profile.release]
 opt-level = 3

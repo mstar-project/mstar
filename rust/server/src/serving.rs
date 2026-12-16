@@ -13,7 +13,7 @@
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures::stream::Stream;
@@ -22,7 +22,7 @@ use uuid::Uuid;
 use crate::adapters::SubmitArgs;
 use crate::bridge::{Bridge, ResultChunk, StreamItem};
 use crate::refusals::{mark_submitted, Refusals};
-use crate::tokenizer::{IncrementalDecoder, Tok};
+use crate::tokenizer::ByteTable;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -42,10 +42,10 @@ pub struct AppState {
     /// Largest `n` one `/v1/images/generations` request may ask for
     /// (`MSTAR_MAX_IMAGES_PER_REQUEST`, default 10).
     pub max_images_per_request: i64,
-    /// Loaded when `MSTAR_TOKENIZER` points at a tokenizer.json — enables the
-    /// frontend-tokenizes fast path (tokenize + incremental detok in Rust, off
-    /// the GIL) for flagged adapters and `/generate?tokenize=true`.
-    pub tok: Option<Arc<Tok>>,
+    /// The served model's renderer and tokenizer, when its prompts render here
+    /// (`prompt::Facts`): a chat goes to the model as prompt ids, and a
+    /// reply the model sends as ids is detokenized here.
+    pub prompts: Option<Arc<crate::prompt::Prompts>>,
     /// Present when a conductor socket dir is given (real streaming); absent =
     /// the self-contained mock generator.
     pub bridge: Option<Arc<Bridge>>,
@@ -104,9 +104,9 @@ impl Outcome {
 }
 
 /// The unified result source: bridge to the conductor, or the mock generator.
-/// On the frontend-tokenizes path (`args.tokens` set, tokenizer loaded), raw
-/// token-id chunks (modality "token", 4-byte LE) coming back are detokenized
-/// HERE, incrementally, so every handler downstream still sees text chunks.
+/// For a model whose prompts render here with a byte-level tokenizer, the
+/// model sends its text as ids (modality "token") and they become text HERE
+/// ([`detokenize`]), so every handler downstream still sees text chunks.
 pub fn result_stream(
     state: &AppState,
     args: &SubmitArgs,
@@ -131,69 +131,43 @@ pub fn try_result_stream(
     request_id: &str,
     streaming: bool,
 ) -> Result<OutStream, (u16, String)> {
-    let base = raw_result_stream(state, args, request_id, streaming)?;
-    Ok(match (&args.tokens, &state.tok) {
-        (Some(_), Some(tok)) => detokenize(base, tok.clone()),
-        _ => base,
-    })
+    raw_result_stream(state, args, request_id, streaming)
 }
 
-/// Token-id chunks -> text chunks through one [`IncrementalDecoder`]; at the
-/// end of the stream, whatever it still holds goes out as a last text chunk.
-fn detokenize(base: OutStream, tok: Arc<Tok>) -> OutStream {
+/// A reply the model sends as ids (modality "token", each id 4 bytes little
+/// endian, any number of them to a chunk) as text chunks: each chunk's ids'
+/// bytes ([`ByteTable`]), with its metadata and counts. A chunk may end inside
+/// a character, as the bytes the model's own detokenizer writes do; the reply's
+/// text joins them (`utf8::Utf8Stream`). One table lookup per id.
+fn detokenize(base: OutStream, table: Arc<ByteTable>) -> OutStream {
     use futures::StreamExt;
-    // (decoder, failed): the tail flushes what the decoder still holds,
-    // unless the stream already ended on an error.
-    let detok = Arc::new(Mutex::new((IncrementalDecoder::new(tok), false)));
-    let tail_detok = detok.clone();
-    let body = base.filter_map(move |item| {
-        let mut st = detok.lock().unwrap();
-        let mapped = match item {
-            Out::Chunk(c) if c.modality == "token" && c.data.len() == 4 => {
-                let id = u32::from_le_bytes([c.data[0], c.data[1], c.data[2], c.data[3]]);
-                st.0.step(id).map(|piece| {
-                    Out::Chunk(ResultChunk {
-                        modality: "text".to_string(),
-                        data: piece.into_bytes(),
-                        metadata: c.metadata,
-                        num_tokens: c.num_tokens,
-                        prompt_tokens: c.prompt_tokens,
-                    })
-                })
-            }
-            // A "token" chunk that isn't a 4-byte LE id is malformed
-            // — drop it rather than forwarding an unknown modality.
-            Out::Chunk(c) if c.modality == "token" => {
-                eprintln!(
-                    "mstar-server: dropping malformed token chunk ({} bytes, expected 4)",
-                    c.data.len()
-                );
-                None
-            }
-            err @ Out::Error { .. } => {
-                st.1 = true;
-                Some(err)
-            }
-            other => Some(other),
-        };
-        futures::future::ready(mapped)
-    });
-    let tail = futures::stream::once(async move {
-        let mut st = tail_detok.lock().unwrap();
-        if st.1 {
-            return None;
+    Box::pin(base.scan(false, move |ended, item| {
+        if *ended {
+            return futures::future::ready(None);
         }
-        st.0.finish().map(|rest| {
-            Out::Chunk(ResultChunk {
-                modality: "text".to_string(),
-                data: rest.into_bytes(),
-                metadata: serde_json::Value::Null,
-                ..Default::default()
-            })
-        })
-    })
-    .filter_map(futures::future::ready);
-    Box::pin(body.chain(tail))
+        let out = match item {
+            Out::Chunk(c) if c.modality == "token" && c.data.len() % 4 != 0 => {
+                // the data worker's bug, not the client's: the reply ends here, a 500
+                eprintln!("mstar-server: a reply chunk of ids is {} bytes, not 4 an id", c.data.len());
+                *ended = true;
+                Out::Error {
+                    status: 500,
+                    message: "internal error: the model's reply came malformed".to_string(),
+                    refused: false,
+                }
+            }
+            Out::Chunk(mut c) if c.modality == "token" => {
+                let ids = c.data.chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+                let mut text = Vec::with_capacity(c.data.len());
+                table.extend(ids, &mut text);
+                c.modality = "text".to_string();
+                c.data = text;
+                Out::Chunk(c)
+            }
+            other => other,
+        };
+        futures::future::ready(Some(out))
+    }))
 }
 
 fn raw_result_stream(
@@ -219,11 +193,7 @@ pub fn ended_result_stream(
     let timeout = Some(state.request_timeout);
     let submitted = submitted_stream(state, args, request_id, streaming, timeout, outcome.clone());
     let stream = match submitted {
-        // token ids from a frontend-tokenized submit come back as text, as from `try_result_stream`
-        Ok((stream, _)) => match (&args.tokens, &state.tok) {
-            (Some(_), Some(tok)) => detokenize(stream, tok.clone()),
-            _ => stream,
-        },
+        Ok((stream, _)) => stream,
         Err((status, message)) => {
             let refused = Out::Error { status, message, refused: false };
             Box::pin(futures::stream::once(async move { refused }))
@@ -248,10 +218,12 @@ fn submitted_stream(
     outcome: Outcome,
 ) -> Result<(OutStream, Option<u64>), (u16, String)> {
     let mut submission = None;
+    // the model sends its text as ids when this server writes them (`detokenize`)
+    let table = state.prompts.as_ref().and_then(|prompts| prompts.byte_table().cloned());
     let stream: OutStream = match &state.bridge {
         Some(b) => {
             let (sub, rx) = b
-                .submit(args, request_id, streaming)
+                .submit(args, request_id, streaming, table.is_some())
                 .map_err(|message| (409, message))?;
             submission = Some(sub);
             let guard = AbortGuard {
@@ -309,6 +281,10 @@ fn submitted_stream(
         None => Box::pin(futures::stream::iter(
             mock_chunks(args, state.sample_rate).into_iter().map(Out::Chunk),
         )),
+    };
+    let stream = match table {
+        Some(table) => detokenize(stream, table),
+        None => stream,
     };
     mark_submitted();
     Ok((stream, submission))
@@ -388,44 +364,79 @@ mod tests {
     use super::*;
     use futures::StreamExt;
 
-    fn token(id: u32) -> Out {
+    fn tokens(ids: &[u32], num_tokens: u64) -> Out {
         Out::Chunk(ResultChunk {
             modality: "token".to_string(),
-            data: id.to_le_bytes().to_vec(),
-            metadata: serde_json::Value::Null,
+            data: ids.iter().flat_map(|id| id.to_le_bytes()).collect(),
+            metadata: serde_json::json!({"logprobs": [ids.len()]}),
+            num_tokens,
             ..Default::default()
         })
     }
 
-    fn texts(out: Vec<Out>) -> Vec<String> {
+    fn table() -> (crate::tokenizer::DynTokenizer, Arc<ByteTable>) {
+        let tok = crate::tokenizer::byte_tok();
+        let table = tok.byte_table(&[]).expect("byte-level");
+        (tok, Arc::new(table))
+    }
+
+    /// Each ids chunk is a text chunk of its ids' bytes, a character split
+    /// across chunks included, with its metadata and counts; an empty one (a
+    /// stop token the model dropped) stays, for its counts.
+    #[test]
+    fn detokenize_writes_each_chunks_ids_as_their_bytes() {
+        let (tok, table) = table();
+        let ids = tok.encode("中文 😀", false).unwrap();
+        let items = vec![tokens(&ids[..2], 2), tokens(&ids[2..8], 1), tokens(&ids[8..], 3), tokens(&[], 1)];
+        let base: OutStream = Box::pin(futures::stream::iter(items));
+        let out = futures::executor::block_on(detokenize(base, table).collect::<Vec<_>>());
+        let chunks: Vec<ResultChunk> = out
+            .into_iter()
+            .map(|o| match o {
+                Out::Chunk(c) => c,
+                Out::Error { message, .. } => panic!("{message}"),
+            })
+            .collect();
+        assert!(chunks.iter().all(|c| c.modality == "text"));
+        assert_eq!(chunks.iter().map(|c| c.num_tokens).collect::<Vec<_>>(), [2, 1, 3, 1]);
+        assert_eq!(chunks[1].metadata, serde_json::json!({"logprobs": [6]}));
+        assert_eq!(chunks[0].data, "中文 😀".as_bytes()[..2]);
+        assert!(chunks[3].data.is_empty());
+        let joined: Vec<u8> = chunks.into_iter().flat_map(|c| c.data).collect();
+        assert_eq!(String::from_utf8(joined).unwrap(), "中文 😀");
+    }
+
+    fn seen(table: Arc<ByteTable>, items: Vec<Out>) -> Vec<String> {
+        let base: OutStream = Box::pin(futures::stream::iter(items));
+        let out = futures::executor::block_on(detokenize(base, table).collect::<Vec<_>>());
         out.into_iter()
             .map(|o| match o {
-                Out::Chunk(c) => String::from_utf8(c.data).unwrap(),
-                Out::Error { message, .. } => format!("error: {message}"),
+                Out::Chunk(c) => format!("{}: {}", c.modality, String::from_utf8(c.data).unwrap()),
+                Out::Error { status, message, .. } => format!("error {status}: {message}"),
             })
             .collect()
     }
 
+    /// Text, errors and other modalities pass as they are.
     #[test]
-    fn detokenize_keeps_split_characters_and_flushes_the_tail() {
-        let tok = crate::tokenizer::byte_tok();
-        let mut ids = tok.encode("中文 😀");
-        ids.pop(); // the stream ends inside the emoji
-        let base: OutStream = Box::pin(futures::stream::iter(ids.into_iter().map(token).collect::<Vec<_>>()));
-        let out = futures::executor::block_on(detokenize(base, tok).collect::<Vec<_>>());
-        assert_eq!(texts(out), vec!["中", "文", " ", "\u{FFFD}"]);
+    fn detokenize_passes_what_is_not_ids() {
+        let text = Out::Chunk(ResultChunk { modality: "text".to_string(), data: b"hi".to_vec(), ..Default::default() });
+        let audio = Out::Chunk(ResultChunk { modality: "audio".to_string(), data: b"pcm".to_vec(), ..Default::default() });
+        let error = Out::Error { status: 503, message: "boom".to_string(), refused: false };
+        assert_eq!(seen(table().1, vec![text, audio, error]), ["text: hi", "audio: pcm", "error 503: boom"]);
     }
 
+    /// A chunk whose bytes are no whole number of ids ends the reply with a
+    /// 500: nothing after it reaches the client.
     #[test]
-    fn detokenize_adds_nothing_after_an_error() {
-        let tok = crate::tokenizer::byte_tok();
-        let ids = tok.encode("中");
-        let items = vec![
-            token(ids[0]),
-            Out::Error { status: 500, message: "boom".to_string(), refused: false },
-        ];
-        let base: OutStream = Box::pin(futures::stream::iter(items));
-        let out = futures::executor::block_on(detokenize(base, tok).collect::<Vec<_>>());
-        assert_eq!(texts(out), vec!["error: boom"]);
+    fn a_malformed_chunk_of_ids_ends_the_reply() {
+        // the table is the tokenizer's: byte_tok's ids differ from one call to the next
+        let (tok, table) = table();
+        let h = tok.encode("h", false).unwrap();
+        let bad = Out::Chunk(ResultChunk { modality: "token".to_string(), data: vec![1, 0, 0], ..Default::default() });
+        assert_eq!(
+            seen(table, vec![tokens(&h, 1), bad, tokens(&h, 1)]),
+            ["text: h", "error 500: internal error: the model's reply came malformed"],
+        );
     }
 }

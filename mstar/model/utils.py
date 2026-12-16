@@ -460,6 +460,11 @@ class TextChunkDetokenizer:
             data = self._decoded[token_id] = self.to_bytes([token_id])
         return data
 
+    @property
+    def byte_level(self) -> ByteLevelDetokenizer | None:
+        """The byte-level detokenizer its chunks come from, or None where each is a ``decode``."""
+        return self._bytes
+
 
 class ByteIdDetokenizer:
     """Token ids that are bytes, as a reduced model's byte tokenizer
@@ -513,6 +518,21 @@ class TextOutput(NamedTuple):
     stop_token_ids: Container[int] = frozenset()
 
 
+def byte_level_drops(text: TextOutput | None) -> list[int] | None:
+    """The ids a text output writes nothing for (the special tokens it drops), sorted, where each id it writes
+    is its token's GPT-2 byte-mapped bytes (a ``ByteLevelDetokenizer``, alone or under a
+    ``TextChunkDetokenizer``, with no added token written as itself). None where the text is anything else.
+
+    ``mstar-server`` writes such a model's replies from their ids (``tokenizer::ByteTable``, from the
+    checkpoint's ``tokenizer.json``, these ids left out); test_rust_prompt holds its bytes to ``token_bytes``."""
+    detokenizer = None if text is None else text.detokenizer
+    if isinstance(detokenizer, TextChunkDetokenizer):
+        detokenizer = detokenizer.byte_level
+    if not isinstance(detokenizer, ByteLevelDetokenizer) or detokenizer.verbatim:
+        return None
+    return sorted(detokenizer.special_ids)
+
+
 class ByteLevelTextOutput:
     """``Model.text_output`` for a model over a byte-level BPE tokenizer: each
     token's raw bytes with special tokens dropped, ``config.eos_token_ids``
@@ -530,7 +550,7 @@ class ByteLevelTextOutput:
 
 
 def drop_stop_tokens(
-    output: torch.Tensor, stop_token_ids: Container[int], request_kwargs: dict | None,
+    output: torch.Tensor | list[int], stop_token_ids: Container[int], request_kwargs: dict | None,
 ) -> list[int]:
     """Drop the stop tokens that ended a text reply, unless the request sets ``ignore_eos``.
 
@@ -538,7 +558,7 @@ def drop_stop_tokens(
     an assistant message, whose template closes it. Under ``ignore_eos`` it ends
     nothing and stays, one chunk per token.
     """
-    ids = output.reshape(-1).tolist()
+    ids = output if isinstance(output, list) else output.reshape(-1).tolist()
     if (request_kwargs or {}).get("ignore_eos"):
         return ids
     return [i for i in ids if i not in stop_token_ids]

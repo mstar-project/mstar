@@ -14,8 +14,9 @@
 //! `ZmqCommunicator`'s opaque byte payload:
 //!   frontend -> conductor: SubmitMsg {t:"submit", rid, sub, text, file_paths,
 //!       input_modalities, output_modalities, model_kwargs, prompt_parts,
-//!       streaming, accepts_chunks, report_usage}, `prompt_parts` present for a
+//!       prompt_ids, frontend_detok, streaming, accepts_chunks, report_usage}, `prompt_parts` present for a
 //!       chat only, `report_usage` only when set
+//!                        | {t:"reply_byte_lengths", rid, sub, data(bin)} once before submissions
 //!                        | {t:"abort", rid, sub, outcome?}
 //!                        | {t:"ping", rid, sub}
 //!                        | {t:"metrics", rid, sub, refusals:{route, status, count}}
@@ -109,10 +110,14 @@ struct SubmitMsg<'a> {
     rid: &'a str,
     sub: u64,
     text: Option<&'a str>,
-    /// Pre-tokenized prompt (frontend-tokenizes path); `text` is None then.
-    tokens: Option<&'a [u32]>,
+    /// Server-rendered chat prompt. The legacy `tokens` field is refused.
+    /// One bin of 4-byte little-endian ids, which Python reads as an array
+    /// without decoding each id (at 128k ids, 0.7 ms against 7.9 ms for an
+    /// int array made a tensor).
+    prompt_ids: Option<serde_bytes::ByteBuf>,
     /// The frontend will detokenize: text emissions come back as raw token
-    /// ids (modality "token", 4-byte LE) instead of detokenized pieces.
+    /// ids (modality "token", 4 bytes LE an id, any number to a chunk)
+    /// instead of their bytes.
     frontend_detok: bool,
     /// This frontend takes `chunks` messages; a backend sends them only to a
     /// frontend that says so, so either side can be older than the other.
@@ -143,9 +148,8 @@ fn no_parts(parts: &&[Part]) -> bool {
     parts.is_empty()
 }
 
-/// A `ping`, `metrics`, `check_ref_audio` or `voices` request; only `metrics`
-/// carries `refusals`, and only `check_ref_audio` the clip.
-#[derive(Serialize)]
+/// A single round trip with the bridge, including deployment setup.
+#[derive(Default, Serialize)]
 struct ProbeMsg<'a> {
     t: &'a str,
     rid: &'a str,
@@ -160,6 +164,9 @@ struct ProbeMsg<'a> {
     /// An `end_of_turn` request's or a conversation append's audio, float32 little-endian.
     #[serde(skip_serializing_if = "Option::is_none")]
     audio: Option<&'a serde_bytes::Bytes>,
+    /// At startup, a little-endian u32 byte length per token ID.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    data: Option<&'a serde_bytes::Bytes>,
 }
 
 /// What a probe carries besides its kind.
@@ -169,6 +176,7 @@ struct Extras<'a> {
     check: Option<&'a RefAudioCheck>,
     op: Option<&'a serde_json::Map<String, Value>>,
     audio: Option<&'a [u8]>,
+    data: Option<&'a [u8]>,
 }
 
 /// Inbound message; `t` selects chunk / err / done. `data` is msgpack binary.
@@ -318,6 +326,17 @@ impl Bridge {
         Ok(Self { mbox, routes, next_sub: AtomicU64::new(1), served })
     }
 
+    /// The bridge replies only after installing the worker's table.
+    pub async fn install_reply_byte_lengths(&self, table: &crate::tokenizer::ByteTable) -> Result<(), String> {
+        let lengths = table.byte_lengths();
+        let extras = Extras { data: Some(&lengths), ..Extras::default() };
+        match self.round_trip("reply_byte_lengths", extras, Duration::from_secs(30)).await {
+            Some(StreamItem::Done) => Ok(()),
+            Some(StreamItem::Error { message, .. }) => Err(message),
+            _ => Err("the backend bridge did not acknowledge the table".into()),
+        }
+    }
+
     /// Keep `served` up to date with the API server's served LoRA adapters, which
     /// it pushes after every change: a runtime load or unload, and a conductor's
     /// answer that arrived after its request timed out.
@@ -383,12 +402,15 @@ impl Bridge {
     /// `Done`, or the 409 detail when a submission under `request_id` is
     /// still in flight. The `request_id` is caller-supplied
     /// (the serving handler mints `chatcmpl-…`/`speech-…`), matching mstar,
-    /// whose per-request RNG seed derives from `hash(request_id)`.
+    /// whose per-request RNG seed derives from `hash(request_id)`. With
+    /// `frontend_detok` the model sends its text as ids, which the caller
+    /// writes as text.
     pub fn submit(
         &self,
         args: &SubmitArgs,
         request_id: &str,
         streaming: bool,
+        frontend_detok: bool,
     ) -> Result<(u64, UnboundedReceiver<StreamItem>), String> {
         let (tx, rx) = unbounded_channel();
         let sub = self.next_sub.fetch_add(1, Ordering::Relaxed);
@@ -398,8 +420,10 @@ impl Bridge {
             rid: request_id,
             sub,
             text: args.text.as_deref(),
-            tokens: args.tokens.as_deref(),
-            frontend_detok: args.tokens.is_some(),
+            prompt_ids: args.prompt_ids.as_deref().map(|ids| {
+                serde_bytes::ByteBuf::from(ids.iter().flat_map(|id| id.to_le_bytes()).collect::<Vec<u8>>())
+            }),
+            frontend_detok,
             accepts_chunks: true,
             file_paths: &args.file_paths,
             input_modalities: &args.input_modalities,
@@ -428,8 +452,7 @@ impl Bridge {
     }
 
     /// Send `{t}` to the bridge loop and wait for its one reply (routed like
-    /// a completed request). None on timeout: the bridge loop or the backend
-    /// behind it is gone.
+    /// a completed request). None if the send fails or the bridge times out.
     async fn round_trip(&self, t: &str, extras: Extras<'_>, timeout: Duration) -> Option<StreamItem> {
         let rid = format!("{t}-{}", uuid::Uuid::new_v4());
         let (tx, mut rx) = unbounded_channel();
@@ -443,11 +466,14 @@ impl Bridge {
             check: extras.check,
             windows: extras.op,
             audio: extras.audio.map(serde_bytes::Bytes::new),
+            data: extras.data.map(serde_bytes::Bytes::new),
         };
-        if let Ok(payload) = rmp_serde::to_vec_named(&msg) {
-            let _ = self.mbox.send("bridge", &payload);
-        }
-        let item = tokio::time::timeout(timeout, rx.recv()).await.ok().flatten();
+        let sent = rmp_serde::to_vec_named(&msg).is_ok_and(|payload| self.mbox.send("bridge", &payload).is_ok());
+        let item = if sent {
+            tokio::time::timeout(timeout, rx.recv()).await.ok().flatten()
+        } else {
+            None
+        };
         self.routes.lock().expect("routes lock").remove(sub);
         item
     }
@@ -755,7 +781,7 @@ mod tests {
             rid: "r",
             sub: 1,
             text: Some("hi"),
-            tokens: None,
+            prompt_ids: None,
             frontend_detok: false,
             accepts_chunks: true,
             file_paths: &file_paths,
@@ -985,17 +1011,17 @@ mod tests {
         };
         let snap = Snapshot { route: vec!["/generate".into()], status: vec![401], count: vec![3] };
         assert_eq!(
-            encode(&ProbeMsg { t: "metrics", rid: "m", sub: 4, refusals: Some(&snap), check: None, windows: None, audio: None }),
+            encode(&ProbeMsg { t: "metrics", rid: "m", sub: 4, refusals: Some(&snap), ..Default::default() }),
             json!({"t": "metrics", "rid": "m", "sub": 4,
                    "refusals": {"route": ["/generate"], "status": [401], "count": [3]}})
         );
         assert_eq!(
-            encode(&ProbeMsg { t: "ping", rid: "p", sub: 5, refusals: None, check: None, windows: None, audio: None }),
+            encode(&ProbeMsg { t: "ping", rid: "p", sub: 5, ..Default::default() }),
             json!({"t": "ping", "rid": "p", "sub": 5})
         );
         let check = RefAudioCheck { path: "/u/a.wav".into(), decoder: "soundfile", bare: true };
         assert_eq!(
-            encode(&ProbeMsg { t: "check_ref_audio", rid: "c", sub: 6, refusals: None, check: Some(&check), windows: None, audio: None }),
+            encode(&ProbeMsg { t: "check_ref_audio", rid: "c", sub: 6, check: Some(&check), ..Default::default() }),
             json!({"t": "check_ref_audio", "rid": "c", "sub": 6, "path": "/u/a.wav", "decoder": "soundfile", "bare": true})
         );
     }

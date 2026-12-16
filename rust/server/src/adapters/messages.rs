@@ -166,7 +166,7 @@ pub(super) fn text_chat(
         },
     );
     Ok(SubmitArgs {
-        tokens: None,
+        prompt_ids: None,
         report_usage: false,
         text,
         file_paths,
@@ -254,7 +254,7 @@ pub(super) fn llm_chat(
         },
     );
     Ok(SubmitArgs {
-        tokens: None,
+        prompt_ids: None,
         report_usage: false,
         text,
         file_paths: saved.keep(),

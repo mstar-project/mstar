@@ -79,7 +79,7 @@ pub async fn responses(
     };
     let sub = match crate::chat_submission(&st, adapter, chat).await {
         Ok(sub) => sub,
-        Err(e) => return ResponseReply::error(400, &scrub_paths(&e)),
+        Err((status, e)) => return ResponseReply::error(status, &scrub_paths(&e)),
     };
     let stream = sub.req.stream.unwrap_or(false);
     let request_id = rid("resp");
