@@ -36,6 +36,7 @@ from mstar.engine.state import (
     Array,
     Attend,
     Bidirectional,
+    Block,
     Causal,
     DraftBlock,
     Entry,
@@ -65,6 +66,8 @@ from mstar.model.inkling2.config import (
     SAMPLER,
     SCONV,
     SHORT_CONV,
+    VISION_ATTN,
+    VISION_TOKENS,
     Inkling2Config,
 )
 from mstar.model.inkling2.prompt import IMAGE_SLOT_ID, InklingPrompt
@@ -206,6 +209,14 @@ class Inkling2Model(MultimodalDecoderModel):
                     prefill_rewrites=True,
                 ),
             ])
+        if self.media:
+            v = self.vision_config
+            v_heads = v["num_attention_heads"]
+            state.append(Array(
+                VISION_TOKENS, nodes={VISION.node}, layers=frozenset(range(v["num_hidden_layers"])),
+                entry=KVEntry(heads=v_heads, head_dim=v["hidden_size"] // v_heads), max_len=0,
+                reads={VISION_ATTN: Read(mask=Block(), op=Attend(q_heads=v_heads))},
+            ))
         return state
 
     def kernel_settings(self) -> dict[str, dict[str, Any]]:

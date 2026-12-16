@@ -7,8 +7,10 @@ import pytest
 import torch
 from torch import nn
 
+from mstar.engine.state import ArrayStep, Segment
 from mstar.model.components.sampled_token_decoder import SampledTokenDecoder
 from mstar.model.inkling2 import inkling2_model as ink
+from mstar.model.inkling2.config import VISION_TOKENS
 from mstar.model.inkling2.image_processor import MAX_IMAGE_TOKENS, PATCH_SIZE
 from mstar.model.inkling2.prompt import FRAMING, IMAGE_MARKER_ID, IMAGE_SLOT_ID, InklingPrompt
 from mstar.model.inkling2.submodules import LLMSubmodule, VisionSubmodule
@@ -17,7 +19,10 @@ from mstar.model.multimodal import MEDIA_LAYOUT
 
 @pytest.fixture
 def make_model(tmp_path, monkeypatch):
-    vision = {"native_patch_size": 20, "adapter_merge_size": 2, "text_hidden_size": 3}
+    vision = {
+        "native_patch_size": 20, "adapter_merge_size": 2, "text_hidden_size": 3,
+        "hidden_size": 16, "num_attention_heads": 2, "num_hidden_layers": 2,
+    }
     (tmp_path / "config.json").write_text(json.dumps({"vision_config": vision}))
     config = SimpleNamespace(hidden_size=3, stop_token_ids=(0,), unembed_fp32=False)
     prompt = InklingPrompt({t: 256 + i for i, t in enumerate(FRAMING)}, lambda texts: [list(t.encode()) for t in texts])
@@ -60,6 +65,9 @@ def test_limit_counts_padded_image_tokens_across_attachments_before_allocating(m
 
 class _Encoder(nn.Module):
     """The first RGB pixel of each patch stands for its projected embedding."""
+
+    merge_size = 2
+
     def __init__(self):
         super().__init__()
         self.weight = nn.Parameter(torch.ones(3))
@@ -122,6 +130,9 @@ def test_image_walk_splices_only_slots_even_across_chunk_boundaries(make_model, 
     info = SimpleNamespace(step_metadata=step.step_metadata, rid_handle=0)
     encoder = VisionSubmodule(_Encoder())
     inp = encoder.prepare_inputs(step.walk, info, tensors)
+    declared = encoder.declare_step(step.walk, ["r0"], [inp])
+    assert declared.segments == [Segment("r0", "main", 17), Segment("r0", "main", 9)]
+    assert declared.state == {VISION_TOKENS: ArrayStep()}
     signals = encoder(step.walk, None, **encoder.preprocess(step.walk, None, [inp]))
     target, drafter = _Target(), _Draft() if draft else None
     node = LLMSubmodule(target, model.config, model.encoders, drafter=drafter, asynchronous=draft)
