@@ -12,7 +12,7 @@ import { ModelGraphFigure } from "/snippets/fig-model-graph.jsx";
 
 TLP (Kumo-Labs Tabular-Language Predictor) is a multimodal model that treats tables as a native modality alongside text. A KumoTabular in-context encoder maps tabular context and query rows into soft-token embeddings consumed by a 4B hybrid Nemotron-H language model (21 Mamba-2 layers, 4 NoPE GQA attention layers and 17 squared-ReLU MLP layers).
 
-M* bakes the 8 static soft-prompt vectors (4 table tokens and 4 column tokens) into the LLM embedding table past the tokenizer vocabulary. That keeps the shared table and schema prefix discrete for SHA-256 KV and Mamba-2 prefix snapshot caching, so only the 8 dynamic per-row verdict embeddings (50 KB in BF16) cross the wire on `predict_encoded`.
+M* bakes the 8 static soft-prompt vectors (4 table tokens and 4 column tokens) into the LLM embedding table past the tokenizer vocabulary. That keeps the shared table and schema prefix discrete for SHA-256 KV and Mamba-2 prefix snapshot caching, so only the 8 dynamic per-row verdict embeddings (50 KB in BF16) cross between `tabular_encoder` and `LLM`.
 
 <ModelGraphFigure
   nodes={[
@@ -47,27 +47,33 @@ The default config runs both nodes on one 80 GB GPU. Install `structured-data-mo
 
 ## Send a request {#request}
 
-### Classify a query row {#classify}
+### Classify a table row with text context {#classify}
 
-The response text is JSON with `probs`, `logprobs` and optional `classes`. On `predict_encoded`, pass pre-encoded `verdict_embeds_b64` (8 × 3136 in BF16 or FP32) and `input_ids` (or `table_summary` and `row_text`). Warm the shared table prefix once with `mode="prefill_prefix"` before fanning out query rows for the same table.
+Pass the tabular context (`x_context`, `y_context`), the query row (`x_query`), and the text descriptions (`description`, `column_descriptions`). The response text is JSON with `probs`, `logprobs` and `classes`.
 
 **Python SDK**
 
 ```python
-import base64
 import json
-import numpy as np
 from mstar import MStarClient
 
 client = MStarClient("http://localhost:8000")
-verdicts = np.zeros((8, 3136), dtype=np.float32)
 reply = client.generate(
     text="tlp",
     output_modalities=("text",),
-    input_ids=[1, 131072, 131073, 131074, 131075, 131080, 131080, 131080, 131080, 131080, 131080, 131080, 131080],
-    verdict_embeds_b64=base64.b64encode(verdicts.tobytes()).decode("ascii"),
-    num_options=2,
-    classes=["no", "yes"],
+    x_context={
+        "sepal_length": [5.1, 4.9, 7.0, 6.4, 6.3, 5.8],
+        "petal_length": [1.4, 1.4, 4.7, 4.5, 6.0, 5.1],
+    },
+    y_context={"species": ["setosa", "setosa", "versicolor", "versicolor", "virginica", "virginica"]},
+    x_query={"sepal_length": [5.0], "petal_length": [1.5]},
+    target="species",
+    description="Flower measurements of iris plants",
+    column_descriptions={
+        "sepal_length": "Length of the sepal in centimeters",
+        "petal_length": "Length of the petal in centimeters",
+        "species": "Iris species",
+    },
 )
 print(json.loads(reply.text))
 ```
@@ -79,7 +85,7 @@ curl -fsS http://localhost:8000/generate \
   --form-string 'text=tlp' \
   --form-string output_modalities=text \
   --form-string streaming=false \
-  --form-string 'model_kwargs={"input_ids": [1, 131072, 131073, 131074, 131075, 131080, 131080, 131080, 131080, 131080, 131080, 131080, 131080], "verdict_embeds_b64": "<base64-bf16-8x3136>", "num_options": 2, "classes": ["no", "yes"]}' \
+  --form-string 'model_kwargs={"x_context": {"sepal_length": [5.1, 4.9, 7.0, 6.4, 6.3, 5.8], "petal_length": [1.4, 1.4, 4.7, 4.5, 6.0, 5.1]}, "y_context": {"species": ["setosa", "setosa", "versicolor", "versicolor", "virginica", "virginica"]}, "x_query": {"sepal_length": [5.0], "petal_length": [1.5]}, "target": "species", "description": "Flower measurements of iris plants", "column_descriptions": {"sepal_length": "Length of the sepal in centimeters", "petal_length": "Length of the petal in centimeters", "species": "Iris species"}}' \
   | python3 -c '
 import base64, json, sys
 
@@ -89,17 +95,21 @@ print(text.decode())
 '
 ```
 
+### Pre-encoded verdicts (`tlp_llm.yaml`) {#predict-encoded}
+
+When batching `KumoTabular` externally across many query rows of the same table, warm the shared table prefix once with `mode="prefill_prefix"` and `input_ids`, then send each row with `input_ids`, `verdict_embeds_b64` (`[8, 3136]` BF16 or FP32), `num_options` and `classes`.
+
 ## Settings and defaults {#options}
 
 Request knobs:
 
 | Knob | Default | Effect |
 |---|---|---|
+| `x_context`, `y_context`, `x_query`, `target` | `None` | Column-oriented dicts for the context table, target column, query row and target column name on the 2-node `predict` walk. |
+| `description`, `column_descriptions`, `class_descriptions`, `query_description` | `None` | Natural-language descriptions of the table, columns, classes and query row. |
 | `mode` | `None` | Set to `"prefill_prefix"` to warm the shared table prefix into KV and Mamba-2 caches without scoring a query row. |
-| `input_ids` | `None` | Pre-encoded token IDs including virtual IDs `131072..131079` (table and column soft tokens) and `131080` (verdict slots). |
-| `verdict_embeds_b64` | `None` | Base64-encoded `[8, 3136]` BF16 or FP32 verdict tensor for `predict_encoded`. |
-| `num_options` | `8` | Number of target classes to slice and normalize (up to 8). |
-| `classes` | `None` | Optional class labels echoed in the JSON response. |
+| `input_ids`, `verdict_embeds_b64` | `None` | Pre-encoded token IDs and base64-encoded `[8, 3136]` verdict tensor for `predict_encoded`. |
+| `num_options`, `classes` | `8`, `None` | Number of target classes to normalize (up to 8) and optional class labels echoed in the JSON response. |
 
 ## Limits {#limits}
 

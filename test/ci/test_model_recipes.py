@@ -47,7 +47,7 @@ MODEL_OPTIONS = {
     "lingbot_world": {"camera_poses", "intrinsics", "num_frames"},
     "vjepa2": {"skip_predictor"}, "vjepa2_ac": {"rollout_horizon", "actions", "states"},
     "inkling2": {"reasoning_effort"},
-    "tlp": {"mode", "input_ids", "verdict_embeds_b64", "num_options", "classes"},
+    "tlp": {"x_context", "y_context", "x_query", "target", "description", "column_descriptions"},
     "qwen3_5": {"enable_thinking", "max_output_tokens"}, "qwen3_8": {"enable_thinking", "max_output_tokens"},
     "qwen3_tts": {"language", "voice"}, "qwen3_tts_voicedesign": {"language", "instruct", "instructions"},
     "qwen3_tts_base": {"x_vector_only_mode"},
