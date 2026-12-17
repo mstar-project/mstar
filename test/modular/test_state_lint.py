@@ -40,7 +40,7 @@ PORTED = (
     "mstar/model/glm5_next", "mstar/model/components/kda.py", "mstar/model/components/distributed/kda.py",
     "mstar/model/components/mla.py", "mstar/model/qwen3", "mstar/model/components/dspark",
     "mstar/model/components/eagle3.py", "mstar/model/components/draft_checkpoint.py", "mstar/model/deepseek_ocr",
-    "mstar/model/inkling2", "mstar/model/tlp",
+    "mstar/model/inkling2", "mstar/model/components/nemotron_h.py", "mstar/model/tlp",
 )
 # shared code under mstar/model/ that holds no model
 SHARED = ("mstar/model/components", "mstar/model/loader")
@@ -131,8 +131,6 @@ ALLOWED_IN_FUNCTION = {
     ("mstar/model/glm52/components/attention.py", "Glm52MLAAttention._index_pass", "disable"):
         "the key array's add and top-k read, with the branch on `selects` and the indexer's query between them, "
         "which stay out of the compiled frame as DSA steps run eager",
-    ("mstar/model/tlp/components/nemotron_h.py", "_run_triton_gated_rmsnorm", "disable"):
-        "the fused Triton gated RMSNorm launch, which keeps no state",
 }
 # what a module defines to be handed the node's built resources, rather than its handles (`bind_state`)
 RESOURCE_BINDS = {"bind_resources", "bind_node_resources"}
