@@ -20,13 +20,20 @@ with ``dt_softplus=True`` and the kernel's contiguous group-to-head mapping.
 
 from __future__ import annotations
 
+import importlib
+import logging
 import math
+from functools import lru_cache
 
 import torch
 import triton
 import triton.language as tl
 
+logger = logging.getLogger(__name__)
+
 PAD_SLOT_ID = -1
+_MAMBA_CHUNK_SIZE = 256
+_TORCH_CHUNK_SIZE = 64
 
 
 @triton.jit
@@ -207,17 +214,37 @@ def mamba2_state_update(
     return out
 
 
-def mamba2_scan(
+@lru_cache(maxsize=1)
+def _get_mamba_chunk_scan():
+    """Load fused Triton ``mamba_chunk_scan_combined`` if installed (via ``mamba_ssm``
+    or HF ``kernels`` ``kernels-community/mamba-ssm``). Cached once per process."""
+    try:
+        from mamba_ssm.ops.triton.ssd_combined import mamba_chunk_scan_combined
+
+        return mamba_chunk_scan_combined
+    except Exception:
+        pass
+    try:
+        from kernels import get_kernel
+
+        mamba = get_kernel("kernels-community/mamba-ssm", version=2)
+        mod = importlib.import_module(f"{mamba.__name__}.ops.triton.ssd_combined")
+        return mod.mamba_chunk_scan_combined
+    except Exception as exc:
+        logger.debug("mamba_chunk_scan_combined unavailable, using chunked PyTorch SSD: %s", exc)
+        return None
+
+
+def mamba2_scan_sequential(
     x: torch.Tensor, dt: torch.Tensor, a: torch.Tensor, b: torch.Tensor, c: torch.Tensor,
     h0: torch.Tensor | None,
     d: torch.Tensor | None = None, dt_bias: torch.Tensor | None = None,
     dt_softplus: bool = True,
     time_step_limit: tuple[float, float] = (0.0, float("inf")),
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Sequential SSD scan over one sequence: ``x`` ``[L, H, P]``, ``dt``
+    """Sequential SSD reference over one sequence: ``x`` ``[L, H, P]``, ``dt``
     ``[L, H]``, ``b``/``c`` ``[L, G, N]``, ``h0`` ``[H, P, N]`` or None (zeros).
-    Returns ``(y [L, H, P], final state [H, P, N] fp32)``. The reference the
-    step kernel is checked against; also the prefill path, which is short."""
+    Returns ``(y [L, H, P], final state [H, P, N] fp32)``."""
     seq_len, num_heads, head_dim = x.shape
     state_size = b.shape[-1]
     dt = _effective_dt(dt, dt_bias, dt_softplus, time_step_limit)             # [L, H]
@@ -234,3 +261,167 @@ def mamba2_scan(
     if d is not None:
         y = y + d.float().view(1, -1, 1) * xf
     return y.to(x.dtype), s
+
+
+def mamba2_scan_chunked_torch(
+    x: torch.Tensor, dt: torch.Tensor, a: torch.Tensor, b: torch.Tensor, c: torch.Tensor,
+    h0: torch.Tensor | None,
+    d: torch.Tensor | None = None, dt_bias: torch.Tensor | None = None,
+    dt_softplus: bool = True,
+    time_step_limit: tuple[float, float] = (0.0, float("inf")),
+    chunk_size: int = _TORCH_CHUNK_SIZE,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Vectorized chunked SSD scan in pure PyTorch (CPU or CUDA fallback)."""
+    seq_len, num_heads, head_dim = x.shape
+    state_size = b.shape[-1]
+    xf = x.float()
+    if seq_len == 0:
+        s0 = h0.float().clone() if h0 is not None else xf.new_zeros(num_heads, head_dim, state_size)
+        return x.new_zeros(0, num_heads, head_dim), s0
+
+    dt_eff = _effective_dt(dt, dt_bias, dt_softplus, time_step_limit)         # [L, H]
+    g = dt_eff * a.float()                                                    # [L, H]
+    bx = _expand_groups(b.float(), num_heads)                                 # [L, H, N]
+    cx = _expand_groups(c.float(), num_heads)                                 # [L, H, N]
+    x_scaled = xf * dt_eff.unsqueeze(-1)                                      # [L, H, P]
+
+    pad = (-seq_len) % chunk_size
+    if pad:
+        g = torch.nn.functional.pad(g, (0, 0, 0, pad))
+        bx = torch.nn.functional.pad(bx, (0, 0, 0, 0, 0, pad))
+        cx = torch.nn.functional.pad(cx, (0, 0, 0, 0, 0, pad))
+        x_scaled = torch.nn.functional.pad(x_scaled, (0, 0, 0, 0, 0, pad))
+
+    n_chunks = g.shape[0] // chunk_size
+    g_c = g.view(n_chunks, chunk_size, num_heads)                             # [K, C, H]
+    b_c = bx.view(n_chunks, chunk_size, num_heads, state_size)                # [K, C, H, N]
+    c_c = cx.view(n_chunks, chunk_size, num_heads, state_size)                # [K, C, H, N]
+    x_c = x_scaled.view(n_chunks, chunk_size, num_heads, head_dim)            # [K, C, H, P]
+
+    G = g_c.cumsum(dim=1)                                                     # [K, C, H]
+    tril = torch.ones(chunk_size, chunk_size, dtype=torch.bool, device=x.device).tril()
+    # G[:, :, None, :] is G_t [K, C, 1, H], G[:, None, :, :] is G_s [K, 1, C, H]
+    diff = G[:, :, None, :] - G[:, None, :, :]
+    L_mat = torch.exp(diff.masked_fill(~tril[None, :, :, None], float("-inf")))  # [K, C, C, H]
+
+    # Intra-chunk output: sum_{s<=t} L[k, t, s, h] * (C[k, t, h] . B[k, s, h]) * x_scaled[k, s, h, p]
+    cb = torch.einsum("kthn,kshn->ktsh", c_c, b_c) * L_mat                    # [K, C, C, H]
+    y_diag = torch.einsum("ktsh,kshp->kthp", cb, x_c)                         # [K, C, H, P]
+
+    # Chunk-local final states (from zero initial state)
+    decay_to_end = torch.exp(G[:, -1:, :] - G)                                # [K, C, H]
+    chunk_states = torch.einsum("kch,kchp,kchn->khpn", decay_to_end, x_c, b_c)  # [K, H, P, N]
+
+    # Inter-chunk recurrence (only K = ceil(L / 64) iterations)
+    chunk_decay = torch.exp(G[:, -1, :])                                      # [K, H]
+    s = h0.float() if h0 is not None else xf.new_zeros(num_heads, head_dim, state_size)
+    prev_states = []
+    for k_idx in range(n_chunks):
+        prev_states.append(s)
+        s = chunk_decay[k_idx].view(-1, 1, 1) * s + chunk_states[k_idx]
+    prev_s = torch.stack(prev_states, dim=0)                                  # [K, H, P, N]
+
+    decay_from_start = torch.exp(G)                                           # [K, C, H]
+    y_off = torch.einsum("kch,khpn,kchn->kchp", decay_from_start, prev_s, c_c)
+    y = (y_diag + y_off).reshape(n_chunks * chunk_size, num_heads, head_dim)[:seq_len]
+
+    # If padded, recover exact state at token `seq_len - 1` (last real token in last chunk)
+    if pad:
+        real_last = chunk_size - pad - 1
+        last_prev = prev_states[-1]
+        g_last = G[-1, : real_last + 1, :]                                    # [R, H]
+        decay_real_end = torch.exp(g_last[-1:, :] - g_last)                   # [R, H]
+        s = (
+            torch.exp(g_last[-1]).view(-1, 1, 1) * last_prev
+            + torch.einsum(
+                "rh,rhp,rhn->hpn",
+                decay_real_end,
+                x_c[-1, : real_last + 1],
+                b_c[-1, : real_last + 1],
+            )
+        )
+
+    if d is not None:
+        y = y + d.float().view(1, -1, 1) * xf
+    return y.to(x.dtype), s
+
+
+def mamba2_scan(
+    x: torch.Tensor, dt: torch.Tensor, a: torch.Tensor, b: torch.Tensor, c: torch.Tensor,
+    h0: torch.Tensor | None,
+    d: torch.Tensor | None = None, dt_bias: torch.Tensor | None = None,
+    dt_softplus: bool = True,
+    time_step_limit: tuple[float, float] = (0.0, float("inf")),
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Chunked SSD scan over one sequence: ``x`` ``[L, H, P]``, ``dt`` ``[L, H]``,
+    ``b``/``c`` ``[L, G, N]``, ``h0`` ``[H, P, N]`` or None (zeros).
+    Returns ``(y [L, H, P], final state [H, P, N] fp32)``.
+
+    Dispatches to the fused Triton ``mamba_chunk_scan_combined`` kernel on CUDA
+    when available, falling back to vectorized chunked PyTorch SSD."""
+    if x.shape[0] == 0:
+        s0 = (
+            h0.float().clone()
+            if h0 is not None
+            else x.new_zeros(x.shape[1], x.shape[2], b.shape[-1], dtype=torch.float32)
+        )
+        return x.new_zeros(0, x.shape[1], x.shape[2]), s0
+
+    if x.device.type == "cuda":
+        fn = _get_mamba_chunk_scan()
+        if fn is not None:
+            init = None if h0 is None else h0.unsqueeze(0).to(torch.float32).contiguous()
+            y, final = fn(
+                x.unsqueeze(0).contiguous(),
+                dt.unsqueeze(0).contiguous(),
+                a.float().contiguous(),
+                b.unsqueeze(0).contiguous(),
+                c.unsqueeze(0).contiguous(),
+                chunk_size=_MAMBA_CHUNK_SIZE,
+                D=None if d is None else d.to(x.dtype).contiguous(),
+                z=None,
+                dt_bias=None if dt_bias is None else dt_bias.float().contiguous(),
+                initial_states=init,
+                dt_softplus=dt_softplus,
+                dt_limit=time_step_limit,
+                return_final_states=True,
+            )
+            return y[0].to(x.dtype), final[0].float()
+
+    return mamba2_scan_chunked_torch(
+        x, dt, a, b, c, h0, d=d, dt_bias=dt_bias,
+        dt_softplus=dt_softplus, time_step_limit=time_step_limit,
+    )
+
+
+def mamba2_scan_batched(
+    x: torch.Tensor, dt: torch.Tensor, a: torch.Tensor, b: torch.Tensor, c: torch.Tensor,
+    h0: torch.Tensor | None,
+    d: torch.Tensor | None = None, dt_bias: torch.Tensor | None = None,
+    dt_softplus: bool = True,
+    time_step_limit: tuple[float, float] = (0.0, float("inf")),
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Fused batched Triton SSD scan for ``[B, L, ...]`` inputs on CUDA, or None
+    when the fused kernel is unavailable."""
+    if x.device.type != "cuda":
+        return None
+    fn = _get_mamba_chunk_scan()
+    if fn is None:
+        return None
+    init = None if h0 is None else h0.to(torch.float32).contiguous()
+    y, final = fn(
+        x.contiguous(),
+        dt.contiguous(),
+        a.float().contiguous(),
+        b.contiguous(),
+        c.contiguous(),
+        chunk_size=_MAMBA_CHUNK_SIZE,
+        D=None if d is None else d.to(x.dtype).contiguous(),
+        z=None,
+        dt_bias=None if dt_bias is None else dt_bias.float().contiguous(),
+        initial_states=init,
+        dt_softplus=dt_softplus,
+        dt_limit=time_step_limit,
+        return_final_states=True,
+    )
+    return y.to(x.dtype), final.float()
