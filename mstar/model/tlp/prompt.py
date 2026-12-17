@@ -1,10 +1,13 @@
-"""Exact prompt rendering & discrete-ID encoding matching ``sdm.models.kumo.tlp``."""
+"""Exact prompt rendering & discrete-ID encoding matching ``sdm.models.kumo.tlp``.
+
+Pure Python / NumPy — no ``sdm`` or ``pandas`` dependencies.
+"""
 
 from __future__ import annotations
 
 import re
 import string
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import Any
 
 import numpy as np
@@ -143,59 +146,70 @@ def compute_percentiles(context: np.ndarray, query: np.ndarray) -> np.ndarray:
     return out
 
 
-def render_rows_from_sdm(x_query, context_sorted: np.ndarray, feature_columns: list[str]) -> list[str]:
-    """Exact match to ``sdm.models.kumo.tlp.model._render_rows``."""
-    numerical = x_query.numerical.double().cpu().numpy()
-    percentiles = compute_percentiles(context=context_sorted, query=numerical)
+def render_rows(
+    *,
+    numerical: np.ndarray,
+    numerical_columns: Sequence[str],
+    context_sorted: np.ndarray,
+    categorical_codes: np.ndarray,
+    categorical_columns: Sequence[str],
+    categorical_categories: Sequence[Sequence[str]],
+    feature_columns: Sequence[str],
+) -> list[str]:
+    """Render query rows from plain NumPy arrays (exact match to ``KumoLabsTLP._render_rows``)."""
+    num_rows = int(numerical.shape[0]) if numerical.size else int(categorical_codes.shape[0])
     cells: dict[str, list[str]] = {}
-    for name, values, ranks in zip(
-        x_query.numerical_columns,
-        numerical.T.tolist(),
-        percentiles.T.tolist(),
-        strict=True,
-    ):
-        cells[name] = [
-            f" {name}={format_number(value)}" + (f" (p{rank})" if rank >= 0 else "")
-            for value, rank in zip(values, ranks, strict=True)
-        ]
+    if numerical_columns:
+        percentiles = compute_percentiles(context=context_sorted, query=numerical)
+        for name, values, ranks in zip(
+            numerical_columns,
+            numerical.T.tolist(),
+            percentiles.T.tolist(),
+            strict=True,
+        ):
+            cells[name] = [
+                f" {name}={format_number(value)}" + (f" (p{rank})" if rank >= 0 else "")
+                for value, rank in zip(values, ranks, strict=True)
+            ]
     for name, code, categories in zip(
-        x_query.categorical_columns,
-        x_query.categorical.code.T.tolist(),
-        x_query.categorical.categories,
+        categorical_columns,
+        categorical_codes.T.tolist(),
+        categorical_categories,
         strict=True,
     ):
-        values = [str(v) or _MISSING for v in categories.tolist()]
+        values = [str(v) or _MISSING for v in categories]
         cells[name] = [f" {name}={values[c] if c >= 0 else _MISSING}" for c in code]
     return [
         " Query row:" + "".join(cells[name][i] for name in feature_columns)
-        for i in range(x_query.size(0))
+        for i in range(num_rows)
     ]
 
 
 def build_table_summary(
-    x_context,
-    y_context,
     *,
+    feature_stypes: Mapping[str, str],
+    target: str,
+    target_categories: Sequence[str],
+    target_codes: np.ndarray,
+    num_rows: int,
     max_classes: int = 8,
     description: str | None = None,
     column_descriptions: Mapping[str, str] | None = None,
     class_descriptions: Mapping[str, str] | None = None,
 ) -> tuple[list[str], dict[str, Any]]:
-    """Exact match to ``KumoLabsTLP._table_summary``."""
-    categories, *_ = y_context.categorical.categories
-    classes = [str(c) for c in categories.tolist()]
+    """Build TLP's table summary dict from plain Python/NumPy inputs (matches ``KumoLabsTLP._table_summary``)."""
+    classes = [str(c) for c in target_categories]
     if len(classes) > max_classes:
         raise ValueError(f"TLP supports at most {max_classes} classes (got {len(classes)})")
-    target, *_ = y_context.categorical_columns
     column_descriptions = column_descriptions or {}
     class_descriptions = class_descriptions or {}
     rank = {name: i for i, name in enumerate(column_descriptions)}
-    stypes = {**x_context.stypes, **y_context.stypes}
-    features = sorted(x_context.stypes, key=lambda name: rank.get(name, len(rank)))
+    stypes = {**feature_stypes, target: "categorical"}
+    features = sorted(feature_stypes, key=lambda name: rank.get(name, len(rank)))
 
-    code = y_context.categorical.code.squeeze(-1) + 1
-    counts = code.bincount(minlength=len(classes) + 1)[1:]
-    shares = (counts / y_context.size(0)).tolist()
+    shifted = np.asarray(target_codes, dtype=np.int64).reshape(-1) + 1
+    counts = np.bincount(shifted, minlength=len(classes) + 1)[1:]
+    shares = (counts / max(int(shifted.size), 1)).tolist()
     letters = string.ascii_uppercase[:max_classes]
     options = []
     for letter, value, share in zip(letters, classes, shares, strict=False):
@@ -205,7 +219,7 @@ def build_table_summary(
 
     summary = {
         "table_description": description,
-        "num_rows": x_context.size(0),
+        "num_rows": int(num_rows),
         "target": target,
         "columns": [
             {

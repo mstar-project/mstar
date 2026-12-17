@@ -3,7 +3,7 @@
 Multimodal LLM that treats tables as a native modality alongside text via a
 two-node Walk Graph:
 
-    tabular_encoder — KumoTabular (large, 8 views) + TLPProjector → verdict_embeds [8, 3136]
+    tabular_encoder — KumoTabular (large, 8 views) + TLPProjector -> verdict_embeds [8, 3136]
     LLM             — Nemotron-H 4B hybrid (21 Mamba-2 + 4 NoPE GQA + 17 squared-ReLU MLP)
                       with the 8 static soft-prompt tokens baked into ``embed_tokens``,
                       paged KV cache + Mamba-2 recurrent prefix snapshot caching, and
@@ -24,7 +24,6 @@ from __future__ import annotations
 
 import base64
 import functools
-import io
 import json
 import logging
 from pathlib import Path
@@ -61,8 +60,10 @@ from mstar.model.base import (
     WalkStep,
     state_layouts,
 )
+from mstar.model.loader import load_weights
 from mstar.model.submodule_base import NodeSubmodule
 from mstar.model.tlp.components.nemotron_h import TLPNemotronHLM
+from mstar.model.tlp.components.tabular_data import prepare_table_request
 from mstar.model.tlp.components.tabular_encoder import TLPTabularEncoder
 from mstar.model.tlp.config import (
     ATTN,
@@ -104,8 +105,10 @@ PREPROCESS_ONLY = (
     "description",
     "column_descriptions",
     "class_descriptions",
-    "seed",
 )
+
+# Metadata keys produced only by `process_prompt` for `walk_plan` (dropped if sent by a client).
+INTERNAL_KWARGS = ("table_schema",)
 
 REQUEST_KWARGS = frozenset({
     *PREPROCESS_ONLY,
@@ -113,12 +116,16 @@ REQUEST_KWARGS = frozenset({
     "classes",
     "mode",
     "prefix_cache",
+    "seed",
 })
+
+_ENCODER_INPUT_NAMES = ["x_ctx_num", "x_ctx_cat", "y_ctx_cat", "x_qry_num", "x_qry_cat"]
 
 
 class TLPModel(Model):
     NAME = "TLP"
     PREPROCESS_ONLY_KWARGS = PREPROCESS_ONLY
+    INTERNAL_KWARGS = INTERNAL_KWARGS
     METADATA_FILES = (
         "config.json",
         "lm/config.json",
@@ -134,6 +141,8 @@ class TLPModel(Model):
         cache_dir: str | None = None,
         revision: str | None = DEFAULT_REVISION,
         enable_encoder: bool = True,
+        max_batch_size: int = TLPLMSubmodule.DEFAULT_MAX_BATCH_SIZE,
+        max_batch_tokens: int = TLPLMSubmodule.DEFAULT_MAX_BATCH_TOKENS,
         **kwargs: Any,
     ) -> None:
         del kwargs
@@ -141,6 +150,8 @@ class TLPModel(Model):
         self.cache_dir = cache_dir
         self.revision = revision
         self.enable_encoder = bool(enable_encoder)
+        self.max_batch_size = int(max_batch_size)
+        self.max_batch_tokens = int(max_batch_tokens)
         self.local_dir = self._resolve_metadata()
         self.config = TLPConfig.from_dir(self.local_dir)
         self._submodule_cache: dict[str, NodeSubmodule | None] = {}
@@ -275,7 +286,7 @@ class TLPModel(Model):
         predict = Sequential([
             GraphNode(
                 name=ENCODER_NODE,
-                input_names=["table_payload"],
+                input_names=_ENCODER_INPUT_NAMES,
                 outputs=[GraphEdge(next_node=LLM_NODE, name="verdict_embeds")],
             ),
             GraphNode(
@@ -306,11 +317,20 @@ class TLPModel(Model):
         model_kwargs: dict,
     ) -> list[WalkStep]:
         del partition_name, input_modalities, output_modalities
-        mode = (model_kwargs or {}).get("mode")
+        mk = model_kwargs or {}
+        mode = mk.get("mode")
         if mode == PREFILL_PREFIX:
             return [WalkStep(PREFILL_PREFIX)]
-        if "table_payload" in input_signals:
-            return [WalkStep(PREDICT)]
+        if "x_ctx_num" in input_signals:
+            return [
+                WalkStep(
+                    PREDICT,
+                    step_metadata={
+                        "table_schema": mk["table_schema"],
+                        "seed": int(mk.get("seed", 0)),
+                    },
+                )
+            ]
         return [WalkStep(PREDICT_ENCODED)]
 
     # ------------------------------------------------------------------
@@ -344,6 +364,17 @@ class TLPModel(Model):
         )
         reply_ids = self._tokenize(f"{reply_start}{summary['target']}=")
         return prefix_ids + suffix_ids + reply_ids
+
+    def _validate_input_ids(self, ids: torch.Tensor) -> None:
+        if ids.numel() == 0:
+            raise ValueError("input_ids must be non-empty")
+        lo = int(ids.min().item())
+        hi = int(ids.max().item())
+        if lo < 0 or hi >= self.config.total_embed_rows:
+            raise ValueError(
+                f"input_ids out of range [0, {self.config.total_embed_rows - 1}]: "
+                f"got min={lo}, max={hi}"
+            )
 
     def _decode_verdicts(self, kwargs: dict[str, Any]) -> torch.Tensor:
         if "verdict_embeds_b64" in kwargs and kwargs["verdict_embeds_b64"] is not None:
@@ -388,33 +419,43 @@ class TLPModel(Model):
 
     def _kv_layout_for(self, ids: torch.Tensor, walk: str) -> dict[str, dict[str, LabelLayout]]:
         length = int(ids.numel())
+        has_pad = bool((ids == self.config.verdict_pad_id).any().item())
         if walk == PREFILL_PREFIX:
-            # Caller appends 1 dummy token past the shared prefix (Span 0 = prefix, Span 1 = dummy)
-            # so RecurrentStatePool's `(span - 1) // page * page` checkpoints all full prefix pages.
-            pfx_end = max(length - 1, 0)
-            spans: list[Span] = []
-            if pfx_end > 0:
-                spans.append(Span("ids", walk, pfx_end, pfx_end, "text_inputs"))
-            spans.append(
-                Span("rows", walk, length - pfx_end, length - pfx_end, "text_inputs", opens_step=(pfx_end == 0))
-            )
-            return {
-                KV_CACHE: {
-                    "main": LabelLayout(spans=tuple(spans), growth=(), keyed_spans=(1 if pfx_end > 0 else 0)),
-                },
-            }
-        # Only the shared table/column prefix (up to the last `<$col$>` virtual token) is keyed
-        # for cross-request KV + Mamba-2 prefix caching. Unique per-row suffix tokens + verdict +
-        # reply live in an unkeyed span so query rows never pollute or split Mamba-2 snapshots,
-        # keeping batched suffix prefill on the fused `mamba2_scan_batched` fast path.
-        pfx_end = self._prefix_boundary(ids)
-        if pfx_end <= 0 or pfx_end >= length:
+            if has_pad:
+                raise ValueError("prefill_prefix input_ids must not contain verdict_pad_id")
             return {
                 KV_CACHE: {
                     "main": LabelLayout(
                         spans=(Span("ids", walk, length, length, "text_inputs"),),
                         growth=(),
-                        keyed_spans=1,
+                        keyed_spans=1 if length > 0 else 0,
+                    ),
+                },
+            }
+        # Only the shared table/column prefix (up to the last `<$col$>` virtual token, strictly
+        # before any `verdict_pad_id`) is keyed for cross-request KV + Mamba-2 prefix caching.
+        # Unique per-row suffix tokens + verdict + reply live in an unkeyed span so query rows
+        # never collide in the prefix cache or split Mamba-2 snapshots, keeping batched suffix
+        # prefill on the fused `mamba2_scan_batched` fast path.
+        pfx_end = self._prefix_boundary(ids)
+        if pfx_end <= 0:
+            # E.g. verdict_pad_id at index 0: never key a span containing verdict pads.
+            return {
+                KV_CACHE: {
+                    "main": LabelLayout(
+                        spans=(Span("rows" if has_pad else "ids", walk, length, length, "text_inputs"),),
+                        growth=(),
+                        keyed_spans=0,
+                    ),
+                },
+            }
+        if pfx_end >= length:
+            return {
+                KV_CACHE: {
+                    "main": LabelLayout(
+                        spans=(Span("ids", walk, length, length, "text_inputs"),),
+                        growth=(),
+                        keyed_spans=0 if has_pad else 1,
                     ),
                 },
             }
@@ -451,79 +492,55 @@ class TLPModel(Model):
                 pfx_ids = torch.tensor(self.encode_prefix_ids(kwargs["table_summary"]), dtype=torch.long)
             else:
                 raise ValueError("prefill_prefix requires input_ids or table_summary in model_kwargs")
-            dummy = torch.zeros(1, dtype=torch.long)
-            ids = torch.cat([pfx_ids, dummy], dim=0)
-            layouts = state_layouts(self._kv_layout_for(ids, PREFILL_PREFIX))
+            self._validate_input_ids(pfx_ids)
+            layouts = state_layouts(self._kv_layout_for(pfx_ids, PREFILL_PREFIX))
             metadata: dict[str, Any] = {
                 "state_layout": {**layouts.state_layout, MAMBA_STATE: {"main": Layout()}},
                 "mode": PREFILL_PREFIX,
             }
             if layouts.keyed_spans:
                 metadata["keyed_spans"] = layouts.keyed_spans
-            return ProcessPromptOutput({"text_inputs": [pfx_ids.contiguous(), dummy]}, metadata)
+            return ProcessPromptOutput({"text_inputs": [pfx_ids.contiguous()]}, metadata)
 
         # Mode 2: end-to-end two-node `predict` walk (raw table -> tabular_encoder -> LLM).
         if "x_context" in kwargs and kwargs["x_context"] is not None:
-            import pandas as pd
-            import sdm
-            import sdm.processing as sp
-
-            from mstar.model.tlp.prompt import build_table_summary, render_rows_from_sdm
-
-            ctx_df = pd.DataFrame(kwargs["x_context"])
-            y_df = pd.DataFrame(kwargs["y_context"])
-            qry_df = pd.DataFrame(kwargs["x_query"])
-            target_col = kwargs["target"]
-            stypes = kwargs.get("stypes") or sdm.infer_stypes(
-                pd.concat([ctx_df, y_df], axis=1), overrides={target_col: "categorical"},
-            )
-            feat_stypes = {k: v for k, v in stypes.items() if k != target_col}
-            x_ctx = sdm.TableTensor.from_pandas(ctx_df, stypes=feat_stypes, device="cpu")
-            y_ctx_raw = sdm.TableTensor.from_pandas(y_df, stypes={target_col: "categorical"}, device="cpu")
-            y_ctx = sp.AlignCategories(sort_by="value").fit(y_ctx_raw).transform(y_ctx_raw)
-            x_qry = sdm.TableTensor.from_pandas(qry_df, stypes=feat_stypes, device="cpu")
             description = kwargs.get("description")
-            if description is None and prompt and prompt.strip() and prompt.strip().lower() != "tlp":
+            if description is None and prompt and prompt.strip():
                 description = prompt.strip()
-            classes, summary = build_table_summary(
-                x_ctx,
-                y_ctx,
+            prepared = prepare_table_request(
+                kwargs["x_context"],
+                kwargs["y_context"],
+                kwargs["x_query"],
+                target=kwargs["target"],
+                stypes=kwargs.get("stypes"),
                 max_classes=self.config.max_classes,
                 description=description,
                 column_descriptions=kwargs.get("column_descriptions"),
                 class_descriptions=kwargs.get("class_descriptions"),
             )
-            ctx_sorted = x_ctx.numerical.double().T.sort(dim=-1).values.numpy()
-            row_text = render_rows_from_sdm(
-                x_qry, ctx_sorted, [c["name"] for c in summary["columns"][:-1]],
-            )[0]
             ids = torch.tensor(
-                self.encode_query_ids(summary, row_text, kwargs.get("query_description")),
+                self.encode_query_ids(prepared.summary, prepared.row_text, kwargs.get("query_description")),
                 dtype=torch.long,
             )
-            buf = io.BytesIO()
-            torch.save(
-                {
-                    "x_context": kwargs["x_context"],
-                    "y_context": kwargs["y_context"],
-                    "x_query": kwargs["x_query"],
-                    "stypes": stypes,
-                    "target": target_col,
-                    "seed": int(kwargs.get("seed", 0)),
-                },
-                buf,
-            )
-            payload_tensor = torch.frombuffer(bytearray(buf.getvalue()), dtype=torch.uint8)
+            self._validate_input_ids(ids)
             layouts = state_layouts(self._kv_layout_for(ids, PREDICT))
             metadata = {
                 "state_layout": {**layouts.state_layout, MAMBA_STATE: {"main": Layout()}},
-                "num_options": len(classes),
-                "classes": classes,
+                "num_options": len(prepared.classes),
+                "classes": prepared.classes,
+                "table_schema": prepared.schema,
             }
             if layouts.keyed_spans:
                 metadata["keyed_spans"] = layouts.keyed_spans
             return ProcessPromptOutput(
-                {"text_inputs": self._split_text_inputs(ids), "table_payload": [payload_tensor]},
+                {
+                    "text_inputs": self._split_text_inputs(ids),
+                    "x_ctx_num": [prepared.x_ctx_num],
+                    "x_ctx_cat": [prepared.x_ctx_cat],
+                    "y_ctx_cat": [prepared.y_ctx_cat],
+                    "x_qry_num": [prepared.x_qry_num],
+                    "x_qry_cat": [prepared.x_qry_cat],
+                },
                 metadata,
             )
 
@@ -542,6 +559,7 @@ class TLPModel(Model):
             )
         else:
             raise ValueError("predict_encoded requires input_ids or (table_summary, row_text)")
+        self._validate_input_ids(ids)
 
         num_options = int(kwargs.get("num_options", len(kwargs.get("classes") or ()) or self.config.max_classes))
         layouts = state_layouts(self._kv_layout_for(ids, PREDICT_ENCODED))
@@ -612,16 +630,19 @@ class TLPModel(Model):
     ) -> NodeSubmodule | None:
         weights_dir = Path(self._resolve_weights())
         if node_name == ENCODER_NODE:
-            if not (weights_dir / "tabular.safetensors").is_file():
+            tab_path = weights_dir / "tabular.safetensors"
+            if not tab_path.is_file():
                 logger.info("TLP: no tabular.safetensors in %s, dummy mode", weights_dir)
                 return None
-            encoder = TLPTabularEncoder(
-                weights_dir,
-                out_channels=self.config.hidden_size,
-                num_views=self.config.num_views,
-                encoder_size=self.config.encoder_size,
-                device=device,
-            )
+            with torch.device("meta"):
+                encoder = TLPTabularEncoder(
+                    out_channels=self.config.hidden_size,
+                    num_views=self.config.num_views,
+                    encoder_size=self.config.encoder_size,
+                )
+            encoder = materialize(encoder, precision, device, at="encoder")
+            load_weights(encoder, tab_path, device=device)
+            encoder.requires_grad_(False).eval()
             return TLPEncoderSubmodule(encoder, self.config)
 
         if node_name == LLM_NODE:
@@ -633,6 +654,12 @@ class TLPModel(Model):
             lm = materialize(lm, precision, device, at="model")
             lm.load_from_dir(weights_dir, device=device)
             lm.requires_grad_(False).eval()
-            return TLPLMSubmodule(lm, self.config, option_ids=self._option_ids)
+            return TLPLMSubmodule(
+                lm,
+                self.config,
+                option_ids=self._option_ids,
+                max_batch_size=self.max_batch_size,
+                max_batch_tokens=self.max_batch_tokens,
+            )
 
         return None

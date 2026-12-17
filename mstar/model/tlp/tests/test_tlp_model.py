@@ -1,4 +1,4 @@
-"""CPU unit tests for TLP config, prompt encoding, prefix-cache layout, and LM readout."""
+"""CPU unit tests for TLP config, prompt encoding, prefix-cache layout, loader, and LM readout."""
 
 from __future__ import annotations
 
@@ -11,7 +11,9 @@ import numpy as np
 import pytest
 import torch
 import yaml
+from safetensors.torch import save_file
 
+from mstar.engine.precision import NodePrecision, materialize
 from mstar.model.submodule_base import ARNodeInputs
 from mstar.model.tlp.components.nemotron_h import TLPNemotronHLM
 from mstar.model.tlp.config import (
@@ -30,8 +32,10 @@ from mstar.model.tlp.prompt import (
     PROMPT_PREFIX_TEMPLATE,
     PROMPT_SUFFIX_TEMPLATE,
     SoftTemplate,
+    build_table_summary,
     compute_percentiles,
     format_number,
+    render_rows,
 )
 from mstar.model.tlp.submodules import TLPLMSubmodule
 from mstar.model.tlp.tlp_model import TLPModel
@@ -57,10 +61,18 @@ def _tiny_config() -> TLPConfig:
     )
 
 
-def _make_stub_model(cfg: TLPConfig | None = None, *, enable_encoder: bool = True) -> TLPModel:
+def _make_stub_model(
+    cfg: TLPConfig | None = None,
+    *,
+    enable_encoder: bool = True,
+    max_batch_size: int = 128,
+    max_batch_tokens: int = 32768,
+) -> TLPModel:
     model = object.__new__(TLPModel)
     model.config = cfg or _tiny_config()
     model.enable_encoder = enable_encoder
+    model.max_batch_size = max_batch_size
+    model.max_batch_tokens = max_batch_tokens
     model.model_path_hf = "local-stub"
     model.cache_dir = None
     model.revision = None
@@ -102,7 +114,7 @@ def test_config_from_dir_parses_block_types_and_virtual_ids(tmp_path: Path):
     assert cfg.time_step_limit == (0.0, float("inf"))
 
 
-def test_soft_template_and_number_formatting():
+def test_soft_template_prompt_and_number_formatting():
     tmpl = SoftTemplate("Header <$table$> cols {{ n }} <$col$> end")
     ids = tmpl.encode_ids(
         tokenize_text=lambda s: [ord(ch) for ch in s],
@@ -120,6 +132,31 @@ def test_soft_template_and_number_formatting():
     pct = compute_percentiles(ctx, qry)
     assert pct.tolist() == [[0], [50], [-1]]
     assert PROMPT_PREFIX_TEMPLATE is not None and PROMPT_SUFFIX_TEMPLATE is not None
+
+    classes, summary = build_table_summary(
+        feature_stypes={"x": "numerical", "cat": "categorical"},
+        target="y",
+        target_categories=["no", "yes"],
+        target_codes=np.array([0, 0, 1, 1], dtype=np.int64),
+        num_rows=4,
+        description="tlp",
+        column_descriptions={"x": "value"},
+    )
+    assert classes == ["no", "yes"]
+    assert summary["table_description"] == "tlp"
+    assert summary["columns"][0]["name"] == "x"
+    assert "A=no (50%) B=yes (50%)" == summary["options"]
+
+    rows = render_rows(
+        numerical=np.array([[15.0]], dtype=np.float64),
+        numerical_columns=["x"],
+        context_sorted=ctx,
+        categorical_codes=np.array([[1]], dtype=np.int64),
+        categorical_columns=["cat"],
+        categorical_categories=[["a", "b"]],
+        feature_columns=["x", "cat"],
+    )
+    assert rows == [" Query row: x=15 (p50) cat=b"]
 
 
 def test_prefix_boundary_and_kv_layout():
@@ -144,12 +181,55 @@ def test_prefix_boundary_and_kv_layout():
     assert layout.spans[0].length == len(prefix) and layout.spans[0].kind == "ids"
     assert layout.spans[1].length == len(suffix) and layout.spans[1].kind == "rows"
 
-    # PREFILL_PREFIX appends one dummy token so full prefix pages checkpoint cleanly.
+    # PREFILL_PREFIX sends the exact prefix with no dummy trailing token (snapshot_end handles page boundaries).
     out = model.process_prompt(None, ["text"], ["text"], mode=PREFILL_PREFIX, input_ids=prefix)
-    assert len(out.new_input_tensors["text_inputs"]) == 2
+    assert len(out.new_input_tensors["text_inputs"]) == 1
     assert out.new_input_tensors["text_inputs"][0].tolist() == prefix
-    assert out.new_input_tensors["text_inputs"][1].tolist() == [0]
     assert out.metadata["keyed_spans"] == {KV_CACHE: {"main": 1}}
+
+
+def test_verdict_pad_at_index_zero_is_never_keyed():
+    """Custom input_ids starting with verdict_pad_id must set keyed_spans=0 so
+    prefix cache cannot collide across requests with different verdicts."""
+    cfg = _tiny_config()
+    model = _make_stub_model(cfg)
+    ids = torch.tensor([cfg.verdict_pad_id, 5, 6, 7], dtype=torch.long)
+    layout = model._kv_layout_for(ids, PREDICT_ENCODED)[KV_CACHE]["main"]
+    assert layout.keyed_spans == 0
+    assert len(layout.spans) == 1 and layout.spans[0].kind == "rows"
+
+    with pytest.raises(ValueError, match="verdict_pad_id"):
+        model.process_prompt(None, ["text"], ["text"], mode=PREFILL_PREFIX, input_ids=ids.tolist())
+
+
+def test_input_ids_bounds_validation():
+    cfg = _tiny_config()
+    model = _make_stub_model(cfg)
+    verdicts = torch.zeros(cfg.num_views, cfg.hidden_size, dtype=torch.bfloat16)
+
+    for bad in ([], [-1, 2], [1, cfg.total_embed_rows], [999999]):
+        with pytest.raises(ValueError, match="input_ids"):
+            model.process_prompt(None, ["text"], ["text"], mode=PREFILL_PREFIX, input_ids=bad)
+        with pytest.raises(ValueError, match="input_ids"):
+            model.process_prompt(None, ["text"], ["text"], input_ids=bad, verdict_embeds=verdicts)
+
+
+def test_multi_row_x_query_is_rejected(monkeypatch):
+    """Multi-row x_query in the single-request predict walk raises ValueError (HTTP 400)."""
+    pytest.importorskip("pandas")
+    cfg = _tiny_config()
+    model = _make_stub_model(cfg)
+
+    with pytest.raises(ValueError, match="x_query must contain exactly 1 row"):
+        model.process_prompt(
+            "tlp",
+            ["text"],
+            ["text"],
+            x_context={"a": [1.0, 2.0]},
+            y_context={"y": ["c0", "c1"]},
+            x_query={"a": [1.5, 2.5]},
+            target="y",
+        )
 
 
 def test_process_prompt_predict_encoded_and_postprocess():
@@ -194,7 +274,11 @@ def test_walk_plan_and_graph_structure():
     walks = full_model.get_graph_walk_graphs()
     assert set(walks.keys()) == {PREDICT_ENCODED, PREDICT, PREFILL_PREFIX}
     assert full_model.walk_plan("p", ["text"], ["text"], {}, {"mode": PREFILL_PREFIX})[0].walk == PREFILL_PREFIX
-    assert full_model.walk_plan("p", ["text"], ["text"], {"table_payload": []}, {})[0].walk == PREDICT
+    step = full_model.walk_plan(
+        "p", ["text"], ["text"], {"x_ctx_num": []}, {"table_schema": {"target": "y"}, "seed": 7},
+    )[0]
+    assert step.walk == PREDICT
+    assert step.step_metadata == {"table_schema": {"target": "y"}, "seed": 7}
     assert full_model.walk_plan("p", ["text"], ["text"], {"verdict_embeds": []}, {})[0].walk == PREDICT_ENCODED
 
     llm_only = _make_stub_model(enable_encoder=False)
@@ -202,15 +286,45 @@ def test_walk_plan_and_graph_structure():
     assert set(llm_only.kv_labels()[KV_CACHE]["main"].keys.walks) == {PREDICT_ENCODED, PREFILL_PREFIX}
 
 
-def test_nemotron_h_verdict_splicing_and_option_logits():
+def test_nemotron_h_verdict_splicing_option_logits_and_loader(tmp_path: Path):
     torch.manual_seed(0)
     cfg = _tiny_config()
-    lm = TLPNemotronHLM(cfg).eval()
+    src = TLPNemotronHLM(cfg).eval()
+    # Save a synthetic checkpoint in HF Nemotron-H layout and reload via meta -> materialize -> load_from_dir.
+    (tmp_path / "lm").mkdir()
+    lm_tensors: dict[str, torch.Tensor] = {}
+    for name, param in src.named_parameters():
+        if name == "embed_tokens.weight":
+            lm_tensors["model.embeddings.weight"] = param.detach()[: cfg.vocab_size].contiguous()
+        elif name.startswith("llm."):
+            lm_tensors["model." + name[len("llm."):]] = param.detach().contiguous()
+        else:
+            lm_tensors[name] = param.detach().contiguous()
+    table_tokens = torch.randn(NUM_TABLE_TOKENS, cfg.hidden_size)
+    column_tokens = torch.randn(NUM_COLUMN_TOKENS, cfg.hidden_size)
+    save_file(lm_tensors, str(tmp_path / "lm" / "model.safetensors"))
+    save_file({"table_tokens": table_tokens, "column_tokens": column_tokens}, str(tmp_path / "tabular.safetensors"))
+
+    with torch.device("meta"):
+        lm = TLPNemotronHLM(cfg)
+    lm = materialize(lm, NodePrecision(torch.float32), "cpu", at="model")
+    lm.load_from_dir(tmp_path, device="cpu")
+    lm.eval()
+
+    torch.testing.assert_close(lm.embed_tokens.weight[: cfg.vocab_size], src.embed_tokens.weight[: cfg.vocab_size])
+    torch.testing.assert_close(
+        lm.embed_tokens.weight[cfg.vocab_size : cfg.vocab_size + NUM_TABLE_TOKENS], table_tokens,
+    )
+    torch.testing.assert_close(
+        lm.embed_tokens.weight[cfg.vocab_size + NUM_TABLE_TOKENS : cfg.verdict_pad_id], column_tokens,
+    )
+    assert torch.all(lm.embed_tokens.weight[cfg.verdict_pad_id] == 0)
+
     ids = torch.tensor([1, cfg.table_token_ids[0], cfg.verdict_pad_id, 5, cfg.verdict_pad_id, 7], dtype=torch.long)
     verdicts = torch.randn(2, cfg.hidden_size)
     out = lm.embed_with_verdicts(ids, verdicts)
     torch.testing.assert_close(out[0], lm.embed_tokens.weight[1])
-    torch.testing.assert_close(out[1], lm.embed_tokens.weight[cfg.table_token_ids[0]])
+    torch.testing.assert_close(out[1], table_tokens[0])
     torch.testing.assert_close(out[2], verdicts[0])
     torch.testing.assert_close(out[3], lm.embed_tokens.weight[5])
     torch.testing.assert_close(out[4], verdicts[1])
@@ -223,10 +337,12 @@ def test_nemotron_h_verdict_splicing_and_option_logits():
     torch.testing.assert_close(sliced, full)
 
 
-def test_submodule_split_inputs_cuts_verdicts_and_can_batch():
+def test_submodule_split_inputs_batching_and_snapshot_end():
     cfg = _tiny_config()
     lm = TLPNemotronHLM(cfg).eval()
-    sub = TLPLMSubmodule(lm, cfg, option_ids=[10, 20, 30, 40])
+    sub = TLPLMSubmodule(lm, cfg, option_ids=[10, 20, 30, 40], max_batch_size=8, max_batch_tokens=20)
+    assert sub.max_batch_size(PREDICT_ENCODED) == 8
+
     verdicts = torch.arange(cfg.num_views * cfg.hidden_size, dtype=torch.float32).view(cfg.num_views, cfg.hidden_size)
     ids = torch.tensor([1, 2, 3, *[cfg.verdict_pad_id] * cfg.num_views, 9], dtype=torch.long)
     inp = ARNodeInputs(input_ids=ids, input_seq_len=len(ids), tensor_inputs={"verdict_embeds": verdicts})
@@ -242,7 +358,14 @@ def test_submodule_split_inputs_cuts_verdicts_and_can_batch():
 
     batch = SimpleNamespace(graph_walk=PREDICT_ENCODED)
     assert sub.can_batch(batch, [inp])
-    assert not sub.can_batch(batch, [inp] * (sub.MAX_BATCH_SIZE + 1))
+    assert sub.can_batch(batch, [inp, inp])  # 16 tokens <= 20
+    assert not sub.can_batch(batch, [inp, inp, inp])  # 24 tokens > 20
+
+    # PREFILL_PREFIX declares snapshot_end=True on MAMBA_STATE; PREDICT_ENCODED leaves it False.
+    warm_step = sub.declare_step(PREFILL_PREFIX, ["r0"], [inp])
+    assert warm_step.state[MAMBA_STATE].snapshot_end is True
+    pred_step = sub.declare_step(PREDICT_ENCODED, ["r0"], [inp])
+    assert pred_step.state[MAMBA_STATE].snapshot_end is False
 
 
 @pytest.mark.parametrize(

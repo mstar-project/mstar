@@ -30,7 +30,7 @@ SHARED_EXTRAS = {
     "bagel": ("qwen3_5", "qwen3_8", "muse_glimmer", "ripple_65b", "deepseek_ocr"),
     "all": ("phi4mm", "nemotron_duplex", "ltx2_5", "minimax_h3"),
     "glm": ("glm52", "glm5_next"),
-    "qwen3": ("inkling2", "tlp"),
+    "qwen3": ("inkling2",),
     "flux2_klein": ("z_image_turbo",),
 }
 

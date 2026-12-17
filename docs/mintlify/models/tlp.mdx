@@ -32,12 +32,12 @@ M* bakes the 8 static soft-prompt vectors (4 table tokens and 4 column tokens) i
 
 ## Deploy {#serve}
 
-The default config runs both nodes on one 80 GB GPU. Install `structured-data-models` alongside the `qwen3` extra when running the `tabular_encoder` node (`predict` walk), and install `kernels` (or `mamba-ssm`) for the fused Triton Mamba-2 chunked scan on CUDA.
+The default config runs both nodes on one 80 GB GPU. Install the `tlp` extra (which includes `structured-data-models` for `tabular_encoder`), and optionally install `kernels` (or `mamba-ssm`) for the fused Triton Mamba-2 chunked scan on CUDA.
 
 <a id="run-tlp"></a>
 <a id="configs"></a>
 
-<DeployCommand extra="qwen3" request="classify" checkpoints={[
+<DeployCommand extra="tlp" request="classify" checkpoints={[
   {"key": "tlp", "label": "Kumo-Labs-TLP", "anchor": "run-tlp", "weights": "https://huggingface.co/nvidia/Kumo-Labs-Tabular-Language-Predictor",
    "configs": [
      {"file": "tlp.yaml", "gpus": 1, "name": "Default", "layout": "1 GPU", "use": "Colocated tabular_encoder and LLM with 16-token KV pages and 64 Mamba-2 prefix snapshots."},
@@ -115,4 +115,4 @@ Request knobs:
 - Native `/generate` only. No OpenAI chat adapter.
 - Classification with up to 8 classes.
 - One GPU for the LLM node. Tensor parallelism is not enabled for TLP yet.
-- The `predict` walk requires `structured-data-models` to be installed in the serving environment.
+- Each `predict` request scores a single query row (`x_query` with 1 row); batch across rows by sending concurrent requests or using `predict_encoded`.

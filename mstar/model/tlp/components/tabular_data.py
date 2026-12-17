@@ -1,0 +1,248 @@
+"""Single ``sdm`` boundary for TLP tabular intake and tensor reconstruction.
+
+Converts raw user-supplied table dicts into plain PyTorch tensors + JSON-safe
+schema metadata once on the data worker, and reconstructs on-device
+``sdm.TableTensor`` views inside ``tabular_encoder`` without pickling,
+``pandas``, or host-device syncs on the GPU worker.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any
+
+import numpy as np
+import torch
+from torch import Tensor
+
+from mstar.model.tlp.prompt import build_table_summary, render_rows
+
+_SUPPORTED_STYPES = frozenset({"numerical", "categorical"})
+
+
+@dataclass
+class PreparedTable:
+    """Pure-tensor + pure-Python table bundle crossing the M* graph edge."""
+
+    x_ctx_num: Tensor   # [R_ctx, D_num] float32
+    x_ctx_cat: Tensor   # [R_ctx, D_cat] int64
+    y_ctx_cat: Tensor   # [R_ctx, 1] int64
+    x_qry_num: Tensor   # [1, D_num] float32
+    x_qry_cat: Tensor   # [1, D_cat] int64
+    schema: dict[str, Any]
+    classes: list[str]
+    summary: dict[str, Any]
+    row_text: str
+
+
+def _serialize_categories(categories) -> list[dict[str, Any]]:
+    """Serialize ``sdm.CategoricalTensor.categories`` into JSON-safe descriptors."""
+    from sdm.tensor.string import StringTensor
+
+    out: list[dict[str, Any]] = []
+    for cat in categories:
+        if isinstance(cat, StringTensor):
+            out.append({"kind": "str", "values": [str(v) for v in cat.tolist()]})
+        else:
+            out.append({
+                "kind": "tensor",
+                "dtype": str(cat.dtype).removeprefix("torch."),
+                "values": cat.cpu().tolist(),
+            })
+    return out
+
+
+def _deserialize_categories(specs: list[dict[str, Any]], device: torch.device):
+    """Rebuild ``sdm.CategoricalTensor.categories`` on ``device``."""
+    import sdm
+
+    cats = []
+    for spec in specs:
+        if spec["kind"] == "str":
+            cats.append(sdm.StringTensor.from_list(spec["values"]).to(device))
+        else:
+            dtype = getattr(torch, spec["dtype"])
+            cats.append(torch.tensor(spec["values"], dtype=dtype, device=device))
+    return cats
+
+
+def prepare_table_request(
+    x_context: Any,
+    y_context: Any,
+    x_query: Any,
+    target: str,
+    stypes: Mapping[str, str] | None = None,
+    *,
+    max_classes: int = 8,
+    description: str | None = None,
+    column_descriptions: Mapping[str, str] | None = None,
+    class_descriptions: Mapping[str, str] | None = None,
+) -> PreparedTable:
+    """Convert raw table dicts into plain tensors, JSON-safe schema, and prompt strings.
+
+    Runs once on the data worker in ``TLPModel.process_prompt``.
+    """
+    import pandas as pd
+    import sdm
+    import sdm.processing as sp
+
+    ctx_df = pd.DataFrame(x_context)
+    y_df = pd.DataFrame(y_context)
+    qry_df = pd.DataFrame(x_query)
+
+    if len(qry_df) != 1:
+        raise ValueError(
+            f"x_query must contain exactly 1 row for predict (got {len(qry_df)} rows). "
+            "Send one request per query row or use the predict_encoded walk with batched verdict_embeds."
+        )
+    if len(ctx_df) == 0:
+        raise ValueError("x_context must contain at least 1 context row")
+    if len(y_df) != len(ctx_df):
+        raise ValueError(f"y_context length ({len(y_df)}) must match x_context length ({len(ctx_df)})")
+
+    inferred = dict(stypes) if stypes is not None else sdm.infer_stypes(
+        pd.concat([ctx_df, y_df], axis=1), overrides={target: "categorical"},
+    )
+    feat_stypes = {k: str(v) for k, v in inferred.items() if k != target}
+    unsupported = sorted({v for v in feat_stypes.values()} - _SUPPORTED_STYPES)
+    if unsupported:
+        raise ValueError(
+            f"Unsupported feature stypes for TLP predict walk: {unsupported} "
+            f"(supported: {sorted(_SUPPORTED_STYPES)})"
+        )
+
+    x_ctx = sdm.TableTensor.from_pandas(ctx_df, stypes=feat_stypes, device="cpu")
+    y_raw = sdm.TableTensor.from_pandas(y_df, stypes={target: "categorical"}, device="cpu")
+    y_ctx = sp.AlignCategories(sort_by="value").fit(y_raw).transform(y_raw)
+    x_qry = sdm.TableTensor.from_pandas(qry_df, stypes=feat_stypes, device="cpu")
+
+    y_categories_list = [str(c) for c in y_ctx.categorical.categories[0].tolist()]
+    y_codes_np = y_ctx.categorical.code.squeeze(-1).cpu().numpy()
+
+    classes, summary = build_table_summary(
+        feature_stypes=feat_stypes,
+        target=target,
+        target_categories=y_categories_list,
+        target_codes=y_codes_np,
+        num_rows=int(x_ctx.size(0)),
+        max_classes=max_classes,
+        description=description,
+        column_descriptions=column_descriptions,
+        class_descriptions=class_descriptions,
+    )
+
+    num_cols = list(x_ctx.numerical_columns)
+    cat_cols = list(x_ctx.categorical_columns)
+    ctx_num = (
+        x_ctx.numerical.to(torch.float32).contiguous()
+        if num_cols
+        else torch.empty(len(ctx_df), 0, dtype=torch.float32)
+    )
+    qry_num = (
+        x_qry.numerical.to(torch.float32).contiguous()
+        if num_cols
+        else torch.empty(1, 0, dtype=torch.float32)
+    )
+    ctx_cat = (
+        x_ctx.categorical.code.to(torch.int64).contiguous()
+        if cat_cols
+        else torch.empty(len(ctx_df), 0, dtype=torch.int64)
+    )
+    qry_cat = (
+        x_qry.categorical.code.to(torch.int64).contiguous()
+        if cat_cols
+        else torch.empty(1, 0, dtype=torch.int64)
+    )
+    y_cat = y_ctx.categorical.code.to(torch.int64).contiguous()
+
+    ctx_sorted = (
+        x_ctx.numerical.double().T.sort(dim=-1).values.numpy()
+        if num_cols
+        else np.empty((0, len(ctx_df)), dtype=np.float64)
+    )
+    qry_num_np = x_qry.numerical.double().cpu().numpy() if num_cols else np.empty((1, 0), dtype=np.float64)
+    qry_cat_codes_np = qry_cat.cpu().numpy()
+    qry_cat_categories = [[str(v) for v in c.tolist()] for c in x_qry.categorical.categories] if cat_cols else []
+
+    row_text = render_rows(
+        numerical=qry_num_np,
+        numerical_columns=num_cols,
+        context_sorted=ctx_sorted,
+        categorical_codes=qry_cat_codes_np,
+        categorical_columns=cat_cols,
+        categorical_categories=qry_cat_categories,
+        feature_columns=[c["name"] for c in summary["columns"][:-1]],
+    )[0]
+
+    schema = {
+        "num_cols": num_cols,
+        "cat_cols": cat_cols,
+        "x_ctx_categories": _serialize_categories(x_ctx.categorical.categories) if cat_cols else [],
+        "x_qry_categories": _serialize_categories(x_qry.categorical.categories) if cat_cols else [],
+        "y_categories": _serialize_categories(y_ctx.categorical.categories),
+        "target": target,
+    }
+    return PreparedTable(
+        x_ctx_num=ctx_num,
+        x_ctx_cat=ctx_cat,
+        y_ctx_cat=y_cat,
+        x_qry_num=qry_num,
+        x_qry_cat=qry_cat,
+        schema=schema,
+        classes=classes,
+        summary=summary,
+        row_text=row_text,
+    )
+
+
+def reconstruct_table_tensors(
+    x_ctx_num: Tensor,
+    x_ctx_cat: Tensor,
+    y_ctx_cat: Tensor,
+    x_qry_num: Tensor,
+    x_qry_cat: Tensor,
+    schema: Mapping[str, Any],
+    *,
+    device: torch.device,
+):
+    """Rebuild ``(x_context, y_context, x_query)`` ``sdm.TableTensor``s directly on ``device``."""
+    import sdm
+
+    num_cols: list[str] = list(schema["num_cols"])
+    cat_cols: list[str] = list(schema["cat_cols"])
+    target: str = str(schema["target"])
+
+    def _build_features(num: Tensor, cat: Tensor, cat_specs: list[dict[str, Any]]):
+        cols: dict[str, list[str]] = {}
+        num_arg = None
+        cat_arg = None
+        if num_cols:
+            cols["numerical"] = num_cols
+            num_arg = num.to(device=device, non_blocking=True)
+        if cat_cols:
+            cols["categorical"] = cat_cols
+            cat_arg = sdm.CategoricalTensor(
+                cat.to(device=device, non_blocking=True),
+                _deserialize_categories(cat_specs, device),
+            )
+        return sdm.TableTensor(
+            size=(int(num.shape[0]),),
+            columns=cols,
+            numerical=num_arg,
+            categorical=cat_arg,
+            device=device,
+        )
+
+    x_ctx = _build_features(x_ctx_num, x_ctx_cat, schema["x_ctx_categories"])
+    x_qry = _build_features(x_qry_num, x_qry_cat, schema["x_qry_categories"])
+    y_ctx = sdm.TableTensor(
+        size=(int(y_ctx_cat.shape[0]),),
+        columns={"categorical": [target]},
+        categorical=sdm.CategoricalTensor(
+            y_ctx_cat.to(device=device, non_blocking=True),
+            _deserialize_categories(schema["y_categories"], device),
+        ),
+        device=device,
+    )
+    return x_ctx, y_ctx, x_qry
