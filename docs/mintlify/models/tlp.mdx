@@ -10,7 +10,7 @@ import { ModelGraphFigure } from "/snippets/fig-model-graph.jsx";
 
 <RecipeSummary models={modelCards} page="/models/tlp" />
 
-TLP (Kumo-Labs Tabular-Language Predictor) combines a KumoTabular in-context encoder with a 4B hybrid Nemotron-H language model (21 Mamba-2 layers, 4 NoPE GQA attention layers and 17 squared-ReLU MLP layers) for tabular classification with semantic text context.
+TLP (Kumo-Labs Tabular-Language Predictor) is a multimodal model that treats tables as a native modality alongside text. A KumoTabular in-context encoder maps tabular context and query rows into soft-token embeddings consumed by a 4B hybrid Nemotron-H language model (21 Mamba-2 layers, 4 NoPE GQA attention layers and 17 squared-ReLU MLP layers).
 
 M* bakes the 8 static soft-prompt vectors (4 table tokens and 4 column tokens) into the LLM embedding table past the tokenizer vocabulary. That keeps the shared table and schema prefix discrete for SHA-256 KV and Mamba-2 prefix snapshot caching, so only the 8 dynamic per-row verdict embeddings (50 KB in BF16) cross the wire on `predict_encoded`.
 

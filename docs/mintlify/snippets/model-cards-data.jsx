@@ -73,8 +73,8 @@ export const modelCards = [
     vendor: "NVIDIA",
     logo: "https://cdn-avatars.huggingface.co/v1/production/uploads/65df9200dc3292a8983e5017/Vs5FPVCH-VZBipV3qKTuy.png",
     href: "/models/tlp",
-    blurb: "Tabular-language classification combining KumoTabular and a 4B Nemotron-H Mamba-2 backbone on one or two GPUs.",
-    inputs: ["text"],
+    blurb: "Multimodal tabular-language model treating tables as a native modality alongside text, on one or two GPUs.",
+    inputs: ["text", "table"],
     outputs: ["text"],
   },
   {
