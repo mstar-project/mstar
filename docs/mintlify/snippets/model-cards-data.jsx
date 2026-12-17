@@ -73,7 +73,7 @@ export const modelCards = [
     vendor: "NVIDIA",
     logo: "https://cdn-avatars.huggingface.co/v1/production/uploads/65df9200dc3292a8983e5017/Vs5FPVCH-VZBipV3qKTuy.png",
     href: "/models/tlp",
-    blurb: "Multimodal tabular-language model treating tables as a native modality alongside text, on one or two GPUs.",
+    blurb: "Multimodal LLM that treats tables as a native modality alongside text, on one or two GPUs.",
     inputs: ["text", "table"],
     outputs: ["text"],
   },

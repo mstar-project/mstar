@@ -186,7 +186,7 @@ HF_MODELS: dict[str, dict] = {
     "qwen3_tts_1p7b": {"model_path_hf": "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice"},
     "qwen3_tts_voicedesign": {"model_path_hf": "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign"},
     "qwen3_tts_base": {"model_path_hf": "Qwen/Qwen3-TTS-12Hz-1.7B-Base"},
-    # NVIDIA Kumo-Labs Tabular-Language Predictor (KumoTabular large + Nemotron 3 Nano 4B).
+    # NVIDIA Kumo-Labs TLP: multimodal LLM treating tables as a native modality (KumoTabular + Nemotron 3 Nano 4B).
     "tlp": {"model_path_hf": "nvidia/Kumo-Labs-Tabular-Language-Predictor"},
     # V-JEPA 2 standard (encoder + masked predictor).  Default is ViT-L @ 256
     # (~300M); the same class loads vitl/h/g at 256 or 384 by reading

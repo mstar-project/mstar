@@ -10,7 +10,7 @@ import { ModelGraphFigure } from "/snippets/fig-model-graph.jsx";
 
 <RecipeSummary models={modelCards} page="/models/tlp" />
 
-TLP (Kumo-Labs Tabular-Language Predictor) is a multimodal model that treats tables as a native modality alongside text. A KumoTabular in-context encoder maps tabular context and query rows into soft-token embeddings consumed by a 4B hybrid Nemotron-H language model (21 Mamba-2 layers, 4 NoPE GQA attention layers and 17 squared-ReLU MLP layers).
+TLP (Kumo-Labs Tabular-Language Predictor) is a multimodal LLM that treats tables as a native modality alongside text. A KumoTabular in-context encoder maps tabular context and query rows into soft-token embeddings consumed by a 4B hybrid Nemotron-H language model (21 Mamba-2 layers, 4 NoPE GQA attention layers and 17 squared-ReLU MLP layers).
 
 M* bakes the 8 static soft-prompt vectors (4 table tokens and 4 column tokens) into the LLM embedding table past the tokenizer vocabulary. That keeps the shared table and schema prefix discrete for SHA-256 KV and Mamba-2 prefix snapshot caching, so only the 8 dynamic per-row verdict embeddings (50 KB in BF16) cross between `tabular_encoder` and `LLM`.
 
@@ -49,7 +49,7 @@ The default config runs both nodes on one 80 GB GPU. Install `structured-data-mo
 
 ### Classify a table row with text context {#classify}
 
-Pass the tabular context (`x_context`, `y_context`), the query row (`x_query`), and the text descriptions (`description`, `column_descriptions`). The response text is JSON with `probs`, `logprobs` and `classes`.
+Pass the table description in `text` (or `description`), the tabular context (`x_context`, `y_context`) and query row (`x_query`), and optional column text (`column_descriptions`). The response text is JSON with `probs`, `logprobs` and `classes`.
 
 **Python SDK**
 
@@ -59,7 +59,7 @@ from mstar import MStarClient
 
 client = MStarClient("http://localhost:8000")
 reply = client.generate(
-    text="tlp",
+    text="Flower measurements of iris plants",
     output_modalities=("text",),
     x_context={
         "sepal_length": [5.1, 4.9, 7.0, 6.4, 6.3, 5.8],
@@ -68,7 +68,6 @@ reply = client.generate(
     y_context={"species": ["setosa", "setosa", "versicolor", "versicolor", "virginica", "virginica"]},
     x_query={"sepal_length": [5.0], "petal_length": [1.5]},
     target="species",
-    description="Flower measurements of iris plants",
     column_descriptions={
         "sepal_length": "Length of the sepal in centimeters",
         "petal_length": "Length of the petal in centimeters",
@@ -82,10 +81,10 @@ print(json.loads(reply.text))
 
 ```bash
 curl -fsS http://localhost:8000/generate \
-  --form-string 'text=tlp' \
+  --form-string 'text=Flower measurements of iris plants' \
   --form-string output_modalities=text \
   --form-string streaming=false \
-  --form-string 'model_kwargs={"x_context": {"sepal_length": [5.1, 4.9, 7.0, 6.4, 6.3, 5.8], "petal_length": [1.4, 1.4, 4.7, 4.5, 6.0, 5.1]}, "y_context": {"species": ["setosa", "setosa", "versicolor", "versicolor", "virginica", "virginica"]}, "x_query": {"sepal_length": [5.0], "petal_length": [1.5]}, "target": "species", "description": "Flower measurements of iris plants", "column_descriptions": {"sepal_length": "Length of the sepal in centimeters", "petal_length": "Length of the petal in centimeters", "species": "Iris species"}}' \
+  --form-string 'model_kwargs={"x_context": {"sepal_length": [5.1, 4.9, 7.0, 6.4, 6.3, 5.8], "petal_length": [1.4, 1.4, 4.7, 4.5, 6.0, 5.1]}, "y_context": {"species": ["setosa", "setosa", "versicolor", "versicolor", "virginica", "virginica"]}, "x_query": {"sepal_length": [5.0], "petal_length": [1.5]}, "target": "species", "column_descriptions": {"sepal_length": "Length of the sepal in centimeters", "petal_length": "Length of the petal in centimeters", "species": "Iris species"}}' \
   | python3 -c '
 import base64, json, sys
 

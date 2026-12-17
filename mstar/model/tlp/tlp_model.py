@@ -1,6 +1,7 @@
 """TLPModel — ``nvidia/Kumo-Labs-Tabular-Language-Predictor`` in M*.
 
-Two-node composite multimodal Walk Graph:
+Multimodal LLM that treats tables as a native modality alongside text via a
+two-node Walk Graph:
 
     tabular_encoder — KumoTabular (large, 8 views) + TLPProjector → verdict_embeds [8, 3136]
     LLM             — Nemotron-H 4B hybrid (21 Mamba-2 + 4 NoPE GQA + 17 squared-ReLU MLP)
@@ -439,7 +440,7 @@ class TLPModel(Model):
         prompt_parts: list | None = None,
         **kwargs: Any,
     ) -> ProcessPromptOutput:
-        del prompt, input_modalities, output_modalities, tensors, prompt_parts
+        del input_modalities, output_modalities, tensors, prompt_parts
         mode = kwargs.get("mode")
 
         # Mode 1: explicit prefix warm walk.
@@ -481,11 +482,14 @@ class TLPModel(Model):
             y_ctx_raw = sdm.TableTensor.from_pandas(y_df, stypes={target_col: "categorical"}, device="cpu")
             y_ctx = sp.AlignCategories(sort_by="value").fit(y_ctx_raw).transform(y_ctx_raw)
             x_qry = sdm.TableTensor.from_pandas(qry_df, stypes=feat_stypes, device="cpu")
+            description = kwargs.get("description")
+            if description is None and prompt and prompt.strip() and prompt.strip().lower() != "tlp":
+                description = prompt.strip()
             classes, summary = build_table_summary(
                 x_ctx,
                 y_ctx,
                 max_classes=self.config.max_classes,
-                description=kwargs.get("description"),
+                description=description,
                 column_descriptions=kwargs.get("column_descriptions"),
                 class_descriptions=kwargs.get("class_descriptions"),
             )
