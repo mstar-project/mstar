@@ -596,7 +596,7 @@ class RecurrentStatePool(Resource):
                         )
                     self._admit_prefix(
                         segment.request_id, label, segment.span, every[label], ctx.is_preplan,
-                        segment.request_id in ctx.chunk_tokens_after,
+                        step.snapshot_end or segment.request_id in ctx.chunk_tokens_after,
                     )
 
         for rid in self._fork_rids(step):

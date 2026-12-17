@@ -428,3 +428,25 @@ def test_mamba2_batched_uneven_scan_matches_sequential_cuda():
     for i, (span, (y_ref, s_ref)) in enumerate(zip(spans, refs, strict=True)):
         torch.testing.assert_close(yb[i, :span].float(), y_ref.float(), atol=2e-2, rtol=2e-2)
         torch.testing.assert_close(sb[i].float(), s_ref.float(), atol=2e-2, rtol=2e-2)
+
+
+def test_plan_uses_host_addressing_without_device_readback(monkeypatch):
+    """Mamba2Plan carries host_slots / host_has_state off RecurrentAddressing so
+    prefill scan never calls .tolist() on the device tensors."""
+    pool, manager = build()
+    prm = params()
+    rstep, c = plan(pool, manager, ["a", "b"], [3, 4], walk="prefill_text")
+    p = manager.current_plan("main")
+    assert p.host_slots == tuple(p.slots.tolist())
+    assert p.host_has_state == tuple(p.has_state.tolist())
+
+    # Guard that .tolist() is not touched on p.slots or p.has_state during prefill scan.
+    def _forbid_tolist(*args, **kwargs):
+        raise AssertionError("Mamba2Manager._scan_rows must not read device slots back via .tolist()")
+
+    x, dt, b, c_in = inputs(1, seq=7, gen=torch.Generator().manual_seed(9))
+    layer = pool.block("ssm", 0)
+    monkeypatch.setattr(torch.Tensor, "tolist", _forbid_tolist)
+    y = manager.run(x, dt, b, c_in, layer, prm["a_log"], prm["d"], prm["dt_bias"])
+    assert y.shape == x.shape
+    pool.commit(rstep, c)

@@ -48,6 +48,7 @@ from mstar.engine.resources.recurrent.pool import (
 )
 from mstar.engine.resources.sequence_shard import state_passing, ulysses
 from mstar.engine.resources.step import Segment, SlotLease, StepContext
+from mstar.utils.mamba_ssm_kernels import resolve_mamba_chunk_scan
 
 logger = logging.getLogger(__name__)
 
@@ -70,6 +71,8 @@ class Mamba2Plan:
     spans: tuple[int, ...]
     num_rows: int
     snapshots: tuple[SnapshotTarget, ...] = ()
+    host_slots: tuple[int, ...] = ()
+    host_has_state: tuple[bool, ...] = ()
 
     @property
     def is_decode(self) -> bool:
@@ -101,6 +104,8 @@ class Mamba2Manager(LinearAttnManager):
         self._null_slot_id = SINK_SLOT if has_sink else NO_SLOT
         self._time_step_limit = tuple(config.time_step_limit)
         self._pool: RecurrentStatePool | None = None
+        # Resolved once at build/bind on CUDA so prefill steps never probe HF Hub lazily.
+        self._chunk_scan = resolve_mamba_chunk_scan() if device.type == "cuda" else None
 
         self._cg_max_bs = 0
         # label -> this step's plan, for `run`/`run_conv` to read
@@ -118,6 +123,8 @@ class Mamba2Manager(LinearAttnManager):
         if self._pool is not None:
             # Mamba-2 writes snapshots directly at arbitrary page boundaries (no chunk buffer).
             self._pool.bind_snapshot_writer(buffered=False, blocks=("ssm", "conv"), chunk=1)
+        if self._device.type == "cuda" and self._chunk_scan is None:
+            self._chunk_scan = resolve_mamba_chunk_scan()
 
     def can_capture_step(self, step: LinearAttnStep, spec: CGSlotSpec | None = None) -> bool:
         del spec
@@ -154,17 +161,30 @@ class Mamba2Manager(LinearAttnManager):
         for label, segments in self._group_by_label(step.segments or ()).items():
             spans = tuple(seg.span for seg in segments)
             num_rows = len(spans)
-            snaps = self._snapshot_targets(label, addressing[label], ctx)
+            addr = addressing[label]
+            snaps = self._snapshot_targets(label, addr, ctx)
+            host_slots = (
+                tuple(addr.host_slot_indices[:num_rows])
+                if addr.host_slot_indices is not None
+                else tuple(addr.slot_indices[:num_rows].tolist())
+            )
+            host_has_state = (
+                tuple(addr.host_has_state[:num_rows])
+                if addr.host_has_state is not None
+                else tuple(addr.has_state[:num_rows].tolist())
+            )
             self._current[label] = Mamba2Plan(
                 # every row addresses a slot (padding rows keep pointing at the
                 # sink, or carry NO_SLOT), so the plan is a narrow of the pool's
-                slots=addressing[label].slot_indices[:num_rows],
-                has_state=addressing[label].has_state[:num_rows],
+                slots=addr.slot_indices[:num_rows],
+                has_state=addr.has_state[:num_rows],
                 spans=spans,
                 num_rows=num_rows,
                 snapshots=snaps,
+                host_slots=host_slots,
+                host_has_state=host_has_state,
             )
-            split = self._plan_split(label, list(spans), addressing[label], ctx)
+            split = self._plan_split(label, list(spans), addr, ctx)
             if split is not None:
                 self._split_rows[label] = split
         if ctx.is_preplan:
@@ -230,8 +250,8 @@ class Mamba2Manager(LinearAttnManager):
         width = conv_layer.shape[-1]
         saved_init: dict[int, torch.Tensor] = {}
         if plan.snapshots:
-            slots_host = plan.slots.tolist()
-            has_host = plan.has_state.tolist()
+            slots_host = plan.host_slots or tuple(plan.slots.tolist())
+            has_host = plan.host_has_state or tuple(plan.has_state.tolist())
             for target in plan.snapshots:
                 if target.offset < width and has_host[target.row] and target.row not in saved_init:
                     saved_init[target.row] = conv_layer[slots_host[target.row]].clone()
@@ -325,8 +345,8 @@ class Mamba2Manager(LinearAttnManager):
         lengths, pads tail tokens with ``dt=-1e4`` (exact zero effective dt when
         ``time_step_limit[0]==0``) to run one fused batched Triton SSD scan."""
         out = torch.zeros_like(x)
-        slots = plan.slots.tolist()
-        has_state = plan.has_state.tolist()
+        slots = plan.host_slots or tuple(plan.slots.tolist())
+        has_state = plan.host_has_state or tuple(plan.has_state.tolist())
 
         # Group snapshot targets by row, sorted by offset within the row's span.
         row_snaps: dict[int, list[SnapshotTarget]] = {}
@@ -345,7 +365,8 @@ class Mamba2Manager(LinearAttnManager):
             start += max(span, 0)
 
         if (
-            len(live) > 1
+            self._chunk_scan is not None
+            and len(live) > 1
             and not row_snaps
             and x.device.type == "cuda"
             and self._time_step_limit[0] == 0.0
@@ -379,6 +400,7 @@ class Mamba2Manager(LinearAttnManager):
                     xb, dtb, a, bb, cb, h0b,
                     d=d, dt_bias=dt_bias, dt_softplus=True,
                     time_step_limit=self._time_step_limit,
+                    chunk_scan_fn=self._chunk_scan,
                 )
                 if batched is not None:
                     yb, finals = batched
@@ -396,6 +418,7 @@ class Mamba2Manager(LinearAttnManager):
                     b[item.start : item.start + item.span], c[item.start : item.start + item.span], h,
                     d=d, dt_bias=dt_bias, dt_softplus=True,
                     time_step_limit=self._time_step_limit,
+                    chunk_scan_fn=self._chunk_scan,
                 )
                 out[item.start : item.start + item.span] = y
                 ssm_layer[item.slot].copy_(final.to(ssm_layer.dtype))
@@ -411,6 +434,7 @@ class Mamba2Manager(LinearAttnManager):
                         b[seg_start:seg_end], c[seg_start:seg_end], h,
                         d=d, dt_bias=dt_bias, dt_softplus=True,
                         time_step_limit=self._time_step_limit,
+                        chunk_scan_fn=self._chunk_scan,
                     )
                     out[seg_start:seg_end] = y_seg
                     pos = target.offset
@@ -425,6 +449,7 @@ class Mamba2Manager(LinearAttnManager):
                     b[seg_start:seg_end], c[seg_start:seg_end], h,
                     d=d, dt_bias=dt_bias, dt_softplus=True,
                     time_step_limit=self._time_step_limit,
+                    chunk_scan_fn=self._chunk_scan,
                 )
                 out[seg_start:seg_end] = y_seg
             if h is not None:
@@ -478,7 +503,7 @@ class Mamba2Manager(LinearAttnManager):
             rows = span(i)
             out[rows], finals[i] = mamba2_scan(
                 x[rows], dt[rows], a, b[rows], c[rows], h0, d=d, dt_bias=dt_bias, dt_softplus=True,
-                time_step_limit=self._time_step_limit,
+                time_step_limit=self._time_step_limit, chunk_scan_fn=self._chunk_scan,
             )
         heads, head_dim, state_size = ssm_layer.shape[1:]
         transition = torch.ones(heads, device=x.device)

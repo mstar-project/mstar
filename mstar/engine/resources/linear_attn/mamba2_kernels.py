@@ -20,14 +20,15 @@ with ``dt_softplus=True`` and the kernel's contiguous group-to-head mapping.
 
 from __future__ import annotations
 
-import importlib
 import logging
 import math
-from functools import lru_cache
+from typing import Any
 
 import torch
 import triton
 import triton.language as tl
+
+from mstar.utils.mamba_ssm_kernels import resolve_mamba_chunk_scan
 
 logger = logging.getLogger(__name__)
 
@@ -214,25 +215,9 @@ def mamba2_state_update(
     return out
 
 
-@lru_cache(maxsize=1)
 def _get_mamba_chunk_scan():
-    """Load fused Triton ``mamba_chunk_scan_combined`` if installed (via ``mamba_ssm``
-    or HF ``kernels`` ``kernels-community/mamba-ssm``). Cached once per process."""
-    try:
-        from mamba_ssm.ops.triton.ssd_combined import mamba_chunk_scan_combined
-
-        return mamba_chunk_scan_combined
-    except Exception:
-        pass
-    try:
-        from kernels import get_kernel
-
-        mamba = get_kernel("kernels-community/mamba-ssm", version=2)
-        mod = importlib.import_module(f"{mamba.__name__}.ops.triton.ssd_combined")
-        return mod.mamba_chunk_scan_combined
-    except Exception as exc:
-        logger.debug("mamba_chunk_scan_combined unavailable, using chunked PyTorch SSD: %s", exc)
-        return None
+    """Return the shared fused Triton ``mamba_chunk_scan_combined`` kernel, or None."""
+    return resolve_mamba_chunk_scan()
 
 
 def mamba2_scan_sequential(
@@ -278,6 +263,11 @@ def mamba2_scan_chunked_torch(
     if seq_len == 0:
         s0 = h0.float().clone() if h0 is not None else xf.new_zeros(num_heads, head_dim, state_size)
         return x.new_zeros(0, num_heads, head_dim), s0
+    if seq_len <= 16:
+        return mamba2_scan_sequential(
+            x, dt, a, b, c, h0, d=d, dt_bias=dt_bias,
+            dt_softplus=dt_softplus, time_step_limit=time_step_limit,
+        )
 
     dt_eff = _effective_dt(dt, dt_bias, dt_softplus, time_step_limit)         # [L, H]
     g = dt_eff * a.float()                                                    # [L, H]
@@ -352,6 +342,8 @@ def mamba2_scan(
     d: torch.Tensor | None = None, dt_bias: torch.Tensor | None = None,
     dt_softplus: bool = True,
     time_step_limit: tuple[float, float] = (0.0, float("inf")),
+    *,
+    chunk_scan_fn: Any = ...,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Chunked SSD scan over one sequence: ``x`` ``[L, H, P]``, ``dt`` ``[L, H]``,
     ``b``/``c`` ``[L, G, N]``, ``h0`` ``[H, P, N]`` or None (zeros).
@@ -368,7 +360,7 @@ def mamba2_scan(
         return x.new_zeros(0, x.shape[1], x.shape[2]), s0
 
     if x.device.type == "cuda":
-        fn = _get_mamba_chunk_scan()
+        fn = _get_mamba_chunk_scan() if chunk_scan_fn is ... else chunk_scan_fn
         if fn is not None:
             init = None if h0 is None else h0.unsqueeze(0).to(torch.float32).contiguous()
             y, final = fn(
@@ -400,12 +392,14 @@ def mamba2_scan_batched(
     d: torch.Tensor | None = None, dt_bias: torch.Tensor | None = None,
     dt_softplus: bool = True,
     time_step_limit: tuple[float, float] = (0.0, float("inf")),
+    *,
+    chunk_scan_fn: Any = ...,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
     """Fused batched Triton SSD scan for ``[B, L, ...]`` inputs on CUDA, or None
     when the fused kernel is unavailable."""
     if x.device.type != "cuda":
         return None
-    fn = _get_mamba_chunk_scan()
+    fn = _get_mamba_chunk_scan() if chunk_scan_fn is ... else chunk_scan_fn
     if fn is None:
         return None
     init = None if h0 is None else h0.to(torch.float32).contiguous()

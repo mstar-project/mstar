@@ -619,12 +619,41 @@ def test_prefill_rewrites_value_refuses_mid_prefill_read():
 
 
 def test_a_keyed_node_refuses_a_pool_whose_backend_writes_no_snapshots():
+    class _NoSnapshotsLinearAttnSpec(LinearAttnSpec):
+        @property
+        def writes_prefix_snapshots(self) -> bool:
+            return False
+
     specs = _specs(prefix_slots=2)
-    specs["gdn"] = LinearAttnSpec(resource_key="gdn", nodes={"LLM"}, config=LinearAttnConfig(
+    specs["gdn"] = _NoSnapshotsLinearAttnSpec(resource_key="gdn", nodes={"LLM"}, config=LinearAttnConfig(
         recurrent_state="state", variant=LinearAttnVariant.MAMBA2,
     ))
     problems = list(_unskippable_resources(list(specs.values()), _Keyed()))
     assert problems and "'state' cannot serve a request" in problems[0], problems
+
+    mamba_specs = _specs(prefix_slots=2)
+    mamba_specs["gdn"] = LinearAttnSpec(resource_key="gdn", nodes={"LLM"}, config=LinearAttnConfig(
+        recurrent_state="state", variant=LinearAttnVariant.MAMBA2,
+    ))
+    assert list(_unskippable_resources(list(mamba_specs.values()), _Keyed())) == []
+
+
+def test_snapshot_end_checkpoints_final_full_page():
+    """A step declaring snapshot_end=True (e.g. a prefix-warm walk) snapshots an exact
+    page-multiple prefix at its end without needing a dummy trailing token."""
+    pool = _pool(prefix_slots=2)
+    tokens = list(range(2 * PAGE))  # exact multiple of PAGE = 4 (8 tokens -> 2 pages)
+    pool.ingest_request("warm")
+    pool._kv.add("warm", tokens)
+    pool.resolve_cached_prefix("warm", NODE, WALK, None)
+
+    step = RecurrentStep(segments=(Segment("warm", "main", len(tokens)),), snapshot_end=True)
+    ctx = _ctx("warm")
+    assert pool.admit(step, ctx).ok
+    addr = pool.plan(step, ctx)["main"]
+    assert [t.offset for t in addr.snapshots] == [2 * PAGE]
+    pool.commit(step, ctx)
+    assert pool._kv.chain_key("warm", "main", 2) in pool._snap_by_key
 
 
 # an undeclared dependency is reported by `spec_dependency_problems`, and mustn't crash this check
