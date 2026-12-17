@@ -30,7 +30,7 @@ SHARED_EXTRAS = {
     "bagel": ("qwen3_5", "qwen3_8", "muse_glimmer", "ripple_65b", "deepseek_ocr"),
     "all": ("phi4mm", "nemotron_duplex", "ltx2_5", "minimax_h3"),
     "glm": ("glm52", "glm5_next"),
-    "qwen3": ("inkling2",),
+    "qwen3": ("inkling2", "tlp"),
     "flux2_klein": ("z_image_turbo",),
 }
 
@@ -47,6 +47,7 @@ MODEL_OPTIONS = {
     "lingbot_world": {"camera_poses", "intrinsics", "num_frames"},
     "vjepa2": {"skip_predictor"}, "vjepa2_ac": {"rollout_horizon", "actions", "states"},
     "inkling2": {"reasoning_effort"},
+    "tlp": {"mode", "input_ids", "verdict_embeds_b64", "num_options", "classes"},
     "qwen3_5": {"enable_thinking", "max_output_tokens"}, "qwen3_8": {"enable_thinking", "max_output_tokens"},
     "qwen3_tts": {"language", "voice"}, "qwen3_tts_voicedesign": {"language", "instruct", "instructions"},
     "qwen3_tts_base": {"x_vector_only_mode"},
@@ -60,7 +61,7 @@ MODEL_OPTIONS = {
 NATIVE_OUTPUTS = {
     "text": ("command_a_plus", "glm52", "glm5_next", "inkling2_mini", "ripple_65b", "muse_glimmer", "qwen3_8b",
              "qwen3_5", "qwen3_8", "phi4mm", "qwen3_omni", "minicpm_o", "nemotron_duplex", "cosmos3_edge",
-             "deepseek_ocr"),
+             "deepseek_ocr", "tlp"),
     "audio": ("qwen3_tts", "cosyvoice3", "fish_s2_pro", "qwen3_omni", "minicpm_o", "nemotron_duplex",
               "ltx2_5", "minimax_h3", "cosmos3", "cosmos3_super"),
     "video": ("wan22", "vjepa2", "ltx2_5", "minimax_h3", "cosmos3", "cosmos3_droid", "cosmos3_edge",
