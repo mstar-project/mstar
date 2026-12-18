@@ -185,7 +185,8 @@ CHAT = {
 # ChatCompletionRequest's declared fields; the rest is model_extra.
 DECLARED = {"messages": None, "model": None, "temperature": None, "top_p": None,
             "max_tokens": None, "max_completion_tokens": None, "n": 1, "seed": None,
-            "stop": None, "stream": False, "stream_options": None, "modalities": None, "audio": None}
+            "stop": None, "include_stop_str_in_output": False, "stream": False, "stream_options": None,
+            "modalities": None, "audio": None}
 
 
 def _python_request(body: dict):
@@ -528,6 +529,10 @@ TEXT_CHAT_CASES = {
     "zero-max-completion-tokens": _text(max_completion_tokens=0),
     "n": _text(n=2),
     "stop": _text(stop=["\n"]),
+    "stop-included": _text(stop="END", include_stop_str_in_output=True),
+    "stop-empty-string": _text(stop=""),
+    "stop-false": _text(stop=False),
+    "five-stops": _text(stop=["a", "b", "c", "d", "e"]),
     "logprobs": _text(logprobs=True),
     "logit-bias": _text(logit_bias={"50256": -100}),
     "presence-penalty": _text(presence_penalty=0.5),
