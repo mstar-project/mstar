@@ -494,6 +494,42 @@ def test_align_query_categories_reuses_context_vocab_and_isolates_unseen():
     assert codes_new.tolist() == [[3]]
     assert extra_new == [{"kind": "str", "values": ["free", "pro", "team", "enterprise"]}]
 
+    # Type mismatches raise ValueError (HTTP 400) rather than failing later on the GPU worker.
+    int_ctx = [{"kind": "tensor", "dtype": "int64", "values": [15213, 94305]}]
+    with pytest.raises(ValueError, match="zip.*kind=str.*expected tensor"):
+        _align_query_categories(
+            int_ctx, torch.tensor([[0]], dtype=torch.int64), [{"kind": "str", "values": ["15213"]}],
+            col_names=["zip"],
+        )
+    with pytest.raises(ValueError, match="plan.*kind=tensor.*expected str"):
+        _align_query_categories(
+            ctx_specs, torch.tensor([[0]], dtype=torch.int64),
+            [{"kind": "tensor", "dtype": "int64", "values": [15213]}],
+            col_names=["plan"],
+        )
+    with pytest.raises(ValueError, match="zip.*non-integer"):
+        _align_query_categories(
+            int_ctx, torch.tensor([[0]], dtype=torch.int64),
+            [{"kind": "tensor", "dtype": "float64", "values": [15213.5]}],
+            col_names=["zip"],
+        )
+    with pytest.raises(ValueError, match="flag.*dtype=int64.*expected bool"):
+        _align_query_categories(
+            [{"kind": "tensor", "dtype": "bool", "values": [False, True]}],
+            torch.tensor([[0]], dtype=torch.int64),
+            [{"kind": "tensor", "dtype": "int64", "values": [1]}],
+            col_names=["flag"],
+        )
+    # Int query value into a float context column is valid (JSON numbers).
+    float_ctx = [{"kind": "tensor", "dtype": "float64", "values": [1.5, 2.5]}]
+    codes_f, extra_f = _align_query_categories(
+        float_ctx, torch.tensor([[0]], dtype=torch.int64),
+        [{"kind": "tensor", "dtype": "int64", "values": [3]}],
+        col_names=["score"],
+    )
+    assert codes_f.tolist() == [[2]]
+    assert extra_f == [{"kind": "tensor", "dtype": "float64", "values": [1.5, 2.5, 3]}]
+
 
 def test_missing_y_context_labels_are_rejected():
     """Null / NaN labels in y_context raise ValueError naming offending rows (HTTP 400)."""
@@ -555,6 +591,24 @@ def test_categorical_query_rows_align_to_context_vocab_and_batch():
     out = enc_sub.forward_batched(PREDICT, None, rows=rows).row_outputs["verdict_embeds"]
     assert calls == [2, 1]
     assert [float(out[i, 0, 0]) for i in range(3)] == [15.0, 65.0, 200.0]
+
+    # String query value in an int categorical column raises ValueError (HTTP 400) in prepare_table_request.
+    with pytest.raises(ValueError, match="zip.*kind=str.*expected tensor"):
+        prepare_table_request(
+            x_context={"zip": [15213, 94305, 15213], "spend": [10.0, 20.0, 30.0]},
+            y_context={"churn": ["yes", "no", "yes"]},
+            x_query={"zip": ["15213"], "spend": [15.0]},
+            target="churn",
+            stypes={"zip": "categorical", "spend": "numerical", "churn": "categorical"},
+        )
+    # Non-numeric string in a numerical column also raises ValueError (HTTP 400).
+    with pytest.raises(ValueError):
+        prepare_table_request(
+            x_context={"spend": [10.0, 20.0, 30.0, 40.0, 50.0]},
+            y_context={"churn": ["yes", "no", "yes", "no", "yes"]},
+            x_query={"spend": ["not-a-number"]},
+            target="churn",
+        )
 
 
 @pytest.mark.parametrize(

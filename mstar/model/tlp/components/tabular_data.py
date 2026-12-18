@@ -74,6 +74,8 @@ def _align_query_categories(
     ctx_cat_specs: list[dict[str, Any]],
     raw_qry_codes: Tensor,
     raw_qry_specs: list[dict[str, Any]],
+    *,
+    col_names: list[str] | None = None,
 ) -> tuple[Tensor, list[dict[str, Any]] | None]:
     """Code a 1-row query's categorical columns against ``x_context``'s category vocabularies.
 
@@ -81,6 +83,8 @@ def _align_query_categories(
     ``x_qry_categories=None`` (reusing ``x_ctx_categories``) so all rows of the same
     table share one ``TLPEncoderSubmodule`` batch key. Unseen values are appended to
     that column's vocabulary and return an explicit ``x_qry_categories`` list.
+    Raises ``ValueError`` (HTTP 400) if a query value's type cannot match the context
+    column's category storage (e.g. a string in an int categorical column).
     """
     aligned_codes: list[int] = []
     qry_specs: list[dict[str, Any]] = []
@@ -92,9 +96,28 @@ def _align_query_categories(
             aligned_codes.append(-1)
             qry_specs.append(ctx_spec)
             continue
-        val = raw_qry_specs[j]["values"][code]
-        if ctx_spec["kind"] == "str":
-            val = str(val)
+        qry_spec = raw_qry_specs[j]
+        val = qry_spec["values"][code]
+        col_label = col_names[j] if col_names is not None else f"index {j}"
+        if ctx_spec["kind"] != qry_spec["kind"]:
+            raise ValueError(
+                f"x_query categorical column {col_label!r} has value {val!r} "
+                f"(kind={qry_spec['kind']}), expected {ctx_spec['kind']}"
+            )
+        ctx_dtype = None
+        if ctx_spec["kind"] == "tensor":
+            ctx_dtype = getattr(torch, ctx_spec["dtype"])
+            qry_dtype = getattr(torch, qry_spec["dtype"])
+            if (ctx_dtype == torch.bool) != (qry_dtype == torch.bool):
+                raise ValueError(
+                    f"x_query categorical column {col_label!r} has value {val!r} "
+                    f"(dtype={qry_spec['dtype']}), expected {ctx_spec['dtype']}"
+                )
+            if not ctx_dtype.is_floating_point and qry_dtype.is_floating_point:
+                raise ValueError(
+                    f"x_query categorical column {col_label!r} has non-integer value {val!r} "
+                    f"(dtype={qry_spec['dtype']}), expected {ctx_spec['dtype']}"
+                )
         ctx_vals = ctx_spec["values"]
         try:
             pos = ctx_vals.index(val)
@@ -102,8 +125,17 @@ def _align_query_categories(
             qry_specs.append(ctx_spec)
         except ValueError:
             has_unseen = True
+            new_vals = [*ctx_vals, val]
+            if ctx_dtype is not None:
+                try:
+                    torch.tensor(new_vals, dtype=ctx_dtype)
+                except (TypeError, ValueError, RuntimeError, OverflowError) as exc:
+                    raise ValueError(
+                        f"x_query categorical column {col_label!r} value {val!r} is incompatible "
+                        f"with context dtype {ctx_spec['dtype']}"
+                    ) from exc
             aligned_codes.append(len(ctx_vals))
-            qry_specs.append({**ctx_spec, "values": [*ctx_vals, val]})
+            qry_specs.append({**ctx_spec, "values": new_vals})
 
     return torch.tensor([aligned_codes], dtype=torch.int64), (qry_specs if has_unseen else None)
 
@@ -171,7 +203,12 @@ def prepare_table_request(
         raise ValueError(
             f"y_context target column {target!r} contains null/NaN label(s) at row(s) {sample}{more}"
         )
-    x_qry = sdm.TableTensor.from_pandas(qry_df, stypes=feat_stypes, device="cpu")
+    try:
+        x_qry = sdm.TableTensor.from_pandas(qry_df, stypes=feat_stypes, device="cpu")
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise ValueError(f"Invalid x_query values for table schema: {exc}") from exc
 
     classes, summary, rows_text = extract_table_summary_and_rows(
         x_ctx,
@@ -206,6 +243,7 @@ def prepare_table_request(
             x_ctx_cat_specs,
             x_qry.categorical.code.to(torch.int64),
             _serialize_categories(x_qry.categorical.categories),
+            col_names=cat_cols,
         )
     else:
         qry_cat = torch.empty(1, 0, dtype=torch.int64)
