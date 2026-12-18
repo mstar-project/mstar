@@ -1,0 +1,14 @@
+model: "tlp"
+max_seq_len: 65536
+model_kwargs:
+  enable_encoder: false
+node_groups:
+  - node_names: [LLM]
+    ranks: [0]
+resources:
+  kv_cache:
+    page_size: 16
+    max_num_pages: 32768
+  mamba_state:
+    max_slots: 192
+    prefix_slots: 64

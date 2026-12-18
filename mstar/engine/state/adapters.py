@@ -4282,11 +4282,16 @@ class ValueStorage(Storage):
         if any(spec.writes_prefix_snapshots for spec in ops):
             # the snapshots its update kernels take are keyed by the pages of the one paged array on its nodes
             holders = [other for other in arrays if storage_of(other).holds_row_entries and other.nodes & array.nodes]
-            if len(holders) != 1 or not array.nodes <= holders[0].nodes:
+            mamba_only = all(
+                isinstance(spec, LinearAttnSpec) and spec.config.variant is LinearAttnVariant.MAMBA2
+                for spec in ops if spec.writes_prefix_snapshots
+            )
+            if len(holders) == 1 and array.nodes <= holders[0].nodes:
+                kv_cache = holders[0].name
+            elif not (mamba_only and not holders):
                 raise _no_layout(array, f"its nodes must hold one append-only array, the one "
                                         f"RecurrentStateConfig.kv_cache links to, and they hold "
                                         f"{[other.name for other in holders]}")
-            kv_cache = holders[0].name
         layouts = _field_layouts(array, bound)
         blocks = {field: layouts[field].block(tensor) for field, tensor in array.entry.tensors.items()}
         for each in bound:
