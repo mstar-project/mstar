@@ -1,15 +1,10 @@
-"""Benchmark TLP on M* vs sdm (HF Transformers) and export shared inputs for vLLM 0.30.
+"""Benchmark TLP on M* (``predict_encoded`` matrix vs ``KumoLabsTLP``, or 2-node ``predict`` concurrency sweep).
 
-Sweeps:
-  1. Wide tables (columns = 8, 32, 128, 512; k = 64, Q = 64)
-  2. Context rows (k = 16, 128, 1024, 8192; columns = 32, Q = 64)
-  3. Query batch / concurrency (Q = 1, 8, 32, 64, 128; columns = 64, k = 64)
-
-Records:
-  - KumoTabular + Projector encoder time (shared across engines)
-  - LLM-only wall time & ms/query (cold table prefix + all Q query rows)
-  - End-to-end wall time & throughput (queries/sec)
-  - Prefix cache hit rate & numerical parity vs sdm HF reference
+Modes:
+  - Default (``predict_encoded``): sweeps wide tables (cols=8..512), context rows (k=16..8192),
+    and query batch sizes (Q=1..128) against ``mstar serve`` and optionally ``sdm.models.kumo.KumoLabsTLP``.
+  - ``--predict-sweep``: sweeps raw-table 2-node ``predict`` requests across concurrencies
+    (default ``1,4,16,32,64,128``) reporting throughput (q/s), p50, and p99 latency.
 """
 
 from __future__ import annotations
@@ -127,6 +122,88 @@ def run_mstar_http_batch(
     return np.asarray(probs, dtype=np.float32), elapsed
 
 
+def run_predict_sweep(
+    url: str,
+    out_dir: Path,
+    *,
+    k: int = 256,
+    cols: int = 30,
+    concurrencies: list[int],
+    label: str = "mstar_predict",
+) -> None:
+    """Concurrency sweep over the 2-node ``predict`` walk (raw table dicts -> tabular_encoder -> LLM)."""
+    from mstar.client import MStarClient
+
+    n_qry = max(128, *concurrencies)
+    df, desc, col_desc = make_synthetic_table(k, n_qry, cols, seed=11)
+    feat_cols = [c for c in df.columns if c != "outcome"]
+    x_ctx_dict = df.iloc[:k][feat_cols].to_dict(orient="list")
+    y_ctx_dict = {"outcome": df.iloc[:k]["outcome"].tolist()}
+    qry_dicts = [df.iloc[[k + i]][feat_cols].to_dict(orient="list") for i in range(n_qry)]
+
+    pool_size = max(concurrencies) + 8
+    session = requests.Session()
+    adapter = requests.adapters.HTTPAdapter(pool_connections=pool_size, pool_maxsize=pool_size)
+    session.mount("http://", adapter)
+    client = MStarClient(url, timeout=300.0, session=session)
+
+    def send_one(idx: int) -> float:
+        t0 = time.perf_counter()
+        res = client.generate(
+            text=desc,
+            output_modalities=("text",),
+            x_context=x_ctx_dict,
+            y_context=y_ctx_dict,
+            x_query=qry_dicts[idx],
+            target="outcome",
+            column_descriptions=col_desc,
+            seed=0,
+        )
+        _ = json.loads(res.text)["probs"]
+        return time.perf_counter() - t0
+
+    # Warmup 2 requests so the shared prefix & compiled graphs are warm.
+    send_one(0)
+    send_one(1)
+
+    results = []
+    for conc in concurrencies:
+        total = 32 if conc == 1 else max(128, conc * 2)
+        indices = [i % n_qry for i in range(total)]
+        t_start = time.perf_counter()
+        if conc == 1:
+            lats_s = [send_one(i) for i in indices]
+        else:
+            with ThreadPoolExecutor(max_workers=conc) as pool:
+                lats_s = list(pool.map(send_one, indices))
+        wall_s = time.perf_counter() - t_start
+        arr_ms = np.asarray(lats_s, dtype=np.float64) * 1000.0
+        rec = {
+            "label": label,
+            "k": k,
+            "cols": cols,
+            "concurrency": conc,
+            "num_requests": total,
+            "wall_s": wall_s,
+            "qps": total / wall_s,
+            "p50_ms": float(np.percentile(arr_ms, 50)),
+            "p99_ms": float(np.percentile(arr_ms, 99)),
+            "mean_ms": float(arr_ms.mean()),
+            "avg_in_flight": float(sum(lats_s) / wall_s),
+        }
+        results.append(rec)
+        print(
+            f"[{label}] conc={conc:3d} (N={total:3d}): {rec['qps']:6.1f} q/s | "
+            f"p50={rec['p50_ms']:7.1f} ms | p99={rec['p99_ms']:7.1f} ms | in_flight={rec['avg_in_flight']:5.1f}",
+            flush=True,
+        )
+
+    session.close()
+    out_file = out_dir / f"predict_sweep_{label}.json"
+    out_file.write_text(json.dumps(results, indent=2))
+    print(f"Saved predict sweep results to {out_file}", flush=True)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--mstar-url", required=True)
@@ -134,10 +211,27 @@ def main() -> None:
     parser.add_argument("--run-sdm-ref", action="store_true")
     parser.add_argument("--concurrency", type=int, default=32)
     parser.add_argument("--repeats", type=int, default=2)
+    parser.add_argument("--predict-sweep", action="store_true", help="Run 2-node `predict` concurrency sweep.")
+    parser.add_argument("--concurrencies", default="1,4,16,32,64,128")
+    parser.add_argument("--sweep-k", type=int, default=256)
+    parser.add_argument("--sweep-cols", type=int, default=30)
+    parser.add_argument("--label", default="mstar_predict")
     args = parser.parse_args()
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    if args.predict_sweep:
+        concs = [int(x) for x in args.concurrencies.split(",") if x.strip()]
+        run_predict_sweep(
+            args.mstar_url,
+            out_dir,
+            k=args.sweep_k,
+            cols=args.sweep_cols,
+            concurrencies=concs,
+            label=args.label,
+        )
+        return
+
     device = torch.device("cuda")
 
     import sdm

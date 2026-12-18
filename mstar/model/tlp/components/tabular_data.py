@@ -70,6 +70,44 @@ def _deserialize_categories(specs: list[dict[str, Any]], device: torch.device):
     return cats
 
 
+def _align_query_categories(
+    ctx_cat_specs: list[dict[str, Any]],
+    raw_qry_codes: Tensor,
+    raw_qry_specs: list[dict[str, Any]],
+) -> tuple[Tensor, list[dict[str, Any]] | None]:
+    """Code a 1-row query's categorical columns against ``x_context``'s category vocabularies.
+
+    When every query category value was seen in context (or is missing), returns
+    ``x_qry_categories=None`` (reusing ``x_ctx_categories``) so all rows of the same
+    table share one ``TLPEncoderSubmodule`` batch key. Unseen values are appended to
+    that column's vocabulary and return an explicit ``x_qry_categories`` list.
+    """
+    aligned_codes: list[int] = []
+    qry_specs: list[dict[str, Any]] = []
+    has_unseen = False
+
+    for j, ctx_spec in enumerate(ctx_cat_specs):
+        code = int(raw_qry_codes[0, j].item())
+        if code < 0:
+            aligned_codes.append(-1)
+            qry_specs.append(ctx_spec)
+            continue
+        val = raw_qry_specs[j]["values"][code]
+        if ctx_spec["kind"] == "str":
+            val = str(val)
+        ctx_vals = ctx_spec["values"]
+        try:
+            pos = ctx_vals.index(val)
+            aligned_codes.append(pos)
+            qry_specs.append(ctx_spec)
+        except ValueError:
+            has_unseen = True
+            aligned_codes.append(len(ctx_vals))
+            qry_specs.append({**ctx_spec, "values": [*ctx_vals, val]})
+
+    return torch.tensor([aligned_codes], dtype=torch.int64), (qry_specs if has_unseen else None)
+
+
 def prepare_table_request(
     x_context: Any,
     y_context: Any,
@@ -162,18 +200,23 @@ def prepare_table_request(
         if cat_cols
         else torch.empty(len(ctx_df), 0, dtype=torch.int64)
     )
-    qry_cat = (
-        x_qry.categorical.code.to(torch.int64).contiguous()
-        if cat_cols
-        else torch.empty(1, 0, dtype=torch.int64)
-    )
+    x_ctx_cat_specs = _serialize_categories(x_ctx.categorical.categories) if cat_cols else []
+    if cat_cols:
+        qry_cat, x_qry_cat_specs = _align_query_categories(
+            x_ctx_cat_specs,
+            x_qry.categorical.code.to(torch.int64),
+            _serialize_categories(x_qry.categorical.categories),
+        )
+    else:
+        qry_cat = torch.empty(1, 0, dtype=torch.int64)
+        x_qry_cat_specs = None
     y_cat = y_ctx.categorical.code.to(torch.int64).contiguous()
 
     schema = {
         "num_cols": num_cols,
         "cat_cols": cat_cols,
-        "x_ctx_categories": _serialize_categories(x_ctx.categorical.categories) if cat_cols else [],
-        "x_qry_categories": _serialize_categories(x_qry.categorical.categories) if cat_cols else [],
+        "x_ctx_categories": x_ctx_cat_specs,
+        "x_qry_categories": x_qry_cat_specs,
         "y_categories": _serialize_categories(y_ctx.categorical.categories),
         "target": target,
     }
@@ -305,7 +348,10 @@ def reconstruct_table_tensors(
         )
 
     x_ctx = _build_features(x_ctx_num, x_ctx_cat, schema["x_ctx_categories"])
-    x_qry = _build_features(x_qry_num, x_qry_cat, schema["x_qry_categories"])
+    qry_cat_specs = schema.get("x_qry_categories")
+    x_qry = _build_features(
+        x_qry_num, x_qry_cat, schema["x_ctx_categories"] if qry_cat_specs is None else qry_cat_specs,
+    )
     y_ctx = sdm.TableTensor(
         size=(int(y_ctx_cat.shape[0]),),
         columns={"categorical": [target]},

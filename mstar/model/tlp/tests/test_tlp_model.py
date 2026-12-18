@@ -471,10 +471,34 @@ def test_submodule_split_inputs_and_encoder_batching():
         assert float(out[i, 0, 0]) == expected
 
 
+def test_align_query_categories_reuses_context_vocab_and_isolates_unseen():
+    """Pure-Python unit test for _align_query_categories (runs in CI without sdm)."""
+    from mstar.model.tlp.components.tabular_data import _align_query_categories
+
+    ctx_specs = [{"kind": "str", "values": ["free", "pro", "team"]}]
+    codes_seen, extra_seen = _align_query_categories(
+        ctx_specs, torch.tensor([[0]], dtype=torch.int64), [{"kind": "str", "values": ["pro"]}],
+    )
+    assert codes_seen.tolist() == [[1]]
+    assert extra_seen is None
+
+    codes_miss, extra_miss = _align_query_categories(
+        ctx_specs, torch.tensor([[-1]], dtype=torch.int64), [{"kind": "str", "values": []}],
+    )
+    assert codes_miss.tolist() == [[-1]]
+    assert extra_miss is None
+
+    codes_new, extra_new = _align_query_categories(
+        ctx_specs, torch.tensor([[0]], dtype=torch.int64), [{"kind": "str", "values": ["enterprise"]}],
+    )
+    assert codes_new.tolist() == [[3]]
+    assert extra_new == [{"kind": "str", "values": ["free", "pro", "team", "enterprise"]}]
+
+
 def test_missing_y_context_labels_are_rejected():
     """Null / NaN labels in y_context raise ValueError naming offending rows (HTTP 400)."""
     pytest.importorskip("pandas")
-    pytest.importorskip("sdm")
+    pytest.importorskip("sdm", minversion="0.4.0")
     from mstar.model.tlp.components.tabular_data import prepare_table_request
 
     with pytest.raises(ValueError, match="null/NaN label.*\\[1, 3\\]"):
@@ -484,6 +508,53 @@ def test_missing_y_context_labels_are_rejected():
             x_query={"a": [2.5]},
             target="y",
         )
+
+
+def test_categorical_query_rows_align_to_context_vocab_and_batch():
+    """Different seen categorical query values reuse x_ctx_categories and batch together; unseen values split."""
+    pytest.importorskip("pandas")
+    pytest.importorskip("sdm", minversion="0.4.0")
+    from mstar.model.tlp.components.tabular_data import prepare_table_request
+
+    x_ctx = {"plan": ["free", "pro", "free", "pro"], "spend": [10.0, 50.0, 20.0, 80.0]}
+    y_ctx = {"churn": ["yes", "no", "yes", "no"]}
+    p_free = prepare_table_request(x_ctx, y_ctx, {"plan": ["free"], "spend": [15.0]}, target="churn")
+    p_pro = prepare_table_request(x_ctx, y_ctx, {"plan": ["pro"], "spend": [65.0]}, target="churn")
+    p_new = prepare_table_request(x_ctx, y_ctx, {"plan": ["enterprise"], "spend": [200.0]}, target="churn")
+
+    assert p_free.context_key == p_pro.context_key == p_new.context_key
+    assert p_free.schema["x_qry_categories"] is None
+    assert p_pro.schema["x_qry_categories"] is None
+    assert p_free.x_qry_cat.item() != p_pro.x_qry_cat.item()
+    assert p_new.schema["x_qry_categories"] is not None
+    assert "enterprise" in p_new.schema["x_qry_categories"][0]["values"]
+
+    cfg = _tiny_config()
+    calls: list[int] = []
+
+    class _FakeEncoder:
+        def encode_tensors(self, x_ctx_num, x_ctx_cat, y_ctx_cat, x_qry_num, x_qry_cat, schema, *, seed=0):
+            del x_ctx_num, x_ctx_cat, y_ctx_cat, x_qry_cat, schema, seed
+            calls.append(int(x_qry_num.shape[0]))
+            return x_qry_num[:, :1].unsqueeze(-1).expand(-1, cfg.num_views, cfg.hidden_size).clone()
+
+    enc_sub = TLPEncoderSubmodule(_FakeEncoder(), cfg)
+    rows = [
+        NodeInputs(
+            tensor_inputs={
+                "x_ctx_num": p.x_ctx_num,
+                "x_ctx_cat": p.x_ctx_cat,
+                "y_ctx_cat": p.y_ctx_cat,
+                "x_qry_num": p.x_qry_num,
+                "x_qry_cat": p.x_qry_cat,
+            },
+            kwargs={"table_schema": p.schema, "context_key": p.context_key, "seed": 0},
+        )
+        for p in (p_free, p_pro, p_new)
+    ]
+    out = enc_sub.forward_batched(PREDICT, None, rows=rows).row_outputs["verdict_embeds"]
+    assert calls == [2, 1]
+    assert [float(out[i, 0, 0]) for i in range(3)] == [15.0, 65.0, 200.0]
 
 
 @pytest.mark.parametrize(

@@ -102,7 +102,8 @@ class TLPEncoderSubmodule(NodeSubmodule):
         groups: dict[tuple[str, int, str], list[int]] = {}
         for idx, inp in enumerate(rows):
             schema = inp.kwargs["table_schema"]
-            qry_cats = json.dumps(schema.get("x_qry_categories", []), sort_keys=True)
+            extra_qry_cats = schema.get("x_qry_categories")
+            qry_cats = "" if extra_qry_cats is None else json.dumps(extra_qry_cats, sort_keys=True)
             ctx_key = str(inp.kwargs.get("context_key", "")) or f"__unkeyed_{idx}"
             key = (ctx_key, int(inp.kwargs.get("seed", 0)), qry_cats)
             groups.setdefault(key, []).append(idx)
