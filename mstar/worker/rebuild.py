@@ -287,12 +287,13 @@ class Rebuilds:
 
     def ingest_request(
         self, rid: int, writes: Mapping[str, Mapping[str, NodeWrites]],
-        layouts: Mapping[str, Collection[StreamLayout]], unpausable: bool,
+        layouts: Mapping[str, Collection[StreamLayout]], unpausable: bool, unfit: Collection[str] = (),
     ) -> Ingested:
         """For each paged KV cache in ``writes``, whether a drop here can free ``rid``'s pages there: rebuild rows
-        can lay out the request's ``layouts`` in that cache again, and every node that writes those layouts can redo
-        all of its writes. A node that writes nothing for the request isn't asked. Also the nodes whose log the pool
-        couldn't hold, which rank 0 journals for its followers to `refuse`.
+        can lay out the request's ``layouts`` in that cache again, the cache holds them (it is not in ``unfit``), and
+        every node that writes those layouts can redo all of its writes. A node that writes nothing for the request
+        isn't asked. Also the nodes whose log the pool couldn't hold, which rank 0 journals for its followers to
+        `refuse`.
 
         A drop takes every cache of its node, so a node is judged by what it writes in all of them. A node keeps a
         log of ``rid`` only when a drop can free ``rid``'s pages in every cache the node writes, and ``unpausable``
@@ -308,6 +309,7 @@ class Rebuilds:
                     written[node] += laid_out
                     writers[key].append(node)
         refused = {node for node, laid_out in written.items() if not self.can_rebuild(node, laid_out)}
+        refused.update(node for key in unfit for node in writers.get(key, ()))
         taken, unheld = [], set()
         if not unpausable:
             for node in written.keys() - refused:
