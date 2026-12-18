@@ -175,6 +175,21 @@ def test_a_request_no_rebuild_can_write_again_isnt_rebuildable_in_its_pools(monk
     )
 
 
+@pytest.mark.parametrize("fits", [True, False])
+def test_a_request_whose_rebuild_its_pool_cant_hold_keeps_no_log_and_isnt_rebuildable(fits):
+    """A request whose rebuild its window pool can't hold failed its rebuild step once dropped, so intake keeps no log
+    of it, and the pool admits it as one no drop frees."""
+    w, _ = _worker()
+    w._kv_pools = {"kv": SimpleNamespace(rebuild_fits=lambda config: fits)}
+    configs = _config()
+
+    w._set_rebuildable(R, configs)
+
+    assert configs["kv"].rebuildable == fits and (w._rebuilds.kept(R, NODE) is not None) == fits, (
+        "a drop could free a request its rebuild would then fail"
+    )
+
+
 def test_postprocess_appends_kept_samples_and_lands_a_rebuild_row_beside_them():
     from test_dropped_row_stream_stop import _engine, _ReachedRoutingError, _Runtime, _Sub, _worker
 

@@ -957,6 +957,27 @@ def test_a_request_dropped_on_a_pool_that_keeps_a_window_returns_with_its_window
     assert window and kv._dropped["r"].returns == window + 6, "r would return without room for its window's pages"
 
 
+@pytest.mark.parametrize("pages", [13, 32])
+def test_a_window_pool_runs_a_rebuild_step_exactly_where_it_says_the_rebuild_fits(pages):
+    """Rebuild rows write a dropped request's history in one step, and a window keeps that step's tokens until it
+    commits. On 13 pages, which hold r's footprint, r's rebuild step failed once r was dropped at its cap, so intake
+    asks `rebuild_fits` before it lets a drop free r."""
+    kv = _window_manager(max_num_pages=pages)
+    kv.local_loops = {"decode"}
+    page = kv.config.tokens_per_page
+    layout = StreamLayout(spans=(PrefixSpan(2 * page, 2 * page, WALK),), growth=(("decode", 1),))
+    config = KVReqConfig(kv_layout={"main": layout}, loop_caps={"decode": 100})
+    _runner(kv).ingest_request("r", {"kv": config}, 0)
+    assert _ready(kv, "r") and _step(kv, "r", 2 * page).ok
+    for _ in range(100):
+        assert _step(kv, "r", 1).ok
+    _drop(kv, "r")
+    assert _admitted(kv, "r")
+    kv.prepare_rebuild("r", Rebuild(array("i", range(101))))
+
+    assert _step(kv, "r", 2 * page + 100).ok == kv.rebuild_fits(config), "intake would misjudge whether a drop fails r"
+
+
 @pytest.mark.parametrize("dropped", ["a", "b"])
 def test_a_drop_of_a_request_sharing_cached_window_pages_keeps_the_count_and_its_rebuild_hits_the_window(
     monkeypatch, dropped,
