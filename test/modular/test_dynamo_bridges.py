@@ -582,12 +582,13 @@ def test_a_chat_that_asks_for_an_unserved_field_is_a_400_with_the_adapters_messa
     assert not server.submitted, "the chat reached the model, which ignores the field"
 
 
-def test_a_chat_with_a_stop_string_is_a_400(tmp_path):
+@pytest.mark.parametrize("model", ["qwen3_omni", "glm52"])
+def test_a_chat_with_a_stop_string_is_a_400(tmp_path, model):
     """The bridge streams the model's text as it comes and applies no stop string, so it
-    refuses a chat that sends one."""
+    refuses a chat that sends one, whichever adapter serves the model."""
     server = _FakeRealtimeServer([_chunk("text", b"hi")], tmp_path)
     with pytest.raises(_BadRequestError) as refused:
-        _chat_through_bridge(server, {"stop": ["\n"]}, ADAPTER_REGISTRY["glm52"])
+        _chat_through_bridge(server, {"stop": ["\n"]}, ADAPTER_REGISTRY[model])
     assert str(refused.value) == "stop is not supported on this endpoint"
     assert not server.submitted
 
