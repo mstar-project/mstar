@@ -7,7 +7,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from mstar.model.qwen3_omni.config import THINKER_KV, THINKER_MIXED, THINKER_SHARD
+from mstar.engine.accelerator_graph_config import decode_rows_then_prompt
+from mstar.model.qwen3_omni.config import THINKER_ATTN, THINKER_KV, THINKER_MIXED, THINKER_SHARD, THINKER_TEXT_DECODE
 from mstar.model.qwen3_omni.submodules import TalkerSubmodule, ThinkerSubmodule
 from mstar.model.submodule_base import ARNodeInputs, with_segment_steps
 
@@ -102,13 +103,36 @@ def test_a_step_with_a_vision_row_replays_the_deepstack_captures(thinker, step_w
     assert thinker.cg_key_info(step_walk, info) == key
 
 
-def test_one_vision_capture_serves_vision_and_mixed_steps(thinker):
+def test_mixed_steps_replay_captures_of_their_own_laid_out_for_the_split(thinker):
     configs = thinker.get_accelerator_graph_configs(torch.device("cpu"))
-    vision = [c for c in configs if "prefill_vision" in c.replay_graph_walks]
+    mixed = [c for c in configs if THINKER_MIXED in c.replay_graph_walks]
 
-    assert len(vision) == 1
-    assert vision[0].replay_graph_walks == ["prefill_vision", THINKER_MIXED]
-    assert vision[0].additional_key_info == "deepstack"
+    # the attention resource finds a step's split by the walk its capture ran under
+    assert [c.capture_graph_walk for c in mixed] == [THINKER_MIXED, THINKER_MIXED]
+    assert sorted(str(c.additional_key_info) for c in mixed) == ["None", "deepstack"]
+    assert all(c.token_layout is decode_rows_then_prompt for c in mixed)
+    vision = [c for c in configs if "prefill_vision" in c.replay_graph_walks]
+    assert len(vision) == 1 and vision[0].additional_key_info == "deepstack"
+
+
+def test_an_unchunked_deployment_captures_mixed_steps_as_far_as_vision_prefill(thinker):
+    """Chunking is off on an SP Thinker, so a mixed step can hold a whole vision prompt; its serving config
+    takes the mixed captures to the vision ladder's top rather than leaving such steps eager."""
+    from pathlib import Path
+
+    import yaml
+
+    from mstar.engine.accelerator_graph_config import apply_token_ladders
+
+    path = Path(__file__).resolve().parents[2] / "configs" / "qwen3omni_thinker_tp4_sp2.yaml"
+    ladders = yaml.safe_load(path.read_text())["prefill_token_buckets"]["Thinker"]
+    configs = thinker.get_accelerator_graph_configs(torch.device("cpu"))
+    # no budget on the node: nothing trims the ladder
+    apply_token_ladders("Thinker", configs, ladders, lambda walk, rows: None, lambda c: c.capture_batch_sizes)
+    mixed = [c for c in configs if c.capture_graph_walk == THINKER_MIXED]
+    assert len(mixed) == 2
+    for config in mixed:
+        assert config.capture_token_lengths[1][-1] == ThinkerSubmodule.PREFILL_VISION_TOKEN_BUCKETS[-1]
 
 
 def test_a_step_at_the_token_budget_has_a_capture_of_its_size(thinker):
@@ -120,6 +144,21 @@ def test_a_step_at_the_token_budget_has_a_capture_of_its_size(thinker):
         assert all(budget in ladder for ladder in config.capture_token_lengths.values())
     # a Thinker prefill chunk reaches the Talker whole, as one prefill row
     assert budget in TalkerSubmodule.TALKER_PREFILL_TOKEN_BUCKETS
+
+
+def test_a_mixed_step_runs_every_multi_token_walk_on_the_prefill_kernel(monkeypatch):
+    from mstar.model.components.aut_submodule import AuTEncoderSubmodule
+    from mstar.model.qwen3_omni.qwen3_omni_model import THINKER_MIXED_SPLIT, Qwen3OmniModel
+
+    model = object.__new__(Qwen3OmniModel)
+    model.config = SimpleNamespace(audio_encoder=None)
+    monkeypatch.setattr(AuTEncoderSubmodule, "max_windows_per_replay", classmethod(lambda cls, audio: 1))
+    assert model.kernel_settings()[THINKER_ATTN]["splits"] == (THINKER_MIXED_SPLIT,)
+
+    walks = Qwen3OmniModel.get_combined_graph_walks(model)["Thinker"][THINKER_MIXED]
+    assert THINKER_MIXED_SPLIT.combined_walk == THINKER_MIXED
+    # the split's decode kernel reads only one-token rows; any other walk there would end its run
+    assert set(THINKER_MIXED_SPLIT.prefill_walks) == walks - {"thinker_decode", THINKER_TEXT_DECODE}
 
 
 @pytest.mark.parametrize("step_walk,walks", [

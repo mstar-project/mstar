@@ -43,6 +43,7 @@ from transformers import AutoTokenizer
 from mstar.communication.tensors import NameToTensorList
 from mstar.conductor.request_info import FINAL_PREFILL, PartitionDefinition
 from mstar.engine.precision import NodePrecision, apply_precision, materialize
+from mstar.engine.resources.spec import CombinedSplit
 from mstar.engine.state import (
     Array,
     Attend,
@@ -134,6 +135,9 @@ VISION_GRID = "vision_grid"
 SECONDS_PER_GRID = "seconds_per_grid"
 # the vision tower's rotary frequencies, as the vision_encoder node holds the tower
 VISION_ROTARY_FREQS = "model.rotary_pos_emb.inv_freq"
+# A mixed step's decode rows run on the decode kernel and its prompt rows on the prefill one, instead of every
+# one-token row taking a prefill query tile of its own.
+THINKER_MIXED_SPLIT = CombinedSplit(THINKER_MIXED, prefill_walks=("prefill_text", "prefill_audio", "prefill_vision"))
 
 # Code2Wav streaming knobs a deployment YAML's ``model_kwargs`` may set; the
 # rest of the Code2Wav config comes from the checkpoint.
@@ -393,6 +397,7 @@ class Qwen3OmniModel(Model):
 
         audio = self.config.audio_encoder
         return {
+            THINKER_ATTN: {"splits": (THINKER_MIXED_SPLIT,)},
             AUDIO_ATTN: {
                 "max_segments_per_request": AuTEncoderSubmodule.max_windows_per_replay(audio),
                 # The 512 MB default costs 2 GB across both encoders and slots. FA3 plans take none of it; FA2's
