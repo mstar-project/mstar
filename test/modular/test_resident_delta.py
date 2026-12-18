@@ -1589,6 +1589,84 @@ def test_a_follower_replays_a_request_that_passed_the_head_into_rank_0s_counts(m
     assert _counts(leader) == _counts(follower), "the pages the request that passed freed went elsewhere on one rank"
 
 
+def test_a_follower_replays_the_oldest_passers_return_through_rollback_and_preplan(monkeypatch):
+    """Only rank 0 keeps pages for the queue. Both ranks must grant and undo the same decode pages."""
+    monkeypatch.setattr(manager_mod, "_DEBUG_ASSERTS", True)
+    (leader, lead), (follower, follow) = _pool_rank(monkeypatch, 0), _pool_rank(monkeypatch, 1)
+    pools = leader, follower
+
+    def check():
+        for kv in pools:
+            kv.assert_pages_conserved()
+        assert _counts(leader) == _counts(follower)
+        assert leader.page_trail() == follower.page_trail()
+
+    def replay():
+        delta = lead.take_resident_delta()
+        moves = list(zip(delta.kinds, delta.rids, delta.counts, strict=True))
+        assert follow.apply_resident_delta(delta, _rebuilds_none)
+        check()
+        return moves
+
+    for arrival, (rid, pages) in enumerate([("fill", 3), ("head", 8), ("p", 3), ("q", 5), ("keeper", 8)]):
+        _ingest(pools, rid, pages, arrival)
+    assert _admits(leader, "fill") and not _admits(leader, "head") and _admits(leader, "p")
+    assert leader._allotments["p"].passed
+    replay()
+    for kv in pools:
+        assert _step(kv, "p", 3 * PAGE_SIZE).ok
+    for engine in (lead, follow):
+        engine.remove_request("head")
+    assert not _admits(leader, "keeper")
+    lead.drop_request(NODE, "p", 3 * PAGE_SIZE)
+    replay()
+    for engine in (lead, follow):
+        engine.remove_request("fill")
+    assert (leader._room(), leader._kept, leader._keeper) == (10, 7, "keeper")
+    assert _returns(leader, "p")
+    assert (leader._allotments["p"].kept, leader._kept) == (2, 5)
+    assert replay() == [(MoveKind.RESERVE, "p", 5)]
+
+    # q asks ahead of the keeper and fills the other five pages. Its next token runs short after p's grant.
+    assert _admits(leader, "q")
+    replay()
+    for kv in pools:
+        assert _step(kv, "p", 3 * PAGE_SIZE).ok
+    lead.land_rebuild(NODE, "p")
+    replay()
+    for kv in pools:
+        assert _step(kv, "q", 5 * PAGE_SIZE).ok
+    before = _counts(leader)
+    for engine in (lead, follow):
+        batch = SubmoduleStep({"kv": KVStep()}, segments=[Segment(rid, "main", 1) for rid in ("p", "q")])
+        batch.set_ctx(StepContext(["p", "q"], "decode", 0, False))
+        refused = engine._runner.admit(batch)
+        assert not refused.ok and isinstance(refused.outcome.reason, AllocationFailed)
+        assert refused.outcome.reason.request_id == "q"
+    check()
+    assert _counts(leader) == before
+
+    # The follower sees only the promoted step. The abandoned one must restore the free list in order.
+    for abandon in (True, False):
+        step = SubmoduleStep({"kv": KVStep()}, segments=[Segment("p", "main", 1)])
+        step.set_ctx(StepContext(["p"], "decode", 0, False, is_preplan=True))
+        assert lead._runner.pre_admit(step).ok
+        lead._runner.pre_plan(step)
+        assert lead._runner.staged and _counts(leader) != before
+        step.ctx.is_preplan = False
+        if abandon:
+            lead._runner.clear_preplan()
+            assert _counts(leader) == before
+        else:
+            assert lead._runner.admit(step).ok
+            lead._runner.plan(step)
+            lead._runner.commit(step)
+            assert _step(follower, "p", 1, walk="decode").ok
+            assert leader._streams["p"]["main"].stored_len == 3 * PAGE_SIZE + 1
+        assert not lead._runner.staged
+        check()
+
+
 def test_a_follower_settles_a_passer_dropped_for_an_older_request_into_rank_0s_counts(monkeypatch):
     """r, older than the head, runs short and drops p, which passed the head. Each rank gives r the page it is short
     of, and rank 0 alone keeps the rest from passers, which no count a follower admits from reads."""
