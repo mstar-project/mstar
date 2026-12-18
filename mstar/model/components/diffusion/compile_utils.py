@@ -11,7 +11,6 @@ scaffold rather than in a model package so a model never imports a sibling model
 from __future__ import annotations
 
 import functools
-import inspect
 import logging
 from collections.abc import Iterable, Sequence
 from typing import Any
@@ -19,6 +18,7 @@ from typing import Any
 import torch
 from torch import nn
 
+from mstar.engine import with_recompile_limit
 from mstar.model.components.diffusion.exact_norm import exact_rms_norm
 
 logger = logging.getLogger(__name__)
@@ -102,34 +102,17 @@ def compile_transformer_forward(
     (PSNR measured in #1140, Z-Image's cost in #287; ``compile_exact_ops`` in
     docs/mintlify/models/flux-z-image.mdx#options).
 
-    ``recompile_limit`` replaces the process-wide limit for this forward only, where ``torch.compile`` takes it
-    (torch 2.12 and up); an older torch gets the process-wide limit raised to it instead, since the keyword would
-    raise at load. Past the limit a frame silently runs uncompiled, inside the captured graphs too."""
+    ``recompile_limit`` raises Dynamo's limit while this forward runs (`with_recompile_limit`). Past the limit a
+    frame silently runs uncompiled, inside the captured graphs too."""
     types = exact_op_types(exact_ops)
     if types:
         kept = exclude_from_compile(transformer, types)
         logger.info("compiled transformer keeps %d modules (%s) on the eager result", kept,
                     "all classes" if exact_ops is True else ", ".join(exact_ops))
-    kwargs: dict[str, object] = {}
-    if recompile_limit is not None:
-        if _compile_takes_recompile_limit():
-            kwargs["recompile_limit"] = recompile_limit
-        else:
-            import torch._dynamo.config as dynamo_config
-
-            dynamo_config.recompile_limit = max(dynamo_config.recompile_limit, recompile_limit)
-            logger.info("torch.compile on torch %s takes no recompile_limit; the process-wide limit is %d",
-                        torch.__version__, dynamo_config.recompile_limit)
     transformer.forward = with_inductor_rounding(
-        torch.compile(transformer.forward, fullgraph=False, dynamic=False, **kwargs),
+        with_recompile_limit(torch.compile(transformer.forward, fullgraph=False, dynamic=False), recompile_limit),
         eager_rounding=bool(eager_rounding),
     )
-
-
-def _compile_takes_recompile_limit() -> bool:
-    """Whether this torch's ``torch.compile`` takes ``recompile_limit`` (added in 2.12)."""
-    params = inspect.signature(torch.compile).parameters
-    return "recompile_limit" in params or any(p.kind is p.VAR_KEYWORD for p in params.values())
 
 
 def step_schedule_recompile_limit(step_dtypes) -> int | None:
