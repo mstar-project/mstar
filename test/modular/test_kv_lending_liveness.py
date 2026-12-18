@@ -81,10 +81,11 @@ class _Row:
 
 
 def _drive(kv, rows: dict[str, _Row], arrivals=(), batched: bool = True, passes: int = 600, decode: int = PAGE_SIZE,
-           refuse=()) -> int:
+           refuse=(), on_ready=None) -> int:
     """Run ``rows`` (already running, oldest first) and ``arrivals``, (pass, rid, prompt pages, decode pages,
     guaranteed, rebuildable), decoding ``decode`` tokens a step, to the end, and return the passes it took. ``refuse``
-    holds the (pass, rid) at which `KVManager.refuse_drops` marks a row. Raise once preempt answers a refusal with no
+    holds the (pass, rid) at which `KVManager.refuse_drops` marks a row. `on_ready` sees the pass, live rows and
+    ready ids before the first step. Raise once preempt answers a refusal with no
     move twice over the same state, or once no pass makes progress for a while."""
     arrivals, arrival, refuse = sorted(arrivals), len(rows), dict(refuse)
     last_empty, idle = None, 0
@@ -98,9 +99,12 @@ def _drive(kv, rows: dict[str, _Row], arrivals=(), batched: bool = True, passes:
             kv.refuse_drops(refuse[n])
         if not rows and not arrivals:
             return n
-        kv._cpu_pool.land()
+        if kv._cpu_pool is not None:
+            kv._cpu_pool.land()
         progressed = False
         ready = [rid for rid in rows if _ready(kv, rid)]
+        if on_ready is not None:
+            on_ready(n, rows, ready)
         rebuilds = [[rid] for rid in ready if rows[rid].rebuilding]
         steps = rebuilds + ([[rid for rid in ready if not rows[rid].rebuilding]] if batched else
                             [[rid] for rid in ready if not rows[rid].rebuilding])
@@ -457,6 +461,66 @@ def test_requests_arriving_over_passes_all_finish(pool, host_pages, rows, batche
     kv._cpu_pool = host._HostPool(host_pages)
 
     _drive(kv, {}, [(at, rid, prompt, decodes, g, rb) for rid, prompt, decodes, g, rb, at in rows], batched)
+
+
+# Four-row reproducer for #1584, in _drive arrival order. r2 passes g1 using pages g0 lends. Once g1
+# takes its own pages back, r2 returns ahead of g6, which keeps part of what r2 just gave up.
+_PASSER_ARRIVALS = [
+    (0, "g0", 1, 10, True, False),
+    (1, "g1", 2, 5, True, False),
+    (1, "r2", 3, 8, False, True),
+    (2, "g6", 4, 8, True, False),
+]
+
+
+@pytest.mark.parametrize("batched", [False, True])
+@pytest.mark.parametrize("pool,host_pages,decode", [
+    pytest.param(14, 1, 8, id="5034-pool14-host1"),
+    pytest.param(13, 6, 4, id="170-pool13-host6"),
+    pytest.param(13, 0, 4, id="170-pool13-empty-host"),
+    pytest.param(13, None, 4, id="170-pool13-no-host"),
+])
+def test_a_returning_passer_and_the_younger_keeper_both_finish(pool, host_pages, decode, batched):
+    kv = _manager(max_num_pages=pool + 1)
+    kv.local_loops = {"decode"}
+    kv._cpu_pool = None if host_pages is None else host._HostPool(host_pages)
+    debits = set()
+
+    def observe(n, rows, ready):
+        if "r2" in ready and "g6" in ready:
+            allotment = kv._allotments["r2"]
+            if allotment.was_passer and allotment.kept:
+                # Both reservations landed in the same sweep. g6 took the rest of the kept pages.
+                debits.add((allotment.kept, kv._allotments["g6"].kept))
+
+    _drive(kv, {}, _PASSER_ARRIVALS, batched, decode=decode, on_ready=observe)
+
+    assert debits == ({(3, 4)} if pool == 14 else {(2, 4)})
+    assert kv._room() == pool and not kv._allotments and not kv._asks
+    kv.assert_pages_conserved()
+
+
+@pytest.mark.parametrize("batched", [False, True])
+def test_g6_finishes_while_younger_rebuildable_passers_keep_arriving(batched):
+    kv = _manager(max_num_pages=15)
+    kv.local_loops = {"decode"}
+    kv._cpu_pool = host._HostPool(1)
+    arrivals = _PASSER_ARRIVALS + [(n, f"y{n}", 1, 1, False, True) for n in range(3, 101)]
+    passed = set()
+    finished = None
+
+    def observe(n, rows, ready):
+        nonlocal finished
+        if "g6" in kv._asks:
+            passed.update(rid for rid in ready if rid.startswith("y") and kv._allotments[rid].passed)
+        if n > 2 and "g6" not in rows and finished is None:
+            finished = n - 1
+
+    _drive(kv, {}, arrivals, batched, decode=8, on_ready=observe)
+
+    assert len(passed) >= 2, "no sustained passing while g6 waited"
+    assert finished is not None and finished < arrivals[-1][0], "g6 needed the younger arrivals to stop"
+    kv.assert_pages_conserved()
 
 
 @pytest.mark.parametrize("batched", [
