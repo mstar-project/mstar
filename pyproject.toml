@@ -460,7 +460,7 @@ tlp = [
     "mooncake-transfer-engine>=0.3.13.post1",
     "pandas",
     "safetensors",
-    "structured-data-models>=0.3.0,<0.4",
+    "structured-data-models>=0.4.0,<0.5",
     "transformers",
 ]
 
@@ -515,7 +515,7 @@ all = [
     "soxr",  # see the voxcpm2 extra
     "jinja2",  # see the tlp extra
     "pandas",  # see the tlp extra
-    "structured-data-models>=0.3.0,<0.4",  # see the tlp extra
+    "structured-data-models>=0.4.0,<0.5",  # see the tlp extra
     # omnivoice is intentionally omitted for the same reason as flash-attn: it
     # has to come from git, which PyPI will not accept in requires_dist.
     # See docs/mintlify/installation.mdx#manual-installs.

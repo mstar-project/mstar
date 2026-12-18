@@ -4312,10 +4312,7 @@ class ValueStorage(Storage):
         self, handle: ArrayHandle, declared: ArrayStep, step: SubmoduleStep, segments, steps: dict[str, Any],
     ) -> None:
         pre, post, rows = _forks(handle.array, declared)
-        steps[handle.name] = RecurrentStep(
-            segments=segments, pre_forks=pre, post_forks=post, fork_rids=rows,
-            snapshot_end=declared.snapshot_end,
-        )
+        steps[handle.name] = RecurrentStep(segments=segments, pre_forks=pre, post_forks=post, fork_rids=rows)
 
 
 class ValueWithHostStorage(ValueStorage):

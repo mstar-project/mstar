@@ -15,7 +15,7 @@ reference methods used by Nemotron Duplex's offline and parity paths.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Protocol
+from typing import Protocol
 
 import torch
 import torch.nn.functional as F
@@ -23,8 +23,7 @@ from torch import Tensor, nn
 
 from mstar.engine.state import causal_conv, mamba2
 from mstar.model.components.attention import Attention
-from mstar.model.components.norm import RMSNorm
-from mstar.utils.mamba_ssm_kernels import resolve_gated_rmsnorm, run_triton_gated_rmsnorm
+from mstar.model.components.norm import MambaRMSNormGated, RMSNorm
 
 
 class NemotronHConfigLike(Protocol):
@@ -149,46 +148,6 @@ class NemotronHMLP(nn.Module):
         return self.down_proj(torch.square(F.relu(self.up_proj(hidden_states))))
 
 
-class RMSNormGated(nn.Module):
-    """Mamba-2 gated RMSNorm (grouped, ``norm_before_gate=False``).
-
-    Computes ``rms_norm_per_group(y * silu(z)) * weight``. Uses the fused Triton
-    ``rmsnorm_fn`` kernel on CUDA when available (resolved eagerly via
-    :meth:`warmup_kernels` or on first CUDA call, never during CPU/meta build).
-    """
-
-    def __init__(self, dim: int, eps: float, group_size: int):
-        super().__init__()
-        self.weight = nn.Parameter(torch.ones(dim))
-        self.eps = eps
-        self.group_size = group_size
-        self.n_groups = dim // group_size
-        self._triton_fn: Any = None
-        self._triton_resolved = False
-
-    def warmup_kernels(self) -> None:
-        """Resolve the fused Triton kernel ahead of the first CUDA step."""
-        if not self._triton_resolved:
-            self._triton_fn = resolve_gated_rmsnorm()
-            self._triton_resolved = True
-
-    def forward(self, y: Tensor, z: Tensor) -> Tensor:
-        if y.device.type == "cuda":
-            if not self._triton_resolved:
-                self.warmup_kernels()
-            if self._triton_fn is not None:
-                return run_triton_gated_rmsnorm(
-                    self._triton_fn, y, self.weight, z, self.eps, self.group_size,
-                )
-        dtype = y.dtype
-        yf = y.float() * F.silu(z.float())
-        shape = yf.shape
-        yf = yf.reshape(*shape[:-1], self.n_groups, self.group_size)
-        yf = yf * torch.rsqrt(yf.pow(2).mean(-1, keepdim=True) + self.eps)
-        yf = yf.reshape(shape)
-        return (yf * self.weight.float()).to(dtype)
-
-
 class Mamba2Mixer(nn.Module):
     """Mamba-2 mixer whose recurrent state lives in the engine's pool.
 
@@ -223,7 +182,7 @@ class Mamba2Mixer(nn.Module):
         self.A_log = nn.Parameter(torch.empty(self.nheads))
         self.D = nn.Parameter(torch.empty(self.nheads))
         self.dt_bias = nn.Parameter(torch.empty(self.nheads))
-        self.norm = RMSNormGated(
+        self.norm = MambaRMSNormGated(
             self.d_inner, eps=config.rms_norm_eps, group_size=self.d_inner // self.n_groups,
         )
         self.out_proj = nn.Linear(self.d_inner, config.hidden_size, bias=config.mamba_proj_bias)

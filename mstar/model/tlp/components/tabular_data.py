@@ -8,6 +8,8 @@ schema metadata once on the data worker, and reconstructs on-device
 
 from __future__ import annotations
 
+import hashlib
+import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -31,6 +33,7 @@ class PreparedTable:
     x_qry_num: Tensor   # [1, D_num] float32
     x_qry_cat: Tensor   # [1, D_cat] int64
     schema: dict[str, Any]
+    context_key: str
     classes: list[str]
     summary: dict[str, Any]
     row_text: str
@@ -84,8 +87,6 @@ def prepare_table_request(
     Runs once on the data worker in ``TLPModel.process_prompt``.
     """
     import pandas as pd
-    import sdm
-    import sdm.processing as sp
 
     ctx_df = pd.DataFrame(x_context)
     y_df = pd.DataFrame(y_context)
@@ -108,6 +109,9 @@ def prepare_table_request(
         raise ValueError(f"x_query columns do not match x_context (missing={missing}, extra={extra})")
     qry_df = qry_df[list(ctx_df.columns)]
 
+    import sdm
+    import sdm.processing as sp
+
     inferred = dict(stypes) if stypes is not None else sdm.infer_stypes(
         pd.concat([ctx_df, y_df], axis=1), overrides={target: "categorical"},
     )
@@ -122,6 +126,13 @@ def prepare_table_request(
     x_ctx = sdm.TableTensor.from_pandas(ctx_df, stypes=feat_stypes, device="cpu")
     y_raw = sdm.TableTensor.from_pandas(y_df[[target]], stypes={target: "categorical"}, device="cpu")
     y_ctx = sp.AlignCategories(sort_by="value").fit(y_raw).transform(y_raw)
+    missing_label_rows = (y_ctx.categorical.code.reshape(-1) < 0).nonzero(as_tuple=False).view(-1).tolist()
+    if missing_label_rows:
+        sample = missing_label_rows[:10]
+        more = f" (and {len(missing_label_rows) - 10} more)" if len(missing_label_rows) > 10 else ""
+        raise ValueError(
+            f"y_context target column {target!r} contains null/NaN label(s) at row(s) {sample}{more}"
+        )
     x_qry = sdm.TableTensor.from_pandas(qry_df, stypes=feat_stypes, device="cpu")
 
     classes, summary, rows_text = extract_table_summary_and_rows(
@@ -166,6 +177,22 @@ def prepare_table_request(
         "y_categories": _serialize_categories(y_ctx.categorical.categories),
         "target": target,
     }
+    h = hashlib.sha256()
+    h.update(ctx_num.numpy().tobytes())
+    h.update(ctx_cat.numpy().tobytes())
+    h.update(y_cat.numpy().tobytes())
+    h.update(
+        json.dumps(
+            {
+                "num_cols": num_cols,
+                "cat_cols": cat_cols,
+                "x_ctx_categories": schema["x_ctx_categories"],
+                "y_categories": schema["y_categories"],
+                "target": target,
+            },
+            sort_keys=True,
+        ).encode("utf-8")
+    )
     return PreparedTable(
         x_ctx_num=ctx_num,
         x_ctx_cat=ctx_cat,
@@ -173,6 +200,7 @@ def prepare_table_request(
         x_qry_num=qry_num,
         x_qry_cat=qry_cat,
         schema=schema,
+        context_key=h.hexdigest()[:16],
         classes=classes,
         summary=summary,
         row_text=rows_text[0],

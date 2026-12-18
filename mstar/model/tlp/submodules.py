@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping
 from dataclasses import replace
 from typing import Any
@@ -15,6 +16,7 @@ from mstar.model.submodule_base import (
     ARNodeInputs,
     ARNodeSubmodule,
     BatchedModelOutput,
+    InputSeqLenInfo,
     ModelInputsFromEngine,
     NodeInputs,
     NodeSubmodule,
@@ -46,15 +48,20 @@ class TLPEncoderSubmodule(NodeSubmodule):
     (``[num_views, H]``) across the M* graph edge to ``LLM``."""
 
     disable_torch_compile = True
+    DEFAULT_MAX_BATCH_SIZE = 64
 
     def __init__(self, encoder: TLPTabularEncoder, config: TLPConfig) -> None:
         super().__init__()
         self.encoder = encoder
         self.config = config
 
+    def max_batch_size(self, graph_walk: str) -> int:
+        del graph_walk
+        return self.DEFAULT_MAX_BATCH_SIZE
+
     def can_batch(self, batch, model_inputs: list[NodeInputs]) -> bool:
-        del batch, model_inputs
-        return False
+        del batch
+        return bool(model_inputs)
 
     def prepare_inputs(
         self,
@@ -69,6 +76,7 @@ class TLPEncoderSubmodule(NodeSubmodule):
             tensor_inputs={name: inputs[name][0] for name in _TABLE_TENSOR_INPUTS},
             kwargs={
                 "table_schema": meta["table_schema"],
+                "context_key": meta.get("context_key", ""),
                 "seed": int(meta.get("seed", 0)),
             },
         )
@@ -80,33 +88,66 @@ class TLPEncoderSubmodule(NodeSubmodule):
         inputs: list[NodeInputs],
     ) -> dict[str, Any]:
         del graph_walk, engine_inputs
-        inp = inputs[0]
-        return {**inp.tensor_inputs, **inp.kwargs}
+        return {"rows": inputs}
+
+    def forward_batched(
+        self,
+        graph_walk: str,
+        engine_inputs: ModelInputsFromEngine,
+        rows: list[NodeInputs],
+        **tensors: Any,
+    ) -> BatchedModelOutput:
+        """Encode rows sharing the same context table, query categories, and seed in one KumoTabular call."""
+        del graph_walk, engine_inputs, tensors
+        groups: dict[tuple[str, int, str], list[int]] = {}
+        for idx, inp in enumerate(rows):
+            schema = inp.kwargs["table_schema"]
+            qry_cats = json.dumps(schema.get("x_qry_categories", []), sort_keys=True)
+            ctx_key = str(inp.kwargs.get("context_key", "")) or f"__unkeyed_{idx}"
+            key = (ctx_key, int(inp.kwargs.get("seed", 0)), qry_cats)
+            groups.setdefault(key, []).append(idx)
+
+        out: torch.Tensor | None = None
+        for indices in groups.values():
+            first = rows[indices[0]]
+            ti = first.tensor_inputs
+            x_qry_num = (
+                ti["x_qry_num"]
+                if len(indices) == 1
+                else torch.cat([rows[i].tensor_inputs["x_qry_num"] for i in indices], dim=0)
+            )
+            x_qry_cat = (
+                ti["x_qry_cat"]
+                if len(indices) == 1
+                else torch.cat([rows[i].tensor_inputs["x_qry_cat"] for i in indices], dim=0)
+            )
+            verdicts = self.encoder.encode_tensors(
+                ti["x_ctx_num"],
+                ti["x_ctx_cat"],
+                ti["y_ctx_cat"],
+                x_qry_num,
+                x_qry_cat,
+                first.kwargs["table_schema"],
+                seed=int(first.kwargs.get("seed", 0)),
+            ).to(torch.bfloat16)  # [G, V, H]
+            if out is None:
+                out = verdicts.new_empty((len(rows), *verdicts.shape[1:]))
+            for pos, row_idx in enumerate(indices):
+                out[row_idx] = verdicts[pos]
+
+        assert out is not None
+        return BatchedModelOutput(row_outputs={"verdict_embeds": out})
 
     def forward(
         self,
         graph_walk: str,
         engine_inputs: ModelInputsFromEngine,
-        x_ctx_num: torch.Tensor,
-        x_ctx_cat: torch.Tensor,
-        y_ctx_cat: torch.Tensor,
-        x_qry_num: torch.Tensor,
-        x_qry_cat: torch.Tensor,
-        table_schema: Mapping[str, Any],
-        seed: int = 0,
+        rows: list[NodeInputs],
         **tensors: Any,
     ) -> NameToTensorList:
-        del graph_walk, engine_inputs, tensors
-        verdicts = self.encoder.encode_tensors(
-            x_ctx_num,
-            x_ctx_cat,
-            y_ctx_cat,
-            x_qry_num,
-            x_qry_cat,
-            table_schema,
-            seed=seed,
-        )  # [1, V, H]
-        return {"verdict_embeds": [verdicts[0].to(torch.bfloat16)]}
+        out = self.forward_batched(graph_walk, engine_inputs, rows=rows, **tensors)
+        assert out.row_outputs is not None
+        return {"verdict_embeds": [out.row_outputs["verdict_embeds"][0]]}
 
 
 class TLPLMSubmodule(ARNodeSubmodule):
@@ -128,13 +169,11 @@ class TLPLMSubmodule(ARNodeSubmodule):
         option_ids: list[int],
         *,
         max_batch_size: int = DEFAULT_MAX_BATCH_SIZE,
-        max_batch_tokens: int = DEFAULT_MAX_BATCH_TOKENS,
     ) -> None:
         super().__init__()
         self.model = model
         self.config = config
         self._max_batch_size = int(max_batch_size)
-        self._max_batch_tokens = int(max_batch_tokens)
         self._option_ids_list = list(option_ids)
         self._option_ids: torch.Tensor = torch.tensor(
             self._option_ids_list, dtype=torch.long, device=model.embed_tokens.weight.device,
@@ -156,11 +195,22 @@ class TLPLMSubmodule(ARNodeSubmodule):
         return self._max_batch_size
 
     def can_batch(self, batch, model_inputs: list[NodeInputs]) -> bool:
-        if not model_inputs or batch.graph_walk not in (PREDICT_ENCODED, PREDICT, PREFILL_PREFIX):
-            return False
-        if len(model_inputs) == 1:
-            return True
-        return sum(getattr(inp, "input_seq_len", 0) for inp in model_inputs) <= self._max_batch_tokens
+        return bool(model_inputs) and batch.graph_walk in (PREDICT_ENCODED, PREDICT, PREFILL_PREFIX)
+
+    def get_input_sequence_len(
+        self,
+        graph_walk: str,
+        fwd_info: CurrentForwardPassInfo,
+        inputs: NameToTensorList,
+        **kwargs: Any,
+    ) -> InputSeqLenInfo | None:
+        del fwd_info, kwargs
+        if graph_walk not in (PREDICT_ENCODED, PREDICT, PREFILL_PREFIX):
+            return None
+        parts = inputs.get("text_inputs")
+        if not parts:
+            return None
+        return InputSeqLenInfo(sum(int(t.numel()) for t in parts))
 
     def prepare_inputs(
         self,
@@ -226,7 +276,7 @@ class TLPLMSubmodule(ARNodeSubmodule):
             segments=segments,
             state={
                 KV_CACHE: ArrayStep(),
-                MAMBA_STATE: ArrayStep(snapshot_end=(graph_walk == PREFILL_PREFIX)),
+                MAMBA_STATE: ArrayStep(),
             },
         )
 

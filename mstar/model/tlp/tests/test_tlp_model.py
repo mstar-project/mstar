@@ -14,7 +14,7 @@ import yaml
 from safetensors.torch import save_file
 
 from mstar.engine.precision import NodePrecision, materialize
-from mstar.model.submodule_base import ARNodeInputs
+from mstar.model.submodule_base import ARNodeInputs, NodeInputs
 from mstar.model.tlp.components.nemotron_h import TLPNemotronHLM
 from mstar.model.tlp.config import (
     ENCODER_NODE,
@@ -37,7 +37,7 @@ from mstar.model.tlp.prompt import (
     format_number,
     render_rows,
 )
-from mstar.model.tlp.submodules import TLPLMSubmodule
+from mstar.model.tlp.submodules import TLPEncoderSubmodule, TLPLMSubmodule
 from mstar.model.tlp.tlp_model import TLPModel
 
 
@@ -66,13 +66,11 @@ def _make_stub_model(
     *,
     enable_encoder: bool = True,
     max_batch_size: int = 128,
-    max_batch_tokens: int = 32768,
 ) -> TLPModel:
     model = object.__new__(TLPModel)
     model.config = cfg or _tiny_config()
     model.enable_encoder = enable_encoder
     model.max_batch_size = max_batch_size
-    model.max_batch_tokens = max_batch_tokens
     model.model_path_hf = "local-stub"
     model.cache_dir = None
     model.revision = None
@@ -181,7 +179,7 @@ def test_prefix_boundary_and_kv_layout():
     assert layout.spans[0].length == len(prefix) and layout.spans[0].kind == "ids"
     assert layout.spans[1].length == len(suffix) and layout.spans[1].kind == "rows"
 
-    # PREFILL_PREFIX sends the exact prefix with no dummy trailing token (snapshot_end handles page boundaries).
+    # PREFILL_PREFIX sends the exact prefix tokens with no dummy trailing token.
     out = model.process_prompt(None, ["text"], ["text"], mode=PREFILL_PREFIX, input_ids=prefix)
     assert len(out.new_input_tensors["text_inputs"]) == 1
     assert out.new_input_tensors["text_inputs"][0].tolist() == prefix
@@ -249,17 +247,20 @@ def test_predict_and_predict_encoded_input_validation():
     with pytest.raises(ValueError, match="elements, expected"):
         model.process_prompt(None, ["text"], ["text"], input_ids=valid_ids, verdict_embeds=[[1.0, 2.0]])
 
-    # Invalid num_options / classes bounds.
+    # Invalid num_options / classes bounds and missing-both / mismatch checks.
+    with pytest.raises(ValueError, match="requires num_options or classes"):
+        model.process_prompt(None, ["text"], ["text"], input_ids=valid_ids, verdict_embeds=verdicts)
     for bad_opts in (0, -1, cfg.max_classes + 1):
         with pytest.raises(ValueError, match="num_options"):
             model.process_prompt(
                 None, ["text"], ["text"], input_ids=valid_ids, verdict_embeds=verdicts, num_options=bad_opts,
             )
-    with pytest.raises(ValueError, match="exceeds len\\(classes\\)"):
-        model.process_prompt(
-            None, ["text"], ["text"],
-            input_ids=valid_ids, verdict_embeds=verdicts, classes=["a", "b"], num_options=3,
-        )
+    for bad_opts in (1, 3):
+        with pytest.raises(ValueError, match="must equal len\\(classes\\)"):
+            model.process_prompt(
+                None, ["text"], ["text"],
+                input_ids=valid_ids, verdict_embeds=verdicts, classes=["a", "b"], num_options=bad_opts,
+            )
 
     # Missing row_text with table_summary.
     with pytest.raises(ValueError, match="row_text"):
@@ -320,7 +321,9 @@ def test_process_prompt_predict_encoded_and_postprocess():
 
     verdicts_fp32 = torch.randn(cfg.num_views, cfg.hidden_size, dtype=torch.float32)
     b64_fp32 = base64.b64encode(verdicts_fp32.numpy().tobytes()).decode("ascii")
-    out_fp32 = model.process_prompt(None, ["text"], ["text"], input_ids=ids, verdict_embeds_b64=b64_fp32)
+    out_fp32 = model.process_prompt(
+        None, ["text"], ["text"], input_ids=ids, verdict_embeds_b64=b64_fp32, num_options=cfg.max_classes,
+    )
     torch.testing.assert_close(out_fp32.new_input_tensors["verdict_embeds"][0], verdicts_fp32.to(torch.bfloat16))
 
     # Postprocess slices [:num_options] and returns normalized probabilities + logprobs.
@@ -343,15 +346,23 @@ def test_walk_plan_and_graph_structure():
     assert set(walks.keys()) == {PREDICT_ENCODED, PREDICT, PREFILL_PREFIX}
     assert full_model.walk_plan("p", ["text"], ["text"], {}, {"mode": PREFILL_PREFIX})[0].walk == PREFILL_PREFIX
     step = full_model.walk_plan(
-        "p", ["text"], ["text"], {"x_ctx_num": []}, {"table_schema": {"target": "y"}, "seed": 7},
+        "p", ["text"], ["text"], {"x_ctx_num": []}, {"table_schema": {"target": "y"}, "context_key": "abc", "seed": 7},
     )[0]
     assert step.walk == PREDICT
-    assert step.step_metadata == {"table_schema": {"target": "y"}, "seed": 7}
+    assert step.step_metadata == {"table_schema": {"target": "y"}, "context_key": "abc", "seed": 7}
     assert full_model.walk_plan("p", ["text"], ["text"], {"verdict_embeds": []}, {})[0].walk == PREDICT_ENCODED
+
+    policies = full_model.get_chunking_policies()
+    assert list(policies.keys()) == [LLM_NODE]
+    assert len(policies[LLM_NODE]) == 1
+    assert policies[LLM_NODE][0].chunkable is True
+    assert policies[LLM_NODE][0].max_batch_tokens == TLPLMSubmodule.DEFAULT_MAX_BATCH_TOKENS
+    assert set(policies[LLM_NODE][0].walks) == {PREDICT_ENCODED, PREDICT, PREFILL_PREFIX}
 
     llm_only = _make_stub_model(enable_encoder=False)
     assert set(llm_only.get_graph_walk_graphs().keys()) == {PREDICT_ENCODED, PREFILL_PREFIX}
     assert set(llm_only.kv_labels()[KV_CACHE]["main"].keys.walks) == {PREDICT_ENCODED, PREFILL_PREFIX}
+    assert set(llm_only.get_chunking_policies()[LLM_NODE][0].walks) == {PREDICT_ENCODED, PREFILL_PREFIX}
 
 
 def test_nemotron_h_verdict_splicing_option_logits_and_loader(tmp_path: Path):
@@ -405,10 +416,10 @@ def test_nemotron_h_verdict_splicing_option_logits_and_loader(tmp_path: Path):
     torch.testing.assert_close(sliced, full)
 
 
-def test_submodule_split_inputs_batching_and_snapshot_end():
+def test_submodule_split_inputs_and_encoder_batching():
     cfg = _tiny_config()
     lm = TLPNemotronHLM(cfg).eval()
-    sub = TLPLMSubmodule(lm, cfg, option_ids=[10, 20, 30, 40], max_batch_size=8, max_batch_tokens=20)
+    sub = TLPLMSubmodule(lm, cfg, option_ids=[10, 20, 30, 40], max_batch_size=8)
     assert sub.max_batch_size(PREDICT_ENCODED) == 8
 
     verdicts = torch.arange(cfg.num_views * cfg.hidden_size, dtype=torch.float32).view(cfg.num_views, cfg.hidden_size)
@@ -426,14 +437,53 @@ def test_submodule_split_inputs_batching_and_snapshot_end():
 
     batch = SimpleNamespace(graph_walk=PREDICT_ENCODED)
     assert sub.can_batch(batch, [inp])
-    assert sub.can_batch(batch, [inp, inp])  # 16 tokens <= 20
-    assert not sub.can_batch(batch, [inp, inp, inp])  # 24 tokens > 20
+    seq_info = sub.get_input_sequence_len(PREDICT_ENCODED, None, {"text_inputs": [ids[:3], ids[3:]]})
+    assert seq_info is not None and seq_info.seq_len == len(ids)
 
-    # PREFILL_PREFIX declares snapshot_end=True on MAMBA_STATE; PREDICT_ENCODED leaves it False.
-    warm_step = sub.declare_step(PREFILL_PREFIX, ["r0"], [inp])
-    assert warm_step.state[MAMBA_STATE].snapshot_end is True
-    pred_step = sub.declare_step(PREDICT_ENCODED, ["r0"], [inp])
-    assert pred_step.state[MAMBA_STATE].snapshot_end is False
+    # Encoder submodule groups concurrent rows sharing (context_key, seed, x_qry_categories) into one call.
+    calls: list[tuple[int, int]] = []
+
+    class _FakeEncoder:
+        def encode_tensors(self, x_ctx_num, x_ctx_cat, y_ctx_cat, x_qry_num, x_qry_cat, schema, *, seed=0):
+            calls.append((x_qry_num.shape[0], seed))
+            return x_qry_num[:, :1].unsqueeze(-1).expand(-1, cfg.num_views, cfg.hidden_size).clone()
+
+    enc_sub = TLPEncoderSubmodule(_FakeEncoder(), cfg)
+    assert enc_sub.max_batch_size(PREDICT) == TLPEncoderSubmodule.DEFAULT_MAX_BATCH_SIZE
+
+    def _row(val: float, ctx_key: str, seed: int = 0) -> NodeInputs:
+        return NodeInputs(
+            tensor_inputs={
+                "x_ctx_num": torch.zeros(2, 1),
+                "x_ctx_cat": torch.zeros(2, 0, dtype=torch.long),
+                "y_ctx_cat": torch.tensor([0, 1], dtype=torch.long),
+                "x_qry_num": torch.tensor([[val]]),
+                "x_qry_cat": torch.zeros(1, 0, dtype=torch.long),
+            },
+            kwargs={"table_schema": {"x_qry_categories": []}, "context_key": ctx_key, "seed": seed},
+        )
+
+    rows = [_row(1.0, "tblA", 0), _row(2.0, "tblB", 0), _row(3.0, "tblA", 0), _row(4.0, "tblA", 1)]
+    out = enc_sub.forward_batched(PREDICT, None, rows=rows).row_outputs["verdict_embeds"]
+    assert out.shape == (4, cfg.num_views, cfg.hidden_size)
+    assert calls == [(2, 0), (1, 0), (1, 1)]
+    for i, expected in enumerate((1.0, 2.0, 3.0, 4.0)):
+        assert float(out[i, 0, 0]) == expected
+
+
+def test_missing_y_context_labels_are_rejected():
+    """Null / NaN labels in y_context raise ValueError naming offending rows (HTTP 400)."""
+    pytest.importorskip("pandas")
+    pytest.importorskip("sdm")
+    from mstar.model.tlp.components.tabular_data import prepare_table_request
+
+    with pytest.raises(ValueError, match="null/NaN label.*\\[1, 3\\]"):
+        prepare_table_request(
+            x_context={"a": [1.0, 2.0, 3.0, 4.0]},
+            y_context={"y": ["cat", None, "dog", float("nan")]},
+            x_query={"a": [2.5]},
+            target="y",
+        )
 
 
 @pytest.mark.parametrize(

@@ -917,7 +917,6 @@ class ArrayStep:
     host: Mapping[tuple[int, str, int], Mapping[str, object]] = EMPTY    # (row, label, layer) -> fields, at commit
     starts: Mapping[int, int] = EMPTY              # row -> the index of the start it begins from
     verify: bool = False                           # each row's adds are a verify block, which `settle` cuts
-    snapshot_end: bool = False                     # on a Value, checkpoint through the row's last full page
 
 
 @dataclass(frozen=True, kw_only=True)

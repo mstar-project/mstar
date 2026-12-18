@@ -96,7 +96,75 @@ print(text.decode())
 
 ### Pre-encoded verdicts (`tlp_llm.yaml`) {#predict-encoded}
 
-When batching `KumoTabular` externally across many query rows of the same table, warm the shared table prefix once with `mode="prefill_prefix"` and `input_ids`, then send each row with `input_ids`, `verdict_embeds_b64` (`[8, 3136]` BF16 or FP32), `num_options` and `classes`.
+When batching `KumoTabular` externally across many query rows of the same table, send pre-computed verdict embeddings directly to the `LLM` node. `verdict_embeds_b64` is a base64-encoded raw little-endian row-major tensor of shape `[8, 3136]` (8 verdict soft tokens × 3136 hidden dims): either **BF16** (`8 * 3136 * 2 = 50,176` bytes, e.g. `verdict.to(torch.bfloat16).contiguous().view(torch.uint8).numpy().tobytes()`) or **FP32** (`8 * 3136 * 4 = 100,352` bytes).
+
+Pass either pre-tokenized `input_ids` or `table_summary` + `row_text`, along with `classes` and/or `num_options`. Optionally warm the shared table prefix once with `mode="prefill_prefix"` before dispatching rows concurrently.
+
+**Python SDK**
+
+```python
+import base64, json
+import torch
+from mstar import MStarClient
+
+client = MStarClient("http://localhost:8000")
+
+table_summary = {
+    "table_description": "Flower measurements of iris plants",
+    "num_rows": 6,
+    "columns": [
+        {"name": "sepal_length", "stype": "numerical", "description": "Length in cm"},
+        {"name": "petal_length", "stype": "numerical", "description": "Length in cm"},
+        {"name": "species", "stype": "categorical", "description": "Iris species"},
+    ],
+    "target_column": "species",
+    "options": "A=setosa (33%) B=versicolor (33%) C=virginica (33%)",
+    "class_descriptions": "",
+}
+row_text = " Query row: sepal_length=5.0 (p33) petal_length=1.5 (p33)"
+
+# 1. Optional: warm the shared table prefix into KV + Mamba-2 caches once.
+client.generate(
+    text="",
+    output_modalities=("text",),
+    mode="prefill_prefix",
+    table_summary=table_summary,
+)
+
+# 2. Score a row using its [8, 3136] BF16 verdict tensor from KumoTabular + projector.
+verdict_bf16 = torch.zeros(8, 3136, dtype=torch.bfloat16)  # replace with encoder output
+verdict_b64 = base64.b64encode(
+    verdict_bf16.contiguous().view(torch.uint8).numpy().tobytes()
+).decode("ascii")
+
+reply = client.generate(
+    text="",
+    output_modalities=("text",),
+    table_summary=table_summary,
+    row_text=row_text,
+    verdict_embeds_b64=verdict_b64,
+    classes=["setosa", "versicolor", "virginica"],
+)
+print(json.loads(reply.text))
+```
+
+**curl**
+
+```bash
+VERDICT_B64=$(python3 -c 'import base64; print(base64.b64encode(bytes(8 * 3136 * 2)).decode())')
+curl -fsS http://localhost:8000/generate \
+  --form-string 'text=' \
+  --form-string output_modalities=text \
+  --form-string streaming=false \
+  --form-string "model_kwargs={\"table_summary\": {\"table_description\": \"Flower measurements of iris plants\", \"num_rows\": 6, \"columns\": [{\"name\": \"sepal_length\", \"stype\": \"numerical\", \"description\": \"\"}, {\"name\": \"species\", \"stype\": \"categorical\", \"description\": \"\"}], \"target_column\": \"species\", \"options\": \"A=setosa (50%) B=versicolor (50%)\", \"class_descriptions\": \"\"}, \"row_text\": \" Query row: sepal_length=5.0 (p50)\", \"verdict_embeds_b64\": \"${VERDICT_B64}\", \"classes\": [\"setosa\", \"versicolor\"]}" \
+  | python3 -c '
+import base64, json, sys
+
+outputs = json.load(sys.stdin)["outputs"]
+text = b"".join(base64.b64decode(chunk["data"]) for chunk in outputs["text"])
+print(text.decode())
+'
+```
 
 ## Settings and defaults {#options}
 
@@ -107,12 +175,22 @@ Request knobs:
 | `x_context`, `y_context`, `x_query`, `target` | `None` | Column-oriented dicts for the context table, target column, query row and target column name on the 2-node `predict` walk. |
 | `description`, `column_descriptions`, `class_descriptions`, `query_description` | `None` | Natural-language descriptions of the table, columns, classes and query row. |
 | `mode` | `None` | Set to `"prefill_prefix"` to warm the shared table prefix into KV and Mamba-2 caches without scoring a query row. |
-| `input_ids`, `verdict_embeds_b64` | `None` | Pre-encoded token IDs and base64-encoded `[8, 3136]` verdict tensor for `predict_encoded`. |
-| `num_options`, `classes` | `8`, `None` | Number of target classes to normalize (up to 8) and optional class labels echoed in the JSON response. |
+| `input_ids`, `table_summary`, `row_text`, `verdict_embeds_b64` | `None` | Pre-tokenized IDs (or structured `table_summary` + `row_text`) and base64-encoded `[8, 3136]` BF16/FP32 verdict tensor for `predict_encoded`. |
+| `num_options`, `classes` | required on `predict_encoded` | Number of target classes to normalize (up to 8) and optional class labels echoed in the JSON response. Provide at least one on `predict_encoded`; if both are given, `len(classes)` must equal `num_options`. |
+
+<Accordion title="Deployment knobs in model_kwargs">
+
+| Knob | Default | Effect |
+|---|---|---|
+| `enable_encoder` | `true` | Set to `false` to omit the `tabular_encoder` node and serve `LLM` only (`predict_encoded` and `prefill_prefix`), as in `tlp_llm.yaml`. |
+| `max_batch_size` | `128` | Maximum concurrent rows the `LLM` node batches per step. To change the chunked-prefill token budget (default `32768`), set `nodes.LLM.max_batch_tokens` in the deployment config. |
+
+</Accordion>
 
 ## Limits {#limits}
 
 - Native `/generate` only. No OpenAI chat adapter.
-- Classification with up to 8 classes.
+- Classification with up to 8 classes. Missing (`null`/`NaN`) labels in `y_context` are rejected with HTTP 400.
+- Only `numerical` and `categorical` feature columns are supported; `text` feature columns return HTTP 400.
 - One GPU for the LLM node. Tensor parallelism is not enabled for TLP yet.
-- Each `predict` request scores a single query row (`x_query` with 1 row); batch across rows by sending concurrent requests or using `predict_encoded`.
+- Each `predict` request scores a single query row (`x_query` with 1 row); batch across rows by sending concurrent requests (rows sharing the same context table are batched automatically in `tabular_encoder`) or using `predict_encoded`.

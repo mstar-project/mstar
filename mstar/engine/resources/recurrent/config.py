@@ -473,5 +473,3 @@ class RecurrentStep(ResourceStep):
     post_forks: tuple[tuple[str, str], ...] = ()
     # the rows the forks apply to; None is every row (as KVStep.fork_rids)
     fork_rids: frozenset | None = None
-    # checkpoint through each row's last full page rather than stopping before the last token (prefix warm)
-    snapshot_end: bool = False

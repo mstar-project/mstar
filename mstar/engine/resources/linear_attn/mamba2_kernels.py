@@ -298,9 +298,9 @@ def mamba2_scan_chunked_torch(
     cb = torch.einsum("kthn,kshn->ktsh", c_c, b_c) * L_mat                    # [K, C, C, H]
     y_diag = torch.einsum("ktsh,kshp->kthp", cb, x_c)                         # [K, C, H, P]
 
-    # Chunk-local final states (from zero initial state)
+    # Chunk-local final states (from zero initial state); scale x_c first to avoid a 5D intermediate.
     decay_to_end = torch.exp(G[:, -1:, :] - G)                                # [K, C, H]
-    chunk_states = torch.einsum("kch,kchp,kchn->khpn", decay_to_end, x_c, b_c)  # [K, H, P, N]
+    chunk_states = torch.einsum("kchp,kchn->khpn", x_c * decay_to_end.unsqueeze(-1), b_c)  # [K, H, P, N]
 
     # Inter-chunk recurrence (only K = ceil(L / 64) iterations)
     chunk_decay = torch.exp(G[:, -1, :])                                      # [K, H]
@@ -311,8 +311,9 @@ def mamba2_scan_chunked_torch(
         s = chunk_decay[k_idx].view(-1, 1, 1) * s + chunk_states[k_idx]
     prev_s = torch.stack(prev_states, dim=0)                                  # [K, H, P, N]
 
+    # Scale c_c first so torch.einsum doesn't materialize a [K, C, H, P, N] intermediate without opt_einsum.
     decay_from_start = torch.exp(G)                                           # [K, C, H]
-    y_off = torch.einsum("kch,khpn,kchn->kchp", decay_from_start, prev_s, c_c)
+    y_off = torch.einsum("khpn,kchn->kchp", prev_s, c_c * decay_from_start.unsqueeze(-1))
     y = (y_diag + y_off).reshape(n_chunks * chunk_size, num_heads, head_dim)[:seq_len]
 
     # If padded, recover exact state at token `seq_len - 1` (last real token in last chunk)
@@ -324,9 +325,8 @@ def mamba2_scan_chunked_torch(
         s = (
             torch.exp(g_last[-1]).view(-1, 1, 1) * last_prev
             + torch.einsum(
-                "rh,rhp,rhn->hpn",
-                decay_real_end,
-                x_c[-1, : real_last + 1],
+                "rhp,rhn->hpn",
+                x_c[-1, : real_last + 1] * decay_real_end.unsqueeze(-1),
                 b_c[-1, : real_last + 1],
             )
         )

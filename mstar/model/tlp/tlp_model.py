@@ -52,6 +52,7 @@ from mstar.engine.state import (
 from mstar.graph.base import GraphEdge, GraphNode, GraphSection, Sequential, TensorPointerInfo
 from mstar.graph.special_destinations import EMIT_TO_CLIENT
 from mstar.model.base import (
+    ChunkingPolicy,
     KVLabel,
     LabelLayout,
     Model,
@@ -109,7 +110,7 @@ PREPROCESS_ONLY = (
 )
 
 # Metadata keys produced only by `process_prompt` for `walk_plan` (dropped if sent by a client).
-INTERNAL_KWARGS = ("table_schema",)
+INTERNAL_KWARGS = ("table_schema", "context_key")
 
 REQUEST_KWARGS = frozenset({
     *PREPROCESS_ONLY,
@@ -143,7 +144,6 @@ class TLPModel(Model):
         revision: str | None = DEFAULT_REVISION,
         enable_encoder: bool = True,
         max_batch_size: int = TLPLMSubmodule.DEFAULT_MAX_BATCH_SIZE,
-        max_batch_tokens: int = TLPLMSubmodule.DEFAULT_MAX_BATCH_TOKENS,
         **kwargs: Any,
     ) -> None:
         del kwargs
@@ -152,7 +152,6 @@ class TLPModel(Model):
         self.revision = revision
         self.enable_encoder = bool(enable_encoder)
         self.max_batch_size = int(max_batch_size)
-        self.max_batch_tokens = int(max_batch_tokens)
         self.local_dir = self._resolve_metadata()
         self.config = TLPConfig.from_dir(self.local_dir)
         self._submodule_cache: dict[str, NodeSubmodule | None] = {}
@@ -255,6 +254,18 @@ class TLPModel(Model):
             },
         }
 
+    def get_chunking_policies(self) -> dict[str, tuple[ChunkingPolicy, ...]]:
+        walks = (PREDICT_ENCODED, PREDICT, PREFILL_PREFIX) if self.enable_encoder else (PREDICT_ENCODED, PREFILL_PREFIX)
+        return {
+            LLM_NODE: (
+                ChunkingPolicy(
+                    walks=walks,
+                    chunkable=True,
+                    max_batch_tokens=TLPLMSubmodule.DEFAULT_MAX_BATCH_TOKENS,
+                ),
+            ),
+        }
+
     def get_request_resource_configs(
         self, input_modalities: list[str], output_modalities: list[str], model_kwargs: dict,
     ) -> dict[str, Any]:
@@ -328,6 +339,7 @@ class TLPModel(Model):
                     PREDICT,
                     step_metadata={
                         "table_schema": mk["table_schema"],
+                        "context_key": mk["context_key"],
                         "seed": int(mk.get("seed", 0)),
                     },
                 )
@@ -546,6 +558,7 @@ class TLPModel(Model):
                 "num_options": len(prepared.classes),
                 "classes": prepared.classes,
                 "table_schema": prepared.schema,
+                "context_key": prepared.context_key,
             }
             if layouts.keyed_spans:
                 metadata["keyed_spans"] = layouts.keyed_spans
@@ -587,13 +600,16 @@ class TLPModel(Model):
             )
 
         classes = list(kwargs["classes"]) if kwargs.get("classes") is not None else None
-        if classes is not None and len(classes) > self.config.max_classes:
-            raise ValueError(f"classes has {len(classes)} entries, max_classes is {self.config.max_classes}")
-        num_options = int(kwargs.get("num_options", len(classes) if classes is not None else self.config.max_classes))
+        raw_num_options = kwargs.get("num_options")
+        if classes is None and raw_num_options is None:
+            raise ValueError("predict_encoded requires num_options or classes in model_kwargs")
+        if classes is not None and not (1 <= len(classes) <= self.config.max_classes):
+            raise ValueError(f"classes must have 1..{self.config.max_classes} entries, got {len(classes)}")
+        num_options = int(raw_num_options) if raw_num_options is not None else len(classes)  # type: ignore[arg-type]
         if not (1 <= num_options <= self.config.max_classes):
             raise ValueError(f"num_options must be in [1, {self.config.max_classes}], got {num_options}")
-        if classes is not None and num_options > len(classes):
-            raise ValueError(f"num_options ({num_options}) exceeds len(classes) ({len(classes)})")
+        if classes is not None and len(classes) != num_options:
+            raise ValueError(f"num_options ({num_options}) must equal len(classes) ({len(classes)})")
         layouts = state_layouts(self._kv_layout_for(ids, PREDICT_ENCODED))
         metadata = {
             "state_layout": {**layouts.state_layout, MAMBA_STATE: {"main": Layout()}},
@@ -691,7 +707,6 @@ class TLPModel(Model):
                 self.config,
                 option_ids=self._option_ids,
                 max_batch_size=self.max_batch_size,
-                max_batch_tokens=self.max_batch_tokens,
             )
 
         return None

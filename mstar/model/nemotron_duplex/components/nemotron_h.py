@@ -15,7 +15,6 @@ from mstar.model.components.nemotron_h import (
     NemotronHAttention,
     NemotronHCache,
     NemotronHMLP,
-    RMSNormGated,
     _rms_fp32,
 )
 from mstar.model.components.nemotron_h import (
@@ -24,9 +23,10 @@ from mstar.model.components.nemotron_h import (
 from mstar.model.components.nemotron_h import (
     NemotronHLLM as _SharedNemotronHLLM,
 )
+from mstar.model.components.norm import MambaRMSNormGated
 from mstar.model.nemotron_duplex.config import MAMBA_STATE, NANO_ATTN, NANO_KV, NanoConfig
 
-_RMSNormGated = RMSNormGated
+_RMSNormGated = MambaRMSNormGated
 
 
 class NemotronHBlock(_SharedNemotronHBlock):
@@ -93,13 +93,13 @@ class NemotronHForCausalLM(nn.Module):
 
 __all__ = [
     "Mamba2Mixer",
+    "MambaRMSNormGated",
     "NemotronHAttention",
     "NemotronHBlock",
     "NemotronHCache",
     "NemotronHForCausalLM",
     "NemotronHLLM",
     "NemotronHMLP",
-    "RMSNormGated",
     "_RMSNormGated",
     "_rms_fp32",
 ]

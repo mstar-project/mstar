@@ -933,7 +933,6 @@ def _tlp(name, model_kwargs, tmp_path, monkeypatch):
         config=config,
         enable_encoder=bool(model_kwargs.get("enable_encoder", True)),
         max_batch_size=int(model_kwargs.get("max_batch_size", 128)),
-        max_batch_tokens=int(model_kwargs.get("max_batch_tokens", 32768)),
         model_path_hf="local-stub",
         cache_dir=None,
         revision=None,

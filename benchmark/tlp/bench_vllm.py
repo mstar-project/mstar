@@ -39,7 +39,7 @@ def build_prompt_embeds(
     prompts = []
     for i, ids_list in enumerate(row_ids_list):
         ids = torch.tensor(ids_list, dtype=torch.long)
-        emb = embed_weight.index_select(0, ids).clone()
+        emb = embed_weight.index_select(0, ids)
         mask = ids == verdict_pad_id
         emb[mask] = verdicts_bf16[i].to(emb.dtype)
         prompts.append({"prompt_embeds": emb})
