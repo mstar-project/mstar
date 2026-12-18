@@ -512,17 +512,20 @@ def normalize_byte_patches(pixel_values: torch.Tensor, normalizer: BytePatchNorm
 
 class MediaRun(NamedTuple):
     """One placeholder's run: ``tokens`` pads, read from encoder ``output``,
-    with its ``grid`` (empty without one)."""
+    with its ``grid`` (empty without one), made from the request's attachment
+    ``source``, its ``(modality, index)``."""
 
     tokens: int
     output: str
     grid: Sequence[int] = ()
+    source: tuple[str, int] | None = None
 
 
 class MediaPads(NamedTuple):
     """A prompt with each media placeholder expanded to its tokens, and where
     each expanded run sits. The lists run in prompt order, one entry a run:
-    the columns of its ``MEDIA_LAYOUT`` (`media_layout`)."""
+    the columns of its ``MEDIA_LAYOUT`` (`media_layout`), then the attachment
+    each was made from."""
 
     ids: torch.Tensor
     # the run's first pad position in ``ids``, and its length
@@ -531,6 +534,7 @@ class MediaPads(NamedTuple):
     # the encoder output it is read from, and its grid (empty without one)
     output: list[str]
     grid: list[Sequence[int]]
+    source: Sequence[tuple[str, int] | None] = ()
 
 
 def expand_media_pads(
@@ -553,7 +557,7 @@ def expand_media_pads(
     hits = torch.isin(ids, ids.new_tensor(list(pad_runs))).nonzero().flatten() if pad_runs else ids.new_empty(0)
     seen = dict.fromkeys(pad_runs, 0)
     pieces: list[torch.Tensor] = []
-    layout = MediaPads(ids, [], [], [], [])
+    layout = MediaPads(ids, [], [], [], [], [])
     cursor = size = 0
     for i, token in zip(hits.tolist(), ids[hits].tolist(), strict=True):
         n = seen[token]
@@ -569,12 +573,13 @@ def expand_media_pads(
         if start is not None:
             pieces.append(ids.new_tensor([start]))
             size += 1
-        tokens, output, grid = pad_runs[token][n]
+        tokens, output, grid, source = pad_runs[token][n]
         tokens = int(tokens)
         layout.offset.append(size)
         layout.tokens.append(tokens)
         layout.output.append(output)
         layout.grid.append(grid)
+        layout.source.append(source)
         pieces.append(ids.new_full((tokens,), token))
         size += tokens
         if end is not None:
@@ -762,6 +767,19 @@ def media_grids(layout: Mapping, output: str) -> list[tuple[int, ...]]:
         tuple(grid) for grid, out in zip(layout.get("grid", ()), layout.get("output", ()), strict=True)
         if out == output
     ]
+
+
+def encoded_media(layout: Mapping, cached_prefix: int) -> Mapping:
+    """``layout``, a prompt's ``MEDIA_LAYOUT``, without the runs that end within its first ``cached_prefix`` tokens,
+    which the LLM's prefix cache holds: what the encoder encodes and the LLM takes rows for. A run cached in part stays,
+    whole."""
+    if not cached_prefix:
+        return layout
+    # the runs are in prompt order, so the ones left out come first
+    cached = sum(
+        offset + tokens <= cached_prefix for offset, tokens in zip(layout["offset"], layout["tokens"], strict=True)
+    )
+    return {name: column[cached:] for name, column in layout.items()}
 
 
 def media_encoders(encoders: Sequence[MediaEncoder], layout: Mapping) -> list[MediaEncoder]:

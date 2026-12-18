@@ -1062,6 +1062,7 @@ def test_talker_fields_go_with_the_request_when_the_engine_removes_it(model):
     _commit(talker, "talker_prefill", ["r"], [talker.prepare_inputs("talker_prefill", info, request)])
     engine = Engine.__new__(Engine)
     engine._loopback_steps, engine._resources, engine._submodules = {}, {}, {}
+    engine._cached_media_end = {}
     engine._runner = SimpleNamespace(remove_request=lambda rid: None)
     engine._chunking = SimpleNamespace(forget_request=lambda rid: None)
     engine._state_setup = StateSetup(host_fields=talker.progress.host_fields)

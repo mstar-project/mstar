@@ -696,9 +696,12 @@ class Speculator:
         )
         if spec_node_name != batch_N.node_name:
             partition = self.request_state.get_partition_for_node(spec_node_name)
+            # a row N ran no forward for has no output for this step to read (`thread_outputs` would drop it); N is
+            # prepared by now, since the pass waited for its admit
+            cached = pending.node_batch.cached_rids
             candidates = [
                 r for r in candidates
-                if self.admission.check_ready(
+                if r not in cached and self.admission.check_ready(
                     spec_node_name, r, self.request_state.get_fwd_info(r, partition),
                 )
             ]

@@ -387,7 +387,7 @@ _VISION = dict(
 def _qwen3_5_vision(monkeypatch) -> Qwen3_5DenseModel:
     model = _qwen3_5(**QWEN3_5["9B"])
     model.vision_config = Qwen3_5VisionConfig(**_VISION)
-    model.media = (SimpleNamespace(encoder=vision_encoder()),)
+    model.media = (SimpleNamespace(modality="image", encoder=vision_encoder()),)
     # the image processor's numbers, which `Qwen3_5DenseModel.image_processor` reads off the checkpoint
     processor = SimpleNamespace(size={"shortest_edge": 65536}, patch_size=16)
     monkeypatch.setattr(Qwen3_5DenseModel, "image_processor", processor)
@@ -1207,7 +1207,7 @@ def _muse(**overrides) -> MuseGlimmerModel:
     model = MuseGlimmerModel.__new__(MuseGlimmerModel)
     model.config = MuseGlimmerConfig(**{**_MUSE_TEXT, **overrides})
     model.vision_config = MuseGlimmerVisionConfig(**_MUSE_VISION)
-    model.media = (SimpleNamespace(encoder=vision_encoder()),)
+    model.media = (SimpleNamespace(modality="image", encoder=vision_encoder()),)
     model.sampling_defaults = {"temperature": 1.0}
     return model
 

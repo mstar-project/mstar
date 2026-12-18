@@ -41,7 +41,14 @@ from mstar.model.components.qwen3_vit import (
 )
 from mstar.model.components.sampled_token_decoder import SampledTokenDecoder
 from mstar.model.keys import MIXED
-from mstar.model.multimodal import BytePatchNormalizer, MediaEncoder, normalize_byte_patches
+from mstar.model.multimodal import (
+    MEDIA_LAYOUT,
+    BytePatchNormalizer,
+    MediaEncoder,
+    encoded_media,
+    media_grids,
+    normalize_byte_patches,
+)
 from mstar.model.qwen3_5.components.language_model import Qwen3_5ForCausalLM
 from mstar.model.qwen3_5.config import (
     GDN_STATE,
@@ -49,7 +56,13 @@ from mstar.model.qwen3_5.config import (
     Qwen3_5Config,
     Qwen3_5VisionConfig,
 )
-from mstar.model.submodule_base import ARNodeInputs, ModelInputsFromEngine, NodeInputs
+from mstar.model.submodule_base import (
+    EMPTY_INPUT_METADATA,
+    ARNodeInputs,
+    InputMetadata,
+    ModelInputsFromEngine,
+    NodeInputs,
+)
 from mstar.model.utils import warn_retired_ladder_env
 from mstar.utils.h2d import to_device_nonblocking
 from mstar.utils.knobs import compile_deterministic, ingraph_decode_rope
@@ -425,17 +438,30 @@ class VisionEncoderSubmodule(PackedBlockLoopEncoder):
         # per-column (mean, std) for byte patches; see `Qwen3_5DenseModel.pixel_normalizer`
         self._pixel_normalizer = pixel_normalizer
 
+    def cached_media_end(self, fwd_info: CurrentForwardPassInfo, cached_prefix: int) -> int:
+        layout = fwd_info.step_metadata.get(MEDIA_LAYOUT) or {}
+        cached = len(layout.get("tokens", ())) - len(encoded_media(layout, cached_prefix).get("tokens", ()))
+        return layout["offset"][cached - 1] + layout["tokens"][cached - 1] if cached else 0
+
     def prepare_inputs(
         self,
         graph_walk: str,
         fwd_info: CurrentForwardPassInfo,
         inputs: NameToTensorList,
+        input_metadata: InputMetadata = EMPTY_INPUT_METADATA,
         **kwargs: Any,
-    ) -> NodeInputs:
+    ) -> NodeInputs | None:
         device = self.get_device()
         merge = self.config.spatial_merge_size
         # a video's runs are its temporal groups, each a one-frame grid
-        grid = self.grids(fwd_info)
+        grid, pixels = self.grids(fwd_info), inputs["pixel_values"]
+        if input_metadata.cached_media_end:
+            # only a prompt whose media are all images is cached, and an image is one run and one tensor
+            layout = encoded_media(fwd_info.step_metadata[MEDIA_LAYOUT], input_metadata.cached_media_end)
+            new = media_grids(layout, self.output)
+            if not new:
+                return None
+            grid, pixels = new, pixels[len(grid) - len(new):]
         # Built here, not in the compiled forward: a `.tolist()` there breaks
         # the graph and makes h, w symints inductor cannot codegen from. And
         # built on the host: on the device, the grid upload and the
@@ -445,7 +471,7 @@ class VisionEncoderSubmodule(PackedBlockLoopEncoder):
             # what the engine leases the captured block loop's bucket by
             input_seq_len=sum(t * h * w for t, h, w in grid),
             tensor_inputs={
-                "pixel_values": torch.cat(inputs["pixel_values"], dim=0),
+                "pixel_values": torch.cat(pixels, dim=0),
                 "indices": to_device_nonblocking(indices, device),
                 "weights": to_device_nonblocking(weights, device),
                 "position_ids": to_device_nonblocking(vision_grid_position_ids(grid, merge), device),

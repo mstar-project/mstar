@@ -200,6 +200,9 @@ class InputMetadata(NamedTuple):
     # starts, the cached prefix included, and whether it ends the input. A row that runs whole starts at 0 and ends it.
     chunk_start: int = 0
     is_final_chunk: bool = True
+    # On an encoder's row and on the row that reads its output: where the last media item the encoder leaves out of the
+    # prompt ends (`NodeSubmodule.cached_media_end`). 0 when it encodes everything.
+    cached_media_end: int = 0
 
     # TODO: fold in prepare_inputs' is_final_stream_chunk kwarg once the Chatterbox work settles.
     # TODO: move step_metadata and dynamic_loop_iter_counts here off CurrentForwardPassInfo (move, don't copy).
@@ -493,6 +496,10 @@ class NodeInputs:
     # None means not cut.
     chunk_start: int = 0
     chunk_total: int | None = None
+    # Set by the engine on a whole input before it cuts it: the leading tokens the
+    # prefix cache serves. A row that places its own positions finds the counter
+    # still at its start then, since nothing moved it past them.
+    cached_prefix: int = 0
 
     @property
     def is_final_chunk(self) -> bool:
@@ -969,6 +976,14 @@ class NodeSubmodule(torch.nn.Module, ABC):
         ends and its partition reports done. On any other step it is dropped.
         Every rank sees the same chunk, so all of them decline alike.
         """
+
+    def cached_media_end(self, fwd_info: "CurrentForwardPassInfo", cached_prefix: int) -> int:
+        """For an encoder that can leave out media the node reading its output holds in its prefix cache: where the last
+        item that ends within the prompt's first ``cached_prefix`` tokens ends, or 0 when none does. The engine gives
+        it to both nodes' `prepare_inputs` (`InputMetadata.cached_media_end`): the encoder encodes only what comes
+        after, or returns None when nothing does, and the reader takes rows for that alone. Only for an encoder with
+        one reader, in a walk that prefills the whole prompt. The default encodes everything, with no lookup."""
+        return 0
 
     def split_inputs(
         self,
@@ -1563,8 +1578,9 @@ def splice_loopback_ids(ids: torch.Tensor, inputs: list[ARNodeInputs], decode: b
 
 
 class ARNodeSubmodule(NodeSubmodule):
-    # Set True on a submodule whose `split_inputs` cuts its own ``tensor_inputs``.
-    # The engine probes the prefix cache for a walk that carries them only then.
+    # Set True on a submodule whose `split_inputs` cuts its own ``tensor_inputs``
+    # and ``resource_step_info``. The engine probes the prefix cache for a walk
+    # that carries either only then.
     cuts_tensor_inputs: bool = False
 
     # Set (in ``__init__``, where the stop ids are known) by a submodule whose

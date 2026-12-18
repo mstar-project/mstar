@@ -240,6 +240,7 @@ def _ran(walk: str, inputs: dict, request_walks: dict | None = None, rebuild=fro
     infos = {rid: SimpleNamespace(step_metadata={"is_prefill": True}) for rid in inputs}
     return SimpleNamespace(
         node_name=NODE, step_context=ctx, request_ids=list(inputs), per_request_input_tensors=inputs,
+        per_request_input_metadata={},
         per_request_info=infos, cached_rids=set(), chunk_ranges={}, completion_event=None,
     )
 
@@ -499,7 +500,8 @@ def _vision_step(rids, walks: dict, **fields) -> SimpleNamespace:
     ctx = StepContext(request_ids=tuple(rids), graph_walk="mixed", slot=0, capture=False,
                       request_walks={rid: info.graph_walk for rid, info in infos.items()})
     return SimpleNamespace(node_name=NODE, request_ids=list(rids), per_request_info=infos,
-                           per_request_input_tensors=inputs, cached_rids=set(), step_context=ctx, chunk_ranges={},
+                           per_request_input_tensors=inputs, per_request_input_metadata={}, cached_rids=set(),
+                           step_context=ctx, chunk_ranges={},
                            **fields)
 
 
