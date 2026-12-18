@@ -78,8 +78,8 @@ def test_resources_and_dummy_mode():
     model = _make_model()
     assert all(model.get_submodule(n) is None for n in model.nodes)
     assert all(model.get_node_precision(n) == NodePrecision(torch.bfloat16, autocast=False) for n in model.nodes)
-    # QuantLinears keep fp32 tensor scales, so a quantized DiT keeps its build dtypes
-    assert _make_model(linear_dtype="nvfp4").get_node_precision("dit") == NodePrecision(None)
+    # the policy leaves a QuantLinear's tensors alone, so a quantized DiT takes the bf16 policy the other nodes do
+    assert _make_model(linear_dtype="nvfp4").get_node_precision("dit") == NodePrecision(torch.bfloat16, autocast=False)
 
 
 def test_process_prompt_and_validation():
