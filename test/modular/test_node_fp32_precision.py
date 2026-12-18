@@ -165,8 +165,14 @@ def test_the_compiled_forward_is_traced_under_the_node_precision(monkeypatch):
             return gm.forward
         return backend
 
+    class _Matmul(_Recorder):
+        # The backend records precision. Mutating `seen` inside the graph can
+        # make Dynamo guard on its length and retrace on the next step.
+        def forward(self, graph_walk, engine_inputs, x, **kwargs):
+            return {"y": [x @ self.weight]}
+
     real_compile = torch.compile
-    a, b = _Recorder(matmul="highest"), _Recorder()
+    a, b = _Matmul(matmul="highest"), _Matmul()
     owner = {id(a): "a", id(b): "b"}
 
     def compile_with_recording_backend(fn, **kwargs):

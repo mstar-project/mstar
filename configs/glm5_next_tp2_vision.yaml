@@ -7,7 +7,8 @@ model: "glm5_next"
 max_seq_len: 2048
 max_concurrent_requests: 64
 tp_allreduce: "flashinfer"
-tp_allreduce_max_kb: 32768
+# 2x B300, FlashInfer 0.7.6.post1 (trtllm backend): beats NCCL to 16 MiB (86 vs 92 us), NCCL from 24 MiB (104 vs 107)
+tp_allreduce_max_kb: 16384
 tp_async_sched: true
 model_kwargs:
   moe_quant_kernel: "auto"

@@ -5,11 +5,16 @@ import tomllib
 import unittest
 from pathlib import Path
 
+from packaging.requirements import Requirement
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DOCKER_DIR = REPO_ROOT / "mstar/integrations/dynamo/docker"
 DOCKERFILES = [DOCKER_DIR / "Dockerfile", DOCKER_DIR / "Dockerfile.dynamo-base"]
 PIN_ARGS = ("TORCH_INDEX", "TORCH_VERSION", "TORCHVISION_VERSION", "TORCHAUDIO_VERSION",
             "TORCHCODEC_VERSION", "FLASH_ATTN_WHEEL", "MOONCAKE_PACKAGE")
+# the extras whose models decode or encode audio or video with torchcodec
+MEDIA_EXTRAS = {"all", "asr", "bagel", "bagel_xpu", "chatterbox", "cosmos3", "cosyvoice3", "glm", "minicpm_o",
+                "qwen3_omni", "vjepa2", "vjepa2_ac"}
 # Mooncake's wheel per CUDA major; the extras name the CUDA 12 one (#480)
 MOONCAKE_WHEELS = {"12": "mooncake-transfer-engine", "13": "mooncake-transfer-engine-cuda13"}
 
@@ -19,7 +24,13 @@ def version(text):
 
 
 def build_args(path):
-    return dict(re.findall(r"^ARG (\w+)=(\S+)$", path.read_text(), re.MULTILINE))
+    return dict(re.findall(r"^ARG (\w+)=(\S*)$", path.read_text(), re.MULTILINE))
+
+
+def cuda_12_overrides(path):
+    """The build args the header comment sets for a CUDA 12 image."""
+    header = "\n".join(line for line in path.read_text().splitlines() if line.startswith("#"))
+    return dict(re.findall(r"--build-arg (\w+)=(\S+)", header))
 
 
 def mstar_install(path):
@@ -47,10 +58,6 @@ class DockerPinTests(unittest.TestCase):
         deps = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())["project"]["dependencies"]
         floor = next(d for d in deps if d.startswith("torch>="))
         self.assertGreaterEqual(version(args["TORCH_VERSION"]), version(floor.split(">=")[1].split(",")[0]))
-        torch_minor = version(args["TORCH_VERSION"])[1]
-        # torchcodec 0.N pairs with torch 2.N
-        self.assertEqual(version(args["TORCHCODEC_VERSION"])[1], torch_minor)
-        self.assertIn(f"+cu{cuda_major(args)}torch2.{torch_minor}cxx11", args["FLASH_ATTN_WHEEL"])
 
     def test_runtime_setuptools_meets_the_build_floor(self):
         # torch pulls setuptools from the torch index, whose copy is older than the build floor
@@ -61,19 +68,19 @@ class DockerPinTests(unittest.TestCase):
             self.assertIsNotNone(pin, f"{path.name}: no setuptools floor in the .[all] install")
             self.assertGreaterEqual(version(pin.group(1)), build_floor, path.name)
 
-    def test_asr_pins_the_images_torch_stack(self):
-        # torchcodec declares no torch requirement and fails to load next to another torch
-        # (0.17 on torch 2.10, 0.10 on torch 2.12), and torchaudio 2.11.0 declares no torch
-        # requirement either, so torch 2.10 took it; the extra pins all three as the images do
-        args = build_args(DOCKERFILES[0])
+    def test_torchcodec_loads_beside_this_torch(self):
+        # torchcodec declares no torch requirement, and a release before 0.12 loads only beside
+        # the torch it was built for (0.11 fails beside 2.14); 0.12 on build on torch's stable ABI
         extras = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())["project"]["optional-dependencies"]
-        asr = extras["asr"]
-        major, minor = version(args["TORCH_VERSION"])[:2]
-        self.assertIn(f"torch>={args['TORCH_VERSION']},<{major}.{minor + 1}", asr)
-        audio_major, audio_minor = version(args["TORCHAUDIO_VERSION"])[:2]
-        self.assertIn(f"torchaudio=={audio_major}.{audio_minor}.*", asr)
-        codec_minor = version(args["TORCHCODEC_VERSION"])[1]
-        self.assertIn(f"torchcodec==0.{codec_minor}.*", asr)
+        ranges = {name: req.specifier for name, deps in extras.items()
+                  for req in map(Requirement, deps) if req.name == "torchcodec"}
+        self.assertLessEqual(MEDIA_EXTRAS, ranges.keys())
+        # the floor, and the images' pins, the CUDA 12 override's included
+        checked = {"0.12.0", cuda_12_overrides(DOCKERFILES[0])["TORCHCODEC_VERSION"],
+                   *(build_args(path)["TORCHCODEC_VERSION"] for path in DOCKERFILES)}
+        for name, accepted in ranges.items():
+            self.assertNotIn("0.11.0", accepted, name)
+            self.assertEqual({v for v in checked if v not in accepted}, set(), name)
 
     def test_no_requirement_names_triton(self):
         # CUDA torch pins the Triton it was built with; a bare "triton" beside it let uv's
@@ -89,6 +96,17 @@ class DockerPinTests(unittest.TestCase):
         floors = set(pins.values())
         self.assertEqual(len(floors), 1, pins)
         self.assertRegex(floors.pop(), r"^Pillow>=\d")
+
+    def test_every_flashinfer_requirement_pins_a_direct_plan_version(self):
+        # captured attention wrappers call FlashInfer's planner directly only on the versions that
+        # call was checked against; an extra resolving another version plans each step with plan()
+        source = (REPO_ROOT / "mstar/engine/resources/attn/wrappers.py").read_text()
+        checked = re.search(r"^DIRECT_PLAN_FLASHINFER_VERSIONS = frozenset\(\{(.*)\}\)$", source, re.MULTILINE)
+        allowed = {f"flashinfer-python=={v}" for v in re.findall(r'"([^"]+)"', checked.group(1))}
+        extras = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())["project"]["optional-dependencies"]
+        pins = {name: d for name, deps in extras.items() for d in deps if re.match(r"flashinfer-python\b", d)}
+        self.assertTrue(pins)
+        self.assertEqual({name: d for name, d in pins.items() if d not in allowed}, {})
 
     def test_alias_packages_share_the_setuptools_build_floor(self):
         def floor(path):
@@ -128,12 +146,10 @@ class DockerPinTests(unittest.TestCase):
             self.assertIn(package, apt.split())
 
     def test_the_cuda_12_override_names_every_cuda_dependent_arg(self):
-        header = "\n".join(line for line in DOCKERFILES[0].read_text().splitlines() if line.startswith("#"))
-        overrides = dict(re.findall(r"--build-arg (\w+)=(\S+)", header))
-        self.assertTrue(overrides["TORCH_INDEX"].endswith("/cu128"))
+        overrides = cuda_12_overrides(DOCKERFILES[0])
+        self.assertTrue(overrides["TORCH_INDEX"].endswith("/cu126"))  # torch 2.14's only CUDA 12 build
         self.assertEqual(overrides["MOONCAKE_PACKAGE"], MOONCAKE_WHEELS["12"])
         self.assertIn("CUDA_IMAGE", overrides)
-        self.assertIn("FLASH_ATTN_WHEEL", overrides)
 
 
 if __name__ == "__main__":

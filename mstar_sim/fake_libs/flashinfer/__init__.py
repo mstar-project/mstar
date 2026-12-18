@@ -2,7 +2,7 @@
 emulated GPU (``mstar_sim``) where no FlashInfer is installed.
 
 Same module layout, names and signatures as FlashInfer (0.6.18 sources,
-mstar's pinned 0.7.2 call shapes); each kernel returns its outputs' shapes
+mstar's pinned 0.7.6.post1 call shapes); each kernel returns its outputs' shapes
 and charges the simulated device once, as one fused kernel
 (``mstar_sim.clock``). What mstar references but this does not emulate
 raises ``NotImplementedError`` when called.
@@ -51,7 +51,7 @@ from .topk import TopKTieBreak, top_k_page_table_transform
 # The emulator's planner version: _paged.py and mla.py port its scheduler.cuh sizing.
 # The optional compatibility audit reports drift from mstar's pin. Updating this port,
 # not merely mstar's dependency, requires regenerating its golden (python -m mstar_sim.planner_golden).
-__version__ = "0.7.2"
+__version__ = "0.7.6.post1"
 
 __all__ = [
     "BatchDecodeWithPagedKVCacheWrapper",

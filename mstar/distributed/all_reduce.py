@@ -210,10 +210,16 @@ class MultimemAllReduce(SymmMemAllReduce):
             out.copy_(buf)
 
 
+# the widest row FlashInfer's MNNVL one-shot all-reduce takes: 8 CTAs x 1024 threads x 16 bytes
+MNNVL_MAX_ROW_BYTES = 8 * 1024 * 16
+
+
 class FlashInferAllReduce(AllReduce):
-    """FlashInfer's one-kernel all-reduce for 2-D bf16 messages that fit its
-    workspace, NCCL for the rest. The workspace is sized in bytes, so one serves
-    any hidden size."""
+    """FlashInfer's one-kernel all-reduce for 2-D bf16 messages of up to
+    ``max_bytes``, NCCL for the rest. The workspace is sized in bytes, so one
+    serves any hidden size. FlashInfer pads that one-row workspace's two-shot
+    buffer to ``world_size`` rows, so its own fit check takes messages up to
+    ``world_size`` times ``max_bytes``: the size check here is the cap."""
 
     mode = "flashinfer"
 
@@ -221,6 +227,7 @@ class FlashInferAllReduce(AllReduce):
         from mstar.distributed.ar_fusion import create_workspace
 
         self.world_size = group.world_size
+        self.max_bytes = max_bytes
         self.ws_id = create_workspace(
             group, 1, max_bytes // 2, torch.bfloat16,
         )
@@ -234,8 +241,20 @@ class FlashInferAllReduce(AllReduce):
             not torch.compiler.is_compiling()
             and input_.dim() == 2 and input_.dtype == torch.bfloat16
             and input_.is_cuda and input_.is_contiguous()
+            # MNNVL launches a block per row, and its one-shot kernel spreads a row over at most
+            # 8 CTAs of 1024 threads, one 16-byte vector each; every rank's message has the same
+            # shape, so all of them take the same path
+            and input_.shape[0] > 0
+            and 0 < input_.shape[1] * input_.dtype.itemsize <= MNNVL_MAX_ROW_BYTES
+            and input_.shape[1] * input_.dtype.itemsize % 16 == 0
+            # the cap before FlashInfer's check, which logs a warning for each message it turns away
+            and input_.shape[0] * input_.shape[1] * input_.dtype.itemsize <= self.max_bytes
             and _WORKSPACES[self.ws_id].is_buffer_size_sufficient(self.world_size, *input_.shape, input_.dtype)
         ):
+            if input_.data_ptr() % 16:
+                # its vector loads need a 16-byte aligned start: a view that isn't goes through
+                # a copy on this rank alone, so every rank still runs the same collective
+                input_ = input_.clone()
             return allreduce_oneshot(input_, self.ws_id)
         return super().all_reduce(input_, pg)
 
