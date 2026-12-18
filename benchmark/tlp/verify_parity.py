@@ -103,8 +103,8 @@ def test_tlp_parity_with_sdm(mstar_url: str | None = None) -> None:
     import sdm
     import sdm.processing as sp
 
+    from mstar.model.tlp.components.tabular_data import extract_table_summary_and_rows
     from mstar.model.tlp.components.tabular_encoder import _captured_inputs
-    from mstar.model.tlp.prompt import build_table_summary, render_rows_from_sdm
     from mstar.model.tlp.tlp_model import TLPModel
 
     print("=== 2. Testing TLP numerical parity against sdm.models.kumo.KumoLabsTLP ===", flush=True)
@@ -158,11 +158,9 @@ def test_tlp_parity_with_sdm(mstar_url: str | None = None) -> None:
                 torch.cat(cap).view(tlp_ref.projector.num_views, -1, tlp_ref.projector.in_channels).transpose(0, 1)
             )  # [Q, 8, 3136]
 
-        classes, summary = build_table_summary(
-            x_ctx, y_ctx, max_classes=8, description=desc, column_descriptions=col_desc,
+        classes, summary, rows_text = extract_table_summary_and_rows(
+            x_ctx, y_ctx, x_qry, max_classes=8, description=desc, column_descriptions=col_desc,
         )
-        ctx_sorted = x_ctx.numerical.double().T.sort(dim=-1).values.cpu().numpy()
-        rows_text = render_rows_from_sdm(x_qry, ctx_sorted, [c["name"] for c in summary["columns"][:-1]])
 
         if mstar_url is None:
             print(f"  {name}: checked sdm reference + prompt encoding only", flush=True)
@@ -177,7 +175,7 @@ def test_tlp_parity_with_sdm(mstar_url: str | None = None) -> None:
 
         if use_prefill_prefix:
             client.generate(
-                text="tlp",
+                text="",
                 output_modalities=("text",),
                 mode="prefill_prefix",
                 input_ids=model_meta.encode_prefix_ids(summary),
@@ -187,7 +185,7 @@ def test_tlp_parity_with_sdm(mstar_url: str | None = None) -> None:
             ids = model_meta.encode_query_ids(summary, rows_text[i])
             v_bytes = verdicts[i].to(torch.bfloat16).cpu().contiguous().view(torch.uint8).numpy().tobytes()
             res = client.generate(
-                text="tlp",
+                text="",
                 output_modalities=("text",),
                 input_ids=ids,
                 verdict_embeds_b64=base64.b64encode(v_bytes).decode("ascii"),

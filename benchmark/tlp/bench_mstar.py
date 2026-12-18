@@ -27,8 +27,10 @@ import pandas as pd
 import requests
 import torch
 
+from mstar.engine.precision import NodePrecision, materialize
+from mstar.model.loader import load_weights
+from mstar.model.tlp.components.tabular_data import extract_table_summary_and_rows
 from mstar.model.tlp.components.tabular_encoder import TLPTabularEncoder
-from mstar.model.tlp.prompt import build_table_summary, render_rows_from_sdm
 from mstar.model.tlp.tlp_model import TLPModel
 
 
@@ -92,7 +94,7 @@ def run_mstar_http_batch(
     def send_one(idx: int) -> list[float]:
         v_bytes = verdicts_bf16_cpu[idx].contiguous().view(torch.uint8).numpy().tobytes()
         res = client.generate(
-            text="tlp",
+            text="",
             output_modalities=("text",),
             input_ids=row_ids_list[idx],
             verdict_embeds_b64=base64.b64encode(v_bytes).decode("ascii"),
@@ -111,7 +113,7 @@ def run_mstar_http_batch(
             # caches KV pages + Mamba-2 snapshot at the end of the shared table/column prefix
             # so ALL Q query rows hit immediately and run via `mamba2_scan_batched`.
             client.generate(
-                text="tlp",
+                text="",
                 output_modalities=("text",),
                 mode="prefill_prefix",
                 input_ids=prefix_ids,
@@ -143,13 +145,15 @@ def main() -> None:
 
     tlp_meta = TLPModel("nvidia/Kumo-Labs-Tabular-Language-Predictor")
     weights_dir = Path(tlp_meta._resolve_weights())
-    encoder = TLPTabularEncoder(
-        weights_dir,
-        out_channels=tlp_meta.config.hidden_size,
-        num_views=tlp_meta.config.num_views,
-        encoder_size=tlp_meta.config.encoder_size,
-        device=device,
-    )
+    with torch.device("meta"):
+        encoder = TLPTabularEncoder(
+            out_channels=tlp_meta.config.hidden_size,
+            num_views=tlp_meta.config.num_views,
+            encoder_size=tlp_meta.config.encoder_size,
+        )
+    encoder = materialize(encoder, NodePrecision(None), device, at="encoder")
+    load_weights(encoder, weights_dir / "tabular.safetensors", device=device)
+    encoder.requires_grad_(False).eval()
 
     sdm_model = None
     if args.run_sdm_ref:
@@ -184,9 +188,9 @@ def main() -> None:
     )
     w_xc, w_yc, w_xq = w_tab[:16].drop_columns("outcome"), w_tab[:16, "outcome"], w_tab[16:].drop_columns("outcome")
     w_v = encoder.encode(w_xc, w_yc, w_xq, seed=0).to(torch.bfloat16).cpu()
-    w_cls, w_sum = build_table_summary(w_xc, w_yc, description=w_desc, column_descriptions=w_cd)
-    w_ctx_sorted = w_xc.numerical.double().T.sort(dim=-1).values.cpu().numpy()
-    w_rows = render_rows_from_sdm(w_xq, w_ctx_sorted, [c["name"] for c in w_sum["columns"][:-1]])
+    w_cls, w_sum, w_rows = extract_table_summary_and_rows(
+        w_xc, w_yc, w_xq, description=w_desc, column_descriptions=w_cd,
+    )
     w_ids = [tlp_meta.encode_query_ids(w_sum, r) for r in w_rows]
     # Warm both B=1 and B>=2 compiled shapes before timing starts.
     run_mstar_http_batch(args.mstar_url, tlp_meta.encode_prefix_ids(w_sum), w_ids[:1], w_v[:1], w_cls, concurrency=1)
@@ -213,8 +217,6 @@ def main() -> None:
         enc_s = time.perf_counter() - t_enc0
         verdicts_cpu = verdicts.to(torch.bfloat16).cpu()
 
-        ctx_sorted = xc.numerical.double().T.sort(dim=-1).values.cpu().numpy()
-
         mstar_times = []
         last_probs = None
         last_summary = None
@@ -224,8 +226,9 @@ def main() -> None:
 
         for rep in range(args.repeats):
             desc = f"[run={idx_case}_rep={rep}] {base_desc}"
-            classes, summary = build_table_summary(xc, yc, description=desc, column_descriptions=col_desc)
-            rows_text = render_rows_from_sdm(xq, ctx_sorted, [c["name"] for c in summary["columns"][:-1]])
+            classes, summary, rows_text = extract_table_summary_and_rows(
+                xc, yc, xq, description=desc, column_descriptions=col_desc,
+            )
             prefix_ids = tlp_meta.encode_prefix_ids(summary)
             row_ids_list = [tlp_meta.encode_query_ids(summary, r) for r in rows_text]
 

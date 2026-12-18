@@ -232,6 +232,74 @@ def test_multi_row_x_query_is_rejected(monkeypatch):
         )
 
 
+def test_predict_and_predict_encoded_input_validation():
+    """Malformed client kwargs raise ValueError (HTTP 400) rather than KeyError/RuntimeError."""
+    cfg = _tiny_config()
+    model = _make_stub_model(cfg)
+    verdicts = torch.zeros(cfg.num_views, cfg.hidden_size, dtype=torch.bfloat16)
+    valid_ids = [1, *cfg.table_token_ids, *cfg.column_token_ids, *[cfg.verdict_pad_id] * cfg.num_views, 6]
+
+    # Mismatched verdict_pad_id count vs verdict_embeds rows.
+    with pytest.raises(ValueError, match="verdict_pad_id tokens"):
+        model.process_prompt(None, ["text"], ["text"], input_ids=[1, 2, 3], verdict_embeds=verdicts)
+
+    # Bad base64 and wrong verdict_embeds shape.
+    with pytest.raises(ValueError, match="Invalid verdict_embeds_b64"):
+        model.process_prompt(None, ["text"], ["text"], input_ids=valid_ids, verdict_embeds_b64="!!!not-b64!!!")
+    with pytest.raises(ValueError, match="elements, expected"):
+        model.process_prompt(None, ["text"], ["text"], input_ids=valid_ids, verdict_embeds=[[1.0, 2.0]])
+
+    # Invalid num_options / classes bounds.
+    for bad_opts in (0, -1, cfg.max_classes + 1):
+        with pytest.raises(ValueError, match="num_options"):
+            model.process_prompt(
+                None, ["text"], ["text"], input_ids=valid_ids, verdict_embeds=verdicts, num_options=bad_opts,
+            )
+    with pytest.raises(ValueError, match="exceeds len\\(classes\\)"):
+        model.process_prompt(
+            None, ["text"], ["text"],
+            input_ids=valid_ids, verdict_embeds=verdicts, classes=["a", "b"], num_options=3,
+        )
+
+    # Missing row_text with table_summary.
+    with pytest.raises(ValueError, match="row_text"):
+        model.process_prompt(None, ["text"], ["text"], table_summary={}, verdict_embeds=verdicts)
+
+    # Missing required kwargs on predict walk.
+    with pytest.raises(ValueError, match="missing required model_kwargs"):
+        model.process_prompt(None, ["text"], ["text"], x_context={"a": [1.0]})
+
+    # Raw table predict rejected when enable_encoder=False.
+    llm_only = _make_stub_model(cfg, enable_encoder=False)
+    with pytest.raises(ValueError, match="enable_encoder=True"):
+        llm_only.process_prompt(
+            None, ["text"], ["text"],
+            x_context={"a": [1.0]}, y_context={"y": ["c0"]}, x_query={"a": [1.0]}, target="y",
+        )
+
+
+def test_categorical_only_prompt_rendering_with_missing_values():
+    """Pure-categorical tables (0 numerical columns) with missing codes render cleanly."""
+    classes, summary = build_table_summary(
+        feature_stypes={"plan": "categorical", "tier": "categorical"},
+        target="churn",
+        target_categories=["0", "1"],
+        target_codes=np.array([0, 1, 0, 0], dtype=np.int64),
+        num_rows=4,
+    )
+    assert classes == ["0", "1"]
+    rows = render_rows(
+        numerical=np.empty((1, 0), dtype=np.float64),
+        numerical_columns=[],
+        context_sorted=np.empty((0, 4), dtype=np.float64),
+        categorical_codes=np.array([[1, -1]], dtype=np.int64),
+        categorical_columns=["plan", "tier"],
+        categorical_categories=[["basic", "pro"], ["free", "paid"]],
+        feature_columns=[c["name"] for c in summary["columns"][:-1]],
+    )
+    assert rows == [" Query row: plan=pro tier=?"]
+
+
 def test_process_prompt_predict_encoded_and_postprocess():
     cfg = _tiny_config()
     model = _make_stub_model(cfg)

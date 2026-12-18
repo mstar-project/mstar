@@ -23,6 +23,7 @@ Three walks over the graph:
 from __future__ import annotations
 
 import base64
+import binascii
 import functools
 import json
 import logging
@@ -377,9 +378,12 @@ class TLPModel(Model):
             )
 
     def _decode_verdicts(self, kwargs: dict[str, Any]) -> torch.Tensor:
+        expected_elems = self.config.num_views * self.config.hidden_size
         if "verdict_embeds_b64" in kwargs and kwargs["verdict_embeds_b64"] is not None:
-            raw = base64.b64decode(kwargs["verdict_embeds_b64"])
-            expected_elems = self.config.num_views * self.config.hidden_size
+            try:
+                raw = base64.b64decode(kwargs["verdict_embeds_b64"], validate=True)
+            except (binascii.Error, TypeError, ValueError) as exc:
+                raise ValueError(f"Invalid verdict_embeds_b64 encoding: {exc}") from exc
             if len(raw) == expected_elems * 4:
                 t = torch.from_numpy(np.frombuffer(raw, dtype=np.float32).copy()).view(
                     self.config.num_views, self.config.hidden_size,
@@ -396,7 +400,12 @@ class TLPModel(Model):
             return t
         if "verdict_embeds" in kwargs and kwargs["verdict_embeds"] is not None:
             t = torch.as_tensor(kwargs["verdict_embeds"], dtype=torch.bfloat16)
-            return t.view(self.config.num_views, self.config.hidden_size)
+            if t.numel() != expected_elems:
+                raise ValueError(
+                    f"verdict_embeds has {t.numel()} elements, expected {expected_elems} "
+                    f"([{self.config.num_views}, {self.config.hidden_size}])"
+                )
+            return t.reshape(self.config.num_views, self.config.hidden_size)
         raise ValueError("predict_encoded requires verdict_embeds or verdict_embeds_b64 in model_kwargs")
 
     def _prefix_boundary(self, ids: torch.Tensor) -> int:
@@ -504,6 +513,14 @@ class TLPModel(Model):
 
         # Mode 2: end-to-end two-node `predict` walk (raw table -> tabular_encoder -> LLM).
         if "x_context" in kwargs and kwargs["x_context"] is not None:
+            if not self.enable_encoder:
+                raise ValueError(
+                    "Raw table predict walk requires enable_encoder=True "
+                    "(serve configs/tlp.yaml or configs/tlp_disagg.yaml)"
+                )
+            missing_req = [k for k in ("y_context", "x_query", "target") if kwargs.get(k) is None]
+            if missing_req:
+                raise ValueError(f"predict walk missing required model_kwargs: {missing_req}")
             description = kwargs.get("description")
             if description is None and prompt and prompt.strip():
                 description = prompt.strip()
@@ -549,6 +566,8 @@ class TLPModel(Model):
         if "input_ids" in kwargs and kwargs["input_ids"] is not None:
             ids = torch.as_tensor(kwargs["input_ids"], dtype=torch.long).reshape(-1)
         elif "table_summary" in kwargs and kwargs["table_summary"] is not None:
+            if kwargs.get("row_text") is None:
+                raise ValueError("predict_encoded with table_summary also requires row_text")
             ids = torch.tensor(
                 self.encode_query_ids(
                     kwargs["table_summary"],
@@ -560,15 +579,28 @@ class TLPModel(Model):
         else:
             raise ValueError("predict_encoded requires input_ids or (table_summary, row_text)")
         self._validate_input_ids(ids)
+        pad_count = int((ids == self.config.verdict_pad_id).sum().item())
+        if pad_count != verdicts.shape[0]:
+            raise ValueError(
+                f"input_ids contains {pad_count} verdict_pad_id tokens, "
+                f"but verdict_embeds has {verdicts.shape[0]} rows"
+            )
 
-        num_options = int(kwargs.get("num_options", len(kwargs.get("classes") or ()) or self.config.max_classes))
+        classes = list(kwargs["classes"]) if kwargs.get("classes") is not None else None
+        if classes is not None and len(classes) > self.config.max_classes:
+            raise ValueError(f"classes has {len(classes)} entries, max_classes is {self.config.max_classes}")
+        num_options = int(kwargs.get("num_options", len(classes) if classes is not None else self.config.max_classes))
+        if not (1 <= num_options <= self.config.max_classes):
+            raise ValueError(f"num_options must be in [1, {self.config.max_classes}], got {num_options}")
+        if classes is not None and num_options > len(classes):
+            raise ValueError(f"num_options ({num_options}) exceeds len(classes) ({len(classes)})")
         layouts = state_layouts(self._kv_layout_for(ids, PREDICT_ENCODED))
         metadata = {
             "state_layout": {**layouts.state_layout, MAMBA_STATE: {"main": Layout()}},
             "num_options": num_options,
         }
-        if kwargs.get("classes") is not None:
-            metadata["classes"] = list(kwargs["classes"])
+        if classes is not None:
+            metadata["classes"] = classes
         if layouts.keyed_spans:
             metadata["keyed_spans"] = layouts.keyed_spans
         return ProcessPromptOutput(

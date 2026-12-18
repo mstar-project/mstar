@@ -100,6 +100,13 @@ def prepare_table_request(
         raise ValueError("x_context must contain at least 1 context row")
     if len(y_df) != len(ctx_df):
         raise ValueError(f"y_context length ({len(y_df)}) must match x_context length ({len(ctx_df)})")
+    if target not in y_df.columns:
+        raise ValueError(f"target column {target!r} not found in y_context columns {list(y_df.columns)}")
+    if set(qry_df.columns) != set(ctx_df.columns):
+        missing = sorted(set(ctx_df.columns) - set(qry_df.columns))
+        extra = sorted(set(qry_df.columns) - set(ctx_df.columns))
+        raise ValueError(f"x_query columns do not match x_context (missing={missing}, extra={extra})")
+    qry_df = qry_df[list(ctx_df.columns)]
 
     inferred = dict(stypes) if stypes is not None else sdm.infer_stypes(
         pd.concat([ctx_df, y_df], axis=1), overrides={target: "categorical"},
@@ -113,19 +120,14 @@ def prepare_table_request(
         )
 
     x_ctx = sdm.TableTensor.from_pandas(ctx_df, stypes=feat_stypes, device="cpu")
-    y_raw = sdm.TableTensor.from_pandas(y_df, stypes={target: "categorical"}, device="cpu")
+    y_raw = sdm.TableTensor.from_pandas(y_df[[target]], stypes={target: "categorical"}, device="cpu")
     y_ctx = sp.AlignCategories(sort_by="value").fit(y_raw).transform(y_raw)
     x_qry = sdm.TableTensor.from_pandas(qry_df, stypes=feat_stypes, device="cpu")
 
-    y_categories_list = [str(c) for c in y_ctx.categorical.categories[0].tolist()]
-    y_codes_np = y_ctx.categorical.code.squeeze(-1).cpu().numpy()
-
-    classes, summary = build_table_summary(
-        feature_stypes=feat_stypes,
-        target=target,
-        target_categories=y_categories_list,
-        target_codes=y_codes_np,
-        num_rows=int(x_ctx.size(0)),
+    classes, summary, rows_text = extract_table_summary_and_rows(
+        x_ctx,
+        y_ctx,
+        x_qry,
         max_classes=max_classes,
         description=description,
         column_descriptions=column_descriptions,
@@ -156,25 +158,6 @@ def prepare_table_request(
     )
     y_cat = y_ctx.categorical.code.to(torch.int64).contiguous()
 
-    ctx_sorted = (
-        x_ctx.numerical.double().T.sort(dim=-1).values.numpy()
-        if num_cols
-        else np.empty((0, len(ctx_df)), dtype=np.float64)
-    )
-    qry_num_np = x_qry.numerical.double().cpu().numpy() if num_cols else np.empty((1, 0), dtype=np.float64)
-    qry_cat_codes_np = qry_cat.cpu().numpy()
-    qry_cat_categories = [[str(v) for v in c.tolist()] for c in x_qry.categorical.categories] if cat_cols else []
-
-    row_text = render_rows(
-        numerical=qry_num_np,
-        numerical_columns=num_cols,
-        context_sorted=ctx_sorted,
-        categorical_codes=qry_cat_codes_np,
-        categorical_columns=cat_cols,
-        categorical_categories=qry_cat_categories,
-        feature_columns=[c["name"] for c in summary["columns"][:-1]],
-    )[0]
-
     schema = {
         "num_cols": num_cols,
         "cat_cols": cat_cols,
@@ -192,8 +175,67 @@ def prepare_table_request(
         schema=schema,
         classes=classes,
         summary=summary,
-        row_text=row_text,
+        row_text=rows_text[0],
     )
+
+
+def extract_table_summary_and_rows(
+    x_ctx,
+    y_ctx,
+    x_qry,
+    *,
+    max_classes: int = 8,
+    description: str | None = None,
+    column_descriptions: Mapping[str, str] | None = None,
+    class_descriptions: Mapping[str, str] | None = None,
+) -> tuple[list[str], dict[str, Any], list[str]]:
+    """Build TLP's table summary and rendered query rows from ``sdm.TableTensor`` inputs."""
+    target = str(y_ctx.categorical_columns[0])
+    feat_stypes = {k: str(v) for k, v in x_ctx.stypes.items()}
+    y_categories_list = [str(c) for c in y_ctx.categorical.categories[0].tolist()]
+    if not y_categories_list:
+        raise ValueError("y_context must contain at least 1 target class")
+    y_codes_np = y_ctx.categorical.code.squeeze(-1).cpu().numpy()
+
+    classes, summary = build_table_summary(
+        feature_stypes=feat_stypes,
+        target=target,
+        target_categories=y_categories_list,
+        target_codes=y_codes_np,
+        num_rows=int(x_ctx.size(0)),
+        max_classes=max_classes,
+        description=description,
+        column_descriptions=column_descriptions,
+        class_descriptions=class_descriptions,
+    )
+
+    num_cols = list(x_ctx.numerical_columns)
+    cat_cols = list(x_ctx.categorical_columns)
+    n_ctx = int(x_ctx.size(0))
+    n_qry = int(x_qry.size(0))
+    ctx_sorted = (
+        x_ctx.numerical.double().T.sort(dim=-1).values.cpu().numpy()
+        if num_cols
+        else np.empty((0, n_ctx), dtype=np.float64)
+    )
+    qry_num_np = x_qry.numerical.double().cpu().numpy() if num_cols else np.empty((n_qry, 0), dtype=np.float64)
+    qry_cat_codes_np = (
+        x_qry.categorical.code.to(torch.int64).cpu().numpy()
+        if cat_cols
+        else np.empty((n_qry, 0), dtype=np.int64)
+    )
+    qry_cat_categories = [[str(v) for v in c.tolist()] for c in x_qry.categorical.categories] if cat_cols else []
+
+    rows_text = render_rows(
+        numerical=qry_num_np,
+        numerical_columns=num_cols,
+        context_sorted=ctx_sorted,
+        categorical_codes=qry_cat_codes_np,
+        categorical_columns=cat_cols,
+        categorical_categories=qry_cat_categories,
+        feature_columns=[c["name"] for c in summary["columns"][:-1]],
+    )
+    return classes, summary, rows_text
 
 
 def reconstruct_table_tensors(
