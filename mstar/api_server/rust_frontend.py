@@ -564,7 +564,8 @@ class RustFrontendBridge:
 
     def _fanout_concurrency(self, num_items: int, plan_cap: int | None = None) -> int:
         cap = getattr(self.server, "max_concurrent_requests", None) or 64
-        active = max(1, len(self._fanout_tasks))
+        fanout_tasks = getattr(self, "_fanout_tasks", None)
+        active = max(1, len(fanout_tasks)) if fanout_tasks else 1
         limit = min(num_items, 64, cap // active)
         if plan_cap is not None:
             limit = min(limit, plan_cap)
@@ -633,8 +634,9 @@ class RustFrontendBridge:
         finally:
             for sub_rid in list(inflight):
                 self.server.abort_request(sub_rid)
-            if sub is not None:
-                self._fanout_tasks.pop(sub, None)
+            fanout_tasks = getattr(self, "_fanout_tasks", None)
+            if sub is not None and fanout_tasks is not None:
+                fanout_tasks.pop(sub, None)
 
     def _handle_fanout_error(self, rid: str, sub: int | None, exc: BaseException) -> None:
         if isinstance(exc, ValueError):
@@ -667,6 +669,8 @@ class RustFrontendBridge:
         if model is not None and model.needs_request_fanout(mk):
             task = asyncio.get_running_loop().create_task(self._run_fanout(rid, sub, msg))
             if sub is not None:
+                if not hasattr(self, "_fanout_tasks"):
+                    self._fanout_tasks = {}
                 self._fanout_tasks[sub] = task
             return
         self._submit_single(msg)
@@ -748,7 +752,8 @@ class RustFrontendBridge:
         ``outcome: "success"`` the frontend ended a reply the client has whole
         (at a stop string), which the metrics count as served."""
         sub = msg.get("sub")
-        if sub is not None and (task := self._fanout_tasks.pop(sub, None)) is not None:
+        fanout_tasks = getattr(self, "_fanout_tasks", None)
+        if sub is not None and fanout_tasks is not None and (task := fanout_tasks.pop(sub, None)) is not None:
             task.cancel()
             return
         if sub is None:
