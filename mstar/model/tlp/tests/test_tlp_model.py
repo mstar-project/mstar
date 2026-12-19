@@ -25,8 +25,6 @@ from mstar.model.tlp.config import (
     NUM_TABLE_TOKENS,
     PREDICT,
     PREDICT_ENCODED,
-    PREDICT_ENCODED_TABLE,
-    PREDICT_TABLE,
     PREFILL_PREFIX,
     TLPConfig,
 )
@@ -73,6 +71,7 @@ def _make_stub_model(
     model.config = cfg or _tiny_config()
     model.enable_encoder = enable_encoder
     model.max_batch_size = max_batch_size
+    model.max_table_rows = TLPModel.DEFAULT_MAX_TABLE_ROWS
     model.model_path_hf = "local-stub"
     model.cache_dir = None
     model.revision = None
@@ -328,8 +327,7 @@ def test_process_prompt_predict_encoded_and_postprocess():
     )
     torch.testing.assert_close(out_fp32.new_input_tensors["verdict_embeds"][0], verdicts_fp32.to(torch.bfloat16))
 
-    # Postprocess slices [:num_options] and returns normalized probabilities + logprobs.
-    # Single-row requests receive [1, max_classes] from row_outputs and must return 1D lists.
+    # Postprocess slices [:num_options] and returns normalized 1D probabilities + logprobs.
     for raw in (torch.tensor([2.0, 0.5, -1.0, 99.0]), torch.tensor([[2.0, 0.5, -1.0, 99.0]])):
         parsed = json.loads(
             model.postprocess(raw, "text", {"num_options": 3, "classes": ["a", "b", "c"]}).decode("utf-8")
@@ -340,16 +338,6 @@ def test_process_prompt_predict_encoded_and_postprocess():
         assert abs(sum(parsed["probs"]) - 1.0) < 1e-5
         assert parsed["probs"][0] > parsed["probs"][1] > parsed["probs"][2]
 
-    # Whole-table request with num_rows=1 returns 2D [1, C] lists.
-    parsed_1row_table = json.loads(
-        model.postprocess(
-            torch.tensor([[2.0, 0.5, -1.0, 99.0]]),
-            "text",
-            {"num_options": 3, "classes": ["a", "b", "c"], "num_rows": 1},
-        ).decode("utf-8")
-    )
-    assert len(parsed_1row_table["probs"]) == 1 and len(parsed_1row_table["probs"][0]) == 3
-
     prefill_reply = json.loads(model.postprocess(torch.zeros(1), "text", {"mode": PREFILL_PREFIX}).decode("utf-8"))
     assert prefill_reply == {"prefilled": True}
 
@@ -357,24 +345,14 @@ def test_process_prompt_predict_encoded_and_postprocess():
 def test_walk_plan_and_graph_structure():
     full_model = _make_stub_model(enable_encoder=True)
     walks = full_model.get_graph_walk_graphs()
-    assert set(walks.keys()) == {PREDICT_ENCODED, PREDICT_ENCODED_TABLE, PREDICT, PREDICT_TABLE, PREFILL_PREFIX}
+    assert set(walks.keys()) == {PREDICT_ENCODED, PREDICT, PREFILL_PREFIX}
     assert full_model.walk_plan("p", ["text"], ["text"], {}, {"mode": PREFILL_PREFIX})[0].walk == PREFILL_PREFIX
     step = full_model.walk_plan(
         "p", ["text"], ["text"], {"x_ctx_num": []}, {"table_schema": {"target": "y"}, "context_key": "abc", "seed": 7},
     )[0]
     assert step.walk == PREDICT
     assert step.step_metadata == {"table_schema": {"target": "y"}, "context_key": "abc", "seed": 7}
-    step_table = full_model.walk_plan(
-        "p", ["text"], ["text"], {"x_ctx_num": []},
-        {"table_schema": {"target": "y"}, "context_key": "abc", "seed": 7, "num_rows": 4},
-    )[0]
-    assert step_table.walk == PREDICT_TABLE
-    assert step_table.step_metadata == {"table_schema": {"target": "y"}, "context_key": "abc", "seed": 7}
     assert full_model.walk_plan("p", ["text"], ["text"], {"verdict_embeds": []}, {})[0].walk == PREDICT_ENCODED
-    assert (
-        full_model.walk_plan("p", ["text"], ["text"], {"verdict_embeds": []}, {"num_rows": 3})[0].walk
-        == PREDICT_ENCODED_TABLE
-    )
 
     policies = full_model.get_chunking_policies()
     assert list(policies.keys()) == [LLM_NODE]
@@ -384,7 +362,7 @@ def test_walk_plan_and_graph_structure():
     assert set(policies[LLM_NODE][0].walks) == {PREDICT_ENCODED, PREDICT, PREFILL_PREFIX}
 
     llm_only = _make_stub_model(enable_encoder=False)
-    assert set(llm_only.get_graph_walk_graphs().keys()) == {PREDICT_ENCODED, PREDICT_ENCODED_TABLE, PREFILL_PREFIX}
+    assert set(llm_only.get_graph_walk_graphs().keys()) == {PREDICT_ENCODED, PREFILL_PREFIX}
     assert set(llm_only.kv_labels()[KV_CACHE]["main"].keys.walks) == {PREDICT_ENCODED, PREFILL_PREFIX}
     assert set(llm_only.get_chunking_policies()[LLM_NODE][0].walks) == {PREDICT_ENCODED, PREFILL_PREFIX}
 
@@ -652,77 +630,11 @@ def test_deployment_configs_have_valid_structure(filename: str, expected_nodes: 
     assert bool((cfg.get("model_kwargs") or {}).get("enable_encoder", True)) is expected_encoder
 
 
-def test_whole_table_lm_matches_independent_offline_forward():
-    """forward_whole_table matches Q independent offline_forward calls across uneven suffixes and microbatches."""
-    torch.manual_seed(42)
-    cfg = _tiny_config()
-    lm = TLPNemotronHLM(cfg).eval()
-    for p in lm.parameters():
-        torch.nn.init.normal_(p, std=0.05)
-
-    option_ids = torch.tensor([10, 11, 12, 13], dtype=torch.long)
-    prefix_ids = torch.tensor([1, 5, 6, *cfg.table_token_ids, 7, 8, *cfg.column_token_ids], dtype=torch.long)
-    suffix_list = [
-        torch.tensor([20, 21, *[cfg.verdict_pad_id] * cfg.num_views, 30, 31], dtype=torch.long),
-        torch.tensor([22, 23, 24, 25, *[cfg.verdict_pad_id] * cfg.num_views, 32, 33, 34], dtype=torch.long),
-        torch.tensor([26, *[cfg.verdict_pad_id] * cfg.num_views, 35], dtype=torch.long),
-        torch.tensor([27, 28, 29, *[cfg.verdict_pad_id] * cfg.num_views, 36, 37], dtype=torch.long),
-        torch.tensor([40, 41, 42, 43, 44, *[cfg.verdict_pad_id] * cfg.num_views, 45, 46], dtype=torch.long),
-    ]
-    verdicts = torch.randn(len(suffix_list), cfg.num_views, cfg.hidden_size)
-    packed = torch.cat(suffix_list, dim=0)
-    lens = [int(s.numel()) for s in suffix_list]
-
-    # Reference: Q independent full-sequence offline forwards (prefix + suffix_q) before QKV consolidation.
-    with torch.inference_mode():
-        ref = torch.stack(
-            [
-                lm.option_logits(
-                    lm.llm.offline_forward(
-                        lm.embed_with_verdicts(torch.cat([prefix_ids, suf], dim=0), verdicts[i])
-                    )[-1:],
-                    option_ids,
-                )[0]
-                for i, suf in enumerate(suffix_list)
-            ],
-            dim=0,
-        )
-        ref_empty = torch.stack(
-            [
-                lm.option_logits(
-                    lm.llm.offline_forward(lm.embed_with_verdicts(suf, verdicts[i]))[-1:],
-                    option_ids,
-                )[0]
-                for i, suf in enumerate(suffix_list[:2])
-            ],
-            dim=0,
-        )
-        got_pre_consolidate = lm.forward_whole_table(
-            prefix_ids, packed, lens, verdicts, option_ids, max_batch_tokens=24, max_batch_size=2,
-        )
-
-    # Consolidate QKV weights as production load_from_dir does, then verify again.
-    lm.llm.consolidate_qkv_weights()
-    with torch.inference_mode():
-        got_mb = lm.forward_whole_table(
-            prefix_ids, packed, lens, verdicts, option_ids, max_batch_tokens=24, max_batch_size=2,
-        )
-        got_one = lm.forward_whole_table(
-            prefix_ids, packed, lens, verdicts, option_ids, max_batch_tokens=4096, max_batch_size=64,
-        )
-        got_empty = lm.forward_whole_table(
-            torch.empty(0, dtype=torch.long), torch.cat(suffix_list[:2], dim=0), lens[:2], verdicts[:2], option_ids,
-        )
-    torch.testing.assert_close(got_pre_consolidate, ref, atol=1e-4, rtol=1e-4)
-    torch.testing.assert_close(got_mb, ref, atol=1e-4, rtol=1e-4)
-    torch.testing.assert_close(got_one, ref, atol=1e-4, rtol=1e-4)
-    torch.testing.assert_close(got_empty, ref_empty, atol=1e-4, rtol=1e-4)
-
-
-def test_whole_table_process_prompt_submodules_and_postprocess():
-    """predict_encoded_table packs prefix + ragged suffixes, skips KV/Mamba state, and emits 2D probs."""
+def test_whole_table_fanout_encoded_plan_and_limits():
+    """plan_request_fanout splits batched predict_encoded into prefill_prefix + Q rows and enforces max_table_rows."""
     cfg = _tiny_config()
     model = _make_stub_model(cfg)
+    model.max_table_rows = 4
     pfx = [1, 2, *cfg.table_token_ids, 3, *cfg.column_token_ids]
     rows = [
         pfx + [10, *[cfg.verdict_pad_id] * cfg.num_views, 20],
@@ -732,28 +644,61 @@ def test_whole_table_process_prompt_submodules_and_postprocess():
     verdicts_bf16 = torch.randn(3, cfg.num_views, cfg.hidden_size, dtype=torch.bfloat16)
     b64 = base64.b64encode(verdicts_bf16.contiguous().view(torch.uint8).numpy().tobytes()).decode("ascii")
 
-    out = model.process_prompt(
+    assert model.needs_request_fanout({"input_ids": rows[0], "verdict_embeds_b64": b64}) is False
+    assert model.needs_request_fanout({"x_context": {"a": [1]}, "x_query": {"a": [1]}}) is False
+    assert model.needs_request_fanout({"x_context": {"a": [1]}, "x_query": {"a": [1, 2]}}) is True
+    assert model.needs_request_fanout({"input_ids": rows, "verdict_embeds_b64": b64}) is True
+    assert model.needs_request_fanout({"mode": PREFILL_PREFIX, "input_ids": rows}) is False
+
+    plan = model.plan_request_fanout(
         None, ["text"], ["text"],
-        input_ids=rows, verdict_embeds_b64=b64, classes=["a", "b", "c"],
+        {"input_ids": rows, "verdict_embeds_b64": b64, "classes": ["a", "b", "c"], "seed": 7},
     )
-    assert out.metadata["state_layout"] == {KV_CACHE: {"main": out.metadata["state_layout"][KV_CACHE]["main"]}}
-    assert out.metadata["state_layout"][KV_CACHE]["main"].spans == ()
-    assert MAMBA_STATE not in out.metadata["state_layout"]
-    assert "keyed_spans" not in out.metadata
-    assert out.metadata["num_rows"] == 3
-    assert out.metadata["num_options"] == 3
-    prefix_t, packed_t, lens_t = out.new_input_tensors["text_inputs"]
-    assert prefix_t.tolist() == pfx
-    assert lens_t.tolist() == [len(r) - len(pfx) for r in rows]
-    assert int(packed_t.numel()) == sum(lens_t.tolist())
-    assert tuple(out.new_input_tensors["verdict_embeds"][0].shape) == (3, cfg.num_views, cfg.hidden_size)
+    assert plan is not None
+    assert plan.warmup is not None
+    assert plan.warmup["model_kwargs"]["mode"] == PREFILL_PREFIX
+    assert plan.warmup["model_kwargs"]["input_ids"] == pfx
+    assert len(plan.items) == 3
+    for i, item in enumerate(plan.items):
+        mk = item["model_kwargs"]
+        assert mk["input_ids"].tolist() == rows[i]
+        assert torch.equal(mk["verdict_embeds"], verdicts_bf16[i])
+        assert mk["seed"] == 7
+        # Each item runs cleanly through standard single-row process_prompt with prefix caching.
+        out = model.process_prompt(None, ["text"], ["text"], **mk)
+        assert out.metadata["keyed_spans"][KV_CACHE]["main"] == 1
+        assert MAMBA_STATE in out.metadata["state_layout"]
+
+    # Gather merges Q single-row JSON replies into one 2D [Q, C] reply.
+    row_replies = [
+        json.dumps({"probs": [0.7, 0.2, 0.1], "logprobs": [-0.36, -1.61, -2.30], "classes": ["a", "b", "c"]}).encode()
+        for _ in range(3)
+    ]
+    merged = json.loads(plan.gather(row_replies).decode("utf-8"))
+    assert merged["classes"] == ["a", "b", "c"]
+    assert len(merged["probs"]) == 3 and merged["probs"][0] == [0.7, 0.2, 0.1]
+    assert len(merged["logprobs"]) == 3
+
+    # prefix_cache=False skips the warmup prefill_prefix sub-request.
+    plan_nocache = model.plan_request_fanout(
+        None, ["text"], ["text"],
+        {"input_ids": rows, "verdict_embeds_b64": b64, "num_options": 3, "prefix_cache": False},
+    )
+    assert plan_nocache is not None and plan_nocache.warmup is None
 
     # Mismatched prefixes across rows raise ValueError (HTTP 400).
-    bad_rows = [rows[0], [99, *rows[1][1:]]]
     with pytest.raises(ValueError, match="do not share row 0"):
-        model.process_prompt(
+        model.plan_request_fanout(
             None, ["text"], ["text"],
-            input_ids=bad_rows, verdict_embeds=verdicts_bf16[:2], num_options=3,
+            {"input_ids": [rows[0], [99, *rows[1][1:]]], "verdict_embeds": verdicts_bf16[:2], "num_options": 3},
+        )
+
+    # Exceeding max_table_rows raises ValueError (HTTP 400).
+    too_many = rows + [rows[0], rows[1]]
+    with pytest.raises(ValueError, match="exceeding max_table_rows=4"):
+        model.plan_request_fanout(
+            None, ["text"], ["text"],
+            {"input_ids": too_many, "verdict_embeds": torch.zeros(5, cfg.num_views, cfg.hidden_size), "num_options": 3},
         )
 
     # Mismatched query_description list length raises ValueError (HTTP 400).
@@ -761,28 +706,97 @@ def test_whole_table_process_prompt_submodules_and_postprocess():
         model._normalize_query_descriptions(["only one"], 3)
     assert model._normalize_query_descriptions("shared", 3) == ["shared", "shared", "shared"]
 
-    # Submodule lifecycle on PREDICT_ENCODED_TABLE: stateless (declare_step -> None), unbatched, 2D logits.
-    torch.manual_seed(7)
-    lm = TLPNemotronHLM(cfg).eval()
-    sub = TLPLMSubmodule(lm, cfg, option_ids=[10, 11, 12, 13])
-    assert sub.max_batch_size(PREDICT_ENCODED_TABLE) == 1
-    assert sub.max_batch_size(PREDICT_TABLE) == 1
-    assert sub.can_batch(SimpleNamespace(graph_walk=PREDICT_ENCODED_TABLE), [object()]) is False
-    assert sub.can_batch(SimpleNamespace(graph_walk=PREDICT_TABLE), [object()]) is False
-    assert sub.get_input_sequence_len(PREDICT_ENCODED_TABLE, None, out.new_input_tensors) is None
-    ni = sub.prepare_inputs(PREDICT_ENCODED_TABLE, None, out.new_input_tensors)
-    assert sub.declare_step(PREDICT_ENCODED_TABLE, ["r0"], [ni]) is None
-    prep = sub.preprocess(PREDICT_ENCODED_TABLE, None, [ni])
-    fwd = sub.forward(PREDICT_ENCODED_TABLE, None, **prep)
-    logits = fwd["option_logprobs"][0]
-    assert tuple(logits.shape) == (3, cfg.max_classes)
 
-    parsed = json.loads(model.postprocess(logits, "text", out.metadata).decode("utf-8"))
-    assert parsed["classes"] == ["a", "b", "c"]
-    assert len(parsed["probs"]) == 3 and all(len(row) == 3 for row in parsed["probs"])
-    assert len(parsed["logprobs"]) == 3 and all(len(row) == 3 for row in parsed["logprobs"])
-    for row in parsed["probs"]:
-        assert abs(sum(row) - 1.0) < 1e-5
+def test_rust_frontend_bridge_fanout_execution_and_abort():
+    """RustFrontendBridge._run_fanout runs warmup first, fans out items, gathers one reply, and aborts on cancel."""
+    import asyncio
+
+    from mstar.api_server.rust_frontend import RustFrontendBridge
+    from mstar.model.base import RequestFanout
+
+    order: list[str] = []
+    sent: list[dict] = []
+    aborted: list[str] = []
+
+    class _FakeServer:
+        max_concurrent_requests = 4
+
+        def __init__(self, plan_fn):
+            self.model = SimpleNamespace(plan_request_fanout=plan_fn)
+            self._submitted: dict[str, dict] = {}
+
+        def submit_request(self, *, request_id: str, **kwargs):
+            self._submitted[request_id] = kwargs
+            order.append("warmup" if "pfx" in request_id else "item")
+
+        async def collect_results(self, request_id: str):
+            mk = self._submitted[request_id]["model_kwargs"]
+            if mk.get("mode") == PREFILL_PREFIX:
+                await asyncio.sleep(0.01)
+                return [SimpleNamespace(modality="text", data=b'{"prefilled": true}')]
+            if mk.get("hang"):
+                await asyncio.sleep(10.0)
+            idx = mk["idx"]
+            payload = json.dumps({"probs": [float(idx), 1.0 - float(idx)], "logprobs": [0.0, -1.0]}).encode()
+            return [SimpleNamespace(modality="text", data=payload)]
+
+        def abort_request(self, request_id: str):
+            aborted.append(request_id)
+
+    def _make_bridge(plan_fn):
+        bridge = object.__new__(RustFrontendBridge)
+        bridge.server = _FakeServer(plan_fn)
+        bridge._fanout_tasks = {}
+        bridge._send = sent.append
+        return bridge
+
+    # 1. Normal warmup + parallel fan-out + gather.
+    def _ok_plan(prompt, in_m, out_m, mk):
+        del prompt, in_m, out_m, mk
+        return RequestFanout(
+            warmup={"text": "", "input_modalities": ["text"], "output_modalities": ["text"],
+                    "model_kwargs": {"mode": PREFILL_PREFIX}},
+            items=[
+                {"text": "", "input_modalities": ["text"], "output_modalities": ["text"],
+                 "model_kwargs": {"idx": i}}
+                for i in range(3)
+            ],
+            gather=lambda replies: json.dumps({
+                "probs": [json.loads(r)["probs"] for r in replies],
+                "classes": ["a", "b"],
+            }).encode(),
+        )
+
+    async def _run_all():
+        b1 = _make_bridge(_ok_plan)
+        await b1._run_fanout("req-1", 1, {"rid": "req-1", "sub": 1, "output_modalities": ["text"]})
+        assert order[0] == "warmup" and order.count("item") == 3
+        assert len(sent) == 2 and sent[0]["t"] == "chunk" and sent[1]["t"] == "done"
+        body = json.loads(sent[0]["data"].decode())
+        assert body["probs"] == [[0.0, 1.0], [1.0, 0.0], [2.0, -1.0]]
+
+        # 2. ValueError in plan_request_fanout refuses with HTTP 400.
+        sent.clear()
+        b2 = _make_bridge(lambda *_: (_ for _ in ()).throw(ValueError("too many rows")))
+        await b2._run_fanout("req-2", 2, {"rid": "req-2", "sub": 2, "output_modalities": ["text"]})
+        assert len(sent) == 1 and sent[0]["modality"] == "error" and sent[0]["metadata"]["status"] == 400
+
+        # 3. Client abort cancels fan-out task and aborts in-flight sub-requests.
+        aborted.clear()
+        b3 = _make_bridge(lambda *_: RequestFanout(
+            items=[{"text": "", "input_modalities": ["text"], "output_modalities": ["text"],
+                    "model_kwargs": {"hang": True, "idx": i}} for i in range(2)],
+            gather=lambda r: b"{}",
+        ))
+        task = asyncio.create_task(b3._run_fanout("req-3", 3, {"rid": "req-3", "sub": 3}))
+        b3._fanout_tasks[3] = task
+        await asyncio.sleep(0.02)
+        b3._abort({"rid": "req-3", "sub": 3})
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert len(aborted) == 2
+
+    asyncio.run(_run_all())
 
 
 def test_multi_row_align_query_categories():
@@ -813,11 +827,12 @@ def test_multi_row_align_query_categories():
     assert extra_int == [{"kind": "tensor", "dtype": "int64", "values": [10001, 15213, 94305]}]
 
 
-def test_multi_row_prepare_table_request_and_encoder_submodule():
-    """prepare_table_request handles Q > 1 rows, rejects Q = 0, and encodes all Q rows in one call."""
+def test_multi_row_prepare_table_request_and_fanout_batches_in_encoder():
+    """prepare_table_request parses Q rows once; fanned-out _PreparedRow items batch into 1 KumoTabular call."""
     pytest.importorskip("pandas")
     pytest.importorskip("sdm", minversion="0.4.0")
     from mstar.model.tlp.components.tabular_data import prepare_table_request
+    from mstar.model.tlp.tlp_model import _PreparedRow
 
     x_ctx = {"plan": ["free", "pro", "free", "pro"], "spend": [10.0, 50.0, 20.0, 80.0]}
     y_ctx = {"churn": ["yes", "no", "yes", "no"]}
@@ -836,6 +851,25 @@ def test_multi_row_prepare_table_request_and_encoder_submodule():
     assert prepared.schema["x_qry_categories"] is not None
 
     cfg = _tiny_config()
+    model = _make_stub_model(cfg)
+    model._chat_parts = ([1], "A:")
+    model._tokenize = lambda s: [10 + (ord(ch) % 20) for ch in s[:8]] or [10]
+    plan = model.plan_request_fanout(
+        "Customer churn", ["text"], ["text"],
+        {
+            "x_context": x_ctx,
+            "y_context": y_ctx,
+            "x_query": {"plan": ["free", "enterprise", "pro"], "spend": [15.0, 200.0, 65.0]},
+            "target": "churn",
+            "seed": 3,
+        },
+    )
+    assert plan is not None and plan.warmup is not None
+    assert plan.warmup["model_kwargs"]["mode"] == PREFILL_PREFIX
+    assert len(plan.items) == 3
+    assert isinstance(plan.items[0]["model_kwargs"]["_prepared_row"], _PreparedRow)
+
+    # All 3 fanned-out rows run through process_prompt and share 1 KumoTabular batch in TLPEncoderSubmodule.
     calls: list[int] = []
 
     class _FakeEncoder:
@@ -845,18 +879,21 @@ def test_multi_row_prepare_table_request_and_encoder_submodule():
             return x_qry_num[:, :1].unsqueeze(-1).expand(-1, cfg.num_views, cfg.hidden_size).clone()
 
     enc_sub = TLPEncoderSubmodule(_FakeEncoder(), cfg)
-    assert enc_sub.max_batch_size(PREDICT_TABLE) == 1
-    assert enc_sub.can_batch(SimpleNamespace(graph_walk=PREDICT_TABLE), [object()]) is False
-    ni = NodeInputs(
-        tensor_inputs={
-            "x_ctx_num": prepared.x_ctx_num,
-            "x_ctx_cat": prepared.x_ctx_cat,
-            "y_ctx_cat": prepared.y_ctx_cat,
-            "x_qry_num": prepared.x_qry_num,
-            "x_qry_cat": prepared.x_qry_cat,
-        },
-        kwargs={"table_schema": prepared.schema, "context_key": prepared.context_key, "seed": 0},
-    )
-    out = enc_sub.forward(PREDICT_TABLE, None, rows=[ni])
+    node_rows = []
+    for item in plan.items:
+        p_out = model.process_prompt(None, ["text"], ["text"], **item["model_kwargs"])
+        assert p_out.metadata["keyed_spans"][KV_CACHE]["main"] == 1
+        node_rows.append(
+            NodeInputs(
+                tensor_inputs={k: p_out.new_input_tensors[k][0]
+                               for k in ("x_ctx_num", "x_ctx_cat", "y_ctx_cat", "x_qry_num", "x_qry_cat")},
+                kwargs={
+                    "table_schema": p_out.metadata["table_schema"],
+                    "context_key": p_out.metadata["context_key"],
+                    "seed": item["model_kwargs"]["seed"],
+                },
+            )
+        )
+    out = enc_sub.forward_batched(PREDICT, None, rows=node_rows).row_outputs["verdict_embeds"]
     assert calls == [3]
-    assert tuple(out["verdict_embeds"][0].shape) == (3, cfg.num_views, cfg.hidden_size)
+    assert [float(out[i, 0, 0]) for i in range(3)] == [15.0, 200.0, 65.0]

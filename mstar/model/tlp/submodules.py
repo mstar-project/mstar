@@ -28,15 +28,10 @@ from mstar.model.tlp.config import (
     MAMBA_STATE,
     PREDICT,
     PREDICT_ENCODED,
-    PREDICT_ENCODED_TABLE,
-    PREDICT_TABLE,
     PREFILL_PREFIX,
     TLPConfig,
 )
 from mstar.utils.h2d import to_device_nonblocking
-from mstar.utils.mamba_ssm_kernels import run_eager_call
-
-_WHOLE_TABLE_WALKS = (PREDICT_TABLE, PREDICT_ENCODED_TABLE)
 
 _TABLE_TENSOR_INPUTS = (
     "x_ctx_num",
@@ -61,12 +56,12 @@ class TLPEncoderSubmodule(NodeSubmodule):
         self.config = config
 
     def max_batch_size(self, graph_walk: str) -> int:
-        if graph_walk == PREDICT_TABLE:
-            return 1
+        del graph_walk
         return self.DEFAULT_MAX_BATCH_SIZE
 
     def can_batch(self, batch, model_inputs: list[NodeInputs]) -> bool:
-        return bool(model_inputs) and batch.graph_walk == PREDICT
+        del batch
+        return bool(model_inputs)
 
     def prepare_inputs(
         self,
@@ -151,19 +146,6 @@ class TLPEncoderSubmodule(NodeSubmodule):
         rows: list[NodeInputs],
         **tensors: Any,
     ) -> NameToTensorList:
-        if graph_walk == PREDICT_TABLE:
-            first = rows[0]
-            ti = first.tensor_inputs
-            verdicts = self.encoder.encode_tensors(
-                ti["x_ctx_num"],
-                ti["x_ctx_cat"],
-                ti["y_ctx_cat"],
-                ti["x_qry_num"],
-                ti["x_qry_cat"],
-                first.kwargs["table_schema"],
-                seed=int(first.kwargs.get("seed", 0)),
-            ).to(torch.bfloat16)  # [Q, V, H]
-            return {"verdict_embeds": [verdicts]}
         out = self.forward_batched(graph_walk, engine_inputs, rows=rows, **tensors)
         assert out.row_outputs is not None
         return {"verdict_embeds": [out.row_outputs["verdict_embeds"][0]]}
@@ -210,8 +192,7 @@ class TLPLMSubmodule(ARNodeSubmodule):
         return self._option_ids
 
     def max_batch_size(self, graph_walk: str) -> int:
-        if graph_walk in _WHOLE_TABLE_WALKS:
-            return 1
+        del graph_walk
         return self._max_batch_size
 
     def can_batch(self, batch, model_inputs: list[NodeInputs]) -> bool:
@@ -240,20 +221,6 @@ class TLPLMSubmodule(ARNodeSubmodule):
         **kwargs: Any,
     ) -> ARNodeInputs:
         del fwd_info, kwargs
-        if graph_walk in _WHOLE_TABLE_WALKS:
-            prefix_ids, packed_suffix_ids, suffix_lens = inputs["text_inputs"]
-            verdicts = inputs["verdict_embeds"][0]
-            if verdicts.dim() == 2:
-                verdicts = verdicts.unsqueeze(0)
-            return ARNodeInputs(
-                input_ids=packed_suffix_ids.reshape(-1),
-                input_seq_len=int(packed_suffix_ids.numel()),
-                tensor_inputs={
-                    "prefix_ids": prefix_ids.reshape(-1),
-                    "suffix_lens": suffix_lens.reshape(-1),
-                    "verdict_embeds": verdicts,
-                },
-            )
         parts = [t.reshape(-1) for t in inputs["text_inputs"]]
         ids = torch.cat(parts, dim=0) if len(parts) > 1 else parts[0]
         tensor_inputs: dict[str, torch.Tensor] = {}
@@ -300,10 +267,8 @@ class TLPLMSubmodule(ARNodeSubmodule):
         piecewise_leases=None,
         per_request_info: Mapping[int, CurrentForwardPassInfo] | None = None,
         **kwargs: Any,
-    ) -> SubmoduleStep | None:
+    ) -> SubmoduleStep:
         del slot_lease, piecewise_leases, per_request_info, kwargs
-        if graph_walk in _WHOLE_TABLE_WALKS:
-            return None
         segments = [
             Segment(rid, "main", inp.input_seq_len)
             for rid, inp in zip(request_ids, inputs, strict=True)
@@ -322,21 +287,8 @@ class TLPLMSubmodule(ARNodeSubmodule):
         engine_inputs: ModelInputsFromEngine,
         inputs: list[ARNodeInputs],
     ) -> dict[str, Any]:
-        del engine_inputs
+        del graph_walk, engine_inputs
         device = self.model.embed_tokens.weight.device
-        if graph_walk in _WHOLE_TABLE_WALKS:
-            inp = inputs[0]
-            prefix_ids = to_device_nonblocking(inp.tensor_inputs["prefix_ids"].to(torch.long), device)
-            packed_suffix_ids = to_device_nonblocking(inp.input_ids.to(torch.long), device)
-            verdicts = inp.tensor_inputs["verdict_embeds"]
-            if verdicts.device != device:
-                verdicts = to_device_nonblocking(verdicts, device)
-            return {
-                "prefix_ids": prefix_ids,
-                "packed_suffix_ids": packed_suffix_ids,
-                "suffix_lens": inp.tensor_inputs["suffix_lens"].to(torch.long).cpu(),
-                "verdict_embeds": verdicts,
-            }
         ids = torch.cat([inp.input_ids for inp in inputs], dim=0)
         ids = to_device_nonblocking(ids.to(torch.long), device)
 
@@ -389,39 +341,12 @@ class TLPLMSubmodule(ARNodeSubmodule):
         logits = self.model.option_logits(last_hidden, option_ids)  # [B, max_classes] fp32
         return BatchedModelOutput(row_outputs={"option_logprobs": logits})
 
-    def _run_whole_table(
-        self,
-        prefix_ids: torch.Tensor,
-        packed_suffix_ids: torch.Tensor,
-        suffix_lens: torch.Tensor,
-        verdict_embeds: torch.Tensor,
-    ) -> torch.Tensor:
-        option_ids = self._get_option_ids(packed_suffix_ids.device)
-        return self.model.forward_whole_table(
-            prefix_ids,
-            packed_suffix_ids,
-            suffix_lens.tolist(),
-            verdict_embeds,
-            option_ids,
-            max_batch_tokens=self.DEFAULT_MAX_BATCH_TOKENS,
-            max_batch_size=self._max_batch_size,
-        )
-
     def forward(
         self,
         graph_walk: str,
         engine_inputs: ModelInputsFromEngine,
         **tensors: Any,
     ) -> NameToTensorList:
-        if graph_walk in _WHOLE_TABLE_WALKS:
-            logits = run_eager_call(
-                self._run_whole_table,
-                tensors["prefix_ids"],
-                tensors["packed_suffix_ids"],
-                tensors["suffix_lens"],
-                tensors["verdict_embeds"],
-            )
-            return {"option_logprobs": [logits]}
         out = self.forward_batched(graph_walk, engine_inputs, **tensors)
         assert out.row_outputs is not None
         return {"option_logprobs": [out.row_outputs["option_logprobs"][0]]}

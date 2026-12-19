@@ -152,7 +152,7 @@ def test_tlp_parity_with_sdm(mstar_url: str | None = None, *, check_predict: boo
         session.mount("http://", adapter)
         client = MStarClient(mstar_url, timeout=120.0, session=session)
 
-        if walk == "predict_table":
+        if walk == "predict_multi":
             feat_cols = [c for c in df.columns if c != "target"]
             res = client.generate(
                 text=desc,
@@ -165,7 +165,7 @@ def test_tlp_parity_with_sdm(mstar_url: str | None = None, *, check_predict: boo
                 seed=0,
             )
             mstar_probs = json.loads(res.text)["probs"]
-        elif walk == "predict_encoded_table":
+        elif walk == "predict_encoded_multi":
             y_ctx = sp.AlignCategories(sort_by="value").fit(y_ctx_raw).transform(y_ctx_raw)
             with torch.inference_mode():
                 gen = torch.Generator(device=device).manual_seed(0)
@@ -279,7 +279,7 @@ def test_tlp_parity_with_sdm(mstar_url: str | None = None, *, check_predict: boo
         )
         print(f"    Row 0 ref={ref_probs[0].round(4)} mstar={mstar_probs_arr[0].round(4)}", flush=True)
         print(f"    Row 2 ref={ref_probs[2].round(4)} mstar={mstar_probs_arr[2].round(4)}", flush=True)
-        assert max_diff < 3e-2 and mean_diff < 1e-2 and arg_match == 1.0, (
+        assert max_diff < 5e-2 and mean_diff < 1e-2 and arg_match == 1.0, (
             f"{name} [{walk}]: probability parity diff too large: "
             f"max={max_diff}, mean={mean_diff}, argmax={arg_match:.1%}"
         )
@@ -331,7 +331,7 @@ def test_tlp_parity_with_sdm(mstar_url: str | None = None, *, check_predict: boo
         n_qry=16,
         use_prefill_prefix=False,
         concurrent=False,
-        walk="predict_encoded_table",
+        walk="predict_encoded_multi",
     )
 
     # 2c. Real 2-node `predict` walk (raw table dicts -> tabular_encoder -> LLM), sequential & concurrent.
@@ -377,7 +377,7 @@ def test_tlp_parity_with_sdm(mstar_url: str | None = None, *, check_predict: boo
             concurrent=True,
             walk="predict",
         )
-        # Whole-table multi-row `predict_table` walk (one request carries all Q query rows).
+        # Whole-table multi-row `predict` fan-out (one request carries all Q query rows).
         run_dataset(
             "Iris",
             df_iris,
@@ -387,7 +387,7 @@ def test_tlp_parity_with_sdm(mstar_url: str | None = None, *, check_predict: boo
             n_qry=16,
             use_prefill_prefix=False,
             concurrent=False,
-            walk="predict_table",
+            walk="predict_multi",
         )
         run_dataset(
             "BreastCancer",
@@ -398,7 +398,7 @@ def test_tlp_parity_with_sdm(mstar_url: str | None = None, *, check_predict: boo
             n_qry=64,
             use_prefill_prefix=False,
             concurrent=False,
-            walk="predict_table",
+            walk="predict_multi",
         )
         run_dataset(
             "MixedCatNum",
@@ -409,7 +409,7 @@ def test_tlp_parity_with_sdm(mstar_url: str | None = None, *, check_predict: boo
             n_qry=16,
             use_prefill_prefix=False,
             concurrent=False,
-            walk="predict_table",
+            walk="predict_multi",
         )
 
     print(

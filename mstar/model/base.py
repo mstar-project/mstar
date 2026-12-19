@@ -270,6 +270,22 @@ class LabelLayout(NamedTuple):
         ]
 
 
+@dataclass(slots=True)
+class RequestFanout:
+    """Server-level split of one request into optional warm-up + parallel engine sub-requests.
+
+    ``warmup`` (if set) runs first through the engine (e.g. ``prefill_prefix``) so shared
+    prefix state is cached before ``items`` fan out concurrently. Each entry in ``warmup``
+    and ``items`` is a dict of ``APIServer.submit_request`` keyword arguments. ``gather``
+    combines the completed ``items`` text payloads in order into one reply body.
+    """
+
+    items: list[dict[str, Any]]
+    gather: Callable[[list[bytes]], bytes]
+    warmup: dict[str, Any] | None = None
+    max_concurrency: int | None = None
+
+
 class StateLayouts(NamedTuple):
     """What a model on the state contract returns from `process_prompt` for its paged labels."""
     state_layout: "dict[str, dict[str, Layout]]"
@@ -1114,6 +1130,22 @@ class Model(ABC):
             into the existing ``tensors`` dict via ``dict.update``.
         """
         pass
+
+    def needs_request_fanout(self, model_kwargs: Mapping[str, Any]) -> bool:
+        """Fast predicate: whether ``model_kwargs`` should be split via :meth:`plan_request_fanout`."""
+        del model_kwargs
+        return False
+
+    def plan_request_fanout(
+        self,
+        prompt: str | None,
+        input_modalities: list[str],
+        output_modalities: list[str],
+        model_kwargs: dict[str, Any],
+    ) -> RequestFanout | None:
+        """Optionally split one request into a warm-up + parallel engine sub-requests."""
+        del prompt, input_modalities, output_modalities, model_kwargs
+        return None
 
     def prompt_tokens(self, tensors: NameToTensorList, kv_layout: dict[str, dict[str, LabelLayout]]) -> int:
         """A response's ``usage.prompt_tokens``: the positions the prompt fills,
