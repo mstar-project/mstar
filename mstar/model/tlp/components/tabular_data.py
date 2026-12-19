@@ -30,13 +30,17 @@ class PreparedTable:
     x_ctx_num: Tensor   # [R_ctx, D_num] float32
     x_ctx_cat: Tensor   # [R_ctx, D_cat] int64
     y_ctx_cat: Tensor   # [R_ctx, 1] int64
-    x_qry_num: Tensor   # [1, D_num] float32
-    x_qry_cat: Tensor   # [1, D_cat] int64
+    x_qry_num: Tensor   # [Q, D_num] float32
+    x_qry_cat: Tensor   # [Q, D_cat] int64
     schema: dict[str, Any]
     context_key: str
     classes: list[str]
     summary: dict[str, Any]
-    row_text: str
+    row_texts: list[str]
+
+    @property
+    def row_text(self) -> str:
+        return self.row_texts[0]
 
 
 def _serialize_categories(categories) -> list[dict[str, Any]]:
@@ -77,31 +81,34 @@ def _align_query_categories(
     *,
     col_names: list[str] | None = None,
 ) -> tuple[Tensor, list[dict[str, Any]] | None]:
-    """Code a 1-row query's categorical columns against ``x_context``'s category vocabularies.
+    """Code a ``Q``-row query's categorical columns against ``x_context``'s category vocabularies.
 
-    When every query category value was seen in context (or is missing), returns
-    ``x_qry_categories=None`` (reusing ``x_ctx_categories``) so all rows of the same
-    table share one ``TLPEncoderSubmodule`` batch key. Unseen values are appended to
-    that column's vocabulary and return an explicit ``x_qry_categories`` list.
-    Raises ``ValueError`` (HTTP 400) if a query value's type cannot match the context
-    column's category storage (e.g. a string in an int categorical column).
+    When every query category value across all ``Q`` rows was seen in context (or is
+    missing), returns ``x_qry_categories=None`` (reusing ``x_ctx_categories``) so
+    single-row requests on the same table share one ``TLPEncoderSubmodule`` batch key.
+    Unseen values are appended in row order to that column's vocabulary and return an
+    explicit ``x_qry_categories`` list. Raises ``ValueError`` (HTTP 400) if any query
+    value's type cannot match the context column's category storage (e.g. a string in
+    an int categorical column).
     """
-    aligned_codes: list[int] = []
+    n_rows = int(raw_qry_codes.shape[0])
+    n_cols = len(ctx_cat_specs)
+    aligned = torch.full((n_rows, n_cols), -1, dtype=torch.int64)
     qry_specs: list[dict[str, Any]] = []
     has_unseen = False
 
     for j, ctx_spec in enumerate(ctx_cat_specs):
-        code = int(raw_qry_codes[0, j].item())
-        if code < 0:
-            aligned_codes.append(-1)
+        col_codes = raw_qry_codes[:, j].tolist()
+        if all(code < 0 for code in col_codes):
             qry_specs.append(ctx_spec)
             continue
+
         qry_spec = raw_qry_specs[j]
-        val = qry_spec["values"][code]
         col_label = col_names[j] if col_names is not None else f"index {j}"
+        first_valid = next(qry_spec["values"][c] for c in col_codes if c >= 0)
         if ctx_spec["kind"] != qry_spec["kind"]:
             raise ValueError(
-                f"x_query categorical column {col_label!r} has value {val!r} "
+                f"x_query categorical column {col_label!r} has value {first_valid!r} "
                 f"(kind={qry_spec['kind']}), expected {ctx_spec['kind']}"
             )
         ctx_dtype = None
@@ -110,34 +117,42 @@ def _align_query_categories(
             qry_dtype = getattr(torch, qry_spec["dtype"])
             if (ctx_dtype == torch.bool) != (qry_dtype == torch.bool):
                 raise ValueError(
-                    f"x_query categorical column {col_label!r} has value {val!r} "
+                    f"x_query categorical column {col_label!r} has value {first_valid!r} "
                     f"(dtype={qry_spec['dtype']}), expected {ctx_spec['dtype']}"
                 )
             if not ctx_dtype.is_floating_point and qry_dtype.is_floating_point:
                 raise ValueError(
-                    f"x_query categorical column {col_label!r} has non-integer value {val!r} "
+                    f"x_query categorical column {col_label!r} has non-integer value {first_valid!r} "
                     f"(dtype={qry_spec['dtype']}), expected {ctx_spec['dtype']}"
                 )
-        ctx_vals = ctx_spec["values"]
-        try:
-            pos = ctx_vals.index(val)
-            aligned_codes.append(pos)
-            qry_specs.append(ctx_spec)
-        except ValueError:
-            has_unseen = True
-            new_vals = [*ctx_vals, val]
-            if ctx_dtype is not None:
-                try:
-                    torch.tensor(new_vals, dtype=ctx_dtype)
-                except (TypeError, ValueError, RuntimeError, OverflowError) as exc:
-                    raise ValueError(
-                        f"x_query categorical column {col_label!r} value {val!r} is incompatible "
-                        f"with context dtype {ctx_spec['dtype']}"
-                    ) from exc
-            aligned_codes.append(len(ctx_vals))
-            qry_specs.append({**ctx_spec, "values": new_vals})
 
-    return torch.tensor([aligned_codes], dtype=torch.int64), (qry_specs if has_unseen else None)
+        col_vals = list(ctx_spec["values"])
+        val_to_idx = {v: idx for idx, v in enumerate(col_vals)}
+        col_unseen = False
+        for r, code in enumerate(col_codes):
+            if code < 0:
+                continue
+            val = qry_spec["values"][code]
+            pos = val_to_idx.get(val)
+            if pos is None:
+                col_unseen = True
+                has_unseen = True
+                col_vals.append(val)
+                if ctx_dtype is not None:
+                    try:
+                        torch.tensor(col_vals, dtype=ctx_dtype)
+                    except (TypeError, ValueError, RuntimeError, OverflowError) as exc:
+                        raise ValueError(
+                            f"x_query categorical column {col_label!r} value {val!r} is incompatible "
+                            f"with context dtype {ctx_spec['dtype']}"
+                        ) from exc
+                pos = len(col_vals) - 1
+                val_to_idx[val] = pos
+            aligned[r, j] = pos
+
+        qry_specs.append({**ctx_spec, "values": col_vals} if col_unseen else ctx_spec)
+
+    return aligned, (qry_specs if has_unseen else None)
 
 
 def prepare_table_request(
@@ -162,11 +177,8 @@ def prepare_table_request(
     y_df = pd.DataFrame(y_context)
     qry_df = pd.DataFrame(x_query)
 
-    if len(qry_df) != 1:
-        raise ValueError(
-            f"x_query must contain exactly 1 row for predict (got {len(qry_df)} rows). "
-            "Send one request per query row or use the predict_encoded walk with batched verdict_embeds."
-        )
+    if len(qry_df) == 0:
+        raise ValueError("x_query must contain at least 1 row")
     if len(ctx_df) == 0:
         raise ValueError("x_context must contain at least 1 context row")
     if len(y_df) != len(ctx_df):
@@ -230,7 +242,7 @@ def prepare_table_request(
     qry_num = (
         x_qry.numerical.to(torch.float32).contiguous()
         if num_cols
-        else torch.empty(1, 0, dtype=torch.float32)
+        else torch.empty(len(qry_df), 0, dtype=torch.float32)
     )
     ctx_cat = (
         x_ctx.categorical.code.to(torch.int64).contiguous()
@@ -246,7 +258,7 @@ def prepare_table_request(
             col_names=cat_cols,
         )
     else:
-        qry_cat = torch.empty(1, 0, dtype=torch.int64)
+        qry_cat = torch.empty(len(qry_df), 0, dtype=torch.int64)
         x_qry_cat_specs = None
     y_cat = y_ctx.categorical.code.to(torch.int64).contiguous()
 
@@ -284,7 +296,7 @@ def prepare_table_request(
         context_key=h.hexdigest()[:16],
         classes=classes,
         summary=summary,
-        row_text=rows_text[0],
+        row_texts=rows_text,
     )
 
 

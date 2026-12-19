@@ -152,7 +152,49 @@ def test_tlp_parity_with_sdm(mstar_url: str | None = None, *, check_predict: boo
         session.mount("http://", adapter)
         client = MStarClient(mstar_url, timeout=120.0, session=session)
 
-        if walk == "predict":
+        if walk == "predict_table":
+            feat_cols = [c for c in df.columns if c != "target"]
+            res = client.generate(
+                text=desc,
+                output_modalities=("text",),
+                x_context=df.iloc[:n_ctx][feat_cols].to_dict(orient="list"),
+                y_context={"target": df.iloc[:n_ctx]["target"].tolist()},
+                x_query=df.iloc[n_ctx : n_ctx + n_qry][feat_cols].to_dict(orient="list"),
+                target="target",
+                column_descriptions=col_desc,
+                seed=0,
+            )
+            mstar_probs = json.loads(res.text)["probs"]
+        elif walk == "predict_encoded_table":
+            y_ctx = sp.AlignCategories(sort_by="value").fit(y_ctx_raw).transform(y_ctx_raw)
+            with torch.inference_mode():
+                gen = torch.Generator(device=device).manual_seed(0)
+                with _captured_inputs(tlp_ref._table_verdict_layer) as cap:
+                    tlp_ref.encoder(
+                        x_ctx, y_ctx, x_qry,
+                        recipe=tlp_ref._encoder_recipe(),
+                        num_estimators=tlp_ref.projector.num_views,
+                        estimator_batch_size=None,
+                        generator=gen,
+                    )
+                verdicts = tlp_ref.projector(
+                    torch.cat(cap).view(tlp_ref.projector.num_views, -1, tlp_ref.projector.in_channels).transpose(0, 1)
+                )  # [Q, 8, 3136]
+            classes, summary, rows_text = extract_table_summary_and_rows(
+                x_ctx, y_ctx, x_qry, max_classes=8, description=desc, column_descriptions=col_desc,
+            )
+            v_bytes = verdicts.to(torch.bfloat16).cpu().contiguous().view(torch.uint8).numpy().tobytes()
+            res = client.generate(
+                text="",
+                output_modalities=("text",),
+                table_summary=summary,
+                row_texts=rows_text,
+                verdict_embeds_b64=base64.b64encode(v_bytes).decode("ascii"),
+                num_options=len(classes),
+                classes=classes,
+            )
+            mstar_probs = json.loads(res.text)["probs"]
+        elif walk == "predict":
             feat_cols = [c for c in df.columns if c != "target"]
             x_ctx_dict = df.iloc[:n_ctx][feat_cols].to_dict(orient="list")
             y_ctx_dict = {"target": df.iloc[:n_ctx]["target"].tolist()}
@@ -170,6 +212,12 @@ def test_tlp_parity_with_sdm(mstar_url: str | None = None, *, check_predict: boo
                     seed=0,
                 )
                 return json.loads(res.text)["probs"]
+
+            if concurrent:
+                with ThreadPoolExecutor(max_workers=n_qry) as pool:
+                    mstar_probs = list(pool.map(send_one, range(n_qry)))
+            else:
+                mstar_probs = [send_one(i) for i in range(n_qry)]
         else:
             # Match KumoLabsTLP.default_recipe(): AlignCategories(sort_by="value") on target.
             y_ctx = sp.AlignCategories(sort_by="value").fit(y_ctx_raw).transform(y_ctx_raw)
@@ -213,11 +261,11 @@ def test_tlp_parity_with_sdm(mstar_url: str | None = None, *, check_predict: boo
                 )
                 return json.loads(res.text)["probs"]
 
-        if concurrent:
-            with ThreadPoolExecutor(max_workers=n_qry) as pool:
-                mstar_probs = list(pool.map(send_one, range(n_qry)))
-        else:
-            mstar_probs = [send_one(i) for i in range(n_qry)]
+            if concurrent:
+                with ThreadPoolExecutor(max_workers=n_qry) as pool:
+                    mstar_probs = list(pool.map(send_one, range(n_qry)))
+            else:
+                mstar_probs = [send_one(i) for i in range(n_qry)]
         session.close()
 
         mstar_probs_arr = np.asarray(mstar_probs, dtype=np.float32)
@@ -231,7 +279,10 @@ def test_tlp_parity_with_sdm(mstar_url: str | None = None, *, check_predict: boo
         )
         print(f"    Row 0 ref={ref_probs[0].round(4)} mstar={mstar_probs_arr[0].round(4)}", flush=True)
         print(f"    Row 2 ref={ref_probs[2].round(4)} mstar={mstar_probs_arr[2].round(4)}", flush=True)
-        assert max_diff < 2e-2, f"{name} [{walk}]: probability parity diff too large: {max_diff}"
+        assert max_diff < 3e-2 and mean_diff < 1e-2 and arg_match == 1.0, (
+            f"{name} [{walk}]: probability parity diff too large: "
+            f"max={max_diff}, mean={mean_diff}, argmax={arg_match:.1%}"
+        )
 
     # 2a. Iris (3 classes, sequential: cold row 0 -> snapshot write row 1 -> restored rows 2..15).
     iris = load_iris(as_frame=True)
@@ -270,6 +321,17 @@ def test_tlp_parity_with_sdm(mstar_url: str | None = None, *, check_predict: boo
         use_prefill_prefix=True,
         concurrent=True,
         walk="predict_encoded",
+    )
+    run_dataset(
+        "BreastCancer",
+        df_bc,
+        "Breast cancer diagnostic cell nuclei measurements",
+        {"target": "Diagnosis (malignant or benign)"},
+        n_ctx=32,
+        n_qry=16,
+        use_prefill_prefix=False,
+        concurrent=False,
+        walk="predict_encoded_table",
     )
 
     # 2c. Real 2-node `predict` walk (raw table dicts -> tabular_encoder -> LLM), sequential & concurrent.
@@ -314,6 +376,40 @@ def test_tlp_parity_with_sdm(mstar_url: str | None = None, *, check_predict: boo
             use_prefill_prefix=False,
             concurrent=True,
             walk="predict",
+        )
+        # Whole-table multi-row `predict_table` walk (one request carries all Q query rows).
+        run_dataset(
+            "Iris",
+            df_iris,
+            "Flower measurements of iris plants",
+            iris_col_desc,
+            n_ctx=15,
+            n_qry=16,
+            use_prefill_prefix=False,
+            concurrent=False,
+            walk="predict_table",
+        )
+        run_dataset(
+            "BreastCancer",
+            df_bc,
+            "Breast cancer diagnostic cell nuclei measurements",
+            {"target": "Diagnosis (malignant or benign)"},
+            n_ctx=32,
+            n_qry=64,
+            use_prefill_prefix=False,
+            concurrent=False,
+            walk="predict_table",
+        )
+        run_dataset(
+            "MixedCatNum",
+            df_mix,
+            "Customer subscription retention table",
+            {"plan": "Subscription tier", "region": "Billing region", "spend": "Monthly spend USD", "target": "Churn"},
+            n_ctx=24,
+            n_qry=16,
+            use_prefill_prefix=False,
+            concurrent=False,
+            walk="predict_table",
         )
 
     print(

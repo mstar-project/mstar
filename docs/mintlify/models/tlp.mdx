@@ -17,12 +17,14 @@ M* bakes the 8 static soft-prompt vectors (4 table tokens and 4 column tokens) i
 <ModelGraphFigure
   nodes={[
     { name: "tabular_encoder", role: "encoder",
-      walks: [{ name: "predict" }] },
+      walks: [{ name: "predict" }, { name: "predict_table" }] },
     { name: "LLM", role: "llm", keeps: ["KV pages", "Mamba-2 states"],
       walks: [
         { name: "prefill_prefix", out: "text" },
         { name: "predict_encoded", out: "text" },
+        { name: "predict_encoded_table", out: "text" },
         { name: "predict", out: "text" },
+        { name: "predict_table", out: "text" },
       ] },
   ]}
   edges={[
@@ -47,9 +49,12 @@ The default config runs both nodes on one 80 GB GPU. Install the `tlp` extra (wh
 
 ## Send a request {#request}
 
-### Classify a table row with text context {#classify}
+### Classify one or many table rows with text context {#classify}
 
-Pass the table description in `text` (or `description`), the tabular context (`x_context`, `y_context`) and query row (`x_query`), and optional column text (`column_descriptions`). The response text is JSON with `probs`, `logprobs` and `classes`.
+Pass the table description in `text` (or `description`), the tabular context (`x_context`, `y_context`) and query rows (`x_query`), and optional column text (`column_descriptions`).
+
+- **Single query row** (`len(x_query) == 1`): runs the prefix-cached `predict` walk and returns `{"probs": [...], "logprobs": [...], "classes": [...]}`.
+- **Whole-table multi-row request** (`len(x_query) > 1`): runs the `predict_table` walk—encoding all `Q` rows in one `KumoTabular` pass, computing the shared table/column prefix once, and microbatching all `Q` suffixes over the shared prefix KV and Mamba-2 state without duplicating prefix KV. Returns `{"probs": [[...], ...], "logprobs": [[...], ...], "classes": [...]}` (shape `[Q, C]`).
 
 **Python SDK**
 
@@ -66,7 +71,7 @@ reply = client.generate(
         "petal_length": [1.4, 1.4, 4.7, 4.5, 6.0, 5.1],
     },
     y_context={"species": ["setosa", "setosa", "versicolor", "versicolor", "virginica", "virginica"]},
-    x_query={"sepal_length": [5.0], "petal_length": [1.5]},
+    x_query={"sepal_length": [5.0, 6.7], "petal_length": [1.5, 5.2]},
     target="species",
     column_descriptions={
         "sepal_length": "Length of the sepal in centimeters",
@@ -98,7 +103,7 @@ print(text.decode())
 
 When batching `KumoTabular` externally across many query rows of the same table, send pre-computed verdict embeddings directly to the `LLM` node. `verdict_embeds_b64` is a base64-encoded raw little-endian row-major tensor of shape `[8, 3136]` (8 verdict soft tokens × 3136 hidden dims): either **BF16** (`8 * 3136 * 2 = 50,176` bytes, e.g. `verdict.to(torch.bfloat16).contiguous().view(torch.uint8).numpy().tobytes()`) or **FP32** (`8 * 3136 * 4 = 100,352` bytes).
 
-Pass either pre-tokenized `input_ids` or `table_summary` + `row_text`, along with `classes` and/or `num_options`. Optionally warm the shared table prefix once with `mode="prefill_prefix"` before dispatching rows concurrently.
+Pass either pre-tokenized `input_ids` or `table_summary` + `row_text`, along with `classes` and/or `num_options`. Optionally warm the shared table prefix once with `mode="prefill_prefix"` before dispatching rows concurrently. To score an entire table of `Q` rows in one request (`predict_encoded_table`), pass `row_texts` (or a list of per-row `input_ids` sharing the table prefix) with `[Q, 8, 3136]` verdicts; the response returns 2D `[Q, C]` `probs` and `logprobs`.
 
 **Python SDK**
 
@@ -172,18 +177,18 @@ Request knobs:
 
 | Knob | Default | Effect |
 |---|---|---|
-| `x_context`, `y_context`, `x_query`, `target` | `None` | Column-oriented dicts for the context table, target column, query row and target column name on the 2-node `predict` walk. |
-| `description`, `column_descriptions`, `class_descriptions`, `query_description` | `None` | Natural-language descriptions of the table, columns, classes and query row. |
+| `x_context`, `y_context`, `x_query`, `target` | `None` | Column-oriented dicts for the context table, target column, one or more query rows (`predict` for 1 row, `predict_table` for multi-row) and target column name. |
+| `description`, `column_descriptions`, `class_descriptions`, `query_description` | `None` | Natural-language descriptions of the table, columns, classes and query row(s) (`query_description` may be a string or a list of length `Q`). |
 | `mode` | `None` | Set to `"prefill_prefix"` to warm the shared table prefix into KV and Mamba-2 caches without scoring a query row. |
-| `input_ids`, `table_summary`, `row_text`, `verdict_embeds_b64` | `None` | Pre-tokenized IDs (or structured `table_summary` + `row_text`) and base64-encoded `[8, 3136]` BF16/FP32 verdict tensor for `predict_encoded`. |
-| `num_options`, `classes` | required on `predict_encoded` | Number of target classes to normalize (up to 8) and optional class labels echoed in the JSON response. Provide at least one on `predict_encoded`; if both are given, `len(classes)` must equal `num_options`. |
+| `input_ids`, `table_summary`, `row_text`, `row_texts`, `verdict_embeds_b64` | `None` | Pre-tokenized IDs (1D for single row or list of rows for whole-table) or structured `table_summary` + `row_text`/`row_texts` and base64-encoded `[8, 3136]` (or `[Q, 8, 3136]`) BF16/FP32 verdicts for `predict_encoded` / `predict_encoded_table`. |
+| `num_options`, `classes` | required on `predict_encoded*` | Number of target classes to normalize (up to 8) and optional class labels echoed in the JSON response. Provide at least one on `predict_encoded` / `predict_encoded_table`; if both are given, `len(classes)` must equal `num_options`. |
 
 <Accordion title="Deployment knobs in model_kwargs">
 
 | Knob | Default | Effect |
 |---|---|---|
-| `enable_encoder` | `true` | Set to `false` to omit the `tabular_encoder` node and serve `LLM` only (`predict_encoded` and `prefill_prefix`), as in `tlp_llm.yaml`. |
-| `max_batch_size` | `128` | Maximum concurrent rows the `LLM` node batches per step. To change the chunked-prefill token budget (default `32768`), set `nodes.LLM.max_batch_tokens` in the deployment config. |
+| `enable_encoder` | `true` | Set to `false` to omit the `tabular_encoder` node and serve `LLM` only (`predict_encoded`, `predict_encoded_table`, and `prefill_prefix`), as in `tlp_llm.yaml`. |
+| `max_batch_size` | `128` | Maximum concurrent rows the `LLM` node batches per step (and maximum rows per suffix microbatch on whole-table requests). To change the chunked-prefill token budget (default `32768`), set `nodes.LLM.max_batch_tokens` in the deployment config. |
 
 </Accordion>
 
@@ -193,4 +198,4 @@ Request knobs:
 - Classification with up to 8 classes. Missing (`null`/`NaN`) labels in `y_context` are rejected with HTTP 400.
 - Only `numerical` and `categorical` feature columns are supported; `text` feature columns return HTTP 400.
 - One GPU for the LLM node. Tensor parallelism is not enabled for TLP yet.
-- Each `predict` request scores a single query row (`x_query` with 1 row); batch across rows by sending concurrent requests (rows sharing the same context table are batched automatically in `tabular_encoder`) or using `predict_encoded`.
+- Whole-table requests (`predict_table` / `predict_encoded_table`) share the prefix across all `Q` rows within a single request without occupying KV/Mamba prefix-cache slots across separate requests; for cross-request prefix reuse across independent single-row calls, send 1-row `predict` or `predict_encoded` requests.

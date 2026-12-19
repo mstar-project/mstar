@@ -19,9 +19,11 @@ ENCODER_NODE = "tabular_encoder"
 LLM_NODE = "LLM"
 
 # Graph walk names.
-PREDICT_ENCODED = "predict_encoded"  # LLM only (verdict_embeds provided by caller / batched encoder)
-PREDICT = "predict"                  # tabular_encoder -> LLM (end-to-end table request)
-PREFILL_PREFIX = "prefill_prefix"    # LLM prefix warm walk (optional)
+PREDICT_ENCODED = "predict_encoded"              # LLM only (single-row pre-encoded verdict_embeds)
+PREDICT_ENCODED_TABLE = "predict_encoded_table"  # LLM only (multi-row whole-table pre-encoded verdicts)
+PREDICT = "predict"                              # tabular_encoder -> LLM (single-row end-to-end table request)
+PREDICT_TABLE = "predict_table"                  # tabular_encoder -> LLM (multi-row whole-table request)
+PREFILL_PREFIX = "prefill_prefix"                # LLM prefix warm walk (optional)
 
 # Default HF repo & revision for the released checkpoint.
 DEFAULT_REPO_ID = "nvidia/Kumo-Labs-Tabular-Language-Predictor"

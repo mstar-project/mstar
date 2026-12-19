@@ -89,3 +89,48 @@ def run_triton_gated_rmsnorm(
         group_size=group_size,
         norm_before_gate=False,
     )
+
+
+@torch.compiler.disable
+def run_triton_mamba_chunk_scan(
+    fn: Any,
+    x: Tensor,
+    dt: Tensor,
+    a: Tensor,
+    b: Tensor,
+    c: Tensor,
+    *,
+    d: Tensor | None = None,
+    dt_bias: Tensor | None = None,
+    initial_states: Tensor | None = None,
+    time_step_limit: tuple[float, float] = (0.0, float("inf")),
+    chunk_size: int = 256,
+    return_final_states: bool = True,
+) -> Tensor | tuple[Tensor, Tensor]:
+    """Invoke fused Triton ``mamba_chunk_scan_combined`` outside Dynamo tracing."""
+    init = None if initial_states is None else initial_states.to(torch.float32).contiguous()
+    res = fn(
+        x.contiguous(),
+        dt.contiguous(),
+        a.float().contiguous(),
+        b.contiguous(),
+        c.contiguous(),
+        chunk_size=chunk_size,
+        D=None if d is None else d.to(x.dtype).contiguous(),
+        z=None,
+        dt_bias=None if dt_bias is None else dt_bias.float().contiguous(),
+        initial_states=init,
+        dt_softplus=True,
+        dt_limit=time_step_limit,
+        return_final_states=return_final_states,
+    )
+    if return_final_states:
+        y, final = res
+        return y.to(x.dtype), final.float()
+    return res.to(x.dtype)
+
+
+@torch.compiler.disable
+def run_eager_call(fn: Any, *args: Any, **kwargs: Any) -> Any:
+    """Run ``fn`` eagerly outside Dynamo so variable-shape loops never trigger recompilations."""
+    return fn(*args, **kwargs)
