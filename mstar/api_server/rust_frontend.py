@@ -676,8 +676,9 @@ class RustFrontendBridge:
                                    "backend (unset MSTAR_TOKENIZER)", 500)
             return
         model = getattr(self.server, "model", None)
+        needs_fanout = getattr(model, "needs_request_fanout", None)
         mk = msg.get("model_kwargs") or {}
-        if model is not None and model.needs_request_fanout(mk):
+        if callable(needs_fanout) and needs_fanout(mk):
             task = asyncio.get_running_loop().create_task(self._run_fanout(rid, sub, msg))
             if sub is not None:
                 if not hasattr(self, "_fanout_tasks"):
