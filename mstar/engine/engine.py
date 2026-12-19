@@ -935,7 +935,10 @@ class Engine:
             declared_by=declared_by,
         )
 
+        rid_str = getattr(self._graph_runtime, "get_rid_string", None)
         for kv in self.paged_kv_caches():
+            if rid_str is not None:
+                kv.cache.rid_str = rid_str
             if kv.nodes & self._tp_leader_nodes:
                 kv.cache.journal = partial(self._journal, pool=kv.key)
 
