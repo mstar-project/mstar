@@ -103,6 +103,7 @@ import signal
 import subprocess
 import sysconfig
 import threading
+import uuid
 from enum import StrEnum
 from pathlib import Path
 
@@ -505,6 +506,8 @@ class RustFrontendBridge:
         self.running = True
         # sub -> its submission's key, until its relay ends.
         self._keys: dict[int, str] = {}
+        # sub -> active server-level fan-out task (e.g. whole-table TLP requests).
+        self._fanout_tasks: dict[int, asyncio.Task] = {}
         # set by _serve; the API server's message thread schedules relay() on it
         self.loop: asyncio.AbstractEventLoop | None = None
         # a transcription upload's WindowPlanner, by the frontend's plan id, until it closes
@@ -559,6 +562,111 @@ class RustFrontendBridge:
 
     # -- request lifecycle ---------------------------------------------------
 
+    def _fanout_concurrency(self, num_items: int, plan_cap: int | None = None) -> int:
+        cap = getattr(self.server, "max_concurrent_requests", None) or 64
+        fanout_tasks = getattr(self, "_fanout_tasks", None)
+        active = max(1, len(fanout_tasks)) if fanout_tasks else 1
+        limit = min(num_items, 64, cap // active)
+        if plan_cap is not None:
+            limit = min(limit, plan_cap)
+        return max(1, limit)
+
+    async def _run_fanout(self, rid: str, sub: int | None, msg: dict) -> None:
+        """Execute a model-planned request fan-out through the engine and emit one gathered reply."""
+        model = self.server.model
+        text = msg.get("text")
+        input_modalities = list(msg.get("input_modalities") or [])
+        output_modalities = list(msg.get("output_modalities") or ["text"])
+        model_kwargs = dict(msg.get("model_kwargs") or {})
+        inflight: set[str] = set()
+        try:
+            plan = await asyncio.to_thread(
+                model.plan_request_fanout, text, input_modalities, output_modalities, model_kwargs,
+            )
+            if plan is None:
+                self._submit_single(msg)
+                return
+
+            warmup_replies: list[bytes] = []
+            if plan.warmup:
+                warmup_buf: list[bytes | None] = [None] * len(plan.warmup)
+
+                async def _run_warmup(w_idx: int, w_req: dict) -> None:
+                    w_rid = f"fanout-w{w_idx}-{uuid.uuid4().hex}"
+                    self.server.submit_request(
+                        streaming=False,
+                        request_id=w_rid,
+                        **w_req,
+                    )
+                    inflight.add(w_rid)
+                    w_chunks = await self.server.collect_results(w_rid)
+                    inflight.discard(w_rid)
+                    warmup_buf[w_idx] = b"".join(bytes(c.data) for c in w_chunks if c.modality != "usage")
+
+                async with asyncio.TaskGroup() as tg:
+                    for w_idx, w_req in enumerate(plan.warmup):
+                        tg.create_task(_run_warmup(w_idx, w_req))
+                warmup_replies = [r if r is not None else b"" for r in warmup_buf]
+
+            items = plan.build_items(warmup_replies) if plan.build_items is not None else plan.items
+            sem = asyncio.Semaphore(self._fanout_concurrency(len(items), plan.max_concurrency))
+            results: list[bytes | None] = [None] * len(items)
+
+            async def _run_item(idx: int, item: dict) -> None:
+                item_rid = f"fanout-{idx}-{uuid.uuid4().hex}"
+                async with sem:
+                    self.server.submit_request(
+                        streaming=False,
+                        request_id=item_rid,
+                        **item,
+                    )
+                    inflight.add(item_rid)
+                    chunks = await self.server.collect_results(item_rid)
+                    inflight.discard(item_rid)
+                    results[idx] = b"".join(bytes(c.data) for c in chunks if c.modality == "text")
+
+            async with asyncio.TaskGroup() as tg:
+                for idx, item in enumerate(items):
+                    tg.create_task(_run_item(idx, item))
+
+            payload = plan.gather([r if r is not None else b"" for r in results])
+            self._send({
+                "t": "chunk", "rid": rid, "sub": sub, "modality": "text",
+                "data": payload, "metadata": {}, "num_tokens": len(results), "prompt_tokens": None,
+            })
+            self._send({"t": "done", "rid": rid, "sub": sub})
+        except asyncio.CancelledError:
+            raise
+        except ExceptionGroup as eg:
+            first = eg.exceptions[0]
+            self._handle_fanout_error(rid, sub, first)
+        except Exception as e:  # noqa: BLE001 — one bad request must not kill the loop
+            self._handle_fanout_error(rid, sub, e)
+        finally:
+            for sub_rid in list(inflight):
+                self.server.abort_request(sub_rid)
+            fanout_tasks = getattr(self, "_fanout_tasks", None)
+            if sub is not None and fanout_tasks is not None:
+                fanout_tasks.pop(sub, None)
+
+    def _handle_fanout_error(self, rid: str, sub: int | None, exc: BaseException) -> None:
+        if isinstance(exc, ValueError):
+            logger.info("submit %s refused: %s", rid, exc)
+            self._refuse(rid, sub, scrub_paths(str(exc)), 400)
+            return
+        status = getattr(exc, "status_code", None)
+        if isinstance(status, int):
+            detail = str(getattr(exc, "detail", exc))
+            if 400 <= status < 500:
+                logger.warning("submit %s refused (%d): %s", rid, status, detail)
+                self._refuse(rid, sub, detail, status)
+            else:
+                logger.warning("request %s failed (%d): %s", rid, status, detail)
+                self._err(rid, sub, detail)
+            return
+        detail, _ = client_error_text(exc, f"request {rid} failed", log=logger, type_name=False)
+        self._err(rid, sub, detail)
+
     def _submit(self, msg: dict) -> None:
         rid, sub = msg["rid"], msg.get("sub")
         if msg.get("tokens") is not None:
@@ -567,6 +675,20 @@ class RustFrontendBridge:
             self._refuse(rid, sub, "pre-tokenized ingest is not supported by this "
                                    "backend (unset MSTAR_TOKENIZER)", 500)
             return
+        model = getattr(self.server, "model", None)
+        needs_fanout = getattr(model, "needs_request_fanout", None)
+        mk = msg.get("model_kwargs") or {}
+        if callable(needs_fanout) and needs_fanout(mk):
+            task = asyncio.get_running_loop().create_task(self._run_fanout(rid, sub, msg))
+            if sub is not None:
+                if not hasattr(self, "_fanout_tasks"):
+                    self._fanout_tasks = {}
+                self._fanout_tasks[sub] = task
+            return
+        self._submit_single(msg)
+
+    def _submit_single(self, msg: dict) -> None:
+        rid, sub = msg["rid"], msg.get("sub")
         try:
             parts = msg.get("prompt_parts")
             self.server.submit_request(
@@ -642,6 +764,10 @@ class RustFrontendBridge:
         ``outcome: "success"`` the frontend ended a reply the client has whole
         (at a stop string), which the metrics count as served."""
         sub = msg.get("sub")
+        fanout_tasks = getattr(self, "_fanout_tasks", None)
+        if sub is not None and fanout_tasks is not None and (task := fanout_tasks.pop(sub, None)) is not None:
+            task.cancel()
+            return
         if sub is None:
             self.server.abort_request(msg["rid"])
         elif msg.get("outcome") == "success":
