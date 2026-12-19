@@ -1,5 +1,5 @@
 """``Worker.__init__`` tells the graph runtime which of its nodes are lockstep-parallel, so
-the runtime's speculation filter never speculates a transition into one.
+the runtime's speculation filter speculates into one only from another.
 """
 
 import sys
@@ -99,3 +99,13 @@ def test_a_transition_into_a_parallel_node_is_not_speculated(monkeypatch):
     _init_worker(monkeypatch, runtime, parallel={"ar_decode"})
 
     assert runtime.speculate_node("prefill", [WALK], [rid]) == []
+
+
+def test_a_transition_between_lockstep_nodes_of_one_instance_is_speculated(monkeypatch):
+    """Both nodes on this worker's one instance, which this rank leads: its followers run prefill too, so they build
+    the head for ar_decode during it."""
+    runtime, rid = _runtime_at_prefill()
+
+    _init_worker(monkeypatch, runtime, parallel={"prefill", "ar_decode"})
+
+    assert [o.node_name for o in runtime.speculate_node("prefill", [WALK], [rid])] == ["ar_decode"]

@@ -1290,15 +1290,15 @@ class GraphRuntime(PhasedPostprocess, ABC):
 
     @abstractmethod
     def get_spec_target(
-        self, curr_node_name: str, spec_node_name: str,
-        graph_walk: str, sample_rid: int,
+        self, curr_node_name: str, spec_node_name: str, graph_walk: str,
     ) -> SpeculationOutput | None:
         """Loop context for a spec target chosen elsewhere.
 
         ``speculate_node`` applies the eligibility filter, which a follower
         cannot: that filter requires the node be in ``parallel_leader_nodes``,
         and a follower is by definition not the leader. The leader already
-        decided; this just reports what the target is.
+        decided; this just reports what the target is, from the graph alone,
+        whether or not any row is ready for it on this rank.
         """
         pass
 
