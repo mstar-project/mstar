@@ -20,7 +20,9 @@ from typing import Protocol
 import torch
 from torch import nn
 
+from mstar.distributed.communication import CommGroup
 from mstar.engine.resources.lora.config import LoraTarget
+from mstar.model.components.distributed.linear import ColumnParallelLinear, QKVParallelLinear, RowParallelLinear
 from mstar.model.components.linear import FusedColumnLinear
 from mstar.model.components.lora.capable import LoraCapable, LoraOutputAdd
 
@@ -263,20 +265,29 @@ class VisionPatchEmbed(nn.Module):
         return self.proj(x.reshape(-1, weight[0].numel()).to(weight.dtype))
 
 
+def tensor_parallel(comm_group: CommGroup | None) -> bool:
+    return comm_group is not None and comm_group.world_size > 1
+
+
 class VisionMLP(nn.Module):
-    """Plain, not gated: one up projection, an activation, one down."""
+    """Plain, not gated: one up projection, an activation, one down. Under a TP
+    group of more than one rank, fc1 splits by column and fc2 by row."""
 
     # the activations the towers here use: tanh-approximated GELU (Qwen3-VL) or exact (Muse Glimmer)
     _GELU = {"gelu_pytorch_tanh": "tanh", "gelu_new": "tanh", "gelu": "none"}
 
-    def __init__(self, config: ViTBlockConfig):
+    def __init__(self, config: ViTBlockConfig, comm_group: CommGroup | None = None):
         super().__init__()
-        self.linear_fc1 = nn.Linear(
-            config.hidden_size, config.intermediate_size, bias=True,
-        )
-        self.linear_fc2 = nn.Linear(
-            config.intermediate_size, config.hidden_size, bias=True,
-        )
+        if tensor_parallel(comm_group):
+            self.linear_fc1 = ColumnParallelLinear(comm_group, config.hidden_size, config.intermediate_size, bias=True)
+            self.linear_fc2 = RowParallelLinear(comm_group, config.intermediate_size, config.hidden_size, bias=True)
+        else:
+            self.linear_fc1 = nn.Linear(
+                config.hidden_size, config.intermediate_size, bias=True,
+            )
+            self.linear_fc2 = nn.Linear(
+                config.intermediate_size, config.hidden_size, bias=True,
+            )
         if config.hidden_act not in self._GELU:
             raise ValueError(
                 f"vision activation {config.hidden_act!r} is not wired up"
@@ -301,20 +312,28 @@ class VisionAttention(nn.Module):
     q, k and v are one GEMM. A checkpoint that stores them fused loads as is,
     one that keeps them apart loads each into its rows (``q`` / ``k`` / ``v``
     shards, via the loader's stacked-param rules).
+
+    Under a TP group of more than one rank, each rank keeps its share of the
+    heads and ``proj`` all-reduces.
     """
 
     def __init__(
         self, config: ViTBlockConfig, attn_key: str, label: str | None = None,
-        array: str | None = None, layer: int | None = None,
+        array: str | None = None, layer: int | None = None, comm_group: CommGroup | None = None,
     ):
         super().__init__()
         hidden = config.hidden_size
-        self.num_heads = config.num_heads
         self.head_dim = config.head_dim
-        self.qkv = FusedColumnLinear(hidden, {"q": hidden, "k": hidden, "v": hidden}, bias=True)
-        # initialised as the nn.Linear it replaces (a checkpoint overwrites it)
-        self.qkv.reset_parameters()
-        self.proj = nn.Linear(hidden, hidden)
+        if tensor_parallel(comm_group):
+            self.qkv = QKVParallelLinear(comm_group, hidden, config.head_dim, config.num_heads, bias=True)
+            self.num_heads = self.qkv.num_heads
+            self.proj = RowParallelLinear(comm_group, hidden, hidden, bias=True)
+        else:
+            self.num_heads = config.num_heads
+            self.qkv = FusedColumnLinear(hidden, {"q": hidden, "k": hidden, "v": hidden}, bias=True)
+            # initialised as the nn.Linear it replaces (a checkpoint overwrites it)
+            self.qkv.reset_parameters()
+            self.proj = nn.Linear(hidden, hidden)
         self.attn_key = attn_key
         self.label = label
         self.ragged_attn = None
@@ -376,13 +395,13 @@ class VisionBlock(nn.Module):
 
     def __init__(
         self, config: ViTBlockConfig, attn_key: str, label: str | None = None, eps: float = 1e-6,
-        array: str | None = None, layer: int | None = None,
+        array: str | None = None, layer: int | None = None, comm_group: CommGroup | None = None,
     ):
         super().__init__()
         self.norm1 = nn.LayerNorm(config.hidden_size, eps=eps)
         self.norm2 = nn.LayerNorm(config.hidden_size, eps=eps)
-        self.attn = VisionAttention(config, attn_key, label, array, layer)
-        self.mlp = VisionMLP(config)
+        self.attn = VisionAttention(config, attn_key, label, array, layer, comm_group)
+        self.mlp = VisionMLP(config, comm_group)
 
     def forward(
         self,
