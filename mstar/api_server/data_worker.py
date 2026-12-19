@@ -1581,6 +1581,8 @@ class PreprocessWorkerThread:
         """Check the layout's spans and return each page's ids and items."""
         walks = set(prefix_keys.walks)
         entries: dict[str, int] = {}
+        # the entry a step's ids spans at offsets share, by source
+        shared: dict[str, int] = {}
         total = sum(span.length for span in layout)
         pages: list[list[int]] = [[] for _ in range(-(-total // page_size))]
         at = 0
@@ -1593,12 +1595,19 @@ class PreprocessWorkerThread:
                     f"label's keys do not name; they name {sorted(walks)}"
                 )
             touched = range(at // page_size, -(-(at + span.length) // page_size))
+            if span.opens_step:
+                shared.clear()
             if span.kind == "ids":
-                entry = entries.get(span.source, 0)
-                entries[span.source] = entry + 1
+                entry = shared.get(span.source) if span.offset is not None else None
+                if entry is None:
+                    entry = entries.get(span.source, 0)
+                    entries[span.source] = entry + 1
+                    if span.offset is not None:
+                        shared[span.source] = entry
                 if entry >= len(tensors.get(span.source, ())):
                     raise ValueError(f"ids span {entry} of {span.source!r} has no entry to key")
-                ids = tensors[span.source][entry].flatten().tolist()
+                ids = tensors[span.source][entry].flatten()
+                ids = (ids if span.offset is None else ids[span.offset:span.offset + span.length]).tolist()
                 if not len(ids) == span.length == span.advance:
                     raise ValueError(
                         f"an ids span of length {span.length} and advance "

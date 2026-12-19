@@ -493,6 +493,10 @@ class NodeInputs:
     # None means not cut.
     chunk_start: int = 0
     chunk_total: int | None = None
+    # Set by the engine on a whole input before it cuts it: the leading tokens the
+    # prefix cache serves. A row that places its own positions finds the counter
+    # still at its start then, since nothing moved it past them.
+    cached_prefix: int = 0
 
     @property
     def is_final_chunk(self) -> bool:
@@ -1563,8 +1567,9 @@ def splice_loopback_ids(ids: torch.Tensor, inputs: list[ARNodeInputs], decode: b
 
 
 class ARNodeSubmodule(NodeSubmodule):
-    # Set True on a submodule whose `split_inputs` cuts its own ``tensor_inputs``.
-    # The engine probes the prefix cache for a walk that carries them only then.
+    # Set True on a submodule whose `split_inputs` cuts its own ``tensor_inputs``
+    # and ``resource_step_info``. The engine probes the prefix cache for a walk
+    # that carries either only then.
     cuts_tensor_inputs: bool = False
 
     # Set (in ``__init__``, where the stop ids are known) by a submodule whose

@@ -202,11 +202,28 @@ def media_intake(
         prepared = intake.prepare(raw[part.modality][part.index], metadata(part.modality, part.index))
         grids = [()] * len(prepared.tokens) if prepared.grids is None else prepared.grids
         pad_runs[intake.pad] += [
-            MediaRun(n, intake.encoder.output, grid) for n, grid in zip(prepared.tokens, grids, strict=True)
+            MediaRun(n, intake.encoder.output, grid, (part.modality, part.index))
+            for n, grid in zip(prepared.tokens, grids, strict=True)
         ]
         for tensor_name, tensor in prepared.inputs.items():
             inputs.setdefault(tensor_name, []).append(tensor)
     return MediaPrompt(expand_media_pads(ids, pad_runs, sentinels), inputs)
+
+
+def key_images(main: LabelLayout, pads: MediaPads) -> LabelLayout:
+    """A media prompt's layout ``main``, its spans keyed for the prefix cache: each image by its file, and the text
+    around them by the ids at its place in the prompt's one entry, which the images' pads fill the rest of. Unchanged
+    where the prompt has no image, or an attachment that isn't one."""
+    if not pads.source or any(source is None or source[0] != "image" for source in pads.source):
+        return main
+    spans, at, images = [], 0, iter(pads.source)
+    for span in main.spans:
+        if span.kind == "ids":
+            spans.append(span._replace(offset=at))
+        else:
+            spans.append(span._replace(kind="digest", source=next(images)))
+        at += span.length
+    return main._replace(spans=tuple(spans), keyed_spans=None)
 
 
 class MultimodalDecoderModel(Model):
@@ -234,10 +251,14 @@ class MultimodalDecoderModel(Model):
     media: tuple[MediaIntake, ...] = ()
     # False for a model every prompt of which carries media (an audio-only
     # STT checkpoint): no text-only prefill walk, no mixed step, no prefix keys
-    # (only a text span is keyed), and its LLM node, given this as its
+    # (no text span to key), and its LLM node, given this as its
     # ``text_prompts``, captures neither. The walk plan refuses a text-only
     # request.
     TEXT_PROMPTS = True
+    # Whether the prefix cache keys a prompt whose attachments are all images (`key_images`), so one that repeats an
+    # image skips the LLM's prefill of what its resources can restore, inside the image too. Its encoder still runs.
+    # Only for a model whose LLM places a media prompt's positions itself (`SampledTokenDecoder.cuts_tensor_inputs`).
+    KEYS_IMAGES = False
     # the checkpoint's sampling defaults, under whatever a request sets (set
     # by `__init__`; a model built without it reads none)
     sampling_defaults: Mapping[str, object] = MappingProxyType({})
@@ -349,14 +370,18 @@ class MultimodalDecoderModel(Model):
 
     def kv_labels(self) -> dict[str, dict[str, KVLabel]]:
         # A text prompt's one `ids` span is keyed for the prefix cache, and its replies extend the
-        # keys. Nothing of a media prompt is, since its one step carries tensor inputs, which the
-        # prefix cache never cuts.
+        # keys. A media prompt is only where `KEYS_IMAGES` says so (`key_images`).
         if not self.TEXT_PROMPTS:
             return {KV_CACHE: {"main": KVLabel(growth=(("decode", "decode_loop"),))}}
         return {KV_CACHE: {"main": KVLabel(
             growth=(("decode", "decode_loop"),),
-            keys=PrefixKeys("text_inputs", (PREFILL_TEXT,), growth=True),
+            keys=PrefixKeys("text_inputs", (PREFILL_TEXT, *self._image_walks()), growth=True),
         )}}
+
+    def _image_walks(self) -> tuple[str, ...]:
+        """The walk of a prompt whose attachments are all images, where those are keyed."""
+        encoders = [m.encoder for m in self.media if m.modality == "image"] if self.KEYS_IMAGES else []
+        return (media_walk_name(encoders),) if encoders else ()
 
     def checkpoint_path(self) -> str:
         return self._resolve_weights()
@@ -381,8 +406,8 @@ class MultimodalDecoderModel(Model):
             spans.append(Span("ids", walk, length - end, length - end, "text_inputs"))
         # one row writes the whole prompt
         spans[1:] = [span._replace(opens_step=False) for span in spans[1:]]
-        # Key no span. The default keys the leading text span, and `rebuild_refusal` refuses a prompt keyed only in
-        # part.
+        # Key no span here; `key_images` keys them all. The default keys the leading text span, and `rebuild_refusal`
+        # refuses a prompt keyed only in part.
         return {KV_CACHE: {"main": LabelLayout(spans=tuple(spans), growth=(("decode_loop", 1),), keyed_spans=0)}}
 
     def media_advance(self, tokens: int, grid: list[int]) -> int:
@@ -422,7 +447,10 @@ class MultimodalDecoderModel(Model):
         spent = {
             f"{m.modality}_inputs": [] for m in self.media if (tensors or {}).get(f"{m.modality}_inputs")
         }
-        layouts = state_layouts(self.kv_layout(layout, int(prompt_in.pads.ids.numel())))
+        kv_layout = self.kv_layout(layout, int(prompt_in.pads.ids.numel()))
+        if self.KEYS_IMAGES:
+            kv_layout[KV_CACHE]["main"] = key_images(kv_layout[KV_CACHE]["main"], prompt_in.pads)
+        layouts = state_layouts(kv_layout)
         metadata = {MEDIA_LAYOUT: layout, "state_layout": layouts.state_layout}
         if layouts.keyed_spans:
             metadata["keyed_spans"] = layouts.keyed_spans

@@ -74,6 +74,7 @@ logger = logging.getLogger(__name__)
 # TODO: implement MoE variants
 class Qwen3_5DenseModel(MultimodalDecoderModel):
     NAME = "Qwen3.5"
+    KEYS_IMAGES = True
     METADATA_FILES = (
         "config.json",
         "preprocessor_config.json",

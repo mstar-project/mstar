@@ -512,17 +512,20 @@ def normalize_byte_patches(pixel_values: torch.Tensor, normalizer: BytePatchNorm
 
 class MediaRun(NamedTuple):
     """One placeholder's run: ``tokens`` pads, read from encoder ``output``,
-    with its ``grid`` (empty without one)."""
+    with its ``grid`` (empty without one), made from the request's attachment
+    ``source``, its ``(modality, index)``."""
 
     tokens: int
     output: str
     grid: Sequence[int] = ()
+    source: tuple[str, int] | None = None
 
 
 class MediaPads(NamedTuple):
     """A prompt with each media placeholder expanded to its tokens, and where
     each expanded run sits. The lists run in prompt order, one entry a run:
-    the columns of its ``MEDIA_LAYOUT`` (`media_layout`)."""
+    the columns of its ``MEDIA_LAYOUT`` (`media_layout`), then the attachment
+    each was made from."""
 
     ids: torch.Tensor
     # the run's first pad position in ``ids``, and its length
@@ -531,6 +534,7 @@ class MediaPads(NamedTuple):
     # the encoder output it is read from, and its grid (empty without one)
     output: list[str]
     grid: list[Sequence[int]]
+    source: Sequence[tuple[str, int] | None] = ()
 
 
 def expand_media_pads(
@@ -553,7 +557,7 @@ def expand_media_pads(
     hits = torch.isin(ids, ids.new_tensor(list(pad_runs))).nonzero().flatten() if pad_runs else ids.new_empty(0)
     seen = dict.fromkeys(pad_runs, 0)
     pieces: list[torch.Tensor] = []
-    layout = MediaPads(ids, [], [], [], [])
+    layout = MediaPads(ids, [], [], [], [], [])
     cursor = size = 0
     for i, token in zip(hits.tolist(), ids[hits].tolist(), strict=True):
         n = seen[token]
@@ -569,12 +573,13 @@ def expand_media_pads(
         if start is not None:
             pieces.append(ids.new_tensor([start]))
             size += 1
-        tokens, output, grid = pad_runs[token][n]
+        tokens, output, grid, source = pad_runs[token][n]
         tokens = int(tokens)
         layout.offset.append(size)
         layout.tokens.append(tokens)
         layout.output.append(output)
         layout.grid.append(grid)
+        layout.source.append(source)
         pieces.append(ids.new_full((tokens,), token))
         size += tokens
         if end is not None:

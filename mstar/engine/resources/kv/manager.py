@@ -1682,7 +1682,8 @@ class KVManager(AttentionResource):
             chain.cursor += 1
         if filed and self._windows:
             self._index_window_pages(stream, start, filed)
-        if ended is not None and not self._windows:
+        # a hit capped to a snapshot pool's states ends on a page, so it never takes an image's end inside one
+        if ended is not None and not self._windows and not self._snapshots:
             self._cache_image_end(stream, chain, *ended)
 
     def _index_window_pages(self, stream: CacheStream, start: int, filed: list[tuple[bytes, int | None]]) -> None:
