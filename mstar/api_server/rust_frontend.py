@@ -587,19 +587,30 @@ class RustFrontendBridge:
                 self._submit_single(msg)
                 return
 
-            if plan.warmup is not None:
-                warmup_rid = f"fanout-pfx-{uuid.uuid4().hex}"
-                self.server.submit_request(
-                    streaming=False,
-                    request_id=warmup_rid,
-                    **plan.warmup,
-                )
-                inflight.add(warmup_rid)
-                await self.server.collect_results(warmup_rid)
-                inflight.discard(warmup_rid)
+            warmup_replies: list[bytes] = []
+            if plan.warmup:
+                warmup_buf: list[bytes | None] = [None] * len(plan.warmup)
 
-            sem = asyncio.Semaphore(self._fanout_concurrency(len(plan.items), plan.max_concurrency))
-            results: list[bytes | None] = [None] * len(plan.items)
+                async def _run_warmup(w_idx: int, w_req: dict) -> None:
+                    w_rid = f"fanout-w{w_idx}-{uuid.uuid4().hex}"
+                    self.server.submit_request(
+                        streaming=False,
+                        request_id=w_rid,
+                        **w_req,
+                    )
+                    inflight.add(w_rid)
+                    w_chunks = await self.server.collect_results(w_rid)
+                    inflight.discard(w_rid)
+                    warmup_buf[w_idx] = b"".join(bytes(c.data) for c in w_chunks if c.modality != "usage")
+
+                async with asyncio.TaskGroup() as tg:
+                    for w_idx, w_req in enumerate(plan.warmup):
+                        tg.create_task(_run_warmup(w_idx, w_req))
+                warmup_replies = [r if r is not None else b"" for r in warmup_buf]
+
+            items = plan.build_items(warmup_replies) if plan.build_items is not None else plan.items
+            sem = asyncio.Semaphore(self._fanout_concurrency(len(items), plan.max_concurrency))
+            results: list[bytes | None] = [None] * len(items)
 
             async def _run_item(idx: int, item: dict) -> None:
                 item_rid = f"fanout-{idx}-{uuid.uuid4().hex}"
@@ -615,7 +626,7 @@ class RustFrontendBridge:
                     results[idx] = b"".join(bytes(c.data) for c in chunks if c.modality == "text")
 
             async with asyncio.TaskGroup() as tg:
-                for idx, item in enumerate(plan.items):
+                for idx, item in enumerate(items):
                     tg.create_task(_run_item(idx, item))
 
             payload = plan.gather([r if r is not None else b"" for r in results])

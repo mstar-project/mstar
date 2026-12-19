@@ -274,15 +274,18 @@ class LabelLayout(NamedTuple):
 class RequestFanout:
     """Server-level split of one request into optional warm-up + parallel engine sub-requests.
 
-    ``warmup`` (if set) runs first through the engine (e.g. ``prefill_prefix``) so shared
-    prefix state is cached before ``items`` fan out concurrently. Each entry in ``warmup``
-    and ``items`` is a dict of ``APIServer.submit_request`` keyword arguments. ``gather``
-    combines the completed ``items`` text payloads in order into one reply body.
+    ``warmup`` (if non-empty) runs first concurrently through the engine (e.g.
+    ``prefill_prefix`` and ``encode_table``) before ``items`` fan out in parallel. When
+    ``build_items`` is provided, it receives the completed ``warmup`` reply payloads in
+    order and returns the fan-out ``items``; otherwise ``items`` is used directly. Each
+    sub-request dict holds ``APIServer.submit_request`` keyword arguments. ``gather``
+    combines the completed ``items`` payloads in order into one reply body.
     """
 
     items: list[dict[str, Any]]
     gather: Callable[[list[bytes]], bytes]
-    warmup: dict[str, Any] | None = None
+    warmup: list[dict[str, Any]] = field(default_factory=list)
+    build_items: Callable[[list[bytes]], list[dict[str, Any]]] | None = None
     max_concurrency: int | None = None
 
 

@@ -9,13 +9,15 @@ two-node Walk Graph:
                       paged KV cache + Mamba-2 recurrent prefix snapshot caching, and
                       direct option-letter log-softmax readout.
 
-Three walks over the graph:
+Four walks over the graph:
 
     predict_encoded — LLM only, taking pre-encoded ``verdict_embeds`` (base64 or list)
                       beside the rendered prompt or precomputed ``input_ids``; ideal when
                       the caller batches KumoTabular across all query rows of a table.
-    predict         — Sequential([tabular_encoder, LLM]) for end-to-end single-request
+    predict         — Sequential([tabular_encoder, LLM]) for end-to-end single-row
                       table classification (supports GPU disaggregation in YAML).
+    encode_table    — tabular_encoder only, batch-encoding Q query rows of one table in a
+                      single KumoTabular call into a ``[Q, 8, 3136]`` BF16 tensor.
     prefill_prefix  — LLM only, warming the shared table/column prefix into KV + Mamba-2
                       prefix caches ahead of concurrent query-row fan-out.
 """
@@ -27,7 +29,6 @@ import binascii
 import functools
 import json
 import logging
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -67,11 +68,12 @@ from mstar.model.base import (
 from mstar.model.loader import load_weights
 from mstar.model.submodule_base import NodeSubmodule
 from mstar.model.tlp.components.nemotron_h import TLPNemotronHLM
-from mstar.model.tlp.components.tabular_data import prepare_table_request
+from mstar.model.tlp.components.tabular_data import PreparedTable, prepare_table_request
 from mstar.model.tlp.components.tabular_encoder import TLPTabularEncoder
 from mstar.model.tlp.config import (
     ATTN,
     DEFAULT_REVISION,
+    ENCODE_TABLE,
     ENCODER_NODE,
     KV_CACHE,
     LLM_NODE,
@@ -110,7 +112,7 @@ PREPROCESS_ONLY = (
     "description",
     "column_descriptions",
     "class_descriptions",
-    "_prepared_row",
+    "_prepared_table",
 )
 
 # Metadata keys produced only by `process_prompt` for `walk_plan` (dropped if sent by a client).
@@ -126,26 +128,6 @@ REQUEST_KWARGS = frozenset({
 })
 
 _ENCODER_INPUT_NAMES = ["x_ctx_num", "x_ctx_cat", "y_ctx_cat", "x_qry_num", "x_qry_cat"]
-
-
-@dataclass(slots=True)
-class _PreparedRow:
-    """In-process pre-parsed row handed from ``plan_request_fanout`` to ``process_prompt``.
-
-    Avoids re-parsing ``x_context`` / ``y_context`` and re-tokenizing the shared table
-    prefix ``Q`` times when fanning out a whole-table request across ``Q`` engine ``predict``
-    sub-requests. Cannot be constructed from JSON client payloads.
-    """
-
-    ids: torch.Tensor
-    x_ctx_num: torch.Tensor
-    x_ctx_cat: torch.Tensor
-    y_ctx_cat: torch.Tensor
-    x_qry_num: torch.Tensor
-    x_qry_cat: torch.Tensor
-    schema: dict[str, Any]
-    context_key: str
-    classes: list[str]
 
 
 def _gather_row_replies(replies: list[bytes], classes: list[str] | None) -> bytes:
@@ -349,6 +331,18 @@ class TLPModel(Model):
                 outputs=[emit_probs],
             ),
         ])
+        encode_table = GraphNode(
+            name=ENCODER_NODE,
+            input_names=_ENCODER_INPUT_NAMES,
+            outputs=[
+                GraphEdge(
+                    next_node=EMIT_TO_CLIENT,
+                    name="verdict_embeds",
+                    output_modality="tensor",
+                    persist=True,
+                )
+            ],
+        )
         prefill_prefix = GraphNode(
             name=LLM_NODE,
             input_names=["text_inputs"],
@@ -360,6 +354,7 @@ class TLPModel(Model):
         }
         if self.enable_encoder:
             walks[PREDICT] = predict
+            walks[ENCODE_TABLE] = encode_table
         return walks
 
     def walk_plan(
@@ -375,6 +370,17 @@ class TLPModel(Model):
         mode = mk.get("mode")
         if mode == PREFILL_PREFIX:
             return [WalkStep(PREFILL_PREFIX)]
+        if mode == ENCODE_TABLE:
+            return [
+                WalkStep(
+                    ENCODE_TABLE,
+                    step_metadata={
+                        "table_schema": mk["table_schema"],
+                        "context_key": mk["context_key"],
+                        "seed": int(mk.get("seed", 0)),
+                    },
+                )
+            ]
         if "x_ctx_num" in input_signals:
             return [
                 WalkStep(
@@ -518,7 +524,7 @@ class TLPModel(Model):
         )
 
     def needs_request_fanout(self, model_kwargs: dict[str, Any]) -> bool:
-        if model_kwargs.get("mode") == PREFILL_PREFIX:
+        if model_kwargs.get("mode") in (PREFILL_PREFIX, ENCODE_TABLE):
             return False
         if model_kwargs.get("x_context") is not None:
             return self._is_multi_row_x_query(model_kwargs.get("x_query"))
@@ -532,6 +538,10 @@ class TLPModel(Model):
             raise ValueError(
                 f"Whole-table request has {num_rows} query rows, exceeding max_table_rows={self.max_table_rows}"
             )
+
+    def _empty_state_layout(self) -> dict[str, Any]:
+        """Zero-span KV layout for encoder-only ``encode_table`` requests (reserves 0 KV/Mamba slots)."""
+        return state_layouts({KV_CACHE: {"main": LabelLayout()}}).state_layout
 
     def plan_request_fanout(
         self,
@@ -553,7 +563,11 @@ class TLPModel(Model):
             shared_knobs["prefix_cache"] = model_kwargs["prefix_cache"]
         use_prefix_cache = shared_knobs.get("prefix_cache") is not False
 
-        # Raw-table whole-table request: prepare once, prefill prefix once, fan out Q predict rows.
+        # Raw-table whole-table request:
+        #   Stage 1 (parallel warmup): `prefill_prefix` on LLM + `encode_table` on tabular_encoder
+        #     (one KumoTabular call + one shm copy of x_context, overlapping encoder & prefix on 2 GPUs).
+        #   Stage 2 (fan-out): Q lightweight `predict_encoded` rows on LLM (full prefix cache,
+        #     ChunkingPolicy with serving max_batch_tokens, torch.compile, and interleaving).
         if model_kwargs.get("x_context") is not None:
             if not self.enable_encoder:
                 raise ValueError(
@@ -583,46 +597,63 @@ class TLPModel(Model):
             self._check_table_row_limit(num_rows)
             q_descs = self._normalize_query_descriptions(model_kwargs.get("query_description"), num_rows)
             prefix_ids = self.encode_prefix_ids(prepared.summary)
-            items: list[dict[str, Any]] = []
-            max_suffix_len = 1
-            for idx, (rt, qd) in enumerate(zip(prepared.row_texts, q_descs, strict=True)):
-                suffix_ids = self.encode_suffix_ids(prepared.summary, rt, qd)
-                max_suffix_len = max(max_suffix_len, len(suffix_ids))
-                row_ids = torch.tensor(prefix_ids + suffix_ids, dtype=torch.long)
-                self._validate_input_ids(row_ids)
-                row = _PreparedRow(
-                    ids=row_ids,
-                    x_ctx_num=prepared.x_ctx_num,
-                    x_ctx_cat=prepared.x_ctx_cat,
-                    y_ctx_cat=prepared.y_ctx_cat,
-                    x_qry_num=prepared.x_qry_num[idx : idx + 1].contiguous(),
-                    x_qry_cat=prepared.x_qry_cat[idx : idx + 1].contiguous(),
-                    schema=prepared.schema,
-                    context_key=prepared.context_key,
-                    classes=prepared.classes,
+            row_id_tensors: list[torch.Tensor] = []
+            for rt, qd in zip(prepared.row_texts, q_descs, strict=True):
+                row_ids = torch.tensor(
+                    prefix_ids + self.encode_suffix_ids(prepared.summary, rt, qd), dtype=torch.long,
                 )
-                items.append({
-                    "text": "",
-                    "input_modalities": ["text"],
-                    "output_modalities": ["text"],
-                    "model_kwargs": {"_prepared_row": row, **shared_knobs},
-                })
-            warmup = (
-                {
+                self._validate_input_ids(row_ids)
+                row_id_tensors.append(row_ids)
+
+            warmup: list[dict[str, Any]] = []
+            if use_prefix_cache and prefix_ids:
+                warmup.append({
                     "text": "",
                     "input_modalities": ["text"],
                     "output_modalities": ["text"],
                     "model_kwargs": {"mode": PREFILL_PREFIX, "input_ids": prefix_ids, **shared_knobs},
-                }
-                if use_prefix_cache and prefix_ids
-                else None
-            )
-            max_conc = max(1, min(self.max_batch_size, TLPLMSubmodule.DEFAULT_MAX_BATCH_TOKENS // max_suffix_len))
+                })
+            encode_idx = len(warmup)
+            encode_mk: dict[str, Any] = {"mode": ENCODE_TABLE, "_prepared_table": prepared}
+            if "seed" in shared_knobs:
+                encode_mk["seed"] = shared_knobs["seed"]
+            warmup.append({
+                "text": "",
+                "input_modalities": ["text"],
+                "output_modalities": ["tensor"],
+                "model_kwargs": encode_mk,
+            })
+
+            n_views = self.config.num_views
+            hidden_size = self.config.hidden_size
+            classes = prepared.classes
+
+            def _build_encoded_items(warmup_replies: list[bytes]) -> list[dict[str, Any]]:
+                raw_verdicts = warmup_replies[encode_idx]
+                verdicts = torch.frombuffer(bytearray(raw_verdicts), dtype=torch.bfloat16).view(
+                    num_rows, n_views, hidden_size,
+                )
+                return [
+                    {
+                        "text": "",
+                        "input_modalities": ["text"],
+                        "output_modalities": ["text"],
+                        "model_kwargs": {
+                            "input_ids": row_id_tensors[i],
+                            "verdict_embeds": verdicts[i],
+                            "num_options": len(classes),
+                            "classes": classes,
+                            **shared_knobs,
+                        },
+                    }
+                    for i in range(num_rows)
+                ]
+
             return RequestFanout(
                 warmup=warmup,
-                items=items,
-                gather=lambda replies, _cls=prepared.classes: _gather_row_replies(replies, _cls),
-                max_concurrency=max_conc,
+                items=[],
+                build_items=_build_encoded_items,
+                gather=lambda replies, _cls=classes: _gather_row_replies(replies, _cls),
             )
 
         # Pre-encoded whole-table request: row_texts or batched input_ids -> prefill_prefix + Q predict_encoded rows.
@@ -686,22 +717,21 @@ class TLPModel(Model):
                 "model_kwargs": item_mk,
             })
         warmup = (
-            {
-                "text": "",
-                "input_modalities": ["text"],
-                "output_modalities": ["text"],
-                "model_kwargs": {"mode": PREFILL_PREFIX, "input_ids": prefix_ids, **shared_knobs},
-            }
+            [
+                {
+                    "text": "",
+                    "input_modalities": ["text"],
+                    "output_modalities": ["text"],
+                    "model_kwargs": {"mode": PREFILL_PREFIX, "input_ids": prefix_ids, **shared_knobs},
+                }
+            ]
             if use_prefix_cache and num_rows > 1 and prefix_ids
-            else None
+            else []
         )
-        max_suffix_len = max(1, *(int(r.numel()) - len(prefix_ids) for r in row_tensors))
-        max_conc = max(1, min(self.max_batch_size, TLPLMSubmodule.DEFAULT_MAX_BATCH_TOKENS // max_suffix_len))
         return RequestFanout(
             warmup=warmup,
             items=items,
             gather=lambda replies, _cls=classes: _gather_row_replies(replies, _cls),
-            max_concurrency=max_conc,
         )
 
     def _prefix_boundary(self, ids: torch.Tensor) -> int:
@@ -807,27 +837,42 @@ class TLPModel(Model):
                 metadata["keyed_spans"] = layouts.keyed_spans
             return ProcessPromptOutput({"text_inputs": [pfx_ids.contiguous()]}, metadata)
 
-        # Mode 2a: pre-prepared row fanned out from a whole-table request (no re-parsing of x_context).
-        prepared_row = kwargs.get("_prepared_row")
-        if isinstance(prepared_row, _PreparedRow):
-            layouts = state_layouts(self._kv_layout_for(prepared_row.ids, PREDICT))
+        # Mode 1b: encoder-only `encode_table` walk (one KumoTabular pass for Q query rows).
+        if mode == ENCODE_TABLE:
+            if not self.enable_encoder:
+                raise ValueError(
+                    "encode_table walk requires enable_encoder=True "
+                    "(serve configs/tlp.yaml or configs/tlp_disagg.yaml)"
+                )
+            prepared_obj = kwargs.get("_prepared_table")
+            if isinstance(prepared_obj, PreparedTable):
+                prepared = prepared_obj
+            else:
+                missing_req = [k for k in ("x_context", "y_context", "x_query", "target") if kwargs.get(k) is None]
+                if missing_req:
+                    raise ValueError(f"encode_table walk missing required model_kwargs: {missing_req}")
+                prepared = prepare_table_request(
+                    kwargs["x_context"],
+                    kwargs["y_context"],
+                    kwargs["x_query"],
+                    target=kwargs["target"],
+                    stypes=kwargs.get("stypes"),
+                    max_classes=self.config.max_classes,
+                )
+                self._check_table_row_limit(len(prepared.row_texts))
             metadata = {
-                "state_layout": {**layouts.state_layout, MAMBA_STATE: {"main": Layout()}},
-                "num_options": len(prepared_row.classes),
-                "classes": prepared_row.classes,
-                "table_schema": prepared_row.schema,
-                "context_key": prepared_row.context_key,
+                "state_layout": self._empty_state_layout(),
+                "mode": ENCODE_TABLE,
+                "table_schema": prepared.schema,
+                "context_key": prepared.context_key,
             }
-            if layouts.keyed_spans:
-                metadata["keyed_spans"] = layouts.keyed_spans
             return ProcessPromptOutput(
                 {
-                    "text_inputs": self._split_text_inputs(prepared_row.ids),
-                    "x_ctx_num": [prepared_row.x_ctx_num],
-                    "x_ctx_cat": [prepared_row.x_ctx_cat],
-                    "y_ctx_cat": [prepared_row.y_ctx_cat],
-                    "x_qry_num": [prepared_row.x_qry_num],
-                    "x_qry_cat": [prepared_row.x_qry_cat],
+                    "x_ctx_num": [prepared.x_ctx_num],
+                    "x_ctx_cat": [prepared.x_ctx_cat],
+                    "y_ctx_cat": [prepared.y_ctx_cat],
+                    "x_qry_num": [prepared.x_qry_num],
+                    "x_qry_cat": [prepared.x_qry_cat],
                 },
                 metadata,
             )
@@ -935,6 +980,8 @@ class TLPModel(Model):
         modality: str,
         request_kwargs: dict | None = None,
     ) -> bytes:
+        if modality == "tensor":
+            return output.detach().to(torch.bfloat16).contiguous().view(torch.uint8).cpu().numpy().tobytes()
         if modality != "text":
             raise ValueError(f"Unsupported output modality for TLP: {modality!r}")
         rk = request_kwargs or {}

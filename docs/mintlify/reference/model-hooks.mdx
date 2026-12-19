@@ -88,7 +88,7 @@ Signatures omit the bound instance. The worker loads weights only for nodes assi
 
 - `needs_request_fanout(model_kwargs: Mapping[str, Any]) → bool`. Fast check before submission: return True when the server should expand this request into sub-requests via `plan_request_fanout`. Defaults to False.
 
-- `plan_request_fanout(prompt: str | None, input_modalities: list[str], output_modalities: list[str], model_kwargs: dict[str, Any]) → RequestFanout | None`. Optionally split one request off the event loop into an optional warmup request (such as prefix prefill), parallel engine sub-requests and a gather function that merges their replies. Defaults to None.
+- `plan_request_fanout(prompt: str | None, input_modalities: list[str], output_modalities: list[str], model_kwargs: dict[str, Any]) → RequestFanout | None`. Optionally split one request off the event loop into parallel warmup requests (such as prefix prefill or table encoding), parallel engine sub-requests and a gather function that merges their replies. Defaults to None.
 
 - `process_prompt(prompt: str | None, input_modalities: list[str], output_modalities: list[str], tensors: NameToTensorList | None=None, prompt_parts: list[PromptPart] | None=None, open_streams: frozenset[str]=frozenset(), **kwargs) → NameToTensorList | ProcessPromptOutput`. After media decoding, return named tensor lists or ProcessPromptOutput with tensors, metadata, optional state layout and adapter selection. Raise ValueError to refuse the request.
 

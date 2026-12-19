@@ -17,7 +17,10 @@ M* bakes the 8 static soft-prompt vectors (4 table tokens and 4 column tokens) i
 <ModelGraphFigure
   nodes={[
     { name: "tabular_encoder", role: "encoder",
-      walks: [{ name: "predict" }] },
+      walks: [
+        { name: "predict" },
+        { name: "encode_table", out: "tensor" },
+      ] },
     { name: "LLM", role: "llm", keeps: ["KV pages", "Mamba-2 states"],
       walks: [
         { name: "prefill_prefix", out: "text" },
@@ -52,7 +55,7 @@ The default config runs both nodes on one 80 GB GPU. Install the `tlp` extra (wh
 Pass the table description in `text` (or `description`), the tabular context (`x_context`, `y_context`) and query rows (`x_query`), and optional column text (`column_descriptions`).
 
 - **Single query row** (`len(x_query) == 1`): runs one prefix-cached `predict` request and returns `{"probs": [...], "logprobs": [...], "classes": [...]}`.
-- **Whole-table multi-row request** (`len(x_query) > 1`): parses the table once on the server, warms the shared prefix once via `prefill_prefix`, fans out the `Q` query rows through the engine's `predict` walk (sharing the engine's KV + Mamba-2 prefix cache, chunked prefill, and `tabular_encoder` batching), and gathers the answers into one reply `{"probs": [[...], ...], "logprobs": [[...], ...], "classes": [...]}` (shape `[Q, C]`).
+- **Whole-table multi-row request** (`len(x_query) > 1`): parses the table once on the server, runs `prefill_prefix` (LLM) and `encode_table` (one batched `KumoTabular` pass over all `Q` rows) in parallel, fans out `Q` `predict_encoded` rows through the engine (sharing KV + Mamba-2 prefix cache, chunked prefill, and `torch.compile`), and gathers the answers into one reply `{"probs": [[...], ...], "logprobs": [[...], ...], "classes": [...]}` (shape `[Q, C]`).
 
 **Python SDK**
 
@@ -177,7 +180,7 @@ Request knobs:
 |---|---|---|
 | `x_context`, `y_context`, `x_query`, `target` | `None` | Column-oriented dicts for the context table, target column, one or more query rows (`len == 1` returns 1D probs; `len > 1` fans out through the engine and returns `[Q, C]`) and target column name. |
 | `description`, `column_descriptions`, `class_descriptions`, `query_description` | `None` | Natural-language descriptions of the table, columns, classes and query row(s) (`query_description` may be a string or a list of length `Q`). |
-| `mode` | `None` | Set to `"prefill_prefix"` to warm the shared table prefix into KV and Mamba-2 caches without scoring a query row. |
+| `mode` | `None` | Set to `"prefill_prefix"` to warm the shared table prefix into KV and Mamba-2 caches without scoring a query row, or `"encode_table"` (with `output_modalities=["tensor"]`) to return raw `[Q, 8, 3136]` BF16 verdict embeddings from `tabular_encoder`. |
 | `input_ids`, `table_summary`, `row_text`, `row_texts`, `verdict_embeds_b64` | `None` | Pre-tokenized IDs (1D for single row or list of rows for whole-table) or structured `table_summary` + `row_text`/`row_texts` and base64-encoded `[8, 3136]` (or `[Q, 8, 3136]`) BF16/FP32 verdicts for `predict_encoded`. |
 | `num_options`, `classes` | required on `predict_encoded` | Number of target classes to normalize (up to 8) and optional class labels echoed in the JSON response. Provide at least one on `predict_encoded`; if both are given, `len(classes)` must equal `num_options`. |
 
