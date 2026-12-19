@@ -803,6 +803,15 @@ def test_multi_row_align_query_categories():
     assert aligned_seen.tolist() == [[0], [1], [-1]]
     assert extra_seen is None
 
+    # Int categorical column with None in a multi-row query (pandas promotes to float64, e.g. [15213.0, NaN]).
+    int_ctx = [{"kind": "tensor", "dtype": "int64", "values": [10001, 15213]}]
+    float_promoted_qry = [{"kind": "tensor", "dtype": "float64", "values": [15213.0, 94305.0]}]
+    aligned_int, extra_int = _align_query_categories(
+        int_ctx, torch.tensor([[0], [-1], [1]], dtype=torch.int64), float_promoted_qry, col_names=["zip"],
+    )
+    assert aligned_int.tolist() == [[1], [-1], [2]]
+    assert extra_int == [{"kind": "tensor", "dtype": "int64", "values": [10001, 15213, 94305]}]
+
 
 def test_multi_row_prepare_table_request_and_encoder_submodule():
     """prepare_table_request handles Q > 1 rows, rejects Q = 0, and encodes all Q rows in one call."""

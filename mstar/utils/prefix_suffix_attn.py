@@ -30,7 +30,7 @@ from torch import Tensor
 logger = logging.getLogger(__name__)
 
 _WORKSPACE_BYTES = 32 * 1024 * 1024  # 32 MiB reusable FlashInfer workspace per device
-_WORKSPACES: dict[torch.device, Tensor] = {}
+_WRAPPERS: dict[torch.device, Any] = {}
 _FLASHINFER_CHECKED = False
 _FLASHINFER_MOD: Any | None = None
 
@@ -49,12 +49,14 @@ def _get_flashinfer() -> Any | None:
     return _FLASHINFER_MOD
 
 
-def _get_workspace(device: torch.device) -> Tensor:
-    buf = _WORKSPACES.get(device)
-    if buf is None:
-        buf = torch.empty(_WORKSPACE_BYTES, dtype=torch.uint8, device=device)
-        _WORKSPACES[device] = buf
-    return buf
+def _get_ragged_wrapper(device: torch.device) -> Any:
+    wrapper = _WRAPPERS.get(device)
+    if wrapper is None:
+        fi = _get_flashinfer()
+        workspace = torch.empty(_WORKSPACE_BYTES, dtype=torch.uint8, device=device)
+        wrapper = fi.BatchPrefillWithRaggedKVCacheWrapper(workspace, kv_layout="NHD")
+        _WRAPPERS[device] = wrapper
+    return wrapper
 
 
 def _can_use_flashinfer(tensor: Tensor) -> bool:
@@ -155,7 +157,7 @@ class PrefixSuffixAttnPlan:
                 for s in suffix_lens:
                     cu.append(cu[-1] + s)
                 indptr = torch.tensor(cu, dtype=torch.int32, device="cpu")
-                wrapper = fi.BatchPrefillWithRaggedKVCacheWrapper(_get_workspace(device), kv_layout="NHD")
+                wrapper = _get_ragged_wrapper(device)
                 wrapper.plan(
                     indptr,
                     indptr,

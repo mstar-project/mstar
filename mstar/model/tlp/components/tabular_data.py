@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -112,6 +113,7 @@ def _align_query_categories(
                 f"(kind={qry_spec['kind']}), expected {ctx_spec['kind']}"
             )
         ctx_dtype = None
+        coerce_float_to_int = False
         if ctx_spec["kind"] == "tensor":
             ctx_dtype = getattr(torch, ctx_spec["dtype"])
             qry_dtype = getattr(torch, qry_spec["dtype"])
@@ -121,10 +123,9 @@ def _align_query_categories(
                     f"(dtype={qry_spec['dtype']}), expected {ctx_spec['dtype']}"
                 )
             if not ctx_dtype.is_floating_point and qry_dtype.is_floating_point:
-                raise ValueError(
-                    f"x_query categorical column {col_label!r} has non-integer value {first_valid!r} "
-                    f"(dtype={qry_spec['dtype']}), expected {ctx_spec['dtype']}"
-                )
+                # Pandas promotes integer columns containing None/NaN to float64; accept exact
+                # integer floats (e.g. 15213.0 from [15213, None]) and reject fractional values.
+                coerce_float_to_int = True
 
         col_vals = list(ctx_spec["values"])
         val_to_idx = {v: idx for idx, v in enumerate(col_vals)}
@@ -133,6 +134,13 @@ def _align_query_categories(
             if code < 0:
                 continue
             val = qry_spec["values"][code]
+            if coerce_float_to_int:
+                if not isinstance(val, int | float) or not math.isfinite(val) or not float(val).is_integer():
+                    raise ValueError(
+                        f"x_query categorical column {col_label!r} has non-integer value {val!r} "
+                        f"(dtype={qry_spec['dtype']}), expected {ctx_spec['dtype']}"
+                    )
+                val = int(val)
             pos = val_to_idx.get(val)
             if pos is None:
                 col_unseen = True
