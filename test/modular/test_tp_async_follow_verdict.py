@@ -137,6 +137,15 @@ def _stub(cache_open: bool = False, async_sched=(True, None)):
 
     stub.ingest.process_messages = _process_messages
     stub.speculator.follow = _try_follow
+    stub.yield_away_results = []   # what ``Speculator.follow_yield_away`` returns, in order
+
+    def _follow_yield_away(pending):
+        res = stub.yield_away_results.pop(0) if stub.yield_away_results else None
+        if res is not None:
+            stub.lockstep.pop_follow_head()
+        return res
+
+    stub.speculator.follow_yield_away = _follow_yield_away
     return stub
 
 
@@ -270,7 +279,7 @@ def test_leader_owes_a_marker_whenever_no_head_went_out():
     ld = _leader()
     p = _pending(4)
     assert _markers(ld, p, None) == [("w1", 4)]
-    assert _markers(ld, p, types.SimpleNamespace(tp_seq=-1)) == [("w1", 4)]
+    assert _markers(ld, p, types.SimpleNamespace(tp_seq=-1, is_yield_away=False)) == [("w1", 4)]
     assert _markers(ld, p, types.SimpleNamespace(tp_seq=5)) == []
 
 
@@ -797,3 +806,153 @@ def test_with_the_prefix_cache_open_a_follower_takes_a_voided_heads_moves_before
     assert s.engine_manager.applied == [("r9", MoveKind.RESERVE)], "the build ran ahead of the head's moves"
     s.lockstep.pop_follow_head()
     assert s.engine_manager.applied == [("r9", MoveKind.RESERVE)], "the pop applied the head's moves twice"
+
+
+# ------------------------------------------- a yield-away built during N
+
+def _nospec_then(from_seq, yield_away_seq):
+    return TPNoSpeculation(node_name=NODE, graph_walk=WALK, spec_from_seq=from_seq, yield_away_seq=yield_away_seq)
+
+
+def _plain(rids, seq):
+    return ScheduleTPNode(node_name=NODE, graph_walk=WALK, request_ids=list(rids), spec_seq=seq)
+
+
+def _yield_away(node=NODE):
+    return types.SimpleNamespace(tp_seq=-1, is_yield_away=True, node_batch=types.SimpleNamespace(node_name=node))
+
+
+def test_the_marker_names_the_yield_away_sent_next_to_the_followers_that_take_it():
+    ld = _leader()
+    ld.lockstep._followers = {NODE: ["w1"], "other": ["w2"]}
+    ld.lockstep._broadcast_seq = 7
+    p = _pending(4)
+
+    ld.lockstep.maybe_broadcast_nospec(p, _yield_away())
+    assert [m.body.yield_away_seq for _, m in ld.sent] == [7]
+    # a yield-away w1 does not follow, or of a node this rank does not lead, is none of w1's
+    for speculation in (_yield_away("other"), _yield_away("not-led"), None):
+        ld.sent.clear()
+        ld.lockstep.maybe_broadcast_nospec(p, speculation)
+        assert [m.body.yield_away_seq for _, m in ld.sent] == [-1]
+
+
+def test_a_follower_remembers_which_yield_away_a_marker_names():
+    s = _stub()
+    s.lockstep.enqueue_no_spec(_nospec_then(4, 5))
+    s.lockstep.enqueue_no_spec(_nospec(6))
+    assert s.lockstep.is_no_spec(4) and s.lockstep.yield_away_after(4) == 5
+    assert s.lockstep.yield_away_after(6) == -1
+
+
+def test_await_builds_and_arms_the_yield_away_during_N():
+    s = _stub()
+    spec = _spec()
+    s.yield_away_results = [spec]
+    s.lockstep.enqueue_no_spec(_nospec_then(4, 5))
+    s.lockstep.enqueue_follow(_plain(["r1"], 5))
+    armed = []
+    assert _await(s, _pending(4, _future(s, _output(), done_after=10)), armed.append) == (None, spec)
+    assert armed == [spec] and s.lockstep.follow_head() is None
+    assert s.communicator.waits == 0
+
+
+def test_await_waits_during_N_for_the_yield_away_the_marker_names():
+    s = _stub()
+    spec = _spec()
+    s.yield_away_results = [spec]
+    s.lockstep.enqueue_no_spec(_nospec_then(4, 5))
+    s.communicator.deliveries = {2: [_plain(["r1"], 5)]}
+    assert _await(s, _pending(4, _future(s, _output(), done_after=10))) == (None, spec)
+    assert s.communicator.waits == 2
+
+
+def test_await_waits_for_the_yield_away_behind_a_marker_that_lands_after_N_is_done():
+    """The marker wakes the follower before the step sent right behind it lands."""
+    s = _stub()
+    spec = _spec()
+    s.yield_away_results = [spec]
+    s.communicator.deliveries = {2: [_nospec_then(4, 5)], 3: [_plain(["r1"], 5)]}
+    # as the real one: nothing to build until the step it names is here
+    build = s.speculator.follow_yield_away
+    s.speculator.follow_yield_away = lambda pending: build(pending) if s.lockstep.follow_head() else None
+    out = _output()
+    assert _await(s, _pending(4, _future(s, out, done_after=1))) == (out, spec)
+    assert s.communicator.waits == 3
+
+
+def test_await_stops_waiting_for_a_yield_away_the_leader_failed_to_send():
+    """The leader's error handler sends N's marker again, naming no step."""
+    s = _stub()
+    s.lockstep.enqueue_no_spec(_nospec_then(4, 5))
+    s.communicator.deliveries = {2: [_nospec(4)]}
+    out = _output()
+    assert _await(s, _pending(4, _future(s, out, done_after=1))) == (out, None)
+    assert s.communicator.waits == 2
+
+
+def test_await_does_not_wait_for_a_yield_away_that_came_with_no_rows():
+    """The builder takes such a step off the FIFO and builds nothing."""
+    s = _stub()
+    s.speculator.follow_yield_away = lambda pending: s.lockstep.pop_follow_head() and None
+    s.lockstep.enqueue_no_spec(_nospec_then(4, 5))
+    s.lockstep.enqueue_follow(_plain([], 5))
+    out = _output()
+    assert _await(s, _pending(4, _future(s, out, done_after=1))) == (out, None)
+    assert s.communicator.waits == 1
+
+
+def test_await_retries_a_yield_away_not_yet_buildable_while_N_runs():
+    s = _stub()
+    spec = _spec()
+    s.yield_away_results = [None, None, spec]
+    s.lockstep.enqueue_no_spec(_nospec_then(4, 5))
+    s.lockstep.enqueue_follow(_plain(["r1"], 5))
+    assert _await(s, _pending(4, _future(s, _output(), done_after=10))) == (None, spec)
+    assert s.communicator.waits == 2
+
+
+def test_await_leaves_a_yield_away_it_cannot_build_during_N_to_the_serial_path():
+    s = _stub()
+    head = _plain(["r1"], 5)
+    s.lockstep.enqueue_no_spec(_nospec_then(4, 5))
+    s.lockstep.enqueue_follow(head)
+    out = _output()
+    assert _await(s, _pending(4, _future(s, out, done_after=2))) == (out, None)
+    assert s.communicator.waits == 2
+    assert s.lockstep.follow_head() is head
+
+
+def test_await_builds_only_the_step_the_marker_names():
+    """A step the leader built after N may take N's outputs: it waits for the serial path."""
+    s = _stub()
+    s.yield_away_results = [_spec()]
+    head = _plain(["r1"], 6)
+    s.lockstep.enqueue_no_spec(_nospec_then(4, 5))
+    s.lockstep.enqueue_follow(head)
+    out = _output()
+    assert _await(s, _pending(4, _future(s, out, done_after=1))) == (out, None)
+    assert s.lockstep.follow_head() is head
+
+
+def test_a_leader_sends_the_marker_after_building_the_yield_away_and_just_before_it(monkeypatch):
+    """The real ``Speculator.build``: during step 0 nothing loops back, so row 1's step is built as a
+    yield-away; the marker for step 0 names it and goes out right before it."""
+    w, sched, state, rec = _tp_loop(monkeypatch)
+    sent = []
+    w.speculator._choose_spec_target = lambda batch: None
+
+    def broadcast(node_batch, **k):
+        sent.append(("step", list(node_batch.request_ids)))
+        return len(sent)
+
+    def marker(pending, speculation):
+        sent.append(("marker", pending.tp_seq, getattr(speculation, "is_yield_away", False)))
+
+    w.lockstep.broadcast, w.lockstep.maybe_broadcast_nospec = broadcast, marker
+    # ``_looping_worker`` stubs the build out; this test is about the real one
+    w.speculator.build = speculation_mod.Speculator.build.__get__(w.speculator)
+    with pytest.raises(_StopLoopError):
+        w.run()
+    i = sent.index(("step", [1]))
+    assert sent[i - 1][0] == "marker" and sent[i - 1][2], (sent, rec.errors)

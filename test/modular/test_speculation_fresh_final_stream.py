@@ -156,7 +156,7 @@ def _follower_speculation(final: bool):
     )
     lockstep = SimpleNamespace(
         follow_head=lambda: head,
-        settle_delta=lambda caught_up: True,
+        settle_behind=lambda in_flight: True,
         unread_rows=lambda h, rids: set(),
         tp_rids=lambda h: list(h.request_ids),
         pop_ready_rids=lambda *a, **k: PopReadyResult(

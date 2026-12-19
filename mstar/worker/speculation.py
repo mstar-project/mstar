@@ -939,18 +939,8 @@ class Speculator:
         # returning here makes progress where reading the half-applied state as
         # "not ready" never could.
         # Of the steps before the head, only N may still index a page of the head's hit, or hold pages back
-        committed = pending.node_batch.commit_done
-        caught_up = committed.is_set()
-        while not self.lockstep.settle_delta(caught_up):
-            if not self.lockstep.awaits_commit(pending.node_batch.request_ids):
-                return None
-            if caught_up:
-                raise SystemExit(
-                    f"TP ranks diverged: rank 0's moves still wait on step seq {pending.tp_seq} after it committed here"
-                )
-            # every exit of N's step releases its commit
-            committed.wait()
-            caught_up = True
+        if not self.lockstep.settle_behind(pending):
+            return None
 
         batch_N = pending.batch
         # The leader names its rids by wire string; these are this rank's handles.
@@ -1188,7 +1178,6 @@ class Speculator:
                         speculation.node_batch,
                         speculative=True, spec_from_seq=pending.tp_seq,
                     )
-            self.lockstep.maybe_broadcast_nospec(pending, speculation)
             # ``yield_away_from_target`` stays None when the admit
             # refused, so the non-speculative path below schedules
             # without the fairness exclusion — it should be free to pick
@@ -1212,6 +1201,8 @@ class Speculator:
                     batch = self.scheduler.next_batch(exclude_target=yield_away_from_target)
                 if batch is not None:
                     speculation = self._yield_away_speculation(batch)
+            # After the yield-away is built, which the marker names to the followers that take it next
+            self.lockstep.maybe_broadcast_nospec(pending, speculation)
             if speculation is not None and speculation.is_yield_away:
                 # A leader stamps the seq it sends; a follower's
                 # batch keeps the one it came off the FIFO with.
@@ -1219,6 +1210,17 @@ class Speculator:
                 speculation.tp_seq = ya_seq if ya_seq >= 0 else speculation.scheduled_batch.tp_seq
 
         return speculation, yield_away_from_target
+
+    def follow_yield_away(self, pending: PendingBatch) -> Speculation | None:
+        """A follower's build, during ``pending`` (N), of the yield-away the leader built during N and sent after
+        N's marker. Its rows are none of N's and the leader built it before N's outputs were processed, so
+        building it here before they are gives the same step. None leaves it to the serial path."""
+        batch = self.scheduler.build_follow_during(pending)
+        if batch is None:
+            return None
+        speculation = self._yield_away_speculation(batch)
+        speculation.tp_seq = batch.tp_seq
+        return speculation
 
     def _yield_away_speculation(
         self, batch: ScheduledBatch, gave_way: bool = False,

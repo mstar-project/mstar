@@ -13,6 +13,8 @@ seq on the batch it returns.
 """
 
 import sys
+import threading
+import types
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -27,7 +29,7 @@ from mstar.graph.runtime.base import (
 )
 from mstar.testing_utils.worker import bound, make_scheduler
 from mstar.utils.containers import ParallelList
-from mstar.utils.ipc_format import ScheduleTPNode  # noqa: E402
+from mstar.utils.ipc_format import MoveKind, OffloadDelta, ScheduleTPNode  # noqa: E402
 
 
 def _edge_block(rids) -> ColumnarEdgeSpecs:
@@ -256,6 +258,82 @@ def test_serial_tp_follow_waits_when_a_rid_is_not_ready_and_pops_nothing():
     assert bound(sched, manager).next_batch() is None
     assert NODE in queue.per_request_queues["r0"].ready_node_names
     assert len(sched.lockstep._follow_fifo) == 1
+
+
+# ------------------------------------------------- a yield-away built during N
+
+class _MovingEngine(_FakeEngine):
+    """Lands a move only once the step before it committed, as a move of one of its rows does."""
+
+    def __init__(self):
+        super().__init__()
+        self.calls = []
+
+    def apply_resident_delta(self, delta, rebuilding, caught_up):
+        self.calls.append(caught_up)
+        if not caught_up:
+            return False
+        while delta.pop_left() is not None:
+            pass
+        return True
+
+
+def _in_flight(rids, committed=False):
+    done = threading.Event()
+    if committed:
+        done.set()
+    return types.SimpleNamespace(tp_seq=8, node_batch=types.SimpleNamespace(commit_done=done, request_ids=list(rids)))
+
+
+def _plain(rids, seq=9):
+    return ScheduleTPNode(node_name=NODE, graph_walk=WALK, request_ids=list(rids), spec_seq=seq)
+
+
+def test_a_follower_builds_the_yield_away_while_its_step_runs_and_counts_it_as_a_follow_step():
+    sched = _sched()
+    manager = _FakeRequestStateManager(_FakeQueue(["r0", "r1"]))
+    bound(sched, runtime=manager.runtime)
+    sched.lockstep.enqueue_follow(_plain(["r0", "r1"]))
+    batch = bound(sched, manager).build_follow_during(_in_flight(["x"]))
+    assert set(batch.request_to_worker_graph) == {"r0", "r1"} and batch.tp_seq == 9
+    assert sched.lockstep.follow_head() is None
+    assert sched.num_consec_tp_follower_batches == 1 and sched.batch_number == 1
+
+
+def test_a_yield_away_whose_moves_wait_on_the_running_steps_commit_is_built_after_it():
+    engine = _MovingEngine()
+    sched = _sched(engine)
+    manager = _FakeRequestStateManager(_FakeQueue(["r0"]))
+    bound(sched, runtime=manager.runtime)
+    head = _plain(["r0"])
+    head.resident_delta = OffloadDelta.new()
+    head.resident_delta.add(MoveKind.OFFLOAD, "x", "kv", 3)  # a row of the running step
+    sched.lockstep.enqueue_follow(head)
+    step = _in_flight(["x"])
+    threading.Timer(0.05, step.node_batch.commit_done.set).start()
+    batch = bound(sched, manager).build_follow_during(step)
+    assert batch is not None and set(batch.request_to_worker_graph) == {"r0"}
+    assert engine.calls == [False, True]
+
+
+class _ShortEngine(_FakeEngine):
+    """A reload that does not fit yet, whatever has committed."""
+
+    def apply_resident_delta(self, delta, rebuilding, caught_up):
+        return False
+
+
+def test_a_yield_away_whose_reload_does_not_fit_after_the_commit_is_left_to_the_serial_path():
+    """The serial path retries such a move, so building early gives up rather than call the ranks diverged."""
+    sched = _sched(_ShortEngine())
+    manager = _FakeRequestStateManager(_FakeQueue(["r0"]))
+    bound(sched, runtime=manager.runtime)
+    head = _plain(["r0"])
+    head.resident_delta = OffloadDelta.new()
+    head.resident_delta.add(MoveKind.RELOAD, "r0", "kv", 3)
+    sched.lockstep.enqueue_follow(head)
+    assert bound(sched, manager).build_follow_during(_in_flight(["x"], committed=True)) is None
+    assert sched.lockstep.follow_head() is head
 
 
 # ------------------------------------------------------------ FIFO accessors

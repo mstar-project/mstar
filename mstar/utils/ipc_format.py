@@ -339,6 +339,8 @@ class TPNoSpeculation(MessageBody):
     node_name: str
     graph_walk: str
     spec_from_seq: int
+    # the seq of the yield-away the leader built during step spec_from_seq and sends next, to this follower; -1 none
+    yield_away_seq: int = -1
 
 @dataclass
 class WorkerMessage:
