@@ -22,7 +22,8 @@ _decode, _unkeyed, _chunk_ends, _admit_restores, _admit_snaps, _admit_taken,
 _preplan_taken, _reserved}, KDAManager._verifying, KVManager._deferred, RingKVManager._committed_frames,
 RollingKVManager.{_requests, _admit_taken, _wants, _reserved} and SizedValueStore._requests
 (purged by remove_request), ResidentPlanner.{_slot_of, _touched, _row_set} (purged by
-release), SamplerCells._cells and SamplerResource._sampled_rids (purged by the
+release), StepRunner._prefix_counted (purged by StepRunner.remove_request),
+SamplerCells._cells and SamplerResource.{_sampled_rids, _filtering_rids} (purged by the
 sampler's remove_request), HostFields._fields (purged by the engine's
 remove_request), RopeManager.{_counters, _deferred} and LongRopeManager._long_rids (purged by their
 remove_request), Glm5NextLLMSubmodule._mid_prefill (purged by cleanup_request), and WorkerProfileInfo.

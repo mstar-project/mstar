@@ -813,14 +813,19 @@ def test_a_captured_rel_bias_step_replays_rows_its_launch_and_verify_span_cover(
             _plan_rel(manager, rows, lease=lease)
 
 
-@pytest.mark.parametrize(("sms", "route"), [(148, ("DECODE", 1)), (80, ("TRITON", 1))])
-def test_rel_bias_decode_rows_take_the_route_of_the_devices_split_plan(monkeypatch, sms, route):
-    """64 decode rows over 8 KV heads of a full layer: on 148 SMs vLLM's plan gives them one split of its decode
-    launch, on 80 none, and they run as a prompt step's do (vLLM's Triton kernel, with no tml-fa4)."""
+@pytest.mark.parametrize(("sms", "q_len", "route"), [
+    (148, 1, ("DECODE", 1)),
+    (80, 1, ("DECODE", 1)),
+    (148, 25, ("TRITON", 1)),
+])
+def test_rel_bias_decode_rows_take_the_route_of_the_devices_split_plan(monkeypatch, sms, q_len, route):
+    """64 rows over 8 KV heads of a full layer: `plan_decode_attention` clamps full-layer splits to at least 1
+    whenever `decode_tile_fits` holds (on both 148 and 80 SMs), and returns 0 — routing to vLLM's Triton kernel —
+    when `q_len * group` exceeds the decode tile."""
     from mstar.engine.resources.attn import rel_bias_vllm
 
     monkeypatch.setattr(rel_bias_vllm, "_num_sms", lambda device: sms)
-    plan = _plan_rel(_rel_bias_manager(decode=True), [([1 + i % 63], 3, 1) for i in range(64)])
+    plan = _plan_rel(_rel_bias_manager(decode=True), [([1 + i % 63] * q_len, 3, q_len) for i in range(64)])
     assert (plan.kernel.name, plan.splits) == route
 
 

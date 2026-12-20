@@ -15,7 +15,6 @@ from __future__ import annotations
 
 try:
     import triton as _triton  # noqa: F401
-    from triton.language.extra.cuda import gdc_launch_dependents as _gdc_check  # noqa: F401
 except ImportError:
     __all__ = []
 else:

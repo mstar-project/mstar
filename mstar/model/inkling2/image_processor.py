@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 import torch
 
-from mstar.model.media_limits import IMAGE_FORMATS, check_image_size, decoding_upload
+from mstar.model.media_limits import PILLOW_IMAGE_FORMATS, check_image_size, decoding_upload
 
 if TYPE_CHECKING:
     from PIL import Image
@@ -37,9 +37,20 @@ def image_grid(height: int, width: int) -> tuple[int, int, int]:
 
 
 def _rgb(image: Image.Image) -> torch.Tensor:
-    if image.has_transparency_data:
-        from PIL import Image
+    from PIL import Image
 
+    if image.mode == "I" or image.mode.startswith("I;16"):
+        # Pillow's convert("RGB") clips 16-bit grayscale values above 255 to white; scale down to 8-bit first,
+        # preserving any 16-bit color-key transparency (`tRNS`) before shifting.
+        src = np.asarray(image, dtype=np.int32)
+        gray = (np.clip(src, 0, 65535) >> 8).astype(np.uint8)
+        trns = image.info.get("transparency")
+        if isinstance(trns, int):
+            alpha = np.where(src == trns, np.uint8(0), np.uint8(255))
+            image = Image.fromarray(np.stack([gray, alpha], axis=-1))
+        else:
+            image = Image.fromarray(gray)
+    if image.has_transparency_data:
         # Blend onto 8-pixel squares, with integer rounding to the nearest RGB value.
         y, x = np.ogrid[:image.height, :image.width]
         levels = np.where((y // 8) % 2 == (x // 8) % 2, np.uint8(204), np.uint8(153))
@@ -53,14 +64,14 @@ def read_image(filepath: str) -> torch.Tensor:
     """Decode an upload to uint8 [3, H, W], retaining alpha for Inkling's checkerboard."""
     from PIL import Image
 
-    fmt, _ = check_image_size(filepath)
+    fmt, _ = check_image_size(filepath, formats=PILLOW_IMAGE_FORMATS)
     with decoding_upload(filepath, "the image"):
         source: str | io.BytesIO = filepath
         if fmt == "JPEG":
             # Match the reference decoder for JPEGs missing only the end marker.
             data = Path(filepath).read_bytes()
             source = io.BytesIO(data if data.endswith(b"\xff\xd9") else data + b"\xff\xd9")
-        with Image.open(source, formats=IMAGE_FORMATS) as image:
+        with Image.open(source, formats=PILLOW_IMAGE_FORMATS) as image:
             # Refuse an image that alone exceeds the request budget before decoding or compositing it.
             _, rows, cols = image_grid(image.height, image.width)
             check_image_tokens(rows * cols)

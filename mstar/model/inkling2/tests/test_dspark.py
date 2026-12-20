@@ -370,9 +370,12 @@ def test_strict_mtp_safetensors_load_precision_and_a_bf16_step(tmp_path):
     tensors = _make_mtp_tensors(cfg, dtype=torch.bfloat16)
     save_file(tensors, str(tmp_path / "mtp.safetensors"))
 
+    from mstar.model.inkling2.inkling2_model import _DRAFTER_FP32_MODULES
+
     target = _StubTarget(cfg, dtype=torch.bfloat16)
+    precision = NodePrecision(torch.bfloat16, fp32_modules=_DRAFTER_FP32_MODULES, autocast=False)
     spec = Inkling2DSpark(cfg, checkpoint_dir=tmp_path)
-    drafter = spec.build(device="cpu", precision=NodePrecision(torch.bfloat16))
+    drafter = spec.build(device="cpu", precision=precision)
     # Derived buffers start as NaN until finalize()
     assert torch.isnan(drafter.fuse_alpha).all()
     assert torch.isnan(drafter.markov_head.fold_weight).all()
@@ -397,11 +400,12 @@ def test_strict_mtp_safetensors_load_precision_and_a_bf16_step(tmp_path):
     assert not any("embed_tokens" in name or "lm_head" in name for name in drafter.state_dict())
     assert drafter.target is target
 
-    # Precision casts keep the fp32 RNN bias and RoPE frequencies, and the model dtype elsewhere: the tap mix
-    # weights too, as vLLM stores them
-    precision = NodePrecision(torch.bfloat16, autocast=False)
-    apply_precision(drafter, precision)
-    apply_loaded_precision(drafter, precision)
+    # Precision casts keep the fp32 RNN bias and RoPE frequencies via the node's fp32_modules globs,
+    # and the model dtype elsewhere: the tap mix weights too, as vLLM stores them
+    holder = nn.Module()
+    holder.drafter = drafter
+    apply_precision(holder, precision)
+    apply_loaded_precision(holder, precision)
     assert drafter.rope_inv_freq.dtype == drafter.markov_head.rnn_bias.dtype == torch.float32
     assert torch.equal(drafter.fuse_alpha, F.softmax(drafter.fuse_weight.float(), -1).to(torch.bfloat16))
     # the RNN projection's weight stays in the model dtype, with no fp32 copy beside it
@@ -567,6 +571,61 @@ def test_add_softcap_kernel_rounds_as_the_torch_ops_do():
     assert torch.equal(torch.compile(step, fullgraph=True)(base, bias), got)
     with pytest.raises(ValueError, match="two \\[rows, V\\] tensors of one dtype"):
         add_softcap_(base[:, 3], bias.float(), 30.0)
+
+
+@requires_cuda
+def test_qk_norm_rope_triton_cuda_matches_torch():
+    """`qk_norm_rope_` on CUDA matches its eager torch path across Q/K heads, leaves V untouched, and handles T=0."""
+    torch.manual_seed(6)
+    num_tokens, nhq, nhk, nhv, head_dim = 13, 24, 8, 8, 128
+    qkv = torch.randn(num_tokens, (nhq + nhk + nhv) * head_dim, device="cuda", dtype=torch.bfloat16)
+    q_weight = (1.0 + 0.1 * torch.randn(head_dim, device="cuda")).to(torch.bfloat16)
+    k_weight = (1.0 + 0.1 * torch.randn(head_dim, device="cuda")).to(torch.bfloat16)
+    positions = torch.tensor([0, 1, 2, 7, 13, 19, 31, 4, 5, 6, 8, 9, 10], device="cuda", dtype=torch.long)
+    cos_sin = _vllm_cos_sin_cache(1_000_000.0, head_dim, 64, "cuda")
+
+    got = qkv.clone()
+    qk_norm_rope_(got, positions, q_weight, k_weight, cos_sin, nhq, nhk, 1e-6)
+    ref = qkv.cpu().clone()
+    qk_norm_rope_(ref, positions.cpu(), q_weight.cpu(), k_weight.cpu(), cos_sin.cpu(), nhq, nhk, 1e-6)
+
+    qk_cols = (nhq + nhk) * head_dim
+    assert torch.equal(got[:, qk_cols:], qkv[:, qk_cols:])
+    torch.testing.assert_close(got[:, :qk_cols].cpu().float(), ref[:, :qk_cols].float(), atol=2e-2, rtol=1e-2)
+    qk_norm_rope_(got[:0], positions[:0], q_weight, k_weight, cos_sin, nhq, nhk, 1e-6)
+
+
+@requires_cuda
+def test_rope_triton_cuda_matches_torch():
+    """`rope_` on CUDA matches its eager torch path, including on a row-strided slice, and handles T=0."""
+    torch.manual_seed(7)
+    num_tokens, nhk, head_dim = 13, 8, 128
+    buf = torch.randn(num_tokens, 2 * nhk, head_dim, device="cuda", dtype=torch.bfloat16)
+    positions = torch.tensor([0, 3, 11, 27, 42, 1, 2, 8, 9, 15, 22, 33, 63], device="cuda", dtype=torch.long)
+    cos_sin = _vllm_cos_sin_cache(1_000_000.0, head_dim, 64, "cuda")
+
+    got = buf.clone()
+    rope_(got[:, :nhk], positions, cos_sin)
+    ref = buf.cpu().clone()
+    rope_(ref[:, :nhk], positions.cpu(), cos_sin.cpu())
+
+    assert torch.equal(got[:, nhk:], buf[:, nhk:])
+    torch.testing.assert_close(got[:, :nhk].cpu().float(), ref[:, :nhk].float(), atol=2e-2, rtol=1e-2)
+    rope_(got[:0, :nhk], positions[:0], cos_sin)
+
+
+@requires_cuda
+@pytest.mark.parametrize("width", [9216, 1500], ids=["dspark-9216", "unaligned-1500"])
+def test_silu_and_mul_triton_cuda_matches_torch(width):
+    """`silu_and_mul` on CUDA matches its eager torch path for full and non-block-aligned widths, and handles T=0."""
+    torch.manual_seed(8)
+    x = (torch.randn(13, 2 * width, device="cuda") * 2.0).to(torch.bfloat16)
+    got = silu_and_mul(x)
+    ref = silu_and_mul(x.cpu())
+    assert got.dtype == torch.bfloat16 and got.shape == (13, width)
+    torch.testing.assert_close(got.cpu().float(), ref.float(), atol=2e-2, rtol=1e-2)
+    empty = silu_and_mul(x[:0])
+    assert empty.shape == (0, width) and empty.dtype == torch.bfloat16
 
 
 def _vllm_cos_sin_cache(theta: float, head_dim: int, max_position: int, device: str) -> torch.Tensor:
