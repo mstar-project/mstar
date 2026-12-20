@@ -656,12 +656,23 @@ def test_prefill_rewrites_value_refuses_mid_prefill_read():
 
 
 def test_a_keyed_node_refuses_a_pool_whose_backend_writes_no_snapshots():
+    class _NoSnapshotsLinearAttnSpec(LinearAttnSpec):
+        @property
+        def writes_prefix_snapshots(self) -> bool:
+            return False
+
     specs = _specs(prefix_slots=2)
-    specs["gdn"] = LinearAttnSpec(resource_key="gdn", nodes={"LLM"}, config=LinearAttnConfig(
+    specs["gdn"] = _NoSnapshotsLinearAttnSpec(resource_key="gdn", nodes={"LLM"}, config=LinearAttnConfig(
         recurrent_state="state", variant=LinearAttnVariant.MAMBA2,
     ))
     problems = list(_unskippable_resources(list(specs.values()), _Keyed()))
     assert problems and "'state' cannot serve a request" in problems[0], problems
+
+    mamba_specs = _specs(prefix_slots=2)
+    mamba_specs["gdn"] = LinearAttnSpec(resource_key="gdn", nodes={"LLM"}, config=LinearAttnConfig(
+        recurrent_state="state", variant=LinearAttnVariant.MAMBA2,
+    ))
+    assert list(_unskippable_resources(list(mamba_specs.values()), _Keyed())) == []
 
 
 # an undeclared dependency is reported by `spec_dependency_problems`, and mustn't crash this check

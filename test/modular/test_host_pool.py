@@ -80,3 +80,12 @@ def test_a_copy_back_to_the_device_doesnt_wait_behind_copies_to_the_host():
     assert overlapped, "the copy back waited for a copy to the host it doesn't read"
     assert back.tolist() == [2.0] * 256
     assert out.view.tolist() == [1.0] * 256
+
+
+def test_empty_view_at_end_of_full_pool():
+    pool = HostPool(32, torch.device("cpu"))
+    full = pool.take(32)
+    assert full == HostSlice(0, 32)
+    empty = pool.view(HostSlice(32, 0), torch.float32, torch.Size((0, 2)))
+    assert empty.shape == (0, 2) and empty.dtype == torch.float32
+    pool.give(full)

@@ -196,11 +196,9 @@ class Inkling2Model(MultimodalDecoderModel):
                 updates={SHORT_CONV: ShortConv(kernel=c.conv_kernel_size, writes_snapshots=True)},
                 verify_span=k + 1,
             ),
-            # the checkpoint's requests sample at temperature 1.0 with no filters (generation_config.json), so the
-            # lean unfiltered verify path serves them directly
             Sampler(
                 SAMPLER, nodes={"LLM"}, vocab_size=c.unpadded_vocab_size, verify=k,
-                min_p=bool(self.sampling_defaults.get("min_p")), unfiltered_lean=bool(k),
+                min_p=bool(self.sampling_defaults.get("min_p")),
             ),
         ]
         if self._drafter is not None:
@@ -246,7 +244,9 @@ class Inkling2Model(MultimodalDecoderModel):
     def kernel_settings(self) -> dict[str, dict[str, Any]]:
         if not self._k:
             return super().kernel_settings()
-        return {DRAFT_RNN: {"max_slots_of": KV_CACHE}}
+        # the checkpoint's requests sample at temperature 1.0 with no filters (generation_config.json), so the
+        # lean unfiltered verify path serves them directly
+        return {DRAFT_RNN: {"max_slots_of": KV_CACHE}, SAMPLER: {"unfiltered_lean": True}}
 
     def get_chunking_policies(self) -> dict[str, tuple[ChunkingPolicy, ...]]:
         """A prompt is cut into steps of at most `LLMSubmodule.MAX_BATCH_TOKENS` tokens; the convolution states and

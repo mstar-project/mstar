@@ -18,7 +18,7 @@ export const ModelCards = ({ models = [] }) => {
   ];
   const tagLabel = {
     text: "text", image: "image", video: "video", audio: "audio", action: "action",
-    embedding: "embedding", state: "robot state", camera: "camera poses",
+    embedding: "embedding", state: "robot state", camera: "camera poses", table: "table",
   };
   const filters = [["all", "All", models.length]].concat(
     vocab

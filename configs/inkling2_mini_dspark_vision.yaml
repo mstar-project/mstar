@@ -16,5 +16,5 @@ resources:
   draft_kv:
     max_num_pages: 15872
   sconv:
-    max_slots: 65
+    max_slots: 257
     prefix_slots: 128

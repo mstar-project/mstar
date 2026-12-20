@@ -62,7 +62,9 @@ def address(
     if snapshots is not None:
         # a snapshot ``offset`` tokens into its row takes the inputs before it; a (0, 0, sink) one writes the sink
         row, offset, snap = snapshots.long().unbind(1)
-        before = (cu[row, None] + offset[:, None] - 1 - lags).clamp(min=0).flatten()
+        before = torch.maximum(
+            cu[row, None] + offset[:, None] - 1 - lags, cu[row, None],
+        ).clamp(max=pos.shape[0] - 1).flatten()
         tail = torch.cat([tail, torch.stack([before, snap.repeat_interleave(kernel - 1), pos[before] % ring])], dim=1)
     return ShortConvAddress(pos, seq_idx.int(), cu[seq_idx].int(), slots[:, None], slot_mapping, tail, padding)
 
