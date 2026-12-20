@@ -23,7 +23,8 @@ bias on every row (`triton_refusal`), so an attention without one runs on SM100 
 
 What the decode kernel can't take runs as a prompt step does, as in vLLM. A mixed step's rows
 all run as a prompt step's, its decode rows too, where vLLM sends them to its decode kernel:
-vLLM orders a mixed step's decode rows first, and M*'s steps keep the scheduler's order.
+M* puts decode rows first on a mixed step when the attention backend takes a `CombinedSplit`
+(as Qwen3, Qwen3.5 and Ripple do), which `rel_bias` does not take yet.
 
 ``plan`` stages each label's rows as a dense block table, the query offsets and each row's key
 count, through one ``PinnedStager`` copy (`aiter.stage_plan`, whose layout this shares). Under a

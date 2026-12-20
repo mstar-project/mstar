@@ -7,9 +7,9 @@ model: "inkling2_mini"
 # and ~4.1 GiB of draft_kv. kv_cache's 8192 pages of 128 tokens of every visit are 192 GiB, 5 such requests or ~45
 # of 128K; draft_kv's 16384 pages of its 3 layers are 24 GiB, as many tokens. Each request's convolution states
 # take a slot (inkling2_mini.yaml has the formula), whose ring of 16 entries holds a verify block and the taps before
-# it: ~10.2 MB a slot, ~665 MB for the 65 slots, and ~1.3 GB (1,248 MiB) for 128 more that keep prefix snapshots (the
-# ring a prompt leaves where a page of kv_cache and of draft_kv both end, which a prefix hit there restores). With
-# weights of ~20 GB they leave ~19 GB of the GPU free after startup.
+# it: ~10.2 MB a slot, ~2.6 GB for 257 slots (256 live requests + 1 sink), and ~1.3 GB (1,248 MiB) for 128 more that
+# keep prefix snapshots (the ring a prompt leaves where a page of kv_cache and of draft_kv both end, which a prefix
+# hit there restores). With weights of ~20 GB they leave ~17 GB of the GPU free after startup.
 max_seq_len: 1048576
 model_kwargs:
   draft:
@@ -23,5 +23,5 @@ resources:
   draft_kv:
     max_num_pages: 16384
   sconv:
-    max_slots: 65
+    max_slots: 257
     prefix_slots: 128

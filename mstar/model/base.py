@@ -1405,8 +1405,9 @@ class Model(ABC):
         """
         return None
 
-    def session_node(self, model_kwargs: Mapping[str, Any]) -> str | None:
-        """The node whose session store this request reads or writes, or None when it names no session."""
+    def session_affinity(self, model_kwargs: Mapping[str, Any]) -> tuple[str, str] | None:
+        """``(node_name, session_id)`` when this request must stay on the replica
+        holding its session, or None when it names no session."""
         return None
 
     def get_node_precision(self, node_name: str) -> NodePrecision:

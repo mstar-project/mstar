@@ -87,7 +87,8 @@ mod flex {
                 "false" | "f" | "no" | "n" | "off" | "0" => Ok(Some(false)),
                 _ => Err(Error::custom(format!("expected a boolean, got {s:?}"))),
             },
-            Some(Value::Number(n)) => match n.as_i64() {
+            // pydantic takes 0 and 1, and 0.0 and 1.0
+            Some(Value::Number(n)) => match n.as_i64().or_else(|| n.as_f64().and_then(float_to_i64)) {
                 Some(0) => Ok(Some(false)),
                 Some(1) => Ok(Some(true)),
                 _ => Err(Error::custom(format!("expected a boolean, got {n}"))),
@@ -149,9 +150,14 @@ pub struct ChatCompletionRequest {
     /// Single-choice responses only: anything but 1 is refused.
     #[serde(default, deserialize_with = "flex::opt_i64")]
     pub n: Option<i64>,
-    /// Stop sequences are not applied, so a non-empty one is refused.
+    /// A string or a list of them, checked by the adapter (`stop_strings`); the
+    /// chat route ends the answer at the first to appear.
     #[serde(default)]
     pub stop: Option<Value>, // str | [str]
+    /// The stop string that ends the answer goes out as its end (vLLM's
+    /// `include_stop_str_in_output`). Absent / null / false cut it off.
+    #[serde(default, deserialize_with = "flex::opt_bool")]
+    pub include_stop_str_in_output: Option<bool>,
     #[serde(default, deserialize_with = "flex::opt_i64")]
     pub seed: Option<i64>,
     /// `bool | None` in Python (default False); accept an explicit `null`
@@ -417,6 +423,56 @@ mod tests {
         let r = chat(r#"{"messages":[]}"#);
         assert_eq!(r.stream, None); // absent
         assert_eq!(r.temperature, None);
+    }
+
+    #[test]
+    fn include_stop_str_in_output_is_a_declared_bool() {
+        let include = |v: &str| {
+            let r = chat(&format!(r#"{{"messages":[],"include_stop_str_in_output":{v}}}"#));
+            assert!(!r.extra.contains_key("include_stop_str_in_output"), "{v}");
+            r.include_stop_str_in_output
+        };
+        assert_eq!(include("true"), Some(true));
+        assert_eq!(include(r#""false""#), Some(false));
+        assert_eq!(include("null"), None);
+        assert_eq!(chat(r#"{"messages":[]}"#).include_stop_str_in_output, None);
+        assert!(serde_json::from_str::<ChatCompletionRequest>(
+            r#"{"messages":[],"include_stop_str_in_output":"maybe"}"#
+        )
+        .is_err());
+    }
+
+    /// The values test_openai_adapters.py's `_LAX_BOOLS` gives pydantic, read
+    /// to the same bool on every declared switch, and the ones both refuse.
+    #[test]
+    fn bool_switches_read_numbers_as_pydantic_does() {
+        let body = |v: &str| {
+            format!(
+                r#"{{"messages":[],"include_stop_str_in_output":{v},"stream":{v},"stream_options":{{"include_usage":{v}}}}}"#
+            )
+        };
+        for (v, want) in [
+            ("1", Some(true)),
+            ("1.0", Some(true)),
+            (r#""yes""#, Some(true)),
+            ("0", Some(false)),
+            ("0.0", Some(false)),
+            ("-0.0", Some(false)),
+            (r#""off""#, Some(false)),
+            ("null", None),
+        ] {
+            let r = chat(&body(v));
+            let usage = r.stream_options.as_ref().and_then(|o| o.include_usage);
+            assert_eq!((r.include_stop_str_in_output, r.stream, usage), (want, want, want), "{v}");
+        }
+        for v in ["2", "1.5", "2.0", r#""1.0""#] {
+            for field in ["include_stop_str_in_output", "stream"] {
+                let body = format!(r#"{{"messages":[],"{field}":{v}}}"#);
+                assert!(serde_json::from_str::<ChatCompletionRequest>(&body).is_err(), "{field}={v}");
+            }
+            let body = format!(r#"{{"messages":[],"stream_options":{{"include_usage":{v}}}}}"#);
+            assert!(serde_json::from_str::<ChatCompletionRequest>(&body).is_err(), "include_usage={v}");
+        }
     }
 
     #[test]

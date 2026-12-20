@@ -46,7 +46,7 @@ Both GPU families need the CUDA toolkit's `nvcc`. M* looks for it through `CUDA_
    "note": "The default configs target one B300 (9,472 KV pages take ~222 GiB). On B200 (180–192 GB HBM), lower the KV cache cap using the 32K settings above. On Hopper (H100, H200), also use [qwen3,humming] and skip the tml-fa4 install.",
    "setup": ["uv pip install \"quack-kernels==0.6.5\" \"flash-attn-4-forward @ git+https://github.com/vllm-project/tml-fa4@2133206ae50288d266dd2b82edfc7cf0cca01006\""],
    "configs": [
-     {"file": "inkling2_mini.yaml", "gpus": 1, "name": "Default", "layout": "1 GPU", "use": "Contexts up to 1,048,576 tokens and up to 64 requests in flight (prompts included, bounded by resources.sconv.max_slots: 65 with 1 reserved sink slot), with prompt and decode steps captured."},
+     {"file": "inkling2_mini.yaml", "gpus": 1, "name": "Default", "layout": "1 GPU", "use": "Contexts up to 1,048,576 tokens and up to 256 requests in flight (prompts included, bounded by resources.sconv.max_slots: 257 with 1 reserved sink slot), with prompt and decode steps captured."},
      {"file": "inkling2_mini_dspark.yaml", "gpus": 1, "name": "DSpark", "layout": "1 GPU", "use": "Text with the bundled seven-token drafter."},
      {"file": "inkling2_mini_vision.yaml", "gpus": 1, "name": "Vision", "layout": "1 GPU", "use": "Text and images on one B300."},
      {"file": "inkling2_mini_dspark_vision.yaml", "gpus": 1, "name": "Vision + DSpark", "layout": "1 GPU", "use": "Text and images with the bundled drafter on one B300."}]}

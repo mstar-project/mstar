@@ -5,8 +5,8 @@ Declarations are values: mappings are read-only, sets are frozensets, and everyt
 A node may also keep a session store: values one request leaves for a later request that names the same session. It is
 keyed by the client's session id, held in the node's process, bounded by count and by idle time, and an entry is pinned
 while a request uses it. Nothing else outlives a request. A lost entry is refused once, at the resuming request's first
-step, and a request that names a session is refused at submission when the node runs more than one replica
-(`Model.session_node`).
+step, and a request naming a session (`Model.session_affinity`) routes deterministically within the node's routing unit
+and is refused when that node spans more than one distinct routing unit.
 """
 
 from collections.abc import Iterator, Mapping
@@ -847,11 +847,6 @@ class Sampler:
     repetition_window: int = 0       # the longest repetition_window a request may set
     top_p_first: bool = False        # whether a request may set top_p_first or top_p_min_keep
     verify: int = 0                  # the drafts a `verify` call checks per row; 0: the sampler only samples
-    # A verifying sampler's lean capture twin, one per batched capture, serves steps whose rows filter nothing (no
-    # top-k, top-p or min-p), greedy or not, and verifies them against each row's temperature softmax; by default it
-    # serves steps whose rows all sample greedily, and verifies them by the argmax. One twin can't do both: a model
-    # whose requests sample unfiltered by default takes this one, and its greedy steps replay the rejection kernels.
-    unfiltered_lean: bool = False
 
     def __post_init__(self):
         object.__setattr__(self, "nodes", frozenset(self.nodes))
@@ -863,9 +858,6 @@ class Sampler:
                              f"{self.repetition_window!r}")
         if not (type(self.verify) is int and self.verify >= 0):
             raise ValueError(f"Sampler {self.name!r}.verify must be an int >= 0, got {self.verify!r}")
-        if self.unfiltered_lean and not self.verify:
-            raise ValueError(f"Sampler {self.name!r}.unfiltered_lean is a verifying sampler's lean step; it verifies "
-                             "no drafts")
         if self.verify and (self.eos_ids or self.repetition_window):
             # each reads the tokens a row emitted one draw at a time, and a verify draw emits several (its penalty
             # counts the drafts before each row of the block itself, `SamplerResource.verify`)

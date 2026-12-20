@@ -196,11 +196,12 @@ def build_specs(
     specs: list[NodeResourceSpec] = []
     for array in arrays:
         specs += resolved.specs[array.name]
-    specs += [_sampler_spec(declared) for declared in declarations if isinstance(declared, Sampler)]
+    samplers = [declared for declared in declarations if isinstance(declared, Sampler)]
+    specs += [_sampler_spec(declared) for declared in samplers]
     specs += [
         _shard_spec(declared, combined_walks, arrays) for declared in declarations if isinstance(declared, SeqShard)
     ]
-    _apply_kernel_settings(specs, arrays, resolved, kernel_settings)
+    _apply_kernel_settings(specs, arrays, resolved, kernel_settings, samplers=samplers)
     return specs
 
 
@@ -369,7 +370,7 @@ def _sampler_spec(sampler: Sampler) -> SamplerSpec:
         resource_key=sampler.name, nodes=sampler.nodes, vocab_size=sampler.vocab_size,
         enable_repetition_penalty=sampler.penalty, enable_min_p=sampler.min_p, min_tokens_stop_ids=sampler.eos_ids,
         max_repetition_window=sampler.repetition_window, enable_top_p_first=sampler.top_p_first,
-        verify_draft_tokens=sampler.verify, unfiltered_lean=sampler.unfiltered_lean,
+        verify_draft_tokens=sampler.verify,
     )
 
 
@@ -388,28 +389,57 @@ def _shard_spec(
     )
 
 
+class _SamplerKernelSettings:
+    """Capture-policy settings on a `Sampler` (`Model.kernel_settings`).
+
+    ``unfiltered_lean``: a verifying sampler's lean capture twin serves steps whose rows filter
+    nothing (no top-k, top-p or min-p), greedy or not, verifying against each row's temperature
+    softmax instead of greedy argmax. One twin can't do both: a model whose default requests
+    sample unfiltered (e.g. temp=1.0) takes this one."""
+
+    kernel_settings = frozenset({"unfiltered_lean"})
+
+    @staticmethod
+    def apply(spec: NodeResourceSpec | None, settings: Mapping[str, Any]) -> None:
+        if spec is None:
+            raise ValueError("no SamplerSpec found to apply kernel_settings to")
+        if "unfiltered_lean" in settings:
+            value = settings["unfiltered_lean"]
+            if not isinstance(value, bool):
+                raise ValueError(f"unfiltered_lean must be a bool, got {value!r}")
+            if value and not spec.verify_draft_tokens:
+                raise ValueError("unfiltered_lean is a verifying sampler's lean step; it verifies no drafts")
+            spec.unfiltered_lean = value
+
+
 def _apply_kernel_settings(
     specs: Sequence[NodeResourceSpec], arrays: Sequence[Array], resolved: "Resolved",
     kernel_settings: Mapping[str, Mapping[str, Any]],
+    samplers: Sequence[Sampler] = (),
 ) -> None:
     """Set the kernel choices, capture sizes and default pool sizes the contract leaves to the engine, and refuse any
     other, so this hook can't carry other physical choices until the engine picks kernels and sizes its pools itself."""
-    # each key's owner and the resource its settings go on: an array's pool is under its name
-    owners = {array.name: (array, storage_of(array), array.name) for array in arrays} | {
-        bound.key: (array, bound.binding, resolved.resource_of[bound.key])
-        for array in arrays for bound in resolved.bound[array.name] if bound.binding.kernel_settings
-    }
+    # each key's owner and the resource its settings go on: an array's pool or sampler is under its name
+    owners = (
+        {array.name: (array, storage_of(array), array.name) for array in arrays}
+        | {sampler.name: (sampler, _SamplerKernelSettings, sampler.name) for sampler in samplers}
+        | {
+            bound.key: (array, bound.binding, resolved.resource_of[bound.key])
+            for array in arrays for bound in resolved.bound[array.name] if bound.binding.kernel_settings
+        }
+    )
     by_key = {spec.resource_key: spec for spec in specs}
     # a resource that several reads share holds one value per field
     set_by: dict[tuple[str, str], tuple[str, Any]] = {}
     for key, settings in kernel_settings.items():
         if key not in owners:
             raise ValueError(f"kernel_settings[{key!r}] names no read or update of the declarations that takes kernel "
-                             f"settings, and no array, of {sorted(owners)}")
-        array, owner, resource = owners[key]
+                             f"settings, and no array or sampler, of {sorted(owners)}")
+        declared, owner, resource = owners[key]
+        kind = type(declared).__name__
         refused = settings.keys() - owner.kernel_settings
         if refused:
-            raise ValueError(f"Array {array.name!r}: kernel_settings[{key!r}] sets {sorted(refused)}; "
+            raise ValueError(f"{kind} {declared.name!r}: kernel_settings[{key!r}] sets {sorted(refused)}; "
                              f"it may set only {sorted(owner.kernel_settings)}")
         for field, value in settings.items():
             other, was = set_by.setdefault((resource, field), (key, value))
@@ -419,7 +449,7 @@ def _apply_kernel_settings(
         try:
             owner.apply(by_key.get(resource), settings)
         except ValueError as e:
-            raise ValueError(f"Array {array.name!r}: kernel_settings[{key!r}]: {e}") from e
+            raise ValueError(f"{kind} {declared.name!r}: kernel_settings[{key!r}]: {e}") from e
 
 
 def node_handles(
@@ -4358,12 +4388,17 @@ class ValueStorage(Storage):
             holders = paged
             if len(paged) > 1:
                 holders = [other for other in paged if other.layers == array.layers] or paged
-            if len(holders) != 1 or not array.nodes <= holders[0].nodes:
+            mamba_only = not by_caller and all(
+                isinstance(spec, LinearAttnSpec) and spec.config.variant is LinearAttnVariant.MAMBA2
+                for spec in ops if spec.writes_prefix_snapshots
+            )
+            if len(holders) == 1 and array.nodes <= holders[0].nodes:
+                kv_cache = holders[0].name
+                kv_peers = tuple(sorted(other.name for other in paged if other.name != kv_cache))
+            elif not (mamba_only and not holders):
                 raise _no_layout(array, f"its nodes must hold one append-only array, or one over its layers, the one "
                                         f"RecurrentStateConfig.kv_cache links to, and they hold "
                                         f"{[other.name for other in holders]}")
-            kv_cache = holders[0].name
-            kv_peers = tuple(sorted(other.name for other in paged if other.name != kv_cache))
         layouts = _field_layouts(array, bound)
         blocks = {field: layouts[field].block(tensor) for field, tensor in array.entry.tensors.items()}
         for each in bound:

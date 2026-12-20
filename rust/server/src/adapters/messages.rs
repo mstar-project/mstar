@@ -256,7 +256,7 @@ pub(super) fn llm_chat(
             return Err(format!("{name} must be at least 1, got {v}"));
         }
     }
-    // n, stop and the unserved fields were refused, or dropped, by refuse_unserved_chat
+    // n and the unserved fields were refused, or dropped, and stop checked, by refuse_unserved_chat
     let mut mk: Map<String, Value> = req.extra.clone().into_iter().collect();
     apply_sampling(
         &mut mk,
@@ -283,25 +283,6 @@ pub(super) fn llm_chat(
     })
 }
 
-/// `stop`, as OpenAI takes it: a string or up to 4 (`TextChatAdapter.stop_strings`),
-/// for an adapter that serves stop strings. The chat route matches them on the
-/// decoded answer and ends the request at the first; their length is capped, as
-/// every token is matched against each.
-pub(super) fn chat_stop_strings(req: &ChatCompletionRequest) -> Result<Vec<String>, String> {
-    let stops: Vec<String> = match &req.stop {
-        None | Some(Value::Null) => Vec::new(),
-        Some(Value::String(s)) => vec![s.clone()],
-        Some(Value::Array(items)) => items
-            .iter()
-            .map(|s| s.as_str().map(str::to_string))
-            .collect::<Option<_>>()
-            .ok_or("stop must be a string or a list of strings")?,
-        Some(_) => return Err("stop must be a string or a list of strings".to_string()),
-    };
-    crate::reply::check_stops(&stops, "stop")?;
-    Ok(stops)
-}
-
 /// Fields no chat adapter serves, refused when on (`best_of` and
 /// `response_format` have their own off values).
 const UNSERVED_CHAT_FIELDS: [&str; 6] =
@@ -316,10 +297,29 @@ const CHAT_ENVELOPE_FIELDS: [&str; 6] =
 const TOOL_FIELDS: [&str; 4] = ["tools", "tool_choice", "functions", "function_call"];
 
 /// [`ChatCompletionRequest`]'s declared fields.
-pub(super) const DECLARED_CHAT_FIELDS: [&str; 13] = [
-    "messages", "model", "temperature", "top_p", "max_tokens", "max_completion_tokens", "n", "stop", "seed",
-    "stream", "stream_options", "modalities", "audio",
+pub(super) const DECLARED_CHAT_FIELDS: [&str; 14] = [
+    "messages", "model", "temperature", "top_p", "max_tokens", "max_completion_tokens", "n", "stop",
+    "include_stop_str_in_output", "seed", "stream", "stream_options", "modalities", "audio",
 ];
+
+/// `stop`, as OpenAI takes it: a string or up to 4 (`_chat_stop_strings` in
+/// `api_server/openai/adapters.py`). The chat route matches them on the decoded
+/// answer and ends the request at the first; their length is capped, as every
+/// token is matched against each.
+pub(super) fn chat_stop_strings(req: &ChatCompletionRequest) -> Result<Vec<String>, String> {
+    let stops: Vec<String> = match &req.stop {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::String(s)) => vec![s.clone()],
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|s| s.as_str().map(str::to_string))
+            .collect::<Option<_>>()
+            .ok_or("stop must be a string or a list of strings")?,
+        Some(_) => return Err("stop must be a string or a list of strings".to_string()),
+    };
+    crate::reply::check_stops(&stops, "stop")?;
+    Ok(stops)
+}
 
 /// Whether a chat's top level carries `field` for the server to read, or set
 /// (`reply_prefix`, from tool_choice), itself: the declared fields and the ones the
@@ -355,28 +355,22 @@ fn refuse_nested_request_fields(mk: &BTreeMap<String, Value>) -> Result<(), Stri
     }
 }
 
-/// Refuse a chat that asks for more than one plain reply: more choices, stop
-/// sequences, log probs, sampling penalties, a response format, or a tool
-/// call, or that sends a request field under `chat_template_kwargs`. The
-/// rules are `_refuse_unserved_chat` in `api_server/openai/adapters.py`. `mk`
-/// is the request's passthrough; an off value of one of these fields
-/// (`logprobs: false`, `tools: []`) is dropped from it. An adapter that serves
-/// tool calls keeps the tool fields and `parallel_tool_calls` and checks them
-/// itself; one that serves stop strings takes `stop`.
+/// Refuse a chat that asks for more than one plain reply: more choices, log
+/// probs, sampling penalties, a response format, or a tool call, or that sends
+/// a request field under `chat_template_kwargs`; and check its `stop`, which
+/// every chat takes. The rules are `_refuse_unserved_chat` in
+/// `api_server/openai/adapters.py`. `mk` is the request's passthrough; an off
+/// value of one of these fields (`logprobs: false`, `tools: []`) is dropped
+/// from it. An adapter that serves tool calls keeps the tool fields and
+/// `parallel_tool_calls` and checks them itself.
 pub(super) fn refuse_unserved_chat(
     req: &ChatCompletionRequest,
     mk: &mut BTreeMap<String, Value>,
     serves_tool_calls: bool,
-    serves_stop_strings: bool,
 ) -> Result<(), String> {
     refuse_nested_request_fields(mk)?;
     if let Some(n) = req.n.filter(|&n| n != 1) {
         return Err(format!("n={n}: this model returns one choice"));
-    }
-    if !serves_stop_strings && req.stop.as_ref().is_some_and(truthy) {
-        return Err(
-            "stop sequences are not supported; the reply ends at a stop token or max_tokens".to_string(),
-        );
     }
     if let Some(name) = UNSERVED_CHAT_FIELDS.iter().find(|&&f| mk.get(f).is_some_and(truthy)) {
         return Err(format!("{name} is not supported"));
@@ -427,6 +421,7 @@ pub(super) fn refuse_unserved_chat(
             mk.remove(name);
         }
     }
+    chat_stop_strings(req)?;
     Ok(())
 }
 

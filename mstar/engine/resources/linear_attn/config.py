@@ -203,9 +203,13 @@ class LinearAttnSpec(NodeResourceSpec):
 
     @property
     def writes_prefix_snapshots(self) -> bool:
-        # GDN's wrapper and KDA's kernels write the state at page boundaries into the pool's
-        # snapshot slots; Mamba-2 doesn't yet
-        return self.config.variant in (LinearAttnVariant.GDN, LinearAttnVariant.KDA)
+        # GDN's wrapper, KDA's kernels and Mamba-2's scan write the state at page boundaries
+        # into the pool's snapshot slots.
+        return self.config.variant in (
+            LinearAttnVariant.GDN,
+            LinearAttnVariant.KDA,
+            LinearAttnVariant.MAMBA2,
+        )
 
     @property
     def restores_prefix(self) -> bool:
