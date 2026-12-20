@@ -286,7 +286,6 @@ class RequestFanout:
     gather: Callable[[list[bytes]], bytes]
     warmup: list[dict[str, Any]] = field(default_factory=list)
     build_items: Callable[[list[bytes]], list[dict[str, Any]]] | None = None
-    max_concurrency: int | None = None
 
 
 class StateLayouts(NamedTuple):

@@ -108,6 +108,7 @@ from enum import StrEnum
 from pathlib import Path
 
 from mstar.api_server.auth import API_KEY_ENV
+from mstar.api_server.fanout_share import fanout_share
 from mstar.communication.communicator import CommProtocol
 from mstar.communication.rust_communicator import (
     MsgpackCodec,
@@ -562,14 +563,15 @@ class RustFrontendBridge:
 
     # -- request lifecycle ---------------------------------------------------
 
-    def _fanout_concurrency(self, num_items: int, plan_cap: int | None = None) -> int:
-        cap = getattr(self.server, "max_concurrent_requests", None) or 64
-        fanout_tasks = getattr(self, "_fanout_tasks", None)
-        active = max(1, len(fanout_tasks)) if fanout_tasks else 1
-        limit = min(num_items, 64, cap // active)
-        if plan_cap is not None:
-            limit = min(limit, plan_cap)
-        return max(1, limit)
+    # Mirrors ``entrypoint.MAX_REQUEST_ID_LEN`` (and ``rust/server/src/main.rs``)
+    # without pulling ``entrypoint`` / torch into the lightweight bridge module.
+    _MAX_REQUEST_ID_LEN = 128
+
+    @classmethod
+    def _fanout_sub_id(cls, rid: str, nonce: str, tag: str) -> str:
+        """Derive a sub-request id tied to the client's ``rid`` within ``_MAX_REQUEST_ID_LEN``."""
+        suffix = f":{nonce}:{tag}"
+        return f"{rid[: cls._MAX_REQUEST_ID_LEN - len(suffix)]}{suffix}"
 
     async def _run_fanout(self, rid: str, sub: int | None, msg: dict) -> None:
         """Execute a model-planned request fan-out through the engine and emit one gathered reply."""
@@ -579,6 +581,7 @@ class RustFrontendBridge:
         output_modalities = list(msg.get("output_modalities") or ["text"])
         model_kwargs = dict(msg.get("model_kwargs") or {})
         inflight: set[str] = set()
+        nonce = uuid.uuid4().hex[:8]
         try:
             plan = await asyncio.to_thread(
                 model.plan_request_fanout, text, input_modalities, output_modalities, model_kwargs,
@@ -592,7 +595,7 @@ class RustFrontendBridge:
                 warmup_buf: list[bytes | None] = [None] * len(plan.warmup)
 
                 async def _run_warmup(w_idx: int, w_req: dict) -> None:
-                    w_rid = f"fanout-w{w_idx}-{uuid.uuid4().hex}"
+                    w_rid = self._fanout_sub_id(rid, nonce, f"w{w_idx}")
                     self.server.submit_request(
                         streaming=False,
                         request_id=w_rid,
@@ -609,25 +612,39 @@ class RustFrontendBridge:
                 warmup_replies = [r if r is not None else b"" for r in warmup_buf]
 
             items = plan.build_items(warmup_replies) if plan.build_items is not None else plan.items
-            sem = asyncio.Semaphore(self._fanout_concurrency(len(items), plan.max_concurrency))
             results: list[bytes | None] = [None] * len(items)
 
             async def _run_item(idx: int, item: dict) -> None:
-                item_rid = f"fanout-{idx}-{uuid.uuid4().hex}"
-                async with sem:
-                    self.server.submit_request(
-                        streaming=False,
-                        request_id=item_rid,
-                        **item,
-                    )
-                    inflight.add(item_rid)
-                    chunks = await self.server.collect_results(item_rid)
-                    inflight.discard(item_rid)
-                    results[idx] = b"".join(bytes(c.data) for c in chunks if c.modality == "text")
+                item_rid = self._fanout_sub_id(rid, nonce, f"r{idx}")
+                self.server.submit_request(
+                    streaming=False,
+                    request_id=item_rid,
+                    **item,
+                )
+                inflight.add(item_rid)
+                chunks = await self.server.collect_results(item_rid)
+                inflight.discard(item_rid)
+                results[idx] = b"".join(bytes(c.data) for c in chunks if c.modality == "text")
 
-            async with asyncio.TaskGroup() as tg:
-                for idx, item in enumerate(items):
-                    tg.create_task(_run_item(idx, item))
+            share = fanout_share(self.server).join()
+            pending: set[asyncio.Task[None]] = set()
+            next_idx = 0
+            try:
+                while next_idx < len(items) or pending:
+                    limit = share.per_request()
+                    while next_idx < len(items) and len(pending) < limit:
+                        idx = next_idx
+                        next_idx += 1
+                        pending.add(asyncio.create_task(_run_item(idx, items[idx])))
+                    done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                    for task in done:
+                        task.result()
+            finally:
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
+                share.leave()
 
             payload = plan.gather([r if r is not None else b"" for r in results])
             self._send({
@@ -645,9 +662,8 @@ class RustFrontendBridge:
         finally:
             for sub_rid in list(inflight):
                 self.server.abort_request(sub_rid)
-            fanout_tasks = getattr(self, "_fanout_tasks", None)
-            if sub is not None and fanout_tasks is not None:
-                fanout_tasks.pop(sub, None)
+            if sub is not None:
+                self._fanout_tasks.pop(sub, None)
 
     def _handle_fanout_error(self, rid: str, sub: int | None, exc: BaseException) -> None:
         if isinstance(exc, ValueError):
@@ -681,8 +697,6 @@ class RustFrontendBridge:
         if callable(needs_fanout) and needs_fanout(mk):
             task = asyncio.get_running_loop().create_task(self._run_fanout(rid, sub, msg))
             if sub is not None:
-                if not hasattr(self, "_fanout_tasks"):
-                    self._fanout_tasks = {}
                 self._fanout_tasks[sub] = task
             return
         self._submit_single(msg)
@@ -764,8 +778,7 @@ class RustFrontendBridge:
         ``outcome: "success"`` the frontend ended a reply the client has whole
         (at a stop string), which the metrics count as served."""
         sub = msg.get("sub")
-        fanout_tasks = getattr(self, "_fanout_tasks", None)
-        if sub is not None and fanout_tasks is not None and (task := fanout_tasks.pop(sub, None)) is not None:
+        if sub is not None and (task := self._fanout_tasks.pop(sub, None)) is not None:
             task.cancel()
             return
         if sub is None:
