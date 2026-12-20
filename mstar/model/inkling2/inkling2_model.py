@@ -3,7 +3,8 @@ images; this serves text in, text out.
 
 24 stored decoder layers, the middle 12 run three times a token, 48 visits in all (see `config`).
 Dense weights run in bf16; the checkpoint's NVFP4 and MXFP8 routed experts stay packed in their native
-formats and quantize their activations as the checkpoint requires (`weight_loader`, `Inkling2Experts`).
+formats — on Blackwell they quantize their activations as the checkpoint requires, and on Hopper they run
+Humming on bf16 activations (`weight_loader`, `Inkling2Experts`).
 
 State, per request:
 
@@ -62,7 +63,8 @@ logger = logging.getLogger(__name__)
 # the checkpoint), and the message gates' output projections, which take an fp32 input; and the
 # decode convolutions' folded taps (`StaticConv.finalize`), which the prompt steps compute in fp32
 _FP32_MODULES = ("*.attention_input", "*.mlp_input", "*.final_input", "*.message_input",
-                 "*.forget_proj", "*.gain_proj", "*.folded")
+                 "*.forget_proj", "*.gain_proj", "*.folded",
+                 "*.experts.gate_bias", "*.experts.*_amax", "*.experts.*_denominator", "*.experts.ones")
 
 
 class Inkling2Model(MultimodalDecoderModel):
@@ -214,11 +216,11 @@ class Inkling2Model(MultimodalDecoderModel):
         from mstar.model.inkling2.weight_loader import detect_expert_formats, load_inkling2_weights
 
         c = self.config
-        weights_dir = self._resolve_weights()
-        expert_formats = detect_expert_formats(weights_dir)
         from mstar.model.inkling2.components.experts import check_device
 
-        check_device(device)  # before the checkpoint loads
+        check_device(device)  # before downloading or reading the checkpoint
+        weights_dir = self._resolve_weights()
+        expert_formats = detect_expert_formats(weights_dir)
         model = self._build(lambda: Inkling2ForCausalLM(c, expert_formats=expert_formats), precision, device, "model")
         load_inkling2_weights(model, weights_dir, device=device)
         for layer in model.model.layers:
