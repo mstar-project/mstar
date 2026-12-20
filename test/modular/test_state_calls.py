@@ -73,6 +73,7 @@ from mstar.engine.state import (
     rope,
     sample,
     verify,
+    verify_sampled,
 )
 from mstar.engine.state.adapters import (
     GDN,
@@ -639,17 +640,28 @@ def test_drafts_drawn_with_draft_args_verify_against_their_logits():
     step = _begin_verify_step(h)
     assert draft_args(h) == "args"
     _refused(r"Sampler 'sampler': draft_args after the step's draft_args", lambda: draft_args(h))
-    _refused(r"Sampler 'sampler': verify without draft_logits after the step's draft_args",
+    _refused(r"Sampler 'sampler': verify after the step's draft_args",
              lambda: verify(h, torch.randn(3, 8), drafts))
-    verify(h, torch.randn(3, 8), drafts, draft_logits=draft_logits)
+    _refused(r"Sampler 'sampler': verify_sampled requires draft_logits",
+             lambda: verify_sampled(h, torch.randn(3, 8), drafts, None))
+    verify_sampled(h, torch.randn(3, 8), drafts, draft_logits)
     h.check_step(step)
     h.end_step(step)
     assert seen == [[1], (draft_logits,)]
     step = _begin_verify_step(h)
-    _refused(r"Sampler 'sampler': verify with draft_logits, and no draft_args this step drew the drafts",
-             lambda: verify(h, torch.randn(3, 8), drafts, draft_logits=draft_logits))
+    _refused(r"Sampler 'sampler': verify_sampled with no draft_args this step drew the drafts",
+             lambda: verify_sampled(h, torch.randn(3, 8), drafts, draft_logits))
     verify(h, torch.randn(3, 8), drafts)
     _refused(r"Sampler 'sampler': draft_args after the step's draft_args or verify", lambda: draft_args(h))
+
+
+def test_sampler_unfiltered_lean_kernel_setting():
+    s_verify = Sampler("sampler", nodes={"LLM"}, vocab_size=16, verify=2)
+    (spec,) = build_specs([s_verify], kernel_settings={"sampler": {"unfiltered_lean": True}})
+    assert spec.unfiltered_lean is True
+    s_plain = Sampler("sampler", nodes={"LLM"}, vocab_size=16)
+    with pytest.raises(ValueError, match="unfiltered_lean is a verifying sampler's lean step"):
+        build_specs([s_plain], kernel_settings={"sampler": {"unfiltered_lean": True}})
 
 
 def test_draft_args_on_a_sampler_that_declares_no_drafts_raises():

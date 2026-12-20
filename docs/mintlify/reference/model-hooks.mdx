@@ -94,7 +94,7 @@ Signatures omit the bound instance. The worker loads weights only for nodes assi
 
 - `prompt_tokens(tensors: NameToTensorList, kv_layout: dict[str, dict[str, LabelLayout]]) → int`. Return the number of prompt positions reported in usage, including media positions.
 
-- `session_node(model_kwargs: Mapping[str, Any]) → str | None`. Return the node whose session store this request reads or writes, or None when the request names no session. No request is routed to a replica by its session, so the API server refuses one that names a session when that node runs on more than one replica.
+- `session_affinity(model_kwargs: Mapping[str, Any]) → tuple[str, str] | None`. Return `(node_name, session_id)` when this request must stay on the replica holding its session, or None when it names no session. Defaults to `None`; the conductor routes named sessions deterministically within that node's routing unit and refuses them when that node spans more than one distinct routing unit.
 
 - `prompt_lora_adapters() → frozenset[str]`. Return the adapter names intake may select. Each must be configured at startup.
 

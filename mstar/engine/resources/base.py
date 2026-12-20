@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from enum import IntEnum
@@ -518,6 +518,10 @@ class Resource(ResidentHooks, ABC):
         A resource that overrides it asks nothing more of a waiting request (`ask` returns None) only once `reserve`
         would take nothing for it, and the request may then start wherever it stands in this resource's queue."""
         return 0
+
+    def bind_oldest_return(self, is_oldest_return: Callable[[str], bool]) -> None:
+        """Provide the predicate for the oldest asker waiting to return on this resource."""
+        return
 
     def unreserve(self, rid: str) -> None:
         """Give back what `reserve` took, because another resource ``rid`` asks didn't fit."""

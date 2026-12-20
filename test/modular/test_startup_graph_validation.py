@@ -940,6 +940,27 @@ def _qwen3_asr(name, model_kwargs, tmp_path, monkeypatch):
     return _bare(Qwen3ASRModel, config=config, media=(MediaIntake("audio", audio_encoder(), pad, None),))
 
 
+def _tlp(name, model_kwargs, tmp_path, monkeypatch):
+    from mstar.model.tlp.config import TLPConfig
+    from mstar.model.tlp.tlp_model import TLPModel
+
+    config = TLPConfig(
+        layers_block_type=(
+            ("linear_attention",) * 21 + ("full_attention",) * 4 + ("mlp",) * 17
+        ),
+    )
+    return _bare(
+        TLPModel,
+        config=config,
+        enable_encoder=bool(model_kwargs.get("enable_encoder", True)),
+        max_batch_size=int(model_kwargs.get("max_batch_size", 128)),
+        model_path_hf="local-stub",
+        cache_dir=None,
+        revision=None,
+        local_dir="/nonexistent",
+    )
+
+
 def _voxcpm2(name, model_kwargs, tmp_path, monkeypatch):
     # __init__ reads only config.json and the tokenizer; the config defaults are the published geometry
     import transformers
@@ -1065,6 +1086,7 @@ _FACTORIES = {
     "Qwen3OmniModel": _qwen3_omni,
     "Qwen3TTSModel": _qwen3_tts,
     "Qwen3ASRModel": _qwen3_asr,
+    "TLPModel": _tlp,
     "VoxCPM2Model": _voxcpm2,
     "WhisperModel": _whisper,
     # constructed directly: NemotronDuplexModel, OmniVoiceModel, Pi05Model,
