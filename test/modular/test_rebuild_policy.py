@@ -714,19 +714,22 @@ def test_a_node_that_copies_to_the_host_needs_the_engines_allowance():
 def test_a_final_empty_copy_can_start_at_the_end_of_a_full_pool():
     pool = HostPool(32, torch.device("cpu"))
     guard = pool.take(8)
-    rebuilds = Rebuilds({NODE: MEDIA}, _graphs(), pool, StepAllowance(), DTYPES)
+    graphs = {**_graphs(), VISION: GraphNode(name=NODE, input_names={"text_inputs", "vision_embeds"},
+                                            outputs=[GraphEdge("out", "new_token")])}
+    rebuilds = Rebuilds({NODE: MEDIA}, graphs, pool, StepAllowance(), DTYPES)
     spans = (PrefixSpan(1, 1, VISION, kind="rows"), PrefixSpan(1, 1, VISION, opens_step=False))
     assert _ingest(rebuilds, R, spans)
     assert pool.nbytes_used() == pool.nbytes
 
-    # Two int64 ids and one two-float row use the last 24 bytes. The empty input still needs a view.
+    # Two int64 ids and one two-float row use the last 24 bytes; "vision_embeds" sorts after
+    # "text_inputs", so the empty trailing tensor lands at offset == pool.nbytes.
     ids = torch.arange(2)
     copies = [torch.ones((1, 2)), torch.empty((0, 2))]
-    rebuilds.record(_ran(VISION, {R: {"text_inputs": [ids], "embeds": copies}}))
+    rebuilds.record(_ran(VISION, {R: {"text_inputs": [ids], "vision_embeds": copies}}))
     rebuilds.flush()
     record, = rebuilds.kept(R, NODE).records
     assert record.ready() and torch.equal(record.inputs["text_inputs"][0], ids)
-    for got, want in zip(record.inputs["embeds"], copies, strict=True):
+    for got, want in zip(record.inputs["vision_embeds"], copies, strict=True):
         assert got.dtype == want.dtype and torch.equal(got, want)
     rebuilds.forget(R, NODE)
     pool.give(guard)
