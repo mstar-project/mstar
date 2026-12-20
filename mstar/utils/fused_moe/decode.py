@@ -285,7 +285,8 @@ def _down_kernel(
     n = n0 + tl.arange(0, BN)
     c = tl.arange(0, BC)
     acc = tl.zeros([BN, BC], tl.float32)
-    for k in tl.static_range(K):
+    # Keep outer K loop dynamic: unrolling both K and (0, I, BC) spills 1,492 B/thread on Triton 3.8 at I=1024 (TP=2).
+    for k in range(K):
         p = t * K + k
         e = tl.load(ids + p).to(tl.int64)
         wt = tl.load(topk_w + p)

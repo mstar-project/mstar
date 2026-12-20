@@ -15,7 +15,16 @@ import torch
 
 from mstar.communication.tensors import NameToTensorList
 from mstar.engine.accelerator_graph_config import DETERMINISTIC_COMPILE_MODE
-from mstar.engine.state import ArrayStep, SampleStep, Segment, SubmoduleStep, draft_args, settle, verify
+from mstar.engine.state import (
+    ArrayStep,
+    SampleStep,
+    Segment,
+    SubmoduleStep,
+    draft_args,
+    openable,
+    settle,
+    verify_sampled,
+)
 from mstar.model.components.sampled_token_decoder import SampledTokenDecoder
 from mstar.model.inkling2.components.dspark import DRAFT_KV
 from mstar.model.inkling2.config import SCONV, VISION_TOKENS
@@ -63,9 +72,9 @@ class VisionSubmodule(NodeSubmodule):
 
 
 class LLMSubmodule(SampledTokenDecoder):
-    # the SCONV pool's slots cap a step's rows (configs/inkling2_mini.yaml: 65)
-    DECODE_CAPTURE_BATCH_SIZES = [1, 2, 4, 8, 16, 32, 48, 64]
-    MIXED_CAPTURE_BATCH_SIZES = [4, 16, 64]
+    # Capture ladder capped by `openable(handles[SCONV])` in `bind_state` (each live request holds one SCONV slot).
+    DECODE_CAPTURE_BATCH_SIZES = [1, 2, 4, 8, 16, 32, 48, 64, 96, 128, 192, 256]
+    MIXED_CAPTURE_BATCH_SIZES = [4, 16, 64, 128, 256]
     # The tokens a prompt or mixed step carries (`Inkling2Model.get_chunking_policies`): the largest captured
     # prompt bucket, so every prompt step replays, and a step's memory stays below what one 30k-token step took
     MAX_BATCH_TOKENS = 8192
@@ -79,6 +88,13 @@ class LLMSubmodule(SampledTokenDecoder):
         # slots off the resources' tables, so the engine can plan it while the last one runs
         # (`Engine._plan_verify_ahead`); a synchronous one's host plans them
         return frozenset({self.DECODE_WALK}) if self._asynchronous else super().resident_walks()
+
+    def bind_state(self, handles: Mapping[str, Any]) -> None:
+        super().bind_state(handles)
+        slots = openable(handles[SCONV]) if SCONV in handles else None
+        if slots is not None:
+            self.DECODE_CAPTURE_BATCH_SIZES = [b for b in type(self).DECODE_CAPTURE_BATCH_SIZES if b <= slots]
+            self.MIXED_CAPTURE_BATCH_SIZES = [b for b in type(self).MIXED_CAPTURE_BATCH_SIZES if b <= slots]
 
     def capture_compile_mode(self, graph_walk: str) -> str | None:
         # Inductor fusion + cuBLAS GEMMs without coordinate-descent tuning (the looped sub-block stack compiles in
@@ -142,7 +158,7 @@ class LLMSubmodule(SampledTokenDecoder):
         block = torch.cat([anchor[:, None], drafts], dim=1).reshape(-1)
         decoder_kwargs = self.decoder_kwargs(self.DECODE_WALK, engine_inputs, block.shape[0], **tensors)
         hidden, taps = model(model.embed(block), label="main", taps=drafter.taps, **decoder_kwargs)
-        tokens, accepted = verify(self.sampler, model.logits(hidden), drafts, draft_logits=draft_logits)
+        tokens, accepted = verify_sampled(self.sampler, model.logits(hidden), drafts, draft_logits)
         # The anchor belongs to every history. The drafter indexes the last kept tap with the zero-based count.
         kept = accepted + 1
         settle(self.kv, kept)
