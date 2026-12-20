@@ -31,6 +31,7 @@ from . import (
 from .activation import silu_and_mul
 from .decode import BatchDecodeWithPagedKVCacheWrapper
 from .gdn_prefill import chunk_gated_delta_rule
+from .gemm import mm_bf16
 from .mla import BatchMLAPagedAttentionWrapper
 from .norm import fused_add_rmsnorm, gemma_fused_add_rmsnorm, gemma_rmsnorm, rmsnorm
 from .prefill import BatchPrefillWithPagedKVCacheWrapper, BatchPrefillWithRaggedKVCacheWrapper
@@ -72,6 +73,7 @@ __all__ = [
     "gemma_fused_add_rmsnorm",
     "gemma_rmsnorm",
     "mla",
+    "mm_bf16",
     "norm",
     "prefill",
     "rmsnorm",

@@ -2785,6 +2785,20 @@ def test_a_fair_share_walk_cap_shares_itself_among_its_rows():
     assert first.chunk_ranges == {"p0": (0, 1, 10, 1), "p1": (0, 1, 10, 1)}
 
 
+def test_fair_share_keeps_short_prompts_when_decode_already_leaves_less_than_floor():
+    """When decode rows already leave less than the oldest long prompt's floor, short prompts that fit
+    must keep their share instead of being given back for nothing."""
+    from mstar.worker.batch_builder import _take_whole
+
+    # budget=10, 8 decode rows (1 tok each) leave 2 < keep=4; short prompt p1 (1 tok) fits share=2//2=1,
+    # while oldest prompt p0 (10 tok) cannot meet keep=4 even if p1 is returned.
+    rids = [f"d{i}" for i in range(8)] + ["p0", "p1"]
+    tokens = {**{f"d{i}": 1 for i in range(8)}, "p0": 10, "p1": 1}
+    chunkable = {"p0", "p1"}
+    take, left, pending = _take_whole(rids, tokens, budget=10, first="p0", keep=4, chunkable=chunkable, line=rids)
+    assert "p1" in take and take["p1"] == 1 and left == 1 and pending == ["p0"]
+
+
 @pytest.mark.usefixtures("no_chunk_floor")
 def test_a_chunked_row_starts_past_its_cached_prefix():
     """Its first chunk moves the Loop from 0 to the chunk's end, so the Loop's

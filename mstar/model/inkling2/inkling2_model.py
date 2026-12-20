@@ -3,7 +3,8 @@ image encoder supplies the embeddings for the prompt's image slots. The reply is
 
 24 stored decoder layers, the middle 12 run three times a token, 48 visits in all (see `config`).
 Dense weights run in bf16; the checkpoint's NVFP4 and MXFP8 routed experts stay packed in their native
-formats and quantize their activations as the checkpoint requires (`weight_loader`, `Inkling2Experts`).
+formats — on Blackwell they quantize their activations as the checkpoint requires, and on Hopper they run
+Humming on bf16 activations (`weight_loader`, `Inkling2Experts`).
 
 State, per request:
 
@@ -79,10 +80,12 @@ from mstar.model.submodule_base import ChunkingPolicy, NodeSubmodule
 logger = logging.getLogger(__name__)
 
 # fp32 in the reference, and fp32 here: the attention residuals' queries and the message queries (fp32 in
-# the checkpoint) and their scaled copies. The message gates' output projections are bf16 in the checkpoint, and
-# their bf16 GEMMs accumulate in fp32. The routers' bf16 weight and fp32 score bias are the experts' own dtypes
-# (`Inkling2Experts.quantized_tensors`), as vLLM's Inkling2Gate keeps them.
-_FP32_MODULES = ("*.attention_input", "*.mlp_input", "*.final_input", "*.message_input")
+# the checkpoint) and their scaled copies, plus the experts' fp32 score bias, NVFP4 scales, and unit output scales.
+# The message gates' output projections are bf16 in the checkpoint, and their bf16 GEMMs accumulate in fp32.
+_FP32_MODULES = (
+    "*.attention_input", "*.mlp_input", "*.final_input", "*.message_input",
+    "*.experts.gate_bias", "*.experts.*_amax", "*.experts.*_denominator", "*.experts.ones",
+)
 VISION = vision_encoder()
 
 
@@ -332,11 +335,11 @@ class Inkling2Model(MultimodalDecoderModel):
         from mstar.model.inkling2.weight_loader import detect_expert_formats, load_inkling2_weights
 
         c = self.config
-        weights_dir = self._resolve_weights()
-        expert_formats = detect_expert_formats(weights_dir)
         from mstar.model.inkling2.components.experts import check_device
 
-        check_device(device)  # before the checkpoint loads
+        check_device(device)  # before downloading or reading the checkpoint
+        weights_dir = self._resolve_weights()
+        expert_formats = detect_expert_formats(weights_dir)
         model = self._build(lambda: Inkling2ForCausalLM(c, expert_formats=expert_formats), precision, device, "model")
         load_inkling2_weights(model, weights_dir, device=device)
         for layer in model.model.layers:

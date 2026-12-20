@@ -174,7 +174,10 @@ The [AMD backend](/hardware#amd) is still being built. Use current main in a ROC
 # From the M* source checkout, in the ROCm environment
 printf '%s\n' 'flashinfer-python; sys_platform == "never"' > rocm-overrides.txt
 uv pip list --format freeze | grep -E '^(torch|torchvision|torchaudio)==' >> rocm-overrides.txt
-test "$(grep -c '^torch.*==' rocm-overrides.txt)" -eq 3 &&
+if [ "$(grep -c '^torch.*==' rocm-overrides.txt)" -ne 3 ]; then
+  echo "missing torch, torchvision or torchaudio in the ROCm environment" >&2
+  false
+fi &&
   uv pip install --overrides rocm-overrides.txt -e '.[bagel]'
 git clone --branch 'v0.6.18+amd.2' https://github.com/ROCm/flashinfer.git amd-flashinfer
 SETUPTOOLS_SCM_PRETEND_VERSION_FOR_AMD_FLASHINFER=0.6.18+amd.2 uv pip install ./amd-flashinfer
