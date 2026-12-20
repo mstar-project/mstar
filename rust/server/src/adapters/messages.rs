@@ -50,13 +50,30 @@ pub fn flatten_messages(
             let ptype = obj.get("type").and_then(Value::as_str).unwrap_or("");
             match ptype {
                 "text" => {
-                    if let Some(t) = obj.get("text").and_then(Value::as_str) {
-                        if !t.is_empty() {
-                            add_text(&mut parts, t, role);
+                    if let Some(val) = obj.get("text") {
+                        if !val.is_null() {
+                            let t = val
+                                .as_str()
+                                .ok_or_else(|| "a text part needs a string".to_string())?;
+                            if !t.is_empty() {
+                                add_text(&mut parts, t, role);
+                            }
                         }
                     }
                 }
                 "image_url" | "video_url" | "audio_url" => {
+                    if let Some(val) = obj.get(ptype) {
+                        if !val.is_null() {
+                            let ref_obj = val
+                                .as_object()
+                                .ok_or_else(|| format!("{ptype} needs a URL string"))?;
+                            if let Some(u) = ref_obj.get("url") {
+                                if !u.is_string() {
+                                    return Err(format!("{ptype} needs a URL string"));
+                                }
+                            }
+                        }
+                    }
                     let url = nested_url(obj, ptype);
                     if !url.is_empty() {
                         let fallback = ptype.trim_end_matches("_url");

@@ -97,7 +97,9 @@ def _experts(fmt: str, layer: int, seed: int) -> dict[str, torch.Tensor]:
     return out
 
 
-def _quant_config(path, recipes: dict[int, str], tamper: tuple[str, object] | None = None) -> None:
+def _quant_config(
+    path, recipes: dict[int, str], tamper: tuple[str, object] | None = None, only_fmt: str | None = None,
+) -> None:
     """An ``hf_quant_config.json`` with one parameter group per format, as the checkpoint has."""
     groups = []
     for fmt in sorted(set(recipes.values())):
@@ -108,7 +110,7 @@ def _quant_config(path, recipes: dict[int, str], tamper: tuple[str, object] | No
         group |= json.loads(json.dumps(EXPERT_RECIPES[fmt]))
         if fmt == "mxfp8":
             group["weight_block_shape"] = [32, 32]
-        if tamper is not None:
+        if tamper is not None and (only_fmt is None or fmt == only_fmt):
             key, value = tamper
             if key == "scale_selection_rule" and fmt == "nvfp4":
                 group["required_activation_quantization"][key] = value
@@ -218,6 +220,10 @@ def test_detect_and_the_loader_refuse_what_the_kernels_do_not_implement(tmp_path
         _quant_config(tmp_path, {0: "nvfp4", 1: "mxfp8"}, tamper)
         with pytest.raises(ValueError, match=match):
             detect_expert_formats(tmp_path)
+    # Tampering only the MXFP8 group exercises its recipe check independently of layer 0's NVFP4 group.
+    _quant_config(tmp_path, {0: "nvfp4", 1: "mxfp8"}, ("weight_transform", "cast"), only_fmt="mxfp8")
+    with pytest.raises(ValueError, match="weight_transform"):
+        detect_expert_formats(tmp_path)
     _quant_config(tmp_path, {0: "mxfp8", 1: "mxfp8"})  # layer 0's tensors are NVFP4
     with pytest.raises(ValueError, match="amax"):
         detect_expert_formats(tmp_path)
@@ -228,11 +234,12 @@ def test_detect_and_the_loader_refuse_what_the_kernels_do_not_implement(tmp_path
     _mixed_checkpoint(tmp_path, dense)
     with pytest.raises(ValueError, match=r"layers \[2\] have no block scales"):
         detect_expert_formats(tmp_path)
-    # a scale stored in another dtype is an error, not a silent cast
-    _mixed_checkpoint(tmp_path, {"model.llm.layers.0.mlp.experts.w13_weight_scale":
-                                 tensors["model.llm.layers.0.mlp.experts.w13_weight_scale"].float()})
-    with pytest.raises(ValueError, match="dtype"):
-        load_inkling2_weights(_ExpertsOnlyModel(tmp_path), tmp_path)
+    # a scale stored in another dtype is an error, not a silent cast (both NVFP4 and MXFP8)
+    for layer in (0, 1):
+        key = f"model.llm.layers.{layer}.mlp.experts.w13_weight_scale"
+        _mixed_checkpoint(tmp_path, {key: tensors[key].float()})
+        with pytest.raises(ValueError, match="dtype"):
+            load_inkling2_weights(_ExpertsOnlyModel(tmp_path), tmp_path)
     # and a router weight bf16 cannot hold, not a silent rounding
     _mixed_checkpoint(tmp_path, {"model.llm.layers.0.mlp.gate.weight": torch.full((E, H), 1.0 + 2.0**-12)})
     with pytest.raises(ValueError, match="bf16"):

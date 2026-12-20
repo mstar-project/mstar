@@ -121,3 +121,22 @@ def test_decode_retains_original_orientation_and_charges_image_budget(tmp_path, 
 def test_bad_raw_image_is_a_request_error(image):
     with pytest.raises(ValueError, match="image"):
         prepare_images([image])
+
+
+def test_read_image_scales_16bit_grayscale_png_and_accepts_bmp_tiff(tmp_path):
+    """16-bit grayscale PNGs must scale to 8-bit instead of clipping >255 to white,
+    and BMP/TIFF uploads must be accepted through PILLOW_IMAGE_FORMATS."""
+    import numpy as np
+
+    arr16 = np.array([[0, 256, 32768, 65535]], dtype=np.uint16)
+    p16 = tmp_path / "gray16.png"
+    Image.fromarray(arr16).save(p16)
+    img16 = read_image(str(p16))
+    assert img16.shape == (3, 1, 4) and img16.dtype is torch.uint8
+    assert img16[0, 0].tolist() == [0, 1, 128, 255]
+
+    for ext in ("bmp", "tiff"):
+        p = tmp_path / f"sample.{ext}"
+        Image.new("RGB", (40, 40), (12, 34, 56)).save(p)
+        img = read_image(str(p))
+        assert img.shape == (3, 40, 40) and img[:, 0, 0].tolist() == [12, 34, 56]

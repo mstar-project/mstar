@@ -216,10 +216,10 @@ MNNVL_MAX_ROW_BYTES = 8 * 1024 * 16
 
 class FlashInferAllReduce(AllReduce):
     """FlashInfer's one-kernel all-reduce for 2-D bf16 messages of up to
-    ``max_bytes``, NCCL for the rest. The workspace is sized in bytes, so one
-    serves any hidden size. FlashInfer pads that one-row workspace's two-shot
-    buffer to ``world_size`` rows, so its own fit check takes messages up to
-    ``world_size`` times ``max_bytes``: the size check here is the cap."""
+    ``max_bytes``, NCCL for the rest. The workspace is sized over
+    ``world_size`` rows so MNNVL's two-shot buffer does not multiply a 1-row
+    allocation by ``world_size``; the size check here enforces the ``max_bytes``
+    cap before FlashInfer's own fit check."""
 
     mode = "flashinfer"
 
@@ -228,8 +228,10 @@ class FlashInferAllReduce(AllReduce):
 
         self.world_size = group.world_size
         self.max_bytes = max_bytes
+        max_tokens = group.world_size
+        hidden = -(-max_bytes // (2 * max_tokens))
         self.ws_id = create_workspace(
-            group, 1, max_bytes // 2, torch.bfloat16,
+            group, max_tokens, hidden, torch.bfloat16,
         )
         if self.ws_id is None:
             raise RuntimeError("no FlashInfer all-reduce workspace")

@@ -10,7 +10,11 @@ from pathlib import Path
 import pytest
 import torch
 from torch.utils import cpp_extension
-from torch.utils.file_baton import FileBaton
+
+try:
+    from torch.utils.file_baton import FileBaton
+except ImportError:
+    FileBaton = None
 
 from mstar import platforms
 from mstar.kernels.hip import build
@@ -218,6 +222,7 @@ def test_hip_runtime_ldflags_reads_the_mapped_library(tmp_path):
     assert hip_runtime_ldflags(str(tmp_path / "missing")) == []
 
 
+@pytest.mark.skipif(FileBaton is None, reason="torch.utils.file_baton removed")
 def test_build_preserves_held_torch_lock(ext_root, monkeypatch):
     # An unknown lock implementation, even alongside a leftover FileBaton import.
     monkeypatch.delattr(cpp_extension, "FileLock", raising=False)
@@ -238,6 +243,7 @@ def test_build_preserves_held_torch_lock(ext_root, monkeypatch):
         extension.load()
 
 
+@pytest.mark.skipif(FileBaton is None, reason="torch.utils.file_baton removed")
 def test_build_removes_abandoned_baton_under_flock(ext_root, monkeypatch):
     events = []
 

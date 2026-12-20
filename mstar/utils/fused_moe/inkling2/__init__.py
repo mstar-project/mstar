@@ -10,16 +10,8 @@ combine. Imported lazily: it needs triton, and FlashInfer on Blackwell or ``humm
 import functools
 
 import torch
-import triton
 
 from mstar.platforms import current_platform
-
-# Triton 3.7 miscompiles a reduction over a reshaped, permuted block in one- and two-warp programs: the per-32-column
-# max of `moe._load_blocks`' 256-column tail of a 2304-column row comes out wrong (and with it the scales and values
-# quantized from it), where 3.8 gets it right and four warps do too. Under 3.7 the ported kernels launch with at
-# least this many warps; the results are the same bits either way, as every reduction they make is exact or an
-# explicit tree. Delete the workaround once the pins require Triton 3.8 or newer (torch 2.14).
-MIN_WARPS = 4 if tuple(int(v) for v in triton.__version__.split(".")[:2]) < (3, 8) else 1
 
 
 @functools.cache
