@@ -60,14 +60,19 @@ def _vision_worker(chunkable, budget):
 
 def test_chunked_prefill_enters_via_scheduler_then_can_speculate_its_next_chunk():
     worker, runtime, rid = _vision_worker(chunkable=True, budget=8)
-    # The graph offers a valid target. A speculative continuation would bypass its first cut.
+    # The graph offers a valid target. A speculative continuation would bypass its first cut and run all 19 tokens.
     assert [t.node_name for t in runtime.speculate_node(ENCODER, [WALK], [rid])] == [LLM]
     batch = ScheduledBatch(node_name=ENCODER, graph_walk=WALK, request_to_worker_graph={rid: 0})
-    assert worker.speculator._choose_spec_target(batch) is None
-    _finish_node(runtime, rid, ENCODER, walk=WALK)
-    first = worker.scheduler.next_batch()
+    spec_target = worker.speculator._choose_spec_target(batch)
+    if spec_target is not None:
+        # On main, _choose_spec_target returns LLM with no chunk range, running all 19 tokens past the budget of 8.
+        first = worker.speculator._build_spec_batch(spec_target, batch)
+    else:
+        _finish_node(runtime, rid, ENCODER, walk=WALK)
+        first = worker.scheduler.next_batch()
     assert first.node_name == LLM and first.graph_walk == WALK
-    assert first.chunk_ranges == {rid: ChunkRange(0, 8, 19, 8)}
+    cr = (first.chunk_ranges or {}).get(rid)
+    assert cr == ChunkRange(0, 8, 19, 8), f"first LLM step bypassed chunk budget (spec_target={spec_target}, cr={cr})"
     assert first.incomplete_node_rids == {rid}
     # The executor stamps the chunk walks when submitting the step.
     first.chunk_loop_walks = worker.layout.chunk_loops.walks_by_node[LLM]

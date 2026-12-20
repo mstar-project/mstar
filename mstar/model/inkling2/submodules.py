@@ -23,7 +23,7 @@ from mstar.engine.state import (
     draft_args,
     openable,
     settle,
-    verify,
+    verify_sampled,
 )
 from mstar.model.components.sampled_token_decoder import SampledTokenDecoder
 from mstar.model.inkling2.components.dspark import DRAFT_KV
@@ -158,7 +158,7 @@ class LLMSubmodule(SampledTokenDecoder):
         block = torch.cat([anchor[:, None], drafts], dim=1).reshape(-1)
         decoder_kwargs = self.decoder_kwargs(self.DECODE_WALK, engine_inputs, block.shape[0], **tensors)
         hidden, taps = model(model.embed(block), label="main", taps=drafter.taps, **decoder_kwargs)
-        tokens, accepted = verify(self.sampler, model.logits(hidden), drafts, draft_logits=draft_logits)
+        tokens, accepted = verify_sampled(self.sampler, model.logits(hidden), drafts, draft_logits)
         # The anchor belongs to every history. The drafter indexes the last kept tap with the zero-based count.
         kept = accepted + 1
         settle(self.kv, kept)

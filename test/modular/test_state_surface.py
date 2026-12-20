@@ -268,7 +268,6 @@ SNAPSHOT = {
         ["repetition_window", "KEYWORD_ONLY", '0'],
         ["top_p_first", "KEYWORD_ONLY", 'False'],
         ["verify", "KEYWORD_ONLY", '0'],
-        ["unfiltered_lean", "KEYWORD_ONLY", 'False'],
     ],
     "Segment": [
         ["request_id", "POSITIONAL_OR_KEYWORD", None],
@@ -446,7 +445,6 @@ SNAPSHOT = {
         ["s", "POSITIONAL_OR_KEYWORD", None],
         ["logits", "POSITIONAL_OR_KEYWORD", None],
         ["drafts", "POSITIONAL_OR_KEYWORD", None],
-        ["draft_logits", "KEYWORD_ONLY", 'None'],
     ],
 }
 
