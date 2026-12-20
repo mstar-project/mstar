@@ -68,10 +68,6 @@ impl OpenAIAdapter for InklingChat {
         true
     }
 
-    fn serves_stop_strings(&self) -> bool {
-        true
-    }
-
     fn reads_wide_integer(&self) -> bool {
         true
     }

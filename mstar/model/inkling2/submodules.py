@@ -14,19 +14,26 @@ from typing import Any
 import torch
 
 from mstar.engine.accelerator_graph_config import DETERMINISTIC_COMPILE_MODE
-from mstar.engine.state import ArrayStep, SampleStep, Segment, SubmoduleStep
+from mstar.engine.state import ArrayStep, SampleStep, Segment, SubmoduleStep, openable
 from mstar.model.components.sampled_token_decoder import SampledTokenDecoder
 from mstar.model.inkling2.config import SCONV
 from mstar.model.submodule_base import ModelInputsFromEngine
 
 
 class LLMSubmodule(SampledTokenDecoder):
-    # the SCONV pool's slots cap a step's rows (configs/inkling2_mini.yaml: 65)
-    DECODE_CAPTURE_BATCH_SIZES = [1, 2, 4, 8, 16, 32, 48, 64]
-    MIXED_CAPTURE_BATCH_SIZES = [4, 16, 64]
+    # Capture ladder capped by `openable(handles[SCONV])` in `bind_state` (each live request holds one SCONV slot).
+    DECODE_CAPTURE_BATCH_SIZES = [1, 2, 4, 8, 16, 32, 48, 64, 96, 128, 192, 256]
+    MIXED_CAPTURE_BATCH_SIZES = [4, 16, 64, 128, 256]
     # The tokens a prompt or mixed step carries (`Inkling2Model.get_chunking_policies`): the largest captured
     # prompt bucket, so every prompt step replays, and a step's memory stays below what one 30k-token step took
     MAX_BATCH_TOKENS = 8192
+
+    def bind_state(self, handles: Mapping[str, Any]) -> None:
+        super().bind_state(handles)
+        slots = openable(handles[SCONV]) if SCONV in handles else None
+        if slots is not None:
+            self.DECODE_CAPTURE_BATCH_SIZES = [b for b in type(self).DECODE_CAPTURE_BATCH_SIZES if b <= slots]
+            self.MIXED_CAPTURE_BATCH_SIZES = [b for b in type(self).MIXED_CAPTURE_BATCH_SIZES if b <= slots]
 
     def capture_compile_mode(self, graph_walk: str) -> str | None:
         # Inductor fusion + cuBLAS GEMMs without coordinate-descent tuning (the looped sub-block stack compiles in

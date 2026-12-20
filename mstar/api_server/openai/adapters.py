@@ -2000,7 +2000,6 @@ class InklingChatAdapter(TextChatAdapter):
     """
 
     serves_tool_calls = True
-    serves_stop_strings = True
 
     def chat_to_request(
         self, req: ChatCompletionRequest, upload_dir: Path, limits: ChatLimits | None = None,
