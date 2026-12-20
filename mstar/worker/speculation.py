@@ -32,13 +32,13 @@ from mstar.graph.runtime.base import (
     SpeculationPrepInput,
 )
 from mstar.streaming.stream_buffer import StreamingEdge
+from mstar.utils import profiler
 from mstar.utils.profiler import PhaseLaps, range_pop, range_push
 from mstar.worker.admission import Admission
 from mstar.worker.executing_batch import build_executing_batch, input_metadata_and_fwd_info, make_executing_batch
 from mstar.worker.lockstep import Lockstep
 from mstar.worker.micro_scheduler import MicroScheduler, ScheduledBatch
 from mstar.worker.node_manager_utils import RequestStateManager
-from mstar.worker.phase_timer import PhaseTimer
 from mstar.worker.request_lifecycle import RequestLifecycle
 from mstar.worker.scheduled_batch import tp_chunk_ranges, unfinished_chunk_rids
 from mstar.worker.services import WorkerLayout, WorkerServices
@@ -476,7 +476,7 @@ class Speculator:
     def __init__(
         self, services: WorkerServices, layout: WorkerLayout, scheduler: MicroScheduler,
         lifecycle: RequestLifecycle, lockstep: Lockstep, admission: Admission,
-        timer: PhaseTimer, *, max_consecutive: int = 1024, peek: bool = True,
+        *, max_consecutive: int = 1024, peek: bool = True,
         enable_nvtx: bool = False,
     ):
         self.worker_id = services.worker_id
@@ -492,7 +492,6 @@ class Speculator:
         self.lifecycle = lifecycle
         self.lockstep = lockstep
         self.admission = admission
-        self.timer = timer
         self.enable_nvtx = enable_nvtx
         # MSTAR_SPEC_PEEK_FOR_FAIRNESS: only break the chain when another (node,
         # walk) is ready right now. Single-walk workers always speculate.
@@ -1175,10 +1174,10 @@ class Speculator:
             if target is not None and not must_yield_away and not admit_refused:
                 if self.enable_nvtx:
                     range_push("worker.speculate", synchronize=False)
-                _t0 = _time.perf_counter() if self.timer.period else 0.0
+                _t0 = _time.perf_counter() if profiler.PHASE_PERIOD else 0.0
                 speculation = self._try_speculate_next(pending, target)
-                if self.timer.period:
-                    self.timer.record("speculate", _time.perf_counter() - _t0)
+                if profiler.PHASE_PERIOD:
+                    profiler.phase_record("speculate", _time.perf_counter() - _t0)
                 if self.enable_nvtx:
                     range_pop(synchronize=False)
                 if speculation is not None and not speculation.is_yield_away:
@@ -1208,7 +1207,7 @@ class Speculator:
                     # prompt runs whole, and main's order stands.
                     must_yield_away = self.scheduler.has_ready_excluding(chain_key)
                 yield_away_from_target = chain_key if must_yield_away else None
-                with self.timer.span("worker.schedule_yield_away"):
+                with profiler.span("worker.schedule_yield_away"):
                     batch = self.scheduler.next_batch(exclude_target=yield_away_from_target)
                 if batch is not None:
                     speculation = self._yield_away_speculation(batch)
