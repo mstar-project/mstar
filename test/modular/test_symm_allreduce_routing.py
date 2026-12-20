@@ -592,6 +592,7 @@ def flashinfer(monkeypatch, fake_cuda):
     built, routed = [], []
 
     def create_workspace(group, max_tokens, hidden, dtype):
+        assert max_tokens == group.world_size
         nbytes = max_tokens * hidden * dtype.itemsize
         built.append((group.cpu_group, nbytes))
         ar_fusion._WORKSPACES.append(_Workspace(nbytes))
