@@ -11,7 +11,6 @@ import triton
 import triton.language as tl
 import triton.language.extra.libdevice as tldevice
 
-from . import MIN_WARPS
 from .block_scales import _scale_offsets
 from .linear import _k_group_tile, _prefetch_k_group_tile, k_group_partials
 from .mxfp8 import _mxfp8_block, _store_mxfp8_block
@@ -1049,7 +1048,7 @@ def route(
         TAIL=tail,
         BROADCAST=tokens < (4096 if nvfp4 else 512),
         LAUNCH_DEPENDENTS=tokens <= LAUNCH_DEPENDENTS_MAX_TOKENS,
-        num_warps=max(2, MIN_WARPS),
+        num_warps=2,
         enable_fp_fusion=False,
         launch_pdl=True,
     )

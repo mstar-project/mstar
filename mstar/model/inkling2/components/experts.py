@@ -79,12 +79,8 @@ class Inkling2Experts(nn.Module):
         pack, block = (2, 16) if nvfp4 else (1, 32)
         weight_dtype = torch.uint8 if nvfp4 else torch.float8_e4m3fn
         scale_dtype = torch.float8_e4m3fn if nvfp4 else torch.uint8
-        # each tensor's dtype, which precision casts keep; `finalize` records the ones it replaces
-        self._dtypes: dict[str, torch.dtype] = {}
-
         def add(name: str, shape: tuple[int, ...], dtype: torch.dtype) -> None:
             self.register_parameter(name, nn.Parameter(torch.empty(shape, dtype=dtype), requires_grad=False))
-            self._dtypes[name] = dtype
 
         add("gate_weight", (num_experts, hidden_size), torch.bfloat16)
         add("gate_bias", (num_experts,), torch.float32)
@@ -97,20 +93,15 @@ class Inkling2Experts(nn.Module):
                 add(f"{proj}_denominator", (1,), torch.float32)
         # the local experts' range, which both GPU paths route to
         self.register_buffer("expert_bounds", torch.empty(2, dtype=torch.int32), persistent=False)
-        self._dtypes["expert_bounds"] = torch.int32
-        # Blackwell's, set by `finalize`: the routing kernels' counters (they zero them again before returning) and
-        # the GEMMs' unit output scales
-        for name in ("counters", "counts", "ones"):
+        # Blackwell's unit output scales (fp32, pinned by `_FP32_MODULES`) and routing counters (set by `finalize`)
+        self.register_buffer("ones", torch.ones(num_experts, dtype=torch.float32), persistent=False)
+        for name in ("counters", "counts"):
             self.register_buffer(name, None, persistent=False)
         # settled by `finalize`: the GPU's major compute capability and, on Hopper, the Humming experts and their key
         # for the op
         self._arch: int | None = None
         self._humming = None
         self._humming_key = -1
-
-    def quantized_tensors(self) -> dict[str, torch.dtype]:
-        """Every parameter and buffer, kept in its own dtype across precision casts."""
-        return dict(self._dtypes)
 
     def _scales(self, proj: str) -> tuple[torch.Tensor | None, torch.Tensor | None]:
         if self.weight_format != "nvfp4":
@@ -119,7 +110,6 @@ class Inkling2Experts(nn.Module):
 
     def _set_buffer(self, name: str, value: torch.Tensor) -> None:
         setattr(self, name, value)
-        self._dtypes[name] = value.dtype
 
     @torch.no_grad()
     def finalize(self) -> None:
@@ -137,7 +127,7 @@ class Inkling2Experts(nn.Module):
 
             self._set_buffer("counters", torch.zeros(NUM_COUNTERS, dtype=torch.int32, device=device))
             self._set_buffer("counts", torch.zeros(self.num_experts, dtype=torch.int32, device=device))
-            self._set_buffer("ones", torch.ones(self.num_experts, dtype=torch.float32, device=device))
+            self.ones.fill_(1.0)
             for proj in _PROJECTIONS:
                 weight, scale = getattr(self, f"{proj}_proj"), getattr(self, f"{proj}_scale")
                 laid_weight, laid_scale = expert_layout(weight, scale)
@@ -167,7 +157,6 @@ class Inkling2Experts(nn.Module):
             tensors = self._humming.tensors[name]
             for key, attr in (("weight", f"{proj}_proj"), ("weight_scale", f"{proj}_scale")):
                 setattr(self, attr, nn.Parameter(tensors[key], requires_grad=False))
-                self._dtypes[attr] = tensors[key].dtype
 
     def forward(self, hidden_states: torch.Tensor, padding: torch.Tensor | None = None) -> torch.Tensor:
         """``padding``: (tokens,) bool, the tokens of the rows that pad a step, or None for none."""

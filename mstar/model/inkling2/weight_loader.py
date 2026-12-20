@@ -5,10 +5,11 @@ The checkpoint names its tensors as Thinking Machines' code does (``model.llm.la
 
 - **Routed experts** are NVFP4 (two E2M1 codes a byte, the even element in the low nibble, an
   E4M3 scale per 16 values and a per-expert factor ``amax / outer_scale_denominator``) in most
-  layers, and MXFP8 (an E8M0 power of two per 32 values) in the last four, and quantize their
-  activations as ``hf_quant_config.json`` requires (`detect_expert_formats` checks its recipes; dense
-  experts are refused). `Inkling2Experts` take the codes and scales in the checkpoint's layout, and the
-  router's weights; its ``finalize`` lays them out as its GEMMs read them.
+  layers, and MXFP8 (an E8M0 power of two per 32 values) in the last four. On Blackwell they
+  quantize their activations as ``hf_quant_config.json`` requires (`detect_expert_formats` checks
+  its recipes; dense experts are refused); on Hopper they run Humming on bf16 activations.
+  `Inkling2Experts` take the codes and scales in the checkpoint's layout, and the router's weights;
+  its ``finalize`` lays them out as its GEMMs read them.
 - **Message queries** are stored as two (2 * core layers, hidden) tensors, ``[query, mlp]`` and
   ``[key, value]`` per core layer, merged into one (core layers, 4, hidden) in q, k, v, mlp order.
 - **The unembedding** is padded to ``vocab_size`` rows; the head keeps all of them, and its logits are the first
@@ -90,7 +91,7 @@ _EXPERTS = re.compile(r"layers\.(\d+)\.mlp\.experts\.(w13|w2)_weight(.*)")
 
 # What `hf_quant_config.json` must say of each quantized expert tensor for the experts to compute as the kernels
 # do (`mstar.utils.fused_moe.nvfp4_mxfp8`): the weight encoding, and the quantization each expert GEMM applies to
-# its input activations.
+# its input activations (on Blackwell; Hopper runs Humming on bf16 activations).
 EXPERT_RECIPES = {
     "nvfp4": {
         "weight_block_shape": [1, 16],
@@ -124,9 +125,9 @@ def _expert_groups(config: dict) -> dict[tuple[int, str], dict]:
 def detect_expert_formats(weights_dir: str | Path) -> dict[int, str]:
     """Each layer's routed-expert format (``"nvfp4"`` or ``"mxfp8"``), from the checkpoint's `QUANT_CONFIG`,
     checked against the safetensors headers (no tensor reads). Raises on dense (unscaled) experts, and unless every
-    expert tensor's recipe is one the kernels implement (`EXPERT_RECIPES`): the activation quantization above all,
-    since a kernel that skipped or changed it would still give plausible text. Returns ``{}`` for a checkpoint
-    without expert tensors or without ``model*.safetensors``."""
+    expert tensor's recipe matches `EXPERT_RECIPES` (whose activation quantization Blackwell applies directly, while
+    Hopper runs Humming on bf16 activations). Returns ``{}`` for a checkpoint without expert tensors or without
+    ``model*.safetensors``."""
     files = sorted(Path(weights_dir).glob("model*.safetensors"))
     suffixes: dict[int, set[str]] = {}
     for file in files:
