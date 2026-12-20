@@ -20,6 +20,8 @@ The kernels and the plans are vLLM's as they are, but for these changes:
   the plan's rows unwritten where vLLM zeroes them from the host (a captured step plans every token in a row);
 - `gate_sink` takes its launch from the attention output's shape and asserts every operand against it, where vLLM's
   takes it from the sinks and the gate;
+- `plan_decode_attention` clamps full-layer splits to at least 1 whenever `decode_tile_fits` holds, where vLLM 01aeb8a
+  returns 0 and falls back to tml-fa4 past ~100–112 decode rows;
 - the plans count the SMs of the device they are given, where vLLM asks its platform;
 - a window's table starts at the first visible key's page (`window_rows`, `gather_rows`). On an odd 64-token page
   this changes which keys share a 128-key block relative to vLLM's absolute table, so the summation order and bf16

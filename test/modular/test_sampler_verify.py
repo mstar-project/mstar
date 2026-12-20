@@ -802,3 +802,40 @@ def test_top_k_filters_what_a_sampled_row_can_emit():
         torch.ones(rows, device="cuda"), torch.arange(rows, device="cuda"), filtered=True,
     )
     assert accepted.sum() == 0 and set(tokens[:, 0].tolist()) == {0, 1}
+
+
+@requires_cuda
+def test_multiblock_k7_strided_draft_logits_preserves_target_law():
+    """Verify k=7 across 3 vocabulary blocks (vocab=3072 > 1024 block size) with strided
+    draft_logits (padded trailing dim poisoned with +50.0 so any OOB stride read fails):
+    mean accepted count and target distribution across all 3 blocks match theory, while
+    active ratios include q/p < 0.25 to exercise `_log1p_neg_stable`'s polynomial branch."""
+    rows, k, vocab, pad = 4096, 7, 3072, 64
+    active = [3, 1027, 2051, 3069]  # spread across 3 separate vocabulary blocks
+    t_row = torch.full((vocab,), -40.0, device="cuda")
+    d_row = torch.full((vocab + pad,), -40.0, device="cuda")
+    d_row[vocab:] = 50.0  # poison stride padding so any OOB read breaks softmax
+    # Equal target mass across blocks 0, 1, 2 (tokens 3, 1027, 3069) with q/p < 0.25 on tokens 3 & 3069
+    t_row[active] = torch.tensor([2.0, 2.0, 0.5, 2.0], device="cuda")
+    d_row[active] = torch.tensor([0.0, 2.0, 2.2, 0.0], device="cuda")
+    p = torch.softmax(t_row, -1)
+    q = torch.softmax(d_row[:vocab], -1)
+    assert (q[3] / p[3]).item() < 0.25 and (q[3069] / p[3069]).item() < 0.25
+
+    target = t_row.expand(rows * (k + 1), vocab).contiguous()
+    draft_logits = d_row.expand(rows, k, vocab + pad).contiguous()[:, :, :vocab]
+    assert draft_logits.stride(1) == vocab + pad
+
+    ones = torch.ones(rows, device="cuda")
+    seed = torch.arange(rows, device="cuda") * 997 + 13
+    offset = torch.zeros(rows, dtype=torch.long, device="cuda")
+    drafts = torch.stack(
+        [draft_tokens(draft_logits[:, pos, :], ones, seed, offset + pos) for pos in range(k)], dim=1,
+    )
+    tokens, accepted = _verify(target, drafts, seed, offset, draft_logits=draft_logits)
+
+    overlap = torch.minimum(p, q).sum().item()
+    want_acc = sum(overlap ** j for j in range(1, k + 1))
+    assert abs(accepted.float().mean().item() - want_acc) < 0.06
+    counts = torch.bincount(tokens[:, 0], minlength=vocab).float() / rows
+    assert (counts[active] - p[active]).abs().max().item() < 0.025

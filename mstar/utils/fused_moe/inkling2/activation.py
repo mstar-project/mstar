@@ -9,7 +9,6 @@ import triton
 import triton.language as tl
 import triton.language.extra.libdevice as tldevice
 
-from . import MIN_WARPS
 from .mxfp8 import _mxfp8_block, _store_mxfp8_block
 from .nvfp4 import FP32_MAX, _quantize_block, _store_block
 from .trtllm_bmm import operand
@@ -245,7 +244,6 @@ def swiglu_quantize(
         assert tail & (tail - 1) == 0 and (tail == 0 or tail >= 32)
         if not nvfp4:
             num_warps, maxnreg = 2, None
-    num_warps = max(num_warps, MIN_WARPS)
     # The down projection's GEMM operands.
     if nvfp4:
         values = operand(num_rows, n // 2, dtype=torch.uint8, device=x.device)

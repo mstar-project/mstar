@@ -33,7 +33,8 @@ from mstar.utils.fused_moe.nvfp4_mxfp8 import check_expert_shapes, expert_layout
 
 SOFTCAPS = (4.0, 25.0)
 ROUTE_SCALE = 8.0
-ARCH = torch.cuda.get_device_capability()[0] if torch.cuda.is_available() else 0
+IS_ROCM = getattr(torch.version, "hip", None) is not None
+ARCH = torch.cuda.get_device_capability()[0] if torch.cuda.is_available() and not IS_ROCM else 0
 sm100 = pytest.mark.skipif(ARCH != 10, reason="needs a Blackwell (sm_100 family) GPU")
 
 
@@ -328,7 +329,7 @@ def test_precision_preserves_quantized_tensors_and_validates_dtypes():
             self.nvfp4 = make("nvfp4")
             self.mxfp8 = make("mxfp8")
 
-    policy = NodePrecision(torch.bfloat16)
+    policy = NodePrecision(torch.bfloat16, fp32_modules=("*gate_bias", "*_amax", "*_denominator", "*ones"))
     with torch.device("meta"):
         meta_mod = _Wrapper()
     mod = materialize(meta_mod, policy, "cpu")
@@ -336,12 +337,11 @@ def test_precision_preserves_quantized_tensors_and_validates_dtypes():
     apply_loaded_precision(mod, policy)
 
     assert mod.dense.weight.dtype is torch.bfloat16
-    for name, dtype in mod.nvfp4.quantized_tensors().items():
-        assert getattr(mod.nvfp4, name).dtype is dtype, name
     assert mod.nvfp4.gate_up_proj.dtype is torch.uint8
     assert mod.nvfp4.gate_up_scale.dtype is torch.float8_e4m3fn
     assert mod.nvfp4.gate_up_amax.dtype is torch.float32 and mod.nvfp4.down_denominator.dtype is torch.float32
     assert mod.nvfp4.gate_weight.dtype is torch.bfloat16 and mod.nvfp4.gate_bias.dtype is torch.float32
+    assert mod.nvfp4.ones.dtype is torch.float32 and mod.nvfp4.expert_bounds.dtype is torch.int32
     assert mod.mxfp8.gate_up_proj.dtype is torch.float8_e4m3fn and mod.mxfp8.down_scale.dtype is torch.uint8
     assert not hasattr(mod.mxfp8, "gate_up_amax")
 
@@ -392,8 +392,9 @@ def mini(request):
 def test_gpu_finalized_experts_pass_the_loaded_precision_check(mini):
     """`finalize` puts the GEMMs' tensors in place (on Hopper Humming's int32 weights) before the engine checks every
     tensor's dtype (`apply_loaded_precision`)."""
-    _, experts, _, _ = mini
-    apply_loaded_precision(experts, NodePrecision(torch.bfloat16))
+    fmt, experts, _, _ = mini
+    fp32 = ("*gate_bias", "*ones") + (("*_amax", "*_denominator") if fmt == "nvfp4" else ())
+    apply_loaded_precision(experts, NodePrecision(torch.bfloat16, fp32_modules=fp32))
     if ARCH == 9:
         assert experts.gate_up_proj.dtype == torch.int32
 
@@ -435,8 +436,8 @@ def test_gpu_experts_are_vllms_bits(mini):
 def test_gpu_a_token_computes_the_same_alone_and_in_any_batch(mini, T):
     """The same bits in every token tile (`trtllm_bmm._TILES`: 8 rows from 1 token, 16 from 9, ... 256 from 4097),
     in the fused routing of up to 16 tokens and the one after it, and in NVFP4's scatter from 2048 tokens. Each row's
-    2304 columns are quantized as a 2048-column head and a 256-column tail, whose reduction Triton 3.7 miscompiles in
-    one- and two-warp programs (`inkling2.MIN_WARPS`)."""
+    2304 columns are quantized as a 2048-column head and a 256-column tail, whose reduction Triton 3.7 miscompiled in
+    one- and two-warp programs (fixed in Triton 3.8 / torch 2.14)."""
     _, experts, _, _ = mini
     g = torch.Generator().manual_seed(8)
     probe = (torch.randn(1, H_, generator=g) * 2).to(torch.bfloat16).cuda()
