@@ -48,7 +48,7 @@ fn delta_json(delta: &Delta) -> Map<String, Value> {
             json!({"tool_calls": [{"index": index, "function": {"arguments": arguments}}]})
         }
         // `passed` takes it before any writer
-        Delta::Dropped(_) => json!({}),
+        Delta::Dropped(_) | Delta::Pending(_) => json!({}),
     };
     match delta {
         Value::Object(fields) => fields,

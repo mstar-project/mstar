@@ -141,7 +141,7 @@ node_groups:
   - {node_names: [LLM, vision_encoder], ranks: [0, 1]}
 ```
 
-M\* sends each request to the replica with the least load and the best chance of a cached prefix. Set `routing_weights.prefix: 0` to route by load alone.
+M\* sends each request to the replica with the least load and the best chance of a cached prefix. Set `routing_weights.prefix: 0` to route by load alone. On Cosmos3, a windowed request that carries a `session_id` routes deterministically to the replica holding that session instead, and named sessions are refused when the node storing them spans more than one distinct routing unit.
 
 ### Split weights across GPUs {#tensor-parallelism}
 

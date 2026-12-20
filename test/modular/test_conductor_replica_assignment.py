@@ -106,13 +106,13 @@ def _configs(model_kwargs: dict) -> dict:
     return configs
 
 
-def _admit(conductor, rid, model_kwargs=None, passes=1):
+def _admit(conductor, rid, model_kwargs=None, passes=1, session=None):
     """What ``_do_ingest_request`` does for the pick, and nothing else. The
     request's partition has had ``passes`` passes come back when it ends."""
     configs = _configs(model_kwargs or {})
     router = conductor._router
     groups_run = router.groups_run(["default"])
-    placement = router.pick(configs, groups_run)
+    placement = router.pick(configs, groups_run, session=session)
     conductor._register_request(rid, SimpleNamespace(
         routing=router.add(placement, configs, groups_run),
         partition_states={"default": SimpleNamespace(fwd_pass_number=passes)},
@@ -148,6 +148,166 @@ def test_groups_sharing_a_worker_balance_independently():
     conductor = _conductor({0: _wg(0, [0]), 1: _wg(1, [0, 1])})
     picks = [_admit(conductor, rid)[1][0] for rid in "abcd"]
     assert sorted(picks) == ["worker_0", "worker_0", "worker_1", "worker_1"]
+
+
+def test_named_session_stays_on_same_replica_after_completion_and_under_skewed_load():
+    conductor = _conductor({0: _wg(0, [0, 1], nodes=("dit",))})
+    first = _admit(conductor, "a", session=("dit", "s1"))
+    conductor._drop_request("a")
+    assert sum(conductor._router._load.values()) == 0
+
+    # Even with load 0 (where LRU tie-break would switch replicas), the session returns to first[0].
+    second = _admit(conductor, "b", session=("dit", "s1"))
+    assert second[0] == first[0]
+
+    # Skew load onto first[0] while the other replica has load 1; the session still stays pinned.
+    third = _admit(conductor, "c")
+    assert third[0] != first[0]
+    fourth = _admit(conductor, "d", session=("dit", "s1"))
+    fifth = _admit(conductor, "e", session=("dit", "s1"))
+    assert fourth[0] == first[0] and fifth[0] == first[0]
+
+    for rid in ("b", "c", "d", "e"):
+        conductor._drop_request(rid)
+    assert sorted(conductor._router._load.values()) == [0, 0]
+
+    # Distinct session IDs must hash across both replicas (not stick on replica 0).
+    spread = set()
+    for i in range(16):
+        rid = f"spread-{i}"
+        spread.add(tuple(_admit(conductor, rid, session=("dit", f"s-{i}"))[0]))
+        conductor._drop_request(rid)
+    assert spread == {("worker_0",), ("worker_1",)}
+
+
+def test_named_session_overrides_prefix_mirror_and_records_pinned_replica_facts():
+    conductor = _kv_conductor(ranks=(0, 1))
+    # Prime a cached prefix on one replica via a sessionless request.
+    cached_replica = _replica(conductor, "warm", _prompt("P", pages=4))
+    conductor._drop_request("warm")
+    cached_idx = int(cached_replica[-1])
+
+    # Find a session ID that hashes to the *other* replica despite the 100% prefix hit on cached_replica.
+    other_sid = next(
+        f"sess-{i}" for i in range(32)
+        if conductor._router.session_replica("llm", f"sess-{i}") == (0, 1 - cached_idx)
+    )
+    configs = _configs(_prompt("P", pages=4))
+    groups_run = conductor._router.groups_run(["default"])
+
+    p1 = conductor._router.pick(configs, groups_run, session=("llm", other_sid))
+    assert p1.replicas[0] == 1 - cached_idx
+    assert p1.facts[0].kv_hit == 0
+    h1 = conductor._router.add(p1, configs, groups_run)
+    conductor._router.remove(h1, ["default"])
+
+    # Follow-up turn on the same session stays pinned and now sees the 3 cached pages (last page stays uncached).
+    p2 = conductor._router.pick(configs, groups_run, session=("llm", other_sid))
+    assert p2.replicas[0] == 1 - cached_idx
+    assert p2.facts[0].kv_hit == 3 * PAGE
+    h2 = conductor._router.add(p2, configs, groups_run)
+    conductor._router.remove(h2, ["default"])
+
+
+def test_conductor_ingest_routes_via_model_session_affinity():
+    from collections import deque
+
+    from mstar.utils.ipc_format import NewRequestConductor
+
+    class _SessionModel(_Model):
+        def __init__(self):
+            super().__init__(keyed={})
+
+        def session_affinity(self, model_kwargs):
+            sid = model_kwargs.get("session_id")
+            return ("dit", sid) if sid else None
+
+        def walk_plan(self, partition_name, input_modalities, output_modalities, input_signals, model_kwargs):
+            return [WalkStep("prefill")]
+
+        def get_max_output_tokens(self, **kwargs):
+            return 16
+
+        def get_loop_caps(self, **kwargs):
+            return {}
+
+    model = _SessionModel()
+    c = _conductor({0: _wg(0, [0, 1], nodes=("dit",))}, model=model)
+    c.model = model
+    c._status_interval_s = None
+    c._loop_max_iters = {}
+    c._kv_labels = {}
+    c._declarations = []
+    c._node_resources_cache = []
+    c._resource_specs_cache = [{}]
+    c._arrivals = itertools.count()
+    c._walk_inputs = {"prefill": []}
+    c.producer_triggered_partitions = set()
+    c._repeating_walks = set()
+    c._streamed_partitions = lambda: ()
+    c._unpausable_outputs = set()
+    c.draining = {}
+    c._early_reads_done = {}
+    c._early_abort_requests = set()
+    c._draining_deadlines = deque()
+    c._early_reads_done_deadlines = deque()
+    c._client_streams = {}
+    c._all_worker_graph_ids_to_graph_walks = {0: {"prefill"}}
+    c._build_request_sharding_config = lambda wg_to_w: SimpleNamespace()
+    c._plan_step = lambda req_data, pstate, idx: SimpleNamespace(inputs=[], step_metadata={})
+    c._consumed = lambda req_data, parts: None
+    c._split_inputs_to_workers = lambda **kw: {}
+    c._un_persist_tensors = lambda rid, released: None
+    c.communicator = SimpleNamespace(send=lambda wid, msg: None)
+    c._send_remove_to_preprocess_worker = lambda rid: None
+
+    def ingest(rid: str, sid: str) -> tuple[str, ...]:
+        c._do_ingest_request(NewRequestConductor(
+            request_id=rid,
+            initial_signals={},
+            initial_input_modalities=["text"],
+            initial_output_modalities=["text"],
+            input_metadata={},
+            model_kwargs={"session_id": sid},
+        ))
+        return tuple(c.requests[rid].worker_graph_to_workers[0])
+
+    workers = {}
+    for i in range(16):
+        sid = f"ingest-{i}"
+        workers[sid] = ingest(f"r-{i}", sid)
+        c._drop_request(f"r-{i}")
+    assert set(workers.values()) == {("worker_0",), ("worker_1",)}
+    for i in range(16):
+        sid = f"ingest-{i}"
+        assert ingest(f"r2-{i}", sid) == workers[sid]
+        c._drop_request(f"r2-{i}")
+
+
+def test_named_session_pins_whole_lockstep_instance_and_leaves_other_units_balanced():
+    conductor = _conductor({
+        0: _wg(0, [0, 1, 2, 3], sp_size=2, nodes=("dit",)),
+        1: _wg(1, [4, 5], nodes=("encoder",)),
+    })
+    first = _admit(conductor, "a", session=("dit", "s1"))
+    second = _admit(conductor, "b", session=("dit", "s1"))
+    assert tuple(first[0]) == tuple(second[0])
+    assert tuple(first[0]) in {("worker_0", "worker_1"), ("worker_2", "worker_3")}
+    assert {first[1][0], second[1][0]} == {"worker_4", "worker_5"}
+
+    conductor._drop_request("a")
+    conductor._drop_request("b")
+    sessionless = {tuple(_admit(conductor, "c")[0]), tuple(_admit(conductor, "d")[0])}
+    assert sessionless == {("worker_0", "worker_1"), ("worker_2", "worker_3")}
+
+
+def test_split_routing_unit_session_node_raises():
+    conductor = _conductor({
+        0: _wg(0, [0], nodes=("dit", "decoder")),
+        1: _wg(1, [1, 2], nodes=("dit",)),
+    })
+    with pytest.raises(ValueError, match="distinct routing units"):
+        _admit(conductor, "a", session=("dit", "s1"))
 
 
 # ── the KV cache's mirror ────────────────────────────────────────────────

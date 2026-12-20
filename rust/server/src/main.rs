@@ -829,7 +829,7 @@ struct ChatSubmission {
     /// The model the reply names: the LoRA adapter that serves it, as vLLM's does.
     model: String,
     parser: Option<Box<dyn reply::OutputParser>>,
-    stops: Vec<String>,
+    stops: reply::Stops,
 }
 
 /// `req` translated by `adapter`; a refusal is the 400's text, with any
@@ -850,7 +850,11 @@ async fn chat_submission(
     let mut args = translated.map_err(|e| scrub_paths(&e))?;
     let read = adapter
         .output_parser(&req)
-        .and_then(|parser| Ok((parser, adapter.stop_strings(&req)?)))
+        .and_then(|parser| {
+            let strings = adapter.stop_strings(&req)?;
+            let include = req.include_stop_str_in_output.unwrap_or(false);
+            Ok((parser, reply::Stops { strings, include }))
+        })
         .map_err(|e| scrub_paths(&e))
         .and_then(|(parser, stops)| {
             // resolved before it is submitted: the response names the adapter that serves it
@@ -2420,7 +2424,7 @@ mod tests {
             };
             let st = state(None);
             let format = reply::chat::ChatReply::new("r".into(), st.model_name.clone(), false);
-            let resp = reply::serve(&st, args, "r", true, None, Vec::new(), format).await;
+            let resp = reply::serve(&st, args, "r", true, None, reply::Stops::default(), format).await;
             let (status, _, data) = body(resp).await;
             assert_eq!(status, StatusCode::OK);
             let text = String::from_utf8(data).unwrap();
@@ -2747,7 +2751,7 @@ mod tests {
         use reply::WireFormat;
         let base: serving::OutStream = Box::pin(futures::stream::iter(items));
         let batches: Vec<Vec<reply::Event>> = futures::executor::block_on(
-            reply::events(base, serving::Outcome::default(), None, Vec::new()).collect(),
+            reply::events(base, serving::Outcome::default(), None, reply::Stops::default()).collect(),
         );
         let mut format = reply::chat::ChatReply::new("r".to_string(), "m".to_string(), include_usage);
         let mut out: Vec<String> = batches.iter().flat_map(|b| format.stream(b)).map(|e| e.data).collect();

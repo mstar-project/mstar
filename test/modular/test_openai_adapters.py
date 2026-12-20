@@ -245,7 +245,7 @@ def test_a_chat_that_asks_for_a_tool_call_is_refused(tmp_path, adapter, fields):
 
 @pytest.mark.parametrize("adapter", _CHAT_ADAPTERS, ids=lambda a: a.__name__)
 @pytest.mark.parametrize(("fields", "error"), [
-    ({"n": 2}, "n=2"), ({"stop": "."}, "stop sequences"), ({"stop": ["END"]}, "stop sequences"),
+    ({"n": 2}, "n=2"),
     ({"logprobs": True}, "logprobs"), ({"presence_penalty": 1.5}, "presence_penalty"),
     ({"best_of": 3}, "best_of"), ({"response_format": {"type": "json_object"}}, "response_format"),
 ], ids=lambda f: str(f) if isinstance(f, dict) else "")
@@ -281,19 +281,91 @@ def test_the_tool_fields_clients_send_by_default_pass(tmp_path, adapter, fields)
 _REGISTRY_CHATS = {type(a).__name__: a for a in adapters.ADAPTER_REGISTRY.values() if a.supports_chat}
 
 
+@pytest.mark.parametrize("cls", sorted(_REGISTRY_CHATS))
+@pytest.mark.parametrize(("fields", "stops"), [
+    ({"stop": "."}, ["."]), ({"stop": ["END", "\n\n"]}, ["END", "\n\n"]),
+    ({"stop": ["END"], "include_stop_str_in_output": False}, ["END"]),
+    ({"stop": ["END"], "include_stop_str_in_output": None}, ["END"]),
+    ({"stop": ["END"], "include_stop_str_in_output": True}, ["END"]),
+    ({"stop": []}, []), ({"stop": None}, []),
+], ids=lambda f: str(f) if isinstance(f, dict) else "")
+def test_every_chat_takes_stop_strings(cls, fields, stops, tmp_path):
+    """The chat route ends the answer at the first stop string, whatever the model; neither field reaches it."""
+    req = ChatCompletionRequest(messages=[{"role": "user", "content": "hi"}], **fields)
+    adapter = _REGISTRY_CHATS[cls]
+    mk = adapter.chat_to_request(req, tmp_path, adapters.ChatLimits(4096)).model_kwargs
+    assert adapter.stop_strings(req) == stops
+    assert req.include_stop_str_in_output is fields.get("include_stop_str_in_output", False)
+    assert {"stop", "include_stop_str_in_output"} <= adapters.CHAT_REQUEST_FIELDS
+    assert {"stop", "include_stop_str_in_output"}.isdisjoint(mk)
+
+
+# the values mstar-server's `flex::opt_bool` (rust/server/src/protocol.rs) reads, and to what
+_LAX_BOOLS = [(True, True), (1, True), (1.0, True), ("true", True), ("yes", True), ("1", True),
+              (False, False), (0, False), (0.0, False), (-0.0, False), ("off", False), (None, None)]
+
+
+@pytest.mark.parametrize(("value", "want"), _LAX_BOOLS, ids=repr)
+def test_the_bool_switches_read_as_mstar_server_reads_them(value, want):
+    """``include_stop_str_in_output``, ``stream`` and ``include_usage`` read a bool as pydantic reads one, and
+    mstar-server's ``protocol.rs`` tests read the same values the same way."""
+    req = ChatCompletionRequest(messages=[], include_stop_str_in_output=value, stream=value,
+                                stream_options={"include_usage": value})
+    assert (req.include_stop_str_in_output, req.stream, req.stream_options.include_usage) == (want, want, want)
+
+
+@pytest.mark.parametrize("value", [2, 1.5, 2.0, "1.0", "maybe"], ids=repr)
+def test_the_bool_switches_refuse_what_mstar_server_refuses(value):
+    import pydantic
+
+    for field in ("include_stop_str_in_output", "stream"):
+        with pytest.raises(pydantic.ValidationError):
+            ChatCompletionRequest(messages=[], **{field: value})
+    with pytest.raises(pydantic.ValidationError):
+        ChatCompletionRequest(messages=[], stream_options={"include_usage": value})
+
+
+@pytest.mark.parametrize("cls", sorted(_REGISTRY_CHATS))
+@pytest.mark.parametrize(("stop", "error"), [
+    ("", "a stop string cannot be empty"), (["END", ""], "a stop string cannot be empty"),
+    (["a", "b", "c", "d", "e"], "stop takes at most 4 strings, got 5"),
+    ("é" * 257, "a stop string takes at most 256 characters"),
+    (5, "stop must be a string or a list of strings"), (False, "stop must be a string or a list of strings"),
+    (["END", 1], "stop must be a string or a list of strings"),
+], ids=repr)
+def test_every_chat_checks_stop_strings_alike(cls, stop, error, tmp_path):
+    """The caps mstar-server's ``chat_stop_strings`` holds every chat to, in its words."""
+    req = ChatCompletionRequest(messages=[{"role": "user", "content": "hi"}], stop=stop)
+    with pytest.raises(ValueError, match=f"^{error}$"):
+        _REGISTRY_CHATS[cls].chat_to_request(req, tmp_path, adapters.ChatLimits(4096))
+
+
+def test_a_qwen3_omni_chat_that_asks_for_audio_takes_no_stop_strings(tmp_path):
+    """mstar-server's whole reply read for stop strings carries no audio, so audio and a stop string are a 400."""
+    audio = {"messages": [{"role": "user", "content": "hi"}], "modalities": ["text", "audio"]}
+    with pytest.raises(ValueError, match="^stop sequences are not supported with audio output; "):
+        adapters.Qwen3OmniAdapter().chat_to_request(ChatCompletionRequest(**audio, stop=["END"]), tmp_path)
+    for req in (ChatCompletionRequest(**audio), ChatCompletionRequest(**audio, stop=[]),
+                ChatCompletionRequest(messages=audio["messages"], modalities=["text"], stop=["END"])):
+        adapters.Qwen3OmniAdapter().chat_to_request(req, tmp_path)
+
+
 # what the server reads flat besides the chat fields: generation knobs, a stage's, and the LoRA adapter
 NESTED_KNOBS = ("top_k", "min_p", "repetition_penalty", "max_output_tokens", "max_new_tokens", "talker_temperature",
                 "ignore_eos", "lora_adapter")
 
 
 @pytest.mark.parametrize("cls", sorted(_REGISTRY_CHATS))
-@pytest.mark.parametrize("field", sorted(adapters.CHAT_REQUEST_FIELDS) + list(NESTED_KNOBS))
-def test_a_request_field_under_chat_template_kwargs_is_refused_on_every_chat(cls, field, tmp_path):
+@pytest.mark.parametrize(("field", "value"), [
+    *((field, False) for field in sorted(adapters.CHAT_REQUEST_FIELDS) + list(NESTED_KNOBS)),
+    ("stop", ["END"]), ("include_stop_str_in_output", True),
+])
+def test_a_request_field_under_chat_template_kwargs_is_refused_on_every_chat(cls, field, value, tmp_path):
     """Read flat, a nested ``tools`` reached the template but not the reply parser, a nested ``logprobs: true``
     got a 200 without them, and a nested ``top_k`` set sampling where a nested ``temperature`` was refused;
     whatever its value, the 400 names the field."""
     req = ChatCompletionRequest(messages=[{"role": "user", "content": "hi"}],
-                                chat_template_kwargs={"current_date": "2026-11-08", field: False})
+                                chat_template_kwargs={"current_date": "2026-11-08", field: value})
     with pytest.raises(ValueError, match=f"^{field} is a request field, not a template variable: "
                                          "chat_template_kwargs can't carry it$"):
         _REGISTRY_CHATS[cls].chat_to_request(req, tmp_path, adapters.ChatLimits(4096))
