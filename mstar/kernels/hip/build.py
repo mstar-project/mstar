@@ -15,36 +15,49 @@ kernel built this way needs:
   torch was built for. The link points at the HIP runtime this process
   already loaded: torch links ``-lamdhip64`` from ``ROCM_HOME``, and a second,
   different runtime breaks device state.
-- A lock left behind by a killed build is removed before building, since
-  cpp_extension waits on it forever.
-- The build runs once per process, retried once (ranks building together
-  race on that sweep), and a failure is kept as the reason the extension is
-  unavailable.
+- Only torch's legacy FileBaton needs recovery after a builder dies.
+  Those builds share a separate cache namespace and hold an exclusive
+  flock through loading and checking the extension.
+- The build runs once per process, and a failure is kept as the reason
+  the extension is unavailable.
 """
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
-import logging
 import os
+import tempfile
 import threading
-import time
-import uuid
 from collections.abc import Callable, Sequence
+from contextlib import ExitStack
 from pathlib import Path
+from types import FunctionType
 from typing import Any
 
 import torch
 
 from mstar.platforms import current_platform
 
-logger = logging.getLogger(__name__)
-
 # build name -> the loaded module (or True), or the exception that stopped it
 _BUILT: dict[str, Any] = {}
 _FAILED: dict[str, BaseException] = {}
 _BUILD_LOCK = threading.Lock()
+
+
+def _torch_uses_file_baton() -> bool:
+    from torch.utils import cpp_extension
+
+    # An unrelated import or a renamed FileLock must never trigger an unlink.
+    jit = getattr(cpp_extension, "_jit_compile", None)
+    if not isinstance(jit, FunctionType) or "FileBaton" not in jit.__code__.co_names:
+        return False
+    try:
+        from torch.utils.file_baton import FileBaton
+    except ImportError:
+        return False
+    return jit.__globals__.get("FileBaton") is FileBaton
 
 
 def hip_runtime_ldflags(maps_path: str = "/proc/self/maps") -> list[str]:
@@ -59,43 +72,6 @@ def hip_runtime_ldflags(maps_path: str = "/proc/self/maps") -> list[str]:
     except OSError:
         pass
     return []
-
-
-def clear_stale_build_lock(build_dir: Path) -> None:
-    """Remove a ``FileBaton`` lock no process holds open.
-
-    cpp_extension serialises builds with a lock file and waits on it in an
-    untimed loop. A build process killed while holding it (SIGKILL, OOM, a
-    preemption) leaves every later process hanging in warmup with no log line.
-    The baton keeps the file open for the build's duration, so a lock no
-    process has open is abandoned, which mtime alone cannot tell.
-    """
-    lock_path = build_dir / "lock"
-    if not lock_path.exists():
-        return
-    try:
-        target = os.path.realpath(lock_path)
-        for pid in os.listdir("/proc"):
-            if not pid.isdigit():
-                continue
-            fd_dir = f"/proc/{pid}/fd"
-            try:
-                for fd in os.listdir(fd_dir):
-                    if os.path.realpath(os.path.join(fd_dir, fd)) == target:
-                        return  # a live build holds it
-            except OSError:
-                continue  # exited, or not ours to read
-    except OSError:
-        return
-    logger.warning(
-        "removing the abandoned JIT build lock %s (no process holds it); a build was killed mid-compile",
-        lock_path,
-    )
-    for stale in (lock_path, build_dir / ".ninja_lock"):
-        try:
-            os.remove(stale)
-        except OSError:
-            pass
 
 
 class JitExtension:
@@ -188,6 +164,9 @@ class JitExtension:
             self.extra_cflags, self.extra_cuda_cflags, self.extra_ldflags, list(self.target_archs()),
             self.is_python_module, torch.__version__, toolkit,
         ]).encode())
+        if _torch_uses_file_baton():
+            # Old checkouts can hold a live baton without participating in our flock.
+            h.update(b"\0mstar-build-flock-v1")
         return h.hexdigest()[:12]
 
     def build_name(self) -> str:
@@ -208,12 +187,14 @@ class JitExtension:
             dest = src_dir / rel
             if not dest.exists():
                 dest.parent.mkdir(parents=True, exist_ok=True)
-                tmp = dest.with_name(f"{dest.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp")
+                fd, tmp = tempfile.mkstemp(dir=dest.parent)
                 try:
-                    tmp.write_bytes(orig.read_bytes())
+                    with os.fdopen(fd, "wb") as f:
+                        os.fchmod(fd, 0o644)  # mkstemp's 0600 hides the source from other users of a shared cache
+                        f.write(orig.read_bytes())
                     os.replace(tmp, dest)
                 except BaseException:
-                    tmp.unlink(missing_ok=True)
+                    Path(tmp).unlink(missing_ok=True)
                     raise
             if idx < num_sources:
                 staged.append(str(dest))
@@ -245,36 +226,32 @@ class JitExtension:
             raise RuntimeError(f"extension {name} did not build") from _FAILED[name]
 
     def _build(self, name: str, verbose: bool) -> Any:
-        from torch.utils.cpp_extension import load
+        from torch.utils.cpp_extension import _get_build_directory, load
 
         ldflags = list(self.extra_ldflags)
         if current_platform.is_rocm():
             ldflags += hip_runtime_ldflags()
         cuda_cflags = [*self.extra_cuda_cflags, *self._arch_flags()]
-        last_error: Exception | None = None
-        for attempt in range(2):
-            try:
-                sources = self.stage()
-                if attempt == 0:
-                    clear_stale_build_lock(self.build_dir())
-                else:
-                    time.sleep(2.0)
-                module = load(
-                    name=name,
-                    sources=sources,
-                    extra_cflags=self.extra_cflags,
-                    extra_cuda_cflags=cuda_cflags,
-                    extra_ldflags=ldflags,
-                    is_python_module=self.is_python_module,
-                    verbose=verbose,
-                )
-                if self.check is not None:
-                    self.check(module)
-                return module
-            except Exception as exc:  # noqa: BLE001  retried once, then raised
-                last_error = exc
-        assert last_error is not None
-        raise last_error
+        with ExitStack() as stack:
+            if _torch_uses_file_baton():
+                build_dir = Path(_get_build_directory(name, verbose=False))
+                held = stack.enter_context((build_dir / "mstar_build.lock").open("a"))
+                fcntl.flock(held, fcntl.LOCK_EX)
+                # Every builder holds this flock through load, so any baton
+                # here is abandoned. FileBaton would wait for it forever.
+                (build_dir / "lock").unlink(missing_ok=True)
+            module = load(
+                name=name,
+                sources=self.stage(),
+                extra_cflags=self.extra_cflags,
+                extra_cuda_cflags=cuda_cflags,
+                extra_ldflags=ldflags,
+                is_python_module=self.is_python_module,
+                verbose=verbose,
+            )
+            if self.check is not None:
+                self.check(module)
+            return module
 
     def unavailable_reason(self) -> str | None:
         """None once the extension loads; else why it cannot (building it if
