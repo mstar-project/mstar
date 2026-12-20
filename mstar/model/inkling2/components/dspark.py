@@ -417,10 +417,6 @@ class _Inkling2MarkovHead(nn.Module):
         self.register_buffer("fold_weight", torch.full((config.vocab_size, r), math.nan), persistent=False)
         self.register_buffer("fold_bias", torch.full((config.vocab_size,), math.nan), persistent=False)
 
-    def quantized_tensors(self) -> dict[str, torch.dtype]:
-        """Keep the fp32 RNN bias in fp32 across `apply_precision` / `apply_loaded_precision`."""
-        return {"rnn_bias": torch.float32}
-
     def reset_buffers(self) -> None:
         for buf in (self.rnn_bias, self.fold_weight, self.fold_bias):
             buf.fill_(math.nan)
@@ -529,10 +525,6 @@ class Inkling2DSparkDrafter(nn.Module):
     @property
     def target(self) -> nn.Module | None:
         return self._target
-
-    def quantized_tensors(self) -> dict[str, torch.dtype]:
-        """Keep the RoPE frequencies in fp32 across `apply_precision` / `apply_loaded_precision`."""
-        return {"rope_inv_freq": torch.float32}
 
     def reset_buffers(self) -> None:
         """Fill derived non-persistent buffers with NaN until `finalize()` populates them."""

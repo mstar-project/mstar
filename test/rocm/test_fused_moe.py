@@ -92,8 +92,10 @@ def test_align_op_matches_torch(num_tokens, top_k, num_experts, block_size, sent
 
     assert align._cuda_op_available(), "the align op did not build on ROCm"
     ids = torch.randint(0, num_experts, (num_tokens, top_k), device=DEV, dtype=id_dtype)
-    if sentinels:  # ids >= num_experts are skipped slots
-        ids = torch.where(torch.rand(ids.shape, device=DEV) < 0.3, num_experts, ids)
+    if sentinels:  # ids outside [0, num_experts) are skipped slots (EP sentinel and -1 pad)
+        r = torch.rand(ids.shape, device=DEV)
+        ids = torch.where(r < 0.15, num_experts, ids)
+        ids = torch.where((r >= 0.15) & (r < 0.3), -1, ids)
     numel = ids.numel()
 
     hip = _align_buffers(numel, num_experts, block_size)

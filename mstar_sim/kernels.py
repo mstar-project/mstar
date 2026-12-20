@@ -142,16 +142,23 @@ def _advance_column(slots_ptr, store_ptr, by_ptr, STRIDE, COL, TRASH, BY, **_):
     store_ptr.index_copy_(0, cells, store_ptr.index_select(0, cells) + (torch.where(live, by_ptr, 0) if BY else live))
 
 
-def _gather_write_slots(slots_ptr, kv_len_ptr, store_ptr, page_ptr, offset_ptr, STRIDE, BLOCK, PAGE, SPAN, **_):
+def _gather_write_slots(slots_ptr, kv_len_ptr, store_ptr, page_ptr, offset_ptr, STRIDE, BLOCK, PAGE, SPAN, RING=0, **_):
     n = slots_ptr.numel()
     if SPAN == 1:
-        page_ptr[:n].copy_(store_ptr.index_select(0, slots_ptr * STRIDE + BLOCK + kv_len_ptr // PAGE))
-        offset_ptr[:n].copy_(kv_len_ptr % PAGE)
+        lens = kv_len_ptr[:n]
+        col = lens // PAGE
+        if RING:
+            col = col % RING
+        page_ptr[:n].copy_(store_ptr.index_select(0, slots_ptr * STRIDE + BLOCK + col))
+        offset_ptr[:n].copy_(lens % PAGE)
         return
     # a verify step's block: entry j of row i goes at the row's length plus j
     at = (kv_len_ptr[:n, None] + torch.arange(SPAN, device=kv_len_ptr.device)).reshape(-1)
     rows = slots_ptr.repeat_interleave(SPAN)
-    page_ptr[:n * SPAN].copy_(store_ptr.index_select(0, rows * STRIDE + BLOCK + at // PAGE))
+    col = at // PAGE
+    if RING:
+        col = col % RING
+    page_ptr[:n * SPAN].copy_(store_ptr.index_select(0, rows * STRIDE + BLOCK + col))
     offset_ptr[:n * SPAN].copy_(at % PAGE)
 
 

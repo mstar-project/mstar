@@ -36,17 +36,17 @@ For long requests, set `--timeout` high enough to cover both prompt processing a
 
 The commands below install the `qwen3` extra and [tml-fa4](/installation#tml-fa4) for Blackwell (B200, B300). On Hopper (H100, H200), change `[qwen3]` to `[qwen3,humming]` in the first command and skip the tml-fa4 install. M* refuses other GPUs before loading the weights.
 
-Both GPU families need the CUDA toolkit's `nvcc`. M* looks for it through `CUDA_HOME`, `PATH` or `/usr/local/cuda`. At first load, M* compiles vLLM's `conv_mix` kernel, which fuses each layer's short convolution with the next attention residual. The build takes about a minute. Later starts reuse the torch extensions cache (`TORCH_EXTENSIONS_DIR`, by default `~/.cache/torch_extensions`).
+Both GPU families need the CUDA toolkit's `nvcc`. M* looks for it through `CUDA_HOME`, `PATH` or `/usr/local/cuda`; without `nvcc` (via `CUDA_HOME`, `PATH` or `/usr/local/cuda`), the server stops at model load with an error naming it. At first load, M* compiles vLLM's `conv_mix` kernel, which fuses each layer's short convolution with the next attention residual. The build takes about a minute. Later starts reuse the torch extensions cache (`TORCH_EXTENSIONS_DIR`, by default `~/.cache/torch_extensions`).
 
 <a id="run-inkling2-mini"></a>
 <a id="configs"></a>
 
 <DeployCommand extra="qwen3" request="reply" checkpoints={[
   {"key": "inkling2_mini", "label": "Inkling-2-Mini", "anchor": "run-inkling2-mini", "weights": "https://huggingface.co/thinkingmachines/Inkling-2-Mini",
-   "note": "These commands target Blackwell. On Hopper, use [qwen3,humming] and skip the tml-fa4 install.",
+   "note": "The default configs target one B300 (9,472 KV pages take ~222 GiB). On B200 (180–192 GB HBM), lower the KV cache cap using the 32K settings above. On Hopper (H100, H200), also use [qwen3,humming] and skip the tml-fa4 install.",
    "setup": ["uv pip install \"quack-kernels==0.6.5\" \"flash-attn-4-forward @ git+https://github.com/vllm-project/tml-fa4@2133206ae50288d266dd2b82edfc7cf0cca01006\""],
    "configs": [
-     {"file": "inkling2_mini.yaml", "gpus": 1, "name": "Default", "layout": "1 GPU", "use": "Contexts up to 1,048,576 tokens and up to 64 requests per decode step, with prompt and decode steps captured."},
+     {"file": "inkling2_mini.yaml", "gpus": 1, "name": "Default", "layout": "1 GPU", "use": "Contexts up to 1,048,576 tokens and up to 64 requests in flight (prompts included, bounded by resources.sconv.max_slots: 65 with 1 reserved sink slot), with prompt and decode steps captured."},
      {"file": "inkling2_mini_dspark.yaml", "gpus": 1, "name": "DSpark", "layout": "1 GPU", "use": "Text with the bundled seven-token drafter."},
      {"file": "inkling2_mini_vision.yaml", "gpus": 1, "name": "Vision", "layout": "1 GPU", "use": "Text and images on one B300."},
      {"file": "inkling2_mini_dspark_vision.yaml", "gpus": 1, "name": "Vision + DSpark", "layout": "1 GPU", "use": "Text and images with the bundled drafter on one B300."}]}
@@ -117,7 +117,7 @@ print(reply.choices[0].message.tool_calls)
 
 Start the server with `inkling2_mini_vision.yaml`, or `inkling2_mini_dspark_vision.yaml` for [speculative decoding](#dspark). Both configs set `model_kwargs.vision: true`, place `vision_encoder` beside `LLM` on one B300 and reserve less KV memory to make room for the encoder. A request cannot turn vision on.
 
-The vision configs check the checkpoint’s image token IDs, patch size and normalization settings at startup. The image encoder runs per-image bidirectional attention through the engine’s ragged attention resource (`VISION_ATTN`), so it selects FlashInfer or AITER automatically for the GPU without a separate vision kernel install.
+The vision configs check the checkpoint’s image token IDs, patch size and normalization settings at startup. The image encoder runs per-image bidirectional attention through the engine’s ragged attention resource (`VISION_ATTN`), which selects FlashInfer’s ragged prefill on supported Hopper and Blackwell GPUs without a separate vision kernel install.
 
 In a source checkout the launch commands use the `configs/` directory. With a wheel install, select the packaged config by name.
 
@@ -187,7 +187,7 @@ Each decode step drafts 7 tokens, the checkpoint's `block_size` minus one, and t
 
 | Key | Default | Effect |
 |---|---|---|
-| `method` | | `dspark`. |
+| `method` | `dspark` | `dspark`. |
 | `mode` | `auto` | When the engine plans each verify step. `asynchronous` plans it while the last step runs, and the server refuses to start where it can't. `synchronous` plans it after the last step is done. `auto` plans it while the last step runs where it can, and after it elsewhere. |
 
 The draft count is not a setting. Every request knob in the table above works with drafts, `repetition_penalty` too: the target penalizes each drafted position by the tokens the request has emitted and the drafts before it. A config that drafts can't turn on logprobs (`enable_logprobs`), since a verify step reports none.
@@ -197,6 +197,7 @@ The draft count is not a setting. Every request knob in the table above works wi
 - Inputs are text and, with [vision](#vision) enabled, still images. Video and audio inputs are unsupported.
 - Prefix caching is on for text-only prompts in all four configs, and a hit restores each short convolution's state from a snapshot (`resources.sconv.prefix_slots`, 128). A hit skips only up to the last snapshot, which sits where a page of every KV pool ends: each `kv_cache` page, or with DSpark each boundary a `kv_cache` page and a `draft_kv` page share. With DSpark, a later turn reuses the earlier prompts but not the replies, since a verify step's rejected drafts stay in its pages until the next step. Without drafting, replies are reused too.
 - The server reserves at least one position for generation. With the default context of 1,048,576 positions, a prompt can use up to 1,048,575 tokens including message framing and image tokens. A larger output budget can reduce that limit.
+- In the two DSpark configs, each prompt chunk of up to 8,192 tokens runs alone while running decode requests wait for it, because drafting deployments do not run mixed prefill+decode steps.
 - One GPU. The model has no tensor-parallel layers yet.
 - A `min_p` above 0 is refused, since the checkpoint sets none.
 - Logprobs are off in the default config, so a request that sets `return_logprobs` is refused.

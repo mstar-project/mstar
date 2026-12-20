@@ -354,7 +354,7 @@ class MultimodalDecoderModel(Model):
     def _verify_past_end(self) -> bool:
         pools = [
             a for a in self.declare_state()
-            if isinstance(a, Array) and "LLM" in a.nodes and a.verify_span > 1 and not a.rewritable
+            if isinstance(a, Array) and a.verify_span > 1 and not a.rewritable
         ]
         return bool(pools) and all(a.verify_past_end for a in pools)
 
