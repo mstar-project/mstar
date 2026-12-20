@@ -1017,10 +1017,12 @@ def test_a_mamba2_update_takes_no_kernel_settings():
 
 
 def test_only_a_snapshot_writing_value_links_its_pool_to_the_kv():
-    specs = _by_key(_kv(), _gdn(), _mamba())
+    plain = Value("plain", nodes={"llm"}, layers={0}, entry=Entry({"x": TensorType((4,), dtype=torch.float32)}))
+    specs = _by_key(_kv(), _gdn(), _mamba(), plain)
     assert specs["gdn"].config.kv_cache == "kv", "GDN's kernels write the snapshots a prefix hit restores"
-    assert specs["mamba"].config.kv_cache is None, "no Mamba-2 kernel writes a snapshot, so the pool keeps none"
+    assert specs["mamba"].config.kv_cache == "kv", "Mamba-2's scan writes the snapshots a prefix hit restores"
     assert specs["ssm"].config.variant is LinearAttnVariant.MAMBA2
+    assert specs["plain"].config.kv_cache is None, "a plain Value writes no snapshot, so its pool keeps none"
     alone = _by_key(_mamba())
     assert alone["mamba"].config.kv_cache is None, "a Mamba-2 Value needs no paged array on its nodes"
 

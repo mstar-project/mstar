@@ -615,7 +615,7 @@ mod tests {
                     }
                     calls[index].1.push_str(&arguments);
                 }
-                Delta::Dropped(_) => {}
+                Delta::Dropped(_) | Delta::Pending(_) => {}
             }
         }
         (reasoning, content, calls, parser.cut_call())

@@ -1851,10 +1851,11 @@ class Cosmos3Model(Model):
         # video shift (Edge: 12.0) or a request flow_shift wins.
         params.setdefault("flow_shift", constants.V2V_DEFAULT_FLOW_SHIFT)
 
-    def session_node(self, model_kwargs: Mapping[str, Any]) -> str | None:
+    def session_affinity(self, model_kwargs: Mapping[str, Any]) -> tuple[str, str] | None:
         # the session is read only on a windowed request (`_resolve_window_params`)
         windowed = model_kwargs.get("window_mode") is not None or model_kwargs.get("stream_video") is True
-        return DIT_NODE if windowed and model_kwargs.get("session_id") is not None else None
+        session_id = model_kwargs.get("session_id")
+        return (DIT_NODE, session_id) if windowed and isinstance(session_id, str) and session_id else None
 
     def walk_plan(
         self,
