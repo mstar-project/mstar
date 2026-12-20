@@ -4971,9 +4971,10 @@ class KVManager(AttentionResource):
     def _sets_aside(self, rid: str) -> bool:
         """Whether the host has the room ``rid`` needs to be admitted. A request that can move only there, and has
         neither an allotment nor room set aside, gets room for its prompt set aside now."""
+        pool = self._cpu_pool
         return (
             rid in self._allotments or self._overrides[rid].rebuildable or rid in self._guaranteed
-            or rid in self._cpu_pool.reserved or self._cpu_pool.reserve(rid, self._asks[rid])
+            or (pool is not None and (rid in pool.reserved or pool.reserve(rid, self._asks[rid])))
         )
 
     def _footprint(self, rid: str) -> int:
@@ -5163,7 +5164,10 @@ class KVManager(AttentionResource):
             "a log of a step that read more than its ids"
         )
         with self._lock:
-            self._overrides[rid] = replace(self._overrides[rid], rebuildable=False)
+            overrides = self._overrides[rid]
+            if not overrides.rebuildable:
+                return
+            self._overrides[rid] = replace(overrides, rebuildable=False)
             if rid in self._allotments:
                 self._cover_move(rid, 0, undoable=False)
 

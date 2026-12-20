@@ -15,6 +15,7 @@ import sys
 from array import array
 from dataclasses import replace
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 sys.path.insert(0, ".")
 
@@ -2090,6 +2091,40 @@ def test_a_request_no_drop_can_free_reserves_its_footprint_only_when_the_host_ca
         "the class didn't follow the room the host can set aside"
     )
     assert host_pages is None or kv._cpu_pool.reserved == ({} if guaranteed else {"r": 2})
+
+
+def test_a_request_that_refuses_drops_without_a_host_turns_guaranteed_when_it_asks_again():
+    kv = _pool()
+    assert kv._cpu_pool is None
+    _running(kv, "x", 5, arrival=0)
+    _request(kv, "r", 2, arrival=1)
+    assert _ready(kv, "r") and kv._overrides["r"].rebuildable
+
+    kv.refuse_drops("r")
+    assert not kv._overrides["r"].rebuildable and "r" not in kv._guaranteed
+    kv.unreserve("r")
+    assert "r" not in kv._allotments and kv._asks["r"] == 2
+    _remove(kv, "x")
+    _runner(kv).readmit("r", NODE)
+
+    assert _ready(kv, "r")
+    assert "r" in kv._guaranteed and kv._allotments["r"].pages == 6
+
+
+@pytest.mark.parametrize("rebuildable", [False, True])
+def test_refuse_drops_only_covers_the_move_when_rebuildability_changes(monkeypatch, rebuildable):
+    kv = _pool()
+    kv._cpu_pool = host._HostPool(64)
+    _running(kv, "r", 2, arrival=0, rebuildable=rebuildable)
+    cover_move = Mock(wraps=kv._cover_move)
+    monkeypatch.setattr(kv, "_cover_move", cover_move)
+
+    kv.refuse_drops("r")
+    kv.refuse_drops("r")
+
+    assert cover_move.call_count == int(rebuildable)
+    assert not kv._overrides["r"].rebuildable and "r" not in kv._guaranteed
+    assert kv._allotments["r"].pages == 2 and kv._cpu_pool.reserved == {"r": 2}
 
 
 def test_a_victim_that_can_be_rebuilt_never_moves_into_room_set_aside_on_the_host():
