@@ -86,6 +86,7 @@ _FP32_MODULES = (
     "*.attention_input", "*.mlp_input", "*.final_input", "*.message_input",
     "*.experts.gate_bias", "*.experts.*_amax", "*.experts.*_denominator", "*.experts.ones",
 )
+_DRAFTER_FP32_MODULES = ("*.rnn_bias", "*.rope_inv_freq")
 VISION = vision_encoder()
 
 
@@ -173,10 +174,8 @@ class Inkling2Model(MultimodalDecoderModel):
                 updates={SHORT_CONV: ShortConv(kernel=c.conv_kernel_size, writes_snapshots=True)},
                 verify_span=k + 1,
             ),
-            # the checkpoint's requests sample at temperature 1.0 and filter nothing (generation_config.json): its
-            # lean twin serves them, where the filters were 3.4 of a sampled verify's 3.96 ms at batch 64 (job
-            # 7690), and a greedy step replays the rejection kernels, 14-22 us over the argmax's verify at 1-64 rows
-            # (Qwen3-8B's vocabulary at k = 7, job 8188)
+            # the checkpoint's requests sample at temperature 1.0 with no filters (generation_config.json), so the
+            # lean unfiltered verify path serves them directly
             Sampler(
                 SAMPLER, nodes={"LLM"}, vocab_size=c.unpadded_vocab_size, verify=k,
                 min_p=bool(self.sampling_defaults.get("min_p")), unfiltered_lean=bool(k),
@@ -311,7 +310,8 @@ class Inkling2Model(MultimodalDecoderModel):
     def get_node_precision(self, node_name: str) -> NodePrecision:
         """bf16 weights, no autocast: each fp32 step is explicit in the layers, and `_FP32_MODULES` keep the
         parameters the reference keeps in fp32."""
-        return NodePrecision(torch.bfloat16, fp32_modules=_FP32_MODULES if node_name == "LLM" else (),
+        fp32 = _FP32_MODULES + (_DRAFTER_FP32_MODULES if getattr(self, "_drafter", None) is not None else ())
+        return NodePrecision(torch.bfloat16, fp32_modules=fp32 if node_name == "LLM" else (),
                              autocast=False)
 
     def _create_submodule(

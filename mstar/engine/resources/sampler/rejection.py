@@ -25,9 +25,13 @@ from __future__ import annotations
 import torch
 import triton
 import triton.language as tl
-import triton.language.extra.libdevice as tldevice
 
-from mstar.engine.resources.sampler.gumbel import gumbel_block_argmax, nan_first_max, tl_rand32
+from mstar.engine.resources.sampler.gumbel import (
+    _log1p_neg_stable,
+    gumbel_block_argmax,
+    nan_first_max,
+    tl_rand32,
+)
 
 
 @triton.jit
@@ -602,7 +606,7 @@ def _resample_kernel(
             ratio = tl.exp(draft_log_probs - target_log_probs)
             residual_logits = tl.where(
                 ratio < 1.0,
-                target_log_probs + tldevice.log1p(-ratio),
+                target_log_probs + _log1p_neg_stable(ratio),
                 float("-inf"),
             ).to(tl.float32)
         else:
