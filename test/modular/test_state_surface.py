@@ -29,12 +29,12 @@ from mstar.engine.state.adapters import (
 from mstar.engine.state.calls import ArrayHandle
 
 # Today's types the surface re-exports, and a NamedTuple, whose fields stay positional.
-_POSITIONAL = {"LongRoPE", "PagedLatentTarget", "PagedNHDTarget", "Segment", "ShortConvAddress", "SlotLease", "Span"}
+_POSITIONAL = {"LongRoPE", "PagedLatentTarget", "PagedNHDTarget", "Segment", "SlotLease", "Span"}
 # The calls take the handle first, then what every call names, and only then keywords.
 _CALLS = {
     "add_read", "at_last_token", "causal_conv", "gated_delta_net", "gather", "host", "kimi_delta", "last_sampled",
     "mamba2", "openable", "position", "positions", "rope", "sample", "scatter", "settle", "short_conv",
-    "short_conv_address", "split_range", "verify",
+    "split_range", "verify",
 }
 # Each public name's parameters as ``[name, kind, default]``. A dataclass's parameters are its fields.
 # a frozenset of `KVFormatName` members, as `_default` renders one
@@ -290,15 +290,6 @@ SNAPSHOT = {
         ["kernel", "KEYWORD_ONLY", None],
         ["writes_snapshots", "KEYWORD_ONLY", 'False'],
     ],
-    "ShortConvAddress": [
-        ["pos", "POSITIONAL_OR_KEYWORD", None],
-        ["seq_idx", "POSITIONAL_OR_KEYWORD", None],
-        ["query_start", "POSITIONAL_OR_KEYWORD", None],
-        ["block_table", "POSITIONAL_OR_KEYWORD", None],
-        ["slot_mapping", "POSITIONAL_OR_KEYWORD", None],
-        ["tail", "POSITIONAL_OR_KEYWORD", None],
-        ["padding", "POSITIONAL_OR_KEYWORD", None],
-    ],
     "Size": [
         ["name", "POSITIONAL_OR_KEYWORD", None],
         ["scale", "KEYWORD_ONLY", '1'],
@@ -447,19 +438,6 @@ SNAPSHOT = {
     "short_conv": [
         ["h", "POSITIONAL_OR_KEYWORD", None],
         ["layer", "POSITIONAL_OR_KEYWORD", None],
-    ],
-    "short_conv_address": [
-        ["h", "POSITIONAL_OR_KEYWORD", None],
-        ["pos", "POSITIONAL_OR_KEYWORD", None],
-        ["span", "KEYWORD_ONLY", "None"],
-        ["last", "KEYWORD_ONLY", "None"],
-    ],
-    "short_conv_store_tail": [
-        ["cache", "POSITIONAL_OR_KEYWORD", None],
-        ["x", "KEYWORD_ONLY", None],
-        ["tail", "KEYWORD_ONLY", None],
-        ["offset", "KEYWORD_ONLY", None],
-        ["width", "KEYWORD_ONLY", None],
     ],
     "split_range": [
         ["h", "POSITIONAL_OR_KEYWORD", None],

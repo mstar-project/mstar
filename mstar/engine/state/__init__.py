@@ -10,7 +10,7 @@ from mstar.engine.resources.position.config import (
     MAX_POSITION_KWARG,  # noqa: F401
     LongRoPE,
 )
-from mstar.engine.resources.recurrent.short_conv import ShortConvAddress
+from mstar.engine.resources.recurrent.short_conv import ShortConvAddress  # noqa: F401
 from mstar.engine.resources.sampler.utils import FusedDrawArgs  # noqa: F401
 from mstar.engine.resources.sampler.verify import DraftArgs  # noqa: F401
 from mstar.engine.resources.step import (
@@ -42,8 +42,8 @@ from mstar.engine.state.calls import (
     selects,
     settle,
     short_conv,
-    short_conv_address,
-    short_conv_store_tail,
+    short_conv_address,  # noqa: F401
+    short_conv_store_tail,  # noqa: F401
     split_range,
     verify,
 )
@@ -102,7 +102,8 @@ from mstar.engine.state.state_op import state_op
 # once a second drafter does. `MAX_POSITION_KWARG` stays out too: it names the prompt length a `LongRoPE` request
 # picks its table by, until the engine reads that length off the request's layout. `prefill_capture_key` and
 # `PREFILL_CHUNK_TOKENS`, a sparse-attention prefill's capture key and chunk, go with `cg_key_info`. One model lays a
-# read's bias out by the rows its kernel attends, with `read_rows`, frozen once a second does.
+# read's bias out by the rows its kernel attends, with `read_rows`, frozen once a second does. `ShortConvAddress`,
+# `short_conv_address` and `short_conv_store_tail` stay out beside `read_rows` until the engine owns a ring layout.
 __all__ = [
     "Array",
     "ArrayStep",
@@ -145,7 +146,6 @@ __all__ = [
     "Selected",
     "SeqShard",
     "ShortConv",
-    "ShortConvAddress",
     "Size",
     "SlotLease",
     "Span",
@@ -171,8 +171,6 @@ __all__ = [
     "selects",
     "settle",
     "short_conv",
-    "short_conv_address",
-    "short_conv_store_tail",
     "split_range",
     "state_op",
     "verify",

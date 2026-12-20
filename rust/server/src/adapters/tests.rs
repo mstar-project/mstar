@@ -350,18 +350,65 @@ fn a_chat_that_asks_for_a_tool_call_is_refused() {
 fn a_chat_asking_for_more_than_one_plain_reply_is_refused() {
     for (fields, err) in [
         (r#""n":2"#, "n=2: this model returns one choice"),
-        (r#""stop":".""#, "stop sequences are not supported"),
-        (r#""stop":["END"]"#, "stop sequences are not supported"),
         (r#""logprobs":true"#, "logprobs is not supported"),
         (r#""presence_penalty":1.5"#, "presence_penalty is not supported"),
         (r#""best_of":3"#, "best_of is not supported"),
         (r#""response_format":{"type":"json_object"}"#, "response_format needs constrained decoding"),
     ] {
-        let stop = fields.starts_with(r#""stop""#);
-        for (name, adapter) in ADAPTERS.iter().filter(|(_, a)| a.supports_chat() && !(stop && a.serves_stop_strings())) {
+        for (name, adapter) in ADAPTERS.iter().filter(|(_, a)| a.supports_chat()) {
             let got = adapter.chat_to_request(&chat_with(fields), Path::new("/unused"), false).unwrap_err();
             assert!(got.starts_with(err), "{fields} on {name}: {got}");
         }
+    }
+}
+
+#[test]
+fn every_chat_takes_stop_strings_and_checks_them_alike() {
+    let taken: [(&str, &[&str]); 5] = [
+        (r#""stop":".""#, &["."]),
+        (r#""stop":["END","\n\n"]"#, &["END", "\n\n"]),
+        (r#""stop":["END"],"include_stop_str_in_output":true"#, &["END"]),
+        (r#""stop":[]"#, &[]),
+        (r#""stop":null"#, &[]),
+    ];
+    let refused = [
+        (r#""stop":"""#, "a stop string cannot be empty"),
+        (r#""stop":["END",""]"#, "a stop string cannot be empty"),
+        (r#""stop":["a","b","c","d","e"]"#, "stop takes at most 4 strings, got 5"),
+        (r#""stop":5"#, "stop must be a string or a list of strings"),
+        (r#""stop":false"#, "stop must be a string or a list of strings"),
+        (r#""stop":["END",1]"#, "stop must be a string or a list of strings"),
+    ];
+    let long = format!(r#""stop":"{}""#, "é".repeat(257));
+    for (name, adapter) in ADAPTERS.iter().filter(|(_, a)| a.supports_chat()) {
+        for (fields, want) in taken {
+            let req = chat_with(fields);
+            let args = adapter.chat_to_request(&req, Path::new("/unused"), false);
+            assert!(args.is_ok(), "{fields} refused on {name}: {args:?}");
+            let mk = args.unwrap().model_kwargs;
+            assert!(!mk.contains_key("stop") && !mk.contains_key("include_stop_str_in_output"), "{fields} on {name}");
+            assert_eq!(adapter.stop_strings(&req).unwrap(), want, "{fields} on {name}");
+        }
+        for (fields, err) in refused {
+            let got = adapter.chat_to_request(&chat_with(fields), Path::new("/unused"), false).unwrap_err();
+            assert_eq!(got, err, "{fields} on {name}");
+        }
+        let got = adapter.chat_to_request(&chat_with(&long), Path::new("/unused"), false).unwrap_err();
+        assert_eq!(got, "a stop string takes at most 256 characters", "{name}");
+    }
+}
+
+#[test]
+fn a_qwen3_omni_chat_that_asks_for_audio_takes_no_stop_strings() {
+    let audio = r#""modalities":["text","audio"]"#;
+    let err = Qwen3Omni
+        .chat_to_request(&chat_with(&format!(r#"{audio},"stop":["END"]"#)), Path::new("/unused"), false)
+        .unwrap_err();
+    assert_eq!(err, super::chat::STOP_WITH_AUDIO);
+    // no stop, or text out only, is served
+    for fields in [audio.to_string(), format!(r#"{audio},"stop":[]"#), r#""modalities":["text"],"stop":["END"]"#.into()] {
+        let args = Qwen3Omni.chat_to_request(&chat_with(&fields), Path::new("/unused"), false);
+        assert!(args.is_ok(), "{fields}: {args:?}");
     }
 }
 

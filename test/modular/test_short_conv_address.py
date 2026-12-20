@@ -62,6 +62,18 @@ def test_address_prompt_padding_snapshots_and_store_tail():
     assert torch.equal(cache, before)
 
 
+def test_address_snapshot_early_offset_never_reads_prior_row():
+    """A snapshot at offset < kernel - 1 on row > 0 clamps to cu[row], never leaking tokens from row - 1."""
+    pos = torch.tensor([0, 1, 2, 10, 11, 12], dtype=torch.long)
+    slots = torch.tensor([1, 2], dtype=torch.int32)
+    last = torch.tensor([2, 5], dtype=torch.long)
+    # Row 1 starts at token index 3 (cu[1] == 3); snapshot at offset=1 with kernel=4 (lags 0, 1, 2)
+    snapshots = torch.tensor([[1, 1, 3]], dtype=torch.int32)
+    addr = address(pos, slots, sink=0, ring=8, kernel=4, last=last, snapshots=snapshots)
+    snap_tokens = addr.tail[0, -3:].tolist()
+    assert all(tok >= 3 for tok in snap_tokens), snap_tokens
+
+
 def test_short_conv_address_handle_checks():
     with pytest.raises(ValueError, match="exactly one of span or last"):
         address(torch.arange(2), torch.tensor([1], dtype=torch.int32), 0, 8, 4)

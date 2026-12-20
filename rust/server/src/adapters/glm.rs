@@ -111,10 +111,6 @@ impl OpenAIAdapter for GlmChat {
         true
     }
 
-    fn serves_stop_strings(&self) -> bool {
-        true
-    }
-
     fn reads_wide_integer(&self) -> bool {
         true
     }

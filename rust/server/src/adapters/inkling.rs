@@ -113,10 +113,6 @@ impl OpenAIAdapter for InklingChat {
         true
     }
 
-    fn serves_stop_strings(&self) -> bool {
-        true
-    }
-
     fn reads_wide_integer(&self) -> bool {
         true
     }
@@ -623,7 +619,7 @@ mod tests {
                     }
                     calls[index].1.push_str(&arguments);
                 }
-                Delta::Dropped(_) => {}
+                Delta::Dropped(_) | Delta::Pending(_) => {}
             }
         }
         (reasoning, content, calls, parser.cut_call())
