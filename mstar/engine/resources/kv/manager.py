@@ -411,7 +411,8 @@ class Allotment:
     request on the host covers its reload, and ``returning`` is set while the request returns from the host: the
     pages it may take beyond its reload. ``passed`` is set for a request admitted past a head that doesn't fit,
     and its allotment then covers its growth too. ``kept`` is the count of `KVManager._kept` the last reservation
-    took, ``grown`` is the shortage `reserve` last granted an allotment its request waited holding, 0 included, or
+    took, and ``was_passer`` records membership in `KVManager._passers` before it for `unreserve`.
+    ``grown`` is the shortage `reserve` last granted an allotment its request waited holding, 0 included, or
     None unless the last reservation grew it, ``grown_from`` the allotment's pages before and ``grown_took`` the pages
     of the shortage it took back from what it lent. `unreserve` puts back ``kept``, ``grown_from`` and ``grown_took``.
     ``taken_back`` counts
@@ -425,6 +426,7 @@ class Allotment:
     returning: int | None = None
     passed: bool = False
     kept: int = 0
+    was_passer: bool = False
     grown: int | None = None
     grown_from: int = 0
     grown_took: int = 0
@@ -803,11 +805,13 @@ class KVManager(AttentionResource):
         # `_footprints` holds each request's `_footprint` as it was at intake.
         # `_kept` counts the room kept for `_keeper`, a waiting request that isn't a passer, up to what it asks for:
         #   the pages passers freed while it waited, and the pages moves made for it freed before they covered it.
-        #   Passers can't take them, but admitted requests can, and a request admitted in order takes them first.
+        #   Requests admitted in order take them first. A returning passer takes only what it needs from them,
+        #   and only if it is the oldest asker waiting to return.
         #   They go back to the room when `_keeper` leaves.
         # `_made` names the request whose allotment the last reservation made rather than grew.
         # `_passers` holds the requests admitted past the first one that a drop or a move to the host sent back to
-        #   ask again. Each returns as it passed, so it takes none of `_kept`.
+        #   ask again. A returning passer takes none of `_kept` unless it is the oldest asker waiting to return
+        #   (`_return_uses_kept`).
         self._nodes = nodes
         self.local_loops: Collection[str] = frozenset()
         self._moves = True
@@ -825,6 +829,7 @@ class KVManager(AttentionResource):
         self._keeper: str | None = None
         self._made: str | None = None
         self._passers: set[str] = set()
+        self._oldest_return: Callable[[str], bool] = lambda _rid: False
         # Preemption state.
         # `_earmarks`: request -> the earmark it holds until its victims have moved.
         # `_victims`: a victim not yet moved -> its earmark.
@@ -4820,9 +4825,13 @@ class KVManager(AttentionResource):
                 f"`_stalled` lists {sorted(self._stalled)}, but {sorted(stalled)} wait holding "
                 f"and {sorted(self._allotments)} hold an allotment"
             )
-            assert not self._kept or (self._keeper in self._asks and self._keeper not in self._passers), (
-                f"`_kept` keeps {self._kept} pages for {self._keeper}, which doesn't wait in order, so they can stay "
-                "kept with no request to take them"
+            assert self._kept >= 0
+            assert not self._kept or (
+                self._keeper in self._asks and self._keeper not in self._passers
+                and self._kept <= self._asks[self._keeper]
+            ), (
+                f"`_kept` keeps {self._kept} pages for {self._keeper}, which asks for "
+                f"{self._asks.get(self._keeper)} and {'passed' if self._keeper in self._passers else 'waits in order'}"
             )
             if self._cpu_pool is not None:
                 self._assert_host_pages_conserved()
@@ -4975,6 +4984,9 @@ class KVManager(AttentionResource):
             self._footprints[rid] = overrides.pages(self._nodes, caps, self.config)
         return self._footprints[rid]
 
+    def bind_oldest_return(self, is_oldest_return: Callable[[str], bool]) -> None:
+        self._oldest_return = is_oldest_return
+
     def reserve(
         self, rid: str, node_name: str, graph_walk: str, published: PublishedKVInfo | None,
     ) -> RoomMark | None:
@@ -4998,8 +5010,8 @@ class KVManager(AttentionResource):
                 return None
             # read before `_need`, so that a snapshot filed between the two moves the counts past the mark
             counts = self._index_counts()
-            pages, room = self._need(rid, node_name, graph_walk, published), self._room_for(rid)
-            if pages > room or not self._admit(rid, pages, passed=rid in self._passers):
+            pages = self._need(rid, node_name, graph_walk, published)
+            if not self._admit(rid, pages):
                 if self._fixed_need(rid) is not None:
                     counts = None, None
                 if self._keeper not in self._asks and rid not in self._passers:
@@ -5039,7 +5051,7 @@ class KVManager(AttentionResource):
                 return mark
             # The room kept for the head is never lent. A passer that runs short past this allotment is the newest
             # request holding pages, so preemption takes it first.
-            if not self._admit(rid, pages, passed=True):
+            if not self._admit(rid, pages, passing=True):
                 return self._pass_mark(rid)
             return None
 
@@ -5050,11 +5062,13 @@ class KVManager(AttentionResource):
         borrows = guaranteed or self._borrows(rid)
         return PassMark(guaranteed, borrows, self._class_room(guaranteed, passing=True, borrows=borrows), filed, taken)
 
-    def _admit(self, rid: str, pages: int, passed: bool = False) -> bool:
-        """Allot ``rid`` the ``pages`` it asks for, which the room covers, or return False when ``rid`` turns
-        guaranteed here and the room doesn't cover its footprint. Rank 0 journals the flip and the reservation for
-        the other ranks to replay, and ``passed`` is set for a request admitted past the first one in the queue,
-        whose room leaves out `_kept`. Caller holds the lock."""
+    def _admit(self, rid: str, pages: int, *, passing: bool = False) -> bool:
+        """Allot ``rid`` the pages it asks for if they fit. ``passing`` is True from `reserve_past`.
+        Rank 0 journals the reservation and any flip to guaranteed. Caller holds the lock."""
+        passed = passing or rid in self._passers
+        room = self._room_for(rid, passing=passing)
+        if pages > room:
+            return False
         # The host sets room aside for the prompt of a request that can move only there, and `_cover_move`
         # grows it page by page. With no room for even that, the request reserves what it grows into.
         if not self._sets_aside(rid):
@@ -5063,32 +5077,38 @@ class KVManager(AttentionResource):
             # the other ranks replay the flip, since it can come passes before the reservation they replay
             if self.journal is not None:
                 self.journal(MoveKind.GUARANTEE, rid, pages)
-            if pages > self._room_for(rid, passing=passed):
+            room = self._room_for(rid, passing=passing)
+            if pages > room:
                 return False
-        self._reserve(rid, pages, passed)
+        use_kept = not passing and self._return_uses_kept(rid)
+        kept = min(self._kept, pages, max(0, pages - (room - self._kept))) if use_kept else None
+        self._reserve(rid, pages, passed, kept=kept)
         if self.journal is not None:
             self.journal(MoveKind.RESERVE, rid, pages)
         return True
 
-    def _reserve(self, rid: str, pages: int, passed: bool = False) -> None:
+    def _reserve(self, rid: str, pages: int, passed: bool = False, *, kept: int | None = None) -> None:
         """Allot ``rid`` ``pages``, or grow the allotment it holds by them, so the moves still to land for an
         earmark ``rid`` holds add nothing. A request on the host is allotted its reload as well, which then leaves
-        `_return_pages` on top of what it holds. A request admitted in order takes `_kept` first, and `_keeper` takes
-        all of it."""
-        kept = self._kept if rid == self._keeper else 0 if passed else min(self._kept, pages)
+        `_return_pages` on top of what it holds. Unless given a debit for a returning passer, a request admitted in
+        order takes `_kept` first, and `_keeper` takes all of it."""
+        if kept is None:
+            kept = self._kept if rid == self._keeper else 0 if passed else min(self._kept, pages)
         self._kept -= kept
+        was_passer = rid in self._passers
         if rid in self._allotments:
             del self._asks[rid]
             self._stalled.discard(rid)
             allotment = self._allotments[rid]
-            allotment.kept = kept
+            allotment.kept, allotment.was_passer = kept, was_passer
             allotment.grown, allotment.grown_from = pages, allotment.pages
             allotment.grown_took = self._allot(rid, pages)
             self._made = None
         else:
             returning = self._return_pages(rid) if self._on_host(rid) else None
             self._allotments[rid] = Allotment(
-                pages=pages, asks_again=self._asks.pop(rid), returning=returning, passed=passed, kept=kept,
+                pages=pages, asks_again=self._asks.pop(rid), returning=returning, passed=passed,
+                kept=kept, was_passer=was_passer,
             )
             self._recount(rid)
             self._made = rid
@@ -5104,17 +5124,21 @@ class KVManager(AttentionResource):
         with self._lock:
             made = self._made == rid
             allotment = self._allotments[rid]
-            # the room kept for a waiting request goes back to it, or to ``rid`` once that request doesn't wait
-            self._kept += allotment.kept
-            if allotment.kept and self._keeper not in self._asks:
-                self._keeper = rid
+            kept = allotment.kept
+            if allotment.was_passer:
+                self._passers.add(rid)
             if allotment.grown is not None:
                 # it waits holding its allotment again, for the same shortage
-                self._asks[rid], allotment.kept = allotment.grown, 0
+                self._asks[rid] = allotment.grown
+                allotment.kept, allotment.was_passer = 0, False
                 self._stalled.add(rid)
                 self._unallot(rid)
             else:
                 self._unreserve(rid)
+            # Give the debit back to the keeper, or keep it for ``rid`` if it waits in order and the keeper left.
+            self._keep(self._keeper if self._keeper in self._asks else rid, kept)
+            if _DEBUG_ASSERTS:
+                self.assert_pages_conserved()
             if self.journal is not None:
                 # 1 when the last reservation made the allotment, which `Engine._journal` then cancels
                 self.journal(MoveKind.UNRESERVE, rid, int(made))
@@ -5236,12 +5260,15 @@ class KVManager(AttentionResource):
             room = self._room_for(mark.rid)
         return room > mark.room or (mark.filed is not None and (mark.filed, mark.taken) != self._index_counts())
 
+    def _return_uses_kept(self, rid: str) -> bool:
+        return self._decides and rid in self._passers and rid in self._asks and self._oldest_return(rid)
+
     def _room_for(self, rid: str, passing: bool = False, reclaim: bool = True) -> int:
         """The room ``rid`` may take past what its allotment holds back from borrowers. A guaranteed request that holds
         an allotment takes back what it lends, and past it only the room. Any other request takes the room of its
         class, with what moves could free only when ``reclaim``. ``passing``, or ``rid`` returning past the first
-        request, leaves out `_kept`."""
-        passing = passing or rid in self._passers
+        request unless it is the oldest asker holding back the queue, leaves out `_kept`."""
+        passing = passing or (rid in self._passers and not self._return_uses_kept(rid))
         allotment = self._allotments.get(rid)
         if rid not in self._guaranteed or allotment is None:
             guaranteed = rid in self._guaranteed
@@ -5665,14 +5692,13 @@ class KVManager(AttentionResource):
                 pages = earmark.pages if mark is None else self._need(
                     mark.rid, mark.node_name, mark.graph_walk, mark.published,
                 )
-                passed = earmark.rid in self._passers
                 kept = self._keep(earmark.rid, min(pages - earmark.granted, freed))
                 earmark.granted += kept
                 freed -= kept
                 # Rank 0 alone admits it, since another rank can hold other room as the move lands there, as when a
                 # window's commit frees pages at another point of the step. The engine journals the move ahead of the
                 # admit.
-                if self._decides and pages <= self._room_for(earmark.rid) and self._admit(earmark.rid, pages, passed):
+                if self._decides and self._admit(earmark.rid, pages):
                     self._stalled.add(earmark.rid)
             else:
                 granted = min(earmark.pages - earmark.granted, freed)
@@ -5685,8 +5711,7 @@ class KVManager(AttentionResource):
 
     def _keep(self, rid: str | None, pages: int) -> int:
         """Keep up to ``pages`` more of the room for waiting ``rid``, up to what it asks for, and return how many.
-        ``rid`` takes over the room kept for another request. A request returning past the first one takes none of
-        `_kept`, so none is kept for it."""
+        ``rid`` takes over the room kept for another request. Only a request waiting in order can be the keeper."""
         if pages <= 0 or rid not in self._asks or rid in self._passers:
             return 0
         if rid != self._keeper:
@@ -5724,8 +5749,6 @@ class KVManager(AttentionResource):
         # not `_recount`, which would read the pages given back as pages written
         self._count(rid, allotment, remaining, allotment.taken_back - allotment.grown_took)
         allotment.grown, allotment.grown_took = None, 0
-        if _DEBUG_ASSERTS:
-            self.assert_pages_conserved()
 
     def replay(self, kind: MoveKind, rid: str, count: int, victims: list[str]) -> None:
         """Make rank 0's ``kind`` move on ``rid`` in this rank's counts, or raise if the move doesn't fit them."""

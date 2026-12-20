@@ -1512,7 +1512,8 @@ class Conductor:
         groups_run = self._router.groups_run(
             name for name, pstate in partition_states.items() if not pstate.is_done
         )
-        placement = self._router.pick(resource_configs, groups_run)
+        session = self.model.session_affinity(model_kwargs)
+        placement = self._router.pick(resource_configs, groups_run, session=session)
         worker_graph_to_workers = self._assign_worker_graphs_to_workers(placement.replicas)
 
         # Build per-connection streaming state. None for a client stream: the

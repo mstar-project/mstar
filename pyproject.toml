@@ -433,9 +433,8 @@ asr = [
     "safetensors",
     # decodes WAV / FLAC / OGG / MP3 uploads without FFmpeg (torchcodec takes the rest)
     "soundfile",
-    # torchcodec declares no torch requirement. Each release before 0.12 was built for one
-    # torch and fails to load beside another (0.11 beside 2.14); 0.12 on build against
-    # torch's stable ABI from 2.11
+    # torchcodec declares no torch requirement. 0.12 is the oldest release checked against
+    # PyTorch 2.14 (0.11.0 fails to load beside 2.14; 0.11.1+ build against torch's stable ABI).
     "torchcodec>=0.12",
     "transformers",
     "datasets",
@@ -456,6 +455,20 @@ glm = [
     "transformers>=5.17",
     # the video loader samples frames with it, as transformers does
     "torchcodec>=0.12",
+]
+
+# TLP (Kumo-Labs Tabular-Language Predictor): structured-data-models provides
+# KumoTabular + TableTensor for the tabular_encoder node; jinja2 renders the
+# soft-token prompt template; pandas ingests column-oriented table dicts.
+tlp = [
+    "flashinfer-python==0.7.6.post1",
+    "huggingface-hub",
+    "jinja2",
+    "mooncake-transfer-engine>=0.3.13.post1",
+    "pandas",
+    "safetensors",
+    "structured-data-models>=0.4.0,<0.5",
+    "transformers",
 ]
 
 all = [
@@ -508,6 +521,9 @@ all = [
     "num2words",
     "audioseal>=0.2,<0.3",  # see the audioseal extra
     "soxr",  # see the voxcpm2 extra
+    "jinja2",  # see the tlp extra
+    "pandas",  # see the tlp extra
+    "structured-data-models>=0.4.0,<0.5",  # see the tlp extra
     # omnivoice is intentionally omitted for the same reason as flash-attn: it
     # has to come from git, which PyPI will not accept in requires_dist.
     # See docs/mintlify/installation.mdx#manual-installs.
