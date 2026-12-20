@@ -415,8 +415,12 @@ def test_gpu_experts_match_the_reference(mini, T):
     assert _bitwise(got, want) > 0.8, _bitwise(got, want)
 
 
-# sha256 of the bf16 output of vLLM 01aeb8a's expert ops (route, bmm, swiglu_quantize, combine, as Inkling2MoE runs
-# them on one rank; FlashInfer 0.7.6.post1) on the `mini` experts and `test_gpu_experts_are_vllms_bits`' tokens
+# sha256 of the raw bf16 bytes (`.view(torch.uint8).cpu().numpy().tobytes()`) of vLLM 01aeb8a's expert ops (route, bmm,
+# swiglu_quantize, combine, as Inkling2MoE runs them on one rank; PyTorch 2.14.1, Triton 3.8, FlashInfer 0.7.6.post1 on
+# SM100/SM103) on the `mini` fixture's deterministic random weights (seed 40, E=128, H=2304, I=1152, top_k=8) and
+# `test_gpu_experts_are_vllms_bits`' tokens (`(torch.randn(2048, H_, seed=2048) * 2).to(torch.bfloat16)`). To refresh
+# after a FlashInfer, PyTorch, or Triton bump, re-run the same fixture weights and tokens through vLLM's Inkling2MoE
+# ops and record `hashlib.sha256(out.view(torch.uint8).cpu().numpy().tobytes()).hexdigest()`.
 VLLM_SHA256 = {
     "nvfp4": "550285741f2542d54f3404cc23d004f0da62e30eaf997ad11bfdcce1317d7dd6",
     "mxfp8": "e092f88bbdc4bcb02523f7d7f7ca8e2b99a5dec6656fff001bce4213fe548088",

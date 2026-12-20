@@ -305,10 +305,12 @@ jobs:
           # soundfile (its wheel bundles libsndfile): the voice-clip checks and
           # compressed-speech checks, which skip without it;
           # websockets and onnxruntime: the WebSocket tests and realtime's
-          # turn detection; tokenizers: the realtime suite's stand-in tokenizer;
+          # turn detection; tokenizers: the realtime suite's stand-in tokenizer,
+          # held to transformers 5.24.1's range as CPU Core gets it, since 1.0
+          # drops the 0.x API the stand-in builds with;
           # silero-vad only for its bundled ONNX file, so without its torchaudio.
           pip install pytest==9.2.0 msgpack numpy pyyaml prometheus-client \
-            pydantic soundfile websockets aiohttp onnxruntime tokenizers
+            pydantic soundfile websockets aiohttp onnxruntime "tokenizers>=0.23.1,<0.24"
           pip install --no-deps silero-vad
           # cpu torch + triton: the arena test imports the tensor-transport
           # stack, which reaches mstar.utils.sampling (triton at module level).

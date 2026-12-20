@@ -4357,12 +4357,17 @@ class ValueStorage(Storage):
             holders = paged
             if len(paged) > 1:
                 holders = [other for other in paged if other.layers == array.layers] or paged
-            if len(holders) != 1 or not array.nodes <= holders[0].nodes:
+            mamba_only = not by_caller and all(
+                isinstance(spec, LinearAttnSpec) and spec.config.variant is LinearAttnVariant.MAMBA2
+                for spec in ops if spec.writes_prefix_snapshots
+            )
+            if len(holders) == 1 and array.nodes <= holders[0].nodes:
+                kv_cache = holders[0].name
+                kv_peers = tuple(sorted(other.name for other in paged if other.name != kv_cache))
+            elif not (mamba_only and not holders):
                 raise _no_layout(array, f"its nodes must hold one append-only array, or one over its layers, the one "
                                         f"RecurrentStateConfig.kv_cache links to, and they hold "
                                         f"{[other.name for other in holders]}")
-            kv_cache = holders[0].name
-            kv_peers = tuple(sorted(other.name for other in paged if other.name != kv_cache))
         layouts = _field_layouts(array, bound)
         blocks = {field: layouts[field].block(tensor) for field, tensor in array.entry.tensors.items()}
         for each in bound:

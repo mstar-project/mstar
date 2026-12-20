@@ -202,7 +202,7 @@ The taps are the residual streams entering a few target layers (`run_layers(...,
 
 ### In the forward: handle calls {#forward}
 
-`bind_state` gives each layer its handles, by declaration name. In the forward, a layer calls `add` to append each row's span, `read` to run the read declared for its layer, and `write` to overwrite entries of a rewritable array. It passes its own layer id, and the label comes from the step's segments, so there's no cursor to move. `add_read` does both in one call, which costs torch.compile one graph break instead of two. `rope`, `positions`, `sample`, `at_last_token` and the update ops (`causal_conv`, `gated_delta_net`, `mamba2`, `kimi_delta`, `short_conv`) are free functions that take a handle as their first argument. `short_conv` hands the layer's `conv` block to the model's own kernels, which read and write it in place using the ring addressing from `short_conv_address` (and prompt-tail copies from `short_conv_store_tail`), as Inkling 2's do. The shared attention layer:
+`bind_state` gives each layer its handles, by declaration name. In the forward, a layer calls `add` to append each row's span, `read` to run the read declared for its layer, and `write` to overwrite entries of a rewritable array. It passes its own layer id, and the label comes from the step's segments, so there's no cursor to move. `add_read` does both in one call, which costs torch.compile one graph break instead of two, and belongs directly in `forward` rather than inside a helper method so its graph break does not compile a helper around it as an extra frame. `rope`, `positions`, `sample`, `at_last_token` and the update ops (`causal_conv`, `gated_delta_net`, `mamba2`, `kimi_delta`, `short_conv`) are free functions that take a handle as their first argument. `short_conv` hands the layer's `conv` block to the model's own kernels, which read and write it in place using the ring addressing from `short_conv_address` (and prompt-tail copies from `short_conv_store_tail`), as Inkling 2's do. The shared attention layer:
 
 ```python
 from mstar.engine.state import add_read, rope
@@ -210,10 +210,13 @@ from mstar.engine.state import add_read, rope
 def bind_state(self, handles):
     self.state = handles.get(self._kv_key)
 
-def _attend_state(self, q, k, v):
+def forward(self, hidden_states):
+    q, k, v = self._project_qkv(hidden_states)
+    q, k = self._apply_qk_norm(q, k)
     if self._pos_key is not None:
         q, k = rope(self.state, q, k)
-    return add_read(self.state, self.layer, q, k=k, v=v)
+    attn_output = add_read(self.state, self.layer, q, k=k, v=v)
+    return self.o_proj(attn_output.reshape(hidden_states.shape[0], -1))
 ```
 
 Orpheus's node then takes each row's last hidden state with `at_last_token` and samples from it. In a captured batch, a padding row reads and writes the resource's sink, a spare slot no request owns. [Handle calls](https://github.com/mstar-project/mstar/blob/main/mstar/engine/state/calls.py)
