@@ -394,12 +394,15 @@ def _take_whole(
             left -= take[rid]
         pending = [rid for rid in pending if rid not in take]
     if first is not None and first not in take and left < keep:
-        for rid in reversed(line if line is not None else rids):
-            if left >= keep:
-                break
-            if rid in take and rid in chunkable:
-                left += take.pop(rid)
-        pending = [rid for rid in rids if rid not in take]
+        pool = line if line is not None else rids
+        reclaimable = sum(take[rid] for rid in pool if rid in take and rid in chunkable)
+        if left + reclaimable >= keep:
+            for rid in reversed(pool):
+                if left >= keep:
+                    break
+                if rid in take and rid in chunkable:
+                    left += take.pop(rid)
+            pending = [rid for rid in rids if rid not in take]
     return take, left, pending
 
 

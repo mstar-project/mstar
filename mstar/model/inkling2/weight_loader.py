@@ -14,8 +14,8 @@ The checkpoint names its tensors as Thinking Machines' code does (``model.llm.la
   ``[key, value]`` per core layer, merged into one (core layers, 4, hidden) in q, k, v, mlp order.
 - **The unembedding** is padded to ``vocab_size`` rows; the head keeps all of them, and its logits are the first
   ``unpadded_vocab_size`` (an aligned GEMM output, `Inkling2ForCausalLM.lm_head`).
-- **The attention projections** fill shards of two fused ones (`_FUSED`): q, rel, sink and gate of the
-  query input's, k and v of the key and value inputs'.
+- **The attention projections** fill shards of a single fused ``attn.qkv_proj.weight`` (`_FUSED`) in
+  ``q, rel, gate, sink, k, v`` order.
 
 The tensors may be spread over any number of ``model*.safetensors`` files: each is read from the file that
 holds it.
