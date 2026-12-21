@@ -563,15 +563,13 @@ class RustFrontendBridge:
 
     # -- request lifecycle ---------------------------------------------------
 
-    # Mirrors ``entrypoint.MAX_REQUEST_ID_LEN`` (and ``rust/server/src/main.rs``)
-    # without pulling ``entrypoint`` / torch into the lightweight bridge module.
-    _MAX_REQUEST_ID_LEN = 128
+    @staticmethod
+    def _fanout_sub_id(rid: str, nonce: str, tag: str) -> str:
+        """Derive a sub-request id tied to the client's ``rid`` within ``MAX_REQUEST_ID_LEN``."""
+        from mstar.api_server.entrypoint import MAX_REQUEST_ID_LEN
 
-    @classmethod
-    def _fanout_sub_id(cls, rid: str, nonce: str, tag: str) -> str:
-        """Derive a sub-request id tied to the client's ``rid`` within ``_MAX_REQUEST_ID_LEN``."""
         suffix = f":{nonce}:{tag}"
-        return f"{rid[: cls._MAX_REQUEST_ID_LEN - len(suffix)]}{suffix}"
+        return f"{rid[: MAX_REQUEST_ID_LEN - len(suffix)]}{suffix}"
 
     async def _run_fanout(self, rid: str, sub: int | None, msg: dict) -> None:
         """Execute a model-planned request fan-out through the engine and emit one gathered reply."""
