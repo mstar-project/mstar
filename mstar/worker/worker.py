@@ -465,20 +465,23 @@ class Worker:
             engine.never_publish(keys)
 
     def _set_kv_writes(self, model: Model | None, my_walks: frozenset[tuple[str, str]]) -> None:
-        """Record what each node of each paged KV cache writes here, and give each cache the loops that grow it
-        in a walk this worker runs on one of its nodes."""
+        """Record each paged KV cache and what each of its nodes writes here, and give each cache the loops that grow
+        it in a walk this worker runs on one of its nodes."""
         labels = model.kv_labels() if model is not None else {}
         # key -> node -> its `NodeWrites`
-        self._kv_writes = {}
+        self._kv_writes, self._kv_pools = {}, {}
         for kv in self.engine_manager.engine.paged_kv_caches():
             self._kv_writes[kv.key] = node_writes(labels.get(kv.key, {}), kv.nodes, my_walks)
+            self._kv_pools[kv.key] = kv.cache
             kv.cache.local_loops = {loop for writes in self._kv_writes[kv.key].values() for loop in writes.loops}
 
     def _set_rebuildable(self, request_id: int, configs: dict[str, ResourceReqConfig]) -> frozenset[str]:
         kv_configs = {key: config for key, config in configs.items() if isinstance(config, KVReqConfig)}
         layouts = {key: config.keyed_layouts() for key, config in kv_configs.items()}
         unpausable = any(config.unpausable for config in kv_configs.values())
-        ingested = self._rebuilds.ingest_request(request_id, self._kv_writes, layouts, unpausable)
+        unfit = [key for key, config in kv_configs.items() if key in self._kv_pools
+                 and not self._kv_pools[key].rebuild_fits(config)]
+        ingested = self._rebuilds.ingest_request(request_id, self._kv_writes, layouts, unpausable, unfit)
         for key, rebuildable in ingested.rebuildable.items():
             if key in configs:
                 configs[key].rebuildable = rebuildable

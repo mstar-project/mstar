@@ -813,6 +813,16 @@ class KVReqConfig(ResourceReqConfig):
         layouts = self.kv_layout or {}
         return sum(pool.stream_pages(layouts[label], caps) for label in self.opened_labels(nodes) if label in layouts)
 
+    def rebuilt_pages(self, nodes: Collection[str] | None, caps: Mapping[str, int], pool: PagedKVConfig) -> int:
+        """`pages` for the request's rebuild when it is dropped at ``caps``, which writes what the request grew by as
+        part of its last span (`StreamLayout.rebuilt`)."""
+        layouts, done = self.kv_layout or {}, dict.fromkeys(caps, 0)
+        return sum(
+            pool.stream_pages(layout.rebuilt(layout.slots(caps)), done) if layout.spans
+            else pool.stream_pages(layout, caps)
+            for label, layout in layouts.items() if label in self.opened_labels(nodes)
+        )
+
     def get_publish_labels(
         self,
         node: str | None,
