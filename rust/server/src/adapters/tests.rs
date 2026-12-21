@@ -74,6 +74,48 @@ fn a_role_a_chat_cannot_render_is_refused() {
     assert_eq!(err, "a message's role must be system, developer, user or assistant, not 'tool'");
 }
 
+#[test]
+fn malformed_text_and_media_url_parts_are_refused() {
+    for body in [
+        r#"[{"role":"user","content":[{"type":"text","text":123}]}]"#,
+        r#"[{"role":"user","content":[{"type":"text","text":["hi"]}]}]"#,
+        r#"[{"role":"user","content":[{"type":"text","text":true}]}]"#,
+    ] {
+        assert_eq!(
+            flatten(body, Path::new("/unused")).unwrap_err(),
+            "a text part needs a string",
+            "{body}"
+        );
+    }
+    // null or missing text is ignored (matches Python's `part.get("text") is not None`)
+    let (text, _, _, parts) = flatten(
+        r#"[{"role":"user","content":[{"type":"text","text":null},{"type":"text"}]}]"#,
+        Path::new("/unused"),
+    )
+    .unwrap();
+    assert!(text.is_none() && parts.is_empty());
+
+    for kind in ["image_url", "video_url", "audio_url"] {
+        let want = format!("{kind} needs a URL string");
+        for body in [
+            format!(r#"[{{"role":"user","content":[{{"type":"{kind}","{kind}":"https://example.com/a"}}]}}]"#),
+            format!(r#"[{{"role":"user","content":[{{"type":"{kind}","{kind}":42}}]}}]"#),
+            format!(r#"[{{"role":"user","content":[{{"type":"{kind}","{kind}":0}}]}}]"#),
+            format!(r#"[{{"role":"user","content":[{{"type":"{kind}","{kind}":""}}]}}]"#),
+            format!(r#"[{{"role":"user","content":[{{"type":"{kind}","{kind}":[]}}]}}]"#),
+            format!(r#"[{{"role":"user","content":[{{"type":"{kind}","{kind}":false}}]}}]"#),
+            format!(r#"[{{"role":"user","content":[{{"type":"{kind}","{kind}":{{"url":123}}}}]}}]"#),
+            format!(r#"[{{"role":"user","content":[{{"type":"{kind}","{kind}":{{"url":null}}}}]}}]"#),
+        ] {
+            assert_eq!(flatten(&body, Path::new("/unused")).unwrap_err(), want, "{body}");
+        }
+        // null or missing media object is ignored
+        let ok = format!(r#"[{{"role":"user","content":[{{"type":"{kind}","{kind}":null}},{{"type":"{kind}"}}]}}]"#);
+        let (text, files, _, parts) = flatten(&ok, Path::new("/unused")).unwrap();
+        assert!(text.is_none() && files.is_empty() && parts.is_empty(), "{ok}");
+    }
+}
+
 /// The surfaces a class serves: chat, speech, images, videos.
 fn surfaces(adapter: &dyn OpenAIAdapter) -> [bool; 5] {
     [

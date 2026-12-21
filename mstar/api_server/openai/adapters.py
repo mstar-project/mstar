@@ -163,10 +163,16 @@ def flatten_messages(
                     continue
                 ptype = part.get("type")
                 if ptype == "text":
+                    if part.get("text") is not None and not isinstance(part["text"], str):
+                        raise ValueError("a text part needs a string")
                     if part.get("text"):
                         add_text(part["text"], role)
                 elif ptype in ("image_url", "video_url", "audio_url"):  # video and audio are extensions
-                    url = (part.get(ptype) or {}).get("url", "")
+                    raw = part.get(ptype)
+                    ref = {} if raw is None else raw
+                    if not isinstance(ref, dict) or not isinstance(ref.get("url", ""), str):
+                        raise ValueError(f"{ptype} needs a URL string")
+                    url = ref.get("url", "")
                     if url:
                         mod, path = media_io.resolve_media_ref(url, upload_dir, allow_remote=allow_remote)
                         # a MIME that names no modality (application/octet-stream) takes the part's
