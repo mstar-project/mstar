@@ -1028,6 +1028,11 @@ class Engine:
         """Node -> the token cut of its verify walk (`TokenStop.verify_walk`)."""
         return MappingProxyType(self._verify_cuts)
 
+    def prefix_tokens(self) -> Mapping[str, tuple[int, int]]:
+        """Node -> (tokens of its keyed walks looked up, tokens the agreed prefix skipped), cumulative
+        (`StepRunner.apply_cached_prefix`)."""
+        return MappingProxyType(self._runner.prefix_tokens)
+
     def spec_counts(self) -> Mapping[str, SpecCounts]:
         """Node -> its verifying sampler's acceptance counts (`SamplerHandle.spec`), whether the engine's token cut or
         the node itself cuts its verify rows."""

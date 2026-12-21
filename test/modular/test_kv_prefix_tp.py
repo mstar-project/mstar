@@ -883,10 +883,68 @@ def test_dropped_window_rebuild_under_tp_preserves_hit_when_dropped_held_is_belo
     assert answers[0].tokens == 3 * PAGE_SIZE and answers[0] == answers[1]
     assert leader._streams["v"]["main"].lease.end == 3 * PAGE_SIZE
     assert leader._streams["v"]["main"].lease == follower._streams["v"]["main"].lease
-    assert leader.prefix_tokens[NODE] == (len(prompt), 3 * PAGE_SIZE)
     assert leader.rebuild_pages[NODE] == 3
+    assert follower.rebuild_pages.get(NODE, 0) == 0
     for kv in ranks:
         kv.assert_pages_conserved()
+
+
+def test_tp_prefix_cache_metrics_reported_only_by_leader():
+    """Both leader and follower run `apply_cached_prefix`, but `WorkerMetrics` exports
+    `mstar_prefix_cache_*` counters only on the rank leading the node."""
+    from types import SimpleNamespace
+
+    from mstar.observability import catalog
+    from mstar.observability.recorders import EdgeTransfers
+    from mstar.worker.worker_metrics import WorkerMetrics
+
+    ranks = leader, follower = _manager(0), _manager(1)
+    shared = _tokens(4 * PAGE_SIZE, seed=71)
+    _cache(ranks, "a", shared)
+    prompt = shared[:3 * PAGE_SIZE] + _tokens(8, seed=72)
+    for kv in ranks:
+        _ingest(kv, "b", prompt)
+    assert _follow(follower, _send(leader, "b"))
+
+    runners = [StepRunner({"kv": kv}, node_resources={NODE: ["kv"]}) for kv in ranks]
+    inputs = ARNodeInputs(input_seq_len=len(prompt))
+
+    def _metrics(runner: StepRunner, components: frozenset[str]) -> WorkerMetrics:
+        engine = SimpleNamespace(
+            prefix_tokens=lambda: runner.prefix_tokens,
+            paged_kv_caches=lambda: [],
+            spec_counts=lambda: {},
+        )
+        m = WorkerMetrics(
+            worker_id="w", interval_s=1.0, components=components, engine=engine,
+            scheduler=SimpleNamespace(pending_rows=lambda: {}),
+            rebuilds=SimpleNamespace(pool=None, nodes=frozenset()),
+            send=lambda _: None, enable_transfers=lambda: EdgeTransfers(""), preemptions={},
+        )
+        m.start_counting()
+        return m
+
+    leader_m = _metrics(runners[0], frozenset({NODE}))
+    follower_m = _metrics(runners[1], frozenset())
+
+    for runner in runners:
+        prefix = runner.resolve_cached_prefix("b", NODE, WALK, inputs)
+        assert prefix is not None and prefix.tokens == 3 * PAGE_SIZE
+        runner.apply_cached_prefix("b", NODE, WALK, inputs, prefix)
+
+    # Both ranks record tokens on their StepRunner; only the leader's WorkerMetrics exports them.
+    assert runners[0].prefix_tokens == {NODE: (len(prompt), 3 * PAGE_SIZE)}
+    assert runners[1].prefix_tokens == {NODE: (len(prompt), 3 * PAGE_SIZE)}
+
+    def _values(snaps, name):
+        snap = {s.name: s for s in snaps}[name]
+        return {tuple(row): v for row, v in zip(snap.label_values, snap.values, strict=True)}
+
+    l_snaps, f_snaps = leader_m.snapshot(), follower_m.snapshot()
+    assert _values(l_snaps, catalog.PREFIX_CACHE_QUERY_TOKENS.name) == {(NODE,): len(prompt)}
+    assert _values(l_snaps, catalog.PREFIX_CACHE_HIT_TOKENS.name) == {(NODE,): 3 * PAGE_SIZE}
+    assert _values(f_snaps, catalog.PREFIX_CACHE_QUERY_TOKENS.name) == {}
+    assert _values(f_snaps, catalog.PREFIX_CACHE_HIT_TOKENS.name) == {}
 
 
 def test_tp_measure_time_window_lease_give_back_and_re_lease_conserves_pages():
