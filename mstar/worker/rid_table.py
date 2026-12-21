@@ -21,7 +21,7 @@ force_cleanup_request), RecurrentStatePool.{_keyed, _leases, _restores, _snap_wr
 _decode, _unkeyed, _chunk_ends, _admit_restores, _admit_snaps, _admit_taken,
 _preplan_taken, _reserved}, KDAManager._verifying, KVManager._deferred, RingKVManager._committed_frames,
 RollingKVManager.{_requests, _admit_taken, _wants, _reserved} and SizedValueStore._requests
-(purged by remove_request), ResidentPlanner.{_slot_of, _stale, _moved} (purged by
+(purged by remove_request), ResidentPlanner.{_slot_of, _touched} (purged by
 release), StepRunner._prefix_counted (purged by StepRunner.remove_request),
 SamplerCells._cells and SamplerResource._sampled_rids (purged by the
 sampler's remove_request), HostFields._fields (purged by the engine's

@@ -108,6 +108,12 @@ class AttentionConfig:
     # The most queries a row of a verify step holds: its pool's `Array.verify_span`, which the
     # state contract's binding copies here. 1: the attention runs no verify step.
     verify_span: int = 1
+    # Its steps aren't causal: every query of a row sees the same keys, the ones its row holds
+    # once the step's are on it (the state contract's `Bidirectional`, or `DraftBlock` with its
+    # window counted back from the row's end), as a drafter's block reads them. A fixed block
+    # can run on trtllm-gen, one row per query. The state contract sets it only where it changes
+    # the plan: a window, or a verify block.
+    block_queries: bool = False
     # FlashInfer only: the kernel its verify steps (``AttentionStep.verify``) run on.
     verify_backend: VerifyBackend = VerifyBackend.AUTO
     # (rank, distances): each call passes a bias in two factors, ``bias_query`` (rank values per
@@ -129,8 +135,10 @@ class AttentionConfig:
             raise ValueError("sliding_window must be a positive integer or None")
         if type(self.hide_last) is not int or self.hide_last < 0:
             raise ValueError(f"hide_last must be an int >= 0, got {self.hide_last!r}")
-        if self.hide_last and self.sliding_window is not None:
-            raise ValueError("hide_last cuts a non-causal step's keys, and a sliding_window attends causally")
+        if self.hide_last and self.sliding_window is not None and self.sliding_window <= self.hide_last:
+            raise ValueError(
+                f"sliding_window ({self.sliding_window}) must be greater than hide_last ({self.hide_last})"
+            )
         if self.layers is not None:
             self.layers = tuple(self.layers)
             if self.sliding_window is None:
@@ -309,8 +317,9 @@ def derive_kv_groups(name: str, cfg: KVConfig, specs: Mapping[str, NodeResourceS
     if not paged:
         return problems
     window, layers = (windows[0], tuple(sorted(window_of))) if window_of and not problems else (None, ())
+    verify_span = max((getattr(reader.config, "verify_span", 1) for reader in readers.values()), default=1)
     try:
-        cfg.keep_window(window, layers)
+        cfg.keep_window(window, layers, verify_span=verify_span)
     except ValueError as e:
         problems.append(str(e))
         cfg.keep_window(None, ())

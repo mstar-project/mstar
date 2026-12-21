@@ -2634,6 +2634,9 @@ class Engine:
             t0 = phase_start()
             try:
                 self._runner.plan(step, plan_phase)
+            except BaseException:
+                self._fail_resident(ctx)
+                raise
             finally:
                 phase_end(
                     "engine.plan.promoted" if batch.preplan_event is not None
@@ -2649,9 +2652,19 @@ class Engine:
             return self._forward_and_commit(
                 batch, submodule_mgmt, request_ids, inputs, req_info, ctx, lease, running_batched, step, set_launch,
             )
+        except BaseException:
+            self._fail_resident(ctx)
+            raise
         finally:
             if step is not None:
                 step.end_calls()
+
+    @staticmethod
+    def _fail_resident(ctx: StepContext) -> None:
+        """The step raised between its resident plan and its commit, which its batch fails over: what the device holds
+        of its rows isn't known (`ResidentPlanner.fail`)."""
+        if ctx.resident_plan is not None:
+            ctx.resident.fail(ctx.resident_plan)
 
     def _forward_and_commit(
         self,
@@ -3766,9 +3779,8 @@ class Engine:
             try:
                 with stream if stream is not None else nullcontext():
                     self._order_after_pre_plans()
-                    # A raise here takes what a raise from `pre_plan` below takes:
-                    # `StepExecutor._preplan_spec` resets the pre-plan, whose reservation
-                    # stays with its streams for exec's admit to find.
+                    # If either planner raises, `StepExecutor._preplan_spec` resets the stage.
+                    # `StepRunner.clear_preplan` returns its reservation before exec admits again.
                     if ctx.resident is not None:
                         ctx.plan_phase = "res.pre_plan"
                         t0 = phase_start()

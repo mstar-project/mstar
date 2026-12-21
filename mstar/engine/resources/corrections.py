@@ -57,6 +57,14 @@ class HeldCorrections:
         """The requests holding a move not applied yet, due or not."""
         return frozenset().union(*self._held.values())
 
+    def labels(self) -> dict[str, frozenset[str]]:
+        """Each request holding a move not applied yet, due or not, with the labels of the streams its moves move."""
+        labels: dict[str, set[str]] = {}
+        for correction, left in self._held.items():
+            for rid in left:
+                labels.setdefault(rid, set()).add(correction.label)
+        return {rid: frozenset(held) for rid, held in labels.items()}
+
     def settled(self, rid: str) -> bool:
         """Whether every move the request holds is due, so its length reads as it will once they apply."""
         return all(correction.due() for correction, left in self._held.items() if rid in left)

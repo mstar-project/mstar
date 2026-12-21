@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 
+import pytest
 import torch
 
 from mstar.communication.tensors import LocalTransferEngine
@@ -198,12 +199,26 @@ def test_runner_promotes_the_stage_into_its_own_step_only() -> None:
     assert runner.plan(_step("a", "b", span=4)) == {"kv": "fresh", "attn": "fresh"}
 
 
-def test_runner_clear_preplan_reaches_every_resource() -> None:
+def test_runner_clear_preplan_reaches_every_resource(monkeypatch) -> None:
     runner, kv, attn = _runner()
     runner.pre_plan(_step("a", preplan=True))
     runner.clear_preplan()
     assert kv.events[-1] == "clear" and attn.events[-1] == "clear"
     assert runner.plan(_step("a")) == {"kv": "fresh", "attn": "fresh"}
+
+    # a promotion kv raises after: attn still holds its share, which another batch would take as its own
+    runner.pre_plan(_step("a", preplan=True))
+    promote = kv.plan
+
+    def fail_after_promotion(step, ctx):
+        assert promote(step, ctx) == "staged"
+        raise RuntimeError("after KV promotion")
+
+    monkeypatch.setattr(kv, "plan", fail_after_promotion)
+    with pytest.raises(RuntimeError, match="after KV promotion"):
+        runner.plan(_step("a"))
+    monkeypatch.undo()
+    assert runner.plan(_step("b")) == {"kv": "fresh", "attn": "fresh"}
 
 
 class _Counting(_Blind):
