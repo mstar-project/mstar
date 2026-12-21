@@ -2475,3 +2475,55 @@ def test_a_request_short_of_its_guarantee_asks_for_every_page_it_grows_into():
     assert victims == Victims([], [], [], waits=4, queued=True), (
         "r asked for its grant's page, not the 4 pages it grows into"
     )
+
+
+def test_a_refused_step_gives_back_the_host_room_it_set_aside(monkeypatch):
+    """#1585: in a 3-page pool, p0 takes the last page and p1's grant is refused. `_cover_move` had already grown the
+    host reservation of each by its new page, and the rollback kept both."""
+    monkeypatch.setattr(manager_mod, "_DEBUG_ASSERTS", True)
+    kv = _manager(max_num_pages=4)
+    kv.local_loops = {"decode"}
+    kv._cpu_pool = host._HostPool(6)
+    _running(kv, "p0", 1, arrival=0, rebuildable=False, decodes=2 * PAGE_SIZE)
+    _running(kv, "p1", 1, arrival=1, rebuildable=False, decodes=PAGE_SIZE)
+    assert kv._cpu_pool.reserved == {"p0": 1, "p1": 1} and kv._arena.num_free == 1
+    step, ctx = KVStep(segments=(Segment("p0", "main", 4), Segment("p1", "main", 4))), _ctx("p0", "p1")
+
+    assert not kv.admit(step, ctx).ok
+    assert kv._cpu_pool.reserved == {"p0": 2, "p1": 2}
+    kv.rollback_admit(step, ctx)
+
+    assert kv._cpu_pool.reserved == {"p0": 1, "p1": 1}, "the host still sets aside room for pages given back"
+    assert kv._cpu_pool._unmoved == 2 and kv._arena.num_free == 1
+    assert _step(kv, "p0", 4).ok and kv._cpu_pool.reserved == {"p0": 2, "p1": 1}
+
+
+def test_a_refused_step_keeps_a_guarantee_the_full_host_forced_and_gives_back_the_host_room_it_set_aside(
+    monkeypatch,
+):
+    """The host has no room for r's next page, so r turns guaranteed and gives up its host room, which s's next page
+    then takes. s's grant is refused. The rollback gives back r's page and s's growth, and keeps r guaranteed with its
+    footprint allotted."""
+    monkeypatch.setattr(manager_mod, "_DEBUG_ASSERTS", True)
+    kv = _pool()
+    kv._cpu_pool = host._HostPool(3)
+    _running(kv, "r", 2, arrival=0, rebuildable=False)
+    _running(kv, "s", 1, arrival=1, rebuildable=False)
+    _running(kv, "x", 3, arrival=2)
+    assert kv._cpu_pool.reserved == {"r": 2, "s": 1} and not kv._guaranteed
+    assert (kv._arena.num_free, kv._unused, kv._borrowable) == (4, 0, 0)
+    step, ctx = KVStep(segments=(Segment("r", "main", PAGE_SIZE), Segment("s", "main", PAGE_SIZE))), _ctx("r", "s")
+
+    assert not kv.admit(step, ctx).ok
+    assert "r" in kv._guaranteed and kv._cpu_pool.reserved == {"s": 2}
+    kv.rollback_admit(step, ctx)
+
+    allotments = kv._allotments.values()
+    assert kv._cpu_pool.reserved == {"s": 1} and kv._cpu_pool._unmoved == 1, "s kept the host room r gave up"
+    assert "r" in kv._guaranteed and kv._cpu_pool.guaranteed == 1
+    r = kv._allotments["r"]
+    assert (r.pages, r.remaining, r.lends) == (6, 4, 4), "r's guarantee lost what it grows into"
+    assert kv._arena.num_free == 4
+    assert kv._unused == sum(a.remaining for a in allotments) == 4
+    assert kv._borrowable == sum(a.lends for a in allotments) == 4
+    assert _step(kv, "r", PAGE_SIZE).ok and kv._cpu_pool.guaranteed == 1, "r turned guaranteed again"
