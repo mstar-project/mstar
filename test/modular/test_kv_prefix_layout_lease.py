@@ -226,7 +226,8 @@ def test_a_whole_row_the_cache_holds_moves_the_counter_past_its_spans():
 def test_a_row_the_layout_does_not_add_up_to_ends_the_chain():
     node, length = _one_row()
 
-    assert node.probe(IMAGE_WALK, length + 1) is None
+    # 0, not None: the stream keeps nothing, so no other resource's answer may skip any of it
+    assert node.probe(IMAGE_WALK, length + 1).tokens == 0
     assert node.stream.chain is None
 
 
@@ -476,9 +477,9 @@ def test_a_window_pool_serves_a_repeat_up_to_the_page_before_the_image_end():
 
 
 def test_a_missed_probe_asked_again_hashes_nothing_and_is_served_what_was_cached_since(monkeypatch):
-    # The cache is seeded with another prompt, so the first probe misses.
+    # The cache is seeded with another prompt, so the first probe misses: 0 tokens.
     node = _Node([TAIL], [TEXT, IMAGE, OTHER_ASK])
-    assert node.probe(TEXT_WALK, len(TEXT)) is None
+    assert node.probe(TEXT_WALK, len(TEXT)).tokens == 0
     node.runner.ingest_request("first", {"kv": _config([TEXT, IMAGE, ASK])})
     for walk, length in _walks([TEXT, IMAGE, ASK]):
         node.step("first", length, walk)
