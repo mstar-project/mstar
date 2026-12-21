@@ -104,12 +104,13 @@ The attention resource's `verify_backend` defaults to `auto`. Set it to `flashin
 Inkling 2's attention adds a learned bias per distance and a sink per query, which runs on M*'s `rel_bias` backend, on vLLM's kernels for Inkling 2. On an NVIDIA SM100 or SM103 GPU its prompt steps run on tml-fa4, the FlashAttention-4 fork that vLLM prefills Inkling 2 with; on other NVIDIA GPUs they run on vLLM's Triton kernel, as in vLLM. No extra installs tml-fa4, since it is not on PyPI. Install it at the commit vLLM builds:
 
 ```bash
-uv pip install --no-deps "quack-kernels==0.6.5" \
+uv pip install "quack-kernels==0.6.5" \
   "flash-attn-4-forward @ git+https://github.com/vllm-project/tml-fa4@2133206ae50288d266dd2b82edfc7cf0cca01006"
+uv pip check
 python -c "from flash_attn.cute.interface import _flash_attn_fwd"
 ```
 
-On those GPUs the server refuses to start without it. tml-fa4 installs as `flash_attn.cute`, as upstream FlashAttention-4 does for [Waypoint](/models/waypoint#waypoint-install), so one environment holds one of them.
+On Blackwell (SM100 and SM103), the default `prefill_backend: auto` refuses to start without tml-fa4 (set `prefill_backend: triton` below to run without it). Both tml-fa4 and upstream FlashAttention-4 for [Waypoint](/models/waypoint#waypoint-install) install as `flash_attn.cute`. Use separate environments for the two packages.
 
 <Accordion title="Running prompt steps on the Triton kernel instead">
 The attention resource's `prefill_backend` key picks the kernel: `auto`, the default, as above, `triton` for vLLM's Triton kernel on any NVIDIA GPU, or `fa4`, which fails at startup where it can't run. Startup logs the kernel each attention's prompt steps run on. Set it on both of Inkling 2's attentions:

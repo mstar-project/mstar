@@ -401,6 +401,19 @@ class ModelRecipeTests(unittest.TestCase):
             with self.subTest(source=source):
                 self.assertEqual(gpu_count(source), 2)
 
+    def test_inkling_blackwell_setup_matches_startup_hint(self):
+        # The qwen3 extra cannot install tml-fa4 from PyPI. Keep the copy button and the guide
+        # in sync with the dependency pins reported by the decoder, without importing CUDA here.
+        hint, = (ast.literal_eval(n.value) for n in nodes("mstar/engine/resources/attn/rel_bias.py")
+                 if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "FA4_INSTALL"
+                                                      for t in n.targets))
+        expected = shlex.split(hint)
+        self.assertNotIn("--no-deps", expected)
+        self.assertIn(expected, list(commands((SITE / "installation.mdx").read_text())))
+        source = (SITE / "models/inkling2.mdx").read_text()
+        checkpoint, = json.loads(DEPLOY.search(source)[3])
+        self.assertIn(expected, [shlex.split(line) for line in checkpoint.get("setup", [])])
+
     def test_published_recipes(self):
         [recipes] = [group for group in main_groups() if group["group"] == "Models"]
         catalog = (SITE / "models.mdx").read_text()

@@ -84,10 +84,9 @@ from mstar.utils.h2d import PinnedStager
 
 logger = logging.getLogger(__name__)
 
-# tml-fa4 at the commit vLLM 01aeb8a builds (cmake/external_projects/tml_fa4.cmake), with the quack-kernels it is
-# checked with; its other dependencies (nvidia-cutlass-dsl, apache-tvm-ffi, einops) come with flashinfer. It installs
-# as ``flash_attn.cute``, the module upstream FlashAttention-4 installs as too, so one environment holds one of them.
-FA4_INSTALL = ('uv pip install --no-deps "quack-kernels==0.6.5" "flash-attn-4-forward @ '
+# Use the tml-fa4 revision from vLLM 01aeb8a. Resolve its dependencies too: FlashInfer
+# alone does not bring in torch-c-dlpack-ext, which both tml-fa4 and quack declare.
+FA4_INSTALL = ('uv pip install "quack-kernels==0.6.5" "flash-attn-4-forward @ '
                'git+https://github.com/vllm-project/tml-fa4@2133206ae50288d266dd2b82edfc7cf0cca01006"')
 
 
