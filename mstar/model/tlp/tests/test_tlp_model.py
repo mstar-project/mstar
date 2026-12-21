@@ -17,6 +17,7 @@ from mstar.engine.precision import NodePrecision, materialize
 from mstar.model.submodule_base import ARNodeInputs, NodeInputs
 from mstar.model.tlp.components.nemotron_h import TLPNemotronHLM
 from mstar.model.tlp.config import (
+    ENCODE_TABLE,
     ENCODER_NODE,
     KV_CACHE,
     LLM_NODE,
@@ -71,6 +72,7 @@ def _make_stub_model(
     model.config = cfg or _tiny_config()
     model.enable_encoder = enable_encoder
     model.max_batch_size = max_batch_size
+    model.max_table_rows = TLPModel.DEFAULT_MAX_TABLE_ROWS
     model.model_path_hf = "local-stub"
     model.cache_dir = None
     model.revision = None
@@ -212,20 +214,20 @@ def test_input_ids_bounds_validation():
             model.process_prompt(None, ["text"], ["text"], input_ids=bad, verdict_embeds=verdicts)
 
 
-def test_multi_row_x_query_is_rejected(monkeypatch):
-    """Multi-row x_query in the single-request predict walk raises ValueError (HTTP 400)."""
+def test_empty_x_query_is_rejected():
+    """Empty x_query in the raw-table walk raises ValueError (HTTP 400)."""
     pytest.importorskip("pandas")
     cfg = _tiny_config()
     model = _make_stub_model(cfg)
 
-    with pytest.raises(ValueError, match="x_query must contain exactly 1 row"):
+    with pytest.raises(ValueError, match="x_query must contain at least 1 row"):
         model.process_prompt(
             "tlp",
             ["text"],
             ["text"],
             x_context={"a": [1.0, 2.0]},
             y_context={"y": ["c0", "c1"]},
-            x_query={"a": [1.5, 2.5]},
+            x_query={"a": []},
             target="y",
         )
 
@@ -326,25 +328,36 @@ def test_process_prompt_predict_encoded_and_postprocess():
     )
     torch.testing.assert_close(out_fp32.new_input_tensors["verdict_embeds"][0], verdicts_fp32.to(torch.bfloat16))
 
-    # Postprocess slices [:num_options] and returns normalized probabilities + logprobs.
-    raw = torch.tensor([2.0, 0.5, -1.0, 99.0])
-    parsed = json.loads(
-        model.postprocess(raw, "text", {"num_options": 3, "classes": ["a", "b", "c"]}).decode("utf-8")
-    )
-    assert parsed["classes"] == ["a", "b", "c"]
-    assert len(parsed["probs"]) == 3 and len(parsed["logprobs"]) == 3
-    assert abs(sum(parsed["probs"]) - 1.0) < 1e-5
-    assert parsed["probs"][0] > parsed["probs"][1] > parsed["probs"][2]
+    # Postprocess slices [:num_options] and returns normalized 1D probabilities + logprobs.
+    for raw in (torch.tensor([2.0, 0.5, -1.0, 99.0]), torch.tensor([[2.0, 0.5, -1.0, 99.0]])):
+        parsed = json.loads(
+            model.postprocess(raw, "text", {"num_options": 3, "classes": ["a", "b", "c"]}).decode("utf-8")
+        )
+        assert parsed["classes"] == ["a", "b", "c"]
+        assert len(parsed["probs"]) == 3 and isinstance(parsed["probs"][0], float)
+        assert len(parsed["logprobs"]) == 3 and isinstance(parsed["logprobs"][0], float)
+        assert abs(sum(parsed["probs"]) - 1.0) < 1e-5
+        assert parsed["probs"][0] > parsed["probs"][1] > parsed["probs"][2]
 
     prefill_reply = json.loads(model.postprocess(torch.zeros(1), "text", {"mode": PREFILL_PREFIX}).decode("utf-8"))
     assert prefill_reply == {"prefilled": True}
+
+    raw_tensor_bytes = model.postprocess(verdicts_bf16, "tensor")
+    decoded = torch.frombuffer(bytearray(raw_tensor_bytes), dtype=torch.bfloat16).view_as(verdicts_bf16)
+    assert torch.equal(decoded, verdicts_bf16)
 
 
 def test_walk_plan_and_graph_structure():
     full_model = _make_stub_model(enable_encoder=True)
     walks = full_model.get_graph_walk_graphs()
-    assert set(walks.keys()) == {PREDICT_ENCODED, PREDICT, PREFILL_PREFIX}
+    assert set(walks.keys()) == {PREDICT_ENCODED, PREDICT, ENCODE_TABLE, PREFILL_PREFIX}
     assert full_model.walk_plan("p", ["text"], ["text"], {}, {"mode": PREFILL_PREFIX})[0].walk == PREFILL_PREFIX
+    enc_step = full_model.walk_plan(
+        "p", ["text"], ["tensor"], {},
+        {"mode": ENCODE_TABLE, "table_schema": {"target": "y"}, "context_key": "abc", "seed": 5},
+    )[0]
+    assert enc_step.walk == ENCODE_TABLE
+    assert enc_step.step_metadata == {"table_schema": {"target": "y"}, "context_key": "abc", "seed": 5}
     step = full_model.walk_plan(
         "p", ["text"], ["text"], {"x_ctx_num": []}, {"table_schema": {"target": "y"}, "context_key": "abc", "seed": 7},
     )[0]
@@ -626,3 +639,195 @@ def test_deployment_configs_have_valid_structure(filename: str, expected_nodes: 
     nodes = {n for group in cfg["node_groups"] for n in group["node_names"]}
     assert nodes == expected_nodes
     assert bool((cfg.get("model_kwargs") or {}).get("enable_encoder", True)) is expected_encoder
+
+
+def test_whole_table_fanout_encoded_plan_and_limits():
+    """plan_request_fanout splits batched predict_encoded into prefill_prefix + Q rows and enforces max_table_rows."""
+    cfg = _tiny_config()
+    model = _make_stub_model(cfg)
+    model.max_table_rows = 4
+    pfx = [1, 2, *cfg.table_token_ids, 3, *cfg.column_token_ids]
+    rows = [
+        pfx + [10, *[cfg.verdict_pad_id] * cfg.num_views, 20],
+        pfx + [11, 12, 13, *[cfg.verdict_pad_id] * cfg.num_views, 21, 22],
+        pfx + [14, *[cfg.verdict_pad_id] * cfg.num_views, 23],
+    ]
+    verdicts_bf16 = torch.randn(3, cfg.num_views, cfg.hidden_size, dtype=torch.bfloat16)
+    b64 = base64.b64encode(verdicts_bf16.contiguous().view(torch.uint8).numpy().tobytes()).decode("ascii")
+
+    assert model.needs_request_fanout({"input_ids": rows[0], "verdict_embeds_b64": b64}) is False
+    assert model.needs_request_fanout({"x_context": {"a": [1]}, "x_query": {"a": [1]}}) is False
+    assert model.needs_request_fanout({"x_context": {"a": [1]}, "x_query": {"a": [1, 2]}}) is True
+    assert model.needs_request_fanout({"input_ids": rows, "verdict_embeds_b64": b64}) is True
+    assert model.needs_request_fanout({"mode": PREFILL_PREFIX, "input_ids": rows}) is False
+    assert model.needs_request_fanout(
+        {"mode": ENCODE_TABLE, "x_context": {"a": [1]}, "x_query": {"a": [1, 2]}}
+    ) is False
+
+    plan = model.plan_request_fanout(
+        None, ["text"], ["text"],
+        {"input_ids": rows, "verdict_embeds_b64": b64, "classes": ["a", "b", "c"], "seed": 7},
+    )
+    assert plan is not None
+    assert len(plan.warmup) == 1
+    assert plan.warmup[0]["model_kwargs"]["mode"] == PREFILL_PREFIX
+    assert plan.warmup[0]["model_kwargs"]["input_ids"] == pfx
+    assert plan.build_items is None
+    assert len(plan.items) == 3
+    for i, item in enumerate(plan.items):
+        mk = item["model_kwargs"]
+        assert mk["input_ids"].tolist() == rows[i]
+        assert torch.equal(mk["verdict_embeds"], verdicts_bf16[i])
+        assert mk["seed"] == 7
+        # Each item runs cleanly through standard single-row process_prompt with prefix caching.
+        out = model.process_prompt(None, ["text"], ["text"], **mk)
+        assert out.metadata["keyed_spans"][KV_CACHE]["main"] == 1
+        assert MAMBA_STATE in out.metadata["state_layout"]
+
+    # Gather merges Q single-row JSON replies into one 2D [Q, C] reply.
+    row_replies = [
+        json.dumps({"probs": [0.7, 0.2, 0.1], "logprobs": [-0.36, -1.61, -2.30], "classes": ["a", "b", "c"]}).encode()
+        for _ in range(3)
+    ]
+    merged = json.loads(plan.gather(row_replies).decode("utf-8"))
+    assert merged["classes"] == ["a", "b", "c"]
+    assert len(merged["probs"]) == 3 and merged["probs"][0] == [0.7, 0.2, 0.1]
+    assert len(merged["logprobs"]) == 3
+
+    # prefix_cache=False skips the warmup prefill_prefix sub-request.
+    plan_nocache = model.plan_request_fanout(
+        None, ["text"], ["text"],
+        {"input_ids": rows, "verdict_embeds_b64": b64, "num_options": 3, "prefix_cache": False},
+    )
+    assert plan_nocache is not None and plan_nocache.warmup == []
+
+    # Mismatched prefixes across rows raise ValueError (HTTP 400).
+    with pytest.raises(ValueError, match="do not share row 0"):
+        model.plan_request_fanout(
+            None, ["text"], ["text"],
+            {"input_ids": [rows[0], [99, *rows[1][1:]]], "verdict_embeds": verdicts_bf16[:2], "num_options": 3},
+        )
+
+    # Exceeding max_table_rows raises ValueError (HTTP 400).
+    too_many = rows + [rows[0], rows[1]]
+    with pytest.raises(ValueError, match="exceeding max_table_rows=4"):
+        model.plan_request_fanout(
+            None, ["text"], ["text"],
+            {"input_ids": too_many, "verdict_embeds": torch.zeros(5, cfg.num_views, cfg.hidden_size), "num_options": 3},
+        )
+
+    # Mismatched query_description list length raises ValueError (HTTP 400).
+    with pytest.raises(ValueError, match="query_description list length"):
+        model._normalize_query_descriptions(["only one"], 3)
+    assert model._normalize_query_descriptions("shared", 3) == ["shared", "shared", "shared"]
+
+
+def test_multi_row_align_query_categories():
+    """_align_query_categories aligns Q rows at once, deduplicating unseen values and validating types."""
+    from mstar.model.tlp.components.tabular_data import _align_query_categories
+
+    ctx_specs = [{"kind": "str", "values": ["free", "pro"]}]
+    raw_qry_specs = [{"kind": "str", "values": ["enterprise", "free", "vip", "pro"]}]
+    raw_codes = torch.tensor([[1], [0], [-1], [2], [0]], dtype=torch.int64)
+    aligned, extra = _align_query_categories(ctx_specs, raw_codes, raw_qry_specs, col_names=["plan"])
+    # free->0, enterprise->2, missing->-1, vip->3, enterprise->2 (reused)
+    assert aligned.tolist() == [[0], [2], [-1], [3], [2]]
+    assert extra == [{"kind": "str", "values": ["free", "pro", "enterprise", "vip"]}]
+
+    # All-seen multi-row query keeps x_qry_categories=None.
+    seen_codes = torch.tensor([[1], [3], [-1]], dtype=torch.int64)
+    aligned_seen, extra_seen = _align_query_categories(ctx_specs, seen_codes, raw_qry_specs, col_names=["plan"])
+    assert aligned_seen.tolist() == [[0], [1], [-1]]
+    assert extra_seen is None
+
+    # Int categorical column with None in a multi-row query (pandas promotes to float64, e.g. [15213.0, NaN]).
+    int_ctx = [{"kind": "tensor", "dtype": "int64", "values": [10001, 15213]}]
+    float_promoted_qry = [{"kind": "tensor", "dtype": "float64", "values": [15213.0, 94305.0]}]
+    aligned_int, extra_int = _align_query_categories(
+        int_ctx, torch.tensor([[0], [-1], [1]], dtype=torch.int64), float_promoted_qry, col_names=["zip"],
+    )
+    assert aligned_int.tolist() == [[1], [-1], [2]]
+    assert extra_int == [{"kind": "tensor", "dtype": "int64", "values": [10001, 15213, 94305]}]
+
+
+def test_multi_row_prepare_table_request_and_encode_table_fanout():
+    """prepare_table_request parses Q rows once; encode_table runs 1 KumoTabular call -> Q predict_encoded rows."""
+    pytest.importorskip("pandas")
+    pytest.importorskip("sdm", minversion="0.4.0")
+    from mstar.model.tlp.components.tabular_data import PreparedTable, prepare_table_request
+
+    x_ctx = {"plan": ["free", "pro", "free", "pro"], "spend": [10.0, 50.0, 20.0, 80.0]}
+    y_ctx = {"churn": ["yes", "no", "yes", "no"]}
+    with pytest.raises(ValueError, match="at least 1 row"):
+        prepare_table_request(x_ctx, y_ctx, {"plan": [], "spend": []}, target="churn")
+
+    prepared = prepare_table_request(
+        x_ctx, y_ctx,
+        {"plan": ["free", "enterprise", "pro"], "spend": [15.0, 200.0, 65.0]},
+        target="churn",
+    )
+    assert len(prepared.row_texts) == 3
+    assert prepared.row_text == prepared.row_texts[0]
+    assert tuple(prepared.x_qry_num.shape) == (3, 1)
+    assert tuple(prepared.x_qry_cat.shape) == (3, 1)
+    assert prepared.schema["x_qry_categories"] is not None
+
+    cfg = _tiny_config()
+    model = _make_stub_model(cfg)
+    model._chat_parts = ([1], "A:")
+    model._tokenize = lambda s: [10 + (ord(ch) % 20) for ch in s[:8]] or [10]
+    plan = model.plan_request_fanout(
+        "Customer churn", ["text"], ["text"],
+        {
+            "x_context": x_ctx,
+            "y_context": y_ctx,
+            "x_query": {"plan": ["free", "enterprise", "pro"], "spend": [15.0, 200.0, 65.0]},
+            "target": "churn",
+            "seed": 3,
+        },
+    )
+    assert plan is not None and plan.build_items is not None
+    assert len(plan.warmup) == 2
+    assert plan.warmup[0]["model_kwargs"]["mode"] == PREFILL_PREFIX
+    assert plan.warmup[1]["model_kwargs"]["mode"] == ENCODE_TABLE
+    assert plan.warmup[1]["output_modalities"] == ["tensor"]
+    assert isinstance(plan.warmup[1]["model_kwargs"]["_prepared_table"], PreparedTable)
+
+    # Stage 1: encode_table runs 1 KumoTabular call for all 3 rows and emits raw BF16 bytes.
+    calls: list[int] = []
+
+    class _FakeEncoder:
+        def encode_tensors(self, x_ctx_num, x_ctx_cat, y_ctx_cat, x_qry_num, x_qry_cat, schema, *, seed=0):
+            del x_ctx_num, x_ctx_cat, y_ctx_cat, x_qry_cat, schema, seed
+            calls.append(int(x_qry_num.shape[0]))
+            return x_qry_num[:, :1].unsqueeze(-1).expand(-1, cfg.num_views, cfg.hidden_size).clone()
+
+    enc_sub = TLPEncoderSubmodule(_FakeEncoder(), cfg)
+    assert enc_sub.max_batch_size(ENCODE_TABLE) == 1
+    assert enc_sub.can_batch(SimpleNamespace(graph_walk=ENCODE_TABLE), [NodeInputs()]) is False
+    enc_in = model.process_prompt(None, ["text"], ["tensor"], **plan.warmup[1]["model_kwargs"])
+    assert enc_in.metadata["mode"] == ENCODE_TABLE
+    assert enc_in.metadata["state_layout"][KV_CACHE]["main"].spans == ()
+    enc_row = NodeInputs(
+        tensor_inputs={k: enc_in.new_input_tensors[k][0]
+                       for k in ("x_ctx_num", "x_ctx_cat", "y_ctx_cat", "x_qry_num", "x_qry_cat")},
+        kwargs={
+            "table_schema": enc_in.metadata["table_schema"],
+            "context_key": enc_in.metadata["context_key"],
+            "seed": plan.warmup[1]["model_kwargs"]["seed"],
+        },
+    )
+    verdicts_out = enc_sub.forward(ENCODE_TABLE, None, rows=[enc_row])["verdict_embeds"][0]
+    assert calls == [3]
+    assert tuple(verdicts_out.shape) == (3, cfg.num_views, cfg.hidden_size)
+    verdicts_bytes = model.postprocess(verdicts_out, "tensor")
+
+    # Stage 2: build_items slices [Q, V, H] into Q standard predict_encoded requests.
+    items = plan.build_items([b'{"prefilled": true}', verdicts_bytes])
+    assert len(items) == 3
+    for i, expected in enumerate((15.0, 200.0, 65.0)):
+        mk = items[i]["model_kwargs"]
+        assert float(mk["verdict_embeds"][0, 0]) == expected
+        p_out = model.process_prompt(None, ["text"], ["text"], **mk)
+        assert p_out.metadata["keyed_spans"][KV_CACHE]["main"] == 1
+        assert MAMBA_STATE in p_out.metadata["state_layout"]
