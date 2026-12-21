@@ -28,8 +28,8 @@ from torch import nn
 from mstar.engine.precision import NodePrecision, apply_loaded_precision, apply_precision, materialize
 from mstar.model.inkling2.components import experts as experts_module
 from mstar.model.inkling2.components.experts import Inkling2Experts, check_device
+from mstar.model.inkling2.ops.nvfp4_mxfp8 import check_expert_shapes, expert_layout
 from mstar.platforms import CudaPlatform, RocmPlatform
-from mstar.utils.fused_moe.nvfp4_mxfp8 import check_expert_shapes, expert_layout
 
 SOFTCAPS = (4.0, 25.0)
 ROUTE_SCALE = 8.0
@@ -262,7 +262,7 @@ def test_the_experts_run_on_blackwell_and_hopper_only(monkeypatch):
         check_device("cuda")
     monkeypatch.setattr(importlib.util, "find_spec", find_spec)
     _real_triton()
-    from mstar.utils.fused_moe.inkling2 import trtllm_bmm
+    from mstar.model.inkling2.ops.experts import trtllm_bmm
 
     monkeypatch.setitem(sys.modules, "flashinfer", SimpleNamespace(__version__="test"))
     monkeypatch.setattr(trtllm_bmm, "cubin_set", lambda: "wrong-set")
@@ -276,8 +276,8 @@ def test_the_experts_run_on_blackwell_and_hopper_only(monkeypatch):
 def test_expert_plan_tracks_the_tensor_device(monkeypatch, request):
     """The same shape on Blackwell and Rubin uses different runners, tables and config indices."""
     _real_triton()
-    from mstar.utils.fused_moe import inkling2
-    from mstar.utils.fused_moe.inkling2 import trtllm_bmm as bmm
+    from mstar.model.inkling2.ops import experts as inkling2
+    from mstar.model.inkling2.ops.experts import trtllm_bmm as bmm
 
     # Isolate the real caches from the GPU tests. Only the extension and its manifest are stubbed.
     for cached in (inkling2.cuda_capability, bmm.configs, bmm.expert_plan):

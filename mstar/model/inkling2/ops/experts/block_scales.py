@@ -8,7 +8,7 @@ Block scales of an `[R, C]` operand are stored in tiles of 4 columns and
 scale `(r, c)` lives at `[r // 128, c // 4, r % 32, r % 128 // 32, c % 4]`
 or `[r // 8, c // 4, r % 8, c % 4]`. Expert weight rows are shuffled in
 blocks of 32 for the GEMM's transposed epilogue. The weights' layout is made
-at load, without Triton (`mstar.utils.fused_moe.nvfp4_mxfp8.expert_layout`).
+at load, without Triton (`mstar.model.inkling2.ops.nvfp4_mxfp8.expert_layout`).
 """
 
 import triton

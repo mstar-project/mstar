@@ -1,6 +1,6 @@
 """Inkling 2's routed experts with NVFP4 or MXFP8 weights: the shapes their GPU path takes and its weight layout, in
 PyTorch (the loader and the module need no Triton). The GPU path is vLLM's, ported as is
-(`mstar.utils.fused_moe.inkling2`); its PyTorch reference, the tests' oracle, is
+(`mstar.model.inkling2.ops.experts`); its PyTorch reference, the tests' oracle, is
 ``test/modular/inkling2_experts_reference.py``.
 
 The checkpoint's ``hf_quant_config.json`` makes each expert GEMM quantize its input as well as its weights:

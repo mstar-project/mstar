@@ -1,6 +1,6 @@
-"""Inkling 2's NVFP4 and MXFP8 routed experts (the computation the checkpoint requires: `fused_moe.nvfp4_mxfp8`).
+"""Inkling 2's NVFP4 and MXFP8 routed experts (the computation the checkpoint requires: `ops.nvfp4_mxfp8`).
 
-One custom op runs vLLM's expert path (`mstar.utils.fused_moe.inkling2`). On Blackwell (the sm_100 family): the
+One custom op runs vLLM's expert path (`mstar.model.inkling2.ops.experts`). On Blackwell (the sm_100 family): the
 router and top-k fused with quantizing the input into the expert layout, FlashInfer's TRT-LLM-gen block-scaled
 GEMMs, and the SwiGLU fused with quantizing the down GEMM's input. On Hopper, which has no FP4 tensor cores, vLLM's
 Hopper path: Humming's GEMMs (``humming-kernels``) on bf16 activations, so the activations are not quantized as the
@@ -19,8 +19,8 @@ from typing import Literal
 import torch
 from torch import nn
 
+from mstar.model.inkling2.ops.nvfp4_mxfp8 import check_expert_shapes, expert_layout
 from mstar.platforms import current_platform
-from mstar.utils.fused_moe.nvfp4_mxfp8 import check_expert_shapes, expert_layout
 
 _PROJECTIONS = ("gate_up", "down")
 
@@ -39,7 +39,7 @@ def check_device(device: torch.device | str) -> None:
         )
     major, minor = capability
     if major == 10:
-        from mstar.utils.fused_moe.inkling2.experts import check_cubins
+        from mstar.model.inkling2.ops.experts.experts import check_cubins
 
         check_cubins(capability)
     elif major == 9:
@@ -123,7 +123,7 @@ class Inkling2Experts(nn.Module):
         self._arch = current_platform.cuda_capability(device)[0]
         if self._arch == 10:
             # registers torch.ops.mstar.inkling2_moe
-            from mstar.utils.fused_moe.inkling2.experts import NUM_COUNTERS, load_kernels
+            from mstar.model.inkling2.ops.experts.experts import NUM_COUNTERS, load_kernels
 
             self._set_buffer("counters", torch.zeros(NUM_COUNTERS, dtype=torch.int32, device=device))
             self._set_buffer("counts", torch.zeros(self.num_experts, dtype=torch.int32, device=device))
@@ -140,7 +140,7 @@ class Inkling2Experts(nn.Module):
 
     def _repack_for_humming(self) -> None:
         # registers torch.ops.mstar.inkling2_moe_sm90
-        from mstar.utils.fused_moe.inkling2.experts import HummingExperts, register_humming
+        from mstar.model.inkling2.ops.experts.experts import HummingExperts, register_humming
 
         nvfp4 = self.weight_format == "nvfp4"
         weights, shapes = {}, []
