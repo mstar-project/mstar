@@ -1284,3 +1284,8 @@ def test_a_bounded_reads_ieee_is_a_kernel_setting():
     (spec,) = build_specs([_kept(entry=Entry({"k": _FP32_KV, "v": _FP32_KV}))],
                           kernel_settings={"enc_attn": {"ieee": False}})
     assert spec.config.ieee is False, "the read's setting under its key would not reach its bounded KV"
+
+
+def test_verify_past_end_sets_paged_kv_verify_scratch():
+    spec = next(s for s in build_specs([_kv(verify_span=4, verify_past_end=True)]) if s.resource_key == "kv")
+    assert spec.config.verify_scratch == 7

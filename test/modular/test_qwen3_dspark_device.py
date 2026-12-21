@@ -182,7 +182,7 @@ def _run(model, prompts, captured: bool, prepare=None, batched: bool = True, for
 
         # auto plans ahead where FA3's paged verify runs, as on Hopper
         fa3 = fa3_paged_unavailable_reason(torch.device("cuda"), SHAPES["head_dim"], torch.bfloat16) is None
-        ahead = captured and getattr(model, "asynchronous", False) and (fa3 or not getattr(model, "auto", False))
+        ahead = captured and model.asynchronous and (fa3 or not model.verify_ahead_fallback)
     cut = eng._verify_cuts.get("LLM")
     assert [run.lag for run in (cut.runs if cut else ())] == ([2] if ahead else [1] if model.drafter else [])
     if captured:
