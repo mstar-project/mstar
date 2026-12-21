@@ -193,11 +193,12 @@ def build_specs(
     specs: list[NodeResourceSpec] = []
     for array in arrays:
         specs += resolved.specs[array.name]
-    specs += [_sampler_spec(declared) for declared in declarations if isinstance(declared, Sampler)]
+    samplers = [declared for declared in declarations if isinstance(declared, Sampler)]
+    specs += [_sampler_spec(declared) for declared in samplers]
     specs += [
         _shard_spec(declared, combined_walks, arrays) for declared in declarations if isinstance(declared, SeqShard)
     ]
-    _apply_kernel_settings(specs, arrays, resolved, kernel_settings)
+    _apply_kernel_settings(specs, arrays, resolved, kernel_settings, samplers=samplers)
     return specs
 
 
@@ -385,28 +386,57 @@ def _shard_spec(
     )
 
 
+class _SamplerKernelSettings:
+    """Capture-policy settings on a `Sampler` (`Model.kernel_settings`).
+
+    ``unfiltered_lean``: a verifying sampler's lean capture twin serves steps whose rows filter
+    nothing (no top-k, top-p or min-p), greedy or not, verifying against each row's temperature
+    softmax instead of greedy argmax. One twin can't do both: a model whose default requests
+    sample unfiltered (e.g. temp=1.0) takes this one."""
+
+    kernel_settings = frozenset({"unfiltered_lean"})
+
+    @staticmethod
+    def apply(spec: NodeResourceSpec | None, settings: Mapping[str, Any]) -> None:
+        if spec is None:
+            raise ValueError("no SamplerSpec found to apply kernel_settings to")
+        if "unfiltered_lean" in settings:
+            value = settings["unfiltered_lean"]
+            if not isinstance(value, bool):
+                raise ValueError(f"unfiltered_lean must be a bool, got {value!r}")
+            if value and not spec.verify_draft_tokens:
+                raise ValueError("unfiltered_lean is a verifying sampler's lean step; it verifies no drafts")
+            spec.unfiltered_lean = value
+
+
 def _apply_kernel_settings(
     specs: Sequence[NodeResourceSpec], arrays: Sequence[Array], resolved: "Resolved",
     kernel_settings: Mapping[str, Mapping[str, Any]],
+    samplers: Sequence[Sampler] = (),
 ) -> None:
     """Set the kernel choices, capture sizes and default pool sizes the contract leaves to the engine, and refuse any
     other, so this hook can't carry other physical choices until the engine picks kernels and sizes its pools itself."""
-    # each key's owner and the resource its settings go on: an array's pool is under its name
-    owners = {array.name: (array, storage_of(array), array.name) for array in arrays} | {
-        bound.key: (array, bound.binding, resolved.resource_of[bound.key])
-        for array in arrays for bound in resolved.bound[array.name] if bound.binding.kernel_settings
-    }
+    # each key's owner and the resource its settings go on: an array's pool or sampler is under its name
+    owners = (
+        {array.name: (array, storage_of(array), array.name) for array in arrays}
+        | {sampler.name: (sampler, _SamplerKernelSettings, sampler.name) for sampler in samplers}
+        | {
+            bound.key: (array, bound.binding, resolved.resource_of[bound.key])
+            for array in arrays for bound in resolved.bound[array.name] if bound.binding.kernel_settings
+        }
+    )
     by_key = {spec.resource_key: spec for spec in specs}
     # a resource that several reads share holds one value per field
     set_by: dict[tuple[str, str], tuple[str, Any]] = {}
     for key, settings in kernel_settings.items():
         if key not in owners:
             raise ValueError(f"kernel_settings[{key!r}] names no read or update of the declarations that takes kernel "
-                             f"settings, and no array, of {sorted(owners)}")
-        array, owner, resource = owners[key]
+                             f"settings, and no array or sampler, of {sorted(owners)}")
+        declared, owner, resource = owners[key]
+        kind = type(declared).__name__
         refused = settings.keys() - owner.kernel_settings
         if refused:
-            raise ValueError(f"Array {array.name!r}: kernel_settings[{key!r}] sets {sorted(refused)}; "
+            raise ValueError(f"{kind} {declared.name!r}: kernel_settings[{key!r}] sets {sorted(refused)}; "
                              f"it may set only {sorted(owner.kernel_settings)}")
         for field, value in settings.items():
             other, was = set_by.setdefault((resource, field), (key, value))
@@ -416,7 +446,7 @@ def _apply_kernel_settings(
         try:
             owner.apply(by_key.get(resource), settings)
         except ValueError as e:
-            raise ValueError(f"Array {array.name!r}: kernel_settings[{key!r}]: {e}") from e
+            raise ValueError(f"{kind} {declared.name!r}: kernel_settings[{key!r}]: {e}") from e
 
 
 def node_handles(
@@ -1460,13 +1490,14 @@ class Rewind(OpBinding):
     def resource(self, array: Array, key: str) -> str:
         return array.name
 
+    @staticmethod
+    def scratch(span: int) -> int:
+        """From one entry short of the cap, the final block can write ``span`` entries, and the next block
+        already in flight can write another ``span`` before the stop lands."""
+        return 2 * span - 1
+
     def rows(self, layout: Layout, span: int) -> Layout:
-        """The rows a request's ``layout`` takes in the pool. Its growth counts the entries a row keeps, and a verify
-        block writes ``span`` entries from the kept length before the settle takes the rejected ones back. The worker
-        has built the next step before a step's stop lands, so after a step that keeps ``cap - 1`` entries in all,
-        one that keeps its whole block and stops, the step after it writes ``span`` more: ``2 * span - 1`` past
-        the kept entries, scratch, which admission reserves."""
-        return replace(layout, scratch=max(layout.scratch, 2 * span - 1))
+        return replace(layout, scratch=max(layout.scratch, self.scratch(span)))
 
     def attach(self, handle: ArrayHandle, key: str, run: Any) -> None:
         """Give ``handle`` the run of its verify steps over ``run``, the array's pool."""
@@ -3815,9 +3846,10 @@ class PagedStorage(Storage):
 
     def _pool_config(self, array: Array, geometry: tuple, q_heads: int | None) -> PagedKVConfig:
         heads, head_dim, dtype = geometry
+        scratch = Rewind.scratch(array.verify_span) if array.verify_past_end else 0
         return PagedKVConfig(
             num_layers=len(array.layers), num_qo_heads=q_heads, num_kv_heads=heads, head_dim=head_dim,
-            max_seq_len=array.max_len, dtype=dtype, lookahead=array.lookahead or 0,
+            max_seq_len=array.max_len + scratch, verify_scratch=scratch, dtype=dtype, lookahead=array.lookahead or 0,
         )
 
     def _read_specs(
@@ -4653,6 +4685,8 @@ def _bindings(
             raise _no_layout(array, f"positions, which today's resources don't keep on {type(storage).__name__}")
         bound.append(BoundOp(position_key(array), array.positions, binding))
     if array.verify_span > 1:
+        if array.verify_past_end and storage not in (PAGED, PAGED_BY_WALK):
+            raise _no_layout(array, "verify_past_end requires a paged KV array")
         binding = BINDINGS.get((storage, Verify))
         if binding is None:
             raise _no_layout(array, f"verify_span {array.verify_span}, which today's resources settle on no "

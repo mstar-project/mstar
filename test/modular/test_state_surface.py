@@ -56,6 +56,7 @@ SNAPSHOT = {
         ["start_lengths", "KEYWORD_ONLY", 'None'],
         ["kept_windows", "KEYWORD_ONLY", '{}'],
         ["verify_span", "KEYWORD_ONLY", '1'],
+        ["verify_past_end", "KEYWORD_ONLY", 'False'],
         ["largest", "KEYWORD_ONLY", '{}'],
         ["lookahead", "KEYWORD_ONLY", 'None'],
         ["prefill_rewrites", "KEYWORD_ONLY", 'False'],
