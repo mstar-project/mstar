@@ -47,12 +47,16 @@ class MultiAxisRoPE:
         return torch.cat(cos_out, dim=-1), torch.cat(sin_out, dim=-1)
 
 
+def rotate_pairs(x: torch.Tensor) -> torch.Tensor:
+    """Each adjacent channel pair ``(a, b)`` of the last dim as ``(-b, a)``."""
+    x_real, x_imag = x.reshape(*x.shape[:-1], -1, 2).unbind(-1)
+    return torch.stack([-x_imag, x_real], dim=-1).flatten(-2)
+
+
 def apply_rotary_interleaved(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
     """Rotate ``x [B, S, H, D]`` by the fp32 tables ``cos, sin [S, D]`` in
     interleaved-pair form (diffusers ``apply_rotary_emb`` with
     ``use_real_unbind_dim=-1`` and ``sequence_dim=1``)."""
     cos = cos[None, :, None, :]
     sin = sin[None, :, None, :]
-    x_real, x_imag = x.reshape(*x.shape[:-1], -1, 2).unbind(-1)
-    x_rotated = torch.stack([-x_imag, x_real], dim=-1).flatten(3)
-    return (x.float() * cos + x_rotated.float() * sin).to(x.dtype)
+    return (x.float() * cos + rotate_pairs(x).float() * sin).to(x.dtype)

@@ -360,10 +360,12 @@ def chat_template_facts(adapter, model=None) -> dict | None:
     the ``chat_template_kwargs`` keys its template reads, its
     ``reasoning_effort`` levels, least first, and ``max_items``, the served
     ``model``'s cap on what a chat lists (`ChatLimits`). ``None`` for any
-    other adapter."""
-    from mstar.api_server.openai.adapters import ChatLimits, GlmChatAdapter
+    other adapter except Inkling, where the deployed encoder controls image input."""
+    from mstar.api_server.openai.adapters import ChatLimits, GlmChatAdapter, InklingChatAdapter
     from mstar.model.multimodal import GLM_TEMPLATE_KWARGS
 
+    if isinstance(adapter, InklingChatAdapter):
+        return {"images": True} if ChatLimits.of(model).images else None
     if not isinstance(adapter, GlmChatAdapter):
         return None
     return {"always_thinks": adapter.always_thinks, "template_kwargs": list(GLM_TEMPLATE_KWARGS),

@@ -1,5 +1,5 @@
-"""Thinking Machines' Inkling 2 Mini: a looped mixture-of-experts language model. The checkpoint takes text and
-images; this serves text in, text out.
+"""Thinking Machines' Inkling 2 Mini: a looped mixture-of-experts language model. With ``vision: true`` an
+image encoder supplies the embeddings for the prompt's image slots. The reply is text in either case.
 
 24 stored decoder layers, the middle 12 run three times a token, 48 visits in all (see `config`).
 Dense weights run in bf16; the checkpoint's NVFP4 and MXFP8 routed experts stay packed in their native
@@ -17,8 +17,8 @@ State, per request:
   rings of the prefix snapshots it keeps (`ShortConv.writes_snapshots`, `short_conv_address`), so a
   prefix hit restores the ring as a cold run left it at the hit's boundary.
 
-A text prompt is keyed for the prefix cache, its replies too where nothing drafts. A drafting deployment's keys stop at
-the prompt, since a verify step's entries past what it keeps are gone only at the next admit.
+A prompt (text or images) is keyed for the prefix cache, its replies too where nothing drafts. A drafting
+deployment's keys stop at the prompt, since a verify step's entries past what it keeps are gone only at the next admit.
 """
 
 from __future__ import annotations
@@ -37,6 +37,7 @@ from mstar.engine.state import (
     Array,
     Attend,
     Bidirectional,
+    Block,
     Causal,
     DraftBlock,
     Entry,
@@ -46,11 +47,12 @@ from mstar.engine.state import (
     Read,
     Sampler,
     ShortConv,
+    Span,
     TensorType,
     Value,
     Window,
 )
-from mstar.model.base import KVLabel, PrefixKeys, ProcessPromptOutput
+from mstar.model.base import KVLabel, LabelLayout, PrefixKeys, ProcessPromptOutput, TensorAndMetadata
 from mstar.model.inkling2.components.dspark import (
     DRAFT_ATTN_FULL,
     DRAFT_ATTN_SWA,
@@ -66,12 +68,23 @@ from mstar.model.inkling2.config import (
     SAMPLER,
     SCONV,
     SHORT_CONV,
+    VISION_ATTN,
+    VISION_TOKENS,
     Inkling2Config,
 )
-from mstar.model.inkling2.prompt import InklingPrompt
+from mstar.model.inkling2.prompt import IMAGE_SLOT_ID, InklingPrompt
 from mstar.model.keys import MIXED, PREFILL_TEXT
-from mstar.model.multimodal import PromptPart, messages_from_parts
-from mstar.model.multimodal_decoder import MultimodalDecoderModel
+from mstar.model.media_limits import read_image
+from mstar.model.multimodal import (
+    PromptPart,
+    as_uint8_chw,
+    media_encoders,
+    media_walk_name,
+    media_walk_names,
+    messages_from_parts,
+    vision_encoder,
+)
+from mstar.model.multimodal_decoder import MediaIntake, MultimodalDecoderModel, PreparedMedia
 from mstar.model.submodule_base import ChunkingPolicy, NodeSubmodule
 
 logger = logging.getLogger(__name__)
@@ -84,6 +97,9 @@ _FP32_MODULES = (
     "*.experts.gate_bias", "*.experts.*_amax", "*.experts.*_denominator", "*.experts.ones",
 )
 _DRAFTER_FP32_MODULES = ("*.rnn_bias", "*.rope_inv_freq")
+_VISION_FP32_MODULES = ("*rotary.inv_freq",)
+_MAX_IMAGES_PER_STEP = 64
+VISION = vision_encoder()
 
 
 class Inkling2Model(MultimodalDecoderModel):
@@ -93,6 +109,7 @@ class Inkling2Model(MultimodalDecoderModel):
         "tokenizer_config.json",
         "tokenizer.json",
         "special_tokens_map.json",
+        "processor_config.json",
         # the unembedding's output precision (`Inkling2Config.from_hf`)
         "hf_quant_config.json",
     )
@@ -101,7 +118,7 @@ class Inkling2Model(MultimodalDecoderModel):
 
     def __init__(
         self, model_path_hf: str, cache_dir: str | None = None,
-        draft: dict[str, Any] | None = None, **kwargs: Any,
+        draft: dict[str, Any] | None = None, vision: bool = False, **kwargs: Any,
     ):
         super().__init__(model_path_hf, cache_dir)
         config = Inkling2Config.from_hf(self.local_dir)
@@ -116,6 +133,21 @@ class Inkling2Model(MultimodalDecoderModel):
         self._drafter = dspark_drafter(draft, self.local_dir, config)
         self._k = 0 if self._drafter is None else self._drafter.k
         self.set_draft_mode(draft)
+        if not isinstance(vision, bool):
+            raise ValueError("Inkling 2's vision setting must be a boolean")
+        if vision:
+            from mstar.model.inkling2.components.vision import Inkling2VisionConfig
+            from mstar.model.inkling2.processing import load_image_settings
+
+            raw = json.loads((Path(self.local_dir) / "config.json").read_text())
+            self.vision_config = Inkling2VisionConfig.from_hf(raw)
+            if self.vision_config.text_hidden_size != config.hidden_size:
+                raise ValueError(
+                    f"vision_config.text_hidden_size is {self.vision_config.text_hidden_size}, "
+                    f"and the text model's hidden size {config.hidden_size}"
+                )
+            self._image_settings = load_image_settings(self.local_dir, self.tokenizer, self.vision_config.tile)
+            self.media = (MediaIntake("image", VISION, IMAGE_SLOT_ID, self._image_intake),)
 
     # -----------------------------------------------------------------------
     # State
@@ -186,39 +218,67 @@ class Inkling2Model(MultimodalDecoderModel):
                     prefill_rewrites=True,
                 ),
             ])
+        if self.media:
+            v = self.vision_config
+            state.append(Array(
+                VISION_TOKENS, nodes={VISION.node}, layers=frozenset(range(v.num_layers)),
+                entry=KVEntry(heads=v.num_heads, head_dim=v.head_dim), max_len=0,
+                reads={VISION_ATTN: Read(mask=Block(), op=Attend(q_heads=v.num_heads))},
+            ))
         return state
 
     def kernel_settings(self) -> dict[str, dict[str, Any]]:
-        if not self._k:
-            return super().kernel_settings()
-        # the checkpoint's requests sample at temperature 1.0 with no filters (generation_config.json), so the
-        # lean unfiltered verify path serves them directly
-        return {DRAFT_RNN: {"max_slots_of": KV_CACHE}, SAMPLER: {"unfiltered_lean": True}}
+        settings: dict[str, dict[str, Any]] = {}
+        if self._k:
+            # the checkpoint's requests sample at temperature 1.0 with no filters (generation_config.json), so the
+            # lean unfiltered verify path serves them directly
+            settings[DRAFT_RNN] = {"max_slots_of": KV_CACHE}
+            settings[SAMPLER] = {"unfiltered_lean": True}
+        if self.media:
+            settings[VISION_ATTN] = {"max_segments_per_step": _MAX_IMAGES_PER_STEP}
+        return settings
 
     def get_chunking_policies(self) -> dict[str, tuple[ChunkingPolicy, ...]]:
-        """A prompt is cut into steps of at most `LLMSubmodule.MAX_BATCH_TOKENS` tokens; the convolution states and
-        the KV carry each row from one chunk to the next."""
+        """A prompt (text or image) is cut into steps of at most `LLMSubmodule.MAX_BATCH_TOKENS` tokens; the
+        convolution states and the KV carry each row from one chunk to the next."""
         from mstar.model.inkling2.submodules import LLMSubmodule
 
         budget = LLMSubmodule.MAX_BATCH_TOKENS
-        policies = [ChunkingPolicy(walks=(LLMSubmodule.PREFILL_WALK,), chunkable=True, max_batch_tokens=budget)]
+        walks = (LLMSubmodule.PREFILL_WALK, *media_walk_names(self.encoders))
+        policies = [ChunkingPolicy(walks=walks, chunkable=True, max_batch_tokens=budget)]
         if not self._k:
             policies.append(ChunkingPolicy(walks=(MIXED,), max_batch_tokens=budget))
         return {"LLM": tuple(policies)}
 
     def kv_labels(self) -> dict[str, dict[str, KVLabel]]:
-        # a prompt is keyed, and its replies extend the keys where nothing drafts: a verify step's entries past what
-        # it keeps are gone only at the next admit, so a drafting deployment's keys stop at the prompt, on both pools
+        # a prompt (text or images) is keyed, and its replies extend the keys where nothing drafts: a verify step's
+        # entries past what it keeps are gone only at the next admit, so a drafting deployment's keys stop at the
+        # prompt, on both pools
+        walks = (PREFILL_TEXT, *media_walk_names(self.encoders))
         label = KVLabel(growth=(("decode", "decode_loop"),),
-                        keys=PrefixKeys("text_inputs", (PREFILL_TEXT,), growth=not self._k))
+                        keys=PrefixKeys("text_inputs", walks, growth=not self._k))
         labels = {KV_CACHE: {"main": label}}
         if self._k:
             labels[DRAFT_KV] = {"main": label}
         return labels
 
     def kv_layout(self, layout: dict, length: int) -> dict:
-        # the base's, mirrored onto DRAFT_KV when drafting
-        out = super().kv_layout(layout, length)
+        # Text prompts use a single `ids` span; vision prompts interleave text `ids` spans with per-image `digest`
+        # spans so the prefix cache keys both text and images natively, mirrored onto DRAFT_KV when drafting.
+        present = media_encoders(self.encoders, layout)
+        if not present:
+            out = super().kv_layout(layout, length)
+        else:
+            walk, spans, end = media_walk_name(present), [], 0
+            for idx, (offset, tokens) in enumerate(zip(layout["offset"], layout["tokens"], strict=True)):
+                if offset > end:
+                    spans.append(Span("ids", walk, offset - end, offset - end, "text_inputs"))
+                spans.append(Span("digest", walk, tokens, tokens, ("image", idx)))
+                end = offset + tokens
+            if length > end:
+                spans.append(Span("ids", walk, length - end, length - end, "text_inputs"))
+            spans[1:] = [span._replace(opens_step=False) for span in spans[1:]]
+            out = {KV_CACHE: {"main": LabelLayout(spans=tuple(spans), growth=(("decode_loop", 1),))}}
         if self._k:
             out[DRAFT_KV] = out[KV_CACHE]
         return out
@@ -240,14 +300,49 @@ class Inkling2Model(MultimodalDecoderModel):
     def request_kwargs(self) -> frozenset[str]:
         return super().request_kwargs() | {"reasoning_effort", "chat_template_kwargs", *self.PREPROCESS_ONLY_KWARGS}
 
+    def load_image(self, filepath: str, device: str) -> TensorAndMetadata:
+        from mstar.model.inkling2.processing import on_checkerboard
+
+        # A transparent image is composited on the reference's checkerboard, not on white.
+        return TensorAndMetadata(read_image(filepath, rgb=True, composite=on_checkerboard).to(device))
+
+    def _image_intake(self, image: torch.Tensor, metadata: dict) -> PreparedMedia:
+        """One image's tiles, bf16 as the reference hands them to the tower, and a token per tile."""
+        from mstar.model.inkling2.processing import check_image_tokens, image_tiles
+
+        s = self._image_settings
+        height, width = image.shape[-2:]
+        if height <= 0 or width <= 0:
+            raise ValueError("Inkling 2 needs an image with positive height and width")
+        tile = int(s["tile"])
+        check_image_tokens(-(-height // tile) * -(-width // tile))
+        tiles, (rows, columns) = image_tiles(as_uint8_chw(image), tile, s["mean"], s["std"], s["rescale"])
+        return PreparedMedia({"pixel_values": tiles.to(torch.bfloat16)}, [rows * columns], [(1, rows, columns)])
+
     def _prompt_ids(self, parts: list[PromptPart], raw: dict[str, list[torch.Tensor]], **kwargs) -> torch.Tensor:
         """The chat's prompt (`prompt.InklingPrompt`): ``messages`` where the chat route sends them, else the
         prompt's parts as turns, with the tools, ``tool_choice``'s instruction and the thinking effort."""
         messages = kwargs.get("messages")
         if messages is not None and not isinstance(messages, list):
             raise ValueError("messages must be a list of chat messages")
+        images = raw.get("image", ())
+        if images:
+            from mstar.model.inkling2.processing import check_image_tokens
+
+            tile = int(self._image_settings["tile"])
+            slots = 0
+            for image in images:
+                if image.ndim != 3:
+                    raise ValueError("Inkling 2 expects an image of shape [C, H, W]")
+                h, w = image.shape[1:]
+                if h <= 0 or w <= 0:
+                    raise ValueError("Inkling 2 needs an image with positive height and width")
+                slots += -(-h // tile) * -(-w // tile)
+            check_image_tokens(slots)
         try:
-            ids = self.prompt.render(messages or messages_from_parts(parts), kwargs)
+            # One placeholder per image. media_intake expands each to its prepared grid's slots.
+            ids = self.prompt.render(messages or messages_from_parts(parts), kwargs,
+                                     image_grids=[(1, 1, 1)] * len(images))
         except RecursionError:
             # a value a client sent nested past Python's recursion: the client's to fix, as a 400
             raise ValueError("Inkling 2's prompt could not render the chat: a value nests too deeply") from None
@@ -258,8 +353,10 @@ class Inkling2Model(MultimodalDecoderModel):
     # -----------------------------------------------------------------------
 
     def get_node_precision(self, node_name: str) -> NodePrecision:
-        """bf16 weights, no autocast: each fp32 step is explicit in the layers, and `_FP32_MODULES` keep the
-        parameters the reference keeps in fp32."""
+        """bf16 weights, no autocast: each fp32 step is explicit in the layers. `_FP32_MODULES` keep the
+        parameters the reference keeps in fp32, and `_VISION_FP32_MODULES` the tower's rope frequencies."""
+        if node_name == VISION.node:
+            return NodePrecision(torch.bfloat16, fp32_modules=_VISION_FP32_MODULES, autocast=False)
         fp32 = _FP32_MODULES + (_DRAFTER_FP32_MODULES if getattr(self, "_drafter", None) is not None else ())
         return NodePrecision(torch.bfloat16, fp32_modules=fp32 if node_name == "LLM" else (),
                              autocast=False)
@@ -267,18 +364,30 @@ class Inkling2Model(MultimodalDecoderModel):
     def _create_submodule(
         self, node_name: str, device: str, precision: NodePrecision, tp_group,
     ) -> NodeSubmodule | None:
+        if tp_group is not None and tp_group.world_size > 1:
+            raise ValueError("Inkling 2 runs on one GPU: its nodes have no tensor-parallel layers yet")
+        if node_name in (VISION.node, "LLM"):
+            from mstar.model.inkling2.components.experts import check_device
+
+            check_device(device)  # before downloading or reading the checkpoint
+        if node_name == VISION.node and self.media:
+            from mstar.model.inkling2.components.vision import Inkling2VisionTower
+            from mstar.model.inkling2.submodules import VisionEncoderSubmodule
+            from mstar.model.inkling2.weight_loader import load_inkling2_vision_weights
+
+            v = self.vision_config
+            tower = self._build(lambda: Inkling2VisionTower(v, VISION_TOKENS), precision, device, "model")
+            load_inkling2_vision_weights(tower, self._resolve_weights(), device=device)
+            tower.requires_grad_(False).eval()
+            logger.info("Loaded Inkling 2 vision tower onto %s", device)
+            return VisionEncoderSubmodule(tower, v, self.encoder(VISION.node).output)
         if node_name != "LLM":
             return None
-        if tp_group is not None and tp_group.world_size > 1:
-            raise ValueError("Inkling 2 runs on one GPU: the LLM node has no tensor-parallel layers yet")
         from mstar.model.inkling2.components.language_model import Inkling2ForCausalLM
         from mstar.model.inkling2.submodules import LLMSubmodule
         from mstar.model.inkling2.weight_loader import detect_expert_formats, load_inkling2_weights
 
         c = self.config
-        from mstar.model.inkling2.components.experts import check_device
-
-        check_device(device)  # before downloading or reading the checkpoint
         weights_dir = self._resolve_weights()
         expert_formats = detect_expert_formats(weights_dir)
         model = self._build(lambda: Inkling2ForCausalLM(c, expert_formats=expert_formats), precision, device, "model")
@@ -293,7 +402,7 @@ class Inkling2Model(MultimodalDecoderModel):
             drafter = self._drafter.build(device=torch.device(device), precision=precision)
             self._drafter.load(drafter, device=torch.device(device), target=model)
             logger.info("Loaded Inkling 2 DSpark drafter (k=%d) onto %s", self._k, device)
-        return LLMSubmodule(model, self.config, drafter=drafter, asynchronous=self.asynchronous,
+        return LLMSubmodule(model, self.config, encoders=self.encoders, drafter=drafter, asynchronous=self.asynchronous,
                             fallback=self.verify_ahead_fallback)
 
 
