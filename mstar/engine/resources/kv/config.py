@@ -214,6 +214,19 @@ class PagedKVConfig(KVConfig):
         super().__post_init__()
         self.keep_window(None, ())
 
+    def select_draft_layout(self, device: torch.device, dtype: torch.dtype) -> None:
+        """Called by both builders, in either order. Only Blackwell needs K and V adjacent for draft blocks."""
+        if not self.draft_span or dtype != torch.bfloat16 or device.type != "cuda":
+            return
+        from mstar.platforms import current_platform
+
+        capability = current_platform.cuda_capability(device)
+        if capability is not None and capability[0] == 10:
+            from mstar.engine.resources.attn.rel_bias_vllm import decode_tile_fits
+
+            if decode_tile_fits(self.draft_span, self.num_qo_heads // self.num_kv_heads):
+                self.layout = KVLayout.INTERLEAVED
+
     def _check_sizes(self) -> None:
         check_sizes({"max_seq_len": self.max_seq_len, "max_num_pages": self.max_num_pages})
         check_sizes({"cpu_offload_pages": self.cpu_offload_pages, "lookahead": self.lookahead,

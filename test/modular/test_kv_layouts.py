@@ -8,8 +8,9 @@ are byte for byte the ``[:, 0]`` and ``[:, 1]`` every kernel took before `kv_pla
 import pytest
 import torch
 
+from mstar.engine.resources.attn.config import AttentionConfig, AttentionSpec, derive_kv_groups
 from mstar.engine.resources.kv.cache import KVCache, kv_planes
-from mstar.engine.resources.kv.config import KVLayout, PagedKVConfig
+from mstar.engine.resources.kv.config import KVLayout, KVSpec, PagedKVConfig
 from mstar.engine.resources.kv.format import PlainKV
 
 LAYOUTS = (KVLayout.NHD, KVLayout.INTERLEAVED)
@@ -108,3 +109,44 @@ def test_a_transfers_chunks_hold_a_token_ranges_keys_and_values(layout, device):
                 chunks = [_page(layout, ks, vs)]  # a whole page is one row
             assert len(rows) == len(chunks)
             assert all(torch.equal(row[layer], chunk) for row, chunk in zip(rows, chunks, strict=True))
+
+
+def _derive(
+    full_bias: bool, window_bias: bool, page_size: int | None = None, layout: KVLayout = KVLayout.NHD,
+) -> tuple[PagedKVConfig, list[str]]:
+    """Inkling 2's pool (8 full and 40 window layers of 8 KV heads of 128), its full and its window attention each
+    with a distance bias and sinks (the rel_bias backend) or without (FlashInfer)."""
+    cfg = PagedKVConfig(num_layers=48, num_kv_heads=8, head_dim=128, max_seq_len=1 << 20, page_size=page_size,
+                        layout=layout)
+    window = tuple(i for i in range(48) if i % 6 != 5)
+
+    def attn(key: str, bias: bool, **config) -> AttentionSpec:
+        heads = dict(position_bias=1024, sinks=True) if bias else {}
+        return AttentionSpec(resource_key=key, nodes={"LLM"}, config=AttentionConfig("kv", **config, **heads))
+
+    specs = {"kv": KVSpec(resource_key="kv", nodes={"LLM"}, config=cfg), "full": attn("full", full_bias),
+             "window": attn("window", window_bias, sliding_window=1024, layers=window)}
+    return cfg, derive_kv_groups("kv", cfg, specs)
+
+
+def test_a_pool_the_rel_bias_backend_reads_interleaves_its_keys_and_values():
+    """A pool the rel_bias backend reads takes `KVLayout.INTERLEAVED`, in pages vLLM's decode kernel loads whole:
+    Inkling 2's 640/128-token pages where another pool's are 320/64. A declared page_size whose pages straddle the
+    kernel's 128-key block is refused, as is a pool another backend reads too, or one declared interleaved that only
+    other backends read. A block-causal attention, which runs on FlashInfer alone, takes no bias or sinks."""
+    from mstar.engine.resources.attn.config import BlockCausalAttentionSpec
+
+    cfg, problems = _derive(True, True)
+    assert not problems and cfg.layout is KVLayout.INTERLEAVED
+    assert [group.page_size for group in cfg.groups] == [640, 128]
+    cfg, problems = _derive(False, False)
+    assert not problems and cfg.layout is KVLayout.NHD
+    assert [group.page_size for group in cfg.groups] == [320, 64]
+    _, problems = _derive(True, True, page_size=320)
+    assert any("320/64-token pages" in p and "128 keys at a time" in p for p in problems), problems
+    for bias, layout in ((False, KVLayout.INTERLEAVED), (True, KVLayout.NHD)):
+        _, problems = _derive(bias, False, layout=layout)
+        assert any("interleave keys and values" in p and "'window'" in p for p in problems), problems
+    with pytest.raises(ValueError, match="takes no position_bias or sinks"):
+        BlockCausalAttentionSpec(resource_key="block", nodes={"LLM"}, config=AttentionConfig("kv", sinks=True),
+                                 block_size=4)

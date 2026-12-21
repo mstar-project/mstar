@@ -51,21 +51,22 @@ def check_counts(messages, tools, max_items: int) -> None:
         raise ValueError(f"a chat takes at most {max_parts} content parts and past calls in all{why}; got {parts}")
 
 
-def template_messages(messages) -> list[dict]:
+def template_messages(messages, developer: str = "system") -> list[dict]:
     """The messages as the templates read them: no null fields (GLM-5.2's
-    template prints ``None``), ``developer`` turns as ``system``, and a call's
-    ``arguments`` checked. Arguments a client sends as a JSON string stay that
-    text: the prompt's renderer reads it (``multimodal.glm_messages``), the
-    same for both frontends."""
+    template prints ``None``), ``developer`` turns in the role ``developer``
+    names (GLM's templates have no such role; Inkling's prompt reads a
+    developer turn's tools), and a call's ``arguments`` checked. Arguments a
+    client sends as a JSON string stay that text: the prompt's renderer reads
+    it (``multimodal.glm_messages``), the same for both frontends."""
     out = []
     for m in messages:
         msg = m.model_dump() if hasattr(m, "model_dump") else dict(m)
         msg = {k: v for k, v in msg.items() if v is not None}
-        if msg.get("role") == "developer":
-            msg["role"] = "system"
-        if msg.get("role") not in ("system", "user", "assistant", "tool"):
+        if msg.get("role") not in ("system", "developer", "user", "assistant", "tool"):
             # the templates skip any other role: the model would answer without that turn
             raise ValueError(f"role {msg.get('role')!r} is not supported; use system, user, assistant or tool")
+        if msg["role"] == "developer":
+            msg["role"] = developer
         if msg.get("tool_calls"):
             msg["tool_calls"] = [_call_for_template(c) for c in msg["tool_calls"]]
         out.append(msg)

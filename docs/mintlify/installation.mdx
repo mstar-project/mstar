@@ -68,18 +68,21 @@ Two models depend on the Python version. Kokoro turns text into phonemes with a 
 
 ### Packages the extras can't install {#manual-installs}
 
-Four models need a package that their extra can't pull in. Install it after the extra:
+Five models need a package that their extra can't pull in. Install it after the extra:
 
 - [OmniVoice](/models/omnivoice#serve): `uv pip install "git+https://github.com/k2-fsa/OmniVoice.git"`
 - [Qwen3-TTS](/models/qwen3-tts#serve): `uv pip install --no-deps "qwen-tts==0.1.1"`
 - [LingBot-World](/models/lingbot-world#lingbot-install): FlashAttention, for `reference_numerics: true`
 - [Waypoint](/models/waypoint#waypoint-install): a pinned TAEHV decoder, and FlashAttention-4 if you want it
+- [Inkling 2](/models/inkling2#serve) on NVIDIA SM100 and SM103 (B200, B300): tml-fa4, see [below](#tml-fa4)
 
 BAGEL's vision encoder uses FlashAttention when it's installed and PyTorch's SDPA when it isn't. If FlashAttention won't install or import, see [FlashAttention](#flash-attention) below.
 
 ### FlashAttention-3 for verify steps {#flash-attn-3-verify-steps-sm90}
 
-A verify step checks drafted tokens in speculative decoding ([verify steps](/contributing/state-contract#verify-steps)). On an NVIDIA SM90 GPU, a verify step runs on FlashAttention-3's paged kernel when the `flash_attn_3` wheel is installed, and on FlashInfer when it isn't. No extra installs the wheel. `fa3-fwd`, which `.[cosmos3]` and `.[all]` install, is built without paged KV, so it can't run verify steps. This holds for a causal read and for a [`DraftBlock`](/contributing/state-contract#draft-block) read, whose hidden keys FlashInfer's host plan cuts first.
+A [verify step](/contributing/state-contract#verify-steps) checks drafted tokens in speculative decoding. On NVIDIA SM90, the FlashInfer backend uses FlashAttention-3's paged kernel for causal reads and [`DraftBlock` reads that hide keys](/contributing/state-contract#draft-block) when the `flash_attn_3` wheel is installed and the kernel fits. Otherwise it uses FlashInfer's paged kernels. No extra installs the wheel. `fa3-fwd`, which `.[cosmos3]` and `.[all]` install, is built without paged KV.
+
+A fixed block whose queries see the same keys and hide none needs no FlashAttention-3 wheel. With `verify_backend: auto`, captured blocks can use [vLLM's block kernel](/contributing/state-contract#draft-block) on NVIDIA GPUs, including SM100 and SM103.
 
 PyTorch's package index hosts the wheel, one build per CUDA version. Install the build for the CUDA version of your PyTorch (`torch.version.cuda`), not your driver's, because a build for another CUDA version fails to import. `--reinstall-package` replaces a build for another CUDA version that is already installed.
 
@@ -91,7 +94,33 @@ python -c "from flash_attn_3.flash_attn_interface import flash_attn_with_kvcache
 ```
 
 <Accordion title="When verify steps run on FlashInfer instead">
-FlashAttention-3 runs a pool's verify steps only when the verify span is at most 8 (7 draft tokens), the verify span times the GQA group (query heads per KV head on a rank) is at most 128, and the pool has no `sm_scale` and isn't context-parallel. Otherwise verify steps run on FlashInfer, and startup logs why, as a warning on Hopper. The attention resource's `verify_backend` key picks the kernel: `auto`, the default, as above, `flashinfer` always, or `fa3`, which fails at startup where it can't run.
+FlashAttention-3 requires a verify span of at most 8 (7 draft tokens). The span times the GQA group (query heads per KV head on a rank) must be at most 128. The read must have no sliding window or `sm_scale`, and the pool can't be context-parallel. When a causal read or a block hiding keys falls back to FlashInfer, startup logs why, as a warning on Hopper.
+
+The attention resource's `verify_backend` defaults to `auto`. Set it to `flashinfer` to keep verify steps on FlashInfer, including trtllm-gen where it fits. Set it to `fa3` to fail at startup if FlashAttention-3 can't run the read.
+</Accordion>
+
+### tml-fa4 for relative-bias prompt steps {#tml-fa4}
+
+Inkling 2's attention adds a learned bias per distance and a sink per query, which runs on M*'s `rel_bias` backend, on vLLM's kernels for Inkling 2. On an NVIDIA SM100 or SM103 GPU its prompt steps run on tml-fa4, the FlashAttention-4 fork that vLLM prefills Inkling 2 with; on other NVIDIA GPUs they run on vLLM's Triton kernel, as in vLLM. No extra installs tml-fa4, since it is not on PyPI. Install it at the commit vLLM builds:
+
+```bash
+uv pip install --no-deps "quack-kernels==0.6.5" \
+  "flash-attn-4-forward @ git+https://github.com/vllm-project/tml-fa4@2133206ae50288d266dd2b82edfc7cf0cca01006"
+python -c "from flash_attn.cute.interface import _flash_attn_fwd"
+```
+
+On those GPUs the server refuses to start without it. tml-fa4 installs as `flash_attn.cute`, as upstream FlashAttention-4 does for [Waypoint](/models/waypoint#waypoint-install), so one environment holds one of them.
+
+<Accordion title="Running prompt steps on the Triton kernel instead">
+The attention resource's `prefill_backend` key picks the kernel: `auto`, the default, as above, `triton` for vLLM's Triton kernel on any NVIDIA GPU, or `fa4`, which fails at startup where it can't run. Startup logs the kernel each attention's prompt steps run on. Set it on both of Inkling 2's attentions:
+
+```yaml
+resources:
+  attn_full:
+    prefill_backend: triton
+  attn_swa:
+    prefill_backend: triton
+```
 </Accordion>
 
 ## Build from source {#install-from-source}
