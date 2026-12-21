@@ -265,15 +265,16 @@ def test_dispatch_experts_fused_sanity_cuda():
 
 
 # ------------------------------------------------------------------
-# Skipped slots: ids >= num_experts (the EP sentinel)
+# Skipped slots: ids outside [0, num_experts) (EP sentinel and -1 pad)
 # ------------------------------------------------------------------
 
 
 def _ids_with_sentinels(num_tokens, top_k, num_experts, device, frac=0.5):
-    """Random int32 ids with about ``frac`` of slots set to the sentinel ``num_experts``."""
+    """Random int32 ids with about ``frac`` of slots set to ``num_experts`` or ``-1``."""
     ids = torch.randint(0, num_experts, (num_tokens, top_k), device=device, dtype=torch.int32)
-    skip = torch.rand(num_tokens, top_k, device=device) < frac
-    return torch.where(skip, torch.full_like(ids, num_experts), ids)
+    r = torch.rand(num_tokens, top_k, device=device)
+    ids = torch.where(r < frac / 2, torch.full_like(ids, num_experts), ids)
+    return torch.where((r >= frac / 2) & (r < frac), torch.full_like(ids, -1), ids)
 
 
 def _check_align(topk_ids, num_experts, block_size, sorted_ids, expert_ids, num_post_pad):
@@ -351,7 +352,7 @@ def test_fused_experts_skip_invalid(num_tokens, num_experts):
     w2 = torch.randn(num_experts, hidden, inter, device=device, dtype=dtype) * 0.05
     topk_weights, _ = _random_router_output(hidden_states, num_experts, top_k, norm_topk_prob=True)
     topk_ids = _ids_with_sentinels(num_tokens, top_k, num_experts, device)
-    skipped = topk_ids >= num_experts
+    skipped = (topk_ids < 0) | (topk_ids >= num_experts)
 
     partial = fused_experts(
         hidden_states, w1, w2, topk_weights, topk_ids, reduce_results=False, skip_invalid=True

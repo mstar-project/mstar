@@ -110,3 +110,42 @@ def test_chunked_encode_turns_the_crate_parallelism_on(monkeypatch):
     monkeypatch.setenv("MSTAR_TOKENIZE_PARALLEL", "0")
     encode_ids(_Tok(), text, chunk_chars=4096, max_chunks=8)
     assert os.environ["TOKENIZERS_PARALLELISM"] == "false"
+
+
+def test_fastokens_matches_tokenizers_and_falls_back_on_unsupported(caplog):
+    """fastokens gives identical ids to HuggingFace tokenizers for both encode_ids (special tokens active)
+    and encode_texts (special tokens split as plain text), and falls back once on unsupported models."""
+    import logging
+
+    pytest.importorskip("fastokens")
+    from tokenizers import Tokenizer, decoders, models, pre_tokenizers
+    from transformers import PreTrainedTokenizerFast
+
+    from mstar.utils.fast_tokenize import _FASTOKENS_CACHE, _fastokens_backend, encode_texts
+
+    bpe = Tokenizer(models.BPE(
+        vocab={"<|end|>": 0, "<": 1, "|": 2, "e": 3, "n": 4, "d": 5, ">": 6, "h": 7, "i": 8, "Ġ": 9},
+        merges=[],
+    ))
+    bpe.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    bpe.decoder = decoders.ByteLevel()
+    bpe.add_special_tokens(["<|end|>"])
+    hf_bpe = PreTrainedTokenizerFast(tokenizer_object=bpe)
+
+    assert _fastokens_backend(hf_bpe) is not None
+    sample = "<|end|>hi <|end|>"
+    assert encode_ids(hf_bpe, sample) == hf_bpe(sample, add_special_tokens=False).input_ids
+    hf_bpe.backend_tokenizer.encode_special_tokens = True
+    want_plain = [hf_bpe.backend_tokenizer.encode(sample, add_special_tokens=False).ids]
+    assert encode_texts(hf_bpe, [sample]) == want_plain
+    assert encode_ids(hf_bpe, sample) != want_plain[0]
+
+    wl = Tokenizer(models.WordLevel({"[UNK]": 0, "hi": 1}, unk_token="[UNK]"))
+    wl.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+    hf_wl = PreTrainedTokenizerFast(tokenizer_object=wl)
+    with caplog.at_level(logging.INFO, logger="mstar.utils.fast_tokenize"):
+        assert _fastokens_backend(hf_wl) is None
+        assert encode_ids(hf_wl, "hi") == [1]
+        assert encode_texts(hf_wl, ["hi"]) == [[1]]
+    assert len(caplog.records) == 1
+    assert _FASTOKENS_CACHE.get(hf_wl) is None

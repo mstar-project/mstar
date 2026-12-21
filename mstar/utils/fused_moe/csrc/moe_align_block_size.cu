@@ -9,8 +9,9 @@
 // needed.  Registered under the ``_mstar_moe_C`` op namespace so it never
 // collides with a real vLLM ``_moe_C`` in the same process.
 //
-// Local change: the small-batch kernel skips ids >= num_experts, as the
-// large-batch kernels already do, so every path treats them as skipped slots.
+// Local change: every kernel skips ids outside [0, num_experts): the EP sentinel
+// num_experts and the -1 of a padding token or a non-local slot (what vLLM's later
+// ignore_invalid_experts flag skips), so no id indexes outside the counts.
 //
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
@@ -60,7 +61,7 @@ __global__ void moe_align_block_size_kernel(
 
   for (size_t i = tid; i < numel; i += stride) {
     int expert_id = topk_ids[i];
-    if (expert_id >= num_experts) {
+    if (expert_id < 0 || expert_id >= num_experts) {
       continue;
     }
     int warp_idx = expert_id / experts_per_warp;
@@ -120,7 +121,7 @@ __global__ void count_and_sort_expert_tokens_kernel(
 
   for (size_t i = tid; i < numel; i += stride) {
     int32_t expert_id = topk_ids[i];
-    if (expert_id >= num_experts) {
+    if (expert_id < 0 || expert_id >= num_experts) {
       continue;
     }
     int32_t rank_post_pad = atomicAdd(&cumsum_buffer[expert_id], 1);
@@ -150,10 +151,10 @@ __global__ void moe_align_block_size_small_batch_expert_kernel(
     tokens_cnts[(threadIdx.x + 1) * num_experts + i] = 0;
   }
 
-  // Ids >= num_experts mark skipped slots (EP sentinel); never count them.
+  // Ids outside [0, num_experts) mark skipped slots; never count them.
   for (size_t i = tid; i < numel; i += stride) {
     int32_t expert_id = topk_ids[i];
-    if (expert_id >= num_experts) {
+    if (expert_id < 0 || expert_id >= num_experts) {
       continue;
     }
     ++tokens_cnts[(threadIdx.x + 1) * num_experts + expert_id];
@@ -200,7 +201,7 @@ __global__ void moe_align_block_size_small_batch_expert_kernel(
 
   for (size_t i = tid; i < numel; i += stride) {
     int32_t expert_id = topk_ids[i];
-    if (expert_id >= num_experts) {
+    if (expert_id < 0 || expert_id >= num_experts) {
       continue;
     }
     int32_t rank_post_pad =
@@ -234,7 +235,7 @@ __global__ void moe_align_block_size_single_block_kernel(
 
   for (size_t i = threadIdx.x; i < numel; i += blockDim.x) {
     int expert_id = topk_ids[i];
-    if (expert_id >= num_experts) {
+    if (expert_id < 0 || expert_id >= num_experts) {
       continue;
     }
     atomicAdd(&counts[expert_id], 1);
@@ -272,7 +273,7 @@ __global__ void moe_align_block_size_single_block_kernel(
 
   for (size_t i = threadIdx.x; i < numel; i += blockDim.x) {
     int expert_id = topk_ids[i];
-    if (expert_id >= num_experts) {
+    if (expert_id < 0 || expert_id >= num_experts) {
       continue;
     }
     int32_t rank_post_pad = atomicAdd(&offsets[expert_id], 1);
