@@ -570,14 +570,17 @@ class _Matrix:
 
 
 class _Workspace:
-    """FlashInfer's workspace as the backend builds it, one token of ``max_bytes``: its two-shot
-    buffer holds ``tp_size`` times that, so it takes messages past the cap."""
+    """FlashInfer's MNNVL workspace: pads ``max_tokens`` up to a multiple of ``tp_size``,
+    so sizing with ``max_tokens = tp_size`` holds ``max_bytes`` without over-allocating."""
 
-    def __init__(self, max_bytes):
-        self.max_bytes = max_bytes
+    def __init__(self, max_tokens, hidden, dtype):
+        self.max_tokens = max_tokens
+        self.hidden = hidden
+        self.dtype = dtype
 
     def is_buffer_size_sufficient(self, tp_size, num_tokens, hidden_dim, dtype):
-        fits = num_tokens * hidden_dim * dtype.itemsize <= tp_size * self.max_bytes
+        padded = -(-self.max_tokens // tp_size) * tp_size
+        fits = num_tokens * hidden_dim * dtype.itemsize <= padded * self.hidden * self.dtype.itemsize
         if not fits:  # as FlashInfer's check does, for each message it turns away
             logging.getLogger("flashinfer").warning("Workspace is insufficient for problem size.")
         return fits
@@ -593,9 +596,10 @@ def flashinfer(monkeypatch, fake_cuda):
 
     def create_workspace(group, max_tokens, hidden, dtype):
         assert max_tokens == group.world_size
+        assert hidden * dtype.itemsize % 16 == 0
         nbytes = max_tokens * hidden * dtype.itemsize
         built.append((group.cpu_group, nbytes))
-        ar_fusion._WORKSPACES.append(_Workspace(nbytes))
+        ar_fusion._WORKSPACES.append(_Workspace(max_tokens, hidden, dtype))
         return len(ar_fusion._WORKSPACES) - 1
 
     monkeypatch.setattr(ar_fusion, "_WORKSPACES", [])

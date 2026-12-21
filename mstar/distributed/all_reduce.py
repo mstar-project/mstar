@@ -229,7 +229,8 @@ class FlashInferAllReduce(AllReduce):
         self.world_size = group.world_size
         self.max_bytes = max_bytes
         max_tokens = group.world_size
-        hidden = -(-max_bytes // (2 * max_tokens))
+        # 16-byte row alignment (8 bf16 elements) for FlashInfer's vectorized MNNVL loads
+        hidden = -(-max_bytes // (16 * max_tokens)) * 8
         self.ws_id = create_workspace(
             group, max_tokens, hidden, torch.bfloat16,
         )

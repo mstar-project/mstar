@@ -243,6 +243,29 @@ def test_build_preserves_held_torch_lock(ext_root, monkeypatch):
         extension.load()
 
 
+def test_unheld_filelock_left_by_finished_build_survives_next_load(ext_root, monkeypatch):
+    """PyTorch 2.14's FileLock leaves an unheld ``lock`` file behind after a build finishes;
+    the next load must leave it untouched instead of unlinking it."""
+    major_minor = tuple(int(p) for p in torch.__version__.split(".")[:2])
+    if major_minor < (2, 14):
+        pytest.skip(f"PyTorch {torch.__version__} predates FileLock")
+    assert not build._torch_uses_file_baton()
+    extension = _extension(ext_root)
+    lock = extension.build_dir() / "lock"
+    lock.touch()
+    inode = lock.stat().st_ino
+
+    def load(**kwargs):
+        assert not (lock.parent / "mstar_build.lock").exists()
+        assert lock.exists()
+        assert lock.stat().st_ino == inode
+        return "module"
+
+    monkeypatch.setattr(cpp_extension, "load", load)
+    assert extension.load() == "module"
+    assert lock.exists() and lock.stat().st_ino == inode
+
+
 @pytest.mark.skipif(FileBaton is None, reason="torch.utils.file_baton removed")
 def test_build_removes_abandoned_baton_under_flock(ext_root, monkeypatch):
     events = []
