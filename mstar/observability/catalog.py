@@ -186,6 +186,13 @@ SPEC_VERIFY_ROWS = Family(
     "Rows of the node's verify steps, one a request a step.",
     ("component",),
 )
+SPEC_ACCEPTED_PER_POSITION = Family(
+    "mstar_spec_accepted_per_position_total", COUNTER,
+    "Verify rows whose draft at ``position`` (0 for the first draft, up to k - 1) was accepted, so every draft "
+    "before it was too, before a stop or the budget cut a run. Over mstar_spec_verify_rows_total, the acceptance "
+    "rate at each position; summed over positions, mstar_spec_accepted_tokens_total.",
+    ("component", "position"),
+)
 
 #: ``src`` / ``dst`` of a tensor edge into or out of the graph: the data
 #: worker (a thread of the API server) sends the request's inputs and reads
@@ -228,7 +235,7 @@ WORKER_FAMILIES: dict[str, Family] = {
         KV_PREEMPTED_AGAIN, KV_RETURNS_PREEMPTED, KV_TAKE_BACKS, KV_TAKE_BACK_WAITS, KV_REBUILD_CACHED_PAGES,
         COMPONENT_PENDING_STEPS,
         REBUILD_HOST_BYTES_USED, REBUILD_HOST_BYTES_TOTAL,
-        SPEC_DRAFT_TOKENS, SPEC_ACCEPTED_TOKENS, SPEC_VERIFY_ROWS,
+        SPEC_DRAFT_TOKENS, SPEC_ACCEPTED_TOKENS, SPEC_VERIFY_ROWS, SPEC_ACCEPTED_PER_POSITION,
         TRANSFER_BYTES, TRANSFERS, TRANSFER_SECONDS,
     )
 }

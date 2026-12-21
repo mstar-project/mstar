@@ -207,6 +207,7 @@ class SpanCursor:
     done: int = 0
     consumed: int = 0
     probed: int | None = None
+    custom_positions: bool = False
 
     def next_step(self, walk: str) -> tuple[PrefixSpan, ...]:
         """The spans from ``done`` on that one step of ``walk`` writes (`step_end`), none when the next span
@@ -304,9 +305,6 @@ class CacheStream:
     # addressing into these pages, so an offload in that window must not claim
     # them. read by `_claim_for_offload`
     step_in_flight: bool = False
-    # its prefix lookup is in `KVManager.prefix_tokens`, so a re-probe after a
-    # miss (a refused admit prepares the step again) is not counted twice
-    prefix_counted: bool = False
     footprint: int | None = None
     span_cursor: SpanCursor | None = None
     # The first group's pages taken from the index while not evictable, because another request held the page or
@@ -759,9 +757,6 @@ class KVManager(AttentionResource):
         )
         self._prefix_root: bytes | None = None
         self._index: PrefixIndex | None = None
-        # node -> (prompt tokens looked up in the index, tokens it held), one
-        # lookup per request stream; read by the worker's metrics
-        self.prefix_tokens: dict[str, tuple[int, int]] = {}
         # node -> pages a dropped request's rebuild found in the index; read by the worker's metrics
         self.rebuild_pages: dict[str, int] = {}
         # label -> the walks its keys describe; a label not here is not gated
@@ -1047,7 +1042,11 @@ class KVManager(AttentionResource):
         The first probe takes one lease for the whole layout, and each walk's
         probe answers its own share of it. A probe is repeated whenever a step
         is prepared again, so it answers the same every time it is asked and
-        takes one reference however often that is.
+        takes one reference however often that is. A keyed stream the index
+        holds nothing of answers 0 tokens, not None, as does one whose layout
+        no longer describes the walk: the runner takes the smallest answer,
+        and another pool on the node that holds the prompt would otherwise
+        have the step skip tokens this one never kept.
         """
         with self._lock:
             label = self._keyed_label(rid, node_name, graph_walk)
@@ -1060,13 +1059,14 @@ class KVManager(AttentionResource):
                 return None
             step = cursor.next_step(graph_walk)
             self._check_positions(step, chain.spans[cursor.done], graph_walk, inputs)
+            cursor.custom_positions = inputs.custom_pos_ids is not None
             if sum(span.length for span in step) != inputs.input_seq_len:
                 self._drop_layout(rid, label, stream, (
                     f"{graph_walk} writes {inputs.input_seq_len} slots where its "
                     f"layout's span {cursor.done} has {chain.spans[cursor.done].walk} "
                     f"write {sum(span.length for span in step)}"
                 ))
-                return None
+                return self._answer(label, cursor, step, 0)
             if stream.converted:
                 return self._answer(label, cursor, step, stream.stored_len)
             if stream.lease is not None:
@@ -1080,9 +1080,7 @@ class KVManager(AttentionResource):
         if not self._lease(rid, node_name, label, stream, chain):
             return None
         with self._lock:
-            if stream.lease is None:
-                return None
-            return self._answer(label, cursor, step, self._leased(rid, stream))
+            return self._answer(label, cursor, step, 0 if stream.lease is None else self._leased(rid, stream))
 
     def _lease(self, rid: str, node_name: str, label: str, stream: CacheStream, chain: PrefixChain) -> bool:
         """Lease what the index holds of the stream's prompt, unless the stream holds a lease already.
@@ -1126,11 +1124,6 @@ class KVManager(AttentionResource):
                             self._release(rid, stream, cached, windows=())
                         else:
                             image_page, copy_page, held = cached[0], own[0], end
-                if not stream.prefix_counted:
-                    stream.prefix_counted = True
-                    # one assignment, so a reader on another thread never sees half of it
-                    queried, hit = self.prefix_tokens.get(node_name, (0, 0))
-                    self.prefix_tokens[node_name] = (queried + total, hit + held)
                 if rid in self._dropped:
                     self.rebuild_pages[node_name] = self.rebuild_pages.get(node_name, 0) + len(matched[0])
                 if held:
@@ -1520,11 +1513,12 @@ class KVManager(AttentionResource):
         length = sum(span.length for span in step)
         tokens = min(max(present - cursor.consumed, 0), length)
         position = sum(earlier.advance for earlier in cursor.spans[:cursor.done])
-        if len(step) == 1 and step[0].digest is None:
-            position += tokens
-        elif tokens == length:
-            # A partly held item doesn't move the position. Its walk still runs and advances it.
+        if tokens == length:
             position += sum(span.advance for span in step)
+        elif not cursor.custom_positions and all(span.length == span.advance for span in step):
+            # Counter-positioned step (no custom_pos_ids) whose spans each advance one position per slot:
+            # a partial hit moves the counter by the held tokens, even across digest spans.
+            position += tokens
         cursor.probed = cursor.done
         return CachedPrefix(label, tokens, position)
 

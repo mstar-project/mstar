@@ -529,3 +529,48 @@ def test_a_prompt_prefilled_beside_a_decode_is_matched_by_its_repeat():
     assert node.walk(TEXT_WALK, len(prompt)) == 2 * PAGE_SIZE, (
         "a prompt prefilled in a step of a combined walk filed no pages, so its repeat recomputed it"
     )
+
+
+def test_partial_hit_in_counter_positioned_multi_span_step_advances_position_only_without_custom_pos_ids():
+    """A multi-span step (text + image digest + text) advancing one position per slot moves the counter on a partial
+    hit when it uses the counter (custom_pos_ids is None), and leaves it at 0 when the step places custom positions
+    (such as Qwen3-Omni audio)."""
+    from mstar.engine.resources.base import CachedPrefix
+
+    spans = (
+        PrefixSpan(10, 10, IMAGE_WALK),
+        PrefixSpan(20, 20, IMAGE_WALK, digest=DIGEST, opens_step=False),
+        PrefixSpan(10, 10, IMAGE_WALK, opens_step=False),
+    )
+    cursor = SpanCursor(spans)
+    step = cursor.next_step(IMAGE_WALK)
+    assert KVManager._answer("main", cursor, step, 16) == CachedPrefix("main", 16, 16)
+    cursor.custom_positions = True
+    assert KVManager._answer("main", cursor, step, 16) == CachedPrefix("main", 16, 0)
+
+
+def test_page_layout_slices_whole_step_text_tensor_across_multi_span_digest_layout():
+    """When a multi-span step (ids + digest + ids) shares one whole-step text_inputs tensor, _page_layout slices each
+    ids span at its step offset and yields identical page ids and items to per-span tensors."""
+    from mstar.api_server.data_worker import PreprocessWorkerThread
+    from mstar.model.base import PrefixKeys, Span
+
+    worker = PreprocessWorkerThread.__new__(PreprocessWorkerThread)
+    pk = PrefixKeys("text_inputs", (IMAGE_WALK,))
+    head, tail = [1, 2, 3, 4], [5, 6, 7, 8, 9, 10]
+    whole = torch.tensor(head + [999] * 6 + tail, dtype=torch.long)
+    layout = (
+        Span("ids", IMAGE_WALK, len(head), len(head), "text_inputs"),
+        Span("digest", IMAGE_WALK, 6, 6, ("image", 0), opens_step=False),
+        Span("ids", IMAGE_WALK, len(tail), len(tail), "text_inputs", opens_step=False),
+    )
+    digests = [None, DIGEST, None]
+    pages, items = worker._page_layout(pk, layout, digests, {"text_inputs": [whole]}, page_size=8)
+    split_pages, split_items = worker._page_layout(
+        pk, layout, digests,
+        {"text_inputs": [torch.tensor(head, dtype=torch.long), torch.tensor(tail, dtype=torch.long)]},
+        page_size=8,
+    )
+    assert pages == split_pages and items == split_items
+    assert pages == [head, tail]
+    assert 0 in items and 1 in items

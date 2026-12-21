@@ -47,7 +47,7 @@ from mstar.communication.tensors import (
     create_tensor_communication_manager,
 )
 from mstar.distributed.base import node_group_axis_sizes
-from mstar.engine.resources.kv.config import KVSpec, prefix_caches_by_rank
+from mstar.engine.resources.kv.config import KVSpec, prefix_caches_by_rank, step_end
 from mstar.engine.resources.kv.keys import PageItem, chain, end_key, fingerprint, page_items, variant_root
 from mstar.engine.resources.lora.config import LORA_ADAPTER_KWARG, LORA_DIGEST_KWARG
 from mstar.engine.resources.position.config import MAX_POSITION_KWARG
@@ -1584,34 +1584,52 @@ class PreprocessWorkerThread:
         total = sum(span.length for span in layout)
         pages: list[list[int]] = [[] for _ in range(-(-total // page_size))]
         at = 0
-        for span in layout:
-            if span.kind not in ("ids", "digest"):
-                raise ValueError(f"a span of kind {span.kind!r}")
-            if span.walk not in walks:
-                raise ValueError(
-                    f"a {span.kind} span names walk {span.walk!r}, which the "
-                    f"label's keys do not name; they name {sorted(walks)}"
-                )
-            touched = range(at // page_size, -(-(at + span.length) // page_size))
-            if span.kind == "ids":
-                entry = entries.get(span.source, 0)
-                entries[span.source] = entry + 1
-                if entry >= len(tensors.get(span.source, ())):
-                    raise ValueError(f"ids span {entry} of {span.source!r} has no entry to key")
-                ids = tensors[span.source][entry].flatten().tolist()
-                if not len(ids) == span.length == span.advance:
+        i = 0
+        while i < len(layout):
+            end = step_end(layout, i)
+            step = layout[i:end]
+            step_start = at
+            step_length = sum(span.length for span in step)
+            shared_ids: dict[str, list[int]] = {}
+            for span in step:
+                if span.kind not in ("ids", "digest"):
+                    raise ValueError(f"a span of kind {span.kind!r}")
+                if span.walk not in walks:
                     raise ValueError(
-                        f"an ids span of length {span.length} and advance "
-                        f"{span.advance} over {len(ids)} ids of {span.source!r}; "
-                        "an ids span fills one slot and one position per id"
+                        f"a {span.kind} span names walk {span.walk!r}, which the "
+                        f"label's keys do not name; they name {sorted(walks)}"
                     )
-                for page in touched:
-                    first = max(at, page * page_size)
-                    last = min(at + span.length, (page + 1) * page_size)
-                    pages[page].extend(ids[first - at:last - at])
-            elif span.length <= 0:
-                raise ValueError("a zero-length digest span has no slot, so no page to fold into")
-            at += span.length
+                touched = range(at // page_size, -(-(at + span.length) // page_size))
+                if span.kind == "ids":
+                    if span.source in shared_ids:
+                        ids = shared_ids[span.source][at - step_start : at - step_start + span.length]
+                    else:
+                        entry = entries.get(span.source, 0)
+                        entries[span.source] = entry + 1
+                        if entry >= len(tensors.get(span.source, ())):
+                            raise ValueError(f"ids span {entry} of {span.source!r} has no entry to key")
+                        raw = tensors[span.source][entry].flatten().tolist()
+                        if len(step) > 1 and len(raw) == step_length and span.length < step_length:
+                            # One tensor holds the whole multi-span step (e.g. text + image slots);
+                            # slice each ids span at its offset in the step.
+                            shared_ids[span.source] = raw
+                            ids = raw[at - step_start : at - step_start + span.length]
+                        else:
+                            ids = raw
+                    if not len(ids) == span.length == span.advance:
+                        raise ValueError(
+                            f"an ids span of length {span.length} and advance "
+                            f"{span.advance} over {len(ids)} ids of {span.source!r}; "
+                            "an ids span fills one slot and one position per id"
+                        )
+                    for page in touched:
+                        first = max(at, page * page_size)
+                        last = min(at + span.length, (page + 1) * page_size)
+                        pages[page].extend(ids[first - at:last - at])
+                elif span.length <= 0:
+                    raise ValueError("a zero-length digest span has no slot, so no page to fold into")
+                at += span.length
+            i = end
         return pages, page_items(zip((span.length for span in layout), digests, strict=True), page_size)
 
     def _digest(

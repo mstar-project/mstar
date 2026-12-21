@@ -1028,6 +1028,11 @@ class Engine:
         """Node -> the token cut of its verify walk (`TokenStop.verify_walk`)."""
         return MappingProxyType(self._verify_cuts)
 
+    def prefix_tokens(self) -> Mapping[str, tuple[int, int]]:
+        """Node -> (tokens of its keyed walks looked up, tokens the agreed prefix skipped), cumulative
+        (`StepRunner.apply_cached_prefix`)."""
+        return MappingProxyType(self._runner.prefix_tokens)
+
     def spec_counts(self) -> Mapping[str, SpecCounts]:
         """Node -> its verifying sampler's acceptance counts (`SamplerHandle.spec`), whether the engine's token cut or
         the node itself cuts its verify rows."""
@@ -3412,6 +3417,13 @@ class Engine:
         )
         self._check_chunk_alignment()
 
+    def configure_chunking(self, model: "Model", model_config: Mapping[str, Any]) -> frozenset[str]:
+        """`ChunkingManagement.configure` on this engine's nodes, once the caches are open
+        (`_check_chunk_alignment`). Returns the nodes it runs whole under SP."""
+        off = self._chunking.configure(model, model_config)
+        self._check_chunk_alignment()
+        return off
+
     def _check_chunk_alignment(self) -> None:
         """Refuse a budget under its node's `chunk_alignment`, and warn under three of
         them: a cut chunk is a whole number of alignments, so every cut would run past
@@ -3445,6 +3457,16 @@ class Engine:
             align = math.lcm(1, *(r.chunk_alignment for r in mgmt.resources.values())) if mgmt else 1
             self._chunk_alignment[node_name] = align
         return align
+
+    def aligns_chunks(self, node_name: str, rid: str) -> bool:
+        """Whether ``rid``'s cut chunks on ``node_name`` take its `chunk_alignment`: not where
+        no resource that declares one keeps the request's state at a chunk end, as for a
+        request the prefix cache doesn't key (`Resource.aligns_chunks`). Asked after the
+        row's prefix probe."""
+        mgmt = self._submodules.get(node_name)
+        return mgmt is not None and any(
+            r.chunk_alignment > 1 and r.aligns_chunks(rid) for r in mgmt.resources.values()
+        )
 
     def set_chunking_policies(
         self, policies: Mapping[tuple[str, str], ChunkingPolicy],

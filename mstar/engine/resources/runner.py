@@ -149,6 +149,11 @@ class StepRunner:
         self._staged: tuple | None = None
         # (step key, ready, step) of the last pre_admit whose stage is still up
         self._pre_admitted: tuple | None = None
+        # node -> (tokens of the keyed walks given a prefix, tokens that prefix skipped), cumulative: what
+        # `mstar_prefix_cache_{query,hit}_tokens_total` count (`apply_cached_prefix`)
+        self.prefix_tokens: dict[str, tuple[int, int]] = {}
+        # rid -> node -> the walk and prefix last counted there, so a step prepared again is not counted twice
+        self._prefix_counted: dict[str, dict[str, tuple]] = {}
 
     def resolve_cached_prefix(
         self, rid: str, node_name: str, graph_walk: str, inputs,
@@ -183,11 +188,26 @@ class StepRunner:
         self, rid: str, node_name: str, graph_walk: str,
         inputs, prefix: CachedPrefix | None,
     ) -> None:
-        """Give every resource the agreed prefix, with the untrimmed inputs."""
+        """Give every resource the agreed prefix, with the untrimmed inputs.
+
+        The node counts the walk's tokens as looked up and the prefix's as
+        skipped, once: the agreed prefix is what the step skips, after every
+        cap and a first chunk's decline. A scheduler's measure only resolves,
+        and a step prepared again applies the same prefix to the same walk.
+        """
         for key in self._sweep(self._node_order, self._order, node_name):
             self._resources[key].apply_cached_prefix(
                 rid, node_name, graph_walk, inputs, prefix,
             )
+        if prefix is None:
+            return
+        counted = self._prefix_counted.setdefault(rid, {})
+        walk = (graph_walk, inputs.input_seq_len, prefix)
+        if counted.get(node_name) != walk:
+            counted[node_name] = walk
+            queried, hit = self.prefix_tokens.get(node_name, (0, 0))
+            # one assignment, so a reader on another thread never sees half of it
+            self.prefix_tokens[node_name] = (queried + inputs.input_seq_len, hit + prefix.tokens)
 
     def lease_cached_prefix(
         self, rid: str, node_name: str, graph_walk: str,
@@ -389,6 +409,7 @@ class StepRunner:
             self._resources[key].ingest_capture_row(rid)
 
     def remove_request(self, rid: str) -> None:
+        self._prefix_counted.pop(rid, None)
         self._admission.remove_request(rid)
         for key in self._order:
             self._resources[key].remove_request(rid)
