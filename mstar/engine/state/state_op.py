@@ -149,14 +149,15 @@ def _call(op: StateOp, args: Sequence[Any], keep: bool | None) -> Any:
 
 def _steps_apart(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     """How many steps of their one-byte float dtype separate each pair in ``a`` and ``b``: 0 for equal values, 1 for
-    neighbors."""
+    neighbors, and 256 when either isn't finite, since e4m3fn's NaN is the code next to 448."""
 
     def rank(x: torch.Tensor) -> torch.Tensor:
         # a sign bit over a magnitude, so a negative value's rank counts down from zero
         code = x.view(torch.uint8).to(torch.int16)
         return torch.where(code >= 128, 128 - code, code)
 
-    return (rank(a) - rank(b)).abs()
+    finite = a.float().isfinite() & b.float().isfinite()
+    return torch.where(finite, (rank(a) - rank(b)).abs(), 256)
 
 
 def _check_only_slots_changed(
