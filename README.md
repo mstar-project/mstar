@@ -119,7 +119,7 @@ _Note_: The **first request(s) on a fresh environment can be slow** — often te
 | [Command A+](https://huggingface.co/CohereLabs/command-a-plus-05-2026-bf16) *(Experimental)* | Vision-language model | text, image → text (218B MoE, 25B active) | `/generate` |
 | [Phi-4-multimodal](https://huggingface.co/microsoft/Phi-4-multimodal-instruct) *(Beta)* | Multimodal LM | text, image, audio → text | `/v1/chat/completions`, `/generate` |
 | [MiniCPM-o 4.5](https://huggingface.co/openbmb/MiniCPM-o-4_5) *(Beta)* | Omni | text, image, audio → text, speech (half-duplex) | `/generate` |
-| [Kumo-Labs TLP](https://huggingface.co/nvidia/Kumo-Labs-Tabular-Language-Predictor) *(Experimental)* | Multimodal tabular LLM | text, table → text (classification, up to 8 classes; single-row or whole-table) | `/generate` |
+| [Kumo-Labs TLP](https://huggingface.co/nvidia/Kumo-Labs-Tabular-Language-Predictor) *(Experimental)* | Multimodal tabular LLM | text, table → text (classification, single-row or whole-table) | `/generate` |
 | [GLM-5.2](https://huggingface.co/zai-org/GLM-5.2-FP8) / [GLM-5.3-Flash](https://huggingface.co/zai-org/GLM-5.3-Flash) | Language model | text → text (fp8 MoE, TP8, MTP drafting); GLM-5.3-Flash also text, image, video → text on `/generate` (TP2 on 288 GB GPUs) | `/v1/chat/completions`, `/generate` |
 | [Ripple-65B Preview](https://huggingface.co/ricursiveAI/Ripple-65B-Preview) *(Experimental)* | Language model | text → text (sliding-window and NoPE attention layers 4:1) | `/v1/chat/completions`, `/generate` |
 | [Nemotron VoiceChat](https://huggingface.co/nvidia/NVIDIA-NemotronLabs-VoiceChat-11B) *(Beta)* | Full-duplex speech LM | speech → text, speech (streamed) | `/generate` |
