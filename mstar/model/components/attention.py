@@ -165,11 +165,9 @@ class Attention(nn.Module):
         resources'. See ``NodeSubmodule.bind_node_state``."""
         self.state = handles.get(self._kv_key)
 
-    def _attend_state(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    def _rotate_state(self, q: torch.Tensor, k: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         # The declared `Rope` picks the kernel here, so this layer's ``rope_*`` arguments have no effect on this path.
-        if self._pos_key is not None:
-            q, k = rope(self.state, q, k)
-        return add_read(self.state, self.layer, q, k=k, v=v)
+        return (q, k) if self._pos_key is None else rope(self.state, q, k)
 
     def _apply_rope(
         self,
@@ -202,7 +200,11 @@ class Attention(nn.Module):
         q, k, v = self._project_qkv(hidden_states)
         q, k = self._apply_qk_norm(q, k)
         if self.state is not None:
-            attn_output = self._attend_state(q, k, v)
+            # Call `add_read` directly in `forward` rather than in a helper: its graph break compiles any helper around
+            # it as a frame of its own, whose inputs q and k are views of one projection, and rotating those aliased
+            # inputs in place fails Inductor's `assert_size_stride` at boot.
+            q, k = self._rotate_state(q, k)
+            attn_output = add_read(self.state, self.layer, q, k=k, v=v)
         else:
             q, k = self._apply_rope(q, k, self.attend.label)
             attn_output = self.attend(q, k, v)

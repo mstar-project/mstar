@@ -5,8 +5,8 @@ Declarations are values: mappings are read-only, sets are frozensets, and everyt
 A node may also keep a session store: values one request leaves for a later request that names the same session. It is
 keyed by the client's session id, held in the node's process, bounded by count and by idle time, and an entry is pinned
 while a request uses it. Nothing else outlives a request. A lost entry is refused once, at the resuming request's first
-step, and a request that names a session is refused at submission when the node runs more than one replica
-(`Model.session_node`).
+step, and a request naming a session (`Model.session_affinity`) routes deterministically within the node's routing unit
+and is refused when that node spans more than one distinct routing unit.
 """
 
 from collections.abc import Iterator, Mapping

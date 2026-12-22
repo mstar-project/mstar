@@ -290,6 +290,8 @@ class SubmoduleManagement:
     # the keys of the node's resources that can run lean (`Resource.lean_capture`),
     # in declaration order
     lean_keys: tuple[str, ...] = field(init=False, default=())
+    # Only resources with a per-step replay restriction need a call on the lease path.
+    replay_checks: tuple[Resource, ...] = field(init=False, repr=False)
     # a lean set -> the twins a step of it tries (`lean_candidates`)
     _lean_candidates: dict[frozenset[str], tuple[frozenset[str], ...]] = field(
         init=False, default_factory=dict, repr=False,
@@ -297,6 +299,10 @@ class SubmoduleManagement:
 
     def __post_init__(self):
         self.lean_keys = tuple(key for key, res in self.resources.items() if res.lean_capture)
+        self.replay_checks = tuple(
+            res for res in self.resources.values()
+            if getattr(type(res), "can_replay_step", Resource.can_replay_step) is not Resource.can_replay_step
+        )
         self._slots = SlotRotation()
         # Two hazards want a second slot, both of them the host running ahead of
         # the GPU: pre-plan needs plan(N+1) to write buffers replay(N) isn't
@@ -3608,6 +3614,9 @@ class Engine:
         cg_runner = submodule_mgmt.accelerator_graph_runner
         if cg_runner is None:
             return None
+        for resource in submodule_mgmt.replay_checks:
+            if not resource.can_replay_step(ctx.graph_walk, batch.inputs):
+                return None
         # Which of the walk's captures this batch belongs to. The engine can't
         # derive it — what separates two captures of one walk is the model's
         # business (bagel: guidance on/off) — and the lease is taken before the
