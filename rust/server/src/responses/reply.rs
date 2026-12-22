@@ -191,7 +191,7 @@ impl ResponseReply {
                 }
             }
             // `passed` takes it before any writer
-            Event::Delta(Delta::Dropped(_)) => {}
+            Event::Delta(Delta::Dropped(_) | Delta::Pending(_)) => {}
             // the agent routes serve text models only (GLM), which send no media
             Event::Media { .. } => {}
         }

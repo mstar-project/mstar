@@ -26,6 +26,7 @@ RUNTIME_MODULES = (
     "mstar.api_server.openai.realtime_vad",
     "mstar.api_server.openai.token_counting",
     "mstar.api_server.openai.audio_windows",
+    "mstar.api_server.openai.transcription_driver",
     "mstar.api_server.openai.voices",
     "mstar.api_server.openai.realtime_events",
     "mstar.api_server.openai._util",
