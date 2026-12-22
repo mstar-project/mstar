@@ -453,6 +453,31 @@ def test_submodule_split_inputs_and_encoder_batching():
     seq_info = sub.get_input_sequence_len(PREDICT_ENCODED, None, {"text_inputs": [ids[:3], ids[3:]]})
     assert seq_info is not None and seq_info.seq_len == len(ids)
 
+    # preprocess splices per-row verdicts into one [total_tokens, H] inputs_embeds tensor.
+    pre = sub.preprocess(PREDICT_ENCODED, None, [inp])
+    assert list(pre.keys()) == ["inputs_embeds"]
+    assert tuple(pre["inputs_embeds"].shape) == (len(ids), cfg.hidden_size)
+    torch.testing.assert_close(pre["inputs_embeds"][3 : 3 + cfg.num_views], verdicts)
+
+    # Prefill CUDA graph capture configs: enabled by default, honors enable_encoder / prefill_graphs / batch cap.
+    from mstar.engine.accelerator_graph_config import PackedAcceleratorGraphConfig, check_token_ladder
+
+    cfgs = sub.get_accelerator_graph_configs(torch.device("cpu"))
+    assert len(cfgs) == 1 and isinstance(cfgs[0], PackedAcceleratorGraphConfig)
+    assert cfgs[0].capture_graph_walk == PREDICT_ENCODED
+    assert set(cfgs[0].replay_graph_walks) == {PREDICT_ENCODED, PREDICT, PREFILL_PREFIX}
+    assert cfgs[0].capture_batch_sizes == [1, 2, 4, 8]
+    assert cfgs[0].input_seq_dims == {"inputs_embeds": 0}
+    assert cfgs[0].caps_eager_batch_size is False
+    check_token_ladder("LLM/predict_encoded", cfgs[0].capture_token_lengths)
+
+    sub_llm_only = TLPLMSubmodule(lm, cfg, option_ids=[10, 20, 30, 40], enable_encoder=False)
+    assert set(sub_llm_only.get_accelerator_graph_configs(torch.device("cpu"))[0].replay_graph_walks) == {
+        PREDICT_ENCODED, PREFILL_PREFIX,
+    }
+    sub_eager = TLPLMSubmodule(lm, cfg, option_ids=[10, 20, 30, 40], prefill_graphs=False)
+    assert sub_eager.get_accelerator_graph_configs(torch.device("cpu")) == []
+
     # Encoder submodule groups concurrent rows sharing (context_key, seed, x_qry_categories) into one call.
     calls: list[tuple[int, int]] = []
 

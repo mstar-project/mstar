@@ -92,6 +92,7 @@ from mstar.model.tlp.prompt import (
     split_chat_wrapper,
 )
 from mstar.model.tlp.submodules import TLPEncoderSubmodule, TLPLMSubmodule
+from mstar.model.utils import capture_ladder
 
 logger = logging.getLogger(__name__)
 
@@ -167,15 +168,25 @@ class TLPModel(Model):
         enable_encoder: bool = True,
         max_batch_size: int = TLPLMSubmodule.DEFAULT_MAX_BATCH_SIZE,
         max_table_rows: int = DEFAULT_MAX_TABLE_ROWS,
+        prefill_graphs: bool = True,
+        prefill_capture_batch_sizes: list[int] | None = None,
         **kwargs: Any,
     ) -> None:
         del kwargs
+        if not isinstance(prefill_graphs, bool):
+            raise ValueError(f"prefill_graphs must be true or false, got {prefill_graphs!r}")
         self.model_path_hf = model_path_hf
         self.cache_dir = cache_dir
         self.revision = revision
         self.enable_encoder = bool(enable_encoder)
         self.max_batch_size = int(max_batch_size)
         self.max_table_rows = int(max_table_rows)
+        self.prefill_graphs = prefill_graphs
+        self.prefill_capture_batch_sizes = (
+            capture_ladder("prefill_capture_batch_sizes", prefill_capture_batch_sizes)
+            if prefill_capture_batch_sizes is not None
+            else None
+        )
         self.local_dir = self._resolve_metadata()
         self.config = TLPConfig.from_dir(self.local_dir)
         self._submodule_cache: dict[str, NodeSubmodule | None] = {}
@@ -1059,6 +1070,9 @@ class TLPModel(Model):
                 self.config,
                 option_ids=self._option_ids,
                 max_batch_size=self.max_batch_size,
+                enable_encoder=self.enable_encoder,
+                prefill_graphs=self.prefill_graphs,
+                prefill_capture_batch_sizes=self.prefill_capture_batch_sizes,
             )
 
         return None

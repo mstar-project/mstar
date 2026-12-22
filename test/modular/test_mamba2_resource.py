@@ -450,3 +450,148 @@ def test_plan_uses_host_addressing_without_device_readback(monkeypatch):
     y = manager.run(x, dt, b, c_in, layer, prm["a_log"], prm["d"], prm["dt_bias"])
     assert y.shape == x.shape
     pool.commit(rstep, c)
+
+
+def test_mamba2_varlen_layout_and_view():
+    """mamba2_varlen_layout packs starts/lens/chunk_offsets/snapshots/chunks with fixed capture capacity."""
+    from mstar.engine.resources.linear_attn.mamba2_kernels import (
+        MAMBA2_PREFILL_CHUNK,
+        mamba2_static_chunks,
+        mamba2_varlen_layout,
+        mamba2_varlen_view,
+    )
+
+    spans = [150, 0, 128, 17]
+    snaps = [(0, 48, 7), (0, 128, 8), (2, 128, 9)]
+    raw = mamba2_varlen_layout(
+        spans, num_tokens=384, chunk=MAMBA2_PREFILL_CHUNK, snapshots=snaps, null_slot_id=SINK_SLOT,
+    )
+    cap = mamba2_static_chunks(len(spans), 384, MAMBA2_PREFILL_CHUNK)
+    assert len(raw) == 3 * 4 + 4 * 4 + 2 * cap
+
+    view = mamba2_varlen_view(torch.tensor(raw, dtype=torch.int32), len(spans), has_snapshots=True)
+    assert view.num_chunks == cap
+    assert view.starts.tolist() == [0, 150, 150, 278]
+    assert view.lens.tolist() == [150, 0, 128, 17]
+    assert view.chunk_offsets.tolist() == [0, 2, 2, 3]
+    assert view.snap_off.tolist() == [48, 128, 0, 0, 128, 0, 0, 0]
+    assert view.snap_slot.tolist() == [7, 8, SINK_SLOT, SINK_SLOT, 9, SINK_SLOT, SINK_SLOT, SINK_SLOT]
+    pairs = view.chunks.view(-1, 2).tolist()
+    assert pairs[:4] == [[0, 0], [0, 1], [2, 0], [3, 0]]
+    assert all(p == [-1, 0] for p in pairs[4:])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton varlen Mamba-2 prefill needs a GPU")
+def test_mamba2_varlen_prefill_matches_sequential_and_captures_cuda_graph():
+    """Triton varlen prefill matches sequential reference (with initial states, mid-chunk & chunk-end
+    snapshots, and padding rows) and replays accurately inside a captured CUDA graph."""
+    from mstar.engine.resources.linear_attn.mamba2_kernels import (
+        MAMBA2_PREFILL_CHUNK,
+        mamba2_varlen_layout,
+        mamba2_varlen_prefill,
+        mamba2_varlen_view,
+    )
+
+    torch.manual_seed(0)
+    dev, dtype = "cuda", torch.bfloat16
+    # TLP exact geometry: 96 heads x 80 head_dim (non-power-of-2), 8 groups, state_size=128.
+    h, p, g, n = 96, 80, 8, 128
+    a = -torch.exp(torch.randn(h, device=dev) * 0.5 - 1.0)
+    d = torch.randn(h, device=dev, dtype=dtype) * 0.1
+    dt_bias = torch.randn(h, device=dev) * 0.5 - 2.0
+
+    bucket_tokens = 384
+    bs = 4
+    max_slots = 16
+    x_buf = torch.zeros(bucket_tokens, h, p, device=dev, dtype=dtype)
+    dt_buf = torch.zeros(bucket_tokens, h, device=dev, dtype=dtype)
+    b_buf = torch.zeros(bucket_tokens, g, n, device=dev, dtype=dtype)
+    c_buf = torch.zeros(bucket_tokens, g, n, device=dev, dtype=dtype)
+    slots_buf = torch.zeros(bs, dtype=torch.int32, device=dev)
+    has_state_buf = torch.zeros(bs, dtype=torch.bool, device=dev)
+    pool = torch.zeros(max_slots, h, p, n, device=dev, dtype=torch.float32)
+
+    cap_layout = mamba2_varlen_layout(
+        [96, 96, 96, 96], num_tokens=bucket_tokens, chunk=MAMBA2_PREFILL_CHUNK, snapshots=(), null_slot_id=SINK_SLOT,
+    )
+    layout_buf = torch.tensor(cap_layout, dtype=torch.int32, device=dev)
+    varlen = mamba2_varlen_view(layout_buf, bs, chunk=MAMBA2_PREFILL_CHUNK, has_snapshots=True)
+
+    # Warmup + capture one CUDA graph over static buffers.
+    out_buf = mamba2_varlen_prefill(
+        x_buf, dt_buf, a, b_buf, c_buf, pool, slots_buf, has_state_buf, varlen,
+        d=d, dt_bias=dt_bias, null_slot_id=SINK_SLOT,
+    )
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out_buf = mamba2_varlen_prefill(
+            x_buf, dt_buf, a, b_buf, c_buf, pool, slots_buf, has_state_buf, varlen,
+            d=d, dt_bias=dt_bias, null_slot_id=SINK_SLOT,
+        )
+
+    # Replay with uneven spans, a 0-span padding row, mixed has_state, and mid-chunk (48, 144) + chunk-end (128) snaps.
+    spans = [160, 17, 128, 0]
+    row_slots = [1, 2, 3, SINK_SLOT]
+    row_has_state = [False, True, True, False]
+    snaps = [(0, 48, 10), (0, 144, 11), (2, 128, 12)]
+
+    pool.zero_()
+    init_states = [None, torch.randn(h, p, n, device=dev) * 0.1, torch.randn(h, p, n, device=dev) * 0.1, None]
+    for r, h0 in enumerate(init_states):
+        if h0 is not None:
+            pool[row_slots[r]].copy_(h0)
+
+    x_buf.zero_()
+    dt_buf.zero_()
+    b_buf.zero_()
+    c_buf.zero_()
+    refs = []
+    pos = 0
+    for r, span in enumerate(spans):
+        if span == 0:
+            refs.append(None)
+            continue
+        xr = torch.randn(span, h, p, device=dev, dtype=dtype) * 0.2
+        dtr = torch.randn(span, h, device=dev, dtype=dtype) * 0.5
+        br = torch.randn(span, g, n, device=dev, dtype=dtype) * 0.2
+        cr = torch.randn(span, g, n, device=dev, dtype=dtype) * 0.2
+        x_buf[pos : pos + span].copy_(xr)
+        dt_buf[pos : pos + span].copy_(dtr)
+        b_buf[pos : pos + span].copy_(br)
+        c_buf[pos : pos + span].copy_(cr)
+        refs.append(mamba2_scan_sequential(xr, dtr, a, br, cr, init_states[r], d=d, dt_bias=dt_bias))
+        pos += span
+
+    # Compute exact reference states at each snapshot offset.
+    snap_refs = {}
+    row_starts = [0, 160, 177, 305]
+    for row_idx, off, snap_slot in snaps:
+        s0 = row_starts[row_idx]
+        _, s_ref = mamba2_scan_sequential(
+            x_buf[s0 : s0 + off], dt_buf[s0 : s0 + off], a,
+            b_buf[s0 : s0 + off], c_buf[s0 : s0 + off], init_states[row_idx],
+            d=d, dt_bias=dt_bias,
+        )
+        snap_refs[snap_slot] = s_ref
+
+    slots_buf.copy_(torch.tensor(row_slots, dtype=torch.int32, device=dev))
+    has_state_buf.copy_(torch.tensor(row_has_state, dtype=torch.bool, device=dev))
+    replay_layout = mamba2_varlen_layout(
+        spans, num_tokens=bucket_tokens, chunk=MAMBA2_PREFILL_CHUNK, snapshots=snaps, null_slot_id=SINK_SLOT,
+    )
+    layout_buf.copy_(torch.tensor(replay_layout, dtype=torch.int32, device=dev))
+
+    graph.replay()
+    torch.cuda.synchronize()
+
+    for r, span in enumerate(spans):
+        if span == 0:
+            continue
+        y_ref, s_ref = refs[r]
+        s0 = row_starts[r]
+        torch.testing.assert_close(out_buf[s0 : s0 + span].float(), y_ref.float(), atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(pool[row_slots[r]].float(), s_ref.float(), atol=2e-2, rtol=2e-2)
+    for snap_slot, s_ref in snap_refs.items():
+        torch.testing.assert_close(pool[snap_slot].float(), s_ref.float(), atol=2e-2, rtol=2e-2)
+    assert torch.all(out_buf[pos:] == 0)

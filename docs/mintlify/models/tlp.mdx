@@ -191,6 +191,8 @@ Request knobs:
 | `enable_encoder` | `true` | Set to `false` to omit the `tabular_encoder` node and serve `LLM` only (`predict_encoded` and `prefill_prefix`), as in `tlp_llm.yaml`. |
 | `max_batch_size` | `128` | Maximum concurrent rows the `LLM` node batches per step. To change the chunked-prefill token budget (default `32768`), set `nodes.LLM.max_batch_tokens` in the deployment config. |
 | `max_table_rows` | `1024` | Maximum query rows accepted in a single whole-table request (requests above this return HTTP 400). |
+| `prefill_graphs` | `true` | Capture packed prefill CUDA graphs on `LLM` (shared across `predict_encoded`, `predict`, and `prefill_prefix`). Set `false` to run eager. |
+| `prefill_capture_batch_sizes` | `[1, 2, 4, 8, 16, 32]` | Batch-size ladder for captured prefill CUDA graphs. Override token buckets per deployment via top-level `prefill_token_buckets: {LLM: {predict_encoded: ...}}`. |
 
 </Accordion>
 

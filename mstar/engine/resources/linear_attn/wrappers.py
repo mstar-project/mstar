@@ -26,7 +26,8 @@ from mstar.utils.h2d import to_device_nonblocking
 
 # Must match `BLOCK_M` in mstar/utils/causal_conv1d/kernels.py, which passes it
 # as an explicit constexpr rather than autotuning it.
-_CONV_BLOCK_M = 8
+CONV_BLOCK_M = 8
+_CONV_BLOCK_M = CONV_BLOCK_M
 
 
 class GDNWrapper(ABC):
@@ -105,15 +106,18 @@ class ConvMetadata:
     token_chunk_offset_ptr: torch.Tensor
 
 
-def _conv_programs(spans: Sequence[int]) -> tuple[list[int], list[int]]:
-    """The varlen conv kernel's programs over rows ``spans``: one per ``_CONV_BLOCK_M`` chunk of each
+def conv_programs(spans: Sequence[int]) -> tuple[list[int], list[int]]:
+    """The varlen conv kernel's programs over rows ``spans``: one per ``CONV_BLOCK_M`` chunk of each
     row, as (row, chunk) pairs."""
     rows, offsets = [], []
     for row, span in enumerate(spans):
-        chunks = -(-span // _CONV_BLOCK_M)  # ceil
+        chunks = -(-span // CONV_BLOCK_M)  # ceil
         rows.extend([row] * chunks)
         offsets.extend(range(chunks))
     return rows, offsets
+
+
+_conv_programs = conv_programs
 
 
 def conv_metadata(spans: Sequence[int], device: torch.device) -> ConvMetadata:
