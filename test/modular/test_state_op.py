@@ -548,6 +548,16 @@ def _conformance(call, h):
     return state_op_module.conformance_problems(call, (h, 0, q, k, v), tolerance=1e-6)
 
 
+def test_a_nan_byte_is_never_a_step_from_a_finite_one():
+    """In e4m3fn, NaN (0x7f) is the code after 448 (0x7e), so the one-step allowance a fused write gets over a one-byte
+    pool would otherwise pass a NaN against a reference that saturates."""
+    def e4m3(*codes):
+        return torch.tensor(codes, dtype=torch.uint8).view(torch.float8_e4m3fn)
+
+    apart = state_op_module._steps_apart(e4m3(0x7f, 0xff, 0x7e, 0xfe), e4m3(0x7e, 0xfe, 0x7d, 0xfd))
+    assert apart.tolist() == [256, 256, 1, 1], "a fused write of NaN would pass against 448"
+
+
 def test_conformance_passes_a_kernel_that_matches_its_reference():
     assert _conformance(_fused_op(), _handle()) == []
 
