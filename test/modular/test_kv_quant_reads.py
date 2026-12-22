@@ -14,13 +14,17 @@ it to FlashInfer's own `plan`: captured fp8 decode gives the same output on both
 
 from __future__ import annotations
 
+import functools
 import importlib.util
+import math
 import types
 
 import numpy as np
 import pytest
 import torch
 
+from mstar.engine.accelerator_graph_backend import AcceleratorGraphPool
+from mstar.engine.accelerator_graph_runner import capture_into_graph
 from mstar.engine.resources.attn import flashinfer as fi_mod
 from mstar.engine.resources.attn import wrappers
 from mstar.engine.resources.attn.base import AttentionManager
@@ -250,6 +254,12 @@ def _tokens(total):
                  for heads in (QO, KV, KV))
 
 
+def _captured(run):
+    """``run`` captured through the engine's `capture_into_graph`. It keeps cyclic garbage collection off while the
+    stream captures, since freeing a CUDA object the earlier tests left behind is illegal mid-capture."""
+    return capture_into_graph(run, AcceleratorGraphPool(torch.cuda.graph_pool_handle()), CUDA, None)
+
+
 def _run(fp8, q, k, v, walk, spans, captured, tensor_cores):
     """Prefill both rows eagerly, then STEPS steps where the rows take ``spans`` tokens, trading places each step, as
     one captured bucket of ``walk`` or eagerly. Each output, with the starts and spans it attended."""
@@ -277,9 +287,7 @@ def _run(fp8, q, k, v, walk, spans, captured, tensor_cores):
             with torch.cuda.stream(side):
                 stack.forward(*buffers)
             torch.cuda.current_stream().wait_stream(side)
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph):
-                output = stack.forward(*buffers)
+            graph, output = _captured(functools.partial(stack.forward, *buffers))
         if captured:
             for buf, x in zip(buffers, inputs, strict=True):
                 buf.copy_(x)
@@ -327,7 +335,9 @@ def test_fp8_pages_attend_as_their_dequantized_values_within_the_bf16_paths_roun
         for layer in range(LAYERS):
             ref = _reference(q, deq_k, deq_v, starts, step_spans, layer)
             for name, out in (("fp8", a), ("bf16", b)):
-                worst[name] = max(worst[name], (out[layer].float() - ref).abs().max().item())
+                err = (out[layer].float() - ref).abs().max().item()
+                assert math.isfinite(err), f"FlashInfer's {name} path gave a non-finite output"
+                worst[name] = max(worst[name], err)
     record_property("fp8_max_abs_err", worst["fp8"])
     record_property("bf16_max_abs_err", worst["bf16"])
     print(f"{case} {'captured' if captured else 'eager'}: max |err| fp8 {worst['fp8']:.3g}, bf16 {worst['bf16']:.3g}")
@@ -372,9 +382,7 @@ def _capture(wrapper, cache, batch):
     with torch.cuda.stream(side):
         wrapper.run(q, cache)
     torch.cuda.current_stream().wait_stream(side)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        out = wrapper.run(q, cache)
+    graph, out = _captured(lambda: wrapper.run(q, cache))
     return q, graph, out
 
 
@@ -401,7 +409,9 @@ def test_captured_fp8_decode_attends_the_same_on_the_direct_plan_as_on_flashinfe
         q_direct.copy_(q)
         graph_full.replay()
         graph_direct.replay()
-        worst = max(worst, (out_full.float() - out_direct.float()).abs().max().item())
+        diff = (out_full.float() - out_direct.float()).abs().max().item()
+        assert math.isfinite(diff), "captured fp8 decode gave a non-finite output"
+        worst = max(worst, diff)
     record_property("fp8_decode_direct_plan_max_abs_diff", worst)
     print(f"fp8 decode, {'tensor' if tensor_cores else 'CUDA'} cores: direct plan on vs off, max |diff| {worst:.3g}")
     assert worst == 0.0, f"the direct planner changes captured fp8 decode by up to {worst}"
