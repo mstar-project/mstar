@@ -150,6 +150,31 @@ def test_an_image_past_the_token_limit_is_refused_and_one_at_it_is_taken():
         model._image_intake(torch.zeros(3, 64, 129, dtype=torch.uint8), {})
 
 
+def test_an_image_over_the_token_limit_is_refused_before_its_pixels_are_decoded(tmp_path, monkeypatch):
+    import torchvision
+    from PIL import Image, ImageFile
+
+    from mstar.model.inkling2.inkling2_model import Inkling2Model
+    from mstar.model.inkling2.processing import MAX_IMAGE_TOKENS
+
+    model = object.__new__(Inkling2Model)
+    model._image_settings = {"tile": 40}
+    path = tmp_path / "thin.png"
+    # one pixel into a tile past the limit, with few pixels, so only the token limit can refuse it
+    Image.new("L", (MAX_IMAGE_TOKENS * 40 + 1, 1)).save(path)
+
+    def decode(*args, **kwargs):
+        pytest.fail("the pixels of an image over the limit were decoded")
+
+    monkeypatch.setattr(ImageFile.ImageFile, "load", decode)
+    monkeypatch.setattr(torchvision.io, "decode_image", decode)
+    with pytest.raises(ValueError, match=f"image tokens per request, got {MAX_IMAGE_TOKENS + 1}"):
+        model.load_image(str(path), "cpu")
+    path.write_bytes(b"not an image")
+    with pytest.raises(ValueError, match="not in a format this server can read"):
+        model.load_image(str(path), "cpu")
+
+
 def test_16bit_gray_png_with_trns_composites_on_checkerboard(tmp_path):
     """A 16-bit grayscale PNG with a tRNS color key scales down by >> 8 and blends transparent pixels onto the
     checkerboard instead of clipping >255 to white."""
@@ -203,7 +228,20 @@ def test_vision_processor_and_tokenizer_validation(tmp_path):
     with pytest.raises(ValueError, match="size"):
         load_image_settings(tmp_path, tok, 40)
 
-    (tmp_path / "config.json").write_text(json.dumps({"image_token_id": IMAGE_MARKER_ID}))
+    for key, value in (
+        ("image_processor_type", "Other"), ("do_convert_rgb", False), ("do_rescale", False), ("do_normalize", False),
+        ("image_mean", [0.0, 0.5, 0.5]), ("image_std", [0.0] * 3), ("rescale_factor", 0),
+    ):
+        proc_path.write_text(json.dumps({
+            **settings, "image_processor": {**settings["image_processor"], key: value},
+        }))
+        with pytest.raises(ValueError, match=key):
+            load_image_settings(tmp_path, tok, 40)
+
     proc_path.write_text(json.dumps(settings))
+    with pytest.raises(ValueError, match="image marker"):
+        load_image_settings(tmp_path, SimpleNamespace(convert_tokens_to_ids=lambda token: IMAGE_SLOT_ID), 40)
+
+    (tmp_path / "config.json").write_text(json.dumps({"image_token_id": IMAGE_MARKER_ID}))
     with pytest.raises(ValueError, match="image_token_id"):
         load_image_settings(tmp_path, tok, 40)

@@ -67,7 +67,7 @@ def main() -> int:
     assert tower.rotary.inv_freq.dtype == torch.float32
     tower.eval()
     worst = 0.0
-    for name in ("bagel", "logo", "two", "photo", "big"):
+    for name in ("bagel", "logo", "two", "photo", "limit"):
         rec = torch.load(ORACLE / f"{name}.pt")
         merge = config.merge
         grids = [(h * merge, w * merge) for _, h, w in rec["image_grid_thw"].tolist()]

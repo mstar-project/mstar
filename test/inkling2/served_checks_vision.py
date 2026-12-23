@@ -3,9 +3,9 @@ on any failure.
 
 Parity: each image prompt's greedy tokens must follow the oracle until a step where the oracle's top-2 logits
 are within ``TIE`` (`served_checks.py`): alone; with the image prompts and a text prompt all at once; and four
-12 MP photos at once, which the 8,192-token step budget cuts into chunks across their rows. The two large images
-(`record_vision.LARGE`) run the tower past its largest captured step, and the larger one's prompt is chunked
-even alone.
+12 MP photos at once. The photo ran alone before, so with prefix caching on, these four skip its pages up to a
+boundary inside the image. The two large images (`record_vision.LARGE`) run the tower past its largest captured
+step, and the larger one's prompt is chunked even alone.
 
 Negative controls: wherever the oracle leaves its greedy run with the tower's rotary off or with its position
 table resampled with ``align_corners=True``, the served output must leave it too (unless it already left the

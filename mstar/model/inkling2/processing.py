@@ -15,6 +15,7 @@ from pathlib import Path
 import torch
 
 from mstar.model.inkling2.prompt import IMAGE_MARKER_ID, IMAGE_SLOT_ID
+from mstar.model.media_limits import IMAGE_FORMATS, check_image_size
 
 # 8192 merged patches are 75 MiB of bf16 pixels and 32768 native patches, plus one CLS per image.
 MAX_IMAGE_TOKENS = 8192
@@ -23,6 +24,17 @@ MAX_IMAGE_TOKENS = 8192
 def check_image_tokens(slots: int) -> None:
     if slots > MAX_IMAGE_TOKENS:
         raise ValueError(f"Inkling 2 accepts at most {MAX_IMAGE_TOKENS} image tokens per request, got {slots}")
+
+
+def check_image_header(filepath: str, tile: int) -> None:
+    """Refuse a file whose header alone puts it over the token limit, before its pixels are decoded."""
+    from PIL import Image
+
+    # an unreadable file and one over the pixel limit keep their own errors
+    check_image_size(filepath)
+    with Image.open(filepath, formats=IMAGE_FORMATS) as image:
+        width, height = image.size
+    check_image_tokens(math.ceil(height / tile) * math.ceil(width / tile))
 
 
 def load_image_settings(local_dir: str | Path, tokenizer, tile: int) -> dict[str, float | int]:
