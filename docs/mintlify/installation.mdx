@@ -144,8 +144,9 @@ The [AMD backend](/hardware#amd) is still being built. Use current main in a ROC
 # From the M* source checkout, in the ROCm environment
 printf '%s\n' 'flashinfer-python; sys_platform == "never"' > rocm-overrides.txt
 uv pip list --format freeze | grep -E '^(torch|torchvision|torchaudio)==' >> rocm-overrides.txt
-if [ "$(grep -c '^torch.*==' rocm-overrides.txt)" -ne 3 ]; then
-  echo "missing torch, torchvision or torchaudio in the ROCm environment" >&2
+missing=$(for p in torch torchvision torchaudio; do grep -q "^$p==" rocm-overrides.txt || echo "$p"; done)
+if [ -n "$missing" ]; then
+  echo "not installed in the ROCm environment:" $missing >&2
   false
 fi &&
   uv pip install --overrides rocm-overrides.txt -e '.[bagel]'
