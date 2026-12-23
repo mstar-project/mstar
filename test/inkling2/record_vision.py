@@ -35,12 +35,14 @@ REPO = Path(__file__).resolve().parents[2]
 BAGEL, LOGO, SOCIAL = (REPO / "test/manual/bagel/bagel.png", REPO / "assets/mstar-logo.png",
                        REPO / "assets/mstar-social.png")
 # name -> (source, size): a 12 MP phone photo's size, 7,676 tokens, whose 30,705 tower rows pass the largest
-# captured tower step; and 4480 x 3360, 9,408 tokens, a prompt past the 8,192-token step budget alone
-LARGE = {"photo_12mp.png": (BAGEL, (4032, 3024)), "big_15mp.png": (SOCIAL, (4480, 3360))}
+# captured tower step; and 5120 x 2560, the 8,192 tokens a request may hold, whose text takes the prompt past the
+# 8,192-token step budget alone
+LARGE = {"photo_12mp.png": (BAGEL, (4032, 3024)), "limit_13mp.png": (SOCIAL, (5120, 2560))}
 
 
 def large_images(out: Path) -> None:
-    """Each large image: its source cropped to 4:3 about the centre and upscaled (Lanczos), as an RGB PNG."""
+    """Each large image: its source cropped to the size's shape about the centre and upscaled (Lanczos), as an RGB
+    PNG."""
     for name, (source, (w, h)) in LARGE.items():
         img = Image.open(source).convert("RGB")
         sw, sh = img.size
@@ -57,7 +59,7 @@ def vision_prompts(oracle: Path) -> dict[str, tuple[list[Path], str]]:
         "logo": ([LOGO], "What word is written in this image? Answer with the word only."),
         "two": ([BAGEL, SOCIAL], "Describe the first image, then the second, in one short sentence each."),
         "photo": ([oracle / "photo_12mp.png"], "Describe this image in one sentence."),
-        "big": ([oracle / "big_15mp.png"], "Describe this image in one sentence."),
+        "limit": ([oracle / "limit_13mp.png"], "Describe this image in one sentence."),
     }
 
 

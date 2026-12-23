@@ -2,7 +2,8 @@
 `Inkling2ImageProcessor`, tile for tile, on odd sizes, a 1 x 1 image, a 12 MP one, greyscale and transparent
 images. Exits nonzero if any differs.
 
-Runs in `record.py`'s venv (transformers >= 5.24), which needs no M* install: processing.py is loaded by path.
+Runs in an environment with M* and transformers >= 5.24. processing.py is loaded by path, so this checkout's is
+tested, and it imports the installed ``mstar``.
 
 usage: python -I test/inkling2/processor_parity.py
 """
