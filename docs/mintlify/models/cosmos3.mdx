@@ -315,10 +315,9 @@ curl -fsS http://localhost:8000/v1/images/generations \
 
 ### Streaming rollout {#windowed-video}
 
-Long clips can be generated window by window, each window streamed as soon as it is decoded. The deployment must set `enable_windowed_video: true`, which `configs/cosmos3_edge.yaml` and `configs/cosmos3_nano_ar.yaml` do:
+Long clips can be generated window by window, each window streamed as soon as it is decoded. The deployment must set `enable_windowed_video: true`, which `cosmos3_edge.yaml` and `cosmos3_nano_ar.yaml` do. Start one with its command [above](#configs), then run the client from a checkout:
 
 ```bash
-mstar serve cosmos3 --config configs/cosmos3_nano_ar.yaml
 python examples/cosmos3_stream_video_ws_client.py --port 8000 \
   --prompt "a drone flies over a coastal town at dawn" --frames 241 --mode chained --out /tmp/rollout
 ```
