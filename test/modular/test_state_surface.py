@@ -132,6 +132,7 @@ SNAPSHOT = {
         ["BFLOAT16", "MEMBER", "'bfloat16'"],
         ["FLOAT32", "MEMBER", "'float32'"],
         ["FLOAT64", "MEMBER", "'float64'"],
+        ["FP8_E4M3FN", "MEMBER", "'fp8_e4m3fn'"],
     ],
     "KeptWindow": [
         ["sink", "POSITIONAL_OR_KEYWORD", None],

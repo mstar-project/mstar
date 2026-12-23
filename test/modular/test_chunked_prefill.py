@@ -499,6 +499,15 @@ def test_a_row_its_model_will_not_cut_is_measured_whole():
     assert (info.seq_len, info.cached_prefix) == (10, 0)
 
 
+def test_the_next_steps_length_leaves_out_its_cached_prefix():
+    engine = _keyed_engine(_KeyedPrompt(10), matched=4)
+    engine._submodules["LLM"].resources = {
+        name: SimpleNamespace(next_step_len=lambda *_, n=n: n) for name, n in (("kv", 10), ("rope", None))
+    }
+
+    assert engine.next_step_len("LLM", "prefill", None, 0) == 6
+
+
 def test_the_first_chunk_applies_the_prefix_it_starts_past():
     engine = _keyed_engine(_KeyedPrompt(10), matched=4)
 

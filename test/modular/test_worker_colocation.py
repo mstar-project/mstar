@@ -59,7 +59,8 @@ def _spawner(colocate: bool):
         _all_worker_graph_ids_to_dyn_loops={}, hostname="host", socket_path_prefix="/tmp/x",
         _dist_init_method="", model=None, enable_nvtx=False, enable_prof=False, device_type="cuda",
         rank_devices={1: 0}, log_level="INFO", tensor_comm_protocol=None, tcp_transfer_device="",
-        _status_interval_s=None, _colocate_workers=colocate, _colocation=None, _declaration_digests={}, shutdown=None,
+        _status_interval_s=None, _colocate_workers=colocate, _colocation=None, _declaration_digests={},
+        _quant_digests={}, shutdown=None,
     )
 
 
