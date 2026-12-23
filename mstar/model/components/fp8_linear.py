@@ -7,6 +7,7 @@ weight per call (``kernels: reference``); otherwise ``mstar.utils.dense_fp8`` ru
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 from functools import partial
 
 import torch
@@ -154,6 +155,9 @@ class Fp8Linear(nn.Module):
             from mstar.utils import dense_fp8  # registers the op before any compile
 
             dense_fp8.reserve(device)
+
+    def quantized_tensors(self) -> Mapping[str, torch.dtype]:
+        return {"weight": torch.uint8, "weight_scale_inv": torch.float32}
 
     def release(self) -> None:
         """Drop the storage (the absorbed MLA fuses its sources); keep the Parameters."""
