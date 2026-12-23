@@ -2,7 +2,20 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
+from typing import TYPE_CHECKING
+
 import torch
+
+if TYPE_CHECKING:
+    from mstar.model.submodule_base import InputMetadata, NodeInputs
+
+EAGER_PREFILL_KEY = "eager"
+
+
+def mtp_prefill_key(rows: Iterable[InputMetadata | NodeInputs]) -> str | None:
+    """A nonfinal chunk needs the next chunk's first token, an input no MTP capture holds."""
+    return None if all(row.is_final_chunk for row in rows) else EAGER_PREFILL_KEY
 
 
 def next_ids(input_ids: torch.Tensor, last: torch.Tensor, paired: torch.Tensor) -> torch.Tensor:

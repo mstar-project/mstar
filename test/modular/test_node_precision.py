@@ -156,7 +156,7 @@ def _build(model, nodes, model_config=None) -> EngineManager:
             transfer_engine=LocalTransferEngine("test"),
         ),
         model=model,
-        graph_runtime=types.SimpleNamespace(),
+        graph_runtime=types.SimpleNamespace(get_rid_string=str),
     )
 
 

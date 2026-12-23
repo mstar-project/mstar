@@ -5,8 +5,8 @@ Declarations are values: mappings are read-only, sets are frozensets, and everyt
 A node may also keep a session store: values one request leaves for a later request that names the same session. It is
 keyed by the client's session id, held in the node's process, bounded by count and by idle time, and an entry is pinned
 while a request uses it. Nothing else outlives a request. A lost entry is refused once, at the resuming request's first
-step, and a request that names a session is refused at submission when the node runs more than one replica
-(`Model.session_node`).
+step, and a request naming a session (`Model.session_affinity`) routes deterministically within the node's routing unit
+and is refused when that node spans more than one distinct routing unit.
 """
 
 from collections.abc import Iterator, Mapping
@@ -17,6 +17,7 @@ import torch
 
 from mstar.engine.resources.attn.config import SP_EXCHANGES
 from mstar.engine.resources.kv.config import Span
+from mstar.engine.resources.kv.format import PLAIN_FORMATS, KVFormatName, require_formats
 from mstar.engine.resources.position.config import LongRoPE
 from mstar.engine.resources.step import Segment
 
@@ -964,19 +965,20 @@ class Layout:
 
 @dataclass(frozen=True, kw_only=True)
 class PagedFormat:
-    """A storage format a state op can address, by the dtypes and devices its kernel takes."""
+    """A page layout a state op's kernel can address, for pools in the KV formats ``kv_formats`` names and on the
+    devices ``devices`` names."""
 
-    dtypes: frozenset[torch.dtype] | None = None    # None: any
-    devices: frozenset[str] | None = None           # None: any
+    kv_formats: frozenset[KVFormatName] = frozenset(PLAIN_FORMATS)
+    devices: frozenset[str] | None = None    # None: any
 
     def __post_init__(self):
-        for name in ("dtypes", "devices"):
-            if getattr(self, name) is not None:
-                object.__setattr__(self, name, frozenset(getattr(self, name)))
+        object.__setattr__(self, "kv_formats", require_formats(self.kv_formats, f"{type(self).__name__}.kv_formats"))
+        if self.devices is not None:
+            object.__setattr__(self, "devices", frozenset(self.devices))
 
-    def matches(self, dtype: torch.dtype, device: str) -> bool:
-        """Whether the kernel takes pages of ``dtype`` on a device of type ``device``."""
-        return (self.dtypes is None or dtype in self.dtypes) and (self.devices is None or device in self.devices)
+    def matches(self, name: KVFormatName, device: str) -> bool:
+        """Whether the kernel takes pages in the format ``name`` on a device of type ``device``."""
+        return name in self.kv_formats and (self.devices is None or device in self.devices)
 
 
 class PagedNHD(PagedFormat):

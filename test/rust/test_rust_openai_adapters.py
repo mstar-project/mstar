@@ -185,7 +185,8 @@ CHAT = {
 # ChatCompletionRequest's declared fields; the rest is model_extra.
 DECLARED = {"messages": None, "model": None, "temperature": None, "top_p": None,
             "max_tokens": None, "max_completion_tokens": None, "n": 1, "seed": None,
-            "stop": None, "stream": False, "stream_options": None, "modalities": None, "audio": None}
+            "stop": None, "include_stop_str_in_output": False, "stream": False, "stream_options": None,
+            "modalities": None, "audio": None}
 
 
 def _python_request(body: dict):
@@ -326,6 +327,31 @@ def test_an_image_chat_takes_the_data_urls_the_python_adapter_takes(cls, tmp_pat
             assert (sub["text"], sub["in"], sub["mk"]) == (want.text, want.input_modalities, want.model_kwargs), name
             assert [asdict(p) for p in sub["parts"]] == [asdict(p) for p in want.prompt_parts], name
             assert _files(sub["files"]) == _files(want.file_paths) == {"image": [base64.b64decode(PNG)]}, name
+
+
+# Parts whose text or media can't be read, each sent beside a text part that would be answered on its own.
+MEDIA_FIELDS = {"image_url": "url", "video_url": "url", "audio_url": "url", "input_audio": "data"}
+MALFORMED_PARTS = [
+    *({"type": "text", "text": text} for text in (123, ["hi"], True)),
+    *({"type": kind} for kind in MEDIA_FIELDS),
+    *({"type": kind, kind: media} for kind, field in MEDIA_FIELDS.items() for media in (
+        None, {}, [], 0, "", "https://example.com/a", {field: None}, {field: 123}, {field: ""})),
+    {"type": "input_audio", "input_audio": {"data": "aGk=", "format": 5}},
+]
+
+
+@pytest.mark.parametrize("cls", CHAT_CLASSES)
+def test_a_malformed_part_is_refused_as_the_python_adapter_refuses_it(cls, tmp_path):
+    model = _model_of(cls)
+    stub = _StubAPIServer()
+    with _model_stack(model, stub) as (port, _upload):
+        for part in MALFORMED_PARTS:
+            body = {"messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}, part]}]}
+            with pytest.raises(ValueError) as refusal:
+                ADAPTER_REGISTRY[model].chat_to_request(_python_request(body), tmp_path)
+            status, data = _post(port, ROUTES["chat"][0], body, timeout=30)
+            assert (status, json.loads(data)["error"]["message"]) == (400, str(refusal.value)), part
+    assert not stub.submitted
 
 
 # ── chat HTTP/SSE response and refusal contracts ─────────────────────────────
@@ -528,6 +554,10 @@ TEXT_CHAT_CASES = {
     "zero-max-completion-tokens": _text(max_completion_tokens=0),
     "n": _text(n=2),
     "stop": _text(stop=["\n"]),
+    "stop-included": _text(stop="END", include_stop_str_in_output=True),
+    "stop-empty-string": _text(stop=""),
+    "stop-false": _text(stop=False),
+    "five-stops": _text(stop=["a", "b", "c", "d", "e"]),
     "logprobs": _text(logprobs=True),
     "logit-bias": _text(logit_bias={"50256": -100}),
     "presence-penalty": _text(presence_penalty=0.5),

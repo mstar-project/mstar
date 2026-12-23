@@ -5,8 +5,12 @@ from __future__ import annotations
 import threading
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from mstar.api_server import media_io
+
+if TYPE_CHECKING:
+    from mstar.api_server.openai.adapters import Transcript
 
 SAMPLE_RATE = 16000
 # parallel mode: how far before a fixed boundary to look for the quietest cut,
@@ -51,6 +55,10 @@ class Window:
     path: str
     offset: float
     duration: float
+    request_id: str | None = None
+    raw_text: str = ""
+    # the parse kept, when a tail re-decodes its unfinished last segment
+    transcript: Transcript | None = None
 
 
 class WindowPlanner:

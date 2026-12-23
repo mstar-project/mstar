@@ -18,7 +18,7 @@ mstar serve <model> [options]
 | `--host` | `0.0.0.0` | Address to bind. If `MSTAR_SERVER_HOST` is set, `mstar-server` binds to it instead. |
 | `--port` | `8000` | HTTP port. |
 | `--api-key` | `MSTAR_API_KEY`, else no check | Bearer credential. An empty value disables the check. [Public probes and auth](/serving#api-key) |
-| `--gpus` | unchanged | Sets `CUDA_VISIBLE_DEVICES`, for example `0` or `0,1`. It sets no other variable. |
+| `--gpus` | unchanged | Sets `CUDA_VISIBLE_DEVICES`, for example `0` or `0,1`, and on ROCm `HIP_VISIBLE_DEVICES` too, which HIP reads first. It sets no other variable (if `ROCR_VISIBLE_DEVICES` is also set on ROCm, `--gpus` indexes into the subset it exposes rather than host GPU indices). Without `--gpus` on ROCm, a server whose `HIP_VISIBLE_DEVICES` and `CUDA_VISIBLE_DEVICES` select different device lists (ignoring whitespace around commas) won't start. |
 | `-O`, `--compile-level` | `MSTAR_COMPILE_LEVEL`, else `1` | Startup compile tuning, from `0` (shortest) through `2` (most tuning). [Compile levels](/cold-start#compile-levels) |
 | `--config` | the model's default | Path to your own deployment YAML. The command exits if the path does not exist. |
 | `--cache-dir` | Hugging Face default | Weight cache directory. |
@@ -43,20 +43,22 @@ Readiness begins with a successful `/health` response. [Startup sequence](/cold-
 mstar-serve --config <yaml> [options]
 ```
 
-The direct launcher reads the model from the YAML. Set `CUDA_VISIBLE_DEVICES` to select GPUs and `MSTAR_COMPILE_LEVEL` to set the compile level. It shares the other flags with `mstar serve`, with the differences below. A dash marks an argument the direct launcher does not accept.
+The direct launcher reads the model from the YAML. Set `CUDA_VISIBLE_DEVICES` (and `HIP_VISIBLE_DEVICES` on ROCm, or leave one unset; conflicting lists fail at conductor startup) to select GPUs and `MSTAR_COMPILE_LEVEL` to set the compile level. On ROCm, if `ROCR_VISIBLE_DEVICES` is also exported, `HIP_VISIBLE_DEVICES` and `CUDA_VISIBLE_DEVICES` index into its visible subset. It shares the other flags with `mstar serve`, with the differences below. A dash marks an argument the direct launcher does not accept.
 
 | Flag | Default | Meaning |
 |---|---|---|
 | `model` | — | The YAML identifies the model. |
-| `--gpus` | — | Use `CUDA_VISIBLE_DEVICES`. |
+| `--gpus` | — | Use `CUDA_VISIBLE_DEVICES` (and `HIP_VISIBLE_DEVICES` on ROCm). |
 | `-O`, `--compile-level` | — | Use `MSTAR_COMPILE_LEVEL`. |
 | `--config` | required | Path to the deployment YAML. |
 | `--tensor-comm-protocol` | `RDMA` | `RDMA` needs Mooncake and an RDMA-capable network card. Pass `SHM` to run without them ([Tensor transport](/serving#tensor-transport)). |
 | `--upload-dir` | `/tmp/mstar_uploads` | Temporary directory for uploaded media, shared by every user on the host. |
 | `--mooncake-port` | `8080` | Accepted and ignored. Mooncake picks its own ports. |
 
+In a checkout, the shipped configs are in `configs/`. With a wheel install, [copy one out](/serving#custom-configs) first and pass its path:
+
 ```bash
-mstar-serve --config configs/kokoro.yaml --tensor-comm-protocol SHM --port 8001
+mstar-serve --config my_config.yaml --tensor-comm-protocol SHM --port 8001
 ```
 
 ## Exit status {#exit-status}
@@ -89,12 +91,12 @@ The worker loads the deployment as `mstar-serve` does, runs its `warmup_requests
 | Flag | Default | Meaning |
 |---|---|---|
 | `model` | — | The YAML identifies the model. |
-| `--gpus` | — | Use `CUDA_VISIBLE_DEVICES`. |
+| `--gpus` | — | Use `CUDA_VISIBLE_DEVICES` (and `HIP_VISIBLE_DEVICES` on ROCm). |
 | `-O`, `--compile-level` | — | Use `MSTAR_COMPILE_LEVEL`. |
 | `--config` | required | Path to the deployment YAML. |
-| `--model-path` | required | Local Hugging Face snapshot directory that Dynamo's frontend builds the model card from. |
+| `--model-path` | required | Local Hugging Face snapshot directory that Dynamo's frontend builds the model card from. Transcriptions need a `config.json` in it. Omnilingual ASR has no snapshot, so give it a directory whose `config.json` holds `{}`. |
 | `--served-model-name` | the config's `model` | Name the model registers under, which clients send as `model`. |
-| `--namespace`, `--component`, `--endpoint` | `mstar`, `backend`, `generate` | The Dynamo endpoint, `<namespace>.<component>.<endpoint>`. Video, realtime and tensor endpoints register on the same name with `_videos`, `_realtime` or `_tensor` appended. |
+| `--namespace`, `--component`, `--endpoint` | `mstar`, `backend`, `generate` | The Dynamo endpoint, `<namespace>.<component>.<endpoint>`. Video, transcription, realtime and tensor endpoints register on the same name with `_videos`, `_transcriptions`, `_realtime` or `_tensor` appended. |
 | `--tensor-comm-protocol` | `RDMA` | As on `mstar-serve`. |
 | `--socket-path-prefix` | a new `/tmp/mstar_<user>_*` directory | ZMQ IPC socket prefix. The default directory is removed at exit. |
 | `--upload-dir` | `/tmp/mstar_uploads` | Temporary directory for uploaded media. |
@@ -102,4 +104,4 @@ The worker loads the deployment as `mstar-serve` does, runs its `warmup_requests
 | `--timeout` | `600` | Per-request timeout in seconds. |
 | `--log-level` | `INFO` | `DEBUG`, `INFO`, `WARNING` or `ERROR`. |
 
-Dynamo registers chat, speech, image, video and realtime routes, or the tensor interface for `pi05` and `vjepa2_ac`. Any other model, such as an ASR model or `command_a_plus`, exits after loading. The Dynamo frontend owns authentication. The openpi policy socket requires the standalone launcher. [Adapter coverage](/reference/http-api#openai-coverage) · [Authentication](/serving#api-key)
+Dynamo registers chat, speech, image, video, transcription and realtime routes, or the tensor interface for `pi05` and `vjepa2_ac`. Any other model, such as `command_a_plus`, exits after loading. Transcriptions answer `json` or `verbose_json`. They don't stream. The ai-dynamo 1.7 frontend accepts request bodies up to 23 MiB, or less when `DYN_HTTP_BODY_LIMIT_MB` is lower. It passes on only `language`, `prompt`, `response_format`, `temperature` and `timestamp_granularities`, so other transcription fields such as `task`, `target_language` and `window_seconds` have no effect. An upload over the duration limit is refused with a 400, not a 413. The Dynamo frontend owns authentication. The openpi policy socket requires the standalone launcher. [Adapter coverage](/reference/http-api#openai-coverage) · [Authentication](/serving#api-key)
