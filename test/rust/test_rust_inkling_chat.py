@@ -1,7 +1,7 @@
 """Inkling 2 chat on mstar-server (``InklingChat``, rust/server/src/adapters/inkling.rs).
 
 Each chat goes to mstar-server over HTTP and the real bridge, as test_rust_glm_chat.py sends GLM's. A chat
-reaches the backend as ``InklingChatAdapter`` builds it (the messages and tool fields), or is
+reaches the backend as ``InklingChatAdapter`` builds it (the messages, tool fields and forced call), or is
 refused with its 400 in OpenAI's error envelope. The reply comes back split into reasoning, content and tool
 calls, whole and streamed, in every chunking of the model's bytes. Skipped unless the ``mstar_rust`` extension
 is installed and the server binary is built."""
@@ -50,6 +50,14 @@ CASES = {
     "tools": _chat(tools=[WEATHER, TIME], tool_choice="auto"),
     "agent-turn": {"model": MODEL, "messages": AGENT_TURN, "tools": [WEATHER, TIME]},
     "required": _chat(tools=[WEATHER, TIME], tool_choice="required"),
+    "required-one": _chat(tools=[WEATHER], tool_choice="required", parallel_tool_calls=False),
+    # the request's own tools count, not a developer turn's
+    "required-one-beside-a-developer-tool": {"model": MODEL, "messages": [
+        {"role": "developer", "content": "French.", "tools": [TIME]}, {"role": "user", "content": "hi"}],
+        "tools": [WEATHER], "tool_choice": "required"},
+    "required-of-a-developer-tool": {"model": MODEL, "messages": [
+        {"role": "developer", "content": "French.", "tools": [TIME]}, {"role": "user", "content": "hi"}],
+        "tool_choice": "required"},
     "named": _chat(tools=[WEATHER, TIME], tool_choice={"type": "function", "function": {"name": "get_time"}}),
     "tool-choice-none": _chat(tools=[WEATHER], tool_choice="none"),
     "parallel-off": _chat(tools=[WEATHER], parallel_tool_calls=False),
@@ -65,6 +73,7 @@ CASES = {
     "tool-choice-any": _chat(tools=[WEATHER], tool_choice="any"),
     "parallel-not-a-bool": _chat(tools=[WEATHER], parallel_tool_calls="no"),
     "reply-prefix": _chat(reply_prefix=M),
+    "forced-call": _chat(tools=[WEATHER], forced_call="get_weather"),
     "legacy-functions": _chat(functions=[WEATHER["function"]]),
     "arguments-not-json": {"model": MODEL, "messages": [
         {"role": "user", "content": "hi"},
@@ -127,10 +136,12 @@ REPLY_CASES = {
                                       "include_stop_str_in_output": True},
                                      _call("get_weather", '{"city":"Paris","days":3}') + _call("get_time", "{}")
                                      + f"{M}{TEXT}Done. More{END}", "stop", True),
+    "forced-one": ({"tools": [WEATHER], "tool_choice": "required"}, f'{{"city":"Oslo"}}}}{END}', "stop", False),
     # a named function's call is the reply, which ends with it
-    "named": ({"tools": [WEATHER, TIME], "tool_choice": {"type": "function", "function": {"name": "get_weather"}}},
-              f"{M}{THINK}Look it up.{END}" + _call("get_weather", '{"city":"Oslo"}') + _call("get_time", "{}"),
-              "stop", True),
+    "forced-named": ({"tools": [WEATHER, TIME], "tool_choice": {"type": "function", "function": {
+        "name": "get_weather"}}}, f'{{"city":"Oslo"}}}}{END}' + _call("get_time", "{}"), "stop", True),
+    "required-of-two": ({"tools": [WEATHER, TIME], "tool_choice": "required"},
+                        f"{M}{THINK}Look it up.{END}" + _call("get_weather", '{"city":"Oslo"}'), "stop", False),
     "parallel-off": ({"tools": [WEATHER], "parallel_tool_calls": False},
                      _call("get_weather", '{"city":"Rome"}') + _call("get_weather", '{"city":"Nice"}'), "stop", True),
     "cut-inside-a-call": ({"tools": [WEATHER]}, f'{M}get_weather{CALL}{{"name":"get_weather","args":{{"city":"Pa',
@@ -140,6 +151,8 @@ REPLY_CASES = {
     # the arguments end where their JSON value closes; what the model writes after it in the block drops
     "text-after-the-arguments": ({"tools": [WEATHER]}, f'{M}get_weather{CALL}{{"name":"get_weather","args":'
                                  f'{{"city":"Pa}}ris","n":[1,{{"a":2}}]}}}} then I said{END}', "stop", False),
+    "forced-then-text": ({"tools": [WEATHER], "tool_choice": "required"}, f'{{"city":"Oslo"}}}} hm{END}', "stop",
+                         False),
     "headerless": ({}, "just text, é and 中文", "stop", False),
     "header-without-kind": ({}, f"{M}hello{END}", "stop", False),
     # read past the stop token, as under ignore_eos: it closes its block as an end of message would
@@ -166,12 +179,15 @@ REPLY_EXPECTED = {
                                           {"name": "get_time", "arguments": "{}"}], "tool_calls"),
     "two-calls-then-stop": ("", "Do", _TWO_CALLS, "tool_calls"),
     "two-calls-then-stop-included": ("", "Done.", _TWO_CALLS, "tool_calls"),
-    "named": ("Look it up.", "", [_OSLO], "tool_calls"),
+    "forced-one": ("", "", [_OSLO], "tool_calls"),
+    "forced-named": ("", "", [_OSLO], "tool_calls"),
+    "required-of-two": ("Look it up.", "", [_OSLO], "tool_calls"),
     "parallel-off": ("", "", [_ROME], "tool_calls"),
     "cut-inside-a-call": ("", "", [{"name": "get_weather", "arguments": '{"city":"Pa'}], "length"),
     "tool-error-and-raw-call": ("", "boomdo it", [], "stop"),
     "text-after-the-arguments": ("", "", [{"name": "get_weather", "arguments": '{"city":"Pa}ris","n":[1,{"a":2}]}'}],
                                  "tool_calls"),
+    "forced-then-text": ("", "", [_OSLO], "tool_calls"),
     "headerless": ("", "just text, é and 中文", [], "stop"),
     "header-without-kind": ("", "hello", [], "stop"),
     "past-end-sampling": ("", "himore", [_ROME], "tool_calls"),

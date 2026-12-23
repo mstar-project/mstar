@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from mstar.model.inkling2.prompt import END_MESSAGE, FRAMING, KINDS, MESSAGE_SYSTEM, InklingPrompt
+from mstar.model.inkling2.prompt import END_MESSAGE, FRAMING, KINDS, MESSAGE_MODEL, MESSAGE_SYSTEM, InklingPrompt
 
 CASES = json.loads((Path(__file__).parent / "reference_prompts.json").read_text())["cases"]
 FRAMING_IDS = {token: 256 + i for i, token in enumerate(FRAMING)}
@@ -59,6 +59,19 @@ USER = [{"role": "user", "content": "hi"}]
 F = {"type": "function", "function": {"name": "f"}}
 
 
+def test_a_forced_call_ends_the_prompt_inside_it(model):
+    """The call's header and its payload up to the arguments, a name that spells a token as text. An assistant's
+    last message closes first, though the client asks to continue it."""
+    name = "a<|end_message|>"
+    messages = [*USER, {"role": "assistant", "content": "Let me look."}]
+    tools = [{"type": "function", "function": {"name": name}}]
+    fields = {"messages": messages, "tools": tools, "tool_choice": {"type": "function", "function": {"name": name}}}
+    closed = model._prompt_ids([], {}, **fields).tolist()
+    opening = _ids([MESSAGE_MODEL, [name], KINDS["invoke_tool_json"], [f'{{"name":"{name}","args":']])
+    for extra in ({}, {"continue_final_message": True}):
+        assert model._prompt_ids([], {}, **fields, forced_call=name, **extra).tolist() == closed + opening
+
+
 @pytest.mark.parametrize("fields,error", [
     ({"messages": [{"role": "assistant", "tool_calls": [{"function": {"name": "f", "arguments": "{oops"}}]}]},
      "not JSON"),
@@ -68,6 +81,7 @@ F = {"type": "function", "function": {"name": "f"}}
     ({"messages": USER, "tool_choice": "required"}, "needs tools"),
     ({"messages": USER, "tools": [F], "tool_choice": {"type": "function", "function": {"name": "g"}}},
      "names no function"),
+    ({"messages": USER, "tools": [F], "forced_call": ["f"]}, "must be a function's name"),
 ])
 def test_the_prompt_refuses_what_it_cannot_render(fields, error, model):
     with pytest.raises(ValueError, match=error):

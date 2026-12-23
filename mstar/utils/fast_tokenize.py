@@ -1,18 +1,21 @@
-"""Tokenize a long prompt as parallel chunks, byte-identical to one encode.
+"""Tokenize a long prompt in parallel, with the ids of one encode.
 
 An 8k-token prompt costs the fast tokenizer ~15 ms single-threaded, a quarter
-of the request's time to first token. The Rust backend encodes a batch in
-parallel, so a long text is cut into chunks and encoded as one batch; the
-cuts are chosen so every pre-token stays whole, which keeps the BPE merges,
-and so the ids, identical to encoding the whole text.
+of the request's time to first token. ``fastokens`` splits a long text across
+its own threads, so it is given the whole text. HuggingFace ``tokenizers``, the
+fallback, encodes only a batch in parallel, so a long text is cut into chunks
+and encoded as one batch; the cuts are chosen so every pre-token stays whole,
+which keeps the BPE merges, and so the ids, identical to encoding the whole text.
 
 The cut rule assumes a GPT-style pre-tokenizer (the Qwen2 family, GPT-2,
 Llama 3): a space starts a pre-token unless it sits inside a run of
 whitespace, so a cut is placed only right before a space whose previous
 character is not whitespace. Runs of whitespace, newline runs and the
 punctuation-plus-newline pre-tokens are never cut, and special-token strings
-contain no space. The identity is checked by test/modular/test_fast_tokenize.py
-against the real tokenizer over the benchmark prompts.
+contain no space. An added token that strips the spaces after it (``rstrip``)
+breaks the rule: a cut right after one keeps them. The identity is checked by
+test/modular/test_fast_tokenize.py against the real tokenizer over the benchmark
+prompts.
 """
 from __future__ import annotations
 
@@ -51,8 +54,6 @@ def _fastokens_backend(tokenizer):
         import fastokens
 
         ft = fastokens.Tokenizer.from_json_str(to_str())
-    except ImportError:
-        ft = None
     except Exception as exc:  # noqa: BLE001 — unsupported tokenizer.json falls back cleanly to tokenizers
         logger.info(
             "fastokens could not load %s (%s); falling back to HuggingFace tokenizers",
@@ -119,18 +120,12 @@ def encode_ids(
     """Token ids of ``text`` as written: special tokens only where the text
     spells them, never the post-processor's (a rendered chat template already
     opens with its BOS), as ``apply_chat_template(tokenize=True)`` encodes.
-    Uses ``fastokens`` when available and supported by the tokenizer; otherwise
-    runs HuggingFace's Rust backend over parallel chunks for long texts."""
+    Uses ``fastokens`` when it can load the tokenizer; otherwise runs
+    HuggingFace's Rust backend, over parallel chunks for long texts."""
     split_special = bool(getattr(tokenizer, "split_special_tokens", False))
     ft = _fastokens_backend(tokenizer)
     if ft is not None:
-        cuts = cut_points(text, chunk_chars, max_chunks)
-        if not cuts:
-            return list(ft.encode(text, add_special_tokens=False, split_special_tokens=split_special).ids)
-        ids: list[int] = []
-        for enc in ft.encode_batch(split_at(text, cuts), add_special_tokens=False, split_special_tokens=split_special):
-            ids.extend(enc.ids)
-        return ids
+        return list(ft.encode(text, add_special_tokens=False, split_special_tokens=split_special).ids)
     backend = getattr(tokenizer, "backend_tokenizer", None)
     cuts = cut_points(text, chunk_chars, max_chunks) if backend is not None else []
     if not cuts:
@@ -151,20 +146,19 @@ def encode_texts(tokenizer, texts: list[str]) -> list[list[int]]:
     tokens. Uses ``fastokens`` when available and supported, falling back to HuggingFace ``tokenizers``."""
     if not texts:
         return []
+    ft = _fastokens_backend(tokenizer)
+    if ft is not None:
+        return [list(enc.ids) for enc in ft.encode_batch(texts, add_special_tokens=False, split_special_tokens=True)]
     pieces: list[str] = []
     owners: list[int] = []
     for i, text in enumerate(texts):
         for piece in split_at(text, cut_points(text)):
             pieces.append(piece)
             owners.append(i)
-    ft = _fastokens_backend(tokenizer)
-    if ft is not None:
-        encodings = ft.encode_batch(pieces, add_special_tokens=False, split_special_tokens=True)
-    else:
-        backend = tokenizer.backend_tokenizer
-        _parallelism_on()
-        backend.encode_special_tokens = True
-        encodings = backend.encode_batch(pieces, add_special_tokens=False)
+    backend = tokenizer.backend_tokenizer
+    _parallelism_on()
+    backend.encode_special_tokens = True
+    encodings = backend.encode_batch(pieces, add_special_tokens=False)
     out: list[list[int]] = [[] for _ in texts]
     for i, enc in zip(owners, encodings, strict=True):
         out[i].extend(enc.ids)

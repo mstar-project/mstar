@@ -70,12 +70,13 @@ class InklingReplyParser:
     text and any JSON value is the arguments. vLLM also trims the reasoning's trailing whitespace and drops
     whitespace-only text before a call; here both go out as written.
 
-    ``single_call``: the reply ends at the end of its first call (``parallel_tool_calls: false`` or a named
-    function); ``done`` turns true, and what follows drops. With ``tool_choice: "none"``, ``calls=False`` drops
-    every call block.
+    ``forced_call``: the function the prompt opened a call to (`inkling2.prompt`), whose arguments the reply
+    begins with; the reply has no reasoning before it. ``single_call``: the reply ends at the end of its first
+    call (``parallel_tool_calls: false`` or a named function); ``done`` turns true, and what follows drops. With
+    ``tool_choice: "none"``, ``calls=False`` drops every call block.
     """
 
-    def __init__(self, *, single_call: bool = False, calls: bool = True):
+    def __init__(self, *, forced_call: str | None = None, single_call: bool = False, calls: bool = True):
         self._single_call = single_call
         self._calls_allowed = calls
         self.done = False
@@ -89,7 +90,14 @@ class InklingReplyParser:
         self._sent = 0
         self._headless = False
         self._reset_scan()
-        self._state = "boundary"
+        # deltas due before the reply's first text: a forced call's start
+        self._pending: list[dict] = []
+        if forced_call is None:
+            self._state = "boundary"
+        else:
+            self._state = "call"
+            self._args_at = 0
+            self._pending.append(self._call_start(forced_call))
 
     # -- the protocol `reply.reply_events` reads --------------------------------------------------------
 
@@ -108,7 +116,7 @@ class InklingReplyParser:
         return self._cut
 
     def feed(self, text: str) -> list[dict]:
-        out: list[dict] = []
+        out, self._pending = self._pending, []
         if self.done or self._state == "done":
             return out
         self._buf += text

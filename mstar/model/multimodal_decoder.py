@@ -65,6 +65,7 @@ from mstar.model.multimodal import (
 from mstar.model.rebuild import RebuildPolicy
 from mstar.model.submodule_base import NodeSubmodule
 from mstar.model.utils import TextOutput, load_generation_defaults
+from mstar.utils.fast_tokenize import encode_ids
 
 # the sampling knobs a request may set
 SAMPLING_KEYS = (
@@ -409,6 +410,11 @@ class MultimodalDecoderModel(Model):
     # -----------------------------------------------------------------------
     # Intake
     # -----------------------------------------------------------------------
+
+    def warmup_preprocess(self) -> None:
+        """Build the fastokens backend, which can take 2 s, and run its slower first encode. A model whose
+        ``_prompt_ids`` doesn't call `encode_ids` overrides this to do nothing."""
+        encode_ids(self.tokenizer, "warm up")
 
     def _prompt_ids(
         self, parts: list[PromptPart], raw: dict[str, list[torch.Tensor]], **kwargs,
