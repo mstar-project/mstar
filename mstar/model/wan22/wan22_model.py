@@ -60,6 +60,7 @@ from mstar.model.wan22.submodules import (
     Wan22VaeEncoderSubmodule,
     normalize_decode_tiling_mode,
 )
+from mstar.utils.hf_snapshot import resolve_snapshot_dir
 
 logger = logging.getLogger(__name__)
 
@@ -283,9 +284,9 @@ class Wan22Model(Model):
             return
         from transformers import AutoTokenizer
 
-        self.tokenizer = AutoTokenizer.from_pretrained(
-            self.model_path_hf, subfolder="tokenizer", cache_dir=self.cache_dir,
-        )
+        # a local folder: by hub id, AutoTokenizer also looks for a config.json the repo lacks, which fails offline
+        snapshot = resolve_snapshot_dir(self.model_path_hf, self.cache_dir, allow_patterns=["tokenizer/*"])
+        self.tokenizer = AutoTokenizer.from_pretrained(str(snapshot / "tokenizer"))
         self._tokenizer_initialized = True
 
     @staticmethod
