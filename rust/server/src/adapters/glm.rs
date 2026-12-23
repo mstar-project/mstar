@@ -19,7 +19,7 @@ use serde::Deserialize;
 use super::glm_reply::{self, ReplyParser, Tools};
 use super::*;
 use crate::generation_kwargs as gk;
-use crate::reply::{check_stops, OutputParser};
+use crate::reply::OutputParser;
 
 const FACTS_ENV: &str = "MSTAR_CHAT_TEMPLATE";
 
@@ -111,10 +111,6 @@ impl OpenAIAdapter for GlmChat {
         true
     }
 
-    fn serves_stop_strings(&self) -> bool {
-        true
-    }
-
     fn reads_wide_integer(&self) -> bool {
         true
     }
@@ -172,7 +168,6 @@ impl OpenAIAdapter for GlmChat {
         upload_dir: &Path,
         _allow_remote: bool,
     ) -> Result<SubmitArgs, String> {
-        self.stop_strings(req)?;
         // flatten_messages refuses a tool turn; the template takes each turn's role
         // from template_messages below, so the base checks read a tool result as user text
         let mut checked = req.clone();
@@ -231,24 +226,6 @@ impl OpenAIAdapter for GlmChat {
         );
         args.model_kwargs = mk;
         Ok(args)
-    }
-
-    /// `stop`, as OpenAI takes it: a string or up to 4. The chat route matches
-    /// them on the decoded answer and ends the request at the first; their
-    /// length is capped, as every token is matched against each.
-    fn stop_strings(&self, req: &ChatCompletionRequest) -> Result<Vec<String>, String> {
-        let stops: Vec<String> = match &req.stop {
-            None | Some(Value::Null) => Vec::new(),
-            Some(Value::String(s)) => vec![s.clone()],
-            Some(Value::Array(items)) => items
-                .iter()
-                .map(|s| s.as_str().map(str::to_string))
-                .collect::<Option<_>>()
-                .ok_or("stop must be a string or a list of strings")?,
-            Some(_) => return Err("stop must be a string or a list of strings".to_string()),
-        };
-        check_stops(&stops, "stop")?;
-        Ok(stops)
     }
 
     fn output_parser(

@@ -301,22 +301,16 @@ pub trait OpenAIAdapter: Send + Sync {
         false
     }
 
-    /// The chat route ends its replies at a stop string, so `stop` is taken.
-    fn serves_stop_strings(&self) -> bool {
-        false
-    }
-
     /// Its [`OpenAIAdapter::chat_args`] reads `ChatCompletionRequest::wide_integer`,
     /// which the chat route looks for in a body's text only for such an adapter.
     fn reads_wide_integer(&self) -> bool {
         false
     }
 
-    /// The strings the chat route ends the reply at (`stop`); none for an
-    /// adapter that does not serve them.
+    /// The strings the chat route ends the reply at (`stop`), checked as every
+    /// chat checks them (`chat_stop_strings`).
     fn stop_strings(&self, req: &ChatCompletionRequest) -> Result<Vec<String>, String> {
-        let _ = req;
-        Ok(Vec::new())
+        chat_stop_strings(req)
     }
 
     /// A parser for a reply with structure inside its text (reasoning, tool
@@ -374,8 +368,7 @@ pub trait OpenAIAdapter: Send + Sync {
         self.check_chat(req)?;
         let mut req = req.clone();
         let mut extra = std::mem::take(&mut req.extra);
-        let (tool_calls, stop_strings) = (self.serves_tool_calls(), self.serves_stop_strings());
-        refuse_unserved_chat(&req, &mut extra, tool_calls, stop_strings)?;
+        refuse_unserved_chat(&req, &mut extra, self.serves_tool_calls())?;
         req.extra = extra;
         self.chat_args(&req, upload_dir, allow_remote)
     }

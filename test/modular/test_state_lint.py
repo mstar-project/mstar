@@ -40,7 +40,7 @@ PORTED = (
     "mstar/model/glm5_next", "mstar/model/components/kda.py", "mstar/model/components/distributed/kda.py",
     "mstar/model/components/mla.py", "mstar/model/qwen3", "mstar/model/components/dspark",
     "mstar/model/components/eagle3.py", "mstar/model/components/draft_checkpoint.py", "mstar/model/deepseek_ocr",
-    "mstar/model/inkling2",
+    "mstar/model/inkling2", "mstar/model/components/nemotron_h.py", "mstar/model/tlp",
 )
 # shared code under mstar/model/ that holds no model
 SHARED = ("mstar/model/components", "mstar/model/loader")
@@ -164,6 +164,9 @@ CONTRACT = "mstar/engine/state/contract.py"
 CONTRACT_RESOURCE_IMPORTS = {
     ("mstar.engine.resources.attn.config", "SP_EXCHANGES"),
     ("mstar.engine.resources.kv.config", "Span"),
+    ("mstar.engine.resources.kv.format", "KVFormatName"),
+    ("mstar.engine.resources.kv.format", "PLAIN_FORMATS"),
+    ("mstar.engine.resources.kv.format", "require_formats"),
     ("mstar.engine.resources.position.config", "LongRoPE"),
     ("mstar.engine.resources.step", "Segment"),
 }

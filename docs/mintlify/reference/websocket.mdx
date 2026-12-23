@@ -95,7 +95,7 @@ A live call needs a `request_id`. Only the socket that opened it can append to i
 
 ## openpi WebSocket `/` {#openpi-websocket}
 
-A deployment whose config has an `openpi:` block (`configs/pi05_droid.yaml`, served with `mstar serve pi05 --config configs/pi05_droid.yaml`) also serves openpi's policy protocol at the server's root, so robot clients written against openpi's `openpi_client.WebsocketClientPolicy` connect unchanged. Those include openpi's DROID example and its `examples/simple_client --env DROID`. The protocol:
+A deployment whose config has an `openpi:` block (`pi05_droid.yaml`, the DROID config on the [recipe page](/models/pi05)) also serves openpi's policy protocol at the server's root, so robot clients written against openpi's `openpi_client.WebsocketClientPolicy` connect unchanged. Those include openpi's DROID example and its `examples/simple_client --env DROID`. The protocol:
 
 - On connect the server sends one msgpack frame, the block's `metadata` (`{}` by default).
 - The client then sends one observation and waits for one reply, and repeats. Arrays travel as `openpi_client.msgpack_numpy` encodes them, so camera frames arrive as raw pixels and reach the model with no PNG and no file in between.

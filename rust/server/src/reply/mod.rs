@@ -6,7 +6,7 @@
 //! pass as [`Event::Media`]. [`serve`] answers with a [`WireFormat`], whole or
 //! as server-sent events. Every streamed chat goes through here, so a stream
 //! ends one way whatever the model; a whole chat whose adapter parses nothing
-//! and takes no stop strings keeps the plain chat path, as on the Python route.
+//! and that sends no stop strings keeps the plain chat path, as on the Python route.
 
 pub mod chat;
 mod stop;
@@ -23,7 +23,7 @@ use crate::adapters::SubmitArgs;
 use crate::serving::{AppState, Out, OutStream, Outcome};
 use crate::utf8::Utf8Stream;
 use stop::StopMatcher;
-pub use stop::check_stops;
+pub use stop::{check_stops, Stops};
 
 /// A tool call's id and name, on its first [`Delta::Call`].
 #[derive(Debug, Clone, PartialEq)]
@@ -47,6 +47,11 @@ pub enum Delta {
     /// reply, which the parser drops: it never goes out ([`passed`] takes it),
     /// but a stop string may end in it.
     Dropped(String),
+    /// Space the parser now holds at the end of the answer, which comes again
+    /// at the start of the next `Content` or as a `Dropped`. It never goes out
+    /// ([`passed`] takes it), but a stop string that ends in it ends the reply
+    /// now, not when the next chunk arrives.
+    Pending(String),
 }
 
 /// Splits a reply's text as it streams: an adapter's `output_parser`.
@@ -124,7 +129,9 @@ pub enum Event {
 /// calls go out whole. Held answer text goes out before a delta of another
 /// kind, so a stop matches within one stretch of answer. The space a parser
 /// drops at the end of the answer ([`Delta::Dropped`]) never goes out, but a
-/// stop may end in it.
+/// stop may end in it, and an included stop then goes out through its end. The
+/// same holds for the space a parser holds ([`Delta::Pending`]), which the
+/// matcher checks as soon as it arrives.
 fn passed(
     deltas: Vec<Delta>,
     matcher: Option<&mut StopMatcher>,
@@ -134,31 +141,25 @@ fn passed(
         out.extend(
             deltas
                 .into_iter()
-                .filter(|d| !matches!(d, Delta::Dropped(_)))
+                .filter(|d| !matches!(d, Delta::Dropped(_) | Delta::Pending(_)))
                 .map(Event::Delta),
         );
         return None;
     };
     for delta in deltas {
-        if let Delta::Dropped(space) = delta {
-            let (text, stop) = matcher.drop(&space);
-            if !text.is_empty() {
-                out.push(Event::Delta(Delta::Content(text)));
+        let (text, stop) = match delta {
+            Delta::Content(content) => matcher.feed(&content),
+            Delta::Pending(space) => matcher.space(&space),
+            Delta::Dropped(space) => matcher.drop(&space),
+            other => {
+                let held = matcher.flush();
+                if !held.is_empty() {
+                    out.push(Event::Delta(Delta::Content(held)));
+                }
+                out.push(Event::Delta(other));
+                continue;
             }
-            if stop.is_some() {
-                return stop;
-            }
-            continue;
-        }
-        let Delta::Content(content) = delta else {
-            let held = matcher.flush();
-            if !held.is_empty() {
-                out.push(Event::Delta(Delta::Content(held)));
-            }
-            out.push(Event::Delta(delta));
-            continue;
         };
-        let (text, stop) = matcher.feed(&content);
         if !text.is_empty() {
             out.push(Event::Delta(Delta::Content(text)));
         }
@@ -204,6 +205,8 @@ impl Reader {
     }
 
     fn finish(&self, stop_string: Option<String>) -> Event {
+        // whole calls win over a stop string on `FinishReason`, matching vLLM's
+        // finish reason precedence; Anthropic Messages checks `stop_string` first
         let reason = if self.calls_out && self.parser.as_ref().is_some_and(|p| p.made_calls()) {
             FinishReason::ToolCalls
         } else if stop_string.is_some() || !self.usage.length {
@@ -339,7 +342,7 @@ pub fn events(
     stream: OutStream,
     outcome: Outcome,
     parser: Option<Box<dyn OutputParser>>,
-    stops: Vec<String>,
+    stops: Stops,
 ) -> impl Stream<Item = Vec<Event>> + Send {
     let reader = Reader {
         stream: Some(stream),
@@ -417,7 +420,7 @@ pub fn runs(events: &[Event]) -> Vec<Run> {
                 Some(Run::Content(prev)) => prev.push_str(text),
                 _ => out.push(Run::Content(text.clone())),
             },
-            Delta::Dropped(_) => {}
+            Delta::Dropped(_) | Delta::Pending(_) => {}
         }
     }
     out
@@ -482,7 +485,7 @@ pub async fn serve<F: WireFormat>(
     request_id: &str,
     stream: bool,
     parser: Option<Box<dyn OutputParser>>,
-    stops: Vec<String>,
+    stops: Stops,
     mut format: F,
 ) -> Response {
     args.report_usage = true;
@@ -547,14 +550,32 @@ mod tests {
     use crate::adapters::glm_reply::{ReplyParser, Tools};
     use crate::bridge::ResultChunk;
 
-    fn text(data: &str, tokens: u64) -> Out {
+    fn bytes(data: &[u8], tokens: u64) -> Out {
         Out::Chunk(ResultChunk {
             modality: "text".into(),
-            data: data.as_bytes().to_vec(),
+            data: data.to_vec(),
             num_tokens: tokens,
             prompt_tokens: Some(11),
             ..Default::default()
         })
+    }
+
+    fn text(data: &str, tokens: u64) -> Out {
+        bytes(data.as_bytes(), tokens)
+    }
+
+    /// `reply`'s bytes in chunks of `size`, a token each: a chunk may end
+    /// inside a character.
+    fn pieces(reply: &str, size: usize) -> Vec<Out> {
+        reply.as_bytes().chunks(size).map(|b| bytes(b, 1)).collect()
+    }
+
+    fn glm(tools: Option<Tools>) -> Box<dyn OutputParser> {
+        Box::new(ReplyParser::new(false, tools, None, false))
+    }
+
+    fn time_tool() -> Tools {
+        Tools::from([("get_time".to_string(), serde_json::Map::new())])
     }
 
     fn usage(completion: u64, finish: &str) -> Out {
@@ -565,14 +586,28 @@ mod tests {
         })
     }
 
+    fn stops(strings: &[&str], include: bool) -> Stops {
+        Stops {
+            strings: strings.iter().map(|s| s.to_string()).collect(),
+            include,
+        }
+    }
+
     fn read(
         items: Vec<Out>,
         parser: Option<Box<dyn OutputParser>>,
-        stops: &[&str],
+        strings: &[&str],
+    ) -> (Vec<Event>, bool) {
+        read_with(items, parser, stops(strings, false))
+    }
+
+    fn read_with(
+        items: Vec<Out>,
+        parser: Option<Box<dyn OutputParser>>,
+        stops: Stops,
     ) -> (Vec<Event>, bool) {
         let outcome = Outcome::default();
         let stream: OutStream = Box::pin(futures::stream::iter(items));
-        let stops = stops.iter().map(|s| s.to_string()).collect();
         let all = futures::executor::block_on(
             events(stream, outcome.clone(), parser, stops)
                 .flat_map(futures::stream::iter)
@@ -635,6 +670,99 @@ mod tests {
         );
         assert_eq!(runs(&events), vec![Run::Content("abc".into())]);
         assert!(served, "a whole reply's request counts as a success");
+    }
+
+    #[test]
+    fn a_stop_drops_the_stream_before_returning_the_matching_batch() {
+        for include in [false, true] {
+            let outcome = Outcome::default();
+            let (pulled, mut probe) = futures::channel::oneshot::channel();
+            let chunks = futures::stream::iter([text("abcE", 1), text("NDdef", 2)]);
+            let trailing = futures::stream::once(async move {
+                let _ = pulled.send(());
+                text("more", 1)
+            });
+            let stream: OutStream = Box::pin(chunks.chain(trailing));
+            let batches = events(stream, outcome.clone(), None, stops(&["END"], include));
+            let mut batches = Box::pin(batches);
+            futures::executor::block_on(async {
+                let mut all = batches.next().await.unwrap();
+                assert_eq!(probe.try_recv(), Ok(None));
+                assert!(!outcome.is_served());
+
+                all.extend(batches.next().await.unwrap());
+                // Only dropping the tail without polling it cancels the channel.
+                assert!(
+                    probe.try_recv().is_err(),
+                    "the unpolled tail must already be dropped"
+                );
+                assert!(outcome.is_served());
+                if include {
+                    all.extend(batches.next().await.unwrap());
+                }
+                assert!(batches.next().await.is_none());
+                let want = if include { "abcEND" } else { "abc" };
+                assert_eq!(runs(&all), vec![Run::Content(want.into())]);
+                let f = finish(&all);
+                assert_eq!(
+                    (f.reason, f.stop_string.as_deref(), f.usage.completion),
+                    (FinishReason::Stop, Some("END"), 3)
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn an_unmatched_stop_prefix_flushes_when_the_stream_ends() {
+        for include in [false, true] {
+            for reason in [FinishReason::Stop, FinishReason::Length] {
+                let mut chunks = vec![text("abcE", 1), text("N", 1)];
+                if reason == FinishReason::Length {
+                    chunks.push(usage(2, "length"));
+                }
+                let (events, served) = read_with(chunks, None, stops(&["END"], include));
+                assert_eq!(runs(&events), vec![Run::Content("abcEN".into())]);
+                let f = finish(&events);
+                assert_eq!((f.reason, f.stop_string.as_deref()), (reason, None));
+                assert!(!served);
+            }
+        }
+    }
+
+    #[test]
+    fn an_included_stop_string_ends_the_answer_with_it_as_served() {
+        for parsed in [true, false] {
+            let chunks = vec![
+                text("abc", 1),
+                text("ENDdef", 3),
+                text("more", 1),
+                usage(5, "length"),
+            ];
+            let parser = parsed.then(|| {
+                Box::new(ReplyParser::new(false, None, None, false)) as Box<dyn OutputParser>
+            });
+            let (events, served) = read_with(chunks, parser, stops(&["END"], true));
+            let f = finish(&events);
+            assert_eq!(
+                (f.reason, f.stop_string.as_deref(), f.usage.completion),
+                (FinishReason::Stop, Some("END"), 4)
+            );
+            assert_eq!(runs(&events), vec![Run::Content("abcEND".into())]);
+            assert!(served, "a whole reply's request counts as a success");
+        }
+        // a stop that ends in the space the parser drops before a call goes out
+        // through its end, and the call does not
+        let tools = Tools::from([("get_time".to_string(), serde_json::Map::new())]);
+        let parser = Box::new(ReplyParser::new(false, Some(tools), None, false));
+        let chunks = vec![text("Done.\n", 1), text("\n<tool_call>get_time</tool_call>", 2)];
+        let (events, served) = read_with(chunks, Some(parser), stops(&["\n\n"], true));
+        let f = finish(&events);
+        assert_eq!(
+            (f.reason, f.stop_string.as_deref()),
+            (FinishReason::Stop, Some("\n\n"))
+        );
+        assert_eq!(runs(&events), vec![Run::Content("Done.\n\n".into())]);
+        assert!(served);
     }
 
     #[test]
@@ -729,10 +857,16 @@ mod tests {
 
     /// The chat stream's events for `items` and `stops`: each data line's
     /// delta and finish reason, or the line itself.
-    fn chat_stream(items: Vec<Out>, stops: &[&str]) -> Vec<Value> {
-        let parser = Box::new(ReplyParser::new(false, None, None, false));
+    fn chat_stream(items: Vec<Out>, strings: &[&str]) -> Vec<Value> {
+        chat_stream_with(items, glm(None), stops(strings, false))
+    }
+
+    fn chat_stream_with(
+        items: Vec<Out>,
+        parser: Box<dyn OutputParser>,
+        stops: Stops,
+    ) -> Vec<Value> {
         let stream: OutStream = Box::pin(futures::stream::iter(items));
-        let stops = stops.iter().map(|s| s.to_string()).collect();
         let batches = futures::executor::block_on(
             events(stream, Outcome::default(), Some(parser), stops).collect::<Vec<_>>(),
         );
@@ -774,5 +908,168 @@ mod tests {
         assert_eq!(got.len(), 3);
         assert_eq!(got[1]["error"]["code"], 500);
         assert_eq!(got[2], "[DONE]");
+    }
+
+    /// What a client makes of `chat_stream`'s lines: the content, the names
+    /// of the calls, and the finish reason.
+    fn folded(lines: &[Value]) -> (String, Vec<String>, Option<String>) {
+        let (mut content, mut calls, mut reason) = (String::new(), Vec::new(), None);
+        for line in lines {
+            let Some([delta, end]) = line.as_array().map(Vec::as_slice) else {
+                continue;
+            };
+            content.push_str(delta["content"].as_str().unwrap_or(""));
+            for call in delta["tool_calls"].as_array().into_iter().flatten() {
+                if let Some(name) = call["function"]["name"].as_str() {
+                    calls.push(name.to_string());
+                }
+            }
+            if let Some(end) = end.as_str() {
+                reason = Some(end.to_string());
+            }
+        }
+        (content, calls, reason)
+    }
+
+    #[test]
+    fn a_stop_after_whole_calls_finishes_as_tool_calls_and_keeps_the_calls() {
+        let reply = "<tool_call>get_time</tool_call>Done.END more";
+        for include in [false, true] {
+            let want = if include { "Done.END" } else { "Done." };
+            for size in [1, 4, reply.len()] {
+                let (events, served) = read_with(
+                    pieces(reply, size),
+                    Some(glm(Some(time_tool()))),
+                    stops(&["END"], include),
+                );
+                let f = finish(&events);
+                assert_eq!(
+                    (f.reason, f.stop_string.as_deref(), f.cut_call),
+                    (FinishReason::ToolCalls, Some("END"), false),
+                    "include={include} in {size}s"
+                );
+                assert!(served);
+                let body = chat::ChatReply::new("chatcmpl-0".into(), "glm52".into(), false)
+                    .body(&events);
+                let choice = &body["choices"][0];
+                assert_eq!(choice["finish_reason"], "tool_calls");
+                assert_eq!(choice["message"]["content"], want);
+                assert_eq!(
+                    choice["message"]["tool_calls"][0]["function"],
+                    serde_json::json!({"name": "get_time", "arguments": "{}"})
+                );
+                let lines = chat_stream_with(
+                    pieces(reply, size),
+                    glm(Some(time_tool())),
+                    stops(&["END"], include),
+                );
+                assert_eq!(
+                    folded(&lines),
+                    (
+                        want.to_string(),
+                        vec!["get_time".to_string()],
+                        Some("tool_calls".to_string())
+                    ),
+                    "include={include} in {size}s"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_stop_in_the_space_the_parser_holds_ends_the_reply_at_once() {
+        for include in [false, true] {
+            let want = if include { "Done.\n\n" } else { "Done." };
+            let outcome = Outcome::default();
+            let (pulled, mut probe) = futures::channel::oneshot::channel();
+            let chunks = futures::stream::iter([text("Done.", 1), text("\n", 1), text("\n", 1)]);
+            // the stream stays open past the stop: more text, then its usage
+            let trailing = futures::stream::once(async move {
+                let _ = pulled.send(());
+                text("More", 1)
+            });
+            let stream: OutStream = Box::pin(
+                chunks
+                    .chain(trailing)
+                    .chain(futures::stream::iter([usage(4, "stop")])),
+            );
+            let all = futures::executor::block_on(
+                events(stream, outcome.clone(), Some(glm(None)), stops(&["\n\n"], include))
+                    .flat_map(futures::stream::iter)
+                    .collect::<Vec<_>>(),
+            );
+            assert!(
+                probe.try_recv().is_err(),
+                "the chunks after the stop must never be read"
+            );
+            assert!(outcome.is_served());
+            assert_eq!(runs(&all), vec![Run::Content(want.into())]);
+            let f = finish(&all);
+            assert_eq!(
+                (f.reason, f.stop_string.as_deref(), f.usage.completion),
+                (FinishReason::Stop, Some("\n\n"), 3)
+            );
+            let chunks = vec![text("Done.", 1), text("\n", 1), text("\n", 1), text("More", 1)];
+            let lines = chat_stream_with(chunks, glm(None), stops(&["\n\n"], include));
+            assert_eq!(
+                folded(&lines),
+                (want.to_string(), Vec::new(), Some("stop".to_string()))
+            );
+        }
+    }
+
+    #[test]
+    fn held_space_no_stop_ends_in_goes_out_once_or_drops_as_before() {
+        for include in [false, true] {
+            // space the answer goes on after goes out once, with the next text
+            let chunks = vec![
+                text("Done.", 1),
+                text("\n", 1),
+                text(" more", 1),
+                usage(3, "stop"),
+            ];
+            let (events, served) = read_with(chunks, Some(glm(None)), stops(&["\n\n"], include));
+            assert_eq!(runs(&events), vec![Run::Content("Done.\n more".into())]);
+            let f = finish(&events);
+            assert_eq!((f.reason, f.stop_string.as_deref()), (FinishReason::Stop, None));
+            assert!(!served);
+            // space at the end of the reply drops
+            let chunks = vec![text("Done.", 1), text(" \n", 1), usage(2, "length")];
+            let (events, served) = read_with(chunks, Some(glm(None)), stops(&["\n\n"], include));
+            assert_eq!(runs(&events), vec![Run::Content("Done.".into())]);
+            let f = finish(&events);
+            assert_eq!((f.reason, f.stop_string.as_deref()), (FinishReason::Length, None));
+            assert!(!served);
+        }
+    }
+
+    #[test]
+    fn a_stop_split_inside_its_characters_ends_the_reply() {
+        let reply = "aé😀b";
+        // the stop's last byte is the reply's 7th
+        let stop_end = reply.find('b').unwrap();
+        for include in [false, true] {
+            let want = if include { "aé😀" } else { "a" };
+            for size in [1, 2] {
+                for parsed in [false, true] {
+                    let parser = parsed.then(|| glm(None));
+                    let (events, served) =
+                        read_with(pieces(reply, size), parser, stops(&["é😀"], include));
+                    let f = finish(&events);
+                    assert_eq!(
+                        (f.reason, f.stop_string.as_deref(), f.usage.completion),
+                        (FinishReason::Stop, Some("é😀"), stop_end.div_ceil(size) as u64),
+                        "include={include} parsed={parsed} in {size}s"
+                    );
+                    assert_eq!(runs(&events), vec![Run::Content(want.into())]);
+                    assert!(served);
+                }
+                let lines = chat_stream_with(pieces(reply, size), glm(None), stops(&["é😀"], include));
+                assert_eq!(
+                    folded(&lines),
+                    (want.to_string(), Vec::new(), Some("stop".to_string()))
+                );
+            }
+        }
     }
 }
