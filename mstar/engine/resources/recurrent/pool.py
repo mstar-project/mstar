@@ -10,7 +10,7 @@ from __future__ import annotations
 import logging
 import threading
 from collections import OrderedDict
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -878,6 +878,12 @@ class RecurrentStatePool(Resource):
         """A page while snapshots are kept: checkpoints fall every page from a segment's
         start, so only a chunk that starts on a page can keep its boundaries."""
         return self._kv.config.tokens_per_page if self._kv is not None else 1
+
+    def unaligned_rows(self, rids: Collection[str]) -> list[str]:
+        """Those the KV cache doesn't key, once their probe has run (`resolve_cached_prefix`):
+        only a keyed request keeps a snapshot at a chunk end."""
+        with self._lock:
+            return [rid for rid in rids if not any((rid, label) in self._keyed for label in self.config.labels)]
 
     def fingerprint(self) -> bytes:
         """The blocks' shapes and dtypes. The state's dtype changes what the
