@@ -617,8 +617,6 @@ class Array:
     start_lengths: range | None = None                 # with max_len None: the lengths a row's start may have
     kept_windows: Mapping[str, "KeptWindow"] = EMPTY   # with max_len None: by read key, each kept window's base
     verify_span: int = 1    # the most entries one verify step adds per row (1: no verify step)
-    # A final verify may write temporary entries beyond max_len. Only for models whose positions support it.
-    verify_past_end: bool = False
     largest: Mapping[str, int] = EMPTY    # a sized Value: the sizes of the request whose fields take the most bytes
     lookahead: int | None = None    # how far past its own position an entry reads tokens (None: undeclared, as 0)
     prefill_rewrites: bool = False    # a Value each prompt's last step writes whole before any read of it
@@ -646,8 +644,6 @@ class Array:
             raise ValueError(f"{where}.verify_span must be a positive int, got {self.verify_span!r}")
         if self.verify_span > 1 and self.max_len == 0:
             raise ValueError(f"{where}.verify_span: max_len 0 keeps nothing for a verify step to settle")
-        if self.verify_past_end and (self.verify_span == 1 or self.rewritable or not self.max_len):
-            raise ValueError(f"{where}.verify_past_end needs a bounded, append-only array that verifies")
         if not (self.lookahead is None or type(self.lookahead) is int and self.lookahead >= 0):
             raise ValueError(f"{where}.lookahead must be None or an int >= 0, got {self.lookahead!r}")
         if self.lookahead and (self.rewritable or self.max_len == 0):

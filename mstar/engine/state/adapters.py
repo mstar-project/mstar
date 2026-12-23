@@ -1490,14 +1490,13 @@ class Rewind(OpBinding):
     def resource(self, array: Array, key: str) -> str:
         return array.name
 
-    @staticmethod
-    def scratch(span: int) -> int:
-        """From one entry short of the cap, the final block can write ``span`` entries, and the next block
-        already in flight can write another ``span`` before the stop lands."""
-        return 2 * span - 1
-
     def rows(self, layout: Layout, span: int) -> Layout:
-        return replace(layout, scratch=max(layout.scratch, self.scratch(span)))
+        """The rows a request's ``layout`` takes in the pool. Its growth counts the entries a row keeps, and a verify
+        block writes ``span`` entries from the kept length before the settle takes the rejected ones back. The worker
+        has built the next step before a step's stop lands, so after a step that keeps ``cap - 1`` entries in all,
+        one that keeps its whole block and stops, the step after it writes ``span`` more: ``2 * span - 1`` past
+        the kept entries, scratch, which admission reserves."""
+        return replace(layout, scratch=max(layout.scratch, 2 * span - 1))
 
     def attach(self, handle: ArrayHandle, key: str, run: Any) -> None:
         """Give ``handle`` the run of its verify steps over ``run``, the array's pool."""
@@ -3846,10 +3845,9 @@ class PagedStorage(Storage):
 
     def _pool_config(self, array: Array, geometry: tuple, q_heads: int | None) -> PagedKVConfig:
         heads, head_dim, dtype = geometry
-        scratch = Rewind.scratch(array.verify_span) if array.verify_past_end else 0
         return PagedKVConfig(
             num_layers=len(array.layers), num_qo_heads=q_heads, num_kv_heads=heads, head_dim=head_dim,
-            max_seq_len=array.max_len + scratch, verify_scratch=scratch, dtype=dtype, lookahead=array.lookahead or 0,
+            max_seq_len=array.max_len, dtype=dtype, lookahead=array.lookahead or 0,
         )
 
     def _read_specs(
@@ -4685,8 +4683,6 @@ def _bindings(
             raise _no_layout(array, f"positions, which today's resources don't keep on {type(storage).__name__}")
         bound.append(BoundOp(position_key(array), array.positions, binding))
     if array.verify_span > 1:
-        if array.verify_past_end and storage not in (PAGED, PAGED_BY_WALK):
-            raise _no_layout(array, "verify_past_end requires a paged KV array")
         binding = BINDINGS.get((storage, Verify))
         if binding is None:
             raise _no_layout(array, f"verify_span {array.verify_span}, which today's resources settle on no "
