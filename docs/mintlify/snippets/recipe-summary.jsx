@@ -8,7 +8,7 @@
 export const RecipeSummary = ({ models = [], page }) => {
   const tagLabel = {
     text: "text", image: "image", video: "video", audio: "audio", action: "action",
-    embedding: "embedding", state: "robot state", camera: "camera poses",
+    embedding: "embedding", state: "robot state", camera: "camera poses", table: "table",
   };
   const mine = models.filter((m) => m.href.split("#")[0] === page);
   if (!mine.length) return null;

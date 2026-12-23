@@ -104,6 +104,15 @@ class Transcript:
     unfinished: bool = False
 
 
+def _media_string(part: dict, ptype: str, field: str, needs: str) -> str:
+    """``part[ptype][field]``. A part without one is refused: dropped, the model would answer as if nothing was sent."""
+    ref = part.get(ptype)
+    value = ref.get(field) if isinstance(ref, dict) else None
+    if not value or not isinstance(value, str):
+        raise ValueError(f"{ptype} needs {needs}")
+    return value
+
+
 def flatten_messages(
     messages: list, upload_dir: Path, allow_remote: bool = False
 ) -> tuple[str | None, dict[str, list[str]], list[str], list[PromptPart]]:
@@ -163,20 +172,22 @@ def flatten_messages(
                     continue
                 ptype = part.get("type")
                 if ptype == "text":
+                    if part.get("text") is not None and not isinstance(part["text"], str):
+                        raise ValueError("a text part needs a string")
                     if part.get("text"):
                         add_text(part["text"], role)
                 elif ptype in ("image_url", "video_url", "audio_url"):  # video and audio are extensions
-                    url = (part.get(ptype) or {}).get("url", "")
-                    if url:
-                        mod, path = media_io.resolve_media_ref(url, upload_dir, allow_remote=allow_remote)
-                        # a MIME that names no modality (application/octet-stream) takes the part's
-                        add_file(mod if mod != "unknown" else ptype.removesuffix("_url"), path)
+                    url = _media_string(part, ptype, "url", "a URL string")
+                    mod, path = media_io.resolve_media_ref(url, upload_dir, allow_remote=allow_remote)
+                    # a MIME that names no modality (application/octet-stream) takes the part's
+                    add_file(mod if mod != "unknown" else ptype.removesuffix("_url"), path)
                 elif ptype == "input_audio":  # OpenAI-native audio input (base64 + format)
-                    ia = part.get("input_audio") or {}
-                    data, fmt = ia.get("data"), ia.get("format", "wav")
-                    if data:
-                        mod, path = media_io.save_base64(data, fmt, "audio", upload_dir)
-                        add_file(mod, path)
+                    data = _media_string(part, ptype, "data", "a base64 data string")
+                    fmt = part[ptype].get("format")
+                    if fmt is not None and not isinstance(fmt, str):
+                        raise ValueError("input_audio's format must be a string")
+                    mod, path = media_io.save_base64(data, "wav" if fmt is None else fmt, "audio", upload_dir)
+                    add_file(mod, path)
     except BaseException:
         # A refused chat is never submitted, so no deferred cleanup covers
         # the attachments saved before the refusal.
@@ -237,6 +248,22 @@ def check_stop_strings(stops: list[str], field: str) -> list[str]:
     return stops
 
 
+def _chat_stop_strings(req) -> list[str]:
+    """``stop``, as OpenAI takes it: a string or up to 4. The serving layer matches them on the decoded answer and
+    ends the request at the first; their length is capped, as every token is matched against each.
+    mstar-server's ``chat_stop_strings``."""
+    stop = req.stop
+    if stop is None:
+        return []
+    if isinstance(stop, str):
+        stops = [stop]
+    elif isinstance(stop, list) and all(isinstance(s, str) for s in stop):
+        stops = stop
+    else:
+        raise ValueError("stop must be a string or a list of strings")
+    return check_stop_strings(stops, "stop")
+
+
 def _refuse_tool_calls(mk: dict) -> None:
     """Refuse a chat whose fields ``mk`` ask the model to call a tool, where no
     parser splits a call out of the reply: a client sent plain text takes it
@@ -272,28 +299,23 @@ def _refuse_nested_request_fields(mk: dict) -> None:
                          "chat_template_kwargs can't carry it")
 
 
-def _refuse_unserved_chat(req, mk: dict, serves_tool_calls: bool = False,
-                          serves_stop_strings: bool = False) -> None:
-    """Refuse a chat that asks for more than one plain reply: more choices, stop
-    sequences, log probs, sampling penalties, a response format, or a tool call,
-    or that sends a request field under ``chat_template_kwargs``. Every chat
-    adapter starts here. ``mk`` is the request's :func:`_passthrough`; an off
-    value of one of these fields (``logprobs: false``, ``tools: []``) is dropped
-    from it.
+def _refuse_unserved_chat(req, mk: dict, serves_tool_calls: bool = False) -> None:
+    """Refuse a chat that asks for more than one plain reply: more choices, log
+    probs, sampling penalties, a response format, or a tool call, or that sends
+    a request field under ``chat_template_kwargs``; and check its ``stop``,
+    which every chat takes (`_chat_stop_strings`). Every chat adapter starts
+    here. ``mk`` is the request's :func:`_passthrough`; an off value of one of
+    these fields (``logprobs: false``, ``tools: []``) is dropped from it.
 
-    Every chat adapter here returns one choice, ended at a stop token or
-    max_tokens, as plain sampled text, so any of these dropped answers a
-    different request with a 200. An adapter whose output parser splits tool
+    Every chat adapter here returns one choice, ended at a stop token, a stop
+    string or max_tokens, as plain sampled text, so any of these dropped answers
+    a different request with a 200. An adapter whose output parser splits tool
     calls out of the reply (``serves_tool_calls``) keeps the tool fields in
     ``mk`` and checks them itself; the others go through :func:`_refuse_tool_calls`.
-    One whose replies the chat handler ends at a stop string
-    (``serves_stop_strings``) takes ``stop``.
     """
     _refuse_nested_request_fields(mk)
     if req.n not in (None, 1):
         raise ValueError(f"n={req.n}: this model returns one choice")
-    if req.stop and not serves_stop_strings:
-        raise ValueError("stop sequences are not supported; the reply ends at a stop token or max_tokens")
     for name in UNSERVED_CHAT_FIELDS:
         if mk.pop(name, None):
             raise ValueError(f"{name} is not supported")
@@ -309,6 +331,7 @@ def _refuse_unserved_chat(req, mk: dict, serves_tool_calls: bool = False,
         # an adapter that serves tool calls reads parallel_tool_calls itself
         if not (serves_tool_calls and name == "parallel_tool_calls"):
             mk.pop(name, None)
+    _chat_stop_strings(req)
 
 
 def _flatten_template_kwargs(mk: dict) -> None:
@@ -455,10 +478,10 @@ class OpenAIAdapter:
         """Refuses, at startup, a served ``model`` that lacks what this adapter
         reads of it (a ValueError). The default reads nothing."""
 
-    def stop_strings(self, req: ChatCompletionRequest) -> list[str]:  # noqa: ARG002
-        """The strings the chat handler ends the reply at (``stop``). An adapter
-        that does not serve them returns none."""
-        return []
+    def stop_strings(self, req: ChatCompletionRequest) -> list[str]:
+        """The strings the chat handler ends the reply at (``stop``), checked as
+        every chat checks them (`_chat_stop_strings`)."""
+        return _chat_stop_strings(req)
 
     def speech_to_request(self, req: SpeechRequest, upload_dir: Path) -> SubmitArgs:  # noqa: ARG002
         raise NotImplementedError("audio/speech is not supported by this model")
@@ -593,6 +616,10 @@ class Qwen3OmniAdapter(OpenAIAdapter):
     supports_chat = True
     supports_speech = True
     supports_realtime = True
+    # A stop string ends a reply on its text, and mstar-server's whole reply read for stop strings carries no
+    # audio, so a chat that asks for audio takes none. mstar-server's ``STOP_WITH_AUDIO``.
+    _STOP_WITH_AUDIO = ("stop sequences are not supported with audio output; "
+                        "the reply ends at a stop token or max_tokens")
 
     def _voice(self, req) -> str | None:
         audio_cfg = getattr(req, "audio", None) or {}
@@ -605,9 +632,11 @@ class Qwen3OmniAdapter(OpenAIAdapter):
     ) -> SubmitArgs:
         mk = _passthrough(req)
         _refuse_unserved_chat(req, mk)
-        text, file_paths, in_mods, parts = flatten_messages(req.messages, upload_dir)
         # Speech output also emits text, so request both modalities when audio is asked for.
         want_audio = bool(req.modalities and "audio" in req.modalities)
+        if want_audio and self.stop_strings(req):
+            raise ValueError(self._STOP_WITH_AUDIO)
+        text, file_paths, in_mods, parts = flatten_messages(req.messages, upload_dir)
         out_mods = ["text", "audio"] if want_audio else ["text"]
         _apply_sampling(req, mk, temperature_key="thinker_temperature", top_p_key="thinker_top_p")
         voice = self._voice(req)
@@ -1790,16 +1819,12 @@ class TextChatAdapter(OpenAIAdapter):
     supports_chat = True
     # set by a subclass whose output parser splits tool calls out of the reply
     serves_tool_calls = False
-    # set by a subclass whose replies the chat handler ends at a stop string
-    serves_stop_strings = False
 
     def chat_to_request(
         self, req: ChatCompletionRequest, upload_dir: Path, limits: ChatLimits | None = None,
     ) -> SubmitArgs:
         mk = _passthrough(req)
-        _refuse_unserved_chat(req, mk, serves_tool_calls=self.serves_tool_calls,
-                              serves_stop_strings=self.serves_stop_strings)
-        self.stop_strings(req)
+        _refuse_unserved_chat(req, mk, serves_tool_calls=self.serves_tool_calls)
         text, file_paths, modalities, parts = flatten_messages(req.messages, upload_dir, allow_remote=False)
         # an image or audio part was decoded to disk and then dropped: the model
         # answered as if it had seen it
@@ -1825,20 +1850,6 @@ class TextChatAdapter(OpenAIAdapter):
             model_kwargs=mk,
             prompt_parts=parts,
         )
-
-    def stop_strings(self, req: ChatCompletionRequest) -> list[str]:
-        """``stop``, as OpenAI takes it: a string or up to 4. The serving layer
-        matches them on the decoded answer and ends the request at the first;
-        their length is capped, as every token is matched against each."""
-        if not self.serves_stop_strings or req.stop is None:
-            return []
-        if isinstance(req.stop, str):
-            stops = [req.stop]
-        elif isinstance(req.stop, list) and all(isinstance(s, str) for s in req.stop):
-            stops = req.stop
-        else:
-            raise ValueError("stop must be a string or a list of strings")
-        return check_stop_strings(stops, "stop")
 
 
 # Without a grammar the prompt can open a call but not hold its name to the tools offered: a name the
@@ -1874,7 +1885,6 @@ class GlmChatAdapter(TextChatAdapter):
     supports_messages = True
     supports_responses = True
     serves_tool_calls = True
-    serves_stop_strings = True
 
     def __init__(self, *, always_thinks: bool, reasoning_efforts: tuple[str, ...]):
         self.always_thinks = always_thinks

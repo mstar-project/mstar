@@ -285,6 +285,7 @@ def test_the_bridge_relays_one_error():
     bridge.server = s
     # as _submit does: submission 1's token names this submission's key
     bridge._keys = {1: s.submission_key("X")}
+    bridge._fanout_tasks = {}
     assert bridge._keys[1] == pw.inputs[0].request_id
     sent = []
     bridge._send = sent.append
