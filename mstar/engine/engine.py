@@ -3494,7 +3494,9 @@ class Engine:
         self, node_name: str, graph_walk: str, request_info: CurrentForwardPassInfo, rid: int,
     ) -> int | None:
         """What `input_sequence_len` will measure ``rid``'s next step of ``graph_walk`` at, known before the
-        step's inputs exist from the layout the request came with. None where no resource of the node has it."""
+        step's inputs exist from the layout the request came with. None where no resource of the node has it.
+        Only at one rank does it leave out the cached prefix: above one, the probe answers only from a lease,
+        which this doesn't take, so the row measures whole."""
         lens = {r.next_step_len(rid, node_name, graph_walk) for r in self._submodules[node_name].resources.values()}
         lens.discard(None)
         if len(lens) != 1:
