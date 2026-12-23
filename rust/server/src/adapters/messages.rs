@@ -50,32 +50,34 @@ pub fn flatten_messages(
             let ptype = obj.get("type").and_then(Value::as_str).unwrap_or("");
             match ptype {
                 "text" => {
-                    if let Some(t) = obj.get("text").and_then(Value::as_str) {
-                        if !t.is_empty() {
-                            add_text(&mut parts, t, role);
+                    if let Some(val) = obj.get("text") {
+                        if !val.is_null() {
+                            let t = val
+                                .as_str()
+                                .ok_or_else(|| "a text part needs a string".to_string())?;
+                            if !t.is_empty() {
+                                add_text(&mut parts, t, role);
+                            }
                         }
                     }
                 }
                 "image_url" | "video_url" | "audio_url" => {
-                    let url = nested_url(obj, ptype);
-                    if !url.is_empty() {
-                        let fallback = ptype.trim_end_matches("_url");
-                        let (m, p) = media::resolve_media_ref(&url, upload_dir, allow_remote)?;
-                        let m = if m == "unknown" { fallback.to_string() } else { m };
-                        add_file(&mut parts, &mut saved.paths, m, p);
-                    }
+                    let url = media_string(obj, ptype, "url", "a URL string")?;
+                    let fallback = ptype.trim_end_matches("_url");
+                    let (m, p) = media::resolve_media_ref(url, upload_dir, allow_remote)?;
+                    let m = if m == "unknown" { fallback.to_string() } else { m };
+                    add_file(&mut parts, &mut saved.paths, m, p);
                 }
                 "input_audio" => {
                     // OpenAI-native audio input: base64 + format.
-                    let ia = obj.get("input_audio").and_then(Value::as_object);
-                    if let Some(ia) = ia {
-                        let data = ia.get("data").and_then(Value::as_str).unwrap_or("");
-                        let fmt = ia.get("format").and_then(Value::as_str).unwrap_or("wav");
-                        if !data.is_empty() {
-                            let (m, p) = media::save_base64(data, fmt, "audio", upload_dir)?;
-                            add_file(&mut parts, &mut saved.paths, m, p);
-                        }
-                    }
+                    let data = media_string(obj, ptype, "data", "a base64 data string")?;
+                    let fmt = match obj[ptype].get("format") {
+                        None | Some(Value::Null) => "wav",
+                        Some(Value::String(fmt)) => fmt,
+                        Some(_) => return Err("input_audio's format must be a string".to_string()),
+                    };
+                    let (m, p) = media::save_base64(data, fmt, "audio", upload_dir)?;
+                    add_file(&mut parts, &mut saved.paths, m, p);
                 }
                 _ => {}
             }
@@ -128,14 +130,19 @@ pub(super) fn add_text(parts: &mut Vec<Part>, text: &str, role: &str) {
     });
 }
 
-/// `{ "<key>": { "url": "..." } }` -> the url string (or "").
-pub(super) fn nested_url(obj: &Map<String, Value>, key: &str) -> String {
-    obj.get(key)
-        .and_then(Value::as_object)
-        .and_then(|o| o.get("url"))
+/// `part[ptype][field]`. A part without one is refused: dropped, the model would
+/// answer as if nothing was sent.
+fn media_string<'a>(
+    part: &'a Map<String, Value>,
+    ptype: &str,
+    field: &str,
+    needs: &str,
+) -> Result<&'a str, String> {
+    part.get(ptype)
+        .and_then(|media| media.get(field))
         .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string()
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| format!("{ptype} needs {needs}"))
 }
 
 /// `max_completion_tokens`, else `max_tokens`, as Python reads them: an
@@ -233,7 +240,7 @@ pub(super) fn text_only_chat(req: &ChatCompletionRequest, upload_dir: &Path) -> 
             return refuse(format!("{name} must be at least 1, got {v}"));
         }
     }
-    // n, stop and the unserved fields were refused, or dropped, by refuse_unserved_chat
+    // n and the unserved fields were refused, or dropped, and stop checked, by refuse_unserved_chat
     let mut mk: Map<String, Value> = req.extra.clone().into_iter().collect();
     apply_sampling(
         &mut mk,
@@ -275,10 +282,29 @@ const CHAT_ENVELOPE_FIELDS: [&str; 6] =
 const TOOL_FIELDS: [&str; 4] = ["tools", "tool_choice", "functions", "function_call"];
 
 /// [`ChatCompletionRequest`]'s declared fields.
-pub(super) const DECLARED_CHAT_FIELDS: [&str; 13] = [
-    "messages", "model", "temperature", "top_p", "max_tokens", "max_completion_tokens", "n", "stop", "seed",
-    "stream", "stream_options", "modalities", "audio",
+pub(super) const DECLARED_CHAT_FIELDS: [&str; 14] = [
+    "messages", "model", "temperature", "top_p", "max_tokens", "max_completion_tokens", "n", "stop",
+    "include_stop_str_in_output", "seed", "stream", "stream_options", "modalities", "audio",
 ];
+
+/// `stop`, as OpenAI takes it: a string or up to 4 (`_chat_stop_strings` in
+/// `api_server/openai/adapters.py`). The chat route matches them on the decoded
+/// answer and ends the request at the first; their length is capped, as every
+/// token is matched against each.
+pub(super) fn chat_stop_strings(req: &ChatCompletionRequest) -> Result<Vec<String>, String> {
+    let stops: Vec<String> = match &req.stop {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::String(s)) => vec![s.clone()],
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|s| s.as_str().map(str::to_string))
+            .collect::<Option<_>>()
+            .ok_or("stop must be a string or a list of strings")?,
+        Some(_) => return Err("stop must be a string or a list of strings".to_string()),
+    };
+    crate::reply::check_stops(&stops, "stop")?;
+    Ok(stops)
+}
 
 /// Whether a chat's top level carries `field` for the server to read, or set
 /// (`reply_prefix`, from tool_choice), itself: the declared fields and the ones the
@@ -314,28 +340,22 @@ fn refuse_nested_request_fields(mk: &BTreeMap<String, Value>) -> Result<(), Stri
     }
 }
 
-/// Refuse a chat that asks for more than one plain reply: more choices, stop
-/// sequences, log probs, sampling penalties, a response format, or a tool
-/// call, or that sends a request field under `chat_template_kwargs`. The
-/// rules are `_refuse_unserved_chat` in `api_server/openai/adapters.py`. `mk`
-/// is the request's passthrough; an off value of one of these fields
-/// (`logprobs: false`, `tools: []`) is dropped from it. An adapter that serves
-/// tool calls keeps the tool fields and `parallel_tool_calls` and checks them
-/// itself; one that serves stop strings takes `stop`.
+/// Refuse a chat that asks for more than one plain reply: more choices, log
+/// probs, sampling penalties, a response format, or a tool call, or that sends
+/// a request field under `chat_template_kwargs`; and check its `stop`, which
+/// every chat takes. The rules are `_refuse_unserved_chat` in
+/// `api_server/openai/adapters.py`. `mk` is the request's passthrough; an off
+/// value of one of these fields (`logprobs: false`, `tools: []`) is dropped
+/// from it. An adapter that serves tool calls keeps the tool fields and
+/// `parallel_tool_calls` and checks them itself.
 pub(super) fn refuse_unserved_chat(
     req: &ChatCompletionRequest,
     mk: &mut BTreeMap<String, Value>,
     serves_tool_calls: bool,
-    serves_stop_strings: bool,
 ) -> Result<(), String> {
     refuse_nested_request_fields(mk)?;
     if let Some(n) = req.n.filter(|&n| n != 1) {
         return Err(format!("n={n}: this model returns one choice"));
-    }
-    if !serves_stop_strings && req.stop.as_ref().is_some_and(truthy) {
-        return Err(
-            "stop sequences are not supported; the reply ends at a stop token or max_tokens".to_string(),
-        );
     }
     if let Some(name) = UNSERVED_CHAT_FIELDS.iter().find(|&&f| mk.get(f).is_some_and(truthy)) {
         return Err(format!("{name} is not supported"));
@@ -386,6 +406,7 @@ pub(super) fn refuse_unserved_chat(
             mk.remove(name);
         }
     }
+    chat_stop_strings(req)?;
     Ok(())
 }
 

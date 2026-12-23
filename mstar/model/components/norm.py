@@ -166,6 +166,55 @@ class RMSNormGated(nn.Module):
         return f"{self.hidden_size}, eps={self.variance_epsilon}"
 
 
+class MambaRMSNormGated(nn.Module):
+    """Mamba-2 grouped gated RMSNorm (``norm_before_gate=False``).
+
+    Unlike :class:`RMSNormGated` (which normalizes then gates per head for
+    delta-net), Mamba-2 gates first (``y * silu(z)``) and then RMS-normalizes
+    within each group of ``group_size`` channels before scaling by ``weight``.
+    Uses the fused Triton ``rmsnorm_fn`` kernel on CUDA when available (resolved
+    via :meth:`warmup_kernels` or on first CUDA call, never on CPU/meta build).
+    """
+
+    def __init__(self, dim: int, eps: float, group_size: int):
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(dim))
+        self.eps = eps
+        self.group_size = group_size
+        self.n_groups = dim // group_size
+        self._triton_fn = None
+        self._triton_resolved = False
+
+    def warmup_kernels(self) -> None:
+        """Resolve the fused Triton kernel ahead of the first CUDA step."""
+        if not self._triton_resolved:
+            from mstar.utils.mamba_ssm_kernels import resolve_gated_rmsnorm
+
+            self._triton_fn = resolve_gated_rmsnorm()
+            self._triton_resolved = True
+
+    def forward(self, y: torch.Tensor, z: torch.Tensor) -> torch.Tensor:
+        if y.device.type == "cuda":
+            if not self._triton_resolved:
+                self.warmup_kernels()
+            if self._triton_fn is not None:
+                from mstar.utils.mamba_ssm_kernels import run_triton_gated_rmsnorm
+
+                return run_triton_gated_rmsnorm(
+                    self._triton_fn, y, self.weight, z, self.eps, self.group_size,
+                )
+        dtype = y.dtype
+        yf = y.float() * F.silu(z.float())
+        shape = yf.shape
+        yf = yf.reshape(*shape[:-1], self.n_groups, self.group_size)
+        yf = yf * torch.rsqrt(yf.pow(2).mean(-1, keepdim=True) + self.eps)
+        yf = yf.reshape(shape)
+        return (yf * self.weight.float()).to(dtype)
+
+    def extra_repr(self) -> str:
+        return f"{self.weight.numel()}, eps={self.eps}, group_size={self.group_size}"
+
+
 class AdaRMSNorm(nn.Module):
     """RMSNorm with adaRMS conditioning.
 
