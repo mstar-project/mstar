@@ -64,6 +64,7 @@ def _walks(parts: list) -> list[tuple[str, int]]:
 
 def _config(
     parts: list, text_walk: str = TEXT_WALK, image_walk: str = IMAGE_WALK, decode: int = 0, opens: tuple | None = None,
+    image_advance: int = 1,
 ) -> KVReqConfig:
     """What the preprocess worker sends for ``parts``, keyed by its own code. ``opens``
     holds the indices of the parts that open a step, by default every part."""
@@ -72,7 +73,7 @@ def _config(
         if isinstance(part, list)
         # The span's source holds the digest itself, which the stand-in `_digest` returns.
         else Span(
-            "digest", image_walk, slots, 1, part[1] if isinstance(part, tuple) else DIGEST,
+            "digest", image_walk, slots, image_advance, part[1] if isinstance(part, tuple) else DIGEST,
             opens_step=opens is None or i in opens,
         )
         for i, (part, (_, slots)) in enumerate(zip(parts, _walks(parts), strict=True))
@@ -175,16 +176,17 @@ def test_each_walk_the_cache_serves_moves_the_counter_by_its_advance_before_the_
     )
 
 
-def _one_row(parts: list = PARTS) -> tuple[_Node, int]:
+def _one_row(parts: list = PARTS, image_advance: int = 1) -> tuple[_Node, int]:
     """A request whose text and image spans are one row of one step, after an
     earlier request wrote them the same way."""
     node = _Node.__new__(_Node)
     _TextNode.__init__(node)
     node.kv.enable_prefix_cache(ROOT, {"main": KeyedWalks((IMAGE_WALK,), ("decode",))})
-    node.runner.ingest_request("seed", {"kv": _config(parts, text_walk=IMAGE_WALK, opens=(0,))})
+    laid_out = {"text_walk": IMAGE_WALK, "opens": (0,), "image_advance": image_advance}
+    node.runner.ingest_request("seed", {"kv": _config(parts, **laid_out)})
     length = sum(slots for _, slots in _walks(parts))
     node.step("seed", length, IMAGE_WALK)
-    node.runner.ingest_request(RID, {"kv": _config(parts, text_walk=IMAGE_WALK, opens=(0,))})
+    node.runner.ingest_request(RID, {"kv": _config(parts, **laid_out)})
     return node, length
 
 
@@ -206,6 +208,19 @@ def test_a_partly_served_row_leaves_the_counter_where_its_own_positions_start():
     assert prefix.tokens == 4 * PAGE_SIZE and prefix.position == 0, (
         "a row places its own positions, so prepared again it has to read the counter it was prepared at"
     )
+
+
+@pytest.mark.parametrize("own_positions, moved", [(False, 4 * PAGE_SIZE), (True, 0)], ids=["counter", "custom_pos_ids"])
+def test_a_partly_served_row_of_a_position_a_slot_moves_the_counter_unless_it_places_its_own(own_positions, moved):
+    """As a step of Qwen3-Omni's audio places its own (`custom_pos_ids`), though each slot is one position."""
+    node, length = _one_row(image_advance=IMAGE)
+    row = ARNodeInputs(input_seq_len=length, custom_pos_ids=torch.zeros(3, length) if own_positions else None)
+
+    prefix = node.runner.resolve_cached_prefix(RID, NODE, IMAGE_WALK, row)
+    node.runner.apply_cached_prefix(RID, NODE, IMAGE_WALK, row, prefix)
+
+    assert (prefix.tokens, prefix.position) == (4 * PAGE_SIZE, moved)
+    assert node.rope.position(RID, "main") == moved
 
 
 def test_a_whole_row_the_cache_holds_moves_the_counter_past_its_spans():
@@ -531,46 +546,22 @@ def test_a_prompt_prefilled_beside_a_decode_is_matched_by_its_repeat():
     )
 
 
-def test_partial_hit_in_counter_positioned_multi_span_step_advances_position_only_without_custom_pos_ids():
-    """A multi-span step (text + image digest + text) advancing one position per slot moves the counter on a partial
-    hit when it uses the counter (custom_pos_ids is None), and leaves it at 0 when the step places custom positions
-    (such as Qwen3-Omni audio)."""
-    from mstar.engine.resources.base import CachedPrefix
-
-    spans = (
-        PrefixSpan(10, 10, IMAGE_WALK),
-        PrefixSpan(20, 20, IMAGE_WALK, digest=DIGEST, opens_step=False),
-        PrefixSpan(10, 10, IMAGE_WALK, opens_step=False),
-    )
-    cursor = SpanCursor(spans)
-    step = cursor.next_step(IMAGE_WALK)
-    assert KVManager._answer("main", cursor, step, 16) == CachedPrefix("main", 16, 16)
-    cursor.custom_positions = True
-    assert KVManager._answer("main", cursor, step, 16) == CachedPrefix("main", 16, 0)
-
-
-def test_page_layout_slices_whole_step_text_tensor_across_multi_span_digest_layout():
-    """When a multi-span step (ids + digest + ids) shares one whole-step text_inputs tensor, _page_layout slices each
-    ids span at its step offset and yields identical page ids and items to per-span tensors."""
-    from mstar.api_server.data_worker import PreprocessWorkerThread
-    from mstar.model.base import PrefixKeys, Span
-
-    worker = PreprocessWorkerThread.__new__(PreprocessWorkerThread)
-    pk = PrefixKeys("text_inputs", (IMAGE_WALK,))
-    head, tail = [1, 2, 3, 4], [5, 6, 7, 8, 9, 10]
-    whole = torch.tensor(head + [999] * 6 + tail, dtype=torch.long)
-    layout = (
+def test_ids_spans_read_a_tensor_that_holds_their_whole_step_at_their_offsets():
+    """A step's ids come as a tensor per ids span, or as one tensor over all its slots, the image's included."""
+    steps = [([1, 2, 3, 4], [5, 6, 7, 8, 9, 10]), ([11, 12], [13])]
+    layout = tuple(span for head, tail in steps for span in (
         Span("ids", IMAGE_WALK, len(head), len(head), "text_inputs"),
         Span("digest", IMAGE_WALK, 6, 6, ("image", 0), opens_step=False),
         Span("ids", IMAGE_WALK, len(tail), len(tail), "text_inputs", opens_step=False),
-    )
-    digests = [None, DIGEST, None]
-    pages, items = worker._page_layout(pk, layout, digests, {"text_inputs": [whole]}, page_size=8)
-    split_pages, split_items = worker._page_layout(
-        pk, layout, digests,
-        {"text_inputs": [torch.tensor(head, dtype=torch.long), torch.tensor(tail, dtype=torch.long)]},
-        page_size=8,
-    )
-    assert pages == split_pages and items == split_items
-    assert pages == [head, tail]
-    assert 0 in items and 1 in items
+    ))
+
+    def page_layout(entries):
+        return PreprocessWorkerThread._page_layout(
+            None, PrefixKeys("text_inputs", (IMAGE_WALK,)), layout, [None, DIGEST, None] * 2,
+            {"text_inputs": [torch.tensor(ids) for ids in entries]}, 8,
+        )
+
+    pages, items = page_layout([head + [999] * 6 + tail for head, tail in steps])
+
+    assert pages == [[1, 2, 3, 4], [5, 6, 7, 8, 9, 10], [11, 12], [13]]
+    assert (pages, items) == page_layout([ids for step in steps for ids in step])
