@@ -10,7 +10,7 @@ from torch import nn
 from mstar.engine.resources import StepContext, StepRunner
 from mstar.engine.resources.base import CachedPrefix
 from mstar.model.inkling2 import inkling2_model as ink
-from mstar.model.inkling2.processing import MAX_IMAGE_TOKENS
+from mstar.model.inkling2.processing import MAX_IMAGE_TOKENS, MAX_REQUEST_IMAGE_TOKENS
 from mstar.model.inkling2.prompt import FRAMING, IMAGE_MARKER_ID, IMAGE_SLOT_ID, InklingPrompt
 from mstar.model.inkling2.submodules import LLMSubmodule
 from mstar.model.keys import KV_CACHE
@@ -153,7 +153,15 @@ def test_a_prefix_hit_ending_inside_an_image_runs_the_rest_of_it(prompt, image, 
     torch.testing.assert_close(prompt.ran(), prompt.expected[held:])
 
 
-def test_the_token_limit_counts_every_image_of_a_request(make_model):
-    half = torch.empty(3, 1, (MAX_IMAGE_TOKENS // 2 + 1) * 40, dtype=torch.uint8)
-    with pytest.raises(ValueError, match=f"image tokens per request, got {MAX_IMAGE_TOKENS + 2}"):
-        make_model().process_prompt(None, ["image"] * 2, ["text"], {"image_inputs": [half, half]})
+def test_a_chat_can_hold_several_large_images_up_to_the_request_limit(make_model):
+    model, count = make_model(), MAX_REQUEST_IMAGE_TOKENS // MAX_IMAGE_TOKENS
+
+    def tokens(images: int) -> list[int]:
+        # one pixel high, so an image of the most tokens stays small
+        largest = torch.zeros(3, 1, MAX_IMAGE_TOKENS * 40, dtype=torch.uint8)
+        out = model.process_prompt(None, ["image"] * images, ["text"], {"image_inputs": [largest] * images})
+        return out.metadata[MEDIA_LAYOUT]["tokens"]
+
+    assert tokens(2) == [MAX_IMAGE_TOKENS] * 2
+    with pytest.raises(ValueError, match=f"image tokens per request, got {MAX_IMAGE_TOKENS * (count + 1)}"):
+        tokens(count + 1)

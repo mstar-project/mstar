@@ -19,11 +19,17 @@ from mstar.model.media_limits import IMAGE_FORMATS, check_image_size
 
 # 8192 merged patches are 75 MiB of bf16 pixels and 32768 native patches, plus one CLS per image.
 MAX_IMAGE_TOKENS = 8192
+# Eight images of that size, since a chat sends its earlier images again. Images of ordinary shape reach the
+# request's pixel limit first (`media_limits.max_image_pixels`), and thin ones, a token for 40 pixels, this one.
+MAX_REQUEST_IMAGE_TOKENS = 8 * MAX_IMAGE_TOKENS
 
 
-def check_image_tokens(slots: int) -> None:
-    if slots > MAX_IMAGE_TOKENS:
-        raise ValueError(f"Inkling 2 accepts at most {MAX_IMAGE_TOKENS} image tokens per request, got {slots}")
+def image_tokens(height: int, width: int, tile: int) -> int:
+    """The tokens an image takes, one per whole or partly filled tile, refused over ``MAX_IMAGE_TOKENS``."""
+    tokens = math.ceil(height / tile) * math.ceil(width / tile)
+    if tokens > MAX_IMAGE_TOKENS:
+        raise ValueError(f"Inkling 2 accepts at most {MAX_IMAGE_TOKENS} tokens per image, and this one takes {tokens}")
+    return tokens
 
 
 def check_image_header(filepath: str, tile: int) -> None:
@@ -34,7 +40,7 @@ def check_image_header(filepath: str, tile: int) -> None:
     check_image_size(filepath)
     with Image.open(filepath, formats=IMAGE_FORMATS) as image:
         width, height = image.size
-    check_image_tokens(math.ceil(height / tile) * math.ceil(width / tile))
+    image_tokens(height, width, tile)
 
 
 def load_image_settings(local_dir: str | Path, tokenizer, tile: int) -> dict[str, float | int]:

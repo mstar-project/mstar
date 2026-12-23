@@ -136,7 +136,7 @@ reply = client.chat.completions.create(
 print(reply.choices[0].message.content)
 ```
 
-- Each image uses `ceil(height / 40) × ceil(width / 40)` image tokens, plus message framing. An 800 × 600 image uses 300 image tokens. The total across one request is capped at 8,192 image tokens. These count toward the model context. Upload and decoded pixel limits also apply.
+- Each image uses `ceil(height / 40) × ceil(width / 40)` image tokens, plus message framing. An 800 × 600 image uses 300 image tokens and a 12-megapixel photo 7,676. One image can use up to 8,192, and all the images of a request, including those of earlier chat turns, up to 65,536. Image tokens count toward the model context. Upload and decoded pixel limits also apply.
 - The loader reads PNG, JPEG, WebP and GIF. It takes the first frame, applies EXIF orientation, composites transparency on a gray checkerboard and pads the right and bottom edges without resizing.
 - Prefix caching keys both text tokens and image digests across turns, including with DSpark enabled.
 
