@@ -1,6 +1,7 @@
 """Record transformers' Inkling 2 Mini on image prompts, the oracle for M*'s vision node.
 
-Same venv and GPU as `record.py`:
+Same venv as `record.py`, on one B300: the 12 MP photo needs over 190 GiB in the reference's tower and runs out of
+memory on an H200.
 
   python -I test/inkling2/record_vision.py OUT_DIR [--only a,b]
 
@@ -35,7 +36,7 @@ REPO = Path(__file__).resolve().parents[2]
 BAGEL, LOGO, SOCIAL = (REPO / "test/manual/bagel/bagel.png", REPO / "assets/mstar-logo.png",
                        REPO / "assets/mstar-social.png")
 # name -> (source, size): a 12 MP phone photo's size, 7,676 tokens, whose 30,705 tower rows pass the largest
-# captured tower step; and 5120 x 2560, the 8,192 tokens a request may hold, whose text takes the prompt past the
+# captured tower step; and 5120 x 2560, the 8,192 tokens an image may take, whose text takes the prompt past the
 # 8,192-token step budget alone
 LARGE = {"photo_12mp.png": (BAGEL, (4032, 3024)), "limit_13mp.png": (SOCIAL, (5120, 2560))}
 
