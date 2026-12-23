@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from mstar.engine.resources.attn.workspace import WorkspacePool
     from mstar.engine.resources.context_parallel import ContextParallel
     from mstar.engine.resources.kv.transfer import TransferEngineInfo
+    from mstar.model.submodule_base import NodeInputs
 
 
 @dataclass(frozen=True)
@@ -299,6 +300,16 @@ class Resource(ResidentHooks, ABC):
         prepares, before it asks about any of them; an answer about a bucket that reads what that bucket's runner
         gave holds whatever order the runners prepare in."""
 
+    def can_replay_step(self, graph_walk: str, inputs: Sequence[NodeInputs] | None) -> bool:
+        """Whether this step can replay a whole-forward capture, before bucket selection.
+
+        Unlike `can_capture_step`, this sees the real, unpadded rows. Before input preparation
+        the plan thread passes None. Return False then to defer the decision until the inputs
+        are ready. A refusal on prepared inputs runs the step eagerly. Use only facts shared
+        by all ranks.
+        """
+        return True
+
     @property
     def deferred_bytes(self) -> int:
         """Device memory this resource keeps free for tensors it holds none of at load, which the capture plan
@@ -525,6 +536,10 @@ class Resource(ResidentHooks, ABC):
         A resource that overrides it asks nothing more of a waiting request (`ask` returns None) only once `reserve`
         would take nothing for it, and the request may then start wherever it stands in this resource's queue."""
         return 0
+
+    def bind_oldest_return(self, is_oldest_return: Callable[[str], bool]) -> None:
+        """Provide the predicate for the oldest asker waiting to return on this resource."""
+        return
 
     def unreserve(self, rid: str) -> None:
         """Give back what `reserve` took, because another resource ``rid`` asks didn't fit."""

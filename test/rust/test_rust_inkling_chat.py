@@ -109,6 +109,14 @@ REPLY_CASES = {
     "two-calls-then-text": ({"tools": [WEATHER, TIME]},
                             _call("get_weather", '{"city":"Paris","days":3}') + _call("get_time", "{}")
                             + f"{M}{TEXT}Done.{END}", "stop", False),
+    # a stop string after whole calls still finishes as "tool_calls", and the calls stay in it
+    "two-calls-then-stop": ({"tools": [WEATHER, TIME], "stop": ["ne."]},
+                            _call("get_weather", '{"city":"Paris","days":3}') + _call("get_time", "{}")
+                            + f"{M}{TEXT}Done. More{END}", "stop", True),
+    "two-calls-then-stop-included": ({"tools": [WEATHER, TIME], "stop": ["ne."],
+                                      "include_stop_str_in_output": True},
+                                     _call("get_weather", '{"city":"Paris","days":3}') + _call("get_time", "{}")
+                                     + f"{M}{TEXT}Done. More{END}", "stop", True),
     "forced-one": ({"tools": [WEATHER], "tool_choice": "required"}, f'{{"city":"Oslo"}}}}{END}', "stop", False),
     # a named function's call is the reply, which ends with it
     "forced-named": ({"tools": [WEATHER, TIME], "tool_choice": {"type": "function", "function": {
@@ -137,12 +145,16 @@ REPLY_CASES = {
 }
 _ROME = {"name": "get_weather", "arguments": '{"city":"Rome"}'}
 _OSLO = {"name": "get_weather", "arguments": '{"city":"Oslo"}'}
+_TWO_CALLS = [{"name": "get_weather", "arguments": '{"city":"Paris","days":3}'},
+              {"name": "get_time", "arguments": "{}"}]
 # name: (reasoning_content, content, tool_calls, finish_reason)
 REPLY_EXPECTED = {
     "reasoning-then-text": ("Two plus two.", "It is 4.", [], "stop"),
     "tool-call": ("Need weather.", "", [{"name": "get_weather", "arguments": '{"city":"Paris"}'}], "tool_calls"),
     "two-calls-then-text": ("", "Done.", [{"name": "get_weather", "arguments": '{"city":"Paris","days":3}'},
                                           {"name": "get_time", "arguments": "{}"}], "tool_calls"),
+    "two-calls-then-stop": ("", "Do", _TWO_CALLS, "tool_calls"),
+    "two-calls-then-stop-included": ("", "Done.", _TWO_CALLS, "tool_calls"),
     "forced-one": ("", "", [_OSLO], "tool_calls"),
     "forced-named": ("", "", [_OSLO], "tool_calls"),
     "parallel-off": ("", "", [_ROME], "tool_calls"),

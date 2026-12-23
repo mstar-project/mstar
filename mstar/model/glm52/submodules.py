@@ -27,12 +27,11 @@ from mstar.engine.state import (
     at_last_token,
     position,
     positions,
-    prefill_capture_key,
     sample,
     settle,
     verify,
 )
-from mstar.model.components.mtp_prefill import next_ids
+from mstar.model.components.mtp_prefill import mtp_prefill_key, next_ids
 from mstar.model.glm52.config import INDEX_KEYS, KV, MTP_SEED, PROMPT_LEN, SAMPLER, Glm52ModelConfig
 from mstar.model.submodule_base import (
     ARNodeInputs,
@@ -163,8 +162,8 @@ class Glm52LLMSubmodule(ARNodeSubmodule):
             ],
             state=state,
             cg_key_info=(
-                prefill_capture_key(inputs, mid_prompt_eager=self.mtp_k > 0)
-                if self.config.dsa_long_context and graph_walk == "prefill" else None
+                mtp_prefill_key(inputs)
+                if self.mtp_k and self.config.dsa_long_context and graph_walk == "prefill" else None
             ),
         )
 
@@ -188,9 +187,10 @@ class Glm52LLMSubmodule(ARNodeSubmodule):
         per_request_input_metadata: Mapping[int, InputMetadata] | None = None, **kwargs,
     ) -> str | None:
         # the same key `declare_step` stamps, from the engine's metadata where it reads each row's inputs
-        if not (self.config.dsa_long_context and graph_walk == "prefill"):
+        if not (self.mtp_k and self.config.dsa_long_context and graph_walk == "prefill"):
             return None
-        return prefill_capture_key((per_request_input_metadata or {}).values(), mid_prompt_eager=self.mtp_k > 0)
+        return mtp_prefill_key((per_request_input_metadata or {}).values())
+
     def step_is_input_free(self, graph_walk: str) -> bool:
         # every decode row spans one block, as the capture's template row does, and declares nothing else
         return graph_walk == "decode"

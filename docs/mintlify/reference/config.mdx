@@ -43,7 +43,7 @@ A group's `ranks` form lockstep instances of `cfg_size * sp_size * tp_size` rank
 |---|---|---|
 | `rank_devices` | rank `n` on device `n` | Mapping of rank to device index, so several ranks share a GPU, for example `{1: 0}`. |
 | `gpu_memory_fraction` | unset | Share of its GPU's memory a worker plans its graph captures within, for workers that share a GPU. It counts PyTorch allocations, not the CUDA context or NCCL buffers. Unset, capture plans against whatever is free. |
-| `mps` | `false` | Run the workers as clients of a CUDA MPS daemon the conductor starts. NVIDIA only, and needs `nvidia-cuda-mps-control` on `PATH`. |
+| `colocate_workers` (alias `mps`) | `false` | Colocate workers sharing one GPU. On NVIDIA, the conductor starts a CUDA MPS daemon (needs `nvidia-cuda-mps-control` on `PATH`). On AMD ROCm, the config starts with no daemon because the GPU schedules each worker's hardware queues directly (overlap gains are unmeasured on AMD). |
 
 ## Model setup {#model-setup}
 
@@ -168,7 +168,7 @@ A KV cache, attention, LoRA pool or recurrent state resolves one dtype at load. 
 
 If none applies, loading fails. That happens when a node keeps its build dtypes without autocast (`param_dtype=None`, `autocast=False`), or when the nodes compute in different dtypes. Declare the dtype in those cases, since the engine never falls back to fp32. A resource can store in a different dtype from its nodes: an fp32 node whose `KVEntry` declares `dtype=torch.bfloat16` gets bf16 pages, and its attention is planned in bf16.
 
-A declared KV, attention or LoRA dtype must be float16, bfloat16 or float32 (float64 for a CPU reference run). fp8 and fp4 need scales and a kernel that reads them, so they fail at load, as do integer and bool dtypes. FlashInfer, FlashInfer MLA, `rel_bias` and dense attention have float16 and bfloat16 kernels only, so a paged attention or cross-attention on one of them that resolves to float32 fails at load. Of the CUDA backends that read a KV cache, only flex, which reads ring caches, takes float32. RoPE stores nothing on CUDA, and its `rope_dtype` and `rope_table_dtype` set the rotation's math and table. On XPU, the cos/sin cache is stored in `rope_dtype`, otherwise in the nodes' dtype.
+A declared KV, attention or LoRA dtype must be float16, bfloat16 or float32 (float64 for a CPU reference run). fp8 and fp4 need scales and a kernel that reads them, so they fail at load, as do integer and bool dtypes. In a KV pool's or LoRA's `resources.<key>.dtype`, all of these are refused earlier, at validation. FlashInfer, FlashInfer MLA, `rel_bias` and dense attention have float16 and bfloat16 kernels only, so a paged attention or cross-attention on one of them that resolves to float32 fails at load. Of the CUDA backends that read a KV cache, only flex, which reads ring caches, takes float32. RoPE stores nothing on CUDA, and its `rope_dtype` and `rope_table_dtype` set the rotation's math and table. On XPU, the cos/sin cache is stored in `rope_dtype`, otherwise in the nodes' dtype.
 </Accordion>
 
 ## knobs {#knobs}
