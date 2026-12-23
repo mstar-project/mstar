@@ -115,6 +115,8 @@ print(reply.choices[0].message.tool_calls)
 
 Start the server with `inkling2_mini_vision.yaml`, or `inkling2_mini_dspark_vision.yaml` for [speculative decoding](#dspark). Both configs set `model_kwargs.vision: true`, place `vision_encoder` beside `LLM` on one B300 and reserve less KV memory to make room for the encoder. A request cannot turn vision on.
 
+The vision config's KV cache needs 216 GiB, which doesn't fit on an H200. To serve it on one H200, [copy the config](/serving#custom-configs) and set `resources.kv_cache.max_num_pages` to `3300`.
+
 Send an `image_url` part with a base64 data URL in a user message to `/v1/chat/completions`. Text and image parts keep their order. This example reads a local file named `scene.png`.
 
 ```python
