@@ -301,8 +301,9 @@ class Inkling2Model(MultimodalDecoderModel):
         return super().request_kwargs() | {"reasoning_effort", "chat_template_kwargs", *self.PREPROCESS_ONLY_KWARGS}
 
     def load_image(self, filepath: str, device: str) -> TensorAndMetadata:
-        from mstar.model.inkling2.processing import on_checkerboard
+        from mstar.model.inkling2.processing import check_image_header, on_checkerboard
 
+        check_image_header(filepath, int(self._image_settings["tile"]))
         # A transparent image is composited on the reference's checkerboard, not on white.
         return TensorAndMetadata(read_image(filepath, rgb=True, composite=on_checkerboard).to(device))
 
