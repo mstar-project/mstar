@@ -156,14 +156,13 @@ HOLE, HOLE_SLOT = -1.0e4, 64
 
 
 def node_resources(model: "Model", *, setup: "StateSetup | None" = None) -> list[NodeResourceSpec]:
-    """The specs ``model`` declares through `declare_state`, then the ones it writes by hand."""
+    """The specs ``model`` declares through `declare_state`."""
     declarations = model.declare_state()
     setup = _with_walks(model, declarations, setup or StateSetup())
-    specs = build_specs(
+    return build_specs(
         declarations, kernel_settings=model.kernel_settings(), setup=setup,
         combined_walks=model.get_combined_graph_walks(),
     )
-    return specs + list(model.get_node_resources() or [])
 
 
 def _with_walks(model: "Model", declarations: Sequence[Array | Sampler], setup: "StateSetup") -> "StateSetup":
@@ -2523,12 +2522,13 @@ class PagedArrayHandle(ArrayHandle):
         cache = self._kv.kv_cache
         dense = any(not attn.requires_kv_write for attn in self._attn.values())
         return bool(op.adds) and cache.layout is self.page_layout and not dense and any(
-            type(fmt) is self.page_format and fmt.matches(cache.dtype, cache.device.type) and self._takes_format(fmt)
+            type(fmt) is self.page_format and fmt.matches(cache.format.name, cache.device.type)
+            and self._takes_format(fmt)
             for fmt in op.formats
         )
 
     def _takes_format(self, fmt: PagedFormat) -> bool:
-        """Whether the handle has what ``fmt`` asks for past its pages' dtype and device."""
+        """Whether the handle has what ``fmt`` asks for past its pages' format and device."""
         return True
 
     @property
@@ -4282,11 +4282,16 @@ class ValueStorage(Storage):
         if any(spec.writes_prefix_snapshots for spec in ops):
             # the snapshots its update kernels take are keyed by the pages of the one paged array on its nodes
             holders = [other for other in arrays if storage_of(other).holds_row_entries and other.nodes & array.nodes]
-            if len(holders) != 1 or not array.nodes <= holders[0].nodes:
+            mamba_only = all(
+                isinstance(spec, LinearAttnSpec) and spec.config.variant is LinearAttnVariant.MAMBA2
+                for spec in ops if spec.writes_prefix_snapshots
+            )
+            if len(holders) == 1 and array.nodes <= holders[0].nodes:
+                kv_cache = holders[0].name
+            elif not (mamba_only and not holders):
                 raise _no_layout(array, f"its nodes must hold one append-only array, the one "
                                         f"RecurrentStateConfig.kv_cache links to, and they hold "
                                         f"{[other.name for other in holders]}")
-            kv_cache = holders[0].name
         layouts = _field_layouts(array, bound)
         blocks = {field: layouts[field].block(tensor) for field, tensor in array.entry.tensors.items()}
         for each in bound:
@@ -4538,6 +4543,15 @@ def storage_of(array: Array) -> Storage:
     if any(read.queries is not None for read in array.reads.values()):
         return PAGED_CROSS
     return PAGED_BY_WALK if reads_differ_by_walk(array) else PAGED
+
+
+def paged_pools(declarations: Sequence[Array | Sampler | SeqShard]) -> frozenset[str]:
+    """The keys of the KV pools ``declarations`` build, one per array kept in pages. Every write and read of these
+    pools goes through the contract's calls."""
+    return frozenset(
+        declared.name for declared in declarations
+        if isinstance(declared, Array) and isinstance(storage_of(declared), PagedStorage)
+    )
 
 
 def _keeps_window(mask: Mask) -> bool:

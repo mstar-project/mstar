@@ -141,7 +141,7 @@ class _Model(StubModel):
         self.built_with[node_name] = precision
         return _Node()
 
-    def get_node_resources(self):
+    def node_specs(self):
         return self._resources
 
 
@@ -159,7 +159,7 @@ def _build(model, nodes, model_config=None) -> EngineManager:
             transfer_engine=LocalTransferEngine("test"),
         ),
         model=model,
-        graph_runtime=types.SimpleNamespace(),
+        graph_runtime=types.SimpleNamespace(get_rid_string=str),
     )
 
 

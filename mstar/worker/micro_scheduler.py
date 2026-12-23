@@ -1480,8 +1480,10 @@ class MicroScheduler:
 
         Backlogged chunks count too: their graph nodes came off the queues
         when they were assembled, so the scan below cannot see them. A chunk
-        under `exclude_target` is left out like any other — the speculative
-        merge takes that one before its own rids, so it needs no yield.
+        under `exclude_target` is left out like any other. It needs no yield:
+        the speculative merge takes it along, or declines when prompts entering
+        from another node would leave it too little of the budget
+        (`Speculator._leaves_room`), and `next_batch` then runs it first.
 
         Only `exclude_target`'s own real walk is excluded: a ready row of
         another walk under the same combined walk is another target, which a

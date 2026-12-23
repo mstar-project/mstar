@@ -905,7 +905,7 @@ def _qwen3_tts(name, model_kwargs, tmp_path, monkeypatch):
     kind, size = _QWEN3_TTS_VARIANTS[name]
     return _bare(
         Qwen3TTSModel, config=Qwen3TTSModelConfig(tts_model_type=kind, tts_model_size=size),
-        # get_node_resources sizes the codec state pool in this dtype
+        # the declaration sizes the codec state pool in this dtype
         codec_dtype=codec_dtype(model_kwargs.get("codec_dtype", "float32")),
     )
 
@@ -917,6 +917,27 @@ def _qwen3_asr(name, model_kwargs, tmp_path, monkeypatch):
     config = Qwen3ASRModelConfig()
     pad = config.audio_token_id
     return _bare(Qwen3ASRModel, config=config, media=(MediaIntake("audio", audio_encoder(), pad, None),))
+
+
+def _tlp(name, model_kwargs, tmp_path, monkeypatch):
+    from mstar.model.tlp.config import TLPConfig
+    from mstar.model.tlp.tlp_model import TLPModel
+
+    config = TLPConfig(
+        layers_block_type=(
+            ("linear_attention",) * 21 + ("full_attention",) * 4 + ("mlp",) * 17
+        ),
+    )
+    return _bare(
+        TLPModel,
+        config=config,
+        enable_encoder=bool(model_kwargs.get("enable_encoder", True)),
+        max_batch_size=int(model_kwargs.get("max_batch_size", 128)),
+        model_path_hf="local-stub",
+        cache_dir=None,
+        revision=None,
+        local_dir="/nonexistent",
+    )
 
 
 def _voxcpm2(name, model_kwargs, tmp_path, monkeypatch):
@@ -1044,6 +1065,7 @@ _FACTORIES = {
     "Qwen3OmniModel": _qwen3_omni,
     "Qwen3TTSModel": _qwen3_tts,
     "Qwen3ASRModel": _qwen3_asr,
+    "TLPModel": _tlp,
     "VoxCPM2Model": _voxcpm2,
     "WhisperModel": _whisper,
     # constructed directly: NemotronDuplexModel, OmniVoiceModel, Pi05Model,

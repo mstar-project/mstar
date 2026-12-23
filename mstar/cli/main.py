@@ -86,6 +86,7 @@ DEFAULT_CONFIGS: dict[str, str] = {
     "z_image_turbo": "z_image_turbo.yaml",
     "glm52": "glm52_tp8.yaml",
     "glm5_next": "glm5_next_tp8.yaml",
+    "tlp": "tlp.yaml",
 }
 
 # qwen 3.5 series (dense)
@@ -276,9 +277,13 @@ def _next_steps(model: str, host: str, port: int, api_key_set: bool = False) -> 
 
 
 def _serve(args: argparse.Namespace) -> None:
+    from mstar.platforms import apply_visible_devices
+
     config = _resolve_config(args.model, args.config)
-    if args.gpus is not None:
-        os.environ["CUDA_VISIBLE_DEVICES"] = args.gpus
+    try:
+        apply_visible_devices(args.gpus)
+    except ValueError as e:  # the env picks GPUs inconsistently (ROCm)
+        raise SystemExit(f"mstar: {e}") from None
     if args.compile_level is not None:
         os.environ["MSTAR_COMPILE_LEVEL"] = str(args.compile_level)
 
@@ -311,11 +316,6 @@ def _serve(args: argparse.Namespace) -> None:
         argv += ["--timeout", str(args.timeout)]
     if args.tcp_transfer_device:
         argv += ["--tcp-transfer-device", args.tcp_transfer_device]
-    if args.python_frontend:
-        if args.rust_frontend or args.rust_frontend_bin:
-            raise SystemExit("mstar: --python-frontend serves without mstar-server, "
-                             "so it takes no --rust-frontend(-bin)")
-        argv += ["--python-frontend"]
     if args.rust_frontend_bin:
         argv += ["--rust-frontend-bin", args.rust_frontend_bin]
 
@@ -352,7 +352,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="require 'Authorization: Bearer <key>' on every route except /health "
              "and /metrics (default: MSTAR_API_KEY; unset means no check)",
     )
-    serve.add_argument("--gpus", default=None, help="CUDA_VISIBLE_DEVICES, e.g. '0' or '0,1,2'")
+    serve.add_argument(
+        "--gpus", default=None,
+        help="GPUs to use, e.g. '0' or '0,1,2' (sets CUDA_VISIBLE_DEVICES, and HIP_VISIBLE_DEVICES on ROCm)",
+    )
     serve.add_argument(
         # unset leaves MSTAR_COMPILE_LEVEL alone, whose own default is 1
         "-O", "--compile-level", dest="compile_level", type=int, default=None, choices=[0, 1, 2],
@@ -393,11 +396,6 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument(
         "--tcp-transfer-device", default=None,
         help="network device for TCP tensor transport (default: auto)",
-    )
-    serve.add_argument(
-        "--python-frontend", action="store_true",
-        help="serve HTTP from the deprecated uvicorn/FastAPI frontend instead "
-             "of mstar-server, the default",
     )
     # the default since mstar-server became it; kept so existing commands run
     serve.add_argument("--rust-frontend", action="store_true", help=argparse.SUPPRESS)

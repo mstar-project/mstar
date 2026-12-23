@@ -24,7 +24,6 @@ from mstar.engine.state import (
     Segment,
     SubmoduleStep,
     at_last_token,
-    kernel_setting,
     positions,
     sample,
     settle,
@@ -40,15 +39,13 @@ from mstar.model.components.qwen3_vit import (
     # the tower's 2D patch grid, not the 3D MRoPE ids `mrope` places
     vision_position_ids as vision_grid_position_ids,
 )
-from mstar.model.components.sampled_token_decoder import DeclaredTokenDecoder, SampledTokenDecoder
+from mstar.model.components.sampled_token_decoder import SampledTokenDecoder
 from mstar.model.keys import MIXED
 from mstar.model.multimodal import BytePatchNormalizer, MediaEncoder, normalize_byte_patches
 from mstar.model.qwen3_5.components.language_model import Qwen3_5ForCausalLM
 from mstar.model.qwen3_5.config import (
     GDN_STATE,
     MTP_SEED,
-    VISION_ATTN,
-    VISION_TOKENS,
     Qwen3_5Config,
     Qwen3_5VisionConfig,
 )
@@ -70,7 +67,7 @@ def _mixed_token_buckets(prefill_buckets, slack: int) -> list[int]:
     return [b for b in prefill_buckets if b & (b - 1) == 0 or b == slack]
 
 
-class LLMSubmodule(DeclaredTokenDecoder):
+class LLMSubmodule(SampledTokenDecoder):
     # An eager 8k prefill is launch-bound (~1,100 kernel launches, the GPU
     # idle half the time: 78 ms of wall for 36 ms of kernels on 0.8B), so the
     # ladder runs to 8192. The powers of two stay, since a batch of prompts up
@@ -140,7 +137,7 @@ class LLMSubmodule(DeclaredTokenDecoder):
         self._merge_size = vision_config.spatial_merge_size if vision_config is not None else None
         if mtp_k:
             # Each decode step verifies mtp_k drafts of the checkpoint's MTP layer (`_verify`) and emits a run, which
-            # the engine's token cut ends (`DeclaredTokenDecoder`, whose drafter this node's own layer stands in for).
+            # the engine's token cut ends (`SampledTokenDecoder`, whose drafter this node's own layer stands in for).
             # A prompt step captures as a plain node's does: each row's next token after its chunk (`MTP_NEXT`) is
             # one more input its preprocess stages, so no request compiles the prompt path on the way.
             self._drafts = mtp_k
@@ -293,7 +290,7 @@ class LLMSubmodule(DeclaredTokenDecoder):
     # layer over the block with the verdict's tokens, whose output at the last
     # kept row seeds the next step. Both arrays settle by the kept count. The
     # rest of a verify step's plumbing (its anchor, its capture row, the run
-    # handed to the token cut) is `DeclaredTokenDecoder`'s.
+    # handed to the token cut) is `SampledTokenDecoder`'s.
 
     def split_inputs(
         self, graph_walk: str, fwd_info: CurrentForwardPassInfo, inputs: ARNodeInputs, start: int, end: int,
@@ -427,18 +424,6 @@ class VisionEncoderSubmodule(PackedBlockLoopEncoder):
         super().__init__(model, config, output)
         # per-column (mean, std) for byte patches; see `Qwen3_5DenseModel.pixel_normalizer`
         self._pixel_normalizer = pixel_normalizer
-
-    def bind_state(self, handles: Mapping[str, Any]) -> None:
-        self.vision = handles[VISION_TOKENS]
-
-    def _declare(
-        self, rows: Sequence[tuple[Any, Mapping[str, Sequence[int]]]], attention: bool = True,
-    ) -> SubmoduleStep:
-        state = {VISION_TOKENS: ArrayStep()} if attention else {}
-        return SubmoduleStep(segments=super()._declare(rows).segments, state=state)
-
-    def max_segments_per_step(self) -> int:
-        return kernel_setting(self.vision, VISION_ATTN, "max_segments_per_step")
 
     def prepare_inputs(
         self,

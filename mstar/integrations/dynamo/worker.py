@@ -1,16 +1,18 @@
 """Embed an M* server and serve it on a Dynamo runtime endpoint.
 
 Launch plumbing mirrors the standalone entrypoint (lightweight model →
-APIServer → conductor process → SETUP_DONE gate); instead of binding
-uvicorn, the server registers with the Dynamo runtime and serves the
+APIServer → conductor process → SETUP_DONE gate); instead of launching
+mstar-server, the server registers with the Dynamo runtime and serves the
 bridge handlers. Registration derives from the model's OpenAI adapter
 capabilities: chat, speech, and images share one endpoint (their bodies
 are distinguishable), video generation gets its own (a minimal video
-body looks like an image body), and realtime gets its own bidirectional
-endpoint (streaming-input requests are a different wire shape than the
-unary ones). Models with a tensor spec (KServe Predict v2 shapes, e.g.
-pi05) register a TensorBased card on its own endpoint — for those the
-spec, not an OpenAI adapter, is what makes the model servable here.
+body looks like an image body), so do transcriptions (one with a
+``prompt`` looks like an image body too), and realtime gets its own
+bidirectional endpoint (streaming-input requests are a different wire
+shape than the unary ones). Models with a tensor spec (KServe Predict v2
+shapes, e.g. pi05) register a TensorBased card on its own endpoint — for
+those the spec, not an OpenAI adapter, is what makes the model servable
+here.
 """
 
 from __future__ import annotations
@@ -64,8 +66,8 @@ def build_server(args) -> tuple[APIServer, mp.process.BaseProcess, str]:
 
     config = load_config(args.config)
     if config.get("openpi") is not None:
-        logger.warning("The openpi WebSocket (`openpi:` in the config) is served by mstar-serve's Python frontend "
-                       "only; the Dynamo worker serves without it")
+        logger.warning("The openpi WebSocket (`openpi:` in the config) is served by mstar-serve only; "
+                       "the Dynamo worker serves without it")
     model_name = config.get("model", "dummy")
     yaml_model_kwargs = config.get("model_kwargs", {}) or {}
 
@@ -135,42 +137,37 @@ def _model_type(adapter):
     return model_type
 
 
-def serve(server: APIServer, model_name: str, args) -> None:
-    """Register with the Dynamo runtime and serve until shutdown."""
-    import uvloop
-    from dynamo.llm import ModelInput, ModelType, WorkerType, register_model
-    from dynamo.llm.exceptions import InvalidArgument
-    from dynamo.runtime import DistributedRuntime, dynamo_worker
-
-    from mstar.integrations.dynamo.bridges import _BadRequestError
-
-    if not issubclass(_BadRequestError, InvalidArgument):
-        raise RuntimeError("_BadRequestError must subclass dynamo.llm.exceptions.InvalidArgument")
+def _surfaces(server: APIServer, model_name: str, served: str) -> list[_Surface]:
+    """The Dynamo registrations ``model_name`` gets, from its adapter's
+    capabilities and its tensor spec. Every surface registers under the same
+    served name: the frontend keeps one worker set per (model, type), so each
+    type routes to its own endpoint while sharing the name."""
+    from dynamo.llm import ModelInput, ModelType
 
     adapter = get_adapter(model_name)
     model_type = _model_type(adapter) if adapter is not None else None
     supports_videos = adapter is not None and getattr(adapter, "supports_videos", False)
     supports_realtime = adapter is not None and getattr(adapter, "supports_realtime", False)
+    supports_transcriptions = adapter is not None and getattr(adapter, "supports_transcriptions", False)
     tensor_spec = get_tensor_spec(model_name)
     if (model_type is None and not supports_videos and not supports_realtime
-            and tensor_spec is None):
+            and not supports_transcriptions and tensor_spec is None):
         raise SystemExit(
             f"model {model_name!r} has no OpenAI adapter surface or tensor spec "
             "to register; models without one are served via the native /generate only"
         )
 
-    served = args.served_model_name or model_name
     bridge = RequestBridge(server, adapter, served) if adapter is not None else None
 
-    # Every surface registers under the same served name: the frontend
-    # keeps one worker set per (model, type), so each type routes to its
-    # own endpoint while sharing the name.
     specs = []
     if model_type is not None:
         specs.append(_Surface("", ModelInput.Text, model_type, bridge.generate))
     if supports_videos:
         specs.append(_Surface("_videos", ModelInput.Text, ModelType.Videos,
                               bridge.videos))
+    if supports_transcriptions:
+        specs.append(_Surface("_transcriptions", ModelInput.Text, ModelType.Transcriptions,
+                              bridge.transcriptions))
     if supports_realtime:
         realtime_bridge = RealtimeBridge(server, adapter, served)
         specs.append(_Surface("_realtime", ModelInput.Text, ModelType.Realtime,
@@ -182,6 +179,23 @@ def serve(server: APIServer, model_name: str, args) -> None:
             tensor_bridge.generate,
             register_kwargs={"tensor_model_config": tensor_spec.model_config(served)},
         ))
+    return specs
+
+
+def serve(server: APIServer, model_name: str, args) -> None:
+    """Register with the Dynamo runtime and serve until shutdown."""
+    import uvloop
+    from dynamo.llm import WorkerType, register_model
+    from dynamo.llm.exceptions import InvalidArgument
+    from dynamo.runtime import DistributedRuntime, dynamo_worker
+
+    from mstar.integrations.dynamo.bridges import _BadRequestError
+
+    if not issubclass(_BadRequestError, InvalidArgument):
+        raise RuntimeError("_BadRequestError must subclass dynamo.llm.exceptions.InvalidArgument")
+
+    served = args.served_model_name or model_name
+    specs = _surfaces(server, model_name, served)
 
     @dynamo_worker()
     async def _run(runtime: DistributedRuntime):
@@ -276,7 +290,6 @@ def _serve_until_shutdown(args) -> None:
     from mstar.api_server.entrypoint import (
         DeadConductorError,
         _data_parallel_replicas,
-        _node_replicas,
         _run_warmup_requests,
         _shutdown_conductor_process,
     )
@@ -287,8 +300,6 @@ def _serve_until_shutdown(args) -> None:
         # Same gate the native server binds behind: every worker has loaded
         # weights, warmed up, and captured CUDA graphs.
         server.finalize_setup()
-        # as the native server counts them, so a session on a replicated node is refused here too
-        server.node_replicas = _node_replicas(server.model, args.config)
         # before Dynamo can route here, as the native server runs them before it binds
         warmups = (server.model_config or {}).get("warmup_requests") or []
         if warmups:
