@@ -48,8 +48,10 @@ Conventions the base fixes:
 * A step schedule (``step_dtypes``, a model's ``linear_dtype_steps``) is the
   base's alone: a step's key is then a :class:`StepBucket` (:meth:`step_key`),
   so rows batch and capture per dtype, the scheduler batches each dtype apart,
-  and ``denoise`` reads the step's dtype off :attr:`step_dtype` while the hooks
-  keep seeing the model's own key.
+  and the hooks keep seeing the model's own key. The model keeps its DiT in
+  ``self.transformer`` and hands the base what ``quantize_at_load`` returned
+  (``linears``). ``denoise`` runs :attr:`step_transformer`, the bf16 copy on a
+  bf16 step, and the model compiles each of :attr:`transformers`.
 """
 
 from __future__ import annotations
@@ -76,12 +78,13 @@ from mstar.model.components.diffusion.unipc import (
     initial_state,
     unipc_step,
 )
+from mstar.model.components.quant_linear import BF16
 from mstar.model.submodule_base import ModelInputsFromEngine, NodeInputs, NodeSubmodule
 from mstar.utils.h2d import to_device_nonblocking
 from mstar.utils.threads import ThreadPool
 
 if TYPE_CHECKING:
-    from mstar.model.components.quant_linear import StepDtypes
+    from mstar.model.components.quant_linear import AppliedLinears
 
 # Entries in each memo. A schedule is a few floats per step and a seed entry a latent, and a miss only rebuilds it.
 _MEMO_ENTRIES = 256
@@ -160,7 +163,7 @@ class DenoiseLoopSubmodule(NodeSubmodule):
         capture_batch_sizes: Sequence[int] = (1, 2, 4, 8),
         replay_walks: Mapping[str, Sequence[str]] | None = None,
         max_uncaptured_layouts: int = 4,
-        step_dtypes: StepDtypes | None = None,
+        linears: AppliedLinears | None = None,
     ):
         super().__init__()
         self.loop_name = loop_name
@@ -189,8 +192,20 @@ class DenoiseLoopSubmodule(NodeSubmodule):
         self._schedules = functools.lru_cache(_MEMO_ENTRIES)(self.schedule_for)
         self._staged_schedules = functools.lru_cache(_MEMO_ENTRIES)(self._stage_schedule)
         # The dtype each step runs (``step_key``), and the one the step in ``denoise`` runs: None without a schedule.
-        self.step_dtypes = step_dtypes
+        self.step_dtypes = None if linears is None else linears.steps
         self.step_dtype: str | None = None
+        # the transformer's bf16 copy, which the steps a schedule runs in bf16 take (`step_transformer`)
+        self.bf16_transformer = None if linears is None else linears.bf16_twin
+
+    @property
+    def transformers(self) -> tuple[torch.nn.Module, ...]:
+        """``self.transformer``, and its bf16 copy under a step schedule: each module the model compiles."""
+        return tuple(module for module in (self.transformer, self.bf16_transformer) if module is not None)
+
+    @property
+    def step_transformer(self) -> torch.nn.Module:
+        """The transformer the step in ``denoise`` runs: the bf16 copy on a step the schedule runs in bf16."""
+        return self.bf16_transformer if self.step_dtype == BF16 else self.transformer
 
     @property
     def loop_back_names(self) -> tuple[str, ...]:

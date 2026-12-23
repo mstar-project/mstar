@@ -58,6 +58,7 @@ from mstar.utils.h2d import to_device_nonblocking
 
 if TYPE_CHECKING:
     from mstar.engine.resources.attn.config import SpExchange
+    from mstar.engine.resources.kv.config import PagedKVConfig
     from mstar.model.components.moe_parallel import MoeParallelConfig
 
 
@@ -153,6 +154,10 @@ class SeqShardSpec(NodeResourceSpec):
         # dependency of the shard, not of the pool, so the pool's prefix cache stays open
         # (`opening_prefix_caches` reads a cache keeper's own dependencies alone)
         return set() if self.stripe_pool is None else {self.stripe_pool}
+
+    def kv_formats(self, key: str, pool: "PagedKVConfig") -> None:
+        # a striped step plans from each row's stored length, never the stored values
+        return None
 
     def exchange_over(self, by_position: bool) -> SpExchange:
         """``exchange`` for KV stored by position or by head, ``auto`` resolved."""

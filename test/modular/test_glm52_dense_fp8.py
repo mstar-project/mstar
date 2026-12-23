@@ -116,6 +116,17 @@ def test_w8a16_within_the_rounding_bound(dense_fp8, rank_weights, name, tokens):
     assert rms[0] <= rms[1], f"fp8 rms err {rms[0]:.3e} vs bf16 copies {rms[1]:.3e}"
 
 
+@pytest.mark.parametrize("name", ["q_b", "dense_gu"])
+@pytest.mark.parametrize("tokens", [1, 4, 8, 64])
+def test_w8a16_reads_an_e4m3_weight_as_its_uint8_view(dense_fp8, rank_weights, name, tokens):
+    """The kernel's masked loads fill 0, which doesn't cast to e4m3. The block FP8 format holds its weight in e4m3."""
+    q, s = rank_weights[name]
+    _, k, glu = SHAPES[name]
+    x = _x(tokens, k, torch.Generator(device="cuda").manual_seed(tokens))
+    assert torch.equal(dense_fp8._w8a16(x, q.view(torch.float8_e4m3fn), s, BLOCK, glu),
+                       dense_fp8._w8a16(x, q, s, BLOCK, glu))
+
+
 @pytest.mark.parametrize("name", list(SHAPES))
 @pytest.mark.parametrize("path, tokens", [("fi", 3), ("fi", 8), ("fi", 33), ("fi", 300), ("cublas", 65),
                                           ("cublas", 1025), ("cublas", 2048)])

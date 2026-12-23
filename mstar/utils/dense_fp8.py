@@ -60,6 +60,16 @@ def _cublas_unavailable(target) -> str | None:
     return None if _W8A8_OK.get(target.device) else "cuBLAS's block-scaled GEMM does not run here"
 
 
+def cublas_unavailable(device: torch.device) -> str | None:
+    """Why cuBLAS's block-scaled GEMM, which takes every GEMM above ``_FI_MAX_TOKENS`` tokens, doesn't run on
+    ``device``, as its probe found. None where it runs. Unlike `reserve` it allocates no split-K counters."""
+    device = _resolved(device)
+    # ROCm's devices are "cuda" too
+    if device.type != "cuda" or not current_platform.is_cuda():
+        return "cuBLAS's block-scaled GEMM needs an NVIDIA GPU"
+    return None if _w8a8_ok(device) else "cuBLAS's block-scaled GEMM does not run here"
+
+
 FP8_LINEAR = register(KernelOp(
     name="fp8_linear", shape=("N", "K", "glu"), bucket="M",
     impls=(
@@ -212,6 +222,8 @@ def _w8a16_kernel(x, w, s, out, part, cnt, M, N_OUT,
                   STAGES: tl.constexpr):
     """Program (output tile, K split, token tile): BN output columns (and their up rows under
     GLU) for TB tokens over K / SPLIT."""
+    # e4m3 or its uint8 view, read as bytes: a masked load's 0 doesn't cast to e4m3
+    w = w.to(tl.pointer_type(tl.uint8))
     pid_n = tl.program_id(0)
     pid_k = tl.program_id(1)
     pid_m = tl.program_id(2)
@@ -255,13 +267,25 @@ def _w8a16_kernel(x, w, s, out, part, cnt, M, N_OUT,
 def reserve(device: torch.device | str) -> None:
     """Allocate the split-K counters for ``device`` and probe flashinfer's and cuBLAS's GEMMs
     there (which loads them), outside any graph capture."""
-    device = torch.device(device)
-    if device.type == "cuda" and device.index is None:
-        device = torch.device("cuda", torch.cuda.current_device())
+    device = _resolved(device)
     if device.type == "cuda" and device not in _COUNTERS:
         _COUNTERS[device] = torch.zeros(_MAX_TILES, dtype=torch.int32, device=device)
         _FI_OK[device] = _probe_fi(device)
+        _w8a8_ok(device)
+
+
+def _w8a8_ok(device: torch.device) -> bool:
+    if device not in _W8A8_OK:
         _W8A8_OK[device] = _probe_w8a8(device)
+    return _W8A8_OK[device]
+
+
+def _resolved(device: torch.device | str) -> torch.device:
+    """``device`` with its index, the probes' key."""
+    device = torch.device(device)
+    if device.type == "cuda" and device.index is None:
+        device = torch.device("cuda", torch.cuda.current_device())
+    return device
 
 
 def _probe_w8a8(device: torch.device) -> bool:

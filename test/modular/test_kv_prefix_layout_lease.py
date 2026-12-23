@@ -353,6 +353,42 @@ def test_a_layout_and_its_streams_cursor_split_it_into_the_same_steps():
     assert [len(step) for step in other_walk.steps()] == [1, 1], "one step would write two walks' spans"
 
 
+@pytest.mark.parametrize("cached", [True, False])
+def test_the_next_steps_length_is_known_before_its_inputs(cached):
+    # A walk served whole writes no slot, and with no cache the cursor never moves.
+    if cached:
+        node = _Node()
+    else:
+        node = _Node.__new__(_Node)
+        _TextNode.__init__(node, cached=False)
+        node.runner.ingest_request(RID, {"kv": _config(PARTS)})
+    other_walk = {TEXT_WALK: IMAGE_WALK, IMAGE_WALK: TEXT_WALK}
+
+    for walk, length in _walks(PARTS):
+        assert node.kv.next_step_len(RID, NODE, walk) == length
+        assert node.kv.next_step_len(RID, NODE, other_walk[walk]) is None
+        node.walk(walk, length)
+
+    assert node.kv.next_step_len(RID, NODE, TEXT_WALK) is None, "the layout holds no step past its last"
+
+
+def test_the_next_steps_length_counts_every_span_it_writes():
+    node = _Node.__new__(_Node)
+    _TextNode.__init__(node)
+    node.runner.ingest_request(RID, {"kv": _config(TWO_IMAGES, text_walk=IMAGE_WALK, opens=(0, 2))})
+
+    for length in TWO_STEPS:
+        assert node.kv.next_step_len(RID, NODE, IMAGE_WALK) == length
+        node.step(RID, length, IMAGE_WALK)
+
+
+def test_the_next_steps_length_is_unknown_while_the_kv_is_off_the_device():
+    node = _Node()
+    node.stream.offloaded = True
+
+    assert node.kv.next_step_len(RID, NODE, TEXT_WALK) is None
+
+
 def test_a_step_that_changes_walk_fails_where_its_layout_is_built():
     # `next_step` ends a step at a change of walk, so the image would be looked up as a step of its own
     def layout(text_walk: str, opens_step: bool = True) -> LabelLayout:
