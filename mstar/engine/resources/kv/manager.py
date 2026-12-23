@@ -678,7 +678,6 @@ class KVManager(AttentionResource):
                     "would take pages outside rank 0's order. Serve its walks from the same ranks "
                     "(replicas are fine) or set prefix_cache_tp to false."
                 )
-        cfg.select_draft_layout(device, dtype)
         self.kv_cache = KVCache(cfg, device, format=PlainKV(dtype), placement=placement)
         self.name = name
         cp = placement

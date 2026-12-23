@@ -518,25 +518,6 @@ def test_each_core_layer_takes_its_own_loop_messages(monkeypatch):
     assert not torch.allclose(forward().float(), out.float(), rtol=1.6e-2, atol=1e-2)
 
 
-@pytest.mark.parametrize("layout", [{}, {"layers_per_block": 4, "core_start": 1, "core_end": 3}],
-                         ids=["core-across-blocks", "core-inside-a-block"])
-def test_a_repeated_tap_fills_each_of_its_columns(monkeypatch, layout):
-    """DSpark may tap a visit twice, the output too: each column holds the visit's input, as a single tap does. In
-    either loop layout the config takes, a core across block boundaries or one inside a block."""
-    _patch_calls(monkeypatch)
-    c = replace(_tiny_config(), **layout)
-    model, _, _ = _wire_model(c)
-    _real_weights(model)
-    embeds = torch.randn(5, c.hidden_size, dtype=torch.bfloat16)
-    with torch.no_grad():
-        # rows from position 0, which read nothing their rings held
-        out, tapped = model(embeds, _prompt_step(c, [0, 2, 5], 5), taps=(1, 4, 1, c.num_visits, c.num_visits))
-        _, single = model(embeds, _prompt_step(c, [0, 2, 5], 5), taps=(1, 4))
-    assert torch.isfinite(out).all()
-    assert torch.equal(tapped[:, :3], single[:, [0, 1, 0]])
-    assert torch.equal(tapped[:, 3], out) and torch.equal(tapped[:, 4], out)
-
-
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 def test_cuda_compiled_decode_and_mixed_packed_sconv_parity(monkeypatch):
     """Real CUDA compile-vs-eager parity for Inkling2TextModel across singleton (T=1), odd (T=3),

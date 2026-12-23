@@ -499,11 +499,11 @@ class Inkling2TextModel(nn.Module):
 
     @eager_frame
     def forward(
-        self, embeds: torch.Tensor, step: StepInputs, *, taps: tuple[int, ...] = (),
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        self, embeds: torch.Tensor, step: StepInputs,
+    ) -> torch.Tensor:
         """Every visit in turn, each on the stack of the blocks so far and the partial sum it adds to; on a later pass
         each core layer mixes its 4 messages from the previous pass's blocks past its first and its output as it
-        runs. With ``taps``, visits, also each one's input (``num_visits``: the output), (tokens, taps, hidden)."""
+        runs."""
         c = self.config
         s = step.conv
         _mark_dynamic(embeds, step.log_scale, s.pos, s.seq_idx, s.query_start, s.block_table, s.slot_mapping,
@@ -513,11 +513,6 @@ class Inkling2TextModel(nn.Module):
         # output lands in place, where a later one reads it as a block (vLLM's loop stack)
         stack = embeds.new_empty((self.max_blocks + 1, *embeds.shape))
         stack[0].copy_(embeds)
-        # each visit's columns: a tap may repeat
-        tap_columns: dict[int, list[int]] = {}
-        for j, visit in enumerate(taps):
-            tap_columns.setdefault(visit, []).append(j)
-        tapped = embeds.new_empty((embeds.shape[0], len(taps), embeds.shape[1])) if taps else None
         core = range(c.core_start, c.core_end)
         visits = [(layer, 0) for layer in range(c.core_start)]
         visits += [(layer, loop_pass) for loop_pass in range(c.num_passes) for layer in core]
@@ -537,18 +532,11 @@ class Inkling2TextModel(nn.Module):
                     start_mixes = self.layers[layer].attention_input(stack[:blocks], start_partial)
                 mixes = start_mixes
             visit = c.visit(layer, loop_pass)
-            for j in tap_columns.get(visit, ()):
-                tapped[:, j].copy_(stack[blocks])
             messages = None
             if loop_pass:
                 messages = self.message_input(prev_pass[:-1], prev_pass[-1], layer - c.core_start)
             blocks, mixes = self.layers[layer](stack, blocks, mixes, messages, visit, step, *self._next_mix(visits, i))
-        out = mixes[0]
-        if tapped is None:
-            return out
-        for j in tap_columns.get(c.num_visits, ()):
-            tapped[:, j].copy_(out)
-        return out, tapped
+        return mixes[0]
 
 
 class Inkling2ForCausalLM(nn.Module):
@@ -574,7 +562,7 @@ class Inkling2ForCausalLM(nn.Module):
     def embed(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed(input_ids)
 
-    def step_inputs(self, decode: bool, num_tokens: int, verify_span: int = 1) -> StepInputs:
+    def step_inputs(self, decode: bool, num_tokens: int) -> StepInputs:
         """The step's log scales, where its convolutions keep their inputs (`ShortConvAddress`) and the rows its reads
         attend, from the step's own buffers (its positions, its rows' slots and last tokens, its reads' plans), so a
         replay reads its own."""
@@ -582,8 +570,8 @@ class Inkling2ForCausalLM(nn.Module):
         pos = positions(self.kv)[:num_tokens]
         log_scale = _log_scale(pos.float(), c.log_scaling_alpha, c.log_scaling_n_floor)
         tokens = torch.arange(num_tokens, device=pos.device)
-        if decode or verify_span > 1:
-            conv = short_conv_address(self.sconv, pos, span=verify_span)
+        if decode:
+            conv = short_conv_address(self.sconv, pos, span=1)
         else:
             # each row's last token, as the step's plan places it (a padding row, empty, has the previous row's)
             conv = short_conv_address(self.sconv, pos, last=at_last_token(self.kv, tokens))
@@ -592,15 +580,9 @@ class Inkling2ForCausalLM(nn.Module):
         )
 
     @eager_frame
-    def forward(
-        self, input_embeds: torch.Tensor, *, label: str, decode: bool = False,
-        taps: tuple[int, ...] = (), verify_span: int = 1,
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        """``(tokens, hidden)`` embeddings in, the stack's normed output out (and stacked ``taps`` when given).
-        ``decode``: every row is one token, as a non-verify decode step's are. ``verify_span > 1``: each row
-        holds ``verify_span`` tokens."""
-        step = self.step_inputs(decode, input_embeds.shape[0], verify_span=verify_span)
-        return self.model(input_embeds, step, taps=taps)
+    def forward(self, input_embeds: torch.Tensor, *, label: str, decode: bool = False) -> torch.Tensor:
+        """``(tokens, hidden)`` embeddings in, the stack's normed output out. ``decode``: every row is one token."""
+        return self.model(input_embeds, self.step_inputs(decode, input_embeds.shape[0]))
 
     def logits(self, hidden: torch.Tensor) -> torch.Tensor:
         """The unembedding, softcapped in fp32. Its output is fp32 where the checkpoint declares it
