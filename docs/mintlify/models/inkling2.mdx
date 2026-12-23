@@ -132,7 +132,7 @@ From the root of a source checkout, use the repository config.
 mstar serve inkling2_mini --config configs/inkling2_mini_dspark.yaml
 ```
 
-Each decode step drafts 7 tokens, the checkpoint's `block_size` minus one, and the target checks them in one forward pass. The drafter samples its drafts at the request's temperature, and the target keeps each one with probability min(1, p/q), so the reply has the distribution it has without drafts, at any temperature. At temperature 0 the reply is the one decoding without drafts gives, up to BF16 rounding that changes with the batch.
+Each decode step drafts 7 tokens, the checkpoint's `block_size` minus one, and the target checks them in one forward pass. The drafter samples its drafts at the request's temperature, and the target keeps each one with probability min(1, p/q), so apart from rounding the reply has the distribution it has without drafts, at any temperature. BF16 rounding changes with the number of tokens in a step, so it changes with the load, with or without drafts. It can shift the distribution of sampled replies, and change a reply at temperature 0 where two tokens are nearly tied.
 
 `model_kwargs.draft` takes two keys, and refuses any other:
 
