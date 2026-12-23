@@ -39,7 +39,7 @@ from mstar.engine.state.calls import (
     scatter,
     selects,
     settle,
-    short_conv,
+    short_conv,  # noqa: F401
     short_conv_address,  # noqa: F401
     short_conv_store_tail,  # noqa: F401
     split_range,
@@ -83,7 +83,7 @@ from mstar.engine.state.contract import (
     SampleStep,
     Selected,
     SeqShard,
-    ShortConv,
+    ShortConv,  # noqa: F401
     Size,
     TensorType,
     TopK,
@@ -99,8 +99,9 @@ from mstar.engine.state.state_op import state_op
 # on a sampler replaces `drew`. `MAX_POSITION_KWARG` stays out too: it names the prompt length a `LongRoPE` request
 # picks its table by, until the engine reads that length off the request's layout. `prefill_capture_key` and
 # `PREFILL_CHUNK_TOKENS`, a sparse-attention prefill's capture key and chunk, go with `cg_key_info`. One model lays a
-# read's bias out by the rows its kernel attends, with `read_rows`, frozen once a second does. `ShortConvAddress`,
-# `short_conv_address` and `short_conv_store_tail` stay out beside `read_rows` until the engine owns a ring layout.
+# read's bias out by the rows its kernel attends, with `read_rows`, frozen once a second does. `ShortConv`,
+# `short_conv`, `ShortConvAddress`, `short_conv_address` and `short_conv_store_tail` stay out beside `read_rows` until
+# the engine owns a ring layout: one model's kernels read and write the ring themselves.
 __all__ = [
     "Array",
     "ArrayStep",
@@ -142,7 +143,6 @@ __all__ = [
     "Segment",
     "Selected",
     "SeqShard",
-    "ShortConv",
     "Size",
     "SlotLease",
     "Span",
@@ -167,7 +167,6 @@ __all__ = [
     "scatter",
     "selects",
     "settle",
-    "short_conv",
     "split_range",
     "state_op",
     "verify",
