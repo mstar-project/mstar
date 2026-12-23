@@ -561,7 +561,8 @@ def probe_video(filepath: str) -> tuple[int, float, int, int] | None:
 
         # "exact" would scan every packet to count frames; the header is enough here
         meta = VideoDecoder(filepath, seek_mode="approximate").metadata
-        if meta.num_frames and meta.average_fps and meta.height and meta.width:
+        # a forged or damaged header can give a negative count or length
+        if (meta.num_frames or 0) > 0 and (meta.average_fps or 0) > 0 and meta.height and meta.width:
             return int(meta.num_frames), float(meta.average_fps), int(meta.height), int(meta.width)
     except Exception:  # noqa: BLE001, S110 -- missing or unable to read it: try PyAV
         pass
@@ -572,16 +573,16 @@ def probe_video(filepath: str) -> tuple[int, float, int, int] | None:
             stream = container.streams.video[0]
             rate = stream.average_rate or stream.guessed_rate or stream.base_rate
             fps = float(rate) if rate else 0.0
-            if stream.frames:
+            if (stream.frames or 0) > 0:
                 frames = stream.frames
-            elif stream.duration and stream.time_base and fps:
+            elif (stream.duration or 0) > 0 and stream.time_base:
                 frames = int(float(stream.duration * stream.time_base) * fps)
-            elif container.duration and fps:
+            elif (container.duration or 0) > 0:
                 frames = int((container.duration / av.time_base) * fps)
             else:
                 frames = 0
             ctx = stream.codec_context
-            if frames and fps and ctx.height and ctx.width:
+            if frames > 0 and fps > 0 and ctx.height and ctx.width:
                 return int(frames), fps, int(ctx.height), int(ctx.width)
     except Exception:  # noqa: BLE001, S110 -- unreadable: the loader's own decoder reports it
         pass

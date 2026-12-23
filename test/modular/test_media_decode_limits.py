@@ -1130,20 +1130,28 @@ def test_rgb_converter_passes_colorspace_and_range_to_buffer(monkeypatch):
     assert "colorspace=9" in buffers[1] and "range=2" in buffers[1]
 
 
-def test_probe_video_pyav_falls_back_to_container_duration(monkeypatch):
-    """When stream.frames is 0 and stream.duration is None (as in WebM),
-    probe_video computes the frame count from container.duration."""
+@pytest.mark.parametrize(("frames", "stream_duration", "container_duration", "expected"), [
+    (0, None, 2_000_000, 48),
+    (-5, -1000, 2_000_000, 48),
+    (0, -1000, -2_000_000, None),
+    (-5, None, None, None),
+], ids=["webm", "negative-stream", "negative-durations", "negative-count"])
+def test_probe_video_pyav_counts_frames_from_the_first_positive_length(
+    monkeypatch, frames, stream_duration, container_duration, expected,
+):
+    """Without a frame count (as in WebM) the length comes from the stream, then the container. A
+    header's count or duration below zero is skipped, and with no other the file has no probe."""
     from fractions import Fraction
 
     monkeypatch.setitem(sys.modules, "torchcodec.decoders", None)
     stream = types.SimpleNamespace(
         average_rate=Fraction(24, 1), guessed_rate=None, base_rate=None,
-        frames=0, duration=None, time_base=Fraction(1, 1000),
+        frames=frames, duration=stream_duration, time_base=Fraction(1, 1000),
         codec_context=types.SimpleNamespace(height=360, width=640),
     )
 
     class _Container:
-        duration = 2_000_000
+        duration = container_duration
         streams = types.SimpleNamespace(video=[stream])
 
         def __enter__(self):
@@ -1156,7 +1164,13 @@ def test_probe_video_pyav_falls_back_to_container_duration(monkeypatch):
     fake_av.time_base = 1_000_000
     fake_av.open = lambda *_a, **_kw: _Container()
     monkeypatch.setitem(sys.modules, "av", fake_av)
-    assert probe_video("clip.webm") == (48, 24.0, 360, 640)
+    assert probe_video("clip.webm") == (expected and (expected, 24.0, 360, 640))
+
+
+def test_probe_video_ignores_a_negative_torchcodec_frame_count(monkeypatch):
+    monkeypatch.setitem(sys.modules, "av", None)
+    _fake_torchcodec(monkeypatch, [], _Metadata(num_frames=-10))
+    assert probe_video("clip.mp4") is None
 
 
 def test_read_video_whole_budgeted_converts_through_rgb_converter(monkeypatch):
