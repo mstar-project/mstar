@@ -1204,6 +1204,15 @@ class StreamLayout:
             start = end
         return tuple(steps)
 
+    def step_at(self, slots: int) -> tuple[PrefixSpan, ...]:
+        """The step that starts where the stream has written ``slots`` slots, () where none does."""
+        start = 0
+        for step in self.steps():
+            if start == slots:
+                return step
+            start += sum(span.length for span in step)
+        return ()
+
     def rebuilt(self, slots: int) -> "StreamLayout":
         """This layout once a rebuild has written ``slots`` slots into it: the last span, which `rebuild_refusal`
         requires to be ids, grows by the slots past the layout, the ids sampled since it was laid out."""

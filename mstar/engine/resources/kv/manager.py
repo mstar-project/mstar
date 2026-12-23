@@ -804,6 +804,8 @@ class KVManager(AttentionResource):
         self._trails_counts = _DEBUG_ASSERTS and leads and self._world_size > 1
         # set by the engine on rank 0 of a TP node
         self.journal: Callable[..., None] | None = None
+        # set by the engine on every rank so request-log lines print the wire id, not the worker's handle
+        self.rid_str: Callable[[Any], str] = str
         # An allotment covers the labels `_nodes` open.
         # `_asks` holds the pages each waiting request asks for: what `ask` counted for one with no allotment yet,
         #   which its allotment is sized from, or the shortage one that holds its allotment waits on (`_wait`).
@@ -1794,11 +1796,13 @@ class KVManager(AttentionResource):
         if self._index is None or chain is None or chain.reported:
             return
         chain.reported = True
+        if not request_log.isEnabledFor(logging.DEBUG):
+            return
         matched = chain.cursor
         request_log.debug(
             "KV %s: %s/%s matched %d of its %d pages, %d from the host, whole "
             "prompt already cached %s, replica %s",
-            self.name, segment.request_id, segment.label,
+            self.name, self.rid_str(segment.request_id), segment.label,
             matched, chain.keyed_pages, chain.from_host,
             bool(matched) and matched == chain.keyed_pages,
             self._replica,
@@ -2292,6 +2296,28 @@ class KVManager(AttentionResource):
     def _held_layout(self, rid: str, label: str) -> StreamLayout | None:
         overrides = self._overrides.get(rid)
         return (overrides.kv_layout or {}).get(label) if overrides is not None else None
+
+    def next_step_len(self, rid: str, node_name: str, graph_walk: str) -> int | None:
+        with self._lock:
+            overrides = self._overrides.get(rid)
+            if overrides is None or rid in self._dropped:
+                return None
+            lens = set()
+            for label in overrides.get_labels(node_name, graph_walk):
+                layout, stream = self._held_layout(rid, label), self._streams[rid].get(label)
+                if layout is None:
+                    continue
+                written = 0
+                if stream is not None:
+                    if stream.offloaded or stream.read_pending:
+                        return None  # its lengths are reset, or not read in yet
+                    # Commits move the cursor only while the stream is keyed, and a walk the cache served
+                    # whole moves nothing else.
+                    written = max(stream.stored_len + stream.released, stream.span_cursor.consumed)
+                step = layout.step_at(written)
+                if step and step[0].walk == graph_walk:
+                    lens.add(sum(span.length for span in step))
+            return lens.pop() if len(lens) == 1 else None
 
     def admit_retrieve(
         self, rid: str,

@@ -93,6 +93,9 @@ class HostPool:
         """The start of ``into`` as a tensor of ``dtype`` and ``shape``."""
         nbytes = shape.numel() * dtype.itemsize
         assert nbytes <= into.nbytes, f"a copy of {nbytes} bytes doesn't fit the {into.nbytes} bytes it was given"
+        if not nbytes:
+            # An empty final copy can start at the pool's end without a spill there.
+            return self._memory[:0].view(dtype).view(shape)
         memory, offset = self._memory, into.offset
         if offset >= self.nbytes:
             start = max(start for start in self._spilled if start <= offset)

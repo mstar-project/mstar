@@ -40,7 +40,7 @@ Request access to both Hugging Face repositories, [the fine-tuned weights](https
      {"file": "orpheus_tp2.yaml", "gpus": 2, "name": "TP2", "layout": "LLM at TP2"}]}
 ]} />
 
-`mstar serve orpheus` loads `orpheus_colocated.yaml`, not `orpheus.yaml`. Start a two-GPU config with `mstar serve orpheus --config configs/orpheus_tp2.yaml --gpus 0,1`.
+`mstar serve orpheus` loads `orpheus_colocated.yaml`, not `orpheus.yaml`. To start a two-GPU config, pick it above and add `--gpus 0,1` to its command.
 
 ## Send a request {#request}
 

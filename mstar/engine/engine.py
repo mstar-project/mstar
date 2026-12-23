@@ -942,6 +942,8 @@ class Engine:
         )
 
         for kv in self.paged_kv_caches():
+            if self._graph_runtime is not None:
+                kv.cache.rid_str = self._graph_runtime.get_rid_string
             if kv.nodes & self._tp_leader_nodes:
                 kv.cache.journal = partial(self._journal, pool=kv.key)
 
@@ -3494,6 +3496,20 @@ class Engine:
         if info is None or rid is None:
             return info
         return self.unserved_len(node_name, graph_walk, request_info, rid, info.seq_len, info.seq_len, lease=True)
+
+    def next_step_len(
+        self, node_name: str, graph_walk: str, request_info: CurrentForwardPassInfo, rid: int,
+    ) -> int | None:
+        """What `input_sequence_len` will measure ``rid``'s next step of ``graph_walk`` at, known before the
+        step's inputs exist from the layout the request came with. None where no resource of the node has it.
+        Only at one rank does it leave out the cached prefix: above one, the probe answers only from a lease,
+        which this doesn't take, so the row measures whole."""
+        lens = {r.next_step_len(rid, node_name, graph_walk) for r in self._submodules[node_name].resources.values()}
+        lens.discard(None)
+        if len(lens) != 1:
+            return None
+        length = lens.pop()
+        return self.unserved_len(node_name, graph_walk, request_info, rid, length, length).seq_len
 
     def unserved_len(
         self, node_name: str, graph_walk: str, request_info: CurrentForwardPassInfo, rid: int,
