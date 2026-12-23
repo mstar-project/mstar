@@ -228,7 +228,20 @@ def test_vision_processor_and_tokenizer_validation(tmp_path):
     with pytest.raises(ValueError, match="size"):
         load_image_settings(tmp_path, tok, 40)
 
-    (tmp_path / "config.json").write_text(json.dumps({"image_token_id": IMAGE_MARKER_ID}))
+    for key, value in (
+        ("image_processor_type", "Other"), ("do_convert_rgb", False), ("do_rescale", False), ("do_normalize", False),
+        ("image_mean", [0.0, 0.5, 0.5]), ("image_std", [0.0] * 3), ("rescale_factor", 0),
+    ):
+        proc_path.write_text(json.dumps({
+            **settings, "image_processor": {**settings["image_processor"], key: value},
+        }))
+        with pytest.raises(ValueError, match=key):
+            load_image_settings(tmp_path, tok, 40)
+
     proc_path.write_text(json.dumps(settings))
+    with pytest.raises(ValueError, match="image marker"):
+        load_image_settings(tmp_path, SimpleNamespace(convert_tokens_to_ids=lambda token: IMAGE_SLOT_ID), 40)
+
+    (tmp_path / "config.json").write_text(json.dumps({"image_token_id": IMAGE_MARKER_ID}))
     with pytest.raises(ValueError, match="image_token_id"):
         load_image_settings(tmp_path, tok, 40)
