@@ -98,7 +98,7 @@ class _Scheduler:
             held_back=set(), ordered=False,
         ), [])
 
-    def take_chain_step(self, chain, pre_existing_batch_size=0, pre_existing_seq_lens=None, hold_budget=False):
+    def take_chain_step(self, chain, pre_existing_batch_size=0, pre_existing_seq_lens=None):
         return self.get_next_batch()
 
     def get_next_batch(self, *a, **k):

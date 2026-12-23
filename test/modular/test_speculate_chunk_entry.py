@@ -16,7 +16,7 @@ from mstar.model.submodule_base import ChunkingPolicy, InputSeqLenInfo, chunk_ti
 from mstar.testing_utils.worker import make_worker
 from mstar.utils.containers import ParallelList
 from mstar.worker.chunk_loops import ChunkLoops
-from mstar.worker.micro_scheduler import ScheduledBatch
+from mstar.worker.micro_scheduler import ReadyNodeEntry, ScheduledBatch
 from mstar.worker.stream_buffers import StreamBufferManager
 
 WALK = "prefill_vision"
@@ -30,6 +30,9 @@ class _VisionEngine(_SizedEngine):
     def __init__(self, prompts, laid_out=True, **kw):
         super().__init__(unready=(), **kw)
         self.prompts, self.laid_out = prompts, laid_out
+
+    def get_max_batch_tokens(self, node_name, graph_walk):
+        return self._max_batch_tokens if node_name == LLM else None
 
     def supports_chunked_prefill(self, node_name, graph_walk):
         return (node_name, graph_walk) == (LLM, WALK)
@@ -45,8 +48,15 @@ class _VisionEngine(_SizedEngine):
         assert prev_seq_len == -1, "only a row from another node is speculated here"
 
 
-def _vision_worker(prompts, budget, chunkable=True, **engine_args):
-    """One request per length in ``prompts``, each with its encoder ready to run."""
+def _arrive(runtime, rid):
+    """``rid``'s encoder is ready to run."""
+    ready = ColumnarEdgeSpecs.empty()
+    ready.add(rid, "pixels", [], False, ENCODER)
+    runtime.ingest_inputs_batch(ready, can_buffer=True)
+
+
+def _vision_worker(prompts, budget, chunkable=True, arrived=True, **engine_args):
+    """One request per length in ``prompts``, each with its encoder ready to run if ``arrived``."""
     section = Sequential([
         GraphNode(name=ENCODER, input_names={"pixels"}, outputs=[GraphEdge(name="embeds", next_node=LLM)]),
         GraphNode(name=LLM, input_names={"text", "embeds"},
@@ -65,11 +75,12 @@ def _vision_worker(prompts, budget, chunkable=True, **engine_args):
     ready = ColumnarEdgeSpecs.empty()
     for rid, tokens in zip(rids, prompts, strict=True):
         uuids = _store_outputs(runtime.tensor_store, _MINTER, rid, {"text": [torch.arange(tokens)]})
-        ready.add(rid, "pixels", [], False, ENCODER)
         ready.add(rid, "text", uuids["text"], False, LLM)
         if chunkable:
             ready.add(rid, chunk_tick_name(LLM, WALK), [], False, LLM)
     runtime.ingest_inputs_batch(ready, can_buffer=True)
+    for rid in rids if arrived else ():
+        _arrive(runtime, rid)
     wg = WorkerGraph(section=section, graph_walks={WALK}, ranks=[0], worker_graph_id=0)
     engine = _VisionEngine(dict(zip(rids, prompts, strict=True)), max_batch_tokens=budget, **engine_args)
     worker = make_worker(
@@ -83,6 +94,22 @@ def _vision_worker(prompts, budget, chunkable=True, **engine_args):
 
 def _encoder_step(rids):
     return ScheduledBatch(node_name=ENCODER, graph_walk=WALK, request_to_worker_graph=dict.fromkeys(rids, 0))
+
+
+def _running(batch):
+    """``batch`` as the step in flight."""
+    return SimpleNamespace(
+        batch=batch, node_batch=SimpleNamespace(per_request_info={}, admit_error=None), node_name=batch.node_name,
+        partition="default", graph_walk=WALK, tp_seq=-1,
+    )
+
+
+def _tokens(step, prompts):
+    """rid -> the tokens ``step`` writes of its prompt."""
+    return {
+        rid: cr.end - cr.start if (cr := (step.chunk_ranges or {}).get(rid)) else prompts[rid]
+        for rid in step.request_to_worker_graph
+    }
 
 
 @pytest.mark.parametrize("prompts, budget, speculates", [
@@ -116,33 +143,48 @@ def test_a_prompt_with_no_budget_to_keep_speculates_whatever_its_length(chunkabl
     assert target.info.node_name == LLM and target.info.graph_walk == WALK and target.walk_rids == rids
 
 
-@pytest.mark.parametrize("entering, waiting, budget, joins", [
-    (19, 13, 32, 13),
-    # 13 tokens are left, under the least a chunk may be, and the scheduler would run the row over the budget
-    (19, 19, 32, 0),
-    (100, 300, 256, 156),
+@pytest.mark.parametrize("entering, waiting, budget, runs", [
+    (19, [13], 32, [19, 13]),
+    (100, [300], 256, [100, 156]),
+    # what the entering prompt leaves is under the least a chunk may be, and doesn't hold the waiting ones whole
+    (19, [19], 32, [0, 19]),
+    (950, [40, 50], 1024, [0, 40, 50]),
 ])
-def test_the_speculated_step_stays_within_the_budget(entering, waiting, budget, joins):
-    worker, runtime, (spec, ready) = _vision_worker([entering, waiting], budget)
-    _finish_node(runtime, ready, ENCODER, walk=WALK)
+def test_the_next_step_stays_within_the_budget(entering, waiting, budget, runs):
+    prompts = [entering, *waiting]
+    worker, runtime, (spec, *ready) = _vision_worker(prompts, budget)
+    for rid in ready:
+        _finish_node(runtime, rid, ENCODER, walk=WALK)
     runtime.pop_rids(ENCODER, WALK, [spec])
-    batch = _encoder_step([spec])
-    pending = SimpleNamespace(
-        batch=batch, node_batch=SimpleNamespace(per_request_info={}), node_name=ENCODER, partition="default",
-        graph_walk=WALK, tp_seq=-1,
-    )
 
-    step = worker.speculator._try_speculate_next(pending, worker.speculator._choose_spec_target(batch)).scheduled_batch
+    speculation, _ = worker.speculator.build(_running(_encoder_step([spec])))
 
-    prompts = {spec: entering, ready: waiting}
-    tokens = {
-        rid: cr.end - cr.start if (cr := (step.chunk_ranges or {}).get(rid)) else prompts[rid]
-        for rid in step.request_to_worker_graph
-    }
+    tokens = _tokens(speculation.scheduled_batch, dict(zip([spec, *ready], prompts, strict=True)))
     assert sum(tokens.values()) <= budget, f"the step writes {tokens}"
-    assert tokens == ({spec: entering, ready: joins} if joins else {spec: entering})
-    if not joins:
-        assert worker.scheduler.next_batch().request_to_worker_graph.keys() == {ready}, "the row left out is lost"
+    assert tokens == {rid: n for rid, n in zip([spec, *ready], runs, strict=True) if n}
+
+
+@pytest.mark.parametrize("parked", [False, True], ids=["queued", "backlogged"])
+def test_newer_prompts_do_not_pass_one_they_would_leave_less_than_a_chunk(parked):
+    # each leaves 74 tokens of the budget, and a chunk is at least 128
+    prompts = [950, 950, 950, 950]
+    worker, runtime, (waiting, *newer) = _vision_worker(prompts, 1024, arrived=False)
+    _arrive(runtime, waiting)
+    _finish_node(runtime, waiting, ENCODER, walk=WALK)
+    scheduler = worker.scheduler
+    if parked:
+        scheduler.backlog[LLM, WALK] = scheduler._assemble_batch(LLM, WALK, [ReadyNodeEntry(waiting, 0, WALK)])
+
+    steps = []
+    for rid in newer:
+        _arrive(runtime, rid)
+        encoding = scheduler.next_batch(exclude_target=(LLM, WALK))
+        assert encoding.node_name == ENCODER and encoding.request_to_worker_graph.keys() == {rid}
+        speculation, _ = worker.speculator.build(_running(encoding))
+        steps.append(_tokens(speculation.scheduled_batch, dict.fromkeys([waiting, *newer], 950)))
+        _finish_node(runtime, rid, ENCODER, walk=WALK)
+
+    assert steps == [{waiting: 950}, {newer[0]: 950}, {newer[1]: 950}]
 
 
 def test_a_prompt_over_the_budget_is_cut_and_its_next_chunk_is_speculated():

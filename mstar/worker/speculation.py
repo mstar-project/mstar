@@ -36,7 +36,7 @@ from mstar.utils.profiler import PhaseLaps, range_pop, range_push
 from mstar.worker.admission import Admission
 from mstar.worker.executing_batch import build_executing_batch, input_metadata_and_fwd_info, make_executing_batch
 from mstar.worker.lockstep import Lockstep
-from mstar.worker.micro_scheduler import MicroScheduler, ScheduledBatch
+from mstar.worker.micro_scheduler import ChainPick, MicroScheduler, ScheduledBatch
 from mstar.worker.node_manager_utils import RequestStateManager
 from mstar.worker.phase_timer import PhaseTimer
 from mstar.worker.request_lifecycle import RequestLifecycle
@@ -675,6 +675,21 @@ class Speculator:
             lens[rid] = n
         return lens
 
+    def _leaves_room(self, chain: ChainPick, graph_walk: str, prompt_lens: dict[int, int]) -> bool:
+        """Whether the whole prompts of ``prompt_lens`` leave the waiting rows ``chain`` took enough of the step's
+        budget: the least a prompt is cut to, or all of those rows whole. With less, a waiting prompt either takes
+        the step over its budget or sits it out, as it would beside every newer prompt."""
+        waiting = [rid for rid in chain.pick.taken if rid not in prompt_lens]
+        if not waiting:
+            return True
+        node_name = chain.key[0]
+        engine = self.engine_manager.get_engine(node_name)
+        budget = engine.get_max_batch_tokens(*chain.key)
+        return (
+            budget - sum(prompt_lens.values()) >= engine.min_chunk_tokens(budget, engine.chunk_alignment(node_name))
+            or self._whole_prompt_lens(node_name, graph_walk, [*prompt_lens, *waiting]) is not None
+        )
+
     def _try_speculate_next(
         self,
         pending: PendingBatch,
@@ -745,6 +760,8 @@ class Speculator:
             # the waiting rows take the whole step, as a step of their own
             batch = self.scheduler.take_chain_step(chain)
             return None if batch is None else self._yield_away_speculation(batch, gave_way=True)
+        if prompt_lens is not None and not self._leaves_room(chain, graph_walk, prompt_lens):
+            return None
         # prep keeps the first `room` of the chain's rows, in the pick's order
         prep = self._spec_preparer.prepare(
             batch_N, spec_node_name, graph_walk, chain.pick.continuing, chain.pick.room, laps,
@@ -770,7 +787,6 @@ class Speculator:
                 pending, spec_node_name, graph_walk, continuing,
                 spec_node_name == batch_N.node_name,
             ) if prompt_lens is None else [prompt_lens[r] for r in continuing],
-            prompt_lens is not None,
         )
         laps.lap("fresh_schedule")
 

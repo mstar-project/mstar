@@ -91,10 +91,6 @@ class BatchBuildRequest:
     # Token budget for the step; None for none. With it, each row's remaining
     # tokens, and the rows that may be cut into chunks.
     max_batch_tokens: int | None = None
-    # Whether the step already holds a speculation chain's whole prompts. A row
-    # that runs only over the budget then waits; beside decode rows it runs, or
-    # they could keep it out for good.
-    hold_budget: bool = False
     # Under a combined walk: walk -> the most tokens that walk's rows may run
     # within the step's budget (can_override_mixed_max_tokens); None for none.
     walk_max_tokens: dict[str, int] | None = None
@@ -328,10 +324,6 @@ class FIFOBatchBuilder(BaseBatchBuilder):
                 self.share_token_budget, request.min_chunk_tokens, request.start_order,
                 request.chunk_alignment,
             )
-        if request.hold_budget and sum(take.values()) > request.max_batch_tokens:
-            # only `_run_head`'s one row goes over
-            dropped.update(take)
-            take = {}
         chunk_tokens = {
             rid: n for rid, n in take.items() if n < request.row_tokens.get(rid, n)
         }

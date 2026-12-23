@@ -638,7 +638,6 @@ class MicroScheduler:
         pick: StepPick, mid_prefill: Collection[MidPrefillRow] = (),
         pre_existing_batch_size: int = 0,
         pre_existing_seq_lens: Callable[[], Collection[int]] | None = None,
-        hold_budget: bool = False,
     ) -> ScheduledBatch | None:
         """The step ``pick`` chose out of ``backlogged``, ``fresh`` and the
         caller's ``mid_prefill`` rows, under the node's token budget if it has
@@ -683,7 +682,6 @@ class MicroScheduler:
             node_name=node_walk[0], graph_walk=node_walk[1],
             backlog=backlogged, fresh=fresh, pick=pick, continuing=continuing,
             max_batch_tokens=max_tokens if budgeted else None,
-            hold_budget=hold_budget,
             walk_max_tokens=engine.walk_token_caps(*node_walk) if budgeted else None,
             row_tokens=row_tokens,
             chunkable=chunkable,
@@ -856,7 +854,6 @@ class MicroScheduler:
         self, chain: "ChainPick",
         pre_existing_batch_size: int = 0,
         pre_existing_seq_lens: Callable[[], Collection[int]] | None = None,
-        hold_budget: bool = False,
     ) -> ScheduledBatch | None:
         """The backlogged and queued rows ``chain`` chose, popped as one batch:
         the rows that join the chain's step, or the step itself when the
@@ -865,8 +862,7 @@ class MicroScheduler:
         yields to them (``backlog_splits_from``) rather than run past them.
         The chain's rows mid-prefill and the rebuilds that it took join without
         a pop. The chain's own ``pre_existing_batch_size`` rows count against a
-        token budget (``_build_step``), which ``hold_budget`` keeps the rows
-        that join them within (`BatchBuildRequest.hold_budget`)."""
+        token budget (``_build_step``)."""
         key = chain.key
         own = set(chain.pick.continuing)
         taken = [rid for rid in chain.pick.taken if rid not in own]
@@ -892,7 +888,6 @@ class MicroScheduler:
             return self._build_step(
                 key, backlogged, fresh or None, chain.pick,
                 [*chain.mid_prefill, *chain.rebuilds], pre_existing_batch_size, pre_existing_seq_lens,
-                hold_budget,
             )
         except Exception:
             self._fail_unscheduled(backlogged, entries, chain.rebuilds)
@@ -1485,8 +1480,10 @@ class MicroScheduler:
 
         Backlogged chunks count too: their graph nodes came off the queues
         when they were assembled, so the scan below cannot see them. A chunk
-        under `exclude_target` is left out like any other — the speculative
-        merge takes that one before its own rids, so it needs no yield.
+        under `exclude_target` is left out like any other. It needs no yield:
+        the speculative merge takes it along, or declines when prompts entering
+        from another node would leave it too little of the budget
+        (`Speculator._leaves_room`), and `next_batch` then runs it first.
 
         Only `exclude_target`'s own real walk is excluded: a ready row of
         another walk under the same combined walk is another target, which a
