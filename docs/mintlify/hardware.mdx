@@ -41,9 +41,9 @@ On Blackwell `sm_100` or `sm_103`, if Triton's bundled ptxas predates 13.1.115, 
 
 ## AMD Instinct {#amd}
 
-The residual add and RMSNorm between layers (`mstar::fused_add_rms_norm`) runs M\*'s Triton kernel at the hidden sizes and token counts that the GPU's `fused_add_rms_norm` [kernel table](/contributing/kernels#tuned-tables) assigns to it. Other shapes run AMD FlashInfer's kernel.
-
 AMD support is being built on main and isn't in the 0.3.0 release, so install from a checkout of main. It needs a ROCm build of PyTorch and AMD's attention libraries. The [source installation guide](/installation#rocm-flashinfer) covers both. M\* uses AITER for the paged, cross and ragged attention it supports, and AMD's FlashInfer fork for windowed attention and some page sizes.
+
+The residual add and RMSNorm between layers (`mstar::fused_add_rms_norm`) runs M\*'s Triton kernel at the hidden sizes and token counts that the GPU's `fused_add_rms_norm` [kernel table](/contributing/kernels#tuned-tables) assigns to it. Other shapes run AMD FlashInfer's kernel.
 
 Configs that set `colocate_workers: true` (or its alias `mps: true`, such as the default `minicpm_o` config) start on ROCm without an MPS daemon: each worker submits to the GPU's hardware queues directly. Whether sharing a GPU between workers improves throughput is unmeasured on AMD.
 
