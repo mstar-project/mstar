@@ -1,9 +1,8 @@
 """Verifying a block of draft tokens against the target (speculative sampling).
 
 A verify row holds the last emitted token and ``k`` drafts, and the target's logits after each. Processed as the
-request samples (its repetition penalty, counting the drafts before the row with what it emitted, then temperature,
-min-p, top-k / top-p in `sample`'s order), they give ``p_j``. Each draft ``d_j`` was drawn from a distribution
-``q_j``, and:
+request samples (temperature, min-p, then top-k / top-p, in `sample`'s order), they give ``p_j``. A sampler that
+verifies takes no repetition penalty. Each draft ``d_j`` was drawn from a distribution ``q_j``, and:
 
 - draft ``d_j`` is accepted with probability ``min(1, p_j(d_j) / q_j(d_j))``, while every draft before it was;
 - at the first rejection the next token comes from ``max(p_j - q_j, 0)`` renormalised; after ``k`` acceptances, from
@@ -31,6 +30,7 @@ import torch
 import torch.nn.functional as F
 
 from mstar.engine.resources.sampler.gumbel import gumbel_sample
+from mstar.engine.resources.sampler.rejection import rejection_sample
 from mstar.engine.resources.sampler.utils import (
     FilterOrder,
     apply_min_p,
@@ -153,9 +153,6 @@ def sampled_verify(
     from; without them the drafts are argmaxes, point masses."""
     if not target.is_cuda:
         raise ValueError(f"a sampled verify runs on CUDA, as sampling does; got {target.device.type!r}")
-    # CPU users of DraftArgs need no libdevice. Load it only for CUDA verification.
-    from mstar.engine.resources.sampler.rejection import rejection_sample
-
     k = drafts.shape[1]
     drafts = drafts.long()
     with torch.cuda.device(target.device):

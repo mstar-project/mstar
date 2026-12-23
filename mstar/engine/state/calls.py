@@ -848,7 +848,7 @@ def verify(
     step's, advancing each kept row's sampling state."""
     _check_verify(s)
     if s._drafted:
-        # a point mass's test and residual are biased for drafts sampled from q
+        # `verify` treats a draft as a point mass: right for any draft, but it keeps fewer sampled ones
         raise s._refusal("verify after the step's draft_args: sampled drafts must be checked "
                          "against the logits they were drawn from with verify_sampled")
     s._drawn += 1

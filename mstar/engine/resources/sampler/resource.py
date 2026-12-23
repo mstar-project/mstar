@@ -154,9 +154,8 @@ class SamplerResource(Resource):
         # a step over the rest runs lean. Kept like the two sets above, and read
         # per step only when it isn't empty.
         self._sampled_rids: set[str] = set()
-        # Resident requests that don't draw from their temperature softmax itself: their top-k, top-p or min-p filters
-        # it (`filters_softmax`), or a penalty moves it. With ``unfiltered_lean``, a step over the rest runs lean,
-        # without the filters and the penalty.
+        # Resident requests whose top-k, top-p or min-p filters their temperature softmax (`filters_softmax`). With
+        # ``unfiltered_lean``, a step over the rest runs lean, without the filters.
         self._filtering_rids: set[str] = set()
         # whether the step planned last runs lean: taking each row's argmax, or without the filters
         self._greedy_this_step = False
@@ -312,7 +311,7 @@ class SamplerResource(Resource):
             self._sampled_rids.discard(rid)
         else:
             self._sampled_rids.add(rid)
-        if filters_softmax(resolved) or resolved.presence_penalty != 1.0:
+        if filters_softmax(resolved):
             self._filtering_rids.add(rid)
         else:
             self._filtering_rids.discard(rid)
@@ -457,11 +456,11 @@ class SamplerResource(Resource):
     def lean_for(self, rids) -> bool:
         """Whether every one of ``rids`` samples greedily (``samples_greedy``),
         so a step over them may take each row's argmax. With
-        ``unfiltered_lean``, whether none of them filters (``filters_softmax``)
-        or takes a penalty, so a step over them may leave both out: its verify
-        reads each row's temperature softmax, at 0 too, and the filters cost it
-        most of its time. From the configs set at ingest, which are the same on
-        every rank of a lockstep instance."""
+        ``unfiltered_lean``, whether none of them filters (``filters_softmax``),
+        so a step over them may leave the filters out: its verify reads each
+        row's temperature softmax, at 0 too, and the filters cost it most of its
+        time. From the configs set at ingest, which are the same on every rank of
+        a lockstep instance."""
         if self._unfiltered_lean:
             return not self._filtering_rids or self._filtering_rids.isdisjoint(rids)
         return not self._sampled_rids or self._sampled_rids.isdisjoint(rids)
@@ -477,10 +476,10 @@ class SamplerResource(Resource):
         """What this step leaves out where the engine names this sampler lean
         in it, from `lean_for`. A greedy step takes each row's argmax and skips
         the seen-token traffic, as its rows' penalties are all 1.0. With
-        ``unfiltered_lean`` the lean step leaves the filters and the penalty
-        out, which none of its rows takes; an eager one
-        whose rows all sample greedily is a greedy step too, which verifies on
-        any device, while a captured one replays its kernels whatever the rows."""
+        ``unfiltered_lean`` the lean step leaves out the filters, which none of
+        its rows uses; an eager one whose rows all sample greedily is a greedy
+        step too, which verifies on any device, while a captured one replays its
+        kernels whatever the rows."""
         lean = self.resource_key in ctx.lean
         if lean and not ctx.capture and not self.lean_for(ctx.request_ids):
             # its sampled rows would take the argmax silently, or its filtering rows draw unfiltered
@@ -498,7 +497,7 @@ class SamplerResource(Resource):
             or (not ctx.capture and ctx.slot_lease is None and self._sampled_rids.isdisjoint(ctx.request_ids))
         )
         if self._unfiltered_this_step:
-            self._apply_filters_this_step = self._apply_penalty_this_step = self._penalty_needed_this_step = False
+            self._apply_filters_this_step = False
         if self._greedy_this_step:
             self._penalty_needed_this_step = False
 
