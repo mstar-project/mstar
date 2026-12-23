@@ -8,15 +8,22 @@ from __future__ import annotations
 
 import torch
 
-from mstar.platforms import current_platform
+from mstar.platforms import built_for_platform, current_platform
+
+_IS_ROCM_BUILD = built_for_platform().is_rocm()
 
 try:
     import triton
     import triton.language as tl
-    from triton.language.extra.cuda import gdc_launch_dependents, gdc_wait, libdevice
+
+    if _IS_ROCM_BUILD:
+        # ROCm's Triton uses backend-resolved libdevice (ocml).
+        from triton.language.extra import libdevice
+    else:
+        from triton.language.extra.cuda import libdevice
 
     _HAS_TRITON = True
-except ImportError:  # no triton, or one without CUDA extras: the torch reference serves
+except ImportError:  # no triton, or one without the backend extras: the torch reference serves
     _HAS_TRITON = False
 
 # tests switch this off to run the torch reference
@@ -24,8 +31,10 @@ _ENABLED = True
 
 
 def fused_available(t: torch.Tensor) -> bool:
-    # the kernels use NVIDIA's libdevice and PDL intrinsics
-    return _ENABLED and _HAS_TRITON and t.is_cuda and not current_platform.is_rocm()
+    """On any GPU torch drives as ``"cuda"``, AMD's included: the PDL intrinsics only reach
+    a kernel launched as a programmatic dependent (`_pdl`), and the SwiGLU's exp and
+    division are the backend's."""
+    return _ENABLED and _HAS_TRITON and t.is_cuda
 
 
 if _HAS_TRITON:
@@ -43,7 +52,7 @@ if _HAS_TRITON:
         sublayer's ``update_streams`` to ``x`` (the residual) and writes the result. PDL: a
         dependent launch; the first slice of ``fn`` loads before the wait on the kernel ahead."""
         if PDL:
-            gdc_launch_dependents()
+            tl.extra.cuda.gdc_launch_dependents()
         t = tl.program_id(0) * BT + tl.arange(0, BT)
         tmask = (t < T)[:, None, None]
         t = t.to(tl.int64)[:, None, None]
@@ -58,7 +67,7 @@ if _HAS_TRITON:
             w = tl.load(fn + m[None, :] * (HC * HID) + ((k // CH) * HID + k % CH)[:, None]
                         + c0, mask=(m < MIX)[None, :], other=0.0)
             if PDL and step == 0:
-                gdc_wait()
+                tl.extra.cuda.gdc_wait()
             src = x
             if UPDATE:
                 hv = tl.load(h_in + t * HID + i, mask=tmask, other=0.0)
@@ -175,7 +184,7 @@ if _HAS_TRITON:
         that loads its weights before waiting on the mix kernel ahead and unrolls the
         Sinkhorn loop."""
         if PDL:
-            gdc_launch_dependents()
+            tl.extra.cuda.gdc_launch_dependents()
         t = tl.program_id(0).to(tl.int64)
         r = tl.arange(0, HC)
         if tl.program_id(1) == 0:
@@ -185,7 +194,7 @@ if _HAS_TRITON:
                 w = tl.load(norm_w + i).to(tl.float32)
                 pre_scale = tl.load(hc_scale + 0)
                 pre_base = tl.load(hc_base + r)
-                gdc_wait()
+                tl.extra.cuda.gdc_wait()
             xs = tl.load(x + t * HC * HID + rx[:, None] * HID + i[None, :], eviction_policy=EV)
             mix, m = _hc_mix(part, t, rms_eps, HID, HC, MIX, MIXP, NSPLIT)
             pre_w = tl.sum(tl.where(m[None, :] == r[:, None], mix[None, :], 0.0), 1)
@@ -209,7 +218,7 @@ if _HAS_TRITON:
             if PDL:
                 post_scale, comb_scale = tl.load(hc_scale + 1), tl.load(hc_scale + 2)
                 post_base, comb_base = tl.load(hc_base + HC + r), tl.load(hc_base + cidx)
-                gdc_wait()
+                tl.extra.cuda.gdc_wait()
             mix, m = _hc_mix(part, t, rms_eps, HID, HC, MIX, MIXP, NSPLIT)
             post_w = tl.sum(tl.where(m[None, :] == (HC + r)[:, None], mix[None, :], 0.0), 1)
             comb_w = tl.sum(tl.where(m[None, None, :] == cidx[:, :, None], mix[None, None, :],
@@ -233,6 +242,18 @@ if _HAS_TRITON:
             tl.store(post_out + t * HC + r, post)
             tl.store(comb_out + t * HC * HC + r[:, None] * HC + r[None, :], comb)
 
+    if _IS_ROCM_BUILD:
+
+        @triton.jit
+        def _div_rn(a, b):
+            return tl.div_rn(a, b)
+
+    else:
+
+        @triton.jit
+        def _div_rn(a, b):
+            return libdevice.div_rn(a, b)
+
     @triton.jit
     def _swiglu_kernel(gate_up, out, rows, limit, I: tl.constexpr, BR: tl.constexpr,
                        BI: tl.constexpr):
@@ -246,7 +267,7 @@ if _HAS_TRITON:
         g = tl.minimum(tl.load(src, mask=live, other=0.0).to(tl.float32), limit)
         u = tl.load(src + I, mask=live, other=0.0).to(tl.float32)
         u = tl.minimum(tl.maximum(u, -limit), limit)
-        act = libdevice.div_rn(g, 1.0 + libdevice.exp(-g)).to(tl.bfloat16).to(tl.float32)
+        act = _div_rn(g, 1.0 + libdevice.exp(-g)).to(tl.bfloat16).to(tl.float32)
         tl.store(out + r.to(tl.int64)[:, None] * I + j[None, :], (act * u).to(out.dtype.element_ty),
                  mask=live)
 
@@ -258,8 +279,8 @@ if _HAS_TRITON:
         FMA: one explicit fma per j, as the prefill mix does; without it the compiler picks
         which product to fuse, element by element. PDL: lets the next layer's mix start."""
         if PDL:
-            gdc_launch_dependents()
-            gdc_wait()
+            tl.extra.cuda.gdc_launch_dependents()
+            tl.extra.cuda.gdc_wait()
         t = tl.program_id(0).to(tl.int64)
         i = tl.program_id(1) * CH + tl.arange(0, CH)
         hv = tl.load(h_in + t * HID + i).to(tl.float32)
@@ -337,7 +358,7 @@ def hc_pre(streams, fn, hc_scale, hc_base, norm_w, *, rms_eps, hc_eps, iters, no
             *args, EV_IN=ev_in, EV_KEEP=ev_keep, **kw)
     elif T:
         _hc_mix_partial_kernel[(triton.cdiv(T, bt), nsplit)](
-            *args, PDL=pdl, launch_pdl=pdl, **kw)
+            *args, PDL=pdl, **current_platform.triton_pdl_kwargs(pdl), **kw)
     post = torch.empty(1, T, HC, dtype=torch.float32, device=x.device)
     comb = torch.empty(1, T, HC, HC, dtype=torch.float32, device=x.device)
     y = torch.empty(T, HID, dtype=streams.dtype, device=x.device)
@@ -346,7 +367,7 @@ def hc_pre(streams, fn, hc_scale, hc_base, norm_w, *, rms_eps, hc_eps, iters, no
             x_out, part, hc_scale, hc_base, norm_w, post, comb, y,
             float(rms_eps), float(hc_eps), float(norm_eps),
             HID=HID, HC=HC, MIX=mix, MIXP=mixp, NSPLIT=nsplit, ITERS=iters,
-            EV=ev_fin, PDL=pdl, num_warps=4, launch_pdl=pdl,
+            EV=ev_fin, PDL=pdl, num_warps=4, **current_platform.triton_pdl_kwargs(pdl),
         )
     return post, comb, y, x_out.view(1, T, HC, HID)
 
@@ -361,7 +382,7 @@ def update_streams(residual, h, post, comb):
     if T:
         _update_streams_kernel[(T, HID // ch)](
             residual, h, post, comb, out, HID=HID, HC=HC, CH=ch,
-            FMA=prefill, PDL=pdl, num_warps=4, launch_pdl=pdl)
+            FMA=prefill, PDL=pdl, num_warps=4, **current_platform.triton_pdl_kwargs(pdl))
     return out
 
 

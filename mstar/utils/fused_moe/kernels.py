@@ -33,6 +33,7 @@ import triton.language as tl
 
 from mstar.kernels import Impl, KernelOp, TableEntry, Target, Tolerance, register
 from mstar.kernels.registry import on_reset
+from mstar.kernels.stages import max_fp8_stages  # noqa: F401 - re-exported for fused_moe callers
 from mstar.utils.quant_fp8 import FP8_DTYPE
 
 # ---------------------------------------------------------------------------
@@ -386,7 +387,8 @@ def invoke_fused_moe_kernel_fp8_w8a8(
     """
     assert topk_weights.stride(1) == 1
     assert sorted_token_ids.stride(0) == 1
-    assert A.dtype == FP8_DTYPE and B.dtype == FP8_DTYPE
+    # e4m3, OCP or (gfx942's) FNUZ, the same on both sides
+    assert A.dtype == B.dtype and A.dtype in (FP8_DTYPE, torch.float8_e4m3fnuz), (A.dtype, B.dtype)
     assert A_scale.dtype == torch.float32 and B_scale.dtype == torch.float32
 
     group_n, group_k = block_shape

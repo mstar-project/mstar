@@ -33,10 +33,15 @@ from mstar.model.components.moe import NoAuxTcRouter  # noqa: E402
 from mstar.model.glm52.components.moe import Glm52SparseMoeBlock  # noqa: E402
 from mstar.model.glm52.config import Glm52ModelConfig  # noqa: E402
 from mstar.model.glm52.glm52_model import _RETIRED_KWARGS, Glm52Model  # noqa: E402
+from mstar.platforms import current_platform  # noqa: E402
 from mstar.utils.fp8_block import Fp8BlockQuantConfig, dequantize_fp8_block_weight  # noqa: E402
 
 BLOCK = (128, 128)
-gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="moe_decode kernels need CUDA")
+# the moe_decode chain and router run on NVIDIA GPUs only (moe_decode_runs_on)
+gpu = pytest.mark.skipif(not (torch.cuda.is_available() and current_platform.is_cuda()),
+                         reason="the moe_decode kernels run on NVIDIA GPUs")
+# the prefill kernels run on any GPU with fp8 dots
+any_gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 
 
 @pytest.mark.parametrize("kwargs", [*({k: True} for k in _RETIRED_KWARGS), {"kernels": "triton"}],
@@ -108,7 +113,8 @@ def _block(*, hidden=6144, inter=256, experts=256, top_k=8, bias_std=0.02, seed=
         for p in block.shared_expert.parameters():
             p.normal_(0.0, 0.02, generator=gen)
     block.process_weights_after_loading("cuda")
-    assert block._use_fused and block._decode_kernel
+    # the decode chain on NVIDIA only; an AMD GPU runs the grouped kernels at every size
+    assert block._use_fused and block._decode_kernel == current_platform.is_cuda()
     return block
 
 
@@ -116,6 +122,8 @@ def _block(*, hidden=6144, inter=256, experts=256, top_k=8, bias_std=0.02, seed=
 def rank_block():
     if not torch.cuda.is_available():
         pytest.skip("needs CUDA")
+    if current_platform.is_rocm() and current_platform.fp8_dtype() is None:
+        pytest.skip("the fused fp8 MoE needs gfx942 or gfx950 on AMD")
     return _block()
 
 
@@ -322,12 +330,15 @@ def test_graph_replay_matches_unchained_path(rank_block, tokens):
             torch.testing.assert_close(out, ref, rtol=0, atol=0)
 
 
-@gpu
+@any_gpu
 @pytest.mark.parametrize("tokens", [65, 300, 2048])
 def test_prefill_kernel_keeps_the_runner_bits(rank_block, tokens):
     """moe_prefill keeps fused_experts_fp8's tile rows and K order: the block's output is
     the same with and without it, so every fused block takes it."""
     block = rank_block
+    if block.fp8_dtype != torch.float8_e4m3fn:
+        pytest.skip("FNUZ experts (a gfx942) take the prefill kernels at every size: the runner "
+                    "reads e4m3fn only; test/rocm/test_glm_fp8_moe.py checks them")
     torch.manual_seed(tokens)
     x = torch.randn(tokens, block.hidden_size, device="cuda", dtype=torch.bfloat16)
     assert block._prefill_kernel

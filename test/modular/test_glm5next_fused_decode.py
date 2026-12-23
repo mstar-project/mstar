@@ -27,6 +27,7 @@ from mstar.model.glm5_next import fused_decode
 from mstar.model.glm5_next.components.decoder_layer import Glm5NextDecoderLayer
 from mstar.model.glm5_next.config import Glm5NextModelConfig
 from mstar.model.glm5_next.mhc import Glm5NextHyperConnection, update_streams
+from mstar.platforms import current_platform
 
 pytestmark = pytest.mark.skipif(
     not (torch.cuda.is_available() and fused_decode._HAS_TRITON),
@@ -208,8 +209,9 @@ def test_hc_pre_with_update_matches_plain_on_its_streams(tokens, fn_dtype, fp32_
 def test_mhc_chain_with_pdl_is_bitwise_unchanged(tokens, monkeypatch):
     """A layer's decode mHC chain (site, site with the sublayer's update, closing update)
     as dependent launches inside a CUDA graph gives the same bits as without them."""
-    if not torch.cuda.get_device_capability()[0] >= 9:
-        pytest.skip("programmatic dependent launch needs sm90+")
+    # an AMD GPU reports its GFX version here (an MI300X 9.4), so ask the platform
+    if not current_platform.has_cuda_capability(9):
+        pytest.skip("programmatic dependent launch needs an NVIDIA sm90+")
     attn, ffn, norm = _site(4096, 4), _site(4096, 4), _norm(4096)
     residual, h_attn, _, _ = _update_inputs(tokens, 4096, 4)
     h_mlp = torch.randn_like(h_attn)

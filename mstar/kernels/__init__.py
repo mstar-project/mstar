@@ -21,6 +21,7 @@ from mstar.kernels.registry import (
     reset_dispatches,
     reset_lookups,
 )
+from mstar.kernels.stages import max_fp8_stages, stages_that_fit
 from mstar.kernels.table import Choice, DeviceKey, TableEntry, device_key, table_dirs
 
 __all__ = [
@@ -35,10 +36,12 @@ __all__ = [
     "device_key",
     "get_op",
     "load_all",
+    "max_fp8_stages",
     "on_reset",
     "op_names",
     "register",
     "reset_dispatches",
     "reset_lookups",
+    "stages_that_fit",
     "table_dirs",
 ]

@@ -1,6 +1,8 @@
 """The shared prefill fp8 MoE path (fused_moe.prefill) against the fused_experts_fp8 runner:
 same kernels, other tiles, so the outputs must be identical. The SwiGLU switch on any host,
 the rest on CUDA + triton."""
+import json
+
 import pytest
 import torch
 
@@ -85,13 +87,10 @@ def test_softcapped_swiglu_matches_its_formula(rows, width):
 
 @gpu
 @pytest.mark.parametrize("tokens", [1, 4])
-def test_softcapped_experts_run_per_pair_at_decode_as_their_formula(tokens, monkeypatch):
-    """At decode sizes ``fused_experts`` with softcaps runs the per-pair GEMVs (``decode.routed_experts``), whose
-    activation is the softcapped SwiGLU: each token's output is its experts' ``topk_w * act @ down.T``, ``act =
-    cap(g, 4) * sigmoid(g) * cap(u, 25)`` of ``x @ gate_up.T``, on inputs past both caps. With per-pair tiles that
-    fit Inkling 2's experts: no table has an entry for them yet, and the built-in bf16 tiles' K step of 1024 does
-    not divide its hidden 2304, so a GPU without one runs them grouped."""
-    from mstar.utils.fused_moe import decode
+def test_softcapped_experts_at_decode_match_their_formula(tokens, monkeypatch):
+    """Check Inkling's softcapped SwiGLU on inputs past both caps. Supply fitting tiles to
+    exercise the NVIDIA per-pair path. ROCm uses grouped GEMMs with BF16 scratch buffers."""
+    from mstar.platforms import current_platform
     from mstar.utils.fused_moe.runner import fused_experts, runs_per_pair
 
     torch.manual_seed(0)
@@ -102,19 +101,35 @@ def test_softcapped_experts_run_per_pair_at_decode_as_their_formula(tokens, monk
     w2 = (torch.randn(E, H, inter, device="cuda") * 0.02).to(torch.bfloat16)
     ids = torch.stack([torch.randperm(E, device="cuda")[:top_k] for _ in range(tokens)]).int()
     weights = torch.rand(tokens, top_k, device="cuda")
-    fitting = decode._Tuning(pair_max_tokens=7, gate_up=((None, dict(bj=4, bk=256, warps=4)),),
-                             down=((None, dict(bn=32, bc=128, warps=8)),))
-    monkeypatch.setattr(decode, "routed_tuning", lambda *_: fitting)
-    assert runs_per_pair(x, w1, top_k)
+    per_pair = current_platform.is_cuda()
+    if per_pair:
+        from mstar.utils.fused_moe import decode
+
+        fitting = decode._Tuning(pair_max_tokens=7, gate_up=((None, dict(bj=4, bk=256, warps=4)),),
+                                 down=((None, dict(bn=32, bc=128, warps=8)),))
+        monkeypatch.setattr(decode, "routed_tuning", lambda *_: fitting)
+    assert runs_per_pair(x, w1, top_k) == per_pair
+
+    def scratch(value):
+        # Grouped experts store the gate/up, activation and weighted down outputs before reduction.
+        return value if per_pair else value.to(x.dtype).float()
+
     got = fused_experts(x, w1, w2, weights, ids, softcaps=(4.0, 25.0))
-    want = torch.zeros(tokens, H, device="cuda")
+    want = torch.empty(tokens, top_k, H, device="cuda")
     for t in range(tokens):
         for k in range(top_k):
             e = int(ids[t, k])
-            g, u = (x[t].float() @ w1[e].float().T).chunk(2)
+            g, u = scratch(x[t].float() @ w1[e].float().T).chunk(2)
             act = 4 * torch.tanh(g / 4) * torch.sigmoid(g) * 25 * torch.tanh(u / 25)
-            want[t] += weights[t, k] * (act @ w2[e].float().T)
-    torch.testing.assert_close(got.float(), want, rtol=2e-2, atol=2e-2)
+            want[t, k] = scratch(weights[t, k] * (scratch(act) @ w2[e].float().T))
+    if per_pair:
+        torch.testing.assert_close(got.float(), want.sum(dim=1), rtol=2e-2, atol=2e-2)
+    else:
+        # Cancellation can magnify one BF16 rounding step in a single expert. Check the
+        # weighted results before cancellation, then require the exact sum of those slots.
+        slots = fused_experts(x, w1, w2, weights, ids, softcaps=(4.0, 25.0), reduce_results=False)
+        torch.testing.assert_close(slots.float(), want, rtol=2e-2, atol=2e-2)
+        torch.testing.assert_close(got, slots.float().sum(dim=1).to(x.dtype), rtol=0, atol=0)
 
 
 @gpu
@@ -154,11 +169,107 @@ def test_down_kernel_takes_two_k_groups(inter, calls, monkeypatch):
 
 
 def test_tiles_keep_the_runner_rows():
-    small, _ = prefill.tiles(288, 288, 128)
-    large, down = prefill.tiles(289, 288, 128)
+    small = prefill.tiles(288, 288, 128).gate_up
+    large, down, _ = prefill.tiles(289, 288, 128)
     assert small["BLOCK_SIZE_M"] == 16 and large["BLOCK_SIZE_M"] == 64
     # both GEMMs read one alignment, so they share its tile rows
     assert down["BLOCK_SIZE_M"] == large["BLOCK_SIZE_M"] and large["BLOCK_SIZE_K"] == 128
+
+
+FLASH = {"H": 4096, "E": 288, "I": 256, "K": 8}
+ROW = {"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 32, "GROUP_SIZE_M": 1, "num_warps": 2, "num_stages": 2,
+       "down": {"BN": 64, "SPLIT": 32, "num_warps": 4, "STAGES": 2}}
+
+
+@pytest.fixture
+def moe_fp8_table(tmp_path, monkeypatch):
+    """Lookups on a fake GPU ("Test GPU", gfx000) that read one moe_fp8 table from tmp_path:
+    call it with the entry's rows."""
+    from mstar.kernels import DeviceKey, registry, table
+
+    monkeypatch.setenv(table.TABLES_ENV, str(tmp_path))
+    monkeypatch.setattr(table, "TABLE_DIR", tmp_path / "package")
+    monkeypatch.setattr(registry, "device_key", lambda device: DeviceKey("Test GPU", "gfx000"))
+    registry.reset_lookups()
+
+    def write(rows, dtype="float8_e4m3fnuz", shape=FLASH):
+        path = tmp_path / "moe_fp8" / "Test_GPU.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"format": 2, "op": "moe_fp8", "entries": [
+            {"dtype": dtype, "shape": shape, "rows": rows,
+             "provenance": {"device": "Test GPU", "date": "2026-12-01", "harness": "test"}}]}))
+        registry.reset_lookups()
+    yield write
+    registry.reset_lookups()
+
+
+def _tiles(m, fp8_dtype=torch.float8_e4m3fnuz, inter=256):
+    return prefill.tiles(m, FLASH["E"], 128, hidden=FLASH["H"], inter=inter, top_k=FLASH["K"],
+                         fp8_dtype=fp8_dtype, device=torch.device("cuda", 0))
+
+
+def test_tiles_take_the_table_row_of_the_shape_and_format(moe_fp8_table):
+    star = {**ROW, "BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 256, "down": {**ROW["down"], "SPLIT": 4}}
+    moe_fp8_table({"8": {"impl": "triton", "config": ROW}, "*": {"impl": "triton", "config": star}})
+    up, down, pair = _tiles(8)
+    assert up == {k: v for k, v in ROW.items() if k != "down"} | {"BLOCK_SIZE_K": 128}
+    assert down == up and pair == ROW["down"]
+    assert _tiles(9).gate_up["BLOCK_SIZE_N"] == 256 and _tiles(9).down_pair["SPLIT"] == 4
+    # the checkpoint's format, another intermediate or no device: the built-in tiles
+    builtin = prefill.tiles(8, FLASH["E"], 128)
+    assert _tiles(8, torch.float8_e4m3fn) == builtin
+    assert _tiles(8, inter=384) == builtin
+    assert prefill.tiles(8, FLASH["E"], 128, hidden=4096, inter=256, top_k=8) == builtin
+
+
+@pytest.mark.parametrize("row", [
+    {**ROW, "down": None},
+    {**ROW, "down": {**ROW["down"], "BN": 0}},
+    {**ROW, "down": {**ROW["down"], "SPLIT": -1}},
+    {**ROW, "down": {**ROW["down"], "SPLIT": "4"}},
+    {**ROW, "down": {"BN": 64, "SPLIT": 128, "num_warps": 4, "STAGES": 2}},  # 4096 / 128 < 64: skips columns
+    {**ROW, "down": {"BN": 64, "SPLIT": 4, "num_warps": 4}},
+    {**ROW, "down": {"BN": 64, "SPLIT": 4, "num_warps": 4, "STAGES": 2, "BLOCK_SIZE_N": 64}},
+    {k: v for k, v in ROW.items() if k != "num_stages"},
+    {**ROW, "BLOCK_SIZE_K": 64},
+])
+def test_a_row_the_kernels_cant_take_is_refused(moe_fp8_table, row):
+    moe_fp8_table({"*": {"impl": "triton", "config": row}})
+    with pytest.raises(ValueError, match="down tiles"):
+        _tiles(1)
+
+
+@pytest.mark.parametrize("gemm", ["gate/up", "down"])
+@pytest.mark.parametrize(("option", "value"), [("waves_per_eu", 2), ("matrix_instr_nonkdim", 16), ("kpack", 2)])
+def test_fp8_hip_options_in_a_table_off_rocm_are_refused(moe_fp8_table, monkeypatch, gemm, option, value):
+    """A CUDA override copied from an AMD table must fail before reaching either launch."""
+    from mstar import platforms
+
+    row = {**ROW, "down": dict(ROW["down"])}
+    config = row if gemm == "gate/up" else row["down"]
+    config[option] = value
+    moe_fp8_table({"*": {"impl": "triton", "config": row}}, dtype="float8_e4m3fn")
+    monkeypatch.setattr(platforms, "resolve_platform", platforms.CudaPlatform)
+    message = rf"Test_GPU\.json: row \*'s {gemm} GEMM carries HIP compiler options.*{option}"
+    with pytest.raises(ValueError, match=message):
+        _tiles(1, torch.float8_e4m3fn)
+    monkeypatch.setattr(platforms, "resolve_platform", platforms.RocmPlatform)
+    tiles = _tiles(1, torch.float8_e4m3fn)
+    assert (tiles.gate_up if gemm == "gate/up" else tiles.down_pair)[option] == value
+
+
+def test_shipped_moe_fp8_tables_parse_and_fit():
+    """Every shipped row reaches launches the kernels accept, HIP options in AMD tables only."""
+    from mstar.kernels import table
+
+    hip = set(prefill.HIP_OPTIONS)
+    paths = sorted((table.TABLE_DIR / "moe_fp8").glob("*.json"))
+    for path in paths:
+        for entry in table.load_table(path, "moe_fp8"):
+            prefill.MOE_FP8.check_rows(entry.rows, entry.source)
+            for up, down in prefill.row_configs(entry):
+                assert not (hip & {*up, *down}) or path.stem.startswith(("AMD_", "gfx")), path.stem
+                assert up["BLOCK_SIZE_M"] in (16, 32, 64, 128) and "BLOCK_SIZE_K" not in up
 
 
 def test_one_opaque_op_to_dynamo():
@@ -201,4 +312,4 @@ def test_a_strided_shared_output_is_refused():
     shared = torch.zeros(4, 512, dtype=torch.bfloat16)[:, :256]
     with pytest.raises(AssertionError):
         prefill._experts(x, w13, w2, s13, s2, torch.ones(4, 1), torch.zeros(4, 1, dtype=torch.int64),
-                         (128, 128), None, shared)
+                         (128, 128), None, shared, torch.float8_e4m3fn)

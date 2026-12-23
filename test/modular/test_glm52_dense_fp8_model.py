@@ -225,3 +225,45 @@ def test_cpu_forward_is_bitwise_the_bf16_model(cpu_flashinfer):
         logits.append(_forward_cpu(model.eval(), cfg, ids))
     assert torch.isfinite(logits[0]).all()
     assert torch.equal(logits[0], logits[1])
+
+
+@pytest.mark.parametrize(("smem", "expected_stages"), [
+    (64 * 1024, 2),    # gfx942 (64 KiB LDS)
+    (99 * 1024, 5),    # NVIDIA Ada sm_89 / sm_86 / sm_120 (99 KiB) stays uncapped
+    (160 * 1024, 5),   # gfx950 (160 KiB LDS) keeps full H100-swept depth
+    (228 * 1024, 5),   # H100/H200
+    (None, 5),         # CPU / unknown
+])
+def test_w8a16_stages_cap_follows_shared_memory(monkeypatch, smem, expected_stages):
+    """_w8a16 sizes STAGES through max_fp8_stages: caps to 2 on 64 KiB LDS and keeps 5 at 99 KiB+."""
+    from types import SimpleNamespace
+
+    from mstar import platforms
+    from mstar.utils import dense_fp8
+
+    seen = {}
+
+    class _SpyKernel:
+        def __getitem__(self, grid):
+            def _call(*args, **kwargs):
+                seen.update(kwargs)
+            return _call
+
+    monkeypatch.setattr(
+        platforms, "resolve_platform",
+        lambda: SimpleNamespace(max_shared_mem_per_block=lambda device=None: smem),
+    )
+    monkeypatch.setattr(
+        dense_fp8.triton, "next_power_of_2",
+        lambda n: 1 << (n - 1).bit_length() if n > 1 else 1,
+        raising=False,
+    )
+    monkeypatch.setattr(dense_fp8, "_w8a16_kernel", _SpyKernel())
+    x = torch.zeros(1, 128, dtype=torch.bfloat16)
+    w = torch.zeros(128, 128, dtype=torch.uint8)
+    s = torch.ones(1, 1, dtype=torch.float32)
+    dense_fp8._w8a16(
+        x, w, s, (128, 128), glu=False,
+        cfg={"DOT": False, "BN": 8, "BK": 128, "SPLIT": 1, "STAGES": 5, "num_warps": 2},
+    )
+    assert seen["STAGES"] == expected_stages

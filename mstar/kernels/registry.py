@@ -38,6 +38,7 @@ NAMESPACE = "mstar"
 _OP_MODULES = {
     "moe_gemm": "mstar.utils.fused_moe.kernels",
     "moe_decode": "mstar.utils.fused_moe.decode",
+    "moe_fp8": "mstar.utils.fused_moe.prefill",
     "fp8_linear": "mstar.utils.dense_fp8",
     "ragged_attention": "mstar.engine.resources.attn.ragged.kernels",
     "rms_norm": "mstar.engine.resources.rms_norm.rms_norm",

@@ -891,3 +891,20 @@ def test_hipblaslt_stack_tracks_libraries_loaded_after_first_probe(monkeypatch, 
     with caplog.at_level("WARNING", logger="mstar.platforms.interface"):
         assert interface.hipblaslt_stack() is None
     assert "multiple libhipblaslt libraries mapped" in caplog.text
+
+
+def test_triton_pdl_kwargs():
+    cuda = CudaPlatform()
+    assert cuda.triton_pdl_kwargs(True) == {"launch_pdl": True}
+    assert cuda.triton_pdl_kwargs(False) == {"launch_pdl": False}
+    # returns constant read-only mappings with no per-launch allocation
+    assert cuda.triton_pdl_kwargs(True) is cuda.triton_pdl_kwargs(True)
+    assert cuda.triton_pdl_kwargs(False) is cuda.triton_pdl_kwargs(False)
+    with pytest.raises(TypeError):
+        cuda.triton_pdl_kwargs(True)["launch_pdl"] = False  # type: ignore[index]
+    for platform in (RocmPlatform(), XpuPlatform(), CpuPlatform()):
+        assert platform.triton_pdl_kwargs(True) == {}
+        assert platform.triton_pdl_kwargs(False) == {}
+        assert platform.triton_pdl_kwargs(True) is platform.triton_pdl_kwargs(False)
+        with pytest.raises(TypeError):
+            platform.triton_pdl_kwargs(True)["launch_pdl"] = True  # type: ignore[index]

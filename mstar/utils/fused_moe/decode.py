@@ -19,7 +19,6 @@ import dataclasses
 import torch
 import triton
 import triton.language as tl
-from triton.language.extra.cuda import gdc_launch_dependents, gdc_wait
 
 from mstar.kernels import Impl, KernelOp, TableEntry, Tolerance, register
 from mstar.kernels.registry import on_reset
@@ -256,13 +255,13 @@ def _gate_up_kernel(
     ``[T*K, T*K+T)`` the shared expert per token; the NS shared programs (none without a
     shared expert) come first in the grid."""
     if PDL:
-        gdc_launch_dependents()
+        tl.extra.cuda.gdc_launch_dependents()
     pid = tl.program_id(0)
     if pid < NS:
         _shared_gate_up(x, sw13, act, limit, cap_u, T, pid, K, I, H, TB, 1, BJS, BKS, CLAMP, SOFTCAP)
     else:
         if PDL:
-            gdc_wait()
+            tl.extra.cuda.gdc_wait()
         _routed_gate_up(x, ids, w13, s13, act, limit, cap_u, pid - NS, stride_we, stride_se,
                         K, I, H, BO, BI, BJ, BK, CLAMP, SOFTCAP, FP8)
 
@@ -279,7 +278,7 @@ def _down_kernel(
     plus the shared expert's ``act @ down.T`` (SHARED). Weights as in ``_routed_gate_up``.
     Without REDUCE, ``out`` is ``(T, K, H)``: each slot's weighted term on its own."""
     if PDL:
-        gdc_wait()
+        tl.extra.cuda.gdc_wait()
     t = tl.program_id(0).to(tl.int64)
     n0 = tl.program_id(1) * BN
     n = n0 + tl.arange(0, BN)
@@ -320,7 +319,7 @@ def _router_logits_kernel(x, w, part, T, E: tl.constexpr, H: tl.constexpr, TB: t
     specialized on, so TB (T's power of two) is the compile key, as the grouped kernels'
     is: 33 tokens reuse 64's kernel instead of compiling mid-request."""
     if PDL:
-        gdc_launch_dependents()
+        tl.extra.cuda.gdc_launch_dependents()
     pid = tl.program_id(0)
     e = (pid // S) * BE + tl.arange(0, BE)
     k_lo = (pid % S) * (H // S)
@@ -349,8 +348,8 @@ def _router_topk_kernel(part, bias, w_out, id_out, T, scale,
     scores are picked by score + bias, fp32 softmax scores (SOFTMAX) by themselves. The
     ``1e-20`` guards an all-zero top-K and rounds away for any sum above 2^-42."""
     if PDL:
-        gdc_wait()
-        gdc_launch_dependents()
+        tl.extra.cuda.gdc_wait()
+        tl.extra.cuda.gdc_launch_dependents()
     t = tl.program_id(0)
     e = tl.arange(0, EP)
     valid = e < E
@@ -431,12 +430,12 @@ def _plan_kernel(ids, pairs, tiles, x, xq, xs, T, TK, E: tl.constexpr, EP: tl.co
     they need no routing, so they run beside the plan."""
     if tl.program_id(0) > 0:
         if PDL:
-            gdc_launch_dependents()
+            tl.extra.cuda.gdc_launch_dependents()
         _split_x(x, xq, xs, tl.program_id(0) - 1, T, H, HP)
     else:
         if PDL:
-            gdc_wait()
-            gdc_launch_dependents()
+            tl.extra.cuda.gdc_wait()
+            tl.extra.cuda.gdc_launch_dependents()
         _plan(ids, pairs, tiles, TK, E, EP, NP, BM, MT, NT, NTP)
 
 
@@ -489,13 +488,13 @@ def _grouped_gate_up_kernel(
 ):
     """``_gate_up_kernel`` with the routed rows grouped by expert (same ``act`` layout)."""
     if PDL:
-        gdc_launch_dependents()
+        tl.extra.cuda.gdc_launch_dependents()
     pid = tl.program_id(0)
     if pid < NS:
         _shared_gate_up(x, sw13, act, limit, 0.0, T, pid, K, I, H, TB, NTB, BJS, BKS, CLAMP, False)
     else:
         if PDL:
-            gdc_wait()
+            tl.extra.cuda.gdc_wait()
         _grouped_gate_up(xq, xs, pairs, tiles, w13, s13, act, limit, pid - NS, T, stride_we,
                          stride_se, K, I, H, BO, BI, BJ, BM, NT, CLAMP)
 
@@ -578,8 +577,8 @@ def _grouped_down_kernel(
     """fp32 partials: rows ``[0, T*K)`` of ``part`` per routed pair, ``[T*K, T*K+T)`` the
     shared expert per token; the NSD shared programs come first in the grid."""
     if PDL:
-        gdc_wait()
-        gdc_launch_dependents()
+        tl.extra.cuda.gdc_wait()
+        tl.extra.cuda.gdc_launch_dependents()
     pid = tl.program_id(0)
     if pid < NSD:
         _shared_down(act, sw2, part, T, pid, K, I, H, BI, BNS, BM)
@@ -594,7 +593,7 @@ def _sum_kernel(part, out, T, K: tl.constexpr, H: tl.constexpr, BN: tl.constexpr
     """Program (token, BN hidden rows): the K routed partials in slot order plus the shared
     one, rounded to ``out.dtype`` once."""
     if PDL:
-        gdc_wait()
+        tl.extra.cuda.gdc_wait()
     t = tl.program_id(0).to(tl.int64)
     n = tl.program_id(1) * BN + tl.arange(0, BN)
     acc = tl.zeros([BN], tl.float32)
