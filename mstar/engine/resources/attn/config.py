@@ -18,6 +18,7 @@ from mstar.engine.resources.step import ResourceStep
 
 if TYPE_CHECKING:
     from mstar.engine.resources.base import Resource
+    from mstar.engine.resources.kv.format import KVFormatName
     from mstar.engine.resources.sequence_shard import SeqShardSpec
 
 logger = logging.getLogger(__name__)
@@ -374,6 +375,10 @@ class CrossAttentionSpec(NodeResourceSpec):
         if self.config.query_kv_cache is not None:
             keys.add(self.config.query_kv_cache)
         return keys
+
+    def kv_formats(self, key: str, pool: PagedKVConfig) -> frozenset["KVFormatName"] | None:
+        # the decoder's pool gives the queries' packing alone, unless it holds the context too
+        return super().kv_formats(key, pool) if key == self.config.kv_cache else None
 
     @property
     def resource_class(self) -> "type[Resource]":

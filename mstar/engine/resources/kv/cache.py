@@ -2,8 +2,9 @@
 
 import queue
 import threading
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from functools import partial
 from typing import TYPE_CHECKING
 
 import torch
@@ -11,7 +12,7 @@ import triton
 import triton.language as tl
 
 from mstar.engine.resources.kv.config import KVLayout, PagedKVConfig
-from mstar.engine.resources.kv.format import KVFormat, PlainKV
+from mstar.engine.resources.kv.format import Fp8KV, KVFormat, PlainKV
 
 if TYPE_CHECKING:
     from mstar.engine.resources.context_parallel import ContextParallel
@@ -146,6 +147,26 @@ def _kv_scatter_mla_eager(
     cache[layer_idx][page_idx, cache_idx] = latent.to(cache.dtype)
 
 
+def _fits_one_launch(
+    k_cache: torch.Tensor, v_cache: torch.Tensor,
+    k: torch.Tensor, v: torch.Tensor,
+    page_idx: torch.Tensor, cache_idx: torch.Tensor,
+) -> bool:
+    """Whether a scatter kernel can write ``k`` and ``v`` into the slots of one layer's key and value pages
+    (`kv_planes`), rather than index_put."""
+    tokens, heads, head_dim = k.shape
+    return (
+        k_cache.is_cuda and tokens > 0
+        and k.stride(2) == 1 and v.stride(2) == 1
+        and k_cache.stride() == v_cache.stride() and k_cache.stride(3) == 1
+        and page_idx.is_contiguous() and cache_idx.is_contiguous()
+        # index_put rejects these; the kernel would read or write out of bounds.
+        and v.shape == k.shape and k_cache.shape == v_cache.shape and k_cache.shape[-2:] == (heads, head_dim)
+        and page_idx.numel() == tokens and cache_idx.numel() == tokens
+        and all(t.device == k_cache.device for t in (v_cache, k, v, page_idx, cache_idx))
+    )
+
+
 @torch.compiler.disable
 def _kv_scatter_eager(
     k_cache: torch.Tensor, v_cache: torch.Tensor,
@@ -155,16 +176,7 @@ def _kv_scatter_eager(
     """Write ``k`` and ``v`` ([tokens, kv_heads, head_dim]) to one layer's key and value pages (`kv_planes`) at the
     (page, slot) of each token."""
     tokens, heads, head_dim = k.shape
-    if (
-        k_cache.is_cuda and tokens > 0
-        and k.stride(2) == 1 and v.stride(2) == 1
-        and k_cache.stride() == v_cache.stride() and k_cache.stride(3) == 1
-        and page_idx.is_contiguous() and cache_idx.is_contiguous()
-        # index_put rejects these; the kernel would read or write out of bounds.
-        and v.shape == k.shape and k_cache.shape == v_cache.shape and k_cache.shape[-2:] == (heads, head_dim)
-        and page_idx.numel() == tokens and cache_idx.numel() == tokens
-        and all(t.device == k_cache.device for t in (v_cache, k, v, page_idx, cache_idx))
-    ):
+    if _fits_one_launch(k_cache, v_cache, k, v, page_idx, cache_idx):
         block = triton.next_power_of_2(heads * head_dim)
         # One launch for K and V instead of two index_put kernels.
         _kv_scatter_kernel[(tokens,)](
@@ -181,6 +193,77 @@ def _kv_scatter_eager(
     # other plane, a view taken before it, a view of a leaf that now requires grad, which index_put refuses
     k_cache[page_idx, cache_idx] = k.detach().to(k_cache.dtype)
     v_cache[page_idx, cache_idx] = v.detach().to(v_cache.dtype)
+
+
+@triton.jit
+def _kv_scatter_nhd_quant_kernel(
+    layer_ptr, k_ptr, v_ptr, page_idx_ptr, cache_idx_ptr, k_scale_ptr, v_scale_ptr,
+    stride_page, stride_kv, stride_slot,
+    stride_kt, stride_kh, stride_vt, stride_vh,
+    num_pages, page_size,
+    HEADS: tl.constexpr, HEAD_DIM: tl.constexpr, BLOCK: tl.constexpr, BOUND: tl.constexpr,
+):
+    """`_kv_scatter_kernel` for a quantized pool's NHD pages: each element is divided by its KV head's scale and
+    clamped to ``BOUND`` before the cast, the rule of `Fp8KV.quantize`."""
+    token = tl.program_id(0).to(tl.int64)
+    page = tl.load(page_idx_ptr + token).to(tl.int64)
+    slot = tl.load(cache_idx_ptr + token).to(tl.int64)
+    tl.device_assert((page >= 0) & (page < num_pages), "KV page index out of range")
+    tl.device_assert((slot >= 0) & (slot < page_size), "KV slot index out of range")
+    offs = tl.arange(0, BLOCK)
+    mask = offs < HEADS * HEAD_DIM
+    head, dim = offs // HEAD_DIM, offs % HEAD_DIM
+    dst = layer_ptr + page * stride_page + slot * stride_slot + offs
+    k = tl.load(k_ptr + token * stride_kt + head * stride_kh + dim, mask=mask).to(tl.float32)
+    v = tl.load(v_ptr + token * stride_vt + head * stride_vh + dim, mask=mask).to(tl.float32)
+    k_scale = tl.load(k_scale_ptr + head, mask=mask, other=1.0)
+    v_scale = tl.load(v_scale_ptr + head, mask=mask, other=1.0)
+    # div_rn rounds the divide as torch does, where / would approximate it
+    k = tl.clamp(tl.math.div_rn(k, k_scale), -BOUND, BOUND, propagate_nan=tl.PropagateNan.ALL)
+    v = tl.clamp(tl.math.div_rn(v, v_scale), -BOUND, BOUND, propagate_nan=tl.PropagateNan.ALL)
+    tl.store(dst, k.to(layer_ptr.dtype.element_ty), mask=mask)
+    tl.store(dst + stride_kv, v.to(layer_ptr.dtype.element_ty), mask=mask)
+
+
+@torch.compiler.disable
+def _kv_scatter_nhd_quant_eager(
+    k_cache: torch.Tensor, v_cache: torch.Tensor,
+    k: torch.Tensor, v: torch.Tensor,
+    page_idx: torch.Tensor, cache_idx: torch.Tensor,
+    *, k_scale: torch.Tensor, v_scale: torch.Tensor, bound: float, quantize: Callable,
+) -> None:
+    """`_kv_scatter_eager` for a quantized pool. ``k_scale`` and ``v_scale`` are the layer's rows, one per KV head,
+    and ``bound`` is the format's clamp. Where the kernel can't run, the indexed copy stores ``quantize(k, v)``."""
+    tokens, heads, head_dim = k.shape
+    # the kernel writes a slot's heads as one run, which NHD pages keep them in
+    if k_cache.stride(2) == head_dim and _fits_one_launch(k_cache, v_cache, k, v, page_idx, cache_idx):
+        block = triton.next_power_of_2(heads * head_dim)
+        # both planes are views of one layer, whose first element is the first key
+        stride_kv = v_cache.storage_offset() - k_cache.storage_offset()
+        _kv_scatter_nhd_quant_kernel[(tokens,)](
+            k_cache, k, v, page_idx, cache_idx, k_scale, v_scale,
+            k_cache.stride(0), stride_kv, k_cache.stride(1),
+            k.stride(0), k.stride(1), v.stride(0), v.stride(1),
+            k_cache.shape[0], k_cache.shape[1],
+            HEADS=heads, HEAD_DIM=head_dim, BLOCK=block, BOUND=bound,
+            num_warps=max(4, min(16, block // 512)),
+        )
+        return
+    # detached as in `_kv_scatter_eager`
+    k, v = quantize(k.detach(), v.detach())
+    k_cache[page_idx, cache_idx] = k
+    v_cache[page_idx, cache_idx] = v
+
+
+# Each format's write into one layer's key and value pages (`kv_planes`), by format class, which stores what the
+# format's rule gives. A plain pool's launch takes no scale arguments, since Triton's launcher pays for each one.
+_KV_WRITES: dict[type[KVFormat], Callable[[KVFormat, int], Callable[..., None]]] = {
+    PlainKV: lambda fmt, layer: _kv_scatter_eager,
+    Fp8KV: lambda fmt, layer: partial(
+        _kv_scatter_nhd_quant_eager, k_scale=fmt.k_scale[layer], v_scale=fmt.v_scale[layer], bound=fmt.bound,
+        quantize=partial(fmt.quantize, layer=layer),
+    ),
+}
 
 
 class KVCache:
@@ -201,6 +284,10 @@ class KVCache:
     ):
         self.config = cfg
         self.format = format
+        # each layer's write of keys and values, picked once for the format. An MLA pool has none.
+        self._kv_writes = [
+            _KV_WRITES[type(format)](format, layer) for layer in range(cfg.num_layers)
+        ] if cfg.layout is not KVLayout.MLA else []
         self.placement = placement
         slots = self.page_slots
         # layer -> its view; set only when the pool has groups of two page sizes
@@ -227,6 +314,11 @@ class KVCache:
         # per-token planes on the same pages: [layer, page, token, width] each
         if cfg.aux_planes:
             self._check_ungrouped("aux_planes")
+            if not isinstance(self.format, PlainKV):
+                raise ValueError(
+                    f"aux planes {sorted(cfg.aux_planes)} are written with no scale (`write_aux`), so their pool "
+                    f"stores a plain format, not {self.format.name}"
+                )
         self.aux = {
             name: torch.zeros(
                 planes.num_layers, cfg.max_num_pages, cfg.tokens_per_page, planes.width,
@@ -358,14 +450,17 @@ class KVCache:
         page_idx: torch.Tensor, cache_idx: torch.Tensor,
     ) -> None:
         """Scatter per-token K/V ([num_tokens, num_kv_heads, head_dim]) into
-        the (page, offset-in-page) slots given by ``page_idx``/``cache_idx``.
+        the (page, offset-in-page) slots given by ``page_idx``/``cache_idx``,
+        as the cache's format stores them.
         Under MLA ``k`` is the per-token latent ``[num_tokens, latent_dim]``
         and ``v`` must be ``None``."""
         if self.layout == KVLayout.MLA:
             assert v is None, "MLA caches one latent per token; pass it as k"
             _kv_scatter_mla_eager(self.tensor, layer_idx, k, page_idx, cache_idx)
             return
-        _kv_scatter_eager(*kv_planes(self.layer_view(layer_idx), self.layout), k, v, page_idx, cache_idx)
+        self._kv_writes[layer_idx](
+            *kv_planes(self.layer_view(layer_idx), self.layout), k, v, page_idx, cache_idx,
+        )
 
     def layer_rows(
         self, layer_start: int, layer_end: int, page_idx: int,

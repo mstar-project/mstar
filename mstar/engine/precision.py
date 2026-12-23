@@ -85,19 +85,27 @@ def _target_dtypes(module: torch.nn.Module, precision: NodePrecision, at: str | 
 
     A tensor already in a quantized dtype (fp8, fp4: below 16 bits) is left out:
     a quant pass or a pre-quantized checkpoint put it there with its scales, and
-    a cast would undo it."""
+    a cast would undo it. So is every tensor a module lists in
+    ``quantized_tensors()``, since a quantized weight's fp32 scales are 32 bits
+    wide and a cast would round them."""
     islands = fp32_names(module, precision.fp32_modules, at)
 
     def pinned(name: str) -> bool:
         return any(name == top or name.startswith(top + ".") for top in islands)
 
     for prefix, child in module.named_modules():
+        held = _quantized_tensors(child)
         for kind in (child._parameters, child._buffers):
             for local, tensor in kind.items():
-                if tensor is None or not tensor.is_floating_point() or tensor.dtype.itemsize < 2:
+                if tensor is None or not tensor.is_floating_point() or tensor.dtype.itemsize < 2 or local in held:
                     continue
                 full = ".".join(part for part in (at, prefix, local) if part)
                 yield child, kind, local, full, torch.float32 if pinned(full) else precision.param_dtype
+
+
+def _quantized_tensors(module: torch.nn.Module) -> Mapping[str, torch.dtype]:
+    held = getattr(module, "quantized_tensors", None)
+    return {} if held is None else held()
 
 
 def apply_precision(module: torch.nn.Module, precision: NodePrecision, at: str | None = None) -> torch.nn.Module:
@@ -125,6 +133,18 @@ def materialize(
 
 def apply_loaded_precision(module: torch.nn.Module, precision: NodePrecision) -> torch.nn.Module:
     """`apply_precision` on a node whose weights have loaded. It only narrows."""
+    cast = [
+        f"{'.'.join(part for part in (prefix, name) if part)} ({getattr(child, name).dtype}, made {dtype})"
+        for prefix, child in module.named_modules()
+        for name, dtype in _quantized_tensors(child).items()
+        if getattr(child, name).dtype != dtype
+    ]
+    if cast:
+        raise ValueError(
+            f"{type(module).__name__} holds quantized tensors whose dtype changed after their format made them, as a "
+            f"module-wide `.to(dtype)` does to float8 weights and fp32 scales: "
+            f"{cast[:5]}{' ...' if len(cast) > 5 else ''}"
+        )
     targets = list(_target_dtypes(module, precision))
     widened = [
         f"{full} ({kind[local].dtype}, policy {dtype})"

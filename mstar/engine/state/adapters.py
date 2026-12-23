@@ -4546,6 +4546,15 @@ def storage_of(array: Array) -> Storage:
     return PAGED_BY_WALK if reads_differ_by_walk(array) else PAGED
 
 
+def paged_pools(declarations: Sequence[Array | Sampler | SeqShard]) -> frozenset[str]:
+    """The keys of the KV pools ``declarations`` build, one per array kept in pages. Every write and read of these
+    pools goes through the contract's calls."""
+    return frozenset(
+        declared.name for declared in declarations
+        if isinstance(declared, Array) and isinstance(storage_of(declared), PagedStorage)
+    )
+
+
 def _keeps_window(mask: Mask) -> bool:
     return isinstance(mask, Bidirectional) and mask.kept_window
 
