@@ -3482,6 +3482,18 @@ class Engine:
             return info
         return self.unserved_len(node_name, graph_walk, request_info, rid, info.seq_len, info.seq_len, lease=True)
 
+    def next_step_len(
+        self, node_name: str, graph_walk: str, request_info: CurrentForwardPassInfo, rid: int,
+    ) -> int | None:
+        """What `input_sequence_len` will measure ``rid``'s next step of ``graph_walk`` at, known before the
+        step's inputs exist from the layout the request came with. None where no resource of the node has it."""
+        lens = {r.next_step_len(rid, node_name, graph_walk) for r in self._submodules[node_name].resources.values()}
+        lens.discard(None)
+        if len(lens) != 1:
+            return None
+        length = lens.pop()
+        return self.unserved_len(node_name, graph_walk, request_info, rid, length, length).seq_len
+
     def unserved_len(
         self, node_name: str, graph_walk: str, request_info: CurrentForwardPassInfo, rid: int,
         length: int, end: int, lease: bool = False,
