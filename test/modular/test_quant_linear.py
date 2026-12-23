@@ -4,6 +4,7 @@ numerics (``block_scaled``), whose ops run their reference on CPU tensors. ``tes
 holds the kernels to these."""
 from __future__ import annotations
 
+import copy
 import logging
 import math
 from pathlib import Path
@@ -14,6 +15,7 @@ import torch
 from torch import nn
 
 from mstar.conductor.request_info import CurrentForwardPassInfo
+from mstar.engine.precision import NodePrecision, apply_loaded_precision
 from mstar.model.components import quant_linear
 from mstar.model.components.block_scaled import MXFP8, NVFP4, Mxfp8Format, Nvfp4Format
 from mstar.model.components.diffusion.denoise_loop import DenoiseLoopSubmodule, StepBucket
@@ -21,14 +23,17 @@ from mstar.model.components.distributed.linear import ColumnParallelLinear, RowP
 from mstar.model.components.linear import FusedColumnLinear
 from mstar.model.components.lora.capable import LoraOutputAdd, lora_capability
 from mstar.model.components.quant_linear import (
+    AppliedLinears,
     QuantCapability,
     QuantizableLinears,
     QuantLinear,
     StepDtypes,
-    apply_linear_dtype,
     check_linear_dtype_steps,
     check_linear_keep,
+    check_linear_kwargs,
     quant_capability,
+    quantize_at_load,
+    quantize_linears,
     select_linears,
 )
 from mstar.model.flux2_klein.components.transformer import QUANTIZABLE_LINEARS, Flux2DiT
@@ -37,7 +42,7 @@ from mstar.model.flux2_klein.flux2_klein_model import Flux2KleinModel
 from mstar.model.submodule_base import ModelInputsFromEngine
 from mstar.model.z_image.components.transformer import QUANTIZABLE_LINEARS as Z_QUANTIZABLE_LINEARS
 from mstar.model.z_image.components.transformer import ZImageDiT
-from mstar.model.z_image.config import ZImageTransformerConfig
+from mstar.model.z_image.config import ZImageConfig, ZImageTransformerConfig
 from mstar.model.z_image.z_image_model import ZImageModel
 from mstar.platforms.interface import CudaPlatform, Platform, RocmPlatform
 from mstar.utils import quant_fp8
@@ -281,7 +286,19 @@ class _Block(nn.Module):
             nn.init.normal_(param, std=0.05)
 
 
-_DECLARED = QuantizableLinears(candidates=("fused", "plain"), keep_bf16=("keep",), input_amax={"plain": 6000.0})
+_DECLARED = QuantizableLinears(
+    candidates=("fused", "plain"), keep_bf16=("keep",), input_amax={"plain": 6000.0},
+    formats=frozenset({"mxfp8", "nvfp4"}),
+)
+
+
+def _settings(dtype, declaration=_DECLARED, keep=None):
+    return check_linear_kwargs(declaration, dtype, keep, None, "transformer")
+
+
+def _apply(block, dtype, declaration=_DECLARED, keep=None):
+    """`quantize_at_load` with the kwargs a model checks; the names it replaced."""
+    return list(quantize_at_load(block, _settings(dtype, declaration, keep)).names)
 
 
 @pytest.fixture
@@ -294,21 +311,21 @@ def block_gemm_gpu(monkeypatch):
 def test_bf16_changes_nothing():
     block = _Block()
     before = dict(block.named_modules())
-    assert apply_linear_dtype(block, "bf16", _DECLARED) == []
+    assert _apply(block, "bf16") == []
     assert dict(block.named_modules()) == before
 
 
 def test_unknown_dtype_is_refused():
     with pytest.raises(ValueError, match="linear_dtype must be one of"):
-        apply_linear_dtype(_Block(), "fp3", _DECLARED)
+        _apply(_Block(), "fp3")
 
 
-def test_a_gpu_without_the_gemm_stays_bf16(monkeypatch, caplog):
+def test_a_gpu_without_the_gemm_is_refused_before_anything_is_replaced(monkeypatch):
     monkeypatch.setattr(Mxfp8Format, "unavailable_reason", lambda self, device: "no block-scaled GEMM here")
     block = _Block()
-    with caplog.at_level(logging.WARNING):
-        assert apply_linear_dtype(block, "mxfp8", _DECLARED) == []
-    assert isinstance(block.plain, nn.Linear) and "no block-scaled GEMM here" in caplog.text
+    with pytest.raises(ValueError, match="transformer: linear_dtype mxfp8 can't run on cpu: no block-scaled GEMM here"):
+        _apply(block, "mxfp8")
+    assert isinstance(block.plain, nn.Linear), "a deployment that asked for mxfp8 would have served bf16"
 
 
 @pytest.mark.usefixtures("block_gemm_gpu")
@@ -316,7 +333,7 @@ def test_a_gpu_without_the_gemm_stays_bf16(monkeypatch, caplog):
 def test_declared_linears_move_and_kept_ones_dont(dtype):
     block = _Block()
     fused_weight = block.fused.weight.data.clone()
-    moved = apply_linear_dtype(block, dtype, _DECLARED)
+    moved = _apply(block, dtype)
     assert moved == ["fused", "plain"]
     assert isinstance(block.keep, nn.Linear)
     assert isinstance(block.fused, QuantLinear) and isinstance(block.plain, QuantLinear)
@@ -345,9 +362,9 @@ def test_a_linear_is_replaced_before_the_next_is_quantized(monkeypatch):
         return real(cls, linear, fmt, input_amax)
 
     monkeypatch.setattr(QuantLinear, "from_linear", classmethod(spy))
-    apply_linear_dtype(block, "mxfp8", _DECLARED)
+    _apply(block, "mxfp8")
     assert seen == [0, 1]
-    selection = select_linears(_Block(), "mxfp8", _DECLARED)
+    selection = select_linears(_Block(), _settings("mxfp8"))
     assert all(isinstance(name, str) for name in selection.names), "a selection holds names, not modules"
 
 
@@ -355,7 +372,7 @@ def test_a_linear_is_replaced_before_the_next_is_quantized(monkeypatch):
 def test_keep_patterns_win_for_one_deployment(caplog):
     block = _Block()
     with caplog.at_level(logging.INFO):
-        assert apply_linear_dtype(block, "mxfp8", _DECLARED, keep=("plain",)) == ["fused"]
+        assert _apply(block, "mxfp8", keep=["plain"]) == ["fused"]
     assert isinstance(block.plain, nn.Linear)
     assert "'plain' keeps 1 linears bf16: plain" in caplog.text
 
@@ -367,10 +384,10 @@ def test_keep_list_validation():
         check_linear_keep([3])
     assert check_linear_keep(None) == ()
     with pytest.raises(ValueError, match="'nothing.here' names none of its candidate linears"):
-        select_linears(_Block(), "mxfp8", _DECLARED, keep=("nothing.here",))
+        select_linears(_Block(), _settings("mxfp8", keep=["nothing.here"]))
     # a declared-bf16 linear isn't a candidate, so keeping it again names nothing
     with pytest.raises(ValueError, match="'keep' names none"):
-        select_linears(_Block(), "bf16", _DECLARED, keep=("keep",))
+        select_linears(_Block(), _settings("bf16", keep=["keep"]))
     with pytest.raises(ValueError, match="is a list of module-name patterns"):
         Flux2KleinModel(skip_weight_loading=True, linear_keep_bf16="*")
     with pytest.raises(ValueError, match="is a list of module-name patterns"):
@@ -386,7 +403,7 @@ def test_patterns_match_segment_by_segment_with_index_ranges():
 
 def test_an_undeclared_linear_is_refused():
     with pytest.raises(ValueError, match="neither a low-precision candidate nor kept"):
-        apply_linear_dtype(_Block(), "mxfp8", QuantizableLinears(candidates=("fused",), keep_bf16=("keep",)))
+        _apply(_Block(), "mxfp8", QuantizableLinears(("fused",), ("keep",), formats=frozenset({"mxfp8"})))
 
 
 @pytest.mark.usefixtures("block_gemm_gpu")
@@ -394,7 +411,7 @@ def test_a_candidate_kind_without_the_capability_is_refused_by_name():
     block = _Block()
     block.plain = _OwnForward(128, 256, dtype=torch.bfloat16)
     with pytest.raises(ValueError, match="'plain' can't run mxfp8: _OwnForward subclasses nn.Linear"):
-        apply_linear_dtype(block, "mxfp8", _DECLARED)
+        _apply(block, "mxfp8")
     assert isinstance(block.fused, FusedColumnLinear), "nothing is replaced before every candidate is checked"
 
 
@@ -439,9 +456,15 @@ def test_z_image_declaration_classifies_every_linear_and_its_widths_pass_the_gua
     assert set(Z_QUANTIZABLE_LINEARS.input_amax) <= set(selected), "every amax entry names a candidate"
 
 
+@pytest.mark.parametrize("model", [Flux2KleinModel, ZImageModel])
+def test_klein_and_z_image_refuse_a_format_they_were_never_measured_in(model):
+    with pytest.raises(ValueError, match=r"fp8_block is not among the formats it was measured in \(mxfp8, nvfp4\)"):
+        model(skip_weight_loading=True, linear_dtype="fp8_block")
+
+
 def test_knobs_default_to_bf16_and_refuse_a_typo():
-    assert Flux2KleinModel(skip_weight_loading=True).linear_dtype == "bf16"
-    assert ZImageModel(skip_weight_loading=True).linear_dtype == "bf16"
+    assert Flux2KleinModel(skip_weight_loading=True).linear_settings.dtype == "bf16"
+    assert ZImageModel(skip_weight_loading=True).linear_settings.dtype == "bf16"
     with pytest.raises(ValueError, match="linear_dtype must be one of"):
         Flux2KleinModel(skip_weight_loading=True, linear_dtype="mxfp4")
 
@@ -468,7 +491,8 @@ class _Loop(DenoiseLoopSubmodule):
     """The smallest denoise loop the base's real methods run on: one parameter for the device, a key per height."""
 
     def __init__(self, step_dtypes=None):
-        super().__init__(loop_name="denoise_loop", capture_buckets=[("gen", 4), ("gen", 8)], step_dtypes=step_dtypes)
+        linears = None if step_dtypes is None else AppliedLinears(("x",), step_dtypes, None)
+        super().__init__(loop_name="denoise_loop", capture_buckets=[("gen", 4), ("gen", 8)], linears=linears)
         self.anchor = nn.Parameter(torch.zeros(1))
         self.seen = []
 
@@ -494,6 +518,24 @@ class _Loop(DenoiseLoopSubmodule):
     def denoise(self, engine_inputs, bucket_key, latents, timestep, sigma, sigma_next, **cond):
         self.seen.append((bucket_key, self.step_dtype))
         return latents + 1
+
+
+def test_a_bf16_step_runs_the_bf16_copy_and_a_quantized_step_the_quantized_transformer():
+    """The base makes this choice for every DiT model, from the step's dtype."""
+    quantized, copy_ = nn.Linear(2, 2), nn.Linear(2, 2)
+    loop = _Loop(StepDtypes(("mxfp8", "bf16")))
+    loop.bf16_transformer, loop.transformer = copy_, quantized
+    assert loop.transformers == (quantized, copy_), "a model would compile one transformer and run the other eager"
+    loop.step_dtype = "bf16"
+    assert loop.step_transformer is copy_, "a bf16 step ran the quantized transformer"
+    loop.step_dtype = "mxfp8"
+    assert loop.step_transformer is quantized, "a quantized step ran the bf16 copy"
+
+
+def test_without_a_schedule_every_step_runs_the_transformer():
+    loop = _Loop()
+    loop.transformer = nn.Linear(2, 2)
+    assert loop.transformers == (loop.transformer,) and loop.step_transformer is loop.transformer
 
 
 def _info(k, h=4, rid=0, metadata=True):
@@ -552,24 +594,48 @@ def test_a_schedule_captures_each_bucket_per_dtype_and_denoise_sees_the_plain_ke
     assert not loop.can_batch(None, [inputs[0], later])
 
 
-def _tiny_klein(monkeypatch, available: bool, **kwargs):
-    """Flux2KleinModel's real dit build on a two-block transformer with random bf16 weights."""
-    tiny = Flux2TransformerConfig(
-        num_layers=1, num_single_layers=1, num_attention_heads=1, attention_head_dim=128, joint_attention_dim=128,
-        timestep_guidance_channels=128, axes_dims_rope=(32, 32, 32, 32),
-    )
-    from mstar.model.flux2_klein import weight_loader
+_TINY_KLEIN = Flux2TransformerConfig(
+    num_layers=1, num_single_layers=1, num_attention_heads=1, attention_head_dim=128, joint_attention_dim=128,
+    timestep_guidance_channels=128, axes_dims_rope=(32, 32, 32, 32),
+)
+_TINY_Z_IMAGE = ZImageTransformerConfig(
+    dim=384, n_layers=1, n_refiner_layers=1, n_heads=3, cap_feat_dim=128, t_mid_size=128,
+)
+
+
+def _tiny_dit(model_class, **kwargs):
+    """A model set up to build a small dit, the build function (seeded random bf16 weights), and the weight_loader
+    module it patches into."""
+    if model_class is Flux2KleinModel:
+        from mstar.model.flux2_klein import weight_loader
+
+        config, dit = Flux2KleinConfig(transformer=_TINY_KLEIN), Flux2DiT
+    else:
+        from mstar.model.z_image import weight_loader
+
+        config, dit = ZImageConfig(transformer=_TINY_Z_IMAGE), ZImageDiT
 
     def build(config, snapshot, device):
         torch.manual_seed(0)
-        return Flux2DiT(config.transformer).to(torch.bfloat16)
+        transformer = dit(config.transformer)
+        # every param, since FusedColumnLinear allocates its weight with torch.empty and leaves it to the checkpoint
+        with torch.no_grad():
+            for param in transformer.parameters():
+                param.normal_(0, 0.05)
+        return transformer.to(torch.bfloat16)
 
+    model = model_class(compile=False, accelerator_graph=False, **kwargs)
+    model.set_config(config)
+    model._snapshot = Path("/nonexistent")
+    return model, build, weight_loader
+
+
+def _tiny_klein(monkeypatch, available: bool, **kwargs):
+    """Flux2KleinModel's real dit build on a two-block transformer with random bf16 weights."""
+    model, build, weight_loader = _tiny_dit(Flux2KleinModel, **kwargs)
     monkeypatch.setattr(weight_loader, "build_transformer", build)
     reason = None if available else "no block-scaled GEMM here"
     monkeypatch.setattr(Mxfp8Format, "unavailable_reason", lambda self, device: reason)
-    model = Flux2KleinModel(compile=False, accelerator_graph=False, **kwargs)
-    model.set_config(Flux2KleinConfig(transformer=tiny))
-    model._snapshot = Path("/nonexistent")
     copies = []
     real_deepcopy = __import__("copy").deepcopy
 
@@ -579,7 +645,7 @@ def _tiny_klein(monkeypatch, available: bool, **kwargs):
             copies.append(x)
         return real_deepcopy(x, memo)
 
-    monkeypatch.setattr("mstar.model.flux2_klein.flux2_klein_model.copy.deepcopy", spy)
+    monkeypatch.setattr("mstar.model.components.quant_linear.copy.deepcopy", spy)
     return model._create_submodule("dit", torch.device("cpu")), copies
 
 
@@ -595,12 +661,47 @@ def test_the_twin_is_a_copy_taken_before_quantizing_and_only_when_something_was(
     for kwargs in ({"linear_dtype": "mxfp8"}, {"linear_dtype": "bf16", "linear_dtype_steps": 1}):
         sub, copies = _tiny_klein(monkeypatch, available=True, **kwargs)
         assert not copies and sub.bf16_transformer is None and sub.step_dtypes is None
-    # no GEMM on this GPU: every step is bf16, so no twin and no schedule
-    sub, copies = _tiny_klein(monkeypatch, available=False, linear_dtype="mxfp8", linear_dtype_steps=1)
-    assert not copies and sub.bf16_transformer is None and sub.step_dtypes is None
-    assert not sub.split_batches_by_capture_key("image_gen")
+    # no GEMM on this GPU: refused before any copy
+    with pytest.raises(ValueError, match="can't run on cpu"):
+        _tiny_klein(monkeypatch, available=False, linear_dtype="mxfp8", linear_dtype_steps=1)
     # the keep list covering every candidate quantizes nothing either
     keep = ["double_blocks.*.*.*", "double_blocks.*.*_ff.*", "single_blocks.*.*"]
     sub, copies = _tiny_klein(monkeypatch, available=True, linear_dtype="mxfp8", linear_dtype_steps=1,
                               linear_keep_bf16=keep)
     assert not copies and sub.bf16_transformer is None
+
+
+def _tensors(module):
+    return dict((*module.named_parameters(), *module.named_buffers()))
+
+
+@pytest.mark.usefixtures("block_gemm_gpu")
+@pytest.mark.parametrize("model_class", [Flux2KleinModel, ZImageModel])
+@pytest.mark.parametrize("dtype", ["bf16", "mxfp8", "nvfp4"])
+def test_klein_and_z_image_build_the_dit_mains_inline_lines_built(monkeypatch, model_class, dtype):
+    """The oracle is main's inline select, copy and quantize lines, run through this branch's `select_linears`, which
+    selects what main's did on a GPU with the GEMM, under main's ``NodePrecision(None)`` for a quantized dit. It pins
+    the move to `quantize_at_load` and the node policy, not main's own code."""
+    model, build, weight_loader = _tiny_dit(model_class, linear_dtype=dtype, linear_dtype_steps=1)
+    monkeypatch.setattr(weight_loader, "build_transformer", build)
+    sub = model._create_submodule("dit", torch.device("cpu"))
+    apply_loaded_precision(sub, model.get_node_precision("dit"))
+
+    settings = model.linear_settings
+    transformer = build(model.config, None, "cpu")
+    selection = select_linears(transformer, settings)
+    step_dtypes = settings.steps if selection.names else None
+    twin = copy.deepcopy(transformer) if step_dtypes is not None else None
+    quantize_linears(transformer, selection)
+    main_policy = NodePrecision(torch.bfloat16, autocast=False) if dtype == "bf16" else NodePrecision(None)
+    for main, branch in ((transformer, sub.transformer), (twin, sub.bf16_transformer)):
+        assert (main is None) == (branch is None)
+        if main is None:
+            continue
+        apply_loaded_precision(main, main_policy)
+        assert {n: type(m) for n, m in main.named_modules()} == {n: type(m) for n, m in branch.named_modules()}
+        ours, mains = _tensors(branch), _tensors(main)
+        assert ours.keys() == mains.keys()
+        for name, tensor in mains.items():
+            assert ours[name].dtype == tensor.dtype, f"{name} is {ours[name].dtype}, main's is {tensor.dtype}"
+            assert torch.equal(ours[name].view(torch.uint8), tensor.view(torch.uint8)), f"{name} moved off main's bytes"
