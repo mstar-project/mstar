@@ -7,8 +7,6 @@ import torch
 import triton
 import triton.language as tl
 
-from . import cuda_capability
-
 
 @triton.jit
 def _k_group_tile(
@@ -175,16 +173,11 @@ def k_group_partials(
     assert x.is_contiguous() and weight.is_contiguous()
     tokens, hidden = x.shape
     n = weight.shape[0]
-    # SM86/89 and SM12x allow ~99 KiB of shared memory per block; SM80 and
-    # SM90+ allow 163-227 KiB.
-    small_smem = torch.cuda.get_device_properties(x.device).shared_memory_per_block_optin < 128 * 1024
-    hopper_or_newer = cuda_capability(x.device) >= (9, 0)
-    if tokens >= TMA_MIN_TOKENS and hopper_or_newer:
+    if tokens >= TMA_MIN_TOKENS:
         from triton.tools.tensor_descriptor import TensorDescriptor
 
         out = torch.empty((1, tokens, n), dtype=out_dtype, device=x.device)
-        # With ~99 KiB, two 48 KiB stages fit.
-        block_n = 64 if tokens < 4096 or small_smem else 128
+        block_n = 64 if tokens < 4096 else 128
         _k_group_tma_kernel[(triton.cdiv(n, block_n), triton.cdiv(tokens, 128))](
             TensorDescriptor.from_tensor(x, [128, 128]),
             TensorDescriptor.from_tensor(weight, [block_n, 128]),
@@ -197,7 +190,7 @@ def k_group_partials(
             128,
             launch_dependents,
             num_warps=4 if block_n == 64 else 8,
-            num_stages=2 if small_smem else 4 if block_n == 64 else 3,
+            num_stages=4 if block_n == 64 else 3,
             enable_fp_fusion=False,
             launch_pdl=True,
         )
@@ -208,8 +201,6 @@ def k_group_partials(
     split = groups > 1 and tokens < 4096
     num_warps = 4 if block_n <= 64 else 8
     num_stages = 4 if not split else 3 if block_n <= 64 else 2
-    if small_smem:
-        num_stages = min(num_stages, 2)
     out = torch.empty(
         (groups if split else 1, tokens, n),
         dtype=torch.float32 if split else out_dtype,
@@ -233,6 +224,6 @@ def k_group_partials(
         num_warps=num_warps,
         num_stages=num_stages,
         enable_fp_fusion=False,
-        launch_pdl=hopper_or_newer,
+        launch_pdl=True,
     )
     return out
