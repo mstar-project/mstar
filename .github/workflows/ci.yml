@@ -1,7 +1,7 @@
 name: CI
 on:
+  # Whatever branch it targets: a stacked PR gets these jobs before the PR below it lands.
   pull_request:
-    branches: [main]
   # Every commit on main is tested too, including merges that skip the queue
   # (an admin can bypass it).
   push:
