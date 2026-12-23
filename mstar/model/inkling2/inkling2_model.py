@@ -96,7 +96,7 @@ class Inkling2Model(MultimodalDecoderModel):
         # the unembedding's output precision (`Inkling2Config.from_hf`)
         "hf_quant_config.json",
     )
-    # planned ahead: +21-39% output tok/s over synchronous at c 1-64, same acceptance (1x B300, throughput_1k, T=1)
+    # planning each verify step while the last one runs is faster, with the same acceptance
     DRAFT_MODE = "auto"
 
     def __init__(
