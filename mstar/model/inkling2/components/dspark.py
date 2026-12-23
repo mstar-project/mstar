@@ -412,8 +412,8 @@ class _Inkling2MarkovHead(nn.Module):
         # model dtype, its two column blocks multiplied with fp32 output (`_mm_fp32`)
         self.register_buffer("rnn_bias", torch.full((3 * r,), math.nan, dtype=torch.float32), persistent=False)
         # Folded lm_head @ hidden_out (computed in fp64 at finalize(), stored in model dtype), over the target's padded
-        # unembedding: the step's bias GEMV then writes 16-byte aligned rows, 14 vs 66 us at one row and 58 vs 266
-        # at 512 on a B300 (over the unpadded rows cuBLAS takes a slow kernel); `forward` reads the unpadded columns
+        # unembedding: the step's bias GEMV then writes 16-byte aligned rows (over the unpadded rows cuBLAS takes a slow
+        # kernel); `forward` reads the unpadded columns
         self.register_buffer("fold_weight", torch.full((config.vocab_size, r), math.nan), persistent=False)
         self.register_buffer("fold_bias", torch.full((config.vocab_size,), math.nan), persistent=False)
 

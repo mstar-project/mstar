@@ -29,12 +29,11 @@ from mstar.engine.precision import NodePrecision, apply_loaded_precision, apply_
 from mstar.model.inkling2.components import experts as experts_module
 from mstar.model.inkling2.components.experts import Inkling2Experts, check_device
 from mstar.model.inkling2.ops.nvfp4_mxfp8 import check_expert_shapes, expert_layout
-from mstar.platforms import CudaPlatform, RocmPlatform
+from mstar.platforms import CudaPlatform, RocmPlatform, current_platform
 
 SOFTCAPS = (4.0, 25.0)
 ROUTE_SCALE = 8.0
-IS_ROCM = getattr(torch.version, "hip", None) is not None
-ARCH = torch.cuda.get_device_capability()[0] if torch.cuda.is_available() and not IS_ROCM else 0
+ARCH = torch.cuda.get_device_capability()[0] if torch.cuda.is_available() and not current_platform.is_rocm() else 0
 sm100 = pytest.mark.skipif(ARCH != 10, reason="needs a Blackwell (sm_100 family) GPU")
 
 

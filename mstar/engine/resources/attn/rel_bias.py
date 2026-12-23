@@ -598,7 +598,7 @@ class RelBiasAttentionManager(AttentionManager):
         """vLLM's split plan for a tml-fa4 launch over ``rows`` (`plan_attention`). A captured step's plan holds for
         every replay, so it plans the bucket's tokens over keys it doesn't know (none): vLLM's answer where that
         answer depends on the bucket alone (a window layer, a launch small enough for the split scheduler), one split
-        elsewhere (DECISIONS 13b)."""
+        elsewhere."""
         q_lens, kv_lens = np.diff(rows.qo_indptr), rows.kv_lens
         if lease is not None:
             q_lens, kv_lens = np.array([lease.bucket.num_tokens]), np.zeros(1, dtype=np.int64)

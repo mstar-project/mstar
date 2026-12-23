@@ -1225,10 +1225,11 @@ def test_inkling2_shipped_configs_open_the_prefix_cache(config_name, tmp_path, m
     assert sconv.config.kv_peers == (("draft_kv",) if model._k else ())
 
 
-@pytest.mark.parametrize("mode", ["auto", "synchronous"])
-@pytest.mark.parametrize("room,budget", [(7, 2), (2, 2), (1, 1), (-1, 1), (2, 4)])
-def test_inkling2_dspark_full_context(mode, room, budget, tmp_path, monkeypatch, _drop_stubbed_imports):
-    """Both pools hold the full reply and the final verify writes, including the block already in flight."""
+@pytest.mark.parametrize("mode,scratch", [("auto", 15), ("synchronous", 7)])
+@pytest.mark.parametrize("spare,budget", [(0, 2), (-1, 2), (0, 1), (-1, 1), (0, 4)])
+def test_inkling2_dspark_full_context(mode, scratch, spare, budget, tmp_path, monkeypatch, _drop_stubbed_imports):
+    """A drafting request leaves its verify scratch inside the context, 7 tokens, or 15 where a second block may be in
+    flight, and one token more is refused. Both pools hold the reply and those writes."""
     from mstar.engine.resources.kv.config import KVReqConfig
     from mstar.engine.state.adapters import kv_layouts
     from mstar.model.base import serving_resources, state_layouts
@@ -1236,6 +1237,8 @@ def test_inkling2_dspark_full_context(mode, room, budget, tmp_path, monkeypatch,
     config, model = _shipped_model(ROOT / "configs" / "inkling2_mini_dspark.yaml", tmp_path, monkeypatch)
     model.set_draft_mode({"mode": mode})
     limit = config["max_seq_len"]
+    # The first token comes from prefill, and a reply of one runs no verify step.
+    room = spare + (budget - 1 + scratch if budget > 1 else 1)
     prompt = limit - room
     specs = {s.resource_key: s for s in serving_resources(model, config)}
     layouts = kv_layouts(model.declare_state(), *state_layouts(model.kv_layout({}, prompt)))
@@ -1244,17 +1247,15 @@ def test_inkling2_dspark_full_context(mode, room, budget, tmp_path, monkeypatch,
         spec = specs[key]
         request = KVReqConfig()
         request.apply_conductor_config(kv_layout={"main": layouts[key]["main"].row()}, loop_caps=caps)
-        # The first token comes from prefill. Even when that ends the reply the loop cap is at least one.
-        if max(1, budget - 1) > room:
+        if spare < 0:
             with pytest.raises(ValueError, match=f"past the model's context of {limit}"):
                 request.validate(spec)
             continue
         request.validate(spec)
-        assert request.loop_room(spec)["decode_loop"] == room
+        page = spec.config.tokens_per_page
+        assert spec.config.block_table_width(page) * page >= limit
         if budget > 1:
             end = prompt + (2 if model.asynchronous else 1) * (model._k + 1)
-            page = spec.config.tokens_per_page
-            assert spec.config.block_table_width(page) * page >= end
             assert request.kv_layout["main"].pages(caps, page) * page >= end
         # Leave no room for the sink page beside the request's footprint.
         spec.config.max_num_pages = spec.config.pages_of(request.pages(spec.nodes, caps, spec.config))

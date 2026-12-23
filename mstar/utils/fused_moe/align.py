@@ -38,13 +38,6 @@ def _extension() -> JitExtension:
     return JitExtension("_mstar_moe_C", [_CSRC], check=_touch_op)
 
 
-def _jit_source() -> tuple[str, str]:
-    """(extension name, staged source path), both keyed by the .cu's content,
-    so every checkout of one source shares one build (see ``JitExtension``)."""
-    extension = _extension()
-    return extension.build_name(), extension.stage()[0]
-
-
 @torch.compiler.assume_constant_result
 def _cuda_op_available() -> bool:
     """Whether the vendored CUDA op loaded. A constant to dynamo: traced, the build's file read

@@ -17,6 +17,7 @@ from mstar.engine.precision import apply_precision
 from mstar.engine.resources.recurrent.short_conv import ShortConvAddress
 from mstar.engine.resources.recurrent.short_conv import address as conv_slots
 from mstar.model.components.norm import rms_norm_no_weight
+from mstar.model.inkling2 import submodules
 from mstar.model.inkling2.components import language_model
 from mstar.model.inkling2.components.language_model import (
     AttnResidual,
@@ -26,7 +27,7 @@ from mstar.model.inkling2.components.language_model import (
     MessageResidual,
     StepInputs,
 )
-from mstar.model.inkling2.config import Inkling2Config
+from mstar.model.inkling2.config import KV_CACHE, SAMPLER, SCONV, Inkling2Config
 from mstar.model.inkling2.inkling2_model import Inkling2Model
 from mstar.model.inkling2.ops.attn_res import attn_res
 from mstar.model.inkling2.ops.loop import blend_rms_norm, pair_rms_norm
@@ -303,6 +304,18 @@ def test_precision_policy_and_capture_compile_mode():
     for walk in (LLMSubmodule.DECODE_WALK, LLMSubmodule.PREFILL_WALK, MIXED):
         assert sub.capture_compile_mode(walk) == DETERMINISTIC_COMPILE_MODE
         assert compile_kwargs(sub.capture_compile_mode(walk))["options"] == {"deterministic": True}
+
+
+def test_the_capture_ladders_stop_at_the_sconv_slots(monkeypatch):
+    """Each live request holds an SCONV slot, so no captured decode or mixed step is wider than the slots."""
+    monkeypatch.setattr(submodules, "openable", lambda handle: handle)
+    sub = LLMSubmodule(nn.Module(), _tiny_config())
+    for slots, decode, mixed in ((65, 64, [4, 16, 64]), (256, 256, [4, 16, 64, 128, 256])):
+        sub.bind_state({KV_CACHE: None, SAMPLER: None, SCONV: slots})
+        sizes = {c.capture_graph_walk: c.capture_batch_sizes
+                 for c in sub.get_accelerator_graph_configs(torch.device("cpu"))}
+        assert max(sizes[LLMSubmodule.DECODE_WALK]) == decode
+        assert sizes[MIXED] == mixed
 
 
 # each row's ring of convolution inputs, as a nospec deployment declares it
@@ -629,27 +642,29 @@ def test_cuda_compiled_decode_and_mixed_packed_sconv_parity(monkeypatch):
 
 
 @_cuda
-@pytest.mark.parametrize("mode", ["verify", "mixed"])
+@pytest.mark.parametrize("ring,mode", [(4, "decode"), (4, "mixed"), (16, "verify"), (16, "mixed")])
 @pytest.mark.parametrize("num_queries,normed", [(1, True), (3, False)], ids=["q1-normed", "q3-fp32"])
-def test_cuda_conv_mix_ring16_matches_torch_fallback(mode, num_queries, normed):
-    """Op-level parity for `conv_mix` on CUDA against its CPU torch fallback at ring=16 (DSpark's ring size),
-    covering verify steps spanning a ring wrap and mixed steps with tail writes."""
+def test_cuda_conv_mix_matches_torch_fallback(ring, mode, num_queries, normed):
+    """Op-level parity for `conv_mix` on CUDA against its CPU torch fallback at ring=4, the ring this model declares,
+    and ring=16, a DSpark verify block's. Decode and verify rows whose taps or writes wrap the ring, and mixed steps
+    with tail writes."""
     from mstar.model.inkling2.ops import conv_mix as conv_mix_ops
     from mstar.model.inkling2.ops.conv_mix import conv_mix
 
     torch.manual_seed(16)
-    ring, hidden, kv_heads, taps, n_stack = 16, 2304, 2, 4, 3
+    hidden, kv_heads, taps, n_stack = 2304, 2, 4, 3
     stream_width = hidden // kv_heads
     stream_offset = 256
     sconv_width = stream_offset + 2 * stream_width
     num_slots = 5  # slot 0 is the sink; slots 1..4 hold live rows
 
-    if mode == "verify":
-        # Two live 8-token verify rows wrapping across ring=16 (13..20, 18..25) plus one sink padding row.
-        span = 8
+    if mode != "mixed":
+        # Two live rows plus one sink padding row. The verify rows' 8 tokens (13..20, 27..34) wrap at 16 and at 32.
+        # A decode row's one token reads its 3 earlier taps across a multiple of 4.
+        span = 8 if mode == "verify" else 1
         pos = torch.cat([
             torch.arange(13, 13 + span),
-            torch.arange(18, 18 + span),
+            torch.arange(27, 27 + span) if mode == "verify" else torch.tensor([18]),
             torch.zeros(span, dtype=torch.long),
         ])
         slots = torch.tensor([1, 2, 0], dtype=torch.int32)
@@ -715,6 +730,7 @@ def test_cuda_conv_mix_ring16_matches_torch_fallback(mode, num_queries, normed):
     tol = dict(rtol=2e-2, atol=2e-2) if normed else dict(rtol=1e-2, atol=1e-2)
     torch.testing.assert_close(got[:, live].cpu().float(), want[:, live].float(), **tol)
     torch.testing.assert_close(conv_out_gpu[live].cpu(), conv_out_cpu[live], rtol=2e-2, atol=2e-2)
-    # In verify mode padding tokens write slot -1 so slot 0 is untouched; in mixed mode live tokens race on slot 0.
-    start_slot = 0 if mode == "verify" else 1
+    # Padding tokens of decode and verify rows write slot -1, so slot 0 is untouched. A mixed step's live tokens race
+    # on slot 0.
+    start_slot = 1 if mode == "mixed" else 0
     torch.testing.assert_close(cache_gpu[start_slot:].cpu(), cache_cpu[start_slot:], rtol=0, atol=0)

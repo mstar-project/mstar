@@ -765,7 +765,7 @@ def test_a_rejected_block_s_index_keys_are_never_in_reach(monkeypatch):
 def test_under_mtp_a_chunk_short_of_its_prompt_s_end_runs_eager():
     """Such a chunk's split carries the next chunk's first token, an input no prefill capture holds, so its step takes
     a key no capture has; a prompt in one chunk keeps every capture's."""
-    from mstar.engine.resources.dsa.prefill import EAGER_PREFILL_KEY
+    from mstar.model.components.mtp_prefill import EAGER_PREFILL_KEY
     from mstar.model.glm52.submodules import MTP_NEXT
     from mstar.model.submodule_base import EMPTY_INPUT_METADATA, ARNodeInputs
 
@@ -776,6 +776,8 @@ def test_under_mtp_a_chunk_short_of_its_prompt_s_end_runs_eager():
     assert torch.equal(sub.split_inputs("prefill", info, whole, 0, 8).kwargs[MTP_NEXT], torch.tensor([8]))
     first = EMPTY_INPUT_METADATA._replace(is_final_chunk=False)
     assert sub.cg_key_info("prefill", {7: None}, {7: first}) == EAGER_PREFILL_KEY
+    last = EMPTY_INPUT_METADATA._replace(chunk_start=8)
+    assert sub.cg_key_info("prefill", {7: None}, {7: last}) is None
     assert sub.split_inputs("prefill", info, whole, 0, 20).kwargs == {}
     assert sub.cg_key_info("prefill", {7: None}, {7: EMPTY_INPUT_METADATA}) is None
 

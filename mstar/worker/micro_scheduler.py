@@ -678,7 +678,7 @@ class MicroScheduler:
             if align > 1:
                 # a row the node keeps no state for at a chunk end (one the prefix cache doesn't key) cuts anywhere,
                 # and a step of only such rows has a floor of no alignment either; asked after the measure's probe
-                unaligned = frozenset(rid for rid in chunkable if not engine.aligns_chunks(node_walk[0], rid))
+                unaligned = engine.unaligned_rows(node_walk[0], chunkable)
                 if chunkable <= unaligned:
                     align = 1
             min_chunk = engine.min_chunk_tokens(max_tokens, align)
@@ -1491,8 +1491,10 @@ class MicroScheduler:
 
         Backlogged chunks count too: their graph nodes came off the queues
         when they were assembled, so the scan below cannot see them. A chunk
-        under `exclude_target` is left out like any other — the speculative
-        merge takes that one before its own rids, so it needs no yield.
+        under `exclude_target` is left out like any other. It needs no yield:
+        the speculative merge takes it along, or declines when prompts entering
+        from another node would leave it too little of the budget
+        (`Speculator._leaves_room`), and `next_batch` then runs it first.
 
         Only `exclude_target`'s own real walk is excluded: a ready row of
         another walk under the same combined walk is another target, which a

@@ -41,6 +41,7 @@ from mstar.observability import catalog  # noqa: E402
 from mstar.observability.recorders import EdgeTransfers, MetricSnapshot  # noqa: E402
 from mstar.testing_utils.engine import make_engine, make_mgmt  # noqa: E402
 from mstar.testing_utils.model import StubModel  # noqa: E402
+from mstar.testing_utils.resource import StubResource  # noqa: E402
 from mstar.testing_utils.worker import make_worker  # noqa: E402
 from mstar.utils.ipc_format import (  # noqa: E402
     ConductorMessage,
@@ -450,17 +451,19 @@ def test_prefix_lookups_count_each_request_once_through_the_engines_probe():
     assert _prefix(m) == ({(NODE,): 200}, {(NODE,): 96})
 
 
+class _Snapshots(StubResource):
+    """Serves a prefix of 64 tokens at most, as a recurrent pool with a snapshot there does."""
+    name = "snapshots"
+
+    def cap_cached_prefix(self, rid, node_name, graph_walk, prefix):
+        return prefix._replace(tokens=min(prefix.tokens, 64))
+
+
 def test_a_hit_counts_the_tokens_the_node_skipped_once_not_each_pools_lookup():
     """Two KV pools on the node, a drafter's beside its target's, and a resource that serves only the first 64
-    tokens (a recurrent pool's snapshot): the request skips 64 of its 100 tokens, and that is what the node counts,
-    once. Each pool's own lookup, summed, counted 200 looked up and 192 hit (a repeated 1,000-token Inkling prompt
-    read 2,000 and 1,856 where it skipped 640)."""
-    from test_kv_prefix_lease import _Holding
-
+    tokens: the request skips 64 of its 100 tokens, and that is what the node counts, once."""
     pools = [_kv(prefix=True), _kv(prefix=True, name="draft")]
-    snapshots = _Holding(64)
-    snapshots.name = "snapshots"
-    eng = _engine([*pools, snapshots], keyed=True)
+    eng = _engine([*pools, _Snapshots()], keyed=True)
     m = _metrics(eng)
     prompt = list(range(100))
     for kv in pools:

@@ -650,8 +650,10 @@ class Span(NamedTuple):
 
     ``length`` is how many KV slots the write fills, and ``advance`` is how far
     it moves the position counter, which is the length for text. ``source`` is
-    the tensor whose next entry an ids span keys, or the file of a digest span
-    as ``(modality, index)``. ``params`` are the preprocessing arguments that
+    the tensor an ids span keys, or the file of a digest span as ``(modality,
+    index)``. An ids span keys the tensor's next entry, unless one entry holds
+    the ids of its whole step: each ids span of the step then keys its own slots
+    of that entry. ``params`` are the preprocessing arguments that
     change the tensors made from the file. A ``rows`` span writes KV made from
     anything else, such as another node's outputs, and is never keyed.
     ``scratch`` is the most a non-committing step writes before the span
@@ -1241,6 +1243,15 @@ class StreamLayout:
             start = end
         return tuple(steps)
 
+    def step_at(self, slots: int) -> tuple[PrefixSpan, ...]:
+        """The step that starts where the stream has written ``slots`` slots, () where none does."""
+        start = 0
+        for step in self.steps():
+            if start == slots:
+                return step
+            start += sum(span.length for span in step)
+        return ()
+
     def rebuilt(self, slots: int) -> "StreamLayout":
         """This layout once a rebuild has written ``slots`` slots into it: the last span, which `rebuild_refusal`
         requires to be ids, grows by the slots past the layout, the ids sampled since it was laid out."""
@@ -1276,6 +1287,9 @@ class StreamLayout:
         for span in self.spans:
             # One step writes a span that opens a step and every span after it that doesn't, of one walk.
             if span.opens_step:
+                if end and not start:
+                    # every step past the first can follow the growth
+                    end += self._grown(caps)
                 start, chunk = end, (max_chunk_tokens or {}).get(span.walk)
             if span.scratch:
                 # past what its step wrote before it, all of it live only in a step that writes it whole: a chunked

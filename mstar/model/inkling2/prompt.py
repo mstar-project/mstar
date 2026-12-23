@@ -23,13 +23,16 @@ Where the template and the reference differ, this follows the reference, whose p
   instruction to the first system message, or else to the effort block; a named function is the only tool
   declared. The template has neither.
 - A developer message's ``tools`` are declared after the request's, even under ``tool_choice: "none"``.
-- ``continue_final_message`` leaves a final assistant message of text alone open, at the prompt's end.
+- ``continue_final_message`` leaves a final assistant message of text alone open, at the prompt's end, unless a
+  call is forced.
 - A numeric effort is rounded to two decimals, and may come as a numeric string.
 - Numbers in tools and past calls are spelled as the reference spells them (``1e-7``, not ``1e-07``).
 - An assistant turn with nothing in it renders nothing, not a lone ``<|content_model_end_sampling|>``.
 
 Where this departs from the reference, on purpose:
 
+- ``forced_call``, a function's name, ends the prompt inside a call to it, up to its arguments, so the reply is
+  that call. The reference only asks for the call.
 - ``enable_thinking: false`` is effort 0, the template's ``none``, rather than ignored, since it is the nearest
   the model comes to what the client asked for.
 - Only prepared attachments can supply image slots. The grid for each image comes from the media loader.
@@ -112,8 +115,9 @@ class InklingPrompt:
         ``reasoning_effort``, ``enable_thinking`` and ``continue_final_message``, each top level or in
         ``chat_template_kwargs`` (vLLM-style clients send template variables there), a top-level one winning.
         With ``continue_final_message``, a final assistant message of text alone is left open, for the reply
-        to continue. Supply one (1, rows, cols) grid per image in message order. Media intake uses
-        (1, 1, 1) where it expands the single slot itself, after preparing the attachment."""
+        to continue. ``forced_call``, which the chat route sets, opens a call to that function instead.
+        Supply one (1, rows, cols) grid per image in message order. Media intake uses (1, 1, 1) where it
+        expands the single slot itself, after preparing the attachment."""
         nested = request.get("chat_template_kwargs") or {}
         if not isinstance(nested, Mapping):
             raise ValueError("chat_template_kwargs must be an object")
@@ -128,16 +132,20 @@ class InklingPrompt:
         for key, value in flags.items():
             if value is not None and not isinstance(value, bool):
                 raise ValueError(f"{key} must be a boolean, got {value!r}")
+        forced = request.get("forced_call")
+        if forced is not None and not isinstance(forced, str):
+            raise ValueError(f"forced_call must be a function's name, got {forced!r}")
         messages = list(messages)
-        prefix = _continued(messages[-1]) if flags["continue_final_message"] and messages else None
+        continued = flags["continue_final_message"] and messages and forced is None
+        prefix = _continued(messages[-1]) if continued else None
         if prefix is not None:
             messages.pop()
         tools, instruction = _declared_tools(
             get("tools"), get("tool_choice"), flags["parallel_tool_calls"] is not False, messages)
-        return self._render(messages, tools, instruction, reasoning_effort(effort), prefix, image_grids)
+        return self._render(messages, tools, instruction, reasoning_effort(effort), prefix, forced, image_grids)
 
     def _render(self, messages: list, tools: list, instruction: str | None, effort: float,
-                prefix: str | None, image_grids: Sequence[tuple[int, int, int]]) -> list[int]:
+                prefix: str | None, forced: str | None, image_grids: Sequence[tuple[int, int, int]]) -> list[int]:
         images = iter(image_grids)
         # framing ids, with None where a text goes; the texts are encoded at the end, in one batch
         ids: list[int | None] = []
@@ -181,6 +189,9 @@ class InklingPrompt:
             texts.append(prefix)
         if next(images, None) is not None:
             raise ValueError("more image attachments than image parts in messages")
+        if forced is not None:
+            ids += [self._ids[MESSAGE_MODEL], None, self._ids[KINDS["invoke_tool_json"]], None]
+            texts += [forced, f'{{"name":{_dumps(forced)},"args":']
         encoded = iter(self._encode(texts))
         return [i for slot in ids for i in (next(encoded) if slot is None else (slot,))]
 

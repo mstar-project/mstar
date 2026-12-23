@@ -55,8 +55,10 @@ The direct launcher reads the model from the YAML. Set `CUDA_VISIBLE_DEVICES` (a
 | `--upload-dir` | `/tmp/mstar_uploads` | Temporary directory for uploaded media, shared by every user on the host. |
 | `--mooncake-port` | `8080` | Accepted and ignored. Mooncake picks its own ports. |
 
+In a checkout, the shipped configs are in `configs/`. With a wheel install, [copy one out](/serving#custom-configs) first and pass its path:
+
 ```bash
-mstar-serve --config configs/kokoro.yaml --tensor-comm-protocol SHM --port 8001
+mstar-serve --config my_config.yaml --tensor-comm-protocol SHM --port 8001
 ```
 
 ## Exit status {#exit-status}

@@ -95,25 +95,27 @@ fn malformed_text_and_media_url_parts_are_refused() {
     .unwrap();
     assert!(text.is_none() && parts.is_empty());
 
-    for kind in ["image_url", "video_url", "audio_url"] {
-        let want = format!("{kind} needs a URL string");
-        for body in [
-            format!(r#"[{{"role":"user","content":[{{"type":"{kind}","{kind}":"https://example.com/a"}}]}}]"#),
-            format!(r#"[{{"role":"user","content":[{{"type":"{kind}","{kind}":42}}]}}]"#),
-            format!(r#"[{{"role":"user","content":[{{"type":"{kind}","{kind}":0}}]}}]"#),
-            format!(r#"[{{"role":"user","content":[{{"type":"{kind}","{kind}":""}}]}}]"#),
-            format!(r#"[{{"role":"user","content":[{{"type":"{kind}","{kind}":[]}}]}}]"#),
-            format!(r#"[{{"role":"user","content":[{{"type":"{kind}","{kind}":false}}]}}]"#),
-            format!(r#"[{{"role":"user","content":[{{"type":"{kind}","{kind}":{{"url":123}}}}]}}]"#),
-            format!(r#"[{{"role":"user","content":[{{"type":"{kind}","{kind}":{{"url":null}}}}]}}]"#),
-        ] {
-            assert_eq!(flatten(&body, Path::new("/unused")).unwrap_err(), want, "{body}");
+    for (kind, field, needs) in [
+        ("image_url", "url", "a URL string"),
+        ("video_url", "url", "a URL string"),
+        ("audio_url", "url", "a URL string"),
+        ("input_audio", "data", "a base64 data string"),
+    ] {
+        let mut parts = vec![format!(r#"{{"type":"{kind}"}}"#)];
+        for media in ["null", "{}", "[]", "0", "false", r#""""#, r#""https://example.com/a""#] {
+            parts.push(format!(r#"{{"type":"{kind}","{kind}":{media}}}"#));
         }
-        // null or missing media object is ignored
-        let ok = format!(r#"[{{"role":"user","content":[{{"type":"{kind}","{kind}":null}},{{"type":"{kind}"}}]}}]"#);
-        let (text, files, _, parts) = flatten(&ok, Path::new("/unused")).unwrap();
-        assert!(text.is_none() && files.is_empty() && parts.is_empty(), "{ok}");
+        for value in ["null", "123", r#""""#] {
+            parts.push(format!(r#"{{"type":"{kind}","{kind}":{{"{field}":{value}}}}}"#));
+        }
+        for part in parts {
+            // beside a text part, which on its own would be answered
+            let body = format!(r#"[{{"role":"user","content":[{{"type":"text","text":"hi"}},{part}]}}]"#);
+            assert_eq!(flatten(&body, Path::new("/unused")).unwrap_err(), format!("{kind} needs {needs}"), "{body}");
+        }
     }
+    let format = r#"[{"role":"user","content":[{"type":"input_audio","input_audio":{"data":"aGk=","format":5}}]}]"#;
+    assert_eq!(flatten(format, Path::new("/unused")).unwrap_err(), "input_audio's format must be a string");
 }
 
 /// The surfaces a class serves: chat, speech, images, videos.
