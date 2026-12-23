@@ -1327,31 +1327,17 @@ def test_a_stream_wider_than_a_row_raises():
     plan = SimpleNamespace(repeats=1, slots=torch.tensor([1]).numpy(), rids=(7,), writes=writes, crossed={})
     # a row holding none of its columns, which takes them as a run, and one holding both, which takes a cell
     for held in (0, 2):
-        tables.host_len[1], tables.host_cols[1], tables.cols_of[1] = 8, held, tables._label("main")
+        tables.host_len[1], tables.host_cols[1], tables.cols_known[1] = 8, held, True
         with pytest.raises(ValueError, match="fit a block table row"):
             tables.stage_step(plan, lambda rid: [1, 2, 3], None)
     assert not plan.writes.cells and not plan.writes.rows
 
 
-def test_a_row_moving_to_another_stream_of_its_request_takes_its_pages_at_an_equal_length():
-    """Two walks appending to streams of different labels of one pool: a row that held one stream moves to the other
-    at the length the first had reached, with room for its next token, and takes the other's pages, where its
-    columns would pass for them; on that stream after, it takes no more than a step's."""
-    kv = _kv(max_seq_len=64, max_num_pages=64)
-    planner = ResidentPlanner("n", {WALK}, {"kv": kv}, CPU, max_bs=1)
-    tables = kv._resident
-    pages = {"a": [5, 6], "b": [9, 10]}
-    for label, stored, want in (("a", 3, [5]), ("b", 4, [9, 10]), ("b", 5, [])):
-        plan = _staged(tables, planner, label, stored, pages[label])
-        assert _staged_pages(plan) == want, label
-        tables.advance(plan)
-
-
-def _staged(tables, planner, label, stored, pages):
-    """A one-row step of a pool's tables alone on ``label`` at ``stored``, its row compared and its columns staged."""
-    writes = resident_mod.ResidentWrites({"kv": resident_mod.ResidentStream(label, reads=False)})
+def _staged(tables, planner, stored, pages):
+    """A one-row step of a pool's tables alone at ``stored``, its row compared and its columns staged."""
+    writes = resident_mod.ResidentWrites({"kv": resident_mod.ResidentStream("main", reads=False)})
     slots = torch.tensor([1]).numpy()
-    tables.rows(torch.tensor([stored]).numpy(), slots, torch.zeros(1, planner.narrow_cols).long().numpy(), writes)
+    tables.rows(torch.tensor([stored]).numpy(), torch.zeros(1, planner.narrow_cols).long().numpy(), writes)
     # what the planner's comparison leaves in the length cell's copy
     tables.host_len[1] = stored
     plan = SimpleNamespace(repeats=1, slots=slots, rids=(7,), writes=writes, crossed={})
@@ -1363,26 +1349,20 @@ def _staged_pages(plan) -> list[int]:
     return plan.writes.values + [page for _, _, run in plan.writes.rows for page in run]
 
 
-@pytest.mark.parametrize("change", ["forgotten", "planned_ahead"])
-def test_a_commit_adds_columns_only_to_a_row_still_on_its_stream(change):
-    """A step that crosses a page holds its new column from its commit on, unless the row's columns changed between
-    its plan and its commit: a post-fork in the pool's commit, which runs before the planner's, forgot them, or the
-    next step, planned ahead of this commit and then dropped, put the row on another stream. The row's next plan
-    stages all of its stream's pages again, which it would take to be held."""
+def test_a_commit_adds_no_columns_to_a_row_forgotten_since_its_plan():
+    """A step that crosses a page holds its new column from its commit on, unless a post-fork in the pool's commit,
+    which runs before the planner's, forgot the row's columns. Its next plan stages all of its stream's pages again."""
     kv = _kv(max_seq_len=64, max_num_pages=64)
     planner = ResidentPlanner("n", {WALK}, {"kv": kv}, CPU, max_bs=1)
-    tables = kv._resident
-    pages = {"a": [5, 6], "b": [9, 10]}
-    step = _staged(tables, planner, "a", 4, pages["a"])
-    assert _staged_pages(step) == [5, 6]
-    if change == "forgotten":
-        tables._forget(1)
-        label = "a"
-    else:
-        _staged(tables, planner, "b", 4, pages["b"])
-        label = "b"
+    tables, pages = kv._resident, [5, 6]
+    step = _staged(tables, planner, 4, pages)
+    assert _staged_pages(step) == pages
+    tables._forget(1)
     tables.advance(step)
-    assert _staged_pages(_staged(tables, planner, label, 5, pages[label])) == pages[label]
+    again = _staged(tables, planner, 5, pages)
+    assert _staged_pages(again) == pages
+    tables.advance(again)
+    assert _staged_pages(_staged(tables, planner, 6, pages)) == []
 
 
 # each walk's streams, label by resource key: KV pools kv and kv2, positions over kv, a recurrent pool
@@ -2163,12 +2143,7 @@ class _History:
                 return
             self.claim(rids[0])
         self.check(step, captured, committed=True)
-        if action == "ahead":
-            # the other stream's pre-plan before this crossing commits, thrown away
-            self.build("d", rids, pre=True)
         self.planner.commit(step, ctx)
-        if action == "ahead":
-            self.runner.clear_preplan()
 
     def run(self, code: str) -> None:
         op, _, arg = code.partition(":")
@@ -2188,8 +2163,6 @@ class _History:
             # a pre-plan thrown away, promoted (of walk ``arg``, or the node's), or promoted after the request's seed
             # changed; or a verify step a drop's check runs into (`replay`)
             self.replay(arg if arg in _HISTORY else self.walk, rids, name, arg)
-        elif name == "ahead":
-            self.replay("r", rids, name)
         elif name in ("fail", "late", "promoted_fail", "new"):
             # a step that raises before its replay, after it, or after its promotion, then its teardown and a new
             # request of a prompt of ``arg``; without one the request stays, the step's admit given back
@@ -2914,7 +2887,7 @@ def test_a_window_ring_a_host_planned_step_left_behind_takes_the_windows_pages_f
     assert (start < first) != (last - start > group.new_cols)
     held = list(range(100, 100 + ring))
     tables.host_len[slot], tables.host_cols[slot] = n, n // tables.page_size + 1
-    tables.host_label[slot] = tables.cols_of[slot] = tables._label("main")
+    tables.cols_known[slot] = True
     group.host_end[slot] = start
     writes = resident_mod.ResidentWrites({"kv": resident_mod.ResidentStream("main", reads=False)})
     plan = SimpleNamespace(repeats=1, slots=torch.tensor([slot]).numpy(), rids=(7,), writes=writes, crossed={})

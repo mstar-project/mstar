@@ -6332,7 +6332,8 @@ class KVManager(AttentionResource):
                 )
             stored[i] = stream.stored_len
         held = writes.held.get(tables.key)
-        tables.rows(stored, slots, rows, writes, held_labels=[held.get(rid, ()) for rid in rids] if held else ())
+        waiting = np.array([label in held.get(rid, ()) for rid in rids], dtype=bool) if held else None
+        tables.rows(stored, rows, writes, held=waiting)
 
     def resident_vacate(self, slot: int) -> None:
         self._resident.vacate(slot)

@@ -21,9 +21,8 @@ device: the planner each narrow cell (`ResidentPlanner._mirror`), an owner of
 a wide table that table's columns. A row's next plan compares it with the
 host's state, and writes the cells that differ, when something other than its
 own resident steps changed that state (a host-planned step, a fork, a new
-tenant; see `ResidentPlanner.touch`) or the row last ran other streams. No
-event decides what changed: the values do. An offload gives the slot up, so a
-reload starts over as a new request does.
+tenant; see `ResidentPlanner.touch`). No event decides what changed: the values
+do. An offload gives the slot up, so a reload starts over as a new request does.
 
 The exception is a verify step, which appends a block of ``span`` entries a
 row and keeps only the first ones its settle names (`RewindRun`). The graph
@@ -650,11 +649,11 @@ class ResidentPlanner:
         """Hand back the rows of a plan that won't run: it wrote nothing but its
         staging. The narrow cells it would have written hold what they did, which
         isn't known, and the rows it compared are compared again. A wide table's
-        owner adds the columns a row holds only at commit, to a row still on the
-        committed step's stream (`KVResidentTables.advance`), so what it holds
-        stays true whichever plan runs. The next plan stages its row again, even an
-        equal one: this one's copy is on the plan stream, and the replacing step
-        waits on no event for it."""
+        owner adds the columns a row holds only at commit
+        (`KVResidentTables.advance`), so what it holds stays true whichever plan
+        runs. The next plan stages its row again, even an equal one: this one's
+        copy is on the plan stream, and the replacing step waits on no event for
+        it."""
         narrow, stride = self.narrow_cols, self._stride
         with self._lock:
             for slot, col, cells in plan.writes.rows:
