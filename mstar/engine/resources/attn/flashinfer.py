@@ -75,7 +75,6 @@ class FlashInferManager(PlacedAttention):
         verify_span: int = 1,
         verify_backend: VerifyBackend = VerifyBackend.AUTO,
         block_queries: bool = False,
-        node_dtype: torch.dtype | None = None,
     ):
         super().__init__(kv_cache, device, dtype, kv_config)
         # the keys each row appends that its queries don't see (`AttentionConfig.hide_last`), cut off the host plan

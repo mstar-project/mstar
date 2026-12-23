@@ -190,8 +190,6 @@ class PagedKVConfig(KVConfig):
     # is kept for first (`keep_window`, which `derive_kv_groups` calls as the specs resolve,
     # before anything builds or sizes from the pool). One group of every layer until then.
     groups: tuple["KVGroup", ...] = field(default=(), init=False, repr=False, compare=False)
-    # A pool read only as draft blocks can interleave K/V on SM10x (`derive_kv_groups`).
-    draft_span: int = field(default=0, init=False, repr=False, compare=False)
     # the groups as `keep_window` derived them, which a placement re-pages (`placed_groups`)
     _kept_groups: tuple["KVGroup", ...] = field(default=(), init=False, repr=False, compare=False)
     # The deployment's, never the YAML's (`apply_yaml_overrides` doesn't take it): walk -> the most tokens a step writes
