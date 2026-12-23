@@ -104,7 +104,7 @@ Gauge. Pages held by requests or the prefix cache. Query by `component` and `res
 Gauge. Device KV pages available to requests in this cache.
 
 `mstar_kv_pages_cached{model_name, component, resource}` <br />
-Gauge. Pages referenced by the prefix cache, including some also held by active requests. Pages held solely by the cache can be evicted.
+Gauge. Pages referenced by the prefix cache, a recurrent model's saved states included. Active requests also hold some of them. Pages held solely by the cache can be evicted.
 
 `mstar_kv_pages_lent{model_name, component, resource}` <br />
 Gauge. Pages that guaranteed requests reserved and lent to other requests, and that are in use.
@@ -134,7 +134,7 @@ Histogram. Engine steps: rows the step's forward ran.
 Counter. Tokens looked up in the prefix cache, once per eligible request. In a tensor-parallel instance only the lead rank counts.
 
 `mstar_prefix_cache_hit_tokens_total{model_name, component}` <br />
-Counter. Tokens found in the KV prefix cache at lookup time. A recurrent-state snapshot can shorten the usable prefix afterwards.
+Counter. Tokens found in the KV prefix cache at lookup time. On a recurrent model, a request then reuses only the part up to the last saved state.
 
 `mstar_kv_preemptions_total{model_name, component}` <br />
 Counter. Requests selected for host offload or drop when pages are needed.
