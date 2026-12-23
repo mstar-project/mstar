@@ -790,6 +790,8 @@ class KVManager(AttentionResource):
         self._trails_counts = _DEBUG_ASSERTS and leads and self._world_size > 1
         # set by the engine on rank 0 of a TP node
         self.journal: Callable[..., None] | None = None
+        # set by the engine on every rank so request-log lines print the wire id, not the worker's handle
+        self.rid_str: Callable[[Any], str] = str
         # An allotment covers the labels `_nodes` open.
         # `_asks` holds the pages each waiting request asks for: what `ask` counted for one with no allotment yet,
         #   which its allotment is sized from, or the shortage one that holds its allotment waits on (`_wait`).
@@ -1770,11 +1772,13 @@ class KVManager(AttentionResource):
         if self._index is None or chain is None or chain.reported:
             return
         chain.reported = True
+        if not request_log.isEnabledFor(logging.DEBUG):
+            return
         matched = chain.cursor
         request_log.debug(
             "KV %s: %s/%s matched %d of its %d pages, %d from the host, whole "
             "prompt already cached %s, replica %s",
-            self.name, segment.request_id, segment.label,
+            self.name, self.rid_str(segment.request_id), segment.label,
             matched, chain.keyed_pages, chain.from_host,
             bool(matched) and matched == chain.keyed_pages,
             self._replica,
