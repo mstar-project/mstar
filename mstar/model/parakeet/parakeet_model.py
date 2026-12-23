@@ -200,7 +200,7 @@ class ParakeetModel(Model):
             metadata[PROMPT_ID] = self.config.prompt_id(kwargs.get("language"))
         else:
             check_detected_language(kwargs.get("language"))
-        return ProcessPromptOutput({"audio": [samples]}, metadata)
+        return ProcessPromptOutput({"audio_inputs": [], "audio": [samples]}, metadata)
 
     def text_output(self) -> TextOutput:
         return TextOutput(self._detokenizer)

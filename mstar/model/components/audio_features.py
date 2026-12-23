@@ -546,7 +546,7 @@ HOP_LENGTH = 160
 def clip_samples(tensors: dict | None, max_seconds: float, model: str) -> torch.Tensor:
     """A request's one audio input as float32 samples at :data:`SAMPLE_RATE`;
     ValueError unless there is exactly one, at most ``max_seconds`` long and
-    at least two mel frames."""
+    at least two mel frames. The samples can share the upload's memory."""
     audio = (tensors or {}).get("audio_inputs", [])
     if len(audio) != 1:
         raise ValueError(f"{model} expects exactly one audio input per request; got {len(audio)}")

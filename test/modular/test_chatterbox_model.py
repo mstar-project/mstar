@@ -337,7 +337,8 @@ def test_process_prompt_reference_audio_is_keyed_and_capped():
     out = model.process_prompt(
         "hello", ["text", "audio"], ["audio"], tensors={"audio_inputs": [wav]},
     ).new_input_tensors
-    assert set(out) == {TEXT_INPUTS, REF_AUDIO, VOICE_KEY}
+    assert set(out) == {"audio_inputs", TEXT_INPUTS, REF_AUDIO, VOICE_KEY}
+    assert out["audio_inputs"] == [], "the clip shares the upload's memory"
     assert out[REF_AUDIO][0].numel() == 30 * 24000  # capped at 30 s
     assert out[VOICE_KEY][0].dtype == torch.long
     assert torch.equal(out[VOICE_KEY][0], voice_key_for(wav[: 30 * 24000]))
