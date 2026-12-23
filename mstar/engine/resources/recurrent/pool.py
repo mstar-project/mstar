@@ -11,7 +11,7 @@ import logging
 import math
 import threading
 from collections import OrderedDict
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -895,11 +895,11 @@ class RecurrentStatePool(Resource):
         segment's start, so only a chunk that starts on the grid can keep its boundaries."""
         return self._grid if self._kv is not None else 1
 
-    def aligns_chunks(self, rid: str) -> bool:
-        """Only for a request the KV cache keys, whose probe has run (`resolve_cached_prefix`): no
-        other keeps a snapshot at a chunk end."""
+    def unaligned_rows(self, rids: Collection[str]) -> list[str]:
+        """Those the KV cache doesn't key, once their probe has run (`resolve_cached_prefix`):
+        only a keyed request keeps a snapshot at a chunk end."""
         with self._lock:
-            return any((rid, label) in self._keyed for label in self.config.labels)
+            return [rid for rid in rids if not any((rid, label) in self._keyed for label in self.config.labels)]
 
     def fingerprint(self) -> bytes:
         """The blocks' shapes and dtypes. The state's dtype changes what the

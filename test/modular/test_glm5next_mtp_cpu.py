@@ -130,7 +130,7 @@ def _build_engine(k: int, seed: int = 0, long_context: bool = False):
         model=model,
     )
     if long_context:
-        engine.set_chunking_policies(model.chunking_policy_of())
+        engine.configure_chunking(model, {})
     greedy = _GreedySampler()
     engine._resources[SAMPLER] = greedy
     engine._submodules["LLM"].resources[SAMPLER] = greedy
