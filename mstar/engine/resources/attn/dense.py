@@ -10,7 +10,7 @@ import torch
 from mstar.engine.resources.attn.base import AttentionManager, EagerSlotKey
 from mstar.engine.resources.attn.config import AttentionStep, AttnBackend, refuse_context_only
 from mstar.engine.resources.attn.ragged.wrappers import PrefixedPrefillWrapper, _FlashInferRaggedPrefillBase
-from mstar.engine.resources.attn.workspace import Workspaces
+from mstar.engine.resources.attn.workspace import Workspace
 from mstar.engine.resources.kv.config import PagedKVConfig
 from mstar.engine.resources.kv.keys import fingerprint
 from mstar.engine.resources.kv.plan import KVPlanOutput, KVPlanOutputs
@@ -245,8 +245,8 @@ class DenseAttentionManager(AttentionManager):
         self._on_flashinfer = issubclass(wrapper_class, _FlashInferRaggedPrefillBase)
         self._flashinfer_backend = flashinfer_backend if self._on_flashinfer else None
         if self._on_flashinfer:
-            workspaces = Workspaces(device if self._on_cuda else torch.device("cpu"), owner=kv_cache)
-            self._wrapper_kwargs.update(workspace_buffer=workspaces.eager, backend=flashinfer_backend)
+            self._workspace = Workspace.for_device(device, kv_cache)
+            self._wrapper_kwargs.update(workspace_buffer=self._workspace, backend=flashinfer_backend)
             if self._on_cuda:
                 self._check_flashinfer_backend()
 

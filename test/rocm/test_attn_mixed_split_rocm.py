@@ -14,7 +14,7 @@ import math
 import pytest
 import torch
 
-from mstar.engine.resources.attn.workspace import Workspaces
+from mstar.engine.resources.attn.workspace import Workspace
 from mstar.engine.resources.attn.wrappers import FlashInferMixedWrapper
 from mstar.engine.resources.kv.config import PagedKVConfig
 from mstar.engine.resources.kv.plan import SINK_PAGE, HostLens
@@ -103,7 +103,7 @@ def _mixed():
     )
     platform = flashinfer_kwargs(kv, "auto")
     return FlashInferMixedWrapper(
-        workspace_buffer=Workspaces(DEV).graph,
+        workspace_buffer=Workspace.for_device(DEV, "test", group=QO_HEADS // KV_HEADS),
         num_qo_heads=QO_HEADS, num_kv_heads=KV_HEADS, head_dim=DIM, page_size=PAGE,
         batch_size=BUCKET_BS, max_total_tokens=BUCKET_TOKENS,
         max_num_pages=BUCKET_BS * 16, max_prefill_rows=MAX_PROMPTS, device=DEV,

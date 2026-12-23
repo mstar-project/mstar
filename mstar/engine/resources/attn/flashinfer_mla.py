@@ -21,7 +21,7 @@ from mstar.engine.resources.attn.base import (
     captured_page_capacity,
 )
 from mstar.engine.resources.attn.config import AttentionStep
-from mstar.engine.resources.attn.workspace import Workspace, Workspaces
+from mstar.engine.resources.attn.workspace import Workspace
 from mstar.engine.resources.base import CGSlotKey
 from mstar.engine.resources.kv.config import KVConfig, KVLayout
 from mstar.engine.resources.kv.plan import KVPlanOutputs
@@ -313,7 +313,7 @@ class FlashInferMLAManager(AttentionManager):
             device=device,
             backend=backend,
         )
-        self._workspaces = Workspaces(device, owner=kv_cache)
+        self._workspace = Workspace.for_device(device, kv_cache)
 
     @property
     def uses_kernel(self) -> bool:
@@ -338,8 +338,8 @@ class FlashInferMLAManager(AttentionManager):
             capacity = functools.partial(captured_page_capacity, num_rows, lease.bucket.num_tokens, self._kv_config)
             kwargs = {**self._wrapper_kwargs, "max_num_pages": capacity()}
             wrapper = FlashInferMLAWrapper(
-                workspace_buffer=self._workspaces.graph,
-                page_list=self._workspaces.page_list((label, lease.slot), num_rows, capacity),
+                workspace_buffer=self._workspace,
+                page_list=self._workspace.page_list((label, lease.slot), num_rows, capacity),
                 batch_size=num_rows, use_cuda_graph=True, **kwargs,
             )
             self._cg_plan_states[key] = wrapper
@@ -352,7 +352,7 @@ class FlashInferMLAManager(AttentionManager):
         key = EagerSlotKey(label=label, slot=slot)
         wrapper = self._eager_plan_states.get(key)
         if wrapper is None:
-            wrapper = FlashInferMLAWrapper(workspace_buffer=self._workspaces.eager, **self._wrapper_kwargs)
+            wrapper = FlashInferMLAWrapper(workspace_buffer=self._workspace, **self._wrapper_kwargs)
             self._eager_plan_states[key] = wrapper
         return wrapper
 

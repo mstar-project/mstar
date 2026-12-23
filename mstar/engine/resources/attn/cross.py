@@ -21,7 +21,7 @@ from mstar.engine.resources.attn.config import (
     CrossAttentionSpec,
     refuse_context_only,
 )
-from mstar.engine.resources.attn.workspace import Workspace, Workspaces
+from mstar.engine.resources.attn.workspace import Workspace
 from mstar.engine.resources.attn.wrappers import (
     FlashInferDecodeWrapper,
     FlashInferPrefillWrapper,
@@ -348,7 +348,8 @@ class FlashInferCrossManager(CrossAttentionManager):
             backend=backend
         )
 
-        self._workspaces = Workspaces(device, owner=kv_cache)
+        self._workspace = Workspace.for_device(
+            device, kv_cache, group=kv_config.num_qo_heads // kv_config.num_kv_heads)
 
     def resident_refusal(self) -> str | None:
         if self._query_kv_cache_name == self._kv_cache_name:
@@ -390,10 +391,7 @@ class FlashInferCrossManager(CrossAttentionManager):
         refuse_context_only(step, type(self).__name__)
         self.reset_default_cursors()
         lease = ctx.slot_lease
-        assert not ctx.is_preplan or lease is not None, (
-            "preplan requires a captured graph step: an eager plan can grow the "
-            "workspace, which waits for the step in flight"
-        )
+        assert not ctx.is_preplan or lease is not None, "preplan requires a captured graph step"
         assert not (self._preplanned and ctx.is_preplan), (
             "cross attention preplan is already pending; clear_preplan before "
             "planning a different step ahead"
@@ -514,14 +512,14 @@ class FlashInferCrossManager(CrossAttentionManager):
                 )
             else:
                 # built on first plan for the key; see FlashInferManager._cg_wrapper
-                workspace = self._workspaces.graph
+                workspace = self._workspace
                 # rows with one cached context (a prefix hit, a fork) each name its pages, so the
                 # step's index list can outgrow the pool
                 capacity = partial(captured_page_capacity, num_rows, lease.bucket.num_tokens, self._kv_config)
                 kv_kwargs = {**self._wrapper_kv_kwargs, "max_num_pages": capacity()}
                 # One list per bucket. A step whose rows didn't change skips its plan and reads the page ids its
                 # bucket's last plan wrote.
-                page_list = self._workspaces.page_list((plan_label, lease.slot, lease.bucket), num_rows, capacity)
+                page_list = workspace.page_list((plan_label, lease.slot, lease.bucket), num_rows, capacity)
                 if decode:
                     wrapper = self._decode_wrapper(
                         workspace, kv_kwargs, batch_size=num_rows, page_list=page_list, accelerator_graph=True,
@@ -538,11 +536,10 @@ class FlashInferCrossManager(CrossAttentionManager):
                 self._cg_plan_states[key] = wrapper
             return key, wrapper
 
-        # slotted like the captured one
         key = EagerSlotKey(label=plan_label, slot=slot, is_decode=decode)
         wrapper = self._eager_plan_states.get(key)
         if wrapper is None:
-            workspace = self._workspaces.eager
+            workspace = self._workspace
             if decode:
                 wrapper = self._decode_wrapper(workspace, self._wrapper_kv_kwargs)
             else:

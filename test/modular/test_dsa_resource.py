@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from mstar.engine.resources.attn.workspace import Workspaces
+from mstar.engine.resources.attn.workspace import Workspace
 from mstar.engine.resources.base import EngineResourceInfo, build_resource
 from mstar.engine.resources.dsa import sparse_mla
 from mstar.engine.resources.dsa.config import INDEX_PLANES, DSAConfig, DSASpec, DSAStep
@@ -147,6 +147,7 @@ def test_a_flashinfer_without_page_size_is_refused_at_build_on_cuda(monkeypatch,
     from mstar.engine.resources.attn import flashinfer_mla
 
     monkeypatch.setitem(sys.modules, "flashinfer", SimpleNamespace(__version__=version))
+    monkeypatch.setattr(Workspace, "for_device", lambda *args, **kwargs: None)
     flashinfer_mla._flashinfer_at_least.cache_clear()  # it remembers the installed version
     try:
         _manager()
@@ -319,16 +320,4 @@ def test_a_captured_sparse_plan_takes_the_workspace_the_seal_fixes(monkeypatch):
     manager = _manager()
     manager._graph_plan("prefill", 0, 4, [1] * 4)
     manager.seal_capture_buffers()
-    assert built == [manager._workspaces.graph] and built[0].sealed, "a graph would read a buffer that can move"
-
-
-def test_a_sparse_plan_outside_a_graph_can_still_grow_after_the_seal(monkeypatch):
-    monkeypatch.setitem(sys.modules, "flashinfer", SimpleNamespace(
-        mla=SimpleNamespace(BatchMLAPagedAttentionWrapper=lambda buffer, backend: None)))
-    monkeypatch.setattr(torch.cuda, "Event", lambda: SimpleNamespace(record=lambda: None))
-    planned = []
-    monkeypatch.setattr(sparse_mla, "_plan", lambda workspace, *args: planned.append(workspace))
-    workspaces = Workspaces(torch.device("cpu"))
-    workspaces.seal()
-    sparse_mla.EagerSparsePlans(workspaces).plan([1, 2], 4, 8, 16, 4, 1.0)
-    assert planned == [workspaces.eager] and not planned[0].sealed, "a prompt past the buckets would fail its step"
+    assert built == [manager._workspace] and built[0].sealed, "a graph would read a buffer that can move"

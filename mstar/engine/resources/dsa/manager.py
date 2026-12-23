@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from mstar.engine.resources.attn.workspace import Workspaces
+from mstar.engine.resources.attn.workspace import Workspace
 from mstar.engine.resources.base import CGSlotSpec, EngineResourceInfo, Resource
 from mstar.engine.resources.dsa import paged, sparse_mla
 from mstar.engine.resources.dsa.config import INDEX_PLANES, DSAConfig, DSASpec, DSAStep
@@ -107,13 +107,13 @@ class DSAManager(Resource):
         self._int_stager = PinnedStager(torch.int32)
         # (bucket, slot) -> the int32 rows a captured graph reads: pos, row_req, page_start, pages
         self._cg_rows: dict[tuple[BucketKey, int], torch.Tensor] = {}
-        self._workspaces = Workspaces(device, owner=name)
+        self._workspace = Workspace.for_device(device, name)
         # (walk, capture slot, rows) -> its sparse-attention plan under CUDA graphs
         self._sparse_plans: dict[tuple[str, int, int], sparse_mla.SparseGraphPlan] = {}
         # (walk, capture slot) -> the index buffer its plans share
         self._sparse_indices: dict[tuple[str, int], torch.Tensor] = {}
         # an eager step's sparse plans, reused
-        self._eager = (sparse_mla.EagerSparsePlans(self._workspaces)
+        self._eager = (sparse_mla.EagerSparsePlans(self._workspace)
                        if device.type == "cuda" else None)
 
     def depends_on(self) -> set[str]:
@@ -164,7 +164,7 @@ class DSAManager(Resource):
 
     def seal_capture_buffers(self) -> None:
         # a workspace a plan outgrew would move, and a captured graph holds its address
-        self._workspaces.seal()
+        self._workspace.seal()
 
     # -- the step ----------------------------------------------------------------------------
 
@@ -264,7 +264,7 @@ class DSAManager(Resource):
                 indices = self._sparse_indices[key[:2]] = torch.zeros(
                     rows * width + 1, dtype=torch.int32, device=self._device)
             sparse_plan = self._sparse_plans[key] = sparse_mla.SparseGraphPlan(
-                rows, width, self._workspaces.graph, indices)
+                rows, width, self._workspace, indices)
         sparse_plan.plan(lens, self.num_heads, self.kv_lora_rank, self.kpe, self.config.sm_scale)
         return sparse_plan
 

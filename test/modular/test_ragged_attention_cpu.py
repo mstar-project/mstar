@@ -61,7 +61,7 @@ def test_padded_head_dim_rejects_oversized():
     ],
 )
 def test_accelerator_graph_flag_adapts_to_flashinfer_api(monkeypatch, wrapper_type, native_name, options):
-    native = Mock(return_value=SimpleNamespace(plan=Mock(), _backend="fa3"))
+    native = Mock(return_value=SimpleNamespace(plan=Mock()))
     monkeypatch.setitem(sys.modules, "flashinfer", SimpleNamespace(**{native_name: native}))
     wrapper = wrapper_type(
         workspace_buffer=Workspace(torch.empty(8, dtype=torch.uint8), "test"),

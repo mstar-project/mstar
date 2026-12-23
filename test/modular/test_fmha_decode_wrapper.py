@@ -184,7 +184,7 @@ def test_fmha_attends_at_the_resources_softmax_scale(monkeypatch):
 def test_fmha_reserves_the_scratch_its_kernel_never_checks(monkeypatch):
     manager, _ = _fmha_on_100_sms(monkeypatch)
     head_dim = 256
-    held = manager._workspaces.graph.tensor.numel()
+    held = manager._workspace.tensor.numel()
     assert held >= 100 * 256 * (8 + 2 * head_dim), "the kernel would write past it"
 
 

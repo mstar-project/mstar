@@ -402,8 +402,8 @@ class CrossAttentionSpec(NodeResourceSpec):
 
 
 def _yaml_flashinfer_backend(value: str, backend: AttnBackend) -> str:
-    """FlashInfer's other kernels over a KV pool take scratch that their plans don't report, so nothing would
-    size their `Workspace`. The dense backend runs the ragged kernels, and checks the name with a plan."""
+    """FlashInfer's other kernels over a KV pool never report the scratch they take, so a `Workspace` could be too
+    small for them. The dense backend runs the ragged kernels, and plans one at load to check the name."""
     if value not in ("auto", "fa2", "fa3") and backend is not AttnBackend.DENSE:
         raise ValueError(f"flashinfer_backend must be auto, fa2 or fa3 over a KV pool; got {value!r}")
     return value

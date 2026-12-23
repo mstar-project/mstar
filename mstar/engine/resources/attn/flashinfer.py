@@ -358,15 +358,15 @@ class FlashInferManager(PlacedAttention):
             return wrapper
 
         bucket = lease.bucket
-        workspace = self._workspaces.graph
+        workspace = self._workspace
         capacity = partial(captured_page_capacity, num_rows, bucket.num_tokens, self._kv_config, self._group)
         kv_kwargs = {**self._wrapper_kv_kwargs, "max_num_pages": capacity()}
-        page_list = partial(self._workspaces.page_list, rows=num_rows, capacity=capacity)
+        page_list = partial(workspace.page_list, rows=num_rows, capacity=capacity)
         split = self._splits.get(bucket.graph_walk)
         if self._placement is not None:
             # the mixed wrapper is not used: the context wrapper takes rows of any length
             wrapper = self._context_parallel_wrapper(
-                workspace, one_token_rows(bucket.bs, bucket.num_tokens, force_prefill),
+                one_token_rows(bucket.bs, bucket.num_tokens, force_prefill),
                 dict(
                     batch_size=num_rows, accelerator_graph=True, page_list=page_list((label, lease.slot)), **kv_kwargs,
                 ),
@@ -435,7 +435,7 @@ class FlashInferManager(PlacedAttention):
         wrapper = self._eager_plan_states.get(key)
         if wrapper is None:
             paged = [
-                self.paged_kernel(self._workspaces.eager, False, dict(self._wrapper_kv_kwargs), None)
+                self.paged_kernel(self._workspace, False, dict(self._wrapper_kv_kwargs), None)
                 for _ in range(self._placement.size)
             ]
             wrapper = self._eager_plan_states[key] = RingAttentionWrapper(
@@ -451,7 +451,7 @@ class FlashInferManager(PlacedAttention):
         wrapper = self._eager_plan_states.get(key)
         if wrapper is None and self._placement is not None:
             wrapper = self._eager_plan_states[key] = self._context_parallel_wrapper(
-                self._workspaces.eager, is_decode, dict(self._wrapper_kv_kwargs),
+                is_decode, dict(self._wrapper_kv_kwargs),
             )
         if wrapper is None:
             kwargs = dict(self._wrapper_kv_kwargs)
@@ -461,7 +461,7 @@ class FlashInferManager(PlacedAttention):
             else:
                 cls = FlashInferPrefillWrapper
             wrapper = self._eager_plan_states[key] = cls(
-                workspace_buffer=self._workspaces.eager, **kwargs,
+                workspace_buffer=self._workspace, **kwargs,
             )
         return wrapper
 
@@ -508,10 +508,7 @@ class FlashInferManager(PlacedAttention):
             raise ValueError("hide_last hides keys of a non-causal step, and this step is causal")
         self.reset_default_cursors()
         lease = ctx.slot_lease
-        assert not ctx.is_preplan or lease is not None, (
-            "preplan requires a captured graph step: an eager plan can grow the "
-            "workspace, which waits for the step in flight"
-        )
+        assert not ctx.is_preplan or lease is not None, "preplan requires a captured graph step"
         assert not (self._preplanned and ctx.is_preplan), (
             "attention preplan is already pending; clear_preplan before "
             "planning a different step ahead"

@@ -23,7 +23,7 @@ if TYPE_CHECKING:
         PiecewiseAcceleratorGraphConfig,
         PiecewiseConfigType,
     )
-    from mstar.engine.resources.attn.workspace import Workspaces
+    from mstar.engine.resources.attn.workspace import Workspace
     from mstar.engine.resources.context_parallel import ContextParallel
     from mstar.engine.resources.kv.config import PagedKVConfig
     from mstar.engine.resources.kv.transfer import TransferEngineInfo
@@ -782,8 +782,8 @@ class Resource(ResidentHooks, ABC):
         what a captured graph reads keeps its address. Called once, by the engine."""
         # A no-op is safe for a resource that never reallocates what a graph reads once it
         # is allocated (at build, in `build_accelerator_graph_buffers`, or at a bucket's first
-        # plan during sizing). The one kind a plan grows is a FlashInfer workspace:
-        # `AttentionResource` seals its own, and the dense backend's is never captured.
+        # plan during sizing). The one kind a plan grows is a FlashInfer workspace, which
+        # `AttentionResource` and the DSA resource seal.
         return
 
     def post_warmup_validate(self):
@@ -814,19 +814,18 @@ class AttentionResource(Resource):
 
     _default_label: str = "main"
     _default_layer_idx: int | None = None
-    # FlashInfer's float workspaces, on a resource that plans FlashInfer. Kept here so the
-    # seal is too: a workspace grows at a plan that overflows it, which past capture would
-    # free memory a graph reads.
-    _workspaces: Workspaces | None = None
+    # FlashInfer's float workspace, on a resource that plans FlashInfer. `seal_capture_buffers`
+    # below seals it for every subclass.
+    _workspace: Workspace | None = None
     # config of the paged pool it attends over, where there is one
     _kv_config: "PagedKVConfig | None" = None
 
     @property
     def sequence_bytes(self) -> int:
-        if self._workspaces is None or self._kv_config is None or not self._kv_config.grows_at_boot:
+        if self._workspace is None or self._kv_config is None or not self._kv_config.grows_at_boot:
             return 0
         # a row can name every page of the pool, an int32 each
-        return 4 * self._workspaces.page_list_rows * self._kv_config.sequence_units
+        return 4 * self._workspace.page_list_rows * self._kv_config.sequence_units
 
     @property
     def default_label(self) -> str:
@@ -845,8 +844,8 @@ class AttentionResource(Resource):
         self._default_layer_idx = None
 
     def seal_capture_buffers(self) -> None:
-        if self._workspaces is not None:
-            self._workspaces.seal()
+        if self._workspace is not None:
+            self._workspace.seal()
 
 
 class PublishedInfo(ABC):

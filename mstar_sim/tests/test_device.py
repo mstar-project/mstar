@@ -2883,7 +2883,7 @@ def test_a_resident_decode_step_is_priced_at_its_rows_kv_lengths(cells, priced):
         import torch
         import flashinfer.decode as decode
         from mstar.engine.resources import resident
-        from mstar.engine.resources.attn.workspace import Workspaces
+        from mstar.engine.resources.attn.workspace import Workspace
         from mstar.engine.resources.attn.wrappers import FmhaDecodeWrapper
         from mstar.engine.resources.kv.resident import _gather_write_slots_kernel
 
@@ -2894,7 +2894,7 @@ def test_a_resident_decode_step_is_priced_at_its_rows_kv_lengths(cells, priced):
         # (the stride is 16: row 1's length is cell 17, and its block column 4, where token 300 of 64 a page goes, 28)
         cells = torch.tensor([[17, 28], [300, 77]], device="cuda")
         kv_len, page, offset = (torch.zeros(1, dtype=torch.long, device="cuda") for _ in range(3))
-        wrapper = FmhaDecodeWrapper(Workspaces(torch.device("cuda")).graph, 16, 8, 128, 64,
+        wrapper = FmhaDecodeWrapper(Workspace.for_device(torch.device("cuda"), "test"), 16, 8, 128, 64,
                                     batch_size=1, max_seq_len=4096, device=torch.device("cuda"))
         q = torch.empty(1, 16, 128, dtype=torch.bfloat16, device="cuda")
         kv = torch.empty(8, 2, 64, 8, 128, dtype=torch.bfloat16, device="cuda")

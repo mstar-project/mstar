@@ -425,8 +425,7 @@ class _RaggedManagerBase:
         return wrapper
 
     def _eager_wrapper(self, label: str, slot: int) -> _RaggedPrefillBase:
-        """The persistent eager wrapper for one (label, slot), slotted for the same
-        reason the captured ones are."""
+        """The persistent eager wrapper for one (label, slot)."""
         key = EagerSlotKey(label=label, slot=slot)
         wrapper = self._eager_plan_states.get(key)
         if wrapper is None:
@@ -469,10 +468,7 @@ class _RaggedManagerBase:
         self.reset_default_cursors()
 
         lease = ctx.slot_lease
-        assert not ctx.is_preplan or lease is not None, (
-            "preplan requires a captured graph step: an eager plan can grow the "
-            "workspace, which waits for the step in flight"
-        )
+        assert not ctx.is_preplan or lease is not None, "preplan requires a captured graph step"
         assert not (self._preplanned and ctx.is_preplan), (
             "ragged attention preplan is already pending; clear_preplan before "
             "planning a different step ahead"

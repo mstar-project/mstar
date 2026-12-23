@@ -25,7 +25,7 @@ from mstar.engine.resources.attn.config import (
     derive_kv_groups,
 )
 from mstar.engine.resources.attn.flashinfer import FlashInferManager
-from mstar.engine.resources.attn.workspace import Workspaces
+from mstar.engine.resources.attn.workspace import Workspace
 from mstar.engine.resources.base import EngineResourceInfo
 from mstar.engine.resources.kv.config import (
     DEFAULT_PAGE_SIZE,
@@ -133,7 +133,7 @@ class SlidingWindowTests(unittest.TestCase):
 
     def test_mixed_wrapper_hands_the_scale_to_both_halves(self):
         mixed = wrappers.FlashInferMixedWrapper(
-            workspace_buffer=Workspaces(torch.device("cpu")).graph, num_qo_heads=4, num_kv_heads=2,
+            workspace_buffer=Workspace.for_device(torch.device("cpu"), "test"), num_qo_heads=4, num_kv_heads=2,
             head_dim=128, page_size=16, batch_size=2, max_total_tokens=8, max_num_pages=8,
             max_prefill_rows=1, device=torch.device("cpu"), sm_scale=0.5,
         )
@@ -517,7 +517,7 @@ class SlidingWindowGPU(unittest.TestCase):
         indptrs = context(lengths, queries).plan_results["kv"]["main"].cpu_indptrs
         real = sum(queries)
         mixed = wrappers.FlashInferMixedWrapper(
-            workspace_buffer=Workspaces(torch.device("cuda")).graph,
+            workspace_buffer=Workspace.for_device(torch.device("cuda"), "test"),
             num_qo_heads=4, num_kv_heads=2, head_dim=128, page_size=16, batch_size=2, max_total_tokens=real + 7,
             max_num_pages=16, max_prefill_rows=1, device=torch.device("cuda"), sm_scale=scale,
         )
