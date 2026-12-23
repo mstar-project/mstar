@@ -122,6 +122,8 @@ class Workspaces:
     def __init__(self, device: torch.device, owner: str = "attention"):
         self._device = device
         self._owner = owner
+        # key -> its page list, and the rows and the capacity of each bucket on it
+        self._page_lists: dict[tuple, tuple[torch.Tensor, list[tuple[int, Callable[[], int]]]]] = {}
 
     @cached_property
     def graph(self) -> Workspace:
@@ -132,7 +134,34 @@ class Workspaces:
         # a tensor of its own over `graph`'s buffer, so that growing it leaves `graph` in place
         return Workspace(self.graph.tensor.data, f"{self._owner}/eager")
 
+    def page_list(self, key: tuple, rows: int, capacity: Callable[[], int]) -> torch.Tensor:
+        """The buffer a captured plan of ``rows`` rows puts its page ids in: ``capacity()`` of them, and a sink page a
+        row. Every plan at ``key`` shares it, so buckets may share a key only if one step uses it at a time and none of
+        them skips a plan."""
+        assert not self.graph.sealed, f"a captured graph reads {key}'s page list, so it can't move"
+        if key not in self._page_lists:
+            self._page_lists[key] = torch.empty(0, dtype=torch.int32, device=self._device), []
+        pages, buckets = self._page_lists[key]
+        buckets.append((rows, capacity))
+        self._fit(pages, buckets)
+        return pages
+
+    @staticmethod
+    def _fit(pages: torch.Tensor, buckets: list[tuple[int, Callable[[], int]]]) -> None:
+        size = max(capacity() + rows for rows, capacity in buckets)
+        if size > pages.numel():
+            pages.data = pages.new_zeros(size)
+
+    @property
+    def page_list_rows(self) -> int:
+        """How many ids longer the lists get for each page the pool gains, one a row. An upper bound where the pool
+        keeps a window."""
+        return sum(max(rows for rows, _ in buckets) for _, buckets in self._page_lists.values())
+
     def seal(self) -> None:
-        """Fix ``graph`` at its address, for the graphs about to be captured over it."""
+        """Fix ``graph`` and the page lists at their addresses, for the graphs about to be captured over them."""
+        for pages, buckets in self._page_lists.values():
+            # the pool may have grown since these buckets were sized
+            self._fit(pages, buckets)
         self.graph.seal()
         logger.info("FlashInfer workspace of %s: %d MiB", self._owner, self.graph.tensor.numel() // _MIB)

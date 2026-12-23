@@ -2,6 +2,7 @@
 
 import logging
 from collections.abc import Mapping
+from functools import partial
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -358,16 +359,18 @@ class FlashInferManager(PlacedAttention):
 
         bucket = lease.bucket
         workspace = self._workspaces.graph
-        kv_kwargs = {
-            **self._wrapper_kv_kwargs,
-            "max_num_pages": captured_page_capacity(num_rows, bucket.num_tokens, self._kv_config, self._group),
-        }
+        capacity = partial(captured_page_capacity, num_rows, bucket.num_tokens, self._kv_config, self._group)
+        kv_kwargs = {**self._wrapper_kv_kwargs, "max_num_pages": capacity()}
+        page_list = partial(self._workspaces.page_list, rows=num_rows, capacity=capacity)
         split = self._splits.get(bucket.graph_walk)
         if self._placement is not None:
             # the mixed wrapper is not used: the context wrapper takes rows of any length
             wrapper = self._context_parallel_wrapper(
                 workspace, one_token_rows(bucket.bs, bucket.num_tokens, force_prefill),
-                dict(batch_size=num_rows, accelerator_graph=True, **kv_kwargs), bucket.num_tokens,
+                dict(
+                    batch_size=num_rows, accelerator_graph=True, page_list=page_list((label, lease.slot)), **kv_kwargs,
+                ),
+                bucket.num_tokens,
             )
         elif split is not None:
             wrapper = FlashInferMixedWrapper(
@@ -379,12 +382,16 @@ class FlashInferManager(PlacedAttention):
                 ),
                 use_tensor_cores=self._decode_tensor_cores,
                 decode_wrapper=self._fmha_wrapper(workspace, num_rows),
+                page_lists=(
+                    page_list((label, lease.slot, "decode")), page_list((label, lease.slot), rows=num_rows + 2),
+                ),
                 **kv_kwargs,
             )
         elif one_token_rows(bucket.bs, bucket.num_tokens, force_prefill):
             wrapper = self._fmha_wrapper(workspace, num_rows) or FlashInferDecodeWrapper(
                 workspace_buffer=workspace,
                 batch_size=num_rows,
+                page_list=page_list((label, lease.slot)),
                 accelerator_graph=True,
                 use_tensor_cores=self._decode_tensor_cores,
                 **kv_kwargs,
@@ -394,6 +401,7 @@ class FlashInferManager(PlacedAttention):
                 workspace_buffer=workspace,
                 batch_size=num_rows,
                 max_total_tokens=bucket.num_tokens,
+                page_list=page_list((label, lease.slot)),
                 accelerator_graph=True,
                 **kv_kwargs,
             )

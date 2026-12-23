@@ -1,5 +1,6 @@
 """Cross-attention over a context written once and never extended."""
 
+from functools import partial
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import numpy as np
@@ -516,15 +517,21 @@ class FlashInferCrossManager(CrossAttentionManager):
                 workspace = self._workspaces.graph
                 # rows with one cached context (a prefix hit, a fork) each name its pages, so the
                 # step's index list can outgrow the pool
-                max_num_pages = captured_page_capacity(num_rows, lease.bucket.num_tokens, self._kv_config)
-                kv_kwargs = {**self._wrapper_kv_kwargs, "max_num_pages": max_num_pages}
+                capacity = partial(captured_page_capacity, num_rows, lease.bucket.num_tokens, self._kv_config)
+                kv_kwargs = {**self._wrapper_kv_kwargs, "max_num_pages": capacity()}
+                # One list per bucket. A step whose rows didn't change skips its plan and reads the page ids its
+                # bucket's last plan wrote.
+                page_list = self._workspaces.page_list((plan_label, lease.slot, lease.bucket), num_rows, capacity)
                 if decode:
-                    wrapper = self._decode_wrapper(workspace, kv_kwargs, batch_size=num_rows, accelerator_graph=True)
+                    wrapper = self._decode_wrapper(
+                        workspace, kv_kwargs, batch_size=num_rows, page_list=page_list, accelerator_graph=True,
+                    )
                 else:
                     wrapper = FlashInferPrefillWrapper(
                         workspace_buffer=workspace,
                         batch_size=num_rows,
                         max_total_tokens=lease.bucket.num_tokens,
+                        page_list=page_list,
                         accelerator_graph=True,
                         **kv_kwargs,
                     )

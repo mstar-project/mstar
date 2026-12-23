@@ -75,6 +75,7 @@ class FlashInferMLAWrapper:
         sm_scale: float,
         batch_size: int | None = None,
         max_num_pages: int | None = None,
+        page_list: torch.Tensor | None = None,
         device: torch.device = torch.device("cuda"),
         use_cuda_graph: bool = False,
         backend: str = "auto",
@@ -120,7 +121,7 @@ class FlashInferMLAWrapper:
             # every page a request can hold, plus the sink page each padding row repeats
             self._kv_indices_buf = torch.zeros(
                 max_num_pages + batch_size, dtype=torch.int32, device=device,
-            )
+            ) if page_list is None else page_list
             self.attn_wrapper = flashinfer.mla.BatchMLAPagedAttentionWrapper(
                 self._workspace.tensor, use_cuda_graph=True,
                 qo_indptr=qo_indptr, kv_indptr=self._kv_indptr_buf,
@@ -334,10 +335,11 @@ class FlashInferMLAManager(AttentionManager):
         key = CGSlotKey(bucket=lease.bucket, slot=lease.slot, label=label)
         wrapper = self._cg_plan_states.get(key)
         if wrapper is None:
-            kwargs = {**self._wrapper_kwargs, "max_num_pages": captured_page_capacity(
-                num_rows, lease.bucket.num_tokens, self._kv_config)}
+            capacity = functools.partial(captured_page_capacity, num_rows, lease.bucket.num_tokens, self._kv_config)
+            kwargs = {**self._wrapper_kwargs, "max_num_pages": capacity()}
             wrapper = FlashInferMLAWrapper(
                 workspace_buffer=self._workspaces.graph,
+                page_list=self._workspaces.page_list((label, lease.slot), num_rows, capacity),
                 batch_size=num_rows, use_cuda_graph=True, **kwargs,
             )
             self._cg_plan_states[key] = wrapper

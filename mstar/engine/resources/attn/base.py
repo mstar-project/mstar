@@ -707,7 +707,7 @@ class PlacedAttention(AttentionManager):
             return OneSlotPages(self.paged_kernel(workspace, False, kwargs, None), self._dtype)
         # a row's keys are at most the bucket's, and a zigzag row has two chunks; the padding and
         # leftover rows' one key each fit in the batch_size spare indices the kernel adds
-        kwargs.update(batch_size=captured.rows, max_num_pages=2 * captured.tokens)
+        kwargs.update(batch_size=captured.rows, max_num_pages=2 * captured.tokens, page_list=None)
         return OneSlotPages(self.paged_kernel(workspace, False, kwargs, captured.queries), self._dtype, captured)
 
     def _context_parallel_wrapper(
