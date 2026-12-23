@@ -104,6 +104,15 @@ class Transcript:
     unfinished: bool = False
 
 
+def _media_string(part: dict, ptype: str, field: str, needs: str) -> str:
+    """``part[ptype][field]``. A part without one is refused: dropped, the model would answer as if nothing was sent."""
+    ref = part.get(ptype)
+    value = ref.get(field) if isinstance(ref, dict) else None
+    if not value or not isinstance(value, str):
+        raise ValueError(f"{ptype} needs {needs}")
+    return value
+
+
 def flatten_messages(
     messages: list, upload_dir: Path, allow_remote: bool = False
 ) -> tuple[str | None, dict[str, list[str]], list[str], list[PromptPart]]:
@@ -163,20 +172,22 @@ def flatten_messages(
                     continue
                 ptype = part.get("type")
                 if ptype == "text":
+                    if part.get("text") is not None and not isinstance(part["text"], str):
+                        raise ValueError("a text part needs a string")
                     if part.get("text"):
                         add_text(part["text"], role)
                 elif ptype in ("image_url", "video_url", "audio_url"):  # video and audio are extensions
-                    url = (part.get(ptype) or {}).get("url", "")
-                    if url:
-                        mod, path = media_io.resolve_media_ref(url, upload_dir, allow_remote=allow_remote)
-                        # a MIME that names no modality (application/octet-stream) takes the part's
-                        add_file(mod if mod != "unknown" else ptype.removesuffix("_url"), path)
+                    url = _media_string(part, ptype, "url", "a URL string")
+                    mod, path = media_io.resolve_media_ref(url, upload_dir, allow_remote=allow_remote)
+                    # a MIME that names no modality (application/octet-stream) takes the part's
+                    add_file(mod if mod != "unknown" else ptype.removesuffix("_url"), path)
                 elif ptype == "input_audio":  # OpenAI-native audio input (base64 + format)
-                    ia = part.get("input_audio") or {}
-                    data, fmt = ia.get("data"), ia.get("format", "wav")
-                    if data:
-                        mod, path = media_io.save_base64(data, fmt, "audio", upload_dir)
-                        add_file(mod, path)
+                    data = _media_string(part, ptype, "data", "a base64 data string")
+                    fmt = part[ptype].get("format")
+                    if fmt is not None and not isinstance(fmt, str):
+                        raise ValueError("input_audio's format must be a string")
+                    mod, path = media_io.save_base64(data, "wav" if fmt is None else fmt, "audio", upload_dir)
+                    add_file(mod, path)
     except BaseException:
         # A refused chat is never submitted, so no deferred cleanup covers
         # the attachments saved before the refusal.

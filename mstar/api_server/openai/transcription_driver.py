@@ -18,8 +18,8 @@ Long uploads
 
     Windows are cut at the quietest moment shortly before each nominal
     boundary, with no conditioning, and up to :data:`PARALLEL_INFLIGHT` of
-    them stay on the engine at once, fewer while other uploads share the
-    server's concurrency cap (:class:`WindowShare`). With timestamps (a timed
+    them stay on the engine at once, fewer while other fan-outs share the
+    server's concurrency cap (:class:`~mstar.api_server.fanout_share.FanoutShare`). With timestamps (a timed
     response), a window that stopped inside a segment keeps its closed
     segments, and the audio from the last of them to the cut is decoded as
     one more window (its tail).
@@ -41,12 +41,12 @@ import math
 import os
 import uuid
 from collections import deque
-from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple
 
 from mstar.api_server import media_io
 from mstar.api_server.errors import APIError
+from mstar.api_server.fanout_share import PARALLEL_INFLIGHT, FanoutShare, fanout_share
 from mstar.api_server.openai import audio_windows
 from mstar.api_server.openai.adapters import Transcript
 from mstar.api_server.openai.audio_windows import (
@@ -60,50 +60,11 @@ from mstar.api_server.openai.audio_windows import (
 MIN_SEEK_SECONDS = 1.0
 # parallel mode: a window's unfinished tail shorter than this is not decoded again
 MIN_REDECODE_SECONDS = 0.5
-# parallel mode: windows on the engine at once for one upload. A decode batch can
-# hold no more than this many of one upload's windows, so a small value starves a
-# lone upload of batching; uploads at once split the config's cap (WindowShare).
-PARALLEL_INFLIGHT = 32
 
 
 class Transcription(NamedTuple):
     transcript: Transcript
     duration: float | None
-
-
-@dataclass(slots=True)
-class WindowShare:
-    """How many windows an upload cut in parallel keeps on the engine.
-
-    A window past the config's ``max_concurrent_requests`` waits in the
-    conductor with its audio already staged in shared memory, so the uploads
-    being transcribed split the cap between them, at least one window each; a
-    lone upload keeps up to :data:`PARALLEL_INFLIGHT`, as does every upload
-    when there is no cap. Only the event loop touches it.
-    """
-
-    cap: int | None
-    uploads: int = 0
-
-    def per_upload(self) -> int:
-        if not self.cap:
-            return PARALLEL_INFLIGHT
-        return max(1, min(PARALLEL_INFLIGHT, self.cap // max(1, self.uploads)))
-
-    def join(self) -> WindowShare:
-        self.uploads += 1
-        return self
-
-    def leave(self) -> None:
-        self.uploads -= 1
-
-
-def window_share(api) -> WindowShare:
-    """The API server's share, made on first use."""
-    share = getattr(api, "window_share", None)
-    if share is None:
-        share = api.window_share = WindowShare(getattr(api, "max_concurrent_requests", None))
-    return share
 
 
 def save_upload(audio_bytes: bytes, filename: str | None, upload_dir: Path) -> str:
@@ -316,7 +277,7 @@ async def run(api, adapter, req, planner: WindowPlanner, raw_request=None) -> Tr
     still on the engine released, however this ends. ``raw_request`` needs
     only an async ``is_disconnected()``. Return None if the client left."""
     inflight: set[str] = set()
-    share = window_share(api).join()
+    share = fanout_share(api).join()
     tail_reads: dict[asyncio.Task[str | None], Window] = {}
     try:
         windows = await _parallel(api, adapter, req, planner, inflight, tail_reads, share, raw_request)
@@ -381,7 +342,7 @@ def _usage(duration: float | None) -> dict:
 
 async def _parallel(
     api, adapter, req, planner: WindowPlanner, inflight: set[str], tail_reads: dict[asyncio.Task[str | None], Window],
-    share: WindowShare, raw_request=None,
+    share: FanoutShare, raw_request=None,
 ) -> list[Window] | None:
     """Read fixed windows in order and tails as they finish, sharing one budget."""
     windows = planner.fixed() if planner.single else await asyncio.to_thread(planner.fixed)
@@ -403,7 +364,7 @@ async def _parallel(
 
         # Prefer tails to lookahead. If the share shrank during a cut, drain
         # already submitted work before sending anything else.
-        limit = share.per_upload()
+        limit = share.per_request(PARALLEL_INFLIGHT)
         while ready_tails and len(inflight) < limit:
             tail = ready_tails.popleft()
             _submit(api, adapter, req, tail, inflight)

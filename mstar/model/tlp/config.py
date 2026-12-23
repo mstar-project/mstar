@@ -21,6 +21,7 @@ LLM_NODE = "LLM"
 # Graph walk names.
 PREDICT_ENCODED = "predict_encoded"  # LLM only (verdict_embeds provided by caller / batched encoder)
 PREDICT = "predict"                  # tabular_encoder -> LLM (end-to-end table request)
+ENCODE_TABLE = "encode_table"        # tabular_encoder only (batch-encodes Q query rows -> [Q, 8, 3136] BF16)
 PREFILL_PREFIX = "prefill_prefix"    # LLM prefix warm walk (optional)
 
 # Default HF repo & revision for the released checkpoint.

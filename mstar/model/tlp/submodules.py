@@ -24,6 +24,7 @@ from mstar.model.submodule_base import (
 from mstar.model.tlp.components.nemotron_h import TLPNemotronHLM
 from mstar.model.tlp.components.tabular_encoder import TLPTabularEncoder
 from mstar.model.tlp.config import (
+    ENCODE_TABLE,
     KV_CACHE,
     MAMBA_STATE,
     PREDICT,
@@ -56,12 +57,12 @@ class TLPEncoderSubmodule(NodeSubmodule):
         self.config = config
 
     def max_batch_size(self, graph_walk: str) -> int:
-        del graph_walk
+        if graph_walk == ENCODE_TABLE:
+            return 1
         return self.DEFAULT_MAX_BATCH_SIZE
 
     def can_batch(self, batch, model_inputs: list[NodeInputs]) -> bool:
-        del batch
-        return bool(model_inputs)
+        return bool(model_inputs) and batch.graph_walk == PREDICT
 
     def prepare_inputs(
         self,
@@ -146,6 +147,19 @@ class TLPEncoderSubmodule(NodeSubmodule):
         rows: list[NodeInputs],
         **tensors: Any,
     ) -> NameToTensorList:
+        if graph_walk == ENCODE_TABLE:
+            first = rows[0]
+            ti = first.tensor_inputs
+            verdicts = self.encoder.encode_tensors(
+                ti["x_ctx_num"],
+                ti["x_ctx_cat"],
+                ti["y_ctx_cat"],
+                ti["x_qry_num"],
+                ti["x_qry_cat"],
+                first.kwargs["table_schema"],
+                seed=int(first.kwargs.get("seed", 0)),
+            ).to(torch.bfloat16)  # [Q, V, H]
+            return {"verdict_embeds": [verdicts]}
         out = self.forward_batched(graph_walk, engine_inputs, rows=rows, **tensors)
         assert out.row_outputs is not None
         return {"verdict_embeds": [out.row_outputs["verdict_embeds"][0]]}
