@@ -11,7 +11,6 @@ sys.path.insert(0, ".")
 
 import pytest
 import torch
-import yaml
 from test_kv_prefix_correctness import NODE, PAGE_SIZE, ROOT, WALK
 from test_kv_prefix_layout_lease import ASK, IMAGE, IMAGE_WALK, OTHER_ASK, TEXT, _config, _walks
 from test_kv_prefix_lease import _Holding, _StubTransfer
@@ -26,9 +25,17 @@ from mstar.engine.engine import Engine
 from mstar.engine.resources import Rebuild, StepRunner, apply_yaml_overrides
 from mstar.engine.resources.base import KeyedWalks
 from mstar.engine.resources.kv import manager as manager_mod
-from mstar.engine.resources.kv.config import KVSpec, KVStep, PagedKVConfig, opening_prefix_caches
+from mstar.engine.resources.kv.config import (
+    KVSpec,
+    KVStep,
+    PagedKVConfig,
+    mark_pools_shut_over_ranks,
+    opening_prefix_caches,
+)
 from mstar.engine.resources.kv.keys import fingerprint
 from mstar.engine.resources.kv.manager import KVManager
+from mstar.engine.resources.recurrent.config import RecurrentBlockConfig, RecurrentStateConfig, RecurrentStateSpec
+from mstar.engine.resources.sequence_shard import SeqShardSpec
 from mstar.engine.resources.step import Segment, StepContext, SubmoduleStep
 from mstar.model.submodule_base import ARNodeInputs, ARNodeSubmodule
 from mstar.testing_utils.engine import make_engine, make_mgmt
@@ -45,7 +52,7 @@ def _stub_transfer(monkeypatch):
 
 
 def _manager(
-    rank: int, max_num_pages: int = 32, opt_in: bool = True,
+    rank: int, max_num_pages: int = 32, opt_in: bool | None = True,
     world_size: int = 2, shared: bool = False, window: int | None = None, **overrides,
 ) -> KVManager:
     cfg = dict(
@@ -54,6 +61,8 @@ def _manager(
     )
     cfg.update(overrides)
     cfg = PagedKVConfig(**cfg)
+    if opt_in is None:
+        cfg.deployed_shut = None  # as a placement on one group of ranks marks it
     if window is not None:
         # layers 1 and 2 keep the last ``window`` tokens, in pages of half the first layer's
         cfg.keep_window(window, (1, 2))
@@ -413,16 +422,48 @@ def test_above_one_rank_a_commit_caches_no_image_end():
     )
 
 
-def test_above_one_rank_the_cache_opens_only_where_the_serving_config_opts_in():
+_TP2 = {"node_names": [NODE], "ranks": [0, 1], "tp_size": 2}
+_SP2 = {"node_names": [NODE], "ranks": [0, 1], "sp_size": 2}
+_RECURRENT = RecurrentStateSpec("state", {NODE}, RecurrentStateConfig(
+    num_layers=1, blocks={"state": RecurrentBlockConfig(shape=(3,), dtype=torch.float32)}, prefix_slots=4,
+    kv_cache="kv",
+))
+_SHARD = SeqShardSpec("shard", {NODE}, ("main",), 0)
+_COPIES = SeqShardSpec("shard", {NODE}, ("main",), 0)
+_COPIES.splits = False
+_ON_ANOTHER_NODE = [replace(_RECURRENT, nodes={"other"}), SeqShardSpec("shard", {"other"}, ("main",), 0)]
+
+
+@pytest.mark.parametrize("kv, groups, beside, keyed, why", [
+    ({}, [_TP2], [], True, None),
+    ({}, [_TP2 | {"ranks": [0, 1, 2, 3]}], [], True, None),
+    ({}, [_TP2, _TP2 | {"ranks": [2, 3]}], [], True, "its nodes run on different ranks"),
+    ({}, [_TP2], [_RECURRENT], True, None),
+    ({}, [_SP2], [_SHARD], True, None),
+    ({}, [_SP2], [_RECURRENT, _COPIES], True, None),
+    ({}, [_SP2], [_RECURRENT, _SHARD], True, "a step split over SP ranks saves no recurrent state (state)"),
+    ({}, [_TP2], [_RECURRENT, _SHARD], True, None),
+    ({}, [_SP2 | {"node_names": [NODE, "other"]}], _ON_ANOTHER_NODE, True, None),
+    ({"cpu_offload_pages": 8}, [_TP2], [], True, "cpu_offload_pages"),
+    ({"prefix_cache_tp": False}, [_TP2], [], True, "prefix_cache_tp is false"),
+    ({}, [_TP2], [], False, "none of its labels is keyed"),
+], ids=[
+    "tp", "replicas", "prefill_and_decode_apart", "recurrent_over_tp", "split", "recurrent_copied",
+    "recurrent_split", "recurrent_whose_shard_has_one_rank", "recurrent_on_another_node", "host_pool", "turned_off",
+    "unkeyed",
+])
+def test_above_one_rank_the_cache_opens_unless_there_is_a_reason_not_to(kv, groups, beside, keyed, why):
+    """The startup log prints the reason, so it has to be the one that applies."""
     spec = KVSpec(resource_key="kv", nodes={NODE}, config=PagedKVConfig(
         num_layers=1, num_kv_heads=1, head_dim=8, max_seq_len=4096, num_qo_heads=2, max_num_pages=32,
         page_size=PAGE_SIZE,
     ))
-    assert "kv" not in opening_prefix_caches([spec], {NODE: 2}, checkpoint_named=True)
-    apply_yaml_overrides([spec], yaml.safe_load("resources:\n  kv:\n    prefix_cache_tp: true\n"))
-    assert "kv" in opening_prefix_caches([spec], {NODE: 2}, checkpoint_named=True), (
-        "the serving config's prefix_cache_tp never reached the rule"
-    )
+    apply_yaml_overrides([spec], {"resources": {"kv": kv}})
+    mark_pools_shut_over_ranks([spec, *beside], groups, keyed={"kv"} if keyed else ())
+    shut = spec.config.shut_over_ranks
+    assert shut is None if why is None else why in shut
+    assert ("kv" in opening_prefix_caches([spec], {NODE: 2}, checkpoint_named=True)) == (why is None)
+    assert "kv" in opening_prefix_caches([spec], {NODE: 1}, checkpoint_named=True)
 
 
 @pytest.mark.parametrize("exchange", ["all_gather", "ring"])
@@ -450,13 +491,17 @@ def test_the_thinkers_cache_stays_open_under_a_sequence_shard(size, exchange):
     assert THINKER_KV in opening_prefix_caches(specs, {"Thinker": size}, checkpoint_named=True)
 
 
-def test_host_offload_or_a_pool_on_more_than_one_tp_group_is_refused_at_load(monkeypatch):
+@pytest.mark.parametrize("opt_in", [True, None], ids=["set", "by_default"])
+def test_an_open_pool_that_reads_from_another_instance_is_refused_at_load(opt_in):
+    with pytest.raises(ValueError, match="needs a request's walks on one instance"):
+        _manager(0, opt_in=opt_in, shared=True)
+
+
+def test_host_offload_is_refused_at_load_when_the_cache_is_asked_for(monkeypatch):
     # the real host pool pins memory, which needs a device
     monkeypatch.setattr(manager_mod, "CPUPagePool", lambda **kwargs: None)
     with pytest.raises(ValueError, match="cpu_offload_pages=4"):
         _manager(0, cpu_offload_pages=4)
-    with pytest.raises(ValueError, match="needs a request's walks on one instance"):
-        _manager(0, shared=True)
 
 
 def _diverged() -> tuple[KVManager, KVManager]:
