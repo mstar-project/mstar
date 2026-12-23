@@ -257,9 +257,6 @@ def expert_plan(
     # Tiles if the local rows fill as many experts as possible, then pile up.
     rows = tokens * topk
     max_ctas = min(num_experts, rows) + (rows - min(num_experts, rows)) // tile
-    if capability[0] != 10:
-        # No TRT-LLM-gen kernels (Hopper): only `route`'s layout.
-        return ExpertPlan(capability, tile, max_ctas, (0, 0))
     names = configs(capability, nvfp4, tile)
     table = _KERNELS_SM107 if capability == (10, 7) else _KERNELS
     keys = table[(nvfp4, tile)]

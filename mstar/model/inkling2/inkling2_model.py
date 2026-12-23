@@ -113,7 +113,7 @@ class Inkling2Model(MultimodalDecoderModel):
         # the unembedding's output precision (`Inkling2Config.from_hf`)
         "hf_quant_config.json",
     )
-    # planned ahead: +21-39% output tok/s over synchronous at c 1-64, same acceptance (1x B300, throughput_1k, T=1)
+    # planning each verify step while the last one runs is faster, with the same acceptance
     DRAFT_MODE = "auto"
 
     def __init__(
@@ -171,8 +171,7 @@ class Inkling2Model(MultimodalDecoderModel):
                     ATTN_SWA: Read(mask=Window(c.sliding_window), op=Attend(**heads, position_bias=c.sliding_window),
                                    layers=c.sliding_visits),
                 },
-                # Relative attention and the drafter's per-step RoPE have no fixed table at the context boundary.
-                verify_span=k + 1, lookahead=0, verify_past_end=bool(k),
+                verify_span=k + 1, lookahead=0,
             ),
             Value(
                 SCONV, nodes={"LLM"}, layers=frozenset(range(c.num_visits)),
@@ -210,7 +209,7 @@ class Inkling2Model(MultimodalDecoderModel):
                     entry=KVEntry(heads=dc.num_key_value_heads, head_dim=dc.head_dim),
                     # a counter: the drafter rotates its queries and keys itself, as vLLM's does (`_DraftAttention`)
                     max_len=dc.max_position_embeddings, positions=Positions(),
-                    reads=draft_reads, verify_span=k + 1, lookahead=0, verify_past_end=True,
+                    reads=draft_reads, verify_span=k + 1, lookahead=0,
                 ),
                 Value(
                     DRAFT_RNN, nodes={"LLM"}, layers=frozenset({0}),
@@ -295,7 +294,8 @@ class Inkling2Model(MultimodalDecoderModel):
     # -----------------------------------------------------------------------
 
     # a chat's turns, tool fields and continuation (`InklingChatAdapter`), read by `_prompt_ids` alone
-    PREPROCESS_ONLY_KWARGS = ("messages", "tools", "tool_choice", "parallel_tool_calls", "continue_final_message")
+    PREPROCESS_ONLY_KWARGS = ("messages", "tools", "tool_choice", "forced_call", "parallel_tool_calls",
+                              "continue_final_message")
 
     def request_kwargs(self) -> frozenset[str]:
         return super().request_kwargs() | {"reasoning_effort", "chat_template_kwargs", *self.PREPROCESS_ONLY_KWARGS}

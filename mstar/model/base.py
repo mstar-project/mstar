@@ -270,6 +270,24 @@ class LabelLayout(NamedTuple):
         ]
 
 
+@dataclass(slots=True)
+class RequestFanout:
+    """Server-level split of one request into optional warm-up + parallel engine sub-requests.
+
+    ``warmup`` (if non-empty) runs first concurrently through the engine (e.g.
+    ``prefill_prefix`` and ``encode_table``) before ``items`` fan out in parallel. When
+    ``build_items`` is provided, it receives the completed ``warmup`` reply payloads in
+    order and returns the fan-out ``items``; otherwise ``items`` is used directly. Each
+    sub-request dict holds ``APIServer.submit_request`` keyword arguments. ``gather``
+    combines the completed ``items`` payloads in order into one reply body.
+    """
+
+    items: list[dict[str, Any]]
+    gather: Callable[[list[bytes]], bytes]
+    warmup: list[dict[str, Any]] = field(default_factory=list)
+    build_items: Callable[[list[bytes]], list[dict[str, Any]]] | None = None
+
+
 class StateLayouts(NamedTuple):
     """What a model on the state contract returns from `process_prompt` for its paged labels."""
     state_layout: "dict[str, dict[str, Layout]]"
@@ -871,11 +889,13 @@ class Model(ABC):
         return []
 
     def kernel_settings(self) -> dict[str, dict[str, Any]]:
-        """By read, update or array name, what the engine doesn't pick itself yet: ``splits``, ``decode_fmha`` and
-        ``decode_tensor_cores`` on a read of an array that keeps entries, ``splits`` on a GatedDeltaNet, the capture
-        sizes and the ``backend`` of a ``Block`` read, and a pool's default size, ``max_num_pages`` on a paged array
-        and ``max_slots`` on a Value with tensor fields, or ``max_slots_of`` naming a paged array whose pages size it.
-        A deployment's ``resources:`` block overrides each pool size.
+        """By read, update, array or sampler name, what the engine doesn't pick itself yet: ``splits``,
+        ``decode_fmha`` and ``decode_tensor_cores`` on a read of an array that keeps entries, ``splits`` on a
+        GatedDeltaNet, the capture sizes and the ``backend`` of a ``Block`` read, a pool's default size,
+        ``max_num_pages`` on a paged array and ``max_slots`` on a Value with tensor fields, or ``max_slots_of`` naming
+        a paged array whose pages size it, and ``unfiltered_lean`` on a `Sampler` that verifies: its lean capture
+        serves the steps whose rows use no top-k, top-p or min-p, instead of those whose rows are all greedy. A
+        deployment's ``resources:`` block overrides each pool size.
 
         A pure function of the model's config and the deployment's settings, as `declare_state` is, since each process
         calls it.
@@ -1142,6 +1162,22 @@ class Model(ABC):
             into the existing ``tensors`` dict via ``dict.update``.
         """
         pass
+
+    def needs_request_fanout(self, model_kwargs: Mapping[str, Any]) -> bool:
+        """Fast predicate: whether ``model_kwargs`` should be split via :meth:`plan_request_fanout`."""
+        del model_kwargs
+        return False
+
+    def plan_request_fanout(
+        self,
+        prompt: str | None,
+        input_modalities: list[str],
+        output_modalities: list[str],
+        model_kwargs: dict[str, Any],
+    ) -> RequestFanout | None:
+        """Optionally split one request into a warm-up + parallel engine sub-requests."""
+        del prompt, input_modalities, output_modalities, model_kwargs
+        return None
 
     def prompt_tokens(self, tensors: NameToTensorList, kv_layout: dict[str, dict[str, LabelLayout]]) -> int:
         """A response's ``usage.prompt_tokens``: the positions the prompt fills,

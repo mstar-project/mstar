@@ -487,7 +487,7 @@ def test_fold_matches_unfolded_lm_head_hidden_out(dtype):
 
 
 # ---------------------------------------------------------------------------
-# 4. The kernels against the BF16 torch ops they stand for, and against vLLM's model (CUDA)
+# 4. The kernels against the BF16 torch ops they stand for, and the drafter against vLLM's order of them (CUDA)
 # ---------------------------------------------------------------------------
 
 
@@ -638,13 +638,14 @@ def _vllm_cos_sin_cache(theta: float, head_dim: int, max_position: int, device: 
 
 @requires_cuda
 def test_the_drafter_rotates_and_steps_as_vllms_on_the_same_inputs():
-    """BF16 on a GPU, against vLLM's draft model run on the same inputs with the same kernels: a draft layer's
-    context keys, block queries and block keys, each head normed and rounded to BF16 before it's rotated in fp32 by
-    the rows of vLLM's whole RoPE table at the tokens' positions (the drafter computes those rows alone), one row
-    far into the context; the next layer's queries, after the first one's output projection and MLP; the base
-    logits; and the Markov head's recurrent steps, its context projection once, then each step's state through the
-    gate, its bias, and the softcap over the step's base logits. Every GEMM is vLLM's `linear`, whose low-M kernels
-    run at these rows on SM10x where K is a multiple of 128, as the sizes here are."""
+    """BF16 on a GPU, against the steps of vLLM's draft model written out here over the same kernels, which the tests
+    above check one by one (vLLM itself doesn't run): a draft layer's context keys, block queries and block keys, each
+    head normed and rounded to BF16 before it's rotated in fp32 by the rows of vLLM's whole RoPE table at the tokens'
+    positions (the drafter computes those rows alone), one row far into the context; the next layer's queries, after
+    the first one's output projection and MLP; the base logits; and the Markov head's recurrent steps, its context
+    projection once, then each step's state through the gate, its bias, and the softcap over the step's base logits.
+    Every GEMM is vLLM's `linear`, whose low-M kernels run at these rows on SM10x where K is a multiple of 128, as the
+    sizes here are."""
     cfg = dataclasses.replace(_tiny_config(), hidden_size=1024, num_attention_heads=8, num_key_value_heads=2,
                               head_dim=128, intermediate_size=2048, vocab_size=128)
     device = "cuda"

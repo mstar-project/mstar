@@ -313,9 +313,9 @@ class FlashInferManager(PlacedAttention):
         return ANY_REPEATS if allowed else 1
 
     def resident_refusal(self) -> str | None:
-        # Fixed blocks hiding no keys read their group's tables on trtllm-gen (NHD on SM10x) or, under auto,
-        # vLLM's block kernel (`_block_kernel`). Causal verify and blocks hiding keys read
-        # the tables on FA3. FlashInfer's paged kernels plan both kinds of read on the host (`resident_gather`).
+        # Fixed blocks hiding no keys read their group's tables on trtllm-gen (NHD on SM10x) or, under auto, vLLM's
+        # block kernel (`_block_kernel`). Causal verify and blocks hiding keys read the tables on FA3. FlashInfer's
+        # paged kernels plan both kinds of read on the host (`resident_gather`).
         if self._block_fmha:
             return None
         if self._group_idx:

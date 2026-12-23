@@ -33,7 +33,7 @@ _POSITIONAL = {"LongRoPE", "PagedLatentTarget", "PagedNHDTarget", "Segment", "Sl
 # The calls take the handle first, then what every call names, and only then keywords.
 _CALLS = {
     "add_read", "at_last_token", "causal_conv", "gated_delta_net", "gather", "host", "kimi_delta", "last_sampled",
-    "mamba2", "openable", "position", "positions", "rope", "sample", "scatter", "settle", "short_conv",
+    "mamba2", "openable", "position", "positions", "rope", "sample", "scatter", "settle",
     "split_range", "verify",
 }
 # Each public name's parameters as ``[name, kind, default]``. A dataclass's parameters are its fields.
@@ -57,7 +57,6 @@ SNAPSHOT = {
         ["start_lengths", "KEYWORD_ONLY", 'None'],
         ["kept_windows", "KEYWORD_ONLY", '{}'],
         ["verify_span", "KEYWORD_ONLY", '1'],
-        ["verify_past_end", "KEYWORD_ONLY", 'False'],
         ["largest", "KEYWORD_ONLY", '{}'],
         ["lookahead", "KEYWORD_ONLY", 'None'],
         ["prefill_rewrites", "KEYWORD_ONLY", 'False'],
@@ -285,10 +284,6 @@ SNAPSHOT = {
         ["exchange", "KEYWORD_ONLY", "'auto'"],
         ["independent", "KEYWORD_ONLY", 'False'],
     ],
-    "ShortConv": [
-        ["kernel", "KEYWORD_ONLY", None],
-        ["writes_snapshots", "KEYWORD_ONLY", 'False'],
-    ],
     "Size": [
         ["name", "POSITIONAL_OR_KEYWORD", None],
         ["scale", "KEYWORD_ONLY", '1'],
@@ -433,10 +428,6 @@ SNAPSHOT = {
     "settle": [
         ["h", "POSITIONAL_OR_KEYWORD", None],
         ["kept", "POSITIONAL_OR_KEYWORD", None],
-    ],
-    "short_conv": [
-        ["h", "POSITIONAL_OR_KEYWORD", None],
-        ["layer", "POSITIONAL_OR_KEYWORD", None],
     ],
     "split_range": [
         ["h", "POSITIONAL_OR_KEYWORD", None],

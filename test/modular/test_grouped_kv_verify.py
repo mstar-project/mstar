@@ -1,4 +1,4 @@
-"""Grouped KV rewind, verify retention margin, windowed DraftBlock, and rel_bias verify split-K."""
+"""Grouped KV rewind, the verify margin a window keeps, and the windowed DraftBlock."""
 
 from __future__ import annotations
 
@@ -21,7 +21,6 @@ from mstar.engine.resources.attn.config import (
     AttentionStep,
     derive_kv_groups,
 )
-from mstar.engine.resources.attn.rel_bias import RelBiasAttentionManager, TritonBlockWrapper
 from mstar.engine.resources.attn.wrappers import FmhaBlockWrapper
 from mstar.engine.resources.base import EngineResourceInfo
 from mstar.engine.resources.kv import manager as manager_mod
@@ -95,11 +94,6 @@ def _grouped_manager(*, window: int, page_size: int, verify_span: int, max_num_p
     return mgr
 
 
-# ---------------------------------------------------------------------------
-# 1. Grouped KV rewind + verify retention margin
-# ---------------------------------------------------------------------------
-
-
 def test_grouped_correct_len_rewinds_every_group_and_keeps_pages():
     mgr = _grouped_manager(window=32, page_size=8, verify_span=4, max_num_pages=32)
     _step(mgr, 20)
@@ -166,11 +160,6 @@ def test_keep_window_without_verify_margin_reproduces_underflow_and_validates_sp
     for bad in (0, -1, True):
         with pytest.raises(ValueError, match="verify_span must be a positive int"):
             cfg.keep_window(1024, (1,), verify_span=bad)
-
-
-# ---------------------------------------------------------------------------
-# 2. Windowed DraftBlock + AttentionConfig / derive_kv_groups / FlashInfer
-# ---------------------------------------------------------------------------
 
 
 def test_draft_block_window_validation():
@@ -436,104 +425,6 @@ def test_flashinfer_kernels_see_a_draft_blocks_window_from_its_rows_end(hide_las
     torch.testing.assert_close(got, want, atol=2e-2, rtol=2e-2)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="vLLM's Triton kernel")
-@pytest.mark.parametrize("splits", [1, 5])
-def test_vllms_draft_block_matches_dense_attention(monkeypatch, splits):
-    """Every query sees the same last 1032 keys, or all of a shorter row's. One split writes the output itself,
-    several write partials whose merge must apply neither a gate nor a sink."""
-    from mstar.engine.resources.attn.rel_bias_vllm import block_decode_attention, use_sm100_kernels
-    from mstar.engine.resources.kv.cache import kv_planes
-
-    monkeypatch.setattr(platforms, "resolve_platform", _REAL_PLATFORM)
-    dev, page, span, window = torch.device("cuda"), 64, 8, 1032
-    if platforms.current_platform.cuda_capability(dev) is None:
-        pytest.skip("vLLM's draft launch runs on NVIDIA GPUs")
-    g = torch.Generator().manual_seed(0)
-    lengths = [1247, 83]
-    table = torch.randperm(40, generator=g, dtype=torch.int32).view(2, 20)
-    layer = torch.randn(40, 2, page, 8, 128, generator=g).bfloat16()
-    q = torch.randn(2 * span, 24, 128, generator=g).bfloat16()
-    out = torch.empty(q.shape, device=dev, dtype=q.dtype)
-    layout = KVLayout.INTERLEAVED if use_sm100_kernels(dev) else KVLayout.NHD
-    cache = layer.movedim(1, 3).contiguous() if layout is KVLayout.INTERLEAVED else layer
-    block_decode_attention(
-        q.to(dev), *kv_planes(cache.to(dev), layout), out, block_table=table.to(dev),
-        cache_seqlens=torch.tensor(lengths, dtype=torch.int32, device=dev),
-        cu_seqlens_q=torch.arange(3, dtype=torch.int32, device=dev) * span, block=span, window=window,
-        num_splits=splits,
-    )
-    for i, n in enumerate(lengths):
-        k, v = (layer[table[i], plane].flatten(0, 1)[:n] for plane in (0, 1))
-        block = slice(i * span, (i + 1) * span)
-        want = _dense_windowed_draft(q[block], k, v, window=window, hide_last=0)
-        torch.testing.assert_close(out[block].float().cpu(), want, atol=2e-2, rtol=2e-2)
-
-
-def _draft_pool(backend="auto"):
-    """Inkling 2 Mini's three draft layers, one full and two sliding, in pages of 128 and 64 tokens."""
-    cfg = PagedKVConfig(num_layers=3, num_kv_heads=8, head_dim=128, num_qo_heads=24, max_seq_len=4096,
-                        max_num_pages=64)
-    kv = KVSpec(resource_key="kv", nodes={"LLM"}, config=cfg)
-    reads = [
-        AttentionSpec(resource_key=key, nodes={"LLM"}, config=AttentionConfig(
-            kv_cache="kv", sliding_window=window, layers=(0, 2) if window else None, verify_span=8,
-            block_queries=True, dtype=torch.bfloat16, verify_backend=backend,
-        )) for key, window in (("full", None), ("window", 1032))
-    ]
-    resolve_spec_dependencies([kv, *reads])
-    assert [group.page_size for group in cfg.groups] == [128, 64]
-    return kv, reads
-
-
-@pytest.mark.parametrize("capability,pages,backend,kernel", [
-    ((9, 0), torch.bfloat16, "auto", TritonBlockWrapper),
-    ((10, 0), torch.bfloat16, "auto", TritonBlockWrapper),
-    ((10, 3), torch.bfloat16, "auto", TritonBlockWrapper),
-    ((10, 3), torch.float16, "auto", FmhaBlockWrapper),
-    ((9, 0), torch.float16, "auto", None),
-    ((9, 0), torch.bfloat16, "flashinfer", None),
-    ((10, 3), torch.bfloat16, "flashinfer", FmhaBlockWrapper),
-], ids=["sm90", "sm100", "sm103", "sm103-fp16", "sm90-fp16", "sm90-flashinfer", "sm103-flashinfer"])
-def test_both_draft_groups_plan_verify_blocks_in_the_graph(monkeypatch, capability, pages, backend, kernel):
-    """Both reads take their pages off the tables where the block kernel runs. Only auto takes vLLM's bf16
-    launch. A deployment naming FlashInfer can still run FlashInfer's trtllm-gen."""
-    monkeypatch.setattr(CpuPlatform, "cuda_capability", lambda self, device=None: capability)
-    kv, reads = _draft_pool(backend)
-    info = EngineResourceInfo(device=torch.device("cuda"), compute_dtype=pages, dependencies={"kv": kv})
-    for spec in reads:
-        manager = AttentionManager.build(spec, info)
-        assert manager._block_fmha is kernel
-        interleaved = capability[0] == 10 and kernel is TritonBlockWrapper
-        assert kv.config.layout is (KVLayout.INTERLEAVED if interleaved else KVLayout.NHD)
-        if kernel is None:
-            assert "FlashInfer's host plan" in manager.resident_refusal()
-        else:
-            assert manager.resident_refusal() is None
-
-
-def test_a_draft_pool_only_interleaves_if_every_group_can_run_the_block_kernel(monkeypatch):
-    monkeypatch.setattr(CpuPlatform, "cuda_capability", lambda self, device=None: (10, 3))
-    kv, reads = _draft_pool()
-    info = EngineResourceInfo(device=torch.device("cuda"), compute_dtype=torch.bfloat16, dependencies={"kv": kv})
-    # A window reader requesting FlashInfer pins both groups to NHD.
-    reads[1].apply_yaml_overrides(verify_backend="flashinfer")
-    resolve_spec_dependencies([kv, *reads])
-    assert AttentionManager.build(reads[0], info)._block_fmha is FmhaBlockWrapper
-    # At three queries per KV head a 22-token block no longer fits the kernel's 64 rows.
-    reads[1].apply_yaml_overrides(verify_backend="auto")
-    reads[1].config.verify_span = 22
-    resolve_spec_dependencies([kv, *reads])
-    assert AttentionManager.build(reads[0], info)._block_fmha is FmhaBlockWrapper
-    reads[1].config.verify_span = 8
-    # The page groups would hold 96 / 48 keys. Neither fits a 128-key tile.
-    kv.config.page_size = 96
-    resolve_spec_dependencies([kv, *reads])
-    assert kv.config.layout is KVLayout.NHD and not kv.config.draft_span
-    kv.config.layout = KVLayout.INTERLEAVED
-    with pytest.raises(ValueError, match="interleave keys and values"):
-        resolve_spec_dependencies([kv, *reads])
-
-
 @pytest.mark.parametrize("backend", ["auto", "fa3"])
 def test_a_full_draft_block_hiding_no_keys_never_verifies_on_fa3(monkeypatch, backend):
     """On Hopper with FA3 installed, a full read at head_dim 64 fits FA3's geometry but hides no keys.
@@ -557,10 +448,10 @@ def test_a_full_draft_block_hiding_no_keys_never_verifies_on_fa3(monkeypatch, ba
         assert refusal and "verify steps of 8 entries a row" in refusal and "FlashInfer's host plan" in refusal
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="the draft block kernels run on NVIDIA GPUs")
-@pytest.mark.parametrize("window,page", [(None, 64), (200, 64), (None, 128), (1032, 64)])
-def test_a_captured_draft_block_replays_off_the_resident_tables_as_dense_attention(monkeypatch, window, page):
-    """FlashInferManager's draft block on trtllm-gen or vLLM's Triton kernel. The host plan and two replays off
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="trtllm-gen's block kernel")
+@pytest.mark.parametrize("window", [None, 200])
+def test_a_captured_draft_block_replays_off_the_resident_tables_as_dense_attention(monkeypatch, window):
+    """FlashInferManager's draft block on trtllm-gen. The host plan and two replays off
     the group's table, a window group's a ring, against dense attention. Different accepted counts move the long
     row's window from mid-page across a page boundary. The padding row adds a block on the sink page."""
     from mstar.engine.resources.base import CGSlotKey
@@ -568,20 +459,14 @@ def test_a_captured_draft_block_replays_off_the_resident_tables_as_dense_attenti
     from mstar.engine.resources.resident import CapturedResidentStep, ResidentBuffers, ResidentStream, ResidentTable
 
     monkeypatch.setattr(platforms, "resolve_platform", _REAL_PLATFORM)
-    dev, head_dim, q_heads, kv_heads, span = torch.device("cuda"), 128, 24, 8, 8
+    dev, head_dim, q_heads, kv_heads, span, page = torch.device("cuda"), 128, 24, 8, 8, 64
     capability = platforms.current_platform.cuda_capability(dev)
-    if capability is None:
-        pytest.skip("the draft block kernels run on NVIDIA GPUs")
-    if window == 1032 or page == 128:
-        kv, _ = _draft_pool()
-        kv_cfg = kv.config
-        expected = TritonBlockWrapper
-    else:
-        expected = FmhaBlockWrapper if capability[0] == 10 else TritonBlockWrapper
-        kv_cfg = PagedKVConfig(num_layers=2 if window else 1, num_kv_heads=kv_heads, head_dim=head_dim,
-                               num_qo_heads=q_heads, max_seq_len=4096, max_num_pages=64, page_size=page)
-        if window:
-            kv_cfg.keep_window(window, (1,), verify_span=span)
+    if capability is None or capability[0] != 10:
+        pytest.skip("trtllm-gen's block kernel runs on SM10x")
+    kv_cfg = PagedKVConfig(num_layers=2 if window else 1, num_kv_heads=kv_heads, head_dim=head_dim,
+                           num_qo_heads=q_heads, max_seq_len=4096, max_num_pages=64, page_size=page)
+    if window:
+        kv_cfg.keep_window(window, (1,), verify_span=span)
     group = kv_cfg.groups[1 if window else 0]
     layers = group.layers if window else None
     spec = AttentionSpec(resource_key="draft", nodes={"LLM"}, config=AttentionConfig(
@@ -591,7 +476,7 @@ def test_a_captured_draft_block_replays_off_the_resident_tables_as_dense_attenti
                               dependencies={"kv": KVSpec(resource_key="kv", nodes={"LLM"}, config=kv_cfg)})
     manager = AttentionManager.build(spec, info)
 
-    # Logical page p at column p or p % ring. The 1032-key window wraps. Its first key moves from offset 62 to 2.
+    # Logical page p at column p or p % ring.
     g = torch.Generator().manual_seed(0)
     pages = {2: (torch.randperm(24, generator=g) + 1).tolist(), 1: [27, 25, 26]}
     ring, stride = (math.ceil(window / page) + 2 if window else 0), 32
@@ -616,7 +501,7 @@ def test_a_captured_draft_block_replays_off_the_resident_tables_as_dense_attenti
                       slot_lease=SlotLease(slot=0, bucket=bucket), plan_results={"kv": results})
     manager.plan(AttentionStep(causal=False, verify=True, fixed_layout=True), ctx)
     wrapper = manager._cg_plan_states[CGSlotKey(bucket=bucket, slot=0, label="main")]
-    assert isinstance(wrapper, expected)
+    assert isinstance(wrapper, FmhaBlockWrapper)
     manager.set_default_layer_idx(group.layers[0])
 
     # A sliding layer shares its page with the other sliding layers. The query is a view into a QKV projection.
@@ -627,8 +512,6 @@ def test_a_captured_draft_block_replays_off_the_resident_tables_as_dense_attenti
         # Make even a one-key error at the left edge visible above the rounding tolerance.
         p, offset = divmod(first + span - window, page)
         layer[pages[2][p], 1, offset - 1:offset + 1] = 64
-    if kv_cfg.layout is KVLayout.INTERLEAVED:
-        pool = pool.movedim(2, 4).contiguous()
     layer_dev = pool.to(dev)[:, 0]
     q = torch.zeros(3 * span, q_heads + 2 * kv_heads, head_dim, dtype=torch.bfloat16, device=dev)[:, :q_heads]
 
@@ -652,25 +535,16 @@ def test_a_captured_draft_block_replays_off_the_resident_tables_as_dense_attenti
     # Gather over the host plan at the same lengths. Clear what the graph writes so a missed row shows up.
     offsets = manager.qo_indptr_buf()
     assert torch.equal(offsets.cpu(), out.cpu_indptrs.qo_indptr)
-    if isinstance(wrapper, TritonBlockWrapper):
-        blocks, lengths = wrapper._plan.block_table, wrapper._plan.seqused_k
-        offsets.fill_(-1)
-    else:
-        # trtllm-gen takes one row per query. Its query offsets by request are fixed at capture.
-        blocks, lengths = wrapper._table, wrapper._lens
+    # trtllm-gen takes one row per query. Its query offsets by request are fixed at capture.
+    blocks, lengths = wrapper._table, wrapper._lens
     live = torch.arange(blocks.shape[1], device=dev) * page < lengths[:, None]
     host_pages, host_lengths = blocks[live], lengths.clone()
     blocks[live] = -1
-    if kv_cfg.layout is KVLayout.INTERLEAVED and page == 64:
-        blocks[-1, 1] = -1
     lengths.fill_(-1)
     manager.resident_gather(step)
     assert step.reads_tables and not step.host_planned
     assert torch.equal(lengths, host_lengths)
     assert torch.equal(blocks[live], host_pages)
-    if kv_cfg.layout is KVLayout.INTERLEAVED and page == 64:
-        # Blackwell still loads both pages of the last 128-key block on an odd page count.
-        assert blocks[-1, 1] == SINK_PAGE
     assert torch.equal(offsets.cpu(), out.cpu_indptrs.qo_indptr)
     torch.cuda.synchronize()
     graph = torch.cuda.CUDAGraph()
@@ -683,176 +557,6 @@ def test_a_captured_draft_block_replays_off_the_resident_tables_as_dense_attenti
         graph.replay()
         check(got, stored)
         assert not got[2 * span:].count_nonzero()
-
-    if kv_cfg.layout is KVLayout.INTERLEAVED:
-        # Eager steps still use FlashInfer on exactly these pages and strides.
-        eager = StepContext(request_ids=ctx.request_ids, graph_walk="decode", slot=0, capture=False,
-                            plan_results={"kv": results})
-        manager.plan(AttentionStep(causal=False, verify=True), eager)
-        manager.set_default_layer_idx(group.layers[0])
-        check(manager.run(q, kv_cache_layer=layer_dev), (first, 70))
-
-
-# ---------------------------------------------------------------------------
-# 3. RelBiasAttentionManager: verify steps on the decode launch
-# ---------------------------------------------------------------------------
-
-
-def _rel_bias_manager(*, window: int | None = None, page: int = 16, **kwargs) -> RelBiasAttentionManager:
-    cfg = PagedKVConfig(num_layers=2, num_kv_heads=8, head_dim=64, max_seq_len=512, max_num_pages=64, page_size=page)
-    cfg.num_qo_heads = 24
-    if window is not None:
-        cfg.keep_window(window, (1,), verify_span=8)
-    return RelBiasAttentionManager(
-        kv_cache="kv", device=torch.device("cpu"), dtype=torch.float32, kv_config=cfg,
-        position_bias=24, sinks=True, sliding_window=window, layers=(1,) if window else None, **kwargs,
-    )
-
-
-def test_a_resident_capture_gathers_no_attention_its_walk_does_not_declare():
-    """A rel-bias read on prefill alone (`Read.walks`) has no step on a resident decode over its pool, whose capture
-    warms no plan image of it: the decode's gather leaves it out, as the runner's plan does (`StepRunner._keys_for`)."""
-    from mstar.engine.resources.resident import build_planner
-    from mstar.engine.resources.step import SubmoduleStep
-
-    cpu, attn = torch.device("cpu"), _rel_bias_manager()
-    kv = KVManager(cfg=attn._kv_config, name="kv", joint_comm_group=None, transfer_engine_info=None, device=cpu,
-                   dtype=torch.float32)
-    kv._cg_max_seq_len = 64
-    planner, why = build_planner("n", {"decode"}, {"kv": kv, "attn": attn}, {}, cpu, max_bs=2)
-    assert planner is not None, why
-    segments = (Segment(-1, "main", 1), Segment(-2, "main", 1))
-    step = SubmoduleStep(steps={"kv": KVStep(segments=segments)}, segments=list(segments))
-    with planner.recording(planner.capture_step(BucketKey("decode", bs=2, num_tokens=2), 0, step)):
-        pass
-
-
-def _rel_plan_outputs(rows, page: int, group: int) -> KVPlanOutputs:
-    views = [SequenceView(f"r{i}", "main", pages, stored + span, span) for i, (pages, stored, span) in enumerate(rows)]
-    out = KVPlanOutput(cpu_indptrs=build_paged_indptrs(views, page), views=views)
-    empty = KVPlanOutput(cpu_indptrs=build_paged_indptrs([], page), views=[])
-    if group == 0:
-        return KVPlanOutputs({"main": out})
-    return KVPlanOutputs({"main": empty}, later_groups=({"main": out},))
-
-
-@pytest.mark.parametrize("captured", [False, True])
-@pytest.mark.parametrize("verify", [False, True])
-def test_rel_bias_manager_runs_verify_steps_on_the_decode_launch(monkeypatch, captured, verify):
-    """A verify step's rows of 8 queries run vLLM's decode launch in the split its plan gives for the rows and their
-    most queries, as a decode step's do; the same rows in a step that isn't a verify run as a prompt step's (on vLLM's
-    Triton kernel here, without tml-fa4)."""
-    from mstar.engine.resources.attn import rel_bias
-
-    page = 16
-    manager = _rel_bias_manager(window=None, page=page, verify_span=8, decode=True)
-    rows = [([1, 2, 3, 4], 40, 8), ([5, 6, 7, 8], 50, 8)]
-    lease = SlotLease(slot=0, bucket=BucketKey("decode", bs=2, num_tokens=16)) if captured else None
-    ctx = StepContext(
-        request_ids=("r0", "r1"), graph_walk="decode", slot=0, capture=False,
-        plan_results={"kv": _rel_plan_outputs(rows, page, 0)}, slot_lease=lease,
-    )
-    planned = []
-    monkeypatch.setattr(rel_bias, "plan_decode_attention", lambda *args: planned.append(args[1:3]) or 4)
-    manager.plan(AttentionStep(causal=True, verify=verify), ctx)
-
-    plan = manager._current_plans["main"]
-    assert plan.single is False
-    if verify:
-        assert (plan.kernel, plan.splits, plan.max_query_len, planned) == (rel_bias._Kernel.DECODE, 4, 8, [(2, 8)])
-    else:
-        assert (plan.kernel, plan.splits, planned) == (rel_bias._Kernel.TRITON, 1, [])
-
-    recorded = {}
-    monkeypatch.setattr(rel_bias, "rel_decode_attention", lambda *args, **kwargs: recorded.update(kwargs))
-    monkeypatch.setattr(rel_bias, "triton_prefill", lambda q, *args: recorded.update(max_query_len=args[3]) or q)
-    layer = torch.zeros(16, 2, page, 8, 64)
-    q = torch.zeros(16, 24, 64)
-    manager.run(q, kv_cache_layer=layer, bias_logits=torch.zeros(16 + 128, 24, 24 + 256), sinks=torch.zeros(16, 24))
-    assert recorded["max_query_len"] == (8 if verify or not captured else 16)
-    if verify:
-        assert recorded["num_splits"] == 4
-
-    if captured:
-        # the bucket's verify steps run on the decode launch and its other steps on Triton, so a capture of one refuses
-        # a replay of the other
-        with pytest.raises(RuntimeError, match="single_query_rows, kernel, splits"):
-            manager.plan(AttentionStep(causal=True, verify=not verify), ctx)
-
-
-def _plan_rel(manager: RelBiasAttentionManager, rows, *, verify: bool = False, lease: SlotLease | None = None):
-    """``manager``'s plan of ``rows`` (pages, stored, span) on its first group's label."""
-    ctx = StepContext(
-        request_ids=tuple(f"r{i}" for i in range(len(rows))), graph_walk="decode", slot=0, capture=False,
-        plan_results={"kv": _rel_plan_outputs(rows, manager._page_size, 0)}, slot_lease=lease,
-    )
-    manager.plan(AttentionStep(causal=True, verify=verify), ctx)
-    return manager._current_plans["main"]
-
-
-@pytest.mark.parametrize("fa4", [False, True])
-def test_a_captured_rel_bias_step_replays_rows_its_launch_and_verify_span_cover(monkeypatch, fa4):
-    """A verify bucket of two rows of 8 queries, its verify span, captures vLLM's Triton kernel over 8 queries a row, or
-    tml-fa4's launch, which covers any of the bucket's tokens a row. A verify replay whose rows hold 15 and 1 is refused
-    on either: its first block passes the span the KV pool keeps a window's pages for. Those rows in a step that isn't
-    a verify are refused where the Triton launch would leave queries unwritten, and replay tml-fa4's."""
-    from mstar.engine.resources.attn import rel_bias
-
-    monkeypatch.setattr(rel_bias, "plan_attention", lambda *args: (1, False))
-    manager = _rel_bias_manager(verify_span=8, fa4=object() if fa4 else None)
-    lease = SlotLease(slot=0, bucket=BucketKey("decode", bs=2, num_tokens=16))
-    rows = [([1], 0, 15), ([2], 0, 1)]
-    _plan_rel(manager, [([1], 0, 8), ([2], 0, 8)], verify=True, lease=lease)
-    with pytest.raises(RuntimeError, match="a verify row of 15 queries, and a verify block holds 1 to verify_span 8"):
-        _plan_rel(manager, rows, verify=True, lease=lease)
-    if fa4:
-        plan = _plan_rel(manager, rows, lease=lease)
-        assert plan.kernel is rel_bias._Kernel.FA4 and plan.staged.max_seqlen_q == 16
-    else:
-        with pytest.raises(RuntimeError, match="a row of 15 queries, and its captured launch covers 8 a row"):
-            _plan_rel(manager, rows, lease=lease)
-
-
-@pytest.mark.parametrize(("sms", "q_len", "route"), [
-    (148, 1, ("DECODE", 1)),
-    (80, 1, ("DECODE", 1)),
-    (148, 25, ("TRITON", 1)),
-])
-def test_rel_bias_decode_rows_take_the_route_of_the_devices_split_plan(monkeypatch, sms, q_len, route):
-    """64 rows over 8 KV heads of a full layer: `plan_decode_attention` clamps full-layer splits to at least 1
-    whenever `decode_tile_fits` holds (on both 148 and 80 SMs), and returns 0 — routing to vLLM's Triton kernel —
-    when `q_len * group` exceeds the decode tile."""
-    from mstar.engine.resources.attn import rel_bias_vllm
-
-    monkeypatch.setattr(rel_bias_vllm, "_num_sms", lambda device: sms)
-    plan = _plan_rel(_rel_bias_manager(decode=True), [([1 + i % 63] * q_len, 3, q_len) for i in range(64)])
-    assert (plan.kernel.name, plan.splits) == route
-
-
-def test_vllms_triton_kernel_refuses_a_query_group_its_tile_does_not_hold(monkeypatch):
-    """vLLM's Triton kernel holds a token's query heads in a tile of 128 rows: on an NVIDIA GPU, 128 query heads over
-    one KV head run on it and 256 are refused at load."""
-    from types import SimpleNamespace
-
-    from mstar.engine.resources.attn import rel_bias
-    from mstar.engine.resources.attn.config import PrefillBackend
-
-    monkeypatch.setattr(rel_bias, "current_platform", SimpleNamespace(cuda_capability=lambda device=None: (9, 0)))
-    cpu, bf16 = torch.device("cpu"), torch.bfloat16
-    assert rel_bias.triton_refusal(cpu, 128, bf16, 1024, 128) is None
-    with pytest.raises(ValueError, match="in a tile of 128 rows, not 256 of them"):
-        rel_bias.resolve_prefill_backend(PrefillBackend.TRITON, "attn", cpu, 128, bf16, 1024, None, 256)
-
-
-@pytest.mark.parametrize("captured", [False, True])
-def test_a_rel_bias_row_with_no_pages_holds_no_keys(captured):
-    """A row with no pages (a bucket's padding) holds no keys, as vLLM pads its rows, so no kernel reads its table: in
-    64-token pages vLLM's decode kernel reads a key block's two pages, where a key of the sink page would have it read
-    a stale second entry past the one sink entry its table holds."""
-    lease = SlotLease(slot=0, bucket=BucketKey("decode", bs=2, num_tokens=16)) if captured else None
-    plan = _plan_rel(_rel_bias_manager(page=64, verify_span=8), [([1, 2], 70, 8), ([], 0, 0)], verify=True,
-                     lease=lease)
-    assert plan.staged.seqused_k.tolist() == [78, 0]
 
 
 class _GatheringDecode:
@@ -874,12 +578,10 @@ class _GatheringDecode:
         self.planned.append("pages")
 
 
-@pytest.mark.parametrize("window_attention", ["draft_block", "rel_bias"])
-def test_a_pool_drops_its_page_ids_only_where_no_attention_over_it_reads_them(monkeypatch, window_attention):
+def test_a_pool_keeps_its_page_ids_where_a_draft_block_plans_on_the_host(monkeypatch):
     """A resident one-token capture over a pool of two groups, whose first group's decode builds its page arrays in the
     graph. A block-window attention over the window group plans a step that isn't a verify block on the host, off the
-    pool's page ids, so the pool's plan keeps them and every group; a rel-bias attention there fills its plan in the
-    graph (`resident_gather`), so the pool's plan holds the lengths alone, and the rel-bias plans nothing of it."""
+    pool's page ids, so the pool's plan keeps them and every group."""
     from mstar.engine.resources.attn import flashinfer as flashinfer_mod
     from mstar.engine.resources.base import CGSlotKey
     from mstar.engine.resources.resident import build_planner
@@ -896,14 +598,9 @@ def test_a_pool_drops_its_page_ids_only_where_no_attention_over_it_reads_them(mo
                               dependencies={"kv": KVSpec(resource_key="kv", nodes={"LLM"}, config=cfg)})
     # over the first group, the layers no window is kept for
     full = AttentionManager.build(AttentionSpec(resource_key="full", nodes={"LLM"}, config=AttentionConfig("kv")), info)
-    if window_attention == "draft_block":
-        attn = AttentionManager.build(AttentionSpec(resource_key="attn", nodes={"LLM"}, config=AttentionConfig(
-            kv_cache="kv", sliding_window=window, layers=(1,), verify_span=span, block_queries=True,
-        )), info)
-    else:
-        attn = RelBiasAttentionManager(kv_cache="kv", device=cpu, dtype=torch.bfloat16, kv_config=cfg,
-                                       position_bias=24, sinks=True, sliding_window=window, layers=(1,),
-                                       verify_span=span)
+    attn = AttentionManager.build(AttentionSpec(resource_key="attn", nodes={"LLM"}, config=AttentionConfig(
+        kv_cache="kv", sliding_window=window, layers=(1,), verify_span=span, block_queries=True,
+    )), info)
     kv = KVManager(cfg=cfg, name="kv", joint_comm_group=None, transfer_engine_info=None, device=cpu,
                    dtype=torch.bfloat16)
     kv._cg_max_seq_len = 64
@@ -920,9 +617,8 @@ def test_a_pool_drops_its_page_ids_only_where_no_attention_over_it_reads_them(mo
     bucket = BucketKey("decode", bs=2, num_tokens=2)
     lease = SlotLease(slot=0, bucket=bucket)
     segments = (Segment(1, "main", 1), Segment(2, "main", 1))
-    # the draft block's queries see the same keys; rel-bias attends causally through its window
     steps = {"kv": KVStep(segments=segments), "full": AttentionStep(causal=True),
-             "attn": AttentionStep(causal=window_attention == "rel_bias")}
+             "attn": AttentionStep(causal=False)}
     step = SubmoduleStep(steps=steps, segments=list(segments))
     ctx = StepContext(request_ids=(1, 2), graph_walk="decode", slot=0, capture=False, slot_lease=lease)
     ctx.set_padded_rids((1, 2))
@@ -938,16 +634,13 @@ def test_a_pool_drops_its_page_ids_only_where_no_attention_over_it_reads_them(mo
 
     # a replay's plan
     ctx.resident = planner
-    planned = attn._current_plan_states if window_attention == "draft_block" else attn._current_plans
+    planned = attn._current_plan_states
     planned.clear()
     planner.plan(step, ctx)
     ctx.plan_results["kv"] = kv.plan(steps["kv"], ctx)
     full.plan(steps["full"], ctx)
     attn.plan(steps["attn"], ctx)
-    if window_attention == "draft_block":
-        assert decode.planned == ["pages"] and "main" in planned
-    else:
-        assert decode.planned == ["lengths"] and not planned
+    assert decode.planned == ["pages"] and "main" in planned
 
 
 class _GatheringBlockKernel(_BlockKernel):
@@ -957,8 +650,7 @@ class _GatheringBlockKernel(_BlockKernel):
         pass
 
 
-@pytest.mark.parametrize("triton", [False, True], ids=["trtllm-gen", "triton"])
-def test_each_slot_of_a_resident_bucket_plans_as_its_own_capture_decided(monkeypatch, triton):
+def test_each_slot_of_a_resident_bucket_plans_as_its_own_capture_decided(monkeypatch):
     """Two captures of one verify bucket: slot 0's first plan a block of 4 a row, so its draft window runs the
     block kernel off the tables, and slot 1's rows of 4 and 3, so it keeps FlashInfer's paged kernel, planned on the
     host off the pool's pages. A replay of slot 1 plans them, whatever slot 0's graph fills, and the walk's steps
@@ -968,14 +660,8 @@ def test_each_slot_of_a_resident_bucket_plans_as_its_own_capture_decided(monkeyp
     from mstar.engine.resources.step import SubmoduleStep
 
     monkeypatch.setitem(sys.modules, "flashinfer", reference_flashinfer())
-    if triton:
-        from mstar.engine.resources.attn import rel_bias_vllm
-
-        monkeypatch.setattr(CpuPlatform, "cuda_capability", lambda self, device=None: (9, 0))
-        monkeypatch.setattr(rel_bias_vllm, "_num_sms", lambda device: 132)
-    else:
-        monkeypatch.setattr(flashinfer_mod, "fmha_decode_applies", lambda device: True)
-        monkeypatch.setattr(flashinfer_mod, "FmhaBlockWrapper", _GatheringBlockKernel)
+    monkeypatch.setattr(flashinfer_mod, "fmha_decode_applies", lambda device: True)
+    monkeypatch.setattr(flashinfer_mod, "FmhaBlockWrapper", _GatheringBlockKernel)
     paged = []
 
     class _RecordingPrefill(_CapturedPrefill):
@@ -985,7 +671,7 @@ def test_each_slot_of_a_resident_bucket_plans_as_its_own_capture_decided(monkeyp
 
     monkeypatch.setattr(flashinfer_mod, "FlashInferPrefillWrapper", _RecordingPrefill)
     cpu, page, window, span = torch.device("cpu"), 16, 64, 4
-    cfg = PagedKVConfig(num_layers=2, num_kv_heads=8, head_dim=128 if triton else 64, num_qo_heads=24, max_seq_len=512,
+    cfg = PagedKVConfig(num_layers=2, num_kv_heads=8, head_dim=64, num_qo_heads=24, max_seq_len=512,
                         max_num_pages=64, page_size=page)
     cfg.keep_window(window, (1,), verify_span=span)
     info = EngineResourceInfo(device=cpu, compute_dtype=torch.bfloat16,

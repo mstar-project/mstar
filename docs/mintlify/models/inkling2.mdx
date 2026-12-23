@@ -92,7 +92,9 @@ print(text.decode())
 
 `POST /v1/chat/completions` renders each message in its role as Thinking Machines' reference renderer does: `system`, `developer` (as `system`, its `tools` declared after the request's), `user`, `assistant` with its `reasoning_content` and `tool_calls`, and `tool`; another role gets a 400. `continue_final_message: true` leaves a final assistant message of text alone open for the reply to continue. Message text is always text: a special token spelled inside it is not a special token. The reply splits into `reasoning_content`, `content` and `tool_calls` (`finish_reason: "tool_calls"`), as vLLM's and SGLang's Inkling parsers split it: a thinking block is reasoning, a text block, a tool error or a call written as text is content, and a JSON call is a call, under the name the model gives it.
 
-- `tools` (function tools) and `tool_choice`: `auto` (the default), `none` (only tools declared in developer messages stay in the prompt, and the server suppresses all generated tool calls), `required`, or a named function, the only tool the prompt then declares. `required`, a named function and `parallel_tool_calls: false` add the reference's instruction to the prompt (`Call at least one of the provided functions in your next response.` and the like). No grammar holds the reply to it, as on vLLM: a reply without a call comes back as text with `finish_reason` `stop`, a named function may get a call to another function, passed on as written, and `required` may get several calls. `parallel_tool_calls: false` ends the reply at its first call, and so does a named function, so a second call drops.
+- `tools` (function tools) and `tool_choice`: `auto` (the default), `none` (only tools declared in developer messages stay in the prompt, and the server suppresses all generated tool calls), `required`, or a named function, the only tool the prompt then declares. `required`, a named function and `parallel_tool_calls: false` add the reference's instruction to the prompt (`Call at least one of the provided functions in your next response.` and the like). `parallel_tool_calls: false` ends the reply at its first call, and so does a named function, so a second call drops.
+- **Forced calls.** A named function, and `required` when `tools` holds one tool, always get that call. The prompt ends with the opening of the call, so the model does not reason first, and nothing constrains the arguments. A named function's call ends the reply. After a call that `required` forces, the model may go on with reasoning, text or more calls, unless `parallel_tool_calls` is `false`.
+- `required` over several tools leaves the choice to the model, which may reason first. No grammar holds the reply to a call, as on vLLM, so a reply without one comes back as text with `finish_reason` `stop`, and a reply may hold several.
 - A call's `arguments` stream as the model writes them. A reply cut off inside a call keeps it as far as it got, with `finish_reason` `length`. A call is read from its head, `{"name":...,"args":`, as past calls render; vLLM's parser, which reads the payload whole, also takes a call with no `args` (as `{}`) or with `args` first.
 - `stop` takes up to 4 strings of up to 256 characters, matched on the answer only, not the reasoning or a call's arguments.
 - `reasoning_effort` works flat in the body or under `chat_template_kwargs`.
@@ -168,7 +170,7 @@ From the root of a source checkout, use the repository config.
 mstar serve inkling2_mini --config configs/inkling2_mini_dspark.yaml
 ```
 
-Each decode step drafts 7 tokens, the checkpoint's `block_size` minus one, and the target checks them in one forward pass. The drafter samples its drafts at the request's temperature, and the target keeps each one with probability min(1, p/q), so the reply has the distribution it has without drafts, at any temperature. At temperature 0 the reply is the one decoding without drafts gives, up to BF16 rounding that changes with the batch.
+Each decode step drafts 7 tokens, the checkpoint's `block_size` minus one, and the target checks them in one forward pass. The drafter samples its drafts at the request's temperature, and the target keeps each one with probability min(1, p/q), so apart from rounding the reply has the distribution it has without drafts, at any temperature. BF16 rounding changes with the number of tokens in a step, so it changes with the load, with or without drafts. It can shift the distribution of sampled replies, and change a reply at temperature 0 where two tokens are nearly tied.
 
 `model_kwargs.draft` takes two keys, and refuses any other:
 
@@ -177,7 +179,7 @@ Each decode step drafts 7 tokens, the checkpoint's `block_size` minus one, and t
 | `method` | `dspark` | `dspark`. |
 | `mode` | `auto` | When the engine plans each verify step. `asynchronous` plans it while the last step runs, and the server refuses to start where it can't. `synchronous` plans it after the last step is done. `auto` plans it while the last step runs where it can, and after it elsewhere. |
 
-The draft count is not a setting. With drafting enabled, a `repetition_penalty` other than 1 is refused (as on other drafting models), and a config that drafts can't turn on logprobs (`enable_logprobs`), since a verify step reports none.
+The draft count is not a setting. With drafting enabled, a `repetition_penalty` other than 1 is refused (as on other drafting models), and a config that drafts can't turn on logprobs (`enable_logprobs`), since a verify step reports none. A request for more than one token gets 15 fewer tokens of room under the context, or 7 fewer under `mode: synchronous`, because a verify step writes its drafts past the end of the reply.
 
 ## Limits {#limits}
 

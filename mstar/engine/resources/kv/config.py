@@ -1276,6 +1276,9 @@ class StreamLayout:
         for span in self.spans:
             # One step writes a span that opens a step and every span after it that doesn't, of one walk.
             if span.opens_step:
+                if end and not start:
+                    # every step past the first can follow the growth
+                    end += self._grown(caps)
                 start, chunk = end, (max_chunk_tokens or {}).get(span.walk)
             if span.scratch:
                 # past what its step wrote before it, all of it live only in a step that writes it whole: a chunked

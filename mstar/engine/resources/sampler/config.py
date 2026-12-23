@@ -115,7 +115,7 @@ class SamplerSpec(NodeResourceSpec):
     # per node, so every rank moves a row's offsets by the same stride.
     verify_draft_tokens: int = 0
     # A verifying sampler's lean twin serves steps whose rows filter nothing, greedy or not, rather than steps whose
-    # rows all sample greedily (`Sampler.unfiltered_lean`).
+    # rows all sample greedily. A model sets it in `Model.kernel_settings`, under the sampler's name.
     unfiltered_lean: bool = False
 
     def apply_yaml_overrides(

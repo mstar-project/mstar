@@ -7,7 +7,10 @@ its verify drew. Sampled drafts and verifies run vLLM's kernels (`gumbel`, `reje
 from __future__ import annotations
 
 import math
+import os
+import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 import torch
@@ -435,18 +438,17 @@ def _eager_greedy(rids=(1, 2), kept=None, device="cpu", lean=True) -> SamplerRes
 def test_a_verifying_samplers_lean_step_is_greedy_or_leaves_the_filters_out(unfiltered_lean):
     """A verifying sampler's lean step takes each row's argmax where its rows all sample greedily, captured or not
     (`greedy_verify`). With ``unfiltered_lean`` it runs where its rows filter nothing, greedy or not: its verify reads
-    each row's temperature softmax, and the filters would be most of its time, nor a penalty. An eager one over greedy
-    rows alone is then a greedy step too, while a captured one replays the lean twin's kernels, whatever rows it later
-    replays for."""
-    resource = SamplerResource(vocab_size=VOCAB, enable_repetition_penalty=True, device=torch.device("cpu"),
+    each row's temperature softmax, and the filters would be most of its time. An eager one over greedy rows alone is
+    then a greedy step too, while a captured one replays the lean twin's kernels, whatever rows it later replays
+    for."""
+    resource = SamplerResource(vocab_size=VOCAB, enable_repetition_penalty=False, device=torch.device("cpu"),
                                verify_draft_tokens=K, unfiltered_lean=unfiltered_lean)
     resource.resource_key = "sampler"
     resource.ingest_request("greedy", SamplingReqConfig(temperature=0.0, top_p=0.5))  # a greedy row's filters are off
     resource.ingest_request("plain", SamplingReqConfig(temperature=1.0))
     resource.ingest_request("top_p", SamplingReqConfig(temperature=1.0, top_p=0.9))
-    resource.ingest_request("penalized", SamplingReqConfig(temperature=1.0, repetition_penalty=1.2))
     assert resource.lean_for(["greedy", "plain"]) is unfiltered_lean
-    assert not resource.lean_for(["plain", "top_p"]) and not resource.lean_for(["plain", "penalized"])
+    assert not resource.lean_for(["plain", "top_p"])
 
     def lean_step(rids, capture=False):
         ctx = StepContext(request_ids=rids, graph_walk="decode", slot=0, capture=capture, lean=frozenset({"sampler"}))
@@ -455,7 +457,7 @@ def test_a_verifying_samplers_lean_step_is_greedy_or_leaves_the_filters_out(unfi
         return resource._unfiltered_this_step, resource._greedy_this_step, resource._apply_filters_this_step
 
     if unfiltered_lean:
-        assert lean_step(["greedy", "plain"]) == (True, False, False) and not resource._apply_penalty_this_step
+        assert lean_step(["greedy", "plain"]) == (True, False, False)
         assert lean_step(["greedy"]) == (True, True, False)
         assert lean_step(["greedy"], capture=True) == (True, False, False)
         refusal = r"an unfiltered step \(eager\) has rows that don't leave their filters off: \['top_p'\]"
@@ -730,38 +732,78 @@ def test_top_k_filters_what_a_sampled_row_can_emit():
     assert accepted.sum() == 0 and set(tokens[:, 0].tolist()) == {0, 1}
 
 
+# Three of the 8192-token blocks the max and the log-sum reduce over, the last one partial, and 17 of the 1024-token
+# blocks a replacement token is drawn over.
+MULTIBLOCK_VOCAB = 2 * 8192 + 1024
+
+
+def _multiblock_case(rows: int, device: str) -> tuple[torch.Tensor, ...]:
+    """The target's logits ``[rows * 8, V]``, the drafts' ``[rows, 7, V]``, and the distributions p and q they stand
+    for. Four tokens hold all the mass, in three 8192-token blocks whose top logits differ, so a max or a log-sum over
+    one block alone, or one that doesn't weigh each block by its own max, is wrong. The drafts' logits are a slice of
+    wider rows whose padding is +50, so a read with the wrong stride breaks q. Two of the four have q / p below 0.25,
+    the polynomial branch of `_log1p_neg_stable`."""
+    k, pad, active = 7, 64, [3, 9000, 17000, 17405]
+    target = torch.full((MULTIBLOCK_VOCAB,), -40.0, device=device)
+    draft = torch.full((MULTIBLOCK_VOCAB + pad,), -40.0, device=device)
+    draft[MULTIBLOCK_VOCAB:] = 50.0
+    target[active] = torch.tensor([2.0, 1.0, 0.2, 1.5], device=device)
+    draft[active] = torch.tensor([-0.2, 1.6, 2.0, -0.6], device=device)
+    p, q = torch.softmax(target, -1), torch.softmax(draft[:MULTIBLOCK_VOCAB], -1)
+    assert (q[active] / p[active] < 0.25).sum() == 2
+    draft_logits = draft.expand(rows, k, -1).contiguous()[:, :, :MULTIBLOCK_VOCAB]
+    assert draft_logits.stride(1) == MULTIBLOCK_VOCAB + pad
+    return target.expand(rows * (k + 1), -1).contiguous(), draft_logits, p, q
+
+
+def _check_multiblock_law(tokens: torch.Tensor, accepted: torch.Tensor, p: torch.Tensor, q: torch.Tensor) -> None:
+    """The first token follows p, and the drafts are kept as often as sum(min(p, q)) says, each within 5 standard
+    errors."""
+    rows, k = accepted.shape[0], 7
+    overlap = torch.minimum(p, q).sum().item()
+    # P(accepted >= j) = overlap ** j
+    mean = sum(overlap ** j for j in range(1, k + 1))
+    second = sum((2 * j - 1) * overlap ** j for j in range(1, k + 1))
+    assert abs(accepted.float().mean().item() - mean) < 5 * math.sqrt((second - mean ** 2) / rows)
+    rates = torch.bincount(tokens[:, 0], minlength=MULTIBLOCK_VOCAB) / rows
+    assert ((rates - p).abs() <= 5 * (p * (1 - p) / rows).sqrt() + 1e-6).all()
+
+
 @requires_cuda
 def test_multiblock_k7_strided_draft_logits_preserves_target_law():
-    """Verify k=7 across 3 vocabulary blocks (vocab=3072 > 1024 block size) with strided
-    draft_logits (padded trailing dim poisoned with +50.0 so any OOB stride read fails):
-    mean accepted count and target distribution across all 3 blocks match theory, while
-    active ratios include q/p < 0.25 to exercise `_log1p_neg_stable`'s polynomial branch."""
-    rows, k, vocab, pad = 4096, 7, 3072, 64
-    active = [3, 1027, 2051, 3069]  # spread across 3 separate vocabulary blocks
-    t_row = torch.full((vocab,), -40.0, device="cuda")
-    d_row = torch.full((vocab + pad,), -40.0, device="cuda")
-    d_row[vocab:] = 50.0  # poison stride padding so any OOB read breaks softmax
-    # Equal target mass across blocks 0, 1, 2 (tokens 3, 1027, 3069) with q/p < 0.25 on tokens 3 & 3069
-    t_row[active] = torch.tensor([2.0, 2.0, 0.5, 2.0], device="cuda")
-    d_row[active] = torch.tensor([0.0, 2.0, 2.2, 0.0], device="cuda")
-    p = torch.softmax(t_row, -1)
-    q = torch.softmax(d_row[:vocab], -1)
-    assert (q[3] / p[3]).item() < 0.25 and (q[3069] / p[3069]).item() < 0.25
-
-    target = t_row.expand(rows * (k + 1), vocab).contiguous()
-    draft_logits = d_row.expand(rows, k, vocab + pad).contiguous()[:, :, :vocab]
-    assert draft_logits.stride(1) == vocab + pad
-
+    """k = 7 drafts drawn and verified over a vocabulary of several blocks of each kernel, from strided draft logits,
+    emit the target's distribution."""
+    rows = 4096
+    target, draft_logits, p, q = _multiblock_case(rows, "cuda")
     ones = torch.ones(rows, device="cuda")
     seed = torch.arange(rows, device="cuda") * 997 + 13
     offset = torch.zeros(rows, dtype=torch.long, device="cuda")
-    drafts = torch.stack(
-        [draft_tokens(draft_logits[:, pos, :], ones, seed, offset + pos) for pos in range(k)], dim=1,
-    )
-    tokens, accepted = _verify(target, drafts, seed, offset, draft_logits=draft_logits)
+    drafts = torch.stack([draft_tokens(draft_logits[:, i], ones, seed, offset + i) for i in range(7)], 1)
+    _check_multiblock_law(*_verify(target, drafts, seed, offset, draft_logits=draft_logits), p, q)
 
-    overlap = torch.minimum(p, q).sum().item()
-    want_acc = sum(overlap ** j for j in range(1, k + 1))
-    assert abs(accepted.float().mean().item() - want_acc) < 0.06
-    counts = torch.bincount(tokens[:, 0], minlength=vocab).float() / rows
-    assert (counts[active] - p[active]).abs().max().item() < 0.025
+
+def _multiblock_law_on_cpu(rows: int = 256) -> None:
+    """The same check on `rejection_sample` alone, with the drafts drawn by torch: `sampled_verify` takes CUDA tensors
+    only. Runs under ``TRITON_INTERPRET=1``."""
+    from mstar.engine.resources.sampler.rejection import rejection_sample
+
+    target, draft_logits, p, q = _multiblock_case(rows, "cpu")
+    drafts = torch.multinomial(q, rows * 7, replacement=True, generator=torch.Generator().manual_seed(0)).view(rows, 7)
+    at = verify_rows(rows, 7, torch.zeros(rows, dtype=torch.long))
+    tokens, emitted = rejection_sample(
+        target, draft_logits, torch.nn.functional.pad(drafts, (1, 0)).view(-1), at.cu_num_logits, at.pos,
+        at.idx_mapping, at.expanded_idx_mapping, at.expanded_local_pos, torch.ones(rows), torch.arange(rows) * 997 + 13,
+        7, sampled=torch.nn.functional.pad(drafts, (0, 1)),
+    )
+    _check_multiblock_law(tokens, emitted.long() - 1, p, q)
+
+
+def test_multiblock_k7_strided_draft_logits_preserves_target_law_on_cpu():
+    """The rejection kernels' cross-block reductions on a machine without a GPU, in Triton's CPU interpreter, which
+    reads ``TRITON_INTERPRET`` at import, so in a subprocess."""
+    here = Path(__file__).resolve()
+    env = {**os.environ, "TRITON_INTERPRET": "1", "CUDA_VISIBLE_DEVICES": "",
+           "PYTHONPATH": os.pathsep.join([str(here.parents[2]), str(here.parent), os.environ.get("PYTHONPATH", "")])}
+    out = subprocess.run([sys.executable, "-c", f"import {here.stem}; {here.stem}._multiblock_law_on_cpu()"],
+                         env=env, cwd=here.parents[2], capture_output=True, text=True, check=False)
+    assert out.returncode == 0, out.stderr

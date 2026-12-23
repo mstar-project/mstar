@@ -8,6 +8,7 @@ import dataclasses
 import sys
 from types import SimpleNamespace
 from typing import NamedTuple
+from unittest.mock import patch
 
 sys.path.insert(0, ".")
 
@@ -19,6 +20,7 @@ from mstar.api_server.data_worker import PreprocessWorkerThread
 from mstar.communication.tensors import LocalTransferEngine
 from mstar.conductor.request_info import CurrentForwardPassInfo
 from mstar.distributed.communication import WorkerParallelGroups
+from mstar.engine.accelerator_graph_runner import AcceleratorGraphRunner
 from mstar.engine.engine import Engine
 from mstar.engine.resources import SamplingReqConfig
 from mstar.engine.resources.kv.config import KVReqConfig
@@ -70,7 +72,7 @@ def _engine(model: Glm5NextModel, prefix_slots: int) -> tuple[Engine, Glm5NextLL
         ),
         model=model,
     )
-    engine.set_chunking_policies(model.chunking_policy_of())
+    engine.configure_chunking(model, deployment)
     greedy = _GreedySampler()
     engine._resources[SAMPLER] = greedy
     engine._submodules["LLM"].resources[SAMPLER] = greedy
@@ -168,9 +170,10 @@ OTHER = "an unrelated prompt that shares nothing with the others."
 B_TEXT = SHARED + " but the second one asks something else."
 
 
-def _warm(long_context: bool) -> tuple[Glm5NextModel, Engine]:
+def _warm(long_context: bool, *, prefill_graphs: bool = False) -> tuple[Glm5NextModel, Engine]:
     """An engine that served a, whose prompt shares SHARED's pages with b's."""
     model = _model(long_context)
+    model.config.prefill_graphs = prefill_graphs
     warm, _ = _engine(model, prefix_slots=4)
     _generate(warm, {"a": _request(model, warm, "a", SHARED + " and then the first request ends here.")})
     warm.remove_request("a")
@@ -226,11 +229,8 @@ def test_the_next_turn_starts_past_the_reply_s_pages():
 
 @_PATHS
 def test_only_a_dsa_prefill_past_a_cached_prefix_leaves_its_captures(long_context):
-    """DSA scores a captured prefill's rows within its bucket, so a prefill with a row past a cached prefix takes a
-    capture key no bucket has. The engine says where the row starts, to the bucket's lookup and to the step alike,
-    though the row fits one step; dense attention reads the cached pages from a capture, and keeps every capture's
-    key."""
-    model, warm = _warm(long_context)
+    """The suffix fits a prefill bucket but its positions exceed it. Only DSA refuses replay."""
+    model, warm = _warm(long_context, prefill_graphs=True)
     b = _request(model, warm, "b", B_TEXT)
     infos = {"b": _info("b", "prefill", 0, 0)}
     batch = _batch(
@@ -243,8 +243,27 @@ def test_only_a_dsa_prefill_past_a_cached_prefix_leaves_its_captures(long_contex
     page = warm._resources[KV_CACHE].config.tokens_per_page
     assert cut.chunk_start == batch.per_request_input_metadata["b"].chunk_start == len(SHARED) // page * page
     assert cut.is_final_chunk and batch.per_request_input_metadata["b"].is_final_chunk
-    sub = warm._submodules["LLM"].submodule
-    key = "eager" if long_context else None
-    # the engine's lookup of the bucket, and the step the submodule declares, agree
-    assert sub.cg_key_info("prefill", infos, batch.per_request_input_metadata) == key
-    assert sub.declare_step("prefill", ["b"], [cut], per_request_info=infos).cg_key_info == key
+    node = warm._submodules["LLM"]
+    sub = node.submodule
+    assert sub.cg_key_info("prefill", infos, batch.per_request_input_metadata) is None
+    assert sub.declare_step("prefill", ["b"], [cut], per_request_info=infos).cg_key_info is None
+
+    # CPU has no graph backend. Register a slot from the real prefill config for the lease lookup.
+    runner = AcceleratorGraphRunner(
+        "LLM", sub, node.resources, warm._runner, torch.device("cpu"), None, node.joint_comm_group,
+        num_slots=1, head_shards=node.head_shards,
+    )
+    spec = next(s for s in runner._get_slot_specs() if s.bucket.graph_walk == "prefill" and s.num_tokens == 128)
+    runner._register_slot(spec, object())
+    node.accelerator_graph_runner = runner
+    assert cut.input_seq_len <= spec.num_tokens < cut.chunk_start + cut.input_seq_len
+    assert runner.select_bucket("prefill", 1, cut.input_seq_len) == spec.bucket
+    if not long_context:
+        assert warm.reserve_replay_slot(batch).bucket == spec.bucket
+        return
+
+    with patch.object(runner, "select_bucket", side_effect=AssertionError("DSA must refuse before bucket selection")):
+        outputs = warm.exec_and_postprocess(batch)
+    assert batch.step_context.slot_lease is None
+    assert batch.admit_error is None and not batch.failed_requests
+    assert outputs.per_rid_outputs["b"]["new_token"][0].numel() == 1

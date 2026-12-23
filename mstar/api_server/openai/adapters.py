@@ -107,6 +107,15 @@ class Transcript:
     unfinished: bool = False
 
 
+def _media_string(part: dict, ptype: str, field: str, needs: str) -> str:
+    """``part[ptype][field]``. A part without one is refused: dropped, the model would answer as if nothing was sent."""
+    ref = part.get(ptype)
+    value = ref.get(field) if isinstance(ref, dict) else None
+    if not value or not isinstance(value, str):
+        raise ValueError(f"{ptype} needs {needs}")
+    return value
+
+
 def flatten_messages(
     messages: list, upload_dir: Path, allow_remote: bool = False
 ) -> tuple[str | None, dict[str, list[str]], list[str], list[PromptPart]]:
@@ -171,21 +180,17 @@ def flatten_messages(
                     if part.get("text"):
                         add_text(part["text"], role)
                 elif ptype in ("image_url", "video_url", "audio_url"):  # video and audio are extensions
-                    raw = part.get(ptype)
-                    ref = {} if raw is None else raw
-                    if not isinstance(ref, dict) or not isinstance(ref.get("url", ""), str):
-                        raise ValueError(f"{ptype} needs a URL string")
-                    url = ref.get("url", "")
-                    if url:
-                        mod, path = media_io.resolve_media_ref(url, upload_dir, allow_remote=allow_remote)
-                        # a MIME that names no modality (application/octet-stream) takes the part's
-                        add_file(mod if mod != "unknown" else ptype.removesuffix("_url"), path)
+                    url = _media_string(part, ptype, "url", "a URL string")
+                    mod, path = media_io.resolve_media_ref(url, upload_dir, allow_remote=allow_remote)
+                    # a MIME that names no modality (application/octet-stream) takes the part's
+                    add_file(mod if mod != "unknown" else ptype.removesuffix("_url"), path)
                 elif ptype == "input_audio":  # OpenAI-native audio input (base64 + format)
-                    ia = part.get("input_audio") or {}
-                    data, fmt = ia.get("data"), ia.get("format", "wav")
-                    if data:
-                        mod, path = media_io.save_base64(data, fmt, "audio", upload_dir)
-                        add_file(mod, path)
+                    data = _media_string(part, ptype, "data", "a base64 data string")
+                    fmt = part[ptype].get("format")
+                    if fmt is not None and not isinstance(fmt, str):
+                        raise ValueError("input_audio's format must be a string")
+                    mod, path = media_io.save_base64(data, "wav" if fmt is None else fmt, "audio", upload_dir)
+                    add_file(mod, path)
     except BaseException:
         # A refused chat is never submitted, so no deferred cleanup covers
         # the attachments saved before the refusal.
@@ -1996,12 +2001,13 @@ class InklingChatAdapter(TextChatAdapter):
 
     ``tool_choice`` is ``"auto"`` (default), ``"none"`` (only developer tools remain, calls are suppressed),
     ``"required"`` or a named function, which the prompt asks for in the reference's words, the named function
-    the only tool it declares. No grammar holds the reply to it, as on vLLM (SGLang can hold it with a
-    structural tag), so a client may get:
+    the only tool it declares.
 
-    - no call: the reply is text, with ``finish_reason: "stop"``;
-    - under a named function, a call to another function, passed on as the model wrote it;
-    - under ``"required"``, several calls, unless ``parallel_tool_calls`` is false.
+    A named function, and ``"required"`` where the request's ``tools`` hold one tool, always get that call: the
+    prompt ends inside it (``forced_call``), as GLM's forced calls open, so no reasoning comes before it.
+    ``"required"`` over several tools is asked for and not held to, as on vLLM (SGLang can hold it with a
+    structural tag), so the reply may be text, with ``finish_reason: "stop"``. A reply under ``"required"`` may
+    go on after its first call, with reasoning, text or more calls, unless ``parallel_tool_calls`` is false.
 
     ``parallel_tool_calls: false`` ends the request at the end of its first call, as does a named function, so a
     second call drops. ``reasoning_effort`` reaches the prompt as on the text chat, top level or in
@@ -2054,15 +2060,17 @@ class InklingChatAdapter(TextChatAdapter):
         single_call = mk.get("parallel_tool_calls") is False or isinstance(mk.get("tool_choice"), dict)
         # Developer messages can declare tools even when the request has no top-level tools.
         calls = mk.get("tool_choice") != "none"
-        return inkling_chat.InklingReplyParser(single_call=single_call, calls=calls)
+        self._tool_fields(mk)
+        return inkling_chat.InklingReplyParser(forced_call=mk.get("forced_call"), single_call=single_call, calls=calls)
 
     def _tool_fields(self, mk: dict) -> None:
         """Refuses tool fields of a shape the prompt can't serve, and leaves in ``mk`` what changes the prompt:
         unless ``tool_choice`` is ``"none"``, the tools, a ``tool_choice`` of ``"required"`` or a named function,
-        and ``parallel_tool_calls: false``. What a choice needs of the tools declared, which a developer message
-        adds to, the prompt checks (`inkling2.prompt`)."""
-        if "reply_prefix" in mk:
-            raise ValueError("reply_prefix is not served")
+        the function whose call it forces (``forced_call``), and ``parallel_tool_calls: false``. What a choice
+        needs of the tools declared, which a developer message adds to, the prompt checks (`inkling2.prompt`)."""
+        for key in ("reply_prefix", "forced_call"):
+            if key in mk:
+                raise ValueError(f"{key} is not served; tool_choice sets what the reply opens with")
         functions, function_call = mk.pop("functions", None), mk.pop("function_call", None)
         if functions not in (None, []) or function_call not in (None, "none", "auto"):
             raise ValueError("functions and function_call are not served; send tools and tool_choice")
@@ -2070,8 +2078,7 @@ class InklingChatAdapter(TextChatAdapter):
         if parallel is not None and not isinstance(parallel, bool):
             raise ValueError(f"parallel_tool_calls must be a boolean, got {parallel!r}")
         tools = mk.pop("tools", None) or None
-        if tools is not None:
-            glm_chat.tool_parameters(tools)
+        names = list(glm_chat.tool_parameters(tools)) if tools is not None else []
         choice = mk.pop("tool_choice", None)
         fn = choice.get("function") if isinstance(choice, dict) and choice.get("type") == "function" else None
         named = isinstance(fn, dict) and isinstance(fn.get("name"), str)
@@ -2084,6 +2091,10 @@ class InklingChatAdapter(TextChatAdapter):
             mk["tools"] = tools
         if choice == "required" or named:
             mk["tool_choice"] = choice
+        if named:
+            mk["forced_call"] = fn["name"]
+        elif choice == "required" and len(names) == 1:
+            mk["forced_call"] = names[0]
         if parallel is False:
             mk["parallel_tool_calls"] = False
 

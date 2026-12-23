@@ -30,7 +30,7 @@ from mstar.communication.tensors import NameToTensorList
 from mstar.distributed.base import ShardingConfig
 from mstar.engine.precision import NodePrecision, apply_precision
 from mstar.engine.resources.spec import CombinedSplit
-from mstar.engine.state import Array, Sampler, SampleSettings
+from mstar.engine.state import Sampler, SampleSettings
 from mstar.graph.base import GraphSection, TensorPointerInfo
 from mstar.model.base import (
     KVLabel,
@@ -65,6 +65,7 @@ from mstar.model.multimodal import (
 from mstar.model.rebuild import RebuildPolicy
 from mstar.model.submodule_base import NodeSubmodule
 from mstar.model.utils import TextOutput, load_generation_defaults
+from mstar.utils.fast_tokenize import encode_ids
 
 # the sampling knobs a request may set
 SAMPLING_KEYS = (
@@ -342,27 +343,20 @@ class MultimodalDecoderModel(Model):
         )}
 
     def get_loop_caps(self, **model_kwargs) -> dict[str, int]:
-        """The final verify block can write ``k`` entries past the reply, and an asynchronous step already in flight
-        another ``k + 1``. Reserve them inside the context unless every verifying pool has room past it.
-        A one-token reply ends at its prompt step and runs no verify step."""
+        """A verify step adds ``k + 1`` entries at positions past what the reply keeps, so a drafting LLM's loop
+        leaves ``k`` past the budget: a request near the context gets ``k`` fewer tokens, and no step reaches past it.
+        A one-token reply ends at its prompt step and runs no verify step. Asynchronous, a step planned before the last
+        one's run is cut can run past the reply's end, ``k + 1`` entries further."""
         caps = super().get_loop_caps(**model_kwargs)
-        if not self._verify_scratch or self.get_max_output_tokens(**model_kwargs) <= 1:
+        if not self.verify_draft_tokens or self.get_max_output_tokens(**model_kwargs) <= 1:
             return caps
         return {loop: cap + self._verify_scratch for loop, cap in caps.items()}
 
-    @functools.cached_property
-    def _verify_past_end(self) -> bool:
-        pools = [
-            a for a in self.declare_state()
-            if isinstance(a, Array) and a.verify_span > 1 and not a.rewritable
-        ]
-        return bool(pools) and all(a.verify_past_end for a in pools)
-
     @property
     def _verify_scratch(self) -> int:
-        """Positions the loop must reserve inside the context for the final verify steps."""
+        """Positions a drafting request's verify steps may write past its reply (`get_loop_caps`)."""
         k = self.verify_draft_tokens
-        if not k or self._verify_past_end:
+        if not k:
             return 0
         return 2 * k + 1 if self.asynchronous else k
 
@@ -416,6 +410,11 @@ class MultimodalDecoderModel(Model):
     # -----------------------------------------------------------------------
     # Intake
     # -----------------------------------------------------------------------
+
+    def warmup_preprocess(self) -> None:
+        """Build the fastokens backend, which can take 2 s, and run its slower first encode. A model whose
+        ``_prompt_ids`` doesn't call `encode_ids` overrides this to do nothing."""
+        encode_ids(self.tokenizer, "warm up")
 
     def _prompt_ids(
         self, parts: list[PromptPart], raw: dict[str, list[torch.Tensor]], **kwargs,
