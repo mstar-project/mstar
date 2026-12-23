@@ -48,6 +48,8 @@ A walk a submodule names in `resident_walks` runs its captured steps off per-req
 
 KV pages and recurrent (GDN/Mamba) state slots are two forms of the same per-request state. A lifecycle feature added to one usually needs its analogue in the other. Forking for a request that branches, offload/reload, what a partially-run (chunked) step leaves behind: when you change one, check the others. Recurrent forking was initially missed when KV forking learned chunked-prefill semantics.
 
+**A pool can be reopened once, between sizing and capture** (`max_num_pages: auto`, `Resource.grow`). What a resource builds over a pool before that has to follow it: keep the tensor objects and move their storage (`KVCache.allocate`), and read the page count where it is used rather than keeping it.
+
 ## Capture buckets
 
 - Batch buckets are geometric (`DEFAULT_CAPTURE_BATCH_SIZES` in `accelerator_graph_config.py`: 1, 2, 4, …, 64), so a replay usually runs wider than the live batch.

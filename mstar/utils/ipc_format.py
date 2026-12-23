@@ -409,6 +409,8 @@ class WorkerGraphsDone(MessageBody):
 @dataclass
 class SetupDone(MessageBody):
     worker_id: str
+    # resource key -> the pages each pool with ``max_num_pages: auto`` grew to on this worker
+    pool_pages: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass

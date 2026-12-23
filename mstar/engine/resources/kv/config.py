@@ -11,7 +11,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum, StrEnum
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, Literal, NamedTuple
 
 import torch
 
@@ -153,6 +153,9 @@ class PagedKVConfig(KVConfig):
     # Pages of ``page_size`` tokens of every layer, or of DEFAULT_PAGE_SIZE tokens where
     # ``page_size`` is None: the pool's bytes, whatever page a window derives (`num_units`)
     max_num_pages: int = 2048
+    # ``max_num_pages: auto``. The pool opens with one full-length sequence's pages, and the engine grows it into
+    # the memory its graph plan leaves (`Engine._grow_pools`).
+    grows_at_boot: bool = field(default=False, init=False, compare=False)
     # As declared; None derives the page (`tokens_per_page`)
     page_size: int | None = None
     layout: KVLayout = KVLayout.NHD
@@ -364,6 +367,11 @@ class PagedKVConfig(KVConfig):
         return size
 
     @property
+    def sequence_units(self) -> int:
+        """Arena pages one sequence of ``max_seq_len`` tokens holds, every group's."""
+        return sum(-(-self.max_seq_len // group.page_size) for group in self.groups)
+
+    @property
     def request_pages(self) -> int:
         """Arena pages requests can hold: all but the sink page the KV manager takes at build."""
         return self.num_units - 1
@@ -393,9 +401,12 @@ class PagedKVConfig(KVConfig):
         # In arena pages. A stream of max_seq_len holds every token of every group, a window's too, since a one-step
         # prefill keeps its whole prompt until it commits. A pool placed by position over a node group's ranks pages
         # its window groups as `placed_groups` does.
+        if self.grows_at_boot:
+            # the conductor asks again with the size the workers reach
+            return None
         per_request = max(
             request.pages(spec.nodes, request.loop_caps or {}, pool) if request is not None
-            else sum(-(-self.max_seq_len // group.page_size) for group in pool.groups)
+            else pool.sequence_units
             for pool in (self, *self._placed(spec, axis_sizes))
         )
         need = 1 + requests * per_request
@@ -433,7 +444,7 @@ class PagedKVConfig(KVConfig):
 
     def apply_yaml_overrides(
         self,
-        max_num_pages: int | None = None,
+        max_num_pages: int | Literal["auto"] | None = None,
         page_size: int | None = None,
         max_seq_len: int | None = None,
         cpu_offload_pages: int | None = None,
@@ -446,6 +457,9 @@ class PagedKVConfig(KVConfig):
         """How much cache this deployment gets, how it is cut up, and its dtype."""
         if dtype is not None:
             self._set_dtype(dtype)
+        if max_num_pages == "auto":
+            # `KVSpec.derive` opens it at one sequence, once the page sizes are known
+            self.grows_at_boot, max_num_pages = True, 1
         for name, value in (
             ("max_num_pages", max_num_pages),
             ("page_size", page_size),
@@ -1056,7 +1070,11 @@ class KVSpec(NodeResourceSpec):
         # the attentions over a pool decide what it keeps, and their module imports this one
         from mstar.engine.resources.attn.config import derive_kv_groups
 
-        return derive_kv_groups(self.resource_key, self.config, specs)
+        problems = derive_kv_groups(self.resource_key, self.config, specs)
+        if isinstance(self.config, PagedKVConfig) and self.config.grows_at_boot:
+            # one sequence and the sink page
+            self.config.max_num_pages = self.config.pages_of(self.config.sequence_units + 1, round_up=True)
+        return problems
 
 
 @dataclass(frozen=True)

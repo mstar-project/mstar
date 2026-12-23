@@ -696,10 +696,7 @@ class KVManager(AttentionResource):
         )
         self._needs_remote_transfer = needs_remote_transfer
 
-        self._arena = new_page_arena(cfg.num_units)
-        # take SINK_PAGE out of circulation; the allocator is FIFO from 0
-        sink = self._arena.acquire(1)
-        assert sink == [SINK_PAGE], f"expected page {SINK_PAGE} first, got {sink}"
+        self._open_arena()
         self._transfer = KVTransferManager(
             transfer_engine_info,
             self.kv_cache,
@@ -862,8 +859,6 @@ class KVManager(AttentionResource):
         # copy-only H2D into those, see `_stage_decode_plan_state`
         self._plan_stager = PinnedStager(torch.long)
         self._cg_max_seq_len = 0
-        # the SINK_PAGE run a plan points its sink rows at
-        self._sink_pages = self._arena.new_stream()
         # FlashInfer's index arrays from page-locked memory (see PinnedIndexRing)
         self._indptr_ring = (
             PinnedIndexRing() if kv_pinned_indptrs() and torch.cuda.is_available() else None
@@ -916,6 +911,48 @@ class KVManager(AttentionResource):
         # The host reservations the live reservation grew, in the order it grew them. Kept, forgotten and purged
         # with `_admit_reserved_pages`.
         self._admit_covers: list[HostCover] = []
+
+    def _open_arena(self) -> None:
+        self._arena = new_page_arena(self.config.num_units)
+        # take SINK_PAGE out of circulation; the allocator is FIFO from 0
+        sink = self._arena.acquire(1)
+        assert sink == [SINK_PAGE], f"expected page {SINK_PAGE} first, got {sink}"
+        # the SINK_PAGE run a plan points its sink rows at
+        self._sink_pages = self._arena.new_stream()
+
+    @property
+    def sequence_bytes(self) -> int:
+        if not self.config.grows_at_boot:
+            return 0
+        held = self.kv_cache.nbytes + sum(planes.nbytes for planes in self.kv_cache.aux.values())
+        return held // self.config.num_units * self.config.sequence_units
+
+    def grow(self, sequences: float) -> None:
+        """Reopen the pool with new storage, at the fewest pages any rank of the instance has room for."""
+        cfg = self.config
+        if not cfg.grows_at_boot:
+            return
+        # `pages_of` rounds down, and the pool opened with a page count rounded up
+        num_pages = max(cfg.max_num_pages, cfg.pages_of(cfg.num_units + int(sequences * cfg.sequence_units)))
+        if self._comm_group is not None:
+            [num_pages] = self._comm_group.agree([num_pages])
+        with self._lock:
+            assert self._arena.num_free == cfg.request_pages, f"KV {self.name}: grown with pages in use"
+            sink_run, trail = len(self._sink_pages), self._arena.trail
+            cfg.max_num_pages = num_pages
+            self.kv_cache.allocate(self._device)
+            self._open_arena()
+            self._arena.trail = trail
+            self._extend_sink_pages(sink_run)
+            # capture rows keep an empty stream per label, which belongs to the old arena
+            for streams in self._streams.values():
+                streams.update({label: self._new_stream() for label in streams})
+            if self._index is not None:
+                self._open_index()
+        logger.info(
+            "KV %s: %d pages, %.2f GiB, or %d sequences of %d tokens", self.name, num_pages,
+            self.kv_cache.nbytes / 2**30, cfg.request_pages // cfg.sequence_units, cfg.max_seq_len,
+        )
 
     @classmethod
     def build(cls, spec: KVSpec, info: EngineResourceInfo):
@@ -1022,6 +1059,9 @@ class KVManager(AttentionResource):
                 keyed.update(named.growth)
             self._keyed_walks[label] = frozenset(keyed)
         self._prefix_root = root
+        self._open_index()
+
+    def _open_index(self) -> None:
         self._index = PrefixIndex(self._arena)
         # every rank counts the evictable set, since the ranks admit each step from the same room
         self._arena.index = self._index

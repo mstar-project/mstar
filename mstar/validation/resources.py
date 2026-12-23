@@ -39,6 +39,7 @@ def check_resources(
         except ValueError as e:
             problems.append(str(e))
     problems += _apply_overrides(specs, config)
+    problems += _pools_without_a_share(specs, config)
     problems += _expert_lora_split_by_ep(specs, config)
     problems += _uncacheable_positions(specs, model)
     problems += _unskippable_resources(specs, model)
@@ -81,6 +82,19 @@ def _apply_overrides(
     # after the overrides, so a page size from the YAML is checked against the pool's window
     for key, message in derive_specs(by_key):
         yield f"resources.{key}: {message}"
+
+
+def _pools_without_a_share(specs: Sequence[NodeResourceSpec], config: Mapping[str, Any]) -> Iterator[str]:
+    """A KV pool sized at boot (``max_num_pages: auto``) with no share of the GPU to size it within."""
+    if config.get("gpu_memory_fraction") is not None:
+        return
+    for spec in specs:
+        if isinstance(spec, KVSpec) and isinstance(spec.config, PagedKVConfig) and spec.config.grows_at_boot:
+            yield (
+                f"resources.{spec.resource_key}: max_num_pages: auto needs gpu_memory_fraction, the share of its GPU a "
+                "worker may hold after boot. What requests take past that, such as decoded images and the tensors "
+                "passed between nodes, has to fit in the rest"
+            )
 
 
 def _expert_lora_split_by_ep(specs: Sequence[NodeResourceSpec], config: Mapping[str, Any]) -> Iterator[str]:

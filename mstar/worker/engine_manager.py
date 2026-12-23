@@ -550,13 +550,15 @@ class EngineManager:
             inline_streams=inline_streams,
         )
 
-    def warmup_all(self) -> None:
-        """CUDA graph capture, for the whole forward and any piecewise region."""
+    def warmup_all(self) -> dict[str, int]:
+        """CUDA graph capture, for the whole forward and any piecewise region. Returns the pages of
+        each KV pool that sized itself on the way, by resource key."""
         with torch.no_grad():
             self.engine.warmup()
         # warmup ran side-stream work beside graph replays; start serving from
         # a clean scheduling state (see reset_device_scheduling)
         reset_device_scheduling(self.engine._device)
+        return self.engine.grown_pools()
 
     def get_engine(self, node_name: str) -> Engine:
         del node_name  # one engine serves every node

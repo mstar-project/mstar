@@ -25,6 +25,7 @@ if TYPE_CHECKING:
     )
     from mstar.engine.resources.attn.workspace import Workspaces
     from mstar.engine.resources.context_parallel import ContextParallel
+    from mstar.engine.resources.kv.config import PagedKVConfig
     from mstar.engine.resources.kv.transfer import TransferEngineInfo
     from mstar.model.submodule_base import NodeInputs
 
@@ -292,6 +293,15 @@ class Resource(ResidentHooks, ABC):
         """Device memory this resource keeps free for tensors it holds none of at load, which the capture plan
         leaves out of what it gives graphs."""
         return 0
+
+    @property
+    def sequence_bytes(self) -> int:
+        """Device memory one more full-length sequence takes here, for a resource sized at boot. 0 for any other."""
+        return 0
+
+    def grow(self, sequences: float) -> None:
+        """Make room for ``sequences`` more full-length sequences. Called once, before any graph is captured and
+        while no request holds state."""
 
     # this resource's key among the engine's resources, set by `build_resource`
     resource_key: str | None = None
@@ -803,6 +813,15 @@ class AttentionResource(Resource):
     # seal is too: a workspace grows at a plan that overflows it, which past capture would
     # free memory a graph reads.
     _workspaces: Workspaces | None = None
+    # config of the paged pool it attends over, where there is one
+    _kv_config: "PagedKVConfig | None" = None
+
+    @property
+    def sequence_bytes(self) -> int:
+        if self._workspaces is None or self._kv_config is None or not self._kv_config.grows_at_boot:
+            return 0
+        # a row can name every page of the pool, an int32 each
+        return 4 * self._workspaces.page_list_rows * self._kv_config.sequence_units
 
     @property
     def default_label(self) -> str:

@@ -198,7 +198,8 @@ class Qwen3ASRModel(MultimodalDecoderModel):
         if not isinstance(cap, int) or isinstance(cap, bool) or cap < 1:
             raise ValueError(f"{config_path}: set max_concurrent_requests to a positive int")
         pages = (config.get("resources") or {}).get("kv_cache", {}).get("max_num_pages", self.KV_PAGES)
-        if cap > pages:
+        # the conductor checks an `auto` pool once it has its size
+        if pages != "auto" and cap > pages:
             raise ValueError(
                 f"{config_path}: max_concurrent_requests={cap} but kv_cache.max_num_pages={pages}, "
                 "every admitted request needs at least one page"

@@ -1369,6 +1369,7 @@ class Engine:
         # every bucket sized before any is captured, so one plan weighs them all
         # against the largest eager step on the device
         plan = self._plan_captures(ag_runners, piecewise)
+        self._grow_pools(plan)
         for resource in self._resources.values():
             resource.seal_capture_buffers()
 
@@ -1524,6 +1525,30 @@ class Engine:
                     plan.predicted[pool] / 2**20, plan.outside[pool] / 2**20,
                 )
         return plan
+
+    def _grow_pools(self, plan: CapturePlan | None) -> None:
+        """Give the resources sized at boot what ``plan`` leaves beside the graphs and the largest eager step. Each
+        takes the same number of full-length sequences, since a request holds one in every pool it uses."""
+        need = {key: size for key, resource in self._resources.items() if (size := resource.sequence_bytes)}
+        if not need:
+            return
+        sized = plan.sized if plan is not None else ()
+        for key in need:
+            nodes = sorted(self._resource_nodes[key])
+            if not any(node in sized or f"{node} piecewise" in sized for node in nodes):
+                raise RuntimeError(
+                    f"resources.{key}: max_num_pages: auto leaves room for the largest step, and boot measured no step "
+                    f"of {nodes}. It measures only steps it can capture, on CUDA or ROCm. Give the pool a page count"
+                )
+        for resource in self._resources.values():
+            resource.grow(plan.room / sum(need.values()))
+        torch.cuda.empty_cache()
+
+    def grown_pools(self) -> dict[str, int]:
+        """The page count of each pool that sized itself at boot, by resource key."""
+        return {
+            kv.key: kv.cache.config.max_num_pages for kv in self.paged_kv_caches() if kv.cache.config.grows_at_boot
+        }
 
     @contextmanager
     def _capture_into(self, plan: CapturePlan | None, pool: str) -> Iterator[set | None]:
