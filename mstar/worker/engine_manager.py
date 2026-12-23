@@ -331,6 +331,7 @@ def _side_lane_keys(
         if on_chain:
             raise refuse(f"it also runs {on_chain} on the chain, whose graphs would share its capture "
                          "stream and pool with the side walks' and could run beside them")
+        # its runs would also share scratch with the chain's (`attn.workspace.Workspaces`)
         held = sorted(spec.resource_key for spec in specs if name in spec.nodes)
         if held:
             raise refuse(f"it holds resources {held}, and the lane neither admits nor plans a step ahead")

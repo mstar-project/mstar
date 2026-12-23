@@ -42,6 +42,8 @@ HEADS, HEAD_DIM = 2, 64
 class _NativeWrapper:
     """FlashInfer's ragged wrapper as far as a plan goes."""
 
+    _backend = "fa3"
+
     def __init__(self, *args, **kwargs):
         pass
 
@@ -78,7 +80,7 @@ def _subclasses(cls):
 
 
 def _ragged_config() -> RaggedAttentionConfig:
-    return RaggedAttentionConfig(num_qo_heads=HEADS, num_kv_heads=HEADS, head_dim=HEAD_DIM, workspace_mb=1)
+    return RaggedAttentionConfig(num_qo_heads=HEADS, num_kv_heads=HEADS, head_dim=HEAD_DIM)
 
 
 def _ctx(rids, slot: int = 0, lease: SlotLease | None = None, is_preplan: bool = False, **kwargs) -> StepContext:

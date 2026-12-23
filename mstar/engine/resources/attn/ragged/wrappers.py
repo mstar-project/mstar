@@ -406,6 +406,11 @@ class _FlashInferRaggedPrefillBase(_RaggedPrefillBase):
             sm_scale=self.sm_scale,
             q_data_type=self.q_data_type,
         )
+        if self.attn_wrapper._backend == "cudnn":
+            # A plan doesn't report cuDNN's scratch: 260 bytes a segment and 768 more (cuDNN 9.29), for the
+            # graph FlashInfer builds, which has room for 4096 segments or the next power of two.
+            segments = max(4096, 1 << (cu.numel() - 2).bit_length())
+            self._workspace.reserve(260 * segments + 768)
 
     def _pad_head_dim(self, t: torch.Tensor) -> torch.Tensor:
         if t.shape[-1] == self.padded_head_dim:

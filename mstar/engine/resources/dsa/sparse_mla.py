@@ -12,7 +12,7 @@ from typing import NamedTuple
 
 import torch
 
-from mstar.engine.resources.attn.workspace import Workspace, WorkspacePool
+from mstar.engine.resources.attn.workspace import Workspace, Workspaces
 from mstar.utils.h2d import PinnedStager
 
 # FlashInfer's kernel over one-token pages faults past ~16k rows, so an eager plan attends in
@@ -149,7 +149,7 @@ class EagerSparsePlans:
     last copy (an event recorded after it), not for the stream; after the first plans nothing
     is allocated or freed under a copy in flight."""
 
-    def __init__(self, workspaces: WorkspacePool):
+    def __init__(self, workspaces: Workspaces):
         self._workspaces = workspaces
         # per set: (wrapper, index buffer) per chunk of MAX_ROWS rows
         self._sets: tuple[list, list] = ([], [])
@@ -164,7 +164,7 @@ class EagerSparsePlans:
         turn, self._turn = self._turn, 1 - self._turn
         if self._planned[turn] is not None:
             self._planned[turn].synchronize()
-        workspace = self._workspaces.get("eager")  # allocated at the first eager plan
+        workspace = self._workspaces.eager
         device = workspace.tensor.device
         wrappers = self._sets[turn]
         lens = _lens(lens, width)

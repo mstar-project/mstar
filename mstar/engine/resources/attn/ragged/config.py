@@ -113,13 +113,6 @@ class RaggedAttentionConfig:
     # resolved dtype is used.
     dtype: torch.dtype | None = None
 
-    # Where each label's FlashInfer workspace starts, per slot; None takes
-    # MSTAR_WORKSPACE_BUFFER_MB, which a declared size wins over. A floor: a plan that
-    # asks for more grows it. FA3 plans don't use it; FA2 spends it on split-KV
-    # partials, which a captured plan sizes from its bucket's tokens and segment
-    # ceiling, so a resource with many labels can declare less.
-    workspace_mb: int | None = None
-
     def __post_init__(self):
         if self.sm_scale is None:
             self.sm_scale = self.head_dim ** -0.5

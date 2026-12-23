@@ -14,7 +14,7 @@ import numpy as np
 import torch
 
 from mstar.engine.resources.attn.config import AttentionSpec, AttnBackend, SpExchange, VerifyBackend
-from mstar.engine.resources.attn.workspace import WorkspacePool
+from mstar.engine.resources.attn.workspace import Workspace, Workspaces
 from mstar.engine.resources.attn.wrappers import (
     FlashInferDecodeWrapper,
     FlashInferPrefillWrapper,
@@ -665,7 +665,7 @@ class PlacedAttention(AttentionManager):
 
     def __init__(self, kv_cache: str, device: torch.device, dtype: torch.dtype, kv_config: KVConfig):
         self._kv_cache_name, self._device, self._dtype, self._kv_config = kv_cache, device, dtype, kv_config
-        self._workspaces = WorkspacePool(device, owner=kv_cache)
+        self._workspaces = Workspaces(device, owner=kv_cache)
         # label to the wrapper it attends on, this step's and a step planned ahead's
         self._current_plan_states: dict = {}
         self._preplan_states: dict = {}
@@ -711,16 +711,10 @@ class PlacedAttention(AttentionManager):
         return OneSlotPages(self.paged_kernel(workspace, False, kwargs, captured.queries), self._dtype, captured)
 
     def _context_parallel_wrapper(
-        self, label: str, slot: int, decode: bool, kwargs: dict, max_total_tokens: int | None = None,
+        self, workspace: Workspace, decode: bool, kwargs: dict, max_total_tokens: int | None = None,
     ):
         """The ``ContextParallelWrapper`` a step attends a placed pool on: the context's kernel and,
-        for a step that isn't one token a row, its own tokens'.
-
-        Both take the label's workspace although both are planned for the one step: a FlashInfer
-        wrapper keeps its plan in an int workspace of its own, and uses this one only for the
-        split-KV partials of a ``run``, which it merges within that ``run``; the two run one after
-        the other on one stream."""
-        workspace = self._workspaces.get(label, slot)
+        for a step that isn't one token a row, its own tokens'."""
         context = self.paged_kernel(workspace, decode, kwargs, max_total_tokens)
         if not isinstance(context, PagedKernel):
             raise ValueError(f"attention over a placed pool takes a PagedKernel, not a {type(context).__name__}")

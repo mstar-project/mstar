@@ -61,7 +61,7 @@ def test_padded_head_dim_rejects_oversized():
     ],
 )
 def test_accelerator_graph_flag_adapts_to_flashinfer_api(monkeypatch, wrapper_type, native_name, options):
-    native = Mock(return_value=SimpleNamespace(plan=Mock()))
+    native = Mock(return_value=SimpleNamespace(plan=Mock(), _backend="fa3"))
     monkeypatch.setitem(sys.modules, "flashinfer", SimpleNamespace(**{native_name: native}))
     wrapper = wrapper_type(
         workspace_buffer=Workspace(torch.empty(8, dtype=torch.uint8), "test"),
@@ -115,8 +115,7 @@ def test_mixed_wrapper_builds_both_halves_in_graph_mode(monkeypatch, tensor_core
         BatchPrefillWithPagedKVCacheWrapper=prefill,
     ))
     mixed = FlashInferMixedWrapper(
-        decode_workspace=Workspace(torch.empty(8, dtype=torch.uint8), "test"),
-        prefill_workspace=Workspace(torch.empty(8, dtype=torch.uint8), "test"),
+        workspace_buffer=Workspace(torch.empty(8, dtype=torch.uint8), "test"),
         num_qo_heads=2, num_kv_heads=2, head_dim=64, page_size=16,
         batch_size=8, max_total_tokens=64, max_num_pages=32, max_prefill_rows=2,
         device=torch.device("cpu"), use_tensor_cores=tensor_cores,

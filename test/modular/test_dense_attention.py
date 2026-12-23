@@ -11,6 +11,7 @@ only part that needs a GPU.
 from __future__ import annotations
 
 import sys
+from types import SimpleNamespace
 
 sys.path.insert(0, ".")
 
@@ -270,7 +271,7 @@ class TestBackendSelection:
     def _build_on_cuda(self, monkeypatch, fa3_reason, flashinfer_reason, flashinfer_backend="auto"):
         """Build a dense spec for a CUDA device with FA3's and FlashInfer's
         availability forced; nothing runs, so this passes on CPU."""
-        monkeypatch.setattr(dense_module, "workspace_bytes", lambda: 1024)
+        monkeypatch.setattr(dense_module, "Workspaces", lambda *args, **kwargs: SimpleNamespace(eager=None))
         monkeypatch.setattr(DenseAttentionManager, "_check_flashinfer_backend", lambda self: None)
         monkeypatch.setattr(dense_module, "_fa3_unavailable_reason", lambda device=None: fa3_reason)
         monkeypatch.setattr(
@@ -377,9 +378,7 @@ class TestFlashInferBackendCheck:
     def test_the_check_runs_when_the_manager_is_built_on_cuda(self, monkeypatch):
         calls = []
         monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-        monkeypatch.setattr(dense_module, "workspace_bytes", lambda: 0)
-        monkeypatch.setattr(dense_module.torch, "empty", lambda *a, **k: None)
-
+        monkeypatch.setattr(dense_module, "Workspaces", lambda *args, **kwargs: SimpleNamespace(eager=None))
 
         def check(manager):
             calls.append(manager)

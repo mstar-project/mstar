@@ -3,7 +3,7 @@ kpe 64) and GLM-5.3's NoPE ones (kpe 0)."""
 import pytest
 import torch
 
-from mstar.engine.resources.attn.workspace import WorkspacePool
+from mstar.engine.resources.attn.workspace import Workspaces
 from mstar.engine.resources.dsa import sparse_mla
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
@@ -24,8 +24,8 @@ def _case(rows, kpe, seed):
     return latent, lens, slots.to(DEV), q_nope, q_pe
 
 
-def _workspaces() -> WorkspacePool:
-    return WorkspacePool(DEV, size_mb=128, owner="dsa")
+def _workspaces() -> Workspaces:
+    return Workspaces(DEV, owner="dsa")
 
 
 def _reference(latent, lens, slots, q_nope, q_pe, scale):
@@ -53,7 +53,7 @@ def test_graph_plan_replays_each_steps_lengths(kpe):
     rows, scale = 5, 192 ** -0.5
     latent, _, _, _, _ = _case(rows, kpe, seed=2)
     workspaces = _workspaces()
-    plan = sparse_mla.SparseGraphPlan(rows, WIDTH, workspaces.get("decode", 0))
+    plan = sparse_mla.SparseGraphPlan(rows, WIDTH, workspaces.graph)
     q_nope = torch.zeros(rows, HEADS, CKV, dtype=torch.bfloat16, device=DEV)
     q_pe = torch.zeros(rows, HEADS, kpe, dtype=torch.bfloat16, device=DEV)
     slots = torch.zeros(rows, WIDTH, dtype=torch.int32, device=DEV)

@@ -8,7 +8,6 @@ import functools
 import itertools
 import logging
 import math
-import os
 import sys
 import types
 from dataclasses import dataclass, replace
@@ -624,7 +623,6 @@ def _over_ranks(rank, world, backend, store, over_sp, rows, captured=False, padd
     and the sink. ``causal`` is the step's. With ``split`` (the shard's ``exchange``, SP placement),
     the step runs through a sequence shard instead (``_split_step``), whose ring hops pair up rank
     by rank rather than match."""
-    os.environ["MSTAR_WORKSPACE_BUFFER_MB"] = "64" if backend == "nccl" else "1"
     dist.init_process_group(backend, init_method=f"file://{store}", rank=rank, world_size=world)
     torch.set_num_threads(1)
     cuda = backend == "nccl"
@@ -886,7 +884,6 @@ def test_a_ring_plans_each_partners_first_query_apart_where_it_sees_no_key_here(
     """A fresh prompt's first tokens sit before some ranks' first keys: each such query plans as
     a one-query row over a sink slot, so no causal row holds more queries than keys (which
     FlashInfer refuses), and a partner holding none of a row plans none of it."""
-    monkeypatch.setenv("MSTAR_WORKSPACE_BUFFER_MB", "1")
     monkeypatch.setitem(sys.modules, "flashinfer", reference_flashinfer())
     plans = []
     paged = sys.modules["flashinfer"].BatchPrefillWithPagedKVCacheWrapper.plan
@@ -960,32 +957,48 @@ class _OneSlotPrefill(PagedKernel):
 def test_placed_attention_refuses_a_kernel_outside_its_contract(monkeypatch):
     """A backend's kernels are checked when they are built, not when a step first runs them."""
     monkeypatch.setitem(sys.modules, "flashinfer", reference_flashinfer())
-    monkeypatch.setenv("MSTAR_WORKSPACE_BUFFER_MB", "1")
     joint = JointGroups(tp_group=_group(0, P), sp_group=CommGroup.trivial(), instance=_group(0, P))
     attn, _ = _cp_attention(joint, CPU, torch.float32)
     kwargs = dict(attn._wrapper_kv_kwargs)
     good = attn.paged_kernel
     monkeypatch.setattr(attn, "paged_kernel", lambda *args: types.SimpleNamespace())
     with pytest.raises(ValueError, match="PagedKernel"):
-        attn._context_parallel_wrapper("main", 0, False, kwargs)
+        attn._context_parallel_wrapper(attn._workspaces.eager, False, kwargs)
     monkeypatch.setattr(attn, "paged_kernel", good)
     for wrong in (types.SimpleNamespace(), None):
         monkeypatch.setattr(attn, "own_tokens_kernel", lambda *args, wrong=wrong: wrong)
         with pytest.raises(ValueError, match="OwnTokensKernel"):
-            attn._context_parallel_wrapper("main", 0, False, kwargs)
+            attn._context_parallel_wrapper(attn._workspaces.eager, False, kwargs)
     # a kernel for whole rows alone, where SP's zigzag share would plan other rows on it
     joint = JointGroups(tp_group=CommGroup.trivial(), sp_group=_group(0, P), instance=_group(0, P))
     attn, _ = _cp_attention(joint, CPU, torch.float32)
     whole_only = type("WholeOnly", (_GatheredKeys,), {"whole_rows_only": True})
     monkeypatch.setattr(attn, "own_tokens_kernel", lambda *args: whole_only())
     with pytest.raises(ValueError, match="whole rows"):
-        attn._context_parallel_wrapper("main", 0, False, dict(attn._wrapper_kv_kwargs))
+        attn._context_parallel_wrapper(attn._workspaces.eager, False, dict(attn._wrapper_kv_kwargs))
     # a kernel that says it is sized for other than the capture it was built for, or for none
     other = zigzag_capture(P, 1, 8)
     for built, says in ((16, None), (16, other), (None, other)):
         monkeypatch.setattr(attn, "own_tokens_kernel", lambda *args, says=says: _GatheredKeys(says))
         with pytest.raises(ValueError, match="says it is sized for"):
-            attn._context_parallel_wrapper("main", 0, False, dict(attn._wrapper_kv_kwargs, batch_size=2), built)
+            attn._context_parallel_wrapper(
+                attn._workspaces.eager, False, dict(attn._wrapper_kv_kwargs, batch_size=2), built,
+            )
+
+
+def test_a_placed_attentions_graphs_and_its_steps_without_one_plan_on_their_own_workspaces(monkeypatch):
+    """A step without a graph can need more than the graphs' buffer holds, which can't grow."""
+    monkeypatch.setitem(sys.modules, "flashinfer", reference_flashinfer())
+    joint = JointGroups(tp_group=CommGroup.trivial(), sp_group=_group(0, P), instance=_group(0, P))
+    attn, _ = _cp_attention(joint, CPU, torch.float32)
+    built, paged = [], attn.paged_kernel
+    monkeypatch.setattr(attn, "paged_kernel", lambda ws, *args: built.append(ws) or paged(ws, *args))
+    attn._cg_wrapper(SlotLease(slot=0, bucket=BucketKey("prefill", bs=1, num_tokens=16)), "main", 1, False)
+    assert built and set(built) == {attn._workspaces.graph}
+    built.clear()
+    attn._eager_wrapper("main", False, slot=0)
+    attn._ring_wrapper("main", slot=0)
+    assert built and set(built) == {attn._workspaces.eager}
 
 
 class _GatheredKeys(OwnTokensKernel):
@@ -1079,7 +1092,6 @@ def _layer_over_ranks(rank, world, store, split=None):
     from mstar.model.qwen3_5.components.language_model import Qwen3_5Attention, RopeCache
     from mstar.model.qwen3_5.config import ATTN
 
-    os.environ["MSTAR_WORKSPACE_BUFFER_MB"] = "1"
     dist.init_process_group("gloo", init_method=f"file://{store}", rank=rank, world_size=world)
     torch.set_num_threads(1)
     sys.modules["flashinfer"] = reference_flashinfer()
@@ -1675,7 +1687,6 @@ def test_a_captured_buckets_padding_merges_to_0_and_reaches_no_real_row(monkeypa
     padding's keys are whatever the model's layers left in those rows, NaN included, and the kernel
     reads keys past each row's end (FA3), so the part plans the real rows alone and zeroes every key
     past them, the padding rows' included."""
-    monkeypatch.setenv("MSTAR_WORKSPACE_BUFFER_MB", "1")
     monkeypatch.setitem(sys.modules, "flashinfer", reference_flashinfer())
     # the captured context wrapper stages its plan through a CUDA event; this needs only the own part
     context = _IdleContext()
@@ -1699,7 +1710,6 @@ def test_a_captured_buckets_padding_merges_to_0_and_reaches_no_real_row(monkeypa
 def test_a_captured_step_exchanges_with_no_stored_context(monkeypatch):
     """A graph replays the collectives of its capture whatever a later step stores, so a captured
     step of no stored context, as a capture step usually is, can't skip them."""
-    monkeypatch.setenv("MSTAR_WORKSPACE_BUFFER_MB", "1")
     monkeypatch.setitem(sys.modules, "flashinfer", reference_flashinfer())
     # the captured context wrapper stages its plan through a CUDA event; this needs only its partial
 
@@ -1760,7 +1770,6 @@ def test_a_dropped_preplan_leaves_its_own_token_wrappers_nothing_to_skip(monkeyp
     """A ragged own-token wrapper skips a plan whose layout it already holds. A dropped pre-plan's
     staging went on the plan stream, which the step planned instead never waits on, so that step
     plans its own tokens again."""
-    monkeypatch.setenv("MSTAR_WORKSPACE_BUFFER_MB", "1")
     fi = reference_flashinfer()
     plans = []
     ragged_plan = fi.BatchPrefillWithRaggedKVCacheWrapper.plan
@@ -1791,7 +1800,6 @@ def test_a_dropped_preplan_leaves_its_own_token_wrappers_nothing_to_skip(monkeyp
 def test_a_placed_pool_plans_on_fa2_for_auto_from_sm100(monkeypatch):
     """From SM100 FlashInfer's auto can send short rows to cuDNN, whose lse the merge isn't known
     to read right."""
-    monkeypatch.setenv("MSTAR_WORKSPACE_BUFFER_MB", "1")
     monkeypatch.setattr(fi_mod, "current_platform", types.SimpleNamespace(cuda_capability=lambda device=None: (10, 0)))
     joint = JointGroups(tp_group=_group(0, P), sp_group=CommGroup.trivial(), instance=_group(0, P))
     attn, _ = _cp_attention(joint, CPU, torch.float32)
@@ -1812,7 +1820,6 @@ def test_a_placed_pool_plans_on_fa2_for_auto_from_sm100(monkeypatch):
 def test_fa2_over_an_sp_placed_pool(monkeypatch, caplog, over_sp, capability, backend, outcome):
     """One SP-placed server hung in an fa2 prefill, cause unknown: a warning wherever an SP-placed
     pool prefills on fa2, and a TP-placed pool doesn't care."""
-    monkeypatch.setenv("MSTAR_WORKSPACE_BUFFER_MB", "1")
     # an NVIDIA GPU of this capability (AUTO asks the platform whether it is ROCm)
     platform = types.SimpleNamespace(cuda_capability=lambda device=None: capability, is_rocm=lambda: False)
     monkeypatch.setattr(fi_mod, "current_platform", platform)
@@ -1837,7 +1844,6 @@ def test_fa2_over_an_sp_placed_pool_holds_for_a_windows_layers(
     """A window's layers are whole on every partner, so not placed, but they prefill in the SP-placed
     node's lockstep steps: the same rule as the placed layers, naming the attention to change. A
     TP-placed pool's window doesn't care."""
-    monkeypatch.setenv("MSTAR_WORKSPACE_BUFFER_MB", "1")
     # an NVIDIA GPU of this capability (AUTO asks the platform whether it is ROCm)
     platform = types.SimpleNamespace(cuda_capability=lambda device=None: capability, is_rocm=lambda: False)
     monkeypatch.setattr(fi_mod, "current_platform", platform)
@@ -1873,7 +1879,6 @@ def test_fa2_over_an_sp_placed_pool_holds_for_a_windows_layers(
 def test_a_placed_pools_own_tokens_attend_at_the_contexts_sm_scale(over_sp, monkeypatch):
     """The two parts merge by log-sum-exp, so a declared ``sm_scale`` must reach both: TP's whole
     rows on the ragged prefill, SP's zigzag share on one-slot pages."""
-    monkeypatch.setenv("MSTAR_WORKSPACE_BUFFER_MB", "1")
     monkeypatch.setitem(sys.modules, "flashinfer", reference_flashinfer())
     if over_sp:
         joint = JointGroups(tp_group=CommGroup.trivial(), sp_group=_group(0, P), instance=_group(0, P))
@@ -1889,7 +1894,6 @@ def test_a_placed_pools_own_tokens_attend_at_the_contexts_sm_scale(over_sp, monk
 def test_tp_placed_decode_runs_on_tensor_cores_whatever_decode_tensor_cores_says(monkeypatch):
     """A rank attends every partner's query heads over one KV head, a GQA group FlashInfer's
     CUDA-core decode has no kernel for unless it is one of a few sizes."""
-    monkeypatch.setenv("MSTAR_WORKSPACE_BUFFER_MB", "1")
     monkeypatch.setitem(sys.modules, "flashinfer", reference_flashinfer())
     joint = JointGroups(tp_group=_group(0, P), sp_group=CommGroup.trivial(), instance=_group(0, P))
     attn, _ = _cp_attention(joint, CPU, torch.float32, decode_tensor_cores=False)

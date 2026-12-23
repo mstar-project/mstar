@@ -388,7 +388,7 @@ def share_slot_rotations(submodules: Iterable[SubmoduleManagement]) -> None:
     """Give nodes that share a resource one slot rotation.
 
     Resources key buffers by slot (`KVManager._static_plan_state`, FlashInfer's
-    workspaces), and pre-plan writes the next step's slot while the current
+    wrappers), and pre-plan writes the next step's slot while the current
     step's graph reads its own. Two nodes rotating apart can land on one slot,
     and the pre-plan then overwrites what the running graph is reading.
     """

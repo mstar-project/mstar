@@ -1,9 +1,9 @@
 """FlashInfer's workspaces: the scratch a plan reserves its split-KV partials in."""
 
 import logging
-import os
 import re
 from collections.abc import Callable
+from functools import cached_property
 
 import torch
 
@@ -39,28 +39,28 @@ class Workspace:
     """One FlashInfer float workspace, which wrappers plan against through `plan`.
 
     What a plan needs depends on its rows, segments and heads and on the GPU's SM count, and
-    under a graph it is the same for every plan of a wrapper. So a workspace starts at its
-    floor and a plan that overflows it grows it. ``tensor`` keeps its identity across that, so
-    every wrapper on it moves too and the key holds one buffer, as large as the largest plan
-    made on it.
+    under a graph it is the same for every plan of a wrapper. So a workspace starts small and
+    a plan that overflows it grows it. ``tensor`` keeps its identity across that, so every
+    wrapper on it moves too, to one buffer as large as the largest plan made on it.
 
     A captured graph records the buffer's address, so once `seal`ed it can't grow, and a plan
-    that doesn't fit raises what it asked for and which setting would have made room.
-    ``floor`` names that setting.
+    that doesn't fit raises what it asked for.
     """
 
-    __slots__ = ("tensor", "name", "sealed", "floor")
+    __slots__ = ("tensor", "name", "sealed")
 
-    def __init__(
-        self, tensor: torch.Tensor, name: str, sealed: bool = False, floor: str = "MSTAR_WORKSPACE_BUFFER_MB",
-    ):
+    def __init__(self, tensor: torch.Tensor, name: str):
         self.tensor = tensor
         self.name = name
-        self.sealed = sealed
-        self.floor = floor
+        self.sealed = False
 
     def seal(self) -> None:
         self.sealed = True
+
+    def reserve(self, size: int) -> None:
+        """Hold at least ``size`` bytes, for a kernel whose plan doesn't report its scratch."""
+        if size > self.tensor.numel():
+            self._grow(size)
 
     def plan(self, plan: Callable, *args, **kwargs):
         """``plan(*args, **kwargs)``. One that runs short of room grows this workspace to the
@@ -78,89 +78,61 @@ class Workspace:
                 short_of.append(f"{allocation} ({size} bytes)")
                 if len(short_of) == _PLANS:
                     why = f"{_PLANS} plans ran short, of {', '.join(short_of)}"
-                    raise RuntimeError(self._short(asked, why) + self._floor_hint(asked)) from exc
+                    raise RuntimeError(self._short(asked, why)) from exc
                 self._grow(asked, exc)
 
-    def _grow(self, asked: int, cause: RuntimeError) -> None:
+    def _grow(self, asked: int, cause: RuntimeError | None = None) -> None:
         have = self.tensor.numel()
         if self.sealed:
-            why = "it can't grow once a captured graph can hold its address"
-            raise RuntimeError(self._short(asked, why) + self._floor_hint(asked)) from cause
+            why = ("a captured graph can hold its address, so it can't grow. Boot plans every bucket before it "
+                   "captures any, and none asked for this much")
+            raise RuntimeError(self._short(asked, why)) from cause
         size = -(-asked // _MIB) * _MIB
         device = self.tensor.device
-        if device.type == "cuda":
-            # any kernel still reading it is done before its memory goes back to the allocator
-            torch.cuda.synchronize(device)
-        # the old buffer goes first, which leaves room on a GPU that fits one but not both
-        self.tensor.data = self.tensor.new_empty(0)
+        # allocated before the old buffer goes, so the plans made on that one stay valid if this fails
         try:
-            self.tensor.data = torch.empty(size, dtype=torch.uint8, device=device)
+            grown = torch.empty(size, dtype=torch.uint8, device=device)
         except torch.cuda.OutOfMemoryError as oom:
-            why = f"the GPU has no room to grow it: {oom}"
-            try:
-                # back to what it held, which every plan made on it so far fitted
-                self.tensor.data = torch.empty(have, dtype=torch.uint8, device=device)
-            except torch.cuda.OutOfMemoryError:
-                why += f"; nor to take back the {have} bytes it held"
-            raise RuntimeError(self._short(asked, why)) from cause
+            raise RuntimeError(self._short(asked, f"the GPU has no room to grow it: {oom}")) from cause
+        if device.type == "cuda":
+            # any kernel still reading the old buffer is done before its memory goes back to the allocator
+            torch.cuda.synchronize(device)
+        self.tensor.data = grown
         logger.info(
-            "FlashInfer workspace %s: %d -> %d MiB, a plan asked for %d bytes",
+            "FlashInfer workspace %s: %d -> %d MiB, to hold %d bytes",
             self.name, have // _MIB, size // _MIB, asked,
         )
 
     def _short(self, asked: int, why: str) -> str:
         return (
-            f"FlashInfer workspace {self.name}: a plan asks for {asked} bytes ({-(-asked // _MIB)} MiB) "
-            f"and it holds {self.tensor.numel()} bytes; {why}"
+            f"FlashInfer workspace {self.name} needs {asked} bytes ({-(-asked // _MIB)} MiB) "
+            f"and holds {self.tensor.numel()} bytes; {why}"
         )
 
-    def _floor_hint(self, asked: int) -> str:
-        return f". It starts at {self.floor}: set that to at least {-(-asked // _MIB)}."
 
+class Workspaces:
+    """A resource's two workspaces: ``graph`` for the wrappers graphs are captured over, and
+    ``eager`` for the rest, which starts on ``graph``'s buffer and takes its own when it grows.
 
-def workspace_bytes(declared_mb: int | None = None) -> int:
-    """The floor of one FlashInfer workspace: what its resource declares, else
-    ``MSTAR_WORKSPACE_BUFFER_MB`` (default 512)."""
-    if declared_mb is not None:
-        return declared_mb * _MIB
-    return int(os.environ.get("MSTAR_WORKSPACE_BUFFER_MB", "512")) * _MIB
-
-
-class WorkspacePool:
-    """FlashInfer workspaces, one per (plan label, cg slot).
-
-    Persistent: a wrapper is planned against the buffer it was built with, so these outlive
-    any single step. ``owner`` names the resource in what a workspace reports.
+    Each serves every label, slot and bucket. A plan only computes offsets into it, a
+    ``run`` leaves nothing in it for the next, and a resource's runs follow each other on one
+    stream.
     """
 
-    def __init__(self, device: torch.device, size_mb: int | None = None, owner: str = "attention"):
+    def __init__(self, device: torch.device, owner: str = "attention"):
         self._device = device
         self._owner = owner
-        self._size = workspace_bytes(size_mb)
-        self._floor = "MSTAR_WORKSPACE_BUFFER_MB" if size_mb is None else f"the workspace_mb {owner} declares"
-        self._workspaces: dict[str, Workspace] = {}
-        self._sealed = False
 
-    def get(self, label: str, cg_slot: int | None = None) -> Workspace:
-        key = label if cg_slot is None else f"{label}_{cg_slot}"
-        workspace = self._workspaces.get(key)
-        if workspace is None:
-            # Past the seal a key's first wrapper may still be captured, and a growth for a
-            # second one on the key would free what that graph reads: so it starts sealed.
-            workspace = self._workspaces[key] = Workspace(
-                torch.empty(self._size, dtype=torch.uint8, device=self._device), f"{self._owner}/{key}",
-                sealed=self._sealed, floor=self._floor,
-            )
-        return workspace
+    @cached_property
+    def graph(self) -> Workspace:
+        return Workspace(torch.empty(_MIB, dtype=torch.uint8, device=self._device), f"{self._owner}/graph")
+
+    @cached_property
+    def eager(self) -> Workspace:
+        # a tensor of its own over `graph`'s buffer, so that growing it leaves `graph` in place
+        return Workspace(self.graph.tensor.data, f"{self._owner}/eager")
 
     def seal(self) -> None:
-        """The workspaces here keep their addresses from now on, for the graphs about to be
-        captured over them, and so does any made later."""
-        self._sealed = True
-        for workspace in self._workspaces.values():
-            workspace.seal()
-        if self._workspaces:
-            logger.info(
-                "FlashInfer workspaces of %s: %d, %d MiB in all", self._owner, len(self._workspaces),
-                sum(workspace.tensor.numel() for workspace in self._workspaces.values()) // _MIB,
-            )
+        """Fix ``graph`` at its address, for the graphs about to be captured over it."""
+        self.graph.seal()
+        logger.info("FlashInfer workspace of %s: %d MiB", self._owner, self.graph.tensor.numel() // _MIB)

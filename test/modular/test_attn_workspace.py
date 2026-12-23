@@ -1,4 +1,4 @@
-"""A FlashInfer workspace grows to what a plan asks for, until a graph can hold its address.
+"""A resource's FlashInfer workspace grows to what a plan asks for, until a graph can hold its address.
 
 The planner stands in for FlashInfer's: it takes its allocations off the buffer it was handed
 and reports a short one in the words of AlignedAllocator. The GPU tests at the bottom run the
@@ -13,10 +13,20 @@ import pytest
 import torch
 
 from mstar.engine import engine as engine_mod
+from mstar.engine.resources.attn import block_causal as block_causal_mod
+from mstar.engine.resources.attn import cross as cross_mod
 from mstar.engine.resources.attn import flashinfer as flashinfer_mod
+from mstar.engine.resources.attn import flashinfer_mla as mla_mod
 from mstar.engine.resources.attn import workspace as workspace_mod
 from mstar.engine.resources.attn import wrappers as wrappers_mod
-from mstar.engine.resources.attn.config import AttentionStep
+from mstar.engine.resources.attn.block_causal import FlashInferBlockCausalManager
+from mstar.engine.resources.attn.config import (
+    AttentionConfig,
+    AttentionSpec,
+    AttentionStep,
+    CrossAttentionConfig,
+    CrossAttentionSpec,
+)
 from mstar.engine.resources.attn.cross import FlashInferCrossManager
 from mstar.engine.resources.attn.flashinfer import FlashInferManager
 from mstar.engine.resources.attn.flashinfer_mla import FlashInferMLAManager, FlashInferMLAWrapper
@@ -31,14 +41,14 @@ from mstar.engine.resources.attn.ragged.wrappers import (
     FlashInferRaggedCrossPrefillWrapper,
     FlashInferRaggedPrefillWrapper,
 )
-from mstar.engine.resources.attn.workspace import Workspace, WorkspacePool, workspace_bytes
+from mstar.engine.resources.attn.workspace import Workspace, Workspaces
 from mstar.engine.resources.attn.wrappers import (
     FlashInferDecodeWrapper,
     FlashInferMixedWrapper,
     FlashInferPrefillWrapper,
 )
 from mstar.engine.resources.base import AttentionResource
-from mstar.engine.resources.kv.config import PagedKVConfig
+from mstar.engine.resources.kv.config import KVLayout, PagedKVConfig
 from mstar.engine.resources.step import BucketKey, Segment, SlotLease, StepContext
 from mstar.testing_utils.engine import make_engine, make_mgmt
 from mstar.testing_utils.resource import StubResource
@@ -76,7 +86,7 @@ class _Planner:
 
 
 def test_a_plan_grows_the_workspace_to_what_it_asked_for():
-    workspace = WorkspacePool(CPU, size_mb=1).get("main", 0)
+    workspace = Workspaces(CPU).graph
     planner = _Planner(workspace.tensor, 5 * MIB + 4096)
     workspace.plan(planner.plan)
     # the first allocation, to the MiB, leaves room for the second
@@ -91,116 +101,76 @@ def test_a_plan_grows_the_workspace_to_what_it_asked_for():
     (64, ("holistic_partial_o", "holistic_partial_lse")),
 ], ids=["prefill", "decode-head-dim-16", "holistic"])
 def test_a_plan_that_overflows_twice_fits_on_its_third(caplog, head_dim, names):
-    workspace = WorkspacePool(CPU, size_mb=1).get("main", 0)
+    workspace = Workspaces(CPU).graph
     # a partial output of whole MiB, so growing by it leaves nothing for its log-sum-exp
     planner = _Planner(workspace.tensor, 5 * MIB, head_dim, names)
     with caplog.at_level("INFO", logger=workspace_mod.logger.name):
         workspace.plan(planner.plan)
     assert planner.plans == 3
     assert workspace.tensor.numel() == 6 * MIB
-    assert f"1 -> 5 MiB, a plan asked for {5 * MIB} bytes" in caplog.text
-    assert f"5 -> 6 MiB, a plan asked for {5 * MIB + 5 * MIB // head_dim} bytes" in caplog.text
+    assert f"1 -> 5 MiB, to hold {5 * MIB} bytes" in caplog.text
+    assert f"5 -> 6 MiB, to hold {5 * MIB + 5 * MIB // head_dim} bytes" in caplog.text
 
 
 def test_a_plan_that_fits_changes_nothing():
-    workspace = WorkspacePool(CPU, size_mb=4).get("main", 0)
+    workspace = Workspaces(CPU).graph
     before = workspace.tensor.data_ptr()
-    planner = _Planner(workspace.tensor, 3 * MIB)
+    planner = _Planner(workspace.tensor, MIB // 2)
     workspace.plan(planner.plan)
     assert planner.plans == 1
-    assert workspace.tensor.numel() == 4 * MIB
+    assert workspace.tensor.numel() == MIB
     assert workspace.tensor.data_ptr() == before
 
 
 def test_a_plan_short_only_of_its_second_allocation_grows_too():
-    workspace = WorkspacePool(CPU, size_mb=1).get("main", 0)
+    workspace = Workspaces(CPU).graph
     planner = _Planner(workspace.tensor, MIB)
     workspace.plan(planner.plan)
     assert planner.plans == 2
     assert workspace.tensor.numel() == 2 * MIB
 
 
-def test_every_wrapper_on_a_key_moves_with_it():
-    pool = WorkspacePool(CPU, size_mb=1)
-    small, large = _Planner(pool.get("main", 0).tensor, MIB // 2), _Planner(pool.get("main", 0).tensor, 8 * MIB)
-    pool.get("main", 0).plan(small.plan)
-    pool.get("main", 0).plan(large.plan)
-    # one buffer for the key, which the wrapper planned first sees as well
-    assert small.tensor is large.tensor is pool.get("main", 0).tensor
-    assert small.tensor.numel() >= 8 * MIB
-    assert list(pool._workspaces) == ["main_0"]
+def test_a_reservation_grows_the_workspace_and_a_smaller_one_leaves_it():
+    workspace = Workspaces(CPU).graph
+    workspace.reserve(3 * MIB + 1)
+    assert workspace.tensor.numel() == 4 * MIB
+    workspace.reserve(MIB)
+    assert workspace.tensor.numel() == 4 * MIB, "a smaller reservation leaves it as it is"
 
 
-def test_each_key_grows_on_its_own():
-    pool = WorkspacePool(CPU, size_mb=1)
-    grown = pool.get("video", 0)
-    grown.plan(_Planner(grown.tensor, 8 * MIB).plan)
-    assert pool.get("video", 1).tensor.numel() == MIB
-    assert pool.get("audio", 0).tensor.numel() == MIB
-
-
-def test_a_declared_workspace_mb_wins_over_the_env_var(monkeypatch):
-    monkeypatch.delenv("MSTAR_WORKSPACE_BUFFER_MB", raising=False)
-    assert workspace_bytes() == 512 * MIB
-    monkeypatch.setenv("MSTAR_WORKSPACE_BUFFER_MB", "3")
-    assert workspace_bytes() == 3 * MIB
-    from_env = WorkspacePool(CPU).get("main")
-    declared = WorkspacePool(CPU, size_mb=2).get("main")
-    assert from_env.tensor.numel() == 3 * MIB
-    # the env var is the default for a resource that declares nothing, smaller or larger
-    assert declared.tensor.numel() == 2 * MIB
-    assert WorkspacePool(CPU, size_mb=5).get("main").tensor.numel() == 5 * MIB
-    from_env.plan(_Planner(from_env.tensor, MIB).plan)
-    assert from_env.tensor.numel() == 3 * MIB
-    # and neither is a cap: a plan grows a declared workspace as it does any other
-    declared.plan(_Planner(declared.tensor, 7 * MIB).plan)
-    assert declared.tensor.numel() >= 7 * MIB
-
-
-@pytest.mark.parametrize("size_mb, knob", [
-    (None, "It starts at MSTAR_WORKSPACE_BUFFER_MB: set that to at least 6."),
-    (1, "It starts at the workspace_mb dit_attn declares: set that to at least 6."),
-])
-def test_a_sealed_workspace_keeps_its_address_and_names_the_bytes_and_the_knob(monkeypatch, size_mb, knob):
-    monkeypatch.setenv("MSTAR_WORKSPACE_BUFFER_MB", "1")
-    pool = WorkspacePool(CPU, size_mb=size_mb, owner="dit_attn")
-    workspace = pool.get("main", 1)
-    before = workspace.tensor.data_ptr()
-    pool.seal()
-    planner = _Planner(workspace.tensor, 5 * MIB + 4096)
+def test_a_sealed_workspace_keeps_its_address_and_names_the_bytes(caplog):
+    workspaces = Workspaces(CPU, owner="dit_attn")
+    before = workspaces.graph.tensor.data_ptr()
+    with caplog.at_level("INFO", logger=workspace_mod.logger.name):
+        workspaces.seal()
+    assert "FlashInfer workspace of dit_attn: 1 MiB" in caplog.text
+    planner = _Planner(workspaces.graph.tensor, 5 * MIB + 4096)
     with pytest.raises(RuntimeError) as err:
-        workspace.plan(planner.plan)
-    assert workspace.tensor.data_ptr() == before and workspace.tensor.numel() == MIB
-    # what a plan asked for, in bytes; which workspace; which setting; how far to raise it
+        workspaces.graph.plan(planner.plan)
     assert str(err.value) == (
-        f"FlashInfer workspace dit_attn/main_1: a plan asks for {5 * MIB + 4096} bytes (6 MiB) and it holds "
-        f"{MIB} bytes; it can't grow once a captured graph can hold its address. {knob}"
+        f"FlashInfer workspace dit_attn/graph needs {5 * MIB + 4096} bytes (6 MiB) and holds "
+        f"{MIB} bytes; a captured graph can hold its address, so it can't grow. Boot plans every bucket before "
+        "it captures any, and none asked for this much"
     )
     assert planner.plans == 1
+    assert workspaces.graph.tensor.data_ptr() == before, "a captured graph reads this address"
 
 
-def test_the_seal_says_what_a_pool_holds(caplog):
-    pool = WorkspacePool(CPU, size_mb=1, owner="dit_attn")
-    pool.get("main", 0), pool.get("main", 1)
-    with caplog.at_level("INFO", logger=workspace_mod.logger.name):
-        pool.seal()
-    assert "FlashInfer workspaces of dit_attn: 2, 2 MiB" in caplog.text
-
-
-def test_a_workspace_made_after_the_seal_is_born_sealed():
-    """A wrapper made past the seal may still be captured over its key, so no later plan on
-    that key may move it."""
-    pool = WorkspacePool(CPU, size_mb=1)
-    pool.seal()
-    workspace = pool.get("eager", 0)
-    assert workspace.sealed
-    with pytest.raises(RuntimeError, match="captured graph can hold its address"):
-        workspace.plan(_Planner(workspace.tensor, 5 * MIB).plan)
-    assert workspace.tensor.numel() == MIB
+def test_an_eager_plan_moves_off_the_graphs_buffer_only_when_it_needs_more():
+    workspaces = Workspaces(CPU)
+    workspaces.graph.plan(_Planner(workspaces.graph.tensor, 3 * MIB).plan)
+    eager = _Planner(workspaces.eager.tensor, 2 * MIB)
+    workspaces.seal()
+    shared = workspaces.graph.tensor.data_ptr()
+    workspaces.eager.plan(eager.plan)
+    assert workspaces.eager.tensor.data_ptr() == shared, "it fits where the graphs do, so it takes no memory"
+    workspaces.eager.plan(_Planner(workspaces.eager.tensor, 9 * MIB).plan)
+    assert eager.tensor.numel() >= 9 * MIB, "a wrapper built before the move plans on the new buffer"
+    assert workspaces.graph.tensor.data_ptr() == shared and workspaces.graph.tensor.numel() == 4 * MIB
 
 
 def test_a_plan_still_short_after_three_says_what_each_ran_short_of():
-    workspace = WorkspacePool(CPU, size_mb=1).get("main", 0)
+    workspace = Workspaces(CPU).graph
     calls = []
 
     def plan():
@@ -211,10 +181,9 @@ def test_a_plan_still_short_after_three_says_what_each_ran_short_of():
         workspace.plan(plan)
     assert len(calls) == 3
     assert str(err.value) == (
-        f"FlashInfer workspace attention/main_0: a plan asks for {30 * MIB} bytes (30 MiB) and it holds "
+        f"FlashInfer workspace attention/graph needs {30 * MIB} bytes (30 MiB) and holds "
         f"{20 * MIB} bytes; 3 plans ran short, of batch_prefill_tmp_v ({10 * MIB} bytes), "
-        f"batch_prefill_tmp_v ({20 * MIB} bytes), batch_prefill_tmp_v ({30 * MIB} bytes). "
-        "It starts at the workspace_mb attention declares: set that to at least 30."
+        f"batch_prefill_tmp_v ({20 * MIB} bytes), batch_prefill_tmp_v ({30 * MIB} bytes)"
     )
 
 
@@ -231,31 +200,19 @@ def _short_of_memory(monkeypatch, above: int) -> None:
 
 
 def test_no_room_to_grow_says_what_it_asked_for_and_keeps_what_it_held(monkeypatch):
-    workspace = WorkspacePool(CPU, size_mb=1).get("main", 0)
+    workspace = Workspaces(CPU).graph
+    before = workspace.tensor.data_ptr()
     planner = _Planner(workspace.tensor, 5 * MIB + 4096)
     _short_of_memory(monkeypatch, above=MIB)
     with pytest.raises(RuntimeError) as err:
         workspace.plan(planner.plan)
     assert str(err.value) == (
-        f"FlashInfer workspace attention/main_0: a plan asks for {5 * MIB + 4096} bytes (6 MiB) and it holds "
+        f"FlashInfer workspace attention/graph needs {5 * MIB + 4096} bytes (6 MiB) and holds "
         f"{MIB} bytes; the GPU has no room to grow it: CUDA out of memory"
     )
-    # its bytes are back, so a plan that fitted before still does
-    assert workspace.tensor.numel() == MIB
-    planner.allocations = (("batch_prefill_tmp_v", MIB // 2),)
-    workspace.plan(planner.plan)
-
-
-def test_no_room_to_take_back_what_it_held_says_so(monkeypatch):
-    workspace = WorkspacePool(CPU, size_mb=1).get("main", 0)
-    _short_of_memory(monkeypatch, above=0)
-    with pytest.raises(RuntimeError) as err:
-        workspace.plan(_Planner(workspace.tensor, 5 * MIB + 4096).plan)
-    assert str(err.value).endswith(
-        f"and it holds 0 bytes; the GPU has no room to grow it: CUDA out of memory; nor to take back the {MIB} "
-        "bytes it held"
+    assert workspace.tensor.numel() == MIB and workspace.tensor.data_ptr() == before, (
+        "a plan made before this one still runs on the buffer it was made for"
     )
-    assert workspace.tensor.numel() == 0
 
 
 @pytest.mark.parametrize("message", [
@@ -264,7 +221,7 @@ def test_no_room_to_take_back_what_it_held_says_so(monkeypatch):
     _overflow("batch_prefill_request_indices", 9 * MIB, MIB),
 ])
 def test_other_planner_errors_are_not_retried(message):
-    workspace = WorkspacePool(CPU, size_mb=1).get("main", 0)
+    workspace = Workspaces(CPU).graph
     calls = []
 
     def plan():
@@ -283,6 +240,7 @@ class _NativeWrapper:
 
     asks = 5 * MIB + 4096
     built: list[_NativeWrapper] = []
+    _backend = "fa2"
 
     def __init__(self, workspace_buffer, *args, **kwargs):
         self.workspace = workspace_buffer
@@ -319,7 +277,7 @@ def _one_row() -> dict:
     (FlashInferDecodeWrapper, {}),
 ])
 def test_the_paged_wrappers_plan_through_their_workspace(native, wrapper_class, extra):
-    workspace = WorkspacePool(CPU, size_mb=1).get("main", 0)
+    workspace = Workspaces(CPU).graph
     wrapper = wrapper_class(workspace, num_qo_heads=2, num_kv_heads=2, head_dim=64, page_size=16, device=CPU)
     assert wrapper.attn_wrapper.workspace is workspace.tensor
     wrapper.plan(**_one_row(), **extra)
@@ -328,7 +286,7 @@ def test_the_paged_wrappers_plan_through_their_workspace(native, wrapper_class, 
 
 
 def test_the_ragged_wrapper_grows_as_it_primes_its_bucket(native):
-    workspace = WorkspacePool(CPU, size_mb=1).get("main", 0)
+    workspace = Workspaces(CPU).graph
     wrapper = FlashInferRaggedPrefillWrapper(
         workspace, num_qo_heads=2, num_kv_heads=2, head_dim=64, max_num_segments=2, max_total_tokens=16,
         device=CPU, accelerator_graph=True,
@@ -337,9 +295,21 @@ def test_the_ragged_wrapper_grows_as_it_primes_its_bucket(native):
     assert workspace.tensor.numel() >= 5 * MIB
 
 
+@pytest.mark.parametrize("segments, needs", [(1, 1_065_728), (4096, 1_065_728), (4097, 2_130_688)])
+def test_the_ragged_wrapper_makes_room_for_cudnn(native, monkeypatch, segments, needs):
+    """FlashInfer's plan doesn't report cuDNN's scratch. Short of it, FlashInfer builds a graph for each shape it
+    runs, or the run raises. ``needs`` is what cuDNN 9.29 asked for on an H200."""
+    monkeypatch.setattr(native, "asks", 0)
+    monkeypatch.setattr(native, "_backend", "cudnn")
+    workspace = Workspaces(CPU).eager
+    wrapper = FlashInferRaggedPrefillWrapper(workspace, num_qo_heads=2, num_kv_heads=2, head_dim=128, device=CPU)
+    wrapper.plan(torch.arange(segments + 1, dtype=torch.int32))
+    assert workspace.tensor.numel() >= needs
+
+
 class _Ragged:
     def __init__(self, **config):
-        config = dict(num_qo_heads=2, num_kv_heads=2, head_dim=64, workspace_mb=1, **config)
+        config = dict(num_qo_heads=2, num_kv_heads=2, head_dim=64, **config)
         self.manager = FlashInferRaggedManager(
             device=CPU, dtype=torch.float32, config=RaggedAttentionConfig(**config), key="dit_attn",
         )
@@ -354,20 +324,16 @@ class _Ragged:
         ))
 
 
-def test_a_manager_holds_one_buffer_for_a_key_at_its_largest_plan(native):
+def test_a_managers_graphs_share_one_buffer_at_its_largest_plan(native):
     """Buckets lead with batch size at capture, so a later one can ask for more than the first."""
     ragged = _Ragged()
     native.asks = MIB // 2
     ragged.plan(bs=4, tokens=4)
-    first = native.built[0]
     native.asks = 9 * MIB
-    ragged.plan(bs=1, tokens=64)
-    assert len(native.built) == 2
-    workspaces = ragged.manager._workspaces
-    assert list(workspaces._workspaces) == ["main_0"]
-    # the decode-sized bucket's wrapper reads the grown buffer, not a second one kept for it
-    assert first.workspace is native.built[1].workspace is workspaces.get("main", 0).tensor
-    assert first.workspace.numel() >= 9 * MIB
+    ragged.plan(bs=1, tokens=64, slot=1)
+    small, large = native.built
+    assert small.workspace is large.workspace is ragged.manager._workspaces.graph.tensor
+    assert small.workspace.numel() >= 9 * MIB
 
 
 def test_a_manager_refuses_to_move_a_workspace_past_the_seal(native):
@@ -376,12 +342,8 @@ def test_a_manager_refuses_to_move_a_workspace_past_the_seal(native):
     ragged.plan(bs=1, tokens=8)
     ragged.manager.seal_capture_buffers()
     native.asks = 3 * MIB
-    with pytest.raises(RuntimeError, match="dit_attn/main_0.*the workspace_mb dit_attn declares"):
+    with pytest.raises(RuntimeError, match="dit_attn/graph.*captured graph can hold its address"):
         ragged.plan(bs=2, tokens=16)
-    # nor one a key's first wrapper makes after the seal
-    with pytest.raises(RuntimeError, match="dit_attn/main_1"):
-        ragged.plan(bs=2, tokens=16, slot=1)
-    assert ragged.manager._workspaces.get("main", 1).tensor.numel() == MIB
 
 
 _FLASHINFER_MANAGERS = [
@@ -391,33 +353,74 @@ _FLASHINFER_MANAGERS = [
 
 
 @pytest.mark.parametrize("manager_class", _FLASHINFER_MANAGERS, ids=lambda cls: cls.__name__)
-def test_every_flashinfer_manager_seals_its_pool_through_the_base(manager_class):
-    """The seal is the base's, so a manager can't hold a pool the engine doesn't seal."""
+def test_every_flashinfer_manager_seals_its_workspaces_through_the_base(manager_class):
+    """The seal is the base's, so a manager can't hold a workspace the engine doesn't seal."""
     assert manager_class.seal_capture_buffers is AttentionResource.seal_capture_buffers
     manager = manager_class.__new__(manager_class)
-    manager._workspaces = WorkspacePool(CPU, size_mb=1)
-    made = manager._workspaces.get("main", 0)
+    manager._workspaces = Workspaces(CPU)
     manager.seal_capture_buffers()
-    assert made.sealed and manager._workspaces.get("main", 1).sealed
+    assert manager._workspaces.graph.sealed and not manager._workspaces.eager.sealed
 
 
-def test_a_captured_wrapper_made_after_the_seal_gets_a_sealed_workspace(monkeypatch):
-    """`FlashInferManager` as the engine builds it: a key its `_cg_wrapper` first reaches past
-    the seal can't grow either."""
-    monkeypatch.setenv("MSTAR_WORKSPACE_BUFFER_MB", "1")
-    kv_config = PagedKVConfig(
+def _kv(**config) -> PagedKVConfig:
+    return PagedKVConfig(**dict(
         num_layers=1, head_dim=64, num_qo_heads=2, num_kv_heads=2, page_size=16, max_num_pages=4, max_seq_len=64,
-    )
-    manager = FlashInferManager("kv", CPU, torch.float32, kv_config)
+    ) | config)
+
+
+_BUCKET = SlotLease(slot=0, bucket=BucketKey(graph_walk="prefill", cg_key_info=None, bs=1, num_tokens=16))
+
+
+@pytest.mark.parametrize("owner, wrapper, build, captured, eager", [
+    (flashinfer_mod, "FlashInferPrefillWrapper",
+     lambda: FlashInferManager("kv", CPU, torch.float32, _kv()),
+     lambda manager: manager._cg_wrapper(_BUCKET, "main", 1, force_prefill=False),
+     lambda manager: manager._eager_wrapper("main", False, slot=0)),
+    (block_causal_mod, "PagedBlockCausalWrapper",
+     lambda: FlashInferBlockCausalManager(16, kv_cache="kv", device=CPU, dtype=torch.float32, kv_config=_kv()),
+     lambda manager: manager._cg_wrapper(_BUCKET, "main", 1, force_prefill=False),
+     lambda manager: manager._eager_wrapper("main", False, slot=0)),
+    (cross_mod, "FlashInferPrefillWrapper",
+     lambda: FlashInferCrossManager(
+         kv_cache="kv", query_kv_cache="query_kv", context_label="main", device=CPU, dtype=torch.float32,
+         kv_config=_kv()),
+     lambda manager: manager._wrapper_for("main", _BUCKET, 1, 0),
+     lambda manager: manager._wrapper_for("main", None, 1, 0)),
+    (mla_mod, "FlashInferMLAWrapper",
+     lambda: FlashInferMLAManager("kv", CPU, torch.float32, _kv(
+         layout=KVLayout.MLA, kv_lora_rank=32, qk_rope_head_dim=0), sm_scale=0.1),
+     lambda manager: manager._cg_wrapper(_BUCKET, "main", 1),
+     lambda manager: manager._eager_wrapper("main", slot=0)),
+    (FlashInferRaggedManager, "wrapper_class",
+     lambda: FlashInferRaggedManager(CPU, torch.float32, RaggedAttentionConfig(2, 2, 64), "dit_attn"),
+     lambda manager: manager._wrapper_for(_BUCKET, 0, "main"),
+     lambda manager: manager._wrapper_for(None, 0, "main")),
+], ids=["paged", "block-causal", "cross", "mla", "ragged"])
+def test_graphs_and_the_steps_without_one_plan_on_their_own_workspaces(
+    monkeypatch, owner, wrapper, build, captured, eager,
+):
+    """A captured wrapper on ``eager`` would lose its scratch when a step without a graph grows it."""
+    monkeypatch.setattr(FlashInferMLAManager, "uses_kernel", True)  # which needs CUDA
     built = []
-    monkeypatch.setattr(flashinfer_mod, "FlashInferPrefillWrapper", lambda **kwargs: built.append(kwargs))
-    bucket = BucketKey(graph_walk="prefill", cg_key_info=None, bs=1, num_tokens=16)
-    manager._cg_wrapper(SlotLease(slot=0, bucket=bucket), "main", 1, force_prefill=False)
-    manager.seal_capture_buffers()
-    manager._cg_wrapper(SlotLease(slot=1, bucket=bucket), "main", 1, force_prefill=False)
-    workspaces = [kwargs["workspace_buffer"] for kwargs in built]
-    assert workspaces == [manager._workspaces.get("main", 0), manager._workspaces.get("main", 1)]
-    assert all(workspace.sealed for workspace in workspaces)
+    monkeypatch.setattr(owner, wrapper, staticmethod(lambda **kwargs: built.append(kwargs["workspace_buffer"])))
+    manager = build()
+    captured(manager)
+    eager(manager)
+    assert built == [manager._workspaces.graph, manager._workspaces.eager]
+
+
+@pytest.mark.parametrize("spec_class, config_class", [
+    (AttentionSpec, AttentionConfig), (CrossAttentionSpec, CrossAttentionConfig),
+])
+def test_yaml_names_only_the_kernels_whose_plans_size_the_workspace(spec_class, config_class):
+    """FlashInfer's trtllm-gen decode takes the rest of the buffer it is given, whatever its size."""
+    spec = spec_class(resource_key="attn", nodes={"LLM"}, config=config_class(kv_cache="kv"))
+    with pytest.raises(ValueError, match="must be auto, fa2 or fa3 over a KV pool; got 'trtllm-gen'"):
+        spec.apply_yaml_overrides(flashinfer_backend="trtllm-gen")
+    spec.apply_yaml_overrides(flashinfer_backend="fa2")
+    assert spec.config.flashinfer_backend == "fa2"
+    spec.apply_yaml_overrides(backend="dense", flashinfer_backend="cudnn")
+    assert spec.config.flashinfer_backend == "cudnn", "the dense backend runs the ragged kernels"
 
 
 def test_the_engine_seals_between_sizing_and_capture(monkeypatch):
@@ -507,8 +510,9 @@ def test_flashinfers_overflow_reads_as_the_bytes_it_needs():
 @needs_flashinfer_gpu
 def test_a_sealed_buffer_reports_flashinfers_number():
     pytest.importorskip("flashinfer")
-    workspace = Workspace(torch.empty(MIB, dtype=torch.uint8, device=GPU), "test", sealed=True)
-    with pytest.raises(RuntimeError, match=r"a plan asks for \d+ bytes .*MSTAR_WORKSPACE_BUFFER_MB"):
+    workspace = Workspace(torch.empty(MIB, dtype=torch.uint8, device=GPU), "test")
+    workspace.seal()
+    with pytest.raises(RuntimeError, match=r"needs \d+ bytes"):
         _ragged_gpu(workspace)
 
 
@@ -518,7 +522,7 @@ def test_a_gpu_with_no_room_leaves_the_workspace_what_it_held():
     planner = _Planner(workspace.tensor, 2 * torch.cuda.get_device_properties(GPU).total_memory)
     with pytest.raises(RuntimeError, match=r"the GPU has no room to grow it: CUDA out of memory") as err:
         workspace.plan(planner.plan)
-    assert f"and it holds {MIB} bytes" in str(err.value)
+    assert f"and holds {MIB} bytes" in str(err.value)
     assert workspace.tensor.numel() == MIB and workspace.tensor.device.type == "cuda"
 
 
@@ -583,42 +587,42 @@ def _paged_rows() -> dict:
     )
 
 
-def _plan_prefill(workspaces):
+def _plan_prefill(workspace):
     wrapper = FlashInferPrefillWrapper(
-        workspaces[0], num_qo_heads=8, num_kv_heads=8, head_dim=64, page_size=16, batch_size=2, max_total_tokens=32,
+        workspace, num_qo_heads=8, num_kv_heads=8, head_dim=64, page_size=16, batch_size=2, max_total_tokens=32,
         max_num_pages=8, device=GPU, accelerator_graph=True, backend="fa2",
     )
     return lambda: wrapper.plan(qo_indptr=torch.tensor([0, 16, 32], dtype=torch.int32), **_paged_rows())
 
 
-def _plan_decode(workspaces):
+def _plan_decode(workspace):
     wrapper = FlashInferDecodeWrapper(
-        workspaces[0], num_qo_heads=8, num_kv_heads=8, head_dim=64, page_size=16, batch_size=2,
+        workspace, num_qo_heads=8, num_kv_heads=8, head_dim=64, page_size=16, batch_size=2,
         max_num_pages=8, device=GPU, accelerator_graph=True, backend="fa2",
     )
     return lambda: wrapper.plan(**_paged_rows())
 
 
-def _plan_mixed(workspaces):
+def _plan_mixed(workspace):
     wrapper = FlashInferMixedWrapper(
-        decode_workspace=workspaces[0], prefill_workspace=workspaces[1], num_qo_heads=8, num_kv_heads=8, head_dim=64,
+        workspace_buffer=workspace, num_qo_heads=8, num_kv_heads=8, head_dim=64,
         page_size=16, batch_size=2, max_total_tokens=32, max_num_pages=8, max_prefill_rows=1, device=GPU,
         backend="fa2",
     )
     return lambda: wrapper.plan(qo_indptr=torch.tensor([0, 1, 32], dtype=torch.int32), **_paged_rows())
 
 
-def _plan_ragged(workspaces):
+def _plan_ragged(workspace):
     wrapper = FlashInferRaggedPrefillWrapper(
-        workspaces[0], num_qo_heads=8, num_kv_heads=8, head_dim=64, max_num_segments=2, max_total_tokens=32,
+        workspace, num_qo_heads=8, num_kv_heads=8, head_dim=64, max_num_segments=2, max_total_tokens=32,
         device=GPU, accelerator_graph=True, backend="fa2",
     )
     return lambda: wrapper.plan(torch.tensor([0, 8, 32], dtype=torch.int32))
 
 
-def _plan_ragged_cross(workspaces):
+def _plan_ragged_cross(workspace):
     wrapper = FlashInferRaggedCrossPrefillWrapper(
-        workspaces[0], num_qo_heads=8, num_kv_heads=8, head_dim=64, max_num_segments=2, max_total_tokens=32,
+        workspace, num_qo_heads=8, num_kv_heads=8, head_dim=64, max_num_segments=2, max_total_tokens=32,
         device=GPU, accelerator_graph=True, backend="fa2",
     )
     return lambda: wrapper.plan(
@@ -626,17 +630,17 @@ def _plan_ragged_cross(workspaces):
     )
 
 
-def _plan_block_causal(workspaces):
+def _plan_block_causal(workspace):
     wrapper = RaggedBlockCausalWrapper(
-        workspaces[0], num_qo_heads=8, num_kv_heads=8, head_dim=64, block_size=8, max_num_segments=2,
+        workspace, num_qo_heads=8, num_kv_heads=8, head_dim=64, block_size=8, max_num_segments=2,
         max_total_tokens=32, device=GPU, accelerator_graph=True, backend="fa2",
     )
     return lambda: wrapper.plan([16, 16])
 
 
-def _plan_mla(workspaces):
+def _plan_mla(workspace):
     wrapper = FlashInferMLAWrapper(
-        workspaces[0], num_qo_heads=8, kv_lora_rank=512, qk_rope_head_dim=64, page_size=64, sm_scale=192 ** -0.5,
+        workspace, num_qo_heads=8, kv_lora_rank=512, qk_rope_head_dim=64, page_size=64, sm_scale=192 ** -0.5,
         batch_size=2, max_num_pages=8, device=GPU, use_cuda_graph=True,
     )
     return lambda: wrapper.plan(
@@ -648,18 +652,48 @@ def _plan_mla(workspaces):
 
 
 @needs_flashinfer_gpu
-@pytest.mark.parametrize("build, count", [
-    (_plan_prefill, 1), (_plan_decode, 1), (_plan_mixed, 2), (_plan_ragged, 1), (_plan_ragged_cross, 1),
-    (_plan_block_causal, 1), (_plan_mla, 1),
-], ids=lambda value: getattr(value, "__name__", None) if callable(value) else "")
-def test_every_wrapper_grows_on_the_real_planner_and_its_next_plan_fits(build, count):
+@pytest.mark.parametrize("build", [
+    _plan_prefill, _plan_decode, _plan_mixed, _plan_ragged, _plan_ragged_cross, _plan_block_causal, _plan_mla,
+])
+def test_every_wrapper_grows_on_the_real_planner_and_its_next_plan_fits(build):
     pytest.importorskip("flashinfer")
-    workspaces = [_kibibyte() for _ in range(count)]
-    plan = build(workspaces)
+    workspace = _kibibyte()
+    plan = build(workspace)
     plan()
-    sizes = [workspace.tensor.numel() for workspace in workspaces]
-    assert all(size > 1024 for size in sizes)
+    size = workspace.tensor.numel()
+    assert size > 1024
     # under a graph a plan's need doesn't move with its layout, so nothing later grows it
     plan()
-    assert [workspace.tensor.numel() for workspace in workspaces] == sizes
+    assert workspace.tensor.numel() == size
     torch.cuda.synchronize()
+
+
+@needs_flashinfer_gpu
+def test_graphs_on_one_workspace_replay_as_on_their_own():
+    """Two slots' graphs, planned one ahead of the other and replayed back to back, as the worker runs them."""
+    pytest.importorskip("flashinfer")
+    q, k, v = _qkv()
+    layouts = [_layout(), torch.tensor([0, 1024, 1024, 3072, TOKENS], dtype=torch.int32)]
+    want = []
+    for layout in layouts:
+        alone = _ragged_gpu(_small_workspace())
+        alone.plan(layout)
+        want.append(alone.run(q, k, v).clone())
+
+    shared = _small_workspace()
+    wrappers = [_ragged_gpu(shared) for _ in layouts]
+    graphs, outs = [], []
+    for wrapper, layout in zip(wrappers, layouts, strict=True):
+        wrapper.plan(layout)
+        wrapper.run(q, k, v)
+    for wrapper in wrappers:
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            outs.append(wrapper.run(q, k, v))
+        graphs.append(graph)
+    for _ in range(3):
+        for wrapper, layout in zip(wrappers, layouts, strict=True):
+            wrapper.plan(layout)
+        for graph in graphs:
+            graph.replay()
+    assert all(torch.equal(out, expected) for out, expected in zip(outs, want, strict=True))

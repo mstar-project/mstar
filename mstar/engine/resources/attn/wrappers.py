@@ -869,6 +869,10 @@ class FmhaDecodeWrapper:
         check_flashinfer_head_dim(head_dim, device)
         self.batch_size = batch_size
         self.dtype = torch.bfloat16
+        sm_count = get_device_sm_count(device)
+        # The kernel never checks that its scratch fits, so this is TensorRT-LLM's size for it: two floats and
+        # a 2-byte partial output for each of up to 256 queries an SM.
+        workspace_buffer.reserve(sm_count * 256 * (2 * 4 + 2 * head_dim))
         self._workspace = workspace_buffer.tensor
         self._num_kv_heads = num_kv_heads
         self._page_size = page_size
@@ -881,7 +885,7 @@ class FmhaDecodeWrapper:
         self._lens = torch.ones(batch_size, dtype=torch.int32, device=device)
         # the kernel resets these itself at the end of every launch
         self._counters = _get_trtllm_gen_multi_ctas_kv_counter_buffer(
-            batch_size, num_qo_heads, get_device_sm_count(device), device,
+            batch_size, num_qo_heads, sm_count, device,
         )
         on_gpu = device.type == "cuda"
         self._pinned_table = torch.zeros_like(self._table, device="cpu", pin_memory=on_gpu)
@@ -1021,8 +1025,7 @@ class FlashInferMixedWrapper:
 
     def __init__(
         self,
-        decode_workspace: Workspace,
-        prefill_workspace: Workspace,
+        workspace_buffer: Workspace,
         num_qo_heads: int,
         num_kv_heads: int,
         head_dim: int,
@@ -1063,21 +1066,21 @@ class FlashInferMixedWrapper:
             # so the rows outside the run take none, where the decode wrapper
             # gives each one token. One row carries the outside rows' tokens.
             self._decode = FlashInferPrefillWrapper(
-                workspace_buffer=decode_workspace, batch_size=batch_size,
+                workspace_buffer=workspace_buffer, batch_size=batch_size,
                 max_total_tokens=batch_size, max_num_pages=max_num_pages,
                 accelerator_graph=True,
                 **{**kv, "backend": "fa2" if backend == "auto" else backend},
             )
         else:
             self._decode = FlashInferDecodeWrapper(
-                workspace_buffer=decode_workspace, batch_size=batch_size,
+                workspace_buffer=workspace_buffer, batch_size=batch_size,
                 max_num_pages=max_num_pages, accelerator_graph=True,
                 use_tensor_cores=False, **kv,
             )
         # a row ahead of the prompt rows takes the decode run's tokens, and one
         # behind them the bucket's padding (see `plan`)
         self._prefill = FlashInferPrefillWrapper(
-            workspace_buffer=prefill_workspace, batch_size=max_prefill_rows + 2,
+            workspace_buffer=workspace_buffer, batch_size=max_prefill_rows + 2,
             max_total_tokens=max_total_tokens, max_num_pages=max_num_pages,
             accelerator_graph=True, **kv,
         )

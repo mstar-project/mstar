@@ -3,7 +3,6 @@ check FlashInfer against an explicit FP32 PyTorch attention reference."""
 
 import importlib.util
 import itertools
-import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -26,7 +25,7 @@ from mstar.engine.resources.attn.config import (
     derive_kv_groups,
 )
 from mstar.engine.resources.attn.flashinfer import FlashInferManager
-from mstar.engine.resources.attn.workspace import WorkspacePool
+from mstar.engine.resources.attn.workspace import Workspaces
 from mstar.engine.resources.base import EngineResourceInfo
 from mstar.engine.resources.kv.config import (
     DEFAULT_PAGE_SIZE,
@@ -98,7 +97,6 @@ def context(lengths, query_lengths, captured=False, preplan=False):
 
 class SlidingWindowTests(unittest.TestCase):
     def setUp(self):
-        self.enterContext(patch.dict(os.environ, {"MSTAR_WORKSPACE_BUFFER_MB": "1"}))
         self.fake = SimpleNamespace(
             BatchPrefillWithPagedKVCacheWrapper=MagicMock(side_effect=lambda *a, **kw: MagicMock()),
             BatchDecodeWithPagedKVCacheWrapper=MagicMock(side_effect=lambda *a, **kw: MagicMock()),
@@ -134,10 +132,8 @@ class SlidingWindowTests(unittest.TestCase):
         self.assertEqual(plain.fingerprint(), AttentionManager.fingerprint(plain))
 
     def test_mixed_wrapper_hands_the_scale_to_both_halves(self):
-        workspaces = WorkspacePool(torch.device("cpu"), size_mb=1)
         mixed = wrappers.FlashInferMixedWrapper(
-            decode_workspace=workspaces.get("decode"), prefill_workspace=workspaces.get("prefill"),
-            num_qo_heads=4, num_kv_heads=2,
+            workspace_buffer=Workspaces(torch.device("cpu")).graph, num_qo_heads=4, num_kv_heads=2,
             head_dim=128, page_size=16, batch_size=2, max_total_tokens=8, max_num_pages=8,
             max_prefill_rows=1, device=torch.device("cpu"), sm_scale=0.5,
         )
@@ -458,7 +454,6 @@ class SlidingWindowGPU(unittest.TestCase):
             raise unittest.SkipTest("CUDA and FlashInfer are required")
 
     def setUp(self):
-        self.enterContext(patch.dict(os.environ, {"MSTAR_WORKSPACE_BUFFER_MB": "32"}))
         generator = torch.Generator(device="cuda").manual_seed(7)
         self.q = torch.randn(2, 24, 4, 128, generator=generator, device="cuda", dtype=torch.bfloat16)
         self.k = torch.randn(2, 24, 2, 128, generator=generator, device="cuda", dtype=torch.bfloat16)
@@ -521,9 +516,8 @@ class SlidingWindowGPU(unittest.TestCase):
         lengths, queries, scale = [20, 13], [1, 9], 3.87 / 128 ** 0.5
         indptrs = context(lengths, queries).plan_results["kv"]["main"].cpu_indptrs
         real = sum(queries)
-        workspaces = WorkspacePool(torch.device("cuda"), size_mb=32)
         mixed = wrappers.FlashInferMixedWrapper(
-            decode_workspace=workspaces.get("decode"), prefill_workspace=workspaces.get("prefill"),
+            workspace_buffer=Workspaces(torch.device("cuda")).graph,
             num_qo_heads=4, num_kv_heads=2, head_dim=128, page_size=16, batch_size=2, max_total_tokens=real + 7,
             max_num_pages=16, max_prefill_rows=1, device=torch.device("cuda"), sm_scale=scale,
         )
@@ -676,9 +670,6 @@ class WindowPoolGPU(unittest.TestCase):
     def setUpClass(cls):
         if not torch.cuda.is_available() or importlib.util.find_spec("flashinfer") is None:
             raise unittest.SkipTest("CUDA and FlashInfer are required")
-
-    def setUp(self):
-        self.enterContext(patch.dict(os.environ, {"MSTAR_WORKSPACE_BUFFER_MB": "128"}))
 
     def tokens(self, pool, total=None):
         generator = torch.Generator(device="cuda").manual_seed(11)

@@ -1949,7 +1949,7 @@ class WithinStepAttend(OpBinding, ABC):
 
     # the model's settings are for the ragged kernel, whichever binding the deployment picks
     kernel_settings = frozenset({
-        "max_segments_per_request", "max_segments_per_step", "compile_op", "workspace_mb", "backend",
+        "max_segments_per_request", "max_segments_per_step", "compile_op", "backend",
     })
     # the one mask the binding runs
     mask: ClassVar[type[Mask]] = Block
@@ -4082,7 +4082,7 @@ class PagedKeyStorage(Storage):
 
     handle_class = PagedKeyHandle
     # the DSA resource's memory and the rows from which its prefill selection splits across ranks, which the box decides
-    kernel_settings = frozenset({"workspace_mb", "prefill_score_bytes", "shard_min_rows", "shard_prefill"})
+    kernel_settings = frozenset({"prefill_score_bytes", "shard_min_rows", "shard_prefill"})
 
     @staticmethod
     def pick(array: Array) -> tuple[Read, DsaTopK]:

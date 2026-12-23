@@ -23,7 +23,7 @@ if TYPE_CHECKING:
         PiecewiseAcceleratorGraphConfig,
         PiecewiseConfigType,
     )
-    from mstar.engine.resources.attn.workspace import WorkspacePool
+    from mstar.engine.resources.attn.workspace import Workspaces
     from mstar.engine.resources.context_parallel import ContextParallel
     from mstar.engine.resources.kv.transfer import TransferEngineInfo
     from mstar.model.submodule_base import NodeInputs
@@ -768,8 +768,7 @@ class Resource(ResidentHooks, ABC):
         # A no-op is safe for a resource that never reallocates what a graph reads once it
         # is allocated (at build, in `build_accelerator_graph_buffers`, or at a bucket's first
         # plan during sizing). The one kind a plan grows is a FlashInfer workspace:
-        # `AttentionResource` seals the pools they come from, and the dense backend's own,
-        # outside a pool, is never captured.
+        # `AttentionResource` seals its own, and the dense backend's is never captured.
         return
 
     def post_warmup_validate(self):
@@ -803,7 +802,7 @@ class AttentionResource(Resource):
     # FlashInfer's float workspaces, on a resource that plans FlashInfer. Kept here so the
     # seal is too: a workspace grows at a plan that overflows it, which past capture would
     # free memory a graph reads.
-    _workspaces: WorkspacePool | None = None
+    _workspaces: Workspaces | None = None
 
     @property
     def default_label(self) -> str:

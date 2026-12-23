@@ -10,7 +10,7 @@ sys.path.insert(0, ".")
 import pytest
 import torch
 
-from mstar.engine.resources.attn.workspace import WorkspacePool
+from mstar.engine.resources.attn.workspace import Workspaces
 from mstar.engine.resources.dsa import paged as dsa
 from mstar.engine.resources.dsa import sparse_mla
 from mstar.engine.resources.dsa.config import IndexRow
@@ -258,8 +258,8 @@ def test_captured_decode_matches_eager():
     window = 1 << 20
     ctx = _ctx(tables, list(range(rows)), [0] * rows, DEV, max_pools=window // KP, graph=True)
     ctx.pages = torch.cat([ctx.pages, ctx.pages.new_zeros(rows * window // PAGE)])
-    workspaces = WorkspacePool(torch.device(DEV), size_mb=128, owner="dsa")
-    plan = sparse_mla.SparseGraphPlan(rows, ctx.width, workspaces.get("decode", 0))
+    workspaces = Workspaces(torch.device(DEV), owner="dsa")
+    plan = sparse_mla.SparseGraphPlan(rows, ctx.width, workspaces.graph)
     eager = sparse_mla.EagerSparsePlans(workspaces)
     ctx.sparse_plan = plan
     q = torch.zeros(rows, NH, D, device=DEV).bfloat16()

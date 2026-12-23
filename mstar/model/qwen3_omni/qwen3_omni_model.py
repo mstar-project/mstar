@@ -393,18 +393,11 @@ class Qwen3OmniModel(Model):
 
         audio = self.config.audio_encoder
         return {
-            AUDIO_ATTN: {
-                "max_segments_per_request": AuTEncoderSubmodule.max_windows_per_replay(audio),
-                # The 512 MB default costs 2 GB across both encoders and slots. FA3 plans take none of it; FA2's
-                # captured plans split KV at the bucket's segment ceiling, ~230 MB here at bs=8.
-                "workspace_mb": 256,
-            },
+            AUDIO_ATTN: {"max_segments_per_request": AuTEncoderSubmodule.max_windows_per_replay(audio)},
             VISION_ATTN: {
                 # Frames of 256 patches or more fill the largest captured bucket at this many; a step with more
                 # frames runs the block loop eagerly (`PackedBlockLoopEncoder._fits_capture`).
                 "max_segments_per_step": VisionEncoderSubmodule.BLOCK_LOOP_PATCH_BUCKETS[-1] // 256,
-                # FA2's split-KV partials at the 8192-patch bucket: ~95 MB.
-                "workspace_mb": 128,
             },
         }
 
