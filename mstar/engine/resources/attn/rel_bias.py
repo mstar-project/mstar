@@ -65,7 +65,6 @@ from mstar.engine.resources.attn.config import (
     refuse_context_only,
 )
 from mstar.engine.resources.attn.rel_bias_vllm import (
-    block_decode_attention,
     gate_sink,
     plan_attention,
     plan_decode_attention,
@@ -76,7 +75,7 @@ from mstar.engine.resources.attn.rel_bias_vllm_sm90 import MODE_OUT_LSE, rel_att
 from mstar.engine.resources.base import CGSlotKey
 from mstar.engine.resources.kv.cache import kv_planes
 from mstar.engine.resources.kv.config import PagedKVConfig
-from mstar.engine.resources.kv.plan import KVPlanOutputs, PagedIndptrs
+from mstar.engine.resources.kv.plan import KVPlanOutputs
 from mstar.engine.resources.kv.resident import gather_rows
 from mstar.engine.resources.step import BucketKey, SlotLease, StepContext
 from mstar.platforms import current_platform
@@ -231,65 +230,6 @@ def resolve_decode_kernel(
     else:
         logger.info("attention %r: decode and verify steps run as prompt steps do, since %s", key, refusal)
     return refusal is None
-
-
-class TritonBlockWrapper:
-    """A captured verify block whose queries see the same keys, one row per request. FlashInfer's manager runs
-    vLLM's draft launch on interleaved pages on SM10x and strided NHD pages on other NVIDIA GPUs."""
-
-    plans_in_graph = True
-    supports_repeats = True
-
-    def __init__(
-        self, kv: PagedKVConfig, device: torch.device, page: int, batch_size: int, span: int, window: int,
-        stager: PinnedStager,
-    ):
-        self.span, self._page, self._window = span, page, window
-        self._layout = kv.layout
-        self._shape = (batch_size * span, kv.num_qo_heads, kv.head_dim)
-        self._splits = plan_decode_attention(bool(window), batch_size, span, kv.num_qo_heads,
-                                             kv.num_kv_heads, window, device)
-        # window_rows and gather_rows count from the first query. Counting back window - span + 1 reaches the
-        # block's first visible key, end - window. For a shorter window keep the block and let the kernel mask it.
-        self._first_window = max(1, window - span + 1) if window else 0
-        reach = min(kv.max_seq_len, max(window, span) + page - 1) if window else kv.max_seq_len
-        # SM10x loads whole 128-key blocks, even for a padding row with no pages and one sink key.
-        self._pad_cols = max(1, REL_BIAS_KEY_BLOCK // page) if use_sm100_kernels(device) else 1
-        self._width = -(-reach // page) + self._pad_cols
-        self._image = _PlanImage(_image_numel(batch_size, self._width), device, stager)
-        self._offsets = np.arange(batch_size + 1, dtype=np.int32) * span
-
-    def plan(self, indptrs: PagedIndptrs) -> torch.Tensor:
-        """Stage the bucket's rows, padding rows too. Return their query offsets for select_last_hidden."""
-        rows = kernel_rows(indptrs, self._page)._replace(qo_indptr=self._offsets)
-        if self._window:
-            # As in gather_rows, start at the first visible key's page. An odd 64-token page regroups vLLM's
-            # 128-key blocks, changing the summation order and bf16 rounding of P before P @ V for the same
-            # visible keys, scale and split count (H200: one bf16 ulp in 5% to 22% of elements, at most 4.9e-4).
-            rows = window_rows(rows, self._first_window, self._page)
-        self._plan = stage_plan(self._image, rows, self._width, self._pad_cols, self.span, self._width * self._page)
-        return self._plan.cu_seqlens_q
-
-    def gather_block(self, store: torch.Tensor, slots: torch.Tensor, kv_len: torch.Tensor, group) -> None:
-        """Fill the same rows in a resident step's graph, off this group's table."""
-        plan = self._plan
-        gather_rows(store, slots, kv_len, group.table, group.ring, self._page, self.span, self._first_window,
-                    False, plan.block_table, plan.seqused_k, plan.cu_seqlens_q, pad=self._pad_cols - 1)
-
-    def run(self, q: torch.Tensor, kv_cache_layer: torch.Tensor) -> torch.Tensor:
-        if q.shape != self._shape:
-            raise ValueError(f"TritonBlockWrapper: query of shape {tuple(q.shape)}, planned for {self._shape}")
-        plan = self._plan
-        # The SM10x kernel takes a token stride only. A view into a fused QKV projection already fits.
-        if q.stride(-1) != 1 or (use_sm100_kernels(q.device) and q.stride(1) != q.shape[2]):
-            q = q.contiguous()
-        out = q.new_empty(q.shape)
-        block_decode_attention(
-            q.to(kv_cache_layer.dtype), *kv_planes(kv_cache_layer, self._layout), out,
-            block_table=plan.block_table, cache_seqlens=plan.seqused_k, cu_seqlens_q=plan.cu_seqlens_q,
-            block=self.span, window=self._window, num_splits=self._splits,
-        )
-        return out
 
 
 def _sink_gate(
@@ -599,7 +539,7 @@ class RelBiasAttentionManager(AttentionManager):
         """vLLM's split plan for a tml-fa4 launch over ``rows`` (`plan_attention`). A captured step's plan holds for
         every replay, so it plans the bucket's tokens over keys it doesn't know (none): vLLM's answer where that
         answer depends on the bucket alone (a window layer, a launch small enough for the split scheduler), one split
-        elsewhere (DECISIONS 13b)."""
+        elsewhere."""
         q_lens, kv_lens = np.diff(rows.qo_indptr), rows.kv_lens
         if lease is not None:
             q_lens, kv_lens = np.array([lease.bucket.num_tokens]), np.zeros(1, dtype=np.int64)

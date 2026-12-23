@@ -1,7 +1,7 @@
 """The KV pool's resident tables: each request's block table row and stored length."""
 from __future__ import annotations
 
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 import numpy as np
@@ -206,13 +206,16 @@ class KVResidentTables:
     The stream stays the truth. ``host_len`` (the planner's copy of the length
     cells, `ResidentPlanner.mirror`) advances by the rule the graph does, so
     nothing comes back from the device, and ``host_cols`` counts the columns a
-    row holds of the stream ``cols_of`` names, which is how the host sees a
-    crossing. A row compared with the stream (`rows`) takes the stream's length,
-    and `stage_step` brings its columns up from those it holds of that stream:
-    pages a row holds never change under it, and whatever changes them forgets
-    the row's columns (`forget`). Only a commit adds columns (`advance`), and
-    only to a row still holding its plan's stream, so a forget, or a later step
-    planned ahead onto another stream, stands whatever commits after it.
+    row holds, which is how the host sees a crossing. A row compared with the
+    stream (`rows`) takes the stream's length, and `stage_step` brings its
+    columns up from those it holds: pages a row holds never change under it, and
+    whatever changes them forgets the row's columns (`forget`). Only a commit
+    adds columns (`advance`), and only to a row whose columns are known
+    (``cols_known``), so a forget stands whatever commits after it.
+
+    Every resident step of a node declares the same streams
+    (`ResidentPlanner._stream_set`), so ``label`` names the one stream a row
+    holds, and a request's other streams in the pool never touch its row.
 
     A verify step appends a block of ``span`` entries a row and its settle
     keeps the first ones (`KVManager.resident_settle`): the graph advances
@@ -247,13 +250,11 @@ class KVResidentTables:
         self.awaiting = np.zeros(planner.max_slots, dtype=np.int64)
         self.kv_len = planner.length_table(key, self.awaiting, self.new_cols + sum(w.new_cols for w in self.windows))
         self.host_cols = np.zeros(planner.max_slots, dtype=np.int64)
-        # the stream (label) whose length each row's cell holds, by its index in `_labels` (-1: none): a request's
-        # walks may append to streams of different labels of the pool
-        self.host_label = np.full(planner.max_slots, -1, dtype=np.int64)
-        # the stream whose pages each row's columns hold, its first ``host_cols`` (and each window ring up to
-        # ``host_end``), likewise (-1: none known)
-        self.cols_of = np.full(planner.max_slots, -1, dtype=np.int64)
-        self._labels: dict[str, int] = {}
+        # whether each row's columns hold its stream's first ``host_cols`` pages (and each window ring those up to
+        # ``host_end``); False once they were forgotten, until a step stages them again
+        self.cols_known = np.zeros(planner.max_slots, dtype=bool)
+        # the label of the stream every row holds, once a step has compared one
+        self.label: str | None = None
         self._qo_indptr: dict[int, torch.Tensor] = {}
         # the capture being recorded, whose verify settle writes `ResidentBuffers.advance`, and whether it has
         self._capturing: CapturedResidentStep | None = None
@@ -265,53 +266,36 @@ class KVResidentTables:
         not applied yet the stream's, ahead of it by the entries the correction drops."""
         return self.planner.mirror(self.kv_len)
 
-    def _label(self, label: str) -> int:
-        return self._labels.setdefault(label, len(self._labels))
-
     def group_tables(self) -> tuple[GroupTable, ...]:
         """Each group's table, in the pool's group order (`CapturedResidentStep.group_tables`)."""
         return (GroupTable(self.block_table, self.page_size),
                 *(GroupTable(w.table, w.page_size, w.ring) for w in self.windows))
 
     def rows(
-        self, stored: np.ndarray, slots: np.ndarray, rows: np.ndarray, writes: ResidentWrites,
-        held_labels: Sequence[Collection[str]] = (),
+        self, stored: np.ndarray, rows: np.ndarray, writes: ResidentWrites, held: np.ndarray | None = None,
     ) -> None:
         """Compare rows with their streams, which the step appends its span to
         or reads: each stream's length (``stored``) into its row's length cell,
         which the planner writes if it differs (`ResidentPlanner._sync`). The
-        columns are `stage_step`'s, from those each row holds of its stream.
-        ``held_labels``: each row's labels of its request's streams holding a
-        verify correction not applied yet, whose length only the device has, or
-        empty where none does. A row leaves that length cell as it is while it
-        holds such a stream, and moves to another stream, or takes one, only once
-        its correction has applied (`correct`), the host's length then the
-        stream's."""
-        stream = writes.streams[self.key]
-        label = self._label(stream.label)
+        columns are `stage_step`'s, from those each row holds. ``held`` marks the
+        rows whose stream has a verify correction not applied yet: only the
+        device has that length, so the row leaves its cell as it is."""
+        self.label = writes.streams[self.key].label
         col = self.kv_len.col
-        if held_labels:
-            held_ids = [{self._labels.get(name) for name in names} for names in held_labels]
-            holding = self.host_label[slots]
-            for i in np.flatnonzero(holding != label).tolist():
-                if holding[i] in held_ids[i] or label in held_ids[i]:
-                    raise ValueError(f"KV {self.key!r}: a row moves to stream {stream.label!r} while it or the "
-                                     "stream it holds has a verify correction not applied yet, whose length only the "
-                                     "device has")
-            free = np.array([label not in ids for ids in held_ids], dtype=bool)
-            if (rows[~free, col] < 0).any():
+        if held is not None:
+            free = ~held
+            if (rows[held, col] < 0).any():
                 raise ValueError(f"KV {self.key!r}: a row holding a verify correction not applied yet lost its length, "
                                  "which only the device had, to a step that failed")
             rows[free, col] = stored[free]
         else:
             rows[:, col] = stored
-        self.host_label[slots] = label
         writes.kv_len[self.key] = stored
 
     def _forget(self, slot) -> None:
-        """The rows at ``slot`` (one or several) hold no columns of any stream known: `stage_step` writes them all,
-        and a step planned before this adds none at its commit."""
-        self.cols_of[slot] = -1
+        """The columns of the rows at ``slot`` (one or several) aren't known: `stage_step` writes them all, and a step
+        planned before this adds none at its commit."""
+        self.cols_known[slot] = False
         self.host_cols[slot] = 0
         for group in self.windows:
             group.host_end[slot] = 0
@@ -319,7 +303,6 @@ class KVResidentTables:
     def vacate(self, slot: int) -> None:
         """`ResidentHooks.resident_vacate`: the slot's columns name its last tenant's pages. Under the planner's
         lock."""
-        self.host_label[slot] = -1
         self.awaiting[slot] = 0
         self._forget(slot)
 
@@ -337,19 +320,18 @@ class KVResidentTables:
 
     def correct(self, rid: int, label: str, delta: int) -> None:
         """A verify step's correction of ``rid``'s ``label`` stream applied, of
-        ``delta`` entries (0 too), if the row's length cell holds that stream
-        (`rows` moves it to no other while the correction is held). A resident
-        replay's: the device's length cell already holds it, and the host's copy
-        moves with the stream. A host-planned step's, the replays awaiting none:
-        the device never saw its block, so its copy stays and the row is compared
-        with the stream. The columns stay either way, since the stream keeps its
-        pages; a correction that gives pages back forgets them (`forget`). Under
-        the planner's lock, as a plan reads the mirrors, and taken after the
-        pool's, as `forget` is."""
+        ``delta`` entries (0 too). One of another label moves nothing here, since
+        no row holds its stream. A resident replay's: the device's length cell
+        already holds it, and the host's copy moves with the stream. A
+        host-planned step's, the replays awaiting none: the device never saw its
+        block, so its copy stays and the row is compared with the stream. The
+        columns stay either way, since the stream keeps its pages; a correction
+        that gives pages back forgets them (`forget`). Under the planner's lock,
+        as a plan reads the mirrors, and taken after the pool's, as `forget` is."""
         planner = self.planner
         with planner._lock:
             slot = planner.slot_of(rid)
-            if slot is None or self.host_label[slot] != self._labels.get(label):
+            if slot is None or label != self.label:
                 return
             if self.awaiting[slot]:
                 self.awaiting[slot] -= 1
@@ -385,15 +367,10 @@ class KVResidentTables:
         ring takes each new logical page at its column (None for a pool of one group)."""
         stream = plan.writes.streams[self.key]
         slots = plan.slots
-        label = self._label(stream.label)
-        other = self.cols_of[slots] != label
-        if other.any():
-            # rows whose columns hold another stream's pages, or none known: they hold none of this one's, which is
-            # true of the device whatever runs, and the step stages them all
+        if not self.cols_known[slots].all():
+            # the step stages every column of a forgotten row, and its commit may add them (`advance`)
             with self.planner._lock:
-                fresh = slots[other]
-                self._forget(fresh)
-                self.cols_of[fresh] = label
+                self.cols_known[slots] = True
         # a stream that appends holds the pages its next entries go to, too: its span each replay
         end = self.host_len[slots] + (0 if stream.reads else stream.span * plan.repeats)
         self._stage_first(plan, end, stream_pages)
@@ -472,28 +449,26 @@ class KVResidentTables:
 
     def advance(self, plan: ResidentPlan) -> None:
         """The step's commit: its rows' lengths move as the graph moved them, and the columns it staged are held,
-        on each row still holding the step's stream. One that doesn't was forgotten since the plan (a post-fork in
-        the pool's commit, which runs ahead of this) or planned ahead onto another stream, and holds none."""
+        except on a row forgotten since the plan (a post-fork in the pool's commit, which runs ahead of this)."""
         stream = plan.writes.streams[self.key]
         if not stream.reads:
             # A drop or offload can apply the correction once the pool commits. Serialize the entire indexed
             # read-modify-write with `correct` so neither can overwrite the other's change.
             with self.planner._lock:
                 self.host_len[plan.slots] += stream.span * plan.repeats
-        label = self._labels[stream.label]
         crossed = plan.crossed.get(self.key)
         if crossed is not None:
             rows, need = crossed
             slots = plan.slots[rows]
-            mine = self.cols_of[slots] == label
-            self.host_cols[slots[mine]] = need[mine]
+            known = self.cols_known[slots]
+            self.host_cols[slots[known]] = need[known]
         for g, group in enumerate(self.windows):
             crossed = plan.crossed.get((self.key, g))
             if crossed is not None:
                 rows, need = crossed
                 slots = plan.slots[rows]
-                mine = self.cols_of[slots] == label
-                group.host_end[slots[mine]] = need[mine]
+                known = self.cols_known[slots]
+                group.host_end[slots[known]] = need[known]
 
     def gather(
         self, step: CapturedResidentStep, token_to_page: torch.Tensor | None, token_to_cache: torch.Tensor | None,

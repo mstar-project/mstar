@@ -798,7 +798,7 @@ def test_a_chunked_prompt_keeps_its_last_boundary_so_a_resend_restores_past_its_
     # a request the KV cache doesn't key keeps no snapshot at its chunk ends, so they can fall anywhere
     pool.ingest_request("plain")
     pool.resolve_cached_prefix("plain", NODE, WALK, None)
-    assert pool.aligns_chunks("b") and not pool.aligns_chunks("plain")
+    assert pool.unaligned_rows(["b", "plain"]) == ["plain"]
 
 
 def test_a_later_chunk_makes_the_earlier_chunks_snapshot_the_first_to_evict():

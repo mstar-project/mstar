@@ -419,28 +419,23 @@ def test_a_row_holding_a_correction_whose_pages_moved_keeps_its_device_length():
     node.check_lengths()
 
 
-def test_a_correction_moves_only_its_own_streams_row_and_a_held_row_keeps_its_stream():
-    """A correction of a stream the row doesn't hold leaves the row's length alone, and a comparison keeps the
-    device's length only for a stream holding one; a row moves to another stream only once neither holds a correction
-    not applied yet, the held one's length being on the device alone."""
+def test_a_correction_moves_only_the_row_of_its_own_stream():
+    """A correction of a stream of the request the row doesn't hold leaves the row's length alone, and while one is
+    pending a comparison still writes the length of the stream the row holds."""
     node = _Node(lag=2)
     node.prefill(1, 5)
     node.step([1], {1: 1})
     node.step([1], {1: 2})
     tables, slot = node.kv._resident, node.planner.slot_of(1)
-    before = int(tables.host_len[slot])
+    before, awaiting = int(tables.host_len[slot]), int(tables.awaiting[slot])
     tables.correct(1, "other", -2)
-    assert int(tables.host_len[slot]) == before
-    slots, narrow = np.array([slot]), np.zeros((1, node.planner.narrow_cols), dtype=np.int64)
-    main = ResidentWrites({"kv": ResidentStream("main", reads=False)})
-    tables.rows(np.array([before]), slots, narrow, main, held_labels=[{"other"}])
-    assert narrow[0, tables.kv_len.col] == before
-    writes = ResidentWrites({"kv": ResidentStream("other", reads=False)})
-    for held in ({"main"}, {"other"}):
-        with pytest.raises(ValueError, match="verify correction not applied yet"):
-            tables.rows(np.array([3]), slots, narrow.copy(), writes, held_labels=[held])
-    tables.rows(np.array([3]), slots, narrow.copy(), writes)
-    assert tables.host_label[slot] == tables._labels["other"]
+    assert (int(tables.host_len[slot]), int(tables.awaiting[slot])) == (before, awaiting)
+    col = tables.kv_len.col
+    for label, length in (("other", before), ("main", 1)):
+        row = np.ones((1, node.planner.narrow_cols), dtype=np.int64)
+        writes = ResidentWrites({"kv": ResidentStream("main", reads=False)}, held={"kv": {1: frozenset({label})}})
+        node.kv.resident_rows([1], np.array([slot]), row, writes)
+        assert row[0, col] == length, label
 
 
 def test_a_row_holding_a_correction_keeps_its_slot():

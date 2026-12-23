@@ -1636,13 +1636,13 @@ def test_a_value_error_from_the_route_is_a_400_as_on_the_native_route(tmp_path, 
 
 
 def test_uploads_share_the_server_s_window_budget(tmp_path):
-    """``window_share`` splits the engine between uploads; it must live on the
+    """``fanout_share`` splits the engine between concurrent fan-outs; it must live on the
     server, not on a per-request view of it."""
     server = _TranscriptionServer(["<|en|>", " Hello"], tmp_path)
     _transcribe(server)
-    share = server.window_share
+    share = server.fanout_share
     _transcribe(server)
-    assert server.window_share is share and share.uploads == 0
+    assert server.fanout_share is share and share.active == 0
 
 
 def test_a_long_upload_is_windowed_and_its_files_deleted(tmp_path):

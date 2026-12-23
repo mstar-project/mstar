@@ -31,8 +31,7 @@ from mstar.model.submodule_base import ModelInputsFromEngine
 
 
 class LLMSubmodule(SampledTokenDecoder):
-    # Capture ladder capped by `openable(sconv)` in `get_accelerator_graph_configs`
-    # (each live request holds one SCONV slot).
+    # The capture ladders, which `bind_state` caps by the SCONV slots, since each live request holds one
     DECODE_CAPTURE_BATCH_SIZES = [1, 2, 4, 8, 16, 32, 48, 64, 96, 128, 192, 256]
     MIXED_CAPTURE_BATCH_SIZES = [4, 16, 64, 128, 256]
     # The tokens a prompt or mixed step carries (`Inkling2Model.get_chunking_policies`): the largest captured
@@ -45,13 +44,11 @@ class LLMSubmodule(SampledTokenDecoder):
         # (`Engine._plan_verify_ahead`); a synchronous one's host plans them
         return frozenset({self.DECODE_WALK}) if self._asynchronous else super().resident_walks()
 
-    def get_accelerator_graph_configs(self, device: torch.device, tp_world_size: int = 1):
-        sconv = getattr(self, "state_handles", {}).get(SCONV) or getattr(self.model, "sconv", None)
-        slots = openable(sconv) if sconv is not None else None
-        if slots is not None:
-            self.DECODE_CAPTURE_BATCH_SIZES = [b for b in type(self).DECODE_CAPTURE_BATCH_SIZES if b <= slots]
-            self.MIXED_CAPTURE_BATCH_SIZES = [b for b in type(self).MIXED_CAPTURE_BATCH_SIZES if b <= slots]
-        return super().get_accelerator_graph_configs(device, tp_world_size)
+    def bind_state(self, handles: Mapping[str, Any]) -> None:
+        super().bind_state(handles)
+        slots = openable(handles[SCONV])
+        self.DECODE_CAPTURE_BATCH_SIZES = [b for b in type(self).DECODE_CAPTURE_BATCH_SIZES if b <= slots]
+        self.MIXED_CAPTURE_BATCH_SIZES = [b for b in type(self).MIXED_CAPTURE_BATCH_SIZES if b <= slots]
 
     def capture_compile_mode(self, graph_walk: str) -> str | None:
         # Inductor fusion + cuBLAS GEMMs without coordinate-descent tuning (the looped sub-block stack compiles in

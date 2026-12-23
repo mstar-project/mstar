@@ -268,11 +268,11 @@ def test_cancelling_during_the_write_cleans_up_after_the_writer(tmp_path, monkey
 
 
 def test_uploads_split_the_concurrency_cap():
-    share = driver.WindowShare
-    assert share(cap=None, uploads=3).per_upload() == driver.PARALLEL_INFLIGHT
-    assert share(cap=64, uploads=1).per_upload() == driver.PARALLEL_INFLIGHT
-    assert share(cap=64, uploads=4).per_upload() == 16
-    assert share(cap=64, uploads=100).per_upload() == 1
+    share = driver.FanoutShare
+    assert share(cap=None, active=3).per_request() == driver.PARALLEL_INFLIGHT
+    assert share(cap=64, active=1).per_request() == driver.PARALLEL_INFLIGHT
+    assert share(cap=64, active=4).per_request() == 16
+    assert share(cap=64, active=100).per_request() == 1
 
 
 @pytest.mark.parametrize("started", [False, True], ids=["unstarted", "collecting"])
@@ -384,13 +384,13 @@ def test_a_tail_and_fixed_windows_share_the_last_slot(tmp_path, cap, expected):
     cut = _text("<|en|>", "<|0.00|>", " One.", "<|20.00|>", "<|20.40|>", " cut off")
     second, third, tail = _text(" Two."), _text(" Three."), _text(" Tail.")
     server = _Server(tmp_path, [cut, tail, second, third] if cap == 1 else [cut, second, third, tail])
-    share = server.window_share = driver.WindowShare(cap=cap)
+    share = server.fanout_share = driver.FanoutShare(cap=cap)
     collect = server.collect_results
 
     async def shrink_share(request_id, raw_request=None):
         # With cap 3, two more uploads join after all three fixed windows
         # went out. The tail has to wait for the outstanding windows.
-        if share.uploads == 1 and cap == 3:
+        if share.active == 1 and cap == 3:
             share.join()
             share.join()
         return await collect(request_id, raw_request)
@@ -487,11 +487,11 @@ def test_an_upload_beside_another_keeps_its_half_of_the_cap(tmp_path):
     """Windows past the cap would wait in the conductor with their audio staged,
     so a second upload holds back the first's lookahead to its share."""
     server = _Server(tmp_path, [_text(f" w{i}") for i in range(5)])
-    server.window_share = driver.WindowShare(cap=4, uploads=1)
+    server.fanout_share = driver.FanoutShare(cap=4, active=1)
     _, result = _transcribe(server, seconds=140)
     assert result.transcript.text == "w0 w1 w2 w3 w4"
     assert server.in_flight_at_collect == [2, 2, 2, 2, 1]
-    assert server.window_share.uploads == 1
+    assert server.fanout_share.active == 1
 
 
 @requires_audio_duration

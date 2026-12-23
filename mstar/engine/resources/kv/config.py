@@ -39,8 +39,8 @@ class KVLayout(Enum):
     # ``[num_layers, max_num_pages, 2, page_size, num_kv_heads, head_dim]``: the keys of a page, then its values
     NHD = "NHD"
     # ``[num_layers, max_num_pages, page_size, num_kv_heads, 2, head_dim]``: each slot and head's key, then its value.
-    # On SM10x vLLM's decode and verify kernel loads a slot's key and value as one row, for both the rel_bias
-    # backend and draft blocks (`derive_kv_groups`).
+    # On SM10x vLLM's decode and verify kernel loads a slot's key and value as one row, for the rel_bias backend
+    # (`derive_kv_groups`).
     INTERLEAVED = "INTERLEAVED"
     # Multi-head Latent Attention: one compressed latent per token per layer,
     # ``[num_layers, max_num_pages, page_size, kv_lora_rank + qk_rope_head_dim]``.
@@ -190,8 +190,6 @@ class PagedKVConfig(KVConfig):
     # is kept for first (`keep_window`, which `derive_kv_groups` calls as the specs resolve,
     # before anything builds or sizes from the pool). One group of every layer until then.
     groups: tuple["KVGroup", ...] = field(default=(), init=False, repr=False, compare=False)
-    # A pool read only as draft blocks can interleave K/V on SM10x (`derive_kv_groups`).
-    draft_span: int = field(default=0, init=False, repr=False, compare=False)
     # the groups as `keep_window` derived them, which a placement re-pages (`placed_groups`)
     _kept_groups: tuple["KVGroup", ...] = field(default=(), init=False, repr=False, compare=False)
     # The deployment's, never the YAML's (`apply_yaml_overrides` doesn't take it): walk -> the most tokens a step writes
@@ -213,19 +211,6 @@ class PagedKVConfig(KVConfig):
             self.head_dim = self.kv_lora_rank + self.qk_rope_head_dim
         super().__post_init__()
         self.keep_window(None, ())
-
-    def select_draft_layout(self, device: torch.device, dtype: torch.dtype) -> None:
-        """Called by both builders, in either order. Only Blackwell needs K and V adjacent for draft blocks."""
-        if not self.draft_span or dtype != torch.bfloat16 or device.type != "cuda":
-            return
-        from mstar.platforms import current_platform
-
-        capability = current_platform.cuda_capability(device)
-        if capability is not None and capability[0] == 10:
-            from mstar.engine.resources.attn.rel_bias_vllm import decode_tile_fits
-
-            if decode_tile_fits(self.draft_span, self.num_qo_heads // self.num_kv_heads):
-                self.layout = KVLayout.INTERLEAVED
 
     def _check_sizes(self) -> None:
         check_sizes({"max_seq_len": self.max_seq_len, "max_num_pages": self.max_num_pages})
@@ -1276,6 +1261,9 @@ class StreamLayout:
         for span in self.spans:
             # One step writes a span that opens a step and every span after it that doesn't, of one walk.
             if span.opens_step:
+                if end and not start:
+                    # every step past the first can follow the growth
+                    end += self._grown(caps)
                 start, chunk = end, (max_chunk_tokens or {}).get(span.walk)
             if span.scratch:
                 # past what its step wrote before it, all of it live only in a step that writes it whole: a chunked

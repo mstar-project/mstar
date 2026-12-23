@@ -50,32 +50,34 @@ pub fn flatten_messages(
             let ptype = obj.get("type").and_then(Value::as_str).unwrap_or("");
             match ptype {
                 "text" => {
-                    if let Some(t) = obj.get("text").and_then(Value::as_str) {
-                        if !t.is_empty() {
-                            add_text(&mut parts, t, role);
+                    if let Some(val) = obj.get("text") {
+                        if !val.is_null() {
+                            let t = val
+                                .as_str()
+                                .ok_or_else(|| "a text part needs a string".to_string())?;
+                            if !t.is_empty() {
+                                add_text(&mut parts, t, role);
+                            }
                         }
                     }
                 }
                 "image_url" | "video_url" | "audio_url" => {
-                    let url = nested_url(obj, ptype);
-                    if !url.is_empty() {
-                        let fallback = ptype.trim_end_matches("_url");
-                        let (m, p) = media::resolve_media_ref(&url, upload_dir, allow_remote)?;
-                        let m = if m == "unknown" { fallback.to_string() } else { m };
-                        add_file(&mut parts, &mut saved.paths, m, p);
-                    }
+                    let url = media_string(obj, ptype, "url", "a URL string")?;
+                    let fallback = ptype.trim_end_matches("_url");
+                    let (m, p) = media::resolve_media_ref(url, upload_dir, allow_remote)?;
+                    let m = if m == "unknown" { fallback.to_string() } else { m };
+                    add_file(&mut parts, &mut saved.paths, m, p);
                 }
                 "input_audio" => {
                     // OpenAI-native audio input: base64 + format.
-                    let ia = obj.get("input_audio").and_then(Value::as_object);
-                    if let Some(ia) = ia {
-                        let data = ia.get("data").and_then(Value::as_str).unwrap_or("");
-                        let fmt = ia.get("format").and_then(Value::as_str).unwrap_or("wav");
-                        if !data.is_empty() {
-                            let (m, p) = media::save_base64(data, fmt, "audio", upload_dir)?;
-                            add_file(&mut parts, &mut saved.paths, m, p);
-                        }
-                    }
+                    let data = media_string(obj, ptype, "data", "a base64 data string")?;
+                    let fmt = match obj[ptype].get("format") {
+                        None | Some(Value::Null) => "wav",
+                        Some(Value::String(fmt)) => fmt,
+                        Some(_) => return Err("input_audio's format must be a string".to_string()),
+                    };
+                    let (m, p) = media::save_base64(data, fmt, "audio", upload_dir)?;
+                    add_file(&mut parts, &mut saved.paths, m, p);
                 }
                 _ => {}
             }
@@ -128,14 +130,19 @@ pub(super) fn add_text(parts: &mut Vec<Part>, text: &str, role: &str) {
     });
 }
 
-/// `{ "<key>": { "url": "..." } }` -> the url string (or "").
-pub(super) fn nested_url(obj: &Map<String, Value>, key: &str) -> String {
-    obj.get(key)
-        .and_then(Value::as_object)
-        .and_then(|o| o.get("url"))
+/// `part[ptype][field]`. A part without one is refused: dropped, the model would
+/// answer as if nothing was sent.
+fn media_string<'a>(
+    part: &'a Map<String, Value>,
+    ptype: &str,
+    field: &str,
+    needs: &str,
+) -> Result<&'a str, String> {
+    part.get(ptype)
+        .and_then(|media| media.get(field))
         .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string()
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| format!("{ptype} needs {needs}"))
 }
 
 /// `max_completion_tokens`, else `max_tokens`, as Python reads them: an
