@@ -9,6 +9,7 @@ frames and its regions' padding rows.
 
 from __future__ import annotations
 
+import logging
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -172,6 +173,9 @@ def test_duplex_specs_equal_main_s(deployment):
     by_key = {spec.resource_key: spec for spec in serving_resources(model, deployment)}
     assert by_key[MAMBA_STATE].config.blocks["conv"].dtype is None, \
         "the conv is stored in the compute dtype, bf16 at the default autocast, which main wrote out"
+    assert by_key[MAMBA_STATE].config.kv_cache == NANO_KV, \
+        "Mamba-2 writes prefix snapshots now, so its pool links to nano_kv (prefix_slots stays 0)"
+    by_key[MAMBA_STATE] = replace(by_key[MAMBA_STATE], config=replace(by_key[MAMBA_STATE].config, kv_cache=None))
     pos = by_key[TALKER_POS]
     assert pos.config.rotary_dim is None, "a counter: the talker rotates in torch, at a theta per layer kind"
     expected = _reference_specs(model)
@@ -440,7 +444,7 @@ def test_the_noise_memo_holds_the_talker_loop_s_cap_plus_one(monkeypatch):
 
 def test_the_talker_refuses_a_noise_row_past_the_loop_s_cap():
     sub = _make_talker_sub()    # 8 rows: a loop cap of 7
-    engine = SimpleNamespace(request_ids=["a"], resources={}, per_request_states=None)
+    engine = SimpleNamespace(request_ids=["a"], resources={})
     last = sub.prepare_inputs("talker_decode", _fwd("a", 7), {"new_token": [torch.tensor([5])]})
     sub.preprocess("talker_decode", engine, [last])
     past = sub.prepare_inputs("talker_decode", _fwd("a", 8), {"new_token": [torch.tensor([5])]})
@@ -521,11 +525,12 @@ PER_SESSION_POOLS = (MAMBA_STATE, ENCODER_STATE, ENCODER_FRONT, CODEC_STATE, TAL
 
 
 @pytest.mark.parametrize("key", PER_SESSION_POOLS)
-def test_duplex_refuses_a_cap_past_any_per_session_pool(key):
+def test_duplex_refuses_a_cap_past_any_per_session_pool(key, caplog):
     """Every session holds a slot in each Value's pool and in ``encoder_kv``, and its nano and talker pages, from start
     to end, through the layouts a request with the longest system prompt gets, with both loops at their cap. A cap of
-    33 needs each pool raised past its default 32 sessions, and a deployment that misses one is refused at startup,
-    naming it."""
+    33 needs each slot pool raised past its default 32 sessions, and a deployment that misses one is refused at
+    startup, naming it. A session reserves its pages at admission, so past what a page pool holds it waits there, which
+    startup logs, naming the pool."""
     model = _model()
     raised = {pool: {"max_slots": 34} for pool in (MAMBA_STATE, ENCODER_STATE, ENCODER_FRONT, CODEC_STATE, TALKER_PREV)}
     raised[ENCODER_KV] = {"max_slots": 33}
@@ -534,5 +539,11 @@ def test_duplex_refuses_a_cap_past_any_per_session_pool(key):
     assert raised.keys() == set(PER_SESSION_POOLS)
     model.validate_config_yaml({"max_concurrent_requests": 33, "resources": raised}, "c.yaml")
     del raised[key]
-    with pytest.raises(ValueError, match=f"33 concurrent requests .* resources.{key}"):
-        model.validate_config_yaml({"max_concurrent_requests": 33, "resources": raised}, "c.yaml")
+    config = {"max_concurrent_requests": 33, "resources": raised}
+    if key in (NANO_KV, TALKER_KV):
+        caplog.set_level(logging.INFO)
+        model.validate_config_yaml(config, "c.yaml")
+        assert f"resources.{key} holds fewer than max_concurrent_requests (33)" in caplog.text
+    else:
+        with pytest.raises(ValueError, match=f"33 concurrent requests .* resources.{key}"):
+            model.validate_config_yaml(config, "c.yaml")

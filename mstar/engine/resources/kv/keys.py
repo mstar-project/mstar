@@ -114,6 +114,17 @@ def page_items(
     return items
 
 
+def page_names(keys: Sequence[bytes], total: int, page_size: int, lookahead: int) -> list[bytes]:
+    """The keys that name a prompt's pages in a pool whose entries read ``lookahead`` tokens past their own position
+    (`PagedKVConfig.lookahead`): page i by the key of the page that holds the last token its entries read, which
+    commits to every token the page's KV depends on. Of a prompt of ``total`` tokens keyed ``keys``, one a page;
+    the pages whose entries read past the prompt are named by none. Without lookahead each page by its own key."""
+    if not lookahead:
+        return list(keys)
+    ahead = -(-lookahead // page_size)
+    return list(keys[ahead:ahead + max(0, (total - lookahead) // page_size)])
+
+
 def chain(
     pages_of_tokens: Sequence[Sequence[int]],
     items_by_page: Mapping[int, Sequence[PageItem]] | None = None,

@@ -39,6 +39,7 @@ DEFAULT_CONFIGS: dict[str, str] = {
     "chatterbox_multilingual": "chatterbox_multilingual.yaml",
     "chatterbox_turbo": "chatterbox_turbo.yaml",
     "cosyvoice3": "cosyvoice3.yaml",
+    "deepseek_ocr": "deepseek_ocr.yaml",
     "voxcpm2": "voxcpm2.yaml",
     "orpheus": "orpheus_colocated.yaml",
     "qwen3_omni": "qwen3omni_2gpu.yaml",
@@ -59,6 +60,7 @@ DEFAULT_CONFIGS: dict[str, str] = {
     "qwen3_asr_realtime": "qwen3_asr_realtime.yaml",
     "higgs_audio": "higgs_audio.yaml",
     "phi4mm": "phi4mm.yaml",
+    "inkling2_mini": "inkling2_mini.yaml",
     "omnilingual_asr_ctc_300m": "omnilingual_asr_ctc_300m.yaml",
     "omnilingual_asr_ctc_1b": "omnilingual_asr_ctc_1b.yaml",
     "omnilingual_asr_ctc_3b": "omnilingual_asr_ctc_3b.yaml",
@@ -84,6 +86,7 @@ DEFAULT_CONFIGS: dict[str, str] = {
     "z_image_turbo": "z_image_turbo.yaml",
     "glm52": "glm52_tp8.yaml",
     "glm5_next": "glm5_next_tp8.yaml",
+    "tlp": "tlp.yaml",
 }
 
 # qwen 3.5 series (dense)
@@ -96,6 +99,8 @@ DEFAULT_CONFIGS.update({
 DEFAULT_CONFIGS["qwen3_5_27b"] = "qwen3_5_27b_tp4.yaml"
 # Qwen3.8-27B runs on the Qwen3.5 code; TP4 like the 3.5 27B
 DEFAULT_CONFIGS["qwen3_8_27b"] = "qwen3_8_27b_tp4.yaml"
+# dense Qwen3: 8B; other sizes take --config
+DEFAULT_CONFIGS["qwen3_8b"] = "qwen3_8b.yaml"
 
 
 def _repo_root() -> Path:
@@ -172,6 +177,8 @@ def _next_steps(model: str, host: str, port: int, api_key_set: bool = False) -> 
     # These three also chat on /generate, with no OpenAI adapter.
     if chat or model in ("bagel_cfg_parallel", "command_a_plus", "minicpm_o"):
         lines.append("    print(client.chat(\"Hello!\").text)")
+    if model == "deepseek_ocr":
+        lines.append("    print(client.chat(\"Free OCR.\", images=[\"page.png\"]).text)")
     if model in ("bagel", "bagel_cfg_parallel"):
         lines.append("    open(\"out.png\",\"wb\").write(client.generate_image(\"a cat in a hat\"))")
     if model in ("cosmos3", "cosmos3_super"):
@@ -270,9 +277,13 @@ def _next_steps(model: str, host: str, port: int, api_key_set: bool = False) -> 
 
 
 def _serve(args: argparse.Namespace) -> None:
+    from mstar.platforms import apply_visible_devices
+
     config = _resolve_config(args.model, args.config)
-    if args.gpus is not None:
-        os.environ["CUDA_VISIBLE_DEVICES"] = args.gpus
+    try:
+        apply_visible_devices(args.gpus)
+    except ValueError as e:  # the env picks GPUs inconsistently (ROCm)
+        raise SystemExit(f"mstar: {e}") from None
     if args.compile_level is not None:
         os.environ["MSTAR_COMPILE_LEVEL"] = str(args.compile_level)
 
@@ -305,11 +316,6 @@ def _serve(args: argparse.Namespace) -> None:
         argv += ["--timeout", str(args.timeout)]
     if args.tcp_transfer_device:
         argv += ["--tcp-transfer-device", args.tcp_transfer_device]
-    if args.python_frontend:
-        if args.rust_frontend or args.rust_frontend_bin:
-            raise SystemExit("mstar: --python-frontend serves without mstar-server, "
-                             "so it takes no --rust-frontend(-bin)")
-        argv += ["--python-frontend"]
     if args.rust_frontend_bin:
         argv += ["--rust-frontend-bin", args.rust_frontend_bin]
 
@@ -346,7 +352,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="require 'Authorization: Bearer <key>' on every route except /health "
              "and /metrics (default: MSTAR_API_KEY; unset means no check)",
     )
-    serve.add_argument("--gpus", default=None, help="CUDA_VISIBLE_DEVICES, e.g. '0' or '0,1,2'")
+    serve.add_argument(
+        "--gpus", default=None,
+        help="GPUs to use, e.g. '0' or '0,1,2' (sets CUDA_VISIBLE_DEVICES, and HIP_VISIBLE_DEVICES on ROCm)",
+    )
     serve.add_argument(
         # unset leaves MSTAR_COMPILE_LEVEL alone, whose own default is 1
         "-O", "--compile-level", dest="compile_level", type=int, default=None, choices=[0, 1, 2],
@@ -387,11 +396,6 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument(
         "--tcp-transfer-device", default=None,
         help="network device for TCP tensor transport (default: auto)",
-    )
-    serve.add_argument(
-        "--python-frontend", action="store_true",
-        help="serve HTTP from the deprecated uvicorn/FastAPI frontend instead "
-             "of mstar-server, the default",
     )
     # the default since mstar-server became it; kept so existing commands run
     serve.add_argument("--rust-frontend", action="store_true", help=argparse.SUPPRESS)

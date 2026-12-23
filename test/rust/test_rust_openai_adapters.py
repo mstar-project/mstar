@@ -4,8 +4,8 @@ the Rust frontend translates requests with its port of that class.
 
 Checks, against ``ADAPTER_REGISTRY`` itself: every class and surface the Rust
 frontend serves or lists as not ported yet; for each chat class, that a chat
-reaches the backend as the Python adapter builds it; and, where fastapi is
-installed, that both frontends answer a chat with the same status and body.
+reaches the backend as the Python adapter builds it; and that ``mstar-server``
+answers chats and ``/v1/audio/voices`` per its OpenAI HTTP contract.
 Skipped unless the ``mstar_rust`` extension is installed and the server binary
 is built."""
 import base64
@@ -27,17 +27,19 @@ pytest.importorskip("mstar_rust")
 from test_rust_frontend import (
     _USAGE,
     BINARY,
-    _Chunk,
     _free_port,
     _model_stack,
     _StubAPIServer,
     _wait_healthy,
 )
 
-from mstar.api_server.entrypoint import APIServer
-from mstar.api_server.openai.adapters import ADAPTER_REGISTRY, OpenAIAdapter
-from mstar.api_server.rust_frontend import OPENAI_ADAPTER_ENV, openai_adapter_class
-from mstar.api_server.served_models import ServedModels
+from mstar.api_server.openai.adapters import ADAPTER_REGISTRY, CHAT_REQUEST_FIELDS, ChatLimits, OpenAIAdapter
+from mstar.api_server.rust_frontend import (
+    CHAT_TEMPLATE_ENV,
+    OPENAI_ADAPTER_ENV,
+    chat_template_facts,
+    openai_adapter_class,
+)
 
 pytestmark = pytest.mark.skipif(BINARY is None, reason="mstar-server binary not built")
 
@@ -49,6 +51,8 @@ ROUTES = {
     "videos": ("/v1/videos/generations", {"prompt": "a cat"}),
     # a JSON body carries no upload: a served route refuses it with a 400, not a 404
     "transcriptions": ("/v1/audio/transcriptions", {"model": "m"}),
+    "messages": ("/v1/messages", {"model": "m", "max_tokens": 8, "messages": [{"role": "user", "content": "hi"}]}),
+    "responses": ("/v1/responses", {"model": "m", "input": "hi"}),
 }
 # Surfaces the Python adapter serves and mstar-server does not yet (#742).
 NOT_PORTED: set[tuple[str, str]] = set()
@@ -63,11 +67,26 @@ def _model_of(cls: str) -> str:
     return next(m for m, a in ADAPTER_REGISTRY.items() if type(a).__name__ == cls)
 
 
+class _Served:
+    """The served model as the launcher reads it: a prompt of at most 4,096 tokens."""
+
+    def prompt_limit(self):
+        return 4096
+
+
+# what GLM chat's caps are, as the launcher passes them for _Served
+LIMITS = ChatLimits.of(_Served())
+
+
 @contextlib.contextmanager
 def _mock_server(adapter_class: str):
-    """mstar-server with no backend (its mock generator), for ``adapter_class``."""
+    """mstar-server with no backend (its mock generator), for ``adapter_class``,
+    with the chat template facts the launcher passes for it."""
     port = _free_port()
     env = dict(os.environ, **{OPENAI_ADAPTER_ENV: adapter_class})
+    facts = chat_template_facts(_classes().get(adapter_class), _Served())
+    if facts is not None:
+        env[CHAT_TEMPLATE_ENV] = json.dumps(facts)
     proc = subprocess.Popen([BINARY, "some_model", str(port)], env=env,
                             stderr=subprocess.PIPE, text=True)
     try:
@@ -159,15 +178,15 @@ CHAT = {
     "temperature": 0.5, "top_p": 0.8, "max_completion_tokens": 16, "max_tokens": 64, "seed": 3,
     "modalities": ["text", "audio"], "audio": {"voice": "Ethan"},
     "repetition_penalty": 1.05, "top_k": 20,
-    # a template key named like a refused field reaches the model, as the flat off one is dropped first
-    "chat_template_kwargs": {"enable_thinking": False, "current_date": "2026-11-08", "logprobs": True},
+    "chat_template_kwargs": {"enable_thinking": False, "current_date": "2026-11-08"},
     "tools": [], "tool_choice": "auto", "logprobs": False,
 }
 
 # ChatCompletionRequest's declared fields; the rest is model_extra.
 DECLARED = {"messages": None, "model": None, "temperature": None, "top_p": None,
             "max_tokens": None, "max_completion_tokens": None, "n": 1, "seed": None,
-            "stop": None, "stream": False, "stream_options": None, "modalities": None, "audio": None}
+            "stop": None, "include_stop_str_in_output": False, "stream": False, "stream_options": None,
+            "modalities": None, "audio": None}
 
 
 def _python_request(body: dict):
@@ -193,14 +212,17 @@ def _chat_classes() -> list[str]:
                   if a.supports_chat and (c, "chat") not in NOT_PORTED)
 
 
-# Text-only chat refuses the multimodal CHAT body; its own table is below.
-TEXT_ONLY_CHAT = {"TextChatAdapter"}
+# Text-only chat refuses the multimodal CHAT body; its own table is below,
+# GlmChatAdapter's in test_rust_glm_chat.py and InklingChatAdapter's in
+# test_rust_inkling_chat.py.
+TEXT_ONLY_CHAT = {"TextChatAdapter", "GlmChatAdapter", "InklingChatAdapter"}
 CHAT_CLASSES = [c for c in _chat_classes() if c not in TEXT_ONLY_CHAT]
 
 
 def test_the_chat_classes_are_the_ones_this_pr_ports():
     assert _chat_classes() == [
-        "BagelAdapter", "Cosmos3EdgeAdapter", "Qwen3OmniAdapter", "Qwen3_5Adapter", "TextChatAdapter",
+        "BagelAdapter", "Cosmos3EdgeAdapter", "GlmChatAdapter", "InklingChatAdapter", "Qwen3OmniAdapter",
+        "Qwen3_5Adapter", "TextChatAdapter",
     ]
 
 
@@ -217,6 +239,26 @@ def test_a_chat_class_listed_as_not_ported_passes_the_route_and_chat_checks(monk
     assert cls in _classes()
     assert cls not in _chat_classes()
     _check_routes(cls)
+
+
+@pytest.mark.parametrize("cls", _chat_classes())
+def test_a_request_field_under_chat_template_kwargs_is_refused_alike(cls, tmp_path):
+    """Every chat class refuses each of Python's ``CHAT_REQUEST_FIELDS``, and generation knobs and the LoRA
+    adapter, nested there with the Python adapter's 400, so mstar-server's list is Python's; a template variable
+    beside it changes nothing."""
+    pytest.importorskip("pydantic")
+    adapter = ADAPTER_REGISTRY[_model_of(cls)]
+    knobs = ["top_k", "min_p", "max_output_tokens", "max_new_tokens", "talker_temperature", "ignore_eos",
+             "lora_adapter"]
+    with _mock_server(cls) as (port, _proc):
+        for field in sorted(CHAT_REQUEST_FIELDS) + knobs:
+            body = {"messages": [{"role": "user", "content": "hi"}],
+                    "chat_template_kwargs": {"current_date": "2026-11-08", field: True}}
+            with pytest.raises(ValueError) as refusal:
+                adapter.chat_to_request(_python_request(body), tmp_path, LIMITS)
+            assert str(refusal.value).startswith(f"{field} is a request field"), (cls, field, refusal.value)
+            status, data = _post(port, ROUTES["chat"][0], body)
+            assert (status, json.loads(data)["error"]["message"]) == (400, str(refusal.value)), (cls, field)
 
 
 @pytest.mark.parametrize("fields", [{}, {"max_completion_tokens": 0}], ids=["fields", "zero-max"])
@@ -287,30 +329,32 @@ def test_an_image_chat_takes_the_data_urls_the_python_adapter_takes(cls, tmp_pat
             assert _files(sub["files"]) == _files(want.file_paths) == {"image": [base64.b64decode(PNG)]}, name
 
 
-# ── both frontends answer a chat the same way ────────────────────────────────
+# Parts whose text or media can't be read, each sent beside a text part that would be answered on its own.
+MEDIA_FIELDS = {"image_url": "url", "video_url": "url", "audio_url": "url", "input_audio": "data"}
+MALFORMED_PARTS = [
+    *({"type": "text", "text": text} for text in (123, ["hi"], True)),
+    *({"type": kind} for kind in MEDIA_FIELDS),
+    *({"type": kind, kind: media} for kind, field in MEDIA_FIELDS.items() for media in (
+        None, {}, [], 0, "", "https://example.com/a", {field: None}, {field: 123}, {field: ""})),
+    {"type": "input_audio", "input_audio": {"data": "aGk=", "format": 5}},
+]
 
-class _PythonServer:
-    """What the Python routes call on APIServer, replying as the stub does."""
 
-    open_result_stream = APIServer.open_result_stream
-    lora_kwargs = APIServer.lora_kwargs
+@pytest.mark.parametrize("cls", CHAT_CLASSES)
+def test_a_malformed_part_is_refused_as_the_python_adapter_refuses_it(cls, tmp_path):
+    model = _model_of(cls)
+    stub = _StubAPIServer()
+    with _model_stack(model, stub) as (port, _upload):
+        for part in MALFORMED_PARTS:
+            body = {"messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}, part]}]}
+            with pytest.raises(ValueError) as refusal:
+                ADAPTER_REGISTRY[model].chat_to_request(_python_request(body), tmp_path)
+            status, data = _post(port, ROUTES["chat"][0], body, timeout=30)
+            assert (status, json.loads(data)["error"]["message"]) == (400, str(refusal.value)), part
+    assert not stub.submitted
 
-    def __init__(self, model_name, upload_dir):
-        self.model_name, self.upload_dir, self.model = model_name, upload_dir, None
-        self.served_models = ServedModels.of(model_name, None)
-        self.tail = []
 
-    def submit_request(self, **kwargs):
-        if kwargs.get("report_usage"):
-            self.tail = [_Chunk("usage", b"", _USAGE)]
-        return kwargs["request_id"]
-
-    async def collect_results(self, request_id, raw_request=None):
-        return [_Chunk("text", b"Hello "), _Chunk("text", b"world"), *self.tail]
-
-    async def iter_result_chunk_batches(self, request_id):
-        yield [_Chunk("text", b"Hello ")]
-        yield [_Chunk("text", b"world"), *self.tail]
+# ── chat HTTP/SSE response and refusal contracts ─────────────────────────────
 
 
 def _normalized(status, data: bytes, stream: bool):
@@ -341,32 +385,92 @@ PARITY_CASES = {
     "tool-call": ({"messages": [{"role": "user", "content": "hi"}], "tool_choice": "required"}, False),
     "json-mode": ({"messages": [{"role": "user", "content": "hi"}], "response_format": {"type": "json_object"}},
                   False),
+    # read flat, it was a 200 with no log probs
+    "nested-logprobs": ({"messages": [{"role": "user", "content": "hi"}],
+                         "chat_template_kwargs": {"enable_thinking": False, "logprobs": True}}, False),
     "bad-role": ({"messages": [{"role": "tool", "content": "42"}]}, False),
     # remote fetch is off unless MSTAR_ALLOW_REMOTE=1, and a server path never reads
     "remote-image": (_image_chat("https://example.com/page.png"), False),
     "server-path-image": (_image_chat("/etc/hosts"), False),
 }
 
+_CHAT_REFUSALS = {
+    "tool-call": "tool calling is not supported for this model",
+    "json-mode": "response_format needs constrained decoding; only {'type': 'text'} is served",
+    "nested-logprobs": "logprobs is a request field, not a template variable: chat_template_kwargs can't carry it",
+    "bad-role": "a message's role must be system, developer, user or assistant, not 'tool'",
+    "remote-image": (
+        "Remote media fetch is disabled on this server: send the media inline as a data: URL "
+        "(MSTAR_ALLOW_REMOTE=1 lets a server fetch http(s) URLs)"
+    ),
+    "server-path-image": "server file paths are refused; send media as a data URL or a file upload",
+}
+
+_EXPECTED_USAGE = {
+    "prompt_tokens": _USAGE["prompt_tokens"],
+    "completion_tokens": _USAGE["completion_tokens"],
+    "total_tokens": _USAGE["prompt_tokens"] + _USAGE["completion_tokens"],
+}
+
 
 @pytest.mark.parametrize("case", sorted(PARITY_CASES))
 @pytest.mark.parametrize("model", ["qwen3_5_0.8b", "cosmos3_edge", "pi05"])
-def test_both_frontends_answer_a_chat_with_the_same_status_and_body(case, model, tmp_path, monkeypatch):
-    pytest.importorskip("fastapi")
-    from fastapi.testclient import TestClient
-
-    from mstar.api_server import entrypoint
-
+def test_both_frontends_answer_a_chat_with_the_same_status_and_body(case, model, monkeypatch):
     monkeypatch.delenv("MSTAR_ALLOW_REMOTE", raising=False)
     body, stream = PARITY_CASES[case]
-    monkeypatch.setattr(entrypoint, "api_server", _PythonServer(model, tmp_path))
-    py = TestClient(entrypoint.app).post("/v1/chat/completions", json=body)
-    with _model_stack(model, _StubAPIServer()) as (port, _upload):
+    stub = _StubAPIServer()
+    with _model_stack(model, stub) as (port, _upload):
         rust = _post(port, "/v1/chat/completions", body, timeout=30)
-    assert _normalized(*rust, stream) == _normalized(py.status_code, py.content, stream)
-    if (case, model) == ("remote-image", "qwen3_5_0.8b"):
-        # the refusal says what to send instead, and how the operator turns fetching on
-        assert py.status_code == 400
-        assert "send the media inline as a data: URL" in py.text and "MSTAR_ALLOW_REMOTE=1" in py.text
+    status, payload = _normalized(*rust, stream)
+    if model == "pi05":
+        assert (status, payload) == (404, {"error": {
+            "message": "Model 'pi05' has no OpenAI-compatible adapter; use POST /generate",
+            "type": "model_not_found",
+            "code": 404,
+        }})
+        assert not stub.submitted
+        return
+    if case in _CHAT_REFUSALS:
+        assert (status, payload) == (400, {"error": {
+            "message": _CHAT_REFUSALS[case],
+            "type": "invalid_request_error",
+            "code": 400,
+        }})
+        assert not stub.submitted
+        return
+    if not stream:
+        assert (status, payload) == (200, {
+            "id": "*",
+            "object": "chat.completion",
+            "created": "*",
+            "model": model,
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": "Hello world"},
+                "finish_reason": _USAGE["finish_reason"],
+            }],
+            "usage": _EXPECTED_USAGE,
+        })
+        return
+    assert status == 200
+    assert payload[-1] == "[DONE]"
+    chunks = payload[:-1]
+    assert all(
+        c["id"] == "*" and c["created"] == "*"
+        and c["object"] == "chat.completion.chunk" and c["model"] == model
+        for c in chunks
+    )
+    if case == "chat-stream-usage":
+        assert chunks[-1]["choices"] == [] and chunks[-1]["usage"] == _EXPECTED_USAGE
+        choice_chunks = chunks[:-1]
+        assert all(c.get("usage") is None for c in choice_chunks)
+    else:
+        choice_chunks = chunks
+        assert all(c["choices"] for c in choice_chunks)
+        assert all(c.get("usage") is None for c in chunks)
+    assert choice_chunks[0]["choices"][0]["delta"]["role"] == "assistant"
+    assert "".join(c["choices"][0]["delta"].get("content", "") for c in choice_chunks) == "Hello world"
+    assert choice_chunks[-1]["choices"][0]["finish_reason"] == _USAGE["finish_reason"]
 
 
 # ── GET /v1/audio/voices ─────────────────────────────────────────────────────
@@ -392,54 +496,68 @@ def _get(port, path, timeout=15):
 
 @pytest.mark.parametrize("model,voiced", [("orpheus", True), ("orpheus", False), ("qwen3_5_0.8b", True)],
                          ids=["voices", "no-voice-list", "not-a-speech-model"])
-def test_both_frontends_list_the_voices_alike(model, voiced, tmp_path, monkeypatch):
-    """Both ask the model (``serving_speech.list_voices``) per request, so a voice
-    added while serving shows on both; a model with none, or no speech surface,
-    gets the same 404."""
-    pytest.importorskip("fastapi")
-    from fastapi.testclient import TestClient
-
-    from mstar.api_server import entrypoint
-
-    server = _PythonServer(model, tmp_path)
+def test_both_frontends_list_the_voices_alike(model, voiced):
+    """``/v1/audio/voices`` queries the model per request, so a voice added while
+    serving appears immediately; a model with no voice list or no speech surface
+    answers 404."""
     stub = _StubAPIServer()
-    server.model = stub.model = _VoicedModel() if voiced else None
-    monkeypatch.setattr(entrypoint, "api_server", server)
-    py = TestClient(entrypoint.app)
+    stub.model = _VoicedModel() if voiced else None
     with _model_stack(model, stub) as (port, _upload):
         for added in ([], ["nova"]):
             if voiced:
-                server.model.voices += added
-            expected = py.get("/v1/audio/voices")
+                stub.model.voices += added
             status, body = _get(port, "/v1/audio/voices")
-            assert (status, json.loads(body)) == (expected.status_code, expected.json())
+            payload = json.loads(body)
+            if model != "orpheus":
+                assert (status, payload) == (404, {"error": {
+                    "message": f"Model '{model}' does not support this endpoint",
+                    "type": "invalid_request_error",
+                    "code": 404,
+                }})
+            elif not voiced:
+                assert (status, payload) == (404, {"error": {
+                    "message": f"Model '{model}' does not publish a voice list",
+                    "type": "invalid_request_error",
+                    "code": 404,
+                }})
+            else:
+                want_voices = [{"id": v, "name": v} for v in stub.model.voices]
+                assert (status, payload) == (200, {
+                    "object": "list",
+                    "voices": want_voices,
+                    "default_voice": "tara",
+                })
     if voiced and model == "orpheus":
-        assert expected.json()["voices"][-1] == {"id": "nova", "name": "nova"}
+        assert payload["voices"][-1] == {"id": "nova", "name": "nova"}
 
 
 # ── text-only chat (TextChatAdapter) ─────────────────────────────────────────
 
 def _text(**fields):
-    return {"model": "glm52", "messages": [{"role": "user", "content": "Bonjour, 世界"}], **fields}
+    return {"model": "ripple_65b", "messages": [{"role": "user", "content": "Bonjour, 世界"}], **fields}
 
 
 TEXT_CHAT_CASES = {
     "accepted": _text(temperature=0.3, top_p=0.9, max_tokens=16, seed=2, top_k=5),
     # one input modality per part, or a model that rebuilds its turns from them keeps only the first
-    "multi-turn": {"model": "glm52", "messages": [
+    "multi-turn": {"model": "ripple_65b", "messages": [
         {"role": "system", "content": "be brief"}, {"role": "user", "content": "hi"},
         {"role": "assistant", "content": "hello"}, {"role": "user", "content": "again"},
     ]},
     "text-response-format": _text(response_format={"type": "text"}, best_of=1, n=1, logprobs=False),
-    "image": {"model": "glm52", "messages": [{"role": "user", "content": [
+    "image": {"model": "ripple_65b", "messages": [{"role": "user", "content": [
         {"type": "text", "text": "what is it"},
         {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{PNG}"}},
     ]}]},
-    "no-text": {"model": "glm52", "messages": [{"role": "user", "content": ""}]},
+    "no-text": {"model": "ripple_65b", "messages": [{"role": "user", "content": ""}]},
     "zero-max-tokens": _text(max_tokens=0),
     "zero-max-completion-tokens": _text(max_completion_tokens=0),
     "n": _text(n=2),
     "stop": _text(stop=["\n"]),
+    "stop-included": _text(stop="END", include_stop_str_in_output=True),
+    "stop-empty-string": _text(stop=""),
+    "stop-false": _text(stop=False),
+    "five-stops": _text(stop=["a", "b", "c", "d", "e"]),
     "logprobs": _text(logprobs=True),
     "logit-bias": _text(logit_bias={"50256": -100}),
     "presence-penalty": _text(presence_penalty=0.5),
@@ -460,11 +578,11 @@ def test_a_text_only_chat_is_refused_or_submitted_as_python_does(case, tmp_path)
 
     body = TEXT_CHAT_CASES[case]
     try:
-        want, refusal = ADAPTER_REGISTRY["glm52"].chat_to_request(_python_request(body), tmp_path), None
+        want, refusal = ADAPTER_REGISTRY["ripple_65b"].chat_to_request(_python_request(body), tmp_path), None
     except ValueError as e:
         want, refusal = None, str(e)
     stub = _StubAPIServer()
-    with _model_stack("glm52", stub) as (port, _upload):
+    with _model_stack("ripple_65b", stub) as (port, _upload):
         status, data = _post(port, ROUTES["chat"][0], body, timeout=30)
     if refusal is not None:
         assert (status, json.loads(data)["error"]["message"]) == (400, refusal)

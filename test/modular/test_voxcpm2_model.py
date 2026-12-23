@@ -14,6 +14,7 @@ import http.client
 import importlib.util
 import io
 import json
+import logging
 import math
 import urllib.error
 from dataclasses import replace
@@ -550,20 +551,23 @@ def test_max_text_tokens_must_be_a_positive_int(checkpoint, bad):
         VoxCPM2Model(model_path_hf=str(checkpoint), max_text_tokens=bad)
 
 
-def test_shipped_cap_fits_both_caches_at_the_full_context(model):
+def test_shipped_cap_fits_both_caches_at_the_full_context(model, caplog):
     """Each LM cache holds the shipped ``max_concurrent_requests`` at the full
-    context; one more request, or a smaller cache, is refused at startup."""
+    context. A request reserves its pages at admission, so past that it waits
+    there, which startup logs; a cache too small for one request is refused."""
+    caplog.set_level(logging.INFO)
     deployment = yaml.safe_load(CONFIG_PATH.read_text())
     cap = deployment["max_concurrent_requests"]
     assert cap == VoxCPM2Model.DEFAULT_MAX_CONCURRENT
     model.validate_config_yaml(deployment, "voxcpm2.yaml")
+    assert "wait there for pages" not in caplog.text
     per_request = -(-model.config.max_length // 128)
     for spec in node_resources(model):
         if hasattr(spec.config, "max_num_pages"):
             assert spec.config.max_num_pages == 1 + cap * per_request
-    with pytest.raises(ValueError, match=rf"{cap + 1} concurrent requests .*resources\.base_kv"):
-        model.validate_config_yaml({**deployment, "max_concurrent_requests": cap + 1}, "voxcpm2.yaml")
-    small = {**deployment, "resources": {"res_kv": {"max_num_pages": cap * per_request}}}
+    model.validate_config_yaml({**deployment, "max_concurrent_requests": cap + 1}, "voxcpm2.yaml")
+    assert "resources.base_kv holds fewer" in caplog.text
+    small = {**deployment, "resources": {"res_kv": {"max_num_pages": per_request}}}
     with pytest.raises(ValueError, match=r"resources\.res_kv"):
         model.validate_config_yaml(small, "voxcpm2.yaml")
     large = {"max_concurrent_requests": 2 * cap, "resources": {

@@ -13,19 +13,23 @@ from typing import TYPE_CHECKING, Any, overload
 import torch
 
 from mstar.engine.resources.sampler.utils import FUSED_DRAW_MAX_VOCAB, FusedDrawArgs
-from mstar.engine.resources.step import Segment, StepHandle
+from mstar.engine.resources.step import PIECEWISE_WALK, Segment, StepHandle
 from mstar.engine.state.contract import (
     EMPTY,
     Array,
     ArrayStep,
     CausalConv,
     GatedDeltaNet,
+    KimiDelta,
+    KimiDeltaWeights,
     Mamba2,
     Op,
     Reached,
     Sampler,
     SeqShard,
+    read_layers,
 )
+from mstar.engine.verify_cut import SpecCounts
 
 if TYPE_CHECKING:
     from mstar.engine.state.state_op import StateOp
@@ -39,6 +43,59 @@ def segments_of(declared: ArrayStep, step) -> Sequence[Segment]:
 def pool_layers(array: Array) -> dict[int, int]:
     """Each of ``array``'s layers to its index in the array's pool, which holds only those layers, in order."""
     return {layer: i for i, layer in enumerate(sorted(array.layers))}
+
+
+# what an array handle holds of the open step's calls: every field `begin_step` sets or clears
+STEP_CALLS = (
+    "_step", "_region_rows", "_segments", "label", "_keep", "_capturing", "_held", "_held_layer", "_kept", "_scratch",
+    "_read", "_read_unwritten", "_updated",
+)
+
+
+class VerifyRun:
+    """What runs an array's verify steps, which the handle opens and closes with each step. This base is the run of an
+    array whose storage binds no verify entry, and it refuses a verify step and `settle`."""
+
+    holds_corrections: bool = False
+
+    def __init__(self, handle: "ArrayHandle"):
+        self.handle = handle
+
+    def set_lag(self, lag: int) -> None:
+        """Let each step's correction fall due ``lag`` commits after its own (no-op where no corrections are held)."""
+
+    def apply_held(self) -> frozenset:
+        """Apply every correction this run's resources hold, returning the affected request ids."""
+        return frozenset()
+
+    def begin(self, declared: ArrayStep, segments: Sequence[Segment], ctx) -> None:
+        """Refuse what ``declared`` asks of a verify step that this run can't settle, replays aside."""
+        if declared.verify:
+            raise self.handle._refusal("a verify step, and the array declares no verify span")
+
+    def settle(self, kept: torch.Tensor) -> None:
+        raise self.handle._refusal("settle, and the array declares no verify span")
+
+    def _check_counts(self, kept: torch.Tensor) -> None:
+        """Refuse ``kept`` other than one int count per row of the step, padding rows included: a settle would
+        broadcast one count to every row, or truncate fractional ones. Its values reach the host only on a pool that
+        rewinds (`_Counts.delta` checks them)."""
+        rows = len(self.handle._segments)
+        if tuple(kept.shape) != (rows,) or kept.dtype not in (torch.int32, torch.int64):
+            raise self.handle._refusal(f"settle with {kept.dtype} counts of shape {tuple(kept.shape)}, and a verify "
+                                       f"step of {rows} rows takes one int count per row, padding rows included")
+
+    def check_read(self) -> None:
+        """Refuse a read of the whole entry, where part of it lives elsewhere between verify steps."""
+
+    def check_update(self) -> None:
+        """Refuse an update after this step's settle."""
+
+    def end(self, ctx) -> None:
+        """Refuse a verify step whose calls didn't settle it, in an eager step or at capture."""
+
+    def commit(self, ctx) -> None:
+        """Hand the resources what a verify step kept, before they commit it."""
 
 
 class ArrayHandle(StepHandle):
@@ -61,6 +118,11 @@ class ArrayHandle(StepHandle):
     rope_dtype: torch.dtype | None = None
     # the cause `write` is refused with on an append-only array's handle; None leaves it "no layout yet"
     _write_refused: str | None = None
+    # whether a step may set `eager_add`: this storage can run the array's calls outside the captured graph
+    takes_eager_add = False
+    # what a region run eagerly inside the open step sets aside while its own calls answer to its step
+    # (`begin_region`); None where they count as the open step's
+    _step_calls: tuple[str, ...] | None = None
 
     def __init__(self, array: Array, resources: Mapping[str, Any]):
         self.array = array
@@ -70,6 +132,13 @@ class ArrayHandle(StepHandle):
         self.label = "main"
 
         self._pool_layer = pool_layers(array)
+        # replaced by the run of the array's verify entry, where its storage binds one
+        self.verify = VerifyRun(self)
+        # each layer a scratch-only read reads, with its key; analysis keeps a layer's reads scratch-only on every
+        # walk or on none
+        self._scratch_reads = {
+            layer: key for key, read in array.reads.items() if read.scratch_only for layer in read_layers(array, read)
+        }
 
         # This step's segments, and its calls, checked in eager steps and at capture.
         # `_held` is the k and v an add left for `_held_layer`'s read, on a kernel that takes them there.
@@ -89,6 +158,7 @@ class ArrayHandle(StepHandle):
         self._read: set[int] = set()
         self._read_unwritten: set[int] = set()
         self._updated: set[tuple[str, int]] = set()
+        self._outer: dict[str, Any] | None = None
 
     def _refusal(self, cause: str) -> ValueError:
         return ValueError(f"Array {self.name!r}: {cause}")
@@ -118,7 +188,7 @@ class ArrayHandle(StepHandle):
         self._segments = segments_of(declared, step) or ()
         if self._segments:
             self.label = self._segments[0].label
-        # on a replay too, whose `eager_add` adds still run
+        # on a replay too, whose `eager_add` calls still run
         self._keep = declared.keep
         self._capturing = step.ctx.capture
         for calls in (self._kept, self._scratch, self._read, self._read_unwritten, self._updated):
@@ -126,12 +196,24 @@ class ArrayHandle(StepHandle):
         # before the replay's return, since a captured step's writes reach this on a replay
         if declared.host:
             self._check_host_writes(declared, step.ctx)
+        self.verify.begin(declared, self._segments, step.ctx)
+        if declared.eager_add and step.ctx.resident is not None:
+            # a replay skips the step's checks, and the capture's declaration may not have set it
+            raise self._refusal("a resident step sets eager_add, and its calls outside the graph would address the "
+                                "host's last plan, another step's")
         if step.ctx.replays:
             return
         self._check_step(declared, self._segments, step.ctx)
 
     def check_step(self, step) -> None:
-        if step.ctx.replays or not self._keep:
+        declared = step.state[self.name]
+        if step.ctx.replays:
+            # a replay's calls ran in its graph, unseen here, but an eager_add step's ran here
+            if self._keep and declared.eager_add:
+                self._check_covered(declared, step.ctx)
+            return
+        self.verify.end(step.ctx)
+        if not self._keep:
             return
         only_scratch = self._scratch - self._kept
         if only_scratch:
@@ -143,8 +225,13 @@ class ArrayHandle(StepHandle):
         if self._unwritten():
             raise self._refusal(f"the step ends with layer {self._held_layer}'s add unread, on a kernel that takes k "
                                 "and v at the read, so nothing keeps it")
-        declared = step.state[self.name]
-        if not self._calls_cover(declared, step.ctx):
+        # a capture runs the forward alone, and an eager_add step's calls run outside it
+        if declared.eager_add and step.ctx.capture:
+            return
+        self._check_covered(declared, step.ctx)
+
+    def _check_covered(self, declared: ArrayStep, ctx) -> None:
+        if not self._calls_cover(declared, ctx):
             rows = [
                 segment.request_id for segment in self._segments if segment.span
                 and (segment.request_id, segment.label) not in declared.placeholders
@@ -171,11 +258,40 @@ class ArrayHandle(StepHandle):
                 (segment.request_id, segment.label)
                 for segment in segments_of(step.state[self.name], step) if segment.span
             )
+        self.verify.commit(step.ctx)
 
     def end_step(self, step) -> None:
         self._open = False
         self._step = None
         self._held = self._held_layer = None
+
+    def begin_region(self, step) -> None:
+        if self._step_calls is None or not self._open:
+            return
+        self._outer = {
+            name: value.copy() if isinstance(value, set | dict) else value
+            for name in self._step_calls for value in (getattr(self, name),)
+        }
+        # as `end_step` leaves them, so an add the open step holds for its read isn't the region's
+        self._open = False
+        self._held = self._held_layer = None
+        self.begin_step(step)
+
+    def end_region(self, step, ran: bool) -> None:
+        """Back to the open step, which counts the rows the region listed at span 1 or more as given entries, as it
+        counts a replay's."""
+        if self._outer is None:
+            return
+        try:
+            if ran:
+                self.check_step(step)
+            rows = {(segment.request_id, segment.label) for segment in self._segments if segment.span}
+        finally:
+            self.end_step(step)
+            for name, value in self._outer.items():
+                setattr(self, name, value)
+            self._outer, self._open = None, True
+        self._region_rows |= rows
 
     def _check_host_writes(self, declared: ArrayStep, ctx) -> None:
         raise self._refusal("a host write, and the array declares no host fields")
@@ -194,6 +310,13 @@ class ArrayHandle(StepHandle):
                                 f"{sorted(declared_labels)}")
         if declared.advance is not None or declared.position_ids is not None:
             _positions(self, "a step sets advance or position_ids, and the array declares no positions")
+        if declared.eager_add and not self.takes_eager_add:
+            raise self._refusal("a step sets eager_add, and this array's calls run only in the forward")
+        if declared.eager_add and ctx.graph_walk == PIECEWISE_WALK:
+            # its replay counts its rows as given entries (`commit_step`), so nothing would check those calls ran
+            raise self._refusal("a region's step sets eager_add, and a region's calls run in its graph")
+        if declared.starts and self.array.start_lengths is None:
+            raise self._refusal("a step names starts, and the array declares no start_lengths")
         self._check_storage(declared, segments, ctx)
 
     def _check_labels(self, labels: set[str], segments) -> None:
@@ -203,8 +326,8 @@ class ArrayHandle(StepHandle):
     @abstractmethod
     def _check_storage(self, declared: ArrayStep, segments, ctx) -> None:
         """Refuse what ``declared`` asks of this array's storage that it can't do."""
-        if declared.placeholders or declared.eager_add:
-            raise self._refusal("a step sets placeholders or eager_add, and the array has no paged entries to add to")
+        if declared.placeholders:
+            raise self._refusal("a step sets placeholders, and the array has no paged entries to hold a place in")
 
     def _check_open(self, call: str) -> None:
         if not self._open:
@@ -230,6 +353,11 @@ class ArrayHandle(StepHandle):
             raise self._refusal(f"read on layer {layer}, which the array doesn't declare")
         if self._held_layer not in (None, layer):
             raise self._refusal(f"a read on layer {layer} would take the add of layer {self._held_layer}")
+        # a kept add is the layer's last, so a layer in `_scratch` and not in `_kept` last added scratch
+        if layer in self._scratch_reads and (layer in self._kept or layer not in self._scratch):
+            raise self._refusal(f"a read on layer {layer} through reads[{self._scratch_reads[layer]!r}], which "
+                                "declares scratch_only, and the layer's latest add in the step isn't scratch "
+                                "(add(..., keep=False)), so it would see entries the step keeps")
         if layer not in self._scratch and layer not in self._kept:
             self._read_unwritten.add(layer)
         self._read.add(layer)
@@ -316,6 +444,12 @@ class ArrayHandle(StepHandle):
         their address."""
         raise self._unsupported("set_start")
 
+    def set_starts(self, starts: Sequence[Mapping[str, torch.Tensor]]) -> None:
+        """The starts an unbounded array's rows may begin from, each giving every entry field its entries, (layers, n,
+        *shape) with n one of ``start_lengths``. Called once at bind; a step names each row's by its index in
+        ``starts`` (`ArrayStep.starts`)."""
+        raise self._unsupported("set_starts")
+
     def block(self, field: str, layer: int) -> torch.Tensor:
         """``layer``'s view of the entry field ``field``, for an update's op."""
         raise self._unsupported("block")
@@ -326,6 +460,19 @@ class ArrayHandle(StepHandle):
     def takes_fused(self, op: "StateOp") -> bool:
         """Whether ``op``'s fused kernel writes this array itself, in place of its reference running the calls."""
         return False
+
+    def fused_target(self, layer: int, keep: bool | None) -> Any:
+        """Record ``layer``'s add, which a fused op makes with ``keep`` as `add` takes it, and give where its kernel
+        writes the step's entries."""
+        raise self._unsupported("fused_target")
+
+    def _pages(self) -> torch.Tensor:
+        """The whole pool a fused op writes into, which the debug check and `conformance_problems` copy."""
+        raise self._unsupported("_pages")
+
+    def _slots(self, layer: int) -> tuple:
+        """An index of this step's slots on ``layer`` into any tensor shaped as `_pages`."""
+        raise self._unsupported("_slots")
 
     def _check_capture(self, walks: Collection[str]) -> None:
         """Raise if a capture replayed on ``walks`` would plan this array's reads differently on some of them."""
@@ -346,26 +493,35 @@ class ArrayHandle(StepHandle):
                                 f"{sorted(binding.read_back) or 'none'}")
         return getattr(self.reads[read], field)
 
-    def _update(self, kind: type[Op], layer: int) -> tuple[Any, torch.Tensor]:
-        """Record the update of type ``kind`` on ``layer``'s field that ``kind`` writes, and return the resource that
-        runs it and the field's view."""
+    def _update(self, kind: type[Op], layer: int) -> tuple[Any, tuple[torch.Tensor, ...]]:
+        """Record the update of type ``kind`` on each of ``layer``'s fields that ``kind`` writes, and return the
+        resource that runs it and the fields' views, in the order of ``kind.writes``."""
         raise self._unsupported(f"an update of type {kind.__name__}")
+
+    def _openable(self) -> int:
+        raise self._unsupported("openable")
 
     def _host(self, request: int, label: str, layer: int) -> Mapping[str, object]:
         raise self._unsupported("host")
 
+    def _selects(self) -> bool:
+        raise self._unsupported("selects")
+
 
 class SamplerHandle(StepHandle):
-    """The calls on one declared sampler. Its rows are the step's, padding included."""
+    """The calls on one declared sampler. Its rows are the step's, padding included. ``spec``: a verifying sampler's
+    acceptance counts, which whoever cuts its verify rows counts them into (`SpecCounts`)."""
 
     def __init__(self, sampler: Sampler, resource: Any):
         self.sampler = sampler
         self.name = sampler.name
         self.resource = resource
+        self.spec = SpecCounts(", ".join(sorted(sampler.nodes)), sampler.verify) if sampler.verify else None
         self.rows = ()
         self._open = False
         self._drawn = 0
         self._fused = False
+        self._step = None  # the open step, whose arrays a `verify` settles
 
     def _refusal(self, cause: str) -> ValueError:
         return ValueError(f"Sampler {self.name!r}: {cause}")
@@ -377,6 +533,7 @@ class SamplerHandle(StepHandle):
         self.rows = step.ctx.padded_request_ids
         self._drawn = 0
         self._fused = False
+        self._step = step
 
     def check_step(self, step) -> None:
         # a step that keeps no row's sample may skip the kernel: an eager prefill short of its last chunk
@@ -393,12 +550,14 @@ class SamplerHandle(StepHandle):
     def end_step(self, step) -> None:
         self._open = False
         self._fused = False
+        self._step = None
 
 
 class ShardHandle(StepHandle):
     """A node's calls on its declared `SeqShard`. Its step is the node's segments, so the engine opens it on every
     step of the node, with no entry in ``state``. It takes the label it brackets from the step's segments, as the
-    array handles do, and the walk from the step, so a compiled frame of a walk the shard never splits traces the
+    array handles do: the one of its labels they open, or the step's combined label over several. The walk comes from
+    the step, so a compiled frame of a walk the shard never splits traces the
     bracket straight through. Closed, it holds neither, and the bracket is the resource's outside a step: the
     identity."""
 
@@ -421,8 +580,14 @@ class ShardHandle(StepHandle):
         return self.resource.can_split
 
     def begin_step(self, step) -> None:
-        (label,) = self.shard.labels  # analysis refuses a shard of several
-        self.label = label if any(segment.label == label for segment in step.segments or ()) else None
+        opened = list(dict.fromkeys(s.label for s in step.segments or () if s.label in self.shard.labels))
+        self.label = opened[0] if opened else None
+        if len(opened) > 1:
+            combined = step.combined_labels.items()
+            self.label = next((name for labels, name in combined if set(opened) <= set(labels)), None)
+            if self.label is None:
+                raise ValueError(f"SeqShard {self.name!r}: no layout yet: a step opens its labels {opened} in plans of "
+                                 "their own, and the shard brackets one plan a step")
         self.walk = step.ctx.graph_walk
 
     def check_step(self, step) -> None:
@@ -464,7 +629,7 @@ def causal_conv(
     bias: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """The declared `CausalConv` over ``x``, which reads and writes ``layer``'s ``conv`` field in place."""
-    run, conv = h._update(CausalConv, h._layer_id(layer))
+    run, (conv,) = h._update(CausalConv, h._layer_id(layer))
     return run.run_conv(x, conv_layer=conv, weight=weight, bias=bias, label=h.label)
 
 
@@ -474,8 +639,24 @@ def gated_delta_net(
     b: torch.Tensor, a_log: torch.Tensor, dt_bias: torch.Tensor,
 ) -> torch.Tensor:
     """The declared `GatedDeltaNet`, which reads and writes ``layer``'s ``state`` field in place."""
-    run, state = h._update(GatedDeltaNet, h._layer_id(layer))
+    run, (state,) = h._update(GatedDeltaNet, h._layer_id(layer))
     return run.run(q, k, v, a, b, state_layer=state, a_log=a_log, dt_bias=dt_bias, label=h.label)
+
+
+@torch.compiler.disable
+def kimi_delta(
+    h: ArrayHandle, layer: int | torch.Tensor, qkv: torch.Tensor, g: torch.Tensor, beta: torch.Tensor,
+    weights: KimiDeltaWeights, *, gate: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """The declared `KimiDelta`, which reads and writes ``layer``'s ``conv`` and ``state`` in place. ``qkv`` is (tokens,
+    3 * heads * head_dim) before the conv, ``g`` (tokens, head_dim) the forget gate's low-rank factor, ``beta`` (tokens,
+    heads) before its sigmoid, and ``gate`` (tokens, head_dim) the output gate's low-rank factor. The fused Triton
+    kernels read ``beta``, ``g`` and ``gate`` from the columns after ``qkv`` in one projection row, q | k | v | beta |
+    f_a | g_a, and refuse them as separate tensors. Returns (tokens, heads * head_dim) gated and normed, or (tokens,
+    heads, head_dim) under ``full_rank_gate``."""
+    layer = h._layer_id(layer)
+    run, (conv, state) = h._update(KimiDelta, layer)
+    return run.run(h._pool_layer[layer], qkv, g, beta, conv, state, weights, gate=gate, label=h.label)
 
 
 @torch.compiler.disable
@@ -485,7 +666,7 @@ def mamba2(
 ) -> torch.Tensor:
     """The declared `Mamba2`, which reads and writes ``layer``'s ``ssm`` field in place. ``x`` is (tokens, heads,
     head_dim), ``dt`` (tokens, heads) before its bias and softplus, and ``b`` and ``c`` (tokens, groups, state_size)."""
-    run, ssm = h._update(Mamba2, h._layer_id(layer))
+    run, (ssm,) = h._update(Mamba2, h._layer_id(layer))
     return run.run(x, dt, b, c, ssm_layer=ssm, a_log=a_log, d=d, dt_bias=dt_bias, label=h.label)
 
 
@@ -512,6 +693,12 @@ def host(h: ArrayHandle, request: int, label: str, layer: int | torch.Tensor) ->
     return h._host(request, label, h._layer_id(layer))
 
 
+def openable(h: ArrayHandle) -> int:
+    """How many more requests ``h``'s array can open a label for now, on the host. A Value holds one entry per request
+    and label. At bind, before any request holds a slot, it is the Value's capacity."""
+    return h._openable()
+
+
 def _positions(h: ArrayHandle, cause: str = "the array declares no positions") -> Any:
     if h.positions is None:
         raise h._refusal(cause)
@@ -530,10 +717,36 @@ def positions(h: ArrayHandle) -> torch.Tensor:
     return _positions(h).pos_ids(h.label)
 
 
-def rope(h: ArrayHandle, q: torch.Tensor, k: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """``q`` and ``k`` rotated at this step's positions with the declared `Rope`."""
+def rope(
+    h: ArrayHandle, q: torch.Tensor, k: torch.Tensor | None, *, at: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """``q`` and ``k`` rotated with the declared `Rope`, at this step's positions, or at ``at``, (tokens,) on the
+    device, for a pass that sits elsewhere. ``k`` None rotates ``q`` alone."""
     h._check_open("rope")
-    return _positions(h).apply_qk(q, k, label=h.label, rope_dtype=h.rope_dtype or q.dtype)
+    rope_dtype = h.rope_dtype or q.dtype
+    if at is None:
+        return _positions(h).apply_qk(q, k, label=h.label, rope_dtype=rope_dtype)
+    return _positions(h).apply_qk(q, k, label=h.label, rope_dtype=rope_dtype, pos_ids=at)
+
+
+def selects(h: ArrayHandle) -> bool:
+    """Whether this step picks through ``h``'s `TopK` read, on the host. An eager step does where some row reaches more
+    entries than the read picks; where none does, each row's pick is its `Causal` reach, and the read can be skipped. A
+    captured decode always picks, and a captured prefill does where its bucket holds more tokens than the read picks,
+    since a replay can't skip a read its capture ran."""
+    h._check_open("selects")
+    return h._selects()
+
+
+@torch.compiler.disable
+def settle(h: ArrayHandle, kept: torch.Tensor) -> None:
+    """End this verify step's block on ``h``'s array: row r keeps the first ``kept[r]`` entries its adds wrote this
+    step, and the rest are as if never added. ``kept`` is (rows,) int on the device, padding rows included.
+
+    On a Value, the entry is as if the step's updates had run over each row's first ``kept[r]`` tokens. It comes after
+    the step's last update, and no read follows it."""
+    h._check_open("settle")
+    h.verify.settle(kept)
 
 
 @torch.compiler.disable
@@ -545,6 +758,26 @@ def sample(s: SamplerHandle, logits: torch.Tensor) -> torch.Tensor:
     if s._drawn > s.sampler.draws:
         raise s._refusal(f"sample number {s._drawn} in one step, and draws is {s.sampler.draws}")
     return s.resource.sample(list(s.rows), logits=logits)
+
+
+@torch.compiler.disable
+def verify(s: SamplerHandle, logits: torch.Tensor, drafts: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Speculative sampling: each row's ``drafts`` ``[n, k]`` checked against the target's ``logits`` ``[n * (k + 1),
+    V]``, its block of the last token and the drafts, as `sample` would draw from each position. Returns the tokens
+    ``[n, k + 1]`` and the drafts accepted per row ``[n]``, the same on every rank: the row emits its first
+    ``accepted + 1`` tokens, and a verify step settles its arrays by ``accepted + 1``. One draw of the step's, advancing
+    each kept row's sampling state."""
+    if not s._open:
+        raise s._refusal("verify in a step that doesn't list the sampler")
+    if not s.sampler.verify:
+        raise s._refusal("verify on a sampler that declares no drafts to verify")
+    if not any(isinstance(declared, ArrayStep) and declared.verify for declared in s._step.state.values()):
+        # the rows' entries past what they keep would stay
+        raise s._refusal("verify in a step that runs no array's verify step")
+    s._drawn += 1
+    if s._drawn > s.sampler.draws:
+        raise s._refusal(f"draw number {s._drawn} in one step, and draws is {s.sampler.draws}")
+    return s.resource.verify(list(s.rows), logits, drafts)
 
 
 @torch.compiler.disable

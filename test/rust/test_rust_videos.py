@@ -1,7 +1,7 @@
-"""``/v1/videos/generations`` on both frontends: each video adapter's submit or
+"""``/v1/videos/generations`` on ``mstar-server``: each video adapter's submit or
 refusal, the generated audio track muxed into the mp4, and ``stream_video``'s
 NDJSON lines. The real ``mstar-server`` and bridge run against a scripted data
-plane; the Python route runs in-process (FastAPI's TestClient)."""
+plane."""
 import base64
 import json
 import shutil
@@ -13,17 +13,12 @@ from pathlib import Path
 import pytest
 
 pytest.importorskip("mstar_rust")
-pytest.importorskip("fastapi")
 
-from fastapi.testclient import TestClient
 from test_rust_frontend import BINARY, _Chunk, _model_stack, _StubAPIServer
 from test_rust_openai_adapters import _model_of
 
-from mstar.api_server import entrypoint
-from mstar.api_server.entrypoint import APIServer
 from mstar.api_server.openai._util import check_inline_result
 from mstar.api_server.openai.adapters import ADAPTER_REGISTRY
-from mstar.api_server.served_models import ServedModels
 
 pytestmark = pytest.mark.skipif(BINARY is None, reason="mstar-server binary not built")
 
@@ -65,33 +60,6 @@ class _RustVideoStub(_StubAPIServer):
     async def iter_result_chunks(self, request_id):
         for c in _chunks(self.texts.get(request_id) or "", self.video):
             yield c
-
-
-class _PythonVideoServer:
-    """What ``create_videos`` calls on APIServer, answering as the Rust stub does."""
-
-    def __init__(self, model_name, upload_dir, video: bytes):
-        self.model_name, self.upload_dir, self.model, self.video = model_name, upload_dir, None, video
-        self.served_models = ServedModels.of(model_name, None)
-        self.submitted, self.texts = [], {}
-
-    def submit_request(self, **kwargs):
-        self.submitted.append(kwargs)
-        self.texts[kwargs["request_id"]] = kwargs["text"]
-        return kwargs["request_id"]
-
-    async def iter_result_chunks(self, request_id):
-        for c in _chunks(self.texts[request_id], self.video):
-            yield c
-
-    async def collect_results(self, request_id, raw_request=None):
-        return _chunks(self.texts[request_id], self.video)
-
-    def release_request(self, request_id):
-        pass
-
-    lora_kwargs = APIServer.lora_kwargs
-    open_result_stream = APIServer.open_result_stream
 
 
 def _post(port, body, timeout=60):
@@ -166,7 +134,6 @@ def test_a_video_request_is_submitted_or_refused_as_the_python_adapter_does(cls,
     assert counts(sub["files"]) == counts(want.file_paths)
 
 
-
 @pytest.mark.parametrize("field", ["image", "last_image"])
 @pytest.mark.parametrize("cls", VIDEO_CLASSES)
 def test_a_remote_keyframe_follows_the_servers_remote_fetch_setting(cls, field, tmp_path, monkeypatch):
@@ -191,10 +158,6 @@ def test_a_remote_keyframe_follows_the_servers_remote_fetch_setting(cls, field, 
     else:
         assert (status, json.loads(data)["error"]["message"]) == (400, refusal)
 
-def _python_videos(model, body, tmp_path, monkeypatch, video):
-    monkeypatch.setattr(entrypoint, "api_server", _PythonVideoServer(model, tmp_path, video))
-    return TestClient(entrypoint.app).post("/v1/videos/generations", json=body)
-
 
 needs_ffmpeg = pytest.mark.skipif(shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None,
                                   reason="ffmpeg and ffprobe mux the audio track")
@@ -202,64 +165,87 @@ needs_ffmpeg = pytest.mark.skipif(shutil.which("ffmpeg") is None or shutil.which
 
 @needs_ffmpeg
 @pytest.mark.parametrize("fps", [None, 24.0, 16.0, "12"], ids=["no-fps", "container-fps", "rescaled", "string-fps"])
-def test_a_videos_generated_sound_is_muxed_into_the_python_routes_mp4(fps, tmp_path, monkeypatch):
-    """The audio chunk becomes the mp4's AAC track by the same ffprobe and
-    ffmpeg commands, its timestamps rescaled to a request ``fps`` that differs
-    from the container's: the file is the Python route's, byte for byte."""
+def test_a_videos_generated_sound_is_muxed_into_the_mp4(fps):
+    """The audio chunk becomes the mp4's AAC track, with video timestamps
+    rescaled when a request ``fps`` differs from the container's."""
     video = _clip()
     model = _model_of("LTX25Adapter")
     body = {"model": model, "prompt": "with sound"}
     if fps is not None:
         body["fps"] = fps
-    py = _python_videos(model, body, tmp_path, monkeypatch, video)
     with _model_stack(model, _RustVideoStub(video)) as (port, _upload):
         status, _, data = _post(port, body)
-    assert (status, py.status_code) == (200, 200), data
-    rust_mp4 = base64.b64decode(json.loads(data)["data"][0]["b64_json"])
-    python_mp4 = base64.b64decode(py.json()["data"][0]["b64_json"])
-    assert rust_mp4 == python_mp4
+    assert status == 200, data
+    payload = json.loads(data)
+    assert isinstance(payload["created"], int)
+    assert len(payload["data"]) == 1 and payload["data"][0]["url"] is None
+    rust_mp4 = base64.b64decode(payload["data"][0]["b64_json"])
     assert rust_mp4 != video, "no audio track was muxed in"
-    streams = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_type", "-of", "csv=p=0", "-"],
-                             input=rust_mp4, capture_output=True, check=True).stdout.decode().split()
-    assert sorted(streams) == ["audio", "video"]
+    probe = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "stream=codec_type,codec_name,avg_frame_rate", "-of", "json", "-"],
+        input=rust_mp4, capture_output=True, check=True,
+    )
+    streams = json.loads(probe.stdout)["streams"]
+    assert sorted(s["codec_type"] for s in streams) == ["audio", "video"]
+    audio_stream = next(s for s in streams if s["codec_type"] == "audio")
+    video_stream = next(s for s in streams if s["codec_type"] == "video")
+    assert audio_stream["codec_name"] == "aac"
+    num, den = (float(part) for part in video_stream["avg_frame_rate"].split("/"))
+    expected_fps = 24.0 if fps is None else float(fps)
+    assert num / den == pytest.approx(expected_fps, rel=0.05)
 
 
 @needs_ffmpeg
-def test_a_failed_mux_returns_the_video_alone_as_python_does(tmp_path, monkeypatch):
+def test_a_failed_mux_returns_the_video_alone():
     video = b"not an mp4"
     model = _model_of("LTX25Adapter")
     body = {"model": model, "prompt": "with sound"}
-    py = _python_videos(model, body, tmp_path, monkeypatch, video)
     with _model_stack(model, _RustVideoStub(video)) as (port, _upload):
         status, _, data = _post(port, body)
-    assert status == py.status_code == 200
-    assert base64.b64decode(json.loads(data)["data"][0]["b64_json"]) == video == base64.b64decode(
-        py.json()["data"][0]["b64_json"])
+    assert status == 200, data
+    assert base64.b64decode(json.loads(data)["data"][0]["b64_json"]) == video
 
 
 @pytest.mark.parametrize("prompt", ["two windows", "it fails late"], ids=["windows", "late-failure"])
-def test_stream_video_writes_the_python_routes_ndjson(prompt, tmp_path, monkeypatch):
+def test_stream_video_writes_ndjson(prompt):
     """Each window as a line with a running ``index``, then ``done`` with the
-    count; a failure after the 200 ends it with its ``error`` line instead."""
+    chunk count; a failure after the 200 ends it with its ``error`` line instead."""
     model = _model_of("Wan22Adapter")
     body = {"model": model, "prompt": prompt, "stream_video": True}
-    py = _python_videos(model, body, tmp_path, monkeypatch, b"mp4-bytes")
     with _model_stack(model, _RustVideoStub(b"mp4-bytes")) as (port, _upload):
         status, ctype, data = _post(port, body)
-    assert (status, ctype) == (py.status_code, py.headers["content-type"]) == (200, "application/x-ndjson")
-    rust_lines = [json.loads(line) for line in data.splitlines()]
-    python_lines = [json.loads(line) for line in py.content.splitlines()]
-    assert rust_lines == python_lines
-    assert rust_lines[-1]["modality"] == ("done" if "windows" in prompt else "error")
+    assert (status, ctype) == (200, "application/x-ndjson")
+    lines = [json.loads(line) for line in data.splitlines()]
+    encoded = base64.b64encode(b"mp4-bytes").decode("ascii")
+    if "windows" in prompt:
+        assert lines == [
+            {"modality": "video", "data": encoded, "metadata": {"window": 0, "index": 0}},
+            {"modality": "video", "data": encoded, "metadata": {"window": 1, "index": 1}},
+            {"modality": "done", "data": "", "metadata": {"chunks": 2}},
+        ]
+    else:
+        assert lines == [
+            {"modality": "video", "data": encoded, "metadata": {"index": 0}},
+            {
+                "modality": "error",
+                "data": base64.b64encode(b"Error in worker: boom").decode("ascii"),
+                "metadata": {"status": 500},
+            },
+        ]
 
 
-def test_a_stream_video_the_engine_refuses_at_once_gets_its_status_on_both(tmp_path, monkeypatch):
+def test_a_stream_video_the_engine_refuses_at_once_gets_its_status():
     """A refusal before the first window (a conditioning image that doesn't
     decode) is the response's status, not a 200 with an ``error`` line."""
     model = _model_of("Wan22Adapter")
     body = {"model": model, "prompt": "refused", "stream_video": True}
-    py = _python_videos(model, body, tmp_path, monkeypatch, b"mp4-bytes")
     with _model_stack(model, _RustVideoStub(b"mp4-bytes")) as (port, _upload):
         status, _, data = _post(port, body)
-    assert status == py.status_code == 400
-    assert json.loads(data) == py.json()
+    assert status == 400
+    assert json.loads(data) == {
+        "error": {
+            "message": "could not decode the conditioning image",
+            "type": "invalid_request_error",
+            "code": 400,
+        },
+    }

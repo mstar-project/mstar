@@ -5,6 +5,7 @@ LLM's forward is ``test_qwen3_lm.py``'s, against HF's, and its splice the
 shared ``SampledTokenDecoder``'s."""
 
 import json
+import logging
 import re
 from types import SimpleNamespace
 
@@ -237,7 +238,7 @@ def test_prompt_ids():
     assert ids(instruction=instruction) == expanded(model.prompt_ids(instruction).tolist())
 
 
-def test_output_and_request_limits():
+def test_output_and_request_limits(caplog):
     model = object.__new__(CanaryQwenModel)
     model.config = SimpleNamespace(llm=SimpleNamespace(
         num_hidden_layers=1, num_key_value_heads=1, head_dim=8, num_attention_heads=1, rope_theta=1e6, vocab_size=16,
@@ -246,10 +247,13 @@ def test_output_and_request_limits():
     assert model.get_max_output_tokens_limit() == limit
     assert model.get_max_output_tokens(max_output_tokens=None) == limit
     assert model.get_max_output_tokens(max_output_tokens=5) == 5
-    # the shipped pool holds 64 requests at MAX_SEQ_LEN and the sink, no more
+    # The shipped pool holds 64 requests at MAX_SEQ_LEN and the sink, no more. Each reserves its pages at admission,
+    # so past that the rest wait there.
+    caplog.set_level(logging.INFO)
     model.validate_config_yaml({"max_concurrent_requests": 64}, "canary_qwen.yaml")
-    with pytest.raises(ValueError, match=r"resources\.kv_cache"):
-        model.validate_config_yaml({"max_concurrent_requests": 65}, "canary_qwen.yaml")
+    assert "wait there for pages" not in caplog.text
+    model.validate_config_yaml({"max_concurrent_requests": 65}, "canary_qwen.yaml")
+    assert "resources.kv_cache holds fewer" in caplog.text
 
 
 def test_llm_loads_from_the_checkpoints_names(tmp_path):

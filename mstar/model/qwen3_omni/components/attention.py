@@ -26,12 +26,12 @@ from mstar.model.components.qk_norm_rope import norm_rotate
 
 def _norm_rotate_attend(
     kv, layer, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, q_weight: torch.Tensor, k_weight: torch.Tensor,
-    cos: torch.Tensor, sin: torch.Tensor, q_eps: float, k_eps: float,
+    cos: torch.Tensor, sin: torch.Tensor, q_eps: float, k_eps: float, *, keep: bool | None = None,
 ) -> torch.Tensor:
     cos, sin = cos[: q.shape[0], None], sin[: q.shape[0], None]
     rotated_k = norm_rotate(k, k_weight, k_eps, cos, sin)
     q.copy_(norm_rotate(q, q_weight, q_eps, cos, sin))
-    kv.add(layer, k=rotated_k, v=v)
+    kv.add(layer, k=rotated_k, v=v, keep=keep)
     return kv.read(layer, q)
 
 

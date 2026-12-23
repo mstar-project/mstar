@@ -1,6 +1,12 @@
 """What a model declares about the state it keeps between steps.
 
 Declarations are values: mappings are read-only, sets are frozensets, and everything hashes.
+
+A node may also keep a session store: values one request leaves for a later request that names the same session. It is
+keyed by the client's session id, held in the node's process, bounded by count and by idle time, and an entry is pinned
+while a request uses it. Nothing else outlives a request. A lost entry is refused once, at the resuming request's first
+step, and a request naming a session (`Model.session_affinity`) routes deterministically within the node's routing unit
+and is refused when that node spans more than one distinct routing unit.
 """
 
 from collections.abc import Iterator, Mapping
@@ -11,6 +17,7 @@ import torch
 
 from mstar.engine.resources.attn.config import SP_EXCHANGES
 from mstar.engine.resources.kv.config import Span
+from mstar.engine.resources.kv.format import PLAIN_FORMATS, KVFormatName, require_formats
 from mstar.engine.resources.position.config import LongRoPE
 from mstar.engine.resources.step import Segment
 
@@ -90,6 +97,19 @@ def KVEntry(*, heads: int, head_dim: int, dtype: torch.dtype | None = None) -> E
     return Entry({"k": t, "v": t})
 
 
+def LatentEntry(*, rank: int, rope_dim: int, dtype: torch.dtype | None = None) -> Entry:
+    """One token's MLA latent: ``ckv`` of ``rank`` entries and, with ``rope_dim`` above 0, the decoupled RoPE key
+    ``kpe``, both in ``dtype``. Every query head reads both, so neither is sharded."""
+    if not _is_positive(rank):
+        raise ValueError(f"LatentEntry.rank must be a positive int, got {rank!r}")
+    if not (type(rope_dim) is int and rope_dim >= 0):
+        raise ValueError(f"LatentEntry.rope_dim must be an int >= 0, got {rope_dim!r}")
+    tensors = {"ckv": TensorType((rank,), dtype=dtype)}
+    if rope_dim:
+        tensors["kpe"] = TensorType((rope_dim,), dtype=dtype)
+    return Entry(tensors)
+
+
 class Mask:
     """Which entries a read at log position q sees. An entry's index is its log position."""
 
@@ -113,8 +133,9 @@ class Causal(Mask):
 
 @dataclass(frozen=True)
 class Window(Mask):
-    """Sees {k : q - size < k <= q}. A read through `Attend` may pass ``distance_bias``, (rows, q_heads, T, size), whose
-    entry d is added to the score of the key at distance d before the op's scale."""
+    """Sees {k : q - size < k <= q}. On a bounded array, a read through `Attend` may pass ``distance_bias``, (rows,
+    q_heads, T, size), whose entry d is added to the score of the key at distance d before the op's scale; on a paged
+    array the `Attend` declares a bias instead (`Attend.position_bias`), added after it."""
 
     uses_query_position = True
     sees_step_whole = False
@@ -138,17 +159,52 @@ class Bidirectional(Mask):
     within-step form.
 
     With ``kept_window``, the entries the row kept before this step are cut to the first ``sink`` and the last
-    ``window`` of them, sizes the request's layout gives per read in ``Layout.kept_windows``."""
+    ``window`` of them, sizes the request's layout gives per read in ``Layout.kept_windows``, or on an unbounded array
+    ``Array.kept_windows`` grown by the length of the row's start. There the read takes ``distance_bias``, (rows,
+    q_heads, T, R), whose entry d + T - 1 adds to the score of the key at distance d, negative for the step's later
+    entries. With ``last_first`` each step's adds join the kept entries last-first, so a cut keeps the entries a step
+    adds first the longest; the mask ignores their order, which shows only in what the window keeps.
+
+    With ``whole_pages`` too, the cut falls on the pages the array is stored in. The row loses whole pages from the
+    first one past ``sink``, while more than ``window`` entries would stay behind ``sink``, and sees every entry it
+    still holds: under a page more than ``window`` in all. The entries that share the last page of ``sink`` are never
+    lost and count among them, so the latest entries it sees can fall that many short of ``window``."""
 
     uses_query_position = False
     sees_step_whole = True
 
     _: KW_ONLY
     kept_window: bool = False
+    whole_pages: bool = False
+    last_first: bool = False
 
     def __post_init__(self):
-        if type(self.kept_window) is not bool:
-            raise ValueError(f"Bidirectional.kept_window must be a bool, got {self.kept_window!r}")
+        for name in ("kept_window", "whole_pages", "last_first"):
+            if type(getattr(self, name)) is not bool:
+                raise ValueError(f"Bidirectional.{name} must be a bool, got {getattr(self, name)!r}")
+        if self.whole_pages and not self.kept_window:
+            raise ValueError("Bidirectional.whole_pages cuts a kept window, and kept_window is False")
+        if self.last_first and not self.kept_window:
+            raise ValueError("Bidirectional.last_first orders what a kept window cuts, and kept_window is False")
+
+
+@dataclass(frozen=True)
+class DraftBlock(Mask):
+    """Sees {k : k < n - hide_last}, where n is the length of q's row on this array after this layer's latest add:
+    every entry the row keeps, and this step's adds but their last ``hide_last``, both ways. It uses no query position.
+    A block drafter's mask: its block of mask tokens sees itself whole, and the last ``hide_last`` rows only pad the
+    block to the step's span. Each row's step adds at least ``hide_last`` entries, and the row sees at least one."""
+
+    uses_query_position = False
+    sees_step_whole = True
+
+    _: KW_ONLY
+    hide_last: int
+
+    def __post_init__(self):
+        if not _is_positive(self.hide_last):
+            raise ValueError(f"DraftBlock.hide_last must be a positive int, got {self.hide_last!r}; with none hidden "
+                             "it sees what Bidirectional() sees, so declare that")
 
 
 @dataclass(frozen=True)
@@ -175,6 +231,42 @@ class FrameWindow(Mask):
         return "A step boundary inside a frame cuts what the frame's queries see"
 
 
+@dataclass(frozen=True)
+class BlockCausal(Mask):
+    """Blocks are runs of ``size`` entries from the row's first, and q is in block b = q // ``size``. Sees every entry
+    of blocks 0 to b. On an array with ``max_len`` 0, q's row is its segment in this step."""
+
+    uses_query_position = True
+    sees_step_whole = True
+
+    size: int
+
+    def __post_init__(self):
+        if not _is_positive(self.size):
+            raise ValueError(f"BlockCausal.size must be a positive int, got {self.size!r}")
+
+    def split_step_change(self) -> str:
+        return "A step boundary inside a block cuts what the block's queries see"
+
+
+@dataclass(frozen=True)
+class Selected(Mask):
+    """Sees the positions ``selected`` picks for q's row that are at most q. ``selected`` is what the `TopK` or
+    `KPoolTopK` read of the array ``of`` names returned, (tokens, n) int32, -1 where a row picks fewer than n, and no
+    position twice in a row; with ``selected`` None it sees what `Causal` sees. The picks are opaque: only this read
+    interprets them, so the model passes them through unchanged. The array ``of`` names holds an entry at each of this
+    array's positions."""
+
+    uses_query_position = True
+    sees_step_whole = False
+
+    of: str
+
+    def __post_init__(self):
+        if not (isinstance(self.of, str) and self.of):
+            raise ValueError(f"Selected.of must be a non-empty str, got {self.of!r}")
+
+
 class Op:
     """A kernel the engine plans before the step and runs on an array's entries.
 
@@ -194,16 +286,33 @@ class Op:
 
 @dataclass(frozen=True)
 class Attend(Op):
+    """Attention with the model's query heads. With ``position_bias=(R, E)``, each read also passes the two factors of
+    a learned relative position: ``bias_query``, (tokens, q_heads, R), and ``bias_table``, (R, E). The score of the key
+    at distance d (the query's position minus the key's) gains ``bias_query[t, h] @ bias_table[:, d]`` after
+    ``scale``, for d < E, and nothing past. With ``sinks``, each read passes ``sinks``, (tokens, q_heads): one more
+    logit per query that joins the softmax and weighs no value. Either one runs only on an array that keeps entries in
+    pages, through `Causal` or `Window`."""
+
     reads = ("k", "v")
     q_heads: int    # a multiple of the heads of the entry's k and v
     _: KW_ONLY
     scale: float | None = None    # the softmax scale; None: head_dim ** -0.5
+    position_bias: tuple[int, int] | None = None    # (rank, distances) of each read's bias; None: no bias
+    sinks: bool = False    # each read passes a sink logit per query and head
 
     def check(self, where: str, entry: Entry) -> None:
         if not _is_positive(self.q_heads):
             raise ValueError(f"{where}.q_heads must be a positive int, got {self.q_heads!r}")
         if self.scale is not None and not (type(self.scale) in (int, float) and self.scale > 0):
             raise ValueError(f"{where}.scale must be None or a positive number, got {self.scale!r}")
+        if self.position_bias is not None and not (
+            type(self.position_bias) is tuple and len(self.position_bias) == 2
+            and all(_is_positive(n) for n in self.position_bias)
+        ):
+            raise ValueError(f"{where}.position_bias must be None or (rank, distances), two positive ints, got "
+                             f"{self.position_bias!r}")
+        if type(self.sinks) is not bool:
+            raise ValueError(f"{where}.sinks must be a bool, got {self.sinks!r}")
         k, v = entry.tensors["k"], entry.tensors["v"]
         if len(k.shape) != 2 or len(v.shape) != 2 or k.shape[0] != v.shape[0]:
             raise ValueError(f"{where}: Attend needs entry fields k (h, d_k) and v (h, d_v)")
@@ -212,6 +321,12 @@ class Attend(Op):
                              f"got {k.dtype}, {v.dtype} and {k.shard}, {v.shard}")
         if self.q_heads % k.shape[0]:
             raise ValueError(f"{where}: q_heads {self.q_heads} is not a multiple of k's {k.shape[0]} heads")
+
+    @property
+    def read_args(self) -> frozenset[str]:
+        """The arguments beyond ``q`` that each read through this op passes."""
+        return frozenset(({"bias_query", "bias_table"} if self.position_bias is not None else set())
+                         | ({"sinks"} if self.sinks else set()))
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -235,6 +350,133 @@ class GatedDeltaNet(Op):
     def check(self, where: str, entry: Entry) -> None:
         if len(entry.tensors["state"].shape) != 3:
             raise ValueError(f"{where}: GatedDeltaNet needs entry field state of shape (h_v, d_k, d_v)")
+
+
+@dataclass(frozen=True)
+class LatentAttend(Op):
+    """Absorbed multi-head latent attention. Head h scores a reached entry by ``q[h] . ckv`` plus ``q_pe[h] . kpe``,
+    times ``scale``, and returns the softmax-weighted sum of ``ckv``, (tokens, q_heads, rank). It reads ``kpe`` where
+    the entry has it. The caller folds the key up-projection into ``q`` and applies the value up-projection to the
+    result."""
+
+    # the field every latent entry holds
+    reads = ("ckv",)
+    q_heads: int
+    _: KW_ONLY
+    scale: float    # the original query-key head dim's, which the absorbed width doesn't give
+
+    def check(self, where: str, entry: Entry) -> None:
+        if not _is_positive(self.q_heads):
+            raise ValueError(f"{where}.q_heads must be a positive int, got {self.q_heads!r}")
+        if not (isinstance(self.scale, float) and self.scale > 0):
+            raise ValueError(f"{where}.scale must be a positive float, got {self.scale!r}")
+        ckv, kpe = entry.tensors["ckv"], entry.tensors.get("kpe")
+        for name, tensor in (("ckv", ckv), ("kpe", kpe)):
+            if tensor is not None and (len(tensor.shape) != 1 or tensor.shard is not None):
+                raise ValueError(f"{where}: LatentAttend needs entry field {name} 1-D and unsharded, since every query "
+                                 f"head reads it, and it is {tensor.shape} with shard {tensor.shard}")
+        if kpe is not None and kpe.dtype != ckv.dtype:
+            raise ValueError(f"{where}: LatentAttend needs ckv and kpe of one dtype, and they are {ckv.dtype} and "
+                             f"{kpe.dtype}")
+
+
+@dataclass(frozen=True)
+class TopK(Op):
+    """DSA's indexer. Query row t scores each reached entry by the sum over heads h of ``weights[t, h] * relu(q[t, h] .
+    k)``, in fp32, and picks its ``count`` best, (tokens, count) int32, ties to the earlier position, -1 past the
+    entries it reaches. The picks are opaque, the input of the `Selected` read that names this array. ``q`` is (tokens,
+    heads, head_dim), ``weights`` (tokens, heads). Another score is another op."""
+
+    reads = ("k",)
+    count: int
+    _: KW_ONLY
+    heads: int
+
+    def check(self, where: str, entry: Entry) -> None:
+        for name in ("count", "heads"):
+            if not _is_positive(getattr(self, name)):
+                raise ValueError(f"{where}.{name} must be a positive int, got {getattr(self, name)!r}")
+        k = entry.tensors["k"]
+        if len(k.shape) != 1 or k.shard is not None:
+            raise ValueError(f"{where}: TopK needs entry field k 1-D and unsharded, since every head scores it, and it "
+                             f"is {k.shape} with shard {k.shard}")
+
+
+@dataclass(frozen=True)
+class KPoolTopK(Op):
+    """GLM-5.3's k-pool indexer, which scores pools of ``pool`` consecutive entries from position 0. A complete pool's
+    key is the sum of its members' ``k`` weighted, per channel, by the softmax over the members of their ``gate`` plus
+    the layer's ``prior``, a learned (pool, head_dim) tensor `add` takes beside the entry's fields, as `read` takes
+    ``weights``, the softmax in fp32. Query row t scores each complete pool it reaches by the sum over heads h of
+    ``weights[t, h] * relu(q[t, h] . key)``, in fp32, keeps its ``count // pool`` best, ties to the earlier pool, and
+    picks their members, then the entries of the incomplete pool it ends in, which it always picks. A row that reaches
+    no more than ``count // pool`` complete pools picks every entry it reaches. ``q`` is (tokens, heads, head_dim),
+    ``weights`` (tokens, heads).
+
+    The read returns (tokens, count + pool - 1) int32 picks, -1 past each row's, opaque like `TopK`'s: the input of the
+    `Selected` read that names this array."""
+
+    reads = ("k", "gate")
+    count: int
+    _: KW_ONLY
+    heads: int
+    pool: int
+
+    def check(self, where: str, entry: Entry) -> None:
+        for name in ("count", "heads"):
+            if not _is_positive(getattr(self, name)):
+                raise ValueError(f"{where}.{name} must be a positive int, got {getattr(self, name)!r}")
+        if not _is_positive(self.pool) or self.pool < 2:
+            raise ValueError(f"{where}.pool must be an int of at least 2, since a pool of 1 scores each entry's own "
+                             f"key, which is TopK; got {self.pool!r}")
+        if self.count % self.pool:
+            raise ValueError(f"{where}.count {self.count} must be a multiple of pool {self.pool}, since it picks whole "
+                             "pools")
+        k, gate = entry.tensors["k"], entry.tensors["gate"]
+        for name, tensor in (("k", k), ("gate", gate)):
+            if len(tensor.shape) != 1 or tensor.shard is not None:
+                raise ValueError(f"{where}: KPoolTopK needs entry field {name} 1-D and unsharded, since every head "
+                                 f"scores the pools, and it is {tensor.shape} with shard {tensor.shard}")
+        if gate.shape != k.shape or gate.dtype != k.dtype:
+            raise ValueError(f"{where}: KPoolTopK needs gate of k's shape and dtype, one weight per channel, and they "
+                             f"are {gate.shape} {gate.dtype} and {k.shape} {k.dtype}")
+
+
+@dataclass(frozen=True, kw_only=True)
+class KimiDelta(Op):
+    """Kimi delta attention over each row's ``conv`` window, (3 * heads * head_dim, kernel - 1), and ``state``, (heads,
+    d_k, d_v) with both of head_dim, as one update: the causal conv of the step's q, k and v, the delta rule with a
+    per-channel forget gate ``lower_bound * sigmoid(...)``, and, unless ``full_rank_gate``, the output gate and its
+    RMSNorm."""
+
+    reads = ("conv", "state")
+    writes = ("conv", "state")
+    lower_bound: float
+    full_rank_gate: bool = False    # the output gate is one full-rank projection, which the caller applies
+
+    def check(self, where: str, entry: Entry) -> None:
+        if not (type(self.lower_bound) is float and self.lower_bound < 0):
+            raise ValueError(f"{where}.lower_bound must be a negative float, got {self.lower_bound!r}")
+        conv, state = entry.tensors["conv"].shape, entry.tensors["state"].shape
+        if len(conv) != 2 or len(state) != 3 or state[1] != state[2]:
+            raise ValueError(f"{where}: KimiDelta needs entry fields conv (channels, kernel - 1) and state (h, d, d)")
+        if conv[0] != 3 * state[0] * state[1]:
+            raise ValueError(f"{where}: KimiDelta's conv runs over q, k and v, so its channels must be 3 * "
+                             f"{state[0]} * {state[1]}, and they are {conv[0]}")
+
+
+@dataclass(frozen=True, kw_only=True, eq=False)
+class KimiDeltaWeights:
+    """One layer's weights for `kimi_delta`, on this rank. Under ``full_rank_gate`` the caller applies the output gate
+    and its norm, and ``g_b`` and ``norm_weight`` are None."""
+
+    conv: torch.Tensor      # (3 * heads * head_dim, kernel): q | k | v
+    a_log: torch.Tensor     # (heads,) fp32
+    dt_bias: torch.Tensor   # (heads * head_dim,) fp32
+    f_b: torch.Tensor       # the forget gate's up-projection, (heads * head_dim, head_dim)
+    g_b: torch.Tensor | None = None
+    norm_weight: torch.Tensor | None = None
+    norm_eps: float = 1e-5
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -269,10 +511,16 @@ class Read:
     # and the rest of its T padding.
     packed: bool = True
     segmented: bool = False                 # a request's segments lie end to end in one row
+    # Reads only this step's scratch adds (`add(..., keep=False)`) beside the entries the row keeps, and nothing it
+    # returns feeds an add the step keeps: a drafter's read, which a verifying array may then see the step whole
+    # through. The handle refuses a read of a layer whose latest add in the step isn't scratch; the rest is the model's.
+    scratch_only: bool = False
 
     def __post_init__(self):
         if not isinstance(self.mask, Mask):
             raise ValueError(f"Read.mask must be a Mask, got {self.mask!r}")
+        if type(self.scratch_only) is not bool:
+            raise ValueError(f"Read.scratch_only must be a bool, got {self.scratch_only!r}")
         unset = [name for name in Mask.__annotations__ if not hasattr(type(self.mask), name)]
         if unset:
             raise ValueError(f"Read.mask: {type(self.mask).__name__} leaves {unset} unset, which every mask declares")
@@ -323,7 +571,7 @@ class Rope:
 class Positions:
     """Each row's position on the array, which the model rotates or embeds its next tokens at. It reads no entries,
     and it lives on the host and moves when a step is planned: by the row's span, by ``ArrayStep.advance`` or by
-    ``ArrayStep.position_ids``. It forks and takes prefix hits with its array."""
+    ``ArrayStep.position_ids``, and back by a verify step's settle. It forks and takes prefix hits with its array."""
 
     rope: Rope | None = None    # None: a counter only
 
@@ -336,11 +584,23 @@ class Array:
     the same length at the end of every step. ``nodes`` lists who may touch the array, and the engine places it.
     ``updates`` are kernels that replace a Value's entry with its next version. The version they overwrite is gone,
     so prefix caching and undo save a copy before one runs.
-    With ``max_len`` 0 an array keeps nothing between steps, so every add is scratch.
-    With ``max_len`` None the log has no bound, and the engine keeps what the reads can still reach.
+    With ``max_len`` 0 an array keeps nothing between steps, so every add is scratch, and one with no reads only lays
+    out the queries of a read that names it.
+    With ``max_len`` None the log has no bound, and the engine keeps what the reads can still reach. Its rows may begin
+    from starts the handle holds (`set_starts`), entries kept once and read where they live, of the lengths
+    ``start_lengths`` allows, and each step names each row's (`ArrayStep.starts`).
     A Value with ``largest`` is sized: its fields' `Size` axes take each request's sizes from its layout, and the
     engine holds each request's tensors from admission to its end. A request whose fields take more bytes than at
     ``largest`` is refused at intake, whatever each size is.
+    An append-only array whose entry at a position is computed from the tokens up to ``lookahead`` positions past it,
+    as a layer that embeds the next token beside its own position's hidden state is (EAGLE-3, MTP), declares that. Its
+    pool names each cached page by the key through the last token the page's entries read, so a prefix hit takes a
+    page only from a request whose tokens agree that far, and a page whose entries read past its prompt is never
+    shared. Its keys stop at the prompt. An array that verifies and keys its prompt declares it, 0 included, since the
+    layers that read ahead are drafters', which join a verifying array.
+    A Value with ``prefill_rewrites`` is written whole by the step that ends each prompt, before any step reads it, as
+    MTP's draft seed is. A prefix hit skips only steps before that one, so it needs nothing of the Value restored, and
+    the prefix caches on its nodes can open beside it.
     """
 
     name: str
@@ -349,12 +609,17 @@ class Array:
     layers: frozenset[int]
     entry: Entry
     max_len: int | None
-    reads: Mapping[str, Read] = EMPTY    # empty: read whole
+    reads: Mapping[str, Read] = EMPTY    # empty: read whole, or with max_len 0 only lay out another read's queries
     updates: Mapping[str, Op] = EMPTY
     rewritable: bool = False
     labels: frozenset[str] = frozenset({"main"})
     positions: Positions | None = None
+    start_lengths: range | None = None                 # with max_len None: the lengths a row's start may have
+    kept_windows: Mapping[str, "KeptWindow"] = EMPTY   # with max_len None: by read key, each kept window's base
+    verify_span: int = 1    # the most entries one verify step adds per row (1: no verify step)
     largest: Mapping[str, int] = EMPTY    # a sized Value: the sizes of the request whose fields take the most bytes
+    lookahead: int | None = None    # how far past its own position an entry reads tokens (None: undeclared, as 0)
+    prefill_rewrites: bool = False    # a Value each prompt's last step writes whole before any read of it
 
     def __post_init__(self):
         object.__setattr__(self, "largest", FrozenMap(self.largest))
@@ -363,6 +628,7 @@ class Array:
         object.__setattr__(self, "labels", frozenset(self.labels))
         object.__setattr__(self, "reads", FrozenMap(self.reads))
         object.__setattr__(self, "updates", FrozenMap(self.updates))
+        object.__setattr__(self, "kept_windows", FrozenMap(self.kept_windows))
         where = f"Array {self.name!r}"
         if not self.nodes:
             raise ValueError(f"{where}.nodes must be non-empty")
@@ -374,7 +640,17 @@ class Array:
             raise ValueError(f"{where}.labels must be non-empty")
         if not (self.max_len is None or type(self.max_len) is int and self.max_len >= 0):
             raise ValueError(f"{where}.max_len must be None or an int >= 0, got {self.max_len!r}")
+        if not _is_positive(self.verify_span):
+            raise ValueError(f"{where}.verify_span must be a positive int, got {self.verify_span!r}")
+        if self.verify_span > 1 and self.max_len == 0:
+            raise ValueError(f"{where}.verify_span: max_len 0 keeps nothing for a verify step to settle")
+        if not (self.lookahead is None or type(self.lookahead) is int and self.lookahead >= 0):
+            raise ValueError(f"{where}.lookahead must be None or an int >= 0, got {self.lookahead!r}")
+        if self.lookahead and (self.rewritable or self.max_len == 0):
+            raise ValueError(f"{where}.lookahead: only an append-only array that keeps its entries has prefix pages")
         self._check_entry()
+        self._check_starts()
+        self._check_prefill_rewrites()
         for key, read in self.reads.items():
             self._check_read(key, read)
         for key, update in self.updates.items():
@@ -398,6 +674,33 @@ class Array:
             if not _is_host_type(kind):
                 raise ValueError(f"Array {self.name!r}.entry.host[{name!r}] must be int, float, bool, str, bytes or a "
                                  f"tuple of these, got {kind!r}")
+
+    def _check_starts(self) -> None:
+        where = f"Array {self.name!r}"
+        if (self.start_lengths is not None or self.kept_windows) and self.max_len is not None:
+            raise ValueError(f"{where}: start_lengths and kept_windows size an unbounded array's kept window, and "
+                             f"max_len is {self.max_len}")
+        lengths = self.start_lengths
+        if lengths is not None and not (isinstance(lengths, range) and lengths.step == 1 and lengths
+                                        and lengths.start >= 0):
+            raise ValueError(f"{where}.start_lengths must be a non-empty range of step 1 over lengths >= 0, got "
+                             f"{lengths!r}")
+        for key, kept in self.kept_windows.items():
+            if not isinstance(kept, KeptWindow):
+                raise ValueError(f"{where}.kept_windows[{key!r}] must be a KeptWindow, got {kept!r}")
+
+    def _check_prefill_rewrites(self) -> None:
+        if not self.prefill_rewrites:
+            return
+        where = f"Array {self.name!r}.prefill_rewrites"
+        if not is_value(self):
+            raise ValueError(f"{where}: only a Value (rewritable, max_len 1) is written whole in one step")
+        if self.updates:
+            # a delta rule or a conv continues the version the skipped steps wrote
+            raise ValueError(f"{where}: an update reads the version before it, which a prefix hit's skipped steps "
+                             f"wrote; {sorted(self.updates)} need it restored")
+        if self.largest:
+            raise ValueError(f"{where}: a sized Value's store takes no prefix hits yet")
 
     def _check_read(self, key: str, read: Read) -> None:
         where = f"Array {self.name!r}.reads[{key!r}]"
@@ -474,10 +777,12 @@ def read_layers(array: Array, read: Read) -> frozenset[int]:
     return read.layers or array.layers
 
 
-def Value(name, *, nodes, layers, entry, updates=EMPTY, largest=EMPTY) -> Array:
+def Value(name, *, nodes, layers, entry, updates=EMPTY, verify_span=1, largest=EMPTY, prefill_rewrites=False) -> Array:
     """A rewritable array of one entry."""
-    return Array(name, nodes=nodes, layers=layers, entry=entry, updates=updates, max_len=1, rewritable=True,
-                 largest=largest)
+    return Array(
+        name, nodes=nodes, layers=layers, entry=entry, updates=updates, max_len=1, rewritable=True,
+        verify_span=verify_span, largest=largest, prefill_rewrites=prefill_rewrites,
+    )
 
 
 @dataclass(frozen=True)
@@ -490,12 +795,25 @@ class Sampler:
     min_p: bool = False
     eos_ids: tuple[int, ...] = ()    # the ids min_tokens bars
     draws: int = 1                   # draws in each step that lists it
+    repetition_window: int = 0       # the longest repetition_window a request may set
+    top_p_first: bool = False        # whether a request may set top_p_first or top_p_min_keep
+    verify: int = 0                  # the drafts a `verify` call checks per row; 0: the sampler only samples
 
     def __post_init__(self):
         object.__setattr__(self, "nodes", frozenset(self.nodes))
         object.__setattr__(self, "eos_ids", tuple(self.eos_ids))
         if not self.nodes:
             raise ValueError(f"Sampler {self.name!r}.nodes must be non-empty")
+        if not (type(self.repetition_window) is int and self.repetition_window >= 0):
+            raise ValueError(f"Sampler {self.name!r}.repetition_window must be an int >= 0, got "
+                             f"{self.repetition_window!r}")
+        if not (type(self.verify) is int and self.verify >= 0):
+            raise ValueError(f"Sampler {self.name!r}.verify must be an int >= 0, got {self.verify!r}")
+        if self.verify and (self.penalty or self.eos_ids or self.repetition_window):
+            # each reads the tokens a row emitted one draw at a time, and a verify draw emits several
+            raise ValueError(f"Sampler {self.name!r}: a sampler that verifies drafts takes no penalty, eos_ids or "
+                             f"repetition_window; got penalty={self.penalty}, eos_ids={self.eos_ids}, "
+                             f"repetition_window={self.repetition_window}")
 
 
 @dataclass(frozen=True)
@@ -505,19 +823,21 @@ class SeqShard:
     `scatter` before and `gather` after; at one SP rank, and on a copied step, both pass their inputs through. Reads
     and updates of the node's arrays exchange what a split step needs by themselves.
 
-    ``labels`` lists one label, since the shard's handle brackets one, and an array on ``nodes`` opens it unless the
-    shard is ``independent``. The shard cuts the label's tensors as the node's reads take queries on it: packed tokens
-    or a request's segments in one row contiguously, rows of one span (``Read.packed`` False, not ``segmented``) each
-    row alike; the reads take one of the two. ``walks`` are the walks whose steps may split, as a row's walk (a
-    combined walk splits where a walk it combines is listed); None: every walk.
+    ``labels`` are the labels the shard splits. An array on ``nodes`` opens each of them unless the shard is
+    ``independent``, and a step that opens several plans them as one combined label, which the shard's handle
+    brackets. The shard cuts a label's tensors as the node's reads take queries on it: packed tokens or a request's
+    segments in one row contiguously, rows of one span (``Read.packed`` False, not ``segmented``) each row alike; the
+    reads take one of the two. ``walks`` are the walks whose steps may split, as a row's walk (a combined walk splits
+    where a walk it combines is listed); None: every walk.
     ``exchange`` is the author's default for how a split step reaches the node's paged attentions, which the
     deployment's ``resources:`` block overrides under the shard's name: ``auto`` (Ulysses over KV stored by head,
     copied over KV stored by position), ``none`` (never split), ``ulysses``, ``all_gather`` or ``ring``.
 
     ``independent`` declares that no op on ``nodes`` mixes the label's units (a video decoder's clips), so no array
-    there opens the label. A split step then exchanges none of them, and a rank may get none. The shard splits the
-    segments the node's steps declare, each request's units as one row, so the requests of a step hold one count
-    each, which the step's plan checks. ``exchange`` is then ``auto`` or ``none``, the switch that stops it splitting.
+    there opens the label, and the shard lists one label, since no array plans several as one. A split step then
+    exchanges none of them, and a rank may get none. The shard splits the segments the node's steps declare, each
+    request's units as one row, so the requests of a step hold one count each, which the step's plan checks.
+    ``exchange`` is then ``auto`` or ``none``, the switch that stops it splitting.
     """
 
     name: str
@@ -546,6 +866,9 @@ class SeqShard:
         if self.independent and self.exchange not in ("auto", "none"):
             raise ValueError(f"{where}.exchange: an independent shard exchanges nothing, so it takes auto or none, not "
                              f"{self.exchange!r}")
+        if self.independent and len(self.labels) > 1:
+            raise ValueError(f"{where}.labels: {sorted(self.labels)} are several, and an independent shard's handle "
+                             "brackets one, since no array plans several as one")
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -587,11 +910,13 @@ class ArrayStep:
     keep: bool = True                              # False: every add this step is scratch
     forks: tuple[Fork, ...] = ()
     placeholders: frozenset[tuple[int, str]] = frozenset()    # (row, label): holds a place, reads and keeps nothing
-    eager_add: bool = False                        # this step's adds run outside the captured graph
+    eager_add: bool = False                        # this step's calls on the array run outside the captured graph
     fixed_layout: bool = False                     # replays of its capture bucket plan the capture's layout
     advance: tuple[int, ...] | None = None         # positions per row; None: the span
     position_ids: torch.Tensor | None = None       # explicit ids, (tokens,) in segment order
     host: Mapping[tuple[int, str, int], Mapping[str, object]] = EMPTY    # (row, label, layer) -> fields, at commit
+    starts: Mapping[int, int] = EMPTY              # row -> the index of the start it begins from
+    verify: bool = False                           # each row's adds are a verify block, which `settle` cuts
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -606,17 +931,23 @@ class SampleStep:
 
 @dataclass(frozen=True)
 class KeptWindow:
-    """A kept-window read's sizes for one request and label, in entries."""
+    """A kept-window read's sizes in entries: for one request and label, or on an unbounded array the base that each
+    row's start length adds to, on the side ``grows`` names."""
 
     sink: int
     _: KW_ONLY
     window: int
+    grows: Literal["sink", "window"] | None = None
 
     def __post_init__(self):
-        for name, least in (("sink", 0), ("window", 1)):
+        for name in ("sink", "window"):
             value = getattr(self, name)
-            if not (type(value) is int and value >= least):
-                raise ValueError(f"KeptWindow.{name} must be an int >= {least}, got {value!r}")
+            if not (type(value) is int and value >= 0):
+                raise ValueError(f"KeptWindow.{name} must be an int >= 0, got {value!r}")
+        if not self.sink + self.window:
+            raise ValueError("KeptWindow keeps nothing: its sink and its window are both 0")
+        if self.grows not in (None, "sink", "window"):
+            raise ValueError(f"KeptWindow.grows must be None, 'sink' or 'window', got {self.grows!r}")
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -624,7 +955,8 @@ class Layout:
     """What a request writes to one label of one array, from `process_prompt`'s ``state_layout``."""
 
     spans: tuple[Span, ...] = ()
-    growth: tuple[tuple[str, int], ...] = ()    # (loop, entries per iteration)
+    growth: tuple[tuple[str, int], ...] = ()    # (loop, entries kept per iteration); a verify step's are what it
+                                                # keeps, and the array's storage adds what its block writes past them
     scratch: int = 0                            # most one scratch step writes past the kept length
     max_growth: int | None = None                     # most entries the growth reserves; None: the loops' caps
     kept_windows: Mapping[str, KeptWindow] = EMPTY    # by read key, each kept-window read's sizes
@@ -632,16 +964,36 @@ class Layout:
 
 
 @dataclass(frozen=True, kw_only=True)
-class PagedNHD:
-    """A storage format a state op can address: pages of (tokens, heads, head_dim)."""
+class PagedFormat:
+    """A page layout a state op's kernel can address, for pools in the KV formats ``kv_formats`` names and on the
+    devices ``devices`` names."""
 
-    dtypes: frozenset[torch.dtype] | None = None    # None: any
-    devices: frozenset[str] | None = None           # None: any
+    kv_formats: frozenset[KVFormatName] = frozenset(PLAIN_FORMATS)
+    devices: frozenset[str] | None = None    # None: any
 
     def __post_init__(self):
-        for name in ("dtypes", "devices"):
-            if getattr(self, name) is not None:
-                object.__setattr__(self, name, frozenset(getattr(self, name)))
+        where = f"{type(self).__name__}.kv_formats"
+        object.__setattr__(self, "kv_formats", require_formats(self.kv_formats, where))
+        if quantized := self.kv_formats - PLAIN_FORMATS.keys():
+            raise ValueError(f"{where} names {sorted(map(str, quantized))}, and a state op's target carries no scales "
+                             "to write them with")
+        if self.devices is not None:
+            object.__setattr__(self, "devices", frozenset(self.devices))
+
+    def matches(self, name: KVFormatName, device: str) -> bool:
+        """Whether the kernel takes pages in the format ``name`` on a device of type ``device``."""
+        return name in self.kv_formats and (self.devices is None or device in self.devices)
+
+
+class PagedNHD(PagedFormat):
+    """Pages of (tokens, heads, head_dim)."""
+
+
+@dataclass(frozen=True, kw_only=True)
+class PagedLatent(PagedFormat):
+    """Pages of MLA latents, (tokens, rank + rope_dim)."""
+
+    rope_table: bool = False    # the kernel rotates with the table of the array's `Rope`, which must declare one
 
 
 class PagedNHDTarget(NamedTuple):
@@ -651,6 +1003,16 @@ class PagedNHDTarget(NamedTuple):
     page_of_token: torch.Tensor
     slot_of_token: torch.Tensor
     count: int    # tokens to write
+
+
+class PagedLatentTarget(NamedTuple):
+    """Where a state op writes this step's entries on one layer of a `PagedLatent` array."""
+
+    cache: torch.Tensor                 # the layer's pages, (pages, page_size, rank + rope_dim)
+    page_of_token: torch.Tensor
+    slot_of_token: torch.Tensor
+    count: int                          # tokens to write
+    rope_table: torch.Tensor | None     # the positions' cos and sin rows, where the array's `Rope` has a table
 
 
 @dataclass(frozen=True)

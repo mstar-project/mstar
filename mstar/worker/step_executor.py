@@ -20,6 +20,7 @@ from mstar.communication.tensors import NameToTensorList, StoredOutputs
 from mstar.engine import apply_dynamo_config
 from mstar.engine.engine import ExecutingBatch
 from mstar.engine.resources.sampler.config import SAMPLED_LOGPROB
+from mstar.engine.verify_cut import VERIFY_TOKENS
 from mstar.graph.runtime.base import (
     InlineColumn,
     PostprocessNeed,
@@ -414,7 +415,7 @@ class StepExecutor:
         2.12 dynamo's config is process-wide, and a plan thread whose initializer ran at its first
         pre-plan could read and write the recompile limit while the GPU thread's compiled call patches it
         (``with_recompile_limit``). ``apply_dynamo_config`` never lowering the limit covers a limit
-        raised before the pools start (a DiT's, at compile time), not that interleaving. A failed
+        raised before the pools start, not that interleaving. A failed
         initializer also stops the worker here rather than failing every step."""
         if self._serial_steps:
             self._init_engine_thread()
@@ -883,6 +884,11 @@ class StepExecutor:
             outputs, batch_N.node_batch.completion_event,
             request_ids=batch_N.node_batch.request_ids,
         )
+        # A verify step's runs, cut at stops and the budget before anything reads
+        # them: the prefix keys, the stop check, the store. A verify node's step
+        # that hands over no block fails its stop check (`TokenStop.verify_walk`).
+        if VERIFY_TOKENS in (outputs.check_stop_buffers or ()):
+            engine.cut_verify_step(batch_N.node_batch, outputs, host_rows)
         self._rebuilds.record(batch_N.node_batch, {
             rid: self.request_state.get_fwd_info(rid, batch_N.partition) for rid in batch_N.node_batch.cached_rids
         })

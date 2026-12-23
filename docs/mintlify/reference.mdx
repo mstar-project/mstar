@@ -1,21 +1,39 @@
 ---
 title: "Reference"
 description: "Find the command, deployment setting, endpoint, or Python interface you need."
+sidebarTitle: "All reference pages"
 ---
 
-## Run a server {#user-guides}
+<a id="user-guides"></a>
 
-| You need | Look here |
+## Run a server {#run}
+
+| You need | Page |
 | --- | --- |
-| Flags for starting a server and choosing devices | [CLI reference](/reference/cli) |
-| The schema for a deployment YAML | [Configuration reference](/reference/config) |
-| A model key, checkpoint, or default GPU count | [Model catalog](/models#matrix) |
+| Flags for starting a server and choosing GPUs | [Launcher CLI](/reference/cli) |
+| Every key in a deployment YAML | [Deployment YAML](/reference/config) |
 | A process-wide setting and its default | [Environment variables](/environment_variables) |
+| A model key, its extra or default GPU count | [Model matrix](/models#matrix) |
+| Turning on metrics and querying them | [Monitor a deployment](/metrics) |
+| Every metric family and its labels | [Metrics](/reference/metrics) |
 
-## Call a server {#reference}
+<a id="reference"></a>
 
-Use the [HTTP reference](/reference/http-api) to check which routes a model provides. Use the [client guide](/clients) for working requests and streaming examples. The [metrics catalog](/metrics) defines the Prometheus series the server exports.
+## Call a server {#call}
 
-## Extend M* {#contributing}
+| You need | Page |
+| --- | --- |
+| Every route and its limits | [HTTP and WebSocket routes](/reference/http-api) |
+| The routes a model serves | [Model matrix](/models#matrix) |
+| Message formats for `/generate/ws` and the openpi socket | [WebSocket protocols](/reference/websocket) |
+| Sampling settings and their allowed values | [Generation parameters](/reference/generation-parameters) |
+| The Python client's methods and result types | [Python SDK](/api) |
 
-The [model porting guide](/adding_models) follows one model from registration to its first output. Use the [client SDK reference](/api) for application calls.
+<a id="contributing"></a>
+
+## Build a model {#extend}
+
+| You need | Page |
+| --- | --- |
+| Every `Model` and `NodeSubmodule` hook | [Model hooks](/reference/model-hooks) |
+| How a model declares its state | [Declare model state](/contributing/state-contract) |

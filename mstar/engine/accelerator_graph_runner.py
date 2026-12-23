@@ -1,8 +1,9 @@
 import ctypes
+import gc
 import logging
 import os
 import threading
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, is_dataclass, replace
 from functools import cache, partial
 from typing import Any, Callable, Collection, Iterator, Mapping, NamedTuple, Sequence
@@ -110,11 +111,13 @@ def compile_kwargs(
     return {**kwargs, "options": options}
 
 
-def blocked_capture_resources(step, resources: Mapping[str, Resource]) -> list[str]:
-    """Return resource keys that prevent capture of the declared step."""
+def blocked_capture_resources(
+    step, resources: Mapping[str, Resource], spec: CGSlotSpec | None = None,
+) -> list[str]:
+    """Return resource keys that prevent capture of the declared step, for the bucket ``spec`` when given."""
     if step is None:
         return []
-    return sorted(key for key in step.steps if not resources[key].can_capture())
+    return sorted(key for key, part in step.steps.items() if not resources[key].can_capture_step(part, spec))
 
 
 def placed_combined_pools(step, resources: Mapping[str, Resource]) -> list[str]:
@@ -198,6 +201,12 @@ def capture_into_graph(
     failed up front with the guard that broke: dynamo saves the CUDA RNG state
     before it compiles, which CUDA refuses during capture, so such a capture
     cannot succeed and would otherwise die with an unrelated error.
+
+    No cyclic garbage collection runs while the stream captures. A collection
+    frees every unreachable cycle there is, whoever made it, and a free that
+    touches CUDA (an event's, or a workspace's) is illegal mid-capture and
+    aborts the process. Reference counting still frees what the capture drops;
+    the cycles wait for the first collection after it.
     """
     backend = DeviceCapability.of(device).graph_backend
     if backend is None:
@@ -209,6 +218,8 @@ def capture_into_graph(
     # candidates and emptying the allocator's cache, which fails the capture
     benchmark = torch.backends.cudnn.benchmark
     torch.backends.cudnn.benchmark = False
+    collecting = gc.isenabled()
+    gc.disable()
     try:
         with torch.compiler.set_stance("fail_on_recompile"), \
                 autocast_scope(autocast_dtype, backend.device_type):
@@ -220,6 +231,8 @@ def capture_into_graph(
         raise
     finally:
         torch.backends.cudnn.benchmark = benchmark
+        if collecting:
+            gc.enable()
     backend.synchronize()
     pool.on_success()
     return graph, output
@@ -795,6 +808,10 @@ class AcceleratorGraphRunner:
         # buckets that failed to capture (here or on a peer rank) and run eagerly
         self.dropped_buckets: list[BucketKey] = []
         self._blocked_buckets: list[BucketKey] = []
+        # the configs a resource blocked, which capture nothing, so they neither replay a walk nor cap its batch
+        self._blocked_configs: frozenset[int] = frozenset()
+        # buckets a resource refused in a config it captures other buckets of: warmed up, never captured, run eagerly
+        self._refused: frozenset[BucketKey] = frozenset()
         # set by prepare_for_capture; capture reuses it rather than re-deriving
         self._prepared_slot_specs: list[CGSlotSpec] | None = None
         # bucket -> what it costs, from size_captures
@@ -934,6 +951,7 @@ class AcceleratorGraphRunner:
             # tokens (largest first), so sizing and capture place the plain ones first
             slot_specs.sort(key=lambda s: (not s.bucket.lean, s.bs, s.num_tokens), reverse=True)
             blocked_configs = set()
+            refused: set[BucketKey] = set()
             checked_configs = set()
             # config -> the lean resources its step drives: a twin leaving lean one it
             # doesn't would record the plain bucket's kernels again
@@ -955,16 +973,39 @@ class AcceleratorGraphRunner:
                 driven[spec.config_idx] = frozenset(
                     key for key in lean_keys if step is not None and key in step.steps
                 )
-                blocked = blocked_capture_resources(step, self._resources)
-                if blocked:
+                # each bucket asked over its config's widest step: an answer read off the step holds for the
+                # whole config, and one that depends on the bucket reads its spec
+                # (a batch size listed twice is one bucket)
+                buckets = {
+                    other.bucket: other for other in slot_specs
+                    if other.config_idx == spec.config_idx and other.slot == 0
+                }
+                blocked = {
+                    bucket: keys for bucket, other in buckets.items()
+                    if (keys := blocked_capture_resources(step, self._resources, other))
+                }
+                if len(blocked) == len(buckets):
                     logger.error(
                         "Dropping accelerator graph config %s for %s: "
                         "resources cannot capture: %s",
-                        spec.config_idx, self._submodule_name, blocked,
+                        spec.config_idx, self._submodule_name, sorted(set().union(*blocked.values())),
                     )
                     blocked_configs.add(spec.config_idx)
+                    continue
+                if blocked:
+                    # one line per config, naming the plain buckets (a lean twin goes with its plain one)
+                    shown = [bucket for bucket in blocked if not bucket.lean] or list(blocked)
+                    logger.warning(
+                        "Accelerator graph config %s for %s runs %d of its %d buckets eagerly, (bs, tokens) %s: "
+                        "resources cannot capture them: %s",
+                        spec.config_idx, self._submodule_name, len(shown),
+                        sum(not bucket.lean for bucket in buckets) or len(buckets),
+                        [(bucket.bs, bucket.num_tokens) for bucket in shown],
+                        sorted(set().union(*blocked.values())),
+                    )
+                refused.update(blocked)
                 # the config's widest capture, as the specs run widest first; one row never pads
-                elif spec.bs > 1 and (pools := placed_combined_pools(step, self._resources)):
+                if spec.bs > 1 and (pools := placed_combined_pools(step, self._resources)):
                     raise ValueError(
                         f"{self._submodule_name}: the capture of {spec.bucket.graph_walk!r} at batch size "
                         f"{spec.bs} combines labels into one plan, whose padding rows attention over "
@@ -975,6 +1016,8 @@ class AcceleratorGraphRunner:
                 spec.bucket for spec in slot_specs if spec.config_idx in blocked_configs and not spec.bucket.lean
             ))
             self.dropped_buckets = list(self._blocked_buckets)
+            self._blocked_configs = frozenset(blocked_configs)
+            self._refused = frozenset(refused)
             slot_specs = [
                 spec for spec in slot_specs
                 if spec.config_idx not in blocked_configs and spec.bucket.lean <= driven[spec.config_idx]
@@ -1010,12 +1053,16 @@ class AcceleratorGraphRunner:
             free = torch.cuda.mem_get_info(self._device)[0]
             try:
                 with self._warmed(spec, self.NUM_WARMUP) as warmed:
-                    if spec.slot == 0:
+                    cost = CaptureCost(warmed.peak, None, warmed.returned, self._num_slots)
+                    if spec.slot == 0 and spec.bucket in self._refused:
+                        # runs eagerly: its peak counts toward the floor, and
+                        # without a graph the plan never takes it
+                        self._capture_costs[spec.bucket] = cost
+                    elif spec.slot == 0:
                         # a lean twin runs other kernels, so it is sized as a walk of its own
                         walk = (spec.bucket.graph_walk, spec.bucket.cg_key_info, spec.bucket.lean)
                         self._capture_costs[spec.bucket], lent = _size_in_walk(
-                            captured.setdefault(walk, []),
-                            CaptureCost(warmed.peak, None, warmed.returned, self._num_slots), True,
+                            captured.setdefault(walk, []), cost, True,
                             partial(
                                 capture_into_graph, warmed.run, device=self._device,
                                 autocast_dtype=self._autocast_dtype,
@@ -1107,9 +1154,13 @@ class AcceleratorGraphRunner:
         # one shape, so a bucket holding only some of them would silently hand
         # pre-plan and replay the same buffers.
         captured: dict[BucketKey, dict[int, tuple[CGSlotSpec, AcceleratorGraphSlot]]] = {}
+        # buckets a resource cannot run inside a graph run eagerly (`prepare_for_capture`);
+        # sizing gave them no graph, so the plan never holds one
+        refused = self._refused
         # every plain bucket before any lean twin, so a twin can't take a plain one's memory
         for spec in sorted(slot_specs, key=lambda spec: (bool(spec.bucket.lean), -costs[spec.bucket])):
-            if spec.bucket not in planned:
+            # every rank refuses the same buckets, so they skip together
+            if spec.bucket not in planned or spec.bucket in refused:
                 continue
             # every rank barriers once per spec, pass or fail — a rank that
             # stopped early here would leave the others waiting
@@ -1157,26 +1208,29 @@ class AcceleratorGraphRunner:
 
         self._dummy_rows.release_all()
         self._report_dropped(
-            [spec.bucket for spec in slot_specs if spec.slot == 0], agreed
+            [spec.bucket for spec in slot_specs if spec.slot == 0], agreed, refused,
         )
 
         mem_after = self._graph_backend.memory_allocated()
         self._log_memory(mem_before, mem_after)
 
-    def _report_dropped(self, wanted: list, kept) -> None:
+    def _report_dropped(self, wanted: list, kept, refused=frozenset()) -> None:
         """Say loudly which buckets run eagerly. A dropped bucket is a silent
         10-20x latency cliff otherwise, and one failure used to take every
-        later bucket with it. A lean twin left out is no such cliff: its steps
-        replay a twin with fewer resources lean, or the plain bucket."""
+        later bucket with it. A refused one is listed too, but was explained
+        when it was refused, so the error names only the failures. A lean twin left
+        out is no such cliff: its steps replay a twin with fewer resources lean, or
+        the plain bucket."""
         wanted = list(dict.fromkeys([*self._blocked_buckets, *wanted]))
         plain = [key for key in wanted if not key.lean]
         self.dropped_buckets = [key for key in plain if key not in kept]
-        if self.dropped_buckets:
+        failed = [key for key in self.dropped_buckets if key not in refused]
+        if failed:
             logger.error(
                 "AcceleratorGraphRunner[%s]: captured %d of %d buckets; these run "
                 "eagerly: %s",
                 self._submodule_name, len(plain) - len(self.dropped_buckets),
-                len(plain), self.dropped_buckets,
+                len(plain), failed,
             )
         missing = [key for key in wanted if key.lean and key not in kept and _plain_twin(key) in kept]
         order = [key for key, resource in self._resources.items() if resource.lean_capture] if missing else []
@@ -1348,23 +1402,20 @@ class AcceleratorGraphRunner:
             )
 
             def run_forward():
-                if resident is not None:
-                    planner.gather(resident)
-                try:
-                    if step is not None:
-                        step.begin_calls()
-                    out = forward(
-                        graph_walk=walk,
-                        engine_inputs=engine_inputs,
-                        **static_inputs,
-                    )
-                    if step is not None:
-                        step.check_calls()
-                finally:
-                    if step is not None:
-                        step.end_calls()
-                if resident is not None:
-                    planner.commit_in_graph(resident)
+                with planner.recording(resident) if resident is not None else nullcontext():
+                    try:
+                        if step is not None:
+                            step.begin_calls()
+                        out = forward(
+                            graph_walk=walk,
+                            engine_inputs=engine_inputs,
+                            **static_inputs,
+                        )
+                        if step is not None:
+                            step.check_calls()
+                    finally:
+                        if step is not None:
+                            step.end_calls()
                 return out
 
             self._graph_backend.set_device()
@@ -1565,7 +1616,7 @@ class AcceleratorGraphRunner:
         """Whether any capture replays this walk."""
         return any(
             graph_walk in config.replay_graph_walks
-            for config in self._capture_configs
+            for i, config in enumerate(self._capture_configs) if i not in self._blocked_configs
         )
 
     def max_batch_size_for(self, graph_walk: str) -> int | None:
@@ -1574,11 +1625,12 @@ class AcceleratorGraphRunner:
         A config that opts out of capping captures only an acceleration subset
         of batch sizes — larger batches run eager rather than being split — so
         it does not constrain the batch. With every config for the walk opting
-        out, nothing here caps it.
+        out, nothing here caps it. A config a resource blocked captured nothing,
+        and caps nothing either.
         """
         capped = [
-            max(self._batch_sizes(config)) for config in self._capture_configs
-            if graph_walk in config.replay_graph_walks
+            max(self._batch_sizes(config)) for i, config in enumerate(self._capture_configs)
+            if i not in self._blocked_configs and graph_walk in config.replay_graph_walks
             and config.caps_eager_batch_size and self._batch_sizes(config)
         ]
         return max(capped) if capped else None
@@ -1721,7 +1773,8 @@ class AcceleratorGraphRunner:
         Each key is sliced along the dim ``_intern_static_buffer`` recorded as
         its seq dim, so mrope-style ``[.., seq, ..]`` inputs land on the right
         axis. Trailing slots beyond the real length keep capture-time contents;
-        the plan's indptrs keep attention off them.
+        the plan's indptrs keep the real rows' attention off them (a captured
+        MLA plan runs their queries over no keys, `FlashInferMLAWrapper`).
 
         Every other dim has to match the buffer: ``copy_`` would broadcast a
         smaller input into it silently, e.g. one camera into every camera slot.
@@ -1863,10 +1916,11 @@ class AcceleratorGraphRunner:
 
 
 # Piecewise buckets share the resources' (bucket, slot, label) buffer space
-# with the full-forward captures. They never coexist on one node — a forward
-# either replays whole or runs eager around captured regions — so the walk name
-# (`PIECEWISE_WALK`, defined beside `StepContext`) plus the region's label is
-# enough to keep the keys apart.
+# with the full-forward captures. A forward either replays whole or runs eager
+# around captured regions, and a region replayed after a whole replay, from
+# `after_forward`, declares no step and so takes none of that space. The walk
+# name (`PIECEWISE_WALK`, defined beside `StepContext`) plus the region's label
+# is enough to keep the keys apart.
 
 
 @dataclass
@@ -2010,6 +2064,8 @@ class PiecewiseAcceleratorGraphRunner:
         self._memory_pool = memory_pool
         # (bs, total_tokens) shapes that failed to capture and run eagerly
         self.dropped_shapes: list[tuple[int, int]] = []
+        # (bs, total_tokens) shapes a resource refused while others capture: warmed up, never captured, run eagerly
+        self._refused: frozenset[tuple[int, int]] = frozenset()
         # bucket -> what it costs, from size_captures
         self._capture_costs: dict[BucketKey, CaptureCost] = {}
         # the buckets of them sized by a lender's capture, not their own
@@ -2039,7 +2095,7 @@ class PiecewiseAcceleratorGraphRunner:
             # ingesting here would run before the buffers are built
             step = self._region_step(
                 self._dummy_rows.handles(self._dummy_key(shape, 0), shape.bs),
-                list(shape.seq_lens),
+                list(shape.seq_lens), leased=True,
             )
             if step is not None and any(
                 self._resources[key].force_double_buffer for key in step.steps
@@ -2089,16 +2145,32 @@ class PiecewiseAcceleratorGraphRunner:
                 shape = shapes[0]
                 step = self._region_step(
                     self._dummy_rows.handles(self._dummy_key(shape, 0), shape.bs),
-                    list(shape.seq_lens),
+                    list(shape.seq_lens), leased=True,
                 )
-                blocked = blocked_capture_resources(step, self._resources)
-                if blocked:
+                # each shape asked over the region's step at its first (smallest) shape: an answer read off
+                # the step holds for the whole region, and one that depends on the shape reads its spec
+                blocked = {
+                    (s.bs, s.total_tokens): keys for s in shapes
+                    if (keys := blocked_capture_resources(
+                        step, self._resources, CGSlotSpec(bucket=self._bucket(s), slot=0, config=self._config),
+                    ))
+                }
+                # (a batch size listed twice is one shape)
+                if len(blocked) == len({(s.bs, s.total_tokens) for s in shapes}):
                     logger.error(
                         "Dropping piecewise accelerator graph config %s: "
-                        "resources cannot capture: %s", self._label, blocked,
+                        "resources cannot capture: %s", self._label, sorted(set().union(*blocked.values())),
                     )
                     self.dropped_shapes = [(s.bs, s.total_tokens) for s in shapes]
                     shapes = []
+                elif blocked:
+                    logger.warning(
+                        "PiecewiseAcceleratorGraphRunner[%s] runs %d of its %d shapes eagerly, (bs, total_tokens) "
+                        "%s: resources cannot capture them: %s", self._label, len(blocked),
+                        len({(s.bs, s.total_tokens) for s in shapes}), list(blocked),
+                        sorted(set().union(*blocked.values())),
+                    )
+                self._refused = frozenset(blocked) if shapes else frozenset()
             if shapes:
                 self._size_slots()
                 self._step_runner.build_accelerator_graph_buffers(
@@ -2136,11 +2208,15 @@ class PiecewiseAcceleratorGraphRunner:
                             name: (value.shape, value.dtype, value.device)
                             for name, value in warmed.warm_outputs.items()
                         }
-                        if slot == 0:
-                            # a region's outputs and inputs live outside the pool, a set per graph
-                            kept = _tensor_bytes(warmed.warm_outputs) + _tensor_bytes(warmed.static_inputs)
+                        # a region's outputs and inputs live outside the pool, a set per graph
+                        kept = _tensor_bytes(warmed.warm_outputs) + _tensor_bytes(warmed.static_inputs)
+                        cost = CaptureCost(warmed.peak, None, kept, self._num_slots)
+                        if slot == 0 and (shape.bs, shape.total_tokens) in self._refused:
+                            # runs eagerly; see `AcceleratorGraphRunner.size_captures`
+                            self._capture_costs[self._bucket(shape)] = cost
+                        elif slot == 0:
                             self._capture_costs[self._bucket(shape)], lent = _size_in_walk(
-                                captured, CaptureCost(warmed.peak, None, kept, self._num_slots), False,
+                                captured, cost, False,
                                 partial(
                                     capture_with_static_outputs, warmed.run, warmed.warm_outputs,
                                     device=self._device, autocast_dtype=self._autocast_dtype,
@@ -2232,10 +2308,13 @@ class PiecewiseAcceleratorGraphRunner:
             self._capture_costs[self._bucket(shape)].graph if sized and ok else 0
             for shape, ok in zip(ordered, planned_everywhere, strict=True)
         ], ReduceOp.MAX)
+        # shapes a resource cannot run inside a graph run eagerly, refused
+        # alike on every rank (`prepare_for_capture`)
+        refused = self._refused
         captured = [False] * len(ordered)
         for i in sorted(range(len(ordered)), key=lambda i: -costs[i]):
             shape = ordered[i]
-            if not planned_everywhere[i]:
+            if not planned_everywhere[i] or (shape.bs, shape.total_tokens) in refused:
                 continue
             shape_captured = True
             for slot in range(self._num_slots):
@@ -2286,12 +2365,12 @@ class PiecewiseAcceleratorGraphRunner:
         if self._config.get_config_type() == PiecewiseConfigType.PACKED:
             # a packed replay pads with zero-length rows; a batched one replays real spans
             self._dummy_rows.release_all()
-        if self.dropped_shapes:
+        failed = [shape for shape in self.dropped_shapes if shape not in refused]
+        if failed:
             logger.error(
                 "PiecewiseAcceleratorGraphRunner[%s]: captured %d of %d shapes; these "
                 "run eagerly: %s", self._label,
-                len(ordered) - len(self.dropped_shapes), len(ordered),
-                self.dropped_shapes,
+                len(ordered) - len(self.dropped_shapes), len(ordered), failed,
             )
 
     def _capture_one(self, shape: PiecewiseCaptureShape, slot: int, forwards: int) -> None:
@@ -2415,7 +2494,7 @@ class PiecewiseAcceleratorGraphRunner:
         ``ctx.request_ids``: counting the tail there makes it scatter padding
         rows back over real state.
         """
-        step = self._region_step(request_ids, seq_lens, label_seq_lens)
+        step = self._region_step(request_ids, seq_lens, label_seq_lens, leased=bucket is not None)
         if step is None:
             return None
         n = len(request_ids) if real_bs is None else real_bs
@@ -2434,7 +2513,7 @@ class PiecewiseAcceleratorGraphRunner:
 
     def _region_step(
         self, request_ids: list[int], seq_lens: list[int],
-        label_seq_lens: dict[str, list[int]] | None = None,
+        label_seq_lens: dict[str, list[int]] | None = None, leased: bool = False,
     ):
         """The config's step for the region, with a step of its own segments under each of
         the node's resources that takes them (``with_segment_steps``), and what it declares
@@ -2445,7 +2524,7 @@ class PiecewiseAcceleratorGraphRunner:
             self._segment_keys,
         )
         handles = {name: h for name, h in self._state_handles.items() if not isinstance(h, ShardHandle)}
-        return state_steps(step, handles)
+        return state_steps(step, handles, leased=leased)
 
     def _plan(self, step, shape: PiecewiseCaptureShape) -> None:
         if step is None:
@@ -2468,7 +2547,10 @@ class PiecewiseAcceleratorGraphRunner:
         label_seq_lens: dict[str, list[int]] | None = None,
     ) -> PiecewiseOutput:
         """The region's callable run eagerly, through the same step a replay
-        declares (``_declare``), so its resources hold a plan for exactly these rows."""
+        declares (``_declare``), so its resources hold a plan for exactly these rows.
+        A handle that sets the open step's calls aside answers for that step while
+        it runs (``StepHandle.begin_region``), so two regions in one step each
+        answer for their own calls, as two replays would."""
         is_packed = self._config.get_config_type() == PiecewiseConfigType.PACKED
         step = None
         if request_ids is not None:
@@ -2484,14 +2566,23 @@ class PiecewiseAcceleratorGraphRunner:
                 raise RuntimeError(f"piecewise {self._label!r} eager admit failed: {outcome.reason}")
             self._step_runner.plan(step)
         ids = list(request_ids) if request_ids is not None else []
-        out = self._normalize_output(self._config.capture_fn(PiecewiseCallInputs(
-            static_inputs=static_inputs,
-            engine_inputs=ModelInputsFromEngine(
-                request_ids=ids, per_request_info=dummy_metadata(ids, PIECEWISE_WALK),
-                resources=dict(self._resources),
-            ),
-            kwargs=self._config.forward_kwargs,
-        )))
+        ran = False
+        try:
+            if step is not None:
+                # inside the try: a handle that refuses the region's step hands the open step back with the rest
+                step.begin_region_calls()
+            out = self._normalize_output(self._config.capture_fn(PiecewiseCallInputs(
+                static_inputs=static_inputs,
+                engine_inputs=ModelInputsFromEngine(
+                    request_ids=ids, per_request_info=dummy_metadata(ids, PIECEWISE_WALK),
+                    resources=dict(self._resources),
+                ),
+                kwargs=self._config.forward_kwargs,
+            )))
+            ran = True
+        finally:
+            if step is not None:
+                step.end_region_calls(ran)
         if step is not None:
             self._step_runner.commit(step)
         return PiecewiseOutput(out, real_total_tokens if is_packed else real_bs)
@@ -2699,8 +2790,9 @@ class PiecewiseAcceleratorGraphRunner:
             self._plan(step, data.shape)
             data.graph.replay()
             if step is not None:
-                self._step_runner.commit(step)
+                # the handles first, as `Engine._drive_step` commits them
                 step.commit_calls()
+                self._step_runner.commit(step)
         finally:
             self._dummy_rows.reset(data.dummy_rids[real_bs:data.shape.bs])
 

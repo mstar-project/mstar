@@ -15,6 +15,8 @@ from test_kv_layout_intake import LAYOUT, _conduct, _Model, _preprocess
 
 from mstar.conductor.conductor import Conductor
 from mstar.engine.resources.kv.config import KVReqConfig, KVSpec, PagedKVConfig
+from mstar.engine.state import Array, Attend, Bidirectional, KVEntry, Read
+from mstar.engine.state.analysis import state_declaration_problems
 from mstar.graph.base import GraphNode, Loop
 from mstar.model.base import KVLabel, LabelLayout, Span
 from mstar.testing_utils.model import StubModel, make_model
@@ -95,6 +97,59 @@ def test_a_request_laid_out_wrong_fails_with_a_500(tmp_path, monkeypatch, caplog
     )
 
 
+class _Windowed(_Model):
+    """Reads ``kv`` through a kept window of whole pages, as Cosmos3 does, which only a request's layout sizes."""
+
+    def declare_state(self):
+        window = Bidirectional(kept_window=True, whole_pages=True)
+        return [Array("kv", nodes={"llm"}, layers={0}, entry=KVEntry(heads=1, head_dim=8), max_len=4096,
+                      labels={"main", "uncond"}, reads={"attn": Read(mask=window, op=Attend(q_heads=1))})]
+
+    def node_specs(self):
+        return []
+
+    def kv_labels(self):
+        return {"kv": {"main": KVLabel(), "uncond": KVLabel()}}
+
+
+def test_a_windowed_label_opened_with_no_layout_fails_with_a_500(tmp_path, monkeypatch, caplog):
+    """A request that keeps no window would have its kept-window read reach every entry it wrote, and a request
+    served from a captured graph runs no step that could notice. So it is refused once, before a worker opens it."""
+    model = _Windowed(layout=None)
+    assert state_declaration_problems(model) == [], "the model was refused at load, before any request"
+    kwargs = _preprocess(model, {"max_output_tokens": 30})
+
+    sent = _conduct(model, kwargs, tmp_path, monkeypatch).sent
+
+    [failure] = [msg.body for msg in sent if getattr(msg, "message_type", None) == "request_failed"]
+    match = re.fullmatch(r"Ingest failed: internal error \(error id ([0-9a-f]{12})\)", failure.error_message)
+    assert failure.status == 500 and match, f"the request failed with {failure.status}: {failure.error_message}"
+    [logged] = [r.getMessage() for r in caplog.records if f"[error id {match.group(1)}]" in r.getMessage()]
+    assert "returned no kv_layout for 'kv'/'main', which the request opens" in logged
+    assert not [msg for msg in sent if getattr(msg.message_type, "name", "") == "NEW_REQUEST"], (
+        "a worker heard of a request that keeps no window"
+    )
+
+
+def test_a_kv_layout_the_model_wrote_itself_on_a_kept_window_array_fails_with_a_500(tmp_path, monkeypatch, caplog):
+    """Only ``state_layout`` sizes the window a label keeps. A ``kv_layout`` the model wrote itself lays the label out
+    with none, so the conductor saw nothing missing and the read reached every entry with no error."""
+    model = _Windowed(layout=LAYOUT)
+    assert state_declaration_problems(model) == [], "the model was refused at load, before any request"
+    kwargs = _preprocess(model, {"max_output_tokens": 30})
+
+    sent = _conduct(model, kwargs, tmp_path, monkeypatch).sent
+
+    [failure] = [msg.body for msg in sent if getattr(msg, "message_type", None) == "request_failed"]
+    match = re.fullmatch(r"Ingest failed: internal error \(error id ([0-9a-f]{12})\)", failure.error_message)
+    assert failure.status == 500 and match, f"the request failed with {failure.status}: {failure.error_message}"
+    [logged] = [r.getMessage() for r in caplog.records if f"[error id {match.group(1)}]" in r.getMessage()]
+    assert "its layout sizes none, so the read would reach every entry; lay the array out through" in logged
+    assert not [msg for msg in sent if getattr(msg.message_type, "name", "") == "NEW_REQUEST"], (
+        "a worker heard of a request that keeps no window"
+    )
+
+
 def _one_loop() -> _Model:
     """main takes 100 slots plus one per decode_loop iteration, and uncond takes 2 pages and grows
     on no loop here. So only decode_loop decides whether a footprint fits the pool."""
@@ -133,7 +188,7 @@ def test_each_worker_counts_only_the_labels_its_nodes_open():
     }, loop_caps={})
     pool = PagedKVConfig(num_layers=1, num_kv_heads=1, head_dim=8, max_seq_len=4096, max_num_pages=17, page_size=16)
     conductor = Conductor.__new__(Conductor)
-    conductor.model = make_model(get_node_resources=lambda: [
+    conductor.model = make_model(node_specs=lambda: [
         KVSpec(resource_key="kv", nodes={"llm", "talker"}, config=pool),
     ])
     conductor.model_config = {}

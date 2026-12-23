@@ -1,0 +1,4 @@
+# The frozen release copies scripts/freeze_docs.py writes. Search tools that read .ignore files
+# (ripgrep, and the agents that search with it) skip them, so a search finds the page to edit on
+# main. rg --no-ignore searches them too.
+/v[0-9]*/

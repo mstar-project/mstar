@@ -15,12 +15,14 @@ from typing import TYPE_CHECKING, NamedTuple
 
 import torch
 
+from mstar.engine.resources.kv.format import KV_FORMATS, PLAIN_FORMATS, KVFormatName, KVQuant
 from mstar.engine.resources.spec import (
     NodeResourceSpec,
     ResourceReqConfig,
     RoutingContext,
     check_sizes,
     parse_yaml_dtype,
+    require_unscaled_dtype,
 )
 from mstar.engine.resources.step import ResourceStep
 
@@ -59,7 +61,7 @@ class KVConfig(ABC):
     num_kv_heads: int
     head_dim: int
     num_qo_heads: int | None = None
-    # storage dtype of the pages or ring; None takes the nodes' resolved dtype
+    # the dtype K and V enter the cache in, which a plain pool stores. None takes the nodes' resolved dtype.
     dtype: torch.dtype | None = None
 
     def __post_init__(self):
@@ -108,6 +110,11 @@ class KVConfig(ABC):
         spec's contract is that a typo is loud.
         """
 
+    def _set_dtype(self, dtype: str | torch.dtype) -> None:
+        # A quantized dtype is refused here and not only at build, so validation
+        # reports it with the deployment's other problems.
+        self.dtype = require_unscaled_dtype(parse_yaml_dtype(dtype), "dtype")
+
     def capacity_problem(
         self, spec: "KVSpec", requests: int, request: "KVReqConfig | None",
         axis_sizes: Sequence[Mapping[str, int]] = (),
@@ -116,6 +123,21 @@ class KVConfig(ABC):
         of ``axis_sizes`` (as `NodeResourceSpec.capacity_problem` takes them), or None. None by default, for a pool its
         window sizes rather than its requests."""
         return None
+
+    def reserves_footprint(self, rebuilds: bool) -> bool:
+        """`NodeResourceSpec.reserves_footprint` for a pool of this config. False by default."""
+        return False
+
+
+@dataclass(frozen=True)
+class AuxPlanes:
+    """Per-token state that lives on the cache's pages beside the KV: ``num_layers`` planes
+    of ``width`` values per token, in the cache's dtype. A token's aux rows sit at its KV
+    slot, so they share the page table and are allocated, copied and freed with the pages
+    (DSA's index keys, for one)."""
+
+    num_layers: int
+    width: int
 
 
 DEFAULT_PAGE_SIZE = 128
@@ -147,9 +169,15 @@ class PagedKVConfig(KVConfig):
     # MLA only: the latent is ``[ckv (kv_lora_rank) | kpe (qk_rope_head_dim)]``
     kv_lora_rank: int | None = None
     qk_rope_head_dim: int | None = None
+    # how far past its own position an entry reads tokens (`Array.lookahead`): the prefix index names each
+    # page by the key through the last token its entries read (`keys.page_names`), so a hit takes a page
+    # only from a request whose tokens agree that far
+    lookahead: int = 0
     # MLA: whether num_qo_heads was given. Unset it defaults to the one latent KV head, which
     # the attention backend would plan; a cache only stored (index keys) needs no query heads
     qo_heads_given: bool = field(default=False, init=False, repr=False, compare=False)
+    # named per-token planes on the same pages (``AuxPlanes``)
+    aux_planes: dict[str, AuxPlanes] = field(default_factory=dict)
     # whether the serving config's ``resources:`` block turned the prefix cache on itself
     prefix_cache_given: bool = field(default=False, init=False, repr=False, compare=False)
     # Derived, never declared: the layers cut by page size and retention, the layers no window
@@ -158,6 +186,8 @@ class PagedKVConfig(KVConfig):
     groups: tuple["KVGroup", ...] = field(default=(), init=False, repr=False, compare=False)
     # the groups as `keep_window` derived them, which a placement re-pages (`placed_groups`)
     _kept_groups: tuple["KVGroup", ...] = field(default=(), init=False, repr=False, compare=False)
+    # set from ``resources.<key>.quant``. None stores the pool in ``dtype``.
+    quant: KVQuant | None = field(default=None, init=False)
 
     def __post_init__(self):
         self._check_sizes()
@@ -174,7 +204,7 @@ class PagedKVConfig(KVConfig):
 
     def _check_sizes(self) -> None:
         check_sizes({"max_seq_len": self.max_seq_len, "max_num_pages": self.max_num_pages})
-        check_sizes({"cpu_offload_pages": self.cpu_offload_pages}, smallest=0)
+        check_sizes({"cpu_offload_pages": self.cpu_offload_pages, "lookahead": self.lookahead}, smallest=0)
         if self.page_size is not None:
             check_sizes({"page_size": self.page_size})
 
@@ -253,6 +283,12 @@ class PagedKVConfig(KVConfig):
             and (world_size == 1 or self.prefix_cache_tp)
             and (checkpoint_named or bool(self.prefix_cache_salt))
         )
+
+    def reserves_footprint(self, rebuilds: bool) -> bool:
+        """Where no drop can free a request's pages (no node rebuilds) and no host pool can take them, as
+        `KVManager._ask` decides it. Unpausable output only adds to what reserves, so this asks about a request that
+        streams none."""
+        return KVReqConfig(rebuildable=rebuilds).reserves_footprint(host_pages=self.cpu_offload_pages > 0)
 
     def place(self, joint: "JointGroups | None", pool: str) -> "ContextParallel | None":
         """This rank's placement of the pool, resolved from ``context_parallel``; None when it is off.
@@ -335,6 +371,14 @@ class PagedKVConfig(KVConfig):
         """Arena pages requests can hold: all but the sink page the KV manager takes at build."""
         return self.num_units - 1
 
+    def block_table_width(self, page_size: int) -> int:
+        """The widest row of pages a stream of this pool holds, in pages of ``page_size``: its own
+        context or override (not the serving config's top-level ``max_seq_len``), and never more
+        than requests can hold, since a stream's pages are distinct pages of the pool. The resident
+        block tables (`KVManager.bind_resident`) and FA3's paged table (`FA3PagedWrapper`) are both
+        this wide, so the one's row is the other's."""
+        return min(-(-self.max_seq_len // page_size), self.request_pages)
+
     def stream_pages(self, layout: "StreamLayout", caps: Mapping[str, int]) -> int:
         """The most arena pages a stream laid out as ``layout`` holds at ``caps``: its pages in
         every group, each window group's under that group's retention."""
@@ -360,6 +404,12 @@ class PagedKVConfig(KVConfig):
         need = 1 + requests * per_request
         if need <= self.num_units:
             return None
+        if requests == 1:
+            return (
+                f"a request at full length and the sink page need {self.pages_of(need, round_up=True)} pages of "
+                f"resources.{spec.resource_key}, which has {self.max_num_pages}; raise "
+                "max_num_pages, or lower the tokens a request may hold"
+            )
         return (
             f"{requests} concurrent requests (max_concurrent_requests) need {self.pages_of(need, round_up=True)} pages "
             f"of resources.{spec.resource_key} ({self.pages_of(per_request, round_up=True)} per request and the sink "
@@ -378,6 +428,46 @@ class PagedKVConfig(KVConfig):
                 pass
         return placed
 
+    # the formats NHD pages store: every one
+    _NHD_FORMATS = frozenset({*PLAIN_FORMATS, *KV_FORMATS})
+
+    def storable_formats(self, sp: int) -> frozenset[KVFormatName]:
+        """The formats this pool's pages can store on a node of ``sp`` SP ranks.
+
+        A quantized format needs NHD pages whose KV heads split over TP alone, since each rank takes its TP rank's
+        scale rows. They do on a node of one SP rank, or on a pool that places positions over the SP ranks
+        (``context_parallel``). Aux planes are written in the stored dtype with no scale, so a pool with them stores
+        plain formats only.
+        """
+        if self.layout == KVLayout.NHD and not self.aux_planes and (sp == 1 or self.context_parallel):
+            return self._NHD_FORMATS
+        return frozenset(PLAIN_FORMATS)
+
+    def unstorable(self, sp: int) -> str | None:
+        """Why this pool's pages can't store its ``quant`` format on a node of ``sp`` SP ranks, or None when they
+        can. Validation and the build both ask it."""
+        if self.quant is None or self.quant.format in (storable := self.storable_formats(sp)):
+            return None
+        pages = f"{self.layout.value} pages" + (" with aux planes" if self.aux_planes else "")
+        if sp > 1:
+            pages += f" stored {'by position' if self.context_parallel else 'by head'} over {sp} SP ranks"
+        return (
+            f"quant stores the pool in {self.quant.format}, which its {pages} don't store. They store "
+            f"{', '.join(sorted(map(str, storable)))}"
+        )
+
+    def _set_dtype(self, dtype: str | torch.dtype) -> None:
+        dtype = parse_yaml_dtype(dtype)
+        try:
+            super()._set_dtype(dtype)
+        except ValueError as e:
+            if not (dtype.is_floating_point and dtype.itemsize < 2):
+                raise
+            raise ValueError(
+                f"{e}. To store K and V in fp8, set `quant: {{format: fp8_e4m3fn}}` and leave `dtype` as the dtype "
+                "they enter the cache in"
+            ) from None
+
     @property
     def latent_dim(self) -> int:
         """Per-token cache width under MLA."""
@@ -395,10 +485,13 @@ class PagedKVConfig(KVConfig):
         prefix_cache_tp: bool | None = None,
         dtype: str | torch.dtype | None = None,
         context_parallel: bool | None = None,
+        quant: Mapping[str, object] | None = None,
     ) -> None:
-        """How much cache this deployment gets, how it is cut up, and its dtype."""
+        """How much cache this deployment gets, how it is cut up, its dtype and whether it is quantized."""
         if dtype is not None:
-            self.dtype = parse_yaml_dtype(dtype)
+            self._set_dtype(dtype)
+        if quant is not None:
+            self.quant = KVQuant.from_yaml(quant, self.num_layers, self._unsharded_kv_heads)
         for name, value in (
             ("max_num_pages", max_num_pages),
             ("page_size", page_size),
@@ -503,7 +596,7 @@ class RingKVConfig(KVConfig):
                 f"got {sorted(kwargs)}"
             )
         if dtype is not None:
-            self.dtype = parse_yaml_dtype(dtype)
+            self._set_dtype(dtype)
         if num_sessions is not None:
             if (
                 not isinstance(num_sessions, int)
@@ -620,6 +713,13 @@ class KVReqConfig(ResourceReqConfig):
     unpausable: bool = False
     rebuildable: bool = True
 
+    def reserves_footprint(self, host_pages: bool) -> bool:
+        """Whether this request reserves at admission the pages it grows into, not only its prompt's. A request that
+        streams an output that can't pause, or that no drop here can free and no host pool (``host_pages``) can take,
+        would otherwise wait holding its pages once it ran short, so it waits at admission instead. `KVManager._ask`
+        decides each request by this, and `check_kv_pools_fit` sizes a deployment's pools by it."""
+        return self.unpausable or not (self.rebuildable or host_pages)
+
     def apply_conductor_config(
         self,
         prefix_keys: dict[str, list[bytes]] | None=None,
@@ -680,7 +780,7 @@ class KVReqConfig(ResourceReqConfig):
             return {}
         caps, room = self.loop_caps or {}, {}
         for layout in (self.kv_layout or {}).values():
-            if layout.retention is not None:
+            if layout.retention is not None and layout.retention.can_release(spec.config.max_seq_len):
                 continue
             for loop, slots in layout.growth:
                 n = (spec.config.max_seq_len - layout.positions(caps) + slots * caps[loop]) // slots
@@ -701,17 +801,26 @@ class KVReqConfig(ResourceReqConfig):
 
     def validate(self, spec: "KVSpec | None" = None) -> None:
         """``ValueError`` (a 400) when a label would hold more positions at the request's caps
-        than its pool's ``max_seq_len``. A label under retention is left out, since Cosmos3,
-        the one model that declares one, computes its positions in each forward.
+        than its pool's ``max_seq_len``. A label whose retention can release entries is left out,
+        since its positions outrun what it keeps.
 
         Also when the labels ``spec.nodes`` open would hold more pages at the caps than the pool
         has for requests. The pool admits a preemptible request on its prompt alone, so a request this
-        large would be admitted and then could not finish even alone in an empty pool."""
+        large would be admitted and then could not finish even alone in an empty pool.
+
+        ``RuntimeError`` (the model's fault, a 500) when ``spec`` keeps a window and a label's layout has no
+        retention."""
         if spec is None or not isinstance(spec.config, PagedKVConfig):
             return
         for label, layout in (self.kv_layout or {}).items():
+            if spec.kept_window and layout.retention is None:
+                raise RuntimeError(
+                    f"{spec.resource_key!r}: label {label!r} is read through a kept window and its layout sizes none, "
+                    "so the read would reach every entry; lay the array out through `state_layout`"
+                )
             positions = layout.positions(self.loop_caps or {})
-            if layout.retention is None and positions > spec.config.max_seq_len:
+            releases = layout.retention is not None and layout.retention.can_release(spec.config.max_seq_len)
+            if not releases and positions > spec.config.max_seq_len:
                 raise ValueError(
                     f"this request needs {positions} positions of {label!r}, "
                     f"past the model's context of {spec.config.max_seq_len}"
@@ -834,17 +943,20 @@ def instance_size(spec: NodeResourceSpec, instance: Mapping[str, int]) -> int:
 def unrestorable(specs: Mapping[str, NodeResourceSpec], opened: Collection[str]) -> list[NodeResourceSpec]:
     """The resources that can't restore what a hit skips while ``opened`` open:
     those that set `NodeResourceSpec.restores_prefix` and keep no open cache of
-    their own, unless they are over open caches that restore. Each keeps every
-    cache on its nodes shut. A dependency that plans from the step a hit trimmed
+    their own, unless they are over open caches that restore, and those that
+    refuse outright (`restore_refusal`). Each keeps every cache on its nodes shut.
+    A dependency that plans from the step a hit trimmed
     (``prefix_skip_safe``, a sequence shard's say) holds nothing to restore."""
     def held(spec: NodeResourceSpec) -> set[str]:
         return {dep for dep in spec.depends_on() if not specs[dep].resource_class.prefix_skip_safe}
 
     return [
         spec for spec in specs.values()
-        if spec.restores_prefix and spec.resource_key not in opened and not (
-            (deps := held(spec)) and all(dep in opened and specs[dep].restores_prefix for dep in deps)
-        )
+        if spec.restores_prefix and (spec.restore_refusal() is not None or (
+            spec.resource_key not in opened and not (
+                (deps := held(spec)) and all(dep in opened and specs[dep].restores_prefix for dep in deps)
+            )
+        ))
     ]
 
 
@@ -908,6 +1020,8 @@ class KVSpec(NodeResourceSpec):
     # Under CFG parallel, the node whose pool admits each request. The other nodes' pools hold no
     # more pages per request than the leader's, as long as the leader offloads nothing.
     leader: str | None = None
+    # A read attends through a window the pool keeps, which only a retention on each label's layout sizes.
+    kept_window: bool = False
 
     @property
     def resource_class(self) -> "type[Resource]":
@@ -934,6 +1048,9 @@ class KVSpec(NodeResourceSpec):
         # stored by position, a split step's packed tokens are gathered or passed round; stored by
         # head, they trade for heads over every TP and SP rank (Ulysses)
         cfg = self.config
+        if isinstance(cfg, RingKVConfig):
+            return [f"KV {self.resource_key!r} is a ring, which takes no split steps, so node {node!r} can't split "
+                    "them: run it on TP ranks alone"]
         if not isinstance(cfg, PagedKVConfig):
             return []
         if cfg.context_parallel:
@@ -963,6 +1080,9 @@ class KVSpec(NodeResourceSpec):
         """Forwarded to the config, as `apply_yaml_overrides` is: how requests fill a pool is the storage strategy's."""
         return self.config.capacity_problem(self, requests, request, axis_sizes)
 
+    def reserves_footprint(self, rebuilds: bool) -> bool:
+        return self.config.reserves_footprint(rebuilds)
+
     def keeps_prefix_cache(self, world_size: int, checkpoint_named: bool) -> bool:
         return isinstance(self.config, PagedKVConfig) and self.config.keeps_prefix_cache(world_size, checkpoint_named)
 
@@ -973,7 +1093,10 @@ class KVSpec(NodeResourceSpec):
             return None
         from mstar.engine.resources.kv.routing import KVRoutingMirror
 
-        return KVRoutingMirror(ctx.num_replicas, self.config.num_units, self.config.tokens_per_page, labels)
+        return KVRoutingMirror(
+            ctx.num_replicas, self.config.num_units, self.config.tokens_per_page, labels,
+            lookahead=self.config.lookahead,
+        )
 
     def derive(self, specs: Mapping[str, NodeResourceSpec]) -> list[str]:
         # the attentions over a pool decide what it keeps, and their module imports this one
@@ -982,15 +1105,29 @@ class KVSpec(NodeResourceSpec):
         return derive_kv_groups(self.resource_key, self.config, specs)
 
 
+def quantized_pools(specs: Iterable[NodeResourceSpec]) -> list[KVSpec]:
+    """The paged KV pools in ``specs`` that the deployment quantized (``PagedKVConfig.quant``)."""
+    return [
+        spec for spec in specs
+        if isinstance(spec, KVSpec) and isinstance(spec.config, PagedKVConfig) and spec.config.quant is not None
+    ]
+
+
+def quant_digests(specs: Iterable[NodeResourceSpec]) -> dict[str, str]:
+    """Each quantized pool's `KVQuant.digest` in ``specs``, as hex, by resource key."""
+    return {pool.resource_key: pool.config.quant.digest.hex() for pool in quantized_pools(specs)}
+
+
 @dataclass(frozen=True)
 class RetentionPolicy:
     """FIFO retention for a stream that keeps committing (windowed / rolling
     generation): once the committed tokens behind ``protected_prefix`` exceed
     ``context_budget``, the oldest unprotected pages are released.
 
-    A committing step declares it for its stream on ``KVStep.retention`` and
-    ``KVManager.commit`` applies it, so the release happens between steps as
-    far as every planner is concerned: a pre-plan of the next step gates on
+    ``KVManager.commit`` applies it, a request layout's to its
+    stream (``LabelLayout.retention``) and a window group's to the group's
+    layers, so the release happens between steps as far as every planner is
+    concerned: a pre-plan of the next step gates on
     this commit and sees the compacted stream. Whole pages only (the page
     straddling the prefix boundary and a partial tail page stay), so the
     realized context can run over the budget by up to a page; the excess is
@@ -1006,6 +1143,18 @@ class RetentionPolicy:
             raise ValueError(f"context_budget must be > 0, got {self.context_budget}")
         if self.protected_prefix < 0:
             raise ValueError(f"protected_prefix must be >= 0, got {self.protected_prefix}")
+
+    def can_release(self, length: int) -> bool:
+        """Whether a stream of ``length`` entries holds some the window no longer reaches, which a release frees."""
+        return self.protected_prefix + self.context_budget < length
+
+    def released_pages(self, written: int, page_size: int) -> range:
+        """The pages of ``page_size`` a stream that has written ``written`` tokens no longer holds, once each
+        commit has applied this policy (`KVManager._apply_retention`): whole pages from the first past the
+        prefix, until what is left past the prefix is under a page over the budget."""
+        first = -(-self.protected_prefix // page_size)
+        over = (written - self.protected_prefix - self.context_budget) // page_size
+        return range(first, first + max(0, min(over, written // page_size - first)))
 
     def max_pages(self, page_size: int, step: int = 0) -> int:
         """The most pages of ``page_size`` a stream under this policy holds, with a step of
@@ -1054,6 +1203,15 @@ class StreamLayout:
             steps.append(self.spans[start:end])
             start = end
         return tuple(steps)
+
+    def step_at(self, slots: int) -> tuple[PrefixSpan, ...]:
+        """The step that starts where the stream has written ``slots`` slots, () where none does."""
+        start = 0
+        for step in self.steps():
+            if start == slots:
+                return step
+            start += sum(span.length for span in step)
+        return ()
 
     def rebuilt(self, slots: int) -> "StreamLayout":
         """This layout once a rebuild has written ``slots`` slots into it: the last span, which `rebuild_refusal`
@@ -1109,10 +1267,6 @@ class KVStep(ResourceStep):
     fork_rids: frozenset | None = None
     # (request_id, label) pairs that run against SINK_PAGE and hold no pages
     sink: frozenset[tuple[str, str]] = frozenset()
-    # (request_id, label) -> the retention a committing stream declares for
-    # itself this step, applied at commit. It rides with the step rather than
-    # living on the stream, so an offload has nothing to lose.
-    retention: Mapping[tuple[str, str], RetentionPolicy] = field(default_factory=dict)
     # Set by the manager when the step commits, while copies to the host are on: its count of commits so far.
     # The submodule doesn't declare it, as it doesn't declare `SubmoduleStep`'s context.
     commits: int = field(default=0, init=False, compare=False, repr=False)

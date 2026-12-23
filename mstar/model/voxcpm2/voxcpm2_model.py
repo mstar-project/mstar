@@ -195,7 +195,8 @@ class VoxCPM2Model(Model):
     # -- resources / graph --------------------------------------------------
 
     def validate_config_yaml(self, config: dict, config_path: str) -> None:
-        """Refuse a request cap either LM cache cannot hold."""
+        """Refuse an LM cache too small for a request at full length. Each request reserves its pages at admission,
+        so past what the caches hold it waits there."""
         check_kv_pools_fit(self, config, config_path, logger)
 
     def declare_state(self) -> list[Array]:

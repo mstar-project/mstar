@@ -15,7 +15,7 @@ Rust never sees a tensor. It holds a share of the same ``TensorBookkeeping``
 Python gave ``TensorStore``, so descriptors and refcounts stay in one place.
 
 Build: ``maturin develop --release -m rust/Cargo.toml`` (see
-``docs/installation.rst``).
+``docs/mintlify/installation.mdx#rust``).
 """
 from __future__ import annotations
 
@@ -314,11 +314,15 @@ class RustGraphRuntime(GraphRuntime):
 
     # --------- Bookkeeping ----------
 
+    # the parallel nodes outside `tp_async_nodes`, which `schedules_tp_serially` reports
+    _tp_serial: frozenset[str] = frozenset()
+
     def set_node_metadata(
         self, parallel_nodes: set[str],
         parallel_leader_nodes: set[str],
         tp_async_nodes: set[str],
     ):
+        self._tp_serial = frozenset(parallel_nodes) - frozenset(tp_async_nodes)
         self._rust.set_node_metadata(
             sorted(parallel_nodes), sorted(parallel_leader_nodes),
             sorted(tp_async_nodes),
@@ -394,8 +398,17 @@ class RustGraphRuntime(GraphRuntime):
     def get_worker_graph_id_for_node(self, node: str, graph_walk: str) -> int:
         return self._rust.get_worker_graph_id_for_node(node, graph_walk)
 
+    # the nodes `hold_synchronous` took out of async scheduling, which the compiled graphs still opt in
+    _synchronous: frozenset[str] = frozenset()
+
     def is_async_schedulable(self, node_name: str, graph_walk: str) -> bool:
-        return self._rust.is_async_schedulable(node_name, graph_walk)
+        return node_name not in self._synchronous and self._rust.is_async_schedulable(node_name, graph_walk)
+
+    def hold_synchronous(self, node_name: str) -> None:
+        self._synchronous |= {node_name}
+
+    def schedules_tp_serially(self, node_name: str) -> bool:
+        return node_name in self._tp_serial
 
     def get_output_signals(self, node_name: str, graph_walk: str) -> list[str]:
         return self._rust.get_output_signals(node_name, graph_walk)
@@ -553,6 +566,8 @@ class RustGraphRuntime(GraphRuntime):
         walk_counts: list[int] | None = None,
         loop_strides: list[int] | None = None,
     ) -> list[SpeculationOutput]:
+        if node_name in self._synchronous:
+            return []
         return [
             SpeculationOutput(
                 node_name=n, graph_walk=w,
@@ -562,6 +577,8 @@ class RustGraphRuntime(GraphRuntime):
             for n, w, new_iter, loop_name, signals in self._rust.speculate_node(
                 node_name, graph_walks, rids, walk_counts, loop_strides,
             )
+            # a held destination opts out too, as the compiled graphs' own flag does
+            if n not in self._synchronous
         ]
 
     def get_spec_target(

@@ -72,8 +72,13 @@ def _graphs(node_name: str = NODE) -> dict:
 
 
 class _Engine(SimpleNamespace):
-    """An engine stub the scheduler can collect in a set, as it does real engines."""
+    """An engine stub the scheduler can collect in a set, as it does real engines. Its nodes verify no drafts, so a
+    refused admit has no held correction to apply."""
     __hash__ = object.__hash__
+
+    def apply_held_corrections(self, node_name):
+        del node_name
+        return frozenset()
 
 
 def _kept(tokens: int) -> KeptIds:
@@ -319,6 +324,48 @@ def test_a_request_that_can_only_wait_waits_and_is_logged(caplog):
 
     assert _returns(kv) == ["r"] and "r" in kv._allotments and not _held(w)
     assert "r waits for" in caplog.text, "a request that can only wait left no line"
+
+
+def test_a_wait_for_no_page_is_logged_as_a_wait_to_turn_guaranteed(caplog, monkeypatch):
+    """`KVManager.preempt` has a request that ran short turning guaranteed wait for 0 pages while borrowers hold the
+    room it needs, and tries no move for it. Its line said it waited because no move would cover its shortage."""
+    kv = _pool()
+    _running(kv, "r", 5, arrival=1)
+    _running(kv, "v", 5, arrival=2)
+    reason = _step(kv, "r", 1).reason
+    w = _worker(kv)
+    monkeypatch.setattr(kv, "preempt", lambda *args: Victims([], [], [], waits=0, queued=True))
+    batch = ScheduledBatch(node_name=NODE, graph_walk="decode", request_to_worker_graph={"r": 0})
+
+    with caplog.at_level(logging.WARNING, logger="mstar.worker.admission"):
+        w.pipeline._handle_admit_failure(batch, _refused(batch, reason))
+
+    assert "r waits to turn guaranteed until borrowers give back the room" in caplog.text
+    assert "shortage" not in caplog.text, "the line named a shortage no move was tried for"
+
+
+@pytest.mark.parametrize("waits", [(0, 3), (3, 0)], ids=["no_page_first", "pages_first"])
+def test_a_wait_to_turn_guaranteed_and_a_wait_for_pages_dont_hide_each_other(caplog, monkeypatch, waits):
+    """The two lines are throttled apart: whichever is logged first, the other right after it on the same node and
+    walk is still logged."""
+    kv = _pool()
+    _running(kv, "r", 5, arrival=1)
+    _running(kv, "v", 5, arrival=2)
+    reason = _step(kv, "r", 1).reason
+    w = _worker(kv)
+    w.engine_manager.get_engine(NODE).readmit_request = lambda node, rid: None
+    answers = iter([Victims([], [], [], waits=n, queued=True) for n in waits])
+    monkeypatch.setattr(kv, "preempt", lambda *args: next(answers))
+    batch = ScheduledBatch(node_name=NODE, graph_walk="decode", request_to_worker_graph={"r": 0})
+
+    with caplog.at_level(logging.WARNING, logger="mstar.worker.admission"):
+        for _ in waits:
+            assert w.preemption.preempt(_refused(batch, reason))
+
+    assert "r waits to turn guaranteed until borrowers give back the room" in caplog.text, (
+        "the wait for pages hid the wait to turn guaranteed"
+    )
+    assert "r waits for 3 pages past its allotment" in caplog.text, "the wait to turn guaranteed hid the wait for pages"
 
 
 def test_a_victim_in_the_refused_step_drops_in_the_same_call():
@@ -763,7 +810,7 @@ def test_preemptions_after_metrics_start_are_reported():
     """The worker hands the metrics its counts before anything is preempted."""
     w = _worker(_pool())
     w.layout, w.scheduler.pending_rows = replace(w.layout, parallel_leader_nodes=frozenset({NODE})), dict
-    w.engine_manager.engine = SimpleNamespace(paged_kv_caches=list)
+    w.engine_manager.engine = SimpleNamespace(paged_kv_caches=list, spec_counts=dict)
     w.communicator = SimpleNamespace(send=lambda peer, message: None)
     w.tensor_manager = SimpleNamespace(enable_transfer_metrics=lambda: EdgeTransfers("SHM"))
     metrics = w._start_metrics(3600.0)

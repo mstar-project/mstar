@@ -16,6 +16,9 @@ from mstar.engine.resources.linear_attn.mamba2 import Mamba2Manager, Mamba2Plan
 from mstar.engine.resources.linear_attn.mamba2_kernels import (
     PAD_SLOT_ID,
     mamba2_scan,
+    mamba2_scan_batched,
+    mamba2_scan_chunked_torch,
+    mamba2_scan_sequential,
     mamba2_state_update,
     mamba2_state_update_torch,
 )
@@ -293,10 +296,157 @@ def test_triton_step_matches_torch_reference(geom, rows, dtype):
     slots[1] = SINK_SLOT
     slots[-1] = PAD_SLOT_ID
     out = mamba2_state_update(x, dt, a, b, c, state, slots, d=d, dt_bias=dt_bias, time_step_limit=(0.0, 5.0))
-    ref = mamba2_state_update_torch(x, dt, a, b, c, ref_state, slots, d=d, dt_bias=dt_bias, time_step_limit=(0.0, 5.0))
+    # The oracle's einsums are fp32 matmuls, which the engine's process-wide
+    # 'high' matmul precision runs as TF32 (NVIDIA) or XF32 (AMD); keep the
+    # oracle exact so the comparison measures the kernel.
+    precision = torch.get_float32_matmul_precision()
+    torch.set_float32_matmul_precision("highest")
+    try:
+        ref = mamba2_state_update_torch(
+            x, dt, a, b, c, ref_state, slots, d=d, dt_bias=dt_bias, time_step_limit=(0.0, 5.0),
+        )
+    finally:
+        torch.set_float32_matmul_precision(precision)
     tol = dict(atol=2e-2, rtol=2e-2) if dtype is torch.bfloat16 else dict(atol=1e-4, rtol=1e-4)
     torch.testing.assert_close(out, ref, **tol)
     live = [i for i in range(rows) if slots[i] not in (SINK_SLOT, PAD_SLOT_ID)]
     torch.testing.assert_close(state[slots[live].long()], ref_state[slots[live].long()], atol=1e-4, rtol=1e-4)
     untouched = [s for s in range(1, max_slots) if s not in slots.tolist()]
     torch.testing.assert_close(state[untouched], ref_state[untouched])
+
+
+@pytest.mark.parametrize("seq_len", [0, 1, 17, 64, 130])
+@pytest.mark.parametrize("has_init", [False, True])
+def test_chunked_torch_scan_matches_sequential(seq_len, has_init):
+    torch.manual_seed(seq_len * 10 + int(has_init))
+    h, p, g, n = GEOM.num_heads, GEOM.head_dim, GEOM.n_groups, GEOM.state_size
+    x = torch.randn(seq_len, h, p) * 0.2
+    dt = torch.randn(seq_len, h) * 0.5
+    b = torch.randn(seq_len, g, n) * 0.2
+    c = torch.randn(seq_len, g, n) * 0.2
+    a = -torch.exp(torch.randn(h) * 0.5 - 1.0)
+    d = torch.randn(h) * 0.1
+    dt_bias = torch.randn(h) * 0.5 - 2.0
+    h0 = torch.randn(h, p, n) * 0.1 if has_init else None
+
+    y_ref, s_ref = mamba2_scan_sequential(x, dt, a, b, c, h0, d=d, dt_bias=dt_bias)
+    y_chk, s_chk = mamba2_scan_chunked_torch(x, dt, a, b, c, h0, d=d, dt_bias=dt_bias)
+    y_api, s_api = mamba2_scan(x, dt, a, b, c, h0, d=d, dt_bias=dt_bias)
+
+    torch.testing.assert_close(y_chk, y_ref, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(s_chk, s_ref, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(y_api, y_ref, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(s_api, s_ref, atol=1e-4, rtol=1e-4)
+
+
+def test_mamba2_snapshot_save_and_restore_matches_cold_scan():
+    """Saving SSM + conv snapshots at a page boundary and resuming a suffix from the
+    snapshot slot reproduces the full cold scan identically."""
+    from mstar.engine.resources.recurrent.pool import SnapshotTarget
+
+    torch.manual_seed(42)
+    pool, manager = build("cpu")
+    manager.bind_dependencies({POOL: pool})
+    prm = params("cpu")
+    total_len = 40
+    snap_offset = 32
+    x_full, dt_full, b_full, c_full = inputs(1, seq=total_len)
+
+    # Cold reference over all 40 tokens.
+    a = -torch.exp(prm["a_log"].float())
+    y_cold, s_cold = mamba2_scan_sequential(
+        x_full, dt_full, a, b_full, c_full, None, d=prm["d"], dt_bias=prm["dt_bias"],
+    )
+
+    # Run a 40-token step on slot 1 while writing a snapshot at offset 32 into slot 5.
+    ssm_layer = pool.block("ssm", 0)
+    manager._current["main"] = Mamba2Plan(
+        slots=torch.tensor([1], dtype=torch.int32),
+        has_state=torch.tensor([False]),
+        spans=(total_len,),
+        num_rows=1,
+        snapshots=(SnapshotTarget(row=0, offset=snap_offset, slot=5),),
+    )
+    y_pass1 = manager.run(x_full, dt_full, b_full, c_full, ssm_layer, **prm, label="main")
+    torch.testing.assert_close(y_pass1, y_cold, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(ssm_layer[1], s_cold, atol=1e-4, rtol=1e-4)
+
+    # Restore snapshot slot 5 into slot 2 and run only the remaining 8 suffix tokens.
+    ssm_layer[2].copy_(ssm_layer[5])
+    manager._current["main"] = Mamba2Plan(
+        slots=torch.tensor([2], dtype=torch.int32),
+        has_state=torch.tensor([True]),
+        spans=(total_len - snap_offset,),
+        num_rows=1,
+    )
+    y_suffix = manager.run(
+        x_full[snap_offset:], dt_full[snap_offset:], b_full[snap_offset:], c_full[snap_offset:],
+        ssm_layer, **prm, label="main",
+    )
+    torch.testing.assert_close(y_suffix, y_cold[snap_offset:], atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(ssm_layer[2], s_cold, atol=1e-4, rtol=1e-4)
+
+    # Verify conv tail snapshot at offset 32 (width = conv_kernel_size - 1 = 3).
+    conv_layer = pool.block("conv", 0)
+    conv_x = torch.randn(total_len, GEOM.conv_dim)
+    manager._save_conv_snapshots(
+        conv_x, conv_layer, [0, total_len], (SnapshotTarget(row=0, offset=snap_offset, slot=5),), {},
+    )
+    expected_tail = conv_x[snap_offset - 3 : snap_offset].transpose(0, 1).to(conv_layer.dtype)
+    torch.testing.assert_close(conv_layer[5], expected_tail)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="batched Triton SSD scan needs a GPU")
+def test_mamba2_batched_uneven_scan_matches_sequential_cuda():
+    torch.manual_seed(0)
+    dev, dtype = "cuda", torch.bfloat16
+    h, p, g, n = 16, 64, 4, 32
+    a = -torch.exp(torch.randn(h, device=dev) * 0.5 - 1.0)
+    d = torch.randn(h, device=dev, dtype=dtype) * 0.1
+    dt_bias = torch.randn(h, device=dev) * 0.5 - 2.0
+    spans = [17, 64, 33, 45]
+    max_len = max(spans)
+
+    xb = torch.zeros(len(spans), max_len, h, p, device=dev, dtype=dtype)
+    dtb = torch.full((len(spans), max_len, h), -1e4, device=dev, dtype=dtype)
+    bb = torch.zeros(len(spans), max_len, g, n, device=dev, dtype=dtype)
+    cb = torch.zeros(len(spans), max_len, g, n, device=dev, dtype=dtype)
+    h0b = torch.randn(len(spans), h, p, n, device=dev, dtype=torch.float32) * 0.1
+    refs = []
+    for i, span in enumerate(spans):
+        xi = torch.randn(span, h, p, device=dev, dtype=dtype) * 0.2
+        dti = torch.randn(span, h, device=dev, dtype=dtype) * 0.5
+        bi = torch.randn(span, g, n, device=dev, dtype=dtype) * 0.2
+        ci = torch.randn(span, g, n, device=dev, dtype=dtype) * 0.2
+        refs.append(mamba2_scan_sequential(xi, dti, a, bi, ci, h0b[i], d=d, dt_bias=dt_bias))
+        xb[i, :span], dtb[i, :span], bb[i, :span], cb[i, :span] = xi, dti, bi, ci
+
+    res = mamba2_scan_batched(xb, dtb, a, bb, cb, h0b, d=d, dt_bias=dt_bias)
+    if res is None:
+        pytest.skip("fused mamba_chunk_scan_combined kernel not installed")
+    yb, sb = res
+    for i, (span, (y_ref, s_ref)) in enumerate(zip(spans, refs, strict=True)):
+        torch.testing.assert_close(yb[i, :span].float(), y_ref.float(), atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(sb[i].float(), s_ref.float(), atol=2e-2, rtol=2e-2)
+
+
+def test_plan_uses_host_addressing_without_device_readback(monkeypatch):
+    """Mamba2Plan carries host_slots / host_has_state off RecurrentAddressing so
+    prefill scan never calls .tolist() on the device tensors."""
+    pool, manager = build()
+    prm = params()
+    rstep, c = plan(pool, manager, ["a", "b"], [3, 4], walk="prefill_text")
+    p = manager.current_plan("main")
+    assert p.host_slots == tuple(p.slots.tolist())
+    assert p.host_has_state == tuple(p.has_state.tolist())
+
+    # Guard that .tolist() is not touched on p.slots or p.has_state during prefill scan.
+    def _forbid_tolist(*args, **kwargs):
+        raise AssertionError("Mamba2Manager._scan_rows must not read device slots back via .tolist()")
+
+    x, dt, b, c_in = inputs(1, seq=7, gen=torch.Generator().manual_seed(9))
+    layer = pool.block("ssm", 0)
+    monkeypatch.setattr(torch.Tensor, "tolist", _forbid_tolist)
+    y = manager.run(x, dt, b, c_in, layer, prm["a_log"], prm["d"], prm["dt_bias"])
+    assert y.shape == x.shape
+    pool.commit(rstep, c)

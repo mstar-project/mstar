@@ -1,20 +1,23 @@
 ---
 title: "M* documentation"
 description: "Serve a multimodal model, connect an application, or bring a new model to M*."
+sidebarTitle: "Overview"
 ---
 
-M\* serves models that work with text, images, sound, video, and robot actions. You choose a model and a GPU layout when you start the server. Applications send requests over HTTP or through the Python SDK.
+M\* is a serving system for multimodal models: speech, image and video generation, world models and robot policies. You start a server with a model and a GPU layout, and send it requests over an OpenAI-compatible API, the native `/generate` routes or the Python SDK.
+
+See the [supported models](/models) and their recipes, which show how to start each one and send it a request.
 
 <CardGroup cols={2}>
-  <Card title="Run your first model" icon="terminal" href="/quickstart">Start BAGEL on one NVIDIA GPU and get a text reply.</Card>
-  <Card title="Find a model" icon="table" href="/models">Look up what a model accepts, what it returns, and the GPUs its default config uses.</Card>
-  <Card title="Connect an application" icon="plug" href="/clients">Choose a client and send or stream the output you need.</Card>
-  <Card title="Port a model" icon="code" href="/adding_models">Trace one request through a new model and check its first output.</Card>
+  <Card title="Serve your first model" icon="terminal" href="/quickstart">Start BAGEL on one NVIDIA GPU and send it a request.</Card>
+  <Card title="Find a model" icon="table" href="/models">What each model takes in and returns, and how many GPUs its default config uses.</Card>
+  <Card title="Connect an application" icon="plug" href="/clients">Send requests and stream outputs from Python, curl or an OpenAI client.</Card>
+  <Card title="Port a model" icon="code" href="/adding_models">Add a new model to M\* and check its outputs against the reference.</Card>
 </CardGroup>
 
-## Use a running server {#use-a-running-server}
+## Send a request {#use-a-running-server}
 
-With BAGEL running on port 8000, one SDK call returns the complete text reply.
+This needs the BAGEL server from the [quickstart](/quickstart), running on port 8000:
 
 ```python
 from mstar import MStarClient
@@ -23,10 +26,14 @@ client = MStarClient("http://127.0.0.1:8000")
 print(client.chat("Name one planet.").text)
 ```
 
-The same server can [generate an image](https://github.com/mstar-project/mstar/blob/main/examples/sdk_image.py). To start it, follow the [quickstart](/quickstart).
+The same server also [generates images](https://github.com/mstar-project/mstar/blob/main/examples/sdk_image.py).
 
 ## When to use M\* {#from-request-to-result}
 
-Use M\* when a model is more than one network, such as an encoder, a language model and an audio, image or action decoder. M\* places each component on its own GPUs, batches each one separately and streams results between them, so a speech model can return audio before it finishes the sentence. For text-only LLM serving, vLLM and SGLang cover more models and API features. [Follow a request through the runtime](/architecture).
+M\* is built for models made of several networks, such as an encoder, a language model and an audio or image decoder. Each network runs as its own node with its own GPUs and batch, and nodes stream outputs to each other, so a speech model returns audio while it is still generating text.
 
-Already running a server? [Change its placement](/serving), [investigate slow startup](/cold-start), or [inspect its metrics](/metrics).
+M\* also serves LLMs such as Qwen3.5. vLLM and SGLang support more text-only models and more of the OpenAI API, including tool calling. [When to use M\*](/why-mstar) describes the design and the limits.
+
+To change where a deployment runs, see [Configure a deployment](/serving). For slow startup, see [Server startup](/cold-start), and for metrics, [Monitor a deployment](/metrics). If something in these docs is wrong or doesn't work on your setup, tell us on [Discord](https://discord.gg/9J2NgcHGPq) or open an [issue](https://github.com/mstar-project/mstar/issues).
+
+M\* is young, parts of it are still missing, and it changes fast. We want to build it with people who love it as much as we do. A good place to start is a model you want to serve, which [Port a model](/adding_models) walks through, and [CONTRIBUTING.md](https://github.com/mstar-project/mstar/blob/main/CONTRIBUTING.md) covers how to send a PR.

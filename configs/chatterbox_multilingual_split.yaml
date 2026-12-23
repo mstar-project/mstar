@@ -7,8 +7,8 @@ model: "chatterbox_multilingual"
 # cond (34) + text (<= 512) + speech (<= 4096) tokens per stream
 max_seq_len: 4680
 # A CFG request at full text and max_new_tokens_limit speech tokens holds
-# 2 x 25 pages; 30 such requests and the sink page fit in 1536 (checked at
-# startup). A full pool would stall decode.
+# 2 x 25 pages; 30 such requests and the sink page fit in 1536. A request
+# reserves its pages at admission, so one past what fits would wait there.
 max_concurrent_requests: 30
 resources:
   t3_kv:

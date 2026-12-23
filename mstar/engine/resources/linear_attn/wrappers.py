@@ -3,7 +3,8 @@
 A wrapper owns the buffers its kernels launch against. A captured graph holds
 their addresses, so they are sized to the bucket on first plan and never
 reallocated: a `torch.zeros` firing on a later, larger layout means a replay
-reads freed memory.
+reads freed memory. The delta-rule kernel itself is the backend's
+(``gdn_kernels``); the conv kernels are the same on every backend.
 """
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
@@ -12,8 +13,14 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 
-from mstar.engine.resources.linear_attn.base import gather_rows, scatter_rows
-from mstar.engine.resources.linear_attn.gdn_stage import stage_gdn_prefill_inputs
+from mstar.engine.resources.linear_attn.gdn_kernels import (
+    GDNDecodeKernel,
+    GDNDecodePlan,
+    GDNKernels,
+    GDNPrefillKernel,
+    GDNPrefillPlan,
+    gdn_kernel,
+)
 from mstar.platforms.compile import compiled
 from mstar.utils.h2d import to_device_nonblocking
 
@@ -23,12 +30,13 @@ _CONV_BLOCK_M = 8
 
 
 class GDNWrapper(ABC):
+    # this wrapper's delta-rule kernel, from the resource's `GDNKernels`
+    _kernel: GDNPrefillKernel | GDNDecodeKernel
+
     def __init__(
         self,
         device: torch.device,
         pad_slot_id: int,
-        sm_scale: float | None=None,
-        qk_l2norm: bool=True,
         num_tokens: int | None=None,
         bs: int | None=None,
         accelerator_graph: bool=False,
@@ -50,17 +58,19 @@ class GDNWrapper(ABC):
         self._bs = bs
         self._accelerator_graph = accelerator_graph
         self._capacity = -1
-        self._sm_scale = sm_scale
-        self._qk_l2norm = qk_l2norm
         self._device = device
 
-    # Whether this wrapper's kernel honours its own q/k L2-norm flag. The SM90
-    # chunked kernel takes one and ignores it, returning NaN once a sequence is
-    # long enough to matter, so the prefill path is normalised by the caller.
-    qk_l2norm_in_kernel: bool = False
-    # Whether the kernel reads strided `v`/`a`/`b` (column views of the fused
-    # projection and conv output) as they are, sparing the caller a copy each.
-    takes_strided_inputs: bool = False
+    @property
+    def qk_l2norm_in_kernel(self) -> bool:
+        """Whether this wrapper's kernel normalises q and k itself; see
+        `GDNPrefillKernel.qk_l2norm_in_kernel`."""
+        return self._kernel.qk_l2norm_in_kernel
+
+    @property
+    def takes_strided_inputs(self) -> bool:
+        """Whether the kernel reads strided `v`/`a`/`b` (column views of the
+        fused projection and conv output) as they are, sparing a copy each."""
+        return self._kernel.takes_strided_inputs
 
     @abstractmethod
     def plan(self, *args, **kwargs):
@@ -83,21 +93,6 @@ class GDNWrapper(ABC):
 
 
 @dataclass(frozen=True)
-class GDNPrefillPlan:
-    """Rows of any span, including 1 and 0."""
-
-    slots: torch.Tensor       # [n] int32
-    cu_seqlens: torch.Tensor  # [n + 1] int64
-    has_state: torch.Tensor   # [n] bool, False where the slot reads as zeros
-    num_rows: int
-
-    # 1 on a real token, 0 on a capture bucket's padded tail. The chunked
-    # kernel works a whole 64-token chunk at a time and masks to cu_seqlens
-    # afterwards, so a non-finite value in the tail poisons the sum
-    token_mask: torch.Tensor  # [padded_tokens] float32
-
-
-@dataclass(frozen=True)
 class ConvMetadata:
     """Launch geometry for the varlen conv kernel, precomputed at plan time.
 
@@ -108,23 +103,6 @@ class ConvMetadata:
     nums_dict: dict
     batch_ptr: torch.Tensor
     token_chunk_offset_ptr: torch.Tensor
-
-
-def gdn_kernel(name: str, device: torch.device):
-    """FlashInfer's GDN kernel ``name`` (its chunked prefill or its decode), or on a CPU tensor its
-    torch stand-in (`gdn_cpu`), so the resource's paths run in a test without a GPU; no CUDA tensor
-    reaches the stand-in."""
-    if device.type == "cpu":
-        from mstar.engine.resources.linear_attn import gdn_cpu
-
-        return getattr(gdn_cpu, name)
-    if name == "chunk_gated_delta_rule":
-        from flashinfer.gdn_prefill import chunk_gated_delta_rule
-
-        return chunk_gated_delta_rule
-    from flashinfer.gdn_decode import gated_delta_rule_decode_pretranspose
-
-    return gated_delta_rule_decode_pretranspose
 
 
 def _conv_programs(spans: Sequence[int]) -> tuple[list[int], list[int]]:
@@ -155,35 +133,11 @@ def conv_metadata(spans: Sequence[int], device: torch.device) -> ConvMetadata:
     )
 
 
-def _with_room(t: torch.Tensor, rows: int) -> torch.Tensor:
-    """``t`` with ``rows`` zeroed rows appended along dim 0."""
-    return torch.cat((t, t.new_zeros((rows, *t.shape[1:]))), dim=0)
-
-
-# The chunked path's elementwise work around its kernels, compiled into one
-# kernel each: run eagerly, it was a dozen launches per layer and about a
-# third of a long prefill's GPU time on Qwen3.5-0.8B. The callers mark only the
-# token dim dynamic (``compiled``'s ``dynamic_args``), so the head dim stays static.
-
-
+# Compiled: eager it is a launch per op. The caller marks only the token dim
+# dynamic (``compiled``'s ``dynamic_args``), so the head dim stays static.
 def _masked_rows(x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
     """``x`` with its rows where ``mask`` is 0 zeroed, by select (they can hold inf)."""
     return torch.where(mask[: x.shape[0], None].bool(), x, torch.zeros((), dtype=x.dtype, device=x.device))
-
-
-def _chunked_gates(
-    a: torch.Tensor, b: torch.Tensor,
-    a_log: torch.Tensor, dt_bias: torch.Tensor, mask: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """The decay (exponentiated, as FlashInfer takes it) and the learning
-    rate the chunked kernel reads, from the raw gate projections. The decode
-    kernel forms them from the same two weights, so the formula lives here
-    and there alike. Masked tokens get decay 1 and rate 0."""
-    keep = mask[: a.shape[0], None].bool()
-    zero = torch.zeros((), dtype=torch.float32, device=a.device)
-    g = -torch.exp(a_log.float()) * torch.nn.functional.softplus(a.float() + dt_bias.float())
-    beta = torch.sigmoid(b.float())
-    return torch.exp(torch.where(keep, g, zero)), torch.where(keep, beta, zero)
 
 
 class GDNPrefillWrapper(GDNWrapper):
@@ -191,35 +145,27 @@ class GDNPrefillWrapper(GDNWrapper):
         self,
         device: torch.device,
         pad_slot_id: int,
-        sm_scale: float | None=None,
-        qk_l2norm: bool=True,
-        prefill_dtype: torch.dtype = torch.float32,
         num_tokens: int | None=None,
         bs: int | None=None,
         has_sink_state: bool = True,
         accelerator_graph: bool=False,
         null_slot_id: int = 0,
-        stage_inputs: bool = False,
+        *,
+        kernels: GDNKernels,
     ):
         super().__init__(
             device=device,
             pad_slot_id=pad_slot_id,
-            sm_scale=sm_scale,
-            qk_l2norm=qk_l2norm,
             num_tokens=num_tokens,
             bs=bs,
             accelerator_graph=accelerator_graph,
             null_slot_id=null_slot_id,
         )
         self._has_sink_state = has_sink_state
-        # `gdn_stage_applies`: one kernel prepares q/k/v and the gates. It also
-        # normalizes q and k and reads the strided views as they are.
-        self._stage_inputs = stage_inputs
-        self.qk_l2norm_in_kernel = stage_inputs
-        self.takes_strided_inputs = stage_inputs
-        # What this arch's chunked kernel reads as its packed state; the
-        # manager picks it off the device capability.
-        self._prefill_dtype = prefill_dtype
+        self._kernel: GDNPrefillKernel = (
+            kernels.captured_prefill(bs, num_tokens) if accelerator_graph
+            else kernels.chunked_prefill()
+        )
 
         self._rows_capacity = -1
         self._mask_capacity = -1
@@ -316,7 +262,7 @@ class GDNPrefillWrapper(GDNWrapper):
         self, total_tokens: int
     ):
         if self._accelerator_graph:
-            # `+ _bs` covers the room `run` adds for the padding rows' tokens
+            # `+ _bs` covers the room a kernel adds for the padding rows' tokens
             capacity = max(self._max_num_tokens + self._bs, total_tokens)
         else:
             capacity = total_tokens
@@ -340,11 +286,13 @@ class GDNPrefillWrapper(GDNWrapper):
     ):
         # Before the fixup below: the tokens it hands the padding rows sit past
         # the real ones, where the mask zeroes them.
-        self._plan_tokens = sum(spans)
-        self._plan_borrowed = sum(1 for span in spans if span == 0)
+        real_spans = tuple(spans)
+        self._plan_tokens = sum(real_spans)
+        self._plan_borrowed = sum(1 for span in real_spans if span == 0)
         # A padding row covers no tokens of its own, and a zero-length segment
-        # deadlocks the chunked kernel, so give each one a token. `run` pads its
-        # buffers by `bs` so these are addressable however full the bucket is.
+        # deadlocks a chunked kernel, so give each one a token. A kernel that
+        # reads it pads its inputs by `bs`, so it is addressable however full
+        # the bucket is.
         spans = [span or 1 for span in spans]
 
         self._stage.begin()
@@ -365,7 +313,16 @@ class GDNPrefillWrapper(GDNWrapper):
             has_state=has_state[:num_rows],
             num_rows=num_rows,
             token_mask=self._mask,
+            real_spans=real_spans,
+            spans=tuple(spans),
+            real_tokens=self._plan_tokens,
+            borrowed=self._plan_borrowed,
+            every=self._every,
+            checkpoints=self._checkpoints if self._every else None,
+            checkpoint_cu=self._checkpoint_cu[: num_rows + 1] if self._every else None,
+            snapshot_index=self._snapshot_index[:, : self._num_snapshots] if self._every else None,
         )
+        self._kernel.plan(self._plan_state)
 
     def _plan_snapshots(
         self, spans: list[int], snapshots: Sequence[tuple[int, int, int]],
@@ -451,9 +408,9 @@ class GDNPrefillWrapper(GDNWrapper):
 
         # The kernel allocates its output with `empty_like` and writes only the
         # `cu_seqlens` range, so a capture bucket's padded tail keeps whatever
-        # the previous replay left in that memory. The stage reads through the
-        # same mask, so the tail never reaches a kernel.
-        if self._stage_inputs:
+        # the previous replay left in that memory. A kernel that reads through
+        # the same mask never sees the tail.
+        if self._kernel.masks_padded_tail:
             return out
         return compiled(_masked_rows, dynamic_args=(0, 1))(out, self._plan_state.token_mask)
 
@@ -467,82 +424,11 @@ class GDNPrefillWrapper(GDNWrapper):
         conv_layer.index_copy_(0, index[2], x[window].transpose(1, 2).to(conv_layer.dtype))
 
     def run(self, q, k, v, a, b, state, a_log, dt_bias):
-        """The chunked delta rule over the plan's sequences. Unstaged, ``q``,
-        ``k`` and ``v`` must have the padded tail zeroed, as ``run_conv``'s
-        output has under capture (the tail can hold inf; ``run`` zeroes only
-        the gates'), and as ``GDNMixedWrapper``'s does, which writes only its
-        decode run's rows over it. The stage reads them through the token mask."""
-        chunk_gated_delta_rule = gdn_kernel("chunk_gated_delta_rule", q.device)
-
-        slots = self._plan_state.slots.to(torch.int64)
-
-        # SM90 takes packed, sequence-ordered state (`state_indices` is
-        # SM100/SM103 only), so gather here and scatter back. A row that starts
-        # fresh, or a padding row on -1 (no sink), gathers zeros.
-        initial = gather_rows(state, slots, self._plan_state.has_state).to(self._prefill_dtype)
-
-        # One spare row per batch row, so the token `plan` hands each padding
-        # row is addressable even when the real batch fills the bucket exactly.
-        # Unconditional under capture: capture itself sees no padding rows, so
-        # branching on their count would bake the wrong shape into every replay.
-        real_len = q.shape[0]
-        rows = (
-            self._plan_state.num_rows if self._accelerator_graph else self._plan_borrowed
-        )
-        if self._stage_inputs:
-            q, k, v, alpha, beta = stage_gdn_prefill_inputs(
-                q, k, v, a, b, a_log, dt_bias, self._plan_state.token_mask, rows,
-                normalize=self._qk_l2norm,
-            )
-        else:
-            if rows:
-                q, k, v, a, b = (_with_room(t, rows) for t in (q, k, v, a, b))
-            # The padded tail is zeroed so inf there can't poison the result: q, k
-            # and v by `run_conv`, whose output they are, the gates here.
-            alpha, beta = compiled(_chunked_gates, dynamic_args=(0, 1, 4))(
-                a, b, a_log, dt_bias, self._plan_state.token_mask,
-            )
-
-        snapshot_args = {}
-        if self._every:
-            checkpoints = self._checkpoints
-            snapshot_args = dict(
-                state_checkpoints=checkpoints,
-                checkpoint_cu_starts=self._checkpoint_cu[: self._plan_state.num_rows + 1],
-                checkpoint_every_n_tokens=self._every,
-            )
-        out, final = chunk_gated_delta_rule(
-            q=q, k=k, v=v,
-            g=alpha,
-            beta=beta,
-            scale=self._sm_scale,
-            initial_state=initial,
-            output_final_state=True,
-            cu_seqlens=self._plan_state.cu_seqlens,
-            # ignored by this kernel (see `qk_l2norm_in_kernel`); q and k are
-            # normalised by now
-            use_qk_l2norm_in_kernel=False,
-            **snapshot_args,
-        )
-
-        # static per pool, so safe to branch on under capture: without a sink a
-        # padding row carries -1, which `scatter_rows` points at a live row's slot
-        if self._has_sink_state:
-            state.index_copy_(0, slots, final.to(state.dtype))
-        else:
-            scatter_rows(state, slots, final)
-        if self._every:
-            index = self._snapshot_index[:, : self._num_snapshots]
-            state.index_copy_(0, index[2], checkpoints.index_select(0, index[0]).to(state.dtype))
-        return out[:real_len]
-
-
-@dataclass(frozen=True)
-class GDNDecodePlan:
-    """Every row is one token; row i is token i."""
-
-    slots: torch.Tensor  # [n] int32, straight off the pool's addressing
-    num_rows: int
+        """The delta rule over the plan's sequences. Unless the kernel masks the
+        padded tail itself, ``q``, ``k`` and ``v`` arrive with it zeroed: by
+        ``run_conv`` under capture (the tail can hold inf), and by
+        ``GDNMixedWrapper``, which writes only its decode run's rows over it."""
+        return self._kernel.run(self._plan_state, q, k, v, a, b, state, a_log, dt_bias)
 
 
 class GDNDecodeWrapper(GDNWrapper):
@@ -550,30 +436,23 @@ class GDNDecodeWrapper(GDNWrapper):
         self,
         device: torch.device,
         pad_slot_id: int,
-        sm_scale: float | None=None,
-        qk_l2norm: bool=True,
         bs: int | None=None,
         accelerator_graph: bool=False,
         null_slot_id: int = 0,
+        *,
+        kernels: GDNKernels,
     ):
         super().__init__(
             device=device,
             pad_slot_id=pad_slot_id,
-            sm_scale=sm_scale,
-            qk_l2norm=qk_l2norm,
             num_tokens=bs,
             bs=bs,
             accelerator_graph=accelerator_graph,
             null_slot_id=null_slot_id,
         )
+        self._kernel: GDNDecodeKernel = kernels.decode(bs if accelerator_graph else None)
 
         self._plan_state: GDNDecodePlan | None = None
-
-    # The cutlass decode kernel really does normalise in-kernel, which saves
-    # the caller a norm + divide + two casts per q and k, per layer, per step.
-    qk_l2norm_in_kernel: bool = True
-    # it marks q/k/v/a/b layout-dynamic, so the views go in as they are
-    takes_strided_inputs: bool = True
 
     def plan(
         self, spans: list[int], slots: torch.Tensor
@@ -601,34 +480,168 @@ class GDNDecodeWrapper(GDNWrapper):
             null_block_id=self._null_slot_id,
         )
 
-    def run(self, q, k, v, g, beta, state, a_log, dt_bias):
-        gated_delta_rule_decode_pretranspose = gdn_kernel("gated_delta_rule_decode_pretranspose", q.device)
+    def run(self, q, k, v, a, b, state, a_log, dt_bias):
+        return self._kernel.run(self._plan_state, q, k, v, a, b, state, a_log, dt_bias)
 
-        # Uninitialized output: the kernel writes every row, except one whose
-        # slot is -1 (only with the sink off), which it would leave as found.
-        # Its own default is a fresh `torch.zeros`, a fill per layer per step.
-        output = (
-            torch.empty(
-                (q.shape[0], 1, v.shape[1], v.shape[2]),
-                dtype=torch.bfloat16, device=q.device,
-            )
-            if self._null_slot_id >= 0 and q.dtype == torch.bfloat16 else None
+
+# A rejected token's raw gate inputs in the verify rerun: the decay exp(-exp(A_log) softplus(a + dt_bias)) goes to 1
+# and the rate sigmoid(b) to 0, so the state passes through the token unchanged. Finite, since -inf gives NaN once
+# rows x value heads pass 128: there FlashInfer 0.7.2's gated_delta_rule_mtp runs its warp-specialized kernel, whose
+# softplus is branchless (0 x -inf), where the inline kernel below that branches. test_gdn_verify_device's wide-batch
+# rerun and its all-closed-gates case run that kernel.
+CLOSED_GATE = -1e4
+
+
+@dataclass(frozen=True, slots=True)
+class ConvRerun:
+    """What `GDNManager.settle` rebuilds one layer's conv windows from, which `GDNVerifyWrapper.verify_conv` returns
+    beside the conv's outputs: the pool view the layer was given, the block's conv input, and the rows' slots."""
+    conv: torch.Tensor
+    x: torch.Tensor
+    slots: torch.Tensor
+    null_slot_id: int
+
+
+@dataclass(frozen=True, slots=True)
+class DeltaRerun:
+    """What `GDNManager.settle` reruns the delta rule over for one layer, which `GDNVerifyWrapper.verify` returns
+    beside the forward's outputs: the pool view the layer was given, the block's k, v and raw gates, the kernel's
+    slots, its output buffer and settings."""
+    state: torch.Tensor
+    k: torch.Tensor
+    v: torch.Tensor
+    a: torch.Tensor
+    b: torch.Tensor
+    index: torch.Tensor
+    a_log: torch.Tensor
+    dt_bias: torch.Tensor
+    out: torch.Tensor
+    scale: float | None
+    qk_l2norm: bool
+
+
+class GDNVerifyWrapper(GDNWrapper):
+    """A verify step's rows, ``block`` tokens each, through FlashInfer's multi-token kernel (`gated_delta_rule_mtp`),
+    and their conv through the multi-token `causal_conv1d_update`. The forward leaves every row's state and conv window
+    as they were: `GDNManager.settle` reruns the kept tokens from the state, the rejected ones' gates closed, and
+    rebuilds the window; those are the only writes. A padding row (the null slot) goes to the kernel as -1, which it
+    neither reads nor writes, and to the conv as the null slot, which it skips: its outputs are whatever the buffers
+    held, and reach only its own rows."""
+
+    qk_l2norm_in_kernel: bool = True
+    # FlashInfer's multi-token kernel reads the projection's column views of v, a and b as they are
+    takes_strided_inputs: bool = True
+
+    def __init__(
+        self,
+        device: torch.device,
+        pad_slot_id: int,
+        block: int,
+        sm_scale: float | None = None,
+        qk_l2norm: bool = True,
+        bs: int | None = None,
+        accelerator_graph: bool = False,
+        null_slot_id: int = 0,
+    ):
+        super().__init__(
+            device=device,
+            pad_slot_id=pad_slot_id,
+            num_tokens=None if bs is None else bs * block,
+            bs=bs,
+            accelerator_graph=accelerator_graph,
+            null_slot_id=null_slot_id,
         )
-        # row i is token i, so the token axis is just unsqueezed
-        out, _ = gated_delta_rule_decode_pretranspose(
-            q=q.unsqueeze(1), k=k.unsqueeze(1), v=v.unsqueeze(1),
-            state=None,
-            A_log=a_log,
-            a=g.unsqueeze(1),
-            dt_bias=dt_bias,
-            b=beta.unsqueeze(1),
-            scale=self._sm_scale,
-            output=output,
-            initial_state=state,
-            initial_state_indices=self._plan_state.slots,
-            use_qk_l2norm=self._qk_l2norm,
+        self._sm_scale = sm_scale
+        self._qk_l2norm = qk_l2norm
+        self.block = block
+        self._plan_state: GDNDecodePlan | None = None
+        # each row's slot as the kernel reads it: -1 on a padding row
+        self._index: torch.Tensor | None = None
+        # the delta rule's outputs at the bucket's rows (a captured step's are its graph's): every layer's forward,
+        # and the rerun, write it in turn, each consuming it before the next writes
+        self.out: torch.Tensor | None = None
+
+    def plan(self, spans: list[int], slots: torch.Tensor):
+        if any(span != self.block for span in spans):
+            raise ValueError(f"gdn verify: every row runs {self.block} tokens, got {spans}")
+        rows = len(spans)
+        self._plan_state = GDNDecodePlan(slots=slots, num_rows=rows)
+        if self._index is None or self._index.shape[0] < rows:
+            self._index = torch.empty(max(rows, self._bs or 0), dtype=torch.int32, device=self._device)
+
+    def _out(self, shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
+        buf = self.out
+        if buf is None or buf.shape[0] < shape[0] or buf.shape[1:] != shape[1:] or buf.dtype != dtype:
+            buf = self.out = torch.zeros((max(shape[0], self._bs or 0), *shape[1:]), dtype=dtype, device=self._device)
+        return buf[: shape[0]]
+
+    def run_conv(
+        self,
+        x: torch.Tensor,
+        conv_layer: torch.Tensor,
+        weight: torch.Tensor,
+        bias: torch.Tensor | None = None,
+        activation: str | None = "silu",
+    ) -> torch.Tensor:
+        """`verify_conv`'s outputs alone."""
+        return self.verify_conv(x, conv_layer, weight, bias, activation)[0]
+
+    def verify_conv(
+        self,
+        x: torch.Tensor,
+        conv_layer: torch.Tensor,
+        weight: torch.Tensor,
+        bias: torch.Tensor | None = None,
+        activation: str | None = "silu",
+    ) -> tuple[torch.Tensor, ConvRerun]:
+        """The conv over each row's block with its window left as it was: the outputs, and what `GDNManager.settle`
+        rebuilds the window from."""
+        from mstar.utils.causal_conv1d import causal_conv1d_update
+
+        rows, block, dim = self._plan_state.num_rows, self.block, x.shape[-1]
+        # the layer's own: the k and v cut from it are what the rerun reads after the last layer
+        out = torch.empty(rows, block, dim, dtype=x.dtype, device=x.device)
+        # [rows, dim, block] views, the channel axis innermost as the kernel reads it
+        causal_conv1d_update(
+            x=x.reshape(rows, block, dim).transpose(1, 2),
+            conv_state=conv_layer,
+            weight=weight,
+            bias=bias,
+            activation=activation,
+            conv_state_indices=self._plan_state.slots,
+            null_block_id=self._null_slot_id,
+            out=out.transpose(1, 2),
+            update_state=False,
         )
-        return out.squeeze(1)
+        rerun = ConvRerun(conv=conv_layer, x=x, slots=self._plan_state.slots, null_slot_id=self._null_slot_id)
+        return out.reshape(rows * block, dim), rerun
+
+    def run(self, q, k, v, a, b, state, a_log, dt_bias) -> torch.Tensor:
+        """`verify`'s outputs alone."""
+        return self.verify(q, k, v, a, b, state, a_log, dt_bias)[0]
+
+    def verify(self, q, k, v, a, b, state, a_log, dt_bias) -> tuple[torch.Tensor, DeltaRerun]:
+        """The forward over each row's block from its slot, the state left as it was: the outputs, and what
+        `GDNManager.settle` reruns, the block's k, v and raw gates and the rows' kernel slots. The output is the
+        wrapper's buffer, which the next layer's forward writes over, and so does the settle's rerun."""
+        rows, block = self._plan_state.num_rows, self.block
+
+        def by_row(t: torch.Tensor) -> torch.Tensor:
+            return t.reshape(rows, block, *t.shape[1:])
+
+        q, k, v, a, b = (by_row(t) for t in (q, k, v, a, b))
+        index = self._index[:rows]
+        slots = self._plan_state.slots
+        torch.where(slots == self._null_slot_id, torch.full_like(slots, -1), slots, out=index)
+        out = self._out(tuple(v.shape), v.dtype)
+        gdn_kernel("gated_delta_rule_mtp", q.device)(
+            q=q, k=k, v=v, initial_state=state, initial_state_indices=index,
+            A_log=a_log, a=a, dt_bias=dt_bias, b=b, scale=self._sm_scale, output=out,
+            disable_state_update=True, use_qk_l2norm=self._qk_l2norm,
+        )
+        rerun = DeltaRerun(state=state, k=k, v=v, a=a, b=b, index=index, a_log=a_log, dt_bias=dt_bias, out=out,
+                           scale=self._sm_scale, qk_l2norm=self._qk_l2norm)
+        return out.reshape(rows * block, *out.shape[2:]), rerun
 
 
 class _PinnedIndexStage:
@@ -694,49 +707,48 @@ class GDNMixedWrapper(GDNWrapper):
     A one-token row without state (a one-token prompt) ends the run: the
     decode kernel would read the slot as it is, and a fresh slot is not
     cleared. A decode row after the run is a prompt row of one token.
+
+    Both halves run the resource's ``GDNKernels``.
     """
 
     def __init__(
         self,
         device: torch.device,
         pad_slot_id: int,
-        sm_scale: float | None = None,
-        qk_l2norm: bool = True,
-        prefill_dtype: torch.dtype = torch.float32,
         num_tokens: int | None = None,
         bs: int | None = None,
         has_sink_state: bool = True,
         accelerator_graph: bool = False,
         null_slot_id: int = 0,
-        # the chunked half's prompt rows under capture; eagerly, the step's own
+        # the prefill half's prompt rows under capture; eagerly, the step's own
         max_prefill_rows: int | None = None,
-        stage_inputs: bool = False,
+        *,
+        kernels: GDNKernels,
     ):
         super().__init__(
-            device=device, pad_slot_id=pad_slot_id, sm_scale=sm_scale,
-            qk_l2norm=qk_l2norm, num_tokens=num_tokens, bs=bs,
+            device=device, pad_slot_id=pad_slot_id, num_tokens=num_tokens, bs=bs,
             accelerator_graph=accelerator_graph, null_slot_id=null_slot_id,
         )
         if accelerator_graph and max_prefill_rows is None:
             raise ValueError("GDNMixedWrapper: a captured split needs max_prefill_rows")
         self._max_prefill_rows = max_prefill_rows
-        # A staged chunked half normalises its own q/k and reads the strided
-        # views, as the decode half can. Otherwise the caller normalises and
-        # copies, and the decode half is built not to normalise again.
-        self.qk_l2norm_in_kernel = stage_inputs
-        self.takes_strided_inputs = stage_inputs
+        # A prefill kernel that stages its inputs normalises its own q/k and
+        # reads the strided views, as the decode half can. Otherwise the caller
+        # normalises and copies for both halves, which are built not to
+        # normalise again (`GDNKernels.without_qk_l2norm`).
+        self._staged = kernels.stages_prefill_inputs
+        if not self._staged:
+            kernels = kernels.without_qk_l2norm()
         # one sequence more than the prompt rows: the decode run's
         self._prefill = GDNPrefillWrapper(
-            device=device, pad_slot_id=pad_slot_id, sm_scale=sm_scale,
-            qk_l2norm=qk_l2norm, prefill_dtype=prefill_dtype,
+            device=device, pad_slot_id=pad_slot_id,
             num_tokens=num_tokens, bs=max_prefill_rows + 1 if accelerator_graph else None,
             has_sink_state=has_sink_state, accelerator_graph=accelerator_graph,
-            null_slot_id=null_slot_id, stage_inputs=stage_inputs,
+            null_slot_id=null_slot_id, kernels=kernels,
         )
         self._decode = GDNDecodeWrapper(
-            device=device, pad_slot_id=pad_slot_id, sm_scale=sm_scale,
-            qk_l2norm=qk_l2norm and stage_inputs, bs=bs, accelerator_graph=accelerator_graph,
-            null_slot_id=null_slot_id,
+            device=device, pad_slot_id=pad_slot_id, bs=bs, accelerator_graph=accelerator_graph,
+            null_slot_id=null_slot_id, kernels=kernels,
         )
         self._stage = _PinnedIndexStage()
         self._idx: dict[str, torch.Tensor] = {}
@@ -744,6 +756,14 @@ class GDNMixedWrapper(GDNWrapper):
         self._num_seqs = 0
         # where the chunked half's tokens start: past the decode run eagerly
         self._front = 0
+
+    @property
+    def qk_l2norm_in_kernel(self) -> bool:
+        return self._staged
+
+    @property
+    def takes_strided_inputs(self) -> bool:
+        return self._staged
 
     @property
     def halves(self) -> tuple[GDNDecodeWrapper, GDNPrefillWrapper, int]:

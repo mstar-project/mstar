@@ -5,6 +5,7 @@ for by dense fakes; and the decoder node's context spans and stop checks. The
 encoder's parity is in test_fastconformer.py."""
 
 import json
+import logging
 from types import SimpleNamespace
 
 import pytest
@@ -124,17 +125,22 @@ def test_graph_and_limits(snapshot):
     assert model.get_max_output_tokens_limit() == 64 - PROMPT_LENGTH
 
 
-def test_request_cap_must_fit_the_kv_pools(snapshot):
+def test_the_default_kv_pools_hold_the_request_cap(snapshot, caplog):
     model = CanaryModel(str(snapshot))
+    caplog.set_level(logging.INFO)
     # the default caches hold MAX_CONCURRENT_REQUESTS at full length: one
     # self-attention page per request here, and 4 context pages per 40.96 s clip
     cap = CanaryModel.MAX_CONCURRENT_REQUESTS
     model.validate_config_yaml({"max_concurrent_requests": cap}, "canary.yaml")
-    with pytest.raises(ValueError, match=r"resources\.kv_cache "):
-        model.validate_config_yaml({"max_concurrent_requests": cap + 1}, "canary.yaml")
+    assert "wait there for pages" not in caplog.text
+    # The decoder has no rebuild and its caches no host pages, so each request reserves its pages at admission, and
+    # past what a cache holds the rest wait there.
+    model.validate_config_yaml({"max_concurrent_requests": cap + 1}, "canary.yaml")
+    assert "resources.kv_cache holds fewer" in caplog.text
     roomy = {"resources": {"kv_cache": {"max_num_pages": 4096}}}
-    with pytest.raises(ValueError, match=r"resources\.cross_kv_cache"):
-        model.validate_config_yaml({"max_concurrent_requests": cap + 1, **roomy}, "canary.yaml")
+    caplog.clear()
+    model.validate_config_yaml({"max_concurrent_requests": cap + 1, **roomy}, "canary.yaml")
+    assert "resources.cross_kv_cache holds fewer" in caplog.text and "resources.kv_cache holds" not in caplog.text
 
 
 def test_detokenizes_pieces_and_byte_fallback(snapshot):

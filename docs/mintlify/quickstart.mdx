@@ -4,34 +4,45 @@ sidebarTitle: "Quickstart"
 description: "Start BAGEL on one NVIDIA GPU and read a reply over HTTP."
 ---
 
+import { InstallCommand } from "/snippets/install-command.jsx";
+
+This page starts BAGEL, a unified multimodal model (UMM) that answers questions about images and generates them, on one GPU, and sends it a chat request. We test on H100, H200, B200, GB200 and B300.
+
 You need:
 
-- Linux and one NVIDIA GPU with more than 30 GB of memory. The [BAGEL weights](https://huggingface.co/ByteDance-Seed/BAGEL-7B-MoT) alone take about 30 GB.
-- Python 3.12, [uv](https://docs.astral.sh/uv/), and a [CUDA toolkit compatible with PyTorch](/installation#cuda-toolkit).
+- A Linux machine with one NVIDIA GPU that has more than 30 GB of memory. BAGEL's [weights](https://huggingface.co/ByteDance-Seed/BAGEL-7B-MoT) are about 30 GB, so a 24 GB GPU is too small.
+- Python 3.12, [uv](https://docs.astral.sh/uv/), and a [CUDA toolkit compatible with your PyTorch](/installation#cuda-toolkit). Building `main` from source also needs [rustup](https://rustup.rs/) and a C/C++ compiler.
 - About 30 GB of disk for the weights, plus space for dependencies and compiled kernels.
 
 For AMD and Intel GPUs, see [hardware support](/hardware).
 
 ## Start the server {#start-a-server}
 
-In your first terminal, install the Linux wheel and the dependencies for BAGEL. Bind to the loopback interface for this local example.
+Run these in one terminal. The `bagel` extra adds the libraries BAGEL needs that the base package leaves out, such as `transformers`.
+
+<InstallCommand extras="bagel" setup />
+
+Then start the server:
 
 ```bash
-uv venv --python 3.12 --seed
-source .venv/bin/activate
-uv pip install --torch-backend=auto 'mstar-ai[bagel]'
 mstar serve bagel --host 127.0.0.1 --gpus 0
 ```
 
-Leave this terminal open. The first launch downloads weights and compiles kernels. Use a second terminal for the remaining commands.
+`--host 127.0.0.1` makes the server reachable only from this machine. Leave this terminal running.
 
-## Check readiness {#check-health}
+<Note>
+The first launch downloads the weights and compiles kernels before the server answers. Compiling takes several minutes, and later launches reuse the [compile cache](/cold-start).
+</Note>
+
+## Check that it's ready {#check-health}
+
+From a second terminal:
 
 ```bash
 curl -fsS http://127.0.0.1:8000/health
 ```
 
-Wait until you see `{"status":"healthy"}`. If the connection is refused, check the first terminal for progress or an error. On a fresh machine startup can take several minutes. [Diagnose startup](/cold-start).
+The server returns `{"status":"healthy"}` when it is ready. Until then, the connection is refused. The first terminal shows startup progress, and [Server startup](/cold-start) lists common causes of a slow start.
 
 ## Send a request {#send-a-request}
 
@@ -42,13 +53,48 @@ curl -fsS http://127.0.0.1:8000/v1/chat/completions \
   | python3 -c 'import json, sys; print(json.load(sys.stdin)["choices"][0]["message"]["content"])'
 ```
 
-The command prints the model’s answer. To try the other half of BAGEL, [generate an image](/models/bagel). Stop the server with Ctrl+C in the first terminal.
+The command prints the model's answer.
+
+BAGEL also answers questions about images. The chat route takes an image as a data URL, the file's bytes in base64 inside the message. Download a test photo:
+
+```bash
+curl -fsSLo bagel.png https://raw.githubusercontent.com/mstar-project/mstar/main/test/manual/bagel/bagel.png
+```
+
+Then ask about it, from the shell or from Python:
+
+<CodeGroup>
+```bash curl
+printf '{"model": "bagel", "max_tokens": 128, "messages": [{"role": "user", "content": [
+  {"type": "image_url", "image_url": {"url": "data:image/png;base64,%s"}},
+  {"type": "text", "text": "What is in this image?"}]}]}' "$(base64 -w0 bagel.png)" \
+  | curl -fsS http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/json' -d @- \
+  | python3 -c 'import json, sys; print(json.load(sys.stdin)["choices"][0]["message"]["content"])'
+```
+
+```python Python
+import base64, requests
+
+image = base64.b64encode(open("bagel.png", "rb").read()).decode()
+reply = requests.post("http://127.0.0.1:8000/v1/chat/completions", json={
+    "model": "bagel",
+    "max_tokens": 128,
+    "messages": [{"role": "user", "content": [
+        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{image}"}},
+        {"type": "text", "text": "What is in this image?"},
+    ]}],
+}).json()
+print(reply["choices"][0]["message"]["content"])
+```
+</CodeGroup>
+
+The [BAGEL recipe](/models/bagel) shows image generation and editing. Press Ctrl+C in the first terminal to stop the server.
 
 <a id="options"></a>
 <a id="startup-time"></a>
 
 ## What next? {#another-model}
 
-- For speech, video, or actions, [choose a model and its default GPU count](/models#matrix).
-- To change ports, devices, or authentication, use the [CLI reference](/reference/cli).
-- To reuse compiled kernels and compare first launch with restart, see [cold start](/cold-start).
+- [Choose another model](/models#matrix) for speech, video or robot actions.
+- Change the port or GPUs, or require an API key, with the [launcher CLI](/reference/cli).
+- Restarts are faster with a warm compile cache. [Server startup](/cold-start) shows how to keep it between runs.

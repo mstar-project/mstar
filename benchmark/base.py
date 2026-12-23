@@ -328,6 +328,15 @@ class Qwen3_8_Dense(Qwen3_5_Dense):
     DEFAULT_MODEL_ID = "Qwen/Qwen3.8-27B"
 
 
+class Qwen3Dense(Qwen3_5_Dense):
+    """Qwen3 dense (text in, text out), defaulting to the 8B."""
+
+    DEFAULT_MODEL_ID = "Qwen/Qwen3-8B"
+
+    def get_supported_modalities(self):
+        return {RequestType.T2T}
+
+
 class MuseGlimmer(Model):
     """Muse Glimmer 30B (text + image in, text out) benchmark metadata."""
 
@@ -355,6 +364,23 @@ class MuseGlimmer(Model):
                 self.HF_URL, allow_patterns=["tokenizer.json", "tokenizer_config.json", "chat_template.jinja"],
             ))
         return self._tokenizer
+
+
+class Inkling2Mini(Model):
+    """Inkling 2 Mini (text in, text out as served) benchmark metadata."""
+
+    HF_URL = "thinkingmachines/Inkling-2-Mini"
+
+    def get_hf_url(self):
+        return self.HF_URL
+
+    def get_supported_modalities(self):
+        return {RequestType.T2T}
+
+    def get_model_kwargs(self, request_type: RequestType):
+        # the checkpoint samples at temperature 1 by default; every engine decodes greedily here, so they generate
+        # the same tokens
+        return {"temperature": 0.0}
 
 
 class Qwen3TTS1p7B(Qwen3TTS):
@@ -589,7 +615,9 @@ class ModelType(Enum):
     QWEN3_5 = "qwen3.5"
     MINICPMO45 = "minicpmo45"
     QWEN3_8 = "qwen3.8"
+    QWEN3 = "qwen3"
     MUSE_GLIMMER = "muse_glimmer"
+    INKLING2_MINI = "inkling2_mini"
 
     def inst(self, **kwargs) -> Model:
         if self == ModelType.BAGEL:
@@ -636,6 +664,10 @@ class ModelType(Enum):
             return Qwen3_5_Dense(**kwargs)
         if self == ModelType.QWEN3_8:
             return Qwen3_8_Dense(**kwargs)
+        if self == ModelType.QWEN3:
+            return Qwen3Dense(**kwargs)
         if self == ModelType.MUSE_GLIMMER:
             return MuseGlimmer(**kwargs)
+        if self == ModelType.INKLING2_MINI:
+            return Inkling2Mini(**kwargs)
         raise NotImplementedError(f"Unknown model type {self}")

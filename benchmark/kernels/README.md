@@ -41,10 +41,13 @@ gets faster on a GPU without a change to model code.
 
 ## How a config is found
 
-- A table file is named for one GPU model (its `torch.cuda.get_device_name()`, non-alphanumerics
-  as `_`) or for an architecture (`sm_90`, `gfx942`). A lookup searches `MSTAR_KERNEL_TABLES`'
-  directories, then the package's, the GPU's file before its architecture's, and takes the first
-  entry for the dtype and shape. Without one, the kernel keeps its built-in config.
+- A table file is named for one GPU model (the name `mstar.kernels.device_key()` gives it,
+  non-alphanumerics as `_`) or for an architecture (`sm_90`, `gfx942`). On CUDA that name is
+  `torch.cuda.get_device_name()`; on ROCm it drops a virtual function's " VF", names a tuned GPU
+  that libdrm calls "AMD Radeon Graphics" by its PCI id, and spells "Mi325X" as "MI325X". The
+  sweep's `--out` names its files this way. A lookup searches `MSTAR_KERNEL_TABLES`' directories,
+  then the package's, the GPU's file before its architecture's, and takes the first entry for the
+  dtype and shape. Without one, the kernel keeps its built-in config.
 - A row names an implementation and its config, and takes the token counts up to its key; the
   `"*"` row, always last, takes every count above. Rows are checked when a table is read: a
   malformed table raises rather than silently stop applying.
@@ -70,7 +73,8 @@ gets faster on a GPU without a change to model code.
    `sweep.py`. Its `run_bucket(m, current)` checks and times the candidates at `m` tokens and
    returns a `BucketResult`; its `check(entry)` raises where the kernel's lookup would refuse the
    entry; an op whose rows need more than merging runs of equal winners (`moe_decode`) also
-   assembles them (`rows`).
+   assembles them (`rows`). What it times beyond the op's shape and dtype goes in its
+   `provenance` dict, which the sweep adds to the entry's.
 
 ## The ops
 
@@ -82,7 +86,11 @@ gets faster on a GPU without a change to model code.
   `fused_experts`' per-pair path (Qwen3-Omni): up to which token count it runs, and its tiles
   (`gate_up` `bj, bk, warps`; `down` `bn, bc, warps`; no router). An entry of the `"*"` row
   alone runs the grouped GEMMs at every count. The sweep times fp8 only, so a bf16 entry is
-  measured end to end, its provenance naming how.
+  measured end to end, its provenance naming how. The fp8 kernels run the calling model's SwiGLU
+  clamp, which changes their speed and crossover, and the lookup doesn't read it: the sweep takes
+  the clamp from the configs of the models with the swept shape (`MODELS` in `moe_decode.py`; add
+  a new caller there) and records it as `swiglu_limit`, and `test_kernel_registry.py` fails on an
+  fp8 entry whose recorded clamp isn't every such model's.
 - `ragged_attention`: a cacheless self-attention's kernel by one rank's head geometry
   (`--shape num_qo_heads=...,num_kv_heads=...,head_dim=...`), rows by the longest query segment:
   torch's cuDNN SDPA (`cudnn`) or a FlashInfer ragged backend (`flashinfer`, `{"backend": ...}`),

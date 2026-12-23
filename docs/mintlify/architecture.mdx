@@ -3,57 +3,53 @@ title: "How a request runs"
 description: "Follow a request through the frontend, conductor, workers, and engine."
 ---
 
+import { RequestFlowFigure } from "/snippets/fig-request-flow.jsx";
+import { PartitionsFigure } from "/snippets/fig-partitions.jsx";
+
 A model declares a graph of nodes. A request takes one or more paths through that graph, called *walks*. A deployment config places the nodes on GPU ranks. BAGEL can answer a question about an image or generate an image from text using the same model and different walks.
 
 <a id="high-level-components"></a>
 
 ## Follow a request {#processes}
 
-```mermaid
-flowchart LR
-  client[Client] -->|HTTP or WebSocket| http[Rust frontend]
-  http -->|local bridge| api[Python API server]
-  api -->|request| conductor[Conductor]
-  conductor -->|start a walk| worker[GPU workers]
-  worker -->|result tensors| api
-  api -->|chunks| http
-  http -->|response| client
-```
+<RequestFlowFigure caption="Tensors go straight between the API server and the GPU workers. The conductor handles only control messages." />
 
-1. **Receive.** The Rust frontend accepts HTTP and WebSocket requests. A data-worker thread in the Python API server loads media and calls the model’s `process_prompt`. The API process holds the tokenizer and configuration. GPU workers load the model weights. [Frontend](https://github.com/mstar-project/mstar/blob/main/rust/server/src/main.rs) · [Data worker](https://github.com/mstar-project/mstar/blob/main/mstar/api_server/data_worker.py)
-2. **Dispatch.** The conductor chooses a replica, admits the request for dispatch, and starts the next walk in its plan. Control messages name the inputs. The workers read the tensor bytes from their producer over SHM, TCP, or RDMA. Bulk tensors bypass the conductor. [Conductor](https://github.com/mstar-project/mstar/blob/main/mstar/conductor/conductor.py) · [Transport choices](/serving)
-3. **Execute.** Each GPU worker’s graph runtime identifies which nodes have their inputs. Its scheduler groups compatible rows. The engine executes the selected submodule and its declared resources. Nodes can pass results to another worker, loop back locally, or emit to the client. [Worker](https://github.com/mstar-project/mstar/blob/main/mstar/worker/worker.py) · [Engine](https://github.com/mstar-project/mstar/blob/main/mstar/engine/engine.py)
+1. **Receive.** The Rust frontend accepts HTTP and WebSocket requests. A data-worker thread in the Python API server loads media and calls the model’s `process_prompt`. The API server holds the tokenizer and configuration. GPU workers load the model weights. [Frontend](https://github.com/mstar-project/mstar/blob/main/rust/server/src/main.rs) · [Data worker](https://github.com/mstar-project/mstar/blob/main/mstar/api_server/data_worker.py)
+2. **Dispatch.** The conductor chooses a replica, admits the request for dispatch, and starts the next walk in its plan. Control messages name the inputs. The workers read the tensor bytes from their producer over SHM, TCP, or RDMA, so bulk tensors never pass through the conductor. [Conductor](https://github.com/mstar-project/mstar/blob/main/mstar/conductor/conductor.py) · [Transport choices](/serving#tensor-transport)
+3. **Execute.** Each GPU worker’s graph runtime finds the nodes whose inputs are ready. Its scheduler groups compatible rows. A row is one request’s input to a node in a batched step. The engine runs the chosen node’s forward with the resources the node declared. Nodes can pass results to another worker, loop back locally, or emit to the client. [Worker](https://github.com/mstar-project/mstar/blob/main/mstar/worker/worker.py) · [Engine](https://github.com/mstar-project/mstar/blob/main/mstar/engine/engine.py)
 4. **Return.** The data worker applies the model’s `postprocess`. The frontend sends the result as a response or a stream. The conductor advances to the next walk until the request’s partitions finish.
 
 <a id="execution-flow-simplified"></a>
 
 ## Walks and partitions {#graph-walks}
 
-A text decoder usually runs prefill once and decode in a loop. A diffusion model knows the denoising step count at intake and can cap its loop then. Orpheus has two independent partitions. Its LLM generates tokens while the audio decoder consumes windows over a streaming edge. A chunk policy controls when a window is ready. [Graph primitives](https://github.com/mstar-project/mstar/blob/main/mstar/graph/base.py) · [Orpheus walk plan](https://github.com/mstar-project/mstar/blob/main/mstar/model/orpheus/orpheus_model.py)
+A text decoder usually runs prefill once and decode in a loop. A diffusion model knows the denoising step count at intake and can cap its loop then. A partition is a set of walks with its own walk plan, and the partitions of one request advance independently. Orpheus has two. Its LLM generates tokens while the audio decoder consumes windows of them over a streaming edge, which carries outputs to another partition as they are produced. A chunk policy decides when a window is ready. [Graph primitives](https://github.com/mstar-project/mstar/blob/main/mstar/graph/base.py) · [Orpheus walk plan](https://github.com/mstar-project/mstar/blob/main/mstar/model/orpheus/orpheus_model.py)
+
+<PartitionsFigure caption="Orpheus’s two partitions. Only the streaming edge crosses between them." />
 
 <a id="core-design-principles"></a>
 
 ## State belongs to nodes {#state}
 
-An LLM can declare a paged KV array and a sampler. A codec decoder may need no persistent state. The engine builds resources and binds their handles only to the nodes that requested them. Each step declares what it will read, append, update, or sample. This lets the engine check capacity before the forward and release or offload resources when needed. [State contract](/contributing/state-contract)
+An LLM can declare a paged KV array and a sampler. A codec decoder may need no persistent state. The engine builds resources and binds their handles only to the nodes that requested them. Each step declares what it will read, append, update, or sample. This lets the engine check capacity before the forward and release or offload resources when needed. [Declare model state](/contributing/state-contract)
 
 ## Batching and replay {#accelerator-graphs}
 
-A worker admits the rows, plans their resources, runs the forward, and commits the step. The same declarations serve eager execution and accelerator graph replay. For replay, the engine pads to a captured shape and uses the planned state for the real rows. During async scheduling, it can prepare the next step before the current one finishes. Synchronizing on a device tensor in a model’s preparation code stalls that overlap. [Batching and capture](/contributing/batching-and-placement#capture)
+A worker admits the rows, plans their resources, runs the forward, and commits the step. The same declarations serve eager execution and captured replay, where the engine records a forward once per shape as an accelerator graph (a CUDA graph on NVIDIA) and replays it. For replay, the engine pads to a captured shape and uses the planned state for the real rows. During async scheduling, it can prepare the next step before the current one finishes. Synchronizing on a device tensor in a model’s preparation code stalls that overlap. [Batching and capture](/contributing/batching-and-placement#capture)
 
 ## Placement and memory pressure {#placement}
 
 A deployment’s `node_groups` can colocate an encoder and decoder, put them on separate ranks, or distribute one node over several ranks. Ranks collaborating on a node execute the same collective operations, in the same order. Scheduling or eviction decisions that can vary by rank must be agreed or replayed across the group.
 
-When paged KV is full, a worker can offload a request to configured host pages or rebuild eligible state from saved inputs. Prefix caching can reuse completed pages when a later request identifies the same prefix. These decisions depend on the resource declarations and deployment. [Place nodes on ranks](/contributing/batching-and-placement#placement) · [Prefix reuse](/contributing/state-contract#prefix-cache)
+When paged KV is full, a worker can offload a request to configured host pages or rebuild eligible state from saved inputs. Prefix caching can reuse completed pages when a later request identifies the same prefix. What M\* can do here depends on what the model declares and how the deployment is configured. [Place nodes on ranks](/contributing/batching-and-placement#placement) · [Prefix reuse](/contributing/state-contract#prefix-cache)
 
 ## Startup and process failures {#process-failures}
 
-The conductor validates the deployment before starting workers. Workers load weights, compile, and capture. The API server runs configured warmups before the frontend binds. A refused connection during this interval can be normal. Use the [cold-start guide](/cold-start) to distinguish progress from a startup failure.
+The conductor validates the deployment before starting workers. Workers load weights, compile, and capture. The API server runs configured warmups before the frontend binds. Until then, a refused connection is normal. Use the [server startup page](/cold-start) to distinguish progress from a startup failure.
 
 | Failure | What a caller or operator sees |
 | --- | --- |
 | A worker exits | The conductor logs its rank, hosted nodes, and exit status. Waiting requests fail with HTTP 503 and the deployment exits. |
-| The conductor exits | During startup the server never binds. During serving, pending requests fail with HTTP 503 and the API process shuts down. Workers watch their parent and release the GPUs if it dies. |
+| The conductor exits | During startup the server never binds. During serving, pending requests fail with HTTP 503 and the API server shuts down. Workers watch their parent and release the GPUs if it dies. |
 | The API server dies | The conductor detects the parent exit and stops its workers. |
-| The Rust HTTP frontend exits unexpectedly | The API process shuts down the deployment with exit code 3. |
+| The Rust HTTP frontend exits unexpectedly | The API server shuts down the deployment with exit code 3. |

@@ -76,8 +76,10 @@ from mstar.engine.resources.step import (
 )
 from mstar.engine.state.adapters import StateSetup, node_handles
 from mstar.engine.state.analysis import host_field_holders, split_read_problems
+from mstar.engine.state.calls import SamplerHandle
 from mstar.engine.state.contract import Array
 from mstar.engine.state.state_op import bind_state_ops
+from mstar.engine.verify_cut import SpecCounts, VerifyCut
 from mstar.graph.runtime.base import GraphRuntime
 from mstar.model.base import keyed_labels
 from mstar.model.submodule_base import (
@@ -90,7 +92,6 @@ from mstar.model.submodule_base import (
     HostRows,
     InputMetadata,
     InputSeqLenInfo,
-    LazyRequestStates,
     ModelInputsFromEngine,
     NodeInputs,
     NodeSubmodule,
@@ -239,6 +240,11 @@ class SlotRotation:
             return slot
 
 
+def after_forward_of(submodule: NodeSubmodule) -> Callable | None:
+    """``submodule``'s `NodeSubmodule.after_forward`, None where it keeps the base's, which does nothing."""
+    return None if type(submodule).after_forward is NodeSubmodule.after_forward else submodule.after_forward
+
+
 @dataclass
 class SubmoduleManagement:
     submodule: NodeSubmodule
@@ -254,6 +260,8 @@ class SubmoduleManagement:
     capture_runner: AcceleratorGraphRunner | None = None
     # the submodule's declared float32 settings; None keeps the process default
     fp32_precision: Fp32Precision | None = None
+    # the submodule's `after_forward`, None where it keeps the base's, which does nothing
+    after_forward: Callable | None = None
     # see `EngineResourceInfo.head_shards`
     head_shards: int = field(kw_only=True)
     # the node's request slots and device tables, where it runs on them
@@ -282,6 +290,8 @@ class SubmoduleManagement:
     # the keys of the node's resources that can run lean (`Resource.lean_capture`),
     # in declaration order
     lean_keys: tuple[str, ...] = field(init=False, default=())
+    # Only resources with a per-step replay restriction need a call on the lease path.
+    replay_checks: tuple[Resource, ...] = field(init=False, repr=False)
     # a lean set -> the twins a step of it tries (`lean_candidates`)
     _lean_candidates: dict[frozenset[str], tuple[frozenset[str], ...]] = field(
         init=False, default_factory=dict, repr=False,
@@ -289,6 +299,10 @@ class SubmoduleManagement:
 
     def __post_init__(self):
         self.lean_keys = tuple(key for key, res in self.resources.items() if res.lean_capture)
+        self.replay_checks = tuple(
+            res for res in self.resources.values()
+            if getattr(type(res), "can_replay_step", Resource.can_replay_step) is not Resource.can_replay_step
+        )
         self._slots = SlotRotation()
         # Two hazards want a second slot, both of them the host running ahead of
         # the GPU: pre-plan needs plan(N+1) to write buffers replay(N) isn't
@@ -569,8 +583,17 @@ class ExecutingBatch:
     exec_timings: ExecTimings = field(default_factory=ExecTimings)
 
     def __post_init__(self):
-        # Sparse metadata: only rids with stream chunks or loop counters get
-        # an entry, so default like the .get() at prepare_inputs does. Built
+        if self.chunk_ranges:
+            # a chunked row's metadata says where its chunk starts and whether it ends the input, which the
+            # submodule's `cg_key_info` reads before the step cuts the chunk
+            metadata = dict(self.per_request_input_metadata)
+            for rid, chunk in self.chunk_ranges.items():
+                metadata[rid] = metadata.get(rid, EMPTY_INPUT_METADATA)._replace(
+                    chunk_start=chunk.start, is_final_chunk=chunk.is_final,
+                )
+            self.per_request_input_metadata = metadata
+        # Sparse metadata: only rids with stream chunks, loop counters or chunks
+        # get an entry, so default like the .get() at prepare_inputs does. Built
         # with C-level maps: this runs for every step, on every row.
         rids = self.per_request_info.keys()
         self.per_request_info_wrapped = dict(zip(rids, map(
@@ -678,6 +701,9 @@ class Engine:
     # node -> its precision policy, every placed node; set by load_model, read
     # into each prefix-cache root
     _node_precisions: Mapping[str, NodePrecision] = MappingProxyType({})
+    # an engine a test builds by hand cuts no verify step and counts no acceptance
+    _verify_cuts: Mapping[str, VerifyCut] = MappingProxyType({})
+    _spec_counts: Mapping[str, SpecCounts] = MappingProxyType({})
 
     @property
     def device_capability(self) -> DeviceCapability:
@@ -902,6 +928,10 @@ class Engine:
         # rid -> (node, walk) of its last step here when that step was rows-only,
         # i.e. the sampler's slot master holds the token its next step reads
         self._loopback_steps: dict[int, tuple[str, str]] = {}
+        # node -> the token cut (plus correction-holding verify runs and async-verify flag) of its verify walk
+        self._verify_cuts: dict[str, VerifyCut] = {}
+        # node -> its verifying sampler's acceptance counts, whoever cuts its verify rows
+        self._spec_counts: dict[str, SpecCounts] = {}
         self._runner = StepRunner(
             self._resources,
             # every node, including one that owns nothing (Code2Wav) — an
@@ -912,6 +942,8 @@ class Engine:
         )
 
         for kv in self.paged_kv_caches():
+            if self._graph_runtime is not None:
+                kv.cache.rid_str = self._graph_runtime.get_rid_string
             if kv.nodes & self._tp_leader_nodes:
                 kv.cache.journal = partial(self._journal, pool=kv.key)
 
@@ -921,8 +953,7 @@ class Engine:
         for node_name, submodule in submodules.items():
             # Inference only. `exec` is under no_grad, but `prepare_inputs` and
             # `postprocess_batch` are not, so anything they derive from a
-            # parameter would build a graph and pin its intermediates — for the
-            # whole request, once stashed in a `PerRequestState`.
+            # parameter would build a graph and pin its intermediates.
             submodule.requires_grad_(False)
             resources = {
                 label: self._resources[label] for label in node_to_resources.get(node_name, [])
@@ -931,6 +962,7 @@ class Engine:
                 submodule=submodule,
                 forward=submodule.forward,
                 forward_batched=submodule.forward_batched,
+                after_forward=after_forward_of(submodule),
                 joint_comm_group=parallel_groups.get_joint_group_for_node(node_name),
                 resources=resources,
                 precision=precisions[node_name],
@@ -942,12 +974,19 @@ class Engine:
             )
             submodule.bind_node_resources(resources)
             handles = {} if model is None else node_handles(
-                model, node_name, resources, setup=self._state_setup, built=shared,
+                # the engine's: a node shares the handle another built, and can hold a resource that one doesn't
+                model, node_name, self._resources, setup=self._state_setup, built=shared,
             )
             if handles:
                 bind_state_ops(handles)
                 submodule.bind_node_state(handles)
+            for handle in handles.values():
+                if isinstance(handle, SamplerHandle) and handle.spec is not None:
+                    self._spec_counts[node_name] = handle.spec
+            stop = submodule.token_stop if isinstance(submodule, ARNodeSubmodule) else None
             loopback = submodule.device_loopback if isinstance(submodule, ARNodeSubmodule) else None
+            if stop is not None and stop.verify_walk is not None:
+                self._verify_cuts[node_name] = self._verify_cut(model, node_name, stop, handles, submodule)
             if loopback is not None:
                 # the sampler keeps its slot masters only for a node that
                 # reads them back on the device (see DeviceLoopback)
@@ -956,6 +995,147 @@ class Engine:
         if model is not None:
             self._check_rebuild_policies(model)
             self._check_host_fields(model)
+
+    @staticmethod
+    def _verify_cut(
+        model: "Model | None", node: str, stop, handles: Mapping[str, Any], submodule: Any = None,
+    ) -> VerifyCut:
+        """The token cut of ``node``'s ``stop.verify_walk``, refused where its rows could emit anything but a run per
+        row: a sampler off the state contract, a row of a combined walk, an output kept on the device. A row may read
+        its input off the device (``device_loopback``) as long as its outputs are routed."""
+        sampler = handles.get(stop.sampler)
+        if sampler is None:
+            raise RuntimeError(f"{node}: TokenStop.verify_walk {stop.verify_walk!r} needs the sampler "
+                               f"{stop.sampler!r} declared on the state contract (Sampler(verify=k))")
+        if sampler.spec is None:
+            raise RuntimeError(f"{node}: TokenStop.verify_walk {stop.verify_walk!r} with the sampler {stop.sampler!r}, "
+                               "which verifies no drafts; declare Sampler(verify=k)")
+        kept = () if submodule is None else (
+            *submodule.device_loopback_signals(stop.verify_walk), *submodule.inline_signals(stop.verify_walk),
+        )
+        if kept:
+            # a rows-only step routes one token a row and emits no output for the cut to cut
+            raise RuntimeError(f"{node}: its verify walk {stop.verify_walk!r} keeps {sorted(kept)} on the device; a "
+                               "verify row emits a run, which the cut reads routed")
+        combined = (model.get_combined_graph_walks() if model is not None else {}).get(node, {})
+        mixed = sorted(name for name, walks in combined.items() if stop.verify_walk in walks)
+        if mixed:
+            raise RuntimeError(f"{node}: its verify walk {stop.verify_walk!r} is in combined walks {mixed}, whose "
+                               "steps the token cut doesn't read")
+        runs = tuple(
+            run for handle in handles.values()
+            if getattr(run := getattr(handle, "verify", None), "holds_corrections", False)
+        )
+        get_walks = getattr(model, "get_graph_walk_graphs", None)
+        section = None if get_walks is None else get_walks().get(stop.verify_walk)
+        graph_node = None if section is None else section.get_nodes().get(node)
+        ahead = graph_node is not None and graph_node.enable_async_scheduling
+        return VerifyCut(node, stop, sampler.spec, runs=runs, ahead=ahead)
+
+    def verify_cuts(self) -> Mapping[str, VerifyCut]:
+        """Node -> the token cut of its verify walk (`TokenStop.verify_walk`)."""
+        return MappingProxyType(self._verify_cuts)
+
+    def spec_counts(self) -> Mapping[str, SpecCounts]:
+        """Node -> its verifying sampler's acceptance counts (`SamplerHandle.spec`), whether the engine's token cut or
+        the node itself cuts its verify rows."""
+        return MappingProxyType(self._spec_counts)
+
+    def _verify_loops_back(self, batch: ExecutingBatch) -> bool:
+        """Whether ``batch`` is a step of its node's verify walk whose rows read their next anchor off the device."""
+        cut = self._verify_cuts.get(batch.node_name)
+        if cut is None or batch.step_context.graph_walk != cut.walk:
+            return False
+        return self._submodules[batch.node_name].submodule.reads_loopback(cut.walk)
+
+    def _plan_verify_ahead(self) -> None:
+        """After capture: a node whose verify walk is scheduled asynchronously plans each verify step while the one
+        before it runs, before that step's counts reach the host. So its arrays' corrections fall due a commit later
+        (`RewindRun.set_lag`), and each verify step must place its block off the lengths on the device: refused
+        unless every one replays on resident tables with no host plan, its rows reading their anchor off the device,
+        and refused where tensor parallel runs without TP async scheduling, whose leader never plans a step early.
+        A node whose verify ahead is optional (`ARNodeSubmodule.verify_ahead_optional`) is scheduled synchronously
+        where it would be refused, each step planned once the last one is cut, and the startup log says why."""
+        for node_name, cut in sorted(self._verify_cuts.items()):
+            if not cut.ahead or not cut.runs:
+                continue
+            runs = cut.runs
+            mgmt = self._submodules[node_name]
+            walk = cut.walk
+            planner, runner = mgmt.resident, mgmt.accelerator_graph_runner
+            problems, wired = [], True
+            if not mgmt.submodule.reads_loopback(walk):
+                problems.append("its rows don't read their anchor off the device (device_loopback, "
+                                "MSTAR_DEVICE_LOOPBACK, a captured sampler)")
+            elif self._graph_runtime is not None:
+                # the worker gives a row that loops back none of the last step's routed outputs (`_verify_loops_back`),
+                # planned ahead or not: refused even where verify ahead is optional
+                read = mgmt.submodule.device_loopback.signal
+                edges = self._graph_runtime.get_consumed_edges(node_name, node_name, walk)
+                routed = sorted({name for name, _ in edges} - {read})
+                if routed:
+                    wired = False
+                    problems.append(f"its rows read {routed} routed off the last step beside their anchor {read!r}, "
+                                    "and a row that reads its anchor off the device is handed none of them")
+            if planner is None or walk not in planner.walks:
+                problems.append("it doesn't run on resident tables (resident_walks, MSTAR_RESIDENT_PLANNING; the "
+                                "startup log says why)")
+            elif hosted := planner.host_planned(walk):
+                problems.append(f"its captures {hosted} still plan a resource on the host")
+            if runner is None or runner.max_batch_size_for(walk) is None:
+                problems.append("a batch past its captures runs eager, on the host's lengths")
+            elif dropped := [key for key in runner.dropped_buckets if key.graph_walk == walk]:
+                # the scheduler still admits up to the sizes configured, and a batch with no capture runs eager
+                problems.append(f"its captures {dropped} failed, so a batch of their size runs eager, on the host's "
+                                "lengths")
+            if self._graph_runtime is not None and self._graph_runtime.schedules_tp_serially(node_name):
+                # a parallel node's next step is planned during this one only by a leader under TP async scheduling
+                # (`Speculator.can_speculate`); at lag 2 each correction would wait a commit for nothing
+                problems.append("tp_async_sched is off for it, so its TP leader never plans a step while the last "
+                                "one runs (turn tp_async_sched on, or use synchronous verify)")
+            # every rank of the lockstep instance sets the lag, or every one refuses or falls back, so none waits in a
+            # collective for a peer that raised or plans ahead alone
+            ahead, wired = mgmt.joint_comm_group.agree([int(not problems), int(wired)])
+            if not ahead and not problems:
+                problems.append("another rank of its lockstep instance can't (that rank says why)")
+            if problems and wired and mgmt.submodule.verify_ahead_optional:
+                # the rows still read their anchors on the device, which holds the token the last step's run ends with
+                # once that step is cut
+                cut.ahead = False
+                if self._graph_runtime is not None:
+                    self._graph_runtime.hold_synchronous(node_name)
+                logger.info("%s: verify steps on walk %r planned once the last one is cut, each correction due at its "
+                            "own commit: planned ahead, each would be planned before the last one's counts are on "
+                            "the host, and %s", node_name, walk, "; ".join(problems))
+                continue
+            if problems:
+                raise RuntimeError(f"{node_name}: asynchronous verify on walk {walk!r} plans each step before the last "
+                                   f"one's counts are on the host, and " + "; ".join(problems))
+            for run in runs:
+                run.set_lag(2)
+            logger.info("%s: verify steps on walk %r planned ahead, each correction due 2 commits after its step",
+                        node_name, walk)
+
+    def apply_held_corrections(self, node_name: str) -> frozenset:
+        """Apply every verify correction ``node_name``'s arrays hold, due or not (`VerifyRun.apply_held`), and return
+        the requests that held one. After an admit refused for room, on every rank alike: planned ahead, every request
+        holds its last step's correction not due yet, so none can be moved to make room, and no step commits to make
+        it due."""
+        cut = self._verify_cuts.get(node_name)
+        return frozenset().union(*[run.apply_held() for run in cut.runs]) if cut is not None else frozenset()
+
+    def cut_verify_step(
+        self, batch: ExecutingBatch, outputs: BatchedModelOutput, host_rows: HostRows | None,
+    ) -> None:
+        """The token cut (`VerifyCut.cut_step`) of a step that handed over `VERIFY_TOKENS`, on the worker's main thread
+        once its stop-check rows are on the host."""
+        cut = self._verify_cuts.get(batch.node_name)
+        walk = batch.step_context.graph_walk
+        if cut is None or walk != cut.walk:
+            # its whole blocks would reach the client uncut
+            raise RuntimeError(f"{batch.node_name}: a {walk!r} step handed over verify tokens, and the node's "
+                               "TokenStop names no such verify_walk")
+        cut.cut_step(outputs, host_rows, batch.per_request_info)
 
     def _check_rebuild_policies(self, model: "Model") -> None:
         """Raise for a node here whose rebuild policy a rebuild row couldn't run under."""
@@ -1241,6 +1421,8 @@ class Engine:
             for bs, tokens in runner.dropped_shapes
         ])
 
+        self._plan_verify_ahead()
+
         # torch.compile applied after CUDA graph capture because the cuda
         # graph runner compiles internally
         self._compile_submodules({node: runner.recompile_limit for node, runner in ag_runners.items()})
@@ -1432,8 +1614,15 @@ class Engine:
         instance of each node here, for ``model``'s ``checkpoint``. Each cache is
         rooted in the weights, the preprocessing, and the config of every
         resource its pages were planned against."""
+        extra = model.extra_checkpoints() if model is not None else ()
+        missing = [path for path in extra if not Path(path).is_dir()]
+        if missing:
+            # an identity of nothing would root every such deployment alike
+            raise ValueError(f"{type(model).__name__}.extra_checkpoints() names {missing}, which are no directories")
         shared = [
             checkpoint_identity(checkpoint) if checkpoint is not None else b"",
+            # only where there are any, so a model with none keeps the root it had
+            *(checkpoint_identity(path) for path in extra),
             model.preprocess_fingerprint() if model is not None else "",
         ]
         declared = keyed_labels(model) if model is not None else {}
@@ -1447,9 +1636,16 @@ class Engine:
                 self._keyed_walks.setdefault(node, set()).update(
                     walk for label in declared[key].values() for walk in label.keys.walks
                 )
+        from mstar.engine.resources.kv.manager import KVManager
+
         for key, spec in specs_by_key.items():
             if key in self._resources and spec.depends_on() <= self._resources.keys():
-                self._resources[key].bind_dependencies({dep: self._resources[dep] for dep in spec.depends_on()})
+                dependencies = {dep: self._resources[dep] for dep in spec.depends_on()}
+                # an engine built without `validate_deployment` checks each reader of a pool here
+                for pool in dependencies.values():
+                    if isinstance(pool, KVManager) and (refusal := pool.read_refusal(spec)):
+                        raise ValueError(refusal)
+                self._resources[key].bind_dependencies(dependencies)
         for key, resource in self._resources.items():
             if key not in opened:
                 resource.close_prefix_cache()
@@ -1523,13 +1719,13 @@ class Engine:
                     key, self._prefix_model,
                 )
             else:
-                restoring = sorted(
-                    over.resource_key for over in unrestorable(specs_by_key, opened)
-                    if not over.nodes.isdisjoint(spec.nodes)
-                )
+                over = [over for over in unrestorable(specs_by_key, opened) if not over.nodes.isdisjoint(spec.nodes)]
+                restoring = sorted(spec.resource_key for spec in over)
+                reasons = sorted(filter(None, (spec.restore_refusal() for spec in over)))
                 logger.info(
-                    "KV %s: prefix cache off: %s on %s can't restore a cached prefix",
+                    "KV %s: prefix cache off: %s on %s can't restore a cached prefix%s",
                     key, ", ".join(restoring) or "a resource", nodes,
+                    f" ({'; '.join(reasons)})" if reasons else "",
                 )
 
     def prepare_inputs(self, batch: ExecutingBatch) -> None:
@@ -1804,8 +2000,9 @@ class Engine:
             if not rids:
                 return
         # The batch call keys each row under its own walk, so a combined-walk
-        # step takes it too; only the absence of host rows falls through.
-        if host_rows is not None:
+        # step takes it too; only the absence of host rows, or a buffer a span
+        # cuts (`HostRows.spanned`), falls through to the per-request rows.
+        if host_rows is not None and not host_rows.spanned:
             ctx = batch.step_context
             self._runner.extend_prefix_chains_batch(
                 rids, batch.node_name,
@@ -1833,9 +2030,15 @@ class Engine:
         ):
             return {}
         hits = {}
+        chunks = batch.chunk_ranges
         for rid in batch.request_ids:
             walk = ctx.walk_of(rid)
             if walk not in keyed:
+                continue
+            chunk = chunks.get(rid) if chunks else None
+            if chunk is not None and not chunk.is_first:
+                # the first chunk applied or declined the row's lease, and one taken again before
+                # that chunk commits would restore over what it wrote
                 continue
             leases = self._runner.lease_cached_prefix(rid, batch.node_name, walk)
             if leases:
@@ -1886,7 +2089,7 @@ class Engine:
         for pool, mine in self._runner.page_trails(node_name).items():
             if trails.get(pool, mine) != mine:
                 raise RuntimeError(
-                    f"KV {pool}: this rank's page trail {mine} differs from "
+                    f"resource {pool!r}: this rank's page trail {mine} differs from "
                     f"rank 0's {trails[pool]} before {node_name}/{graph_walk}, tp seq {tp_seq}"
                 )
 
@@ -1918,10 +2121,19 @@ class Engine:
         if matched >= inputs.input_seq_len:
             batch.cached_rids.add(rid)
             return None
-        return self._submodules[batch.node_name].submodule.split_inputs(
+        part = self._submodules[batch.node_name].submodule.split_inputs(
             walk, batch.per_request_info_wrapped[rid], inputs,
             matched, inputs.input_seq_len,
         )
+        # The row starts past 0, as a chunk past a cached prefix does: the input says so to `declare_step`, and the
+        # metadata to `cg_key_info`, which the lease reads after this. The dict is copied, since the scheduled batch
+        # may share it.
+        part.chunk_start, part.chunk_total = matched, inputs.input_seq_len
+        metadata = batch.per_request_input_metadata
+        batch.per_request_input_metadata = {
+            **metadata, rid: metadata.get(rid, EMPTY_INPUT_METADATA)._replace(chunk_start=matched),
+        }
+        return part
 
     def _prefix_cuttable(self, inputs: NodeInputs, node_name: str, walk: str) -> bool:
         assert isinstance(inputs, ARNodeInputs), (
@@ -1987,6 +2199,10 @@ class Engine:
                     batch.outputs = self._exec_single(batch)
             laps = PhaseLaps("engine.exec.")
             if batch.admit_error is None:
+                if self._verify_loops_back(batch):
+                    # a verify step routes its runs for the cut and leaves each row's next anchor on the sampler's
+                    # slot master, where the row's next step reads it, planned ahead or not
+                    batch.loopback_rids = frozenset(batch.request_ids)
                 self._record_loopback(batch)
                 batch.outputs.loopback_rids = batch.loopback_rids
             batch.outputs_ready.set()
@@ -2460,7 +2676,7 @@ class Engine:
         step: SubmoduleStep | None,
         set_launch: bool,
     ) -> tuple[dict | None, SubmoduleStep | None]:
-        """preprocess → forward → commit, with the step's handles open."""
+        """preprocess → forward → after_forward → commit, with the step's handles open."""
         nvtx = self._enable_nvtx
         cg_runner = submodule_mgmt.accelerator_graph_runner
         submodule = submodule_mgmt.submodule
@@ -2473,9 +2689,6 @@ class Engine:
             resources=submodule_mgmt.resources,
             piecewise_runners=submodule_mgmt.piecewise_runners,
             piecewise_leases=ctx.piecewise_leases,
-            # padding rows get their own states, like their cache streams:
-            # the submodule indexes this by step id, not by real rid
-            per_request_states=LazyRequestStates(submodule, rids),
             captured=lease is not None,
             # `inputs` is padded after the real rows under a lease
             real_seq_len=sum(inp.input_seq_len for inp in inputs[:len(request_ids)]),
@@ -2518,14 +2731,35 @@ class Engine:
             if nvtx:
                 range_pop()
 
+        if submodule_mgmt.after_forward is not None:
+            # Before the step's checks and commit, with its handles open, and before `commit_done`, which lets the
+            # plan thread pre-plan the next step and replace the addressing these state calls read.
+            if nvtx:
+                range_push("engine.after_forward")
+            t0 = phase_start()
+            try:
+                submodule_mgmt.after_forward(
+                    raw,
+                    {rid: req_info[rid] for rid in request_ids},
+                    list(inputs[:len(request_ids)]),
+                    piecewise_runners=submodule_mgmt.piecewise_runners,
+                )
+            finally:
+                phase_end("engine.after_forward", t0)
+                if nvtx:
+                    range_pop()
+
         if step is not None:
             step.check_calls()
             if nvtx:
                 range_push("engine.commit")
             t0 = phase_start()
             try:
-                self._runner.commit(step)
+                # The handles first: a verify step's correction must be held before the pool's commit clears the
+                # step's in-flight mark, which lets an offload claim the stream (or a TP follower replay one) at the
+                # length the correction moves.
                 step.commit_calls()
+                self._runner.commit(step)
                 batch.committed = step
                 if submodule_mgmt.resident is not None:
                     submodule_mgmt.resident.commit(step, ctx)
@@ -2607,8 +2841,7 @@ class Engine:
     def _postprocess_batch(
         self, batch: ExecutingBatch, outputs: BatchedModelOutput,
     ) -> None:
-        submodule_mgmt = self._submodules[batch.node_name]
-        submodule = submodule_mgmt.submodule
+        submodule = self._submodules[batch.node_name].submodule
         failed = batch.failed_requests
         for rid, node_inputs in zip(batch.request_ids, batch.inputs, strict=True):
             if failed and rid in failed:
@@ -2624,29 +2857,6 @@ class Engine:
                 )
             except Exception as error:
                 batch.register_failure(rid, error)
-        if type(submodule).batch_postprocess is not NodeSubmodule.batch_postprocess:
-            live = [
-                (rid, node_inputs)
-                for rid, node_inputs in zip(batch.request_ids, batch.inputs, strict=True)
-                if rid not in batch.failed_requests
-            ]
-            if not live:
-                return
-            rids = [rid for rid, _ in live]
-            try:
-                submodule.batch_postprocess(
-                    outputs,
-                    {rid: batch.per_request_info_wrapped[rid] for rid in rids},
-                    [node_inputs for _, node_inputs in live],
-                    piecewise_runners=submodule_mgmt.piecewise_runners,
-                )
-            except Exception as error:
-                logger.exception(
-                    "batch_postprocess failed for requests %s (node=%s, walk=%s)",
-                    rids, batch.node_name, batch.step_context.graph_walk,
-                )
-                for rid in rids:
-                    batch.register_failure(rid, error)
 
     def exec_and_postprocess(
         self, batch: ExecutingBatch
@@ -2661,18 +2871,10 @@ class Engine:
         laps = PhaseLaps("engine.")
         # A failed admit means no forward ran and every rid's outputs are empty,
         # so the tail has nothing to consume; the worker re-drives the step.
-        # A rows-only step has no per-request outputs; only a batch tail runs.
+        # A rows-only step has no per-request outputs to finish.
         if batch.admit_error is None:
             if not batch.rows_only:
                 self.postprocess_batch(batch, outputs)
-            else:
-                submodule_mgmt = self._submodules[batch.node_name]
-                submodule = submodule_mgmt.submodule
-                if type(submodule).batch_postprocess is not NodeSubmodule.batch_postprocess:
-                    submodule.batch_postprocess(
-                        outputs, batch.per_request_info_wrapped, batch.inputs,
-                        piecewise_runners=submodule_mgmt.piecewise_runners,
-                    )
             for rid in batch.cached_rids:
                 self._runner.complete_cached_walk(rid, batch.node_name, batch.step_context.walk_of(rid))
         laps.lap("tail")
@@ -3185,9 +3387,12 @@ class Engine:
 
     def repeat_refusal(self, node_name: str, graph_walk: str, loop_back: Collection[str]) -> str | None:
         """Why no step of this walk can replay with no host work between, or
-        None. After capture: its node must run the walk on resident tables,
-        carry every loop-back signal, and every resource must allow it."""
+        None. After capture: its node must have no ``after_forward``, run the
+        walk on resident tables, carry every loop-back signal, and every
+        resource must allow it."""
         mgmt = self._submodules[node_name]
+        if mgmt.after_forward is not None:
+            return "node: its after_forward runs on the host after every forward"
         if mgmt.resident is None or graph_walk not in mgmt.resident.walks:
             return "it doesn't run on resident tables (resident_walks, resident_planning)"
         carries = mgmt.submodule.repeat_carry(graph_walk, loop_back)
@@ -3281,19 +3486,38 @@ class Engine:
         cache holds, which ``rid``'s lease keeps until its first chunk applies it.
         A row the cache holds whole measures 0, so the budget never cuts it and
         prepare serves it (`_skip_cached_prefix`): a chunk cut from 0 would
-        write over the lease the walks before it were served from."""
+        write over the lease the walks before it were served from.
+
+        Above one rank the probe answers only from rank 0's lease, so rank 0
+        takes it here, for the step that runs the row to send. A row the step
+        leaves out gives it back (`give_back_cached_prefix`)."""
         submodule = self._submodules[node_name].submodule
         info = submodule.get_input_sequence_len(graph_walk, request_info, inputs)
         if info is None or rid is None:
             return info
-        return self.unserved_len(node_name, graph_walk, request_info, rid, info.seq_len, info.seq_len)
+        return self.unserved_len(node_name, graph_walk, request_info, rid, info.seq_len, info.seq_len, lease=True)
+
+    def next_step_len(
+        self, node_name: str, graph_walk: str, request_info: CurrentForwardPassInfo, rid: int,
+    ) -> int | None:
+        """What `input_sequence_len` will measure ``rid``'s next step of ``graph_walk`` at, known before the
+        step's inputs exist from the layout the request came with. None where no resource of the node has it.
+        Only at one rank does it leave out the cached prefix: above one, the probe answers only from a lease,
+        which this doesn't take, so the row measures whole."""
+        lens = {r.next_step_len(rid, node_name, graph_walk) for r in self._submodules[node_name].resources.values()}
+        lens.discard(None)
+        if len(lens) != 1:
+            return None
+        length = lens.pop()
+        return self.unserved_len(node_name, graph_walk, request_info, rid, length, length).seq_len
 
     def unserved_len(
         self, node_name: str, graph_walk: str, request_info: CurrentForwardPassInfo, rid: int,
-        length: int, end: int,
+        length: int, end: int, lease: bool = False,
     ) -> InputSeqLenInfo:
         """The tokens up to ``end`` of ``rid``'s ``length``-token row, as `input_sequence_len` measures them. A
-        rebuild of a prompt mid-prefill writes only the tokens before ``end``."""
+        rebuild of a prompt mid-prefill writes only the tokens before ``end``. ``lease``: rank 0 of a TP instance
+        takes the row's lease first (`input_sequence_len`); a rebuild's step takes its own as it is sent."""
         policy = self._chunking.policy(node_name, graph_walk)
         if (
             graph_walk not in self._keyed_walks.get(node_name, ())
@@ -3304,11 +3528,28 @@ class Engine:
                 and not policy.reuses_cached_prefix(request_info))
         ):
             return InputSeqLenInfo(end)
+        leads = lease and node_name in self._tp_leader_nodes
+        if leads:
+            self._runner.lease_cached_prefix(rid, node_name, graph_walk)
         prefix = self._runner.resolve_cached_prefix(
             rid, node_name, graph_walk, _MeasuredRow(length),
         )
         matched = min(prefix.tokens if prefix is not None else 0, end)
+        if matched <= 0 and leads:
+            # cut from 0, the row holds nothing while it waits; its first chunk declines
+            # whatever its send leases
+            self._runner.release_cached_prefix(rid, node_name, graph_walk)
         return InputSeqLenInfo(end - matched, cached_prefix=matched)
+
+    def give_back_cached_prefix(self, node_name: str, rid: int, graph_walk: str) -> bool:
+        """For a row measured past a cached prefix that its step left out. On rank 0 of a TP
+        instance, give back the lease `input_sequence_len` took and return True: the step that
+        takes the row measures it again. Held while the row waits, the lease would pin pages on
+        rank 0 alone, and the ranks would evict apart. Elsewhere the lease waits with the row."""
+        if node_name not in self._tp_leader_nodes:
+            return False
+        self._runner.release_cached_prefix(rid, node_name, graph_walk)
+        return True
 
     def check_ready(
         self, node_name: str, request_id: str,
@@ -3389,6 +3630,9 @@ class Engine:
         cg_runner = submodule_mgmt.accelerator_graph_runner
         if cg_runner is None:
             return None
+        for resource in submodule_mgmt.replay_checks:
+            if not resource.can_replay_step(ctx.graph_walk, batch.inputs):
+                return None
         # Which of the walk's captures this batch belongs to. The engine can't
         # derive it — what separates two captures of one walk is the model's
         # business (bagel: guidance on/off) — and the lease is taken before the
@@ -4017,6 +4261,8 @@ class Engine:
         a KV cache whose pages reach the free list or are left to the prefix
         index alone. An offloaded request, or one that never ran, frees none."""
         self._loopback_steps.pop(request_id, None)
+        for cut in self._verify_cuts.values():
+            cut.remove_request(request_id)
         freed = {
             key for key, resource in self._resources.items()
             if resource.reclaimable(request_id)

@@ -9,7 +9,6 @@ from fractions import Fraction
 from typing import TYPE_CHECKING, Any, NamedTuple, Type
 
 import torch
-import yaml
 
 from mstar.api_server import media_io
 from mstar.communication.tensors import NameToTensorList
@@ -50,6 +49,7 @@ from mstar.model.submodule_base import (
     chunk_tick_name,
 )
 from mstar.model.utils import TextChunkDetokenizer, TextOutput, drop_stop_tokens
+from mstar.utils.config_yaml import load_config
 
 
 def _wrap_node_in_loop(
@@ -177,6 +177,11 @@ class KeepAdapter(enum.Enum):
 KEEP_ADAPTER = KeepAdapter.KEEP
 
 
+class PromptTooLongError(ValueError):
+    """A prompt past ``Model.prompt_limit``, which ``process_prompt`` refuses: the client's error, a 400 that reads
+    as the refusal, and no failure of the server's."""
+
+
 class ProcessPromptOutput(NamedTuple):
     """Tensors from `process_prompt`, and metadata to carry beside them.
 
@@ -214,9 +219,10 @@ class LabelLayout(NamedTuple):
     ``spans`` are the committed writes known at intake, in walk order. Each
     ``(loop, slots)`` in ``growth`` writes ``slots`` per iteration of the named
     loop, and ``max_growth``, when set, is the most slots ``growth`` writes in all,
-    for loops that end before their caps. ``scratch`` is the most one
-    non-committing step writes past the committed length, and ``retention`` the
-    policy the label's committing steps declare.
+    for loops that end before their caps. ``scratch`` is the most a stream holds
+    past those: what one non-committing step writes past the committed length,
+    or the rejected entries of verify blocks, which the next admit takes back.
+    ``retention`` is the policy the label's committing steps declare.
     """
     spans: tuple[Span, ...] = ()
     growth: tuple[tuple[str, int], ...] = ()
@@ -262,6 +268,24 @@ class LabelLayout(NamedTuple):
             self.keyed_count(),
             self.max_growth,
         ]
+
+
+@dataclass(slots=True)
+class RequestFanout:
+    """Server-level split of one request into optional warm-up + parallel engine sub-requests.
+
+    ``warmup`` (if non-empty) runs first concurrently through the engine (e.g.
+    ``prefill_prefix`` and ``encode_table``) before ``items`` fan out in parallel. When
+    ``build_items`` is provided, it receives the completed ``warmup`` reply payloads in
+    order and returns the fan-out ``items``; otherwise ``items`` is used directly. Each
+    sub-request dict holds ``APIServer.submit_request`` keyword arguments. ``gather``
+    combines the completed ``items`` payloads in order into one reply body.
+    """
+
+    items: list[dict[str, Any]]
+    gather: Callable[[list[bytes]], bytes]
+    warmup: list[dict[str, Any]] = field(default_factory=list)
+    build_items: Callable[[list[bytes]], list[dict[str, Any]]] | None = None
 
 
 class StateLayouts(NamedTuple):
@@ -411,6 +435,14 @@ class WorkerGraph:
         """The ranks of each data-parallel replica: the lockstep instances, or
         one rank apiece without a parallel axis. The conductor routes a request to one."""
         return self._instance_ranks or [[r] for r in self.ranks]
+
+    @property
+    def routing_unit(self) -> tuple[tuple[int, ...], ...]:
+        """The replicas as one key. The conductor picks one replica index per
+        request for every worker graph with the same key (``ReplicaRouter``),
+        so a request runs all of them on one instance; graphs under two keys
+        can put it on two."""
+        return tuple(map(tuple, self.replica_ranks))
 
 
 def _combine_sections_sequential_or_parallel(
@@ -633,7 +665,7 @@ def deployment_setup(model: "Model", model_config: dict) -> "StateSetup":
     ``validate_deployment``, which reports them all."""
     from mstar.engine.state.adapters import state_setup
 
-    setup, problems = state_setup(model_config, model.declare_state())
+    setup, problems = state_setup(model_config, model.declare_state(), model.kernel_settings())
     if problems:
         raise ValueError(problems[0])
     return setup
@@ -751,8 +783,7 @@ class Model(ABC):
         from mstar.validation import DeploymentError
         from mstar.validation.placement import check_placement
 
-        with open(config_path, "r") as f:
-            config = yaml.safe_load(f)
+        config = load_config(config_path)
         problems = check_placement(self, config)
         if problems:
             raise DeploymentError(config_path, problems)
@@ -766,8 +797,7 @@ class Model(ABC):
         ]
 
     def get_sharding_config(self, config_path: str) -> ShardingConfig:
-        with open(config_path, "r") as f:
-            config = yaml.safe_load(f)
+        config = load_config(config_path)
 
         sharding_config = self.get_default_sharding_config()
 
@@ -817,16 +847,6 @@ class Model(ABC):
             for node in graph.get_nodes()
         })
 
-    def get_node_resources(self) -> list[NodeResourceSpec]:
-        """Declare the resources the engine builds, and which nodes share each.
-
-        The whole declaration, apart from what `declare_state` declares: a KV
-        cache's shape, the attention backend over it, positions, samplers. The
-        engine builds one resource per spec and hands each node the subset naming it.
-        Per-request LoRA adapters are declared in `lora_roots`.
-        """
-        return []
-
     def lora_roots(self) -> "tuple[LoraRoot, ...]":
         """The weights roots per-request LoRA adapters may reach, one per node, from which the bridge builds the
         opt-in LoRA spec. LoRA stands outside `declare_state`: adapters are weights that no request writes, and a
@@ -844,7 +864,8 @@ class Model(ABC):
         """By read, update or array name, what the engine doesn't pick itself yet: ``splits``, ``decode_fmha`` and
         ``decode_tensor_cores`` on a read of an array that keeps entries, ``splits`` on a GatedDeltaNet, the capture
         sizes and the ``backend`` of a ``Block`` read, and a pool's default size, ``max_num_pages`` on a paged array
-        and ``max_slots`` on a Value with tensor fields. A deployment's ``resources:`` block overrides each pool size.
+        and ``max_slots`` on a Value with tensor fields, or ``max_slots_of`` naming a paged array whose pages size it.
+        A deployment's ``resources:`` block overrides each pool size.
 
         A pure function of the model's config and the deployment's settings, as `declare_state` is, since each process
         calls it.
@@ -860,6 +881,13 @@ class Model(ABC):
         override alone (``names_checkpoint``).
         """
         return None
+
+    def extra_checkpoints(self) -> tuple[str, ...]:
+        """Where the other weights the cached pages depend on sit on disk, such as a drafter's whose layers are
+        layers of the target's array. The prefix cache hashes each beside ``checkpoint_path``'s, so pages one
+        drafter wrote don't match a deployment of another. Called where ``checkpoint_path`` is, in the engine.
+        """
+        return ()
 
     def preprocess_fingerprint(self) -> str:
         """What this model's preprocessing contributes to the cache's root.
@@ -1105,6 +1133,22 @@ class Model(ABC):
         """
         pass
 
+    def needs_request_fanout(self, model_kwargs: Mapping[str, Any]) -> bool:
+        """Fast predicate: whether ``model_kwargs`` should be split via :meth:`plan_request_fanout`."""
+        del model_kwargs
+        return False
+
+    def plan_request_fanout(
+        self,
+        prompt: str | None,
+        input_modalities: list[str],
+        output_modalities: list[str],
+        model_kwargs: dict[str, Any],
+    ) -> RequestFanout | None:
+        """Optionally split one request into a warm-up + parallel engine sub-requests."""
+        del prompt, input_modalities, output_modalities, model_kwargs
+        return None
+
     def prompt_tokens(self, tensors: NameToTensorList, kv_layout: dict[str, dict[str, LabelLayout]]) -> int:
         """A response's ``usage.prompt_tokens``: the positions the prompt fills,
         attachments included, as OpenAI and vLLM count them. ``tensors`` and
@@ -1308,6 +1352,11 @@ class Model(ABC):
     def get_max_output_tokens(self, **model_kwargs):
         return model_kwargs.get("max_output_tokens", MAX_OUTPUT_TOKENS)
 
+    def prompt_limit(self) -> int | None:
+        """The longest prompt this deployment serves, in tokens, where it refuses a longer one
+        (``process_prompt`` reads it for that check); None where it names no limit."""
+        return None
+
     # The AR decode loop the token budget caps. Its prefill samples the reply's
     # first token, so the default ``get_loop_caps`` runs it one fewer than
     # ``get_max_output_tokens``.
@@ -1334,6 +1383,11 @@ class Model(ABC):
         """
         return None
 
+    def session_affinity(self, model_kwargs: Mapping[str, Any]) -> tuple[str, str] | None:
+        """``(node_name, session_id)`` when this request must stay on the replica
+        holding its session, or None when it names no session."""
+        return None
+
     def get_node_precision(self, node_name: str) -> NodePrecision:
         """``node_name``'s precision policy: its param dtype, the modules kept
         fp32, and whether its forward runs under autocast. Known before the
@@ -1357,7 +1411,7 @@ class Model(ABC):
         return 24000
 
     # ``(start_id, end_id)``: the text tokens that open and close a full-duplex
-    # model's turns (see "Streams from the client" in docs/adding_models.rst); None: none.
+    # model's turns (see docs/mintlify/adding_models.mdx#streams-from-the-client); None: none.
     turn_tokens: tuple[int, int] | None = None
     # A model whose replies may never get their end mark: a reply ends after this many
     # steps with no text, no mark and no audio above ``turn_silence_rms`` (the RMS of

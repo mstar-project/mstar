@@ -11,7 +11,6 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import yaml
-from packaging.requirements import Requirement
 
 from mstar.cli.main import DEFAULT_CONFIGS, build_parser
 from mstar.model.command_a_plus.assets import CHECKPOINT_REVISION, MODEL_ID
@@ -20,14 +19,18 @@ ROOT = Path(__file__).resolve().parents[2]
 SITE = ROOT / "docs/mintlify"
 LOCAL_LINK = re.compile(r'(?:\]\(|href=")/([^)"\s]+)')
 SECTION = re.compile(r"^### ([^\n]+) \{#([\w-]+)\}\n(.*?)(?=^#{1,3} |\Z)", re.M | re.S)
+# The checkpoint picker on a recipe page. Its list is JSON, so it reads as a JSX literal too.
+DEPLOY = re.compile(r'<DeployCommand extra="([\w-]+)" request="([\w-]+)" checkpoints=\{(\[.*?\])\} />', re.S)
+INSTALL = re.compile(r'<InstallCommand extras="([\w,-]+)"')
 
 # Families without a dedicated extra use one of the shared dependency sets.
 SHARED_EXTRAS = {
     "asr": ("whisper_large", "qwen3_asr", "higgs_audio", "canary", "parakeet", "nemotron_asr"),
     "audio": ("omnilingual_asr",),
-    "bagel": ("qwen3_5", "qwen3_8", "muse_glimmer", "ripple_65b"),
+    "bagel": ("qwen3_5", "qwen3_8", "muse_glimmer", "ripple_65b", "deepseek_ocr"),
     "all": ("phi4mm", "nemotron_duplex", "ltx2_5", "minimax_h3"),
     "glm": ("glm52", "glm5_next"),
+    "qwen3": ("inkling2",),
     "flux2_klein": ("z_image_turbo",),
 }
 
@@ -43,6 +46,8 @@ MODEL_OPTIONS = {
     "pi05": {"robot_state"}, "waypoint": {"actions"},
     "lingbot_world": {"camera_poses", "intrinsics", "num_frames"},
     "vjepa2": {"skip_predictor"}, "vjepa2_ac": {"rollout_horizon", "actions", "states"},
+    "inkling2": {"reasoning_effort"},
+    "tlp": {"x_context", "y_context", "x_query", "target", "column_descriptions"},
     "qwen3_5": {"enable_thinking", "max_output_tokens"}, "qwen3_8": {"enable_thinking", "max_output_tokens"},
     "qwen3_tts": {"language", "voice"}, "qwen3_tts_voicedesign": {"language", "instruct", "instructions"},
     "qwen3_tts_base": {"x_vector_only_mode"},
@@ -54,8 +59,9 @@ MODEL_OPTIONS = {
 # Native wire modalities for the deployments with /generate examples. V-JEPA
 # encodes features on the video output, while Waypoint and LingBot stream frames.
 NATIVE_OUTPUTS = {
-    "text": ("command_a_plus", "glm52", "glm5_next", "ripple_65b", "muse_glimmer", "qwen3_5",
-             "qwen3_8", "phi4mm", "qwen3_omni", "minicpm_o", "nemotron_duplex", "cosmos3_edge"),
+    "text": ("command_a_plus", "glm52", "glm5_next", "inkling2_mini", "ripple_65b", "muse_glimmer", "qwen3_8b",
+             "qwen3_5", "qwen3_8", "phi4mm", "qwen3_omni", "minicpm_o", "nemotron_duplex", "cosmos3_edge",
+             "deepseek_ocr", "tlp"),
     "audio": ("qwen3_tts", "cosyvoice3", "fish_s2_pro", "qwen3_omni", "minicpm_o", "nemotron_duplex",
               "ltx2_5", "minimax_h3", "cosmos3", "cosmos3_super"),
     "video": ("wan22", "vjepa2", "ltx2_5", "minimax_h3", "cosmos3", "cosmos3_droid", "cosmos3_edge",
@@ -98,6 +104,12 @@ def pages(entries):
             yield entry
         else:
             yield from pages(entry["pages"])
+
+
+def main_groups():
+    """main's navigation groups. Once a release is frozen, docs.json lists them under versions."""
+    nav = json.loads((SITE / "docs.json").read_text())["navigation"]
+    return next((v for v in nav.get("versions", []) if v["version"] == "main"), nav)["groups"]
 
 
 def commands(section):
@@ -181,17 +193,17 @@ class ModelRecipeTests(unittest.TestCase):
         cls.methods = {n.name: n.args for n in client.body if isinstance(n, ast.FunctionDef)}
         rust = (ROOT / "rust/server/src/main.rs").read_text()
         cls.rust_posts = set(re.findall(r'^\s*\.route\(\s*"([^"]+)",\s*post\(', rust, re.M))
-        cls.python_posts = {}
-        for file in ("entrypoint.py", "openai/router.py"):
-            for fn in nodes("mstar/api_server/" + file):
-                if isinstance(fn, ast.AsyncFunctionDef):
-                    for dec in fn.decorator_list:
-                        if isinstance(dec, ast.Call) and ast.unparse(dec.func) in {"router.post", "app.post"}:
-                            cls.python_posts[ast.literal_eval(dec.args[0])] = fn
+        generate_fn = rust[rust.index("async fn generate("):]
+        generate_fn = generate_fn[:generate_fn.index("\n}\n")]
+        match_block = generate_fn[generate_fn.index("match name.as_str() {"):]
+        match_block = match_block[:match_block.index("_ => {}")]
+        cls.generate_fields = set(re.findall(r'"(\w+)"\s*=>', match_block))
+        if 'if name == "files"' in generate_fn:
+            cls.generate_fields.add("files")
         cls.schemas = {n.name: {field.target.id for field in n.body if isinstance(field, ast.AnnAssign)}
                        for n in nodes("mstar/api_server/openai/protocol.py") if isinstance(n, ast.ClassDef)}
         [cls.max_images] = [
-            ast.literal_eval(n.value) for n in nodes("mstar/api_server/openai/serving_images.py")
+            ast.literal_eval(n.value) for n in nodes("mstar/api_server/openai/_util.py")
             if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == "DEFAULT_MAX_IMAGES_PER_REQUEST"
         ]
 
@@ -262,14 +274,12 @@ class ModelRecipeTests(unittest.TestCase):
             if flag in {"-X", "--request"}:
                 self.assertEqual(value, "POST", f"{name}: request method for {route}")
         self.assertIn(route, self.rust_posts, f"{name}: unregistered Rust POST route {route}")
-        self.assertIn(route, self.python_posts, f"{name}: unregistered Python POST route {route}")
         self.check_encoding(route, args)
         fields, curl_options = request_fields(args, section)
         values = {kw.arg: kw.value for kw in call.keywords}
         if route == "/generate":
             self.assertIn(method, {"generate", "tts"})
-            native = {arg.arg for arg in self.python_posts[route].args.args} - {"request"}
-            self.assertLessEqual(fields.keys(), native, f"{name}: /generate fields")
+            self.assertLessEqual(fields.keys(), self.generate_fields, f"{name}: /generate fields")
             self.assertTrue({"text", "files"} & fields.keys(), f"{name}: missing native input")
             self.assertLessEqual(curl_options.keys(), options, f"{name}: model_kwargs")
             self.assertEqual(curl_options.keys(), keywords - parameters, f"{name}: SDK/curl model_kwargs")
@@ -318,8 +328,8 @@ class ModelRecipeTests(unittest.TestCase):
             else:
                 self.assertIn(fields.get("response_format", "wav"), {"wav", "pcm", "mp3", "flac", "opus"})
 
-    def check_recipe(self, name, section, row, sections):
-        config, gpus, extras, surfaces, _ = row
+    def check_catalog(self, name, row):
+        config, gpus, extras, _, _ = row
         self.assertEqual(config, DEFAULT_CONFIGS[name], f"{name}: catalog config")
         path = ROOT / "configs" / config
         self.assertTrue(path.is_file(), f"{name}: missing config {config}")
@@ -327,6 +337,25 @@ class ModelRecipeTests(unittest.TestCase):
         expected = install_extras(name, self.declared)
         self.assertLessEqual(expected, self.declared, f"{name}: undeclared family extra")
         self.assertEqual(extras, expected, f"{name}: catalog extras")
+        return expected
+
+    def check_deploy(self, checkpoint, extra, request, row, sections):
+        """The picker builds its commands from these fields, so checking them checks the commands."""
+        name = checkpoint["key"]
+        expected = self.check_catalog(name, row)
+        self.assertEqual(set(checkpoint.get("extras", [extra])), expected, f"{name}: install extras")
+        self.assertEqual(checkpoint["configs"][0]["file"], row[0], f"{name}: mstar serve loads the first config")
+        for config in checkpoint["configs"]:
+            path = ROOT / "configs" / config["file"]
+            self.assertTrue(path.is_file(), f"{name}: missing config {config['file']}")
+            self.assertEqual(config["gpus"], gpu_count(path.read_text()), f"{name}: GPU count of {config['file']}")
+        self.assertIn(request, sections, f"{name}: missing request section")
+        self.assertIn("```python\n", sections[request], f"{name}: missing request section")
+        self.check_request(name, sections[request], row[3])
+
+    def check_recipe(self, name, section, row, sections):
+        config, gpus, _, surfaces, _ = row
+        expected = self.check_catalog(name, row)
         intro = section.partition("```")[0]
         self.assertIn(config, re.findall(r"[\w.-]+\.yaml\b", intro), f"{name}: recipe config")
         counts = re.findall(r"\b(\w+)[\s-]+GPUs?\b", intro, re.I)
@@ -334,14 +363,11 @@ class ModelRecipeTests(unittest.TestCase):
                              if n.isdecimal() or n.lower() in GPU_NUMBERS], f"{name}: recipe GPU count")
 
         args = list(commands(section))
-        installs = []
         for cmd in args:
             if cmd[:2] == ["pip", "install"] or cmd[:3] == ["uv", "pip", "install"]:
-                for arg in cmd:
-                    if arg.startswith("mstar-ai["):
-                        self.assertEqual(cmd[:3], ["uv", "pip", "install"], f"{name}: CUDA-aware install")
-                        self.assertIn("--torch-backend=auto", cmd, f"{name}: CUDA-aware install")
-                        installs.append(Requirement(arg).extras)
+                self.assertFalse([arg for arg in cmd if arg.startswith(("mstar-ai[", ".["))],
+                                 f"{name}: install M* with <InstallCommand>, which follows the docs version")
+        installs = [set(extras.split(",")) for extras in INSTALL.findall(section)]
         self.assertEqual(installs, [expected], f"{name}: install extras")
         launches = [self.cli.parse_args(cmd[1:]) for cmd in args if cmd[:2] == ["mstar", "serve"]]
         self.assertEqual([launch.model for launch in launches], [name], f"{name}: launch command")
@@ -376,8 +402,7 @@ class ModelRecipeTests(unittest.TestCase):
                 self.assertEqual(gpu_count(source), 2)
 
     def test_published_recipes(self):
-        groups = json.loads((SITE / "docs.json").read_text())["navigation"]["groups"]
-        [recipes] = [group for group in groups if group["group"] == "Recipes"]
+        [recipes] = [group for group in main_groups() if group["group"] == "Models"]
         catalog = (SITE / "models.mdx").read_text()
         rows = {}
         for line in catalog.splitlines():
@@ -405,6 +430,18 @@ class ModelRecipeTests(unittest.TestCase):
                         documented.add(name)
                         self.assertEqual(rows[name][-1], f"{page}#{anchor}", f"{name}: catalog recipe link")
                         self.check_recipe(name, section, rows[name], sections)
+            anchors = set(re.findall(r'<a id="([\w-]+)"></a>', source))
+            for extra, request, listing in DEPLOY.findall(source):
+                for checkpoint in json.loads(listing):
+                    name = checkpoint["key"]
+                    with self.subTest(page=page, model=name):
+                        self.assertIn(name, rows)
+                        self.assertNotIn(name, documented)
+                        documented.add(name)
+                        self.assertIn(checkpoint["anchor"], anchors, f"{name}: no <a id> for its anchor")
+                        link = f"{page}#{checkpoint['anchor']}"
+                        self.assertEqual(rows[name][-1], link, f"{name}: catalog recipe link")
+                        self.check_deploy(checkpoint, extra, checkpoint.get("request", request), rows[name], sections)
             for cmd in commands(source):
                 if cmd[:2] == ["mstar", "serve"]:
                     self.assertIn(self.cli.parse_args(cmd[1:]).model, DEFAULT_CONFIGS)
@@ -417,6 +454,22 @@ class ModelRecipeTests(unittest.TestCase):
             if anchor:
                 ids = re.findall(r'\{#([\w-]+)\}|\bid="([\w-]+)"', path.read_text())
                 self.assertIn(anchor, {heading or html for heading, html in ids}, target)
+
+    def test_model_cards(self):
+        [recipes] = [group for group in main_groups() if group["group"] == "Models"]
+        sections = {page: SECTION.findall((SITE / (page + ".mdx")).read_text()) for page in pages(recipes["pages"])}
+        sources = {page: (SITE / (page + ".mdx")).read_text() for page in sections}
+        with_recipes = {page for page, found in sections.items()
+                        if any(title.startswith("`") for title, _, _ in found) or DEPLOY.search(sources[page])}
+        cards = re.findall(r'^\s*href: "/([^"]+)",$', (SITE / "snippets/model-cards-data.jsx").read_text(), re.M)
+        self.assertEqual(len(cards), len(set(cards)), "duplicate model card")
+        for target in cards:
+            page, _, anchor = target.partition("#")
+            self.assertIn(page, with_recipes, f"{target}: card must open a recipe page")
+            if anchor:
+                ids = {a for _, a, _ in sections[page]} | set(re.findall(r'<a id="([\w-]+)"></a>', sources[page]))
+                self.assertIn(anchor, ids, target)
+        self.assertEqual({target.partition("#")[0] for target in cards}, with_recipes, "every recipe page has a card")
 
 
 if __name__ == "__main__":

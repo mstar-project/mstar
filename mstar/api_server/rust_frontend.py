@@ -10,7 +10,7 @@ protocol are untouched):
     frontend -> bridge:  {t:"submit", rid, sub, text, file_paths,
                           input_modalities, output_modalities, model_kwargs,
                           prompt_parts, streaming, accepts_chunks, report_usage}
-                       | {t:"abort", rid, sub}
+                       | {t:"abort", rid, sub, outcome?}
                        | {t:"ping", rid, sub}
                        | {t:"metrics", rid, sub, refusals:{route, status, count}}
                        | {t:"check_ref_audio", rid, sub, path, decoder, bare}
@@ -19,8 +19,10 @@ protocol are untouched):
                        | {t:"live", rid, sub, op, call, ..., stream?, audio?(bin)}
                        | {t:"end_of_turn", rid, sub, audio(bin)}
                        | {t:"lora", rid, sub, op, lora_name, lora_path?}
-    bridge -> frontend:  {t:"chunk", rid, sub, modality, data(bin), metadata}
-                       | {t:"chunks", subs, modalities, payloads(bin), metadatas}
+                       | {t:"count_tokens", rid, sub, text, input_modalities, output_modalities,
+                          model_kwargs, prompt_parts}
+    bridge -> frontend:  {t:"chunk", rid, sub, modality, data(bin), metadata, num_tokens, prompt_tokens}
+                       | {t:"chunks", subs, modalities, payloads(bin), metadatas, token_counts, prompt_counts?}
                        | {t:"err", rid, sub, msg} | {t:"done", rid, sub}
                        | {t:"pong", rid, sub}
                        | {t:"metrics", rid, sub, data(bin), metadata}
@@ -30,6 +32,7 @@ protocol are untouched):
                        | {t:"live", rid, sub, metadata:{taking | accepted | rejected | error, status, error_id?}}
                        | {t:"end_of_turn", rid, sub, metadata:{p} | {error}}
                        | {t:"lora", rid, sub, metadata:{text} | {error:{status, message}}}
+                       | {t:"count_tokens", rid, sub, metadata:{input_tokens} | {error:{status, message}}}
                        | {t:"served", adapters}   (unsolicited, on every change)
 
 A ``live`` request is one operation on a ``/generate/ws`` live call, the
@@ -39,7 +42,7 @@ late is sent later as a ``chunk`` (modality ``late``) on the socket's
 ``notice`` route, its ``tag`` echoed in the metadata.
 
 A ``windows`` request is one operation on a transcription upload's
-``WindowPlanner`` (``serving_transcriptions``), kept here under the frontend's
+``WindowPlanner`` (``audio_windows``), kept here under the frontend's
 ``plan`` id: ``plan`` makes it (and decodes an upload that will be windowed),
 ``fixed``, ``at`` and ``cut`` cut windows, and ``close`` deletes the upload
 and its windows, with no reply. The model's own loader decodes the upload,
@@ -47,10 +50,9 @@ which no Rust decoder matches.
 
 A ``metrics`` request carries the frontend's cumulative refusal counts as
 three parallel lists (route template, status, count), which the API server
-exports as ``mstar_http_refusals_total``. The reply is what ``GET /metrics``
-serves on the Python frontend: the text rendered from ``APIServer.metrics``
-with its ``content_type`` in ``metadata``, or empty ``metadata`` when metrics
-are off (a 404; the counts are then ignored).
+exports as ``mstar_http_refusals_total``. The reply is the text rendered from
+``APIServer.metrics`` with its ``content_type`` in ``metadata``, or empty
+``metadata`` when metrics are off (a 404; the counts are then ignored).
 
 ``chunks`` carries many submissions' chunks as parallel lists, in order:
 the API server's message thread hands the bridge every chunk it drained in
@@ -62,7 +64,12 @@ end, always goes out as ``chunk``.
 
 A submit that sets ``report_usage`` (a chat) gets a last ``chunk`` of
 modality ``usage`` before ``done``: its token counts and finish reason in
-``metadata`` (``APIServer.submit_request``'s ``report_usage``).
+``metadata`` (``APIServer.submit_request``'s ``report_usage``). Every chunk also
+carries ``ResultChunk.num_tokens``, and a request's first text chunk its
+``prompt_tokens`` (``prompt_counts`` only on a ``chunks`` message holding
+one), so a reply the frontend ends before that chunk (at a stop string) still
+has its usage; that abort carries ``outcome: "success"``, as the reply was
+whole.
 
 ``sub`` names one submission and is never reused. A client may resubmit its
 ``rid`` as soon as it drops a stream, and that stream's ``done`` or late
@@ -77,11 +84,11 @@ only, one map of ``PromptPart``'s fields per part. The bridge mesh lives in
 its own socket dir (private to the frontend/bridge pair), so entity names
 never collide with the conductor/worker mesh.
 
-``mstar-serve`` runs the ``mstar-server`` binary + this loop in place of
-``uvicorn.run`` (unless ``--python-frontend``). Everything else in the process
-(preprocess worker, conductor spawn, tensor transport) is identical. The
-frontend enforces the API key (``--api-key`` / ``MSTAR_API_KEY``) itself; the
-bridge socket is private to the pair.
+``mstar-serve`` runs the ``mstar-server`` binary + this loop. Everything else
+in the process (preprocess worker, conductor spawn, tensor transport) is
+independent of the frontend. The frontend enforces the API key
+(``--api-key`` / ``MSTAR_API_KEY``) itself; the bridge socket is private to the
+pair.
 """
 
 from __future__ import annotations
@@ -96,10 +103,12 @@ import signal
 import subprocess
 import sysconfig
 import threading
+import uuid
 from enum import StrEnum
 from pathlib import Path
 
 from mstar.api_server.auth import API_KEY_ENV
+from mstar.api_server.fanout_share import fanout_share
 from mstar.communication.communicator import CommProtocol
 from mstar.communication.rust_communicator import (
     MsgpackCodec,
@@ -215,6 +224,8 @@ WS_MAX_BYTES_ENV = "MSTAR_WS_MAX_BYTES"
 CLIENT_STREAMS_ENV = "MSTAR_CLIENT_STREAMS"
 #: What ``/v1/realtime`` runs with, as JSON (``realtime_facts``).
 REALTIME_ENV = "MSTAR_REALTIME"
+#: What a chat adapter's port needs of the model's chat template, as JSON (``chat_template_facts``).
+CHAT_TEMPLATE_ENV = "MSTAR_CHAT_TEMPLATE"
 
 
 class WindowOp(StrEnum):
@@ -345,6 +356,22 @@ def conversation_facts(server) -> dict | None:
     return facts
 
 
+def chat_template_facts(adapter, model=None) -> dict | None:
+    """``CHAT_TEMPLATE_ENV``'s value for an adapter whose port renders the chat
+    template's switches (``GlmChatAdapter``): whether the model always reasons,
+    the ``chat_template_kwargs`` keys its template reads, its
+    ``reasoning_effort`` levels, least first, and ``max_items``, the served
+    ``model``'s cap on what a chat lists (`ChatLimits`). ``None`` for any
+    other adapter."""
+    from mstar.api_server.openai.adapters import ChatLimits, GlmChatAdapter
+    from mstar.model.multimodal import GLM_TEMPLATE_KWARGS
+
+    if not isinstance(adapter, GlmChatAdapter):
+        return None
+    return {"always_thinks": adapter.always_thinks, "template_kwargs": list(GLM_TEMPLATE_KWARGS),
+            "reasoning_efforts": list(adapter.reasoning_efforts), "max_items": ChatLimits.of(model).max_items}
+
+
 def realtime_facts(server, adapter, directory: str) -> dict | None:
     """``REALTIME_ENV``'s value for a model with a ``/v1/realtime`` surface.
     ``conversation`` is ``conversation_facts``'. For a realtime transcription
@@ -386,7 +413,7 @@ def launch_rust_server(binary: str, model_name: str, port: int,
                        sample_rate: int | None = None, served_models=None,
                        transcription: dict | None = None, openpi: dict | None = None,
                        ws_max_bytes: int | None = None, client_streams=(),
-                       realtime: dict | None = None) -> subprocess.Popen:
+                       realtime: dict | None = None, chat_template: dict | None = None) -> subprocess.Popen:
     """``timeout_s`` is ``--timeout`` and ``sample_rate`` the model's audio output rate
     (``get_output_sample_rate``); ``None`` leaves the frontend's own default.
     ``served_models`` is the API server's ``ServedModels``, whose LoRA adapters a
@@ -394,7 +421,8 @@ def launch_rust_server(binary: str, model_name: str, port: int,
     ``transcription`` is ``transcription_facts``' for the served model, ``openpi``
     ``openpi_facts``' for its policy, ``ws_max_bytes`` the config's WebSocket
     message limit, ``client_streams`` the model's (``APIServer.client_streams``), and
-    ``realtime`` ``realtime_facts``' for its realtime surface."""
+    ``realtime`` ``realtime_facts``' for its realtime surface, and
+    ``chat_template`` ``chat_template_facts``' for its chat adapter."""
     # The key goes through the environment, not argv, which any local user
     # can read from the process list. ``api_key`` is the resolved setting, so
     # an inherited MSTAR_API_KEY must not override it.
@@ -424,6 +452,9 @@ def launch_rust_server(binary: str, model_name: str, port: int,
     env.pop(REALTIME_ENV, None)
     if realtime is not None:
         env[REALTIME_ENV] = json.dumps(realtime)
+    env.pop(CHAT_TEMPLATE_ENV, None)
+    if chat_template is not None:
+        env[CHAT_TEMPLATE_ENV] = json.dumps(chat_template)
     env.pop(LIBSNDFILE_ENV, None)
     if (libsndfile := soundfile_library()) is not None:
         env[LIBSNDFILE_ENV] = libsndfile
@@ -476,6 +507,8 @@ class RustFrontendBridge:
         self.running = True
         # sub -> its submission's key, until its relay ends.
         self._keys: dict[int, str] = {}
+        # sub -> active server-level fan-out task (e.g. whole-table TLP requests).
+        self._fanout_tasks: dict[int, asyncio.Task] = {}
         # set by _serve; the API server's message thread schedules relay() on it
         self.loop: asyncio.AbstractEventLoop | None = None
         # a transcription upload's WindowPlanner, by the frontend's plan id, until it closes
@@ -522,9 +555,131 @@ class RustFrontendBridge:
             "modalities": [c.modality for c in chunks],
             "payloads": [bytes(c.data) for c in chunks],
             "metadatas": [c.metadata for c in chunks],
+            "token_counts": [c.num_tokens for c in chunks],
+            # only a request's first text chunk carries its prompt's count: most passes have none
+            **({"prompt_counts": [c.prompt_tokens for c in chunks]}
+               if any(c.prompt_tokens is not None for c in chunks) else {}),
         })
 
     # -- request lifecycle ---------------------------------------------------
+
+    @staticmethod
+    def _fanout_sub_id(rid: str, nonce: str, tag: str) -> str:
+        """Derive a sub-request id tied to the client's ``rid`` within ``MAX_REQUEST_ID_LEN``."""
+        from mstar.api_server.entrypoint import MAX_REQUEST_ID_LEN
+
+        suffix = f":{nonce}:{tag}"
+        return f"{rid[: MAX_REQUEST_ID_LEN - len(suffix)]}{suffix}"
+
+    async def _run_fanout(self, rid: str, sub: int | None, msg: dict) -> None:
+        """Execute a model-planned request fan-out through the engine and emit one gathered reply."""
+        model = self.server.model
+        text = msg.get("text")
+        input_modalities = list(msg.get("input_modalities") or [])
+        output_modalities = list(msg.get("output_modalities") or ["text"])
+        model_kwargs = dict(msg.get("model_kwargs") or {})
+        inflight: set[str] = set()
+        nonce = uuid.uuid4().hex[:8]
+        try:
+            plan = await asyncio.to_thread(
+                model.plan_request_fanout, text, input_modalities, output_modalities, model_kwargs,
+            )
+            if plan is None:
+                self._submit_single(msg)
+                return
+
+            warmup_replies: list[bytes] = []
+            if plan.warmup:
+                warmup_buf: list[bytes | None] = [None] * len(plan.warmup)
+
+                async def _run_warmup(w_idx: int, w_req: dict) -> None:
+                    w_rid = self._fanout_sub_id(rid, nonce, f"w{w_idx}")
+                    self.server.submit_request(
+                        streaming=False,
+                        request_id=w_rid,
+                        **w_req,
+                    )
+                    inflight.add(w_rid)
+                    w_chunks = await self.server.collect_results(w_rid)
+                    inflight.discard(w_rid)
+                    warmup_buf[w_idx] = b"".join(bytes(c.data) for c in w_chunks if c.modality != "usage")
+
+                async with asyncio.TaskGroup() as tg:
+                    for w_idx, w_req in enumerate(plan.warmup):
+                        tg.create_task(_run_warmup(w_idx, w_req))
+                warmup_replies = [r if r is not None else b"" for r in warmup_buf]
+
+            items = plan.build_items(warmup_replies) if plan.build_items is not None else plan.items
+            results: list[bytes | None] = [None] * len(items)
+
+            async def _run_item(idx: int, item: dict) -> None:
+                item_rid = self._fanout_sub_id(rid, nonce, f"r{idx}")
+                self.server.submit_request(
+                    streaming=False,
+                    request_id=item_rid,
+                    **item,
+                )
+                inflight.add(item_rid)
+                chunks = await self.server.collect_results(item_rid)
+                inflight.discard(item_rid)
+                results[idx] = b"".join(bytes(c.data) for c in chunks if c.modality == "text")
+
+            share = fanout_share(self.server).join()
+            pending: set[asyncio.Task[None]] = set()
+            next_idx = 0
+            try:
+                while next_idx < len(items) or pending:
+                    limit = share.per_request()
+                    while next_idx < len(items) and len(pending) < limit:
+                        idx = next_idx
+                        next_idx += 1
+                        pending.add(asyncio.create_task(_run_item(idx, items[idx])))
+                    done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                    for task in done:
+                        task.result()
+            finally:
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
+                share.leave()
+
+            payload = plan.gather([r if r is not None else b"" for r in results])
+            self._send({
+                "t": "chunk", "rid": rid, "sub": sub, "modality": "text",
+                "data": payload, "metadata": {}, "num_tokens": len(results), "prompt_tokens": None,
+            })
+            self._send({"t": "done", "rid": rid, "sub": sub})
+        except asyncio.CancelledError:
+            raise
+        except ExceptionGroup as eg:
+            first = eg.exceptions[0]
+            self._handle_fanout_error(rid, sub, first)
+        except Exception as e:  # noqa: BLE001 — one bad request must not kill the loop
+            self._handle_fanout_error(rid, sub, e)
+        finally:
+            for sub_rid in list(inflight):
+                self.server.abort_request(sub_rid)
+            if sub is not None:
+                self._fanout_tasks.pop(sub, None)
+
+    def _handle_fanout_error(self, rid: str, sub: int | None, exc: BaseException) -> None:
+        if isinstance(exc, ValueError):
+            logger.info("submit %s refused: %s", rid, exc)
+            self._refuse(rid, sub, scrub_paths(str(exc)), 400)
+            return
+        status = getattr(exc, "status_code", None)
+        if isinstance(status, int):
+            detail = str(getattr(exc, "detail", exc))
+            if 400 <= status < 500:
+                logger.warning("submit %s refused (%d): %s", rid, status, detail)
+                self._refuse(rid, sub, detail, status)
+            else:
+                logger.warning("request %s failed (%d): %s", rid, status, detail)
+                self._err(rid, sub, detail)
+            return
+        detail, _ = client_error_text(exc, f"request {rid} failed", log=logger, type_name=False)
+        self._err(rid, sub, detail)
 
     def _submit(self, msg: dict) -> None:
         rid, sub = msg["rid"], msg.get("sub")
@@ -534,6 +689,18 @@ class RustFrontendBridge:
             self._refuse(rid, sub, "pre-tokenized ingest is not supported by this "
                                    "backend (unset MSTAR_TOKENIZER)", 500)
             return
+        model = getattr(self.server, "model", None)
+        needs_fanout = getattr(model, "needs_request_fanout", None)
+        mk = msg.get("model_kwargs") or {}
+        if callable(needs_fanout) and needs_fanout(mk):
+            task = asyncio.get_running_loop().create_task(self._run_fanout(rid, sub, msg))
+            if sub is not None:
+                self._fanout_tasks[sub] = task
+            return
+        self._submit_single(msg)
+
+    def _submit_single(self, msg: dict) -> None:
+        rid, sub = msg["rid"], msg.get("sub")
         try:
             parts = msg.get("prompt_parts")
             self.server.submit_request(
@@ -562,8 +729,7 @@ class RustFrontendBridge:
         except Exception as e:  # noqa: BLE001 — one bad request must not kill the loop
             status = getattr(e, "status_code", None)
             if isinstance(status, int):
-                # An HTTPException (not imported: this bridge runs without
-                # fastapi), e.g. the 409 for a rid still in flight.
+                # An APIError, e.g. the 409 for a rid still in flight.
                 detail = getattr(e, "detail", e)
                 logger.warning("submit %s refused (%d): %s", rid, status, detail)
                 self._refuse(rid, sub, str(detail), status)
@@ -588,6 +754,7 @@ class RustFrontendBridge:
                 self._send({
                     "t": "chunk", "rid": rid, "sub": sub, "modality": chunk.modality,
                     "data": bytes(chunk.data), "metadata": chunk.metadata,
+                    "num_tokens": chunk.num_tokens, "prompt_tokens": chunk.prompt_tokens,
                 })
             self._send({"t": "done", "rid": rid, "sub": sub})
         except Exception as e:  # noqa: BLE001 — includes the per-request timeout
@@ -605,10 +772,17 @@ class RustFrontendBridge:
 
     def _abort(self, msg: dict) -> None:
         """The frontend dropped submission ``sub``; a newer one under its rid
-        (the client's retry) may already be running and is left alone."""
+        (the client's retry) may already be running and is left alone. With
+        ``outcome: "success"`` the frontend ended a reply the client has whole
+        (at a stop string), which the metrics count as served."""
         sub = msg.get("sub")
+        if sub is not None and (task := self._fanout_tasks.pop(sub, None)) is not None:
+            task.cancel()
+            return
         if sub is None:
             self.server.abort_request(msg["rid"])
+        elif msg.get("outcome") == "success":
+            self.server.abort_submission(self._keys.pop(sub, None), outcome="success")
         else:
             self.server.abort_submission(self._keys.pop(sub, None))
 
@@ -659,7 +833,7 @@ class RustFrontendBridge:
 
         async def answer() -> None:
             try:
-                from mstar.api_server.openai.serving_speech import list_voices
+                from mstar.api_server.openai.voices import list_voices
 
                 voices = await asyncio.to_thread(list_voices, self.server)
                 if voices is not None:
@@ -754,6 +928,29 @@ class RustFrontendBridge:
 
         self.loop.create_task(run())
 
+    def _count_tokens(self, msg: dict) -> None:
+        """``/v1/messages/count_tokens``: the tokens the model renders the
+        submission's prompt to, counted as ``token_counting.prompt_tokens``
+        does on its counting threads, or answered with ``exception_status_text``."""
+        from mstar.api_server.openai import token_counting
+
+        reply = {"t": "count_tokens", "rid": msg.get("rid"), "sub": msg.get("sub"), "data": b"", "metadata": {}}
+
+        async def run() -> None:
+            try:
+                parts = msg.get("prompt_parts")
+                n = await token_counting.on_counting_threads(
+                    token_counting.prompt_tokens, self.server.model, msg.get("text"),
+                    list(msg.get("input_modalities") or []), list(msg.get("output_modalities") or ["text"]),
+                    [PromptPart(**p) for p in parts] if parts else None, dict(msg.get("model_kwargs") or {}))
+                reply["metadata"] = {"input_tokens": n}
+            except Exception as exc:  # noqa: BLE001 — the call fails, the bridge goes on
+                status, text = exception_status_text(exc, "/v1/messages/count_tokens", log=logger)
+                reply["metadata"] = {"error": {"status": status, "message": text}}
+            self._send(reply)
+
+        self.loop.create_task(run())
+
     def _end_of_turn(self, msg: dict) -> None:
         """``semantic_vad``'s end-of-turn probability of a turn's last audio
         (float32), by this side's Smart Turn: its int8 model moves by tenths
@@ -784,10 +981,9 @@ class RustFrontendBridge:
 
     def _windows(self, msg: dict) -> None:
         """One operation on a transcription upload's ``WindowPlanner``, off this
-        loop since it decodes and writes. A failure is answered as the Python
-        route answers it: its status and message (an ``HTTPException``'s, or
-        ``client_error_text``'s), and the exception's type for a stream's
-        ``transcription failed (<type>)``."""
+        loop since it decodes and writes. A failure is answered with its status
+        and message (an ``APIError``'s, or ``client_error_text``'s), and the
+        exception's type for a stream's ``transcription failed (<type>)``."""
         try:
             op = WindowOp(msg.get("op"))
         except ValueError:
@@ -796,10 +992,8 @@ class RustFrontendBridge:
         reply = {"t": "windows", "rid": msg.get("rid"), "sub": msg.get("sub"), "data": b"", "metadata": {}}
 
         async def run() -> None:
-            from fastapi import HTTPException
-
-            from mstar.api_server import media_io
-            from mstar.api_server.openai import serving_transcriptions as st
+            from mstar.api_server.errors import APIError
+            from mstar.api_server.openai import audio_windows as aw
 
             if op is WindowOp.CLOSE:
                 planner = self._planners.pop(plan, None)
@@ -817,12 +1011,12 @@ class RustFrontendBridge:
                     if not self._in_uploads(path):
                         raise RuntimeError(f"upload {path} is outside the upload directory")
                     planner = await asyncio.to_thread(
-                        st.WindowPlanner, str(path), msg["max_seconds"], Path(self.server.upload_dir),
+                        aw.WindowPlanner, str(path), msg["max_seconds"], Path(self.server.upload_dir),
                         balanced=bool(msg["balanced"]), search_seconds=msg["search_seconds"],
                         frame_seconds=msg["frame_seconds"], whole_seconds=msg["whole_seconds"],
                     )
                     self._planners[plan] = planner
-                    windows = await self._prepare(planner, plan, st, media_io)
+                    windows = await self._prepare(planner, plan)
                 else:
                     planner = self._planners[plan]
                     if op is WindowOp.FIXED:
@@ -836,44 +1030,30 @@ class RustFrontendBridge:
                     "windows": [{"path": w.path, "offset": w.offset, "duration": w.duration} for w in windows],
                 }
             except Exception as exc:  # noqa: BLE001 — the request fails, the bridge goes on
-                status, detail = getattr(exc, "status_code", None), getattr(exc, "detail", None)
-                if isinstance(status, int) and detail is not None:
-                    message = str(detail)
+                is_http = isinstance(exc, APIError)
+                if is_http:
+                    status, message = exc.status_code, str(exc.detail)
                 else:
                     message, _ = client_error_text(
                         exc, "/v1/audio/transcriptions request failed", log=logger, type_name=False)
-                    if not isinstance(status, int):
-                        status = 400 if isinstance(exc, (ValueError, TypeError)) else 500
+                    status = 400 if isinstance(exc, (ValueError, TypeError)) else 500
                 reply["metadata"] = {"error": {
                     "status": status, "message": message,
-                    "http": isinstance(exc, HTTPException), "type": type(exc).__name__,
+                    "http": is_http, "type": type(exc).__name__,
                 }}
             self._send(reply)
 
         self.loop.create_task(run())
 
-    async def _prepare(self, planner, plan, st, media_io) -> list:
-        """``create_transcription``'s checks on a new upload: past the cap by its
-        header, then decoded when it will be windowed; a refusal deletes it."""
-        from fastapi import HTTPException
+    async def _prepare(self, planner, plan) -> list:
+        """``transcription_driver.check_planned`` on a new upload; a refusal
+        forgets the plan, whose files it deleted."""
+        from mstar.api_server.openai import transcription_driver
 
-        def refuse(status: int, detail: str):
-            self._planners.pop(plan, None)
-            planner.cleanup()
-            return HTTPException(status_code=status, detail=detail)
-
-        if planner.duration is not None and planner.duration > st.MAX_DURATION_SECONDS:
-            raise refuse(413, f"audio is {planner.duration:.0f} s; the limit is {st.MAX_DURATION_SECONDS} s")
         try:
-            if planner.decodes:
-                await asyncio.to_thread(planner.prepare)
-        except media_io.AudioTooLongError:
-            raise refuse(413, f"audio is longer than the {st.MAX_DURATION_SECONDS} s limit") from None
-        except ValueError as exc:
-            raise refuse(400, str(exc)) from None
+            await transcription_driver.check_planned(planner)
         except BaseException:
             self._planners.pop(plan, None)
-            planner.cleanup()
             raise
         return []
 
@@ -899,6 +1079,8 @@ class RustFrontendBridge:
             self._live(msg)
         elif t == "lora":
             self._lora(msg)
+        elif t == "count_tokens":
+            self._count_tokens(msg)
         elif t == "end_of_turn":
             self._end_of_turn(msg)
         else:
@@ -938,12 +1120,11 @@ class RustFrontendBridge:
                                      msg.get("t"))
 
     def run(self, frontend: subprocess.Popen | None = None) -> None:
-        """Blocking serve loop (the ``uvicorn.run`` replacement). The first
-        SIGINT or SIGTERM goes on to ``frontend`` (mstar-server), and the loop
-        keeps relaying tokens while it drains its in-flight requests, as
-        uvicorn does on a graceful shutdown; its exit then stops the loop
-        (``_stop_with`` in ``entrypoint.py``). A second signal, or one with no
-        frontend running, stops the loop at once."""
+        """Blocking serve loop. The first SIGINT or SIGTERM goes on to
+        ``frontend`` (mstar-server), and the loop keeps relaying tokens while
+        it drains its in-flight requests on a graceful shutdown; its exit then
+        stops the loop (``_stop_with`` in ``entrypoint.py``). A second signal,
+        or one with no frontend running, stops the loop at once."""
         # with the message thread: tokens pass from it to this loop. The Rust
         # process is already running, so it keeps the process mask. Test doubles
         # stand in for the server without the pin.

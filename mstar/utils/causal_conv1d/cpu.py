@@ -61,28 +61,35 @@ def causal_conv1d_update(
     conv_state_indices: torch.Tensor | None = None,
     null_block_id: int = 0,
     out: torch.Tensor | None = None,
+    update_state: bool = True,
     **unused,
 ) -> torch.Tensor:
-    """One token a row, ``x`` ``[batch, dim]``: each row's slot window shifted by its token, in
-    place; a row on ``null_block_id`` is left as found. Written into ``out``, or ``x``."""
+    """``x`` ``[batch, dim]``, one token a row, or ``[batch, dim, seqlen]``: each row's slot window
+    shifted by its tokens in place, or left as it was with ``update_state=False``; a row on
+    ``null_block_id`` is left as found. Written into ``out``, or ``x``."""
     assert unused.get("query_start_loc") is None and unused.get("num_accepted_tokens") is None, (
-        "the CPU conv update takes one token a row"
+        "the CPU conv update takes no varlen rows and no accepted counts"
     )
-    assert x.dim() == 2, "the CPU conv update takes x [batch, dim]"
+    assert x.dim() in (2, 3), "the CPU conv update takes x [batch, dim] or [batch, dim, seqlen]"
     if isinstance(activation, bool):
         activation = "silu" if activation else None
+    one = x.dim() == 2
     dtype = x.dtype
     x = x.to(conv_state.dtype)
     if out is None:
         out = x
+    xs, outs = (x[..., None], out[..., None]) if one else (x, out)
+    taps, tokens = conv_state.shape[-1], xs.shape[-1]
     for row in range(x.shape[0]):
         slot = row if conv_state_indices is None else int(conv_state_indices[row])
         if conv_state_indices is not None and slot == null_block_id:
             continue
-        seq = torch.cat([conv_state[slot], x[row, :, None]], dim=1)
-        y = (seq.float() * weight.float()).sum(-1)
-        if bias is not None:
-            y = y + bias.float()
-        out[row] = _activate(y, activation).to(out.dtype)
-        conv_state[slot] = seq[:, 1:]
+        seq = torch.cat([conv_state[slot], xs[row]], dim=1)
+        for t in range(tokens):
+            y = (seq[:, t:t + taps + 1].float() * weight.float()).sum(-1)
+            if bias is not None:
+                y = y + bias.float()
+            outs[row, :, t] = _activate(y, activation).to(out.dtype)
+        if update_state:
+            conv_state[slot] = seq[:, seq.shape[1] - taps:]
     return out.to(dtype)

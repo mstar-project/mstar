@@ -1,0 +1,27 @@
+# rust-interop's tests, beside mstar itself (installed without its dependencies).
+# torch and triton: the arena test imports the tensor-transport stack, which reaches
+# mstar.utils.sampling (triton at module level); torchaudio: load_speech_file resamples
+# with it, which the transcription parity cases reach on their 44.1 kHz upload.
+-r torch.in
+triton==3.6.0
+pytest
+msgpack
+numpy
+# the runtime tests reach mstar.model.base, which imports it
+pyyaml
+# the frontend's /metrics test renders a real registry
+prometheus-client
+# openai/protocol.py and rust_frontend.py's error URL
+pydantic
+# its wheel bundles libsndfile: the voice-clip checks and the compressed-speech checks,
+# which skip without it
+soundfile
+# the WebSocket tests and realtime's turn detection
+websockets
+aiohttp
+onnxruntime
+# the realtime suite's stand-in tokenizer, which needs the 0.x API; the lock holds it to
+# the version transformers takes in CPU Core
+tokenizers
+# for its bundled ONNX file (it needs only packaging and torch besides)
+silero-vad

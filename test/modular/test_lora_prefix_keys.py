@@ -75,7 +75,7 @@ class _Model(StubModel):
     def kv_labels(self):
         return {"kv": {"main": KVLabel(keys=PrefixKeys(TENSOR, (WALK,)))}}
 
-    def get_node_resources(self):
+    def node_specs(self):
         return [KVSpec(resource_key="kv", nodes={NODE}, config=PagedKVConfig(
             num_layers=1, num_kv_heads=1, head_dim=8, max_seq_len=4096, max_num_pages=64, page_size=128,
         )), _lora_spec(), *self.extra_specs]
