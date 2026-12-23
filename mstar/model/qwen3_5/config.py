@@ -23,7 +23,7 @@ SAMPLER = keys.SAMPLER
 # whether a step's tokens split over the LLM's SP ranks
 LLM_SHARD = "llm_shard"
 # the ViT tower's tokens and its cacheless attention over them, on the `vision_encoder` node
-VISION_TOKENS = "vision_tokens"
+VISION_TOKENS = keys.VISION_TOKENS
 VISION_ATTN = keys.VISION_ATTN
 # the GDN state's conv update, with no spec of its own: the `LinearAttnSpec` under `LINEAR_ATTN` runs both kernels
 CONV = "gdn_conv"

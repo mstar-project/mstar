@@ -35,7 +35,7 @@ from mstar.engine.resources import StepContext  # noqa: E402
 from mstar.engine.resources.attn.flashinfer_mla import flashinfer_mla_supports  # noqa: E402
 from mstar.engine.resources.dsa.config import INDEX_PLANES  # noqa: E402
 from mstar.engine.resources.dsa.manager import DSAManager  # noqa: E402
-from mstar.engine.resources.dsa.prefill import EAGER_PREFILL_KEY, PREFILL_CHUNK_TOKENS  # noqa: E402
+from mstar.engine.resources.dsa.prefill import PREFILL_CHUNK_TOKENS  # noqa: E402
 from mstar.engine.state import sample  # noqa: E402
 from mstar.engine.state.analysis import state_declaration_problems  # noqa: E402
 from mstar.model.glm52.components.attention import Glm52MLAAttention  # noqa: E402
@@ -186,8 +186,7 @@ def test_reduced_variant_grows_trunk_for_mtp():
 
 def test_long_context_offers_its_captures_which_the_dsa_resource_can_take():
     """Long context offers the decode and prefill captures the short context does: the DSA resource keeps the index
-    keys on the latents' pages and plans a captured step into its slot's buffers, so it answers that it can capture.
-    A prefill step past its prompt's first chunk takes a key no capture has (`prefill_capture_key`)."""
+    keys on the latents' pages and plans a captured step into its slot's buffers, so it answers that it can capture."""
     cfg = _longctx_reduced_cfg(topk=4)
     sub = Glm52LLMSubmodule(language_model=_build_absorbed_model(cfg, seed=0), config=cfg)
     walks = {config.capture_graph_walk for config in sub.get_accelerator_graph_configs(torch.device("cpu"))}
@@ -507,9 +506,7 @@ def test_a_prefill_past_topk_equals_its_chunks_and_a_decode_of_its_tail():
 
 
 def test_long_context_chunks_a_long_prompt_and_runs_its_later_chunks_eager():
-    """A long prompt prefills in chunks of the most rows one sparse plan takes. A captured prefill selects within its
-    bucket's rows, so a step with a row past its prompt's first chunk takes a capture key no capture has, read from
-    where the engine says each row's chunk starts."""
+    """One later chunk anywhere in the batch rules out replay without changing the model's capture key."""
     cfg = _longctx_reduced_cfg(topk=4)
     (policy,) = Glm52Model(model_path_hf="", dsa_long_context=True).get_chunking_policies()["LLM"]
     assert policy.chunkable and policy.walks == ("prefill",) and policy.max_batch_tokens == PREFILL_CHUNK_TOKENS
@@ -517,15 +514,21 @@ def test_long_context_chunks_a_long_prompt_and_runs_its_later_chunks_eager():
     sub = Glm52LLMSubmodule(language_model=_build_absorbed_model(cfg, seed=0), config=cfg)
     first, later = (EMPTY_INPUT_METADATA._replace(chunk_start=start) for start in (0, 8))
     assert sub.cg_key_info("prefill", {7: None}, {7: first}) is None
-    assert sub.cg_key_info("prefill", {7: None, 8: None}, {7: later, 8: first}) == EAGER_PREFILL_KEY
+    assert sub.cg_key_info("prefill", {7: None, 8: None}, {7: later, 8: first}) is None
     assert sub.cg_key_info("decode", {7: None}, {7: later}) is None
 
-    # the step declare_step stamps reads each row's own chunk start, and must name the capture the engine leased
-    def declared(walk, *starts):
+    resources, _ = build_cpu_resources(cfg)
+    dsa = resources[INDEX_KEYS]
+
+    def can_replay(walk, *starts):
         inputs = [ARNodeInputs(input_ids=torch.tensor([1]), input_seq_len=1, chunk_start=s, chunk_total=s + 9)
                   for s in starts]
-        return sub.declare_step(walk, [f"r{n}" for n in range(len(starts))], inputs).cg_key_info
+        assert sub.declare_step(walk, [f"r{n}" for n in range(len(starts))], inputs).cg_key_info is None
+        return dsa.can_replay_step(walk, inputs)
 
-    assert declared("prefill", 0, 0) is None
-    assert declared("prefill", 8, 0) == declared("prefill", 0, 8) == EAGER_PREFILL_KEY
-    assert declared("decode", 8) is None
+    assert can_replay("prefill", 0, 0)
+    assert not can_replay("prefill", 8, 0)
+    assert not can_replay("prefill", 0, 8)
+    assert can_replay("decode", 8)
+    assert dsa.can_replay_step("decode", None)
+    assert not dsa.can_replay_step("prefill", None)

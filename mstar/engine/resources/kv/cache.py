@@ -11,6 +11,7 @@ import triton
 import triton.language as tl
 
 from mstar.engine.resources.kv.config import KVLayout, PagedKVConfig
+from mstar.engine.resources.kv.format import KVFormat, PlainKV
 
 if TYPE_CHECKING:
     from mstar.engine.resources.context_parallel import ContextParallel
@@ -170,21 +171,23 @@ class KVCache:
         self,
         cfg: PagedKVConfig,
         device: torch.device,
-        dtype=torch.bfloat16,
+        *,
+        format: KVFormat = PlainKV(torch.bfloat16),
         placement: "ContextParallel | None" = None,
     ):
         self.config = cfg
+        self.format = format
         self.placement = placement
         slots = self.page_slots
         # layer -> its view; set only when the pool has groups of two page sizes
         self._layers: list[torch.Tensor] | None = None
         if len(cfg.groups) > 1:
-            self._allocate_groups(cfg, device, dtype)
+            self._allocate_groups(cfg, device, self.format.stored_dtype)
         elif cfg.layout == KVLayout.NHD:
             self.tensor = torch.zeros(
                 cfg.num_layers, cfg.max_num_pages, 2,
                 slots, cfg.num_kv_heads, cfg.head_dim,
-                dtype=dtype, device=device,
+                dtype=self.format.stored_dtype, device=device,
             ).contiguous()
         elif cfg.layout == KVLayout.MLA:
             # [layer, page, token, ckv | kpe]; the attention kernel takes the two
@@ -192,7 +195,7 @@ class KVCache:
             # kernel params, only the last dim must be contiguous)
             self.tensor = torch.zeros(
                 cfg.num_layers, cfg.max_num_pages, slots, cfg.latent_dim,
-                dtype=dtype, device=device,
+                dtype=self.format.stored_dtype, device=device,
             ).contiguous()
         else:
             raise NotImplementedError(
@@ -204,7 +207,7 @@ class KVCache:
         self.aux = {
             name: torch.zeros(
                 planes.num_layers, cfg.max_num_pages, cfg.tokens_per_page, planes.width,
-                dtype=dtype, device=device,
+                dtype=self.format.stored_dtype, device=device,
             )
             for name, planes in cfg.aux_planes.items()
         }
