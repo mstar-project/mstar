@@ -112,7 +112,10 @@ def _attention(pos_key="rope", cls=Attention, **kwargs):
 
 
 def _parallel(pos_key="rope", **kwargs):
-    return _attention(pos_key, ParallelAttention, comm_group=CommGroup.trivial(), **kwargs)
+    layer = _attention(pos_key, ParallelAttention, comm_group=CommGroup.trivial(), **kwargs)
+    for param in layer.parameters():
+        nn.init.normal_(param)
+    return layer
 
 
 @pytest.mark.parametrize("build", [_attention, _parallel], ids=["Attention", "ParallelAttention"])
@@ -155,6 +158,58 @@ class TestAttentionPaths:
         layer(torch.randn(TOKENS, HIDDEN))
         layer._apply_rope.assert_called_once()
         assert isinstance(layer.attend, AttentionCallable) and attn.runs == [None]
+
+    def test_compiled_state_path_compiles_only_around_step_and_add_read(self, build, dynamo_counts):
+        layer = build(layer=2)
+        h = _kv_handle(Positions(rope=Rope()))
+        # Pure helper avoids PositionManager state mutation inside compiled graph guards.
+        h.positions.apply_qk = lambda q, k, **kwargs: (q + 1, k)
+        layer.bind_state({"kv": h})
+        step = SubmoduleStep(segments=[Segment(1, "main", TOKENS)], state={"kv": ArrayStep()})
+        step.set_ctx(SimpleNamespace(replays=False, slot_lease=None, capture=False, padded_request_ids=(1,)))
+
+        @torch.compiler.disable
+        def _next_step():
+            if h._open:
+                h.end_step(step)
+            h.begin_step(step)
+
+        def run(x):
+            _next_step()
+            return layer(x)
+
+        counts = dynamo_counts(run, torch.randn(TOKENS, HIDDEN))
+        assert counts.compiles <= 4, (
+            f"expected <= 4 compiled frames around _next_step and add_read, got {counts.compiles}"
+        )
+
+    def test_compiled_consolidated_qkv_inplace_rope_matches_eager(self, build):
+        torch.manual_seed(0)
+        layer = build(layer=2, qk_norm=False).eval()
+        if hasattr(layer, "consolidate_qkv_weight"):
+            layer.consolidate_qkv_weight()
+        h = _kv_handle(Positions(rope=Rope()))
+        # In-place mutation on aliased Q/K views checks Inductor assert_size_stride safety.
+        h.positions.apply_qk = lambda q, k, **kwargs: (q.mul_(2.0), k.mul_(2.0))
+        layer.bind_state({"kv": h})
+        x = torch.randn(TOKENS, HIDDEN)
+
+        with torch.no_grad():
+            _begin(h)
+            eager_out = layer(x).clone()
+            h.end_step(h._step)
+            assert torch.isfinite(eager_out).all()
+
+            torch._dynamo.reset()
+            try:
+                compiled = torch.compile(layer, backend="inductor", dynamic=False)
+                _begin(h)
+                compiled_out = compiled(x)
+                h.end_step(h._step)
+            finally:
+                torch._dynamo.reset()
+
+        torch.testing.assert_close(compiled_out, eager_out)
 
 
 class _StubLinear:

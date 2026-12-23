@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import pytest
 
+from mstar.model.base import Model
+from mstar.model.cosmos3.cosmos3_model import DIT_NODE, Cosmos3Model
 from mstar.model.cosmos3.sessions import SessionStore
 
 
@@ -82,3 +84,23 @@ def test_end_forgets_the_session():
     store.end("w")
     assert "w" not in store and store.live("w") is None and len(store) == 0
     store.end("w")                            # idempotent
+
+
+def test_base_model_session_affinity_returns_none():
+    assert Model.session_affinity(None, {"session_id": "s"}) is None
+
+
+@pytest.mark.parametrize(("model_kwargs", "expected"), [
+    ({"window_mode": "chained", "session_id": "s"}, (DIT_NODE, "s")),
+    ({"window_mode": "kv", "session_id": "s", "resume_session": True}, (DIT_NODE, "s")),
+    ({"stream_video": True, "session_id": "s"}, (DIT_NODE, "s")),
+    ({"window_mode": "chained", "session_id": ""}, None),
+    ({"window_mode": "chained", "session_id": 123}, None),
+    ({"session_id": "s"}, None),
+    ({"window_mode": "chained"}, None),
+], ids=["chained", "kv_resume", "streamed", "empty_session", "non_string_session", "not_windowed", "no_session"])
+def test_cosmos3_names_its_dit_for_a_windowed_request_s_session(model_kwargs, expected):
+    """Only a windowed request reads or writes the DiT's session store, so only it routes
+    by session on cosmos3_edge_dp2; an image or a clip that names a session_id routes freely."""
+    model = object.__new__(Cosmos3Model)
+    assert model.session_affinity(model_kwargs) == expected
