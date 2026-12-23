@@ -9,7 +9,8 @@ contract a key array's handle calls the first two, and the latent array's ``Sele
 third.
 """
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING
 
 import torch
 
@@ -20,6 +21,9 @@ from mstar.engine.resources.dsa.config import INDEX_PLANES, DSAConfig, DSASpec, 
 from mstar.engine.resources.dsa.paged import DSAContext, attn_lens
 from mstar.engine.resources.step import BucketKey, StepContext
 from mstar.utils.h2d import PinnedStager
+
+if TYPE_CHECKING:
+    from mstar.model.submodule_base import NodeInputs
 
 _MAIN = "main"
 
@@ -191,6 +195,13 @@ class DSAManager(Resource):
         self._workspaces.seal()
 
     # -- the step ----------------------------------------------------------------------------
+
+    def can_replay_step(self, graph_walk: str, inputs: Sequence["NodeInputs"] | None) -> bool:
+        # A captured prefill scores only the bucket's keys. A later chunk or a row
+        # past a cached prefix also needs keys from before this step.
+        if graph_walk != "prefill":
+            return True
+        return inputs is not None and all(row.chunk_start == 0 for row in inputs)
 
     def plan(self, step: DSAStep, ctx: StepContext) -> dict[str, DSAContext]:
         """Each label's rows from the KV plan (``ctx.plan_results``), the plan the layers read

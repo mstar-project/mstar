@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from mstar.engine.resources.attn.workspace import WorkspacePool
     from mstar.engine.resources.context_parallel import ContextParallel
     from mstar.engine.resources.kv.transfer import TransferEngineInfo
+    from mstar.model.submodule_base import NodeInputs
 
 
 @dataclass(frozen=True)
@@ -289,6 +290,16 @@ class Resource(ResidentHooks, ABC):
         the resource's configuration alone, never per-rank state, so every rank refuses the same buckets.
         ``spec`` is None when the caller asks about the step alone."""
         return self.can_capture()
+
+    def can_replay_step(self, graph_walk: str, inputs: Sequence[NodeInputs] | None) -> bool:
+        """Whether this step can replay a whole-forward capture, before bucket selection.
+
+        Unlike `can_capture_step`, this sees the real, unpadded rows. Before input preparation
+        the plan thread passes None. Return False then to defer the decision until the inputs
+        are ready. A refusal on prepared inputs runs the step eagerly. Use only facts shared
+        by all ranks.
+        """
+        return True
 
     @property
     def deferred_bytes(self) -> int:
