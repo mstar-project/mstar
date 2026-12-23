@@ -36,7 +36,7 @@ For long requests, set `--timeout` high enough to cover both prompt processing a
 
 The commands below install the `qwen3` extra and [tml-fa4](/installation#tml-fa4) for Blackwell (B200, B300). On Hopper (H100, H200), change `[qwen3]` to `[qwen3,humming]` in the first command and skip the tml-fa4 install. M* refuses other GPUs before loading the weights.
 
-Both GPU families need the CUDA toolkit's `nvcc`. M* looks for it through `CUDA_HOME`, `PATH` or `/usr/local/cuda`; without `nvcc`, the server stops at model load with an error naming it. At first load, M* compiles vLLM's `conv_mix` kernel, which fuses each layer's short convolution with the next attention residual. The build takes about a minute. Later starts reuse the torch extensions cache (`TORCH_EXTENSIONS_DIR`, by default `~/.cache/torch_extensions`).
+Both GPU families need the CUDA toolkit's `nvcc`. M* looks for it through `CUDA_HOME`, `PATH` or `/usr/local/cuda`; without `nvcc`, the server stops at model load with an error naming it. At first load, M* compiles vLLM's `conv_mix` kernel, which fuses each layer's short convolution with the next attention residual. The build takes about a minute. Later starts reuse the torch extensions cache (`TORCH_EXTENSIONS_DIR`, by default `~/.cache/torch_extensions`). FlashInfer compiles its own kernels at the first start, which takes longer. On a B300 machine with 32 CPU cores, the first start took 19 minutes with nothing cached, and the next one 7. Keep [the caches](/cold-start#compile-cache) on persistent storage.
 
 <a id="run-inkling2-mini"></a>
 <a id="configs"></a>
