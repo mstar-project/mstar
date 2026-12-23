@@ -9,6 +9,8 @@ import importlib.util
 import json
 import re
 import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -83,6 +85,40 @@ class FreezeDocsTests(unittest.TestCase):
             self.assertIn(freeze_docs.RELEASE, main, "main must install the checkout")
             self.assertIn('const release = "9.9.9";', (self.frozen / "snippets" / name).read_text(),
                           "a frozen copy would install main instead of its release's wheel")
+
+    def test_deploy_commands_find_the_selected_config(self):
+        def commands(docs):
+            # Run the picker up to its copy button, before the JSX, with each config selected.
+            source = (docs / "snippets/deploy-command.jsx").read_text()
+            picker = source.split("export const DeployCommand = ", 1)[1].split("  const copy = ", 1)[0]
+            js = """
+                let selected;
+                const useEffect = () => {};
+                const useState = initial => [initial === null ? selected : initial];
+                const deploy = """ + picker + """return lines; };
+                const configs = [{file: "plain.yaml"}, {file: "draft.yaml"}];
+                const options = {extra: "qwen3", checkpoints: [{key: "model", configs}]};
+                const commands = configs.map(({file}) => { selected = file; return deploy(options).at(-1); });
+                console.log(JSON.stringify(commands));
+            """
+            return json.loads(subprocess.check_output(["node", "-e", js], text=True))
+
+        default, other = commands(self.docs)
+        self.assertEqual(default, "mstar serve model")
+        self.assertEqual(other, "mstar serve model \\\n  --config configs/draft.yaml")
+        frozen_default, frozen_other = commands(self.frozen)
+        self.assertEqual(frozen_default, default)
+
+        # Run only the serve line with a stand-in for the CLI. A space catches an unquoted path.
+        site = self.tmp / "wheel install"
+        configs = site / "mstar/default_configs"
+        configs.mkdir(parents=True)
+        for package in (configs.parent, configs):
+            (package / "__init__.py").touch()
+        script = 'python() { "$PYTHON" -B -S "$@"; }\nmstar() { printf "%s\\n" "$@"; }\n' + frozen_other
+        args = subprocess.check_output(["sh", "-c", script], cwd=self.tmp, text=True,
+                                       env={"PYTHON": sys.executable, "PYTHONPATH": str(site)})
+        self.assertEqual(args.splitlines(), ["serve", "model", "--config", str(configs / "draft.yaml")])
 
     def test_a_frozen_version_is_never_rewritten(self):
         with self.assertRaises(AssertionError):

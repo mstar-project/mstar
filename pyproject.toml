@@ -450,6 +450,20 @@ glm = [
     "torchcodec",
 ]
 
+# TLP (Kumo-Labs Tabular-Language Predictor): structured-data-models provides
+# KumoTabular + TableTensor for the tabular_encoder node; jinja2 renders the
+# soft-token prompt template; pandas ingests column-oriented table dicts.
+tlp = [
+    "flashinfer-python==0.7.2",
+    "huggingface-hub",
+    "jinja2",
+    "mooncake-transfer-engine>=0.3.13.post1",
+    "pandas",
+    "safetensors",
+    "structured-data-models>=0.4.0,<0.5",
+    "transformers",
+]
+
 all = [
     "ruff",
     "pytest>=9.0.3",
@@ -499,6 +513,9 @@ all = [
     "num2words",
     "audioseal>=0.2,<0.3",  # see the audioseal extra
     "soxr",  # see the voxcpm2 extra
+    "jinja2",  # see the tlp extra
+    "pandas",  # see the tlp extra
+    "structured-data-models>=0.4.0,<0.5",  # see the tlp extra
     # omnivoice is intentionally omitted for the same reason as flash-attn: it
     # has to come from git, which PyPI will not accept in requires_dist.
     # See docs/mintlify/installation.mdx#manual-installs.

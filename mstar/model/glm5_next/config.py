@@ -3,6 +3,7 @@
 import dataclasses
 from dataclasses import dataclass, field
 
+from mstar.model import keys
 from mstar.utils.fp8_block import Fp8BlockQuantConfig
 
 LINEAR_ATTENTION = "linear_attention"
@@ -22,7 +23,7 @@ TOPK = "topk"
 # With MTP, the MTP state that drafts the next step's first token, and that draft
 MTP_SEED = "mtp_seed"
 # With vision, the tower's keys and values within one step, which its `mstar.model.keys.VISION_ATTN` read attends
-VISION_TOKENS = "vision_tokens"
+VISION_TOKENS = keys.VISION_TOKENS
 # The one cache stream label glm5_next uses (single-label model).
 LABEL = "main"
 # the prompt's length, which `process_prompt` hands to the walk's step metadata

@@ -173,6 +173,9 @@ def test_duplex_specs_equal_main_s(deployment):
     by_key = {spec.resource_key: spec for spec in serving_resources(model, deployment)}
     assert by_key[MAMBA_STATE].config.blocks["conv"].dtype is None, \
         "the conv is stored in the compute dtype, bf16 at the default autocast, which main wrote out"
+    assert by_key[MAMBA_STATE].config.kv_cache == NANO_KV, \
+        "Mamba-2 writes prefix snapshots now, so its pool links to nano_kv (prefix_slots stays 0)"
+    by_key[MAMBA_STATE] = replace(by_key[MAMBA_STATE], config=replace(by_key[MAMBA_STATE].config, kv_cache=None))
     pos = by_key[TALKER_POS]
     assert pos.config.rotary_dim is None, "a counter: the talker rotates in torch, at a theta per layer kind"
     expected = _reference_specs(model)

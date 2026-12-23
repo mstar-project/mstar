@@ -550,10 +550,32 @@ REPLY_CASES = {
     "single-call": ("glm52", {"tools": [WEATHER], "parallel_tool_calls": False},
                     "Plan</think>" + CALL + "\nMore" + CALL, "stop", True),
     "stop-string": ("glm52", {"stop": ["END"], "enable_thinking": False}, "abcENDdef and more", "stop", True),
+    "stop-string-included": ("glm52", {"stop": ["END"], "include_stop_str_in_output": True, "enable_thinking": False},
+                             "abcENDdef and more", "stop", True),
+    # the space before a call, which the parser drops: an included stop that ends in it goes out through its end
+    "stop-in-dropped-space-included": ("glm52", {"tools": [WEATHER], "stop": ["\n\n"],
+                                                 "include_stop_str_in_output": True, "enable_thinking": False},
+                                       "Done.\n\n" + CALL, "stop", True),
     "stop-not-in-reasoning": ("glm5_next", {"stop": ["END", "\n\n"]},
                               "the END of it</think>An answer, then END here", "stop", True),
     "stop-cuts-off-a-call": ("glm52", {"tools": [WEATHER], "stop": ["END"], "enable_thinking": False},
                              "doneEND" + CALL, "stop", True),
+    # a stop after a whole call still finishes as "tool_calls", and the call stays in it
+    "stop-after-a-call": ("glm52", {"tools": [WEATHER], "stop": ["END"], "enable_thinking": False},
+                          CALL + "Done.END more", "tool_calls", True),
+    "stop-after-a-call-included": ("glm52", {"tools": [WEATHER], "stop": ["END"],
+                                             "include_stop_str_in_output": True, "enable_thinking": False},
+                                   CALL + "Done.END more", "tool_calls", True),
+    # the space the parser holds at the end of the reply: a stop in it ends the reply when it arrives, while
+    # the stream is still open (the stub waits for the abort)
+    "stop-in-held-space": ("glm52", {"stop": ["\n\n"], "enable_thinking": False}, "Done.\n\n", "stop", True),
+    "stop-in-held-space-included": ("glm52", {"stop": ["\n\n"], "include_stop_str_in_output": True,
+                                              "enable_thinking": False}, "Done.\n\n", "stop", True),
+    # bytes-1 and bytes-5 cut the stop inside its characters
+    "stop-split-characters": ("glm52", {"stop": ["é😀"], "enable_thinking": False}, "It is é😀 here", "stop",
+                              True),
+    "stop-split-characters-included": ("glm52", {"stop": ["é😀"], "include_stop_str_in_output": True,
+                                                 "enable_thinking": False}, "It is é😀 here", "stop", True),
     "stop-never-matches": ("glm52", {"stop": ["\n\n"], "enable_thinking": False}, "one line, held \n", "length",
                            False),
     "length": ("glm5_next", {"max_tokens": 5}, "cut off mid reasoning", "length", False),
@@ -584,8 +606,16 @@ REPLY_EXPECTED = {
     "cut-in-call": ("ok", "", [{"name": "get_weather", "arguments": '{"city": "Paris</arg_val'}], "length"),
     "single-call": ("Plan", "", [_WEATHER_CALL], "tool_calls"),
     "stop-string": ("", "abc", [], "stop"),
+    "stop-string-included": ("", "abcEND", [], "stop"),
+    "stop-in-dropped-space-included": ("", "Done.\n\n", [], "stop"),
     "stop-not-in-reasoning": ("the END of it", "An answer, then ", [], "stop"),
     "stop-cuts-off-a-call": ("", "done", [], "stop"),
+    "stop-after-a-call": ("", "Done.", [_WEATHER_CALL], "tool_calls"),
+    "stop-after-a-call-included": ("", "Done.END", [_WEATHER_CALL], "tool_calls"),
+    "stop-in-held-space": ("", "Done.", [], "stop"),
+    "stop-in-held-space-included": ("", "Done.\n\n", [], "stop"),
+    "stop-split-characters": ("", "It is ", [], "stop"),
+    "stop-split-characters-included": ("", "It is é😀", [], "stop"),
     "stop-never-matches": ("", "one line, held", [], "length"),
     "length": ("cut off mid reasoning", "", [], "length"),
     "null-switch": ("Two plus two.", "It is 4.", [], "stop"),
@@ -850,7 +880,7 @@ def test_a_reply_that_fails_mid_stream_is_an_in_band_error():
 
 
 def test_a_plain_chat_stream_that_fails_ends_as_a_glm_one():
-    """A chat that parses nothing and takes no stop strings streams through the same writer: a
+    """A chat that parses nothing and sends no stop strings streams through the same writer: a
     failure is the error, then ``[DONE]``, whatever the model."""
     model = "qwen3_5_0.8b"
     body = {"model": model, "messages": [{"role": "user", "content": "weather in Paris?"}]}
@@ -869,6 +899,33 @@ def test_a_plain_chat_stream_that_fails_ends_as_a_glm_one():
         "finish_reason": None,
         "tail": [err, "[DONE]"],
     }
+
+
+@pytest.mark.parametrize("include", [False, True], ids=["cut", "included"])
+@pytest.mark.parametrize("model", ["qwen3_5_0.8b", "ripple_65b"])
+def test_a_plain_chat_ends_at_a_stop_string(model, include):
+    """Every chat takes ``stop``: a reply with no parser ends at the first stop string, whole and streamed, in
+    every chunking, with the stop cut off unless ``include_stop_str_in_output``, and its request ends in the
+    engine as a success."""
+    body = {"model": model, "messages": [{"role": "user", "content": "weather in Paris?"}],
+            "stop": ["END"], "include_stop_str_in_output": include}
+    want = "It is sunnyEND" if include else "It is sunny"
+    stub = _GlmStub()
+    stub.ends_early = True
+    with _model_stack(model, stub) as (port, _upload):
+        for chunking, size in CHUNKINGS.items():
+            stub.reply = _pieces("It is sunnyEND in Paris today.", size)
+            for stream in (False, True):
+                (status, payload), outcomes = _rust_reply(port, stub, body, stream)
+                assert (status, outcomes) == (200, ["success"]), (chunking, stream, payload)
+                if stream:
+                    assert _folded((status, payload))[1] == {
+                        "reasoning_content": "", "content": want, "tool_calls": [], "finish_reason": "stop",
+                        "tail": ["[DONE]"],
+                    }, (chunking, stream)
+                else:
+                    choice = payload["choices"][0]
+                    assert (choice["message"]["content"], choice["finish_reason"]) == (want, "stop"), chunking
 
 
 def _refused_in_the_data_worker(exc: Exception) -> tuple[bytes, int]:
