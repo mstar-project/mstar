@@ -456,11 +456,9 @@ class _Served:
         self.kv.last = (torch.tensor(list(rows.values())).cumsum(0) - 1).to(self.device)
         if body is not None:
             return body()
-        if kept is not None:
-            conv = short_conv_address(h, pos, span=next(iter(rows.values())))
-        else:
-            conv = Inkling2ForCausalLM.step_inputs(self.model, decode, x.shape[0]).conv
-        out = _run(self.layer, conv_block(h, 0), conv, x, *extras)
+        span = next(iter(rows.values())) if kept is not None else 1
+        inputs = Inkling2ForCausalLM.step_inputs(self.model, decode, x.shape[0], verify_span=span)
+        out = _run(self.layer, conv_block(h, 0), inputs.conv, x, *extras)
         if kept is not None:
             settle(h, kept)
         h.check_step(step)

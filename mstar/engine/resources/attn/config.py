@@ -313,6 +313,19 @@ WINDOW_POOL_BACKENDS = (AttnBackend.AUTO, AttnBackend.FLASHINFER, AttnBackend.RE
 REL_BIAS_KEY_BLOCK = 128
 
 
+def _draft_reader(reader: "AttentionSpec | CrossAttentionSpec", head_dim: int) -> bool:
+    """A verify block whose fixed captures can use vLLM and whose other reads can use strided FA2 pages."""
+    if type(reader) is not AttentionSpec or reader.runs_rel_bias:
+        return False
+    config = reader.config
+    return (
+        config.block_queries and config.verify_span > 1 and not config.hide_last
+        and config.backend in (AttnBackend.AUTO, AttnBackend.FLASHINFER)
+        and config.verify_backend is VerifyBackend.AUTO and config.flashinfer_backend in ("auto", "fa2")
+        and not config.decode_fmha and config.sm_scale in (None, head_dim ** -0.5)
+    )
+
+
 def derive_kv_groups(name: str, cfg: KVConfig, specs: Mapping[str, NodeResourceSpec]) -> list[str]:
     """Pool ``name``'s layout and groups (`PagedKVConfig.keep_window`), from the attentions over
     it, and what about them no pool can serve, before anything builds or sizes from it. A pool
@@ -376,8 +389,16 @@ def derive_kv_groups(name: str, cfg: KVConfig, specs: Mapping[str, NodeResourceS
         problems.append(str(e))
         cfg.keep_window(None, ())
         return problems
+    # Never re-page a pool to fit a block kernel. A windowed pool stays on one instance, and its FlashInfer
+    # reads already use FA2 on SM10x, which accepts strided K and V for eager and variable-length steps.
+    draft = (
+        window is not None and cfg.head_dim == 128 and not cfg.context_parallel
+        and all(_draft_reader(reader, cfg.head_dim) for reader in readers.values())
+        and all(g.page_size % REL_BIAS_KEY_BLOCK == 0 or REL_BIAS_KEY_BLOCK % g.page_size == 0 for g in cfg.groups)
+    )
+    cfg.draft_span = verify_span if draft else 0
     apart = ", ".join(repr(key) for key in readers if key not in rel_bias)
-    if apart and cfg.layout is KVLayout.INTERLEAVED:
+    if apart and cfg.layout is KVLayout.INTERLEAVED and not draft:
         why = f"the rel_bias backend ({', '.join(map(repr, rel_bias))}) reads" if rel_bias else "its layout declares"
         problems.append(f"has pages that interleave keys and values, as {why}, and is read by {apart}, whose backends "
                         "read them apart")
