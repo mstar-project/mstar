@@ -401,6 +401,13 @@ class Reservation(NamedTuple):
     took_back: int = 0
 
 
+class HostCover(NamedTuple):
+    """The host reservation ``rid`` held before an admit's `_cover_move` grew it, None for no reservation, which
+    `KVManager.rollback_admit` puts back."""
+    rid: int
+    before: int | None
+
+
 @dataclass(slots=True)
 class Allotment:
     """Pages an admitted request may take from free and evictable pages: the pages it asked for, less the
@@ -783,6 +790,8 @@ class KVManager(AttentionResource):
         self._trails_counts = _DEBUG_ASSERTS and leads and self._world_size > 1
         # set by the engine on rank 0 of a TP node
         self.journal: Callable[..., None] | None = None
+        # set by the engine on every rank so request-log lines print the wire id, not the worker's handle
+        self.rid_str: Callable[[Any], str] = str
         # An allotment covers the labels `_nodes` open.
         # `_asks` holds the pages each waiting request asks for: what `ask` counted for one with no allotment yet,
         #   which its allotment is sized from, or the shortage one that holds its allotment waits on (`_wait`).
@@ -904,6 +913,9 @@ class KVManager(AttentionResource):
         # pre-planned step's admit returns first -- see ``remove_request`` /
         # ``reset_request``.
         self._admit_reserved_pages: list[Reservation] = []
+        # The host reservations the live reservation grew, in the order it grew them. Kept, forgotten and purged
+        # with `_admit_reserved_pages`.
+        self._admit_covers: list[HostCover] = []
 
     @classmethod
     def build(cls, spec: KVSpec, info: EngineResourceInfo):
@@ -1760,11 +1772,13 @@ class KVManager(AttentionResource):
         if self._index is None or chain is None or chain.reported:
             return
         chain.reported = True
+        if not request_log.isEnabledFor(logging.DEBUG):
+            return
         matched = chain.cursor
         request_log.debug(
             "KV %s: %s/%s matched %d of its %d pages, %d from the host, whole "
             "prompt already cached %s, replica %s",
-            self.name, segment.request_id, segment.label,
+            self.name, self.rid_str(segment.request_id), segment.label,
             matched, chain.keyed_pages, chain.from_host,
             bool(matched) and matched == chain.keyed_pages,
             self._replica,
@@ -2510,7 +2524,7 @@ class KVManager(AttentionResource):
                 f"KV {self.name}: a pool that keeps a window doesn't fork streams yet"
             ))
         with self._lock:
-            if self._admit_reserved_pages:
+            if self._admit_reserved_pages or self._admit_covers:
                 self._forget_step_reservations(ctx)
             if self._host_copies:
                 self._land_host_copies()
@@ -2589,10 +2603,12 @@ class KVManager(AttentionResource):
                         and to_label not in self._streams.get(rid, {})
                     ):
                         self._preplan_new_labels.append((rid, to_label))
+                    before = self._host_reserved(rid)
                     alloc_res = self._reserve_fork(
                         rid, from_label, to_label,
                         extra=0 if not extra else extra.get((rid, from_label), 0), undoable=undoable,
                     )
+                    self._note_cover(rid, before, undoable)
                     if not alloc_res.success:
                         return AdmitOutcome(ok=False, reason=alloc_res.error)
                     if alloc_res.new_pages:
@@ -2653,7 +2669,10 @@ class KVManager(AttentionResource):
                 ):
                     continue
                 for g in range(len(self._groups)):
+                    before = self._host_reserved(rid)
                     alloc_res = self._alloc(rid, label, span + stream.group(g).stored_len, group=g, undoable=undoable)
+                    # before the refusal below, which a growth of the host reservation can come with
+                    self._note_cover(rid, before, undoable)
                     if not alloc_res.success:
                         return AdmitOutcome(
                             ok=False, reason=self._sized_refusal(step, ctx, alloc_res.error),
@@ -2775,6 +2794,19 @@ class KVManager(AttentionResource):
         ``page_indices`` maps token position to page, so the reserved pages can
         only be dropped off the tail. If something else has extended the stream
         since, the tail can no longer be safely removed.
+
+        Each host reservation that the admit's `_cover_move` grew goes back to its size before the admit. The rollback
+        leaves three changes:
+
+        - the cached pages the admit evicted, on the device (`_grant`) and on the host (`CPUPagePool.reserve`)
+        - a request that `_cover_move` turned guaranteed, with its allotment grown to its footprint. Only
+          `remove_request` makes a request preemptible again, and the lock is free between the admit and this
+          rollback, so a decision on another thread can already count what the request lends.
+        - the ``generation`` of each stream that gave back pages
+
+        Lockstep: no journal entry tells the followers about these changes or about their undo. Thus every exec admit
+        that rank 0 runs must also run on each follower, with the same result, and a refused one must roll back there
+        too. A lockstep pre-admit is undoable and changes no host reservation and no class.
         """
         self._touch_plan_cache()
         self._drop_resident_stage()
@@ -2791,6 +2823,7 @@ class KVManager(AttentionResource):
                 if stream is not None:
                     stream.step_in_flight = False
             mine = [held for held in self._admit_reserved_pages if ctx.is_real_row(held.rid)]
+            covers = [cover for cover in self._admit_covers if ctx.is_real_row(cover.rid)]
             self._forget_step_reservations(ctx)
             # newest first, since each goes back to the front of the free list
             for rid, label, g, pages, trail, took_back in reversed(mine):
@@ -2816,6 +2849,9 @@ class KVManager(AttentionResource):
                 # so an offload that claimed this stream mid-admit notices its
                 # host copy no longer describes it and aborts
                 part.generation += 1
+            # newest first, since a later growth can use host room an earlier `_guarantee` gave up
+            for rid, before in reversed(covers):
+                self._uncover(rid, before)
             # Record the room again after the rollback. Otherwise `preempt` would count the pages given back here as
             # released since a grant ran short. Run row by row, that grant's row has already rolled back on its own.
             for rid, short in self._ran_short.items():
@@ -2826,10 +2862,38 @@ class KVManager(AttentionResource):
     def _forget_reservations(self, rid: int) -> None:
         """Drop ``rid``'s unwind record. Caller holds the lock."""
         self._admit_reserved_pages = [held for held in self._admit_reserved_pages if held.rid != rid]
+        self._admit_covers = [cover for cover in self._admit_covers if cover.rid != rid]
 
     def _forget_step_reservations(self, ctx: StepContext) -> None:
         """Drop the unwind record of this step's rows only. Caller holds the lock."""
         self._admit_reserved_pages = [held for held in self._admit_reserved_pages if not ctx.is_real_row(held.rid)]
+        self._admit_covers = [cover for cover in self._admit_covers if not ctx.is_real_row(cover.rid)]
+
+    def _host_reserved(self, rid: int) -> int | None:
+        return None if self._cpu_pool is None else self._cpu_pool.reserved.get(rid)
+
+    def _note_cover(self, rid: int, before: int | None, undoable: bool) -> None:
+        """Record for `rollback_admit` that an admit grew ``rid``'s host reservation from ``before``. Caller holds
+        the lock."""
+        after = self._host_reserved(rid)
+        if after is None or (before is not None and after <= before):
+            # unchanged, or `_guarantee` dropped it, which the rollback keeps
+            return
+        assert not undoable, (
+            f"KV {self.name}: an undoable pre-admit grew {rid}'s host reservation, which no follower would make"
+        )
+        self._admit_covers.append(HostCover(rid, before))
+
+    def _uncover(self, rid: int, before: int | None) -> None:
+        """Put ``rid``'s host reservation back to ``before``. Caller holds the lock."""
+        after = self._host_reserved(rid)
+        # A request that turned guaranteed since holds no host reservation. One that is gone holds none either.
+        if after is None or rid in self._guaranteed or rid not in self._streams:
+            return
+        if before is None:
+            self._cpu_pool.unreserve(rid)
+        elif before < after:
+            self._cpu_pool.shrink(rid, before)
 
     def _sequence_views(
         self,
@@ -3590,7 +3654,7 @@ class KVManager(AttentionResource):
                 # read by `after_output_copy` once the worker has seen this step finish
                 object.__setattr__(step, "commits", writes.commits)
             # committed, so there is nothing left to unwind
-            if self._admit_reserved_pages:
+            if self._admit_reserved_pages or self._admit_covers:
                 self._forget_step_reservations(ctx)
             is_pad = ctx.is_padding_row
             sink = step.sink
@@ -4971,9 +5035,10 @@ class KVManager(AttentionResource):
     def _sets_aside(self, rid: str) -> bool:
         """Whether the host has the room ``rid`` needs to be admitted. A request that can move only there, and has
         neither an allotment nor room set aside, gets room for its prompt set aside now."""
+        pool = self._cpu_pool
         return (
             rid in self._allotments or self._overrides[rid].rebuildable or rid in self._guaranteed
-            or rid in self._cpu_pool.reserved or self._cpu_pool.reserve(rid, self._asks[rid])
+            or (pool is not None and (rid in pool.reserved or pool.reserve(rid, self._asks[rid])))
         )
 
     def _footprint(self, rid: str) -> int:
@@ -5163,7 +5228,10 @@ class KVManager(AttentionResource):
             "a log of a step that read more than its ids"
         )
         with self._lock:
-            self._overrides[rid] = replace(self._overrides[rid], rebuildable=False)
+            overrides = self._overrides[rid]
+            if not overrides.rebuildable:
+                return
+            self._overrides[rid] = replace(overrides, rebuildable=False)
             if rid in self._allotments:
                 self._cover_move(rid, 0, undoable=False)
 

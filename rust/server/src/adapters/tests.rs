@@ -74,6 +74,50 @@ fn a_role_a_chat_cannot_render_is_refused() {
     assert_eq!(err, "a message's role must be system, developer, user or assistant, not 'tool'");
 }
 
+#[test]
+fn malformed_text_and_media_url_parts_are_refused() {
+    for body in [
+        r#"[{"role":"user","content":[{"type":"text","text":123}]}]"#,
+        r#"[{"role":"user","content":[{"type":"text","text":["hi"]}]}]"#,
+        r#"[{"role":"user","content":[{"type":"text","text":true}]}]"#,
+    ] {
+        assert_eq!(
+            flatten(body, Path::new("/unused")).unwrap_err(),
+            "a text part needs a string",
+            "{body}"
+        );
+    }
+    // null or missing text is ignored (matches Python's `part.get("text") is not None`)
+    let (text, _, _, parts) = flatten(
+        r#"[{"role":"user","content":[{"type":"text","text":null},{"type":"text"}]}]"#,
+        Path::new("/unused"),
+    )
+    .unwrap();
+    assert!(text.is_none() && parts.is_empty());
+
+    for (kind, field, needs) in [
+        ("image_url", "url", "a URL string"),
+        ("video_url", "url", "a URL string"),
+        ("audio_url", "url", "a URL string"),
+        ("input_audio", "data", "a base64 data string"),
+    ] {
+        let mut parts = vec![format!(r#"{{"type":"{kind}"}}"#)];
+        for media in ["null", "{}", "[]", "0", "false", r#""""#, r#""https://example.com/a""#] {
+            parts.push(format!(r#"{{"type":"{kind}","{kind}":{media}}}"#));
+        }
+        for value in ["null", "123", r#""""#] {
+            parts.push(format!(r#"{{"type":"{kind}","{kind}":{{"{field}":{value}}}}}"#));
+        }
+        for part in parts {
+            // beside a text part, which on its own would be answered
+            let body = format!(r#"[{{"role":"user","content":[{{"type":"text","text":"hi"}},{part}]}}]"#);
+            assert_eq!(flatten(&body, Path::new("/unused")).unwrap_err(), format!("{kind} needs {needs}"), "{body}");
+        }
+    }
+    let format = r#"[{"role":"user","content":[{"type":"input_audio","input_audio":{"data":"aGk=","format":5}}]}]"#;
+    assert_eq!(flatten(format, Path::new("/unused")).unwrap_err(), "input_audio's format must be a string");
+}
+
 /// The surfaces a class serves: chat, speech, images, videos.
 fn surfaces(adapter: &dyn OpenAIAdapter) -> [bool; 5] {
     [

@@ -204,6 +204,168 @@ def run_predict_sweep(
     print(f"Saved predict sweep results to {out_file}", flush=True)
 
 
+def run_whole_table_bench(
+    url: str,
+    out_dir: Path,
+    *,
+    k: int = 256,
+    cols: int = 32,
+    q_values: list[int],
+    repeats: int = 3,
+    run_sdm_ref: bool = False,
+) -> None:
+    """Compare 1 whole-table ``predict_table`` request vs ``Q`` concurrent single-row ``predict`` requests."""
+    from mstar.client import MStarClient
+
+    sdm_model = None
+    if run_sdm_ref:
+        import sdm
+
+        sdm_model = sdm.models.kumo.KumoLabsTLP(device=torch.device("cuda"))
+
+    pool_size = max(q_values) + 8
+    session = requests.Session()
+    adapter = requests.adapters.HTTPAdapter(pool_connections=pool_size, pool_maxsize=pool_size)
+    session.mount("http://", adapter)
+    client = MStarClient(url, timeout=300.0, session=session)
+
+    # Warmup both predict and predict_table paths.
+    w_df, w_desc, w_cd = make_synthetic_table(16, 4, 8, seed=777)
+    w_feats = [c for c in w_df.columns if c != "outcome"]
+    w_xc = w_df.iloc[:16][w_feats].to_dict(orient="list")
+    w_yc = {"outcome": w_df.iloc[:16]["outcome"].tolist()}
+    client.generate(
+        text=w_desc, output_modalities=("text",),
+        x_context=w_xc, y_context=w_yc, x_query=w_df.iloc[[16]][w_feats].to_dict(orient="list"),
+        target="outcome", column_descriptions=w_cd, seed=0,
+    )
+    client.generate(
+        text=w_desc, output_modalities=("text",),
+        x_context=w_xc, y_context=w_yc, x_query=w_df.iloc[16:20][w_feats].to_dict(orient="list"),
+        target="outcome", column_descriptions=w_cd, seed=0,
+    )
+
+    results: list[dict[str, Any]] = []
+    for idx, q in enumerate(q_values):
+        df, base_desc, col_desc = make_synthetic_table(k, q, cols, seed=200 + idx)
+        feat_cols = [c for c in df.columns if c != "outcome"]
+        x_ctx_dict = df.iloc[:k][feat_cols].to_dict(orient="list")
+        y_ctx_dict = {"outcome": df.iloc[:k]["outcome"].tolist()}
+        x_qry_all = df.iloc[k : k + q][feat_cols].to_dict(orient="list")
+        x_qry_rows = [df.iloc[[k + i]][feat_cols].to_dict(orient="list") for i in range(q)]
+
+        # 1. Whole-table request (cold description nonce per repeat).
+        wt_times: list[float] = []
+        last_wt_probs = None
+        for rep in range(repeats):
+            desc = f"[wt_q={q}_rep={rep}] {base_desc}"
+            t0 = time.perf_counter()
+            res = client.generate(
+                text=desc,
+                output_modalities=("text",),
+                x_context=x_ctx_dict,
+                y_context=y_ctx_dict,
+                x_query=x_qry_all,
+                target="outcome",
+                column_descriptions=col_desc,
+                seed=0,
+            )
+            wt_times.append(time.perf_counter() - t0)
+            parsed = json.loads(res.text)["probs"]
+            last_wt_probs = np.asarray(parsed if q > 1 else [parsed], dtype=np.float32)
+
+        # 2. Q concurrent single-row `predict` requests (row 0 warms prefix, then concurrent fan-out).
+        sr_times: list[float] = []
+        last_sr_probs = None
+        for rep in range(repeats):
+            desc = f"[sr_q={q}_rep={rep}] {base_desc}"
+
+            def send_row(
+                i: int,
+                _desc: str = desc,
+                _xc: dict[str, Any] = x_ctx_dict,
+                _yc: dict[str, Any] = y_ctx_dict,
+                _xq_rows: list[dict[str, Any]] = x_qry_rows,
+                _cd: dict[str, str] = col_desc,
+            ) -> list[float]:
+                r = client.generate(
+                    text=_desc,
+                    output_modalities=("text",),
+                    x_context=_xc,
+                    y_context=_yc,
+                    x_query=_xq_rows[i],
+                    target="outcome",
+                    column_descriptions=_cd,
+                    seed=0,
+                )
+                return json.loads(r.text)["probs"]
+
+            t0 = time.perf_counter()
+            if q == 1:
+                rows_p = [send_row(0)]
+            else:
+                p0 = send_row(0)
+                with ThreadPoolExecutor(max_workers=min(q - 1, 64)) as pool:
+                    rest = list(pool.map(send_row, range(1, q)))
+                rows_p = [p0, *rest]
+            sr_times.append(time.perf_counter() - t0)
+            last_sr_probs = np.asarray(rows_p, dtype=np.float32)
+
+        sdm_s = None
+        sdm_diff = None
+        if sdm_model is not None:
+            import sdm
+
+            device = torch.device("cuda")
+            tab = sdm.TableTensor.from_pandas(
+                df, stypes=sdm.infer_stypes(df, overrides={"outcome": "categorical"}), device=device,
+            )
+            xc, yc, xq = tab[:k].drop_columns("outcome"), tab[:k, "outcome"], tab[k:].drop_columns("outcome")
+            desc = f"[wt_q={q}_rep={repeats - 1}] {base_desc}"
+            torch.cuda.synchronize()
+            t0 = time.perf_counter()
+            with torch.inference_mode():
+                ref = sdm_model(
+                    x_context=xc, y_context=yc, x_query=xq,
+                    generator=torch.Generator(device=device).manual_seed(0),
+                    description=desc, column_descriptions=col_desc,
+                )
+            torch.cuda.synchronize()
+            sdm_s = time.perf_counter() - t0
+            sdm_diff = float(np.abs(last_wt_probs - ref.numerical.cpu().numpy()).max())
+
+        wt_med = float(np.median(wt_times))
+        sr_med = float(np.median(sr_times))
+        rec = {
+            "k": k,
+            "cols": cols,
+            "q": q,
+            "whole_table_s": wt_med,
+            "whole_table_rows_per_s": q / wt_med,
+            "single_row_fanout_s": sr_med,
+            "single_row_rows_per_s": q / sr_med,
+            "speedup_vs_single_row": sr_med / wt_med,
+            "sdm_total_s": sdm_s,
+            "speedup_vs_sdm": (sdm_s / wt_med) if sdm_s is not None else None,
+            "max_prob_diff_vs_single_row": float(np.abs(last_wt_probs - last_sr_probs).max()),
+            "max_prob_diff_vs_sdm": sdm_diff,
+        }
+        results.append(rec)
+        sdm_msg = f" | sdm={sdm_s*1e3:7.1f}ms ({sdm_s/wt_med:4.2f}x, diff={sdm_diff:.4f})" if sdm_s else ""
+        print(
+            f"[whole_table] k={k} cols={cols} Q={q:3d} | "
+            f"1-req={wt_med*1e3:7.1f}ms ({rec['whole_table_rows_per_s']:6.1f} r/s) | "
+            f"Q-req={sr_med*1e3:7.1f}ms ({rec['single_row_rows_per_s']:6.1f} r/s) | "
+            f"{rec['speedup_vs_single_row']:4.2f}x vs Q-req{sdm_msg}",
+            flush=True,
+        )
+
+    session.close()
+    out_file = out_dir / "whole_table_results.json"
+    out_file.write_text(json.dumps(results, indent=2))
+    print(f"Saved whole-table benchmark results to {out_file}", flush=True)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--mstar-url", required=True)
@@ -212,6 +374,8 @@ def main() -> None:
     parser.add_argument("--concurrency", type=int, default=32)
     parser.add_argument("--repeats", type=int, default=2)
     parser.add_argument("--predict-sweep", action="store_true", help="Run 2-node `predict` concurrency sweep.")
+    parser.add_argument("--whole-table", action="store_true", help="Benchmark whole-table `predict_table` vs Q-req.")
+    parser.add_argument("--q-values", default="1,8,32,64,128")
     parser.add_argument("--concurrencies", default="1,4,16,32,64,128")
     parser.add_argument("--sweep-k", type=int, default=256)
     parser.add_argument("--sweep-cols", type=int, default=30)
@@ -220,6 +384,18 @@ def main() -> None:
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    if args.whole_table:
+        q_vals = [int(x) for x in args.q_values.split(",") if x.strip()]
+        run_whole_table_bench(
+            args.mstar_url,
+            out_dir,
+            k=args.sweep_k,
+            cols=args.sweep_cols,
+            q_values=q_vals,
+            repeats=args.repeats,
+            run_sdm_ref=args.run_sdm_ref,
+        )
+        return
     if args.predict_sweep:
         concs = [int(x) for x in args.concurrencies.split(",") if x.strip()]
         run_predict_sweep(
