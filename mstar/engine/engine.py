@@ -1636,9 +1636,16 @@ class Engine:
                 self._keyed_walks.setdefault(node, set()).update(
                     walk for label in declared[key].values() for walk in label.keys.walks
                 )
+        from mstar.engine.resources.kv.manager import KVManager
+
         for key, spec in specs_by_key.items():
             if key in self._resources and spec.depends_on() <= self._resources.keys():
-                self._resources[key].bind_dependencies({dep: self._resources[dep] for dep in spec.depends_on()})
+                dependencies = {dep: self._resources[dep] for dep in spec.depends_on()}
+                # an engine built without `validate_deployment` checks each reader of a pool here
+                for pool in dependencies.values():
+                    if isinstance(pool, KVManager) and (refusal := pool.read_refusal(spec)):
+                        raise ValueError(refusal)
+                self._resources[key].bind_dependencies(dependencies)
         for key, resource in self._resources.items():
             if key not in opened:
                 resource.close_prefix_cache()
@@ -3490,6 +3497,20 @@ class Engine:
         if info is None or rid is None:
             return info
         return self.unserved_len(node_name, graph_walk, request_info, rid, info.seq_len, info.seq_len, lease=True)
+
+    def next_step_len(
+        self, node_name: str, graph_walk: str, request_info: CurrentForwardPassInfo, rid: int,
+    ) -> int | None:
+        """What `input_sequence_len` will measure ``rid``'s next step of ``graph_walk`` at, known before the
+        step's inputs exist from the layout the request came with. None where no resource of the node has it.
+        Only at one rank does it leave out the cached prefix: above one, the probe answers only from a lease,
+        which this doesn't take, so the row measures whole."""
+        lens = {r.next_step_len(rid, node_name, graph_walk) for r in self._submodules[node_name].resources.values()}
+        lens.discard(None)
+        if len(lens) != 1:
+            return None
+        length = lens.pop()
+        return self.unserved_len(node_name, graph_walk, request_info, rid, length, length).seq_len
 
     def unserved_len(
         self, node_name: str, graph_walk: str, request_info: CurrentForwardPassInfo, rid: int,

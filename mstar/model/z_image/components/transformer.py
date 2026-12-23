@@ -156,6 +156,7 @@ QUANTIZABLE_LINEARS = QuantizableLinears(
         "layers.27.ff.w2": 9350, "layers.28.ff.w2": 2950, "noise_refiner.0.ff.w2": 26700,
         "noise_refiner.1.ff.w2": 39700,
     },
+    formats=frozenset({"mxfp8", "nvfp4"}),
 )
 
 
