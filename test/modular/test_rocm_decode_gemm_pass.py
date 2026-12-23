@@ -44,6 +44,8 @@ def fake_rocm_tables(tmp_path, monkeypatch):
     monkeypatch.setattr(rocm_gemm, "_aiter_hipb", lambda: None)
     monkeypatch.setattr(platforms.interface, "hipblaslt_stack", lambda: "test-stack")
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    # On a machine with a GPU the real one initializes CUDA, which reads the properties faked above.
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     registry.reset_lookups()
     yield tmp_path
     registry.reset_lookups()
