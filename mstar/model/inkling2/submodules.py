@@ -14,7 +14,16 @@ from typing import Any
 import torch
 
 from mstar.engine.accelerator_graph_config import DETERMINISTIC_COMPILE_MODE
-from mstar.engine.state import ArrayStep, SampleStep, Segment, SubmoduleStep, draft_args, openable, settle, verify_sampled
+from mstar.engine.state import (
+    ArrayStep,
+    SampleStep,
+    Segment,
+    SubmoduleStep,
+    draft_args,
+    openable,
+    settle,
+    verify_sampled,
+)
 from mstar.model.components.sampled_token_decoder import SampledTokenDecoder
 from mstar.model.inkling2.components.dspark import DRAFT_KV
 from mstar.model.inkling2.config import SCONV
