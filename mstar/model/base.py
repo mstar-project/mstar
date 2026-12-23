@@ -367,6 +367,8 @@ def names_checkpoint(model: "Model") -> bool:
     """Whether ``model`` overrides ``checkpoint_path``, read without calling it,
     which may download the checkpoint (BAGEL's does)."""
     return type(model).checkpoint_path is not Model.checkpoint_path
+
+
 _wg_id_counter = itertools.count(1 << 20)
 
 
