@@ -279,7 +279,7 @@ def _serve_bridge(server, script, sent: list) -> None:
     from mstar.api_server.rust_frontend import RustFrontendBridge
 
     bridge = RustFrontendBridge.__new__(RustFrontendBridge)
-    bridge.server, bridge._keys, bridge.running = server, {}, True
+    bridge.server, bridge._keys, bridge._fanout_tasks, bridge.running = server, {}, {}, True
     bridge._send = sent.append
     bridge.comm = _BridgeSocket(bridge, script)
     asyncio.run(bridge._serve())
@@ -426,7 +426,7 @@ def test_a_reply_mstar_server_ends_whole_counts_as_a_success(served, outcome):
     from mstar.api_server.rust_frontend import RustFrontendBridge
 
     bridge = object.__new__(RustFrontendBridge)  # what _abort reads
-    bridge.server, bridge._keys = served.server, {}
+    bridge.server, bridge._keys, bridge._fanout_tasks = served.server, {}, {}
     served.server.submit_request(text="x", request_id="r", **TEXT)
     bridge._keys[7] = served.server.submission_key("r")
     served.data_worker.chunks.put(ResultChunk(request_id=served.key(), modality="text", data=b"done STOP"))

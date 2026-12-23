@@ -53,7 +53,7 @@ Each model has an extra that installs what it needs. You'll find it in the **Ext
 The `all` extra doesn't include every model's dependencies, so install the extra for the model you serve.
 
 <Accordion title="PyTorch and Python versions">
-M\* works with PyTorch 2.14, whose CUDA builds are for CUDA 12.6, 13.0 and 13.2. Only the CUDA 13 builds run on Blackwell GPUs, which takes an r580 or newer driver. PyTorch 2.12 and 2.13 bring Triton 3.7.1, which miscompiles some one- and two-warp kernels (2.10 and 2.11 bring Triton 3.6.0). PyTorch 2.15 drops the CUDA 12.6 and 13.0 builds, and M\* doesn't support it yet. Media decoding requires torchcodec 0.12 or newer, the oldest release checked with PyTorch 2.14 (torchcodec doesn't declare a PyTorch requirement; older releases such as 0.11.0 fail to load beside 2.14, while newer stable-ABI builds load across PyTorch releases). torchcodec 1.0 has CUDA 13 builds only, so a CUDA 12 install gets 0.17, the newest on PyTorch's CUDA 12 index.
+M\* works with PyTorch 2.14, whose CUDA builds are for CUDA 12.6, 13.0 and 13.2. Only the CUDA 13 builds run on Blackwell GPUs, which takes an r580 or newer driver. PyTorch 2.12 and 2.13 bring Triton 3.7.1, which miscompiles some one- and two-warp kernels (2.10 and 2.11 bring Triton 3.6.0). PyTorch 2.15 drops the CUDA 12.6 and 13.0 builds, and M\* doesn't support it yet. Media decoding requires torchcodec 0.12 or newer, the oldest release checked with PyTorch 2.14 (torchcodec doesn't declare a PyTorch requirement). torchcodec 1.0 has CUDA 13 builds only, so a CUDA 12 install gets 0.17, the newest on PyTorch's CUDA 12 index.
 
 Two models depend on the Python version. Kokoro turns text into phonemes with a package that needs Python 3.12, so on 3.13 and later it only accepts phonemes from the caller. Waypoint runs on Python 3.14 without `tensordict`, which only its parity tests use.
 
@@ -145,8 +145,9 @@ The [AMD backend](/hardware#amd) is still being built. Use current main in a ROC
 # From the M* source checkout, in the ROCm environment
 printf '%s\n' 'flashinfer-python; sys_platform == "never"' > rocm-overrides.txt
 uv pip list --format freeze | grep -E '^(torch|torchvision|torchaudio)==' >> rocm-overrides.txt
-if [ "$(grep -c '^torch.*==' rocm-overrides.txt)" -ne 3 ]; then
-  echo "missing torch, torchvision or torchaudio in the ROCm environment" >&2
+missing=$(for p in torch torchvision torchaudio; do grep -q "^$p==" rocm-overrides.txt || echo "$p"; done)
+if [ -n "$missing" ]; then
+  echo "not installed in the ROCm environment:" $missing >&2
   false
 fi &&
   uv pip install --overrides rocm-overrides.txt -e '.[bagel]'

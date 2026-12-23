@@ -69,8 +69,7 @@ class DockerPinTests(unittest.TestCase):
             self.assertGreaterEqual(version(pin.group(1)), build_floor, path.name)
 
     def test_torchcodec_loads_beside_this_torch(self):
-        # torchcodec declares no torch requirement, and 0.11.0 fails to load beside PyTorch 2.14;
-        # 0.12 is the oldest release checked with 2.14 (0.11.1+ build on torch's stable ABI)
+        # torchcodec declares no torch requirement. 0.12 is the oldest release checked with PyTorch 2.14
         extras = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())["project"]["optional-dependencies"]
         ranges = {name: req.specifier for name, deps in extras.items()
                   for req in map(Requirement, deps) if req.name == "torchcodec"}

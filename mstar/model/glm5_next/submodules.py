@@ -29,11 +29,10 @@ from mstar.engine.state import (
     SubmoduleStep,
     at_last_token,
     openable,
-    prefill_capture_key,
     sample,
     settle,
 )
-from mstar.model.components.mtp_prefill import next_ids
+from mstar.model.components.mtp_prefill import mtp_prefill_key, next_ids
 from mstar.model.glm5_next.config import (
     COUNT,
     INDEX_KEYS,
@@ -372,9 +371,9 @@ class Glm5NextLLMSubmodule(ARNodeSubmodule):
         per_request_input_metadata: Mapping[int, InputMetadata] | None = None, **kwargs,
     ) -> str | None:
         # the same key `declare_step` stamps, from the engine's metadata where it reads each row's inputs
-        if not (self.config.dsa_long_context and graph_walk == "prefill"):
+        if not (self.mtp_k and self.config.dsa_long_context and graph_walk == "prefill"):
             return None
-        return prefill_capture_key((per_request_input_metadata or {}).values(), mid_prompt_eager=self.mtp_k > 0)
+        return mtp_prefill_key((per_request_input_metadata or {}).values())
 
     def _check_mtp_sampling(self, fwd_info: CurrentForwardPassInfo) -> None:
         """MTP verifies by argmax: refuse what it would silently ignore."""
@@ -430,8 +429,8 @@ class Glm5NextLLMSubmodule(ARNodeSubmodule):
         if self.mtp_k > 0:
             state[MTP_SEED] = ArrayStep()
         key = None
-        if self.config.dsa_long_context and graph_walk == "prefill":
-            key = prefill_capture_key(inputs, mid_prompt_eager=self.mtp_k > 0)
+        if self.mtp_k and self.config.dsa_long_context and graph_walk == "prefill":
+            key = mtp_prefill_key(inputs)
         return SubmoduleStep(segments=segments, state=state, cg_key_info=key)
 
     def step_is_input_free(self, graph_walk: str) -> bool:

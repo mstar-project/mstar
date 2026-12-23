@@ -433,8 +433,7 @@ asr = [
     "safetensors",
     # decodes WAV / FLAC / OGG / MP3 uploads without FFmpeg (torchcodec takes the rest)
     "soundfile",
-    # torchcodec declares no torch requirement. 0.12 is the oldest release checked against
-    # PyTorch 2.14 (0.11.0 fails to load beside 2.14; 0.11.1+ build against torch's stable ABI).
+    # torchcodec declares no torch requirement. 0.12 is the oldest release checked with PyTorch 2.14.
     "torchcodec>=0.12",
     "transformers",
     "datasets",
