@@ -104,7 +104,7 @@ class BatchBuildRequest:
     # ``min_chunk_tokens`` is one too.
     chunk_alignment: int = 1
     # The rows the alignment doesn't bind, which cut anywhere: no resource keeps
-    # their state at a chunk end (`Engine.aligns_chunks`). Their floor is the
+    # their state at a chunk end (`Engine.unaligned_rows`). Their floor is the
     # node's floor without the alignment.
     unaligned: frozenset[int] = frozenset()
     unaligned_min_chunk_tokens: int = 1

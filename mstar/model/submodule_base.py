@@ -1126,11 +1126,11 @@ class NodeSubmodule(torch.nn.Module, ABC):
     def resident_walks(self) -> frozenset[str]:
         """Walks whose captured steps may read their rows off the resident
         tables (`mstar.engine.resources.resident`). Each resource uses one
-        stream, with no forks or retention. Each row reads the stream (span 0)
-        or appends one token or a fixed-span verify block.
-        Each verifying KV pool covers every real row in replay order on its
-        captured stream and span. The walk's `preprocess` reads no planned
-        position or KV location. The forward's graph fills those in.
+        stream, the same in every walk named here, with no forks or retention.
+        Each row reads the stream (span 0) or appends one token or a fixed-span
+        verify block. Each verifying KV pool covers every real row in replay
+        order on its captured stream and span. The walk's `preprocess` reads no
+        planned position or KV location: the forward's graph fills those in.
         The engine still refuses if a resource can't."""
         return frozenset()
 

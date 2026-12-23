@@ -32,7 +32,7 @@ class VerifyBackend(Enum):
     # FlashAttention-3's paged kernel (`FA3PagedWrapper`): Hopper and the ``flash_attn_3`` wheel, refused at load
     # where it can't run
     FA3 = "fa3"
-    # FlashInfer's paged kernels or its trtllm-gen kernel for fixed blocks
+    # FlashInfer's paged kernels, or its trtllm-gen kernel for fixed blocks
     FLASHINFER = "flashinfer"
 
     @classmethod

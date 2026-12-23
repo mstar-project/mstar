@@ -989,7 +989,6 @@ class FmhaDecodeWrapper:
         """Inside a resident step's capture: this step's rows off the tables,
         into the table and lengths the kernel holds the addresses of. Only the
         columns a row reads; the rest of the table is never looked at."""
-        from mstar.engine.resources.kv.resident import gather_rows
         from mstar.engine.resources.resident import ResidentTable
 
         table = ResidentTable(stride - block_col)

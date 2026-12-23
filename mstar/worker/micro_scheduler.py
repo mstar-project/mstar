@@ -678,7 +678,7 @@ class MicroScheduler:
             if align > 1:
                 # a row the node keeps no state for at a chunk end (one the prefix cache doesn't key) cuts anywhere,
                 # and a step of only such rows has a floor of no alignment either; asked after the measure's probe
-                unaligned = frozenset(rid for rid in chunkable if not engine.aligns_chunks(node_walk[0], rid))
+                unaligned = engine.unaligned_rows(node_walk[0], chunkable)
                 if chunkable <= unaligned:
                     align = 1
             min_chunk = engine.min_chunk_tokens(max_tokens, align)

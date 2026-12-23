@@ -49,6 +49,7 @@ from mstar.worker.batch_builder import (
     LineOrder,
     StepCandidates,
     StepPick,
+    fill_token_budget,
 )
 from mstar.worker.micro_scheduler import MicroScheduler, MidPrefillRow, ScheduledBatch
 
@@ -2490,9 +2491,9 @@ class _AlignedEngine(_ChunkingEngine):
         del node_name
         return self.align
 
-    def aligns_chunks(self, node_name, rid):
+    def unaligned_rows(self, node_name, rids):
         del node_name
-        return self.aligned is None or rid in self.aligned
+        return frozenset() if self.aligned is None else frozenset(rids) - self.aligned
 
     def input_sequence_len(self, node_name, graph_walk, request_info, inputs, rid=None):
         del node_name, graph_walk, request_info, inputs
@@ -2576,9 +2577,8 @@ def test_a_prompt_finishes_before_the_next_one_starts():
 
 @pytest.mark.parametrize("rid, cut", [("plain", 10), ("keyed", 8)])
 def test_a_prompt_whose_chunk_ends_keep_no_state_is_cut_at_the_budget_not_the_alignment(rid, cut):
-    """The alignment puts a keyed prompt's chunk ends where the node keeps its state (`Engine.aligns_chunks`); a
-    prompt the prefix cache doesn't key (``prefix_cache: false``) keeps none there, and cut to the alignment would
-    take an extra step (16,384 tokens at an 8,192-token budget and 320-token pages ran 8000 + 8000 + 384)."""
+    """The alignment puts a keyed prompt's chunk ends where the node keeps its state (`Engine.unaligned_rows`); a
+    prompt the prefix cache doesn't key (``prefix_cache: false``) keeps none there, so it takes the whole budget."""
     engine = _AlignedEngine(align=4, floor=2, lengths={rid: 40}, aligned={"keyed"}, max_bs=8, budget=10)
     manager = _Manager([rid], walks={rid: "prefill"})
     assert _next_batch(_chunking_scheduler(engine), manager).chunk_ranges == {rid: (0, cut, 40, cut)}
@@ -2639,11 +2639,9 @@ def test_short_prompts_arriving_every_step_cannot_starve_a_prompt_that_has_not_s
 @pytest.mark.parametrize("builder", [FIFOBatchBuilder, FairShareBatchBuilder], ids=["fifo", "fair_share"])
 @pytest.mark.parametrize("keyed", [True, False], ids=["keyed", "not_keyed"])
 def test_short_prompts_that_fill_the_equal_share_every_step_cannot_starve_the_first_prompt_in_line(builder, keyed):
-    """Short prompts that each fit an equal share of the budget go in whole and leave less than the long
-    prompt's floor every step. At the shipped 8,192-token budget, 16 rows and 640-token alignment, 15 new
-    512-token prompts a step left 512 tokens, under the 640 floor, and a 16,384-token prompt ran nothing in 32
-    steps, whether the prefix cache keyed it or not. The first prompt in line keeps its own floor (the
-    alignment's if keyed, the plain one if not) before the shares are handed out."""
+    """Short prompts that each fit an equal share of the budget go in whole and can leave less than the long
+    prompt's floor every step. The first prompt in line keeps its own floor (the alignment's if the prefix
+    cache keys it, the plain one if not) before the shares are handed out."""
     lengths = collections.defaultdict(lambda: 4, old=40)
     shorts = [f"s{i}" for i in range(80)]
     engine = _AlignedEngine(
@@ -2788,15 +2786,11 @@ def test_a_fair_share_walk_cap_shares_itself_among_its_rows():
 def test_fair_share_keeps_short_prompts_when_decode_already_leaves_less_than_floor():
     """When decode rows already leave less than the oldest long prompt's floor, short prompts that fit
     must keep their share instead of being given back for nothing."""
-    from mstar.worker.batch_builder import _take_whole
-
-    # budget=10, 8 decode rows (1 tok each) leave 2 < keep=4; short prompt p1 (1 tok) fits share=2//2=1,
-    # while oldest prompt p0 (10 tok) cannot meet keep=4 even if p1 is returned.
-    rids = [f"d{i}" for i in range(8)] + ["p0", "p1"]
-    tokens = {**{f"d{i}": 1 for i in range(8)}, "p0": 10, "p1": 1}
-    chunkable = {"p0", "p1"}
-    take, left, pending = _take_whole(rids, tokens, budget=10, first="p0", keep=4, chunkable=chunkable, line=rids)
-    assert "p1" in take and take["p1"] == 1 and left == 1 and pending == ["p0"]
+    decode = {f"d{i}": 1 for i in range(8)}
+    tokens = {**decode, "p0": 10, "p1": 1}
+    # the decode rows leave 2 of 10 tokens, under p0's floor of 4 even with p1 given back
+    take, dropped = fill_token_budget(list(tokens), tokens, {"p0", "p1"}, budget=10, min_chunk=4)
+    assert take == {**decode, "p1": 1} and dropped == {"p0"}
 
 
 @pytest.mark.usefixtures("no_chunk_floor")

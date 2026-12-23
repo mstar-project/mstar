@@ -103,12 +103,14 @@ BATCH_SIZE = Family(
 )
 PREFIX_CACHE_QUERY_TOKENS = Family(
     "mstar_prefix_cache_query_tokens_total", COUNTER,
-    "Prompt tokens looked up in the prefix cache, once per request.",
+    "Prompt tokens looked up in the prefix cache: a request's whole keyed prompt, once per component, however many "
+    "walks and KV pools it has.",
     ("component",),
 )
 PREFIX_CACHE_HIT_TOKENS = Family(
     "mstar_prefix_cache_hit_tokens_total", COUNTER,
-    "Prompt tokens the prefix cache already held at that lookup.",
+    "Of those, the tokens the component skipped, which every KV and state pool on it could restore. A refused step's "
+    "retry adds only what it skips beyond the first try, and a dropped request's rebuild adds nothing.",
     ("component",),
 )
 KV_PREEMPTIONS = Family(
