@@ -75,7 +75,9 @@ impl Phase {
 /// finish; cut off before the name ends, the call is text.
 ///
 /// The space that ends the answer, before a call or at the end of the reply,
-/// drops as [`Delta::Dropped`]: it never goes out, but a stop string may end in it.
+/// drops as [`Delta::Dropped`]: it never goes out, but a stop string may end in
+/// it. Each piece of space the parser holds is also a [`Delta::Pending`], so a
+/// stop that ends in it matches when it arrives.
 pub struct ReplyParser {
     thinking: bool,
     /// End the reply at the end of its first call (`parallel_tool_calls: false`).
@@ -393,15 +395,24 @@ impl ReplyParser {
         };
         let body = text.trim_end_matches(super::py_space);
         if body.is_empty() {
-            self.held_space.push_str(text);
+            self.hold_space(out, text);
             return;
         }
         out.push(Delta::Content(format!(
             "{}{body}",
             std::mem::take(&mut self.held_space)
         )));
-        self.held_space = text[body.len()..].to_string();
         self.content_started = true;
+        self.hold_space(out, &text[body.len()..]);
+    }
+
+    /// Holds space that may end the answer, and tells a stop matcher of it
+    /// ([`Delta::Pending`]) so that a stop that ends in it ends the reply now.
+    fn hold_space(&mut self, out: &mut Vec<Delta>, space: &str) {
+        if !space.is_empty() {
+            self.held_space.push_str(space);
+            out.push(Delta::Pending(space.to_string()));
+        }
     }
 }
 
@@ -695,7 +706,8 @@ fn merged(deltas: Vec<Delta>) -> Vec<Delta> {
     for d in deltas {
         match (out.last_mut(), d) {
             (Some(Delta::Reasoning(prev)), Delta::Reasoning(text))
-            | (Some(Delta::Content(prev)), Delta::Content(text)) => prev.push_str(&text),
+            | (Some(Delta::Content(prev)), Delta::Content(text))
+            | (Some(Delta::Pending(prev)), Delta::Pending(text)) => prev.push_str(&text),
             (
                 Some(Delta::Call {
                     index: prev,
@@ -798,7 +810,7 @@ mod tests {
                 Delta::Call {
                     index, arguments, ..
                 } => calls[*index].1.push_str(arguments),
-                Delta::Dropped(_) => {}
+                Delta::Dropped(_) | Delta::Pending(_) => {}
             }
         }
         (reasoning, content, calls)
@@ -1147,7 +1159,11 @@ mod tests {
     fn a_partial_tag_is_held_until_it_resolves() {
         let mut p = parser(true, Some(weather()));
         assert_eq!(p.feed("Plan</thi"), vec![Delta::Reasoning("Plan".into())]);
-        assert_eq!(p.feed("nk>Done <tool"), vec![Delta::Content("Done".into())]);
+        // the space after "Done" is held, and a stop matcher is told of it
+        assert_eq!(
+            p.feed("nk>Done <tool"),
+            vec![Delta::Content("Done".into()), Delta::Pending(" ".into())]
+        );
         assert_eq!(
             p.feed("box> here"),
             vec![Delta::Content(" <toolbox> here".into())]

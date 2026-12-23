@@ -86,13 +86,17 @@ Signatures omit the bound instance. The worker loads weights only for nodes assi
 
 - `robot_io() → RobotIO | None`. Return the robot observation and action shapes for the openpi bridge, or None.
 
+- `needs_request_fanout(model_kwargs: Mapping[str, Any]) → bool`. Fast check before submission: return True when the server should expand this request into sub-requests via `plan_request_fanout`. Defaults to False.
+
+- `plan_request_fanout(prompt: str | None, input_modalities: list[str], output_modalities: list[str], model_kwargs: dict[str, Any]) → RequestFanout | None`. Optionally split one request off the event loop into parallel warmup requests (such as prefix prefill or table encoding), parallel engine sub-requests and a gather function that merges their replies. Defaults to None.
+
 - `process_prompt(prompt: str | None, input_modalities: list[str], output_modalities: list[str], tensors: NameToTensorList | None=None, prompt_parts: list[PromptPart] | None=None, open_streams: frozenset[str]=frozenset(), **kwargs) → NameToTensorList | ProcessPromptOutput`. After media decoding, return named tensor lists or ProcessPromptOutput with tensors, metadata, optional state layout and adapter selection. Raise ValueError to refuse the request.
 
 - `prompt_limit() → int | None`. Return the longest prompt this deployment serves, in tokens, where `process_prompt` refuses a longer one, or None where it names no limit. A chat model's message, tool and content-part caps are this limit, and the GLM chat refuses to start without one.
 
 - `prompt_tokens(tensors: NameToTensorList, kv_layout: dict[str, dict[str, LabelLayout]]) → int`. Return the number of prompt positions reported in usage, including media positions.
 
-- `session_node(model_kwargs: Mapping[str, Any]) → str | None`. Return the node whose session store this request reads or writes, or None when the request names no session. No request is routed to a replica by its session, so the API server refuses one that names a session when that node runs on more than one replica.
+- `session_affinity(model_kwargs: Mapping[str, Any]) → tuple[str, str] | None`. Return `(node_name, session_id)` when this request must stay on the replica holding its session, or None when it names no session. Defaults to `None`; the conductor routes named sessions deterministically within that node's routing unit and refuses them when that node spans more than one distinct routing unit.
 
 - `prompt_lora_adapters() → frozenset[str]`. Return the adapter names intake may select. Each must be configured at startup.
 

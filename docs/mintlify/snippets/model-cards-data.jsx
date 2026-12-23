@@ -69,6 +69,15 @@ export const modelCards = [
     outputs: ["text"],
   },
   {
+    name: "TLP",
+    vendor: "NVIDIA",
+    logo: "https://cdn-avatars.huggingface.co/v1/production/uploads/65df9200dc3292a8983e5017/Vs5FPVCH-VZBipV3qKTuy.png",
+    href: "/models/tlp",
+    blurb: "Multimodal LLM that treats tables as a native modality alongside text, on one or two GPUs.",
+    inputs: ["text", "table"],
+    outputs: ["text"],
+  },
+  {
     name: "GLM-5.2 and GLM-5.3-Flash",
     vendor: "Z.ai",
     logo: "https://cdn-avatars.huggingface.co/v1/production/uploads/62dc173789b4cf157d36ebee/i_pxzM2ZDo3Ub-BEgIkE9.png",
