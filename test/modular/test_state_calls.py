@@ -630,8 +630,8 @@ def test_verify_is_the_steps_draw_over_its_rows():
 
 def test_drafts_drawn_with_draft_args_verify_against_their_logits():
     """A drafter's draws are part of the step's verify draw: `draft_args` once over the step's rows, before the
-    verify, which then takes the logits the drafts were drawn from, and only then: a point mass's test is biased for
-    sampled drafts."""
+    verify, which then takes the logits the drafts were drawn from, and only then. `verify` refuses them, since its
+    point-mass test would keep fewer of them."""
     h = _verifying_handle()
     seen = []
     h.resource.draft_args = lambda rows: seen.append(rows) or "args"
