@@ -24,15 +24,15 @@ logger = logging.getLogger(__name__)
 
 
 class VerifyBackend(Enum):
-    """The kernel a verify step (``AttentionStep.verify``) runs on (`AttentionConfig.verify_backend`): a causal
-    one, or a draft block's (``hide_last``) over the keys FlashInfer's host plan cut."""
-    # FA3's wherever it can run the pool's verify steps (on an H200, 1.1 to 9 times as fast per layer as FlashInfer's
-    # default prefill kernel at spans 2 to 8), FlashInfer's elsewhere
+    """The kernel a verify step (``AttentionStep.verify``) runs on (`AttentionConfig.verify_backend`)."""
+    # FA3 for causal reads and blocks hiding keys where it can run them (on an H200, 1.1 to 9 times as fast per
+    # layer as FlashInfer's default prefill kernel at spans 2 to 8), a block kernel for fixed blocks hiding none
+    # (`FlashInferManager._block_kernel`), FlashInfer's paged kernels elsewhere
     AUTO = "auto"
     # FlashAttention-3's paged kernel (`FA3PagedWrapper`): Hopper and the ``flash_attn_3`` wheel, refused at load
     # where it can't run
     FA3 = "fa3"
-    # FlashInfer's prefill wrapper, as any other step of more than one query a row
+    # FlashInfer's paged kernels, or its trtllm-gen kernel for fixed blocks
     FLASHINFER = "flashinfer"
 
     @classmethod
