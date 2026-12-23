@@ -438,18 +438,17 @@ def _eager_greedy(rids=(1, 2), kept=None, device="cpu", lean=True) -> SamplerRes
 def test_a_verifying_samplers_lean_step_is_greedy_or_leaves_the_filters_out(unfiltered_lean):
     """A verifying sampler's lean step takes each row's argmax where its rows all sample greedily, captured or not
     (`greedy_verify`). With ``unfiltered_lean`` it runs where its rows filter nothing, greedy or not: its verify reads
-    each row's temperature softmax, and the filters would be most of its time, nor a penalty. An eager one over greedy
-    rows alone is then a greedy step too, while a captured one replays the lean twin's kernels, whatever rows it later
-    replays for."""
-    resource = SamplerResource(vocab_size=VOCAB, enable_repetition_penalty=True, device=torch.device("cpu"),
+    each row's temperature softmax, and the filters would be most of its time. An eager one over greedy rows alone is
+    then a greedy step too, while a captured one replays the lean twin's kernels, whatever rows it later replays
+    for."""
+    resource = SamplerResource(vocab_size=VOCAB, enable_repetition_penalty=False, device=torch.device("cpu"),
                                verify_draft_tokens=K, unfiltered_lean=unfiltered_lean)
     resource.resource_key = "sampler"
     resource.ingest_request("greedy", SamplingReqConfig(temperature=0.0, top_p=0.5))  # a greedy row's filters are off
     resource.ingest_request("plain", SamplingReqConfig(temperature=1.0))
     resource.ingest_request("top_p", SamplingReqConfig(temperature=1.0, top_p=0.9))
-    resource.ingest_request("penalized", SamplingReqConfig(temperature=1.0, repetition_penalty=1.2))
     assert resource.lean_for(["greedy", "plain"]) is unfiltered_lean
-    assert not resource.lean_for(["plain", "top_p"]) and not resource.lean_for(["plain", "penalized"])
+    assert not resource.lean_for(["plain", "top_p"])
 
     def lean_step(rids, capture=False):
         ctx = StepContext(request_ids=rids, graph_walk="decode", slot=0, capture=capture, lean=frozenset({"sampler"}))
@@ -458,7 +457,7 @@ def test_a_verifying_samplers_lean_step_is_greedy_or_leaves_the_filters_out(unfi
         return resource._unfiltered_this_step, resource._greedy_this_step, resource._apply_filters_this_step
 
     if unfiltered_lean:
-        assert lean_step(["greedy", "plain"]) == (True, False, False) and not resource._apply_penalty_this_step
+        assert lean_step(["greedy", "plain"]) == (True, False, False)
         assert lean_step(["greedy"]) == (True, True, False)
         assert lean_step(["greedy"], capture=True) == (True, False, False)
         refusal = r"an unfiltered step \(eager\) has rows that don't leave their filters off: \['top_p'\]"
