@@ -2001,10 +2001,10 @@ class InklingChatAdapter(TextChatAdapter):
     the only tool it declares.
 
     A named function, and ``"required"`` where the request's ``tools`` hold one tool, always get that call: the
-    prompt ends inside it (``forced_call``), as GLM's forced calls open, so the reply has no reasoning.
+    prompt ends inside it (``forced_call``), as GLM's forced calls open, so no reasoning comes before it.
     ``"required"`` over several tools is asked for and not held to, as on vLLM (SGLang can hold it with a
-    structural tag), so the reply may be text, with ``finish_reason: "stop"``. ``"required"`` allows several
-    calls, unless ``parallel_tool_calls`` is false.
+    structural tag), so the reply may be text, with ``finish_reason: "stop"``. A reply under ``"required"`` may
+    go on after its first call, with reasoning, text or more calls, unless ``parallel_tool_calls`` is false.
 
     ``parallel_tool_calls: false`` ends the request at the end of its first call, as does a named function, so a
     second call drops. ``reasoning_effort`` reaches the prompt as on the text chat, top level or in

@@ -10,7 +10,7 @@
 //! named function, which the prompt asks for in the reference renderer's words,
 //! the named function the only tool it declares. A named function, and
 //! `"required"` where the request's `tools` hold one tool, always get that call:
-//! the prompt ends inside it (`forced_call`), so the reply has no reasoning.
+//! the prompt ends inside it (`forced_call`), so no reasoning comes before it.
 //! Nothing holds `"required"` over several tools to a call, as on vLLM
 //! (`InklingChatAdapter` says what a client gets).
 //! `parallel_tool_calls: false` ends the request at the end of its first call,
