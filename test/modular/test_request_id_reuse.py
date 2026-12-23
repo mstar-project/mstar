@@ -691,6 +691,7 @@ def _bridge(s):
     bridge = RustFrontendBridge.__new__(RustFrontendBridge)
     bridge.server = s
     bridge._keys = {}
+    bridge._fanout_tasks = {}
     sent = []
     bridge._send = sent.append
     return bridge, sent
