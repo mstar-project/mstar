@@ -920,6 +920,19 @@ def test_resource_over_local_nodes_in_different_parallel_groups_is_refused(tmp_p
 # -- resources ----------------------------------------------------------------
 
 
+@pytest.mark.parametrize("node_groups,extra,pattern", [
+    (None, {}, r"^resources.kv: max_num_pages: auto needs gpu_memory_fraction"),
+    ([
+        {"node_names": ["llm"], "ranks": [0], "graph_walks": ["prefill"]},
+        {"node_names": ["llm"], "ranks": [1], "graph_walks": ["decode"]},
+    ], {"gpu_memory_fraction": 0.9}, r"^resources.kv: max_num_pages can't be auto where .* are placed apart"),
+], ids=["no-share", "prefill-and-decode-apart"])
+def test_a_pool_that_cannot_be_sized_at_boot_is_refused(node_groups, extra, pattern, tmp_path):
+    pool = PagedKVConfig(num_layers=1, num_kv_heads=1, head_dim=64, max_seq_len=64)
+    model = _Model(specs=[KVSpec(resource_key="kv", nodes={"llm"}, config=pool)], kv_labels={"kv": {"main": KVLabel()}})
+    _refused(model, _cfg(tmp_path, node_groups, resources={"kv": {"max_num_pages": "auto"}}, **extra), pattern)
+
+
 @pytest.mark.parametrize("specs,extra,pattern", [
     ([_Spec("kv", {"llm"})], {"kv_cache": {"max_num_pages": 8}}, r"top-level `kv_cache:` .* no longer read"),
     ([_Spec("kv", {"llm"})], {"resources": {"vk": {}}},

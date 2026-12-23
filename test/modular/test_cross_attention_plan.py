@@ -262,6 +262,16 @@ def test_an_unchanged_step_is_not_planned_again():
 
 
 
+def test_a_bucket_that_skips_its_plan_still_reads_its_own_pages():
+    """Buckets that shared a page list read each other's audio: a step of one request wrote its pages over those of
+    two, and the next step of the two skipped its plan, as their rows hadn't changed."""
+    manager = _manager()
+    manager.plan(AttentionStep(causal=False), _ctx(("r0", "r1"), _query([1, 1])))
+    manager.plan(AttentionStep(causal=False), _ctx(("r0",), _query([1])))
+    pair, single = (built["page_list"] for built in _RecordingWrapper.built)
+    assert pair is not single
+
+
 def test_a_dropped_preplan_leaves_no_plan_to_skip_to():
     """A preplan that never runs is dropped: the step that runs in its place on
     the same slot, over the same pages, plans again rather than reusing a plan

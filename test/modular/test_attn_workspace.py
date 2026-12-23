@@ -7,6 +7,7 @@ real one, which is what keeps `workspace._OVERFLOW` honest for a new FlashInfer.
 from __future__ import annotations
 
 import sys
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -423,7 +424,7 @@ def test_yaml_names_only_the_kernels_whose_plans_size_the_workspace(spec_class, 
     assert spec.config.flashinfer_backend == "cudnn", "the dense backend runs the ragged kernels"
 
 
-def test_the_engine_seals_between_sizing_and_capture(monkeypatch):
+def test_the_engine_grows_and_seals_between_sizing_and_capture(monkeypatch):
     """A growth during sizing moves wrappers whose only graphs were thrown away; one during
     capture would free memory a recorded graph reads."""
     events = []
@@ -443,19 +444,29 @@ def test_the_engine_seals_between_sizing_and_capture(monkeypatch):
             events.append("capture")
 
     class _Resource(StubResource):
+        sequence_bytes = 1
+
+        def grow(self, sequences):
+            events.append("grow")
+
         def seal_capture_buffers(self):
             events.append("seal")
 
     mgmt = make_mgmt(SimpleNamespace(warmup_compiles=lambda: None, resident_walks=frozenset))
     mgmt._slots.num_slots = 2
-    engine = make_engine(_resources={"attn": _Resource()}, _submodules={"dit": mgmt})
+    engine = make_engine(
+        _resources={"attn": _Resource()}, _submodules={"dit": mgmt}, _resource_nodes={"attn": {"dit"}},
+    )
     monkeypatch.setattr(engine_mod, "AcceleratorGraphRunner", _Runner)
     monkeypatch.setattr(engine, "_compile_regions", lambda: None, raising=False)
     monkeypatch.setattr(engine, "_build_piecewise_runners", lambda *args: {}, raising=False)
-    monkeypatch.setattr(engine, "_plan_captures", lambda *args: events.append("size"), raising=False)
+    plan = engine_mod.CapturePlan({"dit": {1}, "dit piecewise": set()}, {}, {}, 0, room=1, sized=frozenset({"dit"}))
+    monkeypatch.setattr(engine, "_plan_captures", lambda *args: events.append("size") or plan, raising=False)
+    monkeypatch.setattr(engine, "_capture_into", lambda plan, pool: nullcontext(), raising=False)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (0, 0))
     monkeypatch.setattr(engine, "_compile_submodules", lambda limits: None, raising=False)
     engine.warmup()
-    assert events == ["prepare", "size", "seal", "capture"]
+    assert events == ["prepare", "size", "grow", "seal", "capture"]
 
 
 # ---------------------------------------------------------------------------------------- real planner
