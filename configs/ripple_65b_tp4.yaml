@@ -8,7 +8,7 @@ resources:
     # 80 layers x 8 KV heads x 128 dims x 2 (k, v) x bf16 = 320 KiB a token, so 80 GiB over
     # the TP group (pages of 128 tokens of every layer, whatever page the window derives). A
     # request holds every token of the 16 full layers but only the last ~1024 of the 64
-    # sliding ones (all of a prompt's until its prefill commits).
+    # sliding ones (and a 2048-token prefill chunk more while a prompt fills).
     max_num_pages: 2048
 
 node_groups:
