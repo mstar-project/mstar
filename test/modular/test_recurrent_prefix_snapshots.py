@@ -104,11 +104,10 @@ def _build(
 
 def _pool(
     prefix_slots: int = 2, world_size: int = 1, prefix_cache: bool = True, prefix_cache_tp: bool = True,
-    caller: bool = False,
 ) -> RecurrentStatePool:
     config = RecurrentStateConfig(
         num_layers=2, blocks={"state": RecurrentBlockConfig(shape=(3,), dtype=torch.float32)},
-        max_slots=4, prefix_slots=prefix_slots, kv_cache="kv", caller_snapshots=caller,
+        max_slots=4, prefix_slots=prefix_slots, kv_cache="kv",
     )
     pool = _build(config, world_size, prefix_cache, prefix_cache_tp)
     pool.bind_kv(_StubChains())
@@ -490,7 +489,7 @@ _SHAPES = {
         [_kv_spec("kv", {"LLM"}), _kv_spec("draft", {"LLM"}, prefix_cache=False), *_pool_specs({"LLM"})],
         {"kv", "draft"}, {"LLM": 1}, set(),
     ),
-    # the same with no recurrent pool to name the drafter as its peer: the shut pool alone shuts the node
+    # the same with no recurrent pool: the shut KV pool alone shuts the node
     "a_kv_pool_shut_beside_an_open_one_and_no_pool": (
         [_kv_spec("kv", {"LLM"}), _kv_spec("draft", {"LLM"}, prefix_cache=False)],
         {"kv", "draft"}, {"LLM": 1}, set(),
@@ -580,28 +579,6 @@ def test_a_value_each_prompt_rewrites_keeps_no_cache_shut(prefill_rewrites):
     else:
         assert opened == set(), "a hit would skip the steps that wrote the seed"
         assert len(problems) == 1 and "'seed' cannot serve a request" in problems[0], problems
-
-
-def test_a_short_conv_value_keeps_its_own_snapshots_keyed_by_the_array_over_its_layers():
-    """A `ShortConv`'s caller writes the Value's blocks, so its kernels write the snapshots too (Inkling 2's SCONV):
-    the pool keys them by the paged array over its own layers, not a drafter's beside it, whose pages it still places
-    its snapshots on, its cache opens, and the keyed node loads with no resource over the pool."""
-    from mstar.engine.state import Array, Attend, Causal, Entry, KVEntry, Read, ShortConv, TensorType, Value
-    from mstar.engine.state.adapters import build_specs
-
-    def paged(name: str, layers: set[int]) -> Array:
-        return Array(name, nodes={"LLM"}, layers=frozenset(layers), entry=KVEntry(heads=1, head_dim=8), max_len=64,
-                     reads={f"{name}_attn": Read(mask=Causal(), op=Attend(q_heads=1))})
-
-    conv = Value("conv", nodes={"LLM"}, layers=frozenset({0, 1}),
-                 updates={"short": ShortConv(kernel=4, writes_snapshots=True)},
-                 entry=Entry({"conv": TensorType((1, 4, 8), dtype=torch.bfloat16)}))
-    specs = {spec.resource_key: spec for spec in build_specs([paged("kv", {0, 1}), paged("draft", {0}), conv])}
-    assert specs["conv"].config.kv_cache == "kv" and specs["conv"].writes_prefix_snapshots
-    assert specs["conv"].config.kv_peers == ("draft",)
-    specs["conv"].config.prefix_slots = 2
-    assert {"kv", "draft", "conv"} <= opening_prefix_caches(specs.values(), {"LLM": 1}, checkpoint_named=True)
-    assert not list(_unskippable_resources(list(specs.values()), _Keyed()))
 
 
 @pytest.mark.parametrize("fields, cause", [
@@ -757,18 +734,13 @@ def test_a_prefill_keeps_no_boundary_a_snapshot_already_holds():
     assert not pool._snap_writes and len(pool._snap_free) == free, "a duplicate evicted a snapshot"
 
 
-@pytest.mark.parametrize("caller", [False, True], ids=["backend", "caller"])
-def test_a_prefill_hands_its_kept_states_to_the_backend_and_commit_files_them(caller):
-    """Where the model's own kernels write the snapshots (`caller_snapshots`, a `ShortConv`'s), the targets also go to
-    the device, two a row, the rest (0, 0, the sink)."""
-    pool = _pool(caller=caller)
+def test_a_prefill_hands_its_kept_states_to_the_backend_and_commit_files_them():
+    pool = _pool()
     step = _prefill(pool, "a", A[:19], hit=None)
     pool.plan(step, _ctx("a"))
     slot = pool._snap_writes[("a", "main", 16)].slot
     assert pool.addressing().snapshots == (SnapshotTarget(0, 16, slot),)
     assert pool.addressing().snapshot_every == PAGE
-    rows = pool.addressing().snapshot_rows
-    assert (rows.tolist() == [[0, 16, slot], [0, 0, pool.pad_index]]) if caller else rows is None
     pool.commit(step, _ctx("a"))
     assert pool._snap_by_key[pool._kv.chain_key("a", "main", 4)] == slot
     assert pool._slots["a"]["main"].tokens == 19, "later boundaries would be placed from the wrong length"
@@ -837,43 +809,16 @@ def test_a_chunk_of_one_page_keeps_its_end_so_a_budget_of_a_page_still_keeps_sna
     )
 
 
-@pytest.mark.parametrize("caller", [False, True], ids=["backend", "caller"])
-def test_snapshots_sit_where_every_kv_pool_on_the_node_ends_a_page(caller):
-    """Inkling 2's shipped pages: 320 tokens for the target's KV, 128 for the drafter's beside it. A hit skips its
-    tokens in both, so the length they agree on ends a page of each only every 640 tokens. Snapshots on the target's
-    pages alone would keep a 1000-token prompt at 960, past the 896 the drafter holds, and its resend would restore
-    nothing."""
-    config = RecurrentStateConfig(
-        num_layers=2, blocks={"state": RecurrentBlockConfig(shape=(3,), dtype=torch.float32)},
-        max_slots=4, prefix_slots=2, kv_cache="kv", kv_peers=("draft",), caller_snapshots=caller,
-    )
-    assert RecurrentStateSpec(resource_key="state", nodes={NODE}, config=config).depends_on() == {"kv", "draft"}
-    pool = RecurrentStatePool(torch.device("cpu"), config, name="state")
-    pool.bind_dependencies({"kv": _StubChains(320), "draft": _StubChains(128)})
-    tokens = list(range(1000))
-    step = _prefill(pool, "a", tokens, hit=None)
-    assert _kept(pool) == {640: 640}
-    pool.plan(step, _ctx("a"))
-    assert pool.addressing().snapshot_every == 640
-    pool.commit(step, _ctx("a"))
-    pool.ingest_request("b")
-    pool._kv.add("b", tokens)
-    resources = {"kv": _StubHit(960), "draft": _StubHit(896), "state": pool}
-    agreed = StepRunner(resources, node_resources={NODE: list(resources)}).resolve_cached_prefix("b", NODE, WALK, None)
-    assert agreed.tokens == 640, "the resend restores no snapshot both KV pools can serve"
-    assert pool.chunk_alignment == 640, "the scheduler would cut chunks off the grid both pools' pages share"
-
-
-def test_snapshots_sit_where_a_hit_on_every_group_of_each_kv_pool_ends():
+def test_snapshots_sit_where_a_hit_on_every_group_of_the_kv_pool_ends():
     """A KV pool that keeps windows in 64-token pages beside its 184-token ones serves a hit only where both end,
     every 1,472 tokens (`KVManager.hit_unit`). Snapshots on the 184-token pages kept a 1,800-token prompt at 1,656,
-    and its first resend, which both pools could serve to 1,472, restored nothing."""
+    and its first resend, which the KV pool could serve to 1,472, restored nothing."""
     config = RecurrentStateConfig(
         num_layers=2, blocks={"state": RecurrentBlockConfig(shape=(3,), dtype=torch.float32)},
-        max_slots=4, prefix_slots=2, kv_cache="kv", kv_peers=("draft",),
+        max_slots=4, prefix_slots=2, kv_cache="kv",
     )
     pool = RecurrentStatePool(torch.device("cpu"), config, name="state")
-    pool.bind_dependencies({"kv": _StubChains(184, unit=1472), "draft": _StubChains(184, unit=1472)})
+    pool.bind_dependencies({"kv": _StubChains(184, unit=1472)})
     tokens = list(range(1800))
     step = _prefill(pool, "a", tokens, hit=None)
     assert _kept(pool) == {1472: 1472}
@@ -881,9 +826,9 @@ def test_snapshots_sit_where_a_hit_on_every_group_of_each_kv_pool_ends():
     pool.commit(step, _ctx("a"))
     pool.ingest_request("b")
     pool._kv.add("b", tokens)
-    resources = {"kv": _StubHit(1472), "draft": _StubHit(1472), "state": pool}
+    resources = {"kv": _StubHit(1472), "state": pool}
     agreed = StepRunner(resources, node_resources={NODE: list(resources)}).resolve_cached_prefix("b", NODE, WALK, None)
-    assert agreed.tokens == 1472, "the first resend restores no snapshot the KV pools can serve"
+    assert agreed.tokens == 1472, "the first resend restores no snapshot the KV pool can serve"
 
 
 def test_a_chunk_that_starts_off_the_page_grid_keeps_no_boundary():
