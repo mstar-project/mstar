@@ -453,7 +453,7 @@ def test_plan_uses_host_addressing_without_device_readback(monkeypatch):
 
 
 def test_mamba2_varlen_layout_and_view():
-    """mamba2_varlen_layout packs starts/lens/chunk_offsets/snapshots/chunks with fixed capture capacity."""
+    """mamba2_varlen_layout packs chunk boundaries and snapshots with fixed capture capacity."""
     from mstar.engine.resources.linear_attn.mamba2_kernels import (
         MAMBA2_PREFILL_CHUNK,
         mamba2_static_chunks,
@@ -466,19 +466,54 @@ def test_mamba2_varlen_layout_and_view():
     raw = mamba2_varlen_layout(
         spans, num_tokens=384, chunk=MAMBA2_PREFILL_CHUNK, snapshots=snaps, null_slot_id=SINK_SLOT,
     )
-    cap = mamba2_static_chunks(len(spans), 384, MAMBA2_PREFILL_CHUNK)
-    assert len(raw) == 3 * 4 + 4 * 4 + 2 * cap
+    cap = mamba2_static_chunks(len(spans), 384, MAMBA2_PREFILL_CHUNK, has_snapshots=True)
+    assert len(raw) == (3 * 4 + 2) + 4 * 4 + 2 * cap
 
     view = mamba2_varlen_view(torch.tensor(raw, dtype=torch.int32), len(spans), has_snapshots=True)
     assert view.num_chunks == cap
-    assert view.starts.tolist() == [0, 150, 150, 278]
-    assert view.lens.tolist() == [150, 0, 128, 17]
-    assert view.chunk_offsets.tolist() == [0, 2, 2, 3]
-    assert view.snap_off.tolist() == [48, 128, 0, 0, 128, 0, 0, 0]
+    assert view.cu_seqlens.tolist() == [0, 150, 150, 278, 295]
+    assert view.last_chunk_indices.tolist() == [2, 2, 3, 4]
+    assert view.final_chunk_indices.tolist() == [2, -1, 3, 4]
+    # Row 0 splits at 48, 128, 150. Row 2 is [150, 278), row 3 is [278, 295), and tail chunks are 0-len.
+    assert view.cu_chunk_seqlens[:6].tolist() == [0, 48, 128, 150, 278, 295]
+    assert all(x == 295 for x in view.cu_chunk_seqlens[6:].tolist())
+    assert view.seq_idx[:5].tolist() == [0, 0, 0, 2, 3]
+    assert view.snap_chunk_idx.tolist() == [0, 1, -1, -1, 3, -1, -1, -1]
     assert view.snap_slot.tolist() == [7, 8, SINK_SLOT, SINK_SLOT, 9, SINK_SLOT, SINK_SLOT, SINK_SLOT]
-    pairs = view.chunks.view(-1, 2).tolist()
-    assert pairs[:4] == [[0, 0], [0, 1], [2, 0], [3, 0]]
-    assert all(p == [-1, 0] for p in pairs[4:])
+
+
+def test_mamba2_can_capture_step_rejects_small_snapshot_page():
+    """Prefill capture declines when prefix caching uses pages smaller than conv_width."""
+    from types import SimpleNamespace
+
+    from mstar.engine.resources.linear_attn.config import LinearAttnStep
+
+    geom = Mamba2Geometry(num_heads=4, head_dim=8, state_size=8, n_groups=2, conv_kernel_size=4)
+    mgr = Mamba2Manager(
+        config=LinearAttnConfig(variant="mamba2", recurrent_state="mamba_state"),
+        geometry=geom,
+        num_layers=1,
+        state_dtype=torch.float32,
+        has_sink=True,
+        device=torch.device("cuda"),
+    )
+    prefill = LinearAttnStep(segments=(Segment("r1", "main", 32),))
+    decode = LinearAttnStep(segments=(Segment("r1", "main", 1),))
+
+    mgr._pool = SimpleNamespace(
+        config=SimpleNamespace(prefix_slots=8),
+        keyed_walks=lambda label: frozenset({"predict"}),
+        chunk_alignment=2,
+    )
+    assert mgr.can_capture_step(prefill) is False
+    assert mgr.can_capture_step(decode) is True
+
+    mgr._pool = SimpleNamespace(
+        config=SimpleNamespace(prefix_slots=8),
+        keyed_walks=lambda label: frozenset({"predict"}),
+        chunk_alignment=16,
+    )
+    assert mgr.can_capture_step(prefill) is True
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton varlen Mamba-2 prefill needs a GPU")

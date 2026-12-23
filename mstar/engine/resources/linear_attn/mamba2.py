@@ -104,6 +104,7 @@ class Mamba2Plan:
     conv_metadata: ConvMetadata | None = None
     seqlens_cpu: torch.Tensor | None = None
     varlen: Mamba2Varlen | None = None
+    has_initial_states: bool = True
     conv_snap_pos: torch.Tensor | None = None
     conv_snap_slot: torch.Tensor | None = None
 
@@ -163,13 +164,22 @@ class Mamba2Manager(LinearAttnManager):
             self._chunk_scan = resolve_mamba_chunk_scan()
 
     def can_capture_step(self, step: LinearAttnStep, spec: CGSlotSpec | None = None) -> bool:
-        del spec
         spans = [max(seg.span, 0) for seg in step.segments or ()]
         if not spans:
             return False
-        if self._device.type == "cuda":
+        is_decode = all(s == 1 for s in spans) and (spec is None or spec.max_row_tokens == 1)
+        if is_decode:
             return True
-        return all(s == 1 for s in spans)
+        if self._device.type != "cuda":
+            return False
+        if (
+            self._pool is not None
+            and self._pool.config.prefix_slots > 0
+            and any(self._pool.keyed_walks(seg.label) for seg in step.segments or ())
+            and self._pool.chunk_alignment < self.geometry.conv_kernel_size - 1
+        ):
+            return False
+        return True
 
     # Step lifecycle
 
@@ -250,8 +260,10 @@ class Mamba2Manager(LinearAttnManager):
                 conv_block = torch.full((2 * conv_cap,), PAD_SLOT_ID, dtype=torch.int32, device=self._device)
                 batch_ptr, offset_ptr = conv_block[:conv_cap], conv_block[conv_cap:]
                 conv_meta = self._make_conv_metadata(batch_ptr, offset_ptr, conv_cap, conv_cap)
-                n_chunks = mamba2_static_chunks(num_rows, num_tokens, MAMBA2_PREFILL_CHUNK)
-                layout_len = 3 * num_rows + (4 * num_rows if has_snaps else 0) + 2 * n_chunks
+                n_chunks = mamba2_static_chunks(
+                    num_rows, num_tokens, MAMBA2_PREFILL_CHUNK, has_snapshots=has_snaps,
+                )
+                layout_len = (3 * num_rows + 2) + (4 * num_rows if has_snaps else 0) + 2 * n_chunks
                 varlen_buf = torch.zeros(layout_len, dtype=torch.int32, device=self._device)
                 snap_pos_buf = (
                     torch.zeros(2 * num_rows, dtype=torch.int32, device=self._device) if has_snaps else None
@@ -370,10 +382,13 @@ class Mamba2Manager(LinearAttnManager):
             cu_seqlens = conv_meta = seqlens_cpu = varlen = conv_snap_pos = conv_snap_slot = None
             host_slots: tuple[int, ...] = ()
             host_has_state: tuple[bool, ...] = ()
+            has_initial_states = True
             if not is_decode and split is None and self._device.type == "cuda":
                 cu_seqlens, conv_meta, seqlens_cpu, varlen, conv_snap_pos, conv_snap_slot = (
                     self._build_prefill_stage(label, spans, snaps, ctx)
                 )
+                if ctx.slot_lease is None and addr.host_has_state is not None:
+                    has_initial_states = any(addr.host_has_state[:num_rows])
             elif not is_decode:
                 host_slots = (
                     tuple(addr.host_slot_indices[:num_rows])
@@ -401,6 +416,7 @@ class Mamba2Manager(LinearAttnManager):
                 conv_metadata=conv_meta,
                 seqlens_cpu=seqlens_cpu,
                 varlen=varlen,
+                has_initial_states=has_initial_states,
                 conv_snap_pos=conv_snap_pos,
                 conv_snap_slot=conv_snap_slot,
             )
@@ -597,6 +613,7 @@ class Mamba2Manager(LinearAttnManager):
                 d=d, dt_bias=dt_bias, dt_softplus=True,
                 time_step_limit=self._time_step_limit,
                 pad_slot_id=PAD_SLOT_ID, null_slot_id=self._null_slot_id,
+                has_initial_states=plan.has_initial_states,
             )
         return self._scan_rows(plan, x, dt, b, c, ssm_layer, a, d, dt_bias)
 
