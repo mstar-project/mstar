@@ -24,7 +24,6 @@ resources:
   kv_cache:
     max_num_pages: 1025
     page_size: 128
-    prefix_cache_tp: true
   kda_state:
     # 64 requests plus the pool's sink, ~74 MB/slot/rank at TP2
     max_slots: 65

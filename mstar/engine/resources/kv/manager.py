@@ -671,7 +671,7 @@ class KVManager(AttentionResource):
         # the cache is sized off the placement, and off the head counts `build` sharded
         placement = cfg.place(joint_comm_group, name)
         if joint_comm_group is not None:
-            tp_cache = joint_comm_group.world_size > 1 and cfg.prefix_cache and cfg.prefix_cache_tp
+            tp_cache = joint_comm_group.world_size > 1 and cfg.prefix_cache and cfg.shut_over_ranks is None
             if tp_cache and cfg.cpu_offload_pages > 0:
                 raise ValueError(
                     f"KV {name}: prefix_cache_tp can't be combined with cpu_offload_pages="
