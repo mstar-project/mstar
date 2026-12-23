@@ -60,12 +60,32 @@ def test_a_copy_back_to_the_device_doesnt_wait_behind_copies_to_the_host():
     pool = HostPool(1 << 12, device)
     busy = torch.cuda.Stream()
     with busy:
-        torch.cuda._sleep(1 << 30)  # the step a copy to the host waits for is still running
+        # A first float fill during the delay can stall unrelated streams. Run it first on
+        # the step's stream so the event covers the write and both copy streams start cold.
+        src = torch.ones(256, device=device, dtype=torch.float32)
+        torch.cuda._sleep(1 << 30)
     step_done = torch.Event(device=device)
     step_done.record(busy)
-    out = pool.copy_out(torch.ones(256, device=device), pool.take(1 << 10), step_done)
+    out = pool.copy_out(src, pool.take(src.nbytes), step_done)
 
-    _, ready = pool.copy_in(pool.view(pool.take(1 << 10), torch.float32, torch.Size([256])))
+    other = pool.view(pool.take(src.nbytes), src.dtype, src.shape)
+    other.fill_(2)
+    pending = not step_done.query()
+    back, ready = pool.copy_in(other)
     ready.synchronize()
+    overlapped = not out.landed.query()
+    out.landed.synchronize()
 
-    assert not out.landed.query(), "the copy back waited for a copy to the host it doesn't read"
+    assert pending, "the step was already complete before the copy back started"
+    assert overlapped, "the copy back waited for a copy to the host it doesn't read"
+    assert back.tolist() == [2.0] * 256
+    assert out.view.tolist() == [1.0] * 256
+
+
+def test_empty_view_at_end_of_full_pool():
+    pool = HostPool(32, torch.device("cpu"))
+    full = pool.take(32)
+    assert full == HostSlice(0, 32)
+    empty = pool.view(HostSlice(32, 0), torch.float32, torch.Size((0, 2)))
+    assert empty.shape == (0, 2) and empty.dtype == torch.float32
+    pool.give(full)

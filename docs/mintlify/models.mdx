@@ -52,6 +52,7 @@ Every model takes native `/generate` requests. The OpenAI column lists the OpenA
 | `ripple_65b` | `ripple_65b_tp4.yaml` | 4 | `bagel` | chat | Experimental | Apache-2.0 | [text → text](/models/ripple#run-ripple-65b) |
 | `command_a_plus` | `command_a_plus_tp4.yaml` | 4 | `command_a_plus` | none | Experimental | Apache-2.0 | [text, image → text](/models/command-a-plus#run-command-a-plus) |
 | `inkling2_mini` | `inkling2_mini.yaml` | 1 | `qwen3` | chat | Beta, ran on H100, Dec 2026 | Apache-2.0 | [text → text](/models/inkling2#run-inkling2-mini) |
+| `tlp` | `tlp.yaml` | 1 | `tlp` | none | Experimental, ran on A100, Dec 2026 | OpenMDW-1.1 | [text, table → text](/models/tlp#run-tlp) |
 | `glm52` | `glm52_tp8.yaml` | 8 | `glm` | chat |  | MIT | [text → text](/models/glm#run-glm52) |
 | `glm5_next` | `glm5_next_tp8.yaml` | 8 | `glm` | chat |  | MIT | [text, image, video → text](/models/glm#run-glm5-next) |
 | `qwen3_omni` | `qwen3omni_2gpu.yaml` | 2 | `qwen3_omni` | chat, speech | Ran on 2× H200, Nov 2026 | Apache-2.0 | [text, image, audio, video → text, audio](/models/qwen3-omni#run-qwen3-omni) |
@@ -157,7 +158,7 @@ Every model takes native `/generate` requests. The OpenAI column lists the OpenA
 
 ## Native-only models {#no-openai-adapter}
 
-Use the native client for Command A+, MiniCPM-o, π0.5, Waypoint, LingBot-World, V-JEPA 2 and V-JEPA 2-AC. The pi0.5 DROID layout also speaks the [openpi policy protocol](/reference/websocket#openpi-websocket). Nemotron VoiceChat supports [OpenAI Realtime](/clients#realtime-conversation).
+Use the native client for Command A+, MiniCPM-o, TLP, π0.5, Waypoint, LingBot-World, V-JEPA 2 and V-JEPA 2-AC. The pi0.5 DROID layout also speaks the [openpi policy protocol](/reference/websocket#openpi-websocket). Nemotron VoiceChat supports [OpenAI Realtime](/clients#realtime-conversation).
 
 ## Size a deployment {#gpu-memory}
 

@@ -94,5 +94,5 @@ Decode, image prefills packed up to 5120 tokens, and the encoder replay CUDA gra
 
 - There is no n-gram repetition ban yet (the model card's `no_repeat_ngram_size`, vLLM's `NGramPerReqLogitsProcessor`), so a page that loops runs to `max_output_tokens`.
 - Video and audio input are refused.
-- The chat route refuses tool calls, `n` above 1, stop sequences and OpenAI `logprobs`.
+- The chat route refuses tool calls, `n` above 1 and OpenAI `logprobs`.
 - `baidu/Unlimited-OCR` shares the architecture but attends with R-SWA: generated tokens see the whole prompt plus the last 128 generated tokens. No read on the state contract keeps that yet, so its checkpoint is refused at load.
