@@ -42,7 +42,7 @@ A group's `ranks` form lockstep instances of `cfg_size * sp_size * tp_size` rank
 | Key | Default | Meaning |
 |---|---|---|
 | `rank_devices` | rank `n` on device `n` | Mapping of rank to device index, so several ranks share a GPU, for example `{1: 0}`. |
-| `gpu_memory_fraction` | unset | Share of its GPU's memory a worker plans its graph captures within, for workers that share a GPU. It counts PyTorch allocations, not the CUDA context or NCCL buffers. Unset, capture plans against whatever is free. |
+| `gpu_memory_fraction` | unset | Share of its GPU's memory a worker plans its graph captures and [`auto`](#auto-pools) KV pools within. `auto` needs it, and so do workers that share a GPU. It counts PyTorch allocations, not the CUDA context or NCCL buffers. Unset, capture plans against whatever is free. |
 | `colocate_workers` (alias `mps`) | `false` | Colocate workers sharing one GPU. On NVIDIA, the conductor starts a CUDA MPS daemon (needs `nvidia-cuda-mps-control` on `PATH`). On AMD ROCm, the config starts with no daemon because the GPU schedules each worker's hardware queues directly (overlap gains are unmeasured on AMD). |
 
 ## Model setup {#model-setup}
@@ -144,6 +144,18 @@ Each declaration in a model's `declare_state` becomes a resource. A deployment t
 | `Sampler` | `SamplerSpec` | the sampler's name | `enable_logprobs`, `enable_processed_logprobs`, `greedy_capture` |
 | `SeqShard` | `SeqShardSpec` | the shard's name | `min_tokens`, `exchange` (`auto`, `none`, `ulysses`, `all_gather`, `ring`) |
 | `lora_roots()` | `LoraSpec`, only with a `resources: lora:` block | `lora`, and each node's pool is `lora@<node>` | `max_slots`, `max_rank`, `cpu_capacity`, `adapters`, `targets`, `runtime_updates`, `runtime_update_timeout_s`, `dtype` (the slot weights’) |
+
+<a id="auto-pools"></a>
+
+<Accordion title="Size a KV pool at boot">
+`max_num_pages: auto` gives a paged KV pool what is left of `gpu_memory_fraction` once the weights, the captured graphs and the largest step boot ran have their share. Pools that set it grow together, each to the pages of the same number of `max_seq_len` sequences. A pool opens with the pages of one, so set the pool's `max_seq_len` to the longest request the deployment serves.
+
+Boot logs the pages each pool got and how many full-length sequences they hold. Where a full pool would stall requests, set `max_concurrent_requests` from that count.
+
+Leave room for what boot doesn't measure: decoded images, the tensors passed between nodes, steps larger than every captured shape, and nodes that capture nothing. On an H200, eight 4096 × 4096 images at a time took Qwen3-Omni 8.4 GiB.
+
+Startup refuses `auto` for a pool that another worker reads (prefill and decode placed apart), for one that a `max_slots_of` names, and for one whose nodes boot can't measure: off CUDA and ROCm, or where they capture no graphs.
+</Accordion>
 
 <a id="resource-dtype"></a>
 
