@@ -7,14 +7,14 @@ communicator, its built resources and capture results, and live process
 groups across ranks.
 """
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from typing import Any, NamedTuple
 
 from mstar.distributed.base import ShardingConfig
 from mstar.engine.precision import deployment_precisions
 from mstar.engine.resources.lora.serving import refuse_unresolved_lora_adapters
 from mstar.engine.resources.sequence_shard import SeqShardSpec
-from mstar.engine.state.adapters import spec_overrides, state_setup
+from mstar.engine.state.adapters import paged_pools, spec_overrides, state_setup
 from mstar.engine.state.analysis import deployment_problems, split_read_problems, state_declaration_problems
 from mstar.model.base import (
     Model,
@@ -27,7 +27,7 @@ from mstar.model.multimodal import SUPPORTED_MODALITIES
 from mstar.validation.client_streams import check_client_streams
 from mstar.validation.knobs import check_knobs
 from mstar.validation.placement import check_worker_graphs, node_groups_problems, routing_weights_problems
-from mstar.validation.resources import check_resources, resources_shape_problem
+from mstar.validation.resources import check_resources, kv_format_problems, resources_shape_problem
 
 
 class DeploymentError(ValueError):
@@ -81,6 +81,16 @@ def _lora_root_problems(model: Model) -> list[str]:
         f"lora_roots() declares roots on {astray}, which are not nodes of the model: a pool there binds no node, "
         "so an adapter's modules on them would load and never apply"
     ]
+
+
+def node_sp_sizes(worker_graphs: Iterable[WorkerGraph]) -> dict[str, int]:
+    """Each node's SP size, the largest over the worker graphs that run it: a node can split in one walk's graph
+    (its prefill) and not in another's (its decode)."""
+    sizes: dict[str, int] = {}
+    for graph in worker_graphs:
+        for node in graph.section.get_nodes():
+            sizes[node] = max(sizes.get(node, 1), graph.sp_size)
+    return sizes
 
 
 def validate_deployment(
@@ -203,10 +213,8 @@ def validate_deployment(
         problems += _checked("checking the node resources", check_resources, model, specs, checked_config)
         if resources_readable and deployment is not None:
             # from the finished specs (overrides and `derive` applied), as the engine passes them
-            sp_nodes = {
-                node for graph in deployment.worker_graphs if graph.sp_size > 1
-                for node in graph.section.get_nodes()
-            }
+            sp_sizes = node_sp_sizes(deployment.worker_graphs)
+            sp_nodes = {node for node, sp in sp_sizes.items() if sp > 1}
             split = {
                 node: spec.labels for spec in specs if isinstance(spec, SeqShardSpec) and spec.splits
                 for node in spec.nodes & sp_nodes
@@ -215,6 +223,7 @@ def validate_deployment(
             problems += _checked(
                 "checking the split reads", split_read_problems, model.declare_state(), sdpa_reads, split,
             )
+            problems += kv_format_problems(specs, paged_pools(model.declare_state()), sp_sizes)
         # the placement checks see what the workers build of them
         try:
             specs = built_resources(specs)
