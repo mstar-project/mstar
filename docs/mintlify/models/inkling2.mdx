@@ -136,7 +136,7 @@ reply = client.chat.completions.create(
 print(reply.choices[0].message.content)
 ```
 
-- Each image uses `ceil(height / 40) × ceil(width / 40)` image tokens, plus message framing. An 800 × 600 image uses 300 image tokens. The total across one request is capped at 8,192 image tokens. These count toward the model context. Upload and decoded pixel limits also apply.
+- Each image uses `ceil(height / 40) × ceil(width / 40)` image tokens, plus message framing. An 800 × 600 image uses 300 image tokens and a 12-megapixel photo 7,676. One image can use up to 8,192, and all the images of a request, including those of earlier chat turns, up to 65,536. Image tokens count toward the model context. Upload and decoded pixel limits also apply.
 - The loader reads PNG, JPEG, WebP and GIF. It takes the first frame, applies EXIF orientation, composites transparency on a gray checkerboard and pads the right and bottom edges without resizing.
 - Prefix caching keys both text tokens and image digests across turns, including with DSpark enabled.
 
@@ -181,7 +181,7 @@ The draft count is not a setting. With drafting enabled, a `repetition_penalty` 
 
 - Inputs are text and, with [vision](#vision) enabled, still images. Video and audio inputs are unsupported.
 - Prefix caching is on for text and image prompts in all four configs, and a hit restores each short convolution's state from a snapshot (`resources.sconv.prefix_slots`, 128). A hit skips only up to the last snapshot, which sits where a page of every KV pool ends: each `kv_cache` page, or with DSpark each boundary a `kv_cache` page and a `draft_kv` page share. With DSpark, a later turn reuses the earlier prompts (text and images) but not the replies, since a verify step's rejected drafts stay in its pages until the next step. Without drafting, replies are reused too.
-- In the two DSpark configs, each prompt chunk of up to 8,192 tokens runs alone while running decode requests wait for it, because drafting deployments do not run mixed prefill+decode steps.
+- In the two DSpark configs, and for prompts with images in the vision config without DSpark, each prompt chunk of up to 8,192 tokens runs alone while running decode requests wait for it. Mixed prefill and decode steps take only text prompts, and drafting deployments run none.
 - One GPU. The model has no tensor-parallel layers yet.
 - A `min_p` above 0 is refused, since the checkpoint sets none.
 - Logprobs are off in the default config, so a request that sets `return_logprobs` is refused.

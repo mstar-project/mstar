@@ -146,7 +146,7 @@ def test_an_image_past_the_token_limit_is_refused_and_one_at_it_is_taken():
     model._image_settings = {"tile": 1, "mean": 0.5, "std": 0.5, "rescale": 1 / 255}
     taken = model._image_intake(torch.zeros(3, 64, 128, dtype=torch.uint8), {})
     assert taken.inputs["pixel_values"].shape[0] == MAX_IMAGE_TOKENS
-    with pytest.raises(ValueError, match=f"at most {MAX_IMAGE_TOKENS} image tokens"):
+    with pytest.raises(ValueError, match=f"at most {MAX_IMAGE_TOKENS} tokens per image"):
         model._image_intake(torch.zeros(3, 64, 129, dtype=torch.uint8), {})
 
 
@@ -168,7 +168,7 @@ def test_an_image_over_the_token_limit_is_refused_before_its_pixels_are_decoded(
 
     monkeypatch.setattr(ImageFile.ImageFile, "load", decode)
     monkeypatch.setattr(torchvision.io, "decode_image", decode)
-    with pytest.raises(ValueError, match=f"image tokens per request, got {MAX_IMAGE_TOKENS + 1}"):
+    with pytest.raises(ValueError, match=f"tokens per image, and this one takes {MAX_IMAGE_TOKENS + 1}"):
         model.load_image(str(path), "cpu")
     path.write_bytes(b"not an image")
     with pytest.raises(ValueError, match="not in a format this server can read"):

@@ -309,14 +309,14 @@ class Inkling2Model(MultimodalDecoderModel):
 
     def _image_intake(self, image: torch.Tensor, metadata: dict) -> PreparedMedia:
         """One image's tiles, bf16 as the reference hands them to the tower, and a token per tile."""
-        from mstar.model.inkling2.processing import check_image_tokens, image_tiles
+        from mstar.model.inkling2.processing import image_tiles, image_tokens
 
         s = self._image_settings
         height, width = image.shape[-2:]
         if height <= 0 or width <= 0:
             raise ValueError("Inkling 2 needs an image with positive height and width")
         tile = int(s["tile"])
-        check_image_tokens(-(-height // tile) * -(-width // tile))
+        image_tokens(height, width, tile)
         tiles, (rows, columns) = image_tiles(as_uint8_chw(image), tile, s["mean"], s["std"], s["rescale"])
         return PreparedMedia({"pixel_values": tiles.to(torch.bfloat16)}, [rows * columns], [(1, rows, columns)])
 
@@ -328,7 +328,7 @@ class Inkling2Model(MultimodalDecoderModel):
             raise ValueError("messages must be a list of chat messages")
         images = raw.get("image", ())
         if images:
-            from mstar.model.inkling2.processing import check_image_tokens
+            from mstar.model.inkling2.processing import MAX_REQUEST_IMAGE_TOKENS, image_tokens
 
             tile = int(self._image_settings["tile"])
             slots = 0
@@ -338,8 +338,10 @@ class Inkling2Model(MultimodalDecoderModel):
                 h, w = image.shape[1:]
                 if h <= 0 or w <= 0:
                     raise ValueError("Inkling 2 needs an image with positive height and width")
-                slots += -(-h // tile) * -(-w // tile)
-            check_image_tokens(slots)
+                slots += image_tokens(h, w, tile)
+            if slots > MAX_REQUEST_IMAGE_TOKENS:
+                raise ValueError(f"Inkling 2 accepts at most {MAX_REQUEST_IMAGE_TOKENS} image tokens per request, "
+                                 f"got {slots}")
         try:
             # One placeholder per image. media_intake expands each to its prepared grid's slots.
             ids = self.prompt.render(messages or messages_from_parts(parts), kwargs,
