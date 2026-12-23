@@ -305,9 +305,8 @@ class RecurrentStateConfig:
     # TODO: derive this from (backend, dtype, ...) automatically.
     disable_sink_slot: bool = False
 
-    # Snapshots kept for prefix reuse, in slots past max_slots: the state a
-    # prompt reached at a page boundary of `kv_cache`, under that page's key.
-    prefix_slots: int = 0
+    # The KV cache whose hits this pool restores the state for. While that cache is open, prompts save their state at
+    # its page boundaries, in its pages (`StatePages`). None where no kernel here can write a state to save.
     kv_cache: str | None = None
 
     # The pool this one takes its size from, unless the deployment sizes this one, for state every request holds
@@ -335,7 +334,6 @@ class RecurrentStateConfig:
         """A pool must hold at least one request's state, a slot per label, or
         every admit waits forever."""
         check_sizes({"max_slots": self.max_slots})
-        check_sizes({"prefix_slots": self.prefix_slots}, smallest=0)
         if self.usable_slots < len(self.labels):
             raise ValueError(
                 f"max_slots={self.max_slots} cannot hold one request's {len(self.labels)} "
@@ -411,11 +409,10 @@ class RecurrentStateSpec(NodeResourceSpec):
         return []
 
     def keeps_prefix_cache(self, world_size: int, checkpoint_named: bool) -> bool:
-        # snapshots are keyed by `kv_cache`'s pages, so they keep only where that cache opens:
-        # above one rank, only where rank 0 decides its hits (`prefix_cache_tp`) and leases the
-        # snapshot with them
+        # Saved states sit in `kv_cache`'s pages, so `opening_prefix_caches` keeps them only where that cache opens.
+        # A captured step's padding rows write the states they save to the sink slot.
         del world_size, checkpoint_named
-        return bool(self.config.prefix_slots) and self.config.kv_cache is not None
+        return self.config.kv_cache is not None and not self.config.disable_sink_slot
 
     @property
     def restores_prefix(self) -> bool:
@@ -436,12 +433,10 @@ class RecurrentStateSpec(NodeResourceSpec):
         )
 
     def apply_yaml_overrides(
-        self, max_slots: int | None = None, state_dtype: str | None = None,
-        prefix_slots: int | None = None, max_slots_of: str | None = None,
+        self, max_slots: int | None = None, state_dtype: str | None = None, max_slots_of: str | None = None,
     ):
         """How many slots this deployment gets, or the pool it takes them
-        from, the state's dtype, and how many snapshots it keeps for prefix
-        reuse. A ``max_slots`` here wins over ``max_slots_of``.
+        from, and the state's dtype. A ``max_slots`` here wins over ``max_slots_of``.
 
         Block shapes are the model's and not tunable. The dtype trades
         accumulated precision against bandwidth and decides which kernels the
@@ -451,8 +446,6 @@ class RecurrentStateSpec(NodeResourceSpec):
             self.config.max_slots_of = max_slots_of
         if max_slots is not None:
             self.config.max_slots, self.config.max_slots_of = max_slots, None
-        if prefix_slots is not None:
-            self.config.prefix_slots = prefix_slots
         self.config.check_slots()
         if state_dtype is not None:
             dtype = parse_yaml_dtype(state_dtype)

@@ -29,7 +29,7 @@ from mstar.engine.resources.step import StepContext
 from mstar.engine.state.adapters import kv_layouts
 from mstar.model.base import PrefixKeys, keyed_labels, serving_resources
 from mstar.model.glm5_next.components.causal_lm import Glm5NextForCausalLM
-from mstar.model.glm5_next.config import KDA_STATE, KV_CACHE, PROMPT_LEN, SAMPLER, Glm5NextModelConfig
+from mstar.model.glm5_next.config import KV_CACHE, PROMPT_LEN, SAMPLER, Glm5NextModelConfig
 from mstar.model.glm5_next.glm5_next_model import Glm5NextModel, process_weights_after_loading
 from mstar.model.glm5_next.submodules import Glm5NextLLMSubmodule
 from mstar.utils.device import DeviceCapability
@@ -51,8 +51,8 @@ def _model(long_context: bool) -> Glm5NextModel:
     return model
 
 
-def _engine(model: Glm5NextModel, prefix_slots: int) -> tuple[Engine, Glm5NextLLMSubmodule]:
-    """Without snapshot slots the KDA pool keeps every cache on the node shut."""
+def _engine(model: Glm5NextModel, prefix_cache: bool) -> tuple[Engine, Glm5NextLLMSubmodule]:
+    """A KDA pool that saves no states keeps every cache on the node shut."""
     torch.manual_seed(0)
     lm = Glm5NextForCausalLM(model.config)
     for p in lm.parameters():
@@ -61,7 +61,7 @@ def _engine(model: Glm5NextModel, prefix_slots: int) -> tuple[Engine, Glm5NextLL
             torch.nn.init.normal_(p, std=0.1)
     process_weights_after_loading(lm, torch.device("cpu"))
     sub = Glm5NextLLMSubmodule(lm.eval(), model.config)
-    deployment = {"resources": {KV_CACHE: {"prefix_cache_salt": "a salt"}, KDA_STATE: {"prefix_slots": prefix_slots}}}
+    deployment = {"resources": {KV_CACHE: {"prefix_cache_salt": "a salt", "prefix_cache": prefix_cache}}}
     engine = Engine(None)
     engine.load_model(
         {"LLM": sub}, serving_resources(model, deployment),
@@ -174,7 +174,7 @@ def _warm(long_context: bool, *, prefill_graphs: bool = False) -> tuple[Glm5Next
     """An engine that served a, whose prompt shares SHARED's pages with b's."""
     model = _model(long_context)
     model.config.prefill_graphs = prefill_graphs
-    warm, _ = _engine(model, prefix_slots=4)
+    warm, _ = _engine(model, prefix_cache=True)
     _generate(warm, {"a": _request(model, warm, "a", SHARED + " and then the first request ends here.")})
     warm.remove_request("a")
     return model, warm
@@ -185,7 +185,7 @@ def test_a_prompt_past_a_cached_prefix_decodes_as_a_cold_run(long_context):
     model, warm = _warm(long_context)
     got = _generate(warm, {"b": _request(model, warm, "b", B_TEXT), "c": _request(model, warm, "c", OTHER)})
     cold_model = _model(long_context)
-    cold, _ = _engine(cold_model, prefix_slots=0)
+    cold, _ = _engine(cold_model, prefix_cache=False)
     ref = _generate(cold, {"b": _request(cold_model, cold, "b", B_TEXT), "c": _request(cold_model, cold, "c", OTHER)})
     page = warm._resources[KV_CACHE].config.tokens_per_page
     # what ran, not the KV cache's own hit count: the KDA pool cuts that to its snapshot
@@ -207,7 +207,7 @@ def test_the_next_turn_starts_past_the_reply_s_pages():
     """Without MTP, at one rank, the reply's ids key the pages decode fills and the KDA state saved at their end: a
     turn that re-sends the prompt and the reply prefills only what follows the reply's last whole page."""
     model = _model(long_context=True)
-    warm, _ = _engine(model, prefix_slots=4)
+    warm, _ = _engine(model, prefix_cache=True)
     page = warm._resources[KV_CACHE].config.tokens_per_page
     prompt = "".join(f"turn {i}: what does the fox say? " for i in range(10))[:page + 72]
     a = _request(model, warm, "a", prompt)
@@ -221,7 +221,7 @@ def test_the_next_turn_starts_past_the_reply_s_pages():
     assert got.prefilled == {"b": len(turn) - 2 * page}
 
     cold_model = _model(long_context=True)
-    cold, _ = _engine(cold_model, prefix_slots=0)
+    cold, _ = _engine(cold_model, prefix_cache=False)
     ref = _generate(cold, {"b": _request(cold_model, cold, "b", "x" * len(turn), ids=turn)})
     assert ref.prefilled == {"b": len(turn)}
     assert got.tokens == ref.tokens, "a hit on the reply's pages changed the greedy output"

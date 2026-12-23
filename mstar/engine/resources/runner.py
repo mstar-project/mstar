@@ -184,7 +184,8 @@ class StepRunner:
         inputs, prefix: CachedPrefix | None,
     ) -> None:
         """Give every resource the agreed prefix, with the untrimmed inputs."""
-        for key in self._sweep(self._node_order, self._order, node_name):
+        # the reverse of how they were leased, since a recurrent state's lease keeps the KV under it from eviction
+        for key in reversed(self._sweep(self._node_order, self._order, node_name)):
             self._resources[key].apply_cached_prefix(
                 rid, node_name, graph_walk, inputs, prefix,
             )
@@ -209,7 +210,8 @@ class StepRunner:
         return ready
 
     def release_cached_prefix(self, rid: str, node_name: str, graph_walk: str) -> None:
-        for key in self._sweep(self._node_order, self._order, node_name):
+        # the reverse of how they were leased, as in `apply_cached_prefix`
+        for key in reversed(self._sweep(self._node_order, self._order, node_name)):
             self._resources[key].release_cached_prefix(rid, node_name, graph_walk)
 
     def page_trails(self, node_name: str) -> dict[str, tuple[int, ...]]:

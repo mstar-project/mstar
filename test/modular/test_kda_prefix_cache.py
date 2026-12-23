@@ -1,9 +1,9 @@
-"""Prefix reuse over KDA: a prefill keeps its state at page boundaries in the pool's snapshot
-slots, and a later prompt that shares the pages before one restores it and runs on from there.
+"""Prefix reuse over KDA: a prefill keeps its state at page boundaries in the KV cache's pages,
+and a later prompt that shares the pages before one restores it and runs on from there.
 
 The KV cache, the recurrent pool and the KDA resource run under a real runner, with the torch
 kernel bundle doing one KDA layer's math over a fixed table of token projections. Above one
-rank, rank 0 leases the snapshot as it sends the step and the other ranks adopt the same slot;
+rank, rank 0 leases the state as it sends the step and the other ranks adopt the same pages;
 a GDN node (Qwen3.5) runs the same lease under chunked prefill, without the forward.
 
 CPU-only.
@@ -58,7 +58,8 @@ CPU = torch.device("cpu")
 
 @pytest.fixture(autouse=True)
 def _no_transfer(monkeypatch):
-    monkeypatch.setattr(manager_mod, "KVTransferManager", lambda *args, **kwargs: None)
+    transfer = SimpleNamespace(remove_request=lambda rid: None)
+    monkeypatch.setattr(manager_mod, "KVTransferManager", lambda *args, **kwargs: transfer)
 
 
 def _config(tokens: list[int]) -> KVReqConfig:
@@ -87,7 +88,7 @@ class _Node:
     are its row of a fixed table, so a prompt's state depends on its tokens alone. ``gdn``: the
     pool as a GDN node binds it, and no forward (FlashInfer's kernels need a GPU)."""
 
-    def __init__(self, rank: int = 0, world_size: int = 1, prefix_slots: int = 3,
+    def __init__(self, rank: int = 0, world_size: int = 1, prefix_cache: bool = True,
                  speculative_tokens: int = 0, page: int = PAGE, gdn: bool = False):
         self.rank, self.gdn = rank, gdn
         tp = CommGroup(my_global_rank=rank, my_group_rank=rank, group_members=list(range(world_size)))
@@ -104,7 +105,7 @@ class _Node:
         self.kv.enable_prefix_cache(ROOT, {"main": KeyedWalks((WALK,))})
         geometry = DeltaNetGeometry(HEADS, HEADS, DIM, DIM, conv_kernel_size=4)
         pool_spec = RecurrentStateSpec("state", {NODE}, RecurrentStateConfig(
-            num_layers=1, max_slots=5, prefix_slots=prefix_slots, kv_cache="kv",
+            num_layers=1, max_slots=5, kv_cache="kv" if prefix_cache else None,
             blocks=geometry.to_blocks(conv_dtype=torch.float32, speculative_tokens=speculative_tokens),
         ))
         kda_spec = LinearAttnSpec("kda", {NODE}, LinearAttnConfig(
@@ -112,7 +113,7 @@ class _Node:
         ))
         # as the engine decides it: above one rank the snapshots open with the KV cache's prefix_cache_tp
         opened = opening_prefix_caches([kv_spec, pool_spec, kda_spec], {NODE: world_size}, checkpoint_named=False)
-        assert opened == ({"kv", "state"} if prefix_slots else set())
+        assert opened == ({"kv", "state"} if prefix_cache else set())
         self.pool = RecurrentStatePool.build(pool_spec, EngineResourceInfo(
             device=CPU, joint_comm_group=group, dependencies={"kv": kv_spec}, prefix_caches=opened,
         ))
@@ -126,7 +127,7 @@ class _Node:
         self.kda.bind_layer(lower_bound=-5.0, full_rank_output_gate=False)
         self.pool.bind_dependencies({"kv": self.kv})
         self.kda.bind_dependencies({"state": self.pool})
-        assert (self.pool._kv is not None) == bool(prefix_slots)
+        assert (self.pool._kv is not None) == prefix_cache
         self.runner = StepRunner(
             {"kv": self.kv, "state": self.pool, "kda": self.kda}, node_resources={NODE: ["kv", "state", "kda"]},
         )
@@ -197,8 +198,14 @@ class _Node:
     def state(self, slot: int) -> tuple[torch.Tensor, torch.Tensor]:
         return self.pool.block("state", 0)[slot].clone(), self.pool.block("conv", 0)[slot].clone()
 
-    def snapshot(self, rid: str, boundary: int) -> int:
-        return self.pool._snap_by_key[self.kv.chain_key(rid, "main", boundary // PAGE)]
+    def snapshot(self, rid: str, boundary: int) -> list[int]:
+        """The KV pages holding the state saved at ``boundary``."""
+        return self.pool._states.find(self.kv.chain_key(rid, "main", boundary // PAGE))
+
+    def saved(self, rid: str, boundary: int) -> tuple[torch.Tensor, torch.Tensor]:
+        rows = {name: torch.empty_like(self.pool._blocks[name][:, 0]) for name in self.pool._snapshot_blocks}
+        self.pool._states.load(list(rows.values()), self.snapshot(rid, boundary))
+        return rows["state"][0], rows["conv"][0]
 
 
 A = _tokens(2 * PAGE + 10, seed=1)
@@ -210,12 +217,12 @@ def test_a_prefill_keeps_the_state_a_prompt_cut_at_its_last_page_boundary_leaves
     cut.prefill("cut", A[:2 * PAGE])
     # within rounding: the two convs run over spans of other lengths, so their kernels round otherwise (the restore
     # test below holds the bits where the spans match)
-    for kept, cold in zip(node.state(node.snapshot("a", 2 * PAGE)), cut.state(cut.slot("cut")), strict=True):
+    for kept, cold in zip(node.saved("a", 2 * PAGE), cut.state(cut.slot("cut")), strict=True):
         torch.testing.assert_close(kept, cold, rtol=1e-5, atol=1e-5)
 
 
 def test_a_prompt_sharing_the_pages_restores_the_snapshot_and_runs_on_as_a_cold_run():
-    node, cold = _Node(), _Node(prefix_slots=0)
+    node, cold = _Node(), _Node(prefix_cache=False)
     node.prefill("a", A)
     b = A[:2 * PAGE] + _tokens(30, seed=2)
     out, held = node.prefill("b", b)
@@ -250,8 +257,8 @@ def test_a_page_off_the_kda_chunk_is_refused_at_load():
 
 
 def test_a_restored_slot_starts_with_no_verify_prefix():
-    """A restore copies every block of the snapshot slot, and the kernels write only the state's:
-    a slot an earlier snapshot used must not hand its verify prefix to the next request."""
+    """The kernels write only the state's blocks into a staging slot, so what else an earlier prompt
+    left there must not reach the next request as its verify prefix."""
     node = _Node(speculative_tokens=3)
     first = node.pool.config.max_slots
     node.pool.block("spec_len")[first:] = 3
@@ -309,7 +316,8 @@ def _follow(follower: _Node, head: ScheduleTPNode, caught_up: bool = True) -> bo
 
 @pytest.fixture
 def _ranks(monkeypatch):
-    # each step carries rank 0's snapshot trail, which the follower checks
+    # each step carries the trail of rank 0's KV pages, which the follower checks
+    monkeypatch.setattr(manager_mod, "_DEBUG_ASSERTS", True)
     monkeypatch.setattr(pool_mod, "_DEBUG_ASSERTS", True)
     return _Node(rank=0, world_size=2), _Node(rank=1, world_size=2)
 
@@ -331,8 +339,8 @@ def test_a_follower_restores_the_snapshot_rank_0_leased_and_never_looks_one_up(_
         assert node.probe("b", b) == 2 * PAGE
         node.step({"b": b[2 * PAGE:]})
     assert leader.slot("b") == follower.slot("b")
-    assert leader.pool._snap_by_key.keys() == follower.pool._snap_by_key.keys()
-    assert not leader.pool._snap_refs and not follower.pool._snap_refs
+    assert leader.kv._index._by_key == follower.kv._index._by_key
+    assert not leader.pool._states.held and not follower.pool._states.held
 
 
 def test_a_follower_waits_for_its_own_commit_to_file_the_snapshot(_ranks):
@@ -347,7 +355,7 @@ def test_a_follower_waits_for_its_own_commit_to_file_the_snapshot(_ranks):
     for node in _ranks:
         node.ingest("b", b)
     head = _send(leader, "b")
-    assert head.prefix_hits["wire-b"]["state"].slot >= 0
+    assert head.prefix_hits["wire-b"]["state"].pages
     assert not _follow(follower, head, caught_up=False), "the follower took a snapshot it hasn't filed"
     commits[follower]()
     assert _follow(follower, head, caught_up=False)
@@ -361,7 +369,7 @@ def test_a_follower_missing_the_snapshot_rank_0_leased_stops():
     follower.ingest("b", b)
     lease = CachedSnapshot(leader.snapshot("a", 2 * PAGE), 2 * PAGE, 2 * PAGE)
     assert not follower.pool.adopt_cached_prefix("b", NODE, WALK, lease, caught_up=False)
-    with pytest.raises(RuntimeError, match="rank 0 leased snapshot slot"):
+    with pytest.raises(RuntimeError, match="rank 0 leased the state in KV pages"):
         follower.pool.adopt_cached_prefix("b", NODE, WALK, lease, caught_up=True)
 
 
@@ -373,16 +381,115 @@ def test_a_step_that_wont_run_gives_its_snapshot_back_on_every_rank(_ranks):
     head = _send(leader, "b")
     assert _follow(follower, head)
     for node in _ranks:
-        assert node.pool._snap_refs
+        assert node.pool._states.held
         _engine(node).release_cached_prefix(SimpleNamespace(
             node_name=NODE, request_ids=("b",),
             step_context=StepContext(request_ids=("b",), graph_walk=WALK, slot=0, capture=False),
         ))
-        assert not node.pool._snap_refs and not node.pool._leases, "the snapshot stays held for good"
+        assert not node.pool._states.held and not node.pool._leases, "the snapshot stays held for good"
 
 
 # a chunk's token budget: Qwen3.5's 2048, scaled to the page
 BUDGET = 3 * PAGE
+
+
+def test_a_teardown_beside_a_commit_leaves_every_rank_the_same_free_pages(_ranks):
+    """Nothing orders a follower's teardowns against its commits as rank 0's fell. So a commit that gave back a page,
+    as when two prompts of one step had both saved the state of the prefix they share, would leave the ranks handing
+    out different pages from then on."""
+    leader, follower = _ranks
+    prompts = {rid: A[:2 * PAGE] + _tokens(PAGE + 9, seed) for rid, seed in (("ends", 3), ("b", 4), ("c", 5))}
+    commits = {}
+    for node in _ranks:
+        node.prefill("ends", prompts["ends"])
+        for rid in ("b", "c"):
+            node.ingest(rid, prompts[rid])
+    for rid in ("b", "c"):
+        assert _follow(follower, _send(leader, rid))
+    for node in _ranks:
+        _, commits[node] = node.run({rid: prompts[rid][node.probe(rid, prompts[rid]):] for rid in ("b", "c")})
+        assert node.pool._snap_writes.keys() == {
+            ("b", "main", 2 * PAGE), ("b", "main", 3 * PAGE), ("c", "main", 3 * PAGE),
+        }, "the state of the shared prefix is saved twice, or not at all"
+
+    leader.runner.remove_request("ends")
+    commits[leader]()
+    commits[follower]()
+    follower.runner.remove_request("ends")
+
+    assert leader.kv._arena.free_pages() == follower.kv._arena.free_pages()
+    assert leader.pool._free == follower.pool._free, "the next state is written to another slot on each rank"
+    for node in _ranks:
+        assert node.snapshot("c", 2 * PAGE) == node.snapshot("b", 2 * PAGE) != node.snapshot("c", 3 * PAGE)
+        node.kv.assert_pages_conserved()
+
+
+def test_ranks_count_a_held_state_alike(_ranks):
+    """A follower admits a step from its own counts, so it charges a leased state to the request rank 0 did."""
+    leader, follower = _ranks
+    for node in _ranks:
+        node.prefill("a", A)
+    b = A[:2 * PAGE] + _tokens(7, seed=6)
+    for node in _ranks:
+        node.ingest("b", b)
+    leader.kv.journal = lambda move, rid, count, victims=(): follower.kv.replay(move, rid, count, list(victims))
+    assert leader.runner.admit_retrieve("b", NODE, WALK, None).ready
+    room = leader.kv.unowed_pages()
+    assert _follow(follower, _send(leader, "b"))
+    held = [node.kv._allotments["b"].for_state for node in _ranks]
+    assert held[0] == held[1] == leader.pool._states.pages_each
+    assert leader.kv.unowed_pages() == room, "the state was charged to its request and to the pool's room"
+    for node in _ranks:
+        node.step({"b": b[node.probe("b", b):]})
+        assert node.kv._allotments["b"].for_state == node.kv._allotments["b"].remaining == 0
+    assert leader.kv._unused == follower.kv._unused
+
+
+def test_a_lease_rank_0_gives_back_leaves_every_ranks_counts_alike(_ranks):
+    """Rank 0 leases as it measures a row, and gives the lease back when the step leaves the row out. The followers
+    never hear of it."""
+    leader, follower = _ranks
+    b = A[:2 * PAGE] + _tokens(PAGE + 7, seed=6)
+    for node in _ranks:
+        node.prefill("a", A)
+        node.runner.remove_request("a")
+        node.ingest("b", b)
+    leader.kv.journal = lambda move, rid, count, victims=(): follower.kv.replay(move, rid, count, list(victims))
+    assert leader.runner.admit_retrieve("b", NODE, WALK, None).ready
+    for _ in range(2):
+        assert leader.runner.lease_cached_prefix("b", NODE, WALK)["state"].pages
+        leader.runner.release_cached_prefix("b", NODE, WALK)
+        assert leader.kv._allotments["b"] == follower.kv._allotments["b"], "b's later pages are refused on one rank"
+        assert leader.kv.unowed_pages() == follower.kv.unowed_pages()
+
+
+def test_a_follower_charges_a_state_as_rank_0_did(_ranks):
+    """A follower doesn't know that a request passed the queue's head, so its own count of what the request has yet to
+    write can be another."""
+    leader, follower = _ranks
+    for node in _ranks:
+        node.prefill("a", A)
+        node.ingest("b", A[:2 * PAGE] + _tokens(7, seed=6))
+    leader.kv.journal = lambda move, rid, count, victims=(): follower.kv.replay(move, rid, count, list(victims))
+    assert leader.runner.admit_retrieve("b", NODE, WALK, None).ready
+    leader.kv.spare_allotment = lambda rid, hit: 0
+    assert _follow(follower, _send(leader, "b"))
+    assert follower.pool._states.held and follower.kv._allotments["b"] == leader.kv._allotments["b"]
+
+
+def test_a_state_is_saved_whatever_name_its_pool_goes_by():
+    """A state is filed under the KV page it ends on, so the KV cache has to commit first. Without a dependency
+    between them the runner takes the two by name, and Qwen3.5's `gdn_state` comes before `kv_cache`."""
+    node = _Node(gdn=True)
+    node.runner = StepRunner({"a_state": node.pool, "kv": node.kv}, node_resources={NODE: ["a_state", "kv"]})
+    node.ingest("a", A)
+    node.probe("a", A)
+    step = node.declare({"a": A})
+    step.steps["a_state"] = step.steps.pop("state")
+    assert node.runner.admit(step).ok
+    node.runner.plan(step)
+    node.runner.commit(step)
+    assert node.snapshot("a", 2 * PAGE) is not None, "the state came before its KV page, and was let go"
 
 
 class _ChunkedPrompt(_Submodule):
@@ -460,9 +567,9 @@ def _prefill_in_chunks(ranks: tuple[_Node, _Node], engines: dict, rid: str, toke
 def _agree(ranks: tuple[_Node, _Node], rid: str) -> None:
     leader, follower = ranks
     assert leader.slot(rid) == follower.slot(rid)
-    assert leader.pool._snap_by_key == follower.pool._snap_by_key
+    assert leader.kv._index._by_key == follower.kv._index._by_key and leader.kv._index._rest == follower.kv._index._rest
     assert leader.kv._streams[rid]["main"].page_indices == follower.kv._streams[rid]["main"].page_indices
-    assert not leader.pool._snap_refs and not follower.pool._snap_refs
+    assert not leader.pool._states.held and not follower.pool._states.held
 
 
 def test_kda_keeps_each_chunks_end_on_a_kernel_chunk_and_a_resend_restores_the_last():
@@ -471,7 +578,7 @@ def test_kda_keeps_each_chunks_end_on_a_kernel_chunk_and_a_resend_restores_the_l
     keeps snapshots), so every chunk starts on one of KDA's 64-token chunks, and the targets the pool hands each chunk,
     its own end and its last page boundary, land on chunk ends of the kernels' scan. Each kept state is the one a
     prompt ending there leaves, and a resend restores past the later chunk and runs on as a cold run does."""
-    node, cut, cold = _Node(prefix_slots=4), _Node(), _Node(prefix_slots=0)
+    node, cut, cold = _Node(prefix_cache=True), _Node(), _Node(prefix_cache=False)
     b = _tokens(5 * PAGE + 9, seed=12)
     node.ingest("b", b)
     engine = _chunking_engine(node, b)
@@ -482,21 +589,22 @@ def test_kda_keeps_each_chunks_end_on_a_kernel_chunk_and_a_resend_restores_the_l
         _run_chunk(node, engine, "b", b, chunk)()
     # the first chunk's end, which its step ended on: the bits a prompt ending there leaves
     cut.prefill("three", b[:3 * PAGE])
-    for kept, ref in zip(node.state(node.snapshot("b", 3 * PAGE)), cut.state(cut.slot("three")), strict=True):
+    for kept, ref in zip(node.saved("b", 3 * PAGE), cut.state(cut.slot("three")), strict=True):
         assert torch.equal(kept, ref), "the first chunk's end isn't the state a prompt ending there leaves"
     # the later chunk's last page boundary, inside its step: within rounding (one launch runs the cold conv)
     cold.prefill("five", b[:5 * PAGE])
-    for kept, ref in zip(node.state(node.snapshot("b", 5 * PAGE)), cold.state(cold.slot("five")), strict=True):
+    for kept, ref in zip(node.saved("b", 5 * PAGE), cold.state(cold.slot("five")), strict=True):
         torch.testing.assert_close(kept, ref, rtol=1e-5, atol=1e-5)
     out, held = node.prefill("again", b)
     assert held == 5 * PAGE, "the resend missed the later chunk's snapshot"
-    ref, cold_held = _Node(prefix_slots=0).prefill("whole", b)
+    ref, cold_held = _Node(prefix_cache=False).prefill("whole", b)
     assert cold_held == 0
     torch.testing.assert_close(out, ref[held:], rtol=1e-5, atol=1e-5)
 
 
 @pytest.fixture
 def _gdn_ranks(monkeypatch):
+    monkeypatch.setattr(manager_mod, "_DEBUG_ASSERTS", True)
     monkeypatch.setattr(pool_mod, "_DEBUG_ASSERTS", True)
     return _Node(rank=0, world_size=2, gdn=True), _Node(rank=1, world_size=2, gdn=True)
 
@@ -541,13 +649,13 @@ def test_a_later_chunk_takes_no_lease_after_its_first_declined_one(_gdn_ranks):
 def _held(node: _Node) -> tuple:
     """What a rank's eviction reads: each page's owners, and the snapshots a lease holds."""
     arena = node.kv._arena
-    return arena.owners_of(range(arena.max_num_pages)), dict(node.pool._snap_refs), set(node.pool._leases)
+    return arena.owners_of(range(arena.max_num_pages)), dict(node.pool._states.held), set(node.pool._leases)
 
 
 def test_each_chunks_end_is_kept_alike_on_every_rank_and_a_resend_restores_the_last(_gdn_ranks):
     """Above one rank the pool keeps snapshots, so it declares its page as the chunk alignment
-    there too: rank 0 cuts whole pages, every rank keeps each chunk's end, and the later chunk's
-    makes the earlier one's the first to evict. A resend is leased at the later chunk's end."""
+    there too: rank 0 cuts whole pages and every rank keeps each chunk's end. A resend is leased at
+    the later one."""
     ranks = leader, follower = _gdn_ranks
     b = _tokens(5 * PAGE + 10, seed=12)
     for node in ranks:
@@ -560,10 +668,9 @@ def test_each_chunks_end_is_kept_alike_on_every_rank_and_a_resend_restores_the_l
 
     _agree(ranks, "b")
     for node in ranks:
-        ends = node.snapshot("b", 3 * PAGE), node.snapshot("b", 5 * PAGE)
-        assert [node.pool._snap_meta[snap][1] for snap in ends] == [True, False]
+        assert node.snapshot("b", 3 * PAGE) and node.snapshot("b", 5 * PAGE)
     # in eviction order
-    assert list(leader.pool._snap_meta.items()) == list(follower.pool._snap_meta.items())
+    assert leader.kv._index._stamp == follower.kv._index._stamp
 
     c = b[:5 * PAGE] + _tokens(20, seed=13)
     for node in ranks:
