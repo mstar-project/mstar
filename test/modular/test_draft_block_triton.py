@@ -131,6 +131,17 @@ def test_a_draft_pool_only_interleaves_if_every_group_can_run_the_block_kernel(m
         resolve_spec_dependencies([kv, *reads])
 
 
+def test_an_fp8_draft_pool_keeps_nhd_pages_on_blackwell(monkeypatch):
+    """The fp8 scatter kernel writes NHD pages alone, so interleaving would leave a pool that can't store its format."""
+    monkeypatch.setattr(CpuPlatform, "cuda_capability", lambda self, device=None: (10, 3))
+    plain, quantized = _draft_pool()[0].config, _draft_pool()[0].config
+    quantized.apply_yaml_overrides(quant={"format": "fp8_e4m3fn"})
+    for cfg in (plain, quantized):
+        cfg.select_draft_layout(torch.device("cuda"), torch.bfloat16)
+    assert plain.layout is KVLayout.INTERLEAVED
+    assert quantized.layout is KVLayout.NHD and quantized.unstorable(1) is None
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="the draft block kernels run on NVIDIA GPUs")
 @pytest.mark.parametrize("window,page", [(None, 64), (200, 64), (None, 128), (1032, 64)])
 def test_a_captured_draft_block_replays_off_the_resident_tables_as_dense_attention(monkeypatch, window, page):
