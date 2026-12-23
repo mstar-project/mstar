@@ -906,9 +906,10 @@ class RecurrentStatePool(Resource):
         self, rid: str, node_name: str, graph_walk: str, prefix: CachedPrefix,
     ) -> CachedPrefix:
         """Cut ``prefix`` to the longest snapshot at or under it, and lease that
-        snapshot until admit. A stream that already holds state restores nothing."""
+        snapshot until admit. A stream that already holds state restores nothing.
+        A miss leases nothing, since an empty lease would cut a later probe's hit to 0."""
         del node_name, graph_walk
-        if self._kv is None:
+        if self._kv is None or not prefix.tokens:
             return prefix
         label, page = prefix.label, self._kv.config.tokens_per_page
         keys = self._kv.chain_keys(rid, label, prefix.tokens // page) if self._world_size == 1 else []
