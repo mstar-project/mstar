@@ -17,8 +17,8 @@ from mstar.platforms.dispatch import PlatformDispatch
 logger = logging.getLogger(__name__)
 
 
-@torch.library.custom_op("mstar::varlen_attention", mutates_args=())
-def varlen_attention(
+@torch.library.custom_op("mstar::aiter_varlen_attention", mutates_args=())
+def _aiter_varlen_attention(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
@@ -46,7 +46,7 @@ def varlen_attention(
     return out.contiguous()
 
 
-@varlen_attention.register_fake
+@_aiter_varlen_attention.register_fake
 def _(q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, causal=False, softmax_scale=None):
     return q.new_empty(*q.shape[:-1], v.shape[-1])
 
@@ -76,7 +76,7 @@ def _rocm() -> Callable[..., torch.Tensor]:
             reason,
         )
         return _unavailable
-    return varlen_attention
+    return _aiter_varlen_attention
 
 
 _varlen_attention = PlatformDispatch("mstar::varlen_attention", cuda=_cuda, rocm=_rocm, default=lambda: _unavailable)

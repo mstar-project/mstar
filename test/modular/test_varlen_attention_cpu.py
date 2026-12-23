@@ -28,7 +28,7 @@ def _aiter_probe(monkeypatch, reason: str | None) -> None:
 
 
 @pytest.mark.parametrize(("platform", "kernel"), [
-    (RocmPlatform, va.varlen_attention),
+    (RocmPlatform, va._aiter_varlen_attention),
     (CudaPlatform, fi_ragged.flashinfer_varlen_attention),
     (CpuPlatform, None),
 ])
@@ -43,20 +43,20 @@ def test_varlen_kernel_requires_platform_and_import(monkeypatch, platform, kerne
     assert va.varlen_attention_kernel() is (kernel if state == "ok" else None)
 
 
-@pytest.mark.parametrize("kernel", [va.varlen_attention, fi_ragged.flashinfer_varlen_attention])
+@pytest.mark.parametrize("kernel", [va._aiter_varlen_attention, fi_ragged.flashinfer_varlen_attention])
 def test_fake_kernel_shapes(kernel):
     from torch._subclasses.fake_tensor import FakeTensorMode
 
     with FakeTensorMode():
         q = torch.empty(10, 4, 72, device="cuda")
         v = torch.empty(12, 2, 72, device="cuda")
-        cu = torch.empty(3, dtype=torch.int32, device="cuda" if kernel is va.varlen_attention else "cpu")
+        cu = torch.empty(3, dtype=torch.int32, device="cuda" if kernel is va._aiter_varlen_attention else "cpu")
         out = kernel(q, v, v, cu, cu, 6, 7, False, None)
     assert out.shape == (10, 4, 72) and out.device == q.device
 
 
 def test_varlen_op_returns_contiguous_output(monkeypatch):
-    """mstar::varlen_attention returns a contiguous tensor matching its fake."""
+    """mstar::aiter_varlen_attention returns a contiguous tensor matching its fake."""
     def noncontiguous_aiter(q, k, v, cu_q, cu_k, max_q, max_k, softmax_scale=None, causal=False):
         return (q.transpose(0, 1).contiguous().transpose(0, 1), None)
 
@@ -66,7 +66,7 @@ def test_varlen_op_returns_contiguous_output(monkeypatch):
 
     q = torch.randn(6, 4, 72)
     cu = torch.tensor([0, 2, 6], dtype=torch.int32)
-    out = va.varlen_attention(q, q, q, cu, cu, 4, 4, False, None)
+    out = va._aiter_varlen_attention(q, q, q, cu, cu, 4, 4, False, None)
     assert out.is_contiguous() and out.shape == q.shape
 
 
@@ -252,7 +252,7 @@ def test_bagel_vit_unsupported_kernel_inputs_use_sdpa(monkeypatch, platform, fla
 
 
 def test_bagel_vit_attend_dispatches_to_varlen_op_or_sdpa(monkeypatch):
-    """Without flash_attn, BagelViTAttention.attend runs varlen_attention on GPU
+    """Without flash_attn, BagelViTAttention.attend runs the platform kernel on GPU
     tensors when available (ROCm + working AITER) and falls back to _sdpa_varlen
     otherwise."""
     from mstar.model.bagel.components import vit_encoder
