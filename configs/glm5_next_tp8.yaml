@@ -1,38 +1,39 @@
 model: "glm5_next"
-# GLM-5.3-Flash on 8 GPUs of 80 GB: the 306 GB fp8 checkpoint is ~38 GB/rank at
-# TP8. Resolve the checkpoint through the HF cache (HF_HOME) or pass
-# model_kwargs.checkpoint_path.
+# GLM-5.3-Flash on 8x H200 (TP8): the 306 GB fp8 checkpoint is ~38 GB/rank. Resolve the
+# checkpoint through the HF cache (HF_HOME) or pass model_kwargs.checkpoint_path.
+# glm5_next_tp4.yaml is the same deployment on 4 GPUs. docs/mintlify/models/glm.mdx has the overrides
+# for greedy workloads (MTP drafting, 15-53% faster) and for long context.
+#
+# The context is index_topk, 2048 tokens, where dense MLA computes exactly what DSA would.
 max_seq_len: 2048
-# One request per KDA slot below: past them a prefill would wait in the worker
-# for a slot, which stalls decode speculation.
+# The largest captured decode batch: past it the scheduler splits decode into two steps.
+# One request per KDA slot below, so a prefill never waits in the worker for a slot.
 max_concurrent_requests: 64
-# FlashInfer's one-kernel all-reduce, faster than symm_multimem at decode sizes
-# and past 2 MB
+# FlashInfer's one-kernel all-reduce: 3.7-5.9 us a decode call on 8x H200, against
+# symm_multimem's 5.8-9.6. Messages past 32 MiB (a 4096-token step) go to NCCL.
 tp_allreduce: "flashinfer"
-# a 4096-token prefill bucket moves 32 MiB per all-reduce
 tp_allreduce_max_kb: 32768
-tp_async_sched: true
 model_kwargs:
-  # the fused fp8 MoE kernel where it runs, which is what lets decode capture;
-  # "reference" serves the eager loop
+  # the fused fp8 MoE kernel, which is what lets decode capture
   moe_quant_kernel: "auto"
-  # MTP drafts per step; glm5_next_tp8_mtp.yaml turns it on
-  mtp_num_draft_tokens: 0
-  # one graph per (rows, token bucket), ~40 s of capture at startup; other
-  # shapes run eager
+  # One graph per (rows, token bucket), on the model's ladder to 4096 tokens. A prefill step of
+  # up to 4 prompts (the largest capture batch) past that runs eager, as fast as a graph would.
   prefill_graphs: true
 resources:
   kv_cache:
-    # Only the 11 MLA layers are paged, a 512-wide latent each: ~11.3 KB/token.
-    # 1024 pages x 128 tokens hold a full-length request per KDA slot below,
-    # plus the sink page: ~1.5 GB/rank.
+    # pages = requests x rows a request books / page_size + the sink: 64 x 2048 / 128 + 1.
+    # 11 latent planes (the MLA layers) of 512 bf16 = 11.3 KB/token, ~1.5 GB/rank.
     max_num_pages: 1025
     page_size: 128
+    # the prefix cache above one rank: rank 0 decides each hit and the other ranks adopt it
+    prefix_cache_tp: true
   kda_state:
-    # 64 requests plus the pool's sink, head-sharded like the KDA layers:
-    # ~18.5 MB/slot/rank. The real slots also cap the decode batch and its
-    # captured sizes.
+    # max_concurrent_requests + the sink, ~18.5 MB/slot/rank (head-sharded): ~1.2 GB/rank
     max_slots: 65
+    # KDA states kept for prefix reuse, at page boundaries: a session's next turn restores its
+    # last prompt's. One request slot's memory each. (Under MTP the prompts key nothing yet, so
+    # the cache stays shut and the pool allocates none.)
+    prefix_slots: 64
 node_groups:
   - node_names: [LLM]
     ranks: [0, 1, 2, 3, 4, 5, 6, 7]

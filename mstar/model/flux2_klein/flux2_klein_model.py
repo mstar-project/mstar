@@ -1,6 +1,6 @@
 """Flux2KleinModel: FLUX.2 [klein] text-to-image and multi-reference image editing.
 
-Architecture (4 nodes; the dit optionally owns one ragged attention resource):
+Architecture (4 nodes; the dit declares the array its joint attention reads):
 
     text_encoder  Qwen3 (4B / 8B) hidden-state taps -> [1, 512, joint_dim] prompt embeddings
     vae_encoder   FLUX.2 VAE encode of the reference images -> packed normalized tokens (edits)
@@ -30,7 +30,6 @@ with a log line, as in the reference pipeline.
 
 from __future__ import annotations
 
-import copy
 import logging
 import math
 from collections.abc import Hashable
@@ -39,11 +38,13 @@ import numpy as np
 import torch
 
 from mstar.communication.tensors import NameToTensorList
-from mstar.engine.resources import NodeResourceSpec, RaggedAttentionConfig, RaggedAttentionSpec
+from mstar.engine.precision import NodePrecision
 from mstar.engine.resources.lora.checkpoint import LoraFile
+from mstar.engine.state import Array, Attend, Block, Read
 from mstar.graph.base import GraphEdge, GraphNode, GraphSection, Loop, Sequential, TensorPointerInfo
 from mstar.graph.special_destinations import EMIT_TO_CLIENT, EMPTY_DESTINATION
 from mstar.model.base import Model, TensorAndMetadata, WalkStep
+from mstar.model.components.diffusion.attention import dit_entry, refuse_attention_backend_kwarg
 from mstar.model.components.diffusion.image_io import OUTPUT_FORMAT_KWARGS, encode_image, image_output_format
 from mstar.model.components.diffusion.qwen3.submodule import (
     TEXT_EMBEDS,
@@ -51,18 +52,13 @@ from mstar.model.components.diffusion.qwen3.submodule import (
     TEXT_LEN,
     Qwen3TextEncoderSubmodule,
 )
-from mstar.model.components.quant_linear import (
-    check_linear_dtype,
-    check_linear_dtype_steps,
-    check_linear_keep,
-    quantize_linears,
-    select_linears,
-)
+from mstar.model.components.quant_linear import check_linear_kwargs, quantize_at_load
 from mstar.model.flux2_klein.components.transformer import QUANTIZABLE_LINEARS
 from mstar.model.flux2_klein.config import (
     DENOISE_LOOP,
     DIT_ATTN,
     FLUX2_KLEIN_4B,
+    JOINT_TOKENS,
     Flux2KleinConfig,
 )
 from mstar.model.flux2_klein.submodules import (
@@ -86,7 +82,9 @@ ENCODE_IMAGE_WALK = "encode_image"
 IMAGE_GEN_WALK = "image_gen"
 IMAGE_EDIT_WALK = "image_edit"
 
-ATTENTION_BACKENDS = ("flashinfer", "sdpa")
+
+
+_PRECISION = NodePrecision(torch.bfloat16, autocast=False)
 
 
 class Flux2KleinModel(Model):
@@ -97,7 +95,6 @@ class Flux2KleinModel(Model):
         model_path_hf: str = FLUX2_KLEIN_4B,
         cache_dir: str | None = None,
         skip_weight_loading: bool = False,
-        attention_backend: str = "flashinfer",
         compile: bool = True,
         compile_eager_rounding: bool = True,
         compile_exact_ops: bool | list[str] = False,
@@ -115,14 +112,12 @@ class Flux2KleinModel(Model):
         linear_dtype_steps: int | list[str] | None = None,
         **kwargs,
     ):
-        if attention_backend not in ATTENTION_BACKENDS:
-            raise ValueError(f"attention_backend must be one of {ATTENTION_BACKENDS}, got {attention_backend!r}")
+        refuse_attention_backend_kwarg(kwargs)
         self.model_path_hf = model_path_hf
         self.cache_dir = cache_dir
         # Dummy mode: get_submodule returns None for every node, so the engine runs
         # the graph without weights, GPU or network (CPU tests).
         self.skip_weight_loading = skip_weight_loading
-        self.attention_backend = attention_backend
         self.compile_transformer = bool(compile)
         self.compile_eager_rounding = bool(compile_eager_rounding)
         # True: every norm / activation class stays eager inside the compiled forward; a list picks classes
@@ -155,10 +150,10 @@ class Flux2KleinModel(Model):
         self.loras = [LoraFile.parse(item) for item in (lora or [])]
         # The transformer's block linears in a low-precision format (mxfp8, nvfp4), with this deployment's extra
         # bf16 patterns on top of the model's declaration, and optionally some denoise steps in bf16 on a twin.
-        # Trades image fidelity for speed; see docs/models.rst.
-        self.linear_dtype = check_linear_dtype(linear_dtype)
-        self.linear_keep_bf16 = check_linear_keep(linear_keep_bf16)
-        self.step_dtypes = check_linear_dtype_steps(linear_dtype_steps, self.linear_dtype)
+        # Trades image fidelity for speed; see docs/mintlify/models/flux-z-image.mdx#options.
+        self.linear_settings = check_linear_kwargs(
+            QUANTIZABLE_LINEARS, linear_dtype, linear_keep_bf16, linear_dtype_steps, "FLUX.2 klein transformer",
+        )
 
         self._snapshot = None
         self._config: Flux2KleinConfig | None = None
@@ -184,26 +179,14 @@ class Flux2KleinModel(Model):
         self._config = config
 
     # ------------------------------------------------------------ structure
-    def get_node_resources(self) -> list[NodeResourceSpec]:
-        """The dit's joint attention through the engine's ragged (cacheless) resource,
-        when the FlashInfer backend is selected; nothing else here keeps state."""
-        if self.attention_backend != "flashinfer":
-            return []
-        tcfg = self.config.transformer
-        return [
-            RaggedAttentionSpec(
-                resource_key=DIT_ATTN, nodes={"dit"},
-                config=RaggedAttentionConfig(
-                    num_qo_heads=tcfg.num_attention_heads,
-                    num_kv_heads=tcfg.num_attention_heads,
-                    head_dim=tcfg.attention_head_dim,
-                    # one request == one bidirectional segment over [txt | img | ref]
-                    max_segments_per_request=1,
-                    # the DiT's activation dtype: there is no KV cache to inherit one from
-                    dtype=torch.bfloat16,
-                ),
-            )
-        ]
+    def declare_state(self) -> list[Array]:
+        """The dit's joint attention over each request's tokens; nothing else here keeps state."""
+        t = self.config.transformer
+        return [Array(
+            JOINT_TOKENS, nodes={"dit"}, layers=frozenset(range(t.num_layers + t.num_single_layers)), max_len=0,
+            entry=dit_entry(t.num_attention_heads, t.attention_head_dim),
+            reads={DIT_ATTN: Read(mask=Block(), op=Attend(q_heads=t.num_attention_heads), packed=False)},
+        )]
 
     def get_graph_walk_graphs(self) -> dict[str, GraphSection]:
         encode_text = GraphNode(
@@ -389,10 +372,11 @@ class Flux2KleinModel(Model):
         return encode_image(output, request_kwargs)
 
     # ------------------------------------------------------------- loading
-    def get_autocast_dtype(self):
-        # None: the engine neither autocasts nor casts modules; numerics follow the
-        # checkpoint dtypes, which is what the parity tests pin.
-        return None
+    def get_node_precision(self, node_name: str) -> NodePrecision:
+        # bf16 throughout with no autocast: numerics follow the load-time dtypes,
+        # which is what the parity tests pin (vae_encoder and vae_decoder share
+        # one VAE, so they must agree)
+        return _PRECISION
 
     def capture_buckets(self) -> list[tuple[str, Hashable]]:
         if not self.accelerator_graph:
@@ -411,7 +395,7 @@ class Flux2KleinModel(Model):
         """Output sizes whose VAE decode is warmed at load: the generation and edit capture sizes."""
         return list(dict.fromkeys([*self.capture_sizes, *self.capture_edit_sizes]))
 
-    def get_submodule(self, node_name: str, device="cpu", tp_group=None, autocast_dtype=None, sp_group=None):
+    def get_submodule(self, node_name: str, device="cpu", tp_group=None, precision=NodePrecision(None)):
         if node_name in self._submodule_cache:
             return self._submodule_cache[node_name]
         submodule = self._create_submodule(node_name, device)
@@ -424,7 +408,7 @@ class Flux2KleinModel(Model):
         if self._vae is None:
             from mstar.model.flux2_klein.weight_loader import build_vae
 
-            self._vae = build_vae(self.config, self.snapshot, device)
+            self._vae = build_vae(self.config, self.snapshot, device, dtype=_PRECISION.param_dtype)
         return self._vae
 
     def _create_submodule(self, node_name: str, device) -> NodeSubmodule | None:
@@ -433,7 +417,7 @@ class Flux2KleinModel(Model):
         from mstar.model.flux2_klein.weight_loader import build_text_encoder, build_transformer
 
         if node_name == "text_encoder":
-            encoder = build_text_encoder(self.config.text_encoder, self.snapshot, device)
+            encoder = build_text_encoder(self.config.text_encoder, self.snapshot, device, dtype=_PRECISION.param_dtype)
             return Qwen3TextEncoderSubmodule(
                 encoder, self.config.text_encoder, max_batch_size=self.max_batch_size,
                 capture_walk=ENCODE_TEXT_WALK if self.accelerator_graph else None,
@@ -453,21 +437,14 @@ class Flux2KleinModel(Model):
 
                 apply_transformer_loras(transformer, self.loras)
             # after the adapters: those fold into the bf16 weights this quantizes
-            selection = select_linears(
-                transformer, self.linear_dtype, QUANTIZABLE_LINEARS, self.linear_keep_bf16, "FLUX.2 klein transformer",
-            )
-            # a schedule's bf16 steps run a copy taken before quantizing; nothing quantized, every step is bf16
-            step_dtypes = self.step_dtypes if selection.names else None
-            bf16_transformer = copy.deepcopy(transformer) if step_dtypes is not None else None
-            quantize_linears(transformer, selection)
+            linears = quantize_at_load(transformer, self.linear_settings)
             return KleinDenoiseSubmodule(
                 transformer, self.config, loop_name=DENOISE_LOOP,
-                attn_resource_key=DIT_ATTN if self.attention_backend == "flashinfer" else None,
                 compile_transformer=self.compile_transformer,
                 compile_eager_rounding=self.compile_eager_rounding, compile_exact_ops=self.compile_exact_ops,
                 max_batch_size=self.max_batch_size,
                 capture_buckets=self.capture_buckets(), capture_batch_sizes=self.capture_batch_sizes,
-                step_dtypes=step_dtypes, bf16_transformer=bf16_transformer,
+                linears=linears,
             )
         logger.warning("FLUX.2 klein has no submodule for node %r; running it dummy", node_name)
         return None

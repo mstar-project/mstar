@@ -13,14 +13,37 @@ if TYPE_CHECKING:
     )
 
 
+# `max_repeats` for a resource that has no limit of its own
+ANY_REPEATS = 1 << 30
+
+
 class ResidentHooks:
     """A captured decode step reads per-request state off tables on the device;
     each owner of that state keeps its own table. A resource overrides these
     only once it has one."""
 
+    def max_repeats(self, step, ctx) -> int:
+        """How many times this step may replay with no host work between
+        replays, for a resource the step declares. One means it needs the host
+        each time, which is what a resource says until it knows better:
+        whatever it stages per step would go stale. Asked per step, and once at
+        load, on a walk's template step, to refuse a walk that could never repeat."""
+        return 1
+
     def resident_refusal(self) -> str | None:
         """Why a node holding this resource can't run on resident tables, or None if it can."""
         return f"{type(self).__name__} keeps no resident table"
+
+    def resident_span(self) -> int:
+        """The most entries a row of a resident step may append to this resource's stream: a verify step's block,
+        for one that reads it on a kernel taking whole blocks, else 1."""
+        return 1
+
+    def resident_held(self) -> frozenset[int]:
+        """The requests whose rows hold state the host can't write back yet: a verify step's correction this
+        resource holds, not yet applied, so only the device's table knows the row's length. Such a row keeps its
+        slot, and a rewrite of it leaves that state as it is (`ResidentWrites.held`)."""
+        return frozenset()
 
     def bind_resident(self, planner: ResidentPlanner, key: str) -> None:
         """Declare this resource's tables on the node's planner, once, at load.
@@ -48,6 +71,11 @@ class ResidentHooks:
 
     def resident_commit(self, step: CapturedResidentStep) -> None:
         """Record, inside the capture and after the forward, the step's table updates."""
+        return
+
+    def resident_abandon(self, step: CapturedResidentStep) -> None:
+        """The forward after this step's `resident_gather` raised, so no `resident_commit` comes: let go of what the
+        gather kept for it (`ResidentPlanner.recording`)."""
         return
 
     def resident_advance(self, plan: ResidentPlan) -> None:

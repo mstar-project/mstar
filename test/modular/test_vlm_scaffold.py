@@ -12,7 +12,7 @@ import torch
 from mstar.conductor.request_info import FINAL_PREFILL, WalkStep
 from mstar.graph.base import Parallel
 from mstar.model.components.sampled_token_decoder import MEDIA_EMBEDS, MEDIA_MASK
-from mstar.model.keys import MIXED, ROPE, SAMPLER
+from mstar.model.keys import KV_CACHE, MIXED, SAMPLER
 from mstar.model.multimodal import (
     MEDIA_LAYOUT,
     MediaEncoder,
@@ -167,11 +167,11 @@ def test_a_media_prompt_hands_its_advance_and_ids_to_the_resources():
         for n, advance in ((10, 6), (4, 4))
     ]
     step = llm.declare_step("prefill_vision", [0, 1], rows)
-    assert step.steps[ROPE].advance == (6, 4)
-    assert step.steps[SAMPLER].prefill_tracked_tokens[0] is rows[0].input_ids
+    assert step.state[KV_CACHE].advance == (6, 4)
+    assert step.state[SAMPLER].prompt_tokens[0] is rows[0].input_ids
     # a mixed step never carries media rows
     assert llm.declare_step(MIXED, [0], [ARNodeInputs(input_seq_len=1, input_ids=torch.tensor([1]))]) \
-        .steps[ROPE].advance is None
+        .state[KV_CACHE].advance is None
 
 
 def test_a_padded_media_step_moves_no_position_for_its_padding_rows():
@@ -196,7 +196,7 @@ def test_a_padded_media_step_moves_no_position_for_its_padding_rows():
     runner._buckets = {bucket: SimpleNamespace(config=config)}
     padded = runner.pad_inputs(SlotLease(slot=0, bucket=bucket), rows)
     step = llm.declare_step("prefill_vision", [0, 1, 2, 3], padded)
-    assert step.steps[ROPE].advance == (6, 4, 5, 0)
+    assert step.state[KV_CACHE].advance == (6, 4, 5, 0)
 
 
 def test_a_media_row_pads_with_the_captures_rows_on_the_device():
@@ -208,7 +208,7 @@ def test_a_media_row_pads_with_the_captures_rows_on_the_device():
     device = torch.device("meta")  # a device other than the host, as an accelerator is
     llm = _qwen_llm()
     llm.prompt_positions = lambda start, layout, n: (None, None)
-    llm.node_resources = {ROPE: SimpleNamespace(position=lambda rid, label: 0)}
+    llm.next_position = lambda rid_handle: 0
     (config,) = [
         c for c in llm.get_accelerator_graph_configs(device) if c.capture_graph_walk == "prefill_vision"
     ]
@@ -229,7 +229,7 @@ def test_a_media_row_with_the_wrong_row_count_fails_its_request():
     starts = []
     llm.prompt_positions = lambda start, layout, n: starts.append(start) or (None, None)
     # the stream's counter is keyed by the worker's handle, not the wire id
-    llm.node_resources = {ROPE: SimpleNamespace(position=lambda rid, label: {(7, "main"): 5}[rid, label])}
+    llm.kv = SimpleNamespace(positions=SimpleNamespace(position=lambda rid, label: {(7, "main"): 5}[rid, label]))
     ids = torch.tensor([1, AUDIO_PAD, AUDIO_PAD])
     layout = {"offset": [1], "tokens": [2], "output": ["audio_embeds"], "grid": [[]]}
     fwd_info = SimpleNamespace(request_id="r", rid_handle=7, step_metadata={MEDIA_LAYOUT: layout})
@@ -243,6 +243,40 @@ def test_a_media_row_with_the_wrong_row_count_fails_its_request():
         llm.prepare_inputs("prefill_audio", fwd_info, {"text_inputs": [ids]})
 
 
+def test_a_media_layout_whose_runs_miss_the_prompt_fails_its_request():
+    """Rows that match the runs' total still miss the pads when two runs cover the same tokens, or a run ends past
+    the prompt: the splice would hand some pads another run's rows."""
+    from mstar.model.multimodal import prompt_media
+
+    rows = {"vision_embeds": [torch.zeros(4, 8)]}
+    overlap = {"offset": [1, 2], "tokens": [2, 2], "output": ["vision_embeds"] * 2, "grid": [[], []]}
+    with pytest.raises(ValueError, match="places 4 pads on 3 of its 5 tokens"):
+        prompt_media(overlap, 5, rows, ["vision_embeds"])
+    past = {"offset": [3], "tokens": [4], "output": ["vision_embeds"], "grid": [[]]}
+    with pytest.raises(ValueError, match="places 4 pads on 2 of its 5 tokens"):
+        prompt_media(past, 5, rows, ["vision_embeds"])
+
+
+def test_a_step_packs_each_row_s_media_in_row_order():
+    """`pack_media`, which this scaffold's node and GLM-5.3-Flash's both call: each media row's rows in row order,
+    and one mask over the step's tokens, a row without media masking none of its own; all False, with no rows, when
+    no row has media."""
+    from mstar.model.multimodal import pack_media
+    from mstar.model.submodule_base import ARNodeInputs
+
+    def row(n, media=None):
+        tensors = {} if media is None else {MEDIA_EMBEDS: media[0], MEDIA_MASK: media[1]}
+        return ARNodeInputs(input_ids=torch.zeros(n, dtype=torch.long), input_seq_len=n, tensor_inputs=tensors)
+
+    a = (torch.full((1, 2), 1.0), torch.tensor([False, True, False]))
+    b = (torch.full((2, 2), 2.0), torch.tensor([True, True]))
+    out = pack_media([row(2), row(3, a), row(1), row(2, b)], torch.device("cpu"))
+    assert out[MEDIA_MASK].tolist() == [False, False, False, True, False, False, True, True]
+    assert out[MEDIA_EMBEDS][:, 0].tolist() == [1.0, 2.0, 2.0]
+    plain = pack_media([row(2), row(1)], torch.device("cpu"))
+    assert set(plain) == {MEDIA_MASK} and plain[MEDIA_MASK].tolist() == [False] * 3
+
+
 @pytest.mark.parametrize("tile", [{"tile_embeds": [torch.zeros(0, 1)]}, {}], ids=["empty", "absent"])
 def test_encoders_sharing_a_placeholder_take_their_rows_from_the_layout(tile):
     """The layout, not the pad id, says whose row each token takes, so two
@@ -253,7 +287,7 @@ def test_encoders_sharing_a_placeholder_take_their_rows_from_the_layout(tile):
     tiles = MediaEncoder("tile", "tile_encoder", ("tile_values",), "tile_embeds")
     llm = _qwen_llm((VISION, AUDIO, tiles))
     llm.prompt_positions = lambda start, layout, n: (None, None)
-    llm.node_resources = {ROPE: SimpleNamespace(position=lambda rid, label: 0)}
+    llm.next_position = lambda rid_handle: 0
     unk = 0
     ids = torch.tensor([1, unk, unk, 2, unk, 3, unk])
     layout = {"offset": [1, 4, 5, 6], "tokens": [2, 1, 0, 1],
@@ -280,9 +314,6 @@ def test_two_intakes_may_share_a_placeholder():
 
         def _prompt_ids(self, parts, raw, **kwargs):
             return torch.tensor([1, unk, 2, unk, 3])
-
-        def get_node_resources(self):
-            return []
 
     model = object.__new__(Model)
     model.media = tuple(
@@ -365,7 +396,10 @@ def test_qwen_media_capture_stages_every_media_buffer():
     llm = _qwen_llm(model=SimpleNamespace(
         embed_dtype=torch.bfloat16, model=SimpleNamespace(build_cos_sin=build_cos_sin),
     ))
-    llm.node_resources = {ROPE: SimpleNamespace(pos_ids=lambda label: torch.arange(8192))}
+    llm.kv = SimpleNamespace(
+        _check_open=lambda call: None, label="main",
+        positions=SimpleNamespace(pos_ids=lambda label: torch.arange(8192)),
+    )
     (config,) = [
         c for c in llm.get_accelerator_graph_configs(torch.device("cpu"))
         if c.capture_graph_walk == "prefill_vision"
@@ -389,6 +423,79 @@ def test_the_forward_reads_only_tensors_from_preprocess():
 # ---------------------------------------------------------------------------
 # Muse Glimmer on the scaffolds
 # ---------------------------------------------------------------------------
+
+
+def _glimmer_llm():
+    from mstar.model.muse.submodules import LLMSubmodule
+
+    model = SimpleNamespace(embed_dtype=torch.bfloat16)
+    return LLMSubmodule(model, SimpleNamespace(hidden_size=8, stop_token_ids=()), (VISION,))
+
+
+def test_glimmer_declares_its_cache_and_sampler_on_the_scaffolds_default():
+    from mstar.model.submodule_base import ARNodeInputs
+
+    tokens = torch.arange(4)
+    step = _glimmer_llm().declare_step(
+        "prefill_vision", [0], [ARNodeInputs(input_seq_len=4, input_ids=tokens, resource_step_info=3)],
+    )
+    assert step.state.keys() == {KV_CACHE, SAMPLER}
+    assert step.state[KV_CACHE].advance == (3,), "the position would move by the row's tokens, not its advance"
+    assert step.state[SAMPLER].prompt_tokens[0] is tokens
+
+
+def test_glimmer_samples_and_loops_back_off_its_handles():
+    from mstar.engine.state import Sampler
+    from mstar.engine.state.calls import SamplerHandle
+
+    hidden = torch.arange(6.0).reshape(3, 2)
+
+    class _Decoder:
+        def embed(self, ids):
+            return hidden
+
+        def __call__(self, embeds, label):
+            return embeds
+
+        def logits(self, x):
+            return x
+
+    llm = _glimmer_llm()
+    llm.model = _Decoder()
+    llm.kv = SimpleNamespace(at_last_token=lambda x, label=None: x[-1:])
+    sampler = SimpleNamespace(
+        loopback_tokens=lambda rids: torch.tensor([9]) if list(rids) == ["r"] else None,
+        sample=lambda rids, logits: (rids, logits),
+    )
+    llm.sampler = SamplerHandle(Sampler(SAMPLER, nodes={"LLM"}, vocab_size=8), sampler)
+    llm.sampler.rows, llm.sampler._open = ("r",), True
+    engine_inputs = SimpleNamespace(request_ids=["r"], resources={})
+    rows, logits = llm._forward("prefill_text", engine_inputs)
+    assert rows == ["r"] and torch.equal(logits, hidden[-1:]), "a prefill feeds the head each row's last token"
+    assert llm.loopback_tokens(engine_inputs).tolist() == [9]
+
+
+def test_glimmer_reads_its_position_off_its_cache():
+    llm = _glimmer_llm()
+    # the stream's counter is keyed by the worker's handle, not the wire id
+    llm.kv = SimpleNamespace(positions=SimpleNamespace(position=lambda rid, label: {(7, "main"): 5}[rid, label]))
+    assert llm.next_position(7) == 5
+
+
+def _vision_handle(max_segments: int) -> SimpleNamespace:
+    """Stands in for the tower's window array, whose read reports the segment ceiling in effect."""
+    from mstar.model.keys import VISION_ATTN
+
+    settings = {(VISION_ATTN, "max_segments_per_step"): max_segments}
+    return SimpleNamespace(_kernel_setting=lambda read, field: settings[read, field])
+
+
+def test_glimmer_encoder_reads_its_segment_ceiling_off_its_handle():
+    from mstar.model.muse.submodules import VisionEncoderSubmodule
+
+    encoder = VisionEncoderSubmodule(torch.nn.Linear(1, 1), SimpleNamespace(), "vision_embeds")
+    encoder.vision = _vision_handle(2)
+    assert encoder._fits_replay(16, 2) and not encoder._fits_replay(16, 3), "a YAML override should hold"
 
 
 def test_glimmer_encoder_declares_windows_and_frames():
@@ -450,12 +557,11 @@ def test_a_two_label_tower_refuses_a_resource_whose_step_is_its_segments():
 
 
 def _glimmer_encoder(max_segments: int):
-    from mstar.model.keys import VISION_ATTN
     from mstar.model.muse.submodules import VisionEncoderSubmodule
 
     encoder = object.__new__(VisionEncoderSubmodule)
     encoder.config = SimpleNamespace(hidden_size=8, head_dim=4)
-    encoder.node_resources = {VISION_ATTN: SimpleNamespace(max_segments_per_step=max_segments)}
+    encoder.vision = _vision_handle(max_segments)
     return encoder
 
 

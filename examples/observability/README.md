@@ -2,7 +2,7 @@
 
 A local Docker Compose stack that scrapes an M\* server's `/metrics` with Prometheus and
 shows it in Grafana. The M\* server runs on the host, outside Docker. Every metric family
-is described in [`docs/metrics.rst`](../../docs/metrics.rst).
+is described in [`docs/mintlify/reference/metrics.mdx`](../../docs/mintlify/reference/metrics.mdx).
 
 ## Run it
 
@@ -13,8 +13,6 @@ is described in [`docs/metrics.rst`](../../docs/metrics.rst).
    mstar serve kokoro --enable-metrics        # or: mstar-serve --config ... --enable-metrics
    curl -s localhost:8000/metrics | grep '^mstar_'
    ```
-
-   `--rust-frontend` serves the same `/metrics` on the same port.
 
 2. Start Prometheus and Grafana from the repository root:
 

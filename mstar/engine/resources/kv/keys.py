@@ -55,6 +55,16 @@ def fingerprint(*fields: object) -> bytes:
     return hasher.digest()
 
 
+# folded into every variant's root, so no variant can coincide with an adapter's root
+_VARIANT_NAMESPACE = "prefix-variant"
+
+
+def variant_root(root: bytes, resource_key: str, variant: bytes) -> bytes:
+    """``root`` (an adapter's, or the base model's empty one) with the variant a resource
+    names for a request folded in (``NodeResourceSpec.prefix_variant``)."""
+    return fingerprint(_VARIANT_NAMESPACE, root, resource_key, variant)
+
+
 def page_key(
     prev: bytes, tokens: Sequence[int], items: Sequence[PageItem] = (),
 ) -> bytes:
@@ -102,6 +112,17 @@ def page_items(
                 )
         at += length
     return items
+
+
+def page_names(keys: Sequence[bytes], total: int, page_size: int, lookahead: int) -> list[bytes]:
+    """The keys that name a prompt's pages in a pool whose entries read ``lookahead`` tokens past their own position
+    (`PagedKVConfig.lookahead`): page i by the key of the page that holds the last token its entries read, which
+    commits to every token the page's KV depends on. Of a prompt of ``total`` tokens keyed ``keys``, one a page;
+    the pages whose entries read past the prompt are named by none. Without lookahead each page by its own key."""
+    if not lookahead:
+        return list(keys)
+    ahead = -(-lookahead // page_size)
+    return list(keys[ahead:ahead + max(0, (total - lookahead) // page_size)])
 
 
 def chain(

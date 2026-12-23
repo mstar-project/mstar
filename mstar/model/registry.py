@@ -18,13 +18,16 @@ MODEL_REGISTRY: dict[str, tuple[str, str]] = {
     "cosmos3_super_i2v_4step": ("mstar.model.cosmos3.cosmos3_model", "Cosmos3Model"),
     "cosmos3_super_t2i_4step": ("mstar.model.cosmos3.cosmos3_model", "Cosmos3Model"),
     "cosyvoice3": ("mstar.model.cosyvoice3.cosyvoice3_model", "CosyVoice3Model"),
+    "deepseek_ocr": ("mstar.model.deepseek_ocr.deepseek_ocr_model", "DeepseekOCRModel"),
     "flux2_klein": ("mstar.model.flux2_klein.flux2_klein_model", "Flux2KleinModel"),
     "flux2_klein_9b": ("mstar.model.flux2_klein.flux2_klein_model", "Flux2KleinModel"),
     "fish_s2_pro": ("mstar.model.fish_s2_pro.fish_s2_pro_model", "FishS2ProModel"),
     "glm52": ("mstar.model.glm52.glm52_model", "Glm52Model"),
     "glm5_next": ("mstar.model.glm5_next.glm5_next_model", "Glm5NextModel"),
     "higgs_audio": ("mstar.model.higgs_audio.higgs_audio_model", "HiggsAudioModel"),
+    "inkling2_mini": ("mstar.model.inkling2.inkling2_model", "Inkling2Model"),
     "minicpm_o": ("mstar.model.minicpm_o.minicpm_o_model", "MiniCPMOModel"),
+    "phi4mm": ("mstar.model.phi4mm.phi4mm_model", "Phi4MMModel"),
     "nemotron_duplex": ("mstar.model.nemotron_duplex.nemotron_duplex_model", "NemotronDuplexModel"),
     "omnilingual_asr_ctc_300m": ("mstar.model.omnilingual_asr.omnilingual_asr_model", "OmnilingualASRModel"),
     "omnilingual_asr_ctc_1b": ("mstar.model.omnilingual_asr.omnilingual_asr_model", "OmnilingualASRModel"),
@@ -48,6 +51,7 @@ MODEL_REGISTRY: dict[str, tuple[str, str]] = {
     "qwen3_tts_voicedesign": ("mstar.model.qwen3_tts.qwen3_tts_model", "Qwen3TTSModel"),
     "qwen3_tts_base": ("mstar.model.qwen3_tts.qwen3_tts_model", "Qwen3TTSModel"),
     "ripple_65b": ("mstar.model.ripple.ripple_model", "RippleModel"),
+    "tlp": ("mstar.model.tlp.tlp_model", "TLPModel"),
     "vjepa2": ("mstar.model.vjepa2.vjepa2_model", "VJepa2Model"),
     "voxcpm2": ("mstar.model.voxcpm2.voxcpm2_model", "VoxCPM2Model"),
     "vjepa2_ac": ("mstar.model.vjepa2.vjepa2_model", "VJepa2ACModel"),
@@ -104,6 +108,9 @@ HF_MODELS: dict[str, dict] = {
     # causal HiFT, zero-shot voice cloning; the speech tokenizer and speaker
     # encoder are Chatterbox's, loaded from the checkpoint's ONNX files.
     "cosyvoice3": {"model_path_hf": "FunAudioLLM/Fun-CosyVoice3-0.5B-2512"},
+    # DeepSeek-OCR: DeepEncoder (SAM-B + CLIP-L) over a padded global view and
+    # 640 px tiles, into a 3B DeepSeek-V2 MoE decoder (570M active, plain MHA).
+    "deepseek_ocr": {"model_path_hf": "deepseek-ai/DeepSeek-OCR"},
     # FLUX.2 [klein]: step-distilled rectified-flow text-to-image + multi-reference
     # editing (Qwen3 hidden-state text encoder, FLUX.2 VAE). 4B is Apache-2.0; 9B is
     # under the FLUX Non-Commercial License. Same class, all dims from the checkpoint.
@@ -131,6 +138,10 @@ HF_MODELS: dict[str, dict] = {
     # Higgs-Audio v3 STT: Whisper-style audio tower + Qwen3-1.7B LLM.
     # (The v2 checkpoints are TTS/generation models, not ASR.)
     "higgs_audio": {"model_path_hf": "bosonai/higgs-audio-v3-stt"},
+    "phi4mm": {"model_path_hf": "microsoft/Phi-4-multimodal-instruct"},
+    # Inkling 2 Mini: looped MoE (24 stored layers, the middle 12 run three times), 26.4B total and
+    # 3.4B active; NVFP4/MXFP8 experts, served in bf16 (text only for now).
+    "inkling2_mini": {"model_path_hf": "thinkingmachines/Inkling-2-Mini"},
     # NVIDIA NemotronLabs VoiceChat-11B: full-duplex S2S -- Fast-Conformer STT
     # encoder + Nemotron-H hybrid Mamba-2/attn/MLP backbone (9B) + EarTTS
     # (Gemma3 talker + RVQ codec). Single composite ``model.safetensors``.
@@ -175,6 +186,8 @@ HF_MODELS: dict[str, dict] = {
     "qwen3_tts_1p7b": {"model_path_hf": "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice"},
     "qwen3_tts_voicedesign": {"model_path_hf": "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign"},
     "qwen3_tts_base": {"model_path_hf": "Qwen/Qwen3-TTS-12Hz-1.7B-Base"},
+    # NVIDIA Kumo-Labs TLP: multimodal LLM treating tables as a native modality (KumoTabular + Nemotron 3 Nano 4B).
+    "tlp": {"model_path_hf": "nvidia/Kumo-Labs-Tabular-Language-Predictor"},
     # V-JEPA 2 standard (encoder + masked predictor).  Default is ViT-L @ 256
     # (~300M); the same class loads vitl/h/g at 256 or 384 by reading
     # config.json.
@@ -223,6 +236,9 @@ HF_MODELS.update({
     f"qwen3_5_{size}b": {"model_path_hf": f"Qwen/Qwen3.5-{size}B"} \
         for size in qwen_3_5_dense_sizes
 })
+# dense Qwen3, 8B only (the size with a shipped config and a parity run): text only
+MODEL_REGISTRY["qwen3_8b"] = ("mstar.model.qwen3.qwen3_model", "Qwen3Model")
+HF_MODELS["qwen3_8b"] = {"model_path_hf": "Qwen/Qwen3-8B"}
 # Qwen3.8-27B is the Qwen3.5 architecture (same config.json geometry)
 MODEL_REGISTRY["qwen3_8_27b"] = ("mstar.model.qwen3_5.qwen3_5_model", "Qwen3_5DenseModel")
 HF_MODELS["qwen3_8_27b"] = {"model_path_hf": "Qwen/Qwen3.8-27B"}

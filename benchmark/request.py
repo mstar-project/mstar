@@ -105,6 +105,8 @@ class RequestMetrics:
     output_text_tokens: int = 0
     # Prompt-token count from `usage.prompt_tokens` when emitted by the server.
     input_tokens: int = 0
+    # The exact output length the request asked for (ignore_eos with max_tokens), if any.
+    expected_text_tokens: Optional[int] = None
 
     _output_modalities_recvd: list[str] = field(default_factory=list, repr=False)
 
@@ -407,6 +409,8 @@ class AggregateMetrics:
     audio_seconds_throughput: Optional[float] = None  # synthesized audio sec / wall_time
     rtf: Optional[LatencyStats] = None  # per-request E2E / audio_duration
     audio_duration_mean_s: Optional[float] = None  # mean synthesized audio duration
+    # succeeded requests that asked for an exact length and decoded another; None if none asked
+    off_length: Optional[int] = None
 
     def __str__(self) -> str:
         if not self.ttft:
@@ -465,6 +469,8 @@ class AggregateMetrics:
         if self.total_text_tokens > 0:
             avg = f"{self.mean_text_tokens:.1f}" if self.mean_text_tokens is not None else "n/a"
             tok_lines += f"Text tokens: {self.total_text_tokens} total ({avg} avg/req)\n"
+        if self.off_length is not None:
+            tok_lines += f"Off length: {self.off_length} requests decoded other than the max_tokens they forced\n"
         if self.total_input_tokens > 0:
             tok_lines += f"Prompt tokens: {self.total_input_tokens} total\n"
         for modality, total_bytes in sorted(self.total_output_bytes.items()):
@@ -565,6 +571,9 @@ def aggregate_metrics(
     total_text_tokens = sum(r.output_text_tokens for r in succeeded)
     text_token_counts = [r.output_text_tokens for r in succeeded if r.output_text_tokens > 0]
     total_input_tokens = sum(r.input_tokens for r in succeeded)
+    # A server that ignored ignore_eos or max_tokens shows up here instead of in tok/s.
+    forced = [r for r in succeeded if r.expected_text_tokens is not None]
+    off_length = sum(r.output_text_tokens != r.expected_text_tokens for r in forced) if forced else None
 
     # Per-request audio duration paired with the same request's E2E so RTF
     # (E2E / audio_duration) is computed consistently across requests.
@@ -609,6 +618,7 @@ def aggregate_metrics(
         total_text_tokens=total_text_tokens,
         mean_text_tokens=statistics.mean(text_token_counts) if text_token_counts else None,
         total_input_tokens=total_input_tokens,
+        off_length=off_length,
         request_throughput=request_throughput,
         text_token_throughput=text_token_throughput,
         audio_seconds_throughput=audio_seconds_throughput,

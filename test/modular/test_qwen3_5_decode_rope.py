@@ -15,6 +15,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from mstar.engine.precision import NodePrecision, apply_precision
 from mstar.model.qwen3_5.components.rope import compute_3d_cos_sin, compute_inv_freq, compute_text_cos_sin
 
 
@@ -78,12 +79,28 @@ class _StubTransfer:
         pass
 
 
+def _replays(monkeypatch) -> list[int]:
+    """The captured graphs replayed from now on, an entry a replay: a test of a captured step checks it replayed,
+    since a bucket the runner dropped runs eagerly and passes too."""
+    from mstar.engine.accelerator_graph_runner import AcceleratorGraphRunner
+
+    replays, replay = [], AcceleratorGraphRunner._replay
+
+    def counted(self, lease):
+        replays.append(1)
+        return replay(self, lease)
+
+    monkeypatch.setattr(AcceleratorGraphRunner, "_replay", counted)
+    return replays
+
+
 def _captured_engine(monkeypatch, root):
     """A tiny random Qwen3.5 on the real engine and device kernels, bf16 under autocast, its graphs captured."""
     from mstar.distributed.communication import WorkerParallelGroups
     from mstar.engine.engine import Engine
     from mstar.engine.resources.kv import manager as manager_mod
     from mstar.engine.resources.kv.config import KVSpec
+    from mstar.engine.state.adapters import node_resources
     from mstar.model.qwen3_5 import qwen3_5_model
     from mstar.model.qwen3_5.components.language_model import Qwen3_5ForCausalLM
     from mstar.model.qwen3_5.submodules import LLMSubmodule
@@ -100,7 +117,7 @@ def _captured_engine(monkeypatch, root):
     monkeypatch.setattr(LLMSubmodule, "MIXED_TOKEN_BUCKETS", [64, 256])
     model = qwen3_5_model.Qwen3_5DenseModel(model_path_hf=str(root))
 
-    lm = model._build(lambda: Qwen3_5ForCausalLM(model.config, None), torch.float32, "cpu")
+    lm = model._build(lambda: Qwen3_5ForCausalLM(model.config, None), NodePrecision(torch.float32), "cpu", "model")
     gen = torch.Generator().manual_seed(0)
     with torch.no_grad():
         for name, p in lm.named_parameters():
@@ -110,19 +127,20 @@ def _captured_engine(monkeypatch, root):
                 p.copy_(torch.randn(p.shape, generator=gen, dtype=torch.float64) / max(p.shape[-1], 1) ** 0.5)
             if name.endswith(("A_log", "dt_bias")):
                 p.mul_(0.3)
-    lm = lm.eval().to(device="cuda", dtype=torch.bfloat16)
+    precision = model.get_node_precision(NODE)
+    lm = apply_precision(lm, precision).eval().to(device="cuda")
     sub = LLMSubmodule(lm, model.config, model.vision_config, model.encoders)
 
-    specs = model.get_node_resources()
+    specs = node_resources(model)
     for spec in specs:
         if isinstance(spec, KVSpec):
             spec.config.page_size = 16
             spec.config.max_num_pages = 512
-    eng = Engine(graph_runtime=None, autocast_dtype=torch.bfloat16)
+    eng = Engine(graph_runtime=None)
     eng.load_model(
         {NODE: sub}, specs, WorkerParallelGroups(num_workers=1, global_rank=0),
         torch.device("cuda", torch.cuda.current_device()),
-        transfer_engine_info=None, kv_cache_type=torch.bfloat16, model=model,
+        transfer_engine_info=None, model=model, node_precisions={NODE: precision},
     )
     eng.warmup()
     return eng, model
@@ -203,8 +221,10 @@ def test_captured_decode_keys_rotate_every_grid_as_a_prefill_of_the_same_tokens(
     for rid, prompt in prompts.items():
         driver.add(rid, prompt, 40)
     driver.prefill(prompts)
+    replays = _replays(monkeypatch)
     for _ in range(12):
         driver.step(list(prompts))
+    assert len(replays) == 12, "each decode step replays the bs=8 capture"
     kv = eng._resources["kv_cache"]
     tensor = kv.kv_cache.tensor
     rotary = model.config.rotary_dim

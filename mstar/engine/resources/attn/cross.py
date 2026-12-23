@@ -10,6 +10,8 @@ from mstar.engine.resources.attn.base import (
     EagerSlotKey,
     PlanCacheKey,
     captured_page_capacity,
+    flashinfer_kwargs,
+    refuse_kernel_dtype,
     resolve_attn_backend,
 )
 from mstar.engine.resources.attn.config import (
@@ -37,6 +39,7 @@ from mstar.engine.resources.kv.plan import (
     PagedIndptrs,
     SequenceView,
 )
+from mstar.engine.resources.resident_hooks import ANY_REPEATS
 from mstar.engine.resources.step import SlotLease, StepContext
 from mstar.utils.profiler import PhaseLaps
 
@@ -72,20 +75,217 @@ class CrossAttentionManager(AttentionResource):
     def build(cls, spec: CrossAttentionSpec, info: EngineResourceInfo):
         # the context cache's own head counts; see AttentionManager.build
         kv_config = info.dependency(spec.config.kv_cache).config
-        backend = resolve_attn_backend(spec.config.backend, info.device)
+        backend = resolve_attn_backend(
+            spec.config.backend, info.device, kv_config.tokens_per_page,
+        )
         kv_config.shard(info.head_shards)
+        # planned against the context pages, so their dtype before the nodes'
+        dtype = info.resolve_dtype(
+            spec.config.dtype if spec.config.dtype is not None else kv_config.dtype,
+            spec.resource_key,
+        )
+        refuse_kernel_dtype(dtype, backend, spec.resource_key, info.device)
         if backend == AttnBackend.FLASHINFER:
             return FlashInferCrossManager(
                 kv_cache=spec.config.kv_cache,
                 query_kv_cache=spec.config.query_kv_cache,
                 context_label=spec.config.context_label,
                 device=info.device,
-                dtype=info.kv_dtype,
+                dtype=dtype,
                 kv_config=kv_config,
-                backend=spec.config.flashinfer_backend,
-                decode_tensor_cores=spec.config.decode_tensor_cores,
+                **flashinfer_kwargs(
+                    kv_config, spec.config.flashinfer_backend, spec.config.decode_tensor_cores,
+                ),
+            )
+        if backend == AttnBackend.AITER:
+            from mstar.engine.resources.attn.aiter import AiterCrossManager
+
+            return AiterCrossManager(
+                kv_cache=spec.config.kv_cache,
+                query_kv_cache=spec.config.query_kv_cache,
+                context_label=spec.config.context_label,
+                device=info.device,
+                dtype=dtype,
+                kv_config=kv_config,
             )
         raise ValueError(f"Unknown cross attention backend {backend!r}")
+
+    # Context views and query packing are the same for every kernel. Each
+    # backend sets ``_kv_cache_name``, ``_query_kv_cache_name``,
+    # ``_context_label`` and ``_kv_config``.
+
+    def depends_on(self):
+        # a query side with no cache contributes no dependency: its packing
+        # comes off the step, not another resource's plan
+        if self._query_kv_cache_name is None:
+            return {self._kv_cache_name}
+        return {self._kv_cache_name, self._query_kv_cache_name}
+
+    @property
+    def context_cache_key(self) -> str:
+        """label of kv resource holding context so x-attention can find cache to read"""
+        return self._kv_cache_name
+
+    def _context_output(self, ctx: StepContext):
+        """The context label's KV plan output (its views are each request's
+        context stream; key by request rather than zip with the query rows,
+        which need not line up)."""
+        plan_outputs: KVPlanOutputs = ctx.plan_results.get(
+            self._kv_cache_name
+        )
+        assert plan_outputs is not None, (
+            f"Cross Attention Manager expected plan result from {self._kv_cache_name}"
+        )
+        kv_out = plan_outputs.get(self._context_label)
+        assert kv_out is not None, (
+            f"Cross Attention Manager found no plan for context label "
+            f"{self._context_label!r} in {self._kv_cache_name!r}; every step "
+            "that attends the context must declare a zero-span segment on "
+            f"that label. planned: {sorted(plan_outputs)}"
+        )
+        return kv_out
+
+    def _context_views(self, ctx: StepContext) -> dict[str, SequenceView]:
+        """The context stream of each request in the batch, by request id."""
+        return {view.request_id: view for view in self._context_output(ctx).views}
+
+    def _query_packings(
+        self, step: AttentionStep, ctx: StepContext
+    ) -> dict[str, QueryPacking]:
+        if self._query_kv_cache_name is None:
+            return self._step_query_packings(step)
+        if ctx.resident is not None:
+            # one query token a row, in the step's row order; the query pool's
+            # plan of a resident step may carry no views
+            rids = ctx.padded_request_ids
+            qo = self._resident_qo_indptr.get(len(rids))
+            if qo is None:
+                qo = self._resident_qo_indptr[len(rids)] = torch.arange(len(rids) + 1, dtype=torch.int32)
+            label = ctx.resident_plan.writes.streams[self._query_kv_cache_name].label
+            return {label: QueryPacking(request_ids=list(rids), qo_indptr=qo)}
+
+        plan_outputs: KVPlanOutputs = ctx.plan_results.get(
+            self._query_kv_cache_name
+        )
+        assert plan_outputs is not None, (
+            f"Cross Attention Manager expected plan result from "
+            f"{self._query_kv_cache_name}"
+        )
+        if self._query_kv_cache_name == self._kv_cache_name:
+            # cache holds both q, k. context is in k, not in own q stream
+            plan_outputs = {
+                label: kv_out for label, kv_out in plan_outputs.items()
+                if label != self._context_label
+            }
+        # `rows` (request id first) spares building the views
+        return {
+            label: QueryPacking(
+                request_ids=[
+                    view.request_id for view in kv_out.views
+                ] if kv_out.rows is None else [row[0] for row in kv_out.rows],
+                qo_indptr=kv_out.cpu_indptrs.qo_indptr,
+            )
+            for label, kv_out in plan_outputs.items()
+        }
+
+    def _step_query_packings(self, step: AttentionStep) -> dict[str, QueryPacking]:
+        """Query packing off this step's own segments, for a query side with no
+        KV cache: one entry per segment, in declared order.
+
+        ``combined_labels`` is read off the KV plan, not here, so a cacheless
+        query side plans one label per segment label.
+        """
+        rids: dict[str, list[str]] = {}
+        qo_indptrs: dict[str, list[int]] = {}
+        for segment in step.segments or ():
+            rids.setdefault(segment.label, []).append(segment.request_id)
+            qo = qo_indptrs.setdefault(segment.label, [0])
+            qo.append(qo[-1] + segment.span)
+
+        return {
+            label: QueryPacking(
+                request_ids=label_rids,
+                qo_indptr=torch.tensor(qo_indptrs[label], dtype=torch.int32),
+            )
+            for label, label_rids in rids.items()
+        }
+
+    @staticmethod
+    def _context_indptrs(packing: QueryPacking, cols: PlanColumns) -> PagedIndptrs:
+        """``_build_indptrs`` when the query rows are the context label's rows
+        in order: its arrays are the context plan's, but for a row with no
+        context pages, which reads one SINK_PAGE token here."""
+        indptr, pages, last, lens = cols.kv_indptr, cols.indices, cols.last_page_len, cols.kv_lens
+        if not cols.all_have_pages:
+            counts = np.diff(indptr)
+            empty = counts == 0
+            sink_indptr = np.zeros_like(indptr)
+            np.cumsum(counts + empty, out=sink_indptr[1:])
+            sink_pages = np.full(int(sink_indptr[-1]), SINK_PAGE, np.int32)
+            # each real page moves up by the sink pages inserted before its row
+            sink_pages[np.arange(len(pages)) + np.repeat(sink_indptr[:-1] - indptr[:-1], counts)] = pages
+            one = np.int32(1)
+            indptr, pages = sink_indptr, sink_pages
+            last, lens = np.where(empty, one, last), np.where(empty, one, lens)
+        return PagedIndptrs(
+            qo_indptr=packing.qo_indptr,
+            paged_kv_indptr=torch.from_numpy(indptr),
+            paged_kv_indices=torch.from_numpy(pages),
+            paged_kv_last_page_len=torch.from_numpy(last),
+            kv_lens=torch.from_numpy(lens).as_subclass(HostLens),
+        )
+
+    def _build_indptrs(
+        self,
+        packing: QueryPacking,
+        context_views: dict[str, SequenceView],
+    ) -> PagedIndptrs:
+        """key off context, query off the packing
+
+        reuse of the query `qo_indptr` keeps the label major order produced by
+        combined CFG plan."""
+        page_size = self._kv_config.tokens_per_page
+        kv_indptr = [0]
+        all_pages: list[int] = []
+        last_page_lens: list[int] = []
+        kv_lens: list[int] = []
+
+        for request_id in packing.request_ids:
+            context = context_views.get(request_id)
+            assert context is not None, (
+                f"no cross attention context for request {request_id!r} "
+                f"under label {self._context_label!r}"
+            )
+            if context.length == 0:
+                # A capture's padding row never had an encoder context written,
+                # and `release` resets the streams after every replay, so this
+                # is the normal state for the tail of a padded batch. Plan it
+                # against SINK_PAGE: a well-formed row whose output the step
+                # discards, rather than failing the whole batch.
+                all_pages.append(SINK_PAGE)
+                kv_indptr.append(kv_indptr[-1] + 1)
+                last_page_lens.append(1)
+                kv_lens.append(1)
+                continue
+            # stream can have more pages than context needs takes only the prefix
+            # written length covers
+            n_pages = (context.length + page_size - 1) // page_size
+            all_pages.extend(context.page_idxs[:n_pages])
+            kv_indptr.append(kv_indptr[-1] + n_pages)
+            last = context.last_page_len(page_size) or page_size
+            last_page_lens.append(last)
+            kv_lens.append((n_pages - 1) * page_size + last)
+
+        # numpy builds an int32 array from a list in about half the time
+        # `torch.tensor(list)` takes; host `kv_lens` let a captured decode
+        # wrapper call FlashInfer's planner directly (see `_plan_direct`)
+        return PagedIndptrs(
+            qo_indptr=packing.qo_indptr,
+            paged_kv_indptr=torch.from_numpy(np.array(kv_indptr, np.int32)),
+            paged_kv_indices=torch.from_numpy(np.array(all_pages, np.int32)),
+            paged_kv_last_page_len=torch.from_numpy(np.array(last_page_lens, np.int32)),
+            kv_lens=torch.from_numpy(np.array(kv_lens, np.int32)).as_subclass(HostLens),
+        )
 
 
 class FlashInferCrossManager(CrossAttentionManager):
@@ -154,6 +354,10 @@ class FlashInferCrossManager(CrossAttentionManager):
             return "a context in the query's own pool would be a second stream on one resident row"
         return None
 
+    def max_repeats(self, step, ctx) -> int:
+        # the context doesn't grow and a replay's queries pack as its step's, so one plan serves every replay
+        return ANY_REPEATS
+
     def resident_gather(self, step: "CapturedResidentStep") -> None:
         # the host still plans FlashInfer's schedule
         step.host_planned = True
@@ -170,18 +374,6 @@ class FlashInferCrossManager(CrossAttentionManager):
                 appends=not step.streams[pool].reads,
             )
             step.lengths_only.add(pool)
-
-    def depends_on(self):
-        # a query side with no cache contributes no dependency: its packing
-        # comes off the step, not another resource's plan
-        if self._query_kv_cache_name is None:
-            return {self._kv_cache_name}
-        return {self._kv_cache_name, self._query_kv_cache_name}
-
-    @property
-    def context_cache_key(self) -> str:
-        """label of kv resource holding context so x-attention can find cache to read"""
-        return self._kv_cache_name
 
     @property
     def supports_preplan(self):
@@ -295,163 +487,6 @@ class FlashInferCrossManager(CrossAttentionManager):
             self._scheduled_lens.pop(key, None)
             self._last_plans.pop(key, None)
         self._preplan_keys = []
-
-    def _context_output(self, ctx: StepContext):
-        """The context label's KV plan output (its views are each request's
-        context stream; key by request rather than zip with the query rows,
-        which need not line up)."""
-        plan_outputs: KVPlanOutputs = ctx.plan_results.get(
-            self._kv_cache_name
-        )
-        assert plan_outputs is not None, (
-            f"Cross Attention Manager expected plan result from {self._kv_cache_name}"
-        )
-        kv_out = plan_outputs.get(self._context_label)
-        assert kv_out is not None, (
-            f"Cross Attention Manager found no plan for context label "
-            f"{self._context_label!r} in {self._kv_cache_name!r}; every step "
-            "that attends the context must declare a zero-span segment on "
-            f"that label. planned: {sorted(plan_outputs)}"
-        )
-        return kv_out
-
-    def _query_packings(
-        self, step: AttentionStep, ctx: StepContext
-    ) -> dict[str, QueryPacking]:
-        if self._query_kv_cache_name is None:
-            return self._step_query_packings(step)
-        if ctx.resident is not None:
-            # one query token a row, in the step's row order; the query pool's
-            # plan of a resident step may carry no views
-            rids = ctx.padded_request_ids
-            qo = self._resident_qo_indptr.get(len(rids))
-            if qo is None:
-                qo = self._resident_qo_indptr[len(rids)] = torch.arange(len(rids) + 1, dtype=torch.int32)
-            label = ctx.resident_plan.writes.streams[self._query_kv_cache_name].label
-            return {label: QueryPacking(request_ids=list(rids), qo_indptr=qo)}
-
-        plan_outputs: KVPlanOutputs = ctx.plan_results.get(
-            self._query_kv_cache_name
-        )
-        assert plan_outputs is not None, (
-            f"Cross Attention Manager expected plan result from "
-            f"{self._query_kv_cache_name}"
-        )
-        if self._query_kv_cache_name == self._kv_cache_name:
-            # cache holds both q, k. context is in k, not in own q stream
-            plan_outputs = {
-                label: kv_out for label, kv_out in plan_outputs.items()
-                if label != self._context_label
-            }
-        # `rows` (request id first) spares building the views
-        return {
-            label: QueryPacking(
-                request_ids=[
-                    view.request_id for view in kv_out.views
-                ] if kv_out.rows is None else [row[0] for row in kv_out.rows],
-                qo_indptr=kv_out.cpu_indptrs.qo_indptr,
-            )
-            for label, kv_out in plan_outputs.items()
-        }
-
-    def _step_query_packings(self, step: AttentionStep) -> dict[str, QueryPacking]:
-        """Query packing off this step's own segments, for a query side with no
-        KV cache: one entry per segment, in declared order.
-
-        No ``combined_labels`` here — that grouping lives on ``KVStep``, so a
-        cacheless query side plans one label per segment label.
-        """
-        rids: dict[str, list[str]] = {}
-        qo_indptrs: dict[str, list[int]] = {}
-        for segment in step.segments or ():
-            rids.setdefault(segment.label, []).append(segment.request_id)
-            qo = qo_indptrs.setdefault(segment.label, [0])
-            qo.append(qo[-1] + segment.span)
-
-        return {
-            label: QueryPacking(
-                request_ids=label_rids,
-                qo_indptr=torch.tensor(qo_indptrs[label], dtype=torch.int32),
-            )
-            for label, label_rids in rids.items()
-        }
-
-    @staticmethod
-    def _context_indptrs(packing: QueryPacking, cols: PlanColumns) -> PagedIndptrs:
-        """``_build_indptrs`` when the query rows are the context label's rows
-        in order: its arrays are the context plan's, but for a row with no
-        context pages, which reads one SINK_PAGE token here."""
-        indptr, pages, last, lens = cols.kv_indptr, cols.indices, cols.last_page_len, cols.kv_lens
-        if not cols.all_have_pages:
-            counts = np.diff(indptr)
-            empty = counts == 0
-            sink_indptr = np.zeros_like(indptr)
-            np.cumsum(counts + empty, out=sink_indptr[1:])
-            sink_pages = np.full(int(sink_indptr[-1]), SINK_PAGE, np.int32)
-            # each real page moves up by the sink pages inserted before its row
-            sink_pages[np.arange(len(pages)) + np.repeat(sink_indptr[:-1] - indptr[:-1], counts)] = pages
-            one = np.int32(1)
-            indptr, pages = sink_indptr, sink_pages
-            last, lens = np.where(empty, one, last), np.where(empty, one, lens)
-        return PagedIndptrs(
-            qo_indptr=packing.qo_indptr,
-            paged_kv_indptr=torch.from_numpy(indptr),
-            paged_kv_indices=torch.from_numpy(pages),
-            paged_kv_last_page_len=torch.from_numpy(last),
-            kv_lens=torch.from_numpy(lens).as_subclass(HostLens),
-        )
-
-    def _build_indptrs(
-        self,
-        packing: QueryPacking,
-        context_views: dict[str, SequenceView],
-    ) -> PagedIndptrs:
-        """key off context, query off the packing
-
-        reuse of the query `qo_indptr` keeps the label major order produced by
-        combined CFG plan."""
-        page_size = self._kv_config.tokens_per_page
-        kv_indptr = [0]
-        all_pages: list[int] = []
-        last_page_lens: list[int] = []
-        kv_lens: list[int] = []
-
-        for request_id in packing.request_ids:
-            context = context_views.get(request_id)
-            assert context is not None, (
-                f"no cross attention context for request {request_id!r} "
-                f"under label {self._context_label!r}"
-            )
-            if context.length == 0:
-                # A capture's padding row never had an encoder context written,
-                # and `release` resets the streams after every replay, so this
-                # is the normal state for the tail of a padded batch. Plan it
-                # against SINK_PAGE: a well-formed row whose output the step
-                # discards, rather than failing the whole batch.
-                all_pages.append(SINK_PAGE)
-                kv_indptr.append(kv_indptr[-1] + 1)
-                last_page_lens.append(1)
-                kv_lens.append(1)
-                continue
-            # stream can have more pages than context needs takes only the prefix
-            # written length covers
-            n_pages = (context.length + page_size - 1) // page_size
-            all_pages.extend(context.page_idxs[:n_pages])
-            kv_indptr.append(kv_indptr[-1] + n_pages)
-            last = context.last_page_len(page_size) or page_size
-            last_page_lens.append(last)
-            kv_lens.append((n_pages - 1) * page_size + last)
-
-        # numpy builds an int32 array from a list in about half the time
-        # `torch.tensor(list)` takes; host `kv_lens` let a captured decode
-        # wrapper call FlashInfer's planner directly (see `_plan_direct`)
-        return PagedIndptrs(
-            qo_indptr=packing.qo_indptr,
-            paged_kv_indptr=torch.from_numpy(np.array(kv_indptr, np.int32)),
-            paged_kv_indices=torch.from_numpy(np.array(all_pages, np.int32)),
-            paged_kv_last_page_len=torch.from_numpy(np.array(last_page_lens, np.int32)),
-            kv_lens=torch.from_numpy(np.array(kv_lens, np.int32)).as_subclass(HostLens),
-        )
 
     def _wrapper_for(
         self, plan_label: str, lease: SlotLease | None, num_rows: int, slot: int,

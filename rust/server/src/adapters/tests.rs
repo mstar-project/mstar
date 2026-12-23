@@ -74,6 +74,50 @@ fn a_role_a_chat_cannot_render_is_refused() {
     assert_eq!(err, "a message's role must be system, developer, user or assistant, not 'tool'");
 }
 
+#[test]
+fn malformed_text_and_media_url_parts_are_refused() {
+    for body in [
+        r#"[{"role":"user","content":[{"type":"text","text":123}]}]"#,
+        r#"[{"role":"user","content":[{"type":"text","text":["hi"]}]}]"#,
+        r#"[{"role":"user","content":[{"type":"text","text":true}]}]"#,
+    ] {
+        assert_eq!(
+            flatten(body, Path::new("/unused")).unwrap_err(),
+            "a text part needs a string",
+            "{body}"
+        );
+    }
+    // null or missing text is ignored (matches Python's `part.get("text") is not None`)
+    let (text, _, _, parts) = flatten(
+        r#"[{"role":"user","content":[{"type":"text","text":null},{"type":"text"}]}]"#,
+        Path::new("/unused"),
+    )
+    .unwrap();
+    assert!(text.is_none() && parts.is_empty());
+
+    for (kind, field, needs) in [
+        ("image_url", "url", "a URL string"),
+        ("video_url", "url", "a URL string"),
+        ("audio_url", "url", "a URL string"),
+        ("input_audio", "data", "a base64 data string"),
+    ] {
+        let mut parts = vec![format!(r#"{{"type":"{kind}"}}"#)];
+        for media in ["null", "{}", "[]", "0", "false", r#""""#, r#""https://example.com/a""#] {
+            parts.push(format!(r#"{{"type":"{kind}","{kind}":{media}}}"#));
+        }
+        for value in ["null", "123", r#""""#] {
+            parts.push(format!(r#"{{"type":"{kind}","{kind}":{{"{field}":{value}}}}}"#));
+        }
+        for part in parts {
+            // beside a text part, which on its own would be answered
+            let body = format!(r#"[{{"role":"user","content":[{{"type":"text","text":"hi"}},{part}]}}]"#);
+            assert_eq!(flatten(&body, Path::new("/unused")).unwrap_err(), format!("{kind} needs {needs}"), "{body}");
+        }
+    }
+    let format = r#"[{"role":"user","content":[{"type":"input_audio","input_audio":{"data":"aGk=","format":5}}]}]"#;
+    assert_eq!(flatten(format, Path::new("/unused")).unwrap_err(), "input_audio's format must be a string");
+}
+
 /// The surfaces a class serves: chat, speech, images, videos.
 fn surfaces(adapter: &dyn OpenAIAdapter) -> [bool; 5] {
     [
@@ -170,7 +214,7 @@ fn a_qwen3_tts_voice_clone_saves_its_clip_for_the_loader_to_check() {
     for (body, want) in [
         (r#"{"input":"x","ref_audio":"/etc/passwd!"}"#, (400, crate::media::BARE_REF_AUDIO_REFUSAL.to_string())),
         (r#"{"input":"x","ref_audio":7}"#, (400, "ref_audio must be a data URL or base64 string, got int".into())),
-        (r#"{"input":"x","ref_audio":"http://h/a.wav"}"#, (400, "Remote media fetch is disabled on this server".into())),
+        (r#"{"input":"x","ref_audio":"http://h/a.wav"}"#, (400, crate::media::REMOTE_MEDIA_DISABLED.into())),
     ] {
         assert_eq!(clone(body).unwrap_err(), want, "{body}");
     }
@@ -258,6 +302,41 @@ fn chat_with(fields: &str) -> ChatCompletionRequest {
 }
 
 #[test]
+fn the_declared_chat_fields_are_the_request_s() {
+    for field in DECLARED_CHAT_FIELDS.iter().filter(|f| **f != "messages") {
+        assert!(!chat_with(&format!(r#""{field}":null"#)).extra.contains_key(*field), "{field} is not declared");
+    }
+}
+
+#[test]
+fn a_request_field_under_chat_template_kwargs_is_refused_on_every_chat() {
+    // declared, refused when on, read by the tool-calling adapters, set by the server, request bookkeeping,
+    // generation knobs (a stage's too) and the LoRA adapter
+    for field in [
+        "stream", "max_tokens", "logprobs", "best_of", "tools", "tool_choice", "reply_prefix", "user", "top_k",
+        "max_new_tokens", "talker_temperature", "ignore_eos", "lora_adapter",
+    ] {
+        let fields = format!(r#""chat_template_kwargs":{{"current_date":"2026-11-08","{field}":false}}"#);
+        for (name, adapter) in ADAPTERS.iter().filter(|(_, a)| a.supports_chat()) {
+            let err = adapter.chat_to_request(&chat_with(&fields), Path::new("/unused"), false).unwrap_err();
+            assert_eq!(
+                err,
+                format!("{field} is a request field, not a template variable: chat_template_kwargs can't carry it"),
+                "{name}"
+            );
+        }
+    }
+    // the template's own switch, though checked as a knob
+    for field in ["enable_thinking", "talker_enable_thinking", "current_date", "reasoning_effort"] {
+        assert!(!is_request_field(field), "{field}");
+    }
+    // the first by name, whatever the order sent
+    let fields = r#""chat_template_kwargs":{"tools":[],"logprobs":true}"#;
+    let err = Qwen3_5.chat_to_request(&chat_with(fields), Path::new("/unused"), false).unwrap_err();
+    assert!(err.starts_with("logprobs is a request field"), "{err}");
+}
+
+#[test]
 fn a_chat_that_asks_for_a_tool_call_is_refused() {
     for fields in [
         r#""tools":[{"type":"function","function":{"name":"get_weather"}}]"#,
@@ -266,7 +345,7 @@ fn a_chat_that_asks_for_a_tool_call_is_refused() {
         r#""functions":[{"name":"get_weather"}]"#,
         r#""function_call":{"name":"get_weather"}"#,
     ] {
-        for (name, adapter) in ADAPTERS.iter().filter(|(_, a)| a.supports_chat()) {
+        for (name, adapter) in ADAPTERS.iter().filter(|(_, a)| a.supports_chat() && !a.serves_tool_calls()) {
             let err = adapter.chat_to_request(&chat_with(fields), Path::new("/unused"), false).unwrap_err();
             assert_eq!(err, "tool calling is not supported for this model", "{fields} reached {name}");
         }
@@ -277,8 +356,6 @@ fn a_chat_that_asks_for_a_tool_call_is_refused() {
 fn a_chat_asking_for_more_than_one_plain_reply_is_refused() {
     for (fields, err) in [
         (r#""n":2"#, "n=2: this model returns one choice"),
-        (r#""stop":".""#, "stop sequences are not supported"),
-        (r#""stop":["END"]"#, "stop sequences are not supported"),
         (r#""logprobs":true"#, "logprobs is not supported"),
         (r#""presence_penalty":1.5"#, "presence_penalty is not supported"),
         (r#""best_of":3"#, "best_of is not supported"),
@@ -288,6 +365,56 @@ fn a_chat_asking_for_more_than_one_plain_reply_is_refused() {
             let got = adapter.chat_to_request(&chat_with(fields), Path::new("/unused"), false).unwrap_err();
             assert!(got.starts_with(err), "{fields} on {name}: {got}");
         }
+    }
+}
+
+#[test]
+fn every_chat_takes_stop_strings_and_checks_them_alike() {
+    let taken: [(&str, &[&str]); 5] = [
+        (r#""stop":".""#, &["."]),
+        (r#""stop":["END","\n\n"]"#, &["END", "\n\n"]),
+        (r#""stop":["END"],"include_stop_str_in_output":true"#, &["END"]),
+        (r#""stop":[]"#, &[]),
+        (r#""stop":null"#, &[]),
+    ];
+    let refused = [
+        (r#""stop":"""#, "a stop string cannot be empty"),
+        (r#""stop":["END",""]"#, "a stop string cannot be empty"),
+        (r#""stop":["a","b","c","d","e"]"#, "stop takes at most 4 strings, got 5"),
+        (r#""stop":5"#, "stop must be a string or a list of strings"),
+        (r#""stop":false"#, "stop must be a string or a list of strings"),
+        (r#""stop":["END",1]"#, "stop must be a string or a list of strings"),
+    ];
+    let long = format!(r#""stop":"{}""#, "é".repeat(257));
+    for (name, adapter) in ADAPTERS.iter().filter(|(_, a)| a.supports_chat()) {
+        for (fields, want) in taken {
+            let req = chat_with(fields);
+            let args = adapter.chat_to_request(&req, Path::new("/unused"), false);
+            assert!(args.is_ok(), "{fields} refused on {name}: {args:?}");
+            let mk = args.unwrap().model_kwargs;
+            assert!(!mk.contains_key("stop") && !mk.contains_key("include_stop_str_in_output"), "{fields} on {name}");
+            assert_eq!(adapter.stop_strings(&req).unwrap(), want, "{fields} on {name}");
+        }
+        for (fields, err) in refused {
+            let got = adapter.chat_to_request(&chat_with(fields), Path::new("/unused"), false).unwrap_err();
+            assert_eq!(got, err, "{fields} on {name}");
+        }
+        let got = adapter.chat_to_request(&chat_with(&long), Path::new("/unused"), false).unwrap_err();
+        assert_eq!(got, "a stop string takes at most 256 characters", "{name}");
+    }
+}
+
+#[test]
+fn a_qwen3_omni_chat_that_asks_for_audio_takes_no_stop_strings() {
+    let audio = r#""modalities":["text","audio"]"#;
+    let err = Qwen3Omni
+        .chat_to_request(&chat_with(&format!(r#"{audio},"stop":["END"]"#)), Path::new("/unused"), false)
+        .unwrap_err();
+    assert_eq!(err, super::chat::STOP_WITH_AUDIO);
+    // no stop, or text out only, is served
+    for fields in [audio.to_string(), format!(r#"{audio},"stop":[]"#), r#""modalities":["text"],"stop":["END"]"#.into()] {
+        let args = Qwen3Omni.chat_to_request(&chat_with(&fields), Path::new("/unused"), false);
+        assert!(args.is_ok(), "{fields}: {args:?}");
     }
 }
 
@@ -316,7 +443,9 @@ fn the_tool_fields_clients_send_by_default_pass() {
         r#""response_format":{"type":"text"}"#,
         r#""stream_options":{"include_usage":true},"user":"u1","store":false,"metadata":{"k":"v"},"service_tier":"auto","parallel_tool_calls":true"#,
     ] {
-        for (name, adapter) in ADAPTERS.iter().filter(|(_, a)| a.supports_chat()) {
+        // an adapter that serves tool calls refuses listed legacy functions: send tools
+        let functions = fields.contains(r#""functions":[{"#);
+        for (name, adapter) in ADAPTERS.iter().filter(|(_, a)| a.supports_chat() && !(functions && a.serves_tool_calls())) {
             let args = adapter.chat_to_request(&chat_with(fields), Path::new("/unused"), false);
             assert!(args.is_ok(), "{fields} refused a plain chat on {name}: {args:?}");
             let mk = args.unwrap().model_kwargs;

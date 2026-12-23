@@ -1,0 +1,100 @@
+---
+title: "pi0.5"
+description: "Turn camera images, a task and the robot's state into a chunk of actions."
+---
+
+import { RecipeSummary } from "/snippets/recipe-summary.jsx";
+import { DeployCommand } from "/snippets/deploy-command.jsx";
+import { modelCards } from "/snippets/model-cards-data.jsx";
+import { ModelGraphFigure } from "/snippets/fig-model-graph.jsx";
+
+<RecipeSummary models={modelCards} page="/models/pi05" />
+
+pi0.5 is a robot policy. Each request sends the robot's camera images, the task in words and the robot's current state, and gets back a chunk of future actions. The [Cosmos3 DROID checkpoints](/models/cosmos3#run-cosmos3-droid) also predict robot actions.
+
+<ModelGraphFigure
+  nodes={[
+    { name: "vit_encoder", role: "enc", walks: [{ name: "action_chunk" }] },
+    { name: "LLM", role: "llm", keeps: ["KV pages"], walks: [{ name: "action_chunk" }] },
+    { name: "action_expert", role: "dec", keeps: ["the LLM's KV pages"],
+      walks: [{ name: "action_chunk", out: "action" }] },
+  ]}
+  edges={[
+    { from: "vit_encoder", to: "LLM" },
+    { from: "LLM", to: "action_expert" },
+  ]}
+/>
+
+## Deploy {#serve}
+
+The loader first tries the tokenizer at the configured policy checkpoint, then falls back to `google/paligemma-3b-pt-224`. To download the fallback, accept its license on Hugging Face and log in to the Hub. Cached tokenizer files work offline.
+
+<a id="run-pi05"></a>
+<a id="configs"></a>
+
+<DeployCommand extra="pi05" request="pi05-action" checkpoints={[
+  {"key": "pi05", "label": "pi05_base", "anchor": "run-pi05", "weights": "https://huggingface.co/lerobot/pi05_base",
+   "configs": [
+     {"file": "pi05.yaml", "gpus": 1, "name": "Base", "use": "The lerobot/pi05_base checkpoint."},
+     {"file": "pi05_droid.yaml", "gpus": 1, "name": "DROID", "use": "The DROID fine-tune, with two cameras and openpi's DROID normalization and socket.", "weights": "https://huggingface.co/lerobot/pi05_droid"}]}
+]} />
+
+The DROID config also serves the [openpi policy protocol](/reference/websocket#openpi-websocket).
+
+## Send a request {#request}
+
+### Get a pi0.5 action chunk {#pi05-action}
+
+Use the base policy with a camera view in `scene.png` and the robot state. `pi05.yaml` sets no `norm_stats`, so send the state already normalized to \[-1, 1\], and the actions come back normalized too. The base policy returns a 50×32 float32 action chunk.
+
+The DROID config takes the raw joint and gripper positions and normalizes them with openpi's statistics. It takes up to two camera views and returns 15×32 values. The first 8 columns are the joint velocities and the gripper position in robot units, and the rest is padding.
+
+**Python SDK**
+
+```python
+from pathlib import Path
+from mstar import MStarClient
+
+client = MStarClient("http://localhost:8000")
+reply = client.generate(
+    text='Pick up the cup.',
+    images='scene.png',
+    input_modalities=('image', 'text'),
+    output_modalities=('action',),
+    robot_state=[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+)
+Path("actions.f32").write_bytes(next(part["bytes"] for part in reply.raw if part["modality"] == "action"))
+```
+
+**curl**
+
+```bash
+curl -fsS http://localhost:8000/generate \
+  --form-string 'text=Pick up the cup.' \
+  -F files=@scene.png \
+  --form-string input_modalities=image,text \
+  --form-string output_modalities=action \
+  --form-string streaming=false \
+  --form-string 'model_kwargs={"robot_state":[0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]}' \
+  | python3 -c '
+import base64, json, sys
+
+outputs = json.load(sys.stdin)["outputs"]
+with open("actions.f32", "wb") as file:
+    for chunk in outputs["action"]:
+        file.write(base64.b64decode(chunk["data"]))
+'
+```
+
+## Settings and defaults {#options}
+
+| Key | Knob | Effect |
+|---|---|---|
+| `pi05` | `num_cameras` | Images per request. The class default is 3. `pi05.yaml` leaves it, and `pi05_droid.yaml` sets 2. |
+| `pi05` | `norm_stats` | Your robot's q01 and q99 statistics, as in openpi's `norm_stats.json`. With them the server normalizes the raw `robot_state` and returns actions in robot units. Without them both stay normalized. |
+
+## Limits {#limits}
+
+- pi0.5 refuses more images than `num_cameras` with a 400, and cameras left out are masked.
+- A custom config must list `LLM` and `action_expert` in the same `node_groups` entry, so the action expert runs where the prompt's KV cache is. Startup refuses any other layout.
+- No OpenAI routes. See [Native-only models](/models#no-openai-adapter).

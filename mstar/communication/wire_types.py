@@ -19,12 +19,14 @@ from mstar.api_server.request_types import (
     ResultChunk,
     ResultTensors,
     ResultTokens,
+    WorkersReady,
 )
 from mstar.communication.wire import _set_polymorphic, register
 from mstar.conductor.request_info import CurrentForwardPassInfo
-from mstar.engine.resources.base import PublishedInfo
+from mstar.engine.resources.base import CachedLease, CachedSnapshot, PublishedInfo
 from mstar.engine.resources.kv.config import KVReqConfig
-from mstar.engine.resources.kv.manager import PublishedKVInfo
+from mstar.engine.resources.kv.manager import Lease, PublishedKVInfo
+from mstar.engine.resources.kv.rolling.config import RollingKVReqConfig
 from mstar.engine.resources.kv.transfer import (
     CudaIpcKVTransferInfo,
     KVTransferInfo,
@@ -34,6 +36,7 @@ from mstar.engine.resources.kv.transfer import (
 from mstar.engine.resources.lora.config import LoraReqConfig
 from mstar.engine.resources.position.manager import PublishedPositionInfo
 from mstar.engine.resources.sampler.config import SamplingReqConfig
+from mstar.engine.resources.sized.config import SizedValueReqConfig
 from mstar.engine.resources.spec import ResourceReqConfig
 from mstar.utils.ipc_format import (
     AbortRequest,
@@ -64,7 +67,7 @@ from mstar.utils.ipc_format import (
 )
 
 # The abstract field types; a value of one of these carries [tag, body].
-_set_polymorphic(MessageBody, PublishedInfo, ResourceReqConfig, KVTransferInfo)
+_set_polymorphic(MessageBody, PublishedInfo, CachedLease, ResourceReqConfig, KVTransferInfo)
 
 _TYPES: dict[str, type] = {
     # top-level envelopes
@@ -103,6 +106,7 @@ _TYPES: dict[str, type] = {
     "request_failed": RequestFailed,
     "conductor_status": ConductorStatus,
     "lora_adapter_result": LoraAdapterResult,
+    "workers_ready": WorkersReady,
     "result_chunk": ResultChunk,
     "preprocess_input": PreprocessInput,
     "data_worker_profile": DataWorkerProfile,
@@ -110,6 +114,8 @@ _TYPES: dict[str, type] = {
     # polymorphic leaves
     "fwd_pass_info": CurrentForwardPassInfo,
     "published_kv": PublishedKVInfo,
+    "kv_lease": Lease,
+    "snapshot_lease": CachedSnapshot,
     "cuda_ipc_kv_transfer": CudaIpcKVTransferInfo,
     "shm_kv_transfer": ShmKVTransferInfo,
     "mooncake_kv_transfer": MooncakeKVTransferInfo,
@@ -117,6 +123,8 @@ _TYPES: dict[str, type] = {
     "kv_req_config": KVReqConfig,
     "sampling_req_config": SamplingReqConfig,
     "lora_req_config": LoraReqConfig,
+    "rolling_kv_req_config": RollingKVReqConfig,
+    "sized_value_req_config": SizedValueReqConfig,
 }
 
 for _tag, _cls in _TYPES.items():

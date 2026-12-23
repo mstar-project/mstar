@@ -1,3 +1,5 @@
+import functools
+import math
 import socket
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -76,7 +78,18 @@ def _barrier(group: dist.ProcessGroup | None = None) -> None:
 
 
 def _rms_norm(r: torch.Tensor, weight: torch.Tensor, eps: float, weight_bias: float) -> torch.Tensor:
-    """The fused kernel's norm, unfused: fp32, scaling by ``weight + weight_bias``."""
+    """The fused kernel's norm, unfused: fp32, scaling by ``weight + weight_bias``.
+    The kernel takes half precision only, so other dtypes get the unsharded
+    ``RMSNorm``'s numerics, and a TP layer stack matches a single-rank one."""
+    if r.dtype not in (torch.float16, torch.bfloat16):
+        if weight_bias == 0:
+            from mstar.engine.resources.rms_norm.rms_norm import run_rms_norm
+
+            return run_rms_norm(r, weight, eps)
+        if weight_bias == 1:
+            from mstar.engine.resources.rms_norm.rms_norm import gemma_rms_norm
+
+            return gemma_rms_norm(r, weight, eps)
     v = r.float()
     v = v * torch.rsqrt(v.pow(2).mean(-1, keepdim=True) + eps)
     return (v * (weight.float() + weight_bias)).to(r.dtype)
@@ -282,6 +295,35 @@ class CommGroup:
         dist.broadcast(tensor, self.group_members[src], self._device_pg())
         return tensor
 
+    def all_to_all_rows(self, x: torch.Tensor, send_rows: Sequence[int], recv_rows: Sequence[int]) -> torch.Tensor:
+        """``x``'s rows (its first dim) to the group's ranks, ``send_rows[i]`` of them to group
+        rank ``i``, in rank order; back come the rows each rank sent this one, ``recv_rows[i]``
+        from rank ``i``, in rank order. One all-to-all over the whole group. The counts are
+        group-relative, and every member calls it with counts that pair up (what a sends b is what
+        b receives from a). Replays from a CUDA graph."""
+        if self.world_size == 1:
+            return x
+        x = x.contiguous()
+        row = math.prod(x.shape[1:])
+        recv = x.new_empty(sum(recv_rows), *x.shape[1:])
+        _all_to_all_single(
+            self._device_pg(), x.view(-1), recv.view(-1), [n * row for n in recv_rows], [n * row for n in send_rows],
+        )
+        return recv
+
+    def connect_pairs(self, device: torch.device) -> None:
+        """One one-element exchange per rank offset, so every pair of ranks has exchanged once:
+        NCCL connects a pair on its first exchange, which for a ring's point-to-point hops would
+        come in its first request, after warmup and the capture plan read free memory, and a
+        routing fault would hang there rather than at startup. Collective: every member calls it
+        at the same point."""
+        one = torch.zeros(1, device=device)
+        for offset in range(1, self.world_size):
+            send, recv = [0] * self.world_size, [0] * self.world_size
+            send[(self.rank + offset) % self.world_size] = recv[(self.rank - offset) % self.world_size] = 1
+            self.all_to_all_rows(one, send, recv)
+
+
     # Eager as a whole, the boundary where the per-rank sizes become the collective's host split
     # lists: traced, its branches on them would compile per sequence length, and a traced variant
     # that kept them symbolic measured no faster on Cosmos3 SP.
@@ -309,14 +351,16 @@ class CommGroup:
         group size); when ``None`` the respective dimension is split evenly
         (and ``scatter_dim`` must then be divisible by ``world_size``).
 
-        ``input_`` may be several tensors that differ only in the extent of
-        ``scatter_dim``, split evenly (q, k and v with their own head counts):
+        ``input_`` may be several tensors of one dtype and one extent along
+        ``gather_dim``, each split evenly (q, k and v with their own head counts):
         they go in one exchange and come back as a tuple. Each exchange is one
         ``all_to_all_single`` over a buffer packed in a single copy, which
         replays from a CUDA graph. It runs outside torch.compile, so a compiled
         caller breaks around this call.
         """
         tensors = (input_,) if isinstance(input_, torch.Tensor) else tuple(input_)
+        # packed into one buffer of the first's dtype, which would silently convert the others
+        assert len({x.dtype for x in tensors}) == 1, f"all_to_all packs one dtype, got {[x.dtype for x in tensors]}"
         if self.world_size == 1:
             return input_ if isinstance(input_, torch.Tensor) else tensors
         world_size = self.world_size
@@ -380,6 +424,44 @@ class CommGroup:
             for piece, shape in zip(recv.split(numels), shapes, strict=True)
         ]
         return torch.cat(pieces, dim=gather_dim)
+
+
+def sp_seq_split(total: int, world_size: int) -> list[int]:
+    """Even per-rank token counts summing to ``total``, earlier ranks taking the remainder: how a
+    sequence splits over a group's ranks, contiguous in rank order. Arithmetic only, so a
+    compiled caller traces it without a graph break, a dynamic ``total`` staying symbolic."""
+    return [(total + world_size - 1 - r) // world_size for r in range(world_size)]
+
+
+def gather_sequence(group: CommGroup, x_shard: torch.Tensor, seq_sizes: Sequence[int], dim: int = 0) -> torch.Tensor:
+    """Every rank's share along ``dim`` (``seq_sizes``, per rank) back as the whole tensor, in rank
+    order. Each share is padded to the largest, so every rank gathers the same shape, then trimmed.
+    Without a branch on the sizes, so a compiled caller keeps them symbolic and compiles once for
+    every sequence length."""
+    world_size = group.world_size
+    if world_size == 1:
+        return x_shard
+    dim %= x_shard.dim()  # positive: unflatten below adds a dim, which would shift a negative one
+    max_sz = functools.reduce(torch.sym_max, seq_sizes)
+    shape = list(x_shard.shape)
+    shape[dim] = max_sz
+    local = x_shard.new_empty(shape)
+    local.narrow(dim, 0, x_shard.size(dim)).copy_(x_shard)
+    chunks = group.all_gather(local, dim=dim).unflatten(dim, (world_size, max_sz)).unbind(dim)
+    return torch.cat([chunk.narrow(dim, 0, n) for chunk, n in zip(chunks, seq_sizes, strict=True)], dim=dim)
+
+
+def my_rows(group: CommGroup, batch: int) -> slice:
+    """This rank's even share of ``batch`` leading rows, for a comm group that
+    splits a batch rather than the sequence (e.g. CFG branches over the cfg
+    group). No communication; ``group.all_gather(x, dim=0)`` reassembles the
+    batch, and a trivial group keeps every row. A batch the group cannot
+    split evenly is refused: every rank holds the same ``batch`` and group, so
+    all of them raise."""
+    share, rem = divmod(batch, group.world_size)
+    if rem or not share:
+        raise ValueError(f"cannot split {batch} rows evenly over a {group.world_size}-rank group")
+    return slice(group.rank * share, (group.rank + 1) * share)
 
 
 @dataclass
@@ -462,8 +544,11 @@ class WorkerParallelGroups:
     node_to_parallel_shapes: dict[
         str, frozenset[tuple[int, ...]]
     ] = field(default_factory=dict)
-    node_to_instance_groups: dict[
-        str, frozenset[tuple[int, ...]]
+    # The routing units (``WorkerGraph.routing_unit``) of the worker graphs
+    # holding each node: one per node group that places it, so more than one
+    # where its walks are placed apart (prefill and decode on other ranks).
+    node_to_routing_units: dict[
+        str, frozenset[tuple[tuple[int, ...], ...]]
     ] = field(default_factory=dict)
     _device: torch.device | None = field(default=None, init=False, repr=False)
 
@@ -542,7 +627,8 @@ class WorkerParallelGroups:
         # every rank.
         axis_tuples = set(self.world_parallel_groups)
         instance_tuples = {
-            block for blocks in self.node_to_instance_groups.values() for block in blocks if len(block) > 1
+            block for units in self.node_to_routing_units.values() for unit in units for block in unit
+            if len(block) > 1
         }
         rank_tuple_to_cpu_pg: dict[tuple[int, ...], "dist.ProcessGroup"] = {}
         for rank_tuple in sorted(axis_tuples | instance_tuples):
@@ -595,7 +681,7 @@ class WorkerParallelGroups:
                     raise ValueError(
                         f"node {node!r}: instance ranks {comm_group.group_members} are not "
                         f"among its instance groups "
-                        f"{sorted(self.node_to_instance_groups.get(node, ()))}"
+                        f"{sorted({b for unit in self.node_to_routing_units.get(node, ()) for b in unit})}"
                     )
                 comm_group.cpu_group = cpu_pg
             comm_group.initialized = True
@@ -664,17 +750,20 @@ class WorkerParallelGroups:
     def resource_needs_remote_transfer(
         self, nodes: set[str], local_nodes: set[str],
     ) -> bool:
-        """Whether a logical resource spans more than one worker instance."""
-        instance_groups: set[tuple[int, ...]] = set()
+        """Whether one request's walks can touch this resource on more than one
+        instance, so a walk can read what another wrote there: its nodes sit in
+        more than one routing unit (P/D, CFG branches on other ranks). Data-parallel
+        replicas of one unit don't count: a request runs on one of them."""
+        units: set[tuple[tuple[int, ...], ...]] = set()
         topology_known = True
         for node in nodes:
-            groups = self.node_to_instance_groups.get(node)
-            if not groups:
+            node_units = self.node_to_routing_units.get(node)
+            if not node_units:
                 topology_known = False
                 break
-            instance_groups.update(groups)
+            units.update(node_units)
         if topology_known:
-            return len(instance_groups) > 1
+            return len(units) > 1
         # Preserve sensible behavior for hand-built/test configs that lack the
         # global maps: another named consumer necessarily needs a transfer.
         return bool(nodes - local_nodes)
@@ -721,21 +810,19 @@ class GlobalParallelConfig:
         self.num_workers = len(worker_ids)
         any_parallelism = any(wg.instance_size > 1 for wg in worker_graphs.values())
         node_to_parallel_shapes: dict[str, set[tuple[int, ...]]] = {}
-        node_to_instance_groups: dict[str, set[tuple[int, ...]]] = {}
+        node_to_routing_units: dict[str, set[tuple[tuple[int, ...], ...]]] = {}
         for wg in worker_graphs.values():
             shape = tuple(wg.axis_sizes[axis] for axis in PARALLEL_AXES)
             for node in wg.section.get_nodes():
                 node_to_parallel_shapes.setdefault(node, set()).add(shape)
-                node_to_instance_groups.setdefault(node, set()).update(
-                    tuple(group) for group in wg.replica_ranks
-                )
+                node_to_routing_units.setdefault(node, set()).add(wg.routing_unit)
         frozen_parallel_shapes = {
             node: frozenset(shapes)
             for node, shapes in node_to_parallel_shapes.items()
         }
-        frozen_instance_groups = {
-            node: frozenset(groups)
-            for node, groups in node_to_instance_groups.items()
+        frozen_routing_units = {
+            node: frozenset(units)
+            for node, units in node_to_routing_units.items()
         }
         # The union over every axis, sorted — the per-rank ``new_group``
         # schedule (see the ``world_parallel_groups`` field comment).
@@ -755,7 +842,7 @@ class GlobalParallelConfig:
                 tp_allreduce=tp_allreduce,
                 tp_allreduce_max_kb=tp_allreduce_max_kb,
                 node_to_parallel_shapes=frozen_parallel_shapes,
-                node_to_instance_groups=frozen_instance_groups,
+                node_to_routing_units=frozen_routing_units,
             ) for i, wid in enumerate(worker_ids)
         }
 

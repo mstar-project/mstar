@@ -6,24 +6,21 @@ import torch
 
 from mstar.communication.tensors import LocalTransferEngine
 from mstar.conductor.request_info import CurrentForwardPassInfo
-from mstar.distributed.communication import CommGroup, JointGroups
+from mstar.distributed.communication import WorkerParallelGroups
 from mstar.engine.accelerator_graph_runner import autocast_scope
-from mstar.engine.resources import (
-    AttnBackend,
-    KVLayout,
-    StepContext,
-    StepRunner,
-    apply_yaml_overrides,
-    resolve_spec_dependencies,
-)
-from mstar.engine.resources.base import EngineResourceInfo, build_resource
+from mstar.engine.engine import Engine
+from mstar.engine.resources import AttnBackend, KVLayout, StepContext
+from mstar.engine.resources.dsa.config import INDEX_PLANES
 from mstar.engine.resources.kv.transfer import TransferEngineInfo
-from mstar.model.glm52._testing import per_request_outputs
+from mstar.engine.state import sample
+from mstar.engine.state.adapters import node_resources
+from mstar.model.base import serving_resources
 from mstar.model.glm52.components.causal_lm import Glm52ForCausalLM
 from mstar.model.glm52.components.moe import Glm52SparseMoeBlock
-from mstar.model.glm52.config import ATTN_RESOURCE, DSA_RESOURCE, KV_RESOURCE, Glm52ModelConfig
+from mstar.model.glm52.config import ATTN, INDEX_KEYS, KV, Glm52ModelConfig
 from mstar.model.glm52.submodules import Glm52LLMSubmodule
-from mstar.model.submodule_base import END_PARTITION, ModelInputsFromEngine
+from mstar.model.glm52.tests.testing import close_step, open_step, per_request_outputs
+from mstar.model.submodule_base import END_PARTITION, ModelInputsFromEngine, engine_step
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available(),
@@ -38,7 +35,7 @@ PROMPT_LEN = 6
 MAX_TOKENS = 14  # 1 prefill + 13 decode tokens: final context 6 + 13 = 19, far past topk
 # 8-token pages, 16 of them (one is the sink page): 120 cached tokens for a
 # 20-token context, and the torch fallback's page table spans every page.
-KV_YAML = {"resources": {KV_RESOURCE: {"max_num_pages": 16, "page_size": 8}}}
+KV_YAML = {"resources": {KV: {"max_num_pages": 16, "page_size": 8}}}
 
 
 def _fill_layer(layer, cfg):
@@ -136,34 +133,30 @@ class _Serve:
     """One request's serve loop over the node's real resources — the
     test_glm52_serve_e2e.py harness on the absorbed declaration: the model
     declares a ``KVLayout.MLA`` cache and the MLA attention resource, the
-    YAML block sizes the pages, ``build_resource`` builds them.
+    YAML block sizes the pages, and ``Engine.load_model`` builds the
+    resources, binds their dependencies and the node's state, as a worker's
+    engine does.
     """
 
     def __init__(self, model, submodule: Glm52LLMSubmodule, rid: str = "r0"):
         self.submodule = submodule
         self.rid = rid
-        specs = model.get_node_resources()
-        apply_yaml_overrides(specs, KV_YAML)
-        by_key = resolve_spec_dependencies(specs)
-        groups = JointGroups(tp_group=CommGroup.trivial(), sp_group=CommGroup.trivial(), instance=CommGroup.trivial())
-        transfer = TransferEngineInfo(
-            my_entity_id="glm52_dsa_serve", my_session_id="glm52_dsa_serve",
-            transfer_engine=LocalTransferEngine("localhost"),
+        engine = Engine(None)
+        engine.load_model(
+            {NODE: submodule}, serving_resources(model, KV_YAML),
+            # one worker: a single instance on one GPU
+            parallel_groups=WorkerParallelGroups(num_workers=1, global_rank=0),
+            device=DEVICE,
+            transfer_engine_info=TransferEngineInfo(
+                my_entity_id="glm52_dsa_serve", my_session_id="glm52_dsa_serve",
+                transfer_engine=LocalTransferEngine("localhost"),
+            ),
+            model=model,
+            # the policy the submodule was built under, as the worker resolves it for every placed node
+            node_precisions={NODE: model.get_node_precision(NODE)},
         )
-        self.resources = {
-            spec.resource_key: build_resource(
-                spec,
-                EngineResourceInfo(
-                    device=DEVICE, joint_comm_group=groups,
-                    transfer_engine_info=transfer, kv_dtype=DTYPE,
-                    dependencies={key: by_key[key] for key in spec.depends_on()},
-                ),
-            )
-            for spec in specs
-        }
-        self.runner = StepRunner(self.resources, node_resources={NODE: list(self.resources)})
-        submodule.requires_grad_(False)
-        submodule.bind_node_resources(self.resources)
+        self.resources = engine._resources
+        self.runner = engine._runner
         # ignore_eos: reduced EOS ids live inside the byte vocab; greedy decode
         # on random weights may hit one and break the exact-length assertions.
         self.overrides = model.get_request_resource_configs(
@@ -184,14 +177,12 @@ class _Serve:
         this step's rows off the KV plan."""
         rid = self.rid
         inputs = [self.submodule.prepare_inputs(walk, info, {"text_inputs": [text]})]
-        step = self.submodule.declare_step(walk, [rid], inputs)
+        step = engine_step(self.submodule, graph_walk=walk, request_ids=[rid], inputs=inputs)
         ctx = StepContext(request_ids=(rid,), graph_walk=walk, slot=0, capture=False)
         with torch.no_grad(), autocast_scope(DTYPE, device_type=DEVICE.type):
             if step is not None:
-                step.set_ctx(ctx)
-                outcome = self.runner.admit(step)
+                outcome = open_step(self.runner, step, ctx)
                 assert outcome.ok, outcome
-                self.runner.plan(step)
             engine_inputs = ModelInputsFromEngine(
                 request_ids=[rid], per_request_info={rid: info},
                 resources=self.resources, step=step,
@@ -202,25 +193,34 @@ class _Serve:
                 out = per_request_outputs(raw, [rid])[rid]
             else:
                 out = self.submodule.forward(walk, engine_inputs, **kw)
+                # the step's one draw, which forward_batched takes and the logits forward leaves
+                sample(self.submodule.sampler, out["logits"][0])
             if step is not None:
-                self.runner.commit(step)
+                close_step(self.runner, step)
         return out
 
-    def close(self, cleanup_request: bool = True):
+    def close(self):
         self.runner.remove_request(self.rid)
-        if cleanup_request:
-            self.submodule.cleanup_request(self.rid)
         for resource in self.resources.values():
             resource.cleanup()
 
 
+def _keyed_rows(kv, rid: str, n: int) -> int:
+    """How many of the request's first ``n`` positions hold index keys: the first index plane's
+    rows at their latent slots, on the latents' pages."""
+    page = kv.config.tokens_per_page
+    pages = torch.tensor(kv._streams[rid]["main"].page_indices.tolist())
+    pos = torch.arange(n)
+    keys = kv.aux_view(INDEX_PLANES, 0)[pages[pos // page].to(DEVICE), (pos % page).to(DEVICE)]
+    return int((keys != 0).any(-1).sum())
+
+
 def _generate_greedy(model, submodule, prompt_ids, max_tokens):
     """The real serve loop (prefill -> decode to the request's loop cap or a
-    stop) on the sparse path; returns (generated tokens, the DSA resource's
-    stored key counts of layers 0 and 1 before retirement, the requests it
-    still tracks after)."""
+    stop) on the sparse path; returns (generated tokens, how many of the
+    context's positions hold index keys before retirement)."""
     serve = _Serve(model, submodule)
-    dsa = serve.resources[DSA_RESOURCE]
+    dsa = serve.resources[INDEX_KEYS]
     info = serve.info(max_tokens)
     generated: list[int] = []
     try:
@@ -240,10 +240,12 @@ def _generate_greedy(model, submodule, prompt_ids, max_tokens):
                 next_token = out["text_inputs"][0]
                 if submodule.check_stop(serve.rid, info, out):
                     break
-        stored = (dsa.keys.tokens(serve.rid, 0), dsa.keys.tokens(serve.rid, 1))
+        assert dsa.current() is not None  # the engine planned the declared DSA step
+        # 6 prompt rows + one per decode forward (the last token is never fed back)
+        keyed = _keyed_rows(serve.resources[KV], serve.rid, PROMPT_LEN + len(generated) - 1)
     finally:
-        serve.close(cleanup_request=False)
-    return generated, stored, dsa.keys.tracked_requests()
+        serve.close()
+    return generated, keyed
 
 
 def _teacher_forced_logits(model, submodule, prompt_ids, forced_tokens):
@@ -278,34 +280,27 @@ def test_dsa_longctx_decode_past_topk(tmp_path):
     cfg.dsa_long_context = True
     cfg.index_topk = TOPK
 
-    submodule = model.get_submodule(NODE, device="cuda", autocast_dtype=DTYPE)
+    submodule = model.get_submodule(NODE, device="cuda", precision=model.get_node_precision(NODE))
     assert isinstance(submodule, Glm52LLMSubmodule)
-    # Long-context serving is eager-only (the DSA resource selects per request
-    # on the host, which a captured graph would not replay): neither
-    # whole-forward nor piecewise.
-    assert submodule.get_accelerator_graph_configs(DEVICE) == []
-    assert submodule.get_piecewise_accelerator_graph_configs(DEVICE, DTYPE) == {}
     # The absorbed declaration: one latent row per token, the MLA resource
     # planned over it (its torch fallback at reduced dims).
-    specs = {spec.resource_key: spec for spec in model.get_node_resources()}
-    assert specs[KV_RESOURCE].config.layout == KVLayout.MLA
-    assert specs[KV_RESOURCE].config.head_dim == cfg.kv_lora_rank + cfg.qk_rope_head_dim
-    assert specs[KV_RESOURCE].config.kv_lora_rank == cfg.kv_lora_rank
-    assert specs[ATTN_RESOURCE].config.backend is AttnBackend.FLASHINFER_MLA
+    specs = {spec.resource_key: spec for spec in node_resources(model)}
+    assert specs[KV].config.layout == KVLayout.MLA
+    assert specs[KV].config.head_dim == cfg.kv_lora_rank + cfg.qk_rope_head_dim
+    assert specs[KV].config.kv_lora_rank == cfg.kv_lora_rank
+    assert specs[ATTN].config.backend is AttnBackend.FLASHINFER_MLA
 
     prompt_ids = torch.arange(10, 10 + PROMPT_LEN, device=DEVICE)
 
     # ---- (1) the sparse path serves to the loop cap ------------------
-    generated, stored, tracked = _generate_greedy(
+    generated, keyed = _generate_greedy(
         model, submodule, prompt_ids, MAX_TOKENS)
     assert len(generated) == MAX_TOKENS, generated  # max_tokens counts the prefill-emitted token (vLLM semantics)
     assert all(0 <= t < cfg.vocab_size for t in generated), generated
 
-    # key store lifecycle on the real path: one row per token per FULL layer
-    # (prefill 6 + one per decode forward), gone after retirement.
-    assert stored[0] == PROMPT_LEN + MAX_TOKENS - 1  # 6 prompt rows + 13 decode forwards
-    assert stored[1] == 0  # SHARED layer: none
-    assert tracked == set()
+    # the index keys on the real path: one per token on the FULL layer's plane, on the latents'
+    # pages (the SHARED layer has no plane), freed with them
+    assert keyed == PROMPT_LEN + MAX_TOKENS - 1  # 6 prompt rows + 13 decode forwards
 
     # ---- teacher-forced replays of the generated sequence --------------
     forced = generated[:-1]  # the last token is never fed back

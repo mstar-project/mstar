@@ -26,14 +26,16 @@ Numerics contract: the reference runs the whole DiT under
 autocast islands around the modulation and the residual gates, RoPE in
 complex128, and FlashAttention-2 varlen for both attentions. This module enters
 the same contexts itself (``LingBotCausalDiT.forward``) in the same order. Its
-two attentions are whatever ``DitAttention`` the caller hands it: served, the
-engine's ragged attention resource; without one, the reference's FA2 varlen
-(``REFERENCE_ATTENTION``), with which the forward is bit-identical to the
-reference's on the same inputs. The other differences from the reference are
-structural only: batch 1 without the list
-wrapping, the cache indices kept as Python ints instead of 1-element device
-tensors read back with ``.item()``, and one index computation per forward
-instead of one per layer (every layer sees the same indices).
+two attentions go through the node's declared state: the self-attention adds
+each chunk's K/V to ``DIT_KV`` and reads its sink and latest window there, and
+the cross-attention adds the text K/V to ``TEXT`` and reads them. Under
+``reference_numerics`` the self-attention's read has no op and returns the
+entries it reaches, which the reference's FA2 varlen attends, as it does the
+text K/V; the forward is then bit-identical to the reference's on the same
+inputs. The other differences from the reference are structural only: batch 1
+without the list wrapping, and the rolling K/V held by the engine's rolling
+store, which keeps the reference's layout (sink, then the latest window,
+compacted by the same shift-left eviction) and hands each read that one range.
 
 ``wan22.components.dit`` is not reused: it is the diffusers layout and its
 numerics (explicit ``type_as`` casts, SDPA, fp32-island weights) are the
@@ -41,16 +43,19 @@ diffusers pipeline's, not this checkpoint's reference.
 """
 
 import math
-from dataclasses import dataclass, field
-from typing import NamedTuple
+from collections.abc import Mapping
+from typing import Any, NamedTuple
 
 import torch
 import torch.nn.functional as F
 from einops import rearrange
 from torch import nn
 
-from mstar.model.components.diffusion.attention import Attend
+from mstar.engine.state import add_read
 from mstar.model.lingbot_world.config import LingBotWorldConfig
+
+# the arrays the blocks add to and read: the self-attention K/V, which steps keep, and each step's text K/V
+DIT_KV, TEXT = "dit_kv", "text"
 
 
 def require_flash_attn() -> None:
@@ -60,8 +65,8 @@ def require_flash_attn() -> None:
     except ImportError as e:
         raise ImportError(
             "LingBot-World's reference attention is FlashAttention-2 (flash_attn_varlen_func), as the "
-            "reference runs; install flash-attn (docs/installation.rst, 'flash-attn (Qwen3-Omni, "
-            "LingBot-World)') or serve without reference_numerics."
+            "reference runs; install flash-attn (docs/mintlify/installation.mdx#flash-attn-lingbot-world) "
+            "or serve without reference_numerics."
         ) from e
 
 
@@ -88,17 +93,6 @@ def _flash_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch
         dropout_p=0.0, softmax_scale=None, causal=False, window_size=(-1, -1), deterministic=False,
     ).unflatten(0, (b, lq))
     return x.type(out_dtype)
-
-
-class DitAttention(NamedTuple):
-    """The DiT's two attentions: the chunk's queries over its rolling K/V
-    window, and over the text K/V."""
-
-    window: Attend
-    text: Attend
-
-
-REFERENCE_ATTENTION = DitAttention(window=_flash_attention, text=_flash_attention)
 
 
 def sinusoidal_embedding_1d(dim: int, position: torch.Tensor) -> torch.Tensor:
@@ -160,120 +154,11 @@ class WanLayerNorm(nn.LayerNorm):
         return super().forward(x.float()).type_as(x)
 
 
-@dataclass
-class RollingKVCache:
-    """Per-request self-attention K/V for every layer: ``capacity`` tokens
-    (``local_attn_size`` latent frames, or the whole rollout when -1), the
-    first ``sink_tokens`` never evicted. ``global_end`` is the absolute token
-    the stream has reached, ``local_end`` where it sits in the buffer.
-
-    Eviction is the reference's: when a forward past the frontier would
-    overflow the buffer, the tokens behind the sink shift left by the overflow
-    and the new chunk lands at the end. A forward that re-writes the current
-    chunk (the denoise steps, then the commit) overwrites it in place.
-    """
-
-    k: list[torch.Tensor]
-    v: list[torch.Tensor]
-    sink_tokens: int
-    windowed: bool
-    global_end: int = 0
-    local_end: int = 0
-    cross_k: list[torch.Tensor] = field(default_factory=list)
-    cross_v: list[torch.Tensor] = field(default_factory=list)
-
-    @classmethod
-    def allocate(
-        cls, num_layers: int, capacity: int, num_heads: int, head_dim: int,
-        sink_tokens: int, windowed: bool, device, dtype=torch.bfloat16,
-    ) -> "RollingKVCache":
-        shape = (1, capacity, num_heads, head_dim)
-        return cls(
-            k=[torch.zeros(shape, dtype=dtype, device=device) for _ in range(num_layers)],
-            v=[torch.zeros(shape, dtype=dtype, device=device) for _ in range(num_layers)],
-            sink_tokens=sink_tokens,
-            windowed=windowed,
-        )
-
-    @property
-    def capacity(self) -> int:
-        return self.k[0].shape[1]
-
-    def plan(self, current_start: int, num_new: int) -> "_WritePlan":
-        current_end = current_start + num_new
-        if not self.windowed:
-            return _WritePlan(current_start, current_end, 0, 0, current_end)
-        if current_end > self.global_end and num_new + self.local_end > self.capacity:
-            evicted = num_new + self.local_end - self.capacity
-            rolled = self.local_end - evicted - self.sink_tokens
-            local_end = self.local_end + current_end - self.global_end - evicted
-        else:
-            evicted = rolled = 0
-            local_end = self.local_end + current_end - self.global_end
-        return _WritePlan(local_end - num_new, local_end, evicted, rolled, current_end)
-
-    def window(self, plan: "_WritePlan") -> slice:
-        """The buffer tokens a forward under ``plan`` attends: the sink and
-        the latest window, ending with the chunk it writes."""
-        return slice(max(0, plan.local_end - self.capacity), plan.local_end)
-
-    def write(self, layer: int, k: torch.Tensor, v: torch.Tensor, plan: "_WritePlan") -> None:
-        """Apply ``plan`` to one layer: shift the tokens behind the sink left by
-        the eviction, then write the chunk's ``[1, L, H, D]`` K/V."""
-        self.write_layer(self.k[layer], self.v[layer], k, v, plan)
-
-    def write_layer(
-        self, k_cache: torch.Tensor, v_cache: torch.Tensor, k: torch.Tensor, v: torch.Tensor, plan: "_WritePlan",
-    ) -> None:
-        if plan.evicted:
-            src = slice(self.sink_tokens + plan.evicted, self.sink_tokens + plan.evicted + plan.rolled)
-            dst = slice(self.sink_tokens, self.sink_tokens + plan.rolled)
-            k_cache[:, dst] = k_cache[:, src].clone()
-            v_cache[:, dst] = v_cache[:, src].clone()
-        k_cache[:, plan.local_start:plan.local_end] = k
-        v_cache[:, plan.local_start:plan.local_end] = v
-
-
-@dataclass(frozen=True)
-class _WritePlan:
-    local_start: int
-    local_end: int
-    evicted: int
-    rolled: int
-    current_end: int
-
-
-def attended_frames(config: LingBotWorldConfig, chunk: int) -> int:
-    """Latent frames of rolling K/V that chunk ``chunk``'s queries attend, its
-    own included: what ``RollingKVCache.window`` spans once the chunk is written."""
-    frames = (chunk + 1) * config.chunk_size
-    return min(frames, config.local_attn_size) if config.local_attn_size > -1 else frames
-
-
-class ChunkWindow:
-    """One chunk's window attention for every block: write the chunk's K/V
-    into a layer's rolling cache, then attend over the window. Eager inside a
-    compiled block, and handed to it as one object rather than as the plan's
-    integers: the cache offsets change chunk to chunk, and Dynamo guards on
-    integer arguments, so traced (or passed as ints) they would recompile
-    every block every chunk."""
-
-    def __init__(self, attend: Attend, cache: "RollingKVCache", plan: "_WritePlan"):
-        self.attend = attend
-        self.cache = cache
-        self.plan = plan
-
-    @torch.compiler.disable
-    def __call__(
-        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, kv: tuple[torch.Tensor, torch.Tensor],
-    ) -> torch.Tensor:
-        self.cache.write_layer(*kv, k, v, self.plan)
-        window = self.cache.window(self.plan)
-        return self.attend(q, kv[0][:, window], kv[1][:, window])
-
-
 class CausalSelfAttention(nn.Module):
-    def __init__(self, dim: int, num_heads: int, eps: float):
+    """Attention over the chunk's own K/V and what the stream kept before it. Each pass adds the chunk's K/V, and the
+    step keeps the last pass's add: ``keep`` is False on a denoise pass and True on the commit pass."""
+
+    def __init__(self, dim: int, num_heads: int, eps: float, layer: int, reference: bool):
         super().__init__()
         self.num_heads = num_heads
         self.head_dim = dim // num_heads
@@ -283,25 +168,35 @@ class CausalSelfAttention(nn.Module):
         self.o = nn.Linear(dim, dim)
         self.norm_q = WanRMSNorm(dim, eps=eps)
         self.norm_k = WanRMSNorm(dim, eps=eps)
+        self.layer = torch.tensor(layer, device="cpu")
+        # the reference's FA2 over the entries the read reaches, which then declares no op
+        self.reference = reference
+        self.state = None
 
-    def forward(
-        self, x: torch.Tensor, rope: torch.Tensor, kv: tuple[torch.Tensor, torch.Tensor], window: ChunkWindow,
-    ) -> torch.Tensor:
+    def bind_state(self, handles: Mapping[str, Any]) -> None:
+        self.state = handles[DIT_KV]
+
+    def forward(self, x: torch.Tensor, rope: torch.Tensor, keep: bool) -> torch.Tensor:
         b, s, n, d = *x.shape[:2], self.num_heads, self.head_dim
         q = self.norm_q(self.q(x)).view(b, s, n, d)
         k = self.norm_k(self.k(x)).view(b, s, n, d)
         v = self.v(x).view(b, s, n, d)
         roped_query = causal_rope_apply(q, rope).type_as(v)
         roped_key = causal_rope_apply(k, rope).type_as(v)
-        x = window(roped_query, roped_key, v, kv)
+        if self.reference:
+            self.state.add(self.layer, keep=keep, k=roped_key[0], v=v[0])
+            reached = self.state.read(self.layer).fields
+            x = _flash_attention(roped_query, reached["k"][None], reached["v"][None])
+        else:
+            x = add_read(self.state, self.layer, roped_query[0], keep=keep, k=roped_key[0], v=v[0])[None]
         return self.o(x.flatten(2))
 
 
 class CrossAttention(nn.Module):
-    """Cross-attention to the 512-token text stream. The text K/V are computed
-    on a request's first forward and reused for the rest of its rollout."""
+    """Cross-attention to the 512-token text stream, whose K/V each pass adds to ``TEXT`` for its read. Under
+    ``reference_numerics`` no array holds them, and the reference's FA2 attends them."""
 
-    def __init__(self, dim: int, num_heads: int, eps: float):
+    def __init__(self, dim: int, num_heads: int, eps: float, layer: int, reference: bool):
         super().__init__()
         self.num_heads = num_heads
         self.head_dim = dim // num_heads
@@ -311,24 +206,34 @@ class CrossAttention(nn.Module):
         self.o = nn.Linear(dim, dim)
         self.norm_q = WanRMSNorm(dim, eps=eps)
         self.norm_k = WanRMSNorm(dim, eps=eps)
+        self.layer = torch.tensor(layer, device="cpu")
+        self.reference = reference
+        self.text = None
+
+    def bind_state(self, handles: Mapping[str, Any]) -> None:
+        if not self.reference:
+            self.text = handles[TEXT]
 
     def text_kv(self, context: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         b, n, d = context.size(0), self.num_heads, self.head_dim
         return self.norm_k(self.k(context)).view(b, -1, n, d), self.v(context).view(b, -1, n, d)
 
-    def forward(self, x: torch.Tensor, k: torch.Tensor, v: torch.Tensor, attend: Attend) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
         b, n, d = x.size(0), self.num_heads, self.head_dim
         q = self.norm_q(self.q(x)).view(b, -1, n, d)
-        return self.o(attend(q, k, v).flatten(2))
+        if self.reference:
+            return self.o(_flash_attention(q, k, v).flatten(2))
+        self.text.add(self.layer, keep=False, k=k, v=v)
+        return self.o(self.text.read(self.layer, q).flatten(2))
 
 
 class CausalBlock(nn.Module):
-    def __init__(self, dim: int, ffn_dim: int, num_heads: int, eps: float):
+    def __init__(self, dim: int, ffn_dim: int, num_heads: int, eps: float, layer: int, reference: bool):
         super().__init__()
         self.norm1 = WanLayerNorm(dim, eps)
-        self.self_attn = CausalSelfAttention(dim, num_heads, eps)
+        self.self_attn = CausalSelfAttention(dim, num_heads, eps, layer, reference)
         self.norm3 = WanLayerNorm(dim, eps, elementwise_affine=True)
-        self.cross_attn = CrossAttention(dim, num_heads, eps)
+        self.cross_attn = CrossAttention(dim, num_heads, eps, layer, reference)
         self.norm2 = WanLayerNorm(dim, eps)
         self.ffn = nn.Sequential(nn.Linear(dim, ffn_dim), nn.GELU(approximate="tanh"), nn.Linear(ffn_dim, dim))
         self.modulation = nn.Parameter(torch.randn(1, 6, dim) / dim**0.5)
@@ -345,19 +250,18 @@ class CausalBlock(nn.Module):
 
     def forward(
         self, x: torch.Tensor, e: torch.Tensor, cam: tuple[torch.Tensor, torch.Tensor], cross_k: torch.Tensor,
-        cross_v: torch.Tensor, rope: torch.Tensor, kv: tuple[torch.Tensor, torch.Tensor], window: ChunkWindow,
-        text_attend: Attend,
+        cross_v: torch.Tensor, rope: torch.Tensor, keep: bool,
     ) -> torch.Tensor:
         with torch.amp.autocast("cuda", dtype=torch.float32):
             e = (self.modulation.unsqueeze(0) + e).chunk(6, dim=2)
-        y = self.self_attn(self.norm1(x).float() * (1 + e[1].squeeze(2)) + e[0].squeeze(2), rope, kv, window)
+        y = self.self_attn(self.norm1(x).float() * (1 + e[1].squeeze(2)) + e[0].squeeze(2), rope, keep)
         with torch.amp.autocast("cuda", dtype=torch.float32):
             x = x + y * e[2].squeeze(2)
 
         cam_scale, cam_shift = cam
         x = (1.0 + cam_scale) * x + cam_shift
 
-        x = x + self.cross_attn(self.norm3(x), cross_k, cross_v, text_attend)
+        x = x + self.cross_attn(self.norm3(x), cross_k, cross_v)
         y = self.ffn(self.norm2(x).float() * (1 + e[4].squeeze(2)) + e[3].squeeze(2))
         with torch.amp.autocast("cuda", dtype=torch.float32):
             x = x + y * e[5].squeeze(2)
@@ -400,7 +304,8 @@ class LingBotCausalDiT(nn.Module):
         self.time_embedding = nn.Sequential(nn.Linear(config.freq_dim, dim), nn.SiLU(), nn.Linear(dim, dim))
         self.time_projection = nn.Sequential(nn.SiLU(), nn.Linear(dim, dim * 6))
         self.blocks = nn.ModuleList(
-            CausalBlock(dim, config.ffn_dim, config.num_heads, config.eps) for _ in range(config.num_layers)
+            CausalBlock(dim, config.ffn_dim, config.num_heads, config.eps, i, config.reference_numerics)
+            for i in range(config.num_layers)
         )
         self.head = CausalHead(dim, config.out_dim, patch, config.eps)
         # Derived complex128 tables, not checkpoint state: kept off the module
@@ -415,10 +320,9 @@ class LingBotCausalDiT(nn.Module):
 
     def compile_blocks(self, autotune: bool = False, **compile_kwargs) -> None:
         """Compile each block's forward in place (``compile_utils.compile_blocks``:
-        deterministic unless ``autotune``). The cache write and window attention
-        (``ChunkWindow``) and a ragged text attention stay eager, so a block
-        traces once for every chunk; the reference's text attention
-        (``REFERENCE_ATTENTION``) is not disabled and compiles with the block."""
+        deterministic unless ``autotune``). The self-attention's add and read and
+        the ragged text attention stay eager, so a block traces once for every
+        layer and chunk of each kind of pass, denoise and commit."""
         from mstar.model.components.diffusion.compile_utils import compile_blocks
 
         compile_blocks(self.blocks, autotune=autotune, **compile_kwargs)
@@ -428,14 +332,15 @@ class LingBotCausalDiT(nn.Module):
             self._freqs[device] = self._freqs_cpu.to(device)
         return self._freqs[device]
 
-    def new_cache(self, frame_seqlen: int, total_latent_frames: int, device) -> RollingKVCache:
+    def text_kv(self, context: torch.Tensor) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+        """Every block's cross-attention K/V for ``context`` ``[L, 4096]``, zero-padded
+        to ``text_len``: computed once a chunk, for all its passes."""
         cfg = self.config
-        windowed = cfg.local_attn_size > -1
-        frames = cfg.local_attn_size if windowed else total_latent_frames
-        return RollingKVCache.allocate(
-            cfg.num_layers, frame_seqlen * frames, cfg.num_heads, cfg.head_dim,
-            sink_tokens=cfg.sink_size * frame_seqlen, windowed=windowed, device=device,
-        )
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16), torch.no_grad():
+            padded = torch.cat([context, context.new_zeros(cfg.text_len - context.size(0), context.size(1))])
+            text = self.text_embedding(padded.unsqueeze(0))
+            kv = [block.cross_attn.text_kv(text) for block in self.blocks]
+        return [k for k, _ in kv], [v for _, v in kv]
 
     def chunk_conditioning(self, plucker: torch.Tensor, start_frame: int) -> ChunkConditioning:
         """``ChunkConditioning`` for a chunk's Plucker rays ``[1, 384, f, h, w]``
@@ -459,19 +364,17 @@ class LingBotCausalDiT(nn.Module):
             )
 
     def forward(
-        self, x: torch.Tensor, t: torch.Tensor, context: torch.Tensor, y: torch.Tensor,
-        chunk: ChunkConditioning, cache: RollingKVCache, current_start: int,
-        attention: DitAttention = REFERENCE_ATTENTION,
+        self, x: torch.Tensor, t: torch.Tensor, text_kv: tuple[list[torch.Tensor], list[torch.Tensor]],
+        y: torch.Tensor, chunk: ChunkConditioning, keep: bool,
     ) -> torch.Tensor:
-        """One chunk: ``x`` ``[16, f, h, w]`` fp32 noisy latents, ``t`` ``[1]``
-        timestep, ``context`` ``[L, 4096]`` text embeds, ``y`` ``[20, f, h, w]``
-        mask + image latent, ``chunk`` its ``chunk_conditioning``. Writes the
-        chunk's K/V at absolute token ``current_start``; returns the fp32 flow
-        prediction ``[16, f, h, w]``."""
+        """One pass over a chunk: ``x`` ``[16, f, h, w]`` fp32 noisy latents, ``t``
+        ``[1]`` timestep, ``text_kv`` the chunk's ``text_kv``, ``y`` ``[20, f, h, w]``
+        mask + image latent, ``chunk`` its ``chunk_conditioning``. ``keep``: the
+        step keeps this pass's K/V. Returns the fp32 flow prediction ``[16, f, h, w]``."""
         with torch.amp.autocast("cuda", dtype=torch.bfloat16), torch.no_grad():
-            return self._forward(x, t, context, y, chunk, cache, current_start, attention)
+            return self._forward(x, t, text_kv, y, chunk, keep)
 
-    def _forward(self, x, t, context, y, chunk, cache, current_start, attention):
+    def _forward(self, x, t, text_kv, y, chunk, keep):
         cfg = self.config
 
         x = self.patch_embedding(torch.cat([x, y], dim=0).unsqueeze(0))
@@ -494,22 +397,9 @@ class LingBotCausalDiT(nn.Module):
             # each block adding and scaling [L, 6, dim] fp32 tensors.
             e, e0 = e[:, :1], e0[:, :1]
 
-        if not cache.cross_k:
-            padded = torch.cat([context, context.new_zeros(cfg.text_len - context.size(0), context.size(1))])
-            text = self.text_embedding(padded.unsqueeze(0))
-            for block in self.blocks:
-                k, v = block.cross_attn.text_kv(text)
-                cache.cross_k.append(k)
-                cache.cross_v.append(v)
-
-        plan = cache.plan(current_start, seq_len)
-        window = ChunkWindow(attention.window, cache, plan)
+        cross_k, cross_v = text_kv
         for i, block in enumerate(self.blocks):
-            # the layer's buffers, not its index: a compiled block would guard on the int
-            x = block(x, e0, chunk.cam[i], cache.cross_k[i], cache.cross_v[i], chunk.rope,
-                      (cache.k[i], cache.v[i]), window, attention.text)
-        cache.global_end = plan.current_end
-        cache.local_end = plan.local_end
+            x = block(x, e0, chunk.cam[i], cross_k[i], cross_v[i], chunk.rope, keep)
 
         x = self.head(x, e)
         c = cfg.out_dim

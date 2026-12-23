@@ -36,7 +36,7 @@ from mstar.utils.profiler import PhaseLaps, range_pop, range_push
 from mstar.worker.admission import Admission
 from mstar.worker.executing_batch import build_executing_batch, input_metadata_and_fwd_info, make_executing_batch
 from mstar.worker.lockstep import Lockstep
-from mstar.worker.micro_scheduler import MicroScheduler, ScheduledBatch
+from mstar.worker.micro_scheduler import ChainPick, MicroScheduler, ScheduledBatch
 from mstar.worker.node_manager_utils import RequestStateManager
 from mstar.worker.phase_timer import PhaseTimer
 from mstar.worker.request_lifecycle import RequestLifecycle
@@ -56,6 +56,8 @@ logger = logging.getLogger(__name__)
 class SpeculationTarget(NamedTuple):
     info: SpeculationOutput
     walk_rids: list[int]  # the step's rids on ``info.graph_walk``
+    # rid -> the tokens of its whole prompt, for rows entering a chunked prefill from another node
+    prompt_lens: dict[int, int] | None = None
 
 
 @dataclass
@@ -642,7 +644,51 @@ class Speculator:
                 (i for i in ready_for_spec if (i.node_name, i.graph_walk) not in self.chunk_loops.walks),
                 info,
             )
-        return SpeculationTarget(info, groups[info.graph_walk])
+        target = SpeculationTarget(info, groups[info.graph_walk])
+        # Rows entering a chunked prefill from another node run it whole: only
+        # the scheduler cuts a prompt, and it never sees a continuing row.
+        # Same-node rows mid-prefill already carry their chunk ranges.
+        if (
+            info.node_name != batch.node_name
+            and (info.node_name, info.graph_walk) in self.chunk_loops.walks
+            and self.scheduler.chunks(info.node_name, info.graph_walk)
+        ):
+            prompt_lens = self._whole_prompt_lens(info.node_name, info.graph_walk, target.walk_rids)
+            return None if prompt_lens is None else target._replace(prompt_lens=prompt_lens)
+        return target
+
+    def _whole_prompt_lens(self, node_name: str, graph_walk: str, rids: list[int]) -> dict[int, int] | None:
+        """The tokens each of ``rids`` would write in one step of ``graph_walk``; None when one is unknown or
+        the scheduler would cut them: together they pass the step's budget, or the walk has a cap of its own."""
+        engine = self.engine_manager.get_engine(node_name)
+        key = self.scheduler._key(node_name, graph_walk)
+        if graph_walk in (engine.walk_token_caps(*key) or ()):
+            return None
+        room = engine.get_max_batch_tokens(*key)
+        partition = self.request_state.get_partition_for_node(node_name)
+        lens: dict[int, int] = {}
+        for rid in rids:
+            n = engine.next_step_len(node_name, graph_walk, self.request_state.get_fwd_info(rid, partition), rid)
+            if n is None or n > room:
+                return None
+            room -= n
+            lens[rid] = n
+        return lens
+
+    def _leaves_room(self, chain: ChainPick, graph_walk: str, prompt_lens: dict[int, int]) -> bool:
+        """Whether the whole prompts of ``prompt_lens`` leave the waiting rows ``chain`` took enough of the step's
+        budget: the least a prompt is cut to, or all of those rows whole. With less, a waiting prompt either takes
+        the step over its budget or sits it out, as it would beside every newer prompt."""
+        waiting = [rid for rid in chain.pick.taken if rid not in prompt_lens]
+        if not waiting:
+            return True
+        node_name = chain.key[0]
+        engine = self.engine_manager.get_engine(node_name)
+        budget = engine.get_max_batch_tokens(*chain.key)
+        return (
+            budget - sum(prompt_lens.values()) >= engine.min_chunk_tokens(budget, engine.chunk_alignment(node_name))
+            or self._whole_prompt_lens(node_name, graph_walk, [*prompt_lens, *waiting]) is not None
+        )
 
     def _try_speculate_next(
         self,
@@ -670,7 +716,7 @@ class Speculator:
         """
         laps = PhaseLaps("speculate.")
         batch_N = pending.batch
-        spec_target_info, walk_rids = target
+        spec_target_info, walk_rids, prompt_lens = target
         graph_walk = spec_target_info.graph_walk
         rid = walk_rids[0]
         spec_node_name = spec_target_info.node_name
@@ -714,6 +760,8 @@ class Speculator:
             # the waiting rows take the whole step, as a step of their own
             batch = self.scheduler.take_chain_step(chain)
             return None if batch is None else self._yield_away_speculation(batch, gave_way=True)
+        if prompt_lens is not None and not self._leaves_room(chain, graph_walk, prompt_lens):
+            return None
         # prep keeps the first `room` of the chain's rows, in the pick's order
         prep = self._spec_preparer.prepare(
             batch_N, spec_node_name, graph_walk, chain.pick.continuing, chain.pick.room, laps,
@@ -738,7 +786,7 @@ class Speculator:
             lambda: self._continuing_seq_lens(
                 pending, spec_node_name, graph_walk, continuing,
                 spec_node_name == batch_N.node_name,
-            ),
+            ) if prompt_lens is None else [prompt_lens[r] for r in continuing],
         )
         laps.lap("fresh_schedule")
 
@@ -904,7 +952,7 @@ class Speculator:
         if dropped:
             logger.warning(
                 "Speculation: dropped rids %s (no loop-back output from N)",
-                sorted(dropped),
+                sorted(str(self._graph_runtime.get_rid_string(r)) for r in dropped),
             )
             # Its final chunks go back below; it must not flush or report done.
             speculation.node_batch.drop_rids(dropped)

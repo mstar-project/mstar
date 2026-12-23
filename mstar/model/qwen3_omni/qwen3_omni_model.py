@@ -31,8 +31,10 @@ Text-only mode:
 """
 
 import logging
+import math
+from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import torch
 from jinja2 import TemplateError
@@ -40,21 +42,23 @@ from transformers import AutoTokenizer
 
 from mstar.communication.tensors import NameToTensorList
 from mstar.conductor.request_info import FINAL_PREFILL, PartitionDefinition
-from mstar.engine.resources import (
-    AttentionConfig,
-    AttentionSpec,
-    KVSpec,
-    NodeResourceSpec,
-    PagedKVConfig,
-    PositionConfig,
-    PositionSpec,
-    RaggedAttentionConfig,
-    RaggedAttentionSpec,
-    ResourceReqConfig,
-    SamplerSpec,
-    SamplingReqConfig,
+from mstar.engine.precision import NodePrecision, apply_precision, materialize
+from mstar.engine.state import (
+    Array,
+    Attend,
+    Block,
+    Causal,
+    Entry,
+    KVEntry,
+    Layout,
+    Positions,
+    Read,
+    Rope,
+    Sampler,
+    SampleSettings,
+    SeqShard,
+    Value,
 )
-from mstar.engine.resources.lora import LoraSpec
 from mstar.graph.base import GraphEdge, GraphNode, Loop, Sequential, TensorPointerInfo
 from mstar.graph.special_destinations import EMIT_TO_CLIENT, EMPTY_DESTINATION
 from mstar.model.base import (
@@ -70,6 +74,7 @@ from mstar.model.base import (
 )
 from mstar.model.components import MoeParallelConfig
 from mstar.model.components.code_predictor_kernels import ResidualCodePredictor
+from mstar.model.components.lora.modules import PER_SEGMENT, LoraRoot
 from mstar.model.media_limits import VideoBudget, probe_video
 from mstar.model.multimodal import (
     TEXT,
@@ -88,23 +93,25 @@ from mstar.model.multimodal import (
 from mstar.model.qwen3_omni.components.rope import get_rope_index_vision
 from mstar.model.qwen3_omni.config import (
     AUDIO_ATTN,
+    AUDIO_TOKENS,
     CODE_PRED_SAMPLER,
     TALKER_ATTN,
     TALKER_KV,
-    TALKER_POS,
     TALKER_SAMPLER,
+    TALKER_TEXT,
     THINKER_ATTN,
     THINKER_KV,
     THINKER_MIXED,
-    THINKER_POS,
     THINKER_SAMPLER,
+    THINKER_SHARD,
     THINKER_TEXT_DECODE,
     VISION_ATTN,
+    VISION_TOKENS,
 )
 from mstar.model.qwen3_omni.video_reader import header_charged, install_budgeted_readers
 from mstar.model.rebuild import RebuildPolicy
 from mstar.model.submodule_base import ChunkingPolicy, NodeSubmodule
-from mstar.model.utils import Operation, TextOutput, WeightConverter, load_generation_defaults
+from mstar.model.utils import Operation, TextOutput, WeightConverter, capture_ladder, load_generation_defaults
 from mstar.streaming.chunk_policy import FixedChunkPolicy
 from mstar.streaming.topology import (
     Connection,
@@ -117,6 +124,16 @@ logger = logging.getLogger(__name__)
 
 # In a prefill schedule entry: how many of the step's text tensors lead its attachment
 TEXT_BEFORE = "text_before"
+# Each image's and video's (T, H, W) grid, and each video's seconds per grid,
+# as host values: process_prompt records them per request, and walk_plan gives
+# each vision step its attachment's, so the step's nodes never read a grid off
+# the device.
+VISION_GRIDS = "vision_grids"
+VIDEO_SECONDS_PER_GRID = "video_seconds_per_grid"
+VISION_GRID = "vision_grid"
+SECONDS_PER_GRID = "seconds_per_grid"
+# the vision tower's rotary frequencies, as the vision_encoder node holds the tower
+VISION_ROTARY_FREQS = "model.rotary_pos_emb.inv_freq"
 
 # Code2Wav streaming knobs a deployment YAML's ``model_kwargs`` may set; the
 # rest of the Code2Wav config comes from the checkpoint.
@@ -217,12 +234,21 @@ def _thinker_steps(plan: list[PromptPart]) -> list[ThinkerStep]:
     return steps
 
 
+class ThinkerPrefill(NamedTuple):
+    """A Thinker prefill walk: its signal bindings, how many text spans lead
+    its attachment, and the attachment (None for a text-only step)."""
+    walk: str
+    bind: dict[str, str]
+    text_before: int
+    item: PromptPart | None
+
+
 class ImageSpan(NamedTuple):
     length: int
     advance: int
 
 
-def image_span(grid_thw: torch.Tensor, merge_size: int) -> ImageSpan:
+def image_span(grid_thw: Sequence[int], merge_size: int) -> ImageSpan:
     """An image's tokens share one temporal position and sit on the merged
     grid, so it advances the position by the grid's longer side."""
     t, h, w = (int(n) for n in grid_thw)
@@ -238,6 +264,7 @@ class Qwen3OmniModel(Model):
     """Qwen3-Omni: Thinker + Talker + Code2Wav 3-partition streaming model."""
 
     LENGTH_KWARGS = ("max_output_tokens", "talker_max_output_tokens")
+    INTERNAL_KWARGS = (VISION_GRIDS,)
     PREPROCESS_PARALLEL = True
 
     def __init__(
@@ -275,6 +302,9 @@ class Qwen3OmniModel(Model):
         self.config = Qwen3OmniModelConfig.from_pretrained(local_dir)
         self.local_dir = local_dir
         apply_code2wav_serving_overrides(self.config.code2wav, kwargs)
+        if "thinker_capture_batch_sizes" in kwargs:
+            self.config.thinker_capture_batch_sizes = sorted(capture_ladder(
+                "thinker_capture_batch_sizes", kwargs["thinker_capture_batch_sizes"]))
 
         # Tokenizer (Thinker uses a Qwen-family tokenizer). Qwen3-Omni is native
         # in transformers, so no loader here runs code from the checkpoint repo.
@@ -305,7 +335,45 @@ class Qwen3OmniModel(Model):
     # -------------------------------------------------------------------
     # Model ABC: resources
     # -------------------------------------------------------------------
-    def _lora_spec(self) -> LoraSpec:
+    def declare_state(self) -> list[Array | Sampler | SeqShard]:
+        c = self.config
+        # min_p is on where the checkpoint defaults it on, so that default is not refused
+        defaults = self._generation_defaults()
+        tt, kt, a, v = c.thinker_text, c.talker_text, c.audio_encoder, c.vision
+        return [
+            Array(THINKER_KV, nodes={"Thinker"}, layers=frozenset(range(tt.num_hidden_layers)),
+                  entry=KVEntry(heads=tt.num_key_value_heads, head_dim=c.thinker_head_dim),
+                  max_len=tt.max_position_embeddings, positions=Positions(),
+                  reads={THINKER_ATTN: Read(mask=Causal(), op=Attend(q_heads=tt.num_attention_heads))}),
+            # the Talker's RoPE, which its layers don't name per call on the contract
+            Array(TALKER_KV, nodes={"Talker"}, layers=frozenset(range(kt.num_hidden_layers)),
+                  entry=KVEntry(heads=kt.num_key_value_heads, head_dim=c.talker_head_dim),
+                  max_len=tt.max_position_embeddings,
+                  positions=Positions(rope=Rope(
+                      theta=1_000_000.0, low_freq_factor=1.0, high_freq_factor=1.0, old_context_len=8192,
+                  )),
+                  reads={TALKER_ATTN: Read(mask=Causal(), op=Attend(q_heads=kt.num_attention_heads))}),
+            Value(TALKER_TEXT, nodes={"Talker"}, layers=frozenset({0}), entry=Entry({}, host={"eos_sent": bool})),
+            Sampler(THINKER_SAMPLER, nodes={"Thinker"}, vocab_size=tt.vocab_size, penalty=True,
+                    min_p=bool(defaults.get("thinker_min_p"))),
+            Sampler(TALKER_SAMPLER, nodes={"Talker"}, vocab_size=kt.vocab_size, penalty=True,
+                    min_p=bool(defaults.get("talker_min_p"))),
+            Sampler(CODE_PRED_SAMPLER, nodes={"Talker"}, vocab_size=c.code_predictor.vocab_size, penalty=False,
+                    min_p=bool(defaults.get("code_predictor_min_p")), draws=c.num_code_groups - 1),
+            Array(AUDIO_TOKENS, nodes={"audio_encoder"}, layers=frozenset(range(a.encoder_layers)), max_len=0,
+                  entry=KVEntry(heads=a.encoder_attention_heads, head_dim=a.head_dim),
+                  reads={AUDIO_ATTN: Read(mask=Block(), op=Attend(q_heads=a.encoder_attention_heads))}),
+            Array(VISION_TOKENS, nodes={"vision_encoder"}, layers=frozenset(range(v.depth)), max_len=0,
+                  entry=KVEntry(heads=v.num_heads, head_dim=v.head_dim),
+                  reads={VISION_ATTN: Read(mask=Block(), op=Attend(q_heads=v.num_heads))}),
+            # every walk may split, where the deployment sets the shard's exchange: all_gather or
+            # ring over KV stored by position, ulysses over KV stored by head. A decode step never
+            # does. "none" by default, so a Thinker on SP ranks over KV stored by head is refused
+            # until a deployment opts into Ulysses, which has run on CPU only
+            SeqShard(THINKER_SHARD, nodes={"Thinker"}, exchange="none"),
+        ]
+
+    def lora_roots(self) -> tuple[LoraRoot, ...]:
         """Per-request adapters on the Thinker: its attention, any dense MLP layers, the
         LM head (one row per request: the last token's), and the routed experts when the
         YAML's ``targets:`` names them (``experts_gate_up_proj`` / ``experts_down_proj``,
@@ -313,149 +381,49 @@ class Qwen3OmniModel(Model):
         reason; so is one touching the Talker or the encoders, which are other nodes.
         Modules are named as the full model's checkpoint names them (``thinker.*``) or as
         the Thinker alone does."""
-        from mstar.model.components.lora.modules import PER_SEGMENT, module_lora_spec
         from mstar.model.qwen3_omni.components.thinker import Qwen3OmniThinkerModel
-        return module_lora_spec(
-            lambda group: Qwen3OmniThinkerModel(self.config, comm_group=group),
-            nodes={"Thinker"}, root_path="model",
+        return (LoraRoot(
+            node="Thinker", build=lambda group: Qwen3OmniThinkerModel(self.config, comm_group=group),
             rows={"lm_head": PER_SEGMENT},
-        )
+        ),)
 
-    def get_node_resources(self) -> list[NodeResourceSpec]:
-        # min_p is on where the checkpoint defaults it on, so that default is not refused
-        defaults = self._generation_defaults()
-        thinker_kv = PagedKVConfig(
-            num_layers=self.config.thinker_text.num_hidden_layers,
-            num_kv_heads=self.config.thinker_text.num_key_value_heads,
-            head_dim=self.config.thinker_head_dim,
-            max_seq_len=self.config.thinker_text.max_position_embeddings,
-            num_qo_heads=self.config.thinker_text.num_attention_heads,
-        )
-        talker_kv = PagedKVConfig(
-            num_layers=self.config.talker_text.num_hidden_layers,
-            num_kv_heads=self.config.talker_text.num_key_value_heads,
-            head_dim=self.config.talker_head_dim,
-            max_seq_len=self.config.thinker_text.max_position_embeddings,
-            num_qo_heads=self.config.talker_text.num_attention_heads,
-        )
-
-        return [
-            KVSpec(
-                resource_key=THINKER_KV,
-                nodes={"Thinker"},
-                config=thinker_kv
-            ),
-            KVSpec(
-                resource_key=TALKER_KV,
-                nodes={"Talker"},
-                config=talker_kv
-            ),
-            AttentionSpec(
-                resource_key=THINKER_ATTN,
-                nodes={"Thinker"},
-                config=AttentionConfig(
-                    kv_cache=THINKER_KV
-                ),
-            ),
-            AttentionSpec(
-                resource_key=TALKER_ATTN,
-                nodes={"Talker"},
-                config=AttentionConfig(
-                    kv_cache=TALKER_KV
-                ),
-            ),
-            PositionSpec(
-                resource_key=THINKER_POS,
-                nodes={"Thinker"},
-                config=PositionConfig(
-                    kv_cache=THINKER_KV
-                )
-            ),
-            PositionSpec(
-                resource_key=TALKER_POS,
-                nodes={"Talker"},
-                config=PositionConfig(
-                    kv_cache=TALKER_KV
-                )
-            ),
-            SamplerSpec(
-                resource_key=THINKER_SAMPLER,
-                nodes={"Thinker"},
-                vocab_size=self.config.thinker_text.vocab_size,
-                enable_repetition_penalty=True,
-                enable_min_p=bool(defaults.get("thinker_min_p")),
-            ),
-            SamplerSpec(
-                resource_key=TALKER_SAMPLER,
-                nodes={"Talker"},
-                vocab_size=self.config.talker_text.vocab_size,
-                enable_repetition_penalty=True,
-                enable_min_p=bool(defaults.get("talker_min_p")),
-            ),
-            SamplerSpec(
-                resource_key=CODE_PRED_SAMPLER,
-                nodes={"Talker"},
-                vocab_size=self.config.code_predictor.vocab_size,
-                enable_repetition_penalty=False,
-                enable_min_p=bool(defaults.get("code_predictor_min_p")),
-            ),
-            *self._encoder_resources(),
-            self._lora_spec(),
-        ]
-
-    def _encoder_resources(self) -> list[NodeResourceSpec]:
-        """The encoders' attention: within each 8 s audio window, and within
-        each image or video frame group. No cache, so nothing else."""
+    def kernel_settings(self) -> dict[str, dict[str, Any]]:
         from mstar.model.components.aut_submodule import AuTEncoderSubmodule
         from mstar.model.qwen3_omni.submodules import VisionEncoderSubmodule
 
-        audio, vision = self.config.audio_encoder, self.config.vision
-        return [
-            RaggedAttentionSpec(
-                resource_key=AUDIO_ATTN, nodes={"audio_encoder"},
-                config=RaggedAttentionConfig(
-                    num_qo_heads=audio.encoder_attention_heads,
-                    num_kv_heads=audio.encoder_attention_heads,
-                    head_dim=audio.head_dim,
-                    max_segments_per_request=AuTEncoderSubmodule.max_windows_per_replay(audio),
-                    # The 512 MB default costs 2 GB across both encoders and slots.
-                    # FA3 plans take none of it; FA2's captured plans split KV at
-                    # the bucket's segment ceiling, ~230 MB here at bs=8.
-                    workspace_mb=256,
-                ),
-            ),
-            RaggedAttentionSpec(
-                resource_key=VISION_ATTN, nodes={"vision_encoder"},
-                config=RaggedAttentionConfig(
-                    num_qo_heads=vision.num_heads,
-                    num_kv_heads=vision.num_heads,
-                    head_dim=vision.head_dim,
-                    # Frames of 256 patches or more fill the largest captured
-                    # bucket at this many; a step with more frames runs the
-                    # block loop eagerly (`PackedBlockLoopEncoder._fits_capture`).
-                    max_segments_per_step=VisionEncoderSubmodule.BLOCK_LOOP_PATCH_BUCKETS[-1] // 256,
-                    # FA2's split-KV partials at the 8192-patch bucket: ~95 MB.
-                    workspace_mb=128,
-                ),
-            ),
-        ]
+        audio = self.config.audio_encoder
+        return {
+            AUDIO_ATTN: {
+                "max_segments_per_request": AuTEncoderSubmodule.max_windows_per_replay(audio),
+                # The 512 MB default costs 2 GB across both encoders and slots. FA3 plans take none of it; FA2's
+                # captured plans split KV at the bucket's segment ceiling, ~230 MB here at bs=8.
+                "workspace_mb": 256,
+            },
+            VISION_ATTN: {
+                # Frames of 256 patches or more fill the largest captured bucket at this many; a step with more
+                # frames runs the block loop eagerly (`PackedBlockLoopEncoder._fits_capture`).
+                "max_segments_per_step": VisionEncoderSubmodule.BLOCK_LOOP_PATCH_BUCKETS[-1] // 256,
+                # FA2's split-KV partials at the 8192-patch bucket: ~95 MB.
+                "workspace_mb": 128,
+            },
+        }
 
     def get_request_resource_configs(
         self, input_modalities: list[str], output_modalities: list[str], model_kwargs: dict,
-    ) -> dict[str, ResourceReqConfig]:
+    ) -> dict[str, SampleSettings]:
         """One sampler per stage. Plain keys target the Thinker; a
         ``<stage>_<knob>`` key wins over a plain one for its stage."""
         del input_modalities, output_modalities
         model_kwargs = model_kwargs or {}
         return {
-            THINKER_SAMPLER: SamplingReqConfig(
+            THINKER_SAMPLER: SampleSettings(
                 **self._stage_sampling("thinker_", model_kwargs, primary=True),
                 ignore_eos=model_kwargs.get("ignore_eos", False),
             ),
-            TALKER_SAMPLER: SamplingReqConfig(
+            TALKER_SAMPLER: SampleSettings(
                 **self._stage_sampling("talker_", model_kwargs),
             ),
-            CODE_PRED_SAMPLER: SamplingReqConfig(
+            CODE_PRED_SAMPLER: SampleSettings(
                 **self._stage_sampling("code_predictor_", model_kwargs),
             ),
         }
@@ -646,10 +614,7 @@ class Qwen3OmniModel(Model):
         prefill_vision = Sequential([
             GraphNode(
                 name="vision_encoder",
-                # image_grid_thw / video_grid_thw carries the (T, H, W) grid
-                # dimensions per image/video, used by the encoder to compute
-                # spatial position IDs and patch counts.
-                input_names=["pixel_values", "image_grid_thw"],
+                input_names=["pixel_values"],
                 outputs=[
                     GraphEdge(next_node="Thinker", name="vision_embeds"),
                     GraphEdge(next_node="Thinker", name="deepstack")
@@ -657,7 +622,7 @@ class Qwen3OmniModel(Model):
             ),
             GraphNode(
                 name="Thinker",
-                input_names=["vision_embeds", "deepstack", "video_second_per_grid", "image_grid_thw", "text_inputs"],
+                input_names=["vision_embeds", "deepstack", "text_inputs"],
                 outputs=[
                     GraphEdge(
                         next_node=EMIT_TO_CLIENT,
@@ -896,12 +861,14 @@ class Qwen3OmniModel(Model):
         if partition_name == "Thinker":
             thinker = {"audio_output": audio_output}
             prefills = self._build_thinker_prefill_schedule(input_modalities)
+            grids = model_kwargs.get(VISION_GRIDS)
             # the last prefill samples the reply's first token
             return [
-                WalkStep(walk, bind=bind, step_metadata={
-                    **thinker, TEXT_BEFORE: text_before, FINAL_PREFILL: k == len(prefills) - 1,
+                WalkStep(prefill.walk, bind=prefill.bind, step_metadata={
+                    **thinker, TEXT_BEFORE: prefill.text_before, FINAL_PREFILL: k == len(prefills) - 1,
+                    **self._vision_metadata(prefill.item, grids),
                 })
-                for k, (walk, bind, text_before) in enumerate(prefills)
+                for k, prefill in enumerate(prefills)
             ] + [WalkStep(self._decode_walk(audio_output), bind={"text_inputs": "new_token"}, step_metadata=thinker)]
         if partition_name not in ("Talker", "Code2Wav"):
             raise ValueError(f"Unknown partition: {partition_name!r}")
@@ -920,51 +887,53 @@ class Qwen3OmniModel(Model):
         ]
 
     @staticmethod
+    def _vision_metadata(item: PromptPart | None, grids: Mapping[str, list] | None) -> dict[str, Any]:
+        """A vision step's grid, and a video's seconds per grid, from ``VISION_GRIDS``."""
+        if item is None or item.modality not in ("image", "video"):
+            return {}
+        if grids is None:
+            raise ValueError(f"a {item.modality} prefill needs {VISION_GRIDS!r}, which process_prompt sets")
+        metadata = {VISION_GRID: grids[item.modality][item.index]}
+        if item.modality == "video":
+            metadata[SECONDS_PER_GRID] = grids[VIDEO_SECONDS_PER_GRID][item.index]
+        return metadata
+
+    @staticmethod
     def _decode_walk(audio_output: bool) -> str:
         return "thinker_decode" if audio_output else THINKER_TEXT_DECODE
 
     # Per-modality walk name and the signals it binds: the walk's input names
-    # (primary feature tensor first, then that encoder's auxiliary tensors) to
-    # the prompt lists whose entries fill them. Video rides the vision encoder,
-    # so its tensors arrive under the vision input names.
+    # to the prompt lists whose entries fill them. Video rides the vision
+    # encoder, so its frames arrive under the image input name; grids ride the
+    # step's metadata (``VISION_GRIDS``).
     _MM_WALKS: dict[str, tuple[str, dict[str, str]]] = {
         "audio": ("prefill_audio", {"audio_features": "audio_features"}),
-        "image": ("prefill_vision", {
-            "pixel_values": "pixel_values",
-            "image_grid_thw": "image_grid_thw",
-        }),
-        "video": ("prefill_vision", {
-            "pixel_values": "pixel_values_videos",
-            "image_grid_thw": "video_grid_thw",
-            "video_second_per_grid": "video_second_per_grid",
-        }),
+        "image": ("prefill_vision", {"pixel_values": "pixel_values"}),
+        "video": ("prefill_vision", {"pixel_values": "pixel_values_videos"}),
     }
     # the attachment lists whose entries each prefill in a walk of their own
     MEDIA_SPANS = tuple(sorted({key for _, keys in _MM_WALKS.values() for key in keys.values()}))
 
-    def _build_thinker_prefill_schedule(self, input_modalities: list[str]) -> list[tuple[str, dict[str, str], int]]:
+    def _build_thinker_prefill_schedule(self, input_modalities: list[str]) -> list[ThinkerPrefill]:
         """The Thinker's prefill walks, an entry per step of ``_thinker_steps``
-        (so a prompt of text, a clip and text is one step), each as
-        ``(walk_name, {input_name: signal}, text_before)``.
+        (so a prompt of text, a clip and text is one step).
 
         Step ``k``'s text arrives as signal ``text_inputs.k``, the spans around
         its attachment, ``text_before`` of them leading it; each attachment's
-        tensors arrive as signals of their own (`split_spans`), and a modality
-        walk binds every tensor its walk's nodes need: the auxiliary tensors
-        alongside the primary feature tensor. ``process_prompt`` split the
+        features arrive as a signal of their own (`split_spans`). ``process_prompt`` split the
         prompt against the same plan, and failed at intake any request whose
         tensors don't fill it.
         """
-        schedule: list[tuple[str, dict[str, str], int]] = []
+        schedule: list[ThinkerPrefill] = []
         for k, step in enumerate(_thinker_steps(prefill_plan(parts_from_modalities(input_modalities)))):
             bind = {"text_inputs": span_name("text_inputs", k)}
             if step.walk == "prefill_text":
-                schedule.append((step.walk, bind, 0))
+                schedule.append(ThinkerPrefill(step.walk, bind, 0, None))
                 continue
             at = next(i for i, part in enumerate(step.parts) if part.modality != TEXT)
             item = step.parts[at]
             bind |= {name: span_name(key, item.index) for name, key in self._MM_WALKS[item.modality][1].items()}
-            schedule.append((step.walk, bind, at))
+            schedule.append(ThinkerPrefill(step.walk, bind, at, item))
         return schedule
 
     # -----------------------------------------------------------------------
@@ -1042,7 +1011,7 @@ class Qwen3OmniModel(Model):
            ``<|im_start|>assistant\\n`` suffix and knows to start the
            assistant response.
         3. Run the image_processor / feature_extractor on the raw modality
-           tensors to produce ``pixel_values`` / ``image_grid_thw`` /
+           tensors to produce ``pixel_values`` / ``VISION_GRIDS`` /
            ``audio_features``.
         4. Expand the single ``<|image_pad|>`` / ``<|audio_pad|>`` /
            ``<|video_pad|>`` placeholder in the tokenized text to N copies
@@ -1127,11 +1096,9 @@ class Qwen3OmniModel(Model):
         result["text_inputs"] = segments
 
         result["pixel_values"] = []
-        result["image_grid_thw"] = []
         result["audio_features"] = []
-        result["video_second_per_grid"] = []
-        result["video_grid_thw"] = []
         result["pixel_values_videos"] = []
+        grids: dict[str, list] = {"image": [], "video": [], VIDEO_SECONDS_PER_GRID: []}
 
         # Run image_processor / feature_extractor SEPARATELY for the
         # modality outputs.  These don't touch text_inputs.
@@ -1140,7 +1107,7 @@ class Qwen3OmniModel(Model):
             # inferred, a 1, 3 or 4 px tall image would be read as channels first
             img_out = img_proc(images=[img], return_tensors="pt", input_data_format="channels_last")
             result["pixel_values"].append(img_out["pixel_values"])
-            result["image_grid_thw"] += img_out["image_grid_thw"]
+            grids["image"] += img_out["image_grid_thw"].tolist()
 
         for audio in np_audios:
             feat_extractor = self._processor.feature_extractor
@@ -1175,36 +1142,35 @@ class Qwen3OmniModel(Model):
                     "longest_edge": 768 * 32 * 32,
                 }
             )
-            result["video_second_per_grid"].append(
-                torch.tensor([self._processor.video_processor.temporal_patch_size / fps])
-            )
-            result["video_grid_thw"] += vid_out["video_grid_thw"]
+            grids[VIDEO_SECONDS_PER_GRID].append(self._processor.video_processor.temporal_patch_size / fps)
+            grids["video"] += torch.as_tensor(vid_out["video_grid_thw"]).tolist()
             result["pixel_values_videos"].append(vid_out["pixel_values_videos"])
 
         if not attached:
-            return ProcessPromptOutput(self._split_steps(result, plan)[0], {})
-        kv_layout = self._kv_layout(plan, result, "audio" in output_modalities)
-        result, kv_layout = self._split_steps(result, plan, kv_layout)
-        return ProcessPromptOutput(result, {"kv_layout": kv_layout})
+            return ProcessPromptOutput(self._split_steps(result, plan), {})
+        metadata = self._state_layout(plan, result, grids, "audio" in output_modalities)
+        if grids["image"] or grids["video"]:
+            metadata[VISION_GRIDS] = grids
+        return ProcessPromptOutput(self._split_steps(result, plan), metadata)
 
-    def _split_steps(
-        self, tensors: NameToTensorList, plan: list[PromptPart], kv_layout: dict | None = None,
-    ) -> tuple[NameToTensorList, dict | None]:
+    def _split_steps(self, tensors: NameToTensorList, plan: list[PromptPart]) -> NameToTensorList:
         """``tensors`` as the walk plan binds them: step ``k`` of ``_thinker_steps``
-        takes its text spans as one signal, ``text_inputs.k`` (``_kv_layout``
+        takes its text spans as one signal, ``text_inputs.k`` (``_state_layout``
         keys its ids spans under it), and each attachment's tensors are signals
         of their own (`split_spans`)."""
         texts = tensors["text_inputs"]
         out = {**tensors, "text_inputs": []}
         for k, step in enumerate(_thinker_steps(plan)):
             out[span_name("text_inputs", k)] = [texts[part.index] for part in step.parts if part.modality == TEXT]
-        return split_spans(out, self.MEDIA_SPANS, kv_layout)
+        return split_spans(out, self.MEDIA_SPANS)[0]
 
     def prompt_tokens(self, tensors: NameToTensorList, kv_layout: dict[str, dict[str, LabelLayout]]) -> int:
         # text_inputs leaves out each attachment, whose span in the Thinker's layout counts its sentinels and rows
         return sum(span.length for span in kv_layout[THINKER_KV]["main"].spans)
 
-    def _kv_layout(self, plan: list[PromptPart], tensors: NameToTensorList, audio_output: bool) -> dict:
+    def _state_layout(
+        self, plan: list[PromptPart], tensors: NameToTensorList, grids: Mapping[str, list], audio_output: bool,
+    ) -> dict:
         """What each Thinker prefill step writes and, with audio out, what the Talker writes of it.
 
         The Talker prefills every step's rows except those of a system or earlier
@@ -1230,13 +1196,13 @@ class Qwen3OmniModel(Model):
                     span = Span("digest", step.walk, rows, rows, ("audio", part.index))
                     kept = rows
                 elif part.modality == "image":
-                    image = image_span(tensors["image_grid_thw"][part.index], merge)
+                    image = image_span(grids["image"][part.index], merge)
                     span = Span("digest", step.walk, image.length, image.advance, ("image", part.index))
                     kept = image.length
                 else:
-                    grid = tensors["video_grid_thw"][part.index]
-                    per_grid = tensors["video_second_per_grid"][part.index].item()
-                    rows = int(grid.prod()) // merge ** 2 + 2
+                    grid = grids["video"][part.index]
+                    per_grid = grids[VIDEO_SECONDS_PER_GRID][part.index]
+                    rows = math.prod(grid) // merge ** 2 + 2
                     # the walk moves the counter one past its end sentinel, which follows the grid's largest position
                     positions = get_rope_index_vision(
                         grid, position + 1, self.config.thinker.position_id_per_seconds,
@@ -1250,17 +1216,17 @@ class Qwen3OmniModel(Model):
                 position += span.advance
         talker = [Span("rows", "talker_prefill", kept, kept, "thinker_states") for kept in talker_rows]
         prefix = TalkerSubmodule.TALKER_LAST_PREFILL_TOKENS_PER_REQ
-        # A prompt with a video keys only its leading text, since keying past it has never been run or tested.
-        video = any(step.modality == "video" for step in plan)
-        return {
-            THINKER_KV: {"main": LabelLayout(
-                spans=tuple(thinker), growth=(("thinker_decode_loop", 1),), keyed_spans=1 if video else None,
-            )},
-            TALKER_KV: {"main": LabelLayout(
+        metadata = {"state_layout": {
+            THINKER_KV: {"main": Layout(spans=tuple(thinker), growth=(("thinker_decode_loop", 1),))},
+            TALKER_KV: {"main": Layout(
                 spans=(*talker, Span("rows", "talker_last_prefill", prefix, prefix, "thinker_states")),
                 growth=(("talker_decode_loop", 1),),
-            ) if audio_output else LabelLayout()},
-        }
+            ) if audio_output else Layout()},
+        }}
+        # A prompt with a video keys only its leading text, since keying past it has never been run or tested.
+        if any(step.modality == "video" for step in plan):
+            metadata["keyed_spans"] = {THINKER_KV: {"main": 1}}
+        return metadata
 
     def get_loop_caps(self, **model_kwargs) -> dict[str, int]:
         # the Thinker's last prefill emits its first text token and
@@ -1317,16 +1283,28 @@ class Qwen3OmniModel(Model):
     # Model ABC: submodule loading
     # -----------------------------------------------------------------------
 
+    def get_node_precision(self, node_name: str) -> NodePrecision:
+        """bf16 params, no autocast. Code2Wav keeps the checkpoint's dtypes.
+        Routing softmax and the norms pin fp32 themselves, and the encoders'
+        LayerNorms emit bf16 where autocast emitted fp32 for the next matmul
+        to round."""
+        if node_name == "Code2Wav":
+            return NodePrecision(None, autocast=False)
+        if node_name == "vision_encoder":
+            # the rotary frequencies stay fp32, as the reference keeps them: in
+            # bf16 the far patches of a large image rotate by visibly wrong angles
+            return NodePrecision(torch.bfloat16, fp32_modules=(VISION_ROTARY_FREQS,), autocast=False)
+        return NodePrecision(torch.bfloat16, autocast=False)
+
     def get_submodule(
         self, node_name: str, device: str = "cpu", tp_group=None,
-        autocast_dtype: torch.dtype | None = None,
+        precision: NodePrecision = NodePrecision(None),
         moe_parallel: MoeParallelConfig | None = None,
     ) -> NodeSubmodule | None:
         if node_name in self._submodule_cache:
             return self._submodule_cache[node_name]
         submodule = self._create_submodule(
-            node_name, device, tp_group=tp_group, autocast_dtype=autocast_dtype,
-            moe_parallel=moe_parallel,
+            node_name, device, precision, tp_group=tp_group, moe_parallel=moe_parallel,
         )
         logger.info("Successfully loaded Qwen3-Omni submodule for %s", node_name)
         self._submodule_cache[node_name] = submodule
@@ -1352,30 +1330,23 @@ class Qwen3OmniModel(Model):
         return submodule
 
     def _create_submodule(
-        self, node_name: str, device: str, tp_group=None,
-        autocast_dtype: torch.dtype | None = None,
+        self, node_name: str, device: str, precision: NodePrecision, tp_group=None,
         moe_parallel: MoeParallelConfig | None = None,
     ) -> NodeSubmodule | None:
         if node_name == "Thinker":
-            return self._create_thinker_submodule(
-                device, tp_group=tp_group, autocast_dtype=autocast_dtype,
-                moe_parallel=moe_parallel,
-            )
+            return self._create_thinker_submodule(device, precision, tp_group=tp_group, moe_parallel=moe_parallel)
         elif node_name == "Talker":
-            return self._create_talker_submodule(
-                device, tp_group=tp_group, autocast_dtype=autocast_dtype,
-            )
+            return self._create_talker_submodule(device, precision, tp_group=tp_group)
         elif node_name == "Code2Wav":
             return self._create_code2wav_submodule(device)
         elif node_name == "audio_encoder":
-            return self._create_audio_encoder_submodule(device, autocast_dtype)
+            return self._create_audio_encoder_submodule(device, precision)
         elif node_name == "vision_encoder":
-            return self._create_vision_encoder_submodule(device, autocast_dtype)
+            return self._create_vision_encoder_submodule(device, precision)
         return None
 
     def _create_thinker_submodule(
-        self, device: str, tp_group=None,
-        autocast_dtype: torch.dtype | None = None,
+        self, device: str, precision: NodePrecision, tp_group=None,
         moe_parallel: MoeParallelConfig | None = None,
     ) -> NodeSubmodule:
         from mstar.model.loader.iterators import iter_safetensors_shards
@@ -1385,11 +1356,7 @@ class Qwen3OmniModel(Model):
             thinker_model = Qwen3OmniThinkerModel(
                 self.config, comm_group=tp_group, moe_parallel=moe_parallel,
             )
-        # Cast on meta (no allocation) so to_empty allocates directly in the
-        # target dtype instead of fp32-then-downcast.
-        if autocast_dtype is not None:
-            thinker_model = thinker_model.to(autocast_dtype)
-        thinker_model.to_empty(device=device)
+        thinker_model = materialize(thinker_model, precision, device, at="model")
 
         weights = iter_safetensors_shards(
             self.local_dir, device=device,
@@ -1400,15 +1367,17 @@ class Qwen3OmniModel(Model):
         weights = ((k.removeprefix(rules.prefix), v) for k, v in weights)
         rules.load(thinker_model, weights)
         thinker_model.eval()
-
+        if tp_group is not None and tp_group.world_size > 1:
+            # the layers' norms reduce their partial sums in one fused kernel;
+            # collective, and every rank builds the node here
+            tp_group.init_allreduce_fusion(
+                self.config.thinker_text.hidden_size, thinker_model.lm_head.weight.dtype,
+            )
 
         from mstar.model.qwen3_omni.submodules import ThinkerSubmodule
         return ThinkerSubmodule(thinker_model=thinker_model, config=self.config)
 
-    def _create_talker_submodule(
-        self, device: str, tp_group=None,
-        autocast_dtype: torch.dtype | None = None,
-    ) -> NodeSubmodule:
+    def _create_talker_submodule(self, device: str, precision: NodePrecision, tp_group=None) -> NodeSubmodule:
         from mstar.model.loader import load_hf_weights
         from mstar.model.loader.iterators import iter_safetensors_shards
         from mstar.model.qwen3_omni.components.talker import (
@@ -1424,11 +1393,7 @@ class Qwen3OmniModel(Model):
             # replication is cheaper than 150+ NCCL all-reduces per
             # decode step (5 layers x 15 unrolled iterations).
             talker_model = Qwen3OmniTalkerModel(self.config, comm_group=tp_group)
-        # Cast on meta (no allocation) so to_empty allocates directly in the
-        # target dtype instead of fp32-then-downcast.
-        if autocast_dtype is not None:
-            talker_model = talker_model.to(autocast_dtype)
-        talker_model.to_empty(device=device)
+        talker_model = materialize(talker_model, precision, device, at="model")
 
         # Talker and CodePredictor share the "talker." prefix. We stream
         # once and split: code_predictor keys go to the CodePredictor,
@@ -1476,11 +1441,7 @@ class Qwen3OmniModel(Model):
                 self.config.code_predictor, self.config.code_predictor.hidden_size, TalkerSubmodule.MAX_BATCH_SIZE,
                 embed_sum_dtype=torch.float32,
             )
-        # Cast on meta (no allocation) so to_empty allocates directly in the
-        # target dtype instead of fp32-then-downcast.
-        if autocast_dtype is not None:
-            code_predictor = code_predictor.to(autocast_dtype)
-        code_predictor.to_empty(device=device)
+        code_predictor = materialize(code_predictor, precision, device, at="code_predictor")
         load_hf_weights(
             code_predictor, iter(code_pred_weights),
             stacked_params=stacked,
@@ -1488,6 +1449,8 @@ class Qwen3OmniModel(Model):
         )
         code_predictor.consolidate_stacked_weights()
         code_predictor.eval()
+        # at load, so the engine's memory accounting counts it
+        code_predictor.depth.make(next(code_predictor.parameters()).dtype, device)
 
         talker_sub = TalkerSubmodule(
             talker_model=talker_model,
@@ -1528,27 +1491,21 @@ class Qwen3OmniModel(Model):
             config=self.config,
         )
 
-    def _create_audio_encoder_submodule(
-        self, device: str, autocast_dtype: torch.dtype | None,
-    ) -> NodeSubmodule:
+    def _create_audio_encoder_submodule(self, device: str, precision: NodePrecision) -> NodeSubmodule:
         """The AuT audio encoder (``thinker.audio_tower``)."""
         from mstar.model.components.aut_encoder import AuTEncoder
         from mstar.model.loader.iterators import iter_safetensors_shards
         from mstar.model.qwen3_omni.submodules import AudioEncoderSubmodule
 
         with torch.device("meta"):
-            encoder = AuTEncoder(self.config.audio_encoder, attn_key=AUDIO_ATTN)
-        if autocast_dtype is not None:
-            encoder = encoder.to(autocast_dtype)
-        encoder.to_empty(device=device)
+            encoder = AuTEncoder(self.config.audio_encoder, array=AUDIO_TOKENS)
+        encoder = materialize(encoder, precision, device, at="encoder")
         prefix = "thinker.audio_tower."
         weights = iter_safetensors_shards(self.local_dir, device=device, prefix=prefix)
         encoder.load_weights((k.removeprefix(prefix), v) for k, v in weights)
         return AudioEncoderSubmodule(encoder.eval(), self.config)
 
-    def _create_vision_encoder_submodule(
-        self, device: str, autocast_dtype: torch.dtype | None,
-    ) -> NodeSubmodule:
+    def _create_vision_encoder_submodule(self, device: str, precision: NodePrecision) -> NodeSubmodule:
         """The ViT (``thinker.visual``) with its deepstack mergers."""
         from mstar.model.loader import load_hf_weights
         from mstar.model.loader.iterators import iter_safetensors_shards
@@ -1558,9 +1515,9 @@ class Qwen3OmniModel(Model):
 
         # built on the device, not on meta: the rotary table is a computed buffer
         with torch.device(device):
-            tower = Qwen3OmniVisionTower(self.config.vision, attn_key=VISION_ATTN)
-        if autocast_dtype is not None:
-            tower = tower.to(autocast_dtype)
+            tower = Qwen3OmniVisionTower(self.config.vision, attn_key=VISION_ATTN, array=VISION_TOKENS)
+        # before the weights load, so the fp32 rotary table is never rounded
+        tower = apply_precision(tower, precision, at="model")
         prefix = "thinker.visual."
         weights = iter_safetensors_shards(self.local_dir, device=device, prefix=prefix)
         loaded = load_hf_weights(tower, ((k.removeprefix(prefix), v) for k, v in weights))

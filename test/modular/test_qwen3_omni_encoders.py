@@ -8,7 +8,9 @@ windows, frames and deepstack outputs, with no flash_attn anywhere.
 """
 from __future__ import annotations
 
+import math
 import sys
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -26,8 +28,18 @@ from transformers.models.qwen3_omni_moe.modeling_qwen3_omni_moe import (  # noqa
     Qwen3OmniMoeVisionEncoder,
 )
 
+from mstar.engine.precision import apply_precision  # noqa: E402
 from mstar.engine.resources import RaggedAttentionSpec  # noqa: E402
 from mstar.engine.resources.base import EngineResourceInfo, build_resource  # noqa: E402
+from mstar.engine.resources.step import StepContext  # noqa: E402
+from mstar.engine.state import Array, Attend, Block, KVEntry, Read  # noqa: E402
+from mstar.engine.state.adapters import (  # noqa: E402
+    StateSetup,
+    _resolve,
+    build_handle,
+    node_resources,
+    state_steps,
+)
 from mstar.model.components.aut_encoder import AuTEncoder, AuTEncoderConfig  # noqa: E402
 from mstar.model.components.aut_submodule import AuTEncoderSubmodule  # noqa: E402
 from mstar.model.components.block_loop_encoder import VISION_BLOCK_LOOP  # noqa: E402
@@ -35,11 +47,13 @@ from mstar.model.loader import load_hf_weights  # noqa: E402
 from mstar.model.qwen3_omni.components.vision import Qwen3OmniVisionTower  # noqa: E402
 from mstar.model.qwen3_omni.config import (  # noqa: E402
     AUDIO_ATTN,
+    AUDIO_TOKENS,
     VISION_ATTN,
+    VISION_TOKENS,
     Qwen3OmniModelConfig,
     VisionEncoderConfig,
 )
-from mstar.model.qwen3_omni.qwen3_omni_model import Qwen3OmniModel  # noqa: E402
+from mstar.model.qwen3_omni.qwen3_omni_model import VISION_GRID, Qwen3OmniModel  # noqa: E402
 from mstar.model.qwen3_omni.submodules import AudioEncoderSubmodule, VisionEncoderSubmodule  # noqa: E402
 from mstar.model.utils import check_loaded  # noqa: E402
 
@@ -80,13 +94,32 @@ class StandInRagged:
         return out
 
 
+def _bind(sub, name, read, ragged, heads, head_dim, layers) -> None:
+    """``sub`` on a real handle over ``ragged``, as the engine binds a node on the contract."""
+    array = Array(name, nodes={"encoder"}, layers=frozenset(range(layers)), max_len=0,
+                  entry=KVEntry(heads=heads, head_dim=head_dim),
+                  reads={read: Read(mask=Block(), op=Attend(q_heads=heads))})
+    sub.bind_node_state({name: build_handle(array, {read: ragged}, _resolve([array], StateSetup()))})
+
+
+@contextmanager
+def _opened(sub, step, rows):
+    """``step``'s handles open around a forward, as the engine opens them."""
+    expanded = state_steps(step, sub.state_handles)
+    expanded.set_ctx(StepContext(request_ids=list(rows), graph_walk="encode", slot=0, capture=False))
+    expanded.begin_calls()
+    yield
+    expanded.check_calls()
+    expanded.end_calls()
+
+
 def _engine_inputs(rids):
     # no capture runners and no lease: the eager path
     return SimpleNamespace(request_ids=list(rids), piecewise_runners={}, piecewise_leases={}, step=object())
 
 
-def _fwd(rid="r"):
-    return SimpleNamespace(request_id=rid)
+def _fwd(rid="r", grid=None):
+    return SimpleNamespace(request_id=rid, step_metadata={} if grid is None else {VISION_GRID: grid})
 
 
 @pytest.fixture(scope="module")
@@ -95,11 +128,12 @@ def audio_pair():
     hf = Qwen3OmniMoeAudioEncoder._from_config(
         Qwen3OmniMoeAudioEncoderConfig(**AUDIO), attn_implementation="sdpa",
     ).eval()
-    encoder = AuTEncoder(AuTEncoderConfig.from_hf(AUDIO), attn_key=AUDIO_ATTN)
+    encoder = AuTEncoder(AuTEncoderConfig.from_hf(AUDIO), array=AUDIO_TOKENS)
     encoder.load_weights(list(hf.state_dict().items()))
     sub = AudioEncoderSubmodule(encoder.eval(), Qwen3OmniModelConfig(audio_encoder=encoder.config))
     ragged = StandInRagged()
-    sub.bind_node_resources({AUDIO_ATTN: ragged})
+    config = encoder.config
+    _bind(sub, AUDIO_TOKENS, AUDIO_ATTN, ragged, config.encoder_attention_heads, config.head_dim, config.encoder_layers)
     return hf, sub, ragged
 
 
@@ -113,11 +147,11 @@ def vision_pair():
         for p in hf.parameters():
             p.copy_(torch.randn_like(p) * 0.1)
     config = VisionEncoderConfig.from_dict(VISION)
-    tower = Qwen3OmniVisionTower(config, attn_key=VISION_ATTN)
+    tower = Qwen3OmniVisionTower(config, attn_key=VISION_ATTN, array=VISION_TOKENS)
     check_loaded(tower, load_hf_weights(tower, hf.state_dict().items()), "tower")
     sub = VisionEncoderSubmodule(tower.eval(), Qwen3OmniModelConfig(vision=config))
     ragged = StandInRagged()
-    sub.bind_node_resources({VISION_ATTN: ragged})
+    _bind(sub, VISION_TOKENS, VISION_ATTN, ragged, config.num_heads, config.head_dim, config.depth)
     return hf, sub, ragged
 
 
@@ -128,7 +162,7 @@ def test_encoders_declare_ragged_attention():
     model.config = Qwen3OmniModelConfig(
         audio_encoder=AuTEncoderConfig.from_hf(AUDIO), vision=VisionEncoderConfig.from_dict(VISION),
     )
-    specs = {s.resource_key: s for s in model.get_node_resources()}
+    specs = {s.resource_key: s for s in node_resources(model)}
 
     audio, vision = specs[AUDIO_ATTN], specs[VISION_ATTN]
     assert isinstance(audio, RaggedAttentionSpec) and isinstance(vision, RaggedAttentionSpec)
@@ -156,9 +190,9 @@ def test_ragged_spec_builds_its_backend_without_flash_attn(monkeypatch):
     monkeypatch.setitem(sys.modules, "mstar.engine.resources.attn.ragged.flashinfer", fake)
     model = object.__new__(Qwen3OmniModel)
     model.config = Qwen3OmniModelConfig(vision=VisionEncoderConfig.from_dict(VISION))
-    spec = next(s for s in model.get_node_resources() if s.resource_key == VISION_ATTN)
+    spec = next(s for s in node_resources(model) if s.resource_key == VISION_ATTN)
 
-    res = build_resource(spec, EngineResourceInfo(device=torch.device("cpu"), kv_dtype=torch.bfloat16))
+    res = build_resource(spec, EngineResourceInfo(device=torch.device("cpu"), compute_dtype=torch.bfloat16))
 
     assert isinstance(res, FakeManager)
     assert built["dtype"] == torch.bfloat16 and built["config"].head_dim == 8
@@ -174,12 +208,13 @@ def test_audio_windows_match_hf(audio_pair):
     rows = [sub.prepare_inputs("prefill_audio", _fwd(), {"audio_features": [f]}) for f in feats]
     step = sub.declare_step("prefill_audio", ["a", "b", "c"], rows)
     window = sub.encoder.config
-    assert step.steps[AUDIO_ATTN].causal is False
+    assert set(step.state) == {AUDIO_TOKENS}
     assert [(s.request_id, s.span) for s in step.segments] == [
         (rid, w) for rid, r in zip("abc", rows, strict=True) for w in window.window_lengths(r.input_seq_len)
     ]
     ragged.plan(step)
-    with torch.no_grad():
+    ragged.calls = 0
+    with torch.no_grad(), _opened(sub, step, "abc"):
         out = sub.forward_batched("prefill_audio", _engine_inputs("abc"), **sub.preprocess("prefill_audio", None, rows))
         for rid, f in zip("abc", feats, strict=True):
             want = hf(f, feature_lens=torch.tensor([f.shape[1]])).last_hidden_state
@@ -205,29 +240,29 @@ class RegionRunner:
 
 @pytest.mark.parametrize("replayed", [False, True], ids=["eager", "replayed"])
 @pytest.mark.parametrize(
-    "grid", [[[1, 4, 6]], [[3, 4, 4]], [[1, 2, 2], [1, 4, 4]]], ids=["image", "video", "two_images"],
+    "grid", [[1, 4, 6], [3, 4, 4]], ids=["image", "video"],
 )
 def test_vision_frames_and_deepstack_match_hf(vision_pair, grid, replayed):
     """One segment per frame, and the merged embeddings and every deepstack
     feature match HF's encoder, with the block loop run eagerly or read off
     the captured region's outputs."""
     hf, sub, ragged = vision_pair
-    grid_thw = torch.tensor(grid)
+    t, h, w = grid
     patch_numel = 3 * VISION["temporal_patch_size"] * VISION["patch_size"] ** 2
-    pixels = torch.randn(int(grid_thw.prod(-1).sum()), patch_numel)
-    row = sub.prepare_inputs("prefill_vision", _fwd(), {"pixel_values": [pixels], "image_grid_thw": [grid_thw]})
+    pixels = torch.randn(t * h * w, patch_numel)
+    row = sub.prepare_inputs("prefill_vision", _fwd(grid=grid), {"pixel_values": [pixels]})
     assert row.input_seq_len == pixels.shape[0]
     step = sub.declare_step("prefill_vision", ["v"], [row])
-    assert [s.span for s in step.segments] == [h * w for t, h, w in grid for _ in range(t)]
-    assert step.steps[VISION_ATTN].causal is False
+    assert [s.span for s in step.segments] == [h * w] * t
+    assert set(step.state) == {VISION_TOKENS}
     ragged.plan(step)
-    with torch.no_grad():
+    with torch.no_grad(), _opened(sub, step, "v"):
         engine_inputs, runner = _engine_inputs("v"), RegionRunner(sub)
         engine_inputs.piecewise_runners = {VISION_BLOCK_LOOP: runner}
         if replayed:
             engine_inputs.piecewise_leases = {VISION_BLOCK_LOOP: object()}
         out = sub.forward("prefill_vision", engine_inputs, **sub.preprocess("prefill_vision", None, [row]))
-        want = hf(pixels, grid_thw=grid_thw)
+        want = hf(pixels, grid_thw=torch.tensor([grid]))
     # one replay of the request's frames when leased, none otherwise
     assert [(c["request_ids"], c["seq_lens"]) for c in runner.calls] == (
         [(["v"], [s.span for s in step.segments])] if replayed else []
@@ -238,6 +273,14 @@ def test_vision_frames_and_deepstack_match_hf(vision_pair, grid, replayed):
         torch.testing.assert_close(got, ref, atol=1e-4, rtol=1e-4)
 
 
+def test_a_vision_row_refuses_pixels_its_grid_does_not_count(vision_pair):
+    _, sub, _ = vision_pair
+    patch_numel = 3 * VISION["temporal_patch_size"] * VISION["patch_size"] ** 2
+    assert sub.grids(_fwd(grid=[1, 4, 6])) == [(1, 4, 6)]
+    with pytest.raises(AssertionError, match="patches of pixels"):
+        sub.prepare_inputs("prefill_vision", _fwd(grid=[1, 4, 6]), {"pixel_values": [torch.randn(20, patch_numel)]})
+
+
 def test_two_requests_in_one_vision_step_each_get_their_rows(vision_pair):
     """Packed in one step, each request gets its own slice of the embeddings
     and of every deepstack feature. Qwen3-Omni serves one request a step; this
@@ -245,18 +288,19 @@ def test_two_requests_in_one_vision_step_each_get_their_rows(vision_pair):
     tower with deepstack adds."""
     hf, sub, ragged = vision_pair
     patch_numel = 3 * VISION["temporal_patch_size"] * VISION["patch_size"] ** 2
-    grids = [torch.tensor([[1, 4, 6]]), torch.tensor([[1, 2, 2], [1, 4, 4]])]
-    pixels = [torch.randn(int(g.prod(-1).sum()), patch_numel) for g in grids]
+    grids = [[1, 4, 6], [3, 4, 4]]
+    pixels = [torch.randn(math.prod(g), patch_numel) for g in grids]
     rows = [
-        sub.prepare_inputs("prefill_vision", _fwd(), {"pixel_values": [p], "image_grid_thw": [g]})
+        sub.prepare_inputs("prefill_vision", _fwd(grid=g), {"pixel_values": [p]})
         for p, g in zip(pixels, grids, strict=True)
     ]
-    ragged.plan(sub.declare_step("prefill_vision", ["a", "b"], rows))
-    with torch.no_grad():
+    step = sub.declare_step("prefill_vision", ["a", "b"], rows)
+    ragged.plan(step)
+    with torch.no_grad(), _opened(sub, step, "ab"):
         packed = sub.preprocess("prefill_vision", None, rows)
         out = sub.forward_batched("prefill_vision", _engine_inputs("ab"), **packed)
         for rid, p, g in zip("ab", pixels, grids, strict=True):
-            want = hf(p, grid_thw=g)
+            want = hf(p, grid_thw=torch.tensor([g]))
             torch.testing.assert_close(out[rid]["vision_embeds"][0], want.pooler_output, atol=1e-4, rtol=1e-4)
             for got, ref in zip(out[rid]["deepstack"], want.deepstack_features, strict=True):
                 torch.testing.assert_close(got, ref, atol=1e-4, rtol=1e-4)
@@ -274,10 +318,12 @@ def test_vision_capture_refuses_more_frames_than_a_replay_plans(vision_pair):
     assert not sub._fits_capture(rows[1:])
 
 
-def test_rotary_table_stays_fp32_through_a_cast():
-    tower = Qwen3OmniVisionTower(VisionEncoderConfig.from_dict(VISION), attn_key=VISION_ATTN)
+def test_rotary_table_stays_fp32_under_the_node_precision():
+    config = VisionEncoderConfig.from_dict(VISION)
+    tower = Qwen3OmniVisionTower(config, attn_key=VISION_ATTN, array=VISION_TOKENS)
     want = tower.rotary_pos_emb.inv_freq.clone()
-    tower = tower.to(torch.bfloat16)
+    sub = VisionEncoderSubmodule(tower, Qwen3OmniModelConfig(vision=config))
+    apply_precision(sub, object.__new__(Qwen3OmniModel).get_node_precision("vision_encoder"))
     assert tower.patch_embed.proj.weight.dtype == torch.bfloat16
     assert tower.rotary_pos_emb.inv_freq.dtype == torch.float32
     assert torch.equal(tower.rotary_pos_emb.inv_freq, want)
@@ -286,5 +332,5 @@ def test_rotary_table_stays_fp32_through_a_cast():
 def test_tower_parameters_are_the_checkpoints():
     """Names line up with ``thinker.visual.*``, so the checkpoint loads by name."""
     hf = Qwen3OmniMoeVisionEncoder._from_config(Qwen3OmniMoeVisionEncoderConfig(**VISION), attn_implementation="sdpa")
-    tower = Qwen3OmniVisionTower(VisionEncoderConfig.from_dict(VISION), attn_key=VISION_ATTN)
+    tower = Qwen3OmniVisionTower(VisionEncoderConfig.from_dict(VISION), attn_key=VISION_ATTN, array=VISION_TOKENS)
     assert dict(tower.named_parameters()).keys() == dict(hf.named_parameters()).keys()

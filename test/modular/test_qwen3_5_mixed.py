@@ -14,8 +14,16 @@ from mstar.model.qwen3_5.submodules import LLMSubmodule
 from mstar.model.submodule_base import ARNodeInputs
 
 
+def _without_config() -> Qwen3_5DenseModel:
+    """The model built without its config, which its state declaration needs: it says instead that its LLM verifies
+    no drafts (`MultimodalDecoderModel.verify_draft_tokens`)."""
+    model = object.__new__(Qwen3_5DenseModel)
+    model.verify_draft_tokens = 0
+    return model
+
+
 def test_text_prefill_and_decode_share_the_mixed_walk():
-    assert Qwen3_5DenseModel.get_combined_graph_walks(object.__new__(Qwen3_5DenseModel)) == {
+    assert Qwen3_5DenseModel.get_combined_graph_walks(_without_config()) == {
         "LLM": {MIXED: {"prefill_text", "decode"}},
     }
 
@@ -30,7 +38,7 @@ def test_a_mixed_step_tracks_only_its_prefill_rows_prompt_tokens():
 
     step = llm.declare_step(MIXED, [0, 1], rows)
 
-    tracked = step.steps[SAMPLER].prefill_tracked_tokens
+    tracked = step.state[SAMPLER].prompt_tokens
     assert list(tracked) == [1] and tracked[1] is prompt
 
 
@@ -75,7 +83,7 @@ def test_text_and_decode_rows_report_their_length(walk, inputs, length):
 
 
 def test_text_prefill_chunks_under_a_budget_that_fits_the_captures():
-    model = Qwen3_5DenseModel.__new__(Qwen3_5DenseModel)
+    model = _without_config()
     model.config = SimpleNamespace(max_position_embeddings=4096)
     model.vision_config = None
     policies = model.chunking_policy_of()

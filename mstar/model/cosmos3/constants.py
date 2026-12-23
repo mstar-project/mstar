@@ -1,5 +1,7 @@
 """Graph-walk names shared by the Cosmos3 model graph and its submodules."""
 
+from mstar.model import keys
+
 # Video-to-video conditioning defaults (reference pipeline recipe): the request
 # pins these clean latent frames from the conditioning video, keeps the
 # first/last frames of a longer input, and denoises with the V2V flow shift.
@@ -45,3 +47,11 @@ ACTION_VIDEO_GEN_WALK = "action_video_gen"
 REASONER_PREFILL_WALK = "prefill_text"
 REASONER_PREFILL_VISION_WALK = "prefill_vision"
 REASONER_DECODE_WALK = "decode"
+
+# The DiT's KV array, which the reasoner shares, and the sequence shard over its nodes
+KV_CACHE = "kv"
+SEQ_SHARD = "seq_shard"
+# the reasoner's vision tower's within-frame K/V, which no step keeps
+VISION_TOKENS = keys.VISION_TOKENS
+# each guidance branch's prompt length, which a generation request's step metadata carries for its statics
+PROMPT_LENGTHS = "prompt_lengths"

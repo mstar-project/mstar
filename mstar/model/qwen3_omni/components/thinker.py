@@ -29,6 +29,7 @@ import torch
 from torch import nn
 
 from mstar.distributed.communication import CommGroup
+from mstar.engine.state import gather, scatter
 from mstar.model.components import (
     MoeParallelConfig,
     MoeParallelMixin,
@@ -36,10 +37,11 @@ from mstar.model.components import (
     TopKRouter,
     instantiate_moe_block,
 )
+from mstar.model.components.decoder_layer import no_cursor
 from mstar.model.components.distributed import ParallelGatedMLP
 from mstar.model.loader.base import CheckpointRules, StackedParamRule
 from mstar.model.qwen3_omni.components.attention import Qwen3OmniAttention
-from mstar.model.qwen3_omni.config import THINKER_ATTN, THINKER_KV, THINKER_POS, Qwen3OmniModelConfig
+from mstar.model.qwen3_omni.config import THINKER_ATTN, THINKER_KV, THINKER_POS, THINKER_SHARD, Qwen3OmniModelConfig
 
 
 def thinker_remap(name: str) -> str | None:
@@ -121,6 +123,7 @@ class Qwen3OmniThinkerLayer(nn.Module):
             comm_group=comm_group,
             attn_key=THINKER_ATTN,
             kv_key=THINKER_KV,
+            layer=layer_idx,
             pos_key=THINKER_POS
         )
 
@@ -157,6 +160,17 @@ class Qwen3OmniThinkerLayer(nn.Module):
                 activation="silu",
                 comm_group=comm_group,
             )
+        # Under TP, attention and the MLP return partial sums, which the next norm
+        # all-reduces in its fused add + RMSNorm.
+        self.norm_group = comm_group if comm_group is not None and comm_group.world_size > 1 else None
+        if self.norm_group is not None:
+            self.self_attn.o_proj.reduce_results = False
+            if use_moe:
+                # EP's experts must sum over the group the norm reduces over
+                assert self.mlp.comm_group is comm_group
+                self.mlp.reduce_results = False
+            else:
+                self.mlp.down_proj.reduce_results = False
 
     def forward(
         self,
@@ -166,27 +180,28 @@ class Qwen3OmniThinkerLayer(nn.Module):
         mrope_section: Optional[list[int]] = None,
         token_valid: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """One layer with its residual adds deferred into the next norm (FlashInfer's
-        fused add + RMSNorm, in place).
+        """The layer after its input norm, with its residual adds deferred into the
+        next norm (FlashInfer's fused add + RMSNorm, in place).
 
         Args:
-            hidden_states: [tokens, hidden_size], the previous layer's MLP output,
-                or the layer input when ``residual`` is None.
-            residual: [tokens, hidden_size], the residual stream before that output.
+            hidden_states: [tokens, hidden_size], the input norm's output.
+            residual: [tokens, hidden_size], the residual stream entering the layer.
             cos_sin_3d: (cos, sin) for 3D MRoPE, each [tokens, head_dim].
             mrope_section: section sizes for interleaved 3D MRoPE.
             token_valid: [tokens] bool; False rows are padding the MoE skips.
 
         Returns:
-            (this layer's MLP output, the residual stream before it)
+            (this layer's MLP output, the residual stream before it); under TP the
+            output is this rank's partial sum
         """
-        hidden_states, residual = self.input_layernorm.forward_residual(hidden_states, residual)
         hidden_states = self.self_attn(
             hidden_states,
             cos_sin_3d=cos_sin_3d,
             mrope_section=mrope_section,
         )
-        hidden_states, residual = self.post_attention_layernorm.forward_residual(hidden_states, residual)
+        hidden_states, residual = self.post_attention_layernorm.forward_residual(
+            hidden_states, residual, self.norm_group,
+        )
         if token_valid is not None and self.is_moe:
             return self.mlp(hidden_states, token_valid=token_valid), residual
         return self.mlp(hidden_states), residual
@@ -207,6 +222,7 @@ class Qwen3OmniThinkerTextModel(nn.Module):
             for i in range(tc.num_hidden_layers)
         ])
         self.norm = RMSNorm(tc.hidden_size, eps=tc.rms_norm_eps)
+        self.norm_group = self.layers[0].norm_group if len(self.layers) else None
 
 
 class Qwen3OmniThinkerModel(MoeParallelMixin, nn.Module):
@@ -242,6 +258,12 @@ class Qwen3OmniThinkerModel(MoeParallelMixin, nn.Module):
         self.lm_head = nn.Linear(tc.hidden_size, tc.vocab_size, bias=False)
 
         self.init_moe_parallel(moe_parallel)
+        # the node's sequence shard, which brackets the layer stack (`bind_state`)
+        self.shard = None
+
+    def bind_state(self, handles) -> None:
+        """The node's sequence shard, where the model declares one. See ``NodeSubmodule.bind_node_state``."""
+        self.shard = handles.get(THINKER_SHARD)
 
     def checkpoint_rules(self) -> CheckpointRules:
         """How the full model's checkpoint (``thinker.*``) lands here, and where LoRA
@@ -265,7 +287,6 @@ class Qwen3OmniThinkerModel(MoeParallelMixin, nn.Module):
         cos_sin_3d: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         mrope_section: Optional[list[int]] = None,
         deepstack_visual_embeds: list[torch.Tensor] | None = None,
-        label: str = "main",
         num_valid_tokens: torch.Tensor | None = None,
         keep_states: bool = True,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
@@ -278,10 +299,6 @@ class Qwen3OmniThinkerModel(MoeParallelMixin, nn.Module):
                 e.g. [24, 20, 20].
             num_valid_tokens: ``(1,)`` real token count; rows past it are
                 CUDA-graph padding. Used only under ``mask_padding``.
-            label: the plan key every layer runs against. The stream's
-                stored length and position counter advance when the runner
-                commits the declared step (vision prefill declares its
-                MRoPE 3D-grid span there).
             keep_states: False skips the two states below, which only the
                 Talker reads.
 
@@ -297,16 +314,33 @@ class Qwen3OmniThinkerModel(MoeParallelMixin, nn.Module):
         hidden_states = input_embeds.clone()
         layer_0_embed = input_embeds if keep_states else None
         layer_n_hidden = None
+        # over the whole step: its padding rows are its last
         token_valid = self.moe_token_valid(hidden_states, num_valid_tokens)
+        shard = self.shard
+        if shard is not None:
+            # A step split over the SP ranks runs the stack on this rank's range of its
+            # tokens; attention exchanges what it needs. Identity on a copied step.
+            cos, sin = cos_sin_3d if cos_sin_3d is not None else (None, None)
+            hidden_states, cos, sin, token_valid, *deepstack = scatter(
+                shard, hidden_states, cos, sin, token_valid, *(deepstack_visual_embeds or ()),
+            )
+            cos_sin_3d = None if cos is None else (cos, sin)
+            deepstack_visual_embeds = deepstack or None
 
-        # The label and layer index are cursors on the shared resources: bind
-        # the label once, advance the index per layer. Passing them as
-        # arguments instead would make inductor specialize on the int.
-        self.model.layers[0].self_attn.attend.bind_step(label)
+        # The Talker takes transformers' hidden_states[accept_hidden_layer]: index 0 is
+        # the embeds, so index k is the stream entering layer k
+        accept = self.accept_hidden_layer if keep_states else -1
+        group = self.model.norm_group
         residual = None
         for layer_idx, decoder_layer in enumerate(self.model.layers):
-            decoder_layer.self_attn.attend.set_layer_idx(layer_idx)
-            # a layer's output is ``residual + hidden_states``
+            no_cursor(layer_idx, decoder_layer.self_attn)
+            # a layer's output is ``residual + hidden_states``, reduced over ``group``
+            hidden_states, residual = decoder_layer.input_layernorm.forward_residual(
+                hidden_states, residual, group,
+            )
+            if layer_idx == accept:
+                # later norms update the stream in place
+                layer_n_hidden = residual.clone()
             hidden_states, residual = decoder_layer(
                 hidden_states,
                 residual,
@@ -315,19 +349,19 @@ class Qwen3OmniThinkerModel(MoeParallelMixin, nn.Module):
                 token_valid=token_valid,
             )
 
-            # add visual features to the hidden states of first several layers
+            # add visual features to the stream leaving the first several layers
             if deepstack_visual_embeds is not None and layer_idx in range(len(deepstack_visual_embeds)):
-                hidden_states = self._deepstack_process(
-                    hidden_states,
+                residual = self._deepstack_process(
+                    residual,
                     deepstack_visual_embeds[layer_idx],
                 )
 
-            # The Talker takes transformers' hidden_states[accept_hidden_layer]: index 0 is
-            # the embeds, so index k is the stream leaving layer k - 1
-            if keep_states and layer_idx == self.accept_hidden_layer - 1:
-                layer_n_hidden = residual + hidden_states
-
         # Final layer norm
-        hidden_states, _ = self.model.norm.forward_residual(hidden_states, residual)
+        hidden_states, residual = self.model.norm.forward_residual(hidden_states, residual, group)
+        if accept == self.num_layers:
+            layer_n_hidden = residual
+        if shard is not None:
+            # the head, sampling and the Talker's states read every token
+            hidden_states, layer_n_hidden = gather(shard, hidden_states, layer_n_hidden)
 
         return hidden_states, layer_0_embed, layer_n_hidden

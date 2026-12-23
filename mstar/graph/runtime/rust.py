@@ -15,7 +15,7 @@ Rust never sees a tensor. It holds a share of the same ``TensorBookkeeping``
 Python gave ``TensorStore``, so descriptors and refcounts stay in one place.
 
 Build: ``maturin develop --release -m rust/Cargo.toml`` (see
-``docs/installation.rst``).
+``docs/mintlify/installation.mdx#rust``).
 """
 from __future__ import annotations
 
@@ -194,7 +194,6 @@ def sharding_args(config: ShardingConfig) -> dict:
         ],
         "shard_dim": list(config.shard_dim.items()),
         "tp_enabled_nodes": sorted(config.tp_enabled_nodes),
-        "sp_enabled_nodes": sorted(config.sp_enabled_nodes),
     }
 
 
@@ -222,6 +221,14 @@ def _column(t: torch.Tensor | None) -> tuple[int, int, int, str]:
     if t is None:
         return 0, 0, 0, ""
     return t.data_ptr(), t.shape[0], t.stride(0), _dtype_name(t.dtype)
+
+
+def _withheld_columns(withheld: Mapping[str, list[int]] | None) -> dict[str, list]:
+    """``RouteInput.withheld`` as Rust takes it: a signal column and a rid
+    list per signal, nothing when there is none."""
+    if not withheld:
+        return {}
+    return {"withheld_signals": list(withheld), "withheld_rids": [list(r) for r in withheld.values()]}
 
 
 class RustGraphRuntime(GraphRuntime):
@@ -302,13 +309,20 @@ class RustGraphRuntime(GraphRuntime):
 
     supports_inline_emit = True
 
+    def set_inline_streams(self, keys: frozenset[tuple[str, str]]) -> None:
+        self._rust.set_inline_streams(sorted(keys))
+
     # --------- Bookkeeping ----------
+
+    # the parallel nodes outside `tp_async_nodes`, which `schedules_tp_serially` reports
+    _tp_serial: frozenset[str] = frozenset()
 
     def set_node_metadata(
         self, parallel_nodes: set[str],
         parallel_leader_nodes: set[str],
         tp_async_nodes: set[str],
     ):
+        self._tp_serial = frozenset(parallel_nodes) - frozenset(tp_async_nodes)
         self._rust.set_node_metadata(
             sorted(parallel_nodes), sorted(parallel_leader_nodes),
             sorted(tp_async_nodes),
@@ -384,8 +398,17 @@ class RustGraphRuntime(GraphRuntime):
     def get_worker_graph_id_for_node(self, node: str, graph_walk: str) -> int:
         return self._rust.get_worker_graph_id_for_node(node, graph_walk)
 
+    # the nodes `hold_synchronous` took out of async scheduling, which the compiled graphs still opt in
+    _synchronous: frozenset[str] = frozenset()
+
     def is_async_schedulable(self, node_name: str, graph_walk: str) -> bool:
-        return self._rust.is_async_schedulable(node_name, graph_walk)
+        return node_name not in self._synchronous and self._rust.is_async_schedulable(node_name, graph_walk)
+
+    def hold_synchronous(self, node_name: str) -> None:
+        self._synchronous |= {node_name}
+
+    def schedules_tp_serially(self, node_name: str) -> bool:
+        return node_name in self._tp_serial
 
     def get_output_signals(self, node_name: str, graph_walk: str) -> list[str]:
         return self._rust.get_output_signals(node_name, graph_walk)
@@ -543,6 +566,8 @@ class RustGraphRuntime(GraphRuntime):
         walk_counts: list[int] | None = None,
         loop_strides: list[int] | None = None,
     ) -> list[SpeculationOutput]:
+        if node_name in self._synchronous:
+            return []
         return [
             SpeculationOutput(
                 node_name=n, graph_walk=w,
@@ -552,6 +577,8 @@ class RustGraphRuntime(GraphRuntime):
             for n, w, new_iter, loop_name, signals in self._rust.speculate_node(
                 node_name, graph_walks, rids, walk_counts, loop_strides,
             )
+            # a held destination opts out too, as the compiled graphs' own flag does
+            if n not in self._synchronous
         ]
 
     def get_spec_target(
@@ -656,12 +683,13 @@ class RustGraphRuntime(GraphRuntime):
             "rids": list(input.wg_ids.keys),
             "tensors": list(input.tensors),
             "num_tensors": list(input.num_tensors),
-            "inline_signal": input.inline_signal,
+            "inline_signals": list(input.inline_signals),
             "inline_values": list(input.inline_values),
             "logprobs": list(input.logprobs),
             "walks": input.walks,
             "rid_walk_idx": input.rid_walk_idx,
             "loop_strides": input.loop_strides,
+            **_withheld_columns(input.withheld),
         })
         return self._route_output(out)
 
@@ -683,6 +711,15 @@ class RustGraphRuntime(GraphRuntime):
                     strict=True,
                 )
             },
+            local_stream_values_by_signal={
+                name: ParallelList(rids, values)
+                for name, rids, values in zip(
+                    out.local_stream_value_signals,
+                    out.local_stream_value_rids,
+                    out.local_stream_values,
+                    strict=True,
+                )
+            },
             rids_needing_request_info=frozenset(out.rids_needing_request_info),
             freed_inputs=FreedTensors(
                 out.freed_input_uuids, out.freed_input_registered,
@@ -698,6 +735,9 @@ class RustGraphRuntime(GraphRuntime):
             [p.reads_token for p in policies.values()],
             [sorted(p.eos_tokens) for p in policies.values()],
         )
+
+    def loop_room(self, node_name: str, graph_walk: str, loop_name: str, rids: list[int], stride: int) -> int:
+        return self._rust.loop_room(node_name, graph_walk, loop_name, rids, stride)
 
     def register_stop_limits(self, rid: int, info: CurrentForwardPassInfo) -> None:
         cap = (1 << 32) - 1  # also "no limit": a loop count never reaches it
@@ -748,25 +788,28 @@ class RustGraphRuntime(GraphRuntime):
             runtime_stops=request.runtime_stops,
             token_ptr=ptr, token_rows=rows, token_stride=stride, token_dtype=dtype,
             row_rids=list(request.row_rids),
-            inline_signal=None if inline is None else inline.signal,
+            inline_signals=[] if inline is None else list(inline.signals),
             inline_ptr=iptr, inline_rows=irows, inline_stride=istride, inline_dtype=idtype,
             partition_done=list(request.partition_done), python_send=request.python_send,
-            loop_strides=request.loop_strides,
+            loop_strides=request.loop_strides, token_width=request.token_width,
+            **_withheld_columns(request.withheld),
         )
         return self._postprocess_step(out)
 
     def resume_postprocess(
         self, stops: Mapping[int, set[str]] | None = None, dropped: Iterable[int] = (),
         stored: RouteTensors | None = None, send: SendInput | None = None,
+        withheld: Mapping[str, list[int]] | None = None,
     ) -> PostprocessStep:
         if stops is not None:
             out = self._rust.resume_postprocess_stops(
                 list(stops), [sorted(v) for v in stops.values()], list(dropped),
+                **_withheld_columns(withheld),
             )
         elif stored is not None:
             out = self._rust.resume_postprocess_store(
                 tensors=list(stored.tensors), num_tensors=list(stored.num_tensors),
-                inline_signal=stored.inline_signal, inline_values=list(stored.inline_values),
+                inline_signals=list(stored.inline_signals), inline_values=list(stored.inline_values),
                 logprobs=list(stored.logprobs),
             )
         elif send is not None:

@@ -10,11 +10,15 @@ shapes the runtime and conductor can't account for: a self-triggered consumer
 and a consumer walk across worker graphs, unless its consumers are gated and
 its worker graphs share workers. The sweep at the bottom builds every shipped config
 through ``Conductor.__init__`` (workers and sockets stubbed, no weights) so
-none of them trips the new checks.
+none of them trips the new checks, and checks that each config's KV pools
+hold its cap at full length.
 """
 import importlib.util
+import json
+import logging
 import sys
 import types
+import urllib.error
 from pathlib import Path
 
 import pytest
@@ -41,18 +45,18 @@ from mstar.streaming.chunk_policy import FixedChunkPolicy
 from mstar.streaming.topology import Connection, PartitionTopology, StreamingGraphEdge
 from mstar.testing_utils.model import StubModel
 from mstar.utils.containers import ParallelList
-from mstar.validation import validate_deployment
+from mstar.validation import DeploymentError, validate_deployment
+from mstar.validation.placement import instance_state_placement_problems
 
 ROOT = Path(__file__).resolve().parents[2]
 
 
 class _ToyModel(StubModel):
-    def __init__(self, walks, partitions=None, topology=None, tp_enabled_nodes=(), sp_enabled_nodes=()):
+    def __init__(self, walks, partitions=None, topology=None, tp_enabled_nodes=()):
         self._walks = walks
         self._partitions = partitions
         self._topology = topology
         self._tp_enabled_nodes = set(tp_enabled_nodes)
-        self._sp_enabled_nodes = set(sp_enabled_nodes)
 
     def get_graph_walk_graphs(self):
         return self._walks()
@@ -64,8 +68,7 @@ class _ToyModel(StubModel):
         return self._topology() if self._topology else super().get_partition_topology()
 
     def get_default_sharding_config(self):
-        return ShardingConfig(groups=[], tp_enabled_nodes=self._tp_enabled_nodes, shard_dim={},
-                              sp_enabled_nodes=self._sp_enabled_nodes)
+        return ShardingConfig(groups=[], tp_enabled_nodes=self._tp_enabled_nodes, shard_dim={})
 
 
 def _config(tmp_path, node_groups) -> str:
@@ -659,6 +662,19 @@ def _command_a_plus(name, model_kwargs, tmp_path, monkeypatch):
     return _constructed(name, model_kwargs, checkpoint_dir=str(tmp_path), max_seq_len=64)
 
 
+def _deepseek_ocr(name, model_kwargs, tmp_path, monkeypatch):
+    # the checkpoint's config.json as the package's tests ship it, and a stand-in
+    # for its tokenizer; nothing is downloaded
+    import transformers
+
+    fixture = ROOT / "mstar/model/deepseek_ocr/tests/fixtures/config.json"
+    (tmp_path / "config.json").write_text(fixture.read_text())
+    tokenizer = types.SimpleNamespace(eos_token_id=1, convert_tokens_to_ids=lambda token: 128815)
+    monkeypatch.setattr(transformers.PreTrainedTokenizerFast, "from_pretrained",
+                        classmethod(lambda cls, path: tokenizer))
+    return _constructed(name, model_kwargs, model_path_hf=str(tmp_path))
+
+
 def _cosyvoice3(name, model_kwargs, tmp_path, monkeypatch):
     from mstar.model.cosyvoice3.config import CosyVoice3Config
     from mstar.model.cosyvoice3.cosyvoice3_model import CosyVoice3Model
@@ -714,12 +730,15 @@ def _kokoro(name, model_kwargs, tmp_path, monkeypatch):
 
 def _minicpm_o(name, model_kwargs, tmp_path, monkeypatch):
     from mstar.model.components.qwen3_lm import Qwen3LMConfig
+    from mstar.model.minicpm_o.components.tts import TTSConfig
     from mstar.model.minicpm_o.config import AudioConfig, MiniCPMOConfig, ResamplerConfig, VisionConfig
     from mstar.model.minicpm_o.minicpm_o_model import MiniCPMOModel
     config = MiniCPMOConfig(
         llm=Qwen3LMConfig(), vision=VisionConfig(), resampler=ResamplerConfig(), audio=AudioConfig(),
     )
-    return _bare(MiniCPMOModel, max_seq_len=64, config=config)
+    # the bundled voice's length, read from the checkpoint's clip in a real boot
+    voice = (6.016, 6.016)
+    return _bare(MiniCPMOModel, max_seq_len=64, config=config, tts_config=TTSConfig(), _voice_seconds=lambda: voice)
 
 
 def _orpheus(name, model_kwargs, tmp_path, monkeypatch):
@@ -741,11 +760,39 @@ def _minimax_h3(name, model_kwargs, tmp_path, monkeypatch):
     return model
 
 
+def _phi4mm(name, model_kwargs, tmp_path, monkeypatch):
+    """Phi-4-mini's head and rotary geometry with two layers: the resource rules read
+    the layer and head counts and the rotary width, not the other sizes."""
+    from mstar.model.multimodal_decoder import MediaIntake
+    from mstar.model.phi4mm.audio import audio_encoder
+    from mstar.model.phi4mm.components.audio import Phi4MMAudioConfig
+    from mstar.model.phi4mm.components.vision import Phi4MMVisionConfig
+    from mstar.model.phi4mm.config import AUDIO_PAD_ID, IMAGE_PAD_ID, Phi4MMConfig
+    from mstar.model.phi4mm.phi4mm_model import Phi4MMModel
+    from mstar.model.phi4mm.vision import vision_media_encoder
+    config = Phi4MMConfig.from_hf({
+        "hidden_size": 3072, "intermediate_size": 8192, "num_hidden_layers": 2,
+        "num_attention_heads": 24, "num_key_value_heads": 8, "vocab_size": 1024,
+        "rms_norm_eps": 1e-5, "rope_theta": 10000.0, "partial_rotary_factor": 0.75,
+        "max_position_embeddings": 131072, "original_max_position_embeddings": 4096,
+        "rope_scaling": {"type": "longrope", "short_factor": [1.0] * 48, "long_factor": [1.0] * 48},
+        "tie_word_embeddings": True,
+    })
+    media = (
+        MediaIntake("image", vision_media_encoder(), IMAGE_PAD_ID, None),
+        MediaIntake("audio", audio_encoder(), AUDIO_PAD_ID, None),
+    )
+    return _bare(Phi4MMModel, config=config, vision_config=Phi4MMVisionConfig(),
+                 audio_config=Phi4MMAudioConfig(), media=media, local_dir="/nonexistent")
+
+
 def _qwen3_5(name, model_kwargs, tmp_path, monkeypatch):
     """Small text-only shapes: the resource rules read the layer and head
-    counts, not their sizes."""
+    counts, not their sizes. A config that drafts with the MTP layer gets a
+    text-only model, as `__init__` builds one."""
     from mstar.model.multimodal import vision_encoder
     from mstar.model.multimodal_decoder import MediaIntake
+    from mstar.model.qwen3_5.components.mtp import mtp_draft_tokens
     from mstar.model.qwen3_5.config import FULL_ATTENTION, LINEAR_ATTENTION, Qwen3_5Config
     from mstar.model.qwen3_5.qwen3_5_model import Qwen3_5DenseModel
     config = Qwen3_5Config(
@@ -754,11 +801,12 @@ def _qwen3_5(name, model_kwargs, tmp_path, monkeypatch):
         num_attention_heads=8, num_key_value_heads=2, head_dim=128,
         linear_num_key_heads=4, linear_num_value_heads=8, linear_key_head_dim=128,
         linear_value_head_dim=128, linear_conv_kernel_dim=4,
-        vocab_size=1024, rms_norm_eps=1e-6, max_position_embeddings=262144,
+        vocab_size=1024, rms_norm_eps=1e-6, max_position_embeddings=262144, mtp_num_hidden_layers=1,
     )
+    k = config.mtp_num_draft_tokens = mtp_draft_tokens(config, model_kwargs.get("mtp_num_draft_tokens", 0))
     return _bare(
-        Qwen3_5DenseModel, config=config, vision_config=None,
-        media=(MediaIntake("image", vision_encoder(), 0, None),),
+        Qwen3_5DenseModel, config=config, vision_config=None, mtp_k=k,
+        media=() if k else (MediaIntake("image", vision_encoder(), 0, None),),
     )
 
 
@@ -799,6 +847,27 @@ def _muse_glimmer(name, model_kwargs, tmp_path, monkeypatch):
     )
 
 
+# Inkling-2-Mini's text_config, as much of it as `Inkling2Config.from_hf` reads
+_INKLING2_TEXT = {
+    "hidden_size": 2304, "num_hidden_layers": 24, "num_attention_heads": 24, "num_key_value_heads": 8,
+    "head_dim": 128, "vocab_size": 201024, "unpadded_vocab_size": 200058, "sliding_window_size": 1024,
+    "local_layer_ids": [0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 18, 19, 20, 21, 22], "d_rel": 16,
+    "rel_extent": 1024, "log_scaling_n_floor": 8192, "log_scaling_alpha": 0.1,
+    "qk_l2_clip_threshold": 22.627416997969522, "rel_l2_clip_threshold": 8.0, "rms_norm_eps": 1e-06,
+    "n_layers_per_attn_res_block": 6, "n_routed_experts": 128, "num_experts_per_tok": 8, "intermediate_size": 1152,
+    "route_scale": 8.0, "mlp_gate_softcap": 4.0, "mlp_up_softcap": 25.0, "final_logit_softcapping": 30.0,
+    "sconv_kernel_size": 4, "model_max_length": 1048576,
+    "loop_config": {"core_start": 6, "core_end": 18, "num_passes": 3, "gate_rank": 64},
+}
+
+
+def _inkling2(name, model_kwargs, tmp_path, monkeypatch):
+    from mstar.model.inkling2.config import Inkling2Config
+    from mstar.model.inkling2.inkling2_model import Inkling2Model
+    (tmp_path / "config.json").write_text(json.dumps({"text_config": _INKLING2_TEXT, "eos_token_id": 200006}))
+    return _bare(Inkling2Model, config=Inkling2Config.from_hf(tmp_path))
+
+
 def _ripple(name, model_kwargs, tmp_path, monkeypatch):
     from mstar.model.ripple.config import RippleConfig
     from mstar.model.ripple.ripple_model import RippleModel
@@ -836,7 +905,7 @@ def _qwen3_tts(name, model_kwargs, tmp_path, monkeypatch):
     kind, size = _QWEN3_TTS_VARIANTS[name]
     return _bare(
         Qwen3TTSModel, config=Qwen3TTSModelConfig(tts_model_type=kind, tts_model_size=size),
-        # get_node_resources sizes the codec state pool in this dtype
+        # the declaration sizes the codec state pool in this dtype
         codec_dtype=codec_dtype(model_kwargs.get("codec_dtype", "float32")),
     )
 
@@ -848,6 +917,27 @@ def _qwen3_asr(name, model_kwargs, tmp_path, monkeypatch):
     config = Qwen3ASRModelConfig()
     pad = config.audio_token_id
     return _bare(Qwen3ASRModel, config=config, media=(MediaIntake("audio", audio_encoder(), pad, None),))
+
+
+def _tlp(name, model_kwargs, tmp_path, monkeypatch):
+    from mstar.model.tlp.config import TLPConfig
+    from mstar.model.tlp.tlp_model import TLPModel
+
+    config = TLPConfig(
+        layers_block_type=(
+            ("linear_attention",) * 21 + ("full_attention",) * 4 + ("mlp",) * 17
+        ),
+    )
+    return _bare(
+        TLPModel,
+        config=config,
+        enable_encoder=bool(model_kwargs.get("enable_encoder", True)),
+        max_batch_size=int(model_kwargs.get("max_batch_size", 128)),
+        model_path_hf="local-stub",
+        cache_dir=None,
+        revision=None,
+        local_dir="/nonexistent",
+    )
 
 
 def _voxcpm2(name, model_kwargs, tmp_path, monkeypatch):
@@ -896,6 +986,53 @@ def _parakeet(name, model_kwargs, tmp_path, monkeypatch):
     return _bare(ParakeetModel, config=ParakeetModelConfig(name, FastConformerConfig(), transducer))
 
 
+# config.json of each repo a shipped Qwen3-8B config names, the keys that matter
+_QWEN3_REPOS = {
+    "Qwen/Qwen3-8B": {
+        "model_type": "qwen3", "hidden_size": 4096, "num_hidden_layers": 36, "num_attention_heads": 32,
+        "num_key_value_heads": 8, "head_dim": 128, "intermediate_size": 12288, "vocab_size": 151936,
+        "rms_norm_eps": 1e-6, "rope_theta": 1000000, "max_position_embeddings": 40960,
+        "tie_word_embeddings": False, "eos_token_id": 151645, "torch_dtype": "bfloat16",
+    },
+    "deepseek-ai/dspark_qwen3_8b_block7": {
+        "model_type": "qwen3", "block_size": 7, "markov_rank": 256, "mask_token_id": 151669,
+        "target_layer_ids": [1, 9, 17, 25, 33], "hidden_size": 4096, "num_hidden_layers": 5,
+        "num_attention_heads": 32, "num_key_value_heads": 8, "head_dim": 128, "intermediate_size": 12288,
+        "vocab_size": 151936, "rms_norm_eps": 1e-6, "rope_parameters": {"rope_theta": 1000000, "rope_type": "default"},
+        "max_position_embeddings": 40960, "tie_word_embeddings": False, "dtype": "bfloat16",
+        "markov_head_type": "vanilla", "enable_confidence_head": True,
+    },
+    "RedHatAI/Qwen3-8B-speculator.eagle3": {
+        "architectures": ["Eagle3Speculator"], "speculators_model_type": "eagle3", "draft_vocab_size": 32000,
+        "norm_before_residual": True, "target_hidden_size": None, "torch_dtype": "bfloat16",
+        "speculators_config": {"algorithm": "eagle3", "proposal_methods": [
+            {"proposal_type": "greedy", "speculative_tokens": 3, "accept_tolerance": 0.0, "verifier_accept_k": 1},
+        ]},
+        "transformer_layer_config": {
+            "model_type": "llama", "hidden_size": 4096, "num_hidden_layers": 1, "num_attention_heads": 32,
+            "num_key_value_heads": 8, "head_dim": 128, "intermediate_size": 12288, "vocab_size": 151936,
+            "rms_norm_eps": 1e-6, "rope_theta": 1000000, "rope_scaling": None, "max_position_embeddings": 40960,
+            "attention_bias": False, "mlp_bias": False, "hidden_act": "silu",
+        },
+    },
+}
+
+
+def _qwen3(name, model_kwargs, tmp_path, monkeypatch):
+    # through the model's own __init__ with the config's model_kwargs, as serving builds it
+    # (entrypoint), from a config-only snapshot of each repo it names: no Hub on CI
+    import huggingface_hub
+
+    def snapshot(repo_id, cache_dir=None, allow_patterns=None, **kwargs):
+        path = tmp_path / repo_id.replace("/", "--")
+        path.mkdir(exist_ok=True)
+        (path / "config.json").write_text(json.dumps(_QWEN3_REPOS[repo_id]))
+        return str(path)
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", snapshot)
+    return _constructed(name, model_kwargs)
+
+
 def _default(name, model_kwargs, tmp_path, monkeypatch):
     return _constructed(name, model_kwargs)
 
@@ -909,6 +1046,7 @@ _FACTORIES = {
     "Cosmos3Model": _cosmos3,
     "FishS2ProModel": _fish_s2_pro,
     "CosyVoice3Model": _cosyvoice3,
+    "DeepseekOCRModel": _deepseek_ocr,
     "Flux2KleinModel": _flux2,
     "ZImageModel": _z_image,
     "HiggsAudioModel": _higgs,
@@ -917,13 +1055,17 @@ _FACTORIES = {
     "LTX25Model": _ltx2_5,
     "H3Model": _minimax_h3,
     "MuseGlimmerModel": _muse_glimmer,
+    "Inkling2Model": _inkling2,
     "RippleModel": _ripple,
     "OrpheusModel": _orpheus,
     "ParakeetModel": _parakeet,
+    "Phi4MMModel": _phi4mm,
+    "Qwen3Model": _qwen3,
     "Qwen3_5DenseModel": _qwen3_5,
     "Qwen3OmniModel": _qwen3_omni,
     "Qwen3TTSModel": _qwen3_tts,
     "Qwen3ASRModel": _qwen3_asr,
+    "TLPModel": _tlp,
     "VoxCPM2Model": _voxcpm2,
     "WhisperModel": _whisper,
     # constructed directly: NemotronDuplexModel, OmniVoiceModel, Pi05Model,
@@ -946,15 +1088,122 @@ def _drop_stubbed_imports():
                 del sys.modules[mod]
 
 
-@pytest.mark.parametrize("config_path", SHIPPED_CONFIGS, ids=lambda p: p.name)
-def test_shipped_config_passes_startup_validation(config_path, tmp_path, monkeypatch, _drop_stubbed_imports):
+def test_qwen3_5s_prefix_caches_open_beside_its_sequence_shard(tmp_path, monkeypatch):
+    """Its recurrent layers depend on the LLM's sequence shard, which plans from the step a prefix
+    hit trimmed and holds nothing to restore: at one rank the KV cache and the recurrent pool's
+    snapshots open as without it (the shipped configs' startup validation, above, refuses
+    otherwise)."""
+    from mstar.engine.resources.kv.config import opening_prefix_caches
+    from mstar.engine.resources.spec import apply_yaml_overrides, resolve_spec_dependencies
+    from mstar.engine.state.adapters import StateSetup
+    from mstar.model.base import enabled_resources
+    from mstar.model.qwen3_5.config import GDN_STATE, KV_CACHE, LINEAR_ATTN, LLM_SHARD
+
+    specs = enabled_resources(_qwen3_5("qwen3_5_9b", {}, tmp_path, monkeypatch), {}, StateSetup())
+    # FlashInfer's GDN kernels keep the state checkpoints these caches open over. AITER's (AUTO on
+    # a ROCm torch build) refuse them, so the node's caches stay shut there
+    apply_yaml_overrides(specs, {"resources": {
+        GDN_STATE: {"prefix_slots": 8}, LINEAR_ATTN: {"backend": "flashinfer"},
+    }})
+    assert LLM_SHARD in resolve_spec_dependencies(specs)[LINEAR_ATTN].depends_on()
+    assert {KV_CACHE, GDN_STATE} <= opening_prefix_caches(specs, {"LLM": 1}, checkpoint_named=True)
+
+
+def _shipped_model(config_path: Path, tmp_path, monkeypatch):
+    """The parsed config at ``config_path`` and the model it serves, built as `_FACTORIES` builds it."""
     config = yaml.safe_load(config_path.read_text())
     name = config["model"]
     if name not in MODEL_REGISTRY:
         pytest.skip(f"model {name!r} is not in MODEL_REGISTRY")
     factory = _FACTORIES.get(MODEL_REGISTRY[name][1], _default)
-    model = factory(name, config.get("model_kwargs") or {}, tmp_path, monkeypatch)
+    try:
+        return config, factory(name, config.get("model_kwargs") or {}, tmp_path, monkeypatch)
+    except (urllib.error.URLError, ConnectionError, TimeoutError) as e:
+        # A model that downloads a small file when built (Omnilingual ASR's tokenizer, from Meta's
+        # CDN) can't be checked while that host is down or its certificate has lapsed; that is the
+        # host's outage, not this config's.
+        pytest.skip(f"model {name!r} could not download what it is built from: {e}")
+
+
+@pytest.mark.parametrize("config_path", SHIPPED_CONFIGS, ids=lambda p: p.name)
+def test_shipped_config_passes_startup_validation(config_path, tmp_path, monkeypatch, _drop_stubbed_imports):
+    _, model = _shipped_model(config_path, tmp_path, monkeypatch)
     conductor = _start_conductor(model, str(config_path), tmp_path, monkeypatch)
     assert conductor.worker_graphs
     # the workers the API server places from the config are the ones the walks run on
     assert conductor._sorted_ranks == sorted({rank for wg in conductor.worker_graphs.values() for rank in wg.ranks})
+    # each instance-local state's walks run on one instance (SPLITTABLE_VALUE_CONFIGS checks the rule refuses a split)
+    assert instance_state_placement_problems(model, list(conductor.worker_graphs.values())) == []
+
+
+# Shipped configs whose KV pools hold fewer than max_concurrent_requests requests at full length, on purpose, each
+# with why. Startup passes them since each request reserves its footprint at admission and the rest wait there.
+# (The GLM long-context override's are in test_glm_configs.py.)
+OVERSUBSCRIBED: dict[str, str] = {}
+
+
+def test_oversubscribed_names_shipped_configs():
+    """An entry outlives its config only by mistake, which no other test would see."""
+    assert set(OVERSUBSCRIBED) <= {path.name for path in SHIPPED_CONFIGS}
+
+
+@pytest.mark.parametrize("config_path", SHIPPED_CONFIGS, ids=lambda p: p.name)
+def test_shipped_config_holds_its_cap_at_full_length(config_path, tmp_path, monkeypatch, caplog, _drop_stubbed_imports):
+    """Startup passes a pool that holds one request at full length where admission reserves each request's footprint,
+    so a pool shrunk by accident would still start, with requests waiting at admission. Every shipped config's pools
+    hold its cap at full length, then, unless `OVERSUBSCRIBED` names it with why."""
+    config, model = _shipped_model(config_path, tmp_path, monkeypatch)
+    caplog.set_level(logging.INFO)
+    model.validate_config_yaml(config, str(config_path))
+    waits = [record.getMessage() for record in caplog.records if "wait there for pages" in record.getMessage()]
+    if config_path.name in OVERSUBSCRIBED:
+        assert waits, f"{config_path.name} holds its cap at full length; take it out of OVERSUBSCRIBED"
+    else:
+        assert not waits, f"{waits[0] if waits else ''}; size the pool for the cap, or add the config to OVERSUBSCRIBED"
+
+
+# shipped configs whose model keeps a Value on a node with more than one walk: recurrent state and EAGLE-3 draft seed
+SPLITTABLE_VALUE_CONFIGS = ["qwen3_5_9b.yaml", "qwen3_8b_eagle3.yaml"]
+
+
+def _split_a_values_walks(model, config: dict) -> tuple[dict, str]:
+    """``config`` with the walks of a node that keeps a Value split over two instances, as a prefill/decode
+    deployment places them: the node's first walk where it ran, its others on as many ranks past the deployment's.
+    Returns the config and that Value's name."""
+    from mstar.engine.state.contract import Array, is_value
+
+    walks = model.get_graph_walk_graphs()
+    groups = config["node_groups"]
+    for array in model.declare_state():
+        if not (isinstance(array, Array) and is_value(array)):
+            continue
+        for node in sorted(array.nodes):
+            ran = sorted(walk for walk, graph in walks.items() if node in graph.get_nodes())
+            placed = [i for i, group in enumerate(groups) if node in group["node_names"]]
+            if len(ran) > 1 and len(placed) == 1:
+                [i] = placed
+                entry = groups[i]
+                past = 1 + max(rank for group in groups for rank in group["ranks"])
+                rest = [name for name in entry["node_names"] if name != node]
+                split = [
+                    *([{**entry, "node_names": rest}] if rest else []),
+                    {**entry, "node_names": [node], "graph_walks": ran[:1]},
+                    {**entry, "node_names": [node], "graph_walks": ran[1:],
+                     "ranks": [past + j for j in range(len(entry["ranks"]))]},
+                ]
+                return {**config, "node_groups": [*groups[:i], *split, *groups[i + 1:]]}, array.name
+    raise AssertionError("no Value's node runs in more than one walk of one node_groups entry")
+
+
+@pytest.mark.parametrize("name", SPLITTABLE_VALUE_CONFIGS)
+def test_a_deployment_that_runs_a_values_walks_on_two_instances_is_refused(
+    name, tmp_path, monkeypatch, _drop_stubbed_imports,
+):
+    config, model = _shipped_model(ROOT / "configs" / name, tmp_path, monkeypatch)
+    split, value = _split_a_values_walks(model, config)
+    path = tmp_path / name
+    path.write_text(yaml.safe_dump(split, sort_keys=False))
+    with pytest.raises(DeploymentError) as refused:
+        validate_deployment(model, split, str(path))
+    matching = [p for p in refused.value.problems if value in p and "cannot split across instances" in p]
+    assert len(matching) == 1, refused.value.problems

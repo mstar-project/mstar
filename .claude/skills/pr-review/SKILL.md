@@ -497,7 +497,7 @@ fixes behind flags, hard-coded paths, per-model or undocumented env vars (B7, B9
 numbers (B11).
 
 - **No new exception classes.** mstar raises built-ins: `ValueError` for a bad request or config (the
-  routes map it to 400), `fastapi.HTTPException` for another status, `SystemExit("<why>")` to stop a
+  routes map it to 400), `mstar.api_server.errors.APIError` for another status, `SystemExit("<why>")` to stop a
   worker (the conductor's liveness check fails the deployment from there). A new exception class is
   a P3 finding naming the built-in.
 - **Error paths (C1):** the right 400 vs 500, cleanup in `finally`, the error reaching the client. A
@@ -578,7 +578,7 @@ decision that is a defect is also a finding, and one the PR leaves open is also 
 The live test is a second session that runs after the review, on the GPU box, with a shell there and
 nothing else: no GitHub token and no cloud keys. It follows `.claude/skills/live-pr-test/SKILL.md`
 (cluster mode: the box is already provisioned) end to end: its plan, risk map, reach before results,
-reference parity, both frontends where they apply. It gets the PR, the head commit to test, the
+reference parity. It gets the PR, the head commit to test, the
 review's reason for its call and its focus.
 
 **The review decides whether and what the live test runs**, on every review and re-review, from
@@ -604,8 +604,9 @@ the last review.
   (one line): the input your trace found, the config that takes the changed branch. Short strings,
   no commands. Empty when you have none. The live test folds them into its risk map.
 - `untestable`: what in this PR the live test can't exercise, as a short string; empty when there is
-  nothing. It names anything of the kind: hardware the bot's GPUs aren't (AMD, Intel, Apple, TPU, a
-  GPU type no offer provides), more GPUs or nodes than a run gets (`REVIEW_GPU_MAX_GPUS`, a multi-node
+  nothing. It names anything of the kind: hardware the bot's GPUs aren't (Intel, Apple, TPU, a GPU
+  type no offer provides; not AMD, whose code the bot runs on an MI300X box of its own when the
+  diff names AMD hardware), more GPUs or nodes than a run gets (`REVIEW_GPU_MAX_GPUS`, a multi-node
   layout), weights or services it can't get, anything else. When the live test can reach none of the
   change, `run` is `none`, even for a change to what a model does on that hardware; when shared code
   changes too, the live test still runs for what it can reach. It doesn't gate the GPU run. It stops
@@ -616,11 +617,14 @@ judgement, as the summary's status line counts them) and no skipped file. Otherw
 and asks for `/review` again; an open question and the design risk don't hold it back, though both
 still stop approval.
 
-The bot overrides the review's call in one case: when the PR's last live test failed, was partial
+The bot overrides the review's call in two cases: when the PR's last live test failed, was partial
 or left no valid verdict, the live test runs in full, with both kinds of check, whatever the review
-asked for, so a failure is never hidden behind a narrower run. An earlier live test that was
-unavailable (no GPUs, or a box that couldn't start the session) leaves your call as it is unless
-the last conclusive one before it failed, was partial or left no valid verdict; so does none at all. A re-review with `untestable` set is exempt:
+asked for, so a failure is never hidden behind a narrower run; and so does any call when the last
+pass didn't run on every GPU vendor this run needs (NVIDIA only, on a PR that names AMD hardware). An
+earlier live test that was unavailable (no GPUs, or a box that couldn't start the session) leaves
+your call as it is unless the last conclusive one before it failed, was partial or left no valid
+verdict; so does none at all. A re-review with `untestable` set (beyond what an AMD box covers) is
+exempt from both:
 that PR can't be approved, so a full run would rent GPUs for nothing. After a pass on an ancestor,
 a `targeted` run is told that commit and given its report. A `none` that stands starts no box; the PR's comment says "No GPU
 run" with your reason, and a person approves.

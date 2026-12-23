@@ -1,0 +1,104 @@
+---
+title: "Waypoint"
+description: "Stream video frames of a world from a first image and the controller actions that follow."
+---
+
+import { RecipeSummary } from "/snippets/recipe-summary.jsx";
+import { DeployCommand } from "/snippets/deploy-command.jsx";
+import { modelCards } from "/snippets/model-cards-data.jsx";
+import { ModelGraphFigure } from "/snippets/fig-model-graph.jsx";
+
+<RecipeSummary models={modelCards} page="/models/waypoint" />
+
+Waypoint is an interactive world model. You give it a first image and controller actions, and it streams back video frames of the world responding to them. You can keep sending actions while a rollout runs.
+
+<ModelGraphFigure
+  nodes={[
+    { name: "vae_encoder", role: "enc", walks: [{ name: "prime" }] },
+    { name: "dit", role: "llm", keeps: ["ring KV cache", "decoder history"],
+      walks: [{ name: "prime" }, { name: "rollout", loop: "once per action", out: "video" }] },
+  ]}
+  edges={[{ from: "vae_encoder", to: "dit" }]}
+/>
+
+## Deploy {#serve}
+
+Waypoint also needs the pinned TAEHV archive, which the commands install. Use uv 0.4.0 or newer (or pip 24.3 or newer), because older installers can report success with an empty `UNKNOWN` wheel.
+
+<a id="run-waypoint"></a>
+<a id="configs"></a>
+
+<DeployCommand extra="waypoint" request="waypoint-frames" checkpoints={[
+  {"key": "waypoint", "label": "Waypoint-1.5-1B", "anchor": "run-waypoint", "weights": "https://huggingface.co/Overworld/Waypoint-1.5-1B", "setup": ["uv pip install --torch-backend=auto --no-deps \"taehv @ https://github.com/madebyollin/taehv/archive/7dc60ec6601af2e668e31bc70acc4cb3665e4c22.zip\""],
+   "configs": [
+     {"file": "waypoint.yaml", "gpus": 1, "name": "720p", "use": "Two rollouts at once."},
+     {"file": "waypoint_360p.yaml", "gpus": 1, "name": "360p", "use": "The 360p checkpoint, with eight rollouts at once.", "weights": "https://huggingface.co/Overworld/Waypoint-1.5-1B-360P"}]}
+]} />
+
+See [Install the faster attention kernel](#waypoint-install) below for flash-attn-4.
+
+<a id="waypoint-install"></a>
+
+<Accordion title="Install the faster attention kernel">
+
+The DiT's attention runs torch flex-attention on the `FLASH` backend, which needs flash-attn-4 (`flash_attn.cute`) and torch 2.11 or newer. Without it, the server warns and uses the Triton flex kernel. At 720p, a Waypoint attention call took about 1.8× as long on Triton as on FLASH.
+
+Run the Deploy commands first. If flash-attn 2 is also installed, install flash-attn-4 after it, because flash-attn 2 ships an older `flash_attn/cute` that overwrites the new one when installed later:
+
+```bash
+git clone https://github.com/Dao-AILab/flash-attention
+git -C flash-attention checkout 1bda8f9290cd48d030f1516f0e680cd464ef3554
+uv pip install --torch-backend=auto ./flash-attention/flash_attn/cute
+```
+
+Its kernels compile on first use, which slows the first startup. `MSTAR_FLEX_BACKEND=TRITON` picks Triton, and `MSTAR_FLEX_BACKEND=FLASH` fails at startup instead of falling back.
+
+</Accordion>
+
+## Send a request {#request}
+
+### Stream Waypoint frames {#waypoint-frames}
+
+Supply a 16:9 seed image as `scene.png` and 1 to 512 controller actions. Each action returns one chunk of four RGB24 frames. The SDK writes the frames to disk. curl saves NDJSON with the frame dimensions. To append actions during a rollout, open `/generate/ws` with a `request_id` and `"end_input": false`, then send `{"request_id": ..., "append": {"model_kwargs": {"actions": [...]}}}`.
+
+**Python SDK**
+
+```python
+from mstar import MStarClient, VideoFrameChunk
+
+client = MStarClient("http://localhost:8000")
+frames = client.generate(
+    images='scene.png',
+    input_modalities=('image',),
+    output_modalities=('video_frame',),
+    stream=True,
+    actions=[{'mouse': [1, 0], 'buttons': [], 'scroll': 0}],
+)
+with open("frames.rgb", "wb") as file:
+    for frame in frames:
+        if isinstance(frame, VideoFrameChunk):
+            file.write(frame.data)
+```
+
+**curl**
+
+```bash
+curl -fsS http://localhost:8000/generate \
+  -F files=@scene.png \
+  --form-string input_modalities=image \
+  --form-string output_modalities=video_frame \
+  --form-string streaming=true \
+  --form-string 'model_kwargs={"actions":[{"mouse":[1,0],"buttons":[],"scroll":0}]}' > frames.ndjson
+```
+
+## Settings and defaults {#options}
+
+| Key | Knob | Effect |
+|---|---|---|
+| `waypoint` | `max_concurrent_requests` with `resources: kv: num_sessions` and `resources: decoder: max_slots` | Rollouts held in GPU memory at once, one per request. Raise all three together. The decoder's `max_slots` is one more, for the pool's sink slot. |
+| `waypoint` | `step_batch_size` | Rows per rollout step, at most `max_concurrent_requests`. |
+
+## Limits {#limits}
+
+- Waypoint ignores the prompt.
+- No OpenAI routes. See [Native-only models](/models#no-openai-adapter).

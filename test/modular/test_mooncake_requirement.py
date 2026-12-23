@@ -96,6 +96,8 @@ def test_an_unpatched_mooncake_warns_once(installed, caplog, version):
     warnings = [r.getMessage() for r in caplog.records]
     assert len(warnings) == 1
     assert f"mooncake-transfer-engine {version}" in warnings[0]
+    for cve in ("CVE-2026-103760", "CVE-2026-103761", "CVE-2026-103764"):
+        assert cve in warnings[0]
 
 
 @pytest.mark.parametrize("version", ["0.3.14", "0.3.14.post1", "not-a-version"])

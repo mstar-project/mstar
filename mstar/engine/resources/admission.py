@@ -81,6 +81,19 @@ class Admission:
         self._refused: dict[str, tuple[str, object]] = {}
         self._refusals: dict[tuple[str, object], set[str]] = {}
 
+        askers, returns, waiting = self._askers, self._returns, self._waiting
+
+        def oldest_return(key: str) -> str | None:
+            if queue := askers[key]:
+                rid = queue[0]
+                if rid in returns and (entry := waiting.get(rid)) is not None and key in entry.asked:
+                    return rid
+            return None
+
+        self._oldest_return = oldest_return
+        for key in ask_order:
+            resources[key].bind_oldest_return(lambda rid, key=key: oldest_return(key) == rid)
+
     def set_arrival(self, rid: str, arrival: int) -> None:
         """Order ``rid`` by the conductor's arrival number. A worker serving two of the request's partitions
         ingests it once for each, with the same number."""
@@ -94,6 +107,13 @@ class Admission:
         if arrival is None or arrival[0]:
             return None
         return self._numbered[bisect.bisect_right(self._numbered, arrival, key=self._arrival.__getitem__):][::-1]
+
+    def older_than(self, rid: str) -> list[str]:
+        """The requests numbered before ``rid``, newest first, or none when the conductor gave ``rid`` no number."""
+        arrival = self._arrival.get(rid)
+        if arrival is None or arrival[0]:
+            return []
+        return self._numbered[:bisect.bisect_left(self._numbered, arrival, key=self._arrival.__getitem__)][::-1]
 
     def admitted(self, rid: str, node_name: str) -> bool:
         return node_name in self._admitted.get(rid, ())
@@ -344,7 +364,7 @@ class Admission:
         asked = self._waiting[rid].asked
         return {
             key for key, (node_name, graph_walk) in asked.items()
-            if (askers := self._askers[key]) and askers[0] in self._returns and key in self._waiting[askers[0]].asked
+            if self._oldest_return(key) is not None
             and self._resources[key].ask(rid, node_name, graph_walk) is not None
         }
 

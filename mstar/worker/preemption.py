@@ -41,7 +41,8 @@ class Preemption:
         self._rid_str = rid_str
         # `_keys`: node -> the keys of its paged KV caches, and `_caches`: key -> its cache.
         # `_preempted`: handle -> its `Preempted`. `counts`: node -> its counts for the metrics.
-        # `_waits_logged`: (node, walk) -> when its last wait was logged, and the waits since.
+        # `_waits_logged`: (node, walk) -> when its last wait for pages was logged, and the waits since.
+        # `_flip_waits_logged`: the same for a wait for no page, to turn guaranteed, so neither line hides the other.
         # `_moves_logged`: node -> when its last move was logged, and the moves since.
         # `_walked`: what the last walk of `make_room` that moved nothing read, or None.
         self._keys: dict[str, list[str]] = defaultdict(list)
@@ -50,9 +51,12 @@ class Preemption:
             self._caches[kv.key] = kv
             for node_name in kv.nodes:
                 self._keys[node_name].append(kv.key)
+        for kv in self._caches.values():
+            kv.cache.moves = all(self._moves(kv, node_name) for node_name in kv.nodes)
         self._preempted: dict[int, Preempted] = {}
         self.counts: dict[str, PreemptionCounts] = defaultdict(PreemptionCounts)
         self._waits_logged: dict[tuple[str, str], tuple[float, int]] = {}
+        self._flip_waits_logged: dict[tuple[str, str], tuple[float, int]] = {}
         self._moves_logged: dict[str, tuple[float, int]] = {}
         self._walked: tuple | None = None
 
@@ -67,20 +71,29 @@ class Preemption:
         if kv is None or not self._moves(kv, node_name):
             return False
         reason, engine = node_batch.admit_error, self._engine_manager.get_engine(node_name)
-        newer = engine.newer_than(reason.request_id)
-        victims = kv.cache.preempt(reason.request_id, reason.pages_short, newer, self._droppable(kv, engine))
+        newer, older = engine.newer_than(reason.request_id), engine.older_than(reason.request_id)
+        victims = kv.cache.preempt(reason.request_id, reason.pages_short, newer, older, self._droppable(kv, engine))
         if victims is None:
             return False
-        if victims.waits:
+        if victims.queued:
             for node in kv.nodes:
                 self._engine_manager.get_engine(node).readmit_request(node, reason.request_id)
-            self._log(
-                self._waits_logged, (node_name, node_batch.step_context.graph_walk),
-                "KV short on node=%s walk=%s: %s waits for %d pages past its allotment, since moving "
-                "what the pool can move wouldn't cover its shortage of %d (%d earlier waits not logged)",
-                node_name, node_batch.step_context.graph_walk, self._rid_str(reason.request_id), victims.waits,
-                reason.pages_short,
-            )
+            self.counts[node_name].take_back_waits += victims.takes_back
+            if victims.waits:
+                self._log(
+                    self._waits_logged, (node_name, node_batch.step_context.graph_walk),
+                    "KV short on node=%s walk=%s: %s waits for %d pages %s, since moving "
+                    "what the pool can move wouldn't cover its shortage of %d (%d earlier waits not logged)",
+                    node_name, node_batch.step_context.graph_walk, self._rid_str(reason.request_id), victims.waits,
+                    "it lent" if victims.takes_back else "past its allotment", reason.pages_short,
+                )
+            else:
+                self._log(
+                    self._flip_waits_logged, (node_name, node_batch.step_context.graph_walk),
+                    "KV short on node=%s walk=%s: %s waits to turn guaranteed until borrowers give back the room "
+                    "(%d earlier waits not logged)",
+                    node_name, node_batch.step_context.graph_walk, self._rid_str(reason.request_id),
+                )
         self._move(kv, self.counts[node_name], victims, reason.request_id)
         return True
 
@@ -107,7 +120,9 @@ class Preemption:
             if kv is None or not self._moves(kv, refusal.node_name):
                 continue
             newer = engine.newer_than(refusal.rid)
-            victims = None if newer is None else kv.cache.make_room(refusal.mark, newer, self._droppable(kv, engine))
+            victims = None if newer is None else kv.cache.make_room(
+                refusal.mark, newer, engine.older_than(refusal.rid), self._droppable(kv, engine),
+            )
             if victims is not None:
                 self._move(kv, self.counts[refusal.node_name], victims, refusal.rid)
                 return
@@ -185,6 +200,7 @@ class Preemption:
             record = self._preempted.setdefault(rid, Preempted())
             record.times += 1
             counts.victims += 1
+            counts.take_backs += victims.takes_back
             counts.preempted_again += record.times == 2
             kept = next((kept for node in nodes if (kept := self._rebuilds.kept(rid, node)) is not None), None)
             if kept is not None:

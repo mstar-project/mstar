@@ -11,7 +11,38 @@ on:
   # main. A check the queue requires must run on this event, or the queue
   # waits for it forever. Each queued commit is its own concurrency group.
   merge_group:
+# A new push to a pull request cancels its older run, every job of it. On main and
+# in the merge queue each commit is its own group and is never cancelled, so every
+# merge reports a result.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
+  # Whether this run needs the CPU, Rust and Dynamo jobs. A pull request that changes
+  # nothing outside docs/ skips them: build still lints and runs test/ci, which holds
+  # the docs checks, and the merge queue runs every job before anything lands. If this
+  # job fails, the jobs it gates run anyway.
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      docs_only: ${{ steps.diff.outputs.docs_only }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # the pull request merged into its base, and the base
+          fetch-depth: 2
+      - name: Does the pull request change anything outside docs/?
+        id: diff
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          # The checkout is the pull request merged into its base, so the base is HEAD^1.
+          changed=$(git diff --name-only HEAD^1 HEAD)
+          if [ "$EVENT" = pull_request ] && [ -n "$changed" ] && ! printf '%s\n' "$changed" | grep -qv '^docs/'; then
+            echo docs_only=true >> "$GITHUB_OUTPUT"
+          else
+            echo docs_only=false >> "$GITHUB_OUTPUT"
+          fi
   build:
     runs-on: ubuntu-latest
     steps:
@@ -23,7 +54,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install ruff
+          pip install -r scripts/ci/lint-requirements.txt
       - name: Run Ruff
         # Use GitHub’s annotation format so lint errors show inline
         run: ruff check --output-format=github .
@@ -33,33 +64,46 @@ jobs:
   # with no list of files to maintain: modules that need a GPU, weights or an
   # optional package skip themselves; see CONTRIBUTING.md. test/ci checks that
   # every other test module is excluded there with a reason. scripts/ci/check.sh
-  # runs the same paths for the Mac cpu-smoke check.
+  # runs the same paths for the Mac cpu-smoke check. The cpu-core job below
+  # reports the result as the required check "CPU Core".
   cpu-tests:
     name: ${{ matrix.name }}
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    env:
+      # The CPU Core shards' pytest arguments; MSTAR_CI_SHARD picks each one's files.
+      CPU_CORE: >-
+        -p shard_plugin -n 4 --dist worksteal
+        --ignore=test/modular/test_tp_async_lockstep_sim.py
+        test/modular test/distributed test/chatterbox test/kokoro test/omnivoice test/sampling_test mstar/model/*/tests benchmark/worker_phases benchmark/kernels
     strategy:
       fail-fast: false
       matrix:
         include:
-          # Everything but the TP lockstep simulation, one pytest worker per
-          # runner core (4); worksteal moves queued tests off a busy worker.
-          - name: CPU Core
-            id: cpu-tests
-            args: >-
-              -n 4 --dist worksteal
-              --ignore=test/modular/test_tp_async_lockstep_sim.py
-              test/modular test/distributed test/chatterbox test/kokoro test/omnivoice test/sampling_test mstar/model/*/tests benchmark/worker_phases
-          # Its three simulations take up to 3.5 minutes each on these runners
-          # and would set the main shard's wall time, so they run beside it.
+          # Everything but the TP lockstep simulation, split by test file over
+          # four runners with even seconds (MSTAR_CI_SHARD, scripts/ci/shard_plugin.py),
+          # one pytest worker per runner core (4); worksteal moves queued tests off a
+          # busy worker. Setup is about a minute, so more runners cut the wait nearly in
+          # proportion, down to test_sequence_parallel.py, a quarter of the seconds alone.
+          - name: CPU Core 1/4
+            id: cpu-tests-1
+            shard: 1/4
+          - name: CPU Core 2/4
+            id: cpu-tests-2
+            shard: 2/4
+          - name: CPU Core 3/4
+            id: cpu-tests-3
+            shard: 3/4
+          - name: CPU Core 4/4
+            id: cpu-tests-4
+            shard: 4/4
+          # Its three simulations take up to 3.5 minutes each on these runners,
+          # longer than any shard's slowest file, so they run beside them.
           - name: CPU Core (TP lockstep sim)
             id: cpu-tests-tp-sim
             args: -n 3 test/modular/test_tp_async_lockstep_sim.py
-    # A new push to a PR cancels its older run. On main each merge commit gets
-    # its own group and is never cancelled, so every merge reports a result.
-    concurrency:
-      group: ${{ matrix.id }}-${{ github.event.pull_request.number || github.sha }}
-      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     steps:
       - uses: actions/checkout@v4
       - name: Install the pinned Rust toolchain (rust-toolchain.toml)
@@ -72,55 +116,69 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-          cache: pip
-          cache-dependency-path: |
+      # uv installs into setup-python's interpreter (UV_SYSTEM_PYTHON below), with
+      # the same pins pip had, in a fraction of the time; its cache is keyed on them.
+      - uses: astral-sh/setup-uv@v10.3.3
+        with:
+          version: "0.13.5"
+          enable-cache: true
+          cache-dependency-glob: |
             pyproject.toml
             .github/workflows/ci.yml
       - name: Install mstar with CPU PyTorch
+        env:
+          UV_SYSTEM_PYTHON: "1"
+          # Compile the installed packages' .pyc files at install, as pip does, so pytest's
+          # workers don't each compile them (mstar's own -e sources still compile on first import).
+          UV_COMPILE_BYTECODE: "1"
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install torch==2.10.0 torchvision==0.25.0 torchaudio==2.10.0 \
+          uv pip install torch==2.10.0 torchvision==0.25.0 torchaudio==2.10.0 \
             --index-url https://download.pytorch.org/whl/cpu
           # flex_attention imports torch._inductor, which needs Triton even on
           # CPU; 3.6.0 is the version torch 2.10.0 pins.
-          python -m pip install triton==3.6.0
-          python -m pip install -e ".[dev,waypoint,metrics]"
+          uv pip install triton==3.6.0
+          uv pip install -e ".[dev,waypoint,metrics]"
           # BAGEL's CPU graph/KV tests import these model modules without
           # loading weights or requiring the CUDA-only BAGEL extras.
-          python -m pip install einops regex transformers
+          # transformers 5.25 needs huggingface-hub 2.4 or newer, and
+          # diffusers 0.39 below holds huggingface-hub under 2.
+          uv pip install einops regex "transformers==5.24.1"
           # LingBot-World's request contract tests clean prompts and resample
           # camera poses the way its reference does (no weights needed).
-          python -m pip install ftfy scipy
+          uv pip install ftfy scipy
           # Model.load_audio decodes with libsndfile before torchcodec; the
           # tests of that path skip without it.
-          python -m pip install soundfile
+          uv pip install soundfile
           # The eval runner (benchmark/asr_eval.py, imported by the WER and DROID
           # dataset tests) needs aiohttp, which datasets 5.2 stopped pulling in.
-          python -m pip install aiohttp
+          uv pip install aiohttp
           # The Wan VAE decode tests build tiny random AutoencoderKLWan models
           # (no weights); 0.39 is the release the decoder was verified on.
-          python -m pip install diffusers==0.39.0
+          uv pip install diffusers==0.39.0
           # pytest is pinned with the rest of the test stack, so a release can't
           # change fixture behaviour under every PR at once.
-          python -m pip install pytest==9.2.0 pytest-xdist==3.8.0
+          uv pip install pytest==9.2.0 pytest-xdist==3.8.0
           # The AudioSeal watermark streaming tests build its generator with
           # random weights (no download).
-          python -m pip install "audioseal>=0.2,<0.3"
-          python -m pip check
+          uv pip install "audioseal>=0.2,<0.3"
+          uv pip check
           # The Qwen3-TTS codec tests load qwen-tts' speech-tokenizer modules.
           # Its metadata pins transformers==4.57.3 and packages mstar never
           # imports, so it goes in without them, after pip check.
-          python -m pip install --no-deps "qwen-tts==0.1.1"
+          uv pip install --no-deps "qwen-tts==0.1.1"
+          # The extension's build tool (next step).
+          uv pip install maturin
       - name: Build and install the extension
         env:
           # maturin develop wants a virtualenv; setup-python's interpreter is
           # the one the tests run on.
           VIRTUAL_ENV: ${{ env.pythonLocation }}
-        run: |
-          python -m pip install maturin
-          maturin develop --release -m rust/Cargo.toml
+        run: maturin develop --release -m rust/Cargo.toml
       - name: Run CPU tests
         env:
+          MSTAR_CI_SHARD: ${{ matrix.shard }}
+          # Where -p finds shard_plugin; loaded even with plugin autoload off.
+          PYTHONPATH: scripts/ci
           HF_HUB_OFFLINE: "1"
           PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
           # One thread per worker: workers with 4 OpenMP threads each
@@ -130,7 +188,7 @@ jobs:
           MKL_NUM_THREADS: "1"
         run: |
           python -m pytest -q -ra --strict-markers --durations=20 -p xdist \
-            --junitxml=${{ matrix.id }}.xml ${{ matrix.args }}
+            --junitxml=${{ matrix.id }}.xml ${{ matrix.args || env.CPU_CORE }}
       - name: Upload CPU test report
         if: always()
         uses: actions/upload-artifact@v4
@@ -138,10 +196,27 @@ jobs:
           name: ${{ matrix.id }}-results
           path: ${{ matrix.id }}.xml
           retention-days: 7
+  # The required check "CPU Core": it passes only when every cpu-tests job
+  # passed (both shards and the TP lockstep sim), or when a docs-only pull
+  # request skipped them, and fails when one failed, timed out or was cancelled.
+  # It runs on every event the workflow runs on.
+  cpu-core:
+    name: CPU Core
+    needs: [changes, cpu-tests]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Every CPU Core job passed, or the pull request changes only docs/
+        env:
+          DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}
+          TESTS: ${{ needs.cpu-tests.result }}
+        run: test "$TESTS" = success || { test "$DOCS_ONLY" = true && test "$TESTS" = skipped; }
   # Dynamo backend contract: bridge body translations plus a registration
   # smoke against the pinned ai-dynamo wheel (in-memory discovery backend —
   # no GPU, no etcd). Fails here when a wheel bump moves the contract.
   dynamo-smoke:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -158,9 +233,12 @@ jobs:
         env:
           HF_HUB_OFFLINE: "1"
         run: pytest test/modular/test_dynamo_bridges.py test/modular/test_dynamo_registration_smoke.py -v
-  # Vendored Rust transport (rust/): cargo tests, then pytest test/rust
-  # against a freshly built extension.
-  rust-transport:
+  # Vendored Rust transport (rust/), as two jobs side by side: the cargo tests,
+  # and pytest test/rust against a freshly built extension. rust-transport, the
+  # required check, passes when both did.
+  rust-cargo:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -175,9 +253,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install libzmq and ffmpeg
-        # ffmpeg: the video parity tests mux a generated sound track, which skip without it
-        run: sudo apt-get update && sudo apt-get install -y libzmq3-dev ffmpeg
+      - name: Install libzmq
+        run: sudo apt-get update && sudo apt-get install -y libzmq3-dev
       - name: Cargo tests (transport + arena semantics)
         working-directory: rust
         # The bindings without extension-module (see rust/Cargo.toml): the test
@@ -188,6 +265,29 @@ jobs:
           LD_LIBRARY_PATH: ${{ env.pythonLocation }}/lib
         run: cargo test --release --no-default-features --features python
       - run: cargo test --release --manifest-path rust/server/Cargo.toml
+  rust-interop:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the pinned Rust toolchain (rust-toolchain.toml)
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.event_name != 'merge_group' }}
+          workspaces: |
+            rust
+            rust/server
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          # pip's download cache, keyed on this file, which holds the pins below
+          cache: pip
+          cache-dependency-path: .github/workflows/ci.yml
+      - name: Install libzmq and ffmpeg
+        # ffmpeg: the video parity tests mux a generated sound track, which skip without it
+        run: sudo apt-get update && sudo apt-get install -y libzmq3-dev ffmpeg
       - name: Build the Rust frontend (mstar-server)
         working-directory: rust/server
         run: cargo build --release
@@ -201,12 +301,17 @@ jobs:
         run: |
           # pyyaml: the runtime tests reach mstar.model.base, which imports it;
           # prometheus-client: the frontend's /metrics test renders a real registry;
-          # fastapi, uvicorn, python-multipart and httpx: the Rust/Python chat
-          # parity cases run the Python app through fastapi's TestClient;
+          # pydantic: openai/protocol.py and rust_frontend.py's error URL;
           # soundfile (its wheel bundles libsndfile): the voice-clip checks and
-          # the compressed-speech byte parity, which skip without it
+          # compressed-speech checks, which skip without it;
+          # websockets and onnxruntime: the WebSocket tests and realtime's
+          # turn detection; tokenizers: the realtime suite's stand-in tokenizer,
+          # held to transformers 5.24.1's range as CPU Core gets it, since 1.0
+          # drops the 0.x API the stand-in builds with;
+          # silero-vad only for its bundled ONNX file, so without its torchaudio.
           pip install pytest==9.2.0 msgpack numpy pyyaml prometheus-client \
-            fastapi uvicorn python-multipart httpx soundfile
+            pydantic soundfile websockets aiohttp onnxruntime "tokenizers>=0.23.1,<0.24"
+          pip install --no-deps silero-vad
           # cpu torch + triton: the arena test imports the tensor-transport
           # stack, which reaches mstar.utils.sampling (triton at module level).
           # torchaudio: load_speech_file resamples with it, which the
@@ -219,3 +324,19 @@ jobs:
           pip install --no-deps -e .
           # the row store needs the columnar tensor store; CPU Core skips most of it
           pytest test/rust/ test/modular/test_row_output_store.py -v
+  # The required check "rust-transport": it passes only when the cargo tests and
+  # the interop tests both passed, or a docs-only pull request skipped both, and
+  # runs on every event the workflow runs on.
+  rust-transport:
+    needs: [changes, rust-cargo, rust-interop]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: The cargo and interop tests passed, or the pull request changes only docs/
+        env:
+          DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}
+          CARGO: ${{ needs.rust-cargo.result }}
+          INTEROP: ${{ needs.rust-interop.result }}
+        run: |
+          test "$CARGO" = success && test "$INTEROP" = success && exit 0
+          test "$DOCS_ONLY" = true && test "$CARGO" = skipped && test "$INTEROP" = skipped

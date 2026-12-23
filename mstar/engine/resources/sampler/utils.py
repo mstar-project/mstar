@@ -1,8 +1,8 @@
 """Generic token sampling utilities.
 
-Uses device-specific fused top-k/top-p sampling kernels: FlashInfer on CUDA and
-``vllm-xpu-kernels`` on XPU. Model-agnostic — any AR model returns logits, this
-module selects the next token.
+Uses device-specific fused top-k/top-p sampling kernels: FlashInfer on NVIDIA
+GPUs, FlashInfer's ROCm fork on AMD GPUs, and ``vllm-xpu-kernels`` on XPU.
+Model-agnostic — any AR model returns logits, this module selects the next token.
 
 Supports per-request sampling parameters (different temperature/top_k/top_p
 for each request in a batch) via tensor parameters.
@@ -27,6 +27,7 @@ import torch
 import triton
 import triton.language as tl
 
+from mstar.platforms.dispatch import PlatformDispatch
 from mstar.utils.device import DeviceCapability
 from mstar.utils.h2d import H2DMirror, PinnedStager, to_device_nonblocking
 from mstar.utils.knobs import sampler_slots
@@ -60,6 +61,17 @@ def _xpu_generator_seed_offset(
     return seed, offset
 
 
+# A block holds at most 1024 threads on both vendors: 32 warps fits NVIDIA's
+# 32-wide warps but not AMD's 64-wide wavefronts, where it cannot launch.
+_MAX_THREADS_PER_BLOCK = 1024
+
+
+def _launchable(configs: list, device: torch.device) -> list:
+    """The autotune configs whose block fits the device."""
+    warp_size = torch.cuda.get_device_properties(device).warp_size
+    return [c for c in configs if c.num_warps * warp_size <= _MAX_THREADS_PER_BLOCK]
+
+
 @triton.autotune(
     configs=[
         triton.Config({"BLOCK_SIZE": 4096},  num_warps=4,  num_stages=2),
@@ -71,6 +83,9 @@ def _xpu_generator_seed_offset(
         triton.Config({"BLOCK_SIZE": 32768}, num_warps=32, num_stages=2),
     ],
     key=["V", "APPLY_PENALTY", "INCLUDE_GREEDY", "WINDOW", "NUM_STOP"],
+    prune_configs_by={"early_config_prune": lambda configs, nargs, **kw: _launchable(
+        configs, nargs["logits_ptr"].device,
+    )},
 )
 @triton.jit
 def _fused_sampling_prep_kernel(
@@ -745,16 +760,22 @@ def _fused_sample_kernel(
 # Vocabularies up to this size draw in one ``_fused_sample_kernel`` launch, one
 # program per row holding the whole row; larger ones through FlashInfer.
 FUSED_SAMPLE_MAX_VOCAB = 4096
+# The widest row `draw_row` draws as `sample` does, and the warps `fused_sample`
+# launches up to it, which `draw_row`'s layout takes too.
+FUSED_DRAW_MAX_VOCAB = 2048
+FUSED_DRAW_WARPS = 4
 
 
 class FusedDrawArgs(NamedTuple):
-    """A step's per-row ``fused_sample`` parameters, for a kernel that draws as it does."""
+    """Not frozen yet, like the rest of the fused draw. Each row's sampling parameters, for a kernel in the forward
+    that draws its own tokens. Row r's i-th draw is ``draw_row(..., seed[r], offset[r] + i, ...)``, which consumes one
+    draw from the row's random stream, exactly as one `sample` call does."""
 
-    temperature: torch.Tensor
-    top_k: torch.Tensor
-    top_p: torch.Tensor
-    seed: torch.Tensor
-    offset: torch.Tensor
+    temperature: torch.Tensor    # [rows] float32
+    top_k: torch.Tensor          # [rows] int32, 0 is off
+    top_p: torch.Tensor          # [rows] float32
+    seed: torch.Tensor           # [rows] int64
+    offset: torch.Tensor         # [rows] int64, this kernel's first draw
 
 
 def fused_sample(
@@ -775,7 +796,8 @@ def fused_sample(
         rep_penalty if penalty else temperature, seen_tokens if penalty else logits, out,
         V, logits.stride(0), logits.stride(1),
         seen_tokens.stride(0) if penalty else 0, seen_tokens.stride(1) if penalty else 0,
-        APPLY_PENALTY=penalty, BLOCK=triton.next_power_of_2(V), num_warps=4 if V <= 2048 else 8,
+        APPLY_PENALTY=penalty, BLOCK=triton.next_power_of_2(V),
+        num_warps=FUSED_DRAW_WARPS if V <= FUSED_DRAW_MAX_VOCAB else 8,
     )
     return out
 
@@ -815,8 +837,6 @@ def filter_top_k_top_p(
       ``L = min(k, n_p)``, ``n_p`` what top-p keeps of the full distribution,
       raised to ``min_keep`` as HF's ``min_tokens_to_keep`` does.
     """
-    import flashinfer
-
     vocab = probs.shape[1]
     k = torch.where(top_k > 0, top_k, vocab).to(torch.int32)
     # one top-p pass for both orders: a top-p-first row's top-k here is the
@@ -832,12 +852,12 @@ def filter_top_k_top_p(
             BLOCK=triton.next_power_of_2(vocab), num_warps=FUSED_FILTER_WARPS,
         )
         return out
-    first = flashinfer.sampling.top_k_renorm_probs(probs, first_k)
+    first = _top_k_renorm_probs(probs, first_k)
     # FlashInfer's top-p expects p in (0, 1); p = 1 removes nothing
-    n = torch.where(top_p >= 1.0, _kept(first), _kept(flashinfer.sampling.top_p_renorm_probs(first, top_p)))
+    n = torch.where(top_p >= 1.0, _kept(first), _kept(_top_p_renorm_probs(first, top_p)))
     if order is not None:
         n = torch.maximum(n, order.min_keep)
-    return flashinfer.sampling.top_k_renorm_probs(probs, torch.minimum(n.to(torch.int32), k))
+    return _top_k_renorm_probs(probs, torch.minimum(n.to(torch.int32), k))
 
 
 def apply_min_tokens_floor(probs: torch.Tensor, rows: HistoryRows) -> torch.Tensor:
@@ -886,8 +906,6 @@ def processed_logprobs(
     """Log-probs of ``tokens`` under the distribution they were drawn from:
     ``probs`` (after the penalty, temperature and min-p) filtered and floored
     as ``_filter_floor_and_draw`` does. 0 for greedy rows; graph-safe."""
-    import flashinfer
-
     tokens = tokens.long().view(-1, 1)
     floor = history is not None and history.stop_ids is not None
     if order is not None or floor:
@@ -897,8 +915,8 @@ def processed_logprobs(
         picked = filtered.gather(1, tokens)
     else:
         # FlashInfer's own order, as the draw: two renorms and no counting pass
-        first = flashinfer.sampling.top_k_renorm_probs(probs, torch.where(top_k > 0, top_k, probs.shape[1]))
-        then = flashinfer.sampling.top_p_renorm_probs(first, top_p)
+        first = _top_k_renorm_probs(probs, torch.where(top_k > 0, top_k, probs.shape[1]))
+        then = _top_p_renorm_probs(first, top_p)
         picked = torch.where(top_p[:, None] < 1.0, then.gather(1, tokens), first.gather(1, tokens))
     # a renormed near-certain token can land a ulp above 1
     return picked.squeeze(1).log().clamp_max(0)
@@ -1337,6 +1355,16 @@ class SeenTokenMask:
         self._seen_token_mask.scatter_(0, idx, True)
 
 
+class SamplingRows(NamedTuple):
+    """A step's per-row sampling settings on the device, as `Sampler.sample` and an eager verify read them."""
+    temperature: torch.Tensor
+    top_k: torch.Tensor
+    top_p: torch.Tensor
+    min_p: torch.Tensor | None  # None when no row filters by min-p
+    seed: torch.Tensor
+    order: "FilterOrder | None"
+
+
 @dataclass
 class Sampler(BaseSampler):
     device: torch.device
@@ -1441,28 +1469,16 @@ class Sampler(BaseSampler):
             if rand_offset is None:
                 self._advance_offsets(request_ids, kept_rids, logits)
             return tokens
-        order = self._gather_filter(configs)
-        temperature = torch.tensor([c.temperature for c in configs], device=logits.device)
-        top_k = torch.tensor([c.top_k if apply_filters else 0 for c in configs],
-                             device=logits.device, dtype=torch.int32)
-        top_p = torch.tensor([c.top_p if apply_filters else 1.0 for c in configs], device=logits.device)
+        temperature, top_k, top_p, min_p, seed, order = self._row_settings(configs, logits.device, apply_filters)
         if self.history is not None:
             # a windowed request's penalty is in ``history``, not the mask
             penalties = [c.presence_penalty for c in configs]
         else:
             penalties = [c.repetition_penalty for c in configs]
         r_pen = torch.tensor(penalties, device=logits.device)
-        min_p = (
-            torch.tensor([c.min_p for c in configs], device=logits.device)
-            if any(c.min_p > 0 for c in configs) else None
-        )
-        seed = torch.tensor([c.seed for c in configs], device=logits.device, dtype=torch.long)
         own_offsets = rand_offset is None
         if own_offsets:
-            rand_offset = torch.tensor(
-                [self._step_offset.get(rid, 0) for rid in request_ids],
-                device=logits.device, dtype=torch.long,
-            )
+            rand_offset = self.step_offsets(request_ids, logits.device)
 
         any_rep_pen = apply_penalty and any(p != 1.0 for p in penalties)
         any_greedy = any(c.temperature == 0 for c in configs)
@@ -1552,15 +1568,17 @@ class Sampler(BaseSampler):
         # FlashInfer consumes one offset unit per sampled row. The XPU kernel
         # consumes one Philox region per logit in its row, so advancing by one
         # would make consecutive decode steps reuse overlapping RNG regions.
-        offset_stride = _rng_offset_stride(
-            logits.device.type, logits.shape[-1],
-        )
+        self.advance_offsets(request_ids, kept_rids, _rng_offset_stride(logits.device.type, logits.shape[-1]))
+
+    def step_offsets(self, request_ids: list[str], device: torch.device) -> torch.Tensor:
+        """``[B]``: each request's offset, which its next draw reads."""
+        return torch.tensor([self._step_offset.get(rid, 0) for rid in request_ids], device=device, dtype=torch.long)
+
+    def advance_offsets(self, request_ids: list[str], kept_rids: "frozenset | None", stride: int) -> None:
+        """Move each of ``kept_rids``' offsets (None: every request's) by ``stride``."""
         for rid in request_ids:
-            if kept_rids is not None and rid not in kept_rids:
-                continue
-            self._step_offset[rid] = (
-                self._step_offset.get(rid, 0) + offset_stride
-            )
+            if kept_rids is None or rid in kept_rids:
+                self._step_offset[rid] = self._step_offset.get(rid, 0) + stride
 
     def _stage(self, rows: list[list[float]]) -> torch.Tensor:
         """Per-request settings ``[len(rows), B]`` on the device in one pinned H2D
@@ -1595,6 +1613,21 @@ class Sampler(BaseSampler):
             stop_ids=self.stop_ids,
         ), rows
 
+    def row_settings(self, request_ids: list[str], device: torch.device) -> SamplingRows:
+        """Each request's sampling settings, one row a request, as `sample` reads them with its filters on."""
+        return self._row_settings([self._sampling_config[rid] for rid in request_ids], device, True)
+
+    def _row_settings(self, configs: list[SamplingConfig], device: torch.device, apply_filters: bool) -> SamplingRows:
+        min_p = [c.min_p for c in configs]
+        return SamplingRows(
+            temperature=torch.tensor([c.temperature for c in configs], device=device),
+            top_k=torch.tensor([c.top_k if apply_filters else 0 for c in configs], device=device, dtype=torch.int32),
+            top_p=torch.tensor([c.top_p if apply_filters else 1.0 for c in configs], device=device),
+            min_p=torch.tensor(min_p, device=device) if any(p > 0 for p in min_p) else None,
+            seed=torch.tensor([c.seed for c in configs], device=device, dtype=torch.long),
+            order=self._gather_filter(configs),
+        )
+
     def _gather_filter(self, configs: list[SamplingConfig]) -> "FilterOrder | None":
         """This batch's ``FilterOrder``; ``None`` when the node lacks it or no
         row asks for HF's order."""
@@ -1602,6 +1635,56 @@ class Sampler(BaseSampler):
             return None
         dev = self._stage([[c.top_p_first for c in configs], [c.top_p_min_keep for c in configs]])
         return FilterOrder(top_p_first=dev[0] != 0, min_keep=dev[1].to(torch.int32))
+
+
+def _flashinfer_sampling(name: str):
+    def factory():
+        import flashinfer
+
+        return getattr(flashinfer.sampling, name)
+    return factory
+
+
+def _rocm_sampling(name: str):
+    def factory():
+        from mstar.engine.resources.sampler.rocm import sampling_from_probs
+
+        return sampling_from_probs(name)
+    return factory
+
+
+def _rocm_op(name: str):
+    def factory():
+        from mstar.engine.resources.sampler.rocm import sampling_op
+
+        return sampling_op(name)
+    return factory
+
+
+# FlashInfer's rejection samplers, reading one device seed/offset per row.
+# Every platform but ROCm keeps upstream FlashInfer, as before this dispatch.
+_top_p_sampling_from_probs = PlatformDispatch(
+    "top_p_sampling_from_probs",
+    rocm=_rocm_sampling("top_p_sampling_from_probs"),
+    default=_flashinfer_sampling("top_p_sampling_from_probs"),
+)
+_top_k_top_p_sampling_from_probs = PlatformDispatch(
+    "top_k_top_p_sampling_from_probs",
+    rocm=_rocm_sampling("top_k_top_p_sampling_from_probs"),
+    default=_flashinfer_sampling("top_k_top_p_sampling_from_probs"),
+)
+_sampling_from_probs = PlatformDispatch(
+    "sampling_from_probs",
+    rocm=_rocm_sampling("sampling_from_probs"),
+    default=_flashinfer_sampling("sampling_from_probs"),
+)
+# the renorms filter_top_k_top_p uses past the fused kernel's vocabulary
+_top_k_renorm_probs = PlatformDispatch(
+    "top_k_renorm_probs", rocm=_rocm_op("top_k_renorm_probs"), default=_flashinfer_sampling("top_k_renorm_probs"),
+)
+_top_p_renorm_probs = PlatformDispatch(
+    "top_p_renorm_probs", rocm=_rocm_op("top_p_renorm_probs"), default=_flashinfer_sampling("top_p_renorm_probs"),
+)
 
 
 class Draw(NamedTuple):
@@ -1626,11 +1709,9 @@ def _sample_cuda(
     return_probs: bool = False,
     fused_draw: bool = True,
 ) -> torch.Tensor | Draw:
-    """Sample normalized CUDA inputs with ``fused_sample`` where it covers the
-    step (``_fused_draw``), else FlashInfer; with ``return_probs``, also the distribution the
-    filters ran on."""
-    import flashinfer
-
+    """Sample normalized CUDA-device inputs with ``fused_sample`` where it
+    covers the step (``_fused_draw``), else FlashInfer's sampler; with
+    ``return_probs``, also the distribution the filters ran on."""
     # Pin the Triton prep kernel (writes probs) and the FlashInfer sampler
     # (reads probs) to the same device/stream so the write-before-read is
     # ordered without an explicit sync. Otherwise FlashInfer runs on the
@@ -1661,7 +1742,7 @@ def _sample_cuda(
             result = _filter_floor_and_draw(probs, top_k, top_p, seed, rand_offset, history, order)
         elif top_k_zero_count == logits.shape[0]:
             # top-k is off for every row
-            result = flashinfer.sampling.top_p_sampling_from_probs(
+            result = _top_p_sampling_from_probs(
                 probs, top_p,
                 deterministic=True,
                 seed=seed, offset=rand_offset,
@@ -1669,7 +1750,7 @@ def _sample_cuda(
         else:
             # top_k 0 is off: FlashInfer reads it as k=0, so a mixed batch's 0 rows drew token 0
             top_k = torch.where(top_k > 0, top_k, logits.shape[1])
-            result = flashinfer.sampling.top_k_top_p_sampling_from_probs(
+            result = _top_k_top_p_sampling_from_probs(
                 probs, top_k, top_p,
                 deterministic=True,
                 seed=seed, offset=rand_offset,
@@ -1694,12 +1775,10 @@ def _filter_floor_and_draw(
     order: FilterOrder | None,
 ) -> torch.Tensor:
     """Filter, apply the min-tokens floor, and draw; graph-safe."""
-    import flashinfer
-
     probs = filter_top_k_top_p(probs, top_k, top_p, order)
     if history is not None and history.stop_ids is not None:
         probs = apply_min_tokens_floor(probs, history)
-    return flashinfer.sampling.sampling_from_probs(probs, deterministic=True, seed=seed, offset=offset)
+    return _sampling_from_probs(probs, deterministic=True, seed=seed, offset=offset)
 
 
 def _sample_xpu(
@@ -1995,8 +2074,6 @@ def sample_accelerator_graphable_gpu(
                 min_p=min_p,
             )
     elif logits.device.type == "cuda":
-        import flashinfer
-
         with torch.cuda.device(logits.device):
             drawn = _fused_draw(
                 logits, temperature, top_k, top_p, seed, offset,
@@ -2024,7 +2101,7 @@ def sample_accelerator_graphable_gpu(
                 # Sampling is thus reproducible only within a fixed batch layout; under
                 # continuous batching (shifting positions) a request's stream is not.
                 # Measured in test/sampling_test/flashinfer_batch_test.py (raw FlashInfer).
-                samples = flashinfer.sampling.top_k_top_p_sampling_from_probs(
+                samples = _top_k_top_p_sampling_from_probs(
                     probs, torch.where(top_k > 0, top_k, logits.shape[1]), top_p, deterministic=True,
                     seed=seed, offset=offset,
                 )

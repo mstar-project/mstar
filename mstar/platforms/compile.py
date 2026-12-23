@@ -1,7 +1,9 @@
-"""The platform's inductor settings, applied to one compiled callable."""
+"""The platform's Inductor settings for one compiled callable or for the compile pool, and
+a process-wide fix to Inductor's autotuning."""
 
 from __future__ import annotations
 
+import copy
 import functools
 import logging
 from collections.abc import Callable
@@ -15,10 +17,14 @@ logger = logging.getLogger(__name__)
 
 
 def with_inductor_overrides(
-    fn: Callable[..., Any], num_tokens: int | None = None,
+    fn: Callable[..., Any],
+    num_tokens: int | None = None,
+    *,
+    rows: int | None = None,
+    is_packed: bool = False,
 ) -> Callable[..., Any]:
     """Wrap ``fn``, a ``torch.compile``'d callable, so it runs under the
-    platform's ``inductor_overrides(num_tokens)``.
+    platform's ``inductor_overrides(num_tokens, rows=rows, is_packed=is_packed)``.
 
     torch.compile compiles on call, not when wrapped, so the config is patched
     around every call. With no overrides ``fn`` is returned as is and costs
@@ -27,7 +33,9 @@ def with_inductor_overrides(
     This resolves ``current_platform``, so call it once the process has its
     device, not at import time.
     """
-    overrides = current_platform.inductor_overrides(num_tokens)
+    overrides = current_platform.inductor_overrides(
+        num_tokens, rows=rows, is_packed=is_packed,
+    )
     if not overrides:
         return fn
 
@@ -40,6 +48,95 @@ def with_inductor_overrides(
             return fn(*args, **kwargs)
 
     return forward
+
+
+def start_compile_pool() -> None:
+    """Build Inductor's compile pool under the platform's ``compile_pool_overrides``.
+
+    Call before the process's first compile, since the first caller builds the
+    one pool. The pool reads these when built, and keeps them after the patch.
+    A value set in the environment would stay in the config instead, and so in
+    every graph's cache key.
+    """
+    overrides = current_platform.compile_pool_overrides()
+    if not overrides:
+        return
+
+    import torch._inductor.config as inductor_config
+    from torch._inductor.async_compile import AsyncCompile
+
+    with inductor_config.patch(**overrides):
+        AsyncCompile.warm_pool()
+
+
+def _split_scan_minimum(meta: dict) -> int:
+    return meta.get("min_split_scan_rblock", 256)  # Inductor's default; it always sets the key
+
+
+def _below_split_scan_minimum(meta: dict, name: str, val: int) -> bool:
+    return (
+        meta.get("grid_type") == "SplitScanGrid"
+        and name.startswith("R") and name.endswith("BLOCK")
+        and val < _split_scan_minimum(meta)
+    )
+
+
+def _raise_split_scan_blocks(tuner: Any) -> None:
+    """Recompile, at the minimum block size, any of a split scan's configs below it."""
+    meta = tuner.inductor_meta
+    results = []
+    for result in tuner.compile_results:
+        cfg = result.config
+        low = [k for k, v in cfg.kwargs.items() if _below_split_scan_minimum(meta, k, v)]
+        if not low:
+            results.append(result)
+            continue
+        raised = copy.copy(cfg)
+        raised.kwargs = {**cfg.kwargs, **dict.fromkeys(low, _split_scan_minimum(meta))}
+        raised.found_by_coordesc = False  # retune from here, and cache what it finds
+        if tuner.fn.fn is None:  # compiled in a worker, which dropped the source
+            tuner.fn = tuner._reload_kernel().fn
+        results.append(tuner._precompile_config(raised))
+        logger.info("%s: raised a split scan's %s below the workspace minimum", meta.get("kernel_name"), low)
+    tuner.compile_results = results
+
+
+@functools.cache
+def keep_split_scans_in_their_workspace() -> None:
+    """Never launch a split scan with a block size below the one its workspace is sized for.
+    Process-wide; the engine installs it before anything compiles.
+
+    A split scan (a long 1-D ``cumsum``) sizes its look-back workspace for blocks of at
+    least ``config.triton.min_split_scan_rblock``. Coordinate descent's only lower bound is
+    zero, so it can tune below that, and the scan then writes past its workspace: an
+    illegal memory access, or a silent overwrite of what follows. Such a pick is then
+    cached, and comes back through compile workers, the autotune cache and the FX graph
+    cache. So the tuner refuses to step below the minimum, which bounds the candidates it
+    times, and every other config is raised to it where the parent process builds the
+    launchers it runs and starts tuning from. Upstream: pytorch/pytorch#197493.
+    """
+    try:
+        from torch._inductor.runtime.coordinate_descent_tuner import CoordescTuner
+        from torch._inductor.runtime.triton_heuristics import CachingAutotuner
+    except ImportError:
+        CoordescTuner = CachingAutotuner = None
+    if not (hasattr(CoordescTuner, "value_too_small") and hasattr(CachingAutotuner, "_make_launchers")):
+        logger.warning("Inductor's autotuner changed: split scans are not kept inside their workspace")
+        return
+    below_any = CoordescTuner.value_too_small
+
+    def value_too_small(self, name: str, val: int) -> bool:
+        return _below_split_scan_minimum(self.inductor_meta, name, val) or below_any(self, name, val)
+
+    make_launchers = CachingAutotuner._make_launchers
+
+    def _make_launchers(self) -> None:
+        if self.inductor_meta.get("grid_type") == "SplitScanGrid" and len(self.launchers) != len(self.compile_results):
+            _raise_split_scan_blocks(self)
+        make_launchers(self)
+
+    CoordescTuner.value_too_small = value_too_small
+    CachingAutotuner._make_launchers = _make_launchers
 
 
 @functools.cache

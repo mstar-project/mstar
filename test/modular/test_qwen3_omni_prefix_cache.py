@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from types import SimpleNamespace
 
 import pytest
@@ -16,6 +17,7 @@ from mstar.engine.resources.kv.manager import SpanCursor
 from mstar.engine.resources.kv.plan import KVPlanOutputs
 from mstar.engine.resources.position.config import PositionConfig
 from mstar.engine.resources.position.manager import RopeManager
+from mstar.engine.state.adapters import kv_layouts
 from mstar.model.qwen3_omni.components.rope import get_rope_index_vision
 from mstar.model.qwen3_omni.config import (
     TALKER_KV,
@@ -25,7 +27,16 @@ from mstar.model.qwen3_omni.config import (
     THINKER_TEXT_DECODE,
     Qwen3OmniModelConfig,
 )
-from mstar.model.qwen3_omni.qwen3_omni_model import TEXT_BEFORE, Qwen3OmniModel, image_span
+from mstar.model.qwen3_omni.qwen3_omni_model import (
+    SECONDS_PER_GRID,
+    TEXT_BEFORE,
+    VIDEO_SECONDS_PER_GRID,
+    VISION_GRID,
+    VISION_GRIDS,
+    Qwen3OmniModel,
+    ThinkerPrefill,
+    image_span,
+)
 from mstar.model.qwen3_omni.submodules import AudioEncoderSubmodule, ThinkerSubmodule, VisionEncoderSubmodule
 from mstar.testing_utils.engine import make_engine, make_mgmt
 from mstar.testing_utils.resource import StubResource
@@ -64,34 +75,34 @@ def thinker():
         vision=SimpleNamespace(spatial_merge_size=2, deepstack_visual_indexes=[1, 2]),
     )
     thinker = ThinkerSubmodule(thinker_model=_StubThinker(), config=config)
-    thinker.node_resources = {THINKER_POS: RopeManager(
+    thinker.kv = SimpleNamespace(_check_open=lambda call: None, label="main", positions=RopeManager(
         config=PositionConfig(kv_cache=THINKER_KV), device=torch.device("cpu"), dtype=torch.float32,
-    )}
+    ))
     return thinker
 
 
 def _prepare(thinker, walk: str, inputs: dict, held: CachedPrefix | None = None, rid: str = RID):
-    info = SimpleNamespace(rid_handle=rid, step_metadata={"text_before": 1})
+    info = SimpleNamespace(rid_handle=rid, step_metadata={"text_before": 1, VISION_GRID: [1, 4, 6]})
     prepared = thinker.prepare_inputs(walk, info, inputs)
     if held is None:
         return prepared
     engine = make_engine(
         _runner=StepRunner(
-            {THINKER_KV: _Holding(held.tokens, held.position), THINKER_POS: thinker.node_resources[THINKER_POS]},
+            {THINKER_KV: _Holding(held.tokens, held.position), THINKER_POS: thinker.kv.positions},
             node_resources={NODE: [THINKER_KV, THINKER_POS]},
         ),
         _submodules={NODE: make_mgmt(submodule=thinker)},
         _keyed_walks={NODE: {"prefill_text", "prefill_vision", "prefill_audio"}},
     )
     batch = SimpleNamespace(
-        node_name=NODE, cached_rids=set(), per_request_info_wrapped={rid: info},
+        node_name=NODE, cached_rids=set(), per_request_info_wrapped={rid: info}, per_request_input_metadata={},
         step_context=StepContext(request_ids=(rid,), graph_walk=walk, slot=0, capture=False),
     )
     return engine._skip_cached_prefix(batch, rid, prepared)
 
 
 def test_a_cut_text_walk_prepared_again_is_planned_where_the_cache_keyed_it(thinker):
-    rope = thinker.node_resources[THINKER_POS]
+    rope = thinker.kv.positions
     rope._counters[RID] = {"main": 10}
     text = {"text_inputs": [torch.arange(8, 14).repeat(2)]}
 
@@ -109,9 +120,8 @@ def test_a_cut_text_walk_prepared_again_is_planned_where_the_cache_keyed_it(thin
 def test_a_cut_vision_walk_cuts_its_masks_and_deepstack_with_the_embeds(thinker):
     image = {
         "vision_embeds": [torch.randn(6, HIDDEN)], "deepstack": [torch.randn(6, HIDDEN)] * 2,
-        "image_grid_thw": [torch.tensor([1, 4, 6])],
     }
-    thinker.node_resources[THINKER_POS].ingest_request(RID)
+    thinker.kv.positions.ingest_request(RID)
     whole = _prepare(thinker, "prefill_vision", image)
 
     cut = thinker.split_inputs("prefill_vision", SimpleNamespace(rid_handle=RID), whole, 3, whole.input_seq_len)
@@ -124,11 +134,11 @@ def test_a_cut_vision_walk_cuts_its_masks_and_deepstack_with_the_embeds(thinker)
 
 
 def test_an_images_deepstack_lands_on_its_vision_rows_between_the_text_around_it(thinker):
-    thinker.node_resources[THINKER_POS]._counters[RID] = {"main": 10}
+    thinker.kv.positions._counters[RID] = {"main": 10}
     deepstack = [torch.arange(1, 7, dtype=torch.float)[:, None].expand(6, HIDDEN) * (i + 1) for i in range(2)]
     image = {
         "vision_embeds": [torch.randn(6, HIDDEN)], "deepstack": deepstack,
-        "image_grid_thw": [torch.tensor([1, 4, 6])], "text_inputs": [torch.arange(8, 12), torch.arange(12, 15)],
+        "text_inputs": [torch.arange(8, 12), torch.arange(12, 15)],
     }
 
     row = _prepare(thinker, "prefill_vision", image)
@@ -142,7 +152,7 @@ def test_an_images_deepstack_lands_on_its_vision_rows_between_the_text_around_it
 
 
 def test_a_cut_row_of_text_around_a_clip_is_the_tail_of_the_whole_row(thinker):
-    rope = thinker.node_resources[THINKER_POS]
+    rope = thinker.kv.positions
     rope._counters[RID] = {"main": 10}
     before, after = torch.arange(8, 12), torch.arange(12, 15)
     clip = {"audio_embeds": [torch.randn(28, HIDDEN)], "text_inputs": [before, after]}
@@ -160,7 +170,8 @@ def test_a_cut_row_of_text_around_a_clip_is_the_tail_of_the_whole_row(thinker):
     assert torch.equal(cut.tensor_inputs["text_token_ids"], torch.cat([before, after]))
 
     step = thinker.declare_step("prefill_audio", [RID], [cut])
-    rope.commit(step.steps[THINKER_POS], StepContext((RID,), "prefill_audio", slot=0, capture=False))
+    position = PositionStep(segments=step.segments, advance=step.state[THINKER_KV].advance)
+    rope.commit(position, StepContext((RID,), "prefill_audio", slot=0, capture=False))
     assert rope.position(RID, "main") == 10 + whole.tensor_inputs["mrope_pos_advance"], (
         "decode would start at another position than it does after the whole row"
     )
@@ -169,13 +180,12 @@ def test_a_cut_row_of_text_around_a_clip_is_the_tail_of_the_whole_row(thinker):
 def test_each_cut_row_of_a_mixed_step_moves_its_own_counter_past_its_whole_walk(thinker):
     # The cache holds 6 of 12 text tokens, 28 of a clip's 30 slots, and 3 of an image's 8 slots,
     # which advance the counter by 5. A partly held item leaves the counter at its start.
-    rope = thinker.node_resources[THINKER_POS]
+    rope = thinker.kv.positions
     rows = {
         "text": ("prefill_text", {"text_inputs": [torch.arange(8, 14).repeat(2)]}, 10, CachedPrefix("main", 6, 16)),
         "clip": ("prefill_audio", {"audio_embeds": [torch.zeros(28, HIDDEN)]}, 20, CachedPrefix("main", 28, 20)),
         "image": ("prefill_vision", {
             "vision_embeds": [torch.randn(6, HIDDEN)], "deepstack": [torch.randn(6, HIDDEN)] * 2,
-            "image_grid_thw": [torch.tensor([1, 4, 6])],
         }, 30, CachedPrefix("main", 3, 30)),
     }
     inputs = []
@@ -186,7 +196,8 @@ def test_each_cut_row_of_a_mixed_step_moves_its_own_counter_past_its_whole_walk(
         inputs.append(cut)
 
     step = thinker.declare_step(THINKER_MIXED, list(rows), inputs)
-    rope.commit(step.steps[THINKER_POS], StepContext(tuple(rows), THINKER_MIXED, slot=0, capture=False))
+    position = PositionStep(segments=step.segments, advance=step.state[THINKER_KV].advance)
+    rope.commit(position, StepContext(tuple(rows), THINKER_MIXED, slot=0, capture=False))
 
     assert [cut.input_seq_len for cut in inputs] == [6, 2, 5], "a row ran slots the cache already holds"
     assert [rope.position(rid, "main") for rid in rows] == [22, 50, 35], (
@@ -196,10 +207,10 @@ def test_each_cut_row_of_a_mixed_step_moves_its_own_counter_past_its_whole_walk(
 
 def test_an_images_span_is_what_its_positions_place():
     grid, start = (1, 30, 40), 7
-    positions = get_rope_index_vision(torch.tensor(grid), start + 1, position_id_per_seconds=25, spatial_merge_size=2)
+    positions = get_rope_index_vision(grid, start + 1, position_id_per_seconds=25, spatial_merge_size=2)
 
     # the end sentinel sits one past the image's last position, and the next walk one past that
-    assert image_span(torch.tensor(grid), 2) == (positions.shape[1] + 2, int(positions.max()) + 2 - start), (
+    assert image_span(grid, 2) == (positions.shape[1] + 2, int(positions.max()) + 2 - start), (
         "the layout's image span disagrees with the positions its walk places"
     )
 
@@ -209,7 +220,7 @@ def test_vision_positions_match_transformers(grid, seconds_per_grid):
     hf = pytest.importorskip("transformers.models.qwen3_omni_moe.modeling_qwen3_omni_moe")
     start, per_second = 37, 13.0
     ours = get_rope_index_vision(
-        torch.tensor(grid), start, per_second, spatial_merge_size=2, seconds_per_grid=seconds_per_grid,
+        grid, start, per_second, spatial_merge_size=2, seconds_per_grid=seconds_per_grid,
     )
 
     # transformers' get_rope_index: a frame group's temporal index is its time, every axis offset by the start
@@ -286,6 +297,11 @@ def model():
     return model
 
 
+def _converted(model, out) -> dict:
+    """The layouts a data worker builds from what ``process_prompt`` returned."""
+    return kv_layouts(model.declare_state(), out.metadata["state_layout"], out.metadata.get("keyed_spans", {}))
+
+
 def _prompt(model, modalities: list[str], tensors: dict | None, **kwargs):
     texts = ["Say what you see."] * modalities.count("text")
     return model.process_prompt(texts, modalities, ["text"], tensors=tensors, **kwargs)
@@ -304,9 +320,9 @@ _PROMPTS = {
 @pytest.mark.parametrize(("modalities", "tensors", "items"), _PROMPTS.values(), ids=_PROMPTS.keys())
 def test_the_layout_lists_each_walk_the_schedule_runs_with_the_slots_it_writes(model, modalities, tensors, items):
     out = _prompt(model, modalities, tensors)
-    layout = out.metadata["kv_layout"][THINKER_KV]["main"].spans
+    layout = out.metadata["state_layout"][THINKER_KV]["main"].spans
 
-    ((walk, bind, lead),) = model._build_thinker_prefill_schedule(modalities)
+    ((walk, bind, lead, _),) = model._build_thinker_prefill_schedule(modalities)
     segments = out.new_input_tensors[bind["text_inputs"]]
     assert [name for name, value in out.new_input_tensors.items() if name.startswith("text_inputs") and value] == [
         bind["text_inputs"]
@@ -389,41 +405,86 @@ _STEPS = {
 }
 
 
-def _row_slots(model, walk: str, bind: dict, lead: int, signals: dict) -> list[int]:
+def _row_slots(model, prefill: ThinkerPrefill, out) -> list[int]:
     """What a schedule entry's row writes, piece by piece: its text, and its attachment with two sentinels."""
+    signals, bind = out.new_input_tensors, prefill.bind
     texts = [len(ids) for ids in signals[bind["text_inputs"]]]
-    if walk == "prefill_text":
+    if prefill.walk == "prefill_text":
         return texts
-    if walk == "prefill_audio":
+    if prefill.walk == "prefill_audio":
         item = model.config.audio_encoder.tokens_for_frames(signals[bind["audio_features"]][0].shape[-1]) + 2
     else:
-        item = int(signals[bind["image_grid_thw"]][0].prod()) // model.config.vision.spatial_merge_size ** 2 + 2
-    return [*texts[:lead], item, *texts[lead:]]
+        grid = out.metadata[VISION_GRIDS][prefill.item.modality][prefill.item.index]
+        item = math.prod(grid) // model.config.vision.spatial_merge_size ** 2 + 2
+    return [*texts[:prefill.text_before], item, *texts[prefill.text_before:]]
 
 
 @pytest.mark.parametrize(("modalities", "tensors", "kwargs", "steps"), _STEPS.values(), ids=_STEPS.keys())
 def test_the_layout_says_where_each_step_the_schedule_runs_ends(model, modalities, tensors, kwargs, steps):
     out = _prompt(model, modalities, tensors, **kwargs)
-    layout = out.metadata["kv_layout"][THINKER_KV]["main"]
+    layout = _converted(model, out)[THINKER_KV]["main"]
     schedule = model._build_thinker_prefill_schedule(modalities)
     cursor = SpanCursor(tuple(PrefixSpan(*row) for row in layout.row()[0]))
 
-    assert [walk for walk, _, _ in schedule] == [walk for walk, _ in steps]
-    for (walk, bind, lead), (_, count) in zip(schedule, steps, strict=True):
-        step = cursor.next_step(walk)
-        assert len(step) == count, f"{walk} would look up {len(step)} spans where its step writes {count}"
-        assert [span.length for span in step] == _row_slots(model, walk, bind, lead, out.new_input_tensors), (
+    assert [prefill.walk for prefill in schedule] == [walk for walk, _ in steps]
+    for prefill, (_, count) in zip(schedule, steps, strict=True):
+        step = cursor.next_step(prefill.walk)
+        assert len(step) == count, f"{prefill.walk} would look up {len(step)} spans where its step writes {count}"
+        assert [span.length for span in step] == _row_slots(model, prefill, out), (
             "the lookup would sum other slots than the row writes, and drop the layout"
         )
         cursor.done += len(step)
     assert cursor.done == len(layout.spans)
 
 
+def test_each_vision_step_carries_its_own_attachments_grid(model):
+    modalities = ["image", "video", "text", "audio", "image"]
+    tensors = {"image_inputs": [_image(), _image(128)], "video_inputs": [_VIDEO], "audio_inputs": [_CLIP]}
+    out = _prompt(model, modalities, tensors, **_VIDEO_INPUTS)
+
+    steps = model.walk_plan("Thinker", modalities, ["text"], out.new_input_tensors, out.metadata)
+    vision = [
+        {key: step.step_metadata[key] for key in (VISION_GRID, SECONDS_PER_GRID) if key in step.step_metadata}
+        for step in steps if step.walk == _V
+    ]
+    # the video's 2 frames per temporal patch at 2 fps are a second per grid
+    assert vision == [
+        {VISION_GRID: [1, 4, 6]}, {VISION_GRID: [2, 4, 6], SECONDS_PER_GRID: 1.0}, {VISION_GRID: [1, 8, 6]},
+    ], (
+        "a vision step got another attachment's grid, so its encoder and positions would size the wrong media"
+    )
+
+
+def test_a_prompt_without_images_or_video_carries_no_grids(model):
+    out = _prompt(model, ["audio", "text"], {"audio_inputs": [_CLIP]})
+    assert VISION_GRIDS not in out.metadata
+
+
+def test_a_videos_walk_moves_the_counter_as_far_as_the_layout_says(thinker, model):
+    out = _prompt(model, ["video", "text"], {"video_inputs": [_VIDEO]}, **_VIDEO_INPUTS)
+    (video,) = [span for span in out.metadata["state_layout"][THINKER_KV]["main"].spans if span.kind == "digest"]
+    grids = out.metadata[VISION_GRIDS]
+    assert thinker.config.thinker.position_id_per_seconds == model.config.thinker.position_id_per_seconds
+
+    rows = math.prod(grids["video"][0]) // 4
+    info = SimpleNamespace(rid_handle=RID, step_metadata={
+        TEXT_BEFORE: 0, VISION_GRID: grids["video"][0], SECONDS_PER_GRID: grids[VIDEO_SECONDS_PER_GRID][0],
+    })
+    thinker.kv.positions.ingest_request(RID)
+    row = thinker.prepare_inputs("prefill_vision", info, {
+        "vision_embeds": [torch.randn(rows, HIDDEN)], "deepstack": [torch.randn(rows, HIDDEN)] * 2,
+    })
+
+    assert int(row.tensor_inputs["mrope_pos_advance"]) == video.advance != rows + 2, (
+        "the video's walk and the layout move the position by different amounts"
+    )
+
+
 def test_a_step_writes_its_talker_rows_as_one_span(model):
     tensors = {"audio_inputs": [torch.zeros(16000)]}
     out = model.process_prompt(["Say it."], ["audio", "text"], ["audio"], tensors=tensors)
-    thinker = out.metadata["kv_layout"][THINKER_KV]["main"].spans
-    talker = out.metadata["kv_layout"][TALKER_KV]["main"].spans
+    thinker = out.metadata["state_layout"][THINKER_KV]["main"].spans
+    talker = out.metadata["state_layout"][TALKER_KV]["main"].spans
     assert {span.walk for span in thinker} == {"prefill_audio"}
     assert [span.walk for span in talker] == ["talker_prefill", "talker_last_prefill"], (
         "the Talker gets one item a Thinker step, so its layout has one span a step"
@@ -435,7 +496,7 @@ def test_a_prompt_with_a_video_keys_only_its_leading_text(model):
         model, ["text", "video", "text"], {"video_inputs": [torch.zeros(4, 3, 64, 96)]},
         input_metadata={"video_inputs": [{"video_sample_fps": 2.0}]},
     )
-    layout = out.metadata["kv_layout"][THINKER_KV]["main"]
+    layout = _converted(model, out)[THINKER_KV]["main"]
 
     assert [span.kind for span in layout.spans[:layout.keyed_count()]] == ["ids"], (
         "a prompt with a video keyed other than its leading text"
@@ -469,11 +530,13 @@ def test_a_request_with_no_audio_output_builds_no_talker_masks(thinker, walk):
         "prefill_audio": {"audio_embeds": [torch.randn(6, HIDDEN)], "text_inputs": [torch.arange(8, 12)]},
         "prefill_vision": {
             "vision_embeds": [torch.randn(6, HIDDEN)], "deepstack": [torch.randn(6, HIDDEN)] * 2,
-            "image_grid_thw": [torch.tensor([1, 4, 6])], "text_inputs": [torch.arange(8, 12)],
+            "text_inputs": [torch.arange(8, 12)],
         },
     }[walk]
-    thinker.node_resources[THINKER_POS]._counters[RID] = {"main": 0}
-    info = SimpleNamespace(rid_handle=RID, step_metadata={"text_before": 1, "audio_output": False})
+    thinker.kv.positions._counters[RID] = {"main": 0}
+    info = SimpleNamespace(
+        rid_handle=RID, step_metadata={"text_before": 1, "audio_output": False, VISION_GRID: [1, 4, 6]},
+    )
 
     row = thinker.prepare_inputs(walk, info, inputs)
 

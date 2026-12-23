@@ -19,10 +19,17 @@ KV_CACHE = keys.KV_CACHE
 ATTN = "attn"
 GDN_STATE = "gdn_state"
 LINEAR_ATTN = "linear_attn"
-ROPE = keys.ROPE
 SAMPLER = keys.SAMPLER
-# the ViT tower's cacheless attention, on the `vision_encoder` node
+# whether a step's tokens split over the LLM's SP ranks
+LLM_SHARD = "llm_shard"
+# the ViT tower's tokens and its cacheless attention over them, on the `vision_encoder` node
+VISION_TOKENS = keys.VISION_TOKENS
 VISION_ATTN = keys.VISION_ATTN
+# the GDN state's conv update, with no spec of its own: the `LinearAttnSpec` under `LINEAR_ATTN` runs both kernels
+CONV = "gdn_conv"
+# Speculative decoding with the checkpoint's MTP layer (`Qwen3_5Config.mtp_num_draft_tokens`): the Value holding the
+# MTP layer's output at a verify step's anchor, which it drafts from, and its first draft
+MTP_SEED = "mtp_seed"
 
 
 # The ViT tower's config is the shared Qwen one (read off ``config.json``'s
@@ -67,7 +74,11 @@ class Qwen3_5Config:
     mrope_interleaved: bool = False
     partial_rotary_factor: float = 1.0
     mtp_num_hidden_layers: int = 0
+    mtp_use_dedicated_embeddings: bool = False
     mamba_ssm_dtype: str = "float32"
+    # Not the checkpoint's: the drafts each decode step verifies, from the deployment's `model_kwargs`. 0 serves
+    # without the MTP layer.
+    mtp_num_draft_tokens: int = 0
     # Filled from the tokenizer at model construction; see `stop_token_ids`.
     extra_stop_token_ids: tuple[int, ...] = ()
 
@@ -113,19 +124,11 @@ class Qwen3_5Config:
         return [i for i, t in enumerate(self.layer_types) if t == FULL_ATTENTION]
 
     @property
+    def mtp_layer(self) -> int:
+        """The MTP layer's id in the KV array, one past the stack's."""
+        return self.num_hidden_layers
+
+    @property
     def rotary_dim(self) -> int:
         """Only part of each head is rotated; mrope_section covers half of it."""
         return int(self.head_dim * self.partial_rotary_factor)
-
-    def resource_layer_index(self, layer_idx: int) -> int:
-        """Where a stack layer sits among *its own* resource's layers.
-
-        The KV cache holds only full-attention layers and the recurrent pool
-        only linear ones; a stack index would read another layer's state.
-        """
-        same = (
-            self.linear_layer_indices
-            if self.layer_types[layer_idx] == LINEAR_ATTENTION
-            else self.full_layer_indices
-        )
-        return same.index(layer_idx)

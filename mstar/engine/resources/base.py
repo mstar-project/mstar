@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from enum import IntEnum
@@ -11,7 +11,7 @@ import torch
 
 from mstar.distributed.communication import JointGroups
 from mstar.engine.resources.resident_hooks import ResidentHooks
-from mstar.engine.resources.spec import NodeResourceSpec, ResourceReqConfig
+from mstar.engine.resources.spec import NodeResourceSpec, ResourceReqConfig, require_unscaled_dtype
 from mstar.engine.resources.step import ADMIT_OK, AdmitOutcome, BucketKey, ResourceStep, StepContext
 
 if TYPE_CHECKING:
@@ -24,7 +24,9 @@ if TYPE_CHECKING:
         PiecewiseConfigType,
     )
     from mstar.engine.resources.attn.workspace import WorkspacePool
+    from mstar.engine.resources.context_parallel import ContextParallel
     from mstar.engine.resources.kv.transfer import TransferEngineInfo
+    from mstar.model.submodule_base import NodeInputs
 
 
 @dataclass(frozen=True)
@@ -43,6 +45,21 @@ class CGSlotSpec:
     def num_tokens(self):
         return self.bucket.num_tokens
 
+    @property
+    def max_row_tokens(self) -> int:
+        """The most tokens one row of this bucket can carry: a batched capture
+        gives every row the same share, a packed one may give one row all."""
+        # deferred: the config module reaches back here through the submodule base
+        from mstar.engine.accelerator_graph_config import (
+            AcceleratorGraphConfigType,
+            PiecewiseConfigType,
+        )
+
+        kind = self.config.get_config_type()
+        if kind in (AcceleratorGraphConfigType.BASIC_BATCHED, PiecewiseConfigType.BATCHED):
+            return self.bucket.num_tokens // max(self.bucket.bs, 1)
+        return self.bucket.num_tokens
+
     def __str__(self) -> str:
         return f"{self.bucket} slot={self.slot}"
 
@@ -52,6 +69,17 @@ class CGSlotKey:
     bucket: BucketKey
     slot: int
     label: str
+
+
+def head_shards(group: JointGroups | None, tp_only: bool = False) -> int:
+    """How many ways a node's ranks split its attention heads: its TP and SP ranks (CFG ranks run
+    whole branches, every head), or TP alone (``tp_only``) where its pools place positions over the
+    SP ranks (``PagedKVConfig.context_parallel``), or for a resource over pools every SP rank
+    stores whole (``NodeResourceSpec.storage``)."""
+    if group is None:
+        return 1
+    tp = group.tp_group.world_size
+    return tp if tp_only else tp * group.sp_group.world_size
 
 
 @dataclass(frozen=True)
@@ -65,10 +93,11 @@ class EngineResourceInfo:
     device: torch.device
     joint_comm_group: JointGroups | None = None
     transfer_engine_info: "TransferEngineInfo | None" = None
-    kv_dtype: torch.dtype = torch.bfloat16
-    # the dtype this resource's nodes compute in (their autocast dtype); None when they
-    # disagree or run outside autocast
+    # the dtype this resource's nodes compute in (``NodePrecision.compute_dtype``:
+    # autocast's, else the params'), on every worker; None when they disagree or one has none
     compute_dtype: torch.dtype | None = None
+    # each of its nodes' resolved dtype, to name them when there is no common one
+    node_dtypes: "Mapping[str, torch.dtype | None]" = field(default_factory=dict)
     # Whether this logical resource has consumers in another worker instance.
     needs_remote_transfer: bool = True
     # this resource's local nodes
@@ -85,17 +114,40 @@ class EngineResourceInfo:
     # the prefix caches this engine opens (`opening_prefix_caches`), decided
     # before any resource is built, for one that sizes itself by its own
     prefix_caches: frozenset[str] = frozenset()
+    # whether every SP rank holds this resource's heads whole, so they split over TP alone: its
+    # nodes' pools place positions over the SP ranks (``PagedKVConfig.context_parallel``), or it is
+    # a pool stored ``copied`` or a resource over such pools alone (``NodeResourceSpec.storage``)
+    replicated_over_sp: bool = False
     # what each step may still copy to the host once its outputs are sent, or on a pass that runs no step
     host_allowance: StepAllowance | None = None
 
     @property
     def head_shards(self) -> int:
-        """How many ways the node's ranks split its attention heads, which each
-        builder sizes head counts by: its TP × SP ranks (CFG ranks run whole
-        branches, every head). A ragged resource declaring
-        ``RaggedAttentionConfig.shard_over_sp=False`` splits over TP only."""
-        group = self.joint_comm_group
-        return 1 if group is None else group.tp_group.world_size * group.sp_group.world_size
+        """How many ways the node's ranks split its attention heads, which each builder sizes head
+        counts by (`head_shards`). A ragged resource splits over TP only, unless it attends a label
+        its node's sequence shard splits (``RaggedAttentionSpec.sp_exchange``, derived): over TP x SP
+        then, even where the node's pools place positions."""
+        return head_shards(self.joint_comm_group, self.replicated_over_sp)
+
+    def resolve_dtype(self, declared: torch.dtype | None, resource_key: str) -> torch.dtype:
+        """A resource's storage dtype: its spec's, else its nodes' common dtype.
+
+        Never the engine-wide dtype, never a silent fp32, and never a quantized
+        dtype: fp8 KV needs scales, so it arrives through a quant config.
+        """
+        if declared is not None:
+            return require_unscaled_dtype(declared, f"resource {resource_key!r} dtype")
+        if self.compute_dtype is not None:
+            return self.compute_dtype
+        dtypes = {node: str(dtype) for node, dtype in sorted(self.node_dtypes.items())}
+        if len(set(self.node_dtypes.values())) > 1:
+            reason = f"its nodes run in different dtypes {dtypes}"
+        else:
+            reason = f"its nodes {dtypes} keep their build dtypes without autocast"
+        raise ValueError(
+            f"resource {resource_key!r} declares no dtype and {reason}; set "
+            "`dtype` on its config, or `resources.<key>.dtype` in YAML"
+        )
 
     def dependency(self, key: str) -> NodeResourceSpec:
         spec = self.dependencies.get(key)
@@ -118,12 +170,21 @@ class CachedPrefix(NamedTuple):
     position: int
 
 
-@dataclass
+@dataclass(slots=True)
 class CachedLease:
-    """Rank 0's lease of a stream's cached prefix, which a TP follower takes as given: its ``pages``, and the
-    ones it ``lent``, which another request holds and so take no room."""
-    pages: list[int]
-    lent: list[int]
+    """Rank 0's lease of a resource's cached prefix, which a TP follower takes as given. Each resource that
+    leases subclasses it with what its followers need, as an ``@dataclass(slots=True)`` with a tag in
+    ``wire_types._TYPES``, so the wire carries it by that tag."""
+
+
+@dataclass(slots=True)
+class CachedSnapshot(CachedLease):
+    """Rank 0's lease of the recurrent state under a stream's cached prefix, which a TP follower takes as given:
+    the snapshot ``slot`` (None where none fits), the ``tokens`` it restores and the KV cache's ``hit`` it was cut
+    from."""
+    slot: int | None
+    tokens: int
+    hit: int
 
 
 class Residency(IntEnum):
@@ -203,6 +264,35 @@ class Resource(ResidentHooks, ABC):
     def can_capture(self) -> bool:
         return True
 
+    def can_capture_step(self, step, spec: CGSlotSpec | None = None) -> bool:
+        """Whether a graph captured over ``step``, this resource's part of a declared step, replays as it ran:
+        `can_capture`, unless the answer depends on the step.
+
+        The graph runners ask once per capture bucket, ``spec``, over one step of the bucket's config (its widest
+        bucket's in `AcceleratorGraphRunner`, its region's first shape's in `PiecewiseAcceleratorGraphRunner`),
+        so an answer read off ``step`` holds for the whole config, and one that depends on the bucket reads ``spec``
+        (`CGSlotSpec.max_row_tokens` bounds the rows a replay of it carries). A bucket some resource refuses is
+        warmed up and runs eagerly; a config whose every bucket is refused captures nothing. Answer from these and
+        the resource's configuration alone, never per-rank state, so every rank refuses the same buckets.
+        ``spec`` is None when the caller asks about the step alone."""
+        return self.can_capture()
+
+    def can_replay_step(self, graph_walk: str, inputs: Sequence[NodeInputs] | None) -> bool:
+        """Whether this step can replay a whole-forward capture, before bucket selection.
+
+        Unlike `can_capture_step`, this sees the real, unpadded rows. Before input preparation
+        the plan thread passes None. Return False then to defer the decision until the inputs
+        are ready. A refusal on prepared inputs runs the step eagerly. Use only facts shared
+        by all ranks.
+        """
+        return True
+
+    @property
+    def deferred_bytes(self) -> int:
+        """Device memory this resource keeps free for tensors it holds none of at load, which the capture plan
+        leaves out of what it gives graphs."""
+        return 0
+
     # this resource's key among the engine's resources, set by `build_resource`
     resource_key: str | None = None
 
@@ -235,12 +325,23 @@ class Resource(ResidentHooks, ABC):
     # Whether this resource's step on a node is the node's own segments
     # (``SubmoduleStep.segments``: a request's span of tokens each, in the order the node
     # packs its rows), so the node declares nothing for it: ``engine_step`` adds a
-    # ``ResourceStep`` of them under the resource's key (the LoRA pool, whose rows are the
-    # node's tokens).
+    # ``ResourceStep`` of them (and of its ``combined_labels``) under the resource's key (the
+    # LoRA pool, whose rows are the node's tokens; the sequence shard).
     steps_from_segments: bool = False
 
     # stays correct when a hit skips the front of a request; required of every resource on a keyed node
     prefix_skip_safe: bool = False
+    # stays correct when a pool it depends on has a `placement`; the engine refuses to load it otherwise
+    supports_context_parallel: bool = False
+    # stays correct on a node whose steps split over its SP ranks (`SeqShardSpec`); the engine
+    # refuses to load it on one otherwise
+    supports_split_steps: bool = False
+
+    @property
+    def placement(self) -> "ContextParallel | None":
+        """How this resource places token positions over ranks (`PagedKVConfig.context_parallel`);
+        None for one that doesn't."""
+        return None
 
     def enable_prefix_cache(self, root: bytes, walks: dict[str, KeyedWalks] | None = None) -> None:
         """Open whatever this resource keeps across requests, under ``root``. The
@@ -271,6 +372,11 @@ class Resource(ResidentHooks, ABC):
         """The longest prefix up to ``prefix`` this resource can serve, for a
         resource that holds only some lengths."""
         return prefix
+
+    def next_step_len(self, rid: str, node_name: str, graph_walk: str) -> int | None:
+        """The tokens the request's next step of this walk writes, for a resource that was handed them with the
+        request, before the step's inputs exist (`Engine.next_step_len`). None where it can't say."""
+        return None
 
     @property
     def chunk_alignment(self) -> int:
@@ -312,16 +418,19 @@ class Resource(ResidentHooks, ABC):
         """Called for a walk the cache served whole, since that walk never admits or commits."""
         return
 
-    def lease_cached_prefix(self, rid: str, node_name: str, graph_walk: str) -> CachedLease | None:
-        """On rank 0 of a TP node, lease the request's cached prefix as its step is sent and
-        return the lease, or None."""
+    def lease_cached_prefix(
+        self, rid: str, node_name: str, graph_walk: str,
+    ) -> CachedLease | None:
+        """On rank 0 of a TP node, lease the request's cached prefix and return the lease, or None. It leases
+        when the micro scheduler measures a chunkable row (`Engine.unserved_len`), or else when the step is sent;
+        the send then gets back the lease taken first. The followers' `adopt_cached_prefix` takes it back as it is."""
         return None
 
     def adopt_cached_prefix(
         self, rid: str, node_name: str, graph_walk: str, lease: CachedLease, caught_up: bool,
     ) -> bool:
-        """On a TP follower, take rank 0's ``lease``. False until this rank holds its pages too, and
-        raises if it still lacks them once ``caught_up``."""
+        """On a TP follower, take rank 0's ``lease``, the pages it counts lent included. False until this rank
+        holds its pages too, and raises if it still lacks them once ``caught_up``."""
         return True
 
     def release_cached_prefix(self, rid: str, node_name: str, graph_walk: str) -> None:
@@ -409,6 +518,10 @@ class Resource(ResidentHooks, ABC):
         A resource that overrides it asks nothing more of a waiting request (`ask` returns None) only once `reserve`
         would take nothing for it, and the request may then start wherever it stands in this resource's queue."""
         return 0
+
+    def bind_oldest_return(self, is_oldest_return: Callable[[str], bool]) -> None:
+        """Provide the predicate for the oldest asker waiting to return on this resource."""
+        return
 
     def unreserve(self, rid: str) -> None:
         """Give back what `reserve` took, because another resource ``rid`` asks didn't fit."""
@@ -526,7 +639,8 @@ class Resource(ResidentHooks, ABC):
         return snapshot
 
     def reset_request(self, rid: str, free: bool=False):
-        """For clearing dummy RIDs during cuda graph capture"""
+        """Clear a dummy rid's state: during accelerator graph capture, after each replayed step
+        and when a pre-plan is discarded."""
         return
 
     # Pre-planning
@@ -631,6 +745,12 @@ class Resource(ResidentHooks, ABC):
         return 0.0
 
     # Engine lifecycle
+
+    def check_captures(self, node: str, configs: list[AcceleratorGraphConfig], piecewise: Mapping) -> None:
+        """Raise ``ValueError`` for a capture of ``node`` this resource can't replay, before any
+        is taken: ``configs`` its whole-forward capture configs, ``piecewise`` its piecewise
+        runners by region."""
+        return
 
     def build_accelerator_graph_buffers(
         self, slots: list[CGSlotSpec],

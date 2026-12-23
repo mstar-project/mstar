@@ -1,4 +1,4 @@
-"""Wan2.2-TI2V-5B node submodules (nothing is cached; the dit declares a ragged attention resource).
+"""Wan2.2-TI2V-5B node submodules (nothing is cached; the dit declares the array its self-attention reads).
 
     text_encoder -> Wan22TextEncoderSubmodule (UMT5-XXL, thin HF wrapper)
     vae_encoder  -> Wan22VaeEncoderSubmodule  (Wan2.2-VAE encode, I2V only)
@@ -11,15 +11,16 @@ forward trips Inductor on the CPU-resident UniPC sigma. Instead the dit compiles
 transformer region alone (``config.compile_dit``) for the shapes in
 ``config.compile_dit_sizes``, leaving the solver and every other shape eager.
 
-Numerics are governed by the checkpoint dtypes, not by the engine.
-``Wan22Model.get_autocast_dtype`` returns None so the engine neither autocasts
-nor blanket-casts the modules, and each forward enters ``_inference_ctx``
-itself — reference parity must not depend on what context wraps the call, and
-the v1 engine supplies neither the autocast nor the no-grad wrapper.
+Numerics are governed by the load-time dtypes, not by autocast.
+``Wan22Model.get_node_precision`` declares each node's dtypes (bf16 with the
+DiT's fp32 islands) and runs every node without autocast, and each forward
+enters ``_inference_ctx`` itself — reference parity must not depend on what
+context wraps the call, and the v1 engine supplies no no-grad wrapper.
 """
 
 import logging
 import os
+from collections.abc import Callable
 from contextlib import contextmanager
 from typing import NamedTuple
 
@@ -28,15 +29,16 @@ from torch import nn
 
 from mstar.communication.tensors import NameToTensorList
 from mstar.conductor.request_info import CurrentForwardPassInfo
-from mstar.distributed.communication import CommGroup
+from mstar.distributed.communication import CommGroup, my_rows
+from mstar.model.components.diffusion.compile_utils import compile_transformer_forward, step_schedule_recompile_limit
 from mstar.model.components.diffusion.decode_utils import latent_affine, wan_vae_decode_dtype
 from mstar.model.components.diffusion.denoise_loop import UniPCDenoiseLoopSubmodule
 from mstar.model.components.diffusion.flow_match import FlowMatchSchedule
 from mstar.model.components.diffusion.image_io import truncate_to_uint8
 from mstar.model.components.diffusion.unipc import make_unipc_tables
-from mstar.model.components.distributed.sequence_parallel import my_rows
+from mstar.model.components.quant_linear import AppliedLinears
 from mstar.model.submodule_base import ModelInputsFromEngine, NodeInputs, NodeSubmodule
-from mstar.model.wan22.config import Wan22Config
+from mstar.model.wan22.config import DIT_SHARD, DIT_TOKENS, Wan22Config
 
 logger = logging.getLogger(__name__)
 
@@ -84,38 +86,6 @@ def _inference_ctx():
         yield
 
 
-class _Fp32IslandMixin:
-    """Re-pin the fp32 islands after a blanket ``.to(dtype=...)`` cast.
-
-    ``EngineManager`` casts a submodule wholesale when its engine has autocast,
-    which would drag the fp32 islands to bf16 and change every fp32-path result
-    downstream. This restores the islands' dtype, not their values — a cast that
-    actually fired has already rounded them. wan22 never casts
-    (``get_autocast_dtype`` returns None), so this is a backstop against
-    engine-config drift, not a license to serve under autocast.
-    """
-
-    def _record_fp32_islands(self):
-        self._fp32_param_names = {n for n, p in self.named_parameters() if p.dtype == torch.float32}
-        self._fp32_buffer_names = {n for n, b in self.named_buffers() if b.dtype == torch.float32}
-
-    def to(self, *args, **kwargs):
-        result = super().to(*args, **kwargs)
-        for name, param in result.named_parameters():
-            if name in self._fp32_param_names and param.dtype != torch.float32:
-                param.data = param.data.float()
-        for name, buf in result.named_buffers():
-            if name in self._fp32_buffer_names and buf.dtype != torch.float32:
-                _set_buffer(result, name, buf.float())
-        return result
-
-
-def _set_buffer(module: nn.Module, dotted_name: str, value: torch.Tensor):
-    owner_path, _, attr = dotted_name.rpartition(".")
-    owner = module.get_submodule(owner_path) if owner_path else module
-    setattr(owner, attr, value)
-
-
 def _latent_grid(config: Wan22Config, step_metadata: dict) -> tuple[int, int, int]:
     """(T_lat, H_lat, W_lat) for the request's pixel-space dims (diffusers
     ``prepare_latents``: T=(F-1)//4+1, spatial /16)."""
@@ -129,7 +99,7 @@ def _latent_grid(config: Wan22Config, step_metadata: dict) -> tuple[int, int, in
 # text_encoder
 # ---------------------------------------------------------------------------
 
-class Wan22TextEncoderSubmodule(_Fp32IslandMixin, NodeSubmodule):
+class Wan22TextEncoderSubmodule(NodeSubmodule):
     """UMT5-XXL prompt encoder.
 
     Consumes ``text_inputs`` = ``[positive_ids, negative_ids]``; emits
@@ -147,7 +117,6 @@ class Wan22TextEncoderSubmodule(_Fp32IslandMixin, NodeSubmodule):
         super().__init__()
         self.text_encoder = text_encoder
         self.config = config
-        self._record_fp32_islands()
 
     def max_batch_size(self, graph_walk: str):
         # not batched: it runs once per request, before the denoise loop
@@ -207,7 +176,7 @@ class Wan22TextEncoderSubmodule(_Fp32IslandMixin, NodeSubmodule):
 # vae_encoder
 # ---------------------------------------------------------------------------
 
-class Wan22VaeEncoderSubmodule(_Fp32IslandMixin, NodeSubmodule):
+class Wan22VaeEncoderSubmodule(NodeSubmodule):
     """Wan2.2-VAE first-frame encoder (I2V requests only).
 
     Consumes ``image_inputs`` (one ``[C, H, W]`` image, float in ``[0, 1]`` or
@@ -225,7 +194,6 @@ class Wan22VaeEncoderSubmodule(_Fp32IslandMixin, NodeSubmodule):
         super().__init__()
         self.vae = vae
         self.config = config
-        self._record_fp32_islands()
 
     def max_batch_size(self, graph_walk: str):
         # never batched: each request has its own latent grid
@@ -285,7 +253,7 @@ class WanStepKey(NamedTuple):
     i2v: bool
 
 
-class Wan22DitSubmodule(_Fp32IslandMixin, UniPCDenoiseLoopSubmodule):
+class Wan22DitSubmodule(UniPCDenoiseLoopSubmodule):
     """Dense 5B video DiT on the scaffold's denoise loop, stepped by its UniPC.
 
     One loop iteration is one transformer forward over every row's positive and
@@ -314,16 +282,14 @@ class Wan22DitSubmodule(_Fp32IslandMixin, UniPCDenoiseLoopSubmodule):
     # circular import.
     _I2V_WALK = "video_gen_i2v"
 
-    # The ragged self-attention resource (Wan22Model.get_node_resources).
-    SELF_ATTN = "dit_self_attn"
     # the [cond, uncond] stack a guided step forwards (the CFG axis splits it)
     CFG_BRANCHES = 2
 
-    def __init__(self, transformer: nn.Module, config: Wan22Config, cfg_group=None):
-        super().__init__(
-            loop_name=DENOISE_LOOP_NAME, max_batch_size=config.dit_max_batch_size,
-            attn_resource_key=self.SELF_ATTN if config.attention_backend == "flashinfer" else None,
-        )
+    def __init__(
+        self, transformer: nn.Module, config: Wan22Config, cfg_group=None, *,
+        linears: AppliedLinears | None = None,
+    ):
+        super().__init__(loop_name=DENOISE_LOOP_NAME, max_batch_size=config.dit_max_batch_size, linears=linears)
         self.transformer = transformer
         self.config = config
         # CFG parallelism (cfg_size: 2; not passed on one GPU, so trivial here):
@@ -333,7 +299,8 @@ class Wan22DitSubmodule(_Fp32IslandMixin, UniPCDenoiseLoopSubmodule):
         # same combine and UniPC step on replicated latents. Without guidance
         # both ranks compute the whole step, correct but no faster.
         self.cfg_group = cfg_group or CommGroup.trivial()
-        self._record_fp32_islands()
+        # the node's sequence shard, which brackets the DiT (`bind_state`)
+        self.shard = None
         # The WHOLE forward cannot be one compiled region: Inductor would fuse the
         # UniPC step's `sample - sigma * output` and pass the 0-dim CPU-resident sigma
         # as a device pointer, which fails on the first call. Moving sigma to CUDA
@@ -345,23 +312,27 @@ class Wan22DitSubmodule(_Fp32IslandMixin, UniPCDenoiseLoopSubmodule):
         # request at a new resolution pauses; logged in ``_noise_prediction``);
         # fullgraph=False allows the SDPA graph break, matching cosmos3. Only the
         # latent grids of ``config.compile_dit_sizes`` reach the compiled forward;
-        # every other grid runs ``_eager_forward``, the transformer's own forward.
+        # every other grid runs ``_eager_forwards``, each transformer's own forward.
         self._compile_dit = bool(config.compile_dit)
         self._compile_grids = config.compile_dit_grids()
-        self._compiled_shapes: set[tuple[int, ...]] = set()
-        self._eager_forward = None
+        self._compiled_shapes: set[tuple] = set()
+        self._eager_forwards: dict[nn.Module, Callable] = {}
         if self._compile_dit and transformer is not None:
-            # with the transformer it belongs to: one swapped in later runs its own forward
-            self._eager_forward = (transformer, transformer.forward)
-            transformer.forward = torch.compile(
-                transformer.forward, fullgraph=False, dynamic=False,
-            )
+            limit = step_schedule_recompile_limit(self.step_dtypes)
+            for module in self.transformers:
+                # by module, so a transformer swapped in later (the tests swap one) runs its own forward
+                self._eager_forwards[module] = module.forward
+                compile_transformer_forward(module, eager_rounding=False, recompile_limit=limit)
             logger.info(
                 "Wan2.2 DiT: torch.compile enabled on the transformer region "
                 "(fullgraph=False, dynamic=False) for latent (frames, height, width) %s; other "
                 "shapes and the UniPC solver run eager.",
                 sorted(self._compile_grids),
             )
+
+    def bind_state(self, handles) -> None:
+        """The node's sequence shard. See ``NodeSubmodule.bind_node_state``."""
+        self.shard = handles.get(DIT_SHARD)
 
     def bucket_key_for(self, fwd_info: CurrentForwardPassInfo) -> WanStepKey:
         meta = fwd_info.step_metadata
@@ -370,10 +341,8 @@ class Wan22DitSubmodule(_Fp32IslandMixin, UniPCDenoiseLoopSubmodule):
             i2v=fwd_info.graph_walk == self._I2V_WALK,
         )
 
-    def schedule_for(self, fwd_info: CurrentForwardPassInfo, bucket_key: WanStepKey) -> FlowMatchSchedule:
-        sigmas, timesteps = make_unipc_tables(
-            int(fwd_info.step_metadata["num_inference_steps"]), self.config.flow_shift,
-        )
+    def schedule_for(self, walk: str, num_steps: int, bucket_key: WanStepKey) -> FlowMatchSchedule:
+        sigmas, timesteps = make_unipc_tables(int(num_steps), self.config.flow_shift)
         return FlowMatchSchedule(sigmas=sigmas, timesteps=timesteps, mu=None)
 
     def _branch_rows(self, guidance_scale: float) -> slice:
@@ -387,11 +356,9 @@ class Wan22DitSubmodule(_Fp32IslandMixin, UniPCDenoiseLoopSubmodule):
     def attention_segments(self, bucket_key: WanStepKey):
         # one segment per guidance branch this rank computes, all the same span
         rows = self._branch_rows(bucket_key.guidance)
-        return ((self.MAIN_SPAN, self.num_tokens(bucket_key)),) * (rows.stop - rows.start)
+        return {DIT_TOKENS: ((self.MAIN_SPAN, self.num_tokens(bucket_key)),) * (rows.stop - rows.start)}
 
-    def seed_latents(
-        self, fwd_info: CurrentForwardPassInfo, bucket_key: WanStepKey, generator: torch.Generator,
-    ) -> torch.Tensor:
+    def seed_latents(self, bucket_key: WanStepKey, generator: torch.Generator) -> torch.Tensor:
         shape = (1, self.config.in_channels, bucket_key.frames, bucket_key.height, bucket_key.width)
         # randn_tensor parity: CPU generator, CPU randn, then move.
         return torch.randn(shape, generator=generator, dtype=torch.float32)
@@ -429,8 +396,7 @@ class Wan22DitSubmodule(_Fp32IslandMixin, UniPCDenoiseLoopSubmodule):
                 infos = (engine_inputs.per_request_info[rid] for rid in engine_inputs.request_ids)
                 out[self.LATENTS] = torch.stack([
                     (1 - mask) * image_latent + mask * sample
-                    if self.step_index(info) + 1 >= self.request_state(info.rid_handle)["schedule"].num_steps
-                    else sample
+                    if self.step_index(info) + 1 >= self.schedule_of(info, bucket_key).num_steps else sample
                     for info, image_latent, sample in zip(infos, kwargs["image_latent"], out[self.LATENTS], strict=True)
                 ])
         return out
@@ -487,6 +453,9 @@ class Wan22DitSubmodule(_Fp32IslandMixin, UniPCDenoiseLoopSubmodule):
         compiled = self._compile_dit and tuple(hidden_states.shape[2:]) in self._compile_grids
         if compiled:
             shape_key = tuple(hidden_states.shape)
+            if self.step_dtypes is not None:
+                # each dtype's transformer compiles the shape once, so each logs its own pause
+                shape_key = (self.step_dtype, *shape_key)
             if shape_key not in self._compiled_shapes:
                 self._compiled_shapes.add(shape_key)
                 logger.info(
@@ -500,14 +469,14 @@ class Wan22DitSubmodule(_Fp32IslandMixin, UniPCDenoiseLoopSubmodule):
             encoder_hidden_states = stack[branch_rows.start * rows : branch_rows.stop * rows]
         else:
             encoder_hidden_states = text_embeds_pos
-        transformer = self.transformer
-        if not compiled and self._eager_forward is not None and self._eager_forward[0] is transformer:
-            transformer = self._eager_forward[1]
+        transformer = self.step_transformer
+        if not compiled and transformer in self._eager_forwards:
+            transformer = self._eager_forwards[transformer]
         out = transformer(
             hidden_states=hidden_states,
             timestep=timestep,
             encoder_hidden_states=encoder_hidden_states.to(self.transformer.dtype),
-            self_attn_fn=self._ragged(),
+            shard=self.shard,
         )
         if not do_cfg:
             return out
@@ -520,7 +489,7 @@ class Wan22DitSubmodule(_Fp32IslandMixin, UniPCDenoiseLoopSubmodule):
 # vae_decoder
 # ---------------------------------------------------------------------------
 
-class Wan22VaeDecoderSubmodule(_Fp32IslandMixin, NodeSubmodule):
+class Wan22VaeDecoderSubmodule(NodeSubmodule):
     """Wan2.2-VAE latent -> pixel decoder (tiled).
 
     Consumes the loop's final ``latents`` and emits ``video_output`` as uint8
@@ -566,14 +535,11 @@ class Wan22VaeDecoderSubmodule(_Fp32IslandMixin, NodeSubmodule):
         self.config = config
         self._decode_dtype_cached = None
         # Resolve the decode dtype now (a cheap cuDNN-version read) so the
-        # choice is fixed at startup rather than on the first request. Cast
-        # BEFORE recording the fp32 islands: the recorded set must describe
-        # the dtype the decode will actually run in, not the checkpoint's
-        # load dtype, or the mixin re-pins the weights back afterwards.
+        # choice is fixed at startup rather than on the first request; the
+        # node's precision policy keeps whatever dtype this picks.
         # ``vae`` is never None here: dummy mode returns from
         # ``_create_submodule`` before any submodule is constructed.
         self.vae = vae.to(self._decode_dtype())
-        self._record_fp32_islands()
         self._fast = None
         self._fast_sizes = config.fast_decode_sizes()
         if config.vae_decode_fast:

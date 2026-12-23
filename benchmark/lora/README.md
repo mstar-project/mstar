@@ -2,7 +2,7 @@
 
 Nothing here runs in CI. Sections 1-3 fit on one GPU box with Qwen3.5-0.8B
 (an H100 is plenty; any CUDA GPU with Triton works) and the HF cache warm; section
-4 needs two GPUs.
+4 needs two GPUs, and section 8 no weights.
 
 `peft` must be installed for the HF reference in section 2.
 
@@ -36,6 +36,10 @@ pytest test/integration/test_lora_triton_gpu.py -v
 * `test_a_tiled_rank_inside_a_captured_graph`: `lora_apply_` at max rank 128
   captured once and replayed for changing slot mixes and ranks, bit for bit against
   eager.
+
+`pytest test/integration/test_lora_triton_high_rank.py -v` covers the kernels' other launch
+configs: prefill tiles, ranks up to 320, bf16, fp16 and fp32, the configs picked under smaller
+GPUs' shared-memory limits, and the finite `b` the expand needs past a slot's rank.
 
 The CPU tests the GPU box should also run (they need no GPU, but a laptop may be too
 slow for the 27B meta-device build):
@@ -130,7 +134,7 @@ What to read:
 Any `failed` request in a `load_c*.json` invalidates that run.
 
 A step none of whose rows names an adapter replays a capture with no LoRA kernel in it
-(a lean capture, see "Lean captures" in `docs/adding_models.rst`). Measured before
+(a lean capture, see `docs/mintlify/contributing/state-contract.mdx#lean-captures`). Measured before
 main had resident decode planning (#1127), on an H200 with
 `compare_engines` (3 rounds, per-arm `e_off`), Qwen3.5-9B base-model traffic (GPU-bound)
 kept 96.2/96.2/97.2% of its LoRA-off throughput at c=1/32/64 without that capture and
@@ -185,8 +189,9 @@ keys stay as they were) is `test/modular/test_lora_prefix_keys.py`.
 
 On one server, one long prompt is sent greedily, one request at a time: first with
 `prefix_cache: false` once per namespace as the reference, then cached in the order
-base, a, b, a, base, b. The `KV ... <id>/<label> matched N of its M pages` log line
-gives each cached request's hit. Pass, with exit code 0, when:
+base, a, b, a, base, b. The `KV ... <id>/<label> matched N of its M pages` log line,
+at DEBUG on `mstar.requests`, which the run turns on with `MSTAR_LOG_REQUESTS=1`, gives
+each cached request's hit. Pass, with exit code 0, when:
 
 * the first request in each namespace matched 0 pages (no namespace was served another
   one's KV),
@@ -198,7 +203,7 @@ Results go to `prefix_cache.json` and `server.log` under `--out`.
 The CPU tests behind it are in `test/modular/test_lora_prefix_keys.py` (a real
 `KVManager` fed the preprocess worker's kwargs as the conductor hands them over) and
 the Orpheus test above. Above one rank the prefix cache is off unless
-`prefix_cache_tp: true` is set (`docs/serving.rst`), which this phase does not cover.
+`prefix_cache_tp: true` is set (`docs/mintlify/serving.mdx#resources`), which this phase does not cover.
 
 ## 6. Loading and unloading adapters at runtime, under base traffic (about 15 minutes)
 
@@ -353,15 +358,26 @@ all-linear adapter each engine applied; then every metric (req/s, p99s, failed),
 correctness tables, what was not supported or excluded, mstar's worker phases
 and the versions. Copy `~/lora_compare` off the box after each stage.
 
+## 8. Kernels against cuBLAS (minutes, one GPU, no weights)
+
+```
+python -m benchmark.lora.kernels                  # 32/64/128/2048 rows, ranks 16-320, 1 and 8 adapters
+python -m benchmark.lora.kernels --rows 32 --ranks 320 --adapters 1 --per-target
+```
+
+Times `mstar::lora_apply_` (the Triton kernels) against the same delta in cuBLAS (one
+shrink GEMM and one expand GEMM per slice and adapter) over Phi-4-mini's qkv, o, gate_up
+and down shapes, and prints their sum, one decoder layer's LoRA, per rank, row count and
+adapter count. With 8 adapters the rows are split evenly over 8 slots. Each number is the
+median of three timings of a CUDA graph that cycles through enough copies of the weights
+to exceed twice the L2 cache, so the weights come from HBM as they do in a decode step.
+Run it on an otherwise idle GPU: concurrent work on it moves these numbers by up to 2x.
+
 ## Behaviour changes for non-LoRA deployments
 
-The LoRA stack changes three things a deployment without a `resources: lora:` block can
+The LoRA stack changes two things a deployment without a `resources: lora:` block can
 see. Each is deliberate:
 
-* **`autocast_dtype` is parsed.** A string in the serving config (`float16`,
-  `torch.bfloat16`) becomes the `torch.dtype` it names before any node is built; a value
-  that names no dtype fails at startup instead of reaching the engine as a string.
-  `autocast_dtype: null` is passed through as None, as before.
 * **The conductor validates requests against the deployment's specs.** It resolves
   resource specs as the workers do (`serving_resources`: the model's declaration with the
   YAML's `resources:` overrides applied), where it used to validate against the model's

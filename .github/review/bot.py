@@ -44,11 +44,28 @@ POSTING_BOT_USERS = [f"{b}[bot]" for b in render_summary.POSTING_BOTS]
 INCOMPLETE = "<!-- claude-review-incomplete -->"
 RESOLVED = "<!-- claude-review-incomplete-resolved -->"
 REFUSED = "<!-- claude-review-continue-refused -->"
+# The marker of the comment on a new PR listing the commands its author and maintainers can run (review-hint.yml).
+HINT = "<!-- claude-review-hint -->"
 # What Claude Code wrote of the run: the action's execution file, and the session transcripts.
 EXECUTION = "claude-execution-output.json"
 TYPES = render_summary.TYPES
-# The first line of the bot's live-test comment (gpu_review.py), the only line of it the bot reads.
-LIVE_TEST = re.compile(r"<!-- claude-live-test sha=([0-9a-f]{40}) verdict=([a-z]+) -->")
+# The first line of the bot's live-test comment (gpu_review.py), the only line of it the bot reads: the commit,
+# the verdict and the GPU vendors it ran on (a comment from before vendors were written ran on NVIDIA alone).
+LIVE_TEST = re.compile(r"<!-- claude-live-test sha=([0-9a-f]{40}) verdict=([a-z]+)(?: vendors=([a-z,]+))? -->")
+# Hardware other than NVIDIA's, as a word in a PR can name it (untestable): the backstop for the review's own
+# `untestable` field. Lookarounds rather than \b, so `rocm_env`, `is_amd`, `amdsmi` and `isAMD` count, and
+# `amd64`, `AuthenticAMD` (a CPU), `hipster` and `bare_metal` don't. Not `mps`: here that is usually NVIDIA's
+# Multi-Process Service. `TPU` in capitals only: `tpu` is also an ordinary local variable. The AMD box runs only for
+# the AMD words it can cover (covered AMD words, covered_by_amd), which stop counting once it passed there.
+AMD_MODEL = r"mi\d{3}[ax]?"
+AMD = rf"(?:is)?amd(?!64|ahl)[a-z0-9]*|rocm|hip(?:cc)?|{AMD_MODEL}"  # not Amdahl's law
+UNTESTABLE_HARDWARE = re.compile(rf"(?<![a-z0-9])(?:{AMD}|xpu|gaudi|hpu|(?-i:TPU)|(?<!bare[- _])metal"
+                                 r"|apple[ _-]?silicon)(?![a-z0-9])", re.IGNORECASE)
+AMD_HARDWARE = re.compile(AMD, re.IGNORECASE)
+AMD_RENTED = re.compile(r"\bMI3[0-5]\d?X\b", re.IGNORECASE)  # the AMD GPUs an AMD box can be (gpu.py SUPPORTED)
+# The GPU vendors a live test runs on, in the order their boxes start and their reports show: NVIDIA always, AMD
+# for a PR that names covered AMD words.
+VENDORS = {"nvidia": "NVIDIA", "amd": "AMD"}
 # A branch name safe for the API path and the command line.
 BRANCH = re.compile(r"[A-Za-z0-9._/][A-Za-z0-9._/-]*")
 THREADS = """query($owner: String!, $name: String!, $pr: Int!, $endCursor: String) {
@@ -172,6 +189,12 @@ def marked(comments, marker):
     """The ids of the bot's own comments that start with `marker`."""
     return [c["id"] for c in comments
             if (c.get("user") or {}).get("login") in BOT_USERS and (c.get("body") or "").startswith(marker)]
+
+
+def is_hint(c):
+    """Whether REST comment `c` is the bot's hint. The job's token posts it, so either login counts; a forged one
+    could only suppress it."""
+    return (c.get("user") or {}).get("login") in POSTING_BOT_USERS and (c.get("body") or "").startswith(HINT)
 
 
 def last_summary(conversation):
@@ -507,12 +530,12 @@ def discussion(repo, pr):
                          "author_association": c.get("author_association"),
                          "created_at": c.get("created_at"), "url": c.get("html_url"),
                          **threads.get(c.get("in_reply_to_id") or c["id"], {}), "mine": user in POSTING_BOT_USERS})
-    # The conversation tab: replies to the summary, and the author's answers.
+    # The conversation tab: replies to the summary, and the author's answers. The hint is fixed text, not discussion.
     conversation = [{"id": c["id"], "user": (c.get("user") or {}).get("login"),
                      "user_type": (c.get("user") or {}).get("type"), "created_at": c.get("created_at"),
                      "author_association": c.get("author_association"), "url": c.get("html_url"),
                      "body": c.get("body")}
-                    for c in api_list(f"repos/{repo}/issues/{pr}/comments")]
+                    for c in api_list(f"repos/{repo}/issues/{pr}/comments") if not is_hint(c)]
     return comments, conversation
 
 
@@ -542,7 +565,7 @@ def collect(out, repo, pr, head_sha, mode, prev=""):
     if not prev:
         rereview_inputs(out, repo, pull, head_sha, diff, conversation)
     if mode == "full":
-        since_live_test(repo, head_sha, conversation)
+        since_live_test(repo, pull, head_sha, conversation)
     write_stacked_above(out, repo, pull, head_sha)
     write_open_issues(repo, mode)
     out["lines"] = diff.count("\n")
@@ -634,15 +657,15 @@ def touched_files(diff_text):
 
 def last_live_test(comments):
     """The bot's last conclusive live-test comment among `comments` ({"user": login, "body": text}), {"sha",
-    "verdict", "body"}, or None: any but an `unavailable` one (no GPUs, or a box that couldn't start the
-    session), which says nothing, so a failure before it still stands. A verdict outside pass, partial and fail
-    (`none`: the session wrote no valid one) is conclusive too, and counts as a failure (gpu_review.carry). Only
-    its first line, the marker, is read: the report below it is the box's text."""
+    "verdict", "vendors", "body"}, or None: any but an `unavailable` one (no GPUs, or a box that couldn't start
+    the session), which says nothing, so a failure before it still stands. A verdict outside pass, partial and
+    fail (`none`: a session wrote no valid one) is conclusive too, and counts as a failure (gpu_review.carry).
+    Only its first line, the marker, is read: the report below it is the box's text."""
     last = None
     for c in comments:
         m = LIVE_TEST.fullmatch((c["body"] or "").split("\n")[0])
         if m and c["user"] in BOT_USERS and m[2] != "unavailable":
-            last = {"sha": m[1], "verdict": m[2], "body": c["body"]}
+            last = {"sha": m[1], "verdict": m[2], "vendors": (m[3] or "nvidia").split(","), "body": c["body"]}
     return last
 
 
@@ -655,13 +678,63 @@ def passed_on_ancestor(repo, live, head_sha):
     return status in ("ahead", "identical")
 
 
-def since_live_test(repo, head_sha, conversation):
+def changed_files(repo, base, sha):
+    """GitHub's entries for the files changed from `base` (a commit or branch) to SHA, or None when its list is too
+    long to check (300 max)."""
+    files = api(f"repos/{repo}/compare/{base}...{sha}").get("files")
+    return None if files is None or len(files) >= 300 else files
+
+
+def file_names(files):
+    """The names in changed_files' entries, a rename's old name too."""
+    return [name for f in files for name in (f["filename"], f.get("previous_filename")) if name]
+
+
+def hardware_named(pull, changes):
+    """The words of UNTESTABLE_HARDWARE in the PR's title, file names and changed lines (`changes`, changed_files'
+    entries), lowercased."""
+    text = [pull["title"], *file_names(changes)]
+    for f in changes:
+        text += [line[1:] for line in (f.get("patch") or "").splitlines() if line[:1] in ("+", "-")]
+    return sorted({m.lower() for line in text for m in UNTESTABLE_HARDWARE.findall(line)})
+
+
+def covered_by_amd(word):
+    """Whether a pass on an AMD box covers this hardware word: an AMD word that names no GPU model (`rocm`,
+    `is_amd`), or one of the MI3xxX models gpu.py rents, or their series (`MI300`; an MI300A or MI250 stays
+    untestable). The box is the cheapest of those models, so an MI355X change can pass on an MI300X, as a B200
+    change can pass on an H200."""
+    if not AMD_HARDWARE.fullmatch(word):
+        return False
+    series = re.fullmatch(r"mi\d{3}", word, re.IGNORECASE)  # no letter: the series of the X model
+    return not re.fullmatch(AMD_MODEL, word, re.IGNORECASE) \
+        or bool(AMD_RENTED.search(word + "x" if series else word))
+
+
+def vendors_of(words):
+    """The vendors whose GPUs the live test runs on, given the hardware words the PR names (hardware_named): AMD
+    only when a word is one its box covers (a PR naming just an MI300A can't pass there, so no box is rented)."""
+    return [v for v in VENDORS if v == "nvidia" or any(covered_by_amd(w) for w in words)]
+
+
+def vendors_for(repo, pull, sha):
+    """The vendors whose GPUs the live test of `pull` at `sha` runs on (vendors_of), by the hardware it names
+    against the default branch, as the approval reads it. The live test decides with it (gpu_review.carry), and so
+    does the review's since-live-test diff (since_live_test)."""
+    return vendors_of(hardware_named(pull, changed_files(repo, pull["base"]["repo"]["default_branch"], sha) or []))
+
+
+def since_live_test(repo, pull, head_sha, conversation):
     """Full mode: since-live-test.diff and since-live-test-commits.txt, the diff and commits since the PR's
-    last live test, when it passed on an ancestor of the head (last_live_test, passed_on_ancestor), for the
-    review's live-test call (review-prompt.md, Re-review step 4). Without both files (GitHub refused
-    either) the review judges the whole PR."""
+    last live test, when it passed on an ancestor of the head (last_live_test, passed_on_ancestor) on every GPU
+    vendor this PR's live test needs (vendors_for, as the live-test job decides), for the review's
+    live-test call (review-prompt.md, Re-review step 4). Without both files (GitHub refused either, or the vendors
+    couldn't be read) the review judges the whole PR."""
     live = last_live_test(conversation)
     if not passed_on_ancestor(repo, live, head_sha):
+        return
+    vendors = read(vendors_for, repo, pull, head_sha)
+    if vendors is None or not set(vendors) <= set(live["vendors"]):  # unknown, or a vendor that pass didn't run on
         return
     tested = f"repos/{repo}/compare/{live['sha']}...{head_sha}"
     try:
@@ -1374,10 +1447,54 @@ def approval_current(out, repo, head_ref):
     print(f"::notice::PR #{pr}: {why}.")
 
 
+# ---------------------------------------------------------------- the hint on a new PR
+
+def hint_text(repo, can_write, trusted_head, assoc, skip_label):
+    """The hint: the commands the PR's author may run, by preflight's rules, and those someone with write access may
+    run on it. `skip-ai-review` changes only a contributor's own `/review light`."""
+    lead = "Automated review runs only on request."
+    if can_write and trusted_head:
+        ask = ("Comment `/review light` for a quick review, `/review nogpu` for an in-depth review, or `/review` for "
+               "an in-depth review that can also run a GPU test and approve this pull request.")
+    elif can_write:
+        ask = ("Comment `/review light` for a quick review or `/review nogpu` for an in-depth review. GPU testing "
+               "requires a branch in this repository or in a maintainer's fork.")
+    elif assoc in CONTRIBUTORS and skip_label:
+        ask = ("While this pull request has the `skip-ai-review` label, only a maintainer can request a quick review "
+               "with `/review light`.")
+    elif assoc in CONTRIBUTORS:
+        ask = "Comment `/review light` for a quick review."
+    else:
+        ask = "A maintainer can request a quick review with `/review light`."
+    docs = f"https://github.com/{repo}/blob/HEAD/.github/review/README.md"
+    return f"{HINT}\n{lead}\n{ask}\n\n[Review bot documentation]({docs})\n"
+
+
+def hint(out, repo, pr):
+    """Post the hint on a PR that opened ready for review or was marked ready (review-hint.yml), once: a later run,
+    such as one for `skip-ai-review` being added or removed, finds it by its marker and edits it only if the text
+    changed. A draft waits to be marked ready. An author whose access can't be read fails the step rather than get a
+    wrong hint."""
+    pull = api(f"repos/{repo}/pulls/{pr}")
+    if pull.get("draft"):
+        print("::notice::A draft gets the hint when it is marked ready for review.")
+        return
+    author = pull["user"]["login"]
+    can_write = api(f"repos/{repo}/collaborators/{author}/permission").get("permission") in WRITE
+    text = hint_text(repo, can_write, can_write and head_trusted(repo, pull), pull.get("author_association"),
+                     "skip-ai-review" in [label.get("name") for label in pull.get("labels") or []])
+    earlier = [c for c in api_list(f"repos/{repo}/issues/{pr}/comments") if is_hint(c)]
+    if not earlier:
+        comment(repo, pr, text)
+    elif earlier[-1]["body"] != text:
+        gh("api", "-X", "PATCH", f"repos/{repo}/issues/comments/{earlier[-1]['id']}", "--input", "-",
+           input=json.dumps({"body": text}))
+
+
 STEPS = {"preflight": preflight, "react": react, "resolve": resolve, "collect": collect, "salvage": salvage,
          "usage": usage, "post": post, "hide": hide, "labels": labels, "handoff": handoff, "incomplete": incomplete,
          "monitor": monitor, "improve_inputs": improve_inputs, "improve_post": improve_post,
-         "approval_current": approval_current}
+         "approval_current": approval_current, "hint": hint}
 
 if __name__ == "__main__":
     main(STEPS)

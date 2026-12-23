@@ -1,0 +1,64 @@
+---
+title: "Choose your hardware"
+sidebarTitle: "Choose hardware"
+description: "Match a model and a deployment config to an NVIDIA, AMD, or Intel GPU."
+---
+
+M\* is built and tested on Linux with NVIDIA GPUs. AMD support is in progress on main, and Intel GPUs run BAGEL only.
+
+The [model table](/models#matrix) lists how many GPUs each model's default config uses. That count isn't a minimum, and it doesn't guarantee the model fits. Memory also depends on the weights, your input sizes, how large you make the KV cache and which CUDA graphs get captured. Each model's recipe and status say what it has been run on.
+
+## Identify your GPU {#check-your-machine}
+
+```bash
+nvidia-smi --query-gpu=name,compute_cap --format=csv
+```
+
+H100 and H200 report compute capability 9.0, B200 and GB200 report 10.0, and B300 reports 10.3. Ampere GPUs report 8.0 or 8.6, Ada 8.9, and RTX Blackwell 12.0.
+
+After you [install M\*](/installation), this prints the architecture on any platform. An H200 reports `sm_90` and an MI300X reports `gfx942`.
+
+```bash
+python -c "from mstar.platforms import current_platform; print(current_platform, current_platform.arch())"
+```
+
+## Platform support {#platforms}
+
+| Platform | Status | How to install |
+| --- | --- | --- |
+| NVIDIA H100, H200, B200, GB200, B300 | Supported. This is what we test on. | [Linux wheel](/installation#install-from-pypi) |
+| NVIDIA Ampere, Ada and RTX Blackwell | Depends on the model, since some fast paths are written for Hopper and Blackwell. Check the recipe. | [Linux wheel](/installation#install-from-pypi) |
+| AMD Instinct (`gfx942` and `gfx950`) | In progress on main | [ROCm from source](/installation#rocm-flashinfer) |
+| Intel XPU | BAGEL only | [XPU container](/installation#docker) |
+
+Serving needs a GPU. The CPU tests run without one.
+
+## NVIDIA {#nvidia}
+
+A few fast paths only exist on newer GPUs. The MXFP8 and NVFP4 layers for FLUX.2 klein and Z-Image need compute capability 10.0 (Blackwell) or later, and some kernels, like the fused Qwen3-TTS depth kernel and GLM's block-scale GEMM, are written for Hopper. The [kernel tables](https://github.com/mstar-project/mstar/tree/main/mstar/kernels/tables) have per-GPU measurements.
+
+On Blackwell `sm_100` or `sm_103`, if Triton's bundled ptxas predates 13.1.115, M\* points Triton at PyTorch's. If a launch still warns about Triton's assembler, point `TRITON_PTXAS_BLACKWELL_PATH` at ptxas 13.1.115 or newer.
+
+## AMD Instinct {#amd}
+
+AMD support is being built on main and isn't in the 0.3.0 release, so install from a checkout of main. It needs a ROCm build of PyTorch and AMD's attention libraries. The [source installation guide](/installation#rocm-flashinfer) covers both. M\* uses AITER for the paged, cross and ragged attention it supports, and AMD's FlashInfer fork for windowed attention and some page sizes.
+
+Configs that set `colocate_workers: true` (or its alias `mps: true`, such as the default `minicpm_o` config) start on ROCm without an MPS daemon: each worker submits to the GPU's hardware queues directly. Whether sharing a GPU between workers improves throughput is unmeasured on AMD.
+
+### Platform defaults {#amd-defaults}
+
+Before spawning workers (and when pytest collects tests under `test/`), M\* applies ROCm platform defaults so serving and GPU tests pick the same kernels. Any value already exported in the environment takes precedence unless noted otherwise:
+
+- `MIOPEN_DEBUG_CONV_IMPLICIT_GEMM_ASM_FWD_GTC_XDLOPS_NHWC=0` and `MIOPEN_DEBUG_CONV_IMPLICIT_GEMM_ASM_BWD_GTC_XDLOPS_NHWC=0`: disables two non-deterministic MIOpen split-K implicit-GEMM XDLOPS convolution solvers (forward and backward-data/transposed). This prevents those solvers from introducing per-call drift in affected convolutions (such as LTX-2.5's transposed-conv vocoder upsamplers), rather than guaranteeing bitwise whole-model repeatability across all ops or library releases.
+- `FLASHINFER_EXTRA_CUDAFLAGS`: appends `-include hip/hip_bf16.h` when compiling AMD FlashInfer AITER prefill sources, preserving any flags you already exported.
+- `TORCHINDUCTOR_USE_STATIC_CUDA_LAUNCHER=0`: disables Inductor's `StaticTritonLauncher`, whose `_load_kernel` raises `hipErrorFileNotFound` (CUDA driver error 301) on `torch 2.12.1+rocm7.2` + `triton 3.7.1` during decode graph capture.
+- Small-bucket GEMM autotuning (`ATEN_GEMM_MAX_TOKENS = 32`, compile-time default with no environment variable switch): only acts where a capture compiles under `max-autotune` (at `-O2`, or captures that pin `max-autotune-no-cudagraphs`), where Inductor restricts GEMM autotuning for buckets of at most 32 tokens to ATen (`hipBLASLt`) via `max_autotune_gemm_backends = "ATEN"`. Captures following the default `-O1` compile level run no GEMM template search.
+
+## Intel XPU {#intel-xpu}
+
+The [XPU container](/installation#docker) has the `bagel_xpu` dependencies. Use one of the shipped XPU configs, which select `xpu_paged` attention:
+
+| Config | Placement |
+| --- | --- |
+| `configs/bagel_xpu_tp2.yaml` | Three GPUs. The encoders and VAE share one, and the LLM uses two. |
+| `configs/bagel_xpu_cfg_tp2.yaml` | Seven GPUs. The LLM and each [guidance branch](/why-mstar#placement) use two. |

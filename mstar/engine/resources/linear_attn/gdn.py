@@ -1,7 +1,8 @@
-"""Gated delta rule through FlashInfer's GDN kernels.
+"""Gated delta rule, on the kernels a ``GDNKernels`` names for this platform.
 
-One kernel per batch: all-one-token rows take the recurrent decode path,
-anything else the chunked path, which also handles span-1 and zero-span padding.
+One kernel per batch: all-one-token rows take the recurrent decode path, a
+verify step (`LinearAttnStep.speculative`) the recurrent multi-token path,
+anything else the prefill path, which also handles span-1 and zero-span padding.
 
 The pool's plan result arrives through ``ctx.plan_results`` and its per-layer
 block as a plain tensor argument to ``run``.
@@ -14,14 +15,29 @@ from collections.abc import Mapping
 
 import torch
 
-from mstar.engine.resources.base import CGSlotKey, CGSlotSpec, Resource
-from mstar.engine.resources.linear_attn.base import LinearAttnManager
-from mstar.engine.resources.linear_attn.config import LinearAttnConfig, LinearAttnStep
-from mstar.engine.resources.linear_attn.gdn_stage import gdn_stage_applies
+from mstar.distributed.communication import gather_sequence
+from mstar.engine.resources.base import BucketKey, CGSlotKey, CGSlotSpec, Resource
+from mstar.engine.resources.linear_attn.base import (
+    Chunk,
+    LinearAttnManager,
+    SplitRows,
+    gather_rows,
+    scatter_rows,
+)
+from mstar.engine.resources.linear_attn.config import (
+    LinearAttnConfig,
+    LinearAttnStep,
+    gdn_verify_refusal,
+)
+from mstar.engine.resources.linear_attn.gdn_kernels import GDNKernels, gdn_kernel
 from mstar.engine.resources.linear_attn.wrappers import (
+    CLOSED_GATE,
+    ConvRerun,
+    DeltaRerun,
     GDNDecodeWrapper,
     GDNMixedWrapper,
     GDNPrefillWrapper,
+    GDNVerifyWrapper,
     GDNWrapper,
 )
 from mstar.engine.resources.recurrent.config import DeltaNetGeometry
@@ -32,6 +48,8 @@ from mstar.engine.resources.recurrent.pool import (
     RecurrentStatePool,
     checkpoint_rows,
 )
+from mstar.engine.resources.resident_hooks import ANY_REPEATS
+from mstar.engine.resources.sequence_shard import state_passing, ulysses
 from mstar.engine.resources.spec import CombinedSplit
 from mstar.engine.resources.step import Segment, SlotLease, StepContext
 from mstar.platforms.compile import compiled
@@ -50,22 +68,18 @@ def _l2norm_qk(q: torch.Tensor, k: torch.Tensor) -> tuple[torch.Tensor, torch.Te
     return norm(q), norm(k)
 
 
-# What each arch's chunked prefill kernel will read as its packed state.
-# SM90 is fp32 only; Blackwell takes the narrower ones, so a bf16 pool is not
-# forced through an fp32 round trip there.
-_PREFILL_STATE_DTYPES: dict[int, tuple[torch.dtype, ...]] = {
-    9: (torch.float32,),
-    10: (
-        torch.float32, torch.bfloat16, torch.float16,
-        torch.float8_e4m3fn, torch.float8_e5m2,
-    ),
-    12: (torch.float32,),
-}
-
-
 class GDNManager(LinearAttnManager):
+    supports_split_steps = True
     # the state is the recurrent pool's, which a drop zeroes
     supports_drop = True
+    # Speculative decoding. The most tokens a verify step runs a row (`bind_verify`, the Value's verify_span), 1 on a
+    # node that never verifies; the block of the step that took its plan last, None unless it verifies; and that
+    # step's reruns, one a layer in the order its layers ran the conv and the delta rule, which `settle` runs. Class
+    # defaults: only a verify step's plan gives the instance lists of its own.
+    _verify_span: int = 1
+    _verify_block: int | None = None
+    _kept_conv: list[ConvRerun] | tuple[()] = ()
+    _kept_delta: list[DeltaRerun] | tuple[()] = ()
 
     def __init__(
         self,
@@ -75,6 +89,7 @@ class GDNManager(LinearAttnManager):
         state_dtype: torch.dtype,
         has_sink: bool,
         device: torch.device,
+        kernels: GDNKernels,
         max_rows_in_combined: Mapping[str, int | None] | None = None,
     ):
         self.config = config
@@ -86,24 +101,15 @@ class GDNManager(LinearAttnManager):
         self._device = device
         self._pool_key = config.recurrent_state
         self._has_sink = has_sink
-
-        major = (
-            torch.cuda.get_device_capability(device)[0]
-            if device.type == "cuda" else 9
-        )
-        allowed = _PREFILL_STATE_DTYPES.get(major, (torch.float32,))
-        # Cast only where the arch cannot read the pool as is: a bf16 pool on
-        # SM90 round-trips through fp32 for prefill (`GDNPrefillWrapper.run`).
-        self._prefill_dtype = (
-            state_dtype if state_dtype in allowed else torch.float32
-        )
-        self._check_state_dtype(state_dtype, geometry, has_sink)
-        self._stage_prefill = gdn_stage_applies(device, geometry)
+        # chosen once, by `LinearAttnManager.build`; every wrapper runs these
+        self._kernels = kernels
 
         # See `build_cuda_graph_buffers`.
         self._cg_max_bs = 0
         self._cg_max_tokens = 0
         self._cg_wrappers: dict[CGSlotKey, GDNWrapper] = {}
+        # buckets `can_capture_step` refuses: warmed on the eager wrappers, which run them when serving
+        self._eager_buckets: set[BucketKey] = set()
         # The prefills' state checkpoints, sized once to the largest bucket and
         # shared: one forward runs at a time, and each graph holds the address.
         # An eager step fits it (`RecurrentStatePool._checkpoint_every`), and
@@ -111,58 +117,35 @@ class GDNManager(LinearAttnManager):
         self._checkpoints: torch.Tensor | None = None
         self._pool: RecurrentStatePool | None = None
 
-        # (label, is_decode) -> wrapper
-        self._eager_wrappers: dict[tuple[str, bool], GDNWrapper] = {}
+        # (label, kind) -> wrapper, the kind a split, a verify block or whether every row is one token
+        self._eager_wrappers: dict[tuple[str, object], GDNWrapper] = {}
 
         self._current: dict[str, GDNWrapper] = {}
+        # label -> this rank's share of it, for a label the step splits over SP ranks
+        self._split_rows: dict[str, SplitRows] = {}
 
         # Pre-planning mutates no live state, so staging is just caching the
-        # result.
+        # result, with its verify block.
         self._preplanned = False
-        self._cached_plan_output: dict[str, GDNWrapper] | None = None
+        self._cached_plan_output: tuple[dict[str, GDNWrapper], dict[str, SplitRows], int | None] | None = None
 
-    @staticmethod
-    def _check_state_dtype(
-        state_dtype: torch.dtype, geometry: DeltaNetGeometry, has_sink: bool,
-    ) -> None:
-        if state_dtype is torch.float32:
-            return
-        if state_dtype is not torch.bfloat16:
-            raise NotImplementedError(
-                f"gdn state dtype {state_dtype} is not supported: FlashInfer's "
-                "pool decode paths are fp32 and bf16."
-            )
-        # The bf16 decode kernel is pool-only and K=V=128 only.
-        if geometry.head_k_dim != 128 or geometry.head_v_dim != 128:
-            raise NotImplementedError(
-                f"a bf16 gdn state needs K=V=128, got K={geometry.head_k_dim} "
-                f"V={geometry.head_v_dim}; declare an fp32 pool instead."
-            )
-        from flashinfer import gdn_decode
-
-        if not gdn_decode._GDN_DECODE_BF16_STATE_AVAILABLE:
-            raise NotImplementedError(
-                "a bf16 gdn state needs FlashInfer's bf16 decode backend, "
-                "which this build does not have; declare an fp32 pool instead."
-            )
-        if not has_sink:
-            # That kernel writes a -1 index to slot 0, which without a sink
-            # belongs to a request.
-            raise ValueError(
-                "a bf16 gdn state needs the pool's sink slot: its decode "
-                "kernel writes padding rows to slot 0 rather than skipping "
-                "them. Unset RecurrentStateConfig.disable_sink_slot."
-            )
-
-    def depends_on(self) -> set[str]:
-        # the pool plans first; its addressing arrives via `ctx.plan_results`
-        return {self._pool_key}
+    def max_repeats(self, step, ctx) -> int:
+        return ANY_REPEATS  # decode addresses the pool by slot alone
 
     def resident_refusal(self) -> str | None:
-        # decode addresses the pool by slot alone, which the pool's table holds
-        return None
+        # decode addresses the pool by slot alone, which the pool's table holds. Resident decode on a
+        # node whose steps split is not tested (a replay runs no split code, but nothing has replayed
+        # beside split prefills). From the shard's bind (the group's size and the spec), so every
+        # rank of the node decides alike
+        if self._shard is None:
+            return None
+        return (
+            f"its steps split over {self._shard.group.world_size} SP ranks, and "
+            "resident decode there is untested"
+        )
 
     def bind_dependencies(self, resources: Mapping[str, Resource]) -> None:
+        super().bind_dependencies(resources)
         self._pool = resources.get(self._pool_key)
 
     # Step lifecycle
@@ -181,21 +164,53 @@ class GDNManager(LinearAttnManager):
             return self._current
         self.reset_default_cursors()
         if self._preplanned:
-            self._current = self._cached_plan_output
+            self._current, self._split_rows, block = self._cached_plan_output
+            self._start_verify(block)
             self.clear_preplan()
             return self._current
 
+        block = self._verify_block_of(step) if step.speculative else None
         addressing: dict[str, RecurrentAddressing] = ctx.plan_results[self._pool_key]
 
-        self._current = {}
+        self._current, self._split_rows = {}, {}
         for label, segments in self._group_by_label(step.segments or ()).items():
-            self._current[label] = self._build_plan(
-                label, segments, addressing[label], ctx
+            wrapper = self._current[label] = self._build_plan(
+                label, segments, addressing[label], ctx, block,
             )
+            # an eager split walk's step runs its leading decode rows apart (`GDNMixedWrapper`)
+            run = wrapper.halves[2] if isinstance(wrapper, GDNMixedWrapper) else 0
+            split = self._plan_split(label, [seg.span for seg in segments], addressing[label], ctx, run)
+            if split is not None:
+                self._split_rows[label] = split
         if ctx.is_preplan:
+            # the running step keeps its block and reruns until this plan is taken
             self._preplanned = True
-            self._cached_plan_output = self._current
+            self._cached_plan_output = self._current, self._split_rows, block
+        else:
+            self._start_verify(block)
         return self._current
+
+    def _verify_block_of(self, step: LinearAttnStep) -> int:
+        """The tokens each row of a verify step runs: one label, and one block of 1 to `_verify_span` on every row."""
+        if self._verify_span == 1:
+            raise ValueError("gdn: a verify step on a Value that declares no verify_span above 1")
+        spans = sorted({seg.span for seg in step.segments or ()})
+        if len(spans) != 1 or not 1 <= spans[0] <= self._verify_span:
+            raise ValueError(f"gdn: a verify step runs one block of 1 to {self._verify_span} tokens a row, and its "
+                             f"rows run {spans}")
+        labels = sorted({seg.label for seg in step.segments})
+        if len(labels) != 1:
+            # what a layer keeps for the rerun is one label's
+            raise ValueError(f"gdn: a verify step runs one label, not {labels}")
+        return spans[0]
+
+    def _start_verify(self, block: int | None) -> None:
+        """The step that takes its plan: its verify block, and fresh lists for its reruns when it verifies."""
+        if self._verify_span == 1:
+            return
+        self._verify_block = block
+        if block is not None:
+            self._kept_conv, self._kept_delta = [], []
 
     def clear_preplan(self):
         # The wrappers' plan state is overwritten by whatever plans next, so
@@ -212,16 +227,20 @@ class GDNManager(LinearAttnManager):
 
     def _get_wrapper(
         self, label: str, is_decode: bool, lease: SlotLease | None = None,
-        split: CombinedSplit | None = None,
+        split: CombinedSplit | None = None, verify_block: int | None = None,
     ) -> GDNWrapper:
         """The wrapper this (label, walk) plans into, built once and reused.
 
         Under capture it is keyed per (bucket, slot, label) and sized to the
-        bucket, since the graph holds its buffers' addresses.
+        bucket, since the graph holds its buffers' addresses. A bucket that is not
+        captured runs on the eager wrappers, warm-up included.
         """
+        if lease is not None and lease.bucket in self._eager_buckets:
+            lease = None
         if lease is None:
-            # both walks can run eagerly under one label
-            key, store = (label, "split" if split is not None else is_decode), self._eager_wrappers
+            # every walk can run eagerly under one label
+            kind = "split" if split is not None else ("verify", verify_block) if verify_block is not None else is_decode
+            key, store = (label, kind), self._eager_wrappers
             bs, tok = None, None
         else:
             key = CGSlotKey(lease.bucket, lease.slot, label)
@@ -238,9 +257,6 @@ class GDNManager(LinearAttnManager):
                 store[key] = GDNMixedWrapper(
                     device=self._device,
                     pad_slot_id=PAD_SLOT_ID,
-                    sm_scale=self.config.sm_scale,
-                    qk_l2norm=self.config.qk_l2norm,
-                    prefill_dtype=self._prefill_dtype,
                     bs=bs,
                     num_tokens=tok,
                     accelerator_graph=lease is not None,
@@ -250,33 +266,46 @@ class GDNManager(LinearAttnManager):
                         split.max_prefill_rows(self._max_rows_in_combined, lease.bucket.bs)
                         if lease is not None else None
                     ),
-                    stage_inputs=self._stage_prefill,
+                    kernels=self._kernels,
+                )
+            elif verify_block is not None:
+                store[key] = GDNVerifyWrapper(
+                    device=self._device,
+                    pad_slot_id=PAD_SLOT_ID,
+                    block=verify_block,
+                    sm_scale=self.config.sm_scale,
+                    qk_l2norm=self.config.qk_l2norm,
+                    bs=bs,
+                    accelerator_graph=lease is not None,
+                    null_slot_id=null_slot_id,
                 )
             elif is_decode:
                 store[key] = GDNDecodeWrapper(
                     device=self._device,
                     pad_slot_id=PAD_SLOT_ID,
-                    sm_scale=self.config.sm_scale,
-                    qk_l2norm=self.config.qk_l2norm,
                     bs=bs,
                     accelerator_graph=lease is not None,
                     null_slot_id=null_slot_id,
+                    kernels=self._kernels,
                 )
             else:
                 store[key] = GDNPrefillWrapper(
                     device=self._device,
                     pad_slot_id=PAD_SLOT_ID,
-                    sm_scale=self.config.sm_scale,
-                    qk_l2norm=self.config.qk_l2norm,
-                    prefill_dtype=self._prefill_dtype,
                     bs=bs,
                     num_tokens=tok,
                     accelerator_graph=lease is not None,
                     has_sink_state=self._has_sink,
                     null_slot_id=null_slot_id,
-                    stage_inputs=self._stage_prefill,
+                    kernels=self._kernels,
                 )
-        return store[key]
+        wrapper = store[key]
+        # a captured bucket's wrapper is keyed by its slot alone, and a verify step's graph holds its block's buffers
+        built = wrapper.block if isinstance(wrapper, GDNVerifyWrapper) else None
+        if built != verify_block:
+            raise ValueError(f"gdn: bucket {key} captured with verify block {built}, and a step on it runs "
+                             f"{verify_block}: a bucket's steps all verify one block, or none does")
+        return wrapper
 
     def _build_plan(
         self,
@@ -284,6 +313,7 @@ class GDNManager(LinearAttnManager):
         segments: list[Segment],
         addressing: RecurrentAddressing,
         ctx: StepContext,
+        verify_block: int | None = None,
     ) -> GDNWrapper:
         spans = [seg.span for seg in segments]
         num_rows = len(spans)
@@ -296,6 +326,13 @@ class GDNManager(LinearAttnManager):
         is_decode = not ctx.force_prefill and bool(spans) and all(s == 1 for s in spans)
         walk = ctx.slot_lease.bucket.graph_walk if ctx.slot_lease is not None else ctx.graph_walk
         split = self._splits.get(walk)
+        if verify_block is not None:
+            if split is not None:
+                raise ValueError(f"gdn: a verify step on walk {walk!r}, which splits into prompt and decode rows, and "
+                                 "every row of a verify step runs one block")
+            wrapper = self._get_wrapper(label, False, ctx.slot_lease, verify_block=verify_block)
+            wrapper.plan(spans, slots)
+            return wrapper
         every = addressing.snapshot_every
         walks = split.prefill_walks if split is not None else (walk,)
         if every and self._pool.keyed_walks(label).isdisjoint(walks):
@@ -374,7 +411,10 @@ class GDNManager(LinearAttnManager):
         it (see `GDNWrapper.qk_l2norm_in_kernel`).
         """
         plan = self.current_plan(label)
-        if self.config.qk_l2norm and not plan.qk_l2norm_in_kernel:
+        split = self._split_rows.get(self._default_label if label is None else label)
+        # a split step's hand-off runs the chunked kernel itself, which normalizes nothing
+        in_kernel = plan.qk_l2norm_in_kernel and (split is None or self._split_exchange == "ulysses")
+        if self.config.qk_l2norm and not in_kernel:
             q, k = compiled(_l2norm_qk, dynamic_args=(0, 1))(q, k)
         # a split projection gives column views; copy only for a kernel that
         # needs them contiguous
@@ -382,8 +422,109 @@ class GDNManager(LinearAttnManager):
             v = v.contiguous()
             a = a.contiguous()
             b = b.contiguous()
+        if isinstance(plan, GDNVerifyWrapper):
+            # the forward leaves the slots as they were, which is what the rerun starts from
+            out, rerun = plan.verify(q, k, v, a, b, state_layer, a_log, dt_bias)
+            self._kept_delta.append(rerun)
+            return out
+        if split is None:
+            return plan.run(q, k, v, a, b, state_layer, a_log, dt_bias)
+        decode, prefill, _ = plan.halves if isinstance(plan, GDNMixedWrapper) else (None, plan, 0)
+        if split.run:
+            # the decode run, copied: every rank runs it on every head, in place on its replica
+            decode = decode.run(*self._decode_slab(split, q, k, v, a, b), state_layer, a_log, dt_bias)
+        else:
+            decode = None
+        exchange = self._ulysses if self._split_exchange == "ulysses" else self._state_passing
+        out = exchange(prefill, split, q, k, v, a, b, state_layer, a_log, dt_bias)
+        if decode is not None:
+            # this rank's tokens of the run lead its share
+            rank, counts = split.seq_range.group.rank, split.decode_tokens
+            start = sum(counts[:rank])
+            out[: counts[rank]] = decode[start:start + counts[rank]].to(out.dtype)
+        return out
 
-        return plan.run(q, k, v, a, b, state_layer, a_log, dt_bias)
+    def _ulysses(self, prefill: GDNWrapper, split: SplitRows, q, k, v, a, b, state_layer, a_log, dt_bias):
+        """A split step's prompt rows by head (``sequence_shard.ulysses``): every token of a block
+        of heads, the chunked half run on it over the replica's block of the state, and the
+        block's final states gathered into every replica. The decode run's tokens ride the
+        exchange; the chunked half (planned eagerly past the run) doesn't read them. FlashInfer's
+        kernels only: the block is a view strided along heads, which AITER's prefill won't update
+        in place, and the spec refuses every split step on AITER at startup
+        (`LinearAttnSpec.split_step_refusals`)."""
+        group = split.seq_range.group
+        heads = state_layer.shape[1] // group.world_size
+        lo, hi = group.rank * heads, (group.rank + 1) * heads
+        front, slots = split.run, split.prompt_slots
+
+        def run(q, k, v, a, b):
+            if not split.has_prompt:
+                # nothing past the run (from the shared plan, so alike on every rank)
+                return torch.zeros_like(v)
+            block = state_layer[:, lo:hi]
+            out = prefill.run(
+                q[front:], k[front:], v[front:], a[front:], b[front:], block, a_log[lo:hi], dt_bias[lo:hi],
+            )
+            finals = group.all_gather(block.index_select(0, slots.long().clamp_min(0)), dim=1)
+            scatter_rows(state_layer, slots, finals)
+            return torch.cat([out.new_zeros(front, *out.shape[1:]), out]) if front else out
+
+        return ulysses(run, q, k, v, a, b, r=split.seq_range)
+
+    def _state_passing(self, prefill: GDNWrapper, split: SplitRows, q, k, v, a, b, state_layer, a_log, dt_bias):
+        """A split step's prompt rows by token (``sequence_shard.state_passing``), as planned
+        (``HandOff``): each rank runs the rows starting on it from their slots, hands off the row it
+        passes on (its final, or for a middle piece the piece's transition from the identity with
+        no values and its offset from zeros, which needs equal key and value dims), runs a row
+        continuing into it from the state it gets, and every row's final state is gathered into
+        every replica. FlashInfer's kernels only: the spec refuses every split step on AITER at
+        startup (`LinearAttnSpec.split_step_refusals`)."""
+        group, plan = split.seq_range.group, split.hand_off
+        alpha = torch.exp(-torch.exp(a_log.float()) * torch.nn.functional.softplus(a.float() + dt_bias.float()))
+        beta = torch.sigmoid(b.float())
+        heads, dim_v, dim_k = state_layer.shape[1:]
+        out = v.new_zeros(v.shape[0], heads, dim_v)
+        finals: dict[int, torch.Tensor] = {}
+
+        def chunked(chunk: Chunk, initial: torch.Tensor, zero_values: bool = False) -> torch.Tensor:
+            # the chunked kernel over the chunk's rows here, a sequence each (with `zero_values`, its
+            # second half has no values); never on an empty set, on which the kernel deadlocks
+            # while the other ranks wait in the hand-off
+            values = v.index_select(0, chunk.index)
+            if zero_values:
+                values[values.shape[0] // 2:] = 0
+            got, final = gdn_kernel("chunk_gated_delta_rule", q.device)(
+                q=q.index_select(0, chunk.index), k=k.index_select(0, chunk.index), v=values,
+                g=alpha.index_select(0, chunk.index), beta=beta.index_select(0, chunk.index),
+                scale=self.config.sm_scale, initial_state=initial.to(self._kernels.prefill_dtype),
+                output_final_state=True,
+                cu_seqlens=chunk.cu, use_qk_l2norm_in_kernel=False,
+            )
+            if not zero_values:
+                start = 0
+                for j, i in enumerate(chunk.rows):
+                    span, at = int(plan.spans[i]), int(plan.offsets[i])
+                    out[at:at + span] = got[start:start + span].to(out.dtype)
+                    finals[i] = final[j].float()
+                    start += span
+            return final.float()
+
+        if plan.fresh is not None:
+            chunked(plan.fresh, gather_rows(state_layer, plan.fresh_slots, plan.fresh_has_state))
+        identity = torch.eye(dim_k, device=q.device).expand(heads, dim_k, dim_k)
+        transition, offset = identity, state_layer.new_zeros(heads, dim_v, dim_k, dtype=torch.float32)
+        if plan.middle is not None:
+            # its offset from zeros, its transition from the identity with no values
+            offset, transition = chunked(plan.middle, torch.stack([torch.zeros_like(identity), identity]), True)
+        elif plan.passes is not None:
+            transition, offset = torch.zeros_like(identity), finals[plan.passes]
+        entering = state_passing(group, transition, offset, torch.matmul)
+        if plan.first is not None:
+            chunked(plan.first, entering[None])
+        local = [finals[i] for i in plan.rows if i in plan.ends]
+        mine = torch.stack(local) if local else offset.new_zeros(0, heads, dim_v, dim_k)
+        scatter_rows(state_layer, plan.ended_slots, gather_sequence(group, mine, plan.counts))
+        return out
 
     @torch.compiler.disable
     def run_conv(
@@ -403,24 +544,158 @@ class GDNManager(LinearAttnManager):
         in place. Padding rows carry the pool's null slot, which both conv
         kernels skip.
         """
-        return self.current_plan(label).run_conv(
+        label = self._default_label if label is None else label
+        if label in self._split_rows:
+            return self._conv_split(label, x, conv_layer, weight, bias, activation)
+        plan = self.current_plan(label)
+        if isinstance(plan, GDNVerifyWrapper):
+            # the verify conv leaves each window as it was; `settle` rebuilds it from these inputs
+            out, rerun = plan.verify_conv(x=x, conv_layer=conv_layer, weight=weight, bias=bias, activation=activation)
+            self._kept_conv.append(rerun)
+            return out
+        return plan.run_conv(
             x=x, conv_layer=conv_layer, weight=weight, bias=bias,
             activation=activation,
         )
+
+    # Speculative decoding
+
+    def bind_verify(self, span: int) -> None:
+        """Verify steps of up to ``span`` tokens a row on the multi-token kernel, from the binding of a Value whose
+        ``verify_span`` is ``span``: a step leaves each row's state and conv window as they were, and `settle` reruns
+        the kept tokens. Refuses what the kernel can't run, and compiles its variants before the node serves."""
+        if span == self._verify_span:
+            return
+        if self._verify_span != 1:
+            raise ValueError(f"gdn: a Value with verify_span {span} on a resource bound to verify {self._verify_span}")
+        refusal = self._verify_refusal()
+        if refusal is not None:
+            raise ValueError(f"gdn: a Value with verify_span {span}, and {refusal}")
+        self._verify_span = span
+        if self._device.type == "cuda":
+            self._warm_verify(span)
+
+    def _verify_refusal(self) -> str | None:
+        """Why this rank can't run verify steps, or None. Each cause follows from the deployment, alike on every rank
+        of the node; validation reports the state dtype and rank count first (`gdn_verify_refusal`)."""
+        # a YAML state_dtype; a declared one is the binding's refusal (`GDN.check`)
+        refusal = gdn_verify_refusal(self.state_dtype, self._world_size)
+        if refusal is not None:
+            return refusal
+        if self._pool is not None and self._pool.config.prefix_slots:
+            # the settle's kept counts stay on the device, so nothing moves `SlotState.tokens` back to them. Left to
+            # the bind: the pool keeps snapshots only where the engine opens its prefix cache (`opening_prefix_caches`,
+            # over the built specs and the placement), and zeroes prefix_slots elsewhere
+            return (f"the pool keeps {self._pool.config.prefix_slots} prefix snapshots (prefix_slots), placed at each "
+                    "row's token count, and the pool's commit counts a verify step's whole block, rejected tokens "
+                    "included")
+        kernel_refusal = self._kernels.verify_refusal()
+        if kernel_refusal is not None:
+            return kernel_refusal
+        try:
+            gdn_kernel("gated_delta_rule_mtp", self._device)
+        except ImportError as e:
+            return f"the multi-token kernel, FlashInfer's gated_delta_rule_mtp, doesn't import ({e})"
+        return None
+
+    def _warm_verify(self, block: int) -> None:
+        """Compile the multi-token kernel for a verify step's row counts, forward and rerun: it compiles once per tile
+        path, which rows x value heads picks (inline to 128, warp-specialized above), and a variant first met while
+        serving stalls a step."""
+        import time
+
+        g, device = self.geometry, self._device
+        mtp = gdn_kernel("gated_delta_rule_mtp", device)
+        start = time.perf_counter()
+        counts = sorted({1, 128 // g.num_v_heads + 1})
+        state = torch.zeros(counts[-1] + 1, g.num_v_heads, g.head_v_dim, g.head_k_dim, device=device)
+        a_log = torch.zeros(g.num_v_heads, device=device)
+        for n in counts:
+            q = torch.zeros(n, block, g.num_k_heads, g.head_k_dim, dtype=torch.bfloat16, device=device)
+            v = torch.zeros(n, block, g.num_v_heads, g.head_v_dim, dtype=torch.bfloat16, device=device)
+            gates = torch.zeros(n, block, g.num_v_heads, dtype=torch.bfloat16, device=device)
+            index = torch.arange(1, n + 1, dtype=torch.int32, device=device)
+            for frozen in (True, False):
+                mtp(q=q, k=q, v=v, initial_state=state, initial_state_indices=index, A_log=a_log, a=gates,
+                    dt_bias=a_log, b=gates, scale=self.config.sm_scale, disable_state_update=frozen,
+                    use_qk_l2norm=self.config.qk_l2norm)
+        torch.cuda.synchronize(device)
+        logger.info("gdn: verify kernel compiled for %s rows of %d tokens, forward and rerun (%.1f s)",
+                    counts, block, time.perf_counter() - start)
+
+    # Why GDN reruns the kept tokens in the step instead of replaying them at the next step, as KDA does. First, a
+    # replay keeps each slot's last block in the pool between steps, and needs a kernel that reads it back. KDA's own
+    # Triton kernels do. FlashInfer 0.7.2 has one for GDN only on SM100 and SM103, for a float32 state with K = V = 128
+    # and blocks of 3 or more tokens (`gated_delta_rule_mtp(cache_replayssm=True)`, then
+    # `gated_delta_rule_replayssm_commit`); on any other GPU, and for shorter blocks or other head dims, GDN would
+    # need a kernel of its own. Second, the rerun keeps nothing between steps, so the Value stays readable whole, and
+    # it runs the kernel the forward already runs.
+    @torch.compiler.disable
+    def settle(self, kept: torch.Tensor) -> None:
+        """Each layer reruns the delta rule over the block with the rejected tokens' gates closed, so its state ends
+        after the kept tokens, and each conv window is rebuilt from the kept tokens' inputs. The state contract's
+        `settle` on the Value: ``kept`` is (rows,) on the device, padding rows included, and the rerun reads the slots
+        the forward left as they were; fixed shapes and no host reads, so it captures. Raises on a step this resource
+        didn't plan as a verify step or whose layers didn't all run, which would leave rejected tokens in the state."""
+        if self._verify_block is None:
+            raise RuntimeError("gdn: settle on a step that doesn't verify: the Value's step says it does, and this "
+                               "resource planned no verify step")
+        if not self._kept_delta or len(self._kept_conv) != len(self._kept_delta):
+            raise RuntimeError(f"gdn: a verify step ran the conv on {len(self._kept_conv)} layers and the delta rule "
+                               f"on {len(self._kept_delta)}, and every layer runs both before its settle")
+        from mstar.engine.resources.linear_attn.settle_conv import settle_conv
+
+        first = self._kept_delta[0]
+        rows, block = first.k.shape[0], first.k.shape[1]
+        mtp = gdn_kernel("gated_delta_rule_mtp", kept.device)
+        # A real row's count is the verdict's, 1 to block. The clamp is for padding rows, whose count is whatever the
+        # sampler left there and whose rerun goes to the sink, so no request's state depends on it.
+        kept = kept[:rows].clamp(min=1, max=block)
+        live = (torch.arange(block, device=kept.device)[None, :] < kept[:, None])[..., None]
+        closed = torch.full((), CLOSED_GATE, dtype=first.a.dtype, device=kept.device)
+        for rerun in self._kept_delta:
+            # the outputs are discarded: k stands in for q
+            mtp(q=rerun.k, k=rerun.k, v=rerun.v, initial_state=rerun.state, initial_state_indices=rerun.index,
+                A_log=rerun.a_log, a=torch.where(live, rerun.a, closed), dt_bias=rerun.dt_bias,
+                b=torch.where(live, rerun.b, closed), scale=rerun.scale, output=rerun.out,
+                disable_state_update=False, use_qk_l2norm=rerun.qk_l2norm)
+        for rerun in self._kept_conv:
+            settle_conv(rerun.conv, rerun.slots, kept, rerun.x, block, rerun.null_slot_id)
+        self._kept_conv, self._kept_delta = [], []
 
     # Engine lifecycle
 
     def build_accelerator_graph_buffers(
         self, slots: list[CGSlotSpec], max_bs: int, max_seq_len: int,
     ) -> None:
-        del slots
+        eager = [spec for spec in slots if not self._captures(spec)]
+        if eager:
+            # the runners name the buckets; this says why, once, with the setting that moves the bound
+            logger.info(
+                "GDN runs %d capture buckets eagerly: %s", len({spec.bucket for spec in eager}),
+                self._kernels.uncapturable_prefill(min(spec.max_row_tokens for spec in eager)),
+            )
+        self._eager_buckets.update(spec.bucket for spec in eager)
         # A floor under every capture wrapper's row count, so none reallocates
         # if a wider layout reaches it; announced before any bucket plans.
         self._cg_max_bs = max(self._cg_max_bs, max_bs)
         self._cg_max_tokens = max(self._cg_max_tokens, max_seq_len)
 
+    def can_capture_step(self, step: LinearAttnStep, spec: CGSlotSpec | None = None) -> bool:
+        return super().can_capture_step(step, spec) and (spec is None or self._captures(spec))
+
+    def _captures(self, spec: CGSlotSpec) -> bool:
+        # one-token rows take the decode kernel, which every backend captures;
+        # a longer row takes the prefill kernel the backend can capture, whose
+        # cost may grow with that row
+        return spec.max_row_tokens <= 1 or self._kernels.uncapturable_prefill(spec.max_row_tokens) is None
+
     def cleanup(self):
         self._cg_wrappers.clear()
+        self._eager_buckets.clear()
         self._eager_wrappers.clear()
         self._current.clear()
+        self._split_rows.clear()
         self._checkpoints = None
+        self._kept_conv, self._kept_delta, self._verify_block = (), (), None
+

@@ -3,13 +3,16 @@ import json
 import logging
 import os
 import re
-from collections.abc import Container
+from collections.abc import Container, Mapping
 from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import torch
+
+if TYPE_CHECKING:
+    from mstar.engine.state.contract import Layout
 
 # safetensors is imported where it is used: mstar.model.base imports this
 # module, and safetensors is not a core dependency.
@@ -703,30 +706,83 @@ def check_loaded(module: torch.nn.Module, loaded: set[str], what: str) -> None:
         raise KeyError(f"{what}: checkpoint is missing {len(missing)} parameters, e.g. {missing[:4]}")
 
 
+def long_context_kwargs(kwargs: Mapping[str, Any]) -> bool:
+    """Whether ``model_kwargs`` turn ``dsa_long_context`` on, after refusing the long-context
+    knobs a model would misread: ``max_seq_len`` without it, a switch that is not a bool
+    (``bool("false")`` is True) and a count that is not an int (``int()`` takes True as 1 and
+    2.5 as 2)."""
+    on = kwargs.get("dsa_long_context", False)
+    if "max_seq_len" in kwargs and not on:
+        # it sizes the long-context path only; without it, it would be dropped
+        raise ValueError("max_seq_len applies only with dsa_long_context")
+    if "dsa_long_context" in kwargs and not isinstance(on, bool):
+        raise ValueError(f"dsa_long_context must be true or false, got {on!r}")
+    if "max_seq_len" in kwargs and (isinstance(kwargs["max_seq_len"], bool)
+                                    or not isinstance(kwargs["max_seq_len"], int)):
+        raise ValueError(f"max_seq_len must be an integer, got {kwargs['max_seq_len']!r}")
+    return on
+
+
+def mtp_output_room(context_limit: int, block: int, prompt_len: int) -> int:
+    """The most tokens a request emits after a ``prompt_len``-token prompt when each decode step verifies a block of
+    ``block`` tokens (MTP): the prefill's token, then tokens while two more blocks fit in ``context_limit``. Every
+    verify step writes its whole block, and the next may already be built when a stop lands."""
+    return context_limit - 2 * block + 1 - prompt_len
+
+
+def refuse_past_mtp_room(model: str, max_tokens: int | None, context_limit: int, block: int, prompt_len: int) -> None:
+    """Raise ``ValueError``, a 400 from ``process_prompt``, for a ``max_tokens`` past `mtp_output_room`, which decode
+    would cut short of what the request asked for."""
+    room = mtp_output_room(context_limit, block, prompt_len)
+    if max_tokens is not None and max_tokens > room:
+        raise ValueError(
+            f"max_tokens={max_tokens} after a {prompt_len}-token prompt: {model} with MTP emits at most {room} "
+            "tokens after it"
+        )
+
+
 def kv_pages(tokens: int, page_size: int, requests: int) -> int:
     """Pages for ``requests`` sequences of ``tokens`` each, plus the sink page
     every KV cache keeps out of circulation."""
     return 1 + requests * -(-tokens // page_size)
 
 
-def check_kv_pools_fit(model, config: dict, config_path: str, log: logging.Logger) -> None:
-    """Refuse a ``max_concurrent_requests`` the model's KV caches cannot hold.
+def check_kv_pools_fit(
+    model, config: dict, config_path: str, log: logging.Logger,
+    request_layouts: "Mapping[str, Mapping[str, Layout]] | None" = None, loop_caps: Mapping[str, int] | None = None,
+) -> None:
+    """Refuse a ``max_concurrent_requests`` a resource the model builds cannot hold, as its
+    spec's `capacity_problem` answers: the first problem raises.
 
-    A request keeps its pages from prefill to its last token. Past a pool, a
-    prefill batch is refused and the worker offloads decoding requests to
-    admit it, which costs far more than queueing would. So the cap's requests
-    at full length must fit each cache next to its sink page; the conductor
-    queues the rest. Warnings go to the model's ``log``.
+    A request keeps its pages from prefill to its last token. Where every request
+    reserves its whole footprint at admission (the spec's `reserves_footprint`: on
+    a paged pool none of whose nodes can rebuild a request and with no host pages),
+    it waits there until it fits, so the pool needs to hold only one
+    request at full length next to its sink page. Elsewhere a request admitted on
+    its prompt may run short, and a drop, an offload to the host or a wait until
+    requests time out costs far more than queueing would, so the cap's requests at
+    full length must fit; the conductor queues the rest. The helper's warnings go to the
+    model's ``log``, and a pool's own to its module's logger. ``request_layouts``
+    gives the `Layout` per array and label of the request the deployment is
+    sized for, with its loops at ``loop_caps``, and a pool it doesn't name
+    holds one stream of its ``max_seq_len``, laid out as a request's is where
+    its array verifies, so it counts the rows a verify block writes past it.
+    That is the most admission lets a request reserve there; a model whose
+    requests stop short of it can say so with ``request_layouts``.
     """
-    from mstar.engine.resources import KVSpec, PagedKVConfig
+    from mstar.distributed.base import node_group_axis_sizes
+    from mstar.engine.resources import KVReqConfig, KVSpec, PagedKVConfig
+    from mstar.engine.state import Array, Layout, Span
+    from mstar.engine.state.adapters import kv_layouts
     from mstar.model.base import serving_resources
 
     cap = config.get("max_concurrent_requests")
     if cap is None:
         log.warning(
             "%s sets no max_concurrent_requests: past the requests the KV caches "
-            "hold, the worker offloads decoding requests to admit new ones instead "
-            "of queueing them", config_path,
+            "hold, new ones aren't queued. A cache with cpu_offload_pages offloads "
+            "decoding requests to admit them, and one without stalls until requests "
+            "time out", config_path,
         )
         return
     if not isinstance(cap, int) or isinstance(cap, bool) or cap < 1:
@@ -736,20 +792,43 @@ def check_kv_pools_fit(model, config: dict, config_path: str, log: logging.Logge
         specs = serving_resources(model, config)
     except ValueError:
         return  # a `resources:` block the validation's resource checks report
+    declared = model.declare_state()
+    layouts = dict(request_layouts or {})
+    paged = {
+        spec.resource_key: spec.config for spec in specs
+        if isinstance(spec, KVSpec) and isinstance(spec.config, PagedKVConfig)
+    }
+    for array in declared:
+        if isinstance(array, Array) and array.verify_span > 1 and array.name in paged and array.name not in layouts:
+            # A stream of the pool's max_seq_len, every entry kept: `kv_layouts` adds the rows its verify blocks
+            # write past them, which admission reserves. Only the span's size is read, so it names no walk or tensor.
+            length = paged[array.name].max_seq_len
+            layouts[array.name] = {min(array.labels): Layout(spans=(Span("rows", "", length, length, ""),))}
+    # each pool's config as the conductor opens the request, from the rows the data worker sends
+    requests: dict[str, KVReqConfig] = {}
+    for key, by_label in kv_layouts(declared, layouts, {}).items():
+        uncapped = {loop for layout in by_label.values() for loop, _ in layout.growth} - (loop_caps or {}).keys()
+        if uncapped:
+            raise ValueError(f"{config_path}: request_layouts[{key!r}] grows loops {sorted(uncapped)}, which loop_caps "
+                             "doesn't cap")
+        rows = {label: layout.row() for label, layout in by_label.items()}
+        requests[key] = KVReqConfig(needed_labels=list(rows))
+        requests[key].apply_conductor_config(kv_layout=rows, loop_caps=loop_caps)
+    node_groups = config.get("node_groups") or ()
+    rebuilding = model.rebuild_policies().keys()
     for spec in specs:
-        # paged caches only: a ring buffer is sized by its window, not by requests
-        if not isinstance(spec, KVSpec) or not isinstance(spec.config, PagedKVConfig):
-            continue
-        kv = spec.config
-        # in arena pages: a request at full length holds every token of every group, a window's
-        # too, since a one-step prefill keeps its whole prompt until it commits
-        per_request = sum(-(-kv.max_seq_len // group.page_size) for group in kv.groups)
-        need = 1 + cap * per_request
-        if need > kv.num_units:
-            raise ValueError(
-                f"{config_path}: {cap} concurrent requests (max_concurrent_requests) "
-                f"need {kv.pages_of(need, round_up=True)} pages of resources.{spec.resource_key} "
-                f"({kv.pages_of(per_request, round_up=True)} per request and the sink page), "
-                f"which has {kv.max_num_pages}; raise max_num_pages or lower "
-                "max_concurrent_requests"
-            )
+        axis_sizes = [
+            node_group_axis_sizes(group) for group in node_groups if spec.nodes & set(group.get("node_names", ()))
+        ]
+        request = requests.get(spec.resource_key)
+        problem = spec.capacity_problem(cap, request, axis_sizes)
+        if problem is not None and spec.reserves_footprint(rebuilds=bool(spec.nodes & rebuilding)):
+            problem = spec.capacity_problem(1, request, axis_sizes)
+            if problem is None:
+                log.info(
+                    "%s: resources.%s holds fewer than max_concurrent_requests (%d) requests at full length. Each "
+                    "reserves its footprint at admission, so the rest wait there for pages", config_path,
+                    spec.resource_key, cap,
+                )
+        if problem is not None:
+            raise ValueError(f"{config_path}: {problem}")

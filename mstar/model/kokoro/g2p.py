@@ -176,7 +176,8 @@ def chunk_phoneme_strings(
 
 def install_hint(lang: str) -> str:
     extra = {"j": "misaki[ja]", "z": "misaki[zh]"}.get(lang, "misaki[en]")
-    return f"pip install '{extra}'"
+    # the [kokoro] extra's floor. Without it, pip on Python 3.13+ installs misaki 0.7.4.
+    return f"pip install '{extra}>=0.9.4'"
 
 
 class G2PFrontend:

@@ -26,20 +26,30 @@
 //! generator that proves the HTTP/adapter/media/streaming layer standalone).
 
 mod adapters;
+mod anthropic;
 mod auth;
 mod bridge;
+mod client_errors;
 mod generation_kwargs;
 mod media;
 mod protocol;
+mod realtime;
 mod refusals;
+mod reply;
+mod responses;
 mod served_models;
+mod lora_admin;
 mod serving;
 mod sndfile;
 mod speech_chunking;
 mod tokenizer;
 mod transcription;
+mod translate;
 mod unicode_marks;
 mod utf8;
+mod ws;
+
+use client_errors::scrub_paths;
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
@@ -50,11 +60,8 @@ use axum::{
     body::{Body, Bytes},
     extract::{multipart::MultipartError, rejection::JsonRejection, DefaultBodyLimit, FromRequest, Multipart, State},
     http::{header::CONTENT_TYPE, Request, StatusCode},
-    response::{
-        sse::{Event, KeepAlive, Sse},
-        IntoResponse, Response,
-    },
-    routing::{get, post},
+    response::{IntoResponse, Response},
+    routing::{any, get, post},
     Json, Router,
 };
 use futures::StreamExt;
@@ -70,7 +77,6 @@ use protocol::{
 use serving::{
     collect, now, result_stream, rid, try_result_stream, AppState, Out, OutStream, DUPLICATE_ID_GRACE,
 };
-use utf8::Utf8Stream;
 
 #[tokio::main]
 async fn main() {
@@ -91,6 +97,8 @@ async fn main() {
         eprintln!("{USAGE}\nbuilt from sources {sources}");
         std::process::exit(2);
     };
+    // first, so a launcher that dies while the facts load is still noticed
+    exit_with_launcher();
     if model_name == "-h" || model_name == "--help" {
         println!("{USAGE}\nbuilt from sources {sources}");
         return;
@@ -144,9 +152,19 @@ async fn main() {
              frontend: /v1/* answers 404 here, /generate is served"
         );
     }
+    if let Some(Err(e)) = adapters::from_python(&python_adapter).map(|a| a.check_startup()) {
+        eprintln!("{model_name}'s OpenAI adapter {python_adapter}: {e}");
+        std::process::exit(2);
+    }
 
     sndfile::init();
+    if adapters::from_python(&python_adapter).is_some_and(|a| a.supports_realtime_transcription()) {
+        realtime::report_availability();
+    }
     let served = Arc::new(served_models::ServedModels::from_env(&model_name));
+    if let Some(bridge) = &bridge {
+        bridge.serve_models(served.clone());
+    }
 
     let refusals = Arc::new(refusals::Refusals::default());
     let state = AppState {
@@ -163,11 +181,14 @@ async fn main() {
         served,
     };
 
-    // Allow-all CORS, matching mstar's CORSMiddleware configuration.
+    // Allow-all CORS, matching mstar's CORSMiddleware configuration. A
+    // preflight's requested headers are echoed, as Starlette echoes them for
+    // `allow_headers=["*"]`: browsers don't let a literal `*` cover
+    // `Authorization`, so a page sending the API key would fail the preflight.
     let cors = tower_http::cors::CorsLayer::new()
         .allow_origin(tower_http::cors::Any)
         .allow_methods(tower_http::cors::Any)
-        .allow_headers(tower_http::cors::Any);
+        .allow_headers(tower_http::cors::AllowHeaders::mirror_request());
 
     // Admission control: bound concurrent generation requests; past the cap
     // clients get an immediate 503 instead of queueing into the timeout.
@@ -194,6 +215,16 @@ async fn main() {
         .route("/v1/images/edits", post(images_edits))
         .route("/v1/videos/generations", post(videos_generations))
         .route("/generate", post(generate))
+        // coding agents' APIs, on the chat path; another method is a 405 in the
+        // protocol's shape, outside the admission cap (a route layer skips a fallback)
+        .route(
+            "/v1/messages",
+            post(anthropic::messages).fallback(anthropic::method_not_allowed),
+        )
+        .route(
+            "/v1/responses",
+            post(responses::responses).fallback(responses::method_not_allowed),
+        )
         .route_layer(axum::middleware::from_fn_with_state(permits, admission));
 
     let api_key = auth::ApiKey::from_env();
@@ -208,7 +239,20 @@ async fn main() {
         .route("/health", get(health))
         .route("/metrics", get(metrics))
         .route("/v1/models", get(list_models))
+        // LoRA's runtime updates: no generation, outside the admission cap
+        .route("/v1/load_lora_adapter", post(lora_admin::load_lora_adapter))
+        .route("/v1/unload_lora_adapter", post(lora_admin::unload_lora_adapter))
         .route("/v1/audio/voices", get(audio_voices))
+        // renders a prompt and generates nothing: outside the admission cap
+        .route(
+            "/v1/messages/count_tokens",
+            post(anthropic::count_tokens).fallback(anthropic::method_not_allowed),
+        )
+        // long-lived sockets: outside the admission cap, as on the Python frontend
+        .route("/", any(ws::openpi::openpi_ws))
+        .route("/healthz", get(ws::openpi::healthz))
+        .route("/generate/ws", any(ws::generate::generate_ws))
+        .route("/v1/realtime", any(realtime::realtime))
         .merge(api)
         .layer(DefaultBodyLimit::max(body_limit_mb << 20))
         .layer(axum::middleware::from_fn_with_state(
@@ -217,6 +261,7 @@ async fn main() {
         ))
         .layer(axum::middleware::from_fn_with_state(refusals, refusals::count_refusals))
         .layer(cors)
+        .layer(axum::middleware::from_fn(drain_refused_body))
         .with_state(state);
 
     // Bind host: MSTAR_SERVER_HOST (the launcher forwards --host here);
@@ -238,7 +283,15 @@ async fn main() {
     let app = tower::Layer::layer(&tower::util::MapRequestLayer::new(move |req: Request<Body>| {
         strip_root_path(&root_path, req)
     }), app);
-    let listener = tokio::net::TcpListener::bind(&addr).await.unwrap();
+    let listener = match tokio::net::TcpListener::bind(&addr).await {
+        Ok(listener) => listener,
+        Err(e) => {
+            // a port another server took while the model loaded, most often;
+            // mstar serve exits nonzero when this process does
+            eprintln!("mstar-server: could not listen on http://{addr}: {e}");
+            std::process::exit(3);
+        }
+    };
     eprintln!("mstar-server (Rust frontend) for model {model_name:?} on http://{addr}");
     axum::serve(listener, axum::ServiceExt::<Request<Body>>::into_make_service(app))
         // Disable Nagle: SSE/NDJSON streams write many small chunks, and
@@ -247,6 +300,28 @@ async fn main() {
         .with_graceful_shutdown(shutdown_signal())
         .await
         .unwrap();
+    transcription::remove_local_uploads();
+}
+
+/// Exits once the process that launched this one is gone (`mstar serve`
+/// killed with SIGKILL, which runs no cleanup), so the port and the bridge's
+/// socket are not held for a deployment that no longer exists.
+fn exit_with_launcher() {
+    #[cfg(unix)]
+    {
+        let launcher = std::os::unix::process::parent_id();
+        tokio::spawn(async move {
+            let mut every = tokio::time::interval(std::time::Duration::from_secs(1));
+            loop {
+                every.tick().await;
+                if std::os::unix::process::parent_id() != launcher {
+                    eprintln!("mstar-server: its launcher (pid {launcher}) exited; stopping");
+                    transcription::remove_local_uploads();
+                    std::process::exit(1);
+                }
+            }
+        });
+    }
 }
 
 /// SIGTERM/SIGINT: stop accepting, drain in-flight requests, exit — with a
@@ -269,6 +344,7 @@ async fn shutdown_signal() {
     tokio::spawn(async {
         tokio::time::sleep(std::time::Duration::from_secs(30)).await;
         eprintln!("mstar-server: drain deadline reached, exiting");
+        transcription::remove_local_uploads();
         std::process::exit(0);
     });
 }
@@ -282,14 +358,18 @@ async fn admission(
     let permit = match permits.clone().try_acquire_owned() {
         Ok(p) => p,
         Err(_) => {
-            let mut resp = (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({"error": {
-                    "message": "server saturated: too many concurrent requests",
-                    "type": "overloaded_error"
-                }})),
-            )
-                .into_response();
+            let message = "server saturated: too many concurrent requests";
+            // the agent routes refuse in their protocol's shape, as they answer
+            // every other refusal
+            let mut resp = match req.uri().path() {
+                "/v1/messages" => anthropic::error(503, message),
+                "/v1/responses" => error(503, message, error_type(503)),
+                _ => (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({"error": {"message": message, "type": "overloaded_error"}})),
+                )
+                    .into_response(),
+            };
             resp.extensions_mut().insert(refusals::CapRefusal);
             return resp;
         }
@@ -313,10 +393,13 @@ async fn admission(
 
 enum Surface {
     Chat,
+    Messages,
+    Responses,
     Speech,
     Images,
     Videos,
     Transcriptions,
+    RealtimeTranscription,
 }
 
 /// The OpenAI error `type` for a status: a 4xx is the client's
@@ -400,6 +483,85 @@ fn body_too_large() -> String {
     format!("request body is larger than the {mb} MiB limit (MSTAR_MAX_BODY_MB)")
 }
 
+/// How long `drain_refused_body` reads and drops a refused body before the 413
+/// goes out; a client still sending after that gets the reset.
+const DRAIN_REFUSED_BODY: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// A request body that goes back to `slot` when the handler drops it unread,
+/// for `drain_refused_body`.
+struct Returnable {
+    body: Option<Body>,
+    slot: Arc<std::sync::Mutex<Option<Body>>>,
+}
+
+impl axum::body::HttpBody for Returnable {
+    type Data = axum::body::Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        match self.body.as_mut() {
+            Some(body) => std::pin::Pin::new(body).poll_frame(cx),
+            None => std::task::Poll::Ready(None),
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.as_ref().is_none_or(axum::body::HttpBody::is_end_stream)
+    }
+
+    // the declared length, which `DefaultBodyLimit` refuses before reading
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.body.as_ref().map_or_else(|| http_body::SizeHint::with_exact(0), axum::body::HttpBody::size_hint)
+    }
+}
+
+impl Drop for Returnable {
+    fn drop(&mut self) {
+        if let Some(body) = self.body.take().filter(|b| !axum::body::HttpBody::is_end_stream(b)) {
+            if let Ok(mut slot) = self.slot.lock() {
+                *slot = Some(body);
+            }
+        }
+    }
+}
+
+/// Reads and drops the rest of a body the route refused as too large (a 413)
+/// before the refusal goes out, for up to `DRAIN_REFUSED_BODY`. hyper closes a
+/// connection whose request bytes are unread, and a client still sending them,
+/// as most send the whole body before reading, then gets a reset or a broken
+/// pipe in place of the 413. Read to its end, the body leaves the connection
+/// clean. A request that sent `Expect: 100-continue` is not drained: its
+/// client reads an answer that comes before its body is sent, and reading on
+/// would ask it for the whole body first. The Python frontend drains the same
+/// (`body_limit.py`).
+async fn drain_refused_body(req: Request<Body>, next: axum::middleware::Next) -> Response {
+    if expects_continue(req.headers()) {
+        return next.run(req).await;
+    }
+    let slot = Arc::new(std::sync::Mutex::new(None));
+    let req = req.map(|body| Body::new(Returnable { body: Some(body), slot: slot.clone() }));
+    let resp = next.run(req).await;
+    if resp.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        let unread = slot.lock().ok().and_then(|mut slot| slot.take());
+        if let Some(body) = unread {
+            let mut rest = body.into_data_stream();
+            let _ = tokio::time::timeout(DRAIN_REFUSED_BODY, async { while let Some(Ok(_)) = rest.next().await {} })
+                .await;
+        }
+    }
+    resp
+}
+
+/// Whether the client sent `Expect: 100-continue`, read as hyper reads it.
+fn expects_continue(headers: &axum::http::HeaderMap) -> bool {
+    headers
+        .get(axum::http::header::EXPECT)
+        .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"100-continue"))
+}
+
 /// A body read that stopped at its limit (`to_bytes` wraps `LengthLimitError`).
 fn is_length_limit(e: &axum::Error) -> bool {
     let mut source: Option<&(dyn std::error::Error + 'static)> = Some(e);
@@ -428,6 +590,31 @@ fn error(status: u16, message: &str, type_: &str) -> Response {
 fn detail_error(status: u16, message: &str) -> Response {
     let code = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     (code, Json(json!({"detail": message}))).into_response()
+}
+
+/// The chat body as the `Json` extractor reads it, refused as it refuses. For
+/// an `adapter` that reads it (`reads_wide_integer`), with the first integer
+/// past 64 bits the body writes where a chat template reads values
+/// (`protocol::chat_wide_integer`), which serde reads as a float.
+async fn chat_body(
+    request: Request<Body>,
+    st: &AppState,
+    adapter: Option<&dyn OpenAIAdapter>,
+) -> Result<ChatCompletionRequest, JsonRejection> {
+    // Json checks the content type first: on the headers alone, so only that check can refuse
+    let mut probe = Request::new(Body::empty());
+    *probe.headers_mut() = request.headers().clone();
+    if let Err(rejection @ JsonRejection::MissingJsonContentType(_)) =
+        Json::<Value>::from_request(probe, st).await
+    {
+        return Err(rejection);
+    }
+    let bytes = Bytes::from_request(request, st).await?;
+    let Json(mut req) = Json::<ChatCompletionRequest>::from_bytes(&bytes)?;
+    if adapter.is_some_and(|a| a.reads_wide_integer()) {
+        req.wide_integer = protocol::chat_wide_integer(&bytes);
+    }
+    Ok(req)
 }
 
 /// Turn a `Json` extractor rejection into the Python frontend's answer to a
@@ -478,30 +665,40 @@ fn check_request_id(id: &str) -> Result<(), String> {
 /// Resolve the loaded model's adapter and check it serves `surface`; otherwise
 /// an OpenAI-shaped error response (404), matching router.py `_resolve`.
 fn resolve(st: &AppState, surface: Surface) -> Result<&'static dyn OpenAIAdapter, Response> {
+    let unknown = adapters::from_python(&st.python_adapter).is_none();
+    resolve_message(st, surface).map_err(|message| {
+        if unknown {
+            error(404, &message, "model_not_found")
+        } else {
+            error(404, &message, "invalid_request_error")
+        }
+    })
+}
+
+/// The adapter that serves `surface`, or why none does (`router._resolve`'s message).
+fn resolve_message(st: &AppState, surface: Surface) -> Result<&'static dyn OpenAIAdapter, String> {
     let message = if st.python_adapter.is_empty() {
         format!("Model '{}' has no OpenAI-compatible adapter; use POST /generate", st.model_name)
     } else {
         format!(
-            "Model '{}' has an OpenAI adapter ({}) the Rust frontend does not serve; \
-             use POST /generate, or serve without --rust-frontend",
+            "Model '{}' has an OpenAI adapter ({}) mstar-server does not serve; \
+             use POST /generate",
             st.model_name, st.python_adapter
         )
     };
-    let adapter = adapters::from_python(&st.python_adapter)
-        .ok_or_else(|| error(404, &message, "model_not_found"))?;
+    let adapter = adapters::from_python(&st.python_adapter).ok_or(message)?;
     let ok = match surface {
         Surface::Chat => adapter.supports_chat(),
+        Surface::Messages => adapter.supports_messages(),
+        Surface::Responses => adapter.supports_responses(),
         Surface::Speech => adapter.supports_speech(),
         Surface::Images => adapter.supports_images(),
         Surface::Videos => adapter.supports_videos(),
         Surface::Transcriptions => adapter.supports_transcriptions(),
+        Surface::RealtimeTranscription => adapter.supports_realtime_transcription(),
     };
     if !ok {
-        return Err(error(
-            404,
-            &format!("Model '{}' does not support this endpoint", st.model_name),
-            "invalid_request_error",
-        ));
+        return Err(format!("Model '{}' does not support this endpoint", st.model_name));
     }
     Ok(adapter)
 }
@@ -624,15 +821,66 @@ async fn audio_voices(State(st): State<AppState>) -> Response {
 
 // ---- POST /v1/chat/completions -------------------------------------------
 
-async fn chat_completions(
-    State(st): State<AppState>,
-    payload: Result<Json<ChatCompletionRequest>, JsonRejection>,
-) -> Response {
-    let Json(req) = match payload {
-        Ok(j) => j,
+/// A chat its adapter translated for submission, with the LoRA adapter its
+/// `model` names selected, and what its reply is read with.
+struct ChatSubmission {
+    req: ChatCompletionRequest,
+    args: SubmitArgs,
+    /// The model the reply names: the LoRA adapter that serves it, as vLLM's does.
+    model: String,
+    parser: Option<Box<dyn reply::OutputParser>>,
+    stops: reply::Stops,
+}
+
+/// `req` translated by `adapter`; a refusal is the 400's text, with any
+/// upload it saved removed. As the Python route answers them, the adapter's
+/// refusals may quote what the client sent, so paths are cut to their base
+/// names, and an unknown LoRA adapter (`lora_kwargs`) is quoted as sent.
+async fn chat_submission(
+    st: &AppState,
+    adapter: &'static dyn OpenAIAdapter,
+    req: ChatCompletionRequest,
+) -> Result<ChatSubmission, String> {
+    let (dir, remote) = (st.upload_dir.clone(), st.allow_remote);
+    let (req, translated) = blocking(move || {
+        let args = adapter.chat_to_request(&req, &dir, remote);
+        (req, args)
+    })
+    .await;
+    let mut args = translated.map_err(|e| scrub_paths(&e))?;
+    let read = adapter
+        .output_parser(&req)
+        .and_then(|parser| {
+            let strings = adapter.stop_strings(&req)?;
+            let include = req.include_stop_str_in_output.unwrap_or(false);
+            Ok((parser, reply::Stops { strings, include }))
+        })
+        .map_err(|e| scrub_paths(&e))
+        .and_then(|(parser, stops)| {
+            // resolved before it is submitted: the response names the adapter that serves it
+            Ok((st.served.select(req.model.as_deref(), &mut args.model_kwargs)?, parser, stops))
+        });
+    match read {
+        Ok((served, parser, stops)) => {
+            let model = served.unwrap_or_else(|| st.model_name.clone());
+            Ok(ChatSubmission { req, args, model, parser, stops })
+        }
+        Err(e) => {
+            remove_uploads(&st.upload_dir, &args.file_paths);
+            Err(e)
+        }
+    }
+}
+
+async fn chat_completions(State(st): State<AppState>, request: Request<Body>) -> Response {
+    // the adapter says what to read of the body; a body that is refused is still refused before a model
+    // that serves no chat, as on the Python route
+    let adapter = resolve(&st, Surface::Chat);
+    let req = match chat_body(request, &st, adapter.as_ref().ok().copied()).await {
+        Ok(req) => req,
         Err(e) => return json_400(e),
     };
-    let adapter = match resolve(&st, Surface::Chat) {
+    let adapter = match adapter {
         Ok(a) => a,
         Err(r) => return r,
     };
@@ -640,24 +888,21 @@ async fn chat_completions(
         Ok(fmt) => fmt,
         Err(e) => return error(400, &e, "invalid_request_error"),
     };
-    let (dir, remote) = (st.upload_dir.clone(), st.allow_remote);
-    let (req, translated) = blocking(move || {
-        let args = adapter.chat_to_request(&req, &dir, remote);
-        (req, args)
-    })
-    .await;
-    let mut args = match translated {
-        Ok(a) => a,
+    let ChatSubmission {
+        req,
+        mut args,
+        model: model_name,
+        parser,
+        stops,
+    } = match chat_submission(&st, adapter, req).await {
+        Ok(sub) => sub,
         Err(e) => return error(400, &e, "invalid_request_error"),
     };
-    // Resolved before it is submitted: the response names the adapter that served it.
-    let model_name = match select_lora(&st, req.model.as_deref(), &mut args) {
-        Ok(served) => served.unwrap_or_else(|| st.model_name.clone()),
-        Err(r) => {
-            remove_uploads(&st.upload_dir, &args.file_paths);
-            return r;
-        }
-    };
+    let include_usage = req
+        .stream_options
+        .as_ref()
+        .and_then(|o| o.include_usage)
+        .unwrap_or(false);
     // Frontend-tokenizes fast path: flagged adapters with a loaded tokenizer
     // submit token ids and detokenize the reply in Rust, off the GIL.
     if adapter.frontend_tokenizes() {
@@ -665,18 +910,17 @@ async fn chat_completions(
             args.tokens = Some(tok.encode(&text));
         }
     }
+    let request_id = rid("chatcmpl");
+    let stream = req.stream.unwrap_or(false);
+    // Every stream, and a whole reply with structure in its text (reasoning,
+    // tool calls) or one that ends at a stop string, is read as reply events,
+    // as on the Python route: a stream ends one way whatever the model.
+    if stream || parser.is_some() || !stops.is_empty() {
+        let format = reply::chat::ChatReply::new(request_id.clone(), model_name, include_usage);
+        return reply::serve(&st, args, &request_id, stream, parser, stops, format).await;
+    }
     args.report_usage = true;
     schedule_upload_cleanup(&st.upload_dir, &args);
-    let request_id = rid("chatcmpl");
-
-    if req.stream.unwrap_or(false) {
-        let base = match open_stream(result_stream(&st, &args, &request_id, true)).await {
-            Ok(base) => base,
-            Err((status, msg)) => return error(status, &msg, error_type(status)),
-        };
-        let include_usage = req.stream_options.as_ref().and_then(|o| o.include_usage).unwrap_or(false);
-        return chat_sse(base, request_id, model_name, include_usage).into_response();
-    }
     match collect(result_stream(&st, &args, &request_id, false)).await {
         Ok(chunks) => {
             let rate = st.sample_rate;
@@ -693,23 +937,9 @@ async fn chat_completions(
 /// A client that leaves meanwhile drops this future, and the stream's guard aborts.
 async fn open_stream(mut base: OutStream) -> Result<OutStream, (u16, String)> {
     match base.next().await {
-        Some(Out::Error { status, message }) => Err((status, message)),
+        Some(Out::Error { status, message, .. }) => Err((status, message)),
         first => Ok(Box::pin(futures::stream::iter(first).chain(base))),
     }
-}
-
-/// SSE `chat.completion.chunk`s: per-chunk deltas, finish, the usage chunk
-/// when `include_usage`, `[DONE]`. The role rides on the first delta (the
-/// finish one when there is none), as in `serving_chat.py`: clients time the
-/// first token from the first chunk.
-fn chat_sse(
-    base: OutStream,
-    request_id: String,
-    model_name: String,
-    include_usage: bool,
-) -> Sse<impl futures::Stream<Item = Result<Event, Infallible>>> {
-    let payloads = chat_sse_payloads(base, request_id, now(), model_name, include_usage);
-    Sse::new(payloads.map(|s| Ok(Event::default().data(s)))).keep_alive(KeepAlive::default())
 }
 
 /// OpenAI `usage` from a `usage` chunk's metadata; zeros without one (mock mode).
@@ -721,115 +951,6 @@ fn usage_json(reported: Option<&Value>) -> Value {
 
 fn finish_reason(reported: Option<&Value>) -> &str {
     reported.and_then(|r| r.get("finish_reason")).and_then(Value::as_str).unwrap_or("stop")
-}
-
-/// The `data:` payloads of [`chat_sse`], in order.
-fn chat_sse_payloads(
-    base: OutStream,
-    request_id: String,
-    created: i64,
-    model: String,
-    include_usage: bool,
-) -> impl futures::Stream<Item = String> {
-    // Set if a terminal error is emitted mid-stream, so the tail below does NOT
-    // append a clean finish + `[DONE]` — a failed request must
-    // not look cleanly completed to the client.
-    let errored = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let role_sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    // One decoder for the whole stream; the tail flushes what it held back.
-    let text = Arc::new(std::sync::Mutex::new(Utf8Stream::default()));
-    // The closing `usage` chunk's metadata, for the tail.
-    let usage: Arc<std::sync::Mutex<Option<Value>>> = Arc::default();
-    let body = {
-        let model = model.clone();
-        let id = request_id.clone();
-        let errored = errored.clone();
-        let role_sent = role_sent.clone();
-        let text = text.clone();
-        let usage = usage.clone();
-        base.filter_map(move |item| futures::future::ready(match item {
-            Out::Chunk(c) if c.modality == "usage" => {
-                *usage.lock().unwrap() = Some(c.metadata);
-                None
-            }
-            Out::Chunk(c) => chat_delta(&c, &mut text.lock().unwrap()).map(|mut delta| {
-                if !role_sent.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                    delta["role"] = json!("assistant");
-                }
-                chunk_json(&id, created, &model, delta, None)
-            }),
-            // Terminal mid-stream failure: an OpenAI error event, and suppress
-            // the normal stop/[DONE] tail (mstar's generator exception drops the
-            // connection; the explicit error event is strictly more informative).
-            Out::Error { status, message } => {
-                errored.store(true, std::sync::atomic::Ordering::SeqCst);
-                Some(sse_error_json(status, &message))
-            }
-        }))
-    };
-    let tail = futures::stream::once(async move {
-        let mut out = Vec::new();
-        if !errored.load(std::sync::atomic::Ordering::SeqCst) {
-            let with_role = |mut delta: Value| {
-                if !role_sent.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                    delta["role"] = json!("assistant");
-                }
-                delta
-            };
-            let rest = text.lock().unwrap().flush();
-            if !rest.is_empty() {
-                out.push(chunk_json(&request_id, created, &model, with_role(json!({"content": rest})), None));
-            }
-            let usage = usage.lock().unwrap().take();
-            out.push(chunk_json(
-                &request_id, created, &model, with_role(json!({})), Some(finish_reason(usage.as_ref())),
-            ));
-            if include_usage {
-                out.push(json!({
-                    "id": request_id,
-                    "object": "chat.completion.chunk",
-                    "created": created,
-                    "model": model,
-                    "choices": [],
-                    "usage": usage_json(usage.as_ref()),
-                }).to_string());
-            }
-            out.push("[DONE]".to_string());
-        }
-        futures::stream::iter(out)
-    })
-    .flatten();
-    body.chain(tail)
-}
-
-/// One streaming chunk -> its OpenAI delta object. Text goes through the
-/// stream's decoder, so a delta never ends mid-character; a token that
-/// completes no character (or an end token) sends no delta.
-fn chat_delta(c: &ResultChunk, text: &mut Utf8Stream) -> Option<Value> {
-    Some(match c.modality.as_str() {
-        "text" => {
-            let content = text.feed(&c.data);
-            if content.is_empty() {
-                return None;
-            }
-            json!({"content": content})
-        }
-        // Streaming audio deltas are base64 16-bit PCM at the model rate.
-        "audio" => json!({"audio": {"id": rid("audio"), "data": media::b64(&c.data)}}),
-        "image" => json!({"content": media::png_to_data_url(&c.data)}),
-        _ => json!({}),
-    })
-}
-
-fn chunk_json(id: &str, created: i64, model: &str, delta: Value, finish: Option<&str>) -> String {
-    json!({
-        "id": id,
-        "object": "chat.completion.chunk",
-        "created": created,
-        "model": model,
-        "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
-    })
-    .to_string()
 }
 
 /// The container `message.audio` is sent in, from OpenAI's `audio.format`, as
@@ -1141,7 +1262,7 @@ async fn audio_speech(
                                 return Some((SpeechOut::Audio(c.data), Some((cur, pending, submitted))));
                             }
                             Some(Out::Chunk(_)) => {}
-                            Some(Out::Error { status, message }) => {
+                            Some(Out::Error { status, message, .. }) => {
                                 return Some((SpeechOut::Failure { status, message }, None));
                             }
                             None => {
@@ -1279,14 +1400,12 @@ async fn images_generations(
             collect(result_stream(&st, &args, &request_id, false)).await
         }
     });
-    let mut all: Vec<ResultChunk> = Vec::new();
-    for r in futures::future::join_all(futs).await {
-        match r {
-            Ok(chunks) => all.extend(chunks),
-            Err((status, msg)) => return error(status, &msg, error_type(status)),
-        }
+    // The first failure ends the request; dropping the other images' streams
+    // aborts the ones still running. Results stay in submit order.
+    match futures::future::try_join_all(futs).await {
+        Ok(images) => Json(images_response(images.into_iter().flatten().collect())).into_response(),
+        Err((status, msg)) => error(status, &msg, error_type(status)),
     }
-    Json(images_response(all)).into_response()
 }
 
 /// The request's `n`, 1 when omitted; outside `1..=limit` the 400 message,
@@ -1401,12 +1520,13 @@ fn video_ndjson(base: OutStream) -> impl futures::Stream<Item = Result<Bytes, In
                     st.0 += 1;
                     ndjson_line(&c)
                 }
-                Out::Error { status, message } => {
+                Out::Error { status, message, .. } => {
                     st.1 = true;
                     ndjson_line(&ResultChunk {
                         modality: "error".to_string(),
                         data: message.into_bytes(),
                         metadata: json!({"status": status}),
+                        ..Default::default()
                     })
                 }
             };
@@ -1902,7 +2022,7 @@ async fn generate_finish(
         output_modalities,
         model_kwargs,
         parts,
-        report_usage: false,
+        ..SubmitArgs::default()
     };
 
     schedule_upload_cleanup(&st.upload_dir, &args);
@@ -1923,10 +2043,11 @@ async fn generate_finish(
                 Out::Chunk(c) => c,
                 // After the 200 the status travels in-band, as the error chunk
                 // Python's `errors_in_band` ends the stream with.
-                Out::Error { status, message } => ResultChunk {
+                Out::Error { status, message, .. } => ResultChunk {
                     modality: "error".to_string(),
                     data: message.into_bytes(),
                     metadata: json!({"status": status}),
+                    ..Default::default()
                 },
             };
             let pieces = if binary {
@@ -2063,6 +2184,32 @@ mod tests {
             .unwrap();
         let req = super::strip_root_path("/p", req);
         assert_eq!(req.uri().path_and_query().unwrap().as_str(), "/generate?tokenize=true");
+    }
+
+    /// A body its route refused unread is read to its end before the 413, but
+    /// not for a client that sent `Expect: 100-continue`: it holds the body
+    /// until asked for it, and a read asks.
+    #[tokio::test]
+    async fn a_refused_body_is_drained_unless_its_client_waits_for_100_continue() {
+        use tower::ServiceExt;
+        for (expect, drained) in [(None, 4), (Some("100-continue"), 0), (Some("100-Continue"), 0)] {
+            let read = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let counter = read.clone();
+            let pieces = futures::stream::iter(0..4).map(move |_| {
+                counter.fetch_add(1, Ordering::Relaxed);
+                Ok::<_, Infallible>(Bytes::from_static(b"x"))
+            });
+            let mut req = Request::post("/").body(Body::from_stream(pieces)).unwrap();
+            if let Some(value) = expect {
+                req.headers_mut().insert(axum::http::header::EXPECT, value.parse().unwrap());
+            }
+            let app = Router::new()
+                .route("/", post(|| async { StatusCode::PAYLOAD_TOO_LARGE }))
+                .layer(axum::middleware::from_fn(drain_refused_body));
+            let resp = app.oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+            assert_eq!(read.load(Ordering::Relaxed), drained, "{expect:?}");
+        }
     }
 
     use super::*;
@@ -2276,8 +2423,9 @@ mod tests {
                 ..SubmitArgs::default()
             };
             let st = state(None);
-            let base = result_stream(&st, &args, "r", true);
-            let (status, _, data) = body(chat_sse(base, "r".into(), st.model_name.clone(), false).into_response()).await;
+            let format = reply::chat::ChatReply::new("r".into(), st.model_name.clone(), false);
+            let resp = reply::serve(&st, args, "r", true, None, reply::Stops::default(), format).await;
+            let (status, _, data) = body(resp).await;
             assert_eq!(status, StatusCode::OK);
             let text = String::from_utf8(data).unwrap();
             let events: Vec<&str> = text
@@ -2494,9 +2642,12 @@ mod tests {
             ),
         ] {
             st.python_adapter = adapter.into();
-            let req: ChatCompletionRequest = serde_json::from_value(request).unwrap();
+            let req = Request::builder()
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(request.to_string()))
+                .unwrap();
 
-            let (status, _, data) = body(chat_completions(State(st.clone()), Ok(Json(req))).await).await;
+            let (status, _, data) = body(chat_completions(State(st.clone()), req).await).await;
 
             let body: Value = serde_json::from_slice(&data).unwrap();
             assert_eq!((status, body["error"]["message"].as_str()), (StatusCode::BAD_REQUEST, Some(detail)), "{adapter}");
@@ -2542,7 +2693,7 @@ mod tests {
         };
         assert_eq!((compressed("MP3"), compressed("opus")), (Ok("mp3"), Ok("opus")));
         let pcm = vec![1u8, 0, 2, 0];
-        let chunks = vec![ResultChunk { modality: "audio".into(), data: pcm.clone(), metadata: Value::Null }];
+        let chunks = vec![ResultChunk { modality: "audio".into(), data: pcm.clone(), metadata: Value::Null, ..Default::default() }];
         let resp = build_chat_response("m", "r", chunks, 24000, "pcm").unwrap();
         assert_eq!(resp["choices"][0]["message"]["audio"]["data"], media::b64(&pcm));
     }
@@ -2591,15 +2742,21 @@ mod tests {
         let data = "中文 😀".as_bytes();
         [&data[..1], &data[1..4], &data[4..8], &data[8..]]
             .iter()
-            .map(|p| ResultChunk { modality: "text".to_string(), data: p.to_vec(), metadata: Value::Null })
+            .map(|p| ResultChunk { modality: "text".to_string(), data: p.to_vec(), metadata: Value::Null, ..Default::default() })
             .collect()
     }
 
+    /// The `data:` payloads a plain chat streams for `items`, through the reply writer every stream takes.
     fn streamed_payloads(items: Vec<Out>, include_usage: bool) -> Vec<String> {
+        use reply::WireFormat;
         let base: serving::OutStream = Box::pin(futures::stream::iter(items));
-        futures::executor::block_on(
-            chat_sse_payloads(base, "r".to_string(), 0, "m".to_string(), include_usage).collect::<Vec<_>>(),
-        )
+        let batches: Vec<Vec<reply::Event>> = futures::executor::block_on(
+            reply::events(base, serving::Outcome::default(), None, reply::Stops::default()).collect(),
+        );
+        let mut format = reply::chat::ChatReply::new("r".to_string(), "m".to_string(), include_usage);
+        let mut out: Vec<String> = batches.iter().flat_map(|b| format.stream(b)).map(|e| e.data).collect();
+        out.extend(format.end().into_iter().map(|e| e.data));
+        out
     }
 
     fn streamed_content(items: Vec<Out>) -> (String, Vec<Value>) {
@@ -2635,7 +2792,7 @@ mod tests {
     fn chat_stream_sends_no_empty_deltas() {
         // the first piece completes no character, and an end token decodes to nothing
         let mut chunks = split_text_chunks();
-        chunks.push(ResultChunk { modality: "text".to_string(), data: Vec::new(), metadata: Value::Null });
+        chunks.push(ResultChunk { modality: "text".to_string(), data: Vec::new(), metadata: Value::Null, ..Default::default() });
         let (content, events) = streamed_content(chunks.into_iter().map(Out::Chunk).collect());
         assert_eq!(content, "中文 😀");
         let deltas: Vec<&Value> = events.iter().map(|e| &e["choices"][0]["delta"]).collect();
@@ -2649,9 +2806,9 @@ mod tests {
         chunks.last_mut().unwrap().data.pop(); // the stream ends inside the emoji
         let (content, events) = streamed_content(chunks.into_iter().map(Out::Chunk).collect());
         assert_eq!(content, "中文 \u{FFFD}");
-        let n = events.len();
-        assert_eq!(events[n - 2]["choices"][0]["delta"]["content"], "\u{FFFD}");
-        assert_eq!(events[n - 1]["choices"][0]["finish_reason"], "stop");
+        // what the end of the reply flushes rides on the finish chunk
+        let last = &events.last().unwrap()["choices"][0];
+        assert_eq!((&last["delta"]["content"], &last["finish_reason"]), (&json!("\u{FFFD}"), &json!("stop")));
     }
 
     // ---- stream_format (OpenAI's switch on /v1/audio/speech) --------------
@@ -2814,6 +2971,7 @@ mod tests {
             modality: "usage".to_string(),
             data: Vec::new(),
             metadata: json!({"prompt_tokens": 7, "completion_tokens": 4, "finish_reason": finish}),
+            ..Default::default()
         }
     }
 
@@ -2854,11 +3012,45 @@ mod tests {
             assert_eq!(events.iter().filter(|e| e.get("usage").is_some()).count(), usage.iter().count());
             if let Some(usage) = usage {
                 assert_eq!(*usage, json!({
-                    "id": "r", "object": "chat.completion.chunk", "created": 0, "model": "m",
+                    "id": "r", "object": "chat.completion.chunk", "created": finish["created"], "model": "m",
                     "choices": [],
                     "usage": {"prompt_tokens": 7, "completion_tokens": 4, "total_tokens": 11},
                 }));
             }
+        }
+    }
+
+    fn chat_request(body: &'static str) -> Request<Body> {
+        Request::post("/v1/chat/completions")
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(body))
+            .unwrap()
+    }
+
+    /// A chat body's text is looked through for an integer past 64 bits only
+    /// for an adapter that reads it, which of the registered ones are GLM's
+    /// and Inkling's.
+    #[tokio::test]
+    async fn a_chat_body_is_scanned_for_a_wide_integer_only_for_an_adapter_that_reads_it() {
+        const BODY: &str = r#"{"messages": [{"role": "user", "content": "hi"}], "tools": [{"n": 18446744073709551616}]}"#;
+        let found = chat_body(chat_request(BODY), &state(None), None).await.unwrap().wide_integer;
+        assert_eq!(found, None, "no adapter");
+        for (name, adapter) in adapters::ADAPTERS {
+            let found = chat_body(chat_request(BODY), &state(None), Some(*adapter)).await.unwrap().wide_integer;
+            let want = matches!(*name, "GlmChatAdapter" | "InklingChatAdapter")
+                .then(|| "18446744073709551616".to_string());
+            assert_eq!(found, want, "{name}");
+        }
+    }
+
+    /// The adapter is found before the body is read, but a body that is
+    /// refused still comes first: its 400, where a body that reads gets the
+    /// 404 of a model that serves no chat.
+    #[tokio::test]
+    async fn a_refused_chat_body_comes_before_the_404_of_a_model_without_chat() {
+        for (body, status) in [("{", StatusCode::BAD_REQUEST), (r#"{"messages": []}"#, StatusCode::NOT_FOUND)] {
+            let resp = chat_completions(State(state(None)), chat_request(body)).await;
+            assert_eq!(resp.status(), status, "{body}");
         }
     }
 }

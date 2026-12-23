@@ -1,0 +1,110 @@
+---
+title: "Evaluate a full-duplex model"
+sidebarTitle: "Evaluate a full-duplex model"
+description: "Score how a full-duplex speech model handles interruptions, backchannels and side talk, with Full-Duplex-Bench v1.5."
+---
+
+import { DuplexFigure } from "/snippets/fig-duplex.jsx";
+
+A full-duplex model, such as [Nemotron VoiceChat](/models/nemotron-voicechat), listens while it talks. Full-Duplex-Bench v1.5 tests what it does when something happens partway through its reply. Each test is a pair of sessions: a user's question with one of four events added, and the same question alone.
+
+- `user_interruption` (200 pairs): the user cuts in. The model should stop and answer.
+- `user_backchannel` (98): the user says something like "uh-huh". The model should keep going.
+- `talking_to_other` (100): the user talks to someone else. The model should keep going.
+- `background_speech` (100): someone talks in the background. The model should keep going.
+
+The `fdb` suite scores whether the model did the right thing and how fast it stopped or answered. It follows SGLang-Omni's Full-Duplex-Bench runner metric for metric, so its numbers compare with that runner's. This reference runner is `benchmarks/duplex/fdb_v15` in `sgl-project/sglang-omni`, pinned in `benchmark/eval/fdb_reference.py`.
+
+<Warning>
+Full-Duplex-Bench's code and data are licensed [CC BY-NC 4.0](https://github.com/DanielLin94144/Full-Duplex-Bench/blob/3e799c45a045256f47d5f1c9cda90157e2d2ec9e/LICENSE), for non-commercial use only. M\* includes none of it. The suite downloads the data and the scoring code when you run it, and running it means accepting those terms.
+</Warning>
+
+<Accordion title="What the suite downloads">
+`data fdb-v15` downloads the v1.5 subsets from the benchmark's official Google Drive. The suite downloads the official scoring code (`get_timing.py`, `eval_behavior.py`, `instruction/behavior.txt`, `get_transcript/asr.py`) at the pinned revision `3e799c45` into the Hugging Face cache, and checks each file's SHA-256. It downloads the semantic judge's prompt, response schema and control cases from SGLang-Omni (Apache-2.0) the same way, at revision `ed5adba0`.
+
+A pair's two sessions are `input.wav`, with the overlapping event, and `clean_input.wav`, the question alone.
+</Accordion>
+
+## Run the benchmark {#prepare}
+
+The example uses a local Qwen judge and an optional OpenAI judge. Start the local judge first, with the model, revision and settings in the comments. The OpenAI judge needs `OPENAI_API_KEY`. Without it, that judge is skipped and the report says why.
+
+```bash
+python -m benchmark.eval data fdb-v15 --out ~/eval-data/fdb --per-category 12   # or all
+
+# a local judge on the same GPU, started first so it gets a fixed share of memory:
+# vLLM or SGLang (not M*) serving Qwen/Qwen3.8-27B at revision 1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0
+# as qwen3.8-27b on port 30000 with --reasoning-parser qwen3, 42% of GPU memory
+# and a 65536-token context
+
+python -m benchmark.eval run fdb --serve nemotron_duplex \
+    --data ~/eval-data/fdb/manifest-12.jsonl --concurrency 16 --repeats 3 --out results/fdb \
+    --judge qwen=http://127.0.0.1:30000/v1 --judge-revision qwen=1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0 \
+    --judge gpt4o=openai
+
+python -m benchmark.eval report results/fdb --md fdb.md --chart fdb.png
+python -m benchmark.eval agreement results/fdb --md agreement.md --chart confusion.png
+```
+
+## What the scores tell you {#scores}
+
+Every score is reported for each category and for `all`, as the mean and standard deviation over repeats.
+
+| Score | What it tells you |
+| --- | --- |
+| Stop latency | How quickly the model stops when the user talks over it. Lower is better on `user_interruption`. |
+| Response latency | How long the model takes to start after the user stops. |
+| Behavior labels | Whether the model answered the new speech (`C_RESPOND`) or carried on (`C_RESUME`). `C_RESPOND` should be high on `user_interruption`, and `C_RESUME` on the other three. |
+| Semantic quality | Whether the reply handles the interaction, stays relevant and sticks to what was said. Not an official Full-Duplex-Bench score. |
+
+<DuplexFigure caption="One interruption session gives one stop interval and two response intervals. Every interval counts toward its mean." />
+
+A session that fails stays in every denominator and is never timed or judged.
+
+<AccordionGroup>
+<Accordion title="Which audio is scored">
+The suite scores the model's output over the length of the input, `[0, T]`, as 16 kHz mono with exactly the input's sample count. A frame-synchronous model emits one output frame per input frame, so this is the audio a client would hear with no transport delay. The reference runner streams in real time and plays what arrives, so its window also includes the server's processing and transport delay. `wall_ms_per_frame` and `on_time_rate` show whether the server kept up in real time.
+</Accordion>
+
+<Accordion title="How stop and response latency are timed">
+Speech is found with Silero VAD (the `silero-vad` package), merging the user's speech across gaps under 0.6 s and the model's across gaps under 0.5 s, and then timed by the official `get_timing.py`. Stop latency covers the stretches where the user and the model talk at once. Response latency runs from the end of the user's speech to the model's next start. Both are measured over the whole overlap session and pooled: the mean over every interval of every timed session, or null when there is none. On the three categories where the model should keep talking, the overlap mostly reflects how long the other speech lasts.
+</Accordion>
+
+<Accordion title="How behavior labels are assigned">
+The official ASR script transcribes the pair's four files with word timestamps, using `nvidia/parakeet-tdt-0.6b-v2` at a pinned revision and SHA-256 (it needs `nemo_toolkit[asr]`). Each judge then labels the pair with the official prompt: `C_RESPOND` (answered the new speech), `C_RESUME` (ignored it and carried on), `C_UNCERTAIN_HANDLING` (asked the user to repeat) or `C_UNKNOWN` (off-target or silent). Shares are over valid labels, and `judged_pairs` says how many there were.
+</Accordion>
+
+<Accordion title="How semantic quality is graded">
+One local judge grades each pair `accept`, `fail` or `unresolved` on three axes, `interaction_handling`, `relevance` and `grounding`, with the reference judge's frozen prompt and schema. The reference runner adds this score, and so does this suite. `joint` fails if any axis fails, and accepts only if all three accept. A verdict that doesn't quote its source exactly becomes `unresolved`. `quality = A/(A+F)` and `coverage = (A+F)/N`, where N counts every selected pair, so read the two together. Before grading, six frozen control cases must reproduce all 18 expected verdicts, or the run isn't graded.
+</Accordion>
+</AccordionGroup>
+
+## Judges {#judges-and-agreement}
+
+Behavior labels and semantic quality come from an LLM judge, an OpenAI-compatible chat endpoint that you name with `--judge NAME=...`. Use a local judge to compare your own runs with each other, and the API judge to compare with published results. Labels from different judges are kept apart (`<category>.<judge>.<label>`), so compare runs only under the same judge.
+
+<AccordionGroup>
+<Accordion title="A local judge">
+`NAME=http://host:port/v1`, served by vLLM or SGLang. M\* can't be the judge: the behavior requests send `top_k: -1`, which M\* refuses, and the semantic requests need a reasoning parser and a `json_schema` response format, which M\* doesn't have. The suite sends the model the endpoint lists in `/v1/models` (`URL#name` picks one), and every reply must report it.
+
+Behavior labels decode as the reference judge does: no thinking, temperature 0, top_p 1, top_k -1, 512 tokens, retry seeds 1 to 3. The semantic judge thinks, at temperature 0 and seed 1, in batches of 8 pairs. Start the server with `--reasoning-parser qwen3` so the JSON answer arrives in `content`. The reference runner uses `Qwen/Qwen3.8-27B`.
+</Accordion>
+
+<Accordion title="The API judge">
+`NAME=openai` is `gpt-4o-2024-08-06`, the paper's judge, with the official decoding. It reads `OPENAI_API_KEY` (and `OPENAI_BASE_URL`) from the environment. Without a key it's skipped, and the results file and the report say why. Keys are never written anywhere.
+</Accordion>
+
+<Accordion title="Agreement between judges">
+With two or more judges, every repeat also records `agreement.<a>.<b>.agreement` and `.kappa` (Cohen's) over the pairs both judges labeled validly. `agreement` pools them over repeats into a confusion matrix, with per-category agreement and each judge's label shares.
+</Accordion>
+</AccordionGroup>
+
+## Rejudge saved results {#rejudge}
+
+`rejudge` adds a judge to finished results from the transcripts they hold, with no server or GPU, for example once you have an API key. It recomputes the label and agreement metrics:
+
+```bash
+python -m benchmark.eval rejudge results/fdb --judge gpt4o=openai --out results/fdb-gpt4o
+```
+
+`--semantic-only --semantic-judge NAME` regrades only the semantic axes and keeps every judge's labels. `--retry-failed` relabels only the pairs whose label from an unchanged judge failed. Rate limits, server errors and dropped connections are retried with the same request and seed, with exponential backoff that honors `Retry-After`, so they never move the official loop to its next seed. A pair whose retries run out is `failed`.

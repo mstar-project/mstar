@@ -579,6 +579,15 @@ def causal_conv1d_fn(
         The block size to align the cached states to
     out: same shape as `x`
     """
+    if x.device.type == "cpu":
+        # mstar: a torch stand-in, so a recurrent resource's paths run in a test without a GPU
+        from mstar.utils.causal_conv1d import cpu
+
+        return cpu.causal_conv1d_fn(
+            x, weight, bias, conv_states, query_start_loc, cache_indices, has_initial_state, activation,
+            pad_slot_id, null_block_id, block_idx_first_scheduled_token=block_idx_first_scheduled_token,
+            initial_state_idx=initial_state_idx,
+        )
     if isinstance(activation, bool) and activation:
         activation = "silu"
 
@@ -842,6 +851,7 @@ def _causal_conv1d_update_kernel(
     HAS_NULL_BLOCK: tl.constexpr,
     BLOCK_N: tl.constexpr,
     launch_pdl: tl.constexpr,
+    UPDATE_STATE: tl.constexpr,
 ):
     if launch_pdl:
         tl.extra.cuda.gdc_wait()
@@ -992,7 +1002,10 @@ def _causal_conv1d_update_kernel(
         idx_tokens * stride_conv_state_tok
     )[:, None]
     mask = (idx_tokens < state_len)[:, None] & (idx_feats < dim)[None, :]
-    tl.store(conv_state_ptrs_target, new_conv_state, mask)
+    # off for a caller that keeps the window as it was (a verify step's forward, settled once the kept tokens are
+    # known); the outputs below read only col0.. and x either way
+    if UPDATE_STATE:
+        tl.store(conv_state_ptrs_target, new_conv_state, mask)
 
     # STEP 3: init accumulator
     if HAS_BIAS:
@@ -1146,6 +1159,7 @@ def causal_conv1d_update(
     initial_state_idx: torch.Tensor | None = None,
     validate_data=False,
     out: torch.Tensor | None = None,
+    update_state: bool = True,
 ):
     """
     x: Input tensor which can take the following shapes:
@@ -1185,7 +1199,16 @@ def causal_conv1d_update(
             indices 0 and 3
     out: optional output tensor with the same shape as `x`. When omitted,
         the input is overwritten.
+    update_state: False leaves ``conv_state`` as it was; the outputs are the same.
     """
+    if x.device.type == "cpu":
+        # mstar: a torch stand-in, as `causal_conv1d_fn`'s
+        from mstar.utils.causal_conv1d import cpu
+
+        return cpu.causal_conv1d_update(
+            x, conv_state, weight, bias, activation, conv_state_indices, null_block_id, out,
+            query_start_loc=query_start_loc, num_accepted_tokens=num_accepted_tokens, update_state=update_state,
+        )
     if validate_data:
         assert null_block_id is not None
         assert x.stride(1) == 1
@@ -1311,6 +1334,7 @@ def causal_conv1d_update(
         HAS_NULL_BLOCK=null_block_id is not None,
         BLOCK_N=256,
         launch_pdl=_supports_pdl(),
+        UPDATE_STATE=update_state,
     )
     if unsqueeze:
         out = out.squeeze(-1)

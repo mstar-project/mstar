@@ -7,6 +7,10 @@ description: Pitfalls when writing or changing an engine Resource under mstar/en
 
 A resource's `plan` writes device buffers that a captured graph later reads, while the async worker is already planning the next step. Mistakes here rarely raise; they make a replay read the wrong layout, or read out of bounds several frames away from the cause. Read `Resource` in [mstar/engine/resources/base.py](../../../mstar/engine/resources/base.py) and an existing manager (`kv/manager.py`, `attn/flashinfer.py`) before starting, and the [async-worker skill](../async-worker/SKILL.md) for what is in flight when `plan` runs.
 
+## Declared state and the table below
+
+A model declares the state it keeps between steps in `declare_state` (AGENTS.md invariant 1). For declared state, the engine builds the resources in `mstar/engine/state/adapters.py`, whose `BINDINGS` lists the reads and updates it can build today, so a model on the contract doesn't name the specs below for its state. Read this skill to write or change a resource, or to add a binding to that layer.
+
 ## Which resource for which state
 
 Entries marked *open PR* are not on `main` yet. Check the checkout; if your port needs one, stack on that PR or say in the description which resource you used instead.
@@ -16,14 +20,15 @@ Entries marked *open PR* are not on `main` yet. Check the checkout; if your port
 | a cache that grows with the request | paged KV (`KVSpec` + `PagedKVConfig`), optionally a `RetentionPolicy` | any length; retention keeps a protected prefix plus the newest pages |
 | attention within one forward, no cache | `RaggedAttentionSpec` | block-diagonal per span, optionally causal |
 | | `RaggedCrossAttentionSpec` | one contiguous key range per query segment |
-| | `RaggedBlockCausalAttentionSpec` (#381, *open PR*) | each block attends its span's prefix of blocks |
+| | `RaggedBlockCausalAttentionSpec` (#381) | each block attends its span's prefix of blocks |
 | a block-causal stream, running only new tokens | paged KV + `BlockCausalAttentionSpec` | a row's new tokens attend its cached blocks and their own |
-| a fixed-size cache per request: a sink plus a sliding window, optionally after a shared read-only prefix | bounded KV (`BoundedKVSpec`, #383, *open PR*) | rows at any position in one batch; per-row source; a per-distance score term |
+| a fixed-size cache per request: a sink plus a sliding window, optionally after a shared read-only prefix | bounded KV (`BoundedKVSpec`, #816) | rows at any position in one batch; per-row source; a per-distance score term |
+| a sink plus a sliding window for long chunks (a causal video DiT), attended by the model's own kernel | rolling KV (`RollingKVSpec`) | the window kept compacted, so a step's keys are one contiguous slice for a ragged kernel; per-request sink and window in tokens, each request an exact-size region of a pool reserved at startup; no attention of its own, eager only |
 | fixed-size opaque state per request (recurrent, conv tails) | `RecurrentStatePool` | slots read and written through the step's addressing (`gather` / `scatter_`) |
 | per-request adapter weights (LoRA) | `LoraSpec` / `LoraAdapterPool` | a slot per resident adapter, held for a request's lifetime; the step's tokens grouped by slot for the kernels |
 | frame rings (Waypoint) | `RingKVManager` | to be merged into bounded KV |
 
-A resource a deployment turns on (LoRA) sets `NodeResourceSpec.opt_in` and is declared in `get_node_resources` like any other; it is built only when the serving YAML's `resources:` names it. A resource whose nodes share no state, and may sit in different lockstep instances (a vision tower beside a TP LLM), sets `NodeResourceSpec.per_node`: `serving_resources` splits it into an instance per node (`for_node`), keyed `<key>@<node>` in every process, so the conductor opens a request with a config under each instance's key; the YAML block names the declared key. A resource whose step on a node is just the node's segments sets `Resource.steps_from_segments`, and the node declares nothing for it: the engine adds the step from the node's segments (`with_segment_steps`), and a piecewise region's runner does the same from the region's own segments.
+A resource a deployment turns on (LoRA, which the bridge builds from `lora_roots`) sets `NodeResourceSpec.opt_in`, and it is built only when the serving YAML's `resources:` names it. A resource whose nodes share no state, and may sit in different lockstep instances (a vision tower beside a TP LLM), sets `NodeResourceSpec.per_node`: `serving_resources` splits it into an instance per node (`for_node`), keyed `<key>@<node>` in every process, so the conductor opens a request with a config under each instance's key; the YAML block names the declared key. A resource whose step on a node is just the node's segments sets `Resource.steps_from_segments`, and the node declares nothing for it: the engine adds the step from the node's segments (`with_segment_steps`), and a piecewise region's runner does the same from the region's own segments.
 
 A resource that holds per-request state gives models operations driven by the step (`gather` / `scatter_`, `attend` over the current plan). It never asks a model to index its storage or to hold and select rows of its plans.
 
@@ -71,4 +76,4 @@ KV pages and recurrent (GDN/Mamba) state slots are two forms of the same per-req
 
 ## Scope
 
-KV layout is engine-side Python only; a cache-layout change needs no `rust/` change (invariant 5 covers the graph runtime, wire format and edges). New resource kinds should still land as their own PR under the model that needs them; see "Splitting work across PRs" in [AGENTS.md](../../../AGENTS.md). Document the resource in `docs/adding_models.rst` (invariant 9).
+KV layout is engine-side Python only; a cache-layout change needs no `rust/` change (invariant 5 covers the graph runtime, wire format and edges). New resource kinds should still land as their own PR under the model that needs them; see "Splitting work across PRs" in [AGENTS.md](../../../AGENTS.md). Document the resource in `docs/mintlify/adding_models.mdx` (invariant 9).

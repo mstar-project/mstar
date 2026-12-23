@@ -18,6 +18,12 @@ impl OpenAIAdapter for Qwen3_5 {
 /// for a chat and the Talker for a speech.
 pub struct Qwen3Omni;
 
+/// A stop string ends a reply on its text, and a whole reply read for stop
+/// strings carries no audio (`reply::chat::ChatReply::body`), so a chat that
+/// asks for audio takes none (`Qwen3OmniAdapter._STOP_WITH_AUDIO`).
+pub(super) const STOP_WITH_AUDIO: &str =
+    "stop sequences are not supported with audio output; the reply ends at a stop token or max_tokens";
+
 impl OpenAIAdapter for Qwen3Omni {
     fn supports_chat(&self) -> bool {
         true
@@ -26,10 +32,13 @@ impl OpenAIAdapter for Qwen3Omni {
         true
     }
     fn chat_args(&self, req: &ChatCompletionRequest, upload_dir: &Path, allow_remote: bool) -> Result<SubmitArgs, String> {
-        let (text, file_paths, in_mods, parts) = flatten_messages(&req.messages, upload_dir, allow_remote)?;
-        let mut mk: Map<String, Value> = req.extra.clone().into_iter().collect();
         // Speech output also emits text, so request both when audio asked.
         let want_audio = req.modalities.as_ref().is_some_and(|m| m.iter().any(|x| x == "audio"));
+        if want_audio && !self.stop_strings(req)?.is_empty() {
+            return Err(STOP_WITH_AUDIO.to_string());
+        }
+        let (text, file_paths, in_mods, parts) = flatten_messages(&req.messages, upload_dir, allow_remote)?;
+        let mut mk: Map<String, Value> = req.extra.clone().into_iter().collect();
         let out_mods = if want_audio { vec!["text", "audio"] } else { vec!["text"] };
         apply_sampling(
             &mut mk,
@@ -55,6 +64,7 @@ impl OpenAIAdapter for Qwen3Omni {
             output_modalities: out_mods.into_iter().map(str::to_string).collect(),
             model_kwargs: mk,
             parts,
+            ..SubmitArgs::default()
         })
     }
     fn speech_args(&self, req: &SpeechRequest) -> Result<SubmitArgs, String> {

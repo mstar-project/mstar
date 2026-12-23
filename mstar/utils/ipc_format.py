@@ -141,6 +141,16 @@ class EdgeItems(MessageBody):
     # the arena segment each item is in (an index into names), -1 for none
     shm_segment_idx: list[int] = field(default_factory=list)
     shm_offsets: list[int] = field(default_factory=list)
+    # A frame of inline items carries each item's value here instead of the
+    # descriptor columns above: a token the producer took off its stop check's
+    # host copy, so nothing is staged, read or acknowledged.
+    values: list[int] = field(default_factory=list)
+
+    @property
+    def request_id(self) -> str | None:
+        """The request of a one-row frame (one parked for a request that has
+        not arrived), None for a frame of several."""
+        return self.request_ids[0] if len(self.request_ids) == 1 else None
 
 
 @dataclass
@@ -306,7 +316,8 @@ class ScheduleTPNode(MessageBody):
     # means every rid runs graph_walk
     walks: list[str] = field(default_factory=list)
     walk_idx: list[int] = field(default_factory=list)
-    # rank 0's prefix-cache leases, by wire request id and then resource
+    # rank 0's prefix-cache leases, by wire request id and then resource, each the resource's own
+    # (`Resource.lease_cached_prefix`)
     prefix_hits: dict[str, dict[str, CachedLease]] = field(default_factory=dict)
     page_trails: dict[str, tuple[int, ...]] = field(default_factory=dict)
     # A row of the step takes an input a follower reads from elsewhere: every

@@ -1,6 +1,6 @@
 """LingBotWorldModel: LingBot-World-V2 causal-fast, camera-controlled image-to-world.
 
-Architecture (2 nodes; the dit's attention is the one engine resource):
+Architecture (2 nodes; the dit declares its K/V, its text K/V, its draws' state and its VAE caches):
     text_encoder - UMT5-XXL prompt encoder (wan22's submodule, reused)
     dit          - the 1.3B causal DiT. One rollout iteration is one chunk of
                    4 latent frames: the chunk's I2V condition (a warm-cache
@@ -31,10 +31,12 @@ import numpy as np
 import torch
 
 from mstar.communication.tensors import NameToTensorList
-from mstar.engine.resources import NodeResourceSpec, RaggedAttentionConfig, RaggedCrossAttentionSpec
+from mstar.engine.precision import NodePrecision
+from mstar.engine.state import Array, Attend, Bidirectional, Block, Entry, KVEntry, Layout, Read, Value
 from mstar.graph.base import GraphEdge, GraphNode, GraphSection, Loop, TensorPointerInfo
 from mstar.graph.special_destinations import EMIT_TO_CLIENT, EMPTY_DESTINATION
-from mstar.model.base import Model, TensorAndMetadata, WalkStep
+from mstar.model.base import Model, ProcessPromptOutput, TensorAndMetadata, WalkStep
+from mstar.model.components.diffusion.decode_utils import wan_vae_decode_dtype
 from mstar.model.lingbot_world.components.camera import latent_camera_poses, scale_intrinsics
 from mstar.model.lingbot_world.config import (
     LINGBOT_CONFIGS,
@@ -43,14 +45,26 @@ from mstar.model.lingbot_world.config import (
     UMT5_DIFFUSERS_REPO,
     WAN21_VAE_DIFFUSERS_REPO,
 )
-from mstar.model.lingbot_world.submodules import DIT_ATTN, ROLLOUT_LOOP_NAME, ROLLOUT_WALK, LingBotDitSubmodule
+from mstar.model.lingbot_world.submodules import (
+    CHUNK_OUTPUTS,
+    DIT_KV,
+    PROGRESS,
+    ROLLOUT_LOOP_NAME,
+    ROLLOUT_WALK,
+    SELF_ATTN,
+    TEXT,
+    TEXT_ATTN,
+    VAE_CACHES,
+    LingBotDitSubmodule,
+    vae_cache_entry,
+)
 from mstar.model.media_limits import PILLOW_IMAGE_FORMATS, check_image_size, decoding_upload, open_upright_image
 from mstar.model.submodule_base import NodeSubmodule
 
 logger = logging.getLogger(__name__)
 
 # LingBotWorldConfig switches a deployment sets in model_kwargs
-_CONFIG_KWARGS = ("reference_numerics", "dit_compile_autotune")
+_CONFIG_KWARGS = ("reference_numerics", "dit_compile_autotune", "keep_chunk_outputs")
 
 # The reference's numerics: FA2 attention, an eager DiT, the fp32 contiguous eager encode and decode, with which
 # the rollout is bit-identical to the reference's (test/lingbot_world/run_parity.py).
@@ -58,6 +72,9 @@ REFERENCE_MODEL_KWARGS = {"reference_numerics": True}
 
 ENCODE_TEXT_WALK = "encode_text"
 _DIT_INPUTS = ("text_embeds_pos", "image_inputs", "camera_poses", "intrinsics", "clock")
+
+
+_DIT_DTYPE = torch.bfloat16
 
 
 class LingBotWorldModel(Model):
@@ -93,49 +110,59 @@ class LingBotWorldModel(Model):
     # Structure
     # ------------------------------------------------------------------
 
-    def get_node_resources(self) -> list[NodeResourceSpec]:
-        if self.config.reference_numerics:
-            return []
+    def declare_state(self) -> list[Array]:
+        """Each chunk's self-attention K/V, of which a chunk reads the sink and the latest window; where the
+        request's draws stand; the VAE encoder's and decoder's causal-conv caches, at the request's latent size; and,
+        unless ``reference_numerics`` attends with the reference's FA2, each chunk's text K/V, whose queries are the
+        chunk's."""
         cfg = self.config
-        return [RaggedCrossAttentionSpec(
-            resource_key=DIT_ATTN, nodes={"dit"},
-            config=RaggedAttentionConfig(
-                num_qo_heads=cfg.num_heads, num_kv_heads=cfg.num_heads, head_dim=cfg.head_dim,
-                dtype=torch.bfloat16,
-            ),
-        )]
+        blocks = frozenset(range(cfg.num_layers))
+        entry = KVEntry(heads=cfg.num_heads, head_dim=cfg.head_dim)
+        op = None if cfg.reference_numerics else Attend(q_heads=cfg.num_heads)
+        arrays = [
+            Array(DIT_KV, nodes={"dit"}, layers=blocks, entry=entry, max_len=cfg.max_rollout_tokens(),
+                  reads={SELF_ATTN: Read(mask=Bidirectional(kept_window=True), op=op)}),
+            Value(PROGRESS, nodes={"dit"}, layers=frozenset({0}), entry=Entry({}, host={"rng": bytes})),
+            Value(VAE_CACHES, nodes={"dit"}, layers=frozenset({0}), entry=vae_cache_entry(cfg),
+                  largest=cfg.largest_latent()),
+        ]
+        if not cfg.reference_numerics:
+            arrays.append(Array(
+                TEXT, nodes={"dit"}, layers=blocks, entry=entry, max_len=0, labels={"text"},
+                reads={TEXT_ATTN: Read(mask=Block(), op=Attend(q_heads=cfg.num_heads), queries=DIT_KV, packed=False)},
+            ))
+        return arrays
 
-    def kv_cache_bytes(self, lat_h: int, lat_w: int) -> int:
-        """The rolling self-attention plus text K/V one request allocates at
-        that latent size (``LingBotCausalDiT.new_cache`` and its cross K/V)."""
+    def kernel_settings(self) -> dict:
+        """A pool for one rollout at the largest area."""
         cfg = self.config
-        frame_seqlen = lat_h * lat_w // (cfg.patch_size[1] * cfg.patch_size[2])
-        tokens = frame_seqlen * cfg.local_attn_size + cfg.text_len
-        return cfg.num_layers * 2 * tokens * cfg.dim * torch.bfloat16.itemsize
+        return {DIT_KV: {"pool_tokens": cfg.window_tokens(cfg.max_frame_tokens)}}
+
+    def state_layout(self, lat_h: int, lat_w: int) -> dict[str, dict[str, Layout]]:
+        """What a rollout at a ``lat_h`` by ``lat_w`` latent writes: a chunk's tokens an iteration of the rollout loop,
+        of which the pool keeps the sink and the latest window, and the VAE caches at that latent."""
+        cfg = self.config
+        frame = cfg.frame_tokens(lat_h, lat_w)
+        return {
+            DIT_KV: {"main": Layout(
+                growth=((ROLLOUT_LOOP_NAME, cfg.chunk_size * frame),), kept_windows={SELF_ATTN: cfg.kept_window(frame)},
+            )},
+            VAE_CACHES: {"main": Layout(sizes={"lat_h": lat_h, "lat_w": lat_w})},
+        }
 
     def validate_config_yaml(self, config: dict, config_path: str) -> None:
         """Refuse to serve more than one rollout at a time.
 
-        The dit allocates each request's rolling K/V and VAE caches itself, at
-        its first chunk, outside the engine's resources, so the only bound on
-        how many are live is the conductor's admit queue, which exists only
-        when ``max_concurrent_requests`` is set. Several at once run the GPU
-        out of memory mid-rollout instead of queueing.
+        The K/V pool and the VAE caches' budget each hold one rollout at the largest size by default, and the dit
+        steps one row, so a deployment serves one rollout and the conductor queues the rest.
         """
         limit = config.get("max_concurrent_requests")
-        if limit == 1 and not isinstance(limit, bool):
-            return
-        cfg = self.config
-        side = int(np.sqrt(cfg.max_area))
-        gib = [self.kv_cache_bytes(*self.geometry((h, w), h, w)) / 2**30
-               for h, w in ((cfg.default_height, cfg.default_width), (side, side))]
-        raise ValueError(
-            f"LingBot-World requires `max_concurrent_requests: 1` in {config_path}; got {limit!r}. "
-            f"Each request holds its own rolling K/V ({gib[0]:.1f} GiB at "
-            f"{cfg.default_height}x{cfg.default_width}, up to {gib[1]:.1f} GiB at the "
-            f"{cfg.max_area}-pixel area limit) plus its VAE caches, allocated by the dit outside the "
-            "engine's resources, so the admit queue that this key enables is the only bound on them."
-        )
+        if not (type(limit) is int and limit == 1):
+            raise ValueError(
+                f"LingBot-World requires `max_concurrent_requests: 1` in {config_path}; got {limit!r}. "
+                "Its K/V pool and its VAE caches' budget each hold one rollout at the largest size, and the "
+                "conductor queues the rest."
+            )
 
     def get_graph_walk_graphs(self) -> dict[str, GraphSection]:
         encode_text = GraphNode(
@@ -154,6 +181,8 @@ class LingBotWorldModel(Model):
                 outputs=[
                     GraphEdge(next_node="dit", name="clock"),
                     GraphEdge(next_node=EMIT_TO_CLIENT, name="video_output", output_modality="video_frame"),
+                    *(GraphEdge(next_node=EMPTY_DESTINATION, name=name)
+                      for name in CHUNK_OUTPUTS if self.config.keep_chunk_outputs),
                 ],
                 enable_async_scheduling=True,
             ),
@@ -220,7 +249,7 @@ class LingBotWorldModel(Model):
     def process_prompt(
         self, prompt: str | None, input_modalities: list[str], output_modalities: list[str],
         tensors: NameToTensorList | None = None, **kwargs,
-    ) -> NameToTensorList:
+    ) -> ProcessPromptOutput:
         """Validate, tokenize the prompt, resize the image and resample the
         camera trajectory, on the data worker.
 
@@ -265,12 +294,12 @@ class LingBotWorldModel(Model):
         self._ensure_tokenizer()
         text = self.prompt_clean(prompt)
         ids = self.tokenizer(text, truncation=True, max_length=cfg.text_len, add_special_tokens=True).input_ids
-        return {
+        return ProcessPromptOutput({
             "text_inputs": [torch.tensor(ids, dtype=torch.long)],
             "image_inputs": [image],
             "camera_poses": [latent_camera_poses(poses[:frame_num], lat_f)],
             "intrinsics": [scale_intrinsics(intrinsics, cfg.intrinsics_height, cfg.intrinsics_width, height, width)],
-        }
+        }, {"state_layout": self.state_layout(lat_h, lat_w)})
 
     def _preprocess_image(self, image: torch.Tensor, kwargs: dict) -> torch.Tensor:
         """``[3, h, w]`` float32 in [-1, 1] at the output size: the reference's
@@ -334,12 +363,25 @@ class LingBotWorldModel(Model):
     # Submodule loading
     # ------------------------------------------------------------------
 
-    def get_autocast_dtype(self):
-        return None
+    def get_node_precision(self, node_name: str) -> NodePrecision:
+        """No node runs under engine autocast: the DiT enters the reference's
+        bf16 autocast itself. The dit node's encode VAE stays fp32, and so does
+        its decode VAE unless the decode runs bf16 (``vae_decode_dtype``)."""
+        if node_name == "dit":
+            fp32 = ("encoder_vae",) if self.vae_decode_dtype() == torch.bfloat16 else ("encoder_vae", "vae")
+            return NodePrecision(_DIT_DTYPE, fp32_modules=fp32)
+        # the text encoder: wan22's UMT5, loaded bf16 throughout
+        return NodePrecision(torch.bfloat16)
+
+    def vae_decode_dtype(self) -> torch.dtype:
+        """The dtype the dit node decodes in: fp32 under ``reference_numerics``,
+        else what the live cuDNN runs fastest (``LingBotDitSubmodule`` casts its
+        decode VAE to it)."""
+        return torch.float32 if self.config.reference_numerics else wan_vae_decode_dtype()
 
     def get_submodule(
         self, node_name: str, device: str = "cpu", tp_group=None,
-        autocast_dtype: torch.dtype | None = None, sp_group=None,
+        precision: NodePrecision = NodePrecision(None),
     ) -> torch.nn.Module | None:
         if node_name not in self._submodule_cache:
             self._submodule_cache[node_name] = self._create_submodule(node_name, device)
@@ -366,7 +408,9 @@ class LingBotWorldModel(Model):
 
             if self.config.reference_numerics:
                 require_flash_attn()
-            dit = build_lingbot_dit(self.config, self.model_path_hf, device=device, cache_dir=self.cache_dir)
+            dit = build_lingbot_dit(
+                self.config, self.model_path_hf, device=device, cache_dir=self.cache_dir, dtype=_DIT_DTYPE,
+            )
             cfg = self.config
             return LingBotDitSubmodule(
                 dit, self._load_vae().to(device), cfg, encoder_vae=self._load_vae().to(device),

@@ -79,6 +79,11 @@ KV_PAGES_CACHED = Family(
     "running requests also hold; the cache frees the others on demand.",
     ("component", "resource"),
 )
+KV_PAGES_LENT = Family(
+    "mstar_kv_pages_lent", GAUGE,
+    "Pages of a paged KV cache that guaranteed requests lent that aren't free.",
+    ("component", "resource"),
+)
 STEP_SECONDS = Family(
     "mstar_step_seconds", HISTOGRAM,
     "Engine steps: from the later of the step's hand-off to the GPU thread and "
@@ -108,7 +113,7 @@ PREFIX_CACHE_HIT_TOKENS = Family(
 )
 KV_PREEMPTIONS = Family(
     "mstar_kv_preemptions_total", COUNTER,
-    "Requests chosen to move to the host or drop when an older request's grant, or their own, ran short of KV pages.",
+    "Requests chosen to move to the host or drop when another request's grant, or their own, ran short of KV pages.",
     ("component",),
 )
 KV_DROPS = Family(
@@ -137,6 +142,16 @@ KV_RETURNS_PREEMPTED = Family(
     "keep a rebuild log are counted.",
     ("component",),
 )
+KV_TAKE_BACKS = Family(
+    "mstar_kv_take_backs_total", COUNTER,
+    "Preempted requests that moved so a guaranteed request could take back pages it lent.",
+    ("component",),
+)
+KV_TAKE_BACK_WAITS = Family(
+    "mstar_kv_take_back_waits_total", COUNTER,
+    "Waits by guaranteed requests to take back pages they lent, since no request holding them could move.",
+    ("component",),
+)
 COMPONENT_PENDING_STEPS = Family(
     "mstar_component_pending_steps", GAUGE,
     "Requests whose next step on this graph node is ready (its inputs arrived) "
@@ -153,6 +168,22 @@ REBUILD_HOST_BYTES_USED = Family(
 REBUILD_HOST_BYTES_TOTAL = Family(
     "mstar_rebuild_host_bytes_total", GAUGE,
     "Bytes of a worker's rebuild host pool (the serving config's rebuild_host_mb).",
+    ("component",),
+)
+# Speculative decoding, counted by the token cut of a node that verifies drafts
+SPEC_DRAFT_TOKENS = Family(
+    "mstar_spec_draft_tokens_total", COUNTER,
+    "Drafts the node's verify steps checked.",
+    ("component",),
+)
+SPEC_ACCEPTED_TOKENS = Family(
+    "mstar_spec_accepted_tokens_total", COUNTER,
+    "Drafts the node's verify steps accepted, before a stop or the budget cut a run.",
+    ("component",),
+)
+SPEC_VERIFY_ROWS = Family(
+    "mstar_spec_verify_rows_total", COUNTER,
+    "Rows of the node's verify steps, one a request a step.",
     ("component",),
 )
 
@@ -192,10 +223,12 @@ TRANSFER_SECONDS = Family(
 #: conductor sums the workers' series and forwards them in its status message.
 WORKER_FAMILIES: dict[str, Family] = {
     f.name: f for f in (
-        KV_PAGES_USED, KV_PAGES_TOTAL, KV_PAGES_CACHED, STEP_SECONDS, BATCH_SIZE,
+        KV_PAGES_USED, KV_PAGES_TOTAL, KV_PAGES_CACHED, KV_PAGES_LENT, STEP_SECONDS, BATCH_SIZE,
         PREFIX_CACHE_QUERY_TOKENS, PREFIX_CACHE_HIT_TOKENS, KV_PREEMPTIONS, KV_DROPS, KV_REBUILD_TOKENS,
-        KV_PREEMPTED_AGAIN, KV_RETURNS_PREEMPTED, KV_REBUILD_CACHED_PAGES, COMPONENT_PENDING_STEPS,
+        KV_PREEMPTED_AGAIN, KV_RETURNS_PREEMPTED, KV_TAKE_BACKS, KV_TAKE_BACK_WAITS, KV_REBUILD_CACHED_PAGES,
+        COMPONENT_PENDING_STEPS,
         REBUILD_HOST_BYTES_USED, REBUILD_HOST_BYTES_TOTAL,
+        SPEC_DRAFT_TOKENS, SPEC_ACCEPTED_TOKENS, SPEC_VERIFY_ROWS,
         TRANSFER_BYTES, TRANSFERS, TRANSFER_SECONDS,
     )
 }

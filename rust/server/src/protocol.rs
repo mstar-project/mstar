@@ -87,7 +87,8 @@ mod flex {
                 "false" | "f" | "no" | "n" | "off" | "0" => Ok(Some(false)),
                 _ => Err(Error::custom(format!("expected a boolean, got {s:?}"))),
             },
-            Some(Value::Number(n)) => match n.as_i64() {
+            // pydantic takes 0 and 1, and 0.0 and 1.0
+            Some(Value::Number(n)) => match n.as_i64().or_else(|| n.as_f64().and_then(float_to_i64)) {
                 Some(0) => Ok(Some(false)),
                 Some(1) => Ok(Some(true)),
                 _ => Err(Error::custom(format!("expected a boolean, got {n}"))),
@@ -115,6 +116,10 @@ pub struct ChatMessage {
     pub role: String,
     #[serde(default)]
     pub content: Option<Content>,
+    /// The other fields, in the client's order (`extra="allow"`): an
+    /// assistant turn's `tool_calls`, a tool turn's `tool_call_id`.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, Value>,
 }
 
 /// `content` may be a bare string or a list of content-part objects.
@@ -125,6 +130,8 @@ pub enum Content {
     Parts(Vec<Value>),
 }
 
+/// A field declared here is one `DECLARED_CHAT_FIELDS` lists, which a chat
+/// refuses under `chat_template_kwargs`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ChatCompletionRequest {
     pub messages: Vec<ChatMessage>,
@@ -143,9 +150,14 @@ pub struct ChatCompletionRequest {
     /// Single-choice responses only: anything but 1 is refused.
     #[serde(default, deserialize_with = "flex::opt_i64")]
     pub n: Option<i64>,
-    /// Stop sequences are not applied, so a non-empty one is refused.
+    /// A string or a list of them, checked by the adapter (`stop_strings`); the
+    /// chat route ends the answer at the first to appear.
     #[serde(default)]
     pub stop: Option<Value>, // str | [str]
+    /// The stop string that ends the answer goes out as its end (vLLM's
+    /// `include_stop_str_in_output`). Absent / null / false cut it off.
+    #[serde(default, deserialize_with = "flex::opt_bool")]
+    pub include_stop_str_in_output: Option<bool>,
     #[serde(default, deserialize_with = "flex::opt_i64")]
     pub seed: Option<i64>,
     /// `bool | None` in Python (default False); accept an explicit `null`
@@ -165,6 +177,89 @@ pub struct ChatCompletionRequest {
     /// Unknown fields flow through verbatim as model_kwargs (extra_body).
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
+    /// The first integer past 64 bits the body wrote in `messages`, `tools`
+    /// or `functions`, which serde reads as a float (`wide_integer`): the chat
+    /// route sets it from the body's text, for an adapter that reads it
+    /// (`OpenAIAdapter::reads_wide_integer`). Not a request field.
+    #[serde(skip)]
+    pub wide_integer: Option<String>,
+}
+
+/// The first integer literal past 64 bits in the chat body `json` (which
+/// parsed) under `messages`, `tools` or `functions`: serde reads one as a
+/// float, where Python keeps it whole, so an adapter that renders them refuses
+/// it (`glm_chat.check_numbers`). A float, however large, is a float on both.
+pub fn chat_wide_integer(json: &[u8]) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Rendered<'a> {
+        #[serde(borrow, default)]
+        messages: Option<&'a serde_json::value::RawValue>,
+        #[serde(borrow, default)]
+        tools: Option<&'a serde_json::value::RawValue>,
+        #[serde(borrow, default)]
+        functions: Option<&'a serde_json::value::RawValue>,
+    }
+    let rendered: Rendered = serde_json::from_slice(json).ok()?;
+    [rendered.messages, rendered.tools, rendered.functions]
+        .into_iter()
+        .flatten()
+        .find_map(|raw| wide_integer(raw.get().as_bytes()))
+        .map(str::to_string)
+}
+
+/// The first integer literal past 64 bits in `json`, which parsed: serde
+/// reads one as a float, where Python keeps it whole. Digits in a string are
+/// text.
+pub fn wide_integer(json: &[u8]) -> Option<&str> {
+    first_number(json, is_wide)
+}
+
+/// Whether the number literal `token` is an integer (Python's json reads it with `int`).
+pub fn is_integer(token: &str) -> bool {
+    !token.contains(['.', 'e', 'E'])
+}
+
+/// Whether the number literal `token` is an integer past 64 bits.
+pub fn is_wide(token: &str) -> bool {
+    is_integer(token) && token.parse::<i64>().is_err() && token.parse::<u64>().is_err()
+}
+
+/// Whether the number literal `token` is a float past a double (`1e400`):
+/// serde reads none, Python's json reads infinity, which `router._json_body`
+/// refuses in the same words as an integer past 64 bits.
+pub fn is_past_double(token: &str) -> bool {
+    !is_integer(token) && !token.parse::<f64>().is_ok_and(f64::is_finite)
+}
+
+/// The first number literal in `json`, which parsed, that `pick` picks.
+pub fn first_number(json: &[u8], pick: impl Fn(&str) -> bool) -> Option<&str> {
+    let mut i = 0;
+    while i < json.len() {
+        match json[i] {
+            b'"' => {
+                // a string, its escapes skipped
+                i += 1;
+                while i < json.len() && json[i] != b'"' {
+                    i += if json[i] == b'\\' { 2 } else { 1 };
+                }
+                i += 1;
+            }
+            b'-' | b'0'..=b'9' => {
+                let start = i;
+                while i < json.len()
+                    && matches!(json[i], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9')
+                {
+                    i += 1;
+                }
+                let token = std::str::from_utf8(&json[start..i]).ok()?;
+                if pick(token) {
+                    return Some(token);
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    None
 }
 
 /// OpenAI `/v1/audio/speech` (text-to-speech).
@@ -279,6 +374,24 @@ mod tests {
     }
 
     #[test]
+    fn a_wide_integer_is_found_where_a_template_reads_values_only() {
+        let found = |json: &str| chat_wide_integer(json.as_bytes());
+        // a float is a float on both frontends, however large; a 64-bit integer fits
+        assert_eq!(found(r#"{"messages": [], "tools": [{"maximum": 1e30, "minimum": -9223372036854775808}]}"#), None);
+        // text arguments are text, and other fields are not rendered
+        let text = r#"{"messages": [{"tool_calls": [{"function": {"arguments": "{\"a\": 18446744073709551617}"}}]}]}"#;
+        assert_eq!(found(text), None);
+        assert_eq!(found(r#"{"messages": [], "seed": 18446744073709551617}"#), None);
+        assert_eq!(
+            found(r#"{"messages": [], "tools": [{"maximum": 18446744073709551616}]}"#).as_deref(),
+            Some("18446744073709551616")
+        );
+        let object = r#"{"messages": [{"tool_calls": [{"function": {"arguments": {"a": -9223372036854775809}}}]}]}"#;
+        assert_eq!(found(object).as_deref(), Some("-9223372036854775809"));
+        assert_eq!(found(r#"{"messages": [], "functions": [{"x": 1e2, "y": 99999999999999999999}]}"#).as_deref(), Some("99999999999999999999"));
+    }
+
+    #[test]
     fn coerces_stringy_scalars_like_pydantic() {
         // String- and integral-float-encoded scalars are accepted (forms / env
         // vars / YAML / loosely-typed SDKs send strings), matching FastAPI.
@@ -310,6 +423,56 @@ mod tests {
         let r = chat(r#"{"messages":[]}"#);
         assert_eq!(r.stream, None); // absent
         assert_eq!(r.temperature, None);
+    }
+
+    #[test]
+    fn include_stop_str_in_output_is_a_declared_bool() {
+        let include = |v: &str| {
+            let r = chat(&format!(r#"{{"messages":[],"include_stop_str_in_output":{v}}}"#));
+            assert!(!r.extra.contains_key("include_stop_str_in_output"), "{v}");
+            r.include_stop_str_in_output
+        };
+        assert_eq!(include("true"), Some(true));
+        assert_eq!(include(r#""false""#), Some(false));
+        assert_eq!(include("null"), None);
+        assert_eq!(chat(r#"{"messages":[]}"#).include_stop_str_in_output, None);
+        assert!(serde_json::from_str::<ChatCompletionRequest>(
+            r#"{"messages":[],"include_stop_str_in_output":"maybe"}"#
+        )
+        .is_err());
+    }
+
+    /// The values test_openai_adapters.py's `_LAX_BOOLS` gives pydantic, read
+    /// to the same bool on every declared switch, and the ones both refuse.
+    #[test]
+    fn bool_switches_read_numbers_as_pydantic_does() {
+        let body = |v: &str| {
+            format!(
+                r#"{{"messages":[],"include_stop_str_in_output":{v},"stream":{v},"stream_options":{{"include_usage":{v}}}}}"#
+            )
+        };
+        for (v, want) in [
+            ("1", Some(true)),
+            ("1.0", Some(true)),
+            (r#""yes""#, Some(true)),
+            ("0", Some(false)),
+            ("0.0", Some(false)),
+            ("-0.0", Some(false)),
+            (r#""off""#, Some(false)),
+            ("null", None),
+        ] {
+            let r = chat(&body(v));
+            let usage = r.stream_options.as_ref().and_then(|o| o.include_usage);
+            assert_eq!((r.include_stop_str_in_output, r.stream, usage), (want, want, want), "{v}");
+        }
+        for v in ["2", "1.5", "2.0", r#""1.0""#] {
+            for field in ["include_stop_str_in_output", "stream"] {
+                let body = format!(r#"{{"messages":[],"{field}":{v}}}"#);
+                assert!(serde_json::from_str::<ChatCompletionRequest>(&body).is_err(), "{field}={v}");
+            }
+            let body = format!(r#"{{"messages":[],"stream_options":{{"include_usage":{v}}}}}"#);
+            assert!(serde_json::from_str::<ChatCompletionRequest>(&body).is_err(), "include_usage={v}");
+        }
     }
 
     #[test]

@@ -1,8 +1,8 @@
 """Contract tests for the LingBot-World-V2 serving shell. CPU-only, no
-checkpoint: the schedule tables, the rolling K/V eviction, the walk wiring,
-the stop/veto, request and config validation, and that the per-chunk
-condition and Plucker rays equal the whole-rollout ones. Numerics against the
-reference are the oracle-gated parity harness's job
+checkpoint: the schedule tables, the walk wiring, the stop/veto, request and
+config validation, and that the per-chunk condition and Plucker rays equal the
+whole-rollout ones. The declared state is ``test_lingbot_world_state.py``'s.
+Numerics against the reference are the oracle-gated parity harness's job
 (``test/lingbot_world/run_parity.py``).
 """
 
@@ -14,27 +14,21 @@ import torch
 
 sys.path.insert(0, ".")
 
-from mstar.engine.resources import RaggedCrossAttentionSpec, RaggedCrossAttentionStep, cross_label  # noqa: E402
 from mstar.graph.base import GraphNode, Loop, TensorPointerInfo  # noqa: E402
-from mstar.graph.special_destinations import EMIT_TO_CLIENT  # noqa: E402
-from mstar.model.lingbot_world.components.dit import (  # noqa: E402
-    REFERENCE_ATTENTION,
-    RollingKVCache,
-    attended_frames,
-)
+from mstar.graph.special_destinations import EMIT_TO_CLIENT, EMPTY_DESTINATION  # noqa: E402
 from mstar.model.lingbot_world.components.schedule import make_fast_schedule  # noqa: E402
-from mstar.model.lingbot_world.lingbot_world_model import REFERENCE_MODEL_KWARGS, LingBotWorldModel  # noqa: E402
+from mstar.model.lingbot_world.lingbot_world_model import (  # noqa: E402
+    REFERENCE_MODEL_KWARGS,
+    LingBotWorldModel,
+)
 from mstar.model.lingbot_world.submodules import (  # noqa: E402
-    DIT_ATTN,
+    CHUNK_OUTPUTS,
     ROLLOUT_LOOP_NAME,
     ROLLOUT_WALK,
-    ChunkSpans,
     EncoderStream,
-    LingBotDitSubmodule,
     encode_condition_chunk,
     first_frame_mask,
 )
-from mstar.model.submodule_base import NodeInputs  # noqa: E402
 
 
 @pytest.fixture(scope="module")
@@ -58,38 +52,6 @@ def test_colliding_timesteps_resolve_first_for_x0_and_second_for_noise():
     assert schedule.noise_sigma(t).item() == schedule.sigmas[matches[1]].item()
 
 
-def _simulate(cache: RollingKVCache, frame_seqlen: int, chunk: int, num_chunks: int, passes: int):
-    """Write each chunk ``passes`` times (denoise steps, then the commit), tagging
-    every token with its absolute latent frame, as the self-attention does."""
-    for c in range(num_chunks):
-        start = c * chunk * frame_seqlen
-        tags = torch.arange(c * chunk, (c + 1) * chunk).repeat_interleave(frame_seqlen).float()
-        for _ in range(passes):
-            plan = cache.plan(start, chunk * frame_seqlen)
-            cache.write(0, tags.view(1, -1, 1, 1), tags.view(1, -1, 1, 1), plan)
-            cache.global_end, cache.local_end = plan.current_end, plan.local_end
-        yield c, cache.k[0][0, :cache.local_end, 0, 0]
-
-
-def test_rolling_cache_keeps_the_sink_and_the_latest_window():
-    frame_seqlen, chunk, window, sink = 3, 4, 18, 6
-    cache = RollingKVCache.allocate(1, window * frame_seqlen, 1, 1, sink_tokens=sink * frame_seqlen,
-                                    windowed=True, device="cpu", dtype=torch.float32)
-    for c, held in _simulate(cache, frame_seqlen, chunk, num_chunks=8, passes=5):
-        frames = held.view(-1, frame_seqlen)[:, 0].long().tolist()
-        end = (c + 1) * chunk
-        if end <= window:
-            assert frames == list(range(end))
-        else:
-            assert frames == list(range(sink)) + list(range(end - (window - sink), end))
-
-
-def test_unwindowed_cache_appends_without_eviction():
-    cache = RollingKVCache.allocate(1, 24 * 2, 1, 1, sink_tokens=0, windowed=False, device="cpu", dtype=torch.float32)
-    *_, (_, held) = _simulate(cache, 2, 4, num_chunks=6, passes=5)
-    assert held.view(-1, 2)[:, 0].long().tolist() == list(range(24))
-
-
 def test_first_frame_mask_marks_only_the_first_video_frame():
     msk = first_frame_mask(3, 2, 2, "cpu")
     assert msk.shape == (4, 3, 2, 2)
@@ -106,7 +68,16 @@ def test_walks_run_text_then_a_chunk_loop_that_emits_frames(model):
     assert "image_inputs" in node.input_names
     emits = [e for e in node.outputs if e.next_node == EMIT_TO_CLIENT]
     assert [(e.name, e.output_modality) for e in emits] == [("video_output", "video_frame")]
-    assert any(e.next_node == "dit" and e.name == "clock" for e in node.outputs)
+    loop_backs = [e.name for e in node.outputs if e.next_node == "dit"]
+    assert loop_backs == ["clock"]
+    assert set(loop_backs) <= set(node.input_names), "each loop-back should feed the next chunk"
+    assert not any(e.next_node == EMPTY_DESTINATION for e in node.outputs)
+
+
+def test_keep_chunk_outputs_adds_each_chunk_s_latents_frames_and_condition():
+    node = LingBotWorldModel(skip_weight_loading=True, keep_chunk_outputs=True).get_graph_walk_graphs()[ROLLOUT_WALK]
+    kept = [e.name for e in node.section.outputs if e.next_node == EMPTY_DESTINATION]
+    assert kept == list(CHUNK_OUTPUTS)
 
 
 def _pointer(*dims: int) -> TensorPointerInfo:
@@ -257,7 +228,7 @@ def test_one_chunk_needs_thirteen_poses(model, monkeypatch):
     out = model.process_prompt("p", ["text", "image"], ["video_frame"], tensors={"image_inputs": [image]},
                                camera_poses=np.tile(np.eye(4), (13, 1, 1)), **req)
     assert seen["text"] == "p"
-    assert out["camera_poses"][0].shape[0] == 4  # one chunk of latent frames
+    assert out.new_input_tensors["camera_poses"][0].shape[0] == 4  # one chunk of latent frames
 
 
 @pytest.mark.parametrize("num_frames,num_poses", [(13, 13), (93, 269), (361, 269)])
@@ -269,7 +240,7 @@ def test_the_rollout_loop_is_capped_at_the_chunks_process_prompt_lays_out(model,
     req = dict(intrinsics=[415.0, 415.0, 416.0, 240.0], num_frames=num_frames, camera_poses=poses)
     out = model.process_prompt("p", ["text", "image"], ["video_frame"],
                                tensors={"image_inputs": [torch.zeros(3, 480, 832, dtype=torch.uint8)]}, **req)
-    chunks = out["camera_poses"][0].shape[0] // model.config.chunk_size
+    chunks = out.new_input_tensors["camera_poses"][0].shape[0] // model.config.chunk_size
     assert model.get_loop_caps(**req) == {ROLLOUT_LOOP_NAME: chunks}
 
 
@@ -370,7 +341,7 @@ def test_poses_may_drop_the_constant_bottom_row(model, monkeypatch):
                                 camera_poses=poses.tolist(), **req)
     top = model.process_prompt("p", ["text", "image"], ["video_frame"], tensors={"image_inputs": [image]},
                                camera_poses=poses[:, :3].tolist(), **req)
-    assert torch.equal(full["camera_poses"][0], top["camera_poses"][0])
+    assert torch.equal(full.new_input_tensors["camera_poses"][0], top.new_input_tensors["camera_poses"][0])
     with pytest.raises(ValueError, match=r"\[F, 3, 4\]"):
         model.process_prompt("p", ["text", "image"], ["video_frame"], tensors={"image_inputs": [image]},
                              camera_poses=poses[:, :2].tolist(), **req)
@@ -488,16 +459,7 @@ def test_the_engine_attention_dit_builds_without_flash_attn(monkeypatch):
         LingBotWorldModel().get_submodule("dit")
 
 
-def test_the_dit_declares_one_ragged_cross_attention(model):
-    (spec,) = model.get_node_resources()
-    assert isinstance(spec, RaggedCrossAttentionSpec)
-    assert spec.resource_key == DIT_ATTN and spec.nodes == {"dit"}
-    assert (spec.config.num_qo_heads, spec.config.num_kv_heads, spec.config.head_dim) == (12, 12, 128)
-    assert spec.config.dtype == torch.bfloat16
-    assert LingBotWorldModel(skip_weight_loading=True, reference_numerics=True).get_node_resources() == []
-
-
-SWITCHES = ("reference_numerics", "dit_compile_autotune")
+SWITCHES = ("reference_numerics", "dit_compile_autotune", "keep_chunk_outputs")
 
 
 @pytest.mark.parametrize("name", SWITCHES)
@@ -510,78 +472,19 @@ def test_a_model_kwargs_switch_must_be_a_bool(name, value):
 
 def test_model_kwargs_switches_set_the_config():
     default = LingBotWorldModel(skip_weight_loading=True).config
-    assert [getattr(default, n) for n in SWITCHES] == [False, False]
+    assert [getattr(default, n) for n in SWITCHES] == [False, False, False]
     for name in SWITCHES:
         flipped = LingBotWorldModel(skip_weight_loading=True, **{name: not getattr(default, name)}).config
         assert getattr(flipped, name) is not getattr(default, name)
         assert all(getattr(flipped, n) is getattr(default, n) for n in SWITCHES if n != name)
     reference = LingBotWorldModel(skip_weight_loading=True, **REFERENCE_MODEL_KWARGS).config
-    assert [getattr(reference, n) for n in SWITCHES] == [True, False]
+    assert [getattr(reference, n) for n in SWITCHES] == [True, False, False]
 
 
 def test_an_unknown_model_kwarg_is_refused():
     """A switch this one replaced, or a typo, fails at load instead of serving the default."""
     with pytest.raises(ValueError, match="vae_decode_fp32"):
         LingBotWorldModel(skip_weight_loading=True, vae_decode_fp32=True)
-
-
-def _bare_dit_submodule(model, resources):
-    sub = LingBotDitSubmodule.__new__(LingBotDitSubmodule)
-    torch.nn.Module.__init__(sub)
-    sub.request_states = {}
-    sub.config = model.config
-    sub._attention = None
-    sub.node_resources = resources
-    return sub
-
-
-def test_a_chunks_step_pairs_its_queries_with_its_window_and_the_text(model):
-    sub = _bare_dit_submodule(model, {DIT_ATTN: object()})
-    frame = 58 * 104 // 4  # 464x832
-    windows = [sub.chunk_spans(c, (464, 832)).window // frame for c in range(7)]
-    assert windows == [4, 8, 12, 16, 18, 18, 18]  # sink included, capped at local_attn_size
-    inputs = [NodeInputs(resource_step_info=sub.chunk_spans(5, (464, 832)))]
-    step = sub.declare_step(ROLLOUT_WALK, ["r"], inputs).steps[DIT_ATTN]
-    assert isinstance(step, RaggedCrossAttentionStep)
-    assert [(s.label, s.span) for s in step.segments] == [("chunk", 4 * frame), ("window", 18 * frame), ("text", 512)]
-    assert step.pairs == (("chunk", "window"), ("chunk", "text"))
-
-
-def test_without_the_resource_only_the_reference_numerics_attend(model):
-    sub = _bare_dit_submodule(model, {})
-    with pytest.raises(RuntimeError, match=DIT_ATTN):
-        sub.attention()  # a silent FA2 fallback would hide a deployment without the resource
-    assert sub.declare_step(ROLLOUT_WALK, ["r"], [NodeInputs(resource_step_info=ChunkSpans(1, 1, 1))]) is None
-    reference = _bare_dit_submodule(LingBotWorldModel(skip_weight_loading=True, reference_numerics=True), {})
-    assert reference.attention() is REFERENCE_ATTENTION
-
-
-def test_the_engine_attention_binds_both_pairs(model):
-    calls = []
-
-    class Resource:
-        def run(self, q, k, v, label):
-            calls.append((label, q.shape[0], k.shape[0]))
-            return q
-
-    sub = _bare_dit_submodule(model, {DIT_ATTN: Resource()})
-    attention = sub.attention()
-    q, k = torch.zeros(1, 6, 2, 4), torch.zeros(1, 10, 2, 4)
-    assert attention.window(q, k, k).shape == q.shape and attention.text(q, k[:, :3], k[:, :3]).shape == q.shape
-    assert calls == [(cross_label("chunk", "window"), 6, 10), (cross_label("chunk", "text"), 6, 3)]
-    assert sub.attention() is attention  # one set of callables per binding
-
-
-def test_the_declared_window_is_what_the_rolling_cache_attends(model):
-    cfg, frame_seqlen = model.config, 3
-    cache = RollingKVCache.allocate(1, cfg.local_attn_size * frame_seqlen, 1, 1,
-                                    sink_tokens=cfg.sink_size * frame_seqlen, windowed=True, device="cpu",
-                                    dtype=torch.float32)
-    for c in range(9):
-        plan = cache.plan(c * cfg.chunk_size * frame_seqlen, cfg.chunk_size * frame_seqlen)
-        window = cache.window(plan)
-        assert window.stop - window.start == attended_frames(cfg, c) * frame_seqlen
-        cache.global_end, cache.local_end = plan.current_end, plan.local_end
 
 
 def test_the_fast_config_only_adds_the_autotuned_compile():
@@ -597,53 +500,29 @@ def test_the_fast_config_only_adds_the_autotuned_compile():
     LingBotWorldModel(skip_weight_loading=True).validate_config_yaml(fast, "lingbot_world_1_3b_fast.yaml")
 
 
-def test_the_shipped_config_serves_one_rollout_at_a_time(model):
+def test_a_config_must_run_one_rollout_at_a_time(model):
+    """The K/V pool and the VAE caches' budget each hold one rollout at the
+    largest size, so the conductor runs one rollout at a time."""
+    model.validate_config_yaml({"max_concurrent_requests": 1}, "lingbot.yaml")
+    for limit in (None, 0, 2, 16, True, "1", 1.0):
+        config = {"max_concurrent_requests": limit} if limit is not None else {}
+        with pytest.raises(ValueError, match="requires `max_concurrent_requests: 1`") as err:
+            model.validate_config_yaml(config, "lingbot.yaml")
+    assert "each hold one rollout at the largest size" in str(err.value)
+
+
+def test_the_shipped_config_runs_one_rollout_at_a_time_over_a_pool_for_the_largest(model):
+    """Concurrency is the conductor's max_concurrent_requests; the K/V memory is
+    the pool's, which the model sizes to one rollout at the largest area."""
     from pathlib import Path
 
     import yaml
 
+    from mstar.model.base import serving_resources
+
     path = Path(__file__).parents[2] / "configs" / "lingbot_world_1_3b.yaml"
-    model.validate_config_yaml(yaml.safe_load(path.read_text()), str(path))
-    for limit in (None, 0, 2, 16, True, "1"):
-        config = {"max_concurrent_requests": limit} if limit is not None else {}
-        with pytest.raises(ValueError, match="max_concurrent_requests: 1") as err:
-            model.validate_config_yaml(config, "lingbot.yaml")
-    assert "4.7 GiB at 480x832" in str(err.value) and "up to 11.2 GiB" in str(err.value)
-
-
-def _compiled_rollout_graphs(num_layers: int, chunks: int) -> int:
-    from mstar.model.lingbot_world.components.dit import DitAttention, LingBotCausalDiT
-    from mstar.model.lingbot_world.config import LingBotWorldConfig
-
-    torch._dynamo.reset()
-    torch._dynamo.utils.counters.clear()
-    cfg = LingBotWorldConfig(dim=32, ffn_dim=64, num_heads=2, num_layers=num_layers, freq_dim=16, text_dim=8,
-                             text_len=8, rope_max_frames=64, local_attn_size=8, sink_size=2)
-    dit = LingBotCausalDiT(cfg).eval()
-    dit.compile_blocks(backend="eager", fullgraph=False, dynamic=False)
-
-    @torch.compiler.disable
-    def attend(q, k, v):
-        return torch.nn.functional.scaled_dot_product_attention(
-            q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)).transpose(1, 2)
-
-    attention = DitAttention(window=attend, text=attend)
-    frame_seqlen, cs = 4, cfg.chunk_size
-    cache = dit.new_cache(frame_seqlen, chunks * cs, "cpu")
-    cache.k = [t.float() for t in cache.k]
-    cache.v = [t.float() for t in cache.v]
-    for chunk in range(chunks):
-        conditioning = dit.chunk_conditioning(torch.zeros(1, 384, cs, 4, 4), chunk * cs)
-        for _ in range(2):
-            dit(torch.randn(16, cs, 4, 4), torch.tensor([500.0]), torch.randn(3, 8), torch.randn(20, cs, 4, 4),
-                conditioning, cache, chunk * cs * frame_seqlen, attention)
-    return torch._dynamo.utils.counters["stats"]["unique_graphs"]
-
-
-def test_compiled_blocks_trace_once_for_every_layer_and_chunk():
-    """The cache offsets and the layer index stay out of the compiled blocks,
-    so a rollout compiles them once, not once per layer or per chunk (five
-    chunks run past the first eviction)."""
-    one_chunk = _compiled_rollout_graphs(num_layers=2, chunks=1)
-    assert one_chunk > 0
-    assert _compiled_rollout_graphs(num_layers=4, chunks=5) == one_chunk
+    config = yaml.safe_load(path.read_text())
+    assert config["max_concurrent_requests"] == 1 and "resources" not in config
+    model.validate_config_yaml(config, str(path))
+    (kv, *_) = serving_resources(model, config)
+    assert kv.config.pool_tokens == 64800

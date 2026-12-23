@@ -37,7 +37,7 @@ class _TinyTransformer(nn.Module):
     def dtype(self) -> torch.dtype:
         return torch.float32
 
-    def forward(self, hidden_states, timestep, encoder_hidden_states, self_attn_fn=None):
+    def forward(self, hidden_states, timestep, encoder_hidden_states, shard=None):
         text = self.text(encoder_hidden_states).mean(1)[:, :, None, None, None]
         t = timestep.float().mean(1)[:, None, None, None, None] * 1e-3
         return self.proj(hidden_states) + text + t
@@ -59,7 +59,6 @@ def _step(node: Wan22DitSubmodule, width: int, height: int, frames: int, guidanc
         request_id="r", rid_handle="r", graph_walk="video_gen", step_metadata=meta,
         dynamic_loop_iter_counts={DENOISE_LOOP_NAME: 1},
     )
-    node.request_states.pop("r", None)
     node.get_device = lambda: torch.device("cpu")
     prepared = node.prepare_inputs("video_gen", info, {
         "latents": [torch.randn(shape, generator=gen)],
@@ -79,14 +78,14 @@ def _stub_compile(monkeypatch) -> tuple[list[tuple], list[int]]:
     compiles, calls = [], []
 
     def compile(fn, **kwargs):
-        def run(*, hidden_states, timestep, encoder_hidden_states, self_attn_fn=None):
+        def run(*, hidden_states, timestep, encoder_hidden_states, shard=None):
             key = (tuple(hidden_states.shape), tuple(timestep.shape), tuple(encoder_hidden_states.shape))
             calls.append(1)
             if key not in compiles:
                 compiles.append(key)
             return fn(
                 hidden_states=hidden_states, timestep=timestep, encoder_hidden_states=encoder_hidden_states,
-                self_attn_fn=self_attn_fn,
+                shard=shard,
             )
 
         return run
@@ -246,5 +245,7 @@ def test_the_config_examples_uncomment_into_one_model_kwargs_block() -> None:
     text = "\n".join(out)
     assert text.count("\nmodel_kwargs:") == 1
     kwargs = yaml.safe_load(text)["model_kwargs"]
-    assert set(kwargs) == {"vae_decode_fast_sizes", "vae_decode_fast", "compile_dit_sizes", "max_video_pixels"}
+    assert set(kwargs) == {
+        "vae_decode_fast_sizes", "vae_decode_fast", "compile_dit_sizes", "max_video_pixels", "linear_dtype",
+    }
     _model(**kwargs)

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import functools
 import logging
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from typing import Any
@@ -30,17 +31,19 @@ from mstar.engine.accelerator_graph_config import (
     PiecewiseCallInputs,
 )
 from mstar.engine.engine import ExecutingBatch
-from mstar.engine.resources import (
-    AttentionStep,
-    KVStep,
-    PositionStep,
-    SamplerStep,
+from mstar.engine.state import (
+    ArrayStep,
+    SampleStep,
     Segment,
     SlotLease,
     SubmoduleStep,
+    at_last_token,
+    host,
+    last_sampled,
+    position,
+    positions,
+    sample,
 )
-from mstar.engine.resources.attn.flashinfer import FlashInferManager
-from mstar.engine.resources.sampler.resource import SamplerResource
 from mstar.model.components.aut_encoder import AuTEncoder
 from mstar.model.components.aut_submodule import AuTEncoderSubmodule
 from mstar.model.components.block_loop_encoder import PackedBlockLoopEncoder
@@ -61,21 +64,23 @@ from mstar.model.qwen3_omni.components.rope import (
 from mstar.model.qwen3_omni.components.talker import Qwen3OmniTalkerModel
 from mstar.model.qwen3_omni.components.vision import Qwen3OmniVisionTower
 from mstar.model.qwen3_omni.config import (
-    AUDIO_ATTN,
+    AUDIO_TOKENS,
     CODE_PRED_SAMPLER,
-    TALKER_ATTN,
     TALKER_KV,
-    TALKER_POS,
     TALKER_SAMPLER,
-    THINKER_ATTN,
+    TALKER_TEXT,
     THINKER_KV,
     THINKER_MIXED,
-    THINKER_POS,
     THINKER_SAMPLER,
     THINKER_TEXT_DECODE,
     Qwen3OmniModelConfig,
 )
-from mstar.model.qwen3_omni.qwen3_omni_model import TEXT_BEFORE, image_span
+from mstar.model.qwen3_omni.qwen3_omni_model import (
+    SECONDS_PER_GRID,
+    TEXT_BEFORE,
+    VISION_GRID,
+    image_span,
+)
 from mstar.model.submodule_base import (
     ARNodeInputs,
     ARNodeSubmodule,
@@ -132,7 +137,7 @@ class AudioEncoderSubmodule(AuTEncoderSubmodule):
     ENCODE_CAPTURE_BATCH_SIZES = [8]
 
     def __init__(self, audio_encoder: AuTEncoder, config: Qwen3OmniModelConfig):
-        super().__init__(audio_encoder, attn_key=AUDIO_ATTN)
+        super().__init__(audio_encoder, array=AUDIO_TOKENS)
         self.config = config
 
     def prepare_inputs(
@@ -176,6 +181,10 @@ class VisionEncoderSubmodule(PackedBlockLoopEncoder):
     def __init__(self, vision_encoder: Qwen3OmniVisionTower, config: Qwen3OmniModelConfig):
         super().__init__(vision_encoder, config.vision, "vision_embeds")
 
+    def grids(self, fwd_info: CurrentForwardPassInfo) -> list[tuple[int, int, int]]:
+        """The step's one image or video grid, off its metadata (``VISION_GRID``)."""
+        return [tuple(fwd_info.step_metadata[VISION_GRID])]
+
     def prepare_inputs(
         self,
         graph_walk: str,
@@ -183,26 +192,26 @@ class VisionEncoderSubmodule(PackedBlockLoopEncoder):
         inputs: NameToTensorList,
         **kwargs
     ) -> NodeInputs:
-        """``pixel_values`` and ``image_grid_thw`` come from
-        ``Qwen3OmniModel.process_prompt`` (a video walk maps its
-        ``pixel_values_videos`` / ``video_grid_thw`` onto them)."""
+        """``pixel_values`` come from ``Qwen3OmniModel.process_prompt`` (a video
+        walk maps its ``pixel_values_videos`` onto them), and the grid from the
+        step's metadata."""
         device = self.get_device()
         merge = self.config.spatial_merge_size
-        # (num_images, 3): a single image's grid arrives as a bare [t, h, w]
-        grid = [
-            (int(t), int(h), int(w))
-            for g in inputs["image_grid_thw"]
-            for t, h, w in g.reshape(-1, 3).tolist()
-        ]
+        grid = self.grids(fwd_info)
+        pixel_values = torch.cat(list(inputs["pixel_values"]), dim=0)
+        patches = sum(t * h * w for t, h, w in grid)
+        assert pixel_values.shape[0] == patches, (
+            f"{pixel_values.shape[0]} patches of pixels for a grid of {patches}"
+        )
         # Built here, not in the forward, so the tower reads nothing off the host;
         # and built on the host, as Qwen3.5's encoder does: on the device, the
         # grid upload and the per-patch index maths each block on the stream.
         indices, weights = vision_interpolation(grid, self.config.num_grid_per_side, merge)
         return NodeInputs(
             # what the engine leases the captured block loop's bucket by
-            input_seq_len=sum(t * h * w for t, h, w in grid),
+            input_seq_len=patches,
             tensor_inputs={
-                "pixel_values": torch.cat(list(inputs["pixel_values"]), dim=0),
+                "pixel_values": pixel_values,
                 "indices": to_device_nonblocking(indices, device),
                 "weights": to_device_nonblocking(weights, device),
                 "position_ids": to_device_nonblocking(vision_grid_position_ids(grid, merge), device),
@@ -293,6 +302,17 @@ class ThinkerSubmodule(ARNodeSubmodule):
 
         self._vision_bos_embed: torch.Tensor | None = None
         self._vision_eos_embed: torch.Tensor | None = None
+
+    def bind_state(self, handles: Mapping[str, Any]) -> None:
+        self.kv = handles[THINKER_KV]
+        self.sampler = handles[THINKER_SAMPLER]
+
+    @property
+    def _embed_dtype(self) -> torch.dtype:
+        """The dtype the layers run in (the node's param dtype). Without autocast
+        every input is put in it here: an encoder whose node runs in another
+        dtype hands its embeddings over in that one."""
+        return self.model.model.embed_tokens.weight.dtype
 
     def _get_inv_freq(self, device: torch.device) -> torch.Tensor:
         """Lazy-initialize and cache inverse frequencies."""
@@ -386,52 +406,41 @@ class ThinkerSubmodule(ARNodeSubmodule):
             )
 
         # an audio or vision row's own positions start from the stream's counter
-        start_pos = self.node_resources[THINKER_POS].position(
-            rid=fwd_info.rid_handle, label="main"
-        )
+        start_pos = position(self.kv, fwd_info.rid_handle, "main")
         if graph_walk == "prefill_audio":
             return self._audio_row(fwd_info, inputs, start_pos)
 
         if graph_walk == "prefill_vision":
             before, after = self._text_around(fwd_info, inputs)
-            vision_embeds = inputs["vision_embeds"][0].to(device)
+            vision_embeds = inputs["vision_embeds"][0].to(device, self._embed_dtype)
             vision_len = vision_embeds.shape[0]
 
             mm_mask = self._media_mask(vision_len, fwd_info)
 
             wrapped_embeds = self._wrap_vision_input(vision_embeds)
-            # Vision tokens use spatial 3D positions (temporal constant,
-            # h/w from the spatial grid after merging).  If a proper
-            # ``image_grid_thw`` is available, use ``get_rope_index_vision``;
-            # otherwise fall back to a 1-D sequence (test path)
-            grid_thw = inputs.get("image_grid_thw", [None])[0]
-            assert vision_len == int(grid_thw.prod()) // self.config.vision.spatial_merge_size ** 2, (
+            # the grid is a host value (`VISION_GRIDS`), so the positions are built on the host and copied once
+            grid = fwd_info.step_metadata[VISION_GRID]
+            seconds_per_grid = fwd_info.step_metadata.get(SECONDS_PER_GRID)
+            merge = self.config.vision.spatial_merge_size
+            assert vision_len == math.prod(grid) // merge ** 2, (
                 f"the vision encoder gave {vision_len} rows, where the layout counts the grid's merged patches"
             )
-            seconds_per_grid = inputs.get("video_second_per_grid", [])
-            seconds_per_grid = seconds_per_grid[0].item() if seconds_per_grid else None
             media_pos = start_pos + before.shape[0]
             vision_pos_ids = get_rope_index_vision(
-                grid_thw.to(device),
+                grid,
                 media_pos + 1,  # leave room for the BOS token
                 position_id_per_seconds=self.config.thinker.position_id_per_seconds,
-                device=device,
-                spatial_merge_size=self.config.vision.spatial_merge_size,
-                seconds_per_grid=seconds_per_grid
+                spatial_merge_size=merge,
+                seconds_per_grid=seconds_per_grid,
             )
-
-            # Sentinel token positions (text-like).
-            start_pos_ids = get_rope_index_text(1, media_pos, device)
             if seconds_per_grid is None:
                 # Use the prompt layout's helper, so the cache and this walk move the position by the same amount.
-                end_pos_base = media_pos + image_span(grid_thw, self.config.vision.spatial_merge_size).advance - 1
+                end_pos_base = media_pos + image_span(grid, merge).advance - 1
             else:
-                end_pos_base = float(vision_pos_ids.max().item()) + 1
-            end_pos_ids = get_rope_index_text(1, end_pos_base, device)
-
-            pos_ids = torch.cat(
-                [start_pos_ids, vision_pos_ids, end_pos_ids], dim=1
-            )
+                end_pos_base = float(vision_pos_ids.max()) + 1
+            pos_ids = to_device_nonblocking(torch.cat(
+                [get_rope_index_text(1, media_pos), vision_pos_ids, get_rope_index_text(1, end_pos_base)], dim=1,
+            ), device)
 
             # Next MRoPE position after this vision block is ``end_pos_base
             # + 1`` (one past the EOS token). A commit advances positions by
@@ -482,7 +491,7 @@ class ThinkerSubmodule(ARNodeSubmodule):
         device = self.get_device()
         cfg = self.config.thinker
         before, after = self._text_around(fwd_info, inputs)
-        audio = inputs["audio_embeds"][0].to(device)  # (audio_tokens, hidden)
+        audio = inputs["audio_embeds"][0].to(device, self._embed_dtype)  # (audio_tokens, hidden)
         p, clip = before.shape[0], audio.shape[0] + 2
         n = p + clip + after.shape[0]
         # the start sentinel's id; past its own slot the encoder's rows overwrite it
@@ -625,19 +634,10 @@ class ThinkerSubmodule(ARNodeSubmodule):
                     span=inp.input_seq_len,
                 ) for rid, inp in zip(request_ids, inputs, strict=True)
             ],
-            steps={
-                THINKER_KV: KVStep(),
-                THINKER_ATTN: AttentionStep(causal=True),
-                THINKER_SAMPLER: SamplerStep(
-                    apply_penalty=True,
-                    prefill_tracked_tokens=prefill_tokens,
-                    kept_rids=kept_rids,
-                ),
-                THINKER_POS: PositionStep(
-                    advance=pos_advance
-                )
+            state={
+                THINKER_KV: ArrayStep(advance=pos_advance),
+                THINKER_SAMPLER: SampleStep(prompt_tokens=prefill_tokens, kept_rows=kept_rids),
             },
-
         )
 
     def preprocess(
@@ -717,7 +717,7 @@ class ThinkerSubmodule(ARNodeSubmodule):
         )}
 
     def _position_ids_3d(self, inputs: list[ARNodeInputs]) -> torch.Tensor:
-        return mrope_position_ids(self.node_resources[THINKER_POS].pos_ids("main"), inputs)
+        return mrope_position_ids(positions(self.kv), inputs)
 
     def _decode_tokens(
         self, engine_inputs: ModelInputsFromEngine, inputs: list[ARNodeInputs], decode: list[int],
@@ -726,8 +726,7 @@ class ThinkerSubmodule(ARNodeSubmodule):
         slot master."""
         masters = None
         if any(inputs[i].input_ids is None for i in decode):
-            sampler: SamplerResource = engine_inputs.resources[THINKER_SAMPLER]
-            masters = sampler.loopback_tokens(engine_inputs.request_ids)
+            masters = last_sampled(self.sampler)
         return torch.cat([
             masters[i:i + 1] if inputs[i].input_ids is None else inputs[i].input_ids for i in decode
         ])
@@ -745,7 +744,7 @@ class ThinkerSubmodule(ARNodeSubmodule):
             return out
         out["cos_3d"], out["sin_3d"] = compute_3d_cos_sin(
             self._position_ids_3d(inputs), self._get_inv_freq(self.get_device()),
-            mrope_section=self.MROPE_SECTION, target_dtype=self.model.model.embed_tokens.weight.dtype,
+            mrope_section=self.MROPE_SECTION, target_dtype=self._embed_dtype,
         )
         return out
 
@@ -763,7 +762,7 @@ class ThinkerSubmodule(ARNodeSubmodule):
         embeds = self.model.model.embed_tokens(input_ids)
         if cos_3d is None:
             # one token per row, at the position resource's planned positions
-            pos = self.node_resources[THINKER_POS].pos_ids("main")[:input_ids.shape[0]]
+            pos = positions(self.kv)[:input_ids.shape[0]]
             cos_3d, sin_3d = compute_3d_cos_sin(
                 pos.unsqueeze(0).expand(3, -1), self._get_inv_freq(embeds.device),
                 mrope_section=self.MROPE_SECTION, target_dtype=embeds.dtype,
@@ -772,13 +771,10 @@ class ThinkerSubmodule(ARNodeSubmodule):
             input_embeds=embeds,
             cos_sin_3d=(cos_3d, sin_3d),
             mrope_section=self.MROPE_SECTION,
-            label="main",
             num_valid_tokens=num_valid_tokens,
             keep_states=keep_states,
         )
-        return engine_inputs.resources[THINKER_SAMPLER].sample(
-            engine_inputs.request_ids, logits=self.model.lm_head(hidden),
-        ), layer_0_embed
+        return sample(self.sampler, self.model.lm_head(hidden)), layer_0_embed
 
     def _deepstack_inputs(
         self, inputs: list[ARNodeInputs], dtype: torch.dtype, device: torch.device,
@@ -883,7 +879,6 @@ class ThinkerSubmodule(ARNodeSubmodule):
             cos_sin_3d=cos_sin_3d,
             mrope_section=mrope_section,
             deepstack_visual_embeds=deepstack,
-            label="main",
             num_valid_tokens=kwargs.get("num_valid_tokens"),
         )
 
@@ -891,10 +886,7 @@ class ThinkerSubmodule(ARNodeSubmodule):
 
         # The last prefill samples the first token
         if request_info.step_metadata.get(FINAL_PREFILL, False):
-            logits = self.model.lm_head(hidden[-1:, :])
-            result["new_token"] = [engine_inputs.resources[THINKER_SAMPLER].sample(
-                engine_inputs.request_ids, logits=logits
-            )]
+            result["new_token"] = [sample(self.sampler, self.model.lm_head(hidden[-1:, :]))]
 
         # Pack thinker_states for Talker conditioning ONLY when audio output
         # is requested.  For text-only requests we skip this entirely to
@@ -923,20 +915,25 @@ class ThinkerSubmodule(ARNodeSubmodule):
 
     # A deployment sets its own with the serving config's `prefill_token_buckets`.
     PREFILL_TOKEN_BUCKETS = [128, 256, 512, 1024, 2048]
-    # past 4 for thinker_mixed, whose decode rows ride in these captures
-    PREFILL_CAPTURE_BATCH_SIZES = [1, 2, 4, 8, 16, 32]
+    # The largest bucket of each ladder is the scheduler's batch cap for the
+    # walks it replays (`Engine.get_max_batch_size`), so the decode, prefill and
+    # vision ladders end at the same size: a mixed step carries the decode rows.
+    # A deployment sets its own with `model_kwargs.thinker_capture_batch_sizes`.
+    CAPTURE_BATCH_SIZES = [1, 2, 4, 8, 16, 32, 64, 128]
 
     # prefill_vision buckets are larger than text/audio because video
     # produces many vision tokens per request
     PREFILL_VISION_TOKEN_BUCKETS = [128, 256, 512, 1024, 2048, 4096, 8192, 16384]
-    # coarse batch buckets, padded host-side; past 1 for mixed steps
-    PREFILL_VISION_CAPTURE_BATCH_SIZES = [1, 4, 16, 32]
+    # the rungs of the ladder the vision captures keep, padded host-side
+    VISION_CAPTURE_RUNGS = frozenset({1, 4, 16, 32, 64, 128})
     DEEPSTACK_KEY = "deepstack"
 
     def get_accelerator_graph_configs(
         self, device: torch.device, tp_world_size: int = 1,
     ) -> list[AcceleratorGraphConfig]:
         vision_input = functools.partial(self._vision_capture_input, device)
+        batch_sizes = self.config.thinker_capture_batch_sizes or self.CAPTURE_BATCH_SIZES
+        vision_batch_sizes = [b for b in batch_sizes if b in self.VISION_CAPTURE_RUNGS or b == batch_sizes[-1]]
         return [
             *(BatchedAcceleratorGraphConfig(
                 capture_graph_walk=walk,
@@ -945,7 +942,7 @@ class ThinkerSubmodule(ARNodeSubmodule):
                     input_seq_len=1,
                     input_ids=torch.zeros((1,), dtype=torch.long, device=device),
                 ),
-                capture_batch_sizes=[1, 2, 4, 8, 16, 32],
+                capture_batch_sizes=batch_sizes,
             ) for walk in (THINKER_TEXT_DECODE, "thinker_decode")),
             PackedAcceleratorGraphConfig(
                 capture_graph_walk="prefill_text",
@@ -957,7 +954,7 @@ class ThinkerSubmodule(ARNodeSubmodule):
                     input_ids=torch.zeros((n,), dtype=torch.long, device=device),
                     input_embeds=torch.zeros(
                         (n, self.config.thinker_hidden_size),
-                        device=device, dtype=torch.bfloat16
+                        device=device, dtype=self._embed_dtype,
                     ),
                     tensor_inputs={
                         "masks_for_talker": torch.zeros(
@@ -968,7 +965,7 @@ class ThinkerSubmodule(ARNodeSubmodule):
                     }
                 ),
                 capture_token_lengths=self.PREFILL_TOKEN_BUCKETS,
-                capture_batch_sizes=self.PREFILL_CAPTURE_BATCH_SIZES,
+                capture_batch_sizes=batch_sizes,
             ),
             # any step holding a vision row: the packed forward plus deepstack
             PackedAcceleratorGraphConfig(
@@ -976,7 +973,7 @@ class ThinkerSubmodule(ARNodeSubmodule):
                 replay_graph_walks=["prefill_vision", THINKER_MIXED],
                 additional_key_info=self.DEEPSTACK_KEY,
                 capture_token_lengths=self.PREFILL_VISION_TOKEN_BUCKETS,
-                capture_batch_sizes=self.PREFILL_VISION_CAPTURE_BATCH_SIZES,
+                capture_batch_sizes=vision_batch_sizes,
                 make_node_input=vision_input,
             ),
         ]
@@ -1001,7 +998,7 @@ class ThinkerSubmodule(ARNodeSubmodule):
             input_seq_len=n,
             input_embeds=torch.zeros(
                 (n, self.config.thinker_hidden_size),
-                device=device, dtype=torch.bfloat16,
+                device=device, dtype=self._embed_dtype,
             ),
             custom_pos_ids=torch.zeros(
                 (3, n),
@@ -1017,7 +1014,7 @@ class ThinkerSubmodule(ARNodeSubmodule):
                 "deepstack": [
                     torch.zeros(
                         (n, self.config.thinker_hidden_size),
-                        dtype=torch.bfloat16, device=device,
+                        dtype=self._embed_dtype, device=device,
                     )
                     for _ in range(num_deepstack)
                 ],
@@ -1077,22 +1074,16 @@ class ThinkerSubmodule(ARNodeSubmodule):
         deepstack = self._collect_deepstack_kwargs(kwargs)
 
         cos_sin_3d = (cos_3d, sin_3d) if cos_3d is not None else None
-        attn_manager: FlashInferManager = engine_inputs.resources[THINKER_ATTN]
         hidden, layer_0_embed, layer_n_hidden = self.model(
             input_embeds=input_embeds,
             cos_sin_3d=cos_sin_3d,
             mrope_section=mrope_section,
             deepstack_visual_embeds=deepstack,
-            label="main",
             num_valid_tokens=kwargs.get("num_valid_tokens"),
         )
 
-        request_ids = engine_inputs.request_ids
-        sampler: SamplerResource = engine_inputs.resources[THINKER_SAMPLER]
-
-        last_hidden = attn_manager.select_last_hidden(hidden)
-        logits = self.model.lm_head(last_hidden)  # (padded_bs, vocab)
-        new_tokens = sampler.sample(request_ids, logits)
+        logits = self.model.lm_head(at_last_token(self.kv, hidden))  # (padded_bs, vocab)
+        new_tokens = sample(self.sampler, logits)
         if layer_n_hidden is not None:
             thinker_states = torch.cat(
                 [layer_0_embed, layer_n_hidden], dim=-1,
@@ -1224,10 +1215,6 @@ class ThinkerSubmodule(ARNodeSubmodule):
 # 4. TalkerSubmodule (ar engine) -- SECOND MOST COMPLEX
 # ===================================================================
 
-# Talker request state: tts_eos has conditioned one decode step (pad from then on)
-TTS_EOS_FED = "tts_eos_fed"
-
-
 class TalkerSubmodule(ARNodeSubmodule):
     MAX_BATCH_SIZE = 32
 
@@ -1256,6 +1243,11 @@ class TalkerSubmodule(ARNodeSubmodule):
         # with True at positions to suppress.  Cached on first forward.
         self._suppress_mask: torch.Tensor | None = None
 
+    def bind_state(self, handles: Mapping[str, Any]) -> None:
+        self.text = handles[TALKER_TEXT]
+        self.sampler = handles[TALKER_SAMPLER]
+        self.cp_sampler = handles[CODE_PRED_SAMPLER]
+
     def init_tts_embeds(self, thinker_embed_tokens: nn.Embedding) -> None:
         """Pre-compute TTS pad/bos/eos hidden states using the Thinker's
         embedding table + Talker text_projection
@@ -1267,8 +1259,8 @@ class TalkerSubmodule(ARNodeSubmodule):
         """
         device = next(self.model.parameters()).device
         # The Thinker embedding table may be fp32 while the Talker runs in
-        # autocast dtype; match text_projection's weight dtype before projecting.
-        proj_dtype = self.model.text_projection.linear_fc1.weight.dtype
+        # its param dtype; match text_projection's weight dtype before projecting.
+        proj_dtype = self._compute_dtype
         with torch.no_grad():
             pad_raw = thinker_embed_tokens(
                 torch.tensor([self.config.tts_pad_token_id], device=device)
@@ -1287,6 +1279,13 @@ class TalkerSubmodule(ARNodeSubmodule):
             "TalkerSubmodule: pre-computed TTS special embeddings via "
             "Thinker embed_tokens + Talker text_projection"
         )
+
+    @property
+    def _compute_dtype(self) -> torch.dtype:
+        """The dtype the Talker runs in (the node's param dtype; an embedding
+        table's, which no quant pass touches). Without autocast its inputs are
+        put in it: the Thinker's states arrive in the Thinker node's dtype."""
+        return self.talker_code_emb.weight.dtype
 
     def _get_suppress_mask(self) -> torch.Tensor:
         """Return the bool mask of layer-0 logits to set to -inf.
@@ -1383,7 +1382,7 @@ class TalkerSubmodule(ARNodeSubmodule):
 
         if graph_walk == "talker_prefill":
             # The Thinker's walk, or one chunk of it when its prefill is chunked
-            selected_hidden = inputs["thinker_states"][0].to(device)
+            selected_hidden = inputs["thinker_states"][0].to(device, self._compute_dtype)
             multimodal_mask = inputs["thinker_mask"][0]
             input_embeds = self._get_talker_embeds(
                 selected_hidden=selected_hidden,
@@ -1392,10 +1391,9 @@ class TalkerSubmodule(ARNodeSubmodule):
             seq_len = input_embeds.shape[0]
 
         if graph_walk == "talker_last_prefill":
-            rid = fwd_info.rid_handle
             # Last-prefill is the assistant's first token, which is
             # text-only — Thinker postprocess pre-selected layer-0 for it.
-            last_hidden = inputs["thinker_states"][0].to(device)
+            last_hidden = inputs["thinker_states"][0].to(device, self._compute_dtype)
 
             input_embeds = self._get_last_prefill_codec_hidden(
                 fwd_info.step_metadata.get("voice", "Ethan")
@@ -1408,12 +1406,9 @@ class TalkerSubmodule(ARNodeSubmodule):
             # the Thinker's next token state (decode is always text), then
             # tts_eos for one step, then tts_pad.
             thinker_states = inputs.get("thinker_states", [])
-            rid = fwd_info.rid_handle
-            # Read, never set, here: a refused admit prepares the step again,
-            # and postprocess marks tts_eos fed once its step has run.
             if thinker_states:
                 text_raw = thinker_states[0]
-            elif not self.request_state(rid).get(TTS_EOS_FED, False):
+            elif not host(self.text, fwd_info.rid_handle, "main", 0)["eos_sent"]:
                 text_raw = self._tts_eos_raw
             else:
                 text_raw = self._tts_pad_raw
@@ -1436,22 +1431,17 @@ class TalkerSubmodule(ARNodeSubmodule):
         piecewise_leases: Mapping[str, SlotLease] | None = None,
         **kwargs,
     ) ->SubmoduleStep:
-        steps = {
-            TALKER_KV: KVStep(),
-            TALKER_ATTN: AttentionStep(causal=True),
-            TALKER_POS: PositionStep()
-        }
+        state: dict[str, ArrayStep | SampleStep] = {TALKER_KV: ArrayStep()}
         if graph_walk in ("talker_last_prefill", "talker_decode"):
-            steps.update(
-                **{
-                    TALKER_SAMPLER: SamplerStep(
-                        apply_penalty=True,
-                    ),
-                    CODE_PRED_SAMPLER: SamplerStep(
-                        apply_penalty=False
-                    )
-                }
-            )
+            state[TALKER_SAMPLER] = SampleStep()
+            state[CODE_PRED_SAMPLER] = SampleStep(apply_penalty=False)
+        # the rows that condition on tts_eos in this step, so `prepare_inputs` doesn't send it to them again
+        eos_rows = {
+            (rid, "main", 0): {"eos_sent": True} for rid, inp in zip(request_ids, inputs, strict=True)
+            if inp.tensor_inputs.get("text_raw") is self._tts_eos_raw
+        }
+        if eos_rows:
+            state[TALKER_TEXT] = ArrayStep(host=eos_rows)
         return SubmoduleStep(
             segments=[
                 Segment(
@@ -1460,7 +1450,7 @@ class TalkerSubmodule(ARNodeSubmodule):
                     span=inp.input_seq_len,
                 ) for rid, inp in zip(request_ids, inputs, strict=True)
             ],
-            steps=steps
+            state=state,
         )
 
     def preprocess(
@@ -1479,7 +1469,7 @@ class TalkerSubmodule(ARNodeSubmodule):
 
         extra_args = {}
         if graph_walk == "talker_decode":
-            dtype = self.model.text_projection.linear_fc1.weight.dtype
+            dtype = self._compute_dtype
             input_embeds = input_embeds.to(dtype)
             extra_args["text_raw"] = torch.cat(
                 [inp.tensor_inputs["text_raw"] for inp in inputs], dim=0,
@@ -1505,15 +1495,11 @@ class TalkerSubmodule(ARNodeSubmodule):
     def _forward_prefill(
         self, input_embeds: torch.Tensor,
     ):
-        self.model(
-            input_embeds=input_embeds, label="main",
-        )
+        self.model(input_embeds=input_embeds)
         return {}
 
     def _forward_decode_like(
-        self, request_ids: list[str],
-        talker_sampler: SamplerResource,
-        code_pred_sampler: SamplerResource,
+        self,
         is_batched_decode: bool,
         input_embeds: torch.Tensor,
         last_token_indices: torch.Tensor | None = None,
@@ -1531,9 +1517,7 @@ class TalkerSubmodule(ARNodeSubmodule):
         the batched-decode (``hidden`` is already ``(bs, hidden)``) and
         non-batched (``hidden[-1:, :]``) branches.
         """
-        hidden = self.model(
-            input_embeds=input_embeds, label="main",
-        )
+        hidden = self.model(input_embeds=input_embeds)
         if last_token_indices is not None:
             last_hidden = hidden.index_select(0, last_token_indices)
         elif not is_batched_decode:
@@ -1545,15 +1529,13 @@ class TalkerSubmodule(ARNodeSubmodule):
         # Apply the repetition penalty to the Talker's layer-0 codes (the code
         # predictor depth loop below samples through its own aux config and
         # stays penalty-free). The penalty is baked into the captured graph.
-        layer0_codes = talker_sampler.sample(
-            request_ids, logits
-        )
+        layer0_codes = sample(self.sampler, logits)
 
         # Groups 1..15 sample from the "code_predictor" aux sampler's static
         # buffers, so per-request values survive graph replay.
         all_codes, codec_emb_sum = self.code_predictor.depth_loop(
             last_hidden, layer0_codes, self.talker_code_emb(layer0_codes),
-            lambda cp_logits: code_pred_sampler.sample(request_ids, cp_logits),
+            lambda cp_logits: sample(self.cp_sampler, cp_logits),
         )
 
         return {
@@ -1575,9 +1557,6 @@ class TalkerSubmodule(ARNodeSubmodule):
             )
         input_embeds = self._add_text_conditioning(input_embeds, kwargs.pop("text_raw", None))
         return self._forward_decode_like(
-            request_ids=engine_inputs.request_ids,
-            talker_sampler=engine_inputs.resources[TALKER_SAMPLER],
-            code_pred_sampler=engine_inputs.resources[CODE_PRED_SAMPLER],
             input_embeds=input_embeds,
             is_batched_decode=(graph_walk == "talker_decode"),
             **kwargs
@@ -1610,10 +1589,7 @@ class TalkerSubmodule(ARNodeSubmodule):
         )
 
         if graph_walk == "talker_prefill":
-            hidden = self.model(
-                input_embeds=input_embeds,
-                label="main",
-            )
+            hidden = self.model(input_embeds=input_embeds)
             return {
                 "__batched_talker_prefill_hidden__": hidden,
             }
@@ -1627,9 +1603,6 @@ class TalkerSubmodule(ARNodeSubmodule):
             )
 
         fwd_out = self._forward_decode_like(
-            request_ids=engine_inputs.request_ids,
-            talker_sampler=engine_inputs.resources[TALKER_SAMPLER],
-            code_pred_sampler=engine_inputs.resources[CODE_PRED_SAMPLER],
             is_batched_decode=True,
             last_token_indices=last_token_indices,
             input_embeds=input_embeds,
@@ -1653,11 +1626,8 @@ class TalkerSubmodule(ARNodeSubmodule):
         self, request_id: str,
         request_info: CurrentForwardPassInfo,
         outputs: dict[str, list[torch.Tensor]],
-        inputs: NodeInputs | None = None,
         **kwargs
     ):
-        if inputs is not None and inputs.tensor_inputs.get("text_raw") is self._tts_eos_raw:
-            self.request_state(request_id).add(TTS_EOS_FED, True)
         if "new_token" not in outputs:
             return
         # Rename new_token → layer0_codes for downstream graph routing.
@@ -1700,18 +1670,19 @@ class TalkerSubmodule(ARNodeSubmodule):
     def get_accelerator_graph_configs(
         self, device: torch.device, tp_world_size: int = 1,
     ) -> list[AcceleratorGraphConfig]:
+        dtype = self._compute_dtype
         return [
             BatchedAcceleratorGraphConfig(
                 capture_graph_walk="talker_decode",
                 single_request_inputs=ARNodeInputs(
                     input_embeds=torch.zeros(
                         (1, self.config.talker_hidden_size),
-                        device=device, dtype=torch.bfloat16
+                        device=device, dtype=dtype
                     ),
                     input_seq_len=1,
                     tensor_inputs={"text_raw": torch.zeros(
                         (1, self.config.thinker_hidden_size),
-                        device=device, dtype=torch.bfloat16,
+                        device=device, dtype=dtype,
                     )},
                 ),
                 capture_batch_sizes=[1, 2, 4, 8, 16, 32],
@@ -1723,7 +1694,7 @@ class TalkerSubmodule(ARNodeSubmodule):
                 make_node_input=lambda n: ARNodeInputs(
                     input_embeds=torch.zeros(
                         (n, self.config.talker_hidden_size),
-                        device=device, dtype=torch.bfloat16
+                        device=device, dtype=dtype
                     ),
                     input_seq_len=n,
                 ),
@@ -1736,7 +1707,7 @@ class TalkerSubmodule(ARNodeSubmodule):
                 single_request_inputs=ARNodeInputs(
                     input_embeds=torch.zeros(
                         (self.TALKER_LAST_PREFILL_TOKENS_PER_REQ, self.config.talker_hidden_size),
-                        device=device, dtype=torch.bfloat16
+                        device=device, dtype=dtype
                     ),
                     input_seq_len=self.TALKER_LAST_PREFILL_TOKENS_PER_REQ,
                 ),
@@ -1759,10 +1730,9 @@ class Code2WavSubmodule(NodeSubmodule):
     vocoder, trims overlap context, and returns the PCM audio chunk.
     """
 
-    # Runs in the checkpoint's bf16 without autocast. ``consolidate()``
-    # compiles the forward itself, so the engine must not compile it again.
+    # ``consolidate()`` compiles the forward itself, so the engine must not
+    # compile it again.
     disable_torch_compile = True
-    disable_autocast = True
 
     def __init__(self, code2wav_model: Qwen3OmniMoeCode2Wav, config: Qwen3OmniModelConfig):
         super().__init__()

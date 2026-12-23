@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Callable, Mapping
+from typing import NamedTuple
 
 import torch
 
@@ -24,7 +25,7 @@ _HOST_SPANS_PURPOSE = tuple(f"output_spans{slot}" for slot in range(_HOST_ROWS_R
 
 def _host_column(host_rows: HostRows | None, name: str) -> torch.Tensor | None:
     """Host buffer ``name``'s first value per row, a view; None without one."""
-    buf = None if host_rows is None else host_rows.buffers.get(name)
+    buf = None if host_rows is None else host_rows.get(name)
     if not torch.is_tensor(buf) or buf.dim() == 0 or buf.numel() == 0:
         return None
     return buf.reshape(buf.shape[0], -1)[:, 0]
@@ -36,16 +37,17 @@ class _LazyPerRid(Mapping):
     and the inline emit read the rows directly, so in the common decode step
     nobody does, and the per-request dicts are never built."""
 
-    __slots__ = ("_host", "_request_ids", "_built")
+    __slots__ = ("_host", "_request_ids", "_spans", "_built")
 
-    def __init__(self, host: dict, request_ids: list[int]):
+    def __init__(self, host: dict, request_ids: list[int], spans: _HostSpans | None = None):
         self._host = host
         self._request_ids = request_ids
+        self._spans = spans
         self._built: dict | None = None
 
     def _dict(self) -> dict:
         if self._built is None:
-            self._built = rows_to_per_rid(self._host, self._request_ids)
+            self._built = rows_to_per_rid(self._host, self._request_ids, self._spans)
         return self._built
 
     def __getitem__(self, key):
@@ -145,11 +147,60 @@ class _LazyHostRow(Mapping):
         return len(self._row)
 
 
+class _HostSpans(NamedTuple):
+    """A step's output spans on the host and the request of each of their rows."""
+
+    spans: dict[str, torch.Tensor]
+    request_ids: tuple
+
+    @classmethod
+    def of(cls, outputs: BatchedModelOutput) -> _HostSpans | None:
+        spans = outputs.host_spans or outputs.output_spans
+        return cls(spans, outputs.span_request_ids) if spans else None
+
+    def cut(self, per_rid: Mapping[int, Mapping[str, list[torch.Tensor]]]) -> tuple[dict[int, list[str]], bool]:
+        """Cut each request's tensors of a spanned name in ``per_rid`` to its
+        row's span along the last dim, the one cut of both the outputs the
+        store sends (``crop_to_spans``) and the stop check's rows
+        (``rows_to_per_rid``). Each cut is a view that replaces the tensor
+        in its list. Returns rid -> the names whose span is empty, and
+        whether any tensor was cut."""
+        empty: dict[int, list[str]] = {}
+        cut = False
+        for name, span in self.spans.items():
+            # columns, not a [start, end] list per row
+            starts, ends = span.t().tolist()
+            for rid, start, end in zip(self.request_ids, starts, ends, strict=True):
+                row = per_rid.get(rid)
+                tensors = row.get(name) if row is not None else None
+                if not tensors:
+                    continue
+                if end <= start:
+                    empty.setdefault(rid, []).append(name)
+                for i, tensor in enumerate(tensors):
+                    if start > 0 or end < tensor.shape[-1]:
+                        tensors[i] = tensor[..., max(start, 0):max(end, 0)]
+                        cut = True
+        return empty, cut
+
+
+def _host_rows(outputs: BatchedModelOutput, request_ids, host: dict) -> HostRows:
+    """The batched view of the stop check's host rows, which names the
+    buffers a span cuts (``HostRows.spanned``): their rows are cut in the
+    per-request view (``rows_to_per_rid``), and a batched reader takes them
+    from there."""
+    spanned = frozenset(outputs.output_spans or ()).intersection(host)
+    return HostRows(tuple(request_ids), host, spanned)
+
+
 def rows_to_per_rid(
-    host: dict, request_ids: list[int],
+    host: dict, request_ids: list[int], spans: _HostSpans | None = None,
 ) -> dict[int, NameToTensorList]:
     """Slice row-addressed buffers into the per-rid form ``check_stop``
-    reads: row i goes to ``request_ids[i]``."""
+    reads: row i goes to ``request_ids[i]``. A buffer named like a spanned
+    output is cut to each row's span, as ``crop_to_spans`` cuts the output:
+    the stop check reads what the store sends, and a host transport sends
+    this copy of it."""
     # One ``split`` per buffer makes every row view in a single call.
     rows = {
         name: buf.split(1)
@@ -161,6 +212,8 @@ def rows_to_per_rid(
         out[rid] = {
             name: [views[i]] for name, views in rows.items() if i < len(views)
         }
+    if spans is not None:
+        spans.cut(out)
     return out
 
 
@@ -176,24 +229,7 @@ def crop_to_spans(outputs: "BatchedModelOutput") -> dict[int, list[str]]:
     Returns rid -> the outputs whose span is empty, which the caller leaves
     out of the store as it does a withheld output.
     """
-    spans = outputs.host_spans or outputs.output_spans
-    per_rid = outputs.per_rid_outputs
-    cut = False
-    empty: dict[int, list[str]] = {}
-    for name, span in spans.items():
-        # columns, not a [start, end] list per row
-        starts, ends = span.t().tolist()
-        for rid, start, end in zip(outputs.span_request_ids, starts, ends, strict=True):
-            row = per_rid.get(rid)
-            tensors = row.get(name) if row is not None else None
-            if not tensors:
-                continue
-            if end <= start:
-                empty.setdefault(rid, []).append(name)
-            for i, tensor in enumerate(tensors):
-                if start > 0 or end < tensor.shape[-1]:
-                    tensors[i] = tensor[..., max(start, 0):max(end, 0)]
-                    cut = True
+    empty, cut = _HostSpans.of(outputs).cut(outputs.per_rid_outputs)
     if cut:
         # the views no longer describe the stored rows
         outputs.row_views = None
@@ -232,9 +268,8 @@ class HostCopies:
             return
         slot = self._host_rows_slot = (self._host_rows_slot + 1) % _HOST_ROWS_RING
         if rows:
-            outputs.host_rows = HostRows(
-                tuple(outputs.row_request_ids),
-                self._copy_to_pinned(buffers, f"host_rows{slot}"),
+            outputs.host_rows = _host_rows(
+                outputs, outputs.row_request_ids, self._copy_to_pinned(buffers, f"host_rows{slot}"),
             )
         if outputs.output_spans:
             outputs.host_spans = self._copy_to_pinned(
@@ -354,7 +389,7 @@ class HostCopies:
         if landed is not None and completion_event is not None:
             # staged by the gpu thread behind the step; the caller has waited
             # on the completion event, so the rows are here
-            return _LazyPerRid(landed.buffers, list(landed.request_ids)), landed
+            return _LazyPerRid(landed.buffers, list(landed.request_ids), _HostSpans.of(outputs)), landed
         if (
             completion_event is None
             or not self.device_capability.is_available
@@ -363,8 +398,8 @@ class HostCopies:
                 # host tensors already (a CPU device): only the re-keying
                 host = outputs.check_stop_buffers
                 return (
-                    rows_to_per_rid(host, row_rids),
-                    HostRows(tuple(row_rids), host),
+                    rows_to_per_rid(host, row_rids, _HostSpans.of(outputs)),
+                    _host_rows(outputs, row_rids, host),
                 )
             return source, None
         if not source:
@@ -378,8 +413,8 @@ class HostCopies:
         if outputs.check_stop_buffers is not None and row_rids is not None:
             host = self._d2h_batched(outputs.check_stop_buffers, side)
             return (
-                _LazyPerRid(host, row_rids),
-                HostRows(tuple(row_rids), host),
+                _LazyPerRid(host, row_rids, _HostSpans.of(outputs)),
+                _host_rows(outputs, row_rids, host),
             )
 
         # Shared by every name copied this step, so two names never land in

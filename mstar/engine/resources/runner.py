@@ -13,7 +13,13 @@ from dataclasses import replace
 from typing import Any
 
 from mstar.engine.resources.admission import Admission, Refusal
-from mstar.engine.resources.base import CachedLease, CachedPrefix, CGSlotSpec, PublishedInfo, Resource
+from mstar.engine.resources.base import (
+    CachedLease,
+    CachedPrefix,
+    CGSlotSpec,
+    PublishedInfo,
+    Resource,
+)
 from mstar.engine.resources.spec import NodeResourceSpec, ResourceReqConfig
 from mstar.engine.resources.step import (
     FULL_ADMIT_NOT_READY,
@@ -152,7 +158,9 @@ class StepRunner:
         The smallest answer wins, because a step is one span: a resource that
         holds less than another has to be caught up by the tokens that run.
         A resource with no opinion is not an answer of zero. A resource that
-        holds only some lengths then caps the agreed prefix.
+        holds only some lengths then caps the agreed prefix, and the caps are
+        asked again until none lowers it, since a later cap can leave less
+        than an earlier one kept.
         """
         agreed = None
         for key in self._sweep(self._node_order, self._order, node_name):
@@ -161,10 +169,15 @@ class StepRunner:
             )
             if answer is not None and (agreed is None or answer.tokens < agreed.tokens):
                 agreed = answer
-        if agreed is not None:
-            for key in self._sweep(self._node_cap_order, self._cap_order, node_name):
+        if agreed is None:
+            return None
+        caps = self._sweep(self._node_cap_order, self._cap_order, node_name)
+        while True:
+            tokens = agreed.tokens
+            for key in caps:
                 agreed = self._resources[key].cap_cached_prefix(rid, node_name, graph_walk, agreed)
-        return agreed
+            if agreed.tokens == tokens:
+                return agreed
 
     def apply_cached_prefix(
         self, rid: str, node_name: str, graph_walk: str,
@@ -187,7 +200,8 @@ class StepRunner:
         return leases
 
     def adopt_cached_prefix(
-        self, rid: str, node_name: str, graph_walk: str, leases: dict[str, CachedLease], caught_up: bool,
+        self, rid: str, node_name: str, graph_walk: str, leases: dict[str, CachedLease],
+        caught_up: bool,
     ) -> bool:
         ready = True
         for key, lease in leases.items():
@@ -463,6 +477,9 @@ class StepRunner:
     def newer_than(self, rid: str) -> list[str] | None:
         return self._admission.newer_than(rid)
 
+    def older_than(self, rid: str) -> list[str]:
+        return self._admission.older_than(rid)
+
     def refusals(self) -> list[Refusal]:
         return self._admission.refusals()
 
@@ -533,6 +550,26 @@ class StepRunner:
         for key in self._order:
             self._resources[key].clear_preplan()
 
+    def _settle_repeats(self, step: SubmoduleStep) -> None:
+        """Narrow the step's replays to what its resources allow, before any
+        of them reserves for it. Every resource the step declares answers.
+        Called only for a step that asks for more than one."""
+        ctx = step.ctx
+        if ctx.resident is None:
+            ctx.repeats = 1
+            return
+        ctx.repeats = max(1, min(
+            ctx.repeats, *(self._resources[key].max_repeats(step.get(key), ctx) for key in self._keys_for(step)),
+        ))
+
+    def repeat_refusal(self, step: SubmoduleStep) -> str | None:
+        """Why no step like ``step`` can ever repeat, or None: its resources
+        answer on the template step, with the walk's captures done."""
+        for key in self._keys_for(step):
+            if self._resources[key].max_repeats(step.get(key), step.ctx) <= 1:
+                return f"resource {key!r} ({type(self._resources[key]).__name__}) allows one iteration a step"
+        return None
+
     def admit(self, step: SubmoduleStep) -> FullAdmitOutcome:
         """Reserve capacity for step. A refused admit gives back everything
         the step reserved, and drops its stage, whose plan addresses what it
@@ -551,6 +588,8 @@ class StepRunner:
             ready = pre[1]
             # this admit owns the stage's reservations now, so a refusal below unwinds them once
             self._pre_admitted = None
+        elif step.ctx.repeats != 1:
+            self._settle_repeats(step)
         admitted: list[str] = []
         for key in self._keys_for(step):
             if key in covered:
@@ -625,6 +664,8 @@ class StepRunner:
 
         Unwound on refusal exactly as ``admit`` is.
         """
+        if step.ctx.repeats != 1:
+            self._settle_repeats(step)
         ready = True
         admitted: list[str] = []
         for key in self._preplan_keys_for(step):

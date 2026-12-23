@@ -17,26 +17,9 @@ def _default_configs() -> dict[str, str]:
     return DEFAULT_CONFIGS
 
 
-def _expand_braces(name: str) -> list[str]:
-    """``qwen3_5_{0.8,2}b`` -> ``qwen3_5_0.8b``, ``qwen3_5_2b``."""
-    m = re.search(r"\{([^}]*)\}", name)
-    if not m:
-        return [name]
-    return [
-        expanded
-        for alt in m.group(1).split(",")
-        for expanded in _expand_braces(name[: m.start()] + alt + name[m.end():])
-    ]
-
-
 def _documented_models() -> set[str]:
-    """Every name in the first cell of a docs/models.rst table row; a row may
-    list several (``a`` / ``b``) or a brace pattern."""
-    names = set()
-    for cell in re.findall(r"^\s*\* - (.*)$", (ROOT / "docs/models.rst").read_text(), re.M):
-        for name in re.findall(r"``([^`]+)``", cell):
-            names.update(_expand_braces(name))
-    return names
+    catalog = (ROOT / "docs/mintlify/models.mdx").read_text()
+    return set(re.findall(r"^\|\s*`([^`]+)`\s*\|", catalog, re.M))
 
 
 def test_registry_entries_resolve_on_disk():
@@ -62,7 +45,7 @@ def test_every_model_has_a_cli_default_config():
 
 def test_every_model_is_documented():
     missing = sorted(set(MODEL_REGISTRY) - _documented_models())
-    assert not missing, f"add a row to docs/models.rst: {missing}"
+    assert not missing, f"add a row to docs/mintlify/models.mdx: {missing}"
 
 
 def test_hf_models_are_registered():

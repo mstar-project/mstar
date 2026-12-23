@@ -618,12 +618,9 @@ class ShmKVTransferEngine(KVTransferEngine):
                 weights_only=True,
             )
             for layer, packed_page, local_page, token_start, token_end in chunk_copies:
-                if self._kv_cache.layout == KVLayout.MLA:
-                    # one latent row per token: [layers, pages, page_size, latent]
-                    source = packed[layer, packed_page, token_start:token_end]
-                else:
-                    source = packed[layer, packed_page, :, token_start:token_end]
-                source = source.to(self._kv_cache.device)
+                source = self._kv_cache.chunk_view(
+                    layer, packed_page, token_start, token_end, tensor=packed,
+                ).to(self._kv_cache.device)
                 destination = self._kv_cache.chunk_view(
                     layer_idx=layer,
                     page_idx=local_page,
@@ -788,6 +785,8 @@ class KVTransferManager:
 
         self._page_size = kv_cache.page_size
         self._num_layers = kv_cache.num_layers
+        # the engines read the KV tensor's pages alone (``PagedKVConfig.aux_planes`` stay behind)
+        self._aux_planes = sorted(kv_cache.aux)
 
         if isinstance(
             transfer_engine_info.transfer_engine, MooncakeTransferEngine
@@ -839,6 +838,10 @@ class KVTransferManager:
     ) -> Future | None:
         if start_len >= end_len:
             return
+        if self._aux_planes:
+            raise NotImplementedError(
+                f"a KV retrieve moves the KV tensor's pages alone, not their aux planes "
+                f"{self._aux_planes}")
 
         first_page = start_len // self._page_size
         last_page = (end_len - 1) // self._page_size

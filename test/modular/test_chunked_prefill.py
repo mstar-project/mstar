@@ -490,6 +490,15 @@ def test_a_row_its_model_will_not_cut_is_measured_whole():
     assert (info.seq_len, info.cached_prefix) == (10, 0)
 
 
+def test_the_next_steps_length_leaves_out_its_cached_prefix():
+    engine = _keyed_engine(_KeyedPrompt(10), matched=4)
+    engine._submodules["LLM"].resources = {
+        name: SimpleNamespace(next_step_len=lambda *_, n=n: n) for name, n in (("kv", 10), ("rope", None))
+    }
+
+    assert engine.next_step_len("LLM", "prefill", None, 0) == 6
+
+
 def test_the_first_chunk_applies_the_prefix_it_starts_past():
     engine = _keyed_engine(_KeyedPrompt(10), matched=4)
 
@@ -850,7 +859,7 @@ def _captured_buckets(submodule, walk, ladders, engine, bs=1) -> list[int]:
     runner = AcceleratorGraphRunner(
         submodule_name="LLM", submodule=submodule, resources={}, step_runner=None,
         device=torch.device("cpu"), autocast_dtype=None,
-        joint_comm_group=SimpleNamespace(world_size=1), num_slots=1,
+        joint_comm_group=SimpleNamespace(world_size=1), num_slots=1, head_shards=1,
         token_ladders=ladders, step_tokens=functools.partial(engine._chunking.max_step_tokens, "LLM"),
     )
     return sorted({
@@ -944,20 +953,25 @@ def test_a_walk_with_no_token_ladder_to_set_is_refused():
 
 
 def test_a_walk_a_node_captures_nothing_for_at_runtime_is_skipped(caplog):
-    """GLM-5.2 captures nothing under ``dsa_long_context``, and serves eagerly
-    whatever the ladder."""
+    """GLM-5.2 captures nothing on the reference fp8 MoE dispatch, and serves eagerly
+    whatever the ladder, with a warning and no error."""
     import logging
 
     from mstar.model.glm52.config import Glm52ModelConfig
     from mstar.model.glm52.submodules import Glm52LLMSubmodule
+    from mstar.utils.fp8_block import Fp8BlockQuantConfig
 
     language_model = torch.nn.Module()
     language_model.lm_head = torch.nn.Identity()
-    glm = Glm52LLMSubmodule(language_model, Glm52ModelConfig(dsa_long_context=True, mla_absorb=True))
+    # fp8-resident experts with no fused kernel resolved: the reference dispatch, which can't capture
+    glm = Glm52LLMSubmodule(language_model, Glm52ModelConfig(
+        mla_absorb=True, quantization_config=Fp8BlockQuantConfig(weight_block_size=(128, 128)),
+        moe_fp8_resident=True))
     engine = _budgeted_engine()
     with caplog.at_level(logging.WARNING):
         assert _captured_buckets(glm, "prefill", {"prefill": [64]}, engine) == []
     assert any(r.levelno == logging.WARNING for r in caplog.records)
+    assert not any(r.levelno >= logging.ERROR for r in caplog.records)
 
 
 def _graph_model():
@@ -1042,23 +1056,32 @@ def _tower_with_ladder(tower: str, ladder: list[int], walk: str | None = None):
     config's ``ladder`` (or, with ``walk``, the ladder named for that walk instead)
     and its attention resource sized from the class's own top bucket, as the models
     declare it: the node and its region's runner."""
+    from mstar.engine.state import Array, Attend, Block, KVEntry, Read
+    from mstar.engine.state.adapters import StateSetup, _resolve, build_handle
     from mstar.model.components.aut_encoder import AuTEncoderConfig
     from mstar.model.components.aut_submodule import AuTEncoderSubmodule
     from mstar.model.components.block_loop_encoder import VISION_BLOCK_LOOP, PackedBlockLoopEncoder
-    from mstar.model.keys import VISION_ATTN
+    from mstar.model.keys import VISION_ATTN, VISION_TOKENS
     from mstar.testing_utils.engine import make_engine, make_mgmt
+
+    def bind(node, name: str, read: str, ragged: SimpleNamespace) -> None:
+        tokens = Array(name, nodes={"node"}, layers=frozenset({0}), max_len=0, entry=KVEntry(heads=1, head_dim=4),
+                       reads={read: Read(mask=Block(), op=Attend(q_heads=1))})
+        node.bind_node_state({name: build_handle(tokens, {read: ragged}, _resolve([tokens], StateSetup()))})
 
     if tower == "vision":
         tower_class = type("Tower", (PackedBlockLoopEncoder,), {"prepare_inputs": None})
         node = tower_class(torch.nn.Module(), SimpleNamespace(hidden_size=8, head_dim=4), "out")
-        node.node_resources = {VISION_ATTN: SimpleNamespace(max_segments_per_step=8)}
+        bind(node, VISION_TOKENS, VISION_ATTN, SimpleNamespace(max_segments_per_step=8, run=lambda q, k, v, label: q))
         label = VISION_BLOCK_LOOP
     else:
         config = AuTEncoderConfig()
         node = type("Encoder", (AuTEncoderSubmodule,), {"prepare_inputs": None})(
-            SimpleNamespace(config=config), "audio_attn")
-        node.node_resources = {"audio_attn": SimpleNamespace(
-            max_segments_per_request=AuTEncoderSubmodule.max_windows_per_replay(config))}
+            SimpleNamespace(config=config), "audio_tokens")
+        # the ragged resource as the node's lease check sees it: its windows per row
+        bind(node, "audio_tokens", "audio_attn", SimpleNamespace(
+            max_segments_per_request=AuTEncoderSubmodule.max_windows_per_replay(config), run=lambda q, k, v, label: q,
+        ))
         label = "aut_encode"
     named = {"token_ladders": {walk: ladder}} if walk else {"region_ladders": {label: ladder}}
     mgmt = make_mgmt(node, joint_comm_group=SimpleNamespace(world_size=1), **named)
@@ -1077,7 +1100,7 @@ def test_an_audio_clip_past_the_window_ceiling_runs_eagerly_however_long_the_lad
     with more than a replay's plan holds takes no lease, so its stack runs eagerly
     rather than overflowing the plan."""
     node, runner = _tower_with_ladder("audio", [64, 16384])
-    windows = node.node_resources["audio_attn"].max_segments_per_request
+    windows = node.max_segments_per_request()
     rows = [SimpleNamespace(input_seq_len=104 * n) for n in (windows, windows + 1)]
     assert runner.can_lease(rows[:1], ["a"])
     assert not runner.can_lease(rows[1:], ["b"])

@@ -24,8 +24,14 @@ from mstar.engine.resources.kv import manager as manager_mod
 from mstar.engine.resources.kv.config import KVSpec, PagedKVConfig, opening_prefix_caches
 from mstar.engine.resources.kv.keys import chain
 from mstar.engine.resources.kv.manager import KVManager
-from mstar.engine.resources.linear_attn.config import LinearAttnConfig, LinearAttnSpec, LinearAttnVariant
+from mstar.engine.resources.linear_attn.config import (
+    LinearAttnBackend,
+    LinearAttnConfig,
+    LinearAttnSpec,
+    LinearAttnVariant,
+)
 from mstar.engine.resources.linear_attn.gdn import GDNManager
+from mstar.engine.resources.linear_attn.gdn_kernels import FlashInferGDNKernels
 from mstar.engine.resources.recurrent.config import (
     DeltaNetGeometry,
     RecurrentBlockConfig,
@@ -68,14 +74,20 @@ class _StubChains:
     def chain_keys(self, rid, label, pages):
         return self.keys.get(rid, [])[:pages]
 
+    def keyed_walks(self, label):
+        return frozenset({WALK})
+
     def bind_snapshots(self, pool):
         del pool
 
 
-def _build(config: RecurrentStateConfig, world_size: int = 1, prefix_cache: bool = True) -> RecurrentStatePool:
+def _build(
+    config: RecurrentStateConfig, world_size: int = 1, prefix_cache: bool = True, prefix_cache_tp: bool = True,
+) -> RecurrentStatePool:
     """The pool as the engine builds it, over a KV cache whose `prefix_cache` is ``prefix_cache``."""
     kv = _specs(0)["kv"]
     kv.config.prefix_cache = prefix_cache
+    kv.config.prefix_cache_tp = prefix_cache_tp
     tp = CommGroup(my_global_rank=0, my_group_rank=0, group_members=list(range(world_size)))
     group = JointGroups(tp_group=tp, sp_group=CommGroup.trivial(), instance=tp) if world_size > 1 else None
     spec = RecurrentStateSpec(resource_key="state", nodes=set(kv.nodes), config=config)
@@ -86,12 +98,14 @@ def _build(config: RecurrentStateConfig, world_size: int = 1, prefix_cache: bool
     ))
 
 
-def _pool(prefix_slots: int = 2, world_size: int = 1, prefix_cache: bool = True) -> RecurrentStatePool:
+def _pool(
+    prefix_slots: int = 2, world_size: int = 1, prefix_cache: bool = True, prefix_cache_tp: bool = True,
+) -> RecurrentStatePool:
     config = RecurrentStateConfig(
         num_layers=2, blocks={"state": RecurrentBlockConfig(shape=(3,), dtype=torch.float32)},
         max_slots=4, prefix_slots=prefix_slots, kv_cache="kv",
     )
-    pool = _build(config, world_size, prefix_cache)
+    pool = _build(config, world_size, prefix_cache, prefix_cache_tp)
     pool.bind_kv(_StubChains())
     return pool
 
@@ -196,12 +210,46 @@ def test_a_full_set_evicts_the_oldest_snapshot_nothing_holds():
 
 
 
-@pytest.mark.parametrize("closed", [{"world_size": 2}, {"prefix_cache": False}, {"prefix_slots": 0}])
+@pytest.mark.parametrize("closed", [
+    {"world_size": 2, "prefix_cache_tp": False}, {"prefix_cache": False}, {"prefix_slots": 0},
+])
 def test_snapshots_stay_off_and_unallocated_where_the_cache_cant_open(closed):
     pool = _pool(**closed)
     assert pool._kv is None, "a pool that can't restore keys snapshots"
     assert pool.block("state", 0).shape[0] == pool.config.max_slots, "allocated snapshot slots nothing can use"
     assert _pool()._kv is not None
+
+
+def test_snapshots_open_above_one_rank_where_rank_0_decides_the_hits():
+    pool = _pool(world_size=2)
+    assert pool._kv is not None, "prefix_cache_tp leases each hit's snapshot from rank 0"
+    assert pool.block("state", 0).shape[0] == pool.config.max_slots + 2
+
+
+@pytest.mark.parametrize("placed", [False, True], ids=["unplaced", "placed"])
+def test_a_pool_keeps_its_snapshots_beside_a_kv_pool_placed_over_its_ranks(placed, monkeypatch):
+    """Placing the KV cache's positions over the ranks doesn't split a step, and here, over TP ranks alone, none
+    splits. Only a node whose steps split refuses snapshots, at startup (`LinearAttnSpec.split_step_refusals`), so
+    the pool keys its snapshots by a placed cache as by any other."""
+    monkeypatch.setattr(manager_mod, "KVTransferManager", _StubTransfer)
+    tp = CommGroup(my_global_rank=0, my_group_rank=0, group_members=[0, 1])
+    cfg = PagedKVConfig(
+        num_layers=1, num_kv_heads=1, head_dim=8, max_seq_len=4 * PAGE, num_qo_heads=2, max_num_pages=8,
+        page_size=PAGE, prefix_cache_tp=True, context_parallel=placed,
+    )
+    # what `KVManager.build` does first: TP placement shards heads over the TP ranks
+    cfg.shard(2)
+    kv = KVManager(
+        cfg=cfg, name="kv", joint_comm_group=JointGroups(tp_group=tp, sp_group=CommGroup.trivial(), instance=tp),
+        transfer_engine_info=None, device=torch.device("cpu"), dtype=torch.float32,
+    )
+    assert (kv.placement is not None) == placed
+    pool = _build(RecurrentStateConfig(
+        num_layers=2, blocks={"state": RecurrentBlockConfig(shape=(3,), dtype=torch.float32)},
+        max_slots=4, prefix_slots=2, kv_cache="kv",
+    ), world_size=2)
+    pool.bind_kv(kv)
+    assert pool._kv is kv and kv._snapshots == [pool], "the pool keys no snapshots by a placed cache"
 
 
 def test_a_pool_keeps_snapshot_slots_only_for_a_cache_the_engine_opens():
@@ -332,14 +380,17 @@ def _specs(prefix_slots: int) -> dict[str, NodeResourceSpec]:
         max_slots=4, prefix_slots=prefix_slots, kv_cache="kv",
     )
     return {
-        # prefix_cache_tp, so above one rank only the pool keeps the cache shut
+        # prefix_cache_tp, so the cache and its snapshots open above one rank too
         "kv": KVSpec(resource_key="kv", nodes={"LLM"}, config=PagedKVConfig(
             num_layers=1, num_kv_heads=1, head_dim=8, max_seq_len=64, max_num_pages=8,
             page_size=PAGE, prefix_cache_salt="a salt", prefix_cache_tp=True,
         )),
         "state": RecurrentStateSpec(resource_key="state", nodes={"LLM"}, config=state),
+        # FlashInfer's kernels keep the state checkpoints these cases open caches over.
+        # Under AUTO an AMD GPU picks AITER's, which refuse them, so the node stays shut
+        # (test_the_engine_keeps_a_node_shut_over_a_resource_that_refuses_to_restore).
         "gdn": LinearAttnSpec(resource_key="gdn", nodes={"LLM"}, config=LinearAttnConfig(
-            recurrent_state="state", variant=LinearAttnVariant.GDN,
+            recurrent_state="state", variant=LinearAttnVariant.GDN, backend=LinearAttnBackend.FLASHINFER,
         )),
     }
 
@@ -361,17 +412,17 @@ def _open(monkeypatch, prefix_slots: int = 2, world_size: int = 1) -> Engine:
     return engine
 
 
-def test_a_node_whose_pool_keeps_snapshots_opens_its_caches(monkeypatch):
-    engine = _open(monkeypatch)
+@pytest.mark.parametrize("world_size", [1, 2])
+def test_a_node_whose_pool_keeps_snapshots_opens_its_caches(monkeypatch, world_size):
+    engine = _open(monkeypatch, world_size=world_size)
     assert engine._resources["kv"]._index is not None
     assert engine._resources["state"]._kv is engine._resources["kv"]
     assert WALK in engine._keyed_walks["LLM"]
 
 
-@pytest.mark.parametrize("prefix_slots, world_size", [(0, 1), (2, 2)])
-def test_a_node_whose_pool_keeps_no_snapshots_opens_no_cache(monkeypatch, caplog, prefix_slots, world_size):
+def test_a_node_whose_pool_keeps_no_snapshots_opens_no_cache(monkeypatch, caplog):
     with caplog.at_level(logging.INFO):
-        engine = _open(monkeypatch, prefix_slots, world_size)
+        engine = _open(monkeypatch, prefix_slots=0)
     assert engine._resources["kv"]._index is None, "a KV hit would skip tokens the GDN state never saw"
     assert "LLM" not in engine._keyed_walks
     assert "state on LLM" in caplog.text
@@ -393,8 +444,9 @@ def _pool_specs(
             num_layers=1, blocks={"state": RecurrentBlockConfig(shape=(3,), dtype=torch.float32)},
             max_slots=4, prefix_slots=prefix_slots, kv_cache=kv_cache,
         )),
+        # pinned as in _specs: AUTO on an AMD GPU refuses the checkpoints
         LinearAttnSpec(resource_key=f"gdn{suffix}", nodes=nodes, config=LinearAttnConfig(
-            recurrent_state=f"state{suffix}", variant=LinearAttnVariant.GDN,
+            recurrent_state=f"state{suffix}", variant=LinearAttnVariant.GDN, backend=LinearAttnBackend.FLASHINFER,
         )),
     ]
 
@@ -412,7 +464,10 @@ _SHAPES = {
     "snapshots": ([_kv_spec("kv", {"LLM"}), *_pool_specs({"LLM"})], {"kv"}, {"LLM": 1}, {"kv", "state"}),
     "no_prefix_slots": ([_kv_spec("kv", {"LLM"}), *_pool_specs({"LLM"}, prefix_slots=0)], {"kv"}, {"LLM": 1}, set()),
     "two_ranks": (
-        [_kv_spec("kv", {"LLM"}, prefix_cache_tp=True), *_pool_specs({"LLM"})], {"kv"}, {"LLM": 2}, set(),
+        [_kv_spec("kv", {"LLM"}, prefix_cache_tp=True), *_pool_specs({"LLM"})], {"kv"}, {"LLM": 2}, {"kv", "state"},
+    ),
+    "two_ranks_without_prefix_cache_tp": (
+        [_kv_spec("kv", {"LLM"}), *_pool_specs({"LLM"})], {"kv"}, {"LLM": 2}, set(),
     ),
     "kv_not_opening": (
         [_kv_spec("kv", {"LLM"}, prefix_cache=False), *_pool_specs({"LLM"})], {"kv"}, {"LLM": 1}, set(),
@@ -482,17 +537,109 @@ def test_a_keyed_node_loads_with_a_recurrent_pool_and_the_resource_over_it():
     )
 
 
-@pytest.mark.parametrize("variant", [LinearAttnVariant.KDA, LinearAttnVariant.MAMBA2])
-def test_a_keyed_node_refuses_a_pool_whose_backend_writes_no_snapshots(variant):
+def _seed(prefill_rewrites: bool) -> RecurrentStateSpec:
+    """The pool the contract builds for a Value beside `_specs`'s, which nothing updates (MTP's draft seed): with
+    ``prefill_rewrites`` each prompt's last step writes it whole, so a hit restores nothing of it."""
+    from mstar.engine.state import Entry, TensorType, Value
+    from mstar.engine.state.adapters import build_specs
+
+    seed = Value("seed", nodes={"LLM"}, layers=frozenset({0}), prefill_rewrites=prefill_rewrites,
+                 entry=Entry(tensors={"token": TensorType((), dtype=torch.long)}))
+    (spec,) = build_specs([seed])
+    assert isinstance(spec, RecurrentStateSpec) and spec.config.prefill_rewrites == prefill_rewrites
+    return spec
+
+
+@pytest.mark.parametrize("prefill_rewrites", [True, False])
+def test_a_value_each_prompt_rewrites_keeps_no_cache_shut(prefill_rewrites):
+    """A pool without snapshots keeps every cache on its node shut and refuses a keyed node at load: a hit would skip
+    tokens its state saw. A Value that declares ``prefill_rewrites`` needs nothing restored, so the node's caches
+    open beside it and the node loads."""
+    specs = {**_specs(prefix_slots=2), "seed": _seed(prefill_rewrites)}
+    assert specs["seed"].restores_prefix is not prefill_rewrites
+    opened = opening_prefix_caches(specs.values(), {"LLM": 1}, checkpoint_named=False)
+    problems = list(_unskippable_resources(list(specs.values()), _Keyed()))
+    if prefill_rewrites:
+        assert opened == {"kv", "state"}
+        assert not problems
+    else:
+        assert opened == set(), "a hit would skip the steps that wrote the seed"
+        assert len(problems) == 1 and "'seed' cannot serve a request" in problems[0], problems
+
+
+@pytest.mark.parametrize("fields, cause", [
+    ({"max_len": 4, "rewritable": False}, "only a Value"),
+    ({"updates": "conv"}, "an update reads the version before it"),
+    ({"largest": {"n": 2}}, "a sized Value"),
+])
+def test_prefill_rewrites_is_refused_where_a_hit_would_need_the_skipped_steps(fields, cause):
+    from mstar.engine.state import Array, CausalConv, Entry, Size, TensorType
+
+    tensors = {"conv": TensorType((4, 3), dtype=torch.float32)}
+    if "largest" in fields:
+        tensors = {"conv": TensorType((Size("n"), 3), dtype=torch.float32)}
+    if "updates" in fields:
+        fields = {**fields, "updates": {"conv": CausalConv()}}
+    declared = {"max_len": 1, "rewritable": True, **fields}
+    with pytest.raises(ValueError, match=cause):
+        Array("seed", nodes={"LLM"}, layers=frozenset({0}), entry=Entry(tensors=tensors), prefill_rewrites=True,
+              **declared)
+
+
+def test_prefill_rewrites_value_refuses_mid_prefill_read():
+    """A prefill_rewrites Value is written by a prompt's last step, so a read on a row still mid-prefill
+    (in ``chunk_tokens_after``) is refused rather than reading stale or zeroed state."""
+    from mstar.engine.state import ArrayStep, Entry, TensorType, Value
+    from mstar.engine.state.adapters import build_specs, node_handles
+    from mstar.model.submodule_base import SubmoduleStep
+
+    seed = Value("seed", nodes={"LLM"}, layers=frozenset({0}), prefill_rewrites=True,
+                 entry=Entry(tensors={"token": TensorType((), dtype=torch.long)}))
+    (spec,) = build_specs([seed])
+    pool = RecurrentStatePool(torch.device("cpu"), spec.config, name="seed")
+    handle = node_handles(SimpleNamespace(declare_state=lambda: [seed]), "LLM", {"seed": pool})["seed"]
+
+    step = SubmoduleStep(segments=[Segment("r", "main", 2)], state={"seed": ArrayStep()})
+    step.set_ctx(StepContext(request_ids=("r",), graph_walk="prefill_text", slot=0, capture=False,
+                             chunk_tokens_after={"r": 4}))
+    handle.begin_step(step)
+    with pytest.raises(ValueError, match="mid-prefill"):
+        handle.read(0)
+    handle.end_step(step)
+
+    step2 = SubmoduleStep(segments=[Segment("r", "main", 1)], state={"seed": ArrayStep()})
+    step2.set_ctx(StepContext(request_ids=("r",), graph_walk="decode", slot=0, capture=False))
+    pool.ingest_request("r", None)
+    rstep = RecurrentStep(segments=(Segment("r", "main", 1),))
+    pool.admit(rstep, step2.ctx)
+    pool.plan(rstep, step2.ctx)
+    handle.begin_step(step2)
+    assert handle.read(0).fields["token"].shape == (1,)
+    handle.end_step(step2)
+
+
+def test_a_keyed_node_refuses_a_pool_whose_backend_writes_no_snapshots():
+    class _NoSnapshotsLinearAttnSpec(LinearAttnSpec):
+        @property
+        def writes_prefix_snapshots(self) -> bool:
+            return False
+
     specs = _specs(prefix_slots=2)
-    specs["gdn"] = LinearAttnSpec(resource_key="gdn", nodes={"LLM"}, config=LinearAttnConfig(
-        recurrent_state="state", variant=variant,
+    specs["gdn"] = _NoSnapshotsLinearAttnSpec(resource_key="gdn", nodes={"LLM"}, config=LinearAttnConfig(
+        recurrent_state="state", variant=LinearAttnVariant.MAMBA2,
     ))
     problems = list(_unskippable_resources(list(specs.values()), _Keyed()))
     assert problems and "'state' cannot serve a request" in problems[0], problems
 
+    mamba_specs = _specs(prefix_slots=2)
+    mamba_specs["gdn"] = LinearAttnSpec(resource_key="gdn", nodes={"LLM"}, config=LinearAttnConfig(
+        recurrent_state="state", variant=LinearAttnVariant.MAMBA2,
+    ))
+    assert list(_unskippable_resources(list(mamba_specs.values()), _Keyed())) == []
 
-@pytest.mark.parametrize("depends_on", [set(), {"kv"}])
+
+# an undeclared dependency is reported by `spec_dependency_problems`, and mustn't crash this check
+@pytest.mark.parametrize("depends_on", [set(), {"kv"}, {"undeclared"}])
 def test_a_keyed_node_still_refuses_a_resource_that_cant_skip_a_prefix(depends_on):
     class _Unskippable(NodeResourceSpec):
         @property
@@ -698,6 +845,43 @@ def test_a_decode_step_onto_a_page_boundary_saves_its_state():
     assert bool((pool._blocks["state"][:, decode.slot] == 3.0).all()), "the snapshot is not the state at 4"
 
 
+def test_a_decode_on_a_walk_the_kv_cache_doesnt_key_saves_no_snapshot():
+    """Above one rank, or under MTP, the KV cache keys no reply: a decode snapshot would never be
+    filed, and would only push a prompt's out of the pool."""
+    pool = _pool()
+    _reply(pool)
+    step = _step("a", 1)
+    ctx = StepContext(request_ids=("a",), graph_walk="decode", slot=0, capture=False)
+    assert pool.admit(step, ctx).ok
+    pool.plan(step, ctx)
+    pool.commit(step, ctx)
+    assert not pool._decode and len(pool._snap_free) == 2
+
+
+def test_a_step_that_repeats_snapshots_the_length_its_replays_reach():
+    """One host step stands for five decode iterations: the state it leaves covers
+    3 + 5 tokens, so its snapshot is the second page's, not the first's."""
+    pool = _pool()
+    _reply(pool)
+    step, ctx = _step("a", 1), _ctx("a")
+    ctx.repeats = 5
+    assert pool.admit(step, ctx).ok
+    pool.plan(step, ctx)
+    pool.commit(step, ctx)
+    decode = pool._decode[("a", "main")]
+    assert decode.tokens == 8 and decode.key == pool._kv.chain_key("a", "main", 2)
+
+
+def test_a_run_ends_on_the_next_page_boundary_while_snapshots_are_on():
+    """A replay can't stop to copy the state mid-run, so a run that crossed a
+    boundary would skip that page's snapshot."""
+    pool = _pool()
+    _reply(pool)
+    assert pool.max_repeats(_step("a", 1), _ctx("a")) == 1  # at 3 of a 4-token page
+    _decode(pool, "a", 1)
+    assert pool.max_repeats(_step("a", 1), _ctx("a")) == PAGE
+
+
 def test_a_decode_snapshot_is_filed_once_the_chain_keys_its_page():
     pool = _pool()
     _reply(pool)
@@ -795,6 +979,29 @@ def test_a_decode_never_evicts_the_snapshot_a_prompt_restored_in_the_same_step()
     assert pool._snap_meta.get(restored) == filed, "r's decode evicted b's restore"
 
 
+def test_a_commit_above_one_rank_takes_no_snapshot_slot_so_a_lease_beside_it_cant_split_the_ranks():
+    """Rank 0 leases the next step's snapshot while a step commits, and a follower adopts it later.
+    A commit that evicted for a short keyed row ending a page would pass over rank 0's leased
+    snapshot and take the follower's, whose adopt would then find it gone."""
+    ranks = [_pool(world_size=2), _pool(world_size=2)]
+    for pool in ranks:
+        _reply(pool, "r")
+        _snapshot(pool, "a", A, 8, 1.0)
+        _snapshot(pool, "c", [5] * 20, 8, 2.0)
+    leased = ranks[0]._snap_by_key[ranks[0]._kv.chain_key("a", "main", 2)]
+    for rank, pool in enumerate(ranks):
+        step, ctx = _step("r", 1), _ctx("r")  # 3 + 1 tokens, onto the first page's end
+        assert pool.admit(step, ctx).ok
+        pool.plan(step, ctx)
+        if rank == 0:
+            with pool._lock:
+                pool._take_snapshot("b", "main", [pool._kv.chain_key("a", "main", 2)], 8)
+        pool.commit(step, ctx)
+    assert ranks[0]._snap_by_key == ranks[1]._snap_by_key, "the ranks' commits filed apart"
+    assert ranks[0]._snap_free == ranks[1]._snap_free
+    assert ranks[0]._snap_by_key[ranks[0]._kv.chain_key("a", "main", 2)] == leased
+
+
 def _answered(pool: RecurrentStatePool, rid: str, prompt: list[int], reply: list[int]) -> None:
     """Prefill ``prompt``, decode ``reply`` with the KV chain keying it, and finish the request."""
     step = _prefill(pool, rid, prompt, hit=None)
@@ -860,6 +1067,7 @@ def _gdn() -> tuple[GDNManager, list[tuple]]:
         ),
         geometry=DeltaNetGeometry(num_k_heads=1, num_v_heads=1, head_k_dim=2, head_v_dim=2, conv_kernel_size=2),
         num_layers=1, state_dtype=torch.float32, has_sink=True, device=torch.device("cpu"),
+        kernels=FlashInferGDNKernels(sm_scale=None, qk_l2norm=True, has_sink=True),
     )
     gdn.bind_dependencies({"state": _StubKeyedWalks({WALK})})
     gdn.build_accelerator_graph_buffers([], max_bs=1, max_seq_len=8 * PAGE)
@@ -901,3 +1109,13 @@ def test_an_eager_prefill_writes_the_checkpoint_buffer_the_graphs_share():
     _plan_gdn(gdn, WALK, 2 * PAGE, captured=True)
     _plan_gdn(gdn, WALK, 6 * PAGE, snapshots=(SnapshotTarget(0, 5 * PAGE, 1),))
     assert plans[1][5] is plans[0][5], "the eager step allocated checkpoints of its own"
+
+
+@pytest.mark.parametrize("refusal", [None, "the kernels keep no state checkpoints"])
+def test_the_engine_keeps_a_node_shut_over_a_resource_that_refuses_to_restore(monkeypatch, refusal):
+    """The same refusal from the spec, before any resource is built: the GDN layer over the pool
+    can't restore a hit, so the pool and the KV cache on its node both stay shut."""
+    specs = _specs(2)
+    monkeypatch.setattr(LinearAttnSpec, "restore_refusal", lambda self: refusal)
+    opened = opening_prefix_caches(specs.values(), {"LLM": 1}, checkpoint_named=True)
+    assert opened == (set() if refusal else {"kv", "state"})

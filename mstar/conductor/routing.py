@@ -18,10 +18,13 @@ Every cost is in request-equivalents. The cheapest replica wins, ties to the
 one picked longest ago, so requests that never overlap still take turns over
 the replicas. Groups whose replicas sit on the same ranks, replica for
 replica, pick one index together, so a request's walks stay on one set of
-workers. A prediction never changes outputs: a wrong one makes a request
-slower.
+workers. When a request names a session on a node (``session_affinity``), the
+routing unit holding that node is pinned deterministically to one replica by
+``(node, session_id)`` while unrelated units still pick by cost. A prediction
+never changes outputs: a wrong one makes a request slower.
 """
 
+import hashlib
 import logging
 from collections import Counter
 from collections.abc import Iterable, Mapping
@@ -126,7 +129,7 @@ class ReplicaRouter:
         self._weights = RoutingWeights(**{name: float(w) for name, w in (weights or {}).items()})
         units: dict[tuple[Instance, ...], list] = {}
         for wg in worker_graphs:
-            units.setdefault(tuple(map(tuple, wg.replica_ranks)), []).append(wg)
+            units.setdefault(wg.routing_unit, []).append(wg)
         # the KV declarations a mirror reads: keyed_labels as the engine reads them, and
         # names_checkpoint in place of the engine's checkpoint_path() is not None
         keyed = {
@@ -138,7 +141,8 @@ class ReplicaRouter:
             names_checkpoint(model),
         )
         self._units: list[_Unit] = []
-        for instances, wgs in units.items():
+        node_units: dict[str, list[int]] = {}
+        for u, (instances, wgs) in enumerate(units.items()):
             # what every replica's engines open
             opened = frozenset.intersection(*(by_rank[rank] for instance in instances for rank in instance))
             mirrors = []
@@ -154,6 +158,14 @@ class ReplicaRouter:
                     mirrors.append(_Mirror(spec.resource_key, frozenset(wg._group_id for wg in holding), mirror))
             groups = tuple(dict.fromkeys(wg._group_id for wg in wgs))
             self._units.append(_Unit(groups, instances, tuple(mirrors)))
+            for wg in wgs:
+                for node in wg.section.get_nodes():
+                    units_list = node_units.setdefault(node, [])
+                    if not units_list or units_list[-1] != u:
+                        units_list.append(u)
+        self._node_units: dict[str, tuple[int, ...]] = {
+            node: tuple(u_ids) for node, u_ids in node_units.items()
+        }
         if any(len(unit.instances) > 1 for unit in self._units):
             logger.info(
                 "Replica pick: weights %s; mirrors %s", self._weights._asdict(),
@@ -174,20 +186,47 @@ class ReplicaRouter:
         """The node groups of these partitions: what a request whose other partitions are done runs."""
         return frozenset().union(*(self._partition_groups[p] for p in partitions))
 
-    def pick(self, configs: Mapping[str, ResourceReqConfig], groups_run: frozenset[int]) -> Placement:
+    def session_replica(self, node: str, session_id: str) -> tuple[int, int] | None:
+        """``(unit_index, replica_index)`` pinned deterministically for ``(node, session_id)``,
+        or None if ``node`` is absent from the worker graphs."""
+        unit_ids = self._node_units.get(node, ())
+        if not unit_ids:
+            return None
+        if len(unit_ids) > 1:
+            raise ValueError(
+                f"session node {node!r} spans {len(unit_ids)} distinct routing units; "
+                f"cannot route session {session_id!r} to one replica"
+            )
+        u = unit_ids[0]
+        n = len(self._units[u].instances)
+        if n <= 1:
+            return (u, 0)
+        digest = hashlib.blake2b(f"{node}\0{session_id}".encode("utf-8"), digest_size=8).digest()
+        return (u, int.from_bytes(digest, "big") % n)
+
+    def pick(
+        self,
+        configs: Mapping[str, ResourceReqConfig],
+        groups_run: frozenset[int],
+        session: tuple[str, str] | None = None,
+    ) -> Placement:
         """Each node group's replica for a new request that runs ``groups_run``
         and opens its resources with ``configs``. Records nothing."""
+        pinned = None if session is None else self.session_replica(*session)
         replicas: dict[int, int] = {}
         picked: dict[int, RoutingFacts] = {}
         for u, unit in enumerate(self._units):
             choice = 0
+            row: list[RoutingFacts] | None = None
             if len(unit.instances) > 1:
                 # the facts on each replica, every mirror's fields added
-                row: list[RoutingFacts] | None = None
                 for m in unit.mirrors:
                     if m.key in configs and not groups_run.isdisjoint(m.groups):
                         facts = m.mirror.facts(configs[m.key])
                         row = facts if row is None else list(map(_add, row, facts))
+            if pinned is not None and u == pinned[0]:
+                choice = pinned[1]
+            elif len(unit.instances) > 1:
                 cost = [
                     self._weights.load * self._load[(u, i)]
                     + (0.0 if row is None else routing_cost(row[i], self._weights))
@@ -197,8 +236,8 @@ class ReplicaRouter:
                 choice = min(
                     (i for i, c in enumerate(cost) if c == least), key=lambda i: self._last_pick[(u, i)],
                 )
-                if row is not None:
-                    picked[u] = row[choice]
+            if row is not None:
+                picked[u] = row[choice]
             for group in unit.groups:
                 replicas[group] = choice
         return Placement(replicas, picked)

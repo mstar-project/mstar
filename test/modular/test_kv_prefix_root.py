@@ -31,7 +31,8 @@ import torch
 
 from mstar.conductor.request_info import PartitionDefinition
 from mstar.engine.engine import Engine
-from mstar.engine.resources import NodeResourceSpec
+from mstar.engine.precision import NodePrecision
+from mstar.engine.resources import NodeResourceSpec, StepAllowance
 from mstar.engine.resources.kv import manager as manager_mod
 from mstar.engine.resources.kv.config import (
     KVReqConfig,
@@ -93,12 +94,16 @@ def _stub_transfer(monkeypatch):
 class _Model(StubModel):
     """Names a checkpoint and a preprocessing identity, nothing else."""
 
-    def __init__(self, checkpoint=None, name="_Model"):
+    def __init__(self, checkpoint=None, name="_Model", extra=()):
         self._checkpoint = checkpoint
         self._name = name
+        self._extra = tuple(extra)
 
     def checkpoint_path(self):
         return self._checkpoint
+
+    def extra_checkpoints(self):
+        return self._extra
 
     def preprocess_fingerprint(self):
         return self._name
@@ -133,6 +138,7 @@ def _kv(dtype=torch.float32, **overrides) -> KVManager:
     return KVManager(
         cfg=PagedKVConfig(**cfg), name=KV, joint_comm_group=None,
         transfer_engine_info=None, device=torch.device("cpu"), dtype=dtype,
+        host_allowance=StepAllowance(),
     )
 
 
@@ -149,12 +155,15 @@ def _open_caches(engine: Engine, specs: dict, model, instance: dict) -> None:
     engine._open_prefix_caches(specs, model, instance, opened, checkpoint)
 
 
-def _root(kv=None, rope=None, model=None, instance=None) -> bytes:
+def _root(kv=None, rope=None, model=None, instance=None, precisions=None) -> bytes:
     """Run the engine's fold over one KV resource and one resource above it, on
     nodes whose lockstep instances are ``instance`` (one rank by default)."""
     kv = kv or _kv()
     rope = rope or _rope()
-    engine = make_engine(_resources={KV: kv, ROPE: rope})
+    engine = make_engine(
+        _resources={KV: kv, ROPE: rope},
+        **({"_node_precisions": precisions} if precisions is not None else {}),
+    )
     specs = {
         KV: KVSpec(resource_key=KV, nodes={"LLM"}, config=kv.config),
         ROPE: PositionSpec(
@@ -189,6 +198,21 @@ def test_the_root_changes_with_a_resource_planned_against_the_cache():
     )
 
 
+def test_the_root_changes_with_the_precision_its_writers_run_in():
+    bf16 = {"LLM": NodePrecision(torch.bfloat16)}
+    assert _root(precisions=bf16) == _root(precisions=dict(bf16))
+    assert _root(precisions=bf16) != _root(precisions={"LLM": NodePrecision(torch.float32)}), (
+        "the writing node's param dtype is not in the root, so pages written in "
+        "fp32 would match a bf16 deployment of the same checkpoint"
+    )
+    assert _root(precisions=bf16) != _root(
+        precisions={"LLM": NodePrecision(torch.bfloat16, fp32_modules=("*.norm",))},
+    ), "the writing node's fp32 islands are not in the root"
+    assert _root(precisions=bf16) == _root(
+        precisions={**bf16, "vocoder": NodePrecision(torch.float32)},
+    ), "a node that does not write the cache moved its root"
+
+
 def test_the_root_changes_with_the_preprocessing_identity():
     assert _root() != _root(model=_Model(name="_Other")), (
         "two models that build a prompt differently share a root"
@@ -205,6 +229,20 @@ def test_the_root_changes_with_the_checkpoint(tmp_path):
     assert _root(model=_Model(checkpoint=str(tmp_path))) != before, (
         "the weights are not in the root"
     )
+
+
+def test_the_root_changes_with_a_drafter_s_checkpoint(tmp_path):
+    target = _checkpoint(tmp_path / "target", b'{"hidden_size": 8}')
+    drafter = _checkpoint(tmp_path / "drafter", b'{"hidden_size": 4}')
+    other = _checkpoint(tmp_path / "other", b'{"hidden_size": 2}')
+    alone = _root(model=_Model(checkpoint=target))
+    drafted = _root(model=_Model(checkpoint=target, extra=(drafter,)))
+    assert drafted != alone, "a drafter's weights are not in the root, so the target alone would match its pages"
+    assert _root(model=_Model(checkpoint=target, extra=(other,))) != drafted, (
+        "two drafters rooted the cache alike, so each would match the drafter layers the other wrote"
+    )
+    with pytest.raises(ValueError, match="extra_checkpoints\\(\\) names .*, which are no directories"):
+        _root(model=_Model(checkpoint=target, extra=(str(tmp_path / "absent"),)))
 
 
 # ── where the cache stays shut ──────────────────────────────────────────

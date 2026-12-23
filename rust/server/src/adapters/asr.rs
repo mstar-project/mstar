@@ -74,8 +74,8 @@ fn transcription_kwargs(req: &TranscriptionRequest) -> Result<Kwargs, String> {
     if let Some(prompt) = req.prompt.as_deref().filter(|p| !p.is_empty()) {
         gk::set_default(&mut mk, "initial_prompt", s(prompt));
     }
-    // only when sent: its 0.0 default would be logged as ignored on every
-    // request to a model without a sampler
+    // only when sent: its 0.0 default would be logged as ignored by a model
+    // without a sampler
     if let (true, Some(t)) = (req.temperature_sent, req.temperature) {
         let value = serde_json::Number::from_f64(t).map_or(Kwarg::Float(t), |n| Kwarg::Json(Value::Number(n)));
         gk::set_default(&mut mk, "temperature", value);
@@ -300,6 +300,17 @@ impl OpenAIAdapter for Qwen3ASR {
         // the model writes no timestamps; the route's segments come from the windows
         gk::remove(&mut mk, "timestamps");
         Ok(audio_args(audio_path, String::new(), &["audio", "text"], mk))
+    }
+    fn supports_realtime_transcription(&self) -> bool {
+        true
+    }
+    /// A step continues the hypothesis through the assistant turn's prefill.
+    fn realtime_step_request(&self, req: &TranscriptionRequest, audio_path: &str, prefix: &str) -> Result<SubmitArgs, String> {
+        let mut args = self.transcription_to_request(req, audio_path)?;
+        if !prefix.is_empty() {
+            args.model_kwargs.insert("assistant_prefix".into(), Value::from(prefix));
+        }
+        Ok(args)
     }
     fn stream_text(&self, raw: &str) -> String {
         // a detected language opens the stream as `language X<asr_text>`: hold the

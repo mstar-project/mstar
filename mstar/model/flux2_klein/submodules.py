@@ -5,10 +5,10 @@
     dit          -> KleinDenoiseSubmodule      DenoiseLoopSubmodule + the klein transformer + Euler step
     vae_decoder  -> KleinVaeDecoderSubmodule   packed tokens -> uint8 image; batches equal shapes
 
-Numerics are governed by the checkpoint dtypes (bf16 everywhere), not by the
-engine: ``Flux2KleinModel.get_autocast_dtype`` returns None, so nothing is
-autocast or blanket-cast, and each forward mirrors the reference pipeline's op
-order (see ``notes`` in the PR description and the equivalence tests).
+Numerics are governed by the load-time dtypes (bf16 everywhere), not by
+autocast: ``Flux2KleinModel.get_node_precision`` runs every node without it, and
+each forward mirrors the reference pipeline's op order (see ``notes`` in the PR
+description and the equivalence tests).
 """
 
 from __future__ import annotations
@@ -47,8 +47,8 @@ from mstar.model.components.diffusion.image_io import (
 )
 from mstar.model.components.diffusion.qwen3.submodule import TEXT_EMBEDS
 from mstar.model.components.diffusion.rope import MultiAxisRoPE
-from mstar.model.components.quant_linear import BF16, StepDtypes
-from mstar.model.flux2_klein.config import Flux2KleinConfig
+from mstar.model.components.quant_linear import AppliedLinears
+from mstar.model.flux2_klein.config import JOINT_TOKENS, Flux2KleinConfig
 from mstar.model.submodule_base import NodeInputs, NodeSubmodule
 
 logger = logging.getLogger(__name__)
@@ -147,21 +147,17 @@ class KleinDenoiseSubmodule(DenoiseLoopSubmodule):
         config: Flux2KleinConfig,
         *,
         loop_name: str,
-        attn_resource_key: str | None,
         compile_transformer: bool = True, compile_eager_rounding: bool = True, compile_exact_ops: ExactOps = False,
         max_batch_size: int = 8,
         capture_buckets=(),
         capture_batch_sizes=(1, 2, 4, 8),
-        step_dtypes: StepDtypes | None = None,
-        bf16_transformer: nn.Module | None = None,
+        linears: AppliedLinears | None = None,
     ):
         super().__init__(
-            loop_name=loop_name, max_batch_size=max_batch_size, attn_resource_key=attn_resource_key,
-            capture_buckets=capture_buckets, capture_batch_sizes=capture_batch_sizes, step_dtypes=step_dtypes,
+            loop_name=loop_name, max_batch_size=max_batch_size,
+            capture_buckets=capture_buckets, capture_batch_sizes=capture_batch_sizes, linears=linears,
         )
         self.transformer = transformer
-        # A low-precision transformer's bf16 twin, for the steps a schedule runs in bf16.
-        self.bf16_transformer = bf16_transformer
         self.config = config
         self.rope = MultiAxisRoPE(config.transformer.rope_theta, config.transformer.axes_dims_rope)
         self._compiled_shapes: set[tuple] = set()
@@ -169,23 +165,20 @@ class KleinDenoiseSubmodule(DenoiseLoopSubmodule):
         if self._compile:
             # In place, so the module keeps its identity (dtype property, tests' swaps);
             # dynamic=False traces one graph per (batch, shape) — announced per shape.
-            for module in (transformer, bf16_transformer):
-                if module is not None:
-                    compile_transformer_forward(
-                        module, eager_rounding=compile_eager_rounding, exact_ops=compile_exact_ops,
-                        recompile_limit=step_schedule_recompile_limit(step_dtypes),
-                    )
+            for module in self.transformers:
+                compile_transformer_forward(
+                    module, eager_rounding=compile_eager_rounding, exact_ops=compile_exact_ops,
+                    recompile_limit=step_schedule_recompile_limit(self.step_dtypes),
+                )
 
     # hooks -----------------------------------------------------------------
     def bucket_key_for(self, fwd_info: CurrentForwardPassInfo) -> KleinShape:
         return shape_from_metadata(self.config, fwd_info.step_metadata)
 
-    def schedule_for(self, fwd_info, bucket_key: KleinShape) -> FlowMatchSchedule:
-        return FlowMatchSchedule.build(
-            self.config.scheduler, int(fwd_info.step_metadata["num_inference_steps"]), bucket_key.image_tokens,
-        )
+    def schedule_for(self, walk: str, num_steps: int, bucket_key: KleinShape) -> FlowMatchSchedule:
+        return FlowMatchSchedule.build(self.config.scheduler, int(num_steps), bucket_key.image_tokens)
 
-    def seed_latents(self, fwd_info, bucket_key: KleinShape, generator: torch.Generator) -> torch.Tensor:
+    def seed_latents(self, bucket_key: KleinShape, generator: torch.Generator) -> torch.Tensor:
         # randn_tensor parity: drawn in the packed [C, h, w] layout in bf16 on the CPU
         # generator, then packed row-major to tokens.
         h, w = bucket_key.grid
@@ -201,6 +194,9 @@ class KleinDenoiseSubmodule(DenoiseLoopSubmodule):
 
     def num_tokens(self, bucket_key: KleinShape) -> int:
         return bucket_key.total_tokens
+
+    def attention_segments(self, bucket_key: KleinShape):
+        return {JOINT_TOKENS: ((self.MAIN_SPAN, bucket_key.total_tokens),)}
 
     def capture_request_inputs(self, bucket_key: KleinShape, device) -> dict[str, torch.Tensor]:
         dtype = self.transformer.dtype
@@ -235,8 +231,8 @@ class KleinDenoiseSubmodule(DenoiseLoopSubmodule):
             if key not in self._compiled_shapes:
                 self._compiled_shapes.add(key)
                 logger.info("FLUX.2 klein: compiling the transformer for shape %s (one-time pause)", key)
-        transformer = self.bf16_transformer if self.step_dtype == BF16 else self.transformer
-        velocity = transformer(model_input, text_embeds, timestep_in, rope, ragged=self._ragged())
+        transformer = self.step_transformer
+        velocity = transformer(model_input, text_embeds, timestep_in, rope)
         velocity = velocity[:, : latents.shape[1]]
         return euler_step(latents, velocity, sigma, sigma_next)
 
