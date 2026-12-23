@@ -367,6 +367,8 @@ def test_passes_use_fx_operand_device(fake_rocm_tables, monkeypatch):
 
     monkeypatch.setattr(rocm_gemm, "gemv_impl", fake_gemv_impl)
     monkeypatch.setattr(rocm_gemm, "fuses_silu_mul", fake_fuses)
+    # With CUDA faked as available, a fake cuda tensor initializes the real device.
+    monkeypatch.setattr("torch._subclasses.fake_tensor.init_gpu_context", lambda device: None)
 
     def gated(x, w):
         gate, up = F.linear(x, w).split(32, dim=-1)
