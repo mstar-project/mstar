@@ -3,14 +3,14 @@ selection against the unsharded one, the plan's packed layout and its workspace.
 import pytest
 import torch
 
-from mstar.engine.resources.attn.workspace import Workspaces
+from mstar.engine.resources.attn.workspace import Workspace
 from mstar.engine.resources.dsa import sparse_mla
 
 CPU = torch.device("cpu")
 
 
 def _workspace():
-    return Workspaces(CPU, owner="dsa").eager
+    return Workspace.for_device(CPU, "dsa")
 
 
 def test_reference_is_masked_dense_softmax():
@@ -129,8 +129,7 @@ def test_a_plan_short_of_workspace_grows_it_until_it_is_sealed():
     """FlashInfer reports a short float workspace when it plans. The plan's workspace grows
     and it plans again; once it is sealed a captured graph may hold the address, so the plan is
     refused."""
-    workspaces = Workspaces(CPU, owner="dsa")
-    workspace = workspaces.graph
+    workspace = _workspace()
     need = 3 << 20
 
     class Wrapper:
@@ -147,7 +146,7 @@ def test_a_plan_short_of_workspace_grows_it_until_it_is_sealed():
     plan()
     assert workspace.tensor.numel() == need
     need = 8 << 20
-    workspaces.seal()
+    workspace.seal()
     with pytest.raises(RuntimeError, match="captured graph can hold its address"):
         plan()
     assert workspace.tensor.numel() == 3 << 20

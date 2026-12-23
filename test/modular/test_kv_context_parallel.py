@@ -44,6 +44,7 @@ from mstar.engine.resources.attn.config import (
     BlockCausalAttentionSpec,
 )
 from mstar.engine.resources.attn.ragged import wrappers as ragged_mod
+from mstar.engine.resources.attn.workspace import Workspace
 from mstar.engine.resources.attn.wrappers import PagedKernel
 from mstar.engine.resources.base import EngineResourceInfo, Resource, build_resource
 from mstar.engine.resources.context_parallel import (
@@ -963,42 +964,25 @@ def test_placed_attention_refuses_a_kernel_outside_its_contract(monkeypatch):
     good = attn.paged_kernel
     monkeypatch.setattr(attn, "paged_kernel", lambda *args: types.SimpleNamespace())
     with pytest.raises(ValueError, match="PagedKernel"):
-        attn._context_parallel_wrapper(attn._workspaces.eager, False, kwargs)
+        attn._context_parallel_wrapper(False, kwargs)
     monkeypatch.setattr(attn, "paged_kernel", good)
     for wrong in (types.SimpleNamespace(), None):
         monkeypatch.setattr(attn, "own_tokens_kernel", lambda *args, wrong=wrong: wrong)
         with pytest.raises(ValueError, match="OwnTokensKernel"):
-            attn._context_parallel_wrapper(attn._workspaces.eager, False, kwargs)
+            attn._context_parallel_wrapper(False, kwargs)
     # a kernel for whole rows alone, where SP's zigzag share would plan other rows on it
     joint = JointGroups(tp_group=CommGroup.trivial(), sp_group=_group(0, P), instance=_group(0, P))
     attn, _ = _cp_attention(joint, CPU, torch.float32)
     whole_only = type("WholeOnly", (_GatheredKeys,), {"whole_rows_only": True})
     monkeypatch.setattr(attn, "own_tokens_kernel", lambda *args: whole_only())
     with pytest.raises(ValueError, match="whole rows"):
-        attn._context_parallel_wrapper(attn._workspaces.eager, False, dict(attn._wrapper_kv_kwargs))
+        attn._context_parallel_wrapper(False, dict(attn._wrapper_kv_kwargs))
     # a kernel that says it is sized for other than the capture it was built for, or for none
     other = zigzag_capture(P, 1, 8)
     for built, says in ((16, None), (16, other), (None, other)):
         monkeypatch.setattr(attn, "own_tokens_kernel", lambda *args, says=says: _GatheredKeys(says))
         with pytest.raises(ValueError, match="says it is sized for"):
-            attn._context_parallel_wrapper(
-                attn._workspaces.eager, False, dict(attn._wrapper_kv_kwargs, batch_size=2), built,
-            )
-
-
-def test_a_placed_attentions_graphs_and_its_steps_without_one_plan_on_their_own_workspaces(monkeypatch):
-    """A step without a graph can need more than the graphs' buffer holds, which can't grow."""
-    monkeypatch.setitem(sys.modules, "flashinfer", reference_flashinfer())
-    joint = JointGroups(tp_group=CommGroup.trivial(), sp_group=_group(0, P), instance=_group(0, P))
-    attn, _ = _cp_attention(joint, CPU, torch.float32)
-    built, paged = [], attn.paged_kernel
-    monkeypatch.setattr(attn, "paged_kernel", lambda ws, *args: built.append(ws) or paged(ws, *args))
-    attn._cg_wrapper(SlotLease(slot=0, bucket=BucketKey("prefill", bs=1, num_tokens=16)), "main", 1, False)
-    assert built and set(built) == {attn._workspaces.graph}
-    built.clear()
-    attn._eager_wrapper("main", False, slot=0)
-    attn._ring_wrapper("main", slot=0)
-    assert built and set(built) == {attn._workspaces.eager}
+            attn._context_parallel_wrapper(False, dict(attn._wrapper_kv_kwargs, batch_size=2), built)
 
 
 class _GatheredKeys(OwnTokensKernel):
@@ -1806,6 +1790,23 @@ def test_a_placed_pool_plans_on_fa2_for_auto_from_sm100(monkeypatch):
     assert attn._wrapper_kv_kwargs["backend"] == attn._new_kwargs["backend"] == "fa2"
 
 
+def test_a_tp_placed_attention_has_room_for_every_partners_query_heads(monkeypatch):
+    """On an AMD GPU an eager plan takes more, the more query heads share a KV head."""
+    monkeypatch.setattr(attn_base, "eager_bytes", lambda device, group: group << 20)
+    joint = JointGroups(tp_group=_group(0, P), sp_group=CommGroup.trivial(), instance=_group(0, P))
+    attn, _ = _cp_attention(joint, CPU, torch.float32)
+    assert attn._workspace.tensor.numel() == Q_HEADS << 20, "both ranks' query heads, on the one KV head they share"
+
+
+def _on_nvidia(monkeypatch, capability) -> None:
+    """An NVIDIA GPU of this capability (AUTO asks the platform whether it is ROCm), with no workspace on it."""
+    platform = types.SimpleNamespace(cuda_capability=lambda device=None: capability, is_rocm=lambda: False)
+    monkeypatch.setattr(fi_mod, "current_platform", platform)
+    monkeypatch.setattr(attn_base, "current_platform", platform)
+    monkeypatch.setattr(attn_base, "eager_bytes", lambda *args, **kwargs: 0)
+    monkeypatch.setattr(Workspace, "for_device", lambda *args, **kwargs: mock.Mock())
+
+
 @pytest.mark.parametrize(("over_sp", "capability", "backend", "outcome"), [
     (True, (9, 0), "fa2", "warned"),
     (True, (9, 0), "auto", "quiet"),  # auto prefills on fa3 on SM90
@@ -1820,10 +1821,7 @@ def test_a_placed_pool_plans_on_fa2_for_auto_from_sm100(monkeypatch):
 def test_fa2_over_an_sp_placed_pool(monkeypatch, caplog, over_sp, capability, backend, outcome):
     """One SP-placed server hung in an fa2 prefill, cause unknown: a warning wherever an SP-placed
     pool prefills on fa2, and a TP-placed pool doesn't care."""
-    # an NVIDIA GPU of this capability (AUTO asks the platform whether it is ROCm)
-    platform = types.SimpleNamespace(cuda_capability=lambda device=None: capability, is_rocm=lambda: False)
-    monkeypatch.setattr(fi_mod, "current_platform", platform)
-    monkeypatch.setattr(attn_base, "current_platform", platform)
+    _on_nvidia(monkeypatch, capability)
     if over_sp:
         joint = JointGroups(tp_group=CommGroup.trivial(), sp_group=_group(0, P), instance=_group(0, P))
     else:
@@ -1844,10 +1842,7 @@ def test_fa2_over_an_sp_placed_pool_holds_for_a_windows_layers(
     """A window's layers are whole on every partner, so not placed, but they prefill in the SP-placed
     node's lockstep steps: the same rule as the placed layers, naming the attention to change. A
     TP-placed pool's window doesn't care."""
-    # an NVIDIA GPU of this capability (AUTO asks the platform whether it is ROCm)
-    platform = types.SimpleNamespace(cuda_capability=lambda device=None: capability, is_rocm=lambda: False)
-    monkeypatch.setattr(fi_mod, "current_platform", platform)
-    monkeypatch.setattr(attn_base, "current_platform", platform)
+    _on_nvidia(monkeypatch, capability)
     if over_sp:
         joint = JointGroups(tp_group=CommGroup.trivial(), sp_group=_group(0, P), instance=_group(0, P))
     else:

@@ -870,8 +870,8 @@ class FmhaDecodeWrapper:
         self.batch_size = batch_size
         self.dtype = torch.bfloat16
         sm_count = get_device_sm_count(device)
-        # The kernel never checks that its scratch fits, so this is TensorRT-LLM's size for it: two floats and
-        # a 2-byte partial output for each of up to 256 queries an SM.
+        # The kernel writes past a workspace that is too small, with no error. This is TensorRT-LLM's size for it:
+        # two floats and a 2-byte partial output for each of up to 256 queries an SM.
         workspace_buffer.reserve(sm_count * 256 * (2 * 4 + 2 * head_dim))
         self._workspace = workspace_buffer.tensor
         self._num_kv_heads = num_kv_heads

@@ -42,8 +42,6 @@ HEADS, HEAD_DIM = 2, 64
 class _NativeWrapper:
     """FlashInfer's ragged wrapper as far as a plan goes."""
 
-    _backend = "fa3"
-
     def __init__(self, *args, **kwargs):
         pass
 

@@ -19,12 +19,12 @@ from mstar.engine.resources.attn.ragged.wrappers import (
     _RaggedPrefillBase,
     padded_head_dim,
 )
-from mstar.engine.resources.attn.workspace import Workspaces
+from mstar.engine.resources.attn.workspace import Workspace
 from mstar.engine.resources.step import StepContext
 
 
 class _FlashInferRaggedManagerBase(_RaggedManagerBase):
-    """FlashInfer extras on top of the shared manager: the kernel backend and the workspaces."""
+    """FlashInfer extras on top of the shared manager: the kernel backend and the workspace."""
 
     def __init__(
         self,
@@ -35,13 +35,12 @@ class _FlashInferRaggedManagerBase(_RaggedManagerBase):
         **kwargs,
     ):
         super().__init__(device=device, dtype=dtype, config=config, key=key, **kwargs)
-        self._workspaces = Workspaces(device, owner=key)
+        self._workspace = Workspace.for_device(device, key, group=config.num_qo_heads // config.num_kv_heads)
         self._flashinfer_backend = "auto" if config.flashinfer_backend is None else config.flashinfer_backend
 
     def _build_wrapper(self, **wrapper_kwargs) -> _RaggedPrefillBase:
-        captured = wrapper_kwargs.get("accelerator_graph", False)
         return super()._build_wrapper(**{
-            "workspace_buffer": self._workspaces.graph if captured else self._workspaces.eager,
+            "workspace_buffer": self._workspace,
             "backend": self._flashinfer_backend,
             **wrapper_kwargs,
         })

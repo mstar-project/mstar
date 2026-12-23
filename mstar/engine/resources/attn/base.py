@@ -14,7 +14,7 @@ import numpy as np
 import torch
 
 from mstar.engine.resources.attn.config import AttentionSpec, AttnBackend, SpExchange, VerifyBackend
-from mstar.engine.resources.attn.workspace import Workspace, Workspaces
+from mstar.engine.resources.attn.workspace import Workspace, eager_bytes
 from mstar.engine.resources.attn.wrappers import (
     FlashInferDecodeWrapper,
     FlashInferPrefillWrapper,
@@ -665,7 +665,8 @@ class PlacedAttention(AttentionManager):
 
     def __init__(self, kv_cache: str, device: torch.device, dtype: torch.dtype, kv_config: KVConfig):
         self._kv_cache_name, self._device, self._dtype, self._kv_config = kv_cache, device, dtype, kv_config
-        self._workspaces = Workspaces(device, owner=kv_cache)
+        self._workspace = Workspace.for_device(
+            device, kv_cache, group=kv_config.num_qo_heads // kv_config.num_kv_heads)
         # label to the wrapper it attends on, this step's and a step planned ahead's
         self._current_plan_states: dict = {}
         self._preplan_states: dict = {}
@@ -680,7 +681,10 @@ class PlacedAttention(AttentionManager):
             wrappers = {SPPlacement: SPContextParallelWrapper, TPPlacement: TPContextParallelWrapper}
             self._placed = wrappers[type(placement)]
             cfg = self._kv_config
-            self._bind_placement(self._placed.local_geometry(placement, cfg.tokens_per_page, cfg.num_qo_heads))
+            geometry = self._placed.local_geometry(placement, cfg.tokens_per_page, cfg.num_qo_heads)
+            # TP placement attends every partner's query heads, which take more on AMD GPUs
+            self._workspace.reserve(eager_bytes(self._device, group=geometry["num_qo_heads"] // cfg.num_kv_heads))
+            self._bind_placement(geometry)
 
     @abstractmethod
     def _bind_placement(self, geometry: dict[str, int]) -> None:
@@ -710,11 +714,10 @@ class PlacedAttention(AttentionManager):
         kwargs.update(batch_size=captured.rows, max_num_pages=2 * captured.tokens)
         return OneSlotPages(self.paged_kernel(workspace, False, kwargs, captured.queries), self._dtype, captured)
 
-    def _context_parallel_wrapper(
-        self, workspace: Workspace, decode: bool, kwargs: dict, max_total_tokens: int | None = None,
-    ):
+    def _context_parallel_wrapper(self, decode: bool, kwargs: dict, max_total_tokens: int | None = None):
         """The ``ContextParallelWrapper`` a step attends a placed pool on: the context's kernel and,
         for a step that isn't one token a row, its own tokens'."""
+        workspace = self._workspace
         context = self.paged_kernel(workspace, decode, kwargs, max_total_tokens)
         if not isinstance(context, PagedKernel):
             raise ValueError(f"attention over a placed pool takes a PagedKernel, not a {type(context).__name__}")
