@@ -415,7 +415,7 @@ class StepExecutor:
         2.12 dynamo's config is process-wide, and a plan thread whose initializer ran at its first
         pre-plan could read and write the recompile limit while the GPU thread's compiled call patches it
         (``with_recompile_limit``). ``apply_dynamo_config`` never lowering the limit covers a limit
-        raised before the pools start (a DiT's, at compile time), not that interleaving. A failed
+        raised before the pools start, not that interleaving. A failed
         initializer also stops the worker here rather than failing every step."""
         if self._serial_steps:
             self._init_engine_thread()

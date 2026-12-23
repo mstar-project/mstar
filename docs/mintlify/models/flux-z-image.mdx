@@ -109,7 +109,7 @@ Set these under `model_kwargs` in the config.
 |---|---|---|
 | `compile_eager_rounding` | `true` | Inductor rounds intermediates where eager PyTorch does and fuses no FMAs. |
 | `compile_exact_ops` | `false` | Set `true` or list `norms` or `activations` to keep those operations’ eager results inside the compiled forward. The klein configs set `[norms]`. Z-Image uses `false`. |
-| `linear_dtype` | `bf16` | `mxfp8` or `nvfp4` runs the block linears through cuBLASLt's block-scaled GEMM. Needs compute capability 10.0 or higher. Other GPUs stay on bf16 with a warning. Images change against bf16, so it is off by default. |
+| `linear_dtype` | `bf16` | `mxfp8` or `nvfp4` runs the block linears through cuBLASLt's block-scaled GEMM. Needs compute capability 10.0 or higher. Other GPUs are refused at load. Images change against bf16, so it is off by default. |
 | `linear_keep_bf16` | none | Module-name patterns kept in bf16 under a low-precision `linear_dtype`, for example `single_blocks.0-3.*`. |
 | `linear_dtype_steps` | none | Run some denoise steps in bf16: a count of leading steps, or a dtype per step. Holds a second copy of the weights. |
 

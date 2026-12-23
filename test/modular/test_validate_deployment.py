@@ -10,6 +10,7 @@ against the Rust graph runtime's own compiler.
 import dataclasses
 import re
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -49,7 +50,7 @@ from mstar.graph.special_destinations import EMIT_TO_CLIENT
 from mstar.model.base import KVLabel, PrefixKeys, WorkerGraph
 from mstar.model.components.moe_parallel import MoeParallelConfig
 from mstar.testing_utils.resource import StubResource
-from mstar.validation import DeploymentError
+from mstar.validation import DeploymentError, node_sp_sizes
 from mstar.validation.placement import MAX_NODE_INPUTS, _sharding_groups
 
 
@@ -1197,3 +1198,11 @@ def test_a_gdn_value_that_verifies_is_refused_what_its_rerun_cant_run_at_validat
     cfg = _cfg(tmp_path, [{"node_names": ["llm"], **group}], resources={"gdn": {**pool, **resources}})
     _refused(model, cfg, "^" + re.escape(f"Array 'gdn': verify_span 4, and {refusal}"))
     assert _validate(model, _cfg(tmp_path, resources={"gdn": pool})).worker_graphs, "one rank at float32 validates"
+
+
+def test_a_node_split_in_one_walks_graph_and_not_in_anothers_takes_the_larger_sp_size():
+    """Its pool's layout is checked at the split it stores under, whichever graph comes last."""
+    def graph(sp_size):
+        return SimpleNamespace(section=SimpleNamespace(get_nodes=lambda: {"llm"}), sp_size=sp_size)
+
+    assert node_sp_sizes([graph(2), graph(1)]) == {"llm": 2}, "the decode graph's SP size hid the prefill's split"
