@@ -8,8 +8,11 @@
 //! `tool_choice` is `"auto"` (default), `"none"` (the request's tools stay out
 //! of the prompt, and a call the model writes anyway drops), `"required"` or a
 //! named function, which the prompt asks for in the reference renderer's words,
-//! the named function the only tool it declares. No grammar holds the reply to
-//! it, as on vLLM (`InklingChatAdapter` says what a client gets).
+//! the named function the only tool it declares. A named function, and
+//! `"required"` where the request's `tools` hold one tool, always get that call:
+//! the prompt ends inside it (`forced_call`), so the reply has no reasoning.
+//! Nothing holds `"required"` over several tools to a call, as on vLLM
+//! (`InklingChatAdapter` says what a client gets).
 //! `parallel_tool_calls: false` ends the request at the end of its first call,
 //! as does a named function. `stop` ends the answer at a stop string,
 //! as on GLM's chat ([`chat_stop_strings`]).
@@ -114,22 +117,32 @@ impl OpenAIAdapter for InklingChat {
             .into_iter()
             .map(|(k, v)| (k, gk::Kwarg::Json(v)))
             .collect();
-        let mk = gk::into_map(gk::normalize(kwargs)?);
+        let mut mk = gk::into_map(gk::normalize(kwargs)?);
         let single_call = mk.get("parallel_tool_calls") == Some(&Value::Bool(false))
             || mk.get("tool_choice").is_some_and(Value::is_object);
         // Developer messages can declare tools even when the request has no top-level tools.
         let calls = mk.get("tool_choice").and_then(Value::as_str) != Some("none");
-        Ok(Some(Box::new(ReplyParser::new(single_call, calls))))
+        tool_fields(&mut mk)?;
+        let forced = mk
+            .get("forced_call")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        Ok(Some(Box::new(ReplyParser::new(forced, single_call, calls))))
     }
 }
 
 /// Refuses tool fields of a shape the prompt can't serve, and leaves in `mk` what changes the
 /// prompt (`InklingChatAdapter._tool_fields`): unless `tool_choice` is `"none"`, the tools, a
-/// `tool_choice` of `"required"` or a named function, and `parallel_tool_calls: false`. What a
-/// choice needs of the tools declared, which a developer message adds to, the prompt checks.
+/// `tool_choice` of `"required"` or a named function, the function whose call it forces
+/// (`forced_call`), and `parallel_tool_calls: false`. What a choice needs of the tools declared,
+/// which a developer message adds to, the prompt checks.
 fn tool_fields(mk: &mut Map<String, Value>) -> Result<(), String> {
-    if mk.contains_key("reply_prefix") {
-        return Err("reply_prefix is not served".to_string());
+    for key in ["reply_prefix", "forced_call"] {
+        if mk.contains_key(key) {
+            return Err(format!(
+                "{key} is not served; tool_choice sets what the reply opens with"
+            ));
+        }
     }
     let functions = mk.shift_remove("functions").unwrap_or(Value::Null);
     let function_call = mk.shift_remove("function_call").unwrap_or(Value::Null);
@@ -149,9 +162,10 @@ fn tool_fields(mk: &mut Map<String, Value>) -> Result<(), String> {
         ));
     }
     let tools = mk.shift_remove("tools").filter(truthy);
-    if let Some(tools) = &tools {
-        tool_parameters(tools)?;
-    }
+    let names = match &tools {
+        Some(tools) => tool_parameters(tools)?.names,
+        None => Vec::new(),
+    };
     let choice = mk.shift_remove("tool_choice").filter(|v| !v.is_null());
     let named = |c: &Value| {
         c.get("type") == Some(&Value::from("function"))
@@ -173,7 +187,15 @@ fn tool_fields(mk: &mut Map<String, Value>) -> Result<(), String> {
         mk.insert("tools".to_string(), tools);
     }
     if let Some(choice) = choice.filter(|c| c != "auto") {
+        let forced = match names.as_slice() {
+            _ if choice != "required" => Some(choice["function"]["name"].clone()),
+            [only] => Some(Value::from(only.as_str())),
+            _ => None,
+        };
         mk.insert("tool_choice".to_string(), choice);
+        if let Some(name) = forced {
+            mk.insert("forced_call".to_string(), name);
+        }
     }
     if parallel == Some(Value::Bool(false)) {
         mk.insert("parallel_tool_calls".to_string(), Value::Bool(false));
@@ -211,6 +233,8 @@ pub struct ReplyParser {
     headless: bool,
     /// Where the arguments' JSON value has been read to, its nesting there, and where it closes once it has.
     scan: Scan,
+    /// Deltas due before the reply's first text: a forced call's start.
+    pending: Vec<Delta>,
     state: State,
 }
 
@@ -224,8 +248,9 @@ struct Scan {
 }
 
 impl ReplyParser {
-    pub fn new(single_call: bool, calls: bool) -> Self {
-        ReplyParser {
+    /// `forced_call` is the function the prompt opened a call to, whose arguments the reply begins with.
+    pub fn new(forced_call: Option<String>, single_call: bool, calls: bool) -> Self {
+        let mut parser = ReplyParser {
             single_call,
             calls_allowed: calls,
             done: false,
@@ -238,8 +263,16 @@ impl ReplyParser {
             sent: 0,
             headless: false,
             scan: Scan::default(),
+            pending: Vec::new(),
             state: State::Boundary,
+        };
+        if let Some(name) = forced_call {
+            parser.state = State::Call;
+            parser.args_at = Some(0);
+            let start = parser.call_start(&name);
+            parser.pending.push(start);
         }
+        parser
     }
 
     fn text(&mut self, text: &str, out: &mut Vec<Delta>) {
@@ -415,7 +448,7 @@ impl ReplyParser {
 
 impl OutputParser for ReplyParser {
     fn feed(&mut self, text: &str) -> Vec<Delta> {
-        let mut out = Vec::new();
+        let mut out = std::mem::take(&mut self.pending);
         if self.done || self.state == State::Done {
             return out;
         }
@@ -532,7 +565,7 @@ mod tests {
         chunk: Option<usize>,
         single: bool,
     ) -> (String, String, Vec<(String, String)>, bool) {
-        split_by(reply, chunk, ReplyParser::new(single, true))
+        split_by(reply, chunk, ReplyParser::new(None, single, true))
     }
 
     fn split_by(
@@ -613,10 +646,10 @@ mod tests {
         );
         let cut = format!(r#"{MESSAGE_MODEL}{TOOL_JSON}{{"name":"f","args":{{"a""#);
         for (reply, want) in [(reply, ("plan", "visible")), (cut, ("", ""))] {
-            let whole = split_by(&reply, None, ReplyParser::new(false, false));
+            let whole = split_by(&reply, None, ReplyParser::new(None, false, false));
             for chunk in [1, 2, 3, 7, 64] {
                 assert_eq!(
-                    split_by(&reply, Some(chunk), ReplyParser::new(false, false)),
+                    split_by(&reply, Some(chunk), ReplyParser::new(None, false, false)),
                     whole
                 );
             }
@@ -641,9 +674,9 @@ mod tests {
     fn a_payload_that_never_reaches_its_arguments_stays_text() {
         let payload = format!(r#"{{"name":"{}"#, "x".repeat(3000));
         let reply = format!("{MESSAGE_MODEL}{TOOL_JSON}{payload}{END_MESSAGE}");
-        let (_, content, calls, _) = split_by(&reply, Some(7), ReplyParser::new(false, true));
+        let (_, content, calls, _) = split_by(&reply, Some(7), ReplyParser::new(None, false, true));
         assert_eq!((content, calls.len()), (payload.clone(), 0));
-        let mut parser = ReplyParser::new(false, true);
+        let mut parser = ReplyParser::new(None, false, true);
         for piece in reply.chars().collect::<Vec<_>>().chunks(7) {
             parser.feed(&piece.iter().collect::<String>());
         }
@@ -704,6 +737,25 @@ mod tests {
         let (_, content, calls, cut) =
             check(&format!(r#"{MESSAGE_MODEL}{TOOL_JSON}{{"nam"#), false);
         assert_eq!((content.as_str(), calls.len(), cut), (r#"{"nam"#, 0, false));
+    }
+
+    #[test]
+    fn a_forced_call_begins_inside_its_arguments() {
+        for (reply, chunk) in [
+            (format!("{{\"city\":\"Oslo\"}}}}{END_MESSAGE}"), None),
+            (
+                format!("  {{\"city\":\"Oslo\"}}}} and then I said{END_MESSAGE}"),
+                Some(1),
+            ),
+        ] {
+            let parser = ReplyParser::new(Some("get_weather".to_string()), false, true);
+            let (reasoning, content, calls, cut) = split_by(&reply, chunk, parser);
+            assert_eq!((reasoning.as_str(), content.as_str(), cut), ("", "", false));
+            assert_eq!(
+                calls,
+                vec![("get_weather".to_string(), r#"{"city":"Oslo"}"#.to_string())]
+            );
+        }
     }
 
     #[test]

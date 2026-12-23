@@ -157,7 +157,8 @@ class Inkling2Model(MultimodalDecoderModel):
     # -----------------------------------------------------------------------
 
     # a chat's turns, tool fields and continuation (`InklingChatAdapter`), read by `_prompt_ids` alone
-    PREPROCESS_ONLY_KWARGS = ("messages", "tools", "tool_choice", "parallel_tool_calls", "continue_final_message")
+    PREPROCESS_ONLY_KWARGS = ("messages", "tools", "tool_choice", "forced_call", "parallel_tool_calls",
+                              "continue_final_message")
 
     def request_kwargs(self) -> frozenset[str]:
         return super().request_kwargs() | {"reasoning_effort", "chat_template_kwargs", *self.PREPROCESS_ONLY_KWARGS}
