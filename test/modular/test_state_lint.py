@@ -181,6 +181,9 @@ OWN_HOOKS = {
         "under MTP a verify step settles the GDN state and reads and writes the draft seed"
     ),
     ("mstar/model/inkling2/submodules.py", "LLMSubmodule", "node_step"): "the conv Value's step, beside the KV cache's",
+    ("mstar/model/inkling2/submodules.py", "LLMSubmodule", "bind_state"): (
+        "caps the capture ladders by the conv slots, known once the handle binds"
+    ),
 }
 
 
