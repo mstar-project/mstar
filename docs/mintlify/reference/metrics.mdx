@@ -134,10 +134,10 @@ Histogram. Worker time per completed step, from handoff to the GPU thread or the
 Histogram. Engine steps: rows the step's forward ran.
 
 `mstar_prefix_cache_query_tokens_total{model_name, component}` <br />
-Counter. Prompt tokens of the walks the prefix cache keys, counted once per walk a request runs, whatever its hit. A request that opted out (`prefix_cache: false`) isn't counted. In a tensor-parallel instance only the lead rank counts.
+Counter. Prompt tokens looked up in the prefix cache: a request's whole keyed prompt, counted at its first lookup, once per component, however many walks and KV pools it has. A step tried again and the rebuild of a dropped request add nothing. A request that opted out (`prefix_cache: false`) isn't counted. In a tensor-parallel instance only the lead rank counts.
 
 `mstar_prefix_cache_hit_tokens_total{model_name, component}` <br />
-Counter. Of those, the tokens the request skipped: the prefix every cache and state pool on the component could restore, so a recurrent-state snapshot or a drafter's KV that holds less shortens it. Counted once per component, however many KV pools it has.
+Counter. Of those, the tokens the request skipped: the prefix every KV and state pool on the component could restore, so a recurrent-state snapshot or a drafter's KV that holds less shortens it. When a refused step is tried again and skips more, only the difference is added. The rebuild of a dropped request adds nothing, though it can reuse its own pages.
 
 `mstar_kv_preemptions_total{model_name, component}` <br />
 Counter. Requests selected for host offload or drop when pages are needed.

@@ -149,11 +149,11 @@ class StepRunner:
         self._staged: tuple | None = None
         # (step key, ready, step) of the last pre_admit whose stage is still up
         self._pre_admitted: tuple | None = None
-        # node -> (tokens of the keyed walks given a prefix, tokens that prefix skipped), cumulative: what
+        # node -> (prompt tokens looked up, tokens of them skipped), cumulative: what
         # `mstar_prefix_cache_{query,hit}_tokens_total` count (`apply_cached_prefix`)
         self.prefix_tokens: dict[str, tuple[int, int]] = {}
-        # rid -> node -> the walk and prefix last counted there, so a step prepared again is not counted twice
-        self._prefix_counted: dict[str, dict[str, tuple]] = {}
+        # rid -> node -> how far into its prompt `prefix_tokens` counts it as skipped there
+        self._prefix_counted: dict[str, dict[str, int]] = {}
 
     def resolve_cached_prefix(
         self, rid: str, node_name: str, graph_walk: str, inputs,
@@ -190,24 +190,24 @@ class StepRunner:
     ) -> None:
         """Give every resource the agreed prefix, with the untrimmed inputs.
 
-        The node counts the walk's tokens as looked up and the prefix's as
-        skipped, once: the agreed prefix is what the step skips, after every
-        cap and a first chunk's decline. A scheduler's measure only resolves,
-        and a step prepared again applies the same prefix to the same walk.
+        The node counts a request's whole prompt as looked up at its first
+        prefix, and as skipped the furthest into it any prefix reached. So its
+        later walks and a step prepared again add only what they skip past that.
         """
         for key in self._sweep(self._node_order, self._order, node_name):
             self._resources[key].apply_cached_prefix(
                 rid, node_name, graph_walk, inputs, prefix,
             )
-        if prefix is None:
+        if prefix is None or prefix.prompt is None:
             return
         counted = self._prefix_counted.setdefault(rid, {})
-        walk = (graph_walk, inputs.input_seq_len, prefix)
-        if counted.get(node_name) != walk:
-            counted[node_name] = walk
-            queried, hit = self.prefix_tokens.get(node_name, (0, 0))
-            # one assignment, so a reader on another thread never sees half of it
-            self.prefix_tokens[node_name] = (queried + inputs.input_seq_len, hit + prefix.tokens)
+        queried, hit = self.prefix_tokens.get(node_name, (0, 0))
+        if node_name not in counted:
+            queried += prefix.prompt
+        before = counted.get(node_name, 0)
+        counted[node_name] = max(before, prefix.start + prefix.tokens)
+        # one assignment, so a reader on another thread never sees half of it
+        self.prefix_tokens[node_name] = (queried, hit + counted[node_name] - before)
 
     def lease_cached_prefix(
         self, rid: str, node_name: str, graph_walk: str,

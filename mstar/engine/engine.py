@@ -1029,7 +1029,7 @@ class Engine:
         return MappingProxyType(self._verify_cuts)
 
     def prefix_tokens(self) -> Mapping[str, tuple[int, int]]:
-        """Node -> (tokens of its keyed walks looked up, tokens the agreed prefix skipped), cumulative
+        """Node -> (prompt tokens looked up in its prefix cache, tokens of them skipped), cumulative
         (`StepRunner.apply_cached_prefix`)."""
         return MappingProxyType(self._runner.prefix_tokens)
 

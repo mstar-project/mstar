@@ -442,7 +442,7 @@ def test_a_lease_is_cut_to_the_smallest_answer_and_the_rest_given_back():
 
     matched = runner.resolve_cached_prefix("r1", NODE, WALK, ARNodeInputs(input_seq_len=100))
     leased = kv._streams["r1"]["main"].lease.pages()
-    runner.apply_cached_prefix("r1", NODE, WALK, ARNodeInputs(input_seq_len=100), matched)
+    runner.apply_cached_prefix("r1", NODE, WALK, None, matched)
 
     assert matched.tokens == PAGE_SIZE, "the runner did not take the smallest answer"
     assert kv._streams["r1"]["main"].lease.pages() == leased[:1], (
