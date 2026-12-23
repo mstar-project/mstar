@@ -17,6 +17,7 @@ from mstar.engine.precision import apply_precision
 from mstar.engine.resources.recurrent.short_conv import ShortConvAddress
 from mstar.engine.resources.recurrent.short_conv import address as conv_slots
 from mstar.model.components.norm import rms_norm_no_weight
+from mstar.model.inkling2 import submodules
 from mstar.model.inkling2.components import language_model
 from mstar.model.inkling2.components.language_model import (
     AttnResidual,
@@ -26,7 +27,7 @@ from mstar.model.inkling2.components.language_model import (
     MessageResidual,
     StepInputs,
 )
-from mstar.model.inkling2.config import Inkling2Config
+from mstar.model.inkling2.config import KV_CACHE, SAMPLER, SCONV, Inkling2Config
 from mstar.model.inkling2.inkling2_model import Inkling2Model
 from mstar.model.inkling2.ops.attn_res import attn_res
 from mstar.model.inkling2.ops.loop import blend_rms_norm, pair_rms_norm
@@ -303,6 +304,18 @@ def test_precision_policy_and_capture_compile_mode():
     for walk in (LLMSubmodule.DECODE_WALK, LLMSubmodule.PREFILL_WALK, MIXED):
         assert sub.capture_compile_mode(walk) == DETERMINISTIC_COMPILE_MODE
         assert compile_kwargs(sub.capture_compile_mode(walk))["options"] == {"deterministic": True}
+
+
+def test_the_capture_ladders_stop_at_the_sconv_slots(monkeypatch):
+    """Each live request holds an SCONV slot, so no captured decode or mixed step is wider than the slots."""
+    monkeypatch.setattr(submodules, "openable", lambda handle: handle)
+    sub = LLMSubmodule(nn.Module(), _tiny_config())
+    for slots, decode, mixed in ((65, 64, [4, 16, 64]), (256, 256, [4, 16, 64, 128, 256])):
+        sub.bind_state({KV_CACHE: None, SAMPLER: None, SCONV: slots})
+        sizes = {c.capture_graph_walk: c.capture_batch_sizes
+                 for c in sub.get_accelerator_graph_configs(torch.device("cpu"))}
+        assert max(sizes[LLMSubmodule.DECODE_WALK]) == decode
+        assert sizes[MIXED] == mixed
 
 
 # each row's ring of convolution inputs, as a nospec deployment declares it
