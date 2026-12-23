@@ -139,8 +139,7 @@ class Inkling2Model(MultimodalDecoderModel):
                     ATTN_SWA: Read(mask=Window(c.sliding_window), op=Attend(**heads, position_bias=c.sliding_window),
                                    layers=c.sliding_visits),
                 },
-                # Relative attention and the drafter's per-step RoPE have no fixed table at the context boundary.
-                verify_span=k + 1, lookahead=0, verify_past_end=bool(k),
+                verify_span=k + 1, lookahead=0,
             ),
             Value(
                 SCONV, nodes={"LLM"}, layers=frozenset(range(c.num_visits)),
@@ -178,7 +177,7 @@ class Inkling2Model(MultimodalDecoderModel):
                     entry=KVEntry(heads=dc.num_key_value_heads, head_dim=dc.head_dim),
                     # a counter: the drafter rotates its queries and keys itself, as vLLM's does (`_DraftAttention`)
                     max_len=dc.max_position_embeddings, positions=Positions(),
-                    reads=draft_reads, verify_span=k + 1, lookahead=0, verify_past_end=True,
+                    reads=draft_reads, verify_span=k + 1, lookahead=0,
                 ),
                 Value(
                     DRAFT_RNN, nodes={"LLM"}, layers=frozenset({0}),

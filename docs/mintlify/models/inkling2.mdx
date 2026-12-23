@@ -141,7 +141,7 @@ Each decode step drafts 7 tokens, the checkpoint's `block_size` minus one, and t
 | `method` | `dspark` | `dspark`. |
 | `mode` | `auto` | When the engine plans each verify step. `asynchronous` plans it while the last step runs, and the server refuses to start where it can't. `synchronous` plans it after the last step is done. `auto` plans it while the last step runs where it can, and after it elsewhere. |
 
-The draft count is not a setting. With drafting enabled, a `repetition_penalty` other than 1 is refused (as on other drafting models), and a config that drafts can't turn on logprobs (`enable_logprobs`), since a verify step reports none.
+The draft count is not a setting. With drafting enabled, a `repetition_penalty` other than 1 is refused (as on other drafting models), and a config that drafts can't turn on logprobs (`enable_logprobs`), since a verify step reports none. A request for more than one token gets 15 fewer tokens of room under the context, or 7 fewer under `mode: synchronous`, because a verify step writes its drafts past the end of the reply.
 
 ## Limits {#limits}
 
