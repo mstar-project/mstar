@@ -3,8 +3,7 @@
 Vendored from vLLM's ``model_executor/layers/mamba/ops/ssd_*.py`` (Apache-2.0),
 adapted from Tri Dao and Albert Gu's mamba-ssm. Kept intact apart from removing
 vLLM couplings, adding optional pool-indexed initial states and chunk-boundary
-state scattering, skipping 0-length padding chunks for CUDA graph capture, and
-updating post-chunk states in place when dtypes match.
+state scattering, and skipping 0-length padding chunks for CUDA graph capture.
 """
 
 from mstar.utils.mamba_ssd.ssd_combined import (

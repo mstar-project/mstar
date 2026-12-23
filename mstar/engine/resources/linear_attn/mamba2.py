@@ -3,14 +3,16 @@
 Same shape as ``gdn.py``: the pool's addressing arrives through
 ``ctx.plan_results`` and its per-layer blocks as plain tensor arguments, one
 wrapper per (label, walk) plans the batch, and the layer reaches both through
-the contract's ``causal_conv`` and ``mamba2``. The conv half reuses ``mstar.utils.causal_conv1d``; the
-recurrence is ``mamba2_kernels``: an in-place slot-indexed Triton step for
-decode and the sequential scan for prefill.
+the contract's ``causal_conv`` and ``mamba2``. The conv half reuses
+``mstar.utils.causal_conv1d`` and the recurrence uses ``mamba2_kernels``: an
+in-place slot-indexed Triton step for decode, vendored vLLM varlen SSD kernels
+(``mstar.utils.mamba_ssd``) for CUDA prefill, and the sequential scan on CPU and
+split steps.
 
-Decode is the hot path of a full-duplex model (one token per session per tick,
-every layer, every 80 ms) and is CUDA-graph safe: the step kernel reads the
-pool through the plan's slot buffer and writes it back in place. Prefill is a
-system prompt, short and rare, and runs eagerly on gathered state.
+Both decode and CUDA prefill are CUDA-graph safe: decode reads and updates the
+pool in place through per-row slot indices, and prefill stages conv metadata,
+varlen chunk layouts, and optional snapshot indices into fixed-address
+per-``(bucket, slot, label)`` buffers.
 """
 
 from __future__ import annotations
@@ -175,8 +177,13 @@ class Mamba2Manager(LinearAttnManager):
         if (
             self._pool is not None
             and self._pool.config.prefix_slots > 0
-            and any(self._pool.keyed_walks(seg.label) for seg in step.segments or ())
-            and self._pool.chunk_alignment < self.geometry.conv_kernel_size - 1
+            and (
+                self._null_slot_id < 0
+                or (
+                    any(self._pool.keyed_walks(seg.label) for seg in step.segments or ())
+                    and self._pool.chunk_alignment < self.geometry.conv_kernel_size - 1
+                )
+            )
         ):
             return False
         return True

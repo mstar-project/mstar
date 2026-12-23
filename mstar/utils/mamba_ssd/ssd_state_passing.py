@@ -167,12 +167,10 @@ def _state_passing_fwd(
     batch = last_chunk_indices.shape[0]
     assert dA_cumsum.shape == (nheads, nchunks, chunk_size)
     out_dtype = states.dtype if out_dtype is None else out_dtype
-    # Safe to update in place when dtypes match: each program reads and writes
-    # its own sequence's chunks strictly in ascending chunk order.
-    if out_dtype == states.dtype:
-        out = states
-    else:
-        out = torch.empty((nchunks, nheads, dim), device=states.device, dtype=out_dtype)
+    # Allocate a separate output tensor rather than updating states in place:
+    # Triton's @triton.autotune replays the kernel multiple times on the first
+    # launch against the same buffers, so mutating states_ptr would corrupt that call.
+    out = torch.empty((nchunks, nheads, dim), device=states.device, dtype=out_dtype)
 
     use_init_indices = initial_states is not None and initial_state_indices is not None
     if use_init_indices:

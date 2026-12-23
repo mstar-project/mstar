@@ -273,7 +273,7 @@ def _chunk_scan_fwd_kernel(
         has_prev = (~is_first_chunk) | init_has_state
     elif HAS_INITSTATES:
         init_slot = seq_idx.to(tl.int64)
-        has_prev = tl.full([], True, tl.int1)
+        has_prev = True
     else:
         init_slot = seq_idx.to(tl.int64)
         has_prev = ~is_first_chunk
