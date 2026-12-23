@@ -383,6 +383,11 @@ class Resource(ResidentHooks, ABC):
         resource that holds only some lengths."""
         return prefix
 
+    def next_step_len(self, rid: str, node_name: str, graph_walk: str) -> int | None:
+        """The tokens the request's next step of this walk writes, for a resource that was handed them with the
+        request, before the step's inputs exist (`Engine.next_step_len`). None where it can't say."""
+        return None
+
     @property
     def chunk_alignment(self) -> int:
         """Tokens a cut prefill chunk is a multiple of, so that each chunk starts on a
