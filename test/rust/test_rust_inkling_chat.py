@@ -1,7 +1,7 @@
 """Inkling 2 chat on mstar-server (``InklingChat``, rust/server/src/adapters/inkling.rs).
 
 Each chat goes to mstar-server over HTTP and the real bridge, as test_rust_glm_chat.py sends GLM's. A chat
-reaches the backend as ``InklingChatAdapter`` builds it (the messages, tools and a forced call's opening), or is
+reaches the backend as ``InklingChatAdapter`` builds it (the messages, tool fields and forced call), or is
 refused with its 400 in OpenAI's error envelope. The reply comes back split into reasoning, content and tool
 calls, whole and streamed, in every chunking of the model's bytes. Skipped unless the ``mstar_rust`` extension
 is installed and the server binary is built."""
@@ -49,18 +49,31 @@ CASES = {
     "plain": _chat(temperature=0.3, max_tokens=16, reasoning_effort="low"),
     "tools": _chat(tools=[WEATHER, TIME], tool_choice="auto"),
     "agent-turn": {"model": MODEL, "messages": AGENT_TURN, "tools": [WEATHER, TIME]},
-    "forced-one": _chat(tools=[WEATHER], tool_choice="required"),
-    "forced-named": _chat(tools=[WEATHER, TIME], tool_choice={"type": "function", "function": {"name": "get_time"}}),
+    "required": _chat(tools=[WEATHER, TIME], tool_choice="required"),
+    "required-one": _chat(tools=[WEATHER], tool_choice="required", parallel_tool_calls=False),
+    # the request's own tools count, not a developer turn's
+    "required-one-beside-a-developer-tool": {"model": MODEL, "messages": [
+        {"role": "developer", "content": "French.", "tools": [TIME]}, {"role": "user", "content": "hi"}],
+        "tools": [WEATHER], "tool_choice": "required"},
+    "required-of-a-developer-tool": {"model": MODEL, "messages": [
+        {"role": "developer", "content": "French.", "tools": [TIME]}, {"role": "user", "content": "hi"}],
+        "tool_choice": "required"},
+    "named": _chat(tools=[WEATHER, TIME], tool_choice={"type": "function", "function": {"name": "get_time"}}),
     "tool-choice-none": _chat(tools=[WEATHER], tool_choice="none"),
     "parallel-off": _chat(tools=[WEATHER], parallel_tool_calls=False),
     "template-kwargs": _chat(chat_template_kwargs={"reasoning_effort": "high"}),
-    # refusals, in the adapter's order
-    "forced-of-two": _chat(tools=[WEATHER, TIME], tool_choice="required"),
-    "required-without-tools": _chat(tool_choice="required"),
-    "named-unknown": _chat(tools=[WEATHER], tool_choice={"type": "function", "function": {"name": "nope"}}),
+    "stop-strings": _chat(stop=["END", "\n\n"]),
+    # a developer turn's tools, which the prompt declares, and an open final turn
+    "continued-with-developer-tools": {"model": MODEL, "messages": [
+        {"role": "developer", "content": "French.", "tools": [TIME]}, {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "Bonjour"}], "tools": [WEATHER], "continue_final_message": True},
+    # refusals (stop's own are GLM's cases: the parsing is shared); a chat with two faults gets the first one the
+    # adapter checks, stop before the tool fields
+    "stop-before-tool-choice": _chat(tools=[WEATHER], tool_choice="any", stop=5),
     "tool-choice-any": _chat(tools=[WEATHER], tool_choice="any"),
     "parallel-not-a-bool": _chat(tools=[WEATHER], parallel_tool_calls="no"),
     "reply-prefix": _chat(reply_prefix=M),
+    "forced-call": _chat(tools=[WEATHER], forced_call="get_weather"),
     "legacy-functions": _chat(functions=[WEATHER["function"]]),
     "arguments-not-json": {"model": MODEL, "messages": [
         {"role": "user", "content": "hi"},
@@ -102,6 +115,12 @@ def test_an_inkling_chat_reaches_the_backend_as_the_adapter_builds_it(case, serv
         want.text, want.input_modalities, want.output_modalities, want.model_kwargs, want.prompt_parts)
 
 
+_DEVELOPER_TOOLS = [
+    {"role": "developer", "content": "Use a clock.", "tools": [TIME]},
+    {"role": "user", "content": "What time is it?"},
+]
+_CLOCK_REPLY = f"{M}{TEXT}visible{END}" + _call("get_time", "{}")
+
 REPLY_CASES = {
     "reasoning-then-text": ({}, f"{M}{THINK}Two plus two.{END}{M}{TEXT}It is 4.{END}", "stop", False),
     "tool-call": ({"tools": [WEATHER]}, f"{M}{THINK}Need weather.{END}" + _call("get_weather", '{"city":"Paris"}'),
@@ -121,6 +140,8 @@ REPLY_CASES = {
     # a named function's call is the reply, which ends with it
     "forced-named": ({"tools": [WEATHER, TIME], "tool_choice": {"type": "function", "function": {
         "name": "get_weather"}}}, f'{{"city":"Oslo"}}}}{END}' + _call("get_time", "{}"), "stop", True),
+    "required-of-two": ({"tools": [WEATHER, TIME], "tool_choice": "required"},
+                        f"{M}{THINK}Look it up.{END}" + _call("get_weather", '{"city":"Oslo"}'), "stop", False),
     "parallel-off": ({"tools": [WEATHER], "parallel_tool_calls": False},
                      _call("get_weather", '{"city":"Rome"}') + _call("get_weather", '{"city":"Nice"}'), "stop", True),
     "cut-inside-a-call": ({"tools": [WEATHER]}, f'{M}get_weather{CALL}{{"name":"get_weather","args":{{"city":"Pa',
@@ -137,7 +158,10 @@ REPLY_CASES = {
     # read past the stop token, as under ignore_eos: it closes its block as an end of message would
     "past-end-sampling": ({"tools": [WEATHER]}, f"{M}{TEXT}hi{STOP}{M}{TEXT}more{END}"
                           + _call("get_weather", '{"city":"Rome"}').replace(END, STOP), "stop", False),
-    # tools sent with tool_choice none: a call the model writes anyway drops, as vLLM drops it
+    "developer-auto": ({"messages": _DEVELOPER_TOOLS, "tool_choice": "auto"}, _CLOCK_REPLY, "stop", False),
+    "developer-none": ({"messages": _DEVELOPER_TOOLS, "tool_choice": "none"}, _CLOCK_REPLY, "stop", False),
+    "developer-none-empty": ({"messages": _DEVELOPER_TOOLS, "tool_choice": "none", "tools": []},
+                             _CLOCK_REPLY, "stop", False),
     "none-drops-calls": ({"tools": [WEATHER], "tool_choice": "none"},
                          f"{M}{TEXT}visible{END}" + _call("get_weather", '{"city":"Rome"}'), "stop", False),
     "spaces-before-the-arguments": ({"tools": [WEATHER]}, f'{M}get_weather{CALL}{{"name":"get_weather","args":'
@@ -157,6 +181,7 @@ REPLY_EXPECTED = {
     "two-calls-then-stop-included": ("", "Done.", _TWO_CALLS, "tool_calls"),
     "forced-one": ("", "", [_OSLO], "tool_calls"),
     "forced-named": ("", "", [_OSLO], "tool_calls"),
+    "required-of-two": ("Look it up.", "", [_OSLO], "tool_calls"),
     "parallel-off": ("", "", [_ROME], "tool_calls"),
     "cut-inside-a-call": ("", "", [{"name": "get_weather", "arguments": '{"city":"Pa'}], "length"),
     "tool-error-and-raw-call": ("", "boomdo it", [], "stop"),
@@ -166,6 +191,9 @@ REPLY_EXPECTED = {
     "headerless": ("", "just text, é and 中文", [], "stop"),
     "header-without-kind": ("", "hello", [], "stop"),
     "past-end-sampling": ("", "himore", [_ROME], "tool_calls"),
+    "developer-auto": ("", "visible", [{"name": "get_time", "arguments": "{}"}], "tool_calls"),
+    "developer-none": ("", "visible", [], "stop"),
+    "developer-none-empty": ("", "visible", [], "stop"),
     "none-drops-calls": ("", "visible", [], "stop"),
     "spaces-before-the-arguments": ("", "", [_ROME], "tool_calls"),
 }
@@ -201,3 +229,59 @@ def test_mstar_server_splits_an_inkling_reply(case):
                 assert [c["function"] for c in msg.get("tool_calls", [])] == calls, chunking
                 assert ("tool_calls" in msg) == bool(calls), chunking
                 assert choice["finish_reason"] == want_finish, chunking
+
+
+@pytest.mark.parametrize("only_image", [False, True])
+def test_inkling_images_keep_their_order_and_stay_out_of_model_kwargs(tmp_path, only_image):
+    from types import SimpleNamespace
+
+    from test_rust_openai_adapters import PNG
+
+    from mstar.api_server.rust_frontend import CHAT_TEMPLATE_ENV, chat_template_facts
+
+    served = SimpleNamespace(prompt_limit=lambda: 8192, media=(SimpleNamespace(modality="image"),))
+    adapter = ADAPTER_REGISTRY[MODEL]
+    env = {CHAT_TEMPLATE_ENV: json.dumps(chat_template_facts(adapter, served))}
+    image = {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{PNG}"}}
+    parts = [image] if only_image else [image, {"type": "text", "text": "Compare."}, image]
+    body = _chat(messages=[{"role": "user", "content": parts}])
+    want = adapter.chat_to_request(_python_request(body), tmp_path, ChatLimits.of(served))
+    assert len(want.file_paths["image"]) == (1 if only_image else 2)
+    assert PNG not in json.dumps(want.model_kwargs)
+    assert want.model_kwargs["messages"][0]["content"][0] == {"type": "image"}
+    stub = _GlmStub()
+    with _model_stack(MODEL, stub, env) as (port, _upload):
+        status, data = _post(port, "/v1/chat/completions", body, timeout=30)
+        assert status == 200, data
+        sub = stub.submitted[-1]
+        assert len(sub["files"]["image"]) == len(want.file_paths["image"])
+        assert _submission(sub["text"], sub["in"], sub["out"], sub["mk"], sub["parts"]) == _submission(
+            want.text, want.input_modalities, want.output_modalities, want.model_kwargs, want.prompt_parts)
+
+
+@pytest.mark.parametrize("bad", ["no-encoder", "empty-url", "audio", "tool", "bad-text", "bad-url"])
+def test_refused_inkling_images_leave_no_uploads(tmp_path, bad):
+    from pathlib import Path
+
+    from test_rust_openai_adapters import PNG
+
+    from mstar.api_server.rust_frontend import CHAT_TEMPLATE_ENV
+
+    images = bad != "no-encoder"
+    url = {"empty-url": "", "audio": "data:audio/wav;base64,AA=="}.get(bad, f"data:image/png;base64,{PNG}")
+    parts = [{"type": "text", "text": "Describe."}, {"type": "image_url", "image_url": {"url": url}}]
+    if bad == "bad-text":
+        parts.append({"type": "text", "text": 1})
+    if bad == "bad-url":
+        parts.append({"type": "image_url", "image_url": "invalid"})
+    body = _chat(messages=[{"role": "user", "content": parts}])
+    if bad == "tool":
+        body.update(tools=[WEATHER], parallel_tool_calls="invalid")
+    with pytest.raises(ValueError):
+        ADAPTER_REGISTRY[MODEL].chat_to_request(_python_request(body), tmp_path, ChatLimits(images=images))
+    assert not list(tmp_path.iterdir())
+    stub = _GlmStub()
+    with _model_stack(MODEL, stub, {CHAT_TEMPLATE_ENV: json.dumps({"images": images})}) as (port, upload):
+        status, data = _post(port, "/v1/chat/completions", body, timeout=30)
+        assert status == 400, data
+        assert not stub.submitted and not list(Path(upload).iterdir())

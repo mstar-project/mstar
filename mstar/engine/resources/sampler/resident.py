@@ -2,9 +2,10 @@
 
 Each request's per-row scalars (temperature, top-k, top-p, seed, penalty and
 whatever else the spec enables) are narrow cells of the planner's rows,
-written whenever its row is written whole: a new, displaced or stale row, and
-a config update marks it stale. A captured step gathers them itself, off the
-row of planner slots, so a resident step stages none of them on the host.
+written where they differ when the planner compares a row with the host: a
+new or displaced row, and one a config update touches. A captured step
+gathers them itself, off the row of planner slots, so a resident step stages
+none of them on the host.
 
 What only the device knows stays by the sampler's own row, which a request
 keeps from registration to removal (`SamplerBuffers`): the RNG offset, the
@@ -18,7 +19,7 @@ row, the in-graph scatter host-planned steps use, with no copy to keep in step.
 """
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -141,22 +142,23 @@ class SamplerCells:
     # The cells
 
     def set_config(self, rid: int, cfg: SamplingConfig, windowed: bool, stale: bool = False) -> None:
-        """``rid``'s cells for ``cfg``; with ``stale``, its row is rewritten by
-        the next step that reads it. Set before the mark, so a rewrite racing
-        the update reads the new cells or is followed by one that does."""
+        """``rid``'s cells for ``cfg``; with ``stale``, its row is compared with
+        them by the next step that reads it (`ResidentPlanner.touch`). Set before
+        the touch, so a comparison racing the update reads the new cells or is
+        followed by one that does."""
         values = scalar_values(cfg, windowed)
         self._cells[rid] = [enc(values[f.name]) for enc, f in zip(self._encoders, self.fields, strict=True)]
         if stale:
-            self._planner.mark_stale(rid)
+            self._planner.touch(rid)
 
     def drop(self, rid: int) -> None:
         self._cells.pop(rid, None)
 
-    def row(self, rid: int, slot: int, sampler_row: int, row: list[int]) -> None:
-        """``rid``'s cells into its row, and the sampler row its slot now stands for."""
-        for table, cell in zip(self._tables, self._cells.get(rid, self._defaults), strict=True):
-            row[table.col] = cell
-        self._row_of_slot[slot] = sampler_row
+    def rows(self, rids: Sequence[int], slots: np.ndarray, sampler_rows: Sequence[int], rows: np.ndarray) -> None:
+        """Each of ``rids``' cells into its row of ``rows``, and the sampler row each slot now stands for."""
+        cells, defaults = self._cells, self._defaults
+        rows[:, [table.col for table in self._tables]] = [cells.get(rid, defaults) for rid in rids]
+        self._row_of_slot[slots] = sampler_rows
 
     # The step's sampler rows
 

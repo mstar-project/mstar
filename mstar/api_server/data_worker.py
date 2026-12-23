@@ -47,7 +47,7 @@ from mstar.communication.tensors import (
     create_tensor_communication_manager,
 )
 from mstar.distributed.base import node_group_axis_sizes
-from mstar.engine.resources.kv.config import KVSpec, prefix_caches_by_rank
+from mstar.engine.resources.kv.config import KVSpec, prefix_caches_by_rank, step_end
 from mstar.engine.resources.kv.keys import PageItem, chain, end_key, fingerprint, page_items, variant_root
 from mstar.engine.resources.lora.config import LORA_ADAPTER_KWARG, LORA_DIGEST_KWARG
 from mstar.engine.resources.position.config import MAX_POSITION_KWARG
@@ -1583,8 +1583,13 @@ class PreprocessWorkerThread:
         entries: dict[str, int] = {}
         total = sum(span.length for span in layout)
         pages: list[list[int]] = [[] for _ in range(-(-total // page_size))]
-        at = 0
-        for span in layout:
+        at = step_start = stop = 0
+        for i, span in enumerate(layout):
+            if i == stop:
+                stop, step_start = step_end(layout, i), at
+                step_length = sum(s.length for s in layout[i:stop])
+                # by source, a tensor that holds the whole step's ids, which each ids span reads at its offset
+                whole: dict[str, list[int]] = {}
             if span.kind not in ("ids", "digest"):
                 raise ValueError(f"a span of kind {span.kind!r}")
             if span.walk not in walks:
@@ -1594,11 +1599,16 @@ class PreprocessWorkerThread:
                 )
             touched = range(at // page_size, -(-(at + span.length) // page_size))
             if span.kind == "ids":
-                entry = entries.get(span.source, 0)
-                entries[span.source] = entry + 1
-                if entry >= len(tensors.get(span.source, ())):
-                    raise ValueError(f"ids span {entry} of {span.source!r} has no entry to key")
-                ids = tensors[span.source][entry].flatten().tolist()
+                if span.source not in whole:
+                    entry = entries.get(span.source, 0)
+                    entries[span.source] = entry + 1
+                    if entry >= len(tensors.get(span.source, ())):
+                        raise ValueError(f"ids span {entry} of {span.source!r} has no entry to key")
+                    ids = tensors[span.source][entry].flatten().tolist()
+                    if span.length < step_length == len(ids):
+                        whole[span.source] = ids
+                if span.source in whole:
+                    ids = whole[span.source][at - step_start:at - step_start + span.length]
                 if not len(ids) == span.length == span.advance:
                     raise ValueError(
                         f"an ids span of length {span.length} and advance "

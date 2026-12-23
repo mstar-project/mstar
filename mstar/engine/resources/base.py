@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from enum import IntEnum
@@ -59,6 +59,16 @@ class CGSlotSpec:
         if kind in (AcceleratorGraphConfigType.BASIC_BATCHED, PiecewiseConfigType.BATCHED):
             return self.bucket.num_tokens // max(self.bucket.bs, 1)
         return self.bucket.num_tokens
+
+    @property
+    def walks(self) -> frozenset[str]:
+        """The walks this capture replays on: its own, and a whole forward's other replay walks
+        (a piecewise region replays on its own walk only)."""
+        from mstar.engine.accelerator_graph_config import AcceleratorGraphConfig
+
+        if isinstance(self.config, AcceleratorGraphConfig):
+            return frozenset({self.bucket.graph_walk, *self.config.replay_graph_walks})
+        return frozenset({self.bucket.graph_walk})
 
     def __str__(self) -> str:
         return f"{self.bucket} slot={self.slot}"
@@ -163,11 +173,15 @@ class CachedPrefix(NamedTuple):
     """How much of a walk's input a resource already holds for ``label``.
 
     ``tokens`` counts the walk's leading inputs held, and ``position`` is the
-    stream's position counter once they are skipped.
+    stream's position counter once they are skipped. The walk starts ``start``
+    tokens into a prompt of ``prompt`` keyed tokens. ``prompt`` is None where the
+    lookup isn't the prompt's own, as for a rebuild, which finds its own pages.
     """
     label: str
     tokens: int
     position: int
+    start: int = 0
+    prompt: int | None = None
 
 
 @dataclass(slots=True)
@@ -373,11 +387,22 @@ class Resource(ResidentHooks, ABC):
         resource that holds only some lengths."""
         return prefix
 
+    def next_step_len(self, rid: str, node_name: str, graph_walk: str) -> int | None:
+        """The tokens the request's next step of this walk writes, for a resource that was handed them with the
+        request, before the step's inputs exist (`Engine.next_step_len`). None where it can't say."""
+        return None
+
     @property
     def chunk_alignment(self) -> int:
         """Tokens a cut prefill chunk is a multiple of, so that each chunk starts on a
         position this resource can keep state at (`Engine.chunk_alignment`). 1 cuts anywhere."""
         return 1
+
+    def unaligned_rows(self, rids: Collection[str]) -> Collection[str]:
+        """Those of ``rids`` whose state this resource keeps at no chunk end, so their cut
+        chunks don't take `chunk_alignment` (`Engine.unaligned_rows`)."""
+        del rids
+        return ()
 
     def apply_cached_prefix(
         self, rid: str, node_name: str, graph_walk: str,

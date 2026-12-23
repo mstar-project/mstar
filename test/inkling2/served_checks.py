@@ -10,7 +10,7 @@ Negative controls: the output must leave the reference's greedy runs with the lo
 distance bias off within ``CONTROL_STEPS`` tokens (the oracle leaves them within 3 to 8).
 
 Contract: streamed text equals non-streamed; two identical requests return the same text; ``max_output_tokens``
-of 1 and 2 return exactly that many tokens; malformed ``model_kwargs`` and a ``reasoning_effort`` the chat template
+of 1 and 2 return exactly that many tokens; malformed ``model_kwargs`` and a ``reasoning_effort`` the prompt
 refuses are each a 400, and the server answers normally afterwards; ``reasoning_effort`` sent in
 ``chat_template_kwargs`` acts as the top-level one; a stream cancelled mid-reply leaves it healthy.
 
@@ -33,7 +33,6 @@ sys.path.insert(0, str(Path(__file__).parent))
 from record import MODEL, prompts  # noqa: E402
 
 BASE = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8000"
-ORACLE = Path(os.environ["INKLING2_ORACLE"])
 # where the reference's top two are this close, the kernels decide; Phi-4-multimodal's served checks allow the same
 TIE = 0.5
 CONTROL_STEPS = 12
@@ -75,8 +74,13 @@ def first_diff(a: list[str], b: list[str]) -> int | None:
     return k if k is not None or len(a) == len(b) else min(len(a), len(b))
 
 
+def oracle() -> Path:
+    """`record.py`'s OUT_DIR, read on use so `served_checks_vision.py` imports the helpers without it."""
+    return Path(os.environ["INKLING2_ORACLE"])
+
+
 def check_parity(name: str, got: list[str], tok, fails: list[str], tag: str) -> None:
-    rec = torch.load(ORACLE / f"{name}.pt")
+    rec = torch.load(oracle() / f"{name}.pt")
     want = [tok.decode([i]) for i in rec["output_ids"].tolist()]
     k = first_diff(got, want)
     if k is None:
@@ -89,7 +93,7 @@ def check_parity(name: str, got: list[str], tok, fails: list[str], tag: str) -> 
     if not ok:
         fails.append(f"{tag} {name} leaves the oracle at token {k}, where its top-2 gap is {gap:.3f} >= {TIE}")
     for mechanism in CONTROLS:
-        control = [tok.decode([i]) for i in torch.load(ORACLE / f"control_{mechanism}_{name}.pt")["output_ids"]]
+        control = [tok.decode([i]) for i in torch.load(oracle() / f"control_{mechanism}_{name}.pt")["output_ids"]]
         c = first_diff(got, control)
         if c is None or c >= CONTROL_STEPS:
             fails.append(f"{tag} {name} follows the {mechanism} control for {c} tokens")
@@ -126,7 +130,7 @@ def main() -> int:
                         timeout=60)
     if bad.status_code != 400:
         fails.append(f"a malformed model_kwargs returned {bad.status_code}, not 400")
-    # a value only the model's chat template refuses
+    # a value only the model's prompt refuses
     for effort in ("bogus", 1.5):
         bad = requests.post(f"{BASE}/generate", timeout=60, data={
             "text": sky, "streaming": "false", "model_kwargs": json.dumps({"reasoning_effort": effort})})

@@ -255,6 +255,9 @@ class Qwen3ASRModel(MultimodalDecoderModel):
             clip = torch.nn.functional.pad(clip, (0, min_samples - clip.numel()))
         return super().intake(prompt, [TEXT, "audio"], {"audio_inputs": [clip]}, None, **kwargs)
 
+    def warmup_preprocess(self) -> None:
+        """Nothing to build: `_prompt_ids` calls the tokenizer itself, not `encode_ids`."""
+
     def _prompt_ids(
         self, parts: list[PromptPart], raw: dict[str, list[torch.Tensor]], **kwargs,
     ) -> torch.Tensor:

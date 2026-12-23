@@ -12,7 +12,9 @@ from typing import TYPE_CHECKING, Any, overload
 
 import torch
 
+from mstar.engine.resources.recurrent.short_conv import ShortConvAddress, store_tail
 from mstar.engine.resources.sampler.utils import FUSED_DRAW_MAX_VOCAB, FusedDrawArgs
+from mstar.engine.resources.sampler.verify import DraftArgs
 from mstar.engine.resources.step import PIECEWISE_WALK, Segment, StepHandle
 from mstar.engine.state.contract import (
     EMPTY,
@@ -27,6 +29,7 @@ from mstar.engine.state.contract import (
     Reached,
     Sampler,
     SeqShard,
+    ShortConv,
     read_layers,
 )
 from mstar.engine.verify_cut import SpecCounts
@@ -498,6 +501,14 @@ class ArrayHandle(StepHandle):
         resource that runs it and the fields' views, in the order of ``kind.writes``."""
         raise self._unsupported(f"an update of type {kind.__name__}")
 
+    def _short_conv_address(
+        self, pos: torch.Tensor, *, span: int | None = None, last: torch.Tensor | None = None,
+    ) -> ShortConvAddress:
+        raise self._unsupported("short_conv_address")
+
+    def _read_rows(self, read: str) -> tuple[torch.Tensor, torch.Tensor]:
+        raise self._unsupported("read_rows")
+
     def _openable(self) -> int:
         raise self._unsupported("openable")
 
@@ -521,6 +532,7 @@ class SamplerHandle(StepHandle):
         self._open = False
         self._drawn = 0
         self._fused = False
+        self._drafted = False  # the open step's drafts were drawn with `draft_args`
         self._step = None  # the open step, whose arrays a `verify` settles
 
     def _refusal(self, cause: str) -> ValueError:
@@ -533,6 +545,7 @@ class SamplerHandle(StepHandle):
         self.rows = step.ctx.padded_request_ids
         self._drawn = 0
         self._fused = False
+        self._drafted = False
         self._step = step
 
     def check_step(self, step) -> None:
@@ -550,6 +563,7 @@ class SamplerHandle(StepHandle):
     def end_step(self, step) -> None:
         self._open = False
         self._fused = False
+        self._drafted = False
         self._step = None
 
 
@@ -670,6 +684,41 @@ def mamba2(
     return run.run(x, dt, b, c, ssm_layer=ssm, a_log=a_log, d=d, dt_bias=dt_bias, label=h.label)
 
 
+@torch.compiler.disable
+def short_conv(h: ArrayHandle, layer: int | torch.Tensor) -> torch.Tensor:
+    """The declared `ShortConv`'s ``conv`` block of ``layer``, (slots, heads, ring, width), which the caller's kernels
+    read and write in place using the addressing from `short_conv_address`."""
+    _, (conv,) = h._update(ShortConv, h._layer_id(layer))
+    return conv
+
+
+@torch.compiler.disable
+def short_conv_address(
+    h: ArrayHandle, pos: torch.Tensor, *, span: int | None = None, last: torch.Tensor | None = None,
+) -> ShortConvAddress:
+    """Ring-buffer addressing for this step's `ShortConv` kernels on ``h``: pass ``span`` for a fixed-span decode or
+    verify step, or ``last`` (each row's last token, from `at_last_token`) for a prompt or mixed step. Includes prefix
+    snapshot tail copies when the declared `ShortConv` sets ``writes_snapshots``."""
+    return h._short_conv_address(pos, span=span, last=last)
+
+
+def short_conv_store_tail(
+    cache: torch.Tensor, *, x: torch.Tensor, tail: torch.Tensor | None, offset: int, width: int,
+) -> None:
+    """Copy a prompt or mixed step's ring-tail inputs (and any prefix snapshot tails) from ``x`` into ``cache`` at
+    ``offset : offset + width`` per head, using ``tail`` from `short_conv_address`."""
+    store_tail(cache, x=x, tail=tail, offset=offset, width=width)
+
+
+@torch.compiler.disable
+def read_rows(h: ArrayHandle, read: str) -> tuple[torch.Tensor, torch.Tensor]:
+    """The rows this step's read ``read`` attends, as its kernel attends them: the query offsets ``cu_seqlens_q``
+    (rows + 1,) and each row's key count, this step's tokens included (rows,), int32 on the device, for a model that
+    writes a read argument laid out by row (`Attend.position_bias`). Under a graph lease they are the capture's
+    buffers, which each replay's plan refills."""
+    return h._read_rows(read)
+
+
 def scatter(h: ShardHandle, *xs: torch.Tensor | None, dim: int | None = None):
     """This rank's share of each of ``xs``, whole on every rank, along ``dim`` (the shard's axis by default), where
     this step splits the label; ``xs`` as they are otherwise. One tensor in, one out; several in, a tuple out. None
@@ -761,12 +810,24 @@ def sample(s: SamplerHandle, logits: torch.Tensor) -> torch.Tensor:
 
 
 @torch.compiler.disable
-def verify(s: SamplerHandle, logits: torch.Tensor, drafts: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Speculative sampling: each row's ``drafts`` ``[n, k]`` checked against the target's ``logits`` ``[n * (k + 1),
-    V]``, its block of the last token and the drafts, as `sample` would draw from each position. Returns the tokens
-    ``[n, k + 1]`` and the drafts accepted per row ``[n]``, the same on every rank: the row emits its first
-    ``accepted + 1`` tokens, and a verify step settles its arrays by ``accepted + 1``. One draw of the step's, advancing
-    each kept row's sampling state."""
+def draft_args(s: SamplerHandle) -> DraftArgs:
+    """Not frozen yet. Each row's draft parameters for this step, padding rows included, for a drafter that draws in
+    its own forward: `DraftArgs.draw` draws from ``softmax(logits / T)`` at the row's temperature with no filter (the
+    argmax at 0), at its verify block's positions, and the step's `verify_sampled` then takes the logits the drafts were
+    drawn from. Once a step, before its verify; it advances no sampling state, and a draft at the same position of
+    another step draws another number."""
+    if not s._open:
+        raise s._refusal("draft_args in a step that doesn't list the sampler")
+    if not s.sampler.verify:
+        raise s._refusal("draft_args on a sampler that declares no drafts to verify")
+    if s._drawn or s._drafted:
+        raise s._refusal("draft_args after the step's draft_args or verify: the step draws its drafts once, "
+                         "before the verify that checks them")
+    s._drafted = True
+    return s.resource.draft_args(list(s.rows))
+
+
+def _check_verify(s: SamplerHandle) -> None:
     if not s._open:
         raise s._refusal("verify in a step that doesn't list the sampler")
     if not s.sampler.verify:
@@ -774,10 +835,44 @@ def verify(s: SamplerHandle, logits: torch.Tensor, drafts: torch.Tensor) -> tupl
     if not any(isinstance(declared, ArrayStep) and declared.verify for declared in s._step.state.values()):
         # the rows' entries past what they keep would stay
         raise s._refusal("verify in a step that runs no array's verify step")
+
+
+@torch.compiler.disable
+def verify(
+    s: SamplerHandle, logits: torch.Tensor, drafts: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Speculative sampling: each row's argmax ``drafts`` ``[n, k]`` checked against the target's ``logits``
+    ``[n * (k + 1), V]``, its block of the last token and the drafts, as `sample` would draw from each position.
+    Returns the tokens ``[n, k + 1]`` and the drafts accepted per row ``[n]``, the same on every rank: the row emits
+    its first ``accepted + 1`` tokens, and a verify step settles its arrays by ``accepted + 1``. One draw of the
+    step's, advancing each kept row's sampling state."""
+    _check_verify(s)
+    if s._drafted:
+        # `verify` treats a draft as a point mass: right for any draft, but it keeps fewer sampled ones
+        raise s._refusal("verify after the step's draft_args: sampled drafts must be checked "
+                         "against the logits they were drawn from with verify_sampled")
     s._drawn += 1
     if s._drawn > s.sampler.draws:
         raise s._refusal(f"draw number {s._drawn} in one step, and draws is {s.sampler.draws}")
     return s.resource.verify(list(s.rows), logits, drafts)
+
+
+@torch.compiler.disable
+def verify_sampled(
+    s: SamplerHandle, logits: torch.Tensor, drafts: torch.Tensor, draft_logits: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Not frozen yet, like `draft_args`. Speculative sampling for drafts drawn with the step's `draft_args`:
+    checks ``drafts`` ``[n, k]`` against ``logits`` ``[n * (k + 1), V]`` using ``draft_logits`` ``[n, k, V']``,
+    keeping each draft with probability ``min(1, p / q)``."""
+    _check_verify(s)
+    if not s._drafted:
+        raise s._refusal("verify_sampled with no draft_args this step drew the drafts")
+    if draft_logits is None:
+        raise s._refusal("verify_sampled requires draft_logits, not None")
+    s._drawn += 1
+    if s._drawn > s.sampler.draws:
+        raise s._refusal(f"draw number {s._drawn} in one step, and draws is {s.sampler.draws}")
+    return s.resource.verify(list(s.rows), logits, drafts, draft_logits)
 
 
 @torch.compiler.disable

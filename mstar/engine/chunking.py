@@ -10,6 +10,7 @@ import logging
 from collections.abc import Collection, Mapping
 from typing import TYPE_CHECKING, Any, NamedTuple
 
+from mstar.distributed.base import node_group_axis_sizes
 from mstar.model.submodule_base import (
     NO_CHUNKING,
     ChunkingPolicy,
@@ -18,12 +19,22 @@ from mstar.model.submodule_base import (
 
 if TYPE_CHECKING:
     from mstar.engine.engine import ExecutingBatch, SubmoduleManagement
+    from mstar.model.base import Model
 
 logger = logging.getLogger(__name__)
 
 # The serving config's ``min_chunk_tokens`` unless it sets one: one KV page at
 # the default page size.
 DEFAULT_MIN_CHUNK_TOKENS = 128
+
+
+def deployment_chunking(model: "Model", model_config: Mapping[str, Any]) -> "ChunkingManagement":
+    """The chunking every worker serving ``model_config`` sets up (`ChunkingManagement.configure`), on every node,
+    for a process that loads no submodule, as the conductor counts requests' pages."""
+    groups = model_config.get("node_groups") or ()
+    chunking = ChunkingManagement(dict.fromkeys(node for group in groups for node in group.get("node_names", ())))
+    chunking.configure(model, model_config)
+    return chunking
 
 
 class ChunkRange(NamedTuple):
@@ -94,6 +105,36 @@ class ChunkingManagement:
         budget is the deployment's and layered on top.
         """
         self._policies = dict(policies)
+
+    def configure(self, model: "Model", model_config: Mapping[str, Any]) -> frozenset[str]:
+        """Bind the model's policies under the serving config's ``max_batch_tokens``,
+        ``can_override_mixed_max_tokens`` and ``min_chunk_tokens``: the one setup a worker
+        runs (`EngineManager.create`) and the conductor counts pages under
+        (`deployment_chunking`), so the two cut prompts alike.
+
+        Chunked prefill is not supported under SP yet; refusing there would take SP away
+        from every model that chunks, so a node of a node group with sequence parallelism
+        chunks nowhere and runs its prefills whole. Returns those of this engine's nodes
+        that declare a chunkable walk, for the worker to warn about.
+        """
+        policies = model.chunking_policy_of()
+        override_mixed = model_config.get("can_override_mixed_max_tokens") or {}
+        if not all(isinstance(flag, bool) for flag in override_mixed.values()):
+            raise ValueError(f"can_override_mixed_max_tokens takes node -> true/false, not {override_mixed!r}")
+        chunked = {node for (node, _), policy in policies.items() if policy.chunkable}
+        off = frozenset(
+            node for group in model_config.get("node_groups") or () if node_group_axis_sizes(group)["sp"] > 1
+            for node in group.get("node_names", ()) if node in chunked
+        )
+        self.set_policies(policies)
+        self.set_budgets(
+            model_config.get("max_batch_tokens") or {}, set(model.get_graph_walk_graphs()),
+            combined_walk_of=model.combined_walk_of(),
+            override_mixed={node for node, flag in override_mixed.items() if flag},
+            no_chunking=off,
+            min_chunk_tokens=model_config.get("min_chunk_tokens", DEFAULT_MIN_CHUNK_TOKENS),
+        )
+        return off & self._submodules.keys()
 
     def max_batch_tokens(self, node_name: str, graph_walk: str) -> int | None:
         """The walk's budget, unless the serving config overrides it or the
@@ -227,6 +268,18 @@ class ChunkingManagement:
                 if budget is not None:
                     out[key] = budget
         return out
+
+    def max_chunk_tokens(self, node_name: str, graph_walk: str) -> int | None:
+        """The most tokens a step runs of one prompt row of ``graph_walk`` on ``node_name``, None where its prompts
+        run whole. A step runs under its walk's budget, or the combined walk's it belongs to, and the scheduler cuts a
+        chunkable row to what that budget leaves, never past it, since ``min_chunk_tokens`` is under it
+        (`batch_builder._run_head`); a walk cap only cuts it shorter. A row that may run under no budget runs whole.
+        Not `max_step_tokens`, which bounds a whole step of many rows."""
+        if not self.chunkable(node_name, graph_walk):
+            return None
+        walks = {graph_walk, self._combined_walk_of.get((node_name, graph_walk), graph_walk)}
+        budgets = [self.max_batch_tokens(node_name, walk) for walk in walks]
+        return None if None in budgets else max(budgets)
 
     def walk_caps(self, node_name: str, graph_walk: str) -> dict[str, int] | None:
         """Under a combined walk on a node with ``can_override_mixed_max_tokens``:

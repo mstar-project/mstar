@@ -78,11 +78,14 @@ class ChatLimits:
     """
 
     max_items: int | None = None
+    images: bool = False  # set by the deployment, never by a request
 
     @classmethod
     def of(cls, model) -> ChatLimits:
         """``model``'s limits; none without a model."""
-        return cls(None if model is None else model.prompt_limit())
+        if model is None:
+            return cls()
+        return cls(model.prompt_limit(), any(m.modality == "image" for m in getattr(model, "media", ())))
 
 
 @dataclass
@@ -1823,28 +1826,28 @@ class TextChatAdapter(OpenAIAdapter):
     def chat_to_request(
         self, req: ChatCompletionRequest, upload_dir: Path, limits: ChatLimits | None = None,
     ) -> SubmitArgs:
+        return self._llm_chat(req, upload_dir, images=False)
+
+    def _llm_chat(self, req: ChatCompletionRequest, upload_dir: Path, *, images: bool) -> SubmitArgs:
         mk = _passthrough(req)
         _refuse_unserved_chat(req, mk, serves_tool_calls=self.serves_tool_calls)
-        text, file_paths, modalities, parts = flatten_messages(req.messages, upload_dir, allow_remote=False)
-        # an image or audio part was decoded to disk and then dropped: the model
-        # answered as if it had seen it
-        other = sorted(set(modalities) - {"text"})
-        if other:
-            # nothing submits or cleans up after a refused chat's uploads
-            media_io.remove_uploads(file_paths, upload_dir)
-            raise ValueError(f"this model takes text only; the messages carry {other}")
-        if not text:
-            raise ValueError("messages carry no text content")
         for name in ("max_tokens", "max_completion_tokens"):
             value = getattr(req, name, None)
             if value is not None and value < 1:
                 raise ValueError(f"{name} must be at least 1, got {value}")
         _apply_sampling(req, mk)
-        # extra_body can override max_tokens with anything; a string reached the
-        # conductor's min() and took its whole message batch down
         mk = normalize_generation_kwargs(mk)
+        text, file_paths, modalities, parts = flatten_messages(req.messages, upload_dir, allow_remote=False)
+        other = sorted(set(modalities) - ({"text", "image"} if images else {"text"}))
+        if other:
+            media_io.remove_uploads(file_paths, upload_dir)
+            takes = "text and images" if images else "text only"
+            raise ValueError(f"this model takes {takes}; the messages carry {other}")
+        if not text and not file_paths:
+            raise ValueError("messages carry no text content")
         return SubmitArgs(
             text=text,
+            file_paths=file_paths or None,
             input_modalities=modalities,
             output_modalities=["text"],
             model_kwargs=mk,
@@ -1992,17 +1995,23 @@ class GlmChatAdapter(TextChatAdapter):
 
 
 class InklingChatAdapter(TextChatAdapter):
-    """Inkling 2: the messages with their roles, past reasoning and calls, and ``tools``, go to the checkpoint's
-    chat template; the reply comes back with ``reasoning_content`` and ``tool_calls`` split out, as vLLM's and
-    SGLang's ``inkling`` parsers split it (`inkling_chat`).
+    """Inkling 2: the messages with their roles, past reasoning and calls, and the tool fields go to the model's
+    prompt (`inkling2.prompt`); the reply comes back with ``reasoning_content`` and ``tool_calls`` split out, as
+    vLLM's and SGLang's ``inkling`` parsers split it (`inkling_chat`).
 
-    ``tool_choice`` is ``"auto"`` (default), ``"none"`` (the tools stay out of the prompt), ``"required"`` over
-    one tool or a named function. With no grammar the prompt forces the call: the reply opens with the call's
-    header and its payload up to the arguments (`inkling_chat.forced_prefix`), as GLM's forced calls open.
-    ``"required"`` over several tools is a 400, since the model would name the function and could name one not
-    offered. ``parallel_tool_calls: false`` ends the request at the end of its first call, as does a named
-    function. ``reasoning_effort`` reaches the template as on the text chat, top level or in
-    ``chat_template_kwargs``.
+    ``tool_choice`` is ``"auto"`` (default), ``"none"`` (only developer tools remain, calls are suppressed),
+    ``"required"`` or a named function, which the prompt asks for in the reference's words, the named function
+    the only tool it declares.
+
+    A named function, and ``"required"`` where the request's ``tools`` hold one tool, always get that call: the
+    prompt ends inside it (``forced_call``), as GLM's forced calls open, so no reasoning comes before it.
+    ``"required"`` over several tools is asked for and not held to, as on vLLM (SGLang can hold it with a
+    structural tag), so the reply may be text, with ``finish_reason: "stop"``. A reply under ``"required"`` may
+    go on after its first call, with reasoning, text or more calls, unless ``parallel_tool_calls`` is false.
+
+    ``parallel_tool_calls: false`` ends the request at the end of its first call, as does a named function, so a
+    second call drops. ``reasoning_effort`` reaches the prompt as on the text chat, top level or in
+    ``chat_template_kwargs``. ``stop`` ends the answer at a stop string, as on GLM's chat.
     """
 
     serves_tool_calls = True
@@ -2010,36 +2019,58 @@ class InklingChatAdapter(TextChatAdapter):
     def chat_to_request(
         self, req: ChatCompletionRequest, upload_dir: Path, limits: ChatLimits | None = None,
     ) -> SubmitArgs:
-        # flatten_messages refuses a tool turn; the template takes each turn's role from the messages below, so
+        # flatten_messages refuses a tool turn; the prompt takes each turn's role from the messages below, so
         # the base checks read a tool result as user text
         checked = req.model_copy(update={"messages": [
             m.model_copy(update={"role": "user"}) if m.role == "tool" else m for m in req.messages
         ]})
-        args = super().chat_to_request(checked, upload_dir, limits)
-        mk = args.model_kwargs
-        tools, forced = self._options(mk)
-        mk["messages"] = glm_chat.template_messages(req.messages)
-        if tools:
-            mk["tools"] = tools
-        glm_chat.check_numbers([mk["messages"], tools])
-        if forced is not None:
-            mk["reply_prefix"] = inkling_chat.forced_prefix(forced)
+        images = limits is not None and limits.images
+        args = self._llm_chat(checked, upload_dir, images=images)
+        try:
+            mk = args.model_kwargs
+            self._tool_fields(mk)
+            messages = glm_chat.template_messages(req.messages, developer="developer")
+            if images:
+                # Only image positions belong in the prompt. The data worker reads the uploaded files.
+                for message in messages:
+                    content = message.get("content")
+                    if not isinstance(content, list):
+                        continue
+                    for i, part in enumerate(content):
+                        kind = part.get("type") if isinstance(part, dict) else None
+                        if kind == "image_url":
+                            ref = part.get("image_url")
+                            url = ref.get("url") if isinstance(ref, dict) else None
+                            if not isinstance(url, str) or not url.startswith("data:image/"):
+                                raise ValueError("image_url needs an image data URL")
+                            content[i] = {"type": "image"}
+                        elif kind in ("image", "input_image", "image_pil", "audio_url", "video_url", "input_audio"):
+                            raise ValueError("Inkling chat takes images as image_url parts")
+            mk["messages"] = messages
+            glm_chat.check_numbers([messages, mk.get("tools")])
+        except BaseException:
+            if args.file_paths:
+                media_io.remove_uploads(args.file_paths, upload_dir)
+            raise
         return args
 
     def make_output_parser(self, req: ChatCompletionRequest) -> inkling_chat.InklingReplyParser:
         # normalized as chat_to_request's are, so the parser and the prompt agree
         mk = normalize_generation_kwargs(_passthrough(req))
         single_call = mk.get("parallel_tool_calls") is False or isinstance(mk.get("tool_choice"), dict)
-        # tools sent with tool_choice none: a call the model writes anyway drops, as vLLM drops it
-        calls = not (mk.get("tool_choice") == "none" and mk.get("tools"))
-        _, forced = self._options(mk)
-        return inkling_chat.InklingReplyParser(forced_call=forced, single_call=single_call, calls=calls)
+        # Developer messages can declare tools even when the request has no top-level tools.
+        calls = mk.get("tool_choice") != "none"
+        self._tool_fields(mk)
+        return inkling_chat.InklingReplyParser(forced_call=mk.get("forced_call"), single_call=single_call, calls=calls)
 
-    def _options(self, mk: dict) -> tuple[list | None, str | None]:
-        """Takes ``tools`` and ``tool_choice`` out of ``mk``; the second is the function a forced
-        ``tool_choice`` opens the reply's call to."""
-        if "reply_prefix" in mk:
-            raise ValueError("reply_prefix is not served; tool_choice sets what the reply opens with")
+    def _tool_fields(self, mk: dict) -> None:
+        """Refuses tool fields of a shape the prompt can't serve, and leaves in ``mk`` what changes the prompt:
+        unless ``tool_choice`` is ``"none"``, the tools, a ``tool_choice`` of ``"required"`` or a named function,
+        the function whose call it forces (``forced_call``), and ``parallel_tool_calls: false``. What a choice
+        needs of the tools declared, which a developer message adds to, the prompt checks (`inkling2.prompt`)."""
+        for key in ("reply_prefix", "forced_call"):
+            if key in mk:
+                raise ValueError(f"{key} is not served; tool_choice sets what the reply opens with")
         functions, function_call = mk.pop("functions", None), mk.pop("function_call", None)
         if functions not in (None, []) or function_call not in (None, "none", "auto"):
             raise ValueError("functions and function_call are not served; send tools and tool_choice")
@@ -2047,27 +2078,25 @@ class InklingChatAdapter(TextChatAdapter):
         if parallel is not None and not isinstance(parallel, bool):
             raise ValueError(f"parallel_tool_calls must be a boolean, got {parallel!r}")
         tools = mk.pop("tools", None) or None
-        choice = mk.pop("tool_choice", None)
         names = list(glm_chat.tool_parameters(tools)) if tools is not None else []
-        forced = None
-        if choice == "none":
-            tools = None
-        elif choice == "required" or isinstance(choice, dict):
-            if not names:
-                raise ValueError(f"tool_choice {choice!r} needs tools")
-            if choice == "required":
-                if len(names) > 1:
-                    raise ValueError(_REQUIRED_OVER_SEVERAL)
-                forced = names[0]
-            else:
-                fn = choice.get("function")
-                forced = fn.get("name") if choice.get("type") == "function" and isinstance(fn, dict) else None
-                if forced not in names:
-                    raise ValueError(f"tool_choice {choice!r} names no function in tools {names}")
-        elif choice not in (None, "auto"):
+        choice = mk.pop("tool_choice", None)
+        fn = choice.get("function") if isinstance(choice, dict) and choice.get("type") == "function" else None
+        named = isinstance(fn, dict) and isinstance(fn.get("name"), str)
+        if choice not in (None, "auto", "none", "required") and not named:
             raise ValueError(f"tool_choice takes 'auto', 'none', 'required' or "
                              f"{{'type': 'function', 'function': {{'name': ...}}}}; got {choice!r}")
-        return tools, forced
+        if choice == "none":
+            return
+        if tools is not None:
+            mk["tools"] = tools
+        if choice == "required" or named:
+            mk["tool_choice"] = choice
+        if named:
+            mk["forced_call"] = fn["name"]
+        elif choice == "required" and len(names) == 1:
+            mk["forced_call"] = names[0]
+        if parallel is False:
+            mk["parallel_tool_calls"] = False
 
 
 class OmnilingualASRAdapter(OpenAIAdapter):

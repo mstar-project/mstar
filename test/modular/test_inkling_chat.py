@@ -18,7 +18,6 @@ from mstar.api_server.openai.inkling_chat import (
     TOOL_JSON,
     TOOL_TEXT,
     InklingReplyParser,
-    forced_prefix,
 )
 
 
@@ -226,7 +225,6 @@ def test_a_forced_call_begins_inside_its_arguments():
     _, content, calls, parser = _check(f'{{"city":"Paris"}}}}{END_MESSAGE}', forced_call="get_weather")
     assert content == "" and [(c["name"], c["arguments"]) for c in calls] == [("get_weather", '{"city":"Paris"}')]
     assert parser.finish_reason == "tool_calls"
-    assert forced_prefix("get_weather") == f'{MESSAGE_MODEL}get_weather{TOOL_JSON}{{"name":"get_weather","args":'
 
 
 def test_single_call_ends_the_reply_at_its_first_call():
@@ -264,7 +262,7 @@ WEATHER = {"type": "function", "function": {"name": "get_weather", "parameters":
 TIME = {"type": "function", "function": {"name": "get_time", "parameters": {"type": "object", "properties": {}}}}
 
 
-def test_the_adapter_sends_the_turns_and_tools_to_the_template(tmp_path):
+def test_the_adapter_sends_the_turns_and_tool_fields_to_the_prompt(tmp_path):
     from mstar.api_server.openai.adapters import ADAPTER_REGISTRY
 
     adapter = ADAPTER_REGISTRY["inkling2_mini"]
@@ -274,29 +272,35 @@ def test_the_adapter_sends_the_turns_and_tools_to_the_template(tmp_path):
         {"role": "assistant", "content": None, "tool_calls": [{"id": "call_1", "type": "function", "function": {
             "name": "get_weather", "arguments": '{"city":"Paris"}'}}]},
         {"role": "tool", "tool_call_id": "call_1", "content": "Sunny"},
-    ], tools=[WEATHER])
+    ], tools=[WEATHER, TIME], tool_choice="required", parallel_tool_calls=False)
     mk = adapter.chat_to_request(req, tmp_path).model_kwargs
-    assert [m["role"] for m in mk["messages"]] == ["system", "user", "assistant", "tool"]
-    assert mk["tools"] == [WEATHER] and "reply_prefix" not in mk
+    assert [m["role"] for m in mk["messages"]] == ["developer", "user", "assistant", "tool"]
+    assert (mk["tools"], mk["tool_choice"], mk["parallel_tool_calls"]) == ([WEATHER, TIME], "required", False)
+    # over several tools the reply opens as the model writes it
+    assert "forced_call" not in mk
+    calls = adapter.make_output_parser(req).feed(MESSAGE_MODEL + _tool_block("get_time", "{}"))
+    assert calls[0]["tool_calls"][0]["function"]["name"] == "get_time"
 
 
-@pytest.mark.parametrize("choice,forced", [
-    ("required", "get_weather"), ({"type": "function", "function": {"name": "get_weather"}}, "get_weather"),
-])
-def test_a_forced_call_opens_the_reply(tmp_path, choice, forced):
+NAMED = {"type": "function", "function": {"name": "get_weather"}}
+
+
+@pytest.mark.parametrize("tools,choice", [([WEATHER], "required"), ([WEATHER], NAMED), ([TIME, WEATHER], NAMED)])
+def test_a_forced_call_opens_the_reply(tmp_path, tools, choice):
     from mstar.api_server.openai.adapters import ADAPTER_REGISTRY
 
     adapter = ADAPTER_REGISTRY["inkling2_mini"]
-    req = _chat(messages=[{"role": "user", "content": "Weather?"}], tools=[WEATHER], tool_choice=choice)
-    assert adapter.chat_to_request(req, tmp_path).model_kwargs["reply_prefix"] == forced_prefix(forced)
-    parser = adapter.make_output_parser(req)
-    assert parser.feed('{"city":"Oslo"}}' + END_MESSAGE)[0]["tool_calls"][0]["function"]["name"] == forced
+    # the request's own tools count: one of a developer message leaves the call forced
+    messages = [{"role": "developer", "content": "Use a clock.", "tools": [TIME]}, {"role": "user", "content": "hi"}]
+    req = _chat(messages=messages, tools=tools, tool_choice=choice)
+    mk = adapter.chat_to_request(req, tmp_path).model_kwargs
+    assert (mk["forced_call"], mk["tool_choice"]) == ("get_weather", choice)
+    first = adapter.make_output_parser(req).feed('{"city":"Oslo"}}' + END_MESSAGE)[0]["tool_calls"][0]
+    assert first["function"]["name"] == "get_weather"
 
 
 @pytest.mark.parametrize("body,error", [
-    ({"tools": [WEATHER, TIME], "tool_choice": "required"}, "takes one tool"),
-    ({"tool_choice": "required"}, "needs tools"),
-    ({"tools": [WEATHER], "tool_choice": {"type": "function", "function": {"name": "nope"}}}, "names no function"),
+    ({"tools": [WEATHER], "forced_call": "get_weather"}, "forced_call is not served"),
     ({"tools": [WEATHER], "tool_choice": "sometimes"}, "tool_choice takes"),
     ({"tools": [WEATHER], "parallel_tool_calls": "no"}, "must be a boolean"),
 ])
@@ -313,3 +317,16 @@ def test_tool_choice_none_keeps_the_tools_out_of_the_prompt(tmp_path):
 
     req = _chat(messages=[{"role": "user", "content": "hi"}], tools=[WEATHER], tool_choice="none")
     assert "tools" not in ADAPTER_REGISTRY["inkling2_mini"].chat_to_request(req, tmp_path).model_kwargs
+
+
+@pytest.mark.parametrize("fields", [{}, {"tools": []}, {"tools": [WEATHER]}])
+@pytest.mark.parametrize("choice", ["auto", "none"])
+def test_tool_choice_controls_calls_declared_by_developer(choice, fields):
+    from mstar.api_server.openai.adapters import ADAPTER_REGISTRY
+
+    messages = [{"role": "developer", "content": "Use a clock.", "tools": [TIME]},
+                {"role": "user", "content": "What time is it?"}]
+    req = _chat(messages=messages, tool_choice=choice, **fields)
+    parser = ADAPTER_REGISTRY["inkling2_mini"].make_output_parser(req)
+    events = parser.feed(MESSAGE_MODEL + _tool_block("get_time", "{}")) + parser.finish()
+    assert any(event.get("tool_calls") for event in events) == (choice == "auto")

@@ -184,6 +184,43 @@ def test_a_declared_stream_arrives_as_one_key_a_page():
     ]), "the worker's chain is not the one the manager will recompute"
 
 
+@pytest.mark.parametrize("suffix", ["", "_dspark"])
+def test_inkling2_vision_keys_both_text_and_image_prompts_natively(tmp_path, monkeypatch, suffix):
+    from PIL import Image
+    from test_startup_graph_validation import ROOT, _shipped_model
+
+    def worker_for(variant):
+        path = ROOT / "configs" / f"inkling2_mini{suffix}{variant}.yaml"
+        config, model = _shipped_model(path, tmp_path, monkeypatch)
+        return _worker(model, config)
+
+    plain, vision = worker_for(""), worker_for("_vision")
+    expected_pools = {"kv_cache", "draft_kv"} if suffix else {"kv_cache"}
+    text = _run(plain)
+    assert set(text["prefix_keys"]) == expected_pools
+    assert _run(vision)["prefix_keys"] == text["prefix_keys"]
+
+    img_a = tmp_path / "a.png"
+    img_b = tmp_path / "b.png"
+    Image.new("RGB", (80, 80), color="red").save(img_a)
+    Image.new("RGB", (80, 80), color="blue").save(img_b)
+
+    def run_img(rid, path):
+        vision._process_input(PreprocessInput(
+            request_id=rid, text="look " * 200, file_paths={"image": [str(path)]},
+            input_modalities=["text", "image"], output_modalities=["text"], model_kwargs={},
+        ))
+        return vision.communicator.sent[-1].body.model_kwargs
+
+    k1 = run_img("pic1", img_a)
+    k2 = run_img("pic2", img_a)
+    k3 = run_img("pic3", img_b)
+    assert k1["media_layout"]["tokens"] == [4]
+    assert set(k1["prefix_keys"]) == expected_pools
+    assert k1["prefix_keys"]["kv_cache"]["main"] == k2["prefix_keys"]["kv_cache"]["main"]
+    assert k1["prefix_keys"]["kv_cache"]["main"] != k3["prefix_keys"]["kv_cache"]["main"]
+
+
 def test_the_deployments_page_size_is_the_one_that_pages_the_stream():
     worker = _worker(_Model(), _deployment(page_size=32))
 

@@ -31,11 +31,13 @@ def _engine(reads=True, resident=True, hosted=(), capped=True, ahead=True, dropp
     of ``dropped`` (walk, batch size) pairs failed, whose steps take ``inputs`` off the node's last step, whose
     lockstep instance has a ``peer`` rank that can (or can't) plan ahead and whose looped-back rows get (or miss,
     ``peer_wired``) their routed reads, whose verify ahead is ``optional`` (``draft.mode: auto``), and which runs
-    tensor parallel without TP async scheduling where ``serial``. Its runtime's ``held`` lists the nodes it was told to
-    hold synchronous."""
+    tensor parallel without TP async scheduling where ``serial``. Its runtime's ``held`` lists the nodes it was told
+    to hold synchronous."""
     kv = _StubKV()
     run = RewindRun(_handle(kv=kv), kv)
-    planner = SimpleNamespace(walks=frozenset({WALK}), host_planned=lambda walk: list(hosted)) if resident else None
+    planner = SimpleNamespace(
+        walks=frozenset({WALK}), host_planned=lambda walk: list(hosted),
+    ) if resident else None
     mgmt = SimpleNamespace(
         submodule=SimpleNamespace(reads_loopback=lambda walk: reads and walk == WALK,
                                   device_loopback=SimpleNamespace(signal="text_inputs"),

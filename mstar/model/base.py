@@ -637,14 +637,42 @@ def declared_resources(
     model: "Model", model_config: dict, setup: "StateSetup | None" = None,
 ) -> list[NodeResourceSpec]:
     """The resource specs a deployment declares: ``enabled_resources`` with the YAML's
-    overrides applied. A ``per_node`` spec is whole here, as the API server checks
-    requests and adapters against it; ``serving_resources`` splits it."""
+    overrides applied, and each window pool's chunk bound (`bound_window_chunks`). A ``per_node``
+    spec is whole here, as the API server checks requests and adapters against it;
+    ``serving_resources`` splits it."""
     from mstar.engine.resources.spec import apply_yaml_overrides
     from mstar.engine.state.adapters import spec_overrides
 
     specs = enabled_resources(model, model_config, setup or deployment_setup(model, model_config))
     apply_yaml_overrides(specs, spec_overrides(model_config))
+    bound_window_chunks(model, model_config, specs)
     return specs
+
+
+def bound_window_chunks(model: "Model", model_config: dict, specs: list[NodeResourceSpec]) -> None:
+    """Set `PagedKVConfig.max_chunk_tokens` on each pool of ``specs`` that keeps a window and admits on every node
+    it is on (no ``leader``, so each of its KV managers keeps allotments): walk -> the most tokens a step writes of
+    one row of it, for each walk the deployment cuts on every node of the pool that runs it (`deployment_chunking`).
+    A chunked prompt then counts a chunk past each window, not the whole prompt, wherever its pages are counted."""
+    from mstar.engine.chunking import deployment_chunking
+    from mstar.engine.resources.kv.config import KVSpec, PagedKVConfig
+
+    pools = [
+        spec for spec in specs
+        if isinstance(spec, KVSpec) and isinstance(spec.config, PagedKVConfig) and len(spec.config.groups) > 1
+        and spec.leader is None
+    ]
+    if not pools:
+        return
+    chunking = deployment_chunking(model, model_config)
+    walks = model.get_graph_walk_graphs()
+    for spec in pools:
+        bounds: dict[str, int] = {}
+        for walk, graph in walks.items():
+            chunks = [chunking.max_chunk_tokens(node, walk) for node in sorted(spec.nodes & set(graph.get_nodes()))]
+            if chunks and None not in chunks:
+                bounds[walk] = max(chunks)
+        spec.config.max_chunk_tokens = bounds
 
 
 def built_resources(specs: list[NodeResourceSpec]) -> list[NodeResourceSpec]:
@@ -861,11 +889,13 @@ class Model(ABC):
         return []
 
     def kernel_settings(self) -> dict[str, dict[str, Any]]:
-        """By read, update or array name, what the engine doesn't pick itself yet: ``splits``, ``decode_fmha`` and
-        ``decode_tensor_cores`` on a read of an array that keeps entries, ``splits`` on a GatedDeltaNet, the capture
-        sizes and the ``backend`` of a ``Block`` read, and a pool's default size, ``max_num_pages`` on a paged array
-        and ``max_slots`` on a Value with tensor fields, or ``max_slots_of`` naming a paged array whose pages size it.
-        A deployment's ``resources:`` block overrides each pool size.
+        """By read, update, array or sampler name, what the engine doesn't pick itself yet: ``splits``,
+        ``decode_fmha`` and ``decode_tensor_cores`` on a read of an array that keeps entries, ``splits`` on a
+        GatedDeltaNet, the capture sizes and the ``backend`` of a ``Block`` read, a pool's default size,
+        ``max_num_pages`` on a paged array and ``max_slots`` on a Value with tensor fields, or ``max_slots_of`` naming
+        a paged array whose pages size it, and ``unfiltered_lean`` on a `Sampler` that verifies: its lean capture
+        serves the steps whose rows use no top-k, top-p or min-p, instead of those whose rows are all greedy. A
+        deployment's ``resources:`` block overrides each pool size.
 
         A pure function of the model's config and the deployment's settings, as `declare_state` is, since each process
         calls it.

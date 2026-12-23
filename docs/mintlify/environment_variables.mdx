@@ -16,9 +16,11 @@ Read in the API server process that `mstar-serve` starts.
 | `MSTAR_LOG_REQUESTS` | unset | `1` logs each request’s lifecycle through `mstar.requests` at any log level. By default the conductor logs a periodic summary. It also turns on each worker rank’s admission line per KV pool (prefix hit, pages taken), written in the admit before the step launches. On GLM-5.3-Flash at TP4 with 64 streams, prefix-cache misses reached their first token 2.7–4.9% later than with the cache off while those lines were written, and 0.9% sooner without them. |
 | `MSTAR_ROOT_PATH` | `""` | Additional URL prefix for a reverse proxy that preserves the prefix. Bare paths still work. |
 | `MSTAR_MAX_IMAGES_PER_REQUEST` | `10` | Upper bound for `n` on an image-generation request. Out-of-range counts return 400 before submission. |
-| `MSTAR_TOKENIZE_PARALLEL` | `1` | Allow the tokenizer to set `TOKENIZERS_PARALLELISM=true` for a long prompt split across chunks. `0` preserves the caller’s setting. |
-| `MSTAR_TOKENIZE_CHUNK_CHARS` | `4096` | Split longer prompts for parallel encoding on supported models. `0` disables splitting. |
-| `MSTAR_TOKENIZE_MAX_CHUNKS` | `8` | Most chunks one prompt is cut into. |
+| `MSTAR_TOKENIZE_PARALLEL` | `1` | `tokenizers` backend only. Set `TOKENIZERS_PARALLELISM=true` for a long prompt split across chunks. `0` preserves the caller’s setting. |
+| `MSTAR_TOKENIZE_CHUNK_CHARS` | `4096` | `tokenizers` backend only. Split prompts longer than this many characters for parallel encoding. `0` disables splitting. |
+| `MSTAR_TOKENIZE_MAX_CHUNKS` | `8` | `tokenizers` backend only. Most chunks one prompt is cut into. |
+
+Models that encode long prompts in parallel use the `fastokens` package. They use Hugging Face `tokenizers` instead when `fastokens` can't load their tokenizer, and only then do the `MSTAR_TOKENIZE_*` variables apply.
 
 ## Realtime turn detection {#realtime-turn-detection}
 
@@ -183,7 +185,7 @@ These values describe one launch. The launcher supplies them to its child proces
 | `MSTAR_WS_MAX_BYTES` | the body limit | The largest WebSocket message `mstar-server` reads, in bytes: the config's `ws_max_message_mb`. |
 | `MSTAR_CLIENT_STREAMS` | `[]` | The model's client streams, as JSON: on `/generate/ws` a request to a model with any is a live call. |
 | `MSTAR_REALTIME` | unset | What `mstar-server`'s `/v1/realtime` runs with, as JSON. |
-| `MSTAR_CHAT_TEMPLATE` | unset | What `mstar-server`'s GLM chat needs of the model's chat template, as JSON: whether the model always reasons, the `chat_template_kwargs` keys the template reads, its `reasoning_effort` levels, which `/v1/messages` and `/v1/responses` map an effort onto, and the prompt limit that caps a chat. The launcher sets it from `chat_template_facts` for `glm52` and `glm5_next`, and `mstar-server` exits at startup without it. |
+| `MSTAR_CHAT_TEMPLATE` | unset | What `mstar-server`'s chat adapters need from the served model, as JSON (`chat_template_facts`). For `glm52` and `glm5_next`, the launcher sets whether the model always reasons, the `chat_template_kwargs` keys the template reads, its `reasoning_effort` levels, which `/v1/messages` and `/v1/responses` map an effort onto, and the prompt limit that caps a chat (`mstar-server` exits at startup without it). For Inkling with vision enabled, the launcher sets `{"images": true}` (unset rejects image inputs). |
 
 </Accordion>
 
