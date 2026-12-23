@@ -190,8 +190,6 @@ class PagedKVConfig(KVConfig):
     # is kept for first (`keep_window`, which `derive_kv_groups` calls as the specs resolve,
     # before anything builds or sizes from the pool). One group of every layer until then.
     groups: tuple["KVGroup", ...] = field(default=(), init=False, repr=False, compare=False)
-    # A pool read only as draft blocks can interleave K/V on SM10x (`derive_kv_groups`).
-    draft_span: int = field(default=0, init=False, repr=False, compare=False)
     # the groups as `keep_window` derived them, which a placement re-pages (`placed_groups`)
     _kept_groups: tuple["KVGroup", ...] = field(default=(), init=False, repr=False, compare=False)
     # The deployment's, never the YAML's (`apply_yaml_overrides` doesn't take it): walk -> the most tokens a step writes
@@ -1263,6 +1261,9 @@ class StreamLayout:
         for span in self.spans:
             # One step writes a span that opens a step and every span after it that doesn't, of one walk.
             if span.opens_step:
+                if end and not start:
+                    # every step past the first can follow the growth
+                    end += self._grown(caps)
                 start, chunk = end, (max_chunk_tokens or {}).get(span.walk)
             if span.scratch:
                 # past what its step wrote before it, all of it live only in a step that writes it whole: a chunked

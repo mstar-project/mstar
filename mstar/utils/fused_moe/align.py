@@ -62,9 +62,6 @@ def _build_cuda_op() -> bool:
     """
     if not torch.cuda.is_available():
         return False
-    # TP workers building together can race on the stale-lock sweep, which
-    # JitExtension retries: the fallback is not graph-capturable, so one losing
-    # rank would run the whole group eager.
     reason = _extension().unavailable_reason()
     if reason is not None:
         logger.warning(

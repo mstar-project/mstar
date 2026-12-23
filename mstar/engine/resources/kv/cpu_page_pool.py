@@ -128,6 +128,13 @@ class CPUPagePool:
         self._keep_free(0)
         return True
 
+    def shrink(self, rid: str, pages: int) -> None:
+        """Set ``pages`` aside for ``rid`` in place of the more that was set aside for it. Less room needs no check."""
+        assert pages <= self.reserved[rid], f"{rid}: {pages} pages is no shrink of {self.reserved[rid]}"
+        unmoved = self._unmoved_by(rid)
+        self.reserved[rid] = pages
+        self._unmoved += self._unmoved_by(rid) - unmoved
+
     def unreserve(self, rid: str) -> None:
         self._unmoved -= self._unmoved_by(rid)
         self.reserved.pop(rid, None)

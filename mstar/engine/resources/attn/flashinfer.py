@@ -75,7 +75,6 @@ class FlashInferManager(PlacedAttention):
         verify_span: int = 1,
         verify_backend: VerifyBackend = VerifyBackend.AUTO,
         block_queries: bool = False,
-        node_dtype: torch.dtype | None = None,
     ):
         super().__init__(kv_cache, device, dtype, kv_config)
         # the keys each row appends that its queries don't see (`AttentionConfig.hide_last`), cut off the host plan
@@ -277,9 +276,9 @@ class FlashInferManager(PlacedAttention):
         return ANY_REPEATS if allowed else 1
 
     def resident_refusal(self) -> str | None:
-        # Fixed blocks hiding no keys read their group's tables on trtllm-gen (NHD on SM10x) or, under auto,
-        # vLLM's block kernel (`_block_kernel`). Causal verify and blocks hiding keys read
-        # the tables on FA3. FlashInfer's paged kernels plan both kinds of read on the host (`resident_gather`).
+        # Fixed blocks hiding no keys read their group's tables on trtllm-gen (NHD on SM10x, `_block_kernel`).
+        # Causal verify and blocks hiding keys read the tables on FA3. FlashInfer's paged kernels plan both
+        # kinds of read on the host (`resident_gather`).
         if self._block_fmha:
             return None
         if self._group_idx:
@@ -680,7 +679,7 @@ class FlashInferManager(PlacedAttention):
                 # no split step, placed pool or resident step reaches here (`supports_split_steps`,
                 # `_build_backend`, `resident_refusal`), whose plans don't go through these indptrs
                 indptrs = indptrs.hide_last(self._group.page_size, self._hide_last)
-            # Both block kernels take every row of the bucket as one block of a span, which only a capture
+            # The block kernel takes every row of the bucket as one block of a span, which only a capture
             # whose replays keep its layout guarantees (`AttentionStep.fixed_layout`, as a DSpark verify step's rows
             # of k + 1 declare); a verify step's rows may otherwise take any span up to the pool's
             block = (

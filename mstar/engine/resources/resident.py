@@ -21,9 +21,8 @@ device: the planner each narrow cell (`ResidentPlanner._mirror`), an owner of
 a wide table that table's columns. A row's next plan compares it with the
 host's state, and writes the cells that differ, when something other than its
 own resident steps changed that state (a host-planned step, a fork, a new
-tenant; see `ResidentPlanner.touch`) or the row last ran other streams. No
-event decides what changed: the values do. An offload gives the slot up, so a
-reload starts over as a new request does.
+tenant; see `ResidentPlanner.touch`). No event decides what changed: the values
+do. An offload gives the slot up, so a reload starts over as a new request does.
 
 The exception is a verify step, which appends a block of ``span`` entries a
 row and keeps only the first ones its settle names (`RewindRun`). The graph
@@ -184,8 +183,6 @@ class StreamSet:
     each resource's label, span and reads."""
     # each resource's stream, by resource key
     streams: Mapping[str, ResidentStream]
-    # (resource key, label) of each stream
-    pairs: frozenset[tuple[str, str]]
     # KV pools whose graph advances every real row by its settled count
     verify_pools: tuple[str, ...]
 
@@ -346,7 +343,6 @@ class ResidentPlanner:
         self._owner_of: list[str | None] = []
         # The KV pools whose stored lengths a capture gathers, each with its count of outstanding replays by slot.
         self._length_keys: dict[str, np.ndarray] = {}
-        self._verify_pools: tuple[str, ...] = ()
         # block table columns a row of one step can gain, at most, over the KV pools
         self._new_cols = 1
         self._store: torch.Tensor | None = None
@@ -653,11 +649,11 @@ class ResidentPlanner:
         """Hand back the rows of a plan that won't run: it wrote nothing but its
         staging. The narrow cells it would have written hold what they did, which
         isn't known, and the rows it compared are compared again. A wide table's
-        owner adds the columns a row holds only at commit, to a row still on the
-        committed step's stream (`KVResidentTables.advance`), so what it holds
-        stays true whichever plan runs. The next plan stages its row again, even an
-        equal one: this one's copy is on the plan stream, and the replacing step
-        waits on no event for it."""
+        owner adds the columns a row holds only at commit
+        (`KVResidentTables.advance`), so what it holds stays true whichever plan
+        runs. The next plan stages its row again, even an equal one: this one's
+        copy is on the plan stream, and the replacing step waits on no event for
+        it."""
         narrow, stride = self.narrow_cols, self._stride
         with self._lock:
             for slot, col, cells in plan.writes.rows:
@@ -905,16 +901,8 @@ class ResidentPlanner:
         verifying = tuple(
             key for key in self._length_keys if key in streams and streams[key].span > 1 and not streams[key].reads
         )
-        if verifying and self._verify_pools and verifying != self._verify_pools:
-            raise ValueError(
-                f"resident walk {bucket.graph_walk!r} on {self.node} verifies {verifying}. An earlier capture "
-                f"verifies {self._verify_pools}. Resident verify steps must verify the same KV pools so the "
-                "next verify admits all pools holding the previous batch's corrections"
-            )
         sset = self._stream_set(bucket, slot, streams, verifying)
         buffers = self.buffers(bucket, slot)
-        if verifying:
-            self._verify_pools = verifying
         for key in verifying:
             if key not in buffers.advance:
                 # zero until the pool's settle writes it (`KVManager.resident_settle`), which a verify step's capture
@@ -964,11 +952,7 @@ class ResidentPlanner:
                 )
             return self._set
         self._set_sig = sig
-        self._set = StreamSet(
-            streams,
-            frozenset((key, stream.label) for key, stream in streams.items()),
-            verifying,
-        )
+        self._set = StreamSet(streams, verifying)
         return self._set
 
     def _active(self, keys: Collection[str]) -> Iterator[Resource]:

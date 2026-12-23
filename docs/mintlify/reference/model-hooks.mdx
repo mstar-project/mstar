@@ -86,6 +86,10 @@ Signatures omit the bound instance. The worker loads weights only for nodes assi
 
 - `robot_io() → RobotIO | None`. Return the robot observation and action shapes for the openpi bridge, or None.
 
+- `needs_request_fanout(model_kwargs: Mapping[str, Any]) → bool`. Fast check before submission: return True when the server should expand this request into sub-requests via `plan_request_fanout`. Defaults to False.
+
+- `plan_request_fanout(prompt: str | None, input_modalities: list[str], output_modalities: list[str], model_kwargs: dict[str, Any]) → RequestFanout | None`. Optionally split one request off the event loop into parallel warmup requests (such as prefix prefill or table encoding), parallel engine sub-requests and a gather function that merges their replies. Defaults to None.
+
 - `process_prompt(prompt: str | None, input_modalities: list[str], output_modalities: list[str], tensors: NameToTensorList | None=None, prompt_parts: list[PromptPart] | None=None, open_streams: frozenset[str]=frozenset(), **kwargs) → NameToTensorList | ProcessPromptOutput`. After media decoding, return named tensor lists or ProcessPromptOutput with tensors, metadata, optional state layout and adapter selection. Raise ValueError to refuse the request.
 
 - `prompt_limit() → int | None`. Return the longest prompt this deployment serves, in tokens, where `process_prompt` refuses a longer one, or None where it names no limit. A chat model's message, tool and content-part caps are this limit, and the GLM chat refuses to start without one.
@@ -182,7 +186,7 @@ A row is one request’s contribution to a step. The worker selects the rows bef
 
 - `warmup_compiles() → None`. Compile remaining eager regions once after graph capture. Resources are bound, but the engine has admitted and planned nothing. The hook must neither read nor modify resource state.
 
-- `resident_walks() → frozenset[str]`. Return walks eligible to plan a captured step from resident row tables. Other walks use ordinary planning.
+- `resident_walks() → frozenset[str]`. Return walks eligible to plan a captured step from resident row tables. Other walks use ordinary planning. All the walks returned for a node must declare the same streams: the same arrays, each with the same label and block span. The engine checks this at capture and fails at startup if they differ. On replay, each KV pool that verifies must cover every real request exactly once, in batch order, with the label and span captured for that pool. Padding rows may follow the real rows.
 
 - `repeat_carry(graph_walk: str, signals: Collection[str]) → dict[str, str] | None`. Return the mapping from loop-back output buffers to static inputs across replays, or None when repeats are unavailable.
 

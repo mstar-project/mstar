@@ -24,15 +24,15 @@ logger = logging.getLogger(__name__)
 
 
 class VerifyBackend(Enum):
-    """The kernel a verify step (``AttentionStep.verify``) runs on (`AttentionConfig.verify_backend`): a causal
-    one, or a draft block's (``hide_last``) over the keys FlashInfer's host plan cut."""
-    # FA3's wherever it can run the pool's verify steps (on an H200, 1.1 to 9 times as fast per layer as FlashInfer's
-    # default prefill kernel at spans 2 to 8), FlashInfer's elsewhere
+    """The kernel a verify step (``AttentionStep.verify``) runs on (`AttentionConfig.verify_backend`)."""
+    # FA3 for causal reads and blocks hiding keys where it can run them (on an H200, 1.1 to 9 times as fast per
+    # layer as FlashInfer's default prefill kernel at spans 2 to 8), a block kernel for fixed blocks hiding none
+    # (`FlashInferManager._block_kernel`), FlashInfer's paged kernels elsewhere
     AUTO = "auto"
     # FlashAttention-3's paged kernel (`FA3PagedWrapper`): Hopper and the ``flash_attn_3`` wheel, refused at load
     # where it can't run
     FA3 = "fa3"
-    # FlashInfer's prefill wrapper, as any other step of more than one query a row
+    # FlashInfer's paged kernels, or its trtllm-gen kernel for fixed blocks
     FLASHINFER = "flashinfer"
 
     @classmethod
@@ -460,10 +460,15 @@ class BlockCausalAttentionSpec(AttentionSpec):
     def __post_init__(self):
         if self.block_size < 1:
             raise ValueError(f"block_size must be positive, got {self.block_size}")
-        if self.config.backend not in (AttnBackend.AUTO, AttnBackend.FLASHINFER):
-            raise ValueError(f"block-causal attention runs on flashinfer, not {self.config.backend!r}")
         if self.config.hide_last:
             raise ValueError("block-causal attention plans its blocks whole, so it takes no hide_last")
+
+    def derive(self, specs: Mapping[str, NodeResourceSpec]) -> list[str]:
+        problems = super().derive(specs)
+        # the backend a deployment's overrides leave it, which its builder runs on FlashInfer or not at all
+        if self.config.backend not in (AttnBackend.AUTO, AttnBackend.FLASHINFER):
+            problems = [*problems, f"block-causal attention runs on flashinfer, not {self.config.backend.value}"]
+        return problems
 
     def split_step_refusals(
         self, node: str, shard: "SeqShardSpec", tp: int, sp: int, specs: Mapping[str, NodeResourceSpec],
