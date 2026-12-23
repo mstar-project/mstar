@@ -13,6 +13,8 @@ oracle at a tie before that token).
 
 Contract: streamed text equals non-streamed, and two identical image requests return the same text.
 
+Serve a config without DSpark: a drafting server returns a run of tokens at a time, and these compare one by one.
+
 usage: INKLING2_VISION_ORACLE=<record_vision.py's OUT_DIR> python test/inkling2/served_checks_vision.py [base_url]
 """
 
