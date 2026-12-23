@@ -460,10 +460,15 @@ class BlockCausalAttentionSpec(AttentionSpec):
     def __post_init__(self):
         if self.block_size < 1:
             raise ValueError(f"block_size must be positive, got {self.block_size}")
-        if self.config.backend not in (AttnBackend.AUTO, AttnBackend.FLASHINFER):
-            raise ValueError(f"block-causal attention runs on flashinfer, not {self.config.backend!r}")
         if self.config.hide_last:
             raise ValueError("block-causal attention plans its blocks whole, so it takes no hide_last")
+
+    def derive(self, specs: Mapping[str, NodeResourceSpec]) -> list[str]:
+        problems = super().derive(specs)
+        # the backend a deployment's overrides leave it, which its builder runs on FlashInfer or not at all
+        if self.config.backend not in (AttnBackend.AUTO, AttnBackend.FLASHINFER):
+            problems = [*problems, f"block-causal attention runs on flashinfer, not {self.config.backend.value}"]
+        return problems
 
     def split_step_refusals(
         self, node: str, shard: "SeqShardSpec", tp: int, sp: int, specs: Mapping[str, NodeResourceSpec],

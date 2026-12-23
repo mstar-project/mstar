@@ -184,8 +184,6 @@ class StreamSet:
     each resource's label, span and reads."""
     # each resource's stream, by resource key
     streams: Mapping[str, ResidentStream]
-    # (resource key, label) of each stream
-    pairs: frozenset[tuple[str, str]]
     # KV pools whose graph advances every real row by its settled count
     verify_pools: tuple[str, ...]
 
@@ -346,7 +344,6 @@ class ResidentPlanner:
         self._owner_of: list[str | None] = []
         # The KV pools whose stored lengths a capture gathers, each with its count of outstanding replays by slot.
         self._length_keys: dict[str, np.ndarray] = {}
-        self._verify_pools: tuple[str, ...] = ()
         # block table columns a row of one step can gain, at most, over the KV pools
         self._new_cols = 1
         self._store: torch.Tensor | None = None
@@ -905,16 +902,8 @@ class ResidentPlanner:
         verifying = tuple(
             key for key in self._length_keys if key in streams and streams[key].span > 1 and not streams[key].reads
         )
-        if verifying and self._verify_pools and verifying != self._verify_pools:
-            raise ValueError(
-                f"resident walk {bucket.graph_walk!r} on {self.node} verifies {verifying}. An earlier capture "
-                f"verifies {self._verify_pools}. Resident verify steps must verify the same KV pools so the "
-                "next verify admits all pools holding the previous batch's corrections"
-            )
         sset = self._stream_set(bucket, slot, streams, verifying)
         buffers = self.buffers(bucket, slot)
-        if verifying:
-            self._verify_pools = verifying
         for key in verifying:
             if key not in buffers.advance:
                 # zero until the pool's settle writes it (`KVManager.resident_settle`), which a verify step's capture
@@ -964,11 +953,7 @@ class ResidentPlanner:
                 )
             return self._set
         self._set_sig = sig
-        self._set = StreamSet(
-            streams,
-            frozenset((key, stream.label) for key, stream in streams.items()),
-            verifying,
-        )
+        self._set = StreamSet(streams, verifying)
         return self._set
 
     def _active(self, keys: Collection[str]) -> Iterator[Resource]:

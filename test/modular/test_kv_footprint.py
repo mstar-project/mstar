@@ -123,3 +123,11 @@ def test_a_window_holds_every_span_its_one_step_writes():
     assert split.pages(caps, 16, policy) == whole.pages(caps, 16, policy) == 191, (
         "the window group would hold fewer pages than the step that writes the prompt"
     )
+
+
+def test_a_window_holds_a_prompt_step_that_follows_the_growth():
+    """A 1024-token window in pages of 64, a 64-token prompt, 10,000 decoded tokens, then a 2,000-token prompt. The
+    second prompt's step holds the window and all it writes, up to 48 pages, where the prompts alone fill 33."""
+    policy, caps = RetentionPolicy(context_budget=1024), {"decode_loop": 10_000}
+    layout = StreamLayout(spans=_spans(64, 2000), growth=(("decode_loop", 1),))
+    assert 48 <= layout.pages(caps, 64, policy) <= 49

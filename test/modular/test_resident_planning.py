@@ -2622,7 +2622,7 @@ def test_capture_refuses_different_stream_sets():
     with pytest.raises(ValueError, match="share one stream set"):
         planner.capture_step(BucketKey("p", 1, 1), 0, SubmoduleStep({"p": RecurrentStep()}, [Segment(3, "main", 1)]))
     for walk, pools in (("b", "b"), ("c", "c"), ("b", "ab")):
-        with pytest.raises(ValueError, match="same KV pools"):
+        with pytest.raises(ValueError, match="share one stream set"):
             capture(walk, pools)
 
 
