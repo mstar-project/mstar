@@ -2302,6 +2302,28 @@ class KVManager(AttentionResource):
         overrides = self._overrides.get(rid)
         return (overrides.kv_layout or {}).get(label) if overrides is not None else None
 
+    def next_step_len(self, rid: str, node_name: str, graph_walk: str) -> int | None:
+        with self._lock:
+            overrides = self._overrides.get(rid)
+            if overrides is None or rid in self._dropped:
+                return None
+            lens = set()
+            for label in overrides.get_labels(node_name, graph_walk):
+                layout, stream = self._held_layout(rid, label), self._streams[rid].get(label)
+                if layout is None:
+                    continue
+                written = 0
+                if stream is not None:
+                    if stream.offloaded or stream.read_pending:
+                        return None  # its lengths are reset, or not read in yet
+                    # Commits move the cursor only while the stream is keyed, and a walk the cache served
+                    # whole moves nothing else.
+                    written = max(stream.stored_len + stream.released, stream.span_cursor.consumed)
+                step = layout.step_at(written)
+                if step and step[0].walk == graph_walk:
+                    lens.add(sum(span.length for span in step))
+            return lens.pop() if len(lens) == 1 else None
+
     def admit_retrieve(
         self, rid: str,
         node_name: str,
