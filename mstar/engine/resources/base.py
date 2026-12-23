@@ -172,11 +172,15 @@ class CachedPrefix(NamedTuple):
     """How much of a walk's input a resource already holds for ``label``.
 
     ``tokens`` counts the walk's leading inputs held, and ``position`` is the
-    stream's position counter once they are skipped.
+    stream's position counter once they are skipped. The walk starts ``start``
+    tokens into a prompt of ``prompt`` keyed tokens. ``prompt`` is None where the
+    lookup isn't the prompt's own, as for a rebuild, which finds its own pages.
     """
     label: str
     tokens: int
     position: int
+    start: int = 0
+    prompt: int | None = None
 
 
 @dataclass(slots=True)

@@ -2447,7 +2447,7 @@
     {
       "type": "timeseries",
       "title": "Prefix cache hit share",
-      "description": "Prompt tokens the prefix cache already held over tokens looked up (once per request); dashed: tokens looked up per second.",
+      "description": "Prompt tokens each component skipped over prompt tokens looked up, counting a request's whole prompt once and leaving out rebuilds; dashed: tokens looked up per second.",
       "datasource": {
         "type": "prometheus",
         "uid": "prom"

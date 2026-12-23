@@ -1066,6 +1066,7 @@ class KVManager(AttentionResource):
             if chain is None or cursor.done >= len(chain.spans):
                 return None
             step = cursor.next_step(graph_walk)
+            prompt = None if rid in self._dropped else sum(span.length for span in chain.spans)
             self._check_positions(step, chain.spans[cursor.done], graph_walk, inputs)
             cursor.custom_positions = inputs.custom_pos_ids is not None
             if sum(span.length for span in step) != inputs.input_seq_len:
@@ -1074,21 +1075,21 @@ class KVManager(AttentionResource):
                     f"layout's span {cursor.done} has {chain.spans[cursor.done].walk} "
                     f"write {sum(span.length for span in step)}"
                 ))
-                return self._answer(label, cursor, step, 0)
+                return self._answer(label, cursor, step, 0, prompt)
             if stream.converted:
-                return self._answer(label, cursor, step, stream.stored_len)
+                return self._answer(label, cursor, step, stream.stored_len, prompt)
             if stream.lease is not None:
-                return self._answer(label, cursor, step, self._leased(rid, stream))
+                return self._answer(label, cursor, step, self._leased(rid, stream), prompt)
             if stream.stored_len or stream.offloaded or stream.read_pending:
                 return None
             if self._world_size > 1:
                 # Above one rank, use only the lease taken when rank 0 sent the step. A lookup now
                 # would also see this rank's later commits.
-                return self._answer(label, cursor, step, 0)
+                return self._answer(label, cursor, step, 0, prompt)
         if not self._lease(rid, node_name, label, stream, chain):
             return None
         with self._lock:
-            return self._answer(label, cursor, step, 0 if stream.lease is None else self._leased(rid, stream))
+            return self._answer(label, cursor, step, 0 if stream.lease is None else self._leased(rid, stream), prompt)
 
     def _lease(self, rid: str, node_name: str, label: str, stream: CacheStream, chain: PrefixChain) -> bool:
         """Lease what the index holds of the stream's prompt, unless the stream holds a lease already.
@@ -1391,7 +1392,7 @@ class KVManager(AttentionResource):
             ):
                 return prefix
             end = self._recut(rid, stream, held, cursor.consumed)
-            return self._answer(prefix.label, cursor, step, end)
+            return self._answer(prefix.label, cursor, step, end, prefix.prompt)
 
     def lease_cached_prefix(self, rid: str, node_name: str, graph_walk: str) -> Lease | None:
         """Returns the same lease with every step until `admit` converts it."""
@@ -1530,7 +1531,7 @@ class KVManager(AttentionResource):
 
     @staticmethod
     def _answer(
-        label: str, cursor: SpanCursor, step: tuple[PrefixSpan, ...], present: int,
+        label: str, cursor: SpanCursor, step: tuple[PrefixSpan, ...], present: int, prompt: int | None = None,
     ) -> CachedPrefix:
         """This walk's share of the ``present`` tokens the stream holds, with the
         position past that share. Records the span as the one the probe answered for."""
@@ -1544,7 +1545,7 @@ class KVManager(AttentionResource):
             # a partial hit moves the counter by the held tokens, even across digest spans.
             position += tokens
         cursor.probed = cursor.done
-        return CachedPrefix(label, tokens, position)
+        return CachedPrefix(label, tokens, position, cursor.consumed, prompt)
 
     def _drop_layout(
         self, rid: str, label: str, stream: CacheStream, disagreement: str,
