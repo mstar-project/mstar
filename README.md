@@ -66,7 +66,7 @@ You need:
   too old.
 
 ```bash
-uv venv --python 3.12 --seed
+uv venv --managed-python --python 3.12 --seed
 source .venv/bin/activate
 uv pip install --torch-backend=auto "mstar-ai[bagel]"
 mstar serve bagel --host 127.0.0.1
