@@ -43,6 +43,8 @@ dependencies = [
     # transformers back to 5.10, which then fails to import GenerationMixin.
     # 3.0 also needs tqdm>=4.66.3.
     "datasets>=3",
+    # Fast BPE tokenization backend used by mstar.utils.fast_tokenize (falls back to tokenizers if unsupported).
+    "fastokens>=0.3.7",
 ]
 
 [project.urls]
@@ -69,7 +71,7 @@ omnivoice = []
 command_a_plus = [
     "flashinfer-python==0.7.2",
     "huggingface-hub>=1.5",
-    "mooncake-transfer-engine>=0.3.13.post1",
+    "mooncake-transfer-engine>=0.3.14",
     "ninja",
     "safetensors",
     "transformers>=5.17",
@@ -164,7 +166,7 @@ bagel = [
     "einops",
     "flashinfer-python==0.7.2",
     "huggingface-hub",
-    "mooncake-transfer-engine>=0.3.13.post1",
+    "mooncake-transfer-engine>=0.3.14",
     "Pillow>=12.3.0",
     "regex",
     "safetensors",
@@ -178,7 +180,7 @@ bagel_xpu = [
     "av>=19",
     "einops",
     "huggingface-hub",
-    "mooncake-transfer-engine>=0.3.13.post1",
+    "mooncake-transfer-engine>=0.3.14",
     "Pillow>=12.3.0",
     "regex",
     "safetensors",
@@ -203,7 +205,7 @@ cosmos3 = [
     "fa3-fwd",
     "flashinfer-python==0.7.2",
     "huggingface-hub",
-    "mooncake-transfer-engine>=0.3.13.post1",
+    "mooncake-transfer-engine>=0.3.14",
     "Pillow>=12.3.0",
     "safetensors",
     "torchvision",
@@ -216,7 +218,7 @@ qwen3_omni = [
     "einops",
     "flashinfer-python==0.7.2",
     "huggingface-hub",
-    "mooncake-transfer-engine>=0.3.13.post1",
+    "mooncake-transfer-engine>=0.3.14",
     "Pillow>=12.3.0",
     "regex",
     "qwen-omni-utils",
@@ -242,7 +244,7 @@ qwen3_tts = [
     "einops",
     "flashinfer-python==0.7.2",
     "huggingface-hub",
-    "mooncake-transfer-engine>=0.3.13.post1",
+    "mooncake-transfer-engine>=0.3.14",
     "safetensors",
     "soundfile",  # reference-audio decoding for Base voice cloning
     "transformers>=4.57.3",
@@ -251,7 +253,7 @@ qwen3_tts = [
 fish_s2_pro = [
     "flashinfer-python==0.7.2",
     "huggingface-hub",
-    "mooncake-transfer-engine>=0.3.13.post1",
+    "mooncake-transfer-engine>=0.3.14",
     "safetensors",
     "soundfile",  # reference-audio decoding for voice cloning
     "transformers",
@@ -281,7 +283,7 @@ chatterbox = [
     "flashinfer-python==0.7.2",
     "huggingface-hub",
     "librosa",
-    "mooncake-transfer-engine>=0.3.13.post1",
+    "mooncake-transfer-engine>=0.3.14",
     "pyloudnorm",
     "resemble-perth",
     "safetensors",
@@ -303,7 +305,7 @@ cosyvoice3 = [
     "av>=19",
     "flashinfer-python>=0.6.14",
     "huggingface-hub",
-    "mooncake-transfer-engine>=0.3.13.post1",
+    "mooncake-transfer-engine>=0.3.14",
     "safetensors",
     "soundfile",
     "torchcodec",
@@ -315,7 +317,7 @@ cosyvoice3 = [
 voxcpm2 = [
     "flashinfer-python>=0.6.14",
     "huggingface-hub",
-    "mooncake-transfer-engine>=0.3.13.post1",
+    "mooncake-transfer-engine>=0.3.14",
     "safetensors",
     "soundfile",
     "soxr",
@@ -326,7 +328,7 @@ orpheus = [
     "einops",
     "flashinfer-python==0.7.2",
     "huggingface-hub",
-    "mooncake-transfer-engine>=0.3.13.post1",
+    "mooncake-transfer-engine>=0.3.14",
     "safetensors",
     "transformers",
 ]
@@ -334,7 +336,7 @@ orpheus = [
 pi05 = [
     "flashinfer-python==0.7.2",
     "huggingface-hub",
-    "mooncake-transfer-engine>=0.3.13.post1",
+    "mooncake-transfer-engine>=0.3.14",
     "safetensors",
     "transformers",
 ]
@@ -342,7 +344,7 @@ pi05 = [
 vjepa2 = [
     "av>=19",
     "huggingface-hub",
-    "mooncake-transfer-engine>=0.3.13.post1",
+    "mooncake-transfer-engine>=0.3.14",
     "safetensors",
     "torchcodec",
 ]
@@ -417,7 +419,7 @@ vjepa2_ac = [
     "av>=19",
     "flashinfer-python==0.7.2",
     "huggingface-hub",
-    "mooncake-transfer-engine>=0.3.13.post1",
+    "mooncake-transfer-engine>=0.3.14",
     "safetensors",
     "torchcodec",
 ]
@@ -428,7 +430,7 @@ asr = [
     "einops",
     "flashinfer-python==0.7.2",
     "huggingface-hub",
-    "mooncake-transfer-engine>=0.3.13.post1",
+    "mooncake-transfer-engine>=0.3.14",
     "safetensors",
     # decodes WAV / FLAC / OGG / MP3 uploads without FFmpeg (torchcodec takes the rest)
     "soundfile",
@@ -448,7 +450,7 @@ asr = [
 glm = [
     "flashinfer-python==0.7.2",
     "huggingface-hub",
-    "mooncake-transfer-engine>=0.3.13.post1",
+    "mooncake-transfer-engine>=0.3.14",
     "ninja",  # speeds up the first-use JIT build of the vendored MoE align kernel
     # GLM-5.3-Flash decodes uploaded images with it; the floor the other image extras carry
     "Pillow>=12.3.0",
@@ -466,7 +468,7 @@ tlp = [
     "flashinfer-python==0.7.2",
     "huggingface-hub",
     "jinja2",
-    "mooncake-transfer-engine>=0.3.13.post1",
+    "mooncake-transfer-engine>=0.3.14",
     "pandas",
     "safetensors",
     "structured-data-models>=0.4.0,<0.5",
@@ -485,7 +487,7 @@ all = [
     "einops",
     "flashinfer-python==0.7.2",
     "huggingface-hub",
-    "mooncake-transfer-engine>=0.3.13.post1",
+    "mooncake-transfer-engine>=0.3.14",
     "Pillow>=12.3.0",
     "regex",
     "safetensors",

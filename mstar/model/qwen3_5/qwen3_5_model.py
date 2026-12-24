@@ -394,7 +394,6 @@ class Qwen3_5DenseModel(MultimodalDecoderModel):
             raise ValueError(f"Qwen3.5's chat template refused the chat: {exc}") from exc
         if timestamps:
             text = expand_video_pads(text, self._video_prompt_processor, timestamps)
-        # a long prompt is encoded as parallel chunks, identical ids
         return torch.tensor(encode_ids(self.tokenizer, text), dtype=torch.long)
 
     def _merge(self) -> int:

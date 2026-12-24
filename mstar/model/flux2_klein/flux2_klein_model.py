@@ -30,7 +30,6 @@ with a log line, as in the reference pipeline.
 
 from __future__ import annotations
 
-import copy
 import logging
 import math
 from collections.abc import Hashable
@@ -53,14 +52,7 @@ from mstar.model.components.diffusion.qwen3.submodule import (
     TEXT_LEN,
     Qwen3TextEncoderSubmodule,
 )
-from mstar.model.components.quant_linear import (
-    BF16,
-    check_linear_dtype,
-    check_linear_dtype_steps,
-    check_linear_keep,
-    quantize_linears,
-    select_linears,
-)
+from mstar.model.components.quant_linear import check_linear_kwargs, quantize_at_load
 from mstar.model.flux2_klein.components.transformer import QUANTIZABLE_LINEARS
 from mstar.model.flux2_klein.config import (
     DENOISE_LOOP,
@@ -159,9 +151,9 @@ class Flux2KleinModel(Model):
         # The transformer's block linears in a low-precision format (mxfp8, nvfp4), with this deployment's extra
         # bf16 patterns on top of the model's declaration, and optionally some denoise steps in bf16 on a twin.
         # Trades image fidelity for speed; see docs/mintlify/models/flux-z-image.mdx#options.
-        self.linear_dtype = check_linear_dtype(linear_dtype)
-        self.linear_keep_bf16 = check_linear_keep(linear_keep_bf16)
-        self.step_dtypes = check_linear_dtype_steps(linear_dtype_steps, self.linear_dtype)
+        self.linear_settings = check_linear_kwargs(
+            QUANTIZABLE_LINEARS, linear_dtype, linear_keep_bf16, linear_dtype_steps, "FLUX.2 klein transformer",
+        )
 
         self._snapshot = None
         self._config: Flux2KleinConfig | None = None
@@ -384,10 +376,6 @@ class Flux2KleinModel(Model):
         # bf16 throughout with no autocast: numerics follow the load-time dtypes,
         # which is what the parity tests pin (vae_encoder and vae_decoder share
         # one VAE, so they must agree)
-        if node_name == "dit" and self.linear_dtype != BF16:
-            # the transformer is built bf16, and its QuantLinears hold fp32
-            # tensor scales a bf16 cast would break
-            return NodePrecision(None)
         return _PRECISION
 
     def capture_buckets(self) -> list[tuple[str, Hashable]]:
@@ -443,27 +431,20 @@ class Flux2KleinModel(Model):
                 warmup_grids=[self.config.latent_grid(h, w) for h, w in self.warmup_sizes()],
             )
         if node_name == "dit":
-            # bf16 whatever the dit's policy: a quantized dit keeps its build dtypes
             transformer = build_transformer(self.config, self.snapshot, device)
             if self.loras:
                 from mstar.model.flux2_klein.weight_loader import apply_transformer_loras
 
                 apply_transformer_loras(transformer, self.loras)
             # after the adapters: those fold into the bf16 weights this quantizes
-            selection = select_linears(
-                transformer, self.linear_dtype, QUANTIZABLE_LINEARS, self.linear_keep_bf16, "FLUX.2 klein transformer",
-            )
-            # a schedule's bf16 steps run a copy taken before quantizing; nothing quantized, every step is bf16
-            step_dtypes = self.step_dtypes if selection.names else None
-            bf16_transformer = copy.deepcopy(transformer) if step_dtypes is not None else None
-            quantize_linears(transformer, selection)
+            linears = quantize_at_load(transformer, self.linear_settings)
             return KleinDenoiseSubmodule(
                 transformer, self.config, loop_name=DENOISE_LOOP,
                 compile_transformer=self.compile_transformer,
                 compile_eager_rounding=self.compile_eager_rounding, compile_exact_ops=self.compile_exact_ops,
                 max_batch_size=self.max_batch_size,
                 capture_buckets=self.capture_buckets(), capture_batch_sizes=self.capture_batch_sizes,
-                step_dtypes=step_dtypes, bf16_transformer=bf16_transformer,
+                linears=linears,
             )
         logger.warning("FLUX.2 klein has no submodule for node %r; running it dummy", node_name)
         return None
