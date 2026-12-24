@@ -271,7 +271,7 @@ def test_the_checkpoint_loads_into_this_rank_s_heads(model_dir, rank):
 
 
 def test_the_shipped_pool_holds_nine_prompts_near_the_context(model_dir):
-    """configs/ripple_65b_tp2.yaml at the checkpoint's layers and window. Counting a prompt's pages whole in the 64
+    """configs/ripple_65b_tp2.yaml at the checkpoint's layers and window. Counting all of a prompt's pages in the 64
     sliding layers, though it runs in 2048-token chunks, left room for five."""
     from pathlib import Path
 
@@ -289,10 +289,10 @@ def test_the_shipped_pool_holds_nine_prompts_near_the_context(model_dir):
     pool = next(spec for spec in serving_resources(get_model_class("ripple_65b")(str(model_dir)), serving)
                 if spec.resource_key == KV_CACHE)
 
-    layout = StreamLayout((PrefixSpan(130_000, 130_000, "prefill_text"),), growth=(("decode_loop", 1),))
-    prompt = KVReqConfig(kv_layout={"main": layout}).pages(pool.nodes, {"decode_loop": 0}, pool.config)
-    # a prompt already written holds its window and what the next token opens
-    window = pool.config.groups[1]
-    written = layout.pages({"decode_loop": 0}, pool.config.tokens_per_page) + window.retention.max_pages(
-        window.page_size, 1)
-    assert 1 + (pool.config.request_pages - prompt) // written == 9
+    # a request reserves its reply's pages too, since Ripple's are never dropped
+    layout, reply = StreamLayout((PrefixSpan(130_000, 130_000, "prefill_text"),), growth=(("decode_loop", 1),)), 1000
+    arriving = KVReqConfig(kv_layout={"main": layout}).pages(pool.nodes, {"decode_loop": reply}, pool.config)
+    full, sliding = pool.config.groups
+    # one past its prompt holds its window and the page the next token opens
+    replying = layout.pages({"decode_loop": reply}, full.page_size) + sliding.retention.max_pages(sliding.page_size, 1)
+    assert 1 + (pool.config.request_pages - arriving) // replying == 9
