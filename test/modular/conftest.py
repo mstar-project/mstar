@@ -11,10 +11,10 @@ Two stubs that exist purely so test imports survive on local macOS dev:
    minimal stub so the import succeeds; tests that exercise the kernels
    themselves still need a real GPU.
 
-And three autouse fixtures: one has the engine build a ``StubModel``'s hand-written specs,
-one clears the cached platform around every test, and one keeps a test marked
-``gpu_exclusive`` from sharing the GPU with any other test of the session
-(``_gpu_neighbours``).
+And four autouse fixtures: one has the engine build a ``StubModel``'s hand-written specs,
+one clears the cached platform around every test, one skips the launchers' look at this
+machine, and one keeps a test marked ``gpu_exclusive`` from sharing the GPU with any other
+test of the session (``_gpu_neighbours``).
 """
 import fcntl
 import os
@@ -165,6 +165,13 @@ def _fresh_platform():
     _reset_platform_state()
     yield
     _reset_platform_state()
+
+
+@pytest.fixture(autouse=True)
+def _any_machine_can_serve(_fresh_platform, monkeypatch):
+    """A launcher test passes whatever this machine lacks, or has on port 8000. ``test_serve_check`` undoes it.
+    After ``_fresh_platform``, whose teardown needs the test's own patches gone."""
+    monkeypatch.setattr("mstar.utils.serve_check.check_can_serve", lambda *_: None)
 
 
 # --- tests that read device-wide GPU memory ----------------------------------

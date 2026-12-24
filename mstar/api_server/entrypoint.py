@@ -2307,6 +2307,7 @@ def _set_preprocess_threads(model, config: dict) -> None:
 
 def main(argv: list[str] | None = None):
     from mstar.utils.config_yaml import load_config
+    from mstar.utils.serve_check import check_can_serve
 
     parser = serve_args.build_parser()
     args = serve_args.parse_args(parser, argv)
@@ -2325,6 +2326,7 @@ def main(argv: list[str] | None = None):
     keep_api_key_from_children(api_key)
 
     config = load_config(args.config)
+    check_can_serve(args.config, args.host, args.port)
 
     try:
         _ws_max_size(config)  # here, not at the bind after the workers' compile
