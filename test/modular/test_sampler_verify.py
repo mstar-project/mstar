@@ -261,6 +261,43 @@ def _eager_greedy(rids=(1, 2), kept=None) -> SamplerResource:
     return resource
 
 
+def test_a_lean_verify_with_no_filters_refuses_a_row_that_filters():
+    resource = SamplerResource(vocab_size=VOCAB, enable_repetition_penalty=False, device=torch.device("cpu"),
+                               verify_draft_tokens=K, unfiltered_lean=True)
+    resource.resource_key = "sampler"
+    for rid, config in (("greedy", dict(temperature=0.0, top_p=0.5)), ("plain", dict(temperature=1.0)),
+                        ("top_p", dict(temperature=1.0, top_p=0.9))):
+        resource.ingest_request(rid, SamplingReqConfig(**config))
+    # a greedy row's filters are off
+    assert resource.lean_for(["greedy", "plain"]) and not resource.lean_for(["plain", "top_p"])
+    ctx = StepContext(request_ids=["plain", "top_p"], graph_walk="decode", slot=0, capture=False,
+                      lean=frozenset({"sampler"}))
+    with pytest.raises(RuntimeError, match=r"an unfiltered step \(eager\) has rows that filter: \['top_p'\]"):
+        resource.plan(SamplerStep(), ctx)
+
+
+@requires_cuda
+def test_a_lean_verify_with_no_filters_draws_what_the_full_one_draws():
+    """Rows at temperature 0, 0.7 and 1 that filter nothing: the step without the filter kernels keeps the same drafts
+    and emits the same tokens."""
+    device = torch.device("cuda")
+    n, temperatures = 48, (0.0, 0.7, 1.0)
+    logits, drafts = _block(n, device=device)
+
+    def run(lean: bool) -> tuple[torch.Tensor, torch.Tensor]:
+        resource = SamplerResource(vocab_size=VOCAB, enable_repetition_penalty=False, device=device,
+                                   verify_draft_tokens=K, unfiltered_lean=True)
+        resource.resource_key = "sampler"
+        for rid in range(n):
+            resource.ingest_request(rid, SamplingReqConfig(temperature=temperatures[rid % 3], _seed=rid))
+        resource.plan(SamplerStep(), StepContext(request_ids=list(range(n)), graph_walk="decode", slot=0,
+                                                 capture=False, lean=frozenset({"sampler"} if lean else ())))
+        assert resource._unfiltered_this_step is lean and not resource._greedy_this_step
+        return resource.verify(list(range(n)), logits, drafts)
+
+    assert _same_run(run(True), run(False))
+
+
 def test_an_eager_verify_moves_each_kept_rows_offset_past_its_draws():
     """As `sample` does: a dropped row still draws, but its offset stays."""
     resource = _eager_greedy(kept=frozenset({1}))

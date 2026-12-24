@@ -193,7 +193,8 @@ class Inkling2Model(MultimodalDecoderModel):
     def kernel_settings(self) -> dict[str, dict[str, Any]]:
         if not self._k:
             return super().kernel_settings()
-        return {DRAFT_RNN: {"max_slots_of": KV_CACHE}}
+        # the checkpoint samples at temperature 1 with no filters (generation_config.json), so its usual steps skip them
+        return {DRAFT_RNN: {"max_slots_of": KV_CACHE}, SAMPLER: {"unfiltered_lean": True}}
 
     def get_chunking_policies(self) -> dict[str, tuple[ChunkingPolicy, ...]]:
         """A prompt is cut into steps of at most `LLMSubmodule.MAX_BATCH_TOKENS` tokens; the convolution states and

@@ -32,12 +32,12 @@ _VERIFY_SALT = 0x5EC0DE5
 
 
 def filtered_probs(
-    logits: torch.Tensor, temperature: torch.Tensor, top_k: torch.Tensor, top_p: torch.Tensor,
+    logits: torch.Tensor, temperature: torch.Tensor, top_k: torch.Tensor | None, top_p: torch.Tensor | None,
     min_p: torch.Tensor | None = None, order: FilterOrder | None = None,
 ) -> torch.Tensor:
     """``[R, V]`` float32: each row's distribution as `sample` draws from it, through the same kernels: the temperature
-    softmax (a one-hot at the argmax for a greedy row), then min-p, then top-k and top-p. CUDA only, as `sample` is.
-    Capturable."""
+    softmax (a one-hot at the argmax for a greedy row), then min-p, then top-k and top-p, or neither with no ``top_k``.
+    CUDA only, as `sample` is. Capturable."""
     if not logits.is_cuda:
         raise ValueError(f"a sampled verify runs on CUDA, as sampling does; got {logits.device.type!r}")
     with torch.cuda.device(logits.device):
@@ -45,7 +45,7 @@ def filtered_probs(
         probs = fused_temperature_softmax(logits.contiguous(), temperature, include_greedy=True)
         if min_p is not None:
             probs = apply_min_p(probs, min_p)
-        return filter_top_k_top_p(probs, top_k, top_p, order)
+        return probs if top_k is None else filter_top_k_top_p(probs, top_k, top_p, order)
 
 
 def greedy_verify(logits: torch.Tensor, drafts: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:

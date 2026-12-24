@@ -200,7 +200,7 @@ def build_specs(
     specs += [
         _shard_spec(declared, combined_walks, arrays) for declared in declarations if isinstance(declared, SeqShard)
     ]
-    _apply_kernel_settings(specs, arrays, resolved, kernel_settings)
+    _apply_kernel_settings(specs, declarations, resolved, kernel_settings)
     return specs
 
 
@@ -388,14 +388,29 @@ def _shard_spec(
     )
 
 
+class _SamplerSettings:
+    """`Model.kernel_settings` on a `Sampler`: ``unfiltered_lean`` (`SamplerSpec.unfiltered_lean`)."""
+
+    kernel_settings = frozenset({"unfiltered_lean"})
+
+    @staticmethod
+    def apply(spec: SamplerSpec, settings: Mapping[str, Any]) -> None:
+        if not spec.verify_draft_tokens:
+            raise ValueError("unfiltered_lean is a verifying sampler's, and this one verifies no drafts")
+        spec.unfiltered_lean = settings["unfiltered_lean"]
+
+
 def _apply_kernel_settings(
-    specs: Sequence[NodeResourceSpec], arrays: Sequence[Array], resolved: "Resolved",
+    specs: Sequence[NodeResourceSpec], declarations: Sequence[Any], resolved: "Resolved",
     kernel_settings: Mapping[str, Mapping[str, Any]],
 ) -> None:
     """Set the kernel choices, capture sizes and default pool sizes the contract leaves to the engine, and refuse any
     other, so this hook can't carry other physical choices until the engine picks kernels and sizes its pools itself."""
-    # each key's owner and the resource its settings go on: an array's pool is under its name
+    arrays = [declared for declared in declarations if isinstance(declared, Array)]
+    # each key's owner and the resource its settings go on: an array's pool or a sampler is under its name
     owners = {array.name: (array, storage_of(array), array.name) for array in arrays} | {
+        s.name: (s, _SamplerSettings, s.name) for s in declarations if isinstance(s, Sampler)
+    } | {
         bound.key: (array, bound.binding, resolved.resource_of[bound.key])
         for array in arrays for bound in resolved.bound[array.name] if bound.binding.kernel_settings
     }
@@ -405,11 +420,12 @@ def _apply_kernel_settings(
     for key, settings in kernel_settings.items():
         if key not in owners:
             raise ValueError(f"kernel_settings[{key!r}] names no read or update of the declarations that takes kernel "
-                             f"settings, and no array, of {sorted(owners)}")
-        array, owner, resource = owners[key]
+                             f"settings, and no array or sampler, of {sorted(owners)}")
+        declared, owner, resource = owners[key]
+        name = f"{type(declared).__name__} {declared.name!r}"
         refused = settings.keys() - owner.kernel_settings
         if refused:
-            raise ValueError(f"Array {array.name!r}: kernel_settings[{key!r}] sets {sorted(refused)}; "
+            raise ValueError(f"{name}: kernel_settings[{key!r}] sets {sorted(refused)}; "
                              f"it may set only {sorted(owner.kernel_settings)}")
         for field, value in settings.items():
             other, was = set_by.setdefault((resource, field), (key, value))
@@ -419,7 +435,7 @@ def _apply_kernel_settings(
         try:
             owner.apply(by_key.get(resource), settings)
         except ValueError as e:
-            raise ValueError(f"Array {array.name!r}: kernel_settings[{key!r}]: {e}") from e
+            raise ValueError(f"{name}: kernel_settings[{key!r}]: {e}") from e
 
 
 def node_handles(
