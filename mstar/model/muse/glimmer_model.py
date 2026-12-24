@@ -57,7 +57,7 @@ from mstar.model.muse.processing import (
     preprocess_image,
 )
 from mstar.model.rebuild import RebuildPolicy
-from mstar.model.submodule_base import NodeSubmodule
+from mstar.model.submodule_base import ChunkingPolicy, NodeSubmodule
 from mstar.utils.fast_tokenize import encode_ids
 
 logger = logging.getLogger(__name__)
@@ -178,6 +178,11 @@ class MuseGlimmerModel(MultimodalDecoderModel):
             tokens(VISION_WINDOW_TOKENS, VISION_ATTN, VISION_WINDOW, windowed),
             tokens(VISION_FRAME_TOKENS, VISION_FRAME_ATTN, VISION_FULL, tower - windowed),
         ]
+
+    def get_chunking_policies(self) -> dict[str, tuple[ChunkingPolicy, ...]]:
+        from mstar.model.muse.submodules import LLMSubmodule
+
+        return {"LLM": LLMSubmodule.prompt_chunks(self.encoders)}
 
     def kernel_settings(self) -> dict[str, dict]:
         # Segments a captured block-loop replay plans under each label

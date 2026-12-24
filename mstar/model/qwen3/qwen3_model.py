@@ -42,7 +42,7 @@ from mstar.model.keys import KV_CACHE, PREFILL_TEXT, SAMPLER
 from mstar.model.multimodal import TEXT, PromptPart, chat_turns
 from mstar.model.multimodal_decoder import MIXED_SPLIT, MultimodalDecoderModel
 from mstar.model.qwen3.config import ATTN, DRAFT, DRAFT_SEED, LLM_NODE, qwen3_lm_config
-from mstar.model.submodule_base import NodeSubmodule
+from mstar.model.submodule_base import ChunkingPolicy, NodeSubmodule
 from mstar.utils.fast_tokenize import encode_ids
 from mstar.utils.hf_snapshot import resolve_snapshot_dir
 
@@ -238,6 +238,14 @@ class Qwen3Model(MultimodalDecoderModel):
             ),
             *seed,
         ]
+
+    def get_chunking_policies(self) -> dict[str, tuple[ChunkingPolicy, ...]]:
+        # a drafting node prefills each prompt in one step
+        if self._k:
+            return {}
+        from mstar.model.qwen3.submodules import Qwen3LMSubmodule
+
+        return {LLM_NODE: Qwen3LMSubmodule.prompt_chunks()}
 
     def kernel_settings(self) -> dict[str, dict[str, Any]]:
         # a drafting node runs no mixed step, whose decode rows would be verify rows

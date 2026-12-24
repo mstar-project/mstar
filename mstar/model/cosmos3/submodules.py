@@ -3367,10 +3367,6 @@ class Cosmos3ReasonerSubmodule(SampledTokenDecoder):
     # Image and video prompts join decode steps too, so a burst of them does
     # not stop every decode stream for a step each
     MIXED_MEDIA = True
-    # A long prompt (a video, many images) runs in chunks of at most this many
-    # tokens, a step's decode rows included, rather than as one step that
-    # stops every decode stream for its length: the top of the prefill ladders.
-    MAX_BATCH_TOKENS = 2048
 
     def __init__(self, transformer, config, encoders: Sequence[MediaEncoder] = ()):
         super().__init__(Cosmos3TextTower(transformer), config, encoders)
