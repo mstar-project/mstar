@@ -142,23 +142,16 @@ def _advance_column(slots_ptr, store_ptr, by_ptr, STRIDE, COL, TRASH, BY, **_):
     store_ptr.index_copy_(0, cells, store_ptr.index_select(0, cells) + (torch.where(live, by_ptr, 0) if BY else live))
 
 
-def _gather_write_slots(slots_ptr, kv_len_ptr, store_ptr, page_ptr, offset_ptr, STRIDE, BLOCK, PAGE, SPAN, RING=0, **_):
+def _gather_write_slots(slots_ptr, kv_len_ptr, store_ptr, page_ptr, offset_ptr, STRIDE, BLOCK, PAGE, SPAN, **_):
     n = slots_ptr.numel()
     if SPAN == 1:
-        lens = kv_len_ptr[:n]
-        col = lens // PAGE
-        if RING:
-            col = col % RING
-        page_ptr[:n].copy_(store_ptr.index_select(0, slots_ptr * STRIDE + BLOCK + col))
-        offset_ptr[:n].copy_(lens % PAGE)
+        page_ptr[:n].copy_(store_ptr.index_select(0, slots_ptr * STRIDE + BLOCK + kv_len_ptr // PAGE))
+        offset_ptr[:n].copy_(kv_len_ptr % PAGE)
         return
     # a verify step's block: entry j of row i goes at the row's length plus j
     at = (kv_len_ptr[:n, None] + torch.arange(SPAN, device=kv_len_ptr.device)).reshape(-1)
     rows = slots_ptr.repeat_interleave(SPAN)
-    col = at // PAGE
-    if RING:
-        col = col % RING
-    page_ptr[:n * SPAN].copy_(store_ptr.index_select(0, rows * STRIDE + BLOCK + col))
+    page_ptr[:n * SPAN].copy_(store_ptr.index_select(0, rows * STRIDE + BLOCK + at // PAGE))
     offset_ptr[:n * SPAN].copy_(at % PAGE)
 
 
@@ -171,31 +164,15 @@ def _gather_block_rows(slots_ptr, kv_len_ptr, store_ptr, table_ptr, lens_ptr, ST
         lens_ptr.copy_(kv_len_ptr + 1)  # the kernel's own count, with this step's token: what attention is priced by
 
 
-def _gather_rows(
-    slots_ptr, kv_len_ptr, store_ptr, table_ptr, lens_ptr, cu_ptr,
-    STRIDE, COL, COLS, RING, WIDTH, PAGE, SPAN, WINDOW, PAD, SINK, **_,
-):
-    if store_ptr._data.device.type == "meta":  # no lengths to read: an unknown length costs the row's longest
-        warnings.warn("mstar_sim: the resident table is too big to keep: decode attention is priced at max_seq_len",
-                      stacklevel=2)
-        lens_ptr.fill_(torch.iinfo(lens_ptr.dtype).max)
-    else:
-        stored = kv_len_ptr[:lens_ptr.numel()]
-        first = torch.clamp(stored - WINDOW + 1, min=0) // PAGE if WINDOW else torch.zeros_like(stored)
-        lens_ptr.copy_(stored + SPAN - first * PAGE)
-    cu_ptr.copy_(torch.arange(cu_ptr.numel(), device=cu_ptr.device, dtype=cu_ptr.dtype) * SPAN)
-
-
 # Triton kernels by name, for what they write on values the emulator keeps (a launch computes
 # nothing else: :mod:`mstar_sim.triton_launch`). Resident planning's integer bookkeeping, as
-# resident planning does it off a GPU; the row gathers write only their lengths and query
-# offsets, as nothing reads their page tables here. Named parameters match the
-# Triton functions (audits/ checks them); **_ accepts launch options such as num_warps.
+# resident planning does it off a GPU; the block-rows gather writes only its lengths, as nothing
+# reads its page table here. Named parameters match the Triton functions (audits/ checks them);
+# **_ accepts launch options such as num_warps.
 KEPT_WRITES = {
     "_scatter_cells_kernel": _scatter_cells,
     "_gather_column_kernel": _gather_column,
     "_advance_column_kernel": _advance_column,
     "_gather_write_slots_kernel": _gather_write_slots,
     "_gather_block_rows_kernel": _gather_block_rows,
-    "_gather_rows_kernel": _gather_rows,
 }

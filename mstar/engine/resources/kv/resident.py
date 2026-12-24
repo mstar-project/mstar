@@ -26,68 +26,13 @@ _NO_INDICES = torch.empty(0, dtype=torch.int32)
 @triton.jit
 def _gather_write_slots_kernel(
     slots_ptr, kv_len_ptr, store_ptr, page_ptr, offset_ptr,
-    STRIDE: tl.constexpr, BLOCK: tl.constexpr, PAGE: tl.constexpr, SPAN: tl.constexpr, RING: tl.constexpr,
+    STRIDE: tl.constexpr, BLOCK: tl.constexpr, PAGE: tl.constexpr, SPAN: tl.constexpr,
 ):
     t = tl.program_id(0)
     i = t // SPAN
     n = tl.load(kv_len_ptr + i) + t % SPAN
-    col = n // PAGE
-    if RING:
-        col = col % RING
-    tl.store(page_ptr + t, tl.load(store_ptr + tl.load(slots_ptr + i) * STRIDE + BLOCK + col))
+    tl.store(page_ptr + t, tl.load(store_ptr + tl.load(slots_ptr + i) * STRIDE + BLOCK + n // PAGE))
     tl.store(offset_ptr + t, n % PAGE)
-
-
-def _write_slots(
-    store: torch.Tensor, slots: torch.Tensor, kv_len: torch.Tensor, table: ResidentTable, page_size: int, ring: int,
-    span: int, token_to_page: torch.Tensor, token_to_cache: torch.Tensor,
-) -> None:
-    """Where entry ``j`` of row ``i`` goes, at the row's length plus ``j``: its page, off the row's block table
-    (logical page ``p`` at column ``p``, or with ``ring`` at ``p % ring``), and its offset in the page."""
-    n = slots.numel() * span
-    if store.is_cuda:
-        _gather_write_slots_kernel[(n,)](
-            slots, kv_len, store, token_to_page, token_to_cache,
-            STRIDE=table.stride, BLOCK=table.col, PAGE=page_size, SPAN=span, RING=ring, num_warps=1,
-        )
-        return
-    at = (kv_len[:, None] + torch.arange(span, device=kv_len.device)).reshape(-1)
-    col = torch.div(at, page_size, rounding_mode="floor")
-    rows = slots.repeat_interleave(span) if span > 1 else slots
-    torch.index_select(store, 0, rows * table.stride + (col % ring if ring else col) + table.col,
-                       out=token_to_page[:n])
-    token_to_cache[:n].copy_(at - col * page_size)
-
-
-@triton.jit
-def _gather_rows_kernel(
-    slots_ptr, kv_len_ptr, store_ptr, table_ptr, lens_ptr, cu_ptr,
-    STRIDE: tl.constexpr, COL: tl.constexpr, COLS: tl.constexpr, RING: tl.constexpr, WIDTH: tl.constexpr,
-    PAGE: tl.constexpr, SPAN: tl.constexpr, WINDOW: tl.constexpr, PAD: tl.constexpr, SINK: tl.constexpr,
-):
-    i = tl.program_id(0)
-    slot = tl.load(slots_ptr + i)
-    stored = tl.load(kv_len_ptr + i)
-    end = stored + SPAN
-    first = 0
-    if WINDOW > 0:
-        first = tl.maximum(stored - WINDOW + 1, 0) // PAGE
-    tl.store(lens_ptr + i, (end - first * PAGE).to(tl.int32))
-    tl.store(cu_ptr + i + 1, ((i + 1) * SPAN).to(tl.int32))
-    if i == 0:
-        tl.store(cu_ptr, 0)
-    pages = (end + PAGE - 1) // PAGE - first
-    for start in tl.range(0, pages + PAD, 64):
-        j = start + tl.arange(0, 64)
-        col = first + j
-        keep = (j < pages) & (j < WIDTH)
-        if RING > 0:
-            col = col % RING
-        else:
-            keep = keep & (col < COLS)
-        sink = (j >= pages) & (j < pages + PAD) & (j < WIDTH)
-        values = tl.load(store_ptr + slot * STRIDE + COL + col, mask=keep, other=SINK)
-        tl.store(table_ptr + i * WIDTH + j, values.to(tl.int32), mask=keep | sink)
 
 
 def gather_rows(
@@ -99,15 +44,8 @@ def gather_rows(
     one holding the first key it sees, ``window`` keys back (0: every key) from its first query, its key count with its
     entries from that page on, and in ``out_cu``, ``rows + 1`` long, its queries' offsets. ``pad`` columns past a
     row's pages hold ``SINK_PAGE``, for a kernel whose last key block reads past them; later columns keep what they
-    held, which no kernel reads. One program a row, as one launch: torch's index ops take a dozen."""
+    held, which no kernel reads."""
     rows, width = out_table.shape
-    if store.is_cuda:
-        _gather_rows_kernel[(rows,)](
-            slots, kv_len, store, out_table, out_lens, out_cu,
-            STRIDE=table.stride, COL=table.col, COLS=table.width, RING=ring, WIDTH=width, PAGE=page_size, SPAN=span,
-            WINDOW=window, PAD=pad, SINK=SINK_PAGE, num_warps=1,
-        )
-        return
     end = kv_len[:rows] + span
     first = torch.clamp(kv_len[:rows] - window + 1, min=0) // page_size if window else torch.zeros_like(end)
     out_lens.copy_(end - first * page_size)
@@ -165,6 +103,18 @@ class _WindowGroup:
             raise ValueError(f"a window group's row needs logical pages {first} to {last - 1}, and its stream holds "
                              f"{len(pages)} in a ring of {self.ring} columns")
         return first
+
+    def write_slots(
+        self, store: torch.Tensor, slots: torch.Tensor, kv_len: torch.Tensor, span: int, token_to_page: torch.Tensor,
+        token_to_cache: torch.Tensor,
+    ) -> None:
+        """Where entry ``j`` of row ``i`` goes, at the row's length plus ``j``: its page, off the row's ring, and its
+        offset in the page."""
+        at = (kv_len[:, None] + torch.arange(span, device=kv_len.device)).reshape(-1)
+        col = torch.div(at, self.page_size, rounding_mode="floor") % self.ring + self.table.col
+        torch.index_select(store, 0, slots.repeat_interleave(span) * self.table.stride + col,
+                           out=token_to_page[: at.numel()])
+        token_to_cache[: at.numel()].copy_(at % self.page_size)
 
     def row(self, slot: int, end: int, released: int, pages: Sequence[int], writes: ResidentWrites) -> None:
         """``slot``'s ring whole, up to the page of entry ``end - 1``: a run of its columns, two where they wrap."""
@@ -392,9 +342,9 @@ class KVResidentTables:
         unless the step only reads: in the first group's pages, and in each window group's (``windows``, its pages and
         offsets of each entry). The planner has scattered the step's single cells already."""
         store, table = self.planner.store, self.block_table
-        stride = table.stride
+        stride, page_size = table.stride, self.page_size
         step.block_tables[self.key] = table
-        step.group_tables[self.key] = (GroupTable(table, self.page_size),
+        step.group_tables[self.key] = (GroupTable(table, page_size),
                                        *(GroupTable(w.table, w.page_size, w.ring) for w in self.windows))
         kv_len = step.buffers.kv_len[self.key]
         gather_column(store, step.slots, stride, self.kv_len.col, kv_len)
@@ -402,10 +352,21 @@ class KVResidentTables:
         self._capturing, self._settled = (step if stream.span > 1 else None), False
         if stream.reads:
             return
-        _write_slots(store, step.slots, kv_len, table, self.page_size, 0, stream.span, token_to_page, token_to_cache)
+        span, bs = stream.span, step.bucket.bs
         for group, (pages, offsets) in zip(self.windows, windows, strict=True):
-            _write_slots(store, step.slots, kv_len, group.table, group.page_size, group.ring, stream.span, pages,
-                         offsets)
+            group.write_slots(store, step.slots, kv_len, span, pages, offsets)
+        if store.is_cuda:
+            _gather_write_slots_kernel[(bs * span,)](
+                step.slots, kv_len, store, token_to_page, token_to_cache,
+                STRIDE=stride, BLOCK=table.col, PAGE=page_size, SPAN=span, num_warps=1,
+            )
+            return
+        # entry j of row i goes at the row's length plus j
+        at = (kv_len[:, None] + torch.arange(span, device=kv_len.device)).reshape(-1)
+        col = torch.div(at, page_size, rounding_mode="floor")
+        slots = step.slots.repeat_interleave(span) if span > 1 else step.slots
+        torch.index_select(store, 0, slots * stride + col + table.col, out=token_to_page[: bs * span])
+        token_to_cache[: bs * span].copy_(at - col * page_size)
 
     def settle(self, kept: torch.Tensor) -> None:
         """A verify step's entries each row keeps, in the graph of the capture

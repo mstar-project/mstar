@@ -750,59 +750,28 @@ def test_the_captured_kernels_match_the_torch_ops():
 
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="the kernel runs on CUDA")
-@pytest.mark.parametrize("ring", [0, 3])
-def test_the_write_slots_kernel_matches_the_torch_ops_on_a_ring(ring):
-    """A verify block's write slots off a block table, and off a window group's ring, whose column of logical page
-    ``p`` is ``p % ring``: the kernel a capture records gives what the CPU's ops do."""
-    from mstar.engine.resources.kv.resident import _write_slots
-    from mstar.engine.resources.resident import ResidentTable
-
-    def run(device):
-        store = torch.arange(1000, 1000 + 6 * 16, device=device, dtype=torch.long)
-        slots = torch.tensor([4, 1, 2], device=device)
-        kv_len = torch.tensor([3, 9, 0], device=device)
-        pages = torch.full((12,), -1, dtype=torch.long, device=device)
-        offsets = torch.full((12,), -1, dtype=torch.long, device=device)
-        table = ResidentTable(8)
-        table.col, table.stride = 5, 16
-        _write_slots(store, slots, kv_len, table, 4, ring, 4, pages, offsets)
-        return pages.tolist(), offsets.tolist()
-
-    assert run(torch.device("cuda")) == run(CPU)
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="the kernel runs on CUDA")
-@pytest.mark.parametrize("pad", [0, 2])
 @pytest.mark.parametrize(("ring", "window"), [(0, 0), (0, 9), (5, 9)])
-def test_the_row_gather_kernel_matches_the_torch_ops(ring, window, pad):
-    """An attention's rows of a resident step (`kv.resident.gather_rows`), off a block table, a windowed one, and a
-    window group's ring: the kernel a capture records gives what the CPU's ops do. ``pad`` columns past each row's pages
-    hold the sink page, the rest what they held."""
-    from mstar.engine.resources.kv.plan import SINK_PAGE
+def test_a_row_gather_pads_each_row_with_the_sink_page(ring, window):
+    """``pad`` columns past each row's pages hold the sink page, off a block table, a windowed one and a window group's
+    ring, and the rest what they held (`test_resident_verify.py` checks the pages)."""
     from mstar.engine.resources.kv.resident import gather_rows
     from mstar.engine.resources.resident import ResidentTable
 
-    def run(device, pad):
-        store = torch.arange(1000, 1000 + 6 * 24, device=device, dtype=torch.long)
+    def run(pad):
+        store = torch.arange(1000, 1000 + 6 * 24, dtype=torch.long)
         store[:24] = 0  # the trash row
-        slots = torch.tensor([4, 1, 2, 0], device=device)
-        kv_len = torch.tensor([3, 30, 17, 0], device=device)
         table = ResidentTable(ring or 12)
         table.col, table.stride = 6, 24
-        cu = torch.full((5,), -1, dtype=torch.int32, device=device)
-        lens = torch.full((4,), -1, dtype=torch.int32, device=device)
-        out = torch.full((4, 7), -1, dtype=torch.int32, device=device)
-        gather_rows(store, slots, kv_len, table, ring, 4, 4, window, out, lens, cu, pad=pad)
-        return [t.tolist() for t in (out, lens, cu)]
+        out = torch.full((4, 7), -1, dtype=torch.int32)
+        gather_rows(store, torch.tensor([4, 1, 2, 0]), torch.tensor([3, 30, 17, 0]), table, ring, 4, 4, window, out,
+                    torch.empty(4, dtype=torch.int32), torch.empty(5, dtype=torch.int32), pad=pad)
+        return out.tolist()
 
-    got = run(torch.device("cuda"), pad)
-    assert got == run(CPU, pad)
-    want = run(CPU, 0)[0]
+    want = run(0)
     for row in want:
         held = sum(v != -1 for v in row)
-        row[held:held + pad] = [SINK_PAGE] * len(row[held:held + pad])
-    assert got[0] == want
+        row[held:held + 2] = [SINK_PAGE] * len(row[held:held + 2])
+    assert run(2) == want
 
 
 def test_the_host_lengths_of_a_graph_indexed_step_match_the_host_plan():
