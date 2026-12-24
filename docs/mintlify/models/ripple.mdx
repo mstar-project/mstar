@@ -76,9 +76,10 @@ print(text.decode())
 | `temperature` | 1.0 | The temperature Ricursive's own server samples at. |
 | `max_tokens` (OpenAI), `max_output_tokens` (`/generate`) | 2048 | A reasoning reply can use all 2048 tokens inside `<think>`, so raise it for hard problems. |
 | `top_p`, `top_k`, `repetition_penalty`, `penalize_prompt` | | Sampler knobs. A `min_p` above 0 is refused, since the checkpoint sets none. |
-| `resources.kv_cache.max_seq_len`, `resources.kv_cache.max_num_pages` | 131072 and 2048 in the shipped configs | Deployment knobs. Raise them together to serve longer requests. |
+| `resources.kv_cache.max_seq_len` | 131072 in the shipped configs | The longest request the deployment serves. |
+| `resources.kv_cache.max_num_pages` | [`auto`](/reference/config#auto-pools) in the shipped configs | KV pool size in 128-token pages. |
 
-A prompt holds all 80 layers' K/V until its prefill commits, so the shipped pool runs out near 260K tokens of prompts in flight, and two 128K prompts cannot prefill at once.
+A prompt holds all 80 layers' K/V until its prefill commits. On two 141 GB GPUs the pool holds about 388K tokens of prompts in flight, enough for two 128K prompts to prefill at once.
 
 ## Limits {#limits}
 

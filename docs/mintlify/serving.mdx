@@ -56,7 +56,7 @@ node_groups:
 
 ### Size a cache {#resources}
 
-Caches are set under `resources:`, by the name the model gives them. A resource is memory the engine allocates for a model's nodes, such as a KV cache, attention plans, LoRA slots or recurrent state. A KV cache is split into pages, which are fixed-size blocks of tokens. Qwen3-Omni calls its Thinker's KV cache `thinker_kv`, so this override sets how many pages it gets on the GPU and in host memory. A name or field the model doesn't have fails validation at startup, and the error lists the names the model declares. The [Qwen3-Omni config](https://github.com/mstar-project/mstar/blob/main/configs/qwen3omni_2gpu.yaml) is a full example.
+Caches are set under `resources:`, by the name the model gives them. A resource is memory the engine allocates for a model's nodes, such as a KV cache, attention plans, LoRA slots or recurrent state. A KV cache is split into pages, which are fixed-size blocks of tokens. Qwen3-Omni calls its Thinker's KV cache `thinker_kv`, so this override sets how many pages it gets on the GPU and in host memory. Many chat configs set `max_num_pages` to [`auto`](/reference/config#auto-pools) instead, which gives the cache the memory that boot leaves. A name or field the model doesn't have fails validation at startup, and the error lists the names the model declares. The [Qwen3-Omni config](https://github.com/mstar-project/mstar/blob/main/configs/qwen3omni_2gpu.yaml) is a full example.
 
 ```yaml
 resources:
