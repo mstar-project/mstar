@@ -1280,8 +1280,8 @@ class StepExecutor:
         self._graph_runtime.update_dynamic_loop_iters(
             batch_N.node_batch.per_request_info, batch_N.partition,
         )
-        # Normally empty: cleanup_consumed_inputs took them before the route.
-        # Not empty if a completion ever precedes it, and then nobody else will.
+        # What a loop held for its next iteration, once it ends. cleanup_consumed_inputs
+        # took the rest before the route, unless a completion ever precedes it.
         if route_output.freed_inputs.uuids:
             self.tensor_manager.cleanup_collectable(*route_output.freed_inputs)
         # a request whose outputs the transfer engine refused failed alone: none of it is sent
