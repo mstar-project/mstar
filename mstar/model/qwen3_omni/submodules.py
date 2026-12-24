@@ -921,8 +921,8 @@ class ThinkerSubmodule(ARNodeSubmodule):
     # A deployment sets its own with `model_kwargs.thinker_capture_batch_sizes`.
     CAPTURE_BATCH_SIZES = [1, 2, 4, 8, 16, 32, 64, 128]
 
-    # prefill_vision buckets are larger than text/audio because video
-    # produces many vision tokens per request
+    # Longer than the text ladder, for a deployment that raises the token budget
+    # or runs a video's prompt uncut
     PREFILL_VISION_TOKEN_BUCKETS = [128, 256, 512, 1024, 2048, 4096, 8192, 16384]
     # the rungs of the ladder the vision captures keep, padded host-side
     VISION_CAPTURE_RUNGS = frozenset({1, 4, 16, 32, 64, 128})
