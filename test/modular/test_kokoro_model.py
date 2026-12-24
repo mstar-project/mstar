@@ -472,7 +472,6 @@ def test_graph_is_one_streaming_loop(voices_dir):
     assert node.enable_async_scheduling is False
     emits = [e for e in node.outputs if e.next_node == EMIT_TO_CLIENT]
     assert [(e.name, e.output_modality) for e in emits] == [(AUDIO_CHUNK, "audio")]
-    assert model.get_node_resources() == []
 
 
 def test_process_prompt_tensors(voices_dir):

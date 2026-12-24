@@ -19,7 +19,7 @@ use serde::Deserialize;
 use super::glm_reply::{self, ReplyParser, Tools};
 use super::*;
 use crate::generation_kwargs as gk;
-use crate::reply::{check_stops, OutputParser};
+use crate::reply::OutputParser;
 
 const FACTS_ENV: &str = "MSTAR_CHAT_TEMPLATE";
 
@@ -76,7 +76,7 @@ pub fn chat_caps() -> ([usize; 3], String) {
 /// Without a grammar the prompt can open a call but not hold its name to the
 /// tools offered: a name the model made up would come back as text with a 200,
 /// to a request that required a call (`_REQUIRED_OVER_SEVERAL`).
-const REQUIRED_OVER_SEVERAL: &str = "tool_choice 'required' takes one tool, since the model would name \
+pub(super) const REQUIRED_OVER_SEVERAL: &str = "tool_choice 'required' takes one tool, since the model would name \
     the function and could name one not offered; name it in tool_choice, or use 'auto'";
 
 /// GLM-5.2 and GLM-5.3: chat with roles, tools and reasoning.
@@ -108,10 +108,6 @@ impl OpenAIAdapter for GlmChat {
     }
 
     fn serves_tool_calls(&self) -> bool {
-        true
-    }
-
-    fn serves_stop_strings(&self) -> bool {
         true
     }
 
@@ -172,7 +168,6 @@ impl OpenAIAdapter for GlmChat {
         upload_dir: &Path,
         _allow_remote: bool,
     ) -> Result<SubmitArgs, String> {
-        self.stop_strings(req)?;
         // flatten_messages refuses a tool turn; the template takes each turn's role
         // from template_messages below, so the base checks read a tool result as user text
         let mut checked = req.clone();
@@ -231,24 +226,6 @@ impl OpenAIAdapter for GlmChat {
         );
         args.model_kwargs = mk;
         Ok(args)
-    }
-
-    /// `stop`, as OpenAI takes it: a string or up to 4. The chat route matches
-    /// them on the decoded answer and ends the request at the first; their
-    /// length is capped, as every token is matched against each.
-    fn stop_strings(&self, req: &ChatCompletionRequest) -> Result<Vec<String>, String> {
-        let stops: Vec<String> = match &req.stop {
-            None | Some(Value::Null) => Vec::new(),
-            Some(Value::String(s)) => vec![s.clone()],
-            Some(Value::Array(items)) => items
-                .iter()
-                .map(|s| s.as_str().map(str::to_string))
-                .collect::<Option<_>>()
-                .ok_or("stop must be a string or a list of strings")?,
-            Some(_) => return Err("stop must be a string or a list of strings".to_string()),
-        };
-        check_stops(&stops, "stop")?;
-        Ok(stops)
     }
 
     fn output_parser(

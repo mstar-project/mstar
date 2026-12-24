@@ -151,7 +151,7 @@ class ParallelAttention(nn.Module):
         self.state = handles.get(self._kv_key)
 
     def _rotate_state(self, q: torch.Tensor, k: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        # see Attention._attend_state
+        # see Attention._rotate_state
         return (q, k) if self._pos_key is None else rope(self.state, q, k)
 
     def _attend_state(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:

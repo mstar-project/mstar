@@ -6,7 +6,7 @@ activations per call by a Triton kernel (``utils.quant_fp8``), and the product i
 Each format is one op, ``mstar::mxfp8_linear`` / ``mstar::nvfp4_linear``, with a fake implementation,
 so a compiled forward holds one node per linear. Off a GPU with the GEMM (``Platform.has_block_scaled_gemm``)
 the op runs its reference, the product of what the operands stand for in fp32; a deployment never does
-(``quant_linear.select_linears`` keeps such a model bf16), tests do.
+(``quant_linear.select_linears`` refuses such a GPU), tests do.
 
 NVFP4's activation range. A block's e4m3 scale tops out at code 0x7E (448) in units of the linear's
 input tensor scale ``s``, so with e2m1's 6 a 16-block clips above ``2688 * s``, and below ``0.094 * s``
@@ -125,7 +125,8 @@ _FP4_TABLE = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 
 class Nvfp4Format(BlockScaledFormat):
     """e2m1 values packed two to a byte, low nibble first; one e4m3 scale per 16 values, in units of an fp32 tensor
-    scale (see the module docstring for an activation's)."""
+    scale (see the module docstring for an activation's). A weight's tensor scale comes from its largest value, so at
+    TP > 1 each rank's comes from its own shard."""
 
     name = "nvfp4"
     buffers = ("weight", "weight_scale", "weight_tensor_scale", "input_scale")
