@@ -11,7 +11,8 @@ next. A removal deferred behind step N is torn down at the next pass's teardown 
 N+1's admit fence. A removal that reaches rank 0 once N is done, with nothing in flight, lands before
 N+1 is sent; a follower still running N defers it, and tears it down once N is done, before
 it takes N+1. The order matters as well: the free list hands pages back out in the order
-they were freed, so another order gives a follower other page ids than rank 0's.
+they were freed, so another order gives a follower other page ids than rank 0's. Where a
+step's commit frees pages too, as a sliding window's does, a teardown waits for the commit.
 
 Drives ``Worker.run`` and the real ``StepPipeline`` over stubs. The GPU thread is a stub that holds N+1's admit back
 until a request is torn down, or a while.
@@ -61,7 +62,7 @@ def _batch(seq: int, rids: list[int]):
     )
     executing = SimpleNamespace(
         node_name=NODE, request_ids=list(rids), admit_error=None, failed_requests={},
-        launch_started_event=None, read_check_rids=None,
+        launch_started_event=None, commit_done=threading.Event(), read_check_rids=None,
     )
     return scheduled, executing
 
@@ -103,7 +104,7 @@ class _Scheduler:
 
 
 def _rank(
-    monkeypatch, *, tp_rank: int, inbox: list[list[RemoveRequest]], serial: bool = False,
+    monkeypatch, *, tp_rank: int, inbox: list[list[RemoveRequest]], serial: bool = False, frees_at_commit: bool = False,
 ):
     """A worker at TP rank ``tp_rank`` that runs N and then N+1, speculated or, with
     ``serial``, sent after rank 0 marked N as not speculated from. Each pass of
@@ -140,6 +141,9 @@ def _rank(
         ),
         engine_manager=SimpleNamespace(
             warmup_all=lambda: None, boot_memory=lambda: None, remove_request=_tear_down,
+            get_engine=lambda node: SimpleNamespace(
+                frees_at_commit=lambda node: frees_at_commit, owes_moves=lambda: False,
+            ),
         ),
         communicator=SimpleNamespace(send=_send, wait_for_work=lambda timeout: None),
         request_state=request_state, tensor_manager=tensor_manager,
@@ -247,7 +251,9 @@ def test_rank_0_holds_a_removal_until_a_step_carries_its_journal(monkeypatch):
     w, log = _rank(monkeypatch, tp_rank=0, inbox=[[RemoveRequest(request_id="idle")]])
     w.lockstep._led, w.lockstep._followers = frozenset({NODE}), {NODE: ["rank1"]}
     owed = set()
-    w.engine_manager.get_engine = lambda node: SimpleNamespace(owes_moves=lambda: bool(owed))
+    w.engine_manager.get_engine = lambda node: SimpleNamespace(
+        owes_moves=lambda: bool(owed), frees_at_commit=lambda node: False,
+    )
     broadcast, process = w.lockstep.broadcast, w.ingest.process_messages
 
     def _logged(node_batch, **kwargs):
@@ -399,6 +405,7 @@ def test_a_follower_that_drops_a_step_tears_down_before_it_takes_the_next(monkey
     w, log = _rank(monkeypatch, tp_rank=1, inbox=[[], [removal]])
     w.engine_manager.get_engine = lambda node: SimpleNamespace(
         prefix_cache_open=lambda node: cache_open, drop_cached_prefix=lambda head: None,
+        frees_at_commit=lambda node: False,
     )
     # N+1 is voided, so after it the serial path's next step is N+2
     w.scheduler.steps += [None, [HANDLES["kept"]]]
@@ -451,6 +458,9 @@ def test_the_admit_fence_waits_out_a_slow_admit(monkeypatch):
     w = make_worker(worker_id="rank0")
     _, executing = _batch(tp_seq, [HANDLES["kept"]])
     executing.launch_started_event = admitted
+    w.engine_manager = w.pipeline.engine_manager = SimpleNamespace(
+        get_engine=lambda node: SimpleNamespace(frees_at_commit=lambda node: False),
+    )
     pending = SimpleNamespace(
         tp_seq=tp_seq, node_name=NODE, graph_walk=WALK, node_batch=executing,
     )
@@ -458,3 +468,32 @@ def test_the_admit_fence_waits_out_a_slow_admit(monkeypatch):
     w.pipeline._await_admit_settled(pending)
 
     assert admitted.is_set() and len(warnings) == 3
+
+
+@pytest.mark.parametrize("tp_rank", [0, 1])
+def test_a_teardown_waits_for_a_commit_that_frees_pages(monkeypatch, tp_rank):
+    """"idle" is removed while N runs. N's commit frees the pages that left a sliding window, on the GPU thread, so a
+    teardown between N's admit and its commit would come before those pages on one rank and after them on another."""
+    stamp = {"source": MessageSource.TP_RANK_0, "after_tp_seq": 0} if tp_rank else {}
+    inbox = [[], [RemoveRequest(request_id="idle", **stamp)]]
+    w, log = _rank(monkeypatch, tp_rank=tp_rank, inbox=inbox, frees_at_commit=True)
+    torn_down, tear_down = threading.Event(), w.engine_manager.remove_request
+
+    def _tear_down(handle):
+        tear_down(handle)
+        torn_down.set()
+
+    def _gpu(batch, node_batch, plan_future=None):
+        if plan_future is not None:
+            plan_future.result()
+        node_batch.launch_started_event.set()
+        if batch.tp_seq == 0:
+            torn_down.wait(HOLD_S)
+        log.append(("commit", batch.tp_seq))
+        node_batch.commit_done.set()
+        return {}
+
+    w.engine_manager.remove_request, w.executor._body = _tear_down, _gpu
+    _run(w)
+
+    assert log.index(("commit", 0)) < log.index(("teardown", "idle")), "the teardown jumped N's commit"

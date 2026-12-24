@@ -73,7 +73,7 @@ class _FakeEngineManager:
         return types.SimpleNamespace(
             check_ready=lambda *a: FULL_ADMIT_OK, drop_cached_prefix=lambda head: None,
             prefix_cache_open=lambda node: self.cache_open, apply_resident_delta=self._apply,
-            residency=lambda node, rid: Residency.RESIDENT,
+            residency=lambda node, rid: Residency.RESIDENT, frees_at_commit=lambda node: False,
         )
 
     def _apply(self, delta, rebuilding, caught_up):

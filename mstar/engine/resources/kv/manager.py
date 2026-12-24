@@ -4054,6 +4054,12 @@ class KVManager(AttentionResource):
     def supports_eviction(self):
         return self._cpu_pool is not None
 
+    @property
+    def frees_at_commit(self) -> bool:
+        # Pages that left a window or a layout's retention (`_apply_retention`). A cache hit names its pages, so
+        # with the prefix cache open every rank has to hand out the same ones.
+        return self._world_size > 1 and self._index is not None and bool(self._windows or self._retentions)
+
     supports_drop = True
 
     def is_offloaded(self, rid: str) -> bool:

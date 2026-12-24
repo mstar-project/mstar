@@ -706,6 +706,12 @@ class Resource(ResidentHooks, ABC):
     def supports_eviction(self):
         return False
 
+    @property
+    def frees_at_commit(self) -> bool:
+        """Whether a commit frees pages in a pool whose ranks have to free theirs in the same order. The worker
+        then waits for a step's commit before it moves any page itself, as it does for a removed request."""
+        return False
+
     # Whether `drop` discards every piece of a request's state here that a rebuild from its token ids
     # writes again, so the rebuild never runs over stale state. A node with a rebuild policy needs it of
     # every resource it holds (`Engine.load_model`).

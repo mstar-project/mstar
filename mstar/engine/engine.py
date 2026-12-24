@@ -2108,6 +2108,10 @@ class Engine:
     def prefix_cache_open(self, node_name: str) -> bool:
         return bool(self._runner.prefix_chain_keys(node_name))
 
+    def frees_at_commit(self, node_name: str) -> bool:
+        """Whether a resource of the node frees pages at a commit (`Resource.frees_at_commit`)."""
+        return any(resource.frees_at_commit for resource in self._submodules[node_name].resources.values())
+
     def adopt_cached_prefix(self, head: ScheduleTPNode, caught_up: bool) -> bool:
         """On a TP follower, take rank 0's leases before building the step. False until this rank holds them all."""
         for rid, walk, leases in self._resolve_hits(head):
