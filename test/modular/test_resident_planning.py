@@ -1281,7 +1281,8 @@ def test_a_raise_in_the_preplan_gives_its_reservation_back(monkeypatch, raiser):
         raise RuntimeError("raised mid pre-plan")
 
     monkeypatch.setattr(target, name, boom)
-    assert _preplan_worker(engine).executor._preplan_spec(None, SimpleNamespace(node_batch=batch)) is False
+    spec = SimpleNamespace(node_batch=batch, scheduled_batch=SimpleNamespace(node_name="n", graph_walk=WALK))
+    assert _preplan_worker(engine).executor._preplan_spec(None, spec) is False
     monkeypatch.setattr(target, name, real)
 
     assert batch.preplan_event is None and batch.preplanned_rids is None and batch.step is None
