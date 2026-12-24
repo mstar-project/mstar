@@ -21,6 +21,7 @@ class Fp8BlockFormat(LinearFormat):
     name = "fp8_block"
     buffers = ("weight", "weight_scale_inv")
     block = (128, 128)
+    n_block = block[0]
 
     def unavailable_reason(self, device: torch.device) -> str | None:
         # Without cuBLAS's GEMM the op runs a GEMM of many tokens in its w8a16 kernel, slower than bf16.
