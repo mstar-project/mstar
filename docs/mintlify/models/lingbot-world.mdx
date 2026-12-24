@@ -1,0 +1,118 @@
+---
+title: "LingBot-World"
+description: "Roll out video frames from a scene description, a first image and a camera trajectory."
+---
+
+import { RecipeSummary } from "/snippets/recipe-summary.jsx";
+import { DeployCommand } from "/snippets/deploy-command.jsx";
+import { modelCards } from "/snippets/model-cards-data.jsx";
+import { ModelGraphFigure } from "/snippets/fig-model-graph.jsx";
+
+<RecipeSummary models={modelCards} page="/models/lingbot-world" />
+
+LingBot-World generates video frames that follow a camera path through a scene. You give it a description, a first image and the camera poses.
+
+<ModelGraphFigure
+  nodes={[
+    { name: "text_encoder", role: "enc", walks: [{ name: "encode_text" }] },
+    { name: "dit", role: "llm", keeps: ["rolling KV", "noise generator state", "VAE conv caches"],
+      walks: [{ name: "rollout", loop: "once per chunk", out: "video" }] },
+  ]}
+  edges={[{ from: "text_encoder", to: "dit", kind: "signal" }]}
+/>
+
+## Deploy {#serve}
+
+<a id="run-lingbot-world-1-3b"></a>
+<a id="configs"></a>
+
+<DeployCommand extra="lingbot_world" request="lingbot-frames" checkpoints={[
+  {"key": "lingbot_world_1_3b", "label": "lingbot-world-v2-1.3b-causal-fast", "anchor": "run-lingbot-world-1-3b", "weights": "https://huggingface.co/robbyant/lingbot-world-v2-1.3b-causal-fast", "note": "The weights allow non-commercial use only.",
+   "configs": [
+     {"file": "lingbot_world_1_3b.yaml", "gpus": 1, "name": "Deterministic", "use": "The compile is deterministic.", "tested": "H200, Nov 2026"},
+     {"file": "lingbot_world_1_3b_fast.yaml", "gpus": 1, "name": "Fast", "use": "It autotunes the DiT kernels. A seed's rollout differs between server processes."}]}
+]} />
+
+Before the server binds, both configs run a two-chunk warm-up rollout at 464×832 on the model repo's teaser image, so the first client doesn't wait for the DiT to compile at that size. The GPU holds one rollout at the largest size, 720×1280: an 11.9 GB K/V pool reserved at startup, and 9.5 GB the engine keeps free for the rollout's VAE caches. A deployment that serves only 464×832 can shrink both ([settings](#options)). The VAE decode runs in bf16 on cuDNN 9.16 or later, and in fp32 before it.
+
+<a id="lingbot-install"></a>
+
+<Accordion title="Install flash-attn for the reference numerics">
+
+flash-attn is needed only for `model_kwargs: {reference_numerics: true}`, which runs the reference's FlashAttention-2 numerics. No `mstar-ai` extra installs flash-attn. A prebuilt wheel must match the installed torch and its CUDA build. The wheels stop at torch 2.10, and for 2.10 only CUDA 13 builds exist:
+
+```bash
+python -c "import torch; print(torch.__version__, torch.version.cuda)"
+uv pip install \
+  "https://github.com/Dao-AILab/flash-attention/releases/download/v2.8.3/flash_attn-2.8.3+cu13torch2.10cxx11abiTRUE-cp312-cp312-linux_x86_64.whl"
+```
+
+On any other torch or CUDA build, build it against the installed torch, limited to your GPU's compute capability (`90` for H100):
+
+```bash
+uv pip install psutil
+FLASH_ATTN_CUDA_ARCHS="90" uv pip install flash-attn==2.8.3.post1 --no-build-isolation
+python -c "import flash_attn; print(flash_attn.__version__)"
+```
+
+</Accordion>
+
+## Send a request {#request}
+
+### Roll out a camera trajectory {#lingbot-frames}
+
+Use `scene.png` as the first frame. This stationary-camera example repeats the identity camera-to-world transform for 13 frames. Supply at least 13 OpenCV camera-to-world poses as 4×4 or 3×4 matrices, and intrinsics `[fx, fy, cx, cy]` at 832×480. The server caps `model_kwargs` at 1 MiB. curl saves the per-chunk NDJSON.
+
+**Python SDK**
+
+```python
+from mstar import MStarClient, VideoFrameChunk
+
+client = MStarClient("http://localhost:8000")
+pose = [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]
+frames = client.generate(
+    text='A quiet street in daylight.',
+    images='scene.png',
+    input_modalities=('image', 'text'),
+    output_modalities=('video_frame',),
+    stream=True,
+    camera_poses=[pose] * 13,
+    intrinsics=[500, 500, 416, 240],
+    num_frames=13,
+)
+with open("frames.rgb", "wb") as file:
+    for frame in frames:
+        if isinstance(frame, VideoFrameChunk):
+            file.write(frame.data)
+```
+
+**curl**
+
+```bash
+python3 - <<'PY'
+import json
+pose = [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]
+with open("settings.json", "w") as file:
+    json.dump({'camera_poses': [pose] * 13, 'intrinsics': [500, 500, 416, 240], 'num_frames': 13}, file)
+PY
+curl -fsS http://localhost:8000/generate \
+  --form-string 'text=A quiet street in daylight.' \
+  -F files=@scene.png \
+  --form-string input_modalities=image,text \
+  --form-string output_modalities=video_frame \
+  --form-string streaming=true \
+  -F 'model_kwargs=<settings.json' > frames.ndjson
+```
+
+## Settings and defaults {#options}
+
+| Key | Knob | Effect |
+|---|---|---|
+| `lingbot_world_1_3b` | `reference_numerics` | `true` runs the reference's numerics (needs flash-attn). |
+| `lingbot_world_1_3b` | `resources: dit_kv: pool_tokens` | The DiT's K/V pool, reserved at startup. The default, 64,800 tokens a layer (11.9 GB), holds one rollout at 720×1280, and 27144 (5.0 GB) holds one at 464×832. |
+| `lingbot_world_1_3b` | `resources: vae_caches: max_bytes` | Memory the engine keeps free for the rollout's VAE caches between chunks: 9.5 GB by default, enough for 720×1280, and 3994438656 (4.0 GB) at 464×832. |
+
+## Limits {#limits}
+
+- LingBot-World runs one rollout at a time and refuses any other `max_concurrent_requests`.
+- No OpenAI routes. See [Native-only models](/models#no-openai-adapter).

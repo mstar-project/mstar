@@ -49,6 +49,7 @@ from mstar.worker.batch_builder import (
     LineOrder,
     StepCandidates,
     StepPick,
+    fill_token_budget,
 )
 from mstar.worker.micro_scheduler import MicroScheduler, MidPrefillRow, ScheduledBatch
 
@@ -2471,19 +2472,28 @@ class _ChunkingEngine(_SizedEngine):
         cached = self.cached.get(rid, 0)
         return InputSeqLenInfo(10 - cached, cached_prefix=cached)
 
+    def give_back_cached_prefix(self, node_name, rid, graph_walk):
+        # one rank: the lease waits with the row
+        return False
+
 
 class _AlignedEngine(_ChunkingEngine):
     """``_ChunkingEngine`` with rows of ``lengths``, a floor of ``floor`` and a node whose
-    resources declare a chunk alignment of ``align``."""
+    resources declare a chunk alignment of ``align``, binding the rows in ``aligned`` (every row
+    when None)."""
 
-    def __init__(self, align, floor, lengths, **kw):
+    def __init__(self, align, floor, lengths, aligned=None, **kw):
         super().__init__(**kw)
-        self.align, self.lengths = align, lengths
+        self.align, self.lengths, self.aligned = align, lengths, aligned
         self._chunking.set_budgets({}, set(), min_chunk_tokens=floor)
 
     def chunk_alignment(self, node_name):
         del node_name
         return self.align
+
+    def unaligned_rows(self, node_name, rids):
+        del node_name
+        return frozenset() if self.aligned is None else frozenset(rids) - self.aligned
 
     def input_sequence_len(self, node_name, graph_walk, request_info, inputs, rid=None):
         del node_name, graph_walk, request_info, inputs
@@ -2565,6 +2575,15 @@ def test_a_prompt_finishes_before_the_next_one_starts():
     assert third.chunk_ranges == {"p0": (8, 10, 10, 2), "p1": (0, 2, 10, 2)}, "p1 takes what p0 leaves"
 
 
+@pytest.mark.parametrize("rid, cut", [("plain", 10), ("keyed", 8)])
+def test_a_prompt_whose_chunk_ends_keep_no_state_is_cut_at_the_budget_not_the_alignment(rid, cut):
+    """The alignment puts a keyed prompt's chunk ends where the node keeps its state (`Engine.unaligned_rows`); a
+    prompt the prefix cache doesn't key (``prefix_cache: false``) keeps none there, so it takes the whole budget."""
+    engine = _AlignedEngine(align=4, floor=2, lengths={rid: 40}, aligned={"keyed"}, max_bs=8, budget=10)
+    manager = _Manager([rid], walks={rid: "prefill"})
+    assert _next_batch(_chunking_scheduler(engine), manager).chunk_ranges == {rid: (0, cut, 40, cut)}
+
+
 def test_short_prompts_cannot_starve_a_prompt_mid_prefill_under_an_alignment():
     """The prompt mid-prefill keeps the floor of each step, rounded up to the node's alignment:
     a floor of 2 under an alignment of 4 would leave it 2 tokens, too few to cut, while short
@@ -2607,6 +2626,43 @@ def test_short_prompts_arriving_every_step_cannot_starve_a_prompt_that_has_not_s
     for _ in range(20):
         for _ in range(3):
             arrive(next(shorts))
+        batch = _next_batch(sched, manager)
+        manager.land(batch)
+        chunk = batch.chunk_ranges.get("old")
+        if chunk is not None:
+            ran.append(chunk.stride)
+            if not chunk.is_final:
+                queue["old"] = {NODE}
+    assert sum(ran) == 40, f"the long prompt ran {sum(ran)} of its 40 tokens in 20 steps"
+
+
+@pytest.mark.parametrize("builder", [FIFOBatchBuilder, FairShareBatchBuilder], ids=["fifo", "fair_share"])
+@pytest.mark.parametrize("keyed", [True, False], ids=["keyed", "not_keyed"])
+def test_short_prompts_that_fill_the_equal_share_every_step_cannot_starve_the_first_prompt_in_line(builder, keyed):
+    """Short prompts that each fit an equal share of the budget go in whole and can leave less than the long
+    prompt's floor every step. The first prompt in line keeps its own floor (the alignment's if the prefix
+    cache keys it, the plain one if not) before the shares are handed out."""
+    lengths = collections.defaultdict(lambda: 4, old=40)
+    shorts = [f"s{i}" for i in range(80)]
+    engine = _AlignedEngine(
+        align=8, floor=2, lengths=lengths, aligned=None if keyed else set(shorts), max_bs=4, budget=16,
+    )
+    sched = _chunking_scheduler(engine)
+    sched.batch_builder = builder()
+    manager = _Manager([])
+    queue = manager.queues["wg0"]._ready
+    arrivals = iter(shorts)
+
+    def arrive(rid):
+        manager.per_request_info[rid] = object()
+        manager.walks[rid] = "prefill"
+        queue[rid] = {NODE}
+
+    arrive("old")
+    ran = []
+    for _ in range(20):
+        for _ in range(3):
+            arrive(next(arrivals))
         batch = _next_batch(sched, manager)
         manager.land(batch)
         chunk = batch.chunk_ranges.get("old")
@@ -2727,6 +2783,16 @@ def test_a_fair_share_walk_cap_shares_itself_among_its_rows():
     assert first.chunk_ranges == {"p0": (0, 1, 10, 1), "p1": (0, 1, 10, 1)}
 
 
+def test_fair_share_keeps_short_prompts_when_decode_already_leaves_less_than_floor():
+    """When decode rows already leave less than the oldest long prompt's floor, short prompts that fit
+    must keep their share instead of being given back for nothing."""
+    decode = {f"d{i}": 1 for i in range(8)}
+    tokens = {**decode, "p0": 10, "p1": 1}
+    # the decode rows leave 2 of 10 tokens, under p0's floor of 4 even with p1 given back
+    take, dropped = fill_token_budget(list(tokens), tokens, {"p0", "p1"}, budget=10, min_chunk=4)
+    assert take == {**decode, "p1": 1} and dropped == {"p0"}
+
+
 @pytest.mark.usefixtures("no_chunk_floor")
 def test_a_chunked_row_starts_past_its_cached_prefix():
     """Its first chunk moves the Loop from 0 to the chunk's end, so the Loop's
@@ -2743,6 +2809,46 @@ def test_a_chunked_row_starts_past_its_cached_prefix():
     manager.land(first)
     manager.queues["wg0"]._ready.update({"p0": {NODE}, "d0": {NODE}, "d1": {NODE}})
     assert _next_batch(sched, manager).chunk_ranges == {"p0": (6, 8, 10, 2)}
+
+
+class _TPLeaderEngine(_ChunkingEngine):
+    """Rank 0 of a TP instance, whose measure of a row past a cached prefix leases it."""
+
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        self.measured_rows = []
+        self.given_back = []
+
+    def input_sequence_len(self, node_name, graph_walk, request_info, inputs, rid=None):
+        if graph_walk == "prefill":
+            self.measured_rows.append(rid)
+        return super().input_sequence_len(node_name, graph_walk, request_info, inputs, rid)
+
+    def give_back_cached_prefix(self, node_name, rid, graph_walk):
+        self.given_back.append(rid)
+        return True
+
+
+@pytest.mark.usefixtures("no_chunk_floor")
+def test_on_a_tp_leader_a_row_its_step_leaves_out_gives_back_its_lease_and_is_measured_again():
+    """Held while the row waits, rank 0's lease would pin pages its followers don't, and the
+    ranks would evict apart. The step that takes the row measures it, and leases, again."""
+    engine = _TPLeaderEngine(max_bs=8, cached={"p0": 4, "p1": 4})
+    sched = _chunking_scheduler(engine)
+    manager = _Manager(["p0", "p1"], walks={"p0": "prefill", "p1": "prefill"})
+
+    first = _next_batch(sched, manager)
+
+    assert first.chunk_ranges == {"p0": (4, 8, 10, 8)}
+    assert engine.given_back == ["p1"] and not sched.cached_prefix
+
+    manager.land(first)
+    manager.queues["wg0"]._ready.update({"p0": {NODE}})
+    second = _next_batch(sched, manager)
+
+    assert second.chunk_ranges == {"p0": (8, 10, 10, 2), "p1": (4, 6, 10, 6)}
+    assert engine.measured_rows == ["p0", "p1", "p1"]
+    assert engine.given_back == ["p1"]
 
 
 def test_a_row_the_cache_holds_whole_is_not_chunked():

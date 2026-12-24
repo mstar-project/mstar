@@ -10,6 +10,7 @@
 # This modified file is released under the same license.
 
 
+import functools
 import logging
 
 import torch
@@ -17,7 +18,9 @@ from torch import nn
 from torch.nn.functional import scaled_dot_product_attention
 from transformers.activations import ACT2FN
 
-from mstar.model.bagel.config import BagelViTConfig
+from mstar.model.bagel.config import VIT_TOKENS, BagelViTConfig
+from mstar.model.components.varlen_attention import varlen_attention_kernel
+from mstar.platforms import current_platform
 
 logger = logging.getLogger(__name__)
 
@@ -28,10 +31,25 @@ try:
 except ImportError:
     flash_attn_varlen_func = None
     _FLASH_ATTN_AVAILABLE = False
-    logger.warning(
-        "flash_attn is not available; BagelViT will fall back to torch SDPA "
-        "with a block-diagonal mask. This is slower than flash-attn varlen."
+
+
+# What flash-attn, FlashInfer and AITER all take. Other inputs run SDPA.
+_KERNEL_DTYPES = (torch.float16, torch.bfloat16)
+_KERNEL_MAX_HEAD_DIM = 256
+
+
+def _kernel_supports(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> bool:
+    return (
+        q.dtype == k.dtype == v.dtype
+        and q.dtype in _KERNEL_DTYPES
+        and q.shape[-1] <= _KERNEL_MAX_HEAD_DIM
+        and all(t.stride(-1) == 1 for t in (q, k, v))
     )
+
+
+@functools.cache
+def _warn_sdpa_fallback() -> None:
+    logger.warning("No varlen attention kernel for packed BagelViT images; falling back to torch SDPA.")
 
 
 def _sdpa_varlen(
@@ -41,19 +59,23 @@ def _sdpa_varlen(
     cu_seqlens: torch.Tensor,
     causal: bool,
     scale: float | None,
+    cu_seqlens_cpu: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    # q/k/v: (total_seq_len, num_heads, head_dim). Build a block-diagonal mask
-    # so packed images don't attend across boundaries, then run SDPA.
-    total_len, num_heads, head_dim = q.shape
-    if cu_seqlens.numel() == 2 and not causal:
-        # One image (the unbatched ViT path, when flash-attn is not installed): nothing to
-        # isolate, and without a mask SDPA can take its flash / cuDNN kernels instead of the
-        # masked memory-efficient one.
-        out = scaled_dot_product_attention(
-            q.transpose(0, 1).unsqueeze(0), k.transpose(0, 1).unsqueeze(0),
-            v.transpose(0, 1).unsqueeze(0), scale=scale,
-        )
-        return out.squeeze(0).transpose(0, 1).contiguous()
+    # q/k/v: (total_seq_len, num_heads, head_dim)
+    total_len = q.shape[0]
+    if not causal and (cu_seqlens_cpu is not None or cu_seqlens.numel() == 2):
+        # One image at a time, as Inkling's ViT does: no quadratic mask, no readback of
+        # the device offsets, and without a mask SDPA can take its flash / cuDNN kernels.
+        lengths = [total_len] if cu_seqlens_cpu is None else cu_seqlens_cpu.diff().tolist()
+        parts = []
+        for qi, ki, vi in zip(q.split(lengths), k.split(lengths), v.split(lengths), strict=True):
+            # fused CUDA SDPA wants a batch dimension even for one image
+            out = scaled_dot_product_attention(
+                qi.transpose(0, 1)[None], ki.transpose(0, 1)[None], vi.transpose(0, 1)[None], scale=scale,
+            )
+            parts.append(out[0].transpose(0, 1))
+        return torch.cat(parts)
+    # A block-diagonal mask keeps packed images from attending across boundaries.
     seg_ids = torch.zeros(total_len, dtype=torch.int32, device=q.device)
     seg_ids[cu_seqlens[1:-1].long()] = 1
     seg_ids = torch.cumsum(seg_ids, dim=0)
@@ -70,11 +92,6 @@ def _sdpa_varlen(
         q_b, k_b, v_b, attn_mask=attn_mask, scale=scale
     )
     return out.squeeze(0).transpose(0, 1).contiguous()
-
-# Resource key BAGEL declares its ViT's cacheless attention under. The layers
-# bind against it (``BagelViTAttention.bind_resources``) and the piecewise
-# region's ``declare_step`` names it.
-VIT_ATTN = "vit_attn"
 
 
 class RotaryEmbedding2D(torch.nn.Module):
@@ -183,7 +200,7 @@ class BagelVisionEmbeddings(nn.Module):
 
 
 class BagelViTAttention(nn.Module):
-    def __init__(self, config: BagelViTConfig):
+    def __init__(self, config: BagelViTConfig, layer: int):
         super().__init__()
         self.config = config
         self.embed_dim = config.hidden_size
@@ -201,15 +218,11 @@ class BagelViTAttention(nn.Module):
         self.q_proj = nn.Linear(self.embed_dim, self.embed_dim)
         self.out_proj = nn.Linear(self.embed_dim, self.embed_dim)
 
-        # The engine's cacheless attention resource, bound at load; used only
-        # for a step the encoder pointed at it. See `attend` / `BagelViTEncoder.bind_step`.
-        self.ragged_attn = None
-        self.use_ragged = False
+        self.layer = layer
+        self.state = None
 
-    def bind_resources(self, resources: dict) -> None:
-        """See ``NodeSubmodule.bind_node_resources``. ``.get``: a deployment
-        that declares no ViT attention resource keeps the eager path."""
-        self.ragged_attn = resources.get(VIT_ATTN)
+    def bind_state(self, handles: dict) -> None:
+        self.state = handles[VIT_TOKENS]
 
     @torch.compiler.disable
     def attend(
@@ -221,23 +234,15 @@ class BagelViTAttention(nn.Module):
         max_seqlen: int,
         causal: bool = False,
         scale: float | None = None,
+        cu_seqlens_cpu: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Varlen attention; ``cu_seqlens`` isolates per-image attention when
-        several images are packed into one forward.
+        """Eager attention within each image, preferring flash-attn where supported.
 
-        Two backends, picked by the step's ``use_ragged`` cursor:
-
-        - set (captured path) — the engine's ragged attention resource,
-          planned OUTSIDE the graph by the piecewise runner. The only
-          capture-legal option: flash-attn's varlen entry point is not
-          reliably capturable, and the SDPA fallback builds its mask from data.
-          The layout lives in the plan, so ``cu_seqlens`` goes unread here.
-        - clear (eager path) — flash-attn varlen, preferred when not
-          capturing: FlashInfer has no kernel for SigLIP2's head_dim=72 and
-          has to zero-pad q/k/v to 128, which flash-attn does not.
+        ``cu_seqlens_cpu``, the host copy of ``cu_seqlens``, lets FlashInfer and
+        the SDPA fallback lay out packed images without reading the device back.
         """
-        if self.use_ragged:
-            return self.ragged_attn.run(q, k, v)
+        if not _kernel_supports(q, k, v):
+            return _sdpa_varlen(q, k, v, cu_seqlens, causal, scale, cu_seqlens_cpu)
         if _FLASH_ATTN_AVAILABLE:
             return flash_attn_varlen_func(
                 q, k, v,
@@ -248,7 +253,20 @@ class BagelViTAttention(nn.Module):
                 causal=causal,
                 softmax_scale=scale,
             )
-        return _sdpa_varlen(q, k, v, cu_seqlens, causal=causal, scale=scale)
+        if q.is_cuda:
+            cuda = current_platform.is_cuda()
+            # Unmasked SDPA avoids padding SigLIP2's head width from 72 to 128.
+            if cuda and cu_seqlens.numel() == 2 and not causal:
+                return _sdpa_varlen(q, k, v, cu_seqlens, causal=causal, scale=scale)
+            if (kernel := varlen_attention_kernel()) is not None:
+                cu = cu_seqlens_cpu if cuda and cu_seqlens_cpu is not None else cu_seqlens
+                return kernel(
+                    q, k, v, cu, cu, int(max_seqlen), int(max_seqlen),
+                    causal=causal, softmax_scale=scale,
+                )
+        if cu_seqlens.numel() > 2:
+            _warn_sdpa_fallback()
+        return _sdpa_varlen(q, k, v, cu_seqlens, causal, scale, cu_seqlens_cpu)
 
     def forward(
         self,
@@ -259,6 +277,8 @@ class BagelViTAttention(nn.Module):
         sin_h: torch.Tensor = None,
         cos_w: torch.Tensor = None,
         sin_w: torch.Tensor = None,
+        use_ragged: bool = False,
+        cu_seqlens_cpu: torch.Tensor | None = None,
         **kwargs,
     ) -> torch.Tensor:
 
@@ -283,14 +303,22 @@ class BagelViTAttention(nn.Module):
             q = torch.cat([qh, qw], dim=-1)
             k = torch.cat([kh, kw], dim=-1)
 
-        attn_output = self.attend(
-            q,
-            k,
-            v,
-            cu_seqlens=cu_seqlens,
-            max_seqlen=max_seqlen,
-            causal=False,
-        )
+        if use_ragged:
+            # The only path a capture can hold: flash-attn's varlen entry point is not reliably capturable, and the
+            # SDPA fallback splits or masks by the layout it is given. The layout is in the plan the piecewise runner
+            # makes outside the graph, so ``cu_seqlens`` goes unread.
+            self.state.add(self.layer, k=k, v=v)
+            attn_output = self.state.read(self.layer, q)
+        else:
+            attn_output = self.attend(
+                q,
+                k,
+                v,
+                cu_seqlens=cu_seqlens,
+                cu_seqlens_cpu=cu_seqlens_cpu,
+                max_seqlen=max_seqlen,
+                causal=False,
+            )
 
         attn_output = attn_output.reshape(total_q_len, -1)
 
@@ -314,10 +342,10 @@ class BagelViTMLP(nn.Module):
 
 
 class BagelViTEncoderLayer(nn.Module):
-    def __init__(self, config: BagelViTConfig):
+    def __init__(self, config: BagelViTConfig, layer: int):
         super().__init__()
         self.embed_dim = config.hidden_size
-        self.self_attn = BagelViTAttention(config)
+        self.self_attn = BagelViTAttention(config, layer)
         self.layer_norm1 = nn.LayerNorm(self.embed_dim, eps=config.layer_norm_eps)
         self.mlp = BagelViTMLP(config)
         self.layer_norm2 = nn.LayerNorm(self.embed_dim, eps=config.layer_norm_eps)
@@ -330,7 +358,9 @@ class BagelViTEncoderLayer(nn.Module):
         cos_h: torch.Tensor = None,
         sin_h: torch.Tensor = None,
         cos_w: torch.Tensor = None,
-        sin_w: torch.Tensor = None
+        sin_w: torch.Tensor = None,
+        use_ragged: bool = False,
+        cu_seqlens_cpu: torch.Tensor | None = None,
     ) -> torch.Tensor:
         residual = hidden_states
 
@@ -342,7 +372,9 @@ class BagelViTEncoderLayer(nn.Module):
             cos_h=cos_h,
             sin_h=sin_h,
             cos_w=cos_w,
-            sin_w=sin_w
+            sin_w=sin_w,
+            use_ragged=use_ragged,
+            cu_seqlens_cpu=cu_seqlens_cpu,
         )
         hidden_states = residual + hidden_states
 
@@ -359,29 +391,8 @@ class BagelViTEncoder(nn.Module):
         super().__init__()
         self.config = config
         self.layers = nn.ModuleList(
-            [BagelViTEncoderLayer(config) for _ in range(config.num_hidden_layers)]
+            [BagelViTEncoderLayer(config, layer) for layer in range(config.num_hidden_layers)]
         )
-
-    @property
-    def ragged_available(self) -> bool:
-        """Whether a ragged attention resource was bound — i.e. whether the
-        captured path is possible at all on this deployment."""
-        return self.layers[0].self_attn.ragged_attn is not None
-
-    def bind_step(self, use_ragged: bool) -> None:
-        """Point the whole stack at this step's attention backend.
-
-        Only a captured region binds the resource: outside one nothing planned
-        a layout, and attending an unplanned resource is an error rather than
-        something to fall back from.
-        """
-        if use_ragged and not self.ragged_available:
-            raise RuntimeError(
-                "BagelViTEncoder: no ragged attention resource bound; declare "
-                f"a RaggedAttentionSpec under {VIT_ATTN!r} for this node"
-            )
-        for layer in self.layers:
-            layer.self_attn.use_ragged = use_ragged
 
     def forward(
         self,
@@ -392,12 +403,17 @@ class BagelViTEncoder(nn.Module):
         sin_h: torch.Tensor = None,
         cos_w: torch.Tensor = None,
         sin_w: torch.Tensor = None,
+        use_ragged: bool = False,
+        cu_seqlens_cpu: torch.Tensor | None = None,
     ) -> torch.Tensor:
 
         hidden_states = inputs_embeds
         for encoder_layer in self.layers:
-            hidden_states = encoder_layer(hidden_states, cu_seqlens, max_seqlen,
-                                          cos_h=cos_h, sin_h=sin_h, cos_w=cos_w, sin_w=sin_w)
+            hidden_states = encoder_layer(
+                hidden_states, cu_seqlens, max_seqlen,
+                cos_h=cos_h, sin_h=sin_h, cos_w=cos_w, sin_w=sin_w,
+                use_ragged=use_ragged, cu_seqlens_cpu=cu_seqlens_cpu,
+            )
 
         return hidden_states
 
@@ -449,18 +465,18 @@ class BagelVisionTransformer(nn.Module):
         cu_seqlens: torch.IntTensor,
         max_seqlen: int,
         use_ragged: bool = False,
+        cu_seqlens_cpu: torch.Tensor | None = None,
         **rope_inputs,
     ) -> torch.Tensor:
         """The capturable tail: encoder block loop plus post-layernorm.
 
         Constant for a fixed token layout, so this is the region a piecewise
         CUDA graph records. ``use_ragged`` selects the attention backend for
-        the whole stack — see ``BagelViTAttention.attend``.
+        the whole stack — see ``BagelViTAttention.forward``.
         """
-        self.encoder.bind_step(use_ragged)
         last_hidden_state = self.encoder(
             inputs_embeds=hidden_states, cu_seqlens=cu_seqlens,
-            max_seqlen=max_seqlen, **rope_inputs
+            max_seqlen=max_seqlen, use_ragged=use_ragged, cu_seqlens_cpu=cu_seqlens_cpu, **rope_inputs
         )
         return self.post_layernorm(last_hidden_state)
 

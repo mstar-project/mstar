@@ -158,7 +158,7 @@ def test_cfg_ranks_keep_every_head(tp, sp, ulysses, heads):
     # what `RaggedAttentionSpec.derive` sets over a node whose sequence shard splits a label the spec lists
     spec.shard_key, spec.sp_exchange = ("shard", "ulysses") if ulysses else (None, "none")
     mgr = build_resource(spec, EngineResourceInfo(
-        device=torch.device("cpu"), kv_dtype=torch.bfloat16, joint_comm_group=joint,
+        device=torch.device("cpu"), compute_dtype=torch.bfloat16, joint_comm_group=joint,
         dependencies={"shard": SeqShardSpec("shard", {"dit"}, ("main",), 0)} if ulysses else {},
     ))
     assert mgr._kwargs["num_qo_heads"] == heads
@@ -178,7 +178,7 @@ def test_a_dropped_manager_leaves_the_op_registry():
         resource_key="dropped", nodes={"encoder"},
         config=RaggedAttentionConfig(num_qo_heads=4, num_kv_heads=4, head_dim=64),
     )
-    info = EngineResourceInfo(device=torch.device("cpu"), kv_dtype=torch.bfloat16)
+    info = EngineResourceInfo(device=torch.device("cpu"), compute_dtype=torch.bfloat16)
     mgr, other = build_resource(spec, info), build_resource(spec, info)
     assert _MANAGERS[mgr._key] is mgr and _MANAGERS[other._key] is other
     key = mgr._key

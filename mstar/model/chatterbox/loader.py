@@ -18,6 +18,7 @@ from pathlib import Path
 import torch
 from torch import nn
 
+from mstar.engine.precision import NodePrecision, materialize
 from mstar.model.loader import StackedParamRule, load_weights_into
 from mstar.model.loader.iterators import iter_safetensors_file
 
@@ -168,11 +169,10 @@ def load_component(
     return loaded
 
 
-def materialize(module: nn.Module, device: torch.device | str, dtype: torch.dtype | None) -> nn.Module:
-    """Meta-built module -> real storage in ``dtype`` on ``device`` (cast on
-    meta first so nothing is allocated twice).
-
-    Only for modules whose every tensor comes from the checkpoint: a buffer
+def materialize_checkpointed(
+    module: nn.Module, precision: NodePrecision, device: torch.device | str, at: str | None = None,
+) -> nn.Module:
+    """`materialize`, for modules whose every tensor comes from the checkpoint: a buffer
     computed in ``__init__`` (a window, a filter bank, a RoPE table) would come
     back as uninitialised memory, so such modules are refused and must be
     built on a real device instead.
@@ -184,9 +184,7 @@ def materialize(module: nn.Module, device: torch.device | str, dtype: torch.dtyp
     ]
     if computed:
         raise ValueError(
-            f"materialize() cannot rebuild computed buffers {computed}; "
+            f"materialize_checkpointed() cannot rebuild computed buffers {computed}; "
             "construct this module on a real device instead of meta"
         )
-    if dtype is not None:
-        module = module.to(dtype)
-    return module.to_empty(device=device)
+    return materialize(module, precision, device, at)

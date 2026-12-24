@@ -288,9 +288,10 @@ class VisionMLP(nn.Module):
 
 
 class VisionAttention(nn.Module):
-    """Non-causal attention over packed patches, through the plan the ragged
-    attention resource under ``attn_key`` holds for ``label`` (frames by
-    default; a windowed tower declares windows and frames as two labels).
+    """Non-causal attention over packed patches, through ``array`` at ``layer``
+    when the node binds that array's handle, and otherwise through the plan the
+    ragged attention resource under ``attn_key`` holds for ``label`` (frames by
+    default).
 
     The resource plans the layout, so this forward never sees the boundaries.
     That is what lets the tower compile: splitting per frame here gave each
@@ -331,6 +332,10 @@ class VisionAttention(nn.Module):
         """See ``Attention.bind_state``."""
         self.state = handles.get(self.array)
 
+    def norm_qk(self, q: torch.Tensor, k: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """q and k per head before the rope: unchanged here; a tower with QK norm overrides it."""
+        return q, k
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -350,6 +355,7 @@ class VisionAttention(nn.Module):
             .permute(1, 0, 2, 3)
             .unbind(0)
         )
+        q, k = self.norm_qk(q, k)
         # rope in fp32, as upstream does, then back
         dtype = q.dtype
         c, s = cos.unsqueeze(-2).float(), sin.unsqueeze(-2).float()

@@ -25,7 +25,7 @@ from mstar.engine.resources.attn.ragged.config import RaggedAttentionConfig, Rag
 from mstar.engine.resources.kv import manager as kv_manager
 from mstar.engine.resources.kv.config import KVReqConfig, KVStep, PagedKVConfig
 from mstar.engine.resources.linear_attn.config import LinearAttnStep, bf16_gdn_state_fits
-from mstar.engine.resources.linear_attn.gdn import GDNManager
+from mstar.engine.resources.linear_attn.gdn_kernels import FlashInferGDNKernels
 from mstar.engine.resources.position.config import PositionConfig, PositionSpec, PositionStep
 from mstar.engine.resources.recurrent.config import DeltaNetGeometry, RecurrentStep
 from mstar.engine.resources.sampler.config import SamplerSpec, SamplerStep, SamplingReqConfig
@@ -74,8 +74,9 @@ from mstar.engine.state.adapters import (
 )
 from mstar.engine.state.analysis import deployment_problems
 from mstar.engine.state.calls import SamplerHandle
-from mstar.model.base import LabelLayout, Model
+from mstar.model.base import LabelLayout
 from mstar.model.submodule_base import ARNodeSubmodule, DeviceLoopback, NodeInputs, NodeSubmodule, engine_step
+from mstar.testing_utils.engine import make_engine, make_mgmt
 from mstar.testing_utils.model import make_model
 
 SEGMENTS = [Segment(1, "main", 4), Segment(2, "main", 1)]
@@ -253,7 +254,7 @@ def test_each_step_gets_fresh_step_objects():
     handles = _handles(_kv())
     first = state_steps(SubmoduleStep(segments=[Segment(1, "main", 1)], state={"kv": ArrayStep()}), handles)
     second = state_steps(SubmoduleStep(segments=[Segment(2, "main", 2)], state={"kv": ArrayStep()}), handles)
-    assert first.steps["kv"].segments == [Segment(1, "main", 1)], "SubmoduleStep writes segments onto its step objects"
+    assert first.steps["kv"].segments == [Segment(1, "main", 1)], "a step's KVStep carries that step's segments"
     assert second.steps["kv"].segments == [Segment(2, "main", 2)]
 
 
@@ -342,7 +343,7 @@ def _driven_step(handle, ctx=None) -> SubmoduleStep:
     return step
 
 
-def _drive(step, forward, committed: list) -> None:
+def _drive(step, forward, committed: list, after_forward=None, inputs=(), req_info=None) -> None:
     """The engine's real `_drive_step`, with the resources and the forward cut down to what a test counts."""
     engine = object.__new__(Engine)
     engine._enable_nvtx = engine._enable_profile = False
@@ -352,12 +353,15 @@ def _drive(step, forward, committed: list) -> None:
     engine._foreign_planners = {}
     mgmt = SimpleNamespace(
         accelerator_graph_runner=None, resident=None, resources={}, piecewise_runners={}, fp32_precision=None,
+        after_forward=after_forward,
         submodule=SimpleNamespace(preprocess=lambda *args, **kwargs: {}),
     )
     batch = SimpleNamespace(
         node_name="LLM", preplan_event=None, per_request_input_metadata=None, launch_started_event=None, committed=None,
     )
-    engine._drive_step(batch, mgmt, [1], [], {}, step.ctx, step.ctx.slot_lease, False, step, False)
+    engine._drive_step(
+        batch, mgmt, [1], list(inputs), req_info or {}, step.ctx, step.ctx.slot_lease, False, step, False,
+    )
 
 
 def _sampler() -> SamplerHandle:
@@ -405,6 +409,67 @@ def test_a_replay_commits_with_no_draws_run_in_python():
     ))
     _drive(step, dict, committed)
     assert not handle._open and committed == [step]
+
+
+def test_after_forward_runs_inside_the_step_before_its_checks_and_commit():
+    """Its state calls count in the step's checks and commit with it: a sampler step that draws only there passes."""
+    handle, committed, seen = _sampler(), [], []
+    step = _driven_step(handle, _eager_ctx())
+
+    def after_forward(outputs, request_infos, inputs, piecewise_runners=None):
+        assert handle._open and committed == [], "after the forward, with the step's handles open and nothing committed"
+        seen.append((outputs, request_infos, inputs, piecewise_runners))
+        sample(handle, torch.eye(1, 8))
+
+    raw, info = {}, object()
+    real, padding = SimpleNamespace(input_seq_len=1, row="real"), SimpleNamespace(input_seq_len=1, row="padding")
+    _drive(step, lambda: raw, committed, after_forward=after_forward, inputs=[real, padding], req_info={1: info})
+    assert seen == [(raw, {1: info}, [real], {})], "the forward's own output, and the real rows' infos and inputs"
+    assert committed == [step] and not handle._open
+
+
+def test_a_raise_in_after_forward_fails_the_step_and_commits_nothing():
+    handle, committed = _sampler(), []
+    step = _driven_step(handle, _eager_ctx())
+
+    def forward():
+        sample(handle, torch.eye(1, 8))
+
+    def after_forward(*args, **kwargs):
+        raise RuntimeError("the tail failed")
+
+    with pytest.raises(RuntimeError, match="the tail failed"):
+        _drive(step, forward, committed, after_forward=after_forward, req_info={1: None})
+    assert not handle._open and committed == [], "a raise there fails the step as a raise in the forward does"
+
+
+def test_a_node_that_keeps_the_base_after_forward_has_none_to_call():
+    class Plain(NodeSubmodule):
+        def prepare_inputs(self, *args, **kwargs):
+            return None
+
+        def forward(self, *args, **kwargs):
+            return None
+
+    class Tail(Plain):
+        def after_forward(self, outputs, request_infos, inputs, piecewise_runners=None):
+            return None
+
+    tail = Tail.__new__(Tail)
+    assert engine_module.after_forward_of(Plain.__new__(Plain)) is None, "the base's does nothing, so no call"
+    assert engine_module.after_forward_of(tail) == tail.after_forward
+
+
+def test_a_node_with_an_after_forward_repeats_no_walk():
+    """A repeat feeds each replay the last one's output with no host work between, before the hook has changed it."""
+    class Tail(NodeSubmodule):
+        prepare_inputs = forward = None
+
+        def after_forward(self, outputs, request_infos, inputs, piecewise_runners=None):
+            return None
+
+    engine = make_engine(_submodules={"tail": make_mgmt(submodule=Tail.__new__(Tail))})
+    assert engine.repeat_refusal("tail", "decode", ()) == "node: its after_forward runs on the host after every forward"
 
 
 def _captured_forward(handle, draws: int):
@@ -510,7 +575,11 @@ def test_a_piecewise_capture_opens_its_handles_for_each_forward():
 
 def test_positions_become_a_position_spec_under_rope_with_todays_defaults():
     specs = build_specs([_kv(positions=Positions())])
-    assert specs[-1] == PositionSpec(resource_key="rope", nodes={"LLM"}, config=PositionConfig(kv_cache="kv"))
+    # no Rope declared: the model reads the positions and rotates nothing through the resource
+    assert specs[-1] == PositionSpec(
+        resource_key="rope", nodes={"LLM"}, config=PositionConfig(kv_cache="kv", rotates=False),
+    )
+    assert build_specs([_kv(positions=Positions(rope=Rope()))])[-1].config.rotates
 
 
 @pytest.mark.parametrize("name, key", [("kv", "rope"), ("kv_cache", "rope"), ("thinker_kv", "thinker_pos")])
@@ -550,6 +619,8 @@ def test_a_sampler_becomes_a_sampler_spec():
         resource_key="s", nodes={"LLM"}, vocab_size=8, enable_repetition_penalty=False, enable_min_p=True,
         min_tokens_stop_ids=(1, 2),
     )]
+    verifying = Sampler("s", nodes={"LLM"}, vocab_size=8, penalty=False, verify=3)
+    assert build_specs([verifying])[0].verify_draft_tokens == 3
 
 
 def test_a_block_read_becomes_a_ragged_spec_with_the_default_compile_op():
@@ -596,7 +667,9 @@ def test_a_value_links_to_the_array_that_keeps_entries_not_a_within_step_one():
 
 
 @pytest.mark.parametrize("array, cause", [
-    (Array("v", nodes={"a"}, layers={0}, entry=KVEntry(heads=4, head_dim=8), max_len=0), "needs one read"),
+    (Array("v", nodes={"a"}, layers={0}, entry=KVEntry(heads=4, head_dim=8), max_len=0,
+           reads={"r": Read(mask=Block(), op=Attend(q_heads=4)), "s": Read(mask=Block(), op=Attend(q_heads=4))}),
+     "needs one read"),
     (Array("v", nodes={"a"}, layers={0}, entry=KVEntry(heads=4, head_dim=8), max_len=0,
            reads={"r": Read(mask=Block())}), r"reads\['r'\].op must be Attend"),
     (Array("v", nodes={"a"}, layers={0}, entry=Entry({"x": TensorType((1,), dtype=None)}), max_len=0,
@@ -608,11 +681,6 @@ def test_a_value_links_to_the_array_that_keeps_entries_not_a_within_step_one():
 def test_a_within_step_array_today_has_no_spec_for_is_refused(array, cause):
     with pytest.raises(ValueError, match=rf"Array 'v': no layout yet: .*{cause}"):
         build_specs([array])
-
-
-def test_a_ported_model_need_not_write_get_node_resources():
-    assert Model.get_node_resources(object()) == []
-    assert "get_node_resources" not in Model.__abstractmethods__
 
 
 # Layouts
@@ -644,6 +712,25 @@ def test_a_converted_layout_serializes_like_a_hand_written_one():
     layout = Layout(spans=(_SPAN,), growth=(("decode_loop", 1),))
     converted = kv_layouts([_kv()], {"kv": {"main": layout}}, {})["kv"]["main"]
     assert converted.row() == LabelLayout(spans=(_SPAN,), growth=(("decode_loop", 1),)).row()
+
+
+def test_a_layout_s_max_growth_reaches_the_paged_pool():
+    """A talker stream at 160 s: 37 warm-up rows, then a row a frame for 2001 frames and the final pad, 2039 rows. The
+    talker loop's cap of 2017 iterations alone reserves 2054, a 17th page of 128 the stream never fills."""
+    talker = _kv(max_len=8012)
+    layout = Layout(spans=(Span("rows", "talker_decode", 37, 37, "audio_prompt_latents"),),
+                    growth=(("talker_decode_loop", 1),))
+    caps = {"talker_decode_loop": 2017}
+    pool = PagedKVConfig(num_layers=2, num_qo_heads=4, num_kv_heads=4, head_dim=8, max_seq_len=8012)
+
+    def pages(layout: Layout) -> int:
+        row = kv_layouts([talker], {"kv": {"main": layout}}, {})["kv"]["main"].row()
+        config = KVReqConfig(needed_labels=["main"])
+        config.apply_conductor_config(kv_layout={"main": row}, loop_caps=caps)
+        return config.pages(None, caps, pool)
+
+    assert pages(replace(layout, max_growth=2002)) == 16, "the stream's 2039 rows fill 16 pages"
+    assert pages(layout) == 17, "without the cap the growth reserves the loop's cap"
 
 
 @pytest.mark.parametrize("state_layout, keyed, cause", [
@@ -780,8 +867,8 @@ class _EngineNode(NodeSubmodule):
         self.declared_handles = handles
 
 
-def _load_engine(monkeypatch, node, model):
-    monkeypatch.setattr(engine_module, "node_handles", lambda model, name, resources, **kwargs: {"kv": name})
+def _load_engine(monkeypatch, nodes, model, handles=lambda model, name, resources, **kwargs: {"kv": name}):
+    monkeypatch.setattr(engine_module, "node_handles", handles)
     joint = SimpleNamespace(
         world_size=1, tp_group=SimpleNamespace(barrier=lambda: None, world_size=1),
         sp_group=SimpleNamespace(world_size=1),
@@ -790,22 +877,33 @@ def _load_engine(monkeypatch, node, model):
         get_joint_group_for_node=lambda name: joint, get_instance_world_size_for_node=lambda name: 1,
         get_instance_rank_for_node=lambda name: 0,
     )
-    engine = Engine(None, autocast_dtype=None)
+    engine = Engine(None)
     engine.load_model(
-        submodules={"LLM": node}, specs=[], parallel_groups=groups, device=torch.device("cpu"),
+        submodules=nodes, specs=[], parallel_groups=groups, device=torch.device("cpu"),
         transfer_engine_info=None, model=model,
     )
 
 
 def test_the_engine_binds_a_nodes_handles_when_it_loads_a_model(monkeypatch):
     node = _EngineNode()
-    _load_engine(monkeypatch, node, make_model(checkpoint_path=lambda: None))
+    _load_engine(monkeypatch, {"LLM": node}, make_model(checkpoint_path=lambda: None))
     assert node.declared_handles == {"kv": "LLM"}
+
+
+def test_nodes_in_one_process_share_their_handles(monkeypatch):
+    nodes = {name: _EngineNode() for name in ("LLM_cfg_text", "LLM_cfg_img")}
+    _load_engine(monkeypatch, nodes, make_model(checkpoint_path=lambda: None),
+                 handles=lambda model, name, resources, built, **kwargs: {"kv": built.setdefault("kv", object())})
+    text, image = (node.declared_handles for node in nodes.values())
+    assert text["kv"] is image["kv"], (
+        "BAGEL's LLM nodes share one language model, so a handle per node would leave the shared layers on the handle "
+        "of the node bound last, which the other node's steps never open"
+    )
 
 
 def test_the_engine_binds_nothing_when_it_loads_no_model(monkeypatch):
     node = _EngineNode()
-    _load_engine(monkeypatch, node, model=None)
+    _load_engine(monkeypatch, {"LLM": node}, model=None)
     assert node.declared_handles is None
 
 
@@ -832,6 +930,46 @@ def test_a_kv_manager_says_which_labels_a_request_opened(monkeypatch):
     assert kv.opens_label(2, "cfg"), "a padding row has no config"
     kv.ingest_request(3, KVReqConfig(needed_labels_per_node={"LLM": ["cfg"]}))
     assert kv.opens_label(3, "cfg"), "a label opened per node isn't in needed_labels"
+
+
+class _Declares:
+    def __init__(self, *declarations):
+        self.declarations = list(declarations)
+
+    def declare_state(self):
+        return self.declarations
+
+
+@pytest.mark.parametrize("field", ["state", "ssm"])
+def test_state_dtype_on_a_plain_value_is_refused_by_the_deployment(field):
+    plain = Value("plain", nodes={"LLM"}, layers={0}, entry=Entry({field: TensorType((2,), dtype=torch.float32)}))
+    (problem,) = deployment_problems(_Declares(plain), {"plain": {"state_dtype": "bfloat16"}})
+    assert problem.startswith("Array 'plain': resources.plain.state_dtype"), (
+        "only a field an update op writes takes a stored dtype"
+    )
+
+
+def test_state_dtype_on_a_gated_delta_net_is_the_deployments_choice():
+    entry = Entry({"state": TensorType((2, 8, 8), dtype=torch.float32, shard=0)})
+    gated = Value("gdn", nodes={"LLM"}, layers={0}, entry=entry, updates={"d": GatedDeltaNet()})
+    assert deployment_problems(_Declares(gated), {"gdn": {"state_dtype": "bfloat16"}}) == []
+
+
+@pytest.mark.parametrize("block, instance, refusal", [
+    ({"state_dtype": "bfloat16"}, {}, "the pool stores the state in torch.bfloat16"),
+    ({}, {"LLM": 2}, "the node runs on 2 ranks"),
+], ids=["state_dtype", "ranks"])
+def test_a_verifying_gated_delta_net_is_refused_a_state_dtype_or_ranks_its_rerun_cant_run(block, instance, refusal):
+    """The verify kernel reads a float32 state, and no test covers the rerun on several ranks. Both follow from the
+    deployment, so validation refuses them (`gdn_verify_refusal`, which the resource's bind asks too) before a worker
+    loads weights. A float32 state on one rank passes, a node the placement leaves out counts at one rank, and a
+    Value that doesn't verify takes either."""
+    entry = Entry({"state": TensorType((2, 8, 8), dtype=torch.float32, shard=0)})
+    gated = Value("gdn", nodes={"LLM"}, layers={0}, entry=entry, updates={"d": GatedDeltaNet()}, verify_span=4)
+    (problem,) = deployment_problems(_Declares(gated), {"gdn": block}, instance)
+    assert problem.startswith(f"Array 'gdn': verify_span 4, and {refusal}"), problem
+    assert deployment_problems(_Declares(gated), {"gdn": {"state_dtype": "float32"}}, {"LLM": 1, "other": 2}) == []
+    assert deployment_problems(_Declares(replace(gated, verify_span=1)), {"gdn": block}, instance) == []
 
 
 # One place for each rule that more than one site reads
@@ -888,7 +1026,7 @@ def test_the_glue_stores_a_bf16_gdn_state_exactly_where_the_resource_takes_one(k
     if stored is torch.float32:
         geometry = DeltaNetGeometry(num_k_heads=4, num_v_heads=4, head_k_dim=k, head_v_dim=v, conv_kernel_size=4)
         with pytest.raises(NotImplementedError, match="a bf16 gdn state needs K=V=128"):
-            GDNManager._check_state_dtype(torch.bfloat16, geometry, False)
+            FlashInferGDNKernels._check_state_dtype(torch.bfloat16, geometry, False)
 
 
 def test_a_position_call_on_an_array_that_declares_no_positions_is_refused_by_name():
@@ -897,7 +1035,7 @@ def test_a_position_call_on_an_array_that_declares_no_positions_is_refused_by_na
 
 
 def test_positions_on_an_array_with_no_pool_are_refused_by_name():
-    with pytest.raises(ValueError, match="Array 'vision': no layout yet: positions, which only an append-only array "
-                                         "that keeps entries holds"):
+    with pytest.raises(ValueError, match="Array 'vision': no layout yet: positions, which today's resources don't keep "
+                                         "on WithinStepStorage"):
         build_specs([replace(_within(), positions=Positions())])
 

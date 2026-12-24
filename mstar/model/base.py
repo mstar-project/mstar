@@ -3,13 +3,12 @@ import functools
 import itertools
 import math
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from fractions import Fraction
 from typing import TYPE_CHECKING, Any, NamedTuple, Type
 
 import torch
-import yaml
 
 from mstar.api_server import media_io
 from mstar.communication.tensors import NameToTensorList
@@ -25,6 +24,7 @@ from mstar.distributed.base import (
     mesh_groups,
     node_group_axis_sizes,
 )
+from mstar.engine.precision import NodePrecision
 from mstar.engine.resources import NodeResourceSpec, ResourceReqConfig
 from mstar.engine.resources.kv.config import RetentionPolicy, Span, SpanKind
 from mstar.engine.resources.lora.config import LORA_ADAPTER_KWARG, LORA_DIGEST_KWARG
@@ -49,6 +49,7 @@ from mstar.model.submodule_base import (
     chunk_tick_name,
 )
 from mstar.model.utils import TextChunkDetokenizer, TextOutput, drop_stop_tokens
+from mstar.utils.config_yaml import load_config
 
 
 def _wrap_node_in_loop(
@@ -143,8 +144,9 @@ if TYPE_CHECKING:
     from mstar.model.components.moe_parallel import MoeParallelConfig
 
 if TYPE_CHECKING:
-    from mstar.engine.state import Array, Sampler, SampleSettings, SeqShard
+    from mstar.engine.state import Array, Layout, Sampler, SampleSettings, SeqShard
     from mstar.engine.state.adapters import StateSetup
+    from mstar.model.components.lora.modules import LoraRoot
     from mstar.worker.scheduling_policy import WalkPriority
 
 DECODE = "decode"
@@ -173,6 +175,11 @@ class KeepAdapter(enum.Enum):
 
 # the request runs on the adapter its client named, or on the base model
 KEEP_ADAPTER = KeepAdapter.KEEP
+
+
+class PromptTooLongError(ValueError):
+    """A prompt past ``Model.prompt_limit``, which ``process_prompt`` refuses: the client's error, a 400 that reads
+    as the refusal, and no failure of the server's."""
 
 
 class ProcessPromptOutput(NamedTuple):
@@ -212,9 +219,10 @@ class LabelLayout(NamedTuple):
     ``spans`` are the committed writes known at intake, in walk order. Each
     ``(loop, slots)`` in ``growth`` writes ``slots`` per iteration of the named
     loop, and ``max_growth``, when set, is the most slots ``growth`` writes in all,
-    for loops that end before their caps. ``scratch`` is the most one
-    non-committing step writes past the committed length, and ``retention`` the
-    policy the label's committing steps declare.
+    for loops that end before their caps. ``scratch`` is the most a stream holds
+    past those: what one non-committing step writes past the committed length,
+    or the rejected entries of verify blocks, which the next admit takes back.
+    ``retention`` is the policy the label's committing steps declare.
     """
     spans: tuple[Span, ...] = ()
     growth: tuple[tuple[str, int], ...] = ()
@@ -260,6 +268,53 @@ class LabelLayout(NamedTuple):
             self.keyed_count(),
             self.max_growth,
         ]
+
+
+@dataclass(slots=True)
+class RequestFanout:
+    """Server-level split of one request into optional warm-up + parallel engine sub-requests.
+
+    ``warmup`` (if non-empty) runs first concurrently through the engine (e.g.
+    ``prefill_prefix`` and ``encode_table``) before ``items`` fan out in parallel. When
+    ``build_items`` is provided, it receives the completed ``warmup`` reply payloads in
+    order and returns the fan-out ``items``; otherwise ``items`` is used directly. Each
+    sub-request dict holds ``APIServer.submit_request`` keyword arguments. ``gather``
+    combines the completed ``items`` payloads in order into one reply body.
+    """
+
+    items: list[dict[str, Any]]
+    gather: Callable[[list[bytes]], bytes]
+    warmup: list[dict[str, Any]] = field(default_factory=list)
+    build_items: Callable[[list[bytes]], list[dict[str, Any]]] | None = None
+
+
+class StateLayouts(NamedTuple):
+    """What a model on the state contract returns from `process_prompt` for its paged labels."""
+    state_layout: "dict[str, dict[str, Layout]]"
+    keyed_spans: dict[str, dict[str, int]]
+
+
+def state_layouts(kv_layout: Mapping[str, Mapping[str, LabelLayout]]) -> StateLayouts:
+    """``kv_layout`` as a ``state_layout``, with the ``keyed_spans`` of each label that sets them.
+    `PagedStorage.layouts` converts back, and both go when `LabelLayout` goes.
+
+    `Layout` has no field for ``retention`` or ``max_growth`` yet, so a label that sets one raises
+    ``RuntimeError``, a 500, rather than lose it.
+    """
+    from mstar.engine.state import Layout
+
+    state_layout, keyed_spans = {}, {}
+    for array, by_label in kv_layout.items():
+        for label, layout in by_label.items():
+            for name, value in (("retention", layout.retention), ("max_growth", layout.max_growth)):
+                if value is not None:
+                    raise RuntimeError(f"kv_layout[{array!r}][{label!r}].{name} is set, and a Layout can't hold it")
+            state_layout.setdefault(array, {})[label] = Layout(
+                spans=layout.spans, growth=layout.growth, scratch=layout.scratch,
+            )
+            if layout.keyed_spans is not None:
+                keyed_spans.setdefault(array, {})[label] = layout.keyed_spans
+    return StateLayouts(state_layout, keyed_spans)
 
 
 def prompt_spans(
@@ -380,6 +435,14 @@ class WorkerGraph:
         """The ranks of each data-parallel replica: the lockstep instances, or
         one rank apiece without a parallel axis. The conductor routes a request to one."""
         return self._instance_ranks or [[r] for r in self.ranks]
+
+    @property
+    def routing_unit(self) -> tuple[tuple[int, ...], ...]:
+        """The replicas as one key. The conductor picks one replica index per
+        request for every worker graph with the same key (``ReplicaRouter``),
+        so a request runs all of them on one instance; graphs under two keys
+        can put it on two."""
+        return tuple(map(tuple, self.replica_ranks))
 
 
 def _combine_sections_sequential_or_parallel(
@@ -551,18 +614,21 @@ def streamed_inputs(model: "Model", graph_walk: str, graph: GraphSection) -> set
 
 def enabled_resources(model: "Model", model_config: dict, setup: "StateSetup") -> list[NodeResourceSpec]:
     """The resource specs a deployment's YAML turns on, before its ``resources:``
-    overrides: the model's declaration, less the opt-in specs (``NodeResourceSpec.opt_in``)
-    its ``resources:`` block does not name. Raises the first problem with the declaration,
-    for callers that skip ``validate_deployment``, which reports them all."""
+    overrides: the model's declaration and the LoRA spec of its `lora_roots`, less the
+    opt-in specs (``NodeResourceSpec.opt_in``) its ``resources:`` block does not name.
+    Raises the first problem with the declaration, for callers that skip
+    ``validate_deployment``, which reports them all."""
     from mstar.engine.state.adapters import node_resources
     from mstar.engine.state.analysis import state_declaration_problems
+    from mstar.model.components.lora.modules import declared_lora_spec
 
     problems = state_declaration_problems(model)
     if problems:
         raise ValueError(problems[0])
     named = (model_config.get("resources") or {}).keys()
+    lora = declared_lora_spec(model.lora_roots())
     return [
-        spec for spec in node_resources(model, setup=setup)
+        spec for spec in [*node_resources(model, setup=setup), *([lora] if lora is not None else [])]
         if not spec.opt_in or spec.resource_key in named
     ]
 
@@ -594,23 +660,12 @@ def built_resources(specs: list[NodeResourceSpec]) -> list[NodeResourceSpec]:
     return built
 
 
-def parse_autocast_dtype(value) -> torch.dtype | None:
-    """The serving YAML's ``autocast_dtype``, spelled as a string (``float16``). ``null``
-    stays None, as the serving config passed it before dtypes were parsed."""
-    if value is None or isinstance(value, torch.dtype):
-        return value
-    dtype = getattr(torch, str(value).removeprefix("torch."), None)
-    if not isinstance(dtype, torch.dtype):
-        raise ValueError(f"autocast_dtype {value!r} is not a torch dtype (e.g. bfloat16, float16)")
-    return dtype
-
-
 def deployment_setup(model: "Model", model_config: dict) -> "StateSetup":
     """The `StateSetup` ``model_config`` asks for, raising its first problem, for callers that skip
     ``validate_deployment``, which reports them all."""
     from mstar.engine.state.adapters import state_setup
 
-    setup, problems = state_setup(model_config, model.declare_state())
+    setup, problems = state_setup(model_config, model.declare_state(), model.kernel_settings())
     if problems:
         raise ValueError(problems[0])
     return setup
@@ -728,8 +783,7 @@ class Model(ABC):
         from mstar.validation import DeploymentError
         from mstar.validation.placement import check_placement
 
-        with open(config_path, "r") as f:
-            config = yaml.safe_load(f)
+        config = load_config(config_path)
         problems = check_placement(self, config)
         if problems:
             raise DeploymentError(config_path, problems)
@@ -743,8 +797,7 @@ class Model(ABC):
         ]
 
     def get_sharding_config(self, config_path: str) -> ShardingConfig:
-        with open(config_path, "r") as f:
-            config = yaml.safe_load(f)
+        config = load_config(config_path)
 
         sharding_config = self.get_default_sharding_config()
 
@@ -794,16 +847,11 @@ class Model(ABC):
             for node in graph.get_nodes()
         })
 
-    def get_node_resources(self) -> list[NodeResourceSpec]:
-        """Declare the resources the engine builds, and which nodes share each.
-
-        The whole declaration, apart from what `declare_state` declares: a KV
-        cache's shape, the attention backend over it, positions, samplers. The
-        engine builds one resource per spec and hands each node the subset naming it.
-        An opt-in spec (per-request LoRA adapters) is declared here too, and built
-        only for a deployment whose ``resources:`` block names it.
-        """
-        return []
+    def lora_roots(self) -> "tuple[LoraRoot, ...]":
+        """The weights roots per-request LoRA adapters may reach, one per node, from which the bridge builds the
+        opt-in LoRA spec. LoRA stands outside `declare_state`: adapters are weights that no request writes, and a
+        request picks one by its kwargs."""
+        return ()
 
     def declare_state(self) -> "list[Array | Sampler | SeqShard]":
         """The state the model keeps between steps, from which the engine builds the specs for it.
@@ -813,8 +861,15 @@ class Model(ABC):
         return []
 
     def kernel_settings(self) -> dict[str, dict[str, Any]]:
-        """``splits``, ``decode_fmha`` and a within-step read's ``max_segments_per_step`` and ``compile_op``, by read or
-        update key, until the engine picks kernels itself."""
+        """By read, update or array name, what the engine doesn't pick itself yet: ``splits``, ``decode_fmha`` and
+        ``decode_tensor_cores`` on a read of an array that keeps entries, ``splits`` on a GatedDeltaNet, the capture
+        sizes and the ``backend`` of a ``Block`` read, and a pool's default size, ``max_num_pages`` on a paged array
+        and ``max_slots`` on a Value with tensor fields, or ``max_slots_of`` naming a paged array whose pages size it.
+        A deployment's ``resources:`` block overrides each pool size.
+
+        A pure function of the model's config and the deployment's settings, as `declare_state` is, since each process
+        calls it.
+        """
         return {}
 
     def checkpoint_path(self) -> str | None:
@@ -826,6 +881,13 @@ class Model(ABC):
         override alone (``names_checkpoint``).
         """
         return None
+
+    def extra_checkpoints(self) -> tuple[str, ...]:
+        """Where the other weights the cached pages depend on sit on disk, such as a drafter's whose layers are
+        layers of the target's array. The prefix cache hashes each beside ``checkpoint_path``'s, so pages one
+        drafter wrote don't match a deployment of another. Called where ``checkpoint_path`` is, in the engine.
+        """
+        return ()
 
     def preprocess_fingerprint(self) -> str:
         """What this model's preprocessing contributes to the cache's root.
@@ -1071,6 +1133,22 @@ class Model(ABC):
         """
         pass
 
+    def needs_request_fanout(self, model_kwargs: Mapping[str, Any]) -> bool:
+        """Fast predicate: whether ``model_kwargs`` should be split via :meth:`plan_request_fanout`."""
+        del model_kwargs
+        return False
+
+    def plan_request_fanout(
+        self,
+        prompt: str | None,
+        input_modalities: list[str],
+        output_modalities: list[str],
+        model_kwargs: dict[str, Any],
+    ) -> RequestFanout | None:
+        """Optionally split one request into a warm-up + parallel engine sub-requests."""
+        del prompt, input_modalities, output_modalities, model_kwargs
+        return None
+
     def prompt_tokens(self, tensors: NameToTensorList, kv_layout: dict[str, dict[str, LabelLayout]]) -> int:
         """A response's ``usage.prompt_tokens``: the positions the prompt fills,
         attachments included, as OpenAI and vLLM count them. ``tensors`` and
@@ -1240,7 +1318,7 @@ class Model(ABC):
     @abstractmethod
     def get_submodule(
         self, node_name: str, device="cpu", tp_group=None,
-        autocast_dtype: torch.dtype | None = None,
+        precision: NodePrecision = NodePrecision(None),
         moe_parallel: "MoeParallelConfig | None" = None, cfg_group=None,
     ) -> torch.nn.Module | None:
         """Return the nn.Module for this node, or None for dummy mode.
@@ -1261,22 +1339,23 @@ class Model(ABC):
         node's routed experts. Passed only for a node in ``ep_enabled_nodes``
         whose group sets one; build MoE layers with ``instantiate_moe_block``.
 
-        ``autocast_dtype`` is the dtype this node's params should be
-        allocated in. Models that build on the meta device must cast the
-        meta module to this dtype *before* ``to_empty(device)`` so storage
-        is allocated directly in the target dtype — casting after
-        ``to_empty`` first materialises every param in the meta default
-        (float32), doubling the load-time VRAM peak. It is always the
-        model-wide dtype (``get_autocast_dtype``, or YAML ``autocast_dtype``):
-        the submodule does not exist yet, so a node with ``disable_autocast``
-        gets it too. The engine manager's cast afterwards keeps such a node in
-        whatever dtype it was built in, and moves a node with its own
-        ``get_autocast_dtype`` to that dtype.
+        ``precision`` is the node's policy as the deployment resolved it
+        (``get_node_precision`` with ``nodes.<name>.precision`` over it).
+        Allocate each param in its final dtype before the checkpoint loads into
+        it, usually by building on the meta device and calling
+        `materialize(module, precision, device)` in place of ``to_empty``. The
+        engine manager then applies the policy to the returned module
+        (`apply_loaded_precision`).
         """
         pass
 
     def get_max_output_tokens(self, **model_kwargs):
         return model_kwargs.get("max_output_tokens", MAX_OUTPUT_TOKENS)
+
+    def prompt_limit(self) -> int | None:
+        """The longest prompt this deployment serves, in tokens, where it refuses a longer one
+        (``process_prompt`` reads it for that check); None where it names no limit."""
+        return None
 
     # The AR decode loop the token budget caps. Its prefill samples the reply's
     # first token, so the default ``get_loop_caps`` runs it one fewer than
@@ -1304,11 +1383,22 @@ class Model(ABC):
         """
         return None
 
-    def get_autocast_dtype(self):
-        """The model-wide dtype nodes are cast to and autocast in. ``None``
-        runs every node without autocast, in the dtype it was built in; YAML
-        ``autocast_dtype`` may then only be ``null``."""
-        return torch.bfloat16
+    def session_affinity(self, model_kwargs: Mapping[str, Any]) -> tuple[str, str] | None:
+        """``(node_name, session_id)`` when this request must stay on the replica
+        holding its session, or None when it names no session."""
+        return None
+
+    def get_node_precision(self, node_name: str) -> NodePrecision:
+        """``node_name``'s precision policy: its param dtype, the modules kept
+        fp32, and whether its forward runs under autocast. Known before the
+        submodule exists, so ``get_submodule`` can build in it. A deployment may
+        tighten it under ``nodes.<name>.precision``.
+
+        Default: bf16 params, no autocast. Override it per node; a node that
+        needs fp32 somewhere says so in ``fp32_modules`` or in its own code.
+        """
+        del node_name
+        return NodePrecision(torch.bfloat16)
 
     def get_output_sample_rate(self, modality: str = "audio") -> int:
         """Sample rate (Hz) of audio output produced by ``postprocess``.
@@ -1321,7 +1411,7 @@ class Model(ABC):
         return 24000
 
     # ``(start_id, end_id)``: the text tokens that open and close a full-duplex
-    # model's turns (see "Streams from the client" in docs/adding_models.rst); None: none.
+    # model's turns (see docs/mintlify/adding_models.mdx#streams-from-the-client); None: none.
     turn_tokens: tuple[int, int] | None = None
     # A model whose replies may never get their end mark: a reply ends after this many
     # steps with no text, no mark and no audio above ``turn_silence_rms`` (the RMS of

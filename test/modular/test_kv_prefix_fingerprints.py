@@ -19,13 +19,16 @@ import torch
 
 from mstar.engine.engine import checkpoint_identity
 from mstar.engine.resources.attn.base import AttentionManager
+from mstar.engine.resources.base import EngineResourceInfo
 from mstar.engine.resources.kv import manager as manager_mod
-from mstar.engine.resources.kv.config import PagedKVConfig
+from mstar.engine.resources.kv.config import AuxPlanes, PagedKVConfig
+from mstar.engine.resources.kv.keys import fingerprint
 from mstar.engine.resources.kv.manager import KVManager
 from mstar.engine.resources.position.config import PositionConfig, PosScheme
 from mstar.engine.resources.position.manager import RopeManager
 from mstar.engine.resources.recurrent.config import RecurrentBlockConfig, RecurrentStateConfig
 from mstar.engine.resources.recurrent.pool import RecurrentStatePool
+from mstar.engine.resources.spec import PLAIN_STORAGE_DTYPES
 from mstar.model.base import Model
 
 
@@ -95,6 +98,8 @@ def test_a_kv_fingerprint_is_the_same_twice():
 @pytest.mark.parametrize("overrides", [
     {"page_size": 32},
     {"prefix_cache_salt": "another tenant"},
+    # aux planes: DSA's index keys beside the latents
+    {"aux_planes": {"index": AuxPlanes(num_layers=1, width=8)}},
 ])
 def test_a_kv_fingerprint_changes_with_what_a_page_holds(overrides):
     assert _kv().fingerprint() != _kv(**overrides).fingerprint(), (
@@ -106,6 +111,15 @@ def test_a_kv_fingerprint_changes_with_the_pool_dtype():
     assert _kv().fingerprint() != _kv(dtype=torch.bfloat16).fingerprint(), (
         "two pools of different dtype share a root"
     )
+
+
+@pytest.mark.parametrize("dtype", PLAIN_STORAGE_DTYPES, ids=str)
+def test_a_plain_pool_keeps_the_fingerprint_of_its_dtype(dtype):
+    kv = _kv(dtype)
+    cfg = kv.config
+    of_dtype = fingerprint(cfg.layout.value, cfg.tokens_per_page, dtype, kv._world_size, cfg.prefix_cache_salt)
+
+    assert kv.fingerprint() == of_dtype, f"a plain {dtype} pool's prefix root differs from the one its dtype gives"
 
 
 def test_a_kv_fingerprint_changes_with_the_world_size():
@@ -129,7 +143,7 @@ def test_a_kv_fingerprint_ignores_how_many_pages_the_pool_has():
 def _recurrent(dtype: torch.dtype | None, kv_dtype: torch.dtype) -> RecurrentStatePool:
     blocks = {"conv": RecurrentBlockConfig(shape=(2, 3), dtype=dtype)}
     return RecurrentStatePool(torch.device("cpu"), RecurrentStateConfig(num_layers=1, max_slots=4, blocks=blocks),
-                              kv_dtype=kv_dtype)
+                              info=EngineResourceInfo(device=torch.device("cpu"), compute_dtype=kv_dtype))
 
 
 def test_a_recurrent_fingerprint_changes_with_the_dtype_a_block_resolves_to():

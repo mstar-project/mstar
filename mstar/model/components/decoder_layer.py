@@ -13,6 +13,7 @@ into the next norm (``RMSNorm.forward_residual``).
 """
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Callable
 
 import torch
@@ -100,7 +101,8 @@ def run_layers(
     layers: nn.ModuleList, hidden_states: torch.Tensor, norm: nn.Module,
     set_cursor: Callable[[int, nn.Module], None] | None = None,
     comm_group=None,
-) -> torch.Tensor:
+    taps: Sequence[int] = (),
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """``layers`` then the final ``norm``, each residual add fused into the next
     norm (one add+norm kernel instead of two launches; under TP, with
     ``comm_group``, all-reduce+add+norm). The stream starts from a copy of
@@ -113,7 +115,14 @@ def run_layers(
     on ``i``; ``set_cursor`` must be ``torch.compiler.disable``'d whole and do
     no tensor work. Not ``recursive=False``: Dynamo calls back into such a frame
     on every call, and the capture stance (``fail_on_recompile``) raises there.
+
+    With ``taps``, layer indices, it also returns the residual stream entering
+    each of those layers (``0``: ``hidden_states``), concatenated on the last
+    dim in ``taps``' order: what a drafter reads of the stack.
     """
+    if any(not 0 <= t < len(layers) for t in taps):
+        raise ValueError(f"taps {list(taps)}: a tap is the stream entering one of the {len(layers)} layers")
+    streams = {0: hidden_states} if 0 in taps else {}
     first_norm = layers[0].input_layernorm if len(layers) else norm
     h, residual = first_norm.forward_residual(hidden_states.clone(), None, comm_group)
     for i, layer in enumerate(layers):
@@ -124,7 +133,12 @@ def run_layers(
         h = layer.self_attn(h)
         next_norm = layers[i + 1].input_layernorm if i + 1 < len(layers) else norm
         h, residual = layer.forward_mlp_residual(h, residual, next_norm, comm_group)
-    return h
+        if i + 1 in taps:
+            # the next norm updates the stream in place
+            streams[i + 1] = residual.clone()
+    if not taps:
+        return h
+    return h, torch.cat([streams[t] for t in taps], dim=-1)
 
 
 class GatedDecoderLayer(nn.Module):

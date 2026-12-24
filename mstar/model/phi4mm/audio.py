@@ -198,9 +198,6 @@ class Phi4MMAudioEncoderSubmodule(NodeSubmodule):
 
     # the captured regions carry the speed; compiled, every new clip length would recompile
     disable_torch_compile = True
-    # the tower runs in its own bf16, as the reference does: autocast would run
-    # every LayerNorm in fp32 behind a cast copy each way
-    disable_autocast = True
     MAX_BATCH_SIZE = 16
     # attention windows a step batches across requests; one request's clip may hold
     # more (a 30-minute clip is 45), and runs alone

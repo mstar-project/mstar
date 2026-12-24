@@ -1,89 +1,100 @@
 ---
-title: "Quickstart"
-description: "Start a model server and send your first text, image, or speech request."
+title: "Serve your first model"
+sidebarTitle: "Quickstart"
+description: "Start BAGEL on one NVIDIA GPU and read a reply over HTTP."
 ---
 
-This page serves a model and sends a first request. If you haven't installed `mstar` yet, see [Installation](/installation).
+import { InstallCommand } from "/snippets/install-command.jsx";
 
-## 1\. Start a server {#start-a-server}
+This page starts BAGEL, a unified multimodal model (UMM) that answers questions about images and generates them, on one GPU, and sends it a chat request. We test on H100, H200, B200, GB200 and B300.
 
-The `mstar` CLI launches a server for a model with a sensible default config:
+You need:
 
-```bash
-mstar serve bagel
-```
+- A Linux machine with one NVIDIA GPU that has more than 30 GB of memory. BAGEL's [weights](https://huggingface.co/ByteDance-Seed/BAGEL-7B-MoT) are about 30 GB, so a 24 GB GPU is too small.
+- Python 3.12, [uv](https://docs.astral.sh/uv/), and a [CUDA toolkit compatible with your PyTorch](/installation#cuda-toolkit). Building `main` from source also needs [rustup](https://rustup.rs/) and a C/C++ compiler.
+- About 30 GB of disk for the weights, plus space for dependencies and compiled kernels.
 
-It listens on `http://localhost:8000` by default. Other models:
+For AMD and Intel GPUs, see [hardware support](/hardware).
 
-```bash
-mstar serve bagel_cfg_parallel   # BAGEL with CFG branches split across GPUs (faster image gen)
-mstar serve qwen3_omni           # omni: text/image/audio/video in, text/speech out
-mstar serve orpheus              # text-to-speech
-mstar serve pi05                 # vision-language-action (robotics)
-mstar serve vjepa2               # video world model
-```
+## Start the server {#start-a-server}
 
-Defaults vary by model: most fit on a single GPU, but some ship with multi-GPU layouts — `qwen3_omni` uses 2 GPUs and `bagel_cfg_parallel` uses 3 (the main branch plus the two classifier-free-guidance branches on their own GPUs). Choose GPUs and a port with `--gpus` / `--port`:
+Run these in one terminal. The `bagel` extra adds the libraries BAGEL needs that the base package leaves out, such as `transformers`.
+
+<InstallCommand extras="bagel" setup />
+
+Then start the server:
 
 ```bash
-mstar serve qwen3_omni --gpus 0,1 --port 9000
+mstar serve bagel --host 127.0.0.1 --gpus 0
 ```
 
-For custom layouts, disaggregation, and tensor parallelism, see [Serving](/serving).
+`--host 127.0.0.1` makes the server reachable only from this machine. Leave this terminal running.
 
 <Note>
-
-The **first request(s) on a fresh environment can be slow** — often tens of seconds to a few minutes. mstar `torch.compile`s the model on first use, and that compilation happens lazily on the first request that exercises each path. Subsequent requests run at full speed, and the compiled artifacts are cached on disk, so later runs and restarts warm up much faster. To avoid paying it on a real request, send a throwaway warmup request right after the server reports ready.
-
+The first launch downloads the weights and compiles kernels before the server answers. Compiling takes several minutes, and later launches reuse the [compile cache](/cold-start).
 </Note>
 
-## 2\. Send a request {#send-a-request}
+## Check that it's ready {#check-health}
 
-**Python SDK** — works for every model and modality. Each line below targets the model that supports it, so run the matching server first:
-
-```python
-from mstar import MStarClient
-
-client = MStarClient("http://localhost:8000")
-
-print(client.chat("What is the capital of France?").text)              # text  (BAGEL / Qwen3-Omni)
-open("cat.png", "wb").write(client.generate_image("a cat in a hat"))   # image (BAGEL)
-client.tts("Hello there", voice="tara").to_wav("out.wav")             # speech (Orpheus)
-```
-
-Streaming yields typed chunks (`TextChunk` / `ImageChunk` / `AudioChunk`):
-
-```python
-from mstar.client import TextChunk
-
-for event in client.chat("Tell me a short story.", stream=True):
-    if isinstance(event, TextChunk):
-        print(event.text, end="", flush=True)
-```
-
-**curl** — the native `/generate` endpoint works for every model:
+From a second terminal:
 
 ```bash
-curl -s http://localhost:8000/generate -F 'text=Hello, how are you?'
+curl -fsS http://127.0.0.1:8000/health
 ```
 
-**OpenAI-compatible API** — a drop-in client for `bagel`, `qwen3_omni`, and `orpheus`:
+The server returns `{"status":"healthy"}` when it is ready. Until then, the connection is refused. The first terminal shows startup progress, and [Server startup](/cold-start) lists common causes of a slow start.
 
-```python
-from openai import OpenAI
-
-client = OpenAI(base_url="http://localhost:8000/v1", api_key="none")
-resp = client.chat.completions.create(
-    model="bagel",
-    messages=[{"role": "user", "content": "Give me one fun fact."}],
-)
-print(resp.choices[0].message.content)
-```
-
-Runnable versions of all of these live in the repo's `examples/` directory (`sdk_chat.py`, `sdk_image.py`, `sdk_tts.py`, `openai_chat.py`, `openai_tts.py`, `curl.sh`). For the full client surface, see [Using a Server](/clients).
-
-## 3\. Check health {#check-health}
+## Send a request {#send-a-request}
 
 ```bash
-curl http://localhost:8000/health        # -> {"status": "healthy"}
+curl -fsS http://127.0.0.1:8000/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"bagel","messages":[{"role":"user","content":"Name one planet."}],"max_tokens":24}' \
+  | python3 -c 'import json, sys; print(json.load(sys.stdin)["choices"][0]["message"]["content"])'
 ```
+
+The command prints the model's answer.
+
+BAGEL also answers questions about images. The chat route takes an image as a data URL, the file's bytes in base64 inside the message. Download a test photo:
+
+```bash
+curl -fsSLo bagel.png https://raw.githubusercontent.com/mstar-project/mstar/main/test/manual/bagel/bagel.png
+```
+
+Then ask about it, from the shell or from Python:
+
+<CodeGroup>
+```bash curl
+printf '{"model": "bagel", "max_tokens": 128, "messages": [{"role": "user", "content": [
+  {"type": "image_url", "image_url": {"url": "data:image/png;base64,%s"}},
+  {"type": "text", "text": "What is in this image?"}]}]}' "$(base64 -w0 bagel.png)" \
+  | curl -fsS http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/json' -d @- \
+  | python3 -c 'import json, sys; print(json.load(sys.stdin)["choices"][0]["message"]["content"])'
+```
+
+```python Python
+import base64, requests
+
+image = base64.b64encode(open("bagel.png", "rb").read()).decode()
+reply = requests.post("http://127.0.0.1:8000/v1/chat/completions", json={
+    "model": "bagel",
+    "max_tokens": 128,
+    "messages": [{"role": "user", "content": [
+        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{image}"}},
+        {"type": "text", "text": "What is in this image?"},
+    ]}],
+}).json()
+print(reply["choices"][0]["message"]["content"])
+```
+</CodeGroup>
+
+The [BAGEL recipe](/models/bagel) shows image generation and editing. Press Ctrl+C in the first terminal to stop the server.
+
+<a id="options"></a>
+<a id="startup-time"></a>
+
+## What next? {#another-model}
+
+- [Choose another model](/models#matrix) for speech, video or robot actions.
+- Change the port or GPUs, or require an API key, with the [launcher CLI](/reference/cli).
+- Restarts are faster with a warm compile cache. [Server startup](/cold-start) shows how to keep it between runs.

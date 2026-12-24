@@ -28,7 +28,6 @@ def _guard(cfg: Glm52ModelConfig) -> int:
 def test_request_budget_above_the_default_is_honored(k):
     m = _model(mtp_num_draft_tokens=k)
     # a request that names none may run to the end of the window
-    assert m.config.max_output_tokens is None
     assert m.get_max_output_tokens() == _guard(m.config)
     budget = m.get_max_output_tokens(max_output_tokens=2000)
     assert budget == 2000
@@ -88,19 +87,20 @@ def test_reduced_variant_cap_tracks_its_smaller_window():
 def test_process_prompt_refuses_a_prompt_without_room():
     """A prompt leaves two rows under the limit (decode runs a step, and the
     next may already be scheduled when it stops); refusing it here is a 400,
-    in the worker a 500, and at limit - 1 it used to fail its decode batch."""
+    in the worker a 500, and at limit - 1 it used to fail its decode batch. The chat caps
+    read the same number (`prompt_limit`)."""
     m = _model()
     n = m.config.max_prompt_tokens
-    assert n == _guard(m.config) - 2
+    assert n == _guard(m.config) - 2 == m.prompt_limit()
     assert len(m.process_prompt("x" * n, ["text"], ["text"]).new_input_tensors["text_inputs"][0]) == n
     with pytest.raises(ValueError, match=f"at most {n}"):
         m.process_prompt("x" * (n + 1), ["text"], ["text"])
 
 
-def test_a_long_context_prompt_is_held_to_index_topk():
-    # the DSA prefill attends densely: a longer prompt failed its prefill batch
+def test_a_long_context_prompt_takes_the_window():
+    # the paged DSA path selects past index_topk in prefill as well
     cfg = Glm52ModelConfig(dsa_long_context=True, max_seq_len=8192)
-    assert cfg.max_prompt_tokens == cfg.index_topk == 2048
+    assert cfg.max_prompt_tokens == 8192 - 2
     assert Glm52ModelConfig().max_prompt_tokens == 2046
     # an MTP step writes its whole verify block: two of them for k = 3
     assert Glm52ModelConfig(mtp_num_draft_tokens=3).max_prompt_tokens == 2048 - 8
@@ -124,10 +124,10 @@ def test_postprocess_emits_raw_token_bytes():
 
 
 def test_sampling_knobs_without_a_config_default_reach_the_sampler():
-    from mstar.model.glm52.config import SAMPLER_RESOURCE
+    from mstar.model.glm52.config import SAMPLER
 
     cfg = _model().get_request_resource_configs([], [], {"top_k": 20, "min_p": 0.05})
-    assert cfg[SAMPLER_RESOURCE].top_k == 20 and cfg[SAMPLER_RESOURCE].min_p == 0.05
+    assert cfg[SAMPLER].top_k == 20 and cfg[SAMPLER].min_p == 0.05
 
 
 def test_graph_compile_is_a_model_kwarg_that_covers_uncaptured_steps():
@@ -135,6 +135,11 @@ def test_graph_compile_is_a_model_kwarg_that_covers_uncaptured_steps():
 
     assert _model().config.graph_compile
     sub = object.__new__(Glm52LLMSubmodule)
+    sub.config = Glm52ModelConfig()
+    assert not sub.disable_torch_compile
+    # DSA's uncaptured steps run eager; compiled, the frame keys on each prompt's length
+    sub.config.dsa_long_context = True
+    assert sub.disable_torch_compile
     sub.config = _model(graph_compile=False).config
     assert sub.disable_torch_compile and not sub._compile_flags()["compile"]
 

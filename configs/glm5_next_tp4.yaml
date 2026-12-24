@@ -1,0 +1,25 @@
+model: "glm5_next"
+# GLM-5.3-Flash on 4x H200 (TP4): ~76 GB/rank of weights. glm5_next_tp8.yaml on half the
+# GPUs, and its comments cover the keys the two share; only the KDA state per slot doubles.
+max_seq_len: 2048
+max_concurrent_requests: 64
+tp_allreduce: "flashinfer"
+tp_allreduce_max_kb: 32768
+model_kwargs:
+  moe_quant_kernel: "auto"
+  prefill_graphs: true
+resources:
+  kv_cache:
+    # 64 x 2048 / 128 + 1, as in glm5_next_tp8.yaml: ~1.5 GB/rank
+    max_num_pages: 1025
+    page_size: 128
+    prefix_cache_tp: true
+  kda_state:
+    # ~37 MB/slot/rank at TP4: ~2.4 GB/rank, and as much again for the prefix snapshots
+    max_slots: 65
+    prefix_slots: 64
+node_groups:
+  - node_names: [LLM]
+    ranks: [0, 1, 2, 3]
+    tp_size: 4
+    graph_walks: [prefill, decode]

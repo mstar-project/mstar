@@ -1,39 +1,39 @@
 ---
-title: "Guides and reference"
-description: "Serving, supported models, client APIs, observability, and model authoring."
+title: "Reference"
+description: "Find the command, deployment setting, endpoint, or Python interface you need."
+sidebarTitle: "All reference pages"
 ---
 
-Use these guides to deploy M*, connect a client, monitor a server, or add a model.
+<a id="user-guides"></a>
 
-## User guides
+## Run a server {#run}
 
-<CardGroup cols={2}>
-  <Card title="Serving" icon="server" href="/serving">
-    Configure deployments, GPU placement, parallelism, and tensor transport.
-  </Card>
-  <Card title="Using a server" icon="terminal" href="/clients">
-    Use the Python SDK, OpenAI-compatible APIs, and native streaming endpoint.
-  </Card>
-  <Card title="Metrics" icon="chart-line" href="/metrics">
-    Monitor deployments with Prometheus metrics and Grafana.
-  </Card>
-  <Card title="Evaluation and benchmarks" icon="gauge-high" href="/evaluation">
-    Evaluate outputs and measure performance with the repository's harnesses.
-  </Card>
-</CardGroup>
+| You need | Page |
+| --- | --- |
+| Flags for starting a server and choosing GPUs | [Launcher CLI](/reference/cli) |
+| Every key in a deployment YAML | [Deployment YAML](/reference/config) |
+| A process-wide setting and its default | [Environment variables](/environment_variables) |
+| A model key, its extra or default GPU count | [Model matrix](/models#matrix) |
+| Turning on metrics and querying them | [Monitor a deployment](/metrics) |
+| Every metric family and its labels | [Metrics](/reference/metrics) |
 
-## Reference
+<a id="reference"></a>
 
-- [Supported models](/models)
-- [Speech recognition: Whisper and Qwen3-ASR](/asr)
-- [Environment variables](/environment_variables)
-- [Python API reference](/api)
+## Call a server {#call}
 
-The Python API reference is generated from module docstrings by Sphinx. It remains
-available on the existing site during the migration.
+| You need | Page |
+| --- | --- |
+| Every route and its limits | [HTTP and WebSocket routes](/reference/http-api) |
+| The routes a model serves | [Model matrix](/models#matrix) |
+| Message formats for `/generate/ws` and the openpi socket | [WebSocket protocols](/reference/websocket) |
+| Sampling settings and their allowed values | [Generation parameters](/reference/generation-parameters) |
+| The Python client's methods and result types | [Python SDK](/api) |
 
-## Contributing
+<a id="contributing"></a>
 
-- [Adding models and declaring resources](/adding_models)
-- [Contribution guidelines](https://github.com/mstar-project/mstar/blob/main/CONTRIBUTING.md)
-- [Source code](https://github.com/mstar-project/mstar)
+## Build a model {#extend}
+
+| You need | Page |
+| --- | --- |
+| Every `Model` and `NodeSubmodule` hook | [Model hooks](/reference/model-hooks) |
+| How a model declares its state | [Declare model state](/contributing/state-contract) |

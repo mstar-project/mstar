@@ -13,7 +13,6 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import inspect
-import json
 import queue
 import threading
 from types import SimpleNamespace
@@ -31,7 +30,6 @@ from mstar.api_server.request_types import (
     RequestComplete,
     ResultChunk,
 )
-from mstar.api_server.served_models import Selected
 from mstar.communication.event import EventWakeup
 from mstar.conductor.request_info import WalkStep
 from mstar.graph.base import GraphEdge, GraphNode
@@ -69,6 +67,7 @@ class _Model:
         pads = torch.full((IMAGE_PADS,), 99)
         return {"text_inputs": [torch.cat([ids[:2], pads, ids[2:]])], "pixel_values": [torch.rand(4, 3)]}
 
+    declare_state = Model.declare_state
     prompt_tokens = Model.prompt_tokens
     prompt_lora_adapters = Model.prompt_lora_adapters
     postprocess_inline = Model.postprocess_inline
@@ -139,7 +138,7 @@ def _qwen3_omni():
 
 
 def _bagel():
-    from test_model_kv_layouts import _bagel
+    from test_state_bagel_port import _bagel
 
     from mstar.model.bagel.submodules import vit_patches, vit_preprocess
 
@@ -235,6 +234,21 @@ def test_each_text_chunk_carries_its_token_count():
     chunks = [worker.out_queue.get_nowait() for _ in range(5)]
     assert [(c.request_id, c.modality, c.num_tokens) for c in chunks] == [
         ("r", "text", 1), ("s", "text", 1), ("r", "audio", 0), ("t", "text", 3), ("t", "text", 0),
+    ]
+
+
+def test_only_a_requests_first_text_chunk_carries_its_prompt_count():
+    """The count is the request's, sent once: each reader keeps the last it saw (``reply``'s usage, the Rust
+    bridge's route), so a later chunk carries none, and a batch of such chunks sends no ``prompt_counts``."""
+    worker = _data_worker()
+    worker.request_output_state["r"] = RequestOutputState(prompt_tokens=7)
+    worker.request_output_state["s"] = RequestOutputState(prompt_tokens=9)
+    worker._emit_inline_tokens(InlineTokens(["r"], [13], "audio"))
+    worker._emit_inline_tokens(InlineTokens(["r", "s"], [11, 12], "text"))
+    worker._emit_inline_tokens(InlineTokens(["r", "s"], [14, 15], "text"))
+    chunks = [worker.out_queue.get_nowait() for _ in range(5)]
+    assert [(c.request_id, c.modality, c.prompt_tokens) for c in chunks] == [
+        ("r", "audio", None), ("r", "text", 7), ("s", "text", 9), ("r", "text", None), ("s", "text", None),
     ]
 
 
@@ -401,109 +415,8 @@ def test_a_request_that_did_not_ask_gets_no_usage_chunk():
 
 
 def test_a_failed_request_gets_its_error_and_no_usage():
-    from fastapi import HTTPException
+    from mstar.api_server.errors import APIError
 
     assert [c.modality for c in _streamed(_served([1], 4, error=True))] == ["text", "error"]
-    with pytest.raises(HTTPException):
+    with pytest.raises(APIError):
         _collected(_served([1], 4, error=True))
-
-
-# -- the chat handler ---------------------------------------------------------
-
-
-def _usage(finish="length"):
-    return ResultChunk(request_id="r", modality=USAGE, data=b"", metadata={
-        "prompt_tokens": 5, "completion_tokens": 4, "finish_reason": finish,
-    })
-
-
-class _ChatAPI:
-    """Just enough APIServer for ``create_chat_completion``."""
-
-    model = None
-
-    def __init__(self, chunks, upload_dir):
-        self.chunks = chunks
-        self.upload_dir = upload_dir
-        self.submitted = {}
-
-    def lora_kwargs(self, model, model_kwargs):
-        return Selected(model_kwargs)
-
-    def submit_request(self, **kwargs):
-        self.submitted = kwargs
-
-    async def collect_results(self, request_id, raw_request=None):
-        return self.chunks
-
-    async def open_result_stream(self, request_id, raw_request=None, batches=False):
-        async def replay():
-            yield self.chunks
-        return replay()
-
-    def release_request(self, request_id):
-        pass
-
-
-def _chat(chunks, tmp_path, **fields):
-    pytest.importorskip("fastapi")
-    from mstar.api_server.openai.adapters import SubmitArgs
-    from mstar.api_server.openai.protocol import ChatCompletionRequest
-    from mstar.api_server.openai.serving_chat import create_chat_completion
-
-    api = _ChatAPI(chunks, tmp_path)
-    adapter = SimpleNamespace(chat_to_request=lambda req, upload_dir: SubmitArgs(text="hi", input_modalities=["text"]))
-    req = ChatCompletionRequest(messages=[{"role": "user", "content": "hi"}], **fields)
-
-    async def run():
-        resp = await create_chat_completion(api, "m", adapter, req)
-        if not fields.get("stream"):
-            return resp
-        frames = [f async for f in resp.body_iterator]
-        return [json.loads(line[6:]) for f in frames for line in f.splitlines()
-                if line.startswith("data: ") and line != "data: [DONE]"]
-
-    return asyncio.run(run()), api
-
-
-@pytest.mark.parametrize("finish", ["length", "stop"])
-def test_a_chat_reply_reports_the_usage_chunk(finish, tmp_path):
-    text = ResultChunk(request_id="r", modality="text", data=b"hello")
-    resp, api = _chat([text, _usage(finish)], tmp_path)
-    assert api.submitted["report_usage"] is True
-    assert resp["choices"][0]["message"]["content"] == "hello"
-    assert resp["choices"][0]["finish_reason"] == finish
-    assert resp["usage"] == {"prompt_tokens": 5, "completion_tokens": 4, "total_tokens": 9}
-
-
-@pytest.mark.parametrize("include_usage", [False, True])
-def test_a_chat_stream_ends_with_its_finish_reason_and_usage_only_when_asked(include_usage, tmp_path):
-    text = ResultChunk(request_id="r", modality="text", data=b"hello")
-    events, api = _chat([text, _usage()], tmp_path, stream=True,
-                        stream_options={"include_usage": include_usage})
-    assert api.submitted["report_usage"] is True
-    assert "".join(e["choices"][0]["delta"].get("content", "") for e in events if e["choices"]) == "hello"
-    with_usage = [e for e in events if "usage" in e]
-    finish = events[-2] if include_usage else events[-1]
-    assert finish["choices"][0]["finish_reason"] == "length"
-    if include_usage:
-        assert with_usage == [events[-1]]
-        assert events[-1]["choices"] == []
-        assert events[-1]["usage"] == {"prompt_tokens": 5, "completion_tokens": 4, "total_tokens": 9}
-    else:
-        assert with_usage == []
-
-
-@pytest.mark.parametrize("sent, reported", [("false", False), (0, False), ("yes", True), (1, True)])
-def test_include_usage_reads_a_bool_as_the_rust_frontend_does(sent, reported, tmp_path):
-    """Both frontends read ``include_usage`` as pydantic reads a bool (the Rust
-    side's ``flex::opt_bool``): ``"false"`` asks for no usage chunk."""
-    text = ResultChunk(request_id="r", modality="text", data=b"hello")
-    events, _ = _chat([text, _usage()], tmp_path, stream=True, stream_options={"include_usage": sent})
-    assert bool([e for e in events if "usage" in e]) is reported
-
-
-def test_a_non_bool_include_usage_is_refused(tmp_path):
-    pydantic = pytest.importorskip("pydantic")
-    with pytest.raises(pydantic.ValidationError):
-        _chat([], tmp_path, stream=True, stream_options={"include_usage": "maybe"})

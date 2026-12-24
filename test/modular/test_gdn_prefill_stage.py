@@ -6,7 +6,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from mstar.engine.resources.linear_attn import gdn_cpu, gdn_stage, wrappers
+from mstar.engine.resources.linear_attn import gdn_cpu, gdn_kernels, gdn_stage
+from mstar.engine.resources.linear_attn.gdn_kernels import FlashInferGDNKernels
 from mstar.engine.resources.linear_attn.gdn_stage import gdn_stage_applies, stage_gdn_prefill_inputs
 from mstar.engine.resources.linear_attn.wrappers import (
     GDNDecodeWrapper,
@@ -14,10 +15,15 @@ from mstar.engine.resources.linear_attn.wrappers import (
     GDNPrefillWrapper,
 )
 from mstar.engine.resources.recurrent import DeltaNetGeometry
+from mstar.platforms import current_platform
 from mstar.utils.causal_conv1d import PAD_SLOT_ID
 
 _CUDA = torch.device("cuda")
 _needs_gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+# FlashInfer's chunked GDN prefill: amd-flashinfer doesn't ship it
+_needs_nvidia = pytest.mark.skipif(
+    not torch.cuda.is_available() or current_platform.is_rocm(), reason="FlashInfer's GDN kernels need an NVIDIA GPU",
+)
 
 
 def _geometry(head_k_dim=128, head_v_dim=128):
@@ -56,9 +62,13 @@ def test_guard_refuses_head_dims_the_kernel_does_not_take(hopper):
     assert not gdn_stage_applies(_CUDA, _geometry(head_k_dim=1024, head_v_dim=1024))
 
 
+def _kernels(stage_inputs):
+    return FlashInferGDNKernels(has_sink=True, stage_inputs=stage_inputs)
+
+
 def _prefill(stage_inputs, **kwargs):
     return GDNPrefillWrapper(
-        device=torch.device("cpu"), pad_slot_id=PAD_SLOT_ID, stage_inputs=stage_inputs, **kwargs,
+        device=torch.device("cpu"), pad_slot_id=PAD_SLOT_ID, kernels=_kernels(stage_inputs), **kwargs,
     )
 
 
@@ -71,18 +81,18 @@ def test_a_staged_wrapper_tells_the_caller_not_to_prepare():
 @pytest.mark.parametrize("stage_inputs", [False, True])
 def test_mixed_wrapper_normalizes_decode_rows_once(stage_inputs):
     mixed = GDNMixedWrapper(
-        device=torch.device("cpu"), pad_slot_id=PAD_SLOT_ID, stage_inputs=stage_inputs,
+        device=torch.device("cpu"), pad_slot_id=PAD_SLOT_ID, kernels=_kernels(stage_inputs),
     )
     assert mixed.qk_l2norm_in_kernel is stage_inputs
     # with the stage the caller skips the norm, so the decode kernel does it;
     # without it, the caller did, and doing it again would change the values
-    assert mixed._decode._qk_l2norm is stage_inputs
-    assert mixed._prefill._stage_inputs is stage_inputs
+    assert mixed._decode.qk_l2norm_in_kernel is stage_inputs
+    assert mixed._prefill._kernel.masks_padded_tail is stage_inputs
     assert mixed.takes_strided_inputs is stage_inputs
 
 
 def test_decode_wrapper_is_untouched():
-    decode = GDNDecodeWrapper(device=torch.device("cpu"), pad_slot_id=PAD_SLOT_ID)
+    decode = GDNDecodeWrapper(device=torch.device("cpu"), pad_slot_id=PAD_SLOT_ID, kernels=_kernels(False))
     assert decode.qk_l2norm_in_kernel and decode.takes_strided_inputs
 
 
@@ -91,7 +101,7 @@ def test_run_goes_through_the_stage_with_the_plan_mask(monkeypatch):
     mask = torch.ones(34)
     wrapper._plan_state = SimpleNamespace(
         slots=torch.zeros(2, dtype=torch.int32), has_state=torch.zeros(2, dtype=torch.bool),
-        num_rows=2, cu_seqlens=torch.tensor([0, 16, 32]), token_mask=mask,
+        num_rows=2, cu_seqlens=torch.tensor([0, 16, 32]), token_mask=mask, every=0,
     )
     seen = {}
 
@@ -103,8 +113,8 @@ def test_run_goes_through_the_stage_with_the_plan_mask(monkeypatch):
         seen["alpha"] = kw["g"]
         return kw["v"], torch.zeros_like(kw["initial_state"])
 
-    monkeypatch.setattr(wrappers, "stage_gdn_prefill_inputs", stage)
-    # the wrapper imports the kernel lazily, a CPU tensor's from the torch stand-in
+    monkeypatch.setattr(gdn_kernels, "stage_gdn_prefill_inputs", stage)
+    # the kernel is looked up lazily, a CPU tensor's from the torch stand-in
     monkeypatch.setattr(gdn_cpu, "chunk_gated_delta_rule", chunk)
     q = torch.zeros(32, 16, 128)
     v = torch.zeros(32, 32, 128)
@@ -228,7 +238,7 @@ def test_stage_skips_the_norm_when_asked():
     assert torch.equal(got.q, q)
 
 
-@_needs_gpu
+@_needs_nvidia
 def test_chunked_kernel_agrees_through_either_path():
     """The same step through both wrappers, captured bucket width and all."""
     torch.manual_seed(0)
@@ -249,7 +259,7 @@ def test_chunked_kernel_agrees_through_either_path():
     has_state = torch.zeros(rows, dtype=torch.bool, device=_CUDA)
 
     def run(stage_inputs):
-        wrapper = GDNPrefillWrapper(stage_inputs=stage_inputs, **kwargs)
+        wrapper = GDNPrefillWrapper(kernels=_kernels(stage_inputs), **kwargs)
         wrapper.plan(list(spans), slots, has_state)
         state = torch.zeros(4, 32, 128, 128, device=_CUDA)
         if stage_inputs:

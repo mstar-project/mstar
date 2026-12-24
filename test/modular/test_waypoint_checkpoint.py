@@ -8,11 +8,13 @@ from pathlib import Path
 import pytest
 import torch
 import yaml
+from test_waypoint_shell import _FakeTaehv
 
 sys.path.insert(0, ".")
 
 from mstar.communication.tensors import LocalTransferEngine
 from mstar.distributed.communication import WorkerParallelGroups
+from mstar.engine.precision import NodePrecision
 from mstar.engine.resources.kv.transfer import TransferEngineInfo
 from mstar.model.registry import HF_MODELS, get_model_class
 from mstar.model.waypoint.checkpoint import (
@@ -319,21 +321,9 @@ def test_model_resolves_variant_artifacts_before_first_module_allocation(
         calls.append(("allocate", checkpoint_dir, device))
         return torch.nn.Linear(1, 1)
 
-    class MemBlock(torch.nn.Module):
-        """The class name, not the weights, is what
-        ``validate_taehv_architecture`` reads off ``encoder``/``decoder``."""
-
     def load_taehv(ae_uri, cache_dir=None):
         calls.append(("load_taehv", ae_uri, {"cache_dir": cache_dir}))
-        stub = torch.nn.Module()
-        stub.patch_size = 2
-        stub.latent_channels = 32
-        stub.t_downscale = 4
-        stub.t_upscale = 4
-        stub.frames_to_trim = 3
-        stub.encoder = torch.nn.ModuleList([MemBlock() for _ in range(9)])
-        stub.decoder = torch.nn.ModuleList([MemBlock() for _ in range(9)])
-        return stub
+        return _FakeTaehv()
 
     monkeypatch.setattr(
         "mstar.model.waypoint.checkpoint.require_taehv_runtime",
@@ -452,7 +442,11 @@ def test_shipped_config_builds_through_registry_and_engine_manager_without_netwo
     )
     try:
         assert manager.node_names == {DIT_NODE, VAE_ENCODER_NODE}
-        assert manager.engine._autocast_dtype is torch.bfloat16
+        # every node bf16 without autocast; the dit keeps its noise conditioner fp32
+        assert model.get_node_precision(DIT_NODE) == NodePrecision(
+            torch.bfloat16, fp32_modules=("dit.denoise_step_emb",), autocast=False,
+        )
+        assert model.get_node_precision(VAE_ENCODER_NODE) == NodePrecision(torch.bfloat16, autocast=False)
         assert model.config.reference_compat is True
         assert model.config.compile_dit is True
         assert model.config.accelerator_graph is True

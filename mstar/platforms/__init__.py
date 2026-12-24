@@ -16,6 +16,7 @@ from typing import cast
 
 import torch
 
+from mstar.platforms.colocation import WorkerColocation
 from mstar.platforms.interface import (
     CpuPlatform,
     CudaPlatform,
@@ -29,8 +30,11 @@ __all__ = [
     "CudaPlatform",
     "Platform",
     "RocmPlatform",
+    "WorkerColocation",
     "XpuPlatform",
     "apply_process_env_defaults",
+    "apply_visible_devices",
+    "built_for_platform",
     "current_platform",
     "resolve_platform",
 ]
@@ -76,6 +80,13 @@ def _built_for() -> Platform:
     return CpuPlatform()
 
 
+def built_for_platform() -> Platform:
+    """The platform torch was built for, without a device call. For code that
+    answers before any device is set up, as the conductor and the data worker
+    do for a spec, where asking ``current_platform`` would count devices."""
+    return _built_for()
+
+
 def apply_process_env_defaults() -> None:
     """Set the platform's ``process_env_defaults``, keeping any value already set
     unless the default adds to it.
@@ -90,3 +101,11 @@ def apply_process_env_defaults() -> None:
             os.environ[key] = value(os.environ.get(key))
         else:
             os.environ.setdefault(key, value)
+
+
+def apply_visible_devices(devices: str | None) -> None:
+    """Limit this process and its children to ``devices`` (comma-separated
+    indices). With None, keep the env's choice after the platform checks it.
+    Call before the first device call, like apply_process_env_defaults.
+    """
+    os.environ.update(_built_for().visible_devices_env(devices, os.environ))

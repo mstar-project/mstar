@@ -9,7 +9,7 @@ max_seq_len: 32768
 # that memory; whether 1,024 pages fit with today's ladders and encoder placement is
 # unmeasured.
 # Host pages give a full pool a request to move; see the Qwen3-Omni notes in
-# docs/models.rst for when to set max_concurrent_requests.
+# docs/mintlify/models/qwen3-omni.mdx#options for when to set max_concurrent_requests.
 resources:
   thinker_kv:
     max_num_pages: 512

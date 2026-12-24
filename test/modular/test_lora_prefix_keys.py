@@ -75,7 +75,7 @@ class _Model(StubModel):
     def kv_labels(self):
         return {"kv": {"main": KVLabel(keys=PrefixKeys(TENSOR, (WALK,)))}}
 
-    def get_node_resources(self):
+    def node_specs(self):
         return [KVSpec(resource_key="kv", nodes={NODE}, config=PagedKVConfig(
             num_layers=1, num_kv_heads=1, head_dim=8, max_seq_len=4096, max_num_pages=64, page_size=128,
         )), _lora_spec(), *self.extra_specs]
@@ -232,7 +232,7 @@ def test_each_adapters_requests_are_keyed_under_its_weights(adapters):
     on_b, on_alias = _run(worker, "b", served), _run(worker, "alias", served)
     # the root names the weights a worker's pool serves under the pinned digest
     spec = lora_spec(serving_resources(_Model(), config))
-    pinned = LoraAdapterStore(spec, pin=False).load("a", adapters["a"], spec.adapter_digests["a"])
+    pinned = LoraAdapterStore(spec, torch.float32, pin=False).load("a", adapters["a"], spec.adapter_digests["a"])
     root = adapter_prefix_root(pinned.digest)
     assert on_a["prefix_root"] == root and len(root) == 32
     assert "prefix_root" not in base and _handed_over(base).prefix_root == b""

@@ -23,15 +23,19 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, NamedTuple
 
 import torch
+from jinja2 import TemplateError
 
 from mstar.conductor.request_info import FINAL_PREFILL, WalkStep
 from mstar.graph.base import GraphEdge, GraphNode, GraphSection, Loop, Parallel, Sequential
 from mstar.graph.special_destinations import EMIT_TO_CLIENT
+from mstar.model.glm_arguments import arguments_values, json_text
 from mstar.model.keys import MIXED, PREFILL_TEXT
+from mstar.utils.h2d import to_device_nonblocking
 
 if TYPE_CHECKING:
     from mstar.communication.tensors import NameToTensorList
     from mstar.graph.base import TensorPointerInfo
+    from mstar.model.submodule_base import ARNodeInputs
 
 TEXT = "text"
 VIDEO = "video"
@@ -143,6 +147,134 @@ def messages_from_parts(
     if default_system is not None and not any(m["role"] == "system" for m in messages):
         messages.insert(0, {"role": "system", "content": default_system})
     return messages
+
+
+# What GLM-5.2's and GLM-5.3's chat templates read of ``chat_template_kwargs``; other keys
+# are dropped, as some would collide with apply_chat_template's own arguments.
+GLM_TEMPLATE_KWARGS = ("enable_thinking", "reasoning_effort", "clear_thinking")
+
+
+def render_glm_chat(
+    tokenizer, prompt: str, prompt_parts: list[PromptPart] | None, request_kwargs: dict,
+) -> torch.Tensor:
+    """`render_chat_template` for GLM-5.2 and GLM-5.3: their switches (`GLM_TEMPLATE_KWARGS`), and each past
+    call's ``arguments`` as the object their template iterates (`glm_messages`)."""
+    if request_kwargs.get("messages"):
+        request_kwargs = {**request_kwargs, "messages": glm_messages(request_kwargs["messages"])}
+    return render_chat_template(tokenizer, prompt, prompt_parts, request_kwargs, GLM_TEMPLATE_KWARGS)
+
+
+def glm_messages(messages):
+    """``messages`` with each past call's ``arguments`` as the object GLM's template iterates. Both chat
+    frontends pass on the JSON text a client sends (checked there, ``glm_chat.template_messages``), read here
+    for both by ``glm_arguments.arguments_values``: each value as the template writes the model's own text back,
+    so a call sent back as it came renders as the model wrote it, every digit, level and escape of each value."""
+    if not isinstance(messages, list):
+        return messages
+    out = []
+    for m in messages:
+        calls = m.get("tool_calls") if isinstance(m, dict) else None
+        if isinstance(calls, list):
+            m = {**m, "tool_calls": [_read_call(c) for c in calls]}
+        out.append(m)
+    return out
+
+
+def _read_call(call):
+    fn = call.get("function") if isinstance(call, dict) else None
+    if not isinstance(fn, dict) or not isinstance(fn.get("arguments"), str):
+        return call
+    text = json_text(fn["arguments"])
+    if text is None or not text.startswith("{"):
+        raise ValueError(f"tool call arguments must be a JSON object, got {fn['arguments']!r}")
+    return {**call, "function": {**fn, "arguments": arguments_values(text)}}
+
+
+def render_chat_template(
+    tokenizer, prompt: str, prompt_parts: list[PromptPart] | None, request_kwargs: dict,
+    switches: tuple[str, ...] = (),
+) -> torch.Tensor:
+    """Token ids of a chat through ``tokenizer``'s chat template, with the assistant turn
+    opened: the chat API's ``messages`` and ``tools``, else the prompt's turns, each in its
+    own role. ``chat_template_kwargs`` may set only ``switches``; other keys collide with
+    ``apply_chat_template``'s own arguments. A tokenizer with no chat template tokenizes a
+    bare ``prompt`` as it is, and refuses a chat: its roles, tools, switches and forced
+    call need the template, and a reply parser would read an answer the model never
+    opened as reasoning or a call. The ids of ``reply_prefix``, what the reply opens
+    with (a forced tool call), follow the template's. A malformed chat, or one the
+    template refuses, is a ValueError, which reaches the client as a 400."""
+    if getattr(tokenizer, "chat_template", None):
+        input_ids = _apply_chat_template(tokenizer, prompt, prompt_parts, request_kwargs, switches)
+    elif any(request_kwargs.get(k) for k in ("messages", "tools", "chat_template_kwargs", "reply_prefix")):
+        raise ValueError("this checkpoint's tokenizer has no chat template, which a chat's roles, tools "
+                         "and reasoning need; send a bare prompt to /generate")
+    else:
+        input_ids = tokenizer(prompt, return_tensors="pt").input_ids[0]
+    if prefix := request_kwargs.get("reply_prefix"):
+        # no special tokens: the template's opening ones would land mid prompt
+        prefix_ids = tokenizer.encode(prefix, add_special_tokens=False)
+        input_ids = torch.cat([input_ids, torch.tensor(prefix_ids, dtype=input_ids.dtype)])
+    return input_ids
+
+
+class GlmPrompt:
+    """The prompt GLM-5.2 and GLM-5.3 render, for ``process_prompt`` (`glm_prompt_ids`) and for the agent
+    routes' ``count_tokens`` (`count_prompt_tokens`), on a model with ``tokenizer``, ``_tokenizer_mode`` and
+    ``config.vocab_size``."""
+
+    def glm_prompt_ids(self, prompt: str, prompt_parts: list[PromptPart] | None, request_kwargs: dict) -> torch.Tensor:
+        """The chat template's ids (`render_glm_chat`); in the reduced byte mode, which avoids the tokenizer's
+        IO, the prompt's UTF-8 bytes as ids, then the reply prefix's (a forced tool call)."""
+        if self._tokenizer_mode == "byte":
+            vocab = self.config.vocab_size
+            text = (prompt.encode("utf-8") or b"\0") + (request_kwargs.get("reply_prefix") or "").encode("utf-8")
+            return torch.tensor([min(b, vocab - 1) for b in text], dtype=torch.long)
+        return render_glm_chat(self.tokenizer, prompt, prompt_parts, request_kwargs)
+
+    def count_prompt_tokens(
+        self,
+        prompt: str | None,
+        input_modalities: list[str],  # noqa: ARG002
+        output_modalities: list[str],  # noqa: ARG002
+        prompt_parts: list[PromptPart] | None = None,
+        **kwargs,
+    ) -> int:
+        """The tokens ``process_prompt`` renders a prompt to, past the serving limit too: a client counts to
+        learn whether a conversation still fits."""
+        return 0 if prompt is None else self.glm_prompt_ids(prompt, prompt_parts, kwargs).numel()
+
+
+def _apply_chat_template(
+    tokenizer, prompt: str, prompt_parts: list[PromptPart] | None, request_kwargs: dict, switches: tuple[str, ...],
+) -> torch.Tensor:
+    messages = request_kwargs.get("messages")
+    if messages and not isinstance(messages, list):
+        raise ValueError("messages must be a list of chat messages")
+    if not messages:
+        parts = prompt_parts or [PromptPart(modality=TEXT, text=prompt, role="user")]
+        messages = [
+            {"role": turn.role, "content": "\n".join(p.text or "" for p in turn.parts if p.modality == TEXT)}
+            for turn in chat_turns(parts)
+        ]
+    template_kwargs = request_kwargs.get("chat_template_kwargs") or {}
+    if not isinstance(template_kwargs, dict):
+        raise ValueError(f"chat_template_kwargs must be an object; got {template_kwargs!r}")
+    try:
+        input_ids = tokenizer.apply_chat_template(
+            messages,
+            tools=request_kwargs.get("tools"),
+            add_generation_prompt=True,
+            return_tensors="pt",
+            # transformers 5.x returns a BatchEncoding by default; [0] wants the bare tensor
+            return_dict=False,
+            **{k: v for k, v in template_kwargs.items() if k in switches},
+        )
+    except TemplateError as exc:
+        raise ValueError(f"the chat template refused the chat: {exc}") from exc
+    except RecursionError:
+        # tojson on a value a client sent nested past Python's recursion: the client's to fix, as a 400
+        raise ValueError("the chat template could not render the chat: a value nests too deeply") from None
+    return input_ids[0]
 
 
 def prefill_plan(
@@ -345,6 +477,39 @@ def as_uint8_chw(image, truncate: bool = False) -> torch.Tensor:
     return image[:3].contiguous()
 
 
+class BytePatchNormalizer(NamedTuple):
+    """Per-column ``mean`` and ``std`` that turn byte patches, cut by a Qwen-VL-style processor with
+    ``do_rescale=False, do_normalize=False``, into its normalized pixels (`normalize_byte_patches`): its fused
+    rescale and normalize, ``(x - mean / rescale) / (std / rescale)``, element for element. An intake ships the
+    bytes, a quarter of the floats, and the vision node normalizes them on its device."""
+
+    mean: torch.Tensor
+    std: torch.Tensor
+
+    @classmethod
+    def from_processor(cls, processor) -> BytePatchNormalizer:
+        """From the checkpoint's image processor; a patch's columns are channel-major (C x T x P x P)."""
+        scale = 1.0 / processor.rescale_factor
+        per_channel = processor.temporal_patch_size * processor.patch_size ** 2
+        return cls(
+            (torch.tensor(processor.image_mean) * scale).repeat_interleave(per_channel),
+            (torch.tensor(processor.image_std) * scale).repeat_interleave(per_channel),
+        )
+
+    def to(self, device: torch.device | str) -> BytePatchNormalizer:
+        return BytePatchNormalizer(self.mean.to(device), self.std.to(device))
+
+
+def normalize_byte_patches(pixel_values: torch.Tensor, normalizer: BytePatchNormalizer) -> torch.Tensor:
+    """Byte patches to the processor's float pixels, by ``normalizer`` on their device. Eager, not in a compiled
+    embed, so the arithmetic (a subtract, a true divide) is the processor's exactly."""
+    if pixel_values.dtype != torch.uint8:
+        # the intake ships bytes; anything else would skip normalization
+        raise ValueError(f"vision patches must be uint8, got {pixel_values.dtype}")
+    mean, std = normalizer
+    return (pixel_values.to(torch.float32) - mean) / std
+
+
 class MediaRun(NamedTuple):
     """One placeholder's run: ``tokens`` pads, read from encoder ``output``,
     with its ``grid`` (empty without one)."""
@@ -434,6 +599,10 @@ def expand_media_pads(
 
 # the step metadata key of a media walk's layout (`media_layout`)
 MEDIA_LAYOUT = "media_layout"
+# A media row's encoder rows in prompt order, and its tokens' mask of where they go (`prompt_media`), as its
+# ``tensor_inputs`` and its step's packed inputs (`pack_media`) carry them to the splice (`splice_media`)
+MEDIA_EMBEDS = "media_embeds"
+MEDIA_MASK = "media_mask"
 
 
 @dataclass(frozen=True)
@@ -478,6 +647,79 @@ def media_rows(layout: Mapping, length: int) -> tuple[torch.Tensor, list[MediaRu
         mask[offset:offset + tokens] = True
         runs.append(MediaRun(tokens, output, grid))
     return mask, runs
+
+
+def prompt_media(
+    layout: Mapping, length: int, inputs: Mapping[str, Sequence[torch.Tensor]], outputs: Sequence[str],
+) -> dict[str, torch.Tensor]:
+    """A whole media prompt as one row: ``MEDIA_EMBEDS``, the rows of its encoders' ``outputs`` (each the first tensor
+    of ``inputs`` under its name) in prompt order, and ``MEDIA_MASK``, the host mask of its ``length`` tokens they
+    replace, both laid out from its ``MEDIA_LAYOUT`` (`media_rows`): slices at host offsets, so no device sync. Empty
+    when no run takes a row.
+
+    Each output's row count, none when it is missing, is checked against the tokens its runs take, and the runs
+    against the tokens they mark, on host values only. A mismatch raises ``ValueError``, which fails this request
+    alone: a captured replay would otherwise splice in the previous step's rows, and any step the wrong ones."""
+    mask, runs = media_rows(layout, length)
+    unknown = {r.output for r in runs} - set(outputs)
+    if unknown:
+        raise ValueError(f"the prompt's media layout names {sorted(unknown)}, which no encoder of this node sends")
+    rows: dict[str, torch.Tensor] = {}
+    for output in outputs:
+        pads = sum(r.tokens for r in runs if r.output == output)
+        found = inputs[output][0].shape[0] if inputs.get(output) else 0
+        if found != pads:
+            raise ValueError(f"{output} has {found} rows for the prompt's {pads} pads")
+        if found:
+            rows[output] = inputs[output][0]
+    pads, marked = sum(r.tokens for r in runs), int(mask.sum())
+    if marked != pads:
+        # runs that overlap or end past the prompt: the splice would give some pads another run's rows
+        raise ValueError(f"the prompt's media layout places {pads} pads on {marked} of its {length} tokens")
+    if not rows:
+        return {}
+    if len(rows) == 1:
+        # one encoder's runs read its output whole, in order
+        (embeds,) = rows.values()
+    else:
+        # each run takes the next rows of its encoder's output, in prompt order; a run of no tokens takes none
+        # (its encoder may send none)
+        cursor = dict.fromkeys(rows, 0)
+        pieces = []
+        for r in runs:
+            if r.tokens:
+                at = cursor[r.output]
+                pieces.append(rows[r.output][at:at + r.tokens])
+                cursor[r.output] += r.tokens
+        embeds = torch.cat(pieces)
+    return {MEDIA_EMBEDS: embeds, MEDIA_MASK: mask}
+
+
+def pack_media(inputs: Sequence[ARNodeInputs], device: torch.device) -> dict[str, torch.Tensor]:
+    """A step's ``MEDIA_EMBEDS``, its rows' in row order as `splice_media`'s cumulative mask count reads them, and its
+    ``MEDIA_MASK`` over the step's tokens on ``device``: one host mask and one copy. Each of the step's ``inputs``
+    holds a prompt's `prompt_media` in its ``tensor_inputs``, or a chunk's part of it
+    (`SampledTokenDecoder.split_inputs` cuts the embeds and the mask with the row), or none: a row without media (a
+    decode or text row) masks none of its ``input_seq_len`` tokens. The mask comes back even when no row has media,
+    all False, so a captured replay never splices in the rows a previous step left in its static buffer."""
+    embeds: list[torch.Tensor] = []
+    masks: list[torch.Tensor] = []
+    plain = 0
+    for row in inputs:
+        mask = row.tensor_inputs.get(MEDIA_MASK)
+        if mask is None:
+            plain += row.input_seq_len
+            continue
+        if plain:
+            masks.append(torch.zeros(plain, dtype=torch.bool))
+            plain = 0
+        masks.append(mask)
+        embeds.append(row.tensor_inputs[MEDIA_EMBEDS])
+    if plain or not masks:
+        masks.append(torch.zeros(plain, dtype=torch.bool))
+    out = {MEDIA_EMBEDS: embeds[0] if len(embeds) == 1 else torch.cat(embeds)} if embeds else {}
+    out[MEDIA_MASK] = to_device_nonblocking(masks[0] if len(masks) == 1 else torch.cat(masks), device)
+    return out
 
 
 def vision_encoder() -> MediaEncoder:
@@ -532,11 +774,13 @@ def media_encoders(encoders: Sequence[MediaEncoder], layout: Mapping) -> list[Me
 
 def media_walks(
     max_iters: int, encoders: Sequence[MediaEncoder] = (), text: bool = True, node: str = "LLM",
+    async_scheduling: bool = True,
 ) -> dict[str, GraphSection]:
     """``prefill_text`` (unless ``text`` is False), one media walk per subset
     of ``encoders``, and ``decode``, over the decoder ``node`` and the
     encoders. ``max_iters`` bounds the decode loop; it is a safety bound, not
-    the per-request budget."""
+    the per-request budget. ``async_scheduling`` False plans each of ``node``'s
+    steps after the last one's postprocess (`GraphNode.enable_async_scheduling`)."""
 
     def emit_first_token() -> GraphEdge:
         return GraphEdge(
@@ -545,7 +789,10 @@ def media_walks(
 
     walks: dict[str, GraphSection] = {}
     if text:
-        walks[PREFILL_TEXT] = GraphNode(name=node, input_names=["text_inputs"], outputs=[emit_first_token()])
+        walks[PREFILL_TEXT] = GraphNode(
+            name=node, input_names=["text_inputs"], outputs=[emit_first_token()],
+            enable_async_scheduling=async_scheduling,
+        )
     for mask in range(1, 1 << len(encoders)):
         present = [e for i, e in enumerate(encoders) if mask >> i & 1]
         nodes = [
@@ -561,6 +808,7 @@ def media_walks(
                 name=node,
                 input_names=["text_inputs", *(e.output for e in present)],
                 outputs=[emit_first_token()],
+                enable_async_scheduling=async_scheduling,
             ),
         ])
     walks["decode"] = Loop(
@@ -572,6 +820,7 @@ def media_walks(
                 GraphEdge(next_node=node, name="text_inputs"),
                 GraphEdge(next_node=EMIT_TO_CLIENT, name="text_inputs", output_modality="text"),
             ],
+            enable_async_scheduling=async_scheduling,
         ),
         max_iters=max_iters,
         outputs=[],

@@ -622,7 +622,8 @@ def test_a_shard_that_never_splits_plans_every_step_copied():
         shard = spec.resource_class.build(spec, EngineResourceInfo(device=torch.device("cpu"), joint_comm_group=joint))
         assert (spec.splits, shard.can_split, _split(shard, [("r0", "main", 10)]) is not None) == (splits,) * 3
         ragged = RaggedAttnManager.build(by_key["ragged"], EngineResourceInfo(
-            device=torch.device("cpu"), joint_comm_group=joint, dependencies={"shard": spec}, replicated_over_sp=True,
+            device=torch.device("cpu"), joint_comm_group=joint, compute_dtype=torch.bfloat16,
+            dependencies={"shard": spec}, replicated_over_sp=True,
         ))
         assert ragged._kwargs["num_qo_heads"] == (1 if splits else 2)
 
@@ -1106,7 +1107,7 @@ def _wan_step(rank, world, grid):
             spec.config.dtype, spec.config.workspace_mb = torch.float32, 1
     group = _group(rank, world)
     info = EngineResourceInfo(
-        device=torch.device("cpu"), kv_dtype=torch.float32,
+        device=torch.device("cpu"), compute_dtype=torch.float32,
         joint_comm_group=JointGroups(tp_group=CommGroup.trivial(), sp_group=group, instance=group),
     )
     res = {

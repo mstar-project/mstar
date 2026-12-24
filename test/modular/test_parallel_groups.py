@@ -130,21 +130,46 @@ def test_remote_replicas_with_different_parallel_shapes_are_rejected():
     assert not groups.all_have_compatible_parallel_shape({"llm", "llm_cfg"})
 
 
-def test_global_instance_groups_determine_remote_transfer_need():
+def test_global_routing_units_determine_remote_transfer_need():
     groups = _groups()
-    groups.node_to_instance_groups = {
-        "llm": frozenset({(0, 1)}),
-        "llm_cfg": frozenset({(2, 3)}),
+    groups.node_to_routing_units = {
+        "llm": frozenset({((0, 1),)}),
+        "llm_cfg": frozenset({((2, 3),)}),
     }
 
     assert groups.resource_needs_remote_transfer(
         {"llm", "llm_cfg"}, {"llm"}
     )
 
-    groups.node_to_instance_groups["llm_cfg"] = frozenset({(0, 1)})
+    groups.node_to_routing_units["llm_cfg"] = frozenset({((0, 1),)})
     assert not groups.resource_needs_remote_transfer(
         {"llm", "llm_cfg"}, {"llm", "llm_cfg"}
     )
+
+
+def _llm(ranks: list[int], walks: list[str]) -> WorkerGraph:
+    return WorkerGraph(
+        section=SimpleNamespace(get_nodes=lambda: {"llm": None}),
+        graph_walks=set(walks), ranks=ranks, tp_size=8,
+    )
+
+
+@pytest.mark.parametrize(("worker_graphs", "remote"), [
+    ([_llm(list(range(8)), ["prefill", "decode"])], False),
+    # two replicas: the conductor runs a request's every walk on one (`ReplicaRouter.pick`)
+    ([_llm(list(range(16)), ["prefill", "decode"])], False),
+    # prefill and decode placed apart: a request's decode reads what its prefill wrote on other ranks
+    ([_llm(list(range(8)), ["prefill"]), _llm(list(range(8, 16)), ["decode"])], True),
+    ([_llm(list(range(16)), ["prefill"]), _llm(list(range(16, 32)), ["decode"])], True),
+], ids=["one_instance", "dp", "pd", "dp_pd"])
+def test_a_resource_is_remote_only_where_one_request_can_touch_it_on_two_instances(worker_graphs, remote):
+    """Every reader of the answer (the aux-plane and windowed-pool refusals, prefix_cache_tp, resident
+    planning, the IPC transfer engine) asks whether a request's walks can read this pool from another
+    instance. Replicas each serve whole requests, so they never do; walks placed apart do."""
+    ranks = sorted({rank for wg in worker_graphs for rank in wg.ranks})
+    config = GlobalParallelConfig(dict(enumerate(worker_graphs)), [f"worker_{rank}" for rank in ranks])
+    for rank in ranks:
+        assert config.per_worker_config[f"worker_{rank}"].resource_needs_remote_transfer({"llm"}, {"llm"}) is remote
 
 
 def test_global_config_exposes_remote_replica_shapes_to_every_worker():
@@ -248,7 +273,7 @@ def test_init_dist_uses_mixed_groups_only_on_xpu(
     # a one-axis instance shares its axis's gloo group; a wider one gets its own
     pair, block = _tp([0, 1]), _tp([0, 1, 2, 3])
     groups.node_to_instance_comm.update(llm_cfg=pair, llm=block)
-    groups.node_to_instance_groups.update(llm_cfg=frozenset({(0, 1)}), llm=frozenset({(0, 1, 2, 3)}))
+    groups.node_to_routing_units.update(llm_cfg=frozenset({((0, 1),)}), llm=frozenset({((0, 1, 2, 3),)}))
     calls = []
     handles = {}
     devices = []

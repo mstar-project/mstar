@@ -135,7 +135,53 @@ def check_worker_graphs(
         *_worker_parallelism(worker_graphs, specs or ()),
         *_sequence_parallel(worker_graphs, specs, moe_parallel or {}),
         *_paged_kv_on_cfg_ranks(worker_graphs, specs or ()),
+        *(instance_state_placement_problems(model, worker_graphs) if specs is not None else ()),
     ]
+
+
+def _same_instance(wgs: list[WorkerGraph]) -> bool:
+    """Whether every worker graph runs on one instance (`_on_same_workers` if routing units exist, else equal ranks)."""
+    if all(hasattr(wg, "routing_unit") for wg in wgs):
+        return _on_same_workers(wgs)
+    return len({tuple(wg.ranks) for wg in wgs}) == 1
+
+
+def instance_state_placement_problems(model: Model, worker_graphs: Sequence[WorkerGraph]) -> list[str]:
+    """Instance-local state (rewound verifying pools and ``Value``s) whose node's walks run on more than one instance.
+
+    A rewound pool publishes a verify row's length as the step wrote it until the next admit takes back what the row
+    didn't keep, and a ``Value`` lives in the engine of the instance whose step wrote it (nothing carries it between
+    instances). Every walk of every node touching either state must run on the same instance.
+    """
+    from mstar.engine.state.adapters import rewinds
+    from mstar.engine.state.contract import Array, is_value
+
+    by_nodes: dict[frozenset[str], list[str]] = {}
+    for array in model.declare_state():
+        if not isinstance(array, Array):
+            continue
+        reasons = by_nodes.setdefault(frozenset(array.nodes), [])
+        if rewinds(array):
+            reasons.append(f"Array {array.name!r} (verify_span={array.verify_span}, rewound pool)")
+        if is_value(array):
+            reasons.append(f"Value {array.name!r} (lives on one instance)")
+    problems = []
+    for nodes, reasons in sorted(by_nodes.items(), key=lambda item: sorted(item[0])):
+        if not reasons:
+            continue
+        wgs = [wg for wg in worker_graphs if nodes & wg.section.get_nodes().keys()]
+        if len(wgs) > 1 and not _same_instance(wgs):
+            by_ranks: dict[tuple[int, ...], set[str]] = {}
+            for wg in wgs:
+                by_ranks.setdefault(tuple(wg.ranks), set()).update(wg.graph_walks)
+            placed = "; ".join(
+                f"walks {sorted(walks)} on ranks {list(ranks)}" for ranks, walks in sorted(by_ranks.items())
+            )
+            problems.append(
+                f"instance-local state [{', '.join(reasons)}] on nodes {sorted(nodes)} cannot split across instances "
+                f"({placed}); place every walk of {sorted(nodes)} on the same ranks."
+            )
+    return problems
 
 
 def _chunked_streams(
@@ -313,9 +359,8 @@ def _input_limits(walk_to_wgs: Mapping[str, list[WorkerGraph]]) -> Iterator[str]
 
 def _on_same_workers(wgs: list[WorkerGraph]) -> bool:
     """Whether every request runs all of these worker graphs on the same
-    workers: the conductor picks one replica for every node_group on the same
-    lockstep instances (``ReplicaRouter``), so they share those instances."""
-    return len({tuple(map(tuple, wg.replica_ranks)) for wg in wgs}) == 1
+    workers: one routing unit (``WorkerGraph.routing_unit``)."""
+    return len({wg.routing_unit for wg in wgs}) == 1
 
 
 def _stream_driven_walks(model: Model, walk_to_wgs: Mapping[str, list[WorkerGraph]]) -> Iterator[str]:

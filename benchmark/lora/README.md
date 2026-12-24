@@ -134,7 +134,7 @@ What to read:
 Any `failed` request in a `load_c*.json` invalidates that run.
 
 A step none of whose rows names an adapter replays a capture with no LoRA kernel in it
-(a lean capture, see "Lean captures" in `docs/adding_models.rst`). Measured before
+(a lean capture, see `docs/mintlify/contributing/state-contract.mdx#lean-captures`). Measured before
 main had resident decode planning (#1127), on an H200 with
 `compare_engines` (3 rounds, per-arm `e_off`), Qwen3.5-9B base-model traffic (GPU-bound)
 kept 96.2/96.2/97.2% of its LoRA-off throughput at c=1/32/64 without that capture and
@@ -189,8 +189,9 @@ keys stay as they were) is `test/modular/test_lora_prefix_keys.py`.
 
 On one server, one long prompt is sent greedily, one request at a time: first with
 `prefix_cache: false` once per namespace as the reference, then cached in the order
-base, a, b, a, base, b. The `KV ... <id>/<label> matched N of its M pages` log line
-gives each cached request's hit. Pass, with exit code 0, when:
+base, a, b, a, base, b. The `KV ... <id>/<label> matched N of its M pages` log line,
+at DEBUG on `mstar.requests`, which the run turns on with `MSTAR_LOG_REQUESTS=1`, gives
+each cached request's hit. Pass, with exit code 0, when:
 
 * the first request in each namespace matched 0 pages (no namespace was served another
   one's KV),
@@ -202,7 +203,7 @@ Results go to `prefix_cache.json` and `server.log` under `--out`.
 The CPU tests behind it are in `test/modular/test_lora_prefix_keys.py` (a real
 `KVManager` fed the preprocess worker's kwargs as the conductor hands them over) and
 the Orpheus test above. Above one rank the prefix cache is off unless
-`prefix_cache_tp: true` is set (`docs/serving.rst`), which this phase does not cover.
+`prefix_cache_tp: true` is set (`docs/mintlify/serving.mdx#resources`), which this phase does not cover.
 
 ## 6. Loading and unloading adapters at runtime, under base traffic (about 15 minutes)
 
@@ -374,13 +375,9 @@ Run it on an otherwise idle GPU: concurrent work on it moves these numbers by up
 
 ## Behaviour changes for non-LoRA deployments
 
-The LoRA stack changes three things a deployment without a `resources: lora:` block can
+The LoRA stack changes two things a deployment without a `resources: lora:` block can
 see. Each is deliberate:
 
-* **`autocast_dtype` is parsed.** A string in the serving config (`float16`,
-  `torch.bfloat16`) becomes the `torch.dtype` it names before any node is built; a value
-  that names no dtype fails at startup instead of reaching the engine as a string.
-  `autocast_dtype: null` is passed through as None, as before.
 * **The conductor validates requests against the deployment's specs.** It resolves
   resource specs as the workers do (`serving_resources`: the model's declaration with the
   YAML's `resources:` overrides applied), where it used to validate against the model's

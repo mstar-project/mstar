@@ -1,0 +1,98 @@
+---
+title: "Phi-4-multimodal"
+description: "Transcribe and summarize a recording or ask a question about a picture."
+---
+
+import { RecipeSummary } from "/snippets/recipe-summary.jsx";
+import { DeployCommand } from "/snippets/deploy-command.jsx";
+import { modelCards } from "/snippets/model-cards-data.jsx";
+import { ModelGraphFigure } from "/snippets/fig-model-graph.jsx";
+
+<RecipeSummary models={modelCards} page="/models/phi4mm" />
+
+Phi-4-multimodal-instruct reads text, audio or still images and returns text. Use it when the question needs both recognition and an answer, such as a summary of a recording.
+
+<ModelGraphFigure
+  nodes={[
+    { name: "vision_encoder", role: "enc", walks: [{ name: "prefill_vision" }, { name: "prefill_vision_audio" }] },
+    { name: "audio_encoder", role: "enc", walks: [{ name: "prefill_audio" }, { name: "prefill_vision_audio" }] },
+    { name: "LLM", role: "llm", keeps: ["KV pages", "sampler"],
+      walks: [{ name: "prefill_text" }, { name: "prefill_vision" }, { name: "prefill_audio" }, { name: "prefill_vision_audio" },
+        { name: "decode", loop: "once per token", out: "text" }] },
+  ]}
+  edges={[
+    { from: "vision_encoder", to: "LLM" },
+    { from: "audio_encoder", to: "LLM" },
+  ]}
+/>
+
+## Deploy {#serve}
+
+The checkpoint includes vision and speech adapters, selected automatically for the input modality.
+
+<a id="run-phi4mm"></a>
+<a id="configs"></a>
+
+<DeployCommand extra="all" request="describe-image" checkpoints={[
+  {"key": "phi4mm", "label": "Phi-4-multimodal-instruct", "anchor": "run-phi4mm", "weights": "https://huggingface.co/microsoft/Phi-4-multimodal-instruct",
+   "configs": [{"file": "phi4mm.yaml", "gpus": 1, "name": "Default", "use": "The only shipped config. The LLM and both encoders run on one GPU, with a 131072-token context.", "tested": "H200, Nov 2026"}]}
+]} />
+
+## Send a request {#request}
+
+### Ask about an image {#describe-image}
+
+Supply a photograph as `scene.png` and read the model’s description.
+
+**Python SDK**
+
+```python
+from mstar import MStarClient
+
+client = MStarClient("http://localhost:8000")
+print(client.generate(
+    text='Describe this image.',
+    images='scene.png',
+    input_modalities=('image', 'text'),
+    output_modalities=('text',),
+).text)
+```
+
+**curl**
+
+```bash
+curl -fsS http://localhost:8000/generate \
+  --form-string 'text=Describe this image.' \
+  -F files=@scene.png \
+  --form-string input_modalities=image,text \
+  --form-string output_modalities=text \
+  --form-string streaming=false \
+  | python3 -c '
+import base64, json, sys
+
+outputs = json.load(sys.stdin)["outputs"]
+text = b"".join(base64.b64decode(chunk["data"]) for chunk in outputs["text"])
+print(text.decode())
+'
+```
+
+## Settings and defaults {#options}
+
+The checkpoint ships a vision LoRA and a speech LoRA, and the model picks one per request from its media: vision for any prompt with an image, speech for audio alone, the base model for text. The config serves them from the engine's LoRA pool:
+
+```yaml
+resources:
+  lora:
+    max_slots: 2
+    max_rank: 320
+```
+
+The vision adapter has rank 256 and the speech adapter rank 320, so `max_rank` stays at 320 or more. A text-only prompt runs on the base model, or on a LoRA adapter of your own that the request names. To serve your own adapters, raise `max_slots` so the pool holds them beside the two built-in ones ([LoRA](/models/lora)).
+
+Request knobs are the sampler's: `temperature`, `top_p`, `top_k`, `repetition_penalty`, `penalize_prompt` and `max_output_tokens`. The checkpoint sets no `min_p`, so one above 0 is refused.
+
+## Limits {#limits}
+
+- Video input is refused.
+- Audio below 8 kHz is refused. Audio between 8 and 16 kHz runs through the 8 kHz front end, and higher rates are resampled to 16 kHz.
+- LongRoPE picks its table from the prompt's length: a prompt past 4096 tokens runs on the long table throughout. Unlike the reference, a request whose output crosses 4096 tokens stays on the table it started on.

@@ -4,12 +4,11 @@
 (``prefill_text``, the ``mixed`` combined walk, ``decode``, and one media
 walk per subset of the model's `MediaEncoder` s, which prefills a whole
 multimodal prompt as one row). It owns the engine contract: the capture
-configs, device loop-back of the sampled token, the step declaration around
-the sampler and the position resource, the forward through the sampler, and
+configs, device loop-back of the sampled token, the step declaration over
+the array and the sampler, the forward through the sampler, and
 the stop: a `TokenStop` over its prefill and decode walks (a stop id; a
 stop, or a one-token budget, on the step the walk plan marks `FINAL_PREFILL`
-ends the partition, and the model's loop cap is the decode budget). A model subclasses it with its resource steps
-and its attention key, and an MRoPE model adds its own positions.
+ends the partition, and the model's loop cap is the decode budget). An MRoPE model adds its own positions.
 
 A media walk's row is the whole prompt's ids, each attachment expanded to
 one pad per token at intake (`expand_media_pads`). Its encoders' outputs
@@ -44,8 +43,8 @@ The decoder module (``self.model``, e.g. ``Qwen3DenseLM``) provides:
 
 and ``config`` has ``hidden_size`` and ``stop_token_ids`` (and the model's
 ``max_position_embeddings`` bounds the decode loop, see `media_walks`).
-The node's sampler is declared under ``mstar.model.keys``' ``SAMPLER`` key and
-its positions under ``POS_KEY`` (``ROPE`` by default).
+The node steps the array under ``mstar.model.keys``' ``KV_CACHE`` key and the
+sampler under its ``SAMPLER`` key through their handles.
 """
 
 import functools
@@ -65,12 +64,31 @@ from mstar.engine.accelerator_graph_config import (
     PackedAcceleratorGraphConfig,
     decode_rows_then_prompt,
 )
-from mstar.engine.resources.position.config import PositionStep
-from mstar.engine.resources.sampler.config import SamplerStep
-from mstar.engine.resources.step import ResourceStep, Segment, SubmoduleStep
+from mstar.engine.state import (
+    ArrayStep,
+    SampleStep,
+    Segment,
+    SubmoduleStep,
+    at_last_token,
+    last_sampled,
+    position,
+    sample,
+    settle,
+    verify,
+)
+from mstar.engine.verify_cut import VERIFY_ACCEPTED, VERIFY_TOKENS
 from mstar.model.components.token_step import TokenStepNode
-from mstar.model.keys import MIXED, PREFILL_TEXT, ROPE, SAMPLER
-from mstar.model.multimodal import MEDIA_LAYOUT, MediaEncoder, media_rows, media_walk_names, splice_media
+from mstar.model.keys import KV_CACHE, MIXED, PREFILL_TEXT, SAMPLER
+from mstar.model.multimodal import (
+    MEDIA_EMBEDS,
+    MEDIA_LAYOUT,
+    MEDIA_MASK,
+    MediaEncoder,
+    media_walk_names,
+    pack_media,
+    prompt_media,
+    splice_media,
+)
 from mstar.model.submodule_base import (
     ARNodeInputs,
     ARNodeSubmodule,
@@ -79,17 +97,33 @@ from mstar.model.submodule_base import (
     InputSeqLenInfo,
     ModelInputsFromEngine,
     TokenStop,
+    splice_loopback_ids,
 )
 from mstar.utils.h2d import to_device_nonblocking
 from mstar.utils.profiler import PHASE_PERIOD, PhaseLaps, phase_record
 
-# A media row's encoder rows in prompt order, and its tokens' mask of where
-# they go (`SampledTokenDecoder._media_inputs`)
-MEDIA_EMBEDS = "media_embeds"
-MEDIA_MASK = "media_mask"
-
 
 class SampledTokenDecoder(TokenStepNode, ARNodeSubmodule):
+    """Given a ``drafter`` (speculative decoding), every decode step verifies drafts: each row runs its last token and
+    the drafter's ``k`` drafts, ``k + 1`` entries of the array, and keeps ``accepted + 1`` of them (`_verify`). The
+    model declares the array's ``verify_span`` of ``k + 1`` and ``Sampler(verify=k)``. A decode row reads its token
+    routed, the last of the run the engine's token cut emitted (`TokenStop.verify_walk`), and no step mixes a prompt
+    into decode. ``asynchronous`` instead reads it off the sampler's slot master, where the verify put it, so the
+    engine can plan a step while the one before it runs; the run is still routed, for the cut. With ``fallback`` too,
+    the engine plans each step once the last one is cut where it can't plan ahead, instead of refusing to start; the
+    rows still read their anchors on the device. The drafter is a module with:
+
+    - ``k``, the drafts a step, and ``taps``, the decoder layers whose entering streams it reads;
+    - ``carries``, the names of the arrays it carries between steps beside its layers' entries in ``KV_CACHE`` (a
+      `Value`), which every step of the node lists and writes;
+    - ``propose(anchor [n]) -> drafts [n, k]``, run first in a verify step, whose adds are scratch;
+    - ``prompted(taps [tokens, ...], input_ids [tokens], sampled [rows])``, run last in a prompt step, once it sampled
+      each row's first token, which keeps its entries of the step's rows;
+    - ``verified(taps [n * (k + 1), ...], tokens [n, k + 1], accepted [n])``, run last in a verify step, after its
+      settle, which keeps its entries of the blocks.
+    """
+
+    KV_CACHE = KV_CACHE
     SAMPLER = SAMPLER
     # the text-only prompt's walk; a model whose own graph names it otherwise
     # sets this
@@ -132,10 +166,6 @@ class SampledTokenDecoder(TokenStepNode, ARNodeSubmodule):
     # before prepare, so a token budget can cut them (`split_inputs`).
     CHUNKS_MEDIA: bool = False
 
-    # The attention resource whose plan picks each prefill row's last token.
-    ATTN_KEY: str
-    # The position resource the step advances (a layer's ``pos_key``)
-    POS_KEY: str = ROPE
     # False: only decode is captured, and every prefill (text, media, mixed)
     # runs eagerly, for a model whose prefill captures are unmeasured
     CAPTURE_PREFILL = True
@@ -144,6 +174,10 @@ class SampledTokenDecoder(TokenStepNode, ARNodeSubmodule):
     _encoders: tuple[MediaEncoder, ...] = ()
     _media_walks: frozenset[str] = frozenset()
     _text_prompts = True
+    # the drafts a decode row verifies: the drafter's k, 0 on a node without one
+    _drafts: int = 0
+    # whether a verify row reads its token off the sampler's slot master instead of the routed run
+    _asynchronous: bool = False
 
     def __init__(
         self,
@@ -151,6 +185,9 @@ class SampledTokenDecoder(TokenStepNode, ARNodeSubmodule):
         config: Any,
         encoders: Sequence[MediaEncoder] = (),
         text_prompts: bool = True,
+        drafter: torch.nn.Module | None = None,
+        asynchronous: bool = False,
+        fallback: bool = False,
     ):
         """``encoders`` are the model's media encoders, as its walks declare
         them; a text-only node passes none. ``text_prompts`` is the model's
@@ -173,12 +210,25 @@ class SampledTokenDecoder(TokenStepNode, ARNodeSubmodule):
             # calling check_stop (measured on Qwen3.5; see TokenStop.runtime_check)
             runtime_check=True,
         )
+        self.drafter = drafter
+        if drafter is not None:
+            if encoders:
+                raise ValueError(f"{type(self).__name__}: a drafter verifies on a text-only node, and this one has "
+                                 f"encoders {[e.node for e in encoders]}")
+            self._drafts = drafter.k
+            self._asynchronous = asynchronous
+            self.verify_ahead_optional = asynchronous and fallback
+            # a verify row emits a run, which the engine's token cut ends; the runtime's check reads one token
+            self.token_stop = replace(self.token_stop, runtime_check=False, verify_walk=self.DECODE_WALK)
+        elif asynchronous:
+            raise ValueError(f"{type(self).__name__}: asynchronous verify needs a drafter")
 
     @functools.cached_property
     def device_loopback(self) -> DeviceLoopback | None:
         """The decode walk reads its input ids off the sampler's slot masters;
-        a model that reads them off the routed token sets this None."""
-        return self._decode_loopback()
+        a model that reads them off the routed token sets this None, and so
+        does a synchronous verify row, whose token is the last of its routed run."""
+        return None if self._drafts and not self._asynchronous else self._decode_loopback()
 
     def _decode_loopback(self) -> DeviceLoopback:
         return DeviceLoopback(
@@ -187,10 +237,13 @@ class SampledTokenDecoder(TokenStepNode, ARNodeSubmodule):
 
     def enable_repeats(self, walks: Collection[str]) -> None:
         """Decode reads its token off the sampler and its rows' positions off the
-        position resource (`preprocess`), so a walk asked to repeat may run on
+        array (`preprocess`), so a walk asked to repeat may run on
         resident tables and loop its token back, even where the node's own path
-        doesn't: Canary keeps main's routed token, a measured choice of its own,
-        unless a deployment asks."""
+        doesn't: Canary-Qwen keeps the routed token, a measured choice of its
+        own, unless a deployment asks."""
+        if self._drafts and self.DECODE_WALK in walks:
+            raise ValueError(f"{type(self).__name__} verifies drafts on {self.DECODE_WALK!r}, whose steps a repeat "
+                             "can't run: drop it from step_repeats")
         super().enable_repeats(walks)
         if self.DECODE_WALK in self._repeat_walks and self.device_loopback is None:
             self.device_loopback = self._decode_loopback()
@@ -199,15 +252,27 @@ class SampledTokenDecoder(TokenStepNode, ARNodeSubmodule):
         # decode alone: the walk ``enable_repeats`` vouches for
         return self._repeat_walks & {self.DECODE_WALK}
 
+    def device_loopback_signals(self, graph_walk: str) -> frozenset[str]:
+        # a verify step routes its run, which the engine's token cut ends, and only its next token stays on the device
+        if self._drafts and graph_walk == self.DECODE_WALK:
+            return frozenset()
+        return super().device_loopback_signals(graph_walk)
+
+    def inline_signals(self, graph_walk: str) -> dict[str, str]:
+        if self._drafts and graph_walk == self.DECODE_WALK:
+            return {}
+        return super().inline_signals(graph_walk)
+
+    def uniform_row_inputs(self, graph_walk: str, has_loopback: bool = False) -> ARNodeInputs | None:
+        if self._drafts and graph_walk == self.DECODE_WALK:
+            # a verify row's block, its anchor read in `preprocess`
+            return ARNodeInputs(input_seq_len=self._drafts + 1) if has_loopback and self.reads_loopback(
+                graph_walk) else None
+        return super().uniform_row_inputs(graph_walk, has_loopback)
+
     # ------------------------------------------------------------------
     # What a model declares
     # ------------------------------------------------------------------
-
-    def layer_steps(self) -> dict[str, ResourceStep]:
-        """This step's work on the layers' resources (KV, attention, recurrent
-        state, ...), in declaration order; the sampler and position steps are
-        added around it."""
-        raise NotImplementedError
 
     def prompt_positions(
         self, start: int, layout: dict, num_tokens: int,
@@ -218,40 +283,37 @@ class SampledTokenDecoder(TokenStepNode, ARNodeSubmodule):
         walk's ``MEDIA_LAYOUT`` (each run's offset, tokens and grid). Built on
         the host, from the layout alone: the scaffold moves them to the device,
         and a chunked row's cut rebuilds them (`split_inputs`). The default,
-        ``(None, None)``, leaves the position resource to place every token."""
+        ``(None, None)``, leaves the array to place every token."""
         return None, None
+
+    def bind_state(self, handles: Mapping[str, Any]) -> None:
+        self.kv = handles[self.KV_CACHE]
+        self.sampler = handles[self.SAMPLER]
 
     def node_step(
         self, segments: list[Segment], prefill_tokens: Mapping[int, torch.Tensor], advance: tuple[int, ...] | None,
     ) -> SubmoduleStep:
-        """`layer_steps` over ``segments``, with the sampler's step and the position resource's step around it."""
-        return SubmoduleStep(
-            segments=segments,
-            steps={
-                **self.layer_steps(),
-                SAMPLER: SamplerStep(
-                    apply_penalty=True,
-                    prefill_tracked_tokens=prefill_tokens,
-                ),
-                self.POS_KEY: PositionStep(advance=advance),
-            },
-        )
+        # a node that verifies declares no repetition penalty, so counts no prompt
+        sampled = SampleStep(apply_penalty=False) if self._drafts else SampleStep(prompt_tokens=prefill_tokens)
+        return SubmoduleStep(segments=segments, state={
+            self.KV_CACHE: ArrayStep(advance=advance), self.SAMPLER: sampled, **self._drafter_state(),
+        })
+
+    def _drafter_state(self) -> dict[str, ArrayStep]:
+        """The steps of the arrays the drafter carries, which every step of a drafting node writes."""
+        return {name: ArrayStep() for name in self.drafter.carries} if self._drafts else {}
 
     def next_position(self, rid_handle: int) -> int:
-        """The position resource's counter for the request at worker handle ``rid_handle``."""
-        return self.node_resources[self.POS_KEY].position(rid=rid_handle, label="main")
+        return position(self.kv, rid_handle, "main")
 
     def loopback_tokens(self, engine_inputs: ModelInputsFromEngine) -> torch.Tensor:
-        """Each row's last sampled token, read off the sampler resource's slots."""
-        return engine_inputs.resources[SAMPLER].loopback_tokens(engine_inputs.request_ids)
+        return last_sampled(self.sampler)
 
     def last_token_hidden(self, engine_inputs: ModelInputsFromEngine, hidden: torch.Tensor) -> torch.Tensor:
-        """``hidden`` at each row's last token, picked by the plan of the attention resource under ``ATTN_KEY``."""
-        return engine_inputs.resources[self.ATTN_KEY].select_last_hidden(hidden)
+        return at_last_token(self.kv, hidden)
 
     def sample_tokens(self, engine_inputs: ModelInputsFromEngine, logits: torch.Tensor) -> torch.Tensor:
-        """One token per row of ``logits``, drawn by the sampler resource."""
-        return engine_inputs.resources[SAMPLER].sample(engine_inputs.request_ids, logits=logits)
+        return sample(self.sampler, logits)
 
     def decoder_kwargs(
         self, graph_walk: str, engine_inputs: ModelInputsFromEngine,
@@ -268,7 +330,8 @@ class SampledTokenDecoder(TokenStepNode, ARNodeSubmodule):
     def get_accelerator_graph_configs(
         self, device: torch.device, tp_world_size: int = 1,
     ) -> list[AcceleratorGraphConfig]:
-        """Decode, text prefill, mixed and vision prefill all capture."""
+        """Decode, text prefill, mixed and vision prefill all capture. On a node that verifies, no mixed step is
+        captured (`_decode_capture_row` for its decode capture)."""
         def ids(n: int) -> ARNodeInputs:
             return ARNodeInputs(
                 input_ids=torch.zeros(n, dtype=torch.long, device=device), input_seq_len=n,
@@ -295,7 +358,7 @@ class SampledTokenDecoder(TokenStepNode, ARNodeSubmodule):
         configs: list[AcceleratorGraphConfig] = [
             BatchedAcceleratorGraphConfig(
                 capture_graph_walk=self.DECODE_WALK,
-                single_request_inputs=ids(1),
+                single_request_inputs=self._decode_capture_row(device),
                 capture_batch_sizes=self.DECODE_CAPTURE_BATCH_SIZES,
                 compile_mode=self.capture_compile_mode(self.DECODE_WALK),
             ),
@@ -333,7 +396,16 @@ class SampledTokenDecoder(TokenStepNode, ARNodeSubmodule):
                 # the media buffer is [tokens, hidden], and hidden can equal a bucket
                 input_seq_dims={MEDIA_EMBEDS: 0, MEDIA_MASK: 0},
             ))
+        if self._drafts:
+            return [config for config in configs if config.capture_graph_walk != MIXED]
         return configs
+
+    def _decode_capture_row(self, device: torch.device) -> ARNodeInputs:
+        """The decode capture's row: one token, and a verify row's drafts after it, whose propose, target, verify and
+        observe replay as one graph."""
+        return ARNodeInputs(
+            input_ids=torch.zeros(1, dtype=torch.long, device=device), input_seq_len=self._drafts + 1,
+        )
 
     def capture_compile_mode(self, graph_walk: str) -> str | None:
         """The torch.compile mode of the capture ``graph_walk`` names; None
@@ -360,50 +432,17 @@ class SampledTokenDecoder(TokenStepNode, ARNodeSubmodule):
         self, fwd_info: CurrentForwardPassInfo, inputs: NameToTensorList,
     ) -> ARNodeInputs:
         """A whole multimodal prompt as one row: its ids, and its encoders'
-        rows in prompt order (``MEDIA_EMBEDS``) with the mask of the tokens
-        they replace (``MEDIA_MASK``), both laid out from the row's
-        ``MEDIA_LAYOUT``: slices of the encoders' outputs at host offsets, so
-        no device sync.
-
-        Each medium's row count, none when its output is missing, is checked
-        against the tokens its runs take, on host values only; a mismatch
-        fails this request (a captured replay would otherwise splice in the
-        previous step's rows). A model placing its own positions
-        (`prompt_positions`) hands them over as ``custom_pos_ids``, and its
-        counter advance as the row's ``resource_step_info``; `declare_step`
-        passes that to the position resource, whose default (the token
-        count) would misplace everything after the first image.
+        rows with the mask of the tokens they replace (`prompt_media`, which
+        checks each medium's row count and fails this request on a mismatch).
+        A model placing its own positions (`prompt_positions`) hands them over
+        as ``custom_pos_ids``, and its counter advance as the row's
+        ``resource_step_info``; `declare_step` passes that to the array as the
+        row's advance, whose default (the token count) would misplace everything
+        after the first image.
         """
         ids = inputs["text_inputs"][0]
         layout = fwd_info.step_metadata.get(MEDIA_LAYOUT) or {}
-        mask, runs = media_rows(layout, ids.shape[0])
-        unknown = {r.output for r in runs} - {e.output for e in self._encoders}
-        if unknown:
-            raise ValueError(f"the prompt's media layout names {sorted(unknown)}, which no encoder of this node sends")
-        outputs: dict[str, torch.Tensor] = {}
-        for e in self._encoders:
-            pads = sum(r.tokens for r in runs if r.output == e.output)
-            rows = inputs[e.output][0] if inputs.get(e.output) else None
-            found = 0 if rows is None else rows.shape[0]
-            if found != pads:
-                raise ValueError(f"{e.output} has {found} rows for the prompt's {pads} pads")
-            if found:
-                outputs[e.output] = rows
-        if len(outputs) == 1:
-            # one encoder's runs read its output whole, in order
-            (embeds,) = outputs.values()
-        else:
-            # each run takes the next rows of its encoder's output, in prompt
-            # order; a run of no tokens takes none (its encoder may send none)
-            cursor = dict.fromkeys(outputs, 0)
-            pieces = []
-            for r in runs:
-                if r.tokens:
-                    at = cursor[r.output]
-                    pieces.append(outputs[r.output][at:at + r.tokens])
-                    cursor[r.output] += r.tokens
-            embeds = torch.cat(pieces) if pieces else None
-        media = {} if embeds is None else {MEDIA_EMBEDS: embeds, MEDIA_MASK: mask}
+        media = prompt_media(layout, ids.shape[0], inputs, [e.output for e in self._encoders])
         # the stream's counter is keyed by the worker's handle (AGENTS.md invariant 14)
         start = self.next_position(fwd_info.rid_handle)
         pos_ids, advance = self.prompt_positions(start, layout, ids.shape[0])
@@ -425,6 +464,11 @@ class SampledTokenDecoder(TokenStepNode, ARNodeSubmodule):
         has_loopback: bool = False,
         **kwargs: Any,
     ) -> ARNodeInputs:
+        if self._drafts and graph_walk == self.DECODE_WALK:
+            if has_loopback and self.reads_loopback(graph_walk):
+                return ARNodeInputs(input_seq_len=self._drafts + 1)
+            # the anchor is the last token the row emitted: its prompt's sample, or its last run's
+            return ARNodeInputs(input_seq_len=self._drafts + 1, input_ids=inputs["text_inputs"][0].reshape(-1)[-1:])
         if graph_walk in self._media_walks:
             return self._media_inputs(fwd_info, inputs)
         if (row := self.uniform_row_inputs(graph_walk, has_loopback)) is not None:
@@ -439,7 +483,7 @@ class SampledTokenDecoder(TokenStepNode, ARNodeSubmodule):
         inputs: NameToTensorList, **kwargs,
     ) -> InputSeqLenInfo | None:
         if graph_walk == self.DECODE_WALK:
-            return InputSeqLenInfo(1)
+            return InputSeqLenInfo(self._drafts + 1)
         # a media row's ids hold a pad per media token, so they measure it; it
         # is left unmeasured, and admitted whole, unless the model chunks it
         media = self.CHUNKS_MEDIA and graph_walk in self._media_walks
@@ -490,7 +534,7 @@ class SampledTokenDecoder(TokenStepNode, ARNodeSubmodule):
         self, graph_walk: str, fwd_info: CurrentForwardPassInfo, prev_seq_len: int,
     ) -> int | None:
         if graph_walk == self.DECODE_WALK:
-            return 1
+            return self._drafts + 1
         return super().speculative_input_seq_len(graph_walk, fwd_info, prev_seq_len)
 
     @staticmethod
@@ -498,34 +542,6 @@ class SampledTokenDecoder(TokenStepNode, ARNodeSubmodule):
         """Whether the step's ids come off the sampler: a row without ids is a
         loop-back decode row."""
         return any(inp.input_ids is None for inp in inputs)
-
-    @staticmethod
-    def _splice_row_ids(
-        ids: torch.Tensor, inputs: list[ARNodeInputs], decode: bool,
-    ) -> torch.Tensor:
-        """``ids`` (one loop-back token per row) with each row that brought
-        its own ids taking them instead, in row order: a mixed step's prompt
-        rows, or a decode row whose last step ran elsewhere. Runs of loop-back
-        rows go in as one slice each, and the splice is device ops only: an
-        index built from a host list would be a synchronous copy behind the
-        step in flight. A decode step keeps the slot's padding rows past
-        ``inputs``, so its length stays the captured one."""
-        pieces: list[torch.Tensor] = []
-        run = None
-        for i, inp in enumerate(inputs):
-            if inp.input_ids is None or (decode and not inp.input_seq_len):
-                if run is None:
-                    run = i
-                continue
-            if run is not None:
-                pieces.append(ids[run:i])
-                run = None
-            pieces.append(inp.input_ids.to(ids.dtype))
-        if run is not None:
-            pieces.append(ids[run:len(inputs)])
-        if decode and ids.shape[0] > len(inputs):
-            pieces.append(ids[len(inputs):])
-        return torch.cat(pieces) if len(pieces) > 1 else pieces[0]
 
     def preprocess(
         self,
@@ -542,7 +558,7 @@ class SampledTokenDecoder(TokenStepNode, ARNodeSubmodule):
             laps.lap("tokens")
             decode = graph_walk == self.DECODE_WALK
             if not decode or any(inp.input_ids is not None and inp.input_seq_len for inp in inputs):
-                ids = self._splice_row_ids(ids, inputs, decode)
+                ids = splice_loopback_ids(ids, inputs, decode)
             laps.lap("splice")
             if PHASE_PERIOD:
                 phase_record("engine.preprocess.loopback", perf_counter() - t0)
@@ -556,34 +572,13 @@ class SampledTokenDecoder(TokenStepNode, ARNodeSubmodule):
         return out
 
     def _pack_media(self, out: dict, graph_walk: str, inputs: list[ARNodeInputs]) -> None:
-        """A media step's ``MEDIA_EMBEDS``, its rows' in row order as the
-        forward's cumulative mask count reads them, and its ``MEDIA_MASK``: one
-        host mask and one copy, a row without media (a decode or text row)
-        masking nothing. Every step of a walk a media capture replays brings
-        the mask, zeros when no row has media, so a replay never splices in
-        the rows a previous step left in the static buffer."""
+        """A media step's ``MEDIA_EMBEDS`` and ``MEDIA_MASK`` (`pack_media`).
+        Every step of a walk a media capture replays brings the mask, zeros
+        when no row has media, so a replay never splices in the rows a previous
+        step left in the static buffer."""
         if graph_walk not in self._media_walks and not (graph_walk == MIXED and self._mixes_media):
             return
-        rows: list[torch.Tensor] = []
-        masks: list[torch.Tensor] = []
-        plain = 0
-        for inp in inputs:
-            mask = inp.tensor_inputs.get(MEDIA_MASK)
-            if mask is None:
-                plain += inp.input_seq_len
-                continue
-            if plain:
-                masks.append(torch.zeros(plain, dtype=torch.bool))
-                plain = 0
-            masks.append(mask)
-            rows.append(inp.tensor_inputs[MEDIA_EMBEDS])
-        if plain or not masks:
-            masks.append(torch.zeros(plain, dtype=torch.bool))
-        if rows:
-            out[MEDIA_EMBEDS] = rows[0] if len(rows) == 1 else torch.cat(rows, dim=0)
-        out[MEDIA_MASK] = to_device_nonblocking(
-            masks[0] if len(masks) == 1 else torch.cat(masks), out["input_ids"].device,
-        )
+        out.update(pack_media(inputs, out["input_ids"].device))
 
     def declare_step(
         self,
@@ -593,6 +588,18 @@ class SampledTokenDecoder(TokenStepNode, ARNodeSubmodule):
         per_request_info: Mapping[int, CurrentForwardPassInfo] | None = None,
         **kwargs,
     ) -> SubmoduleStep:
+        if self._drafts and graph_walk == self.DECODE_WALK:
+            # each row's block is a verify block of the array, which `settle` cuts to what the row keeps
+            return SubmoduleStep(
+                segments=[
+                    Segment(request_id=rid, label="main", span=inp.input_seq_len)
+                    for rid, inp in zip(request_ids, inputs, strict=True)
+                ],
+                state={
+                    self.KV_CACHE: ArrayStep(verify=True), self.SAMPLER: SampleStep(apply_penalty=False),
+                    **self._drafter_state(),
+                },
+            )
         # A prompt's ids, media pads and sentinels included, feed the
         # repetition penalty, as in transformers and vLLM. A mixed step's
         # decode rows track their token through the sampler as usual.
@@ -633,6 +640,8 @@ class SampledTokenDecoder(TokenStepNode, ARNodeSubmodule):
         input_ids: torch.Tensor | None = None,
         **tensors: torch.Tensor,
     ) -> torch.Tensor:
+        if self._drafts:
+            return self._prompt_and_drafter(graph_walk, engine_inputs, input_ids, **tensors)
         # a captured graph stages only tensors; anything else would be baked in at capture
         assert all(isinstance(t, torch.Tensor) for t in tensors.values()), (
             f"preprocess outputs the forward reads must be tensors: {sorted(tensors)}"
@@ -651,6 +660,38 @@ class SampledTokenDecoder(TokenStepNode, ARNodeSubmodule):
             hidden = self.last_token_hidden(engine_inputs, hidden)
         return self.sample_tokens(engine_inputs, self.model.logits(hidden))
 
+    def _prompt_and_drafter(
+        self, graph_walk: str, engine_inputs: ModelInputsFromEngine, input_ids: torch.Tensor, **tensors: torch.Tensor,
+    ) -> torch.Tensor:
+        """A drafting node's prompt step: the target, the reply's first token, and the drafter's entries of the
+        prompt's rows."""
+        if graph_walk == self.DECODE_WALK:
+            raise RuntimeError(f"{type(self).__name__}: a verify step runs batched (`forward_batched`)")
+        model = self.model
+        decoder_kwargs = self.decoder_kwargs(graph_walk, engine_inputs, input_ids.shape[0], **tensors)
+        hidden, taps = model(model.embed(input_ids), label="main", taps=self.drafter.taps, **decoder_kwargs)
+        sampled = self.sample_tokens(engine_inputs, model.logits(self.last_token_hidden(engine_inputs, hidden)))
+        self.drafter.prompted(taps, input_ids, sampled)
+        return sampled
+
+    def _verify(
+        self, engine_inputs: ModelInputsFromEngine, input_ids: torch.Tensor, **tensors: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """A verify step: the drafter drafts from each row's anchor, the target runs every row's block ``[anchor,
+        d1 .. dk]``, the sampler verifies the drafts against its logits, the array keeps each row's ``accepted + 1``
+        entries, and the drafter keeps its entries of the blocks from the target's taps and the verdict. Returns the
+        tokens ``[n, k + 1]`` and the drafts accepted ``[n]``."""
+        drafter, model = self.drafter, self.model
+        anchor = input_ids.reshape(-1)
+        drafts = drafter.propose(anchor)
+        block = torch.cat([anchor[:, None], drafts], dim=1).reshape(-1)
+        decoder_kwargs = self.decoder_kwargs(self.DECODE_WALK, engine_inputs, block.shape[0], **tensors)
+        hidden, taps = model(model.embed(block), label="main", taps=drafter.taps, **decoder_kwargs)
+        tokens, accepted = verify(self.sampler, model.logits(hidden), drafts)
+        settle(self.kv, accepted + 1)
+        drafter.verified(taps, tokens, accepted)
+        return tokens, accepted
+
     def forward(
         self,
         graph_walk: str,
@@ -667,6 +708,13 @@ class SampledTokenDecoder(TokenStepNode, ARNodeSubmodule):
         input_ids: torch.Tensor | None = None,
         **tensors: torch.Tensor,
     ) -> BatchedModelOutput:
+        if self._drafts and graph_walk == self.DECODE_WALK:
+            tokens, accepted = self._verify(engine_inputs, input_ids, **tensors)
+            # each row's whole block, which the engine's token cut trims to the run it emits
+            return BatchedModelOutput(
+                row_outputs={"new_token": tokens},
+                check_stop_buffers={VERIFY_TOKENS: tokens, VERIFY_ACCEPTED: accepted},
+            )
         new_tokens = self._forward(graph_walk, engine_inputs, input_ids, **tensors)
         # Row i is request i: one clone and one D2H copy per step instead of
         # one per request.
@@ -682,7 +730,6 @@ class SampledTokenDecoder(TokenStepNode, ARNodeSubmodule):
     # ------------------------------------------------------------------
 
     def step_is_input_free(self, graph_walk: str) -> bool:
-        # decode rows are one token each; the prefill walks feed
-        # `prefill_tokens` from the inputs
+        # every decode row spans one token, and its drafts after it on a node that verifies; a prefill step hands the
+        # sampler its prompt's tokens from the inputs (`SampleStep.prompt_tokens`)
         return graph_walk == self.DECODE_WALK
-

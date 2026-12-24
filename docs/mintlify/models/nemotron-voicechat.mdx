@@ -1,0 +1,107 @@
+---
+title: "Nemotron VoiceChat"
+description: "Test a recorded turn and keep a full-duplex conversation running."
+---
+
+import { RecipeSummary } from "/snippets/recipe-summary.jsx";
+import { DeployCommand } from "/snippets/deploy-command.jsx";
+import { modelCards } from "/snippets/model-cards-data.jsx";
+import { ModelGraphFigure } from "/snippets/fig-model-graph.jsx";
+
+<RecipeSummary models={modelCards} page="/models/nemotron-voicechat" />
+
+Nemotron VoiceChat listens and speaks simultaneously. Each step takes one 80 ms frame of incoming audio, also while the model replies, so it speaks only as long as audio keeps arriving. Use a user-only clip ending in a few seconds of silence for the first check.
+
+A speech encoder turns your audio into frames for the LLM, which writes the reply text. The talker turns that text into codec tokens, and its codec decodes them to audio.
+
+<ModelGraphFigure
+  nodes={[
+    { name: "conformer_encoder", role: "enc", keeps: ["windowed KV", "convolution tails", "recent mel frames", "stream offsets"],
+      walks: [{ name: "encode", loop: "once per frame" }] },
+    { name: "nano_llm", role: "llm", keeps: ["KV pages", "recurrent state", "sampler"],
+      walks: [{ name: "decode", loop: "once per frame", out: "text" }] },
+    { name: "eartts_talker", role: "llm", keeps: ["KV pages", "previous codes", "codec state"],
+      walks: [{ name: "talker_decode", loop: "once per token", out: "audio" }] },
+  ]}
+  edges={[
+    { from: "conformer_encoder", to: "nano_llm", kind: "stream" },
+    { from: "nano_llm", to: "eartts_talker", kind: "stream" },
+  ]}
+/>
+
+## Deploy {#serve}
+
+The one-GPU default loads `nvidia/NVIDIA-NemotronLabs-VoiceChat-11B` and a tokenizer from the `nano/` directory of `pipecat-ai/NVIDIA-NemotronLabs-VoiceChat-11B-Spark`. Cache both for an offline deployment.
+
+<a id="run-nemotron-duplex"></a>
+<a id="configs"></a>
+
+<DeployCommand extra="all" request="recorded-turn" checkpoints={[
+  {"key": "nemotron_duplex", "label": "NVIDIA-NemotronLabs-VoiceChat-11B", "anchor": "run-nemotron-duplex", "weights": "https://huggingface.co/nvidia/NVIDIA-NemotronLabs-VoiceChat-11B",
+   "configs": [
+     {"file": "nemotron_duplex.yaml", "gpus": 1, "name": "Default", "layout": "Encoder, LLM and talker on one GPU"},
+     {"file": "nemotron_duplex_disagg.yaml", "gpus": 2, "name": "Pipeline parallel", "layout": "Encoder and LLM on GPU 0, talker with its codec on GPU 1", "use": "Pipeline parallelism, with the same output as the one-GPU config."}]}
+]} />
+
+Both configs set `max_concurrent_requests: 16`. Every per-session resource is sized for 32 sessions, so raising the cap to 32 needs no other change. A live call that opens while the server is at the cap ends at once with a 503, while one-shot requests queue.
+
+<Accordion title="Serve more than 32 sessions">
+Raise the cap together with the `max_slots` of `mamba_state`, `encoder_state`, `encoder_front`, `codec_state` and `talker_prev` (the cap plus one spare), `encoder_kv` (the cap), and the `max_num_pages` of `nano_kv` and `talker_kv`. The server refuses to start with a cap one of them cannot hold.
+</Accordion>
+
+## Send a request {#request}
+
+### Listen to a recorded turn {#recorded-turn}
+
+Record mono speech at 16 kHz in `user.wav` with several seconds of silence after the speaker finishes. The model generates its reply during that silence in its fixed Aria voice. For a stereo demo recording, extract the user channel first. To set the opening system prompt, pass `text` in the native request. For a live call, set session `instructions` on [OpenAI Realtime](/clients#realtime-conversation). The SDK writes a WAV. curl saves the spoken reply as raw mono 16-bit PCM at 22.05 kHz.
+
+**Python SDK**
+
+```python
+from mstar import MStarClient
+
+client = MStarClient("http://localhost:8000")
+reply = client.generate(
+    audio='user.wav',
+    input_modalities=('audio',),
+    output_modalities=('text', 'audio'),
+)
+reply.audio.to_wav("reply.wav")
+print(reply.text)
+```
+
+**curl**
+
+```bash
+curl -fsS http://localhost:8000/generate \
+  -F files=@user.wav \
+  --form-string input_modalities=audio \
+  --form-string output_modalities=text,audio \
+  --form-string streaming=false \
+  | python3 -c '
+import base64, json, sys
+
+outputs = json.load(sys.stdin)["outputs"]
+with open("reply.pcm", "wb") as file:
+    for chunk in outputs["audio"]:
+        file.write(base64.b64decode(chunk["data"]))
+'
+```
+
+## Settings and defaults {#options}
+
+| Knob | Where | Default | Effect |
+|---|---|---|---|
+| `temperature`, `top_p` | request | 0.7, 0.9 | Agent-text sampling. `temperature: 0` is greedy. The talker's sampling is stochastic by design, and every session draws the same seeded noise. |
+| `max_session_s` | deployment `model_kwargs` | 160 | Longest call, in seconds of audio. The talker KV pool grows with it. |
+| `max_prompt_tokens` | deployment `model_kwargs` | 512 | Longest system prompt. A longer one gets a 400. |
+| `max_call_input_mb` | deployment config | 32 in both configs | A live call's input files over its whole life. Past it, the call ends with a 400. |
+
+## Limits {#limits}
+
+- A call is capped at `max_session_s`. An upload past it gets a 400, as does a file with more than two channels, and so does a live call whose appends pass it. The server refuses to start with a `max_session_s` past 596 s, where a session's talker positions would pass the talker's 7500-position sliding window.
+- `/generate/ws` appends must be 16 kHz audio, since they are not resampled one by one. `/v1/realtime` resamples for the client.
+- Live audio reaches the model in whole 80 ms frames (1280 samples at 16 kHz). The part of a frame that waits for the next append adds latency, so send 80 ms appends.
+- A call that ends with no more than 16 ms of audio fails with a 500.
+- `response.create`, `response.cancel` and the item-editing events get an `unsupported` error over `/v1/realtime`, since the model decides when to speak. Input transcription and tools are not supported.
+- The checkpoint often answers speech not addressed to it, such as a side conversation or background speech. Its model card says it is not suited to noisy environments. Nothing in the serving path tells speakers apart.
