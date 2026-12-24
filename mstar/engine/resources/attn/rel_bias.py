@@ -237,8 +237,9 @@ class TritonBlockWrapper:
     ):
         self.span, self._page, self._window = span, page, window
         self._shape = (batch_size * span, kv.num_qo_heads, kv.head_dim)
-        self._splits = plan_decode_attention(bool(window), batch_size, span, kv.num_qo_heads,
-                                             kv.num_kv_heads, window, device)
+        # the plan's 0 (the prompt kernel, for very large batches) is one split here, as in vLLM's drafter
+        self._splits = max(1, plan_decode_attention(bool(window), batch_size, span, kv.num_qo_heads,
+                                                    kv.num_kv_heads, window, device))
         # window_rows and gather_rows count from the first query. Counting back window - span + 1 reaches the
         # block's first visible key, end - window. For a shorter window keep the block and let the kernel mask it.
         self._first_window = max(1, window - span + 1) if window else 0
