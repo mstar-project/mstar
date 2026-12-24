@@ -96,8 +96,6 @@ class Inkling2Model(MultimodalDecoderModel):
         # the unembedding's output precision (`Inkling2Config.from_hf`)
         "hf_quant_config.json",
     )
-    # planning each verify step while the last one runs is faster, with the same acceptance
-    DRAFT_MODE = "auto"
 
     def __init__(
         self, model_path_hf: str, cache_dir: str | None = None,
@@ -115,7 +113,12 @@ class Inkling2Model(MultimodalDecoderModel):
         self.config = config
         self._drafter = dspark_drafter(draft, self.local_dir, config)
         self._k = 0 if self._drafter is None else self._drafter.k
-        self.set_draft_mode(draft)
+        # `auto` plans each verify step while the last one runs where the engine can (`Qwen3Model`), and is faster with
+        # the same acceptance
+        mode = "synchronous" if draft is None else draft.get("mode", "auto")
+        if mode not in ("synchronous", "asynchronous", "auto"):
+            raise ValueError(f"draft.mode: 'synchronous', 'asynchronous' or 'auto', got {mode!r}")
+        self.asynchronous, self.auto = mode != "synchronous", mode == "auto"
 
     # -----------------------------------------------------------------------
     # State
@@ -190,9 +193,7 @@ class Inkling2Model(MultimodalDecoderModel):
     def kernel_settings(self) -> dict[str, dict[str, Any]]:
         if not self._k:
             return super().kernel_settings()
-        # the checkpoint's requests sample at temperature 1.0 with no filters (generation_config.json), so the
-        # lean unfiltered verify path serves them directly
-        return {DRAFT_RNN: {"max_slots_of": KV_CACHE}, SAMPLER: {"unfiltered_lean": True}}
+        return {DRAFT_RNN: {"max_slots_of": KV_CACHE}}
 
     def get_chunking_policies(self) -> dict[str, tuple[ChunkingPolicy, ...]]:
         """A prompt is cut into steps of at most `LLMSubmodule.MAX_BATCH_TOKENS` tokens; the convolution states and
@@ -294,7 +295,7 @@ class Inkling2Model(MultimodalDecoderModel):
             self._drafter.load(drafter, device=torch.device(device), target=model)
             logger.info("Loaded Inkling 2 DSpark drafter (k=%d) onto %s", self._k, device)
         return LLMSubmodule(model, self.config, drafter=drafter, asynchronous=self.asynchronous,
-                            fallback=self.verify_ahead_fallback)
+                            fallback=self.auto)
 
 
 def dspark_drafter(

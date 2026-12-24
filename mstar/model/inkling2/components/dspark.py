@@ -11,10 +11,8 @@ both ways, so a shorter block would change every proposal from what the drafter 
     propose   runs ``[embed(anchor), mask_embed x k]`` through the 3 draft layers with scratch K/V
               (``keep=False``) and ``DraftBlock`` reads; positions ``1..k`` (``sample_from_anchor=False``)
               project through the target's ``lm_head`` for base logits, and the recurrent Markov head
-              steps left to right with ``f_rnn`` and pre-folded ``lm_head @ hidden_out``: each step's
-              logits, ``softcap(bf16(base + bias))`` rounded to BF16 (the target softcaps in fp32), are
-              sampled at the request's temperature with the step's `DraftArgs`, and the sampled token
-              feeds the next step; the drafts ``[n, k]`` go to `verify` with the logits they were drawn from
+              steps left to right with ``f_rnn`` and pre-folded ``lm_head @ hidden_out``: each step
+              drafts the argmax of ``bf16(base + bias)``, which feeds the next step
     target    runs ``[anchor, d1 .. dk]`` through Inkling 2 and returns taps at ``target_layer_ids``
     verified  mixes the block's taps per draft layer (DFlare ``mix_rmsnorm``), projects ``kv_proj_ctx``
               + ``k_norm_ctx`` + RoPE into ``DRAFT_KV`` (kept over the scratch slots; settled by
@@ -28,13 +26,13 @@ model dtype and the mix and its RMSNorm run in fp32; the draft queries and keys 
 BF16, and rotated in fp32 against vLLM's fp32 RoPE table; the MLP's SiLU takes precise exp and division;
 ``rnn_proj`` accumulates in fp32, the Markov gate rounds each intermediate in BF16, ``hidden_out`` is folded into
 ``target.lm_head.weight`` in fp64 at ``finalize()`` before casting back to the model dtype, and the draft logits are
-BF16 (base logits, their sum with the bias, the softcap).
+BF16 (base logits, their sum with the bias). The final softcap keeps their order, so an argmax draft leaves it out.
 """
 
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -44,12 +42,12 @@ import torch.nn.functional as F
 from torch import nn
 
 from mstar.engine.precision import NodePrecision, materialize
+from mstar.engine.resources.sampler.utils import greedy_tokens
 from mstar.engine.state import add_read, at_last_token, positions
 from mstar.model.components.linear import FusedColumnLinear
 from mstar.model.components.norm import RMSNorm
 from mstar.model.inkling2.config import KV_CACHE, Inkling2Config
 from mstar.model.inkling2.ops.dspark import (
-    add_softcap_,
     markov_gate,
     mix_rmsnorm,
     qk_norm_rope_,
@@ -66,11 +64,9 @@ __all__ = [
     "DRAFT_ATTN_SWA",
     "DRAFT_KV",
     "DRAFT_RNN",
-    "Draw",
     "Inkling2DSpark",
     "Inkling2DSparkConfig",
     "Inkling2DSparkDrafter",
-    "argmax_draw",
 ]
 
 # State contract names for Inkling 2's drafter
@@ -81,9 +77,6 @@ DRAFT_RNN = "draft_rnn"
 
 # The one layer of the DRAFT_RNN Value
 _RNN_LAYER = 0
-
-# draw(logits [n, V], position) -> tokens [n]: how the Markov head picks each draft
-Draw = Callable[[torch.Tensor, int], torch.Tensor]
 
 
 # an op of its own: Dynamo doesn't trace addmm's out_dtype, and the node's forward compiles whole
@@ -101,12 +94,6 @@ def _mm_fp32(addend: torch.Tensor, x: torch.Tensor, weight: torch.Tensor) -> tor
 def _mm_fp32_fake(addend: torch.Tensor, x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     del addend
     return x.new_empty((x.shape[0], weight.shape[0]), dtype=torch.float32)
-
-
-def argmax_draw(logits: torch.Tensor, position: int) -> torch.Tensor:
-    """The greedy `Draw`: each row's argmax (the lowest index among equal maxima)."""
-    del position
-    return logits.argmax(dim=-1)
 
 
 # Vocab chunk size when folding lm_head @ hidden_out in fp64 (bounds peak scratch to ~300 MB)
@@ -150,7 +137,6 @@ class Inkling2DSparkConfig:
     rope_theta: float = 1_000_000.0
     max_position_embeddings: int = 1_048_576
     markov_head_type: str = "rnn_hidden"
-    final_logit_softcap: float | None = None
 
     def __post_init__(self) -> None:
         if self.num_hidden_layers < 1:
@@ -207,8 +193,8 @@ class Inkling2DSparkConfig:
 
     @classmethod
     def from_hf(cls, mtp: Mapping[str, Any], target: Inkling2Config) -> Inkling2DSparkConfig:
-        """The drafter's settings from the checkpoint's ``mtp_config``; the vocabulary and the final softcap are the
-        ``target``'s, whose embedding and unembedding the drafter shares."""
+        """The drafter's settings from the checkpoint's ``mtp_config``; the vocabulary is the ``target``'s, whose
+        embedding and unembedding the drafter shares."""
         if mtp.get("sample_from_anchor", False):
             raise ValueError("Inkling 2 DSpark with sample_from_anchor=True is not supported")
         if mtp.get("attention_bias", False):
@@ -251,7 +237,6 @@ class Inkling2DSparkConfig:
             rope_theta=float(rope_cfg.get("rope_theta", mtp.get("rope_theta", 1_000_000.0))),
             max_position_embeddings=int(mtp.get("max_position_embeddings", 1_048_576)),
             markov_head_type=str(mtp.get("markov_head_type", "rnn_hidden")),
-            final_logit_softcap=target.final_logit_softcap,
         )
 
 
@@ -445,14 +430,10 @@ class _Inkling2MarkovHead(nn.Module):
         hidden: torch.Tensor,
         f_rnn: torch.Tensor,
         base_logits: torch.Tensor,
-        softcap: float | None,
-        draw: Draw,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> torch.Tensor:
         """Draft ``[n, k]`` tokens from ``anchor`` ``[n]``, ``hidden`` ``[n, k, H]``, ``f_rnn`` ``[n, H]``, and
-        ``base_logits`` ``[n, k, V]``, left to right: step ``i``'s logits, the BF16 sum of its base logits and Markov
-        bias softcapped in BF16, go to ``draw(logits, i)``, and the token it draws feeds step ``i + 1``. Returns the
-        drafts and the logits ``[n, k, V]`` they were drawn from, written over ``base_logits``, whose step ``i`` no
-        later step reads."""
+        ``base_logits`` ``[n, k, V]``, left to right: step ``i`` drafts the argmax of its base logits and Markov bias,
+        summed in BF16, and that token feeds step ``i + 1``."""
         n, k, h = hidden.shape
         r = self.rank
         ctx_in = torch.cat(
@@ -469,14 +450,9 @@ class _Inkling2MarkovHead(nn.Module):
             raw = _mm_fp32(ctx_rnn[i], step_in, weight[:, : 2 * r])
             state, latent = markov_gate(raw, state)
             bias = torch.addmm(self.fold_bias, latent, self.fold_weight.T)[:, : self.vocab]
-            logits = base_logits[:, i]
-            if softcap is None:
-                logits.add_(bias)
-            else:
-                add_softcap_(logits, bias, softcap)
-            prev = draw(logits, i)
+            prev = greedy_tokens(base_logits[:, i] + bias)
             drafts.append(prev)
-        return torch.stack(drafts, dim=1), base_logits
+        return torch.stack(drafts, dim=1)
 
 
 # ---------------------------------------------------------------------------
@@ -600,12 +576,8 @@ class Inkling2DSparkDrafter(nn.Module):
             f_rnn = f_rnn.to(self._rnn_dtype)
         self.draft_rnn.write(_RNN_LAYER, f_rnn=f_rnn)
 
-    def propose(
-        self, anchor: torch.Tensor, draw: Draw | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Draft ``[n, k]`` tokens from each row's ``anchor`` ``[n]``, each drawn by ``draw(logits [n, V], position)``
-        from the Markov head's softcapped logits (the step's `DraftArgs.draw`; the argmax where None). Returns the
-        drafts and the logits ``[n, k, V]`` they were drawn from, for `verify`."""
+    def propose(self, anchor: torch.Tensor) -> torch.Tensor:
+        """Draft ``[n, k]`` tokens from each row's ``anchor`` ``[n]``, the argmaxes of the Markov head's logits."""
         if self._target is None:
             raise RuntimeError("Inkling2DSparkDrafter.propose() called before attach_target() / finalize()")
         anchor_ids = anchor.reshape(-1).long()
@@ -630,9 +602,7 @@ class Inkling2DSparkDrafter(nn.Module):
         base_logits = linear(hidden.reshape(n * k, h), self._target.lm_head.weight).view(n, k, -1)
         base_logits = base_logits[..., : self.config.unpadded_vocab_size]
         f_rnn = self.draft_rnn.read(_RNN_LAYER).fields["f_rnn"]
-        return self.markov_head(
-            anchor_ids, hidden, f_rnn, base_logits, self.config.final_logit_softcap, draw or argmax_draw,
-        )
+        return self.markov_head(anchor_ids, hidden, f_rnn, base_logits)
 
     def prompted(self, taps: torch.Tensor, input_ids: torch.Tensor, sampled: torch.Tensor) -> None:
         """Keep the prompt's context K/V and write each row's last-token ``f_rnn`` to ``DRAFT_RNN``, from the

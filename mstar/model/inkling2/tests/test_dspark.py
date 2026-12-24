@@ -13,7 +13,6 @@ from safetensors.torch import save_file
 from torch import nn
 
 from mstar.engine.precision import NodePrecision, apply_loaded_precision, apply_precision
-from mstar.engine.state import DraftArgs
 from mstar.engine.state.contract import Reached
 from mstar.model.components.norm import RMSNorm
 from mstar.model.inkling2.components.dspark import (
@@ -24,12 +23,10 @@ from mstar.model.inkling2.components.dspark import (
     Inkling2DSparkDrafter,
     _mm_fp32,
 )
-from mstar.model.inkling2.components.language_model import _softcap
 from mstar.model.inkling2.config import KV_CACHE
 from mstar.model.inkling2.inkling2_model import dspark_drafter
 from mstar.model.inkling2.ops.dspark import (
     _markov_gate_torch,
-    add_softcap_,
     markov_gate,
     mix_rmsnorm,
     qk_norm_rope_,
@@ -62,7 +59,7 @@ _MINI_MTP = {
     "markov_head_type": "rnn_hidden",
     "target_layer_ids": [5, 23, 41, 48],
 }
-_MINI_TARGET = SimpleNamespace(vocab_size=201024, unpadded_vocab_size=200058, final_logit_softcap=30.0, num_visits=48)
+_MINI_TARGET = SimpleNamespace(vocab_size=201024, unpadded_vocab_size=200058, num_visits=48)
 
 
 def _tiny_config() -> Inkling2DSparkConfig:
@@ -84,7 +81,6 @@ def _tiny_config() -> Inkling2DSparkConfig:
         rope_theta=1_000_000.0,
         max_position_embeddings=256,
         markov_head_type="rnn_hidden",
-        final_logit_softcap=30.0,
     )
 
 
@@ -311,7 +307,7 @@ class _StubDraftRNN:
 
 def test_config_from_hf_reads_mtp_config_and_the_targets_vocabulary():
     cfg = Inkling2DSparkConfig.from_hf(_MINI_MTP, _MINI_TARGET)
-    assert (cfg.vocab_size, cfg.unpadded_vocab_size, cfg.final_logit_softcap) == (201024, 200058, 30.0)
+    assert (cfg.vocab_size, cfg.unpadded_vocab_size) == (201024, 200058)
     assert cfg.draft_tokens == 7
     assert cfg.full_layers == frozenset({1}) and cfg.draft_sliding_window == 1032
     assert cfg.is_sliding(0) and not cfg.is_sliding(1) and cfg.is_sliding(2)
@@ -423,11 +419,8 @@ def test_strict_mtp_safetensors_load_precision_and_a_bf16_step(tmp_path):
     assert rnn.read(0).fields["f_rnn"].dtype == torch.bfloat16
     block = drafter.k + 1
     kv.begin_step([block], torch.arange(4, 4 + block))
-    drafts, draft_logits = drafter.propose(torch.tensor([5]))
+    drafts = drafter.propose(torch.tensor([5]))
     assert drafts.shape == (1, drafter.k) and drafts.dtype == torch.long
-    # the draft logits round to BF16 at each op, as the reference drafter's: the base logits, their sum with the Markov
-    # bias, the softcap (the target's softcap runs in fp32)
-    assert draft_logits.dtype == torch.bfloat16 and draft_logits.shape == (1, drafter.k, cfg.unpadded_vocab_size)
     drafter.verified(torch.randn(block, len(cfg.target_layer_ids), cfg.hidden_size, dtype=torch.bfloat16),
                      torch.cat([torch.tensor([[5]]), drafts], dim=1), torch.tensor([2]))
     assert rnn.read(0).fields["f_rnn"].dtype == torch.bfloat16
@@ -544,36 +537,6 @@ def test_rnn_projection_reads_bf16_operands_into_fp32_output(addend_rows):
 
 
 @requires_cuda
-def test_add_softcap_kernel_rounds_as_the_torch_ops_do():
-    """A draft step's logits in one kernel, over its strided base-logit column in place: the BF16 sum with the bias,
-    softcapped and rounded to BF16, as the torch ops round it, but for tanh's last fp32 ulp, which moves a BF16 logit
-    by at most one unit, and seldom. The other columns stay."""
-    torch.manual_seed(5)
-    base = (torch.randn(13, 7, 200_058, device="cuda") * 12).to(torch.bfloat16)
-    bias = (torch.randn(13, 200_058, device="cuda") * 4).to(torch.bfloat16)
-    got = base.clone()
-    add_softcap_(got[:, 3], bias, 30.0)
-    want = (torch.tanh((base[:, 3] + bias).float() / 30.0) * 30.0).to(torch.bfloat16)
-    assert torch.equal(got[:, :3], base[:, :3]) and torch.equal(got[:, 4:], base[:, 4:])
-    off = got[:, 3] != want
-    assert off.float().mean().item() < 1e-3
-    # one BF16 unit (8 significant bits) at most where they differ
-    _, exp = torch.frexp(torch.maximum(got[:, 3].float().abs(), want.float().abs()))
-    ulp = torch.ldexp(torch.ones_like(want, dtype=torch.float32), exp - 8)
-    assert ((got[:, 3].float() - want.float()).abs()[off] <= ulp[off]).all()
-
-    def step(a, b):
-        # the Markov head's pattern: the step's column of an intermediate, written in place
-        out = a * 1
-        add_softcap_(out[:, 3], b, 30.0)
-        return out
-
-    assert torch.equal(torch.compile(step, fullgraph=True)(base, bias), got)
-    with pytest.raises(ValueError, match="two \\[rows, V\\] tensors of one dtype"):
-        add_softcap_(base[:, 3], bias.float(), 30.0)
-
-
-@requires_cuda
 def test_qk_norm_rope_triton_cuda_matches_torch():
     """`qk_norm_rope_` on CUDA matches its eager torch path across Q/K heads, leaves V untouched, and handles T=0."""
     torch.manual_seed(6)
@@ -643,7 +606,7 @@ def test_the_drafter_rotates_and_steps_as_vllms_on_the_same_inputs():
     head normed and rounded to BF16 before it's rotated in fp32 by the rows of vLLM's whole RoPE table at the tokens'
     positions (the drafter computes those rows alone), one row far into the context; the next layer's queries, after
     the first one's output projection and MLP; the base logits; and the Markov head's recurrent steps, its context
-    projection once, then each step's state through the gate, its bias, and the softcap over the step's base logits.
+    projection once, then each step's state through the gate, and its bias over the step's base logits.
     Every GEMM is vLLM's `linear`, whose low-M kernels run at these rows on SM10x where K is a multiple of 128, as the
     sizes here are."""
     cfg = dataclasses.replace(_tiny_config(), hidden_size=1024, num_attention_heads=8, num_key_value_heads=2,
@@ -667,7 +630,7 @@ def test_the_drafter_rotates_and_steps_as_vllms_on_the_same_inputs():
     kv.begin_step(spans, pos)
     drafter.prompted(taps, torch.zeros(5, dtype=torch.long, device=device), anchor)
     kv.begin_step([block, block], block_pos)
-    drafts, logits = drafter.propose(anchor)
+    drafts = drafter.propose(anchor)
 
     table = _vllm_cos_sin_cache(cfg.rope_theta, cfg.head_dim, int(block_pos.max()) + 1, device)
     layer, eps = drafter.layers[0], cfg.rms_norm_eps
@@ -698,8 +661,8 @@ def test_the_drafter_rotates_and_steps_as_vllms_on_the_same_inputs():
     x, _ = drafter.layers[1].input_layernorm.forward_residual(x, residual)
     assert torch.equal(kv.queries[1], queries(drafter.layers[1], x)[0])
 
-    # vLLM's Markov head: `context`, then each `step` and `add_softcap`, from the head's inputs and its base logits
-    head, (_, hidden, f_rnn, base, softcap, _) = drafter.markov_head, seen["args"]
+    # vLLM's Markov head: `context`, then each `step`, from the head's inputs and its base logits
+    head, (_, hidden, f_rnn, base) = drafter.markov_head, seen["args"]
     want = linear(hidden.flatten(0, 1), target.lm_head.weight)[:, : cfg.unpadded_vocab_size]
     assert torch.equal(base, want.view_as(base))
     rank, weight = cfg.markov_rank, drafter.markov_head.rnn_proj.weight
@@ -710,10 +673,8 @@ def test_the_drafter_rotates_and_steps_as_vllms_on_the_same_inputs():
         raw = torch.addmm(context[i], torch.cat([state, head.markov_w1(prev)], -1), weight[:, : 2 * rank].T,
                           out_dtype=torch.float32)
         state, latent = markov_gate(raw, state)
-        step_logits = base[:, i].clone()
-        add_softcap_(step_logits, torch.addmm(head.fold_bias, latent, head.fold_weight.T)[:, : head.vocab], softcap)
-        assert torch.equal(logits[:, i], step_logits)
-        prev = step_logits.argmax(-1)
+        bias = torch.addmm(head.fold_bias, latent, head.fold_weight.T)[:, : head.vocab]
+        prev = (base[:, i] + bias).argmax(-1)
         assert torch.equal(drafts[:, i], prev)
 
 
@@ -728,10 +689,9 @@ def _naive_markov_reference(
     anchor: torch.Tensor,
     hidden: torch.Tensor,
     f_rnn: torch.Tensor,
-    pick=lambda logits, i: logits.argmax(dim=-1),
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Unfolded reference for the recurrent Markov head (no column split, no fold, explicit softcap): the drafts,
-    each ``pick(logits, i)`` of its step's softcapped logits and fed to the next step, and those logits."""
+) -> torch.Tensor:
+    """Unfolded reference for the recurrent Markov head (no column split, no fold): the drafts, each the argmax of its
+    step's logits and fed to the next step."""
     n, k, _ = hidden.shape
     r = drafter.config.markov_rank
     mh = drafter.markov_head
@@ -740,21 +700,16 @@ def _naive_markov_reference(
     base_logits = F.linear(hidden, target.lm_head.weight[:vocab])  # (n, k, V)
     state = hidden.new_zeros((n, r))
     prev = anchor.reshape(-1).long()
-    drafts, step_logits = [], []
+    drafts = []
     for i in range(k):
         full_in = torch.cat([state, mh.markov_w1(prev), hidden[:, i], f_rnn], dim=-1)
         raw = F.linear(full_in.float(), mh.rnn_proj.weight.float(), mh.rnn_proj.bias.float())
         state, latent = _markov_gate_torch(raw, state)
         h_out = F.linear(latent.float(), mh.hidden_out.weight.float(), mh.hidden_out.bias.float())
         bias = F.linear(h_out, target.lm_head.weight[:vocab].float()).to(dtype)
-        logits = (base_logits[:, i] + bias).to(dtype).float()
-        if drafter.config.final_logit_softcap is not None:
-            logits = _softcap(logits, drafter.config.final_logit_softcap)
-        logits = logits.to(dtype)
-        prev = pick(logits, i)
+        prev = (base_logits[:, i] + bias).to(dtype).argmax(dim=-1)
         drafts.append(prev)
-        step_logits.append(logits)
-    return torch.stack(drafts, dim=1), torch.stack(step_logits, dim=1)
+    return torch.stack(drafts, dim=1)
 
 
 def test_prompted_propose_verified_round_trip():
@@ -801,12 +756,11 @@ def test_prompted_propose_verified_round_trip():
     verify_pos = torch.cat([torch.arange(5, 5 + block), torch.arange(3, 3 + block)])
     kv.begin_step([block, block], verify_pos)
     kv.add_log.clear()
-    drafts, draft_logits = drafter.propose(sampled)
+    drafts = drafter.propose(sampled)
 
     assert drafts.shape == (2, k)
     assert drafts.dtype == torch.long
     assert (drafts >= 0).all() and (drafts < cfg.unpadded_vocab_size).all()
-    assert draft_logits.shape == (2, k, cfg.unpadded_vocab_size)
     # Every layer's propose add was scratch (keep=False) over 2 * (k + 1) tokens
     assert [(layer, keep, n) for layer, keep, n in kv.add_log] == [
         (0, False, 2 * block), (1, False, 2 * block), (2, False, 2 * block),
@@ -824,22 +778,7 @@ def test_prompted_propose_verified_round_trip():
         hidden, _ = drafter.norm.forward_residual(x, residual)
         hidden = hidden.view(2, block, cfg.hidden_size)[:, 1:]
         f_rnn = rnn.read(0).fields["f_rnn"]
-        ref_drafts, ref_logits = _naive_markov_reference(drafter, target, sampled, hidden, f_rnn)
-        assert torch.equal(drafts, ref_drafts)
-        torch.testing.assert_close(draft_logits, ref_logits)
-
-        # a sampled draw: each step's token is drawn from its logits and feeds the next step, whose logits follow it
-        generator = torch.Generator().manual_seed(7)
-
-        def sample(logits, i):
-            return torch.multinomial(torch.softmax(logits.float(), -1), 1, generator=generator).squeeze(1)
-
-        kv.begin_step([block, block], verify_pos)
-        sampled_drafts, sampled_logits = drafter.propose(sampled, draw=sample)
-        generator.manual_seed(7)
-        ref_sampled, ref_sampled_logits = _naive_markov_reference(drafter, target, sampled, hidden, f_rnn, sample)
-        assert torch.equal(sampled_drafts, ref_sampled)
-        torch.testing.assert_close(sampled_logits, ref_sampled_logits)
+        assert torch.equal(drafts, _naive_markov_reference(drafter, target, sampled, hidden, f_rnn))
         kv.add_log.clear()
 
     # --- Step 3: verified with asymmetric acceptance (row 0 accepts 0, row 1 accepts k=3) ---
@@ -863,87 +802,26 @@ def test_prompted_propose_verified_round_trip():
     next_anchor = torch.tensor([tokens[0, 0], tokens[1, k]], dtype=torch.long)
     next_pos = torch.cat([torch.arange(6, 6 + block), torch.arange(7, 7 + block)])
     kv.begin_step([block, block], next_pos)
-    drafts2, _ = drafter.propose(next_anchor)
+    drafts2 = drafter.propose(next_anchor)
     assert drafts2.shape == (2, k)
     assert (drafts2 >= 0).all() and (drafts2 < cfg.unpadded_vocab_size).all()
 
 
 @requires_cuda
-def test_markov_head_loop_compiles_whole_with_the_samplers_draws():
-    """The drafter's loop traces into one graph with its draws: the step's draft parameters come once, before it
-    (`draft_args`), and each draw is the sampler's Gumbel kernel. Compiled, it drafts what it drafts eagerly, at
-    temperature 0 (the argmax) and above."""
+def test_markov_head_loop_compiles_whole():
+    """The drafter's loop traces into one graph, and drafts compiled what it drafts eagerly."""
     cfg = _tiny_config()
     k = 3
     target = _StubTarget(cfg, seed=3).requires_grad_(False).eval()
-    drafter = _drafter(cfg, target, dtype=torch.bfloat16, seed=2)
-    head = drafter.markov_head.cuda()
+    head = _drafter(cfg, target, dtype=torch.bfloat16, seed=2).markov_head.cuda()
     n, h, vocab = 4, cfg.hidden_size, cfg.unpadded_vocab_size
     gen = torch.Generator(device="cuda").manual_seed(0)
     hidden = torch.randn(n, k, h, device="cuda", generator=gen).to(torch.bfloat16)
     f_rnn = torch.randn(n, h, device="cuda", generator=gen).to(torch.bfloat16)
     base = (torch.randn(n, k, vocab, device="cuda", generator=gen) * 4).to(torch.bfloat16)
     anchor = torch.randint(0, vocab, (n,), device="cuda", generator=gen)
-    args = DraftArgs(torch.tensor([0.0, 1.0, 0.7, 1.0], device="cuda"), torch.arange(n, device="cuda") + 11,
-                     torch.full((n,), 5, device="cuda"))
-
-    def run(base_logits):
-        return head(anchor, hidden, f_rnn, base_logits, cfg.final_logit_softcap, args.draw)
-
-    drafts, logits = run(base.clone())
-    compiled_drafts, compiled_logits = torch.compile(run, fullgraph=True)(base.clone())
-    assert torch.equal(compiled_drafts, drafts) and torch.equal(compiled_logits, logits)
-    assert torch.equal(drafts[0], logits[0].argmax(-1)), "a row at temperature 0 drafts the argmax"
-
-
-def test_the_nodes_verify_hands_the_drafts_logits_to_the_sampler():
-    """`LLMSubmodule._verify`: the drafter draws with the step's `draft_args`, and the sampler's verify checks the
-    drafts against the logits they were drawn from (without them it would test point masses, biased for sampled
-    drafts, and the handle refuses that)."""
-    from mstar.engine.resources.step import StepContext
-    from mstar.engine.state import ArrayStep, Sampler, SampleStep, Segment, SubmoduleStep
-    from mstar.engine.state.calls import SamplerHandle
-    from mstar.model.inkling2.submodules import LLMSubmodule
-
-    k, vocab, n = 3, 16, 2
-    seen = {}
-
-    class Resource:
-        def draft_args(self, rows):
-            return SimpleNamespace(draw=lambda logits, position: logits.argmax(-1))
-
-        def verify(self, rows, logits, drafts, draft_logits):
-            seen["draft_logits"] = draft_logits
-            return torch.cat([drafts, drafts[:, :1]], 1), torch.zeros(n, dtype=torch.long)
-
-    class Drafter:
-        taps = (1,)
-
-        def propose(self, anchor, draw):
-            logits = torch.randn(n, k, vocab)
-            seen["logits"] = logits
-            return torch.stack([draw(logits[:, i], i) for i in range(k)], 1), logits
-
-        def verified(self, taps, tokens, accepted):
-            seen["verified"] = accepted
-
-    class Model(SimpleNamespace):
-        def __call__(self, x, **kwargs):
-            return x, x
-
-    array = SimpleNamespace(_check_open=lambda call: None, verify=SimpleNamespace(settle=lambda kept: None))
-    model = Model(embed=lambda ids: torch.randn(ids.shape[0], 4), logits=lambda h: torch.randn(h.shape[0], vocab),
-                  sconv=array)
-    node = object.__new__(LLMSubmodule)
-    sampler = SamplerHandle(Sampler("sampler", nodes={"LLM"}, vocab_size=vocab, penalty=False, verify=k), Resource())
-    node.__dict__.update(_drafts=k, model=model, drafter=Drafter(), sampler=sampler, kv=array,
-                         state_handles={DRAFT_KV: array})
-    step = SubmoduleStep(segments=[Segment(r, "main", k + 1) for r in (1, 2)],
-                         state={"sampler": SampleStep(), "kv": ArrayStep(verify=True)})
-    step.set_ctx(StepContext(request_ids=(1, 2), graph_walk="decode", slot=0, capture=False))
-    sampler.begin_step(step)
-    node._verify(None, torch.tensor([3, 4]))
-    assert seen["draft_logits"] is seen["logits"]
+    assert torch.equal(torch.compile(head, fullgraph=True)(anchor, hidden, f_rnn, base),
+                       head(anchor, hidden, f_rnn, base))
 
 
 def test_verify_keeps_the_same_prefix_as_prompting_each_row_through_its_last_accepted_tap():
@@ -978,10 +856,7 @@ def test_verify_keeps_the_same_prefix_as_prompting_each_row_through_its_last_acc
         return drafter, kv, rnn
 
     class FixedAcceptance:
-        def draft_args(self, request_rows):
-            return SimpleNamespace(draw=lambda logits, position: logits.argmax(-1))
-
-        def verify(self, request_rows, logits, drafts, draft_logits):
+        def verify(self, request_rows, logits, drafts):
             return torch.cat([drafts, drafts[:, :1]], 1), accepted.clone()
 
     class Target:

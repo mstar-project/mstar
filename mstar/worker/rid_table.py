@@ -24,7 +24,7 @@ RingKVManager._committed_frames, RollingKVManager.{_requests, _admit_taken, _wan
 SizedValueStore._requests
 (purged by remove_request), ResidentPlanner.{_slot_of, _touched} (purged by
 release), StepRunner._prefix_counted (purged by StepRunner.remove_request),
-SamplerCells._cells and SamplerResource.{_sampled_rids, _filtering_rids} (purged by the
+SamplerCells._cells and SamplerResource._sampled_rids (purged by the
 sampler's remove_request), HostFields._fields (purged by the engine's
 remove_request), RopeManager.{_counters, _deferred} and LongRopeManager._long_rids (purged by their
 remove_request), Glm5NextLLMSubmodule._mid_prefill (purged by cleanup_request), and WorkerProfileInfo.

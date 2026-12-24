@@ -22,7 +22,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, NamedTuple
+from typing import NamedTuple
 
 import torch
 
@@ -242,25 +242,9 @@ class MultimodalDecoderModel(Model):
     # the checkpoint's sampling defaults, under whatever a request sets (set
     # by `__init__`; a model built without it reads none)
     sampling_defaults: Mapping[str, object] = MappingProxyType({})
-    # the draft block's ``mode`` where a deployment names none (`set_draft_mode`); each drafting model declares its own
-    DRAFT_MODE = "synchronous"
     # a drafting LLM built to have each verify step planned while the last one runs, from the anchor and the lengths it
-    # leaves on the device (`Engine._plan_verify_ahead`), and whether it plans each one once the last is cut where the
-    # engine can't plan ahead, instead of refusing to start
+    # leaves on the device (`Engine._plan_verify_ahead`); a model whose draft block asks for it sets it
     asynchronous: bool = False
-    verify_ahead_fallback: bool = False
-
-    def set_draft_mode(self, draft: Mapping[str, Any] | None) -> None:
-        """The deployment's ``draft.mode``: ``synchronous`` plans each verify step once the last one's run is cut,
-        ``asynchronous`` while it runs and refuses to start where it can't, ``auto`` while it runs where the engine's
-        startup checks allow it and once it's cut elsewhere. ``auto`` is built as asynchronous, so every process sizes
-        and captures alike: its rows read each anchor on the device, and it leaves ``2k + 1`` of room even where
-        it falls back. A model that doesn't draft is synchronous."""
-        mode = self.DRAFT_MODE if draft is None else draft.get("mode", self.DRAFT_MODE)
-        if mode not in ("synchronous", "asynchronous", "auto"):
-            raise ValueError(f"draft.mode: 'synchronous', 'asynchronous' or 'auto', got {mode!r}")
-        self.asynchronous = draft is not None and mode != "synchronous"
-        self.verify_ahead_fallback = draft is not None and mode == "auto"
 
     def __init__(self, model_path_hf: str, cache_dir: str | None = None):
         self.model_path_hf = model_path_hf
