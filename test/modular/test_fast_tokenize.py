@@ -3,9 +3,11 @@ concatenate to the text, and the ids are identical to one encode (checked
 against the real Qwen tokenizer when it is in the local cache)."""
 import json
 import os
+import sys
 
 import pytest
 
+from mstar.utils import fast_tokenize
 from mstar.utils.fast_tokenize import cut_points, encode_ids, split_at
 
 
@@ -62,8 +64,12 @@ def _tokenizer():
     return AutoTokenizer.from_pretrained("Qwen/Qwen3.5-0.8B")
 
 
-def test_chunked_ids_are_identical_to_one_encode_on_the_benchmark_prompts():
+@pytest.mark.parametrize("backend", ["fastokens", "tokenizers"])
+def test_chunked_ids_are_identical_to_one_encode_on_the_benchmark_prompts(backend, monkeypatch):
     tok = _tokenizer()
+    if backend == "tokenizers":
+        monkeypatch.setitem(fast_tokenize._FASTOKENS_CACHE, tok, None)
+    assert (fast_tokenize._fastokens_backend(tok) is None) == (backend == "tokenizers")
     prompts = os.environ.get("MSTAR_TEST_PROMPTS")
     texts = []
     if prompts and os.path.exists(prompts):
@@ -110,3 +116,78 @@ def test_chunked_encode_turns_the_crate_parallelism_on(monkeypatch):
     monkeypatch.setenv("MSTAR_TOKENIZE_PARALLEL", "0")
     encode_ids(_Tok(), text, chunk_chars=4096, max_chunks=8)
     assert os.environ["TOKENIZERS_PARALLELISM"] == "false"
+
+
+def _byte_bpe(**end_token):
+    """A small byte-level BPE tokenizer that fastokens loads, whose special token ``<|end|>`` takes ``end_token``."""
+    from tokenizers import AddedToken, Tokenizer, decoders, models, pre_tokenizers
+    from transformers import PreTrainedTokenizerFast
+
+    bpe = Tokenizer(models.BPE(
+        vocab={"<|end|>": 0, "<": 1, "|": 2, "e": 3, "n": 4, "d": 5, ">": 6, "h": 7, "i": 8, "Ġ": 9},
+        merges=[],
+    ))
+    bpe.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    bpe.decoder = decoders.ByteLevel()
+    bpe.add_special_tokens([AddedToken("<|end|>", special=True, **end_token)])
+    return PreTrainedTokenizerFast(tokenizer_object=bpe)
+
+
+def test_fastokens_takes_a_long_text_whole(monkeypatch):
+    """A cut right after a special token that strips the spaces behind it, as Phi-4-MM's do, would keep them."""
+    pytest.importorskip("fastokens")
+    hf = _byte_bpe(rstrip=True)
+    text = "<|end|>  hi" * 2000
+    (cut, *_) = cut_points(text)
+    assert text[:cut].endswith("<|end|>")
+    want = hf(text, add_special_tokens=False).input_ids
+    hf.backend_tokenizer.encode_special_tokens = True
+    want_plain = hf.backend_tokenizer.encode(text, add_special_tokens=False).ids
+    assert fast_tokenize._fastokens_backend(hf) is not None
+
+    assert encode_ids(hf, text) == want
+    # split as plain text, the ids are the same cut or whole
+    monkeypatch.setattr(fast_tokenize, "cut_points", lambda *args: pytest.fail("cut a text fastokens encodes"))
+    assert fast_tokenize.encode_texts(hf, [text, "hi"]) == [want_plain, [7, 8]]
+
+
+def test_a_broken_fastokens_install_is_logged(monkeypatch, caplog):
+    hf = _byte_bpe()
+    monkeypatch.setitem(sys.modules, "fastokens", None)  # `import fastokens` raises ImportError
+
+    with caplog.at_level("INFO", logger="mstar.utils.fast_tokenize"):
+        assert encode_ids(hf, "<|end|>hi") == [0, 7, 8]
+
+    assert "falling back to HuggingFace tokenizers" in caplog.text
+
+
+def test_fastokens_matches_tokenizers_and_falls_back_on_unsupported(caplog):
+    """fastokens gives identical ids to HuggingFace tokenizers for both encode_ids (special tokens active)
+    and encode_texts (special tokens split as plain text), and falls back once on unsupported models."""
+    import logging
+
+    pytest.importorskip("fastokens")
+    from tokenizers import Tokenizer, models, pre_tokenizers
+    from transformers import PreTrainedTokenizerFast
+
+    from mstar.utils.fast_tokenize import _FASTOKENS_CACHE, _fastokens_backend, encode_texts
+
+    hf_bpe = _byte_bpe()
+
+    assert _fastokens_backend(hf_bpe) is not None
+    sample = "<|end|>hi <|end|>"
+    assert encode_ids(hf_bpe, sample) == hf_bpe(sample, add_special_tokens=False).input_ids
+    hf_bpe.backend_tokenizer.encode_special_tokens = True
+    want_plain = [hf_bpe.backend_tokenizer.encode(sample, add_special_tokens=False).ids]
+    assert encode_texts(hf_bpe, [sample]) == want_plain
+    assert encode_ids(hf_bpe, sample) != want_plain[0]
+
+    wl = Tokenizer(models.WordLevel({"[UNK]": 0, "hi": 1}, unk_token="[UNK]"))
+    wl.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+    hf_wl = PreTrainedTokenizerFast(tokenizer_object=wl)
+    with caplog.at_level(logging.INFO, logger="mstar.utils.fast_tokenize"):
+        assert _fastokens_backend(hf_wl) is None
+        assert encode_ids(hf_wl, "hi") == [1]
+        assert encode_texts(hf_wl, ["hi"]) == [[1]]
+    assert len(caplog.records) == 1
+    assert _FASTOKENS_CACHE.get(hf_wl) is None

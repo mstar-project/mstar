@@ -14,6 +14,7 @@ from mstar.engine.resources import Segment, StepContext
 from mstar.engine.resources.kv import manager as manager_mod
 from mstar.engine.resources.kv.cache import KVCache
 from mstar.engine.resources.kv.config import AuxPlanes, KVLayout, KVStep, PagedKVConfig
+from mstar.engine.resources.kv.format import Fp8KV, KVFormatName, KVQuant, PlainKV
 from mstar.engine.resources.kv.manager import KVManager
 
 PAGE_SIZE = 4
@@ -80,7 +81,7 @@ def test_write_aux_lands_at_the_steps_kv_slots():
 
 
 def test_page_copies_carry_the_aux_planes():
-    cache = KVCache(_config(), torch.device("cpu"), torch.float32)
+    cache = KVCache(_config(), torch.device("cpu"), format=PlainKV(torch.float32))
     cache.aux["idx"].normal_()
     cache.tensor.normal_()
     want = cache.aux["idx"][:, 2].clone()
@@ -169,9 +170,18 @@ def test_a_retrieve_refuses_aux_planes():
     from mstar.communication.tensors import LocalTransferEngine
     from mstar.engine.resources.kv.transfer import KVTransferManager, TransferEngineInfo
 
-    cache = KVCache(_config(), torch.device("cpu"), torch.float32)
+    cache = KVCache(_config(), torch.device("cpu"), format=PlainKV(torch.float32))
     info = TransferEngineInfo(my_entity_id="w0", my_session_id="w0",
                               transfer_engine=LocalTransferEngine("localhost"))
     transfer = KVTransferManager(info, cache, resource_key="kv", needs_remote_transfer=False)
     with pytest.raises(NotImplementedError, match="aux planes"):
         transfer.start_async_retrieve(0, 4, [1], [2], kv_transfer_info=None)
+
+
+def test_a_pool_with_aux_planes_refuses_a_quantized_format():
+    """`write_aux` stores each plane with no scale, so its values would land in e4m3 pages unscaled."""
+    cfg = PagedKVConfig(num_layers=2, num_kv_heads=1, head_dim=8, max_seq_len=8 * PAGE_SIZE, max_num_pages=8,
+                        page_size=PAGE_SIZE, aux_planes={"idx": AuxPlanes(num_layers=2, width=WIDTH)})
+    quant = KVQuant(KVFormatName.FP8_E4M3FN, "unit", torch.ones(2, 1), torch.ones(2, 1), path=None)
+    with pytest.raises(ValueError, match=r"aux planes \['idx'\] are written with no scale .* not fp8_e4m3fn"):
+        KVCache(cfg, torch.device("cpu"), format=Fp8KV(quant, 1, 0, torch.device("cpu")))

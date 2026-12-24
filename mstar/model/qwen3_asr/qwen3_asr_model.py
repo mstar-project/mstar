@@ -59,7 +59,7 @@ from mstar.model.components.request_kwargs import (
     sampling_defaults,
 )
 from mstar.model.multimodal import TEXT, MediaEncoder, PromptPart
-from mstar.model.multimodal_decoder import DeclaredDecoderModel, MediaIntake, PreparedMedia
+from mstar.model.multimodal_decoder import MediaIntake, MultimodalDecoderModel, PreparedMedia
 from mstar.model.qwen3_asr.config import (
     ASR_TEXT_TAG,
     ATTN,
@@ -85,7 +85,7 @@ def audio_encoder() -> MediaEncoder:
     return MediaEncoder("audio", ENCODER_NODE, ("audio",), "audio_embeds", walk="prefill")
 
 
-class Qwen3ASRModel(DeclaredDecoderModel):
+class Qwen3ASRModel(MultimodalDecoderModel):
     """Qwen3-ASR: AuT encoder + dense Qwen3 decoder."""
 
     NAME = "Qwen3-ASR"
@@ -254,6 +254,9 @@ class Qwen3ASRModel(DeclaredDecoderModel):
         if clip.numel() < min_samples:
             clip = torch.nn.functional.pad(clip, (0, min_samples - clip.numel()))
         return super().intake(prompt, [TEXT, "audio"], {"audio_inputs": [clip]}, None, **kwargs)
+
+    def warmup_preprocess(self) -> None:
+        """Nothing to build: `_prompt_ids` calls the tokenizer itself, not `encode_ids`."""
 
     def _prompt_ids(
         self, parts: list[PromptPart], raw: dict[str, list[torch.Tensor]], **kwargs,

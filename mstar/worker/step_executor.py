@@ -33,15 +33,14 @@ from mstar.graph.runtime.base import (
 )
 from mstar.model.submodule_base import END_PARTITION, BatchedModelOutput, HostRows, chunk_loop_name
 from mstar.profile.worker import WorkerProfileInfo
-from mstar.utils import cpus, knobs
+from mstar.utils import cpus, knobs, profiler
 from mstar.utils.containers import ParallelList
 from mstar.utils.device import DeviceCapability
-from mstar.utils.profiler import PhaseLaps, range_pop, range_push, set_step_key
+from mstar.utils.profiler import PhaseLaps, phase_record, range_pop, range_push, set_step_key, span, step_key
 from mstar.utils.threads import InlineExecutor, ThreadPool, pin_thread
 from mstar.worker.host_copies import HostCopies, _host_column, _LazyHostOutputs, crop_to_spans
 from mstar.worker.lockstep import Lockstep
 from mstar.worker.micro_scheduler import CHAIN_LANE, ScheduledBatch
-from mstar.worker.phase_timer import PhaseTimer, step_key
 from mstar.worker.preemption import Preemption
 from mstar.worker.request_lifecycle import RequestLifecycle
 from mstar.worker.services import WorkerLayout, WorkerServices
@@ -97,7 +96,7 @@ class GpuStepBody:
     admit and forward, then publish."""
 
     def __init__(
-        self, services: WorkerServices, timer: PhaseTimer, lockstep: Lockstep,
+        self, services: WorkerServices, lockstep: Lockstep,
         lifecycle: RequestLifecycle, host_copies: HostCopies,
         device_capability: DeviceCapability, enable_nvtx: bool,
         tensor_streams: Mapping[tuple[str, str], frozenset[str]] | None = None,
@@ -107,7 +106,6 @@ class GpuStepBody:
         self.device = services.device
         self.engine_manager = services.engine_manager
         self._graph_runtime = services.graph_runtime
-        self.timer = timer
         self.lockstep = lockstep
         self.lifecycle = lifecycle
         self._host_copies = host_copies
@@ -140,7 +138,7 @@ class GpuStepBody:
         Once the step's work is submitted we record a CUDA event on the
         default stream; anything that reads the output VALUES waits on it.
         """
-        timed = self.timer.period
+        timed = profiler.PHASE_PERIOD
         t_start = _time.perf_counter() if timed else 0.0
         c_start = _time.thread_time() if timed else 0.0
         if timed:
@@ -179,14 +177,14 @@ class GpuStepBody:
             # which is the point: running prepare_inputs here instead just puts
             # the two threads in contention for it, and measured worse.
             if plan_future is not None:
-                with self.timer.span("worker.gpu_thread.await_plan"):
+                with span("worker.gpu_thread.await_plan"):
                     plan_future.result()
             laps.skip()
             try:
                 if node_batch.read_check_rids is not None:
-                    with self.timer.span("worker.gpu_thread.read_check"):
+                    with span("worker.gpu_thread.read_check"):
                         self.lockstep.drop_rows_whose_read_failed(node_batch)
-                with self.timer.span(
+                with span(
                     "worker.gpu_thread.prepare_inputs",
                     cpu="worker.gpu_thread.prepare_inputs.cpu",
                 ):
@@ -208,17 +206,17 @@ class GpuStepBody:
             # Device time of the step; the phase timers only see host submit
             # time, and both are needed to tell a starved iter from a busy one.
             gpu_start = None
-            if self.timer.period and execution_stream is not None:
+            if profiler.PHASE_PERIOD and execution_stream is not None:
                 gpu_start = torch.Event(device=self.device, enable_timing=True)
                 gpu_start.record(execution_stream)
-            if self.timer.period:
+            if profiler.PHASE_PERIOD:
                 # after prepare_inputs, which can drop rids — this is the row
                 # count the forward really pays for
-                self.timer.record(
+                phase_record(
                     f"rows.{batch.graph_walk}#", len(node_batch.request_ids),
                 )
             laps.lap("pre_exec")
-            with self.timer.span(
+            with span(
                 "worker.gpu_thread.exec", cpu="worker.gpu_thread.exec.cpu",
             ):
                 outputs = engine.exec_and_postprocess(node_batch)
@@ -233,7 +231,7 @@ class GpuStepBody:
                 if gpu_start is not None:
                     gpu_end = torch.Event(device=self.device, enable_timing=True)
                     gpu_end.record(execution_stream)
-                    self.timer.record_gpu_span(gpu_start, gpu_end, step_key(batch.node_name, batch.graph_walk))
+                    profiler.record_gpu_span(gpu_start, gpu_end, step_key(batch.node_name, batch.graph_walk))
                     laps.lap("gpu_exec_events")
             return outputs
         finally:
@@ -253,10 +251,10 @@ class GpuStepBody:
             )
             laps.lap("finalize_batch")
             if timed:
-                self.timer.record(
+                phase_record(
                     "worker.gpu_thread.total", _time.perf_counter() - t_start,
                 )
-                self.timer.record(
+                phase_record(
                     "worker.gpu_thread.total.cpu", _time.thread_time() - c_start,
                 )
                 set_step_key(None)
@@ -331,7 +329,7 @@ class GpuStepBody:
 
 class StepExecutor:
     def __init__(
-        self, services: WorkerServices, layout: WorkerLayout, timer: PhaseTimer,
+        self, services: WorkerServices, layout: WorkerLayout,
         lockstep: Lockstep, lifecycle: RequestLifecycle, preemption: Preemption, *,
         wakeup_event=None, metrics: WorkerMetrics | None = None,
         profile_info: WorkerProfileInfo | None = None,
@@ -348,7 +346,6 @@ class StepExecutor:
         self.streams = services.streams
         self._rebuilds = services.rebuilds
         self._layout = layout
-        self.timer = timer
         self.lockstep = lockstep
         self.lifecycle = lifecycle
         self.preemption = preemption
@@ -362,7 +359,7 @@ class StepExecutor:
         self._process_cpus = process_cpus
         self._host_copies = HostCopies(device=services.device, device_capability=self.device_capability)
         self._body = GpuStepBody(
-            services=services, timer=timer, lockstep=lockstep, lifecycle=lifecycle,
+            services=services, lockstep=lockstep, lifecycle=lifecycle,
             host_copies=self._host_copies, device_capability=self.device_capability, enable_nvtx=enable_nvtx,
             tensor_streams=layout.tensor_streams, inline_carried=layout.inline_carried,
         )
@@ -415,7 +412,7 @@ class StepExecutor:
         2.12 dynamo's config is process-wide, and a plan thread whose initializer ran at its first
         pre-plan could read and write the recompile limit while the GPU thread's compiled call patches it
         (``with_recompile_limit``). ``apply_dynamo_config`` never lowering the limit covers a limit
-        raised before the pools start (a DiT's, at compile time), not that interleaving. A failed
+        raised before the pools start, not that interleaving. A failed
         initializer also stops the worker here rather than failing every step."""
         if self._serial_steps:
             self._init_engine_thread()
@@ -594,14 +591,14 @@ class StepExecutor:
 
         if not engine.can_pre_plan(spec_batch.node_name):
             return False
-        if self.timer.period:
+        if profiler.PHASE_PERIOD:
             sb = speculation.scheduled_batch
             set_step_key(step_key(sb.node_name, sb.graph_walk))
         try:
             if pending is not None:
                 # A step N this slow (a long admit, say) skips the pre-plan
                 # rather than holding plan_executor; exec plans N+1 inline.
-                with self.timer.span("worker.plan_thread.await_commit"):
+                with span("worker.plan_thread.await_commit"):
                     committed = pending.node_batch.commit_done.wait(timeout=10.0)
                 if not committed:
                     logger.warning(
@@ -609,11 +606,11 @@ class StepExecutor:
                         "batch N commit; skipping pre-plan", self.worker_id,
                     )
                     return False
-            with self.timer.span("worker.plan_thread.reserve_slot"):
+            with span("worker.plan_thread.reserve_slot"):
                 leased = engine.reserve_replay_slot(spec_batch) is not None
             if not leased:
                 return False  # eager, or no batched capture for this shape
-            with self.timer.span(
+            with span(
                 "worker.plan_thread.pre_plan",
                 cpu="worker.plan_thread.pre_plan.cpu",
             ):
@@ -623,7 +620,7 @@ class StepExecutor:
             self.reset_skip_plan_flags(spec_batch)
             return False
         finally:
-            if self.timer.period:
+            if profiler.PHASE_PERIOD:
                 set_step_key(None)
 
     def reset_skip_plan_flags(self, spec_node_batch: ExecutingBatch) -> None:
@@ -695,10 +692,10 @@ class StepExecutor:
         if self.device.type == "cpu":
             return
         if batch_N.node_batch.completion_event is not None:
-            with self.timer.span("worker.postprocess.event_sync"):
+            with span("worker.postprocess.event_sync"):
                 batch_N.node_batch.completion_event.synchronize()
         else:
-            with self.timer.span("worker.postprocess.device_sync"):
+            with span("worker.postprocess.device_sync"):
                 torch.accelerator.synchronize(self.device)
 
     def _finish_rebuild_rows(self, batch_N: PendingBatch, outputs: BatchedModelOutput) -> None:
@@ -754,13 +751,13 @@ class StepExecutor:
     ):
         # Stage stopwatch named like the NVTX ranges below; a clock stamp, not
         # a nested `_span`, because of the two early returns.
-        _pp_t = _time.perf_counter() if self.timer.period else 0.0
+        _pp_t = _time.perf_counter() if profiler.PHASE_PERIOD else 0.0
         def _pp_stage(name: str) -> None:
             nonlocal _pp_t
-            if not self.timer.period:
+            if not profiler.PHASE_PERIOD:
                 return
             now = _time.perf_counter()
-            self.timer.buf[f"worker.postprocess.{name}"].append(now - _pp_t)
+            profiler.phase_buffer()[f"worker.postprocess.{name}"].append(now - _pp_t)
             _pp_t = now
 
         self._finish_rebuild_rows(batch_N, outputs)
@@ -923,13 +920,13 @@ class StepExecutor:
         # release, so a concurrent caller gets "Already mutably borrowed"
         # rather than blocking.
         rt = self._graph_runtime
-        _t_rt = _time.perf_counter() if self.timer.period else 0.0
+        _t_rt = _time.perf_counter() if profiler.PHASE_PERIOD else 0.0
         step = rt.begin_postprocess(request)
-        rt_time = _time.perf_counter() - _t_rt if self.timer.period else 0.0
+        rt_time = _time.perf_counter() - _t_rt if profiler.PHASE_PERIOD else 0.0
         stored = None
         sent_here = False
         while step.need is not PostprocessNeed.DONE:
-            _t = _time.perf_counter() if self.timer.period else 0.0
+            _t = _time.perf_counter() if profiler.PHASE_PERIOD else 0.0
             if step.need is PostprocessNeed.STOPS:
                 model_stops = self._check_stops(batch_N, outputs, cpu_outputs, host_rows, engine)
                 # after the request was built, which carries the step's other
@@ -937,7 +934,7 @@ class StepExecutor:
                 for rid in model_stops.ended:
                     rt.mark_partition_done(rid, batch_N.partition)
                 stage = "check_stop"
-                _t_rt = _time.perf_counter() if self.timer.period else 0.0
+                _t_rt = _time.perf_counter() if profiler.PHASE_PERIOD else 0.0
                 step = rt.resume_postprocess(
                     stops=model_stops.stops, dropped=model_stops.dropped,
                     withheld=_withheld_by_signal(batch_N.node_batch.withheld_outputs),
@@ -959,20 +956,20 @@ class StepExecutor:
                     batch_N, outputs, request, step, cpu_outputs, host_rows, engine,
                 )
                 stage = "store_tensors"
-                _t_rt = _time.perf_counter() if self.timer.period else 0.0
+                _t_rt = _time.perf_counter() if profiler.PHASE_PERIOD else 0.0
                 step = rt.resume_postprocess(stored=route_tensors)
             else:
                 send = self._send_input(batch_N, request, step, stored, engine)
                 sent_here = True
                 stage = "send_prep"
-                _t_rt = _time.perf_counter() if self.timer.period else 0.0
+                _t_rt = _time.perf_counter() if profiler.PHASE_PERIOD else 0.0
                 step = rt.resume_postprocess(send=send)
-            if self.timer.period:
+            if profiler.PHASE_PERIOD:
                 now = _time.perf_counter()
-                self.timer.record(f"worker.postprocess.{stage}", _t_rt - _t)
+                phase_record(f"worker.postprocess.{stage}", _t_rt - _t)
                 rt_time += now - _t_rt
-        if self.timer.period:
-            self.timer.record("worker.postprocess.runtime", rt_time)
+        if profiler.PHASE_PERIOD:
+            phase_record("worker.postprocess.runtime", rt_time)
             _pp_t = _time.perf_counter()
 
         if self.enable_nvtx:
@@ -1283,8 +1280,8 @@ class StepExecutor:
         self._graph_runtime.update_dynamic_loop_iters(
             batch_N.node_batch.per_request_info, batch_N.partition,
         )
-        # Normally empty: cleanup_consumed_inputs took them before the route.
-        # Not empty if a completion ever precedes it, and then nobody else will.
+        # What a loop held for its next iteration, once it ends. cleanup_consumed_inputs
+        # took the rest before the route, unless a completion ever precedes it.
         if route_output.freed_inputs.uuids:
             self.tensor_manager.cleanup_collectable(*route_output.freed_inputs)
         # a request whose outputs the transfer engine refused failed alone: none of it is sent

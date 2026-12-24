@@ -2447,7 +2447,7 @@
     {
       "type": "timeseries",
       "title": "Prefix cache hit share",
-      "description": "Prompt tokens the prefix cache already held over tokens looked up (once per request); dashed: tokens looked up per second.",
+      "description": "Prompt tokens each component skipped over prompt tokens looked up, counting a request's whole prompt once and leaving out rebuilds; dashed: tokens looked up per second.",
       "datasource": {
         "type": "prometheus",
         "uid": "prom"
@@ -3495,6 +3495,58 @@
           },
           "expr": "sum by (component) (rate(mstar_spec_accepted_tokens_total{model_name=~\"$model\"}[1m])) / sum by (component) (rate(mstar_spec_draft_tokens_total{model_name=~\"$model\"}[1m]))",
           "legendFormat": "{{component}}",
+          "range": true
+        }
+      ]
+    },
+    {
+      "id": 53,
+      "type": "timeseries",
+      "title": "Acceptance rate by draft position",
+      "description": "Share of verify rows that accepted the draft at each position, by verifying node. Position 0 is the first draft.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prom"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 192,
+        "w": 24,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": true
+          },
+          "color": {
+            "mode": "palette-classic"
+          },
+          "unit": "percentunit"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prom"
+          },
+          "expr": "sum by (component, position) (rate(mstar_spec_accepted_per_position_total{model_name=~\"$model\"}[1m])) / on (component) group_left sum by (component) (rate(mstar_spec_verify_rows_total{model_name=~\"$model\"}[1m]))",
+          "legendFormat": "{{component}} position {{position}}",
           "range": true
         }
       ]

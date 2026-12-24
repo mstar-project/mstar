@@ -22,7 +22,7 @@ from mstar.engine.engine import Engine, ExecutingBatch
 from mstar.engine.resources import SamplingReqConfig
 from mstar.engine.resources.dsa.config import INDEX_PLANES
 from mstar.engine.resources.dsa.manager import DSAManager
-from mstar.engine.resources.dsa.prefill import EAGER_PREFILL_KEY, PREFILL_CHUNK_TOKENS
+from mstar.engine.resources.dsa.prefill import PREFILL_CHUNK_TOKENS
 from mstar.engine.resources.kv import manager as kv_mod
 from mstar.engine.resources.kv.config import AuxPlanes, KVReqConfig
 from mstar.engine.resources.kv.transfer import TransferEngineInfo
@@ -110,7 +110,7 @@ def _engine(long_context: bool, seed: int = 0, pages: int | None = None, kda_max
             my_entity_id="e", my_session_id="s", transfer_engine=LocalTransferEngine("localhost")),
         model=model,
     )
-    engine.set_chunking_policies(model.chunking_policy_of())
+    engine.configure_chunking(model, config)
     greedy = _GreedySampler()
     engine._resources[SAMPLER] = greedy
     engine._submodules["LLM"].resources[SAMPLER] = greedy
@@ -237,9 +237,7 @@ def test_a_long_context_node_keyed_for_prefix_reuse_loads_with_its_dsa_resource(
 
 
 def test_long_context_chunks_a_long_prompt_and_runs_its_later_chunks_eager():
-    """A captured prefill scores pools within its bucket, so a step with a row past its prompt's first chunk takes a
-    capture key no bucket has, and declares it too. The key reads where the chunk starts, which the engine puts in the
-    row's metadata: a speculated chunk's step leaves the row's chunk loop counter behind it, as `_batch` does."""
+    """DSA checks the prepared chunk's start even when the chunk loop counter lags behind it."""
     (policy,) = _model(True).get_chunking_policies()["LLM"]
     assert policy.chunkable and policy.walks == ("prefill",) and policy.max_batch_tokens == PREFILL_CHUNK_TOKENS
     assert _model(False).get_chunking_policies() == {}
@@ -249,15 +247,18 @@ def test_long_context_chunks_a_long_prompt_and_runs_its_later_chunks_eager():
     first = _batch("prefill", {1: prompt}, chunks={1: (0, 64)})
     assert sub.cg_key_info("prefill", first.per_request_info, first.per_request_input_metadata) is None
     engine.prepare_inputs(first)
+    dsa = engine._resources[INDEX_KEYS]
+    assert dsa.can_replay_step("prefill", first.inputs)
     engine.exec_and_postprocess(first)
     engine.finalize_batch(first)
     later = _batch("prefill", {1: prompt}, chunks={1: (64, 100)})
     assert [(meta.chunk_start, meta.is_final_chunk) for meta in (
         first.per_request_input_metadata[1], later.per_request_input_metadata[1])] == [(0, False), (64, True)]
-    assert sub.cg_key_info("prefill", later.per_request_info, later.per_request_input_metadata) == EAGER_PREFILL_KEY
+    assert sub.cg_key_info("prefill", later.per_request_info, later.per_request_input_metadata) is None
     engine.prepare_inputs(later)
+    assert not dsa.can_replay_step("prefill", later.inputs)
     step = sub.declare_step("prefill", [1], later.inputs, per_request_info=later.per_request_info)
-    assert step.cg_key_info == EAGER_PREFILL_KEY
+    assert step.cg_key_info is None
     assert sub.cg_key_info("decode", later.per_request_info, later.per_request_input_metadata) is None
 
 

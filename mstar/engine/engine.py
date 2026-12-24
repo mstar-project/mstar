@@ -31,7 +31,7 @@ from mstar.engine.accelerator_graph_runner import (
     fail_if_required_regions_dropped,
     plan_captures,
 )
-from mstar.engine.chunking import DEFAULT_MIN_CHUNK_TOKENS, ChunkingManagement, ChunkRange
+from mstar.engine.chunking import ChunkingManagement, ChunkRange
 from mstar.engine.fp32_precision import Fp32Precision, cudnn_benchmark, fp32_precision_scope, node_fp32_precision
 from mstar.engine.precision import NodePrecision
 from mstar.engine.resources import (
@@ -88,11 +88,9 @@ from mstar.model.submodule_base import (
     ARNodeSubmodule,
     BatchedModelOutput,
     BatchedStopCheck,
-    ChunkingPolicy,
     HostRows,
     InputMetadata,
     InputSeqLenInfo,
-    LazyRequestStates,
     ModelInputsFromEngine,
     NodeInputs,
     NodeSubmodule,
@@ -291,6 +289,8 @@ class SubmoduleManagement:
     # the keys of the node's resources that can run lean (`Resource.lean_capture`),
     # in declaration order
     lean_keys: tuple[str, ...] = field(init=False, default=())
+    # Only resources with a per-step replay restriction need a call on the lease path.
+    replay_checks: tuple[Resource, ...] = field(init=False, repr=False)
     # a lean set -> the twins a step of it tries (`lean_candidates`)
     _lean_candidates: dict[frozenset[str], tuple[frozenset[str], ...]] = field(
         init=False, default_factory=dict, repr=False,
@@ -298,6 +298,10 @@ class SubmoduleManagement:
 
     def __post_init__(self):
         self.lean_keys = tuple(key for key, res in self.resources.items() if res.lean_capture)
+        self.replay_checks = tuple(
+            res for res in self.resources.values()
+            if getattr(type(res), "can_replay_step", Resource.can_replay_step) is not Resource.can_replay_step
+        )
         self._slots = SlotRotation()
         # Two hazards want a second slot, both of them the host running ahead of
         # the GPU: pre-plan needs plan(N+1) to write buffers replay(N) isn't
@@ -937,6 +941,8 @@ class Engine:
         )
 
         for kv in self.paged_kv_caches():
+            if self._graph_runtime is not None:
+                kv.cache.rid_str = self._graph_runtime.get_rid_string
             if kv.nodes & self._tp_leader_nodes:
                 kv.cache.journal = partial(self._journal, pool=kv.key)
 
@@ -946,8 +952,7 @@ class Engine:
         for node_name, submodule in submodules.items():
             # Inference only. `exec` is under no_grad, but `prepare_inputs` and
             # `postprocess_batch` are not, so anything they derive from a
-            # parameter would build a graph and pin its intermediates — for the
-            # whole request, once stashed in a `PerRequestState`.
+            # parameter would build a graph and pin its intermediates.
             submodule.requires_grad_(False)
             resources = {
                 label: self._resources[label] for label in node_to_resources.get(node_name, [])
@@ -1029,6 +1034,11 @@ class Engine:
     def verify_cuts(self) -> Mapping[str, VerifyCut]:
         """Node -> the token cut of its verify walk (`TokenStop.verify_walk`)."""
         return MappingProxyType(self._verify_cuts)
+
+    def prefix_tokens(self) -> Mapping[str, tuple[int, int]]:
+        """Node -> (prompt tokens looked up in its prefix cache, tokens of them skipped), cumulative
+        (`StepRunner.apply_cached_prefix`)."""
+        return MappingProxyType(self._runner.prefix_tokens)
 
     def spec_counts(self) -> Mapping[str, SpecCounts]:
         """Node -> its verifying sampler's acceptance counts (`SamplerHandle.spec`), whether the engine's token cut or
@@ -1630,9 +1640,16 @@ class Engine:
                 self._keyed_walks.setdefault(node, set()).update(
                     walk for label in declared[key].values() for walk in label.keys.walks
                 )
+        from mstar.engine.resources.kv.manager import KVManager
+
         for key, spec in specs_by_key.items():
             if key in self._resources and spec.depends_on() <= self._resources.keys():
-                self._resources[key].bind_dependencies({dep: self._resources[dep] for dep in spec.depends_on()})
+                dependencies = {dep: self._resources[dep] for dep in spec.depends_on()}
+                # an engine built without `validate_deployment` checks each reader of a pool here
+                for pool in dependencies.values():
+                    if isinstance(pool, KVManager) and (refusal := pool.read_refusal(spec)):
+                        raise ValueError(refusal)
+                self._resources[key].bind_dependencies(dependencies)
         for key, resource in self._resources.items():
             if key not in opened:
                 resource.close_prefix_cache()
@@ -2676,9 +2693,6 @@ class Engine:
             resources=submodule_mgmt.resources,
             piecewise_runners=submodule_mgmt.piecewise_runners,
             piecewise_leases=ctx.piecewise_leases,
-            # padding rows get their own states, like their cache streams:
-            # the submodule indexes this by step id, not by real rid
-            per_request_states=LazyRequestStates(submodule, rids),
             captured=lease is not None,
             # `inputs` is padded after the real rows under a lease
             real_seq_len=sum(inp.input_seq_len for inp in inputs[:len(request_ids)]),
@@ -3410,18 +3424,12 @@ class Engine:
     def get_max_batch_tokens(self, node_name: str, graph_walk: str) -> int | None:
         return self._chunking.max_batch_tokens(node_name, graph_walk)
 
-    def set_token_budgets(
-        self, overrides: Mapping[str, Any], walks: set[str],
-        combined_walk_of: Mapping[tuple[str, str], str] | None = None,
-        override_mixed: Collection[str] = (),
-        no_chunking: Collection[str] = (),
-        min_chunk_tokens: int = DEFAULT_MIN_CHUNK_TOKENS,
-    ) -> None:
-        self._chunking.set_budgets(
-            overrides, walks, combined_walk_of, override_mixed, no_chunking,
-            min_chunk_tokens,
-        )
+    def configure_chunking(self, model: "Model", model_config: Mapping[str, Any]) -> frozenset[str]:
+        """`ChunkingManagement.configure` on this engine's nodes, once the caches are open
+        (`_check_chunk_alignment`). Returns the nodes it runs whole under SP."""
+        off = self._chunking.configure(model, model_config)
         self._check_chunk_alignment()
+        return off
 
     def _check_chunk_alignment(self) -> None:
         """Refuse a budget under its node's `chunk_alignment`, and warn under three of
@@ -3457,10 +3465,15 @@ class Engine:
             self._chunk_alignment[node_name] = align
         return align
 
-    def set_chunking_policies(
-        self, policies: Mapping[tuple[str, str], ChunkingPolicy],
-    ) -> None:
-        self._chunking.set_policies(policies)
+    def unaligned_rows(self, node_name: str, rids: Collection[int]) -> frozenset[int]:
+        """Those of ``rids`` whose cut chunks on ``node_name`` `chunk_alignment` doesn't bind:
+        no resource that declares one keeps their state at a chunk end
+        (`Resource.unaligned_rows`). Asked after the rows' prefix probe."""
+        rows = frozenset(rids)
+        for resource in self._submodules[node_name].resources.values():
+            if resource.chunk_alignment > 1:
+                rows &= frozenset(resource.unaligned_rows(rows))
+        return rows
 
     def walk_token_caps(self, node_name: str, graph_walk: str) -> dict[str, int] | None:
         return self._chunking.walk_caps(node_name, graph_walk)
@@ -3492,6 +3505,20 @@ class Engine:
         if info is None or rid is None:
             return info
         return self.unserved_len(node_name, graph_walk, request_info, rid, info.seq_len, info.seq_len, lease=True)
+
+    def next_step_len(
+        self, node_name: str, graph_walk: str, request_info: CurrentForwardPassInfo, rid: int,
+    ) -> int | None:
+        """What `input_sequence_len` will measure ``rid``'s next step of ``graph_walk`` at, known before the
+        step's inputs exist from the layout the request came with. None where no resource of the node has it.
+        Only at one rank does it leave out the cached prefix: above one, the probe answers only from a lease,
+        which this doesn't take, so the row measures whole."""
+        lens = {r.next_step_len(rid, node_name, graph_walk) for r in self._submodules[node_name].resources.values()}
+        lens.discard(None)
+        if len(lens) != 1:
+            return None
+        length = lens.pop()
+        return self.unserved_len(node_name, graph_walk, request_info, rid, length, length).seq_len
 
     def unserved_len(
         self, node_name: str, graph_walk: str, request_info: CurrentForwardPassInfo, rid: int,
@@ -3612,6 +3639,9 @@ class Engine:
         cg_runner = submodule_mgmt.accelerator_graph_runner
         if cg_runner is None:
             return None
+        for resource in submodule_mgmt.replay_checks:
+            if not resource.can_replay_step(ctx.graph_walk, batch.inputs):
+                return None
         # Which of the walk's captures this batch belongs to. The engine can't
         # derive it — what separates two captures of one walk is the model's
         # business (bagel: guidance on/off) — and the lease is taken before the

@@ -16,7 +16,7 @@ from mstar.model.submodule_base import ARNodeInputs
 
 def _without_config() -> Qwen3_5DenseModel:
     """The model built without its config, which its state declaration needs: it says instead that its LLM verifies
-    no drafts (`DeclaredDecoderModel.verify_draft_tokens`)."""
+    no drafts (`MultimodalDecoderModel.verify_draft_tokens`)."""
     model = object.__new__(Qwen3_5DenseModel)
     model.verify_draft_tokens = 0
     return model
@@ -74,12 +74,13 @@ def test_the_kernel_follows_a_packed_capture_not_the_spans(force_prefill, spans,
 @pytest.mark.parametrize("walk,inputs,length", [
     ("decode", {}, 1),
     ("prefill_text", {"text_inputs": [torch.zeros(7, dtype=torch.long)]}, 7),
-    ("prefill_vision", {"text_inputs": [torch.zeros(7, dtype=torch.long)]}, None),
+    ("prefill_vision", {"text_inputs": [torch.zeros(7, dtype=torch.long)]}, 7),
 ])
-def test_text_and_decode_rows_report_their_length(walk, inputs, length):
-    info = object.__new__(LLMSubmodule).get_input_sequence_len(walk, None, inputs)
+def test_prompt_and_decode_rows_report_their_length(walk, inputs, length):
+    llm = object.__new__(LLMSubmodule)
+    llm._media_walks = frozenset({"prefill_vision"})
 
-    assert (info.seq_len if info is not None else None) == length
+    assert llm.get_input_sequence_len(walk, None, inputs).seq_len == length
 
 
 def test_text_prefill_chunks_under_a_budget_that_fits_the_captures():

@@ -48,6 +48,7 @@ QUANTIZABLE_LINEARS = QuantizableLinears(
         "img_in", "txt_in", "norm_out_mod", "proj_out",
     ),
     input_amax={"double_blocks.*.txt_ff.linear_out": 5056.0},
+    formats=frozenset({"mxfp8", "nvfp4"}),
 )
 
 

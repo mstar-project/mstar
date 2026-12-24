@@ -671,10 +671,19 @@ class MicroScheduler:
                     chunkable |= chunks
             if continuing is not None:
                 row_tokens.update(self._measure_unstarted(continuing, taken.difference(starts)))
-        min_chunk = align = 1
+        min_chunk = align = unaligned_min = 1
+        unaligned: frozenset[int] = frozenset()
         if max_tokens is not None and row_tokens:
             align = engine.chunk_alignment(node_walk[0])
+            if align > 1:
+                # a row the node keeps no state for at a chunk end (one the prefix cache doesn't key) cuts anywhere,
+                # and a step of only such rows has a floor of no alignment either; asked after the measure's probe
+                unaligned = engine.unaligned_rows(node_walk[0], chunkable)
+                if chunkable <= unaligned:
+                    align = 1
             min_chunk = engine.min_chunk_tokens(max_tokens, align)
+            # those rows keep the floor without the alignment
+            unaligned_min = engine.min_chunk_tokens(max_tokens) if unaligned else min_chunk
             seq_lens = pre_existing_seq_lens() if pre_existing_seq_lens is not None else ()
             max_tokens -= _pre_existing_tokens(seq_lens, pre_existing_batch_size)
         budgeted = max_tokens is not None and bool(row_tokens)
@@ -687,6 +696,8 @@ class MicroScheduler:
             chunkable=chunkable,
             min_chunk_tokens=min_chunk,
             chunk_alignment=align,
+            unaligned=unaligned,
+            unaligned_min_chunk_tokens=unaligned_min,
             start_order=started,
         ), starts, resumed)
         if measured_past:
@@ -1486,8 +1497,10 @@ class MicroScheduler:
 
         Backlogged chunks count too: their graph nodes came off the queues
         when they were assembled, so the scan below cannot see them. A chunk
-        under `exclude_target` is left out like any other — the speculative
-        merge takes that one before its own rids, so it needs no yield.
+        under `exclude_target` is left out like any other. It needs no yield:
+        the speculative merge takes it along, or declines when prompts entering
+        from another node would leave it too little of the budget
+        (`Speculator._leaves_room`), and `next_batch` then runs it first.
 
         Only `exclude_target`'s own real walk is excluded: a ready row of
         another walk under the same combined walk is another target, which a

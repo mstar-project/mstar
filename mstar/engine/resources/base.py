@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from enum import IntEnum
@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from mstar.engine.resources.attn.workspace import WorkspacePool
     from mstar.engine.resources.context_parallel import ContextParallel
     from mstar.engine.resources.kv.transfer import TransferEngineInfo
+    from mstar.model.submodule_base import NodeInputs
 
 
 @dataclass(frozen=True)
@@ -162,11 +163,15 @@ class CachedPrefix(NamedTuple):
     """How much of a walk's input a resource already holds for ``label``.
 
     ``tokens`` counts the walk's leading inputs held, and ``position`` is the
-    stream's position counter once they are skipped.
+    stream's position counter once they are skipped. The walk starts ``start``
+    tokens into a prompt of ``prompt`` keyed tokens. ``prompt`` is None where the
+    lookup isn't the prompt's own, as for a rebuild, which finds its own pages.
     """
     label: str
     tokens: int
     position: int
+    start: int = 0
+    prompt: int | None = None
 
 
 @dataclass(slots=True)
@@ -276,6 +281,16 @@ class Resource(ResidentHooks, ABC):
         ``spec`` is None when the caller asks about the step alone."""
         return self.can_capture()
 
+    def can_replay_step(self, graph_walk: str, inputs: Sequence[NodeInputs] | None) -> bool:
+        """Whether this step can replay a whole-forward capture, before bucket selection.
+
+        Unlike `can_capture_step`, this sees the real, unpadded rows. Before input preparation
+        the plan thread passes None. Return False then to defer the decision until the inputs
+        are ready. A refusal on prepared inputs runs the step eagerly. Use only facts shared
+        by all ranks.
+        """
+        return True
+
     @property
     def deferred_bytes(self) -> int:
         """Device memory this resource keeps free for tensors it holds none of at load, which the capture plan
@@ -362,11 +377,22 @@ class Resource(ResidentHooks, ABC):
         resource that holds only some lengths."""
         return prefix
 
+    def next_step_len(self, rid: str, node_name: str, graph_walk: str) -> int | None:
+        """The tokens the request's next step of this walk writes, for a resource that was handed them with the
+        request, before the step's inputs exist (`Engine.next_step_len`). None where it can't say."""
+        return None
+
     @property
     def chunk_alignment(self) -> int:
         """Tokens a cut prefill chunk is a multiple of, so that each chunk starts on a
         position this resource can keep state at (`Engine.chunk_alignment`). 1 cuts anywhere."""
         return 1
+
+    def unaligned_rows(self, rids: Collection[str]) -> Collection[str]:
+        """Those of ``rids`` whose state this resource keeps at no chunk end, so their cut
+        chunks don't take `chunk_alignment` (`Engine.unaligned_rows`)."""
+        del rids
+        return ()
 
     def apply_cached_prefix(
         self, rid: str, node_name: str, graph_walk: str,
@@ -502,6 +528,10 @@ class Resource(ResidentHooks, ABC):
         A resource that overrides it asks nothing more of a waiting request (`ask` returns None) only once `reserve`
         would take nothing for it, and the request may then start wherever it stands in this resource's queue."""
         return 0
+
+    def bind_oldest_return(self, is_oldest_return: Callable[[str], bool]) -> None:
+        """Provide the predicate for the oldest asker waiting to return on this resource."""
+        return
 
     def unreserve(self, rid: str) -> None:
         """Give back what `reserve` took, because another resource ``rid`` asks didn't fit."""

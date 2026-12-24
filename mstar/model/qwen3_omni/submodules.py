@@ -40,7 +40,6 @@ from mstar.engine.state import (
     SubmoduleStep,
     at_last_token,
     host,
-    kernel_setting,
     last_sampled,
     position,
     positions,
@@ -75,8 +74,6 @@ from mstar.model.qwen3_omni.config import (
     THINKER_MIXED,
     THINKER_SAMPLER,
     THINKER_TEXT_DECODE,
-    VISION_ATTN,
-    VISION_TOKENS,
     Qwen3OmniModelConfig,
 )
 from mstar.model.qwen3_omni.qwen3_omni_model import (
@@ -188,18 +185,6 @@ class VisionEncoderSubmodule(PackedBlockLoopEncoder):
 
     def __init__(self, vision_encoder: Qwen3OmniVisionTower, config: Qwen3OmniModelConfig):
         super().__init__(vision_encoder, config.vision, "vision_embeds")
-
-    def bind_state(self, handles: Mapping[str, Any]) -> None:
-        self.vision = handles[VISION_TOKENS]
-
-    def _declare(
-        self, rows: Sequence[tuple[Any, Mapping[str, Sequence[int]]]], attention: bool = True,
-    ) -> SubmoduleStep:
-        state = {VISION_TOKENS: ArrayStep()} if attention else {}
-        return SubmoduleStep(segments=super()._declare(rows).segments, state=state)
-
-    def max_segments_per_step(self) -> int:
-        return kernel_setting(self.vision, VISION_ATTN, "max_segments_per_step")
 
     def compile_regions(self) -> dict[str, list[tuple]]:
         """Each block compiles on its own, dynamic in the patch count, as Qwen3.5's blocks do: uncompiled, the

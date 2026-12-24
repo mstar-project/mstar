@@ -22,14 +22,15 @@ The tower (``self.model``) provides:
 - ``project(encoded, **tensors) -> embeds``: everything after it
 
 Each takes every tensor of ``tensor_inputs`` and ignores those it does not
-use. ``config`` has ``hidden_size`` and ``head_dim``; the attention is
-declared under ``mstar.model.keys.VISION_ATTN``. The node sends its
+use. ``config`` has ``hidden_size`` and ``head_dim``. The model declares the
+patches as the array ``VISION_TOKENS`` and their attention as its read
+``VISION_ATTN`` (``mstar.model.keys``). The node sends its
 ``output`` (on the VLM scaffold, its `MediaEncoder`'s). A tower whose block
 loop returns more than the hidden states (Qwen3-Omni's deepstack taps) adds
 them to the region's outputs in `_capture_block_loop` and reads them off the
 replay in its own `forward_batched`.
 
-A replay's attention plan holds at most the resource's
+A replay's attention plan holds at most the read's
 ``max_segments_per_step`` segments under each label. A batch that would
 overflow it or the top patch bucket (of the ladder the region was captured
 on, the serving config's ``prefill_token_buckets`` where it names the region)
@@ -51,9 +52,8 @@ from mstar.engine.accelerator_graph_config import (
     PiecewisePackedConfig,
 )
 from mstar.engine.engine import ExecutingBatch
-from mstar.engine.resources.attn.config import AttentionStep
-from mstar.engine.resources.step import Segment, SlotLease, SubmoduleStep
-from mstar.model.keys import VISION_ATTN
+from mstar.engine.state import ArrayStep, Segment, SlotLease, SubmoduleStep, kernel_setting
+from mstar.model.keys import VISION_ATTN, VISION_TOKENS
 from mstar.model.multimodal import MEDIA_LAYOUT, media_grids
 from mstar.model.submodule_base import ModelInputsFromEngine, NodeInputs, NodeSubmodule
 
@@ -104,12 +104,14 @@ class PackedBlockLoopEncoder(NodeSubmodule):
                 f"{list(self.SEGMENT_LABELS)}"
             )
 
+    def bind_state(self, handles: Mapping[str, Any]) -> None:
+        self.vision = handles[VISION_TOKENS]
+
     def _declare(
         self, rows: Sequence[tuple[Any, Mapping[str, Sequence[int]]]], attention: bool = True,
     ) -> SubmoduleStep:
-        """The node's step: each row's spans under each label, all
-        non-causal on the one vision attention resource (none when not
-        ``attention``)."""
+        """Each row's spans under each label, and the tower's attention as a step of ``VISION_TOKENS`` (none when
+        not ``attention``: the replayed block loop's region declares it)."""
         return SubmoduleStep(
             segments=[
                 Segment(request_id=rid, label=label, span=span)
@@ -117,7 +119,7 @@ class PackedBlockLoopEncoder(NodeSubmodule):
                 for label in self.SEGMENT_LABELS
                 for span in lengths[label]
             ],
-            steps={VISION_ATTN: AttentionStep(causal=False)} if attention else {},
+            state={VISION_TOKENS: ArrayStep()} if attention else {},
         )
 
     def declare_step(
@@ -194,8 +196,8 @@ class PackedBlockLoopEncoder(NodeSubmodule):
         return {VISION_BLOCK_LOOP: self._block_loop}
 
     def max_segments_per_step(self) -> int:
-        """The ceiling on segments per step of the vision attention resource under ``VISION_ATTN``."""
-        return self.node_resources[VISION_ATTN].max_segments_per_step
+        """The ceiling on segments per step of the read ``VISION_ATTN``, a YAML override included."""
+        return kernel_setting(self.vision, VISION_ATTN, "max_segments_per_step")
 
     def _fits_capture(self, inputs: list[NodeInputs]) -> bool:
         """Whether the batch fits one replay (`_fits_replay`), under every
