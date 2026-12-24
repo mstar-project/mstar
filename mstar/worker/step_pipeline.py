@@ -224,6 +224,13 @@ class StepPipeline:
             return
         self.speculator.chain_ended()
 
+        if self.ingest.has_deferred:
+            # A wait on N held messages back. They come before the next step: a
+            # follower's head may need the room a held REMOVE frees, and a held
+            # request no longer wakes the idle wait below.
+            self._deferred_teardown(laps)
+            self._preamble(laps)
+
         if finished_node in self._stream_consumer_nodes:
             # The preamble polled while N ran, and refused the next chunk of each
             # row N held. N is post-processed now, so offer those chunks again:

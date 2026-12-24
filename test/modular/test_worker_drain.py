@@ -304,6 +304,56 @@ def test_wait_keeps_new_request_and_removals_in_order_across_polls():
     assert delivered == [("new", "new"), ("remove", "new"), ("remove", "old")]
 
 
+def _pass_after_a_wait(w, messages, seen):
+    """One pass whose wait on step N reads ``messages``; ``seen`` runs where the next step is picked."""
+    inbox = [messages]
+    w.communicator.get_all_new_messages = lambda: inbox.pop() if inbox else []
+    refused = SimpleNamespace(admit_error=ValueError())  # so the pass counts no turn for it
+    w.pipeline.pending = SimpleNamespace(node_name="LLM", node_batch=refused)
+
+    def finish(laps):
+        w.pipeline.pending = None
+        w.pipeline._service_gpu_teardown()
+
+    preamble = w.pipeline._preamble
+    w.pipeline._preamble = lambda laps: None if w.pipeline.pending is not None else preamble(laps)
+    w.pipeline._await_admit_settled = lambda pending: None
+    w.pipeline._finish_chain_step = finish
+    w.speculator.build = lambda pending: (None, None)
+    w.pipeline._next_batch = lambda target: seen()
+    w.communicator.wait_for_work = lambda ms: None
+    w.ingest.check_ready_tensors = w.ingest.poll_stream_buffers = lambda: None
+    w.pipeline._pass()
+
+
+def _new_request(rid):
+    return WorkerMessage(WorkerMessageType.NEW_REQUEST, NewRequest(
+        rid, [], {}, [], CurrentForwardPassInfo(rid, "decode", 0, 0, 10), {},
+    ))
+
+
+def test_a_remove_held_in_a_wait_lands_before_a_follower_picks_its_next_step():
+    """Rank 0 sent the step after the REMOVE, and may have given it the room the REMOVE frees."""
+    w = _worker(known_rids=("old", "next"), is_follower=True)
+    w.lockstep._last_popped_seq = 7
+    w.ingest._handlers[WorkerMessageType.NEW_REQUEST] = lambda body: None
+    at_pick = []
+    _pass_after_a_wait(w, [
+        _new_request("other"),
+        WorkerMessage(WorkerMessageType.REMOVE_REQUEST, RemoveRequest("old", MessageSource.TP_RANK_0, 7)),
+        WorkerMessage(WorkerMessageType.SCHEDULE_TP, ScheduleTPNode("LLM", "prefill", ["next"], spec_seq=8)),
+    ], lambda: at_pick.append((list(w.forced), w.lockstep.follow_head().spec_seq)))
+    assert at_pick == [(["old"], 8)]
+
+
+def test_a_request_held_in_a_wait_is_seen_by_the_next_pick():
+    w = _worker()
+    admitted, at_pick = [], []
+    w.ingest._handlers[WorkerMessageType.NEW_REQUEST] = lambda body: admitted.append(body.request_id)
+    _pass_after_a_wait(w, [_new_request("new")], lambda: at_pick.append(list(admitted)))
+    assert at_pick == [["new"]]
+
+
 def test_wait_queues_tp_heads_before_acking_drains():
     w = _worker(known_rids=("old",), is_follower=True)
     head = ScheduleTPNode(node_name="LLM", graph_walk="decode", request_ids=["old"])

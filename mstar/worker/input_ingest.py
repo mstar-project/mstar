@@ -118,6 +118,11 @@ class InputIngest:
 
     # -- messages -------------------------------------------------------------
 
+    @property
+    def has_deferred(self) -> bool:
+        """Whether a completion wait held messages back for the next message pass."""
+        return bool(self._deferred_messages)
+
     def process_messages(self) -> None:
         messages = self._communicator.get_all_new_messages()
         if self._deferred_messages:
