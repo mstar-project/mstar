@@ -189,6 +189,9 @@ class DeepseekOCRModel(MultimodalDecoderModel):
             return text.strip()
         return (f"{IMAGE_TOKEN}\n" * num_images + text).strip()
 
+    def warmup_preprocess(self) -> None:
+        """Nothing to build: `_prompt_ids` calls the tokenizer itself, not `encode_ids`."""
+
     def _prompt_ids(self, parts: list[PromptPart], raw: dict[str, list[torch.Tensor]], **kwargs) -> torch.Tensor:
         text = self.render(parts, len(raw.get("image", ())))
         if not text:

@@ -158,6 +158,9 @@ class HiggsAudioModel(MultimodalDecoderModel):
     # greedy decoding (``sampling_defaults``). ``language`` and ``timestamps``
     # from the transcription adapter are not read.
 
+    def warmup_preprocess(self) -> None:
+        """Nothing to build: `_prompt_ids` calls the tokenizer itself, not `encode_ids`."""
+
     def _prompt_ids(
         self, parts: list[PromptPart], raw: dict[str, list[torch.Tensor]], **kwargs,
     ) -> torch.Tensor:
