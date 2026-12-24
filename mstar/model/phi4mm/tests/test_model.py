@@ -35,14 +35,14 @@ def parts(*items):
 def test_the_prompt_is_the_processors(model):
     """The reference's ``<|user|><|image_1|>{text}<|end|><|assistant|>``, the image a
     single pad (expanded to its rows at intake), tokenized as the processor does."""
-    from transformers import GPT2TokenizerFast
+    from tokenizers import Tokenizer
 
-    tok = GPT2TokenizerFast.from_pretrained(SNAPSHOT)
-    text = "Describe this image in two sentences."
+    tok = Tokenizer.from_file(f"{SNAPSHOT}/tokenizer.json")
+    text = "What's in this image?\n\nAnswer in 2 sentences."
     ids = model._prompt_ids(parts(("image", None), ("text", text)), {})
-    assert ids.tolist() == tok(f"<|user|><|endoftext10|>{text}<|end|><|assistant|>").input_ids
+    assert ids.tolist() == tok.encode(f"<|user|><|endoftext10|>{text}<|end|><|assistant|>").ids
     ids = model._prompt_ids(parts(("text", "hi")), {})
-    assert ids.tolist() == tok("<|user|>hi<|end|><|assistant|>").input_ids
+    assert ids.tolist() == tok.encode("<|user|>hi<|end|><|assistant|>").ids
 
 
 def test_stop_ids_union_generation_config_and_tokenizer(model):

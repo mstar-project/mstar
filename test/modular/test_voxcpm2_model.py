@@ -179,7 +179,8 @@ def checkpoint(tmp_path, monkeypatch):
     import transformers
 
     (tmp_path / "config.json").write_text(json.dumps(TINY))
-    monkeypatch.setattr(transformers.LlamaTokenizerFast, "from_pretrained", classmethod(lambda cls, path: _Tokenizer()))
+    monkeypatch.setattr(transformers.PreTrainedTokenizerFast, "from_pretrained",
+                        classmethod(lambda cls, path: _Tokenizer()))
     return tmp_path
 
 

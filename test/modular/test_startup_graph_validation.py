@@ -948,7 +948,7 @@ def _voxcpm2(name, model_kwargs, tmp_path, monkeypatch):
     from mstar.model.voxcpm2.config import VoxCPM2Config
     monkeypatch.setattr(voxcpm2_model, "_resolve_metadata", lambda repo_id, cache_dir: str(tmp_path))
     monkeypatch.setattr(VoxCPM2Config, "from_pretrained", classmethod(lambda cls, path: cls()))
-    monkeypatch.setattr(transformers.LlamaTokenizerFast, "from_pretrained",
+    monkeypatch.setattr(transformers.PreTrainedTokenizerFast, "from_pretrained",
                         classmethod(lambda cls, path: types.SimpleNamespace(get_vocab=dict)))
     return _constructed(name, model_kwargs)
 
