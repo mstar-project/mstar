@@ -54,6 +54,7 @@ from mstar.model.components.qwen3_vit import (
     # the tower's 2D patch grid, not the Thinker's 3D MRoPE ids
     vision_position_ids as vision_grid_position_ids,
 )
+from mstar.model.multimodal import BytePatchNormalizer, normalize_byte_patches
 from mstar.model.qwen3_omni.components.code2wav import Qwen3OmniMoeCode2Wav
 from mstar.model.qwen3_omni.components.rope import (
     compute_3d_cos_sin,
@@ -181,8 +182,10 @@ class VisionEncoderSubmodule(PackedBlockLoopEncoder):
 
     def __init__(
         self, vision_encoder: Qwen3OmniVisionTower, config: Qwen3OmniModelConfig, max_pass_patches: int | None = None,
+        pixel_normalizer: BytePatchNormalizer | None = None,
     ):
         super().__init__(vision_encoder, config.vision, "vision_embeds", max_pass_patches)
+        self._pixel_normalizer = pixel_normalizer
 
     def grids(self, fwd_info: CurrentForwardPassInfo) -> list[tuple[int, int, int]]:
         """The step's one image or video grid, off its metadata (``VISION_GRID``)."""
@@ -238,7 +241,7 @@ class VisionEncoderSubmodule(PackedBlockLoopEncoder):
         """Returns ``vision_embeds`` ``[merged_tokens, out_hidden]`` and one
         ``deepstack`` tensor of that size per deepstack block."""
         tower = self.model
-        hidden, cos, sin = tower.embed(**tensors)
+        hidden, cos, sin = self._embed(**tensors)
         out = self._replay_block_loop(engine_inputs, hidden, cos, sin, segment_lengths)
         if out is None:
             encoded = tower.encode(hidden, cos, sin)
@@ -248,6 +251,12 @@ class VisionEncoderSubmodule(PackedBlockLoopEncoder):
             encoded = out.get_view("hidden"), taps
         embeds, deepstack = tower.merge(*encoded)
         return {self.output: [embeds], "deepstack": deepstack}
+
+    def _embed(self, pixel_values: torch.Tensor, **tensors: torch.Tensor):
+        # an image's patches come as bytes, and a video's normalized
+        if pixel_values.dtype == torch.uint8:
+            pixel_values = normalize_byte_patches(pixel_values, self._pixel_normalizer)
+        return self.model.embed(pixel_values, **tensors)
 
 
 # ===================================================================
