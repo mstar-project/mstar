@@ -646,14 +646,14 @@ def _qwen3_5_on_two_sp_ranks(tp, placed, shard, tmp_path, monkeypatch, kv=None, 
     llm, = (group for group in config["node_groups"] if group["node_names"] == ["LLM"])
     llm.update(ranks=list(range(2 * tp)), tp_size=tp, sp_size=2)
     resources = config["resources"]
-    if placed:
-        resources["kv_cache"] = {"context_parallel": True}
+    # SP runs prompts whole, so the pool can't be sized at boot
+    resources["kv_cache"] = {"context_parallel": True} if placed else {}
     if shard is not None:
         resources["llm_shard"] = shard
         # its steps split, which AITER's GDN kernels (AUTO on a ROCm torch build) refuse
         resources["linear_attn"] = {"backend": "flashinfer"}
     if kv:
-        resources.setdefault("kv_cache", {}).update(kv)
+        resources["kv_cache"].update(kv)
     if state:
         resources["gdn_state"].update(state)
     path = tmp_path / "cfg.yaml"
