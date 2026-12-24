@@ -17,7 +17,6 @@ from mstar.worker.chunk_loops import ChunkLoops
 from mstar.worker.input_ingest import InputIngest
 from mstar.worker.lockstep import Lockstep
 from mstar.worker.micro_scheduler import MicroScheduler
-from mstar.worker.phase_timer import PhaseTimer
 from mstar.worker.preemption import Preemption
 from mstar.worker.rebuild import Rebuilds
 from mstar.worker.request_lifecycle import RequestLifecycle
@@ -118,7 +117,7 @@ class _AllNodes(frozenset):
 
 def make_worker(
     *, graph_runtime=None, worker_id="w0", device=torch.device("cpu"), wakeup_event=None, metrics=None,
-    profile_info=None, timer=None, launch_wait_s=0.0, max_consecutive_spec=1024, peek=True,
+    profile_info=None, launch_wait_s=0.0, max_consecutive_spec=1024, peek=True,
     enable_nvtx=False, enable_prof=False, async_sched=(False, None), rebuilds=None, **named,
 ) -> Worker:
     """A ``Worker`` with no threads, sockets or engines, leading and following
@@ -138,7 +137,6 @@ def make_worker(
     worker.worker_id, worker.device, worker.layout = worker_id, device, layout
     worker.enable_nvtx, worker.enable_prof = enable_nvtx, enable_prof
     worker.profile_info = profile_info if profile_info is not None else WorkerProfileInfo()
-    worker.timer = timer if timer is not None else PhaseTimer(worker_id=worker_id, enable_nvtx=enable_nvtx, period=0)
     worker.wakeup_event = wakeup_event
     worker._metrics = metrics
     worker._graph_runtime = graph_runtime
@@ -182,17 +180,17 @@ def make_worker(
         wakeup_event=wakeup_event, metrics=metrics, enable_nvtx=enable_nvtx, set_rebuildable=worker._set_rebuildable,
     ))
     component("executor", lambda: StepExecutor(
-        services=services, layout=layout, timer=worker.timer, lockstep=worker.lockstep,
+        services=services, layout=layout, lockstep=worker.lockstep,
         lifecycle=worker.lifecycle, preemption=worker.preemption, wakeup_event=wakeup_event, metrics=metrics,
         profile_info=worker.profile_info, enable_nvtx=enable_nvtx, enable_prof=enable_prof,
     ))
     component("speculator", lambda: Speculator(
         services=services, layout=layout, scheduler=worker.scheduler, lifecycle=worker.lifecycle,
-        lockstep=worker.lockstep, admission=worker.admission, timer=worker.timer,
+        lockstep=worker.lockstep, admission=worker.admission,
         max_consecutive=max_consecutive_spec, peek=peek, enable_nvtx=enable_nvtx,
     ))
     component("pipeline", lambda: StepPipeline(
-        services=services, layout=layout, timer=worker.timer, lifecycle=worker.lifecycle,
+        services=services, layout=layout, lifecycle=worker.lifecycle,
         lockstep=worker.lockstep, admission=worker.admission, scheduler=worker.scheduler,
         executor=worker.executor, ingest=worker.ingest, speculator=worker.speculator, preemption=worker.preemption,
         metrics=metrics,
