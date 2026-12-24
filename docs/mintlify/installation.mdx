@@ -33,10 +33,12 @@ Don't use Ubuntu's own `nvidia-cuda-toolkit` package. On Ubuntu 24.04 it is CUDA
 ## Install the Linux wheel {#install-from-pypi}
 
 ```bash
-uv venv --python 3.12 --seed
+uv venv --managed-python --python 3.12 --seed
 source .venv/bin/activate
 uv pip install --torch-backend=auto 'mstar-ai[bagel]'
 ```
+
+`--managed-python` makes uv use its own Python, which has the C headers that kernel builds need. Ubuntu's Python has them only with the `python3-dev` package installed.
 
 The package on PyPI is called `mstar-ai`, and you import it as `mstar`. The wheel includes the Rust extension, the HTTP server and the default deployment configs. `--torch-backend=auto` picks the PyTorch build that matches your driver.
 
@@ -117,7 +119,7 @@ Start in a fresh environment, on the machine that will serve the model. You need
 ```bash
 git clone https://github.com/mstar-project/mstar.git
 cd mstar
-uv venv --python 3.12 --seed
+uv venv --managed-python --python 3.12 --seed
 source .venv/bin/activate
 uv pip install --torch-backend=auto -e '.[bagel]'
 uv pip install maturin
