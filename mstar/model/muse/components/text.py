@@ -53,6 +53,7 @@ class GatedQKVParallelLinear(QKVParallelLinear):
             total_num_kv_heads=total_num_kv_heads, bias=False,
         )
         self.q_size = self.num_heads // 2 * head_size
+        self.output_partition_sizes = [self.q_size, self.q_size, *self.output_partition_sizes[1:]]
 
     def weight_loader(
         self, param: nn.Parameter, loaded_weight: torch.Tensor,

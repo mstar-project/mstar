@@ -290,8 +290,8 @@ class Qwen3Model(MultimodalDecoderModel):
             )
         except TemplateError as exc:
             raise ValueError(f"the chat template refused the chat: {exc}") from exc
-        # the rendered text through the Rust backend in parallel chunks: a long prompt's
-        # single-threaded encode would hold up the data worker
+        # `encode_ids` runs on several threads: a long prompt's single-threaded encode would
+        # hold up the data worker
         return torch.tensor(encode_ids(self.tokenizer, text), dtype=torch.long)
 
     def get_node_precision(self, node_name: str) -> NodePrecision:

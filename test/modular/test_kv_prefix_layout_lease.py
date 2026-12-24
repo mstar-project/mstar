@@ -14,6 +14,7 @@ the cache keeps a copy of the page up to the image's end for a repeat to reuse.
 from __future__ import annotations
 
 import sys
+from array import array
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -26,7 +27,7 @@ from test_kv_prefix_correctness import _Node as _TextNode
 
 from mstar.api_server.data_worker import PreprocessWorkerThread
 from mstar.engine.resources import StepContext
-from mstar.engine.resources.base import KeyedWalks
+from mstar.engine.resources.base import KeyedWalks, Rebuild
 from mstar.engine.resources.kv import manager as manager_mod
 from mstar.engine.resources.kv.config import KVReqConfig, KVStep, PrefixSpan, StreamLayout
 from mstar.engine.resources.kv.manager import KVManager, SpanCursor
@@ -64,6 +65,7 @@ def _walks(parts: list) -> list[tuple[str, int]]:
 
 def _config(
     parts: list, text_walk: str = TEXT_WALK, image_walk: str = IMAGE_WALK, decode: int = 0, opens: tuple | None = None,
+    image_advance: int = 1,
 ) -> KVReqConfig:
     """What the preprocess worker sends for ``parts``, keyed by its own code. ``opens``
     holds the indices of the parts that open a step, by default every part."""
@@ -72,7 +74,7 @@ def _config(
         if isinstance(part, list)
         # The span's source holds the digest itself, which the stand-in `_digest` returns.
         else Span(
-            "digest", image_walk, slots, 1, part[1] if isinstance(part, tuple) else DIGEST,
+            "digest", image_walk, slots, image_advance, part[1] if isinstance(part, tuple) else DIGEST,
             opens_step=opens is None or i in opens,
         )
         for i, (part, (_, slots)) in enumerate(zip(parts, _walks(parts), strict=True))
@@ -175,16 +177,17 @@ def test_each_walk_the_cache_serves_moves_the_counter_by_its_advance_before_the_
     )
 
 
-def _one_row(parts: list = PARTS) -> tuple[_Node, int]:
+def _one_row(parts: list = PARTS, image_advance: int = 1) -> tuple[_Node, int]:
     """A request whose text and image spans are one row of one step, after an
     earlier request wrote them the same way."""
     node = _Node.__new__(_Node)
     _TextNode.__init__(node)
     node.kv.enable_prefix_cache(ROOT, {"main": KeyedWalks((IMAGE_WALK,), ("decode",))})
-    node.runner.ingest_request("seed", {"kv": _config(parts, text_walk=IMAGE_WALK, opens=(0,))})
+    laid_out = {"text_walk": IMAGE_WALK, "opens": (0,), "image_advance": image_advance}
+    node.runner.ingest_request("seed", {"kv": _config(parts, **laid_out)})
     length = sum(slots for _, slots in _walks(parts))
     node.step("seed", length, IMAGE_WALK)
-    node.runner.ingest_request(RID, {"kv": _config(parts, text_walk=IMAGE_WALK, opens=(0,))})
+    node.runner.ingest_request(RID, {"kv": _config(parts, **laid_out)})
     return node, length
 
 
@@ -208,6 +211,19 @@ def test_a_partly_served_row_leaves_the_counter_where_its_own_positions_start():
     )
 
 
+@pytest.mark.parametrize("own_positions, moved", [(False, 4 * PAGE_SIZE), (True, 0)], ids=["counter", "custom_pos_ids"])
+def test_a_partly_served_row_of_a_position_a_slot_moves_the_counter_unless_it_places_its_own(own_positions, moved):
+    """As a step of Qwen3-Omni's audio places its own (`custom_pos_ids`), though each slot is one position."""
+    node, length = _one_row(image_advance=IMAGE)
+    row = ARNodeInputs(input_seq_len=length, custom_pos_ids=torch.zeros(3, length) if own_positions else None)
+
+    prefix = node.runner.resolve_cached_prefix(RID, NODE, IMAGE_WALK, row)
+    node.runner.apply_cached_prefix(RID, NODE, IMAGE_WALK, row, prefix)
+
+    assert (prefix.tokens, prefix.position) == (4 * PAGE_SIZE, moved)
+    assert node.rope.position(RID, "main") == moved
+
+
 def test_a_whole_row_the_cache_holds_moves_the_counter_past_its_spans():
     # the prompt's last token always runs, so a whole row is one a later walk follows
     spans = (
@@ -226,7 +242,8 @@ def test_a_whole_row_the_cache_holds_moves_the_counter_past_its_spans():
 def test_a_row_the_layout_does_not_add_up_to_ends_the_chain():
     node, length = _one_row()
 
-    assert node.probe(IMAGE_WALK, length + 1) is None
+    # 0, not None: the stream keeps nothing, so no other resource's answer may skip any of it
+    assert node.probe(IMAGE_WALK, length + 1).tokens == 0
     assert node.stream.chain is None
 
 
@@ -512,9 +529,9 @@ def test_a_window_pool_serves_a_repeat_up_to_the_page_before_the_image_end():
 
 
 def test_a_missed_probe_asked_again_hashes_nothing_and_is_served_what_was_cached_since(monkeypatch):
-    # The cache is seeded with another prompt, so the first probe misses.
+    # The cache is seeded with another prompt, so the first probe misses: 0 tokens.
     node = _Node([TAIL], [TEXT, IMAGE, OTHER_ASK])
-    assert node.probe(TEXT_WALK, len(TEXT)) is None
+    assert node.probe(TEXT_WALK, len(TEXT)).tokens == 0
     node.runner.ingest_request("first", {"kv": _config([TEXT, IMAGE, ASK])})
     for walk, length in _walks([TEXT, IMAGE, ASK]):
         node.step("first", length, walk)
@@ -526,6 +543,47 @@ def test_a_missed_probe_asked_again_hashes_nothing_and_is_served_what_was_cached
         "the keys a missed probe kept did not find the pages and the image end "
         "cached since, so a refused step's request lost its hit"
     )
+
+
+def test_a_prompt_of_several_walks_is_counted_whole_once_whether_it_misses_or_hits():
+    counts = []
+    for seeded in ([OTHER_ASK], PARTS):
+        node = _Node(seeded, PARTS)
+        for walk, length in _walks(PARTS):
+            node.walk(walk, length)
+        counts.append(node.runner.prefix_tokens[NODE])
+
+    total = sum(length for _, length in _walks(PARTS))
+    assert counts == [(total, 0), (total, 4 * PAGE_SIZE)], "the walks after a miss weren't counted as looked up"
+
+
+def test_a_retry_counts_only_what_it_skips_past_the_first_try():
+    parts = [TEXT, IMAGE, OTHER_ASK]
+    node = _Node([TAIL], parts)
+    node.probe(TEXT_WALK, len(TEXT))
+    # its step is refused, and another request caches the text and the image before the retry
+    node.runner.ingest_request("first", {"kv": _config([TEXT, IMAGE, ASK])})
+    for walk, length in _walks([TEXT, IMAGE, ASK]):
+        node.step("first", length, walk)
+
+    for walk, length in _walks(parts):
+        node.walk(walk, length)
+
+    assert node.runner.prefix_tokens == {NODE: (len(TEXT) + IMAGE + len(OTHER_ASK), len(TEXT) + IMAGE)}
+
+
+def test_a_rebuild_of_a_dropped_request_is_not_counted_though_it_finds_its_own_pages():
+    node, total = _Node([OTHER_ASK], PARTS), sum(length for _, length in _walks(PARTS))
+    for walk, length in _walks(PARTS):
+        node.walk(walk, length)
+    node.kv.drop(RID, total)
+    node.rope.drop(RID, total)
+    node.kv.prepare_rebuild(RID, Rebuild(array("i", [900])))
+
+    served = [node.walk(walk, length) for walk, length in _walks(PARTS)]
+
+    assert sum(served) == 4 * PAGE_SIZE
+    assert node.runner.prefix_tokens == {NODE: (total, 0)}
 
 
 def test_a_page_a_reply_fills_after_an_image_is_matched_by_the_next_turn():
@@ -565,3 +623,24 @@ def test_a_prompt_prefilled_beside_a_decode_is_matched_by_its_repeat():
     assert node.walk(TEXT_WALK, len(prompt)) == 2 * PAGE_SIZE, (
         "a prompt prefilled in a step of a combined walk filed no pages, so its repeat recomputed it"
     )
+
+
+def test_ids_spans_read_a_tensor_that_holds_their_whole_step_at_their_offsets():
+    """A step's ids come as a tensor per ids span, or as one tensor over all its slots, the image's included."""
+    steps = [([1, 2, 3, 4], [5, 6, 7, 8, 9, 10]), ([11, 12], [13])]
+    layout = tuple(span for head, tail in steps for span in (
+        Span("ids", IMAGE_WALK, len(head), len(head), "text_inputs"),
+        Span("digest", IMAGE_WALK, 6, 6, ("image", 0), opens_step=False),
+        Span("ids", IMAGE_WALK, len(tail), len(tail), "text_inputs", opens_step=False),
+    ))
+
+    def page_layout(entries):
+        return PreprocessWorkerThread._page_layout(
+            None, PrefixKeys("text_inputs", (IMAGE_WALK,)), layout, [None, DIGEST, None] * 2,
+            {"text_inputs": [torch.tensor(ids) for ids in entries]}, 8,
+        )
+
+    pages, items = page_layout([head + [999] * 6 + tail for head, tail in steps])
+
+    assert pages == [[1, 2, 3, 4], [5, 6, 7, 8, 9, 10], [11, 12], [13]]
+    assert (pages, items) == page_layout([ids for step in steps for ids in step])

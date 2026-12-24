@@ -31,7 +31,7 @@ from mstar.engine.accelerator_graph_runner import (
     fail_if_required_regions_dropped,
     plan_captures,
 )
-from mstar.engine.chunking import DEFAULT_MIN_CHUNK_TOKENS, ChunkingManagement, ChunkRange
+from mstar.engine.chunking import ChunkingManagement, ChunkRange
 from mstar.engine.fp32_precision import Fp32Precision, cudnn_benchmark, fp32_precision_scope, node_fp32_precision
 from mstar.engine.precision import NodePrecision
 from mstar.engine.resources import (
@@ -88,7 +88,6 @@ from mstar.model.submodule_base import (
     ARNodeSubmodule,
     BatchedModelOutput,
     BatchedStopCheck,
-    ChunkingPolicy,
     HostRows,
     InputMetadata,
     InputSeqLenInfo,
@@ -1035,6 +1034,11 @@ class Engine:
     def verify_cuts(self) -> Mapping[str, VerifyCut]:
         """Node -> the token cut of its verify walk (`TokenStop.verify_walk`)."""
         return MappingProxyType(self._verify_cuts)
+
+    def prefix_tokens(self) -> Mapping[str, tuple[int, int]]:
+        """Node -> (prompt tokens looked up in its prefix cache, tokens of them skipped), cumulative
+        (`StepRunner.apply_cached_prefix`)."""
+        return MappingProxyType(self._runner.prefix_tokens)
 
     def spec_counts(self) -> Mapping[str, SpecCounts]:
         """Node -> its verifying sampler's acceptance counts (`SamplerHandle.spec`), whether the engine's token cut or
@@ -3439,18 +3443,12 @@ class Engine:
     def get_max_batch_tokens(self, node_name: str, graph_walk: str) -> int | None:
         return self._chunking.max_batch_tokens(node_name, graph_walk)
 
-    def set_token_budgets(
-        self, overrides: Mapping[str, Any], walks: set[str],
-        combined_walk_of: Mapping[tuple[str, str], str] | None = None,
-        override_mixed: Collection[str] = (),
-        no_chunking: Collection[str] = (),
-        min_chunk_tokens: int = DEFAULT_MIN_CHUNK_TOKENS,
-    ) -> None:
-        self._chunking.set_budgets(
-            overrides, walks, combined_walk_of, override_mixed, no_chunking,
-            min_chunk_tokens,
-        )
+    def configure_chunking(self, model: "Model", model_config: Mapping[str, Any]) -> frozenset[str]:
+        """`ChunkingManagement.configure` on this engine's nodes, once the caches are open
+        (`_check_chunk_alignment`). Returns the nodes it runs whole under SP."""
+        off = self._chunking.configure(model, model_config)
         self._check_chunk_alignment()
+        return off
 
     def _check_chunk_alignment(self) -> None:
         """Refuse a budget under its node's `chunk_alignment`, and warn under three of
@@ -3486,10 +3484,15 @@ class Engine:
             self._chunk_alignment[node_name] = align
         return align
 
-    def set_chunking_policies(
-        self, policies: Mapping[tuple[str, str], ChunkingPolicy],
-    ) -> None:
-        self._chunking.set_policies(policies)
+    def unaligned_rows(self, node_name: str, rids: Collection[int]) -> frozenset[int]:
+        """Those of ``rids`` whose cut chunks on ``node_name`` `chunk_alignment` doesn't bind:
+        no resource that declares one keeps their state at a chunk end
+        (`Resource.unaligned_rows`). Asked after the rows' prefix probe."""
+        rows = frozenset(rids)
+        for resource in self._submodules[node_name].resources.values():
+            if resource.chunk_alignment > 1:
+                rows &= frozenset(resource.unaligned_rows(rows))
+        return rows
 
     def walk_token_caps(self, node_name: str, graph_walk: str) -> dict[str, int] | None:
         return self._chunking.walk_caps(node_name, graph_walk)
