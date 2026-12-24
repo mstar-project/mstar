@@ -108,8 +108,10 @@ def _run(layer, cache, s, x, dyn, addend, residual, attention=None, rows=None) -
         *attention[:2], k, v, *attention[2:], k_w, v_w, dk, dv, cache, s.pos, s.block_table, s.seq_idx,
         s.slot_mapping, s.query_start, s.tail, kv_rows, *rows, CLIP, REL_CLIP, EPS,
     )
-    y = short_conv(h, w, cache, s.pos, s.block_table, s.seq_idx, s.slot_mapping, s.query_start, s.tail,
-                   2 * HEAD_DIM, STREAM, addend, residual)
+    # the output lands in the residual's place, as in the layer loop's stack
+    y = residual.clone()
+    short_conv(h, w, cache, s.pos, s.block_table, s.seq_idx, s.slot_mapping, s.query_start, s.tail,
+               2 * HEAD_DIM, STREAM, y, addend, y)
     return k_out, v_out, y, q_out, rel
 
 

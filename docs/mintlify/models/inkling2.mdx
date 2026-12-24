@@ -31,7 +31,6 @@ Besides the `qwen3` extra, the model needs:
 
 - On a B200 or B300, [tml-fa4](/installation#tml-fa4), which runs prompt steps there. The server refuses to start without it.
 - On Hopper, the `humming` extra: `pip install 'mstar-ai[qwen3,humming]'`. Other GPUs are refused before the weights load.
-- On Hopper and Blackwell, the CUDA toolkit's `nvcc`, found through `CUDA_HOME`, `PATH` or `/usr/local/cuda`. M* compiles vLLM's `conv_mix` kernel, which runs each layer's short convolution fused with the next attention residual, when it first loads the model. The build takes about a minute, and later starts reuse it from the torch extensions cache (`TORCH_EXTENSIONS_DIR`, by default `~/.cache/torch_extensions`). Without the toolkit, the server stops at model load with an error naming it.
 
 <a id="run-inkling2-mini"></a>
 <a id="configs"></a>

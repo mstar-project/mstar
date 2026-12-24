@@ -535,27 +535,13 @@ def test_each_core_layer_takes_its_own_loop_messages(monkeypatch):
 def test_cuda_compiled_decode_and_mixed_packed_sconv_parity(monkeypatch):
     """Real CUDA compile-vs-eager parity for Inkling2TextModel across singleton (T=1), odd (T=3),
     even (T=4) decode steps and a padded mixed step continuing rows, then a decode step captured in a CUDA graph and
-    replayed on new inputs, checking the outputs and every SCONV block. At Inkling-2-Mini's hidden size, the one vLLM's
-    fused conv + mix kernel takes besides 4608: the compiled model runs it on Hopper and SM10x, and the eager reference
-    the two kernels it fuses."""
+    replayed on new inputs, checking the outputs and every SCONV block, at Inkling-2-Mini's hidden size."""
     from mstar.engine import apply_dynamo_config
-    from mstar.model.inkling2.ops import conv_mix as conv_mix_ops
 
     apply_dynamo_config()
     _patch_calls(monkeypatch)
     # the prologue's relative logits are a tensor-core product, 16 deep at the least
     c = replace(_tiny_config(num_passes=2), hidden_size=2304, d_rel=16)
-    fused, ran_fused = conv_mix_ops._fused, []
-
-    def spy(*args):
-        ran_fused.append(fused(*args))
-        return ran_fused[-1]
-
-    def reference(embeds, step):
-        monkeypatch.setattr(conv_mix_ops, "_fused", lambda *args: False)
-        want = eager_m(embeds, step)
-        monkeypatch.setattr(conv_mix_ops, "_fused", spy)
-        return want
 
     def build():
         torch.manual_seed(42)
@@ -589,7 +575,7 @@ def test_cuda_compiled_decode_and_mixed_packed_sconv_parity(monkeypatch):
                 held = torch.randn(eager_sconv.store.shape, device="cuda", generator=g).bfloat16()
                 eager_sconv.store.copy_(held)
                 comp_sconv.store.copy_(held)
-                want = reference(embeds, step)
+                want = eager_m(embeds, step)
                 got = compiled(embeds, step)
                 real = min(tokens, 8)
                 torch.testing.assert_close(got[:real], want[:real], rtol=2e-2, atol=2e-2)
@@ -614,104 +600,7 @@ def test_cuda_compiled_decode_and_mixed_packed_sconv_parity(monkeypatch):
                 comp_sconv.store.copy_(held)
                 static.copy_(embeds)
                 graph.replay()
-                torch.testing.assert_close(graphed, reference(embeds, step), rtol=2e-2, atol=2e-2)
+                torch.testing.assert_close(graphed, eager_m(embeds, step), rtol=2e-2, atol=2e-2)
                 torch.testing.assert_close(comp_sconv.store, eager_sconv.store, rtol=2e-2, atol=2e-2)
     finally:
         torch._dynamo.reset()
-    capability = torch.cuda.get_device_capability()
-    assert ran_fused and all(ran_fused) == (capability[0] in (9, 10)), (capability, ran_fused)
-
-
-@_cuda
-@pytest.mark.parametrize("ring,mode", [(4, "decode"), (4, "mixed"), (16, "verify"), (16, "mixed")])
-@pytest.mark.parametrize("num_queries,normed", [(1, True), (3, False)], ids=["q1-normed", "q3-fp32"])
-def test_cuda_conv_mix_matches_torch_fallback(ring, mode, num_queries, normed):
-    """Op-level parity for `conv_mix` on CUDA against its CPU torch fallback at ring=4, the ring this model declares,
-    and ring=16, a DSpark verify block's. Decode and verify rows whose taps or writes wrap the ring, and mixed steps
-    with tail writes."""
-    from mstar.model.inkling2.ops import conv_mix as conv_mix_ops
-    from mstar.model.inkling2.ops.conv_mix import conv_mix
-
-    torch.manual_seed(16)
-    hidden, kv_heads, taps, n_stack = 2304, 2, 4, 3
-    stream_width = hidden // kv_heads
-    stream_offset = 256
-    sconv_width = stream_offset + 2 * stream_width
-    num_slots = 5  # slot 0 is the sink; slots 1..4 hold live rows
-
-    if mode != "mixed":
-        # Two live rows plus one sink padding row. The verify rows' 8 tokens (13..20, 27..34) wrap at 16 and at 32.
-        # A decode row's one token reads its 3 earlier taps across a multiple of 4.
-        span = 8 if mode == "verify" else 1
-        pos = torch.cat([
-            torch.arange(13, 13 + span),
-            torch.arange(27, 27 + span) if mode == "verify" else torch.tensor([18]),
-            torch.zeros(span, dtype=torch.long),
-        ])
-        slots = torch.tensor([1, 2, 0], dtype=torch.int32)
-        addr_cpu = conv_slots(pos, slots, 0, ring, taps, span=span)
-    else:
-        # Three live rows starting at 14 (len 1), 0 (len 7), 29 (len 4) inside a 14-token padded bucket.
-        pos = torch.cat([
-            torch.tensor([14]),
-            torch.arange(0, 7),
-            torch.arange(29, 33),
-            torch.zeros(2, dtype=torch.long),
-        ])
-        slots = torch.tensor([1, 2, 3], dtype=torch.int32)
-        last_tok = torch.tensor([0, 7, 11], dtype=torch.long)
-        addr_cpu = conv_slots(pos, slots, 0, ring, taps, last=last_tok)
-
-    tokens = pos.shape[0]
-    x_cpu = (torch.randn(tokens, hidden) * 0.5).to(torch.bfloat16)
-    weight_cpu = (torch.randn(hidden, taps) * 0.25).to(torch.bfloat16)
-    cache_cpu = (torch.randn(num_slots, kv_heads, ring, sconv_width) * 0.5).to(torch.bfloat16)
-    stack_cpu = (torch.randn(n_stack, tokens, hidden) * 0.5).to(torch.bfloat16)
-    queries_cpu = (torch.randn(num_queries, hidden) * 0.5) * hidden**-0.5
-    norm_cpu = torch.randn(num_queries, hidden).to(torch.bfloat16) if normed else None
-    residual_cpu = (torch.randn(tokens, hidden) * 0.5).to(torch.bfloat16) if normed else None
-    addend_cpu = (torch.randn(tokens, hidden) * 0.5).to(torch.bfloat16) if normed else None
-    last_cpu = (torch.randn(tokens, hidden) * 0.5).to(torch.bfloat16) if not normed else None
-
-    def to_cuda(t):
-        return None if t is None else t.cuda()
-
-    x_gpu = x_cpu.cuda()
-    weight_gpu = weight_cpu.cuda()
-    cache_gpu = cache_cpu.clone().cuda()
-    stack_gpu = stack_cpu.cuda()
-    queries_gpu = queries_cpu.cuda()
-    norm_gpu = to_cuda(norm_cpu)
-    residual_gpu = to_cuda(residual_cpu)
-    addend_gpu = to_cuda(addend_cpu)
-    last_gpu = to_cuda(last_cpu)
-    addr_gpu = ShortConvAddress(*(to_cuda(f) for f in addr_cpu))
-
-    capability = torch.cuda.get_device_capability()
-    assert conv_mix_ops._fused(x_gpu, weight_gpu, cache_gpu, stack_gpu, queries_gpu, stream_offset, stream_width) == (
-        capability[0] in (9, 10)
-    )
-
-    conv_out_cpu = torch.empty(tokens, hidden, dtype=torch.bfloat16)
-    conv_out_gpu = torch.empty(tokens, hidden, dtype=torch.bfloat16, device="cuda")
-
-    want = conv_mix(
-        x_cpu, weight_cpu, cache_cpu, addr_cpu.pos, addr_cpu.block_table, addr_cpu.seq_idx, addr_cpu.slot_mapping,
-        addr_cpu.query_start, addr_cpu.tail, stream_offset, stream_width, conv_out_cpu, residual_cpu, addend_cpu,
-        stack_cpu, last_cpu, queries_cpu, norm_cpu, 1e-6,
-    )
-    got = conv_mix(
-        x_gpu, weight_gpu, cache_gpu, addr_gpu.pos, addr_gpu.block_table, addr_gpu.seq_idx, addr_gpu.slot_mapping,
-        addr_gpu.query_start, addr_gpu.tail, stream_offset, stream_width, conv_out_gpu, residual_gpu, addend_gpu,
-        stack_gpu, last_gpu, queries_gpu, norm_gpu, 1e-6,
-    )
-
-    live = ~addr_cpu.padding
-    assert got.dtype == want.dtype
-    tol = dict(rtol=2e-2, atol=2e-2) if normed else dict(rtol=1e-2, atol=1e-2)
-    torch.testing.assert_close(got[:, live].cpu().float(), want[:, live].float(), **tol)
-    torch.testing.assert_close(conv_out_gpu[live].cpu(), conv_out_cpu[live], rtol=2e-2, atol=2e-2)
-    # Padding tokens of decode and verify rows write slot -1, so slot 0 is untouched. A mixed step's live tokens race
-    # on slot 0.
-    start_slot = 1 if mode == "mixed" else 0
-    torch.testing.assert_close(cache_gpu[start_slot:].cpu(), cache_cpu[start_slot:], rtol=0, atol=0)
