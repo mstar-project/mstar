@@ -11,7 +11,24 @@ The top-level docs describe `main`, which you build from source. Each release is
 - **Linux** on x86-64 or aarch64, with Python 3.12, 3.13 or 3.14. Use 3.12 if you can, since it works with the most model extras.
 - **A model.** Look it up in the [model matrix](/models#matrix), which gives the GPU count of its default config and the extra to install. The examples on this page use BAGEL on one NVIDIA GPU.
 - **[uv](https://docs.astral.sh/uv/)**, for the virtual environment and the install.
-- **A CUDA toolkit** on NVIDIA GPUs. Some models compile kernels the first time they run, and the toolkit's major CUDA version has to match PyTorch's. A CUDA 13 build of PyTorch also needs NVIDIA driver r580 or newer. If a kernel fails to build, see [Troubleshooting](#cuda-toolkit).
+- **A CUDA toolkit** on NVIDIA GPUs. Many models compile kernels the first time they run. A CUDA 13 build of PyTorch also needs NVIDIA driver r580 or newer.
+
+### Install the CUDA toolkit {#cuda-toolkit-install}
+
+Check what you have with `nvcc --version`, or `/usr/local/cuda/bin/nvcc --version` if that isn't found. The toolkit and PyTorch should have the same major CUDA version. With an r580 driver, `--torch-backend=auto` installs a CUDA 13 build of PyTorch, so if `nvcc` reports CUDA 13, you're set. If it reports CUDA 12.9, you can keep it and install PyTorch with `--torch-backend=cu129` instead. Otherwise install CUDA 13 from NVIDIA's package repository. On Ubuntu 24.04 (x86-64), as root:
+
+```bash
+curl -fsSLO https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
+dpkg -i cuda-keyring_1.1-1_all.deb
+apt-get update
+apt-get install -y cuda-toolkit-13-2
+```
+
+This also installs the C compiler that PyTorch and Triton need. M* finds the toolkit in `/usr/local/cuda`, so you don't have to change `PATH`. For other systems, use [NVIDIA's download page](https://developer.nvidia.com/cuda-downloads).
+
+<Warning>
+Don't use Ubuntu's own `nvidia-cuda-toolkit` package. On Ubuntu 24.04 it is CUDA 12.0, and kernel builds fail with `nvcc fatal: Unknown option '--compress-mode=size'`.
+</Warning>
 
 ## Install the Linux wheel {#install-from-pypi}
 
