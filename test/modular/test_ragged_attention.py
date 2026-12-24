@@ -161,6 +161,25 @@ def test_eager_accepts_device_cu_seqlens():
     close(w.run(q, k, v), ref(q, k, v, layout))
 
 
+def test_a_plan_waits_for_the_last_ones_copy():
+    """FlashInfer stages every plan of a wrapper in one page-locked buffer. A second plan made while the first
+    one's copy is still queued would overwrite it, and the first run would attend by the second's schedule."""
+    w, layouts = wrapper(), [cu([3000, 100, 100]), cu([100, 100, 3000])]
+    q, k, v = qkv(3200)
+    for layout in layouts:
+        w.plan(layout)
+        w.run(q, k, v)
+    busy = torch.eye(8192, device=DEVICE)
+    for _ in range(40):
+        busy = busy @ busy
+    outs = []
+    for layout in layouts:
+        w.plan(layout)
+        outs.append(w.run(q, k, v))
+    for out, layout in zip(outs, layouts, strict=True):
+        close(out, ref(q, k, v, layout))
+
+
 # --- the wrapper, under CUDA graph -----------------------------------------
 
 def capture_wrapper(w):
