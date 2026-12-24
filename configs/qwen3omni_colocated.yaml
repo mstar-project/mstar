@@ -1,7 +1,7 @@
 model: "qwen3_omni"
 max_seq_len: 32768
 # Both KV pools take what boot leaves of gpu_memory_fraction, for the same number of requests of max_seq_len tokens each:
-# 10 requests on an H200, where every graph is captured. On an 80 GB GPU the weights leave room for one, and every node
+# 11 requests on an H200, where every graph is captured. On an 80 GB GPU the weights leave room for one, and every node
 # runs eager. The rest of the GPU is for what boot can't measure, mostly images.
 gpu_memory_fraction: 0.9
 resources:

@@ -1,10 +1,9 @@
 model: "qwen3_omni"
 max_seq_len: 32768
 # qwen3omni_2gpu.yaml for 80 GB GPUs such as the H100, with the encoders on the Talker's GPU. The Thinker's
-# KV pool takes what boot leaves of this share of its GPU, 76k tokens on 80 GB. At 0.9, three of the Thinker's
-# graphs don't fit. The host pages give a full pool a request to move. See
-# docs/mintlify/models/qwen3-omni.mdx#options for when to set max_concurrent_requests.
-gpu_memory_fraction: 0.92
+# KV pool takes what boot leaves of this share of its GPU, 122k tokens on 80 GB. The host pages give a full
+# pool a request to move. See docs/mintlify/models/qwen3-omni.mdx#options for when to set max_concurrent_requests.
+gpu_memory_fraction: 0.9
 resources:
   thinker_kv:
     max_num_pages: auto
