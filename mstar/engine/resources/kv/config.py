@@ -626,8 +626,10 @@ class Span(NamedTuple):
 
     ``length`` is how many KV slots the write fills, and ``advance`` is how far
     it moves the position counter, which is the length for text. ``source`` is
-    the tensor whose next entry an ids span keys, or the file of a digest span
-    as ``(modality, index)``. ``params`` are the preprocessing arguments that
+    the tensor an ids span keys, or the file of a digest span as ``(modality,
+    index)``. An ids span keys the tensor's next entry, unless one entry holds
+    the ids of its whole step: each ids span of the step then keys its own slots
+    of that entry. ``params`` are the preprocessing arguments that
     change the tensors made from the file. A ``rows`` span writes KV made from
     anything else, such as another node's outputs, and is never keyed.
     ``scratch`` is the most a non-committing step writes before the span

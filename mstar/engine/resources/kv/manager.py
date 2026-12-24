@@ -204,10 +204,12 @@ class SpanCursor:
     spans: tuple[PrefixSpan, ...]
     # `done` counts the spans the stream holds, whether written, read in or served from the cache.
     # `consumed` counts the tokens of those spans.
-    # `probed` is the span the latest probe answered for.
+    # `probed` is the span the latest probe answered for, and `custom_positions` whether that
+    # probe's row places its own positions (`custom_pos_ids`).
     done: int = 0
     consumed: int = 0
     probed: int | None = None
+    custom_positions: bool = False
 
     def next_step(self, walk: str) -> tuple[PrefixSpan, ...]:
         """The spans from ``done`` on that one step of ``walk`` writes (`step_end`), none when the next span
@@ -1094,6 +1096,7 @@ class KVManager(AttentionResource):
                 return None
             step = cursor.next_step(graph_walk)
             self._check_positions(step, chain.spans[cursor.done], graph_walk, inputs)
+            cursor.custom_positions = inputs.custom_pos_ids is not None
             if sum(span.length for span in step) != inputs.input_seq_len:
                 self._drop_layout(rid, label, stream, (
                     f"{graph_walk} writes {inputs.input_seq_len} slots where its "
@@ -1530,7 +1533,8 @@ class KVManager(AttentionResource):
     def _check_positions(
         self, step: tuple[PrefixSpan, ...], span: PrefixSpan, graph_walk: str, inputs,
     ) -> None:
-        # a step of several spans places its own positions and is only moved past whole
+        # a step of several spans may place its own positions, and `_answer` then moves the counter only past
+        # the whole step
         assert len(step) > 1 or span.digest is not None or inputs.custom_pos_ids is None, (
             f"KV {self.name}: {graph_walk} places positions of its own, but "
             "the layout keys it by ids, whose positions are their count"
@@ -1554,11 +1558,11 @@ class KVManager(AttentionResource):
         length = sum(span.length for span in step)
         tokens = min(max(present - cursor.consumed, 0), length)
         position = sum(earlier.advance for earlier in cursor.spans[:cursor.done])
-        if len(step) == 1 and step[0].digest is None:
-            position += tokens
-        elif tokens == length:
-            # A partly held item doesn't move the position. Its walk still runs and advances it.
+        if tokens == length:
             position += sum(span.advance for span in step)
+        elif not cursor.custom_positions and all(span.length == span.advance for span in step):
+            position += tokens
+        # Otherwise a partly held step doesn't move the position: its walk still runs and advances it.
         cursor.probed = cursor.done
         return CachedPrefix(label, tokens, position)
 
