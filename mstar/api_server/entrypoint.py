@@ -62,7 +62,7 @@ from mstar.observability.metrics import (
 from mstar.profile.display import pretty_print_profile
 from mstar.profile.format import OutputInfo, RequestProfile, RequestTiming
 from mstar.utils import cpus, knobs, profiler
-from mstar.utils.exitcode import describe_exitcode
+from mstar.utils.exitcode import describe_exitcode, take_worker_error
 from mstar.utils.gc_freeze import freeze_after_setup
 from mstar.utils.generation_kwargs import normalize_generation_kwargs
 from mstar.utils.logging_config import REQUEST_LOGGER, configure_request_log, log_off_thread, quiet_noisy_loggers
@@ -2307,6 +2307,7 @@ def _set_preprocess_threads(model, config: dict) -> None:
 
 def main(argv: list[str] | None = None):
     from mstar.utils.config_yaml import load_config
+    from mstar.utils.serve_check import check_can_serve
 
     parser = serve_args.build_parser()
     args = serve_args.parse_args(parser, argv)
@@ -2325,6 +2326,7 @@ def main(argv: list[str] | None = None):
     keep_api_key_from_children(api_key)
 
     config = load_config(args.config)
+    check_can_serve(args.config, args.host, args.port)
 
     try:
         _ws_max_size(config)  # here, not at the bind after the workers' compile
@@ -2374,6 +2376,7 @@ def main(argv: list[str] | None = None):
         from mstar.api_server.openai import realtime_vad
         realtime_vad.report_availability()   # warns now if server_vad or semantic_vad cannot run
 
+    take_worker_error(args.socket_path_prefix)  # one an earlier server left
     # Spawn conductor in a separate process
     ctx = mp.get_context("spawn")
     conductor_proc = ctx.Process(
@@ -2469,7 +2472,8 @@ def main(argv: list[str] | None = None):
     except KeyboardInterrupt:
         pass
     except DeadConductorError as e:
-        logger.error("%s", e)
+        cause = take_worker_error(args.socket_path_prefix)
+        logger.error("%s%s", e, f". {cause}" if cause else "")
         exit_code = 1
     finally:
         if rust_proc is not None:

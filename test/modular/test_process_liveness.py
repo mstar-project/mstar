@@ -373,6 +373,82 @@ def test_finalize_setup_raises_when_the_conductor_dies_first(monkeypatch):
     assert sleeps == []
 
 
+NINJA = """Ninja build failed. Ninja output:
+[1/2] /usr/bin/nvcc --compress-mode=size -Werror -c prefill.cu
+FAILED: [code=1] prefill.o
+nvcc fatal   : Unknown option '--compress-mode=size'
+ninja: build stopped: subcommand failed."""
+
+
+@pytest.mark.parametrize(("dies_in", "error", "shown"), [
+    ("init", RuntimeError("CUDA error: invalid device ordinal"), "CUDA error: invalid device ordinal"),
+    ("run", RuntimeError(NINJA),
+     "Ninja build failed. Ninja output: nvcc fatal : Unknown option '--compress-mode=size'"),
+    (None, None, None),
+])
+def test_the_last_line_repeats_the_error_a_worker_died_of(monkeypatch, tmp_path, caplog, dies_in, error, shown):
+    """``mstar-serve`` with a worker that fails as it is built, fails in its warmup, or dies without a word."""
+    from mstar.api_server import entrypoint, rust_frontend
+    from mstar.conductor import conductor as conductor_mod
+    from mstar.model import registry
+    from mstar.worker import worker as worker_mod
+
+    class _Worker:
+        tensor_manager = SimpleNamespace(names_unique_per_launch=False)
+
+        def __init__(self, **kwargs):
+            if dies_in == "init":
+                raise error
+
+        def run(self):
+            raise error
+
+    class _Server:
+        fatal_error = None
+        model_config: dict = {}
+
+        def __init__(self, **kwargs):
+            pass
+
+        def finalize_setup(self):
+            if error is not None:
+                with pytest.raises(RuntimeError):
+                    conductor_mod._worker_process_target(
+                        "worker_1", ["worker_1"], [], {}, {}, {}, {}, None, None, "localhost", str(sockets),
+                        "tcp://localhost:1", device="cpu",
+                    )
+            raise DeadConductorError("conductor process exited with exit code 1 before the workers finished setup")
+
+        def cleanup(self):
+            pass
+
+    sockets = tmp_path / "sockets"
+    sockets.mkdir()
+    (sockets / "worker_error.txt").write_text("from an earlier start")
+    config = tmp_path / "config.yaml"
+    config.write_text("model: fake\n")
+    monkeypatch.setattr(worker_mod, "Worker", _Worker)
+    monkeypatch.setattr(conductor_mod, "apply_process_env_defaults", lambda: None)
+    monkeypatch.setattr(conductor_mod, "_exit_when_orphaned", lambda *a, **k: None)
+    monkeypatch.setattr(conductor_mod.signal, "signal", lambda *a: None)
+    monkeypatch.setattr(conductor_mod.logging, "basicConfig", lambda **k: None)
+    monkeypatch.setattr(rust_frontend, "find_server_binary", lambda explicit=None: "mstar-server")
+    monkeypatch.setattr(registry, "get_model_class", lambda name: lambda **kwargs: SimpleNamespace())
+    monkeypatch.setattr(entrypoint, "model_init_kwargs", lambda name: {})
+    monkeypatch.setattr(entrypoint, "_set_preprocess_threads", lambda model, config: None)
+    monkeypatch.setattr(entrypoint, "log_off_thread", lambda: None)
+    monkeypatch.setattr(entrypoint, "APIServer", _Server)
+    monkeypatch.setattr(entrypoint.mp, "get_context", lambda method: SimpleNamespace(
+        Process=lambda **kw: SimpleNamespace(pid=1, start=lambda: None)))
+    monkeypatch.setattr(entrypoint, "_shutdown_conductor_process", lambda proc: None)
+
+    with pytest.raises(SystemExit) as exited:
+        entrypoint.main(["--config", str(config), "--socket-path-prefix", f"{sockets}/"])
+    assert exited.value.code == 1
+    exits = "conductor process exited with exit code 1 before the workers finished setup"
+    assert caplog.messages[-1] == (exits if shown is None else f"{exits}. worker_1 failed with RuntimeError: {shown}")
+
+
 def test_message_loop_runs_while_the_conductor_lives():
     server = _api_server(_Proc(5))
     thread = threading.Thread(target=server._process_messages, daemon=True)

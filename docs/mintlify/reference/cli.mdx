@@ -66,7 +66,7 @@ mstar-serve --config my_config.yaml --tensor-comm-protocol SHM --port 8001
 | Status | Meaning |
 |---|---|
 | `0` | Stopped with Ctrl-C. |
-| `1` | A worker or the conductor died, or startup failed: an unknown model, a missing `--config` path, no usable `mstar-server` binary, or an uncaught error. |
+| `1` | A worker or the conductor died, or startup failed: an unknown model, a missing `--config` path, a port already in use, a config for more GPUs than are visible, no usable `mstar-server` binary, or an uncaught error. |
 | `2` | Bad arguments, such as a missing `model` or `--enable-metrics` without `mstar-ai[metrics]`. |
 | `3` | `mstar-server` exited with an error, for example because it could not bind the port after the model loaded. |
 

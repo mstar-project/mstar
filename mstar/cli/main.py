@@ -320,7 +320,9 @@ def _serve(args: argparse.Namespace) -> None:
         argv += ["--rust-frontend-bin", args.rust_frontend_bin]
 
     from mstar.api_server.auth import resolve_api_key
+    from mstar.utils.serve_check import check_can_serve
 
+    check_can_serve(config, args.host, args.port)
     print(_next_steps(args.model, args.host, args.port,
                       api_key_set=resolve_api_key(args.api_key) is not None), file=sys.stderr)
 
