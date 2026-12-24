@@ -554,6 +554,7 @@ class Conductor:
         if model_config is None:
             model_config = load_config(model_config_file)
         self.model_config = model_config
+        self._model_config_file = model_config_file
         # fail here, once, rather than in every worker
         knobs.check(self.model_config.get("knobs"))
         # Every check that needs only the model, this YAML and the environment,
@@ -680,10 +681,7 @@ class Conductor:
             wg_id: tuple(wg.section.get_nodes()) for wg_id, wg in self.worker_graphs.items()
         }
         self._components = sorted({n for nodes in self._wg_nodes.values() for n in nodes})
-        self._router = ReplicaRouter(
-            model, self.worker_graphs.values(), specs=self._node_resources(),
-            weights=self.model_config.get("routing_weights"),
-        )
+        self._router = self._build_router()
         self._requests_gauge = Gauge(catalog.CONDUCTOR_REQUESTS)
         self._in_flight_gauge = Gauge(catalog.COMPONENT_IN_FLIGHT)
         # worker id -> its latest WorkerStatus snapshots (cumulative)
@@ -2343,6 +2341,30 @@ class Conductor:
             ),
         ))
 
+    def _build_router(self) -> ReplicaRouter:
+        return ReplicaRouter(
+            self.model, self.worker_graphs.values(), specs=self._node_resources(),
+            weights=self.model_config.get("routing_weights"),
+        )
+
+    def _adopt_pool_pages(self, pool_pages: dict[str, int]) -> None:
+        """Take the sizes the workers' pools grew to (``max_num_pages: auto``) as though the serving config had
+        named them."""
+        resources = dict(self.model_config["resources"])
+        for key, pages in pool_pages.items():
+            resources[key] = {**resources[key], "max_num_pages": pages}
+        self.model_config = {**self.model_config, "resources": resources}
+        self._node_resources_cache = self._resource_specs_cache = None
+        try:
+            self.model.validate_config_yaml(self.model_config, self._model_config_file)
+        except ValueError as e:
+            raise RuntimeError(
+                f"the KV pools sized at boot (max_num_pages: auto) grew to {pool_pages} pages, too few for this "
+                "deployment: raise gpu_memory_fraction, or lower max_concurrent_requests or the pool's max_seq_len. "
+                f"{e}"
+            ) from e
+        self._router = self._build_router()
+
     def _wait_for_workers_ready(self) -> None:
         """Block until every worker reports ``SETUP_DONE`` (weight load + warmup
         + CUDA-graph capture), so the main loop opens only once all workers can
@@ -2351,6 +2373,7 @@ class Conductor:
         ``DeadWorkerError`` if a worker exits before reporting.
         """
         pending = set(self.worker_ids)
+        pool_pages: dict[str, int] = {}
         logger.info(
             "Conductor waiting for %d worker(s) to finish setup", len(pending)
         )
@@ -2358,11 +2381,16 @@ class Conductor:
             for message in self.communicator.get_all_new_messages():
                 if message.message_type == ConductorMessageType.SETUP_DONE:
                     pending.discard(message.body.worker_id)
+                    for key, pages in message.body.pool_pages.items():
+                        # replicas can grow to different sizes, and a request can run on any of them
+                        pool_pages[key] = min(pages, pool_pages.get(key, pages))
                 else:
                     self._startup_message_backlog.append(message)
             if pending:
                 self._poll_worker_liveness()
                 time.sleep(0.01)
+        if pool_pages:
+            self._adopt_pool_pages(pool_pages)
         logger.info("Conductor: all %d worker(s) ready", len(self.worker_ids))
 
     def _route_message(

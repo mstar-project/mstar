@@ -674,9 +674,10 @@ def test_config_yaml_needs_a_concurrency_cap_the_pages_can_hold():
         model.validate_config_yaml(
             {"max_concurrent_requests": 64, "resources": {"kv_cache": {"max_num_pages": 32}}}, "x.yaml",
         )
-    model.validate_config_yaml(
-        {"max_concurrent_requests": 64, "resources": {"kv_cache": {"max_num_pages": 2048}}}, "x.yaml",
-    )
+    for pages in (2048, "auto"):
+        model.validate_config_yaml(
+            {"max_concurrent_requests": 64, "resources": {"kv_cache": {"max_num_pages": pages}}}, "x.yaml",
+        )
 
 
 def test_request_kwargs_are_checked_before_the_conductor_reads_them():

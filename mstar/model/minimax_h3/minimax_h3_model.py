@@ -255,7 +255,7 @@ class H3Model(Model):
 
     def kernel_settings(self) -> dict[str, dict[str, Any]]:
         # the DiT's two segments are a request's rows and their padding
-        return {DIT_ATTN: {"max_segments_per_request": 2, "workspace_mb": 128}, REFINER_ATTN: {"workspace_mb": 128}}
+        return {DIT_ATTN: {"max_segments_per_request": 2}}
 
     def get_graph_walk_graphs(self) -> dict[str, GraphSection]:
         def text_node(*inputs: str) -> GraphNode:

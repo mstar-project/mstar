@@ -8,7 +8,7 @@ node_groups:
 resources:
   kv_cache:
     page_size: 16
-    max_num_pages: 32768
+    # 32768 for requests, and 62 Mamba states of 320 pages each for the prefix cache
+    max_num_pages: 52608
   mamba_state:
     max_slots: 192
-    prefix_slots: 64

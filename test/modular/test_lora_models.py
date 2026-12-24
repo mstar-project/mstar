@@ -462,8 +462,8 @@ def _encode_leased(sub, lora_pool):
     _admit(lora_pool, outer, "r", None)
     kwargs = sub.preprocess("encode", _engine("r"), [inp])
     with torch.no_grad():
-        hidden, cos, sin = sub.model.embed(
-            kwargs["pixel_values"], kwargs["indices"], kwargs["weights"], kwargs["position_ids"],
+        hidden, cos, sin = sub._embed(
+            **{name: kwargs[name] for name in ("pixel_values", "indices", "weights", "position_ids")},
         )
         seq_lens = list(kwargs["segment_lengths"]["main"])
         # the runner's step for the region (`with_segment_steps` and `state_steps` over `region_step`)
@@ -521,7 +521,7 @@ def test_qwen3_5_compiled_patch_embed_with_an_adapter_row_matches_eager(tmp_path
         lora, ctx = _admit(lora_pool, engine_step(sub, "encode", [rid], [inp]), rid, "v")
         assert lora_pool.active
         kwargs = sub.preprocess("encode", _engine(rid), [inp])
-        args = [kwargs[k] for k in ("pixel_values", "indices", "weights", "position_ids")]
+        args = [sub._normalize(kwargs["pixel_values"]), *(kwargs[k] for k in ("indices", "weights", "position_ids"))]
         with torch.no_grad():
             want, got = sub.model.embed(*args), compiled(*args)
         lora_pool.commit(lora, ctx)

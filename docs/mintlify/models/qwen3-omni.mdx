@@ -45,7 +45,7 @@ The default uses two GPUs. Two 80 GB GPUs such as the H100 need the 80 GB config
   {"key": "qwen3_omni", "label": "Qwen3-Omni-30B-A3B-Instruct", "anchor": "run-qwen3-omni", "weights": "https://huggingface.co/Qwen/Qwen3-Omni-30B-A3B-Instruct",
    "configs": [
      {"file": "qwen3omni_2gpu.yaml", "gpus": 2, "name": "Default", "layout": "Thinker and encoders on GPU 1, Talker and Code2Wav on GPU 0", "use": "1,024 Thinker KV pages (128k tokens) plus 1,024 host pages.", "tested": "2× H200, Nov 2026"},
-     {"file": "qwen3omni_colocated.yaml", "gpus": 1, "name": "All stages together", "layout": "Every stage on one GPU", "use": "One 80 GB GPU. Its 176-page Thinker pool holds about 22k tokens of prompt and output, shared by all requests."},
+     {"file": "qwen3omni_colocated.yaml", "gpus": 1, "name": "All stages together", "layout": "Every stage on one GPU", "use": "One GPU of 80 GB or more. The KV pools take what the GPU has left: about 2,700 Thinker pages (346k tokens) on an H200, and 257 (32k tokens) on 80 GB, where no graphs fit and every step runs eagerly."},
      {"file": "qwen3omni_2gpu_h100.yaml", "gpus": 2, "name": "For 80 GB GPUs", "layout": "As the default, with the encoders on the Talker's GPU", "use": "Two 80 GB GPUs such as the H100. 512 Thinker pages (64k tokens) plus 1,024 host pages."},
      {"file": "qwen3omni_2gpu_large_kv.yaml", "gpus": 2, "name": "Large KV pool", "layout": "As the default", "use": "H200-class GPUs whose concurrent requests hold more than 128k tokens of Thinker KV. 2,048 pages (256k tokens), with no host pages and no request cap. Set max_concurrent_requests, 8 for requests of up to 32k tokens, or requests wait until they time out once the pool is full."},
      {"file": "qwen3omni_pd_2gpu.yaml", "gpus": 2, "name": "Prefill and decode apart", "layout": "Thinker prefill on GPU 0 with the other stages, Thinker decode on GPU 1"},
@@ -57,7 +57,7 @@ The default uses two GPUs. Two 80 GB GPUs such as the H100 need the 80 GB config
      {"file": "qwen3omni_thinker_tp4_sp2.yaml", "gpus": 8, "name": "Long prompts", "layout": "The Thinker at TP4 × SP2", "use": "A prefill of at least 16384 tokens splits over each SP pair."}]}
 ]} />
 
-In every config, a request's prompt and output together can use up to the Thinker's `max_position_embeddings` in the checkpoint's `config.json`, 65536 on the released checkpoint, as long as the KV pool holds them.
+In every config but `qwen3omni_colocated.yaml`, which takes up to 32768 tokens, a request's prompt and output together can use up to the Thinker's `max_position_embeddings` in the checkpoint's `config.json`, 65536 on the released checkpoint, as long as the KV pool holds them.
 
 ## Send a request {#request}
 
@@ -132,6 +132,6 @@ Request knobs go in `model_kwargs` on `/generate` and in `extra_body` on the Ope
 - `/v1/audio/speech` returns the audio of the model's spoken reply to `input`, not `input` read aloud. Use a TTS model to read text.
 - The Thinker batches at most 128 requests by default (`thinker_capture_batch_sizes`). Past that, requests queue.
 - The Talker batches at most 32 requests. Past that, requests queue, and a request's playback can pause when the Talker falls below real time.
-- An encoder step past its largest captured bucket (8192 vision patches, about one 1920x1080 image, or 4096 audio tokens) runs eagerly.
+- An encoder step past its largest captured bucket (8192 vision patches, about one 1920x1080 image, or 4096 audio tokens) runs eagerly. A video with more patches than the largest image (50176, or as few as 8192 under a lower `MSTAR_MAX_IMAGE_PIXELS`) is encoded in passes of at most that many, cut between its frames.
 - A clip under 1 s is zero-padded to a full chunk before the encoder's convolutions, so its embeddings differ from Hugging Face's for a clip encoded alone.
 - The Thinker's fused q/k norm and RoPE run in fp32 and round once, so outputs are close to Hugging Face's but not bit-exact.

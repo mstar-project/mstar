@@ -7,7 +7,9 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from mstar.engine.resources.attn.workspace import Workspace
 from mstar.engine.resources.base import EngineResourceInfo, build_resource
+from mstar.engine.resources.dsa import sparse_mla
 from mstar.engine.resources.dsa.config import INDEX_PLANES, DSAConfig, DSASpec, DSAStep
 from mstar.engine.resources.dsa.manager import DSAManager
 from mstar.engine.resources.kv.config import AuxPlanes, KVLayout, KVSpec, PagedKVConfig
@@ -145,6 +147,7 @@ def test_a_flashinfer_without_page_size_is_refused_at_build_on_cuda(monkeypatch,
     from mstar.engine.resources.attn import flashinfer_mla
 
     monkeypatch.setitem(sys.modules, "flashinfer", SimpleNamespace(__version__=version))
+    monkeypatch.setattr(Workspace, "for_device", lambda *args, **kwargs: None)
     flashinfer_mla._flashinfer_at_least.cache_clear()  # it remembers the installed version
     try:
         _manager()
@@ -308,3 +311,13 @@ def test_sharded_prefill_selection_equals_unsharded():
         group.rank = rank
         got = paged.select(q, w, index_layer, ctx, group, shard_min_rows=4)
     assert torch.equal(got, want)
+
+
+def test_a_captured_sparse_plan_takes_the_workspace_the_seal_fixes(monkeypatch):
+    built = []
+    monkeypatch.setattr(sparse_mla, "SparseGraphPlan", lambda rows, width, workspace, indices: built.append(workspace)
+                        or SimpleNamespace(plan=lambda *args: None))
+    manager = _manager()
+    manager._graph_plan("prefill", 0, 4, [1] * 4)
+    manager.seal_capture_buffers()
+    assert built == [manager._workspace] and built[0].sealed, "a graph would read a buffer that can move"

@@ -387,7 +387,7 @@ def share_slot_rotations(submodules: Iterable[SubmoduleManagement]) -> None:
     """Give nodes that share a resource one slot rotation.
 
     Resources key buffers by slot (`KVManager._static_plan_state`, FlashInfer's
-    workspaces), and pre-plan writes the next step's slot while the current
+    wrappers), and pre-plan writes the next step's slot while the current
     step's graph reads its own. Two nodes rotating apart can land on one slot,
     and the pre-plan then overwrites what the running graph is reading.
     """
@@ -1373,6 +1373,7 @@ class Engine:
         # every bucket sized before any is captured, so one plan weighs them all
         # against the largest eager step on the device
         plan = self._plan_captures(ag_runners, piecewise)
+        self._grow_pools(plan)
         for resource in self._resources.values():
             resource.seal_capture_buffers()
 
@@ -1528,6 +1529,30 @@ class Engine:
                     plan.predicted[pool] / 2**20, plan.outside[pool] / 2**20,
                 )
         return plan
+
+    def _grow_pools(self, plan: CapturePlan | None) -> None:
+        """Give the resources sized at boot what ``plan`` leaves beside the graphs and the largest eager step. Each
+        takes the same number of full-length sequences, since a request holds one in every pool it uses."""
+        need = {key: size for key, resource in self._resources.items() if (size := resource.sequence_bytes)}
+        if not need:
+            return
+        sized = plan.sized if plan is not None else ()
+        for key in need:
+            nodes = sorted(self._resource_nodes[key])
+            if not any(node in sized or f"{node} piecewise" in sized for node in nodes):
+                raise RuntimeError(
+                    f"resources.{key}: max_num_pages: auto leaves room for the largest step, and boot measured no step "
+                    f"of {nodes}. It measures only steps it can capture, on CUDA or ROCm. Give the pool a page count"
+                )
+        for resource in self._resources.values():
+            resource.grow(plan.room / sum(need.values()))
+        torch.cuda.empty_cache()
+
+    def grown_pools(self) -> dict[str, int]:
+        """The page count of each pool that sized itself at boot, by resource key."""
+        return {
+            kv.key: kv.cache.config.max_num_pages for kv in self.paged_kv_caches() if kv.cache.config.grows_at_boot
+        }
 
     @contextmanager
     def _capture_into(self, plan: CapturePlan | None, pool: str) -> Iterator[set | None]:
@@ -2574,7 +2599,8 @@ class Engine:
         ``declare_step`` has to know which resources are already spoken for so
         it doesn't declare them a second time. The lease is settled from the
         same batch size and token count the region will resolve at replay, so
-        the two agree by construction.
+        the two agree by construction. A forward that cuts the step and calls
+        the region once per part has each call resolve its own bucket.
 
         Nothing to take when the whole forward replays: the region is baked
         inside that graph and runs no Python, so the outer step owns its work.

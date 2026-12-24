@@ -266,7 +266,11 @@ class ArrayHandle(StepHandle):
         self._held = self._held_layer = None
 
     def begin_region(self, step) -> None:
-        if self._step_calls is None or not self._open:
+        if not self._open:
+            # the node's own step leaves the array to the region
+            self.begin_step(step)
+            return
+        if self._step_calls is None:
             return
         self._outer = {
             name: value.copy() if isinstance(value, set | dict) else value
@@ -280,6 +284,14 @@ class ArrayHandle(StepHandle):
     def end_region(self, step, ran: bool) -> None:
         """Back to the open step, which counts the rows the region listed at span 1 or more as given entries, as it
         counts a replay's."""
+        if self._step is step and self._outer is None:
+            try:
+                if ran:
+                    self.check_step(step)
+                    self.commit_step(step)
+            finally:
+                self.end_step(step)
+            return
         if self._outer is None:
             return
         try:

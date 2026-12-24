@@ -10,7 +10,7 @@ import { ModelGraphFigure } from "/snippets/fig-model-graph.jsx";
 
 <RecipeSummary models={modelCards} page="/models/glm" />
 
-Both GLM checkpoints serve text-only chat, GLM-5.2 on eight GPUs and GLM-5.3-Flash on eight or four (and [images and video](#vision) on two 288 GB GPUs). Pick `glm52` for GLM-5.2 FP8 or `glm5_next` for GLM-5.3-Flash. The latter combines multi-head latent attention (MLA) with recurrent Kimi Delta Attention (KDA), so its concurrency depends on both KV pages and KDA slots. Its prompts are keyed for prefix reuse, which covers the MLA and index pages and KDA snapshots at page boundaries, and at one rank its replies are keyed too. With MTP on, nothing is keyed. Its configs cap concurrent requests at 64 to fit their recurrent-state pool.
+Both GLM checkpoints serve text-only chat, GLM-5.2 on eight GPUs and GLM-5.3-Flash on eight or four (and [images and video](#vision) on two 288 GB GPUs). Pick `glm52` for GLM-5.2 FP8 or `glm5_next` for GLM-5.3-Flash. The latter combines multi-head latent attention (MLA) with recurrent Kimi Delta Attention (KDA), so its concurrency depends on both KV pages and KDA slots. Its prompts are keyed for prefix reuse, which covers the MLA and index pages and the KDA state at page boundaries, and at one rank its replies are keyed too. With MTP on, nothing is keyed. Its configs cap concurrent requests at 64 to fit their recurrent-state pool.
 
 GLM-5.2 uses MLA, which caches one compressed KV head per token, with DSA, a sparse attention whose indexer picks at most `index_topk` (2048) earlier tokens for each query. Both checkpoints include a multi-token prediction (MTP) layer, which the [MTP override](#mtp) turns on to draft tokens.
 
@@ -299,7 +299,6 @@ Deployment knobs under `resources.index_keys`, with `dsa_long_context`:
 
 | Knob | Default | Effect |
 |---|---|---|
-| `workspace_mb` | 128 | MiB each FlashInfer workspace of the sparse plans starts at. There is one per walk and capture slot, and one for eager steps. |
 | `prefill_score_bytes` | 268435456 (256 MiB) | Bytes of fp32 scores an eager prefill's selection holds per launch. |
 | `shard_prefill` | `false`, or `true` in the long-context override | Under TP, each rank selects a block of a long prefill's rows, instead of every rank selecting every row. |
 | `shard_min_rows` | 64 | Rows per rank from which a prefill's selection splits across the TP ranks. |
@@ -312,7 +311,7 @@ Request knobs: `temperature`, `top_p`, `top_k`, `repetition_penalty`, `penalize_
 The configs size their pools from the context, not from free memory:
 
 - `max_concurrent_requests` is 64, the largest captured decode batch. Past it the scheduler splits decode into two steps. GLM-5.3's KDA pool holds one slot per request plus the sink (`kda_state.max_slots: 65`), so a prefill never waits in the worker for a slot.
-- KV pages are the requests times the rows a request books, divided by the 128-token page, plus the sink page: 64 x 2048 / 128 + 1 = 1025. That is about 1.5 GB per rank for GLM-5.3 and 11.8 GB per rank for GLM-5.2. The MTP override's arithmetic is in its YAML. GLM-5.3's configs open the prefix cache under TP (`prefix_cache_tp`). Finished prompts' pages stay cached in what live requests leave free, and the KDA pool keeps 64 snapshots (`kda_state.prefix_slots`), each the memory of one request slot. GLM-5.2's cache stays off under TP, so more pages would hold nothing at 2048 tokens.
+- KV pages are the requests times the rows a request books, divided by the 128-token page, plus the sink page: 64 x 2048 / 128 + 1 = 1025. That is about 1.5 GB per rank for GLM-5.3 and 11.8 GB per rank for GLM-5.2. The MTP override's arithmetic is in its YAML. GLM-5.3's configs open the prefix cache under TP (`prefix_cache_tp`) and add pages for 62 saved KDA states, 13 pages each on eight GPUs and 26 on four. Finished prompts' pages and states stay cached in what live requests leave free. GLM-5.2's cache stays off under TP, so more pages would hold nothing at 2048 tokens.
 
 A GLM-5.3 prefill step takes up to 4 prompts, the largest capture batch. The model's ladder runs to 4096 tokens, and a longer step, such as 4 prompts of 2048 tokens or a long prompt's 8192-token chunk, runs eager. Its kernels set its time, so a graph wouldn't make it faster. GLM-5.2 captures one prompt's prefill every 64 tokens to 2048, and a batch's, up to 16 prompts, to 4096. A longer step runs the compiled eager forward.
 </Accordion>

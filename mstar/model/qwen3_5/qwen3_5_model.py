@@ -27,7 +27,7 @@ from mstar.model.base import KVLabel, ProcessPromptOutput, TensorAndMetadata
 from mstar.model.components.lora.modules import LoraRoot
 from mstar.model.components.mrope import image_position_advance
 from mstar.model.keys import MIXED, PREFILL_TEXT
-from mstar.model.media_limits import read_image
+from mstar.model.media_limits import largest_image_patches, read_image
 from mstar.model.multimodal import (
     VIDEO,
     BytePatchNormalizer,
@@ -217,8 +217,8 @@ class Qwen3_5DenseModel(MultimodalDecoderModel):
 
     def _vision_segment_ceiling(self) -> int:
         """Segments a captured block loop's plan holds. A segment per image, not per request: the resize floors each
-        image at `shortest_edge` pixels. A video frame group has no floor; a step with more segments runs the block
-        loop eagerly (`PackedBlockLoopEncoder._fits_capture`)."""
+        image at `shortest_edge` pixels. A video frame group has no floor; a pass with more segments runs the block
+        loop eagerly (`PackedBlockLoopEncoder._fits_replay`)."""
         from mstar.model.qwen3_5.submodules import VisionEncoderSubmodule
 
         processor = self.image_processor
@@ -233,7 +233,10 @@ class Qwen3_5DenseModel(MultimodalDecoderModel):
         from mstar.model.qwen3_5.submodules import LLMSubmodule
 
         budget = LLMSubmodule.MAX_BATCH_TOKENS
-        prompts = ChunkingPolicy(walks=(LLMSubmodule.PREFILL_WALK,), chunkable=True, max_batch_tokens=budget)
+        prompts = ChunkingPolicy(
+            walks=(LLMSubmodule.PREFILL_WALK, *media_walk_names(self.encoders)),
+            chunkable=True, max_batch_tokens=budget,
+        )
         if self.mtp_k:
             return {"LLM": (prompts,)}
         # the mixed policy carries the budget for the steps that mix a chunk with decode rows
@@ -455,12 +458,10 @@ class Qwen3_5DenseModel(MultimodalDecoderModel):
         super().validate_config_yaml(config, config_path)
         if not self.mtp_k:
             return
-        resources = config.get("resources") or {}
-        caches = ((GDN_STATE, ("prefix_slots",)), (MTP_SEED, ("prefix_slots",)),
-                  (KV_CACHE, ("prefix_cache", "prefix_cache_tp", "prefix_cache_salt")))
+        cache = (config.get("resources") or {}).get(KV_CACHE) or {}
         asked = [
-            f"`resources: {key}: {field}`" for key, fields in caches for field in fields
-            if (resources.get(key) or {}).get(field)
+            f"`resources: {KV_CACHE}: {field}`" for field in ("prefix_cache", "prefix_cache_tp", "prefix_cache_salt")
+            if cache.get(field)
         ]
         problems = []
         if asked:
@@ -520,6 +521,8 @@ class Qwen3_5DenseModel(MultimodalDecoderModel):
             logger.info("Loaded Qwen3.5 vision tower onto %s", device)
             return VisionEncoderSubmodule(
                 tower, self.vision_config, self.encoder(node_name).output, self.pixel_normalizer(),
+                # an image can't be cut
+                max_pass_patches=largest_image_patches(self.image_processor),
             )
 
         from mstar.model.qwen3_5.weight_loader import load_qwen3_5_weights

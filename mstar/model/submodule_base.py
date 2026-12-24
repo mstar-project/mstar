@@ -729,9 +729,9 @@ class ModelInputsFromEngine:
     # capture failed. See ``NodeSubmodule.get_piecewise_cuda_graph_configs``.
     piecewise_runners: dict[str, "PiecewiseAcceleratorGraphRunner"] = field(default_factory=dict)
     # label -> the slot this step leased on that region (``lease_before_step``
-    # regions). A forward replays such a region exactly when its label is
-    # here: a bucket that fits is not enough, since ``can_lease`` may have
-    # refused the batch, and the step declared its own attention instead.
+    # regions). A forward runs such a region through its runner exactly when its
+    # label is here: a bucket that fits is not enough, since ``can_lease`` may
+    # have refused the batch, and the step declared its own attention instead.
     piecewise_leases: "Mapping[str, SlotLease]" = field(default_factory=dict)
 
     # This step's declaration, as ``declare_step`` returned it. A forward
