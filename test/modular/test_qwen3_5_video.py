@@ -16,6 +16,7 @@ The model-level tests import the engine, so they need Triton (Linux CI).
 
 from __future__ import annotations
 
+import itertools
 import json
 import os
 from pathlib import Path
@@ -367,8 +368,8 @@ def test_prompt_ids_match_processor(model, processor, layout):
 
 
 def test_only_a_text_prompt_is_keyed_for_the_prefix_cache(model, processor):
-    """A text prompt's one span is keyed, so the prefix cache serves it. An attachment prompt's one
-    step carries tensor inputs, which the prefix cache never cuts, and a keyed span in that walk
+    """A text prompt's one span is keyed, so the prefix cache serves it. An attachment prompt's
+    steps carry tensor inputs, which the prefix cache never cuts, and a keyed span in that walk
     makes the preprocess worker refuse the request."""
     from mstar.engine.state.adapters import kv_layouts
     from mstar.model.base import keyed_labels
@@ -447,6 +448,26 @@ def test_vision_walk_matches_get_rope_index(model, processor, rope_model, layout
     spans = out.metadata["state_layout"][KV_CACHE]["main"].spans
     assert sum(span.length for span in spans) == row.input_seq_len
     assert sum(span.advance for span in spans) == row.resource_step_info
+
+    # cut every 7 tokens, some inside an image, the chunks add up to the row, and each moves the counter past the
+    # largest position so far
+    ends = [*range(7, row.input_seq_len, 7), row.input_seq_len]
+    chunks = [
+        llm.split_inputs("prefill_vision", fwd_info, row, a, b) for a, b in zip([0, *ends], ends, strict=False)
+    ]
+    assert torch.equal(torch.cat([c.input_ids for c in chunks]), row.input_ids)
+    assert torch.equal(torch.cat([c.custom_pos_ids for c in chunks], dim=-1), row.custom_pos_ids)
+    embeds = [c.tensor_inputs[MEDIA_EMBEDS] for c in chunks if c.tensor_inputs]
+    assert torch.equal(torch.cat(embeds), row.tensor_inputs[MEDIA_EMBEDS])
+    moved = itertools.accumulate(c.resource_step_info for c in chunks)
+    assert list(moved) == [int(positions[..., :end].max()) + 1 for end in ends]
+
+
+@needs_new_layout
+def test_image_prompts_share_the_text_prompts_budget(model):
+    """Without one, a step holds up to four whole image prompts, more than any step boot measures."""
+    policies = model.chunking_policy_of()
+    assert policies["LLM", "prefill_vision"] == policies["LLM", "prefill_text"]
 
 
 def test_mp4_matches_processor(model, processor, tmp_path):

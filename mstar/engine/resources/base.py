@@ -185,11 +185,12 @@ class CachedLease:
 @dataclass(slots=True)
 class CachedSnapshot(CachedLease):
     """Rank 0's lease of the recurrent state under a stream's cached prefix, which a TP follower takes as given:
-    the snapshot ``slot`` (None where none fits), the ``tokens`` it restores and the KV cache's ``hit`` it was cut
-    from."""
-    slot: int | None
+    the KV ``pages`` that hold it (None where none fits), the ``tokens`` it restores, the KV cache's ``hit`` it was
+    cut from, and how many of the pages were ``charged`` to the request's allotment."""
+    pages: list[int] | None
     tokens: int
     hit: int
+    charged: int = 0
 
 
 class Residency(IntEnum):

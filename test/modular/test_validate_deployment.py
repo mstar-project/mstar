@@ -627,11 +627,11 @@ def test_qwen3_5_on_sp_ranks_keeps_prefix_snapshots_only_where_its_steps_run_cop
     and with the cache shut it keeps none to refuse."""
     model, path = _qwen3_5_on_two_sp_ranks(
         tp, placed, shard, tmp_path, monkeypatch,
-        kv={"prefix_cache_tp": True, "prefix_cache": prefix_cache}, state={"prefix_slots": 8},
+        kv={"prefix_cache_tp": True, "prefix_cache": prefix_cache},
     )
     if refused:
-        _refused(model, path, r"linear attention 'linear_attn''s pool 'gdn_state' keeps prefix snapshots "
-                              r"\(prefix_slots\) .* node 'LLM' splits its steps over 2 SP ranks, which write none")
+        _refused(model, path, r"linear attention 'linear_attn''s pool 'gdn_state' saves states for KV 'kv_cache''s "
+                              r"prefix cache .* node 'LLM' splits its steps over 2 SP ranks, which save none")
         return
     assert _validate(model, path).worker_graphs
 

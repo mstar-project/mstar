@@ -76,6 +76,7 @@ def _engine(monkeypatch, root, k: int, captured: bool, oracle: _Oracle | None = 
     specs = node_resources(model)
     (kv,) = (spec for spec in specs if isinstance(spec, KVSpec))
     kv.config.page_size = 16
+    kv.config.prefix_cache = False  # GDN states sit every 64 tokens
     kv.config.max_num_pages = 512
     eng = Engine(graph_runtime=None)
     eng.load_model(
