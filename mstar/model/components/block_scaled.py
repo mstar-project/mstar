@@ -132,7 +132,8 @@ def e2m1_values(codes: torch.Tensor) -> torch.Tensor:
 
 class Nvfp4Format(BlockScaledFormat):
     """e2m1 values packed two to a byte, low nibble first; one e4m3 scale per 16 values, in units of an fp32 tensor
-    scale (see the module docstring for an activation's)."""
+    scale (see the module docstring for an activation's). A weight's tensor scale comes from its largest value, so at
+    TP > 1 each rank's comes from its own shard."""
 
     name = "nvfp4"
     buffers = ("weight", "weight_scale", "weight_tensor_scale", "input_scale")
