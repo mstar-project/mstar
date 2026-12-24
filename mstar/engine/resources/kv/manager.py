@@ -205,7 +205,8 @@ class SpanCursor:
     spans: tuple[PrefixSpan, ...]
     # `done` counts the spans the stream holds, whether written, read in or served from the cache.
     # `consumed` counts the tokens of those spans.
-    # `probed` is the span the latest probe answered for.
+    # `probed` is the span the latest probe answered for, and `custom_positions` whether that
+    # probe's row places its own positions (`custom_pos_ids`).
     done: int = 0
     consumed: int = 0
     probed: int | None = None
@@ -1534,7 +1535,8 @@ class KVManager(AttentionResource):
     def _check_positions(
         self, step: tuple[PrefixSpan, ...], span: PrefixSpan, graph_walk: str, inputs,
     ) -> None:
-        # a step of several spans places its own positions and is only moved past whole
+        # a step of several spans may place its own positions, and `_answer` then moves the counter only past
+        # the whole step
         assert len(step) > 1 or span.digest is not None or inputs.custom_pos_ids is None, (
             f"KV {self.name}: {graph_walk} places positions of its own, but "
             "the layout keys it by ids, whose positions are their count"
@@ -1577,9 +1579,8 @@ class KVManager(AttentionResource):
         if tokens == length:
             position += sum(span.advance for span in step)
         elif not cursor.custom_positions and all(span.length == span.advance for span in step):
-            # Counter-positioned step (no custom_pos_ids) whose spans each advance one position per slot:
-            # a partial hit moves the counter by the held tokens, even across digest spans.
             position += tokens
+        # Otherwise a partly held step doesn't move the position: its walk still runs and advances it.
         cursor.probed = cursor.done
         return CachedPrefix(label, tokens, position, cursor.consumed, prompt)
 
