@@ -43,6 +43,7 @@ passes, each a run of whole segments of at most that many patches.
 """
 
 from collections.abc import Mapping, Sequence
+from itertools import accumulate, pairwise
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -78,9 +79,12 @@ class PackedBlockLoopEncoder(NodeSubmodule):
     MAX_BATCH_SIZE = 1
     # The ragged layouts a step plans over its patches, one label each.
     SEGMENT_LABELS: tuple[str, ...] = ("main",)
+    # The tensors of ``tensor_inputs`` whose values are positions among the
+    # request's patches, which a pass takes from its own first patch.
+    PATCH_INDICES: frozenset[str] = frozenset()
     # The most patches encoded at once, None for all of a step's. For a tower
     # whose every tensor of ``tensor_inputs`` has a row per patch that refers to
-    # no other patch, and which merges patches only within a segment.
+    # no patch outside its segments, and which merges patches only within them.
     max_pass_patches: int | None = None
     # The dtype of what ``embed`` hands the block loop under the node's
     # autocast, which the replay's input buffers hold. None: autocast's.
@@ -96,11 +100,6 @@ class PackedBlockLoopEncoder(NodeSubmodule):
         # the node's output signal; a MediaEncoder's ``output`` on the VLM scaffold
         self.output = output
         if max_pass_patches is not None:
-            if len(self.SEGMENT_LABELS) > 1:
-                raise ValueError(
-                    f"{type(self).__name__} lays its patches out under {list(self.SEGMENT_LABELS)}, and a pass can't "
-                    "be cut into whole segments of each"
-                )
             # no smaller than the largest graph, whose memory is held whether or not a pass fills it
             max_pass_patches = max(max_pass_patches, self.BLOCK_LOOP_PATCH_BUCKETS[-1])
         self.max_pass_patches = max_pass_patches
@@ -273,20 +272,23 @@ class PackedBlockLoopEncoder(NodeSubmodule):
         self, engine_inputs: ModelInputsFromEngine, segment_lengths: Mapping[str, Sequence[int]],
     ) -> list[Mapping[str, Sequence[int]]]:
         """The step's segments as consecutive runs of at most ``max_pass_patches``
-        patches, a larger segment in a run of its own. A step with no lease was
-        planned whole, so it runs whole."""
+        patches, whole under every label, a larger segment in a run of its own.
+        A step with no lease was planned whole, so it runs whole."""
         if self.max_pass_patches is None or VISION_BLOCK_LOOP not in engine_inputs.piecewise_leases:
             return [segment_lengths]
-        (label,) = self.SEGMENT_LABELS
-        passes: list[list[int]] = []
-        room = 0
-        for n in segment_lengths[label]:
-            if n > room:
-                passes.append([])
-                room = self.max_pass_patches
-            passes[-1].append(n)
-            room -= n
-        return [{label: spans} for spans in passes]
+        ends = {label: list(accumulate(segment_lengths[label])) for label in self.SEGMENT_LABELS}
+        starts, last = [0], 0
+        for end in sorted(set.intersection(*map(set, ends.values()))):
+            if end - starts[-1] > self.max_pass_patches and last > starts[-1]:
+                starts.append(last)
+            last = end
+        return [
+            {
+                label: [n for n, end in zip(segment_lengths[label], ends[label], strict=True) if start < end <= stop]
+                for label in self.SEGMENT_LABELS
+            }
+            for start, stop in pairwise([*starts, last])
+        ]
 
     def preprocess(
         self,
@@ -332,13 +334,16 @@ class PackedBlockLoopEncoder(NodeSubmodule):
         if len(passes) == 1:
             outputs = self._encode_pass(engine_inputs, segment_lengths, tensors)
         else:
-            (label,) = self.SEGMENT_LABELS
+            label = self.SEGMENT_LABELS[0]
             patches, sizes = sum(segment_lengths[label]), {name: t.shape[0] for name, t in tensors.items()}
             assert set(sizes.values()) == {patches}, f"passes over {patches} patches can't cut tensors of {sizes} rows"
             parts, start = [], 0
             for spans in passes:
                 stop = start + sum(spans[label])
-                rows = {name: t[start:stop] for name, t in tensors.items()}
+                rows = {
+                    name: t[start:stop] - start if name in self.PATCH_INDICES else t[start:stop]
+                    for name, t in tensors.items()
+                }
                 parts.append(self._encode_pass(engine_inputs, spans, rows))
                 start = stop
             outputs = {
