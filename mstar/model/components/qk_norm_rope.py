@@ -1,4 +1,5 @@
-"""Per-head q/k RMSNorm and rotate-half RoPE in torch, which a fused kernel's reference computes."""
+"""Per-head q/k RMSNorm and rotate-half RoPE in torch, which a fused kernel's reference computes, and the pages that
+kernel writes."""
 
 from __future__ import annotations
 
@@ -6,7 +7,14 @@ import math
 
 import torch
 
+from mstar.engine.state import KVFormatName, PagedNHD
 from mstar.model.components.norm import rms_norm
+
+# `qk_norm_rope_kv_write` stores a plain format as it is, and e4m3 divided by the target's scales. It is CUDA's, so any
+# other device takes the reference.
+FUSED_WRITE_PAGES = PagedNHD(kv_formats={
+    KVFormatName.FLOAT16, KVFormatName.BFLOAT16, KVFormatName.FLOAT32, KVFormatName.FLOAT64, KVFormatName.FP8_E4M3FN,
+}, devices={"cuda"})
 
 
 def norm_rotate(

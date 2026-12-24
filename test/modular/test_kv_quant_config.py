@@ -13,7 +13,7 @@ import torch
 from safetensors.torch import save_file
 from test_validate_deployment import _cfg, _paged_llm, _refused
 
-from mstar.engine.resources.attn.config import AttentionConfig, AttentionSpec
+from mstar.engine.resources.attn.config import AttentionConfig, AttentionSpec, AttnBackend
 from mstar.engine.resources.kv import manager as manager_mod
 from mstar.engine.resources.kv.config import KVLayout, KVSpec, PagedKVConfig, quant_digests
 from mstar.engine.resources.kv.format import Fp8KV, PlainKV
@@ -21,6 +21,9 @@ from mstar.engine.resources.kv.keys import fingerprint
 from mstar.engine.resources.kv.manager import KVManager
 from mstar.engine.resources.position.config import PositionConfig, PositionSpec
 from mstar.engine.resources.sequence_shard import SeqShardSpec
+from mstar.testing_utils.engine import make_engine
+from mstar.testing_utils.model import StubModel
+from mstar.testing_utils.resource import make_resource
 from mstar.worker import engine_manager
 
 LAYERS, HEADS = 2, 4
@@ -174,10 +177,10 @@ def test_a_worker_given_no_scales_digests_refuses_a_quantized_pool(monkeypatch):
 def test_a_reader_that_doesnt_list_the_pools_format_is_refused_where_it_binds(monkeypatch):
     """An engine built without `validate_deployment` asks the pool the same question validation asks the spec."""
     kv = _kv(_config(format="fp8_e4m3fn"), monkeypatch)
-    attention = AttentionSpec("attn", {"llm"}, AttentionConfig(kv_cache="kv"))
+    attention = AttentionSpec("attn", {"llm"}, AttentionConfig(kv_cache="kv", backend=AttnBackend.DENSE))
     assert kv.read_refusal(attention) == (
         "KV kv: the pool is stored in fp8_e4m3fn, and resource 'attn' (AttentionSpec) reads it in bfloat16, float16, "
-        "float32, float64 only"
+        "float32, float64 only (backend: dense, needs flashinfer or auto)"
     )
     assert kv.read_refusal(PositionSpec("pos", {"llm"}, PositionConfig(kv_cache="kv"))) is None, (
         "RoPE reads positions alone, which every format keeps"
@@ -185,3 +188,25 @@ def test_a_reader_that_doesnt_list_the_pools_format_is_refused_where_it_binds(mo
     shard = SeqShardSpec("shard", {"llm"}, ("main",), 0)
     shard.stripe_pool = "kv"
     assert kv.read_refusal(shard) is None, "a ring's stripes read each row's stored length alone"
+
+
+@pytest.mark.parametrize("backend, refused", [(AttnBackend.DENSE, True), (AttnBackend.AUTO, False)], ids=str)
+def test_the_engine_asks_the_pool_before_a_reader_binds_to_it(monkeypatch, backend, refused):
+    """An engine built without `validate_deployment` asks each pool before a resource over it binds."""
+    kv = _kv(_config(format="fp8_e4m3fn"), monkeypatch)
+    bound = []
+    attn = make_resource(bind_dependencies=bound.append)
+    engine = make_engine(_resources={"kv": kv, "attn": attn})
+    specs = {
+        "kv": KVSpec(resource_key="kv", nodes={"llm"}, config=kv.config),
+        "attn": AttentionSpec("attn", {"llm"}, AttentionConfig(kv_cache="kv", backend=backend)),
+    }
+    if refused:
+        with pytest.raises(ValueError, match=r"KV kv: the pool is stored in fp8_e4m3fn, and resource 'attn' "
+                                             r"\(AttentionSpec\) reads it in .* only \(backend: dense"):
+            engine._open_prefix_caches(specs, StubModel(), {"llm": 1}, frozenset(), None)
+    else:
+        engine._open_prefix_caches(specs, StubModel(), {"llm": 1}, frozenset(), None)
+    assert len(bound) == (0 if refused else 1), (
+        "the attention bound to a pool it can't read" if refused else "an attention on auto didn't bind"
+    )

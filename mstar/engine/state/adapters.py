@@ -2549,15 +2549,17 @@ class PagedArrayHandle(ArrayHandle):
         as a kept one's: `takes_fused` leaves out every read that takes k and v at its kernel, so `add` writes a
         scratch add to these pages too."""
         self._record_add(layer, keep)
-        return PagedNHDTarget(*self._kv.write_target(layer_idx=self._pool_layer[layer], label=self.label))
+        pool_layer = self._pool_layer[layer]
+        return PagedNHDTarget(
+            *self._kv.write_target(layer_idx=pool_layer, label=self.label), *self._kv.kv_cache.write_scales[pool_layer],
+        )
 
     def _pages(self) -> torch.Tensor:
         return self._kv.kv_cache.tensor
 
     def _slots(self, layer: int) -> tuple:
-        target = PagedNHDTarget(*self._kv.write_target(layer_idx=self._pool_layer[layer], label=self.label))
-        pages, slots = target.page_of_token[:target.count], target.slot_of_token[:target.count]
-        return self._pool_layer[layer], pages, slice(None), slots
+        _, pages, slots, count = self._kv.write_target(layer_idx=self._pool_layer[layer], label=self.label)
+        return self._pool_layer[layer], pages[:count], slice(None), slots[:count]
 
 
 class PagedByWalkHandle(PagedArrayHandle):

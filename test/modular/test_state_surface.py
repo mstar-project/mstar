@@ -200,6 +200,8 @@ SNAPSHOT = {
         ["page_of_token", "POSITIONAL_OR_KEYWORD", None],
         ["slot_of_token", "POSITIONAL_OR_KEYWORD", None],
         ["count", "POSITIONAL_OR_KEYWORD", None],
+        ["k_scale", "POSITIONAL_OR_KEYWORD", None],
+        ["v_scale", "POSITIONAL_OR_KEYWORD", None],
     ],
     "Positions": [
         ["rope", "KEYWORD_ONLY", 'None'],

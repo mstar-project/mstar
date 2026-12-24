@@ -37,6 +37,14 @@ def rms_norm_rope(
     return x_first * cos - x_second * sin, x_second * cos + x_first * sin
 
 
+@triton.jit
+def divide_and_clamp(x, scale, BOUND: tl.constexpr):
+    """``x`` in fp32 divided by ``scale`` and clamped to ``BOUND``, as a quantized cache stores it before the cast:
+    the rule of `Fp8KV.quantize`."""
+    # div_rn rounds the divide as torch does, where / would approximate it
+    return tl.clamp(tl.math.div_rn(x, scale), -BOUND, BOUND, propagate_nan=tl.PropagateNan.ALL)
+
+
 # ============================================================================
 # Per-head q/k RMSNorm + 1D RoPE for q and k together, in place: one launch
 # over every q and k head (grid M x (H_q + H_kv)). Behind a custom op so
@@ -105,6 +113,7 @@ def _qk_norm_rope_inplace_fake(q, k, q_weight, k_weight, pos_ids, q_eps, k_eps, 
 @triton.jit
 def _qk_norm_rope_kv_kernel(
     Q_ptr, K_ptr, V_ptr, WQ_ptr, WK_ptr, Pos_ptr, Cos_ptr, Sin_ptr, Cache_ptr, Page_ptr, Slot_ptr,
+    KScale_ptr, VScale_ptr,
     q_eps, k_eps, rope_theta, n_write,
     sq_m, sq_h, sk_m, sk_h, sv_m, sv_h, scs_m,
     sc_page, sc_kv, sc_slot, sc_head,
@@ -113,13 +122,15 @@ def _qk_norm_rope_kv_kernel(
     D: tl.constexpr,
     HALF_D: tl.constexpr,
     TABLE: tl.constexpr,
+    BOUND: tl.constexpr,
 ):
     """``_qk_pair_norm_rope_kernel`` plus the step's KV write: a k head is
     stored rotated into its (page, slot) of the NHD cache layer, a v head
     (programs past the q and k heads) copied there; tokens past ``n_write``
     (the plan's padding) write nothing. With ``TABLE`` the rotation reads each
     token's cos/sin row (first half; a rotate-half table repeats it) instead
-    of computing it from ``Pos_ptr``."""
+    of computing it from ``Pos_ptr``. With scales, a k or v head is stored as
+    `divide_and_clamp` gives it."""
     pid_m = tl.program_id(0)
     pid_h = tl.program_id(1)
     offs_half = tl.arange(0, HALF_D)
@@ -130,8 +141,14 @@ def _qk_norm_rope_kv_kernel(
             page = tl.load(Page_ptr + pid_m).to(tl.int64)
             slot = tl.load(Slot_ptr + pid_m).to(tl.int64)
             dst = Cache_ptr + page * sc_page + sc_kv + slot * sc_slot + h * sc_head
-            tl.store(dst + offs_half, tl.load(src + offs_half).to(Cache_ptr.dtype.element_ty))
-            tl.store(dst + offs_half + HALF_D, tl.load(src + offs_half + HALF_D).to(Cache_ptr.dtype.element_ty))
+            v_first = tl.load(src + offs_half)
+            v_second = tl.load(src + offs_half + HALF_D)
+            if VScale_ptr is not None:
+                v_scale = tl.load(VScale_ptr + h)
+                v_first = divide_and_clamp(v_first.to(tl.float32), v_scale, BOUND)
+                v_second = divide_and_clamp(v_second.to(tl.float32), v_scale, BOUND)
+            tl.store(dst + offs_half, v_first.to(Cache_ptr.dtype.element_ty))
+            tl.store(dst + offs_half + HALF_D, v_second.to(Cache_ptr.dtype.element_ty))
         return
     if pid_h < H_Q:
         base = Q_ptr + pid_m * sq_m + pid_h * sq_h
@@ -162,17 +179,26 @@ def _qk_norm_rope_kv_kernel(
         page = tl.load(Page_ptr + pid_m).to(tl.int64)
         slot = tl.load(Slot_ptr + pid_m).to(tl.int64)
         dst = Cache_ptr + page * sc_page + slot * sc_slot + h * sc_head
+        if KScale_ptr is not None:
+            # rounded to k's dtype first, the entry the op's reference adds
+            k_scale = tl.load(KScale_ptr + h)
+            out_first = divide_and_clamp(out_first.to(K_ptr.dtype.element_ty).to(tl.float32), k_scale, BOUND)
+            out_second = divide_and_clamp(out_second.to(K_ptr.dtype.element_ty).to(tl.float32), k_scale, BOUND)
         tl.store(dst + offs_half, out_first.to(Cache_ptr.dtype.element_ty))
         tl.store(dst + offs_half + HALF_D, out_second.to(Cache_ptr.dtype.element_ty))
 
 
 def _launch_qk_norm_rope_kv(q, k, v, q_weight, k_weight, pos_ids, cos, sin, cache_layer, page_idx, slot_idx,
-                            n_write, q_eps, k_eps, rope_theta, num_warps: int = 4) -> None:
+                            n_write, q_eps, k_eps, rope_theta, k_scale, v_scale, num_warps: int = 4) -> None:
     num_tokens, num_q_heads, head_dim = q.shape
     num_kv_heads = k.shape[1]
     assert k.shape == v.shape and k.shape[0] == num_tokens and k.shape[2] == head_dim
     assert q.stride(2) == 1 and k.stride(2) == 1 and v.stride(2) == 1
     assert cache_layer.shape[-2:] == (num_kv_heads, head_dim) and cache_layer.stride(-1) == 1
+    scaled = k_scale is not None
+    assert scaled == (cache_layer.element_size() == 1), "a one-byte cache takes scales, and a wider one none"
+    if scaled:
+        assert k_scale.shape == v_scale.shape == (num_kv_heads,) and k_scale.dtype == v_scale.dtype == torch.float32
     table = cos is not None
     if table:
         assert cos.shape[0] >= num_tokens and cos.shape[1] == head_dim and cos.stride(1) == 1
@@ -182,12 +208,14 @@ def _launch_qk_norm_rope_kv(q, k, v, q_weight, k_weight, pos_ids, cos, sin, cach
     _qk_norm_rope_kv_kernel[(num_tokens, num_q_heads + 2 * num_kv_heads)](
         q, k, v, q_weight, k_weight,
         pos_ids if pos_ids is not None else cos, cos if table else pos_ids, sin if table else pos_ids,
-        cache_layer, page_idx, slot_idx,
+        cache_layer, page_idx, slot_idx, k_scale, v_scale,
         q_eps, k_eps, rope_theta, n_write,
         q.stride(0), q.stride(1), k.stride(0), k.stride(1), v.stride(0), v.stride(1),
         cos.stride(0) if table else 0,
         cache_layer.stride(0), cache_layer.stride(1), cache_layer.stride(2), cache_layer.stride(3),
         H_Q=num_q_heads, H_KV=num_kv_heads, D=head_dim, HALF_D=head_dim // 2, TABLE=table,
+        # the clamp before the cast, the stored dtype's largest finite value
+        BOUND=torch.finfo(cache_layer.dtype).max if scaled else 0.0,
         num_warps=num_warps, num_stages=1,
     )
 
@@ -198,18 +226,21 @@ def qk_norm_rope_kv_write(
     q_weight: torch.Tensor, k_weight: torch.Tensor, pos_ids: torch.Tensor,
     cache_layer: torch.Tensor, page_idx: torch.Tensor, slot_idx: torch.Tensor, n_write: int,
     q_eps: float, k_eps: float, rope_theta: float,
+    k_scale: torch.Tensor | None = None, v_scale: torch.Tensor | None = None,
 ) -> None:
     """``qk_norm_rope_inplace`` on q, and the step's KV write in the same
     launch: k normed and rotated, and v, stored at each token's (page, slot)
     of one NHD cache layer ``[pages, 2, page_size, H_kv, D]`` (``k`` itself
-    is left as it was). The first ``n_write`` tokens are written."""
+    is left as it was). The first ``n_write`` tokens are written. With
+    ``k_scale`` and ``v_scale``, one per KV head, a cache in a quantized
+    dtype stores each head divided by its scale."""
     _launch_qk_norm_rope_kv(q, k, v, q_weight, k_weight, pos_ids, None, None, cache_layer, page_idx, slot_idx,
-                            n_write, q_eps, k_eps, rope_theta)
+                            n_write, q_eps, k_eps, rope_theta, k_scale, v_scale)
 
 
 @qk_norm_rope_kv_write.register_fake
 def _qk_norm_rope_kv_write_fake(q, k, v, q_weight, k_weight, pos_ids, cache_layer, page_idx, slot_idx,
-                                n_write, q_eps, k_eps, rope_theta) -> None:
+                                n_write, q_eps, k_eps, rope_theta, k_scale=None, v_scale=None) -> None:
     return None
 
 
@@ -219,6 +250,7 @@ def qk_norm_rope_table_kv_write(
     q_weight: torch.Tensor, k_weight: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor,
     cache_layer: torch.Tensor, page_idx: torch.Tensor, slot_idx: torch.Tensor, n_write: int,
     q_eps: float, k_eps: float,
+    k_scale: torch.Tensor | None = None, v_scale: torch.Tensor | None = None,
 ) -> None:
     """``qk_norm_rope_kv_write`` with the rotation given per token as rotate-half
     ``cos``/``sin`` rows ``[tokens, head_dim]`` (both halves equal), e.g. the
@@ -226,12 +258,12 @@ def qk_norm_rope_table_kv_write(
     1D position can't express."""
     # one warp a head: a 128-wide head leaves most of four idle (10-16% faster on H100 at 1-4096 tokens)
     _launch_qk_norm_rope_kv(q, k, v, q_weight, k_weight, None, cos, sin, cache_layer, page_idx, slot_idx,
-                            n_write, q_eps, k_eps, 0.0, num_warps=1)
+                            n_write, q_eps, k_eps, 0.0, k_scale, v_scale, num_warps=1)
 
 
 @qk_norm_rope_table_kv_write.register_fake
 def _qk_norm_rope_table_kv_write_fake(q, k, v, q_weight, k_weight, cos, sin, cache_layer, page_idx, slot_idx,
-                                  n_write, q_eps, k_eps) -> None:
+                                  n_write, q_eps, k_eps, k_scale=None, v_scale=None) -> None:
     return None
 
 

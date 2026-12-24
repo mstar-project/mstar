@@ -689,7 +689,8 @@ class KVManager(AttentionResource):
         if cfg.quant is None:
             fmt = PlainKV(dtype)
         else:
-            if refusal := cfg.unstorable(1 if joint_comm_group is None else joint_comm_group.sp_group.world_size):
+            sp = 1 if joint_comm_group is None else joint_comm_group.sp_group.world_size
+            if refusal := cfg.unstorable(sp):
                 raise ValueError(f"KV {name}: {refusal}")
             tp_size, rank = (1, 0) if joint_comm_group is None else (
                 joint_comm_group.tp_group.world_size, joint_comm_group.tp_group.rank,
@@ -949,8 +950,9 @@ class KVManager(AttentionResource):
         stored = self.kv_cache.format.name
         if (formats := spec.kv_formats(self.name, self.config)) is None or stored in formats:
             return None
+        whys = "".join(f" ({why})" for why in spec.kv_format_refusals(self.config))
         return (f"KV {self.name}: the pool is stored in {stored}, and resource {spec.resource_key!r} "
-                f"({type(spec).__name__}) reads it in {', '.join(sorted(map(str, formats)))} only")
+                f"({type(spec).__name__}) reads it in {', '.join(sorted(map(str, formats)))} only{whys}")
 
     def build_accelerator_graph_buffers(
         self, slots: list[CGSlotSpec], max_bs: int, max_seq_len: int,

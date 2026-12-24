@@ -974,9 +974,6 @@ class PagedFormat:
     def __post_init__(self):
         where = f"{type(self).__name__}.kv_formats"
         object.__setattr__(self, "kv_formats", require_formats(self.kv_formats, where))
-        if quantized := self.kv_formats - PLAIN_FORMATS.keys():
-            raise ValueError(f"{where} names {sorted(map(str, quantized))}, and a state op's target carries no scales "
-                             "to write them with")
         if self.devices is not None:
             object.__setattr__(self, "devices", frozenset(self.devices))
 
@@ -995,14 +992,23 @@ class PagedLatent(PagedFormat):
 
     rope_table: bool = False    # the kernel rotates with the table of the array's `Rope`, which must declare one
 
+    def __post_init__(self):
+        super().__post_init__()
+        if quantized := self.kv_formats - PLAIN_FORMATS.keys():
+            raise ValueError(f"PagedLatent.kv_formats names {sorted(map(str, quantized))}, and a latent target carries "
+                             "no scales to write them with")
+
 
 class PagedNHDTarget(NamedTuple):
-    """Where a state op writes this step's entries on one layer of a `PagedNHD` array."""
+    """Where a state op writes this step's entries on one layer of a `PagedNHD` array. On a pool stored in a
+    quantized format the kernel divides each KV head's entries by the layer's scales before it stores them."""
 
     cache: torch.Tensor
     page_of_token: torch.Tensor
     slot_of_token: torch.Tensor
     count: int    # tokens to write
+    k_scale: torch.Tensor | None    # (KV heads,) fp32, None on a plain pool
+    v_scale: torch.Tensor | None
 
 
 class PagedLatentTarget(NamedTuple):

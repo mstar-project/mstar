@@ -19,9 +19,9 @@ from typing import Optional, Tuple
 import torch
 
 from mstar.distributed.communication import CommGroup
-from mstar.engine.state import PagedNHD, PagedNHDTarget, add_read, rope, state_op
+from mstar.engine.state import PagedNHDTarget, add_read, rope, state_op
 from mstar.model.components.distributed import ParallelAttention
-from mstar.model.components.qk_norm_rope import norm_rotate
+from mstar.model.components.qk_norm_rope import FUSED_WRITE_PAGES, norm_rotate
 
 
 def _norm_rotate_attend(
@@ -35,9 +35,8 @@ def _norm_rotate_attend(
     return kv.read(layer, q)
 
 
-# The kernel is CUDA's, so any other device takes the reference.
 @state_op(
-    adds=("kv",), reads=("kv",), mutates=("q",), formats=(PagedNHD(devices={"cuda"}),), reference=_norm_rotate_attend,
+    adds=("kv",), reads=("kv",), mutates=("q",), formats=(FUSED_WRITE_PAGES,), reference=_norm_rotate_attend,
 )
 def qk_norm_rope_table_attend(
     kv, layer, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, q_weight: torch.Tensor, k_weight: torch.Tensor,
@@ -49,7 +48,7 @@ def qk_norm_rope_table_attend(
 
     attention.qk_norm_rope_table_kv_write(
         q, k, v, q_weight, k_weight, cos, sin, target.cache, target.page_of_token, target.slot_of_token,
-        min(target.count, q.shape[0]), q_eps, k_eps,
+        min(target.count, q.shape[0]), q_eps, k_eps, target.k_scale, target.v_scale,
     )
     return kv.read(layer, q)
 
