@@ -268,3 +268,31 @@ def test_the_checkpoint_loads_into_this_rank_s_heads(model_dir, rank):
 
     assert torch.equal(attn.qkg_proj.weight, torch.cat([rows("q_proj", q), rows("k_proj", kv), rows("g_proj", q)]))
     assert torch.equal(attn.v_proj.weight, rows("v_proj", kv))
+
+
+def test_the_shipped_pool_holds_nine_prompts_near_the_context(model_dir):
+    """configs/ripple_65b_tp2.yaml at the checkpoint's layers and window. Counting a prompt's pages whole in the 64
+    sliding layers, though it runs in 2048-token chunks, left room for five."""
+    from pathlib import Path
+
+    import yaml
+
+    from mstar.engine.resources.kv.config import KVReqConfig, PrefixSpan, StreamLayout
+    from mstar.model.base import serving_resources
+
+    kinds = (["sliding_attention"] * 4 + ["full_attention"]) * 16
+    (model_dir / "config.json").write_text(json.dumps({
+        **RAW, "layer_types": kinds, "num_hidden_layers": len(kinds), "sliding_window": 1024,
+        "max_position_embeddings": 131072,
+    }))
+    serving = yaml.safe_load((Path(__file__).parents[2] / "configs/ripple_65b_tp2.yaml").read_text())
+    pool = next(spec for spec in serving_resources(get_model_class("ripple_65b")(str(model_dir)), serving)
+                if spec.resource_key == KV_CACHE)
+
+    layout = StreamLayout((PrefixSpan(130_000, 130_000, "prefill_text"),), growth=(("decode_loop", 1),))
+    prompt = KVReqConfig(kv_layout={"main": layout}).pages(pool.nodes, {"decode_loop": 0}, pool.config)
+    # a prompt already written holds its window and what the next token opens
+    window = pool.config.groups[1]
+    written = layout.pages({"decode_loop": 0}, pool.config.tokens_per_page) + window.retention.max_pages(
+        window.page_size, 1)
+    assert 1 + (pool.config.request_pages - prompt) // written == 9
