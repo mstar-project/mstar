@@ -11,7 +11,7 @@ from mstar.testing_utils.model import StubModel, make_model
 def test_a_stub_declares_nothing_and_inherits_the_base_defaults():
     model = make_model()
     assert isinstance(model, Model), "code under test may rely on any method of Model"
-    assert model.get_node_resources() == [] and model.get_graph_walk_graphs() == {}
+    assert model.node_specs() == [] and model.get_graph_walk_graphs() == {}
     assert model.get_submodule("LLM") is None, "None is how a model asks for dummy mode"
     assert model.kv_labels() == {}
 
@@ -23,9 +23,9 @@ def test_a_stub_refuses_to_invent_a_request_path(method):
 
 
 def test_an_override_replaces_a_method_and_takes_the_call_arguments():
-    model = make_model(get_max_output_tokens=lambda **kw: kw["cap"] + 1, get_node_resources=list)
+    model = make_model(get_max_output_tokens=lambda **kw: kw["cap"] + 1, node_specs=list)
     assert model.get_max_output_tokens(cap=7) == 8
-    assert model.get_node_resources() == []
+    assert model.node_specs() == []
 
 
 def test_an_override_replaces_a_plain_attribute():
@@ -37,13 +37,13 @@ def test_an_override_replaces_a_property():
 
 
 def test_a_name_model_does_not_have_is_refused():
-    with pytest.raises(TypeError, match="get_node_resource"):
-        make_model(get_node_resource=list)
+    with pytest.raises(TypeError, match="node_spec"):
+        make_model(node_spec=list)
 
 
 def test_overrides_stay_on_their_own_stub():
-    make_model(get_node_resources=lambda: ["kv"])
-    assert make_model().get_node_resources() == []
+    make_model(node_specs=lambda: ["kv"])
+    assert make_model().node_specs() == []
 
 
 def test_an_override_counts_as_the_class_overriding_the_method():

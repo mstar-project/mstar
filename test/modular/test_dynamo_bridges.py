@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from mstar.api_server.errors import APIError
 from mstar.api_server.openai.adapters import ADAPTER_REGISTRY, Qwen3_5Adapter
 from mstar.api_server.openai.protocol import ImageGenerationRequest, SpeechRequest, VideoGenerationRequest
 from mstar.integrations.dynamo.bridges import (
@@ -19,6 +20,7 @@ from mstar.integrations.dynamo.bridges import (
     RealtimeBridge,
     RequestBridge,
     TensorBridge,
+    _BadRequestError,
     _clean,
     _image_body,
     _speech_body,
@@ -141,6 +143,35 @@ def test_model_type_mapping():
     # cosmos3's video surface registers on its own endpoint, not in this mask
     assert str(_model_type(get_adapter("cosmos3"))) == "images"
     assert get_adapter("cosmos3").supports_videos
+
+
+def test_an_asr_model_registers_a_transcriptions_endpoint(tmp_path):
+    pytest.importorskip("dynamo.llm")
+    from mstar.integrations.dynamo.worker import _surfaces
+
+    (surface,) = _surfaces(SimpleNamespace(upload_dir=tmp_path), "whisper_large", "whisper")
+    assert surface.suffix == "_transcriptions"
+    assert str(surface.model_type) == "transcriptions"
+    assert surface.handler.__func__ is RequestBridge.transcriptions
+    assert not surface.bidirectional
+
+
+def test_every_model_with_an_adapter_surface_registers(tmp_path):
+    """A model whose only surface the worker doesn't register would exit after
+    loading, as the ASR models did."""
+    pytest.importorskip("dynamo.llm")
+    from mstar.integrations.dynamo.worker import _surfaces
+
+    flags = ("supports_chat", "supports_speech", "supports_images", "supports_videos",
+             "supports_realtime", "supports_transcriptions")
+    for name, adapter in ADAPTER_REGISTRY.items():
+        if any(getattr(adapter, flag, False) for flag in flags):
+            assert _surfaces(SimpleNamespace(upload_dir=tmp_path), name, name), name
+    # the models served before keep the surfaces they had
+    for name, suffixes in {"qwen3_omni": ["", "_realtime"], "cosmos3": ["", "_videos"],
+                           "orpheus": [""], "pi05": ["_tensor"]}.items():
+        surfaces = _surfaces(SimpleNamespace(upload_dir=tmp_path), name, name)
+        assert [s.suffix for s in surfaces] == suffixes, name
 
 
 def test_realtime_surface_flags():
@@ -540,26 +571,25 @@ def test_a_chat_that_asks_for_an_unserved_field_is_a_400_with_the_adapters_messa
     """Stripped before the adapter, the fields left a chat that ran and ignored them.
     The bridge parses no call out of a reply, so GLM's adapter, which serves them, is refused too.
 
-    Dynamo's worker sends the client the ``code`` and ``message`` it finds on the exception.
+    Dynamo sends the client the text of a refusal raised as its ``InvalidArgument``.
     """
     server = _FakeRealtimeServer([_chunk("text", b"hi")], tmp_path)
     # the worker's APIServer refuses at startup a GLM that names no prompt limit (GlmChatAdapter.check_model)
     server.model = SimpleNamespace(prompt_limit=lambda: 4096)
-    with pytest.raises(ValueError) as refused:
+    with pytest.raises(_BadRequestError) as refused:
         _chat_through_bridge(server, fields, ADAPTER_REGISTRY[model])
-    assert (refused.value.code, refused.value.message) == (400, message), (
-        "the client gets a 400 without the adapter's own message"
-    )
+    assert str(refused.value) == message, "the client gets a 400 without the adapter's own message"
     assert not server.submitted, "the chat reached the model, which ignores the field"
 
 
-def test_a_chat_with_a_stop_string_is_a_400(tmp_path):
+@pytest.mark.parametrize("model", ["qwen3_omni", "glm52"])
+def test_a_chat_with_a_stop_string_is_a_400(tmp_path, model):
     """The bridge streams the model's text as it comes and applies no stop string, so it
-    refuses a chat that sends one."""
+    refuses a chat that sends one, whichever adapter serves the model."""
     server = _FakeRealtimeServer([_chunk("text", b"hi")], tmp_path)
-    with pytest.raises(ValueError) as refused:
-        _chat_through_bridge(server, {"stop": ["\n"]}, ADAPTER_REGISTRY["glm52"])
-    assert (refused.value.code, refused.value.message) == (400, "stop is not supported on this endpoint")
+    with pytest.raises(_BadRequestError) as refused:
+        _chat_through_bridge(server, {"stop": ["\n"]}, ADAPTER_REGISTRY[model])
+    assert str(refused.value) == "stop is not supported on this endpoint"
     assert not server.submitted
 
 
@@ -620,9 +650,9 @@ def test_images_n_outside_one_to_the_cap_is_400_before_submit(tmp_path, monkeypa
     monkeypatch.delenv("MSTAR_MAX_IMAGES_PER_REQUEST", raising=False)
     server = _FakeRealtimeServer([_chunk("image", b"png-bytes")], tmp_path)
     bridge = RequestBridge(server, ADAPTER_REGISTRY["bagel"], "bagel")
-    with pytest.raises(ValueError) as refused:
+    with pytest.raises(_BadRequestError) as refused:
         asyncio.run(bridge._images({"prompt": "a cat", "model": "bagel", "n": n}, _Ctx()))
-    assert (refused.value.code, refused.value.message) == (400, f"n must be between 1 and 10, got {n}")
+    assert str(refused.value) == f"n must be between 1 and 10, got {n}"
     assert not server.submitted
 
 
@@ -652,10 +682,10 @@ def test_images_edit_refuses_n_it_would_drop(tmp_path):
     server = _FakeRealtimeServer([_chunk("image", b"png-bytes")], tmp_path)
     bridge = RequestBridge(server, ADAPTER_REGISTRY["bagel"], "bagel")
     ref = "data:image/png;base64," + base64.b64encode(b"\x89PNG\r\n\x1a\nfake").decode()
-    with pytest.raises(ValueError) as refused:
+    with pytest.raises(_BadRequestError) as refused:
         asyncio.run(bridge._images(
             {"prompt": "make it night", "model": "bagel", "input_reference": ref, "n": 2}, _Ctx()))
-    assert (refused.value.code, refused.value.message) == (400, "n=2: this route returns one result per request")
+    assert str(refused.value) == "n=2: this route returns one result per request"
     assert not server.submitted
     assert not list(tmp_path.iterdir())  # refused before the reference image is saved
 
@@ -667,9 +697,226 @@ def test_videos_refuse_n_they_would_drop(tmp_path):
     async def drain():
         return [r async for r in bridge.videos({"prompt": "x", "model": "ltx2_5", "n": 2}, _Ctx())]
 
-    with pytest.raises(ValueError) as refused:
+    with pytest.raises(_BadRequestError) as refused:
         asyncio.run(drain())
-    assert (refused.value.code, refused.value.message) == (400, "n=2: this route returns one result per request")
+    assert str(refused.value) == "n=2: this route returns one result per request"
+    assert not server.submitted
+
+
+def _speech_refusal(bridge):
+    return asyncio.run(bridge._speech({"input": "hi", "model": "orpheus", "data_source": "url"}, _Ctx()))
+
+
+def _video_refusal(bridge):
+    async def drain():
+        return [r async for r in bridge.videos({"prompt": "x", "model": "ltx2_5", "output_format": "webm"}, _Ctx())]
+    return asyncio.run(drain())
+
+
+def _body_refusal(bridge):
+    async def drain():
+        return [r async for r in bridge.generate({"model": "orpheus"}, _Ctx())]
+    return asyncio.run(drain())
+
+
+@pytest.mark.parametrize("model,refuse,message", [
+    ("orpheus", _speech_refusal, "data_source 'url' needs a media store; use 'b64_json'"),
+    ("ltx2_5", _video_refusal, "unsupported output_format 'webm'; only 'mp4'"),
+    ("orpheus", _body_refusal, "request has none of 'messages' (chat), 'input' (speech), 'prompt' (images)"),
+])
+def test_a_request_refused_before_submit_is_a_400_with_its_text(tmp_path, model, refuse, message):
+    """Dynamo shows the client a handler's error text only for its ``InvalidArgument``,
+    which ``_BadRequestError`` is when the dynamo extra is installed; a plain
+    ``ValueError`` reaches the client as "Invalid request"."""
+    server = _FakeRealtimeServer([_chunk("audio", b"\x00\x00")], tmp_path)
+    bridge = RequestBridge(server, ADAPTER_REGISTRY[model], model)
+    with pytest.raises(_BadRequestError) as refused:
+        refuse(bridge)
+    assert str(refused.value) == message
+    assert not server.submitted
+
+
+def test_a_request_submit_request_refuses_is_a_400_with_its_text(tmp_path):
+    """``submit_request`` checks generation kwargs before it queues the request."""
+    server = _FakeRealtimeServer([], tmp_path)
+
+    def refuse(**kwargs):
+        raise ValueError("num_inference_steps must be an integer >= 1; got 0")
+    server.submit_request = refuse
+    bridge = RequestBridge(server, ADAPTER_REGISTRY["ltx2_5"], "ltx2_5")
+
+    async def drain():
+        return [r async for r in bridge.videos({"prompt": "x", "model": "ltx2_5"}, _Ctx())]
+    with pytest.raises(_BadRequestError) as refused:
+        asyncio.run(drain())
+    assert str(refused.value) == "num_inference_steps must be an integer >= 1; got 0"
+
+
+@pytest.mark.parametrize("status,refused", [(400, True), (409, False), (503, False)])
+def test_submit_request_s_400_api_error_is_a_refusal(tmp_path, status, refused):
+    """``submit_request`` raises an ``APIError`` for an unknown LoRA adapter (400),
+    a request id in use (409) and a failed engine (503); only the 400 is the client's."""
+    server = _FakeRealtimeServer([], tmp_path)
+
+    def refuse(**kwargs):
+        raise APIError(status_code=status, detail="unknown LoRA adapter 'x'")
+    server.submit_request = refuse
+    bridge = RequestBridge(server, ADAPTER_REGISTRY["ltx2_5"], "ltx2_5")
+
+    async def drain():
+        return [r async for r in bridge.videos({"prompt": "x", "model": "ltx2_5"}, _Ctx())]
+    with pytest.raises(Exception) as failed:
+        asyncio.run(drain())
+    assert isinstance(failed.value, _BadRequestError) == refused
+    if refused:
+        assert str(failed.value) == "unknown LoRA adapter 'x'"
+
+
+def test_a_refusal_s_server_paths_are_cut_to_base_names(tmp_path):
+    """As on the native routes (``exception_status_text``)."""
+    server = _FakeRealtimeServer([], tmp_path)
+
+    def refuse(**kwargs):
+        raise ValueError("cannot read '/srv/mstar/uploads/abc/frame.png'")
+    server.submit_request = refuse
+    bridge = RequestBridge(server, ADAPTER_REGISTRY["ltx2_5"], "ltx2_5")
+
+    async def drain():
+        return [r async for r in bridge.videos({"prompt": "x", "model": "ltx2_5"}, _Ctx())]
+    with pytest.raises(_BadRequestError) as refused:
+        asyncio.run(drain())
+    assert "/srv/mstar" not in str(refused.value) and "frame.png" in str(refused.value)
+
+
+@pytest.mark.parametrize("model,run", [
+    ("orpheus", lambda b: asyncio.run(b._speech({"input": "hi", "model": "orpheus"}, _Ctx()))),
+    ("ltx2_5", lambda b: asyncio.run(_drain(b.videos({"prompt": "x", "model": "ltx2_5"}, _Ctx())))),
+])
+def test_an_engine_error_after_submit_stays_private(tmp_path, model, run):
+    """A ``ValueError`` while the engine's results are read is the server's, not a
+    refusal: its text can name internals."""
+    server = _FakeRealtimeServer([], tmp_path)
+
+    async def failing(request_id):
+        raise ValueError("bad frame in /opt/mstar/cache/kernel.bin")
+        yield
+    server.iter_result_chunks = failing
+    bridge = RequestBridge(server, ADAPTER_REGISTRY[model], model)
+    with pytest.raises(ValueError) as failed:
+        run(bridge)
+    assert not isinstance(failed.value, _BadRequestError)
+    assert server.submitted
+
+
+async def _drain(stream):
+    return [r async for r in stream]
+
+
+def _error_chunk(text, status):
+    return SimpleNamespace(modality="error", data=text.encode(), metadata={"status": status})
+
+
+_CHAT = ("qwen3_omni", lambda b: asyncio.run(_drain(b.generate(
+    {"messages": [{"role": "user", "content": "hi"}], "model": "q3o"}, _Ctx()))))
+_SPEECH = ("orpheus", lambda b: asyncio.run(b._speech({"input": "hi", "model": "orpheus"}, _Ctx())))
+_VIDEOS = ("ltx2_5", lambda b: asyncio.run(_drain(b.videos({"prompt": "x", "model": "ltx2_5"}, _Ctx()))))
+
+
+@pytest.mark.parametrize("model,run", [_CHAT, _SPEECH, _VIDEOS], ids=["chat", "speech", "videos"])
+def test_an_engine_s_400_error_chunk_is_a_refusal_with_its_text(tmp_path, model, run):
+    """The data worker answers a prompt too long, or input its preprocessing refused,
+    with an error chunk of status 400 whose text is meant for the client."""
+    message = "Prompt too long: 9000 tokens exceeds max_seq_len 8192"
+    server = _FakeRealtimeServer([_error_chunk(message, 400)], tmp_path)
+    with pytest.raises(_BadRequestError) as refused:
+        run(RequestBridge(server, ADAPTER_REGISTRY[model], model))
+    assert str(refused.value) == message
+
+
+@pytest.mark.parametrize("model,run", [_CHAT, _SPEECH, _VIDEOS], ids=["chat", "speech", "videos"])
+@pytest.mark.parametrize("metadata", [{"status": 500}, {}], ids=["500", "no-status"])
+def test_an_engine_s_other_error_chunks_stay_private(tmp_path, model, run, metadata):
+    chunk = SimpleNamespace(modality="error", data=b"internal error (error id abc)", metadata=metadata)
+    server = _FakeRealtimeServer([chunk], tmp_path)
+    with pytest.raises(RuntimeError):
+        run(RequestBridge(server, ADAPTER_REGISTRY[model], model))
+
+
+def test_a_tensor_request_s_400_error_chunk_is_a_refusal(tmp_path):
+    server = _FakeRealtimeServer([_error_chunk("state has 3 values; expected 8", 400)], tmp_path)
+    with pytest.raises(_BadRequestError) as refused:
+        _run_tensor(server, _pi05_request(_pi05_frames()))
+    assert str(refused.value) == "state has 3 values; expected 8"
+
+
+def test_a_type_error_before_submit_is_a_refusal_too(tmp_path, caplog):
+    """The native routes refuse a ``TypeError`` from client input as a 400 too, logging its traceback."""
+    server = _FakeRealtimeServer([], tmp_path)
+
+    def refuse(**kwargs):
+        raise TypeError("guidance_scale must be a number, got 'high'")
+    server.submit_request = refuse
+    with caplog.at_level("ERROR", logger="mstar.integrations.dynamo.bridges"):
+        with pytest.raises(_BadRequestError) as refused:
+            _VIDEOS[1](RequestBridge(server, ADAPTER_REGISTRY["ltx2_5"], "ltx2_5"))
+    assert str(refused.value) == "guidance_scale must be a number, got 'high'"
+    assert any(r.exc_info is not None and "guidance_scale" in r.getMessage() for r in caplog.records)
+
+
+def test_a_400_without_a_detail_is_refused_with_its_own_text(tmp_path):
+    class _RefusedError(Exception):
+        status_code = 400
+        detail = None
+
+    server = _FakeRealtimeServer([], tmp_path)
+
+    def refuse(**kwargs):
+        raise _RefusedError("unknown LoRA adapter 'x'")
+    server.submit_request = refuse
+    with pytest.raises(_BadRequestError) as refused:
+        _VIDEOS[1](RequestBridge(server, ADAPTER_REGISTRY["ltx2_5"], "ltx2_5"))
+    assert str(refused.value) == "unknown LoRA adapter 'x'"
+
+
+_ONE_TURN = [
+    {"type": "session.update", "session": {"type": "realtime", "model": "q3o"}},
+    {"type": "input_audio_buffer.append", "audio": base64.b64encode(PCM).decode("ascii")},
+    {"type": "input_audio_buffer.commit"},
+]
+
+
+@pytest.mark.parametrize(
+    "status,kind,message",
+    [
+        (400, "invalid_request_error", "bad input at foo.wav"),
+        (500, "server_error", "generation failed"),
+    ],
+    ids=["400", "500"],
+)
+def test_a_realtime_turn_s_error_is_labeled_by_whose_it_is(tmp_path, status, kind, message):
+    """A 400 keeps its scrubbed refusal text; a server error hides internal text."""
+    server = _FakeRealtimeServer([_error_chunk("bad input at /srv/mstar/foo.wav", status)], tmp_path)
+    out = _run_connection(server, _ONE_TURN)
+    (error,) = [e for e in out if e["type"] == "error"]
+    assert error["error"]["type"] == kind and error["error"]["message"] == message
+    done = [e for e in out if e["type"] == "response.done"][-1]
+    assert done["response"]["status_details"]["error"]["type"] == kind
+
+
+@pytest.mark.parametrize("raised,kind,message", [
+    (ValueError("instructions must be a string"), "invalid_request_error", "instructions must be a string"),
+    (RuntimeError("tokenizer at /srv/mstar/tok failed"), "server_error", "building the utterance request failed"),
+], ids=["refused", "failed"])
+def test_a_realtime_utterance_that_cannot_be_built(tmp_path, monkeypatch, raised, kind, message):
+    """A refusal keeps its text; a server failure's text, which can name internals, is
+    not sent. Either way the session stays usable."""
+    def build(self, session, pcm):
+        raise raised
+    monkeypatch.setattr(RealtimeBridge, "_utterance_args", build)
+    server = _FakeRealtimeServer([], tmp_path)
+    out = _run_connection(server, _ONE_TURN)
+    (error,) = [e for e in out if e["type"] == "error"]
+    assert error["error"] == {"type": kind, "message": message}
     assert not server.submitted
 
 
@@ -810,7 +1057,7 @@ def test_a_submit_schedules_its_uploads_for_cleanup(tmp_path, monkeypatch, refus
     server = Server([], tmp_path)
     args = SubmitArgs(text="hi", file_paths={"image": [str(tmp_path / "a.png")]}, input_modalities=["image", "text"])
     if refused:
-        with pytest.raises(ValueError, match="refused"):
+        with pytest.raises(_BadRequestError, match="refused"):
             _submit(server, args, "req")
     else:
         _submit(server, args, "req")
@@ -834,7 +1081,7 @@ def test_tensor_missing_inputs_error(tmp_path):
     request = {"id": "r", "model": "pi05", "tensors": [
         _tensor("prompt", "Bytes", [1], [list(b"x")]),
     ]}
-    with pytest.raises(ValueError, match="images"):
+    with pytest.raises(_BadRequestError, match="images"):
         _run_tensor(server, request)
     assert not server.submitted and not server.aborted
 
@@ -843,7 +1090,7 @@ def test_tensor_bad_images_shape_error(tmp_path):
     server = _FakeRealtimeServer([], tmp_path)
     request = _pi05_request(_pi05_frames(cameras=1))
     request["tensors"][0]["metadata"]["shape"] = [4, 5, 3]  # missing camera dim
-    with pytest.raises(ValueError, match="cameras"):
+    with pytest.raises(_BadRequestError, match="cameras"):
         _run_tensor(server, request)
     assert not server.submitted
 
@@ -1052,7 +1299,7 @@ def test_vjepa2_missing_inputs_error(tmp_path):
     server = _FakeRealtimeServer([], tmp_path)
     request = _vjepa2_request()
     request["tensors"] = request["tensors"][:2]  # drop states
-    with pytest.raises(ValueError, match="states"):
+    with pytest.raises(_BadRequestError, match="states"):
         _run_vjepa2(server, request)
     assert not server.submitted and not server.aborted
 
@@ -1061,7 +1308,7 @@ def test_vjepa2_bad_trajectory_shape_error(tmp_path):
     server = _FakeRealtimeServer([], tmp_path)
     request = _vjepa2_request()
     request["tensors"][1]["metadata"]["shape"] = [28]  # flattened, not [n, d]
-    with pytest.raises(ValueError, match="timesteps"):
+    with pytest.raises(_BadRequestError, match="timesteps"):
         _run_vjepa2(server, request)
     assert not server.submitted
 
@@ -1070,14 +1317,14 @@ def test_vjepa2_trajectory_mismatch_error(tmp_path):
     server = _FakeRealtimeServer([], tmp_path)
     actions, states = _vjepa2_trajectories(rows=3)
     request = _vjepa2_request(actions=actions, states=states[:2])
-    with pytest.raises(ValueError, match="share"):
+    with pytest.raises(_BadRequestError, match="share"):
         _run_vjepa2(server, request)
     assert not server.submitted
 
 
 def test_vjepa2_empty_video_error(tmp_path):
     server = _FakeRealtimeServer([], tmp_path)
-    with pytest.raises(ValueError, match="empty"):
+    with pytest.raises(_BadRequestError, match="empty"):
         _run_vjepa2(server, _vjepa2_request(video=b""))
     assert not server.submitted
 
@@ -1187,7 +1434,6 @@ def test_the_worker_runs_the_deployment_s_warmups_before_it_serves(monkeypatch):
     monkeypatch.setattr(worker, "build_server", lambda args: (server, None, "whisper_large"))
     monkeypatch.setattr(entrypoint, "_data_parallel_replicas",
                         lambda model, path: entrypoint.DataParallelReplicas(1, 1))
-    monkeypatch.setattr(entrypoint, "_node_replicas", lambda model, path: {})
     monkeypatch.setattr(entrypoint, "_run_warmup_requests",
                         lambda server, specs, replicas, **kw: events.append(("warmup", specs, kw)))
     monkeypatch.setattr(entrypoint, "_shutdown_conductor_process", lambda proc: None)
@@ -1196,20 +1442,254 @@ def test_the_worker_runs_the_deployment_s_warmups_before_it_serves(monkeypatch):
     assert events == ["setup", ("warmup", [{"text": "hi"}], {"cache_dir": "/models"}), "serve"]
 
 
-def test_the_worker_counts_each_node_s_replicas_before_it_serves(monkeypatch):
-    """Without the count a Dynamo worker took sessions on a node it runs on two replicas, where a resumed request
-    finds its session on the other one about half the time; the server refuses them from the count."""
-    from mstar.api_server import entrypoint
-    from mstar.integrations.dynamo import worker
+# ----------------------------------------------------------------------
+# transcriptions (seam double; no engine)
+# ----------------------------------------------------------------------
 
-    served = []
-    server = SimpleNamespace(
-        model_config={"model": "cosmos3_edge"}, model="the model", fatal_error=None, cleanup=lambda: None,
-        finalize_setup=lambda: None)
-    monkeypatch.setattr(worker, "build_server", lambda args: (server, None, "cosmos3_edge"))
-    monkeypatch.setattr(entrypoint, "_node_replicas",
-                        lambda model, path: {"dit": 2} if (model, path) == ("the model", "c.yaml") else {})
-    monkeypatch.setattr(entrypoint, "_shutdown_conductor_process", lambda proc: None)
-    monkeypatch.setattr(worker, "serve", lambda server, name, args: served.append(dict(server.node_replicas)))
-    worker._serve_until_shutdown(SimpleNamespace(config="c.yaml", cache_dir=None))
-    assert served == [{"dit": 2}]
+
+class _TranscriptionServer:
+    """Seam double for ``transcription_driver``'s API server: records submits and
+    releases, answers every window with ``chunks`` (text, or a chunk as is), and
+    polls the disconnect check as ``collect_results`` does."""
+
+    def __init__(self, chunks, upload_dir, collect_error=None):
+        self.chunks = chunks
+        self.upload_dir = Path(upload_dir)
+        self.model = None
+        self.collect_error = collect_error
+        self.submitted = []
+        self.released = []
+
+    def submit_request(self, **kwargs):
+        self.submitted.append(kwargs)
+        return kwargs["request_id"]
+
+    async def collect_results(self, request_id, raw_request=None):
+        if self.collect_error is not None:
+            self.released.append(request_id)
+            raise self.collect_error
+        if raw_request is not None and await raw_request.is_disconnected():
+            self.released.append(request_id)
+            return []
+        return [SimpleNamespace(modality="text", data=c.encode(), metadata={}) if isinstance(c, str) else c
+                for c in self.chunks]
+
+    def release_request(self, request_id):
+        self.released.append(request_id)
+
+
+def _wav_upload(seconds=1.0, rate=16_000):
+    import io
+
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(rate)
+        wf.writeframes(b"\x00\x01" * int(seconds * rate))
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def _transcribe(server, fields=None, context=None, model="whisper_large"):
+    """A request as Dynamo's frontend sends it (``NvCreateAudioTranscriptionRequest``)."""
+    bridge = RequestBridge(server, ADAPTER_REGISTRY[model], model)
+    body = {"audio_b64": _wav_upload(), "filename": "speech.wav", "model": model,
+            "response_format": "json", **(fields or {})}
+    body = {k: v for k, v in body.items() if v is not None}
+    return asyncio.run(_drain(bridge.transcriptions(body, context or _Ctx())))
+
+
+def _no_files_left(server):
+    return not any(server.upload_dir.iterdir()) if server.upload_dir.exists() else True
+
+
+def test_a_transcription_is_served_as_the_native_route_serves_it(tmp_path):
+    server = _TranscriptionServer(["<|en|>", " Hello", " world"], tmp_path)
+    out = _transcribe(server, {"language": "en", "temperature": 0.0})
+    assert out == [{"text": "Hello world"}]
+    (submit,) = server.submitted
+    assert submit["input_modalities"] == ["audio", "text"]
+    assert submit["model_kwargs"]["language"] == "en"
+    assert submit["streaming"] is False
+    # the served name Dynamo sends as model selects no LoRA adapter, as on the other routes
+    assert submit["model"] is None
+    (saved,) = submit["file_paths"]["audio"]
+    assert saved.endswith("_speech.wav")
+    assert _no_files_left(server), "the upload outlived its request"
+
+
+def test_a_verbose_json_transcription_carries_language_segments_and_usage(tmp_path):
+    server = _TranscriptionServer(
+        ["<|de|>", "<|0.00|>", " Hallo", "<|0.80|>", "<|0.80|>", " Welt", "<|1.40|>"], tmp_path)
+    (body,) = _transcribe(server, {"response_format": "verbose_json",
+                                   "timestamp_granularities": ["segment", "word"]})
+    assert body["language"] == "de" and body["text"] == "Hallo Welt"
+    assert [(s["start"], s["end"], s["text"]) for s in body["segments"]] == [
+        (0.0, 0.8, "Hallo"), (0.8, 1.4, "Welt"),
+    ]
+    assert body["words"] == []  # the stub's text carries no word timings
+    assert body["usage"]["type"] == "duration"
+    assert server.submitted[0]["model_kwargs"]["timestamps"] == "word"
+
+
+@pytest.mark.parametrize("fields,message", [
+    ({"audio_b64": None}, "transcription request has no 'audio_b64'"),
+    ({"audio_b64": "not base64!"}, "'audio_b64' is not base64"),
+    ({"audio_b64": "===="}, "'audio_b64' is not base64"),
+    ({"audio_b64": "  \n"}, "audio/transcriptions received an empty 'file'"),
+    ({"response_format": "srt"}, "response_format must be one of ['json', 'verbose_json']; got 'srt'"),
+    ({"temperature": "hot"}, "temperature"),
+], ids=["no-audio", "not-base64", "padding-only", "whitespace-only", "srt", "temperature"])
+def test_a_transcription_refused_before_submit_is_a_400_with_its_text(tmp_path, fields, message):
+    server = _TranscriptionServer(["hi"], tmp_path)
+    with pytest.raises(_BadRequestError) as refused:
+        _transcribe(server, fields)
+    assert message in str(refused.value)
+    assert not server.submitted
+
+
+def test_an_engine_s_400_on_a_transcription_keeps_its_text(tmp_path):
+    refusal = APIError(400, "Prompt too long: read /srv/mstar/uploads/a_speech.wav")
+    server = _TranscriptionServer([], tmp_path, collect_error=refusal)
+    with pytest.raises(_BadRequestError) as refused:
+        _transcribe(server)
+    assert str(refused.value) == "Prompt too long: read a_speech.wav"
+    assert _no_files_left(server)
+
+
+def test_a_server_error_on_a_transcription_stays_private(tmp_path):
+    timed_out = APIError(500, "Request timed out")
+    server = _TranscriptionServer([], tmp_path, collect_error=timed_out)
+    with pytest.raises(APIError) as failed:
+        _transcribe(server)
+    assert not isinstance(failed.value, _BadRequestError)
+    assert _no_files_left(server)
+
+
+@pytest.mark.parametrize("status,refused", [(400, True), (500, False)])
+def test_an_engine_s_error_chunk_on_a_transcription(tmp_path, status, refused):
+    """An error chunk among a window's results: a 400 keeps its text, any other is the server's."""
+    server = _TranscriptionServer([_error_chunk("preprocessing failed: /srv/mstar/a.wav", status)], tmp_path)
+    with pytest.raises(Exception) as failed:
+        _transcribe(server)
+    assert isinstance(failed.value, _BadRequestError) == refused
+    if refused:
+        assert str(failed.value) == "preprocessing failed: a.wav"
+    assert server.submitted and _no_files_left(server)
+
+
+def test_an_upload_over_the_duration_limit_is_a_400_with_its_text(tmp_path, monkeypatch):
+    """A 413 on the native route; Dynamo shows the text of a 400 only."""
+    from mstar.api_server.openai import audio_windows
+
+    path = tmp_path / "probe.wav"
+    path.write_bytes(base64.b64decode(_wav_upload()))
+    if audio_windows.audio_duration_seconds(str(path)) is None:
+        pytest.skip("reading an upload's duration needs soundfile or torchcodec")
+    path.unlink()
+    monkeypatch.setattr(audio_windows, "MAX_DURATION_SECONDS", 0.5)
+    server = _TranscriptionServer(["hi"], tmp_path)
+    with pytest.raises(_BadRequestError) as refused:
+        _transcribe(server)
+    assert str(refused.value) == "audio is 1 s; the limit is 0.5 s"
+    assert not server.submitted and _no_files_left(server)
+
+
+def test_a_window_submit_request_refuses_is_a_400_with_its_text(tmp_path):
+    """As on the bridges' other routes: ``submit_request`` checks before it queues."""
+    server = _TranscriptionServer(["hi"], tmp_path)
+
+    def refuse(**kwargs):
+        raise ValueError("temperature must be >= 0; got -1")
+    server.submit_request = refuse
+    with pytest.raises(_BadRequestError) as refused:
+        _transcribe(server)
+    assert str(refused.value) == "temperature must be >= 0; got -1"
+    assert _no_files_left(server)
+
+
+def test_a_window_submit_request_s_409_stays_private(tmp_path):
+    server = _TranscriptionServer(["hi"], tmp_path)
+
+    def refuse(**kwargs):
+        raise APIError(409, "request id in use")
+    server.submit_request = refuse
+    with pytest.raises(APIError) as failed:
+        _transcribe(server)
+    assert not isinstance(failed.value, _BadRequestError)
+    assert _no_files_left(server)
+
+
+def test_a_value_error_from_the_route_is_a_400_as_on_the_native_route(tmp_path, monkeypatch):
+    """``exception_status_text`` answers a ``ValueError`` with a 400 and its text, server
+    paths cut to base names; a bare one would reach the client as "Invalid request"."""
+    from mstar.api_server.openai import transcription_driver
+
+    def refuse(*args, **kwargs):
+        raise ValueError("bad window in /srv/mstar/uploads/x_w0001.wav")
+    monkeypatch.setattr(transcription_driver, "merge_windows", refuse)
+    server = _TranscriptionServer(["<|en|>", " Hello"], tmp_path)
+    with pytest.raises(_BadRequestError) as refused:
+        _transcribe(server)
+    assert str(refused.value) == "bad window in x_w0001.wav"
+    assert _no_files_left(server)
+
+
+def test_uploads_share_the_server_s_window_budget(tmp_path):
+    """``fanout_share`` splits the engine between concurrent fan-outs; it must live on the
+    server, not on a per-request view of it."""
+    server = _TranscriptionServer(["<|en|>", " Hello"], tmp_path)
+    _transcribe(server)
+    share = server.fanout_share
+    _transcribe(server)
+    assert server.fanout_share is share and share.active == 0
+
+
+def test_a_long_upload_is_windowed_and_its_files_deleted(tmp_path):
+    """Whisper hears 30 s: a 70 s upload goes to the engine as windows, whose texts are
+    joined and whose files are deleted."""
+    from mstar.api_server.openai import audio_windows
+
+    path = tmp_path / "probe.wav"
+    path.write_bytes(base64.b64decode(_wav_upload()))
+    if audio_windows.audio_duration_seconds(str(path)) is None:
+        pytest.skip("windowing an upload needs soundfile or torchcodec")
+    path.unlink()
+    server = _TranscriptionServer(["<|en|>", " part"], tmp_path)
+    bridge = RequestBridge(server, ADAPTER_REGISTRY["whisper_large"], "whisper_large")
+    body = {"audio_b64": _wav_upload(70), "filename": "long.wav", "response_format": "json"}
+    (out,) = asyncio.run(_drain(bridge.transcriptions(body, _Ctx())))
+    assert len(server.submitted) >= 3
+    assert out == {"text": " ".join(["part"] * len(server.submitted))}
+    assert _no_files_left(server)
+
+
+def test_a_transcription_whose_client_left_releases_its_window_and_cleans_up(tmp_path):
+    ctx = _Ctx()
+    server = _TranscriptionServer(["<|en|>", " Hello"], tmp_path)
+    submit = server.submit_request
+
+    def submit_then_leave(**kwargs):
+        ctx.stopped = True  # the client leaves once its window is queued
+        return submit(**kwargs)
+    server.submit_request = submit_then_leave
+    with pytest.raises(RuntimeError, match="request cancelled"):
+        _transcribe(server, context=ctx)
+    assert server.released == [server.submitted[0]["request_id"]]
+    assert _no_files_left(server)
+
+
+def test_a_transcription_whose_client_left_while_it_was_planned_submits_nothing(tmp_path, monkeypatch):
+    from mstar.api_server.openai import transcription_driver
+
+    ctx = _Ctx()
+    check_planned = transcription_driver.check_planned
+
+    async def leave_while_planned(planner):
+        ctx.stopped = True
+        await check_planned(planner)
+    monkeypatch.setattr(transcription_driver, "check_planned", leave_while_planned)
+    server = _TranscriptionServer(["hi"], tmp_path)
+    with pytest.raises(RuntimeError, match="request cancelled"):
+        _transcribe(server, context=ctx)
+    assert not server.submitted and _no_files_left(server)

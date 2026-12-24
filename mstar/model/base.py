@@ -270,6 +270,24 @@ class LabelLayout(NamedTuple):
         ]
 
 
+@dataclass(slots=True)
+class RequestFanout:
+    """Server-level split of one request into optional warm-up + parallel engine sub-requests.
+
+    ``warmup`` (if non-empty) runs first concurrently through the engine (e.g.
+    ``prefill_prefix`` and ``encode_table``) before ``items`` fan out in parallel. When
+    ``build_items`` is provided, it receives the completed ``warmup`` reply payloads in
+    order and returns the fan-out ``items``; otherwise ``items`` is used directly. Each
+    sub-request dict holds ``APIServer.submit_request`` keyword arguments. ``gather``
+    combines the completed ``items`` payloads in order into one reply body.
+    """
+
+    items: list[dict[str, Any]]
+    gather: Callable[[list[bytes]], bytes]
+    warmup: list[dict[str, Any]] = field(default_factory=list)
+    build_items: Callable[[list[bytes]], list[dict[str, Any]]] | None = None
+
+
 class StateLayouts(NamedTuple):
     """What a model on the state contract returns from `process_prompt` for its paged labels."""
     state_layout: "dict[str, dict[str, Layout]]"
@@ -829,16 +847,6 @@ class Model(ABC):
             for node in graph.get_nodes()
         })
 
-    def get_node_resources(self) -> list[NodeResourceSpec]:
-        """Declare the resources the engine builds, and which nodes share each.
-
-        The whole declaration, apart from what `declare_state` declares: a KV
-        cache's shape, the attention backend over it, positions, samplers. The
-        engine builds one resource per spec and hands each node the subset naming it.
-        Per-request LoRA adapters are declared in `lora_roots`.
-        """
-        return []
-
     def lora_roots(self) -> "tuple[LoraRoot, ...]":
         """The weights roots per-request LoRA adapters may reach, one per node, from which the bridge builds the
         opt-in LoRA spec. LoRA stands outside `declare_state`: adapters are weights that no request writes, and a
@@ -1125,6 +1133,22 @@ class Model(ABC):
         """
         pass
 
+    def needs_request_fanout(self, model_kwargs: Mapping[str, Any]) -> bool:
+        """Fast predicate: whether ``model_kwargs`` should be split via :meth:`plan_request_fanout`."""
+        del model_kwargs
+        return False
+
+    def plan_request_fanout(
+        self,
+        prompt: str | None,
+        input_modalities: list[str],
+        output_modalities: list[str],
+        model_kwargs: dict[str, Any],
+    ) -> RequestFanout | None:
+        """Optionally split one request into a warm-up + parallel engine sub-requests."""
+        del prompt, input_modalities, output_modalities, model_kwargs
+        return None
+
     def prompt_tokens(self, tensors: NameToTensorList, kv_layout: dict[str, dict[str, LabelLayout]]) -> int:
         """A response's ``usage.prompt_tokens``: the positions the prompt fills,
         attachments included, as OpenAI and vLLM count them. ``tensors`` and
@@ -1359,8 +1383,9 @@ class Model(ABC):
         """
         return None
 
-    def session_node(self, model_kwargs: Mapping[str, Any]) -> str | None:
-        """The node whose session store this request reads or writes, or None when it names no session."""
+    def session_affinity(self, model_kwargs: Mapping[str, Any]) -> tuple[str, str] | None:
+        """``(node_name, session_id)`` when this request must stay on the replica
+        holding its session, or None when it names no session."""
         return None
 
     def get_node_precision(self, node_name: str) -> NodePrecision:

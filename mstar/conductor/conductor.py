@@ -12,8 +12,8 @@ from collections import defaultdict, deque
 from dataclasses import dataclass, field, replace
 
 import torch
-from fastapi import HTTPException
 
+from mstar.api_server.errors import APIError
 from mstar.api_server.request_types import (
     APIServerMessage,
     ConductorStatus,
@@ -23,7 +23,6 @@ from mstar.api_server.request_types import (
 )
 from mstar.communication.communicator import CommProtocol, make_communicator
 from mstar.conductor.lora_ops import LoraAdapterOps
-from mstar.conductor.mps import MpsDaemon
 from mstar.conductor.request_info import (
     CurrentForwardPassInfo,
     PartitionDefinition,
@@ -41,6 +40,7 @@ from mstar.engine.resources.kv.config import (
     KVSpec,
     PagedKVConfig,
     mark_unpausable,
+    quant_digests,
     refuse_undeclared_labels,
     without_layouts,
 )
@@ -53,7 +53,12 @@ from mstar.model.base import Model, WorkerGraph, serving_resources, streamed_inp
 from mstar.model.submodule_base import chunk_loop_name
 from mstar.observability import catalog
 from mstar.observability.recorders import Gauge, MetricSnapshot, merge
-from mstar.platforms import apply_process_env_defaults, current_platform
+from mstar.platforms import (
+    WorkerColocation,
+    apply_process_env_defaults,
+    apply_visible_devices,
+    current_platform,
+)
 from mstar.profile.format import RxInfo, TxInfo
 from mstar.profile.worker import GraphTimings
 from mstar.streaming.topology import CLIENT, ClientStream, find_client_streams
@@ -303,6 +308,8 @@ def _worker_process_target(
     local_worker_devices: list[str] | None = None,
     all_worker_graph_ids_to_instances: dict[int, list[list[str]]] | None = None,
     declaration_digests: dict[str, str] | None = None,
+    *,
+    quant_digests: dict[str, str] | None = None,
 ):
     """Top-level target for spawned worker processes. Must be module-level for
     picklability. ``status_interval_s`` turns on the worker's metrics;
@@ -365,6 +372,7 @@ def _worker_process_target(
             status_interval_s=status_interval_s,
             local_worker_devices=local_worker_devices,
             declaration_digests=declaration_digests,
+            quant_digests=quant_digests,
         )
     except SystemExit:
         raise  # the graceful exit above (SIGTERM, or the watchdog), not a failure
@@ -552,8 +560,10 @@ class Conductor:
         # before any worker exists; raises listing every problem found.
         deployment = validate_deployment(model, self.model_config, model_config_file)
         # Computed after the placement is read, since a declaration may read it. Each worker and the API server
-        # compare their own digests against these.
+        # compare their own digests against these, and each worker also compares the digests of its quantized
+        # pools' scales.
         self._declaration_digests = declaration_digests(self._declarations(), model.kernel_settings())
+        self._quant_digests = quant_digests(self._node_resources())
         self.device_type = accelerator_type()
         self.enable_nvtx = nvtx_enabled(enable_nvtx, torch.device(self.device_type))
         logger.info("Detected worker device type: %s", self.device_type)
@@ -565,11 +575,14 @@ class Conductor:
             "max_concurrent_requests", None
         )
         self._unpausable_outputs = frozenset(self.model_config.get("unpausable_outputs", model.UNPAUSABLE_OUTPUTS))
-        # Optional ``mps: true``: workers run as clients of a CUDA MPS daemon the
-        # conductor owns, so workers sharing a GPU overlap their kernels instead
-        # of time-slicing. validate_deployment checked the value.
-        self._mps_requested = self.model_config.get("mps", False)
-        self._mps: MpsDaemon | None = None
+        # Optional ``colocate_workers: true`` (or its legacy alias ``mps: true``):
+        # workers sharing a GPU overlap their kernels instead of time-slicing,
+        # the way the platform does it (a CUDA MPS daemon the conductor owns;
+        # nothing to start on ROCm). validate_deployment checked the value.
+        self._colocate_workers = bool(
+            self.model_config.get("colocate_workers", self.model_config.get("mps", False))
+        )
+        self._colocation: WorkerColocation | None = None
 
         self.default_sharding_config = deployment.sharding_config
         # The conductor is the only process that sees every worker graph, so it
@@ -930,6 +943,7 @@ class Conductor:
         # Set here too. A spawned child imports the model's modules (and their
         # kernel libraries) while unpickling its arguments, before the worker
         # target runs, and it inherits os.environ.
+        apply_visible_devices(None)
         apply_process_env_defaults()
         keep_bootstrap_sockets_on_loopback()
         # JIT-build the fused-MoE CUDA op once here, for a model that asks: its
@@ -940,12 +954,10 @@ class Conductor:
             _cuda_op_available()
         ctx = mp.get_context("spawn")
         atexit.register(self.shutdown)
-        if self._mps_requested:
+        if self._colocate_workers:
             # a host check, not a config one: shipped configs validate on any machine
-            if not current_platform.is_cuda():
-                raise ValueError(f"mps: true needs an NVIDIA GPU, not {current_platform!r}")
-            self._mps = MpsDaemon()
-            self._mps.start()
+            self._colocation = current_platform.colocated_workers()
+            self._colocation.start()
         # every worker runs on this host and builds the same CPU plan from all
         # of their devices (see mstar.utils.cpus)
         for worker_id, device in zip(self.worker_ids, self._worker_devices, strict=True):
@@ -974,8 +986,9 @@ class Conductor:
                     "tensor_comm_protocol": self.tensor_comm_protocol,
                     "tcp_transfer_device": self.tcp_transfer_device,
                     "status_interval_s": self._status_interval_s,
-                    "env": self._mps.client_env if self._mps is not None else None,
+                    "env": self._colocation.client_env if self._colocation is not None else None,
                     "declaration_digests": self._declaration_digests,
+                    "quant_digests": self._quant_digests,
                 },
                 daemon=False,
             )
@@ -983,12 +996,13 @@ class Conductor:
             self._worker_processes.append(p)
 
     def shutdown(self):
-        """Terminate and join all worker processes, then stop the MPS daemon if any."""
+        """Terminate and join all worker processes, then whatever ``colocate_workers``
+        / ``mps: true`` started (the MPS daemon on NVIDIA)."""
         try:
             self._stop_workers()
         finally:
-            if self._mps is not None:
-                self._mps.stop()
+            if self._colocation is not None:
+                self._colocation.stop()
 
     def _stop_workers(self):
         if not self._worker_processes:
@@ -1338,7 +1352,7 @@ class Conductor:
         An exception here would otherwise reach the run loop, which only logs
         it, and the client would wait for its timeout. Before any worker heard
         of the request, a ``ValueError`` is the client's fault, a 400; an
-        ``HTTPException`` carries its own status; anything else, a plan the
+        ``APIError`` carries its own status; anything else, a plan the
         conductor can't run included, is a 500.
         """
         try:
@@ -1351,7 +1365,7 @@ class Conductor:
                 if isinstance(exc, ValueError):
                     self._reject_request(body.request_id, scrub_paths(str(exc)), status=400)
                     return
-                if isinstance(exc, HTTPException):
+                if isinstance(exc, APIError):
                     self._reject_request(body.request_id, exc.detail, status=exc.status_code)
                     return
                 text, _ = client_error_text(
@@ -1505,7 +1519,8 @@ class Conductor:
         groups_run = self._router.groups_run(
             name for name, pstate in partition_states.items() if not pstate.is_done
         )
-        placement = self._router.pick(resource_configs, groups_run)
+        session = self.model.session_affinity(model_kwargs)
+        placement = self._router.pick(resource_configs, groups_run, session=session)
         worker_graph_to_workers = self._assign_worker_graphs_to_workers(placement.replicas)
 
         # Build per-connection streaming state. None for a client stream: the

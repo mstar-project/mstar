@@ -41,6 +41,7 @@ from mstar.observability import catalog  # noqa: E402
 from mstar.observability.recorders import EdgeTransfers, MetricSnapshot  # noqa: E402
 from mstar.testing_utils.engine import make_engine, make_mgmt  # noqa: E402
 from mstar.testing_utils.model import StubModel  # noqa: E402
+from mstar.testing_utils.resource import StubResource  # noqa: E402
 from mstar.testing_utils.worker import make_worker  # noqa: E402
 from mstar.utils.ipc_format import (  # noqa: E402
     ConductorMessage,
@@ -62,13 +63,13 @@ def _stub_transfer(monkeypatch):
     monkeypatch.setattr(manager_mod, "KVTransferManager", _StubTransfer)
 
 
-def _kv(max_num_pages=32, prefix=False) -> KVManager:
+def _kv(max_num_pages=32, prefix=False, name="kv") -> KVManager:
     kv = KVManager(
         cfg=PagedKVConfig(
             num_layers=1, num_kv_heads=1, head_dim=8, max_seq_len=4096,
             max_num_pages=max_num_pages, page_size=16,
         ),
-        name="kv", joint_comm_group=None, transfer_engine_info=None,
+        name=name, joint_comm_group=None, transfer_engine_info=None,
         device=torch.device("cpu"), dtype=torch.float32,
     )
     if prefix:
@@ -448,6 +449,31 @@ def test_prefix_lookups_count_each_request_once_through_the_engines_probe():
     # requests are probed again, and neither is counted twice
     _prepare(eng, PREFILL, hit=100, miss=100)
     assert _prefix(m) == ({(NODE,): 200}, {(NODE,): 96})
+
+
+class _Snapshots(StubResource):
+    """Serves a prefix of 64 tokens at most, as a recurrent pool with a snapshot there does."""
+    name = "snapshots"
+
+    def cap_cached_prefix(self, rid, node_name, graph_walk, prefix):
+        return prefix._replace(tokens=min(prefix.tokens, 64))
+
+
+def test_a_hit_counts_the_tokens_the_node_skipped_once_not_each_pools_lookup():
+    """Two KV pools on the node, a drafter's beside its target's, and a resource that serves only the first 64
+    tokens: the request skips 64 of its 100 tokens, and that is what the node counts, once."""
+    pools = [_kv(prefix=True), _kv(prefix=True, name="draft")]
+    eng = _engine([*pools, _Snapshots()], keyed=True)
+    m = _metrics(eng)
+    prompt = list(range(100))
+    for kv in pools:
+        keys = _seed(kv, prompt)
+        kv.ingest_request("hit", KVReqConfig(prefix_keys={"main": keys}, kv_layout=_layout(100)))
+
+    batch = _prepare(eng, PREFILL, hit=100)
+
+    assert [i.input_seq_len for i in batch.inputs] == [36]
+    assert _prefix(m) == ({(NODE,): 100}, {(NODE,): 64})
 
 
 def test_an_unkeyed_request_is_not_a_lookup():

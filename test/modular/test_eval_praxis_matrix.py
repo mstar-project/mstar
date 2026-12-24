@@ -43,15 +43,13 @@ async def _serve(app: web.Application):
 def test_optional_praxis_profiles_and_frontend_args():
     models = load()
     assert not any(m.name.startswith("praxis") for m in models.select("all"))
-    rust, python = models.select("tag:praxis")
-    assert [c.kind for c in rust.cases] == ["praxis_openpi", "praxis_positronic"]
-    assert [c.perf["latency"] for c in rust.cases] == ["lat_p50_s", "warm1_p50_s"]
-    assert python.serve_args == ["--python-frontend"]
+    (praxis,) = models.select("tag:praxis")
+    assert praxis.name == "praxis1_droid"
+    assert [c.kind for c in praxis.cases] == ["praxis_openpi", "praxis_positronic"]
+    assert [c.perf["latency"] for c in praxis.cases] == ["lat_p50_s", "warm1_p50_s"]
     original = arm.job
     try:
-        arm.job = {"model": python.to_dict()}
-        assert arm.serve_args({"rust_server": "unused"}) == ["--python-frontend"]
-        arm.job = {"model": rust.to_dict()}
+        arm.job = {"model": praxis.to_dict()}
         assert arm.serve_args({"rust_server": "built-server"}) == ["--rust-frontend-bin", "built-server"]
     finally:
         arm.job = original
