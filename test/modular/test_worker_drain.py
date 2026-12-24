@@ -23,6 +23,7 @@ from mstar.streaming.chunk_policy import FixedChunkPolicy
 from mstar.streaming.stream_buffer import StreamBuffer
 from mstar.streaming.topology import CLIENT
 from mstar.testing_utils.worker import deliver, make_worker
+from mstar.utils.device import DeviceCapability
 from mstar.utils.ipc_format import (
     ConductorMessageType,
     DrainRequest,
@@ -409,6 +410,8 @@ def test_long_gpu_wait_services_cleanup_and_keeps_completion_fence(callback_rais
 ])
 def test_gpu_wait_cleanup_failure_isolation_through_postprocess(failure_site, error, isolated, caplog):
     w = _worker(known_rids=("old", "busy", "next"), device=torch.device("cuda"))
+    # the completion event is a stand-in, which a real GPU's copy stream can't wait on
+    w.executor._host_copies.device_capability = DeviceCapability.of(torch.device("cpu"))
     release, finished = Event(), Event()
     cleaned, stored, routed, sent, completed = [], [], [], [], []
     runtime, tensors = w._graph_runtime, w.tensor_manager
