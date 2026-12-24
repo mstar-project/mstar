@@ -273,6 +273,40 @@ def test_ranks_keep_the_walks_a_window_lease_served_when_a_later_walk_drops_it(h
         assert kv._shared == 0
 
 
+@pytest.mark.parametrize("made, cached, frees", [
+    ({"window": 24}, True, True),
+    ({}, True, False),
+    ({"window": 24}, False, False),
+    ({"window": 24, "world_size": 1}, True, False),
+], ids=["window", "no_window", "cache_closed", "one_rank"])
+def test_only_a_window_pool_that_shares_hits_over_ranks_frees_at_commit(monkeypatch, made, cached, frees):
+    """The worker waits for each step's commit where a pool says so, and no other pool should pay for it."""
+    if not cached:
+        monkeypatch.setattr(KVManager, "enable_prefix_cache", lambda *args: None)
+    assert [_manager(rank, **made).frees_at_commit for rank in (0, 1)] == [frees, frees]
+
+
+def test_a_removal_before_a_windows_commit_on_one_rank_leaves_its_free_pages_in_another_order():
+    """What `KVManager.frees_at_commit` is for: a's commit frees the pages that left its window, and b's removal frees
+    b's. The free list hands pages out in the order they were freed, so the ranks would give c different pages, and a
+    hit on them stops the follower."""
+    ranks = _manager(0, window=24, max_num_pages=64), _manager(1, window=24, max_num_pages=64)
+    _cache(ranks, "a", _tokens(40, 1))
+    _cache(ranks, "b", _tokens(40, 2))
+    free = []
+    for kv, removes_first in zip(ranks, (False, True), strict=True):
+        step = _step(kv, "a", 24, "decode")
+        if removes_first:
+            kv.remove_request("b")
+        kv.commit(step, _ctx("a", "decode"))
+        if not removes_first:
+            kv.remove_request("b")
+        free.append(kv._arena.free_pages())
+
+    assert sorted(free[0]) == sorted(free[1]), "the ranks freed different pages"
+    assert free[0] != free[1], "the order no longer matters, so no pool needs the worker to wait"
+
+
 def test_ranks_evict_alike_however_their_probes_and_commits_interleave():
     ranks = leader, follower = _manager(0, max_num_pages=12), _manager(1, max_num_pages=12)
     x, y, z = (_tokens(2 * PAGE_SIZE + 1, seed=s) for s in (6, 7, 8))
