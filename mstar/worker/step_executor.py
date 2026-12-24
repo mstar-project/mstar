@@ -722,7 +722,7 @@ class StepExecutor:
                         if self._wait_pool is None:
                             self._wait_pool = ThreadPool(
                                 max_workers=1, thread_name_prefix=f"mstar-wait-{self.worker_id}",
-                                initializer=self.pin_this_thread,
+                                initializer=self._init_engine_thread,
                             )
                         future = self._wait_pool.submit(event.synchronize)
                         try:
