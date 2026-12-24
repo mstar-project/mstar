@@ -158,7 +158,7 @@ class SampledTokenDecoder(TokenStepNode, ARNodeSubmodule):
     # Requests per media-walk step, of any medium: the largest caps every
     # media walk, captured or not (`max_batch_size`), so a packed step stays
     # near the top bucket (4 fit ~1000 tokens a request: a ~1000 px square
-    # image plus text). Chunked prefill replaces this cap.
+    # image plus text).
     PREFILL_MEDIA_CAPTURE_BATCH_SIZES = [1, 2, 4]
     # A mixed step's token ladder; None runs it on PREFILL_TOKEN_BUCKETS
     MIXED_TOKEN_BUCKETS: list[int] | None = None
