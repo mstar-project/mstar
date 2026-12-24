@@ -2304,6 +2304,18 @@ def test_an_eager_region_that_leaves_a_field_unwritten_is_refused_at_its_end():
     assert h._step is step and h._open, "a refused region would leave the handle answering for it"
 
 
+@pytest.mark.parametrize("ran", [True, False])
+def test_a_region_opens_and_closes_an_array_its_nodes_step_leaves_out(ran):
+    """The region alone runs the array's calls there. Left open by a run that raised, the array would refuse every
+    later step of the node."""
+    h, pool = _plain_value()
+    region = _eager_value_region(h, pool, [1])
+    if ran:
+        h.write(0, x=torch.ones(1, 2, 3), n=torch.tensor([1]))
+    h.end_region(region, ran=ran)
+    _value_step(h, pool, [Segment(1, "main", 1)])
+
+
 def test_two_bounded_regions_run_eagerly_in_one_step_each_add_once_per_layer():
     """A step's full windows and its last ones run in two regions, each adding to every layer once."""
     h, kv = _bounded()

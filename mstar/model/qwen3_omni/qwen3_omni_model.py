@@ -75,9 +75,10 @@ from mstar.model.base import (
 from mstar.model.components import MoeParallelConfig
 from mstar.model.components.code_predictor_kernels import ResidualCodePredictor
 from mstar.model.components.lora.modules import PER_SEGMENT, LoraRoot
-from mstar.model.media_limits import VideoBudget, probe_video
+from mstar.model.media_limits import VideoBudget, largest_image_patches, probe_video
 from mstar.model.multimodal import (
     TEXT,
+    BytePatchNormalizer,
     PromptPart,
     as_uint8_chw,
     check_attachments,
@@ -400,8 +401,8 @@ class Qwen3OmniModel(Model):
                 "workspace_mb": 256,
             },
             VISION_ATTN: {
-                # Frames of 256 patches or more fill the largest captured bucket at this many; a step with more
-                # frames runs the block loop eagerly (`PackedBlockLoopEncoder._fits_capture`).
+                # Frames of 256 patches or more fill the largest captured bucket at this many; a pass with more
+                # frames runs the block loop eagerly (`PackedBlockLoopEncoder._fits_replay`).
                 "max_segments_per_step": VisionEncoderSubmodule.BLOCK_LOOP_PATCH_BUCKETS[-1] // 256,
                 # FA2's split-KV partials at the 8192-patch bucket: ~95 MB.
                 "workspace_mb": 128,
@@ -1104,8 +1105,13 @@ class Qwen3OmniModel(Model):
         # modality outputs.  These don't touch text_inputs.
         for img in pil_images:
             img_proc = self._processor.image_processor
-            # inferred, a 1, 3 or 4 px tall image would be read as channels first
-            img_out = img_proc(images=[img], return_tensors="pt", input_data_format="channels_last")
+            img_out = img_proc(
+                images=[img], return_tensors="pt",
+                # bytes, which the vision encoder normalizes on its device
+                do_rescale=False, do_normalize=False,
+                # inferred, a 1, 3 or 4 px tall image would be read as channels first
+                input_data_format="channels_last",
+            )
             result["pixel_values"].append(img_out["pixel_values"])
             grids["image"] += img_out["image_grid_thw"].tolist()
 
@@ -1144,7 +1150,9 @@ class Qwen3OmniModel(Model):
             )
             grids[VIDEO_SECONDS_PER_GRID].append(self._processor.video_processor.temporal_patch_size / fps)
             grids["video"] += torch.as_tensor(vid_out["video_grid_thw"]).tolist()
-            result["pixel_values_videos"].append(vid_out["pixel_values_videos"])
+            # rounded here, as the encoder's patch embed would round them
+            dtype = self.get_node_precision("vision_encoder").param_dtype
+            result["pixel_values_videos"].append(vid_out["pixel_values_videos"].to(dtype))
 
         if not attached:
             return ProcessPromptOutput(self._split_steps(result, plan), {})
@@ -1522,4 +1530,10 @@ class Qwen3OmniModel(Model):
         weights = iter_safetensors_shards(self.local_dir, device=device, prefix=prefix)
         loaded = load_hf_weights(tower, ((k.removeprefix(prefix), v) for k, v in weights))
         check_loaded(tower, loaded, "Qwen3-Omni vision tower")
-        return VisionEncoderSubmodule(tower.eval(), self.config)
+        max_pass_patches = pixel_normalizer = None
+        if self._processor is None:
+            logger.warning("With no image processor, Qwen3-Omni's vision encoder runs a video whole, however long")
+        else:
+            max_pass_patches = largest_image_patches(self._processor.image_processor)  # an image can't be cut
+            pixel_normalizer = BytePatchNormalizer.from_processor(self._processor.image_processor).to(device)
+        return VisionEncoderSubmodule(tower.eval(), self.config, max_pass_patches, pixel_normalizer)

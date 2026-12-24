@@ -132,6 +132,6 @@ Request knobs go in `model_kwargs` on `/generate` and in `extra_body` on the Ope
 - `/v1/audio/speech` returns the audio of the model's spoken reply to `input`, not `input` read aloud. Use a TTS model to read text.
 - The Thinker batches at most 128 requests by default (`thinker_capture_batch_sizes`). Past that, requests queue.
 - The Talker batches at most 32 requests. Past that, requests queue, and a request's playback can pause when the Talker falls below real time.
-- An encoder step past its largest captured bucket (8192 vision patches, about one 1920x1080 image, or 4096 audio tokens) runs eagerly.
+- An encoder step past its largest captured bucket (8192 vision patches, about one 1920x1080 image, or 4096 audio tokens) runs eagerly. A video with more patches than the largest image (50176, or as few as 8192 under a lower `MSTAR_MAX_IMAGE_PIXELS`) is encoded in passes of at most that many, cut between its frames.
 - A clip under 1 s is zero-padded to a full chunk before the encoder's convolutions, so its embeddings differ from Hugging Face's for a clip encoded alone.
 - The Thinker's fused q/k norm and RoPE run in fp32 and round once, so outputs are close to Hugging Face's but not bit-exact.

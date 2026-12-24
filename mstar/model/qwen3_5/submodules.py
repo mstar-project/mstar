@@ -9,7 +9,7 @@ counter here; the 3D ids are built in this module and passed in as cos/sin.
 
 import logging
 import os
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import replace
 from typing import Any
 
@@ -395,8 +395,9 @@ class VisionEncoderSubmodule(PackedBlockLoopEncoder):
     video frame group of every request is its own attention segment, and the
     resource's ceiling counts them per step; see
     `Qwen3_5DenseModel._vision_segment_ceiling`. A request too large for a replay
-    (a long video) runs the block loop uncaptured; while the block loop is
-    captured for other steps, it gets a step of its own (`cg_key_info`).
+    (a long video) runs the block loop uncaptured, in passes of at most
+    ``max_pass_patches``; while the block loop is captured for other steps, it
+    gets a step of its own (`cg_key_info`).
     """
 
     # 16384 patches merge to the LLM's 4096 media-walk bucket; a larger step
@@ -419,9 +420,9 @@ class VisionEncoderSubmodule(PackedBlockLoopEncoder):
 
     def __init__(
         self, model: torch.nn.Module, config: Qwen3_5VisionConfig, output: str,
-        pixel_normalizer: BytePatchNormalizer,
+        pixel_normalizer: BytePatchNormalizer, max_pass_patches: int | None = None,
     ):
-        super().__init__(model, config, output)
+        super().__init__(model, config, output, max_pass_patches)
         # per-column (mean, std) for byte patches; see `Qwen3_5DenseModel.pixel_normalizer`
         self._pixel_normalizer = pixel_normalizer
 
@@ -436,6 +437,7 @@ class VisionEncoderSubmodule(PackedBlockLoopEncoder):
         merge = self.config.spatial_merge_size
         # a video's runs are its temporal groups, each a one-frame grid
         grid = self.grids(fwd_info)
+        pixels = inputs["pixel_values"]
         # Built here, not in the compiled forward: a `.tolist()` there breaks
         # the graph and makes h, w symints inductor cannot codegen from. And
         # built on the host: on the device, the grid upload and the
@@ -445,7 +447,8 @@ class VisionEncoderSubmodule(PackedBlockLoopEncoder):
             # what the engine leases the captured block loop's bucket by
             input_seq_len=sum(t * h * w for t, h, w in grid),
             tensor_inputs={
-                "pixel_values": torch.cat(inputs["pixel_values"], dim=0),
+                # one tensor as it came, since `torch.cat` would copy it
+                "pixel_values": pixels[0] if len(pixels) == 1 else torch.cat(pixels),
                 "indices": to_device_nonblocking(indices, device),
                 "weights": to_device_nonblocking(weights, device),
                 "position_ids": to_device_nonblocking(vision_grid_position_ids(grid, merge), device),
@@ -499,15 +502,9 @@ class VisionEncoderSubmodule(PackedBlockLoopEncoder):
             "model.merger": [(rows,)],
         }
 
-    def preprocess(
-        self,
-        graph_walk: str,
-        engine_inputs: ModelInputsFromEngine,
-        inputs: Sequence[NodeInputs],
-    ) -> dict[str, Any]:
-        out = super().preprocess(graph_walk, engine_inputs, inputs)
-        out["pixel_values"] = self._normalize(out["pixel_values"])
-        return out
+    def _embed(self, pixel_values: torch.Tensor, **tensors: torch.Tensor):
+        # Floats take four times the memory of the bytes, so only one pass's pixels are floats at a time.
+        return self.model.embed(self._normalize(pixel_values), **tensors)
 
     def _normalize(self, pixel_values: torch.Tensor) -> torch.Tensor:
         """Byte patches to the processors' float pixels (`normalize_byte_patches`)."""
