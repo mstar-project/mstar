@@ -454,6 +454,63 @@ def test_the_tower_s_indices_are_built_on_the_cpu():
     assert {t.device.type for t in out.tensor_inputs.values()} == {"cpu"}
 
 
+def test_passes_of_whole_images_embed_a_prompt_as_one_pass_does(monkeypatch):
+    """The tower's indices count from a prompt's first patch, and a pass starts at another one."""
+    from types import SimpleNamespace
+
+    from mstar.model.components.block_loop_encoder import VISION_BLOCK_LOOP
+    from mstar.model.muse.components.vision import MuseGlimmerVisionModel
+    from mstar.model.muse.config import VISION_FULL, VISION_WINDOW
+    from mstar.model.muse.submodules import VisionEncoderSubmodule
+
+    config, planned = _vision_config(), []
+    encoder = VisionEncoderSubmodule(MuseGlimmerVisionModel(config).eval(), config, "vision_embeds")
+    # attention reads the plan of its pass, so the block loop stands in as one that mixes no patches
+    monkeypatch.setattr(encoder.model, "encode", lambda x, cos, sin: x * cos.sum(-1, keepdim=True))
+    monkeypatch.setattr(encoder, "_replay_block_loop", lambda *args: planned.append(args[-1]))
+    grid = [(1, 4, 6), (1, 8, 4), (1, 6, 6)]
+    ti, patches = tower_inputs(grid, config), sum(t * h * w for t, h, w in grid)
+    tensors = {name: value for name, value in ti._asdict().items() if isinstance(value, torch.Tensor)}
+    tensors["pixel_values"] = torch.randn(patches, config.patch_dim)
+    lengths = {VISION_WINDOW: ti.window_lengths, VISION_FULL: ti.frame_lengths}
+    engine_inputs = SimpleNamespace(request_ids=["r"], piecewise_leases={VISION_BLOCK_LOOP: object()})
+
+    def embeds():
+        with torch.no_grad():
+            out = encoder.forward("prefill_vision", engine_inputs, segment_lengths=lengths, **tensors)
+        return out["vision_embeds"][0]
+
+    whole = embeds()
+    encoder.max_pass_patches = 75
+    assert torch.equal(embeds(), whole)
+    assert [spans[VISION_FULL] for spans in planned[1:]] == [[24, 32], [36]]
+    assert [sum(spans[VISION_WINDOW]) for spans in planned[1:]] == [56, 36], "a pass holds its images' windows"
+
+
+def test_an_image_compiles_no_part_of_the_tower_again():
+    """The engine compiles `compile_regions` and warms them with its calls at start-up, on an accelerator only."""
+    from torch._dynamo.testing import CompileCounter
+
+    from mstar.model.muse.components.vision import MuseGlimmerVisionModel
+    from mstar.model.muse.submodules import VisionEncoderSubmodule
+
+    config = _vision_config()
+    encoder = VisionEncoderSubmodule(MuseGlimmerVisionModel(config).eval(), config, "vision_embeds")
+    regions, compiles = encoder.compile_regions(), CompileCounter()
+    assert set(regions) == {"model.embed", "model.project"} | {f"model.layers.{i}" for i in range(4)}
+    embed = torch.compile(encoder.model.embed, dynamic=True, backend=compiles)
+    project = torch.compile(encoder.model.project, dynamic=True, backend=compiles)
+    with torch.no_grad():
+        embed(*regions["model.embed"][0])
+        project(*regions["model.project"][0])
+        warmed = compiles.frame_count
+        for grid in GRIDS:
+            tensors = {k: v for k, v in tower_inputs(grid, config)._asdict().items() if isinstance(v, torch.Tensor)}
+            hidden, _, _ = embed(torch.zeros(sum(t * h * w for t, h, w in grid), config.patch_dim), **tensors)
+            project(hidden, **tensors)
+    assert compiles.frame_count == warmed
+
+
 def test_the_vision_rope_frequencies_survive_a_cast_to_bf16():
     from mstar.model.muse.components.vision import MuseGlimmerVisionModel
 

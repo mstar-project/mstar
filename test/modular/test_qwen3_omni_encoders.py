@@ -354,13 +354,6 @@ def test_passes_refuse_a_tensor_that_is_not_a_row_a_patch(vision_pair, monkeypat
         sub.forward_batched("prefill_vision", engine_inputs, {"main": [16, 16]}, pixel_values=torch.zeros(8, 4))
 
 
-def test_a_tower_of_two_layouts_refuses_passes(vision_pair, monkeypatch):
-    _, sub, _ = vision_pair
-    monkeypatch.setattr(type(sub), "SEGMENT_LABELS", ("windows", "frames"))
-    with pytest.raises(ValueError, match="can't be cut into whole segments of each"):
-        type(sub)(sub.model, SimpleNamespace(vision=sub.config), max_pass_patches=16)
-
-
 def test_a_vision_row_refuses_pixels_its_grid_does_not_count(vision_pair):
     _, sub, _ = vision_pair
     patch_numel = 3 * VISION["temporal_patch_size"] * VISION["patch_size"] ** 2
