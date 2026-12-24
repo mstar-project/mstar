@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any
 
 import torch
-from transformers import GPT2TokenizerFast
+from transformers import PreTrainedTokenizerFast
 
 from mstar.engine.precision import NodePrecision
 from mstar.engine.state import (
@@ -94,8 +94,9 @@ class Phi4MMModel(MultimodalDecoderModel):
         self.config = Phi4MMConfig.from_hf(hf)
         self.vision_config = Phi4MMVisionConfig.from_dir(self.local_dir)
         self.audio_config = Phi4MMAudioConfig.from_hf(hf)
-        # tokenizer_config.json names the class; AutoTokenizer would read the remote-code config
-        self.tokenizer = GPT2TokenizerFast.from_pretrained(self.local_dir)
+        # reads tokenizer.json as it is. The GPT2TokenizerFast that tokenizer_config.json names (AutoTokenizer's
+        # choice too) is rebuilt by transformers 5 with GPT-2's pre-tokenizer, which gives other ids
+        self.tokenizer = PreTrainedTokenizerFast.from_pretrained(self.local_dir)
         # generation_config.json's <|end|> and <|endoftext|>, and the tokenizer's eos
         eos = _generation_eos_ids(self.local_dir)
         if self.tokenizer.eos_token_id is not None:

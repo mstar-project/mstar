@@ -178,10 +178,10 @@ async def one(session, url, engine, model, adapter, content, max_tokens, tok) ->
 
 
 async def run(args) -> Summary:
-    from transformers import GPT2TokenizerFast
+    from transformers import PreTrainedTokenizerFast
 
     snapshot = glob.glob(f"{HUB}/models--microsoft--Phi-4-multimodal-instruct/snapshots/*/")[0]
-    tok = GPT2TokenizerFast.from_pretrained(snapshot)
+    tok = PreTrainedTokenizerFast.from_pretrained(snapshot)
     work = build(args.workload, args.requests + args.warmup, args.output_len, args.offset)
     timeout = aiohttp.ClientTimeout(total=1800)
     async with aiohttp.ClientSession(timeout=timeout, connector=aiohttp.TCPConnector(limit=0)) as session:
