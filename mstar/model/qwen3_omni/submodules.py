@@ -911,7 +911,9 @@ class ThinkerSubmodule(ARNodeSubmodule):
 
     # ---- batching ----
     def can_batch(self, batch: ExecutingBatch, model_inputs: list[NodeInputs]) -> bool:
-        return len(model_inputs) > 1
+        # `forward` takes a step of one walk. A mixed step can be left with one row, when the
+        # prefix cache holds the other rows' whole walks.
+        return len(model_inputs) > 1 or batch.graph_walk == THINKER_MIXED
 
     # A deployment sets its own with the serving config's `prefill_token_buckets`.
     PREFILL_TOKEN_BUCKETS = [128, 256, 512, 1024, 2048]
