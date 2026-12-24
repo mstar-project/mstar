@@ -8,6 +8,7 @@ so the runner's foreign-step guard stays the backstop it is meant to be.
 from __future__ import annotations
 
 import sys
+import threading
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures.thread import BrokenThreadPool
 from types import SimpleNamespace
@@ -117,8 +118,8 @@ def test_gpu_thread_drops_the_stage_when_prepare_inputs_raises() -> None:
     w = _fake_worker(engine)
     released = []
     node_batch = SimpleNamespace(
-        node_name="dit", launch_started_event=None, preplanned_rids=("a",), read_check_rids=None,
-        request_ids=("a",), step_context=SimpleNamespace(rebuild_rids=frozenset()),
+        node_name="dit", launch_started_event=None, commit_done=threading.Event(), preplanned_rids=("a",),
+        read_check_rids=None, request_ids=("a",), step_context=SimpleNamespace(rebuild_rids=frozenset()),
         release_waiters=lambda: released.append(True),
         per_request_info={"a": SimpleNamespace(request_id="a")},
     )
@@ -152,18 +153,18 @@ def test_gpu_thread_drops_the_stage_when_prepare_inputs_raises() -> None:
 
 
 def test_a_step_the_executor_never_runs_still_lifts_the_fence() -> None:
-    """The admit fence waits on the launch event without a limit, so a step whose
-    future fails without ever running (a GPU thread whose initializer raised) must
-    still set it, or the main loop never reaches the ``future.result()`` that
-    raises the real error."""
+    """The admit fence waits on the launch event without a limit, or on the commit
+    where that frees pages, so a step whose future fails without ever running (a GPU
+    thread whose initializer raised) must still set both, or the main loop never
+    reaches the ``future.result()`` that raises the real error."""
     w = _fake_worker()
-    node_batch = SimpleNamespace(node_name="dit", launch_started_event=None)
+    node_batch = SimpleNamespace(node_name="dit", launch_started_event=None, commit_done=threading.Event())
     batch = SimpleNamespace(node_name="dit", graph_walk="decode")
     with ThreadPoolExecutor(max_workers=1, initializer=_raiser(RuntimeError("init"))) as gpu:
         w.executor._gpu_pool = gpu
         future = w.executor._submit_gpu_step(batch, node_batch, None, CHAIN_LANE)
         assert isinstance(future.exception(), BrokenThreadPool)
-    assert node_batch.launch_started_event.is_set()
+    assert node_batch.launch_started_event.is_set() and node_batch.commit_done.is_set()
 
 
 def _exec_fake(runner, raise_with):
