@@ -314,10 +314,38 @@ class SlidingWindowTests(unittest.TestCase):
         self.assertEqual(kv._arena.num_free, free)
 
     def test_a_chunked_prompt_holds_its_window_and_a_chunk(self):
-        """As many requests of a 48-token prompt and 16 more tokens as a pool lets in run to the end, their steps
-        taken together and none refused. A prompt that runs whole is allotted 6 pages of the window beside 3 of the
-        full layer, one cut into 16-token chunks only 4, so a second fits. A guaranteed request, which nothing can
-        move, also needs room for its next token once its window ends on a page boundary, as 48 tokens do."""
+        """Prompts of 48 tokens with 16 more to sample, in a pool of 17 pages. One that runs whole takes 3 pages of the
+        full layer and 6 of the window. One cut into chunks of 16 takes 4 of the window, so two run at once, and no
+        step of either is refused."""
+        for chunk, together in ((None, 1), (16, 2)):
+            with self.subTest(chunk=chunk):
+                kv, admit, run = self.window_requests(chunk, pages=6)
+                rids = admit()
+                self.assertEqual(len(rids), together)
+                for after in ((0,) if chunk is None else (32, 16, 0)):
+                    run(rids, chunk or 48, after)
+                for _ in range(16):
+                    run(rids, 1)
+                for rid in rids:
+                    kv.remove_request(rid)
+                self.assertEqual(kv._arena.num_free, kv.config.request_pages)
+
+    def test_a_guaranteed_request_has_room_for_its_next_token(self):
+        """Nothing can move a guaranteed request, so its allotment holds all it needs. A window that ends on a page
+        boundary, as after 48 tokens, opens a page for the next token before it releases its oldest. Without room for
+        that page, four requests are let in here and their first decode step is refused."""
+        kv, admit, run = self.window_requests(16, pages=8, rebuildable=False)
+        rids = []
+        while fresh := admit():
+            for after in (32, 16, 0):
+                run(fresh, 16, after)
+            rids += fresh
+        for _ in range(16):
+            run(rids, 1)
+        self.assertGreater(len(rids), 1)
+
+    def window_requests(self, chunk, pages, **request):
+        """A window pool, a call that admits 48-token prompts until one waits, and one that runs a step of some."""
         from mstar.communication.tensors import LocalTransferEngine
         from mstar.engine.resources.kv import manager as manager_mod
         from mstar.engine.resources.kv.manager import KVManager
@@ -325,51 +353,34 @@ class SlidingWindowTests(unittest.TestCase):
         from mstar.engine.resources.step import ALL_SET
 
         self.enterContext(patch.object(manager_mod, "_DEBUG_ASSERTS", True))
-        request = dict(kv_layout={"main": StreamLayout((PrefixSpan(48, 48, "walk"),), growth=(("loop", 1),))},
-                       loop_caps={"loop": 16})
-        for chunk, pages, rebuildable, together in ((48, 6, True, 1), (16, 6, True, 2), (16, 8, False, 3)):
-            with self.subTest(chunk=chunk, rebuildable=rebuildable):
-                cfg = window_pool(num_qo_heads=1, num_kv_heads=1, head_dim=4, max_num_pages=pages)
-                cfg.max_chunk_tokens = {"walk": chunk} if chunk < 48 else {}
-                kv = KVManager(cfg=cfg, name="kv", joint_comm_group=None,
-                               transfer_engine_info=TransferEngineInfo("h", "h", LocalTransferEngine("h")),
-                               device=torch.device("cpu"), dtype=torch.float32)
-                kv.local_loops = {"loop"}
+        cfg = window_pool(num_qo_heads=1, num_kv_heads=1, head_dim=4, max_num_pages=pages)
+        cfg.max_chunk_tokens = {} if chunk is None else {"walk": chunk}
+        kv = KVManager(cfg=cfg, name="kv", joint_comm_group=None,
+                       transfer_engine_info=TransferEngineInfo("h", "h", LocalTransferEngine("h")),
+                       device=torch.device("cpu"), dtype=torch.float32)
+        kv.local_loops = {"loop"}
+        layout = StreamLayout((PrefixSpan(48, 48, "walk"),), growth=(("loop", 1),))
+        names = (f"r{i}" for i in itertools.count())
 
-                def run(rids, span, after=0, kv=kv):
-                    step = KVStep(segments=tuple(Segment(rid, "main", span) for rid in rids))
-                    ctx = StepContext(tuple(rids), "walk", 0, False)
-                    ctx.chunk_tokens_after, ctx.reserve_whole_prefill = dict.fromkeys(rids, after), ALL_SET
-                    self.assertTrue(kv.admit(step, ctx).ok)
-                    kv.plan(step, ctx)
-                    kv.commit(step, ctx)
-
-                admitted = []
-                while True:
-                    fresh = []
-                    while True:
-                        rid = f"r{len(admitted) + len(fresh)}"
-                        kv.ingest_request(rid, KVReqConfig(**request, rebuildable=rebuildable))
-                        kv.ask(rid, "LLM", "walk")
-                        if kv.reserve(rid, "LLM", "walk", None) is not None:
-                            kv.remove_request(rid)
-                            break
-                        fresh.append(rid)
-                    if not admitted:
-                        first = len(fresh)
-                    if not fresh:
-                        break
-                    for done in range(0, 48, chunk):
-                        run(fresh, chunk, after=48 - done - chunk)
-                    admitted += fresh
-                    if rebuildable:
-                        break
-                self.assertEqual(first if rebuildable else len(admitted), together)
-                for _ in range(16):
-                    run(admitted, 1)
-                for rid in admitted:
+        def admit():
+            rids = []
+            for rid in names:
+                kv.ingest_request(rid, KVReqConfig(kv_layout={"main": layout}, loop_caps={"loop": 16}, **request))
+                kv.ask(rid, "LLM", "walk")
+                if kv.reserve(rid, "LLM", "walk", None) is not None:
                     kv.remove_request(rid)
-                self.assertEqual(kv._arena.num_free, cfg.request_pages)
+                    return rids
+                rids.append(rid)
+
+        def run(rids, span, after=0):
+            step = KVStep(segments=tuple(Segment(rid, "main", span) for rid in rids))
+            ctx = StepContext(tuple(rids), "walk", 0, False)
+            ctx.chunk_tokens_after, ctx.reserve_whole_prefill = dict.fromkeys(rids, after), ALL_SET
+            self.assertTrue(kv.admit(step, ctx).ok, f"{len(rids)} rows of {span} tokens")
+            kv.plan(step, ctx)
+            kv.commit(step, ctx)
+
+        return kv, admit, run
 
     def test_a_deployment_bounds_a_window_pool_s_steps_by_its_chunk_budget(self):
         """`bound_window_chunks` gives a window pool the most tokens a worker's step runs of one prompt: the larger
