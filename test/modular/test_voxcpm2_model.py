@@ -1497,7 +1497,7 @@ def test_graph_hooks_are_the_names_the_engine_calls(model):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="captures CUDA graphs")
-def test_captured_regions_replay_the_eager_result_on_cuda(model):
+def test_captured_regions_replay_the_eager_result_on_cuda(model, monkeypatch):
     """The engine's piecewise runner captures both regions; a replay at a
     captured shape gives the eager result bit for bit, and a padded one (three
     rows in the 4-row bucket, a window padded to the next width) stays within
@@ -1543,6 +1543,8 @@ def test_captured_regions_replay_the_eager_result_on_cuda(model):
                 else:
                     torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-5)
 
+        # in TF32, cuDNN may pick another kernel for the padded width, and the two round apart
+        monkeypatch.setattr(torch.backends.cudnn, "allow_tf32", False)
         widths = model.stream_window_widths()
         vae_node = VAEDecoderSubmodule(_random_vae(config).to(device), config, window_buckets=widths)
         runners = {
