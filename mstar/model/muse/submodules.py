@@ -66,12 +66,16 @@ class VisionEncoderSubmodule(PackedBlockLoopEncoder):
         device = self.get_device()
         ti = tower_inputs([(1, 16, 16)], self.config)
         pixels = torch.zeros(16 * 16, self.config.patch_dim, device=device)
-        rows = torch.zeros(16 * 16, self.config.hidden_size, dtype=self.BLOCK_LOOP_DTYPE, device=device)
         indices = (ti.interp_indices, ti.interp_weights, ti.window_index, ti.rope_positions)
+        # an image of one token gets a graph of its own
+        merges = (ti.output_index, tower_inputs([(1, 2, 2)], self.config).output_index)
         return {
             "model.embed": [(pixels, *(t.to(device) for t in indices))],
             **{f"model.layers.{i}": [] for i in range(len(self.model.layers))},
-            "model.project": [(rows, ti.output_index.to(device))],
+            "model.project": [
+                (torch.zeros(len(index), self.config.hidden_size, dtype=self.BLOCK_LOOP_DTYPE, device=device),
+                 index.to(device)) for index in merges
+            ],
         }
 
     def bind_state(self, handles: Mapping[str, Any]) -> None:

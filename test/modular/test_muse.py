@@ -501,10 +501,11 @@ def test_an_image_compiles_no_part_of_the_tower_again():
     embed = torch.compile(encoder.model.embed, dynamic=True, backend=compiles)
     project = torch.compile(encoder.model.project, dynamic=True, backend=compiles)
     with torch.no_grad():
-        embed(*regions["model.embed"][0])
-        project(*regions["model.project"][0])
+        for part, name in ((embed, "model.embed"), (project, "model.project")):
+            for args in regions[name]:
+                part(*args)
         warmed = compiles.frame_count
-        for grid in GRIDS:
+        for grid in (*GRIDS, [(1, 2, 2)]):
             tensors = {k: v for k, v in tower_inputs(grid, config)._asdict().items() if isinstance(v, torch.Tensor)}
             hidden, _, _ = embed(torch.zeros(sum(t * h * w for t, h, w in grid), config.patch_dim), **tensors)
             project(hidden, **tensors)
