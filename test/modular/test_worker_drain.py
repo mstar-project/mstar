@@ -77,6 +77,7 @@ def _worker(
     tensor_manager = SimpleNamespace(
         has_inflight_reads=lambda rid: inflight_reads,
         force_cleanup_request=lambda rid: forced.append(rid), # noqa: PLW0108
+        needs_cpu_tensor=False,
     )
     cleared = []
     w = make_worker(
