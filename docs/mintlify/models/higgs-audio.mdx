@@ -1,0 +1,70 @@
+---
+title: "Higgs Audio"
+description: "Serve Higgs Audio v3 STT and transcribe a recording in windows."
+---
+
+import { RecipeSummary } from "/snippets/recipe-summary.jsx";
+import { DeployCommand } from "/snippets/deploy-command.jsx";
+import { modelCards } from "/snippets/model-cards-data.jsx";
+import { ModelGraphFigure } from "/snippets/fig-model-graph.jsx";
+
+<RecipeSummary models={modelCards} page="/models/higgs-audio" />
+
+Higgs Audio v3 STT is Boson AI's speech recognition checkpoint. It transcribes one audio recording to text and writes no timestamps, so choose [Whisper](/models/whisper-qwen-asr) if you need word times.
+
+<ModelGraphFigure
+  nodes={[
+    { name: "audio_encoder", role: "enc", walks: [{ name: "prefill_audio" }] },
+    { name: "LLM", role: "llm", keeps: ["KV pages", "sampler"],
+      walks: [{ name: "prefill_audio" }, { name: "decode", loop: "once per token", out: "text" }] },
+  ]}
+  edges={[{ from: "audio_encoder", to: "LLM" }]}
+/>
+
+## Deploy {#serve}
+
+The audio encoder and language model share one GPU. Offline deployments need both `bosonai/higgs-audio-v3-stt` and the `openai/whisper-large-v3` feature extractor.
+
+<a id="run-higgs-audio"></a>
+<a id="configs"></a>
+
+<DeployCommand extra="asr" request="transcribe" checkpoints={[
+  {"key": "higgs_audio", "label": "higgs-audio-v3-stt", "anchor": "run-higgs-audio", "weights": "https://huggingface.co/bosonai/higgs-audio-v3-stt",
+   "configs": [{"file": "higgs_audio.yaml", "gpus": 1, "name": "Default", "layout": "The audio encoder and the LLM on one worker", "tested": "H200, Nov 2026"}]}
+]} />
+
+## Send a request {#request}
+
+### Transcribe a recording {#transcribe}
+
+Use a short English recording in `speech.wav` (under 30 seconds). The SDK example sends the clip as one `/generate` request without windowing, and the model can drop or repeat text on long audio. The curl example uses the [transcription endpoint](/clients#transcription), which cuts a long file into windows.
+
+**Python SDK**
+
+```python
+from mstar import MStarClient
+
+client = MStarClient("http://localhost:8000")
+print(client.transcribe("speech.wav"))
+```
+
+**curl**
+
+```bash
+curl -fsS http://localhost:8000/v1/audio/transcriptions \
+  -F file=@speech.wav -F response_format=text
+```
+
+## Settings and defaults {#options}
+
+| Knob | Where | Default | Effect |
+|---|---|---|---|
+| `prompt` | request (`text` on `/generate`) | the model's instruction | Replaces the transcription instruction. |
+| `max_output_tokens` | request | 1024 | Transcript token cap. |
+| `encoder_graphs` | deployment `model_kwargs` | `true` | `false` runs the audio tower eagerly instead of replaying a captured graph per chunk count. |
+
+## Limits {#limits}
+
+- The model drops or repeats text on long audio, so `/v1/audio/transcriptions` cuts an upload longer than 30 s into windows of at most 30 s and runs them in parallel. `/generate` does not window, so keep its clips to 30 s.
+- One audio clip per request.
+- `language` and timestamp requests are not read. A timed `response_format` gets one segment per window.

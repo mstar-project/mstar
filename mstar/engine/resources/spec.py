@@ -14,9 +14,13 @@ from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, NamedTuple, Protocol
 
+import torch
+
 if TYPE_CHECKING:
     from mstar.engine.resources.attn.config import SpExchange
     from mstar.engine.resources.base import Resource
+    from mstar.engine.resources.kv.config import PagedKVConfig
+    from mstar.engine.resources.kv.format import KVFormatName
     from mstar.engine.resources.sequence_shard import SeqShardSpec
 
 logger = logging.getLogger(__name__)
@@ -149,6 +153,13 @@ class NodeResourceSpec(ABC):
         those of the resources it depends on that restore."""
         return False
 
+    def restore_refusal(self) -> str | None:
+        """Why a resource that `restores_prefix` can't, even over open caches that
+        restore (None when it can): kernels that write no state checkpoints into
+        the pool it depends on, say. Fixed at startup like `keeps_prefix_cache`;
+        `unrestorable` then keeps every cache on its nodes shut."""
+        return None
+
     @property
     def storage(self) -> "Storage | None":
         """How this resource stores its per-request state over a node's ranks: ``by_head`` (each
@@ -178,6 +189,14 @@ class NodeResourceSpec(ABC):
         (``SeqShardSpec.eager``). False (the default) for one whose split steps replay in a graph.
         From raw fields, as ``resolve_exchange``."""
         return False
+
+    def kv_formats(self, key: str, pool: "PagedKVConfig") -> frozenset["KVFormatName"] | None:
+        """The formats in which this resource can read the stored values of ``pool``, its dependency ``key``, or None
+        if it reads none of them. The plain formats by default, so a new reader is refused a quantized pool until it
+        lists the format."""
+        from mstar.engine.resources.kv.format import PLAIN_FORMATS
+
+        return frozenset(PLAIN_FORMATS)
 
     def split_step_refusals(
         self, node: str, shard: "SeqShardSpec", tp: int, sp: int, specs: Mapping[str, "NodeResourceSpec"],
@@ -217,6 +236,20 @@ class NodeResourceSpec(ABC):
         so a resource the deployment declares needs no model code to take request
         settings."""
         return None
+
+    def capacity_problem(
+        self, requests: int, request: "ResourceReqConfig | None", axis_sizes: Sequence[Mapping[str, int]] = (),
+    ) -> str | None:
+        """Why this resource can't hold ``requests`` requests at once, each opened with ``request``, or None.
+        ``axis_sizes`` holds the size on every mesh axis of each node group that runs its nodes. None by default: a
+        resource that requests don't size holds any number."""
+        return None
+
+    def reserves_footprint(self, rebuilds: bool) -> bool:
+        """Whether every request reserves its whole footprint here at admission, given whether a node of the resource
+        rebuilds (`Model.rebuild_policies`): then more requests than `capacity_problem` allows wait at admission
+        rather than run short mid-decode. False by default."""
+        return False
 
     def prefix_variant(self, model_kwargs: dict) -> bytes | None:
         """What sets a request's KV on this resource apart from another's for the same
@@ -375,3 +408,30 @@ def apply_yaml_overrides(
     _derive(by_key)
     if overrides:
         logger.info("Resource specs after YAML overrides: %s", specs)
+
+
+# what a cast can store into: the floats of 16 bits or more (float64 for CPU reference runs)
+PLAIN_STORAGE_DTYPES = (torch.float16, torch.bfloat16, torch.float32, torch.float64)
+
+
+def require_unscaled_dtype(dtype: torch.dtype, what: str) -> torch.dtype:
+    """Refuse a storage dtype a plain cast can't fill: a quantized float (fp8, fp4)
+    needs scales and a kernel that reads them, which a ``.to()`` would silently
+    saturate or underflow; an integer or bool would truncate."""
+    if dtype in PLAIN_STORAGE_DTYPES:
+        return dtype
+    if dtype.is_floating_point and dtype.itemsize < 2:
+        reason = "a quantized dtype: it needs scales and a kernel that reads them, which a cast cannot give"
+    else:
+        reason = "not a storage dtype a cast can fill"
+    raise ValueError(f"{what} is {dtype}, {reason}; use float16, bfloat16, float32 or float64")
+
+
+def parse_yaml_dtype(value: str | torch.dtype) -> torch.dtype:
+    """A YAML ``dtype:`` value, ``bfloat16`` or ``torch.bfloat16``, as a torch dtype."""
+    if isinstance(value, torch.dtype):
+        return value
+    dtype = getattr(torch, str(value).removeprefix("torch."), None)
+    if not isinstance(dtype, torch.dtype):
+        raise ValueError(f"dtype {value!r} is not a torch dtype")
+    return dtype

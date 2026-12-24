@@ -12,18 +12,17 @@ from collections import defaultdict, deque
 from dataclasses import dataclass, field, replace
 
 import torch
-import yaml
-from fastapi import HTTPException
 
+from mstar.api_server.errors import APIError
 from mstar.api_server.request_types import (
     APIServerMessage,
     ConductorStatus,
     RequestComplete,
     RequestFailed,
+    WorkersReady,
 )
 from mstar.communication.communicator import CommProtocol, make_communicator
 from mstar.conductor.lora_ops import LoraAdapterOps
-from mstar.conductor.mps import MpsDaemon
 from mstar.conductor.request_info import (
     CurrentForwardPassInfo,
     PartitionDefinition,
@@ -41,23 +40,31 @@ from mstar.engine.resources.kv.config import (
     KVSpec,
     PagedKVConfig,
     mark_unpausable,
+    quant_digests,
     refuse_undeclared_labels,
     without_layouts,
 )
 from mstar.engine.resources.lora.config import LoraSpec
 from mstar.engine.state import SampleSettings
 from mstar.engine.state.adapters import sampling_configs
+from mstar.engine.state.analysis import declaration_digests
 from mstar.graph.base import GraphEdge, NodeAndGraphWalk, TensorPointerInfo
 from mstar.model.base import Model, WorkerGraph, serving_resources, streamed_inputs
 from mstar.model.submodule_base import chunk_loop_name
 from mstar.observability import catalog
 from mstar.observability.recorders import Gauge, MetricSnapshot, merge
-from mstar.platforms import apply_process_env_defaults, current_platform
+from mstar.platforms import (
+    WorkerColocation,
+    apply_process_env_defaults,
+    apply_visible_devices,
+    current_platform,
+)
 from mstar.profile.format import RxInfo, TxInfo
 from mstar.profile.worker import GraphTimings
 from mstar.streaming.topology import CLIENT, ClientStream, find_client_streams
 from mstar.utils import knobs
 from mstar.utils.client_errors import client_error_text, scrub_paths
+from mstar.utils.config_yaml import load_config
 from mstar.utils.exitcode import describe_exitcode
 from mstar.utils.gc_freeze import freeze_after_setup
 from mstar.utils.generation_kwargs import check_seed
@@ -76,7 +83,7 @@ from mstar.utils.ipc_format import (
     WorkerMessage,
     WorkerMessageType,
 )
-from mstar.utils.logging_config import quiet_noisy_loggers
+from mstar.utils.logging_config import REQUEST_LOGGER, configure_request_log, quiet_noisy_loggers
 from mstar.utils.orphan import exit_when_orphaned
 from mstar.utils.profiler import nvtx_enabled, range_pop, range_push
 from mstar.utils.threads import Thread
@@ -84,6 +91,7 @@ from mstar.validation import validate_deployment
 from mstar.validation.resources import streamed_partitions
 
 logger = logging.getLogger(__name__)
+request_log = logging.getLogger(REQUEST_LOGGER)
 
 
 def _walk_io(model: Model) -> tuple[dict[str, tuple[tuple[str, str], ...]], dict[str, frozenset[str]], frozenset[str]]:
@@ -299,6 +307,9 @@ def _worker_process_target(
     env: dict[str, str] | None = None,
     local_worker_devices: list[str] | None = None,
     all_worker_graph_ids_to_instances: dict[int, list[list[str]]] | None = None,
+    declaration_digests: dict[str, str] | None = None,
+    *,
+    quant_digests: dict[str, str] | None = None,
 ):
     """Top-level target for spawned worker processes. Must be module-level for
     picklability. ``status_interval_s`` turns on the worker's metrics;
@@ -325,6 +336,8 @@ def _worker_process_target(
         force=True,
     )
     quiet_noisy_loggers()
+    # the KV pools' admission lines log on the request logger in the workers
+    configure_request_log()
     built: list = []  # the Worker, once it exists
     Thread(
         target=_exit_when_orphaned, args=(worker_id,), daemon=True, name="parent-watch",
@@ -358,6 +371,8 @@ def _worker_process_target(
             tcp_transfer_device=tcp_transfer_device,
             status_interval_s=status_interval_s,
             local_worker_devices=local_worker_devices,
+            declaration_digests=declaration_digests,
+            quant_digests=quant_digests,
         )
     except SystemExit:
         raise  # the graceful exit above (SIGTERM, or the watchdog), not a failure
@@ -468,6 +483,15 @@ class Conductor:
     # Metrics are off unless __init__ gets an interval; class-level so an
     # object built without __init__ reads them as off too.
     _status_interval_s: float | None = None
+    # The INFO summary that stands in for the per-request lines, which are
+    # DEBUG: every SUMMARY_PERIOD_S while anything ran, waited or finished, so a
+    # default log shows a server serving, and one that stopped finishing.
+    # Counted since the last line; class-level for an object built without
+    # __init__, and unset until the run loop starts.
+    SUMMARY_PERIOD_S = 60.0
+    _done_since_summary = 0
+    _queued_since_summary = 0
+    _next_summary: float | None = None
 
     def __init__(
         self,
@@ -528,14 +552,18 @@ class Conductor:
         self.waiting_queue: list[NewRequestConductor] = []
 
         if model_config is None:
-            with open(model_config_file, "r") as f:
-                model_config = yaml.safe_load(f)
+            model_config = load_config(model_config_file)
         self.model_config = model_config
         # fail here, once, rather than in every worker
         knobs.check(self.model_config.get("knobs"))
         # Every check that needs only the model, this YAML and the environment,
         # before any worker exists; raises listing every problem found.
         deployment = validate_deployment(model, self.model_config, model_config_file)
+        # Computed after the placement is read, since a declaration may read it. Each worker and the API server
+        # compare their own digests against these, and each worker also compares the digests of its quantized
+        # pools' scales.
+        self._declaration_digests = declaration_digests(self._declarations(), model.kernel_settings())
+        self._quant_digests = quant_digests(self._node_resources())
         self.device_type = accelerator_type()
         self.enable_nvtx = nvtx_enabled(enable_nvtx, torch.device(self.device_type))
         logger.info("Detected worker device type: %s", self.device_type)
@@ -547,11 +575,14 @@ class Conductor:
             "max_concurrent_requests", None
         )
         self._unpausable_outputs = frozenset(self.model_config.get("unpausable_outputs", model.UNPAUSABLE_OUTPUTS))
-        # Optional ``mps: true``: workers run as clients of a CUDA MPS daemon the
-        # conductor owns, so workers sharing a GPU overlap their kernels instead
-        # of time-slicing. validate_deployment checked the value.
-        self._mps_requested = self.model_config.get("mps", False)
-        self._mps: MpsDaemon | None = None
+        # Optional ``colocate_workers: true`` (or its legacy alias ``mps: true``):
+        # workers sharing a GPU overlap their kernels instead of time-slicing,
+        # the way the platform does it (a CUDA MPS daemon the conductor owns;
+        # nothing to start on ROCm). validate_deployment checked the value.
+        self._colocate_workers = bool(
+            self.model_config.get("colocate_workers", self.model_config.get("mps", False))
+        )
+        self._colocation: WorkerColocation | None = None
 
         self.default_sharding_config = deployment.sharding_config
         # The conductor is the only process that sees every worker graph, so it
@@ -804,8 +835,9 @@ class Conductor:
             getattr(cfg, "return_logprobs", False) for cfg in configs.values()
         ):
             raise ValueError("this model does not report logprobs; leave return_logprobs unset")
+        layout = (model_kwargs or {}).get("kv_layout") or {}
         for key, labels in self._kv_labels.items():
-            configs.setdefault(key, KVReqConfig(needed_labels=list(labels)))
+            configs.setdefault(key, KVReqConfig(needed_labels=list(layout.get(key, labels))))
         # each declared resource builds its own config from the request's kwargs (a LoRA
         # pool's from the adapter it names), so a model needs no request code for one
         for spec in self._node_resources():
@@ -911,6 +943,7 @@ class Conductor:
         # Set here too. A spawned child imports the model's modules (and their
         # kernel libraries) while unpickling its arguments, before the worker
         # target runs, and it inherits os.environ.
+        apply_visible_devices(None)
         apply_process_env_defaults()
         keep_bootstrap_sockets_on_loopback()
         # JIT-build the fused-MoE CUDA op once here, for a model that asks: its
@@ -921,12 +954,10 @@ class Conductor:
             _cuda_op_available()
         ctx = mp.get_context("spawn")
         atexit.register(self.shutdown)
-        if self._mps_requested:
+        if self._colocate_workers:
             # a host check, not a config one: shipped configs validate on any machine
-            if not current_platform.is_cuda():
-                raise ValueError(f"mps: true needs an NVIDIA GPU, not {current_platform!r}")
-            self._mps = MpsDaemon()
-            self._mps.start()
+            self._colocation = current_platform.colocated_workers()
+            self._colocation.start()
         # every worker runs on this host and builds the same CPU plan from all
         # of their devices (see mstar.utils.cpus)
         for worker_id, device in zip(self.worker_ids, self._worker_devices, strict=True):
@@ -955,7 +986,9 @@ class Conductor:
                     "tensor_comm_protocol": self.tensor_comm_protocol,
                     "tcp_transfer_device": self.tcp_transfer_device,
                     "status_interval_s": self._status_interval_s,
-                    "env": self._mps.client_env if self._mps is not None else None,
+                    "env": self._colocation.client_env if self._colocation is not None else None,
+                    "declaration_digests": self._declaration_digests,
+                    "quant_digests": self._quant_digests,
                 },
                 daemon=False,
             )
@@ -963,12 +996,13 @@ class Conductor:
             self._worker_processes.append(p)
 
     def shutdown(self):
-        """Terminate and join all worker processes, then stop the MPS daemon if any."""
+        """Terminate and join all worker processes, then whatever ``colocate_workers``
+        / ``mps: true`` started (the MPS daemon on NVIDIA)."""
         try:
             self._stop_workers()
         finally:
-            if self._mps is not None:
-                self._mps.stop()
+            if self._colocation is not None:
+                self._colocation.stop()
 
     def _stop_workers(self):
         if not self._worker_processes:
@@ -1255,7 +1289,7 @@ class Conductor:
                     and len(self.requests) >= self.max_concurrent_requests):
                 break
             body = self.waiting_queue.pop(0)
-            logger.info(
+            request_log.debug(
                 "Admitting queued request %s (%d/%s in-flight)",
                 body.request_id, len(self.requests),
                 str(self.max_concurrent_requests),
@@ -1296,7 +1330,8 @@ class Conductor:
                     status=503,
                 )
                 return
-            logger.info(
+            self._queued_since_summary += 1
+            request_log.debug(
                 "Request %s queued (at capacity: %d/%d)",
                 body.request_id, len(self.requests),
                 self.max_concurrent_requests,
@@ -1317,7 +1352,7 @@ class Conductor:
         An exception here would otherwise reach the run loop, which only logs
         it, and the client would wait for its timeout. Before any worker heard
         of the request, a ``ValueError`` is the client's fault, a 400; an
-        ``HTTPException`` carries its own status; anything else, a plan the
+        ``APIError`` carries its own status; anything else, a plan the
         conductor can't run included, is a 500.
         """
         try:
@@ -1330,7 +1365,7 @@ class Conductor:
                 if isinstance(exc, ValueError):
                     self._reject_request(body.request_id, scrub_paths(str(exc)), status=400)
                     return
-                if isinstance(exc, HTTPException):
+                if isinstance(exc, APIError):
                     self._reject_request(body.request_id, exc.detail, status=exc.status_code)
                     return
                 text, _ = client_error_text(
@@ -1367,7 +1402,7 @@ class Conductor:
         self, body: NewRequestConductor
     ):
         """Actually dispatch a request to workers (no admission check)."""
-        logger.debug("Conductor ingesting request %s", body.request_id)
+        request_log.debug("Conductor ingesting request %s", body.request_id)
         ingest_time = time.perf_counter()
         # A request admitted on arrival never waited.
         arrival_time = (
@@ -1484,7 +1519,8 @@ class Conductor:
         groups_run = self._router.groups_run(
             name for name, pstate in partition_states.items() if not pstate.is_done
         )
-        placement = self._router.pick(resource_configs, groups_run)
+        session = self.model.session_affinity(model_kwargs)
+        placement = self._router.pick(resource_configs, groups_run, session=session)
         worker_graph_to_workers = self._assign_worker_graphs_to_workers(placement.replicas)
 
         # Build per-connection streaming state. None for a client stream: the
@@ -1725,7 +1761,7 @@ class Conductor:
                 ),
             )
         self._drop_request(request_id)
-        logger.info("Tore down request %s; freed worker resources", request_id)
+        request_log.debug("Tore down request %s; freed worker resources", request_id)
         self._try_admit_waiting()
 
     def _handle_reads_done(self, body: ReadsDone):
@@ -1866,7 +1902,8 @@ class Conductor:
         self, request_id: str
     ):
         """Called when all partitions are done."""
-        logger.info("Request %s done", request_id)
+        request_log.debug("Request %s done", request_id)
+        self._done_since_summary += 1
         request_data = self.requests[request_id]
         request_data.conductor_finish_time = time.perf_counter()
 
@@ -2052,7 +2089,7 @@ class Conductor:
         # downstream connections get `producer_done`.
         done = pstate.worker_reported_done
         if pstate.num_output_tokens >= request_data.max_output_tokens:
-            logger.info(
+            request_log.debug(
                 "Partition %s reached max output tokens %d. Ending.",
                 partition_name, request_data.max_output_tokens,
             )
@@ -2397,6 +2434,22 @@ class Conductor:
         except Exception:
             logger.exception("Could not fail request %s", request_id)
 
+    def _maybe_log_summary(self) -> None:
+        """Log at INFO, once a summary period, what finished and queued in it
+        and what runs and waits now, when any of those is non-zero."""
+        now = time.perf_counter()
+        if self._next_summary is None or now < self._next_summary:
+            return
+        self._next_summary = now + self.SUMMARY_PERIOD_S
+        done, queued = self._done_since_summary, self._queued_since_summary
+        running, waiting = len(self.requests), len(self.waiting_queue)
+        if done or queued or running or waiting:
+            logger.info(
+                "Last %.0f s: %d requests done, %d queued for admission; %d running, %d waiting",
+                self.SUMMARY_PERIOD_S, done, queued, running, waiting,
+            )
+        self._done_since_summary = self._queued_since_summary = 0
+
     def _maybe_send_status(self) -> None:
         """Send the API server a ConductorStatus once per status interval.
         The gauges are sampled here rather than kept up to date per message."""
@@ -2454,6 +2507,8 @@ class Conductor:
         due = self._next_liveness_check
         if self._status_interval_s is not None:
             due = min(due, self._next_status)
+        if self._next_summary is not None:
+            due = min(due, self._next_summary)
         for deadlines in (
             self._draining_deadlines, self._early_reads_done_deadlines, self._early_abort_deadlines,
         ):
@@ -2469,12 +2524,13 @@ class Conductor:
         from mstar.utils.profiler import range_pop, range_push
 
         self._wait_for_workers_ready()
+        self._next_summary = time.perf_counter() + self.SUMMARY_PERIOD_S
         # the set-up heap is complete: keep gen-2 collections off it
         freeze_after_setup("Conductor")
 
         self.communicator.send(
             "api_server",
-            APIServerMessage(message_type="setup_done")
+            APIServerMessage(message_type="setup_done", body=WorkersReady(self._declaration_digests))
         )
 
         while True:
@@ -2522,6 +2578,7 @@ class Conductor:
                 self._sweep_expiry()
                 if self._status_interval_s is not None:
                     self._maybe_send_status()
+                self._maybe_log_summary()
 
             except Exception:
                 logger.exception("Conductor error in main loop")

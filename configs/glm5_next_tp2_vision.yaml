@@ -1,0 +1,40 @@
+model: "glm5_next"
+# GLM-5.3-Flash with image and video input, on 2 GPUs of 288 GB: the 306 GB fp8
+# checkpoint is ~153 GB/rank at TP2, plus the vision tower on rank 0. Tested on
+# 2x B300: parity against transformers and the image-prompt benchmark. Otherwise
+# glm5_next_tp8.yaml at TP2; its comments cover the settings. Resolve the
+# checkpoint through the HF cache (HF_HOME) or pass model_kwargs.checkpoint_path.
+max_seq_len: 2048
+max_concurrent_requests: 64
+tp_allreduce: "flashinfer"
+tp_allreduce_max_kb: 32768
+tp_async_sched: true
+model_kwargs:
+  moe_quant_kernel: "auto"
+  mtp_num_draft_tokens: 0
+  prefill_graphs: true
+  # image and video input, through the vision_encoder node below
+  vision: true
+  # The 2048-token window holds a prompt's images and videos too: resize one
+  # image, and one whole video, to at most this many tokens (the checkpoint's
+  # processors allow 8000 and 240000).
+  max_image_tokens: 1024
+  max_video_tokens: 1024
+resources:
+  kv_cache:
+    max_num_pages: 1025
+    page_size: 128
+    prefix_cache_tp: true
+  kda_state:
+    # 64 requests plus the pool's sink, ~74 MB/slot/rank at TP2
+    max_slots: 65
+    prefix_slots: 64
+node_groups:
+  # the ViT and projector, ~1.1 GB of bf16 beside rank 0's share of the LLM
+  - node_names: [vision_encoder]
+    ranks: [0]
+    graph_walks: [prefill_vision]
+  - node_names: [LLM]
+    ranks: [0, 1]
+    tp_size: 2
+    graph_walks: [prefill, prefill_vision, decode]

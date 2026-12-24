@@ -1,6 +1,6 @@
 model: "qwen3_5_9b"
 max_seq_len: 32768
-# Captured text-prefill and mixed-step ladders (see docs/serving.rst): the
+# Captured text-prefill and mixed-step ladders (see docs/mintlify/reference/config.mdx#prefill-token-buckets): the
 # powers of two to 2048, and on text prefill 1152-1792 too, so a prompt a
 # little past 1024 tokens doesn't pad to 2048 (on a mixed step every (rows,
 # tokens) pair is one more compile against Dynamo's recompile limit). The LLM's

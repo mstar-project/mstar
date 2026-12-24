@@ -4,10 +4,14 @@ resource runs on this worker's lockstep instance: only another instance's
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 from test_resource_runner import _Stub
 
+from mstar.distributed.communication import GlobalParallelConfig
 from mstar.engine.resources import StepRunner
+from mstar.model.base import WorkerGraph
 from mstar.testing_utils.worker import make_worker
 
 
@@ -83,11 +87,30 @@ class _Engine:
         self.never = list(keys)
 
 
-def _worker(worker_id, wg_nodes, publisher_nodes):
+def _worker(worker_id, wg_nodes, publisher_nodes, placements=None):
+    """``placements``: worker graph id -> (its ranks, its TP size), for the
+    deployment's parallel groups; without it the worker has none."""
     engine = _Engine(publisher_nodes)
+    deployment = {}
+    if placements is not None:
+        graphs = {
+            wg_id: WorkerGraph(
+                section=SimpleNamespace(get_nodes=lambda wg_id=wg_id: dict.fromkeys(wg_nodes[wg_id])),
+                graph_walks=set(), ranks=ranks, tp_size=tp_size,
+            )
+            for wg_id, (ranks, tp_size) in placements.items()
+        }
+        workers = [f"worker_{rank}" for rank in sorted({r for ranks, _ in placements.values() for r in ranks})]
+        deployment = {
+            "parallel_groups": GlobalParallelConfig(graphs, workers).per_worker_config[worker_id],
+            "node_names": frozenset(
+                node for wg_id, (ranks, _) in placements.items()
+                if worker_id in [f"worker_{rank}" for rank in ranks] for node in wg_nodes[wg_id]
+            ),
+        }
     worker = make_worker(
         worker_id=worker_id, all_wg_nodes=wg_nodes,
-        engine_manager=type("EM", (), {"engine": engine})(),
+        engine_manager=type("EM", (), {"engine": engine})(), **deployment,
     )
     return worker, engine
 
@@ -114,16 +137,21 @@ def test_a_request_skips_what_only_its_own_instance_declares(worker_id, wg_to_wo
     assert engine.skipped == {7: skipped}
 
 
-@pytest.mark.parametrize("worker_id, instances, never", [
-    ("worker_0", {0: [ME], 1: [ME], 2: [ME]}, ["kv", "vision_kv"]),
-    # the vision encoder has a replica per rank: a request may run it on either
-    ("worker_1", {0: [TP], 1: [TP], 2: [ME, PEER]}, ["kv"]),
-])
-def test_a_resource_with_one_instance_in_the_deployment_is_never_published(
-    worker_id, instances, never,
-):
-    worker, engine = _worker(worker_id, WG_NODES, PUBLISHERS)
-    worker._never_publish_unshared(instances)
+@pytest.mark.parametrize("worker_id, placements, never", [
+    ("worker_0", {0: ([0], 1), 1: ([0], 1), 2: ([0], 1)}, ["kv", "vision_kv"]),
+    # the vision encoder also has a replica per rank, apart from the TP pair's: a request may run it on either
+    ("worker_1", {0: ([0, 1], 2), 1: ([0, 1], 2), 2: ([0, 1], 1)}, ["kv"]),
+    # data-parallel replicas of one unit: a request runs its every walk on one of them
+    ("worker_1", {0: ([0, 1], 1), 1: ([0, 1], 1), 2: ([0, 1], 1)}, ["kv", "vision_kv"]),
+    ("worker_2", {0: ([0, 1, 2, 3], 2), 1: ([0, 1, 2, 3], 2), 2: ([0, 1, 2, 3], 2)}, ["kv", "vision_kv"]),
+    # the decode walk's LLM is placed on another rank
+    ("worker_0", {0: ([0], 1), 1: ([1], 1), 2: ([0], 1)}, ["vision_kv"]),
+], ids=["one_worker", "encoder_replicas", "dp", "dp_tp2", "pd"])
+def test_a_resource_no_other_instance_reads_is_never_published(worker_id, placements, never):
+    """A pool the engine builds without a remote transfer
+    (``resource_needs_remote_transfer``) is in no step's publish order."""
+    worker, engine = _worker(worker_id, WG_NODES, PUBLISHERS, placements)
+    worker._never_publish_unshared()
     assert engine.never == never
 
 
@@ -134,7 +162,9 @@ CFG_WORKERS = {0: ["worker_0"], 1: ["worker_1"], 2: ["worker_2"]}
 
 
 def test_a_resource_another_worker_declares_under_another_name_is_published():
-    worker, engine = _worker("worker_0", CFG_WG_NODES, CFG_PUBLISHERS)
-    worker._never_publish_unshared({wg: [w] for wg, w in CFG_WORKERS.items()})
+    worker, engine = _worker(
+        "worker_0", CFG_WG_NODES, CFG_PUBLISHERS, {wg: ([wg], 1) for wg in CFG_WG_NODES},
+    )
+    worker._never_publish_unshared()
     worker.ingest._skip_unshared_publish(7, CFG_WORKERS)
     assert engine.never == [] and engine.skipped == {}

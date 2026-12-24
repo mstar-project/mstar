@@ -47,18 +47,20 @@ from mstar.communication.tensors import (
     create_tensor_communication_manager,
 )
 from mstar.distributed.base import node_group_axis_sizes
-from mstar.engine.resources.kv.config import KVSpec, prefix_caches_by_rank
+from mstar.engine.resources.kv.config import KVSpec, prefix_caches_by_rank, step_end
 from mstar.engine.resources.kv.keys import PageItem, chain, end_key, fingerprint, page_items, variant_root
 from mstar.engine.resources.lora.config import LORA_ADAPTER_KWARG, LORA_DIGEST_KWARG
 from mstar.engine.resources.position.config import MAX_POSITION_KWARG
 from mstar.engine.resources.spec import NodeResourceSpec
-from mstar.engine.state.adapters import kv_layouts
+from mstar.engine.state.adapters import kv_layouts, sized_values, state_sizes
+from mstar.engine.state.contract import Array
 from mstar.model.base import (
     KEEP_ADAPTER,
     ClientChunk,
     Model,
     PrefixKeys,
     ProcessPromptOutput,
+    PromptTooLongError,
     Span,
     TensorAndMetadata,
     keyed_labels,
@@ -83,7 +85,7 @@ from mstar.streaming.topology import (
     client_stream_limits,
 )
 from mstar.utils import cpus, profiler
-from mstar.utils.client_errors import client_error_text
+from mstar.utils.client_errors import client_error_text, scrub_paths
 from mstar.utils.ipc_format import (
     AbortRequest,
     ClientStreamRoute,
@@ -623,6 +625,9 @@ class RequestOutputState:
     # A video_frame chunk can carry several frames, so this advances by
     # frame_count rather than chunks.
     frame_index: int = 0
+    # the prompt's token count, until the request's first text chunk carries it
+    # (its readers keep the count they last saw)
+    prompt_tokens: int | None = None
 
 
 class EncodedOutput(NamedTuple):
@@ -1001,8 +1006,8 @@ class PreprocessWorkerThread:
         # and only this worker knows which client streams the opening leaves open.
         internal = getattr(self.model, "INTERNAL_KWARGS", ())
         for name in (
-            "prefix_keys", "prefix_tail", "prefix_decode", "kv_layout", "state_layout", "keyed_spans", "prefix_root",
-            "stream_lead_items", "open_streams", MAX_POSITION_KWARG, *internal,
+            "prefix_keys", "prefix_tail", "prefix_decode", "kv_layout", "state_layout", "state_sizes", "keyed_spans",
+            "prefix_root", "stream_lead_items", "open_streams", MAX_POSITION_KWARG, *internal,
         ):
             model_kwargs.pop(name, None)
         open_streams = self._client_edges - input.ends
@@ -1031,10 +1036,13 @@ class PreprocessWorkerThread:
                 tensors.update(prompt_tensors)
             state_layout = model_kwargs.pop("state_layout", None)
             keyed_spans = model_kwargs.pop("keyed_spans", {})
+            # only a test's stub model, which writes its KV specs by hand, returns a kv_layout (test_state_lint.py)
             layouts = (
                 model_kwargs.pop("kv_layout", {}) if state_layout is None
                 else kv_layouts(self._declarations, state_layout, keyed_spans)
             )
+            if self._sized:
+                model_kwargs["state_sizes"] = state_sizes(self._sized, state_layout or {})
             num_prompt_tokens = self.model.prompt_tokens(tensors, layouts)
             rows = {
                 key: {label: layout.row() for label, layout in by_label.items()}
@@ -1048,6 +1056,8 @@ class PreprocessWorkerThread:
                 # under the base model's empty root its pages would serve base requests
                 model_kwargs["prefix_cache"] = False
             if _prefix_cache(model_kwargs):
+                if self._whole_reads:
+                    self._check_whole_steps(layouts)
                 for spec in self._variant_specs:
                     root = self._fold_variant(spec, model_kwargs, root)
                 model_kwargs.update(self._prefix_keys(
@@ -1114,7 +1124,7 @@ class PreprocessWorkerThread:
             call.held.append(HeldItems(self._store_held(input.request_id, stream_items), None))
 
         self.request_model_kwargs[input.request_id] = model_kwargs
-        self.request_output_state[input.request_id] = RequestOutputState()
+        self.request_output_state[input.request_id] = RequestOutputState(prompt_tokens=num_prompt_tokens)
         preprocess_only = getattr(self.model, "PREPROCESS_ONLY_KWARGS", ())
         conductor_kwargs = {k: v for k, v in model_kwargs.items() if k not in preprocess_only}
         msg = ConductorMessage(
@@ -1368,6 +1378,11 @@ class PreprocessWorkerThread:
         return self.model.declare_state()
 
     @cached_property
+    def _sized(self) -> list:
+        """The sized Values among `_declarations`, which most models have none of."""
+        return list(sized_values(self._declarations).values())
+
+    @cached_property
     def _item_limits(self) -> dict[str, ClientStreamLimits]:
         """The client streams with a max_items, which this thread charges as
         their items pass. Read on first use, after the conductor's
@@ -1530,6 +1545,35 @@ class PreprocessWorkerThread:
             kwargs["prefix_root"] = root
         return kwargs
 
+    def _check_whole_steps(self, layouts: dict) -> None:
+        """Refuse a keyed span that a prefix hit could end inside a step of: an ids span, or a digest span sharing its
+        step, on a walk that reads the array through a Block or Bidirectional read, which sees each step's adds as a
+        whole. The layout is the model's, so this raises ``RuntimeError``, which fails the request with a 500."""
+        for array, by_label in self._keyed_labels.items():
+            whole = self._whole_reads.get(array, {})
+            for label in by_label.keys() & layouts.get(array, {}).keys():
+                spans = layouts[array][label].spans
+                for i, span in enumerate(spans[:layouts[array][label].keyed_count()]):
+                    read = whole.get(span.walk, whole.get(None))
+                    shares = not span.opens_step or (i + 1 < len(spans) and not spans[i + 1].opens_step)
+                    if read is not None and (span.kind == "ids" or shares):
+                        what = "an ids span" if span.kind == "ids" else "a digest span that shares its step"
+                        raise RuntimeError(f"Array {array!r}.reads[{read!r}] reads walk {span.walk!r} as a whole, "
+                                           f"and span {i} of {label!r} is {what}, so a prefix hit could end inside the "
+                                           "step")
+
+    @cached_property
+    def _whole_reads(self) -> dict[str, dict[str | None, str]]:
+        """Each declared array's Block and Bidirectional reads, by the walks they name, or None for every walk. An
+        array with neither, or with no keyed label, is left out."""
+        return {
+            array.name: whole for array in self._declarations
+            if isinstance(array, Array) and array.name in self._keyed_labels and (whole := {
+                walk: key for key, read in array.reads.items() if read.mask.sees_step_whole
+                for walk in read.walks or (None,)
+            })
+        }
+
     def _page_layout(
         self, prefix_keys: PrefixKeys, layout: tuple[Span, ...],
         digests: list[bytes | None], tensors: dict, page_size: int,
@@ -1539,8 +1583,13 @@ class PreprocessWorkerThread:
         entries: dict[str, int] = {}
         total = sum(span.length for span in layout)
         pages: list[list[int]] = [[] for _ in range(-(-total // page_size))]
-        at = 0
-        for span in layout:
+        at = step_start = stop = 0
+        for i, span in enumerate(layout):
+            if i == stop:
+                stop, step_start = step_end(layout, i), at
+                step_length = sum(s.length for s in layout[i:stop])
+                # by source, a tensor that holds the whole step's ids, which each ids span reads at its offset
+                whole: dict[str, list[int]] = {}
             if span.kind not in ("ids", "digest"):
                 raise ValueError(f"a span of kind {span.kind!r}")
             if span.walk not in walks:
@@ -1550,11 +1599,16 @@ class PreprocessWorkerThread:
                 )
             touched = range(at // page_size, -(-(at + span.length) // page_size))
             if span.kind == "ids":
-                entry = entries.get(span.source, 0)
-                entries[span.source] = entry + 1
-                if entry >= len(tensors.get(span.source, ())):
-                    raise ValueError(f"ids span {entry} of {span.source!r} has no entry to key")
-                ids = tensors[span.source][entry].flatten().tolist()
+                if span.source not in whole:
+                    entry = entries.get(span.source, 0)
+                    entries[span.source] = entry + 1
+                    if entry >= len(tensors.get(span.source, ())):
+                        raise ValueError(f"ids span {entry} of {span.source!r} has no entry to key")
+                    ids = tensors[span.source][entry].flatten().tolist()
+                    if span.length < step_length == len(ids):
+                        whole[span.source] = ids
+                if span.source in whole:
+                    ids = whole[span.source][at - step_start:at - step_start + span.length]
                 if not len(ids) == span.length == span.advance:
                     raise ValueError(
                         f"an ids span of length {span.length} and advance "
@@ -1656,19 +1710,29 @@ class PreprocessWorkerThread:
         it happened.
 
         ``intake`` marks a failure while taking client input in (a request or
-        an append), where a ValueError or TypeError refuses it (a 400). Past
-        intake one is a server bug like any other error (a 500).
+        an append), where a ValueError or TypeError refuses it (a 400). A
+        `PromptTooLongError` is a refusal a model raises on purpose: its own
+        words reach the client, as a route's 400 reads them
+        (`exception_status_text`), and the log has one INFO line, since
+        nothing failed in the server. Any other ValueError may be a bug in
+        preprocessing, so it keeps its ERROR line and traceback. Past intake
+        one is a server bug like any other error (a 500).
         """
-        status = 400 if intake and isinstance(exc, (ValueError, TypeError)) else 500
-        text, _ = client_error_text(
-            exc, f"{stage} failed for request {request_id}", log=logger,
-            traceback=traceback, refusal=status < 500,
-        )
+        if intake and isinstance(exc, PromptTooLongError):
+            logger.info("%s refused request %s: %s", stage, request_id, exc)
+            status, text = 400, scrub_paths(str(exc))
+        else:
+            status = 400 if intake and isinstance(exc, (ValueError, TypeError)) else 500
+            text, _ = client_error_text(
+                exc, f"{stage} failed for request {request_id}", log=logger,
+                traceback=traceback, refusal=status < 500,
+            )
+            text = f"{stage} failed: {text}"
         chunks = [
             ResultChunk(
                 request_id=request_id,
                 modality="error",
-                data=f"{stage} failed: {text}".encode("utf-8"),
+                data=text.encode("utf-8"),
                 metadata={"status": status},
             )
             for _ in range(max(count, 1))
@@ -1837,6 +1901,8 @@ class PreprocessWorkerThread:
             if ready.modality == "video_frame":
                 ready.metadata["frame_index"] = state.frame_index
                 state.frame_index += ready.metadata["frame_count"]
+            elif ready.num_tokens and state.prompt_tokens is not None:
+                ready.prompt_tokens, state.prompt_tokens = state.prompt_tokens, None
             self.out_queue.put(ready)
             state.next_emit += 1
 

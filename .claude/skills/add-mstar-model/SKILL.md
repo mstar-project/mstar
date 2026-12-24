@@ -17,11 +17,11 @@ Check your own work against both before anything else, because both produce code
 
 **Collapsing the graph onto one node.** The tell is a single node holding the LLM *and* the decoder (or the VAE, or the codec), often named after the model itself. It works, and it throws away disaggregation: nothing in that model can be placed on a separate GPU or scheduled independently again. Fusing stages is a legitimate optimization for capture size — qwen3-omni fuses talker and code predictor deliberately — but it is a choice made after the split, with a reason, not the starting point.
 
-**Drifting to model-owned resources.** State ends up in the submodule because that is the path of least resistance. If you are writing allocation, capacity limits, cleanup or a stable buffer address under `mstar/model/`, that is invariant 1, and the answer is a declaration: state in `declare_state`, anything else in `get_node_resources`.
+**Drifting to model-owned resources.** State ends up in the submodule because that is the path of least resistance. If you are writing allocation, capacity limits, cleanup or a stable buffer address under `mstar/model/`, that is invariant 1, and the answer is a declaration in `declare_state`.
 
 ## Phase 0 — Verify the contract in the checkout, not in the docs
 
-Read `Model` in `mstar/model/base.py` and list its current abstract hooks and `declare_state`, whose types are in `mstar/engine/state/contract.py`; read `NodeSubmodule` and `ARNodeSubmodule` in `mstar/model/submodule_base.py`; read the declarations and implementations under `mstar/engine/resources/` with their focused tests. `docs/adding_models.rst` is the narrative guide and worth reading, but the checkout is authoritative — the docs were wrong about the registry's own type signature for a long time. If a direction you need requires an API that does not exist, record that and stop rather than reviving an older one.
+Read `Model` in `mstar/model/base.py` and list its current abstract hooks and `declare_state`, whose types are in `mstar/engine/state/contract.py`; read `NodeSubmodule` and `ARNodeSubmodule` in `mstar/model/submodule_base.py`; read the declarations and implementations under `mstar/engine/resources/` with their focused tests. `docs/mintlify/adding_models.mdx` is the narrative guide and worth reading, but the checkout is authoritative — the docs were wrong about the registry's own type signature for a long time. If a direction you need requires an API that does not exist, record that and stop rather than reviving an older one.
 
 Then check you can actually run the reference, before any design work:
 
@@ -51,7 +51,7 @@ Diff your `state_dict()` against the checkpoint's safetensors index by **name an
 
 - Anything you want independently schedulable or independently placeable is its own node — that is what buys disaggregation via `node_groups`.
 - Where to draw the line between two adjacent stages is a judgement call. Start from precedent in the repo, then reason about performance: what crosses the edge and how large it is, whether either side is worth placing, scaling, or scheduling independently, and how it affects capture. LTX-2.5 keeps its text encoder and text connectors in one node because Gemma's stacked hidden states are ~30× the connectors' output; splitting there would ship the large tensor between nodes to gain nothing.
-- Decide now which nodes need tensor or sequence parallelism. TP has to be designed into the linear layers from the start (`tp_enabled_nodes` in the sharding config), and retrofitting it is a rewrite of the layers. SP is declarations: a `SeqShardSpec`, its step in every `declare_step` branch, and a `scatter`/`gather` bracket around the layer stack, with attention reached through the resources (LTX-2.5 and cosmos3 with its `*_tp2_sp2.yaml` are the precedent; **Sequence and context parallelism** in `docs/adding_models.rst`).
+- Decide now which nodes need tensor or sequence parallelism. TP has to be designed into the linear layers from the start (`tp_enabled_nodes` in the sharding config), and retrofitting it is a rewrite of the layers. SP is declarations: a `SeqShard`, its step in every `declare_step` branch, and a `scatter`/`gather` bracket around the layer stack, with attention reached through the resources (LTX-2.5 and cosmos3 with its `*_tp2_sp2.yaml` are the precedent; `docs/mintlify/contributing/state-contract.mdx#sequence-parallelism`).
 - A finished artifact and an ordered stream of partial results are **different modalities** even when the bytes look alike. Add a modality only when the lifecycle differs.
 - Streaming partitions are for parts of the graph that should run asynchronously, passing data as it is produced rather than at walk boundaries. Read invariant 12 first; the coordination and finish-condition hazards are real.
 
@@ -61,7 +61,7 @@ Diff your `state_dict()` against the checkpoint's safetensors index by **name an
 
 A **resource** is state the engine must admit, plan, commit and clean up per request, and that must survive graph capture: persistent cross-step state, and anything planned over it. Everything else is a submodule.
 
-State a node keeps between steps is declared in `declare_state`, as Step 2a of `docs/adding_models.rst` shows, and its layers reach it through handles. The engine builds the resource behind each declaration, so for that state the pass below decides the declaration and checks the resource the engine builds for it. A declaration the engine can't build yet fails at load with `no layout yet` and names what's missing. The gap is in `mstar/engine/state/adapters.py`, the layer that builds resources from declarations, and sometimes in the resource itself, which the paragraphs below cover.
+State a node keeps between steps is declared in `declare_state`, as `docs/mintlify/adding_models.mdx#step-2a-declare-your-state` shows, and its layers reach it through handles. The engine builds the resource behind each declaration, so for that state the pass below decides the declaration and checks the resource the engine builds for it. A declaration the engine can't build yet fails at load with `no layout yet` and names what's missing. The gap is in `mstar/engine/state/adapters.py`, the layer that builds resources from declarations, and sometimes in the resource itself, which the paragraphs below cover. A new model package is listed in `PORTED` in `test/modular/test_state_lint.py`, which fails one that isn't. When the contract can't declare its state yet, the mask or op and its binding in `mstar/engine/state/adapters.py` land first, in their own PR.
 
 **Do an explicit resource pass before writing submodules**, one row per piece of per-request or per-step state and per attention, sampling or position operation:
 
@@ -84,7 +84,7 @@ Keep resident capacity separate from one-step batching: a pool may retain many s
 
 **Register it: [registration.md](references/registration.md) is the checklist.** `test/modular/test_model_registration.py` enforces the registry, the CLI default config and the docs row, so CI catches those three. Forgetting the CLI entry means `mstar serve <model>` exits `unknown model` no matter how correct the code is.
 
-If the model gets OpenAI routes, its adapter lands in both frontends: the Python HTTP frontend is being retired, so the Rust port (`rust/server/src/adapters/`) is part of the adapter, not a follow-up (AGENTS.md invariant 15; [registration.md](references/registration.md) §5).
+If the model gets OpenAI routes, its Rust adapter (`rust/server/src/adapters/`) lands in the same PR as its `ADAPTER_REGISTRY` entry (AGENTS.md invariant 15; [registration.md](references/registration.md) §5).
 
 Grep for callers before overriding any base-model or submodule hook — the hook surface contains refactored-out methods that nothing calls, and overriding one is a silent no-op.
 

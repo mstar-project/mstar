@@ -244,15 +244,6 @@ def test_postprocess_encodes_png():
         _make_model().postprocess(torch.zeros(1), "text")
 
 
-def test_autocast_is_off_so_numerics_follow_the_checkpoint():
-    assert _make_model().get_autocast_dtype() is None
-
-
-# ----------------------------------------------------------------------
-# OpenAI adapter
-# ----------------------------------------------------------------------
-
-
 def test_diffusion_image_adapter_maps_size_seed_and_edits(tmp_path):
     pytest.importorskip("pydantic")
     from mstar.api_server.openai import adapters
@@ -552,52 +543,35 @@ def test_eager_rounding_is_live_while_tracing_and_does_not_leak(monkeypatch, tor
     assert _make_model(compile_eager_rounding=False).compile_eager_rounding is False
 
 
-def test_the_recompile_limit_reaches_torch_compile_only_where_it_exists(monkeypatch):
-    """``torch.compile`` takes ``recompile_limit`` from 2.12. CI's 2.10 and the H200 boxes' 2.11 raised a
-    TypeError on the keyword, which took klein, Z-Image and LTX-2.5 down at load. Without a limit nothing is
-    passed; with one, it is passed where it exists and raises the process-wide limit where it doesn't."""
+def test_the_recompile_limit_holds_while_the_compiled_forward_runs_on_any_torch(monkeypatch):
+    """``torch.compile`` takes ``recompile_limit`` only from 2.12, and on CI's 2.10 and the H200 boxes' 2.11 the
+    keyword raised a TypeError that took klein, Z-Image and LTX-2.5 down at load. The limit is raised around each
+    call instead, and the process-wide limit is left as it was."""
     import torch._dynamo.config as dynamo_config
 
     from mstar.model.components.diffusion.compile_utils import compile_transformer_forward
 
-    calls = []
+    seen = []
 
-    def old_compile(fn, *, fullgraph=False, dynamic=None, backend="inductor", mode=None, options=None,
-                    disable=False):
-        calls.append({"fullgraph": fullgraph, "dynamic": dynamic})
-        return fn
+    def compile_without_the_keyword(fn, *, fullgraph=False, dynamic=None, backend="inductor", mode=None,
+                                    options=None, disable=False):
+        return lambda *args, **kwargs: seen.append(dynamo_config.recompile_limit)
 
-    monkeypatch.setattr(torch, "compile", old_compile)
+    monkeypatch.setattr(torch, "compile", compile_without_the_keyword)
     module = torch.nn.Linear(2, 2)
-    compile_transformer_forward(module)
-    assert calls[-1] == {"fullgraph": False, "dynamic": False}
-    before = dynamo_config.recompile_limit
     # torch's own patch() restores by assignment. pytest's monkeypatch restores a module entry that is not in
     # __dict__ by deleting it, which torch's config module turns into a hidden key for the rest of the session.
     with dynamo_config.patch(recompile_limit=8):
         compile_transformer_forward(module, recompile_limit=96)
-        assert dynamo_config.recompile_limit == 96
-        compile_transformer_forward(module, recompile_limit=10)
-        assert dynamo_config.recompile_limit == 96, "the process-wide limit never falls"
-    assert dynamo_config.recompile_limit == before
-
-    def new_compile(fn, *, fullgraph=False, dynamic=None, backend="inductor", mode=None, options=None,
-                    disable=False, recompile_limit=None):
-        calls.append({"recompile_limit": recompile_limit})
-        return fn
-
-    monkeypatch.setattr(torch, "compile", new_compile)
-    compile_transformer_forward(module, recompile_limit=96)
-    assert calls[-1]["recompile_limit"] == 96
-    compile_transformer_forward(module)
-    assert calls[-1]["recompile_limit"] is None
+        module.forward()
+        assert seen == [96], "past the limit a frame runs uncompiled"
+        assert dynamo_config.recompile_limit == 8, "the limit stayed raised for every other compiled frame"
 
 
 def test_the_dit_recompile_limit_holds_on_an_executor_thread_started_after_warmup(monkeypatch):
     """The worker's executor threads start after warmup and run ``apply_dynamo_config``. Before torch 2.12
     that set the process-wide limit back to ``MSTAR_RECOMPILE_LIMIT``, so a shape first served there ran
     uncompiled once the DiT held that many entries."""
-    import functools
     from concurrent.futures import ThreadPoolExecutor
 
     import torch._dynamo.config as dynamo_config
@@ -607,7 +581,6 @@ def test_the_dit_recompile_limit_holds_on_an_executor_thread_started_after_warmu
 
     compiles, real_compile = [], torch.compile
 
-    @functools.wraps(real_compile)  # keeps torch.compile's signature, which decides whether the keyword is passed
     def counting_compile(fn, **kw):
         return real_compile(fn, backend=lambda gm, _: compiles.append(1) or gm, **kw)
 

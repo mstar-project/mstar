@@ -765,6 +765,18 @@ def test_a_video_with_no_frame_size_is_refused(model, tmp_path, monkeypatch):
     assert decoded == []
 
 
+def test_a_video_the_processor_samples_no_frame_from_is_refused(model, tmp_path, monkeypatch):
+    """A header of no frames samples none, even with Qwen's floor: refused before any decode."""
+    from mstar.model.qwen3_5.video import sample_video
+
+    path = tmp_path / "clip.mp4"
+    path.write_bytes(b"")
+    decoded = _header_only_loader(monkeypatch, height=48, width=64, total=0)
+    with pytest.raises(ValueError, match="too short"):
+        sample_video(str(path), model.video_processor)
+    assert decoded == []
+
+
 def test_the_vision_node_boots_on_an_image_processor_the_video_one_disagrees_with(tmp_path):
     """Only a video needs the video processor: a checkpoint whose image
     processor normalizes otherwise than its video processor (one with no video

@@ -43,10 +43,12 @@ def _build(monkeypatch) -> Worker:
     monkeypatch.setattr(worker_mod, "_make_graph_runtime", lambda **kw: SimpleNamespace(
         set_node_metadata=lambda **metadata: None, set_inline_streams=lambda keys: None,
     ))
-    # an engine with no paged KV cache to preempt in
+    # an engine with no paged KV cache to preempt in, and nothing to publish
     monkeypatch.setattr(worker_mod.EngineManager, "build", lambda *a, **kw: SimpleNamespace(
         side_keys=(), inline_streams=InlineStreams(frozenset(), {}, {}),
-        engine=SimpleNamespace(paged_kv_caches=list, host_allowance=None, node_dtype=lambda node: None),
+        engine=SimpleNamespace(
+            paged_kv_caches=list, host_allowance=None, node_dtype=lambda node: None, publisher_nodes={},
+        ),
     ))
     monkeypatch.setattr(Worker, "_plan_step_cpus", lambda self, *a: (None, frozenset()))
     return Worker(

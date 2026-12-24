@@ -1,48 +1,39 @@
 ---
 title: "M* documentation"
-description: "Serve any-to-any multimodal models with one disaggregated inference engine."
+description: "Serve a multimodal model, connect an application, or bring a new model to M*."
+sidebarTitle: "Overview"
 ---
 
-**M\*** ("M-star") serves models built from structurally distinct components:
-vision encoders, transformer backbones, diffusion and flow heads, audio codecs,
-action generators, and world-model predictors. Their execution paths change with
-the input and the task.
+M\* is a serving system for multimodal models: speech, image and video generation, world models and robot policies. You start a server with a model and a GPU layout, and send it requests over an OpenAI-compatible API, the native `/generate` routes or the Python SDK.
 
-The core abstraction is the **graph walk**. Each model declares its computation as
-a dataflow graph of components, and each request is a walk over that graph. Logical
-graph structure is independent of physical placement: the same model runs on one
-GPU or across multiple GPUs by changing a YAML configuration.
-
-One runtime serves unified multimodal models, omni models, speech language models,
-vision-language-action policies, and world models through a **Python SDK**, an
-**OpenAI-compatible API**, and a native streaming endpoint.
+See the [supported models](/models) and their recipes, which show how to start each one and send it a request.
 
 <CardGroup cols={2}>
-  <Card title="Install M*" icon="download" href="/installation">
-    Set up your environment and install the model dependencies.
-  </Card>
-  <Card title="Run your first request" icon="bolt" href="/quickstart">
-    Start a server and generate text, images, or speech.
-  </Card>
-  <Card title="Explore the architecture" icon="diagram-project" href="/architecture">
-    Follow a request through the API server, conductor, workers, and engine.
-  </Card>
-  <Card title="Guides and reference" icon="book-open" href="/reference">
-    Find model support, serving configuration, client APIs, and contributor guides.
-  </Card>
+  <Card title="Serve your first model" icon="terminal" href="/quickstart">Start BAGEL on one NVIDIA GPU and send it a request.</Card>
+  <Card title="Find a model" icon="table" href="/models">What each model takes in and returns, and how many GPUs its default config uses.</Card>
+  <Card title="Connect an application" icon="plug" href="/clients">Send requests and stream outputs from Python, curl or an OpenAI client.</Card>
+  <Card title="Port a model" icon="code" href="/adding_models">Add a new model to M\* and check its outputs against the reference.</Card>
 </CardGroup>
 
-## From request to result
+## Send a request {#use-a-running-server}
 
-```mermaid
-flowchart LR
-    Client[HTTP / SDK] --> API[API server]
-    API --> Conductor[Conductor]
-    Conductor --> Workers[GPU workers]
-    Workers --> Results[Streamed results]
-    Results --> Client
+This needs the BAGEL server from the [quickstart](/quickstart), running on port 8000:
+
+```python
+from mstar import MStarClient
+
+client = MStarClient("http://127.0.0.1:8000")
+print(client.chat("Name one planet.").text)
 ```
 
-The conductor coordinates graph walks across workers. Each worker runs ready
-components through an engine that handles batching, resource management, and
-accelerator graph capture. Learn more in the [architecture guide](/architecture).
+The same server also [generates images](https://github.com/mstar-project/mstar/blob/main/examples/sdk_image.py).
+
+## When to use M\* {#from-request-to-result}
+
+M\* is built for models made of several networks, such as an encoder, a language model and an audio or image decoder. Each network runs as its own node with its own GPUs and batch, and nodes stream outputs to each other, so a speech model returns audio while it is still generating text.
+
+M\* also serves LLMs such as Qwen3.5. vLLM and SGLang support more text-only models and more of the OpenAI API, including tool calling. [When to use M\*](/why-mstar) describes the design and the limits.
+
+To change where a deployment runs, see [Configure a deployment](/serving). For slow startup, see [Server startup](/cold-start), and for metrics, [Monitor a deployment](/metrics). If something in these docs is wrong or doesn't work on your setup, tell us on [Discord](https://discord.gg/9J2NgcHGPq) or open an [issue](https://github.com/mstar-project/mstar/issues).
+
+M\* is young, parts of it are still missing, and it changes fast. We want to build it with people who love it as much as we do. A good place to start is a model you want to serve, which [Port a model](/adding_models) walks through, and [CONTRIBUTING.md](https://github.com/mstar-project/mstar/blob/main/CONTRIBUTING.md) covers how to send a PR.

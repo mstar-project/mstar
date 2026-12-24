@@ -410,6 +410,17 @@ def test_padding_rows_read_the_trash_row_and_leave_it_alone():
     assert int(live["pool"]._resident_table.view[TRASH_SLOT, 0]) == SINK_SLOT
 
 
+def test_a_resident_step_reads_its_rows_state_not_their_start():
+    """A replay leaves `has_state` as the capture marked it, every row without state, so `gather` would read starts."""
+    live, ref, planner = _setup({1: 3})
+    del ref
+    pool = live["pool"]
+    pool.block("state", 0)[pool._slots[1]["main"].index] = torch.tensor([7.0, 7.0])
+    for t in range(3):
+        _captured_step(live, planner, [1], slot=t % 2, bs=2)
+        assert pool.gather("state", 0)[0].tolist() == [7.0, 7.0], "the row would read its start"
+
+
 def test_a_mixed_step_leaves_the_next_decode_step_a_ready_row():
     live, ref, planner = _setup({1: 3})
     for t in range(3):
@@ -790,7 +801,7 @@ def test_the_graph_built_page_arrays_match_the_host_lengths_and_the_block_table(
     for slot, n in lens.items():
         host_len[slot] = n
     tables = SimpleNamespace(host_len=host_len, page_size=page, key="kv", _qo_indptr={})
-    streams = {"kv": SimpleNamespace(reads=not appends)}
+    streams = {"kv": SimpleNamespace(reads=not appends, span=1)}
     plan = SimpleNamespace(slots=torch.tensor(order).numpy(), writes=SimpleNamespace(streams=streams), repeats=1)
     want = KVResidentTables.decode_indptrs(tables, plan, bs)
     assert attn._paged_kv_indptr_buf.tolist() == want.paged_kv_indptr.tolist()
@@ -808,7 +819,7 @@ def test_a_step_that_repeats_plans_its_schedule_for_its_last_replay(reads):
     from mstar.engine.resources.kv.resident import KVResidentTables
 
     tables = SimpleNamespace(host_len=torch.tensor([0, 15, 3]).numpy(), page_size=16, key="kv", _qo_indptr={})
-    streams = {"kv": SimpleNamespace(reads=reads)}
+    streams = {"kv": SimpleNamespace(reads=reads, span=1)}
     plan = SimpleNamespace(slots=torch.tensor([1, 2]).numpy(), writes=SimpleNamespace(streams=streams), repeats=4)
 
     got = KVResidentTables.decode_indptrs(tables, plan, 3)
@@ -1855,7 +1866,7 @@ def _fmha_manager(pool: str, wrapper):
     from mstar.engine.resources.attn.flashinfer import FlashInferManager
 
     manager = FlashInferManager.__new__(FlashInferManager)
-    manager._kv_cache_name = pool
+    manager._kv_cache_name, manager._hide_last = pool, 0
     manager._cg_plan_states = {CGSlotKey(bucket=BucketKey(WALK, 2, 2), slot=0, label="main"): wrapper}
     return manager
 
@@ -2128,7 +2139,7 @@ def test_flashinfer_refuses_a_sliding_window():
     from mstar.engine.resources.attn.flashinfer import FlashInferManager
 
     manager = FlashInferManager.__new__(FlashInferManager)
-    manager._window_left = 5
+    manager._window_left, manager._hide_last, manager._verify_span, manager._verify_fa3 = 5, 0, 1, False
     assert "sliding window" in manager.resident_refusal()
     manager._window_left = -1
     assert manager.resident_refusal() is None
@@ -2143,6 +2154,15 @@ def test_a_resident_walk_can_not_declare_forks_or_a_sink(field, value):
     kv = KVStep(segments=tuple(segments), **{field: value})
     with pytest.raises(ValueError, match=field):
         planner.capture_step(BucketKey(WALK, 1, 1), 0, SubmoduleStep(steps={"kv": kv}, segments=segments))
+
+
+def test_a_resident_walk_can_not_declare_an_eager_add():
+    """Calls outside the graph address the pool by its last host plan, which on a resident walk is another step's."""
+    _, _, planner = _setup({})
+    segments = [Segment(1, "main", 1)]
+    step = SubmoduleStep(steps={}, segments=segments, state={"caches": SimpleNamespace(eager_add=True)})
+    with pytest.raises(ValueError, match="the step sets eager_add on caches, whose calls outside the graph"):
+        planner.capture_step(BucketKey(WALK, 1, 1), 0, step)
 
 
 def test_a_resident_walk_is_one_token_a_row_in_one_stream():

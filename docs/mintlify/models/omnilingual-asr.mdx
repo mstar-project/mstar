@@ -1,0 +1,84 @@
+---
+title: "Omnilingual ASR"
+description: "Transcribe speech in more than 1,600 languages without a language hint."
+---
+
+import { RecipeSummary } from "/snippets/recipe-summary.jsx";
+import { DeployCommand } from "/snippets/deploy-command.jsx";
+import { modelCards } from "/snippets/model-cards-data.jsx";
+import { ModelGraphFigure } from "/snippets/fig-model-graph.jsx";
+
+<RecipeSummary models={modelCards} page="/models/omnilingual-asr" />
+
+Use Omnilingual CTC when you need transcriptions across more than 1,600 languages without a language hint. Pick a 300M, 1B, 3B or 7B checkpoint for the same API.
+
+<ModelGraphFigure
+  nodes={[
+    { name: "encoder", role: "enc", walks: [{ name: "transcribe", out: "text" }] },
+  ]}
+/>
+
+## Deploy {#serve}
+
+The default loads v2 weights from Meta’s CDN. Start with the smallest key for a smoke test.
+
+<a id="run-omnilingual-asr-ctc-300m"></a>
+<a id="run-omnilingual-asr-ctc-1b"></a>
+<a id="run-omnilingual-asr-ctc-3b"></a>
+<a id="run-omnilingual-asr-ctc-7b"></a>
+<a id="configs"></a>
+
+<DeployCommand extra="audio" request="transcribe" checkpoints={[
+  {"key": "omnilingual_asr_ctc_300m", "label": "omniASR-CTC-300M-v2", "anchor": "run-omnilingual-asr-ctc-300m", "weights": "https://github.com/facebookresearch/omnilingual-asr",
+   "configs": [{"file": "omnilingual_asr_ctc_300m.yaml", "gpus": 1, "name": "Default"}]},
+  {"key": "omnilingual_asr_ctc_1b", "label": "omniASR-CTC-1B-v2", "anchor": "run-omnilingual-asr-ctc-1b", "weights": "https://github.com/facebookresearch/omnilingual-asr",
+   "configs": [{"file": "omnilingual_asr_ctc_1b.yaml", "gpus": 1, "name": "Default"}]},
+  {"key": "omnilingual_asr_ctc_3b", "label": "omniASR-CTC-3B-v2", "anchor": "run-omnilingual-asr-ctc-3b", "weights": "https://github.com/facebookresearch/omnilingual-asr",
+   "configs": [{"file": "omnilingual_asr_ctc_3b.yaml", "gpus": 1, "name": "Default"}]},
+  {"key": "omnilingual_asr_ctc_7b", "label": "omniASR-CTC-7B-v2", "anchor": "run-omnilingual-asr-ctc-7b", "weights": "https://github.com/facebookresearch/omnilingual-asr",
+   "configs": [{"file": "omnilingual_asr_ctc_7b.yaml", "gpus": 1, "name": "Default"}]}
+]} />
+
+## Send a request {#request}
+
+### Transcribe without a language code {#transcribe}
+
+Provide a recording as `speech.wav`. These CTC checkpoints do not need a language hint. The SDK example sends the clip as one `/generate` request without windowing, so a clip over 40 seconds is refused. The curl example uses the [transcription endpoint](/clients#transcription), which cuts a long file into windows.
+
+**Python SDK**
+
+```python
+from mstar import MStarClient
+
+client = MStarClient("http://localhost:8000")
+print(client.transcribe("speech.wav"))
+```
+
+**curl**
+
+```bash
+curl -fsS http://localhost:8000/v1/audio/transcriptions \
+  -F file=@speech.wav -F response_format=text
+```
+
+## Settings and defaults {#options}
+
+Deployment `model_kwargs`:
+
+| Knob | Default | Effect |
+|---|---|---|
+| `weights_version` | `v2` | `v1` loads the `facebook/omniASR-CTC-*` Hub checkpoints. |
+| `checkpoint_path`, `tokenizer_path` | download | Local files instead. |
+| `dtype` | `bfloat16` | The reference's inference dtype. `float32` also turns off TF32 for the node's matmuls. |
+| `max_batch_size` | 16 | Requests in one step. |
+| `max_batch_seconds` | 320 | Padded audio per forward (rows times the longest clip). A step past it is split. |
+
+Request field: `window_seconds` (5 to 40). It sets both the whole-clip length and the window length for that request.
+
+## Limits {#limits}
+
+- `/v1/audio/transcriptions` transcribes a clip of up to 20 s whole and cuts a longer one into the fewest windows of at most 16 s, each ending at a quiet moment. The model hears at most 40 s, and `/generate` refuses a longer clip with a 400.
+- `language`, `prompt` and `temperature` have no effect, since decoding is a per-frame argmax.
+- No timestamps and no language detection. `srt` and `vtt` get one cue per window, `verbose_json` one segment per window, and its `language` is the request's `language` as given, or null.
+- `/v1/realtime` is not supported.
+- In bf16, a request batched with others can differ from the same request run alone where two characters nearly tie. `max_batch_size: 1` or `dtype: float32` give batch-invariant transcripts.

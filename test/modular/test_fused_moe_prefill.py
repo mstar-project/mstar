@@ -69,6 +69,55 @@ def test_matches_the_shared_runner(tokens, limit, hidden):
 
 
 @gpu
+@pytest.mark.parametrize("rows, width", [(1, 1152), (300, 384)])
+def test_softcapped_swiglu_matches_its_formula(rows, width):
+    """``cap(gate, 4) * sigmoid(gate) * cap(up, 25)``, ``cap(x, c) = c * tanh(x / c)``, on inputs past both caps."""
+    from mstar.utils.fused_moe.kernels import act_and_mul_triton
+
+    torch.manual_seed(0)
+    h1 = (torch.randn(rows, 2 * width, device="cuda") * 40).to(torch.bfloat16)
+    h2 = torch.empty(rows, width, device="cuda", dtype=torch.bfloat16)
+    act_and_mul_triton(h1, h2, activation="silu", softcaps=(4.0, 25.0))
+    g, u = h1.float().chunk(2, dim=1)
+    want = 4 * torch.tanh(g / 4) * torch.sigmoid(g) * 25 * torch.tanh(u / 25)
+    torch.testing.assert_close(h2.float(), want.to(torch.bfloat16).float(), rtol=1e-2, atol=1e-2)
+
+
+@gpu
+@pytest.mark.parametrize("tokens", [1, 4])
+def test_softcapped_experts_run_per_pair_at_decode_as_their_formula(tokens, monkeypatch):
+    """At decode sizes ``fused_experts`` with softcaps runs the per-pair GEMVs (``decode.routed_experts``), whose
+    activation is the softcapped SwiGLU: each token's output is its experts' ``topk_w * act @ down.T``, ``act =
+    cap(g, 4) * sigmoid(g) * cap(u, 25)`` of ``x @ gate_up.T``, on inputs past both caps. With per-pair tiles that
+    fit Inkling 2's experts: no table has an entry for them yet, and the built-in bf16 tiles' K step of 1024 does
+    not divide its hidden 2304, so a GPU without one runs them grouped."""
+    from mstar.utils.fused_moe import decode
+    from mstar.utils.fused_moe.runner import fused_experts, runs_per_pair
+
+    torch.manual_seed(0)
+    # Inkling 2's experts
+    E, H, inter, top_k = 128, 2304, 1152, 8
+    x = (torch.randn(tokens, H, device="cuda") * 2).to(torch.bfloat16)
+    w1 = (torch.randn(E, 2 * inter, H, device="cuda") * 0.2).to(torch.bfloat16)
+    w2 = (torch.randn(E, H, inter, device="cuda") * 0.02).to(torch.bfloat16)
+    ids = torch.stack([torch.randperm(E, device="cuda")[:top_k] for _ in range(tokens)]).int()
+    weights = torch.rand(tokens, top_k, device="cuda")
+    fitting = decode._Tuning(pair_max_tokens=7, gate_up=((None, dict(bj=4, bk=256, warps=4)),),
+                             down=((None, dict(bn=32, bc=128, warps=8)),))
+    monkeypatch.setattr(decode, "routed_tuning", lambda *_: fitting)
+    assert runs_per_pair(x, w1, top_k)
+    got = fused_experts(x, w1, w2, weights, ids, softcaps=(4.0, 25.0))
+    want = torch.zeros(tokens, H, device="cuda")
+    for t in range(tokens):
+        for k in range(top_k):
+            e = int(ids[t, k])
+            g, u = (x[t].float() @ w1[e].float().T).chunk(2)
+            act = 4 * torch.tanh(g / 4) * torch.sigmoid(g) * 25 * torch.tanh(u / 25)
+            want[t] += weights[t, k] * (act @ w2[e].float().T)
+    torch.testing.assert_close(got.float(), want, rtol=2e-2, atol=2e-2)
+
+
+@gpu
 @pytest.mark.parametrize("rows, width", [(1, 4096), (300, 4096), (2401, 256), (77, 384)])
 @pytest.mark.parametrize("limit", [10.0, None])
 def test_glue_kernels_match_the_shared_ones(rows, width, limit):

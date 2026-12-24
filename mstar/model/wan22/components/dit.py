@@ -14,7 +14,7 @@ Numerics contract (bf16 weights with fp32 islands):
 
   * fp32 islands, matching the reference's ``_keep_in_fp32_modules``: the
     time embedder's two Linears, every ``scale_shift_table``, and each block's
-    ``norm2`` affine. ``cast_serving_dtypes()`` pins them; the rest is bf16.
+    ``norm2`` affine (``FP32_ISLANDS``); the rest is bf16.
   * The fp32 -> bf16 boundaries are the reference's ``type_as`` calls, and they
     must stay where they are: the timestep embedding and modulation run fp32
     and cast back per block, RoPE is applied fp32, the self-attention and FFN
@@ -47,6 +47,7 @@ from mstar.model.components.diffusion.ffn import gelu_tanh_ffn
 from mstar.model.components.diffusion.modulation import ada_layer_norm
 from mstar.model.components.diffusion.qk_norm_rope import rms_norm_rope
 from mstar.model.components.mlp import MLP
+from mstar.model.components.quant_linear import QuantizableLinears
 from mstar.model.wan22.config import DIT_TOKENS, Wan22Config
 
 # 3D RoPE base frequency (reference WanRotaryPosEmbed default `theta`).
@@ -290,10 +291,31 @@ def _token_runs(shard, timestep: torch.Tensor, per_frame: int) -> torch.Tensor:
     return timestep.repeat_interleave(per_frame // run, dim=1).narrow(1, r.start // run, r.count // run)
 
 
+# The checkpoint's ``_keep_in_fp32_modules``, as fp32 globs on the DiT's names:
+# the time embedder, every scale_shift_table, and each block's norm2 affine.
+FP32_ISLANDS = (
+    "condition_embedder.time_embedder",
+    "scale_shift_table",
+    "blocks.*.norm2",
+    "blocks.*.scale_shift_table",
+)
+
+QUANTIZABLE_LINEARS = QuantizableLinears(
+    candidates=(
+        "blocks.*.self_attn.*_proj", "blocks.*.cross_attn.*_proj", "blocks.*.ffn.linear_in", "blocks.*.ffn.linear_out",
+    ),
+    keep_bf16=(
+        "condition_embedder.time_embedder.linear_*", "condition_embedder.time_proj",
+        "condition_embedder.text_embedder.linear_*", "proj_out",
+    ),
+    formats=frozenset({"fp8_block"}),
+)
+
+
 class Wan22DiT(nn.Module):
     """The dense 5B TI2V video DiT: Conv3d patchify -> 30 blocks -> adaLN
     output head + unpatchify. Built on the meta device and materialized by
-    ``weight_loader.build_wan22_dit`` (meta -> ``cast_serving_dtypes`` ->
+    ``weight_loader.build_wan22_dit`` (meta -> the node's precision policy ->
     ``to_empty(device)`` -> checkpoint load).
 
     Under sequence parallelism the node's sequence shard (``forward``'s
@@ -333,19 +355,6 @@ class Wan22DiT(nn.Module):
         """Bulk compute dtype (the non-island weights); callers cast inputs
         to this, mirroring diffusers ``ModelMixin.dtype``."""
         return self.patch_embedding.weight.dtype
-
-    def cast_serving_dtypes(self) -> "Wan22DiT":
-        """bf16 everywhere except the fp32 islands (the checkpoint's
-        ``_keep_in_fp32_modules``: time_embedder, scale_shift_tables, block
-        norm2 affines). Called on the meta module BEFORE ``to_empty`` so
-        storage is allocated directly in the serving dtypes."""
-        self.to(torch.bfloat16)
-        self.condition_embedder.time_embedder.to(torch.float32)
-        self.scale_shift_table.data = self.scale_shift_table.data.to(torch.float32)
-        for block in self.blocks:
-            block.norm2.to(torch.float32)
-            block.scale_shift_table.data = block.scale_shift_table.data.to(torch.float32)
-        return self
 
     def forward(
         self,

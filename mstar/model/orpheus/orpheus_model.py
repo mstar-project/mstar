@@ -29,24 +29,26 @@ from transformers import AutoTokenizer
 
 from mstar.communication.tensors import NameToTensorList
 from mstar.conductor.request_info import FINAL_PREFILL, PartitionDefinition
-from mstar.engine.resources import (
-    AttentionConfig,
-    AttentionSpec,
-    KVSpec,
-    NodeResourceSpec,
-    PagedKVConfig,
-    PositionConfig,
-    PositionSpec,
-    ResourceReqConfig,
-    SamplerSpec,
-    SamplingReqConfig,
+from mstar.engine.precision import NodePrecision, materialize
+from mstar.engine.state import (
+    Array,
+    Attend,
+    Causal,
+    KVEntry,
+    Layout,
+    Positions,
+    Read,
+    Rope,
+    Sampler,
+    SampleSettings,
+    Span,
 )
-from mstar.engine.resources.lora import LoraSpec
 from mstar.graph.base import GraphEdge, GraphNode, GraphSection, Loop, TensorPointerInfo
 from mstar.graph.special_destinations import EMIT_TO_CLIENT, EMPTY_DESTINATION
-from mstar.model.base import KVLabel, LabelLayout, Model, PrefixKeys, ProcessPromptOutput, Span, WalkStep
+from mstar.model.base import KVLabel, Model, PrefixKeys, ProcessPromptOutput, WalkStep
+from mstar.model.components.lora.modules import PER_SEGMENT, LoraRoot
 from mstar.model.keys import MIXED
-from mstar.model.orpheus.config import ATTN, KV_CACHE, ROPE, SAMPLER, OrpheusModelConfig
+from mstar.model.orpheus.config import ATTN, KV_CACHE, SAMPLER, OrpheusModelConfig
 from mstar.model.rebuild import RebuildPolicy
 from mstar.model.submodule_base import ChunkingPolicy, NodeSubmodule
 from mstar.model.utils import load_generation_defaults
@@ -315,10 +317,10 @@ class OrpheusModel(Model):
         all_input_ids = torch.cat([start_token, prompt_tokens.input_ids[0], end_tokens])
 
         length = all_input_ids.numel()
-        layout = LabelLayout(
+        layout = Layout(
             spans=(Span("ids", "prefill", length, length, "text_inputs"),), growth=(("decode_loop", 1),),
         )
-        return ProcessPromptOutput({"text_inputs": [all_input_ids]}, {"kv_layout": {KV_CACHE: {"main": layout}}})
+        return ProcessPromptOutput({"text_inputs": [all_input_ids]}, {"state_layout": {KV_CACHE: {"main": layout}}})
 
     # -------------------------------------------------------------------
     # Model ABC: resources
@@ -337,73 +339,42 @@ class OrpheusModel(Model):
             self.model_path_hf, cache_dir=self.cache_dir, allow_patterns=LLM_FILES,
         )
 
-    def _lora_spec(self) -> LoraSpec:
+    def lora_roots(self) -> tuple[LoraRoot, ...]:
         """Per-request adapters on the LLM (opt-in): every linear of the Llama stack, the
         LM head (one row per request: the last token's) and the token embedding, placed as
         the weight loader places the checkpoint's own tensors. Adapters saved on the bare
         ``LlamaModel`` (``layers.*``) are read under ``model.``."""
-        from mstar.model.components.lora.modules import PER_SEGMENT, module_lora_spec
         from mstar.model.orpheus.components.language_model import OrpheusForCausalLM
-        return module_lora_spec(
-            lambda group: OrpheusForCausalLM(self.config, comm_group=group),
-            nodes={"LLM"}, root_path="model",
-            adapter_roots=[("", "model.")],
-            rows={"lm_head": PER_SEGMENT},
-            embeddings=True,
-        )
+        return (LoraRoot(
+            node="LLM", build=lambda group: OrpheusForCausalLM(self.config, comm_group=group),
+            adapter_roots=[("", "model.")], rows={"lm_head": PER_SEGMENT}, embeddings=True,
+        ),)
 
-    def get_node_resources(self) -> list[NodeResourceSpec]:
-        kv_config = PagedKVConfig(
-            num_layers=self.config.num_hidden_layers,
-            num_kv_heads=self.config.num_key_value_heads,
-            head_dim=self.config.head_dim,
-            max_seq_len=self.config.max_position_embeddings,
-            num_qo_heads=self.config.num_attention_heads,
-        )
+    def declare_state(self) -> list[Array | Sampler]:
+        c, scaling = self.config, self.config.rope_scaling
         return [
-            KVSpec(
-                resource_key=KV_CACHE,
-                nodes={"LLM"},
-                config=kv_config
+            Array(
+                KV_CACHE, nodes={"LLM"}, layers=frozenset(range(c.num_hidden_layers)),
+                entry=KVEntry(heads=c.num_key_value_heads, head_dim=c.head_dim), max_len=c.max_position_embeddings,
+                positions=Positions(rope=Rope(
+                    theta=c.rope_theta, scale=scaling["factor"], low_freq_factor=scaling["low_freq_factor"],
+                    high_freq_factor=scaling["high_freq_factor"],
+                    old_context_len=scaling["original_max_position_embeddings"],
+                )),
+                reads={ATTN: Read(mask=Causal(), op=Attend(q_heads=c.num_attention_heads))},
             ),
-            AttentionSpec(
-                resource_key=ATTN,
-                nodes={"LLM"},
-                config=AttentionConfig(
-                    kv_cache=KV_CACHE,
-                ),
-            ),
-            SamplerSpec(
-                resource_key=SAMPLER,
-                nodes={"LLM"},
-                vocab_size=self.config.vocab_size,
-                enable_repetition_penalty=True,
-                # on only when the recipe sets min_p (the checkpoint's file can't: it is read
-                # switch_only); otherwise a request min_p > 0 is refused
-                enable_min_p=self.config.min_p > 0,
-            ),
-            PositionSpec(
-                resource_key=ROPE,
-                nodes={"LLM"},
-                config=PositionConfig(
-                    kv_cache=KV_CACHE,
-                    rope_theta=self.config.rope_theta,
-                    rope_scale=self.config.rope_scaling["factor"],
-                    low_freq_factor=self.config.rope_scaling["low_freq_factor"],
-                    high_freq_factor=self.config.rope_scaling["high_freq_factor"],
-                    old_context_len=self.config.rope_scaling["original_max_position_embeddings"],
-                )
-            ),
-            self._lora_spec(),
+            # min_p on only when the recipe sets it (the checkpoint's file can't: it is read
+            # switch_only); otherwise a request min_p > 0 is refused
+            Sampler(SAMPLER, nodes={"LLM"}, vocab_size=c.vocab_size, penalty=True, min_p=c.min_p > 0),
         ]
 
     def get_request_resource_configs(
         self, input_modalities: list[str], output_modalities: list[str], model_kwargs: dict,
-    ) -> dict[str, ResourceReqConfig]:
+    ) -> dict[str, SampleSettings]:
         del input_modalities, output_modalities
         model_kwargs = model_kwargs or {}
         return {
-            SAMPLER: SamplingReqConfig(
+            SAMPLER: SampleSettings(
                 **{
                     k: model_kwargs.get(k, getattr(self.config, k))
                     for k in SAMPLING_KEYS
@@ -440,34 +411,36 @@ class OrpheusModel(Model):
     # Model ABC: submodule loading
     # -------------------------------------------------------------------
 
+    def get_node_precision(self, node_name: str) -> NodePrecision:
+        if node_name == "LLM":
+            return NodePrecision(torch.bfloat16, autocast=False)
+        if node_name == "snac_decoder":
+            # fp32 as the reference decoder
+            return NodePrecision(torch.float32, autocast=False)
+        raise ValueError(f"Unknown Orpheus node {node_name!r}")
+
     def get_submodule(
         self, node_name: str, device: str = "cpu", tp_group=None,
-        autocast_dtype: torch.dtype | None = None,
+        precision: NodePrecision = NodePrecision(None),
     ) -> NodeSubmodule | None:
         if node_name in self._submodule_cache:
             return self._submodule_cache[node_name]
-        submodule = self._create_submodule(
-            node_name, device, tp_group=tp_group, autocast_dtype=autocast_dtype,
-        )
+        submodule = self._create_submodule(node_name, device, precision, tp_group=tp_group)
         logger.info("Successfully loaded Orpheus submodule for %s", node_name)
         self._submodule_cache[node_name] = submodule
         return submodule
 
     def _create_submodule(
-        self, node_name: str, device: str, tp_group=None,
-        autocast_dtype: torch.dtype | None = None,
+        self, node_name: str, device: str, precision: NodePrecision, tp_group=None,
     ) -> NodeSubmodule | None:
         if node_name == "LLM":
-            return self._create_llm_submodule(
-                device, tp_group=tp_group, autocast_dtype=autocast_dtype,
-            )
+            return self._create_llm_submodule(device, precision, tp_group=tp_group)
         elif node_name == "snac_decoder":
             return self._create_snac_submodule(device)
         return None
 
     def _create_llm_submodule(
-        self, device: str, tp_group=None,
-        autocast_dtype: torch.dtype | None = None,
+        self, device: str, precision: NodePrecision, tp_group=None,
     ) -> NodeSubmodule:
         from mstar.model.loader import load_weights
         from mstar.model.orpheus.components.language_model import OrpheusForCausalLM
@@ -481,11 +454,7 @@ class OrpheusModel(Model):
 
         with torch.device("meta"):
             language_model = OrpheusForCausalLM(self.config, comm_group=tp_group)
-        # Cast on meta (no allocation) so to_empty allocates directly in the
-        # target dtype instead of fp32-then-downcast.
-        if autocast_dtype is not None:
-            language_model = language_model.to(autocast_dtype)
-        language_model.to_empty(device=device)
+        language_model = materialize(language_model, precision, device, at="model")
 
         load_weights(language_model, local_dir, device=device)
         language_model.eval()

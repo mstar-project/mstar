@@ -484,7 +484,8 @@ class Rebuilds:
             return []
         name = self._policies[node].sample_output
         ctx = node_batch.step_context
-        if host_rows is not None:
+        # a sample a span cuts (`HostRows.spanned`) is read per request, cut
+        if host_rows is not None and name not in host_rows.spanned:
             tokens = host_rows.buffers.get(name)
             if not torch.is_tensor(tokens) or tokens.dim() == 0:
                 return []

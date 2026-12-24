@@ -13,6 +13,7 @@ import torch
 from mstar.communication.tensors import NameToTensorList
 from mstar.conductor.request_info import CurrentForwardPassInfo
 from mstar.engine.resources import Resource, ResourceStep, SlotLease, SubmoduleStep
+from mstar.engine.verify_cut import VERIFY_ACCEPTED, VERIFY_STOPPED, VERIFY_TOKENS
 from mstar.utils.knobs import device_loopback_enabled  # noqa: F401  (re-export)
 
 # What ``check_stop`` returns, besides loop names, for a stop no loop can carry:
@@ -27,18 +28,30 @@ class HostRows(NamedTuple):
 
     Row i of every buffer belongs to ``request_ids[i]``, the order the forward
     ran the requests in; a padded replay leaves extra rows past the real ones.
+
+    A buffer named like a spanned output (``NodeSubmodule.spanned_outputs``)
+    is cut to each row's span in the per-request rows the stop check also
+    gets, and one batched buffer can't hold rows of several widths, so
+    ``spanned`` names it and ``get`` hides it: a batched reader takes those
+    rows per request instead, cut.
     """
 
     request_ids: tuple
     buffers: dict[str, torch.Tensor]
+    spanned: frozenset[str] = frozenset()
+
+    def get(self, name: str) -> torch.Tensor | None:
+        """Buffer ``name``; None when the step staged none, or a span cuts
+        its rows."""
+        return None if name in self.spanned else self.buffers.get(name)
 
     def first_values(self, name: str, request_ids: Sequence[str]):
         """``(rid, value)`` for each of ``request_ids`` that has a row, where
         ``value`` is the first element of its row of buffer ``name``, off one
-        ``tolist``; None when the step staged no such buffer. A request with
+        ``tolist``; None when ``get`` gives no such buffer. A request with
         no row is skipped, as the per-request stop path skips a request with
         no output."""
-        buffer = self.buffers.get(name)
+        buffer = self.get(name)
         if not torch.is_tensor(buffer) or buffer.dim() == 0:
             return None
         # padded rows past the real ones fall off the zip
@@ -51,7 +64,8 @@ class TokenStop:
     """When an AR submodule's sampled token ends its decode loop: on a stop
     id, unless the request's sampler config sets ``ignore_eos``. The token
     budget is the loop's cap (``Model.get_loop_caps``), which the runtime
-    enforces.
+    enforces, except on a ``verify_walk``, whose rows emit several tokens a
+    step and whose budget the token cut enforces.
 
     Declared as ``ARNodeSubmodule.token_stop``; ``check_stop`` and
     ``check_stop_batched`` follow from it.
@@ -81,11 +95,20 @@ class TokenStop:
     # check_stop (``ARNodeSubmodule.get_stop_policies``); the prompt walks keep
     # check_stop, which can end the partition
     runtime_check: bool = False
+    # the walk whose rows verify drafts: each emits a run of tokens, which the
+    # engine's token cut (`mstar.engine.verify_cut`) ends at a stop id and at the
+    # budget, in tokens. Its forward hands over each row's block under
+    # ``buffer`` and as the stop check's ``VERIFY_TOKENS``, with
+    # ``VERIFY_ACCEPTED``; the stop check reads the cut's ``VERIFY_STOPPED``
+    verify_walk: str | None = None
 
     def __post_init__(self):
         if self.withhold and self.runtime_check:
             # the runtime's check never calls check_stop, which is what withholds
             raise ValueError("a TokenStop that withholds outputs needs check_stop: drop runtime_check")
+        if self.verify_walk is not None and (self.runtime_check or self.withhold):
+            # the runtime's check and a withheld frame read one token a row
+            raise ValueError("a TokenStop with a verify_walk stops on the token cut: drop runtime_check and withhold")
 
     def stops_on(self, graph_walk: str) -> bool:
         """Whether a row of ``graph_walk`` can stop the loop."""
@@ -173,6 +196,10 @@ class InputMetadata(NamedTuple):
     # input_name -> where that streamed input's chunk sits in its stream
     stream_chunks: Mapping[str, StreamChunkInfo] = MappingProxyType({})
     dynamic_loop_iter_counts: Mapping[str, int] = MappingProxyType({})
+    # A row the engine cuts from a longer input, a chunk (`ChunkRange`) or a prompt past its cached prefix: where it
+    # starts, the cached prefix included, and whether it ends the input. A row that runs whole starts at 0 and ends it.
+    chunk_start: int = 0
+    is_final_chunk: bool = True
 
     # TODO: fold in prepare_inputs' is_final_stream_chunk kwarg once the Chatterbox work settles.
     # TODO: move step_metadata and dynamic_loop_iter_counts here off CurrentForwardPassInfo (move, don't copy).
@@ -255,6 +282,24 @@ class StopPolicy:
         return (limits.max_iters is not None and count + 1 >= limits.max_iters) or (
             self.reads_token and not limits.ignore_eos and token in self.eos_tokens
         )
+
+
+def _clone_stop_buffer(value, clones: dict[int, torch.Tensor]):
+    """``value`` with each tensor cloned once, by identity, into ``clones``."""
+    # A module function: nested in its caller it would close over itself, and that cycle keeps the clones alive
+    # until a collection.
+    if isinstance(value, torch.Tensor):
+        if id(value) not in clones:
+            clones[id(value)] = value.clone()
+        return clones[id(value)]
+    if isinstance(value, list):
+        return [
+            x.clone() if isinstance(x, torch.Tensor) else x for x in value
+        ]
+    if isinstance(value, dict):
+        return {k: _clone_stop_buffer(v, clones) for k, v in value.items()}
+    # pass anything else through: dropping it could lose a stop signal
+    return value
 
 
 @dataclass
@@ -360,22 +405,7 @@ class BatchedModelOutput:
             id(rows[name]): clone for name, clone in (reuse or {}).items()
             if name in rows and isinstance(clone, torch.Tensor)
         }
-
-        def _clone(value):
-            if isinstance(value, torch.Tensor):
-                if id(value) not in clones:
-                    clones[id(value)] = value.clone()
-                return clones[id(value)]
-            if isinstance(value, list):
-                return [
-                    x.clone() if isinstance(x, torch.Tensor) else x for x in value
-                ]
-            if isinstance(value, dict):
-                return {k: _clone(v) for k, v in value.items()}
-            # pass anything else through: dropping it could lose a stop signal
-            return value
-
-        return {k: _clone(v) for k, v in self.check_stop_buffers.items()}
+        return {k: _clone_stop_buffer(v, clones) for k, v in self.check_stop_buffers.items()}
 
     def clone_row_outputs(self, num_rows: int) -> dict[str, torch.Tensor]:
         """One clone per row-addressed batch tensor, narrowed to the real rows
@@ -458,8 +488,9 @@ class NodeInputs:
     # The request's real walk, stamped by the engine; None on capture templates
     graph_walk: str | None = None
 
-    # Set by the engine on a chunk of a split input: where it starts, and the
-    # whole input's length. None means not chunked.
+    # Set by the engine on a row it cuts from a longer input, a chunk or a prompt
+    # past its cached prefix: where it starts, and the whole input's length.
+    # None means not cut.
     chunk_start: int = 0
     chunk_total: int | None = None
 
@@ -687,91 +718,6 @@ class ARNodeInputs(NodeInputs):
 
 
 @dataclass
-class PerRequestState:
-    """Engine-owned per-request state a submodule persists across forwards.
-
-    Submodules stash whatever a request's later steps need (schedulers,
-    conditioning latents, packing metadata) instead of keeping private
-    ``dict[request_id, ...]`` attributes. The engine owns the lifecycle: it
-    injects the batch's states via ``ModelInputsFromEngine.per_request_states``
-    and drops a request's state when the request is removed — no submodule
-    cleanup code required.
-
-    ``tensors`` vs ``kwargs`` split by value kind: device tensors go in
-    ``tensors``, everything else (numbers, dicts, scheduler objects) in
-    ``kwargs``. ``disag_shared_keys`` is reserved for PD disaggregation —
-    marked keys would travel with the request (tensors via the tensor
-    manager, kwargs with the forward-pass info); no engine implements the
-    transfer yet.
-    """
-
-    tensors: dict[str, torch.Tensor] = field(default_factory=dict)
-    kwargs: dict[str, Any] = field(default_factory=dict)
-    disag_shared_keys: set[str] = field(default_factory=set)
-
-    def add(self, key: str, value) -> None:
-        if isinstance(value, torch.Tensor):
-            self.kwargs.pop(key, None)
-            self.tensors[key] = value
-        else:
-            self.tensors.pop(key, None)
-            self.kwargs[key] = value
-
-    def add_all(self, **kwargs) -> None:
-        for key, value in kwargs.items():
-            self.add(key, value)
-
-    def remove(self, keys) -> None:
-        for key in ([keys] if isinstance(keys, str) else keys):
-            self.tensors.pop(key, None)
-            self.kwargs.pop(key, None)
-
-    def get(self, key: str, default=None):
-        if key in self.tensors:
-            return self.tensors[key]
-        return self.kwargs.get(key, default)
-
-    def __getitem__(self, key: str):
-        if key in self.tensors:
-            return self.tensors[key]
-        return self.kwargs[key]
-
-    def __contains__(self, key: str) -> bool:
-        return key in self.tensors or key in self.kwargs
-
-
-class LazyRequestStates(Mapping):
-    """The batch's ``PerRequestState``s, resolved on first read.
-
-    Only a couple of submodules read these, but the engine builds the view for
-    every step of every node; materialising the dict there is bs dict inserts
-    (and, for a padded step, bs ``PerRequestState`` allocations) per step that
-    nothing usually looks at.
-    """
-
-    __slots__ = ("_submodule", "_rids", "_members")
-
-    def __init__(self, submodule: "NodeSubmodule", rids: "Sequence[str]"):
-        self._submodule = submodule
-        self._rids = rids
-        self._members: set[str] | None = None
-
-    def __getitem__(self, rid: str) -> "PerRequestState":
-        # membership set built on first read, so a step nobody reads pays nothing
-        if self._members is None:
-            self._members = set(self._rids)
-        if rid not in self._members:
-            raise KeyError(rid)
-        return self._submodule.request_state(rid)
-
-    def __iter__(self):
-        return iter(self._rids)
-
-    def __len__(self) -> int:
-        return len(self._rids)
-
-
-@dataclass
 class ModelInputsFromEngine:
     request_ids: list[str]
     per_request_info: dict[str, CurrentForwardPassInfo]
@@ -787,11 +733,6 @@ class ModelInputsFromEngine:
     # here: a bucket that fits is not enough, since ``can_lease`` may have
     # refused the batch, and the step declared its own attention instead.
     piecewise_leases: "Mapping[str, SlotLease]" = field(default_factory=dict)
-
-    # The batch's per-request states, injected by the engine (None on paths
-    # that don't carry them, e.g. CUDA-graph capture with synthetic requests).
-    # Usually a ``LazyRequestStates`` view rather than a materialised dict.
-    per_request_states: "Mapping[str, PerRequestState] | None" = None
 
     # This step's declaration, as ``declare_step`` returned it. A forward
     # that has to agree with its own declaration reads it here rather than
@@ -860,11 +801,6 @@ class NodeSubmodule(torch.nn.Module, ABC):
     # (`AcceleratorGraphRunner.recompile_limit`).
     compiled_entries_per_shape: int = 1
 
-    # Set True on a submodule that must run in its own parameter dtype — e.g. a
-    # numerically sensitive fp32 vocoder. The engine then neither casts its
-    # params to the autocast dtype nor wraps its forward (or capture) in
-    # autocast, and explicitly disables any ambient one.
-    disable_autocast: bool = False
     # Walks whose steps may run beside the worker's main chain, on a second
     # stream (``StepPipeline._launch_side``); they do where the node's group in
     # the serving config sets ``side_stream: true``. For a stream-fed walk that
@@ -904,12 +840,6 @@ class NodeSubmodule(torch.nn.Module, ABC):
 
     def __init__(self):
         super().__init__()
-        # Per-request state store. prepare_inputs-time code (no engine inputs
-        # in scope) reaches it via ``request_state``; preprocess/forward read
-        # the engine-injected ``ModelInputsFromEngine.per_request_states`` view
-        # of the same objects. The engine removes a request's entry via
-        # ``cleanup_request`` when the request is removed.
-        self.request_states: dict[str, PerRequestState] = {}
         # Engine-built resources for this submodule's node (KV cache pool,
         # embedder, scratch caches), bound once at load. Empty until then
         # and on engines that build none.
@@ -927,9 +857,9 @@ class NodeSubmodule(torch.nn.Module, ABC):
         A layer body (attention, cross-attention) calls the resources
         directly — ``attn.run``, ``kv.write_kv``, ``pos.apply_qk`` — so it
         needs its own references. It resolves them here, once at load, by the
-        labels the model declared in ``declare_state`` or
-        ``get_node_resources``; a layer that names a label this node doesn't
-        have fails at bind rather than in the middle of a forward.
+        labels the model declared in ``declare_state``; a layer that names a
+        label this node doesn't have fails at bind rather than in the middle of
+        a forward.
         """
         from mstar.engine.resources.sequence_shard import SequenceShard
 
@@ -1010,13 +940,6 @@ class NodeSubmodule(torch.nn.Module, ABC):
         """
         del graph_walk
         return False
-
-    def request_state(self, request_id: str) -> PerRequestState:
-        """The request's state, created on first access."""
-        state = self.request_states.get(request_id)
-        if state is None:
-            state = self.request_states[request_id] = PerRequestState()
-        return state
 
     def get_device(self):
         # Cached rather than read off ``parameters()``, which walks the module
@@ -1209,9 +1132,11 @@ class NodeSubmodule(torch.nn.Module, ABC):
     def step_is_input_free(self, graph_walk: str) -> bool:
         """Whether ``declare_step`` for this walk reads nothing from the inputs
         but their spans, and every real row has the span of the template row.
-        Then the step a pre-plan declared over the bucket's template rows is
-        the step the forward would declare, and the engine runs it instead of
-        declaring and admitting a second time."""
+        Then the step a pre-plan declared over the bucket's template rows is the
+        step the forward would declare, and the engine runs it instead of
+        declaring and admitting a second time, as it does for a pre-plan over the
+        prepared rows. A node holding host fields can't return True here, which
+        `Engine._check_host_fields` checks at load."""
         del graph_walk
         return False
 
@@ -1255,8 +1180,8 @@ class NodeSubmodule(torch.nn.Module, ABC):
         The cut is a view, and a row whose span covers its whole output is left
         as it is.
 
-        The engine-side ``postprocess`` and ``batch_postprocess`` see the
-        uncut output. A spanned output must not feed a node this worker
+        ``after_forward`` and the engine-side ``postprocess`` see the uncut
+        output. A spanned output must not feed a node this worker
         speculates into, which would read it before the cut; startup refuses
         that unless one of the two nodes sets ``enable_async_scheduling=False``.
         Not for a signal kept on the device or sent inline, which have no
@@ -1339,17 +1264,6 @@ class NodeSubmodule(torch.nn.Module, ABC):
         del graph_walk
         return StepOrder.ARRIVAL
 
-    def get_autocast_dtype(self) -> torch.dtype | None:
-        """This node's dtype in place of the model's: the engine manager casts
-        the node's params to it, and every forward, warm-up and capture runs
-        under autocast in it. Read once at load (``resolve_node_dtype``).
-
-        Default: ``None`` (inherit the model's dtype). Ignored when
-        ``disable_autocast`` is set; to run a node without autocast, in the
-        dtype it was built in, set that instead.
-        """
-        return None
-
     # Note: do not import CudaGraphConfig; it causes a circular import situation
     def get_accelerator_graph_configs(
         self, device: torch.device, tp_world_size: int = 1
@@ -1361,11 +1275,11 @@ class NodeSubmodule(torch.nn.Module, ABC):
     ) -> dict[str, PiecewiseAcceleratorGraphConfig]:
         """Return the piecewise CUDA graph configs this submodule opts into.
 
-        ``autocast_dtype`` is this node's resolved dtype, float32 for a node with
-        ``disable_autocast``, passed so a config's ``make_static_inputs`` can
-        allocate each input buffer in the dtype the eager path hands the region,
-        often that one. The replay copies into the buffer and refuses a value the
-        buffer may round.
+        ``autocast_dtype`` is this node's param dtype (``NodePrecision``),
+        float32 for a node that keeps its build dtype, passed so a config's
+        ``make_static_inputs`` can allocate each input buffer in the dtype the
+        eager path hands the region, often that one. The replay copies into the
+        buffer and refuses a value the buffer may round.
 
         A piecewise CUDA graph captures ONE inner callable of this submodule's
         forward (e.g. a transformer block loop) as a CUDA graph while the
@@ -1476,24 +1390,39 @@ class NodeSubmodule(torch.nn.Module, ABC):
         """
         return
 
-    def batch_postprocess(
+    def after_forward(
         self, outputs: BatchedModelOutput,
         request_infos: dict[int, CurrentForwardPassInfo],
         inputs: list[NodeInputs],
         piecewise_runners: Mapping[str, PiecewiseAcceleratorGraphRunner] | None = None,
     ) -> None:
         """Once per step, for work that batches across the step's requests
-        (e.g. watermarking the audio chunks ``postprocess`` trimmed). Works on
-        ``outputs`` in place: its rows on a rows-only step, which has no
-        per-request outputs, and otherwise the per-request outputs after
-        every request's ``postprocess``, for the requests whose
-        ``postprocess`` succeeded (``request_infos``' keys, in the order of
-        ``inputs``); a raise then fails every one of them. Optional; only
-        called when overridden.
+        (e.g. watermarking each row's audio). It runs inside the step, after
+        the forward and before the step's state is checked and committed, and
+        before any request's ``postprocess``. Optional; only called when
+        overridden.
+
+        ``outputs`` is the forward's own output, padding rows included. Under a
+        replay it is the captured graph's static output, so change its tensors
+        in place and never rebind or drop an entry. Its per-request entries are
+        keyed by the step's ids, which under a replay are the capture's.
+        ``request_infos`` and ``inputs`` are the real rows, in step order.
+
+        The step's state handles are open, and a Value written here is declared
+        ``ArrayStep(eager_add=True)``, since a capture runs the forward alone.
+        Its reads and writes cover the padded rows, at the host's plan of the
+        step, so a resident walk, whose steps the host doesn't plan, can't
+        declare one, and neither can a region's step, whose replay would count
+        calls that never ran. A node with this hook repeats no walk, since a
+        repeat runs no host work between replays. A raise fails the step as a
+        raise in the forward does, so under TP it must raise on every rank or
+        on none. It runs under the node's autocast scope, and once per request
+        on the per-request path.
 
         ``piecewise_runners`` are this node's captured regions
         (``get_piecewise_accelerator_graph_configs``), as ``engine_inputs`` hands
-        them to the forward, so this work can replay a capture too."""
+        them to the forward, so this work can replay a capture too. A region
+        replayed here declares no step."""
 
     def check_stop(
         self, request_id: str,
@@ -1566,15 +1495,12 @@ class NodeSubmodule(torch.nn.Module, ABC):
 
         Runs on the worker's main thread, so host work worth starting early
         belongs on a thread of the submodule's own, and nothing here may touch
-        the device. State goes in :meth:`request_state`, which the removal of
-        the request frees. Default: nothing.
+        the device. What it keeps for the request is freed in `cleanup_request`.
+        Default: nothing.
         """
 
     def cleanup_request(self, request_id: str):
-        """Remove per-request state when a request completes. The engines call
-        this on request removal; overrides with extra internal state should
-        call super()."""
-        self.request_states.pop(request_id, None)
+        """Drop what the submodule keeps for ``request_id`` when the request is removed. Default: nothing."""
 
 
 def with_segment_steps(step: SubmoduleStep | None, keys: Sequence[str]) -> SubmoduleStep | None:
@@ -1604,7 +1530,36 @@ def engine_step(submodule, *args, **kwargs) -> SubmoduleStep | None:
     # Imported here because the adapters load the resources' Triton kernels, which importing mstar.model must not need.
     from mstar.engine.state.adapters import state_steps
 
-    return state_steps(step, getattr(submodule, "state_handles", {}))
+    return state_steps(
+        step, getattr(submodule, "state_handles", {}), graph_walk=kwargs.get("graph_walk"),
+        leased=kwargs.get("slot_lease") is not None,
+    )
+
+
+def splice_loopback_ids(ids: torch.Tensor, inputs: list[ARNodeInputs], decode: bool) -> torch.Tensor:
+    """``ids`` (one loop-back token per row) with each row that brought
+    its own ids taking them instead, in row order: a mixed step's prompt
+    rows, or a decode row whose last step ran elsewhere. Runs of loop-back
+    rows go in as one slice each, and the splice is device ops only: an
+    index built from a host list would be a synchronous copy behind the
+    step in flight. A decode step keeps the slot's padding rows past
+    ``inputs``, so its length stays the captured one."""
+    pieces: list[torch.Tensor] = []
+    run = None
+    for i, inp in enumerate(inputs):
+        if inp.input_ids is None or (decode and not inp.input_seq_len):
+            if run is None:
+                run = i
+            continue
+        if run is not None:
+            pieces.append(ids[run:i])
+            run = None
+        pieces.append(inp.input_ids.to(ids.dtype))
+    if run is not None:
+        pieces.append(ids[run:len(inputs)])
+    if decode and ids.shape[0] > len(inputs):
+        pieces.append(ids[len(inputs):])
+    return torch.cat(pieces) if len(pieces) > 1 else pieces[0]
 
 
 class ARNodeSubmodule(NodeSubmodule):
@@ -1619,6 +1574,11 @@ class ARNodeSubmodule(NodeSubmodule):
     # Set by a submodule whose decode walk reads its last sampled token back on
     # the device; the loop-back hooks below follow from it.
     device_loopback: DeviceLoopback | None = None
+
+    # Set by a submodule whose verify walk is scheduled asynchronously where the
+    # engine can plan each verify step while the last one runs, and synchronously
+    # where it can't (`Engine._plan_verify_ahead`) instead of refusing to start.
+    verify_ahead_optional: bool = False
     # The walks a deployment asks to repeat (``step_repeats:``): their stop is
     # the runtime's. Empty otherwise, so a deployment that doesn't ask runs the
     # node as declared. Whether they also run on resident tables and loop their
@@ -1641,7 +1601,7 @@ class ARNodeSubmodule(NodeSubmodule):
         loopback = self.device_loopback
         return loopback is not None and loopback.covers(graph_walk)
 
-    def _reads_loopback(self, graph_walk: str) -> bool:
+    def reads_loopback(self, graph_walk: str) -> bool:
         """Whether this walk's rows read their token off the slot masters: a
         loop-back walk, the knob on, and a sampler that keeps masters."""
         return (
@@ -1653,12 +1613,12 @@ class ARNodeSubmodule(NodeSubmodule):
         self, graph_walk: str, has_loopback: bool = False,
     ) -> "NodeInputs | None":
         # the loop-back decode row: one token, read in ``preprocess``
-        if has_loopback and self._reads_loopback(graph_walk):
+        if has_loopback and self.reads_loopback(graph_walk):
             return ARNodeInputs(input_seq_len=1)
         return super().uniform_row_inputs(graph_walk, has_loopback)
 
     def device_loopback_signals(self, graph_walk: str) -> frozenset[str]:
-        if self._reads_loopback(graph_walk):
+        if self.reads_loopback(graph_walk):
             return frozenset({self.device_loopback.signal})
         return super().device_loopback_signals(graph_walk)
 
@@ -1725,6 +1685,9 @@ class ARNodeSubmodule(NodeSubmodule):
         stop = self.token_stop
         if stop is None:
             return super().check_stop(request_id, request_info, outputs)
+        if request_info.graph_walk == stop.verify_walk:
+            raise RuntimeError(f"{type(self).__name__}: a verify row's stop is the token cut's, which "
+                               "check_stop_batched reads; its step must hand over check_stop_buffers")
         if stop.buffer not in outputs:
             return set()
         # a row's first element, as ``HostRows.first_values`` reads it
@@ -1742,6 +1705,13 @@ class ARNodeSubmodule(NodeSubmodule):
         stop = self.token_stop
         if stop is None:
             return super().check_stop_batched(request_ids, request_infos, host_rows)
+        if stop.verify_walk is not None and any(info.graph_walk == stop.verify_walk for info in request_infos.values()):
+            # a verify step's runs, which the token cut ended at a stop id or the budget
+            if VERIFY_STOPPED not in host_rows.buffers:
+                raise RuntimeError(f"{type(self).__name__}: a {stop.verify_walk!r} step reached its stop check uncut; "
+                                   f"its forward hands over {VERIFY_TOKENS} and {VERIFY_ACCEPTED}")
+            pairs = host_rows.first_values(VERIFY_STOPPED, request_ids)
+            return {rid: {stop.loop} for rid, stopped in pairs if stopped}
         pairs = host_rows.first_values(stop.buffer, request_ids)
         if pairs is None:
             return None

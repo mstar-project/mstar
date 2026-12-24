@@ -9,9 +9,8 @@ objects from the stream.
 By default the request is sent twice, under different ids and one explicit
 ``model_kwargs.seed``, so both rollouts draw the same noise. Identical bytes the
 second time show the first request left nothing behind: with ``num_sessions: 1``
-a leaked world fails the second admission outright, and a leaked
-``ChunkedStreamingTAEHV`` in ``PerRequestState.kwargs`` would resume the first
-rollout's stream and change the pixels.
+a leaked world fails the second admission outright, and a leaked decoder
+history would resume the first rollout's stream and change the pixels.
 
 The ids must differ: a worker defers ``REMOVE_REQUEST`` while a step is in
 flight and keys the deferral on the rid alone, so a reused id lets the first
@@ -157,6 +156,9 @@ def _run_config(
     resources = config["resources"] = config.get("resources") or {}
     kv = resources["kv"] = resources.get("kv") or {}
     kv["num_sessions"] = worlds
+    # a slot of the decoder's histories per world, and the pool's sink slot
+    decoder = resources["decoder"] = resources.get("decoder") or {}
+    decoder["max_slots"] = worlds + 1
     out.write_text(yaml.safe_dump(config, sort_keys=False))
     return out
 

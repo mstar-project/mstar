@@ -1,0 +1,185 @@
+---
+title: "Qwen3, Qwen3.5 and Qwen3.8"
+description: "Serve a dense Qwen3, Qwen3.5 or Qwen3.8 checkpoint and send it a request."
+---
+
+import { RecipeSummary } from "/snippets/recipe-summary.jsx";
+import { DeployCommand } from "/snippets/deploy-command.jsx";
+import { modelCards } from "/snippets/model-cards-data.jsx";
+import { ModelGraphFigure } from "/snippets/fig-model-graph.jsx";
+
+<RecipeSummary models={modelCards} page="/models/qwen" />
+
+The dense Qwen3.5 and Qwen3.8 checkpoints answer in text from text, images or video. A vision encoder turns images and video frames into tokens for the language model. The language model mixes DeltaNet layers, which keep a fixed-size state per request (`gdn_state`), with full-attention layers, which keep KV pages (`kv_cache`). Qwen3-8B answers in text from text only. It has no vision encoder, and every layer keeps KV pages.
+
+For a first request on one GPU, start with Qwen3.5-0.8B. The 27B checkpoints shard over four GPUs.
+
+<ModelGraphFigure
+  nodes={[
+    { name: "vision_encoder", role: "enc", walks: [{ name: "prefill_vision" }] },
+    { name: "LLM", role: "llm", keeps: ["KV pages", "recurrent state", "sampler", "MTP draft seed (with mtp_num_draft_tokens)"],
+      walks: [{ name: "prefill_text" }, { name: "prefill_vision" }, { name: "decode", loop: "once per token", out: "text" }] },
+  ]}
+  edges={[{ from: "vision_encoder", to: "LLM" }]}
+/>
+
+## Deploy {#serve}
+
+<a id="run-qwen3-5-0-8b"></a>
+<a id="run-qwen3-5-2b"></a>
+<a id="run-qwen3-5-4b"></a>
+<a id="run-qwen3-5-9b"></a>
+<a id="run-qwen3-5-27b"></a>
+<a id="run-qwen3-8-27b"></a>
+<a id="run-qwen3-8b"></a>
+<a id="configs"></a>
+
+<DeployCommand extra="bagel" request="describe-image" checkpoints={[
+  {"key": "qwen3_5_0.8b", "label": "Qwen3.5-0.8B", "anchor": "run-qwen3-5-0-8b", "weights": "https://huggingface.co/Qwen/Qwen3.5-0.8B",
+   "configs": [{"file": "qwen3_5_0.8b.yaml", "gpus": 1, "name": "Default", "use": "Everything on one GPU.", "tested": "H200, Nov 2026"}]},
+  {"key": "qwen3_5_2b", "label": "Qwen3.5-2B", "anchor": "run-qwen3-5-2b", "weights": "https://huggingface.co/Qwen/Qwen3.5-2B",
+   "configs": [
+     {"file": "qwen3_5_2b.yaml", "gpus": 1, "name": "Default", "use": "Everything on one GPU."},
+     {"file": "qwen3_5_2b_mtp.yaml", "gpus": 1, "name": "MTP drafting", "use": "Text prompts only. The checkpoint's MTP layer drafts 3 tokens per decode step, and the model verifies them in the same step."}]},
+  {"key": "qwen3_5_4b", "label": "Qwen3.5-4B", "anchor": "run-qwen3-5-4b", "weights": "https://huggingface.co/Qwen/Qwen3.5-4B",
+   "configs": [{"file": "qwen3_5_4b.yaml", "gpus": 1, "name": "Default", "use": "Everything on one GPU.", "tested": "H200, Nov 2026"}]},
+  {"key": "qwen3_5_9b", "label": "Qwen3.5-9B", "anchor": "run-qwen3-5-9b", "weights": "https://huggingface.co/Qwen/Qwen3.5-9B",
+   "configs": [
+     {"file": "qwen3_5_9b.yaml", "gpus": 1, "name": "Default", "use": "Everything on one GPU.", "tested": "H200, Nov 2026"},
+     {"file": "qwen3_5_9b_dp2.yaml", "gpus": 2, "name": "A replica per GPU", "use": "Video traffic on two GPUs. Each replica runs its own vision encoder, and M* sends each request to the replica with less load or a cached prefix."},
+     {"file": "qwen3_5_9b_tp2.yaml", "gpus": 2, "name": "TP2", "use": "One replica across two GPUs. The vision encoder runs on one GPU while the other waits for it."},
+     {"file": "qwen3_5_9b_mtp.yaml", "gpus": 1, "name": "MTP drafting", "use": "Text prompts only. The checkpoint's MTP layer drafts 3 tokens per decode step, and the model verifies them in the same step."}]},
+  {"key": "qwen3_5_27b", "label": "Qwen3.5-27B", "anchor": "run-qwen3-5-27b", "weights": "https://huggingface.co/Qwen/Qwen3.5-27B",
+   "configs": [{"file": "qwen3_5_27b_tp4.yaml", "gpus": 4, "name": "TP4", "use": "The model split over four GPUs. There is no one-GPU config."}]},
+  {"key": "qwen3_8_27b", "label": "Qwen3.8-27B", "anchor": "run-qwen3-8-27b", "weights": "https://huggingface.co/Qwen/Qwen3.8-27B",
+   "configs": [{"file": "qwen3_8_27b_tp4.yaml", "gpus": 4, "name": "TP4", "use": "The model split over four GPUs."}]},
+  {"key": "qwen3_8b", "label": "Qwen3-8B", "anchor": "run-qwen3-8b", "weights": "https://huggingface.co/Qwen/Qwen3-8B", "extras": ["qwen3"], "request": "generate-text",
+   "configs": [
+     {"file": "qwen3_8b.yaml", "gpus": 1, "name": "Default", "use": "Everything on one GPU."},
+     {"file": "qwen3_8b_dspark.yaml", "gpus": 1, "name": "DSpark drafting", "use": "DeepSeek's DSpark drafter drafts 7 tokens per decode step, and the model verifies them in the same step.", "tested": "H200, Dec 2026"},
+     {"file": "qwen3_8b_dspark_tp2.yaml", "gpus": 2, "name": "DSpark drafting, TP2", "use": "The DSpark config split over two GPUs."},
+     {"file": "qwen3_8b_eagle3.yaml", "gpus": 1, "name": "EAGLE-3 drafting", "use": "An EAGLE-3 drafter chains 3 drafts per decode step, and the model verifies them in the same step.", "tested": "H200, Dec 2026"}]}
+]} />
+
+A request's prompt and output together can use up to the `max_position_embeddings` in the checkpoint's `config.json`: 262144 on the Qwen3.5 and Qwen3.8 checkpoints, and 40960 on Qwen3-8B. Every Qwen3.5 and Qwen3.8 config except the MTP ones warms the vision path before it accepts requests. To send video, install FFmpeg's shared libraries so TorchCodec can decode it.
+
+## Send a request {#request}
+
+### Ask about an image {#describe-image}
+
+Save an image as `scene.png`. The same request works with each Qwen3.5 and Qwen3.8 checkpoint above.
+
+**Python SDK**
+
+```python
+from mstar import MStarClient
+
+client = MStarClient("http://localhost:8000")
+print(client.generate(
+    text='Describe this image in one sentence.',
+    images='scene.png',
+    input_modalities=('image', 'text'),
+    output_modalities=('text',),
+    enable_thinking=False,
+    max_output_tokens=128,
+).text)
+```
+
+**curl**
+
+```bash
+curl -fsS http://localhost:8000/generate \
+  --form-string 'text=Describe this image in one sentence.' \
+  -F files=@scene.png \
+  --form-string input_modalities=image,text \
+  --form-string output_modalities=text \
+  --form-string streaming=false \
+  --form-string 'model_kwargs={"enable_thinking":false,"max_output_tokens":128}' \
+  | python3 -c '
+import base64, json, sys
+
+outputs = json.load(sys.stdin)["outputs"]
+text = b"".join(base64.b64decode(chunk["data"]) for chunk in outputs["text"])
+print(text.decode())
+'
+```
+
+<a id="reply"></a>
+
+### Generate text {#generate-text}
+
+Qwen3-8B takes text only.
+
+**Python SDK**
+
+```python
+from mstar import MStarClient
+
+client = MStarClient("http://localhost:8000")
+print(client.generate(
+    text='Write a short explanation of a solar eclipse.',
+    output_modalities=('text',),
+).text)
+```
+
+**curl**
+
+```bash
+curl -fsS http://localhost:8000/generate \
+  --form-string 'text=Write a short explanation of a solar eclipse.' \
+  --form-string output_modalities=text \
+  --form-string streaming=false \
+  | python3 -c '
+import base64, json, sys
+
+outputs = json.load(sys.stdin)["outputs"]
+text = b"".join(base64.b64decode(chunk["data"]) for chunk in outputs["text"])
+print(text.decode())
+'
+```
+
+## Settings and defaults {#options}
+
+Request knobs go in `model_kwargs` on `/generate` and in `extra_body` on the OpenAI route. `temperature`, `top_p`, `max_tokens` and `seed` are the standard OpenAI fields.
+
+| Knob | Default | Effect |
+|---|---|---|
+| `enable_thinking` | `true` | `false` writes an empty, closed `<think>` block, which turns reasoning off. `chat_template_kwargs.enable_thinking` works too. |
+| `top_k`, `min_p` | the checkpoint's | No Qwen checkpoint sets a `min_p`, so one above 0 is refused. |
+| `repetition_penalty`, `penalize_prompt` | the checkpoint's, `true` | With `penalize_prompt: false` the penalty counts generated tokens only. |
+| `max_output_tokens` | 2048 | At most the checkpoint's `max_position_embeddings`. |
+| `return_token_ids` | `false` | Adds each text chunk's sampled ids to its `metadata` on `/generate`, stop tokens included. |
+| `return_logprobs` | `false` | Adds each token's log-prob to its chunk's `metadata`. Needs `resources: sampler: enable_logprobs: true` in the config. |
+| `logprobs_mode` | `raw` | `processed` scores the token under the distribution it was drawn from. Needs `enable_processed_logprobs: true` as well. |
+
+Sampling defaults come from the checkpoint's `generation_config.json`. A value the request sets overrides them.
+
+Deployment knobs in the YAML:
+
+| Knob | Default | Effect |
+|---|---|---|
+| `resources.kv_cache.max_num_pages` | 2048, or 1024 in `qwen3_8b.yaml` | KV pool size in 128-token pages. Raise it for many concurrent long videos: a 1 to 3 minute video is a prefill of about 11k to 12k tokens. |
+| `resources.gdn_state.max_slots` | 256, or 129 in the shipped configs | DeltaNet state slots: the concurrency you serve plus one spare. |
+| `resources.gdn_state.state_dtype` | the checkpoint's `mamba_ssm_dtype` | `bfloat16` halves state traffic at some precision and needs FlashInfer's bf16 decode kernel. |
+| `resources.gdn_state.prefix_slots` | 0, or 128 in the one-GPU and DP2 configs | DeltaNet state snapshots kept for the prefix cache. Used when the LLM runs on one GPU, or on several with `prefix_cache_tp`. |
+| `prefill_token_buckets` | | The prefill sizes captured as CUDA graphs for each [walk](/architecture#graph-walks), the path a request takes through the model ([Config reference](/reference/config#prefill-token-buckets)). Each bucket adds captures and startup time. |
+| `resources.lora` | | Per-request LoRA adapters ([LoRA](/models/lora)). |
+| `model_kwargs.draft` | none | Qwen3-8B only. `{method: dspark, model: <drafter checkpoint>, num_draft_tokens: k, mode: synchronous}` adds a DSpark drafter. Each decode step drafts `k` tokens and verifies them in the same step. `mode: asynchronous` plans each step while the one before it runs, which needs CUDA graphs, resident planning and FA3 verify (and `tp_async_sched`, on by default, under tensor parallel), and leaves `2k + 1` tokens of room under the context instead of `k`. `mode: auto` plans ahead where those startup checks pass (Hopper with FA3) and once the last step is cut elsewhere, with the choice and its reason in the startup log; it leaves `2k + 1` of room either way. A greedy reply is the plain model's, except where two tokens nearly tie. A sampled reply has the plain model's distribution. The drafter's 5 layers live in the target's KV pool, so `resources.kv_cache.max_num_pages` sizes both, and a cached prompt keeps the drafter's context too. The `qwen3_8b_dspark` configs set DeepSeek's `deepseek-ai/dspark_qwen3_8b_block7` with `k` = 7. `{method: eagle3, ...}` adds an EAGLE-3 drafter in the `speculators` format instead, in any mode: its one layer joins the KV pool, omitting `num_draft_tokens` drafts at the checkpoint's trained `speculative_tokens` depth, and `qwen3_8b_eagle3.yaml` sets `RedHatAI/Qwen3-8B-speculator.eagle3` (depth `k` = 3). |
+| `model_kwargs.mtp_num_draft_tokens` | 0 | Qwen3.5 only. Each decode step drafts `k` tokens with the checkpoint's MTP layer and verifies them in the same step, with the same greedy and sampled replies as a DSpark drafter. The MTP layer keeps its KV pages in `kv_cache` as one more full-attention layer. `resources.gdn_state.state_dtype` must stay `float32`. The `_mtp` configs set `k` = 3. |
+
+`MSTAR_MAX_VIDEO_PIXELS` caps the pixels a request's videos decode to. Decoding runs in the API server before the request is queued, and a video over the cap gets a 400.
+
+## Limits {#limits}
+
+- Qwen3.5 MoE checkpoints are not supported, and Qwen3 serves only the 8B.
+- Qwen3 refuses rope scaling, sliding windows and attention biases at startup rather than ignoring them.
+- A video request without torchcodec and FFmpeg's shared libraries gets a 400, since there is no fallback decoder.
+- With `mtp_num_draft_tokens`, Qwen3.5 serves text prompts on one GPU, without LoRA adapters or a prefix cache. A request for more than one token gets `k` fewer tokens of room under the context, and a `repetition_penalty` other than 1 or an attached image or video gets a 400. The node runs no step that mixes prefill and decode. Startup refuses a deployment that asks for a prefix cache (a positive `prefix_slots`, or `prefix_cache`, `prefix_cache_tp` or `prefix_cache_salt` on `kv_cache`), a `mixed` bucket ladder or a `vision_encoder` node.
+- With a drafter, a request gets `k` fewer tokens of room under the context under `mode: synchronous`, and `2k + 1` fewer under `mode: auto` and `mode: asynchronous`, and a `repetition_penalty` other than 1 gets a 400. The node runs no step that mixes prefill and decode, and it moves a request to host memory instead of dropping it.
+- With an EAGLE-3 drafter, a prefix-cache hit reuses a cached page only where the prompt also matches the token after it, because the drafter's entry at a position reads that token. Each prompt is prefilled in one step, and the LLM runs every walk on one instance, since the drafter's seed doesn't move between instances.
+- Qwen3.8-27B's chat template options `reasoning_effort` and `preserve_thinking` are not forwarded. Every request gets the template's defaults, and one that sends either is logged as ignoring it.
+- Prefix caching is off when the LLM spans more than one GPU, as in the TP2 and TP4 configs. Turning it on there takes both `resources.kv_cache.prefix_cache_tp` and `resources.gdn_state.prefix_slots`: without snapshot slots the DeltaNet state can't restore a hit. With sequence parallelism, a deployment whose LLM steps split refuses the two together at startup.
+- On AMD GPUs the DeltaNet layers run AITER's kernels: FlyDSL decode, a chunked eager prefill, and a sequential kernel for prefill buckets captured up to `linear_attn.max_captured_prefill_tokens` (512); larger buckets run eagerly. Prefix caching is off there, since AITER's kernels keep no state checkpoints, and an `llm_shard` `exchange` that splits steps (`ulysses` or `all_gather`) is refused at startup.
+- With a drafter, the sampler reports no log-probs, and without `cpu_offload_pages` each request reserves its whole footprint at admission. Startup refuses a checkpoint that defaults a repetition penalty, and a DSpark drafter whose KV heads, head size, query heads, RoPE theta, vocabulary or tapped width differ from the target's, or that reads the last layer's output.
+- Startup refuses an EAGLE-3 checkpoint in a format other than `speculators`, with a non-`llama` layer `model_type`, more than one layer, biases, scaled RoPE, a `norm_before_fc`, `fc_norm` or `norm_output` variant, or no `norm_before_residual`, and a token map (`d2t`) that sends two draft ids to one target id. A `k` past the depth the checkpoint was trained to chain logs a warning.
+- An encoder step past the vision encoder's largest captured bucket (16384 patches, such as a long video at ordinary resolution) runs without the graph. The request still succeeds, with more launch overhead.

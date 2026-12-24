@@ -15,6 +15,7 @@ import sys
 from array import array
 from dataclasses import replace
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 sys.path.insert(0, ".")
 
@@ -24,6 +25,9 @@ from test_kv_admission import _RUNNERS, _remove, _runner
 from test_kv_prefix_layout_lease import IMAGE, IMAGE_WALK, RID, TAIL, TEXT, TEXT_WALK
 from test_kv_prefix_layout_lease import _Node as _LayoutNode
 from test_kv_prefix_lease import NODE, PAGE_SIZE, WALK, _ctx, _keys, _manager, _StubTransfer
+from test_kv_prefix_lease import _grow as _grow_kv
+from test_kv_prefix_lease import _window_manager as _cached_window_manager
+from test_kv_prefix_lease import _write as _cache
 from test_kv_release import _window_manager
 from test_kv_row_passes import backend  # noqa: F401, the Rust and the Python page arena
 from test_runner_admission import _PassingPool, _StubPool
@@ -412,7 +416,7 @@ def test_a_request_with_nothing_newer_to_move_waits_for_room(then):
 
     victims = _preempt(kv, "r", _short(kv, "r"), droppable=lambda rid: True)
 
-    assert victims == Victims([], [], [], waits=1), "r moved itself"
+    assert victims == Victims([], [], [], waits=1, queued=True), "r moved itself"
     _runner(kv).readmit("r", NODE)
     assert _returns(kv) == ["r"] and not _admitted(kv, "r"), "r didn't wait for its shortage"
     if then == "waits, then is dropped":
@@ -450,7 +454,7 @@ def test_a_request_the_host_cant_take_whole_waits_holding_its_pages():
 
     victims = _preempt(kv, "r", _short(kv, "r"), droppable=lambda rid: True)
 
-    assert victims == Victims([], [], [], waits=1), "r moved to a host that can't hold it"
+    assert victims == Victims([], [], [], waits=1, queued=True), "r moved to a host that can't hold it"
 
 
 def test_a_request_back_from_the_host_runs_the_grant_it_moved_for():
@@ -954,6 +958,104 @@ def test_a_request_dropped_on_a_pool_that_keeps_a_window_returns_with_its_window
     assert window and kv._dropped["r"].returns == window + 6, "r would return without room for its window's pages"
 
 
+@pytest.mark.parametrize("dropped", ["a", "b"])
+def test_a_drop_of_a_request_sharing_cached_window_pages_keeps_the_count_and_its_rebuild_hits_the_window(
+    monkeypatch, dropped,
+):
+    """a and b hit the same cached window pages, so the pool keeps room for the second holder (`_shared`). Preemption
+    drops either one, which gives that room back, the other decodes its window past those pages, and the dropped
+    one's rebuild probes the window pool again and hits it, with every page counted throughout."""
+    monkeypatch.setattr(manager_mod, "_DEBUG_ASSERTS", True)
+    kv = _cached_window_manager()
+    shared = list(range(100))
+    _cache(kv, "seed", shared)
+    _remove(kv, "seed")
+    prompts = {rid: shared[:96] + list(range(own, own + 8)) for rid, own in (("a", 1000), ("b", 2000))}
+    for rid, prompt in prompts.items():
+        layout = StreamLayout(spans=(PrefixSpan(104, 104, WALK),), keyed_spans=1, growth=(("decode", 1),))
+        kv.ingest_request(rid, KVReqConfig(
+            prefix_keys={"main": _keys(prompt)}, kv_layout={"main": layout}, loop_caps={"decode": 32},
+        ))
+        assert _admitted(kv, rid)
+        inputs = ARNodeInputs(input_seq_len=104)
+        kv.apply_cached_prefix(rid, NODE, WALK, inputs, kv.resolve_cached_prefix(rid, NODE, WALK, inputs))
+    for rid in prompts:
+        _grow_kv(kv, rid, 8)
+        for _ in range(4):
+            _grow_kv(kv, rid, 1)
+    window = [set(kv._streams[rid]["main"].later[0].page_indices) for rid in prompts]
+    assert window[0] & window[1] and kv._shared, "a and b share none of the cached window pages"
+    kept = "b" if dropped == "a" else "a"
+
+    room, frees = kv._room(), kv._frees([dropped])
+    assert kv._choose(frees, [dropped], lambda rid: True) == Victims([], [dropped], [])
+    _drop(kv, dropped)
+    assert kv._room() - room == frees, "preemption counts the drop's room wrong"
+    for _ in range(24):
+        _grow_kv(kv, kept, 1)
+
+    assert _admitted(kv, dropped)
+    kv.prepare_rebuild(dropped, Rebuild(array("i", range(3000, 3005))))
+    inputs = ARNodeInputs(input_seq_len=108)
+    prefix = kv.resolve_cached_prefix(dropped, NODE, WALK, inputs)
+    kv.apply_cached_prefix(dropped, NODE, WALK, inputs, prefix)
+    assert prefix.tokens == 96, "the rebuild missed the window pages the cache holds"
+    _grow_kv(kv, dropped, 108 - prefix.tokens)
+    kv.land_rebuild(dropped)
+    kv.assert_pages_conserved()
+
+
+def test_lent_hits_on_a_window_pool_respects_missing_window_pages_and_hit_unit():
+    """A dropped request's `_lent_hits` counts only first-group pages up to the longest hit boundary whose window
+    pages exist and that aligns with `_hit_unit`, so returning requests are never under-reserved."""
+    # Case 1: missing window page caps lent hits below the held full pages.
+    kv = _cached_window_manager()
+    tokens = list(range(100))
+    _cache(kv, "a", tokens)
+    kv.ingest_request("v", KVReqConfig(
+        prefix_keys={"main": _keys(tokens)},
+        kv_layout={"main": StreamLayout(spans=(PrefixSpan(100, 100, WALK),), keyed_spans=1)},
+    ))
+    kv._root_chain(kv._streams["v"]["main"].chain)
+    # a holds all 6 full pages (tokens 0-96) and window pages 9-12 (72-100); remove window page 10 (80-88) from index.
+    rooted = kv._streams["v"]["main"].chain.rooted
+    kv._index._remove(kv._index.page_for(kv._window_key(rooted[kv._ends_on(1, 10)], 1, 10)))
+    assert kv._lent_hits("v", manager_mod.Dropped(returns=10, held=100)) == 5, (
+        "lent_hits counted full page 5 whose window page 10 was missing"
+    )
+
+    # Case 2: non-divisible _hit_unit=24 (page_size=12, window_page=8) floors lent hits to 2 full pages (24), not 3.
+    import torch
+
+    from mstar.engine.resources.kv.config import PagedKVConfig
+
+    cfg = PagedKVConfig(
+        num_layers=5, num_kv_heads=1, head_dim=4, max_seq_len=512, max_num_pages=64, page_size=12,
+    )
+    cfg.keep_window(16, (2, 3, 4))
+    kv2 = KVManager(
+        cfg=cfg, name="kv2", joint_comm_group=None, transfer_engine_info=None,
+        device=torch.device("cpu"), dtype=torch.float32,
+    )
+    kv2.enable_prefix_cache(b"root")
+    t2 = list(range(40))
+    from mstar.engine.resources.kv.keys import page_key as _pk
+
+    k2 = []
+    prev = b""
+    for at in range(0, len(t2), 12):
+        prev = _pk(prev, t2[at:at + 12])
+        k2.append(prev)
+    layout2 = {"main": StreamLayout(spans=(PrefixSpan(40, 40, WALK),), keyed_spans=1)}
+    kv2.ingest_request("a", KVReqConfig(prefix_keys={"main": k2}, kv_layout=layout2))
+    _grow_kv(kv2, "a", 40)
+    kv2.ingest_request("v", KVReqConfig(prefix_keys={"main": k2}, kv_layout=layout2))
+    kv2._root_chain(kv2._streams["v"]["main"].chain)
+    assert kv2._lent_hits("v", manager_mod.Dropped(returns=6, held=40)) == 2, (
+        "lent_hits counted 3 full pages (36 tokens) instead of flooring to _hit_unit=24 (2 full pages)"
+    )
+
+
 @pytest.mark.usefixtures("backend")
 def test_a_dropped_request_is_charged_nothing_for_hits_another_request_holds():
     """v reads 3 of its 4 pages from a's prefix. Dropped, it asked to return with its whole history and a page, though
@@ -1141,7 +1243,8 @@ def test_a_guaranteed_lease_of_pages_another_request_holds_gives_their_charge_ba
     room, inputs = kv._room(), ARNodeInputs(input_seq_len=3 * PAGE_SIZE)
 
     kv.apply_cached_prefix("g", NODE, WALK, inputs, kv.resolve_cached_prefix("g", NODE, WALK, inputs))
-    leased = len(kv._streams["g"]["main"].lease or ())
+    lease = kv._streams["g"]["main"].lease
+    leased = len(lease.pages()) if lease else 0
     assert _step(kv, "g", PAGE_SIZE).ok
     assert leased and kv._room() == room + leased, "g's charge for the pages it leases stayed out of the room"
 
@@ -1990,6 +2093,40 @@ def test_a_request_no_drop_can_free_reserves_its_footprint_only_when_the_host_ca
     assert host_pages is None or kv._cpu_pool.reserved == ({} if guaranteed else {"r": 2})
 
 
+def test_a_request_that_refuses_drops_without_a_host_turns_guaranteed_when_it_asks_again():
+    kv = _pool()
+    assert kv._cpu_pool is None
+    _running(kv, "x", 5, arrival=0)
+    _request(kv, "r", 2, arrival=1)
+    assert _ready(kv, "r") and kv._overrides["r"].rebuildable
+
+    kv.refuse_drops("r")
+    assert not kv._overrides["r"].rebuildable and "r" not in kv._guaranteed
+    kv.unreserve("r")
+    assert "r" not in kv._allotments and kv._asks["r"] == 2
+    _remove(kv, "x")
+    _runner(kv).readmit("r", NODE)
+
+    assert _ready(kv, "r")
+    assert "r" in kv._guaranteed and kv._allotments["r"].pages == 6
+
+
+@pytest.mark.parametrize("rebuildable", [False, True])
+def test_refuse_drops_only_covers_the_move_when_rebuildability_changes(monkeypatch, rebuildable):
+    kv = _pool()
+    kv._cpu_pool = host._HostPool(64)
+    _running(kv, "r", 2, arrival=0, rebuildable=rebuildable)
+    cover_move = Mock(wraps=kv._cover_move)
+    monkeypatch.setattr(kv, "_cover_move", cover_move)
+
+    kv.refuse_drops("r")
+    kv.refuse_drops("r")
+
+    assert cover_move.call_count == int(rebuildable)
+    assert not kv._overrides["r"].rebuildable and "r" not in kv._guaranteed
+    assert kv._allotments["r"].pages == 2 and kv._cpu_pool.reserved == {"r": 2}
+
+
 def test_a_victim_that_can_be_rebuilt_never_moves_into_room_set_aside_on_the_host():
     kv = _pool()
     kv._cpu_pool = host._HostPool(4)
@@ -2126,7 +2263,7 @@ def test_a_request_the_full_host_turns_guaranteed_before_it_adopts_its_lease_gro
     assert _ready(kv, "g")
     inputs = ARNodeInputs(input_seq_len=3 * PAGE_SIZE)
     kv.apply_cached_prefix("g", NODE, WALK, inputs, kv.resolve_cached_prefix("g", NODE, WALK, inputs))
-    assert kv._streams["g"]["main"].lent == set(kv._streams["g"]["main"].lease)
+    assert kv._streams["g"]["main"].lent == set(kv._streams["g"]["main"].lease.pages())
     # the third page is one the host can't cover
     for _ in range(3):
         assert _step(kv, "g", PAGE_SIZE, label="other", walk="other").ok
@@ -2149,9 +2286,26 @@ def test_a_request_neither_the_host_nor_the_device_can_cover_is_short_of_its_foo
 
     # the 4 pages it grows into, less the 1 page of room
     assert not outcome.ok and outcome.reason.pages_short == 3, "r took a page its move had no room for"
+    # the refusal read as one page asked of a room that had it
+    assert "available 1 " in outcome.reason.message and "turns guaranteed, which needs 3 pages more than the room" in (
+        outcome.reason.message
+    )
     assert _preempt(kv, "r", 3, droppable=lambda rid: False) == Victims(["r"], [], []) and _offload(kv, "r"), (
         "r had no way off the device"
     )
+
+
+def test_a_pre_admit_due_a_host_reservation_is_refused_for_it_and_not_for_a_guarantee():
+    """A pre-admit grows no host reservation, so `_cover_move` refuses it whenever one is due, though the host and
+    the device have room. Its refusal said the host had none and the request turned guaranteed."""
+    kv = _pool()
+    kv._cpu_pool = host._HostPool(64)
+    _running(kv, "r", 2, arrival=0, rebuildable=False)
+
+    outcome = kv._alloc("r", "main", 2 * PAGE_SIZE + 1, undoable=True)
+
+    assert not outcome.success and "its host reservation has to grow" in outcome.error.message
+    assert "turns guaranteed" not in outcome.error.message and "r" not in kv._guaranteed
 
 
 def test_a_request_short_of_its_guarantee_returns_from_the_host_while_newer_guaranteed_prompts_keep_arriving():
@@ -2318,4 +2472,58 @@ def test_a_request_short_of_its_guarantee_asks_for_every_page_it_grows_into():
 
     victims = _preempt(kv, "r", outcome.reason.pages_short, droppable=lambda rid: False)
 
-    assert victims == Victims([], [], [], waits=4), "r asked for its grant's page, not the 4 pages it grows into"
+    assert victims == Victims([], [], [], waits=4, queued=True), (
+        "r asked for its grant's page, not the 4 pages it grows into"
+    )
+
+
+def test_a_refused_step_gives_back_the_host_room_it_set_aside(monkeypatch):
+    """#1585: in a 3-page pool, p0 takes the last page and p1's grant is refused. `_cover_move` had already grown the
+    host reservation of each by its new page, and the rollback kept both."""
+    monkeypatch.setattr(manager_mod, "_DEBUG_ASSERTS", True)
+    kv = _manager(max_num_pages=4)
+    kv.local_loops = {"decode"}
+    kv._cpu_pool = host._HostPool(6)
+    _running(kv, "p0", 1, arrival=0, rebuildable=False, decodes=2 * PAGE_SIZE)
+    _running(kv, "p1", 1, arrival=1, rebuildable=False, decodes=PAGE_SIZE)
+    assert kv._cpu_pool.reserved == {"p0": 1, "p1": 1} and kv._arena.num_free == 1
+    step, ctx = KVStep(segments=(Segment("p0", "main", 4), Segment("p1", "main", 4))), _ctx("p0", "p1")
+
+    assert not kv.admit(step, ctx).ok
+    assert kv._cpu_pool.reserved == {"p0": 2, "p1": 2}
+    kv.rollback_admit(step, ctx)
+
+    assert kv._cpu_pool.reserved == {"p0": 1, "p1": 1}, "the host still sets aside room for pages given back"
+    assert kv._cpu_pool._unmoved == 2 and kv._arena.num_free == 1
+    assert _step(kv, "p0", 4).ok and kv._cpu_pool.reserved == {"p0": 2, "p1": 1}
+
+
+def test_a_refused_step_keeps_a_guarantee_the_full_host_forced_and_gives_back_the_host_room_it_set_aside(
+    monkeypatch,
+):
+    """The host has no room for r's next page, so r turns guaranteed and gives up its host room, which s's next page
+    then takes. s's grant is refused. The rollback gives back r's page and s's growth, and keeps r guaranteed with its
+    footprint allotted."""
+    monkeypatch.setattr(manager_mod, "_DEBUG_ASSERTS", True)
+    kv = _pool()
+    kv._cpu_pool = host._HostPool(3)
+    _running(kv, "r", 2, arrival=0, rebuildable=False)
+    _running(kv, "s", 1, arrival=1, rebuildable=False)
+    _running(kv, "x", 3, arrival=2)
+    assert kv._cpu_pool.reserved == {"r": 2, "s": 1} and not kv._guaranteed
+    assert (kv._arena.num_free, kv._unused, kv._borrowable) == (4, 0, 0)
+    step, ctx = KVStep(segments=(Segment("r", "main", PAGE_SIZE), Segment("s", "main", PAGE_SIZE))), _ctx("r", "s")
+
+    assert not kv.admit(step, ctx).ok
+    assert "r" in kv._guaranteed and kv._cpu_pool.reserved == {"s": 2}
+    kv.rollback_admit(step, ctx)
+
+    allotments = kv._allotments.values()
+    assert kv._cpu_pool.reserved == {"s": 1} and kv._cpu_pool._unmoved == 1, "s kept the host room r gave up"
+    assert "r" in kv._guaranteed and kv._cpu_pool.guaranteed == 1
+    r = kv._allotments["r"]
+    assert (r.pages, r.remaining, r.lends) == (6, 4, 4), "r's guarantee lost what it grows into"
+    assert kv._arena.num_free == 4
+    assert kv._unused == sum(a.remaining for a in allotments) == 4
+    assert kv._borrowable == sum(a.lends for a in allotments) == 4
+    assert _step(kv, "r", PAGE_SIZE).ok and kv._cpu_pool.guaranteed == 1, "r turned guaranteed again"

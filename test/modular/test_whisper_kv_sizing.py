@@ -29,7 +29,8 @@ from mstar.engine.resources.kv import manager as manager_mod
 from mstar.engine.resources.kv.config import KVSpec, KVStep, PagedKVConfig
 from mstar.engine.resources.kv.manager import KVManager
 from mstar.engine.resources.step import Segment, StepContext
-from mstar.model.whisper.config import CONTEXT_LABEL, CROSS_KV_CACHE, KV_CACHE, WhisperModelConfig
+from mstar.engine.state.adapters import node_resources
+from mstar.model.whisper.config import CONTEXT_LABEL, CROSS_KV_CACHE, DECODER_STATE, KV_CACHE, WhisperModelConfig
 from mstar.model.whisper.submodules import WhisperDecoderSubmodule
 from mstar.model.whisper.whisper_model import WhisperModel
 
@@ -73,7 +74,7 @@ def _make_model() -> WhisperModel:
 
 
 def _kv_specs(model: WhisperModel) -> dict[str, KVSpec]:
-    return {s.resource_key: s for s in model.get_node_resources() if isinstance(s, KVSpec)}
+    return {s.resource_key: s for s in node_resources(model) if isinstance(s, KVSpec)}
 
 
 def _manager(config: PagedKVConfig, name: str) -> KVManager:
@@ -176,7 +177,7 @@ def test_shipped_yaml_caps_requests_at_what_the_caches_hold(name):
     assert cfg["max_concurrent_requests"] == WhisperModel.MAX_CONCURRENT_REQUESTS
     model.validate_config_yaml(cfg, str(path))
     # the YAML tunes host offload only; the pools validated are the pools built
-    specs = model.get_node_resources()
+    specs = node_resources(model)
     apply_yaml_overrides(specs, cfg)
     pages = {s.resource_key: s.config.max_num_pages for s in specs if isinstance(s, KVSpec)}
     assert pages == {
@@ -185,23 +186,41 @@ def test_shipped_yaml_caps_requests_at_what_the_caches_hold(name):
 
 
 def test_a_cap_past_either_cache_is_refused():
+    """With host pages, as the shipped configs give both caches, a request is admitted on its prompt and can run
+    short, so the caches hold the cap's requests at full length."""
     model = _make_model()
     cap = WhisperModel.MAX_CONCURRENT_REQUESTS
+
+    def resources(**caches):
+        keys = (KV_CACHE, CROSS_KV_CACHE)
+        return {"resources": {key: {"cpu_offload_pages": 128, **caches.get(key, {})} for key in keys}}
+
     with pytest.raises(ValueError, match=f"resources.{KV_CACHE} "):
-        model.validate_config_yaml({"max_concurrent_requests": cap + 1}, "x.yaml")
-    roomy_self_kv = {"resources": {KV_CACHE: {"max_num_pages": 4096}}}
+        model.validate_config_yaml({"max_concurrent_requests": cap + 1, **resources()}, "x.yaml")
+    roomy_self_kv = resources(**{KV_CACHE: {"max_num_pages": 4096}})
     with pytest.raises(ValueError, match=CROSS_KV_CACHE):
         model.validate_config_yaml({"max_concurrent_requests": cap + 1, **roomy_self_kv}, "x.yaml")
     # the old 192-page context cache: 16 requests need 16 x 12 pages and the sink
-    old = {"resources": {CROSS_KV_CACHE: {"max_num_pages": 192}}}
+    old = resources(**{CROSS_KV_CACHE: {"max_num_pages": 192}})
     with pytest.raises(ValueError, match="need 193 pages"):
         model.validate_config_yaml({"max_concurrent_requests": 16, **old}, "x.yaml")
     model.validate_config_yaml({"max_concurrent_requests": 15, **old}, "x.yaml")
     # smaller pages: more of them per request
     with pytest.raises(ValueError, match=f"resources.{KV_CACHE} "):
-        model.validate_config_yaml(
-            {"max_concurrent_requests": cap, "resources": {KV_CACHE: {"page_size": 64}}}, "x.yaml",
-        )
+        small_pages = resources(**{KV_CACHE: {"page_size": 64}})
+        model.validate_config_yaml({"max_concurrent_requests": cap, **small_pages}, "x.yaml")
+
+
+def test_a_cap_past_the_decoder_states_slots_is_refused():
+    """A request holds its decoder state's slot until it is torn down. Past the pool's slots, a decode step's admit
+    waits for a slot where the conductor would have queued the request."""
+    model = _make_model()
+    cap = WhisperModel.MAX_CONCURRENT_REQUESTS
+    with pytest.raises(ValueError, match=rf"need {cap} slots of resources\.{DECODER_STATE} .* leaves {cap - 1} of its"):
+        model.validate_config_yaml({"max_concurrent_requests": cap, "resources": {DECODER_STATE: {"max_slots": cap}}},
+                                   "x.yaml")
+    model.validate_config_yaml({"max_concurrent_requests": cap, "resources": {DECODER_STATE: {"max_slots": cap + 1}}},
+                               "x.yaml")
 
 
 @pytest.mark.parametrize("cap", [0, -1, True, "64", 8.0])

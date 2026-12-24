@@ -1,5 +1,6 @@
 """Ordering guarantees of the multimodal prompt adapter."""
 
+import base64
 import re
 from types import SimpleNamespace
 
@@ -7,7 +8,6 @@ import pytest
 import torch
 
 from mstar.api_server.openai.adapters import flatten_messages
-from mstar.api_server.openai.serving_chat import _build_response
 from mstar.model.multimodal import (
     PromptPart,
     check_attachments,
@@ -465,10 +465,14 @@ def test_an_image_chat_puts_each_turn_in_its_own_role_block(bagel, tmp_path):
 
 def test_a_replys_image_comes_back_in_the_next_user_turn(bagel, tmp_path):
     """A client appends the assistant message a chat response carries and goes on."""
-    reply = _build_response("bagel", "chatcmpl-0", [
-        SimpleNamespace(modality="text", data=b"Here it is."),
-        SimpleNamespace(modality="image", data=b"\x89PNG"),
-    ], 24000)["choices"][0]["message"]
+    png_url = f"data:image/png;base64,{base64.b64encode(b'\\x89PNG').decode('ascii')}"
+    reply = {
+        "role": "assistant",
+        "content": [
+            {"type": "text", "text": "Here it is."},
+            {"type": "image_url", "image_url": {"url": png_url}},
+        ],
+    }
     messages = [
         {"role": "user", "content": "Draw a red cube."},
         reply,
@@ -599,12 +603,13 @@ def test_qwen_schedule_walks_the_plan():
     schedule = Qwen3OmniModel._build_thinker_prefill_schedule(model, mods)
     # each attachment's walk takes its own tensors and its step's text, the
     # text before it (one span) and, for the last, the text after it
-    assert schedule == [
-        ("prefill_vision", {"text_inputs": "text_inputs.0", "pixel_values": "pixel_values.0",
-                            "image_grid_thw": "image_grid_thw.0"}, 1),
-        ("prefill_vision", {"text_inputs": "text_inputs.1", "pixel_values": "pixel_values.1",
-                            "image_grid_thw": "image_grid_thw.1"}, 1),
+    assert [(prefill.walk, prefill.bind, prefill.text_before) for prefill in schedule] == [
+        ("prefill_vision", {"text_inputs": "text_inputs.0", "pixel_values": "pixel_values.0"}, 1),
+        ("prefill_vision", {"text_inputs": "text_inputs.1", "pixel_values": "pixel_values.1"}, 1),
         ("prefill_audio", {"text_inputs": "text_inputs.2", "audio_features": "audio_features.0"}, 1),
+    ]
+    assert [(prefill.item.modality, prefill.item.index) for prefill in schedule] == [
+        ("image", 0), ("image", 1), ("audio", 0),
     ]
 
 
@@ -689,7 +694,7 @@ def test_bagel_lays_each_image_out_in_schedule_order_by_its_own_file_over_its_vi
     bagel, modalities, image_preprocess,
 ):
     output, images = _laid_out(bagel, modalities, image_preprocess=image_preprocess)
-    layout = output.metadata["kv_layout"]["kv"]["main"].spans
+    layout = output.metadata["state_layout"]["kv"]["main"].spans
     schedule = bagel._build_prefill_schedule(
         input_modalities=modalities, is_understanding=True, role_turns=output.metadata["role_turns"],
         input_signals=output.new_input_tensors,
@@ -723,7 +728,7 @@ def test_bagel_keys_an_understood_image_and_otherwise_only_a_leading_text_span(b
     }
 
     keyed = {
-        name: _laid_out(bagel, *case)[0].metadata["kv_layout"]["kv"]["main"].keyed_spans
+        name: _laid_out(bagel, *case)[0].metadata.get("keyed_spans", {}).get("kv", {}).get("main")
         for name, case in cases.items()
     }
 
@@ -798,7 +803,7 @@ def test_a_chat_ending_on_images_prefills_what_upstream_interleave_inference_doe
         else:
             prefilled.append(("image", int(signal.removeprefix("image_inputs."))))
     assert prefilled == reference, "a chat ending on images prefills another prompt than upstream BAGEL's"
-    layout = output.metadata["kv_layout"]["kv"]["main"].spans
+    layout = output.metadata["state_layout"]["kv"]["main"].spans
     assert [span.walk for span in layout] == [walk for walk, _, _ in schedule], (
         "the layout names its writes in another order than the walks make them"
     )

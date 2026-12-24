@@ -33,7 +33,7 @@ AUDIO_ATTN = "audio_attn"
 # the shared ViT node (`PackedBlockLoopEncoder`) reads `keys`' one
 VISION_ATTN = keys.VISION_ATTN
 # What each encoder's attention reads, and what the Talker keeps per request.
-AUDIO_TOKENS, VISION_TOKENS = "audio_tokens", "vision_tokens"
+AUDIO_TOKENS, VISION_TOKENS = "audio_tokens", keys.VISION_TOKENS
 TALKER_TEXT = "talker_text"
 
 THINKER_POS = "thinker_pos"
@@ -462,6 +462,11 @@ class Qwen3OmniModelConfig:
     talker: TalkerConfig = field(default_factory=TalkerConfig)
     code_predictor: CodePredictorConfig = field(default_factory=CodePredictorConfig)
     code2wav: Code2WavConfig = field(default_factory=Code2WavConfig)
+
+    # --- Serving ----------------------------------------------------------
+    # The Thinker's decode and prefill capture ladder, whose top is its batch
+    # cap (``model_kwargs.thinker_capture_batch_sizes``); None for the default.
+    thinker_capture_batch_sizes: list[int] | None = None
 
     def __post_init__(self) -> None:
         # Sanity check: all codec special token IDs must be < the Talker's

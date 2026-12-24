@@ -383,7 +383,7 @@ def _engine(rank, group, kv, prefix_cache, graph_runtime):
     from mstar.engine.resources import StepRunner
 
     sub = _submodule_class()(group, rank)
-    engine = Engine(graph_runtime=graph_runtime, autocast_dtype=None)
+    engine = Engine(graph_runtime=graph_runtime)
     if rank == 0:
         engine._tp_leader_nodes, engine._resident_delta = {NODE}, OffloadDelta.new()
         # as `Engine.__init__` wires it on rank 0, so the follower replays rank 0's reservations
@@ -701,12 +701,12 @@ def _probe(engine, rid, tokens):
     from mstar.engine.resources.step import StepContext
     engine.add_request(rid, {KV: _kv_config(tokens)})
     batch = SimpleNamespace(
-        node_name=NODE, request_ids=(rid,),
+        node_name=NODE, request_ids=(rid,), chunk_ranges={},
         step_context=StepContext(request_ids=(rid,), graph_walk=TEXT_WALK, slot=0, capture=False),
     )
     hits = engine.decide_cached_prefix(batch)
     leases = hits.get(rid, {})
-    return {label: list(lease.pages) for label, lease in leases.items()}
+    return {label: lease.pages() for label, lease in leases.items()}
 
 
 def _reporting_failures(all_reduce, rank, outbox):

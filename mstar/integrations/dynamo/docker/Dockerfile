@@ -12,7 +12,7 @@
 # The default is CUDA 13, which needs an r580+ driver: flash-attn publishes
 # its torch 2.10 wheel only for CUDA 13. For an r570 host, override these
 # together and supply a flash-attn wheel built from source for cu12 and
-# torch 2.10 (docs/installation.rst):
+# torch 2.10 (docs/mintlify/installation.mdx#manual-installs):
 #   --build-arg CUDA_IMAGE=docker.io/nvidia/cuda:12.8.1-devel-ubuntu24.04
 #   --build-arg TORCH_INDEX=https://download.pytorch.org/whl/cu128
 #   --build-arg FLASH_ATTN_WHEEL=<your cu12 torch2.10 wheel>
@@ -36,7 +36,7 @@ ARG TORCHAUDIO_VERSION=2.10.0
 # torchcodec against this torch fails at runtime with undefined symbols.
 ARG TORCHCODEC_VERSION=0.10.0
 # flash-attn ships no PyPI wheels; install the GitHub release wheel whose
-# cu1x / torchX.Y / cpXY tags match the torch above (docs/installation.rst).
+# cu1x / torchX.Y / cpXY tags match the torch above (docs/mintlify/installation.mdx#manual-installs).
 ARG FLASH_ATTN_WHEEL=https://github.com/Dao-AILab/flash-attention/releases/download/v2.8.3/flash_attn-2.8.3+cu13torch2.10cxx11abiTRUE-cp312-cp312-linux_x86_64.whl
 # Mooncake publishes one wheel per CUDA major: -cuda13 here, plain
 # mooncake-transfer-engine (the extras' default) for CUDA 12.
@@ -92,19 +92,25 @@ RUN uv pip install --python /opt/mstar/venv/bin/python -e ".[all]" \
         "setuptools>=78.1.1"
 
 # Qwen3-TTS's speech tokenizer is not in [all]: --no-deps keeps its
-# transformers==4.57.3 pin out of the environment (docs/installation.rst).
+# transformers==4.57.3 pin out of the environment (docs/mintlify/installation.mdx#manual-installs).
 RUN uv pip install --python /opt/mstar/venv/bin/python --no-deps "qwen-tts==0.1.1"
 
-# The graph runtime is Rust, and an editable install does not compile it. The
-# toolchain rust-toolchain.toml pins goes away again once the extension is in
-# the venv.
+# The graph runtime is Rust, and an editable install compiles neither it nor
+# mstar-server, the HTTP frontend mstar serve runs by default. The binary goes
+# on PATH, where find_server_binary looks, and the build fails if mstar serve
+# would not find it there. The toolchain rust-toolchain.toml pins goes away
+# again once both are built.
 RUN export RUSTUP_HOME=/tmp/rustup CARGO_HOME=/tmp/cargo PATH=/tmp/cargo/bin:$PATH \
     && curl --proto '=https' --retry 3 --retry-delay 2 --tlsv1.2 -sSf https://sh.rustup.rs \
         | sh -s -- -y --no-modify-path --profile minimal --default-toolchain none \
     && rustup toolchain install \
     && rustup default "$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)" \
     && uv pip install --python /opt/mstar/venv/bin/python ./rust \
-    && rm -rf /tmp/rustup /tmp/cargo rust/target
+    && cargo build --release --locked --manifest-path rust/server/Cargo.toml \
+    && install -m 755 rust/server/target/release/mstar-server /usr/local/bin/mstar-server \
+    && rm -rf /tmp/rustup /tmp/cargo rust/target rust/server/target \
+    && /opt/mstar/venv/bin/python -B -c "from mstar.api_server.rust_frontend import find_server_binary; \
+        found = find_server_binary(); assert found == '/usr/local/bin/mstar-server', found"
 
 # Mooncake's default wheel is built for CUDA 12 (it links libcudart.so.12), so
 # a CUDA 13 image swaps it for the -cuda13 build of the version the extras

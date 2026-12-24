@@ -15,7 +15,13 @@ from mstar.engine.resources.attn.base import (
     one_token_rows,
     own_queries,
 )
-from mstar.engine.resources.attn.config import AttentionStep, refuse_context_only
+from mstar.engine.resources.attn.config import (
+    FA3_VERIFY_MAX_ROWS,
+    FA3_VERIFY_MAX_SPAN,
+    AttentionStep,
+    VerifyBackend,
+    refuse_context_only,
+)
 from mstar.engine.resources.attn.workspace import Workspace
 from mstar.engine.resources.attn.wrappers import (
     FlashInferDecodeWrapper,
@@ -40,6 +46,7 @@ from mstar.utils.profiler import PhaseLaps
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
+    from mstar.engine.resources.attn.fa3_paged import FA3PagedWrapper
     from mstar.engine.resources.context_parallel import ShareCapture
     from mstar.engine.resources.resident import CapturedResidentStep
 
@@ -62,10 +69,21 @@ class FlashInferManager(PlacedAttention):
         decode_fmha: bool = False,
         layers: tuple[int, ...] | None = None,
         sm_scale: float | None = None,
+        hide_last: int = 0,
+        verify_span: int = 1,
+        verify_backend: VerifyBackend = VerifyBackend.AUTO,
     ):
         super().__init__(kv_cache, device, dtype, kv_config)
+        # the keys each row appends that its queries don't see (`AttentionConfig.hide_last`), cut off the host plan
+        self._hide_last = hide_last
+        if hide_last:
+            # a split step plans each rank's share of a row, which the cut doesn't follow
+            self.supports_split_steps = False
         self._splits = {split.combined_walk: split for split in splits}
         self._max_rows_in_combined = max_rows_in_combined or {}
+        # False where decode without tensor cores is faster (FlashInfer on
+        # ROCm, see `flashinfer_kwargs`)
+        self._decode_tensor_cores = decode_tensor_cores
         # FlashInfer counts preceding positions; M* counts the current token too.
         self._window_left = -1 if sliding_window is None else sliding_window - 1
         # The index of the group of the pool's layers this reads (`PagedKVConfig.groups`): the
@@ -95,7 +113,6 @@ class FlashInferManager(PlacedAttention):
             backend=backend,
             sm_scale=sm_scale,
         )
-        self._decode_tensor_cores = decode_tensor_cores
         self._decode_fmha = (
             decode_fmha and dtype == torch.bfloat16 and sliding_window is None
             and fmha_decode_applies(device)
@@ -107,6 +124,52 @@ class FlashInferManager(PlacedAttention):
         self._step_qo: dict[str, torch.Tensor] = {}
         # walk -> whether its captured decode kernels see a row's length per replay
         self._repeat_walks: dict[str, bool] = {}
+
+        # whether verify steps (causal, or a draft block's) run on FA3's paged kernel, its rows' most queries, and its
+        # eager wrappers by (label, slot)
+        self._verify_fa3 = verify_span > 1 and self._verify_on_fa3(verify_backend, verify_span, sliding_window)
+        self._verify_span = verify_span
+        self._verify_wrappers: dict[tuple[str, int], "FA3PagedWrapper"] = {}
+
+    def _verify_on_fa3(self, backend: VerifyBackend, span: int, sliding_window: int | None) -> bool:
+        """Whether verify steps run on FA3's paged kernel. ``auto`` takes it wherever it can run
+        this pool's verify steps and FlashInfer elsewhere; ``fa3`` is refused here, at load, where it can't."""
+        if backend is VerifyBackend.FLASHINFER:
+            return False
+        reason = self._fa3_verify_refusal(span, sliding_window)
+        if reason is None:
+            return True
+        if backend is VerifyBackend.FA3:
+            raise ValueError(
+                f"attention over KV {self._kv_cache_name!r}: verify_backend fa3, but {reason}: name auto or flashinfer"
+            )
+        # on Hopper, where FA3 measured faster than FlashInfer's default kernel, the reason is worth acting on
+        log = logger.warning if current_platform.cuda_capability(self._device) == (9, 0) else logger.info
+        log("attention over KV %r: verify steps run on FlashInfer, since FA3's paged kernel can't: %s",
+            self._kv_cache_name, reason)
+        return False
+
+    def _fa3_verify_refusal(self, span: int, sliding_window: int | None) -> str | None:
+        """Why FA3's paged kernel can't run this pool's verify steps of up to ``span`` queries, or None."""
+        from mstar.engine.resources.attn.fa3_paged import fa3_paged_unavailable_reason
+
+        cfg = self._kv_config
+        group = cfg.num_qo_heads // cfg.num_kv_heads
+        reason = fa3_paged_unavailable_reason(self._device, cfg.head_dim, self._dtype)
+        if reason is not None:
+            return reason
+        if self._sm_scale is not None:
+            return f"the wrapper runs the kernel's default scale, not sm_scale {self._sm_scale}"
+        if sliding_window is not None:
+            return "the wrapper plans no sliding window"
+        if cfg.context_parallel:
+            return "the pool is placed over ranks (context_parallel)"
+        if span > FA3_VERIFY_MAX_SPAN:
+            return f"verify span {span} is past the widest it is checked at, {FA3_VERIFY_MAX_SPAN}"
+        if span * group > FA3_VERIFY_MAX_ROWS:
+            return (f"over 128-token pages its causal kernel reads past a row's length once span x GQA group "
+                    f"passes {FA3_VERIFY_MAX_ROWS}, and verify span {span} x group {group} is {span * group}")
+        return None
 
     def bind_dependencies(self, resources) -> None:
         # the pool, built, has paged its groups for its placement (`PagedKVConfig.placed_groups`)
@@ -182,12 +245,28 @@ class FlashInferManager(PlacedAttention):
     def resident_refusal(self) -> str | None:
         if self._window_left >= 0:
             return "a sliding window reads pages a resident row no longer holds"
+        if self._verify_span > 1 and not self._verify_fa3:
+            return (f"its verify steps of {self._verify_span} entries a row read their pages on FlashInfer's host "
+                    "plan; only FA3's verify kernel takes them off the tables")
+        if self._hide_last and not self._verify_fa3:
+            return "hide_last cuts each row's keys on the host plan, which a resident step's graph builds itself"
         return None
+
+    def resident_span(self) -> int:
+        # FA3's verify kernel reads a whole block a row off the tables (`resident_refusal`)
+        return self._verify_span
 
     def resident_gather(self, step: "CapturedResidentStep") -> None:
         # planned per label of its KV cache's plan, so its wrapper is under that stream's label
         pool, stream = self._kv_cache_name, step.streams[self._kv_cache_name]
         wrapper = self._cg_plan_states.get(CGSlotKey(bucket=step.bucket, slot=step.slot, label=stream.label))
+        if stream.span > 1 or self._hide_last:
+            from mstar.engine.resources.attn.fa3_paged import FA3PagedWrapper
+
+            if not isinstance(wrapper, FA3PagedWrapper) or stream.reads or wrapper.span != stream.span:
+                # a host plan of a resident step plans one query a row, and none cuts hidden keys
+                raise ValueError(f"attention over KV {pool!r}: a resident step of {stream.span} entries a row on walk "
+                                 f"{step.bucket.graph_walk!r}, which only FA3's verify kernel of that span reads")
         if wrapper is not None and wrapper.plans_in_graph and not stream.reads:
             table = step.block_tables[pool]
             wrapper.gather_resident(step.store, step.slots, step.buffers.kv_len[pool], table.stride, table.col)
@@ -216,10 +295,42 @@ class FlashInferManager(PlacedAttention):
         self._default_layer_idx = layer_idx
 
     def fingerprint(self) -> bytes:
-        if self._window_left == -1 and self._sm_scale is None:
+        if self._window_left == -1 and self._sm_scale is None and not self._hide_last:
             return super().fingerprint()
-        # the window and scale shape every later layer's K/V
-        return fingerprint(type(self).__name__, self._window_left, self._sm_scale)
+        # the window, scale and hidden keys shape every later layer's K/V; hiding none keeps the fingerprint it had
+        hidden = (self._hide_last,) if self._hide_last else ()
+        return fingerprint(type(self).__name__, self._window_left, self._sm_scale, *hidden)
+
+    def _verify_wrapper(self, label: str, num_rows: int, lease: SlotLease | None, slot: int) -> "FA3PagedWrapper":
+        """FA3's paged wrapper for a verify step, of rows of up to the pool's verify span: per (bucket,
+        slot, label) among the captured wrappers under a lease, and per (label, slot) eager."""
+        # imported here, so a node that never verifies on FA3 never loads flash_attn_3
+        from mstar.engine.resources.attn.fa3_paged import FA3PagedWrapper
+
+        captured = lease is not None
+        key = CGSlotKey(bucket=lease.bucket, slot=lease.slot, label=label) if captured else (label, slot)
+        wrapper = (self._cg_plan_states if captured else self._verify_wrappers).get(key)
+        if wrapper is None:
+            page_size = self._group.page_size
+            # every verify step this attention routes here is one kind: causal, or a draft block's (`hide_last`,
+            # which refuses a causal step) over the keys the host plan already cut
+            wrapper = FA3PagedWrapper(
+                page_size=page_size, table_width=self._kv_config.block_table_width(page_size), device=self._device,
+                span=self._verify_span, causal=not self._hide_last, batch_size=num_rows, accelerator_graph=captured,
+                dtype=self._dtype, hidden=self._hide_last,
+            )
+            (self._cg_plan_states if captured else self._verify_wrappers)[key] = wrapper
+        if not isinstance(wrapper, FA3PagedWrapper):
+            raise ValueError(f"attention over KV {self._kv_cache_name!r}: captured bucket {lease.bucket} plans a "
+                             f"verify step at {label!r}, and its graph holds another kind's kernel")
+        return wrapper
+
+    def _captured_on_fa3(self, lease: SlotLease, label: str) -> bool:
+        """Whether a bucket's graph at ``label`` holds FA3's verify kernel, which no other step may replay."""
+        from mstar.engine.resources.attn.fa3_paged import FA3PagedWrapper
+
+        captured = self._cg_plan_states.get(CGSlotKey(bucket=lease.bucket, slot=lease.slot, label=label))
+        return isinstance(captured, FA3PagedWrapper)
 
     def _cg_wrapper(
         self, lease: SlotLease, label: str, num_rows: int, force_prefill: bool,
@@ -345,16 +456,15 @@ class FlashInferManager(PlacedAttention):
                 label, slot, is_decode, dict(self._wrapper_kv_kwargs),
             )
         if wrapper is None:
-            workspace = self._workspaces.get(label, slot)
+            kwargs = dict(self._wrapper_kv_kwargs)
             if is_decode:
-                wrapper = FlashInferDecodeWrapper(
-                    workspace_buffer=workspace,
-                    use_tensor_cores=self._decode_tensor_cores,
-                    **self._wrapper_kv_kwargs,
-                )
+                cls = FlashInferDecodeWrapper
+                kwargs["use_tensor_cores"] = self._decode_tensor_cores
             else:
-                wrapper = FlashInferPrefillWrapper(workspace_buffer=workspace, **self._wrapper_kv_kwargs)
-            self._eager_plan_states[key] = wrapper
+                cls = FlashInferPrefillWrapper
+            wrapper = self._eager_plan_states[key] = cls(
+                workspace_buffer=self._workspaces.get(label, slot), **kwargs,
+            )
         return wrapper
 
     def paged_kernel(self, workspace, decode, kwargs, max_total_tokens):
@@ -396,6 +506,8 @@ class FlashInferManager(PlacedAttention):
         refuse_context_only(step, type(self).__name__)
         if self._window_left >= 0 and not step.causal:
             raise ValueError("sliding_window requires causal attention")
+        if self._hide_last and step.causal:
+            raise ValueError("hide_last hides keys of a non-causal step, and this step is causal")
         self.reset_default_cursors()
         lease = ctx.slot_lease
         assert not ctx.is_preplan or lease is not None, (
@@ -432,6 +544,10 @@ class FlashInferManager(PlacedAttention):
         laps = PhaseLaps(f"{ctx.plan_phase}.attn.")
         for label, kv_out in plan_outputs.items():
             indptrs = kv_out.cpu_indptrs
+            if self._hide_last:
+                # no split step, placed pool or resident step reaches here (`supports_split_steps`,
+                # `_build_backend`, `resident_refusal`), whose plans don't go through these indptrs
+                indptrs = indptrs.hide_last(self._group.page_size, self._hide_last)
             r = None if shard_plan is None else shard_plan.ranges.get(label)
             if r is not None and self._split_exchange == "kv_gather":
                 # this rank's own queries over the whole step's keys, every rank storing the
@@ -450,6 +566,17 @@ class FlashInferManager(PlacedAttention):
                 wrapper.plan(kv_out, r.counts, causal=step.causal)
                 plan_states[label] = wrapper
                 continue
+            if self._verify_fa3 and step.verify and (step.causal or self._hide_last):
+                fa3 = self._verify_wrapper(label, indptrs.qo_indptr.shape[0] - 1, lease, ctx.slot)
+                # A resident step's FA3 took its tables and lengths in the graph (`resident_gather`), and where
+                # another attention reads the pool lengths-only the plan has no pages to stage
+                if ctx.resident is None or (lease.bucket, self._kv_cache_name) not in ctx.resident.lengths_only:
+                    fa3.plan(dtype=self._dtype, **indptrs.to_kwargs_dict())
+                plan_states[label] = fa3
+                continue
+            if self._verify_fa3 and lease is not None and self._captured_on_fa3(lease, label):
+                raise ValueError(f"attention over KV {self._kv_cache_name!r}: captured bucket {lease.bucket} "
+                                 f"verified on FA3 at {label!r}, and now plans a step that isn't a verify step")
             if lease is not None:
                 num_rows = indptrs.qo_indptr.shape[0] - 1
                 wrapper = self._cg_wrapper(lease, label, num_rows, ctx.force_prefill)

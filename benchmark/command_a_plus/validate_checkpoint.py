@@ -170,19 +170,21 @@ class Runtime:
         self.model = CommandAPlusModel(str(args.checkpoint), max_seq_len=args.context)
         started = time.perf_counter()
         self.node = self.model.get_submodule("LLM", device=torch.device("cuda", group.rank),
-                                             tp_group=group, autocast_dtype=torch.bfloat16)
+                                             tp_group=group, precision=self.model.get_node_precision("LLM"))
         torch.cuda.synchronize()
         self.load_seconds = time.perf_counter() - started
         print(f"rank {group.rank}: weights loaded in {self.load_seconds:.1f}s", flush=True)
         # Every rank runs its own encoder here, instead of receiving rank 0's output.
-        self.vision = self.model.get_submodule("vision_encoder", device=torch.device("cuda", group.rank),
-                                               autocast_dtype=torch.bfloat16) if args.images else None
+        self.vision = self.model.get_submodule(
+            "vision_encoder", device=torch.device("cuda", group.rank),
+            precision=self.model.get_node_precision("vision_encoder"),
+        ) if args.images else None
         specs = {spec.resource_key: spec for spec in node_resources(self.model)}
         # as a server resolves them, so the pool keeps the local layers' window
         apply_yaml_overrides(list(specs.values()), {"resources": {KV_CACHE: {"max_num_pages": 256}}})
         transfer = TransferEngineInfo(f"validation_{group.rank}", "validation", LocalTransferEngine("localhost"))
         self.resources = {key: build_resource(spec, EngineResourceInfo(
-            device=torch.device("cuda", group.rank), kv_dtype=torch.bfloat16,
+            device=torch.device("cuda", group.rank), compute_dtype=torch.bfloat16,
             joint_comm_group=JointGroups(group, CommGroup.trivial(), group), transfer_engine_info=transfer,
             needs_remote_transfer=False, dependencies={dep: specs[dep] for dep in spec.depends_on()},
         )) for key, spec in specs.items()}

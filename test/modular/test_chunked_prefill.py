@@ -58,6 +58,15 @@ def test_the_floor_takes_a_short_remainder_whole_not_padded():
     assert take["p"] == 50 and take["q"] == 198 and not dropped
 
 
+@pytest.mark.parametrize("fill", [fill_token_budget_in_start_order, fill_token_budget])
+def test_the_oldest_prompt_keeps_room_to_finish_below_the_chunk_floor(fill):
+    # Taking the newest row back each step would leave the oldest stuck at six tokens.
+    prompts = {"old": 6, "a": 5, "b": 5, "new": 1}
+    take, dropped = fill(list(prompts), prompts, set(prompts), 16, min_chunk=8, align=8)
+    assert take == {"old": 6, "a": 5, "b": 5}
+    assert dropped == {"new"}
+
+
 def test_a_share_under_the_floor_cuts_fewer_rows_within_budget():
     prompts = {f"p{i}": 1000 for i in range(20)}
     take, dropped = fill_token_budget(list(prompts), prompts, set(prompts), 2048, 128)
@@ -490,6 +499,15 @@ def test_a_row_its_model_will_not_cut_is_measured_whole():
     assert (info.seq_len, info.cached_prefix) == (10, 0)
 
 
+def test_the_next_steps_length_leaves_out_its_cached_prefix():
+    engine = _keyed_engine(_KeyedPrompt(10), matched=4)
+    engine._submodules["LLM"].resources = {
+        name: SimpleNamespace(next_step_len=lambda *_, n=n: n) for name, n in (("kv", 10), ("rope", None))
+    }
+
+    assert engine.next_step_len("LLM", "prefill", None, 0) == 6
+
+
 def test_the_first_chunk_applies_the_prefix_it_starts_past():
     engine = _keyed_engine(_KeyedPrompt(10), matched=4)
 
@@ -648,53 +666,49 @@ def test_a_continuing_decode_row_is_estimated_at_one_token():
 # ── engine: the serving config's max_batch_tokens ──────────────────────
 
 
-def _budgeted_engine(align: int = 1):
-    """An engine whose LLM node carries a resource declaring ``align`` (`Resource.chunk_alignment`)."""
-    from types import SimpleNamespace
-
-    from mstar.model.submodule_base import ChunkingPolicy
+def _configured_engine(config, policies, walks, combined=None, align: int = 1):
+    """An engine serving a model of ``policies`` and ``walks`` under ``config``, whose LLM node carries a
+    resource declaring ``align`` (`Resource.chunk_alignment`)."""
     from mstar.testing_utils.engine import make_engine, make_mgmt
     from mstar.testing_utils.resource import make_resource
 
     state = make_resource(chunk_alignment=align)
     engine = make_engine(_submodules={"LLM": make_mgmt(submodule=SimpleNamespace(), resources={"state": state})})
-    engine.set_chunking_policies({
-        ("LLM", "prefill"): ChunkingPolicy(walks=("prefill",), max_batch_tokens=512),
-        ("LLM", "vision"): ChunkingPolicy(walks=("vision",), max_batch_tokens=2048),
-    })
+    engine.configure_chunking(make_model(
+        chunking_policy_of=lambda: policies, get_graph_walk_graphs=lambda: dict.fromkeys(walks),
+        combined_walk_of=lambda: combined or {},
+    ), config)
     return engine
 
 
+def _budgeted_engine(config, align: int = 1, chunkable: bool = False):
+    return _configured_engine(config, {
+        ("LLM", "prefill"): ChunkingPolicy(walks=("prefill",), chunkable=chunkable, max_batch_tokens=512),
+        ("LLM", "vision"): ChunkingPolicy(walks=("vision",), chunkable=chunkable, max_batch_tokens=2048),
+    }, {"prefill", "vision", "decode"}, align=align)
+
+
 def test_a_node_budget_overrides_every_budgeted_walk():
-    engine = _budgeted_engine()
-    engine.set_token_budgets({"LLM": 64, "other_worker_node": 8}, {"prefill", "vision", "decode"})
+    engine = _budgeted_engine({"max_batch_tokens": {"LLM": 64, "other_worker_node": 8}})
 
     budgets = [engine.get_max_batch_tokens("LLM", w) for w in ("prefill", "vision", "decode")]
     assert budgets == [64, 64, None]
 
 
 def test_a_walk_budget_wins_and_null_turns_chunking_off():
-    engine = _budgeted_engine()
-    engine.set_token_budgets({"LLM": {"prefill": None, "vision": 4096}}, {"prefill", "vision"})
+    engine = _budgeted_engine({"max_batch_tokens": {"LLM": {"prefill": None, "vision": 4096}}})
 
     assert engine.get_max_batch_tokens("LLM", "prefill") is None
     assert engine.get_max_batch_tokens("LLM", "vision") == 4096
 
 
 def test_a_node_the_worker_will_not_chunk_keeps_no_budget():
-    """Chunking is off under TP/SP, so the node's walks report no budget and
+    """Chunking is off under SP, so the node's walks report no budget and
     no chunking whatever the model declares -- the scheduler then takes the
     same path as a walk the model never budgeted."""
-    engine = _budgeted_engine()
-    engine.set_chunking_policies({
-        ("LLM", "prefill"): ChunkingPolicy(
-            walks=("prefill",), chunkable=True, max_batch_tokens=512),
-        ("LLM", "vision"): ChunkingPolicy(
-            walks=("vision",), chunkable=True, max_batch_tokens=2048),
-    })
-    engine.set_token_budgets(
-        {"LLM": {"vision": 4096}}, {"prefill", "vision"}, no_chunking={"LLM"},
-    )
+    engine = _budgeted_engine({
+        "max_batch_tokens": {"LLM": {"vision": 4096}}, "node_groups": [{"node_names": ["LLM"], "sp_size": 2}],
+    }, chunkable=True)
 
     assert engine.get_max_batch_tokens("LLM", "prefill") is None
     assert engine.get_max_batch_tokens("LLM", "vision") is None
@@ -702,32 +716,25 @@ def test_a_node_the_worker_will_not_chunk_keeps_no_budget():
 
 
 def test_a_budget_the_model_does_not_set_is_refused():
-    import pytest
-
-    engine = _budgeted_engine()
     with pytest.raises(ValueError, match="no budget there"):
-        engine.set_token_budgets({"LLM": {"decode": 8}}, {"prefill", "decode"})
+        _budgeted_engine({"max_batch_tokens": {"LLM": {"decode": 8}}})
     with pytest.raises(ValueError, match="never runs"):
-        engine.set_token_budgets({"LLM": {"prefil": 8}}, {"prefill"})
+        _budgeted_engine({"max_batch_tokens": {"LLM": {"prefil": 8}}})
     with pytest.raises(ValueError, match="positive int"):
-        engine.set_token_budgets({"LLM": 0}, {"prefill"})
+        _budgeted_engine({"max_batch_tokens": {"LLM": 0}})
 
 
 def test_the_chunk_floor_defaults_to_128_and_a_serving_config_can_set_it():
-    import pytest
-
-    engine = _budgeted_engine()
-    engine.set_token_budgets({}, {"prefill"})
+    engine = _budgeted_engine({})
     assert engine.min_chunk_tokens(512) == 128
     # never more than the budget itself
     assert engine.min_chunk_tokens(64) == 64
 
-    engine.set_token_budgets({}, {"prefill"}, min_chunk_tokens=32)
-    assert engine.min_chunk_tokens(512) == 32
+    assert _budgeted_engine({"min_chunk_tokens": 32}).min_chunk_tokens(512) == 32
 
     for bad in (0, -1, True, 1.5, None):
         with pytest.raises(ValueError, match="min_chunk_tokens"):
-            engine.set_token_budgets({}, {"prefill"}, min_chunk_tokens=bad)
+            _budgeted_engine({"min_chunk_tokens": bad})
 
 
 # ── engine: budgets under a combined walk ──────────────────────────────
@@ -736,61 +743,49 @@ COMBINED = {("LLM", "prefill"): "mixed", ("LLM", "decode"): "mixed"}
 WALKS = {"prefill", "decode"}
 
 
-def _mixed_engine(align: int = 1):
-
-    from mstar.model.submodule_base import ChunkingPolicy
-
-    engine = _budgeted_engine(align)
-    engine.set_chunking_policies({
-        ("LLM", "prefill"): ChunkingPolicy(
-            walks=("prefill",), chunkable=True, max_batch_tokens=512),
+def _mixed_engine(max_batch_tokens=None, override_mixed: bool = False, align: int = 1):
+    return _configured_engine({
+        "max_batch_tokens": max_batch_tokens, "can_override_mixed_max_tokens": {"LLM": override_mixed},
+    }, {
+        ("LLM", "prefill"): ChunkingPolicy(walks=("prefill",), chunkable=True, max_batch_tokens=512),
         ("LLM", "mixed"): ChunkingPolicy(walks=("mixed",), max_batch_tokens=1024),
-    })
-    return engine
+    }, WALKS, COMBINED, align)
 
 
 def test_a_walk_budget_inside_a_combined_walk_is_refused_without_the_flag():
     """Its steps run under the combined walk's budget, so it would do nothing."""
-    import pytest
-
-    engine = _mixed_engine()
     with pytest.raises(ValueError, match="can_override_mixed_max_tokens for LLM"):
-        engine.set_token_budgets({"LLM": {"prefill": 64}}, WALKS, COMBINED)
+        _mixed_engine({"LLM": {"prefill": 64}})
 
 
 def test_the_combined_walk_itself_takes_a_budget():
-    engine = _mixed_engine()
-    engine.set_token_budgets({"LLM": {"mixed": 256}}, WALKS, COMBINED)
+    engine = _mixed_engine({"LLM": {"mixed": 256}})
 
     assert engine.get_max_batch_tokens("LLM", "mixed") == 256
     assert engine.walk_token_caps("LLM", "mixed") is None
 
 
 def test_with_the_flag_a_walk_budget_caps_its_rows_in_a_mixed_step():
-    engine = _mixed_engine()
-    engine.set_token_budgets({"LLM": {"prefill": 64}}, WALKS, COMBINED, override_mixed={"LLM"})
+    engine = _mixed_engine({"LLM": {"prefill": 64}}, override_mixed=True)
 
     assert engine.get_max_batch_tokens("LLM", "mixed") == 1024
     assert engine.walk_token_caps("LLM", "mixed") == {"prefill": 64}
 
 
 def test_with_the_flag_the_models_own_walk_budget_caps_too():
-    engine = _mixed_engine()
-    engine.set_token_budgets({}, WALKS, COMBINED, override_mixed={"LLM"})
+    engine = _mixed_engine(override_mixed=True)
 
     assert engine.walk_token_caps("LLM", "mixed") == {"prefill": 512}
 
 
 def test_without_the_flag_a_combined_step_has_no_walk_caps():
     engine = _mixed_engine()
-    engine.set_token_budgets({}, WALKS, COMBINED)
 
     assert engine.walk_token_caps("LLM", "mixed") is None
 
 
 def test_with_the_flag_a_null_walk_budget_turns_its_chunking_off():
-    engine = _mixed_engine()
-    engine.set_token_budgets({"LLM": {"prefill": None}}, WALKS, COMBINED, override_mixed={"LLM"})
+    engine = _mixed_engine({"LLM": {"prefill": None}}, override_mixed=True)
 
     assert not engine.supports_chunked_prefill("LLM", "prefill")
     assert engine.walk_token_caps("LLM", "mixed") is None
@@ -799,33 +794,40 @@ def test_with_the_flag_a_null_walk_budget_turns_its_chunking_off():
 def test_a_budget_under_the_chunk_alignment_is_refused_and_one_under_three_is_warned(caplog):
     """A cut chunk is a whole number of alignments: under one, every cut would run past the
     budget, and under three, up to an alignment of each step can go unused."""
-    engine = _mixed_engine(align=128)
     with pytest.raises(ValueError, match="LLM/mixed: 64 is under the 128-token chunk alignment"):
-        engine.set_token_budgets({"LLM": {"mixed": 64}}, WALKS, COMBINED)
+        _mixed_engine({"LLM": {"mixed": 64}}, align=128)
 
     with caplog.at_level("WARNING", logger="mstar.engine.engine"):
-        engine.set_token_budgets({"LLM": {"mixed": 300}}, WALKS, COMBINED)
+        _mixed_engine({"LLM": {"mixed": 300}}, align=128)
     assert [r.getMessage().split(":")[0] for r in caplog.records] == ["max_batch_tokens for LLM/mixed"]
 
     caplog.clear()
     with caplog.at_level("WARNING", logger="mstar.engine.engine"):
-        _mixed_engine(align=128).set_token_budgets({}, WALKS, COMBINED)
+        _mixed_engine(align=128)
     assert not caplog.records
 
 
 def test_a_budget_the_scheduler_never_cuts_by_is_not_held_to_the_alignment():
-    engine = _budgeted_engine(align=128)
-    engine.set_token_budgets({"LLM": 64}, {"prefill", "vision"})
+    engine = _budgeted_engine({"max_batch_tokens": {"LLM": 64}}, align=128)
     assert engine.get_max_batch_tokens("LLM", "prefill") == 64
+
+
+def test_a_row_takes_the_alignment_of_any_resource_that_keeps_its_state_at_a_chunk_end():
+    from mstar.testing_utils.engine import make_engine, make_mgmt
+    from mstar.testing_utils.resource import make_resource
+
+    engine = make_engine(_submodules={"LLM": make_mgmt(resources={
+        "state": make_resource(chunk_alignment=4, unaligned_rows=lambda rids: [r for r in rids if r != 1]),
+        "other": make_resource(chunk_alignment=4, unaligned_rows=lambda rids: [r for r in rids if r != 2]),
+        "cuts_anywhere": make_resource(),
+    })})
+    assert engine.unaligned_rows("LLM", {1, 2, 3}) == {3}
 
 
 def test_a_step_relabelled_to_one_walk_is_checked_against_its_combined_budget(caplog):
     """A step of only prompt rows runs as ``prefill`` but was scheduled under
     ``mixed``'s budget; the walk's own cap is not what the step is held to."""
-    from types import SimpleNamespace
-
-    engine = _mixed_engine()
-    engine.set_token_budgets({"LLM": {"prefill": 64}}, WALKS, COMBINED, override_mixed={"LLM"})
+    engine = _mixed_engine({"LLM": {"prefill": 64}}, override_mixed=True)
     batch = SimpleNamespace(node_name="LLM", step_context=SimpleNamespace(graph_walk="prefill"))
 
     with caplog.at_level("WARNING"):
@@ -864,7 +866,6 @@ def _orpheus_prefill_buckets(ladders) -> list[int]:
     from mstar.model.orpheus.submodules import OrpheusLLMSubmodule
 
     engine = _mixed_engine()
-    engine.set_token_budgets({}, WALKS, COMBINED)
     # its capture configs read no weights
     return _captured_buckets(object.__new__(OrpheusLLMSubmodule), "prefill", ladders, engine)
 
@@ -885,12 +886,12 @@ def test_rungs_past_the_first_that_holds_the_step_budget_are_dropped():
     ladder = {"prefill_text": [1024, 2048, 3000, 4096, 8192]}
 
     def buckets(budgets, walk="prefill_text", override_mixed=()):
-        engine = _budgeted_engine()
-        engine.set_chunking_policies({
+        engine = _configured_engine({
+            "max_batch_tokens": budgets, "can_override_mixed_max_tokens": dict.fromkeys(override_mixed, True),
+        }, {
             ("LLM", "prefill_text"): ChunkingPolicy(walks=("prefill_text",), chunkable=True, max_batch_tokens=2048),
             ("LLM", "mixed"): ChunkingPolicy(walks=("mixed",), max_batch_tokens=2048),
-        })
-        engine.set_token_budgets(budgets, walks, combined, override_mixed=override_mixed)
+        }, walks, combined)
         bs = llm.MIXED_CAPTURE_BATCH_SIZES[0] if walk == "mixed" else 1
         return _captured_buckets(llm, walk, {walk: ladder["prefill_text"]}, engine, bs=bs)
 
@@ -915,12 +916,10 @@ def test_a_mixed_ladder_keeps_the_rung_a_prompt_beside_decode_rows_runs_past_the
     rows = llm.MIXED_CAPTURE_BATCH_SIZES[-1]
 
     def buckets(min_chunk_tokens):
-        engine = _budgeted_engine()
-        engine.set_chunking_policies({
+        engine = _configured_engine({"min_chunk_tokens": min_chunk_tokens}, {
             ("LLM", "prefill_text"): ChunkingPolicy(walks=("prefill_text",), chunkable=True, max_batch_tokens=2048),
             ("LLM", "mixed"): ChunkingPolicy(walks=("mixed",), max_batch_tokens=2048),
-        })
-        engine.set_token_budgets({}, walks, combined, min_chunk_tokens=min_chunk_tokens)
+        }, walks, combined)
         # the scheduler's step: the decode rows a speculation brought, then a long prompt
         take, _ = fill_token_budget_in_start_order(
             [0], {0: 5000}, {0}, 2048 - (rows - 1), engine.min_chunk_tokens(2048),
@@ -944,20 +943,25 @@ def test_a_walk_with_no_token_ladder_to_set_is_refused():
 
 
 def test_a_walk_a_node_captures_nothing_for_at_runtime_is_skipped(caplog):
-    """GLM-5.2 captures nothing under ``dsa_long_context``, and serves eagerly
-    whatever the ladder."""
+    """GLM-5.2 captures nothing on the reference fp8 MoE dispatch, and serves eagerly
+    whatever the ladder, with a warning and no error."""
     import logging
 
     from mstar.model.glm52.config import Glm52ModelConfig
     from mstar.model.glm52.submodules import Glm52LLMSubmodule
+    from mstar.utils.fp8_block import Fp8BlockQuantConfig
 
     language_model = torch.nn.Module()
     language_model.lm_head = torch.nn.Identity()
-    glm = Glm52LLMSubmodule(language_model, Glm52ModelConfig(dsa_long_context=True, mla_absorb=True))
-    engine = _budgeted_engine()
+    # fp8-resident experts with no fused kernel resolved: the reference dispatch, which can't capture
+    glm = Glm52LLMSubmodule(language_model, Glm52ModelConfig(
+        mla_absorb=True, quantization_config=Fp8BlockQuantConfig(weight_block_size=(128, 128)),
+        moe_fp8_resident=True))
+    engine = _budgeted_engine({})
     with caplog.at_level(logging.WARNING):
         assert _captured_buckets(glm, "prefill", {"prefill": [64]}, engine) == []
     assert any(r.levelno == logging.WARNING for r in caplog.records)
+    assert not any(r.levelno >= logging.ERROR for r in caplog.records)
 
 
 def _graph_model():
@@ -1042,23 +1046,32 @@ def _tower_with_ladder(tower: str, ladder: list[int], walk: str | None = None):
     config's ``ladder`` (or, with ``walk``, the ladder named for that walk instead)
     and its attention resource sized from the class's own top bucket, as the models
     declare it: the node and its region's runner."""
+    from mstar.engine.state import Array, Attend, Block, KVEntry, Read
+    from mstar.engine.state.adapters import StateSetup, _resolve, build_handle
     from mstar.model.components.aut_encoder import AuTEncoderConfig
     from mstar.model.components.aut_submodule import AuTEncoderSubmodule
     from mstar.model.components.block_loop_encoder import VISION_BLOCK_LOOP, PackedBlockLoopEncoder
-    from mstar.model.keys import VISION_ATTN
+    from mstar.model.keys import VISION_ATTN, VISION_TOKENS
     from mstar.testing_utils.engine import make_engine, make_mgmt
+
+    def bind(node, name: str, read: str, ragged: SimpleNamespace) -> None:
+        tokens = Array(name, nodes={"node"}, layers=frozenset({0}), max_len=0, entry=KVEntry(heads=1, head_dim=4),
+                       reads={read: Read(mask=Block(), op=Attend(q_heads=1))})
+        node.bind_node_state({name: build_handle(tokens, {read: ragged}, _resolve([tokens], StateSetup()))})
 
     if tower == "vision":
         tower_class = type("Tower", (PackedBlockLoopEncoder,), {"prepare_inputs": None})
         node = tower_class(torch.nn.Module(), SimpleNamespace(hidden_size=8, head_dim=4), "out")
-        node.node_resources = {VISION_ATTN: SimpleNamespace(max_segments_per_step=8)}
+        bind(node, VISION_TOKENS, VISION_ATTN, SimpleNamespace(max_segments_per_step=8, run=lambda q, k, v, label: q))
         label = VISION_BLOCK_LOOP
     else:
         config = AuTEncoderConfig()
         node = type("Encoder", (AuTEncoderSubmodule,), {"prepare_inputs": None})(
-            SimpleNamespace(config=config), "audio_attn")
-        node.node_resources = {"audio_attn": SimpleNamespace(
-            max_segments_per_request=AuTEncoderSubmodule.max_windows_per_replay(config))}
+            SimpleNamespace(config=config), "audio_tokens")
+        # the ragged resource as the node's lease check sees it: its windows per row
+        bind(node, "audio_tokens", "audio_attn", SimpleNamespace(
+            max_segments_per_request=AuTEncoderSubmodule.max_windows_per_replay(config), run=lambda q, k, v, label: q,
+        ))
         label = "aut_encode"
     named = {"token_ladders": {walk: ladder}} if walk else {"region_ladders": {label: ladder}}
     mgmt = make_mgmt(node, joint_comm_group=SimpleNamespace(world_size=1), **named)
@@ -1077,7 +1090,7 @@ def test_an_audio_clip_past_the_window_ceiling_runs_eagerly_however_long_the_lad
     with more than a replay's plan holds takes no lease, so its stack runs eagerly
     rather than overflowing the plan."""
     node, runner = _tower_with_ladder("audio", [64, 16384])
-    windows = node.node_resources["audio_attn"].max_segments_per_request
+    windows = node.max_segments_per_request()
     rows = [SimpleNamespace(input_seq_len=104 * n) for n in (windows, windows + 1)]
     assert runner.can_lease(rows[:1], ["a"])
     assert not runner.can_lease(rows[1:], ["b"])
@@ -1166,43 +1179,24 @@ def _chunking_model():
     })
 
 
-def _groups(sp=1):
-    """The worker's real groups, so the call site can't drift from their API."""
-    from mstar.distributed.communication import CommGroup, WorkerParallelGroups
-
-    groups = WorkerParallelGroups(num_workers=sp, global_rank=0)
-    if sp > 1:
-        sp_group = CommGroup(my_global_rank=0, my_group_rank=0, group_members=list(range(sp)))
-        groups.add("LLM", sp_group, "sp")
-        groups.node_to_instance_comm["LLM"] = sp_group
-    return groups
-
-
-def test_a_node_under_sp_has_its_chunking_turned_off(caplog):
+@pytest.mark.parametrize("sizes, chunks", [({}, True), ({"tp_size": 2}, True), ({"sp_size": 2}, False)])
+def test_a_node_under_sp_has_its_chunking_turned_off(sizes, chunks):
     """Chunked prefill is not supported under SP yet. Refusing to start
     would take SP away from every model that chunks, so the node runs its
-    prefills whole and says so."""
-    from mstar.worker.engine_manager import _unchunkable_nodes
+    prefills whole, and the worker is told to say so. Under TP the leader
+    cuts the chunks and the followers run them."""
+    from mstar.engine.chunking import ChunkingManagement
 
-    with caplog.at_level("WARNING"):
-        off = _unchunkable_nodes({"LLM": _Chunker()}, _chunking_model(), _groups(sp=2))
+    chunking = ChunkingManagement({"LLM": None})
+    off = chunking.configure(_chunking_model(), {"node_groups": [{"node_names": ["LLM"], **sizes}]})
 
-    assert off == frozenset({"LLM"})
-    assert "chunked prefill is off for ['LLM']" in caplog.text
-
-
-def test_a_node_on_one_rank_or_under_tp_keeps_its_chunking():
-    """Under TP the leader cuts the chunks and the followers run them."""
-    from mstar.worker.engine_manager import _unchunkable_nodes
-
-    assert not _unchunkable_nodes({"LLM": _Chunker()}, _chunking_model(), _groups())
+    assert off == (frozenset() if chunks else frozenset({"LLM"}))
+    assert chunking.chunkable("LLM", "prefill") is chunks
 
 
 def test_a_chunked_walk_that_reports_no_row_length_is_refused():
     """The model's own declaration, so it is an error on one rank as well."""
-    import pytest
-
-    from mstar.worker.engine_manager import _unchunkable_nodes
+    from mstar.worker.engine_manager import _refuse_unmeasured_chunked_walks
 
     with pytest.raises(ValueError, match="get_input_sequence_len"):
-        _unchunkable_nodes({"LLM": _Unmeasured()}, _chunking_model(), _groups())
+        _refuse_unmeasured_chunked_walks({"LLM": _Unmeasured()}, _chunking_model())

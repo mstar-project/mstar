@@ -324,6 +324,12 @@ logger = logging.getLogger(__name__)
 REMOTE_MAX_BYTES = 64 * 2**20
 REMOTE_MAX_REDIRECTS = 3
 REMOTE_USER_AGENT = "mstar"
+# mstar-server (rust/server/src/media.rs) refuses with the same words (test_rust_openai_adapters' parity cases).
+# Every route that takes a media reference takes a data URL in its place; fetching is the operator's opt-in.
+REMOTE_MEDIA_DISABLED = (
+    "Remote media fetch is disabled on this server: send the media inline as a data: URL "
+    "(MSTAR_ALLOW_REMOTE=1 lets a server fetch http(s) URLs)"
+)
 _URL_SAFE = "".join(map(chr, range(0x21, 0x7F)))  # printable ASCII, so existing %-escapes stay
 # Refused unless the host is allowlisted: loopback, private, link-local (cloud
 # metadata at 169.254.169.254), shared/CGNAT, multicast, reserved. The same list
@@ -586,7 +592,7 @@ def resolve_media_ref(ref: str, upload_dir: Path, *, allow_remote: bool = False)
     if ref.split(":", 1)[0].lower() in ("http", "https"):
         allow_remote = allow_remote or os.getenv("MSTAR_ALLOW_REMOTE", "0") == "1"
         if not allow_remote:
-            raise ValueError("Remote media fetch is disabled on this server")
+            raise ValueError(REMOTE_MEDIA_DISABLED)
         return save_remote_url(ref, upload_dir)
     raise ValueError("server file paths are refused; send media as a data URL or a file upload")
 

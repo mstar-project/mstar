@@ -10,6 +10,7 @@ against the Rust graph runtime's own compiler.
 import dataclasses
 import re
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -34,8 +35,13 @@ from mstar.engine.resources.attn.ragged.config import (
     RaggedAttentionSpec,
     RaggedCrossAttentionSpec,
 )
-from mstar.engine.resources.kv.config import KVLayout, KVSpec, PagedKVConfig
-from mstar.engine.resources.linear_attn.config import LinearAttnConfig, LinearAttnSpec, LinearAttnVariant
+from mstar.engine.resources.kv.config import KVLayout, KVSpec, PagedKVConfig, RingKVConfig, RingKVLayerConfig
+from mstar.engine.resources.linear_attn.config import (
+    LinearAttnBackend,
+    LinearAttnConfig,
+    LinearAttnSpec,
+    LinearAttnVariant,
+)
 from mstar.engine.resources.recurrent.config import DeltaNetGeometry, RecurrentStateConfig, RecurrentStateSpec
 from mstar.engine.resources.sequence_shard import SeqShardSpec, sequence_parallel_refusals
 from mstar.engine.resources.spec import NodeResourceSpec, apply_yaml_overrides, resolve_spec_dependencies
@@ -44,7 +50,7 @@ from mstar.graph.special_destinations import EMIT_TO_CLIENT
 from mstar.model.base import KVLabel, PrefixKeys, WorkerGraph
 from mstar.model.components.moe_parallel import MoeParallelConfig
 from mstar.testing_utils.resource import StubResource
-from mstar.validation import DeploymentError
+from mstar.validation import DeploymentError, node_sp_sizes
 from mstar.validation.placement import MAX_NODE_INPUTS, _sharding_groups
 
 
@@ -73,7 +79,7 @@ class _Model(_ToyModel):
         self._kv_labels = kv_labels or {}
         self._refuse_yaml = refuse_yaml
 
-    def get_node_resources(self):
+    def node_specs(self):
         return list(self._specs)
 
     def kv_labels(self):
@@ -138,6 +144,11 @@ def test_missing_max_seq_len_is_refused(tmp_path):
 
 def test_mps_that_is_not_a_bool_is_refused(tmp_path):
     _refused(_Model(), _cfg(tmp_path, mps="yes"), r"mps must be true or false, got 'yes'")
+    _refused(_Model(), _cfg(tmp_path, colocate_workers="yes"), r"colocate_workers must be true or false, got 'yes'")
+    _refused(
+        _Model(), _cfg(tmp_path, colocate_workers=True, mps=False),
+        r"colocate_workers and mps disagree",
+    )
 
 
 def test_unpausable_outputs_that_are_not_a_list_are_refused(tmp_path):
@@ -162,9 +173,12 @@ def test_missing_node_groups_is_refused(tmp_path):
     _refused(_Model(), str(cfg), r"must define `node_groups`")
 
 
-def test_unknown_autocast_dtype_is_refused(tmp_path):
-    """Each worker refused it after spawn."""
-    _refused(_Model(), _cfg(tmp_path, autocast_dtype="bf16"), r"autocast_dtype 'bf16' is not a torch dtype")
+def test_the_model_wide_autocast_dtype_is_refused(tmp_path):
+    """Node precision replaced it; the conductor refuses it before any worker spawns."""
+    _refused(
+        _Model(), _cfg(tmp_path, autocast_dtype="bfloat16"),
+        r"`autocast_dtype:` in the serving config is no longer read",
+    )
 
 
 @pytest.mark.parametrize("node_groups,pattern", [
@@ -223,9 +237,9 @@ def test_model_hook_that_cannot_read_a_resources_block_is_reported_with_the_rest
 
 
 def test_a_model_that_cannot_declare_its_resources_is_reported_with_the_rest(tmp_path):
-    """LTX-2.5 reads checkpoint configs in ``get_node_resources``."""
+    """A declaration that reads a checkpoint config that isn't there, as LTX-2.5's does."""
     class _MissingCheckpoint(_Model):
-        def get_node_resources(self):
+        def declare_state(self):
             raise FileNotFoundError(2, "No such file or directory", "ckpt/vae/config.json")
 
     cfg = tmp_path / "cfg.yaml"
@@ -256,7 +270,7 @@ def test_a_checkpoint_read_failing_after_the_declarations_is_reported_with_the_r
 def test_worker_graph_checks_still_run_when_the_declarations_fail(tmp_path):
     """Only the checks that need the specs are skipped."""
     class _MissingCheckpoint(_Model):
-        def get_node_resources(self):
+        def declare_state(self):
             raise FileNotFoundError(2, "No such file or directory", "ckpt/vae/config.json")
 
     model = _MissingCheckpoint(lambda: {"w": _loop_feeding_post(accumulate=False)})
@@ -314,12 +328,33 @@ def test_the_sp_checks_run_when_the_lora_specs_fail_to_build(tmp_path):
     assert any("node 'llm' runs on 2 SP ranks but neither splits tokens" in p for p in problems), problems
 
 
+def test_a_lora_root_on_a_node_the_model_lacks_is_refused(tmp_path):
+    """Its pool would bind no node, so an adapter's modules there would load and never apply."""
+    from torch import nn
+
+    from mstar.model.components.lora.modules import LoraRoot
+
+    class _WithLora(_Model):
+        def lora_roots(self):
+            return (LoraRoot(node="vision", build=lambda _: nn.Sequential(nn.Linear(4, 4)), root_path=""),)
+
+    _refused(_WithLora(), _cfg(tmp_path), r"lora_roots\(\) declares roots on \['vision'\], which are not nodes")
+
+
 def _paged_llm(*extra, node="llm", kv_heads=2, **kw) -> _Model:
     """A model whose ``node`` holds a paged KV pool, and ``extra`` specs."""
     kv = KVSpec(resource_key="kv", nodes={node}, config=PagedKVConfig(
         num_layers=1, num_kv_heads=kv_heads, head_dim=8, max_seq_len=64, num_qo_heads=4, page_size=16,
     ))
     return _Model(specs=[kv, *extra], kv_labels={"kv": {"main": KVLabel()}}, **kw)
+
+
+def _ring_llm() -> _Model:
+    """A model whose ``llm`` holds a ring KV pool."""
+    kv = KVSpec(resource_key="kv", nodes={"llm"}, config=RingKVConfig(
+        num_layers=1, num_kv_heads=2, head_dim=8, tokens_per_frame=4, layers=(RingKVLayerConfig(2, 1, 1),),
+    ))
+    return _Model(specs=[kv])
 
 
 def _shard(node="llm", **kw) -> SeqShardSpec:
@@ -351,14 +386,24 @@ def _mla_llm() -> _Model:
 
 
 def _linear(k_heads=2, v_heads=4, k_dim=8, v_dim=8, variant=LinearAttnVariant.GDN) -> list[NodeResourceSpec]:
-    """A gated delta rule layer stack's pool and resource on ``llm``."""
+    """A gated delta rule layer stack's pool and resource on ``llm``, on FlashInfer's kernels: under
+    AUTO a ROCm torch build picks AITER's, whose refusal of every split step comes before the
+    state-passing head-dim check (`LinearAttnSpec.split_step_refusals`)."""
     geometry = DeltaNetGeometry(
         num_k_heads=k_heads, num_v_heads=v_heads, head_k_dim=k_dim, head_v_dim=v_dim, conv_kernel_size=4,
     )
+    config = LinearAttnConfig(recurrent_state="state", variant=variant, backend=LinearAttnBackend.FLASHINFER)
     return [
         RecurrentStateSpec("state", {"llm"}, RecurrentStateConfig(num_layers=1, blocks=geometry.to_blocks())),
-        LinearAttnSpec("linear", {"llm"}, LinearAttnConfig(recurrent_state="state", variant=variant)),
+        LinearAttnSpec("linear", {"llm"}, config),
     ]
+
+
+@pytest.mark.parametrize("model", [_paged_llm, _ring_llm], ids=["paged", "ring"])
+def test_a_kv_pool_that_names_a_quantized_dtype_is_refused(model, tmp_path):
+    """Refused at validation with the deployment's other problems, rather than by each worker as it builds the pool."""
+    _refused(model(), _cfg(tmp_path, resources={"kv": {"dtype": "float8_e4m3fn"}}),
+             r"resources\.kv: dtype is torch\.float8_e4m3fn, a quantized dtype")
 
 
 @pytest.mark.parametrize("model,group,kv,pattern", [
@@ -503,18 +548,28 @@ def test_a_node_storing_kv_by_position_keeps_its_window_layers_whole(resources, 
 
 
 @pytest.mark.parametrize("attention, pattern", [
-    (_attention, r"exchanges=False, which can hand a rank no tokens, beside an attention that exchanges"),
-    (_cross, r"ragged cross-attention 'xattn' .* declares exchanges=False, which can leave a rank no tokens"),
+    (_attention, r"is independent \(exchanges=False\), which can hand a rank no tokens, beside an attention that"),
+    (_cross, r"ragged cross-attention 'xattn' .* is independent \(exchanges=False\), which can leave a rank no tokens"),
 ], ids=["attention", "cross_attention"])
 def test_a_split_without_exchanges_beside_an_attention_is_refused(attention, pattern):
     """A split nothing exchanges can give a rank no tokens, which no attention over them can take."""
     shard = SeqShardSpec("shard", {"llm"}, ("main",), 1, exchanges=False)
-    refusals = sequence_parallel_refusals(_paged_llm(shard, attention()).get_node_resources(), "llm", 1, 4)
+    refusals = sequence_parallel_refusals(_paged_llm(shard, attention()).node_specs(), "llm", 1, 4)
     assert any(re.search(pattern, refusal) for refusal in refusals), refusals
 
 
+@pytest.mark.parametrize("exchange", ["ulysses", "all_gather", "ring"])
+def test_a_deployment_sets_an_independent_shards_exchange_to_auto_or_none(exchange, tmp_path):
+    """MiniMax-H3's ``vae_shard``: the model's `SeqShard` can't name an attention's exchange, nor can ``resources:``."""
+    shard = SeqShardSpec("shard", {"llm"}, ("main",), 1, exchanges=False)
+    cfg = _cfg(tmp_path, [{"node_names": ["llm"], "ranks": [0, 1], "sp_size": 2}],
+               resources={"shard": {"exchange": exchange}})
+    _refused(_Model(specs=[shard]), cfg, r"resources.shard: an independent shard \(exchanges=False\) exchanges "
+                                         rf"nothing, so its exchange is auto or none, not '{exchange}'")
+
+
 def test_expert_parallelism_on_a_node_that_splits_its_steps_is_refused():
-    specs = _paged_llm(_shard(), _attention()).get_node_resources()
+    specs = _paged_llm(_shard(), _attention()).node_specs()
     assert sequence_parallel_refusals(specs, "llm", 1, 2, MoeParallelConfig(parallel="ep")) == [
         "node 'llm' splits tokens over SP ranks, which expert parallelism (ep_config) can't",
     ]
@@ -550,20 +605,55 @@ def test_qwen3_5_on_sp_ranks_runs_with_its_kv_positions_placed_over_them(tp, pla
     recurrent layers follow by Ulysses (at a TP size leaving their heads two SP ranks' worth).
     Over KV stored by head it splits only where the deployment opts into Ulysses, which no GPU
     has run: refused by default."""
+    model, path = _qwen3_5_on_two_sp_ranks(tp, placed, shard, tmp_path, monkeypatch)
+    if not placed and shard is None:
+        _refused(model, path, r"node 'LLM' runs on 2 SP ranks, and its steps never split")
+        return
+    assert _validate(model, path).worker_graphs
+
+
+@pytest.mark.parametrize("tp, placed, shard, prefix_cache, refused", [
+    (4, True, None, True, False), (2, True, {"exchange": "all_gather"}, True, True),
+    (1, False, {"exchange": "ulysses"}, True, True), (1, False, {"exchange": "ulysses"}, False, False),
+], ids=["copied", "all_gather", "ulysses", "ulysses_cache_off"])
+def test_qwen3_5_on_sp_ranks_keeps_prefix_snapshots_only_where_its_steps_run_copied(
+    tp, placed, shard, prefix_cache, refused, tmp_path, monkeypatch,
+):
+    """A split step writes no prefix snapshots, so a node whose steps split, by position or by head, refuses a
+    pool that keeps them under a cache open over its ranks (prefix_cache_tp), before any worker starts, rather
+    than failing the first keyed prompt long enough to split. Where its steps run copied the pool keeps them,
+    and with the cache shut it keeps none to refuse."""
+    model, path = _qwen3_5_on_two_sp_ranks(
+        tp, placed, shard, tmp_path, monkeypatch,
+        kv={"prefix_cache_tp": True, "prefix_cache": prefix_cache}, state={"prefix_slots": 8},
+    )
+    if refused:
+        _refused(model, path, r"linear attention 'linear_attn''s pool 'gdn_state' keeps prefix snapshots "
+                              r"\(prefix_slots\) .* node 'LLM' splits its steps over 2 SP ranks, which write none")
+        return
+    assert _validate(model, path).worker_graphs
+
+
+def _qwen3_5_on_two_sp_ranks(tp, placed, shard, tmp_path, monkeypatch, kv=None, state=None):
+    """Qwen3.5-27B's shipped config with its LLM on ``tp`` x 2 SP ranks: its KV placed over them where
+    ``placed``, its sequence shard set to ``shard``, and ``kv`` and ``state`` over its KV and GDN pools."""
     config = yaml.safe_load((ROOT / "configs/qwen3_5_27b_tp4.yaml").read_text())
     llm, = (group for group in config["node_groups"] if group["node_names"] == ["LLM"])
     llm.update(ranks=list(range(2 * tp)), tp_size=tp, sp_size=2)
+    resources = config["resources"]
     if placed:
-        config["resources"]["kv_cache"] = {"context_parallel": True}
+        resources["kv_cache"] = {"context_parallel": True}
     if shard is not None:
-        config["resources"]["llm_shard"] = shard
+        resources["llm_shard"] = shard
+        # its steps split, which AITER's GDN kernels (AUTO on a ROCm torch build) refuse
+        resources["linear_attn"] = {"backend": "flashinfer"}
+    if kv:
+        resources.setdefault("kv_cache", {}).update(kv)
+    if state:
+        resources["gdn_state"].update(state)
     path = tmp_path / "cfg.yaml"
     path.write_text(yaml.safe_dump(config))
-    model = _qwen3_5(config["model"], {}, tmp_path, monkeypatch)
-    if not placed and shard is None:
-        _refused(model, str(path), r"node 'LLM' runs on 2 SP ranks, and its steps never split")
-        return
-    assert _validate(model, str(path)).worker_graphs
+    return _qwen3_5(config["model"], {}, tmp_path, monkeypatch), str(path)
 
 
 class _CfgModel(_Model):
@@ -1051,3 +1141,55 @@ def test_an_sdpa_read_over_a_split_label_is_reported_only_where_the_node_splits(
     # the YAML's exchange turns the split off, so SDPA reads the label whole; the node's other problem remains
     copied = _problems(model, _cfg(tmp_path, groups, resources={**sdpa, "shard": {"exchange": "none"}}))
     assert copied and not any("backend sdpa over labels" in problem for problem in copied), copied
+
+
+def _verifying_gdn():
+    """A GDN Value on ``llm`` that verifies blocks of up to 4 tokens, at a float32 state, beside the KV array its pool
+    takes its keys from, as Qwen3.5's."""
+    import torch
+
+    from mstar.engine.state import (
+        Array,
+        Attend,
+        Causal,
+        CausalConv,
+        Entry,
+        GatedDeltaNet,
+        KVEntry,
+        Read,
+        TensorType,
+        Value,
+    )
+
+    g = DeltaNetGeometry(num_k_heads=2, num_v_heads=4, head_k_dim=8, head_v_dim=8, conv_kernel_size=4)
+    entry = Entry({
+        "state": TensorType((g.num_v_heads, g.head_k_dim, g.head_v_dim), dtype=torch.float32, shard=0),
+        "conv": TensorType((g.conv_dim, g.conv_kernel_size - 1), dtype=None, shard=0),
+    })
+    kv = Array("kv", nodes={"llm"}, layers={1}, entry=KVEntry(heads=2, head_dim=8), max_len=64,
+               reads={"attn": Read(mask=Causal(), op=Attend(q_heads=2))})
+    return [kv, Value("gdn", nodes={"llm"}, layers={0}, entry=entry,
+                      updates={"conv": CausalConv(), "lin": GatedDeltaNet(qk_l2norm=True)}, verify_span=4)]
+
+
+@pytest.mark.parametrize("group, resources, refusal", [
+    ({"ranks": [0, 1], "tp_size": 2}, {}, "the node runs on 2 ranks"),
+    ({"ranks": [0]}, {"state_dtype": "bfloat16"}, "the pool stores the state in torch.bfloat16"),
+], ids=["ranks", "state_dtype"])
+def test_a_gdn_value_that_verifies_is_refused_what_its_rerun_cant_run_at_validation(group, resources, refusal,
+                                                                                   tmp_path):
+    """The node's ranks and a state_dtype follow from the YAML, so validation refuses them before a worker loads
+    weights, where the resource's bind used to be the first to."""
+    model = _StateModel(_verifying_gdn(), tp_enabled_nodes=["llm"], kv_labels={"kv": {"main": KVLabel()}})
+    pool = {"max_slots": 8}
+    cfg = _cfg(tmp_path, [{"node_names": ["llm"], **group}], resources={"gdn": {**pool, **resources}})
+    _refused(model, cfg, "^" + re.escape(f"Array 'gdn': verify_span 4, and {refusal}"))
+    assert _validate(model, _cfg(tmp_path, resources={"gdn": pool})).worker_graphs, "one rank at float32 validates"
+
+
+def test_a_node_split_in_one_walks_graph_and_not_in_anothers_takes_the_larger_sp_size():
+    """Its pool's layout is checked at the split it stores under, whichever graph comes last."""
+    def graph(sp_size):
+        return SimpleNamespace(section=SimpleNamespace(get_nodes=lambda: {"llm"}), sp_size=sp_size)
+
+    assert node_sp_sizes([graph(2), graph(1)]) == {"llm": 2}, "the decode graph's SP size hid the prefill's split"

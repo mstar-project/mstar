@@ -18,13 +18,13 @@ Per-request knobs (``model_kwargs``): ``width`` / ``height`` (multiples of 16),
 
 from __future__ import annotations
 
-import copy
 import logging
 from collections.abc import Hashable
 
 import torch
 
 from mstar.communication.tensors import NameToTensorList
+from mstar.engine.precision import NodePrecision
 from mstar.engine.state import Array, Attend, Block, Read
 from mstar.graph.base import GraphEdge, GraphNode, GraphSection, Loop, Sequential, TensorPointerInfo
 from mstar.graph.special_destinations import EMIT_TO_CLIENT, EMPTY_DESTINATION
@@ -32,13 +32,7 @@ from mstar.model.base import Model, WalkStep
 from mstar.model.components.diffusion.attention import dit_entry, refuse_attention_backend_kwarg
 from mstar.model.components.diffusion.image_io import OUTPUT_FORMAT_KWARGS, encode_image, image_output_format
 from mstar.model.components.diffusion.qwen3.submodule import TEXT_INPUTS
-from mstar.model.components.quant_linear import (
-    check_linear_dtype,
-    check_linear_dtype_steps,
-    check_linear_keep,
-    quantize_linears,
-    select_linears,
-)
+from mstar.model.components.quant_linear import check_linear_kwargs, quantize_at_load
 from mstar.model.submodule_base import NodeSubmodule
 from mstar.model.z_image.components.transformer import CAPTION_SPAN, IMAGE_SPAN, MAIN_SPAN, QUANTIZABLE_LINEARS
 from mstar.model.z_image.config import (
@@ -68,6 +62,9 @@ logger = logging.getLogger(__name__)
 
 ENCODE_TEXT_WALK = "encode_text"
 IMAGE_GEN_WALK = "image_gen"
+
+
+_PRECISION = NodePrecision(torch.bfloat16, autocast=False)
 
 
 class ZImageModel(Model):
@@ -111,10 +108,10 @@ class ZImageModel(Model):
         self.vae_compile = bool(vae_compile)
         # speculative scheduling of the image nodes, on by default (see Flux2KleinModel.async_scheduling)
         self.async_scheduling = bool(async_scheduling)
-        # the blocks' linears in a low-precision format (see Flux2KleinModel.linear_dtype)
-        self.linear_dtype = check_linear_dtype(linear_dtype)
-        self.linear_keep_bf16 = check_linear_keep(linear_keep_bf16)
-        self.step_dtypes = check_linear_dtype_steps(linear_dtype_steps, self.linear_dtype)
+        # the blocks' linears in a low-precision format (see Flux2KleinModel.linear_settings)
+        self.linear_settings = check_linear_kwargs(
+            QUANTIZABLE_LINEARS, linear_dtype, linear_keep_bf16, linear_dtype_steps, "Z-Image transformer",
+        )
         self._snapshot = None
         self._config: ZImageConfig | None = None
         self.tokenizer = None
@@ -268,8 +265,9 @@ class ZImageModel(Model):
         return encode_image(output, request_kwargs)
 
     # ------------------------------------------------------------- loading
-    def get_autocast_dtype(self):
-        return None
+    def get_node_precision(self, node_name: str) -> NodePrecision:
+        # bf16 throughout with no autocast: numerics follow the load-time dtypes
+        return _PRECISION
 
     def capture_buckets(self) -> list[tuple[str, Hashable]]:
         if not self.accelerator_graph:
@@ -280,7 +278,7 @@ class ZImageModel(Model):
             for cap_len in self.capture_caption_lengths
         ]
 
-    def get_submodule(self, node_name: str, device="cpu", tp_group=None, autocast_dtype=None):
+    def get_submodule(self, node_name: str, device="cpu", tp_group=None, precision=NodePrecision(None)):
         if node_name in self._submodule_cache:
             return self._submodule_cache[node_name]
         submodule = self._create_submodule(node_name, device)
@@ -294,32 +292,27 @@ class ZImageModel(Model):
 
         if node_name == "text_encoder":
             return ZImageTextEncoderSubmodule(
-                build_text_encoder(self.config, self.snapshot, device), self.config,
+                build_text_encoder(self.config, self.snapshot, device, dtype=_PRECISION.param_dtype), self.config,
                 max_batch_size=self.max_batch_size,
                 capture_walk=ENCODE_TEXT_WALK if self.accelerator_graph else None,
             )
         if node_name == "vae_decoder":
             return ZImageVaeDecoderSubmodule(
-                build_vae(self.config, self.snapshot, device), self.config, max_batch_size=self.max_batch_size,
+                build_vae(self.config, self.snapshot, device, dtype=_PRECISION.param_dtype), self.config,
+                max_batch_size=self.max_batch_size,
                 compile_decode=self.vae_compile,
                 warmup_grids=[self.config.latent_grid(h, w) for h, w in self.capture_sizes],
             )
         if node_name == "dit":
             transformer = build_transformer(self.config, self.snapshot, device)
-            selection = select_linears(
-                transformer, self.linear_dtype, QUANTIZABLE_LINEARS, self.linear_keep_bf16, "Z-Image transformer",
-            )
-            # a schedule's bf16 steps run a copy taken before quantizing; nothing quantized, every step is bf16
-            step_dtypes = self.step_dtypes if selection.names else None
-            bf16_transformer = copy.deepcopy(transformer) if step_dtypes is not None else None
-            quantize_linears(transformer, selection)
+            linears = quantize_at_load(transformer, self.linear_settings)
             return ZImageDenoiseSubmodule(
                 transformer, self.config, loop_name=DENOISE_LOOP,
                 compile_transformer=self.compile_transformer,
                 compile_eager_rounding=self.compile_eager_rounding, compile_exact_ops=self.compile_exact_ops,
                 max_batch_size=self.max_batch_size,
                 capture_buckets=self.capture_buckets(), capture_batch_sizes=self.capture_batch_sizes,
-                step_dtypes=step_dtypes, bf16_transformer=bf16_transformer,
+                linears=linears,
             )
         logger.warning("Z-Image has no submodule for node %r; running it dummy", node_name)
         return None

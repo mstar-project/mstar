@@ -30,6 +30,12 @@ def kv_head_replicas(num_kv_heads: int, tp_size: int) -> tuple[int, int]:
     return num_kv_heads // tp_size, 1
 
 
+def kv_heads_of_rank(num_kv_heads: int, tp_size: int, rank: int) -> range:
+    per_rank, replicas = kv_head_replicas(num_kv_heads, tp_size)
+    first = rank // replicas * per_rank
+    return range(first, first + per_rank)
+
+
 def split_tensor_along_last_dim(
     tensor: torch.Tensor,
     num_partitions: int,

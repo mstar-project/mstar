@@ -10,15 +10,45 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING, Literal
 
+import torch
+
 from mstar.engine.resources.kv.config import KVConfig, KVLayout, PagedKVConfig
-from mstar.engine.resources.spec import CombinedSplit, NodeResourceSpec
+from mstar.engine.resources.spec import CombinedSplit, NodeResourceSpec, parse_yaml_dtype
 from mstar.engine.resources.step import ResourceStep
 
 if TYPE_CHECKING:
     from mstar.engine.resources.base import Resource
+    from mstar.engine.resources.kv.format import KVFormatName
     from mstar.engine.resources.sequence_shard import SeqShardSpec
 
 logger = logging.getLogger(__name__)
+
+
+class VerifyBackend(Enum):
+    """The kernel a verify step (``AttentionStep.verify``) runs on (`AttentionConfig.verify_backend`): a causal
+    one, or a draft block's (``hide_last``) over the keys FlashInfer's host plan cut."""
+    # FA3's wherever it can run the pool's verify steps (on an H200, 1.1 to 9 times as fast per layer as FlashInfer's
+    # default prefill kernel at spans 2 to 8), FlashInfer's elsewhere
+    AUTO = "auto"
+    # FlashAttention-3's paged kernel (`FA3PagedWrapper`): Hopper and the ``flash_attn_3`` wheel, refused at load
+    # where it can't run
+    FA3 = "fa3"
+    # FlashInfer's prefill wrapper, as any other step of more than one query a row
+    FLASHINFER = "flashinfer"
+
+    @classmethod
+    def parse(cls, value: "str | VerifyBackend") -> "VerifyBackend":
+        try:
+            return cls(value)
+        except ValueError:
+            raise ValueError(f"verify_backend must be auto, fa3 or flashinfer, not {value!r}") from None
+
+
+# The widest verify span (k + 1) FA3's paged kernel runs, and the most query rows a span packs per KV
+# head (span x GQA group) it runs: over 128-token pages its causal kernel reads past a row's length
+# beyond that. `test_fa3_paged_spans.py` checks every span and group they allow, on Hopper.
+FA3_VERIFY_MAX_SPAN = 8
+FA3_VERIFY_MAX_ROWS = 128
 
 
 class AttnBackend(Enum):
@@ -31,6 +61,11 @@ class AttnBackend(Enum):
     # Multi-head Latent Attention over a ``KVLayout.MLA`` cache (FlashInfer's
     # ``BatchMLAPagedAttentionWrapper``); queries are the absorbed latent form
     FLASHINFER_MLA = "flashinfer_mla"
+    # ROCm: AITER's Triton unified attention over the paged cache
+    AITER = "aiter"
+    # Triton paged attention with a per-query distance bias and per-query sinks
+    # (`rel_bias.RelBiasAttentionManager`), which AUTO picks for an attention that declares either
+    REL_BIAS = "rel_bias"
 
 
 @dataclass
@@ -45,7 +80,8 @@ class AttentionConfig:
     # FlashInfer only: combined walks whose captured steps run their leading
     # one-token rows on a decode half and their prompt rows on a prefill
     # wrapper sized to them (`FlashInferMixedWrapper`); the engine orders
-    # every step of those walks decode first
+    # every step of those walks decode first. AITER runs such a step in one
+    # launch and ignores them.
     splits: tuple[CombinedSplit, ...] = ()
     # FlashInfer only: run one-token decode rows on the tensor-core kernel.
     # False picks the CUDA-core decode kernel, which can win for MHA and
@@ -64,18 +100,56 @@ class AttentionConfig:
     # The KV layers a ``sliding_window`` attention runs, which a window shorter than the pool's
     # ``max_seq_len`` needs; the pool's other layers keep every token.
     layers: tuple[int, ...] | None = None
+    # dtype the kernel is planned in; None takes the KV cache's, then the nodes'
+    dtype: torch.dtype | None = None
+    # A non-causal step's queries don't see the last ``hide_last`` keys each row appends (the
+    # state contract's `DraftBlock`). FlashInfer cuts them off its host plan; the other backends
+    # refuse it at build.
+    hide_last: int = 0
+    # The most queries a row of a verify step holds: its pool's `Array.verify_span`, which the
+    # state contract's binding copies here. 1: the attention runs no verify step.
+    verify_span: int = 1
+    # FlashInfer only: the kernel its verify steps (``AttentionStep.verify``) run on.
+    verify_backend: VerifyBackend = VerifyBackend.AUTO
+    # (rank, distances): each call passes a bias in two factors, ``bias_query`` (rank values per
+    # query and head) and ``bias_table`` (rank x distances); the key at distance d gains their
+    # product's column d after the scale (`Attend.position_bias`). None passes none.
+    position_bias: tuple[int, int] | None = None
+    # Each call passes one more logit per query and head, which joins the softmax and weighs no value.
+    sinks: bool = False
 
     def __post_init__(self) -> None:
+        if self.position_bias is not None and not (
+            type(self.position_bias) is tuple and len(self.position_bias) == 2
+            and all(type(n) is int and n > 0 for n in self.position_bias)
+        ):
+            raise ValueError("position_bias must be None or (rank, distances), two positive integers")
         if self.sliding_window is not None and (
             type(self.sliding_window) is not int or self.sliding_window <= 0
         ):
             raise ValueError("sliding_window must be a positive integer or None")
+        if type(self.hide_last) is not int or self.hide_last < 0:
+            raise ValueError(f"hide_last must be an int >= 0, got {self.hide_last!r}")
+        if self.hide_last and self.sliding_window is not None:
+            raise ValueError("hide_last cuts a non-causal step's keys, and a sliding_window attends causally")
         if self.layers is not None:
             self.layers = tuple(self.layers)
             if self.sliding_window is None:
                 raise ValueError("layers names the layers a sliding_window keeps; it needs one")
             if not self.layers or len(set(self.layers)) != len(self.layers):
                 raise ValueError(f"layers must be distinct layers, at least one; got {self.layers}")
+        if type(self.verify_span) is not int or self.verify_span < 1:
+            raise ValueError(f"verify_span must be a positive int, got {self.verify_span!r}")
+        self.verify_backend = VerifyBackend.parse(self.verify_backend)
+        self.check_verify_backend()
+
+    def check_verify_backend(self) -> None:
+        """FA3 named for verify spans past the widest it is checked at is refused before anything builds."""
+        if self.verify_backend is VerifyBackend.FA3 and self.verify_span > FA3_VERIFY_MAX_SPAN:
+            raise ValueError(
+                f"verify_backend fa3 runs verify spans up to {FA3_VERIFY_MAX_SPAN}, and KV {self.kv_cache!r} "
+                f"verifies spans of {self.verify_span}: name auto or flashinfer"
+            )
 
 
 # how a split step's tokens reach an attention (`sequence_shard`); "kv_gather" is what one over
@@ -128,6 +202,12 @@ class AttentionSpec(NodeResourceSpec):
     def split_step_refusals(
         self, node: str, shard: "SeqShardSpec", tp: int, sp: int, specs: Mapping[str, NodeResourceSpec],
     ) -> list[str]:
+        if self.config.hide_last:
+            # FlashInferManager sets no supports_split_steps for it, which the engine refuses at build
+            return [
+                f"attention {self.resource_key!r} hides each row's last {self.config.hide_last} keys on its host "
+                f"plan, which a split step's per-rank plans don't follow, so node {node!r} can't split its steps"
+            ]
         # kv_gather plans each rank's contiguous pieces of a row (`SeqRange.row_pieces`), which a
         # ring's striped step doesn't give it; an axis-1 split the pool stored by position refuses
         if shard.stripe_pool is None or self.resolve_exchange(specs) != "kv_gather":
@@ -154,6 +234,8 @@ class AttentionSpec(NodeResourceSpec):
         flashinfer_backend: str | None = None,
         decode_tensor_cores: bool | None = None,
         decode_fmha: bool | None = None,
+        dtype: str | torch.dtype | None = None,
+        verify_backend: str | VerifyBackend | None = None,
     ):
         """Which kernel to run is the deployment's call as much as the
         model's — an image that cannot build FA3 pins FA2 here.
@@ -169,14 +251,23 @@ class AttentionSpec(NodeResourceSpec):
             self.config.decode_tensor_cores = _yaml_bool("decode_tensor_cores", decode_tensor_cores)
         if decode_fmha is not None:
             self.config.decode_fmha = _yaml_bool("decode_fmha", decode_fmha)
+        if dtype is not None:
+            self.config.dtype = parse_yaml_dtype(dtype)
+        if verify_backend is not None:
+            self.config.verify_backend = VerifyBackend.parse(verify_backend)
+            self.config.check_verify_backend()
+
+
+# the backends that read the pages of a pool group that keeps a window (`PagedKVConfig.keep_window`)
+WINDOW_POOL_BACKENDS = (AttnBackend.AUTO, AttnBackend.FLASHINFER, AttnBackend.REL_BIAS)
 
 
 def derive_kv_groups(name: str, cfg: KVConfig, specs: Mapping[str, NodeResourceSpec]) -> list[str]:
     """Pool ``name``'s groups (`PagedKVConfig.keep_window`), from the attentions over it whose
     ``sliding_window`` is shorter than its ``max_seq_len`` (a longer one keeps every token),
     and what about them no pool can serve, before anything builds or sizes from it; a pool
-    with a problem keeps every token. A pool that keeps a window doesn't prefix cache yet, so
-    its ``prefix_cache`` goes off. Run by `KVSpec.derive`."""
+    with a problem keeps every token. A pool that keeps a window beside a host tier doesn't
+    prefix cache, so its ``prefix_cache`` goes off. Run by `KVSpec.derive`."""
     readers = {key: spec for key, spec in specs.items()
                if isinstance(spec, (AttentionSpec, CrossAttentionSpec)) and spec.config.kv_cache == name}
     paged = isinstance(cfg, PagedKVConfig) and cfg.layout == KVLayout.NHD
@@ -211,9 +302,9 @@ def derive_kv_groups(name: str, cfg: KVConfig, specs: Mapping[str, NodeResourceS
         for key, reader in readers.items():
             if isinstance(reader, CrossAttentionSpec):
                 problems.append(f"keeps a window, whose pages cross attention {key!r} doesn't read")
-            elif reader.config.backend not in (AttnBackend.AUTO, AttnBackend.FLASHINFER):
+            elif reader.config.backend not in WINDOW_POOL_BACKENDS:
                 problems.append(
-                    f"keeps a window, whose pages only the flashinfer backend reads, "
+                    f"keeps a window, whose pages only the flashinfer and rel_bias backends read, "
                     f"not attention {key!r}'s {reader.config.backend.value}"
                 )
     if not paged:
@@ -225,11 +316,13 @@ def derive_kv_groups(name: str, cfg: KVConfig, specs: Mapping[str, NodeResourceS
         problems.append(str(e))
         cfg.keep_window(None, ())
         return problems
-    if window is not None and cfg.prefix_cache:
+    if window is not None and cfg.prefix_cache and cfg.cpu_offload_pages:
+        # a copy from the host walks the first group's keys only, so a window's pages never come back
+        why = "keeps a sliding window and a host tier (cpu_offload_pages), whose copies back skip the window's pages"
         if cfg.prefix_cache_given:
-            problems.append("keeps a sliding window, which doesn't prefix cache yet; drop its prefix_cache: true")
+            problems.append(f"{why}; drop its prefix_cache: true or its cpu_offload_pages")
             return problems
-        logger.info("KV %s keeps a sliding window, which doesn't prefix cache yet: its prefix cache is off", name)
+        logger.info("KV %s %s: its prefix cache is off", name, why)
         cfg.prefix_cache = False
     return problems
 
@@ -259,6 +352,8 @@ class CrossAttentionConfig:
     # kernel; this picks its tensor-core or CUDA-core variant (see
     # ``AttentionConfig``)
     decode_tensor_cores: bool = True
+    # dtype the kernel is planned in; None takes the context cache's, then the nodes'
+    dtype: torch.dtype | None = None
 
 
 @dataclass
@@ -272,17 +367,28 @@ class CrossAttentionSpec(NodeResourceSpec):
             keys.add(self.config.query_kv_cache)
         return keys
 
+    def kv_formats(self, key: str, pool: PagedKVConfig) -> frozenset["KVFormatName"] | None:
+        # the decoder's pool gives the queries' packing alone, unless it holds the context too
+        return super().kv_formats(key, pool) if key == self.config.kv_cache else None
+
     @property
     def resource_class(self) -> "type[Resource]":
         from mstar.engine.resources.attn.cross import CrossAttentionManager
 
         return CrossAttentionManager
 
+    def split_step_refusals(
+        self, node: str, shard: "SeqShardSpec", tp: int, sp: int, specs: Mapping[str, NodeResourceSpec],
+    ) -> list[str]:
+        return [f"cross attention {self.resource_key!r} takes no split steps, so node {node!r} can't split them: run "
+                "it on TP ranks alone"]
+
     def apply_yaml_overrides(
         self,
         backend: str | AttnBackend | None = None,
         flashinfer_backend: str | None = None,
         decode_tensor_cores: bool | None = None,
+        dtype: str | torch.dtype | None = None,
     ):
         """Which kernel to run against the context cache; see ``AttentionSpec``."""
         if backend is not None:
@@ -291,6 +397,8 @@ class CrossAttentionSpec(NodeResourceSpec):
             self.config.flashinfer_backend = flashinfer_backend
         if decode_tensor_cores is not None:
             self.config.decode_tensor_cores = _yaml_bool("decode_tensor_cores", decode_tensor_cores)
+        if dtype is not None:
+            self.config.dtype = parse_yaml_dtype(dtype)
 
 
 def _yaml_bool(name: str, value) -> bool:
@@ -314,6 +422,10 @@ class AttentionStep(ResourceStep):
     # ragged resource capture a kernel that bakes the layout into the graph; the
     # other attention resources ignore it.
     fixed_layout: bool = False
+    # A verify step (`ArrayStep.verify`): each row's block of at most the config's ``verify_span``
+    # queries. Its mask is ``causal``'s; FlashInfer runs it on its ``verify_backend``, and the
+    # others run it as any other step.
+    verify: bool = False
 
 
 def refuse_context_only(step: AttentionStep, manager: str) -> None:
@@ -346,6 +458,18 @@ class BlockCausalAttentionSpec(AttentionSpec):
             raise ValueError(f"block_size must be positive, got {self.block_size}")
         if self.config.backend not in (AttnBackend.AUTO, AttnBackend.FLASHINFER):
             raise ValueError(f"block-causal attention runs on flashinfer, not {self.config.backend!r}")
+        if self.config.hide_last:
+            raise ValueError("block-causal attention plans its blocks whole, so it takes no hide_last")
+
+    def split_step_refusals(
+        self, node: str, shard: "SeqShardSpec", tp: int, sp: int, specs: Mapping[str, NodeResourceSpec],
+    ) -> list[str]:
+        # FlashInferBlockCausalManager sets no supports_split_steps, which the engine refuses at build; this says so
+        # from the spec, at validation
+        return [
+            f"block-causal attention {self.resource_key!r} takes no split steps, since its builder sets no sequence "
+            f"shard, so node {node!r} can't split them: run it on TP ranks alone"
+        ]
 
     @property
     def resource_class(self) -> "type[Resource]":

@@ -27,15 +27,14 @@ The Python HTTP frontend is being retired in favor of the Rust one (`rust/server
 
 ### Documentation
 
-During the Mintlify migration, `docs/*.rst` remains the canonical source. If a guide
-has a counterpart in `docs/mintlify/`, update its `.rst` and `.mdx` files in the
-same PR, including model, resource, installation, and environment-variable changes.
-See [the Mintlify contributor guide](docs/mintlify/CONTRIBUTING.md) for preview and
-validation commands. The generated Python API reference remains on Sphinx.
+The pages in `docs/mintlify/` are the only documentation source. Update the relevant MDX
+page in the same PR as model, resource, installation, and environment-variable changes.
+See [the Mintlify contributor guide](docs/mintlify/CONTRIBUTING.md) for the writing rules
+and the preview and validation commands. Document public client methods in the [SDK reference](docs/mintlify/api.mdx).
 
 ### Automated review
 
-A bot posts a review when someone asks for one with a `/review` command on a PR, from a fork or not; it never runs on its own when a PR is opened or pushed to. A contributor (the team, or anyone who has had a PR merged here) can comment `/review light` on their own PR for a light review, and someone with write access can do so on any PR, or, on a PR whose author has write access, comment `/review nogpu` for the nogpu mode, which also reports P3 improvements and design questions, or `/review`, which adds a live GPU test and can approve a PR that meets a fixed rule. It checks the invariants in [AGENTS.md](AGENTS.md) (the model/engine boundary, resource declarations, rank lockstep, one graph runtime, documented environment variables) and cites them by number. Light and nogpu reviews are advisory, and a maintainer still reviews your PR. Comment the same command again for a re-review after pushes. Reply to disagree. Details in [.github/review/](.github/review/).
+A bot posts a review when someone asks for one with a `/review` command on a PR, from a fork or not; it never reviews on its own when a PR is opened or pushed to, but a comment on a new PR lists the commands you can use there. A contributor (the team, or anyone who has had a PR merged here) can comment `/review light` on their own PR for a light review, and someone with write access can do so on any PR, or, on a PR whose author has write access, comment `/review nogpu` for the nogpu mode, which also reports P3 improvements and design questions, or `/review`, which adds a live GPU test and can approve a PR that meets a fixed rule. It checks the invariants in [AGENTS.md](AGENTS.md) (the model/engine boundary, resource declarations, rank lockstep, one graph runtime, documented environment variables) and cites them by number. Light and nogpu reviews are advisory, and a maintainer still reviews your PR. Comment the same command again for a re-review after pushes. Reply to disagree. Details in [.github/review/](.github/review/).
 
 ### AI-assisted contributions
 
@@ -139,12 +138,15 @@ The **CPU Core** job runs every test module under the directories in
 `CPU_TEST_PATHS` ([scripts/ci/select_cpu_tests.py](scripts/ci/select_cpu_tests.py)):
 `test/modular/`, `test/distributed/`, the model-local `mstar/model/*/tests/`
 and a few more, on a GitHub-hosted Ubuntu runner whenever a PR targeting `main`
-is opened, updated or reopened. It runs as two shards on two runners, "CPU Core 1/2"
-and "CPU Core 2/2", each split over the runner's 4 cores with pytest-xdist; a test
-file goes whole to one shard, by a stable hash of its path
-([scripts/ci/shard_plugin.py](scripts/ci/shard_plugin.py), `MSTAR_CI_SHARD=i/n`). `test_tp_async_lockstep_sim.py`
-runs in a third job beside them, "CPU Core (TP lockstep sim)", and a "CPU Core" job
-passes only when all three did. It needs no GPU or model weights. New updates cancel
+is opened, updated or reopened. It runs as four shards on four runners, "CPU Core 1/4"
+to "CPU Core 4/4", each split over the runner's 4 cores with pytest-xdist; a test
+file goes whole to one shard, where its seconds in CI even the shards out, or by a
+stable hash of its path while it has none
+([scripts/ci/shard_plugin.py](scripts/ci/shard_plugin.py), `MSTAR_CI_SHARD=i/n`). When
+the shards drift apart, refresh the seconds from a green run's reports with
+[scripts/ci/shard_durations.py](scripts/ci/shard_durations.py). `test_tp_async_lockstep_sim.py`
+runs in a job beside them, "CPU Core (TP lockstep sim)", and a "CPU Core" job
+passes only when all five did. It needs no GPU or model weights. New updates cancel
 an older CPU Core run for the same PR. The installation and invocation commands are in
 [the CI workflow](.github/workflows/ci.yml).
 
@@ -188,7 +190,7 @@ and recent operations to a failure; rerun one with the node id pytest prints.
 
 ## Adding a model
 
-Start with the [Adding a New Model](https://mstar-project.github.io/mstar/adding_models.html)
+Start with the [Adding a New Model](https://docs.m-star.org/adding_models)
 guide — it walks through the component graph, Walks, and the submodule pattern.
 
 By contributing, you agree that your contributions are licensed under the repository's

@@ -38,12 +38,15 @@ import torch
 
 from mstar.communication.tensors import NameToTensorList
 from mstar.distributed.base import ShardingConfig
+from mstar.engine.precision import NodePrecision
 from mstar.engine.state import Array, Attend, Block, Read, SeqShard
 from mstar.graph.base import GraphEdge, GraphNode, GraphSection, Loop, Parallel, Sequential, TensorPointerInfo
 from mstar.graph.special_destinations import EMIT_TO_CLIENT, EMPTY_DESTINATION
 from mstar.model.base import Model, WalkStep
 from mstar.model.components.diffusion.attention import dit_entry, refuse_attention_backend_kwarg
+from mstar.model.components.quant_linear import check_linear_kwargs, quantize_at_load
 from mstar.model.components.video_encode import encode_mp4
+from mstar.model.ltx2_5.components.transformer import QUANTIZABLE_LINEARS
 from mstar.model.ltx2_5.config import (
     AUDIO,
     AUDIO_DECODER_NODE,
@@ -119,6 +122,17 @@ REFINE_WALKS = {
 RECIPES = ("single", "two_stage")
 
 
+_NODE_PRECISION = {
+    # built on meta and materialized bf16 throughout
+    TEXT_ENCODER_NODE: NodePrecision(torch.bfloat16, autocast=False),
+    DIT_NODE: NodePrecision(torch.bfloat16, autocast=False),
+    # diffusers from_pretrained(torch_dtype=bfloat16): None keeps what it loads
+    VAE_DECODER_NODE: NodePrecision(None, autocast=False),
+    UPSAMPLER_NODE: NodePrecision(None, autocast=False),
+    AUDIO_DECODER_NODE: NodePrecision(None, autocast=False),
+}
+
+
 class LTX25Model(Model):
     """LTX-2.5 (22B, distilled) joint audio-video generation."""
 
@@ -138,9 +152,17 @@ class LTX25Model(Model):
         vae_compile_shapes: list[list[float]] | None = None,
         max_video_tokens: int = 64 * 1024,
         async_scheduling: bool = True,
+        linear_dtype: str = "bf16",
+        linear_keep_bf16: list[str] | None = None,
+        linear_dtype_steps: int | list[str] | None = None,
         **kwargs,
     ):
         refuse_attention_backend_kwarg(kwargs)
+        # the DiT blocks' attention and feed-forward linears in block FP8, off by default
+        # (see docs/mintlify/models/ltx2-5.mdx#options)
+        self.linear_settings = check_linear_kwargs(
+            QUANTIZABLE_LINEARS, linear_dtype, linear_keep_bf16, linear_dtype_steps, "LTX-2.5 DiT",
+        )
         self.model_path_hf = model_path_hf
         self.cache_dir = cache_dir
         # Dummy mode: get_submodule returns None for every node (CPU tests).
@@ -461,10 +483,10 @@ class LTX25Model(Model):
         return self.resolve_request(request_kwargs or {})["fps"]
 
     # ------------------------------------------------------------- loading
-    def get_autocast_dtype(self):
-        # None: no engine autocast or blanket cast; numerics follow the checkpoint
-        # dtypes (bf16 weights, fp32 latents and step math), as the parity tests pin.
-        return None
+    def get_node_precision(self, node_name: str) -> NodePrecision:
+        """No node runs under autocast: numerics follow the load-time dtypes (bf16
+        weights, fp32 latents and step math), as the parity tests pin."""
+        return _NODE_PRECISION[node_name]
 
     def capture_buckets(self) -> list[tuple[str, LTXShape]]:
         if not self.accelerator_graph:
@@ -497,7 +519,7 @@ class LTX25Model(Model):
         # nothing needs a shard_dim.
         return ShardingConfig(groups=[], tp_enabled_nodes={DIT_NODE}, shard_dim={})
 
-    def get_submodule(self, node_name: str, device="cpu", tp_group=None, autocast_dtype=None):
+    def get_submodule(self, node_name: str, device="cpu", tp_group=None, precision=NodePrecision(None)):
         if node_name in self._submodule_cache:
             return self._submodule_cache[node_name]
         submodule = self._create_submodule(node_name, device, tp_group)
@@ -513,20 +535,25 @@ class LTX25Model(Model):
 
         snapshot = self.snapshot
         if node_name == TEXT_ENCODER_NODE:
+            dtype = _NODE_PRECISION[TEXT_ENCODER_NODE].param_dtype
             return LTXTextEncoderSubmodule(
-                weight_loader.build_text_encoder(self.config, snapshot, device),
-                weight_loader.build_connectors(self.config, snapshot, device),
+                weight_loader.build_text_encoder(self.config, snapshot, device, dtype=dtype),
+                weight_loader.build_connectors(self.config, snapshot, device, dtype=dtype),
                 self.config, max_batch_size=self.max_batch_size,
             )
         if node_name == DIT_NODE:
+            transformer = weight_loader.build_transformer(
+                self.config, snapshot, device, comm_group=tp_group, dtype=_NODE_PRECISION[DIT_NODE].param_dtype,
+            )
             return LTXDenoiseSubmodule(
-                weight_loader.build_transformer(self.config, snapshot, device, comm_group=tp_group),
+                transformer,
                 self.config,
                 loop_name=DENOISE_LOOP,
                 refine_walks=frozenset(REFINE_WALKS.values()),
                 compile_transformer=self.compile_transformer, compile_eager_rounding=self.compile_eager_rounding,
                 max_batch_size=self.max_batch_size, capture_buckets=self.capture_buckets(),
                 capture_batch_sizes=self.capture_batch_sizes,
+                linears=quantize_at_load(transformer, self.linear_settings),
                 # one capture serves every walk: the dit's step is the same in each, and the
                 # refine walks read their extra inputs only when seeding
                 replay_walks={

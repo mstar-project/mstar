@@ -351,9 +351,9 @@ def test_store_shards_for_its_rank_and_keeps_an_lru(adapters):
     _, paths = adapters
     spec = make_spec(paths)
     digests = spec.adapter_digests
-    whole = LoraAdapterStore(spec).load("a1", paths["a1"], digests["a1"])
+    whole = LoraAdapterStore(spec, torch.float32).load("a1", paths["a1"], digests["a1"])
     for rank in range(2):
-        part = LoraAdapterStore(spec, rank=rank, world_size=2).load("a1", paths["a1"], digests["a1"])
+        part = LoraAdapterStore(spec, torch.float32, rank=rank, world_size=2).load("a1", paths["a1"], digests["a1"])
         # qkv: B rows split per slice, A whole; o: A columns split, B whole
         torch.testing.assert_close(part.b["qkv"][:, :8], whole.b["qkv"][:, rank * 8:(rank + 1) * 8])
         torch.testing.assert_close(part.b["qkv"][:, 8:12], whole.b["qkv"][:, 16 + rank * 4:16 + (rank + 1) * 4])
@@ -361,7 +361,7 @@ def test_store_shards_for_its_rank_and_keeps_an_lru(adapters):
         torch.testing.assert_close(part.a["o"], whole.a["o"][..., rank * 8:(rank + 1) * 8])
         torch.testing.assert_close(part.b["o"], whole.b["o"])
         assert part.digest == whole.digest
-    store = LoraAdapterStore(make_spec(paths, cpu_capacity=2))
+    store = LoraAdapterStore(make_spec(paths, cpu_capacity=2), torch.float32)
     for name in ("a1", "a2"):
         store.load(name, paths[name], digests[name])
     assert not store.hold("a1")  # a1 now most recent
@@ -507,11 +507,6 @@ def test_slots_take_the_nodes_compute_dtype(adapters):
     assert LoraAdapterPool(make_spec(paths), "cpu", dtype=torch.float16).dtype is torch.float64
     with pytest.raises(ValueError, match="no dtype"):
         LoraAdapterPool.build(spec, EngineResourceInfo(device=CPU))
-    # the serving config's autocast_dtype, as the worker reads it
-    from mstar.model.base import parse_autocast_dtype
-
-    assert parse_autocast_dtype("float16") is torch.float16
-    assert parse_autocast_dtype("torch.bfloat16") is torch.bfloat16
 
 
 def test_a_lora_refusal_does_not_look_for_an_eviction_victim(caplog):
@@ -596,7 +591,7 @@ def test_the_api_server_pins_digests_and_narrows_targets_in_the_config_it_hands_
 
     _, paths = adapters
     assert served_lora_targets(make_spec({"a3": paths["a3"]}, runtime_updates=True)) is None
-    model = make_model(get_node_resources=lambda: [make_spec({})])
+    model = make_model(node_specs=lambda: [make_spec({})])
     config = {"resources": {"lora": {"adapters": {"a3": paths["a3"]}, "max_slots": 2}}}
     # the conductor refuses the config before the API server resolved it
     with pytest.raises(ValueError, match=r"\['a3'\] have no pinned digest"):
@@ -622,7 +617,7 @@ def test_the_api_server_pins_digests_and_narrows_targets_in_the_config_it_hands_
 
 def test_a_lora_deployment_still_has_its_kv_pools_checked_against_its_cap(adapters):
     """The `lora:` block is the LoRA specs' own, so the KV-fit check (which reads the
-    specs as a server builds them) still refuses a cap the cache cannot hold."""
+    specs as a server builds them) still refuses a cache that can't hold a request at full length."""
     import logging
 
     from mstar.engine.resources.kv.config import KVSpec, PagedKVConfig
@@ -632,9 +627,9 @@ def test_a_lora_deployment_still_has_its_kv_pools_checked_against_its_cap(adapte
     kv = KVSpec(resource_key="kv", nodes={"LLM"}, config=PagedKVConfig(
         num_layers=1, num_kv_heads=1, head_dim=8, max_seq_len=64, max_num_pages=4, page_size=16,
     ))
-    model = make_model(get_node_resources=lambda: [kv, make_spec({})])
+    model = make_model(node_specs=lambda: [kv, make_spec({})])
     config = {"max_concurrent_requests": 8, "resources": {"lora": {"adapters": {"a3": paths["a3"]}}}}
-    with pytest.raises(ValueError, match="max_concurrent_requests"):
+    with pytest.raises(ValueError, match="need 5 pages of resources.kv, which has 4"):
         check_kv_pools_fit(model, config, "cfg.yaml", logging.getLogger(__name__))
 
 
@@ -646,7 +641,7 @@ def test_a_bad_key_in_the_lora_block_is_a_config_error():
 
     spec = make_spec({})
     spec.nodes = {"LLM", "ViT"}
-    model = make_model(get_node_resources=lambda: [spec])
+    model = make_model(node_specs=lambda: [spec])
     with pytest.raises(ValueError, match="resources.lora"):
         serving_resources(model, {"resources": {"lora": {"max_slot": 2}}})
 

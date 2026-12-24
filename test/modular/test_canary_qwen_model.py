@@ -5,6 +5,7 @@ LLM's forward is ``test_qwen3_lm.py``'s, against HF's, and its splice the
 shared ``SampledTokenDecoder``'s."""
 
 import json
+import logging
 import re
 from types import SimpleNamespace
 
@@ -218,7 +219,7 @@ def test_prompt_ids():
         out = model.process_prompt(generic, ["audio", "text"], ["text"], tensors=tensors, **kwargs)
         row = out.new_input_tensors["text_inputs"][0].tolist()
         # the prompt holds the clip's frames, so it's laid out as rows (never keyed for prefix reuse)
-        span, = out.metadata["kv_layout"]["kv_cache"]["main"].spans
+        span, = out.metadata["state_layout"]["kv_cache"]["main"].spans
         assert (span.kind, span.walk, span.length) == ("rows", PREFILL_WALK, len(row))
         # where the encoder's frames go, for the LLM's splice
         layout = out.metadata[MEDIA_LAYOUT]
@@ -237,7 +238,7 @@ def test_prompt_ids():
     assert ids(instruction=instruction) == expanded(model.prompt_ids(instruction).tolist())
 
 
-def test_output_and_request_limits():
+def test_output_and_request_limits(caplog):
     model = object.__new__(CanaryQwenModel)
     model.config = SimpleNamespace(llm=SimpleNamespace(
         num_hidden_layers=1, num_key_value_heads=1, head_dim=8, num_attention_heads=1, rope_theta=1e6, vocab_size=16,
@@ -246,10 +247,13 @@ def test_output_and_request_limits():
     assert model.get_max_output_tokens_limit() == limit
     assert model.get_max_output_tokens(max_output_tokens=None) == limit
     assert model.get_max_output_tokens(max_output_tokens=5) == 5
-    # the shipped pool holds 64 requests at MAX_SEQ_LEN and the sink, no more
+    # The shipped pool holds 64 requests at MAX_SEQ_LEN and the sink, no more. Each reserves its pages at admission,
+    # so past that the rest wait there.
+    caplog.set_level(logging.INFO)
     model.validate_config_yaml({"max_concurrent_requests": 64}, "canary_qwen.yaml")
-    with pytest.raises(ValueError, match=r"resources\.kv_cache"):
-        model.validate_config_yaml({"max_concurrent_requests": 65}, "canary_qwen.yaml")
+    assert "wait there for pages" not in caplog.text
+    model.validate_config_yaml({"max_concurrent_requests": 65}, "canary_qwen.yaml")
+    assert "resources.kv_cache holds fewer" in caplog.text
 
 
 def test_llm_loads_from_the_checkpoints_names(tmp_path):
@@ -283,9 +287,9 @@ def test_llm_loads_from_the_checkpoints_names(tmp_path):
     model = object.__new__(CanaryQwenModel)
     model.local_dir, model.config = tmp_path, SimpleNamespace(lora_scale=2.0)
     config = Qwen3LMConfig.from_hf(tiny)
-    from_checkpoint = Qwen3DenseLM(config, attn_key="attn", kv_key="kv", pos_key="rope")
+    from_checkpoint = Qwen3DenseLM(config, array="kv")
     from_checkpoint.load_weights(model._llm_weights("cpu"))
-    from_merged = Qwen3DenseLM(config, attn_key="attn", kv_key="kv", pos_key="rope")
+    from_merged = Qwen3DenseLM(config, array="kv")
     from_merged.load_weights(merged.items())
     expected = dict(from_merged.named_parameters())
     for name, param in from_checkpoint.named_parameters():
@@ -302,7 +306,7 @@ def test_llm_node_caps_captures_and_names():
 
     config = Qwen3LMConfig.from_hf(dict(hidden_size=16, num_hidden_layers=1, num_attention_heads=2,
                                         num_key_value_heads=1, head_dim=8, intermediate_size=32, vocab_size=20))
-    llm = Qwen3DenseLM(config, attn_key="attn", kv_key="kv", pos_key="rope")
+    llm = Qwen3DenseLM(config, array="kv")
     stops = SimpleNamespace(stop_token_ids=frozenset({11, 12}))
     node = CanaryQwenLLMSubmodule(llm, stops, (audio_encoder(),), text_prompts=False)
     assert node.max_batch_size(PREFILL_WALK) == 16 and node.max_batch_size("decode") is None

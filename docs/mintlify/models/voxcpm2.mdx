@@ -1,0 +1,98 @@
+---
+title: "VoxCPM2"
+description: "Design a voice, clone a speaker or continue a recording at 48 kHz."
+---
+
+import { RecipeSummary } from "/snippets/recipe-summary.jsx";
+import { DeployCommand } from "/snippets/deploy-command.jsx";
+import { modelCards } from "/snippets/model-cards-data.jsx";
+import { ModelGraphFigure } from "/snippets/fig-model-graph.jsx";
+
+<RecipeSummary models={modelCards} page="/models/voxcpm2" />
+
+VoxCPM2 generates 48 kHz speech from text. Supply a voice description for voice design, a clip to clone the speaker, or a clip and transcript to continue the recording.
+
+The Talker runs two language models, a base LM and a residual LM, that drive a small diffusion model over audio latents, 160 ms at a time. The VAE decoder turns the latents into audio, and the RefEncoder encodes a reference clip.
+
+<ModelGraphFigure
+  nodes={[
+    { name: "RefEncoder", role: "enc", walks: [{ name: "talker_prefill_clone" }] },
+    { name: "Talker", role: "llm", keeps: ["KV pages for both LMs", "patch count"],
+      walks: [{ name: "talker_prefill" }, { name: "talker_prefill_clone" }, { name: "talker_decode", loop: "once per patch" }] },
+    { name: "VAEDecoder", role: "dec",
+      walks: [{ name: "vae_chunk", note: "once per window", out: "audio" }] },
+  ]}
+  edges={[
+    { from: "RefEncoder", to: "Talker" },
+    { from: "Talker", to: "VAEDecoder", kind: "stream" },
+  ]}
+/>
+
+## Deploy {#serve}
+
+A partial Hugging Face cache can contain the model weights but omit `audiovae.pth`. Download the full checkpoint before launching the server.
+
+<a id="run-voxcpm2"></a>
+<a id="configs"></a>
+
+<DeployCommand extra="voxcpm2" request="synthesize" checkpoints={[
+  {"key": "voxcpm2", "label": "VoxCPM2", "anchor": "run-voxcpm2", "weights": "https://huggingface.co/openbmb/VoxCPM2",
+   "configs": [{"file": "voxcpm2.yaml", "gpus": 1, "name": "Default", "layout": "RefEncoder and Talker on one worker, with the VAE decoder on a second CUDA stream of the same worker (side_stream: true), at most 32 requests"}]}
+]} />
+
+## Send a request {#request}
+
+### Synthesize a sentence {#synthesize}
+
+Save the synthesized speech as `reply.wav`.
+
+**Python SDK**
+
+```python
+from mstar import MStarClient
+
+client = MStarClient("http://localhost:8000")
+reply = client.tts(
+    'The next stop is Central.',
+    instruct='A calm, low voice.',
+)
+reply.to_wav("reply.wav")
+```
+
+**curl**
+
+```bash
+curl -fsS http://localhost:8000/v1/audio/speech \
+  -H 'Content-Type: application/json' \
+  -d '{"input": "The next stop is Central.", "response_format": "wav", "instructions": "A calm, low voice."}' -o reply.wav
+```
+
+## Settings and defaults {#options}
+
+Request knobs (on `/v1/audio/speech`, all but `instructions` and `seed` go in `extra_body`):
+
+| Knob | Default | Effect |
+|---|---|---|
+| `instructions` | none | Voice description (`instruct` on `/generate`). |
+| `ref_audio`, `ref_text` | none | Clone, or continue, a clip of 0.5 to 60 s. |
+| `cfg_value` | 2.0 | Guidance, a number from 0 to 10. |
+| `min_len`, `max_new_tokens` | 2, 4096 | Length in 160 ms patches. `max_output_tokens` and `max_len` are other names for `max_new_tokens`. A budget past 4096 is refused. |
+| `seed` | unset | Fixes the diffusion noise. |
+
+Deployment `model_kwargs`:
+
+| Knob | Default | Effect |
+|---|---|---|
+| `compile_talker` | `true` | `false` skips `torch.compile` and captures the decode step as it is: fast startup, lower throughput. |
+| `compile_vae` | `true` | `false` decodes the streaming VAE eagerly. |
+| `max_text_tokens` | 1365 | Longest text per request. Longer text gets a 400. |
+| `inference_timesteps` | 10 | Diffusion steps, at least 2. A request that sets it must use the same value. |
+
+Each language model's KV cache defaults to 2,049 pages, enough for 32 requests at the full 8,192 positions plus one spare page. Each request reserves its pages when it is admitted, so past what the caches hold, requests wait there. Raise `resources.base_kv.max_num_pages` and `resources.res_kv.max_num_pages` with `max_concurrent_requests` to run them all at once.
+
+## Limits {#limits}
+
+- Nothing preempts a request once a KV cache is full, which is why the shipped cap is 32. The server queues the rest.
+- One request with long text can stop early, as the official `voxcpm` package does. Split long text into several requests.
+- `min_len`, `max_len` and `inference_timesteps` must be integers (a whole float such as `16.0` is accepted), and `cfg_value` outside 0 to 10 gets a 400.
+- VoxCPM2 has no named voices, so `voice` is dropped.

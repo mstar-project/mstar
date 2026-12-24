@@ -17,6 +17,7 @@ import torch
 import yaml
 
 from mstar.engine.resources.kv.config import KVSpec
+from mstar.engine.state.adapters import node_resources
 from mstar.graph.base import Sequential, TensorPointerInfo
 from mstar.graph.special_destinations import EMIT_TO_CLIENT
 from mstar.model.pi05.components.action_expert import Pi05ActionExpert, Pi05AdaRMSNorm, Pi05TimeMLP
@@ -73,13 +74,14 @@ def test_pi05_vision_runs_in_its_own_dtypes_under_engine_autocast(_pi05_cpu_thre
     """The ViT node opts out of the engine's autocast and runs in openpi's
     precision: bfloat16 except the patch and position embeddings."""
     from mstar.engine.accelerator_graph_runner import autocast_scope
-    from mstar.engine.node_dtype import resolve_node_dtype
+    from mstar.engine.precision import apply_precision
 
     class Encoder(torch.nn.Module):
         def __init__(self):
             super().__init__()
             self.embeddings = torch.nn.Module()
             self.embeddings.patch_embedding = torch.nn.Linear(3, 4)
+            self.embeddings.position_embedding = torch.nn.Embedding(1, 4)
             self.projection = torch.nn.Linear(4, 8)
 
         def forward(self, pixels):
@@ -89,9 +91,11 @@ def test_pi05_vision_runs_in_its_own_dtypes_under_engine_autocast(_pi05_cpu_thre
 
     with torch.random.fork_rng(devices=[]), torch.no_grad():
         torch.manual_seed(19)
-        submodule = Pi05ViTEncoderSubmodule(
+        precision = Pi05Model.get_node_precision(None, "vit_encoder")
+        # as the engine manager loads the node
+        submodule = apply_precision(Pi05ViTEncoderSubmodule(
             Encoder(), Pi05Config(vit_image_size=4, num_cameras=2),
-        ).to("cpu").eval()
+        ).to("cpu"), precision).eval()
         assert submodule.encoder.embeddings.patch_embedding.weight.dtype == torch.float32
         assert submodule.encoder.projection.weight.dtype == torch.bfloat16
         images = torch.linspace(-1, 1, batch_size * 96).reshape(batch_size, 2, 3, 4, 4)
@@ -102,7 +106,7 @@ def test_pi05_vision_runs_in_its_own_dtypes_under_engine_autocast(_pi05_cpu_thre
         with autocast_scope(None, "cpu"):
             reference = submodule.encoder(images.flatten(0, 1)).reshape(batch_size, 2, 8)
         with autocast_scope(torch.bfloat16, "cpu"):
-            with autocast_scope(resolve_node_dtype(submodule, torch.bfloat16), "cpu"):
+            with autocast_scope(precision.autocast_dtype, "cpu"):
                 if batched:
                     outputs = submodule.forward_batched("prefill", engine_inputs, images)
                     actual = torch.stack([outputs[rid]["img_emb"][0] for rid in engine_inputs.request_ids])
@@ -267,7 +271,7 @@ def test_pi05_chunk_walk_is_vit_then_llm_then_action_expert():
 def test_pi05_kv_cache_config_matches_pi05_config():
     model = _make_model()
     kv_specs = [
-        spec for spec in model.get_node_resources() if isinstance(spec, KVSpec)
+        spec for spec in node_resources(model) if isinstance(spec, KVSpec)
     ]
     assert len(kv_specs) == 1
     assert kv_specs[0].nodes == {"LLM", "action_expert"}
@@ -285,7 +289,7 @@ def test_pi05_deployments_pin_flashinfer_fa2(config_name):
     from mstar.engine.resources import AttentionSpec
     from mstar.engine.resources.spec import apply_yaml_overrides
 
-    specs = _make_model().get_node_resources()
+    specs = node_resources(_make_model())
     attn = next(spec for spec in specs if isinstance(spec, AttentionSpec))
     assert attn.config.flashinfer_backend == "auto"
     apply_yaml_overrides(specs, yaml.safe_load((Path(CONFIG_PATH).parent / config_name).read_text()))
@@ -512,7 +516,7 @@ def test_pi05_process_prompt_tokenizes_openpi_text():
     assert seen == ["Task: Put the Cup away, State: 192 -1 255;\nAction: "]
     assert result.new_input_tensors["text_inputs"][0].tolist() == [2, 7, 9]
     # the KV layout's text span counts the tokens of that text
-    assert result.metadata["kv_layout"][LLM_KV]["main"].spans[1].length == 3
+    assert result.metadata["state_layout"][LLM_KV]["main"].spans[1].length == 3
 
 
 # ----------------------------------------------------------------------
@@ -745,7 +749,7 @@ def test_pi05_droid_yaml_takes_its_horizon_from_the_checkpoint_config(tmp_path, 
 
 
 @pytest.mark.parametrize("num_images", [1, 2, 3])
-def test_pi05_kv_layout_counts_the_cameras_the_request_sent(num_images):
+def test_pi05_layout_counts_the_cameras_the_request_sent(num_images):
     """The ViT drops the tokens of empty camera slots, so the prefix the KV layout
     declares holds 256 image tokens per camera the request sent."""
     from mstar.model.pi05.config import LLM_KV
@@ -756,7 +760,7 @@ def test_pi05_kv_layout_counts_the_cameras_the_request_sent(num_images):
         prompt="pick", input_modalities=["image", "text"], output_modalities=["action"],
         tensors={"image_inputs": [torch.zeros(3, 4, 4)] * num_images},
     )
-    image_span, text_span = out.metadata["kv_layout"][LLM_KV]["main"].spans
+    image_span, text_span = out.metadata["state_layout"][LLM_KV]["main"].spans
     assert (image_span.length, image_span.advance) == (num_images * 256, num_images * 256)
     assert text_span.length == 1
 
@@ -777,7 +781,6 @@ def test_lerobot_remap_routes_keys_to_llm_wrapper_paths():
     """Verify that ``Pi05Model._lerobot_remap`` translates each LLM-side
     lerobot key to the matching parameter path on the LLM weight container.
     """
-    from mstar.model.pi05.pi05_model import Pi05Model
 
     model = Pi05Model.__new__(Pi05Model)  # bypass __init__ — pure-method test
     remap = model._lerobot_remap
@@ -960,7 +963,7 @@ class _PassThroughExpert(torch.nn.Module):
                 torch.nn.init.normal_(module.dense.bias, std=0.1)
         self.read: list[dict[Pi05AdaRMSNorm, torch.Tensor]] = []
 
-    def forward(self, query_sequence, layer_modulations, final_modulation, *, label):
+    def forward(self, query_sequence, layer_modulations, final_modulation):
         rows = {self.norm: final_modulation[self.norm.slot]}
         for layer, block in zip(self.layers, layer_modulations, strict=True):
             for norm in (layer.input_layernorm, layer.post_attention_layernorm):
