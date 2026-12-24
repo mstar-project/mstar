@@ -173,6 +173,8 @@ class FlashInferPrefillWrapper(PagedKernel):
         batch_size: required for CUDA graph mode (max requests in batch)
         max_total_tokens: required for CUDA graph mode (max total new tokens across batch)
         max_num_pages: required for CUDA graph mode (max pages across all requests)
+        page_list: the buffer for the page ids in CUDA graph mode, at least ``max_num_pages + batch_size`` long.
+            Without one, the wrapper makes its own
         device: torch device
         accelerator_graph: if True, pre-allocate static buffers for graph capture
     """
@@ -193,6 +195,7 @@ class FlashInferPrefillWrapper(PagedKernel):
         batch_size: int | None = None,
         max_total_tokens: int | None = None,
         max_num_pages: int | None = None,
+        page_list: torch.Tensor | None = None,
         device: torch.device = torch.device("cuda"),
         accelerator_graph: bool = False,
         enable_nvtx: bool = False,
@@ -230,7 +233,7 @@ class FlashInferPrefillWrapper(PagedKernel):
             )
             self._paged_kv_indices_buf = torch.zeros(
                 max_num_pages + batch_size, dtype=torch.int32, device=device
-            )
+            ) if page_list is None else page_list
             self._paged_kv_last_page_len_buf = torch.ones(
                 batch_size, dtype=torch.int32, device=device
             )
@@ -510,6 +513,8 @@ class FlashInferDecodeWrapper(PagedKernel):
         page_size: KV cache page size
         batch_size: required for CUDA graph mode (max requests in batch)
         max_num_pages: required for CUDA graph mode (max pages across all requests)
+        page_list: the buffer for the page ids in CUDA graph mode, at least ``max_num_pages + batch_size`` long.
+            Without one, the wrapper makes its own
         device: torch device
         accelerator_graph: if True, pre-allocate static buffers for graph capture
         use_tensor_cores: run decode on the prefill kernel's tensor-core path
@@ -534,6 +539,7 @@ class FlashInferDecodeWrapper(PagedKernel):
         page_size: int,
         batch_size: int | None = None,
         max_num_pages: int | None = None,
+        page_list: torch.Tensor | None = None,
         device: torch.device = torch.device("cuda"),
         accelerator_graph: bool = False,
         enable_nvtx: bool = False,
@@ -571,7 +577,7 @@ class FlashInferDecodeWrapper(PagedKernel):
             # (a full arena under a wide bucket needs the extra `batch_size`)
             self._paged_kv_indices_buf = torch.zeros(
                 max_num_pages + batch_size, dtype=torch.int32, device=device
-            )
+            ) if page_list is None else page_list
             self._paged_kv_last_page_len_buf = torch.ones(
                 batch_size, dtype=torch.int32, device=device
             )
@@ -869,6 +875,10 @@ class FmhaDecodeWrapper:
         check_flashinfer_head_dim(head_dim, device)
         self.batch_size = batch_size
         self.dtype = torch.bfloat16
+        sm_count = get_device_sm_count(device)
+        # The kernel writes past a workspace that is too small, with no error. This is TensorRT-LLM's size for it:
+        # two floats and a 2-byte partial output for each of up to 256 queries an SM.
+        workspace_buffer.reserve(sm_count * 256 * (2 * 4 + 2 * head_dim))
         self._workspace = workspace_buffer.tensor
         self._num_kv_heads = num_kv_heads
         self._page_size = page_size
@@ -881,7 +891,7 @@ class FmhaDecodeWrapper:
         self._lens = torch.ones(batch_size, dtype=torch.int32, device=device)
         # the kernel resets these itself at the end of every launch
         self._counters = _get_trtllm_gen_multi_ctas_kv_counter_buffer(
-            batch_size, num_qo_heads, get_device_sm_count(device), device,
+            batch_size, num_qo_heads, sm_count, device,
         )
         on_gpu = device.type == "cuda"
         self._pinned_table = torch.zeros_like(self._table, device="cpu", pin_memory=on_gpu)
@@ -1021,8 +1031,7 @@ class FlashInferMixedWrapper:
 
     def __init__(
         self,
-        decode_workspace: Workspace,
-        prefill_workspace: Workspace,
+        workspace_buffer: Workspace,
         num_qo_heads: int,
         num_kv_heads: int,
         head_dim: int,
@@ -1032,6 +1041,8 @@ class FlashInferMixedWrapper:
         max_num_pages: int,
         max_prefill_rows: int,
         device: torch.device,
+        # buffers for the decode half's page ids and the prefill half's. One step fills both, so they can't share.
+        page_lists: tuple[torch.Tensor | None, torch.Tensor | None] = (None, None),
         backend: str = "auto",
         # the decode half's; see `FlashInferDecodeWrapper`
         use_tensor_cores: bool = True,
@@ -1063,22 +1074,22 @@ class FlashInferMixedWrapper:
             # so the rows outside the run take none, where the decode wrapper
             # gives each one token. One row carries the outside rows' tokens.
             self._decode = FlashInferPrefillWrapper(
-                workspace_buffer=decode_workspace, batch_size=batch_size,
-                max_total_tokens=batch_size, max_num_pages=max_num_pages,
+                workspace_buffer=workspace_buffer, batch_size=batch_size,
+                max_total_tokens=batch_size, max_num_pages=max_num_pages, page_list=page_lists[0],
                 accelerator_graph=True,
                 **{**kv, "backend": "fa2" if backend == "auto" else backend},
             )
         else:
             self._decode = FlashInferDecodeWrapper(
-                workspace_buffer=decode_workspace, batch_size=batch_size,
-                max_num_pages=max_num_pages, accelerator_graph=True,
+                workspace_buffer=workspace_buffer, batch_size=batch_size,
+                max_num_pages=max_num_pages, page_list=page_lists[0], accelerator_graph=True,
                 use_tensor_cores=False, **kv,
             )
         # a row ahead of the prompt rows takes the decode run's tokens, and one
         # behind them the bucket's padding (see `plan`)
         self._prefill = FlashInferPrefillWrapper(
-            workspace_buffer=prefill_workspace, batch_size=max_prefill_rows + 2,
-            max_total_tokens=max_total_tokens, max_num_pages=max_num_pages,
+            workspace_buffer=workspace_buffer, batch_size=max_prefill_rows + 2,
+            max_total_tokens=max_total_tokens, max_num_pages=max_num_pages, page_list=page_lists[1],
             accelerator_graph=True, **kv,
         )
         self._dec_mask = torch.zeros(batch_size, dtype=torch.bool, device=device)

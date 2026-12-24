@@ -604,8 +604,8 @@ def test_a_request_refused_at_ingest_leaves_nothing_in_the_mirrors(plan):
      {"X", "Y"}, ("prefill_text", "prefill_vit"), [(0, 1), (2, 3)]),
     # no walk keys the cache: no mirror to keep
     ([_wg(0, [0, 1], nodes=("LLM",), walk="prefill")], {"LLM"}, (), []),
-    # one node at one rank for one walk and at two for another: without prefix_cache_tp
-    # the two-rank replicas keep the cache shut, so only the one-rank set has a mirror
+    # one node at one rank for one walk and at two for another: the walks run on two instances, so
+    # the two-rank replicas keep the cache shut and only the one-rank set has a mirror
     ([_wg(0, [0, 1], walk="prefill_text"), _wg(1, [2, 3, 4, 5], sp_size=2, walk="prefill_vit")],
      {"llm"}, ("prefill_text", "prefill_vit"), [(0, 1)]),
 ], ids=[
@@ -655,13 +655,13 @@ def test_a_request_mirrored_on_two_sets_of_replicas_saves_one_share_of_its_promp
     )
 
 
-@pytest.mark.parametrize("prefix_slots, mirrored", [(0, False), (2, True)])
-def test_a_cache_on_a_node_whose_recurrent_pool_keeps_no_snapshots_has_no_mirror(prefix_slots, mirrored):
+@pytest.mark.parametrize("kv_cache, mirrored", [(None, False), ("kv", True)])
+def test_a_cache_on_a_node_whose_recurrent_pool_keeps_no_snapshots_has_no_mirror(kv_cache, mirrored):
     """As Qwen3.5's GDN state beside its KV cache: without snapshots the workers
     keep the node's caches shut, so a mirror would predict hits nothing serves."""
     pool = RecurrentStateSpec(resource_key="state", nodes={"llm"}, config=RecurrentStateConfig(
         num_layers=1, blocks={"state": RecurrentBlockConfig(shape=(3,), dtype=None)},
-        prefix_slots=prefix_slots, kv_cache="kv",
+        kv_cache=kv_cache,
     ))
     router = ReplicaRouter(_Model(), [_wg(0, [0, 1])], specs=[_kv_spec(), pool])
     assert bool(_mirrors(router)) == mirrored

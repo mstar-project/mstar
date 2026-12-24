@@ -395,10 +395,9 @@ class _RaggedManagerBase:
         # plan H2Ds each layout into static buffers that a captured replay reads
         return True
 
-    def _build_wrapper(self, label: str, slot: int, **wrapper_kwargs) -> _RaggedPrefillBase:
-        """A new wrapper of the manager's own kernel for one (label, slot).
-        ``wrapper_kwargs`` size a captured one (``_graph_kwargs``) or override one
-        of the kernel's defaults (a FlashInfer backend)."""
+    def _build_wrapper(self, **wrapper_kwargs) -> _RaggedPrefillBase:
+        """A new wrapper of the manager's own kernel. ``wrapper_kwargs`` size a captured
+        one (``_graph_kwargs``) or override one of the kernel's defaults (a FlashInfer backend)."""
         return self.wrapper_class(**self._kwargs, **wrapper_kwargs)
 
     def _graph_kwargs(self, bucket: BucketKey) -> dict:
@@ -422,21 +421,15 @@ class _RaggedManagerBase:
         key = CGSlotKey(bucket=lease.bucket, slot=lease.slot, label=label)
         wrapper = self._cg_plan_states.get(key)
         if wrapper is None:
-            wrapper = self._cg_plan_states[key] = self._build_wrapper(
-                label, lease.slot, **self._graph_kwargs(lease.bucket),
-            )
+            wrapper = self._cg_plan_states[key] = self._build_wrapper(**self._graph_kwargs(lease.bucket))
         return wrapper
 
     def _eager_wrapper(self, label: str, slot: int) -> _RaggedPrefillBase:
-        """The persistent eager wrapper for one (label, slot).
-
-        Slotted for the same reason the captured ones are, and on the same
-        workspace where the backend has one; see `FlashInferManager._eager_wrapper`.
-        """
+        """The persistent eager wrapper for one (label, slot)."""
         key = EagerSlotKey(label=label, slot=slot)
         wrapper = self._eager_plan_states.get(key)
         if wrapper is None:
-            wrapper = self._eager_plan_states[key] = self._build_wrapper(label, slot)
+            wrapper = self._eager_plan_states[key] = self._build_wrapper()
         return wrapper
 
     def _wrapper_for(self, lease: SlotLease | None, slot: int, label: str) -> _RaggedPrefillBase:
@@ -475,10 +468,7 @@ class _RaggedManagerBase:
         self.reset_default_cursors()
 
         lease = ctx.slot_lease
-        assert not ctx.is_preplan or lease is not None, (
-            "preplan requires a captured graph step: an eager wrapper shares its "
-            "workspace with the captured one on the same slot"
-        )
+        assert not ctx.is_preplan or lease is not None, "preplan requires a captured graph step"
         assert not (self._preplanned and ctx.is_preplan), (
             "ragged attention preplan is already pending; clear_preplan before "
             "planning a different step ahead"
@@ -492,8 +482,8 @@ class _RaggedManagerBase:
             self._preplanned = False
             return
 
-        # a preplan leases a different cg slot, so its wrappers and workspaces
-        # are disjoint from the ones the in-flight forward reads
+        # a preplan leases a different cg slot, so its wrappers are disjoint
+        # from the ones the in-flight forward reads
         plan_states = self._preplan_states if ctx.is_preplan \
             else self._current_plan_states
 
@@ -587,14 +577,14 @@ class _RaggedManagerBase:
         return exchange(wrapper.run, q, k, v)
 
 
-def _flashinfer_wrapper(manager, label: str, slot: int, config, **graph_kwargs) -> _RaggedPrefillBase:
+def _flashinfer_wrapper(manager, config, **graph_kwargs) -> _RaggedPrefillBase:
     """The FlashInfer manager's own wrapper, on the row's ``backend`` (the
     manager's ``flashinfer_backend`` without one)."""
     backend = (config or {}).get("backend")
-    return manager._build_wrapper(label, slot, **({} if backend is None else {"backend": backend}), **graph_kwargs)
+    return manager._build_wrapper(**({} if backend is None else {"backend": backend}), **graph_kwargs)
 
 
-def _cudnn_wrapper(manager, label: str, slot: int, config, **graph_kwargs) -> _RaggedPrefillBase:
+def _cudnn_wrapper(manager, config, **graph_kwargs) -> _RaggedPrefillBase:
     from mstar.engine.resources.attn.ragged.cudnn_wrappers import CudnnRaggedPrefillWrapper
 
     return CudnnRaggedPrefillWrapper(**manager._kwargs, **graph_kwargs)
@@ -603,7 +593,7 @@ def _cudnn_wrapper(manager, label: str, slot: int, config, **graph_kwargs) -> _R
 @dataclass(frozen=True)
 class WrapperFactory:
     """How a self-attention manager builds one implementation's wrapper for a
-    ``ragged_attention`` row: ``build(manager, label, slot, row config, **graph_kwargs)``."""
+    ``ragged_attention`` row: ``build(manager, row config, **graph_kwargs)``."""
 
     build: Callable[..., _RaggedPrefillBase]
     # Runs only a layout of equal-length segments, and once captured only the
@@ -711,19 +701,17 @@ class _RaggedSelfManagerBase(_RaggedManagerBase, RaggedAttnManager):
             wrapper = self._cg_plan_states.get(key)
             if wrapper is None:
                 choice = self._row_for(spans, layout_bound_ok=step.fixed_layout)
-                wrapper = self._cg_plan_states[key] = self._build_row(
-                    choice, label, lease.slot, **self._graph_kwargs(lease.bucket),
-                )
+                wrapper = self._cg_plan_states[key] = self._build_row(choice, **self._graph_kwargs(lease.bucket))
             return wrapper
         choice = self._row_for(spans, layout_bound_ok=True)
         key = _EagerRowKey(label=label, slot=slot, impl=choice.describe())
         wrapper = self._eager_row_states.get(key)
         if wrapper is None:
-            wrapper = self._eager_row_states[key] = self._build_row(choice, label, slot)
+            wrapper = self._eager_row_states[key] = self._build_row(choice)
         return wrapper
 
-    def _build_row(self, choice: Choice, label: str, slot: int, **graph_kwargs) -> _RaggedPrefillBase:
-        return WRAPPER_FACTORIES[choice.impl].build(self, label, slot, choice.config, **graph_kwargs)
+    def _build_row(self, choice: Choice, **graph_kwargs) -> _RaggedPrefillBase:
+        return WRAPPER_FACTORIES[choice.impl].build(self, choice.config, **graph_kwargs)
 
     def _row_for(self, spans: list[int], layout_bound_ok: bool) -> Choice:
         """The row a layout of ``spans`` runs. ``layout_bound_ok``: its wrapper may

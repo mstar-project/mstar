@@ -90,7 +90,7 @@ class _FreshSlots:
 
 def _refuse_checkpoints(plan: GDNPrefillPlan) -> None:
     # These kernels update the pool in place and keep no state checkpoints, so
-    # they cannot fill the snapshot slots a cached prefix restores from.
+    # they cannot save the states a cached prefix restores.
     if plan.every:
         raise NotImplementedError(
             "the 'aiter' GDN prefill kernels keep no state checkpoints, so a "

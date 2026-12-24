@@ -2406,8 +2406,8 @@ def main(argv: list[str] | None = None):
         # Block until all workers have finished setup, so the server only binds
         # (and logs "Starting…") once it can actually serve requests.
         ready = api_server.finalize_setup()
-        # A declaration may follow the placement, which only get_worker_graphs reads. The data worker declares at its
-        # first prompt, after this.
+        # A declaration may follow the placement, which only get_worker_graphs reads. The data worker declares, and
+        # reads the specs, at its first prompt, after this.
         model.get_worker_graphs(args.config)
         mismatch = digest_mismatch(
             declaration_digests(model.declare_state(), model.kernel_settings()), ready.declaration_digests,

@@ -21,7 +21,7 @@ from mstar.engine.resources.attn.base import (
     captured_page_capacity,
 )
 from mstar.engine.resources.attn.config import AttentionStep
-from mstar.engine.resources.attn.workspace import Workspace, WorkspacePool
+from mstar.engine.resources.attn.workspace import Workspace
 from mstar.engine.resources.base import CGSlotKey
 from mstar.engine.resources.kv.config import KVConfig, KVLayout
 from mstar.engine.resources.kv.plan import KVPlanOutputs
@@ -75,6 +75,7 @@ class FlashInferMLAWrapper:
         sm_scale: float,
         batch_size: int | None = None,
         max_num_pages: int | None = None,
+        page_list: torch.Tensor | None = None,
         device: torch.device = torch.device("cuda"),
         use_cuda_graph: bool = False,
         backend: str = "auto",
@@ -120,7 +121,7 @@ class FlashInferMLAWrapper:
             # every page a request can hold, plus the sink page each padding row repeats
             self._kv_indices_buf = torch.zeros(
                 max_num_pages + batch_size, dtype=torch.int32, device=device,
-            )
+            ) if page_list is None else page_list
             self.attn_wrapper = flashinfer.mla.BatchMLAPagedAttentionWrapper(
                 self._workspace.tensor, use_cuda_graph=True,
                 qo_indptr=qo_indptr, kv_indptr=self._kv_indptr_buf,
@@ -312,7 +313,7 @@ class FlashInferMLAManager(AttentionManager):
             device=device,
             backend=backend,
         )
-        self._workspaces = WorkspacePool(device, owner=kv_cache)
+        self._workspace = Workspace.for_device(device, kv_cache)
 
     @property
     def uses_kernel(self) -> bool:
@@ -334,10 +335,11 @@ class FlashInferMLAManager(AttentionManager):
         key = CGSlotKey(bucket=lease.bucket, slot=lease.slot, label=label)
         wrapper = self._cg_plan_states.get(key)
         if wrapper is None:
-            kwargs = {**self._wrapper_kwargs, "max_num_pages": captured_page_capacity(
-                num_rows, lease.bucket.num_tokens, self._kv_config)}
+            capacity = functools.partial(captured_page_capacity, num_rows, lease.bucket.num_tokens, self._kv_config)
+            kwargs = {**self._wrapper_kwargs, "max_num_pages": capacity()}
             wrapper = FlashInferMLAWrapper(
-                workspace_buffer=self._workspaces.get(label, lease.slot),
+                workspace_buffer=self._workspace,
+                page_list=self._workspace.page_list((label, lease.slot), num_rows, capacity),
                 batch_size=num_rows, use_cuda_graph=True, **kwargs,
             )
             self._cg_plan_states[key] = wrapper
@@ -346,13 +348,11 @@ class FlashInferMLAManager(AttentionManager):
     def _eager_wrapper(self, label: str, slot: int):
         """The persistent eager wrapper for one (label, slot): its plan stages into a
         pinned buffer the wrapper holds, so one per slot keeps plan(N+1) off step N's
-        queued copy. Takes the workspace this slot's captured wrappers hold; the two
-        never run at once."""
+        queued copy."""
         key = EagerSlotKey(label=label, slot=slot)
         wrapper = self._eager_plan_states.get(key)
         if wrapper is None:
-            wrapper = FlashInferMLAWrapper(
-                workspace_buffer=self._workspaces.get(label, slot), **self._wrapper_kwargs)
+            wrapper = FlashInferMLAWrapper(workspace_buffer=self._workspace, **self._wrapper_kwargs)
             self._eager_plan_states[key] = wrapper
         return wrapper
 

@@ -21,7 +21,6 @@ from mstar.model.qwen3_5.components.mtp import mtp_draft_tokens
 from mstar.model.qwen3_5.config import (
     GDN_STATE,
     KV_CACHE,
-    MTP_SEED,
     SAMPLER,
     Qwen3_5Config,
 )
@@ -159,10 +158,8 @@ def test_a_drafting_node_of_a_checkpoint_with_a_tower_has_none(tmp_path, monkeyp
 
 _BASE_DEPLOYMENT = {"node_groups": [{"node_names": ["LLM"], "ranks": [0]}], "resources": {GDN_STATE: {"max_slots": 9}}}
 _ASKS = {
-    "prefix_slots": ({"resources": {GDN_STATE: {"prefix_slots": 128}}},
-                     "keeps no prefix cache.*drop `resources: gdn_state: prefix_slots`"),
-    "seed_prefix_slots": ({"resources": {MTP_SEED: {"prefix_slots": 16}}}, "drop `resources: mtp_seed: prefix_slots`"),
-    "prefix_cache": ({"resources": {KV_CACHE: {"prefix_cache": True}}}, "drop `resources: kv_cache: prefix_cache`"),
+    "prefix_cache": ({"resources": {KV_CACHE: {"prefix_cache": True}}},
+                     "keeps no prefix cache.*drop `resources: kv_cache: prefix_cache`"),
     "prefix_cache_tp": ({"resources": {KV_CACHE: {"prefix_cache_tp": True}}},
                         "drop `resources: kv_cache: prefix_cache_tp`"),
     "prefix_cache_salt": ({"resources": {KV_CACHE: {"prefix_cache_salt": "v2"}}},
@@ -192,7 +189,6 @@ def test_the_shipped_drafting_deployments_ask_for_nothing_the_node_doesnt_run(na
     deployment = yaml.safe_load((Path(__file__).resolve().parents[2] / "configs" / name).read_text())
     _model(K).validate_config_yaml(deployment, name)
     off = {**_BASE_DEPLOYMENT, "resources": {
-        GDN_STATE: {"prefix_slots": 0}, MTP_SEED: {"prefix_slots": 0},
         KV_CACHE: {"prefix_cache": False, "prefix_cache_tp": False, "prefix_cache_salt": ""},
     }}
     _model(K).validate_config_yaml(off, "off.yaml")

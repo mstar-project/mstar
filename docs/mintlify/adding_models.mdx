@@ -238,7 +238,7 @@ A decode loop normally routes each sampled token back to its node as a tensor. S
 
 <a id="piecewise-cuda-graphs-capturing-an-inner-loop"></a>
 <Accordion title="Capture only an inner loop">
-To capture only part of a forward, such as the transformer block loop, and keep the code around it eager, return a config per region from `get_piecewise_accelerator_graph_configs`. The forward looks up each region's runner in `engine_inputs.piecewise_runners` and calls it. A region that touches a resource declares that work in its config's own `declare_step`. With `lease_before_step`, the region reserves its replay slot, called a lease, before the outer `declare_step` runs. The outer step can then leave out the resources the region already covers. A batch that `can_lease` refuses gets no lease and runs the region eagerly, and the forward reads `engine_inputs.piecewise_leases` to tell which.
+To capture only part of a forward, such as the transformer block loop, and keep the code around it eager, return a config per region from `get_piecewise_accelerator_graph_configs`. The forward looks up each region's runner in `engine_inputs.piecewise_runners` and calls it. A region that touches a resource declares that work in its config's own `declare_step`. With `lease_before_step`, the region reserves its replay slot, called a lease, before the outer `declare_step` runs. The outer step can then leave out the resources the region already covers. A batch that `can_lease` refuses gets no lease and runs the region eagerly, and the forward reads `engine_inputs.piecewise_leases` to tell which. With `eager_fallback`, a step too large for every captured graph gets a lease too: the region then runs it eagerly and still plans its own work.
 </Accordion>
 </AccordionGroup>
 

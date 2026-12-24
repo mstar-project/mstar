@@ -3,6 +3,7 @@ import gc
 import logging
 import os
 import threading
+from collections import Counter
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, is_dataclass, replace
 from functools import cache, partial
@@ -23,6 +24,7 @@ from mstar.engine.accelerator_graph_config import (
     DETERMINISTIC_COMPILE_MODE,
     AcceleratorGraphConfig,
     AcceleratorGraphConfigType,
+    PackedAcceleratorGraphConfig,
     PiecewiseAcceleratorGraphConfig,
     PiecewiseCallInputs,
     PiecewiseCaptureShape,
@@ -567,10 +569,14 @@ class CapturePlan(NamedTuple):
     outside: dict[str, int]
     # bytes the largest eager step on the device takes
     floor: int
+    # bytes free beside the floor and every planned graph
+    room: int = 0
+    # the graph pools with at least one sized step. ``floor`` covers no step of the others
+    sized: frozenset[str] = frozenset()
 
 
 def plan_captures(
-    pools: Mapping[str, Mapping[Any, CaptureCost]], free: int, reusable: int | None = None,
+    pools: Mapping[str, Mapping[Any, CaptureCost]], free: int, reusable: int | None = None, floor: int = 0,
 ) -> CapturePlan:
     """The cheapest buckets across every pool on a device, added while the
     largest eager step still fits in ``free`` beside them.
@@ -582,9 +588,10 @@ def plan_captures(
     A bucket also adds its slots' executable memory, less the memory its
     graphs reuse from the walk's copies. A walk's copies pay for its planned
     graphs' executable memory once, across all its buckets. ``reusable`` bounds
-    the reuse summed over all buckets, None for no bound.
+    the reuse summed over all buckets, None for no bound. ``floor`` is what a
+    step that no bucket holds takes, if that is more.
     """
-    floor = max((cost.peak for costs in pools.values() for cost in costs.values()), default=0)
+    floor = max([floor, *(cost.peak for costs in pools.values() for cost in costs.values())])
     room = free - floor
     plan = CapturePlan({pool: set() for pool in pools}, dict.fromkeys(pools, 0), dict.fromkeys(pools, 0), floor)
     scratch = dict.fromkeys(pools, 0)
@@ -639,7 +646,7 @@ def plan_captures(
         candidate for candidate in candidates
         if (plain := _plain_twin(candidate[2])) is not None and plain in plan.buckets[candidate[0]]
     ])
-    return plan
+    return plan._replace(room=max(room, 0), sized=frozenset(pool for pool, costs in pools.items() if costs))
 
 
 class DummyRowPool:
@@ -1040,9 +1047,8 @@ class AcceleratorGraphRunner:
         Every bucket is warmed rather than the first in capture order: that
         order leads with batch size, so it can open on a decode bucket while a
         one-row prefill of thousands of tokens peaks far higher. And every slot: a
-        slot's first plan builds state of its own (FlashInfer's graph wrappers
-        and their workspace, 750 MiB for the Talker's second slot), which has
-        to be spent before free memory is read.
+        slot's first plan builds state of its own (FlashInfer's graph wrappers),
+        which has to be spent before free memory is read.
         """
         # walk -> the buckets of it captured so far
         captured: dict[tuple, list[CaptureCost]] = {}
@@ -1493,6 +1499,18 @@ class AcceleratorGraphRunner:
             if size == seq_len:
                 return dim
         return 0
+
+    def token_bytes(self) -> int:
+        """Bytes of a prompt token in the graphs sized here that read embeddings, of the widest config. 0 if none
+        does, since a graph that reads ids says nothing about their embeddings."""
+        widths = Counter()
+        for config_idx, key in self._static_buffer_seq_dims:
+            token = self._shared_static_buffers[config_idx, key][:1]  # the token dim is stored first
+            if token.is_floating_point() and isinstance(
+                self._capture_configs[config_idx], PackedAcceleratorGraphConfig,
+            ):
+                widths[config_idx] += token.nbytes
+        return max(widths.values(), default=0)
 
     def _intern_static_buffer(
         self, config_idx: int, key: str, value: torch.Tensor,
@@ -2237,6 +2255,30 @@ class PiecewiseAcceleratorGraphRunner:
         self._dummy_rows.release_all()
         return self._capture_costs
 
+    def eager_peak(self) -> int:
+        """Bytes the largest run with no graph takes (``largest_eager_shape``), from running it once. 0 where the
+        region declares none, or where even the memory free now doesn't hold it."""
+        shape = self._config.largest_eager_shape()
+        if shape is None:
+            return 0
+        rids = self._dummy_rows.ensure("eager", shape.bs)
+        live = torch.accelerator.memory_allocated(self._device)
+        torch.accelerator.reset_peak_memory_stats(self._device)
+        try:
+            with autocast_scope(self._autocast_dtype, self._device.type):
+                self._run_eager(
+                    self._config.make_static_inputs(shape), rids, shape.seq_lens, shape.bs, shape.total_tokens,
+                )
+        except torch.OutOfMemoryError as e:
+            logger.warning(
+                "PiecewiseAcceleratorGraphRunner[%s]: its largest run, of %d tokens, doesn't fit in the memory free "
+                "at boot, so a request that needs it will fail: %s", self._label, shape.total_tokens, e,
+            )
+            return 0
+        finally:
+            self._dummy_rows.reset(rids, free=True)
+        return torch.accelerator.max_memory_allocated(self._device) - live
+
     def size_lent_captures(self, wanted: bool) -> dict[BucketKey, CaptureCost]:
         """Capture every shape a lender sized, thrown away, if ``wanted`` here
         or on another rank; see `AcceleratorGraphRunner.size_lent_captures`."""
@@ -2665,12 +2707,14 @@ class PiecewiseAcceleratorGraphRunner:
         """The bucket this batch would replay on, asked before the forward.
 
         Same question ``run`` settles per call, answered early so the outer
-        ``declare_step`` can plan the region's resources against it.
+        ``declare_step`` can plan the region's resources against it. A region
+        with ``eager_fallback`` plans its own step with no graph too, so it
+        takes the slot without a bucket.
         """
         data = self._resolve(batch_size, total_tokens)
-        return None if data is None else SlotLease(
-            slot=self._current_slot, bucket=data.bucket
-        )
+        if data is None and not self._config.eager_fallback:
+            return None
+        return SlotLease(slot=self._current_slot, bucket=None if data is None else data.bucket)
 
     def run(
         self,
@@ -2679,6 +2723,7 @@ class PiecewiseAcceleratorGraphRunner:
         seq_lens: list[int] | None = None,
         real_bs: int | None = None,
         label_seq_lens: dict[str, list[int]] | None = None,
+        eager: bool = False,
     ) -> PiecewiseOutput:
         """Replay the captured region for these real inputs.
 
@@ -2694,10 +2739,11 @@ class PiecewiseAcceleratorGraphRunner:
         With no captured graph for the shape and ``config.eager_fallback``, the
         region runs eagerly on ``static_inputs`` as given, its step declared,
         planned and committed over the real rows alone: the caller's path is the
-        same either way.
+        same either way. ``eager`` asks for that whatever graph fits, for rows a
+        replay's plan can't hold.
 
-        A ``one_row_per_step`` region replays the step as one row named by its
-        first request, however many requests or segments it is passed, with its lean
+        A ``one_row_per_step`` region replays what it is given as one row named by the
+        first request, however many requests or segments that holds, with its lean
         resources lean (``can_lease``): every row must let them.
 
         ``label_seq_lens`` is for a region whose step plans several ragged
@@ -2735,7 +2781,7 @@ class PiecewiseAcceleratorGraphRunner:
 
         is_packed = self._config.get_config_type() == PiecewiseConfigType.PACKED
         real_total_tokens = sum(seq_lens) if seq_lens is not None else None
-        data = self._resolve(real_bs, real_total_tokens if is_packed else None)
+        data = None if eager else self._resolve(real_bs, real_total_tokens if is_packed else None)
         if data is None:
             if not self._config.eager_fallback:
                 raise RuntimeError(
