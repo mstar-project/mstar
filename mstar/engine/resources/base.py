@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from enum import IntEnum
@@ -383,6 +383,12 @@ class Resource(ResidentHooks, ABC):
         """Tokens a cut prefill chunk is a multiple of, so that each chunk starts on a
         position this resource can keep state at (`Engine.chunk_alignment`). 1 cuts anywhere."""
         return 1
+
+    def unaligned_rows(self, rids: Collection[str]) -> Collection[str]:
+        """Those of ``rids`` whose state this resource keeps at no chunk end, so their cut
+        chunks don't take `chunk_alignment` (`Engine.unaligned_rows`)."""
+        del rids
+        return ()
 
     def apply_cached_prefix(
         self, rid: str, node_name: str, graph_walk: str,
