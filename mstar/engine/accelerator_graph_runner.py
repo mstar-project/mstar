@@ -1040,9 +1040,8 @@ class AcceleratorGraphRunner:
         Every bucket is warmed rather than the first in capture order: that
         order leads with batch size, so it can open on a decode bucket while a
         one-row prefill of thousands of tokens peaks far higher. And every slot: a
-        slot's first plan builds state of its own (FlashInfer's graph wrappers
-        and their workspace, 750 MiB for the Talker's second slot), which has
-        to be spent before free memory is read.
+        slot's first plan builds state of its own (FlashInfer's graph wrappers),
+        which has to be spent before free memory is read.
         """
         # walk -> the buckets of it captured so far
         captured: dict[tuple, list[CaptureCost]] = {}

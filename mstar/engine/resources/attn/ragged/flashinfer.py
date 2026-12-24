@@ -23,14 +23,13 @@ from mstar.engine.resources.attn.ragged.wrappers import (
     _RaggedPrefillBase,
     padded_head_dim,
 )
-from mstar.engine.resources.attn.workspace import Workspace, WorkspacePool
+from mstar.engine.resources.attn.workspace import Workspace
 from mstar.engine.resources.step import StepContext
 
 
 @functools.cache
 def _eager_workspace(device: torch.device) -> Workspace:
-    # Eager plans can grow the workspace in MiB increments. Start with one.
-    return Workspace(torch.empty(1 << 20, dtype=torch.uint8, device=device), "eager varlen")
+    return Workspace.for_device(device, "eager varlen")
 
 
 @dataclass(slots=True)
@@ -81,9 +80,8 @@ def flashinfer_varlen_attention(
     """Eager ragged prefill with flash-attn's bottom-right causal alignment.
 
     Serialize calls on one stream per device. Device offsets are read back
-    every call. Even with CPU offsets, workspace growth synchronizes the
-    device and FlashInfer 0.7.2 auto/CUTLASS reads a device maximum once
-    per new plan, shared across layers.
+    every call. Even with CPU offsets, FlashInfer 0.7.2 auto/CUTLASS reads
+    a device maximum once per new plan, shared across layers.
     """
     # Read each distinct device tensor once for both lookup and planning.
     if cu_seqlens_q.is_cuda or cu_seqlens_k.is_cuda:
@@ -113,8 +111,7 @@ def _(q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, causal=Fa
 
 
 class _FlashInferRaggedManagerBase(_RaggedManagerBase):
-    """FlashInfer extras on top of the shared manager: the kernel backend, and a
-    workspace per (label, slot) shared by every wrapper on that slot."""
+    """FlashInfer extras on top of the shared manager: the kernel backend and the workspace."""
 
     def __init__(
         self,
@@ -125,12 +122,13 @@ class _FlashInferRaggedManagerBase(_RaggedManagerBase):
         **kwargs,
     ):
         super().__init__(device=device, dtype=dtype, config=config, key=key, **kwargs)
-        self._workspaces = WorkspacePool(device, config.workspace_mb, owner=key)
+        self._workspace = Workspace.for_device(device, key, group=config.num_qo_heads // config.num_kv_heads)
         self._flashinfer_backend = "auto" if config.flashinfer_backend is None else config.flashinfer_backend
 
-    def _build_wrapper(self, label: str, slot: int, **wrapper_kwargs) -> _RaggedPrefillBase:
-        return super()._build_wrapper(label, slot, **{
-            "workspace_buffer": self._workspaces.get(label, slot), "backend": self._flashinfer_backend,
+    def _build_wrapper(self, **wrapper_kwargs) -> _RaggedPrefillBase:
+        return super()._build_wrapper(**{
+            "workspace_buffer": self._workspace,
+            "backend": self._flashinfer_backend,
             **wrapper_kwargs,
         })
 
