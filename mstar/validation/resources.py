@@ -4,6 +4,7 @@ overrides, as every worker's engine would build them."""
 from collections.abc import Collection, Iterator, Mapping, Sequence
 from typing import Any
 
+from mstar.engine.chunking import ChunkingManagement
 from mstar.engine.resources.kv.config import KVSpec, PagedKVConfig, quantized_pools
 from mstar.engine.resources.lora.config import LoraSpec
 from mstar.engine.resources.position.config import PositionSpec, PosScheme
@@ -40,6 +41,7 @@ def check_resources(
             problems.append(str(e))
     problems += _apply_overrides(specs, config)
     problems += _pools_without_a_share(specs, config)
+    problems += _pools_without_a_budget(specs, config, model)
     problems += _expert_lora_split_by_ep(specs, config)
     problems += _uncacheable_positions(specs, model)
     problems += _unskippable_resources(specs, model)
@@ -84,16 +86,69 @@ def _apply_overrides(
         yield f"resources.{key}: {message}"
 
 
+def _sized_at_boot(specs: Sequence[NodeResourceSpec]) -> list[KVSpec]:
+    """The KV pools with ``max_num_pages: auto``."""
+    return [
+        spec for spec in specs
+        if isinstance(spec, KVSpec) and isinstance(spec.config, PagedKVConfig) and spec.config.grows_at_boot
+    ]
+
+
 def _pools_without_a_share(specs: Sequence[NodeResourceSpec], config: Mapping[str, Any]) -> Iterator[str]:
-    """A KV pool sized at boot (``max_num_pages: auto``) with no share of the GPU to size it within."""
+    """A KV pool sized at boot with no share of the GPU to size it within."""
     if config.get("gpu_memory_fraction") is not None:
         return
-    for spec in specs:
-        if isinstance(spec, KVSpec) and isinstance(spec.config, PagedKVConfig) and spec.config.grows_at_boot:
+    for spec in _sized_at_boot(specs):
+        yield (
+            f"resources.{spec.resource_key}: max_num_pages: auto needs gpu_memory_fraction, the share of its GPU a "
+            "worker may hold after boot. What requests take past that, such as decoded images and the tensors "
+            "passed between nodes, has to fit in the rest"
+        )
+
+
+def _pools_without_a_budget(
+    specs: Sequence[NodeResourceSpec], config: Mapping[str, Any], model: Model,
+) -> Iterator[str]:
+    """A KV pool sized at boot whose prompts prefill under no token budget. A step then takes as many whole prompts as
+    the batch cap and the pool allow, so the larger pool runs steps that boot left no memory for. A partition that one
+    with a budget streams into needs none, since its input comes in the pieces that one's steps made."""
+    pools = _sized_at_boot(specs)
+    if not pools:
+        return
+    graphs = {walk: set(graph.get_nodes()) for walk, graph in model.get_graph_walk_graphs().items()}
+    chunking = ChunkingManagement(dict.fromkeys(set().union(*graphs.values())))
+    try:
+        unchunked = chunking.configure(model, config)
+    except ValueError as e:
+        yield str(e)
+        return
+
+    def bounded(node: str, walk: str) -> bool:
+        return chunking.max_step_tokens(node, walk, 1) is not None
+
+    partitions = model.get_partitions()
+    feeders = {
+        part.name for part in partitions
+        if any(bounded(node, walk) for walk in part.graph_walks for node in graphs.get(walk, ()))
+    }
+    fed = {c.to_partition for c in model.get_partition_topology().connections if c.from_partition in feeders}
+    prompts = {walk for part in partitions if part.name not in fed for walk in part.graph_walks}
+    for spec in pools:
+        labels = model.kv_labels().get(spec.resource_key, {}).values()
+        decodes = {walk for label in labels for walk, _ in label.growth}
+        unbounded = []
+        for node in spec.nodes:
+            walks = {walk for walk in prompts if node in graphs.get(walk, ())}
+            # where a node has only decode walks, its prompts run in those
+            unbounded += [f"{node}/{walk}" for walk in walks - decodes or walks if not bounded(node, walk)]
+        if unbounded:
+            whole = sorted(unchunked & spec.nodes)
+            why = (
+                f"run whole prompts under sequence parallelism ({whole})" if whole else "have no max_batch_tokens"
+            )
             yield (
-                f"resources.{spec.resource_key}: max_num_pages: auto needs gpu_memory_fraction, the share of its GPU a "
-                "worker may hold after boot. What requests take past that, such as decoded images and the tensors "
-                "passed between nodes, has to fit in the rest"
+                f"resources.{spec.resource_key}: max_num_pages: auto leaves room for the largest step boot ran, and "
+                f"{sorted(unbounded)} {why}, so their steps grow with the pool. Give the pool a page count"
             )
 
 

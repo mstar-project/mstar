@@ -2599,7 +2599,8 @@ class Engine:
         ``declare_step`` has to know which resources are already spoken for so
         it doesn't declare them a second time. The lease is settled from the
         same batch size and token count the region will resolve at replay, so
-        the two agree by construction.
+        the two agree by construction. A forward that cuts the step and calls
+        the region once per part has each call resolve its own bucket.
 
         Nothing to take when the whole forward replays: the region is baked
         inside that graph and runs no Python, so the outer step owns its work.

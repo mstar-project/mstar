@@ -18,6 +18,7 @@ from mstar.model.media_limits import (
     VideoBudget,
     check_image_size,
     check_media_limits,
+    largest_image_patches,
     probe_video,
     read_image,
 )
@@ -130,6 +131,13 @@ def test_limit_follows_the_env(tmp_path, no_decode, monkeypatch):
     monkeypatch.setenv("MSTAR_MAX_IMAGE_PIXELS", "10000")
     with pytest.raises(ValueError, match="10000 pixels"):
         Model.load_image(None, _png(tmp_path / "big.png", 200, 200), "cpu")
+
+
+def test_the_largest_image_follows_the_processor_and_the_env(monkeypatch):
+    processor = types.SimpleNamespace(size={"longest_edge": 4096 * 4096}, patch_size=16)
+    assert largest_image_patches(processor) == 65536
+    monkeypatch.setenv("MSTAR_MAX_IMAGE_PIXELS", str(1024 * 1024))
+    assert largest_image_patches(processor) == 4096
 
 
 def test_gif_is_read_by_pillow_as_its_first_frame(tmp_path, no_decode):

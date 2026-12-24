@@ -236,7 +236,8 @@ class StepHandle(ABC):
 
     def begin_region(self, step: "SubmoduleStep") -> None:
         """Answer for ``step``, a region's step run eagerly inside the open step, until `end_region`, as a replay of
-        it would. By default the region's calls count as the open step's own."""
+        it would. By default the region's calls count as the open step's own. Nothing is open where the node's own
+        step leaves the handle to the region."""
         return
 
     def end_region(self, step: "SubmoduleStep", ran: bool) -> None:

@@ -1,5 +1,7 @@
 """Cacheless varlen attention through FlashInfer's ragged prefill wrapper."""
 
+import functools
+
 import torch
 
 from mstar.engine.resources.attn.config import AttentionStep, refuse_context_only
@@ -14,6 +16,7 @@ from mstar.engine.resources.attn.ragged.block_causal import RaggedBlockCausalWra
 from mstar.engine.resources.attn.ragged.config import RaggedAttentionConfig
 from mstar.engine.resources.attn.ragged.wrappers import (
     FlashInferKeyPrefixPrefillWrapper,
+    FlashInferPrefixedPrefillWrapper,
     FlashInferRaggedCrossPrefillWrapper,
     FlashInferRaggedPrefillWrapper,
     _RaggedPrefillBase,
@@ -21,6 +24,70 @@ from mstar.engine.resources.attn.ragged.wrappers import (
 )
 from mstar.engine.resources.attn.workspace import Workspace
 from mstar.engine.resources.step import StepContext
+
+
+@functools.cache
+def _eager_workspace(device: torch.device) -> Workspace:
+    return Workspace.for_device(device, "eager varlen")
+
+
+@functools.cache
+def _eager_slots(
+    device: torch.device, q_heads: int, kv_heads: int, head_dim: int, dtype: torch.dtype, scale: float | None,
+) -> list[FlashInferPrefixedPrefillWrapper]:
+    # The prefixed wrapper also handles self-attention when the layouts coincide.
+    return [
+        FlashInferPrefixedPrefillWrapper(
+            _eager_workspace(device), q_heads, kv_heads, head_dim,
+            device=device, q_data_type=dtype, sm_scale=scale, backend="auto",
+        )
+        for _ in range(2)
+    ]
+
+
+@torch.library.custom_op("mstar::flashinfer_varlen_attention", mutates_args=())
+def flashinfer_varlen_attention(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    cu_seqlens_k: torch.Tensor,
+    max_seqlen_q: int,
+    max_seqlen_k: int,
+    causal: bool = False,
+    softmax_scale: float | None = None,
+) -> torch.Tensor:
+    """Eager ragged prefill with flash-attn's bottom-right causal alignment.
+
+    Serialize calls on one stream per device. Device offsets are read back
+    every call. Even with CPU offsets, FlashInfer 0.7.2 auto/CUTLASS reads
+    a device maximum once per new plan, shared across layers.
+    """
+    # Read each distinct device tensor once for both lookup and planning.
+    if cu_seqlens_q.is_cuda or cu_seqlens_k.is_cuda:
+        q_cpu = cu_seqlens_q.cpu()
+        cu_seqlens_k = q_cpu if cu_seqlens_k is cu_seqlens_q else cu_seqlens_k.cpu()
+        cu_seqlens_q = q_cpu
+
+    # StepExecutor submits forwards serially on one GPU thread. BAGEL has no
+    # side-stream walks, so the same stream orders all uses of the shared
+    # workspace. The pre-plan thread never calls this eager op.
+    slots = _eager_slots(q.device, q.shape[1], k.shape[1], q.shape[2], q.dtype, softmax_scale)
+    layout = _RaggedPrefillBase._layout_key(cu_seqlens_q, cu_seqlens_k, causal)
+    for slot in slots:
+        if slot._planned_layout == layout:
+            break
+    else:
+        # Only a plan writes the schedule. A cache hit leaves the order alone.
+        slots.reverse()
+        slot = slots[0]
+        slot.plan(cu_seqlens_q, cu_seqlens_k, causal)
+    return slot.run(q, k, v).contiguous()
+
+
+@flashinfer_varlen_attention.register_fake
+def _(q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, causal=False, softmax_scale=None):
+    return q.new_empty(q.shape)
 
 
 class _FlashInferRaggedManagerBase(_RaggedManagerBase):

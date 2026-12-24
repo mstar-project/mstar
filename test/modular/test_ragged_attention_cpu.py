@@ -214,6 +214,33 @@ def test_a_ragged_wrapper_does_not_replan_an_unchanged_layout(monkeypatch):
     assert len(planned) == 4
 
 
+def test_a_ragged_wrappers_plan_waits_for_its_last_ones_copy(monkeypatch):
+    """FlashInfer writes each plan into one page-locked buffer per wrapper and copies it to the GPU without waiting. A
+    step that runs a region twice plans the wrapper twice, and the first run would attend by the second's layout."""
+    calls, stream = [], object()
+
+    class _StubEvent:
+        def record(self, current):
+            assert current is stream, "another stream's event says nothing of the copy"
+            calls.append("record")
+
+        def synchronize(self):
+            calls.append("wait")
+
+    monkeypatch.setattr(torch.cuda, "Event", _StubEvent)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: stream)
+    native = SimpleNamespace(plan=lambda *args, **kwargs: calls.append("plan"))
+    monkeypatch.setitem(sys.modules, "flashinfer", SimpleNamespace(
+        BatchPrefillWithRaggedKVCacheWrapper=lambda *args, **kwargs: native,
+    ))
+    wrapper = FlashInferRaggedPrefillWrapper(
+        Workspace(torch.empty(8, dtype=torch.uint8), "test"), 1, 1, 64, device=torch.device("cuda"),
+    )
+    for layout in ([0, 2, 4], [0, 2, 4], [0, 1, 4]):
+        wrapper.plan(torch.tensor(layout))
+    assert calls == ["wait", "plan", "record"] * 2, "the second plan is the first one's, so it writes nothing"
+
+
 def test_cross_pair_with_both_sides_split_is_refused_at_its_first_split_step():
     # a hand-written spec: only the split step knows both labels split (load checks state-contract reads)
     from mstar.engine.resources.sequence_shard import SeqRange, SeqShardPlan
