@@ -245,7 +245,8 @@ class DenseAttentionManager(AttentionManager):
         self._on_flashinfer = issubclass(wrapper_class, _FlashInferRaggedPrefillBase)
         self._flashinfer_backend = flashinfer_backend if self._on_flashinfer else None
         if self._on_flashinfer:
-            self._workspace = Workspace.for_device(device, kv_cache)
+            self._workspace = Workspace.for_device(
+                device, kv_cache, group=kv_config.num_qo_heads // kv_config.num_kv_heads)
             self._wrapper_kwargs.update(workspace_buffer=self._workspace, backend=flashinfer_backend)
             if self._on_cuda:
                 self._check_flashinfer_backend()
