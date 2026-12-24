@@ -386,7 +386,6 @@ class Qwen3_5DenseModel(MultimodalDecoderModel):
             text = expand_video_pads(
                 text, self._PAD_TOKENS[VIDEO], "<|vision_start|>", "<|vision_end|>", timestamps,
             )
-        # a long prompt is encoded as parallel chunks, identical ids
         return torch.tensor(encode_ids(self.tokenizer, text), dtype=torch.long)
 
     def _merge(self) -> int:
