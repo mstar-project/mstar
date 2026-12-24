@@ -162,6 +162,15 @@ def _gather_write_slots(slots_ptr, kv_len_ptr, store_ptr, page_ptr, offset_ptr, 
     offset_ptr[:n * SPAN].copy_(at % PAGE)
 
 
+def _gather_block_rows(slots_ptr, kv_len_ptr, store_ptr, table_ptr, lens_ptr, STRIDE, BLOCK, PAGE, WIDTH, **_):
+    if store_ptr._data.device.type == "meta":  # no lengths to read: an unknown length costs the row's longest
+        warnings.warn("mstar_sim: the resident table is too big to keep: decode attention is priced at max_seq_len",
+                      stacklevel=2)
+        lens_ptr.fill_(torch.iinfo(lens_ptr.dtype).max)
+    else:
+        lens_ptr.copy_(kv_len_ptr + 1)  # the kernel's own count, with this step's token: what attention is priced by
+
+
 def _gather_rows(
     slots_ptr, kv_len_ptr, store_ptr, table_ptr, lens_ptr, cu_ptr,
     STRIDE, COL, COLS, RING, WIDTH, PAGE, SPAN, WINDOW, BLOCK, PAD, SINK, **_,
@@ -194,5 +203,6 @@ KEPT_WRITES = {
     "_gather_column_kernel": _gather_column,
     "_advance_column_kernel": _advance_column,
     "_gather_write_slots_kernel": _gather_write_slots,
+    "_gather_block_rows_kernel": _gather_block_rows,
     "_gather_rows_kernel": _gather_rows,
 }

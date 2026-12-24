@@ -78,7 +78,7 @@ from mstar.engine.resources.kv.cache import kv_planes
 from mstar.engine.resources.kv.config import PagedKVConfig
 from mstar.engine.resources.kv.plan import KVPlanOutputs, PagedIndptrs
 from mstar.engine.resources.kv.resident import gather_rows
-from mstar.engine.resources.step import BucketKey, SlotLease, StepContext
+from mstar.engine.resources.step import SlotLease, StepContext
 from mstar.platforms import current_platform
 from mstar.utils.h2d import PinnedStager
 
@@ -429,8 +429,6 @@ class RelBiasAttentionManager(AttentionManager):
         # whether each captured key planned single_query_rows, its kernel and its split, which its replays must plan
         # too, and the most queries a row of its launch covers (`_stage_captured`)
         self._cg_kinds: dict[CGSlotKey, tuple[bool, _Kernel, int | tuple[int, bool], int]] = {}
-        # the resident captures (bucket, slot) whose graph fills this attention's plan image (`resident_gather`)
-        self._graph_planned: set[tuple[BucketKey, int]] = set()
         self._current_plans: dict[str, _Plan] = {}
         self._preplan_plans: dict[str, _Plan] = {}
         self._preplanned = False
@@ -443,13 +441,11 @@ class RelBiasAttentionManager(AttentionManager):
         return self._verify_span
 
     def resident_gather(self, step) -> None:
-        """Record the fill of the capture's plan image off the KV pool's table of this attention's group; the host
-        plans nothing of this attention for the step after, even where another resource's plan stays on the host and
-        the pool's plan holds lengths alone. A step that only reads the pool keeps its host plan."""
+        """Record the fill of the capture's plan image off the KV pool's table of this attention's group. A step that
+        only reads the pool keeps its host plan."""
         pool, stream = self._kv_cache_name, step.streams[self._kv_cache_name]
         if stream.reads:
             step.host_planned = True
-            step.host_pages.add(pool)
             return
         key = CGSlotKey(bucket=step.bucket, slot=step.slot, label=stream.label)
         image, kind = self._cg_images.get(key), self._cg_kinds.get(key)
@@ -471,7 +467,6 @@ class RelBiasAttentionManager(AttentionManager):
                     self._window, False, staged.block_table, staged.seqused_k, staged.cu_seqlens_q,
                     pad=self._pad_cols)
         step.reads_tables = True
-        self._graph_planned.add((step.bucket, step.slot))
 
     @property
     def supports_preplan(self):
@@ -505,7 +500,7 @@ class RelBiasAttentionManager(AttentionManager):
         return width + self._pad_cols
 
     def plan(self, step: AttentionStep, ctx: StepContext):
-        if ctx.resident is not None and (ctx.slot_lease.bucket, ctx.slot_lease.slot) in self._graph_planned:
+        if ctx.resident is not None and ctx.slot_lease.bucket in ctx.resident.host_plan_free:
             # a replay of its graph, which fills the image off the tables (`resident_gather`)
             return
         refuse_context_only(step, type(self).__name__)

@@ -41,7 +41,7 @@ from mstar.engine.resources.kv.keys import fingerprint
 from mstar.engine.resources.kv.plan import KVPlanOutputs, PagedIndptrs
 from mstar.engine.resources.resident_hooks import ANY_REPEATS
 from mstar.engine.resources.spec import CombinedSplit
-from mstar.engine.resources.step import BucketKey, SlotLease, StepContext
+from mstar.engine.resources.step import SlotLease, StepContext
 from mstar.platforms import current_platform
 from mstar.utils.h2d import PinnedStager, to_device_nonblocking
 from mstar.utils.profiler import PhaseLaps
@@ -145,9 +145,6 @@ class FlashInferManager(PlacedAttention):
         # whether causal verify steps or ones hiding keys run on FA3's paged kernel, and its eager wrappers
         self._verify_fa3 = verify_span > 1 and self._verify_on_fa3(verify_backend, verify_span, sliding_window)
         self._verify_wrappers: dict[tuple[str, int], "FA3PagedWrapper"] = {}
-        # the resident captures (bucket, slot) whose graph fills its block wrapper's plan (`resident_gather`): per slot,
-        # since each slot's capture decided its own wrapper (`_block_wrapper`)
-        self._graph_planned: set[tuple[BucketKey, int]] = set()
 
     @property
     def _block_without_hidden_keys(self) -> bool:
@@ -343,13 +340,10 @@ class FlashInferManager(PlacedAttention):
                 # a capture its plan kept on FlashInfer's paged kernels (`_block_wrapper`): planned on the host, off
                 # its group's pages, so asynchronous verify refuses the walk, and `auto` verifies synchronously
                 step.host_planned = True
-                step.host_pages.add(pool)
                 return
             group = step.group_tables[pool][self._group_idx]
             wrapper.gather_block(step.store, step.slots, step.buffers.kv_len[pool], group)
             step.reads_tables = True
-            # the host plans none of it, even where another resource's plan stays on the host
-            self._graph_planned.add((step.bucket, step.slot))
             return
         if stream.span > 1 or self._hide_last:
             from mstar.engine.resources.attn.fa3_paged import FA3PagedWrapper
@@ -359,18 +353,16 @@ class FlashInferManager(PlacedAttention):
                 raise ValueError(f"attention over KV {pool!r}: a resident step of {stream.span} entries a row on walk "
                                  f"{step.bucket.graph_walk!r}, which only FA3's verify kernel of that span reads")
         if wrapper is not None and wrapper.plans_in_graph and not stream.reads:
-            table = step.group_tables[pool][0].table
+            table = step.block_tables[pool]
             wrapper.gather_resident(step.store, step.slots, step.buffers.kv_len[pool], table.stride, table.col)
             step.reads_tables = True
             return
         step.host_planned = True
         if wrapper is not None and wrapper.supports_gather_resident and not stream.reads:
             # the paged arrays come off the tables; the host plans the schedule alone
-            table = step.group_tables[pool][0].table
+            table = step.block_tables[pool]
             wrapper.gather_resident(step.store, step.slots, step.buffers.kv_len[pool], table.stride, table.col)
             step.lengths_only.add(pool)
-        else:
-            step.host_pages.add(pool)
 
     def _check_layer(self, layer_idx: int) -> None:
         """Over a pool of more than one group, ``layer_idx`` must be a layer this attention runs,
@@ -659,10 +651,7 @@ class FlashInferManager(PlacedAttention):
         return True
 
     def plan(self, step: AttentionStep, ctx: StepContext):
-        if ctx.resident is not None and (
-            (capture := (ctx.slot_lease.bucket, ctx.slot_lease.slot)) in ctx.resident.host_plan_free
-            or capture in self._graph_planned
-        ):
+        if ctx.resident is not None and ctx.slot_lease.bucket in ctx.resident.host_plan_free:
             return
         refuse_context_only(step, type(self).__name__)
         if self._window_left >= 0 and not step.causal and not self._block_queries:
@@ -710,10 +699,6 @@ class FlashInferManager(PlacedAttention):
         # non-causal step hides any): a captured step as many rows as its bucket has tokens, which hold any layout of
         # its rows a replay brings. Any other window is causal, counted back from each query as FlashInfer's is.
         block_window = not step.causal and self._block_queries and self._window_left >= 0
-        # this capture's pool plan holds lengths and no page ids (`ResidentPlanner.lengths_only`)
-        lengths_only = ctx.resident is not None and (
-            (lease.bucket, lease.slot, self._kv_cache_name) in ctx.resident.lengths_only
-        )
         for label, kv_out in plan_outputs.items():
             # this label's split over the shard's ranks; a copied step (`COPIED`) splits none
             r = None if shard_plan is None else shard_plan.ranges.get(label)
@@ -769,7 +754,7 @@ class FlashInferManager(PlacedAttention):
                 fa3 = self._verify_wrapper(label, indptrs.qo_indptr.shape[0] - 1, lease, ctx.slot)
                 # A resident step's FA3 took its tables and lengths in the graph (`resident_gather`), and where
                 # another attention reads the pool lengths-only the plan has no pages to stage
-                if not lengths_only:
+                if ctx.resident is None or (lease.bucket, self._kv_cache_name) not in ctx.resident.lengths_only:
                     fa3.plan(dtype=self._dtype, **indptrs.to_kwargs_dict())
                 plan_states[label] = fa3
                 continue
@@ -790,7 +775,7 @@ class FlashInferManager(PlacedAttention):
                 plan_states[label] = wrapper
                 continue
             # a placed pool never runs resident (`KVManager.resident_refusal`)
-            if lengths_only:
+            if ctx.resident is not None and (lease.bucket, self._kv_cache_name) in ctx.resident.lengths_only:
                 wrapper.plan_schedule(indptrs.paged_kv_indptr, indptrs.kv_lens)
                 laps.lap("schedule")
                 plan_states[label] = wrapper

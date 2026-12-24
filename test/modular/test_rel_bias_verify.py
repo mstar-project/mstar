@@ -9,19 +9,14 @@ sys.path.insert(0, "test/modular")
 
 import pytest
 import torch
-from flashinfer_reference import reference_flashinfer
 from test_grouped_kv_verify import (  # noqa: F401  the fixture swaps the platform for the CPU's
     _cpu_and_stub_transfer,
-    _GatheringDecode,
 )
 
-from mstar.engine.resources import Segment, StepContext
-from mstar.engine.resources.attn.base import AttentionManager
-from mstar.engine.resources.attn.config import AttentionConfig, AttentionSpec, AttentionStep
+from mstar.engine.resources import StepContext
+from mstar.engine.resources.attn.config import AttentionStep
 from mstar.engine.resources.attn.rel_bias import RelBiasAttentionManager
-from mstar.engine.resources.base import EngineResourceInfo
-from mstar.engine.resources.kv.config import KVReqConfig, KVSpec, KVStep, PagedKVConfig
-from mstar.engine.resources.kv.manager import KVManager
+from mstar.engine.resources.kv.config import PagedKVConfig
 from mstar.engine.resources.kv.plan import KVPlanOutput, KVPlanOutputs, SequenceView, build_paged_indptrs
 from mstar.engine.resources.step import BucketKey, SlotLease
 
@@ -35,24 +30,6 @@ def _rel_bias_manager(*, window: int | None = None, page: int = 16, **kwargs) ->
         kv_cache="kv", device=torch.device("cpu"), dtype=torch.float32, kv_config=cfg,
         position_bias=24, sinks=True, sliding_window=window, layers=(1,) if window else None, **kwargs,
     )
-
-
-def test_a_resident_capture_gathers_no_attention_its_walk_does_not_declare():
-    """A rel-bias read on prefill alone (`Read.walks`) has no step on a resident decode over its pool, whose capture
-    warms no plan image of it: the decode's gather leaves it out, as the runner's plan does (`StepRunner._keys_for`)."""
-    from mstar.engine.resources.resident import build_planner
-    from mstar.engine.resources.step import SubmoduleStep
-
-    cpu, attn = torch.device("cpu"), _rel_bias_manager()
-    kv = KVManager(cfg=attn._kv_config, name="kv", joint_comm_group=None, transfer_engine_info=None, device=cpu,
-                   dtype=torch.float32)
-    kv._cg_max_seq_len = 64
-    planner, why = build_planner("n", {"decode"}, {"kv": kv, "attn": attn}, {}, cpu, max_bs=2)
-    assert planner is not None, why
-    segments = (Segment(-1, "main", 1), Segment(-2, "main", 1))
-    step = SubmoduleStep(steps={"kv": KVStep(segments=segments)}, segments=list(segments))
-    with planner.recording(planner.capture_step(BucketKey("decode", bs=2, num_tokens=2), 0, step)):
-        pass
 
 
 def _rel_plan_outputs(rows, page: int, group: int) -> KVPlanOutputs:
@@ -181,64 +158,3 @@ def test_a_rel_bias_row_with_no_pages_holds_no_keys(captured):
     plan = _plan_rel(_rel_bias_manager(page=64, verify_span=8), [([1, 2], 70, 8), ([], 0, 0)], verify=True,
                      lease=lease)
     assert plan.staged.seqused_k.tolist() == [78, 0]
-
-
-def test_a_pool_drops_its_page_ids_where_a_rel_bias_attention_reads_them_in_the_graph(monkeypatch):
-    """A resident one-token capture over a pool of two groups, whose first group's decode builds its page arrays in the
-    graph. A rel-bias attention over the window group fills its plan in the graph (`resident_gather`), so the pool's
-    plan holds the lengths alone, and the rel-bias plans nothing of it."""
-    from mstar.engine.resources.base import CGSlotKey
-    from mstar.engine.resources.resident import build_planner
-    from mstar.engine.resources.step import SubmoduleStep
-
-    monkeypatch.setitem(sys.modules, "flashinfer", reference_flashinfer())
-    cpu, page, window, span = torch.device("cpu"), 16, 64, 4
-    cfg = PagedKVConfig(num_layers=2, num_kv_heads=8, head_dim=64, num_qo_heads=24, max_seq_len=512,
-                        max_num_pages=64, page_size=page)
-    cfg.keep_window(window, (1,), verify_span=span)
-    info = EngineResourceInfo(device=cpu, compute_dtype=torch.bfloat16,
-                              dependencies={"kv": KVSpec(resource_key="kv", nodes={"LLM"}, config=cfg)})
-    # over the first group, the layers no window is kept for
-    full = AttentionManager.build(AttentionSpec(resource_key="full", nodes={"LLM"}, config=AttentionConfig("kv")), info)
-    attn = RelBiasAttentionManager(kv_cache="kv", device=cpu, dtype=torch.bfloat16, kv_config=cfg,
-                                   position_bias=24, sinks=True, sliding_window=window, layers=(1,),
-                                   verify_span=span)
-    kv = KVManager(cfg=cfg, name="kv", joint_comm_group=None, transfer_engine_info=None, device=cpu,
-                   dtype=torch.bfloat16)
-    kv._cg_max_seq_len = 64
-    planner, why = build_planner("n", {"decode"}, {"kv": kv, "full": full, "attn": attn}, {}, cpu, max_bs=2)
-    assert planner is not None, why
-    for rid, n in ((1, 40), (2, 20)):
-        kv.ingest_request(rid, KVReqConfig())
-        prompt = KVStep(segments=(Segment(rid, "main", n),))
-        ctx = StepContext(request_ids=(rid,), graph_walk="prefill", slot=0, capture=False)
-        assert kv.admit(prompt, ctx).ok
-        kv.plan(prompt, ctx)
-        kv.commit(prompt, ctx)
-
-    bucket = BucketKey("decode", bs=2, num_tokens=2)
-    lease = SlotLease(slot=0, bucket=bucket)
-    segments = (Segment(1, "main", 1), Segment(2, "main", 1))
-    steps = {"kv": KVStep(segments=segments), "full": AttentionStep(causal=True),
-             "attn": AttentionStep(causal=True)}
-    step = SubmoduleStep(steps=steps, segments=list(segments))
-    ctx = StepContext(request_ids=(1, 2), graph_walk="decode", slot=0, capture=False, slot_lease=lease)
-    ctx.set_padded_rids((1, 2))
-    assert kv.admit(steps["kv"], ctx).ok
-    # the capture's first plan, on the host, then its recording
-    first = StepContext(request_ids=(1, 2), graph_walk="decode", slot=0, capture=True, slot_lease=lease)
-    first.plan_results["kv"] = kv.plan(steps["kv"], first)
-    full.plan(steps["full"], first)
-    attn.plan(steps["attn"], first)
-    decode = full._cg_plan_states[CGSlotKey(bucket=bucket, slot=0, label="main")] = _GatheringDecode()
-    with planner.recording(planner.capture_step(bucket, 0, step)):
-        pass
-
-    # a replay's plan
-    ctx.resident = planner
-    attn._current_plans.clear()
-    planner.plan(step, ctx)
-    ctx.plan_results["kv"] = kv.plan(steps["kv"], ctx)
-    full.plan(steps["full"], ctx)
-    attn.plan(steps["attn"], ctx)
-    assert decode.planned == ["lengths"] and not attn._current_plans

@@ -3,10 +3,9 @@ import math
 import os
 import threading
 from collections import Counter, deque
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Sequence
 from concurrent.futures import Future, wait
 from dataclasses import dataclass, field, replace
-from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import numpy as np
@@ -2244,9 +2243,6 @@ class KVManager(AttentionResource):
         if rid in self._guaranteed and allotment is not None:
             allotment.pages -= len(stream.lent.intersection(groups[0]))
         self._readonly_epoch += 1
-        if self._resident is not None:
-            # a slotted row may have read the empty stream (a step on another stream that only read this one)
-            self._resident.forget(rid)
 
     def _release_lease(self, rid: str, stream: CacheStream, refund: bool = True) -> None:
         """Release an unconverted lease or the cached image end still leased after
@@ -2897,6 +2893,7 @@ class KVManager(AttentionResource):
         too. A lockstep pre-admit is undoable and changes no host reservation and no class.
         """
         self._touch_plan_cache()
+        self._drop_resident_stage()
         with self._lock:
             # No owner check: a refused admit unwinds before `commit_done` is
             # released, and the only pre-admit (`StepExecutor._preplan_spec`) waits on
@@ -3400,13 +3397,19 @@ class KVManager(AttentionResource):
         commit: the read-only plans no longer describe the streams if they
         hold that request. A padding row's reset after a replay holds nothing.
 
-        ``row`` also forgets its resident row's columns (`KVResidentTables.forget`).
-        A touch of every stream doesn't: those are refused admits and abandoned
-        pre-plans, which leave only pages past the row's committed columns."""
+        ``row`` also marks its resident row stale. A touch of every stream
+        doesn't: those are refused admits and abandoned pre-plans, which leave
+        only pages past the row's committed columns."""
         if rid is None or rid in self._readonly_rows:
             self._drop_readonly_plans()
         if row and rid is not None and self._resident is not None:
-            self._resident.forget(rid)
+            self._resident.planner.mark_stale(rid)
+
+    def _drop_resident_stage(self) -> None:
+        """Pages a staged step reserved go back: the resident stage that names
+        them goes too, as the runner's own does."""
+        if self._resident is not None:
+            self._resident.planner.drop_stage()
 
     def _prepare_execution(self, step: KVStep, ctx: StepContext) -> None:
         """Run the copies staging left for the execution stream, even when the graph builds the entire plan.
@@ -3484,11 +3487,11 @@ class KVManager(AttentionResource):
                 return res
 
         if ctx.resident is not None:
-            bucket, slot = ctx.slot_lease.bucket, ctx.slot_lease.slot
-            if (bucket, slot) in ctx.resident.host_plan_free:
+            bucket = ctx.slot_lease.bucket
+            if bucket in ctx.resident.host_plan_free:
                 # nothing reads a plan of this step, and its graph fills the addressing
                 return KVPlanOutputs({})
-            if (bucket, slot, self._resident.key) in ctx.resident.lengths_only:
+            if (bucket, self._resident.key) in ctx.resident.lengths_only:
                 # its graph fills the addressing and the attention's page arrays;
                 # a promoted step keeps the resident plan its pre-plan staged
                 plan = ctx.resident_plan
@@ -3608,6 +3611,7 @@ class KVManager(AttentionResource):
     def clear_preplan(self, promoted: bool = False):
         if not promoted:
             self._touch_plan_cache()
+            self._drop_resident_stage()
         # The staged step is not going to run. Staging only read the
         # pre-forks, and the caller's `rollback_admit` gave back admit's pages,
         # so what is left to undo is the streams admit created.
@@ -3663,16 +3667,18 @@ class KVManager(AttentionResource):
             assert not stream.step_in_flight, (
                 f"KV {self.name}: correct_len on {rid}/{label} between admit and commit"
             )
+            if delta == 0:
+                return
             before = stream.stored_len
-            if delta:
-                for part in stream.groups:
-                    part.stored_len = max(0, part.stored_len + delta)
-                    part.generation += 1
-                # the read-only plans no longer describe the stream; its resident row's columns still do
-                self._touch_plan_cache(rid, row=False)
+            for part in stream.groups:
+                part.stored_len = max(0, part.stored_len + delta)
+                part.generation += 1
+            # The read-only plans no longer describe the stream. Its resident row does, but for the host's copy of its
+            # length: a resident verify step advanced the row's length on the device by what it kept, and a
+            # host-planned one left the row to be written whole (`ResidentPlanner._note_host_step`).
+            self._touch_plan_cache(rid, row=False)
             if self._resident is not None:
-                # every correction, of nothing too: each resident verify replay awaits its own
-                self._resident.correct(rid, label, stream.stored_len - before)
+                self._resident.correct(rid, stream.stored_len - before)
             if delta < 0 and len(self._groups) == 1:
                 self._drop_sealed_tail(rid, label, stream)
             if _DEBUG_ASSERTS:
@@ -3704,7 +3710,7 @@ class KVManager(AttentionResource):
         self._recount(rid)
         if self._resident is not None:
             # its block table row names the pages it gave back
-            self._resident.forget(rid)
+            self._resident.planner.mark_stale(rid)
 
     def commit(self, step: KVStep, ctx: StepContext):
         streams = self._streams
@@ -3727,10 +3733,6 @@ class KVManager(AttentionResource):
             # committed, so there is nothing left to unwind
             if self._admit_reserved_pages or self._admit_covers:
                 self._forget_step_reservations(ctx)
-            resident = None if ctx.capture or ctx.resident_plan is None else self._resident
-            if resident is not None and ctx.resident is resident.planner:
-                # before the in-flight marks below go, which let a claim or a drop apply the step's correction
-                resident.count_corrections(ctx.resident_plan)
             is_pad = ctx.is_padding_row
             sink = step.sink
             rows = () if ctx.capture else step.segments
@@ -6434,30 +6436,24 @@ class KVManager(AttentionResource):
             planner, key, page_size, self.config.block_table_width(page_size), self._window_rings(planner.max_span),
         )
 
-    def resident_rows(self, rids: Sequence[int], slots: np.ndarray, rows: np.ndarray, writes: "ResidentWrites") -> None:
-        tables, streams = self._resident, self._streams
+    def resident_row(self, rid: int, slot: int, row: list[int], writes: "ResidentWrites") -> None:
+        tables = self._resident
         label = writes.streams[tables.key].label
-        stored = np.empty(len(rids), dtype=np.int64)
-        for i, rid in enumerate(rids):
-            stream = streams[rid][label]
-            if stream.released:
-                raise ValueError(
-                    f"KV {self.name}: {rid}/{label} released {stream.released} tokens, "
-                    "which a block table row can't address"
-                )
-            stored[i] = stream.stored_len
-        held = writes.held.get(tables.key)
-        waiting = np.array([label in held.get(rid, ()) for rid in rids], dtype=bool) if held else None
-        tables.rows(stored, rows, writes, held=waiting)
+        stream = self._streams[rid][label]
+        if stream.released:
+            raise ValueError(
+                f"KV {self.name}: {rid}/{label} released {stream.released} tokens, "
+                "which a block table row can't address"
+            )
+        tables.row(stream.stored_len, stream.page_indices, slot, row, writes,
+                   keep_len=rid in writes.held.get(tables.key, ()),
+                   windows=[(part.released, part.page_indices) for part in stream.later])
 
-    def resident_vacate(self, slot: int) -> None:
-        self._resident.vacate(slot)
-
-    def resident_held(self) -> Mapping[int, frozenset[str]]:
+    def resident_held(self) -> frozenset[int]:
         if not self._deferred:
-            return MappingProxyType({})
+            return frozenset()
         with self._lock:
-            return self._deferred.labels()
+            return self._deferred.rids()
 
     def resident_settle(self, kept: torch.Tensor) -> None:
         """A verify step's entries each row keeps, from its settle in the graph: a resident capture's commit
@@ -6467,13 +6463,20 @@ class KVManager(AttentionResource):
 
     def resident_stage(self, plan: "ResidentPlan") -> None:
         tables, streams = self._resident, self._streams
-        label = plan.writes.streams[tables.key].label
+        stream = plan.writes.streams[tables.key]
+        label, planner = stream.label, tables.planner
 
         def window_pages(rid: int, g: int) -> tuple[int, list[int]]:
             part = streams[rid][label].later[g]
             return part.released, part.page_indices
 
-        tables.stage_step(plan, lambda rid: streams[rid][label].page_indices, window_pages)
+        if not stream.reads:
+            for rid in plan.moved:
+                tables.refresh_len(streams[rid][label].stored_len, planner.slot_of(rid), plan.writes)
+        tables.stage_step(
+            plan, lambda rid: streams[rid][label].stored_len, lambda rid: streams[rid][label].page_indices,
+            planner.rewrite, window_pages,
+        )
         if _DEBUG_ASSERTS:
             for rid, slot in zip(plan.rids, plan.slots.tolist(), strict=True):
                 held, stored = int(tables.host_len[slot]), streams[rid][label].stored_len

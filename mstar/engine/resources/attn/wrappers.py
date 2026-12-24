@@ -863,6 +863,23 @@ class FlashInferDecodeWrapper(PagedKernel):
 
 
 @triton.jit
+def _gather_block_rows_kernel(
+    slots_ptr, kv_len_ptr, store_ptr, table_ptr, lens_ptr,
+    STRIDE: tl.constexpr, BLOCK: tl.constexpr, PAGE: tl.constexpr, WIDTH: tl.constexpr,
+):
+    i = tl.program_id(0)
+    n = tl.load(kv_len_ptr + i) + 1
+    tl.store(lens_ptr + i, n.to(tl.int32))
+    row = tl.load(slots_ptr + i) * STRIDE + BLOCK
+    pages = (n + PAGE - 1) // PAGE
+    for start in tl.range(0, pages, 32):
+        cols = start + tl.arange(0, 32)
+        keep = cols < pages
+        values = tl.load(store_ptr + row + cols, mask=keep, other=0)
+        tl.store(table_ptr + i * WIDTH + cols, values.to(tl.int32), mask=keep)
+
+
+@triton.jit
 def _resident_decode_arrays_kernel(
     slots_ptr, kv_len_ptr, store_ptr, indptr_ptr, indices_ptr, last_page_len_ptr, capacity, num_rows,
     STRIDE: tl.constexpr, BLOCK: tl.constexpr, PAGE: tl.constexpr, ROWS_P2: tl.constexpr, APPENDS: tl.constexpr,
@@ -989,14 +1006,9 @@ class FmhaDecodeWrapper:
         """Inside a resident step's capture: this step's rows off the tables,
         into the table and lengths the kernel holds the addresses of. Only the
         columns a row reads; the rest of the table is never looked at."""
-        from mstar.engine.resources.resident import ResidentTable
-
-        table = ResidentTable(stride - block_col)
-        table.col, table.stride = block_col, stride
-        gather_rows(
-            store, slots, kv_len, table,
-            ring=0, page_size=self._page_size, span=1, window=0, block=True,
-            out_table=self._table, out_lens=self._lens,
+        _gather_block_rows_kernel[(self.batch_size,)](
+            slots, kv_len, store, self._table, self._lens,
+            STRIDE=stride, BLOCK=block_col, PAGE=self._page_size, WIDTH=self._table.shape[1], num_warps=1,
         )
 
     @torch.compiler.disable
