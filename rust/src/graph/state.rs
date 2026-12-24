@@ -644,6 +644,7 @@ impl RequestState {
         // Clear the body subtree. The loop's OWN curr_iter survives until a
         // parent advance (Python: inner_registry.clear() doesn't touch it).
         self.clear_subtree(g, lid);
+        self.release_external(g, lid);
 
         let (cached, accum) = {
             let st = &mut self.loops[lid as usize];
@@ -676,6 +677,21 @@ impl RequestState {
         match lspec.parent {
             None => self.root_entity_done(),
             Some(p) => self.entity_completed(g, p, own_edges_from, out, 1),
+        }
+    }
+
+    /// Release what a finished loop held for its next iteration. A chunked
+    /// prefill holds its prompt's image embeddings this way. An input that is
+    /// external to the parent loop too stays for the parent's next iteration.
+    fn release_external(&mut self, g: &CompiledGraph, lid: LoopId) {
+        let parent = g.lp(lid).parent;
+        for (name, dest, t) in std::mem::take(&mut self.loops[lid as usize].ext_inputs) {
+            let held = parent.is_some_and(|p| {
+                g.lp(p).external_inputs.iter().any(|(n, d)| *n == name && *d == dest)
+            });
+            if !held {
+                self.refs_released.extend(t.iter().map(|x| x.uuid));
+            }
         }
     }
 
@@ -1009,9 +1025,9 @@ mod tests {
                 st.ingest(&g, dec, 1, &done.edges[0].tensors, true, false);
                 last_tok = new_tok;
             } else {
-                // Finishing hands the caches to the loop's output edges: no
-                // release, and the loop-back edge is dropped.
-                assert!(done.freed.is_empty());
+                // Finishing hands the caches to the loop's output edges,
+                // releases `h` and drops the loop-back edge.
+                assert_eq!(done.freed, vec![2]);
                 assert_eq!(done.transferred, vec![30, 11, 21, 31]);
                 assert!(done.edges.iter().all(|e| !matches!(e.dest, Dest::Local(_))));
                 let out: Vec<(Dest, Vec<u64>)> = done.edges.iter()
@@ -1062,7 +1078,7 @@ mod tests {
         let done = st.complete(&g, dec, &[vec![t(10)], vec![t(11)]]);
         assert!(st.loops[0].done);
         assert_eq!(st.loop_iter(0), 0);
-        assert!(done.freed.is_empty());
+        assert_eq!(done.freed, vec![2], "`h`, though the loop had iterations left");
         let out: Vec<Vec<u64>> = done.edges.iter()
             .filter(|e| e.dest == Dest::EmitToClient).map(uuids).collect();
         assert_eq!(out, vec![vec![10], vec![11]]);

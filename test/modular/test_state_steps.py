@@ -74,7 +74,7 @@ from mstar.engine.state.adapters import (
 )
 from mstar.engine.state.analysis import deployment_problems
 from mstar.engine.state.calls import SamplerHandle
-from mstar.model.base import LabelLayout, Model
+from mstar.model.base import LabelLayout
 from mstar.model.submodule_base import ARNodeSubmodule, DeviceLoopback, NodeInputs, NodeSubmodule, engine_step
 from mstar.testing_utils.engine import make_engine, make_mgmt
 from mstar.testing_utils.model import make_model
@@ -681,11 +681,6 @@ def test_a_value_links_to_the_array_that_keeps_entries_not_a_within_step_one():
 def test_a_within_step_array_today_has_no_spec_for_is_refused(array, cause):
     with pytest.raises(ValueError, match=rf"Array 'v': no layout yet: .*{cause}"):
         build_specs([array])
-
-
-def test_a_ported_model_need_not_write_get_node_resources():
-    assert Model.get_node_resources(object()) == []
-    assert "get_node_resources" not in Model.__abstractmethods__
 
 
 # Layouts

@@ -29,7 +29,7 @@ Nodes:
                                  packed image/video patches to text-space
                                  tokens for the reasoner prefill.
   Cosmos3ReasonerSubmodule    -- the understanding tower as a causal VLM, a
-                                 ``DeclaredTokenDecoder`` on the VLM scaffold
+                                 ``SampledTokenDecoder`` on the VLM scaffold
                                  (shares the DiT's transformer instance and
                                  kv/attn resources, plus its own sampler and
                                  positions): ``prefill_text`` /
@@ -71,7 +71,6 @@ from mstar.engine.state import (
     SlotLease,
     SubmoduleStep,
     host,
-    kernel_setting,
     positions,
 )
 from mstar.engine.windowing import WindowSchedule
@@ -86,7 +85,7 @@ from mstar.model.components.diffusion.unipc import (
     unipc_step,
 )
 from mstar.model.components.mrope import layout_position_ids, mrope_position_ids
-from mstar.model.components.sampled_token_decoder import DeclaredTokenDecoder
+from mstar.model.components.sampled_token_decoder import SampledTokenDecoder
 from mstar.model.cosmos3.components.packing import (
     action_start_frame_offset,
     build_action_static_inputs,
@@ -106,10 +105,9 @@ from mstar.model.cosmos3.constants import (
     VIDEO_GEN_AR_WALK,
     VIDEO_GEN_WALK,
     VIDEO_SOUND_GEN_WALK,
-    VISION_TOKENS,
 )
 from mstar.model.cosmos3.sessions import SessionStore
-from mstar.model.keys import MIXED, VISION_ATTN
+from mstar.model.keys import MIXED
 from mstar.model.multimodal import MediaEncoder
 from mstar.model.submodule_base import (
     ARNodeInputs,
@@ -3267,18 +3265,6 @@ class Cosmos3VisionEncoderSubmodule(PackedBlockLoopEncoder):
         self._position_tables = _Memo(self.POSITION_TABLE_BYTES, largest=self.POSITION_TABLE_BYTES // 8)
         self.vision = None
 
-    def bind_state(self, handles: Mapping[str, Any]) -> None:
-        self.vision = handles[VISION_TOKENS]
-
-    def _declare(
-        self, rows: Sequence[tuple[Any, Mapping[str, Sequence[int]]]], attention: bool = True,
-    ) -> SubmoduleStep:
-        state = {VISION_TOKENS: ArrayStep()} if attention else {}
-        return SubmoduleStep(segments=super()._declare(rows).segments, state=state)
-
-    def max_segments_per_step(self) -> int:
-        return kernel_setting(self.vision, VISION_ATTN, "max_segments_per_step")
-
     def _position_table(self, h: int, w: int) -> torch.Tensor:
         """The frame's resized position grid, built on the device once per (h, w)."""
         return self._position_tables.get((h, w), lambda: self.model.position_table(h, w))
@@ -3349,7 +3335,7 @@ class Cosmos3TextTower(torch.nn.Module):
         return self.transformer.lm_head(hidden).float()
 
 
-class Cosmos3ReasonerSubmodule(DeclaredTokenDecoder):
+class Cosmos3ReasonerSubmodule(SampledTokenDecoder):
     """The understanding tower served as a causal VLM, on the VLM scaffold.
 
     Shares the DiT node's ``Cosmos3OmniTransformer`` instance and its ``kv``
@@ -3384,7 +3370,6 @@ class Cosmos3ReasonerSubmodule(DeclaredTokenDecoder):
     # A long prompt (a video, many images) runs in chunks of at most this many
     # tokens, a step's decode rows included, rather than as one step that
     # stops every decode stream for its length: the top of the prefill ladders.
-    CHUNKS_MEDIA = True
     MAX_BATCH_TOKENS = 2048
 
     def __init__(self, transformer, config, encoders: Sequence[MediaEncoder] = ()):
@@ -3419,7 +3404,6 @@ class Cosmos3ReasonerSubmodule(DeclaredTokenDecoder):
     # ------------------------------------------------------------------
 
     def prompt_positions(self, start: int, layout: dict, num_tokens: int) -> tuple[torch.Tensor, int]:
-        # built on the host: the scaffold moves them, and a chunk's cut rebuilds them
         return layout_position_ids(layout, self.config.reasoner.vision.spatial_merge_size, num_tokens, start)
 
     def resident_walks(self) -> frozenset[str]:

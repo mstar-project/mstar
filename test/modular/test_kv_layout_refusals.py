@@ -105,7 +105,7 @@ class _Windowed(_Model):
         return [Array("kv", nodes={"llm"}, layers={0}, entry=KVEntry(heads=1, head_dim=8), max_len=4096,
                       labels={"main", "uncond"}, reads={"attn": Read(mask=window, op=Attend(q_heads=1))})]
 
-    def get_node_resources(self):
+    def node_specs(self):
         return []
 
     def kv_labels(self):
@@ -188,7 +188,7 @@ def test_each_worker_counts_only_the_labels_its_nodes_open():
     }, loop_caps={})
     pool = PagedKVConfig(num_layers=1, num_kv_heads=1, head_dim=8, max_seq_len=4096, max_num_pages=17, page_size=16)
     conductor = Conductor.__new__(Conductor)
-    conductor.model = make_model(get_node_resources=lambda: [
+    conductor.model = make_model(node_specs=lambda: [
         KVSpec(resource_key="kv", nodes={"llm", "talker"}, config=pool),
     ])
     conductor.model_config = {}

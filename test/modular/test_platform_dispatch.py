@@ -139,6 +139,71 @@ def test_reset_resolves_again(on_platform):
     assert (cuda.calls, rocm.calls) == (1, 1)
 
 
+class _OnArch(RocmPlatform):
+    """A ROCm process whose GPU is ``arch``; counts the times it is asked."""
+
+    def __init__(self, arch: str):
+        self._arch = arch
+        self.asked = 0
+
+    def arch(self, device=None) -> str:
+        self.asked += 1
+        return self._arch
+
+
+@pytest.mark.parametrize(("arch", "expected"), [("gfx950", "rocm:gfx950"), ("gfx942", "rocm")])
+def test_an_arch_factory_wins_on_its_arch_only(on_platform, arch, expected):
+    on_platform(_OnArch(arch))
+    factories = {"rocm": _Counting("rocm"), "rocm:gfx950": _Counting("rocm:gfx950")}
+    dispatch = PlatformDispatch(
+        "mstar::example", rocm=factories["rocm"], archs={"rocm:gfx950": factories["rocm:gfx950"]},
+    )
+    assert dispatch.selected_key() == expected
+    assert dispatch()[0] == expected
+    assert {key: f.calls for key, f in factories.items()} == {key: int(key == expected) for key in factories}
+
+
+def test_the_arch_is_asked_only_where_the_platform_has_arch_factories(on_platform):
+    platform = on_platform(_OnArch("gfx942"))
+    dispatch = PlatformDispatch("mstar::example", rocm=_Counting("rocm"), archs={"cuda:sm_100": _Counting("sm_100")})
+    assert dispatch()[0] == "rocm"
+    assert platform.asked == 0
+
+
+def test_an_arch_factory_without_a_platform_factory_falls_to_default(on_platform):
+    on_platform(_OnArch("gfx942"))
+    dispatch = PlatformDispatch(
+        "mstar::example", default=_Counting("default"), archs={"rocm:gfx950": _Counting("rocm:gfx950")},
+    )
+    assert dispatch.selected_key() == "default"
+    assert dispatch()[0] == "default"
+
+
+@pytest.mark.parametrize("key", ["gfx950", "rocm", "tpu:v5", "rocm:"])
+def test_a_malformed_arch_key_is_refused(key):
+    with pytest.raises(ValueError, match="'<platform>:<arch>'"):
+        PlatformDispatch("mstar::example", archs={key: _Counting(key)})
+
+
+def test_selecting_runs_no_factory_and_resolve_runs_it_once(on_platform):
+    on_platform(CudaPlatform())
+    cuda = _Counting("cuda")
+    dispatch = _dispatch(cuda=cuda)
+    assert dispatch.selected_key() == "cuda" and cuda.calls == 0
+    impl = dispatch.resolve()
+    assert dispatch.resolve() is impl and cuda.calls == 1
+    assert _dispatch().selected_key() is None
+
+
+def test_reset_all_resets_every_instance(on_platform):
+    on_platform(CudaPlatform())
+    dispatches = [_dispatch(cuda=_Counting("cuda"), rocm=_Counting("rocm")) for _ in range(2)]
+    assert [d()[0] for d in dispatches] == ["cuda", "cuda"]
+    on_platform(RocmPlatform())
+    PlatformDispatch.reset_all()
+    assert [d()[0] for d in dispatches] == ["rocm", "rocm"]
+
+
 # --- with_inductor_overrides ------------------------------------------------
 
 
@@ -147,10 +212,12 @@ class _SmallGemmsOnAten(RocmPlatform):
 
     def __init__(self):
         self.queries: list[int | None] = []
+        self.calls: list[tuple[int | None, int | None, bool]] = []
 
-    def inductor_overrides(self, num_tokens=None):
+    def inductor_overrides(self, num_tokens=None, *, rows=None, is_packed=False):
         self.queries.append(num_tokens)
-        if num_tokens is not None and num_tokens <= 32:
+        self.calls.append((num_tokens, rows, is_packed))
+        if num_tokens is not None and num_tokens <= 32 and not is_packed:
             return {"max_autotune_gemm_backends": "ATEN"}
         return {}
 
@@ -159,11 +226,28 @@ def _read_gemm_backends(*args, **kwargs):
     return inductor_config.max_autotune_gemm_backends, args, kwargs
 
 
-@pytest.mark.parametrize("platform", [CudaPlatform(), RocmPlatform()], ids=repr)
-def test_no_overrides_returns_the_callable_itself(on_platform, platform):
+@pytest.mark.parametrize(
+    ("platform", "num_tokens"),
+    [(CudaPlatform(), 16), (CudaPlatform(), None), (RocmPlatform(), 64), (RocmPlatform(), None)],
+    ids=repr,
+)
+def test_no_overrides_returns_the_callable_itself(on_platform, platform, num_tokens):
     on_platform(platform)
-    assert with_inductor_overrides(_read_gemm_backends, 16) is _read_gemm_backends
-    assert with_inductor_overrides(_read_gemm_backends) is _read_gemm_backends
+    assert with_inductor_overrides(_read_gemm_backends, num_tokens) is _read_gemm_backends
+
+
+@pytest.mark.parametrize(
+    ("num_tokens", "aten_only"), [(1, True), (32, True), (33, False), (1024, False), (None, False)],
+)
+def test_rocm_keeps_small_buckets_gemms_on_aten(num_tokens, aten_only):
+    """Small buckets autotune GEMMs over hipBLASLt only. Bigger ones, and
+    forwards compiled for any token count, keep inductor's defaults."""
+    overrides = RocmPlatform().inductor_overrides(num_tokens)
+    assert overrides == ({"max_autotune_gemm_backends": "ATEN"} if aten_only else {})
+
+
+def test_cuda_keeps_inductors_defaults():
+    assert all(CudaPlatform().inductor_overrides(n) == {} for n in (1, 32, 1024, None))
 
 
 def test_overrides_hold_inside_the_call_only(on_platform):
@@ -176,7 +260,9 @@ def test_overrides_hold_inside_the_call_only(on_platform):
     assert wrapped(1, key=2) == ("ATEN", (1,), {"key": 2})
     assert inductor_config.max_autotune_gemm_backends == before
     assert with_inductor_overrides(_read_gemm_backends, 64) is _read_gemm_backends
-    assert platform.queries == [16, 64]
+    assert with_inductor_overrides(_read_gemm_backends, 16, rows=2, is_packed=True) is _read_gemm_backends
+    assert platform.queries == [16, 64, 16]
+    assert platform.calls == [(16, None, False), (64, None, False), (16, 2, True)]
 
 
 def test_overrides_are_undone_when_the_call_raises(on_platform):
@@ -196,8 +282,9 @@ def test_overrides_are_undone_when_the_call_raises(on_platform):
 
 
 class _EverythingOnAten(_SmallGemmsOnAten):
-    def inductor_overrides(self, num_tokens=None):
+    def inductor_overrides(self, num_tokens=None, *, rows=None, is_packed=False):
         self.queries.append(num_tokens)
+        self.calls.append((num_tokens, rows, is_packed))
         return {"max_autotune_gemm_backends": "ATEN"}
 
 

@@ -426,7 +426,7 @@ def test_the_startup_pool_check_holds_a_pool_to_what_its_admission_reserves(rebu
     # the spec answers as the pool's admission decided
     assert spec.reserves_footprint(rebuilds) == reserves
     policies = _model().rebuild_policies if rebuilds else dict
-    model = make_model(get_node_resources=lambda: [spec], rebuild_policies=policies)
+    model = make_model(node_specs=lambda: [spec], rebuild_policies=policies)
     config = {"max_concurrent_requests": 2}
     if reserves:
         check_kv_pools_fit(model, config, "cfg.yaml", logging.getLogger(__name__))

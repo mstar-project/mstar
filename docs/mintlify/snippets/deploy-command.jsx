@@ -45,12 +45,15 @@ export const DeployCommand = ({ extra, request, checkpoints = [] }) => {
   const gpus = (n) => (n === 1 ? "1 GPU" : n + " GPUs");
   const counts = [...new Set(checkpoint.configs.map((c) => c.gpus))].sort((a, b) => a - b);
   const extras = (checkpoint.extras || [extra]).join(",");
+  const configPath = release
+    ? `"$(python -c 'from importlib.resources import files; print(files("mstar.default_configs") / "${config.file}")')"`
+    : `configs/${config.file}`;
   const lines = [
     release
       ? `uv pip install --torch-backend=auto 'mstar-ai[${extras}]==${release}'`
       : `uv pip install --torch-backend=auto -e '.[${extras}]'`,
     ...(checkpoint.setup || []),
-    isDefault ? `mstar serve ${checkpoint.key}` : `mstar serve ${checkpoint.key} \\\n  --config configs/${config.file}`,
+    isDefault ? `mstar serve ${checkpoint.key}` : `mstar serve ${checkpoint.key} \\\n  --config ${configPath}`,
   ];
 
   const copy = () => {

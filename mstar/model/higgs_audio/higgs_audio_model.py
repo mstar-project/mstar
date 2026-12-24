@@ -37,7 +37,7 @@ from mstar.model.components.request_kwargs import GREEDY_SAMPLING, sampler_flags
 from mstar.model.higgs_audio.config import ATTN, HiggsAudioModelConfig
 from mstar.model.keys import KV_CACHE, SAMPLER
 from mstar.model.multimodal import TEXT, MediaEncoder, PromptPart
-from mstar.model.multimodal_decoder import DeclaredDecoderModel, MediaIntake, PreparedMedia
+from mstar.model.multimodal_decoder import MediaIntake, MultimodalDecoderModel, PreparedMedia
 from mstar.model.submodule_base import NodeSubmodule
 from mstar.model.utils import ByteLevelDetokenizer, TextOutput
 
@@ -56,7 +56,7 @@ def audio_encoder() -> MediaEncoder:
     return MediaEncoder("audio", "audio_encoder", ("audio_features",), "audio_embeds")
 
 
-class HiggsAudioModel(DeclaredDecoderModel):
+class HiggsAudioModel(MultimodalDecoderModel):
     """Higgs-Audio STT: audio_tower + projector + dense Qwen3 LLM."""
 
     NAME = "Higgs-Audio"
@@ -157,6 +157,9 @@ class HiggsAudioModel(DeclaredDecoderModel):
     # configs, are MultimodalDecoderModel's: the checkpoint's defaults over
     # greedy decoding (``sampling_defaults``). ``language`` and ``timestamps``
     # from the transcription adapter are not read.
+
+    def warmup_preprocess(self) -> None:
+        """Nothing to build: `_prompt_ids` calls the tokenizer itself, not `encode_ids`."""
 
     def _prompt_ids(
         self, parts: list[PromptPart], raw: dict[str, list[torch.Tensor]], **kwargs,

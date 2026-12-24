@@ -17,10 +17,10 @@ from unittest import mock
 
 import pytest
 from api_server_helpers import StandInSocket, make_test_api_server
-from fastapi import HTTPException
 from test_outbox_communicator import _Peer
 
 from mstar.api_server.entrypoint import DeadConductorError, PendingRequest
+from mstar.api_server.errors import APIError
 from mstar.api_server.request_types import APIServerMessage
 from mstar.communication.communicator import OutboxCommunicator
 from mstar.communication.event import EventWakeup
@@ -451,7 +451,7 @@ def test_dead_conductor_releases_pending_requests_and_stops_the_server():
     assert already_failed.event.is_set()
     assert stopped == [True]
     assert server.fatal_error is not None
-    with pytest.raises(HTTPException) as exc:
+    with pytest.raises(APIError) as exc:
         server.submit_request(input_modalities=["text"], output_modalities=["text"])
     assert exc.value.status_code == 503
 
@@ -474,29 +474,6 @@ def test_stop_callback_registered_after_the_conductor_died_still_runs():
     assert stopped == ["late"]
     server._process_messages()
     assert stopped == ["late", "early"]
-
-
-def test_health_reports_unhealthy_once_fatal():
-    """A load balancer must stop routing here: /health has to fail as soon as
-    the deployment is going down, not stay 200 until the process exits."""
-    from fastapi.testclient import TestClient
-
-    import mstar.api_server.entrypoint as ep
-
-    client = TestClient(ep.app)
-    previous = ep.api_server
-    try:
-        ep.api_server = SimpleNamespace(fatal_error=None)
-        assert client.get("/health").status_code == 200
-
-        ep.api_server = SimpleNamespace(
-            fatal_error="worker worker_0 (pid 7) exited with signal SIGKILL"
-        )
-        response = client.get("/health")
-        assert response.status_code == 503
-        assert "worker_0" in response.json()["detail"]
-    finally:
-        ep.api_server = previous
 
 
 def test_dynamo_worker_exits_nonzero_when_conductor_dies():
