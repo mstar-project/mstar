@@ -12,6 +12,7 @@ from mstar.engine.engine import ExecutingBatch
 from mstar.engine.resources import AllocationFailed
 from mstar.model.submodule_base import BatchedModelOutput
 from mstar.profile.worker import WorkerProfileInfo
+from mstar.utils import profiler
 from mstar.utils.client_errors import client_error_text
 from mstar.utils.ipc_format import (
     ConductorMessage,
@@ -24,13 +25,12 @@ from mstar.utils.ipc_format import (
     WorkerMessage,
     WorkerMessageType,
 )
-from mstar.utils.profiler import PhaseLaps, range_pop, range_push, set_step_key
+from mstar.utils.profiler import PhaseLaps, range_pop, range_push, set_step_key, step_key
 from mstar.worker.admission import Admission
 from mstar.worker.executing_batch import build_executing_batch
 from mstar.worker.input_ingest import InputIngest
 from mstar.worker.lockstep import Lockstep
 from mstar.worker.micro_scheduler import CHAIN_LANE, SIDE_LANE, MicroScheduler, ScheduledBatch
-from mstar.worker.phase_timer import PhaseTimer, step_key
 from mstar.worker.preemption import Preemption
 from mstar.worker.request_lifecycle import RequestLifecycle
 from mstar.worker.services import WorkerLayout, WorkerServices
@@ -70,7 +70,7 @@ def repoll_nodes(consumers: frozenset[str], node_names: frozenset[str], parallel
 
 class StepPipeline:
     def __init__(
-        self, services: WorkerServices, layout: WorkerLayout, timer: PhaseTimer,
+        self, services: WorkerServices, layout: WorkerLayout,
         lifecycle: RequestLifecycle, lockstep: Lockstep, admission: Admission,
         scheduler: MicroScheduler, executor: StepExecutor, ingest: InputIngest,
         speculator: Speculator, preemption: Preemption, *, metrics: WorkerMetrics | None = None,
@@ -91,7 +91,6 @@ class StepPipeline:
         )
         self.communicator = services.communicator
         self.is_tp_follower = layout.is_tp_follower
-        self.timer = timer
         self.lifecycle = lifecycle
         self.lockstep = lockstep
         self.admission = admission
@@ -186,8 +185,7 @@ class StepPipeline:
         # ``batch`` from a previous pass would otherwise be failed twice.
         self._batch = self._spec_pending = self._speculation = None
         self._decided = self._committed = None
-        timer = self.timer
-        phase_period = timer.period
+        phase_period = profiler.PHASE_PERIOD
         iter_start = _time.perf_counter() if phase_period else 0.0
         iter_cpu = _time.thread_time() if phase_period else 0.0
         laps = PhaseLaps("worker.main.")
@@ -218,7 +216,7 @@ class StepPipeline:
         if spec_pending is not None:
             self.speculator.note_launched(self._speculation)
             if phase_period:
-                timer.pass_done(len(spec_pending.batch.request_to_worker_graph), iter_start, iter_cpu)
+                profiler.pass_done(len(spec_pending.batch.request_to_worker_graph), iter_start, iter_cpu)
             self._set_pending(spec_pending)
             return
         self.speculator.chain_ended()
@@ -231,7 +229,7 @@ class StepPipeline:
             self.ingest.poll_stream_buffers()
 
         # 4. Non-speculative path: nothing pending, or speculation skipped.
-        with timer.span("worker.schedule"):
+        with profiler.span("worker.schedule"):
             batch = self._next_batch(yield_away_from_target)
         self._batch = batch
         if batch is None or batch.node_name not in self.lockstep.led:
@@ -269,7 +267,7 @@ class StepPipeline:
         logger.debug("Scheduling: %s %s", batch.node_name, node_batch.request_ids)
         self._set_pending(step)
         if phase_period:
-            timer.pass_done(len(batch.request_to_worker_graph), iter_start, iter_cpu)
+            profiler.pass_done(len(batch.request_to_worker_graph), iter_start, iter_cpu)
 
     def _next_batch(self, yield_away_from_target: tuple[str, str] | None) -> ScheduledBatch | None:
         """The non-speculative path's step: one away from ``yield_away_from_target`` when given, else any.
@@ -346,8 +344,7 @@ class StepPipeline:
     def _finish_chain_step(self, laps: PhaseLaps) -> None:
         """Stages 4 to 7, for step N."""
         pending = self.pending
-        timer = self.timer
-        phase_period = timer.period
+        phase_period = profiler.PHASE_PERIOD
         enable_nvtx = self.enable_nvtx
         outputs: BatchedModelOutput | None = None
         if self._speculation is None and self.speculator.is_tp_follow_pending(pending):
@@ -358,7 +355,7 @@ class StepPipeline:
             t0 = _time.perf_counter() if phase_period else 0.0
             outputs, self._speculation = self._await_tp_follow_step(pending)
             if phase_period:
-                timer.record("follow_await", _time.perf_counter() - t0)
+                profiler.phase_record("follow_await", _time.perf_counter() - t0)
             if enable_nvtx:
                 range_pop(synchronize=False)
 
@@ -368,7 +365,7 @@ class StepPipeline:
             t0 = _time.perf_counter() if phase_period else 0.0
             outputs = self._step_result(pending)
             if phase_period:
-                timer.record("await_gpu", _time.perf_counter() - t0)
+                profiler.phase_record("await_gpu", _time.perf_counter() - t0)
             if enable_nvtx:
                 range_pop(synchronize=False)
 
@@ -472,7 +469,6 @@ class StepPipeline:
         speculation = self._speculation
         spec_batch = speculation.scheduled_batch
         spec_node_batch = speculation.node_batch
-        timer = self.timer
         laps.lap("failure_checks")
         if not speculation.is_yield_away:
             self.speculator.thread_outputs(speculation, outputs)
@@ -489,7 +485,7 @@ class StepPipeline:
         if spec_batch.request_to_worker_graph:
             if self.enable_nvtx:
                 range_push("worker.submit_spec", synchronize=False)
-            t0 = _time.perf_counter() if timer.period else 0.0
+            t0 = _time.perf_counter() if profiler.PHASE_PERIOD else 0.0
             # Staleness is checked on the GPU thread, after the plan future
             # resolves and after prepare; see ``GpuStepBody``.
             self._spec_pending = self.executor.submit(
@@ -509,10 +505,10 @@ class StepPipeline:
                 range_push("worker.gpu_submit_queued", synchronize=False)
             # Hold the main thread off the GIL until the GPU thread reaches the
             # forward launch.
-            with timer.span("worker.submit_spec.launch_wait"):
+            with profiler.span("worker.submit_spec.launch_wait"):
                 spec_node_batch.launch_started_event.wait(timeout=self._launch_wait_s)
-            if timer.period:
-                timer.record("submit_spec", _time.perf_counter() - t0)
+            if profiler.PHASE_PERIOD:
+                profiler.phase_record("submit_spec", _time.perf_counter() - t0)
             if self.enable_nvtx:
                 range_pop(synchronize=False)
         else:
@@ -626,7 +622,7 @@ class StepPipeline:
         if event is None or event.is_set():
             return
         waited = 0.0
-        with self.timer.span("worker.await_admit_settled"):
+        with profiler.span("worker.await_admit_settled"):
             while not event.wait(timeout=_ADMIT_FENCE_WARN_S):
                 waited += _ADMIT_FENCE_WARN_S
                 logger.warning(
@@ -664,11 +660,11 @@ class StepPipeline:
         )
         chain = step.lane == CHAIN_LANE
         span = "worker.postprocess_batch" if chain else "worker.postprocess_side"
-        keyed = self.timer.period > 0
+        keyed = profiler.PHASE_PERIOD > 0
         if keyed:
             set_step_key(step_key(step.node_name, step.graph_walk))
         try:
-            with self.timer.span(span, cpu=f"{span}.cpu"):
+            with profiler.span(span, cpu=f"{span}.cpu"):
                 self.executor.postprocess(step, outputs, clear_loop_stops=chain)
         finally:
             if keyed:
