@@ -579,6 +579,12 @@ class Glm5NextModel(GlmPrompt, ByteLevelTextOutput, Model):
         k + 1)."""
         return self.config.context_limit - 2 * (self.config.mtp_num_draft_tokens + 1)
 
+    def warmup_preprocess(self) -> None:
+        """Build the fastokens backend and run its slower first encode, where the model takes the image and video
+        prompts that use it (`_media_prompt_ids`)."""
+        if self.vision_config is not None:
+            encode_ids(self.tokenizer, "warm up")
+
     def _media_prompt_ids(
         self, parts: list[PromptPart], raw: dict[str, list[torch.Tensor]], kwargs: dict,
     ) -> torch.Tensor:

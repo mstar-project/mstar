@@ -619,12 +619,23 @@ def test_prefill_rewrites_value_refuses_mid_prefill_read():
 
 
 def test_a_keyed_node_refuses_a_pool_whose_backend_writes_no_snapshots():
+    class _NoSnapshotsLinearAttnSpec(LinearAttnSpec):
+        @property
+        def writes_prefix_snapshots(self) -> bool:
+            return False
+
     specs = _specs(prefix_slots=2)
-    specs["gdn"] = LinearAttnSpec(resource_key="gdn", nodes={"LLM"}, config=LinearAttnConfig(
+    specs["gdn"] = _NoSnapshotsLinearAttnSpec(resource_key="gdn", nodes={"LLM"}, config=LinearAttnConfig(
         recurrent_state="state", variant=LinearAttnVariant.MAMBA2,
     ))
     problems = list(_unskippable_resources(list(specs.values()), _Keyed()))
     assert problems and "'state' cannot serve a request" in problems[0], problems
+
+    mamba_specs = _specs(prefix_slots=2)
+    mamba_specs["gdn"] = LinearAttnSpec(resource_key="gdn", nodes={"LLM"}, config=LinearAttnConfig(
+        recurrent_state="state", variant=LinearAttnVariant.MAMBA2,
+    ))
+    assert list(_unskippable_resources(list(mamba_specs.values()), _Keyed())) == []
 
 
 # an undeclared dependency is reported by `spec_dependency_problems`, and mustn't crash this check
@@ -742,6 +753,10 @@ def test_a_chunked_prompt_keeps_its_last_boundary_so_a_resend_restores_past_its_
     _chunks(pool, "a", A[:19], [8, 11])
     assert _probe(pool, "b", A[:19], hit=16).tokens == 16
     assert pool.chunk_alignment == PAGE, "the scheduler would cut chunks off the page grid"
+    # a request the KV cache doesn't key keeps no snapshot at its chunk ends, so they can fall anywhere
+    pool.ingest_request("plain")
+    pool.resolve_cached_prefix("plain", NODE, WALK, None)
+    assert pool.unaligned_rows(["b", "plain"]) == ["plain"]
 
 
 def test_a_later_chunk_makes_the_earlier_chunks_snapshot_the_first_to_evict():

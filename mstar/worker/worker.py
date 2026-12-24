@@ -31,7 +31,7 @@ from mstar.graph.runtime.base import (
 from mstar.graph.runtime.utils import require_rust_extension
 from mstar.model.base import Model, WorkerGraph
 from mstar.profile.worker import WorkerProfileInfo
-from mstar.utils import cpus, knobs
+from mstar.utils import cpus, knobs, profiler
 from mstar.utils.device import DeviceCapability
 from mstar.utils.ipc_format import (
     ConductorMessage,
@@ -50,7 +50,6 @@ from mstar.worker.micro_scheduler import (
     MicroScheduler,
 )
 from mstar.worker.node_manager_utils import RequestStateManager
-from mstar.worker.phase_timer import PhaseTimer
 from mstar.worker.preemption import Preemption
 from mstar.worker.rebuild import (
     DEFAULT_REBUILD_HOST_MB,
@@ -211,6 +210,8 @@ class Worker:
         local_worker_devices: list[str] | None = None,
         all_worker_graph_ids_to_instances: dict[int, list[list[str]]] | None = None,
         declaration_digests: dict[str, str] | None = None,
+        *,
+        quant_digests: dict[str, str] | None = None,
     ):
         # before anything below builds a resource or a submodule that reads one
         knobs.configure((model_config or {}).get("knobs"))
@@ -233,7 +234,7 @@ class Worker:
                 "off: every step yields before the next one is built",
                 worker_id,
             )
-        self.timer = PhaseTimer(worker_id=worker_id, enable_nvtx=self.enable_nvtx)
+        profiler.configure_phase_timing(worker_id, self.enable_nvtx)
 
         self.enable_prof = enable_prof
         self.profile_info = WorkerProfileInfo()
@@ -331,6 +332,7 @@ class Worker:
             enable_prof=self.enable_prof,
             device_capability=self.device_capability,
             conductor_digests=declaration_digests,
+            conductor_quant_digests=quant_digests,
         )
         self._graph_runtime.set_inline_streams(self.engine_manager.inline_streams.keys)
         self._never_publish_unshared()
@@ -412,7 +414,7 @@ class Worker:
             set_rebuildable=self._set_rebuildable,
         )
         self.executor = StepExecutor(
-            services=services, layout=layout, timer=self.timer, lockstep=self.lockstep,
+            services=services, layout=layout, lockstep=self.lockstep,
             lifecycle=self.lifecycle, preemption=self.preemption, wakeup_event=self.wakeup_event,
             metrics=self._metrics, profile_info=self.profile_info, device_capability=self.device_capability,
             enable_nvtx=self.enable_nvtx, enable_prof=enable_prof, step_cpus=step_cpus,
@@ -420,12 +422,12 @@ class Worker:
         )
         self.speculator = Speculator(
             services=services, layout=layout, scheduler=self.scheduler, lifecycle=self.lifecycle,
-            lockstep=self.lockstep, admission=self.admission, timer=self.timer,
+            lockstep=self.lockstep, admission=self.admission,
             max_consecutive=max_consecutive_spec,
             peek=os.environ.get("MSTAR_SPEC_PEEK_FOR_FAIRNESS", "1") == "1", enable_nvtx=self.enable_nvtx,
         )
         self.pipeline = StepPipeline(
-            services=services, layout=layout, timer=self.timer, lifecycle=self.lifecycle,
+            services=services, layout=layout, lifecycle=self.lifecycle,
             lockstep=self.lockstep, admission=self.admission, scheduler=self.scheduler,
             executor=self.executor, ingest=self.ingest, speculator=self.speculator, preemption=self.preemption,
             metrics=self._metrics,
@@ -573,7 +575,7 @@ class Worker:
         if gen0 := knobs.gc_gen0_threshold():
             gc.set_threshold(gen0, *gc.get_threshold()[1:])
             logger.info("Worker %s: gc thresholds %s", self.worker_id, gc.get_threshold())
-        self.timer.track_gc()
+        profiler.track_gc()
 
         # Setup (weight load + warmup + CUDA-graph capture) is complete. Tell
         # the conductor this worker is ready. The conductor blocks its main
