@@ -29,6 +29,7 @@ from mstar.engine.resources.kv.config import (
     KVSpec,
     KVStep,
     PagedKVConfig,
+    RetentionPolicy,
     mark_pools_shut_over_ranks,
     opening_prefix_caches,
 )
@@ -283,7 +284,18 @@ def test_only_a_window_pool_that_shares_hits_over_ranks_frees_at_commit(monkeypa
     """The worker waits for each step's commit where a pool says so, and no other pool should pay for it."""
     if not cached:
         monkeypatch.setattr(KVManager, "enable_prefix_cache", lambda *args: None)
-    assert [_manager(rank, **made).frees_at_commit for rank in (0, 1)] == [frees, frees]
+    ranks = _manager(0, **made), _manager(1, **made)
+    assert [_engine(kv).frees_at_commit(NODE) for kv in ranks] == [frees, frees]
+
+
+def test_a_layout_with_a_retention_frees_at_commit_while_its_request_lives():
+    """Its commits free the pages the retention no longer keeps, on a pool with no window of its own."""
+    kv, config = _manager(0), _config([_tokens(40, 1)])
+    config.kv_layout["main"] = replace(config.kv_layout["main"], retention=RetentionPolicy(24, 0))
+    kv.ingest_request("a", config)
+    assert kv.frees_at_commit
+    kv.remove_request("a")
+    assert not kv.frees_at_commit
 
 
 def test_a_removal_before_a_windows_commit_on_one_rank_leaves_its_free_pages_in_another_order():
