@@ -9,6 +9,7 @@ import signal
 import socket
 import time
 from collections import defaultdict, deque
+from collections.abc import Collection
 from dataclasses import dataclass, field, replace
 
 import torch
@@ -23,6 +24,7 @@ from mstar.api_server.request_types import (
 )
 from mstar.communication.communicator import CommProtocol, make_communicator
 from mstar.conductor.lora_ops import LoraAdapterOps
+from mstar.conductor.media_room import MediaRoom
 from mstar.conductor.request_info import (
     CurrentForwardPassInfo,
     PartitionDefinition,
@@ -69,6 +71,7 @@ from mstar.utils.exitcode import describe_exitcode
 from mstar.utils.gc_freeze import freeze_after_setup
 from mstar.utils.generation_kwargs import check_seed
 from mstar.utils.ipc_format import (
+    BootMemory,
     ClientStreamRoute,
     ConductorMessageType,
     DrainRequest,
@@ -434,6 +437,8 @@ class RequestData:
     tx_info: dict[tuple[str, str], TxInfo] = field(default_factory=dict)
     # the data worker's count, returned on request_complete
     prompt_tokens: int | None = None
+    # partition -> the last step of its plan that reads what the client sent, while the request holds `MediaRoom`
+    prompt_ends: dict[str, int] = field(default_factory=dict)
 
     def remove_persist_signal_uuids(self, uuids: list[int]):
         uuids = set(uuids)
@@ -492,6 +497,8 @@ class Conductor:
     _done_since_summary = 0
     _queued_since_summary = 0
     _next_summary: float | None = None
+    # None until the workers have started, and for good where none of them limits what media may take
+    _media_room: MediaRoom | None = None
 
     def __init__(
         self,
@@ -1280,19 +1287,26 @@ class Conductor:
                 )
             )
 
+    def _at_capacity(self) -> bool:
+        return self.max_concurrent_requests is not None and len(self.requests) >= self.max_concurrent_requests
+
     def _try_admit_waiting(self):
-        """Drain the waiting queue up to the concurrency cap."""
-        while self.waiting_queue:
-            if (self.max_concurrent_requests is not None
-                    and len(self.requests) >= self.max_concurrent_requests):
-                break
-            body = self.waiting_queue.pop(0)
+        """Admit the waiting requests in order, up to the concurrency cap. Once one finds no room for its media,
+        the media behind it waits too, so newer requests can't keep passing it."""
+        passed = 0
+        while passed < len(self.waiting_queue) and not self._at_capacity():
+            if self.max_concurrent_requests is None and self._media_room is not None and self._media_room.full:
+                break  # with no cap, only media ever waits
+            body = self.waiting_queue.pop(passed)
+            if self._admit_request(body):
+                self.waiting_queue.insert(passed, body)
+                passed += 1
+                continue
             request_log.debug(
-                "Admitting queued request %s (%d/%s in-flight)",
+                "Admitted queued request %s (%d/%s in-flight)",
                 body.request_id, len(self.requests),
                 str(self.max_concurrent_requests),
             )
-            self._admit_request(body)
 
     def _ingest_request(
         self, body: NewRequestConductor
@@ -1318,8 +1332,7 @@ class Conductor:
         except ValueError as exc:
             self._reject_request(body.request_id, str(exc), status=400)
             return
-        if (self.max_concurrent_requests is not None
-                and len(self.requests) >= self.max_concurrent_requests):
+        if self._at_capacity():
             if body.input_open:
                 # A live call that waited for a slot would start, and stay, as
                 # far behind its client as it waited.
@@ -1328,24 +1341,25 @@ class Conductor:
                     status=503,
                 )
                 return
-            self._queued_since_summary += 1
-            request_log.debug(
-                "Request %s queued (at capacity: %d/%d)",
-                body.request_id, len(self.requests),
-                self.max_concurrent_requests,
-            )
-            self.waiting_queue.append(body)
-            if self._status_interval_s is not None:
-                self._queued_since[body.request_id] = time.perf_counter()
+            self._queue_request(body, f"at capacity: {len(self.requests)}/{self.max_concurrent_requests}")
             return
         if self.enable_nvtx:
             range_push("conductor._do_ingest_request")
-        self._admit_request(body)
+        if self._admit_request(body):
+            self._queue_request(body, "no room for its media")
         if self.enable_nvtx:
             range_pop()
 
-    def _admit_request(self, body: NewRequestConductor):
-        """Dispatch ``body``; if that raises, fail the request instead of dropping it.
+    def _queue_request(self, body: NewRequestConductor, why: str) -> None:
+        self._queued_since_summary += 1
+        request_log.debug("Request %s queued (%s)", body.request_id, why)
+        self.waiting_queue.append(body)
+        if self._status_interval_s is not None:
+            self._queued_since.setdefault(body.request_id, time.perf_counter())
+
+    def _admit_request(self, body: NewRequestConductor) -> bool:
+        """Dispatch ``body``, or return True if it has to wait for `MediaRoom`. If dispatching raises, fail the
+        request instead of dropping it.
 
         An exception here would otherwise reach the run loop, which only logs
         it, and the client would wait for its timeout. Before any worker heard
@@ -1354,7 +1368,7 @@ class Conductor:
         conductor can't run included, is a 500.
         """
         try:
-            self._do_ingest_request(body)
+            return self._do_ingest_request(body)
         # Any failure must reach the client.
         except Exception as exc:  # noqa: BLE001
             request_data = self.requests.get(body.request_id)
@@ -1362,10 +1376,10 @@ class Conductor:
                 self._drop_request(body.request_id)
                 if isinstance(exc, ValueError):
                     self._reject_request(body.request_id, scrub_paths(str(exc)), status=400)
-                    return
+                    return False
                 if isinstance(exc, APIError):
                     self._reject_request(body.request_id, exc.detail, status=exc.status_code)
-                    return
+                    return False
                 text, _ = client_error_text(
                     exc, f"Ingest failed for request {body.request_id}", log=logger,
                 )
@@ -1378,6 +1392,7 @@ class Conductor:
                 self._remove_request(
                     body.request_id, request_data, failure_error=f"Ingest failed: {text}",
                 )
+            return False
 
     def _reject_request(self, request_id: str, error: str, status: int):
         """Fail a request that was never dispatched to any worker.
@@ -1398,8 +1413,12 @@ class Conductor:
 
     def _do_ingest_request(
         self, body: NewRequestConductor
-    ):
-        """Actually dispatch a request to workers (no admission check)."""
+    ) -> bool:
+        """Dispatch a request to its workers, or return True if one of their GPUs has no room for its media. The
+        caller has checked the concurrency cap."""
+        media = 0 if self._media_room is None else self._media_room.needs(body)
+        if media and self._media_room.full:
+            return True
         request_log.debug("Conductor ingesting request %s", body.request_id)
         ingest_time = time.perf_counter()
         # A request admitted on arrival never waited.
@@ -1518,8 +1537,19 @@ class Conductor:
             name for name, pstate in partition_states.items() if not pstate.is_done
         )
         session = self.model.session_affinity(model_kwargs)
-        placement = self._router.pick(resource_configs, groups_run, session=session)
+        placement = self._router.pick(
+            resource_configs, groups_run, session=session,
+            has_room=(
+                lambda ranks: self._media_room.fits(media, [f"worker_{rank}" for rank in ranks])
+            ) if media else None,
+        )
         worker_graph_to_workers = self._assign_worker_graphs_to_workers(placement.replicas)
+        if media and not self._media_room.take(
+            body.request_id, media, {worker for workers in worker_graph_to_workers.values() for worker in workers},
+        ):
+            if arrival_time is not None:
+                self._queued_since[body.request_id] = arrival_time
+            return True
 
         # Build per-connection streaming state. None for a client stream: the
         # data worker sends and ends it itself.
@@ -1556,6 +1586,7 @@ class Conductor:
             conductor_ingest_time=ingest_time,
             conductor_arrival_time=arrival_time,
             prompt_tokens=body.prompt_tokens,
+            prompt_ends=self._prompt_ends(partition_states, body.initial_signals) if media else {},
         )
         self._register_request(body.request_id, request_data)
 
@@ -1634,6 +1665,18 @@ class Conductor:
         # After the loop: a tensor's reader count must cover every worker and
         # partition it went to before the producer may free it.
         self._un_persist_tensors(body.request_id, released)
+        return False
+
+    def _prompt_ends(
+        self, partition_states: dict[str, PartitionState], sent: Collection[str],
+    ) -> dict[str, int]:
+        """Partition -> the last step of its plan that reads one of ``sent``, the names of what the client sent."""
+        ends = {}
+        for name, pstate in partition_states.items():
+            reads = [k for k, step in enumerate(pstate.plan) if not self._reads(step).isdisjoint(sent)]
+            if reads:
+                ends[name] = reads[-1]
+        return ends
 
     def _resolve_worker_partition(
         self, worker_graph_ids: list[int],
@@ -1671,7 +1714,10 @@ class Conductor:
         self.requests[request_id] = request_data
 
     def _drop_request(self, request_id: str) -> None:
-        """The one way a request leaves ``self.requests``, so what the replica pick recorded cannot leak."""
+        """The one way a request leaves ``self.requests``, so what the replica pick recorded and the room its media
+        took cannot leak."""
+        if self._media_room is not None:
+            self._media_room.give_back(request_id)
         request_data = self.requests.pop(request_id, None)
         if request_data is not None and request_data.routing is not None:
             self._router.remove(request_data.routing, [
@@ -1849,6 +1895,10 @@ class Conductor:
                 self._early_reads_done.pop(request_id, None)
                 self._send_remove_to_preprocess_worker(request_id)
                 logger.info("Aborted request %s before admission", request_id)
+                if self._media_room is not None:
+                    # the media behind it may have waited for it alone
+                    self._media_room.full = False
+                    self._try_admit_waiting()
                 return
 
         request_data = self.requests.get(request_id)
@@ -2145,6 +2195,16 @@ class Conductor:
 
         self._set_partition_worker_graph_ids(request_id, partition_name, pstate.graph_walk)
 
+        states = request_data.partition_states
+        if request_data.prompt_ends and all(
+            states[name].is_done or states[name].cursor > end for name, end in request_data.prompt_ends.items()
+        ):
+            # The prompt is in the KV cache. What a later walk still reads of its media (the states a Talker is sent,
+            # the latents of a reference image) is small beside it.
+            request_data.prompt_ends = {}
+            self._media_room.give_back(request_id)
+            self._try_admit_waiting()
+
         # Request done when ALL partitions are done
         return all(ps.is_done for ps in request_data.partition_states.values())
 
@@ -2374,6 +2434,7 @@ class Conductor:
         """
         pending = set(self.worker_ids)
         pool_pages: dict[str, int] = {}
+        memory: dict[str, BootMemory] = {}
         logger.info(
             "Conductor waiting for %d worker(s) to finish setup", len(pending)
         )
@@ -2384,6 +2445,8 @@ class Conductor:
                     for key, pages in message.body.pool_pages.items():
                         # replicas can grow to different sizes, and a request can run on any of them
                         pool_pages[key] = min(pages, pool_pages.get(key, pages))
+                    if message.body.memory is not None:
+                        memory[message.body.worker_id] = message.body.memory
                 else:
                     self._startup_message_backlog.append(message)
             if pending:
@@ -2391,6 +2454,12 @@ class Conductor:
                 time.sleep(0.01)
         if pool_pages:
             self._adopt_pool_pages(pool_pages)
+        if memory:
+            self._media_room = MediaRoom(memory, dict(zip(self.worker_ids, self._worker_devices, strict=True)))
+            logger.info(
+                "Room for the images, video and audio of requests whose prompts haven't run: %s",
+                ", ".join(f"{gpu} {nbytes / 2**20:.0f} MiB" for gpu, nbytes in sorted(self._media_room.room.items())),
+            )
         logger.info("Conductor: all %d worker(s) ready", len(self.worker_ids))
 
     def _route_message(

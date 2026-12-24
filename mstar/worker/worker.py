@@ -585,7 +585,10 @@ class Worker:
             "conductor",
             ConductorMessage(
                 message_type=ConductorMessageType.SETUP_DONE,
-                body=SetupDone(worker_id=self.worker_id, pool_pages=pool_pages),
+                body=SetupDone(
+                    worker_id=self.worker_id, pool_pages=pool_pages,
+                    memory=self.engine_manager.boot_memory(),
+                ),
             ),
         )
 

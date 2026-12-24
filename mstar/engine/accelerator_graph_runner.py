@@ -3,6 +3,7 @@ import gc
 import logging
 import os
 import threading
+from collections import Counter
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, is_dataclass, replace
 from functools import cache, partial
@@ -23,6 +24,7 @@ from mstar.engine.accelerator_graph_config import (
     DETERMINISTIC_COMPILE_MODE,
     AcceleratorGraphConfig,
     AcceleratorGraphConfigType,
+    PackedAcceleratorGraphConfig,
     PiecewiseAcceleratorGraphConfig,
     PiecewiseCallInputs,
     PiecewiseCaptureShape,
@@ -1497,6 +1499,18 @@ class AcceleratorGraphRunner:
             if size == seq_len:
                 return dim
         return 0
+
+    def token_bytes(self) -> int:
+        """Bytes of a prompt token in the graphs sized here that read embeddings, of the widest config. 0 if none
+        does, since a graph that reads ids says nothing about their embeddings."""
+        widths = Counter()
+        for config_idx, key in self._static_buffer_seq_dims:
+            token = self._shared_static_buffers[config_idx, key][:1]  # the token dim is stored first
+            if token.is_floating_point() and isinstance(
+                self._capture_configs[config_idx], PackedAcceleratorGraphConfig,
+            ):
+                widths[config_idx] += token.nbytes
+        return max(widths.values(), default=0)
 
     def _intern_static_buffer(
         self, config_idx: int, key: str, value: torch.Tensor,
