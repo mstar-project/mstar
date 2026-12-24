@@ -1017,11 +1017,13 @@ class Qwen3OmniModel(Model):
         as one signal (``text_inputs.N``), each attachment's tensors as signals
         of their own (``pixel_values.N``, ...).
         """
-        result: NameToTensorList = {}
-
         attached = tensors is not None
         if tensors is None:
             tensors = {}
+        # the raw attachments are spent once prepared: don't hold them for the request's life
+        result: NameToTensorList = {
+            name: [] for name in ("image_inputs", "audio_inputs", "video_inputs") if tensors.get(name)
+        }
 
         # ----- Convert raw modality tensors to PIL/numpy form for HF -----
         raw_image_inputs = tensors.get("image_inputs", [])
