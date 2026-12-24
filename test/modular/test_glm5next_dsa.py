@@ -110,7 +110,7 @@ def _engine(long_context: bool, seed: int = 0, pages: int | None = None, kda_max
             my_entity_id="e", my_session_id="s", transfer_engine=LocalTransferEngine("localhost")),
         model=model,
     )
-    engine.set_chunking_policies(model.chunking_policy_of())
+    engine.configure_chunking(model, config)
     greedy = _GreedySampler()
     engine._resources[SAMPLER] = greedy
     engine._submodules["LLM"].resources[SAMPLER] = greedy

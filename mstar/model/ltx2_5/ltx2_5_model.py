@@ -44,7 +44,9 @@ from mstar.graph.base import GraphEdge, GraphNode, GraphSection, Loop, Parallel,
 from mstar.graph.special_destinations import EMIT_TO_CLIENT, EMPTY_DESTINATION
 from mstar.model.base import Model, WalkStep
 from mstar.model.components.diffusion.attention import dit_entry, refuse_attention_backend_kwarg
+from mstar.model.components.quant_linear import check_linear_kwargs, quantize_at_load
 from mstar.model.components.video_encode import encode_mp4
+from mstar.model.ltx2_5.components.transformer import QUANTIZABLE_LINEARS
 from mstar.model.ltx2_5.config import (
     AUDIO,
     AUDIO_DECODER_NODE,
@@ -150,9 +152,17 @@ class LTX25Model(Model):
         vae_compile_shapes: list[list[float]] | None = None,
         max_video_tokens: int = 64 * 1024,
         async_scheduling: bool = True,
+        linear_dtype: str = "bf16",
+        linear_keep_bf16: list[str] | None = None,
+        linear_dtype_steps: int | list[str] | None = None,
         **kwargs,
     ):
         refuse_attention_backend_kwarg(kwargs)
+        # the DiT blocks' attention and feed-forward linears in block FP8, off by default
+        # (see docs/mintlify/models/ltx2-5.mdx#options)
+        self.linear_settings = check_linear_kwargs(
+            QUANTIZABLE_LINEARS, linear_dtype, linear_keep_bf16, linear_dtype_steps, "LTX-2.5 DiT",
+        )
         self.model_path_hf = model_path_hf
         self.cache_dir = cache_dir
         # Dummy mode: get_submodule returns None for every node (CPU tests).
@@ -532,16 +542,18 @@ class LTX25Model(Model):
                 self.config, max_batch_size=self.max_batch_size,
             )
         if node_name == DIT_NODE:
+            transformer = weight_loader.build_transformer(
+                self.config, snapshot, device, comm_group=tp_group, dtype=_NODE_PRECISION[DIT_NODE].param_dtype,
+            )
             return LTXDenoiseSubmodule(
-                weight_loader.build_transformer(
-                    self.config, snapshot, device, comm_group=tp_group, dtype=_NODE_PRECISION[DIT_NODE].param_dtype,
-                ),
+                transformer,
                 self.config,
                 loop_name=DENOISE_LOOP,
                 refine_walks=frozenset(REFINE_WALKS.values()),
                 compile_transformer=self.compile_transformer, compile_eager_rounding=self.compile_eager_rounding,
                 max_batch_size=self.max_batch_size, capture_buckets=self.capture_buckets(),
                 capture_batch_sizes=self.capture_batch_sizes,
+                linears=quantize_at_load(transformer, self.linear_settings),
                 # one capture serves every walk: the dit's step is the same in each, and the
                 # refine walks read their extra inputs only when seeding
                 replay_walks={
