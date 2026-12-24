@@ -14,6 +14,7 @@ the cache keeps a copy of the page up to the image's end for a repeat to reuse.
 from __future__ import annotations
 
 import sys
+from array import array
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -26,7 +27,7 @@ from test_kv_prefix_correctness import _Node as _TextNode
 
 from mstar.api_server.data_worker import PreprocessWorkerThread
 from mstar.engine.resources import StepContext
-from mstar.engine.resources.base import KeyedWalks
+from mstar.engine.resources.base import KeyedWalks, Rebuild
 from mstar.engine.resources.kv import manager as manager_mod
 from mstar.engine.resources.kv.config import KVReqConfig, KVStep, PrefixSpan, StreamLayout
 from mstar.engine.resources.kv.manager import KVManager, SpanCursor
@@ -241,7 +242,8 @@ def test_a_whole_row_the_cache_holds_moves_the_counter_past_its_spans():
 def test_a_row_the_layout_does_not_add_up_to_ends_the_chain():
     node, length = _one_row()
 
-    assert node.probe(IMAGE_WALK, length + 1) is None
+    # 0, not None: the stream keeps nothing, so no other resource's answer may skip any of it
+    assert node.probe(IMAGE_WALK, length + 1).tokens == 0
     assert node.stream.chain is None
 
 
@@ -527,9 +529,9 @@ def test_a_window_pool_serves_a_repeat_up_to_the_page_before_the_image_end():
 
 
 def test_a_missed_probe_asked_again_hashes_nothing_and_is_served_what_was_cached_since(monkeypatch):
-    # The cache is seeded with another prompt, so the first probe misses.
+    # The cache is seeded with another prompt, so the first probe misses: 0 tokens.
     node = _Node([TAIL], [TEXT, IMAGE, OTHER_ASK])
-    assert node.probe(TEXT_WALK, len(TEXT)) is None
+    assert node.probe(TEXT_WALK, len(TEXT)).tokens == 0
     node.runner.ingest_request("first", {"kv": _config([TEXT, IMAGE, ASK])})
     for walk, length in _walks([TEXT, IMAGE, ASK]):
         node.step("first", length, walk)
@@ -541,6 +543,47 @@ def test_a_missed_probe_asked_again_hashes_nothing_and_is_served_what_was_cached
         "the keys a missed probe kept did not find the pages and the image end "
         "cached since, so a refused step's request lost its hit"
     )
+
+
+def test_a_prompt_of_several_walks_is_counted_whole_once_whether_it_misses_or_hits():
+    counts = []
+    for seeded in ([OTHER_ASK], PARTS):
+        node = _Node(seeded, PARTS)
+        for walk, length in _walks(PARTS):
+            node.walk(walk, length)
+        counts.append(node.runner.prefix_tokens[NODE])
+
+    total = sum(length for _, length in _walks(PARTS))
+    assert counts == [(total, 0), (total, 4 * PAGE_SIZE)], "the walks after a miss weren't counted as looked up"
+
+
+def test_a_retry_counts_only_what_it_skips_past_the_first_try():
+    parts = [TEXT, IMAGE, OTHER_ASK]
+    node = _Node([TAIL], parts)
+    node.probe(TEXT_WALK, len(TEXT))
+    # its step is refused, and another request caches the text and the image before the retry
+    node.runner.ingest_request("first", {"kv": _config([TEXT, IMAGE, ASK])})
+    for walk, length in _walks([TEXT, IMAGE, ASK]):
+        node.step("first", length, walk)
+
+    for walk, length in _walks(parts):
+        node.walk(walk, length)
+
+    assert node.runner.prefix_tokens == {NODE: (len(TEXT) + IMAGE + len(OTHER_ASK), len(TEXT) + IMAGE)}
+
+
+def test_a_rebuild_of_a_dropped_request_is_not_counted_though_it_finds_its_own_pages():
+    node, total = _Node([OTHER_ASK], PARTS), sum(length for _, length in _walks(PARTS))
+    for walk, length in _walks(PARTS):
+        node.walk(walk, length)
+    node.kv.drop(RID, total)
+    node.rope.drop(RID, total)
+    node.kv.prepare_rebuild(RID, Rebuild(array("i", [900])))
+
+    served = [node.walk(walk, length) for walk, length in _walks(PARTS)]
+
+    assert sum(served) == 4 * PAGE_SIZE
+    assert node.runner.prefix_tokens == {NODE: (total, 0)}
 
 
 def test_a_page_a_reply_fills_after_an_image_is_matched_by_the_next_turn():
