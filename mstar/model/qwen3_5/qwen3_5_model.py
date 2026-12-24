@@ -27,7 +27,7 @@ from mstar.model.base import KVLabel, ProcessPromptOutput, TensorAndMetadata
 from mstar.model.components.lora.modules import LoraRoot
 from mstar.model.components.mrope import image_position_advance
 from mstar.model.keys import MIXED, PREFILL_TEXT
-from mstar.model.media_limits import read_image
+from mstar.model.media_limits import largest_image_patches, read_image
 from mstar.model.multimodal import (
     VIDEO,
     BytePatchNormalizer,
@@ -217,8 +217,8 @@ class Qwen3_5DenseModel(MultimodalDecoderModel):
 
     def _vision_segment_ceiling(self) -> int:
         """Segments a captured block loop's plan holds. A segment per image, not per request: the resize floors each
-        image at `shortest_edge` pixels. A video frame group has no floor; a step with more segments runs the block
-        loop eagerly (`PackedBlockLoopEncoder._fits_capture`)."""
+        image at `shortest_edge` pixels. A video frame group has no floor; a pass with more segments runs the block
+        loop eagerly (`PackedBlockLoopEncoder._fits_replay`)."""
         from mstar.model.qwen3_5.submodules import VisionEncoderSubmodule
 
         processor = self.image_processor
@@ -520,6 +520,8 @@ class Qwen3_5DenseModel(MultimodalDecoderModel):
             logger.info("Loaded Qwen3.5 vision tower onto %s", device)
             return VisionEncoderSubmodule(
                 tower, self.vision_config, self.encoder(node_name).output, self.pixel_normalizer(),
+                # an image can't be cut
+                max_pass_patches=largest_image_patches(self.image_processor),
             )
 
         from mstar.model.qwen3_5.weight_loader import load_qwen3_5_weights

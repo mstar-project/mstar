@@ -673,8 +673,11 @@ class Resource(ResidentHooks, ABC):
         ``supports_preplan``; this flag extends that to a runner that has no
         pre-plan path but still replays such a resource — notably the piecewise
         runner — and makes ``_exec_per_request`` fence before it reuses a slot,
-        since its sub-steps all run inside one step. Off by default; a resource
-        opts in only if it has this hazard.
+        since its sub-steps all run inside one step. A forward that calls a region
+        several times in one step has it planned on the same slot each time, with
+        no fence: there the resource waits for its last copy itself, as the
+        FlashInfer wrappers do. Off by default; a resource opts in only if it has
+        this hazard.
         """
         return False
 
