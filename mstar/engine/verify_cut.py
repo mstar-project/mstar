@@ -85,6 +85,11 @@ class SpecCounts:
                 "and no speedup", self.node, 100 * self.accepted / self.drafted, self.drafted,
             )
 
+    def accepted_per_position(self) -> np.ndarray:
+        """``[k]``: the rows whose draft at each position was accepted (with every draft before it), ``accepted_hist``
+        summed from that position's count up. Its sum is ``accepted``."""
+        return np.cumsum(self.accepted_hist[::-1])[::-1][1:]
+
     def acceptance_length(self) -> float:
         """The mean tokens a verify row emits before any cut, ``accepted + 1``."""
         return (self.accepted + self.verify_rows) / self.verify_rows if self.verify_rows else 0.0

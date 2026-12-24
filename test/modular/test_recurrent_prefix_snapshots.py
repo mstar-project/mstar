@@ -849,6 +849,10 @@ def test_a_chunked_prompt_keeps_its_last_boundary_so_a_resend_restores_past_its_
     _chunks(pool, "a", A[:19], [8, 11])
     assert _probe(pool, "b", A[:19], hit=16).tokens == 16
     assert pool.chunk_alignment == PAGE, "the scheduler would cut chunks off the page grid"
+    # a request the KV cache doesn't key keeps no snapshot at its chunk ends, so they can fall anywhere
+    pool.ingest_request("plain")
+    pool.resolve_cached_prefix("plain", NODE, WALK, None)
+    assert pool.unaligned_rows(["b", "plain"]) == ["plain"]
 
 
 def test_an_earlier_chunks_snapshot_still_serves_a_prompt_that_shares_only_that_chunk():

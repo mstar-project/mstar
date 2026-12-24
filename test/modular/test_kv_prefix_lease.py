@@ -169,8 +169,8 @@ def test_a_request_that_matches_nothing_gets_no_lease():
     _seed(kv, list(range(100)))
     kv.ingest_request("r1", KVReqConfig(prefix_keys={"main": _keys([7] * 100)}, kv_layout=_layout(100)))
 
-    assert kv.resolve_cached_prefix("r1", NODE, WALK, ARNodeInputs(input_seq_len=100)) is None, (
-        "a prompt sharing no page with anything indexed was answered a length"
+    assert kv.resolve_cached_prefix("r1", NODE, WALK, ARNodeInputs(input_seq_len=100)).tokens == 0, (
+        "a prompt sharing no page with anything indexed wasn't answered 0 tokens"
     )
     assert kv._streams["r1"]["main"].lease is None, (
         "a request that matched nothing is holding pages"

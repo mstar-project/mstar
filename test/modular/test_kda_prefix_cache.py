@@ -602,6 +602,26 @@ def test_kda_keeps_each_chunks_end_on_a_kernel_chunk_and_a_resend_restores_the_l
     torch.testing.assert_close(out, ref[held:], rtol=1e-5, atol=1e-5)
 
 
+@pytest.mark.parametrize("waits", ["refused", "queued"])
+def test_a_prompt_that_missed_restores_what_another_request_caches_while_it_waits(waits):
+    """b misses, then a caches b's pages before b runs: after b's step was refused, or while b's row, which the
+    scheduler measures, waits in the queue."""
+    node, b = _Node(gdn=True), A[:2 * PAGE] + _tokens(30, seed=17)
+    node.ingest("b", b)
+    engine = _chunking_engine(node, b)
+    engine._tp_leader_nodes = set()  # one rank: the probe looks the hit up itself
+
+    def ask() -> int:
+        if waits == "refused":
+            return node.probe("b", b)
+        return engine.input_sequence_len(NODE, WALK, None, {}, rid="b").cached_prefix
+
+    assert ask() == 0
+    node.prefill("a", A)
+    assert ask() == 2 * PAGE, "b's miss lost the hit a cached since"
+    assert node.probe("b", b) == 2 * PAGE
+
+
 @pytest.fixture
 def _gdn_ranks(monkeypatch):
     monkeypatch.setattr(manager_mod, "_DEBUG_ASSERTS", True)

@@ -203,10 +203,10 @@ A deployment's workers all run on one machine, as processes the conductor starts
 | `TCP` | Read from the producer's GPU memory by the Mooncake transfer engine over TCP. Choose the interface with `--tcp-transfer-device`. | The Mooncake transfer engine. |
 | `RDMA` | Read from the producer's GPU memory by Mooncake over an RDMA network card. The default for `mstar-serve`. | Mooncake and an RDMA-capable network card. |
 
-For TCP or RDMA, install `mooncake-transfer-engine>=0.3.13.post1`.
+For TCP or RDMA, install `mooncake-transfer-engine>=0.3.14`.
 
 <Warning>
-Mooncake doesn't authenticate its peers, and each worker picks its ports at startup. Firewall the machine so that no other host can reach those ports. Two denial-of-service issues on the handshake port are still open in 0.3.13.post1 (CVE-2026-103760 and CVE-2026-103761). Versions before 0.3.12.post1 also let anyone who could reach the TCP data port read or write worker memory (CVE-2026-103764).
+Mooncake doesn't authenticate its peers, and each worker picks its ports at startup. Firewall the machine so that no other host can reach those ports. Before 0.3.14, any host that reaches the handshake port can take a worker down (CVE-2026-103760 and CVE-2026-103761). Before 0.3.12.post1, any host that reaches the TCP data port can read or write worker memory (CVE-2026-103764).
 </Warning>
 
 <a id="restarts-and-the-compile-cache"></a>

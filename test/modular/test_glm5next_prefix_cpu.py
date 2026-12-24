@@ -72,7 +72,7 @@ def _engine(model: Glm5NextModel, prefix_cache: bool) -> tuple[Engine, Glm5NextL
         ),
         model=model,
     )
-    engine.set_chunking_policies(model.chunking_policy_of())
+    engine.configure_chunking(model, deployment)
     greedy = _GreedySampler()
     engine._resources[SAMPLER] = greedy
     engine._submodules["LLM"].resources[SAMPLER] = greedy
