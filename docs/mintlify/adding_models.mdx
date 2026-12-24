@@ -228,7 +228,7 @@ The three options below matter only after the port works.
 <AccordionGroup>
 <a id="combined-walks"></a>
 <Accordion title="Combined walks">
-`get_combined_graph_walks` names, for each node, sets of walks the scheduler may batch together, such as a prefill and a decode. Each row's step declaration and output routing still follow its own walk.
+`get_combined_graph_walks` names, for each node, sets of walks the scheduler may batch together, such as a prefill and a decode. Each row's step declaration and output routing still follow its own walk. The prefix cache can serve a row its whole walk after the step is formed, so `can_batch` has to accept a combined walk with one row left.
 </Accordion>
 
 <a id="device-loop-back"></a>
