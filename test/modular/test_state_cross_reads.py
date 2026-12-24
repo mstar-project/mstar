@@ -196,11 +196,11 @@ def test_reads_of_two_scales_never_share_a_resource():
 
 def test_the_new_settings_reach_the_shared_spec_from_any_of_its_reads():
     specs = build_specs(_av(), kernel_settings={
-        "video_to_audio": {"workspace_mb": 128}, "audio_self": {"max_segments_per_request": 3},
+        "video_to_audio": {"max_segments_per_step": 4}, "audio_self": {"max_segments_per_request": 3},
         "video_self": {"compile_op": True},
     })
     by_key = {spec.resource_key: spec for spec in specs}
-    assert by_key["audio_text"].config.workspace_mb == 128
+    assert by_key["audio_text"].config.max_segments_per_step == 4
     assert by_key["audio_self"].config.max_segments_per_request == 3
     assert by_key["video_self"].config.compile_op
 
@@ -450,7 +450,7 @@ def test_a_scaled_read_on_sdpa_is_refused():
 
 
 def test_kernel_settings_on_a_resource_on_sdpa_set_nothing_and_still_refuse_a_bad_field():
-    assert build_specs([_array("a")], setup=_on_sdpa("a_read"), kernel_settings={"a_read": {"workspace_mb": 1}}) == []
+    assert build_specs([_array("a")], setup=_on_sdpa("a_read"), kernel_settings={"a_read": {"compile_op": True}}) == []
     with pytest.raises(ValueError, match="it may set only"):
         build_specs([_array("a")], setup=_on_sdpa("a_read"), kernel_settings={"a_read": {"flashinfer_backend": "fa2"}})
 

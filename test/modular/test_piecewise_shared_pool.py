@@ -6,7 +6,7 @@ import pytest
 import torch
 
 from mstar.engine.accelerator_graph_backend import AcceleratorGraphPool, get_accelerator_graph_backend
-from mstar.engine.accelerator_graph_runner import PiecewiseAcceleratorGraphRunner
+from mstar.engine.accelerator_graph_runner import PiecewiseAcceleratorGraphRunner, PiecewiseGraphKey
 
 
 def test_runner_accepts_a_shared_pool_and_keeps_it():
@@ -105,6 +105,70 @@ def test_run_without_a_graph_runs_the_region_eagerly_through_its_step():
     ctx = step.set_ctx.call_args.args[0]
     assert ctx.slot_lease is None and not ctx.capture and tuple(ctx.request_ids) == (7, 8, 9)
     assert step_runner.plan.called and step_runner.commit.called
+
+
+def test_an_eager_region_leases_the_slot_a_step_no_graph_fits():
+    """It plans that step itself, so the node's own step has to leave its resources out."""
+    from unittest import mock
+
+    from mstar.engine.accelerator_graph_config import PiecewisePackedConfig
+
+    def runner(eager_fallback):
+        return PiecewiseAcceleratorGraphRunner(
+            label="r", config=PiecewisePackedConfig(
+                capture_fn=lambda call: {}, make_static_inputs=lambda shape: {}, total_tokens=[16],
+                eager_fallback=eager_fallback,
+            ),
+            resources={}, step_runner=mock.Mock(), device=torch.device("cpu"), autocast_dtype=None, num_slots=1,
+        )
+
+    lease = runner(eager_fallback=True).lease_slot(1, 64)
+    assert lease is not None and lease.bucket is None
+    assert runner(eager_fallback=False).lease_slot(1, 64) is None
+
+
+def test_run_eager_leaves_the_graph_that_fits():
+    from unittest import mock
+
+    from mstar.engine.accelerator_graph_config import PiecewisePackedConfig
+
+    runner = PiecewiseAcceleratorGraphRunner(
+        label="r", config=PiecewisePackedConfig(
+            capture_fn=lambda call: {"y": call.static_inputs["x"] + 1}, make_static_inputs=lambda shape: {},
+            total_tokens=[16], capture_batch_sizes=[1], eager_fallback=True,
+        ),
+        resources={}, step_runner=mock.Mock(), device=torch.device("cpu"), autocast_dtype=None, num_slots=1,
+    )
+    graph = mock.Mock()
+    runner._graphs[PiecewiseGraphKey(bs=1, seq_len=16, slot=0)] = graph
+    assert runner.can_run(1, 8)
+    out = runner.run(static_inputs={"x": torch.ones(8, 4)}, real_bs=1, seq_lens=[8], eager=True)
+    assert torch.equal(out.get_view("y"), torch.full((8, 4), 2.0))
+    assert not graph.graph.replay.called
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="reads CUDA's allocator")
+def test_boot_measures_the_largest_run_a_region_takes_with_no_graph(caplog):
+    from unittest import mock
+
+    from mstar.engine.accelerator_graph_config import PiecewisePackedConfig
+
+    device, tokens = torch.device("cuda"), 64 * 1024
+    config = PiecewisePackedConfig(
+        capture_fn=lambda call: {"y": call.static_inputs["x"].repeat(1, 4).sum(1)},
+        make_static_inputs=lambda shape: {"x": torch.zeros(shape.total_tokens, 256, device=device)},
+        total_tokens=[16], eager_fallback=True, max_eager_tokens=tokens,
+    )
+    runner = PiecewiseAcceleratorGraphRunner(
+        label="r", config=config, resources={}, step_runner=mock.Mock(), device=device, autocast_dtype=None,
+        num_slots=1,
+    )
+    # 1 KiB of input a token, and four times that in the forward
+    assert runner.eager_peak() == pytest.approx(5 * tokens * 1024, rel=0.05)
+    config.max_eager_tokens = 2**33
+    assert runner.eager_peak() == 0 and "doesn't fit in the memory free" in caplog.text
+    config.max_eager_tokens = None
+    assert runner.eager_peak() == 0
 
 
 def test_run_without_a_graph_raises_unless_the_region_falls_back():

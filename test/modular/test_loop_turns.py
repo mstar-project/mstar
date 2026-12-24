@@ -355,7 +355,7 @@ def _looping_worker(monkeypatch, sched, state, refuse=frozenset()) -> Worker:
     w = make_worker(
         worker_id="worker_0",
         parallel_groups=SimpleNamespace(barrier_all=stub, restore_default_timeout=stub),
-        engine_manager=SimpleNamespace(warmup_all=stub),
+        engine_manager=SimpleNamespace(warmup_all=stub, boot_memory=stub),
         communicator=SimpleNamespace(send=stub, wait_for_work=idle),
         wakeup_event=SimpleNamespace(register_future=stub),
         scheduler=sched,
