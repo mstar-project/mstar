@@ -29,6 +29,7 @@ from mstar.engine.resources.spec import apply_yaml_overrides
 from mstar.engine.resources.step import BucketKey, Segment, SlotLease, StepContext
 from mstar.graph.base import GraphNode
 from mstar.model.base import KVLabel
+from mstar.model.submodule_base import ChunkingPolicy
 from mstar.testing_utils.model import StubModel
 from mstar.testing_utils.worker import make_worker
 from mstar.utils.ipc_format import ConductorMessage, ConductorMessageType, SetupDone
@@ -236,13 +237,16 @@ def test_a_pool_that_moves_is_never_registered():
 
 
 class _OneNode(StubModel):
-    """One node over one pool."""
+    """One node over one pool, whose prompts prefill 64 tokens a step."""
 
     def node_specs(self):
         return [_spec()]
 
     def kv_labels(self):
         return {"kv": {"main": KVLabel()}}
+
+    def get_chunking_policies(self):
+        return {"LLM": (ChunkingPolicy(walks=("prefill",), max_batch_tokens=64),)}
 
     def get_graph_walk_graphs(self):
         return {"prefill": GraphNode(name="LLM", input_names=["ids"], outputs=[])}

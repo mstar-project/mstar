@@ -152,9 +152,14 @@ Each declaration in a model's `declare_state` becomes a resource. A deployment t
 
 Boot logs the pages each pool got and how many full-length sequences they hold. Where a full pool would stall requests, set `max_concurrent_requests` from that count.
 
-Leave room for what boot doesn't measure: decoded images, the tensors passed between nodes, steps larger than every captured shape, and nodes that capture nothing. On an H200, eight 4096 × 4096 images at a time took Qwen3-Omni 8.4 GiB.
+Leave room for what boot doesn't measure: decoded images and video, the tensors passed between nodes, steps larger than every captured shape, nodes that capture nothing, and other processes on the GPU. On an H200, eight 4096 × 4096 images at a time took Qwen3-Omni 7.1 GiB, and eight 90-second video clips 16.6 GiB.
 
-Startup refuses `auto` for a pool that another worker reads (prefill and decode placed apart), for one that a `max_slots_of` names, and for one whose nodes boot can't measure: off CUDA and ROCm, or where they capture no graphs.
+Startup refuses `auto` for a pool that:
+
+- another worker reads, as with prefill and decode placed apart.
+- a `max_slots_of` names.
+- boot can't measure, because its nodes capture no graphs or the GPU is neither CUDA nor ROCm.
+- holds prompts that run under no `max_batch_tokens`, because the model sets none or the config turns it off. A step then takes as many whole prompts as the batch cap and the pool allow, which can need more memory than any step boot ran. Sequence parallelism runs prompts whole too.
 </Accordion>
 
 <a id="resource-dtype"></a>
