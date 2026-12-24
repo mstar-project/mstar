@@ -47,6 +47,7 @@ from mstar.model.components.diffusion.ffn import gelu_tanh_ffn
 from mstar.model.components.diffusion.modulation import ada_layer_norm
 from mstar.model.components.diffusion.qk_norm_rope import rms_norm_rope
 from mstar.model.components.mlp import MLP
+from mstar.model.components.quant_linear import QuantizableLinears
 from mstar.model.wan22.config import DIT_TOKENS, Wan22Config
 
 # 3D RoPE base frequency (reference WanRotaryPosEmbed default `theta`).
@@ -297,6 +298,17 @@ FP32_ISLANDS = (
     "scale_shift_table",
     "blocks.*.norm2",
     "blocks.*.scale_shift_table",
+)
+
+QUANTIZABLE_LINEARS = QuantizableLinears(
+    candidates=(
+        "blocks.*.self_attn.*_proj", "blocks.*.cross_attn.*_proj", "blocks.*.ffn.linear_in", "blocks.*.ffn.linear_out",
+    ),
+    keep_bf16=(
+        "condition_embedder.time_embedder.linear_*", "condition_embedder.time_proj",
+        "condition_embedder.text_embedder.linear_*", "proj_out",
+    ),
+    formats=frozenset({"fp8_block"}),
 )
 
 

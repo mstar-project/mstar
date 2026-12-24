@@ -228,7 +228,7 @@ class _Attention(nn.Module):
 
 class Eagle3Drafter(nn.Module):
     """``propose`` the drafts of a verify step from the seed, and keep the layer's entries and the next seed of a
-    step's rows from the target's taps (`prompted`, `verified`), the drafter protocol of `DeclaredTokenDecoder`.
+    step's rows from the target's taps (`prompted`, `verified`), the drafter protocol of `SampledTokenDecoder`.
     Parameter names are the checkpoint's, less its layer's ``layers.0.``."""
 
     def __init__(

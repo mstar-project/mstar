@@ -25,6 +25,7 @@ MODEL_REGISTRY: dict[str, tuple[str, str]] = {
     "glm52": ("mstar.model.glm52.glm52_model", "Glm52Model"),
     "glm5_next": ("mstar.model.glm5_next.glm5_next_model", "Glm5NextModel"),
     "higgs_audio": ("mstar.model.higgs_audio.higgs_audio_model", "HiggsAudioModel"),
+    "inkling2_mini": ("mstar.model.inkling2.inkling2_model", "Inkling2Model"),
     "minicpm_o": ("mstar.model.minicpm_o.minicpm_o_model", "MiniCPMOModel"),
     "phi4mm": ("mstar.model.phi4mm.phi4mm_model", "Phi4MMModel"),
     "nemotron_duplex": ("mstar.model.nemotron_duplex.nemotron_duplex_model", "NemotronDuplexModel"),
@@ -50,6 +51,7 @@ MODEL_REGISTRY: dict[str, tuple[str, str]] = {
     "qwen3_tts_voicedesign": ("mstar.model.qwen3_tts.qwen3_tts_model", "Qwen3TTSModel"),
     "qwen3_tts_base": ("mstar.model.qwen3_tts.qwen3_tts_model", "Qwen3TTSModel"),
     "ripple_65b": ("mstar.model.ripple.ripple_model", "RippleModel"),
+    "tlp": ("mstar.model.tlp.tlp_model", "TLPModel"),
     "vjepa2": ("mstar.model.vjepa2.vjepa2_model", "VJepa2Model"),
     "voxcpm2": ("mstar.model.voxcpm2.voxcpm2_model", "VoxCPM2Model"),
     "vjepa2_ac": ("mstar.model.vjepa2.vjepa2_model", "VJepa2ACModel"),
@@ -137,6 +139,9 @@ HF_MODELS: dict[str, dict] = {
     # (The v2 checkpoints are TTS/generation models, not ASR.)
     "higgs_audio": {"model_path_hf": "bosonai/higgs-audio-v3-stt"},
     "phi4mm": {"model_path_hf": "microsoft/Phi-4-multimodal-instruct"},
+    # Inkling 2 Mini: looped MoE (24 stored layers, the middle 12 run three times), 26.4B total and
+    # 3.4B active; NVFP4/MXFP8 experts, served in bf16 (text only for now).
+    "inkling2_mini": {"model_path_hf": "thinkingmachines/Inkling-2-Mini"},
     # NVIDIA NemotronLabs VoiceChat-11B: full-duplex S2S -- Fast-Conformer STT
     # encoder + Nemotron-H hybrid Mamba-2/attn/MLP backbone (9B) + EarTTS
     # (Gemma3 talker + RVQ codec). Single composite ``model.safetensors``.
@@ -181,6 +186,8 @@ HF_MODELS: dict[str, dict] = {
     "qwen3_tts_1p7b": {"model_path_hf": "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice"},
     "qwen3_tts_voicedesign": {"model_path_hf": "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign"},
     "qwen3_tts_base": {"model_path_hf": "Qwen/Qwen3-TTS-12Hz-1.7B-Base"},
+    # NVIDIA Kumo-Labs TLP: multimodal LLM treating tables as a native modality (KumoTabular + Nemotron 3 Nano 4B).
+    "tlp": {"model_path_hf": "nvidia/Kumo-Labs-Tabular-Language-Predictor"},
     # V-JEPA 2 standard (encoder + masked predictor).  Default is ViT-L @ 256
     # (~300M); the same class loads vitl/h/g at 256 or 384 by reading
     # config.json.

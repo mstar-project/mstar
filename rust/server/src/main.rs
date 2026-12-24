@@ -681,8 +681,8 @@ fn resolve_message(st: &AppState, surface: Surface) -> Result<&'static dyn OpenA
         format!("Model '{}' has no OpenAI-compatible adapter; use POST /generate", st.model_name)
     } else {
         format!(
-            "Model '{}' has an OpenAI adapter ({}) the Rust frontend does not serve; \
-             use POST /generate, or serve with --python-frontend",
+            "Model '{}' has an OpenAI adapter ({}) mstar-server does not serve; \
+             use POST /generate",
             st.model_name, st.python_adapter
         )
     };
@@ -829,7 +829,7 @@ struct ChatSubmission {
     /// The model the reply names: the LoRA adapter that serves it, as vLLM's does.
     model: String,
     parser: Option<Box<dyn reply::OutputParser>>,
-    stops: Vec<String>,
+    stops: reply::Stops,
 }
 
 /// `req` translated by `adapter`; a refusal is the 400's text, with any
@@ -850,7 +850,11 @@ async fn chat_submission(
     let mut args = translated.map_err(|e| scrub_paths(&e))?;
     let read = adapter
         .output_parser(&req)
-        .and_then(|parser| Ok((parser, adapter.stop_strings(&req)?)))
+        .and_then(|parser| {
+            let strings = adapter.stop_strings(&req)?;
+            let include = req.include_stop_str_in_output.unwrap_or(false);
+            Ok((parser, reply::Stops { strings, include }))
+        })
         .map_err(|e| scrub_paths(&e))
         .and_then(|(parser, stops)| {
             // resolved before it is submitted: the response names the adapter that serves it
@@ -2420,7 +2424,7 @@ mod tests {
             };
             let st = state(None);
             let format = reply::chat::ChatReply::new("r".into(), st.model_name.clone(), false);
-            let resp = reply::serve(&st, args, "r", true, None, Vec::new(), format).await;
+            let resp = reply::serve(&st, args, "r", true, None, reply::Stops::default(), format).await;
             let (status, _, data) = body(resp).await;
             assert_eq!(status, StatusCode::OK);
             let text = String::from_utf8(data).unwrap();
@@ -2747,7 +2751,7 @@ mod tests {
         use reply::WireFormat;
         let base: serving::OutStream = Box::pin(futures::stream::iter(items));
         let batches: Vec<Vec<reply::Event>> = futures::executor::block_on(
-            reply::events(base, serving::Outcome::default(), None, Vec::new()).collect(),
+            reply::events(base, serving::Outcome::default(), None, reply::Stops::default()).collect(),
         );
         let mut format = reply::chat::ChatReply::new("r".to_string(), "m".to_string(), include_usage);
         let mut out: Vec<String> = batches.iter().flat_map(|b| format.stream(b)).map(|e| e.data).collect();
@@ -3024,7 +3028,8 @@ mod tests {
     }
 
     /// A chat body's text is looked through for an integer past 64 bits only
-    /// for an adapter that reads it, which of the registered ones is GLM's.
+    /// for an adapter that reads it, which of the registered ones are GLM's
+    /// and Inkling's.
     #[tokio::test]
     async fn a_chat_body_is_scanned_for_a_wide_integer_only_for_an_adapter_that_reads_it() {
         const BODY: &str = r#"{"messages": [{"role": "user", "content": "hi"}], "tools": [{"n": 18446744073709551616}]}"#;
@@ -3032,7 +3037,8 @@ mod tests {
         assert_eq!(found, None, "no adapter");
         for (name, adapter) in adapters::ADAPTERS {
             let found = chat_body(chat_request(BODY), &state(None), Some(*adapter)).await.unwrap().wide_integer;
-            let want = (*name == "GlmChatAdapter").then(|| "18446744073709551616".to_string());
+            let want = matches!(*name, "GlmChatAdapter" | "InklingChatAdapter")
+                .then(|| "18446744073709551616".to_string());
             assert_eq!(found, want, "{name}");
         }
     }

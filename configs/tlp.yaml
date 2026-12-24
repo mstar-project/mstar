@@ -1,0 +1,14 @@
+model: "tlp"
+max_seq_len: 65536
+node_groups:
+  - node_names: [LLM, tabular_encoder]
+    ranks: [0]
+resources:
+  kv_cache:
+    # 4 attention layers (8 KV heads x 128 head_dim x K,V x bf16 = 256 KiB/page at page_size=16; 8 GiB total).
+    page_size: 16
+    max_num_pages: 32768
+  mamba_state:
+    # 21 Mamba-2 layers (~80 MiB/slot in fp32 SSM + bf16 conv).
+    max_slots: 192
+    prefix_slots: 64
