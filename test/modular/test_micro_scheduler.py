@@ -663,6 +663,8 @@ def test_a_held_or_removed_backlog_row_waits_without_a_readiness_check(park):
     engine = _Engine(max_bs=8)
     sched = _scheduler(engine)
     if park == "held":
+        # a garbage collection can outlast the 50 ms hold
+        sched.admission.HOLD_BACKOFF_SECONDS = 60.0
         sched.admission.hold(["r0"])
     else:
         sched.lifecycle.pending_removes["r0"] = -1
