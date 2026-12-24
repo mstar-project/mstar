@@ -366,8 +366,8 @@ class MultimodalDecoderModel(Model):
 
     def kv_labels(self) -> dict[str, dict[str, KVLabel]]:
         # A text prompt's one `ids` span is keyed for the prefix cache, and its replies extend the
-        # keys. Nothing of a media prompt is, since its one step carries tensor inputs, which the
-        # prefix cache never cuts.
+        # keys. Nothing of a media prompt is, since its steps carry tensor inputs, which the prefix
+        # cache never cuts.
         if not self.TEXT_PROMPTS:
             return {KV_CACHE: {"main": KVLabel(growth=(("decode", "decode_loop"),))}}
         return {KV_CACHE: {"main": KVLabel(

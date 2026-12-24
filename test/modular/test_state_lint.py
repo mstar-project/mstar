@@ -117,7 +117,8 @@ ALLOWED_IN_FUNCTION = {
     ("mstar/model/wan22/components/dit.py", "_token_runs", "disable"):
         "the timestep runs of a rank's share of the tokens, read off the shard's range outside the DiT's guards",
     ("mstar/model/bagel/components/vit_encoder.py", "BagelViTAttention.attend", "disable"):
-        "the ViT's eager varlen attention, flash-attn or a masked SDPA, which keeps no state",
+        "eager flash-attn, the platform varlen op or SDPA. The engine's ragged package keeps the plans "
+        "and the model holds no state",
     ("mstar/model/bagel/submodules.py", "ViTEncoderSubmodule._replay_block_loop", "disable"):
         "the ViT region's replay, which runs its captured graph; no state call sits behind it",
     ("mstar/model/minicpm_o/submodules.py", "AudioEncoderSubmodule._replay_block_loop", "disable"):
