@@ -77,10 +77,11 @@ def _issue_tile(desc, bar, p16, pg, row, NB: gl.constexpr, CB: gl.constexpr, BN:
     chunks' pages, each chunk as the [BN, 128] tile the MMA reads."""
     PPB: gl.constexpr = CB * (BN // 16)  # pages per copy
     mbarrier.expect(bar, NB * desc.block_type.nbytes)
+    # a tile's first page is a multiple of PPB (`schedule.place`), so the ring is viewed in whole copies
+    copies = p16._reinterpret(gl.bfloat16, [NPAGES // PPB, CB, 2, BN, 64], desc.layout)
     for j in gl.static_range(NB):
         tma.async_copy_global_to_shared(desc, [c0 + CB * j, 0, row, 0], bar,
-                                        p16.index((pg + PPB * j) % NPAGES)._reinterpret(gl.bfloat16, [CB, 2, BN, 64],
-                                                                                        desc.layout))
+                                        copies.index((pg + PPB * j) % NPAGES // PPB))
 
 
 @gluon.jit
