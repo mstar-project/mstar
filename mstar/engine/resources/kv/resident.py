@@ -63,27 +63,19 @@ def _write_slots(
 def _gather_rows_kernel(
     slots_ptr, kv_len_ptr, store_ptr, table_ptr, lens_ptr, cu_ptr,
     STRIDE: tl.constexpr, COL: tl.constexpr, COLS: tl.constexpr, RING: tl.constexpr, WIDTH: tl.constexpr,
-    PAGE: tl.constexpr, SPAN: tl.constexpr, WINDOW: tl.constexpr, BLOCK: tl.constexpr, PAD: tl.constexpr,
-    SINK: tl.constexpr,
+    PAGE: tl.constexpr, SPAN: tl.constexpr, WINDOW: tl.constexpr, PAD: tl.constexpr, SINK: tl.constexpr,
 ):
     i = tl.program_id(0)
-    if BLOCK:
-        r = i // SPAN
-    else:
-        r = i
-    slot = tl.load(slots_ptr + r)
-    end = tl.load(kv_len_ptr + r) + SPAN
+    slot = tl.load(slots_ptr + i)
+    stored = tl.load(kv_len_ptr + i)
+    end = stored + SPAN
     first = 0
     if WINDOW > 0:
-        if BLOCK:
-            first = tl.maximum(end - WINDOW, 0) // PAGE
-        else:
-            first = tl.maximum(end - SPAN - WINDOW + 1, 0) // PAGE
+        first = tl.maximum(stored - WINDOW + 1, 0) // PAGE
     tl.store(lens_ptr + i, (end - first * PAGE).to(tl.int32))
-    if not BLOCK:
-        tl.store(cu_ptr + i + 1, ((i + 1) * SPAN).to(tl.int32))
-        if i == 0:
-            tl.store(cu_ptr, 0)
+    tl.store(cu_ptr + i + 1, ((i + 1) * SPAN).to(tl.int32))
+    if i == 0:
+        tl.store(cu_ptr, 0)
     pages = (end + PAGE - 1) // PAGE - first
     for start in tl.range(0, pages + PAD, 64):
         j = start + tl.arange(0, 64)
@@ -100,39 +92,26 @@ def _gather_rows_kernel(
 
 def gather_rows(
     store: torch.Tensor, slots: torch.Tensor, kv_len: torch.Tensor, table: ResidentTable, ring: int, page_size: int,
-    span: int, window: int, block: bool, out_table: torch.Tensor, out_lens: torch.Tensor,
-    out_cu: torch.Tensor | None = None, pad: int = 0,
+    span: int, window: int, out_table: torch.Tensor, out_lens: torch.Tensor, out_cu: torch.Tensor, pad: int = 0,
 ) -> None:
     """An attention's rows of a resident step appending ``span`` entries a row, off the device's lengths and a group's
     ``table`` (logical page ``p`` of a row at column ``p``, or with ``ring`` at ``p % ring``): each row's pages from the
     one holding the first key it sees, ``window`` keys back (0: every key) from its first query, its key count with its
-    entries from that page on, and in ``out_cu``, ``rows + 1`` long, its queries' offsets. Under ``block``, a block
-    whose queries see the same keys, each query is a row of its own, its window counted back from its row's end, and
-    there are no offsets to write (no ``out_cu``). ``pad`` columns past a row's pages hold ``SINK_PAGE``, for a kernel
-    whose last key block reads past them; later columns keep what they held, which no kernel reads. One program a
-    row, as one launch: torch's index ops take a dozen."""
+    entries from that page on, and in ``out_cu``, ``rows + 1`` long, its queries' offsets. ``pad`` columns past a
+    row's pages hold ``SINK_PAGE``, for a kernel whose last key block reads past them; later columns keep what they
+    held, which no kernel reads. One program a row, as one launch: torch's index ops take a dozen."""
     rows, width = out_table.shape
-    if block != (out_cu is None) or (out_cu is not None and out_cu.shape[0] != rows + 1):
-        raise ValueError(f"gather_rows: {rows} rows of a step's rows take {rows + 1} query offsets (out_cu), and rows "
-                         f"of one query each (block) none; got {None if out_cu is None else out_cu.shape[0]} "
-                         f"with block={block}")
     if store.is_cuda:
         _gather_rows_kernel[(rows,)](
-            slots, kv_len, store, out_table, out_lens, out_lens if block else out_cu,
+            slots, kv_len, store, out_table, out_lens, out_cu,
             STRIDE=table.stride, COL=table.col, COLS=table.width, RING=ring, WIDTH=width, PAGE=page_size, SPAN=span,
-            WINDOW=window, BLOCK=block, PAD=pad, SINK=SINK_PAGE, num_warps=1,
+            WINDOW=window, PAD=pad, SINK=SINK_PAGE, num_warps=1,
         )
         return
-    r = torch.arange(rows, device=store.device)
-    if block:
-        r = torch.div(r, span, rounding_mode="floor")
-    end = kv_len[r] + span
-    first = torch.zeros_like(end)
-    if window:
-        first = torch.clamp(end - window if block else end - span - window + 1, min=0) // page_size
+    end = kv_len[:rows] + span
+    first = torch.clamp(kv_len[:rows] - window + 1, min=0) // page_size if window else torch.zeros_like(end)
     out_lens.copy_(end - first * page_size)
-    if not block:
-        out_cu.copy_(torch.arange(rows + 1, device=store.device) * span)
+    out_cu.copy_(torch.arange(rows + 1, device=store.device) * span)
     j = torch.arange(width, device=store.device)
     col = first[:, None] + j
     pages = (end[:, None] + page_size - 1) // page_size - first[:, None]
@@ -141,7 +120,7 @@ def gather_rows(
         col = col % ring
     else:
         keep &= col < table.width
-    cells = slots[r, None] * table.stride + table.col + torch.where(keep, col, 0)
+    cells = slots[:rows, None] * table.stride + table.col + torch.where(keep, col, 0)
     sink = (j >= pages) & (j < pages + pad)
     out_table.copy_(torch.where(keep, store[cells], torch.where(sink, SINK_PAGE, out_table.long())))
 

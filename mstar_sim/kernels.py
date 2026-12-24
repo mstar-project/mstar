@@ -173,30 +173,23 @@ def _gather_block_rows(slots_ptr, kv_len_ptr, store_ptr, table_ptr, lens_ptr, ST
 
 def _gather_rows(
     slots_ptr, kv_len_ptr, store_ptr, table_ptr, lens_ptr, cu_ptr,
-    STRIDE, COL, COLS, RING, WIDTH, PAGE, SPAN, WINDOW, BLOCK, PAD, SINK, **_,
+    STRIDE, COL, COLS, RING, WIDTH, PAGE, SPAN, WINDOW, PAD, SINK, **_,
 ):
     if store_ptr._data.device.type == "meta":  # no lengths to read: an unknown length costs the row's longest
         warnings.warn("mstar_sim: the resident table is too big to keep: decode attention is priced at max_seq_len",
                       stacklevel=2)
         lens_ptr.fill_(torch.iinfo(lens_ptr.dtype).max)
     else:
-        rows = lens_ptr.numel()
-        r = torch.arange(rows, device=kv_len_ptr.device)
-        if BLOCK:
-            r = torch.div(r, SPAN, rounding_mode="floor")
-        end = kv_len_ptr[r] + SPAN
-        first = torch.zeros_like(end)
-        if WINDOW > 0:
-            first = torch.clamp(end - WINDOW if BLOCK else end - SPAN - WINDOW + 1, min=0) // PAGE
-        lens_ptr.copy_(end - first * PAGE)
-    if not BLOCK:
-        cu_ptr.copy_(torch.arange(cu_ptr.numel(), device=cu_ptr.device, dtype=cu_ptr.dtype) * SPAN)
+        stored = kv_len_ptr[:lens_ptr.numel()]
+        first = torch.clamp(stored - WINDOW + 1, min=0) // PAGE if WINDOW else torch.zeros_like(stored)
+        lens_ptr.copy_(stored + SPAN - first * PAGE)
+    cu_ptr.copy_(torch.arange(cu_ptr.numel(), device=cu_ptr.device, dtype=cu_ptr.dtype) * SPAN)
 
 
 # Triton kernels by name, for what they write on values the emulator keeps (a launch computes
 # nothing else: :mod:`mstar_sim.triton_launch`). Resident planning's integer bookkeeping, as
-# resident planning does it off a GPU; the block-rows gather writes only its lengths (and query
-# offsets when not block), as nothing reads its page table here. Named parameters match the
+# resident planning does it off a GPU; the row gathers write only their lengths and query
+# offsets, as nothing reads their page tables here. Named parameters match the
 # Triton functions (audits/ checks them); **_ accepts launch options such as num_warps.
 KEPT_WRITES = {
     "_scatter_cells_kernel": _scatter_cells,

@@ -10,7 +10,7 @@ A read passes its bias sheared as tml-fa4 reads it (`rel_bias_reference.bias_col
 model writes from the rows the read attends (`read_rows`), as vLLM's attention prologue does.
 
 The kernels run where vLLM runs them. On SM100 and SM103 prompt and mixed steps run tml-fa4
-(`AttentionConfig.prefill_backend`): the FlashAttention-4 fork that vLLM prefills Inkling 2
+(`resolve_prefill_backend`): the FlashAttention-4 fork that vLLM prefills Inkling 2
 with, which adds the sheared bias on the key tiles at the diagonal. Upstream FlashAttention-4
 has no bias input: through its generic ``score_mod``, which runs on every score in the softmax
 warps, it is about 3 times as slow as tml-fa4. tml-fa4 returns the log-sum-exp, from which the
@@ -61,7 +61,6 @@ from mstar.engine.resources.attn.base import AttentionManager, EagerSlotKey, vll
 from mstar.engine.resources.attn.config import (
     REL_BIAS_KEY_BLOCK,
     AttentionStep,
-    PrefillBackend,
     refuse_context_only,
 )
 from mstar.engine.resources.attn.rel_bias_vllm import (
@@ -75,7 +74,7 @@ from mstar.engine.resources.attn.rel_bias_vllm import (
 from mstar.engine.resources.attn.rel_bias_vllm_sm90 import MODE_OUT_LSE, rel_attention
 from mstar.engine.resources.base import CGSlotKey
 from mstar.engine.resources.kv.cache import kv_planes
-from mstar.engine.resources.kv.config import PagedKVConfig
+from mstar.engine.resources.kv.config import KVLayout, PagedKVConfig
 from mstar.engine.resources.kv.plan import KVPlanOutputs, PagedIndptrs
 from mstar.engine.resources.kv.resident import gather_rows
 from mstar.engine.resources.step import SlotLease, StepContext
@@ -167,23 +166,16 @@ def triton_refusal(
 
 
 def resolve_prefill_backend(
-    backend: PrefillBackend, key: str, device: torch.device, head_dim: int, dtype: torch.dtype,
-    position_bias: int | None, window: int | None, group: int,
+    key: str, device: torch.device, head_dim: int, dtype: torch.dtype, position_bias: int | None,
+    window: int | None, group: int,
 ):
     """tml-fa4's forward if attention ``key``'s prompt steps run on it, else None for vLLM's Triton kernel, logged
-    once; an attention neither can run is refused. AUTO is tml-fa4 wherever it can run the attention, and on SM100
-    and SM103 refuses to start without it rather than prefill on the Triton kernel, which vLLM runs elsewhere.
-    ``group``: the query heads per KV head."""
-    triton = triton_refusal(device, head_dim, dtype, position_bias, group)
-    if backend is PrefillBackend.TRITON:
-        if triton is not None:
-            raise ValueError(f"attention {key!r}: prefill_backend triton, but {triton}")
-        logger.info("attention %r: prompt steps run on vLLM's Triton kernel (prefill_backend triton)", key)
-        return None
+    once; an attention neither can run is refused. It is tml-fa4 wherever that can run the attention, and SM100 and
+    SM103 refuse to start without it rather than prefill on the Triton kernel, which vLLM runs elsewhere. ``group``:
+    the query heads per KV head."""
     refusal = fa4_refusal(device, head_dim, dtype, position_bias, window)
     if refusal is not None:
-        if backend is PrefillBackend.FA4:
-            raise ValueError(f"attention {key!r}: prefill_backend fa4, but {refusal}: name auto or triton")
+        triton = triton_refusal(device, head_dim, dtype, position_bias, group)
         if triton is not None:
             raise ValueError(f"attention {key!r}: no kernel of the rel_bias backend runs its prompt steps: {refusal}, "
                              f"and {triton}")
@@ -193,8 +185,7 @@ def resolve_prefill_backend(
     if missing is not None:
         raise RuntimeError(
             f"attention {key!r}: prompt steps on this GPU run on tml-fa4, and {missing}. Install it with\n"
-            f"  {FA4_INSTALL}\nor set prefill_backend: triton on the attention's resources block, the kernel vLLM "
-            "prefills with on other GPUs"
+            f"  {FA4_INSTALL}"
         )
     logger.info("attention %r: prompt steps run on tml-fa4", key)
     return fwd
@@ -245,7 +236,6 @@ class TritonBlockWrapper:
         stager: PinnedStager,
     ):
         self.span, self._page, self._window = span, page, window
-        self._layout = kv.layout
         self._shape = (batch_size * span, kv.num_qo_heads, kv.head_dim)
         self._splits = plan_decode_attention(bool(window), batch_size, span, kv.num_qo_heads,
                                              kv.num_kv_heads, window, device)
@@ -274,7 +264,7 @@ class TritonBlockWrapper:
         """Fill the same rows in a resident step's graph, off this group's table."""
         plan = self._plan
         gather_rows(store, slots, kv_len, group.table, group.ring, self._page, self.span, self._first_window,
-                    False, plan.block_table, plan.seqused_k, plan.cu_seqlens_q, pad=self._pad_cols - 1)
+                    plan.block_table, plan.seqused_k, plan.cu_seqlens_q, pad=self._pad_cols - 1)
 
     def run(self, q: torch.Tensor, kv_cache_layer: torch.Tensor) -> torch.Tensor:
         if q.shape != self._shape:
@@ -284,8 +274,10 @@ class TritonBlockWrapper:
         if q.stride(-1) != 1 or (use_sm100_kernels(q.device) and q.stride(1) != q.shape[2]):
             q = q.contiguous()
         out = q.new_empty(q.shape)
+        # interleaved pages come as their pair of views (`FlashInferManager.run`)
+        k, v = kv_cache_layer if isinstance(kv_cache_layer, tuple) else kv_planes(kv_cache_layer, KVLayout.NHD)
         block_decode_attention(
-            q.to(kv_cache_layer.dtype), *kv_planes(kv_cache_layer, self._layout), out,
+            q.to(k.dtype), k, v, out,
             block_table=plan.block_table, cache_seqlens=plan.seqused_k, cu_seqlens_q=plan.cu_seqlens_q,
             block=self.span, window=self._window, num_splits=self._splits,
         )
@@ -464,7 +456,7 @@ class RelBiasAttentionManager(AttentionManager):
         # the views the capture's own plan staged (`stage_plan`), which its forward reads
         staged = staged_views(image, bs, self._row_width(step.bucket.num_tokens), 1, 1, bs * span)
         gather_rows(step.store, step.slots, step.buffers.kv_len[pool], group.table, group.ring, group.page_size, span,
-                    self._window, False, staged.block_table, staged.seqused_k, staged.cu_seqlens_q,
+                    self._window, staged.block_table, staged.seqused_k, staged.cu_seqlens_q,
                     pad=self._pad_cols)
         step.reads_tables = True
 

@@ -774,12 +774,11 @@ def test_the_write_slots_kernel_matches_the_torch_ops_on_a_ring(ring):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="the kernel runs on CUDA")
 @pytest.mark.parametrize("pad", [0, 2])
-@pytest.mark.parametrize("block", [False, True])
 @pytest.mark.parametrize(("ring", "window"), [(0, 0), (0, 9), (5, 9)])
-def test_the_row_gather_kernel_matches_the_torch_ops(ring, window, block, pad):
-    """An attention's rows of a resident step (`kv.resident.gather_rows`), a step's rows or a block's queries, off a
-    block table, a windowed one, and a window group's ring: the kernel a capture records gives what the CPU's ops
-    do. ``pad`` columns past each row's pages hold the sink page, the rest what they held."""
+def test_the_row_gather_kernel_matches_the_torch_ops(ring, window, pad):
+    """An attention's rows of a resident step (`kv.resident.gather_rows`), off a block table, a windowed one, and a
+    window group's ring: the kernel a capture records gives what the CPU's ops do. ``pad`` columns past each row's pages
+    hold the sink page, the rest what they held."""
     from mstar.engine.resources.kv.plan import SINK_PAGE
     from mstar.engine.resources.kv.resident import gather_rows
     from mstar.engine.resources.resident import ResidentTable
@@ -791,12 +790,11 @@ def test_the_row_gather_kernel_matches_the_torch_ops(ring, window, block, pad):
         kv_len = torch.tensor([3, 30, 17, 0], device=device)
         table = ResidentTable(ring or 12)
         table.col, table.stride = 6, 24
-        rows = 4 * (4 if block else 1)
-        cu = None if block else torch.full((rows + 1,), -1, dtype=torch.int32, device=device)
-        lens = torch.full((rows,), -1, dtype=torch.int32, device=device)
-        out = torch.full((rows, 7), -1, dtype=torch.int32, device=device)
-        gather_rows(store, slots, kv_len, table, ring, 4, 4, window, block, out, lens, cu, pad=pad)
-        return [t.tolist() for t in (out, lens, cu) if t is not None]
+        cu = torch.full((5,), -1, dtype=torch.int32, device=device)
+        lens = torch.full((4,), -1, dtype=torch.int32, device=device)
+        out = torch.full((4, 7), -1, dtype=torch.int32, device=device)
+        gather_rows(store, slots, kv_len, table, ring, 4, 4, window, out, lens, cu, pad=pad)
+        return [t.tolist() for t in (out, lens, cu)]
 
     got = run(torch.device("cuda"), pad)
     assert got == run(CPU, pad)
@@ -805,21 +803,6 @@ def test_the_row_gather_kernel_matches_the_torch_ops(ring, window, block, pad):
         held = sum(v != -1 for v in row)
         row[held:held + pad] = [SINK_PAGE] * len(row[held:held + pad])
     assert got[0] == want
-
-
-@pytest.mark.parametrize(("block", "cu_rows"), [(False, None), (False, 4), (True, 5)])
-def test_the_row_gather_refuses_offsets_that_dont_match_its_rows(block, cu_rows):
-    """A step's rows take ``rows + 1`` query offsets and a block's queries none: on CUDA a missing buffer was the
-    lengths', one past whose end the kernel wrote."""
-    from mstar.engine.resources.kv.resident import gather_rows
-    from mstar.engine.resources.resident import ResidentTable
-
-    table = ResidentTable(12)
-    table.col, table.stride = 0, 12
-    cu = None if cu_rows is None else torch.zeros(cu_rows, dtype=torch.int32)
-    with pytest.raises(ValueError, match="query offsets"):
-        gather_rows(torch.zeros(24, dtype=torch.long), torch.tensor([1] * 4), torch.zeros(4, dtype=torch.long), table,
-                    0, 4, 1, 0, block, torch.zeros(4, 3, dtype=torch.int32), torch.zeros(4, dtype=torch.int32), cu)
 
 
 def test_the_host_lengths_of_a_graph_indexed_step_match_the_host_plan():
@@ -1940,7 +1923,7 @@ def _fmha_manager(pool: str, wrapper):
     from mstar.engine.resources.attn.flashinfer import FlashInferManager
 
     manager = FlashInferManager.__new__(FlashInferManager)
-    manager._kv_cache_name, manager._hide_last, manager._block_fmha = pool, 0, None
+    manager._kv_cache_name, manager._hide_last, manager._block_launch = pool, 0, False
     manager._cg_plan_states = {CGSlotKey(bucket=BucketKey(WALK, 2, 2), slot=0, label="main"): wrapper}
     return manager
 
@@ -2221,7 +2204,7 @@ def test_flashinfer_refuses_a_sliding_window():
 
     manager = FlashInferManager.__new__(FlashInferManager)
     manager._window_left, manager._hide_last, manager._verify_span, manager._verify_fa3 = 5, 0, 1, False
-    manager._block_fmha, manager._group_idx = None, 0
+    manager._block_launch, manager._group_idx = False, 0
     assert "sliding window" in manager.resident_refusal()
     manager._window_left = -1
     assert manager.resident_refusal() is None

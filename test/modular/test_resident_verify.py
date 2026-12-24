@@ -274,7 +274,7 @@ class _Node:
             lens = torch.full((bs,), -1, dtype=torch.int32)
             rows = torch.full((bs, table.ring or table.table.width), -1, dtype=torch.int32)
             gather_rows(self.planner.store, captured.slots, captured.buffers.kv_len["kv"], table.table, table.ring,
-                        table.page_size, SPAN, window, False, rows, lens, cu)
+                        table.page_size, SPAN, window, rows, lens, cu)
             assert cu.tolist() == [i * SPAN for i in range(bs + 1)]
             page = table.page_size
             for i, rid in enumerate(rids):
@@ -447,7 +447,7 @@ def test_flashinfer_runs_a_resident_verify_step_only_on_fa3():
     from mstar.engine.resources.attn.flashinfer import FlashInferManager
 
     manager = FlashInferManager.__new__(FlashInferManager)
-    manager._window_left, manager._verify_span, manager._block_fmha, manager._group_idx = -1, SPAN, None, 0
+    manager._window_left, manager._verify_span, manager._block_launch, manager._group_idx = -1, SPAN, False, 0
     for hide_last, fa3, refused in ((0, False, "verify steps of 4"), (1, False, "verify steps of 4"),
                                     (0, True, None), (1, True, None)):
         manager._hide_last, manager._verify_fa3 = hide_last, fa3

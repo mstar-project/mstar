@@ -22,7 +22,6 @@ from mstar.engine.resources import StepContext
 from mstar.engine.resources.attn.base import AttentionManager
 from mstar.engine.resources.attn.config import AttentionConfig, AttentionSpec, AttentionStep
 from mstar.engine.resources.attn.rel_bias import TritonBlockWrapper
-from mstar.engine.resources.attn.wrappers import FmhaBlockWrapper
 from mstar.engine.resources.base import EngineResourceInfo
 from mstar.engine.resources.kv.config import KVLayout, KVSpec, PagedKVConfig
 from mstar.engine.resources.kv.plan import SINK_PAGE, KVPlanOutput, KVPlanOutputs, SequenceView, build_paged_indptrs
@@ -80,30 +79,25 @@ def _draft_pool(backend="auto"):
     return kv, reads
 
 
-@pytest.mark.parametrize("capability,pages,backend,kernel", [
-    ((9, 0), torch.bfloat16, "auto", TritonBlockWrapper),
-    ((10, 0), torch.bfloat16, "auto", TritonBlockWrapper),
-    ((10, 3), torch.bfloat16, "auto", TritonBlockWrapper),
-    ((10, 3), torch.float16, "auto", FmhaBlockWrapper),
-    ((9, 0), torch.float16, "auto", None),
-    ((9, 0), torch.bfloat16, "flashinfer", None),
-    ((10, 3), torch.bfloat16, "flashinfer", FmhaBlockWrapper),
-], ids=["sm90", "sm100", "sm103", "sm103-fp16", "sm90-fp16", "sm90-flashinfer", "sm103-flashinfer"])
-def test_both_draft_groups_plan_verify_blocks_in_the_graph(monkeypatch, capability, pages, backend, kernel):
-    """Both reads take their pages off the tables where the block kernel runs. Only auto takes vLLM's bf16
-    launch. A deployment naming FlashInfer can still run FlashInfer's trtllm-gen."""
+@pytest.mark.parametrize("capability,pages,backend,launch", [
+    ((9, 0), torch.bfloat16, "auto", True),
+    ((10, 0), torch.bfloat16, "auto", True),
+    ((10, 3), torch.bfloat16, "auto", True),
+    ((10, 3), torch.float16, "auto", False),
+    ((9, 0), torch.bfloat16, "flashinfer", False),
+    ((10, 3), torch.bfloat16, "flashinfer", False),
+], ids=["sm90", "sm100", "sm103", "sm103-fp16", "sm90-flashinfer", "sm103-flashinfer"])
+def test_both_draft_groups_plan_verify_blocks_in_the_graph(monkeypatch, capability, pages, backend, launch):
+    """Both reads take their pages off the tables where vLLM's bf16 launch runs, which only auto takes."""
     monkeypatch.setattr(CpuPlatform, "cuda_capability", lambda self, device=None: capability)
     kv, reads = _draft_pool(backend)
     info = EngineResourceInfo(device=torch.device("cuda"), compute_dtype=pages, dependencies={"kv": kv})
     for spec in reads:
         manager = AttentionManager.build(spec, info)
-        assert manager._block_fmha is kernel
-        interleaved = capability[0] == 10 and kernel is TritonBlockWrapper
-        assert kv.config.layout is (KVLayout.INTERLEAVED if interleaved else KVLayout.NHD)
-        if kernel is None:
-            assert "FlashInfer's host plan" in manager.resident_refusal()
-        else:
-            assert manager.resident_refusal() is None
+        assert manager._block_launch is launch
+        assert kv.config.layout is (KVLayout.INTERLEAVED if launch and capability[0] == 10 else KVLayout.NHD)
+        refusal = manager.resident_refusal()
+        assert refusal is None if launch else "FlashInfer's host plan" in refusal
 
 
 def test_a_draft_pool_only_interleaves_if_every_group_can_run_the_block_kernel(monkeypatch):
@@ -113,12 +107,12 @@ def test_a_draft_pool_only_interleaves_if_every_group_can_run_the_block_kernel(m
     # A window reader requesting FlashInfer pins both groups to NHD.
     reads[1].apply_yaml_overrides(verify_backend="flashinfer")
     resolve_spec_dependencies([kv, *reads])
-    assert AttentionManager.build(reads[0], info)._block_fmha is FmhaBlockWrapper
+    assert not AttentionManager.build(reads[0], info)._block_launch
     # At three queries per KV head a 22-token block no longer fits the kernel's 64 rows.
     reads[1].apply_yaml_overrides(verify_backend="auto")
     reads[1].config.verify_span = 22
     resolve_spec_dependencies([kv, *reads])
-    assert AttentionManager.build(reads[0], info)._block_fmha is FmhaBlockWrapper
+    assert not AttentionManager.build(reads[0], info)._block_launch
     reads[1].config.verify_span = 8
     # The page groups would hold 96 / 48 keys. Neither fits a 128-key tile.
     kv.config.page_size = 96
@@ -143,7 +137,7 @@ def test_an_fp8_draft_pool_keeps_nhd_pages_on_blackwell(monkeypatch):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="the draft block kernels run on NVIDIA GPUs")
 @pytest.mark.parametrize("window,page", [(None, 64), (200, 64), (None, 128), (1032, 64)])
 def test_a_captured_draft_block_replays_off_the_resident_tables_as_dense_attention(monkeypatch, window, page):
-    """FlashInferManager's draft block on trtllm-gen or vLLM's Triton kernel. The host plan and two replays off
+    """FlashInferManager's draft block on vLLM's draft launch. The host plan and two replays off
     the group's table, a window group's a ring, against dense attention. Different accepted counts move the long
     row's window from mid-page across a page boundary. The padding row adds a block on the sink page."""
     from mstar.engine.resources.base import CGSlotKey
@@ -158,9 +152,9 @@ def test_a_captured_draft_block_replays_off_the_resident_tables_as_dense_attenti
     if window == 1032 or page == 128:
         kv, _ = _draft_pool()
         kv_cfg = kv.config
-        expected = TritonBlockWrapper
+    elif capability[0] == 10:
+        pytest.skip("on SM10x the launch takes interleaved pages")
     else:
-        expected = FmhaBlockWrapper if capability[0] == 10 else TritonBlockWrapper
         kv_cfg = PagedKVConfig(num_layers=2 if window else 1, num_kv_heads=kv_heads, head_dim=head_dim,
                                num_qo_heads=q_heads, max_seq_len=4096, max_num_pages=64, page_size=page)
         if window:
@@ -199,7 +193,7 @@ def test_a_captured_draft_block_replays_off_the_resident_tables_as_dense_attenti
                       slot_lease=SlotLease(slot=0, bucket=bucket), plan_results={"kv": results})
     manager.plan(AttentionStep(causal=False, verify=True, fixed_layout=True), ctx)
     wrapper = manager._cg_plan_states[CGSlotKey(bucket=bucket, slot=0, label="main")]
-    assert isinstance(wrapper, expected)
+    assert isinstance(wrapper, TritonBlockWrapper)
     manager.set_default_layer_idx(group.layers[0])
 
     # A sliding layer shares its page with the other sliding layers. The query is a view into a QKV projection.
@@ -235,12 +229,8 @@ def test_a_captured_draft_block_replays_off_the_resident_tables_as_dense_attenti
     # Gather over the host plan at the same lengths. Clear what the graph writes so a missed row shows up.
     offsets = manager.qo_indptr_buf()
     assert torch.equal(offsets.cpu(), out.cpu_indptrs.qo_indptr)
-    if isinstance(wrapper, TritonBlockWrapper):
-        blocks, lengths = wrapper._plan.block_table, wrapper._plan.seqused_k
-        offsets.fill_(-1)
-    else:
-        # trtllm-gen takes one row per query. Its query offsets by request are fixed at capture.
-        blocks, lengths = wrapper._table, wrapper._lens
+    blocks, lengths = wrapper._plan.block_table, wrapper._plan.seqused_k
+    offsets.fill_(-1)
     live = torch.arange(blocks.shape[1], device=dev) * page < lengths[:, None]
     host_pages, host_lengths = blocks[live], lengths.clone()
     blocks[live] = -1
