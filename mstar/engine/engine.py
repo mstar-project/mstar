@@ -1470,6 +1470,8 @@ class Engine:
         """
         if self._device is None or self._device.type != "cuda":
             return None
+        largest_pass = self._largest_pass(piecewise)
+
         def planned(size: Callable[[Any], dict]) -> tuple[dict[str, dict], int, CapturePlan]:
             """A plan over what ``size`` says each runner's buckets cost."""
             pools: dict[str, dict] = {}
@@ -1498,7 +1500,7 @@ class Engine:
                 reusable = max(capped - free, 0)
                 free = min(free, capped)
             free = max(free - sum(resource.deferred_bytes for resource in self._resources.values()), 0)
-            return pools, free, plan_captures(pools, free, reusable)
+            return pools, free, plan_captures(pools, free, reusable, floor=largest_pass)
 
         pools, free, plan = planned(lambda runner: runner.size_captures())
         # a walk's smaller buckets were sized by its largest, which is enough
@@ -1529,6 +1531,17 @@ class Engine:
                     plan.predicted[pool] / 2**20, plan.outside[pool] / 2**20,
                 )
         return plan
+
+    def _largest_pass(self, piecewise: dict[str, dict[str, PiecewiseAcceleratorGraphRunner]]) -> int:
+        """Bytes the largest step takes of those a region runs with no graph, as an encoder does on a large image.
+        0 without ``gpu_memory_fraction``, where the graphs may take everything that is free."""
+        if self._gpu_memory_fraction is None:
+            return 0
+        largest = 0
+        for node_name, runners in piecewise.items():
+            with fp32_precision_scope(self._submodules[node_name].fp32_precision):
+                largest = max([largest, *(runner.eager_peak() for runner in runners.values())])
+        return largest
 
     def _grow_pools(self, plan: CapturePlan | None) -> None:
         """Give the resources sized at boot what ``plan`` leaves beside the graphs and the largest eager step. Each

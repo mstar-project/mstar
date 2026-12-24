@@ -148,7 +148,7 @@ Each declaration in a model's `declare_state` becomes a resource. A deployment t
 <a id="auto-pools"></a>
 
 <Accordion title="Size a KV pool at boot">
-`max_num_pages: auto` gives a paged KV pool what is left of `gpu_memory_fraction` once the weights, the captured graphs and the largest step boot ran have their share. Pools that set it grow together, each to the pages of the same number of `max_seq_len` sequences. A pool opens with the pages of one, so set the pool's `max_seq_len` to the longest request the deployment serves.
+`max_num_pages: auto` gives a paged KV pool what is left of `gpu_memory_fraction` once the weights, the captured graphs and the largest step have their share. That is the largest step boot captures, or a Qwen vision encoder's largest pass if it takes more. Pools that set it grow together, each to the pages of the same number of `max_seq_len` sequences. A pool opens with the pages of one, so set the pool's `max_seq_len` to the longest request the deployment serves.
 
 Boot logs the pages each pool got and how many full-length sequences they hold. Where a full pool would stall requests, set `max_concurrent_requests` from that count.
 

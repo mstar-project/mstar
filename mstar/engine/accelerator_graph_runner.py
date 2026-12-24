@@ -574,7 +574,7 @@ class CapturePlan(NamedTuple):
 
 
 def plan_captures(
-    pools: Mapping[str, Mapping[Any, CaptureCost]], free: int, reusable: int | None = None,
+    pools: Mapping[str, Mapping[Any, CaptureCost]], free: int, reusable: int | None = None, floor: int = 0,
 ) -> CapturePlan:
     """The cheapest buckets across every pool on a device, added while the
     largest eager step still fits in ``free`` beside them.
@@ -586,9 +586,10 @@ def plan_captures(
     A bucket also adds its slots' executable memory, less the memory its
     graphs reuse from the walk's copies. A walk's copies pay for its planned
     graphs' executable memory once, across all its buckets. ``reusable`` bounds
-    the reuse summed over all buckets, None for no bound.
+    the reuse summed over all buckets, None for no bound. ``floor`` is what a
+    step that no bucket holds takes, if that is more.
     """
-    floor = max((cost.peak for costs in pools.values() for cost in costs.values()), default=0)
+    floor = max([floor, *(cost.peak for costs in pools.values() for cost in costs.values())])
     room = free - floor
     plan = CapturePlan({pool: set() for pool in pools}, dict.fromkeys(pools, 0), dict.fromkeys(pools, 0), floor)
     scratch = dict.fromkeys(pools, 0)
@@ -2239,6 +2240,30 @@ class PiecewiseAcceleratorGraphRunner:
         # admit after them on a node that shares the resource
         self._dummy_rows.release_all()
         return self._capture_costs
+
+    def eager_peak(self) -> int:
+        """Bytes the largest run with no graph takes (``largest_eager_shape``), from running it once. 0 where the
+        region declares none, or where even the memory free now doesn't hold it."""
+        shape = self._config.largest_eager_shape()
+        if shape is None:
+            return 0
+        rids = self._dummy_rows.ensure("eager", shape.bs)
+        live = torch.accelerator.memory_allocated(self._device)
+        torch.accelerator.reset_peak_memory_stats(self._device)
+        try:
+            with autocast_scope(self._autocast_dtype, self._device.type):
+                self._run_eager(
+                    self._config.make_static_inputs(shape), rids, shape.seq_lens, shape.bs, shape.total_tokens,
+                )
+        except torch.OutOfMemoryError as e:
+            logger.warning(
+                "PiecewiseAcceleratorGraphRunner[%s]: its largest run, of %d tokens, doesn't fit in the memory free "
+                "at boot, so a request that needs it will fail: %s", self._label, shape.total_tokens, e,
+            )
+            return 0
+        finally:
+            self._dummy_rows.reset(rids, free=True)
+        return torch.accelerator.max_memory_allocated(self._device) - live
 
     def size_lent_captures(self, wanted: bool) -> dict[BucketKey, CaptureCost]:
         """Capture every shape a lender sized, thrown away, if ``wanted`` here

@@ -583,6 +583,11 @@ class PiecewiseAcceleratorGraphConfig(ABC):
         """Per-request lengths to declare at replay, padded to ``shape.bs``."""
         ...
 
+    def largest_eager_shape(self) -> PiecewiseCaptureShape | None:
+        """The largest shape the region runs with no graph, None where it declares none. Boot runs it once, to
+        leave memory for it."""
+        return None
+
 
 @dataclass(kw_only=True)
 class PiecewiseBatchedConfig(PiecewiseAcceleratorGraphConfig):
@@ -632,6 +637,9 @@ class PiecewisePackedConfig(PiecewiseAcceleratorGraphConfig):
     attn_key: str | None = None
     # The same for a node on the state contract: the declared array, whose reads the region runs.
     array: str | None = None
+    # The most tokens an ``eager_fallback`` region runs with no graph
+    # (`largest_eager_shape`).
+    max_eager_tokens: int | None = None
 
     def __post_init__(self):
         super().__post_init__()
@@ -679,3 +687,7 @@ class PiecewisePackedConfig(PiecewiseAcceleratorGraphConfig):
         # zero-length padding rows keep the planned qo_indptr summing to the
         # real token count, so attention skips the padded tail
         return list(seq_lens) + [0] * (shape.bs - real_bs)
+
+    def largest_eager_shape(self) -> PiecewiseCaptureShape | None:
+        n = self.max_eager_tokens
+        return None if n is None else PiecewiseCaptureShape(bs=1, seq_lens=[n], total_tokens=n)
