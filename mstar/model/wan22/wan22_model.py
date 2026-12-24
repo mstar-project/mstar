@@ -48,9 +48,10 @@ from mstar.graph.base import (
 from mstar.graph.special_destinations import EMIT_TO_CLIENT, EMPTY_DESTINATION
 from mstar.model.base import Model, WalkStep
 from mstar.model.components.diffusion.attention import dit_entry, refuse_attention_backend_kwarg
+from mstar.model.components.quant_linear import check_linear_kwargs, quantize_at_load
 from mstar.model.components.video_encode import encode_mp4
 from mstar.model.submodule_base import NodeSubmodule
-from mstar.model.wan22.components.dit import FP32_ISLANDS
+from mstar.model.wan22.components.dit import FP32_ISLANDS, QUANTIZABLE_LINEARS
 from mstar.model.wan22.config import DIT_SHARD, DIT_TOKENS, SELF_ATTN, WAN22_VARIANT_TI2V_5B, Wan22Config
 from mstar.model.wan22.submodules import (
     DENOISE_LOOP_NAME,
@@ -82,8 +83,9 @@ _NODE_PRECISION = {
     # ``wo`` in fp32 only for an fp16 load)
     "text_encoder": NodePrecision(torch.bfloat16, autocast=False),
     "vae_encoder": NodePrecision(torch.bfloat16, autocast=False),
+    # the islands of both transformers a step schedule holds, the quantized one and its bf16 twin
     "dit": NodePrecision(
-        torch.bfloat16, fp32_modules=tuple(f"transformer.{g}" for g in FP32_ISLANDS), autocast=False,
+        torch.bfloat16, fp32_modules=tuple(f"*transformer.{g}" for g in FP32_ISLANDS), autocast=False,
     ),
     "vae_decoder": NodePrecision(None, autocast=False),
 }
@@ -110,6 +112,9 @@ class Wan22Model(Model):
         skip_weight_loading: bool = False,
         vae_decode_fast: bool = True,
         vae_decode_fast_sizes: tuple[str, ...] | None = None,
+        linear_dtype: str = "bf16",
+        linear_keep_bf16: list[str] | None = None,
+        linear_dtype_steps: int | list[str] | None = None,
         **kwargs,
     ):
         refuse_attention_backend_kwarg(kwargs)
@@ -127,6 +132,10 @@ class Wan22Model(Model):
             vae_decode_fast=vae_decode_fast, vae_decode_fast_sizes=vae_decode_fast_sizes,
         )
         self.config.compile_dit_grids()  # a malformed list fails at startup
+        # the DiT blocks' linears in block FP8, off by default (see docs/mintlify/models/wan22.mdx#options)
+        self.linear_settings = check_linear_kwargs(
+            QUANTIZABLE_LINEARS, linear_dtype, linear_keep_bf16, linear_dtype_steps, "Wan2.2 DiT",
+        )
         # Dummy mode: get_submodule returns None for every node, so engines run
         # without weights, GPU or network.
         self.skip_weight_loading = skip_weight_loading
@@ -685,7 +694,10 @@ class Wan22Model(Model):
                 self.config, self.model_path_hf, device=device, cache_dir=self.cache_dir,
                 dtype=_NODE_PRECISION["dit"].param_dtype,
             )
-            return Wan22DitSubmodule(transformer, self.config, cfg_group=cfg_group)
+            return Wan22DitSubmodule(
+                transformer, self.config, cfg_group=cfg_group,
+                linears=quantize_at_load(transformer, self.linear_settings),
+            )
         logger.warning("Wan2.2 has no submodule for node %r; running it dummy.", node_name)
         return None
 
