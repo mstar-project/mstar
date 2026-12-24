@@ -59,7 +59,7 @@ LLM serving stacks assume inference is a single autoregressive loop. Composite m
 You need:
 
 - Linux on x86-64 or aarch64, and [uv](https://docs.astral.sh/uv/getting-started/installation/).
-- An NVIDIA GPU with driver r580 or newer. BAGEL, the model below, uses about 50 GB of GPU memory with its default
+- An NVIDIA GPU with driver r580 or newer. BAGEL, the model below, uses about 55 GB of GPU memory with its default
   settings.
 - The CUDA 13 toolkit, because M* compiles kernels on the first start. Install it
   [from NVIDIA](https://docs.m-star.org/installation#cuda-toolkit-install). Ubuntu's own `nvidia-cuda-toolkit` package is
