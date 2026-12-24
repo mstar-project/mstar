@@ -614,20 +614,23 @@ def test_qwen3_5_on_sp_ranks_runs_with_its_kv_positions_placed_over_them(tp, pla
     assert _validate(model, path).worker_graphs
 
 
-@pytest.mark.parametrize("tp, placed, shard, prefix_cache, refused", [
-    (4, True, None, True, False), (2, True, {"exchange": "all_gather"}, True, True),
-    (1, False, {"exchange": "ulysses"}, True, True), (1, False, {"exchange": "ulysses"}, False, False),
-], ids=["copied", "all_gather", "ulysses", "ulysses_cache_off"])
+@pytest.mark.parametrize("tp, placed, shard, kv, refused", [
+    (4, True, None, {"prefix_cache_tp": True}, False),
+    (2, True, {"exchange": "all_gather"}, {"prefix_cache_tp": True}, True),
+    (1, False, {"exchange": "ulysses"}, {"prefix_cache_tp": True}, True),
+    (1, False, {"exchange": "ulysses"}, {"prefix_cache_tp": True, "prefix_cache": False}, False),
+    (1, False, {"exchange": "ulysses"}, {}, False),
+], ids=["copied", "all_gather", "ulysses", "ulysses_cache_off", "ulysses_by_default"])
 def test_qwen3_5_on_sp_ranks_keeps_prefix_snapshots_only_where_its_steps_run_copied(
-    tp, placed, shard, prefix_cache, refused, tmp_path, monkeypatch,
+    tp, placed, shard, kv, refused, tmp_path, monkeypatch,
 ):
     """A split step writes no prefix snapshots, so a node whose steps split, by position or by head, refuses a
     pool that keeps them under a cache open over its ranks (prefix_cache_tp), before any worker starts, rather
     than failing the first keyed prompt long enough to split. Where its steps run copied the pool keeps them,
-    and with the cache shut it keeps none to refuse."""
+    and with the cache shut, as it is by default where steps split, it keeps none to refuse."""
     model, path = _qwen3_5_on_two_sp_ranks(
         tp, placed, shard, tmp_path, monkeypatch,
-        kv={"prefix_cache_tp": True, "prefix_cache": prefix_cache},
+        kv=kv,
     )
     if refused:
         _refused(model, path, r"linear attention 'linear_attn''s pool 'gdn_state' saves states for KV 'kv_cache''s "

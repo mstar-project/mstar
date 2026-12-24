@@ -511,8 +511,8 @@ _SHAPES = {
     "two_ranks": (
         [_kv_spec("kv", {"LLM"}, prefix_cache_tp=True), *_pool_specs({"LLM"})], {"kv"}, {"LLM": 2}, {"kv", "state"},
     ),
-    "two_ranks_without_prefix_cache_tp": (
-        [_kv_spec("kv", {"LLM"}), *_pool_specs({"LLM"})], {"kv"}, {"LLM": 2}, set(),
+    "two_ranks_turned_off": (
+        [_kv_spec("kv", {"LLM"}, prefix_cache_tp=False), *_pool_specs({"LLM"})], {"kv"}, {"LLM": 2}, set(),
     ),
     "kv_not_opening": (
         [_kv_spec("kv", {"LLM"}, prefix_cache=False), *_pool_specs({"LLM"})], {"kv"}, {"LLM": 1}, set(),

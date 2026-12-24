@@ -202,7 +202,7 @@ def test_specs_equal_the_hand_written_ones_on_every_published_config(name, overr
     "name, overrides", [d for d in GLM_DEPLOYMENTS if d.values[0].startswith("glm5_next")],
 )
 def test_the_published_configs_open_the_prefix_cache_unless_mtp_is_on(name, overrides):
-    """The shipped configs key the prompts above one rank (``prefix_cache_tp``), so their KV cache opens and the KDA
+    """The shipped configs key the prompts above one rank, so their KV cache opens and the KDA
     pool saves states in it. Under MTP the prompts key nothing yet, and the draft seed, which a hit can't restore,
     keeps the node's caches shut, so the KDA pool saves none."""
     from mstar.engine.resources.kv.config import opening_prefix_caches
@@ -214,7 +214,6 @@ def test_the_published_configs_open_the_prefix_cache_unless_mtp_is_on(name, over
     specs = serving_resources(model, deployment)
     by_key = {spec.resource_key: spec for spec in specs}
     mtp = model.config.mtp_num_draft_tokens > 0
-    assert by_key[KV_CACHE].config.prefix_cache_tp
     assert bool(keyed_labels(model)) is not mtp
     llm_tp = next(g["tp_size"] for g in deployment["node_groups"] if "LLM" in g["node_names"])
     opened = opening_prefix_caches(specs, {"LLM": llm_tp}, checkpoint_named=True)

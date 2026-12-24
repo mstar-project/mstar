@@ -604,8 +604,8 @@ def test_a_request_refused_at_ingest_leaves_nothing_in_the_mirrors(plan):
      {"X", "Y"}, ("prefill_text", "prefill_vit"), [(0, 1), (2, 3)]),
     # no walk keys the cache: no mirror to keep
     ([_wg(0, [0, 1], nodes=("LLM",), walk="prefill")], {"LLM"}, (), []),
-    # one node at one rank for one walk and at two for another: without prefix_cache_tp
-    # the two-rank replicas keep the cache shut, so only the one-rank set has a mirror
+    # one node at one rank for one walk and at two for another: the walks run on two instances, so
+    # the two-rank replicas keep the cache shut and only the one-rank set has a mirror
     ([_wg(0, [0, 1], walk="prefill_text"), _wg(1, [2, 3, 4, 5], sp_size=2, walk="prefill_vit")],
      {"llm"}, ("prefill_text", "prefill_vit"), [(0, 1)]),
 ], ids=[
