@@ -288,7 +288,8 @@ class StepPipeline:
         # Everything below moves pages: the removes and drains directly, the
         # preamble through a follower's delta, the readiness scans through
         # ``check_ready``'s reload. None of it may run while N's admit is
-        # outstanding. See ``_await_admit_settled``.
+        # outstanding, or its commit where that frees pages. See
+        # ``_await_admit_settled``.
         self._await_admit_settled(self.pending)
         self._count_turn(self.pending)
         laps.skip()
