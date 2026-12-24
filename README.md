@@ -56,57 +56,88 @@ LLM serving stacks assume inference is a single autoregressive loop. Composite m
 
 ## Quickstart
 
+You need:
+
+- Linux on x86-64 or aarch64, and [uv](https://docs.astral.sh/uv/getting-started/installation/).
+- An NVIDIA GPU with driver r580 or newer. BAGEL, the model below, uses about 55 GB of GPU memory with its default
+  settings.
+- The CUDA 13 toolkit, because M* compiles kernels on the first start. Install it
+  [from NVIDIA](https://docs.m-star.org/installation#cuda-toolkit-install). Ubuntu's own `nvidia-cuda-toolkit` package is
+  too old.
+
 ```bash
-uv venv --python 3.12 --seed
+uv venv --managed-python --python 3.12 --seed
 source .venv/bin/activate
-uv pip install --torch-backend=auto "mstar-ai[all]"   # install M* from PyPI
-mstar serve bagel          # one command — launch a server (default: http://localhost:8000)
+uv pip install --torch-backend=auto "mstar-ai[bagel]"
+mstar serve bagel --host 127.0.0.1
 ```
 
-The PyPI package is `mstar-ai` (`mstar-project` and `mstar-serve` install the same thing); the import package
-and the CLI are `mstar`. Working from a checkout instead: `uv pip install --torch-backend=auto -e .[all]`,
-then build the [Rust extension and HTTP frontend](#rust-extension).
-Qwen3-TTS also needs `uv pip install --no-deps "qwen-tts==0.1.1"` (see [additional packages](https://docs.m-star.org/installation#manual-installs)).
+The first start downloads about 30 GB of weights and compiles for several minutes. The server is ready when this prints
+`{"status":"healthy"}`:
 
-FlashAttention is recommended for BAGEL. This wheel is for torch 2.10 built with CUDA 13.x.
-With a CUDA 12 build of torch, [build FlashAttention from source](https://docs.m-star.org/installation#flash-attention).
 ```bash
-uv pip install \
-  "https://github.com/Dao-AILab/flash-attention/releases/download/v2.8.3/flash_attn-2.8.3+cu13torch2.10cxx11abiTRUE-cp312-cp312-linux_x86_64.whl"
+curl -fsS http://127.0.0.1:8000/health
 ```
 
-Other models: `mstar serve flux2_klein` · `mstar serve cosmos3` · `mstar serve cosmos3_droid` · `mstar serve qwen3_omni` · `mstar serve tlp` · `mstar serve kokoro` · `mstar serve orpheus` · `mstar serve pi05` · `mstar serve vjepa2`
+`--host 127.0.0.1` accepts requests from this machine only. The default is every network interface, so set `--api-key`
+when you leave it out.
 
-**Python SDK** — works for every model (text, image, audio, video):
+**Python SDK**, from a second terminal in the same environment:
 
 ```python
 from mstar import MStarClient
+
 client = MStarClient("http://localhost:8000")
+print(client.chat("What is the capital of France?").text)
 
-client.chat("What is the capital of France?").text          # text
-client.generate_image("a cat in a hat")                     # → PNG bytes   (FLUX.2 klein, BAGEL, Cosmos3)
-client.edit_image("make it a watercolor", "cat.png")        # → PNG bytes   (FLUX.2 klein, BAGEL)
-client.tts("Hello there", voice="tara").to_wav("out.wav")   # → speech      (Orpheus)
+cat = client.generate_image("a cat in a hat")          # PNG bytes
+open("cat.png", "wb").write(cat)
+open("painting.png", "wb").write(client.edit_image("make it a watercolor", "cat.png"))
 
-for event in client.chat("Tell me a story", stream=True):   # streaming
+for event in client.chat("Tell me a story", stream=True):
     print(getattr(event, "text", ""), end="", flush=True)
 ```
 
-**OpenAI-compatible API**, for every model whose row in the table below lists a `/v1/` route:
+**OpenAI-compatible API**, after `uv pip install openai`, for every model whose row in the table below lists a `/v1/`
+route:
 
 ```python
 from openai import OpenAI
-client = OpenAI(base_url="http://localhost:8000/v1", api_key="none")
 
-client.chat.completions.create(model="bagel", messages=[{"role": "user", "content": "hi"}])
-client.audio.speech.create(model="orpheus", input="hi", voice="tara")   # text-to-speech
-client.images.generate(model="bagel", prompt="a cat")                   # image generation
+client = OpenAI(base_url="http://localhost:8000/v1", api_key="none")
+reply = client.chat.completions.create(model="bagel", messages=[{"role": "user", "content": "hi"}])
+print(reply.choices[0].message.content)
+client.images.generate(model="bagel", prompt="a cat")
 ```
+
+### Other models
+
+Each model has its own extra, listed in the [model matrix](https://docs.m-star.org/models#matrix). Install it, then start
+the model by name. Kokoro, for example, turns text into speech:
+
+```bash
+uv pip install --torch-backend=auto "mstar-ai[kokoro]"
+mstar serve kokoro --host 127.0.0.1
+```
+
+```python
+from mstar import MStarClient
+
+MStarClient("http://localhost:8000").tts("Hello there", voice="af_heart").to_wav("hello.wav")
+```
+
+- One GPU: `flux2_klein` · `vjepa2` · `cosmos3` · `cosmos3_droid` · `kokoro`
+- Two GPUs: `qwen3_omni`
+- One GPU, after you accept the model's terms on Hugging Face and run `hf auth login`:
+  [`orpheus`](https://huggingface.co/canopylabs/orpheus-3b-0.1-pretrained) ·
+  [`pi05`](https://huggingface.co/google/paligemma-3b-pt-224)
+
+The PyPI package is `mstar-ai` (`mstar-project` and `mstar-serve` install the same thing). The import package and the CLI
+are `mstar`. This README describes `main`, which can be ahead of the release. To run `main`, install from a checkout with
+`uv pip install --torch-backend=auto -e '.[bagel]'` and build the [Rust extension and HTTP frontend](#rust-extension).
 
 Runnable scripts and `curl` examples live in [`examples/`](https://github.com/mstar-project/mstar/tree/main/examples). Power users can launch any
 deployment with an explicit config: `mstar-serve --config configs/<model>.yaml`.
-
-_Note_: The **first request(s) on a fresh environment can be slow** — often tens of seconds to a few minutes. mstar ``torch.compile``s the model on first use, and that compilation happens lazily on the first request that exercises each path.
 
 ## Supported models
 

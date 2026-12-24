@@ -12,7 +12,7 @@
 export const InstallCommand = ({ extras, setup = false, then = [] }) => {
   const release = null;
   const [copied, setCopied] = useState(null);
-  const venv = ["uv venv --python 3.12 --seed", "source .venv/bin/activate"];
+  const venv = ["uv venv --managed-python --python 3.12 --seed", "source .venv/bin/activate"];
   const extra = <code>{extras}</code>;
   const steps = !setup
     ? [{ lines: [

@@ -11,7 +11,7 @@ Start a 0.3.0 server alongside your existing deployment. Check its native binari
 0.3.0 ships Linux wheels for CPython 3.12, 3.13 and 3.14 on x86-64 and aarch64. The server requires both `mstar_rust` and `mstar-server`. A separate virtual environment avoids mixing the wheel with an older editable build or another inference engine’s dependency pins.
 
 ```bash
-uv venv --python 3.12 --seed
+uv venv --managed-python --python 3.12 --seed
 source .venv/bin/activate
 uv pip install --torch-backend=auto 'mstar-ai[bagel]==0.3.0'
 python -c 'import mstar_rust; print(mstar_rust.__version__)'
