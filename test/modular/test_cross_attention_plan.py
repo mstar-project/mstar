@@ -72,8 +72,6 @@ def _stub_wrapper(monkeypatch):
     _RecordingWrapper.built = []
     monkeypatch.setattr(cross_mod, "FlashInferPrefillWrapper", _RecordingWrapper)
     monkeypatch.setattr(cross_mod, "FlashInferDecodeWrapper", _RecordingDecodeWrapper)
-    # WorkspacePool allocates this many MB per (label, slot)
-    monkeypatch.setenv("MSTAR_WORKSPACE_BUFFER_MB", "1")
 
 
 def _manager() -> cross_mod.FlashInferCrossManager:
@@ -262,6 +260,16 @@ def test_an_unchanged_step_is_not_planned_again():
     manager.plan(AttentionStep(causal=False), moved)
     assert wrapper.plans == 2
 
+
+
+def test_a_bucket_that_skips_its_plan_still_reads_its_own_pages():
+    """Buckets that shared a page list read each other's audio: a step of one request wrote its pages over those of
+    two, and the next step of the two skipped its plan, as their rows hadn't changed."""
+    manager = _manager()
+    manager.plan(AttentionStep(causal=False), _ctx(("r0", "r1"), _query([1, 1])))
+    manager.plan(AttentionStep(causal=False), _ctx(("r0",), _query([1])))
+    pair, single = (built["page_list"] for built in _RecordingWrapper.built)
+    assert pair is not single
 
 
 def test_a_dropped_preplan_leaves_no_plan_to_skip_to():

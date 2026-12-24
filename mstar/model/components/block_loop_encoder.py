@@ -28,7 +28,7 @@ patches as the array ``VISION_TOKENS`` and their attention as its read
 ``output`` (on the VLM scaffold, its `MediaEncoder`'s). A tower whose block
 loop returns more than the hidden states (Qwen3-Omni's deepstack taps) adds
 them to the region's outputs in `_capture_block_loop` and reads them off the
-replay in its own `forward_batched`.
+replay in its own `_encode_pass`.
 
 A replay's attention plan holds at most the read's
 ``max_segments_per_step`` segments under each label. A batch that would
@@ -36,6 +36,10 @@ overflow it or the top patch bucket (of the ladder the region was captured
 on, the serving config's ``prefill_token_buckets`` where it names the region)
 runs its requests one at a time instead, each replaying if it fits alone; a
 request too large alone runs the block loop eagerly, however few its patches.
+
+The memory a step takes grows with its patches, and a long video has far more
+than any image. A tower given ``max_pass_patches`` encodes a larger step in
+passes, each a run of whole segments of at most that many patches.
 """
 
 from collections.abc import Mapping, Sequence
@@ -74,6 +78,10 @@ class PackedBlockLoopEncoder(NodeSubmodule):
     MAX_BATCH_SIZE = 1
     # The ragged layouts a step plans over its patches, one label each.
     SEGMENT_LABELS: tuple[str, ...] = ("main",)
+    # The most patches encoded at once, None for all of a step's. For a tower
+    # whose every tensor of ``tensor_inputs`` has a row per patch that refers to
+    # no other patch, and which merges patches only within a segment.
+    max_pass_patches: int | None = None
     # The dtype of what ``embed`` hands the block loop under the node's
     # autocast, which the replay's input buffers hold. None: autocast's.
     BLOCK_LOOP_DTYPE: torch.dtype | None = None
@@ -81,12 +89,21 @@ class PackedBlockLoopEncoder(NodeSubmodule):
     # sets to the serving config's ladder before it captures; None until then.
     _block_loop: PiecewisePackedConfig | None = None
 
-    def __init__(self, model: torch.nn.Module, config: Any, output: str):
+    def __init__(self, model: torch.nn.Module, config: Any, output: str, max_pass_patches: int | None = None):
         super().__init__()
         self.model = model
         self.config = config
         # the node's output signal; a MediaEncoder's ``output`` on the VLM scaffold
         self.output = output
+        if max_pass_patches is not None:
+            if len(self.SEGMENT_LABELS) > 1:
+                raise ValueError(
+                    f"{type(self).__name__} lays its patches out under {list(self.SEGMENT_LABELS)}, and a pass can't "
+                    "be cut into whole segments of each"
+                )
+            # no smaller than the largest graph, whose memory is held whether or not a pass fills it
+            max_pass_patches = max(max_pass_patches, self.BLOCK_LOOP_PATCH_BUCKETS[-1])
+        self.max_pass_patches = max_pass_patches
 
     def grids(self, fwd_info: CurrentForwardPassInfo) -> list[tuple[int, int, int]]:
         """The patch grid ``(t, h, w)`` of each run this node fills, in prompt
@@ -159,8 +176,8 @@ class PackedBlockLoopEncoder(NodeSubmodule):
         self, device: torch.device, autocast_dtype: torch.dtype,
         tp_world_size: int = 1, **kwargs,
     ) -> dict[str, PiecewiseAcceleratorGraphConfig]:
-        """The block loop, one replay per step, by patch-count bucket. Batch
-        size 1: a replay is the whole step as one row, every request's
+        """The block loop, one replay per pass, by patch-count bucket. Batch
+        size 1: a replay is the whole pass as one row, every request's
         segments in it."""
         hidden, head_dim = self.config.hidden_size, self.config.head_dim
         dtype = self.BLOCK_LOOP_DTYPE or autocast_dtype
@@ -189,7 +206,10 @@ class PackedBlockLoopEncoder(NodeSubmodule):
             declare_step=declare_step,
             lease_before_step=True,
             one_row_per_step=True,
-            can_lease=self._fits_capture,
+            # The node's own step holds one plan, so a tower that runs in passes plans
+            # every pass through the region, also one that no replay holds.
+            can_lease=self._fits_capture if self.max_pass_patches is None else None,
+            eager_fallback=self.max_pass_patches is not None,
             total_tokens=self.BLOCK_LOOP_PATCH_BUCKETS,
             capture_batch_sizes=[1],
         )
@@ -233,20 +253,39 @@ class PackedBlockLoopEncoder(NodeSubmodule):
         sin: torch.Tensor,
         segment_lengths: Mapping[str, Sequence[int]],
     ) -> "PiecewiseOutput | None":
-        """The block loop replayed once for the whole step, or None if not
+        """The block loop replayed once for every segment given, or None if not
         leased: views of the region's outputs (``_capture_block_loop``'s
-        names), valid within this step."""
+        names), valid until the next replay. A pass that doesn't fit a replay
+        runs the region eagerly."""
         if VISION_BLOCK_LOOP not in engine_inputs.piecewise_leases:
             return None
         spans = {label: list(segment_lengths[label]) for label in self.SEGMENT_LABELS}
-        # one replay for every image, not one each: a second plan overwrites
-        # the schedule a queued replay still reads
         return engine_inputs.piecewise_runners[VISION_BLOCK_LOOP].run(
             static_inputs={"hidden": hidden, "cos": cos, "sin": sin},
             request_ids=engine_inputs.request_ids,
             seq_lens=spans[self.SEGMENT_LABELS[-1]],
             label_seq_lens=spans,
+            eager=not self._fits_replay(hidden.shape[0], max(map(len, spans.values()))),
         )
+
+    def _passes(
+        self, engine_inputs: ModelInputsFromEngine, segment_lengths: Mapping[str, Sequence[int]],
+    ) -> list[Mapping[str, Sequence[int]]]:
+        """The step's segments as consecutive runs of at most ``max_pass_patches``
+        patches, a larger segment in a run of its own. A step with no lease was
+        planned whole, so it runs whole."""
+        if self.max_pass_patches is None or VISION_BLOCK_LOOP not in engine_inputs.piecewise_leases:
+            return [segment_lengths]
+        (label,) = self.SEGMENT_LABELS
+        passes: list[list[int]] = []
+        room = 0
+        for n in segment_lengths[label]:
+            if n > room:
+                passes.append([])
+                room = self.max_pass_patches
+            passes[-1].append(n)
+            room -= n
+        return [{label: spans} for spans in passes]
 
     def preprocess(
         self,
@@ -287,12 +326,40 @@ class PackedBlockLoopEncoder(NodeSubmodule):
         row_patches: tuple[int, ...] = (),
         **tensors: torch.Tensor,
     ) -> dict[str, NameToTensorList]:
-        # one call for every image; the ragged kernel's segments keep them apart
-        hidden, cos, sin = self.model.embed(**tensors)
-        replayed = self._replay_block_loop(engine_inputs, hidden, cos, sin, segment_lengths)
-        encoded = self.model.encode(hidden, cos, sin) if replayed is None else replayed.get_view("hidden")
-        embeds = self.model.project(encoded, **tensors)
-        return self._split_rows(engine_inputs.request_ids, {self.output: [embeds]}, row_patches)
+        # one pass for as many images as fit it; the ragged kernel's segments keep them apart
+        passes = self._passes(engine_inputs, segment_lengths)
+        if len(passes) == 1:
+            outputs = self._encode_pass(engine_inputs, segment_lengths, tensors)
+        else:
+            (label,) = self.SEGMENT_LABELS
+            patches, sizes = sum(segment_lengths[label]), {name: t.shape[0] for name, t in tensors.items()}
+            assert set(sizes.values()) == {patches}, f"passes over {patches} patches can't cut tensors of {sizes} rows"
+            parts, start = [], 0
+            for spans in passes:
+                stop = start + sum(spans[label])
+                rows = {name: t[start:stop] for name, t in tensors.items()}
+                parts.append(self._encode_pass(engine_inputs, spans, rows))
+                start = stop
+            outputs = {
+                name: [torch.cat(pieces) for pieces in zip(*(part[name] for part in parts), strict=True)]
+                for name in parts[0]
+            }
+        return self._split_rows(engine_inputs.request_ids, outputs, row_patches)
+
+    def _encode_pass(
+        self,
+        engine_inputs: ModelInputsFromEngine,
+        segment_lengths: Mapping[str, Sequence[int]],
+        tensors: Mapping[str, torch.Tensor],
+    ) -> NameToTensorList:
+        """The node's outputs over these patches."""
+        hidden, cos, sin = self._embed(**tensors)
+        out = self._replay_block_loop(engine_inputs, hidden, cos, sin, segment_lengths)
+        encoded = self.model.encode(hidden, cos, sin) if out is None else out.get_view("hidden")
+        return {self.output: [self.model.project(encoded, **tensors)]}
+
+    def _embed(self, **tensors: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return self.model.embed(**tensors)
 
     def _split_rows(
         self, request_ids: list[str], outputs: NameToTensorList, row_patches: tuple[int, ...],

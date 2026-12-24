@@ -42,7 +42,7 @@ A group's `ranks` form lockstep instances of `cfg_size * sp_size * tp_size` rank
 | Key | Default | Meaning |
 |---|---|---|
 | `rank_devices` | rank `n` on device `n` | Mapping of rank to device index, so several ranks share a GPU, for example `{1: 0}`. |
-| `gpu_memory_fraction` | unset | Share of its GPU's memory a worker plans its graph captures within, for workers that share a GPU. It counts PyTorch allocations, not the CUDA context or NCCL buffers. Unset, capture plans against whatever is free. |
+| `gpu_memory_fraction` | unset | Share of its GPU's memory a worker plans its graph captures and [`auto`](#auto-pools) KV pools within. `auto` needs it, and so do workers that share a GPU. It counts PyTorch allocations, not the CUDA context or NCCL buffers. Unset, capture plans against whatever is free. |
 | `colocate_workers` (alias `mps`) | `false` | Colocate workers sharing one GPU. On NVIDIA, the conductor starts a CUDA MPS daemon (needs `nvidia-cuda-mps-control` on `PATH`). On AMD ROCm, the config starts with no daemon because the GPU schedules each worker's hardware queues directly (overlap gains are unmeasured on AMD). |
 
 ## Model setup {#model-setup}
@@ -130,7 +130,7 @@ Each declaration in a model's `declare_state` becomes a resource. A deployment t
 | its `Attend` read (`Causal`, `Window`, `Bidirectional` or `DraftBlock`) | `AttentionSpec` over the pool | the read's key | `backend` (e.g. `auto`, `flashinfer`, `dense`, `xpu_paged`, `rel_bias`), `flashinfer_backend` (`auto`, `fa2`, `fa3`), `decode_tensor_cores`, `decode_fmha`, `dtype`, `verify_backend` (`auto`, `flashinfer`, `fa3`: the kernel of the verify steps, causal or a `DraftBlock` read's, under a `verify_span` above 1, see [FlashAttention-3 for verify steps](/installation#flash-attn-3-verify-steps-sm90)) |
 | its `Attend` read with `queries=` | `CrossAttentionSpec` over the pool | the read's key | `backend` (`auto`, `flashinfer`), `flashinfer_backend`, `decode_tensor_cores`, `dtype` |
 | its `Positions` | `PositionSpec` | `rope`, or `<x>_pos` for an array named `<x>_kv` | none |
-| `Array` of an unsharded `k` with a `TopK` read, or of `k` and `gate` with a `KPoolTopK` read, that a latent array's `Selected(of=)` mask names | `DSASpec` of the paged DSA resource over the latent array's pool, whose `PagedKVConfig` takes `aux_planes` for the keys | the key array's name | `workspace_mb` (MiB each FlashInfer workspace of its sparse plans starts at, one per walk and capture slot and one for eager steps), `prefill_score_bytes` (bytes of fp32 scores an eager prefill's selection holds per launch), `shard_prefill` (whether a prefill's selection splits across the node's TP ranks), `shard_min_rows` (the rows per rank from which it does). The defaults are 128 MiB, 256 MiB, off and 64 |
+| `Array` of an unsharded `k` with a `TopK` read, or of `k` and `gate` with a `KPoolTopK` read, that a latent array's `Selected(of=)` mask names | `DSASpec` of the paged DSA resource over the latent array's pool, whose `PagedKVConfig` takes `aux_planes` for the keys | the key array's name | `prefill_score_bytes` (bytes of fp32 scores an eager prefill's selection holds per launch), `shard_prefill` (whether a prefill's selection splits across the node's TP ranks), `shard_min_rows` (the rows per rank from which it does). The defaults are 256 MiB, off and 64 |
 | `Array` with `max_len=0` and a `Block` read | `RaggedAttentionSpec`, or `RaggedCrossAttentionSpec` with `queries=`. Reads of one kind, nodes and config share the first one's | the read's key | `backend` (`auto`, `flashinfer`, `dense`, `cudnn`, or `sdpa`, which builds no resource), `flashinfer_backend`, `max_segments_per_request`, `max_segments_per_step`, `max_tokens_per_request`, `dtype` |
 | `Array` with `max_len=0` and a `BlockCausal` read | `RaggedBlockCausalAttentionSpec` of the mask's block size | the read's key | as a `Block` read's |
 | `Array` with `max_len=None` and one `Window` or kept-window read | `BoundedKVSpec`: one slot per request | the array's name | `max_slots` |
@@ -144,6 +144,23 @@ Each declaration in a model's `declare_state` becomes a resource. A deployment t
 | `Sampler` | `SamplerSpec` | the sampler's name | `enable_logprobs`, `enable_processed_logprobs`, `greedy_capture` |
 | `SeqShard` | `SeqShardSpec` | the shard's name | `min_tokens`, `exchange` (`auto`, `none`, `ulysses`, `all_gather`, `ring`) |
 | `lora_roots()` | `LoraSpec`, only with a `resources: lora:` block | `lora`, and each node's pool is `lora@<node>` | `max_slots`, `max_rank`, `cpu_capacity`, `adapters`, `targets`, `runtime_updates`, `runtime_update_timeout_s`, `dtype` (the slot weights’) |
+
+<a id="auto-pools"></a>
+
+<Accordion title="Size a KV pool at boot">
+`max_num_pages: auto` gives a paged KV pool what is left of `gpu_memory_fraction` once the weights, the captured graphs and the largest step boot ran have their share. Pools that set it grow together, each to the pages of the same number of `max_seq_len` sequences. A pool opens with the pages of one, so set the pool's `max_seq_len` to the longest request the deployment serves.
+
+Boot logs the pages each pool got and how many full-length sequences they hold. Where a full pool would stall requests, set `max_concurrent_requests` from that count.
+
+Leave room for what boot doesn't measure: decoded images and video, the tensors passed between nodes, steps larger than every captured shape, nodes that capture nothing, and other processes on the GPU. On an H200, eight 4096 × 4096 images at a time took Qwen3-Omni 7.1 GiB, and eight 90-second video clips 16.6 GiB.
+
+Startup refuses `auto` for a pool that:
+
+- another worker reads, as with prefill and decode placed apart.
+- a `max_slots_of` names.
+- boot can't measure, because its nodes capture no graphs or the GPU is neither CUDA nor ROCm.
+- holds prompts that run under no `max_batch_tokens`, because the model sets none or the config turns it off. A step then takes as many whole prompts as the batch cap and the pool allow, which can need more memory than any step boot ran. Sequence parallelism runs prompts whole too.
+</Accordion>
 
 <a id="resource-dtype"></a>
 

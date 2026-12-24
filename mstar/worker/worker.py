@@ -546,7 +546,7 @@ class Worker:
         self.lockstep.verify_async_sched_agrees()
 
         # CUDA graph capture before entering the main loop
-        self.engine_manager.warmup_all()
+        pool_pages = self.engine_manager.warmup_all()
 
         # Sync every worker before the main loop opens. Per-batch-size
         # captures inside CudaGraphRunner are already barriered on the
@@ -585,7 +585,7 @@ class Worker:
             "conductor",
             ConductorMessage(
                 message_type=ConductorMessageType.SETUP_DONE,
-                body=SetupDone(worker_id=self.worker_id),
+                body=SetupDone(worker_id=self.worker_id, pool_pages=pool_pages),
             ),
         )
 

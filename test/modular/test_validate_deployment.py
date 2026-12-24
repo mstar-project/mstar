@@ -17,6 +17,7 @@ import yaml
 from test_graph_runtime import _sharding_config
 from test_startup_graph_validation import (
     ROOT,
+    _llm,
     _loop_feeding_post,
     _prefill_decode,
     _qwen3_5,
@@ -45,10 +46,11 @@ from mstar.engine.resources.linear_attn.config import (
 from mstar.engine.resources.recurrent.config import DeltaNetGeometry, RecurrentStateConfig, RecurrentStateSpec
 from mstar.engine.resources.sequence_shard import SeqShardSpec, sequence_parallel_refusals
 from mstar.engine.resources.spec import NodeResourceSpec, apply_yaml_overrides, resolve_spec_dependencies
-from mstar.graph.base import GraphEdge, GraphNode, Sequential
+from mstar.graph.base import GraphEdge, GraphNode, Loop, Sequential
 from mstar.graph.special_destinations import EMIT_TO_CLIENT
 from mstar.model.base import KVLabel, PrefixKeys, WorkerGraph
 from mstar.model.components.moe_parallel import MoeParallelConfig
+from mstar.model.submodule_base import ChunkingPolicy
 from mstar.testing_utils.resource import StubResource
 from mstar.validation import DeploymentError, node_sp_sizes
 from mstar.validation.placement import MAX_NODE_INPUTS, _sharding_groups
@@ -919,6 +921,86 @@ def test_resource_over_local_nodes_in_different_parallel_groups_is_refused(tmp_p
 
 
 # -- resources ----------------------------------------------------------------
+
+
+_POOL = PagedKVConfig(num_layers=1, num_kv_heads=1, head_dim=64, max_seq_len=64)
+
+
+def _decode_loop():
+    section = GraphNode(name="llm", input_names=["x"], outputs=[GraphEdge(next_node="llm", name="x")])
+    return Loop(name="loop", section=section, max_iters=4, outputs=[
+        GraphEdge(next_node=EMIT_TO_CLIENT, name="x", output_modality="text"),
+    ])
+
+
+def _prompt_pool_model(*prompts, decode=(), mixed=False):
+    """One node with a paged pool. The ``prompts`` walks write 16 tokens of a prompt a step, and the ``decode`` ones
+    grow a request under no budget. ``mixed`` runs them all in one combined walk."""
+    model = _Model(
+        lambda: {walk: _llm() for walk in prompts} | {walk: _decode_loop() for walk in decode},
+        specs=[KVSpec(resource_key="kv", nodes={"llm"}, config=_POOL)],
+        kv_labels={"kv": {"main": KVLabel(growth=tuple((walk, "loop") for walk in decode))}},
+    )
+    policies = [ChunkingPolicy(walks=prompts, chunkable=True, max_batch_tokens=16)] if prompts else []
+    if mixed:
+        policies.append(ChunkingPolicy(walks=("mixed",), max_batch_tokens=16))
+    model.get_chunking_policies = lambda: {"llm": tuple(policies)}
+    model.get_combined_graph_walks = lambda: {"llm": {"mixed": {*prompts, *decode}}} if mixed else {}
+    return model
+
+
+@pytest.mark.parametrize("node_groups,extra,pattern", [
+    (None, {}, r"^resources.kv: max_num_pages: auto needs gpu_memory_fraction"),
+    ([
+        {"node_names": ["llm"], "ranks": [0], "graph_walks": ["prefill"]},
+        {"node_names": ["llm"], "ranks": [1], "graph_walks": ["decode"]},
+    ], {"gpu_memory_fraction": 0.9}, r"^resources.kv: max_num_pages can't be auto where .* are placed apart"),
+], ids=["no-share", "prefill-and-decode-apart"])
+def test_a_pool_that_cannot_be_sized_at_boot_is_refused(node_groups, extra, pattern, tmp_path):
+    model = _prompt_pool_model("prefill", "decode")
+    _refused(model, _cfg(tmp_path, node_groups, resources={"kv": {"max_num_pages": "auto"}}, **extra), pattern)
+
+
+def _sized_at_boot(tmp_path, groups=None, **extra):
+    return _cfg(tmp_path, groups, gpu_memory_fraction=0.9, resources={"kv": {"max_num_pages": "auto"}}, **extra)
+
+
+@pytest.mark.parametrize("prompts,mixed,budget,problem", [
+    (("prefill",), False, {}, None),
+    (("prefill",), False, {"llm": None}, "prefill"),
+    (("prefill",), True, {}, None),
+    (("prefill",), True, {"llm": {"mixed": None}}, "prefill"),
+    ((), False, {}, "decode"),
+], ids=["budgeted", "turned-off", "mixed", "mixed-turned-off", "prompts-in-the-decode-walk"])
+def test_a_pool_sized_at_boot_needs_a_token_budget_on_its_prompts(prompts, mixed, budget, problem, tmp_path):
+    """With no budget a step takes as many whole prompts as the larger pool holds, and boot ran no step that long."""
+    model = _prompt_pool_model(*prompts, decode=("decode",), mixed=mixed)
+    cfg = _sized_at_boot(tmp_path, max_batch_tokens=budget)
+    if problem:
+        _refused(model, cfg, rf"^resources.kv: max_num_pages: auto .* \['llm/{problem}'\] have no max_batch_tokens")
+    else:
+        _validate(model, cfg)
+
+
+def test_a_pool_sized_at_boot_is_refused_under_sequence_parallelism(tmp_path):
+    groups = [{"node_names": ["llm"], "ranks": [0, 1], "sp_size": 2}]
+    problems = _problems(_prompt_pool_model("prefill"), _sized_at_boot(tmp_path, groups))
+    refusal = r"^resources.kv: max_num_pages: auto .* \['llm/prefill'\] run whole prompts under sequence parallelism"
+    assert any(re.search(refusal, problem) for problem in problems)
+
+
+@pytest.mark.parametrize("budget", [16, None])
+def test_a_pool_that_a_budgeted_node_streams_into_needs_no_budget_of_its_own(budget, tmp_path):
+    """The vocoder gets a prompt in the pieces that the producer's steps made of it."""
+    model = _stream_model(_vocoder)
+    model.node_specs = lambda: [KVSpec(resource_key="kv", nodes={"vocoder"}, config=_POOL)]
+    model.kv_labels = lambda: {"kv": {"main": KVLabel()}}
+    model.get_chunking_policies = lambda: {"producer": (ChunkingPolicy(walks=("gen",), max_batch_tokens=budget),)}
+    cfg = _sized_at_boot(tmp_path, [{"node_names": ["producer", "vocoder"], "ranks": [0]}])
+    if budget is None:
+        _refused(model, cfg, r"^resources.kv: max_num_pages: auto .* \['vocoder/chunk'\] have no max_batch_tokens")
+    else:
+        _validate(model, cfg)
 
 
 @pytest.mark.parametrize("specs,extra,pattern", [
