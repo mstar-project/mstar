@@ -23,8 +23,9 @@ if TYPE_CHECKING:
         PiecewiseAcceleratorGraphConfig,
         PiecewiseConfigType,
     )
-    from mstar.engine.resources.attn.workspace import WorkspacePool
+    from mstar.engine.resources.attn.workspace import Workspace
     from mstar.engine.resources.context_parallel import ContextParallel
+    from mstar.engine.resources.kv.config import PagedKVConfig
     from mstar.engine.resources.kv.transfer import TransferEngineInfo
     from mstar.model.submodule_base import NodeInputs
 
@@ -184,11 +185,12 @@ class CachedLease:
 @dataclass(slots=True)
 class CachedSnapshot(CachedLease):
     """Rank 0's lease of the recurrent state under a stream's cached prefix, which a TP follower takes as given:
-    the snapshot ``slot`` (None where none fits), the ``tokens`` it restores and the KV cache's ``hit`` it was cut
-    from."""
-    slot: int | None
+    the KV ``pages`` that hold it (None where none fits), the ``tokens`` it restores, the KV cache's ``hit`` it was
+    cut from, and how many of the pages were ``charged`` to the request's allotment."""
+    pages: list[int] | None
     tokens: int
     hit: int
+    charged: int = 0
 
 
 class Residency(IntEnum):
@@ -296,6 +298,15 @@ class Resource(ResidentHooks, ABC):
         """Device memory this resource keeps free for tensors it holds none of at load, which the capture plan
         leaves out of what it gives graphs."""
         return 0
+
+    @property
+    def sequence_bytes(self) -> int:
+        """Device memory one more full-length sequence takes here, for a resource sized at boot. 0 for any other."""
+        return 0
+
+    def grow(self, sequences: float) -> None:
+        """Make room for ``sequences`` more full-length sequences. Called once, before any graph is captured and
+        while no request holds state."""
 
     # this resource's key among the engine's resources, set by `build_resource`
     resource_key: str | None = None
@@ -673,8 +684,11 @@ class Resource(ResidentHooks, ABC):
         ``supports_preplan``; this flag extends that to a runner that has no
         pre-plan path but still replays such a resource — notably the piecewise
         runner — and makes ``_exec_per_request`` fence before it reuses a slot,
-        since its sub-steps all run inside one step. Off by default; a resource
-        opts in only if it has this hazard.
+        since its sub-steps all run inside one step. A forward that calls a region
+        several times in one step has it planned on the same slot each time, with
+        no fence: there the resource waits for its last copy itself, as the
+        FlashInfer wrappers do. Off by default; a resource opts in only if it has
+        this hazard.
         """
         return False
 
@@ -690,6 +704,12 @@ class Resource(ResidentHooks, ABC):
 
     @property
     def supports_eviction(self):
+        return False
+
+    @property
+    def frees_at_commit(self) -> bool:
+        """Whether a commit frees pages in a pool whose ranks have to free theirs in the same order. The worker
+        then waits for a step's commit before it moves any page itself, as it does for a removed request."""
         return False
 
     # Whether `drop` discards every piece of a request's state here that a rebuild from its token ids
@@ -782,9 +802,8 @@ class Resource(ResidentHooks, ABC):
         what a captured graph reads keeps its address. Called once, by the engine."""
         # A no-op is safe for a resource that never reallocates what a graph reads once it
         # is allocated (at build, in `build_accelerator_graph_buffers`, or at a bucket's first
-        # plan during sizing). The one kind a plan grows is a FlashInfer workspace:
-        # `AttentionResource` seals the pools they come from, and the dense backend's own,
-        # outside a pool, is never captured.
+        # plan during sizing). The one kind a plan grows is a FlashInfer workspace, which
+        # `AttentionResource` and the DSA resource seal.
         return
 
     def post_warmup_validate(self):
@@ -815,10 +834,18 @@ class AttentionResource(Resource):
 
     _default_label: str = "main"
     _default_layer_idx: int | None = None
-    # FlashInfer's float workspaces, on a resource that plans FlashInfer. Kept here so the
-    # seal is too: a workspace grows at a plan that overflows it, which past capture would
-    # free memory a graph reads.
-    _workspaces: WorkspacePool | None = None
+    # FlashInfer's float workspace, on a resource that plans FlashInfer. `seal_capture_buffers`
+    # below seals it for every subclass.
+    _workspace: Workspace | None = None
+    # config of the paged pool it attends over, where there is one
+    _kv_config: "PagedKVConfig | None" = None
+
+    @property
+    def sequence_bytes(self) -> int:
+        if self._workspace is None or self._kv_config is None or not self._kv_config.grows_at_boot:
+            return 0
+        # a row can name every page of the pool, an int32 each
+        return 4 * self._workspace.page_list_rows * self._kv_config.sequence_units
 
     @property
     def default_label(self) -> str:
@@ -837,8 +864,8 @@ class AttentionResource(Resource):
         self._default_layer_idx = None
 
     def seal_capture_buffers(self) -> None:
-        if self._workspaces is not None:
-            self._workspaces.seal()
+        if self._workspace is not None:
+            self._workspace.seal()
 
 
 class PublishedInfo(ABC):

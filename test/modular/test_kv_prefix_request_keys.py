@@ -12,6 +12,7 @@ from __future__ import annotations
 import queue
 import sys
 import threading
+from dataclasses import replace
 from types import SimpleNamespace
 
 sys.path.insert(0, ".")
@@ -340,7 +341,7 @@ def test_each_resource_config_is_handed_only_its_own_chain():
 
 def test_a_cache_every_engine_holding_it_keeps_shut_is_not_keyed():
     class _Thinker(StubModel):
-        """A cache on a two-rank node without prefix_cache_tp, so its engines keep it shut."""
+        """A two-rank node's cache with no keyed label, so its engines keep it shut."""
 
         def declare_state(self):
             return []
@@ -366,6 +367,24 @@ def test_a_cache_every_engine_holding_it_keeps_shut_is_not_keyed():
     assert _kv_page_sizes(_Thinker(), config) == {}, (
         "every prompt was keyed and its media hashed for a cache no engine opens"
     )
+
+
+def test_a_prompt_is_keyed_by_the_specs_the_placement_gives():
+    """BAGEL's KV pool spans its guidance branches' nodes once `get_worker_graphs` finds them placed, which is after the
+    data worker is built. Read before that, the pool looks like it has one instance, and its cache open."""
+    class _Branches(_Model):
+        placed = False
+
+        def node_specs(self):
+            spec, = super().node_specs()
+            return [replace(spec, nodes={"LLM", "LLM_cfg"} if self.placed else {"LLM"})]
+
+    model = _Branches()
+    worker = _worker(model, _deployment() | {"node_groups": [
+        {"node_names": [node], "ranks": ranks, "tp_size": 2} for node, ranks in (("LLM", [0, 1]), ("LLM_cfg", [2, 3]))
+    ]})
+    model.placed = True
+    assert not worker._keyed_labels, "prompts are keyed for a cache no engine opens"
 
 
 # ── one request opting out ──────────────────────────────────────────────

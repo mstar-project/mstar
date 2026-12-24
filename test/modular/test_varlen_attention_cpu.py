@@ -76,32 +76,16 @@ class _CudaTensor(torch.Tensor):
         return True
 
 
-@pytest.fixture
-def plan_events(monkeypatch):
-    calls = []
-    stream = object()
+def test_a_flashinfer_layout_replans_the_wrapper_planned_longest_ago(monkeypatch):
+    plans = []
 
-    class Event:
-        def record(self, current):
-            assert current is stream
-            calls.append(("record", self))
-
-        def synchronize(self):
-            calls.append(("wait", self))
-
-    monkeypatch.setattr(torch.cuda, "Event", Event)
-    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: stream)
-    return calls
-
-
-def test_flashinfer_replans_only_after_its_schedule_copy(monkeypatch, plan_events):
     class FlashInfer:
         def __init__(self, *args, **kwargs):
             pass
 
         def plan(self, cu_q, *args, **kwargs):
             self.split = cu_q[1].item()
-            plan_events.append(("plan", self))
+            plans.append(self)
 
         def run(self, q, k, v):
             return torch.full_like(q, self.split)
@@ -118,21 +102,17 @@ def test_flashinfer_replans_only_after_its_schedule_copy(monkeypatch, plan_event
 
     for split in (2, 3, 2, 3):
         run(split)
-    assert [action for action, _ in plan_events] == ["plan", "record", "plan", "record"]
-    first, copied_first, second, copied_second = (obj for _, obj in plan_events)
-    assert first is not second and copied_first is not copied_second
+    first, second = plans
+    assert first is not second
 
     run(2)  # A hit on the older plan must not change which wrapper is replanned.
     run(1)
     run(4)
-    assert plan_events[4:] == [
-        ("wait", copied_first), ("plan", first), ("record", copied_first),
-        ("wait", copied_second), ("plan", second), ("record", copied_second),
-    ]
+    assert plans[2:] == [first, second]
 
 
 @pytest.fixture
-def vit_flashinfer(monkeypatch, plan_events):
+def vit_flashinfer(monkeypatch):
     from mstar.model.bagel.components import vit_encoder
 
     monkeypatch.setattr("mstar.platforms.resolve_platform", CudaPlatform)

@@ -42,7 +42,7 @@ A group's `ranks` form lockstep instances of `cfg_size * sp_size * tp_size` rank
 | Key | Default | Meaning |
 |---|---|---|
 | `rank_devices` | rank `n` on device `n` | Mapping of rank to device index, so several ranks share a GPU, for example `{1: 0}`. |
-| `gpu_memory_fraction` | unset | Share of its GPU's memory a worker plans its graph captures within, for workers that share a GPU. It counts PyTorch allocations, not the CUDA context or NCCL buffers. Unset, capture plans against whatever is free. |
+| `gpu_memory_fraction` | unset | Share of its GPU's memory a worker plans its graph captures and [`auto`](#auto-pools) KV pools within. `auto` needs it, and so do workers that share a GPU. It counts PyTorch allocations, not the CUDA context or NCCL buffers. With it, requests [wait](/serving#kv-admission) while their images, video or audio don't fit in what the GPU has left after boot. Unset, capture plans against whatever is free. |
 | `colocate_workers` (alias `mps`) | `false` | Colocate workers sharing one GPU. On NVIDIA, the conductor starts a CUDA MPS daemon (needs `nvidia-cuda-mps-control` on `PATH`). On AMD ROCm, the config starts with no daemon because the GPU schedules each worker's hardware queues directly (overlap gains are unmeasured on AMD). |
 
 ## Model setup {#model-setup}
@@ -90,7 +90,7 @@ Speculation in these keys means the worker starting step N+1 while step N still 
 
 ### prefill_token_buckets {#prefill-token-buckets}
 
-Set a token ladder per node and walk (or named capture region). A step pads to the smallest bucket that fits and runs eagerly above the largest. More buckets add startup time and graph memory. Use a minimum-batch-size mapping for different ladders at different batch sizes. The following example comes from `configs/qwen3_5_9b.yaml`.
+Set a token ladder per node and walk (or named capture region). A step pads to the smallest bucket that fits and runs eagerly above the largest. A ladder, the model's own too, stops at the first bucket that holds the most tokens a step can run, so on a walk with a token budget the larger ones aren't captured. More buckets add startup time and graph memory. Use a minimum-batch-size mapping for different ladders at different batch sizes. The following example is what Qwen3.5 captures by default.
 
 ```yaml
 prefill_token_buckets:
@@ -130,13 +130,13 @@ Each declaration in a model's `declare_state` becomes a resource. A deployment t
 | its `Attend` read (`Causal`, `Window`, `Bidirectional` or `DraftBlock`) | `AttentionSpec` over the pool | the read's key | `backend` (e.g. `auto`, `flashinfer`, `dense`, `xpu_paged`, `rel_bias`), `flashinfer_backend` (`auto`, `fa2`, `fa3`), `decode_tensor_cores`, `decode_fmha`, `dtype`, `verify_backend` (`auto`, `flashinfer`, `fa3`: the kernel of the verify steps, causal or a `DraftBlock` read's, under a `verify_span` above 1, see [FlashAttention-3 for verify steps](/installation#flash-attn-3-verify-steps-sm90)) |
 | its `Attend` read with `queries=` | `CrossAttentionSpec` over the pool | the read's key | `backend` (`auto`, `flashinfer`), `flashinfer_backend`, `decode_tensor_cores`, `dtype` |
 | its `Positions` | `PositionSpec` | `rope`, or `<x>_pos` for an array named `<x>_kv` | none |
-| `Array` of an unsharded `k` with a `TopK` read, or of `k` and `gate` with a `KPoolTopK` read, that a latent array's `Selected(of=)` mask names | `DSASpec` of the paged DSA resource over the latent array's pool, whose `PagedKVConfig` takes `aux_planes` for the keys | the key array's name | `workspace_mb` (MiB each FlashInfer workspace of its sparse plans starts at, one per walk and capture slot and one for eager steps), `prefill_score_bytes` (bytes of fp32 scores an eager prefill's selection holds per launch), `shard_prefill` (whether a prefill's selection splits across the node's TP ranks), `shard_min_rows` (the rows per rank from which it does). The defaults are 128 MiB, 256 MiB, off and 64 |
+| `Array` of an unsharded `k` with a `TopK` read, or of `k` and `gate` with a `KPoolTopK` read, that a latent array's `Selected(of=)` mask names | `DSASpec` of the paged DSA resource over the latent array's pool, whose `PagedKVConfig` takes `aux_planes` for the keys | the key array's name | `prefill_score_bytes` (bytes of fp32 scores an eager prefill's selection holds per launch), `shard_prefill` (whether a prefill's selection splits across the node's TP ranks), `shard_min_rows` (the rows per rank from which it does). The defaults are 256 MiB, off and 64 |
 | `Array` with `max_len=0` and a `Block` read | `RaggedAttentionSpec`, or `RaggedCrossAttentionSpec` with `queries=`. Reads of one kind, nodes and config share the first one's | the read's key | `backend` (`auto`, `flashinfer`, `dense`, `cudnn`, or `sdpa`, which builds no resource), `flashinfer_backend`, `max_segments_per_request`, `max_segments_per_step`, `max_tokens_per_request`, `dtype` |
 | `Array` with `max_len=0` and a `BlockCausal` read | `RaggedBlockCausalAttentionSpec` of the mask's block size | the read's key | as a `Block` read's |
 | `Array` with `max_len=None` and one `Window` or kept-window read | `BoundedKVSpec`: one slot per request | the array's name | `max_slots` |
 | `Array` whose reads are all `FrameWindow` reads | `KVSpec` with a `RingKVConfig`: a ring of frames per session, read through flex attention | the array's name | `num_sessions`, `dtype` |
 | `Array` with one `Bidirectional(kept_window=True)` read, without `whole_pages` | `RollingKVSpec`: the rolling store, one region per request | the array's name | `pool_tokens` |
-| `Value` with tensor fields | `RecurrentStateSpec`: one slot per request and label | the Value's name | `max_slots`, `max_slots_of` (unless the block sets `max_slots`: a paged array whose pages size this pool, a slot per label for each request they could hold, or another `Value`, whose pool size this one takes), `state_dtype` (the `state` field of a `GatedDeltaNet` or the `ssm` field of a `Mamba2`; `float32` alone where the `GatedDeltaNet` Value verifies, `verify_span` above 1), `prefix_slots` |
+| `Value` with tensor fields | `RecurrentStateSpec`: one slot per request and label | the Value's name | `max_slots`, `max_slots_of` (unless the block sets `max_slots`: a paged array whose pages size this pool, a slot per label for each request they could hold, or another `Value`, whose pool size this one takes), `state_dtype` (the `state` field of a `GatedDeltaNet` or the `ssm` field of a `Mamba2`; `float32` alone where the `GatedDeltaNet` Value verifies, `verify_span` above 1) |
 | `Value` with `largest=` (a sized Value) | `SizedValueSpec`: each request's fields at its own sizes, admitted by their bytes | the Value's name | `max_bytes` |
 | its `GatedDeltaNet` or `Mamba2` update | `LinearAttnSpec` over the Value's pool | the update's key | `backend` (`auto`, the default: AITER's GDN kernels on an AMD GPU and FlashInfer's elsewhere; `flashinfer`; `aiter`. Mamba-2 runs M\*'s own Triton kernels under every backend), `max_captured_prefill_tokens` (AITER only: the largest prefill bucket captured, 512 by default; larger ones run eagerly) |
 | its `CausalConv` update | runs inside the Value's linear attention | the linear attention's | none |
@@ -144,6 +144,23 @@ Each declaration in a model's `declare_state` becomes a resource. A deployment t
 | `Sampler` | `SamplerSpec` | the sampler's name | `enable_logprobs`, `enable_processed_logprobs`, `greedy_capture` |
 | `SeqShard` | `SeqShardSpec` | the shard's name | `min_tokens`, `exchange` (`auto`, `none`, `ulysses`, `all_gather`, `ring`) |
 | `lora_roots()` | `LoraSpec`, only with a `resources: lora:` block | `lora`, and each node's pool is `lora@<node>` | `max_slots`, `max_rank`, `cpu_capacity`, `adapters`, `targets`, `runtime_updates`, `runtime_update_timeout_s`, `dtype` (the slot weights’) |
+
+<a id="auto-pools"></a>
+
+<Accordion title="Size a KV pool at boot">
+`max_num_pages: auto` gives a paged KV pool what is left of `gpu_memory_fraction` once the weights, the captured graphs and the largest step have their share. That is the largest step boot sizes for a graph, or a vision encoder's largest pass if it takes more. Pools that set it grow together, each to the pages of the same number of `max_seq_len` sequences. A pool opens with the pages of one, so set the pool's `max_seq_len` to the longest request the deployment serves.
+
+Boot logs the pages each pool got and how many full-length sequences they hold. Where a full pool would stall requests, set `max_concurrent_requests` from that count.
+
+What is left outside `gpu_memory_fraction` holds requests' images, video and audio, and requests [wait](/serving#kv-admission) while theirs doesn't fit there. It also holds what boot doesn't measure: the other tensors passed between nodes, other steps larger than every captured shape, nodes that capture nothing, and other processes on the GPU. Lower the fraction if one of those runs out of memory, or if requests wait too long (`mstar_conductor_requests` in the [metrics](/reference/metrics)).
+
+Startup refuses `auto` for a pool that:
+
+- another worker reads, as with prefill and decode placed apart.
+- a `max_slots_of` names.
+- boot can't measure, because its nodes capture no graphs or the GPU is neither CUDA nor ROCm.
+- holds prompts that run under no `max_batch_tokens`, because the model sets none or the config turns it off. A step then takes as many whole prompts as the batch cap and the pool allow, which can need more memory than any step boot ran. Sequence parallelism runs prompts whole too.
+</Accordion>
 
 <a id="resource-dtype"></a>
 

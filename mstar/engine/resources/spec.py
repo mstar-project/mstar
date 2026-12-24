@@ -136,7 +136,7 @@ class NodeResourceSpec(ABC):
 
     @property
     def writes_prefix_snapshots(self) -> bool:
-        """Fills the snapshot slots of the recurrent pool it depends on, so a hit can restore them."""
+        """Writes the states the recurrent pool it depends on saves, so a hit can restore them."""
         return False
 
     def keeps_prefix_cache(self, world_size: int, checkpoint_named: bool) -> bool:

@@ -94,6 +94,7 @@ from mstar.model.submodule_base import (
     ARNodeInputs,
     ARNodeSubmodule,
     BatchedModelOutput,
+    ChunkingPolicy,
     DeviceLoopback,
     InputSeqLenInfo,
     ModelInputsFromEngine,
@@ -158,7 +159,7 @@ class SampledTokenDecoder(TokenStepNode, ARNodeSubmodule):
     # Requests per media-walk step, of any medium: the largest caps every
     # media walk, captured or not (`max_batch_size`), so a packed step stays
     # near the top bucket (4 fit ~1000 tokens a request: a ~1000 px square
-    # image plus text). Chunked prefill replaces this cap.
+    # image plus text).
     PREFILL_MEDIA_CAPTURE_BATCH_SIZES = [1, 2, 4]
     # A mixed step's token ladder; None runs it on PREFILL_TOKEN_BUCKETS
     MIXED_TOKEN_BUCKETS: list[int] | None = None
@@ -166,6 +167,13 @@ class SampledTokenDecoder(TokenStepNode, ARNodeSubmodule):
     # (a model listing its media walks in its combined walk): its capture then
     # holds the media buffer and its mask, so a replay splices them in.
     MIXED_MEDIA: bool = False
+
+    # The tokens a prompt or mixed step runs at most, on a model that chunks its
+    # prompts (`prompt_chunks`), and a prefill capture bucket, since a step over
+    # it pads to the next bucket up. 2048 measured best on Qwen3.5 0.8B-9B: 1024
+    # costs 3-10% throughput in steps and speculation, 4096 gives back most of
+    # the short-prompt TTFT gain and doubles decode ITL p99 at c48
+    MAX_BATCH_TOKENS = 2048
 
     # False: only decode is captured, and every prefill (text, media, mixed)
     # runs eagerly, for a model whose prefill captures are unmeasured
@@ -223,6 +231,16 @@ class SampledTokenDecoder(TokenStepNode, ARNodeSubmodule):
             self.token_stop = replace(self.token_stop, runtime_check=False, verify_walk=self.DECODE_WALK)
         elif asynchronous:
             raise ValueError(f"{type(self).__name__}: asynchronous verify needs a drafter")
+
+    @classmethod
+    def prompt_chunks(cls, encoders: Sequence[MediaEncoder] = ()) -> tuple[ChunkingPolicy, ...]:
+        """A model's `get_chunking_policies` for this node: a prompt, with the media of ``encoders`` or without, runs in
+        chunks of at most ``MAX_BATCH_TOKENS`` tokens, the decode rows beside a chunk included."""
+        prompts = (cls.PREFILL_WALK, *media_walk_names(encoders))
+        return (
+            ChunkingPolicy(walks=prompts, chunkable=True, max_batch_tokens=cls.MAX_BATCH_TOKENS),
+            ChunkingPolicy(walks=(MIXED,), max_batch_tokens=cls.MAX_BATCH_TOKENS),
+        )
 
     @functools.cached_property
     def device_loopback(self) -> DeviceLoopback | None:

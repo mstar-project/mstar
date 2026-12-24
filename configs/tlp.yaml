@@ -5,10 +5,10 @@ node_groups:
     ranks: [0]
 resources:
   kv_cache:
-    # 4 attention layers (8 KV heads x 128 head_dim x K,V x bf16 = 256 KiB/page at page_size=16; 8 GiB total).
+    # 4 attention layers (8 KV heads x 128 head_dim x K,V x bf16 = 256 KiB/page at page_size=16; 12.8 GiB total).
     page_size: 16
-    max_num_pages: 32768
+    # 32768 for requests, and 62 Mamba states of 320 pages each for the prefix cache
+    max_num_pages: 52608
   mamba_state:
     # 21 Mamba-2 layers (~80 MiB/slot in fp32 SSM + bf16 conv).
     max_slots: 192
-    prefix_slots: 64

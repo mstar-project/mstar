@@ -606,6 +606,15 @@ def _worker_parallelism(
                 f"Resource spec {spec.resource_key} nodes {sorted(spec.nodes)} "
                 "must use the same parallel shape across replicas"
             )
+        if isinstance(spec, KVSpec) and isinstance(spec.config, PagedKVConfig) and spec.config.grows_at_boot and any(
+            per_worker[wid].resource_needs_remote_transfer(spec.nodes, spec.nodes & nodes)
+            for wid, nodes in deployed.items() if spec.nodes & nodes
+        ):
+            yield (
+                f"resources.{spec.resource_key}: max_num_pages can't be auto where the pool's nodes "
+                f"{sorted(spec.nodes)} are placed apart, as prefill and decode: one worker then reads another's pool, "
+                "and both have to be one size. Give it a page count"
+            )
         shared: dict[tuple[str, ...], list[str]] = {}
         for wid, nodes in deployed.items():
             local = spec.nodes & nodes

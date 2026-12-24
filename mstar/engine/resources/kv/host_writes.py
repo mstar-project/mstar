@@ -55,17 +55,17 @@ class HostWrites:
         # Counts the manager's commits. A page queued at count c is final once the step committed at c has
         # run on the device.
         self.commits = 0
-        # cached image ends, which no lookup on the host reads, so they are never queued
-        self._image_ends: set[bytes] = set()
+        # cached image ends and recurrent states, which no lookup on the host reads, so they are never queued
+        self._device_only: set[bytes] = set()
         self._writing: dict[bytes, HostWrite] = {}
         self._in_flight: list[HostWrite] = []
 
     def queue(self, key: bytes | None) -> None:
-        if key is not None and key not in self._image_ends:
+        if key is not None and key not in self._device_only:
             self.queued.setdefault(key, self.commits)
 
-    def add_image_end(self, key: bytes) -> None:
-        self._image_ends.add(key)
+    def keep_off_host(self, key: bytes) -> None:
+        self._device_only.add(key)
 
     def awaits(self, key: bytes) -> bool:
         """Whether the page under ``key`` is queued or being copied and has no copy on the host yet. A key
@@ -76,7 +76,7 @@ class HostWrites:
         """Forget ``keys``, which eviction dropped from the device, and cancel any copy still running."""
         for key in keys:
             self.queued.pop(key, None)
-            self._image_ends.discard(key)
+            self._device_only.discard(key)
             write = self._writing.get(key)
             if write is not None and (write.event is None or not write.event.query()):
                 write.cancelled.add(key)

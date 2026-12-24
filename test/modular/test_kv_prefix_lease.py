@@ -726,9 +726,10 @@ def test_hit_realigns_and_rechecks_windows_after_snapshot_truncation():
     rooted = [fingerprint(ROOT, key) for key in _keys(tokens)]
     # Drop window page 8 (tokens 64-72), needed at 80 tokens but NOT at 96 tokens (window 72-96).
     kv._index._remove(kv._index.page_for(kv._window_key(rooted[kv._ends_on(1, 8)], 1, 8)))
-    kv.bind_snapshots(SimpleNamespace(restorable=lambda keys: min(len(keys), 5), filed=0))
+    kv._states["state"] = SimpleNamespace(longest=lambda keys: min(len(keys), 5), find=lambda key: None)
     kv.ingest_request("b", KVReqConfig(prefix_keys={"main": _keys(tokens)}, kv_layout=_layout(100)))
     kv._root_chain(kv._streams["b"]["main"].chain)
+    kv.ask("b", NODE, WALK)
     assert kv._hit("b", NODE, WALK, None)[0] == 4, "snapshot truncation skipped checking window pages at 80"
 
     # Case 2: non-divisible _hit_unit=24 (page_size=12, window_page=8); snapshot cap of 3 pages (36) realigns to 24.
@@ -747,9 +748,10 @@ def test_hit_realigns_and_rechecks_windows_after_snapshot_truncation():
     kv2.ingest_request("a", KVReqConfig(prefix_keys={"main": k2}, kv_layout=_layout(len(t2))))
     _grow(kv2, "a", len(t2))
     kv2.remove_request("a")
-    kv2.bind_snapshots(SimpleNamespace(restorable=lambda keys: min(len(keys), 3), filed=0))
+    kv2._states["state"] = SimpleNamespace(longest=lambda keys: min(len(keys), 3), find=lambda key: None)
     kv2.ingest_request("b", KVReqConfig(prefix_keys={"main": k2}, kv_layout=_layout(len(t2))))
     kv2._root_chain(kv2._streams["b"]["main"].chain)
+    kv2.ask("b", NODE, WALK)
     assert kv2._hit("b", NODE, WALK, None)[0] == 2, "snapshot truncation did not realign to _hit_unit"
 
 

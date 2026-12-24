@@ -1,5 +1,11 @@
 model: "qwen3_omni"
 max_seq_len: 32768
+# The Thinker's KV pool takes what boot leaves of this share of the GPU. The rest is mostly for images
+# and video, which wait until there is room.
+gpu_memory_fraction: 0.9
+resources:
+  thinker_kv:
+    max_num_pages: auto
 node_groups:
   # Thinker LLM (text + audio + vision) on 2 GPUs, TP=2.
   # ParallelAttention + ParallelSparseMoeBlock (no shared expert) shard

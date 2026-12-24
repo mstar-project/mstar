@@ -72,6 +72,12 @@ def max_image_pixels() -> int:
     return _positive_int_env("MSTAR_MAX_IMAGE_PIXELS", DEFAULT_MAX_IMAGE_PIXELS)
 
 
+def largest_image_patches(image_processor) -> int:
+    """The most patches one image makes: what the processor resizes the largest to, or fewer under a lower
+    ``MSTAR_MAX_IMAGE_PIXELS``."""
+    return min(image_processor.size["longest_edge"], max_image_pixels()) // image_processor.patch_size ** 2
+
+
 def max_video_pixels() -> int:
     """``MSTAR_MAX_VIDEO_PIXELS``: pixels a request's videos may decode to,
     summed over the frames the loader decodes from each."""

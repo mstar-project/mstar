@@ -35,7 +35,7 @@ The BF16 weights are about 60 GB. The default layout is sized for one 141 GB GPU
      {"file": "muse_glimmer_tp2.yaml", "gpus": 2, "name": "TP2", "use": "Two 80 GB GPUs. The model has two KV heads, so TP past 2 replicates the KV cache and saves no memory."}]}
 ]} />
 
-Both configs keep 2048 KV pages. Each request holds every token of the global layers but only about the last 2048 tokens of the sliding ones, and the prefix cache keeps both (set `prefix_cache_tp: true` on TP2).
+Both configs size the [KV pool at boot](/reference/config#auto-pools). On one H200 that is about 9,400 pages. Each request holds every token of the global layers but only about the last 2048 tokens of the sliding ones, and the prefix cache keeps both.
 
 ## Send a request {#request}
 
