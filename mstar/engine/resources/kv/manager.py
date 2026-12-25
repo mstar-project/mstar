@@ -4500,12 +4500,12 @@ class KVManager(AttentionResource):
             return self._reload_pages(rid) <= self._reload_room(rid)
 
     def _reload_room(self, rid: str) -> int:
-        """The room ``rid``'s reload may take: its allotment as well when it was allotted for the reload, and
-        otherwise the room alone, since the offload took the pages off the allotment and the reload puts them
-        back."""
+        """The room ``rid``'s reload may take: its allotment as well when it was allotted for the reload, less what
+        it keeps past the reload, and otherwise the room alone, since the offload took the pages off the allotment
+        and the reload puts them back."""
         allotment = self._allotments.get(rid)
         if allotment is not None and allotment.returning is not None:
-            return self._allowance(rid)
+            return self._allowance(rid) - allotment.returning
         return self._room_for(rid)
 
     def _reload_pages(self, rid: str) -> int:
