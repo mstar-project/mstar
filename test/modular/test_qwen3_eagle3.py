@@ -128,6 +128,27 @@ def test_greedy_output_is_plain_greedy_whatever_the_drafts(ckpt, k, first_wrong,
     assert accepted[want] >= len(driver.accepted) - len(PROMPTS), accepted
 
 
+def test_a_chat_dropped_before_every_step_writes_the_same_reply_from_the_same_drafts(ckpt):
+    """Its rebuild writes the prompt and the tokens its runs emitted, for the target and the drafter. The last of its
+    three drafts is always wrong, so each run ends inside its block."""
+    refs = _references(ckpt[0])
+    rid, prompt = next(iter(PROMPTS.items()))
+    model = _model(ckpt)
+    eng, sub = engine(model)
+    driver = Driver(eng, model)
+    driver.sub, record, seeds = sub, [], []
+    _both(forced_drafts(refs, lambda j: j == 2, record), _seeds(seeds))(sub, driver)
+    driver.add(rid, prompt, MAX)
+    driver.prefill([rid])
+    stopped = False
+    while not stopped:
+        driver.rebuild(rid)
+        stopped = driver.step([rid])[rid]
+    assert driver.out[rid] == _replies(refs)[rid]
+    assert set(driver.accepted[:-1]) == {2}, "every run was a whole block or one token"
+    _check_drafts(driver, PROMPTS, driver.out, record, seeds, least=1)
+
+
 @pytest.mark.parametrize("mode", ["synchronous", "asynchronous"])
 def test_the_real_drafter_decodes_plain_greedy(ckpt, mode):
     """Asynchronous here runs on the host's plan, as `test_qwen3_dspark.py`'s does; `test_qwen3_eagle3_device.py` runs

@@ -807,7 +807,7 @@ class KVReqConfig(ResourceReqConfig):
         since its positions outrun what it keeps.
 
         Also when the labels ``spec.nodes`` open would hold more pages at the caps than the pool
-        has for requests. The pool admits a preemptible request on its prompt alone, so a request this
+        has for requests. The pool reserves only a preemptible request's prompt, so a request this
         large would be admitted and then could not finish even alone in an empty pool.
 
         ``RuntimeError`` (the model's fault, a 500) when ``spec`` keeps a window and a label's layout has no

@@ -16,6 +16,7 @@ from mstar.engine.state.calls import SamplerHandle  # noqa: E402
 from mstar.engine.state.contract import Sampler  # noqa: E402
 from mstar.engine.verify_cut import (  # noqa: E402
     VERIFY_ACCEPTED,
+    VERIFY_EMITTED,
     VERIFY_STOPPED,
     VERIFY_TOKENS,
     SpecCounts,
@@ -91,6 +92,7 @@ def test_a_stop_id_in_the_run_ends_it_and_the_reply_and_one_past_the_run_does_no
     # row 1 kept 2 tokens, and its EOS is the third, which it never emits
     assert _runs(outputs) == {0: [1, EOS], 1: [5, 6]}
     assert host.buffers[VERIFY_STOPPED].tolist() == [True, False]
+    assert host.buffers[VERIFY_EMITTED].tolist() == [2, 2], "a rebuild would write ids the reply never had"
 
 
 def test_ignore_eos_runs_past_a_stop_id():
