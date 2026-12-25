@@ -603,8 +603,6 @@ ignore = [
 "mstar/utils/threads.py" = ["TID251"]
 # Intentional star-import re-export of the graph base API.
 "mstar/graph/graph_io.py" = ["F403", "F405"]
-# Imports are deliberately placed after a module-level pytest.skip().
-"test/modular/test_phase1.py" = ["E402"]
 # Imports are deliberately placed after module-level pytest.importorskip().
 "test/rust/*.py" = ["E402"]
 # Vendored from vLLM and kept diffable against upstream; see its docstring.
