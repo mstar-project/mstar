@@ -350,6 +350,12 @@ class CpuSelectionTests(unittest.TestCase):
         commands = [line.strip() for line in workflow if not line.strip().startswith("#")]
         self.assertIn(" ".join(CPU_TEST_PATHS), commands)
 
+    def test_the_shards_name_a_stuck_test(self):
+        # plugins aren't loaded on their own there, so --timeout alone would stop the run at its arguments
+        workflow = (REPO_ROOT / ".github/workflows/ci.yml").read_text()
+        self.assertIn('PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"', workflow)
+        self.assertRegex(workflow, r"-p shard_plugin .* -p pytest_timeout --timeout=\d+\n")
+
     def test_the_tp_simulation_runs_in_a_job_of_its_own(self):
         workflow = (REPO_ROOT / ".github/workflows/ci.yml").read_text()
         self.assertTrue((REPO_ROOT / TP_SIM).is_file())

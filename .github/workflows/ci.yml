@@ -103,8 +103,9 @@ jobs:
     timeout-minutes: 25
     env:
       # The CPU Core shards' pytest arguments; MSTAR_CI_SHARD picks each one's files.
+      # --timeout names a stuck test. The slowest one takes about 80 s on these runners.
       CPU_CORE: >-
-        -p shard_plugin -n 4 --dist worksteal
+        -p shard_plugin -n 4 --dist worksteal -p pytest_timeout --timeout=300
         --ignore=test/modular/test_tp_async_lockstep_sim.py
         test/modular test/distributed test/chatterbox test/kokoro test/omnivoice test/sampling_test mstar/model/*/tests benchmark/worker_phases benchmark/kernels
     strategy:
@@ -373,7 +374,7 @@ jobs:
           # held to transformers 5.24.1's range as CPU Core gets it, since 1.0
           # drops the 0.x API the stand-in builds with;
           # silero-vad only for its bundled ONNX file, so without its torchaudio.
-          uv pip install pytest==9.2.0 pytest-xdist==3.8.0 msgpack numpy pyyaml \
+          uv pip install pytest==9.2.0 pytest-xdist==3.8.0 pytest-timeout msgpack numpy pyyaml \
             prometheus-client pydantic soundfile websockets aiohttp onnxruntime "tokenizers>=0.23.1,<0.24"
           uv pip install --no-deps silero-vad
           # cpu torch + triton: the arena test imports the tensor-transport
@@ -394,7 +395,7 @@ jobs:
         run: |
           # most of test/rust skips without the server
           python -c 'from mstar.api_server.rust_frontend import find_server_binary; print(find_server_binary())'
-          pytest test/rust/ -v -n 4 --dist worksteal
+          pytest test/rust/ -v -n 4 --dist worksteal --timeout=300
   # The required check "rust-transport": it passes only when the cargo tests and
   # the interop tests both passed, or a docs-only pull request skipped both, and
   # runs on every event the workflow runs on.
