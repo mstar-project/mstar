@@ -301,6 +301,48 @@ def test_a_decode_step_reads_no_value_past_a_rows_keys():
     _check(got, _reference(q, layer, rows, rel, sinks, gate, None)[0])
 
 
+@pytest.mark.parametrize("span", [1, 8])
+def test_two_ctas_per_sm_write_the_same_bits_as_one(span, monkeypatch):
+    """A decode (``span`` 1) and a verify (8) launch of 64 rows on a window layer, with one CTA per SM and with two.
+    The rows hold up to four windows of keys, the first none before this step, and the slots past the last row's keys
+    hold NaN."""
+    from mstar.engine.resources import AttentionStep, StepContext
+    from mstar.engine.resources.attn import rel_bias_vllm
+    from mstar.engine.resources.attn.rel_bias import RelBiasAttentionManager
+    from mstar.engine.resources.attn.rel_bias_reference import shear_bias
+    from mstar.engine.resources.kv.cache import kv_planes
+    from mstar.engine.resources.kv.config import KVLayout
+
+    dev, dt = torch.device("cuda"), torch.bfloat16
+    if not rel_bias_vllm.use_sm100_kernels(dev):
+        pytest.skip("only the SM100 and SM103 kernel runs two CTAs per SM")
+    cfg, cache = _inkling_pool(160, seed=5)
+    page = cfg.groups[1].page_size
+    layer = cache.layer_view(INKLING_WINDOW[0])
+    g = torch.Generator(device="cuda").manual_seed(5)
+    lengths = [0, *torch.randint(1, 4096, (62,), generator=torch.Generator().manual_seed(5)).tolist(), 1500]
+    rows = _scattered_rows([(n, span) for n in lengths], layer.shape[0] - 1, page, g)
+    rows[-1][0][-1] = layer.shape[0] - 1  # a page no other row reads
+    kv_planes(layer, KVLayout.INTERLEAVED)[1][-1, (1500 + span) % page:] = float("nan")
+    manager = RelBiasAttentionManager(
+        kv_cache="kv", device=dev, dtype=dt, kv_config=cfg, position_bias=1024, sinks=True, output_gate=True,
+        sliding_window=1024, layers=INKLING_WINDOW, verify_span=8, decode=True,
+    )
+    manager.plan(AttentionStep(causal=True, verify=span > 1), StepContext(
+        request_ids=tuple(range(64)), graph_walk="decode", slot=0, capture=False,
+        plan_results={"kv": _plan_outputs(rows, page, 1)},
+    ))
+    shapes = [(64 * span, 24, 128), (64 * span, 24, 1024), (64 * span, 24), (64 * span, 24 * 128)]
+    q, rel, sinks, gate = (torch.randn(*s, device="cuda", dtype=dt, generator=g) for s in shapes)
+    bias_logits = shear_bias(rel, *manager.read_rows("main"), 1024)
+    out = {}
+    for ctas in (1, 2):
+        monkeypatch.setattr(rel_bias_vllm, "_ctas_per_sm", lambda *_, ctas=ctas: ctas)
+        out[ctas] = manager.run(q, kv_cache_layer=layer, bias_logits=bias_logits, sinks=sinks, gate=gate)
+    assert out[1].isfinite().all()
+    assert torch.equal(out[1], out[2]), "two CTAs per SM changed the output"
+
+
 def test_a_rows_table_runs_on_in_sink_pages_to_its_last_key_block():
     """In 16-token pages a row's table runs on in 7 sink pages past its last, to the end of the 128-key block vLLM's
     decode kernel reads, eager and captured. Under a window of 32 tokens a captured decode row's table holds the 3

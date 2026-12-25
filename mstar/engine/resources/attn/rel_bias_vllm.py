@@ -33,12 +33,16 @@ The kernels and the plans are vLLM's as they are, but for these changes:
   and a page another request wrote NaN to would carry it into this one's output. It costs the split that holds a
   row's last key one pass over that block's values in shared memory: on one B300, rows of 1800 keys, 0.6 to 0.8 us
   of 7 to 9 at one row and 2.2 to 2.9 us of 68 to 105 at 64 rows; nothing measurable at 32K keys and past;
+- a window launch of many rows runs two CTAs of the decode kernel per SM (`_ctas_per_sm`), where vLLM's always runs one.
+  To fit a CTA into half an SM, its keys and values share one ring of stages, where vLLM's have a ring each. The output
+  is the same bit for bit;
 - the decode launch asks a token's query heads to lie ``head_dim`` apart only of the SM100 kernel, which reads them
   so, and only where there is a second head to read; vLLM asks it of every query, where its Triton kernel takes the
   query's strides.
 """
 
 import functools
+import math
 
 import numpy as np
 import torch
@@ -124,7 +128,8 @@ def plan_attention(
 
 
 _VERIFY_BLOCK_M = 64
-_VERIFY_STAGES = 3
+# A stage holds one key block's keys, or its values.
+_VERIFY_STAGES = 6
 
 
 def decode_tile_fits(max_query_len: int, group: int) -> bool:
@@ -162,6 +167,16 @@ def plan_decode_attention(
             return triton.cdiv(rel_extent - 1, _FA4_BLOCK_N) + 1
         return 5 if work <= 16 else 3 if work <= 32 else 2 if work <= 64 else 1
     return max(1, num_sms // work, min(num_sms // 8, 6 * num_sms // work))
+
+
+def _ctas_per_sm(window: int, num_ctas: int, num_sms: int) -> int:
+    """How many CTAs of a launch share an SM's shared memory, tensor memory and registers.
+
+    On a B300 two at once take about 1.7 times as long as one, so two rounds of pairs last as long as 3.4 rounds of
+    single CTAs, and a launch of fewer CTAs can be slower in pairs. A full layer runs one: its longest row can end
+    without a partner, and it loads slower with half the stages.
+    """
+    return 2 if window and num_ctas >= 3.4 * num_sms else 1
 
 
 _EX2_ASM = tl.constexpr("ex2.approx.ftz.f32 $0, $1;")
@@ -443,8 +458,7 @@ def _gl_lg2(x):
 @gluon.jit
 def _verify_load_block(
     kv_desc,
-    k_smem,
-    v_smem,
+    kv_smem,
     kv_ready,
     BlockTable,
     req,
@@ -465,23 +479,24 @@ def _verify_load_block(
     SUB: gl.constexpr = min(PAGE, BLOCK_N)
     block_table = BlockTable + req * stride_bt
     key = (n_first + i * num_splits) * BLOCK_N
-    stage = i % STAGES
-    _bw.mbarrier.expect(kv_ready.index(stage), 2 * BLOCK_N * D * 2)
+    k = 2 * i % STAGES
+    v = (2 * i + 1) % STAGES
+    _bw.mbarrier.expect(kv_ready.index(k), BLOCK_N * D * 2)
+    _bw.mbarrier.expect(kv_ready.index(v), BLOCK_N * D * 2)
     for t in gl.static_range(BLOCK_N // SUB):
         page = gl.load(block_table + (key + t * SUB) // PAGE)
         row = page * page_rows + kv_head * head_rows + (key + t * SUB) % PAGE
-        k_dst = k_smem.index(stage).slice(t * SUB, SUB)
-        v_dst = v_smem.index(stage).slice(t * SUB, SUB)
+        k_dst = kv_smem.index(k).slice(t * SUB, SUB)
+        v_dst = kv_smem.index(v).slice(t * SUB, SUB)
         col = kv_head * head_cols
-        _bw.tma.async_load(kv_desc, [row, col], kv_ready.index(stage), k_dst)
-        _bw.tma.async_load(kv_desc, [row, col + D], kv_ready.index(stage), v_dst)
+        _bw.tma.async_load(kv_desc, [row, col], kv_ready.index(k), k_dst)
+        _bw.tma.async_load(kv_desc, [row, col + D], kv_ready.index(v), v_dst)
 
 
 @gluon.jit
 def _verify_load(
     kv_desc,
-    k_smem,
-    v_smem,
+    kv_smem,
     kv_ready,
     kv_empty,
     BlockTable,
@@ -502,11 +517,12 @@ def _verify_load(
 ):
     """Stream the split's K/V blocks after the first `num_pre`."""
     for i in range(num_pre, num_iters):
-        _bw.mbarrier.wait(kv_empty.index(i % STAGES), (i // STAGES & 1) ^ 1)
+        for t in gl.static_range(2):
+            stage = (2 * i + t) % STAGES
+            _bw.mbarrier.wait(kv_empty.index(stage), ((2 * i + t) // STAGES & 1) ^ 1)
         _verify_load_block(
             kv_desc,
-            k_smem,
-            v_smem,
+            kv_smem,
             kv_ready,
             BlockTable,
             req,
@@ -533,7 +549,7 @@ if TRITON_39:
         layout: gl.constexpr = _bw.TensorMemoryLayout(
             (BLOCK_M, 2 * BLOCK_N), col_stride=1
         )
-        p = s_tmem.reinterpret(gl.bfloat16, [2, BLOCK_M, 2 * BLOCK_N], layout)
+        p = s_tmem.reinterpret(gl.bfloat16, [s_tmem.shape[0], BLOCK_M, 2 * BLOCK_N], layout)
         return p.index(b).slice(0, BLOCK_N)
 
 else:
@@ -544,15 +560,14 @@ else:
         layout: gl.constexpr = _bw.TensorMemoryLayout(
             (BLOCK_M, 2 * BLOCK_N), col_stride=1
         )
-        p = s_tmem._reinterpret(gl.bfloat16, [2, BLOCK_M, 2 * BLOCK_N], layout)
+        p = s_tmem._reinterpret(gl.bfloat16, [s_tmem.shape[0], BLOCK_M, 2 * BLOCK_N], layout)
         return p.index(b).slice(0, BLOCK_N)
 
 
 @gluon.jit
 def _verify_mma(
     q_smem,
-    k_smem,
-    v_smem,
+    kv_smem,
     s_tmem,
     o_tmem,
     kv_ready,
@@ -566,28 +581,38 @@ def _verify_mma(
     BLOCK_N: gl.constexpr,
     STAGES: gl.constexpr,
 ):
-    """Issue S = Q K^T for block i, then O += P V for block i - 1."""
-    for i in range(num_iters + 1):
+    """Issue S = Q K^T for block i, then O += P V for block i - 1, or i with one S buffer.
+
+    With one buffer or two, nothing waits for O += P V to read its P before the next S is written over it. PTX orders
+    the two: a warp's tcgen05.mma reads A before its next one writes D (PTX ISA 9.4, pipelined tcgen05 instructions).
+    """
+    BUFFERS: gl.constexpr = s_tmem.shape[0]
+    for i in range(num_iters + BUFFERS - 1):
         if i < num_iters:
-            stage = i % STAGES
-            _bw.mbarrier.wait(kv_ready.index(stage), i // STAGES & 1)
+            t = 2 * i
+            stage = t % STAGES
+            _bw.mbarrier.wait(kv_ready.index(stage), t // STAGES & 1)
             _bw.tcgen05_mma(
                 q_smem,
-                k_smem.index(stage).permute((1, 0)),
-                s_tmem.index(i % 2),
+                kv_smem.index(stage).permute((1, 0)),
+                s_tmem.index(i % BUFFERS),
                 use_acc=False,
-                mbarriers=[s_ready.index(i % 2)],
+                mbarriers=[kv_empty.index(stage), s_ready.index(i % 2)],
+                mbarrier_preds=[t + STAGES < 2 * num_iters, True],
             )
-        if i > 0:
-            j = i - 1
+        j = i + 1 - BUFFERS
+        if j >= 0:
+            t = 2 * j + 1
+            stage = t % STAGES
+            _bw.mbarrier.wait(kv_ready.index(stage), t // STAGES & 1)
             _bw.mbarrier.wait(p_ready.index(j % 2), j // 2 & 1)
             _bw.tcgen05_mma(
-                _verify_p(s_tmem, j % 2, BLOCK_M, BLOCK_N),
-                v_smem.index(j % STAGES),
+                _verify_p(s_tmem, j % BUFFERS, BLOCK_M, BLOCK_N),
+                kv_smem.index(stage),
                 o_tmem,
                 use_acc=j > 0,
-                mbarriers=[kv_empty.index(j % STAGES), o_done],
-                mbarrier_preds=[j + STAGES < num_iters, i < num_iters],
+                mbarriers=[kv_empty.index(stage), o_done],
+                mbarrier_preds=[t + STAGES < 2 * num_iters, j + 1 < num_iters],
             )
     if num_iters > 0:
         _bw.tcgen05_commit(o_final)
@@ -597,7 +622,8 @@ def _verify_mma(
 def _verify_softmax(
     s_tmem,
     o_tmem,
-    v_smem,
+    kv_smem,
+    kv_ready,
     s_ready,
     p_ready,
     o_done,
@@ -649,6 +675,7 @@ def _verify_softmax(
     than the lazy-rescale threshold, after the previous P @ V completed.
     """
     num_warps: gl.constexpr = gl.num_warps()
+    BUFFERS: gl.constexpr = s_tmem.shape[0]
     s_layout: gl.constexpr = s_tmem.index(0).get_reg_layout(num_warps)
     o_layout: gl.constexpr = o_tmem.get_reg_layout(num_warps)
     v_layout: gl.constexpr = gl.BlockedLayout([1, 8], [4, 8], [num_warps, 1], [1, 0])
@@ -690,7 +717,7 @@ def _verify_softmax(
                 other=0.0,
             )
         _bw.mbarrier.wait(s_ready.index(i % 2), i // 2 & 1)
-        s = s_tmem.index(i % 2).load(s_layout)
+        s = s_tmem.index(i % BUFFERS).load(s_layout)
         emu = emu_col
         if n >= n_bias:
             if not DRAFT:
@@ -716,11 +743,13 @@ def _verify_softmax(
         x = gl.fma(s, scale_log2, -(m_use * scale_log2)[:, None])
         p = gl.where(emu[None, :], _gl_ex2_emu(x), _gl_ex2(x))
         l_i = l_i * alpha + gl.sum(p, 1)
-        _verify_p(s_tmem, i % 2, BLOCK_M, BLOCK_N).store(p.to(gl.bfloat16))
+        _verify_p(s_tmem, i % BUFFERS, BLOCK_M, BLOCK_N).store(p.to(gl.bfloat16))
         if (n + 1) * BLOCK_N > seqlen_k:
             # M*: the slots of the last block past the request's keys hold what their pages held before, which a
             # zero of P doesn't cancel in P @ V if it is NaN or infinite: zero their values first.
-            v_tile = v_smem.index(i % STAGES)
+            t = 2 * i + 1
+            _bw.mbarrier.wait(kv_ready.index(t % STAGES), t // STAGES & 1)
+            v_tile = kv_smem.index(t % STAGES)
             v = v_tile.load(v_layout)
             v_keys = n * BLOCK_N + gl.arange(0, BLOCK_N, gl.SliceLayout(1, v_layout))
             v_tile.store(gl.where((v_keys < seqlen_k)[:, None], v, gl.full([BLOCK_N, D], 0.0, gl.bfloat16, v_layout)))
@@ -813,6 +842,7 @@ def _rel_verify_kernel(
     BLOCK_N: gl.constexpr,
     FA_BLOCK: gl.constexpr,
     STAGES: gl.constexpr,
+    BUFFERS: gl.constexpr,
     FUSE_GATE: gl.constexpr,
     DRAFT: gl.constexpr,
     WINDOW: gl.constexpr,
@@ -821,7 +851,7 @@ def _rel_verify_kernel(
 
     One CTA holds all of a request's queries for one KV head (M = 64 rows of
     tokens x GQA group): a TMA warp streams K/V, an MMA warp runs tcgen05
-    S = Q K^T into double-buffered tensor memory and O += P V, and the
+    S = Q K^T into `BUFFERS` tensor memory buffers and O += P V, and the
     default warps run the softmax and write the partials. Split `s` takes
     key blocks `s, s + num_splits, ...` (of the window, for local layers).
     `Rel` holds the sheared relative logits of `attention_prologue`: key
@@ -870,13 +900,12 @@ def _rel_verify_kernel(
 
     s_layout: gl.constexpr = _bw.TensorMemoryLayout((BLOCK_M, BLOCK_N), col_stride=1)
     o_layout: gl.constexpr = _bw.TensorMemoryLayout((BLOCK_M, D), col_stride=1)
-    k_smem = gl.allocate_shared_memory(
+    kv_smem = gl.allocate_shared_memory(
         gl.bfloat16, [STAGES, BLOCK_N, D], kv_desc.layout
     )
-    v_smem = gl.allocate_shared_memory(
-        gl.bfloat16, [STAGES, BLOCK_N, D], kv_desc.layout
+    s_tmem = _bw.allocate_tensor_memory(
+        gl.float32, [BUFFERS, BLOCK_M, BLOCK_N], s_layout
     )
-    s_tmem = _bw.allocate_tensor_memory(gl.float32, [2, BLOCK_M, BLOCK_N], s_layout)
     o_tmem = _bw.allocate_tensor_memory(gl.float32, [BLOCK_M, D], o_layout)
     bar_layout: gl.constexpr = _bw.mbarrier.MBarrierLayout()
     kv_ready = gl.allocate_shared_memory(gl.int64, [STAGES, 1], bar_layout)
@@ -899,13 +928,12 @@ def _rel_verify_kernel(
     # Key blocks before the new tokens were cached by earlier steps: load the
     # first of them while the producer of Q and the new keys (PDL) finishes.
     num_old = gl.maximum(gl.cdiv(past // BLOCK_N - n_first, num_splits), 0)
-    num_pre = gl.minimum(gl.minimum(num_old, num_iters), STAGES)
-    for i in gl.static_range(STAGES):
+    num_pre = gl.minimum(gl.minimum(num_old, num_iters), STAGES // 2)
+    for i in gl.static_range(STAGES // 2):
         if i < num_pre:
             _verify_load_block(
                 kv_desc,
-                k_smem,
-                v_smem,
+                kv_smem,
                 kv_ready,
                 BlockTable,
                 req,
@@ -936,7 +964,8 @@ def _rel_verify_kernel(
                 (
                     s_tmem,
                     o_tmem,
-                    v_smem,
+                    kv_smem,
+                    kv_ready,
                     s_ready,
                     p_ready,
                     o_done,
@@ -984,8 +1013,7 @@ def _rel_verify_kernel(
                 _verify_load,
                 (
                     kv_desc,
-                    k_smem,
-                    v_smem,
+                    kv_smem,
                     kv_ready,
                     kv_empty,
                     BlockTable,
@@ -1009,8 +1037,7 @@ def _rel_verify_kernel(
                 _verify_mma,
                 (
                     q_smem,
-                    k_smem,
-                    v_smem,
+                    kv_smem,
                     s_tmem,
                     o_tmem,
                     kv_ready,
@@ -1204,6 +1231,7 @@ def _launch_rel_verify(
     kv_rows = key_cache.as_strided(
         ((num_blocks - 1) * page_rows + (num_kv_heads - 1) * head_rows + page, slot_stride), (slot_stride, 1)
     )
+    per_sm = _ctas_per_sm(window, math.prod(grid), _num_sms(q.device))
     block = [min(page, _FA4_BLOCK_N), head_dim]
     kv_desc = TensorDescriptor.from_tensor(
         kv_rows, block, gl.NVMMASharedLayout.get_default_for(block, gl.bfloat16)
@@ -1241,10 +1269,12 @@ def _launch_rel_verify(
         BLOCK_M=_VERIFY_BLOCK_M,
         BLOCK_N=_FA4_BLOCK_N,
         FA_BLOCK=_FA4_BLOCK_N,
-        STAGES=_VERIFY_STAGES,
+        STAGES=_VERIFY_STAGES // per_sm,
+        BUFFERS=2 // per_sm,
         FUSE_GATE=fuse_gate,
         DRAFT=draft,
         WINDOW=window,
         num_warps=4,
+        maxnreg=256 // per_sm,
         launch_pdl=True,
     )
