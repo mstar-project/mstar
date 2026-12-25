@@ -54,6 +54,7 @@ from dataclasses import replace
 from time import perf_counter
 from typing import Any
 
+import numpy as np
 import torch
 
 from mstar.communication.tensors import NameToTensorList
@@ -101,6 +102,10 @@ from mstar.model.submodule_base import (
 )
 from mstar.utils.h2d import to_device_nonblocking
 from mstar.utils.profiler import PHASE_PERIOD, PhaseLaps, phase_record
+
+# How far a media prompt through each of its tokens moves the position counter,
+# a host array in the row's ``tensor_inputs`` where the model places its media
+MEDIA_ADVANCES = "media_advances"
 
 
 class SampledTokenDecoder(TokenStepNode, ARNodeSubmodule):
@@ -161,10 +166,6 @@ class SampledTokenDecoder(TokenStepNode, ARNodeSubmodule):
     # (a model listing its media walks in its combined walk): its capture then
     # holds the media buffer and its mask, so a replay splices them in.
     MIXED_MEDIA: bool = False
-    # Whether the model chunks its media prompt rows (a chunkable
-    # ``ChunkingPolicy`` on its media walks): their lengths are then reported
-    # before prepare, so a token budget can cut them (`split_inputs`).
-    CHUNKS_MEDIA: bool = False
     # Only for a drafter that consumes media through the target's hidden states.
     DRAFT_MEDIA = False
 
@@ -283,9 +284,8 @@ class SampledTokenDecoder(TokenStepNode, ARNodeSubmodule):
         position counter, for a model whose media do not take one position
         per token (MRoPE). ``start`` is the counter's value, ``layout`` the
         walk's ``MEDIA_LAYOUT`` (each run's offset, tokens and grid). Built on
-        the host, from the layout alone: the scaffold moves them to the device,
-        and a chunked row's cut rebuilds them (`split_inputs`). The default,
-        ``(None, None)``, leaves the array to place every token."""
+        the host, from the layout alone: the scaffold moves them to the device.
+        The default, ``(None, None)``, leaves the array to place every token."""
         return None, None
 
     def bind_state(self, handles: Mapping[str, Any]) -> None:
@@ -450,6 +450,9 @@ class SampledTokenDecoder(TokenStepNode, ARNodeSubmodule):
         start = self.next_position(fwd_info.rid_handle)
         pos_ids, advance = self.prompt_positions(start, layout, ids.shape[0])
         if pos_ids is not None:
+            # kept for `split_inputs`, since the positions leave the host here
+            through = np.maximum.accumulate(pos_ids.numpy().max(axis=0)) + 1 - start
+            media[MEDIA_ADVANCES] = torch.from_numpy(through)
             pos_ids = to_device_nonblocking(pos_ids, self.get_device())
         return ARNodeInputs(
             input_seq_len=ids.shape[0],
@@ -487,10 +490,8 @@ class SampledTokenDecoder(TokenStepNode, ARNodeSubmodule):
     ) -> InputSeqLenInfo | None:
         if graph_walk == self.DECODE_WALK:
             return InputSeqLenInfo(self._drafts + 1)
-        # a media row's ids hold a pad per media token, so they measure it; it
-        # is left unmeasured, and admitted whole, unless the model chunks it
-        media = self.CHUNKS_MEDIA and graph_walk in self._media_walks
-        if (graph_walk == self.PREFILL_WALK or media) and "text_inputs" in inputs:
+        # a media row's ids hold a pad per media token, so they measure it
+        if (graph_walk == self.PREFILL_WALK or graph_walk in self._media_walks) and "text_inputs" in inputs:
             return InputSeqLenInfo(inputs["text_inputs"][0].shape[0])
         return None
 
@@ -508,30 +509,26 @@ class SampledTokenDecoder(TokenStepNode, ARNodeSubmodule):
         cut = super().split_inputs(
             graph_walk, fwd_info, replace(inputs, tensor_inputs={}, resource_step_info=None), start, end,
         )
-        layout = fwd_info.step_metadata.get(MEDIA_LAYOUT) or {}
         mask = inputs.tensor_inputs.get(MEDIA_MASK)
         if mask is not None:
-            a, b = int(mask[:start].sum()), int(mask[:end].sum())
+            # numpy counts on this thread, where torch would wake its whole CPU pool at every cut
+            a, b = (int(np.count_nonzero(mask[:t].numpy())) for t in (start, end))
             # a chunk without media carries none, as a row without media does
             if b > a:
                 cut.tensor_inputs = {MEDIA_EMBEDS: inputs.tensor_inputs[MEDIA_EMBEDS][a:b], MEDIA_MASK: mask[start:end]}
         if inputs.resource_step_info is not None:
-            through = self._advance_through(layout, inputs, end) - self._advance_through(layout, inputs, start)
-            cut.resource_step_info = through
+            cut.resource_step_info = self._advance_through(inputs, end) - self._advance_through(inputs, start)
         return cut
 
-    def _advance_through(self, layout: Mapping, inputs: ARNodeInputs, t: int) -> int:
+    @staticmethod
+    def _advance_through(inputs: ARNodeInputs, t: int) -> int:
         """How far a media row's first ``t`` tokens move the position counter:
-        one past the largest position they hold, from the row's first. The
-        row's own positions are on the device by now, so they are rebuilt on
-        the host from the layout (based at 0: the advance doesn't depend on
-        where the row starts)."""
+        one past the largest position they hold, from the row's first."""
         if t == 0:
             return 0
         if t >= inputs.input_seq_len:
             return int(inputs.resource_step_info)
-        pos, _ = self.prompt_positions(0, layout, inputs.input_seq_len)
-        return int(pos[..., :t].max()) + 1
+        return int(inputs.tensor_inputs[MEDIA_ADVANCES][t - 1])
 
     def speculative_input_seq_len(
         self, graph_walk: str, fwd_info: CurrentForwardPassInfo, prev_seq_len: int,

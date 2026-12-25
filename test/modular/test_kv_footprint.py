@@ -113,21 +113,12 @@ def test_a_window_denoised_before_its_commit_counts_once():
 
 def test_a_window_holds_every_span_its_one_step_writes():
     """The VLM scaffold writes a media prompt as text and pad runs, a span each, in one step. Sizing the window by its
-    largest span left a 1024-token window 128 pages of 16 for a step that writes 191, the most it holds: the decode
-    steps after it hold the window and a token."""
+    largest span left a 1024-token window 128 pages of 16 for a step that writes 191."""
     lengths, caps, policy = (200, 1000, 800, 1000, 50), {"decode_loop": 100}, RetentionPolicy(context_budget=1024)
     spans = tuple(PrefixSpan(length, length, "w", opens_step=i == 0) for i, length in enumerate(lengths))
     split = StreamLayout(spans=spans, growth=(("decode_loop", 1),))
     whole = StreamLayout(spans=_spans(sum(lengths)), growth=(("decode_loop", 1),))
 
-    assert split.pages(caps, 16, policy) == whole.pages(caps, 16, policy) == 191, (
+    assert split.pages(caps, 16, policy) == whole.pages(caps, 16, policy) == 197, (
         "the window group would hold fewer pages than the step that writes the prompt"
     )
-
-
-def test_a_window_holds_a_prompt_step_that_follows_the_growth():
-    """A 1024-token window in pages of 64, a 64-token prompt, 10,000 decoded tokens, then a 2,000-token prompt. The
-    second prompt's step holds the window and all it writes, up to 48 pages, where the prompts alone fill 33."""
-    policy, caps = RetentionPolicy(context_budget=1024), {"decode_loop": 10_000}
-    layout = StreamLayout(spans=_spans(64, 2000), growth=(("decode_loop", 1),))
-    assert 48 <= layout.pages(caps, 64, policy) <= 49

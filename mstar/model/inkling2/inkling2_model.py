@@ -113,8 +113,6 @@ class Inkling2Model(MultimodalDecoderModel):
         # the unembedding's output precision (`Inkling2Config.from_hf`)
         "hf_quant_config.json",
     )
-    # planning each verify step while the last one runs is faster, with the same acceptance
-    DRAFT_MODE = "auto"
 
     def __init__(
         self, model_path_hf: str, cache_dir: str | None = None,
@@ -132,7 +130,12 @@ class Inkling2Model(MultimodalDecoderModel):
         self.config = config
         self._drafter = dspark_drafter(draft, self.local_dir, config)
         self._k = 0 if self._drafter is None else self._drafter.k
-        self.set_draft_mode(draft)
+        # `auto` plans each verify step while the last one runs where the engine can (`Qwen3Model`), and is faster with
+        # the same acceptance
+        mode = "synchronous" if draft is None else draft.get("mode", "auto")
+        if mode not in ("synchronous", "asynchronous", "auto"):
+            raise ValueError(f"draft.mode: 'synchronous', 'asynchronous' or 'auto', got {mode!r}")
+        self.asynchronous, self.auto = mode != "synchronous", mode == "auto"
         if not isinstance(vision, bool):
             raise ValueError("Inkling 2's vision setting must be a boolean")
         if vision:
@@ -158,7 +161,7 @@ class Inkling2Model(MultimodalDecoderModel):
         # the read applies the output gate and the sink before its one rounding, as vLLM's kernels do
         heads = dict(q_heads=c.num_attention_heads, sinks=True, gate=True)
         # each row's ring of convolution inputs: a verify block and the taps before it, k + kernel entries
-        # (`ShortConv`), to a power of two, as vLLM's conv_mix takes its cache blocks
+        # (`ShortConv`), to a power of two, as vLLM sizes its conv-state cache blocks
         ring = 1 << (k + c.conv_kernel_size - 1).bit_length()
         state: list[Array | Sampler] = [
             Array(
@@ -229,8 +232,8 @@ class Inkling2Model(MultimodalDecoderModel):
     def kernel_settings(self) -> dict[str, dict[str, Any]]:
         settings: dict[str, dict[str, Any]] = {}
         if self._k:
-            # the checkpoint's requests sample at temperature 1.0 with no filters (generation_config.json), so the
-            # lean unfiltered verify path serves them directly
+            # the checkpoint samples at temperature 1 with no filters (generation_config.json), so its usual steps skip
+            # them
             settings[DRAFT_RNN] = {"max_slots_of": KV_CACHE}
             settings[SAMPLER] = {"unfiltered_lean": True}
         if self.media:
@@ -406,7 +409,7 @@ class Inkling2Model(MultimodalDecoderModel):
             self._drafter.load(drafter, device=torch.device(device), target=model)
             logger.info("Loaded Inkling 2 DSpark drafter (k=%d) onto %s", self._k, device)
         return LLMSubmodule(model, self.config, encoders=self.encoders, drafter=drafter, asynchronous=self.asynchronous,
-                            fallback=self.verify_ahead_fallback)
+                            fallback=self.auto)
 
 
 def dspark_drafter(

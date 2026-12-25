@@ -2041,7 +2041,7 @@ class InklingChatAdapter(TextChatAdapter):
                         if kind == "image_url":
                             ref = part.get("image_url")
                             url = ref.get("url") if isinstance(ref, dict) else None
-                            if not isinstance(url, str) or not url.startswith("data:image/"):
+                            if not isinstance(url, str) or url[:11].lower() != "data:image/":
                                 raise ValueError("image_url needs an image data URL")
                             content[i] = {"type": "image"}
                         elif kind in ("image", "input_image", "image_pil", "audio_url", "video_url", "input_audio"):

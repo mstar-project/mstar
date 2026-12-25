@@ -7,8 +7,6 @@
 - `qk_norm_rope_`: per-head Q/K RMSNorm rounded to BF16, then neox RoPE against an fp32 ``[cos | sin]`` table, and
   `rope_` for the context keys, normalized before; `rope_cos_sin` gives a step's rows of vLLM's table;
 - `silu_and_mul`: the MLP's ``silu(gate) * up`` with precise exp and division, rounded once;
-- `add_softcap_`: the Markov logits, ``softcap * tanh(bf16(base + bias) / softcap)``, in place over the base logits
-  where vLLM writes a new tensor;
 - `markov_gate`: the recurrent head's gate, each op rounded to BF16 on the bits so nothing contracts.
 
 Each is a torch custom op, as the drafter's forward compiles whole, with an eager PyTorch path for tensors the
@@ -112,20 +110,6 @@ if HAS_TRITON:
         up = tl.load(X + row * stride_x + N + cols, mask, other=0).to(tl.float32)
         silu = tl.div_rn(gate, 1.0 + tldevice.exp(-gate))
         tl.store(Y + row * N + cols, (silu * up).to(Y.dtype.element_ty), mask)
-
-    # with the output's row stride, M*'s one change: it writes over a strided step column of the base logits
-    @triton.jit
-    def _add_softcap_kernel(A, B, OUT, stride_a, stride_b, stride_o, softcap, N, BLOCK: tl.constexpr):
-        row = tl.program_id(1).to(tl.int64)
-        cols = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-        mask = cols < N
-        a = tl.load(A + row * stride_a + cols, mask, other=0).to(tl.float32)
-        b = tl.load(B + row * stride_b + cols, mask, other=0).to(tl.float32)
-        x = (a + b).to(tl.bfloat16)
-        x = x / softcap
-        x = tldevice.tanh(x)
-        x = x * softcap
-        tl.store(OUT + row * stride_o + cols, x.to(tl.bfloat16), mask)
 
     @triton.jit
     def _round_bf16(x):
@@ -309,25 +293,6 @@ def silu_and_mul(x: torch.Tensor) -> torch.Tensor:
 @silu_and_mul.register_fake
 def _silu_and_mul_fake(x: torch.Tensor) -> torch.Tensor:
     return x.new_empty((x.shape[0], x.shape[1] // 2))
-
-
-@torch.library.custom_op("mstar::inkling2_add_softcap_", mutates_args=("x",))
-def add_softcap_(x: torch.Tensor, bias: torch.Tensor, softcap: float) -> None:
-    """``x = softcap * tanh((x + bias) / softcap)`` in place, over two ``[rows, V]`` tensors of one dtype whose rows
-    are contiguous (``x``'s may be rows of a wider tensor), the sum rounded to that dtype and the result too, in one
-    pass over the vocabulary: a draft step's logits over its base logits, with its Markov bias."""
-    if x.dtype != bias.dtype or x.shape != bias.shape or x.stride(-1) != 1 or bias.stride(-1) != 1:
-        raise ValueError(f"add_softcap_ takes two [rows, V] tensors of one dtype, rows contiguous; got {x.dtype} "
-                         f"{tuple(x.shape)} and {bias.dtype} {tuple(bias.shape)}")
-    if not kernels_on(x.device) or x.dtype != torch.bfloat16:
-        x.copy_(torch.tanh((x + bias).float() / softcap) * softcap)
-        return
-    rows, vocab = x.shape
-    if rows:
-        block = 1024
-        _add_softcap_kernel[(triton.cdiv(vocab, block), rows)](
-            x, bias, x, x.stride(0), bias.stride(0), x.stride(0), float(softcap), vocab, BLOCK=block,
-        )
 
 
 def _markov_gate_torch(raw: torch.Tensor, state: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:

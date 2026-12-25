@@ -243,7 +243,8 @@ def test_inkling_images_keep_their_order_and_stay_out_of_model_kwargs(tmp_path, 
     adapter = ADAPTER_REGISTRY[MODEL]
     env = {CHAT_TEMPLATE_ENV: json.dumps(chat_template_facts(adapter, served))}
     image = {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{PNG}"}}
-    parts = [image] if only_image else [image, {"type": "text", "text": "Compare."}, image]
+    upper = {"type": "image_url", "image_url": {"url": f"data:IMAGE/PNG;base64,{PNG}"}}
+    parts = [image] if only_image else [image, {"type": "text", "text": "Compare."}, upper]
     body = _chat(messages=[{"role": "user", "content": parts}])
     want = adapter.chat_to_request(_python_request(body), tmp_path, ChatLimits.of(served))
     assert len(want.file_paths["image"]) == (1 if only_image else 2)

@@ -1,5 +1,7 @@
 """The base image loader hands every model three channels, whatever the file holds."""
 import io
+import subprocess
+import sys
 
 import numpy as np
 import pytest
@@ -119,7 +121,7 @@ def test_a_16_bit_png_with_alpha_is_composited_on_white(tmp_path, color_type, ch
     torch.testing.assert_close(out[:, :, 10:], torch.full((3, 12, 10), 30 / 255))
 
 
-@pytest.mark.parametrize("fmt", ["PNG", "GIF"])  # GIF goes through Pillow, PNG through torchvision
+@pytest.mark.parametrize("fmt", ["PNG", "GIF", "JPEG"])  # JPEG goes through torchvision, the others through Pillow
 def test_corrupt_image_is_a_client_error_without_the_path(tmp_path, fmt):
     buf = io.BytesIO()
     Image.fromarray(RGB).save(buf, format=fmt)
@@ -128,3 +130,33 @@ def test_corrupt_image_is_a_client_error_without_the_path(tmp_path, fmt):
     with pytest.raises(ValueError, match="corrupt or truncated") as info:
         Model.load_image(None, str(path), "cpu")
     assert "secret-name" not in str(info.value)
+
+
+@pytest.mark.parametrize("data", [
+    "474946383761030002008000000000003700002c0000000003001b000008060001081c18100021",  # an IndexError
+    "474946383761020005008000000000000000002c00000000020005000008070001081c483020002c",  # a struct.error
+])
+def test_a_gif_whose_frames_cant_be_counted_is_a_client_error(tmp_path, data):
+    """Pillow's error for these is neither an OSError nor a SyntaxError, so the server answered with a 500."""
+    path = tmp_path / "damaged.gif"
+    path.write_bytes(bytes.fromhex(data))
+    with pytest.raises(ValueError, match="not in a format"):
+        Model.load_image(None, str(path), "cpu")
+
+
+def test_a_flipped_bit_in_a_png_is_a_client_error(tmp_path):
+    """torchvision 0.29's PNG decoder crashes on this file. The read runs in a
+    child process, so a crash fails this test and not the whole run."""
+    buf = io.BytesIO()
+    Image.fromarray(RGB).save(buf, format="PNG")
+    data = bytearray(buf.getvalue())
+    data[data.index(b"IDAT") + 4 + 20] ^= 1
+    path = tmp_path / "damaged.png"
+    path.write_bytes(data)
+    script = (
+        "import sys\nfrom mstar.model.media_limits import read_image\n"
+        "try:\n    read_image(sys.argv[1], rgb=True)\nexcept ValueError as e:\n    print(e)\n"
+    )
+    out = subprocess.run([sys.executable, "-c", script, str(path)], check=False, capture_output=True, text=True,
+                         timeout=120)
+    assert out.returncode == 0 and "corrupt or truncated" in out.stdout, (out.returncode, out.stdout, out.stderr[-500:])

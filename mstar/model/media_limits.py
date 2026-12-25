@@ -46,7 +46,7 @@ DEFAULT_MAX_MEDIA_FILES = 16
 # twice the transcription endpoint's 30 min upload cap, so one such upload fits
 # whatever its decoded length rounds to
 DEFAULT_MAX_AUDIO_SECONDS = 60 * 60
-# torchvision decodes these (GIF is read with Pillow); anything else is a 400
+# torchvision decodes JPEG and WebP, Pillow the others; anything else is a 400
 IMAGE_FORMATS = ("PNG", "JPEG", "WEBP", "GIF")
 # a loader that decodes with Pillow also reads the other image types the API accepts
 PILLOW_IMAGE_FORMATS = IMAGE_FORMATS + ("BMP", "TIFF")
@@ -419,12 +419,12 @@ def check_image_size(filepath: str, formats: tuple[str, ...] = IMAGE_FORMATS) ->
     Reads the header only. The decoders allocate what the header declares, so
     it cannot understate the decode.
     """
-    fmt, animated, _, _, _ = _check_image_header(filepath, formats)
+    fmt, animated, _, _ = _check_image_header(filepath, formats)
     return fmt, animated
 
 
-def _check_image_header(filepath: str, formats: tuple[str, ...]) -> tuple[str, bool, str, bool, int]:
-    """:func:`check_image_size`, plus Pillow's mode, whether the file
+def _check_image_header(filepath: str, formats: tuple[str, ...]) -> tuple[str, bool, bool, int]:
+    """:func:`check_image_size`, plus whether the file
     carries transparency (an alpha channel or a tRNS or GIF transparent color)
     and a static WebP's EXIF orientation (1, upright, for any other file)."""
     import warnings
@@ -439,7 +439,6 @@ def _check_image_header(filepath: str, formats: tuple[str, ...]) -> tuple[str, b
                 width, height = image.size
                 fmt = image.format or ""
                 animated = bool(getattr(image, "is_animated", False))
-                mode = image.mode
                 transparent = bool(image.has_transparency_data)
                 orientation = 1
                 if fmt == "WEBP" and not animated:
@@ -449,13 +448,14 @@ def _check_image_header(filepath: str, formats: tuple[str, ...]) -> tuple[str, b
                         pass
     except Image.DecompressionBombError:
         raise ValueError(f"image is too large to decode; the limit is {limit} pixels") from None
-    except (UnidentifiedImageError, OSError, SyntaxError):
-        # the decoder's message can name the server path; the client needs only this
+    except (UnidentifiedImageError, OSError, SyntaxError, IndexError, struct.error):
+        # Pillow counts a GIF's frames to tell whether it moves, and a damaged one raises the last two there.
+        # The decoder's message can name the server path; the client needs only this.
         raise ValueError("the image is not in a format this server can read") from None
     if width * height > limit:
         raise ValueError(f"image is {width}x{height} ({width * height} pixels); the limit is {limit} pixels")
     _charge_request("image", width * height)
-    return fmt, animated, mode, transparent, orientation
+    return fmt, animated, transparent, orientation
 
 
 @contextmanager
@@ -479,6 +479,28 @@ def _on_white(image: torch.Tensor) -> torch.Tensor:
     return ((rgb * alpha + 255 * (255 - alpha) + 127) // 255).to(torch.uint8)
 
 
+def _read_png(filepath: str, *, rgb: bool, transparent: bool) -> torch.Tensor:
+    """A PNG as uint8 ``[C, H, W]``: RGB, or RGBA if it is ``transparent``, or without ``rgb`` its own channels."""
+    import numpy as np
+
+    with decoding_upload(filepath, "the image"), open_upright_image(filepath) as image:
+        if image.mode.startswith("I"):
+            # 16-bit gray: its high byte, as Pillow reads the other 16-bit PNGs
+            values = np.asarray(image)
+            gray = torch.from_numpy((values >> 8).astype(np.uint8))[None]
+            key = image.info.get("transparency")
+            if rgb and transparent and isinstance(key, int):
+                alpha = torch.from_numpy(np.where(values == key, 0, 255).astype(np.uint8))[None]
+                return torch.cat([gray, gray, gray, alpha])
+            return gray.repeat(3, 1, 1) if rgb else gray
+        if rgb or image.mode == "P":
+            image = image.convert("RGBA" if transparent else "RGB")
+        elif image.mode == "1":
+            image = image.convert("L")
+        array = np.array(image)
+    return torch.from_numpy(array.reshape(*array.shape[:2], -1)).permute(2, 0, 1).contiguous()
+
+
 def read_image(
     filepath: str, *, rgb: bool = False, composite: Callable[[torch.Tensor], torch.Tensor] | None = None,
 ) -> torch.Tensor:
@@ -489,36 +511,25 @@ def read_image(
     ``composite`` (uint8 RGBA ``[4, H, W]`` to RGB), on white by default as the
     Qwen-VL reference preprocessing does for RGBA (dropping the alpha would
     turn a transparent background black); otherwise the file's own channels
-    are kept, as ``torchvision.io.decode_image`` does. A GIF or an
-    animated WebP is read with Pillow, as its first frame in RGB: torchvision's
-    GIF decoder is not safe on untrusted files before torchvision 0.28, and its
-    WebP decoder refuses animation and ignores EXIF, so a WebP stored rotated
-    is read with Pillow too. The image is turned upright by its EXIF
-    orientation (see :func:`open_upright_image`).
+    are kept, as ``torchvision.io.decode_image`` does. A PNG is read
+    with Pillow: torchvision 0.29 crashes the process on one with damaged
+    pixels. So is a GIF or an animated WebP, as its first frame in RGB:
+    torchvision's GIF decoder is not safe on untrusted files before torchvision
+    0.28, and its WebP decoder refuses animation and ignores EXIF, so a WebP
+    stored rotated is read with Pillow too. The image is turned upright by its
+    EXIF orientation (see :func:`open_upright_image`).
     """
     import torchvision
 
-    fmt, animated, pil_mode, transparent, orientation = _check_image_header(filepath, IMAGE_FORMATS)
-    # torchvision ignores a tRNS color on a gray or RGB PNG, and Pillow's convert("RGBA") clips 16-bit
-    # grayscale values above 255 to white unless scaled down to 8-bit first.
-    gray16 = pil_mode == "I" or pil_mode.startswith("I;16")
-    trns_color = rgb and transparent and (pil_mode in ("L", "RGB") or gray16)
-    if fmt == "GIF" or (fmt == "WEBP" and (animated or orientation != 1)) or trns_color:
+    fmt, animated, transparent, orientation = _check_image_header(filepath, IMAGE_FORMATS)
+    if fmt == "PNG":
+        image = _read_png(filepath, rgb=rgb, transparent=transparent)
+        return (composite or _on_white)(image) if rgb and image.shape[0] == 4 else image
+    if fmt == "GIF" or (fmt == "WEBP" and (animated or orientation != 1)):
         import numpy as np
 
         with decoding_upload(filepath, "the image"), open_upright_image(filepath) as image:
-            if gray16:
-                src = np.asarray(image, dtype=np.int32)
-                gray = (np.clip(src, 0, 65535) >> 8).astype(np.uint8)
-                trns = image.info.get("transparency")
-                alpha = (
-                    np.where(src == trns, np.uint8(0), np.uint8(255))
-                    if isinstance(trns, int)
-                    else np.full_like(gray, 255)
-                )
-                array = np.stack([gray, gray, gray, alpha], axis=-1)
-            else:
-                array = np.array(image.convert("RGBA"))
+            array = np.array(image.convert("RGBA"))
         return (composite or _on_white)(torch.from_numpy(array).permute(2, 0, 1))
     if not rgb:
         mode = torchvision.io.ImageReadMode.UNCHANGED
@@ -528,9 +539,6 @@ def read_image(
         mode = torchvision.io.ImageReadMode.RGB_ALPHA if transparent else torchvision.io.ImageReadMode.RGB
     with decoding_upload(filepath, "the image"):
         image = torchvision.io.decode_image(filepath, mode=mode, apply_exif_orientation=True)
-    if image.dtype == torch.uint16:
-        # a 16-bit PNG: its high byte, as Pillow reads a 16-bit RGB PNG
-        image = (image.to(torch.int32) >> 8).to(torch.uint8)
     if rgb and image.shape[0] == 4:
         image = (composite or _on_white)(image)
     return image

@@ -442,7 +442,7 @@ def test_a_lease_is_cut_to_the_smallest_answer_and_the_rest_given_back():
 
     matched = runner.resolve_cached_prefix("r1", NODE, WALK, ARNodeInputs(input_seq_len=100))
     leased = kv._streams["r1"]["main"].lease.pages()
-    runner.apply_cached_prefix("r1", NODE, WALK, ARNodeInputs(input_seq_len=100), matched)
+    runner.apply_cached_prefix("r1", NODE, WALK, None, matched)
 
     assert matched.tokens == PAGE_SIZE, "the runner did not take the smallest answer"
     assert kv._streams["r1"]["main"].lease.pages() == leased[:1], (
@@ -518,33 +518,6 @@ def test_a_pool_whose_layout_no_longer_describes_the_walk_answers_0_so_no_pool_s
     assert [pool._streams["b"]["main"].stored_len for pool in pools.values()] == [100, 100]
     for pool in pools.values():
         pool.assert_pages_conserved()
-
-
-def test_a_skip_past_what_a_pool_holds_is_refused():
-    """Every keyed pool answers what it holds and the runner skips the smallest answer, so a skip past a pool's lease
-    means a resource answered for a walk this pool never agreed to: the step is refused rather than read pages the
-    pool never restored. A miss's 0 tokens and a skip within the lease still run."""
-    kv = _manager()
-    tokens = list(range(100))
-    _write(kv, "a", tokens)
-    kv.remove_request("a")
-    inputs = ARNodeInputs(input_seq_len=100)
-    kv.ingest_request("miss", KVReqConfig(prefix_keys={"main": _keys(list(range(500, 600)))}, kv_layout=_layout(100)))
-    kv.ingest_request("hit", KVReqConfig(prefix_keys={"main": _keys(tokens)}, kv_layout=_layout(100)))
-    miss = kv.resolve_cached_prefix("miss", NODE, WALK, inputs)
-    hit = kv.resolve_cached_prefix("hit", NODE, WALK, inputs)
-    assert (miss.tokens, hit.tokens) == (0, 96)
-
-    kv.apply_cached_prefix("miss", NODE, WALK, inputs, miss)
-    with pytest.raises(RuntimeError, match="would skip 32 tokens, to 32, where this cache holds 0"):
-        kv.apply_cached_prefix("miss", NODE, WALK, inputs, miss._replace(tokens=32))
-    with pytest.raises(RuntimeError, match="would skip 100 tokens, to 100, where this cache holds 96"):
-        kv.apply_cached_prefix("hit", NODE, WALK, inputs, hit._replace(tokens=100))
-    kv.apply_cached_prefix("hit", NODE, WALK, inputs, hit._replace(tokens=64))
-    _grow(kv, "hit", 100 - 64)
-    assert kv._streams["hit"]["main"].stored_len == 100
-    _grow(kv, "miss", 100)
-    kv.assert_pages_conserved()
 
 
 # ── a pool that keeps a window ──────────────────────────────────────────

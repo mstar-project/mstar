@@ -31,7 +31,7 @@ from mstar.graph.runtime.base import (
 from mstar.graph.runtime.utils import require_rust_extension
 from mstar.model.base import Model, WorkerGraph
 from mstar.profile.worker import WorkerProfileInfo
-from mstar.utils import cpus, knobs
+from mstar.utils import cpus, knobs, profiler
 from mstar.utils.device import DeviceCapability
 from mstar.utils.ipc_format import (
     ConductorMessage,
@@ -50,7 +50,6 @@ from mstar.worker.micro_scheduler import (
     MicroScheduler,
 )
 from mstar.worker.node_manager_utils import RequestStateManager
-from mstar.worker.phase_timer import PhaseTimer
 from mstar.worker.preemption import Preemption
 from mstar.worker.rebuild import (
     DEFAULT_REBUILD_HOST_MB,
@@ -235,7 +234,7 @@ class Worker:
                 "off: every step yields before the next one is built",
                 worker_id,
             )
-        self.timer = PhaseTimer(worker_id=worker_id, enable_nvtx=self.enable_nvtx)
+        profiler.configure_phase_timing(worker_id, self.enable_nvtx)
 
         self.enable_prof = enable_prof
         self.profile_info = WorkerProfileInfo()
@@ -415,7 +414,7 @@ class Worker:
             set_rebuildable=self._set_rebuildable,
         )
         self.executor = StepExecutor(
-            services=services, layout=layout, timer=self.timer, lockstep=self.lockstep,
+            services=services, layout=layout, lockstep=self.lockstep,
             lifecycle=self.lifecycle, preemption=self.preemption, wakeup_event=self.wakeup_event,
             metrics=self._metrics, profile_info=self.profile_info, device_capability=self.device_capability,
             enable_nvtx=self.enable_nvtx, enable_prof=enable_prof, step_cpus=step_cpus,
@@ -423,12 +422,12 @@ class Worker:
         )
         self.speculator = Speculator(
             services=services, layout=layout, scheduler=self.scheduler, lifecycle=self.lifecycle,
-            lockstep=self.lockstep, admission=self.admission, timer=self.timer,
+            lockstep=self.lockstep, admission=self.admission,
             max_consecutive=max_consecutive_spec,
             peek=os.environ.get("MSTAR_SPEC_PEEK_FOR_FAIRNESS", "1") == "1", enable_nvtx=self.enable_nvtx,
         )
         self.pipeline = StepPipeline(
-            services=services, layout=layout, timer=self.timer, lifecycle=self.lifecycle,
+            services=services, layout=layout, lifecycle=self.lifecycle,
             lockstep=self.lockstep, admission=self.admission, scheduler=self.scheduler,
             executor=self.executor, ingest=self.ingest, speculator=self.speculator, preemption=self.preemption,
             metrics=self._metrics,
@@ -473,10 +472,7 @@ class Worker:
         labels = model.kv_labels() if model is not None else {}
         # key -> node -> its `NodeWrites`
         self._kv_writes = {}
-        self._window_pools = {}
         for kv in self.engine_manager.engine.paged_kv_caches():
-            if kv.nodes & self._rebuilds.nodes and len(kv.cache.config.groups) > 1:
-                self._window_pools[kv.key] = kv
             self._kv_writes[kv.key] = node_writes(labels.get(kv.key, {}), kv.nodes, my_walks)
             kv.cache.local_loops = {loop for writes in self._kv_writes[kv.key].values() for loop in writes.loops}
 
@@ -484,11 +480,7 @@ class Worker:
         kv_configs = {key: config for key, config in configs.items() if isinstance(config, KVReqConfig)}
         layouts = {key: config.keyed_layouts() for key, config in kv_configs.items()}
         unpausable = any(config.unpausable for config in kv_configs.values())
-        no_room = {
-            key for key, kv in self._window_pools.items()
-            if key in kv_configs and not kv_configs[key].fits_rebuild(kv.nodes, kv.cache.config)
-        } if self._window_pools and not unpausable else ()
-        ingested = self._rebuilds.ingest_request(request_id, self._kv_writes, layouts, unpausable, no_room=no_room)
+        ingested = self._rebuilds.ingest_request(request_id, self._kv_writes, layouts, unpausable)
         for key, rebuildable in ingested.rebuildable.items():
             if key in configs:
                 configs[key].rebuildable = rebuildable
@@ -583,7 +575,7 @@ class Worker:
         if gen0 := knobs.gc_gen0_threshold():
             gc.set_threshold(gen0, *gc.get_threshold()[1:])
             logger.info("Worker %s: gc thresholds %s", self.worker_id, gc.get_threshold())
-        self.timer.track_gc()
+        profiler.track_gc()
 
         # Setup (weight load + warmup + CUDA-graph capture) is complete. Tell
         # the conductor this worker is ready. The conductor blocks its main

@@ -1235,7 +1235,7 @@ def test_inkling2_dspark_full_context(mode, scratch, spare, budget, tmp_path, mo
     from mstar.model.base import serving_resources, state_layouts
 
     config, model = _shipped_model(ROOT / "configs" / "inkling2_mini_dspark.yaml", tmp_path, monkeypatch)
-    model.set_draft_mode({"mode": mode})
+    model.asynchronous = mode == "auto"
     limit = config["max_seq_len"]
     # The first token comes from prefill, and a reply of one runs no verify step.
     room = spare + (budget - 1 + scratch if budget > 1 else 1)

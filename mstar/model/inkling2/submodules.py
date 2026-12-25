@@ -25,11 +25,9 @@ from mstar.engine.state import (
     SampleStep,
     Segment,
     SubmoduleStep,
-    draft_args,
     kernel_setting,
     openable,
     settle,
-    verify_sampled,
 )
 from mstar.model.components.block_loop_encoder import PackedBlockLoopEncoder
 from mstar.model.components.qwen3_vit import vision_interpolation
@@ -50,7 +48,6 @@ class LLMSubmodule(SampledTokenDecoder):
     MAX_BATCH_TOKENS = 8192
     # DSpark keeps the target's taps after image placement, never a fresh embedding of the placeholder ids.
     DRAFT_MEDIA = True
-    CHUNKS_MEDIA = True
     # `SampledTokenDecoder.split_inputs` slices `MEDIA_EMBEDS` and `MEDIA_MASK` cleanly at a prefix hit boundary.
     cuts_tensor_inputs = True
     PREFILL_MEDIA_TOKEN_BUCKETS = [*SampledTokenDecoder.PREFILL_MEDIA_TOKEN_BUCKETS, MAX_BATCH_TOKENS]
@@ -121,22 +118,10 @@ class LLMSubmodule(SampledTokenDecoder):
     def _verify(
         self, engine_inputs: ModelInputsFromEngine, input_ids: torch.Tensor, **tensors: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        drafter, model = self.drafter, self.model
-        anchor = input_ids.reshape(-1)
-        # each draft sampled at its request's temperature, as the checkpoint's DSpark drafts; verify keeps a draft
-        # with probability min(1, p / q) against the distribution it came from. The step's draft parameters come
-        # once, before the drafter's loop, so the loop and its draws compile in the node's frame.
-        drafts, draft_logits = drafter.propose(anchor, draw=draft_args(self.sampler).draw)
-        block = torch.cat([anchor[:, None], drafts], dim=1).reshape(-1)
-        decoder_kwargs = self.decoder_kwargs(self.DECODE_WALK, engine_inputs, block.shape[0], **tensors)
-        hidden, taps = model(model.embed(block), label="main", taps=drafter.taps, **decoder_kwargs)
-        tokens, accepted = verify_sampled(self.sampler, model.logits(hidden), drafts, draft_logits)
-        # The anchor belongs to every history. The drafter indexes the last kept tap with the zero-based count.
-        kept = accepted + 1
-        settle(self.kv, kept)
-        settle(self.state_handles[DRAFT_KV], kept)
-        settle(model.sconv, kept)
-        drafter.verified(taps, tokens, accepted)
+        tokens, accepted = super()._verify(engine_inputs, input_ids, **tensors)
+        # the drafter's own pool and the convolution states keep what the target's KV keeps
+        settle(self.state_handles[DRAFT_KV], accepted + 1)
+        settle(self.model.sconv, accepted + 1)
         return tokens, accepted
 
 
