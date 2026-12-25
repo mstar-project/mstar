@@ -33,8 +33,7 @@ _POSITIONAL = {"LongRoPE", "PagedLatentTarget", "PagedNHDTarget", "Segment", "Sl
 # The calls take the handle first, then what every call names, and only then keywords.
 _CALLS = {
     "add_read", "at_last_token", "causal_conv", "gated_delta_net", "gather", "host", "kimi_delta", "last_sampled",
-    "mamba2", "openable", "position", "positions", "rope", "sample", "scatter", "settle",
-    "split_range", "verify",
+    "mamba2", "openable", "position", "positions", "rope", "sample", "scatter", "settle", "split_range", "verify",
 }
 # Each public name's parameters as ``[name, kind, default]``. A dataclass's parameters are its fields.
 # a frozenset of `KVFormatName` members, as `_default` renders one

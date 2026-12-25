@@ -55,7 +55,7 @@ def _inkling_pool(units: int, seed: int):
     cfg = PagedKVConfig(num_layers=12, num_kv_heads=8, head_dim=128, max_seq_len=1 << 16, max_num_pages=1,
                         layout=KVLayout.INTERLEAVED)
     cfg.num_qo_heads = 24
-    cfg.keep_window(1024, INKLING_WINDOW, verify_span=8, key_block=REL_BIAS_KEY_BLOCK)
+    cfg.keep_window(1024, INKLING_WINDOW, key_block=REL_BIAS_KEY_BLOCK)
     assert [group.page_size for group in cfg.groups] == [640, 128]
     cfg.max_num_pages = cfg.pages_of(units, round_up=True)
     cache = KVCache(cfg, torch.device("cuda"), format=PlainKV(torch.bfloat16))
@@ -186,17 +186,15 @@ def test_prompt_steps_match_the_reference_on_each_prefill_backend(backend, windo
 
 
 @pytest.mark.parametrize("window", [None, 1024])
-@pytest.mark.parametrize("span", [1, 8])
 @pytest.mark.parametrize("num_rows", [2, 64])
 @pytest.mark.parametrize("captured", [False, True])
-def test_decode_and_verify_steps_match_the_reference_on_vllms_kernel(window, span, num_rows, captured):
-    """Decode (``span`` 1) and DSpark verify (8) steps at Inkling 2's geometry (`_inkling_pool`) on vLLM's decode and
-    verify kernel, which TMA-loads each slot's key and value of a head as one row of the layer's strided pages (on
-    SM100 and SM103; its Triton kernel elsewhere), against the fp32 reference. Rows hold contexts short of a key block,
-    across page and window boundaries and of many pages, in as many splits as vLLM's plan gives the device
-    (`plan_decode_attention`): several, whose parts vLLM's combine merges, or one, which applies the gate and the sink
-    itself; a device whose plan gives none runs them as a prompt step. The query is a strided view, its heads 256
-    apart.
+def test_decode_steps_match_the_reference_on_vllms_kernel(window, num_rows, captured):
+    """Decode steps at Inkling 2's geometry (`_inkling_pool`) on vLLM's decode and verify kernel, which TMA-loads each
+    slot's key and value of a head as one row of the layer's strided pages (on SM100 and SM103; its Triton kernel
+    elsewhere), against the fp32 reference. Rows hold contexts short of a key block, across page and window boundaries
+    and of many pages, in as many splits as vLLM's plan gives the device (`plan_decode_attention`): several, whose
+    parts vLLM's combine merges, or one, which applies the gate and the sink itself; a device whose plan gives none
+    runs them as a prompt step. The query is a strided view, its heads 256 apart.
     ``captured``: a CUDA graph captured over the rows in a bucket's slot, replayed over rows of other key counts
     planned into the same slot."""
     from mstar.engine.resources import AttentionStep, SlotLease, StepContext
@@ -214,7 +212,7 @@ def test_decode_and_verify_steps_match_the_reference_on_vllms_kernel(window, spa
     layer = cache.layer_view(INKLING_WINDOW[-1] if window else INKLING_FULL[-1])
     manager = RelBiasAttentionManager(
         kv_cache="kv", device=dev, dtype=dt, kv_config=cfg, position_bias=1024, sinks=True, output_gate=True,
-        sliding_window=window, layers=INKLING_WINDOW if window else None, verify_span=8, decode=True,
+        sliding_window=window, layers=INKLING_WINDOW if window else None, decode=True,
     )
     g = torch.Generator(device="cuda").manual_seed(3)
     # stored contexts: many pages, at a window's end, empty, and short of, at or past a key block, a page or a window
@@ -224,21 +222,20 @@ def test_decode_and_verify_steps_match_the_reference_on_vllms_kernel(window, spa
         lengths = torch.randint(0, 20000, (num_rows,), generator=torch.Generator().manual_seed(seed)).tolist()
         if not seed:
             lengths[:len(edges)] = edges[:num_rows]
-        return [(n, span) for n in lengths]
+        return [(n, 1) for n in lengths]
 
-    bucket = BucketKey(graph_walk="decode", bs=num_rows, num_tokens=num_rows * span)
+    bucket = BucketKey(graph_walk="decode", bs=num_rows, num_tokens=num_rows)
     lease = SlotLease(slot=0, bucket=bucket) if captured else None
-    q_tokens = num_rows * span
 
     def plan(spans):
         rows = _scattered_rows(spans, layer.shape[0], page, g)
         ctx = StepContext(request_ids=tuple(range(num_rows)), graph_walk="decode", slot=0, capture=False,
                           plan_results={"kv": _plan_outputs(rows, page, group)}, slot_lease=lease)
-        manager.plan(AttentionStep(causal=True, verify=span > 1), ctx)
+        manager.plan(AttentionStep(causal=True), ctx)
         return rows
 
     def inputs():
-        shapes = [(q_tokens, 24, 256), (q_tokens, 24, 1024), (q_tokens, 24), (q_tokens, 24 * 128)]
+        shapes = [(num_rows, 24, 256), (num_rows, 24, 1024), (num_rows, 24), (num_rows, 24 * 128)]
         q, *rest = (torch.randn(*s, device="cuda", dtype=dt, generator=g) for s in shapes)
         return q[..., :128], *rest
 
@@ -247,7 +244,7 @@ def test_decode_and_verify_steps_match_the_reference_on_vllms_kernel(window, spa
 
     rows = plan(spans(0))
     planned = manager._current_plans["main"]
-    splits = plan_decode_attention(bool(window), num_rows, span, 24, 8, 1024, dev)
+    splits = plan_decode_attention(bool(window), num_rows, 1, 24, 8, 1024, dev)
     assert (planned.kernel, planned.splits) == ((_Kernel.DECODE, splits) if splits else (_Kernel.TRITON, 1))
     q, rel, sinks, gate = inputs()
     bias_logits = sheared(rel)
@@ -266,12 +263,10 @@ def test_decode_and_verify_steps_match_the_reference_on_vllms_kernel(window, spa
     _check(got[:tokens], want)
 
 
-@pytest.mark.parametrize("verify", [False, True])
-def test_a_decode_step_reads_no_value_past_a_rows_keys(verify):
+def test_a_decode_step_reads_no_value_past_a_rows_keys():
     """The slots of a row's last key block past its keys keep what their page held before: NaN here, as a page another
     request wrote NaN to would. vLLM's decode kernel zeroes their values before P @ V, where vLLM's own leaves
-    0 x NaN in the output (`rel_bias_vllm`). A verify step's rows of two queries run on the same launch, with a
-    bucket's padding between them: no queries, no pages, no keys."""
+    0 x NaN in the output (`rel_bias_vllm`)."""
     from mstar.engine.resources import AttentionStep, StepContext
     from mstar.engine.resources.attn.rel_bias import RelBiasAttentionManager, _Kernel, decode_refusal
     from mstar.engine.resources.attn.rel_bias_reference import shear_bias
@@ -285,25 +280,20 @@ def test_a_decode_step_reads_no_value_past_a_rows_keys(verify):
     page = cfg.groups[0].page_size
     layer = cache.layer_view(INKLING_FULL[0])
     # two rows on pages of their own, of 5 and 700 keys, each ending inside a key block
-    span = 2 if verify else 1
-    rows = [([1], 5 - span, span), ([2, 3], 700 - span, span)]
-    if verify:
-        rows.insert(1, ([], 0, 0))
+    rows = [([1], 4, 1), ([2, 3], 699, 1)]
     for pages, stored, n in rows:
-        if pages:
-            kv_planes(layer, KVLayout.INTERLEAVED)[1][pages[-1], (stored + n) % page:] = float("nan")
+        kv_planes(layer, KVLayout.INTERLEAVED)[1][pages[-1], (stored + n) % page:] = float("nan")
     manager = RelBiasAttentionManager(
         kv_cache="kv", device=dev, dtype=dt, kv_config=cfg, position_bias=1024, sinks=True, output_gate=True,
-        verify_span=span, decode=True,
+        decode=True,
     )
-    manager.plan(AttentionStep(causal=True, verify=verify), StepContext(
-        request_ids=tuple(range(len(rows))), graph_walk="decode", slot=0, capture=False,
+    manager.plan(AttentionStep(causal=True), StepContext(
+        request_ids=(0, 1), graph_walk="decode", slot=0, capture=False,
         plan_results={"kv": _plan_outputs(rows, page, 0)},
     ))
     assert manager._current_plans["main"].kernel is _Kernel.DECODE
     g = torch.Generator(device="cuda").manual_seed(4)
-    tokens = 2 * span
-    shapes = [(tokens, 24, 128), (tokens, 24, 1024), (tokens, 24), (tokens, 24 * 128)]
+    shapes = [(2, 24, 128), (2, 24, 1024), (2, 24), (2, 24 * 128)]
     q, rel, sinks, gate = (torch.randn(*s, device="cuda", dtype=dt, generator=g) for s in shapes)
     got = manager.run(q, kv_cache_layer=layer, bias_logits=shear_bias(rel, *manager.read_rows("main"), 0), sinks=sinks,
                       gate=gate)
@@ -437,56 +427,3 @@ def test_manager_refuses_a_read_that_passes_what_it_did_not_declare():
     gated.plan(AttentionStep(causal=True), ctx)
     with pytest.raises(ValueError, match=r"passes a gate \(10, 768\)"):
         gated.run(q, kv_cache_layer=layer, bias_logits=bias, sinks=sinks, gate=torch.zeros(10, 768, device="cuda"))
-
-
-def test_full_layer_verify_at_256_rows_matches_the_reference():
-    """At 256 rows on a full layer (work=2048 > 6 * num_sms), where vLLM's plan leaves the decode kernel, a verify step
-    on its prompt kernel matches the fp32 reference inside a captured CUDA graph."""
-    from mstar.engine.resources import AttentionStep, SlotLease, StepContext
-    from mstar.engine.resources.attn.rel_bias import RelBiasAttentionManager, _Kernel, decode_refusal
-    from mstar.engine.resources.attn.rel_bias_reference import shear_bias
-    from mstar.engine.resources.step import BucketKey
-
-    dev, dt = torch.device("cuda"), torch.bfloat16
-    if reason := decode_refusal(dev, 128, dt, 1024, None, True, True):
-        pytest.skip(reason)
-    num_rows, span = 256, 8
-    cfg, cache = _inkling_pool(32, seed=7)
-    page = cfg.groups[0].page_size
-    layer = cache.layer_view(INKLING_FULL[-1])
-    manager = RelBiasAttentionManager(
-        kv_cache="kv", device=dev, dtype=dt, kv_config=cfg, position_bias=1024, sinks=True, output_gate=True,
-        sliding_window=None, layers=None, verify_span=8, decode=True,
-    )
-    g = torch.Generator(device="cuda").manual_seed(7)
-    q_tokens = num_rows * span
-    lease = SlotLease(slot=0, bucket=BucketKey(graph_walk="decode", bs=num_rows, num_tokens=q_tokens))
-
-    def plan(seed):
-        lengths = torch.randint(0, 1200, (num_rows,), generator=torch.Generator().manual_seed(seed)).tolist()
-        rows = _scattered_rows([(n, span) for n in lengths], layer.shape[0], page, g)
-        ctx = StepContext(request_ids=tuple(range(num_rows)), graph_walk="decode", slot=0, capture=False,
-                          plan_results={"kv": _plan_outputs(rows, page, 0)}, slot_lease=lease)
-        manager.plan(AttentionStep(causal=True, verify=True), ctx)
-        return rows
-
-    def inputs():
-        shapes = [(q_tokens, 24, 128), (q_tokens, 24, 1024), (q_tokens, 24), (q_tokens, 24 * 128)]
-        return tuple(torch.randn(*s, device="cuda", dtype=dt, generator=g) for s in shapes)
-
-    rows = plan(0)
-    planned = manager._current_plans["main"]
-    assert planned.kernel is _Kernel.TRITON
-    q, rel, sinks, gate = inputs()
-    bias_logits = shear_bias(rel, *manager.read_rows("main"), 0)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        got = manager.run(q, kv_cache_layer=layer, bias_logits=bias_logits, sinks=sinks, gate=gate)
-    rows = plan(1)
-    for static, new in zip((q, rel, sinks, gate), inputs(), strict=True):
-        static.copy_(new)
-    bias_logits.copy_(shear_bias(rel, *manager.read_rows("main"), 0))
-    graph.replay()
-
-    want, tokens = _reference(q, layer, rows, rel, sinks, gate, None)
-    _check(got[:tokens], want)

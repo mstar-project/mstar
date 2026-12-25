@@ -54,15 +54,18 @@ NODE, WALK, PAGE = "llm", "prefill", 4
 
 
 class _StubChains:
-    """Keys each request's whole pages of ids, as the KV cache's chains do."""
+    """Keys each request's whole pages of ids, as the KV cache's chains do. A hit ends where every group's pages do,
+    every ``unit`` tokens (`KVManager.hit_unit`): its page unless it keeps windows in pages of other sizes."""
 
-    def __init__(self):
-        self.config = PagedKVConfig(num_layers=1, num_kv_heads=1, head_dim=8, max_seq_len=4 * PAGE, page_size=PAGE)
+    def __init__(self, page: int = PAGE, unit: int | None = None):
+        self.config = PagedKVConfig(num_layers=1, num_kv_heads=1, head_dim=8, max_seq_len=4 * page, page_size=page)
+        self.hit_unit = unit or page
         self.keys: dict[str, list[bytes]] = {}
 
     def add(self, rid: str, tokens: list[int]) -> None:
-        whole = len(tokens) // PAGE * PAGE
-        self.keys[rid] = chain([tokens[at:at + PAGE] for at in range(0, whole, PAGE)])
+        page = self.config.tokens_per_page
+        whole = len(tokens) // page * page
+        self.keys[rid] = chain([tokens[at:at + page] for at in range(0, whole, page)])
 
     def keyed_label(self, rid, node_name, graph_walk):
         return "main" if rid in self.keys else None
@@ -568,25 +571,22 @@ def test_a_value_each_prompt_rewrites_keeps_no_cache_shut(prefill_rewrites):
         assert len(problems) == 1 and "'seed' cannot serve a request" in problems[0], problems
 
 
-def test_a_short_conv_value_keeps_its_own_snapshots_keyed_by_the_array_over_its_layers():
+def test_a_short_conv_value_keeps_its_own_snapshots_keyed_by_the_array_on_its_node():
     """A `ShortConv`'s caller writes the Value's blocks, so its kernels write the snapshots too (Inkling 2's SCONV):
-    the pool keys them by the paged array over its own layers, not a drafter's beside it, whose pages it still places
-    its snapshots on, its cache opens, and the keyed node loads with no resource over the pool."""
+    the pool keys them by the paged array on its node, its cache opens, and the keyed node loads with no resource over
+    the pool."""
     from mstar.engine.state import Array, Attend, Causal, Entry, KVEntry, Read, ShortConv, TensorType, Value
     from mstar.engine.state.adapters import build_specs
 
-    def paged(name: str, layers: set[int]) -> Array:
-        return Array(name, nodes={"LLM"}, layers=frozenset(layers), entry=KVEntry(heads=1, head_dim=8), max_len=64,
-                     reads={f"{name}_attn": Read(mask=Causal(), op=Attend(q_heads=1))})
-
+    kv = Array("kv", nodes={"LLM"}, layers=frozenset({0, 1}), entry=KVEntry(heads=1, head_dim=8), max_len=64,
+               reads={"attn": Read(mask=Causal(), op=Attend(q_heads=1))})
     conv = Value("conv", nodes={"LLM"}, layers=frozenset({0, 1}),
                  updates={"short": ShortConv(kernel=4, writes_snapshots=True)},
                  entry=Entry({"conv": TensorType((1, 4, 8), dtype=torch.bfloat16)}))
-    specs = {spec.resource_key: spec for spec in build_specs([paged("kv", {0, 1}), paged("draft", {0}), conv])}
+    specs = {spec.resource_key: spec for spec in build_specs([kv, conv])}
     assert specs["conv"].config.kv_cache == "kv" and specs["conv"].writes_prefix_snapshots
-    assert specs["conv"].config.kv_peers == ("draft",)
     specs["conv"].config.prefix_slots = 2
-    assert {"kv", "draft", "conv"} <= opening_prefix_caches(specs.values(), {"LLM": 1}, checkpoint_named=True)
+    assert {"kv", "conv"} <= opening_prefix_caches(specs.values(), {"LLM": 1}, checkpoint_named=True)
     assert not list(_unskippable_resources(list(specs.values()), _Keyed()))
 
 
@@ -821,6 +821,28 @@ def test_a_chunk_of_one_page_keeps_its_end_so_a_budget_of_a_page_still_keeps_sna
     assert [reply for _, reply in pool._snap_meta.values()] == [True, True, True, False], (
         "each chunk's snapshot should make the one before it the first to evict"
     )
+
+
+def test_snapshots_sit_where_a_hit_on_every_group_of_the_kv_pool_ends():
+    """A KV pool that keeps windows in 64-token pages beside its 184-token ones serves a hit only where both end,
+    every 1,472 tokens (`KVManager.hit_unit`). Snapshots on the 184-token pages kept a 1,800-token prompt at 1,656,
+    and its first resend, which the pool could serve to 1,472, restored nothing."""
+    config = RecurrentStateConfig(
+        num_layers=2, blocks={"state": RecurrentBlockConfig(shape=(3,), dtype=torch.float32)},
+        max_slots=4, prefix_slots=2, kv_cache="kv",
+    )
+    pool = RecurrentStatePool(torch.device("cpu"), config, name="state")
+    pool.bind_dependencies({"kv": _StubChains(184, unit=1472)})
+    tokens = list(range(1800))
+    step = _prefill(pool, "a", tokens, hit=None)
+    assert _kept(pool) == {1472: 1472}
+    pool.plan(step, _ctx("a"))
+    pool.commit(step, _ctx("a"))
+    pool.ingest_request("b")
+    pool._kv.add("b", tokens)
+    resources = {"kv": _StubHit(1472), "state": pool}
+    agreed = StepRunner(resources, node_resources={NODE: list(resources)}).resolve_cached_prefix("b", NODE, WALK, None)
+    assert agreed.tokens == 1472, "the first resend restores no snapshot the KV pool can serve"
 
 
 def test_a_chunk_that_starts_off_the_page_grid_keeps_no_boundary():

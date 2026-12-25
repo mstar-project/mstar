@@ -4347,24 +4347,18 @@ class ValueStorage(Storage):
         ops = _op_specs(array, bound)
         # an update the model's kernels run on the blocks, which write its snapshots there too (`snapshot_rows`)
         by_caller = any(each.binding.writes_snapshots(each.declared) for each in bound)
-        kv_cache, kv_peers = None, ()
+        kv_cache = None
         if by_caller or any(spec.writes_prefix_snapshots for spec in ops):
-            # the snapshots its update kernels take are keyed by the pages of the one paged array on its nodes, or
-            # where a drafter's array sits beside it, the one over the Value's own layers; they sit where the others'
-            # pages end too, as a hit skips its tokens in each
-            paged = [other for other in arrays if storage_of(other).holds_row_entries and other.nodes & array.nodes]
-            holders = paged
-            if len(paged) > 1:
-                holders = [other for other in paged if other.layers == array.layers] or paged
+            # the snapshots its update kernels take are keyed by the pages of the one paged array on its nodes
+            holders = [other for other in arrays if storage_of(other).holds_row_entries and other.nodes & array.nodes]
             mamba_only = not by_caller and all(
                 isinstance(spec, LinearAttnSpec) and spec.config.variant is LinearAttnVariant.MAMBA2
                 for spec in ops if spec.writes_prefix_snapshots
             )
             if len(holders) == 1 and array.nodes <= holders[0].nodes:
                 kv_cache = holders[0].name
-                kv_peers = tuple(sorted(other.name for other in paged if other.name != kv_cache))
             elif not (mamba_only and not holders):
-                raise _no_layout(array, f"its nodes must hold one append-only array, or one over its layers, the one "
+                raise _no_layout(array, f"its nodes must hold one append-only array, the one "
                                         f"RecurrentStateConfig.kv_cache links to, and they hold "
                                         f"{[other.name for other in holders]}")
         layouts = _field_layouts(array, bound)
@@ -4377,7 +4371,6 @@ class ValueStorage(Storage):
                 num_layers=len(array.layers),
                 blocks=blocks,
                 kv_cache=kv_cache,
-                kv_peers=kv_peers,
                 caller_snapshots=by_caller,
                 labels=tuple(sorted(array.labels)),
                 prefill_rewrites=array.prefill_rewrites,
