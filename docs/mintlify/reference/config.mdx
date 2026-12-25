@@ -138,12 +138,24 @@ Each declaration in a model's `declare_state` becomes a resource. A deployment t
 | `Array` with one `Bidirectional(kept_window=True)` read, without `whole_pages` | `RollingKVSpec`: the rolling store, one region per request | the array's name | `pool_tokens` |
 | `Value` with tensor fields | `RecurrentStateSpec`: one slot per request and label | the Value's name | `max_slots`, `max_slots_of` (unless the block sets `max_slots`: a paged array whose pages size this pool, a slot per label for each request they could hold, or another `Value`, whose pool size this one takes), `state_dtype` (the `state` field of a `GatedDeltaNet` or the `ssm` field of a `Mamba2`; `float32` alone where the `GatedDeltaNet` Value verifies, `verify_span` above 1), `prefix_slots` |
 | `Value` with `largest=` (a sized Value) | `SizedValueSpec`: each request's fields at its own sizes, admitted by their bytes | the Value's name | `max_bytes` |
-| its `GatedDeltaNet` or `Mamba2` update | `LinearAttnSpec` over the Value's pool | the update's key | `backend` (`auto`, the default: AITER's GDN kernels on an AMD GPU and FlashInfer's elsewhere; `flashinfer`; `aiter`. Mamba-2 runs M\*'s own Triton kernels under every backend), `max_captured_prefill_tokens` (AITER only: the largest prefill bucket captured, 512 by default; larger ones run eagerly) |
+| its `GatedDeltaNet` or `Mamba2` update | `LinearAttnSpec` over the Value's pool | the update's key | `backend` (`auto`, the default: AITER's GDN kernels on an AMD GPU and FlashInfer's elsewhere; `flashinfer`; `aiter`. Mamba-2 runs M\*'s own Triton kernels under every backend), `max_captured_prefill_tokens` (AITER only: the largest prefill bucket captured, for both kernels ([which one serves a bucket](#gdn-chunked-capture)); larger ones run eagerly. Unset: where the chunked kernel serves a bucket, the longest text-prefill or mixed bucket a step fills, the step budget's or with chunking off the ladder's longest, and never under 512; 512 where the sequential one does or no mixed step is captured) |
 | its `CausalConv` update | runs inside the Value's linear attention | the linear attention's | none |
 | `Value` with host fields only | nothing on the device | none | none |
 | `Sampler` | `SamplerSpec` | the sampler's name | `enable_logprobs`, `enable_processed_logprobs`, `greedy_capture` |
 | `SeqShard` | `SeqShardSpec` | the shard's name | `min_tokens`, `exchange` (`auto`, `none`, `ulysses`, `all_gather`, `ring`) |
 | `lora_roots()` | `LoraSpec`, only with a `resources: lora:` block | `lora`, and each node's pool is `lora@<node>` | `max_slots`, `max_rank`, `cpu_capacity`, `adapters`, `targets`, `runtime_updates`, `runtime_update_timeout_s`, `dtype` (the slot weights’) |
+
+<a id="gdn-chunked-capture"></a>
+
+<Accordion title="Which GDN prefill buckets AITER captures on its chunked kernel">
+AITER's chunked prefill builds its schedule on the host, so a captured GDN prefill bucket runs it on a chunk schedule the bucket bounds, or else a sequential kernel whose cost grows with the longest row. The chunked one serves a bucket where all of these hold:
+
+- The nodes compute in bf16, and K = V = 128.
+- The GPU is gfx942 or gfx950, and AITER's own check lets FlyDSL's prepare serve there.
+- The AITER package Python imports records release `0.1.25` in `aiter/_version.py`. A built source tree can pass this check without distribution metadata. If `amd-aiter` is installed, its public version must match and the imported package must be its own copy. An editable install can still pass after you switch revisions because only a rebuild updates `aiter/_version.py`.
+- The bucket has no more rows than the recurrent pool has slots.
+- Its v stays under the `2**31` elements FlyDSL's prepare takes: fewer than 524288 tokens at 32 value heads of 128 on a rank.
+</Accordion>
 
 <a id="resource-dtype"></a>
 

@@ -139,7 +139,7 @@ def test_a_bucket_a_resource_refuses_is_warmed_but_never_captured_to_size_it(mea
     costs = _sized(runner.size_captures())
 
     assert measured == [steps[_DECODE]], "a refused bucket must not be captured to size it"
-    assert runner.warmed.count((_PREFILL, 0)) == runner.warmed.count((_PREFILL, 1)) == 1
+    assert runner.warmed.count((_PREFILL, 0)) == 1 and runner.warmed.count((_PREFILL, 1)) == 0
     assert costs[_PREFILL].graph is None and costs[_PREFILL].peak == _GIB
     plan = plan_captures({"Thinker": costs}, free=8 * _GIB)
     assert plan.buckets["Thinker"] == {_DECODE} and plan.floor == _GIB

@@ -427,6 +427,7 @@ def test_the_engine_seals_between_sizing_and_capture(monkeypatch):
 
     class _Runner:
         any_graphs = False
+        any_refused = False
         dropped_buckets = ()
         recompile_limit = None
 

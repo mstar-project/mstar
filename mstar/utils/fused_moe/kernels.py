@@ -30,9 +30,11 @@ from typing import Any, Dict
 import torch
 import triton
 import triton.language as tl
+from packaging.version import Version
 
 from mstar.kernels import Impl, KernelOp, TableEntry, Target, Tolerance, register
 from mstar.kernels.registry import on_reset
+from mstar.platforms import current_platform
 from mstar.utils.quant_fp8 import FP8_DTYPE
 
 # ---------------------------------------------------------------------------
@@ -275,6 +277,42 @@ def _grid_rows(sorted_token_ids: torch.Tensor, topk_ids: torch.Tensor, block_m: 
     return min(sorted_token_ids.shape[0], topk_ids.numel() * block_m)
 
 
+# Triton's HIP compiler options, which an AMD GPU's moe_gemm rows carry (the sweep tunes them).
+HIP_OPTIONS = ("waves_per_eu", "matrix_instr_nonkdim", "kpack")
+# The ones every launch drops, because a compiled launch would lose them: before torch 2.12,
+# Inductor never passes kpack on to triton.compile (_create_compile_options in
+# torch/_inductor/runtime/triton_heuristics.py), so a compiled launch would run kpack 1 where an
+# eager one ran the row's. Dropped from both, the two run one kernel; the sweep doesn't search it.
+DROPPED_HIP_OPTIONS = ("kpack",) if Version(torch.__version__) < Version("2.12") else ()
+_LAUNCH_OPTIONS = ("num_warps", "num_stages", *HIP_OPTIONS)
+# What Triton's HIP backend compiles a launch without warps or stages with (HIPOptions)
+_HIP_WARPS, _HIP_STAGES = 4, 2
+_OPTION_KERNELS: dict[tuple, Any] = {}
+
+
+# Inductor drops launch-time HIP options from any Triton kernel it traces, not this one alone, but
+# fused_moe_kernel is the only kernel whose rows carry them today, so the helper, the option names
+# and the kpack gate live with it. Once a second op's rows carry HIP options (moe_decode's, say),
+# they move to mstar/platforms/compile.py as one helper that takes the kernel, and both launch it.
+@torch.compiler.assume_constant_result
+def _with_launch_options(options: tuple) -> Any:
+    """:func:`fused_moe_kernel` under a one-config ``triton.autotune`` that carries ``options``, a
+    row's ``(name, value)`` launch options with HIP options among them. Passed at a traced launch,
+    the HIP options are lost: dynamo moves the warps and stages into a config of its own, and
+    Inductor passes on only the kernel's arguments. On HIP, Inductor gives ``triton.compile`` the
+    HIP options of a config's kwargs (kpack from torch 2.12: :data:`DROPPED_HIP_OPTIONS`). A row
+    without warps or stages gets the HIP backend's, as an eager launch of it would
+    (``triton.Config``'s own default is 3 stages). One wrapper per set of options, a constant to
+    dynamo."""
+    if options not in _OPTION_KERNELS:
+        opts = dict(options)
+        config = triton.Config({name: opts[name] for name in HIP_OPTIONS if name in opts},
+                               num_warps=opts.get("num_warps", _HIP_WARPS),
+                               num_stages=opts.get("num_stages", _HIP_STAGES))
+        _OPTION_KERNELS[options] = triton.autotune(configs=[config], key=[])(fused_moe_kernel)
+    return _OPTION_KERNELS[options]
+
+
 def invoke_fused_moe_kernel(
     A: torch.Tensor,
     B: torch.Tensor,
@@ -313,7 +351,8 @@ def invoke_fused_moe_kernel(
         ``topk`` for GEMM-1; pass ``1`` for GEMM-2 so the in-kernel
         ``offs_token // top_k`` becomes an identity.
     config : dict
-        Tile sizes; output of :func:`get_default_config`.
+        Tile sizes and launch options (on AMD, HIP options among them); a table row, or the output
+        of :func:`get_default_config`.
     compute_type : triton.language.dtype
         Dtype for the accumulator store.
     accumulate : bool
@@ -332,7 +371,12 @@ def invoke_fused_moe_kernel(
 
     K = B.shape[2]
     even_Ks = (K % config["BLOCK_SIZE_K"]) == 0
-    fused_moe_kernel[grid](
+    kernel = fused_moe_kernel
+    if any([name in config for name in HIP_OPTIONS]):
+        kernel = _with_launch_options(tuple([(name, config[name]) for name in _LAUNCH_OPTIONS
+                                             if name in config and name not in DROPPED_HIP_OPTIONS]))
+        config = {name: value for name, value in config.items() if name not in _LAUNCH_OPTIONS}
+    kernel[grid](
         A,
         B,
         C,
@@ -755,14 +799,21 @@ def _tile_rows(E: int, N: int, K: int, top_k: int, dtype: torch.dtype,
 
 def _entry_tiles(entry: TableEntry) -> tuple:
     """A ``moe_gemm`` entry's rows as :func:`_tile_rows` returns them. Every row carries its
-    tiles: the default ones depend on the token count, so a row can't defer to them."""
+    tiles: the default ones depend on the token count, so a row can't defer to them. HIP options
+    in either GEMM's launch are refused off ROCm, for a table in ``MSTAR_KERNEL_TABLES`` too."""
     bounds, configs = [], []
+    hip = current_platform.is_rocm()
     for m, choice in entry.rows:
         if choice.config is None or "BLOCK_SIZE_M" not in choice.config:
             raise ValueError(f"{entry.source}: every moe_gemm row needs its tiles, BLOCK_SIZE_M included")
         up = dict(choice.config)
         down_overrides = up.pop("down", {})
         down = {**up, **down_overrides, "BLOCK_SIZE_M": up["BLOCK_SIZE_M"]}
+        for gemm, config in (("gate/up", up), ("down", down)):
+            stray = [name for name in HIP_OPTIONS if name in config]
+            if stray and not hip:
+                raise ValueError(f"{entry.source}: row {'*' if m is None else m}'s {gemm} GEMM carries HIP "
+                                 f"compiler options {stray}, which only an AMD GPU's launch takes")
         if m is not None:
             bounds.append(m)
         configs.append((tuple(up.items()), tuple(down.items())))

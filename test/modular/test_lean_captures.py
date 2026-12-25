@@ -271,6 +271,7 @@ def test_a_twin_is_captured_with_its_resources_lean():
 
     planned = []
     runner = object.__new__(AcceleratorGraphRunner)
+    runner._refused = frozenset()
     runner._dummy_rows = SimpleNamespace(
         ensure=lambda key, bs: list(range(-bs, 0)), reset=lambda rids, free=False: None,
     )

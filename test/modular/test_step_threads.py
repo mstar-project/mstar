@@ -160,7 +160,8 @@ def test_reachable_gpus_are_the_ones_with_a_device_node(tmp_path):
     assert CpuPlatform().reachable_pci_addresses() == frozenset()
 
 
-def test_pci_addresses_come_from_torch_on_cuda_and_rocm(monkeypatch):
+def test_pci_addresses_come_from_torch_on_cuda(monkeypatch):
+    """ROCm asks HIP (``test_platforms``): torch's address has no PCI function."""
     props = {0: SimpleNamespace(pci_domain_id=0, pci_bus_id=0x40, pci_device_id=0)}
 
     def get_props(index):
@@ -169,10 +170,39 @@ def test_pci_addresses_come_from_torch_on_cuda_and_rocm(monkeypatch):
         return props[index]
 
     monkeypatch.setattr(interface.torch.cuda, "get_device_properties", get_props)
-    for platform in (CudaPlatform(), RocmPlatform()):
-        assert platform.pci_address(0) == "0000:40:00.0"
-        assert platform.pci_address(5) is None
+    assert CudaPlatform().pci_address(0) == "0000:40:00.0"
+    assert CudaPlatform().pci_address(5) is None
     assert CpuPlatform().pci_address(0) is None
+
+
+def test_always_places_an_amd_gpu_at_pci_function_1_on_its_own_node(tmp_path, monkeypatch):
+    """An SR-IOV virtual function can sit at function 1, with nothing at function 0. Read at
+    torch's address (function 0), the GPU has no sysfs entry, and its worker lands anywhere in the
+    mask; at HIP's, on its NUMA node."""
+    from mstar import platforms
+
+    root = _sysfs(tmp_path, {"0000:83:00.1": 2})
+
+    class Hip:
+        def __init__(self, path, mode=0):
+            pass
+
+        @staticmethod
+        def hipDeviceGetPCIBusId(buffer, size, device):  # noqa: N802 - HIP's name
+            buffer.value = b"0000:83:00.1"
+            return 0
+
+    monkeypatch.setattr(platforms, "resolve_platform", RocmPlatform)
+    monkeypatch.setattr(
+        interface.torch.cuda, "get_device_properties",
+        lambda index: SimpleNamespace(pci_domain_id=0, pci_bus_id=0x83, pci_device_id=0),
+    )
+    monkeypatch.setattr(interface, "loaded_rocm_library", lambda prefix: interface.Path("/opt/libamdhip64.so"))
+    monkeypatch.setattr(interface.ctypes, "CDLL", Hip)
+    addresses = cpus.device_addresses(["cuda:0"])
+    assert addresses == ["0000:83:00.1"]
+    plan = _plan("always", addresses, HOST, root)
+    assert plan.workers[0].cpus <= NODES[2] and "GPU 1 of 1 on its NUMA node" in plan.workers[0].why
 
 
 def test_a_processs_own_gpus_are_the_devices_torch_counts(monkeypatch):

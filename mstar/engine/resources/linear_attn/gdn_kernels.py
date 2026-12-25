@@ -7,8 +7,9 @@ steps, a prefill a captured bucket can hold, and decode.
 
 ``FlashInferGDNKernels`` runs FlashInfer's CUTLASS kernels (NVIDIA), whose
 chunked prefill captures as is. ``AiterGDNKernels`` (``gdn_kernels_aiter.py``)
-runs AITER's Triton and FlyDSL kernels (AMD), whose chunked prefill builds its
-schedule on the host and so serves eager steps only.
+runs AITER's Triton, HIP and FlyDSL kernels (AMD), whose chunked prefill
+builds its schedule on the host, so a captured bucket runs it on a schedule
+bounded by the bucket instead.
 """
 
 from __future__ import annotations
@@ -136,8 +137,10 @@ class GDNPrefillKernel(ABC):
     # Whether the kernel normalises q and k itself; otherwise
     # `GDNManager.run` does, before the call.
     qk_l2norm_in_kernel: bool = False
-    # Whether the kernel reads strided `v`/`a`/`b` (column views of the fused
-    # projection and conv output) as they are, sparing the caller a copy each.
+    # Whether the kernel reads strided `q`/`k`/`v`/`a`/`b` (column views of the
+    # fused projection and conv output) as they are. Otherwise `GDNManager.run`
+    # hands it each one packed, a copy where it is a view; a kernel that reads
+    # some strided and not others says True and packs those itself.
     takes_strided_inputs: bool = False
     # Whether the kernel blanks a capture bucket's padded tail itself (reading
     # q/k/v through the token mask); otherwise `run_conv` zeroes it.
@@ -190,9 +193,16 @@ class GDNKernels(ABC):
         twin.qk_l2norm = False
         return twin
 
-    def uncapturable_prefill(self, num_tokens: int) -> str | None:
-        """Why a prefill bucket of ``num_tokens`` cannot be captured, or None
-        if it can. The bucket's token count bounds its longest row."""
+    def uncapturable_prefill(
+        self, num_tokens: int, rows: int, split_walk_tokens: int | None, bucket_tokens: int | None = None,
+    ) -> str | None:
+        """Why a prefill bucket whose longest row holds ``num_tokens`` cannot
+        be captured, or None if it can. ``rows`` is how many rows its steps
+        plan and ``bucket_tokens`` the bucket's own count (None where one row
+        may hold them all), which may pick the kernel that serves it (see
+        `captured_prefill`); ``split_walk_tokens`` is the longest bucket a
+        step of a split's walks replays (`GDNManager.note_capture_buckets`),
+        None if none is known."""
         return None
 
     def verify_refusal(self) -> str | None:
@@ -204,8 +214,12 @@ class GDNKernels(ABC):
         """For eager steps, of any length."""
 
     @abstractmethod
-    def captured_prefill(self, bs: int, num_tokens: int) -> GDNPrefillKernel:
-        """For one capture bucket; its buffers are sized to it."""
+    def captured_prefill(
+        self, bs: int, num_tokens: int, rows: int | None = None,
+    ) -> GDNPrefillKernel:
+        """For one capture bucket; its buffers are sized to it. ``rows`` is how
+        many rows a step of the bucket plans (a replay pads to them), when
+        fewer than the ``bs`` the buffers hold."""
 
     @abstractmethod
     def decode(self, bs: int | None) -> GDNDecodeKernel:
@@ -317,7 +331,9 @@ class FlashInferGDNKernels(GDNKernels):
     def chunked_prefill(self) -> GDNPrefillKernel:
         return FlashInferPrefill(self, captured=False)
 
-    def captured_prefill(self, bs: int, num_tokens: int) -> GDNPrefillKernel:
+    def captured_prefill(
+        self, bs: int, num_tokens: int, rows: int | None = None,
+    ) -> GDNPrefillKernel:
         return FlashInferPrefill(self, captured=True)
 
     def decode(self, bs: int | None) -> GDNDecodeKernel:
@@ -480,8 +496,13 @@ def build_gdn_kernels(
     state_dtype: torch.dtype,
     has_sink: bool,
     device: torch.device,
+    compute_dtype: torch.dtype | None = None,
+    pool_rows: int | None = None,
 ) -> GDNKernels:
-    """The kernels ``backend`` (already resolved from ``AUTO``) names."""
+    """The kernels ``backend`` (already resolved from ``AUTO``) names.
+    ``compute_dtype`` is the nodes' activation dtype (None when unknown) and
+    ``pool_rows`` the rows a layer's state in the pool always has (its
+    slots); AITER's picks its captured prefill by them."""
     if backend is LinearAttnBackend.FLASHINFER:
         return FlashInferGDNKernels.build(
             config, geometry, state_dtype, has_sink, device,
@@ -492,5 +513,6 @@ def build_gdn_kernels(
 
         return AiterGDNKernels.build(
             config, geometry, state_dtype, has_sink, device,
+            compute_dtype=compute_dtype, pool_rows=pool_rows,
         )
     raise ValueError(f"Unknown linear attention backend {backend!r}")

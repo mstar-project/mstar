@@ -38,6 +38,7 @@ from typing import Any
 import torch
 
 from mstar.platforms import current_platform
+from mstar.platforms.interface import loaded_rocm_library
 
 logger = logging.getLogger(__name__)
 
@@ -49,16 +50,8 @@ _BUILD_LOCK = threading.Lock()
 
 def hip_runtime_ldflags(maps_path: str = "/proc/self/maps") -> list[str]:
     """Link flags pointing at the ``libamdhip64`` this process already loaded."""
-    try:
-        with open(maps_path) as maps:
-            for line in maps:
-                path = line.rsplit(None, 1)[-1]
-                if os.path.basename(path).startswith("libamdhip64.so"):
-                    lib_dir = os.path.dirname(path)
-                    return [f"-L{lib_dir}", f"-Wl,-rpath,{lib_dir}"]
-    except OSError:
-        pass
-    return []
+    lib = loaded_rocm_library("libamdhip64.so", Path(maps_path))
+    return [] if lib is None else [f"-L{lib.parent}", f"-Wl,-rpath,{lib.parent}"]
 
 
 def clear_stale_build_lock(build_dir: Path) -> None:

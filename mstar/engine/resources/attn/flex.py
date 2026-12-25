@@ -396,7 +396,7 @@ class FlexAttentionManager(AttentionManager):
         geometries = {self._geometry(layer) for layer in self._kv_config.layers}
         staged = {}
         for geometry in geometries:
-            mask = staged[geometry] = self._mask_for(ctx.slot, geometry, B, create=not ctx.capture)
+            mask = staged[geometry] = self._mask_for(ctx.slot, geometry, B, create=ctx.slot_lease is None)
             self._stage(mask, geometry, ring_plan)
         # The masks and not the slot: a compiled caller guards on a slot's value, and compiles once per slot.
         self._step_masks = tuple(staged[self._geometry(layer)] for layer in self._kv_config.layers)

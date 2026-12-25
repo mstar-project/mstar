@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import ctypes
 import logging
-import os
 import threading
 from collections.abc import Callable
 
@@ -98,16 +97,9 @@ def _load_cudart() -> ctypes.CDLL:
 def _load_amdhip() -> ctypes.CDLL:
     if not torch.version.hip:
         raise OSError("torch is not built with ROCm")
-    # Only the copy torch already loaded (RTLD_NOLOAD): a ROCm wheel bundles its
-    # own, and a second HIP runtime in the process (the system ROCm's, say)
-    # would hold registrations torch's copies never consult.
-    names = ("libamdhip64.so", f"libamdhip64.so.{torch.version.hip.split('.')[0]}")
-    for name in names:
-        try:
-            return ctypes.CDLL(name, mode=os.RTLD_NOLOAD | os.RTLD_LAZY)
-        except OSError:
-            continue
-    raise OSError(f"none of {', '.join(names)} is loaded in this process")
+    from mstar.platforms.interface import load_hip_runtime
+
+    return load_hip_runtime()
 
 
 CUDA_HOST = HostRegistrar("cuda", _load_cudart)

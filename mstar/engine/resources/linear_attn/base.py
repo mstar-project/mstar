@@ -234,6 +234,10 @@ class LinearAttnManager(AttentionResource):
                 state_dtype=state_dtype,
                 has_sink=has_sink,
                 device=info.device,
+                compute_dtype=info.compute_dtype,
+                # the rows a layer's state view in the pool always has; its
+                # snapshot slots follow only where the engine opens the cache
+                pool_rows=pool_config.max_slots,
             )
             return GDNManager(
                 config=spec.config,

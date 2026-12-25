@@ -39,9 +39,10 @@ pin budget is an outsized share of physical RAM.
 
 An entity can also run without an arena of its own: when its first segment
 cannot be created (or /dev/shm is too small for a 16 MiB share), and on
-devices other than CPU and CUDA (``_arena_supported``), which use the file
-path until the arena is measured there. It then sends every tensor as a per-uuid file and
-still reads its peers' arenas, so it mixes with entities that have one.
+devices other than CPU, CUDA and ROCm (``_arena_supported``), which use the
+file path until the arena is measured there. It then sends every tensor as a
+per-uuid file and still reads its peers' arenas, so it mixes with entities that
+have one.
 
 Selection: ``create_tensor_communication_manager`` builds this manager for
 the SHM protocol; the file transport it extends is its spill path. See
@@ -206,6 +207,7 @@ def _arena_supported(device) -> bool:
     kind = torch.device(device).type
     return kind == "cpu" or (kind == "cuda" and (current_platform.is_cuda() or current_platform.is_rocm()))
 
+
 class _Placements(NamedTuple):
     """Where a batch's staged tensors landed, as columns.
 
@@ -272,8 +274,6 @@ def _unlink_paths(paths: list) -> None:
 
 def _unpin(ptr: int) -> bool:
     """Unregister a previously pinned mapping. Returns success."""
-    if not torch.cuda.is_available():
-        return False
     return current_platform.host_unregister(ptr)
 
 
@@ -301,8 +301,6 @@ def _pin(ptr: int, nbytes: int) -> bool:
     logs why not. The GIL is released for the duration, so registering a
     256 MiB segment on the send path does not stall the process's other
     Python threads (serve loop, stream relays, the wake watcher)."""
-    if not torch.cuda.is_available():
-        return False
     return current_platform.host_register(ptr, nbytes)
 
 

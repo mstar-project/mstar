@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import logging
 import os
 import re
@@ -20,17 +21,6 @@ from mstar.platforms.ptxas import blackwell_ptxas_env
 logger = logging.getLogger(__name__)
 _T = TypeVar("_T")
 
-BF16_HEADER_FLAG = "-include hip/hip_bf16.h"
-
-
-def _with_bf16_header(flags: str | None) -> str:
-    """``FLASHINFER_EXTRA_CUDAFLAGS`` with the header amd-flashinfer 0.6.18+amd.1's
-    AITER prefill sources need: their generated config names ``__hip_bfloat16``
-    before anything declares it, since FlashInfer's ``-DUSE_ROCM=1`` turns off
-    the include in torch's ``BFloat16.h``. Later releases include it themselves."""
-    if flags is None:
-        return BF16_HEADER_FLAG
-    return flags if BF16_HEADER_FLAG in flags else f"{flags} {BF16_HEADER_FLAG}"
 
 class Platform:
     """One accelerator stack; ``current_platform`` is the one this process runs.
@@ -83,6 +73,11 @@ class Platform:
     def has_block_scaled_gemm(self, device=None) -> bool:
         """cuBLASLt's MXFP8 and NVFP4 GEMMs (``torch._scaled_mm``) run on this GPU."""
         return False
+
+    def device_name(self, device: int | None = None) -> str | None:
+        """The GPU's model name (``NVIDIA H100 80GB HBM3``, ``AMD Instinct MI300X``) for device
+        index ``device`` (the current one by default); None where the platform doesn't say."""
+        return None
 
     def fp8_dtype(self, device=None) -> torch.dtype | None:
         """The e4m3 format this GPU's matrix units multiply natively, or None
@@ -246,8 +241,9 @@ def _nvidia_reachable(proc: Path = Path("/proc/driver/nvidia/gpus"), dev: Path =
 
 
 def _torch_pci_address(device_index: int) -> str | None:
-    """The PCI address torch reports for a ``torch.cuda`` device. ROCm builds
-    report it the same way, so this needs no NVML; it creates no context."""
+    """The PCI address torch reports for an NVIDIA device, so this needs no
+    NVML; it creates no context. Its function is always 0: torch's properties
+    carry none."""
     try:
         props = torch.cuda.get_device_properties(device_index)
         return f"{props.pci_domain_id:04x}:{props.pci_bus_id:02x}:{props.pci_device_id:02x}.0"
@@ -357,6 +353,9 @@ class CudaPlatform(Platform):
     def has_block_scaled_gemm(self, device=None) -> bool:
         return self.has_cuda_capability(10, 0, device)
 
+    def device_name(self, device: int | None = None) -> str:
+        return torch.cuda.get_device_name(device)
+
     def fp8_dtype(self, device=None) -> torch.dtype | None:
         # Ada (sm_89) and newer
         return torch.float8_e4m3fn if self.has_cuda_capability(8, 9, device) else None
@@ -419,6 +418,58 @@ def loaded_rocm_libraries(prefix: str, maps: Path = Path("/proc/self/maps")) -> 
 def loaded_rocm_library(prefix: str, maps: Path = Path("/proc/self/maps")) -> Path | None:
     """One mapped library whose file name starts with ``prefix``, or None if there is none."""
     return min(loaded_rocm_libraries(prefix, maps), default=None)
+
+
+def load_hip_runtime() -> ctypes.CDLL:
+    """Open the ``libamdhip64`` shared library this process already mapped
+    (as torch's ROCm wheel loads its own), without ever loading a second copy."""
+    lib = loaded_rocm_library("libamdhip64.so")
+    if lib is None:
+        raise OSError("no libamdhip64.so is mapped in this process")
+    # RTLD_NOLOAD binds only the copy torch already loaded: a second HIP
+    # runtime in the process (the system ROCm's, say) would hold device state
+    # and host registrations torch's copies never consult.
+    return ctypes.CDLL(str(lib), mode=os.RTLD_NOLOAD | os.RTLD_LAZY)
+
+
+def _hip_pci_address(device_index: int) -> str | None:
+    """A ROCm device's PCI address with its function (``0000:83:00.1``), as
+    ``hipDeviceGetPCIBusId`` of the HIP runtime torch loaded gives it; None if that fails."""
+    try:
+        # The CPU-only API server looks up PCI addresses to pin workers before torch initializes a device.
+        get_bus_id = load_hip_runtime().hipDeviceGetPCIBusId
+        get_bus_id.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_int]
+        get_bus_id.restype = ctypes.c_int
+        bus_id = ctypes.create_string_buffer(64)
+        if get_bus_id(bus_id, len(bus_id), device_index) != 0:
+            return None
+        return bus_id.value.decode().lower() or None
+    except (AssertionError, RuntimeError, OSError, AttributeError, ValueError):
+        return None
+
+
+_PCI_DEVICES = Path("/sys/bus/pci/devices")
+# What libdrm names an AMD GPU whose PCI device id its amdgpu.ids file doesn't list. The copies
+# that ROCm 7.2 and torch's ROCm wheels ship list the MI325X's virtual function (0x74b9) under no
+# name, so torch gives a DigitalOcean MI325X this name. It is no one GPU's name.
+AMD_UNNAMED = "AMD Radeon Graphics"
+# The PCI device ids of the AMD GPUs M* is tuned on, by the names a complete amdgpu.ids gives
+_AMD_PCI_NAMES = {
+    0x74A1: "AMD Instinct MI300X",
+    0x74B5: "AMD Instinct MI300X VF",
+    0x74A5: "AMD Instinct MI325X",
+    0x74B9: "AMD Instinct MI325X VF",
+}
+
+
+def _pci_device_id(address: str | None) -> int | None:
+    """The PCI device id (``0x74b9``) sysfs gives the device at ``address``; None if it gives none."""
+    if address is None:
+        return None
+    try:
+        return int((_PCI_DEVICES / address / "device").read_text().strip(), 16)
+    except (OSError, ValueError):
+        return None
 
 
 _KFD_NODES = Path("/sys/class/kfd/kfd/topology/nodes")
@@ -545,6 +596,15 @@ class RocmPlatform(Platform):
     def supports_external_capture_events(self) -> bool:
         return False
 
+    def device_name(self, device: int | None = None) -> str:
+        # libdrm's name from its amdgpu.ids, unless that doesn't list the GPU's PCI id;
+        # newer amdgpu.ids files spell "MI325X" as "Mi325X"
+        name = torch.cuda.get_device_name(device)
+        if name == AMD_UNNAMED:
+            address = self.pci_address(torch.cuda.current_device() if device is None else device)
+            name = _AMD_PCI_NAMES.get(_pci_device_id(address), name)
+        return re.sub(r"^AMD Instinct Mi(?=\d)", "AMD Instinct MI", name)
+
     # Captured buckets up to this many tokens autotune GEMMs over ATen (hipBLASLt) only.
     # Acts only where a capture compiles under max-autotune: at -O2, and at every compile
     # level for captures that pin max-autotune-no-cudagraphs (e.g. Orpheus, Higgs Audio).
@@ -575,7 +635,6 @@ class RocmPlatform(Platform):
 
     def process_env_defaults(self) -> dict[str, str | Callable[[str | None], str]]:
         return {
-            "FLASHINFER_EXTRA_CUDAFLAGS": _with_bf16_header,
             # Disable two non-deterministic MIOpen split-K implicit-GEMM XDLOPS conv solvers
             # (forward and backward-data; transposed convs such as LTX-2.5's vocoder upsamplers
             # hit the backward-data path).
@@ -588,7 +647,9 @@ class RocmPlatform(Platform):
         }
 
     def pci_address(self, device_index: int) -> str | None:
-        return _torch_pci_address(device_index)
+        # torch's properties carry no PCI function, so its address names function 0, another
+        # device's address for a GPU at function 1 (an SR-IOV virtual function can sit there)
+        return _hip_pci_address(device_index)
 
     def visible_devices_env(
         self, devices: str | None, environ: Mapping[str, str],
