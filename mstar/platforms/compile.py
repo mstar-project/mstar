@@ -1,5 +1,5 @@
-"""The platform's Inductor settings for one compiled callable or for the compile pool, and
-a process-wide fix to Inductor's autotuning."""
+"""The platform's Inductor settings for one compiled callable, and process-wide fixes to
+Inductor's compile pool and autotuning."""
 
 from __future__ import annotations
 
@@ -51,21 +51,25 @@ def with_inductor_overrides(
 
 
 def start_compile_pool() -> None:
-    """Build Inductor's compile pool under the platform's ``compile_pool_overrides``.
+    """Build Inductor's compile pool so that it stays up while the worker does.
+
+    By default Inductor's sidecar retires a pool that returned nothing for a
+    minute, without waiting for it to close. A worker of the next pool forked
+    meanwhile inherits the old pool's shutdown lock held by a thread it doesn't
+    have, and waits on it forever. The step that needed the kernel never ends.
+    Python 3.12.8 and 3.13.1 hold the lock only for an instant
+    (python/cpython#125451). Drop this once the oldest torch we support waits for
+    the old pool (pytorch/pytorch#200848).
 
     Call before the process's first compile, since the first caller builds the
-    one pool. The pool reads these when built, and keeps them after the patch.
-    A value set in the environment would stay in the config instead, and so in
+    one pool. The pool reads the setting when built, and keeps it after the
+    patch. Set in the environment it would stay in the config instead, and so in
     every graph's cache key.
     """
-    overrides = current_platform.compile_pool_overrides()
-    if not overrides:
-        return
-
     import torch._inductor.config as inductor_config
     from torch._inductor.async_compile import AsyncCompile
 
-    with inductor_config.patch(**overrides):
+    with inductor_config.patch(quiesce_async_compile_pool=False):
         AsyncCompile.warm_pool()
 
 
