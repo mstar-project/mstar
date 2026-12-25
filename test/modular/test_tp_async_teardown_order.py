@@ -205,7 +205,7 @@ def _rank(
         return None
 
     w.pipeline._report_failures = _nothing
-    for name in ("_init_engine_thread", "_set_in_flight", "clear_in_flight", "postprocess"):
+    for name in ("_init_engine_thread", "_set_in_flight", "clear_in_flight", "copy_to_host", "postprocess"):
         setattr(w.executor, name, _nothing)
     for name in ("thread_outputs", "settle"):
         setattr(w.speculator, name, _nothing)

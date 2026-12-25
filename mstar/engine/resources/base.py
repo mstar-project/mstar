@@ -205,20 +205,20 @@ class Rebuild(NamedTuple):
     sampled: Sequence[int]
 
 
-# What a step may queue for the host. The device has one device-to-host copy engine, which runs copies in the order
-# they were queued whatever their stream or priority, and the copies queue behind the step's own output copy. This
-# bounds how long a step's copies to the host hold the copy engine before the next step's output copy can run (about
+# What may be queued for the host at once. The device has one device-to-host copy engine, which runs one copy at a
+# time, whatever their streams' priorities. This bounds how long a step's output copy waits behind the others (about
 # 1 ms on an H100).
-_WRITE_BYTES_PER_STEP = 32 << 20
+_WRITE_BYTES = 32 << 20
 
 
 class StepAllowance:
     """What a step may still queue for the host once its outputs are sent, shared by every copy to the host on the
     device: the worker's host copies for rebuilds first, then each pool's cached pages. The engine refills it once
     the pools have taken theirs, and the worker refills it for its host copies on a pass of its loop that runs no
-    step, once its last copy has landed."""
+    step, once its last copy has landed. While the worker waits for the device, cached pages go on in pieces of the
+    same size (`Resource.start_host_copy`)."""
 
-    def __init__(self, nbytes: int = _WRITE_BYTES_PER_STEP) -> None:
+    def __init__(self, nbytes: int = _WRITE_BYTES) -> None:
         self._per_step = nbytes
         self.left = nbytes
 
@@ -420,9 +420,15 @@ class Resource(ResidentHooks, ABC):
         return False
 
     def after_output_copy(self, step: ResourceStep) -> None:
-        """Called on the worker's main thread once ``step`` has finished on the device and its outputs are
-        sent. A copy to the host queued here runs behind that step's own output copy."""
+        """Called on the worker's main thread once ``step`` has finished on the device and its outputs, if any
+        leave, are sent. A copy to the host queued here runs behind that step's own output copy."""
         return
+
+    def start_host_copy(self) -> torch.Event | None:
+        """Called on the worker's main thread while it waits for the device or has no step to run. Start the next
+        piece of the copies to the host that wait, unless one is still running, and return the event the running
+        piece lands at. None when none waits, or when a piece would wait for more than itself."""
+        return None
 
     def complete_cached_walk(self, rid: str, node_name: str, graph_walk: str) -> None:
         """Called for a walk the cache served whole, since that walk never admits or commits."""

@@ -89,6 +89,7 @@ def _worker(**overrides):
     eng.land_rebuild = lambda node, rid: eng.landed.append(rid)
     eng.release_chunk_inputs = lambda rid, node: eng.released.append(rid)
     eng.release_cached_prefix = lambda batch: None
+    eng.after_output_copy = lambda batch: None
     tm = SimpleNamespace(get_tensor=None, get_tensors=None, cleanup_collectable=lambda *a: None)
     seen = []
     # keeps the rows the worker hands it in ``seen``, and holds no row, so any routing, stop or loop-count
