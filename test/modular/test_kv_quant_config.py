@@ -132,17 +132,13 @@ def test_a_quantized_pool_stores_fp8_under_its_digest_and_a_plain_one_stores_its
     assert len(roots) == 3, "pools that store different bytes would share prefix pages"
 
 
-@pytest.mark.parametrize("layout, entry", [
-    (KVLayout.MLA, dict(kv_lora_rank=8, qk_rope_head_dim=4)), (KVLayout.INTERLEAVED, {}),
-], ids=["mla", "interleaved"])
-def test_a_pool_whose_pages_cant_store_its_format_is_refused_where_it_is_built(layout, entry, monkeypatch):
+def test_a_pool_whose_pages_cant_store_its_format_is_refused_where_it_is_built(monkeypatch):
     """The build asks what validation asks, so an MLA pool never writes e4m3 with no scale, which stores NaN past
-    448, and an interleaved one never takes pages the fp8 scatter kernel can't write."""
+    448."""
     cfg = PagedKVConfig(num_layers=LAYERS, num_kv_heads=1, head_dim=12, max_seq_len=64, max_num_pages=4, page_size=16,
-                        layout=layout, **entry)
+                        layout=KVLayout.MLA, kv_lora_rank=8, qk_rope_head_dim=4)
     cfg.apply_yaml_overrides(quant={"format": "fp8_e4m3fn"})
-    refusal = rf"KV kv: quant stores the pool in fp8_e4m3fn, which its {layout.value} pages don't"
-    with pytest.raises(ValueError, match=refusal):
+    with pytest.raises(ValueError, match=r"KV kv: quant stores the pool in fp8_e4m3fn, which its MLA pages don't"):
         _kv(cfg, monkeypatch)
 
 

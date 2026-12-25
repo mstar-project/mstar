@@ -650,10 +650,9 @@ def declared_resources(
 
 
 def bound_window_chunks(model: "Model", model_config: dict, specs: list[NodeResourceSpec]) -> None:
-    """Set `PagedKVConfig.max_chunk_tokens` on each pool of ``specs`` that keeps a window and admits on every node
-    it is on (no ``leader``, so each of its KV managers keeps allotments): walk -> the most tokens a step writes of
-    one row of it, for each walk the deployment cuts on every node of the pool that runs it (`deployment_chunking`).
-    A chunked prompt then counts a chunk past each window, not the whole prompt, wherever its pages are counted."""
+    """Set `PagedKVConfig.max_chunk_tokens` on each pool of ``specs`` that keeps a window: walk -> the most tokens a
+    step writes of one row, for each walk the deployment cuts on every node of the pool that runs it. A pool whose
+    nodes don't each admit for themselves (``leader``) is left out and counts whole prompts."""
     from mstar.engine.chunking import deployment_chunking
     from mstar.engine.resources.kv.config import KVSpec, PagedKVConfig
 
@@ -667,9 +666,9 @@ def bound_window_chunks(model: "Model", model_config: dict, specs: list[NodeReso
     chunking = deployment_chunking(model, model_config)
     walks = model.get_graph_walk_graphs()
     for spec in pools:
-        bounds: dict[str, int] = {}
+        bounds = {}
         for walk, graph in walks.items():
-            chunks = [chunking.max_chunk_tokens(node, walk) for node in sorted(spec.nodes & set(graph.get_nodes()))]
+            chunks = [chunking.max_chunk_tokens(node, walk) for node in spec.nodes & set(graph.get_nodes())]
             if chunks and None not in chunks:
                 bounds[walk] = max(chunks)
         spec.config.max_chunk_tokens = bounds

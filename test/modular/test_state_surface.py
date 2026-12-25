@@ -96,7 +96,6 @@ SNAPSHOT = {
     ],
     "DraftBlock": [
         ["hide_last", "KEYWORD_ONLY", None],
-        ["window", "KEYWORD_ONLY", 'None'],
     ],
     "Entry": [
         ["tensors", "POSITIONAL_OR_KEYWORD", None],

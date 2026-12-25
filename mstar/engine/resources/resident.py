@@ -16,31 +16,27 @@ is never rewritten under a graph that reads it, an abandoned pre-plan leaves the
 tables alone, and nothing on the host path needs a kernel: a slot's fields sit
 side by side in one row of one store, so rewriting it is one H2D.
 
-The host stays the source of truth, and keeps what each row holds on the
-device: the planner each narrow cell (`ResidentPlanner._mirror`), an owner of
-a wide table that table's columns. A row's next plan compares it with the
-host's state, and writes the cells that differ, when something other than its
-own resident steps changed that state (a host-planned step, a fork, a new
-tenant; see `ResidentPlanner.touch`). No event decides what changed: the values
-do. An offload gives the slot up, so a reload starts over as a new request does.
+The host stays the source of truth. A row is written whole the first time a
+step reads it and whenever something other than a resident commit changed it
+(a host-planned step, a fork); see `mark_stale`. An offload gives the slot up,
+so a reload starts over as a new request does.
 
 The exception is a verify step, which appends a block of ``span`` entries a
 row and keeps only the first ones its settle names (`RewindRun`). The graph
 advances each row's KV length by what it kept, while the host's stream holds
 the whole block until the step's correction falls due at a later admit. Until
-then only the device knows the row's length: the row keeps its slot, and its
-length cell isn't written (`ResidentHooks.resident_held`).
+then only the device knows the row's length: the row keeps its slot, and a
+rewrite of it leaves its length cell alone (`ResidentHooks.resident_held`).
 """
 from __future__ import annotations
 
 import logging
 import threading
-from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from itertools import chain
 from types import MappingProxyType
-from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
@@ -52,18 +48,11 @@ from mstar.engine.resources.step import BucketKey, SubmoduleStep
 from mstar.utils.h2d import PinnedStager
 from mstar.utils.profiler import PhaseLaps
 
-if TYPE_CHECKING:
-    # `kv.resident` builds its tables on this module's
-    from mstar.engine.resources.kv.resident import GroupTable
-
 logger = logging.getLogger(__name__)
 
 # Row 0 of every table, never a request's. Padding rows read and write it: its
 # cells stay zero, which every owner's table takes to mean the sink.
 TRASH_SLOT = 0
-
-# A mirrored cell whose device value isn't known (`ResidentPlanner._restore`): no host value equals it
-_UNKNOWN = np.iinfo(np.int64).min
 
 
 # What a captured step records: a small kernel apiece. The torch ops for the same
@@ -177,34 +166,19 @@ class ResidentStream:
         self.span = span
 
 
-@dataclass(eq=False, slots=True)
-class StreamSet:
-    """The streams a node's resident captures declare, shared across every resident bucket:
-    each resource's label, span and reads."""
-    # each resource's stream, by resource key
-    streams: Mapping[str, ResidentStream]
-    # KV pools whose graph advances every real row by its settled count
-    verify_pools: tuple[str, ...]
-
-
-def _signature(sset: StreamSet) -> list[tuple[str, str, bool, int]]:
-    """Each stream of ``sset`` as (resource key, label, reads, span), for a message."""
-    return sorted((key, s.label, s.reads, s.span) for key, s in sset.streams.items())
-
-
 class ResidentWrites:
     """What one step changes. ``rows`` are runs (slot, first column, cells)
     that `flush` writes whole; ``cells`` and ``values`` are single cells, which
     ride the graph's own scatter. ``streams`` is each resource's stream, by
-    resource key. ``held`` lists unapplied verify corrections by owner, request
-    and stream label (`ResidentHooks.resident_held`). A comparison of a stream
-    with a pending correction leaves its device length alone."""
+    resource key. ``held``: the requests whose length only the device knows
+    (`ResidentHooks.resident_held`), by the resource key of the owner holding
+    them: a rewrite keeps a row's length cell only in that owner's tables."""
 
-    __slots__ = ("streams", "rows", "cells", "values", "kv_len", "repeats", "held")
+    __slots__ = ("streams", "rows", "cells", "values", "kv_len", "repeats", "held", "kept")
 
     def __init__(
         self, streams: Mapping[str, ResidentStream], repeats: int = 1,
-        held: Mapping[str, Mapping[int, frozenset[str]]] = MappingProxyType({}),
+        held: Mapping[str, frozenset[int]] = MappingProxyType({}),
     ):
         self.repeats = repeats
         self.streams = streams
@@ -212,8 +186,10 @@ class ResidentWrites:
         self.rows: list[tuple[int, int, list[int]]] = []
         self.cells: list[int] = []
         self.values: list[int] = []
-        # each KV pool's stored lengths of the rows being compared, in their order, for the owners after it
-        self.kv_len: dict[str, np.ndarray] = {}
+        # each KV pool's stored length of the row being rewritten, for the owners after it
+        self.kv_len: dict[str, int] = {}
+        # narrow columns of the row being rewritten that the rewrite leaves as they are
+        self.kept: list[int] = []
 
     def put(self, cell: int, value: int) -> None:
         self.cells.append(cell)
@@ -261,15 +237,13 @@ class ResidentPlan:
     seq: int
     commits: int
     writes: ResidentWrites
-    # rows this plan compared with the host, writing the cells that differ (`ResidentPlanner._sync`)
-    synced: set[int]
+    # rows written whole by this plan, and rows whose length alone it refreshes
+    taken: set[int]
+    moved: set[int]
     # each KV pool's (rows, pages after the step) of its crossings, for `resident_advance`
     crossed: dict[str, tuple[np.ndarray, np.ndarray]] = field(default_factory=dict)
     # how many replays the step runs (`StepContext.repeats`)
     repeats: int = 1
-    # the touches its comparison took in (`ResidentPlanner.touch`): a pre-plan is promoted only if none of its rows
-    # has been touched since
-    touches: int = 0
 
 
 @dataclass(slots=True)
@@ -282,21 +256,19 @@ class CapturedResidentStep:
     store: torch.Tensor
     # each resource's stream, by resource key
     streams: Mapping[str, ResidentStream]
-    # the resources the walk's step declares, which alone gather and commit in its graph: the runner plans no other
-    # (`StepRunner._keys_for`), so another owner of the node, an attention read on prefill only say, has nothing here
-    active: frozenset[str] = frozenset()
-    # each KV pool's table of each of its groups, by resource key (`kv.resident.GroupTable`), for attention that reads
-    # a group's pages itself: the first group's block table, then each window group's ring
-    group_tables: dict[str, tuple[GroupTable, ...]] = field(default_factory=dict)
+    # each KV pool's block table, by resource key, for attention that reads a row's pages itself
+    block_tables: dict[str, ResidentTable] = field(default_factory=dict)
     # How each attention read its pages: off the tables alone, or through a
-    # host plan of the step. Nothing plans this capture's steps only if none needed one.
+    # host plan of the step. Nothing plans the bucket only if none needed one.
     reads_tables: bool = False
     host_planned: bool = False
-    # KV pools an attention plans on the host off their lengths alone, its graph building the page arrays, and those
-    # an attention reads the page ids of off the host plan. A pool's plan holds lengths only where no attention over
-    # it in this capture reads its page ids (`ResidentPlanner.lengths_only`).
+    # KV pools whose attention builds its page arrays in the graph: the host plans their lengths only
     lengths_only: set[str] = field(default_factory=set)
-    host_pages: set[str] = field(default_factory=set)
+
+
+def _step_segments(step: SubmoduleStep) -> list:
+    """A step's rows: its own segments, else its resources' steps'."""
+    return step.segments or [seg for s in step.steps.values() for seg in s.segments or ()]
 
 
 class ResidentPlanner:
@@ -304,23 +276,13 @@ class ResidentPlanner:
 
     Slots are a cache, not something a request can run out of. Every cell of a
     row mirrors host state, so a request can lose its slot whenever no step needs
-    it, and it takes another, its row written whole, when it next runs.
-    ``2 * max_bs`` slots, ``max_bs`` being the widest capture of a resident walk,
-    always hold a step, on every rank and whatever the commit timing: a slot is
-    free, cooling or held, and a step can take any of them but its own rows, at
-    most ``max_bs``, and those of the one earlier step that may still commit, at
-    most ``max_bs``. A node that verifies keeps a third batch for replayed
-    rows awaiting correction. Every resident capture of a node declares the
-    same streams (`_stream_set`), so at lag 1 a verify retires the previous
-    batch across all of them and at lag 2 its admit leaves only the last batch
-    outstanding. Slot numbers are private to a rank's planner, and no
-    collective reads one.
-
-    The host's copy of the narrow cells (`mirror`) is what the device holds,
-    where the host knows it (a KV length under a verify correction runs ahead by
-    the entries the correction drops, `KVResidentTables`), and `_UNKNOWN` where it
-    doesn't: a new tenant's row, a plan that never ran, a step that failed. No
-    host value equals it, so the next comparison writes the cell.
+    it, and it takes another with a whole-row rewrite when it next runs, as a new
+    request does. ``2 * max_bs`` slots, ``max_bs`` being the widest capture of a
+    resident walk, always hold a step, on every rank and whatever the commit
+    timing: a slot is free, cooling or held, and a step can take any of them but
+    its own rows, at most ``max_bs``, and those of the one earlier step that may
+    still commit, at most ``max_bs``. Slot numbers are private to a rank's
+    planner, and no collective reads one.
     """
 
     def __init__(
@@ -339,29 +301,23 @@ class ResidentPlanner:
         self._keys = tuple(resources)
         self._owners = tuple(resources.values())
         self._tables: list[ResidentTable] = []
-        # the resource key that bound each table
-        self._owner_of: list[str | None] = []
-        # The KV pools whose stored lengths a capture gathers, each with its count of outstanding replays by slot.
-        self._length_keys: dict[str, np.ndarray] = {}
+        # the KV pools whose stored lengths a capture gathers, as they bind
+        self._length_keys: list[str] = []
         # block table columns a row of one step can gain, at most, over the KV pools
         self._new_cols = 1
         self._store: torch.Tensor | None = None
-        # columns of the one-cell tables, which the planner mirrors and compares (`_sync`)
+        # columns of the one-cell tables, which a rewritten row always covers
         self.narrow_cols = 0
         self._buffers: dict[tuple[BucketKey, int], ResidentBuffers] = {}
-        # the streams this node's resident captures declare: only those resources have their rows compared, staged and
-        # advanced on its steps, and every resident capture of the node must declare the same set
-        self._set: StreamSet | None = None
-        self._set_sig: frozenset | None = None
-        self._binding: str | None = None
-        # captures (bucket, slot) whose steps need no host plan at all. Each slot's capture decides for itself: an
-        # attention's kernel may differ between the slots of one bucket (`FlashInferManager._block_wrapper`)
-        self.host_plan_free: set[tuple[BucketKey, int]] = set()
+        # each resource's stream on a bucket's steps, by bucket then resource key, from its capture
+        self._streams: dict[BucketKey, dict[str, ResidentStream]] = {}
+        # buckets whose steps need no host plan at all
+        self.host_plan_free: set[BucketKey] = set()
         # walk -> the step its captures declare, for the load-time repeat check
         self.captured_steps: dict[str, SubmoduleStep] = {}
-        # (bucket, slot, pool) whose attentions in that capture all read the pool's pages off the tables: the pool's
-        # KV plan hands them host lengths and no page indices
-        self.lengths_only: set[tuple[BucketKey, int, str]] = set()
+        # (bucket, pool) whose attention reads its pages off the tables: the
+        # pool's KV plan hands it host lengths and no page indices
+        self.lengths_only: set[tuple[BucketKey, str]] = set()
 
         self._lock = threading.Lock()
         # rid -> slot. Handle-keyed: `release` purges it.
@@ -370,11 +326,10 @@ class ResidentPlanner:
         # (slot, seq of the last step that read it), freed under a step not yet committed
         self._cooling: list[tuple[int, int]] = []
         self._last_read = np.zeros(self.max_slots, dtype=np.int64)
-        # Handle-keyed, like `_slot_of`. Rows whose state something other than their resident steps changed since
-        # their last plan (`touch`), and how many touches there have been, so a steady batch checks nothing.
-        self._touched: set[int] = set()
-        self._touches = 0
-        self._seen_touches = 0
+        # Handle-keyed, like `_slot_of`. Rows to write whole, and rows a
+        # host-planned step only advanced as a resident one would have.
+        self._stale: set[int] = set()
+        self._moved: set[int] = set()
         self._plan_seq = 0
         self._committed_seq = 0
         self._commits = 0
@@ -384,9 +339,7 @@ class ResidentPlanner:
         self._last_slots: np.ndarray | None = None
 
         for key, resource in resources.items():
-            self._binding = key
             resource.bind_resident(self, key)
-        self._binding = None
         self._seal()
         # the largest flush up front, plus a cells row: growing the stager waits
         # out its copies, which on the GPU thread would be a sync in the step path
@@ -400,15 +353,13 @@ class ResidentPlanner:
             raise RuntimeError("resident tables are fixed once the planner is built")
         table = ResidentTable(width)
         self._tables.append(table)
-        self._owner_of.append(self._binding)
         return table
 
-    def length_table(self, key: str, awaiting: np.ndarray, new_cols: int = 1) -> ResidentTable:
+    def length_table(self, key: str, new_cols: int = 1) -> ResidentTable:
         """KV pool ``key``'s table of stored lengths, which each capture
         gathers into a buffer of its own (`ResidentBuffers.kv_len`).
-        ``awaiting`` counts replay corrections per slot under the planner lock.
         ``new_cols``: the block table columns a row of one step can gain."""
-        self._length_keys[key] = awaiting
+        self._length_keys.append(key)
         self._new_cols = max(self._new_cols, new_cols)
         return self.table()
 
@@ -427,10 +378,6 @@ class ResidentPlanner:
             t.col, t.stride = col, stride
             t.view = rows[:, col: col + t.width]
             col += t.width
-        # What the device holds in each slot's narrow cells, as of the steps planned so far: zeros, as the store
-        # starts, and `_UNKNOWN` where a plan that never ran wrote. A KV pool's length cells advance with its steps,
-        # by its own rule (`KVResidentTables.advance`).
-        self._mirror = np.zeros((self.max_slots, self.narrow_cols), dtype=np.int64)
         logger.info(
             "resident planning on %s: %d slots of %d cells, %.1f MiB, walks %s",
             self.node, self.max_slots - 1, stride, self._store.nbytes / 2**20, sorted(self.walks),
@@ -440,84 +387,75 @@ class ResidentPlanner:
     def store(self) -> torch.Tensor:
         return self._store
 
-    def mirror(self, table: ResidentTable) -> np.ndarray:
-        """The host's copy of a narrow table's cells as the device holds them, by slot: a view, which an owner whose
-        cells the graph advances moves by the same rule."""
-        if table.width != 1:
-            raise ValueError("only a narrow table's cells are mirrored by the planner")
-        return self._mirror[:, table.col]
-
     def covers(self, bucket: BucketKey) -> bool:
         return bucket.graph_walk in self.walks
 
-    def host_planned(self, walk: str) -> list[tuple[BucketKey, int]]:
-        """The captures (bucket, slot) of ``walk`` whose steps still plan a resource on the host (`host_plan_free`):
-        a step planned ahead replays any slot of its bucket, so every one must qualify."""
-        return sorted((key for key in self._buffers if key[0].graph_walk == walk and key not in self.host_plan_free),
-                      key=repr)
+    def host_planned(self, walk: str) -> list[BucketKey]:
+        """The captured buckets of ``walk`` whose steps still plan a resource on the host (`host_plan_free`)."""
+        return sorted((b for b in self._streams if b.graph_walk == walk and b not in self.host_plan_free), key=repr)
 
     # Slots
 
     def slot_of(self, rid: int) -> int | None:
         return self._slot_of.get(rid)
 
-    def _take_slots(self, n: int, seq: int, current: Sequence[int | None] = ()) -> list[int]:
-        """``n`` slots for the new rows of plan ``seq``, keeping its own rows
-        (``current``). Caller holds the lock. A slot is taken only once the
+    def _take_slots(self, n: int, seq: int, held: frozenset[int] = frozenset()) -> list[int]:
+        """``n`` slots for the new rows of plan ``seq``, whose held rows carry
+        its stamp already. Caller holds the lock. A slot is taken only once the
         last step that read it has committed, or can't: until then that step's
         commit still advances the slot's host lengths. A step is planned behind
         the commit of the one before it, so only the newest earlier plan can
-        still be waiting on one, however many before it never ran."""
+        still be waiting on one, however many before it never ran. Nor is a
+        slot taken from a request in ``held``, whose length only it holds."""
         settled = max(self._committed_seq, seq - 2)
-        ready = [slot for slot, read in self._cooling if read <= settled]
+        if self._cooling:
+            ready = [slot for slot, read in self._cooling if read <= settled]
+            if ready:
+                self._cooling = [(slot, read) for slot, read in self._cooling if read > settled]
+                self._free.extend(ready)
         free = self._free
-        # Check capacity before changing any list. A failed displacement must leave even a smaller retry its slots.
-        short = n - len(free) - len(ready)
-        displaced = self._displace(short, settled, current) if short > 0 else []
-        if ready:
-            self._cooling = [(slot, read) for slot, read in self._cooling if read > settled]
-            free.extend(ready)
-        return [free.pop() for _ in range(n - len(displaced))] + displaced
+        taken = [free.pop() for _ in range(min(n, len(free)))]
+        if len(taken) < n:
+            taken += self._displace(n - len(taken), settled, held)
+        return taken
 
-    def _displace(self, n: int, settled: int, current: Sequence[int | None] = ()) -> list[int]:
+    def _displace(self, n: int, settled: int, held_rids: frozenset[int] = frozenset()) -> list[int]:
         """The slots of the ``n`` least recently run requests. Each loses its
         slot and takes another when it next runs; the slot's host mirrors go to
         the new tenant. Ordered by plan, not by clock or slot number, and a
         step's rows in the order they took their slots, so a rank with the same
         history picks the same requests. Nothing depends on that: a displaced
-        row is host state and one H2D, and no collective sees it."""
+        row is host state and one H2D, and no collective sees it. A request in
+        ``held_rids`` keeps its slot: its row isn't host state yet."""
         held = self._slot_of
-        indices = np.fromiter(held.values(), dtype=np.int64, count=len(held))
-        open_mask = self._last_read <= settled
-        open_mask[[slot for slot in current if slot is not None]] = False
-        # A replay's length lives only in its slot until its correction applies. An eager step never wrote the
-        # slot, so its host correction can still apply at the pool's next admit even if the slot is gone.
-        if self.max_span > 1:
-            for awaiting in self._length_keys.values():
-                open_mask &= awaiting == 0
-        open_rows = np.flatnonzero(open_mask[indices])
+        reads = self._last_read[np.fromiter(held.values(), dtype=np.int64, count=len(held))]
+        open_mask = reads <= settled
+        if held_rids:
+            open_mask &= np.fromiter((rid not in held_rids for rid in held), dtype=bool, count=len(held))
+        open_rows = np.flatnonzero(open_mask)
         if open_rows.size < n:
             raise RuntimeError(
                 f"resident planning on {self.node}: {n} rows found no slot among {self.max_slots - 1}, "
-                f"{open_rows.size} of the {len(held)} held open. "
+                f"{open_rows.size} of the {len(held)} held open, {len(held_rids)} of them holding verify corrections. "
                 "A step's rows, those of the plan behind it and those of the step whose correction is held can't "
                 "hold them all, so the slot accounting is wrong"
             )
         rids = list(held)
         slots = []
-        reads = self._last_read[indices[open_rows]]
-        for i in open_rows[np.argsort(reads, kind="stable")][:n].tolist():
+        for i in open_rows[np.argsort(reads[open_rows], kind="stable")][:n].tolist():
             rid = rids[i]
             slots.append(held.pop(rid))
-            self._touched.discard(rid)
+            self._stale.discard(rid)
+            self._moved.discard(rid)
         return slots
 
     def release(self, rid: int) -> None:
-        """The request is gone, or offloaded: a reload takes a slot as a new request does.
+        """The request is gone, or offloaded: a reload is written whole anyway.
         Its slot cools until the last step that read it has committed; on the
         device the row is only read again behind that step, by stream order."""
         with self._lock:
-            self._touched.discard(rid)
+            self._stale.discard(rid)
+            self._moved.discard(rid)
             slot = self._slot_of.pop(rid, None)
             if slot is None:
                 return
@@ -531,27 +469,18 @@ class ResidentPlanner:
             else:
                 self._cooling.append((slot, seq))
 
-    def touch(self, rid: int) -> None:
-        """Something other than ``rid``'s resident steps may have changed its state: its next plan compares its row
-        with the host's (`_sync`). An owner whose wide table's columns changed under it forgets them first (as
-        `KVResidentTables.forget` does), since the planner compares only the narrow cells."""
+    def mark_stale(self, rid: int) -> None:
+        """Something other than a resident commit changed ``rid``'s row."""
         if rid in self._slot_of:
             with self._lock:
-                self._touch(rid)
-
-    def _touch(self, rid: int) -> None:
-        """`touch`, under the lock."""
-        if rid in self._slot_of:
-            self._touched.add(rid)
-            self._touches += 1
+                self._stale.add(rid)
 
     # The step
 
     def _cells_width(self, bs: int) -> int:
-        """Single-cell writes a step of ``bs`` rows can queue: a row's narrow
-        cells that differ from the host's (`_sync`), and its new columns per KV
-        pool."""
-        return (self.narrow_cols + self._new_cols * max(1, len(self._length_keys))) * bs
+        """Single-cell writes a step of ``bs`` rows can queue: a length and its
+        new columns a row per KV pool."""
+        return (1 + self._new_cols) * bs * max(1, len(self._length_keys))
 
     def buffers(self, bucket: BucketKey, slot: int) -> ResidentBuffers:
         """The per-step rows of one capture, every slot at the trash row until staged."""
@@ -571,55 +500,19 @@ class ResidentPlanner:
         has run, so every page the step writes is on its stream."""
         lease = ctx.slot_lease
         rids = tuple(ctx.request_ids)
-        sset = self._set
-        assert sset is not None, f"resident planning on {self.node}: no captured resident step"
-        if sset.verify_pools:
-            self._check_verify_rows(step, ctx, sset)
         key = (rids, lease.bucket, lease.slot)
         staged = self._staged
         if staged is not None:
             self._staged = None
             if not ctx.is_preplan and staged.key == key and staged.commits == self._commits:
-                with self._lock:
-                    # a row touched since its comparison would replay what it held then
-                    fresh = staged.touches == self._touches or self._touched.isdisjoint(rids)
-                if fresh:
-                    ctx.resident_plan = staged
-                    return
-            # the step it was for never ran, something ran first, or a row of it changed
+                ctx.resident_plan = staged
+                return
+            # the step it was for never ran, or something ran first
             self._restore(staged)
-        plan = self._build(rids, key, sset, ctx)
+        plan = self._build(rids, key, self._streams[lease.bucket], ctx)
         ctx.resident_plan = plan
         if ctx.is_preplan:
             self._staged = plan
-
-    def _check_verify_rows(self, step: SubmoduleStep, ctx, sset: StreamSet) -> None:
-        """The graph advances every real slot. RewindRun must hold a correction for each, in that same order."""
-        shared = None
-        padded = ctx.padded_request_ids
-        for key in sset.verify_pools:
-            stream = sset.streams[key]
-            part = step.get(key)
-            if part is None or (key in step.state and not step.state[key].verify):
-                raise ValueError(f"resident verify on {self.node}: replay must verify KV pool {key!r}")
-            segments = part.segments
-            label, span = stream.label, stream.span
-            # Arrays normally share the step's segments. Check those rows once per common layout.
-            if segments is step.segments and shared is not None and label == shared.label and span == shared.span:
-                continue
-            if segments is None or not len(ctx.request_ids) <= len(segments) <= len(padded):
-                raise ValueError(
-                    f"resident verify on {self.node}: KV pool {key!r} must cover all {len(ctx.request_ids)} real "
-                    f"rows in order, got {len(segments or ())} segments"
-                )
-            for rid, (request, actual_label, actual_span) in zip(padded, segments, strict=False):
-                if request != rid or actual_label != label or actual_span != span:
-                    raise ValueError(
-                        f"resident verify on {self.node}: KV pool {key!r} expected {(rid, label, span)} in "
-                        f"replay order, got {(request, actual_label, actual_span)}"
-                    )
-            if segments is step.segments:
-                shared = stream
 
     def drop_stage(self) -> None:
         """The pages a pre-plan's stage names were given back (a refused admit,
@@ -629,138 +522,77 @@ class ResidentPlanner:
         if staged is not None:
             self._restore(staged)
 
-    def fail(self, plan: ResidentPlan) -> None:
-        """``plan``'s step raised between its plan and its commit (`Engine._drive_step`): the device holds what it
-        ran of the step, its writes, its replays' advances or neither, and the host can't say which. Its rows' narrow
-        cells are unknown and each is compared with the host at its next plan, a whole-row write. A row holding a
-        verify correction kept its length on the device alone, so it keeps none (`KVResidentTables.rows` refuses it);
-        its batch fails, and the request with it. A wide table's owner adds columns only at commit, so those hold."""
-        with self._lock:
-            if plan.seq <= self._committed_seq:
-                return
-            self._mirror[plan.slots] = _UNKNOWN
-            for rid in plan.rids:
-                self._touch(rid)
-        buffers = self._buffers.get(plan.key[1:])
-        if buffers is not None:
-            buffers.staged = None
-
     def _restore(self, plan: ResidentPlan) -> None:
         """Hand back the rows of a plan that won't run: it wrote nothing but its
-        staging. The narrow cells it would have written hold what they did, which
-        isn't known, and the rows it compared are compared again. A wide table's
-        owner adds the columns a row holds only at commit
-        (`KVResidentTables.advance`), so what it holds stays true whichever plan
-        runs. The next plan stages its row again, even an equal one: this one's
-        copy is on the plan stream, and the replacing step waits on no event for
-        it."""
-        narrow, stride = self.narrow_cols, self._stride
+        staging. The next plan stages its row again, even an equal one: this
+        one's copy is on the plan stream, and the replacing step waits on no
+        event for it."""
         with self._lock:
-            for slot, col, cells in plan.writes.rows:
-                if col < narrow:
-                    self._mirror[slot, col: min(col + len(cells), narrow)] = _UNKNOWN
-            for cell in plan.writes.cells:
-                slot, col = divmod(cell, stride)
-                if col < narrow:
-                    self._mirror[slot, col] = _UNKNOWN
-            for rid in plan.synced:
-                self._touch(rid)
+            self._stale |= {rid for rid in plan.taken if rid in self._slot_of}
+            self._moved |= {rid for rid in plan.moved if rid in self._slot_of}
         buffers = self._buffers.get(plan.key[1:])
         if buffers is not None:
             buffers.staged = None
 
-    def held(self) -> dict[str, Mapping[int, frozenset[str]]]:
-        """The requests with unapplied corrections, each with its streams' labels, by the resource key of the
-        owner holding them (`ResidentHooks.resident_held`). Asked outside the planner's lock, since an owner takes its
-        own."""
+    def held(self) -> dict[str, frozenset[int]]:
+        """The requests whose length only the device knows, by the resource key of the owner holding them
+        (`ResidentHooks.resident_held`). Asked outside the planner's lock, since an owner takes its own."""
         return {key: more for key, resource in zip(self._keys, self._owners, strict=True)
                 if (more := resource.resident_held())}
 
-    def _steady(self, rids: tuple[int, ...]) -> bool:
-        """The last plan's rows, which nothing has touched since: each holds what the host does."""
-        return rids == self._last_rids and self._touches == self._seen_touches
-
-    def _rows(
-        self, rids: tuple[int, ...], sset: StreamSet, held_by: Mapping[str, Mapping[int, frozenset[str]]] | None,
-    ) -> tuple[set[int], np.ndarray, int, int]:
-        """`_build`'s look at its rows, under the lock: the rows to compare with the host, each row's slot (a new row
-        takes one, its last tenant's cells unknown), the plan's seq and the touches it takes in. ``held_by`` is None
-        for a batch that was steady when `_build` looked: a touch since is the next plan's, as one racing this plan
-        would be, and stays in `_touched`."""
-        steady = held_by is None or self._steady(rids)
-        seq = self._plan_seq + 1
-        if rids == self._last_rids:
-            slots = self._last_slots
-        else:
-            get = self._slot_of.get
-            row = [get(rid) for rid in rids]
-            if None in row:
-                new = [i for i, slot in enumerate(row) if slot is None]
-                # A length these streams read, held: its pool's admit before this plan applied every correction due,
-                # so one left waits for counts still to land, the device's length the only true one.
-                read = [rows for key, rows in (held_by or {}).items() if key in sset.streams]
-                lost = [rids[i] for i in new if any(rids[i] in rows for rows in read)]
-                if lost:
-                    raise RuntimeError(
-                        f"resident planning on {self.node}: requests {lost} hold verify corrections of lengths these "
-                        "streams read, not applied yet, and have no slot, so their device lengths, the only true ones, "
-                        "are gone"
-                    )
-                taken = self._take_slots(len(new), seq, row)
-                # the last tenant's cells, which a correction it never applied or a step that failed may have left
-                # unlike the host's copy: the row is written whole
-                self._mirror[taken] = _UNKNOWN
-                for i, slot in zip(new, taken, strict=True):
-                    row[i] = self._slot_of[rids[i]] = slot
-                    # a wide table's columns name the last tenant's pages
-                    for resource in self._owners:
-                        resource.resident_vacate(slot)
-                    self._touch(rids[i])
-            slots = np.array(row, dtype=np.int64)
-            self._last_rids, self._last_slots = rids, slots
-        synced: set[int] = set()
-        if not steady:
-            touched = self._touched
-            if touched:
-                synced = touched.intersection(rids)
-                touched -= synced
-            self._seen_touches = self._touches
-        self._plan_seq = seq
-        self._last_read[slots] = seq
-        return synced, slots, seq, self._seen_touches
-
-    def _build(self, rids: tuple[int, ...], key: tuple, sset: StreamSet, ctx) -> ResidentPlan:
+    def _build(self, rids: tuple[int, ...], key: tuple, streams: Mapping[str, ResidentStream], ctx) -> ResidentPlan:
         lease = ctx.slot_lease
-        streams = sset.streams
         laps = PhaseLaps(f"{ctx.plan_phase}.resident.")
-        # Ask about held corrections outside the lock, since an owner takes its own. A steady batch neither
-        # compares rows nor takes slots, so it needs no lookup.
-        held_by = None
-        while True:
-            if held_by is None and not self._steady(rids):
-                held_by = self.held()
-            with self._lock:
-                if held_by is None and rids != self._last_rids:
-                    # a release between the two looks: ask again
-                    continue
-                synced, slots, seq, touches = self._rows(rids, sset, held_by)
-                compared = list(synced)
-                slot_of = self._slot_of
-                compared_slots = np.fromiter((slot_of[rid] for rid in compared), dtype=np.int64, count=len(compared))
-            break
-        writes = ResidentWrites(streams, ctx.repeats, held_by or MappingProxyType({}))
-        plan = ResidentPlan(key, rids, slots, seq, self._commits, writes, synced, repeats=ctx.repeats, touches=touches)
+        # a request any owner holds a correction of keeps its slot; a rewrite keeps the length only that owner's has
+        held_by = self.held()
+        held = frozenset().union(*held_by.values()) if held_by else frozenset()
+        with self._lock:
+            self._plan_seq += 1
+            seq = self._plan_seq
+            if rids == self._last_rids:
+                slots = self._last_slots
+            else:
+                get = self._slot_of.get
+                row = [get(rid) for rid in rids]
+                if None in row:
+                    # stamped first: a row of this step is no one's victim
+                    self._last_read[[slot for slot in row if slot is not None]] = seq
+                    new = [i for i, slot in enumerate(row) if slot is None]
+                    lost = [rids[i] for i in new if rids[i] in held]
+                    if lost:
+                        raise RuntimeError(
+                            f"resident planning on {self.node}: requests {lost} hold verify corrections not applied "
+                            "yet and have no slot, so their device lengths, the only true ones, are gone"
+                        )
+                    for i, slot in zip(new, self._take_slots(len(new), seq, held), strict=True):
+                        row[i] = self._slot_of[rids[i]] = slot
+                        self._stale.add(rids[i])
+                slots = np.array(row, dtype=np.int64)
+                self._last_rids, self._last_slots = rids, slots
+            stale = self._stale
+            taken = stale.intersection(rids) if stale else set()
+            stale -= taken
+            moved = self._moved
+            refreshed = moved.intersection(rids) if moved else set()
+            moved -= refreshed
+            refreshed -= taken
+            self._last_read[slots] = seq
+            rows = [(rid, self._slot_of[rid]) for rid in taken]
+        plan = ResidentPlan(
+            key, rids, slots, seq, self._commits, ResidentWrites(streams, ctx.repeats, held_by), taken, refreshed,
+            repeats=ctx.repeats,
+        )
         laps.lap("rows")
         try:
-            if compared:
-                self._sync(compared, compared_slots, plan.writes)
-            laps.lap("syncs")
+            for rid, slot in rows:
+                self.rewrite(rid, slot, plan.writes)
+            laps.lap("rewrites")
             buffers = self.buffers(lease.bucket, lease.slot)
             if buffers.staged is not slots:
                 self._stager.copy_(buffers.slots, slots, pad_value=TRASH_SLOT)
                 buffers.staged = slots
             laps.lap("slot_row")
-            for resource in self._active(streams):
+            for resource in self._owners:
                 resource.resident_stage(plan)
             laps.lap("stage")
             self._stage_cells(plan, buffers)
@@ -771,40 +603,25 @@ class ResidentPlanner:
             raise
         return plan
 
-    def _sync(self, rids: list[int], slots: np.ndarray, writes: ResidentWrites) -> None:
-        """Compare the rows of ``rids`` (at ``slots``) with the host's state for the step's resources
-        (``writes.streams``), and queue the narrow cells that differ from what the device holds. Each resource sets
-        its cells of every row from the host (`ResidentHooks.resident_rows`) over what the device holds; one that
-        leaves a cell, as a KV pool leaves a length only the device knows, writes nothing there. An owner of a wide
-        table brings its columns up itself (`resident_rows`, then `resident_stage`). Another resource's cells are
-        left as they are.
-
-        A step of one replay takes them as single cells on the graph's scatter, where its capture has one (a KV pool's
-        crossings need it), so a few changed cells flush nothing. A step that repeats takes them as runs, written once
-        ahead of its replays, since the scatter replays with the graph and the graph advances a length cell.
-
-        Only the cells written move in the host's copy: a pre-plan can run beside the last step's commit, whose
-        advance moves a length cell this leaves, and a plan that commit overtakes never runs (`_restore`)."""
-        keys = writes.streams
-        held = self._mirror[slots]
-        rows = held.copy()
-        for key, resource in zip(self._keys, self._owners, strict=True):
-            if key in keys:
-                resource.resident_rows(rids, slots, rows, writes)
-        at, col = np.nonzero(rows != held)
-        if not at.size:
-            return
-        values = rows[at, col]
-        slot = slots[at]
-        if writes.repeats == 1 and self._length_keys:
-            writes.cells.extend((slot * self._stride + col).tolist())
-            writes.values.extend(values.tolist())
-        else:
-            # runs over consecutive columns of a row: nonzero's order is row-major
-            breaks = np.flatnonzero((np.diff(at) != 0) | (np.diff(col) != 1)) + 1
-            for start, end in zip([0, *breaks.tolist()], [*breaks.tolist(), at.size], strict=True):
-                writes.run(int(slot[start]), int(col[start]), values[start:end].tolist())
-        self._mirror[slot, col] = values
+    def rewrite(self, rid: int, slot: int, writes: ResidentWrites) -> None:
+        """Queue ``rid``'s row whole: the narrow columns as one run, which the
+        owners fill, and each wide table's used cells as a run its owner adds."""
+        row = [0] * self.narrow_cols
+        first = len(writes.rows)
+        if row:
+            writes.run(slot, 0, row)
+        for resource in self._owners:
+            resource.resident_row(rid, slot, row, writes)
+        if writes.kept:
+            # cut the cells an owner keeps out of the row's run of narrow cells
+            _, col, cells = writes.rows[first]
+            runs, begin = [], 0
+            for kept in sorted(writes.kept):
+                runs.append((begin, kept))
+                begin = kept + 1
+            runs.append((begin, len(cells)))
+            writes.rows[first: first + 1] = [(slot, col + a, cells[a:b]) for a, b in runs if b > a]
+            writes.kept.clear()
 
     def _stage_cells(self, plan: ResidentPlan, buffers: ResidentBuffers) -> None:
         """One copy, on the plan stream: the graph scatters these first thing."""
@@ -815,13 +632,11 @@ class ResidentPlanner:
         staged = np.zeros(2 * n, dtype=np.int64)
         staged[: len(cells)] = cells
         staged[n: n + len(cells)] = plan.writes.values
-        # clean only once a clear is issued: a copy that raises may leave the last step's cells, or part of these
-        buffers.dirty = True
-        self._stager.copy_(buffers.cells, staged)
         buffers.dirty = bool(cells)
+        self._stager.copy_(buffers.cells, staged)
 
     def flush(self, plan: ResidentPlan) -> None:
-        """The runs `plan` writes, on the step's stream: behind every earlier
+        """The rows `plan` rewrites, on the step's stream: behind every earlier
         step, ahead of this one. On the GPU thread, right before the replay."""
         rows = plan.writes.rows
         if not rows:
@@ -838,44 +653,44 @@ class ResidentPlanner:
         if plan is None:
             self._note_host_step(step, ctx)
             return
-        for resource in self._active(plan.writes.streams):
+        for resource in self._owners:
             resource.resident_advance(plan)
         self._committed_seq = plan.seq
 
     def note_foreign_step(self, step: SubmoduleStep, ctx) -> None:
         """A host-planned step of another node sharing these tables' resources:
-        a row of this planner's that it names is touched as one of this node's
-        own host steps would touch it. No pre-plan can be staged here, since the
+        a row of this planner's that it moved is marked as one of this node's
+        own host steps would mark it. No pre-plan can be staged here, since the
         step commits before its commit event, and the plan thread pre-plans the
         next step only after that event."""
         if self._slot_of:
             self._note_host_step(step, ctx)
 
     def _note_host_step(self, step: SubmoduleStep, ctx) -> None:
-        """A host-planned step moved its rows without their tables: each row it names is touched, whatever the step
-        did to it, and its next plan compares it with the host (`_sync`)."""
-        del ctx
-        slotted = self._slot_of
-        if not slotted:
+        """A host-planned step moved its rows without their tables. A
+        one-token row moved as a resident step would have, and needs only its
+        length and any new column; anything else is written whole."""
+        held = self._slot_of
+        if not held:
             return
-        named = {
-            seg.request_id
-            for segments in (step.segments, *(resource_step.segments for resource_step in step.steps.values()))
-            for seg in segments or ()
-        }
+        segments = _step_segments(step)
+        one = [seg.request_id for seg in segments if seg.span == 1 and seg.request_id in held]
+        rest = [seg.request_id for seg in segments if seg.span != 1 and seg.request_id in held]
         with self._lock:
-            for rid in named:
-                self._touch(rid)
+            self._moved.update(one)
+            self._stale.update(rest)
 
     # The capture
 
     def capture_step(self, bucket: BucketKey, slot: int, step: SubmoduleStep) -> CapturedResidentStep:
-        """Record one stream per resource. Each row reads the stream or appends
-        one token or a fixed-span verify block. Every verifying KV pool must
-        cover the real rows in replay order on its captured stream and span."""
+        """What a capture of ``bucket`` records around its forward. Refuses a
+        walk whose declared step isn't, for each resource, one stream that it
+        appends one token a row to or only reads, each row advancing alone: a
+        captured step can't hold anything else."""
         if step is None:
             raise ValueError(f"resident walk {bucket.graph_walk!r} on {self.node} declares no step")
-        streams = self._declared_streams(bucket, step)
+        # once per bucket: each of its captures, and every step it replays, reads these
+        streams = self._streams.get(bucket) or self._declared_streams(bucket, step)
         for key, resource_step in step.steps.items():
             refusal = next(
                 (
@@ -896,34 +711,28 @@ class ResidentPlanner:
                 f"resident walk {bucket.graph_walk!r} on {self.node}: the step sets eager_add on {', '.join(eager)}, "
                 "whose calls outside the graph read the host's plan, which a resident step doesn't make"
             )
-        # In pool registration order. Independently verifying pools could each pin a different batch until
-        # their next admit, exhausting the slots even with synchronous verification.
-        verifying = tuple(
-            key for key in self._length_keys if key in streams and streams[key].span > 1 and not streams[key].reads
-        )
-        sset = self._stream_set(bucket, slot, streams, verifying)
+        self._streams[bucket] = streams
         buffers = self.buffers(bucket, slot)
-        for key in verifying:
-            if key not in buffers.advance:
+        for key in self._length_keys:
+            stream = streams.get(key)
+            if stream is not None and stream.span > 1 and not stream.reads and key not in buffers.advance:
                 # zero until the pool's settle writes it (`KVManager.resident_settle`), which a verify step's capture
                 # must call; one a pool, since two arrays may keep different counts
                 buffers.advance[key] = torch.zeros(bucket.bs, dtype=torch.long, device=self.device)
         self.captured_steps[bucket.graph_walk] = step
         return CapturedResidentStep(
-            bucket, slot, buffers.slots, buffers, self._store, sset.streams, active=frozenset(step.keys()),
+            bucket, slot, buffers.slots, buffers, self._store, streams,
         )
 
     def _declared_streams(self, bucket: BucketKey, step: SubmoduleStep) -> dict[str, ResidentStream]:
-        """The stream on ``bucket``'s steps of each resource the step declares (no other's rows are written, staged or
-        advanced on them): the label of its own segments, or of the step's when it names none, and whether every row
-        appends the same entries to it (1, or a verify step's block of at most `max_span`) or only reads it (span
-        0)."""
+        """Each resource's stream on ``bucket``'s steps: the label of its own
+        segments, or of the step's when it names none, and whether every row
+        appends the same entries to it (1, or a verify step's block of at most
+        `max_span`) or only reads it (span 0)."""
         streams = {}
         for key in self._keys:
             resource_step = step.steps.get(key)
-            if resource_step is None:
-                continue
-            segments = resource_step.segments or step.segments or ()
+            segments = (resource_step.segments if resource_step is not None else None) or step.segments or ()
             labels = {seg.label for seg in segments}
             spans = {seg.span for seg in segments}
             span = next(iter(spans)) if len(spans) == 1 else -1
@@ -937,42 +746,19 @@ class ResidentPlanner:
             streams[key] = ResidentStream(labels.pop(), reads=span == 0, span=max(span, 1))
         return streams
 
-    def _stream_set(
-        self, bucket: BucketKey, slot: int, streams: dict[str, ResidentStream], verifying: tuple[str, ...],
-    ) -> StreamSet:
-        """The node's single StreamSet (each resource's stream by label, reads and span), which every resident capture
-        of the node must declare."""
-        sig = frozenset((key, stream.label, stream.reads, stream.span) for key, stream in streams.items())
-        if self._set is not None:
-            if sig != self._set_sig:
-                raise ValueError(
-                    f"resident walk {bucket.graph_walk!r} on {self.node}: slot {slot} of bucket {bucket} declares the "
-                    f"streams {sorted(sig)}, and an earlier capture declared {_signature(self._set)}: all resident "
-                    "captures of a node share one stream set"
-                )
-            return self._set
-        self._set_sig = sig
-        self._set = StreamSet(streams, verifying)
-        return self._set
-
-    def _active(self, keys: Collection[str]) -> Iterator[Resource]:
-        """The owners of ``keys``: a step's resources, which alone gather, commit, stage and advance on it."""
-        return (resource for key, resource in zip(self._keys, self._owners, strict=True) if key in keys)
-
     def gather(self, step: CapturedResidentStep) -> None:
         if self._length_keys:
-            # before the owners' reads: the narrow cells a comparison changed, and a crossing row's new column, which
-            # its write goes to. Only a capture over a KV pool has the scatter, and a plan for one that hasn't writes
-            # runs (`_sync`).
+            # before the owners' reads: a row that crossed writes into its new
+            # page. Only a KV pool queues single cells.
             scatter_cells(self._store, step.buffers.cells)
-        for resource in self._active(step.active):
+        for resource in self._owners:
             resource.resident_gather(step)
         if step.reads_tables and not step.host_planned:
-            self.host_plan_free.add((step.bucket, step.slot))
-        self.lengths_only.update((step.bucket, step.slot, pool) for pool in step.lengths_only - step.host_pages)
+            self.host_plan_free.add(step.bucket)
+        self.lengths_only.update((step.bucket, pool) for pool in step.lengths_only)
 
     def commit_in_graph(self, step: CapturedResidentStep) -> None:
-        for resource in self._active(step.active):
+        for resource in self._owners:
             resource.resident_commit(step)
 
     @contextmanager
