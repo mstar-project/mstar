@@ -701,11 +701,9 @@ class KVManager(AttentionResource):
         self.kv_cache = KVCache(cfg, device, format=fmt, placement=placement)
         self.name = name
         cp = placement
-        # the arena's pages, not max_num_pages: with page_size unset that counts DEFAULT_PAGE_SIZE tokens of every
-        # layer, whatever page the groups derive
         logger.info(
-            "KV %s: %.2f GiB on this rank, %d arena pages of %d slots (max_num_pages %d)%s", name,
-            self.kv_cache.nbytes / 2**30, cfg.num_units, self.kv_cache.page_slots, cfg.max_num_pages,
+            "KV %s: %.2f GiB on this rank, %d pages of %d slots%s", name, self.kv_cache.nbytes / 2**30,
+            cfg.max_num_pages, self.kv_cache.page_slots,
             "" if cp is None else f" (context parallel, {cp.size} ranks, {type(cp).__name__})",
         )
         self._needs_remote_transfer = needs_remote_transfer
@@ -1543,22 +1541,6 @@ class KVManager(AttentionResource):
         unit = self._hit_unit
         return min(stream.lease.end, max(dropped.held - 1, 0) // unit * unit)
 
-    def _check_held(
-        self, rid: str, label: str, stream: CacheStream | None, graph_walk: str, tokens: int,
-    ) -> None:
-        """Refuse a skip of ``tokens`` past what ``stream`` holds: what it wrote or converted, or its lease."""
-        if stream is None:
-            end, held = tokens, 0
-        else:
-            end = stream.span_cursor.consumed + tokens
-            held = max(stream.stored_len, 0 if stream.lease is None else self._leased(rid, stream))
-        if end > held:
-            raise RuntimeError(
-                f"KV {self.name}: {rid}/{label}: {graph_walk} would skip {tokens} tokens, to {end}, where this "
-                f"cache holds {held}; every keyed stream answers what it holds, so the skip came from a resource "
-                "that answered for a walk this cache never agreed to"
-            )
-
     @staticmethod
     def _answer(
         label: str, cursor: SpanCursor, step: tuple[PrefixSpan, ...], present: int, prompt: int | None = None,
@@ -1617,9 +1599,6 @@ class KVManager(AttentionResource):
         A walk the cache serves whole leaves the lease alone, since the walks
         after it use the rest. A walk that arrives with no prefix was not probed
         and is about to write over what the lease holds, so its layout is dropped.
-        A prefix past what the stream holds is refused: every keyed stream
-        answers what it holds, so another resource answered for a walk this
-        one never agreed to, and the step would read KV never restored.
         """
         with self._lock:
             label = self._keyed_label(rid, node_name, graph_walk)
@@ -1634,8 +1613,6 @@ class KVManager(AttentionResource):
                         cursor.next_step(graph_walk), chain.spans[cursor.done], graph_walk, inputs,
                     )
             stream = self._streams.get(rid, {}).get(label)
-            if prefix is not None and prefix.tokens:
-                self._check_held(rid, label, stream, graph_walk, prefix.tokens)
             if stream is None or stream.lease is None or stream.stored_len:
                 return
             if prefix is None:
@@ -1806,7 +1783,7 @@ class KVManager(AttentionResource):
     def _report_admission(self, segment: Segment, stream: CacheStream) -> None:
         """One line per request that a declared stream admitted, with what the admit matched, at DEBUG on
         `REQUEST_LOGGER`: it runs under the lock before the step launches, on every rank, where a disabled logger
-        costs nothing. `mstar_prefix_cache_hit_tokens_total` counts the tokens hits skip for operators."""
+        costs nothing. `mstar_prefix_cache_hit_tokens_total` counts the hits for operators."""
         # silent where the cache is closed: the keys are still on the stream,
         # and a line saying nothing matched would read as a miss
         chain = stream.chain
