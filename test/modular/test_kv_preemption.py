@@ -954,8 +954,8 @@ def test_a_request_dropped_on_a_pool_that_keeps_a_window_returns_with_its_window
 
     kv.drop("r", kv._laid_out_tokens("r"))
 
-    # the first group's 5 pages of history, with the sample its next step writes, and a page more
-    assert window and kv._dropped["r"].returns >= window + 6, "r would return without room for its window's pages"
+    # its rebuild writes all 32 tokens in one step: 4 pages of the first group and 8 of the window's
+    assert 0 < window < 8 and kv._dropped["r"].returns == 12, "r would return without room for its window's pages"
 
 
 def test_a_dropped_request_on_a_window_pool_returns_only_once_its_whole_rebuild_fits():
