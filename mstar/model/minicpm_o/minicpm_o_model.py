@@ -241,10 +241,10 @@ class MiniCPMOModel(Model):
 
         tts = resources.get(TTS_KV) or {}
         reply = -(-self.tts_config.max_position_embeddings // int(tts.get("page_size") or DEFAULT_PAGE_SIZE))
-        pages = int(tts.get("max_num_pages", TTS_KV_PAGES))
+        pages = tts.get("max_num_pages", TTS_KV_PAGES)
         cap = config.get("max_concurrent_requests")
-        # and the pool's sink page
-        if cap is None or pages < int(cap) * reply + 1:
+        # and the pool's sink page. The conductor checks an `auto` pool once it has its size
+        if cap is None or pages != "auto" and int(pages) < int(cap) * reply + 1:
             raise ValueError(
                 f"{config_path}: resources.{TTS_KV}.max_num_pages ({pages}) must hold "
                 f"max_concurrent_requests ({cap}) full spoken replies of {reply} pages, plus a sink page: "

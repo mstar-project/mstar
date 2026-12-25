@@ -77,7 +77,7 @@ def make(kernel: str, heads: int, n: int, seq: int, graph: bool, rows: int | Non
         kw.update(accelerator_graph=True, max_num_segments=n, max_total_tokens=rows or n * seq)
     if kernel == "cudnn":
         return CudnnRaggedPrefillWrapper(**kw)
-    ws = Workspace(torch.empty(256 << 20, dtype=torch.uint8, device=DEVICE), "test")
+    ws = Workspace.for_device(DEVICE, "test")
     return FlashInferRaggedPrefillWrapper(ws, backend=kernel.removeprefix("flashinfer_"), **kw)
 
 

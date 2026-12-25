@@ -31,9 +31,8 @@ when it is placed and its end, and is approximate for that reason:
   the entries a later one leased, and when only a later one runs, the first
   one's end takes back an entry the worker keeps.
 - on a node with a recurrent state pool a hit is served only up to the longest
-  snapshot of that state the pool holds under it (``cap_cached_prefix``), and
-  the pool keeps a few per prefill in ``prefix_slots``; the mirror counts the
-  KV hit whole, so it over-predicts there.
+  saved state under it (``cap_cached_prefix``), and a prefill saves a few, in
+  pages of this pool; the mirror counts neither, so it over-predicts there.
 - on a pool that keeps a sliding window the mirror tracks full-page keys only
   (window pages share the same arena on the worker, and a hit ends where both
   groups hold their pages), so it estimates hits and eviction from full pages.

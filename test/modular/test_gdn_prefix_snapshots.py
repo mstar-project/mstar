@@ -1,5 +1,5 @@
-"""A GDN prefill saves its state at the page boundaries its row keeps, into the recurrent
-pool's snapshot slots, where a later prompt restores it.
+"""A GDN prefill saves its state at the page boundaries its row keeps, and the recurrent pool
+files it in the KV pool's pages, where a later prompt restores it.
 
 The saved state must be the one a prefill ending at that boundary leaves in its slot: the
 recurrent state from FlashInfer's checkpoint there, and the conv window of the inputs before
@@ -12,7 +12,9 @@ import pytest
 import torch
 
 from mstar.engine.resources.base import EngineResourceInfo
+from mstar.engine.resources.kv import manager as manager_mod
 from mstar.engine.resources.kv.config import KVSpec, PagedKVConfig
+from mstar.engine.resources.kv.manager import KVManager
 from mstar.engine.resources.linear_attn import LinearAttnConfig, LinearAttnManager, LinearAttnSpec, LinearAttnStep
 from mstar.engine.resources.linear_attn.config import LinearAttnVariant
 from mstar.engine.resources.recurrent import (
@@ -34,10 +36,22 @@ POOL, GDN, PAGE = "gdn_state", "linear_attn", 128
 GEOMETRY = DeltaNetGeometry(num_k_heads=2, num_v_heads=4, head_k_dim=128, head_v_dim=128, conv_kernel_size=4)
 
 
-class _StubChains:
-    """Keys every whole page of a request as its index."""
+@pytest.fixture(autouse=True)
+def _no_transfer(monkeypatch):
+    monkeypatch.setattr(manager_mod, "KVTransferManager", lambda *args, **kwargs: None)
 
-    config = PagedKVConfig(num_layers=1, num_kv_heads=1, head_dim=8, max_seq_len=4 * PAGE, page_size=PAGE)
+
+class _Chains(KVManager):
+    """A KV cache that holds every whole page of every request, keyed by the request and the page's index."""
+
+    def __init__(self, device):
+        super().__init__(
+            cfg=PagedKVConfig(
+                num_layers=1, num_kv_heads=1, head_dim=64, max_seq_len=4 * PAGE, page_size=PAGE, max_num_pages=256,
+            ),
+            name="kv", joint_comm_group=None, transfer_engine_info=None, device=device, dtype=torch.float32,
+        )
+        self.enable_prefix_cache(b"root")
 
     def keyed_label(self, rid, node_name, graph_walk):
         return "main"
@@ -46,18 +60,20 @@ class _StubChains:
         return frozenset({"prefill"})
 
     def chain_key(self, rid, label, pages):
-        return f"{rid}/{pages}".encode()
+        parent = None
+        for key in self.chain_keys(rid, label, pages):
+            if self._index.page_for(key) is None:
+                self._index.insert(key, *self._arena.acquire(1), parent)
+            parent = self._index.page_for(key)
+        return key
 
     def chain_keys(self, rid, label, pages):
-        return [self.chain_key(rid, label, n) for n in range(1, pages + 1)]
-
-    def bind_snapshots(self, pool):
-        del pool
+        return [f"{rid}/{n}".encode() for n in range(1, pages + 1)]
 
 
 def _build(device):
     spec = RecurrentStateSpec(POOL, {"llm"}, RecurrentStateConfig(
-        num_layers=1, blocks=GEOMETRY.to_blocks(), max_slots=6, prefix_slots=4, kv_cache="kv",
+        num_layers=1, blocks=GEOMETRY.to_blocks(), max_slots=6, kv_cache="kv",
     ))
     kv = KVSpec("kv", {"llm"}, PagedKVConfig(
         num_layers=1, num_kv_heads=1, head_dim=8, max_seq_len=4 * PAGE, page_size=PAGE,
@@ -65,7 +81,7 @@ def _build(device):
     pool = RecurrentStatePool.build(
         spec, EngineResourceInfo(device=device, dependencies={"kv": kv}, prefix_caches=frozenset({POOL, "kv"})),
     )
-    pool.bind_kv(_StubChains())
+    pool.bind_kv(_Chains(device))
     manager = LinearAttnManager.build(
         LinearAttnSpec(GDN, {"llm"}, LinearAttnConfig(recurrent_state=POOL, variant=LinearAttnVariant.GDN)),
         EngineResourceInfo(device=device, dependencies={POOL: spec}),
@@ -90,6 +106,14 @@ def _prefill(pool, manager, rows: dict[str, dict], shared: dict) -> None:
     manager.run(x["q"], x["k"], x["v"], x["a"], x["b"], pool.block("state", 0),
                 shared["a_log"], shared["dt_bias"], label="main")
     pool.commit(step, ctx)
+
+
+def _saved(pool, rid: str, page: int) -> list[torch.Tensor]:
+    """The conv window and state saved at the end of ``rid``'s page number ``page``."""
+    names = pool._snapshot_blocks
+    rows = {name: torch.zeros_like(row) for name, row in zip(names, pool._slot_rows(0, names), strict=True)}
+    pool._states.load(list(rows.values()), pool._states.find(f"{rid}/{page}".encode()))
+    return [rows["conv"][0], rows["state"][0]]
 
 
 def _shared(device) -> dict:
@@ -124,15 +148,15 @@ def test_a_prefill_saves_the_state_a_prefill_ending_at_its_boundary_leaves(lengt
     conv, state = pool.block("conv", 0), pool.block("state", 0)
     for rid, n in lengths.items():
         boundary = n // PAGE * PAGE
-        snap = pool._snap_by_key[f"{rid}/{boundary // PAGE}".encode()]
+        saved_conv, saved_state = _saved(pool, rid, boundary // PAGE)
         _prefill(pool, manager, {f"{rid}-ref": {k: v[:boundary] for k, v in rows[rid].items()}}, shared)
         ref = pool._slots[f"{rid}-ref"]["main"].index
         torch.cuda.synchronize()
-        assert torch.equal(conv[snap], conv[ref]), f"{rid}'s conv window is not the one a prefill to {boundary} leaves"
+        assert torch.equal(saved_conv, conv[ref]), f"{rid}'s conv window is not the one a prefill to {boundary} leaves"
         # FlashInfer's context-parallel kernel, which a step of a few rows takes, rounds a boundary
         # state by how it splits the row. The reference prefill splits the row otherwise, so the
         # two states differ by about 1e-3.
-        assert (state[snap] - state[ref]).abs().max().item() < 1e-2, f"{rid}'s saved state is not its checkpoint"
+        assert (saved_state - state[ref]).abs().max().item() < 1e-2, f"{rid}'s saved state is not its checkpoint"
 
 
 def test_a_prefill_past_the_largest_bucket_saves_the_state_at_its_widened_boundary():
@@ -147,18 +171,18 @@ def test_a_prefill_past_the_largest_bucket_saves_the_state_at_its_widened_bounda
     rows = _inputs(device, 1000)
     _prefill(pool, manager, {"a": rows}, shared)
     assert manager.current_plan("main")._num_checkpoints <= (512 + 1) // PAGE + 1
-    snap = pool._snap_by_key[b"a/6"]
+    saved_conv, saved_state = _saved(pool, "a", 6)
     _prefill(pool, manager, {"a-ref": {k: v[:768] for k, v in rows.items()}}, shared)
     ref = pool._slots["a-ref"]["main"].index
     conv, state = pool.block("conv", 0), pool.block("state", 0)
     torch.cuda.synchronize()
-    assert torch.equal(conv[snap], conv[ref]), "the widened step saved another conv window"
-    assert (state[snap] - state[ref]).abs().max().item() < 1e-2, "the widened step saved another checkpoint"
+    assert torch.equal(saved_conv, conv[ref]), "the widened step saved another conv window"
+    assert (saved_state - state[ref]).abs().max().item() < 1e-2, "the widened step saved another checkpoint"
 
 
 def test_a_captured_prefill_saves_the_state_an_eager_prefill_ending_at_its_boundary_leaves():
-    """A replay addresses its snapshots through buffers fixed at capture: the shared checkpoint
-    buffer, and a snapshot index whose padding entries write the sink slot."""
+    """A replay saves its states through buffers fixed at capture: the shared checkpoint buffer,
+    and an index of the slots to save into, whose padding entries name the sink slot."""
     device = torch.device("cuda")
     torch.manual_seed(0)
     pool, manager = _build(device)
@@ -202,9 +226,9 @@ def test_a_captured_prefill_saves_the_state_an_eager_prefill_ending_at_its_bound
         static[name][:300].copy_(x)
     graph.replay()
     pool.commit(step, ctx)
-    snap = pool._snap_by_key[b"a/2"]
+    saved_conv, saved_state = _saved(pool, "a", 2)
     _prefill(pool, manager, {"a-ref": {k: v[:256] for k, v in rows.items()}}, shared)
     ref = pool._slots["a-ref"]["main"].index
     torch.cuda.synchronize()
-    assert torch.equal(conv[snap], conv[ref]), "the replay saved another conv window"
-    assert (state[snap] - state[ref]).abs().max().item() < 1e-2, "the replay saved another checkpoint"
+    assert torch.equal(saved_conv, conv[ref]), "the replay saved another conv window"
+    assert (saved_state - state[ref]).abs().max().item() < 1e-2, "the replay saved another checkpoint"

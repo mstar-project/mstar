@@ -92,7 +92,8 @@ class CPUPagePool:
         # copies run here so they don't serialize with compute
         self._stream: torch.cuda.Stream | None = None
         self._write_stream: torch.cuda.Stream | None = None
-        self._copied_since_write = False
+        # when the newest copy of a request's move is done
+        self._moved: torch.cuda.Event | None = None
         self._copier = make_page_copier()
 
         self._refused_logged_at: float | None = None
@@ -234,16 +235,21 @@ class CPUPagePool:
             self._log_counts()
 
     def file_writes(
-        self, keys: list[bytes], pages: list[int], parents: list[bytes | None], cancelled: set[bytes],
+        self, keys: list[bytes], entries: list[list[int]], parents: list[bytes | None], cancelled: set[bytes],
     ) -> None:
-        """File each of ``pages`` under its key in ``keys``, except the keys in ``cancelled``, then
-        release ``pages``. Where an offload filed a key during the copy, the index keeps the offload's
-        page, and this write's page goes back to the free list."""
-        filed = 0
-        for key, page, parent in zip(keys, pages, parents, strict=True):
-            if key not in cancelled:
-                filed += self.index.insert(key, page, None if parent is None else self.index.page_for(parent))
-        self.arena.release(pages)
+        """File each of ``entries``, a KV page or a recurrent state's pages, under its key in ``keys``, except the keys
+        in ``cancelled``, then release them. Where an offload filed a key during the copy, the index keeps the
+        offload's page, and this write's page goes back to the free list."""
+        filed, released = 0, []
+        for key, (page, *rest), parent in zip(keys, entries, parents, strict=True):
+            released.append(page)
+            if key not in cancelled and self.index.insert(
+                key, page, None if parent is None else self.index.page_for(parent), rest=rest or None,
+            ):
+                filed += 1
+            else:
+                released += rest
+        self.arena.release(released)
         self.written += filed
         self.cancelled += len(cancelled)
         self._log_counts()
@@ -266,18 +272,34 @@ class CPUPagePool:
         # these pages (a commit hands pages on right after the launch). Queue
         # the copies behind it, or they could read a page mid-write.
         stream.wait_stream(torch.cuda.current_stream())
-        self._copied_since_write = True
-        self._copier.copy(self.cpu_kv_cache, copies.cpu, gpu_kv_cache, copies.gpu, stream)
+        try:
+            self._copier.copy(self.cpu_kv_cache, copies.cpu, gpu_kv_cache, copies.gpu, stream)
+        finally:
+            # after a copy that raised, too, since those queued before it still run
+            self._moved = self.record()
 
     def copy_in(self, gpu_kv_cache: torch.Tensor, copies: PageCopies) -> None:
-        if not copies.gpu:
-            return
+        if copies.gpu:
+            try:
+                self.fetch(gpu_kv_cache, copies)
+            finally:
+                self._moved = self.record()
+
+    def fetch(self, gpu_kv_cache: torch.Tensor, copies: PageCopies) -> torch.cuda.Event:
+        """`copy_in` for cached pages, whose host pages the caller holds until the event it returns, so no `write`
+        waits for them."""
         stream = self._get_stream()
         # Same ordering as the offload: the device pages we write may have
         # been released by a commit whose kernels are still reading them.
         stream.wait_stream(torch.cuda.current_stream())
-        self._copied_since_write = True
         self._copier.copy(gpu_kv_cache, copies.gpu, self.cpu_kv_cache, copies.cpu, stream)
+        return self.record()
+
+    @property
+    def moving(self) -> bool:
+        """Whether copies of a request's move here or back are still running. A `write` queued meanwhile waits for
+        them, however many they are."""
+        return self._moved is not None and not self._moved.query()
 
     def _get_write_stream(self) -> torch.cuda.Stream:
         if self._write_stream is None:
@@ -288,11 +310,9 @@ class CPUPagePool:
         """Copy cached device pages here on a stream of their own, so `sync` never waits for them. The
         caller has seen the steps that wrote the pages finish, so the write adds no wait on the compute stream."""
         stream = self._get_write_stream()
-        # Wait for the copies still queued on `_stream`, because `reload` and `_abandon_claims` release host
-        # pages while those copies read or write them.
-        if self._copied_since_write:
-            self._copied_since_write = False
-            stream.wait_stream(self._stream)
+        # `reload` and `_abandon_claims` release host pages while the copies of a move read or write them
+        if self.moving:
+            stream.wait_event(self._moved)
         self._copier.copy(self.cpu_kv_cache, copies.cpu, gpu_kv_cache, copies.gpu, stream)
 
     def record_write(self) -> torch.cuda.Event:

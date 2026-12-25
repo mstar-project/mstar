@@ -774,7 +774,6 @@ def test_the_kv_pool_keeps_only_the_window_of_the_sliding_layers(model_dir, monk
     monkeypatch.setitem(sys.modules, "flashinfer", SimpleNamespace(
         BatchPrefillWithPagedKVCacheWrapper=wrapper, BatchDecodeWithPagedKVCacheWrapper=wrapper,
     ))
-    monkeypatch.setenv("MSTAR_WORKSPACE_BUFFER_MB", "1")
     info = EngineResourceInfo(
         device=torch.device("cpu"), compute_dtype=torch.bfloat16, dependencies={KV_CACHE: specs[KV_CACHE]},
     )

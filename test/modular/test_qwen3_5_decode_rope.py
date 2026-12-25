@@ -135,6 +135,7 @@ def _captured_engine(monkeypatch, root):
     for spec in specs:
         if isinstance(spec, KVSpec):
             spec.config.page_size = 16
+            spec.config.prefix_cache = False  # GDN states sit every 64 tokens
             spec.config.max_num_pages = 512
     eng = Engine(graph_runtime=None)
     eng.load_model(

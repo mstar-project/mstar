@@ -27,6 +27,7 @@ from mstar.engine.resources import (
 from mstar.engine.resources.attn.ragged import kernels as kernels_module
 from mstar.engine.resources.attn.ragged.cudnn_wrappers import CudnnRaggedPrefillWrapper, uniform_segments
 from mstar.engine.resources.attn.ragged.flashinfer import FlashInferRaggedCrossManager, FlashInferRaggedManager
+from mstar.engine.resources.attn.workspace import Workspace
 from mstar.engine.resources.base import EngineResourceInfo, build_resource
 from mstar.engine.state import Array, Attend, Block, Read
 from mstar.engine.state.adapters import node_handles, node_resources, state_steps
@@ -57,6 +58,7 @@ def gpu(monkeypatch):
     monkeypatch.setattr(kernels_module, "current_platform", _FakeCuda())
     monkeypatch.setattr(torch.backends.cudnn, "is_available", lambda: True)
     monkeypatch.setattr(kernels_module, "_flashinfer_unavailable", lambda target: None)
+    monkeypatch.setattr(Workspace, "for_device", lambda *args, **kwargs: None)
     reset_lookups()
 
     def use(key: DeviceKey):
