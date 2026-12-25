@@ -1,8 +1,9 @@
 model: "inkling2_mini"
-# One 80 GB GPU, text and images in, text out, with the checkpoint's DSpark drafter.
-# Compared to inkling2_mini_dspark.yaml, half the slots and 96 fewer pages of kv_cache,
-# which still hold one 1M-token request, leave ~12 GiB for the image encoder.
-max_seq_len: 1048576
+# One 80 GB GPU, text and images in, text out, with the checkpoint's DSpark drafter, up to
+# 786,432 tokens of context. Compared to inkling2_mini_dspark.yaml, half the slots and 352
+# fewer pages of kv_cache leave ~19 GiB for the image encoder: a request may hold ~0.5 GiB of
+# pixels, and several of them can wait for it at once.
+max_seq_len: 786432
 model_kwargs:
   vision: true
   draft:
@@ -12,9 +13,9 @@ node_groups:
     ranks: [0]
 resources:
   kv_cache:
-    max_num_pages: 1440
+    max_num_pages: 1184
   draft_kv:
-    max_num_pages: 2880
+    max_num_pages: 2368
   sconv:
     max_slots: 65
     prefix_slots: 128
