@@ -15,7 +15,7 @@ import sys
 from array import array
 from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, ".")
 
@@ -51,10 +51,14 @@ def _stub_transfer(monkeypatch):
     monkeypatch.setattr(manager_mod, "KVTransferManager", _StubTransfer)
 
 
-def _pool():
-    """A pool where requests can hold 10 pages, past the sink page, on a worker that runs the decode loop."""
-    kv = _manager(max_num_pages=11)
+def _pool(max_num_pages: int = 11, growth_room: bool = True):
+    """A pool where requests can hold every page but the sink page, 10 by default, on a worker that runs the decode
+    loop. Without ``growth_room``, admission leaves running requests no page, for a test about something else that
+    counts on every one."""
+    kv = _manager(max_num_pages=max_num_pages)
     kv.local_loops = {"decode"}
+    if not growth_room:
+        kv._growth_room = lambda: 0
     return kv
 
 
@@ -127,9 +131,11 @@ def _step(kv, rid: str, tokens: int, label: str = "main", walk: str = WALK) -> A
 
 
 def _running(kv, rid: str, pages: int, arrival: int, **kwargs) -> None:
-    """Admit ``rid`` and prefill its prompt of ``pages`` pages, ending on a full page."""
+    """Admit ``rid`` and prefill its prompt of ``pages`` pages, ending on a full page. `_growth_room` is stubbed to 0
+    for its admission, so that a test's requests can fill the pool."""
     _request(kv, rid, pages, arrival, **kwargs)
-    assert _ready(kv, rid)
+    with patch.object(kv, "_growth_room", lambda: 0):
+        assert _ready(kv, rid)
     assert _step(kv, rid, pages * PAGE_SIZE).ok
 
 
@@ -195,7 +201,7 @@ def test_a_request_that_moved_holds_back_newer_prompts_once_it_is_the_oldest(mov
 def test_small_prompts_pass_a_dropped_request_with_pages_free_while_an_older_request_runs():
     """A dropped request waited in the queue at its arrival, so six 1-page prompts waited behind v with 6 pages free.
     It holds newer prompts back only once it is the oldest."""
-    kv = _pool()
+    kv = _pool(growth_room=False)
     _running(kv, "r", 2, arrival=1)
     _running(kv, "v", 7, arrival=2)
     assert _preempt(kv, "r", _step(kv, "r", 2 * PAGE_SIZE).reason.pages_short, droppable=lambda rid: True).to_drop == [
@@ -479,7 +485,7 @@ def test_a_request_back_from_the_host_with_a_shared_prefix_runs_the_grant_it_mov
     """r reads 3 of its 5 pages from a's prefix and needs two pages past its allotment, with one free. Its return
     counted the pages r holds without those 3, but its reload counts them, so r came back a page short and went to
     the host again."""
-    kv = _pool()
+    kv = _pool(growth_room=False)
     kv._cpu_pool = host._HostPool(64)
     shared = list(range(3 * PAGE_SIZE))
     _running(kv, "b", 3, arrival=0)
@@ -662,7 +668,7 @@ def test_a_request_its_moves_admitted_passes_an_older_one_that_asks_after_even_w
 def test_a_request_its_moves_admitted_starts_while_an_older_dropped_one_holds_its_queue_back():
     """b's moves admitted it, then a, older, was dropped and, as the oldest request, holds back b's queue, for pages
     that include b's allotment. `make_room` takes nothing from b for a, so neither ever started."""
-    kv = _pool()
+    kv = _pool(growth_room=False)
     _running(kv, "x", 1, arrival=0)
     _running(kv, "a", 6, arrival=1)
     _running(kv, "w", 3, arrival=3)
@@ -686,7 +692,7 @@ def test_a_request_its_moves_admitted_passes_a_first_request_the_oldest_return_h
     """b's moves admitted it, then a, older, was dropped, and f, older than b, asked for the first time. As the oldest
     request, a holds back the KV cache's queue, so f waited there, b waited behind f for a row, and a waited for the
     pages b's allotment holds."""
-    kv, rows = _pool(), _PassingPool(8)
+    kv, rows = _pool(growth_room=False), _PassingPool(8)
     _RUNNERS[id(kv)] = (kv, StepRunner({"kv": kv, "rows": rows}, node_resources={NODE: ["kv", "rows"]}))
     _running(kv, "x", 1, arrival=0)
     _running(kv, "a", 6, arrival=1)
@@ -711,7 +717,7 @@ def test_a_request_its_moves_admitted_passes_a_first_request_the_oldest_return_h
 def test_a_victim_that_held_no_page_holds_back_no_newer_prompt_while_an_older_request_runs():
     """p gave back its allotment for r before it wrote anything, and asks for its prompt again as a prompt does.
     Waiting first in the queue at its arrival, it held back every newer prompt, with pages free for them."""
-    kv = _pool()
+    kv = _pool(growth_room=False)
     _running(kv, "r", 5, arrival=0)
     _request(kv, "p", 5, arrival=1)
     assert _admitted(kv, "p")
@@ -725,8 +731,7 @@ def test_a_victim_that_held_no_page_holds_back_no_newer_prompt_while_an_older_re
 def test_the_pages_kept_for_a_waiting_request_stop_at_what_it_asks_for():
     """h asks for 2 pages and the move made for it frees 20. All 20 were kept from passers, h took 2, and the other 18
     stayed hidden until a request admitted in order took them, so p was refused with 18 pages free."""
-    kv = _manager(max_num_pages=25)
-    kv.local_loops = {"decode"}
+    kv = _pool(max_num_pages=25)
     _running(kv, "x", 4, arrival=0)
     _running(kv, "v", 20, arrival=3)
     assert _preempt(kv, "v", _short(kv, "v"), droppable=lambda rid: True).waits
@@ -746,7 +751,7 @@ def test_the_pages_kept_for_a_waiting_request_stop_at_what_it_asks_for():
 def test_a_passer_back_from_a_drop_takes_none_of_the_pages_kept_for_the_head():
     """h, the first request, doesn't fit, and p passed it. Dropped for x, older, p left the pages it freed past x's
     shortage kept for h, then returned into them once x finished."""
-    kv = _pool()
+    kv = _pool(growth_room=False)
     _running(kv, "x", 5, arrival=0)
     _request(kv, "h", 8, arrival=1)
     assert not _admitted(kv, "h")
@@ -766,7 +771,7 @@ def test_a_passer_back_from_a_drop_takes_none_of_the_pages_kept_for_the_head():
 def test_a_passer_returns_once_the_head_it_left_pages_kept_for_leaves(moves):
     """p passed h and, moved for x, left the pages it freed kept for h. Nothing tied them to h, so they stayed kept
     once h was aborted. p can't take them, and as the oldest asker it held back q, with the whole pool free."""
-    kv = _pool()
+    kv = _pool(growth_room=False)
     if moves == "moves to the host":
         kv._cpu_pool = host._HostPool(64)
     _running(kv, "x", 4, arrival=0)
@@ -788,8 +793,7 @@ def test_a_passer_returns_once_the_head_it_left_pages_kept_for_leaves(moves):
 def test_a_waiting_request_that_leaves_before_its_moves_land_leaves_nothing_kept():
     """h's first move freed 4 pages into `_kept`, and h left before the second move landed. The 4 pages stayed kept
     from passers with no request to take them."""
-    kv = _manager(max_num_pages=21)
-    kv.local_loops = {"decode"}
+    kv = _pool(max_num_pages=21, growth_room=False)
     _running(kv, "x", 12, arrival=0)
     _running(kv, "v1", 4, arrival=5)
     _running(kv, "v2", 4, arrival=6)
@@ -810,8 +814,7 @@ def test_a_waiting_request_that_leaves_before_its_moves_land_leaves_nothing_kept
 def test_moves_chosen_again_for_a_waiting_request_keep_no_more_than_it_asks_for():
     """h's first move kept 4 of the 8 pages it asks for. The moves chosen for it again counted from none kept, so v1's
     move kept all 6 pages it freed, and h left 2 kept with no request to take them."""
-    kv = _manager(max_num_pages=21)
-    kv.local_loops = {"decode"}
+    kv = _pool(max_num_pages=21)
     _running(kv, "x", 10, arrival=0)
     _running(kv, "v1", 6, arrival=5)
     _running(kv, "v2", 4, arrival=6)
@@ -1061,7 +1064,7 @@ def test_a_dropped_request_is_charged_nothing_for_hits_another_request_holds():
     """v reads 3 of its 4 pages from a's prefix. Dropped, it asked to return with its whole history and a page, though
     a holds those 3 pages, which can't be evicted, and the rebuild's probe takes them for nothing. With a shared
     prefix, that let one return into the pool at a time."""
-    kv = _pool()
+    kv = _pool(growth_room=False)
     shared = list(range(3 * PAGE_SIZE))
     tokens = shared + list(range(200, 200 + PAGE_SIZE))
     _request(kv, "a", 4, arrival=0, keyed=shared + list(range(100, 100 + PAGE_SIZE)))
@@ -1093,7 +1096,7 @@ def _hit(kv, rid: str, pages: int) -> None:
 def test_a_dropped_request_refused_before_its_rebuild_is_measured_on_the_chain_the_rebuild_lays_out():
     """v is dropped and refused, and readiness then lays out its rebuild's chain. `make_room` measured v's refusal
     against that chain before the next `reserve` rooted it, and raised ``TypeError``."""
-    kv = _pool()
+    kv = _pool(growth_room=False)
     shared = list(range(3 * PAGE_SIZE))
     tokens = shared + list(range(200, 200 + PAGE_SIZE))
     _request(kv, "a", 4, arrival=0, keyed=shared + list(range(100, 100 + PAGE_SIZE)))
@@ -1126,7 +1129,7 @@ def test_a_waiting_request_whose_victim_held_its_hits_is_charged_for_them_once_t
     """v, dropped, shares 3 prompt pages with h, which holds them, so they cost v's return nothing. v moves h, which
     waits for its shortage. h's drop leaves those pages to the index alone, where eviction can take them, so v's probe
     pays for them. v was admitted with the count from before the move, 3 pages short."""
-    kv = _pool()
+    kv = _pool(growth_room=False)
     shared = list(range(3 * PAGE_SIZE))
     _request(kv, "a", 4, arrival=0, keyed=shared + list(range(100, 100 + PAGE_SIZE)))
     assert _ready(kv, "a") and _step(kv, "a", 4 * PAGE_SIZE).ok
@@ -1175,7 +1178,7 @@ def test_a_rollback_puts_back_the_allotment_of_a_request_past_it():
 
 @pytest.mark.usefixtures("backend")
 def test_victims_that_share_pages_are_preempted_together():
-    kv = _pool()
+    kv = _pool(growth_room=False)
     shared, tokens = list(range(3 * PAGE_SIZE)), {"a": range(100, 116), "b": range(200, 216)}
     _running(kv, "r", 5, arrival=1)
     _request(kv, "a", 4, arrival=2, keyed=shared + list(tokens["a"]))
@@ -2190,7 +2193,7 @@ def test_a_request_whose_admission_is_undone_waits_with_no_room_set_aside_on_the
 def test_a_victim_that_holds_nothing_waits_with_no_room_set_aside_on_the_host():
     """A victim admitted but not yet run gave back its allotment and kept its room on the host, so r's next page found
     the host full and r was short of a guarantee it didn't need."""
-    kv = _pool()
+    kv = _pool(growth_room=False)
     kv._cpu_pool = host._HostPool(4)
     _running(kv, "o", 6, arrival=0)
     _running(kv, "r", 2, arrival=1, rebuildable=False)
@@ -2361,7 +2364,7 @@ def test_a_waiting_request_that_turns_guaranteed_as_one_victim_lands_isnt_admitt
     """p asks for its 2-page prompt and moves z2 and z1. z1's move lands first and covers the prompt, but the host has
     no room for it, so p turns guaranteed and is admitted with its 6-page footprint. z2's move then covered the prompt
     again, and p was admitted, guaranteed, with 2 pages."""
-    kv = _pool()
+    kv = _pool(growth_room=False)
     kv._cpu_pool = host._HostPool(0)
     _running(kv, "o", 7, arrival=0)
     _running(kv, "z1", 2, arrival=2)
@@ -2388,7 +2391,7 @@ def test_a_waiting_request_that_turns_guaranteed_on_its_own_admission_isnt_admit
     and p is admitted with its 6-page footprint. Its earmark still asked for the prompt, so z2's drop then admitted p,
     guaranteed, with 2 pages."""
     monkeypatch.setattr(manager_mod, "_DEBUG_ASSERTS", True)
-    kv = _pool()
+    kv = _pool(growth_room=False)
     kv._cpu_pool = host._HostPool(0)
     _running(kv, "o", 5, arrival=0)
     _running(kv, "z1", 2, arrival=2)

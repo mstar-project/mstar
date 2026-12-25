@@ -167,6 +167,7 @@ class VisionEncoderSubmodule(PackedBlockLoopEncoder):
     is launch-bound), one request per replay; a request with more frames than
     a replay plans runs it eagerly. On top of the shared encoder, the
     captured region also returns the hidden states after each deepstack block.
+    A long video is encoded in passes of at most ``max_pass_patches``.
     """
 
     # Patch-count buckets, one request per replay. A larger request runs eagerly.
@@ -178,8 +179,10 @@ class VisionEncoderSubmodule(PackedBlockLoopEncoder):
     # frame count while the prefix cache holds what earlier graphs computed.
     disable_torch_compile = True
 
-    def __init__(self, vision_encoder: Qwen3OmniVisionTower, config: Qwen3OmniModelConfig):
-        super().__init__(vision_encoder, config.vision, "vision_embeds")
+    def __init__(
+        self, vision_encoder: Qwen3OmniVisionTower, config: Qwen3OmniModelConfig, max_pass_patches: int | None = None,
+    ):
+        super().__init__(vision_encoder, config.vision, "vision_embeds", max_pass_patches)
 
     def grids(self, fwd_info: CurrentForwardPassInfo) -> list[tuple[int, int, int]]:
         """The step's one image or video grid, off its metadata (``VISION_GRID``)."""
@@ -198,7 +201,7 @@ class VisionEncoderSubmodule(PackedBlockLoopEncoder):
         device = self.get_device()
         merge = self.config.spatial_merge_size
         grid = self.grids(fwd_info)
-        pixel_values = torch.cat(list(inputs["pixel_values"]), dim=0)
+        (pixel_values,) = inputs["pixel_values"]
         patches = sum(t * h * w for t, h, w in grid)
         assert pixel_values.shape[0] == patches, (
             f"{pixel_values.shape[0]} patches of pixels for a grid of {patches}"
@@ -226,14 +229,12 @@ class VisionEncoderSubmodule(PackedBlockLoopEncoder):
         hidden, taps = self.model.encode(s["hidden"], s["cos"], s["sin"])
         return {"hidden": hidden, **{f"deepstack_{i}": t for i, t in enumerate(taps)}}
 
-    def forward_batched(
+    def _encode_pass(
         self,
-        graph_walk: str,
         engine_inputs: ModelInputsFromEngine,
         segment_lengths: Mapping[str, Sequence[int]],
-        row_patches: tuple[int, ...] = (),
-        **tensors: torch.Tensor,
-    ) -> dict[str, NameToTensorList]:
+        tensors: Mapping[str, torch.Tensor],
+    ) -> NameToTensorList:
         """Returns ``vision_embeds`` ``[merged_tokens, out_hidden]`` and one
         ``deepstack`` tensor of that size per deepstack block."""
         tower = self.model
@@ -242,13 +243,11 @@ class VisionEncoderSubmodule(PackedBlockLoopEncoder):
         if out is None:
             encoded = tower.encode(hidden, cos, sin)
         else:
-            # views of the runner's buffers, merged into new tensors within this step
+            # views of the runner's buffers, merged into new tensors within this pass
             taps = [out.get_view(f"deepstack_{i}") for i in range(len(self.config.deepstack_visual_indexes))]
             encoded = out.get_view("hidden"), taps
         embeds, deepstack = tower.merge(*encoded)
-        return self._split_rows(
-            engine_inputs.request_ids, {self.output: [embeds], "deepstack": deepstack}, row_patches,
-        )
+        return {self.output: [embeds], "deepstack": deepstack}
 
 
 # ===================================================================
@@ -921,8 +920,8 @@ class ThinkerSubmodule(ARNodeSubmodule):
     # A deployment sets its own with `model_kwargs.thinker_capture_batch_sizes`.
     CAPTURE_BATCH_SIZES = [1, 2, 4, 8, 16, 32, 64, 128]
 
-    # prefill_vision buckets are larger than text/audio because video
-    # produces many vision tokens per request
+    # Longer than the text ladder, for a deployment that raises the token budget
+    # or runs a video's prompt uncut
     PREFILL_VISION_TOKEN_BUCKETS = [128, 256, 512, 1024, 2048, 4096, 8192, 16384]
     # the rungs of the ladder the vision captures keep, padded host-side
     VISION_CAPTURE_RUNGS = frozenset({1, 4, 16, 32, 64, 128})

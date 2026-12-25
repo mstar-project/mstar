@@ -11,10 +11,11 @@ from abc import ABC, abstractmethod
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum, StrEnum
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, Literal, NamedTuple
 
 import torch
 
+from mstar.distributed.base import node_group_axis_sizes
 from mstar.engine.resources.kv.format import KV_FORMATS, PLAIN_FORMATS, KVFormatName, KVQuant
 from mstar.engine.resources.spec import (
     NodeResourceSpec,
@@ -154,6 +155,9 @@ class PagedKVConfig(KVConfig):
     # Pages of ``page_size`` tokens of every layer, or of DEFAULT_PAGE_SIZE tokens where
     # ``page_size`` is None: the pool's bytes, whatever page a window derives (`num_units`)
     max_num_pages: int = 2048
+    # ``max_num_pages: auto``. The pool opens with one full-length sequence's pages, and the engine grows it into
+    # the memory its graph plan leaves (`Engine._grow_pools`).
+    grows_at_boot: bool = field(default=False, init=False, compare=False)
     # As declared; None derives the page (`tokens_per_page`)
     page_size: int | None = None
     layout: KVLayout = KVLayout.NHD
@@ -163,7 +167,9 @@ class PagedKVConfig(KVConfig):
     # folded into the root, not checked at match time
     prefix_cache_salt: str = ""
     prefix_cache: bool = True
-    prefix_cache_tp: bool = False
+    # whether it opens above one rank too, where rank 0 decides each hit for the others; None opens it
+    # unless there is a reason not to (`shut_over_ranks`)
+    prefix_cache_tp: bool | None = None
     # place token positions over the ranks that would otherwise hold the same KV heads; see `place`
     context_parallel: bool = False
     # MLA only: the latent is ``[ckv (kv_lora_rank) | kpe (qk_rope_head_dim)]``
@@ -180,6 +186,9 @@ class PagedKVConfig(KVConfig):
     aux_planes: dict[str, AuxPlanes] = field(default_factory=dict)
     # whether the serving config's ``resources:`` block turned the prefix cache on itself
     prefix_cache_given: bool = field(default=False, init=False, repr=False, compare=False)
+    # Derived, never declared: why this deployment keeps the prefix cache shut above one rank when `prefix_cache_tp` is
+    # unset, None where it doesn't. The pool stays shut until `mark_pools_shut_over_ranks` reads its placement.
+    deployed_shut: str | None = field(default="its placement wasn't read", init=False, repr=False, compare=False)
     # Derived, never declared: the layers cut by page size and retention, the layers no window
     # is kept for first (`keep_window`, which `derive_kv_groups` calls as the specs resolve,
     # before anything builds or sizes from the pool). One group of every layer until then.
@@ -273,14 +282,23 @@ class PagedKVConfig(KVConfig):
         # tokens of every layer in an arena page, a page of the first group's layers
         return self.tokens_per_page * len(self.groups[0].layers)
 
+    @property
+    def shut_over_ranks(self) -> str | None:
+        """Why the prefix cache stays shut above one rank, None where it opens."""
+        if self.prefix_cache_tp is not None:
+            return None if self.prefix_cache_tp else "prefix_cache_tp is false"
+        if self.cpu_offload_pages:
+            return "cpu_offload_pages reloads pages on each rank at its own time, outside rank 0's order"
+        return self.deployed_shut
+
     def keeps_prefix_cache(self, world_size: int, checkpoint_named: bool) -> bool:
         """`NodeResourceSpec.keeps_prefix_cache` for a pool of this config.
-        Above one rank only with ``prefix_cache_tp``, and a model that names no
+        Above one rank only without a reason to stay shut there (`shut_over_ranks`), and a model that names no
         checkpoint needs a salt, or builds that differ only in their weights
         could not be told apart."""
         return (
             self.prefix_cache
-            and (world_size == 1 or self.prefix_cache_tp)
+            and (world_size == 1 or self.shut_over_ranks is None)
             and (checkpoint_named or bool(self.prefix_cache_salt))
         )
 
@@ -367,6 +385,11 @@ class PagedKVConfig(KVConfig):
         return size
 
     @property
+    def sequence_units(self) -> int:
+        """Arena pages one sequence of ``max_seq_len`` tokens holds, every group's."""
+        return sum(-(-self.max_seq_len // group.page_size) for group in self.groups)
+
+    @property
     def request_pages(self) -> int:
         """Arena pages requests can hold: all but the sink page the KV manager takes at build."""
         return self.num_units - 1
@@ -396,9 +419,12 @@ class PagedKVConfig(KVConfig):
         # In arena pages. A stream of max_seq_len holds every token of every group, a window's too, since a one-step
         # prefill keeps its whole prompt until it commits. A pool placed by position over a node group's ranks pages
         # its window groups as `placed_groups` does.
+        if self.grows_at_boot:
+            # the conductor asks again with the size the workers reach
+            return None
         per_request = max(
             request.pages(spec.nodes, request.loop_caps or {}, pool) if request is not None
-            else sum(-(-self.max_seq_len // group.page_size) for group in pool.groups)
+            else pool.sequence_units
             for pool in (self, *self._placed(spec, axis_sizes))
         )
         need = 1 + requests * per_request
@@ -476,7 +502,7 @@ class PagedKVConfig(KVConfig):
 
     def apply_yaml_overrides(
         self,
-        max_num_pages: int | None = None,
+        max_num_pages: int | Literal["auto"] | None = None,
         page_size: int | None = None,
         max_seq_len: int | None = None,
         cpu_offload_pages: int | None = None,
@@ -492,6 +518,9 @@ class PagedKVConfig(KVConfig):
             self._set_dtype(dtype)
         if quant is not None:
             self.quant = KVQuant.from_yaml(quant, self.num_layers, self._unsharded_kv_heads)
+        if max_num_pages == "auto":
+            # `KVSpec.derive` opens it at one sequence, once the page sizes are known
+            self.grows_at_boot, max_num_pages = True, 1
         for name, value in (
             ("max_num_pages", max_num_pages),
             ("page_size", page_size),
@@ -807,7 +836,7 @@ class KVReqConfig(ResourceReqConfig):
         since its positions outrun what it keeps.
 
         Also when the labels ``spec.nodes`` open would hold more pages at the caps than the pool
-        has for requests. The pool admits a preemptible request on its prompt alone, so a request this
+        has for requests. The pool reserves only a preemptible request's prompt, so a request this
         large would be admitted and then could not finish even alone in an empty pool.
 
         ``RuntimeError`` (the model's fault, a 500) when ``spec`` keeps a window and a label's layout has no
@@ -934,6 +963,44 @@ def without_layouts(configs: Mapping[str, ResourceReqConfig]) -> dict[str, Resou
         key: replace(config, kv_layout=None, loop_caps=None) if isinstance(config, KVReqConfig) else config
         for key, config in configs.items()
     }
+
+
+def mark_pools_shut_over_ranks(
+    specs: Collection[NodeResourceSpec], node_groups: Iterable[Mapping], keyed: Collection[str],
+) -> None:
+    """Set each paged pool's `PagedKVConfig.deployed_shut` from where ``node_groups`` place its nodes. ``keyed`` names
+    the resources with a keyed label."""
+    groups = list(node_groups)
+    for spec in specs:
+        if isinstance(spec, KVSpec) and isinstance(spec.config, PagedKVConfig):
+            mine = [group for group in groups if not spec.nodes.isdisjoint(group["node_names"])]
+            spec.config.deployed_shut = _deployed_shut(spec, specs, mine, spec.resource_key in keyed)
+
+
+def _deployed_shut(
+    spec: "KVSpec", specs: Collection[NodeResourceSpec], groups: Sequence[Mapping], keyed: bool,
+) -> str | None:
+    """Why ``spec``'s cache can't open above one rank, None where it can. ``groups`` are the node groups that place its
+    nodes."""
+    from mstar.engine.resources.recurrent.config import RecurrentStateSpec
+    from mstar.engine.resources.sequence_shard import SeqShardSpec
+
+    if not keyed:
+        # nothing is ever cached in it, and an open index still slows each commit (`KVManager.commit`)
+        return "none of its labels is keyed"
+    # Ranks alone tell instances apart, since validation refuses one set of ranks split at two sizes.
+    if len({tuple(group["ranks"]) for group in groups}) > 1:
+        return ("its nodes run on different ranks, as prefill and decode apart, so pages reach each rank at their own "
+                "time, outside rank 0's order")
+    split = set().union(*(other.nodes for other in specs if isinstance(other, SeqShardSpec) and other.splits))
+    split &= {node for group in groups if node_group_axis_sizes(group)["sp"] > 1 for node in group["node_names"]}
+    recurrent = sorted(
+        other.resource_key for other in specs
+        if isinstance(other, RecurrentStateSpec) and other.nodes & spec.nodes & split
+    )
+    if recurrent:
+        return f"a step split over SP ranks saves no recurrent state ({', '.join(recurrent)})"
+    return None
 
 
 def instance_size(spec: NodeResourceSpec, instance: Mapping[str, int]) -> int:
@@ -1104,7 +1171,11 @@ class KVSpec(NodeResourceSpec):
         # the attentions over a pool decide what it keeps, and their module imports this one
         from mstar.engine.resources.attn.config import derive_kv_groups
 
-        return derive_kv_groups(self.resource_key, self.config, specs)
+        problems = derive_kv_groups(self.resource_key, self.config, specs)
+        if isinstance(self.config, PagedKVConfig) and self.config.grows_at_boot:
+            # one sequence and the sink page
+            self.config.max_num_pages = self.config.pages_of(self.config.sequence_units + 1, round_up=True)
+        return problems
 
 
 def quantized_pools(specs: Iterable[NodeResourceSpec]) -> list[KVSpec]:

@@ -4,7 +4,7 @@ Since M* has no admission control today, requests take pages as they prefill and
 
 Earlier PR (#400) proposed admission control that reserves each request's worst case --- its prompt plus `max_tokens`. It removes the stall completely, but induces severe HoL blocking (e.g. chats queue behind image requests): their TTFT p50 rose from 0.45 s to 17.7 s. Whether this fragments the pool was never measured, but it is nonetheless based on a banker check which felt too strict.
 
-This design adds slim version of admission control by default (A1). A request reserves only its prompt's pages and waits in a queue until they fit. On top of it, the requests are classified as either:
+This design adds slim version of admission control by default (A1). A request reserves only its prompt's pages and waits in a queue until they fit with a page to spare for each running request that still grows. On top of it, the requests are classified as either:
 
 1. **Guaranteed.** A request that streams an output that can't pause, such as audio, or whose pages nothing could take back, also reserves pages for the most it can generate, and is never preempted once it starts.
 2. **Preemptible.** When a request runs out of pages, newer preemptible requests free pages for it. Each moves to the host when the host pool can hold all of its pages, and is otherwise dropped and later rebuilds its KV from token ids. A request that can't be rebuilt moves only to the host, into room the host set aside for it.
@@ -76,6 +76,7 @@ Why this shape:
 _allotments   # each admitted request's Allotment, its reservation
 _unused       # pages reserved but not yet used, summed over requests
 _asks         # the pages each request that asked and has no reservation asks for
+_next_pages   # the pages admitted requests take next past their reservations, by one iteration of the loops they grow in
 ```
 
 The code calls a reservation an `Allotment`, since `manager.py` already uses "reservation" for an admit's unwind record.
@@ -88,6 +89,7 @@ Rules:
 - **Asking again.** A request that moves to the host, is dropped, gives back a reservation it never wrote to, or waits for its shortage (§3.2) asks again at once and waits in no queue. Each pass tries these requests first, oldest first, once what each didn't fit has grown. While one of them is the oldest live request to have asked a pool it waits for, that pool's queue admits no newer prompt, other than one the pool has already allotted its room, as the moves a waiting request chose do once they land (§3.2). That prompt asks the pool for nothing more, and the request asking again may need the pages its allotment holds.
   A returning KV passer takes none of the kept pages unless it becomes the oldest asker holding back the queue. Once it does, it arrived before the request whose kept pages are held, so it is not passing that request, and its reservation can use as many of the kept pages as it needs to fit. A refusal by another resource restores the kept pages and the request's place among returning passers.
 - **Size.** A preemptible request reserves its prompt. A guaranteed one, and one admitted past the first request, also reserves its growth.
+- **Room to grow.** A preemptible request is admitted only if its reservation leaves the pages running requests take next (`_next_pages`, less those of requests that wait holding pages). A request whose reply ended isn't counted, though it holds its pages until it is removed: a chat's text can end long before its speech. Three requests leave none: a request that already holds its reservation, a guaranteed one, which can take back what it needs, and the oldest live request to have asked the pool, which no preemptible request moves.
 - **Inside a reservation.** A grant always succeeds, except a guaranteed request's grant into pages it lent. Any other failure there is an accounting bug, and the manager raises.
 - **Lending.** A preemptible request may borrow the pages a guaranteed request was allotted and hasn't written, past its own reservation and for its admission or return. Only a request a drop can always free borrows; any other may have to turn guaranteed, which takes room no one lends, so it is measured against that room alone. When a guaranteed request's grant needs pages it lent and none is free, it takes them back by moving preemptible requests (§3.2), and holds back from borrowers every page the moves free up to what it lent. While it waits for them, nothing more is lent. A pool on a node that rebuilds no request, and has no host pool or isn't the node's only KV cache, moves no request there, so it lends nothing. One on a node that rebuilds no request but has a host pool and is the node's only KV cache still lends, though nothing there borrows, since no request there is rebuildable.
 - **Past a reservation.** A grant takes only from the room its class sees, and fails with `AllocationFailed(pages_short=...)` when that room is short.
@@ -99,6 +101,8 @@ lent = what guaranteed requests were allotted and haven't written, less what the
 
 a rebuildable preemptible request's room = room + lent, or room while a guaranteed request waits to take back
 any other preemptible request's room     = room
+                                           either one less the pages running requests take next, when it asks to be
+                                           admitted
 a guaranteed request's room              = room + what moving every preemptible request frees, when it asks to be
                                            admitted and the pool lends
                                          = the smaller of room + lent and what it lends plus the room, once admitted
@@ -121,6 +125,7 @@ Why this shape:
 - **The rule lives in `_alloc`.** Today it grants any free page, so a growing request could take a page a guaranteed request reserved, and that request's next grant would fail. A preemptible request may take such a page only as a loan the guaranteed request can take back.
 - **Guaranteed requests lend what they haven't written.** On Orpheus with half the requests streamed, 256 pages and no host pool, every one of 3,026 moves over two launches came from a preemptible request running short while the free and evictable pages covered its shortage, a median of 75 of them unwritten in guaranteed reservations. Streamed TTFA p50 rose from 189 ms to 729 ms.
 - **A guaranteed request is admitted against what it can take back.** Its footprint has to fit in the free and evictable pages plus what moving every preemptible request frees, less what other guaranteed requests reserved and haven't written, so the guaranteed requests can always take back everything they lent. Counting only free pages, it waited for borrowers to finish.
+- **A new prompt leaves running requests room to grow.** Each of them needs another page within a page of tokens. Admitted into the last free pages, the prompt was the newest request when one of them did, so it was preempted a few steps later and computed again.
 - **The head is passed only while it doesn't fit.** The pages that passing requests free are kept for it, so it can't wait forever behind a stream of small ones.
 - **A passer's hit comes off as the head's does.** A passer that runs short past its reservation is the newest request holding pages, so preemption takes it first, and the pages kept for the head are never lent to it.
 - **A request that asks again waits outside the queues, and holds newer prompts back only while it is the oldest in its pool.** Waiting at its arrival for its whole history and a page, it held every newer prompt back: 32 Bagel requests over four shared prefixes on 96 pages, with 512 host pages, ran about 3 at once and took about 58 s, against 41 to 54 s today. Today an offloaded request reloads outside admission once its pages fit, and trying returns first in the same way took that run to 40.8 to 47.9 s on R4. Waiting outside the queues with no such rule, a request on the host or dropped could be passed by a steady stream of newer prompts until it timed out, even once it was the oldest. Every older request in its pool finishes (§5.5), so it becomes the oldest there, and no newer prompt passes it then.
@@ -273,7 +278,7 @@ need(V) = the larger of V's prompt and, for each label, the pages
           less the whole prompt pages another request holds, up to a
           page under what V's KV held
 
-return when _unused + need(V) <= free + evictable
+return when _unused + need(V) <= free + evictable, less the pages running requests take next (§2)
 ```
 
 A page another request holds can't be evicted, so the rebuild's probe takes it for nothing, as a prompt's probe does (§2), and the probe takes at most a page under what V's KV held (§5.3). Any other hit is charged as fresh.
@@ -332,7 +337,7 @@ In 24 cases on Qwen3.5, Bagel, Orpheus and the Qwen3-Omni Thinker, greedy and se
 
 A guaranteed request reserves its whole footprint and is never preempted once it starts. It is admitted only into pages it can take back, so when borrowers hold what it lent it moves them. When none of them can move yet, it waits holding its allotment and nothing more is lent, so each borrower either finishes or runs short at its next page and waits where it can be moved. So it then finishes.
 
-Take the oldest request O, once every older request has finished:
+Take the oldest request O, once every older request has finished. It needn't leave the others pages to grow into (§2), so it starts whenever its own fit:
 
 1. Only a guaranteed request chooses O as a victim, since any other victim is newer than the request it is chosen for, and only to take back what it lent once moving the newer preemptible requests that can move now doesn't cover it. O then waits as the oldest request, so no newer prompt starts in its pools before it returns, and it returns with its history and a page. A drop costs O no more than the tokens since its last return, and no drop takes it again until it writes past its rebuild, as below. A move to the host keeps O's KV, and a move of an O that holds an allotment and no page only gives the allotment back, so neither costs O a token, and either can come again before O samples one.
 2. When O runs short, newer requests move to the host or are dropped first. When their moves can't cover the shortage, O moves to the host if the host holds it whole, and otherwise waits. A newer request whose ids or host copies haven't landed yet can't be dropped, the same as one that never can, so O may move itself to the host while that request's copies land. O still finishes, after a trip to the host it could have avoided.
@@ -347,7 +352,7 @@ For example, an older and a newer request hold 5 pages each of a 10-page pool, a
 
 ## 6. TP followers
 
-Rank 0 journals a decision only when it reads state a follower lacks. It decides every reservation and its undo, the room a short grant counted, a request that waits for its shortage, a flip to guaranteed at admission, each earmark, drop and return, and a request that keeps no ids, and records it in the `OffloadDelta` ([ipc_format.py](../../mstar/utils/ipc_format.py)) it sends with the next `ScheduleTPNode` of any of the worker's lockstep nodes, next to the offloads and reloads the delta already carries. A follower applies the delta before it builds that step, so every rank admits each step from the same counts. Every rank works out the rest from those counts: the host room a reservation sets aside, as a follower replays the reservation, and the host room and the flip to guaranteed inside a step's admit. At TP the host holds no cached pages, since `prefix_cache_tp` refuses a host pool, so its room moves only with moves every rank makes in rank 0's order and is the same on every rank at each of those points.
+Rank 0 journals a decision only when it reads state a follower lacks. It decides every reservation and its undo, the room a short grant counted, a request that waits for its shortage, a flip to guaranteed at admission, each earmark, drop and return, and a request that keeps no ids, and records it in the `OffloadDelta` ([ipc_format.py](../../mstar/utils/ipc_format.py)) it sends with the next `ScheduleTPNode` of any of the worker's lockstep nodes, next to the offloads and reloads the delta already carries. A follower applies the delta before it builds that step, so every rank admits each step from the same counts. Every rank works out the rest from those counts: the host room a reservation sets aside, as a follower replays the reservation, and the host room and the flip to guaranteed inside a step's admit. At TP the host holds no cached pages, since the prefix cache stays off there beside a host pool, so its room moves only with moves every rank makes in rank 0's order and is the same on every rank at each of those points.
 
 ```python
 @dataclass

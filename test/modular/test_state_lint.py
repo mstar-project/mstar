@@ -57,8 +57,8 @@ _CAPTURE = "a capture's buckets and compile mode, which the engine doesn't pick 
 ALLOWED = {
     ("mstar.engine.accelerator_graph_config", name): _CAPTURE
     for name in (
-        "AcceleratorGraphConfig", "BatchedAcceleratorGraphConfig", "DEFAULT_CAPTURE_BATCH_SIZES",
-        "DETERMINISTIC_COMPILE_MODE", "PackedAcceleratorGraphConfig", "PiecewiseAcceleratorGraphConfig",
+        "AcceleratorGraphConfig", "BatchedAcceleratorGraphConfig", "DETERMINISTIC_COMPILE_MODE",
+        "PackedAcceleratorGraphConfig", "PiecewiseAcceleratorGraphConfig",
         "PiecewiseBatchedConfig", "PiecewiseCallInputs", "PiecewiseCaptureShape", "PiecewisePackedConfig",
         "decode_rows_then_prompt", "check_inductor_options", "distribute_tokens", "geometric_batch_sizes",
     )

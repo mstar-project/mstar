@@ -18,12 +18,12 @@ _fwd_by_partition} and StreamBufferManager._rids (purged by remove_request), the
 engine's and tensor manager's per-request state (including ChunkingManagement.prepared, and the tensor store's rid
 -> uuids ownership, held in the Rust bookkeeper under RustTensorStore; purged by
 force_cleanup_request), RecurrentStatePool.{_keyed, _leases, _restores, _snap_writes,
-_decode, _unkeyed, _chunk_ends, _admit_restores, _admit_snaps, _admit_taken,
-_preplan_taken, _reserved}, KDAManager._verifying, KVManager.{_deferred, _admit_covers},
+_reached, _decode, _unkeyed, _admit_restores, _admit_snaps, _admit_taken,
+_preplan_taken, _reserved}, StatePages.held, KDAManager._verifying, KVManager.{_deferred, _admit_covers},
 RingKVManager._committed_frames, RollingKVManager.{_requests, _admit_taken, _wants, _reserved} and
 SizedValueStore._requests
-(purged by remove_request), ResidentPlanner.{_slot_of, _stale, _moved} (purged by
-release), StepRunner._prefix_counted (purged by StepRunner.remove_request),
+(purged by remove_request), KVManager._ended (purged by its remove_request), ResidentPlanner.{_slot_of, _stale, _moved}
+(purged by release), StepRunner._prefix_counted (purged by StepRunner.remove_request),
 SamplerCells._cells and SamplerResource._sampled_rids (purged by the
 sampler's remove_request), HostFields._fields (purged by the engine's
 remove_request), RopeManager.{_counters, _deferred} and LongRopeManager._long_rids (purged by their

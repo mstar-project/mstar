@@ -580,8 +580,8 @@ class ChunkingPolicy:
     speculation chain's rows, since a prompt they leave less than
     ``min_chunk_tokens`` still runs that many. The engine bounds such a step
     assuming each chain row is a one-token decode row
-    (``ChunkingManagement.max_step_tokens``) and trims a serving config's
-    ``prefill_token_buckets`` to that bound. A walk whose decode rows run more
+    (``ChunkingManagement.max_step_tokens``) and trims the walk's token
+    ladders to that bound. A walk whose decode rows run more
     (an MTP verify row's k+1) passes it, and its steps past a trimmed ladder's
     top run eagerly.
     """
@@ -729,9 +729,9 @@ class ModelInputsFromEngine:
     # capture failed. See ``NodeSubmodule.get_piecewise_cuda_graph_configs``.
     piecewise_runners: dict[str, "PiecewiseAcceleratorGraphRunner"] = field(default_factory=dict)
     # label -> the slot this step leased on that region (``lease_before_step``
-    # regions). A forward replays such a region exactly when its label is
-    # here: a bucket that fits is not enough, since ``can_lease`` may have
-    # refused the batch, and the step declared its own attention instead.
+    # regions). A forward runs such a region through its runner exactly when its
+    # label is here: a bucket that fits is not enough, since ``can_lease`` may
+    # have refused the batch, and the step declared its own attention instead.
     piecewise_leases: "Mapping[str, SlotLease]" = field(default_factory=dict)
 
     # This step's declaration, as ``declare_step`` returned it. A forward

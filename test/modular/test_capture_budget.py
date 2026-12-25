@@ -399,6 +399,26 @@ def test_every_bucket_is_sized_whatever_the_pools_size(measured, monkeypatch):
     assert kv._arena.num_free == free, "sizing must leave every page free"
 
 
+@pytest.mark.parametrize("fraction,floor", [(0.5, 4 * _GIB), (None, _GIB)], ids=["with a share", "no share"])
+def test_a_share_of_the_gpu_leaves_room_for_a_step_no_bucket_holds(fraction, floor, measured, monkeypatch):
+    """An encoder runs a large image with no graph, in more memory than any step boot captures. Where nothing says how
+    much of the GPU to leave, the graphs may take all of it, as before."""
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda device=None: 30 * _GIB)
+    cost = CaptureCost(_GIB, 7 * _GIB, 0, 1)
+    runner = _StubMeasuredRunner(torch.device("cuda", 0), {_DECODE: cost})
+    runner._num_slots = 1
+    region = SimpleNamespace(eager_peak=lambda: 4 * _GIB, size_captures=dict, size_lent_captures=lambda wanted: {})
+    engine = make_engine(
+        _device=torch.device("cuda", 0), _submodules={"LLM": _NO_PRECISION}, _gpu_memory_fraction=fraction,
+    )
+
+    plan = engine._plan_captures({"LLM": runner}, {"LLM": {"blocks": region}})
+
+    # of the 40 GiB a share of a half allows, 30 are held, so the graph's 7 no longer fit beside the step's 4
+    assert plan.floor == floor and plan.buckets["LLM"] == (set() if fraction else {_DECODE})
+
+
 def test_a_cpu_device_never_asks_the_driver(monkeypatch):
     """Asking the CUDA driver for memory fails an XPU or CPU worker at start. A
     CPU device skips the plan even on a host where CUDA exists."""

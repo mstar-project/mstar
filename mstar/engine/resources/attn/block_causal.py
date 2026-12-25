@@ -164,7 +164,7 @@ class FlashInferBlockCausalManager(FlashInferManager):
             page_size = self._wrapper_kv_kwargs["page_size"]
             kv_kwargs = {**self._wrapper_kv_kwargs, "max_num_pages": blocks * -(-longest // page_size)}
             wrapper = self._cg_plan_states[key] = PagedBlockCausalWrapper(
-                workspace_buffer=self._workspaces.get(label, lease.slot),
+                workspace_buffer=self._workspace,
                 batch_size=blocks,
                 max_total_tokens=lease.bucket.num_tokens,
                 accelerator_graph=True,
@@ -180,7 +180,7 @@ class FlashInferBlockCausalManager(FlashInferManager):
         wrapper = self._eager_plan_states.get(key)
         if wrapper is None:
             wrapper = self._eager_plan_states[key] = PagedBlockCausalWrapper(
-                workspace_buffer=self._workspaces.get(label, slot),
+                workspace_buffer=self._workspace,
                 **self._wrapper_block_kwargs,
                 **self._wrapper_kv_kwargs,
             )

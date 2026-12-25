@@ -679,10 +679,14 @@ def serving_resources(
 
     Every process that reads specs resolves them here, so the conductor validates
     requests against what the workers built, under the same keys.
-    ``validate_deployment`` takes the same steps, reporting every problem rather than
-    the first.
+    ``validate_deployment`` takes the same steps, but doesn't mark which prefix caches
+    stay shut, and reports every problem rather than the first.
     """
-    return built_resources(declared_resources(model, model_config, setup))
+    from mstar.engine.resources.kv.config import mark_pools_shut_over_ranks
+
+    specs = declared_resources(model, model_config, setup)
+    mark_pools_shut_over_ranks(specs, model_config.get("node_groups") or [], keyed_labels(model))
+    return built_resources(specs)
 
 
 class Model(ABC):

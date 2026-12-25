@@ -117,6 +117,10 @@ class RingKVManager(AttentionResource):
         return self.config.tokens_per_frame
 
     @property
+    def max_requests(self) -> int:
+        return self.config.num_sessions
+
+    @property
     def num_sessions(self) -> int:
         """How many requests can hold a session here at once."""
         return self.config.num_sessions

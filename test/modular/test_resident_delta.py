@@ -1358,9 +1358,11 @@ def _returns(kv, rid: str) -> bool:
     return runner.admit_request(rid, NODE, "decode") is None
 
 
-def _pool_rank(monkeypatch, rank: int, cfg: PagedKVConfig | None = None) -> tuple[KVManager, Engine]:
+def _pool_rank(
+    monkeypatch, rank: int, cfg: PagedKVConfig | None = None, growth_room: bool = True,
+) -> tuple[KVManager, Engine]:
     """Rank ``rank`` of two: a pool of 10 pages for requests, or of ``cfg``, under the `Engine` methods that journal
-    (rank 0) and replay (rank 1) its moves."""
+    (rank 0) and replay (rank 1) its moves. ``growth_room`` is `_pool`'s."""
     monkeypatch.setattr(manager_mod, "KVTransferManager", _StubTransfer)
     kv = KVManager(
         cfg=cfg or PagedKVConfig(num_layers=1, num_kv_heads=2, head_dim=8, max_seq_len=4096, max_num_pages=11,
@@ -1369,6 +1371,8 @@ def _pool_rank(monkeypatch, rank: int, cfg: PagedKVConfig | None = None) -> tupl
         device=torch.device("cpu"), dtype=torch.float32,
     )
     kv.local_loops = {"decode"}
+    if not growth_room:
+        kv._growth_room = lambda: 0
     engine = Engine.__new__(Engine)
     engine._resources, engine._resource_nodes = {"kv": kv}, {"kv": frozenset({NODE})}
     engine._submodules = {NODE: SimpleNamespace(resources={"kv": kv}, resident=None, submodule=SimpleNamespace(
@@ -1592,7 +1596,7 @@ def test_a_follower_replays_a_request_that_passed_the_head_into_rank_0s_counts(m
 def test_a_follower_replays_the_oldest_passers_return_through_rollback_and_preplan(monkeypatch):
     """Only rank 0 keeps pages for the queue. Both ranks must grant and undo the same decode pages."""
     monkeypatch.setattr(manager_mod, "_DEBUG_ASSERTS", True)
-    (leader, lead), (follower, follow) = _pool_rank(monkeypatch, 0), _pool_rank(monkeypatch, 1)
+    (leader, lead), (follower, follow) = (_pool_rank(monkeypatch, rank, growth_room=False) for rank in (0, 1))
     pools = leader, follower
 
     def check():
@@ -1820,7 +1824,7 @@ def test_a_follower_moves_a_request_with_nothing_newer_to_move_to_the_host_and_t
 def test_only_rank_0_moves_requests_for_the_ones_that_wait(monkeypatch):
     """A follower replays rank 0's waits, so it holds the same requests waiting with their allotments, but only rank 0
     chooses moves for them, and a follower's pass walks no refusals."""
-    (leader, lead), (follower, follow) = _pool_rank(monkeypatch, 0), _pool_rank(monkeypatch, 1)
+    (leader, lead), (follower, follow) = (_pool_rank(monkeypatch, rank, growth_room=False) for rank in (0, 1))
     _ingest((leader, follower), "r", 5, arrival=1)
     _ingest((leader, follower), "v", 5, arrival=3)
     assert _admits(leader, "r") and _admits(leader, "v")
@@ -2121,7 +2125,9 @@ def test_a_follower_replays_rank_0s_admit_of_the_request_it_moved_a_newer_one_fo
     rank 0's room as v's move lands and not yet the follower's, so a follower that admitted o itself never did. Under
     MSTAR_KV_DEBUG_ASSERTS the follower checked its allotments against free pages its commit hadn't given back yet."""
     monkeypatch.setattr(manager_mod, "_DEBUG_ASSERTS", asserts)
-    (leader, lead), (follower, follow) = (_pool_rank(monkeypatch, rank, _windowed()) for rank in (0, 1))
+    (leader, lead), (follower, follow) = (
+        _pool_rank(monkeypatch, rank, _windowed(), growth_room=False) for rank in (0, 1)
+    )
     for kv in (leader, follower):
         kv._cpu_pool = host._HostPool(64)
     _ingest((leader, follower), "w", 3, arrival=0)
@@ -2156,7 +2162,8 @@ def _reload_into_the_window(monkeypatch):
     """v moves itself to the host. Both ranks admit a step of w's prompt chunk and u's next token, and rank 0 commits
     it, which gives back the pages w's window no longer holds. Rank 0 then reloads v into them, while the follower's
     commit is still pending."""
-    (leader, lead), (follower, follow) = (_pool_rank(monkeypatch, rank, _windowed(7)) for rank in (0, 1))
+    ranks = [_pool_rank(monkeypatch, rank, _windowed(7), growth_room=False) for rank in (0, 1)]
+    (leader, lead), (follower, follow) = ranks
     for kv in (leader, follower):
         kv._cpu_pool = host._HostPool(64)
     _ingest((leader, follower), "w", 3, arrival=0)
@@ -2254,7 +2261,7 @@ def _v1_hosted_and_v2_dropped_for_o(monkeypatch, rebuildable: bool):
     both wait holding their pages. o, older, then asks for its 3 pages. The host has room only for v1 (3 reserved and
     1 free, too little for v2's 2 pages), so rank 0 moves v1 to the host and drops v2 for o, and v1's 3 pages alone
     cover o."""
-    (leader, lead), (follower, follow) = _pool_rank(monkeypatch, 0), _pool_rank(monkeypatch, 1)
+    (leader, lead), (follower, follow) = (_pool_rank(monkeypatch, rank, growth_room=False) for rank in (0, 1))
     for kv in (leader, follower):
         kv._cpu_pool = host._HostPool(4)
     _ingest((leader, follower), "f", 5, arrival=0)
@@ -2329,7 +2336,7 @@ def test_an_unreserve_cancels_no_reservation_that_grew_an_allotment(monkeypatch)
     """o waits holding its allotment for a page, and once v is removed rank 0 grows o's allotment by the page. A second
     pool on the node then holds o back in the same sweep, which takes the page back on rank 0 and leaves o waiting for
     it. Cancelling the two moves left the follower holding the grown allotment."""
-    (leader, lead), (follower, follow) = _pool_rank(monkeypatch, 0), _pool_rank(monkeypatch, 1)
+    (leader, lead), (follower, follow) = (_pool_rank(monkeypatch, rank, growth_room=False) for rank in (0, 1))
     _ingest((leader, follower), "o", 5, arrival=1)
     _ingest((leader, follower), "v", 5, arrival=2)
     assert _admits(leader, "o") and _admits(leader, "v")

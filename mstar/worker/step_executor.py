@@ -640,9 +640,10 @@ class StepExecutor:
     ) -> Future:
         """Submit a step to the GPU thread with a fresh launch event.
 
-        The engine sets the event at launch. A step that ends without one (a
-        refused admit, a raise, an executor that never ran it) sets it on
-        completion, so the admit fence and the submitter's wait always lift.
+        The engine sets the event at launch, and the batch's ``commit_done`` once
+        it has committed. A step that ends without them (a refused admit, a raise,
+        an executor that never ran it) sets both on completion, so the admit fence
+        and the submitter's wait always lift.
         """
         batch.chunk_loop_walks = self._layout.chunk_loops.walks_by_node.get(batch.node_name, frozenset())
         event = node_batch.launch_started_event = threading.Event()
@@ -650,7 +651,12 @@ class StepExecutor:
             future = self._gpu_pool.submit(self._body, batch, node_batch, plan_future)
         else:
             future = self._gpu_pool.submit(self._execute_on_lane, lane, batch, node_batch, plan_future)
-        future.add_done_callback(lambda _f: event.set())
+
+        def lift(_future: Future) -> None:
+            event.set()
+            node_batch.commit_done.set()
+
+        future.add_done_callback(lift)
         return future
 
     def submit(
@@ -982,6 +988,8 @@ class StepExecutor:
             )
         for rid in step.completed_rids:
             self.request_state.flush_publish_info(rid, batch_N.partition)
+        if step.stopped_rids or batch_N.node_batch.partition_done_rids:
+            engine.stop_growing(batch_N.node_name, {*step.stopped_rids, *batch_N.node_batch.partition_done_rids})
         # Those sends were the last readers of this step's host copies.
         self.tensor_manager.drop_host_copies()
         _pp_stage("tail")

@@ -1,17 +1,16 @@
 model: "qwen3_omni"
 max_seq_len: 32768
-# The KV pools default to 2,048 pages. The Thinker's is 24 GiB at 12 MiB a page,
-# and every node's weights on one 80 GB GPU leave about 12 GiB. At 176 Thinker
-# pages about 2.5 GiB is left, less than the largest eager step (Code2Wav's,
-# 3.3 GiB) needs, so every node runs eager. One request can use at most about
-# 22K tokens of prompt and output, the whole pool, which all requests share: a
-# request that can't fit gets a 400, and one with no output limit has its output
-# cut to fit.
+# Both KV pools take what boot leaves of gpu_memory_fraction, for the same number of requests of max_seq_len tokens each:
+# 11 requests on an H200, where every graph is captured. On an 80 GB GPU the weights leave room for one, and every node
+# runs eager. The rest of the GPU is for what boot can't measure, mostly images.
+gpu_memory_fraction: 0.9
 resources:
   thinker_kv:
-    max_num_pages: 176
+    max_num_pages: auto
+    max_seq_len: 32768
   talker_kv:
-    max_num_pages: 256
+    max_num_pages: auto
+    max_seq_len: 32768
 node_groups:
   - node_names: [audio_encoder, vision_encoder, Code2Wav]
     ranks: [0]

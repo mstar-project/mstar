@@ -104,7 +104,7 @@ from mstar.profile.worker import ExecTimings
 from mstar.utils import knobs
 from mstar.utils.client_errors import client_error_text
 from mstar.utils.device import DeviceCapability
-from mstar.utils.ipc_format import MoveKind, OffloadDelta, ScheduleTPNode
+from mstar.utils.ipc_format import BootMemory, MoveKind, OffloadDelta, ScheduleTPNode
 from mstar.utils.profiler import (
     PhaseLaps,
     mark,
@@ -387,7 +387,7 @@ def share_slot_rotations(submodules: Iterable[SubmoduleManagement]) -> None:
     """Give nodes that share a resource one slot rotation.
 
     Resources key buffers by slot (`KVManager._static_plan_state`, FlashInfer's
-    workspaces), and pre-plan writes the next step's slot while the current
+    wrappers), and pre-plan writes the next step's slot while the current
     step's graph reads its own. Two nodes rotating apart can land on one slot,
     and the pre-plan then overwrites what the running graph is reading.
     """
@@ -719,6 +719,7 @@ class Engine:
         device_capability: DeviceCapability | None = None,
         side_stream_nodes: Collection[str] = (),
         state_setup: StateSetup | None = None,
+        max_concurrent_requests: int | None = None,
     ):
         assert gpu_memory_fraction is None or 0 < gpu_memory_fraction <= 1, (
             f"gpu_memory_fraction is a fraction of the device, got {gpu_memory_fraction}"
@@ -734,6 +735,10 @@ class Engine:
         # the share of the device this worker's allocations may hold once
         # capture is done, None for whatever is free
         self._gpu_memory_fraction = gpu_memory_fraction
+        # the most requests the conductor runs at once, None for no limit
+        self._max_concurrent_requests = max_concurrent_requests
+        # bytes the largest step takes, None until boot has measured it, and for good without ``gpu_memory_fraction``
+        self._largest_step: int | None = None
         # node -> `chunk_alignment`, filled on first ask
         self._chunk_alignment: dict[str, int] = {}
         self._resources: dict[str, Resource] = {}
@@ -1350,7 +1355,10 @@ class Engine:
                 head_shards=submodule_mgmt.head_shards,
                 capture_stream=capture_stream,
                 token_ladders=submodule_mgmt.token_ladders,
-                step_tokens=functools.partial(self._chunking.max_step_tokens, node_name),
+                step_tokens=functools.partial(
+                    self._chunking.max_step_tokens, node_name, align=self.chunk_alignment(node_name),
+                ),
+                max_requests=self._max_requests(submodule_mgmt.resources),
             )
             self._build_resident_planner(node_name, runner)
             piecewise[node_name] = self._build_piecewise_runners(
@@ -1373,6 +1381,9 @@ class Engine:
         # every bucket sized before any is captured, so one plan weighs them all
         # against the largest eager step on the device
         plan = self._plan_captures(ag_runners, piecewise)
+        if plan is not None and plan.sized and self._gpu_memory_fraction is not None:
+            self._largest_step = plan.floor
+        self._grow_pools(plan)
         for resource in self._resources.values():
             resource.seal_capture_buffers()
 
@@ -1457,6 +1468,11 @@ class Engine:
                 f"none of at load ({kept}), and it has {room / 2**20:.0f} MiB left after load; lower one of them "
                 "under the deployment's resources:, as a sized Value's max_bytes")
 
+    def _max_requests(self, resources: Mapping[str, Resource]) -> int | None:
+        """The most requests a node on ``resources`` can run at once, None for no limit."""
+        limits = [self._max_concurrent_requests, *(resource.max_requests for resource in resources.values())]
+        return min((limit for limit in limits if limit is not None), default=None)
+
     def _plan_captures(
         self, ag_runners: dict[str, AcceleratorGraphRunner],
         piecewise: dict[str, dict[str, PiecewiseAcceleratorGraphRunner]],
@@ -1469,6 +1485,8 @@ class Engine:
         """
         if self._device is None or self._device.type != "cuda":
             return None
+        largest_pass = self._largest_pass(piecewise)
+
         def planned(size: Callable[[Any], dict]) -> tuple[dict[str, dict], int, CapturePlan]:
             """A plan over what ``size`` says each runner's buckets cost."""
             pools: dict[str, dict] = {}
@@ -1497,7 +1515,7 @@ class Engine:
                 reusable = max(capped - free, 0)
                 free = min(free, capped)
             free = max(free - sum(resource.deferred_bytes for resource in self._resources.values()), 0)
-            return pools, free, plan_captures(pools, free, reusable)
+            return pools, free, plan_captures(pools, free, reusable, floor=largest_pass)
 
         pools, free, plan = planned(lambda runner: runner.size_captures())
         # a walk's smaller buckets were sized by its largest, which is enough
@@ -1514,8 +1532,9 @@ class Engine:
         )
         if free < plan.floor:
             logger.warning(
-                "CapturePlan[%s]: no room for graphs beside the largest eager step "
-                "(gpu_memory_fraction %s)", self._device, self._gpu_memory_fraction,
+                "CapturePlan[%s]: no room for graphs beside the largest eager step (gpu_memory_fraction %s), so every "
+                "step runs eagerly; a lower max_concurrent_requests or max_num_pages makes room",
+                self._device, self._gpu_memory_fraction,
             )
         for pool, costs in pools.items():
             if costs:
@@ -1528,6 +1547,54 @@ class Engine:
                     plan.predicted[pool] / 2**20, plan.outside[pool] / 2**20,
                 )
         return plan
+
+    def _largest_pass(self, piecewise: dict[str, dict[str, PiecewiseAcceleratorGraphRunner]]) -> int:
+        """Bytes the largest step takes of those a region runs with no graph, as an encoder does on a large image.
+        0 without ``gpu_memory_fraction``, where the graphs may take everything that is free."""
+        if self._gpu_memory_fraction is None:
+            return 0
+        largest = 0
+        for node_name, runners in piecewise.items():
+            with fp32_precision_scope(self._submodules[node_name].fp32_precision):
+                largest = max([largest, *(runner.eager_peak() for runner in runners.values())])
+        return largest
+
+    def _grow_pools(self, plan: CapturePlan | None) -> None:
+        """Give the resources sized at boot what ``plan`` leaves beside the graphs and the largest eager step. Each
+        takes the same number of full-length sequences, since a request holds one in every pool it uses."""
+        need = {key: size for key, resource in self._resources.items() if (size := resource.sequence_bytes)}
+        if not need:
+            return
+        sized = plan.sized if plan is not None else ()
+        for key in need:
+            nodes = sorted(self._resource_nodes[key])
+            if not any(node in sized or f"{node} piecewise" in sized for node in nodes):
+                raise RuntimeError(
+                    f"resources.{key}: max_num_pages: auto leaves room for the largest step, and boot measured no step "
+                    f"of {nodes}. It measures only steps it can capture, on CUDA or ROCm. Give the pool a page count"
+                )
+        for resource in self._resources.values():
+            resource.grow(plan.room / sum(need.values()))
+        torch.cuda.empty_cache()
+
+    def boot_memory(self) -> BootMemory | None:
+        """What boot left on the GPU. None where it didn't measure the largest step."""
+        if self._largest_step is None:
+            return None
+        torch.cuda.empty_cache()
+        free, _ = torch.cuda.mem_get_info(self._device)
+        runners = (submodule_mgmt.capture_runner for submodule_mgmt in self._submodules.values())
+        return BootMemory(
+            free=free,
+            held=self._largest_step + sum(resource.deferred_bytes for resource in self._resources.values()),
+            token=max((runner.token_bytes() for runner in runners if runner is not None), default=0),
+        )
+
+    def grown_pools(self) -> dict[str, int]:
+        """The page count of each pool that sized itself at boot, by resource key."""
+        return {
+            kv.key: kv.cache.config.max_num_pages for kv in self.paged_kv_caches() if kv.cache.config.grows_at_boot
+        }
 
     @contextmanager
     def _capture_into(self, plan: CapturePlan | None, pool: str) -> Iterator[set | None]:
@@ -1686,10 +1753,11 @@ class Engine:
                     "KV %s: prefix cache on with cpu_offload_pages 0: a decode "
                     "step that finds nothing to evict holds its requests until "
                     "they time out. Set max_concurrent_requests to the pool's "
-                    "pages over the pages one request needs. cpu_offload_pages "
-                    "gives the worker a victim, but one that shares most of its "
-                    "prompt frees little",
+                    "pages over the pages one request needs%s",
                     key,
+                    # above one rank it would shut the cache
+                    ". cpu_offload_pages gives the worker a victim, but one that shares most of its prompt frees little"
+                    if instance_size(specs_by_key[key], instance) == 1 else "",
                 )
         # the nodes of a keyed walk that don't use the label's cache, such as an image
         # encoder. The KV computed from their output is cached under their input's digest.
@@ -1714,7 +1782,7 @@ class Engine:
             size = instance_size(spec, instance)
             nodes = ", ".join(sorted(spec.nodes))
             if not spec.keeps_prefix_cache(size, checkpoint_named=True):
-                logger.info("KV %s: prefix cache off at world size %d (prefix_cache_tp opts in)", key, size)
+                logger.info("KV %s: prefix cache off at world size %d: %s", key, size, spec.config.shut_over_ranks)
             elif not spec.keeps_prefix_cache(size, checkpoint_named):
                 logger.info(
                     "KV %s: prefix cache off: %s names no checkpoint, so "
@@ -2051,6 +2119,10 @@ class Engine:
 
     def prefix_cache_open(self, node_name: str) -> bool:
         return bool(self._runner.prefix_chain_keys(node_name))
+
+    def frees_at_commit(self, node_name: str) -> bool:
+        """Whether a resource of the node frees pages at a commit (`Resource.frees_at_commit`)."""
+        return any(resource.frees_at_commit for resource in self._submodules[node_name].resources.values())
 
     def adopt_cached_prefix(self, head: ScheduleTPNode, caught_up: bool) -> bool:
         """On a TP follower, take rank 0's leases before building the step. False until this rank holds them all."""
@@ -2574,7 +2646,8 @@ class Engine:
         ``declare_step`` has to know which resources are already spoken for so
         it doesn't declare them a second time. The lease is settled from the
         same batch size and token count the region will resolve at replay, so
-        the two agree by construction.
+        the two agree by construction. A forward that cuts the step and calls
+        the region once per part has each call resolve its own bucket.
 
         Nothing to take when the whole forward replays: the region is baked
         inside that graph and runs no Python, so the outer step owns its work.
@@ -3017,6 +3090,10 @@ class Engine:
             info = batch.per_request_info.get(rid)
             if info is not None and per_key:
                 info.update_publish_info(per_key)
+
+    def stop_growing(self, node_name: str, request_ids: Collection[int]) -> None:
+        """`Resource.stop_growing` for requests whose reply on ``node_name`` ended."""
+        self._runner.stop_growing(request_ids, node_name)
 
     def finalize_stopped_requests(
         self,

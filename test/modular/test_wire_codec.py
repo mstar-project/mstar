@@ -190,8 +190,8 @@ def test_rank_0s_leases_and_page_trails_round_trip_typed():
     body = ScheduleTPNode(
         "llm", "decode", ["r"],
         prefix_hits={
-            "r": {"kv": Lease(48, [[4, 5, 6], [7]], starts=[8], lent=[4, 7]), "state": CachedSnapshot(7, 128, 192)},
-            # a hit no snapshot fits under
+            "r": {"kv": Lease(48, [[4, 5, 6], [7]], starts=[8], lent=[4, 7]), "state": CachedSnapshot([7], 128, 192)},
+            # a hit no saved state fits under
             "s": {"kv": Lease(16, [[8]], lent=[]), "state": CachedSnapshot(None, 0, 64)},
         },
         page_trails={"kv": (3, 17, 2, 0, 1)},

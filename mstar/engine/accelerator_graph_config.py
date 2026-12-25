@@ -308,14 +308,31 @@ def check_token_ladder(where: str, ladder: Any) -> None:
         )
 
 
-def _trim(ladder: list[int], tokens: int | None, at_least: int = 0) -> list[int]:
-    """``ladder`` up to its first rung that holds ``tokens`` and ``at_least``."""
+def trim_ladder(ladder: list[int], most: int | None, at_least: int = 0) -> list[int]:
+    """``ladder`` up to its first rung that holds ``most`` and ``at_least``, all of it where ``most`` is None."""
     rungs = sorted(ladder)
-    if tokens is None:
+    if most is None:
         return rungs
-    bound = max(tokens, at_least)
+    bound = max(most, at_least)
     held = next((i for i, n in enumerate(rungs) if n >= bound), len(rungs) - 1)
     return rungs[:held + 1]
+
+
+def apply_batch_ladders(
+    node: str, configs: list[AcceleratorGraphConfig], max_requests: int | None,
+    batch_sizes: Callable[[AcceleratorGraphConfig], list[int]],
+) -> None:
+    """End each capture's ``batch_sizes`` at the first that holds ``max_requests``, the most requests ``node`` can run
+    at once: a step has a row per request, so none would replay at a larger size. None keeps them all."""
+    for config in configs:
+        sizes = batch_sizes(config)
+        kept = trim_ladder(sizes, max_requests)
+        if dropped := sorted(set(sizes) - set(kept)):
+            config.capture_batch_sizes = kept
+            logger.info(
+                "%s/%s: drops batch sizes %s, past the first that holds the %d requests it runs at most",
+                node, config.capture_graph_walk, dropped, max_requests,
+            )
 
 
 def apply_token_ladders(
@@ -328,13 +345,13 @@ def apply_token_ladders(
     checked) as the ``capture_token_lengths`` of the node's packed captures of
     that walk.
 
-    A ladder runs to the first rung that holds the most tokens the scheduler
-    gives a step its capture replays (``step_tokens`` of each replay walk and
-    the capture's widest batch, of the ``batch_sizes`` the runner captures it
-    at: its token budget, or a little past it beside
-    decode rows; none where any walk's steps have no bound): a rung beyond
-    would never replay. A larger batch size's ladder also runs at least as far
-    as a smaller one's, which share its static buffers.
+    Every ladder, the model's own included, runs to the first rung that holds
+    the most tokens the scheduler gives a step its capture replays
+    (``step_tokens`` of each replay walk and the capture's widest batch, of the
+    ``batch_sizes`` the runner captures it at: its token budget, or a little
+    past it beside decode rows; none where any walk's steps have no bound): a
+    rung beyond would never replay. A larger batch size's ladder also runs at
+    least as far as a smaller one's, which share its static buffers.
 
     A walk whose steps only replay another walk's capture is refused, naming
     that walk, as is one the node captures by batch size alone. A walk the
@@ -363,20 +380,22 @@ def apply_token_ladders(
             )
             continue
         for config in targets:
-            rows = max(batch_sizes(config))
-            bounds = [step_tokens(w, rows) for w in config.replay_graph_walks]
-            bound = None if None in bounds else max(bounds)
-            trimmed, top, dropped = {}, 0, []
-            for k, rungs in sorted(ladders_by_batch_size(ladder).items()):
-                trimmed[k] = _trim(rungs, bound, top)
-                top = trimmed[k][-1]
-                dropped += sorted(set(rungs) - set(trimmed[k]))
-            if dropped:
-                logger.info(
-                    "%s/%s: drops prefill_token_buckets %s, past the first that holds the "
-                    "%d tokens its steps run at most", node, walk, dropped, bound,
-                )
-            config.capture_token_lengths = trimmed
+            config.capture_token_lengths = ladders_by_batch_size(ladder)
+    for config in packed:
+        rows = max(batch_sizes(config), default=0)
+        bounds = [step_tokens(w, rows) for w in config.replay_graph_walks]
+        bound = None if None in bounds else max(bounds)
+        trimmed, top, dropped = {}, 0, []
+        for k, rungs in sorted(config.capture_token_lengths.items()):
+            trimmed[k] = trim_ladder(rungs, bound, top)
+            top = max(trimmed[k], default=top)
+            dropped += sorted(set(rungs) - set(trimmed[k]))
+        if dropped:
+            logger.info(
+                "%s/%s: drops token buckets %s, past the first that holds the %d tokens its steps "
+                "run at most", node, config.capture_graph_walk, dropped, bound,
+            )
+        config.capture_token_lengths = trimmed
 
 
 def _overrides(cls: type, hook: str) -> bool:
@@ -511,12 +530,12 @@ class PiecewiseAcceleratorGraphConfig(ABC):
     # not express, such as how many attention segments a replay's plan holds.
     # A batch it rejects gets no lease, so its forward runs the region eagerly
     # (`ModelInputsFromEngine.piecewise_leases` is what tells it so).
-    # None: every batch that fits a bucket.
+    # None: every batch that fits a bucket, or with ``eager_fallback`` every batch.
     can_lease: Callable[[list[NodeInputs]], bool] | None = None
-    # The region replays a whole step as ONE row, however many requests the
-    # step carries (a vision tower packing every request's images as segments
-    # of one ragged batch), so the runner leases, checks and replays it at batch
-    # size 1, under the step's first request. Only for a packed
+    # The region replays a whole step, or each part a forward cuts it into, as ONE
+    # row, however many requests it carries (a vision tower packing every request's
+    # images as segments of one ragged batch), so the runner leases, checks and
+    # replays it at batch size 1, under the step's first request. Only for a packed
     # `lease_before_step` region captured at batch size 1 alone.
     one_row_per_step: bool = False
     # static kwargs threaded into capture_fn (e.g. cond_tokens, is_causal)
@@ -525,7 +544,8 @@ class PiecewiseAcceleratorGraphConfig(ABC):
     capture_batch_sizes: list[int] | None = None
     # A shape with no captured graph runs the region eagerly through ``run``, its
     # step declared, planned and committed over the real rows, rather than raising;
-    # the caller then has one path for both. Off: the caller checks ``can_run``.
+    # the caller then has one path for both. A `lease_before_step` region takes its
+    # slot for such a shape too. Off: the caller checks ``can_run``.
     eager_fallback: bool = False
     # Whether to torch.compile capture_fn before capture. Default off; the
     # block loop already benefits from graph capture alone.
@@ -582,6 +602,11 @@ class PiecewiseAcceleratorGraphConfig(ABC):
         """Per-request lengths to declare at replay, padded to ``shape.bs``."""
         ...
 
+    def largest_eager_shape(self) -> PiecewiseCaptureShape | None:
+        """The largest shape the region runs with no graph, None where it declares none. Boot runs it once, to
+        leave memory for it."""
+        return None
+
 
 @dataclass(kw_only=True)
 class PiecewiseBatchedConfig(PiecewiseAcceleratorGraphConfig):
@@ -631,6 +656,9 @@ class PiecewisePackedConfig(PiecewiseAcceleratorGraphConfig):
     attn_key: str | None = None
     # The same for a node on the state contract: the declared array, whose reads the region runs.
     array: str | None = None
+    # The most tokens an ``eager_fallback`` region runs with no graph
+    # (`largest_eager_shape`).
+    max_eager_tokens: int | None = None
 
     def __post_init__(self):
         super().__post_init__()
@@ -678,3 +706,7 @@ class PiecewisePackedConfig(PiecewiseAcceleratorGraphConfig):
         # zero-length padding rows keep the planned qo_indptr summing to the
         # real token count, so attention skips the padded tail
         return list(seq_lens) + [0] * (shape.bs - real_bs)
+
+    def largest_eager_shape(self) -> PiecewiseCaptureShape | None:
+        n = self.max_eager_tokens
+        return None if n is None else PiecewiseCaptureShape(bs=1, seq_lens=[n], total_tokens=n)

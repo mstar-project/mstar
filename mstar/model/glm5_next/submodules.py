@@ -14,7 +14,6 @@ from torch import nn
 from mstar.communication.tensors import NameToTensorList
 from mstar.conductor.request_info import CurrentForwardPassInfo
 from mstar.engine.accelerator_graph_config import (
-    DEFAULT_CAPTURE_BATCH_SIZES,
     AcceleratorGraphConfig,
     BatchedAcceleratorGraphConfig,
     PackedAcceleratorGraphConfig,
@@ -224,11 +223,6 @@ class Glm5NextLLMSubmodule(ARNodeSubmodule):
                 "(set moe_quant_kernel=auto for the capturable fused kernel)"
             )
             return []
-        max_slots = self._kda_slots
-        batch_sizes = [
-            b for b in DEFAULT_CAPTURE_BATCH_SIZES
-            if max_slots is None or b <= max_slots
-        ]
         # compile=False: a Triton crash in Inductor's compile subprocess would fail every
         # capture, and serve eager silently
         configs: list[AcceleratorGraphConfig] = [
@@ -239,15 +233,11 @@ class Glm5NextLLMSubmodule(ARNodeSubmodule):
                     input_ids=None if self.mtp_k else torch.zeros(1, dtype=torch.long, device=device),
                     input_seq_len=self.mtp_block,
                 ),
-                capture_batch_sizes=batch_sizes,
                 compile=False,
             ),
         ]
         if self.config.prefill_graphs:
-            prefill_batch_sizes = [
-                b for b in (self.config.prefill_capture_batch_sizes or PREFILL_CAPTURE_BATCH_SIZES)
-                if max_slots is None or b <= max_slots
-            ]
+            prefill_batch_sizes = self.config.prefill_capture_batch_sizes or PREFILL_CAPTURE_BATCH_SIZES
             # One graph per (rows, token bucket); a batch past every token bucket
             # runs eager rather than being split.
             configs.append(PackedAcceleratorGraphConfig(

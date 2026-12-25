@@ -64,6 +64,7 @@ from mstar.engine.accelerator_graph_config import (
     BatchedAcceleratorGraphConfig,
     PackedAcceleratorGraphConfig,
     decode_rows_then_prompt,
+    trim_ladder,
 )
 from mstar.engine.state import (
     ArrayStep,
@@ -94,6 +95,7 @@ from mstar.model.submodule_base import (
     ARNodeInputs,
     ARNodeSubmodule,
     BatchedModelOutput,
+    ChunkingPolicy,
     DeviceLoopback,
     InputSeqLenInfo,
     ModelInputsFromEngine,
@@ -140,13 +142,20 @@ class SampledTokenDecoder(TokenStepNode, ARNodeSubmodule):
     PREFILL_TOKEN_BUCKETS = [32, 64, 128, 256, 512, 1024, 2048, 4096, 8192]
     PREFILL_CAPTURE_BATCH_SIZES = [1, 2, 4, 8, 16]
     # A mixed step carries the decode batch beside its prompt rows, so its
-    # captures run to the decode batch: one capped below it splits the batch.
-    MIXED_CAPTURE_BATCH_SIZES = [4, 16, 64, 128]
+    # captures end at the first size that holds the largest decode batch and a
+    # prompt: with a smaller one, a prompt waits until fewer requests decode.
+    MIXED_CAPTURE_BATCH_SIZES = [4, 16, 64, 128, 192, 256, 384, 512]
     # The largest is also the scheduler's cap on rows per decode step, and a
-    # step pads to the next bucket. MSTAR_DECODE_BUCKETS narrows the ladder.
+    # step pads to the next bucket. 512 is as many requests as the Rust frontend
+    # lets in by default. MSTAR_DECODE_BUCKETS replaces the ladder.
     DECODE_CAPTURE_BATCH_SIZES = [
-        int(x) for x in os.environ.get("MSTAR_DECODE_BUCKETS", "1,2,4,8,16,32,48,64,96,128").split(",")
+        int(x) for x in os.environ.get(
+            "MSTAR_DECODE_BUCKETS", "1,2,4,8,16,32,48,64,96,128,160,192,256,384,512",
+        ).split(",")
     ]
+    # The ladder's end on a node that verifies drafts, whose rows run `k + 1` tokens each. With three drafts, 128
+    # rows already fill the GPU, and the graphs of a larger step would hold the logits of every drafted token.
+    MAX_VERIFY_ROWS = 128
     # Text plus media tokens of a whole multimodal prompt, on every media walk
     # (vision, audio or both). Capped well below a long prompt because static
     # buffers are sized by the largest bucket; past it the step runs eagerly.
@@ -158,7 +167,7 @@ class SampledTokenDecoder(TokenStepNode, ARNodeSubmodule):
     # Requests per media-walk step, of any medium: the largest caps every
     # media walk, captured or not (`max_batch_size`), so a packed step stays
     # near the top bucket (4 fit ~1000 tokens a request: a ~1000 px square
-    # image plus text). Chunked prefill replaces this cap.
+    # image plus text).
     PREFILL_MEDIA_CAPTURE_BATCH_SIZES = [1, 2, 4]
     # A mixed step's token ladder; None runs it on PREFILL_TOKEN_BUCKETS
     MIXED_TOKEN_BUCKETS: list[int] | None = None
@@ -166,6 +175,13 @@ class SampledTokenDecoder(TokenStepNode, ARNodeSubmodule):
     # (a model listing its media walks in its combined walk): its capture then
     # holds the media buffer and its mask, so a replay splices them in.
     MIXED_MEDIA: bool = False
+
+    # The tokens a prompt or mixed step runs at most, on a model that chunks its
+    # prompts (`prompt_chunks`), and a prefill capture bucket, since a step over
+    # it pads to the next bucket up. 2048 measured best on Qwen3.5 0.8B-9B: 1024
+    # costs 3-10% throughput in steps and speculation, 4096 gives back most of
+    # the short-prompt TTFT gain and doubles decode ITL p99 at c48
+    MAX_BATCH_TOKENS = 2048
 
     # False: only decode is captured, and every prefill (text, media, mixed)
     # runs eagerly, for a model whose prefill captures are unmeasured
@@ -223,6 +239,16 @@ class SampledTokenDecoder(TokenStepNode, ARNodeSubmodule):
             self.token_stop = replace(self.token_stop, runtime_check=False, verify_walk=self.DECODE_WALK)
         elif asynchronous:
             raise ValueError(f"{type(self).__name__}: asynchronous verify needs a drafter")
+
+    @classmethod
+    def prompt_chunks(cls, encoders: Sequence[MediaEncoder] = ()) -> tuple[ChunkingPolicy, ...]:
+        """A model's `get_chunking_policies` for this node: a prompt, with the media of ``encoders`` or without, runs in
+        chunks of at most ``MAX_BATCH_TOKENS`` tokens, the decode rows beside a chunk included."""
+        prompts = (cls.PREFILL_WALK, *media_walk_names(encoders))
+        return (
+            ChunkingPolicy(walks=prompts, chunkable=True, max_batch_tokens=cls.MAX_BATCH_TOKENS),
+            ChunkingPolicy(walks=(MIXED,), max_batch_tokens=cls.MAX_BATCH_TOKENS),
+        )
 
     @functools.cached_property
     def device_loopback(self) -> DeviceLoopback | None:
@@ -355,11 +381,12 @@ class SampledTokenDecoder(TokenStepNode, ARNodeSubmodule):
                 },
             )
 
+        decode_sizes = trim_ladder(self.DECODE_CAPTURE_BATCH_SIZES, self.MAX_VERIFY_ROWS if self._drafts else None)
         configs: list[AcceleratorGraphConfig] = [
             BatchedAcceleratorGraphConfig(
                 capture_graph_walk=self.DECODE_WALK,
                 single_request_inputs=self._decode_capture_row(device),
-                capture_batch_sizes=self.DECODE_CAPTURE_BATCH_SIZES,
+                capture_batch_sizes=decode_sizes,
                 compile_mode=self.capture_compile_mode(self.DECODE_WALK),
             ),
         ]
@@ -377,7 +404,7 @@ class SampledTokenDecoder(TokenStepNode, ARNodeSubmodule):
                     self.PREFILL_TOKEN_BUCKETS if self.MIXED_TOKEN_BUCKETS is None else self.MIXED_TOKEN_BUCKETS
                 ),
                 make_node_input=media if self._mixes_media else ids,
-                capture_batch_sizes=self.MIXED_CAPTURE_BATCH_SIZES,
+                capture_batch_sizes=trim_ladder(self.MIXED_CAPTURE_BATCH_SIZES, decode_sizes[-1] + 1),
                 compile_mode=self.capture_compile_mode(MIXED),
                 # the layout the resources split; a replay's padding rows stay empty
                 token_layout=decode_rows_then_prompt,

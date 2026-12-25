@@ -2,6 +2,7 @@
 
 import logging
 from collections.abc import Mapping
+from functools import partial
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -357,37 +358,40 @@ class FlashInferManager(PlacedAttention):
             return wrapper
 
         bucket = lease.bucket
-        workspace = self._workspaces.get(label, lease.slot)
-        kv_kwargs = {
-            **self._wrapper_kv_kwargs,
-            "max_num_pages": captured_page_capacity(num_rows, bucket.num_tokens, self._kv_config, self._group),
-        }
+        workspace = self._workspace
+        capacity = partial(captured_page_capacity, num_rows, bucket.num_tokens, self._kv_config, self._group)
+        kv_kwargs = {**self._wrapper_kv_kwargs, "max_num_pages": capacity()}
+        page_list = partial(workspace.page_list, rows=num_rows, capacity=capacity)
         split = self._splits.get(bucket.graph_walk)
         if self._placement is not None:
             # the mixed wrapper is not used: the context wrapper takes rows of any length
             wrapper = self._context_parallel_wrapper(
-                label, lease.slot, one_token_rows(bucket.bs, bucket.num_tokens, force_prefill),
-                dict(batch_size=num_rows, accelerator_graph=True, **kv_kwargs), bucket.num_tokens,
+                one_token_rows(bucket.bs, bucket.num_tokens, force_prefill),
+                dict(
+                    batch_size=num_rows, accelerator_graph=True, page_list=page_list((label, lease.slot)), **kv_kwargs,
+                ),
+                bucket.num_tokens,
             )
         elif split is not None:
-            # its own workspaces: both wrappers are planned for the one step
-            decode_workspace = self._workspaces.get(f"{label}.split_decode", lease.slot)
             wrapper = FlashInferMixedWrapper(
-                decode_workspace=decode_workspace,
-                prefill_workspace=self._workspaces.get(f"{label}.split_prefill", lease.slot),
+                workspace_buffer=workspace,
                 batch_size=num_rows,
                 max_total_tokens=bucket.num_tokens,
                 max_prefill_rows=split.max_prefill_rows(
                     self._max_rows_in_combined, num_rows,
                 ),
                 use_tensor_cores=self._decode_tensor_cores,
-                decode_wrapper=self._fmha_wrapper(decode_workspace, num_rows),
+                decode_wrapper=self._fmha_wrapper(workspace, num_rows),
+                page_lists=(
+                    page_list((label, lease.slot, "decode")), page_list((label, lease.slot), rows=num_rows + 2),
+                ),
                 **kv_kwargs,
             )
         elif one_token_rows(bucket.bs, bucket.num_tokens, force_prefill):
             wrapper = self._fmha_wrapper(workspace, num_rows) or FlashInferDecodeWrapper(
                 workspace_buffer=workspace,
                 batch_size=num_rows,
+                page_list=page_list((label, lease.slot)),
                 accelerator_graph=True,
                 use_tensor_cores=self._decode_tensor_cores,
                 **kv_kwargs,
@@ -397,6 +401,7 @@ class FlashInferManager(PlacedAttention):
                 workspace_buffer=workspace,
                 batch_size=num_rows,
                 max_total_tokens=bucket.num_tokens,
+                page_list=page_list((label, lease.slot)),
                 accelerator_graph=True,
                 **kv_kwargs,
             )
@@ -424,15 +429,13 @@ class FlashInferManager(PlacedAttention):
 
     def _ring_wrapper(self, label: str, slot: int):
         """The eager ``RingAttentionWrapper`` a split step of ``label`` plans on ``slot`` under the
-        sequence shard's ``exchange: ring``: one context wrapper per partner, over the label's
-        workspace (they run one after another on one stream). FlashInfer is the one backend that takes both split
-        steps and a placed pool, which a ring needs."""
+        sequence shard's ``exchange: ring``: one context wrapper per partner. FlashInfer is the one backend that
+        takes both split steps and a placed pool, which a ring needs."""
         key = EagerSlotKey(label=label, slot=slot, ring=True)
         wrapper = self._eager_plan_states.get(key)
         if wrapper is None:
-            workspace = self._workspaces.get(label, slot)
             paged = [
-                self.paged_kernel(workspace, False, dict(self._wrapper_kv_kwargs), None)
+                self.paged_kernel(self._workspace, False, dict(self._wrapper_kv_kwargs), None)
                 for _ in range(self._placement.size)
             ]
             wrapper = self._eager_plan_states[key] = RingAttentionWrapper(
@@ -443,17 +446,12 @@ class FlashInferManager(PlacedAttention):
     def _eager_wrapper(
         self, label: str, is_decode: bool, slot: int
     ) -> AttentionWrapper:
-        """The persistent eager wrapper for one (label, kind, slot).
-
-        Takes the workspace this slot's captured wrappers already hold: the
-        two never run at once, since the pipeline retires step N before the
-        host stages N+2 and a slot repeats no sooner than that.
-        """
+        """The persistent eager wrapper for one (label, kind, slot)."""
         key = EagerSlotKey(label=label, slot=slot, is_decode=is_decode)
         wrapper = self._eager_plan_states.get(key)
         if wrapper is None and self._placement is not None:
             wrapper = self._eager_plan_states[key] = self._context_parallel_wrapper(
-                label, slot, is_decode, dict(self._wrapper_kv_kwargs),
+                is_decode, dict(self._wrapper_kv_kwargs),
             )
         if wrapper is None:
             kwargs = dict(self._wrapper_kv_kwargs)
@@ -463,7 +461,7 @@ class FlashInferManager(PlacedAttention):
             else:
                 cls = FlashInferPrefillWrapper
             wrapper = self._eager_plan_states[key] = cls(
-                workspace_buffer=self._workspaces.get(label, slot), **kwargs,
+                workspace_buffer=self._workspace, **kwargs,
             )
         return wrapper
 
@@ -510,10 +508,7 @@ class FlashInferManager(PlacedAttention):
             raise ValueError("hide_last hides keys of a non-causal step, and this step is causal")
         self.reset_default_cursors()
         lease = ctx.slot_lease
-        assert not ctx.is_preplan or lease is not None, (
-            "preplan requires a captured graph step: an eager wrapper shares its "
-            "workspace with the captured one on the same slot"
-        )
+        assert not ctx.is_preplan or lease is not None, "preplan requires a captured graph step"
         assert not (self._preplanned and ctx.is_preplan), (
             "attention preplan is already pending; clear_preplan before "
             "planning a different step ahead"
@@ -533,8 +528,8 @@ class FlashInferManager(PlacedAttention):
         if self._group_idx:
             plan_outputs = plan_outputs.groups[self._group_idx]
 
-        # a preplan leases a different cg slot, so its wrappers and workspaces
-        # are disjoint from the ones the in-flight forward reads
+        # a preplan leases a different cg slot, so its wrappers are disjoint
+        # from the ones the in-flight forward reads
         plan_states = self._preplan_states if ctx.is_preplan else self._current_plan_states
 
         plan_states.clear()
