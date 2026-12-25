@@ -858,6 +858,12 @@ class StepRunner:
             out[rid] = per_key
         return out
 
+    def stop_growing(self, request_ids: Collection[str], node_name: str | None = None) -> None:
+        """`Resource.stop_growing` for requests whose reply on ``node_name`` ended."""
+        for key in self._sweep(self._node_order, self._order, node_name):
+            for rid in request_ids:
+                self._resources[key].stop_growing(rid)
+
     def publish_after_stop(
         self,
         request_ids: list[str],

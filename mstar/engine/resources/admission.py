@@ -92,7 +92,9 @@ class Admission:
 
         self._oldest_return = oldest_return
         for key in ask_order:
-            resources[key].bind_oldest_return(lambda rid, key=key: oldest_return(key) == rid)
+            resources[key].bind_oldest(
+                lambda rid, key=key: askers[key][:1] == [rid], lambda rid, key=key: oldest_return(key) == rid,
+            )
 
     def set_arrival(self, rid: str, arrival: int) -> None:
         """Order ``rid`` by the conductor's arrival number. A worker serving two of the request's partitions
