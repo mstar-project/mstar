@@ -86,7 +86,7 @@ fn image_markers(messages: &mut Value) -> Result<(), String> {
                 }
                 Some("image_url") => {
                     let url = part.pointer("/image_url/url").and_then(Value::as_str);
-                    if !url.is_some_and(|url| url.starts_with("data:image/")) {
+                    if !url.and_then(|url| url.get(..11)).is_some_and(|kind| kind.eq_ignore_ascii_case("data:image/")) {
                         return Err("image_url needs an image data URL".to_string());
                     }
                     *part = serde_json::json!({"type": "image"});
