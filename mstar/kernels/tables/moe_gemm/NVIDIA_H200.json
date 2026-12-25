@@ -34,6 +34,44 @@
     },
     {
       "dtype": "bfloat16",
+      "shape": {"E": 128, "K": 2048, "N": 768, "top_k": 8},
+      "provenance": {"device": "NVIDIA H200", "arch": "sm_90", "date": "2026-12-25", "harness": "python -m benchmark.kernels.sweep moe_gemm --dtype bfloat16 --shape E=128,N=768,K=2048,top_k=8 --buckets 1,2,4,8,16,24,32,48,64,96,128,256,512,1024,2048,4096", "torch": "2.11.0+cu128", "triton": "3.6.0", "mstar": "ba39ccabb", "note": "Qwen3-Omni-30B-A3B thinker experts, TP2"},
+      "rows": {
+        "1": {"impl": "triton", "config": {"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 128, "GROUP_SIZE_M": 1, "num_warps": 4, "num_stages": 5, "down": {"BLOCK_SIZE_K": 64}}},
+        "2": {"impl": "triton", "config": {"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 32, "BLOCK_SIZE_K": 128, "GROUP_SIZE_M": 1, "num_warps": 4, "num_stages": 4, "down": {"BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 64, "num_stages": 3}}},
+        "4": {"impl": "triton", "config": {"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 32, "BLOCK_SIZE_K": 128, "GROUP_SIZE_M": 1, "num_warps": 4, "num_stages": 3, "down": {"BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 64, "num_stages": 2}}},
+        "8": {"impl": "triton", "config": {"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 32, "BLOCK_SIZE_K": 64, "GROUP_SIZE_M": 1, "down": {}}},
+        "16": {"impl": "triton", "config": {"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 128, "GROUP_SIZE_M": 1, "num_warps": 4, "num_stages": 3, "down": {"BLOCK_SIZE_N": 32}}},
+        "24": {"impl": "triton", "config": {"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 128, "BLOCK_SIZE_K": 128, "GROUP_SIZE_M": 1, "num_warps": 8, "num_stages": 3, "down": {"BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 64, "num_warps": 4}}},
+        "32": {"impl": "triton", "config": {"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 128, "GROUP_SIZE_M": 1, "num_warps": 4, "num_stages": 3, "down": {"BLOCK_SIZE_K": 64}}},
+        "128": {"impl": "triton", "config": {"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 32, "BLOCK_SIZE_K": 64, "GROUP_SIZE_M": 1, "down": {}}},
+        "256": {"impl": "triton", "config": {"BLOCK_SIZE_M": 32, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 128, "GROUP_SIZE_M": 8, "num_warps": 4, "num_stages": 2, "down": {"BLOCK_SIZE_K": 64, "num_stages": 4}}},
+        "512": {"impl": "triton", "config": {"BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 128, "BLOCK_SIZE_K": 64, "GROUP_SIZE_M": 1, "num_warps": 8, "num_stages": 3, "down": {}}},
+        "1024": {"impl": "triton", "config": {"BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 128, "BLOCK_SIZE_K": 64, "GROUP_SIZE_M": 8, "num_warps": 8, "num_stages": 3, "down": {"GROUP_SIZE_M": 1}}},
+        "2048": {"impl": "triton", "config": {"BLOCK_SIZE_M": 128, "BLOCK_SIZE_N": 256, "BLOCK_SIZE_K": 64, "GROUP_SIZE_M": 8, "num_warps": 8, "num_stages": 4, "down": {"BLOCK_SIZE_N": 128, "GROUP_SIZE_M": 1, "num_stages": 3}}},
+        "*": {"impl": "triton", "config": {"BLOCK_SIZE_M": 128, "BLOCK_SIZE_N": 256, "BLOCK_SIZE_K": 64, "GROUP_SIZE_M": 1, "num_warps": 8, "num_stages": 4, "down": {"BLOCK_SIZE_N": 128, "num_stages": 3}}}
+      },
+      "measured": {
+        "1": {"us": 16.11, "default_us": 21.88},
+        "2": {"us": 23.19, "default_us": 27.36},
+        "4": {"us": 38.5, "default_us": 41.12},
+        "8": {"us": 66.36, "default_us": 66.17},
+        "16": {"us": 95.77, "default_us": 116.73},
+        "24": {"us": 119.17, "default_us": 126.15},
+        "32": {"us": 129.83, "default_us": 132.85},
+        "48": {"us": 145.12, "default_us": 145.07},
+        "64": {"us": 148.67, "default_us": 148.54},
+        "96": {"us": 151.94, "default_us": 152.14},
+        "128": {"us": 152.87, "default_us": 152.96},
+        "256": {"us": 157.19, "default_us": 217.24},
+        "512": {"us": 166.26, "default_us": 238.88},
+        "1024": {"us": 192.49, "default_us": 274.64},
+        "2048": {"us": 258.86, "default_us": 370.72},
+        "4096": {"us": 398.21, "default_us": 642.39}
+      }
+    },
+    {
+      "dtype": "bfloat16",
       "shape": {"E": 128, "K": 1024, "N": 768, "top_k": 6},
       "provenance": {"device": "NVIDIA H200", "date": "2026-10-31", "harness": "python -m mstar.utils.fused_moe.tune (#970, E=128,N=768,K=1024,device_name=NVIDIA_H200.json)", "mstar": "90cb8ce9a", "note": "Qwen3-Omni-30B-A3B talker experts, TP1; its rows took the nearest tuned batch size, so each key here is the largest count nearer to that row's batch size than to the next one's, which picks the same tiles at every count"},
       "rows": {
