@@ -150,14 +150,18 @@ def make_block_mask(q_len: int, kv_len: int, written: Tensor) -> BlockMask:
     if not torch.compiler.is_compiling():
         assert torch.equal(block_any, written_blocks.all(-1)), "written must be block-aligned"
 
-    full_bm = block_any[None, :].expand(q_blocks, kv_blocks)
-    full_kv_num_blocks = full_bm.sum(dim=-1, dtype=torch.int32)[None, None].contiguous()
+    # Reduce and sort the single 1D KV-block row before expanding across query
+    # blocks: avoids redundant q_blocks-way sum/sort work and keeps argsort on
+    # a contiguous 1D tensor (torch's ROCm GPU sort rejects stride-0 inputs).
+    row_num_blocks = block_any.sum(dtype=torch.int32)
+    full_kv_num_blocks = row_num_blocks.view(1, 1, 1).expand(1, 1, q_blocks).contiguous()
     # Stable descending argsort: the visited list is this truncated to
     # full_kv_num_blocks, so unwritten blocks sort to the tail and are never
     # read. That is exactly why compacting the global ring is bit-exact.
+    row_kv_indices = block_any.argsort(dim=-1, descending=True, stable=True).to(torch.int32)
     full_kv_indices = (
-        full_bm.argsort(dim=-1, descending=True, stable=True)
-        .to(torch.int32)[None, None]
+        row_kv_indices.view(1, 1, 1, kv_blocks)
+        .expand(1, 1, q_blocks, kv_blocks)
         .contiguous()
     )
 
