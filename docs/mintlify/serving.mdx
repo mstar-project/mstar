@@ -65,6 +65,8 @@ resources:
     cpu_offload_pages: 1024
 ```
 
+The host pages hold requests that a full GPU pool moves out, and copies of cached prefixes. A chat that comes back after its pages left the GPU reads them from the host instead of computing them again, so a host pool pays off once it holds the chats you expect back.
+
 A pool of slots, such as a recurrent state's `max_slots`, keeps one slot spare for the padding rows that fill out a [captured batch](/contributing/batching-and-placement#capture).
 
 A replica on one GPU reuses prompt prefixes it has already cached. Under tensor parallelism, prefix reuse works only if you set `prefix_cache_tp: true` and `cpu_offload_pages: 0`, and every node that uses the cache runs in the same group. A recurrent model's saved states sit in the KV cache's pages and follow it there: rank 0 leases a request's state with its KV pages, and the other ranks restore the same one. With `cpu_offload_pages` set, evicted KV pages are copied to host memory but states are not, so a recurrent model cannot reuse a prefix from there. With [replicas](#data-parallelism), each one keeps its own cache.
