@@ -33,6 +33,7 @@ OP_SWEEPS = {
     "moe_gemm": "benchmark.kernels.moe_gemm:MoeGemmSweep",
     "moe_decode": "benchmark.kernels.moe_decode:MoeDecodeSweep",
     "ragged_attention": "benchmark.kernels.ragged_attention:RaggedAttentionSweep",
+    "decode_gemm": "benchmark.kernels.decode_gemm:DecodeGemmSweep",
 }
 
 

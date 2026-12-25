@@ -561,10 +561,14 @@ class RocmPlatform(Platform):
         # At small decode sizes, Inductor's autotuner timings for Triton GEMM templates vs
         # hipBLASLt on MI300X sit above in-graph kernel times and vary across compiles, so
         # restricting small buckets to ATen keeps decode GEMMs on hipBLASLt.
-        del rows, is_packed
+        overrides = {}
+        if rows is not None and not is_packed:
+            from mstar.kernels.rocm_gemm import inductor_pass_overrides
+
+            overrides = inductor_pass_overrides(num_tokens, rows=rows)
         if num_tokens is not None and num_tokens <= self.ATEN_GEMM_MAX_TOKENS:
-            return {"max_autotune_gemm_backends": "ATEN"}
-        return {}
+            overrides["max_autotune_gemm_backends"] = "ATEN"
+        return overrides
 
     def compile_pool_overrides(self) -> dict[str, object]:
         # Inductor's sidecar retires a pool that returned nothing for a minute
