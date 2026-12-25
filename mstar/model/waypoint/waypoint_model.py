@@ -25,9 +25,8 @@ reference. The reconstructed seed frames are never sent to the client.
 
 The world state is declared (``declare_state`` below): the K/V of each
 frame, which the engine keeps in a ring of frames per layer, and the
-decoder's histories. ``num_sessions`` (resident worlds) and
-``max_batch_size`` (rows sharing one forward step, set by
-``step_batch_size <= max_concurrent_requests``) are separate knobs.
+decoder's histories. ``max_concurrent_requests`` sets the worlds in memory at
+once, and ``step_batch_size`` the rows of one forward step, at most as many.
 """
 
 import logging
