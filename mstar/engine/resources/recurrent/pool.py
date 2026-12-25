@@ -47,8 +47,6 @@ from mstar.engine.resources.step import (
 from mstar.utils.h2d import H2DMirror, PinnedStager
 
 if TYPE_CHECKING:
-    import numpy as np
-
     from mstar.engine.resources.kv.manager import KVManager
     from mstar.engine.resources.resident import (
         CapturedResidentStep,
@@ -1490,9 +1488,8 @@ class RecurrentStatePool(Resource):
         self._resident_key = key
         self._resident_table = planner.table()
 
-    def resident_rows(self, rids: Sequence[int], slots: np.ndarray, rows: np.ndarray, writes: ResidentWrites) -> None:
-        label, held = writes.streams[self._resident_key].label, self._slots
-        rows[:, self._resident_table.col] = [held[rid][label].index for rid in rids]
+    def resident_row(self, rid: int, slot: int, row: list[int], writes: "ResidentWrites") -> None:
+        row[self._resident_table.col] = self._slots[rid][writes.streams[self._resident_key].label].index
 
     def resident_gather(self, step: "CapturedResidentStep") -> None:
         stream = step.streams[self._resident_key]
