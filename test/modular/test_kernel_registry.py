@@ -689,7 +689,7 @@ def test_the_routed_paths_lookup_is_a_constant_to_dynamo(decode_on, on_gpu):
     for dynamic in (False, None):
         torch._dynamo.reset()
         decode._TUNINGS.clear()
-        run = torch.compile(crossover, dynamic=dynamic, fullgraph=True)
+        run = torch.compile(crossover, backend="eager", dynamic=dynamic, fullgraph=True)
         for tokens in (1, 3, 5):
             x = torch.ones(tokens, 64, dtype=torch.bfloat16)
             assert torch.equal(run(x, torch.zeros(8, 32)), x * 2 + 4 + 64 + 4)
