@@ -83,16 +83,15 @@ class AttentionConfig:
     # every step of those walks decode first. AITER runs such a step in one
     # launch and ignores them.
     splits: tuple[CombinedSplit, ...] = ()
-    # FlashInfer only: run one-token decode rows on the tensor-core kernel.
-    # False picks the CUDA-core decode kernel, which can win for MHA and
-    # narrow GQA, where the tensor-core kernel pads few query heads per KV
-    # head out to a tile.
-    decode_tensor_cores: bool = True
+    # FlashInfer only: whether the one-token decode rows `decode_fmha` doesn't
+    # take run on the tensor-core kernel or the CUDA-core one. None picks by the
+    # query heads per KV head (`flashinfer_kwargs`).
+    decode_tensor_cores: bool | None = None
     # FlashInfer only: run captured one-token decode rows on trtllm-gen's fmha
     # kernel where one exists for this GPU and geometry (`FmhaDecodeWrapper`),
     # which also drops the paged kernel's per-step plan. Eager steps and prompt
     # rows stay on the paged kernels.
-    decode_fmha: bool = False
+    decode_fmha: bool = True
     # Each query attends to the last ``sliding_window`` positions, its own included, and the
     # pool keeps about that window of K/V per request for this attention's layers and frees
     # the rest (`derive_kv_groups`).
@@ -297,7 +296,7 @@ def _draft_reader(reader: "AttentionSpec | CrossAttentionSpec", head_dim: int) -
         config.block_queries and config.verify_span > 1 and not config.hide_last
         and config.backend in (AttnBackend.AUTO, AttnBackend.FLASHINFER)
         and config.verify_backend is VerifyBackend.AUTO and config.flashinfer_backend in ("auto", "fa2")
-        and not config.decode_fmha and config.sm_scale in (None, head_dim ** -0.5)
+        and config.sm_scale in (None, head_dim ** -0.5)
     )
 
 
@@ -414,7 +413,7 @@ class CrossAttentionConfig:
     # FlashInfer only: a step whose rows each query one token runs the decode
     # kernel; this picks its tensor-core or CUDA-core variant (see
     # ``AttentionConfig``)
-    decode_tensor_cores: bool = True
+    decode_tensor_cores: bool | None = None
     # dtype the kernel is planned in; None takes the context cache's, then the nodes'
     dtype: torch.dtype | None = None
 

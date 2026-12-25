@@ -272,6 +272,16 @@ def test_a_resident_step_whose_pool_is_read_lengths_only_stages_no_fa3_plan(monk
                 _plan(manager, AttentionStep(verify=True), lease=LEASE, resident=resident)
 
 
+def test_a_resident_step_whose_pool_is_read_lengths_only_stages_no_fmha_plan(monkeypatch):
+    """Whisper's cross-attention plans on the host, and its decoder's self-attention took its table in the graph."""
+    manager = _manager(monkeypatch)
+    wrapper = types.SimpleNamespace(plans_in_graph=True)
+    monkeypatch.setattr(manager, "_fmha_wrapper", lambda workspace, num_rows: wrapper)
+    lease = SlotLease(slot=1, bucket=BucketKey(graph_walk="decode", cg_key_info=None, bs=2, num_tokens=2))
+    resident = types.SimpleNamespace(host_plan_free=set(), lengths_only={(lease.bucket, "kv")})
+    assert _plan(manager, AttentionStep(), span=1, lease=lease, resident=resident) is wrapper
+
+
 def test_flashinfer_named_verifies_on_flashinfer(monkeypatch):
     manager = _manager(monkeypatch, verify_backend="flashinfer")
     assert isinstance(_plan(manager, AttentionStep(verify=True)), _Planned)

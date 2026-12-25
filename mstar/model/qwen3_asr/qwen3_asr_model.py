@@ -171,8 +171,6 @@ class Qwen3ASRModel(MultimodalDecoderModel):
         return {
             # every 8 s window of a request is its own segment
             AUT_ATTN: {"max_segments_per_request": self.max_windows_per_request},
-            # two query heads per KV head: the CUDA-core decode kernel wins
-            ATTN: {"decode_tensor_cores": False},
             KV_CACHE: {"max_num_pages": self.KV_PAGES},
         }
 

@@ -82,7 +82,7 @@ def _reference_specs(model: CosyVoice3Model) -> list:
     )
     specs = [
         KVSpec(resource_key=LM_KV, nodes={LM_NODE}, config=kv),
-        AttentionSpec(resource_key=LM_ATTN, nodes={LM_NODE}, config=AttentionConfig(kv_cache=LM_KV, decode_fmha=True)),
+        AttentionSpec(resource_key=LM_ATTN, nodes={LM_NODE}, config=AttentionConfig(kv_cache=LM_KV)),
         # Named: the Llama 3.1 factors `ParallelAttention` passed on every call, which leave every frequency as it is,
         # are on the spec
         PositionSpec(resource_key=LM_POS, nodes={LM_NODE}, config=PositionConfig(

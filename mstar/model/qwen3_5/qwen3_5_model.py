@@ -197,9 +197,9 @@ class Qwen3_5DenseModel(MultimodalDecoderModel):
         if self.mtp_k:
             # A verifying node runs no mixed step, whose prompt rows a verify step's one block a row can't hold. Each
             # request's draft seed sits beside its GDN state, so a YAML that sizes the GDN pool sizes both.
-            return {ATTN: {"decode_fmha": True}, MTP_SEED: {"max_slots_of": GDN_STATE}}
+            return {MTP_SEED: {"max_slots_of": GDN_STATE}}
         settings = {
-            ATTN: {"splits": (MIXED_SPLIT,), "decode_fmha": True},
+            ATTN: {"splits": (MIXED_SPLIT,)},
             LINEAR_ATTN: {"splits": (MIXED_SPLIT,)},
         }
         if self.vision_config is not None:

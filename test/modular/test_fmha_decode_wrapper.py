@@ -9,11 +9,13 @@ import torch
 
 from mstar.engine.resources.attn import flashinfer as fi_mod
 from mstar.engine.resources.attn import wrappers as wrappers_mod
-from mstar.engine.resources.attn.config import AttentionConfig, AttentionSpec
+from mstar.engine.resources.attn.base import AttentionManager
+from mstar.engine.resources.attn.config import AttentionConfig, AttentionSpec, AttnBackend
 from mstar.engine.resources.attn.flashinfer import FlashInferManager
 from mstar.engine.resources.attn.workspace import Workspace
 from mstar.engine.resources.attn.wrappers import FmhaDecodeWrapper, fmha_decode_applies
-from mstar.engine.resources.kv.config import PagedKVConfig
+from mstar.engine.resources.base import EngineResourceInfo
+from mstar.engine.resources.kv.config import KVLayout, KVSpec, PagedKVConfig
 from mstar.engine.resources.step import BucketKey, SlotLease
 
 _CUDA = torch.device("cuda")
@@ -122,7 +124,7 @@ class _Recorder:
 
 
 def _manager(monkeypatch, decode_fmha, has_kernel=True, applies=True, dtype=torch.bfloat16, window=None,
-             sm_scale=None):
+             sm_scale=None, **pool):
     built = {}
 
     def decode(**kwargs):
@@ -137,7 +139,7 @@ def _manager(monkeypatch, decode_fmha, has_kernel=True, applies=True, dtype=torc
     manager = FlashInferManager(
         kv_cache="kv", device=torch.device("cpu"), dtype=dtype,
         kv_config=PagedKVConfig(
-            num_layers=1, num_kv_heads=4, head_dim=256, max_seq_len=1024, num_qo_heads=16,
+            num_layers=1, num_kv_heads=4, head_dim=256, max_seq_len=1024, num_qo_heads=16, **pool,
         ),
         decode_fmha=decode_fmha,
         sliding_window=window,
@@ -188,29 +190,57 @@ def test_captured_decode_keeps_the_paged_kernel_otherwise(monkeypatch, decode_fm
     assert wrapper.kind == "paged" and built
 
 
-@pytest.mark.parametrize("kwargs", [dict(dtype=torch.float16), dict(window=8)])
-def test_other_dtypes_and_sliding_windows_keep_the_paged_kernel(monkeypatch, kwargs):
+def test_a_kernel_that_is_missing_is_asked_for_once(monkeypatch):
+    """Offline, each ask waits about a minute for the download to give up, and every captured batch size would ask."""
+    asked = []
+    manager, _ = _manager(monkeypatch, decode_fmha=True)
+    monkeypatch.setattr(_Recorder, "has_kernel", lambda self, *shape: asked.append(shape) or False)
+    for label in ("main", "other"):
+        assert manager._cg_wrapper(_decode_lease(), label, 16, False).kind == "paged"
+    assert len(asked) == 1
+
+
+@pytest.mark.parametrize(
+    "kwargs", [dict(dtype=torch.float16), dict(window=8), dict(page_size=192), dict(layout=KVLayout.INTERLEAVED)],
+)
+def test_what_the_fmha_kernel_cannot_read_keeps_the_paged_one(monkeypatch, kwargs):
     manager, built = _manager(monkeypatch, decode_fmha=True, **kwargs)
     wrapper = manager._cg_wrapper(_decode_lease(), "main", 16, False)
     assert wrapper.kind == "paged" and built
 
 
-def test_yaml_can_turn_it_off_and_it_defaults_off():
-    assert not AttentionConfig(kv_cache="kv").decode_fmha
+@pytest.mark.parametrize("overrides, kind", [
+    ({}, "fmha"), ({"flashinfer_backend": "fa2"}, "fmha"), ({"decode_fmha": False}, "paged"),
+])
+def test_an_attention_decodes_on_it_unless_the_deployment_turns_it_off(monkeypatch, overrides, kind):
+    monkeypatch.setenv("MSTAR_WORKSPACE_BUFFER_MB", "1")
+    monkeypatch.setattr(fi_mod, "fmha_decode_applies", lambda device: True)
+    monkeypatch.setattr(fi_mod, "FlashInferDecodeWrapper", lambda **kwargs: SimpleNamespace(kind="paged"))
+    monkeypatch.setattr(fi_mod, "FmhaDecodeWrapper", lambda **kwargs: SimpleNamespace(
+        kind="fmha", has_kernel=lambda *shape: True))
+    kv = KVSpec(resource_key="kv", nodes={"LLM"}, config=PagedKVConfig(
+        num_layers=1, num_kv_heads=4, head_dim=64, max_seq_len=1024, num_qo_heads=16,
+    ))
     spec = AttentionSpec(
-        resource_key="attn", nodes={"LLM"}, config=AttentionConfig(kv_cache="kv", decode_fmha=True),
+        resource_key="attn", nodes={"LLM"}, config=AttentionConfig(kv_cache="kv", backend=AttnBackend.FLASHINFER),
     )
-    spec.apply_yaml_overrides(decode_fmha=False)
-    assert not spec.config.decode_fmha
+    spec.apply_yaml_overrides(**overrides)
+    manager = AttentionManager.build(spec, EngineResourceInfo(
+        device=torch.device("cpu"), compute_dtype=torch.bfloat16, dependencies={"kv": kv},
+    ))
+    assert manager._cg_wrapper(_decode_lease(), "main", 16, False).kind == kind
 
 
 @_needs_gpu
+@pytest.mark.parametrize("heads, kv_heads, dim", [
+    (16, 4, 256), (20, 20, 64), (10, 10, 128), (16, 8, 128), (24, 8, 128), (28, 4, 128), (16, 2, 128),
+])
 @pytest.mark.parametrize("batch", [1, 16, 64])
-def test_fmha_matches_the_paged_kernel(batch):
+def test_fmha_matches_the_paged_kernel(batch, heads, kv_heads, dim):
     from mstar.engine.resources.attn.wrappers import FlashInferDecodeWrapper
 
     torch.manual_seed(batch)
-    heads, kv_heads, dim, page = 16, 4, 256, 128
+    page = 128
     length = 640
     per_row = (length + page - 1) // page
     arena = torch.randn(

@@ -302,7 +302,7 @@ AMD ROCm support is in progress, and the AMD rows describe how the backend is ch
 | AMD, sliding windows, windowed pools, an explicit attention scale, context-parallel KV, or SP-split steps | AMD FlashInfer FA2. The AITER manager cannot handle these configurations. |
 | AMD, non-causal step with several queries per row | AMD FlashInfer FA2. This need is checked when the first such step is planned. |
 
-On FlashInfer, paged cross-attention with one query per row uses the decode path, and `decode_tensor_cores` picks its variant. Paged cross-attention also runs on AITER, with the limits above. Measure a backend change on the actual model and batch. [Paged backend selection](https://github.com/mstar-project/mstar/blob/main/mstar/engine/resources/attn/base.py) · [AITER constraints](https://github.com/mstar-project/mstar/blob/main/mstar/engine/resources/attn/aiter.py) · [Choose your hardware](/hardware)
+On FlashInfer, paged cross-attention with one query per row uses the decode path, whose variant the engine picks by the query heads per KV head unless `decode_tensor_cores` sets it. Paged cross-attention also runs on AITER, with the limits above. Measure a backend change on the actual model and batch. [Paged backend selection](https://github.com/mstar-project/mstar/blob/main/mstar/engine/resources/attn/base.py) · [AITER constraints](https://github.com/mstar-project/mstar/blob/main/mstar/engine/resources/attn/aiter.py) · [Choose your hardware](/hardware)
 </Accordion>
 </AccordionGroup>
 

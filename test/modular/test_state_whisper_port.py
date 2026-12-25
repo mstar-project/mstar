@@ -105,15 +105,12 @@ def _reference(model: WhisperModel) -> list:
 
     return [
         KVSpec(resource_key=KV_CACHE, nodes=nodes, config=pool(c.max_target_positions)),
-        AttentionSpec(
-            resource_key=ATTN, nodes=nodes, config=AttentionConfig(kv_cache=KV_CACHE, decode_tensor_cores=False),
-        ),
+        AttentionSpec(resource_key=ATTN, nodes=nodes, config=AttentionConfig(kv_cache=KV_CACHE)),
         KVSpec(resource_key=CROSS_KV_CACHE, nodes=nodes, config=pool(c.max_source_positions)),
         CrossAttentionSpec(
             resource_key=CROSS_ATTN, nodes=nodes,
             config=CrossAttentionConfig(
                 kv_cache=CROSS_KV_CACHE, query_kv_cache=KV_CACHE, context_label=CONTEXT_LABEL,
-                decode_tensor_cores=False,
             ),
         ),
         # Keyed `positions` by the model. `position_key` names an array's counter, and gives `rope` to this one. No

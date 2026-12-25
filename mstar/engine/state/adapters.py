@@ -902,7 +902,7 @@ class PagedAttend(OpBinding):
     """`Attend` on a paged array: an `AttentionSpec` over the array's pool. An `Attend` that declares a position bias or
     sinks runs on the attention that takes them (`AttnBackend.REL_BIAS`), causally or through a window."""
 
-    kernel_settings = frozenset({"splits", "decode_fmha", "decode_tensor_cores"})
+    kernel_settings = frozenset({"splits"})
     takes_read_args = True
 
     def check(self, array: Array, key: str, read: Read) -> None:
@@ -959,13 +959,6 @@ class PagedAttend(OpBinding):
     def steps(self, array: Array, key: str, read: Read, declared: ArrayStep, segments, steps: dict[str, Any]) -> None:
         steps[key] = AttentionStep(segments=segments, causal=read.mask.uses_query_position, verify=declared.verify,
                                    fixed_layout=declared.fixed_layout)
-
-    def apply(self, spec: NodeResourceSpec | None, settings: Mapping[str, Any]) -> None:
-        """The decode keys go through the spec's own YAML path and its checks, as they do under `resources:`."""
-        decode = {field: settings[field] for field in settings.keys() & {"decode_tensor_cores", "decode_fmha"}}
-        super().apply(spec, {field: settings[field] for field in settings.keys() - decode.keys()})
-        if decode:
-            spec.apply_yaml_overrides(**decode)
 
     def attach(self, handle: ArrayHandle, key: str, run: Any) -> None:
         handle.reads[key] = run
@@ -1037,7 +1030,7 @@ class PagedCrossAttend(PagedAttend):
 
     takes_read_args = False
 
-    kernel_settings = frozenset({"decode_tensor_cores"})
+    kernel_settings = frozenset()
 
     def check(self, array: Array, key: str, read: Read) -> None:
         if not isinstance(read.mask, Bidirectional):

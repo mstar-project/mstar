@@ -1047,7 +1047,7 @@ class FmhaDecodeWrapper:
         except (RuntimeError, ValueError, AssertionError) as exc:
             logger.warning(
                 "no trtllm-gen fmha decode kernel for head_dim %d, %d q heads, %d kv "
-                "heads, page %d, batch %d (%s); this bucket keeps the paged decode kernel",
+                "heads, page %d, batch %d (%s); this attention keeps the paged decode kernel",
                 head_dim, num_qo_heads, self._num_kv_heads, self._page_size,
                 self.batch_size, str(exc)[:200],
             )
