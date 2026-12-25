@@ -240,7 +240,7 @@ def test_a_chunk_in_flight_is_offered_only_as_its_steps_continuation():
     assert batch.chunk_ranges[R] == ChunkRange(16, 20, 20, 4) and batch.rebuild_rids == {R}
 
 
-@pytest.mark.parametrize("why", ["held", "failed", "removing"])
+@pytest.mark.parametrize("why", ["held", "failed", "removing", "waiting for room"])
 def test_a_rebuild_whose_request_the_scheduler_wouldnt_run_waits(why):
     sched, _, state, _ = _scheduler({})
     _rebuilding(sched)
@@ -248,10 +248,12 @@ def test_a_rebuild_whose_request_the_scheduler_wouldnt_run_waits(why):
         sched.admission.held_until[R] = math.inf
     elif why == "failed":
         sched.lifecycle.failed_rids.add(R)
+    elif why == "waiting for room":
+        sched.admission.parked[NODE] = {R}
     else:
         sched.lifecycle.pending_removes[R] = -1
 
-    assert sched.next_batch() is None, "a torn-down or held request would prefill again"
+    assert sched.next_batch() is None, "a torn-down, held or waiting request would prefill again"
     assert sched.rebuilds.rebuilding(R, NODE), "the rebuild left the log before anything decided its request"
 
 
@@ -338,7 +340,6 @@ def test_a_chain_takes_a_rebuild_and_leaves_the_requests_parked_decode_row_queue
     queues = runtime.get_ready_nodes
     runtime.get_ready_nodes = lambda exclude, target=None, exclude_target=None: queues(exclude)  # all one mixed key
     runtime.ready.discard("c0")  # the chain's own row, in flight
-    sched.admission.parked[NODE] = {"d0"}
     _rebuilding(sched, "d0")
 
     chain = sched.pick_chain_step((NODE, DECODE), ["c0"])
