@@ -1162,6 +1162,29 @@ def test_shipped_config_holds_its_cap_at_full_length(config_path, tmp_path, monk
         assert not waits, f"{waits[0] if waits else ''}; size the pool for the cap, or add the config to OVERSUBSCRIBED"
 
 
+CAPPED_CONFIGS = [path for path in SHIPPED_CONFIGS if yaml.safe_load(path.read_text()).get("max_concurrent_requests")]
+
+
+@pytest.mark.parametrize("config_path", CAPPED_CONFIGS, ids=lambda p: p.name)
+def test_shipped_slot_pools_hold_the_cap_and_no_more(config_path, tmp_path, monkeypatch, _drop_stubbed_imports):
+    """A pool with fewer slots than the cap makes admitted requests wait, and one with more leaves memory unused."""
+    from mstar.engine.resources.kv.bounded.config import BoundedKVSpec
+    from mstar.engine.resources.kv.config import KVSpec, RingKVConfig
+    from mstar.engine.resources.recurrent.config import RecurrentStateSpec
+    from mstar.model.base import serving_resources
+
+    config, model = _shipped_model(config_path, tmp_path, monkeypatch)
+    holds = {}
+    for spec in serving_resources(model, config):
+        if isinstance(spec, RecurrentStateSpec):
+            holds[spec.resource_key] = spec.config.usable_slots / len(spec.config.labels)
+        elif isinstance(spec, BoundedKVSpec):
+            holds[spec.resource_key] = spec.config.max_slots
+        elif isinstance(spec, KVSpec) and isinstance(spec.config, RingKVConfig):
+            holds[spec.resource_key] = spec.config.num_sessions
+    assert holds == dict.fromkeys(holds, config["max_concurrent_requests"])
+
+
 # shipped configs whose model keeps a Value on a node with more than one walk: recurrent state and EAGLE-3 draft seed
 SPLITTABLE_VALUE_CONFIGS = ["qwen3_5_9b.yaml", "qwen3_8b_eagle3.yaml"]
 
