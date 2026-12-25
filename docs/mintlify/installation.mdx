@@ -110,7 +110,7 @@ uv pip check
 python -c "from flash_attn.cute.interface import _flash_attn_fwd"
 ```
 
-On Blackwell (SM100 and SM103), the default `prefill_backend: auto` refuses to start without tml-fa4 (set `prefill_backend: triton` below to run without it). Both tml-fa4 and upstream FlashAttention-4 for [Waypoint](/models/waypoint#waypoint-install) install as `flash_attn.cute`. Use separate environments for the two packages.
+On those GPUs the server refuses to start without tml-fa4. Both tml-fa4 and upstream FlashAttention-4 for [Waypoint](/models/waypoint#waypoint-install) install as `flash_attn.cute`. Use separate environments for the two packages.
 
 ## Build from source {#install-from-source}
 

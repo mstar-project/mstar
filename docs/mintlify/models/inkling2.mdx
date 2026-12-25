@@ -26,30 +26,28 @@ The checkpoint stores its experts in NVFP4 and MXFP8, and M* keeps them that way
 
 ## Deploy {#serve}
 
-The default config serves up to 1,048,576 tokens on one B300. It runs without speculative decoding. To use the bundled drafter on the same GPU, launch the [DSpark config](#dspark). Both text configs refuse images. Choose a [vision config](#vision) at startup to accept them.
+The default config serves up to 1,048,576 tokens on one 80 GB H100. It runs without speculative decoding. To use the bundled drafter on the same GPU, launch the [DSpark config](#dspark). Both text configs refuse images. Choose a [vision config](#vision) at startup to accept them.
 
-For a smaller GPU, [copy the config](/serving#custom-configs) and edit its existing cache entries. For a 32K context, set `resources.kv_cache.max_seq_len` to `32768` and `resources.kv_cache.max_num_pages` to `320`. Keep the required top-level `max_seq_len`. Changing it alone leaves the context limit unchanged.
-
-With DSpark, also set `resources.draft_kv.max_seq_len` to `32768` and `resources.draft_kv.max_num_pages` to `640`. M* adds room for draft verification automatically. These settings allocate 7.5 GiB for the target KV cache and, with DSpark, another 0.94 GiB for the draft cache. On an 80 GB GPU, check that the weights, workspaces and other state also fit.
+A larger GPU has room for more requests at once. [Copy the config](/serving#custom-configs) and set `resources.kv_cache.max_num_pages` to `3072` on an H200 or B200, or `7936` on a B300. With DSpark, also set `resources.draft_kv.max_num_pages` to twice that number and `resources.sconv.max_slots` to `257`.
 
 For long requests, set `--timeout` high enough to cover both prompt processing and generation. It defaults to 600 seconds.
 
 The commands below install the `qwen3` extra and [tml-fa4](/installation#tml-fa4) for Blackwell (B200, B300). On Hopper (H100, H200), change `[qwen3]` to `[qwen3,humming]` in the first command and skip the tml-fa4 install. M* refuses other GPUs before loading the weights.
 
-Both GPU families need the CUDA toolkit's `nvcc`. M* looks for it through `CUDA_HOME`, `PATH` or `/usr/local/cuda`. Without `nvcc`, the server stops at model load with an error naming it. At first load, M* compiles vLLM's `conv_mix` kernel, which fuses each layer's short convolution with the next attention residual. The build takes about a minute. Later starts reuse the torch extensions cache (`TORCH_EXTENSIONS_DIR`, by default `~/.cache/torch_extensions`). FlashInfer compiles its own kernels at the first start, which takes longer. On a B300 machine with 32 CPU cores, the first start took 19 minutes with nothing cached, and the next one 7. Keep [the caches](/cold-start#compile-cache) on persistent storage.
+Both GPU families need the CUDA toolkit's `nvcc`. M* looks for it through `CUDA_HOME`, `PATH` or `/usr/local/cuda`. Without `nvcc`, the server stops at model load with an error naming it. FlashInfer compiles its kernels at the first start. On a B300 machine with 32 CPU cores, the first start took 19 minutes with nothing cached, and the next one 7. Keep [the caches](/cold-start#compile-cache) on persistent storage.
 
 <a id="run-inkling2-mini"></a>
 <a id="configs"></a>
 
 <DeployCommand extra="qwen3" request="reply" checkpoints={[
   {"key": "inkling2_mini", "label": "Inkling-2-Mini", "anchor": "run-inkling2-mini", "weights": "https://huggingface.co/thinkingmachines/Inkling-2-Mini",
-   "note": "The default configs target one B300 (9,472 KV pages take ~222 GiB). On B200 (180–192 GB HBM), lower the KV cache cap using the 32K settings above. On Hopper (H100, H200), also use [qwen3,humming] and skip the tml-fa4 install.",
+   "note": "Every config fits one 80 GB H100. On Hopper (H100, H200), use [qwen3,humming] and skip the tml-fa4 install.",
    "setup": ["uv pip install \"quack-kernels==0.6.5\" \"flash-attn-4-forward @ git+https://github.com/vllm-project/tml-fa4@2133206ae50288d266dd2b82edfc7cf0cca01006\""],
    "configs": [
      {"file": "inkling2_mini.yaml", "gpus": 1, "name": "Default", "layout": "1 GPU", "use": "Contexts up to 1,048,576 tokens and up to 256 requests at a time, with prompt and decode steps captured."},
-     {"file": "inkling2_mini_dspark.yaml", "gpus": 1, "name": "DSpark", "layout": "1 GPU", "use": "Speculative decoding with the bundled 3-layer DSpark drafter (k=7) at the same 1,048,576-token context."},
+     {"file": "inkling2_mini_dspark.yaml", "gpus": 1, "name": "DSpark", "layout": "1 GPU", "use": "Speculative decoding with the bundled 3-layer DSpark drafter (k=7) at the same 1,048,576-token context, for up to 128 requests at a time."},
      {"file": "inkling2_mini_vision.yaml", "gpus": 1, "name": "Vision", "layout": "1 GPU", "use": "Text and still images with the colocated vision encoder and 1,048,576-token context."},
-     {"file": "inkling2_mini_dspark_vision.yaml", "gpus": 1, "name": "DSpark + Vision", "layout": "1 GPU", "use": "Text and still images with the bundled DSpark drafter (k=7) and colocated vision encoder."}]}
+     {"file": "inkling2_mini_dspark_vision.yaml", "gpus": 1, "name": "DSpark + Vision", "layout": "1 GPU", "use": "Text and still images with the bundled DSpark drafter (k=7) and colocated vision encoder, contexts up to 786,432 tokens and up to 64 requests at a time."}]}
 ]} />
 
 ## Send a request {#request}
@@ -115,9 +113,7 @@ print(reply.choices[0].message.tool_calls)
 
 ### Chat with images {#vision}
 
-Start the server with `inkling2_mini_vision.yaml`, or `inkling2_mini_dspark_vision.yaml` for [speculative decoding](#dspark). Both configs set `model_kwargs.vision: true`, place `vision_encoder` beside `LLM` on one B300 and reserve less KV memory to make room for the encoder. A request cannot turn vision on.
-
-The vision config's KV cache needs 216 GiB, which doesn't fit on an H200. To serve it on one H200, [copy the config](/serving#custom-configs) and set `resources.kv_cache.max_num_pages` to `3300`.
+Start the server with `inkling2_mini_vision.yaml`, or `inkling2_mini_dspark_vision.yaml` for [speculative decoding](#dspark). Both configs set `model_kwargs.vision: true` and place `vision_encoder` beside `LLM` on one GPU. A request cannot turn vision on.
 
 Send an `image_url` part with a base64 data URL in a user message to `/v1/chat/completions`. Text and image parts keep their order. This example reads a local file named `scene.png`.
 
@@ -157,7 +153,7 @@ On `/generate` the reply keeps the model's own markers, such as `<|content_think
 
 ## Speculative decoding with DSpark {#dspark}
 
-The checkpoint bundles a 3-layer DSpark drafter (`mtp.safetensors`). To serve it at the same 1,048,576-token context on one B300 with a wheel install, use the packaged config.
+The checkpoint bundles a 3-layer DSpark drafter (`mtp.safetensors`). To serve it at the same 1,048,576-token context with a wheel install, use the packaged config.
 
 ```bash
 config=$(python -c 'from importlib.resources import files; print(files("mstar.default_configs") / "inkling2_mini_dspark.yaml")')
@@ -170,7 +166,7 @@ From the root of a source checkout, use the repository config.
 mstar serve inkling2_mini --config configs/inkling2_mini_dspark.yaml
 ```
 
-Each decode step drafts 7 tokens, the checkpoint's `block_size` minus one, and the target checks them in one forward pass. The drafter samples its drafts at the request's temperature, and the target keeps each one with probability min(1, p/q), so apart from rounding the reply has the distribution it has without drafts, at any temperature. BF16 rounding changes with the number of tokens in a step, so it changes with the load, with or without drafts. It can shift the distribution of sampled replies, and change a reply at temperature 0 where two tokens are nearly tied.
+Each decode step drafts 7 tokens, the checkpoint's `block_size` minus one, and the target checks them in one forward pass. The drafter drafts its most likely token at each position, and the target keeps a draft with the probability it gives that token itself, so apart from rounding the reply has the distribution it has without drafts, at any temperature. BF16 rounding changes with the number of tokens in a step, so it changes with the load, with or without drafts. It can shift the distribution of sampled replies, and change a reply at temperature 0 where two tokens are nearly tied.
 
 `model_kwargs.draft` takes two keys, and refuses any other:
 
