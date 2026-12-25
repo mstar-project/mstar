@@ -526,6 +526,8 @@ def test_a_client_gone_after_a_parallel_tail_releases_it_and_submits_nothing_mor
 
 @requires_audio_duration
 def test_an_undecodable_upload_is_a_400(tmp_path, monkeypatch):
+    from mstar.model.components import media_io as model_media
+
     def refuse(*args, **kwargs):
         raise RuntimeError("Error opening 'long.wav': Format not recognised.")
 
@@ -538,6 +540,9 @@ def test_an_undecodable_upload_is_a_400(tmp_path, monkeypatch):
     decoders = SimpleNamespace(AudioDecoder=_Decoder)
     monkeypatch.setitem(sys.modules, "torchcodec", SimpleNamespace(decoders=decoders))
     monkeypatch.setitem(sys.modules, "torchcodec.decoders", decoders)
+    # torchcodec stays selected: with a decoder this broken, the process would pick PyAV, which reads the file
+    torchcodec = model_media._Decoders(model_media._TorchcodecAudio(), model_media._TorchcodecVideo())
+    monkeypatch.setattr(model_media, "_decoders", lambda: torchcodec)
     server = _Server(tmp_path)
     with pytest.raises(APIError) as refused:
         _transcribe(server, seconds=61)
