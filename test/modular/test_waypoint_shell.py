@@ -630,7 +630,7 @@ def test_the_deployment_check_refuses_an_invalid_world_pool_size(
         validate_deployment(model, yaml.safe_load(pathlib.Path(path).read_text()), path)
 
 
-@pytest.mark.parametrize(("limit", "worlds"), [(2, 1), (8, 4), (2, None)])
+@pytest.mark.parametrize(("limit", "worlds"), [(2, 1), (8, 4)])
 def test_validate_config_yaml_refuses_more_arrivals_than_worlds(
     model, tmp_path, limit, worlds
 ):
@@ -638,27 +638,19 @@ def test_validate_config_yaml_refuses_more_arrivals_than_worlds(
     ``limit`` requests, the ring hands out ``num_sessions``, and the
     difference is refused at ``admit`` until a session is released, which a
     request that never finishes never does. Refused at startup instead.
-
-    ``worlds=None`` is the accidental case: raising
-    ``max_concurrent_requests`` without touching ``resources``, the shape
-    every pre-pool config already has.
     """
-    extra = {"max_concurrent_requests": limit}
-    if worlds is not None:
-        extra |= _sessions(worlds)
+    extra = {"max_concurrent_requests": limit, **_sessions(worlds)}
     path = _write_config(tmp_path, f"over_{limit}_{worlds}.yaml", **extra)
 
     with pytest.raises(ValueError, match=rf"need {limit} sessions of resources\.kv"):
         _validate(model, path)
 
 
-@pytest.mark.parametrize(("limit", "worlds"), [(1, None), (1, 1), (4, 4), (8, 8)])
+@pytest.mark.parametrize(("limit", "worlds"), [(1, None), (2, None), (1, 1), (4, 4), (8, 8)])
 def test_validate_config_yaml_accepts_a_deployment_inside_its_pool(
     model, tmp_path, limit, worlds
 ):
-    """``limit == num_sessions`` is the shape that should be written, at any size.
-    The ``(1, None)`` case is the default deployment, which must keep working
-    unchanged — the pool is a widening, not a migration."""
+    """With no ``num_sessions`` the pool takes ``limit``, and one that equals it is accepted, at any size."""
     extra = {"max_concurrent_requests": limit}
     if worlds is not None:
         extra |= _sessions(worlds)

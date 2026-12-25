@@ -179,6 +179,9 @@ def test_duplex_specs_equal_main_s(deployment):
     pos = by_key[TALKER_POS]
     assert pos.config.rotary_dim is None, "a counter: the talker rotates in torch, at a theta per layer kind"
     expected = _reference_specs(model)
+    if sessions := deployment.get("max_concurrent_requests"):
+        for spec in expected:
+            spec.size_for(sessions)
     apply_yaml_overrides(expected, deployment)
     main_pos = next(spec for spec in expected if spec.resource_key == TALKER_POS)
     by_key[TALKER_POS] = replace(pos, config=replace(pos.config, rotary_dim=main_pos.config.rotary_dim))
@@ -527,23 +530,19 @@ PER_SESSION_POOLS = (MAMBA_STATE, ENCODER_STATE, ENCODER_FRONT, CODEC_STATE, TAL
 @pytest.mark.parametrize("key", PER_SESSION_POOLS)
 def test_duplex_refuses_a_cap_past_any_per_session_pool(key, caplog):
     """Every session holds a slot in each Value's pool and in ``encoder_kv``, and its nano and talker pages, from start
-    to end, through the layouts a request with the longest system prompt gets, with both loops at their cap. A cap of
-    33 needs each slot pool raised past its default 32 sessions, and a deployment that misses one is refused at
-    startup, naming it. A session reserves its pages at admission, so past what a page pool holds it waits there, which
-    startup logs, naming the pool."""
+    to end, through the layouts a request with the longest system prompt gets, with both loops at their cap. The slot
+    pools take the cap's sessions, and a deployment that sets one smaller is refused at startup, naming it. A session
+    reserves its pages at admission, so past what a page pool holds it waits there, which startup logs, naming the
+    pool."""
     model = _model()
-    raised = {pool: {"max_slots": 34} for pool in (MAMBA_STATE, ENCODER_STATE, ENCODER_FRONT, CODEC_STATE, TALKER_PREV)}
-    raised[ENCODER_KV] = {"max_slots": 33}
-    raised[NANO_KV] = {"max_num_pages": 1 + 33 * 20}
-    raised[TALKER_KV] = {"max_num_pages": 1 + 33 * 32}
-    assert raised.keys() == set(PER_SESSION_POOLS)
-    model.validate_config_yaml({"max_concurrent_requests": 33, "resources": raised}, "c.yaml")
-    del raised[key]
-    config = {"max_concurrent_requests": 33, "resources": raised}
-    if key in (NANO_KV, TALKER_KV):
+    pages = {NANO_KV: {"max_num_pages": 1 + 33 * 20}, TALKER_KV: {"max_num_pages": 1 + 33 * 32}}
+    model.validate_config_yaml({"max_concurrent_requests": 33, "resources": pages}, "c.yaml")
+    if key in pages:
+        del pages[key]
         caplog.set_level(logging.INFO)
-        model.validate_config_yaml(config, "c.yaml")
+        model.validate_config_yaml({"max_concurrent_requests": 33, "resources": pages}, "c.yaml")
         assert f"resources.{key} holds fewer than max_concurrent_requests (33)" in caplog.text
     else:
+        config = {"max_concurrent_requests": 33, "resources": {**pages, key: {"max_slots": 32}}}
         with pytest.raises(ValueError, match=f"33 concurrent requests .* resources.{key}"):
             model.validate_config_yaml(config, "c.yaml")

@@ -127,6 +127,9 @@ class BoundedKVSpec(NodeResourceSpec):
         return [f"bounded KV {self.resource_key!r} takes no split steps, so node {node!r} can't split them: run it on "
                 "TP ranks alone"]
 
+    def size_for(self, requests: int) -> None:
+        self.config.max_slots = requests
+
     def capacity_problem(
         self, requests: int, request: ResourceReqConfig | None, axis_sizes: Sequence[Mapping[str, int]] = (),
     ) -> str | None:
