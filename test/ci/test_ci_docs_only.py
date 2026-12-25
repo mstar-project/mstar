@@ -16,8 +16,9 @@ import yaml
 REPO_ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = yaml.safe_load((REPO_ROOT / ".github/workflows/ci.yml").read_text())
 JOBS = WORKFLOW["jobs"]
-GATED = {"cpu-tests", "dynamo-smoke", "rust-cargo", "rust-interop"}
-GATE = "${{ !cancelled() && needs.changes.outputs.docs_only != 'true' }}"
+GATED = {"rust-wheel", "cpu-tests", "dynamo-smoke", "rust-cargo", "rust-interop"}
+NEED_THE_WHEEL = {"cpu-tests", "rust-interop"}
+GATE = "!cancelled() && needs.changes.outputs.docs_only != 'true'"
 
 
 def step(job, name):
@@ -45,8 +46,17 @@ class TestDocsOnlyGate(unittest.TestCase):
         gated = {name for name, job in JOBS.items() if "docs_only" in str(job.get("if", ""))}
         self.assertEqual(gated, GATED, "build must keep running: test/ci holds the docs checks")
         for name in GATED:
-            self.assertEqual(JOBS[name]["if"], GATE, name)
+            wheel = " && needs.rust-wheel.result == 'success'" if name in NEED_THE_WHEEL else ""
+            self.assertEqual(JOBS[name]["if"], f"${{{{ {GATE}{wheel} }}}}", name)
             self.assertIn("changes", JOBS[name]["needs"], name)
+
+    def test_the_tp_simulation_reports_under_its_own_name_on_every_event(self):
+        # a required check with no job behind it, so the job runs and the gate skips its steps
+        job = JOBS["tp-sim"]
+        self.assertEqual((job["name"], job["if"]), ("CPU Core (TP lockstep sim)", "${{ !cancelled() }}"))
+        self.assertEqual(job["env"]["WANTED"], "${{ needs.changes.outputs.docs_only != 'true' }}")
+        for s in job["steps"]:
+            self.assertIn("env.WANTED == 'true'", s["if"], s)
 
     def test_the_required_checks_run_on_every_event(self):
         for name in ("cpu-core", "rust-transport"):
@@ -88,12 +98,15 @@ class TestRequiredChecks(unittest.TestCase):
         return run_bash(step(job, "")["run"], env).returncode == 0
 
     def test_cpu_core_passes_a_docs_only_skip_and_nothing_else(self):
-        self.assertTrue(self.passes("cpu-core", TESTS="success", DOCS_ONLY="false"))
-        self.assertTrue(self.passes("cpu-core", TESTS="success", DOCS_ONLY=""))
-        self.assertTrue(self.passes("cpu-core", TESTS="skipped", DOCS_ONLY="true"))
-        for tests, docs_only in (("skipped", "false"), ("skipped", ""), ("failure", "true"),
-                                 ("cancelled", "true"), ("cancelled", "false")):
-            self.assertFalse(self.passes("cpu-core", TESTS=tests, DOCS_ONLY=docs_only), (tests, docs_only))
+        self.assertTrue(self.passes("cpu-core", SIM="success", TESTS="success", DOCS_ONLY="false"))
+        self.assertTrue(self.passes("cpu-core", SIM="success", TESTS="success", DOCS_ONLY=""))
+        self.assertTrue(self.passes("cpu-core", SIM="success", TESTS="skipped", DOCS_ONLY="true"))
+        for sim, tests, docs_only in (("success", "skipped", "false"), ("success", "skipped", ""),
+                                      ("success", "failure", "true"), ("success", "cancelled", "true"),
+                                      ("success", "cancelled", "false"), ("failure", "success", "false"),
+                                      ("skipped", "success", "false"), ("skipped", "skipped", "true")):
+            self.assertFalse(self.passes("cpu-core", SIM=sim, TESTS=tests, DOCS_ONLY=docs_only),
+                             (sim, tests, docs_only))
 
     def test_rust_transport_passes_a_docs_only_skip_and_nothing_else(self):
         self.assertTrue(self.passes("rust-transport", CARGO="success", INTEROP="success", DOCS_ONLY="false"))

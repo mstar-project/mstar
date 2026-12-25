@@ -21,7 +21,7 @@ IS_COLLECTED = SELECTOR_NS["is_collected"]
 SHARDS = runpy.run_path(str(REPO_ROOT / "scripts/ci/shard_plugin.py"))  # the CPU Core shards (MSTAR_CI_SHARD)
 # pytest's default python_files
 TEST_MODULE_PATTERNS = ("test_*.py", "*_test.py")
-# runs in its own CPU Core shard, beside the rest
+# runs in a job of its own, beside the CPU Core shards
 TP_SIM = "test/modular/test_tp_async_lockstep_sim.py"
 
 # test/cpu-core.txt as it was when CPU Core stopped reading it. Every module
@@ -296,9 +296,8 @@ class CpuSelectionTests(unittest.TestCase):
         total = int(total.pop())
         self.assertEqual(sorted(listed), [f"{i}/{total}" for i in range(1, total + 1)],
                          "a CPU Core shard would be missing or run twice")
-        self.assertEqual([leg for leg in legs if ("shard" in leg) == ("args" in leg)], [],
-                         "a leg needs exactly one of shard (the shared CPU_CORE) and args (its own)")
-        # what the shards run: the job's CPU_CORE, through the run step's `matrix.args || env.CPU_CORE`
+        self.assertEqual([leg for leg in legs if "shard" not in leg], [], "a leg without a shard would run every file")
+        # what the shards run: the job's CPU_CORE, through the run step's `env.CPU_CORE`
         cpu_core = job[job.index("      CPU_CORE: >-") + 1:]
         cpu_core = " ".join(x.strip() for x in cpu_core[:next(i for i, x in enumerate(cpu_core)
                                                               if not x.startswith(" " * 8))])
@@ -311,7 +310,7 @@ class CpuSelectionTests(unittest.TestCase):
         env = {key: value(text) for key, _, text in (x.partition(": ") for x in keys if ": " in x and x[0] != "#")}
         self.assertEqual((env.get("MSTAR_CI_SHARD"), env.get("PYTHONPATH")), ("${{ matrix.shard }}", "scripts/ci"),
                          "the shards wouldn't pick their files, or -p wouldn't find the plugin")
-        self.assertTrue(any(value(x).endswith("${{ matrix.args || env.CPU_CORE }}") for x in step
+        self.assertTrue(any(value(x).endswith("${{ env.CPU_CORE }}") for x in step
                             if not x.strip().startswith("#")),
                         "the shards would run without the shared CPU_CORE arguments")
         modules = [path for path in repo_test_modules() if IS_COLLECTED(path, EXPANDED_PATHS)]
@@ -351,12 +350,13 @@ class CpuSelectionTests(unittest.TestCase):
         commands = [line.strip() for line in workflow if not line.strip().startswith("#")]
         self.assertIn(" ".join(CPU_TEST_PATHS), commands)
 
-    def test_the_tp_simulation_runs_in_its_own_shard(self):
+    def test_the_tp_simulation_runs_in_a_job_of_its_own(self):
         workflow = (REPO_ROOT / ".github/workflows/ci.yml").read_text()
         self.assertTrue((REPO_ROOT / TP_SIM).is_file())
         self.assertTrue(IS_COLLECTED(TP_SIM, EXPANDED_PATHS))
         self.assertIn(f"--ignore={TP_SIM}", workflow)
-        self.assertIn(f"args: -n 3 {TP_SIM}", workflow)
+        job = workflow[workflow.index("\n  tp-sim:\n"):workflow.index("\n  cpu-core:\n")]
+        self.assertRegex(job, rf"python -m pytest [^#]* -n 3 {re.escape(TP_SIM)}\n")
 
     def test_real_manifest_excludes_only_documented_incompatible_modules(self):
         excluded = manifest_lines("test/cpu-mac-exclude.txt")
