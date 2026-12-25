@@ -7,6 +7,9 @@ before the KV it continues from, and the pool's memory moves between the two as 
 
 A state's pages are in the index, free to evict, from the moment they are taken, under a name nothing looks up until the
 KV page it ends on is cached. So saving one never takes room from a request. A lease does, while it lasts.
+
+With host pages, a state is copied to the host as the KV pages are, once its request has ended. Until then the request
+may still save one further on.
 """
 
 from __future__ import annotations
@@ -124,7 +127,8 @@ class StatePages:
                 if arena.num_free < n:
                     kv._evict(n - arena.num_free)
                 pages = arena.acquire(n)
-                self._keep_off_host(name)
+                if kv._host_writes is not None:
+                    kv._host_writes.keep_off_host(name)
                 index.insert(name, pages[0], rest=pages[1:])
                 arena.release(pages[:1])
             return pages
@@ -152,8 +156,16 @@ class StatePages:
             if index.entry(name) != pages or parent is None or self.find(key) is not None:
                 return False
             index.rename(name, self.filed(key), parent)
-            self._keep_off_host(self.filed(key), instead_of=name)
+            if kv._host_writes is not None:
+                kv._host_writes.evicted([name])
             return True
+
+    def copy_to_host(self, name: bytes) -> None:
+        """Queue the filed state ``name`` for its copy to the host, if it's still cached."""
+        writes = self._kv._host_writes
+        with self._kv._lock:
+            if writes is not None and self._kv._index.page_for(name) is not None:
+                writes.queue(name)
 
     def touch(self, pages: list[int]) -> None:
         with self._kv._lock:
@@ -171,6 +183,8 @@ class StatePages:
             states = [entry for states in kv._states.values() if (entry := states.find(key)) is not None]
             if index.children(page) - len(states) <= 1:
                 index.put_first(pages[0])
+                if kv._host_writes is not None:
+                    kv._host_writes.put_first(self.filed(key))
 
     def drop(self, name: bytes, pages: list[int]) -> None:
         """Evict the state, if ``pages`` still hold it and nothing has leased it."""
@@ -179,13 +193,6 @@ class StatePages:
             kv._index.drop([(name, pages[0])])
             if kv._host_writes is not None and kv._index.entry(name) is None:
                 kv._host_writes.evicted([name])
-
-    def _keep_off_host(self, name: bytes, instead_of: bytes | None = None) -> None:
-        writes = self._kv._host_writes
-        if writes is not None:
-            writes.keep_off_host(name)
-            if instead_of is not None:
-                writes.evicted([instead_of])
 
     # Copies are queued on the caller's stream
 

@@ -209,7 +209,7 @@ class Rebuild(NamedTuple):
 
 # What may be queued for the host at once. The device has one device-to-host copy engine, which runs one copy at a
 # time, whatever their streams' priorities. This bounds how long a step's output copy waits behind the others (about
-# 1 ms on an H100).
+# 1 ms on an H100). A saved recurrent state goes whole, even one that is larger.
 _WRITE_BYTES = 32 << 20
 
 

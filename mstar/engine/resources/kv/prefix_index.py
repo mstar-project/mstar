@@ -92,7 +92,7 @@ class PrefixIndex:
         if rest is not None:
             self._rest[page] = rest
             self._num_rest += len(rest)
-        self._arena.seal([page])
+        self._arena.seal([page, *(rest or ())])
         self._arena.retain([page])
         if self._arena.index is self and self._arena.owners(page) > 2:
             # `PageArena.retain` calls `set_shared` only when a page goes from one owner to two, so a page
