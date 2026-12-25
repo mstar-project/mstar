@@ -712,6 +712,12 @@ class Glm5NextLLMSubmodule(ARNodeSubmodule):
             check_stop_buffers={"new_token": new_tokens, "text_inputs": new_tokens},
         )
 
+    def inline_signals(self, graph_walk: str) -> dict[str, str]:
+        # an MTP step sends several tokens per chat, and a value holds one
+        if graph_walk == "decode" and not self.mtp_k:
+            return {"new_token": "new_token"}
+        return super().inline_signals(graph_walk)
+
     def spanned_outputs(self, graph_walk: str) -> frozenset[str]:
         # a verify step's tokens: fewer than the block's k + 1 unless every draft was accepted
         if self.mtp_k > 0 and graph_walk == "decode":
