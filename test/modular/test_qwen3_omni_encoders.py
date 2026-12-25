@@ -336,30 +336,14 @@ def test_two_requests_in_one_vision_step_each_get_their_rows(vision_pair, replay
                 torch.testing.assert_close(got, ref, atol=1e-4, rtol=1e-4)
 
 
-def test_vision_requests_share_a_step_only_if_a_full_one_fits_a_replay(vision_pair):
-    """Eight of the largest image or clip that packs fit one replay. One patch
-    row or frame more is a scheduler group of its own, so a burst of them
-    doesn't hold every request's embeddings until the last is encoded."""
-    from mstar.testing_utils.engine import make_engine, make_mgmt
-
+def test_vision_requests_share_a_step_up_to_what_one_replay_takes(vision_pair):
+    """The scheduler's patches and frames of a step are a replay's, and a request's are what it runs."""
     _, sub, ragged = vision_pair
-    n = sub.MAX_BATCH_SIZE
-    width, frames = sub.BLOCK_LOOP_PATCH_BUCKETS[-1] // n // 4, ragged.max_segments_per_step // n
-    for grid in ([1, 4, width], [frames, 4, 4]):
-        assert sub.cg_key_info("prefill_vision", {1: _fwd(grid=grid)}) is None
-        t, h, w = grid
-        row = SimpleNamespace(input_seq_len=t * h * w, resource_step_info={"main": (h * w,) * t})
-        assert sub._fits_capture([row] * n)
-    wide, clip = _fwd(grid=[1, 4, width + 2]), _fwd(grid=[frames + 1, 4, 4])
-    assert sub.cg_key_info("prefill_vision", {2: wide}) == (2,)
-    assert sub.cg_key_info("prefill_vision", {3: clip}) == (3,)
-
-    engine = make_engine(
-        _submodules={"vision_encoder": make_mgmt(sub, piecewise_runners={VISION_BLOCK_LOOP: object()})},
-    )
-    assert engine.splits_by_capture_key("vision_encoder", "prefill_vision")
-    assert engine.capture_group("vision_encoder", "prefill_vision", 2, wide) == (2,)
-    assert engine.capture_group("vision_encoder", "prefill_vision", 1, _fwd(grid=[1, 4, width])) is None
+    patches, frames = sub.step_capacity("prefill_vision")
+    assert patches == sub.BLOCK_LOOP_PATCH_BUCKETS[-1] and frames == ragged.max_segments_per_step
+    assert sub.step_load("prefill_vision", _fwd(grid=[2, 4, 6])) == (48, 2)
+    row = SimpleNamespace(input_seq_len=patches // 2, resource_step_info={"main": (patches // 2,)})
+    assert sub._fits_capture([row] * 2) and not sub._fits_capture([row] * 3)
 
 
 def test_vision_capture_refuses_more_frames_than_a_replay_plans(vision_pair):

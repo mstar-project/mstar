@@ -56,6 +56,9 @@ class _FakeEngine:
         """None is no cap: these tests are about the TP-follow FIFO, not caps."""
         del node_name, graph_walk
 
+    def step_capacity(self, node_name, graph_walk):
+        return None
+
     def splits_by_capture_key(self, node_name, graph_walk):
         return False
 
