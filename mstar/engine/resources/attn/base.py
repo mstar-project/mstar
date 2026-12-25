@@ -208,7 +208,7 @@ def refuse_kernel_dtype(dtype: torch.dtype, backend: AttnBackend, resource_key: 
 
 
 def vllm_decode_geometry_refusal(device: torch.device, head_dim: int, dtype: torch.dtype) -> str | None:
-    """The device and pages vLLM's decode launch takes, for a draft block as for a read with a bias."""
+    """The device and pages vLLM's decode launch takes."""
     if current_platform.cuda_capability(device) is None:
         return "vLLM's decode kernels run on NVIDIA GPUs"
     if dtype is not torch.bfloat16:
@@ -631,7 +631,6 @@ class AttentionManager(AttentionResource):
             sliding_window=spec.config.sliding_window,
             layers=spec.config.layers,
             sm_scale=spec.config.sm_scale,
-            verify_span=spec.config.verify_span,
             fa4=fa4,
             decode=decode,
         )

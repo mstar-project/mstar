@@ -472,10 +472,7 @@ class Worker:
         labels = model.kv_labels() if model is not None else {}
         # key -> node -> its `NodeWrites`
         self._kv_writes = {}
-        self._window_pools = {}
         for kv in self.engine_manager.engine.paged_kv_caches():
-            if kv.nodes & self._rebuilds.nodes and len(kv.cache.config.groups) > 1:
-                self._window_pools[kv.key] = kv
             self._kv_writes[kv.key] = node_writes(labels.get(kv.key, {}), kv.nodes, my_walks)
             kv.cache.local_loops = {loop for writes in self._kv_writes[kv.key].values() for loop in writes.loops}
 
@@ -483,11 +480,7 @@ class Worker:
         kv_configs = {key: config for key, config in configs.items() if isinstance(config, KVReqConfig)}
         layouts = {key: config.keyed_layouts() for key, config in kv_configs.items()}
         unpausable = any(config.unpausable for config in kv_configs.values())
-        no_room = {
-            key for key, kv in self._window_pools.items()
-            if key in kv_configs and not kv_configs[key].fits_rebuild(kv.nodes, kv.cache.config)
-        } if self._window_pools and not unpausable else ()
-        ingested = self._rebuilds.ingest_request(request_id, self._kv_writes, layouts, unpausable, no_room=no_room)
+        ingested = self._rebuilds.ingest_request(request_id, self._kv_writes, layouts, unpausable)
         for key, rebuildable in ingested.rebuildable.items():
             if key in configs:
                 configs[key].rebuildable = rebuildable

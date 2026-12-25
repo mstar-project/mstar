@@ -928,28 +928,19 @@ class PagedAttend(OpBinding):
         return super().for_mask(mask)
 
     def specs(self, array: Array, key: str, read: Read) -> list[NodeResourceSpec]:
-        if isinstance(read.mask, Window):
-            window = read.mask.size
-        elif isinstance(read.mask, DraftBlock):
-            window = read.mask.window
-        else:
-            window = None
+        windowed = isinstance(read.mask, Window)
         # AttentionConfig.layers counts among the pool's layers
         kv_layer = pool_layers(array)
         return [AttentionSpec(
             resource_key=key, nodes=array.nodes,
             config=AttentionConfig(
                 kv_cache=array.name,
-                sliding_window=window,
-                layers=tuple(kv_layer[layer] for layer in sorted(read_layers(array, read)))
-                if window is not None else None,
+                sliding_window=read.mask.size if windowed else None,
+                layers=tuple(kv_layer[layer] for layer in sorted(read_layers(array, read))) if windowed else None,
                 sm_scale=read.op.scale,
                 # a spec field, so a backend that can't hide keys refuses it at startup (`_refuse_unread`)
                 hide_last=read.mask.hide_last if isinstance(read.mask, DraftBlock) else 0,
                 verify_span=array.verify_span,
-                # where it changes the plan alone, a window counted back from the row's end or a verify block, so a
-                # plain bidirectional read still shares its layers' resource with a causal one
-                block_queries=not read.mask.uses_query_position and (window is not None or array.verify_span > 1),
                 position_bias=read.op.position_bias,
                 sinks=read.op.sinks,
                 output_gate=read.op.gate,
@@ -957,8 +948,7 @@ class PagedAttend(OpBinding):
         )]
 
     def steps(self, array: Array, key: str, read: Read, declared: ArrayStep, segments, steps: dict[str, Any]) -> None:
-        steps[key] = AttentionStep(segments=segments, causal=read.mask.uses_query_position, verify=declared.verify,
-                                   fixed_layout=declared.fixed_layout)
+        steps[key] = AttentionStep(segments=segments, causal=read.mask.uses_query_position, verify=declared.verify)
 
     def apply(self, spec: NodeResourceSpec | None, settings: Mapping[str, Any]) -> None:
         """The decode keys go through the spec's own YAML path and its checks, as they do under `resources:`."""
@@ -1487,6 +1477,10 @@ class Rewind(OpBinding):
     move their stream back by what its row didn't keep, before anything reads its length again."""
 
     def check(self, array: Array, key: str, verify: Verify) -> None:
+        windowed = sorted(name for name, read in array.reads.items() if isinstance(read.mask, Window))
+        if windowed:
+            raise _no_layout(array, f"verify_span {verify.span} beside Window reads {windowed}, whose pool keeps KV "
+                                    "groups, and `KVManager.correct_len` moves no grouped stream")
         if len(array.nodes) > 1:
             raise _no_layout(array, f"verify_span {verify.span} on nodes {sorted(array.nodes)}: a step publishes its "
                                     "lengths before the next admit takes its rejected entries back, so another node "
@@ -1495,17 +1489,22 @@ class Rewind(OpBinding):
     def resource(self, array: Array, key: str) -> str:
         return array.name
 
-    @staticmethod
-    def scratch(span: int) -> int:
-        """From one entry short of the cap, the final block can write ``span`` entries, and the next block
-        already in flight can write another ``span`` before the stop lands."""
-        return 2 * span - 1
-
     def rows(self, layout: Layout, span: int) -> Layout:
-        return replace(layout, scratch=max(layout.scratch, self.scratch(span)))
+        """The rows a request's ``layout`` takes in the pool. Its growth counts the entries a row keeps, and a verify
+        block writes ``span`` entries from the kept length before the settle takes the rejected ones back. The worker
+        has built the next step before a step's stop lands, so after a step that keeps ``cap - 1`` entries in all,
+        one that keeps its whole block and stops, the step after it writes ``span`` more: ``2 * span - 1`` past
+        the kept entries, scratch, which admission reserves."""
+        return replace(layout, scratch=max(layout.scratch, 2 * span - 1))
 
     def attach(self, handle: ArrayHandle, key: str, run: Any) -> None:
         """Give ``handle`` the run of its verify steps over ``run``, the array's pool."""
+        # `check` sees only the array's own reads, and a sliding-window attention the node declares beside them groups
+        # the pool too
+        groups = len(run.config.groups)
+        if groups > 1:
+            raise _no_layout(handle.array, f"verify_span {handle.array.verify_span} over pool {key!r}, which keeps "
+                                           f"{groups} KV groups, and `KVManager.correct_len` moves no grouped stream")
         handle.verify = RewindRun(handle, run)
 
 
@@ -4364,24 +4363,18 @@ class ValueStorage(Storage):
         ops = _op_specs(array, bound)
         # an update the model's kernels run on the blocks, which write its snapshots there too (`snapshot_rows`)
         by_caller = any(each.binding.writes_snapshots(each.declared) for each in bound)
-        kv_cache, kv_peers = None, ()
+        kv_cache = None
         if by_caller or any(spec.writes_prefix_snapshots for spec in ops):
-            # the snapshots its update kernels take are keyed by the pages of the one paged array on its nodes, or
-            # where a drafter's array sits beside it, the one over the Value's own layers; they sit where the others'
-            # pages end too, as a hit skips its tokens in each
-            paged = [other for other in arrays if storage_of(other).holds_row_entries and other.nodes & array.nodes]
-            holders = paged
-            if len(paged) > 1:
-                holders = [other for other in paged if other.layers == array.layers] or paged
+            # the snapshots its update kernels take are keyed by the pages of the one paged array on its nodes
+            holders = [other for other in arrays if storage_of(other).holds_row_entries and other.nodes & array.nodes]
             mamba_only = not by_caller and all(
                 isinstance(spec, LinearAttnSpec) and spec.config.variant is LinearAttnVariant.MAMBA2
                 for spec in ops if spec.writes_prefix_snapshots
             )
             if len(holders) == 1 and array.nodes <= holders[0].nodes:
                 kv_cache = holders[0].name
-                kv_peers = tuple(sorted(other.name for other in paged if other.name != kv_cache))
             elif not (mamba_only and not holders):
-                raise _no_layout(array, f"its nodes must hold one append-only array, or one over its layers, the one "
+                raise _no_layout(array, f"its nodes must hold one append-only array, the one "
                                         f"RecurrentStateConfig.kv_cache links to, and they hold "
                                         f"{[other.name for other in holders]}")
         layouts = _field_layouts(array, bound)
@@ -4394,7 +4387,6 @@ class ValueStorage(Storage):
                 num_layers=len(array.layers),
                 blocks=blocks,
                 kv_cache=kv_cache,
-                kv_peers=kv_peers,
                 caller_snapshots=by_caller,
                 labels=tuple(sorted(array.labels)),
                 prefill_rewrites=array.prefill_rewrites,

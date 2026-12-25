@@ -108,9 +108,7 @@ class ChunkingManagement:
 
     def configure(self, model: "Model", model_config: Mapping[str, Any]) -> frozenset[str]:
         """Bind the model's policies under the serving config's ``max_batch_tokens``,
-        ``can_override_mixed_max_tokens`` and ``min_chunk_tokens``: the one setup a worker
-        runs (`EngineManager.create`) and the conductor counts pages under
-        (`deployment_chunking`), so the two cut prompts alike.
+        ``can_override_mixed_max_tokens`` and ``min_chunk_tokens``.
 
         Chunked prefill is not supported under SP yet; refusing there would take SP away
         from every model that chunks, so a node of a node group with sequence parallelism
@@ -271,10 +269,8 @@ class ChunkingManagement:
 
     def max_chunk_tokens(self, node_name: str, graph_walk: str) -> int | None:
         """The most tokens a step runs of one prompt row of ``graph_walk`` on ``node_name``, None where its prompts
-        run whole. A step runs under its walk's budget, or the combined walk's it belongs to, and the scheduler cuts a
-        chunkable row to what that budget leaves, never past it, since ``min_chunk_tokens`` is under it
-        (`batch_builder._run_head`); a walk cap only cuts it shorter. A row that may run under no budget runs whole.
-        Not `max_step_tokens`, which bounds a whole step of many rows."""
+        run whole. A step runs under its walk's budget, or that of the combined walk it belongs to, and the scheduler
+        cuts a chunkable row to what is left of that budget (`batch_builder._run_head`)."""
         if not self.chunkable(node_name, graph_walk):
             return None
         walks = {graph_walk, self._combined_walk_of.get((node_name, graph_walk), graph_walk)}

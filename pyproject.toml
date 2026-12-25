@@ -541,7 +541,6 @@ exclude = ["tests*", "benchmark*", "examples*", "mstar_sim*"]
 # `mstar serve <model>` works from a pip install.
 [tool.setuptools.package-data]
 "mstar.utils.fused_moe" = ["csrc/*.cu", "csrc/*.cuh", "csrc/*.h", "csrc/*.cpp"]
-"mstar.model.inkling2.ops" = ["csrc/*.cpp", "csrc/*.h", "csrc/inkling2/*.cu"]
 "mstar.model.inkling2.ops.experts" = ["*.cu"]
 "mstar.kernels" = ["tables/*/*.json"]
 "mstar.default_configs" = ["*.yaml"]

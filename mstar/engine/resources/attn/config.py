@@ -137,10 +137,8 @@ class AttentionConfig:
             raise ValueError("sliding_window must be a positive integer or None")
         if type(self.hide_last) is not int or self.hide_last < 0:
             raise ValueError(f"hide_last must be an int >= 0, got {self.hide_last!r}")
-        if self.hide_last and self.sliding_window is not None and self.sliding_window <= self.hide_last:
-            raise ValueError(
-                f"sliding_window ({self.sliding_window}) must be greater than hide_last ({self.hide_last})"
-            )
+        if self.hide_last and self.sliding_window is not None:
+            raise ValueError("hide_last cuts a non-causal step's keys, and a sliding_window attends causally")
         if self.layers is not None:
             self.layers = tuple(self.layers)
             if self.sliding_window is None:
@@ -357,9 +355,8 @@ def derive_kv_groups(name: str, cfg: KVConfig, specs: Mapping[str, NodeResourceS
     if not paged:
         return problems
     window, layers = (windows[0], tuple(sorted(window_of))) if window_of and not problems else (None, ())
-    verify_span = max((getattr(reader.config, "verify_span", 1) for reader in readers.values()), default=1)
     try:
-        cfg.keep_window(window, layers, verify_span=verify_span, key_block=REL_BIAS_KEY_BLOCK if rel_bias else None)
+        cfg.keep_window(window, layers, key_block=REL_BIAS_KEY_BLOCK if rel_bias else None)
     except ValueError as e:
         problems.append(str(e))
         cfg.keep_window(None, ())
@@ -483,7 +480,7 @@ class AttentionStep(ResourceStep):
     # bucket plans the layout the bucket was captured with (a DiT's denoise step,
     # where every row, padding rows included, spans its bucket's tokens). Lets a
     # ragged resource capture a kernel that bakes the layout into the graph; the
-    # same holds for a draft block whose queries see the same keys (`block_queries`).
+    # other attention resources ignore it.
     fixed_layout: bool = False
     # A verify step (`ArrayStep.verify`): each row's block of at most the config's ``verify_span``
     # queries. Its mask is ``causal``'s; FlashInfer runs it on its ``verify_backend``, and the

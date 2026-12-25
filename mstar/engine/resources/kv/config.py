@@ -193,12 +193,9 @@ class PagedKVConfig(KVConfig):
     draft_span: int = field(default=0, init=False, repr=False, compare=False)
     # the groups as `keep_window` derived them, which a placement re-pages (`placed_groups`)
     _kept_groups: tuple["KVGroup", ...] = field(default=(), init=False, repr=False, compare=False)
-    # The deployment's, never the YAML's (`apply_yaml_overrides` doesn't take it): walk -> the most tokens a step writes
-    # of one row of it (`ChunkingManagement.max_chunk_tokens`), for each walk the deployment cuts into chunks on every
-    # node of the pool (`model.base.bound_window_chunks`). A window group holds its window and one step, so a chunked
-    # prompt's window holds a chunk past the window rather than the whole prompt. Empty, every step may write a whole
-    # prompt. An init field, so a `replace` of the config keeps it.
-    max_chunk_tokens: dict[str, int] = field(default_factory=dict, repr=False, compare=False)
+    # walk -> the most tokens a step writes of one row of it, for each walk the deployment cuts into chunks
+    # (`model.base.bound_window_chunks`): a window group then holds its window and a chunk, not a whole prompt
+    max_chunk_tokens: dict[str, int] = field(default_factory=dict, init=False, repr=False, compare=False)
     # set from ``resources.<key>.quant``. None stores the pool in ``dtype``.
     quant: KVQuant | None = field(default=None, init=False)
 
@@ -248,16 +245,7 @@ class PagedKVConfig(KVConfig):
 
         ``key_block``: the keys a reading kernel loads from one page at a time, so each group's
         page holds a whole number of them or divides them; a derived page grows k until both
-        groups' do, and a declared ``page_size`` whose groups' don't is refused.
-
-        ``verify_span`` adds a retention margin of ``2 * (verify_span - 1)`` tokens so a
-        speculative verify commit never evicts visible window pages before ``correct_len``
-        rewinds the rejected tail: a stream holds up to ``verify_span - 1`` unsettled entries of
-        each verify step whose correction isn't due yet, two of them where the steps are planned
-        ahead (`RewindRun.set_lag`), and a resident step reads its window off the device's
-        settled length while the host releases by its own (`kv.resident._WindowGroup`)."""
-        if type(verify_span) is not int or verify_span < 1:
-            raise ValueError(f"verify_span must be a positive int, got {verify_span!r}")
+        groups' do, and a declared ``page_size`` whose groups' don't is refused."""
         full = tuple(i for i in range(self.num_layers) if i not in layers)
         if layers and not full:
             raise ValueError("every layer keeps a window; a pool keeps one only beside layers that keep every token")
@@ -285,10 +273,8 @@ class PagedKVConfig(KVConfig):
                     f"pages; use a multiple of {step}"
                 )
             page = tokens * len(full) // len(layers)
-            # the window plus the largest unsettled verify tails, in whole pages: a stream
-            # releases its front pages past it at commit
-            budget = window + 2 * max(verify_span - 1, 0)
-            groups += (KVGroup(tuple(layers), page, RetentionPolicy(context_budget=-(-budget // page) * page)),)
+            # the window in whole pages: a stream releases its front pages past it at commit
+            groups += (KVGroup(tuple(layers), page, RetentionPolicy(context_budget=-(-window // page) * page)),)
         if not whole_blocks(*(group.page_size for group in groups)):
             raise ValueError(
                 f"page_size {self.page_size} gives {'/'.join(str(group.page_size) for group in groups)}-token pages, "
@@ -438,8 +424,7 @@ class PagedKVConfig(KVConfig):
 
     def stream_pages(self, layout: "StreamLayout", caps: Mapping[str, int]) -> int:
         """The most arena pages a stream laid out as ``layout`` holds at ``caps``: its pages in
-        every group, each window group's under that group's retention, a chunked walk's steps
-        at most `max_chunk_tokens` long."""
+        every group, each window group's under that group's retention."""
         first, *later = self.groups
         return layout.pages(caps, first.page_size) + sum(
             layout.pages(caps, group.page_size, group.retention, self.max_chunk_tokens) for group in later
@@ -919,25 +904,6 @@ class KVReqConfig(ResourceReqConfig):
         layouts = self.kv_layout or {}
         return sum(pool.stream_pages(layouts[label], caps) for label in self.opened_labels(nodes) if label in layouts)
 
-    def fits_rebuild(self, nodes: Collection[str], pool: PagedKVConfig) -> bool:
-        """Whether a cold rebuild fits alone, even after the last prefill row has grown by every sampled id.
-
-        Moving growth into that row leaves total slots unchanged but can increase the window held before commit.
-        The row's end and its width up to the walk's chunk limit only grow, so sizing it at the cap covers every
-        earlier drop. A request that fits normally but fails this check must keep its KV on device or on the host.
-        """
-        caps = self.loop_caps or {}
-        remaining = dict.fromkeys(caps, 0)
-        layouts = self.kv_layout or {}
-        pages = 0
-        for label in self.opened_labels(nodes) & layouts.keys():
-            layout = layouts[label]
-            if layout.spans and layout.growth:
-                pages += pool.stream_pages(layout.rebuilt(layout.slots(caps)), remaining)
-            else:
-                pages += pool.stream_pages(layout, caps)
-        return pages <= pool.request_pages
-
     def get_publish_labels(
         self,
         node: str | None,
@@ -1165,13 +1131,6 @@ class KVSpec(NodeResourceSpec):
     def keeps_prefix_cache(self, world_size: int, checkpoint_named: bool) -> bool:
         return isinstance(self.config, PagedKVConfig) and self.config.keeps_prefix_cache(world_size, checkpoint_named)
 
-    @property
-    def restores_prefix(self) -> bool:
-        # a paged pool holds each token's KV, which it serves a hit only from its own cache: one that keeps none (a
-        # drafter's turned off, or off for its window beside a host tier) shuts every cache on its nodes
-        # (`unrestorable`), or a hit there would skip tokens it never saw
-        return isinstance(self.config, PagedKVConfig)
-
     def routing_mirror(self, ctx: RoutingContext):
         """A mirror of the prefix cache where it opens and a walk that keys it runs."""
         labels = [label for label, walks in ctx.keyed.items() if ctx.walks.intersection(walks)]
@@ -1306,18 +1265,13 @@ class StreamLayout:
         *spans, last = self.spans
         return replace(self, spans=(*spans, replace(last, length=last.length + grown, advance=last.advance + grown)))
 
-    def tail_pages(self, page_size: int, retention: RetentionPolicy) -> int:
-        """The window plus the largest growth step or scratch write past the prompt."""
-        return retention.max_pages(page_size, max([self.scratch, *(slots for _, slots in self.growth)]))
-
     def pages(
         self, caps: Mapping[str, int], page_size: int, retention: "RetentionPolicy | None" = None,
         max_chunk_tokens: Mapping[str, int] | None = None,
     ) -> int:
         """The most pages the stream can hold, where ``caps`` gives each growth loop's iterations;
         under ``retention`` (the layout's own where None), its window with the largest step past
-        the prefix, where a step of a walk ``max_chunk_tokens`` names writes at most that many
-        tokens of the row (`PagedKVConfig.max_chunk_tokens`)."""
+        the prefix, at most ``max_chunk_tokens`` of a walk it names (`PagedKVConfig.max_chunk_tokens`)."""
         if retention is None:
             retention = self.retention
         peak, end = self.slots(caps) + self.scratch, 0
@@ -1327,27 +1281,19 @@ class StreamLayout:
         pages = -(-peak // page_size)
         if retention is None:
             return pages
-        # Each write holds the window and the step's tokens live then, and no more than the stream has written by its
-        # end. The layout's trailing scratch and a growth loop's step end where the stream's peak does.
-        held = self.tail_pages(page_size, retention)
-        start, end, chunk = 0, 0, None
+        prefix = retention.protected_prefix
+        step, start, end, scratch = self.scratch, 0, 0, 0
         for span in self.spans:
-            # One step writes a span that opens a step and every span after it that doesn't, of one walk.
+            # One step writes a span that opens a step and every span after it that doesn't.
             if span.opens_step:
-                if end and not start:
-                    # every step past the first can follow the growth
-                    end += self._grown(caps)
-                start, chunk = end, (max_chunk_tokens or {}).get(span.walk)
-            if span.scratch:
-                # past what its step wrote before it, all of it live only in a step that writes it whole: a chunked
-                # walk's earlier chunks committed, the chunk holding the span's start at most
-                written = end - start if chunk is None else min(end - start, chunk)
-                held = max(held, min(-(-(end + span.scratch) // page_size),
-                                     retention.max_pages(page_size, written + span.scratch)))
+                start, scratch = end, 0
+            chunk = (max_chunk_tokens or {}).get(span.walk, math.inf)
+            scratch = max(scratch, min(end - start, chunk) + span.scratch)
             end += span.length
-            stepped = end - start if chunk is None else min(end - start, chunk)
-            held = max(held, min(-(-end // page_size), retention.max_pages(page_size, stepped)))
-        return min(pages, held)
+            if max(end, start + scratch) > prefix:
+                step = max(step, min(end - start, chunk), scratch)
+        step = max([step, *(slots for _, slots in self.growth)])
+        return min(pages, retention.max_pages(page_size, step))
 
 
 @dataclass(frozen=True)

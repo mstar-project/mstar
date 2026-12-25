@@ -1,6 +1,5 @@
-"""Inkling 2's kernels, adapted from vLLM's Inkling 2 NVIDIA ops: Triton (`norm`, `attn_res`, `loop`, `sconv`), CUDA
-(`conv_mix`) and FlashInfer's low-M GEMM (`linear`), each a torch custom op with an eager PyTorch path for other
-tensors."""
+"""Inkling 2's kernels, adapted from vLLM's Inkling 2 NVIDIA ops: Triton (`norm`, `attn_res`, `loop`, `sconv`) and
+FlashInfer's low-M GEMM (`linear`), each a torch custom op with an eager PyTorch path for other tensors."""
 
 from __future__ import annotations
 
