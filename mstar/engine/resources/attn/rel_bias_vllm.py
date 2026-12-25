@@ -19,6 +19,8 @@ The kernels and the plans are vLLM's as they are, but for these changes:
   the plan's rows unwritten where vLLM zeroes them from the host (a captured step plans every token in a row);
 - `gate_sink` takes its launch from the attention output's shape and asserts every operand against it, where vLLM's
   takes it from the sinks and the gate;
+- `plan_decode_attention` clamps full-layer splits to at least 1 whenever `decode_tile_fits` holds, where vLLM 01aeb8a
+  returns 0 and falls back to tml-fa4 past ~100–112 decode rows;
 - the plans count the SMs of the device they are given, where vLLM asks its platform;
 - a window's table starts at the first visible key's page (`window_rows`, `gather_rows`). On an odd 64-token page
   this changes which keys share a 128-key block relative to vLLM's absolute table, so the summation order and bf16
@@ -147,7 +149,8 @@ def plan_decode_attention(
     gated output without the combine kernel); decode keeps one block per
     split up to twice the work of verify. Full layers give each request and
     KV head `num_sms / 8` splits, fewer once that exceeds 6 CTAs per SM,
-    but never less than one CTA per SM. The count depends only on the batch,
+    clamped to at least one split so large batches keep the decode kernel
+    instead of falling back to FA4. The count depends only on the batch,
     not the KV lengths, so it holds for every replay of a CUDA graph.
     """
     if not decode_tile_fits(max_query_len, num_heads // num_kv_heads):
@@ -158,7 +161,7 @@ def plan_decode_attention(
         if work <= (16 if max_query_len <= 2 else 8):
             return triton.cdiv(rel_extent - 1, _FA4_BLOCK_N) + 1
         return 5 if work <= 16 else 3 if work <= 32 else 2 if work <= 64 else 1
-    return max(num_sms // work, min(num_sms // 8, 6 * num_sms // work))
+    return max(1, num_sms // work, min(num_sms // 8, 6 * num_sms // work))
 
 
 _EX2_ASM = tl.constexpr("ex2.approx.ftz.f32 $0, $1;")
