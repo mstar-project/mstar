@@ -27,6 +27,6 @@ def test_the_glm_extra_installs_what_the_models_import():
     # Triton comes with CUDA torch, which pins the build it needs
     assert {"flashinfer-python", "huggingface-hub", "safetensors", "transformers"} <= set(glm)
     # GLM-5.3-Flash decodes uploaded images: the floor the other image extras carry
-    assert glm["Pillow"].specifier == Requirement("Pillow>=12.3.0").specifier
+    assert glm["Pillow"].specifier == Requirement("Pillow>=13.0.0").specifier
     for alias in ("mstar-serve", "mstar-project"):
         assert _extras(ROOT / "packaging" / "aliases" / alias / "pyproject.toml")["glm"] == ["mstar-ai[glm]"]
