@@ -373,7 +373,8 @@ def test_a_follower_missing_the_snapshot_rank_0_leased_stops():
         follower.pool.adopt_cached_prefix("b", NODE, WALK, lease, caught_up=True)
 
 
-def test_a_step_that_wont_run_gives_its_snapshot_back_on_every_rank(_ranks):
+@pytest.mark.parametrize("served_whole", [False, True], ids=["row", "row_the_cache_served_whole"])
+def test_a_step_that_wont_run_gives_its_snapshot_back_on_every_rank(_ranks, served_whole):
     leader, follower = _ranks
     for node in _ranks:
         node.prefill("a", A)
@@ -383,7 +384,7 @@ def test_a_step_that_wont_run_gives_its_snapshot_back_on_every_rank(_ranks):
     for node in _ranks:
         assert node.pool._states.held
         _engine(node).release_cached_prefix(SimpleNamespace(
-            node_name=NODE, request_ids=("b",), cached_rids=set(),
+            node_name=NODE, request_ids=() if served_whole else ("b",), cached_rids={"b"} if served_whole else set(),
             step_context=StepContext(request_ids=("b",), graph_walk=WALK, slot=0, capture=False),
         ))
         assert not node.pool._states.held and not node.pool._leases, "the snapshot stays held for good"
@@ -461,6 +462,33 @@ def test_a_lease_rank_0_gives_back_leaves_every_ranks_counts_alike(_ranks):
         leader.runner.release_cached_prefix("b", NODE, WALK)
         assert leader.kv._allotments["b"] == follower.kv._allotments["b"], "b's later pages are refused on one rank"
         assert leader.kv.unowed_pages() == follower.kv.unowed_pages()
+
+
+def test_a_state_two_requests_lease_is_paid_for_once(_ranks):
+    """b's lease takes the state out of the pool's room, so c's takes none. When b's step leaves it out and b gives
+    its lease back, c alone holds pages b paid for, and b's allotment gives them up on every rank."""
+    leader, follower = _ranks
+    for node in _ranks:
+        node.prefill("a", A)
+        node.runner.remove_request("a")
+        for rid in "bc":
+            node.ingest(rid, A[:2 * PAGE] + _tokens(PAGE + 7, seed=6))
+    leader.kv.journal = lambda move, rid, count, victims=(): follower.kv.replay(move, rid, count, list(victims))
+    assert all(leader.runner.admit_retrieve(rid, NODE, WALK, None).ready for rid in "bc")
+    pages, allotted = leader.pool._states.pages_each, leader.kv._allotments["b"].pages
+    for rid in "bc":
+        room = leader.kv.unowed_pages()
+        assert leader.runner.lease_cached_prefix(rid, NODE, WALK)["state"].pages
+        assert leader.kv.unowed_pages() == room, "the lease took room other requests are owed, or gave them some"
+    assert [hold.lent for hold in leader.pool._states.held.values()] == [False, True]
+
+    leader.runner.release_cached_prefix("b", NODE, WALK)
+    assert leader.kv._allotments["b"].pages == allotted - 2 - pages, "b kept pages c holds, of the hit or the state"
+    leader.runner.release_cached_prefix("c", NODE, WALK)
+
+    assert leader.kv._allotments == follower.kv._allotments
+    for node in _ranks:
+        node.kv.assert_pages_conserved()
 
 
 def test_a_follower_charges_a_state_as_rank_0_did(_ranks):

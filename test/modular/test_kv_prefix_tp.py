@@ -279,9 +279,13 @@ def test_ranks_keep_the_walks_a_window_lease_served_when_a_later_walk_drops_it(h
     ({}, True, False),
     ({"window": 24}, False, False),
     ({"window": 24, "world_size": 1}, True, False),
-], ids=["window", "no_window", "cache_closed", "one_rank"])
-def test_only_a_window_pool_that_shares_hits_over_ranks_frees_at_commit(monkeypatch, made, cached, frees):
+    ({"cpu_offload_pages": 4}, True, True),
+    ({"cpu_offload_pages": 4}, False, False),
+], ids=["window", "no_window", "cache_closed", "one_rank", "host_pages", "host_pages_cache_closed"])
+def test_a_pool_frees_at_commit_only_when_its_ranks_have_to_move_pages_alike(monkeypatch, made, cached, frees):
     """The worker waits for each step's commit where a pool says so, and no other pool should pay for it."""
+    # the real host pool pins memory, which needs a device
+    monkeypatch.setattr(manager_mod, "CPUPagePool", lambda **kwargs: SimpleNamespace(arena=SimpleNamespace()))
     if not cached:
         monkeypatch.setattr(KVManager, "enable_prefix_cache", lambda *args: None)
     ranks = _manager(0, **made), _manager(1, **made)
