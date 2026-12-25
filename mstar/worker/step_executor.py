@@ -988,6 +988,8 @@ class StepExecutor:
             )
         for rid in step.completed_rids:
             self.request_state.flush_publish_info(rid, batch_N.partition)
+        if step.stopped_rids or batch_N.node_batch.partition_done_rids:
+            engine.stop_growing(batch_N.node_name, {*step.stopped_rids, *batch_N.node_batch.partition_done_rids})
         # Those sends were the last readers of this step's host copies.
         self.tensor_manager.drop_host_copies()
         _pp_stage("tail")

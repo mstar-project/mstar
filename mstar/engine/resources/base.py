@@ -540,12 +540,18 @@ class Resource(ResidentHooks, ABC):
         would take nothing for it, and the request may then start wherever it stands in this resource's queue."""
         return 0
 
-    def bind_oldest_return(self, is_oldest_return: Callable[[str], bool]) -> None:
-        """Provide the predicate for the oldest asker waiting to return on this resource."""
+    def bind_oldest(self, is_oldest: Callable[[str], bool], is_oldest_return: Callable[[str], bool]) -> None:
+        """Provide the predicates for the oldest live request to have asked this resource, and for that request while
+        it waits to return."""
         return
 
     def unreserve(self, rid: str) -> None:
         """Give back what `reserve` took, because another resource ``rid`` asks didn't fit."""
+        return
+
+    def stop_growing(self, rid: str) -> None:
+        """``rid``'s reply ended before its loop's cap, so it takes no more here. It keeps what it holds until
+        `remove_request`, which another partition's work can put off."""
         return
 
     def grew_since(self, mark: object) -> bool:

@@ -3081,6 +3081,10 @@ class Engine:
             if info is not None and per_key:
                 info.update_publish_info(per_key)
 
+    def stop_growing(self, node_name: str, request_ids: Collection[int]) -> None:
+        """`Resource.stop_growing` for requests whose reply on ``node_name`` ended."""
+        self._runner.stop_growing(request_ids, node_name)
+
     def finalize_stopped_requests(
         self,
         batch: ExecutingBatch,
