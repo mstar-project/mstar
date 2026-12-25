@@ -96,7 +96,7 @@ python -c "from flash_attn_3.flash_attn_interface import flash_attn_with_kvcache
 <Accordion title="When verify steps run on FlashInfer instead">
 FlashAttention-3 runs a read's verify steps only when the verify span is at most 8 (7 draft tokens) and the span times the GQA group (query heads per KV head on a rank) is at most 128. The read must have no sliding window or `sm_scale`, and the pool can't be context-parallel. When a causal read or a block that hides keys runs on FlashInfer instead, startup logs why, as a warning on Hopper.
 
-The attention resource's `verify_backend` key defaults to `auto`, which picks the kernel as above. Set it to `flashinfer` to keep verify steps on FlashInfer, including trtllm-gen where it fits. Set it to `fa3` to fail at startup if FlashAttention-3 can't run the read.
+The attention resource's `verify_backend` key defaults to `auto`, which picks the kernel as above. Set it to `flashinfer` to keep verify steps on FlashInfer. Set it to `fa3` to fail at startup if FlashAttention-3 can't run the read.
 </Accordion>
 
 ### tml-fa4 for relative-bias prompt steps {#tml-fa4}
@@ -110,18 +110,6 @@ python -c "from flash_attn.cute.interface import _flash_attn_fwd"
 ```
 
 On those GPUs the server refuses to start without it. tml-fa4 installs as `flash_attn.cute`, as upstream FlashAttention-4 does for [Waypoint](/models/waypoint#waypoint-install), so one environment holds one of them.
-
-<Accordion title="Running prompt steps on the Triton kernel instead">
-The attention resource's `prefill_backend` key picks the kernel: `auto`, the default, as above, `triton` for vLLM's Triton kernel on any NVIDIA GPU, or `fa4`, which fails at startup where it can't run. Startup logs the kernel each attention's prompt steps run on. Set it on both of Inkling 2's attentions:
-
-```yaml
-resources:
-  attn_full:
-    prefill_backend: triton
-  attn_swa:
-    prefill_backend: triton
-```
-</Accordion>
 
 ## Build from source {#install-from-source}
 

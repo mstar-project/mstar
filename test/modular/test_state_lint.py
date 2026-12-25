@@ -92,6 +92,8 @@ ALLOWED_IN: dict[tuple[str, str, str], str] = {
         "the reasoner's mixed-step split among its kernel settings, which the contract doesn't type yet",
     ("mstar/model/cosmos3/submodules.py", "mstar.engine.fp32_precision", "cudnn_benchmark"):
         "the VAE decode's cuDNN autotune switch, which holds no state",
+    ("mstar/model/inkling2/components/dspark.py", "mstar.engine.resources.sampler.utils", "greedy_tokens"):
+        "the drafter's argmax kernel, which holds no state",
 } | {
     ("mstar/model/chatterbox/components/s3gen_graphs.py", module, name):
         "S3Gen's own captures per shape, which hold no state"
@@ -117,7 +119,8 @@ ALLOWED_IN_FUNCTION = {
     ("mstar/model/wan22/components/dit.py", "_token_runs", "disable"):
         "the timestep runs of a rank's share of the tokens, read off the shard's range outside the DiT's guards",
     ("mstar/model/bagel/components/vit_encoder.py", "BagelViTAttention.attend", "disable"):
-        "the ViT's eager varlen attention, flash-attn or a masked SDPA, which keeps no state",
+        "eager flash-attn, the platform varlen op or SDPA. The engine's ragged package keeps the plans "
+        "and the model holds no state",
     ("mstar/model/bagel/submodules.py", "ViTEncoderSubmodule._replay_block_loop", "disable"):
         "the ViT region's replay, which runs its captured graph; no state call sits behind it",
     ("mstar/model/minicpm_o/submodules.py", "AudioEncoderSubmodule._replay_block_loop", "disable"):

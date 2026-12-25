@@ -886,7 +886,7 @@ def _kv_conv_torch(
 # The ops
 
 
-@torch.library.custom_op("mstar::inkling2_short_conv", mutates_args=("cache",))
+@torch.library.custom_op("mstar::inkling2_short_conv", mutates_args=("cache", "out"))
 def short_conv(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -899,23 +899,24 @@ def short_conv(
     tail: torch.Tensor | None,
     stream_offset: int,
     stream_width: int,
+    out: torch.Tensor,
     addend: torch.Tensor | None = None,
     residual: torch.Tensor | None = None,
-) -> torch.Tensor:
+) -> None:
     """Insert `x` (rounded to the cache dtype) into the conv-state cache and
-    return the static convolution with `(C, W)` taps `weight`.
+    write the static convolution with `(C, W)` taps `weight` to `out`.
 
-    With `addend`, returns `(residual + addend) + y` accumulated in fp32. With ``tail``, a prompt step's, each row's
-    last inputs then go to its own ring (`ShortConvAddress`).
+    With `addend`, writes `(residual + addend) + y` accumulated in fp32; ``residual`` may be ``out`` itself. With
+    ``tail``, a prompt step's, each row's last inputs then go to its own ring (`ShortConvAddress`).
     """
     if not kernels_on(x.device):
-        out = _short_conv_torch(x, weight, cache, positions, block_table, seq_idx, slot_mapping, query_start,
-                                stream_offset, stream_width, addend, residual)
+        out.copy_(_short_conv_torch(x, weight, cache, positions, block_table, seq_idx, slot_mapping, query_start,
+                                    stream_offset, stream_width, addend, residual))
         short_conv_store_tail(cache, x=x, tail=tail, offset=stream_offset, width=stream_width)
-        return out
+        return
     num_tokens, channels = x.shape
-    out = torch.empty((num_tokens, channels), dtype=cache.dtype, device=x.device)
     assert x.stride(1) == 1 and cache.stride(3) == 1 and out.is_contiguous()
+    assert out.shape == x.shape and out.dtype == cache.dtype
     assert residual is None or addend is not None
     for t in (addend, residual):
         assert t is None or (t.is_contiguous() and t.shape == out.shape)
@@ -967,13 +968,6 @@ def short_conv(
         launch_pdl=pdl(x.device),
     )
     short_conv_store_tail(cache, x=x, tail=tail, offset=stream_offset, width=stream_width)
-    return out
-
-
-@short_conv.register_fake
-def _short_conv_fake(x, weight, cache, positions, block_table, seq_idx, slot_mapping, query_start, tail,
-                     stream_offset, stream_width, addend=None, residual=None) -> torch.Tensor:
-    return torch.empty(x.shape, dtype=cache.dtype, device=x.device)
 
 
 @torch.library.custom_op("mstar::inkling2_attention_prologue", mutates_args=("cache",))

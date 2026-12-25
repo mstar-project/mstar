@@ -196,12 +196,11 @@ def build_specs(
     specs: list[NodeResourceSpec] = []
     for array in arrays:
         specs += resolved.specs[array.name]
-    samplers = [declared for declared in declarations if isinstance(declared, Sampler)]
-    specs += [_sampler_spec(declared) for declared in samplers]
+    specs += [_sampler_spec(declared) for declared in declarations if isinstance(declared, Sampler)]
     specs += [
         _shard_spec(declared, combined_walks, arrays) for declared in declarations if isinstance(declared, SeqShard)
     ]
-    _apply_kernel_settings(specs, arrays, resolved, kernel_settings, samplers=samplers)
+    _apply_kernel_settings(specs, declarations, resolved, kernel_settings)
     return specs
 
 
@@ -389,45 +388,32 @@ def _shard_spec(
     )
 
 
-class _SamplerKernelSettings:
-    """Capture-policy settings on a `Sampler` (`Model.kernel_settings`).
-
-    ``unfiltered_lean``: a verifying sampler's lean capture twin serves steps whose rows filter
-    nothing (no top-k, top-p or min-p), greedy or not, verifying against each row's temperature
-    softmax instead of greedy argmax. One twin can't do both: a model whose default requests
-    sample unfiltered (e.g. temp=1.0) takes this one."""
+class _SamplerSettings:
+    """`Model.kernel_settings` on a `Sampler`: ``unfiltered_lean`` (`SamplerSpec.unfiltered_lean`)."""
 
     kernel_settings = frozenset({"unfiltered_lean"})
 
     @staticmethod
-    def apply(spec: NodeResourceSpec | None, settings: Mapping[str, Any]) -> None:
-        if spec is None:
-            raise ValueError("no SamplerSpec found to apply kernel_settings to")
-        if "unfiltered_lean" in settings:
-            value = settings["unfiltered_lean"]
-            if not isinstance(value, bool):
-                raise ValueError(f"unfiltered_lean must be a bool, got {value!r}")
-            if value and not spec.verify_draft_tokens:
-                raise ValueError("unfiltered_lean is a verifying sampler's lean step; it verifies no drafts")
-            spec.unfiltered_lean = value
+    def apply(spec: SamplerSpec, settings: Mapping[str, Any]) -> None:
+        if not spec.verify_draft_tokens:
+            raise ValueError("unfiltered_lean is a verifying sampler's, and this one verifies no drafts")
+        spec.unfiltered_lean = settings["unfiltered_lean"]
 
 
 def _apply_kernel_settings(
-    specs: Sequence[NodeResourceSpec], arrays: Sequence[Array], resolved: "Resolved",
+    specs: Sequence[NodeResourceSpec], declarations: Sequence[Any], resolved: "Resolved",
     kernel_settings: Mapping[str, Mapping[str, Any]],
-    samplers: Sequence[Sampler] = (),
 ) -> None:
     """Set the kernel choices, capture sizes and default pool sizes the contract leaves to the engine, and refuse any
     other, so this hook can't carry other physical choices until the engine picks kernels and sizes its pools itself."""
-    # each key's owner and the resource its settings go on: an array's pool or sampler is under its name
-    owners = (
-        {array.name: (array, storage_of(array), array.name) for array in arrays}
-        | {sampler.name: (sampler, _SamplerKernelSettings, sampler.name) for sampler in samplers}
-        | {
-            bound.key: (array, bound.binding, resolved.resource_of[bound.key])
-            for array in arrays for bound in resolved.bound[array.name] if bound.binding.kernel_settings
-        }
-    )
+    arrays = [declared for declared in declarations if isinstance(declared, Array)]
+    # each key's owner and the resource its settings go on: an array's pool or a sampler is under its name
+    owners = {array.name: (array, storage_of(array), array.name) for array in arrays} | {
+        s.name: (s, _SamplerSettings, s.name) for s in declarations if isinstance(s, Sampler)
+    } | {
+        bound.key: (array, bound.binding, resolved.resource_of[bound.key])
+        for array in arrays for bound in resolved.bound[array.name] if bound.binding.kernel_settings
+    }
     by_key = {spec.resource_key: spec for spec in specs}
     # a resource that several reads share holds one value per field
     set_by: dict[tuple[str, str], tuple[str, Any]] = {}
@@ -436,10 +422,10 @@ def _apply_kernel_settings(
             raise ValueError(f"kernel_settings[{key!r}] names no read or update of the declarations that takes kernel "
                              f"settings, and no array or sampler, of {sorted(owners)}")
         declared, owner, resource = owners[key]
-        kind = type(declared).__name__
+        name = f"{type(declared).__name__} {declared.name!r}"
         refused = settings.keys() - owner.kernel_settings
         if refused:
-            raise ValueError(f"{kind} {declared.name!r}: kernel_settings[{key!r}] sets {sorted(refused)}; "
+            raise ValueError(f"{name}: kernel_settings[{key!r}] sets {sorted(refused)}; "
                              f"it may set only {sorted(owner.kernel_settings)}")
         for field, value in settings.items():
             other, was = set_by.setdefault((resource, field), (key, value))
@@ -449,7 +435,7 @@ def _apply_kernel_settings(
         try:
             owner.apply(by_key.get(resource), settings)
         except ValueError as e:
-            raise ValueError(f"{kind} {declared.name!r}: kernel_settings[{key!r}]: {e}") from e
+            raise ValueError(f"{name}: kernel_settings[{key!r}]: {e}") from e
 
 
 def node_handles(

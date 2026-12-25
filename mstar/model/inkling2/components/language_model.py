@@ -49,10 +49,8 @@ from mstar.model.components.linear import FusedColumnLinear
 from mstar.model.components.norm import RMSNorm
 from mstar.model.inkling2.components.experts import Inkling2Experts
 from mstar.model.inkling2.config import ATTN_FULL, ATTN_SWA, KV_CACHE, SCONV, Inkling2Config
-from mstar.model.inkling2.ops import conv_mix as conv_mix_ops
 from mstar.model.inkling2.ops import sconv as sconv_ops
 from mstar.model.inkling2.ops.attn_res import attn_res
-from mstar.model.inkling2.ops.conv_mix import conv_mix
 from mstar.model.inkling2.ops.linear import linear
 from mstar.model.inkling2.ops.loop import blend_rms_norm, pair_rms_norm
 from mstar.model.inkling2.ops.norm import rms_norm
@@ -155,16 +153,16 @@ class MessageGates(nn.Module):
 class StaticConv(nn.Module):
     """Depthwise causal convolution plus the input, over ``sqrt(kernel + 1)``, in fp32; tap k multiplies the input
     kernel - 1 - k back. Its inputs live in columns ``[offset, offset + channels / heads)`` of each head of a visit's
-    ``SCONV`` block. A sublayer's output convolution runs there in place fused with the next attention residual
-    (`conv_mix`); the key and value convolutions of a window layer run in `sconv_ops.attention_prologue` instead,
-    which takes ``weight`` alone."""
+    ``SCONV`` block. A sublayer's output convolution runs there in place, then the next attention residual; the key
+    and value convolutions of a window layer run in `sconv_ops.attention_prologue` instead, which takes ``weight``
+    alone."""
 
     def __init__(self, channels: int, kernel: int, offset: int = 0):
         super().__init__()
         self.weight = nn.Parameter(torch.zeros(channels, 1, kernel))
         self.offset = offset
 
-    # one opaque op on views of the layer loop's stack, whose block count and aliasing vary visit to visit: a compiled
+    # two opaque ops on views of the layer loop's stack, whose block count and aliasing vary visit to visit: a compiled
     # frame around it would only add a variant per visit kind and recompile per token count
     @eager_frame
     def forward(
@@ -176,11 +174,12 @@ class StaticConv(nn.Module):
         ``out``, or with ``addend`` ``(residual + addend) + conv(x)`` in fp32, each rounded to ``x``'s dtype; then
         ``queries``' mixes of ``blocks`` and ``(last +) out`` (`AttnResidual`), fp32 or through the next sublayer's
         RMSNorm. ``residual`` may be ``out`` itself."""
-        return conv_mix(
+        sconv_ops.short_conv(
             x, self.weight[:, 0], conv, slots.pos, slots.block_table, slots.seq_idx, slots.slot_mapping,
-            slots.query_start, slots.tail, self.offset, x.shape[-1] // conv.shape[1], out, residual, addend, blocks,
-            last, queries, norm_weight, norm_eps,
+            slots.query_start, slots.tail, self.offset, x.shape[-1] // conv.shape[1], out, addend, residual,
         )
+        partial, added = (out, None) if last is None else (last, out)
+        return attn_res(blocks, partial, added, queries, norm_weight, norm_eps, True)
 
 
 class DynamicConv(nn.Module):
@@ -417,7 +416,7 @@ class Inkling2DecoderLayer(nn.Module):
         """The visit on ``stack``, its ``blocks`` completed blocks then the partial sum of the block it runs in, from
         the attention residual's ``mixes`` (None on the first layer, which reads the partial sum). Its output, the new
         partial sum, lands in the stack; returns the completed blocks after it and the next visit's mixes:
-        ``next_query`` through ``next_norm`` (fp32 without it). Each output convolution runs fused with the next mix,
+        ``next_query`` through ``next_norm`` (fp32 without it). Each output convolution runs with the next mix,
         vLLM's loop (01aeb8a loop.py ``_run_layer``)."""
         # the visit's block of convolution inputs, which the convolutions read and write in place
         conv = short_conv(self.sconv, visit)
@@ -470,12 +469,11 @@ class Inkling2TextModel(nn.Module):
 
     def finalize(self) -> None:
         """What the layers and residuals compute once from the loaded weights (`Inkling2DecoderLayer.finalize`,
-        `AttnResidual.finalize`), and the fused conv + mix kernel's build where it runs (`conv_mix_ops.prepare`)."""
+        `AttnResidual.finalize`)."""
         for layer in self.layers:
             layer.finalize()
         self.message_input.finalize()
         self.final_input.finalize()
-        conv_mix_ops.prepare(self.embed_tokens.weight.device, self.config.hidden_size, self.config.conv_kernel_size)
 
     def embed(self, input_ids: torch.Tensor) -> torch.Tensor:
         x = self.embed_tokens(input_ids)

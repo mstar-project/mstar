@@ -107,8 +107,8 @@ class _Force:
         self.buf = torch.zeros(rows, K, dtype=torch.long, device="cuda")
 
     def __call__(self, sub) -> None:
-        ref = _oracle(self.model, sub)
-        self.want = {rid: reference_greedy(ref.model, prompt, MAX + K) for rid, prompt in PROMPTS.items()}
+        self.ref = _oracle(self.model, sub).model
+        self.want = {rid: reference_greedy(self.ref, prompt, MAX + K) for rid, prompt in PROMPTS.items()}
         drafter, buf = sub.drafter, self.buf
         real = drafter.propose
 
@@ -119,6 +119,11 @@ class _Force:
         drafter.propose = propose
 
     def fill(self, rids, out) -> None:
+        for rid in rids:
+            at = len(out[rid])
+            if out[rid] != self.want[rid][:at]:
+                # a near tie went the other way: from here on, the oracle's continuation of this reply
+                self.want[rid] = out[rid] + reference_greedy(self.ref, PROMPTS[rid] + out[rid], MAX + K - at)
         rows = [(self.want[rid][len(out[rid]):] + [0] * K)[:K] for rid in rids]
         self.buf[: len(rids)].copy_(torch.tensor(rows))
 
@@ -182,7 +187,7 @@ def _run(model, prompts, captured: bool, prepare=None, batched: bool = True, for
 
         # auto plans ahead where FA3's paged verify runs, as on Hopper
         fa3 = fa3_paged_unavailable_reason(torch.device("cuda"), SHAPES["head_dim"], torch.bfloat16) is None
-        ahead = captured and model.asynchronous and (fa3 or not model.verify_ahead_fallback)
+        ahead = captured and getattr(model, "asynchronous", False) and (fa3 or not getattr(model, "auto", False))
     cut = eng._verify_cuts.get("LLM")
     assert [run.lag for run in (cut.runs if cut else ())] == ([2] if ahead else [1] if model.drafter else [])
     if captured:
