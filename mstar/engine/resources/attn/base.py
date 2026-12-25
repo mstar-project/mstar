@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, NamedTuple
 import numpy as np
 import torch
 
-from mstar.engine.resources.attn.config import AttentionSpec, AttnBackend, PrefillBackend, SpExchange, VerifyBackend
+from mstar.engine.resources.attn.config import AttentionSpec, AttnBackend, SpExchange, VerifyBackend
 from mstar.engine.resources.attn.workspace import WorkspacePool
 from mstar.engine.resources.attn.wrappers import (
     FlashInferDecodeWrapper,
@@ -338,8 +338,7 @@ class AttentionManager(AttentionResource):
     def _refuse_unread(spec: AttentionSpec, backend: AttnBackend) -> None:
         """A backend that ignores ``sliding_window``, ``sm_scale``, ``hide_last``, ``position_bias``
         or ``sinks`` would attend with the wrong mask, scale or scores, and one that ignores
-        ``verify_backend`` or ``prefill_backend`` would run a kernel the deployment didn't name; refuse
-        the spec instead."""
+        ``verify_backend`` would run a kernel the deployment didn't name; refuse the spec instead."""
         reads_scale = (AttnBackend.FLASHINFER, AttnBackend.FLASHINFER_MLA, AttnBackend.REL_BIAS)
         reads_bias = (AttnBackend.REL_BIAS,)
         for name, set_, readers in (
@@ -347,7 +346,6 @@ class AttentionManager(AttentionResource):
             ("sm_scale", spec.config.sm_scale is not None, reads_scale),
             ("hide_last", bool(spec.config.hide_last), (AttnBackend.FLASHINFER,)),
             ("verify_backend", spec.config.verify_backend is not VerifyBackend.AUTO, (AttnBackend.FLASHINFER,)),
-            ("prefill_backend", spec.config.prefill_backend is not PrefillBackend.AUTO, reads_bias),
             ("position_bias", spec.config.position_bias is not None, reads_bias),
             ("sinks", spec.config.sinks, reads_bias),
         ):
@@ -617,7 +615,7 @@ class AttentionManager(AttentionResource):
         pages = info.resolve_dtype(kv_config.dtype, spec.config.kv_cache)
         geometry = (info.device, kv_config.head_dim, pages, spec.config.position_bias, spec.config.sliding_window)
         group = kv_config.num_qo_heads // kv_config.num_kv_heads
-        fa4 = resolve_prefill_backend(spec.config.prefill_backend, spec.resource_key, *geometry, group)
+        fa4 = resolve_prefill_backend(spec.resource_key, *geometry, group)
         decode = resolve_decode_kernel(spec.resource_key, *geometry, spec.config.sinks, spec.config.output_gate)
         return RelBiasAttentionManager(
             kv_cache=spec.config.kv_cache,

@@ -162,13 +162,12 @@ def test_vllms_triton_kernel_refuses_a_query_group_its_tile_does_not_hold(monkey
     from types import SimpleNamespace
 
     from mstar.engine.resources.attn import rel_bias
-    from mstar.engine.resources.attn.config import PrefillBackend
 
     monkeypatch.setattr(rel_bias, "current_platform", SimpleNamespace(cuda_capability=lambda device=None: (9, 0)))
     cpu, bf16 = torch.device("cpu"), torch.bfloat16
     assert rel_bias.triton_refusal(cpu, 128, bf16, 1024, 128) is None
     with pytest.raises(ValueError, match="in a tile of 128 rows, not 256 of them"):
-        rel_bias.resolve_prefill_backend(PrefillBackend.TRITON, "attn", cpu, 128, bf16, 1024, None, 256)
+        rel_bias.resolve_prefill_backend("attn", cpu, 128, bf16, 1024, None, 256)
 
 
 @pytest.mark.parametrize("captured", [False, True])

@@ -44,26 +44,6 @@ class VerifyBackend(Enum):
             raise ValueError(f"verify_backend must be auto, fa3 or flashinfer, not {value!r}") from None
 
 
-class PrefillBackend(Enum):
-    """The kernel the rel_bias backend runs a prompt or mixed step on (`AttentionConfig.prefill_backend`); its
-    decode and verify steps run vLLM's decode kernels where they can (`rel_bias.decode_refusal`), else this one."""
-    # tml-fa4's on SM100 and SM103 where it can take the attention's bias and window (`rel_bias.fa4_refusal`), vLLM's
-    # Triton kernel elsewhere, as in vLLM. On those GPUs a missing tml-fa4 fails at load rather than prefill on Triton
-    AUTO = "auto"
-    # vLLM's Triton kernel (`rel_bias_vllm_sm90.rel_attention`), on any NVIDIA GPU, for an attention with a bias
-    TRITON = "triton"
-    # tml-fa4's FlashAttention-4 forward with a relative bias (github.com/vllm-project/tml-fa4, the kernel vLLM
-    # prefills Inkling 2 with), refused at load where it can't run
-    FA4 = "fa4"
-
-    @classmethod
-    def parse(cls, value: "str | PrefillBackend") -> "PrefillBackend":
-        try:
-            return cls(value)
-        except ValueError:
-            raise ValueError(f"prefill_backend must be auto, triton or fa4, not {value!r}") from None
-
-
 # The widest verify span (k + 1) FA3's paged kernel runs, and the most query rows a span packs per KV
 # head (span x GQA group) it runs: over 128-token pages its causal kernel reads past a row's length
 # beyond that. `test_fa3_paged_spans.py` checks every span and group they allow, on Hopper.
@@ -131,8 +111,6 @@ class AttentionConfig:
     verify_span: int = 1
     # FlashInfer only: the kernel its verify steps (``AttentionStep.verify``) run on.
     verify_backend: VerifyBackend = VerifyBackend.AUTO
-    # rel_bias only: the kernel its prompt and mixed steps run on.
-    prefill_backend: PrefillBackend = PrefillBackend.AUTO
     # The distances of the bias each call passes, sheared as tml-fa4 reads it (``bias_logits``); the
     # key at distance d gains its column after the scale (`Attend.position_bias`). None passes none.
     position_bias: int | None = None
@@ -165,7 +143,6 @@ class AttentionConfig:
             raise ValueError(f"verify_span must be a positive int, got {self.verify_span!r}")
         self.verify_backend = VerifyBackend.parse(self.verify_backend)
         self.check_verify_backend()
-        self.prefill_backend = PrefillBackend.parse(self.prefill_backend)
 
     @property
     def runs_rel_bias(self) -> bool:
@@ -274,7 +251,6 @@ class AttentionSpec(NodeResourceSpec):
         decode_fmha: bool | None = None,
         dtype: str | torch.dtype | None = None,
         verify_backend: str | VerifyBackend | None = None,
-        prefill_backend: str | PrefillBackend | None = None,
     ):
         """Which kernel to run is the deployment's call as much as the
         model's — an image that cannot build FA3 pins FA2 here.
@@ -295,8 +271,6 @@ class AttentionSpec(NodeResourceSpec):
         if verify_backend is not None:
             self.config.verify_backend = VerifyBackend.parse(verify_backend)
             self.config.check_verify_backend()
-        if prefill_backend is not None:
-            self.config.prefill_backend = PrefillBackend.parse(prefill_backend)
 
 
 # the backends that read the pages of a pool group that keeps a window (`PagedKVConfig.keep_window`)
@@ -479,7 +453,7 @@ class AttentionStep(ResourceStep):
     # bucket plans the layout the bucket was captured with (a DiT's denoise step,
     # where every row, padding rows included, spans its bucket's tokens). Lets a
     # ragged resource capture a kernel that bakes the layout into the graph; the
-    # same holds for a draft block whose queries see the same keys (`block_queries`).
+    # other attention resources ignore it.
     fixed_layout: bool = False
     # A verify step (`ArrayStep.verify`): each row's block of at most the config's ``verify_span``
     # queries. Its mask is ``causal``'s; FlashInfer runs it on its ``verify_backend``, and the

@@ -107,18 +107,6 @@ python -c "from flash_attn.cute.interface import _flash_attn_fwd"
 
 On those GPUs the server refuses to start without it. tml-fa4 installs as `flash_attn.cute`, as upstream FlashAttention-4 does for [Waypoint](/models/waypoint#waypoint-install), so one environment holds one of them.
 
-<Accordion title="Running prompt steps on the Triton kernel instead">
-The attention resource's `prefill_backend` key picks the kernel: `auto`, the default, as above, `triton` for vLLM's Triton kernel on any NVIDIA GPU, or `fa4`, which fails at startup where it can't run. Startup logs the kernel each attention's prompt steps run on. Set it on both of Inkling 2's attentions:
-
-```yaml
-resources:
-  attn_full:
-    prefill_backend: triton
-  attn_swa:
-    prefill_backend: triton
-```
-</Accordion>
-
 ## Build from source {#install-from-source}
 
 Start in a fresh environment, on the machine that will serve the model. You need [rustup](https://rustup.rs/) and a C/C++ compiler. The checkout pins the Rust version, and rustup installs it for you.
