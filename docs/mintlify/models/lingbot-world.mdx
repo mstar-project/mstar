@@ -39,15 +39,7 @@ Before the server binds, both configs run a two-chunk warm-up rollout at 464×83
 
 <Accordion title="Install flash-attn for the reference numerics">
 
-flash-attn is needed only for `model_kwargs: {reference_numerics: true}`, which runs the reference's FlashAttention-2 numerics. No `mstar-ai` extra installs flash-attn. A prebuilt wheel must match the installed torch and its CUDA build. The wheels stop at torch 2.10, and for 2.10 only CUDA 13 builds exist:
-
-```bash
-python -c "import torch; print(torch.__version__, torch.version.cuda)"
-uv pip install \
-  "https://github.com/Dao-AILab/flash-attention/releases/download/v2.8.3/flash_attn-2.8.3+cu13torch2.10cxx11abiTRUE-cp312-cp312-linux_x86_64.whl"
-```
-
-On any other torch or CUDA build, build it against the installed torch, limited to your GPU's compute capability (`90` for H100):
+flash-attn is needed only for `model_kwargs: {reference_numerics: true}`, which runs the reference's FlashAttention-2 numerics. No `mstar-ai` extra installs flash-attn. Its prebuilt wheels stop at torch 2.10, so build it against the installed torch, limited to your GPU's compute capability (`90` for H100):
 
 ```bash
 uv pip install psutil
