@@ -13,7 +13,7 @@ resources:
     # shared by KV and the GDN states prompts save for the prefix cache, 13 pages each
     max_num_pages: auto
   gdn_state:
-    max_slots: 129
+    max_slots: 257
     # state_dtype: bfloat16  # default: the checkpoint's mamba_ssm_dtype (float32)
 
 # The vision regions compile at start-up; these two sizes (64 and 608 image

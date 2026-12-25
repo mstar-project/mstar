@@ -10,6 +10,7 @@ import torch
 
 from mstar.engine import recompile_limit
 from mstar.engine.accelerator_graph_config import PackedAcceleratorGraphConfig
+from mstar.engine.accelerator_graph_runner import AcceleratorGraphRunner
 from mstar.utils import knobs
 
 
@@ -26,7 +27,7 @@ def test_decode_ladder_knob(monkeypatch):
     m = _reload(monkeypatch, "MSTAR_QWEN35_DECODE_BUCKETS", "1,2,4,8,16,32")
     assert m.LLMSubmodule.DECODE_CAPTURE_BATCH_SIZES == [1, 2, 4, 8, 16, 32]
     m = _reload(monkeypatch, "MSTAR_QWEN35_DECODE_BUCKETS", None)
-    assert m.LLMSubmodule.DECODE_CAPTURE_BATCH_SIZES[-1] == 128
+    assert m.LLMSubmodule.DECODE_CAPTURE_BATCH_SIZES[-1] == 512
 
 
 def test_default_prefill_ladder_holds_every_power_of_two(monkeypatch):
@@ -67,7 +68,7 @@ def _captured_ladders(submodule, ladders, budget) -> dict[str, PackedAccelerator
 # without chunking a node captures its whole ladder
 @pytest.mark.parametrize("chunked", [True, False], ids=["chunked", "whole prompts"])
 @pytest.mark.parametrize("ladders", _shipped_prefill_ladders().values(), ids=_shipped_prefill_ladders().keys())
-def test_shipped_ladders_stay_inside_dynamos_recompile_limit(monkeypatch, ladders, chunked):
+def test_the_runner_raises_dynamos_recompile_limit_over_shipped_ladders(monkeypatch, ladders, chunked):
     monkeypatch.delenv("MSTAR_QWEN35_DECODE_BUCKETS", raising=False)
     monkeypatch.delenv("MSTAR_DECODE_BUCKETS", raising=False)
     m = _reload(monkeypatch, "MSTAR_QWEN35_DECODE_BUCKETS", None)
@@ -78,15 +79,19 @@ def test_shipped_ladders_stay_inside_dynamos_recompile_limit(monkeypatch, ladder
         return sum(t >= r for r in rows for t in tokens)
 
     # one compile per decode bucket, per prefill bucket, and per (rows, tokens) pair of the
-    # mixed and vision captures; past the limit the last buckets run uncompiled in their
-    # graphs. The count is an estimate: a compile it doesn't model (another eager shape, a
-    # guard failure) would leave the last bucket uncompiled, so one is kept spare.
+    # mixed and vision captures; past the limit the last buckets would run uncompiled in
+    # their graphs
     compiles = (
         len(s.DECODE_CAPTURE_BATCH_SIZES) + len(captured["prefill_text"].get_total_tokens(1))
         + sum(len(captured["mixed"].get_total_tokens(r)) for r in s.MIXED_CAPTURE_BATCH_SIZES)
         + pairs(s.PREFILL_MEDIA_CAPTURE_BATCH_SIZES, s.PREFILL_MEDIA_TOKEN_BUCKETS)
     )
-    assert compiles < recompile_limit()
+    runner = AcceleratorGraphRunner(
+        submodule_name="LLM", submodule=s, resources={}, step_runner=None, device=torch.device("cpu"),
+        autocast_dtype=None, joint_comm_group=SimpleNamespace(world_size=1), num_slots=1, head_shards=1,
+        token_ladders=ladders, step_tokens=lambda walk, rows: s.MAX_BATCH_TOKENS if chunked else None,
+    )
+    assert compiles < (runner.recompile_limit or recompile_limit())
 
 
 def _compile_modes(m):

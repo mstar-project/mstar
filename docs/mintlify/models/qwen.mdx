@@ -159,7 +159,7 @@ Deployment knobs in the YAML:
 | Knob | Default | Effect |
 |---|---|---|
 | `resources.kv_cache.max_num_pages` | 2048. The shipped configs set [`auto`](/reference/config#auto-pools) for Qwen3.5, Qwen3.8 and Qwen3-8B, except with MTP, and 4096 pages of 32 tokens for Qwen3-8B with a drafter | KV pool size in pages, of 128 tokens unless the config sets `page_size`. Where it's a count, raise it for many concurrent long videos: a 1 to 3 minute video is a prefill of about 11k to 12k tokens. On Qwen3.5 it also holds the DeltaNet states prompts save for the prefix cache, 13 pages each, or 19 on a 27B. |
-| `resources.gdn_state.max_slots` | 256, or 129 in the shipped configs | DeltaNet state slots: the concurrency you serve plus one spare. |
+| `resources.gdn_state.max_slots` | 256. The shipped configs set 129 with tensor parallelism or MTP, and 257 otherwise | DeltaNet state slots: the concurrency you serve plus one spare. A slot takes 19 MiB on the 0.8B and 2B, and 49 MiB on the 4B and 9B. Decode batches are captured up to the first size that holds that many requests. |
 | `resources.gdn_state.state_dtype` | the checkpoint's `mamba_ssm_dtype` | `bfloat16` halves state traffic at some precision and needs FlashInfer's bf16 decode kernel. |
 | `prefill_token_buckets` | | The prefill sizes captured as CUDA graphs for each [walk](/architecture#graph-walks), the path a request takes through the model ([Config reference](/reference/config#prefill-token-buckets)). Each bucket adds captures and startup time. |
 | `resources.lora` | | Per-request LoRA adapters ([LoRA](/models/lora)). |
