@@ -1633,7 +1633,7 @@ def test_run_moves_the_main_gpu_and_plan_threads_to_their_cpus(monkeypatch, intr
     for name in ("_await_admit_settled", "_teardown", "_report_failures", "_fail_requests",
                  "_drop_rows_whose_loop_stopped", "_handle_admit_failure"):
         setattr(w.pipeline, name, stub)
-    for name in ("_set_in_flight", "clear_in_flight", "postprocess"):
+    for name in ("_set_in_flight", "clear_in_flight", "copy_to_host", "postprocess"):
         setattr(w.executor, name, stub)
     for name in ("settle", "thread_outputs"):
         setattr(w.speculator, name, stub)

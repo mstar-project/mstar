@@ -6,6 +6,7 @@ from collections import Counter
 from collections.abc import Callable, Collection, Sequence
 from concurrent.futures import Future, wait
 from dataclasses import dataclass, field, replace
+from itertools import islice
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import numpy as np
@@ -42,7 +43,7 @@ from mstar.engine.resources.kv.config import (
 )
 from mstar.engine.resources.kv.cpu_page_pool import CPUPagePool, PageCopies
 from mstar.engine.resources.kv.format import KV_FORMATS, PlainKV
-from mstar.engine.resources.kv.host_writes import HostWrites
+from mstar.engine.resources.kv.host_writes import HostWrite, HostWrites
 from mstar.engine.resources.kv.keys import PageItem, fingerprint, page_items, page_key, page_names
 from mstar.engine.resources.kv.plan import (
     SINK_PAGE,
@@ -514,6 +515,9 @@ class HostCopy:
     No `sync()` follows this copy, as one follows a reload's, so ``pages`` enter
     the index under ``keys`` only once ``event`` completes. Until then the record
     holds a reference on ``pages`` and ``host_pages``.
+
+    ``states`` maps the name of each recurrent state in the copy to its pages, the last of ``pages``. They enter the
+    index under ``state_at``, the key of the KV page they end on.
     """
     event: torch.cuda.Event | None
     pages: list[int]
@@ -522,6 +526,8 @@ class HostCopy:
     host_pages: list[int]
     rid: str
     stream: CacheStream
+    states: dict[bytes, list[int]] = field(default_factory=dict)
+    state_at: bytes | None = None
     landed: bool = False
 
 
@@ -1792,14 +1798,32 @@ class KVManager(AttentionResource):
 
     def after_output_copy(self, step: KVStep) -> None:
         """Copy up to a step's share of the queued pages to the host. The worker has seen ``step`` finish on the
-        device, so every page queued by its commit or an earlier one is final. Nothing waits on the copy."""
+        device, so every page queued by its commit or an earlier one is final."""
         writes = self._host_writes
-        if writes is None or not writes.queued:
+        if writes is None:
             return
+        writes.done = step.commits
+        self._write_to_host(writes)
+
+    def start_host_copy(self) -> torch.Event | None:
+        writes = self._host_writes
+        if writes is None or not (writes.queued or writes.landing) or self._cpu_pool.moving:
+            return None
         with self._lock:
-            write = writes.take(step.commits)
+            writes.land()
+            if writes.landing:
+                return writes.last_event
+        write = self._write_to_host(writes)
+        return None if write is None else write.event
+
+    def _write_to_host(self, writes: HostWrites) -> HostWrite | None:
+        if not writes.queued:
+            return None
+        with self._lock:
+            write = writes.take()
         if write is not None:
             writes.launch(write, self.kv_cache.tensor, self._lock)
+        return write
 
     def _cache_image_end(self, stream: CacheStream, chain: PrefixChain, end: int, key: bytes) -> None:
         """Cache the page up to the image's end. When the text after the image changes,
@@ -2581,27 +2605,54 @@ class KVManager(AttentionResource):
                 evictable = self._index.evictable()
                 taken = sum(page in evictable for page in run)
                 budget = self._allowance(rid) - taken if taken <= self._hit_allowance(rid) else 0
-            host = self._cpu_pool.retain_run(rooted[at:min(cap, at + budget)])
-            if not host:
+            end = min(cap, at + budget, at + len(self._cpu_pool.index.pages_for(rooted[at:cap])))
+            states: dict[bytes, list[int]] = {}
+            if self._states:
+                end, states = self._state_boundary(rooted[:end])
+                arriving = next((self._arriving[name] for name in states if name in self._arriving), None)
+                if arriving is not None:
+                    stream.host_copy = arriving
+                    stream.read_pending = True
+                    return label
+                needed = sum(map(len, states.values()))
+                # the lease the hit takes on the states comes out of the pages no request is owed (`StatePages.lease`)
+                if needed > max(0, self.unowed_pages()) or max(0, end - at) + needed > budget:
+                    end, states = 0, {}
+            if end <= at and not states:
                 self._note_looked_up(rid)
                 return None
+            host = self._cpu_pool.retain_run(rooted[at:end])
+            source = [*host, *(page for pages in states.values() for page in pages)]
+            host += self._cpu_pool.retain_run([*states])
             # retained before the grant, whose eviction could drop the run's index-only pages
-            held = self._retain_cached(rid, stream, run)
-            fresh = self._grant(rid, label, len(host), 0)
+            held = self._retain_cached(rid, stream, run[:end])
+            fresh = self._grant(rid, label, len(source), 0)
             stream.hold = held + fresh
             stream.read_pending = True
             # listed before the lock drops, so `assert_pages_conserved` on another thread finds a record
             # for every page the copy holds
+            for_states = iter(fresh[max(0, end - at):])
             copy = HostCopy(
-                event=None, pages=fresh, keys=rooted[at:at + len(fresh)],
+                event=None, pages=fresh, keys=rooted[at:end],
                 parent=rooted[at - 1] if at else None, host_pages=host, rid=rid, stream=stream,
+                states={name: list(islice(for_states, len(pages))) for name, pages in states.items()},
+                state_at=rooted[end - 1],
             )
             self._add_host_copy(copy)
             stream.host_copy = copy
             self._recount(rid)
-        self._cpu_pool.copy_in(self.kv_cache.tensor, PageCopies(gpu=fresh, cpu=host))
-        copy.event = self._cpu_pool.record()
+        copy.event = self._cpu_pool.fetch(self.kv_cache.tensor, PageCopies(gpu=fresh, cpu=source))
         return label
+
+    def _state_boundary(self, rooted: list[bytes]) -> tuple[int, dict[bytes, list[int]]]:
+        """The furthest of ``rooted``'s pages where every recurrent pool has a saved state, on the device or on the
+        host, and the host pages of the states only the host has, by name. A hit can end nowhere past it."""
+        for end in range(len(rooted), 0, -1):
+            names = [states.filed(rooted[end - 1]) for states in self._states.values()]
+            on_host = {name: self._cpu_pool.index.entry(name) for name in names if self._index.page_for(name) is None}
+            if None not in on_host.values():
+                return end, on_host
+        return 0, {}
 
     def _note_looked_up(self, rid: str) -> None:
         """Add ``rid`` to `_looked_up` once each of its streams has been looked up for a copy from the
@@ -4555,7 +4606,7 @@ class KVManager(AttentionResource):
     def _add_host_copy(self, copy: HostCopy) -> None:
         self._arena.retain(copy.pages)
         self._host_copies.append(copy)
-        for key in copy.keys:
+        for key in (*copy.keys, *copy.states):
             self._arriving.setdefault(key, copy)
 
     def _land_host_copies(self) -> None:
@@ -4570,12 +4621,18 @@ class KVManager(AttentionResource):
             parent = None if copy.parent is None else self._index.page_for(copy.parent)
             linked = 0
             if copy.parent is None or parent is not None:
-                linked = self._index.insert_run(copy.keys, copy.pages, parent)
-            for key in copy.keys:
+                linked = self._index.insert_run(copy.keys, copy.pages[:len(copy.keys)], parent)
+            # the index takes the copy's reference on all but the first page of each state
+            taken: set[int] = set()
+            for name, (page, *rest) in copy.states.items():
+                parent = self._index.page_for(copy.state_at)
+                if parent is not None and self._index.insert(name, page, parent, rest=rest):
+                    taken.update(rest)
+            for key in (*copy.keys, *copy.states):
                 if self._arriving.get(key) is copy:
                     del self._arriving[key]
             self._cpu_pool.arena.release(copy.host_pages)
-            self._arena.release(copy.pages)
+            self._arena.release([page for page in copy.pages if page not in taken])
             if copy.stream.host_copy is copy:
                 if copy.stream.chain is not None:
                     copy.stream.chain.from_host += linked

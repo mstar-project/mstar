@@ -1030,6 +1030,26 @@ def test_removal_frees_an_unfiled_decode_snapshot_and_keeps_a_filed_one():
     assert not pool._decode and not pool._unkeyed and _free(pool) == 1
 
 
+@pytest.mark.parametrize("wasted_step", [False, True])
+def test_removal_sends_the_states_a_next_turn_can_start_from_to_the_host(monkeypatch, wasted_step):
+    """The one at the prompt's end, for a client that edits the reply, and the last one of the reply."""
+    pool, sent = _pool(states=3), []
+    monkeypatch.setattr(pool._states, "copy_to_host", sent.append)
+    step = _prefill(pool, "a", A[:10], hit=None)
+    pool.plan(step, _ctx("a"))
+    pool.commit(step, _ctx("a"))
+    pool._kv.add("a", A[:15] if wasted_step else A[:16])
+    _decode(pool, "a", 2)
+    if wasted_step:
+        # ends a page the chain never keys, whose state is dropped
+        _decode(pool, "a", 4)
+    assert not sent, "a state went to the host while its request could still save one further on"
+
+    pool.remove_request("a")
+
+    assert sent == [pool._states.filed(pool._kv.chain_key("a", "main", at)) for at in (2, 3)]
+
+
 def test_a_decode_snapshot_the_chain_never_keys_leaves_the_one_it_replaces_filed():
     """The step speculated past a reply's last token can end a page, and its token never
     reaches the chain."""

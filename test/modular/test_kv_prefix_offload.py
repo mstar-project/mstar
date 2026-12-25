@@ -16,6 +16,7 @@ from __future__ import annotations
 import sys
 import threading
 import time
+from types import SimpleNamespace
 
 sys.path.insert(0, ".")
 
@@ -442,6 +443,46 @@ def test_a_write_waits_for_a_queued_copy_of_its_host_page(queued):
         assert torch.equal(device[:, 3], device[:, 1]), "a write replaced a host page before a queued copy read it"
     else:
         assert torch.equal(pool.cpu_kv_cache[:, 0], device[:, 2].cpu()), "a queued copy replaced a page just written"
+
+
+@requires_cuda
+def test_only_a_moves_copies_hold_up_a_write():
+    """Pages fetched for a prefix hit stay held until they land, so a write behind them has nothing to wait for."""
+    kv = _manager(cpu_offload_pages=32)
+    pool, device = kv._cpu_pool, kv.kv_cache.tensor
+    pool.write(device, PageCopies(gpu=[1], cpu=[1]))
+    torch.cuda.synchronize()
+    with torch.cuda.stream(pool._get_stream()):
+        torch.cuda._sleep(500_000_000)
+    fetched = pool.fetch(device, PageCopies(gpu=[3], cpu=[1]))
+    assert not pool.moving
+    pool.write(device, PageCopies(gpu=[2], cpu=[2]))
+    pool.record_write().synchronize()
+    assert not fetched.query(), "a write waited for the pages of a hit"
+
+    pool.copy_in(device, PageCopies(gpu=[4], cpu=[1]))
+    assert pool.moving
+    torch.cuda.synchronize()
+    assert not pool.moving
+
+
+@requires_cuda
+@pytest.mark.parametrize("move", ["copy_in", "copy_out"])
+def test_a_move_that_raises_midway_still_holds_up_a_write(monkeypatch, move):
+    """The move's host pages are released, and what it queued before the error still reads or writes them."""
+    kv = _manager(cpu_offload_pages=32)
+    pool, device = kv._cpu_pool, kv.kv_cache.tensor
+
+    def copy(dst, dst_pages, src, src_pages, stream):
+        with torch.cuda.stream(stream):
+            torch.cuda._sleep(500_000_000)
+        raise RuntimeError("cudaMemcpy2DAsync failed")
+
+    monkeypatch.setattr(pool, "_copier", SimpleNamespace(copy=copy))
+    with pytest.raises(RuntimeError):
+        getattr(pool, move)(device, PageCopies(gpu=[1], cpu=[1]))
+    assert pool.moving
+    torch.cuda.synchronize()
 
 
 @requires_cuda

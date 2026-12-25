@@ -408,6 +408,15 @@ class RecurrentStatePool(Resource):
             self._version += 1
 
     def remove_request(self, rid: str):
+        with self._lock:
+            # the states a next turn can start from: at the end of the prompt, and at the last page of the reply
+            for stream, (key, _) in self._reached.items():
+                if stream[0] == rid:
+                    self._states.copy_to_host(self._states.filed(key))
+            for stream, decode in self._decode.items():
+                filed = decode.replaces if stream in self._unkeyed else decode
+                if stream[0] == rid and filed is not None:
+                    self._states.copy_to_host(filed.name)
         self.reset_request(rid, free=True)
         with self._lock:
             self._slots.pop(rid, None)

@@ -1,9 +1,9 @@
 """Copying cached device pages to the host before the device evicts them.
 
-A page is queued once a release leaves it to the device's prefix index alone. After a step's outputs are
-sent, up to a step's share of queued pages is copied to the host, each page's missing ancestors first, so
-every page lands on the host under its parent. Eviction takes queued pages last, and cancels the copy of a
-page it reuses mid-copy.
+A page is queued once a release leaves it to the device's prefix index alone. The queued pages are copied in
+pieces: one after a step's outputs are sent, then one after another while the worker waits for the device. Each
+page's missing ancestors go first, so every page lands on the host under its parent. Eviction takes queued pages
+last, and cancels the copy of a page it reuses mid-copy.
 
 Every method but `launch` runs under the manager's lock.
 """
@@ -20,14 +20,15 @@ from mstar.engine.resources.kv.prefix_index import PrefixIndex
 
 logger = logging.getLogger(__name__)
 
-# `_WRITE_PAGES_PER_STEP` bounds the copies a step launches from the host for cached pages, one per page at most (about
+# `_WRITE_PAGES` bounds the copies launched from the host at once for cached pages, one per page at most (about
 # 0.1 ms of host time at 16).
-_WRITE_PAGES_PER_STEP = 16
+_WRITE_PAGES = 16
 
 
 @dataclass
 class HostWrite:
-    """Device ``pages`` being copied to the host's ``host_pages``, not yet seen to land.
+    """Device ``pages`` being copied to the host's ``host_pages``, not yet seen to land. Both hold one list per key:
+    a KV page alone, or every page of a recurrent state.
 
     Once ``event`` completes, ``host_pages[i]`` is filed under ``keys[i]``, below the host page of
     ``parents[i]``. A key in ``cancelled`` is not filed: eviction reused its device page during the copy,
@@ -35,8 +36,8 @@ class HostWrite:
     under, so the host can't evict them first.
     """
     keys: list[bytes]
-    pages: list[int]
-    host_pages: list[int]
+    pages: list[list[int]]
+    host_pages: list[list[int]]
     parents: list[bytes | None]
     anchors: list[int]
     event: torch.cuda.Event | None = None
@@ -55,10 +56,13 @@ class HostWrites:
         # Counts the manager's commits. A page queued at count c is final once the step committed at c has
         # run on the device.
         self.commits = 0
-        # cached image ends and recurrent states, which no lookup on the host reads, so they are never queued
+        # cached image ends, which no lookup on the host reads, and recurrent states still being saved. They are
+        # never queued.
         self._device_only: set[bytes] = set()
         self._writing: dict[bytes, HostWrite] = {}
         self._in_flight: list[HostWrite] = []
+        # `commits` at the newest step the worker has seen finish
+        self.done = 0
 
     def queue(self, key: bytes | None) -> None:
         if key is not None and key not in self._device_only:
@@ -66,6 +70,13 @@ class HostWrites:
 
     def keep_off_host(self, key: bytes) -> None:
         self._device_only.add(key)
+
+    def put_first(self, key: bytes) -> None:
+        """Evict the copy under ``key`` before any other on the host, and don't start one."""
+        self.queued.pop(key, None)
+        page = self._pool.index.page_for(key)
+        if page is not None:
+            self._pool.index.put_first(page)
 
     def awaits(self, key: bytes) -> bool:
         """Whether the page under ``key`` is queued or being copied and has no copy on the host yet. A key
@@ -81,43 +92,56 @@ class HostWrites:
             if write is not None and (write.event is None or not write.event.query()):
                 write.cancelled.add(key)
 
-    def take(self, done: int) -> HostWrite | None:
-        """Queued pages to copy, as many as the step's allowance has room for, among those queued by commit ``done``
-        or earlier. Each page comes after its ancestors that have no copy on the host and none on the way."""
+    def take(self) -> HostWrite | None:
+        """Queued pages to copy, as many as the allowance has room for, among those queued by commit ``done``
+        or earlier. Each page comes after its ancestors that have no copy on the host and none on the way. A recurrent
+        state goes whole, so one larger than the room goes alone."""
         left = self._allowance.left
-        per_step = min(_WRITE_PAGES_PER_STEP, max(1, left // self._page_bytes)) if left else 0
+        room = min(_WRITE_PAGES, max(1, left // self._page_bytes)) if left else 0
         keys: list[bytes] = []
+        pages: list[list[int]] = []
         taken: set[bytes] = set()
         anchors: set[int] = set()
-        while self.queued and len(keys) < per_step:
+        while self.queued and room > 0:
             key, commits = next(iter(self.queued.items()))
-            if commits > done:
+            if commits > self.done:
                 break
             chain, anchor = self._unwritten_chain(key, taken)
-            room = per_step - len(keys)
-            if len(chain) > room:
-                # the ancestors that fit go now, and the key waits for a later step
-                chain = chain[:room]
+            entries = [self._index.entry(name) for name in chain]
+            fits = 0
+            while fits < len(chain) and (len(entries[fits]) <= room or not pages and not fits):
+                room -= len(entries[fits])
+                fits += 1
+            if fits < len(chain):
+                # the ancestors that fit go now, and the key waits for a later piece
+                chain, room = chain[:fits], 0
             else:
                 del self.queued[key]
             if chain and anchor is not None:
                 anchors.add(anchor)
             keys += chain
+            pages += entries[:fits]
             taken.update(chain)
         if not keys:
             return None
         # held before `take` evicts, so the eviction passes over them
         held = list(anchors)
         self._pool.arena.retain(held)
-        host = self._pool.take(len(keys))
+        free = self._pool.take(sum(map(len, pages)))
+        host = []
+        for entry in pages:
+            if len(entry) > len(free):
+                break
+            host.append(free[:len(entry)])
+            del free[:len(entry)]
+        self._pool.arena.release(free)
         if not host:
             self._pool.arena.release(held)
             return None
-        del keys[len(host):]
-        self._allowance.spend(len(keys) * self._page_bytes)
-        pages = [self._index.page_for(key) for key in keys]
+        del keys[len(host):], pages[len(host):]
+        self._allowance.spend(sum(map(len, pages)) * self._page_bytes)
         write = HostWrite(
-            keys=keys, pages=pages, host_pages=host, parents=[self._index.parent_key(page) for page in pages],
+            keys=keys, pages=pages, host_pages=host, parents=[self._index.parent_key(entry[0]) for entry in pages],
             anchors=held,
         )
         # Listed before the copies launch, so `evicted` cancels the copy of a page another thread evicts and
@@ -148,7 +172,7 @@ class HostWrites:
         """Queue ``write``'s copies, without the lock. A copy that fails to launch cancels the write, since
         the pages stay cached on the device."""
         try:
-            self._pool.write(gpu_kv_cache, PageCopies(gpu=write.pages, cpu=write.host_pages))
+            self._pool.write(gpu_kv_cache, PageCopies(gpu=_flat(write.pages), cpu=_flat(write.host_pages)))
             failed = False
         except Exception:
             logger.exception(
@@ -180,6 +204,14 @@ class HostWrites:
     def landing(self) -> bool:
         return bool(self._in_flight)
 
+    @property
+    def last_event(self) -> torch.cuda.Event:
+        return self._in_flight[-1].event
+
     def host_pages_held(self) -> list[int]:
         """The host pages the writes in flight hold, once per reference."""
-        return [page for write in self._in_flight for page in write.host_pages + write.anchors]
+        return [page for write in self._in_flight for page in _flat(write.host_pages) + write.anchors]
+
+
+def _flat(entries: list[list[int]]) -> list[int]:
+    return [page for entry in entries for page in entry]

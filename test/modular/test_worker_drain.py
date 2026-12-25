@@ -73,12 +73,15 @@ def _worker(
         has_inflight_reads=lambda rid: inflight_reads,
         force_cleanup_request=lambda rid: forced.append(rid), # noqa: PLW0108
     )
-    cleared = []
+    cleared, finished = [], []
     w = make_worker(
         is_tp_follower=is_follower, graph_runtime=runtime,
         communicator=SimpleNamespace(send=lambda e, m: sent.append((e, m))),
         request_state=request_state, tensor_manager=tensor_manager,
-        engine_manager=SimpleNamespace(remove_request=lambda rid: None),
+        engine_manager=SimpleNamespace(
+            remove_request=lambda rid: None,
+            get_engine=lambda node: SimpleNamespace(after_output_copy=finished.append),
+        ),
         streams=StreamBufferManager(request_state, tensor_manager, []),
         wakeup_event=SimpleNamespace(register_futures=lambda futures: None),
         scheduler=SimpleNamespace(clear_rid=cleared.append, drop_backlogged=lambda rids: None),
@@ -88,6 +91,7 @@ def _worker(
     w.sent = sent
     w.cleared = cleared
     w.forced = forced
+    w.finished = finished
     for rid in known_rids:
         w.lifecycle.add(rid, rid)
     for rid in tp_follow:
@@ -134,7 +138,7 @@ def test_stopped_speculative_batch_cleans_inputs_without_unmatched_nvtx(
             node_name="LLM", request_ids=[7], per_request_info={7: object()}, no_forward_rids=set(),
             final_stream_rids={7}, partition_done_rids={7},
         ),
-        speculative_new_iter=True, graph_walk="decode", loop_name="decode",
+        speculative_new_iter=True, node_name="LLM", graph_walk="decode", loop_name="decode",
     )
     outputs = BatchedModelOutput(per_rid_outputs={7: {}})
     ranges, markers = [], []
@@ -168,13 +172,15 @@ def test_stopped_speculative_batch_cleans_inputs_without_unmatched_nvtx(
 @pytest.mark.parametrize("has_event", [True, False])
 def test_stopped_speculative_batch_still_waits_for_its_gpu_work(monkeypatch, has_event):
     """No output of the step leaves, but a later step reuses its slot while
-    its kernels may still run, so postprocess waits for them anyway."""
+    its kernels may still run, so postprocess waits for them anyway. The engine
+    hears that the step finished, or the pages it wrote wait for another step
+    before their copy to the host."""
     w = _worker(device=torch.device("cuda"))
     w._graph_runtime.cleanup_consumed_inputs = lambda *args: FreedTensors.none()
     w.tensor_manager.cleanup_collectable = lambda *args: None
     w._graph_runtime.pending_loop_stop_rids = lambda *args: {7}
     waits = []
-    event = SimpleNamespace(synchronize=lambda: waits.append("event")) if has_event else None
+    event = SimpleNamespace(query=lambda: True, synchronize=lambda: waits.append("event")) if has_event else None
     pending = SimpleNamespace(
         batch=ScheduledBatch(
             node_name="LLM", graph_walk="decode", request_to_worker_graph={7: 0},
@@ -184,13 +190,13 @@ def test_stopped_speculative_batch_still_waits_for_its_gpu_work(monkeypatch, has
             final_stream_rids=set(), partition_done_rids=set(),
             completion_event=event,
         ),
-        speculative_new_iter=True, graph_walk="decode", loop_name="decode",
+        speculative_new_iter=True, node_name="LLM", graph_walk="decode", loop_name="decode",
     )
     monkeypatch.setattr(torch.accelerator, "synchronize", lambda device=None: waits.append("device"))
 
     w.executor.postprocess(pending, BatchedModelOutput(per_rid_outputs={7: {}}))
 
-    assert waits == ["event" if has_event else "device"]
+    assert waits == ["event" if has_event else "device"] and w.finished == [pending.node_batch]
     assert pending.batch.request_to_worker_graph == {}
 
 
