@@ -390,6 +390,10 @@ class RecurrentStatePool(Resource):
         )
 
     @property
+    def max_requests(self) -> int:
+        return self.config.max_requests
+
+    @property
     def num_free_slots(self) -> int:
         """The slots requests can take. A lent slot counts, since it is back before the next step admits."""
         return len(self._free) + self._lent - self._spare

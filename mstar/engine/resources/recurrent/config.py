@@ -346,6 +346,11 @@ class RecurrentStateConfig:
         """Slots requests can hold; the sink is not one of them."""
         return self.max_slots - (0 if self.disable_sink_slot else 1)
 
+    @property
+    def max_requests(self) -> int:
+        """A request keeps a slot for each label until it is torn down, and offloading frees none."""
+        return self.usable_slots // len(self.labels)
+
     def shard(self, num_shards: int) -> None:
         """Narrow every block's sharded axes. Idempotent, so the pool and its
         resource can both shard the shared config."""
@@ -421,15 +426,13 @@ class RecurrentStateSpec(NodeResourceSpec):
     def capacity_problem(
         self, requests: int, request: ResourceReqConfig | None, axis_sizes: Sequence[Mapping[str, int]] = (),
     ) -> str | None:
-        """A request keeps a slot for each label until it is torn down, and offloading frees none."""
         state = self.config
-        need = requests * len(state.labels)
-        if need <= state.usable_slots:
+        if requests <= state.max_requests:
             return None
         return (
-            f"{requests} concurrent requests (max_concurrent_requests) need {need} slots of resources."
-            f"{self.resource_key} ({len(state.labels)} per request), which leaves {state.usable_slots} of its "
-            f"{state.max_slots} to requests; raise max_slots or lower max_concurrent_requests"
+            f"{requests} concurrent requests (max_concurrent_requests) need {requests * len(state.labels)} slots of "
+            f"resources.{self.resource_key} ({len(state.labels)} per request), which leaves {state.usable_slots} of "
+            f"its {state.max_slots} to requests; raise max_slots or lower max_concurrent_requests"
         )
 
     def apply_yaml_overrides(

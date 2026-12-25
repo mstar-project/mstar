@@ -89,6 +89,10 @@ class BoundedKVManager(Resource):
         self._eager_table: torch.Tensor | None = None
         self._current: BoundedPlan | None = None
 
+    @property
+    def max_requests(self) -> int:
+        return self.config.max_slots
+
     # Model-facing
 
     def layer(self, layer_idx: int) -> torch.Tensor:

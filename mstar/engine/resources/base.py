@@ -294,6 +294,11 @@ class Resource(ResidentHooks, ABC):
         return True
 
     @property
+    def max_requests(self) -> int | None:
+        """The most requests this resource can hold at once, None where that depends on the requests."""
+        return None
+
+    @property
     def deferred_bytes(self) -> int:
         """Device memory this resource keeps free for tensors it holds none of at load, which the capture plan
         leaves out of what it gives graphs."""

@@ -60,7 +60,7 @@ When a running request needs KV pages that other requests hold, M\* preempts one
 
 | Key | Default | Meaning |
 |---|---|---|
-| `max_concurrent_requests` | no cap | Set a positive limit on admitted requests. Past it, requests wait in the conductor's queue, and a live call with open client input gets a 503. |
+| `max_concurrent_requests` | no cap | Set a positive limit on admitted requests. Past it, requests wait in the conductor's queue, and a live call with open client input gets a 503. No walk is captured at a batch size past the first that holds this many requests, so a lower limit also saves startup time and graph memory. |
 | `unpausable_outputs` | `[audio]` | Output modalities that must not stop mid-stream. A request that streams one of them reserves its whole KV footprint and is never preempted once it starts. `[]` gives a faster first chunk under KV pressure, but such a stream stops while its request is preempted. |
 | `rebuild_host_mb` | `64`, or `1024` where a node copies media | Pinned host MiB per worker that holds the prompts of dropped requests, to rebuild them from. `0` turns dropping off on that node. |
 | `routing_weights` | `{load: 1.0, prefix: 8.0}` | Weights of the data-parallel replica pick ([Data parallelism](/serving#data-parallelism)). Each is from 0 to 1e6, and `load: 0` with `prefix` above 0 is refused. |

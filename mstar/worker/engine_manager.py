@@ -512,6 +512,7 @@ class EngineManager:
             device_capability=device_capability,
             side_stream_nodes={name for name, _ in side_keys},
             state_setup=setup,
+            max_concurrent_requests=model_config.get("max_concurrent_requests"),
         )
         engine.load_model(
             submodules,

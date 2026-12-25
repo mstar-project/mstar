@@ -11,7 +11,7 @@ import pytest
 import torch
 
 from mstar.conductor.request_info import CurrentForwardPassInfo
-from mstar.engine.accelerator_graph_config import DEFAULT_CAPTURE_BATCH_SIZES, BatchedAcceleratorGraphConfig
+from mstar.engine.accelerator_graph_config import BatchedAcceleratorGraphConfig
 from mstar.engine.accelerator_graph_runner import AcceleratorGraphRunner
 from mstar.engine.resources import (
     SamplingReqConfig,
@@ -393,9 +393,8 @@ class TestCudaGraphs:
         # bf16 on one rank has no host loop in the way: capturable
         assert sub._moe_capture_blocked(tp_world_size=1) is False
 
-    @pytest.mark.parametrize("max_slots", [3, MAX_SLOTS])
-    def test_fused_moe_captures_decode_at_the_batch_sizes_the_pool_holds(self, max_slots):
-        h = _Harness(seed=34, max_slots=max_slots)
+    def test_fused_moe_captures_decode(self):
+        h = _Harness(seed=34)
         sub, lm = h.sub, h.lm
         sub.config.quantization_config = Glm5NextModelConfig.reduced_fp8().quantization_config
         assert sub.get_accelerator_graph_configs(DEVICE, tp_world_size=8) == []
@@ -405,13 +404,12 @@ class TestCudaGraphs:
         (config,) = sub.get_accelerator_graph_configs(DEVICE, tp_world_size=8)
         assert isinstance(config, BatchedAcceleratorGraphConfig)
         assert config.capture_graph_walk == "decode"
-        assert config.capture_batch_sizes == [b for b in DEFAULT_CAPTURE_BATCH_SIZES if b <= max_slots]
         # the padding rows clone this one-token input
         assert config.single_request_inputs.input_seq_len == 1
 
     @pytest.mark.parametrize("fused_kda", [False, True])
     def test_prefill_rows_follow_the_captured_prefill(self, monkeypatch, fused_kda):
-        """The engine holds a captured prefill to the largest graph the pool holds rows for: a
+        """The engine holds a captured prefill to its largest graph: a
         larger step would run eager and compile the MoE decode kernels for its row count
         mid-serve. The torch KDA kernels can't replay a prefill, so the runner drops its configs,
         and an eager prefill is held to the free slots alone."""
@@ -419,7 +417,7 @@ class TestCudaGraphs:
         sub = h.sub
         monkeypatch.setattr(h.kda, "kernels", TritonKDAKernels() if fused_kda else TorchKDAKernels())
         sub.config.prefill_graphs = True
-        sub.config.prefill_capture_batch_sizes = [1, 2, h.usable + 1]
+        sub.config.prefill_capture_batch_sizes = [1, 2]
 
         def engine_cap(walk: str) -> int | None:
             configs = sub.get_accelerator_graph_configs(DEVICE)
