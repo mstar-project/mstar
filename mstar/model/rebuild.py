@@ -18,8 +18,8 @@ class RebuildPolicy:
     prompt with images, or the text before the audio in a Higgs Audio prompt, the worker copies to the host when the
     walk prefills a request, and the rebuild row reads it again. ``copy_width`` gives, for each such walk, how many
     values its copies hold per KV slot, each in the dtype the node runs in.
-    ``sample_output`` is the output that carries the one id a row samples, and ``loop`` the loop each of
-    whose iterations samples one.
+    ``sample_output`` is the output that carries what a row samples, one id or the run a verify step emits, and
+    ``loop`` the loop that samples it.
 
     ``pad_ids`` are the ids a step replaces with the encoders' outputs, one row each in order. A request whose last
     prefill step read more than its ids and that samples one is never dropped after, since the rebuild row of that

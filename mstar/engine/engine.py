@@ -1144,10 +1144,20 @@ class Engine:
     def _check_rebuild_policies(self, model: "Model") -> None:
         """Raise for a node here whose rebuild policy a rebuild row couldn't run under."""
         combined = model.combined_walk_of()
+        verifies = {
+            node for array in model.declare_state() if isinstance(array, Array) and array.verify_span > 1
+            for node in array.nodes
+        }
         for node, policy in model.rebuild_policies().items():
             mgmt = self._submodules.get(node)
             if mgmt is None:
                 continue
+            if node in verifies and node not in self._verify_cuts:
+                raise ValueError(
+                    f"{type(model).__name__}: {node!r} declares a rebuild policy, but cuts the runs of its verify "
+                    "steps itself. Only the engine's cut (TokenStop.verify_walk) records how many ids each emitted, "
+                    "which the rebuild log needs"
+                )
             refusing = sorted(key for key, resource in mgmt.resources.items() if not resource.supports_drop)
             if refusing:
                 raise ValueError(

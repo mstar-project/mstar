@@ -18,6 +18,7 @@ from mstar.conductor.request_info import CurrentForwardPassInfo
 from mstar.engine.chunking import ChunkRange
 from mstar.engine.resources import Rebuild, StepAllowance
 from mstar.engine.resources.kv.config import SpanKind, StreamLayout, rebuild_refusal
+from mstar.engine.verify_cut import VERIFY_EMITTED, VERIFY_TOKENS
 from mstar.graph.base import GraphSection
 from mstar.model.rebuild import RebuildPolicy
 from mstar.utils.h2d import to_device_nonblocking
@@ -62,11 +63,13 @@ class RowRecord:
 @dataclass(slots=True)
 class KeptIds:
     """A request's log on one node: the rows of its layout's prefill steps, a record of each step that has run, in
-    order, and each id sampled once the last has. ``used`` counts the bytes of its slice the records take, and
-    ``laid_out`` the samples its KV's layout already holds, which its last rebuild wrote."""
+    order, and each id sampled once the last has. ``extra`` counts the ids its verify steps emitted beyond one a step,
+    ``used`` the bytes of its slice the records take, and ``laid_out`` the samples its KV's layout already holds, which
+    its last rebuild wrote."""
     rows: tuple[LayoutRow, ...]
     records: list[RowRecord] = field(default_factory=list)
     sampled: array = field(default_factory=lambda: array("i"))
+    extra: int = 0
     used: int = 0
     laid_out: int = 0
 
@@ -474,9 +477,10 @@ class Rebuilds:
         self, node_batch: ExecutingBatch, cpu_outputs: Mapping[int, Mapping[str, list[torch.Tensor]]],
         host_rows: HostRows | None, skip_rids: Collection[int] = (),
     ) -> list[int]:
-        """Append each kept row's sample, from the stop check's host copy, to its log, once its log holds every
-        prefill step, or forget the log when the sample is one of the policy's ``pad_ids`` and the last step, whose
-        rebuild row carries the samples, read more than the ids. Returns the requests whose logs it forgot.
+        """Append what each kept row sampled, one id or the run a verify step emits, to its log. It is read off the
+        stop check's host copy, and a log still missing a prefill step takes nothing. A log is forgotten instead when a
+        sample is one of the policy's ``pad_ids`` and the last step, whose rebuild row carries the samples, read more
+        than the ids. Returns the requests whose logs it forgot.
         ``skip_rids`` are rows whose sample is not real, as for `Engine.step_finished`."""
         node = node_batch.node_name
         kept_ids = self._kept.get(node)
@@ -484,8 +488,13 @@ class Rebuilds:
             return []
         name = self._policies[node].sample_output
         ctx = node_batch.step_context
+        verified = host_rows is not None and VERIFY_EMITTED in host_rows.buffers
+        if verified:
+            blocks, emitted = host_rows.buffers[VERIFY_TOKENS], host_rows.buffers[VERIFY_EMITTED].tolist()
+            blocks = blocks.reshape(blocks.shape[0], -1).tolist()
+            pairs = [(rid, run[:n]) for rid, run, n in zip(host_rows.request_ids, blocks, emitted, strict=False)]
         # a sample a span cuts (`HostRows.spanned`) is read per request, cut
-        if host_rows is not None and name not in host_rows.spanned:
+        elif host_rows is not None and name not in host_rows.spanned:
             tokens = host_rows.buffers.get(name)
             if not torch.is_tensor(tokens) or tokens.dim() == 0:
                 return []
@@ -505,7 +514,7 @@ class Rebuilds:
                     raise ValueError(self._not_one_id(node, name, sample.numel()))
                 pairs.append((rid, int(sample)))
         policy, prefilling, forgot = self._policies[node], self._prefilling[node], []
-        for rid, token in pairs:
+        for rid, sampled in pairs:
             kept = kept_ids.get(rid)
             # The host rows are the forward's, which can hold a row the worker has since taken out of the step. A
             # prefill step before the last draws a token the model throws away.
@@ -513,11 +522,15 @@ class Rebuilds:
                 kept is not None and ctx.is_real_row(rid) and rid not in ctx.rebuild_rids and rid not in skip_rids
                 and rid not in prefilling
             ):
-                if token in policy.pad_ids and any(name != policy.ids_input for name in kept.records[-1].inputs):
+                pads = not policy.pad_ids.isdisjoint(sampled) if verified else sampled in policy.pad_ids
+                if pads and any(name != policy.ids_input for name in kept.records[-1].inputs):
                     self.forget(rid, node)
                     forgot.append(rid)
+                elif verified:
+                    kept.sampled.extend(sampled)
+                    kept.extra += len(sampled) - 1
                 else:
-                    kept.sampled.append(token)
+                    kept.sampled.append(sampled)
         return forgot
 
     @staticmethod
@@ -533,8 +546,8 @@ class Rebuilds:
         """Why ``rid``, in ``walk``, can't be dropped on ``node`` now, or None. Its rebuild reruns each prefill step
         recorded before the one in progress from its record, which has to be on the host. A request ``prefilling``
         its prompt reruns the step in progress from the input the engine keeps for the prompt. Any other reruns
-        every step its layout lays out, and its samples cover its KV when the prefill and each iteration of the
-        policy's loop sampled one id, since the KV holds all but the last."""
+        every step its layout lays out, and its samples cover its KV when the log has what the prefill and every
+        iteration of the policy's loop sampled, since the KV holds all but the last id."""
         policy = self._policies.get(node)
         if policy is None:
             return f"{node} declares no rebuild policy"
@@ -549,7 +562,7 @@ class Rebuilds:
             return None
         if walk not in self._loop_walks[node]:
             return f"it is in walk {walk!r}, where loop {policy.loop!r} doesn't run {node}"
-        if len(kept.sampled) != loop_iters.get(policy.loop, 0) + 1:
+        if len(kept.sampled) - kept.extra != loop_iters.get(policy.loop, 0) + 1:
             return f"its {len(kept.sampled)} kept samples don't cover its KV"
         return None
 
