@@ -573,9 +573,6 @@ class ChunkingPolicy:
 
     ``reserve_whole_prefill``: whether a first chunk reserves the KV the
     whole prefill needs, so a part-done row cannot wedge on a full arena.
-    In a pool that keeps a window, the window's layers reserve only the step
-    where the pool keeps allotments, since the pages a window releases stay
-    in the row's allotment for its later chunks (`KVManager._window_span`).
     Counted in tokens, so a walk whose KV grows by something else sets False
     and reserves per chunk.
 

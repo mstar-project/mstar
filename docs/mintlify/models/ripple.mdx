@@ -78,7 +78,7 @@ print(text.decode())
 | `top_p`, `top_k`, `repetition_penalty`, `penalize_prompt` | | Sampler knobs. A `min_p` above 0 is refused, since the checkpoint sets none. |
 | `resources.kv_cache.max_seq_len`, `resources.kv_cache.max_num_pages` | 131072 and 2048 in the shipped configs | Deployment knobs. Raise them together to serve longer requests. |
 
-A prompt prefills in chunks of up to 2048 tokens. It takes pages for all its tokens in the 16 global layers. In the 64 sliding layers it takes pages for only the last 1024 tokens or so and one chunk. The shipped pool holds nine prompts near the 128K limit at once.
+A prompt holds all 80 layers' K/V until its prefill commits, so the shipped pool runs out near 260K tokens of prompts in flight, and two 128K prompts cannot prefill at once.
 
 ## Limits {#limits}
 

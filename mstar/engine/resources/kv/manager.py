@@ -2695,34 +2695,22 @@ class KVManager(AttentionResource):
                         self._preplan_new_labels.append((rid, label))
                     stream = self._ensure_label(rid, label)
                 marked.append((segment, stream))
-                # a chunked row reserves the rest of its walk up front in the first group, and in a window
-                # group the step alone where the pool keeps allotments (`_window_span`)
+                # a chunked row reserves the rest of its walk up front, in every group
                 span = segment.span * repeats
-                walk_ahead = ahead.get(rid, 0) if ahead and reserve_ahead.holds_for(rid) else 0
-                window_span = self._window_span(span, walk_ahead)
-                span += walk_ahead
+                if ahead and reserve_ahead.holds_for(rid):
+                    span += ahead.get(rid, 0)
                 seq_len = span + stream.stored_len
                 # the common decode row: its pages already cover the token it
                 # appends, so there is nothing to acquire and nothing to record
                 if (
                     not stream.offloaded
                     and stream.page_indices.n * page_size >= seq_len
-                    and (not stream.later or self._covers(stream, window_span))
+                    and (not stream.later or self._covers(stream, span))
                 ):
                     continue
-                if _DEBUG_ASSERTS and self.config.max_chunk_tokens and not ctx.capture:
-                    # the allotments count a window and one such chunk; a longer step takes room no allotment
-                    # holds, or is refused mid-prompt
-                    walk = ctx.walk_of(rid)
-                    bound = self.config.max_chunk_tokens.get(walk)
-                    assert bound is None or segment.span * repeats <= bound, (
-                        f"KV {self.name}: a step writes {segment.span * repeats} tokens of a {walk!r} row, past the "
-                        f"{bound}-token chunk its window groups are allotted for (`PagedKVConfig.max_chunk_tokens`)"
-                    )
                 for g in range(len(self._groups)):
-                    tokens = window_span if g else span
                     before = self._host_reserved(rid)
-                    alloc_res = self._alloc(rid, label, tokens + stream.group(g).stored_len, group=g, undoable=undoable)
+                    alloc_res = self._alloc(rid, label, span + stream.group(g).stored_len, group=g, undoable=undoable)
                     # before the refusal below, which a growth of the host reservation can come with
                     self._note_cover(rid, before, undoable)
                     if not alloc_res.success:
@@ -2793,9 +2781,8 @@ class KVManager(AttentionResource):
                 part = None if stream is None else stream.group(g)
                 pages = () if part is None else part.page_indices
                 stored = 0 if part is None else part.stored_len
-                # as `admit` reserves it: a chunked row's whole walk, a window's step where the pool counts
-                tokens = self._window_span(segment.span, walk_ahead) if g else segment.span + walk_ahead
-                more = -(-(stored + tokens) // group.page_size) - len(pages)
+                # as `admit` reserves it: a chunked row's whole walk
+                more = -(-(stored + segment.span + walk_ahead) // group.page_size) - len(pages)
                 key = (rid, segment.label, g)
                 needed[key] = max(needed.get(key, 0), more)
         extra: dict[str, int] = {}
@@ -3910,10 +3897,7 @@ class KVManager(AttentionResource):
         for g, group in self._windows:
             part = stream.group(g)
             kept = max(len(part.page_indices), -(-(part.stored_len + layout.scratch) // group.page_size))
-            if rid in self._guaranteed and layout.growth:
-                # A page-aligned window needs room for the next write before commit releases its oldest page.
-                kept = max(kept, layout.tail_pages(group.page_size, group.retention))
-            excess += max(0, layout.pages(caps, group.page_size, group.retention, self.config.max_chunk_tokens) - kept)
+            excess += max(0, layout.pages(caps, group.page_size, group.retention) - kept)
         allotment.pages = max(0, allotment.pages - excess)
         self._recount(rid)
 
@@ -5036,14 +5020,6 @@ class KVManager(AttentionResource):
     def _new_stream(self) -> CacheStream:
         new = self._arena.new_stream
         return CacheStream(page_indices=new(), later=tuple(GroupPages(new()) for _ in self._windows))
-
-    def _window_span(self, span: int, ahead: int) -> int:
-        """The tokens a row reserves in a window group, of a step that writes ``span`` with ``ahead`` more left of its
-        chunked walk. The first group reserves the whole walk, so a part-done row can't wedge on a full arena. A
-        window's later chunks take the pages it releases as it commits, which its allotment keeps room for
-        (`_release`), so where the pool counts allotments a window reserves the step alone, and holds its window
-        and a chunk rather than the whole prompt (`PagedKVConfig.max_chunk_tokens`)."""
-        return span if self._counts else span + ahead
 
     def _covers(self, stream: CacheStream, span: int) -> bool:
         """Whether the stream's pages in every group past the first already hold ``span`` more

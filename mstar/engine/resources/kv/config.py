@@ -186,12 +186,6 @@ class PagedKVConfig(KVConfig):
     groups: tuple["KVGroup", ...] = field(default=(), init=False, repr=False, compare=False)
     # the groups as `keep_window` derived them, which a placement re-pages (`placed_groups`)
     _kept_groups: tuple["KVGroup", ...] = field(default=(), init=False, repr=False, compare=False)
-    # The deployment's, never the YAML's (`apply_yaml_overrides` doesn't take it): walk -> the most tokens a step writes
-    # of one row of it (`ChunkingManagement.max_chunk_tokens`), for each walk the deployment cuts into chunks on every
-    # node of the pool (`model.base.bound_window_chunks`). A window group holds its window and one step, so a chunked
-    # prompt's window holds a chunk past the window rather than the whole prompt. Empty, every step may write a whole
-    # prompt. An init field, so a `replace` of the config keeps it.
-    max_chunk_tokens: dict[str, int] = field(default_factory=dict, repr=False, compare=False)
     # set from ``resources.<key>.quant``. None stores the pool in ``dtype``.
     quant: KVQuant | None = field(default=None, init=False)
 
@@ -387,11 +381,10 @@ class PagedKVConfig(KVConfig):
 
     def stream_pages(self, layout: "StreamLayout", caps: Mapping[str, int]) -> int:
         """The most arena pages a stream laid out as ``layout`` holds at ``caps``: its pages in
-        every group, each window group's under that group's retention, a chunked walk's steps
-        at most `max_chunk_tokens` long."""
+        every group, each window group's under that group's retention."""
         first, *later = self.groups
         return layout.pages(caps, first.page_size) + sum(
-            layout.pages(caps, group.page_size, group.retention, self.max_chunk_tokens) for group in later
+            layout.pages(caps, group.page_size, group.retention) for group in later
         )
 
     def capacity_problem(
@@ -1229,18 +1222,12 @@ class StreamLayout:
         *spans, last = self.spans
         return replace(self, spans=(*spans, replace(last, length=last.length + grown, advance=last.advance + grown)))
 
-    def tail_pages(self, page_size: int, retention: RetentionPolicy) -> int:
-        """The window plus the largest growth step or scratch write past the prompt."""
-        return retention.max_pages(page_size, max([self.scratch, *(slots for _, slots in self.growth)]))
-
     def pages(
         self, caps: Mapping[str, int], page_size: int, retention: "RetentionPolicy | None" = None,
-        max_chunk_tokens: Mapping[str, int] | None = None,
     ) -> int:
         """The most pages the stream can hold, where ``caps`` gives each growth loop's iterations;
         under ``retention`` (the layout's own where None), its window with the largest step past
-        the prefix, where a step of a walk ``max_chunk_tokens`` names writes at most that many
-        tokens of the row (`PagedKVConfig.max_chunk_tokens`)."""
+        the prefix."""
         if retention is None:
             retention = self.retention
         peak, end = self.slots(caps) + self.scratch, 0
@@ -1250,27 +1237,18 @@ class StreamLayout:
         pages = -(-peak // page_size)
         if retention is None:
             return pages
-        # Each write holds the window and the step's tokens live then, and no more than the stream has written by its
-        # end. The layout's trailing scratch and a growth loop's step end where the stream's peak does.
-        held = self.tail_pages(page_size, retention)
-        start, end, chunk = 0, 0, None
+        prefix = retention.protected_prefix
+        step, start, end, scratch = self.scratch, 0, 0, 0
         for span in self.spans:
-            # One step writes a span that opens a step and every span after it that doesn't, of one walk.
+            # One step writes a span that opens a step and every span after it that doesn't.
             if span.opens_step:
-                if end and not start:
-                    # every step past the first can follow the growth
-                    end += self._grown(caps)
-                start, chunk = end, (max_chunk_tokens or {}).get(span.walk)
-            if span.scratch:
-                # past what its step wrote before it, all of it live only in a step that writes it whole: a chunked
-                # walk's earlier chunks committed, the chunk holding the span's start at most
-                written = end - start if chunk is None else min(end - start, chunk)
-                held = max(held, min(-(-(end + span.scratch) // page_size),
-                                     retention.max_pages(page_size, written + span.scratch)))
+                start, scratch = end, 0
+            scratch = max(scratch, end - start + span.scratch)
             end += span.length
-            stepped = end - start if chunk is None else min(end - start, chunk)
-            held = max(held, min(-(-end // page_size), retention.max_pages(page_size, stepped)))
-        return min(pages, held)
+            if max(end, start + scratch) > prefix:
+                step = max(step, end - start, scratch)
+        step = max([step, *(slots for _, slots in self.growth)])
+        return min(pages, retention.max_pages(page_size, step))
 
 
 @dataclass(frozen=True)
