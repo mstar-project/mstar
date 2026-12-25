@@ -237,6 +237,11 @@ class NodeResourceSpec(ABC):
         settings."""
         return None
 
+    def size_for(self, requests: int) -> None:
+        """Size a pool that gives each request a slot for ``requests`` requests, the deployment's
+        ``max_concurrent_requests``. A count in the ``resources:`` block replaces it."""
+        return
+
     def capacity_problem(
         self, requests: int, request: "ResourceReqConfig | None", axis_sizes: Sequence[Mapping[str, int]] = (),
     ) -> str | None:

@@ -115,6 +115,10 @@ class KVConfig(ABC):
         # reports it with the deployment's other problems.
         self.dtype = require_unscaled_dtype(parse_yaml_dtype(dtype), "dtype")
 
+    def size_for(self, requests: int) -> None:
+        """`NodeResourceSpec.size_for` for a pool of this config. A paged pool is sized in pages, so it does nothing."""
+        return
+
     def capacity_problem(
         self, spec: "KVSpec", requests: int, request: "KVReqConfig | None",
         axis_sizes: Sequence[Mapping[str, int]] = (),
@@ -566,6 +570,9 @@ class RingKVConfig(KVConfig):
             )
         if self.max_frames is not None and not (type(self.max_frames) is int and self.max_frames >= 1):
             raise ValueError(f"max_frames must be None or a positive int; got {self.max_frames!r}")
+
+    def size_for(self, requests: int) -> None:
+        self.num_sessions = requests
 
     def capacity_problem(
         self, spec: "KVSpec", requests: int, request: "KVReqConfig | None",
@@ -1075,6 +1082,9 @@ class KVSpec(NodeResourceSpec):
         """Forwarded to the config: which keys are legal is a property of the
         storage strategy, so the config answers for them."""
         self.config.apply_yaml_overrides(**kwargs)
+
+    def size_for(self, requests: int) -> None:
+        self.config.size_for(requests)
 
     def capacity_problem(
         self, requests: int, request: ResourceReqConfig | None, axis_sizes: Sequence[Mapping[str, int]] = (),

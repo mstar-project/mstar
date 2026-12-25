@@ -647,7 +647,7 @@ def test_vocoder_slot_counts_must_agree():
     with pytest.raises(ValueError, match="t2w_conv"):
         model.validate_config_yaml(yaml(33, 33), "minicpm_o.yaml")
     with pytest.raises(ValueError, match="t2w_conv"):
-        model.validate_config_yaml(a_deployment(**{T2W_STATE["conv"]: {"max_slots": 33}}), "minicpm_o.yaml")
+        model.validate_config_yaml(a_deployment(**{T2W_STATE["conv"]: {"max_slots": 17}}), "minicpm_o.yaml")
 
 
 def test_tts_kv_must_hold_every_admitted_spoken_reply():

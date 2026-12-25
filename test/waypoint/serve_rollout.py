@@ -8,7 +8,7 @@ objects from the stream.
 
 By default the request is sent twice, under different ids and one explicit
 ``model_kwargs.seed``, so both rollouts draw the same noise. Identical bytes the
-second time show the first request left nothing behind: with ``num_sessions: 1``
+second time show the first request left nothing behind: with one world
 a leaked world fails the second admission outright, and a leaked decoder
 history would resume the first rollout's stream and change the pixels.
 
@@ -153,12 +153,6 @@ def _run_config(
     config["model_kwargs"] = model_kwargs
     config["max_seq_len"] = variant.tokens_per_frame
     config["max_concurrent_requests"] = worlds
-    resources = config["resources"] = config.get("resources") or {}
-    kv = resources["kv"] = resources.get("kv") or {}
-    kv["num_sessions"] = worlds
-    # a slot of the decoder's histories per world, and the pool's sink slot
-    decoder = resources["decoder"] = resources.get("decoder") or {}
-    decoder["max_slots"] = worlds + 1
     out.write_text(yaml.safe_dump(config, sort_keys=False))
     return out
 

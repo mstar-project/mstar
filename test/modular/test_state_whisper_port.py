@@ -150,6 +150,8 @@ def test_specs_equal_the_hand_written_ones_on_every_published_config(path, synth
         deployment["resources"] = SYNTHETIC
     model = _model(deployment["model"])
     reference = _reference(model)
+    for spec in reference:
+        spec.size_for(deployment["max_concurrent_requests"])
     apply_yaml_overrides(reference, deployment)
     specs = serving_resources(model, deployment)
     _assert_equal_per_key(specs, reference)

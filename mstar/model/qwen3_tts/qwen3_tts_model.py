@@ -457,8 +457,8 @@ class Qwen3TTSModel(Model):
     DECODE_LOOP = "talker_decode_loop"
     # the opt-in watermark, off unless ``model_kwargs`` turns it on (``__init__``)
     audio_watermark = AudioWatermarkConfig()
-    # Streams the codec state pool holds (about 5 MiB each in float32); a
-    # deployment sizes it with ``resources: {codec_state: {max_slots: ...}}``.
+    # Streams the codec state pool holds (about 5 MiB each in float32) where the YAML
+    # sets neither max_concurrent_requests nor ``resources: {codec_state: {max_slots: ...}}``.
     MAX_CODEC_STREAMS = 256
 
     def __init__(

@@ -97,7 +97,7 @@ Deployment knobs:
 | Knob | Default | Effect |
 |---|---|---|
 | `model_kwargs.codec_exact_fp32` | `false` | The codec decodes with TF32. `true` runs it in fp32 with TF32 off, so streamed audio matches the whole-utterance decode to within one int16 step. |
-| `resources.codec_state.max_slots` | 65 (64 streams plus one spare) | A request holds a codec stream until it ends, and startup refuses a `max_concurrent_requests` above the streams. |
+| `max_concurrent_requests` | 64 in the config | A request holds a codec stream until it ends, and the server keeps one for each. |
 | `resources.slow_ar_attn.flashinfer_backend` | `fa2` in the config | The attention backend for the Slow AR. |
 
 ## Limits {#limits}

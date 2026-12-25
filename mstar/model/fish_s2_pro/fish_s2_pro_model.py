@@ -119,12 +119,9 @@ class FishS2ProModel(Model):
     PREFILL_INPUTS = ("prompt_ids",)
     REF_ENCODER_INPUTS = ("audio_inputs",)
     LENGTH_KWARGS = ("max_output_tokens", "max_new_tokens")
-    # Streams the codec state pool holds (about 8.5 MiB each, fp32): as many
-    # as the AR decodes in one step (``ARSubmodule.MAX_BATCH_SIZE``). A request
-    # holds its stream until it ends, so the deployment caps concurrent requests
-    # at this (``max_concurrent_requests``, checked in ``validate_config_yaml``)
-    # and later ones queue before the AR. Size it with
-    # ``resources: {codec_state: {max_slots: ...}}``.
+    # Streams the codec state pool holds (about 8.5 MiB each, fp32) where the YAML
+    # sets no max_concurrent_requests: as many as the AR decodes in one step
+    # (``ARSubmodule.MAX_BATCH_SIZE``). A request holds its stream until it ends.
     MAX_CODEC_STREAMS = 64
 
     def __init__(self, model_path_hf: str, cache_dir: str | None = None, **kwargs: Any) -> None:
@@ -192,12 +189,11 @@ class FishS2ProModel(Model):
         the pool wait a whole request for their first audio while their AR rows
         slow everyone streaming."""
         cap = config.get("max_concurrent_requests")
-        overrides = (config.get("resources") or {}).get(CODEC_STATE) or {}
-        streams = int(overrides.get("max_slots") or self.MAX_CODEC_STREAMS + 1) - 1
-        if cap is not None and int(cap) > streams:
+        slots = ((config.get("resources") or {}).get(CODEC_STATE) or {}).get("max_slots")
+        if cap is not None and slots is not None and int(cap) > int(slots) - 1:
             raise ValueError(
                 f"{config_path}: max_concurrent_requests={cap} but resources.{CODEC_STATE} holds "
-                f"{streams} streams (max_slots minus the sink); raise max_slots or lower the cap"
+                f"{int(slots) - 1} streams (max_slots minus the sink); raise max_slots or lower the cap"
             )
 
     # -----------------------------------------------------------------------
