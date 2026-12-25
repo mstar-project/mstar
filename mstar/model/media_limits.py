@@ -485,7 +485,12 @@ def _read_png(filepath: str, *, rgb: bool, transparent: bool) -> torch.Tensor:
     with decoding_upload(filepath, "the image"), open_upright_image(filepath) as image:
         if image.mode.startswith("I"):
             # 16-bit gray: its high byte, as Pillow reads the other 16-bit PNGs
-            gray = torch.from_numpy((np.asarray(image) >> 8).astype(np.uint8))[None]
+            values = np.asarray(image)
+            gray = torch.from_numpy((values >> 8).astype(np.uint8))[None]
+            key = image.info.get("transparency")
+            if rgb and transparent and isinstance(key, int):
+                alpha = torch.from_numpy(np.where(values == key, 0, 255).astype(np.uint8))[None]
+                return torch.cat([gray, gray, gray, alpha])
             return gray.repeat(3, 1, 1) if rgb else gray
         if rgb or image.mode == "P":
             image = image.convert("RGBA" if transparent else "RGB")
