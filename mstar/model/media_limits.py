@@ -448,8 +448,9 @@ def _check_image_header(filepath: str, formats: tuple[str, ...]) -> tuple[str, b
                         pass
     except Image.DecompressionBombError:
         raise ValueError(f"image is too large to decode; the limit is {limit} pixels") from None
-    except (UnidentifiedImageError, OSError, SyntaxError):
-        # the decoder's message can name the server path; the client needs only this
+    except (UnidentifiedImageError, OSError, SyntaxError, IndexError, struct.error):
+        # Pillow counts a GIF's frames to tell whether it moves, and a damaged one raises the last two there.
+        # The decoder's message can name the server path; the client needs only this.
         raise ValueError("the image is not in a format this server can read") from None
     if width * height > limit:
         raise ValueError(f"image is {width}x{height} ({width * height} pixels); the limit is {limit} pixels")

@@ -132,6 +132,18 @@ def test_corrupt_image_is_a_client_error_without_the_path(tmp_path, fmt):
     assert "secret-name" not in str(info.value)
 
 
+@pytest.mark.parametrize("data", [
+    "474946383761030002008000000000003700002c0000000003001b000008060001081c18100021",  # an IndexError
+    "474946383761020005008000000000000000002c00000000020005000008070001081c483020002c",  # a struct.error
+])
+def test_a_gif_whose_frames_cant_be_counted_is_a_client_error(tmp_path, data):
+    """Pillow's error for these is neither an OSError nor a SyntaxError, so the server answered with a 500."""
+    path = tmp_path / "damaged.gif"
+    path.write_bytes(bytes.fromhex(data))
+    with pytest.raises(ValueError, match="not in a format"):
+        Model.load_image(None, str(path), "cpu")
+
+
 def test_a_flipped_bit_in_a_png_is_a_client_error(tmp_path):
     """torchvision 0.29's PNG decoder crashes on this file. The read runs in a
     child process, so a crash fails this test and not the whole run."""
