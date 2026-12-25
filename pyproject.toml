@@ -86,6 +86,11 @@ qwen3 = [
     "safetensors",
     "transformers>=5.17",
 ]
+# Inkling 2's NVFP4 / MXFP8 experts on Hopper: Humming's GEMMs, as vLLM runs them (its requirements/cuda.txt pin).
+# Its CUDA 13 build; a CUDA 12 PyTorch takes humming-kernels[cu12] instead (installation.mdx#humming-cuda12)
+humming = [
+    "humming-kernels[cu13]==0.1.20",
+]
 
 dev = [
     "ruff<=0.16",
@@ -536,6 +541,7 @@ exclude = ["tests*", "benchmark*", "examples*", "mstar_sim*"]
 # `mstar serve <model>` works from a pip install.
 [tool.setuptools.package-data]
 "mstar.utils.fused_moe" = ["csrc/*.cu", "csrc/*.cuh", "csrc/*.h", "csrc/*.cpp"]
+"mstar.model.inkling2.ops.experts" = ["*.cu"]
 "mstar.kernels" = ["tables/*/*.json"]
 "mstar.default_configs" = ["*.yaml"]
 

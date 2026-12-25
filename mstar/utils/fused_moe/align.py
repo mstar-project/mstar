@@ -38,13 +38,6 @@ def _extension() -> JitExtension:
     return JitExtension("_mstar_moe_C", [_CSRC], check=_touch_op)
 
 
-def _jit_source() -> tuple[str, str]:
-    """(extension name, staged source path), both keyed by the .cu's content,
-    so every checkout of one source shares one build (see ``JitExtension``)."""
-    extension = _extension()
-    return extension.build_name(), extension.stage()[0]
-
-
 @torch.compiler.assume_constant_result
 def _cuda_op_available() -> bool:
     """Whether the vendored CUDA op loaded. A constant to dynamo: traced, the build's file read
@@ -83,8 +76,8 @@ def moe_align_block_size(
     """Sort ``topk_ids`` into expert-aligned blocks.
 
     ``topk_ids`` must be int32 or int64 and contiguous (the CUDA op reads it directly).
-    Ids ``>= num_experts`` mark skipped slots: they are never placed in
-    ``sorted_token_ids``, so no GEMM tile reads or writes them.
+    Ids outside ``[0, num_experts)`` mark skipped slots (an EP sentinel ``num_experts``, a padding
+    token's -1): they are never placed in ``sorted_token_ids``, so no GEMM tile reads or writes them.
 
     Returns
     -------
@@ -147,8 +140,8 @@ def _moe_align_block_size_torch(
     """Vectorized PyTorch equivalent of the CUDA op, filling the buffers
     in place with the same semantics.
 
-    Ids ``>= num_experts`` are skipped slots, excluded from the counts and
-    the scatter, matching the CUDA kernels.
+    Ids outside ``[0, num_experts)`` are skipped slots, excluded from the counts
+    and the scatter, matching the CUDA kernels.
     """
     device = topk_ids.device
     flat = topk_ids.reshape(-1)
@@ -158,7 +151,7 @@ def _moe_align_block_size_torch(
     expert_ids.zero_()
 
     # Skipped slots go to an extra bucket num_experts, which is never scattered.
-    valid = flat < num_experts
+    valid = (flat >= 0) & (flat < num_experts)
     bucketed = torch.where(valid, flat, num_experts).to(torch.int64)
 
     # Per-expert token counts, each rounded up to a multiple of block_size.
