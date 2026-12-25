@@ -22,7 +22,7 @@ from test_worker_rebuild import _kept
 import mstar.communication.wire_types  # noqa: F401  (registers the tags)
 from mstar.communication import wire
 from mstar.engine.engine import Engine
-from mstar.engine.resources import Rebuild, StepRunner, apply_yaml_overrides
+from mstar.engine.resources import Rebuild, StepAllowance, StepRunner, apply_yaml_overrides
 from mstar.engine.resources.base import KeyedWalks
 from mstar.engine.resources.kv import manager as manager_mod
 from mstar.engine.resources.kv.config import (
@@ -73,7 +73,7 @@ def _manager(
         cfg=cfg,
         name="kv", joint_comm_group=SimpleNamespace(rank=rank, world_size=world_size),
         transfer_engine_info=None, device=torch.device("cpu"), dtype=torch.float32,
-        needs_remote_transfer=shared,
+        needs_remote_transfer=shared, host_allowance=StepAllowance(),
     )
     kv.enable_prefix_cache(ROOT, WALKS)
     return kv
@@ -489,7 +489,7 @@ _ON_ANOTHER_NODE = [replace(_RECURRENT, nodes={"other"}), SeqShardSpec("shard", 
     ({}, [_SP2], [_RECURRENT, _SHARD], True, "a step split over SP ranks saves no recurrent state (state)"),
     ({}, [_TP2], [_RECURRENT, _SHARD], True, None),
     ({}, [_SP2 | {"node_names": [NODE, "other"]}], _ON_ANOTHER_NODE, True, None),
-    ({"cpu_offload_pages": 8}, [_TP2], [], True, "cpu_offload_pages"),
+    ({"cpu_offload_pages": 8}, [_TP2], [], True, None),
     ({"prefix_cache_tp": False}, [_TP2], [], True, "prefix_cache_tp is false"),
     ({}, [_TP2], [], False, "none of its labels is keyed"),
 ], ids=[
@@ -540,13 +540,6 @@ def test_the_thinkers_cache_stays_open_under_a_sequence_shard(size, exchange):
 def test_an_open_pool_that_reads_from_another_instance_is_refused_at_load(opt_in):
     with pytest.raises(ValueError, match="needs a request's walks on one instance"):
         _manager(0, opt_in=opt_in, shared=True)
-
-
-def test_host_offload_is_refused_at_load_when_the_cache_is_asked_for(monkeypatch):
-    # the real host pool pins memory, which needs a device
-    monkeypatch.setattr(manager_mod, "CPUPagePool", lambda **kwargs: None)
-    with pytest.raises(ValueError, match="cpu_offload_pages=4"):
-        _manager(0, cpu_offload_pages=4)
 
 
 def _diverged() -> tuple[KVManager, KVManager]:

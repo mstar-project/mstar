@@ -5,12 +5,17 @@ pieces: one after a step's outputs are sent, then one after another while the wo
 page's missing ancestors go first, so every page lands on the host under its parent. Eviction takes queued pages
 last, and cancels the copy of a page it reuses mid-copy.
 
+Above one rank, rank 0 decides when pages are taken off the queue and when their copies are filed, and the other ranks
+do the same at the same point between two steps (`KVManager.order_host_copies`). Each rank then runs the copies at its
+own time.
+
 Every method but `launch` runs under the manager's lock.
 """
 
 import logging
 from collections import OrderedDict
 from dataclasses import dataclass, field
+from itertools import takewhile
 
 import torch
 
@@ -33,23 +38,28 @@ class HostWrite:
     Once ``event`` completes, ``host_pages[i]`` is filed under ``keys[i]``, below the host page of
     ``parents[i]``. A key in ``cancelled`` is not filed: eviction reused its device page during the copy,
     or the copy failed to launch. The write holds ``anchors``, the host pages its root-most pages are filed
-    under, so the host can't evict them first.
+    under, so the host can't evict them first. Its pages are final once the step committed at count ``commits`` has run.
     """
     keys: list[bytes]
     pages: list[list[int]]
     host_pages: list[list[int]]
     parents: list[bytes | None]
     anchors: list[int]
+    commits: int
     event: torch.cuda.Event | None = None
     cancelled: set[bytes] = field(default_factory=set)
 
 
 class HostWrites:
-    def __init__(self, pool: CPUPagePool, index: PrefixIndex, page_bytes: int, allowance: StepAllowance):
+    def __init__(
+        self, pool: CPUPagePool, index: PrefixIndex, page_bytes: int, allowance: StepAllowance, ordered: bool = False,
+    ):
         self._pool = pool
         self._index = index
         self._page_bytes = page_bytes
         self._allowance = allowance
+        # above one rank, where every rank takes and files the same pages
+        self.ordered = ordered
         # Keys waiting for their copy, in release order, each with the commit count when it was queued. A
         # key queued again keeps its place and its count, since its page is sealed and never written again.
         self.queued: OrderedDict[bytes, int] = OrderedDict()
@@ -89,23 +99,43 @@ class HostWrites:
             self.queued.pop(key, None)
             self._device_only.discard(key)
             write = self._writing.get(key)
-            if write is not None and (write.event is None or not write.event.query()):
+            # above one rank a copy counts as landed once it is filed, since the ranks see it land at different times
+            if write is not None and (self.ordered or write.event is None or not write.event.query()):
                 write.cancelled.add(key)
 
-    def take(self) -> HostWrite | None:
-        """Queued pages to copy, as many as the allowance has room for, among those queued by commit ``done``
-        or earlier. Each page comes after its ancestors that have no copy on the host and none on the way. A recurrent
-        state goes whole, so one larger than the room goes alone."""
-        left = self._allowance.left
-        room = min(_WRITE_PAGES, max(1, left // self._page_bytes)) if left else 0
+    def room(self) -> int:
+        """The pages the allowance has room to copy now, at least one while any of it is left."""
+        return self._pages_in(self._allowance.left)
+
+    def _pages_in(self, nbytes: int) -> int:
+        return min(_WRITE_PAGES, max(1, nbytes // self._page_bytes)) if nbytes else 0
+
+    def take_all(self) -> int:
+        """Empty the queue, in pieces a full allowance has room for, and return how many pages were taken. What the
+        host has no room for isn't copied."""
+        room, taken = self._pages_in(self._allowance.per_step), 0
+        while self.queued:
+            write = self.take(room, self.commits)
+            if write is None:
+                self.queued.clear()
+            else:
+                taken += len(write.keys)
+        return taken
+
+    def take(self, room: int, done: int) -> HostWrite | None:
+        """Up to ``room`` queued pages to copy, among those queued by commit ``done`` or earlier. Each page comes after
+        its ancestors that have no copy on the host and none on the way. A recurrent state goes whole, so one larger
+        than the room goes alone."""
+        newest = 0
         keys: list[bytes] = []
         pages: list[list[int]] = []
         taken: set[bytes] = set()
         anchors: set[int] = set()
         while self.queued and room > 0:
             key, commits = next(iter(self.queued.items()))
-            if commits > self.done:
+            if commits > done:
                 break
+            newest = max(newest, commits)
             chain, anchor = self._unwritten_chain(key, taken)
             entries = [self._index.entry(name) for name in chain]
             fits = 0
@@ -139,10 +169,9 @@ class HostWrites:
             self._pool.arena.release(held)
             return None
         del keys[len(host):], pages[len(host):]
-        self._allowance.spend(sum(map(len, pages)) * self._page_bytes)
         write = HostWrite(
             keys=keys, pages=pages, host_pages=host, parents=[self._index.parent_key(entry[0]) for entry in pages],
-            anchors=held,
+            anchors=held, commits=newest,
         )
         # Listed before the copies launch, so `evicted` cancels the copy of a page another thread evicts and
         # reuses while they launch.
@@ -168,13 +197,36 @@ class HostWrites:
             key = self._index.parent_key(self._index.page_for(key))
         return chain[::-1], None
 
+    def to_launch(self) -> HostWrite | None:
+        """The oldest write whose copies haven't started, once its pages are final."""
+        write = self._unlaunched()
+        return write if write is not None and write.commits <= self.done else None
+
+    def _unlaunched(self) -> HostWrite | None:
+        return next((write for write in self._in_flight if write.event is None), None)
+
+    @property
+    def backlog(self) -> bool:
+        """Whether a write taken off the queue hasn't started its copies."""
+        return self._unlaunched() is not None
+
     def launch(self, write: HostWrite, gpu_kv_cache: torch.Tensor, lock) -> None:
         """Queue ``write``'s copies, without the lock. A copy that fails to launch cancels the write, since
-        the pages stay cached on the device."""
+        the pages stay cached on the device. Above one rank it stops the worker."""
+        with lock:
+            kept = [i for i, key in enumerate(write.keys) if key not in write.cancelled]
+        copies = PageCopies(
+            gpu=_flat([write.pages[i] for i in kept]), cpu=_flat([write.host_pages[i] for i in kept]),
+        )
+        self._allowance.spend(len(copies.gpu) * self._page_bytes)
         try:
-            self._pool.write(gpu_kv_cache, PageCopies(gpu=_flat(write.pages), cpu=_flat(write.host_pages)))
+            self._pool.write(gpu_kv_cache, copies)
             failed = False
-        except Exception:
+        except Exception as exc:
+            if self.ordered:
+                raise SystemExit(
+                    f"Copying {len(write.keys)} cached pages to the host failed, and the other ranks keep theirs there"
+                ) from exc
             logger.exception(
                 "Copying %d cached pages to the host failed, so they stay on the device only", len(write.keys),
             )
@@ -186,27 +238,34 @@ class HostWrites:
             if failed:
                 write.cancelled.update(write.keys)
 
-    def land(self) -> None:
-        """File each write that has landed on the host."""
-        in_flight = []
-        for write in self._in_flight:
-            if write.event is None or not write.event.query():
-                in_flight.append(write)
-                continue
+    def land(self, count: int | None = None) -> int:
+        """File the oldest ``count`` writes, or every one that has landed on the host, and return how many. They land
+        in the order they were taken."""
+        if count is None:
+            count = sum(1 for _ in takewhile(
+                lambda write: write.event is not None and write.event.query(), self._in_flight,
+            ))
+        landed, self._in_flight = self._in_flight[:count], self._in_flight[count:]
+        for write in landed:
             for key in write.keys:
                 if self._writing.get(key) is write:
                     del self._writing[key]
             self._pool.file_writes(write.keys, write.host_pages, write.parents, write.cancelled)
             self._pool.arena.release(write.anchors)
-        self._in_flight = in_flight
+        return count
+
+    def oldest(self, count: int) -> list[HostWrite]:
+        return self._in_flight[:count]
 
     @property
     def landing(self) -> bool:
         return bool(self._in_flight)
 
     @property
-    def last_event(self) -> torch.cuda.Event:
-        return self._in_flight[-1].event
+    def running(self) -> torch.cuda.Event | None:
+        """The event of the newest write whose copies have started, unless they have landed."""
+        event = next((write.event for write in reversed(self._in_flight) if write.event is not None), None)
+        return None if event is None or event.query() else event
 
     def host_pages_held(self) -> list[int]:
         """The host pages the writes in flight hold, once per reference."""

@@ -301,6 +301,7 @@ class StepPipeline:
         self._report_failures()
         self._apply_drains(self.in_flight_rids)
         self.preemption.make_room()
+        self.lockstep.order_host_copies()
         laps.lap("teardown")
 
     def _preamble(self, laps: PhaseLaps) -> None:
@@ -614,10 +615,10 @@ class StepPipeline:
         (``_submit_gpu_step``). On the per-request path later rows plan after
         it lifts; their plans read only their own in-flight rows.
 
-        Where a commit frees pages too (``Resource.frees_at_commit``), it waits
-        for the commit. One rank could otherwise free a removed request's pages
-        before the commit's and another after, and from then on they would hand
-        out different pages.
+        Where a commit frees or indexes pages in an order the ranks share
+        (``Resource.frees_at_commit``), it waits for the commit. One rank could
+        otherwise free a removed request's pages before the commit and another
+        after, and from then on they would hand out different pages.
 
         It waits however long the admit takes: giving up lets the ranks split,
         and this thread blocks on the step's result later in the pass anyway.

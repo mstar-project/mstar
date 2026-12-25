@@ -289,6 +289,7 @@ def _tp_loop(monkeypatch, forward_raises=()):
     loop_sched, state = _scheduler(runtime, StepOrder.TURNS)
     engine = loop_sched.engine_manager.get_engine(LOOP_NODE)
     engine.owes_moves = lambda: False  # the journal holds no moves, so no step with no rows goes out
+    engine.order_host_copies = lambda: None
     sched = make_scheduler(
         engine_manager=types.SimpleNamespace(get_engine=lambda name: engine),
         parallel_leader_nodes={LOOP_NODE}, parallel_nodes={LOOP_NODE},

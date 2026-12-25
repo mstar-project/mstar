@@ -7,7 +7,7 @@ from collections.abc import Callable, Collection, Iterator, Sequence
 from concurrent.futures import Future, wait
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
-from itertools import islice
+from itertools import islice, takewhile
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import numpy as np
@@ -525,6 +525,8 @@ class HostCopy:
     keys: list[bytes]
     parent: bytes | None
     host_pages: list[int]
+    # the host page each of ``pages`` is copied from
+    source: list[int]
     rid: str
     stream: CacheStream
     states: dict[bytes, list[int]] = field(default_factory=dict)
@@ -681,13 +683,6 @@ class KVManager(AttentionResource):
         placement = cfg.place(joint_comm_group, name)
         if joint_comm_group is not None:
             tp_cache = joint_comm_group.world_size > 1 and cfg.prefix_cache and cfg.shut_over_ranks is None
-            if tp_cache and cfg.cpu_offload_pages > 0:
-                raise ValueError(
-                    f"KV {name}: prefix_cache_tp can't be combined with cpu_offload_pages="
-                    f"{cfg.cpu_offload_pages}. Every rank has to take and evict pages in rank 0's "
-                    "order, and a reload isn't ordered against cache hits. Set cpu_offload_pages "
-                    "to 0 or prefix_cache_tp to false."
-                )
             if tp_cache and needs_remote_transfer:
                 raise ValueError(
                     f"KV {name}: prefix_cache_tp needs a request's walks on one instance. With this "
@@ -735,6 +730,9 @@ class KVManager(AttentionResource):
         self._arriving: dict[bytes, HostCopy] = {}
         # set once both the prefix cache and the host pool are on
         self._host_writes: HostWrites | None = None
+        # Where rank 0 orders the host copies, the requests whose lease no step has carried to the other ranks yet.
+        # Rank 0 would evict around those pages as it starts a copy from the host, and the other ranks wouldn't.
+        self._unsent: set[str] = set()
         if cfg.cpu_offload_pages > 0:
             self._cpu_pool = CPUPagePool(
                 config=cfg, kv_cache=self.kv_cache,
@@ -867,6 +865,8 @@ class KVManager(AttentionResource):
         self._stalled: set[str] = set()
         if _DEBUG_ASSERTS and tp_cache:
             self._arena.trail = (0, 0)
+            if self._cpu_pool is not None:
+                self._cpu_pool.arena.trail = (0, 0)
         self._device = device
         self._lock = threading.RLock()
 
@@ -1099,6 +1099,7 @@ class KVManager(AttentionResource):
         assert self._host_allowance is not None, f"KV {self.name}: copies to the host spend the engine's StepAllowance"
         self._host_writes = HostWrites(
             self._cpu_pool, self._index, self.kv_cache.tensor[:, 0].nbytes, self._host_allowance,
+            ordered=self._world_size > 1,
         )
         self._arena.writes = self._host_writes
 
@@ -1491,6 +1492,8 @@ class KVManager(AttentionResource):
         if not self._lease(rid, node_name, label, stream, chain):
             return None
         with self._lock:
+            if self._orders_host:
+                self._unsent.add(rid)
             return self._lease_of(stream)
 
     @staticmethod
@@ -1557,6 +1560,7 @@ class KVManager(AttentionResource):
         if self._world_size == 1:
             return
         with self._lock:
+            self._unsent.discard(rid)
             stream = self._streams.get(rid, {}).get(self._keyed_label(rid, node_name, graph_walk))
             if stream is not None and stream.span_cursor is not None and not stream.span_cursor.done:
                 with self.giving_back(rid):
@@ -1565,12 +1569,17 @@ class KVManager(AttentionResource):
     @contextmanager
     def giving_back(self, rid: str) -> Iterator[None]:
         """Above one rank, for giving back what ``rid`` leased for a step that won't run it. Rank 0 can lease a prefix
-        and give it back before any other rank has held it, and the allotment gives up the pages that another request
-        holds by now. Rank 0 journals that change, and the other ranks take it from the journal alone."""
+        and give it back before any other rank has held it, so the pages given back aren't queued for the host. The
+        allotment gives up those that another request holds by now. Rank 0 journals that change, and the other ranks
+        take it from the journal alone."""
         with self._lock:
             allotment = self._allotments.get(rid)
             pages = 0 if allotment is None else allotment.pages
-            yield
+            writes, self._arena.writes = self._arena.writes, None
+            try:
+                yield
+            finally:
+                self._arena.writes = writes
             if allotment is not None and allotment.pages != pages:
                 if self.journal is not None:
                     self.journal(MoveKind.ALLOT, rid, allotment.pages - pages)
@@ -1579,15 +1588,18 @@ class KVManager(AttentionResource):
             self._recount(rid)
 
     def page_trail(self) -> tuple[int, ...] | None:
-        """The arena's trail when it keeps one, then, when it carries the counts, the requests holding an allotment,
-        the pages earmarked and the requests dropped, which every rank admits a step from. A step's admit and commit
-        move none of the counts, so a follower that reads them at another point of a step in flight than rank 0 reads
-        the same."""
+        """The arena's trail when it keeps one, with the host's, then, when it carries the counts, the requests holding
+        an allotment, the pages earmarked and the requests dropped, which every rank admits a step from. A step's admit
+        and commit move none of the counts, so a follower that reads them at another point of a step in flight than
+        rank 0 reads the same."""
         with self._lock:
+            trail = self._arena.trail
+            if trail is not None and self._cpu_pool is not None:
+                trail += self._cpu_pool.arena.trail
             if not self._trails_counts:
-                return self._arena.trail
+                return trail
             earmarked = sum(earmark.pages for earmark in self._earmarks.values())
-            return (*(self._arena.trail or ()), len(self._allotments), earmarked, len(self._dropped))
+            return (*(trail or ()), len(self._allotments), earmarked, len(self._dropped))
 
     def _check_positions(
         self, step: tuple[PrefixSpan, ...], span: PrefixSpan, graph_walk: str, inputs,
@@ -1846,20 +1858,84 @@ class KVManager(AttentionResource):
         if writes is None or not (writes.queued or writes.landing) or self._cpu_pool.moving:
             return None
         with self._lock:
-            writes.land()
-            if writes.landing:
-                return writes.last_event
+            if not self._orders_host:
+                writes.land()
+            running = writes.running
+        if running is not None:
+            return running
         write = self._write_to_host(writes)
         return None if write is None else write.event
 
     def _write_to_host(self, writes: HostWrites) -> HostWrite | None:
-        if not writes.queued:
+        room = writes.room()
+        if not room or not (writes.queued or writes.backlog):
             return None
         with self._lock:
-            write = writes.take()
+            if not self._orders_host:
+                writes.take(room, writes.done)
+            write = writes.to_launch()
         if write is not None:
             writes.launch(write, self.kv_cache.tensor, self._lock)
         return write
+
+    @property
+    def _orders_host(self) -> bool:
+        """Whether rank 0 orders the copies between this pool and the host for every rank. A cache hit names its
+        pages, so the ranks have to evict the same ones, on the device and on the host."""
+        return self._host_writes is not None and self._host_writes.ordered
+
+    def order_host_copies(self) -> None:
+        """On rank 0 above one rank, between two steps: index the copies from the host that have landed, file those to
+        the host that have, and take the pages queued for the host. Each is journaled, so the other ranks evict from
+        the same pages as rank 0. The pages taken are copied as the device allows (`start_host_copy`), and no more are
+        taken until every one is on its way."""
+        with self._lock:
+            if not self._orders_host:
+                return
+            # the last step carried every lease that wasn't given back
+            self._unsent.clear()
+            writes = self._host_writes
+            if arrived := self._land_host_copies():
+                self.journal(MoveKind.ARRIVE, None, arrived)
+            if filed := writes.land():
+                self.journal(MoveKind.FILE, None, filed)
+            if writes.queued and not writes.backlog:
+                self.journal(MoveKind.TAKE, None, writes.take_all())
+
+    def _replay_host_copies(self, kind: MoveKind, rid: str | None, label: str, count: int) -> None:
+        """`order_host_copies` and `_fetch_from_host` as rank 0 ran them. This rank's own copies can be behind rank
+        0's, so it waits for those rank 0 has seen land."""
+        if kind == MoveKind.FETCH:
+            with self._lock:
+                stream = self._ensure_label(rid, label)
+            self._root_chain(stream.chain)
+            with self._lock:
+                copy = self._hold_fetch(rid, label, stream, count)
+            self._start_fetch(copy)
+            return
+        writes = self._host_writes
+        if kind == MoveKind.ARRIVE:
+            for copy in self._host_copies[:count]:
+                copy.event.synchronize()
+            with self._lock:
+                mine = self._land_host_copies(count)
+        elif kind == MoveKind.FILE:
+            for write in writes.oldest(count):
+                if write.event is None:
+                    if write.commits > writes.done:
+                        self._cpu_pool.hold_writes()
+                    writes.launch(write, self.kv_cache.tensor, self._lock)
+                write.event.synchronize()
+            with self._lock:
+                mine = writes.land(count)
+        else:
+            with self._lock:
+                mine = writes.take_all()
+        if mine != count:
+            raise RuntimeError(
+                f"KV {self.name}: rank 0's {kind.name} counts {count} copies between the device and the host, and "
+                f"this rank's {mine}"
+            )
 
     def _cache_image_end(self, stream: CacheStream, chain: PrefixChain, end: int, key: bytes) -> None:
         """Cache the page up to the image's end. When the text after the image changes,
@@ -2453,15 +2529,10 @@ class KVManager(AttentionResource):
         # asked of a waiting row every readiness pass: a pool that retrieves
         # from another node refuses resident planning, so its row stands
         self._touch_plan_cache(rid, row=False)
-        if self._host_copies:
-            with self._lock:
-                self._land_host_copies()
-        fetching = self._fetch_from_host(rid, node_name, graph_walk, published)
+        self._index_arrived()
+        waits = self._fetch_from_host(rid, node_name, graph_walk, published)
         if published is None:
-            if fetching is None:
-                return ADMIT_OK
-            with self._lock:
-                return AdmitOutcome(ok=True, ready=self._check_ready(rid, fetching)[0])
+            return AdmitOutcome(ok=True, ready=False) if waits else ADMIT_OK
 
         if published.world_size != self._world_size:
             # terminal for this request, not for the worker serving it
@@ -2560,7 +2631,7 @@ class KVManager(AttentionResource):
                 stream.read_pending = fut is not None
                 stream.stored_len = new_len
 
-            ready = True
+            ready = not waits
             for label in needed_labels:
                 label_ready, failed = self._check_ready(rid, label)
                 if failed is not None:
@@ -2572,10 +2643,10 @@ class KVManager(AttentionResource):
 
     def _fetch_from_host(
         self, rid: str, node_name: str, graph_walk: str, published: PublishedKVInfo | None,
-    ) -> str | None:
+    ) -> bool:
         """If ``rid``'s prompt continues on the host past what the index holds,
-        copy those pages back so its probe finds them. Returns the label whose
-        stream waits on the copy.
+        copy those pages back so its probe finds them. Returns whether the
+        request waits for that.
 
         On a pool that decides admission the copy can take more pages than are free, and `_grant`
         evicts for the rest, since the walk would take as many pages to compute them. Any other pool
@@ -2583,9 +2654,9 @@ class KVManager(AttentionResource):
         whatever isn't copied.
         """
         if self._cpu_pool is None or self._index is None or not self._cpu_pool.index.num_pages():
-            return None
+            return False
         if rid in self._looked_up:
-            return None
+            return False
         # Readiness is checked for every row on every pass, so return before
         # taking the lock when no stream still needs a lookup or waits on a copy.
         streams = self._streams.get(rid, {})
@@ -2595,14 +2666,16 @@ class KVManager(AttentionResource):
             and ((stream.chain is not None and not stream.chain.looked_up) or stream.host_copy is not None)
             for label, stream in list(streams.items())
         ):
-            return None
+            return False
         with self._lock:
             label = self._keyed_label(rid, node_name, graph_walk)
             if label is None or label in read_in:
-                return None
+                return False
             stream = self._ensure_label(rid, label)
             if stream.host_copy is not None and stream.read_pending:
-                return label
+                return not self._check_ready(rid, label)[0]
+            if self._orders_host and self.journal is None:
+                return False  # rank 0 decides, and this rank replays (`_replay_host_copies`)
             chain = stream.chain
             if (
                 chain is None or chain.looked_up or stream.span_cursor is not None and stream.span_cursor.done
@@ -2610,13 +2683,13 @@ class KVManager(AttentionResource):
                 or stream.stored_len or stream.lease is not None or stream.converted
                 or stream.offloaded or stream.read_pending
             ):
-                return None
+                return False
             if self._overrides[rid].get_labels(node_name, graph_walk) != [label]:
                 # The engine doesn't probe a walk that writes two labels, so no probe would read a copy.
                 # The chain is marked looked up, so later readiness checks return before taking the lock.
                 chain.looked_up = True
                 self._note_looked_up(rid)
-                return None
+                return False
         self._root_chain(chain)
         with self._lock:
             # a probe on the GPU thread may have looked the prompt up or taken a lease while the lock was dropped
@@ -2624,7 +2697,7 @@ class KVManager(AttentionResource):
                 self._streams.get(rid, {}).get(label) is not stream
                 or chain.looked_up or stream.lease is not None
             ):
-                return None
+                return False
             rooted = chain.rooted
             chain.looked_up = True
             # as far as the probe would match
@@ -2634,7 +2707,7 @@ class KVManager(AttentionResource):
             if at < cap and rooted[at] in self._arriving:
                 stream.host_copy = self._arriving[rooted[at]]
                 stream.read_pending = True
-                return label
+                return True
             budget = self._arena.num_free
             if self._decides:
                 # the copy and the run's evictable pages come out of the allowance, and the run is held whole
@@ -2649,46 +2722,77 @@ class KVManager(AttentionResource):
                 if arriving is not None:
                     stream.host_copy = arriving
                     stream.read_pending = True
-                    return label
+                    return True
                 needed = sum(map(len, states.values()))
                 # the lease the hit takes on the states comes out of the pages no request is owed (`StatePages.lease`)
                 if needed > max(0, self.unowed_pages()) or max(0, end - at) + needed > budget:
                     end, states = 0, {}
             if end <= at and not states:
                 self._note_looked_up(rid)
-                return None
-            host = self._cpu_pool.retain_run(rooted[at:end])
-            source = [*host, *(page for pages in states.values() for page in pages)]
-            host += self._cpu_pool.retain_run([*states])
-            # retained before the grant, whose eviction could drop the run's index-only pages
-            held = self._retain_cached(rid, stream, run[:end])
-            fresh = self._grant(rid, label, len(source), 0)
-            stream.hold = held + fresh
-            stream.read_pending = True
-            # listed before the lock drops, so `assert_pages_conserved` on another thread finds a record
-            # for every page the copy holds
-            for_states = iter(fresh[max(0, end - at):])
-            copy = HostCopy(
-                event=None, pages=fresh, keys=rooted[at:end],
-                parent=rooted[at - 1] if at else None, host_pages=host, rid=rid, stream=stream,
-                states={name: list(islice(for_states, len(pages))) for name, pages in states.items()},
-                state_at=rooted[end - 1],
+                return False
+            if self._orders_host:
+                if self._unsent:
+                    chain.looked_up = False  # looked up again once a step has carried the leases
+                    return True
+                self.journal(MoveKind.FETCH, rid, end, label=label)
+            copy = self._hold_fetch(rid, label, stream, end)
+        self._start_fetch(copy)
+        return True
+
+    def _hold_fetch(self, rid: str, label: str, stream: CacheStream, end: int) -> HostCopy:
+        """List the copy that brings ``stream``'s first ``end`` pages back from the host, past those the index holds,
+        with the saved states only the host has there, and hold all of its pages. Callers hold the lock."""
+        stream.chain.looked_up = True
+        rooted = stream.chain.rooted[:end]
+        run = self._index.pages_for(rooted)
+        at = len(run)
+        states = self._host_states(rooted[-1])
+        host = self._cpu_pool.retain_run(rooted[at:])
+        if at + len(host) < end or None in states.values():
+            raise RuntimeError(
+                f"KV {self.name}: rank 0 copies {rid}/{label} back from the host up to page {end}, and this rank holds "
+                f"{at} of its pages on the device and the next {len(host)} on the host"
             )
-            self._add_host_copy(copy)
-            stream.host_copy = copy
-            self._recount(rid)
-        copy.event = self._cpu_pool.fetch(self.kv_cache.tensor, PageCopies(gpu=fresh, cpu=source))
-        return label
+        source = [*host, *(page for pages in states.values() for page in pages)]
+        host += self._cpu_pool.retain_run([*states])
+        if self._counts:
+            evictable, guaranteed = self._index.evictable(), rid in self._guaranteed
+            stream.lent.update(page for page in run if guaranteed or page not in evictable)
+        # retained before the grant, whose eviction could drop the run's index-only pages
+        self._arena.retain(run)
+        fresh = self._grant(rid, label, len(source), 0)
+        stream.hold = run + fresh
+        stream.read_pending = True
+        # listed before the lock drops, so `assert_pages_conserved` on another thread finds a record
+        # for every page the copy holds
+        for_states = iter(fresh[end - at:])
+        copy = HostCopy(
+            event=None, pages=fresh, keys=rooted[at:], parent=rooted[at - 1] if at else None, host_pages=host,
+            source=source, rid=rid, stream=stream,
+            states={name: list(islice(for_states, len(pages))) for name, pages in states.items()},
+            state_at=rooted[-1],
+        )
+        self._add_host_copy(copy)
+        stream.host_copy = copy
+        self._recount(rid)
+        return copy
+
+    def _start_fetch(self, copy: HostCopy) -> None:
+        copy.event = self._cpu_pool.fetch(self.kv_cache.tensor, PageCopies(gpu=copy.pages, cpu=copy.source))
 
     def _state_boundary(self, rooted: list[bytes]) -> tuple[int, dict[bytes, list[int]]]:
         """The furthest of ``rooted``'s pages where every recurrent pool has a saved state, on the device or on the
         host, and the host pages of the states only the host has, by name. A hit can end nowhere past it."""
         for end in range(len(rooted), 0, -1):
-            names = [states.filed(rooted[end - 1]) for states in self._states.values()]
-            on_host = {name: self._cpu_pool.index.entry(name) for name in names if self._index.page_for(name) is None}
+            on_host = self._host_states(rooted[end - 1])
             if None not in on_host.values():
                 return end, on_host
         return 0, {}
+
+    def _host_states(self, key: bytes) -> dict[bytes, list[int] | None]:
+        """By name, the host pages of each saved state at the KV page ``key`` names that the device lacks."""
+        names = [states.filed(key) for states in self._states.values()]
+        return {name: self._cpu_pool.index.entry(name) for name in names if self._index.page_for(name) is None}
 
     def _note_looked_up(self, rid: str) -> None:
         """Add ``rid`` to `_looked_up` once each of its streams has been looked up for a copy from the
@@ -2724,10 +2828,9 @@ class KVManager(AttentionResource):
         with self._lock:
             if self._admit_reserved_pages or self._admit_covers:
                 self._forget_step_reservations(ctx)
-            if self._host_copies:
-                self._land_host_copies()
+            self._index_arrived()
             # once a step, never in a readiness check
-            if self._host_writes is not None and self._host_writes.landing:
+            if self._host_writes is not None and self._host_writes.landing and not self._orders_host:
                 self._host_writes.land()
         if _DEBUG_ASSERTS and not step.commit:
             self._assert_scratch(step, ctx)
@@ -4144,8 +4247,11 @@ class KVManager(AttentionResource):
     @property
     def frees_at_commit(self) -> bool:
         # Pages that left a window or a layout's retention (`_apply_retention`). A cache hit names its pages, so
-        # with the prefix cache open every rank has to hand out the same ones.
-        return self._world_size > 1 and self._index is not None and bool(self._windows or self._retentions)
+        # with the prefix cache open every rank has to hand out the same ones. With host pages, the moves between two
+        # steps evict and index pages too, so on every rank they come after what the last commit indexed.
+        return self._orders_host or (
+            self._world_size > 1 and self._index is not None and bool(self._windows or self._retentions)
+        )
 
     supports_drop = True
 
@@ -4531,7 +4637,7 @@ class KVManager(AttentionResource):
         if self._cpu_pool is None or not self._cpu_pool.is_offloaded(rid):
             return False
         with self._lock:
-            if self._decides and rid in self._asks:
+            if self._unsent or (self._decides and rid in self._asks):
                 return False
             return self._reload_pages(rid) <= self._reload_room(rid)
 
@@ -4645,14 +4751,22 @@ class KVManager(AttentionResource):
         for key in (*copy.keys, *copy.states):
             self._arriving.setdefault(key, copy)
 
-    def _land_host_copies(self) -> None:
-        """Under the lock: index the pages of each copy from the host that has landed,
-        and drop that copy's references."""
-        pending, landed = [], []
-        for copy in self._host_copies:
-            if copy.event is None or not copy.event.query():
-                pending.append(copy)
-                continue
+    def _index_arrived(self) -> None:
+        """Index the pages of every copy from the host that has landed, unless rank 0 orders it."""
+        if self._host_copies and not self._orders_host:
+            with self._lock:
+                self._land_host_copies()
+
+    def _land_host_copies(self, count: int | None = None) -> int:
+        """Under the lock: index the pages of the oldest ``count`` copies from the host, or of every one that has
+        landed, drop those copies' references, and return how many there were. They land in the order they started."""
+        if count is None:
+            count = sum(1 for _ in takewhile(
+                lambda copy: copy.event is not None and copy.event.query(), self._host_copies,
+            ))
+        landing, self._host_copies = self._host_copies[:count], self._host_copies[count:]
+        landed = []
+        for copy in landing:
             # the parent may have left the index while the copy was in flight
             parent = None if copy.parent is None else self._index.page_for(copy.parent)
             linked = 0
@@ -4677,10 +4791,10 @@ class KVManager(AttentionResource):
                 self._note_looked_up(copy.rid)
                 landed.append(copy)
             copy.landed = True
-        self._host_copies = pending
         for copy in landed:
             self._release_hold(copy.rid, copy.stream)
             self._recount(copy.rid)
+        return len(landing)
 
     def reclaimable(self, rid: str) -> int:
         """The device pages ``rid`` holds, or 0 when offloading it would free none
@@ -4960,6 +5074,7 @@ class KVManager(AttentionResource):
             self._forget_reservations(rid)
             self._streams.pop(rid, None)
             self._looked_up.discard(rid)
+            self._unsent.discard(rid)
             self._overrides.pop(rid, None)
             self._retentions.pop(rid, None)
             self._deferred.forget(rid)
@@ -5278,9 +5393,8 @@ class KVManager(AttentionResource):
     ) -> RoomMark | None:
         """Allot ``rid`` its prompt, less the cache hits another request holds, or what it returns with
         from a drop or the host, or grow its allotment by the shortage it waits on."""
+        self._index_arrived()
         with self._lock:
-            if self._host_copies:
-                self._land_host_copies()
             chains = [] if self._index is None or self._on_host(rid) else [
                 stream.chain for stream in self._streams[rid].values()
                 if stream.chain is not None and stream.chain.rooted is None
@@ -6053,8 +6167,11 @@ class KVManager(AttentionResource):
         self._count(rid, allotment, remaining, allotment.taken_back - allotment.grown_took)
         allotment.grown, allotment.grown_took = None, 0
 
-    def replay(self, kind: MoveKind, rid: str, count: int, victims: list[str]) -> None:
+    def replay(self, kind: MoveKind, rid: str | None, count: int, victims: list[str], label: str = "") -> None:
         """Make rank 0's ``kind`` move on ``rid`` in this rank's counts, or raise if the move doesn't fit them."""
+        if kind in (MoveKind.TAKE, MoveKind.FILE, MoveKind.FETCH, MoveKind.ARRIVE):
+            self._replay_host_copies(kind, rid, label, count)
+            return
         with self._lock:
             if kind in (MoveKind.EARMARK, MoveKind.RESERVE):
                 # The same filter as rank 0's `_choose`, which can choose a dropped request again once it is

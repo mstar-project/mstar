@@ -4107,20 +4107,27 @@ class Engine:
         if self._tp_leader_nodes:
             self._resident_delta = OffloadDelta.new()
 
+    def order_host_copies(self) -> None:
+        """Between two steps, on each KV pool of a node this rank leads (`KVManager.order_host_copies`)."""
+        for kv in self.paged_kv_caches():
+            if kv.nodes & self._tp_leader_nodes:
+                kv.cache.order_host_copies()
+
     def _journal(
-        self, kind: MoveKind, request_id: int, count: int = 0, victims: Sequence[int] = (), *, node: str = "",
-        pool: str = "", at: int | None = None,
+        self, kind: MoveKind, request_id: int | None, count: int = 0, victims: Sequence[int] = (), *, node: str = "",
+        pool: str = "", at: int | None = None, label: str = "",
     ) -> None:
         """``at``, the journal's length before a node's move, puts the move ahead of what its pools journaled as it
-        freed room, which a follower can replay only after the move."""
-        wire_rid, journal = self._graph_runtime.get_rid_string(request_id), self._resident_delta
+        freed room, which a follower can replay only after the move. A move of a whole pool names no request."""
+        wire_rid = "" if request_id is None else self._graph_runtime.get_rid_string(request_id)
+        journal = self._resident_delta
         # An UNRESERVE right after the RESERVE that made the allotment cancels it, so the followers don't replay both
         # moves at every `check_ready` where a second KV cache on the node keeps the request not ready. Both moves
         # stay when the RESERVE grew an allotment, since the followers have to take that growth back too.
         if kind == MoveKind.UNRESERVE and count and journal.cancel(wire_rid, MoveKind.RESERVE, pool):
             return
         wire_victims = [self._graph_runtime.get_rid_string(victim) for victim in victims]
-        journal.add(kind, wire_rid, pool, count, wire_victims, node, at)
+        journal.add(kind, wire_rid, pool, count, wire_victims, node, at, label)
         if kind in (MoveKind.EARMARK, MoveKind.DROP):
             # matched against the followers' replay lines to compare the ranks' victims
             logger.debug("Journaled %s of request %s on %s (%d, victims %s)", kind.name, wire_rid, node or pool, count,
@@ -4154,8 +4161,8 @@ class Engine:
             # 0's is meaningless here. Rank 0 removes a request only once its
             # journal has gone out, so None means this rank hasn't ingested the
             # request yet, and the move waits for it.
-            rid = self._graph_runtime.get_rid_handle(wire_rid)
-            if rid is None:
+            rid = self._graph_runtime.get_rid_handle(wire_rid) if wire_rid else None
+            if rid is None and wire_rid:
                 logger.debug(
                     "Replay: %s not ingested yet; %d moves still owed",
                     wire_rid, len(delta),
@@ -4163,7 +4170,7 @@ class Engine:
                 return False
             if move.pool:
                 victims = [self._graph_runtime.get_rid_handle(victim) for victim in move.victims]
-                self._resources[move.pool].replay(kind, rid, move.count, victims)
+                self._resources[move.pool].replay(kind, rid, move.count, victims, move.label)
                 if kind == MoveKind.EARMARK:
                     logger.debug("Replayed rank 0's EARMARK of request %s on %s (%d, victims %s)", wire_rid,
                                 move.pool, move.count, move.victims)

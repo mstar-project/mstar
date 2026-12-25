@@ -222,7 +222,7 @@ class StepAllowance:
     same size (`Resource.start_host_copy`)."""
 
     def __init__(self, nbytes: int = _WRITE_BYTES) -> None:
-        self._per_step = nbytes
+        self.per_step = nbytes
         self.left = nbytes
 
     def spend(self, nbytes: int) -> int:
@@ -232,7 +232,7 @@ class StepAllowance:
         return taken
 
     def refill(self) -> None:
-        self.left = self._per_step
+        self.left = self.per_step
 
 
 class KeyedWalks(NamedTuple):
@@ -255,6 +255,12 @@ class MoveKind(IntEnum):
     ALLOT = 8
     WAIT = 9
     FORGET = 10
+    # copies of cached pages between the device and the host, which rank 0 orders with the evictions on both
+    # (`KVManager.order_host_copies`)
+    TAKE = 11
+    FILE = 12
+    FETCH = 13
+    ARRIVE = 14
 
 
 class Resource(ResidentHooks, ABC):
@@ -715,8 +721,9 @@ class Resource(ResidentHooks, ABC):
 
     @property
     def frees_at_commit(self) -> bool:
-        """Whether a commit frees pages in a pool whose ranks have to free theirs in the same order. The worker
-        then waits for a step's commit before it moves any page itself, as it does for a removed request."""
+        """Whether a commit frees pages, or indexes pages the worker's own moves can evict, in a pool whose ranks have
+        to free theirs in the same order. The worker then waits for a step's commit before it moves any page itself,
+        as it does for a removed request."""
         return False
 
     # Whether `drop` discards every piece of a request's state here that a rebuild from its token ids

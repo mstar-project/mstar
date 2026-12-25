@@ -143,6 +143,7 @@ def _rank(
             warmup_all=lambda: None, boot_memory=lambda: None, remove_request=_tear_down,
             get_engine=lambda node: SimpleNamespace(
                 frees_at_commit=lambda node: frees_at_commit, owes_moves=lambda: False,
+                order_host_copies=lambda: log.append(("host copies",)),
             ),
         ),
         communicator=SimpleNamespace(send=_send, wait_for_work=lambda timeout: None),
@@ -252,7 +253,7 @@ def test_rank_0_holds_a_removal_until_a_step_carries_its_journal(monkeypatch):
     w.lockstep._led, w.lockstep._followers = frozenset({NODE}), {NODE: ["rank1"]}
     owed = set()
     w.engine_manager.get_engine = lambda node: SimpleNamespace(
-        owes_moves=lambda: bool(owed), frees_at_commit=lambda node: False,
+        owes_moves=lambda: bool(owed), frees_at_commit=lambda node: False, order_host_copies=lambda: None,
     )
     broadcast, process = w.lockstep.broadcast, w.ingest.process_messages
 

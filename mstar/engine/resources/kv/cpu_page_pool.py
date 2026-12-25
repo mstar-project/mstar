@@ -308,12 +308,17 @@ class CPUPagePool:
 
     def write(self, gpu_kv_cache: torch.Tensor, copies: PageCopies) -> None:
         """Copy cached device pages here on a stream of their own, so `sync` never waits for them. The
-        caller has seen the steps that wrote the pages finish, so the write adds no wait on the compute stream."""
+        caller has seen the steps that wrote the pages finish, or calls `hold_writes` first, so the write adds no
+        wait on the compute stream."""
         stream = self._get_write_stream()
         # `reload` and `_abandon_claims` release host pages while the copies of a move read or write them
         if self.moving:
             stream.wait_event(self._moved)
         self._copier.copy(self.cpu_kv_cache, copies.cpu, gpu_kv_cache, copies.gpu, stream)
+
+    def hold_writes(self) -> None:
+        """Order the next `write` behind the compute stream, where the steps that wrote its pages may still run."""
+        self._get_write_stream().wait_stream(torch.cuda.current_stream())
 
     def record_write(self) -> torch.cuda.Event:
         """An event that completes once every write queued so far has landed."""

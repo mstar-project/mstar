@@ -287,8 +287,6 @@ class PagedKVConfig(KVConfig):
         """Why the prefix cache stays shut above one rank, None where it opens."""
         if self.prefix_cache_tp is not None:
             return None if self.prefix_cache_tp else "prefix_cache_tp is false"
-        if self.cpu_offload_pages:
-            return "cpu_offload_pages reloads pages on each rank at its own time, outside rank 0's order"
         return self.deployed_shut
 
     def keeps_prefix_cache(self, world_size: int, checkpoint_named: bool) -> bool:

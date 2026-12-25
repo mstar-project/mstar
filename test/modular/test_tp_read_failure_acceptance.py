@@ -390,7 +390,7 @@ def _engine(rank, group, kv, prefix_cache, graph_runtime):
         kv.journal = partial(engine._journal, pool=KV)
     else:
         engine._tp_follower_nodes = {NODE}
-    engine._resources = {KV: kv}
+    engine._resources, engine._resource_nodes = {KV: kv}, {KV: frozenset({NODE})}
     engine._runner = StepRunner(engine._resources, node_resources={NODE: [KV]})
     engine._submodules = {NODE: SubmoduleManagement(
         submodule=sub, forward=sub.forward, forward_batched=sub.forward_batched,
