@@ -1,6 +1,6 @@
 model: "inkling2_mini"
-# One B300, text and images in, text out. As in inkling2_mini.yaml, with 256 fewer KV
-# pages (6 GiB) for the colocated image encoder and the decoder's media prefill captures.
+# One 80 GB GPU, text and images in, text out. As in inkling2_mini.yaml, with 608 fewer KV
+# pages (~14 GiB) for the image encoder: 1440 still hold one 1M-token request.
 max_seq_len: 1048576
 model_kwargs:
   vision: true
@@ -9,7 +9,7 @@ node_groups:
     ranks: [0]
 resources:
   kv_cache:
-    max_num_pages: 9216
+    max_num_pages: 1440
   sconv:
     max_slots: 257
     prefix_slots: 128

@@ -21,8 +21,8 @@ from mstar.model.media_limits import IMAGE_FORMATS, check_image_size
 MAX_IMAGE_TOKENS = 8192
 # Seven images of that size, since a chat sends its earlier images again. The request's pixel limit
 # (`media_limits.max_image_pixels`) stops ordinary photos at about the same count, and this one stops thin images,
-# which take a token for 40 pixels. The tower runs a request's images in one step, and eight left 1 GiB of a B300
-# free under inkling2_mini_dspark_vision.yaml.
+# which take a token for 40 pixels. The tower runs a request's images in one step, so more of them would need a smaller
+# KV pool on an 80 GB GPU.
 MAX_REQUEST_IMAGE_TOKENS = 7 * MAX_IMAGE_TOKENS
 
 
