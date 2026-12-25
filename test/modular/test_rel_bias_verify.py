@@ -72,12 +72,12 @@ def test_a_captured_rel_bias_step_replays_rows_its_launch_covers(monkeypatch, fa
 
 @pytest.mark.parametrize(("sms", "q_len", "route"), [
     (148, 1, ("DECODE", 1)),
-    (80, 1, ("TRITON", 1)),
+    (80, 1, ("DECODE", 1)),
     (148, 25, ("TRITON", 1)),
 ])
 def test_rel_bias_decode_rows_take_the_route_of_the_devices_split_plan(monkeypatch, sms, q_len, route):
-    """64 rows over 8 KV heads of a full layer run vLLM's decode kernel in one split on 148 SMs. Its plan answers 0 on
-    80, where they pass 6 CTAs an SM, and for rows its decode tile doesn't hold, which run its Triton kernel."""
+    """64 rows over 8 KV heads of a full layer run vLLM's decode kernel in one split, on 80 SMs too, where they pass 6
+    CTAs an SM. Rows its decode tile doesn't hold run its Triton kernel."""
     from mstar.engine.resources.attn import rel_bias_vllm
 
     monkeypatch.setattr(rel_bias_vllm, "_num_sms", lambda device: sms)
