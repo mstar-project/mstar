@@ -4053,6 +4053,17 @@ class KVManager(AttentionResource):
                 return f"KV {self.name}: {rid}'s rebuild would write {tokens} tokens, but its label holds {held}"
         return None
 
+    def _rebuild_pages(self, rid: str) -> int:
+        """The most pages ``rid``'s rebuild holds at once, at most what a request may take. It writes the prompt and the
+        ids sampled since in one step, and a window lets none of them go before that commits."""
+        pages = 0
+        for label, layout in (self._overrides[rid].kv_layout or {}).items():
+            if layout.spans:
+                slots = max(self._streams[rid][label].stored_len, sum(span.length for span in layout.spans))
+                ungrown = dict.fromkeys((loop for loop, _ in layout.growth), 0)
+                pages += self.config.stream_pages(layout.rebuilt(slots), ungrown)
+        return min(pages, self.config.request_pages)
+
     def _laid_out_tokens(self, rid: str) -> int:
         # `check_drop` allows at most one laid-out label
         laid_out = [label for label, layout in (self._overrides[rid].kv_layout or {}).items() if layout.spans]
@@ -4078,6 +4089,7 @@ class KVManager(AttentionResource):
             returns = max(
                 0 if allotment is None else allotment.asks_again,
                 sum(self._one_more(stream.groups, history, stream.footprint) for stream in streams),
+                self._rebuild_pages(rid),
             )
             held = self._laid_out_tokens(rid)
             self.reset_request(rid, free=True)

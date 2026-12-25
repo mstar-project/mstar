@@ -955,7 +955,36 @@ def test_a_request_dropped_on_a_pool_that_keeps_a_window_returns_with_its_window
     kv.drop("r", kv._laid_out_tokens("r"))
 
     # the first group's 5 pages of history, with the sample its next step writes, and a page more
-    assert window and kv._dropped["r"].returns == window + 6, "r would return without room for its window's pages"
+    assert window and kv._dropped["r"].returns >= window + 6, "r would return without room for its window's pages"
+
+
+def test_a_dropped_request_on_a_window_pool_returns_only_once_its_whole_rebuild_fits():
+    """Decoding keeps a window short, while a rebuild writes the prompt and every token sampled since in one step,
+    before the window lets any go. Back with room for the prompt alone, a request ran short on its rebuild and waited
+    holding its pages, where no older request short of a page could move it, so neither ever finished."""
+    kv = _window_manager()
+    kv.local_loops = {"decode"}
+
+    def starts(rid: str, prompt: int, arrival: int) -> bool:
+        layout = StreamLayout(spans=(PrefixSpan(prompt, prompt, WALK),), growth=(("decode", 1),))
+        req = KVReqConfig(kv_layout={"main": layout}, loop_caps={"decode": 48})
+        _runner(kv).ingest_request(rid, {"kv": req}, arrival)
+        return _ready(kv, rid) and _step(kv, rid, prompt).ok
+
+    assert starts("v", 64, arrival=99)
+    for _ in range(40):
+        assert _step(kv, "v", 1).ok
+    older = ["o0"]
+    while starts(older[-1], 4, arrival=len(older)):
+        older.append(f"o{len(older)}")
+    _remove(kv, older.pop())
+    held = kv._laid_out_tokens("v")
+    _drop(kv, "v")
+
+    while not _admitted(kv, "v"):
+        _remove(kv, older.pop())
+
+    assert older and _step(kv, "v", held).ok, "v returned without room for its rebuild"
 
 
 @pytest.mark.parametrize("dropped", ["a", "b"])
