@@ -217,14 +217,13 @@ def test_plain_qwen3_declares_what_it_did(ckpt):
     assert model.extra_checkpoints() == ()
 
 
-def test_drafting_turns_off_mixed_steps_combined_walks_rebuilds_and_async_planning(ckpt):
+def test_drafting_turns_off_mixed_steps_combined_walks_and_async_planning(ckpt):
     from mstar.graph.base import GraphNode, Loop
 
     target, dspark = ckpt
     plain, drafting = make_model(target), make_model(target, dspark, 3)
     assert drafting.kernel_settings() == {"attn": {"splits": ()}}
     assert drafting.get_combined_graph_walks() == {} and plain.get_combined_graph_walks()
-    assert drafting.rebuild_policies() == {} and plain.rebuild_policies()
     for model, scheduled in ((plain, True), (drafting, False)):
         for walk in model.get_graph_walk_graphs().values():
             node = walk.section if isinstance(walk, Loop) else walk
@@ -233,6 +232,12 @@ def test_drafting_turns_off_mixed_steps_combined_walks_rebuilds_and_async_planni
     # its verify walk runs on resident tables wherever its attention reads a whole block a row off them
     assert sub.device_loopback is None and sub.resident_walks() == frozenset({"decode"})
     assert sub.token_stop.verify_walk == "decode" and not sub.token_stop.runtime_check
+
+
+def test_a_drafting_model_declares_the_rebuild_policy_it_has_without_a_drafter(ckpt):
+    target, dspark = ckpt
+    policies = make_model(target, dspark, 3).rebuild_policies()
+    assert policies == make_model(target).rebuild_policies() != {}, "a full pool could never drop a drafting request"
 
 
 def test_asynchronous_drafting_plans_ahead_reading_each_anchor_on_the_device_and_routing_each_run(ckpt):
