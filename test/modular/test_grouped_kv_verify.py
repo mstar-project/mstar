@@ -21,10 +21,9 @@ from mstar.engine.resources.attn.config import (
     AttentionStep,
     derive_kv_groups,
 )
-from mstar.engine.resources.attn.wrappers import FmhaBlockWrapper
 from mstar.engine.resources.base import EngineResourceInfo
 from mstar.engine.resources.kv import manager as manager_mod
-from mstar.engine.resources.kv.config import KVLayout, KVReqConfig, KVSpec, KVStep, PagedKVConfig
+from mstar.engine.resources.kv.config import KVLayout, KVSpec, KVStep, PagedKVConfig
 from mstar.engine.resources.kv.manager import KVManager
 from mstar.engine.resources.kv.plan import SINK_PAGE, KVPlanOutput, KVPlanOutputs, SequenceView, build_paged_indptrs
 from mstar.engine.resources.spec import resolve_spec_dependencies
@@ -363,19 +362,6 @@ def test_interleaved_draft_pages_also_serve_variable_steps(monkeypatch, capture)
     torch.testing.assert_close(got, want, atol=1e-5, rtol=1e-5)
 
 
-class _BlockKernel:
-    """trtllm-gen's block wrapper (`FmhaBlockWrapper`) on a CPU without its kernel: built, planned, never run."""
-
-    def __init__(self, *, batch_size: int, span: int, **kwargs):
-        self.batch_size, self.span = batch_size, span
-
-    def has_kernel(self, head_dim: int, num_qo_heads: int) -> bool:
-        return True
-
-    def plan(self, **kwargs) -> None:
-        pass
-
-
 class _CapturedPrefill:
     """FlashInfer's captured prefill wrapper on a CPU, which can't page-lock its staging: the buffers its graph reads
     hold its batch size of rows, and it plans and runs the reference kernel."""
@@ -401,14 +387,13 @@ class _CapturedPrefill:
 def test_a_captured_draft_blocks_window_replays_another_layout_of_its_bucket(monkeypatch, verify, combined):
     """A bucket of 2 rows and 8 tokens captured at (4, 4) and replayed at (5, 3), as the contract lets a step that
     declares no fixed layout: the window's rows are the bucket's tokens whatever the layout, and a verify step stays
-    off trtllm-gen's block kernel, whose rows are all blocks of one span. The replay is the dense reference's. Also
-    one request's two streams of a combined label, in a bucket of one row."""
+    off the draft launch, whose rows are all blocks of one span. The replay is the dense reference's. Also one
+    request's two streams of a combined label, in a bucket of one row."""
     from mstar.engine.resources.attn import flashinfer as flashinfer_mod
 
     monkeypatch.setitem(sys.modules, "flashinfer", reference_flashinfer())
-    # SM100, where a verify step's draft block may take the block kernel (`_block_fmha`)
-    monkeypatch.setattr(flashinfer_mod, "fmha_decode_applies", lambda device: True)
-    monkeypatch.setattr(flashinfer_mod, "FmhaBlockWrapper", _BlockKernel)
+    # as on a GPU where a verify step's draft block may take the launch
+    monkeypatch.setattr(flashinfer_mod.FlashInferManager, "_launches_blocks", lambda self, *args: True)
     monkeypatch.setattr(flashinfer_mod, "FlashInferPrefillWrapper", _CapturedPrefill)
     got, want = _windowed_draft_block("cpu", torch.bfloat16, 0, 20, (5, 3), verify, captured_as=(4, 4),
                                       combined=combined)
@@ -428,7 +413,7 @@ def test_flashinfer_kernels_see_a_draft_blocks_window_from_its_rows_end(hide_las
 @pytest.mark.parametrize("backend", ["auto", "fa3"])
 def test_a_full_draft_block_hiding_no_keys_never_verifies_on_fa3(monkeypatch, backend):
     """On Hopper with FA3 installed, a full read at head_dim 64 fits FA3's geometry but hides no keys.
-    Neither block kernel takes it, so its verify steps need the pages on the host."""
+    The draft launch doesn't take it, so its verify steps need the pages on the host."""
     from mstar.engine.resources.attn import fa3_paged
 
     monkeypatch.setattr(CpuPlatform, "cuda_capability", lambda self, device=None: (9, 0))
@@ -446,281 +431,3 @@ def test_a_full_draft_block_hiding_no_keys_never_verifies_on_fa3(monkeypatch, ba
     else:
         refusal = AttentionManager.build(spec, info).resident_refusal()
         assert refusal and "verify steps of 8 entries a row" in refusal and "FlashInfer's host plan" in refusal
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="trtllm-gen's block kernel")
-@pytest.mark.parametrize("window", [None, 200])
-def test_a_captured_draft_block_replays_off_the_resident_tables_as_dense_attention(monkeypatch, window):
-    """FlashInferManager's draft block on trtllm-gen. The host plan and two replays off
-    the group's table, a window group's a ring, against dense attention. Different accepted counts move the long
-    row's window from mid-page across a page boundary. The padding row adds a block on the sink page."""
-    from mstar.engine.resources.base import CGSlotKey
-    from mstar.engine.resources.kv.resident import GroupTable
-    from mstar.engine.resources.resident import CapturedResidentStep, ResidentBuffers, ResidentStream, ResidentTable
-
-    monkeypatch.setattr(platforms, "resolve_platform", _REAL_PLATFORM)
-    dev, head_dim, q_heads, kv_heads, span, page = torch.device("cuda"), 128, 24, 8, 8, 64
-    capability = platforms.current_platform.cuda_capability(dev)
-    if capability is None or capability[0] != 10:
-        pytest.skip("trtllm-gen's block kernel runs on SM10x")
-    kv_cfg = PagedKVConfig(num_layers=2 if window else 1, num_kv_heads=kv_heads, head_dim=head_dim,
-                           num_qo_heads=q_heads, max_seq_len=4096, max_num_pages=64, page_size=page)
-    if window:
-        kv_cfg.keep_window(window, (1,), verify_span=span)
-    group = kv_cfg.groups[1 if window else 0]
-    layers = group.layers if window else None
-    spec = AttentionSpec(resource_key="draft", nodes={"LLM"}, config=AttentionConfig(
-        kv_cache="kv", sliding_window=window, layers=layers, verify_span=span, block_queries=True,
-    ))
-    info = EngineResourceInfo(device=dev, compute_dtype=torch.bfloat16,
-                              dependencies={"kv": KVSpec(resource_key="kv", nodes={"LLM"}, config=kv_cfg)})
-    manager = AttentionManager.build(spec, info)
-
-    # Logical page p at column p or p % ring.
-    g = torch.Generator().manual_seed(0)
-    pages = {2: (torch.randperm(24, generator=g) + 1).tolist(), 1: [27, 25, 26]}
-    ring, stride = (math.ceil(window / page) + 2 if window else 0), 32
-    first = 1406
-    store = torch.zeros(3 * stride, dtype=torch.long, device=dev)
-    for slot, row in pages.items():
-        for p, physical in enumerate(row):
-            store[slot * stride + (p % ring if ring else p)] = physical
-    table = ResidentTable(ring or stride)
-    table.stride = stride
-    slots, kv_len = torch.tensor([2, 1, 0], device=dev), torch.tensor([first, 70, 0], device=dev)
-
-    # the capture's host plan, at the first step's lengths
-    bucket = BucketKey(graph_walk="decode", bs=3, num_tokens=3 * span)
-    views = [SequenceView(f"r{i}", "main", pages[s][: -(-(n + span) // page)], n + span, span)
-             for i, (s, n) in enumerate(((2, first), (1, 70)))]
-    views.append(SequenceView("pad", "main", [SINK_PAGE], span, span))
-    out = KVPlanOutput(build_paged_indptrs(views, page), views)
-    results = KVPlanOutputs({"main": out}) if window is None else KVPlanOutputs(
-        {"main": KVPlanOutput(build_paged_indptrs([], page), [])}, later_groups=({"main": out},))
-    ctx = StepContext(request_ids=("r0", "r1", "pad"), graph_walk="decode", slot=0, capture=True,
-                      slot_lease=SlotLease(slot=0, bucket=bucket), plan_results={"kv": results})
-    manager.plan(AttentionStep(causal=False, verify=True, fixed_layout=True), ctx)
-    wrapper = manager._cg_plan_states[CGSlotKey(bucket=bucket, slot=0, label="main")]
-    assert isinstance(wrapper, FmhaBlockWrapper)
-    manager.set_default_layer_idx(group.layers[0])
-
-    # A sliding layer shares its page with the other sliding layers. The query is a view into a QKV projection.
-    pool = (torch.randn(32, len(group.layers), 2, page, kv_heads, head_dim, generator=g) * 0.5).bfloat16()
-    layer = pool[:, 0]
-    layer[SINK_PAGE].zero_()
-    if window:
-        # Make even a one-key error at the left edge visible above the rounding tolerance.
-        p, offset = divmod(first + span - window, page)
-        layer[pages[2][p], 1, offset - 1:offset + 1] = 64
-    layer_dev = pool.to(dev)[:, 0]
-    q = torch.zeros(3 * span, q_heads + 2 * kv_heads, head_dim, dtype=torch.bfloat16, device=dev)[:, :q_heads]
-
-    def check(got, stored):
-        for i, (slot, n) in enumerate(zip((2, 1), stored, strict=True)):
-            row = pages[slot][: -(-(n + span) // page)]
-            k, v = (layer[row, kv].flatten(0, 1)[: n + span] for kv in (0, 1))
-            want = _dense_windowed_draft(q[i * span: (i + 1) * span].cpu(), k, v, window=window or n + span,
-                                         hide_last=0)
-            torch.testing.assert_close(got[i * span: (i + 1) * span].float().cpu(), want, atol=2e-2, rtol=2e-2)
-
-    q.copy_((torch.randn(q.shape, generator=g) * 0.5).bfloat16())
-    check(manager.run(q, kv_cache_layer=layer_dev), (first, 70))
-    tables = (GroupTable(table, page, ring),)
-    if window:
-        tables = (GroupTable(ResidentTable(1), kv_cfg.groups[0].page_size), *tables)
-    step = CapturedResidentStep(
-        bucket, 0, slots, ResidentBuffers(slots, torch.empty(0, device=dev), {"kv": kv_len}), store,
-        {"kv": ResidentStream("main", False, span)}, group_tables={"kv": tables},
-    )
-    # Gather over the host plan at the same lengths. Clear what the graph writes so a missed row shows up.
-    offsets = manager.qo_indptr_buf()
-    assert torch.equal(offsets.cpu(), out.cpu_indptrs.qo_indptr)
-    # trtllm-gen takes one row per query. Its query offsets by request are fixed at capture.
-    blocks, lengths = wrapper._table, wrapper._lens
-    live = torch.arange(blocks.shape[1], device=dev) * page < lengths[:, None]
-    host_pages, host_lengths = blocks[live], lengths.clone()
-    blocks[live] = -1
-    lengths.fill_(-1)
-    manager.resident_gather(step)
-    assert step.reads_tables and not step.host_planned
-    assert torch.equal(lengths, host_lengths)
-    assert torch.equal(blocks[live], host_pages)
-    assert torch.equal(offsets.cpu(), out.cpu_indptrs.qo_indptr)
-    torch.cuda.synchronize()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        manager.resident_gather(step)
-        got = manager.run(q, kv_cache_layer=layer_dev)
-    for stored in ((first, 70), (first + 4, 78)):
-        kv_len[:2] = torch.tensor(stored)
-        q.copy_((torch.randn(q.shape, generator=g) * 0.5).bfloat16())
-        graph.replay()
-        check(got, stored)
-        assert not got[2 * span:].count_nonzero()
-
-
-class _GatheringDecode:
-    """The first group's captured decode wrapper on the path that builds its paged arrays in the graph
-    (`FlashInferDecodeWrapper.supports_gather_resident`), recording what the host planned of it."""
-
-    plans_in_graph, supports_gather_resident = False, True
-
-    def __init__(self):
-        self.planned = []
-
-    def gather_resident(self, *args):
-        pass
-
-    def plan_schedule(self, indptr, kv_lens):
-        self.planned.append("lengths")
-
-    def plan(self, **kwargs):
-        self.planned.append("pages")
-
-
-def test_a_pool_keeps_its_page_ids_where_a_draft_block_plans_on_the_host(monkeypatch):
-    """A resident one-token capture over a pool of two groups, whose first group's decode builds its page arrays in the
-    graph. A block-window attention over the window group plans a step that isn't a verify block on the host, off the
-    pool's page ids, so the pool's plan keeps them and every group."""
-    from mstar.engine.resources.attn import flashinfer as flashinfer_mod
-    from mstar.engine.resources.base import CGSlotKey
-    from mstar.engine.resources.resident import build_planner
-    from mstar.engine.resources.step import SubmoduleStep
-
-    monkeypatch.setitem(sys.modules, "flashinfer", reference_flashinfer())
-    # SM100's trtllm-gen, so the block window may read verify blocks off the tables (`_block_fmha`)
-    monkeypatch.setattr(flashinfer_mod, "fmha_decode_applies", lambda device: True)
-    cpu, page, window, span = torch.device("cpu"), 16, 64, 4
-    cfg = PagedKVConfig(num_layers=2, num_kv_heads=8, head_dim=64, num_qo_heads=24, max_seq_len=512,
-                        max_num_pages=64, page_size=page)
-    cfg.keep_window(window, (1,), verify_span=span)
-    info = EngineResourceInfo(device=cpu, compute_dtype=torch.bfloat16,
-                              dependencies={"kv": KVSpec(resource_key="kv", nodes={"LLM"}, config=cfg)})
-    # over the first group, the layers no window is kept for
-    full = AttentionManager.build(AttentionSpec(resource_key="full", nodes={"LLM"}, config=AttentionConfig("kv")), info)
-    attn = AttentionManager.build(AttentionSpec(resource_key="attn", nodes={"LLM"}, config=AttentionConfig(
-        kv_cache="kv", sliding_window=window, layers=(1,), verify_span=span, block_queries=True,
-    )), info)
-    kv = KVManager(cfg=cfg, name="kv", joint_comm_group=None, transfer_engine_info=None, device=cpu,
-                   dtype=torch.bfloat16)
-    kv._cg_max_seq_len = 64
-    planner, why = build_planner("n", {"decode"}, {"kv": kv, "full": full, "attn": attn}, {}, cpu, max_bs=2)
-    assert planner is not None, why
-    for rid, n in ((1, 40), (2, 20)):
-        kv.ingest_request(rid, KVReqConfig())
-        prompt = KVStep(segments=(Segment(rid, "main", n),))
-        ctx = StepContext(request_ids=(rid,), graph_walk="prefill", slot=0, capture=False)
-        assert kv.admit(prompt, ctx).ok
-        kv.plan(prompt, ctx)
-        kv.commit(prompt, ctx)
-
-    bucket = BucketKey("decode", bs=2, num_tokens=2)
-    lease = SlotLease(slot=0, bucket=bucket)
-    segments = (Segment(1, "main", 1), Segment(2, "main", 1))
-    steps = {"kv": KVStep(segments=segments), "full": AttentionStep(causal=True),
-             "attn": AttentionStep(causal=False)}
-    step = SubmoduleStep(steps=steps, segments=list(segments))
-    ctx = StepContext(request_ids=(1, 2), graph_walk="decode", slot=0, capture=False, slot_lease=lease)
-    ctx.set_padded_rids((1, 2))
-    assert kv.admit(steps["kv"], ctx).ok
-    # the capture's first plan, on the host, then its recording
-    first = StepContext(request_ids=(1, 2), graph_walk="decode", slot=0, capture=True, slot_lease=lease)
-    first.plan_results["kv"] = kv.plan(steps["kv"], first)
-    full.plan(steps["full"], first)
-    attn.plan(steps["attn"], first)
-    decode = full._cg_plan_states[CGSlotKey(bucket=bucket, slot=0, label="main")] = _GatheringDecode()
-    with planner.recording(planner.capture_step(bucket, 0, step)):
-        pass
-
-    # a replay's plan
-    ctx.resident = planner
-    planned = attn._current_plan_states
-    planned.clear()
-    planner.plan(step, ctx)
-    ctx.plan_results["kv"] = kv.plan(steps["kv"], ctx)
-    full.plan(steps["full"], ctx)
-    attn.plan(steps["attn"], ctx)
-    assert decode.planned == ["pages"] and "main" in planned
-
-
-class _GatheringBlockKernel(_BlockKernel):
-    """trtllm-gen's block wrapper whose rows a resident capture's graph gathers off the tables (`gather_block`)."""
-
-    def gather_block(self, *args) -> None:
-        pass
-
-
-def test_each_slot_of_a_resident_bucket_plans_as_its_own_capture_decided(monkeypatch):
-    """Two captures of one verify bucket: slot 0's first plan a block of 4 a row, so its draft window runs the
-    block kernel off the tables, and slot 1's rows of 4 and 3, so it keeps FlashInfer's paged kernel, planned on the
-    host off the pool's pages. A replay of slot 1 plans them, whatever slot 0's graph fills, and the walk's steps
-    can't all be planned ahead."""
-    from mstar.engine.resources.attn import flashinfer as flashinfer_mod
-    from mstar.engine.resources.resident import build_planner
-    from mstar.engine.resources.step import SubmoduleStep
-
-    monkeypatch.setitem(sys.modules, "flashinfer", reference_flashinfer())
-    monkeypatch.setattr(flashinfer_mod, "fmha_decode_applies", lambda device: True)
-    monkeypatch.setattr(flashinfer_mod, "FmhaBlockWrapper", _GatheringBlockKernel)
-    paged = []
-
-    class _RecordingPrefill(_CapturedPrefill):
-        def plan(self, *args, **kwargs):
-            paged.append(len(kwargs.get("paged_kv_indices", args[2] if len(args) > 2 else ())))
-            super().plan(*args, **kwargs)
-
-    monkeypatch.setattr(flashinfer_mod, "FlashInferPrefillWrapper", _RecordingPrefill)
-    cpu, page, window, span = torch.device("cpu"), 16, 64, 4
-    cfg = PagedKVConfig(num_layers=2, num_kv_heads=8, head_dim=64, num_qo_heads=24, max_seq_len=512,
-                        max_num_pages=64, page_size=page)
-    cfg.keep_window(window, (1,), verify_span=span)
-    info = EngineResourceInfo(device=cpu, compute_dtype=torch.bfloat16,
-                              dependencies={"kv": KVSpec(resource_key="kv", nodes={"LLM"}, config=cfg)})
-    attn = AttentionManager.build(AttentionSpec(resource_key="attn", nodes={"LLM"}, config=AttentionConfig(
-        kv_cache="kv", sliding_window=window, layers=(1,), verify_span=span, block_queries=True,
-    )), info)
-    kv = KVManager(cfg=cfg, name="kv", joint_comm_group=None, transfer_engine_info=None, device=cpu,
-                   dtype=torch.bfloat16)
-    kv._cg_max_seq_len = 64
-    planner, why = build_planner("n", {"decode"}, {"kv": kv, "attn": attn}, {}, cpu, max_bs=2)
-    assert planner is not None, why
-    for rid, n in ((1, 40), (2, 20)):
-        kv.ingest_request(rid, KVReqConfig())
-        prompt = KVStep(segments=(Segment(rid, "main", n),))
-        ctx = StepContext(request_ids=(rid,), graph_walk="prefill", slot=0, capture=False)
-        assert kv.admit(prompt, ctx).ok
-        kv.plan(prompt, ctx)
-        kv.commit(prompt, ctx)
-
-    bucket = BucketKey("decode", bs=2, num_tokens=2 * span)
-    segments = (Segment(1, "main", span), Segment(2, "main", span))
-    steps = {"kv": KVStep(segments=segments), "attn": AttentionStep(causal=False, verify=True, fixed_layout=True)}
-    step = SubmoduleStep(steps=steps, segments=list(segments))
-    assert kv.admit(steps["kv"], StepContext(request_ids=(1, 2), graph_walk="decode", slot=0, capture=False)).ok
-    for slot, adds in ((0, (span, span)), (1, (span, span - 1))):
-        lease = SlotLease(slot=slot, bucket=bucket)
-        first = StepContext(request_ids=(1, 2), graph_walk="decode", slot=slot, capture=True, slot_lease=lease)
-        first.plan_results["kv"] = kv.plan(steps["kv"], first)
-        if adds != (span, span):
-            # the slot's first plan: rows that aren't all blocks of the bucket's span
-            views = [SequenceView(f"r{i}", "main", [3 + i], 8, n) for i, n in enumerate(adds)]
-            out = KVPlanOutput(build_paged_indptrs(views, page), views)
-            empty = KVPlanOutput(build_paged_indptrs([], page), [])
-            first.plan_results["kv"] = KVPlanOutputs({"main": empty}, later_groups=({"main": out},))
-        attn.plan(steps["attn"], first)
-        # each row's last token, by its request
-        assert attn.select_last_hidden(torch.arange(8.0)[:, None]).flatten().tolist() == [3.0, 3.0 + adds[1]]
-        with planner.recording(planner.capture_step(bucket, slot, step)):
-            kv.resident_settle(torch.full((2,), span))
-    assert planner.host_planned("decode") == [(bucket, 1)]
-
-    # a replay of slot 1
-    paged.clear()
-    lease = SlotLease(slot=1, bucket=bucket)
-    ctx = StepContext(request_ids=(1, 2), graph_walk="decode", slot=1, capture=False, slot_lease=lease)
-    ctx.set_padded_rids((1, 2))
-    ctx.resident = planner
-    planner.plan(step, ctx)
-    ctx.plan_results["kv"] = kv.plan(steps["kv"], ctx)
-    attn.plan(steps["attn"], ctx)
-    assert paged and paged[0] > 2 * span, "slot 1's paged kernel planned off the pool's pages"

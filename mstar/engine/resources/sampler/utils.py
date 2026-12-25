@@ -1183,8 +1183,7 @@ def samples_greedy(cfg: "SamplingConfig") -> bool:
 
 
 def filters_softmax(cfg: "SamplingConfig") -> bool:
-    """Whether ``cfg``'s top-k, top-p or min-p can drop a token from its temperature softmax; a row whose filters are
-    off draws from ``softmax(logits / T)`` itself. A greedy row's filters are off (`canonical_sampling_values`)."""
+    """Whether ``cfg``'s top-k, top-p or min-p can drop a token from its temperature softmax."""
     _, top_k, top_p, min_p = canonical_sampling_values(cfg.temperature, cfg.top_k, cfg.top_p, cfg.min_p)
     return top_k > 0 or top_p < 1 or min_p > 0
 
@@ -3034,7 +3033,7 @@ class SamplerBuffers:
         if slot not in self._pending_init:
             self._write_master_row(slot, sampling_config)
         if self.cells is not None:
-            # the next step that reads its resident row compares it with these cells and writes the ones that differ
+            # its resident row is rewritten whole by the next step that reads it
             self.cells.set_config(rid, sampling_config, windowed=self.window is not None, stale=True)
 
     def stage_seen_token_masks(

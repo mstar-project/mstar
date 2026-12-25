@@ -104,12 +104,10 @@ def test_prompt_steps_match_the_reference_on_each_prefill_backend(backend, windo
     replayed over rows of other query offsets and key counts planned into the same slot; ``sinks only``: the read
     without a gate."""
     from mstar.engine.resources import AttentionStep, SlotLease, StepContext
-    from mstar.engine.resources.attn.config import PrefillBackend
     from mstar.engine.resources.attn.rel_bias import (
         RelBiasAttentionManager,
         fa4_forward,
         fa4_refusal,
-        resolve_prefill_backend,
         triton_refusal,
     )
     from mstar.engine.resources.attn.rel_bias_reference import shear_bias
@@ -127,7 +125,7 @@ def test_prompt_steps_match_the_reference_on_each_prefill_backend(backend, windo
     group = 1 if window else 0
     page = cfg.groups[group].page_size
     layer = cache.layer_view(INKLING_WINDOW[0] if window else INKLING_FULL[0])
-    fa4 = resolve_prefill_backend(PrefillBackend(backend), "attn", dev, 128, dt, bias, window, 3)
+    fa4 = fa4_forward()[0] if backend == "fa4" else None
     gated, captured = mode != "sinks only", mode == "replayed"
     manager = RelBiasAttentionManager(
         kv_cache="kv", device=dev, dtype=dt, kv_config=cfg, position_bias=bias, sinks=True, output_gate=gated,
@@ -441,9 +439,9 @@ def test_manager_refuses_a_read_that_passes_what_it_did_not_declare():
         gated.run(q, kv_cache_layer=layer, bias_logits=bias, sinks=sinks, gate=torch.zeros(10, 768, device="cuda"))
 
 
-def test_full_layer_verify_at_256_rows_stays_on_decode_kernel():
-    """At 256 rows on a full layer (work=2048 > 6 * num_sms), verify stays on the single-split decode kernel and
-    matches the fp32 reference inside a captured CUDA graph."""
+def test_full_layer_verify_at_256_rows_matches_the_reference():
+    """At 256 rows on a full layer (work=2048 > 6 * num_sms), where vLLM's plan leaves the decode kernel, a verify step
+    on its prompt kernel matches the fp32 reference inside a captured CUDA graph."""
     from mstar.engine.resources import AttentionStep, SlotLease, StepContext
     from mstar.engine.resources.attn.rel_bias import RelBiasAttentionManager, _Kernel, decode_refusal
     from mstar.engine.resources.attn.rel_bias_reference import shear_bias
@@ -478,7 +476,7 @@ def test_full_layer_verify_at_256_rows_stays_on_decode_kernel():
 
     rows = plan(0)
     planned = manager._current_plans["main"]
-    assert (planned.kernel, planned.splits) == (_Kernel.DECODE, 1)
+    assert planned.kernel is _Kernel.TRITON
     q, rel, sinks, gate = inputs()
     bias_logits = shear_bias(rel, *manager.read_rows("main"), 0)
     graph = torch.cuda.CUDAGraph()

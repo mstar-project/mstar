@@ -545,9 +545,9 @@ def test_a_question_copies_the_leased_image_end_at_execution(path, preplan):
         ctx.resident = planner = ResidentPlanner(NODE, {TEXT_WALK}, {KV: kv}, torch.device("cpu"), max_bs=1)
         planner.capture_step(bucket, 0, step)
         if path == "host_plan_free":
-            planner.host_plan_free.add((bucket, 0))
+            planner.host_plan_free.add(bucket)
         else:
-            planner.lengths_only.add((bucket, 0, KV))
+            planner.lengths_only.add((bucket, KV))
     if preplan:
         assert node.runner.pre_admit(step).ok
         if not forks:
