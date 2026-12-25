@@ -92,8 +92,8 @@ def on_checkerboard(image: torch.Tensor) -> torch.Tensor:
     height, width = image.shape[-2:]
     rows = torch.arange(height)[:, None] // 8
     columns = torch.arange(width)[None, :] // 8
-    background = torch.where((rows + columns) % 2 == 0, 204, 153)
     rgba = image.to(torch.int32)
+    background = torch.where((rows + columns) % 2 == 0, 204, 153).to(rgba.dtype)
     alpha = rgba[3:4]
     return ((rgba[:3] * alpha + background * (255 - alpha) + 127) // 255).to(torch.uint8)
 
