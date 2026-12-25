@@ -129,7 +129,7 @@ class Inkling2Model(MultimodalDecoderModel):
         # the read applies the output gate and the sink before its one rounding, as vLLM's kernels do
         heads = dict(q_heads=c.num_attention_heads, sinks=True, gate=True)
         # each row's ring of convolution inputs: a verify block and the taps before it, k + kernel entries
-        # (`ShortConv`), to a power of two, as vLLM's conv_mix takes its cache blocks
+        # (`ShortConv`), to a power of two, as vLLM sizes its conv-state cache blocks
         ring = 1 << (k + c.conv_kernel_size - 1).bit_length()
         state: list[Array | Sampler] = [
             Array(

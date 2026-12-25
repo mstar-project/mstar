@@ -245,7 +245,16 @@ class PagedKVConfig(KVConfig):
 
         ``key_block``: the keys a reading kernel loads from one page at a time, so each group's
         page holds a whole number of them or divides them; a derived page grows k until both
-        groups' do, and a declared ``page_size`` whose groups' don't is refused."""
+        groups' do, and a declared ``page_size`` whose groups' don't is refused.
+
+        ``verify_span`` adds a retention margin of ``2 * (verify_span - 1)`` tokens so a
+        speculative verify commit never evicts visible window pages before ``correct_len``
+        rewinds the rejected tail: a stream holds up to ``verify_span - 1`` unsettled entries of
+        each verify step whose correction isn't due yet, two of them where the steps are planned
+        ahead (`RewindRun.set_lag`), and a resident step reads its window off the device's
+        settled length while the host releases by its own (`kv.resident._WindowGroup`)."""
+        if type(verify_span) is not int or verify_span < 1:
+            raise ValueError(f"verify_span must be a positive int, got {verify_span!r}")
         full = tuple(i for i in range(self.num_layers) if i not in layers)
         if layers and not full:
             raise ValueError("every layer keeps a window; a pool keeps one only beside layers that keep every token")
@@ -273,8 +282,10 @@ class PagedKVConfig(KVConfig):
                     f"pages; use a multiple of {step}"
                 )
             page = tokens * len(full) // len(layers)
-            # the window in whole pages: a stream releases its front pages past it at commit
-            groups += (KVGroup(tuple(layers), page, RetentionPolicy(context_budget=-(-window // page) * page)),)
+            # the window plus the largest unsettled verify tails, in whole pages: a stream
+            # releases its front pages past it at commit
+            budget = window + 2 * max(verify_span - 1, 0)
+            groups += (KVGroup(tuple(layers), page, RetentionPolicy(context_budget=-(-budget // page) * page)),)
         if not whole_blocks(*(group.page_size for group in groups)):
             raise ValueError(
                 f"page_size {self.page_size} gives {'/'.join(str(group.page_size) for group in groups)}-token pages, "
@@ -1131,6 +1142,13 @@ class KVSpec(NodeResourceSpec):
     def keeps_prefix_cache(self, world_size: int, checkpoint_named: bool) -> bool:
         return isinstance(self.config, PagedKVConfig) and self.config.keeps_prefix_cache(world_size, checkpoint_named)
 
+    @property
+    def restores_prefix(self) -> bool:
+        # a paged pool holds each token's KV, which it serves a hit only from its own cache: one that keeps none (a
+        # drafter's turned off, or off for its window beside a host tier) shuts every cache on its nodes
+        # (`unrestorable`), or a hit there would skip tokens it never saw
+        return isinstance(self.config, PagedKVConfig)
+
     def routing_mirror(self, ctx: RoutingContext):
         """A mirror of the prefix cache where it opens and a walk that keys it runs."""
         labels = [label for label, walks in ctx.keyed.items() if ctx.walks.intersection(walks)]
@@ -1264,6 +1282,10 @@ class StreamLayout:
         grown = slots - sum(span.length for span in self.spans)
         *spans, last = self.spans
         return replace(self, spans=(*spans, replace(last, length=last.length + grown, advance=last.advance + grown)))
+
+    def tail_pages(self, page_size: int, retention: RetentionPolicy) -> int:
+        """The window plus the largest growth step or scratch write past the prompt."""
+        return retention.max_pages(page_size, max([self.scratch, *(slots for _, slots in self.growth)]))
 
     def pages(
         self, caps: Mapping[str, int], page_size: int, retention: "RetentionPolicy | None" = None,

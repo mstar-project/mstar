@@ -1,16 +1,20 @@
 """The KV pool's resident tables: each request's block table row and stored length."""
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+
 import numpy as np
 import torch
 import triton
 import triton.language as tl
 
-from mstar.engine.resources.kv.plan import PagedIndptrs
+from mstar.engine.resources.kv.plan import SINK_PAGE, PagedIndptrs
 from mstar.engine.resources.resident import (
     CapturedResidentStep,
     ResidentPlan,
     ResidentPlanner,
+    ResidentTable,
     ResidentWrites,
     advance_column,
     gather_column,
@@ -150,7 +154,10 @@ class KVResidentTables:
     (`_WindowGroup`), ``windows`` giving each one's (page size, ring columns).
     """
 
-    def __init__(self, planner: ResidentPlanner, key: str, page_size: int, max_pages: int):
+    def __init__(
+        self, planner: ResidentPlanner, key: str, page_size: int, max_pages: int,
+        windows: Sequence[tuple[int, int]] = (),
+    ):
         self.planner = planner
         self.key = key
         self.page_size = page_size
@@ -231,38 +238,8 @@ class KVResidentTables:
         just the rows one moved are compared, and one that changed is
         rewritten whole.
 
-    def refresh_len(self, stored_len: int, slot: int, writes: ResidentWrites) -> None:
-        """A row a host-planned step advanced; its columns stay until `stage_step`.
-        A cell, which rides the graph's scatter; a step that repeats writes it
-        once, ahead of the replays, since `cells` replay with the graph."""
-        if writes.repeats == 1:
-            writes.put(self.kv_len.cell(slot), stored_len)
-        else:
-            writes.run(slot, self.kv_len.col, [stored_len])
-        self.host_len[slot] = stored_len
-
-    def correct(self, rid: int, delta: int) -> None:
-        """A verify step's correction of ``rid``'s stream applied: the host's
-        length of its row moves with the stream's. The device's length cell
-        already holds it, and the columns stay, since the stream keeps its
-        pages; a correction that gives pages back marks the row stale instead.
-        Under the planner's lock, as a plan reads the mirrors, and taken after
-        the pool's, as `ResidentPlanner.mark_stale` is."""
-        with self.planner._lock:
-            slot = self.planner.slot_of(rid)
-            if slot is not None:
-                self.host_len[slot] += delta
-
-    def stage_step(self, plan: ResidentPlan, stream_len, stream_pages, rewrite) -> None:
-        """Bring each row's columns up to this step. The usual case, one new
-        column, rides the graph's scatter, ahead of its gather: only columns
-        past the row's length change, so a step still replaying reads none of
-        them. A row further behind (a host-planned step took its pages) is
-        rewritten whole.
-
-        A stream the step only reads moves only under a host-planned step, so
-        just the rows one moved are compared, and one that changed is
-        rewritten whole."""
+        ``window_pages(rid, g)``: window group ``g``'s (tokens released, pages) of ``rid``'s stream, whose ring takes
+        each new logical page at its column."""
         if plan.writes.streams[self.key].reads:
             slot_of = self.planner.slot_of
             for rid in plan.moved:
@@ -359,6 +336,7 @@ class KVResidentTables:
 
     def gather(
         self, step: CapturedResidentStep, token_to_page: torch.Tensor | None, token_to_cache: torch.Tensor | None,
+        windows: Sequence[tuple[torch.Tensor, torch.Tensor]] = (),
     ) -> None:
         """The rows' stored lengths, and where each of their entries goes
         unless the step only reads: in the first group's pages, and in each window group's (``windows``, its pages and

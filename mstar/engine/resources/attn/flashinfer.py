@@ -34,9 +34,10 @@ from mstar.engine.resources.attn.wrappers import (
 )
 from mstar.engine.resources.base import CGSlotKey
 from mstar.engine.resources.context_parallel import KeyRows, OwnTokensKernel, RingAttentionWrapper, SPPlacement
-from mstar.engine.resources.kv.config import PagedKVConfig
+from mstar.engine.resources.kv.cache import kv_planes
+from mstar.engine.resources.kv.config import KVLayout, PagedKVConfig
 from mstar.engine.resources.kv.keys import fingerprint
-from mstar.engine.resources.kv.plan import KVPlanOutputs
+from mstar.engine.resources.kv.plan import KVPlanOutputs, PagedIndptrs
 from mstar.engine.resources.resident_hooks import ANY_REPEATS
 from mstar.engine.resources.spec import CombinedSplit
 from mstar.engine.resources.step import SlotLease, StepContext
@@ -123,9 +124,13 @@ class FlashInferManager(PlacedAttention):
         )
         self._sm_scale = sm_scale
 
-        # a split label's whole step's qo_indptr, for `select_last_hidden` (`kv_gather` plans this
-        # rank's queries alone)
+        # The step's query offsets by request where its plan's rows aren't its requests, for `select_last_hidden`: a
+        # split label's whole step (`kv_gather` plans this rank's queries alone), and a step planned a query a row
+        # (`PagedIndptrs.per_query`), a capture's in a buffer of its own (`_query_offsets`). A pre-plan's apart, as
+        # its wrappers are.
         self._step_qo: dict[str, torch.Tensor] = {}
+        self._preplan_qo: dict[str, torch.Tensor] = {}
+        self._cg_qo: dict[CGSlotKey, torch.Tensor] = {}
         # walk -> whether its captured decode kernels see a row's length per replay
         self._repeat_walks: dict[str, bool] = {}
 
@@ -139,7 +144,6 @@ class FlashInferManager(PlacedAttention):
         self._block_stager: PinnedStager | None = None
         # whether causal verify steps or ones hiding keys run on FA3's paged kernel, and its eager wrappers
         self._verify_fa3 = verify_span > 1 and self._verify_on_fa3(verify_backend, verify_span, sliding_window)
-        self._verify_span = verify_span
         self._verify_wrappers: dict[tuple[str, int], "FA3PagedWrapper"] = {}
 
     @property
@@ -200,6 +204,8 @@ class FlashInferManager(PlacedAttention):
 
     def _fa3_verify_refusal(self, span: int, sliding_window: int | None) -> str | None:
         """Why FA3's paged kernel can't run this pool's verify steps of up to ``span`` queries, or None."""
+        if self._block_without_hidden_keys:
+            return "a non-causal block that hides no keys never runs on FA3"
         from mstar.engine.resources.attn.fa3_paged import fa3_paged_unavailable_reason
 
         cfg = self._kv_config
@@ -302,16 +308,15 @@ class FlashInferManager(PlacedAttention):
             # group's pages
             return "a group past the first plans its pages on FlashInfer's host plan"
         if self._window_left >= 0:
-            return "a sliding window reads pages a resident row no longer holds"
+            return "a causal sliding window plans its pages on FlashInfer's host plan"
         if self._verify_span > 1 and not self._verify_fa3:
-            return (f"its verify steps of {self._verify_span} entries a row read their pages on FlashInfer's host "
-                    "plan; only FA3's verify kernel takes them off the tables")
+            return f"its verify steps of {self._verify_span} entries a row read their pages on FlashInfer's host plan"
         if self._hide_last and not self._verify_fa3:
             return "hide_last cuts each row's keys on the host plan, which a resident step's graph builds itself"
         return None
 
     def resident_span(self) -> int:
-        # FA3's verify kernel reads a whole block a row off the tables (`resident_refusal`)
+        # The verify kernels read a whole block a row off the tables (`resident_refusal`)
         return self._verify_span
 
     def resident_gather(self, step: "CapturedResidentStep") -> None:
@@ -618,8 +623,10 @@ class FlashInferManager(PlacedAttention):
         if ctx.resident is not None and ctx.slot_lease.bucket in ctx.resident.host_plan_free:
             return
         refuse_context_only(step, type(self).__name__)
-        if self._window_left >= 0 and not step.causal:
-            raise ValueError("sliding_window requires causal attention")
+        if self._window_left >= 0 and not step.causal and not self._block_queries:
+            # FlashInfer counts a window back from each query, which on a non-causal step would see the keys after it
+            # as well; only a draft block's window, whose queries see the same keys, plans one (`block_window`)
+            raise ValueError("sliding_window requires causal attention, or a draft block's queries (block_queries)")
         if self._hide_last and step.causal:
             raise ValueError("hide_last hides keys of a non-causal step, and this step is causal")
         self.reset_default_cursors()
@@ -637,8 +644,8 @@ class FlashInferManager(PlacedAttention):
             # KV plan; nothing left to do but promote them (a leased step, so copied)
             self._current_plan_states = self._preplan_states
             self._preplan_states = {}
+            self._step_qo, self._preplan_qo = self._preplan_qo, {}
             self._preplanned = False
-            self._step_qo.clear()
             return
 
         plan_outputs: KVPlanOutputs = ctx.plan_results.get(self._kv_cache_name)
@@ -650,11 +657,10 @@ class FlashInferManager(PlacedAttention):
         # a preplan leases a different cg slot, so its wrappers and workspaces
         # are disjoint from the ones the in-flight forward reads
         plan_states = self._preplan_states if ctx.is_preplan else self._current_plan_states
+        qo_states = self._preplan_qo if ctx.is_preplan else self._step_qo
 
         plan_states.clear()
-        if not ctx.is_preplan:
-            # not on a pre-plan: the step in flight may still read its own
-            self._step_qo.clear()
+        qo_states.clear()
         laps = PhaseLaps(f"{ctx.plan_phase}.attn.")
         # A draft block's window (`block_queries`, `DraftBlock.window`): every query of a row sees the last
         # `sliding_window` keys its row keeps, and FlashInfer counts a window back from each query. So each query plans
@@ -663,6 +669,11 @@ class FlashInferManager(PlacedAttention):
         # its rows a replay brings. Any other window is causal, counted back from each query as FlashInfer's is.
         block_window = not step.causal and self._block_queries and self._window_left >= 0
         for label, kv_out in plan_outputs.items():
+            # this label's split over the shard's ranks; a copied step (`COPIED`) splits none
+            r = None if shard_plan is None else shard_plan.ranges.get(label)
+            if block_window and (r is not None or self._placement is not None):
+                raise ValueError("a draft block's window plans each query as a row of its own, which a split step or "
+                                 "a placed pool doesn't plan")
             indptrs = kv_out.cpu_indptrs
             if self._hide_last:
                 # no split step, placed pool or resident step reaches here (`supports_split_steps`,
@@ -692,7 +703,7 @@ class FlashInferManager(PlacedAttention):
                 wrapper = self._eager_wrapper(label, False, ctx.slot)
                 wrapper.plan(causal=step.causal, dtype=self._dtype, window_left=self._window_left,
                              **own.to_kwargs_dict())
-                self._step_qo[label] = to_device_nonblocking(indptrs.qo_indptr, self._device)
+                qo_states[label] = to_device_nonblocking(indptrs.qo_indptr, self._device)
                 plan_states[label] = wrapper
                 continue
             if r is not None and self._split_exchange == "ring":

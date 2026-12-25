@@ -87,13 +87,25 @@ class _Node:
     """One node's KV pools (``kv`` and any ``extra`` ones, each an array the step verifies), position counter and
     planner, verifying every decode step at ``lag``."""
 
-    def __init__(self, lag: int, max_bs: int = 4, max_num_pages: int = 128, page: int = PAGE, extra: tuple = ()):
+    def __init__(self, lag: int, max_bs: int = 4, max_num_pages: int = 128, page: int = PAGE, extra: tuple = (),
+                 window: int | None = None):
         self.page = page
+        # with a window, ``kv`` is a pool of two groups: layer 0 keeps every entry, layer 1 the window
+        self.window = window
+
+        def config(name: str) -> PagedKVConfig:
+            if window is None or name != "kv":
+                return PagedKVConfig(num_layers=1, num_kv_heads=1, head_dim=8, max_seq_len=256,
+                                     max_num_pages=max_num_pages, page_size=page)
+            cfg = PagedKVConfig(num_layers=2, num_kv_heads=1, head_dim=8, max_seq_len=256,
+                                max_num_pages=max_num_pages, page_size=page)
+            cfg.keep_window(window, (1,), verify_span=SPAN)
+            return cfg
+
         self.pools = {
             name: KVManager(
-                cfg=PagedKVConfig(num_layers=1, num_kv_heads=1, head_dim=8, max_seq_len=256,
-                                  max_num_pages=max_num_pages, page_size=page),
-                name=name, joint_comm_group=None, transfer_engine_info=None, device=CPU, dtype=torch.float32,
+                cfg=config(name), name=name, joint_comm_group=None, transfer_engine_info=None, device=CPU,
+                dtype=torch.float32,
             )
             for name in ("kv", *extra)
         }
@@ -191,6 +203,8 @@ class _Node:
         # as the graph runner records a resident step's forward
         with self.planner.recording(captured):
             self._check_addressing(rids, bucket, slot)
+            if self.window is not None:
+                self._check_attention_images(rids, captured)
             if settle:
                 for name, pool in self.pools.items():
                     pool.resident_settle(torch.tensor([kept_in[name].get(r, 1) for r in padded]))
@@ -310,6 +324,26 @@ def test_random_acceptance_addresses_every_entry_from_the_device_length(lag, see
         node.check_lengths()
         # the last `lag` steps' corrections are held, none older
         assert len(node.kv._deferred._held) == min(i + 1, lag)
+
+
+@pytest.mark.parametrize("lag", [1, 2])
+@pytest.mark.parametrize("seed", range(3))
+def test_a_window_groups_ring_addresses_every_entry_and_its_window_from_the_device_length(lag, seed):
+    """A pool of a full and a window group, its window releasing pages behind the host's commits, which run ahead of
+    the device's lengths by the unsettled blocks: each step writes both groups' entries where a host plan of the
+    settled lengths would, and the window its first query sees is still held and at its columns of the ring."""
+    rng = random.Random(seed)
+    node = _Node(lag, max_num_pages=512, window=12)
+    for rid, n in ((1, 3), (2, 17), (3, 9)):
+        node.prefill(rid, n)
+    rids = [1, 2, 3]
+    released = 0
+    for _ in range(40):
+        node.step(rids, {r: rng.randint(1, SPAN) for r in rids}, bs=4)
+        node.check_lengths()
+        released = max(released, min(node.kv._streams[r]["main"].group(1).released for r in rids))
+    # the window released pages behind every row, which the ring reused
+    assert released > node.kv._resident.windows[0].ring * PAGE
 
 
 @pytest.mark.parametrize("lag", [1, 2])

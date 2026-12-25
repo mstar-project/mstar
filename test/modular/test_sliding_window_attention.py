@@ -41,6 +41,7 @@ from mstar.engine.resources.kv.config import (
 )
 from mstar.engine.resources.kv.plan import KVPlanOutput, KVPlanOutputs, SequenceView, build_paged_indptrs
 from mstar.engine.resources.runner import StepRunner
+from mstar.engine.resources.sequence_shard import COPIED
 from mstar.engine.resources.spec import CombinedSplit, resolve_spec_dependencies
 from mstar.engine.resources.step import BucketKey, Segment, SlotLease, StepContext, SubmoduleStep
 from mstar.testing_utils.resource import StubResource
@@ -173,16 +174,34 @@ class SlidingWindowTests(unittest.TestCase):
                         self.assertEqual(wrapper.attn_wrapper.plan.call_count, 2)
 
     def test_noncausal_rejected_even_when_promoting_preplan(self):
-        manager = build_manager(4)
-        ctx = context([7, 5], [1, 1], captured=True, preplan=True)
-        manager.plan(AttentionStep(), ctx)
-        ctx.is_preplan = False
-        with self.assertRaisesRegex(ValueError, "causal"):
-            manager.plan(AttentionStep(causal=False), ctx)
-        planned = manager._preplan_states["main"]
-        manager.plan(AttentionStep(), ctx)
-        self.assertIs(manager._current_plan_states["main"], planned)
-        self.assertEqual(planned.attn_wrapper.plan.call_count, 1)
+        """A window FlashInfer counts back from each query would see later keys on a non-causal step: refused, ahead
+        of a pending pre-plan's promotion. A draft block's window (`block_queries`) plans each query as a row."""
+        for block_queries in (False, True):
+            with self.subTest(block_queries=block_queries):
+                manager = build_manager(4, block_queries=block_queries)
+                if block_queries:
+                    manager.plan(AttentionStep(causal=False), context([7, 5], [7, 5]))
+                    args = manager._current_plan_states["main"].attn_wrapper.plan.call_args.kwargs
+                    self.assertEqual(args["window_left"], 3)
+                    continue
+                ctx = context([7, 5], [1, 1], captured=True, preplan=True)
+                manager.plan(AttentionStep(), ctx)
+                ctx.is_preplan = False
+                with self.assertRaisesRegex(ValueError, "causal"):
+                    manager.plan(AttentionStep(causal=False), ctx)
+                planned = manager._preplan_states["main"]
+                manager.plan(AttentionStep(), ctx)
+                self.assertIs(manager._current_plan_states["main"], planned)
+                self.assertEqual(planned.attn_wrapper.plan.call_count, 1)
+
+    def test_a_draft_blocks_window_plans_a_copied_step_of_a_sharded_node(self):
+        """A step the node's sequence shard copies (`COPIED`) splits no label, so a draft block's window plans it."""
+        manager = build_manager(4, block_queries=True)
+        manager._shard_key, manager._shard = "shard", object()
+        ctx = context([7, 5], [7, 5])
+        ctx.plan_results["shard"] = COPIED
+        manager.plan(AttentionStep(causal=False), ctx)
+        self.assertIn("main", manager._current_plan_states)
 
     def test_unbounded_noncausal_prefill_still_supported(self):
         manager = build_manager(None)

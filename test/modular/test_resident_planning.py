@@ -2118,14 +2118,14 @@ def test_the_mla_layout_refuses():
     assert planner is None and "MLA" in why
 
 
-def test_a_sliding_window_pool_refuses():
+def _sliding_window_pool() -> KVManager:
     cfg = PagedKVConfig(num_layers=3, num_kv_heads=1, head_dim=8, max_seq_len=512, max_num_pages=64, page_size=8)
     resolve_spec_dependencies([
         KVSpec(resource_key="kv", nodes={"n"}, config=cfg),
         AttentionSpec(resource_key="local", nodes={"n"}, config=AttentionConfig("kv", sliding_window=6, layers=(1, 2))),
         AttentionSpec(resource_key="full", nodes={"n"}, config=AttentionConfig("kv")),
     ])
-    kv = KVManager(
+    return KVManager(
         cfg=cfg, name="kv", joint_comm_group=None, transfer_engine_info=None, device=CPU, dtype=torch.float32,
     )
 
@@ -2136,7 +2136,7 @@ def test_a_window_group_keeping_a_prefix_refuses():
     prefixed = dataclasses.replace(window.retention, protected_prefix=4)
     kv._groups = (full, dataclasses.replace(window, retention=prefixed))
     planner, why = _build({"kv": kv})
-    assert planner is None and "sliding-window" in why
+    assert planner is None and "keeps a prefix" in why
 
 
 def test_block_positions_refuse():
