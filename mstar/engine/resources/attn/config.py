@@ -25,15 +25,15 @@ logger = logging.getLogger(__name__)
 
 
 class VerifyBackend(Enum):
-    """The kernel a verify step (``AttentionStep.verify``) runs on (`AttentionConfig.verify_backend`)."""
-    # FA3 for causal reads and blocks hiding keys where it can run them (on an H200, 1.1 to 9 times as fast per
-    # layer as FlashInfer's default prefill kernel at spans 2 to 8), a block kernel for fixed blocks hiding none
-    # (`FlashInferManager._block_kernel`), FlashInfer's paged kernels elsewhere
+    """The kernel a verify step (``AttentionStep.verify``) runs on (`AttentionConfig.verify_backend`): a causal
+    one, or a draft block's (``hide_last``) over the keys FlashInfer's host plan cut."""
+    # FA3's wherever it can run the pool's verify steps (on an H200, 1.1 to 9 times as fast per layer as FlashInfer's
+    # default prefill kernel at spans 2 to 8), FlashInfer's elsewhere
     AUTO = "auto"
     # FlashAttention-3's paged kernel (`FA3PagedWrapper`): Hopper and the ``flash_attn_3`` wheel, refused at load
     # where it can't run
     FA3 = "fa3"
-    # FlashInfer's paged kernels, or its trtllm-gen kernel for fixed blocks
+    # FlashInfer's prefill wrapper, as any other step of more than one query a row
     FLASHINFER = "flashinfer"
 
     @classmethod
@@ -109,12 +109,6 @@ class AttentionConfig:
     # The most queries a row of a verify step holds: its pool's `Array.verify_span`, which the
     # state contract's binding copies here. 1: the attention runs no verify step.
     verify_span: int = 1
-    # Its steps aren't causal: every query of a row sees the same keys, the ones its row holds
-    # once the step's are on it (the state contract's `Bidirectional`, or `DraftBlock` with its
-    # window counted back from the row's end), as a drafter's block reads them. A fixed block
-    # can run on trtllm-gen, one row per query. The state contract sets it only where it changes
-    # the plan: a window, or a verify block.
-    block_queries: bool = False
     # FlashInfer only: the kernel its verify steps (``AttentionStep.verify``) run on.
     verify_backend: VerifyBackend = VerifyBackend.AUTO
     # (rank, distances): each call passes a bias in two factors, ``bias_query`` (rank values per
@@ -136,10 +130,8 @@ class AttentionConfig:
             raise ValueError("sliding_window must be a positive integer or None")
         if type(self.hide_last) is not int or self.hide_last < 0:
             raise ValueError(f"hide_last must be an int >= 0, got {self.hide_last!r}")
-        if self.hide_last and self.sliding_window is not None and self.sliding_window <= self.hide_last:
-            raise ValueError(
-                f"sliding_window ({self.sliding_window}) must be greater than hide_last ({self.hide_last})"
-            )
+        if self.hide_last and self.sliding_window is not None:
+            raise ValueError("hide_last cuts a non-causal step's keys, and a sliding_window attends causally")
         if self.layers is not None:
             self.layers = tuple(self.layers)
             if self.sliding_window is None:
@@ -318,9 +310,8 @@ def derive_kv_groups(name: str, cfg: KVConfig, specs: Mapping[str, NodeResourceS
     if not paged:
         return problems
     window, layers = (windows[0], tuple(sorted(window_of))) if window_of and not problems else (None, ())
-    verify_span = max((getattr(reader.config, "verify_span", 1) for reader in readers.values()), default=1)
     try:
-        cfg.keep_window(window, layers, verify_span=verify_span)
+        cfg.keep_window(window, layers)
     except ValueError as e:
         problems.append(str(e))
         cfg.keep_window(None, ())
@@ -465,15 +456,10 @@ class BlockCausalAttentionSpec(AttentionSpec):
     def __post_init__(self):
         if self.block_size < 1:
             raise ValueError(f"block_size must be positive, got {self.block_size}")
+        if self.config.backend not in (AttnBackend.AUTO, AttnBackend.FLASHINFER):
+            raise ValueError(f"block-causal attention runs on flashinfer, not {self.config.backend!r}")
         if self.config.hide_last:
             raise ValueError("block-causal attention plans its blocks whole, so it takes no hide_last")
-
-    def derive(self, specs: Mapping[str, NodeResourceSpec]) -> list[str]:
-        problems = super().derive(specs)
-        # the backend a deployment's overrides leave it, which its builder runs on FlashInfer or not at all
-        if self.config.backend not in (AttnBackend.AUTO, AttnBackend.FLASHINFER):
-            problems = [*problems, f"block-causal attention runs on flashinfer, not {self.config.backend.value}"]
-        return problems
 
     def split_step_refusals(
         self, node: str, shard: "SeqShardSpec", tp: int, sp: int, specs: Mapping[str, NodeResourceSpec],

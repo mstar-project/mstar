@@ -156,8 +156,6 @@ class PagedKVConfig(KVConfig):
     """Fixed-size pages, appended to as a sequence grows. The default."""
 
     max_seq_len: int
-    # Physical rows past the request context for a verify block and the next one already in flight.
-    verify_scratch: int = 0
     # Pages of ``page_size`` tokens of every layer, or of DEFAULT_PAGE_SIZE tokens where
     # ``page_size`` is None: the pool's bytes, whatever page a window derives (`num_units`)
     max_num_pages: int = 2048
@@ -217,10 +215,7 @@ class PagedKVConfig(KVConfig):
 
     def _check_sizes(self) -> None:
         check_sizes({"max_seq_len": self.max_seq_len, "max_num_pages": self.max_num_pages})
-        check_sizes({"cpu_offload_pages": self.cpu_offload_pages, "lookahead": self.lookahead,
-                     "verify_scratch": self.verify_scratch}, smallest=0)
-        if self.context_limit < 1:
-            raise ValueError("max_seq_len must exceed verify_scratch")
+        check_sizes({"cpu_offload_pages": self.cpu_offload_pages, "lookahead": self.lookahead}, smallest=0)
         if self.page_size is not None:
             check_sizes({"page_size": self.page_size})
 
@@ -542,9 +537,6 @@ class PagedKVConfig(KVConfig):
         """How much cache this deployment gets, how it is cut up, its dtype and whether it is quantized."""
         if dtype is not None:
             self._set_dtype(dtype)
-        if max_seq_len is not None and self.verify_scratch:
-            check_sizes({"max_seq_len": max_seq_len})
-            max_seq_len += self.verify_scratch
         if quant is not None:
             self.quant = KVQuant.from_yaml(quant, self.num_layers, self._unsharded_kv_heads)
         for name, value in (
@@ -840,7 +832,7 @@ class KVReqConfig(ResourceReqConfig):
             if layout.retention is not None and layout.retention.can_release(spec.config.max_seq_len):
                 continue
             for loop, slots in layout.growth:
-                n = (spec.config.context_limit - layout.positions(caps) + slots * caps[loop]) // slots
+                n = (spec.config.max_seq_len - layout.positions(caps) + slots * caps[loop]) // slots
                 room[loop] = min(n, room.get(loop, n))
         pool = spec.config.request_pages
         if self.pages(spec.nodes, caps, spec.config) > pool:
@@ -858,7 +850,7 @@ class KVReqConfig(ResourceReqConfig):
 
     def validate(self, spec: "KVSpec | None" = None) -> None:
         """``ValueError`` (a 400) when a label would hold more positions at the request's caps
-        than its pool's ``context_limit``. A label whose retention can release entries is left out,
+        than its pool's ``max_seq_len``. A label whose retention can release entries is left out,
         since its positions outrun what it keeps.
 
         Also when the labels ``spec.nodes`` open would hold more pages at the caps than the pool
@@ -877,10 +869,10 @@ class KVReqConfig(ResourceReqConfig):
                 )
             positions = layout.positions(self.loop_caps or {})
             releases = layout.retention is not None and layout.retention.can_release(spec.config.max_seq_len)
-            if not releases and positions > spec.config.context_limit:
+            if not releases and positions > spec.config.max_seq_len:
                 raise ValueError(
                     f"this request needs {positions} positions of {label!r}, "
-                    f"past the model's context of {spec.config.context_limit}"
+                    f"past the model's context of {spec.config.max_seq_len}"
                 )
         pages = self.pages(spec.nodes, self.loop_caps or {}, spec.config)
         if pages > spec.config.request_pages:

@@ -26,9 +26,6 @@ import triton
 import triton.language as tl
 
 from mstar.engine.resources.attn.workspace import Workspace
-from mstar.engine.resources.kv.cache import kv_planes
-from mstar.engine.resources.kv.config import KVLayout
-from mstar.engine.resources.kv.resident import gather_rows
 from mstar.platforms import current_platform
 
 logger = logging.getLogger(__name__)
@@ -863,6 +860,23 @@ class FlashInferDecodeWrapper(PagedKernel):
 
 
 @triton.jit
+def _gather_block_rows_kernel(
+    slots_ptr, kv_len_ptr, store_ptr, table_ptr, lens_ptr,
+    STRIDE: tl.constexpr, BLOCK: tl.constexpr, PAGE: tl.constexpr, WIDTH: tl.constexpr,
+):
+    i = tl.program_id(0)
+    n = tl.load(kv_len_ptr + i) + 1
+    tl.store(lens_ptr + i, n.to(tl.int32))
+    row = tl.load(slots_ptr + i) * STRIDE + BLOCK
+    pages = (n + PAGE - 1) // PAGE
+    for start in tl.range(0, pages, 32):
+        cols = start + tl.arange(0, 32)
+        keep = cols < pages
+        values = tl.load(store_ptr + row + cols, mask=keep, other=0)
+        tl.store(table_ptr + i * WIDTH + cols, values.to(tl.int32), mask=keep)
+
+
+@triton.jit
 def _resident_decode_arrays_kernel(
     slots_ptr, kv_len_ptr, store_ptr, indptr_ptr, indices_ptr, last_page_len_ptr, capacity, num_rows,
     STRIDE: tl.constexpr, BLOCK: tl.constexpr, PAGE: tl.constexpr, ROWS_P2: tl.constexpr, APPENDS: tl.constexpr,
@@ -989,14 +1003,9 @@ class FmhaDecodeWrapper:
         """Inside a resident step's capture: this step's rows off the tables,
         into the table and lengths the kernel holds the addresses of. Only the
         columns a row reads; the rest of the table is never looked at."""
-        from mstar.engine.resources.resident import ResidentTable
-
-        table = ResidentTable(stride - block_col)
-        table.col, table.stride = block_col, stride
-        gather_rows(
-            store, slots, kv_len, table,
-            ring=0, page_size=self._page_size, span=1, window=0, block=True,
-            out_table=self._table, out_lens=self._lens,
+        _gather_block_rows_kernel[(self.batch_size,)](
+            slots, kv_len, store, self._table, self._lens,
+            STRIDE=stride, BLOCK=block_col, PAGE=self._page_size, WIDTH=self._table.shape[1], num_warps=1,
         )
 
     @torch.compiler.disable
@@ -1007,7 +1016,10 @@ class FmhaDecodeWrapper:
 
         return trtllm_batch_decode_with_kv_cache(
             query=q.to(self.dtype),
-            kv_cache=tuple(plane.transpose(1, 2) for plane in kv_planes(kv_cache_layer, KVLayout.NHD)),
+            kv_cache=(
+                kv_cache_layer[:, 0].transpose(1, 2),
+                kv_cache_layer[:, 1].transpose(1, 2),
+            ),
             workspace_buffer=self._workspace,
             block_tables=self._table,
             seq_lens=self._lens,
@@ -1042,36 +1054,6 @@ class FmhaDecodeWrapper:
             )
             return False
         return True
-
-
-class FmhaBlockWrapper(FmhaDecodeWrapper):
-    """trtllm-gen's decode kernel over a block whose queries all see the same keys, each query a row of its own (the
-    kernel's multi-query form masks causally). Picked on Blackwell for captures of uniform blocks (`_block_wrapper`)."""
-
-    def __init__(
-        self, workspace_buffer: Workspace, num_qo_heads: int, num_kv_heads: int, head_dim: int, page_size: int,
-        batch_size: int, max_seq_len: int, device: torch.device, span: int, window: int = 0,
-        sm_scale: float | None = None,
-    ):
-        # a windowed query's keys start in its window's first page, so its row spans the window and a page more
-        reach = min(max_seq_len, window + page_size - 1) if window else max_seq_len
-        super().__init__(workspace_buffer, num_qo_heads, num_kv_heads, head_dim, page_size, batch_size * span, reach,
-                         device, sm_scale)
-        self.span = span
-        self._window = window
-        self._window_left = window - 1
-
-    def plan(self, *args, window_left: int = -1, **kwargs):
-        if window_left != self._window_left:
-            raise ValueError(f"FmhaBlockWrapper: planned with window_left {window_left}, built for "
-                             f"{self._window_left}")
-        super().plan(*args, window_left=window_left, **kwargs)
-
-    def gather_block(self, store: torch.Tensor, slots: torch.Tensor, kv_len: torch.Tensor, group) -> None:
-        """Inside a resident step's capture: each query's row off ``group``'s table (`kv.resident.GroupTable`), and
-        its key count."""
-        gather_rows(store, slots, kv_len, group.table, group.ring, self._page_size, self.span, self._window, True,
-                    self._table, self._lens)
 
 
 def fmha_decode_applies(device: torch.device) -> bool:

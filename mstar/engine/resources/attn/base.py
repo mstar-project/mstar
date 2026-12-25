@@ -515,7 +515,6 @@ class AttentionManager(AttentionResource):
                 hide_last=spec.config.hide_last,
                 verify_span=spec.config.verify_span,
                 verify_backend=spec.config.verify_backend,
-                block_queries=spec.config.block_queries,
                 **flashinfer_kwargs(
                     kv_config, flashinfer_backend, spec.config.decode_tensor_cores,
                 ),
