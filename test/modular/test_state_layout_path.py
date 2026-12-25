@@ -88,10 +88,10 @@ def test_a_declared_layout_gives_the_keys_and_rows_of_a_hand_written_one(keyed, 
 def test_a_data_worker_builds_the_declarations_once():
     model = _Declaring()
     worker = _worker(model, _deployment())
+    _run(worker)
     with patch.object(model, "declare_state", wraps=model.declare_state) as declare_state:
         _run(worker)
-        _run(worker)
-    declare_state.assert_called_once()
+    declare_state.assert_not_called()
 
 
 def test_a_prompt_with_no_keyed_spans_keys_no_page():

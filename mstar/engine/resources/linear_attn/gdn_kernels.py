@@ -53,7 +53,7 @@ class GDNPrefillPlan:
     # State checkpoints for the prefix cache (0: none). The kernel saves every
     # row's state each `every` tokens into `checkpoints`, row i's from
     # `checkpoint_cu[i]`, and `snapshot_index` (checkpoint, token, slot) picks
-    # the ones the step keeps for the pool's snapshot slots.
+    # the ones the step keeps, in slots the pool lends.
     every: int = 0
     checkpoints: torch.Tensor | None = None
     checkpoint_cu: torch.Tensor | None = None
@@ -182,6 +182,8 @@ class GDNKernels(ABC):
     # prefix snapshots are copied from. Without them the pool's prefix cache
     # stays shut (`snapshot_refusal`).
     writes_snapshots: bool = False
+    # the tokens between two checkpoints are a multiple of the prefill kernels' chunk
+    chunk: int = 64
 
     def without_qk_l2norm(self) -> GDNKernels:
         """These kernels for a caller that normalises q and k itself, as a

@@ -29,7 +29,6 @@ _PAGED_SIZES = [
 ]
 _POOL_SIZES = [
     *(("max_slots", bad, 1) for bad in (256.0, 0, -1, True, "8")),
-    *(("prefix_slots", bad, 0) for bad in (128.0, -1, True, "8")),
 ]
 
 
@@ -103,10 +102,6 @@ def test_a_yaml_pool_size_out_of_range_is_refused(field, bad, smallest):
     spec = RecurrentStateSpec(resource_key="pool", nodes={"llm"}, config=_pool())
     with pytest.raises(ValueError, match=f"{field} must be an integer >= {smallest}; got {bad!r}"):
         spec.apply_yaml_overrides(**{field: bad})
-
-
-def test_a_pool_that_keeps_no_snapshots_stays_legal():
-    assert _pool(prefix_slots=0).prefix_slots == 0, "0 turns the prefix snapshots off"
 
 
 def test_a_block_with_an_empty_axis_is_refused():

@@ -13,8 +13,6 @@ max_seq_len: 65536
 resources:
   thinker_kv:
     context_parallel: true
-    # rank 0 decides each prefix hit for the 8 ranks; without it the cache is off
-    prefix_cache_tp: true
   thinker_shard:
     # on 8 H100s all-gather prefilled faster than the copied path from 16K tokens and
     # slower at 4K to 8K. A captured prefill splits on its bucket's size, not its prompt's.

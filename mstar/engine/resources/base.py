@@ -23,8 +23,9 @@ if TYPE_CHECKING:
         PiecewiseAcceleratorGraphConfig,
         PiecewiseConfigType,
     )
-    from mstar.engine.resources.attn.workspace import WorkspacePool
+    from mstar.engine.resources.attn.workspace import Workspace
     from mstar.engine.resources.context_parallel import ContextParallel
+    from mstar.engine.resources.kv.config import PagedKVConfig
     from mstar.engine.resources.kv.transfer import TransferEngineInfo
     from mstar.model.submodule_base import NodeInputs
 
@@ -184,11 +185,13 @@ class CachedLease:
 @dataclass(slots=True)
 class CachedSnapshot(CachedLease):
     """Rank 0's lease of the recurrent state under a stream's cached prefix, which a TP follower takes as given:
-    the snapshot ``slot`` (None where none fits), the ``tokens`` it restores and the KV cache's ``hit`` it was cut
-    from."""
-    slot: int | None
+    the KV ``pages`` that hold it (None where none fits), the ``tokens`` it restores, the KV cache's ``hit`` it was
+    cut from, and what the lease costs the request (``charged`` and ``lent``, as in `StateHold`)."""
+    pages: list[int] | None
     tokens: int
     hit: int
+    charged: int = 0
+    lent: bool = False
 
 
 class Residency(IntEnum):
@@ -205,21 +208,21 @@ class Rebuild(NamedTuple):
     sampled: Sequence[int]
 
 
-# What a step may queue for the host. The device has one device-to-host copy engine, which runs copies in the order
-# they were queued whatever their stream or priority, and the copies queue behind the step's own output copy. This
-# bounds how long a step's copies to the host hold the copy engine before the next step's output copy can run (about
-# 1 ms on an H100).
-_WRITE_BYTES_PER_STEP = 32 << 20
+# What may be queued for the host at once. The device has one device-to-host copy engine, which runs one copy at a
+# time, whatever their streams' priorities. This bounds how long a step's output copy waits behind the others (about
+# 1 ms on an H100). A saved recurrent state goes whole, even one that is larger.
+_WRITE_BYTES = 32 << 20
 
 
 class StepAllowance:
     """What a step may still queue for the host once its outputs are sent, shared by every copy to the host on the
     device: the worker's host copies for rebuilds first, then each pool's cached pages. The engine refills it once
     the pools have taken theirs, and the worker refills it for its host copies on a pass of its loop that runs no
-    step, once its last copy has landed."""
+    step, once its last copy has landed. While the worker waits for the device, cached pages go on in pieces of the
+    same size (`Resource.start_host_copy`)."""
 
-    def __init__(self, nbytes: int = _WRITE_BYTES_PER_STEP) -> None:
-        self._per_step = nbytes
+    def __init__(self, nbytes: int = _WRITE_BYTES) -> None:
+        self.per_step = nbytes
         self.left = nbytes
 
     def spend(self, nbytes: int) -> int:
@@ -229,7 +232,7 @@ class StepAllowance:
         return taken
 
     def refill(self) -> None:
-        self.left = self._per_step
+        self.left = self.per_step
 
 
 class KeyedWalks(NamedTuple):
@@ -252,6 +255,12 @@ class MoveKind(IntEnum):
     ALLOT = 8
     WAIT = 9
     FORGET = 10
+    # copies of cached pages between the device and the host, which rank 0 orders with the evictions on both
+    # (`KVManager.order_host_copies`)
+    TAKE = 11
+    FILE = 12
+    FETCH = 13
+    ARRIVE = 14
 
 
 class Resource(ResidentHooks, ABC):
@@ -296,6 +305,15 @@ class Resource(ResidentHooks, ABC):
         """Device memory this resource keeps free for tensors it holds none of at load, which the capture plan
         leaves out of what it gives graphs."""
         return 0
+
+    @property
+    def sequence_bytes(self) -> int:
+        """Device memory one more full-length sequence takes here, for a resource sized at boot. 0 for any other."""
+        return 0
+
+    def grow(self, sequences: float) -> None:
+        """Make room for ``sequences`` more full-length sequences. Called once, before any graph is captured and
+        while no request holds state."""
 
     # this resource's key among the engine's resources, set by `build_resource`
     resource_key: str | None = None
@@ -420,9 +438,15 @@ class Resource(ResidentHooks, ABC):
         return False
 
     def after_output_copy(self, step: ResourceStep) -> None:
-        """Called on the worker's main thread once ``step`` has finished on the device and its outputs are
-        sent. A copy to the host queued here runs behind that step's own output copy."""
+        """Called on the worker's main thread once ``step`` has finished on the device and its outputs, if any
+        leave, are sent. A copy to the host queued here runs behind that step's own output copy."""
         return
+
+    def start_host_copy(self) -> torch.Event | None:
+        """Called on the worker's main thread while it waits for the device or has no step to run. Start the next
+        piece of the copies to the host that wait, unless one is still running, and return the event the running
+        piece lands at. None when none waits, or when a piece would wait for more than itself."""
+        return None
 
     def complete_cached_walk(self, rid: str, node_name: str, graph_walk: str) -> None:
         """Called for a walk the cache served whole, since that walk never admits or commits."""
@@ -673,8 +697,11 @@ class Resource(ResidentHooks, ABC):
         ``supports_preplan``; this flag extends that to a runner that has no
         pre-plan path but still replays such a resource — notably the piecewise
         runner — and makes ``_exec_per_request`` fence before it reuses a slot,
-        since its sub-steps all run inside one step. Off by default; a resource
-        opts in only if it has this hazard.
+        since its sub-steps all run inside one step. A forward that calls a region
+        several times in one step has it planned on the same slot each time, with
+        no fence: there the resource waits for its last copy itself, as the
+        FlashInfer wrappers do. Off by default; a resource opts in only if it has
+        this hazard.
         """
         return False
 
@@ -690,6 +717,13 @@ class Resource(ResidentHooks, ABC):
 
     @property
     def supports_eviction(self):
+        return False
+
+    @property
+    def frees_at_commit(self) -> bool:
+        """Whether a commit frees pages, or indexes pages the worker's own moves can evict, in a pool whose ranks have
+        to free theirs in the same order. The worker then waits for a step's commit before it moves any page itself,
+        as it does for a removed request."""
         return False
 
     # Whether `drop` discards every piece of a request's state here that a rebuild from its token ids
@@ -782,9 +816,8 @@ class Resource(ResidentHooks, ABC):
         what a captured graph reads keeps its address. Called once, by the engine."""
         # A no-op is safe for a resource that never reallocates what a graph reads once it
         # is allocated (at build, in `build_accelerator_graph_buffers`, or at a bucket's first
-        # plan during sizing). The one kind a plan grows is a FlashInfer workspace:
-        # `AttentionResource` seals the pools they come from, and the dense backend's own,
-        # outside a pool, is never captured.
+        # plan during sizing). The one kind a plan grows is a FlashInfer workspace, which
+        # `AttentionResource` and the DSA resource seal.
         return
 
     def post_warmup_validate(self):
@@ -815,10 +848,18 @@ class AttentionResource(Resource):
 
     _default_label: str = "main"
     _default_layer_idx: int | None = None
-    # FlashInfer's float workspaces, on a resource that plans FlashInfer. Kept here so the
-    # seal is too: a workspace grows at a plan that overflows it, which past capture would
-    # free memory a graph reads.
-    _workspaces: WorkspacePool | None = None
+    # FlashInfer's float workspace, on a resource that plans FlashInfer. `seal_capture_buffers`
+    # below seals it for every subclass.
+    _workspace: Workspace | None = None
+    # config of the paged pool it attends over, where there is one
+    _kv_config: "PagedKVConfig | None" = None
+
+    @property
+    def sequence_bytes(self) -> int:
+        if self._workspace is None or self._kv_config is None or not self._kv_config.grows_at_boot:
+            return 0
+        # a row can name every page of the pool, an int32 each
+        return 4 * self._workspace.page_list_rows * self._kv_config.sequence_units
 
     @property
     def default_label(self) -> str:
@@ -837,8 +878,8 @@ class AttentionResource(Resource):
         self._default_layer_idx = None
 
     def seal_capture_buffers(self) -> None:
-        if self._workspaces is not None:
-            self._workspaces.seal()
+        if self._workspace is not None:
+            self._workspace.seal()
 
 
 class PublishedInfo(ABC):

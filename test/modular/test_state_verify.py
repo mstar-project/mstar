@@ -1397,7 +1397,7 @@ def test_holes_move_flashinfer_mla_by_at_most_one_bf16_ulp():
     moves about half the outputs by one bf16 ulp of their row's largest value, as a second
     request in the batch (another split) does too."""
     from mstar.engine.resources.attn.flashinfer_mla import FlashInferMLAWrapper
-    from mstar.engine.resources.attn.workspace import WorkspacePool
+    from mstar.engine.resources.attn.workspace import Workspace
 
     torch.manual_seed(0)
     dev = torch.device("cuda", 0)
@@ -1417,10 +1417,8 @@ def test_holes_move_flashinfer_mla_by_at_most_one_bf16_ulp():
         pages = -(-n // page)
         cache = torch.zeros(pages, page, latent + rope, device=dev, dtype=torch.bfloat16)
         cache.view(-1, latent + rope)[:n] = torch.cat([ckv, kpe], -1)[rows]
-        # main's wrappers take a pool's Workspace (#1142), not a raw buffer
-        workspace = WorkspacePool(torch.device(dev), size_mb=128).get("main")
         wrapper = FlashInferMLAWrapper(
-            workspace, num_qo_heads=heads, kv_lora_rank=latent, qk_rope_head_dim=rope,
+            Workspace.for_device(dev, "test"), num_qo_heads=heads, kv_lora_rank=latent, qk_rope_head_dim=rope,
             page_size=page, sm_scale=192 ** -0.5, device=dev)
         assert not wrapper.fallback
         wrapper.plan(

@@ -34,9 +34,13 @@ class PrefixIndex:
         self._leaves: list[tuple[int, int]] = []
         self._clock = 0
         self._evictable: set[int] = set()
+        # The other pages of a recurrent state's entry, by the page that stands for it. The index is their one
+        # owner, so they are held, and leave, with that page.
+        self._rest: dict[int, list[int]] = {}
+        self._num_rest = 0
         # Pages ever inserted, and pages ever taken out of the evictable set by a request that holds
         # them: both can lower what a request waiting for room needs, and a waiting request is measured
-        # against them.
+        # against them. ``taken`` counts evicted recurrent states too, whose pages such a request stops asking for.
         self.filed = 0
         self.taken = 0
 
@@ -54,8 +58,14 @@ class PrefixIndex:
             for page in pages:
                 self._stamp[page] = self._clock
 
-    def insert(self, key: bytes, page: int, parent: int | None = None) -> bool:
-        """Name ``page`` by ``key`` under ``parent``; the first writer wins. When the arena reports to this
+    def put_first(self, page: int) -> None:
+        """Make the leaf ``page`` the first to evict."""
+        self._stamp[page] = 0
+        heapq.heappush(self._leaves, (0, page))
+
+    def insert(self, key: bytes, page: int, parent: int | None = None, rest: list[int] | None = None) -> bool:
+        """Name ``page`` by ``key`` under ``parent``; the first writer wins. ``rest`` are the entry's other pages, whose
+        one owner the index becomes in the caller's place. When the arena reports to this
         index and the index alone holds ``parent``, ``page`` is filed with no parent. Filed under ``parent``,
         a held ``page`` would keep `evict` from freeing ``parent``, which the pool counts as evictable."""
         assert parent is None or self._key[parent] is not None, (
@@ -79,7 +89,10 @@ class PrefixIndex:
         self._children[page] = 0
         self._held_below[page] = 0
         self._stamp[page] = self._clock
-        self._arena.seal([page])
+        if rest is not None:
+            self._rest[page] = rest
+            self._num_rest += len(rest)
+        self._arena.seal([page, *(rest or ())])
         self._arena.retain([page])
         if self._arena.index is self and self._arena.owners(page) > 2:
             # `PageArena.retain` calls `set_shared` only when a page goes from one owner to two, so a page
@@ -89,6 +102,16 @@ class PrefixIndex:
             self._children[parent] += 1
         heapq.heappush(self._leaves, (self._clock, page))
         return True
+
+    def rename(self, key: bytes, to: bytes, parent: int) -> None:
+        """Name the entry ``key`` by ``to``, under ``parent``. It keeps its place in the eviction order. No request
+        holds the entry, so ``parent`` can be a page the index alone holds."""
+        self.filed += 1
+        page = self._by_key.pop(key)
+        self._by_key[to] = page
+        self._key[page] = to
+        self._parent[page] = parent
+        self._children[parent] += 1
 
     def insert_run(self, keys: Sequence[bytes], pages: Sequence[int], parent: int | None) -> int:
         """Name ``pages`` by ``keys``, each under the one before and the first
@@ -123,6 +146,10 @@ class PrefixIndex:
     def key_of(self, page: int) -> bytes | None:
         return self._key[page]
 
+    def children(self, page: int) -> int:
+        """How many entries are filed under ``page``."""
+        return self._children[page]
+
     def parent_key(self, page: int) -> bytes | None:
         parent = self._parent[page]
         return None if parent is None else self._key[parent]
@@ -141,12 +168,15 @@ class PrefixIndex:
         if self._key[page] is None or self._held_below[page]:
             # nothing changes for a page that isn't indexed or is pinned from below
             return
+        rest = self._rest.get(page, ())
         if shared:
             self.taken += 1
             self._evictable.discard(page)
+            self._evictable.difference_update(rest)
             self._pin_above(page)
         else:
             self._evictable.add(page)
+            self._evictable.update(rest)
             self._unpin_above(page)
 
     def _pin_above(self, page: int) -> None:
@@ -197,19 +227,27 @@ class PrefixIndex:
         index = copy.copy(self)
         for name in ("_by_key", "_key", "_parent", "_children", "_stamp", "_leaves", "_evictable"):
             setattr(index, name, copy.copy(getattr(self, name)))
-        index._arena = _Owners(self._arena.owners_of(range(len(self._key))))
-        freed = len(index.evict(len(self._evictable)))
+        index._rest = dict(self._rest)
+        held = self._arena.owners_of(range(len(self._key)))
+        owners = index._arena = _Owners(held)
+        index.evict(len(self._evictable))
+        freed = sum(held[page] > 0 and owners.num_owners[page] == 0 for page in self._evictable)
         assert freed == len(self._evictable), (
             f"eviction reaches {freed} of the {len(self._evictable)} pages the evictable set counts"
         )
 
     def pages(self) -> list[int]:
         """Every page the index is holding a reference to."""
-        return list(self._by_key.values())
+        return [*self._by_key.values(), *(page for rest in self._rest.values() for page in rest)]
+
+    def entry(self, key: bytes) -> list[int] | None:
+        """Every page of the entry under ``key``."""
+        page = self._by_key.get(key)
+        return None if page is None else [page, *self._rest.get(page, ())]
 
     def num_pages(self) -> int:
         """How many pages the index holds a reference to (``len(pages())``)."""
-        return len(self._by_key)
+        return len(self._by_key) + self._num_rest
 
     def evict(self, n: int, spare: Callable[[bytes], bool] | None = None) -> list[bytes]:
         """Drop the oldest leaves the index alone holds, until ``n`` are free. When ``spare`` accepts a leaf's
@@ -222,14 +260,18 @@ class PrefixIndex:
         dropped = []
         passed_over = []
         spared: list[tuple[int, int]] = []
-        while len(dropped) < n:
+        freed = 0
+        while freed < n:
             entry = self._pop_leaf()
             last = entry is None and bool(spared)
             if last:
                 entry = heapq.heappop(spared)
             if entry is None:
                 break
-            stamp, page = entry
+            _, page = entry
+            if self._key[page] is None:
+                # a second heap entry (`put_first`) of a spared leaf, dropped under the first
+                continue
             if self._arena.owners(page) > 1:
                 passed_over.append(entry)
                 continue
@@ -237,6 +279,7 @@ class PrefixIndex:
                 heapq.heappush(spared, entry)
                 continue
             dropped.append(self._key[page])
+            freed += 1 + len(self._rest.get(page, ()))
             self._remove(page)
         for entry in passed_over + spared:
             heapq.heappush(self._leaves, entry)
@@ -268,7 +311,11 @@ class PrefixIndex:
         self._key[page] = None
         parent = self._parent[page]
         self._parent[page] = None
-        self._arena.release([page])
+        self.taken += page in self._rest
+        rest = self._rest.pop(page, [])
+        self._num_rest -= len(rest)
+        self._evictable.difference_update(rest)
+        self._arena.release([page, *rest])
         if parent is not None:
             self._children[parent] -= 1
             if self._children[parent] == 0 and self._key[parent] is not None:

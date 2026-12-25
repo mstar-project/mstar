@@ -39,7 +39,12 @@ from mstar.engine.resources.recurrent.config import (
     RecurrentStateSpec,
     RecurrentStep,
 )
-from mstar.engine.resources.recurrent.pool import RecurrentAddressing, RecurrentStatePool, SnapshotTarget
+from mstar.engine.resources.recurrent.pool import (
+    DecodeSnapshot,
+    RecurrentAddressing,
+    RecurrentStatePool,
+    SnapshotTarget,
+)
 from mstar.engine.resources.runner import StepRunner
 from mstar.engine.resources.spec import CombinedSplit, NodeResourceSpec
 from mstar.engine.resources.step import Segment, StepContext
@@ -51,18 +56,52 @@ from mstar.testing_utils.resource import StubResource
 from mstar.validation.resources import _unskippable_resources
 
 NODE, WALK, PAGE = "llm", "prefill", 4
+# the KV pages a state of `_config`'s pool fills
+PAGES_EACH = 2
 
 
-class _StubChains:
-    """Keys each request's whole pages of ids, as the KV cache's chains do."""
+@pytest.fixture(autouse=True)
+def _no_transfer(monkeypatch):
+    monkeypatch.setattr(manager_mod, "KVTransferManager", _StubTransfer)
 
-    def __init__(self):
-        self.config = PagedKVConfig(num_layers=1, num_kv_heads=1, head_dim=8, max_seq_len=4 * PAGE, page_size=PAGE)
+
+class _StubTransfer:
+    def __init__(self, *args, **kwargs):
+        pass
+
+
+def _group(world_size: int) -> JointGroups | None:
+    tp = CommGroup(my_global_rank=0, my_group_rank=0, group_members=list(range(world_size)))
+    return JointGroups(tp_group=tp, sp_group=CommGroup.trivial(), instance=tp) if world_size > 1 else None
+
+
+class _Chains(KVManager):
+    """A KV cache that holds every whole page of each prompt given to `add`, and has room for ``states`` saved
+    states beside them."""
+
+    NUM_KEYED = 64
+
+    def __init__(self, states: int, world_size: int = 1):
+        super().__init__(
+            cfg=PagedKVConfig(
+                num_layers=1, num_kv_heads=1, head_dim=8, max_seq_len=4 * PAGE, page_size=PAGE, num_qo_heads=2,
+                max_num_pages=1 + self.NUM_KEYED + states * PAGES_EACH,
+            ),
+            name="kv", joint_comm_group=_group(world_size), transfer_engine_info=None, device=torch.device("cpu"),
+            dtype=torch.float32,
+        )
+        self.enable_prefix_cache(b"root")
+        self.own = self._arena.acquire(self.NUM_KEYED)
         self.keys: dict[str, list[bytes]] = {}
 
     def add(self, rid: str, tokens: list[int]) -> None:
         whole = len(tokens) // PAGE * PAGE
         self.keys[rid] = chain([tokens[at:at + PAGE] for at in range(0, whole, PAGE)])
+        parent = None
+        for key in self.keys[rid]:
+            if self._index.page_for(key) is None:
+                self._index.insert(key, self.own.pop(), parent)
+            parent = self._index.page_for(key)
 
     def keyed_label(self, rid, node_name, graph_walk):
         return "main" if rid in self.keys else None
@@ -77,37 +116,50 @@ class _StubChains:
     def keyed_walks(self, label):
         return frozenset({WALK})
 
-    def bind_snapshots(self, pool):
-        del pool
+
+def _config(**overrides) -> RecurrentStateConfig:
+    """A state of two of `_Chains`'s pages."""
+    return RecurrentStateConfig(**{
+        "num_layers": 2, "blocks": {"state": RecurrentBlockConfig(shape=(40,), dtype=torch.float32)},
+        "max_slots": 4, "kv_cache": "kv", **overrides,
+    })
 
 
 def _build(
-    config: RecurrentStateConfig, world_size: int = 1, prefix_cache: bool = True, prefix_cache_tp: bool = True,
+    config: RecurrentStateConfig, world_size: int = 1, kv_prefix_cache: bool = True, prefix_cache_tp: bool = True,
 ) -> RecurrentStatePool:
-    """The pool as the engine builds it, over a KV cache whose `prefix_cache` is ``prefix_cache``."""
-    kv = _specs(0)["kv"]
-    kv.config.prefix_cache = prefix_cache
+    """The pool as the engine builds it, over a KV cache whose `prefix_cache` is ``kv_prefix_cache``."""
+    kv = _specs(False)["kv"]
+    kv.config.prefix_cache = kv_prefix_cache
     kv.config.prefix_cache_tp = prefix_cache_tp
-    tp = CommGroup(my_global_rank=0, my_group_rank=0, group_members=list(range(world_size)))
-    group = JointGroups(tp_group=tp, sp_group=CommGroup.trivial(), instance=tp) if world_size > 1 else None
     spec = RecurrentStateSpec(resource_key="state", nodes=set(kv.nodes), config=config)
     return RecurrentStatePool.build(spec, EngineResourceInfo(
-        device=torch.device("cpu"), joint_comm_group=group, dependencies={"kv": kv},
+        device=torch.device("cpu"), joint_comm_group=_group(world_size), dependencies={"kv": kv},
         # as the engine decides it for a node with the pool and its cache
         prefix_caches=opening_prefix_caches([spec, kv], dict.fromkeys(kv.nodes, world_size), checkpoint_named=True),
     ))
 
 
-def _pool(
-    prefix_slots: int = 2, world_size: int = 1, prefix_cache: bool = True, prefix_cache_tp: bool = True,
-) -> RecurrentStatePool:
-    config = RecurrentStateConfig(
-        num_layers=2, blocks={"state": RecurrentBlockConfig(shape=(3,), dtype=torch.float32)},
-        max_slots=4, prefix_slots=prefix_slots, kv_cache="kv",
-    )
-    pool = _build(config, world_size, prefix_cache, prefix_cache_tp)
-    pool.bind_kv(_StubChains())
+def _pool(states: int = 2, world_size: int = 1, **kv) -> RecurrentStatePool:
+    pool = _build(_config(), world_size, **kv)
+    pool.bind_dependencies({"kv": _Chains(states, world_size)})
     return pool
+
+
+def _free(pool: RecurrentStatePool) -> int:
+    """How many more states fit without evicting one."""
+    return pool._kv._arena.num_free // PAGES_EACH
+
+
+def _filed(pool: RecurrentStatePool) -> dict[bytes, list[int]]:
+    """The pages of every filed state, by the KV page key each is filed at, oldest first."""
+    suffix, index = pool._states._suffix, pool._kv._index
+    return {key.removesuffix(suffix): index.entry(key) for key in index._by_key if key.endswith(suffix)}
+
+
+def _next(pool: RecurrentStatePool) -> list[int]:
+    """The pages the next state saved takes, in order of page id."""
+    return sorted(pool._states.reserve(b"next"))
 
 
 def _ctx(rid: str, after: int = 0) -> StepContext:
@@ -122,13 +174,15 @@ def _step(rid: str, span: int) -> RecurrentStep:
     return RecurrentStep(segments=(Segment(rid, "main", span),))
 
 
-def _snapshot(pool: RecurrentStatePool, rid: str, tokens: list[int], at: int, value: float) -> int:
-    """File a snapshot of ``value`` under the chain key of ``tokens`` at boundary ``at``."""
+def _snapshot(pool: RecurrentStatePool, rid: str, tokens: list[int], at: int, value: float) -> list[int]:
+    """File a state of ``value`` under the chain key of ``tokens`` at boundary ``at``."""
     pool._kv.add(rid, tokens)
-    snap = pool._reserve_snapshot()
-    pool._blocks["state"][:, snap].fill_(value)
-    assert pool._index(snap, pool._kv.chain_key(rid, "main", at // PAGE))
-    return snap
+    key = pool._kv.chain_key(rid, "main", at // PAGE)
+    name = pool._states.unfiled(key)
+    pages = pool._states.reserve(name)
+    pool._states.save(name, pages, [torch.full((2, 40), value)])
+    assert pool._states.file(name, pages, key)
+    return pages
 
 
 def _probe(pool: RecurrentStatePool, rid: str, tokens: list[int], hit: int) -> CachedPrefix:
@@ -160,7 +214,7 @@ def test_a_later_prompt_restores_the_snapshot_at_its_kv_hit():
     assert pool._slots["b"]["main"].has_state
     assert bool((_state(pool, "b") == 2.0).all()), "the restore copied another state"
     pool.commit(step, ctx)
-    assert not pool._snap_refs, "a restored snapshot is still held, so it can never be evicted"
+    assert not pool._states.held, "a restored state is still held, so it can never be evicted"
 
 
 def test_a_stream_that_holds_state_restores_nothing():
@@ -192,31 +246,29 @@ def test_a_declined_hit_gives_its_snapshot_back_and_restores_nothing():
 
     pool.apply_cached_prefix("b", NODE, WALK, None, CachedPrefix("main", 0, 0))
 
-    assert not pool._snap_refs, "the declined snapshot is still held"
+    assert not pool._states.held, "the declined state is still held"
     step, ctx = _step("b", 4), _ctx("b")
     assert pool.admit(step, ctx).ok
     assert not pool._restores, "a row running from token 0 restored a snapshot"
 
 
-def test_a_full_set_evicts_the_oldest_snapshot_nothing_holds():
-    pool = _pool(prefix_slots=2)
+def test_a_full_pool_evicts_the_oldest_state_nothing_holds():
+    pool = _pool(states=2)
     held = _snapshot(pool, "a", A, 8, 1.0)
-    _snapshot(pool, "c", [5] * 20, 8, 2.0)
-    # b leases a@8, the oldest, so the next save takes c@8
+    older = _snapshot(pool, "c", [5] * 20, 8, 2.0)
+    # b leases a@8, the oldest, so the next save takes c@8's pages
     assert _probe(pool, "b", A[:12], hit=8).tokens == 8
-    assert pool._reserve_snapshot() != held
-    assert pool._snap_meta[held][0] in pool._snap_by_key
-    assert len(pool._snap_by_key) == 1
-
+    assert _next(pool) == sorted(older)
+    assert list(_filed(pool).values()) == [held], "a state that lost its pages is still found"
 
 
 @pytest.mark.parametrize("closed", [
-    {"world_size": 2, "prefix_cache_tp": False}, {"prefix_cache": False}, {"prefix_slots": 0},
+    {"world_size": 2, "prefix_cache_tp": False}, {"kv_prefix_cache": False},
 ])
-def test_snapshots_stay_off_and_unallocated_where_the_cache_cant_open(closed):
+def test_states_stay_off_and_unallocated_where_the_cache_cant_open(closed):
     pool = _pool(**closed)
-    assert pool._kv is None, "a pool that can't restore keys snapshots"
-    assert pool.block("state", 0).shape[0] == pool.config.max_slots, "allocated snapshot slots nothing can use"
+    assert pool._kv is None, "a pool that can't restore saves states"
+    assert pool.block("state", 0).shape[0] == pool.config.max_slots, "allocated staging slots nothing can use"
     assert _pool()._kv is not None
 
 
@@ -227,12 +279,10 @@ def test_snapshots_open_above_one_rank_where_rank_0_decides_the_hits():
 
 
 @pytest.mark.parametrize("placed", [False, True], ids=["unplaced", "placed"])
-def test_a_pool_keeps_its_snapshots_beside_a_kv_pool_placed_over_its_ranks(placed, monkeypatch):
+def test_a_pool_keeps_its_snapshots_beside_a_kv_pool_placed_over_its_ranks(placed):
     """Placing the KV cache's positions over the ranks doesn't split a step, and here, over TP ranks alone, none
     splits. Only a node whose steps split refuses snapshots, at startup (`LinearAttnSpec.split_step_refusals`), so
     the pool keys its snapshots by a placed cache as by any other."""
-    monkeypatch.setattr(manager_mod, "KVTransferManager", _StubTransfer)
-    tp = CommGroup(my_global_rank=0, my_group_rank=0, group_members=[0, 1])
     cfg = PagedKVConfig(
         num_layers=1, num_kv_heads=1, head_dim=8, max_seq_len=4 * PAGE, num_qo_heads=2, max_num_pages=8,
         page_size=PAGE, prefix_cache_tp=True, context_parallel=placed,
@@ -240,41 +290,31 @@ def test_a_pool_keeps_its_snapshots_beside_a_kv_pool_placed_over_its_ranks(place
     # what `KVManager.build` does first: TP placement shards heads over the TP ranks
     cfg.shard(2)
     kv = KVManager(
-        cfg=cfg, name="kv", joint_comm_group=JointGroups(tp_group=tp, sp_group=CommGroup.trivial(), instance=tp),
+        cfg=cfg, name="kv", joint_comm_group=_group(2),
         transfer_engine_info=None, device=torch.device("cpu"), dtype=torch.float32,
     )
     assert (kv.placement is not None) == placed
-    pool = _build(RecurrentStateConfig(
-        num_layers=2, blocks={"state": RecurrentBlockConfig(shape=(3,), dtype=torch.float32)},
-        max_slots=4, prefix_slots=2, kv_cache="kv",
-    ), world_size=2)
+    pool = _build(_config(), world_size=2)
     pool.bind_kv(kv)
-    assert pool._kv is kv and kv._snapshots == [pool], "the pool keys no snapshots by a placed cache"
+    assert pool._kv is kv and kv._states == {"state": pool._states}, "the pool saves no states in a placed cache"
 
 
-def test_a_pool_keeps_snapshot_slots_only_for_a_cache_the_engine_opens():
-    # its own cache would open, but the engine shuts it, as for a node whose other pool keeps no snapshots
-    kv = _specs(0)["kv"]
+def test_a_pool_has_slots_to_lend_only_for_a_cache_the_engine_opens():
+    # its own cache would open, but the engine shuts it, as for a node whose other pool saves no states
+    kv = _specs(False)["kv"]
     pool = RecurrentStatePool.build(
-        RecurrentStateSpec(resource_key="state", nodes=set(kv.nodes), config=RecurrentStateConfig(
-            num_layers=1, blocks={"state": RecurrentBlockConfig(shape=(3,), dtype=torch.float32)},
-            max_slots=4, prefix_slots=2, kv_cache="kv",
-        )),
+        RecurrentStateSpec(resource_key="state", nodes=set(kv.nodes), config=_config()),
         EngineResourceInfo(device=torch.device("cpu"), dependencies={"kv": kv}, prefix_caches=frozenset({"kv"})),
     )
     assert pool.block("state", 0).shape[0] == pool.config.max_slots, (
-        "allocated snapshot slots for a pool the engine keeps shut"
+        "allocated spare slots for a pool the engine keeps shut"
     )
 
 
-@pytest.mark.parametrize("override, refusal", [
-    ({"prefix_slots": -1}, "prefix_slots must be an integer >= 0; got -1"),
+def test_a_slot_override_that_cannot_work_is_refused():
     # the sink takes one slot, so no request would ever be admitted
-    ({"max_slots": 1}, "max_slots=1"),
-])
-def test_a_slot_override_that_cannot_work_is_refused(override, refusal):
-    with pytest.raises(ValueError, match=refusal):
-        _specs(0)["state"].apply_yaml_overrides(**override)
+    with pytest.raises(ValueError, match="max_slots=1"):
+        _specs(False)["state"].apply_yaml_overrides(max_slots=1)
 
 
 def test_a_pool_too_small_for_one_requests_labels_is_refused():
@@ -294,7 +334,7 @@ def test_removal_gives_back_the_lease_or_the_restore_its_plan_never_ran(admitted
     if admitted:
         assert pool.admit(_step("b", 4), _ctx("b")).ok
     pool.remove_request("b")
-    held = pool._leases or pool._restores or pool._admit_restores or pool._snap_refs or pool._keyed
+    held = pool._leases or pool._restores or pool._admit_restores or pool._states.held or pool._keyed
     assert not held, "the snapshot is held for good"
 
 
@@ -307,11 +347,15 @@ def test_a_refused_admit_turns_the_restore_back_into_a_lease():
     pool.rollback_admit(step, ctx)
     assert pool._leases["b"].tokens == 8 and not pool._restores
     assert pool.cap_cached_prefix("b", NODE, WALK, CachedPrefix("main", 8, 8)).tokens == 8
-    assert pool._snap_refs == {pool._leases["b"].slot: 1}, "the re-probe took a second reference"
+    page = pool._leases["b"].pages[0]
+    assert list(pool._states.held) == [("b", page)] and pool._kv._arena.owners(page) == 2, (
+        "the re-probe took a second reference")
 
 
 class _StubHit(StubResource):
     """A KV cache that holds the first ``length`` tokens of every prompt."""
+
+    supports_preplan = True
 
     def __init__(self, length: int | None):
         self.length = length
@@ -374,10 +418,11 @@ class _StubGDN(StubResource):
     """A linear-attention resource over the pool, which can't skip a prefix itself."""
 
 
-def _specs(prefix_slots: int) -> dict[str, NodeResourceSpec]:
+def _specs(saves: bool) -> dict[str, NodeResourceSpec]:
+    """``saves`` is whether the kernels can write the states the pool would save."""
     state = RecurrentStateConfig(
         num_layers=1, blocks={"state": RecurrentBlockConfig(shape=(3,), dtype=torch.float32)},
-        max_slots=4, prefix_slots=prefix_slots, kv_cache="kv",
+        max_slots=4, kv_cache="kv" if saves else None,
     )
     return {
         # prefix_cache_tp, so the cache and its snapshots open above one rank too
@@ -395,9 +440,9 @@ def _specs(prefix_slots: int) -> dict[str, NodeResourceSpec]:
     }
 
 
-def _open(monkeypatch, prefix_slots: int = 2, world_size: int = 1) -> Engine:
+def _open(monkeypatch, saves: bool = True, world_size: int = 1) -> Engine:
     monkeypatch.setattr(manager_mod, "KVTransferManager", _StubTransfer)
-    specs = _specs(prefix_slots)
+    specs = _specs(saves)
     engine = make_engine(
         _resources={
             "kv": KVManager(cfg=specs["kv"].config, name="kv", joint_comm_group=None,
@@ -422,7 +467,7 @@ def test_a_node_whose_pool_keeps_snapshots_opens_its_caches(monkeypatch, world_s
 
 def test_a_node_whose_pool_keeps_no_snapshots_opens_no_cache(monkeypatch, caplog):
     with caplog.at_level(logging.INFO):
-        engine = _open(monkeypatch, prefix_slots=0)
+        engine = _open(monkeypatch, saves=False)
     assert engine._resources["kv"]._index is None, "a KV hit would skip tokens the GDN state never saw"
     assert "LLM" not in engine._keyed_walks
     assert "state on LLM" in caplog.text
@@ -436,13 +481,13 @@ def _kv_spec(key: str, nodes: set[str], **overrides) -> KVSpec:
 
 
 def _pool_specs(
-    nodes: set[str], kv_cache: str = "kv", prefix_slots: int = 2, suffix: str = "",
+    nodes: set[str], kv_cache: str | None = "kv", suffix: str = "",
 ) -> list[NodeResourceSpec]:
     """A pool and the GDN resource over it, keyed ``state`` and ``gdn`` with ``suffix``."""
     return [
         RecurrentStateSpec(resource_key=f"state{suffix}", nodes=nodes, config=RecurrentStateConfig(
             num_layers=1, blocks={"state": RecurrentBlockConfig(shape=(3,), dtype=torch.float32)},
-            max_slots=4, prefix_slots=prefix_slots, kv_cache=kv_cache,
+            max_slots=4, kv_cache=kv_cache,
         )),
         # pinned as in _specs: AUTO on an AMD GPU refuses the checkpoints
         LinearAttnSpec(resource_key=f"gdn{suffix}", nodes=nodes, config=LinearAttnConfig(
@@ -462,18 +507,18 @@ class _KeyedOn(_Keyed):
 # specs, the keyed caches, each local node's lockstep instance, and the caches that open here
 _SHAPES = {
     "snapshots": ([_kv_spec("kv", {"LLM"}), *_pool_specs({"LLM"})], {"kv"}, {"LLM": 1}, {"kv", "state"}),
-    "no_prefix_slots": ([_kv_spec("kv", {"LLM"}), *_pool_specs({"LLM"}, prefix_slots=0)], {"kv"}, {"LLM": 1}, set()),
+    "no_states": ([_kv_spec("kv", {"LLM"}), *_pool_specs({"LLM"}, kv_cache=None)], {"kv"}, {"LLM": 1}, set()),
     "two_ranks": (
         [_kv_spec("kv", {"LLM"}, prefix_cache_tp=True), *_pool_specs({"LLM"})], {"kv"}, {"LLM": 2}, {"kv", "state"},
     ),
-    "two_ranks_without_prefix_cache_tp": (
-        [_kv_spec("kv", {"LLM"}), *_pool_specs({"LLM"})], {"kv"}, {"LLM": 2}, set(),
+    "two_ranks_turned_off": (
+        [_kv_spec("kv", {"LLM"}, prefix_cache_tp=False), *_pool_specs({"LLM"})], {"kv"}, {"LLM": 2}, set(),
     ),
     "kv_not_opening": (
         [_kv_spec("kv", {"LLM"}, prefix_cache=False), *_pool_specs({"LLM"})], {"kv"}, {"LLM": 1}, set(),
     ),
     "node_shared_by_two_caches": (
-        [_kv_spec("kv", {"LLM"}), _kv_spec("kv2", {"LLM"}), *_pool_specs({"LLM"}, prefix_slots=0)],
+        [_kv_spec("kv", {"LLM"}), _kv_spec("kv2", {"LLM"}), *_pool_specs({"LLM"}, kv_cache=None)],
         {"kv", "kv2"}, {"LLM": 1}, set(),
     ),
     "kv_cache_names_another_key": (
@@ -487,7 +532,7 @@ _SHAPES = {
     # B's pool keeps no snapshots, which shuts kv, so A's pool keeps none either, and kv2 beside it stays shut
     "a_cache_shut_beside_a_pool_its_cache_closed": (
         [_kv_spec("kv", {"A", "B"}), _kv_spec("kv2", {"A"}), *_pool_specs({"A"}),
-         *_pool_specs({"B"}, prefix_slots=0, suffix="_b")],
+         *_pool_specs({"B"}, kv_cache=None, suffix="_b")],
         {"kv", "kv2"}, {"A": 1, "B": 1}, set(),
     ),
 }
@@ -531,7 +576,7 @@ def test_the_engine_opens_the_caches_the_startup_rule_opens(monkeypatch, specs, 
 
 
 def test_a_keyed_node_loads_with_a_recurrent_pool_and_the_resource_over_it():
-    specs = _specs(prefix_slots=0)
+    specs = _specs(saves=False)
     assert not list(_unskippable_resources(list(specs.values()), _Keyed())), (
         "a recurrent pool and the resource over it were refused, though the pool restores from snapshots"
     )
@@ -555,7 +600,7 @@ def test_a_value_each_prompt_rewrites_keeps_no_cache_shut(prefill_rewrites):
     """A pool without snapshots keeps every cache on its node shut and refuses a keyed node at load: a hit would skip
     tokens its state saw. A Value that declares ``prefill_rewrites`` needs nothing restored, so the node's caches
     open beside it and the node loads."""
-    specs = {**_specs(prefix_slots=2), "seed": _seed(prefill_rewrites)}
+    specs = {**_specs(saves=True), "seed": _seed(prefill_rewrites)}
     assert specs["seed"].restores_prefix is not prefill_rewrites
     opened = opening_prefix_caches(specs.values(), {"LLM": 1}, checkpoint_named=False)
     problems = list(_unskippable_resources(list(specs.values()), _Keyed()))
@@ -624,14 +669,14 @@ def test_a_keyed_node_refuses_a_pool_whose_backend_writes_no_snapshots():
         def writes_prefix_snapshots(self) -> bool:
             return False
 
-    specs = _specs(prefix_slots=2)
+    specs = _specs(saves=True)
     specs["gdn"] = _NoSnapshotsLinearAttnSpec(resource_key="gdn", nodes={"LLM"}, config=LinearAttnConfig(
         recurrent_state="state", variant=LinearAttnVariant.MAMBA2,
     ))
     problems = list(_unskippable_resources(list(specs.values()), _Keyed()))
     assert problems and "'state' cannot serve a request" in problems[0], problems
 
-    mamba_specs = _specs(prefix_slots=2)
+    mamba_specs = _specs(saves=True)
     mamba_specs["gdn"] = LinearAttnSpec(resource_key="gdn", nodes={"LLM"}, config=LinearAttnConfig(
         recurrent_state="state", variant=LinearAttnVariant.MAMBA2,
     ))
@@ -649,7 +694,7 @@ def test_a_keyed_node_still_refuses_a_resource_that_cant_skip_a_prefix(depends_o
         def depends_on(self):
             return depends_on
 
-    specs = [*_specs(prefix_slots=2).values(), _Unskippable(resource_key="other", nodes={"LLM"})]
+    specs = [*_specs(saves=True).values(), _Unskippable(resource_key="other", nodes={"LLM"})]
     problems = list(_unskippable_resources(specs, _Keyed()))
     assert problems and "'other' cannot serve a request" in problems[0], problems
 
@@ -669,7 +714,7 @@ def _prefill(pool: RecurrentStatePool, rid: str, tokens: list[int], hit: int | N
 
 
 def _kept(pool: RecurrentStatePool) -> dict[int, int]:
-    """Boundary -> offset into the row, for every snapshot slot admit reserved."""
+    """Boundary -> offset into the row, for every state admit made room for."""
     return {key[2]: write.offset for key, write in pool._snap_writes.items()}
 
 
@@ -682,7 +727,7 @@ def test_a_prefill_from_token_0_keeps_its_last_boundary(length, kept):
 
 
 def test_a_prefill_from_a_restored_boundary_keeps_its_last():
-    pool = _pool(prefix_slots=3)
+    pool = _pool(states=3)
     _snapshot(pool, "a", A, 8, 1.0)
     _prefill(pool, "b", A[:19], hit=8)
     assert _kept(pool) == {16: 8}
@@ -694,16 +739,20 @@ def test_a_prefill_whose_kv_hit_runs_past_its_snapshot_keeps_the_hit_end_too(hit
     each prompt's last boundary lies past the shared prefix. A hit can end inside a page, at
     an image's end, where no page's key names the state, so the prefill keeps the page boundary
     under the hit's end."""
-    pool = _pool(prefix_slots=3)
+    pool = _pool(states=3)
     _snapshot(pool, "a", A, 4, 1.0)
-    _prefill(pool, "b", A[:19], hit=hit)
+    step = _prefill(pool, "b", A[:19], hit=hit)
     assert _kept(pool) == {12: 8, 16: 12}
+    pool.plan(step, _ctx("b"))
+    pool.commit(step, _ctx("b"))
+    assert pool._reached["b", "main"][0] == pool._kv.chain_key("b", "main", 4), (
+        "b's next chunk would send the shared prefix's state to the front of the line, not b's own")
 
 
 def test_a_prefill_past_the_largest_bucket_keeps_its_boundaries_on_a_wider_checkpoint_interval():
     """An eager step writes the checkpoint buffer the captured steps share, and one checkpoint per
     page would outgrow it (512 MiB at 32K tokens on Qwen3.5-9B)."""
-    pool = _pool(prefix_slots=3)
+    pool = _pool(states=3)
     pool.build_accelerator_graph_buffers([], max_bs=1, max_seq_len=8)
     _snapshot(pool, "a", list(range(30)), 4, 1.0)
     step = _prefill(pool, "b", list(range(30)), hit=26)
@@ -713,23 +762,70 @@ def test_a_prefill_past_the_largest_bucket_keeps_its_boundaries_on_a_wider_check
 
 
 def test_a_prefill_keeps_no_boundary_a_snapshot_already_holds():
-    pool = _pool(prefix_slots=3)
+    pool = _pool(states=3)
     _snapshot(pool, "a", A, 16, 1.0)
-    free = len(pool._snap_free)
+    free = _free(pool)
     _prefill(pool, "b", A[:19], hit=None)
-    assert not pool._snap_writes and len(pool._snap_free) == free, "a duplicate evicted a snapshot"
+    assert not pool._snap_writes and _free(pool) == free, "a duplicate took another state's room"
 
 
 def test_a_prefill_hands_its_kept_states_to_the_backend_and_commit_files_them():
     pool = _pool()
     step = _prefill(pool, "a", A[:19], hit=None)
     pool.plan(step, _ctx("a"))
-    slot = pool._snap_writes[("a", "main", 16)].slot
-    assert pool.addressing().snapshots == (SnapshotTarget(0, 16, slot),)
+    write = pool._snap_writes[("a", "main", 16)]
+    assert write.slot not in {slot.index for slot in pool._slots["a"].values()}, "the kernel would write a live state"
+    assert write.slot not in pool._free, "another request could take the slot the kernel writes"
+    assert pool.addressing().snapshots == (SnapshotTarget(0, 16, write.slot),)
     assert pool.addressing().snapshot_every == PAGE
+    pool.block("state", 1)[write.slot] = 5.0
     pool.commit(step, _ctx("a"))
-    assert pool._snap_by_key[pool._kv.chain_key("a", "main", 4)] == slot
+    assert _filed(pool)[pool._kv.chain_key("a", "main", 4)] == write.pages
+    assert write.slot in pool._free, "the slot is lost to the requests after this one"
+    assert not pool.block("state", 1)[write.slot].any(), "the next request in the slot starts from another's state"
+    kept = torch.empty(2, 40)
+    pool._states.load([kept], write.pages)
+    assert kept[0].eq(0).all() and kept[1].eq(5).all(), "the filed state isn't the one the kernel wrote"
     assert pool._slots["a"]["main"].tokens == 19, "later boundaries would be placed from the wrong length"
+
+
+@pytest.mark.parametrize(("prompts", "saved"), [(4, 4), (7, 2)])
+def test_a_step_saves_states_in_every_slot_no_request_holds(prompts, saved):
+    """The kernels write a state to save in a free slot, borrowed until commit. A step of many prompts needs one for
+    each, and a full pool still has the spare ones."""
+    pool = _build(_config(max_slots=8))
+    pool.bind_kv(_Chains(states=prompts))
+    rids = [f"r{i}" for i in range(prompts)]
+    for i, rid in enumerate(rids):
+        pool.ingest_request(rid)
+        pool._kv.add(rid, list(range(100 * i, 100 * i + 6)))
+        pool.resolve_cached_prefix(rid, NODE, WALK, None)
+    step = RecurrentStep(segments=tuple(Segment(rid, "main", 6) for rid in rids))
+    ctx = StepContext(request_ids=tuple(rids), graph_walk=WALK, slot=0, capture=False)
+    assert pool.admit(step, ctx).ok
+    slots = [write.slot for write in pool._snap_writes.values()]
+    assert len(slots) == saved and not {*slots} & {pool._slots[rid]["main"].index for rid in rids}
+    assert pool.num_free_slots == pool.config.usable_slots - prompts, "a slot lent for the step is lost to requests"
+    pool.plan(step, ctx)
+    for slot in slots:
+        pool._blocks["state"][:, slot] = 1.0
+    pool.commit(step, ctx)
+    assert len(_filed(pool)) == saved
+    assert not pool._blocks["state"][:, slots].any(), "the next request in the slot starts from another's state"
+
+
+def test_a_step_short_of_slots_saves_every_prompts_end_before_any_prompts_second_state():
+    """A prompt whose KV hit has no state under it saves one at the hit's end too, for the next prompt that shares
+    it. Its own end serves its next turn, and skips more."""
+    pool = _build(_config(max_slots=3))
+    pool.bind_kv(_Chains(states=4))
+    prompts = {rid: list(range(at, at + 14)) for rid, at in (("a", 0), ("b", 100))}
+    for rid, tokens in prompts.items():
+        assert _probe(pool, rid, tokens, hit=8).tokens == 0
+    step = RecurrentStep(segments=tuple(Segment(rid, "main", 14) for rid in prompts))
+    assert pool.admit(step, StepContext(request_ids=tuple(prompts), graph_walk=WALK, slot=0, capture=False)).ok
+    assert not pool._free, "every state got a slot, so the test checks nothing"
+    assert pool._snap_writes.keys() == {("a", "main", 12), ("b", "main", 12)}
 
 
 def _chunks(pool: RecurrentStatePool, rid: str, tokens: list[int], spans: list[int]) -> None:
@@ -749,7 +845,7 @@ def _chunks(pool: RecurrentStatePool, rid: str, tokens: list[int], spans: list[i
 def test_a_chunked_prompt_keeps_its_last_boundary_so_a_resend_restores_past_its_first_chunk():
     """A step budget cuts a long prompt into chunks. With only the first chunk's boundary kept,
     every resend restores there and runs the rest of the prompt again."""
-    pool = _pool(prefix_slots=3)
+    pool = _pool(states=3)
     _chunks(pool, "a", A[:19], [8, 11])
     assert _probe(pool, "b", A[:19], hit=16).tokens == 16
     assert pool.chunk_alignment == PAGE, "the scheduler would cut chunks off the page grid"
@@ -759,23 +855,9 @@ def test_a_chunked_prompt_keeps_its_last_boundary_so_a_resend_restores_past_its_
     assert pool.unaligned_rows(["b", "plain"]) == ["plain"]
 
 
-def test_a_later_chunk_makes_the_earlier_chunks_snapshot_the_first_to_evict():
-    """Two snapshots a chunked prompt would hold half as many prompts as slots, and a resend
-    cycle longer than the slots then restores nothing."""
-    pool = _pool(prefix_slots=4)
-    prompts = {"x": (A[:19], [8, 11]), "y": (list(range(100, 119)), [8, 11]),
-               "z1": (list(range(200, 219)), [19]), "z2": (list(range(300, 319)), [19])}
-    for rid, (tokens, spans) in prompts.items():
-        _chunks(pool, rid, tokens, spans)
-        pool.remove_request(rid)
-    assert _probe(pool, "b", A[:19], hit=16).tokens == 16
-
-
 def test_an_earlier_chunks_snapshot_still_serves_a_prompt_that_shares_only_that_chunk():
-    """A later chunk makes the earlier chunk's snapshot the first to evict once it files, not as it
-    reserves: with every slot a prompt's, the earlier one would be the only candidate, and a prompt
-    sharing just the first chunk (a long system prompt) would restore nothing."""
-    pool = _pool(prefix_slots=3)
+    """In a pool full of other prompts' states. A long system prompt can be all of the first chunk."""
+    pool = _pool(states=3)
     for rid, tokens in {"p": range(100, 119), "q": range(200, 219), "r": range(300, 319)}.items():
         _chunks(pool, rid, list(tokens), [19])
         pool.remove_request(rid)
@@ -784,20 +866,27 @@ def test_an_earlier_chunks_snapshot_still_serves_a_prompt_that_shares_only_that_
     assert _probe(pool, "b", A[:12] + [99] * 7, hit=12).tokens == 8
 
 
+def test_a_chunk_leaves_the_state_before_it_to_go_ahead_of_other_prompts():
+    """A long prompt saves a state per chunk, and a resend needs only the last. The others would take as much of the
+    pool as the prompt's KV."""
+    pool = _pool(states=3)
+    _snapshot(pool, "p", list(range(100, 119)), 8, 1.0)
+    _chunks(pool, "x", A[:19], [8, 11])
+    first = _filed(pool)[pool._kv.chain_key("x", "main", 2)]
+    assert _next(pool) == sorted(first), "an older prompt's only state goes before one no resend needs"
+
+
 def test_a_chunk_of_one_page_keeps_its_end_so_a_budget_of_a_page_still_keeps_snapshots():
     """A chunk with more of its prompt to come keeps the boundary at its end; the page before
     its last token, which a resend of the whole prompt runs again, is what a prompt's last chunk keeps."""
-    pool = _pool(prefix_slots=4)
+    pool = _pool(states=4)
     _chunks(pool, "a", A[:19], [PAGE] * 4 + [3])
     assert _probe(pool, "b", A[:19], hit=16).tokens == 16
-    assert [reply for _, reply in pool._snap_meta.values()] == [True, True, True, False], (
-        "each chunk's snapshot should make the one before it the first to evict"
-    )
 
 
 def test_a_chunk_that_starts_off_the_page_grid_keeps_no_boundary():
     """Its checkpoints fall a page apart from where it starts, so none is on a page."""
-    pool = _pool(prefix_slots=3)
+    pool = _pool(states=3)
     _chunks(pool, "a", A[:19], [7])
     step = _step("a", 12)
     assert pool.admit(step, _ctx("a")).ok
@@ -819,7 +908,14 @@ def test_a_prefill_that_never_commits_gives_its_snapshot_slots_back(release):
     else:
         pool.plan(step, ctx)
         pool.remove_request("a")
-    assert not pool._snap_writes and len(pool._snap_free) == 2
+    assert not pool._snap_writes and not pool._states.held and not pool._lent
+    assert pool.num_free_slots == pool.config.usable_slots
+    assert _next(pool), "the pages the state reserved can't be reserved again"
+
+
+def _key(pool: RecurrentStatePool, decode: DecodeSnapshot) -> bytes:
+    """The KV page key a reply's state is filed at."""
+    return decode.name.removesuffix(pool._states._suffix)
 
 
 def _decode(pool: RecurrentStatePool, rid: str, steps: int, value: float = 0.0) -> None:
@@ -844,9 +940,11 @@ def test_a_decode_step_onto_a_page_boundary_saves_its_state():
     _reply(pool)
     _decode(pool, "a", 1, value=3.0)
     decode = pool._decode[("a", "main")]
-    assert decode.tokens == 4 and decode.key == pool._kv.chain_key("a", "main", 1)
-    assert pool._snap_by_key[decode.key] == decode.slot
-    assert bool((pool._blocks["state"][:, decode.slot] == 3.0).all()), "the snapshot is not the state at 4"
+    assert decode.tokens == 4 and _key(pool, decode) == pool._kv.chain_key("a", "main", 1)
+    assert _filed(pool)[_key(pool, decode)] == decode.pages
+    kept = torch.empty(2, 40)
+    pool._states.load([kept], decode.pages)
+    assert bool((kept == 3.0).all()), "the filed state is not the state at 4"
 
 
 def test_a_decode_on_a_walk_the_kv_cache_doesnt_key_saves_no_snapshot():
@@ -859,7 +957,7 @@ def test_a_decode_on_a_walk_the_kv_cache_doesnt_key_saves_no_snapshot():
     assert pool.admit(step, ctx).ok
     pool.plan(step, ctx)
     pool.commit(step, ctx)
-    assert not pool._decode and len(pool._snap_free) == 2
+    assert not pool._decode and _free(pool) == 2
 
 
 def test_a_step_that_repeats_snapshots_the_length_its_replays_reach():
@@ -873,7 +971,7 @@ def test_a_step_that_repeats_snapshots_the_length_its_replays_reach():
     pool.plan(step, ctx)
     pool.commit(step, ctx)
     decode = pool._decode[("a", "main")]
-    assert decode.tokens == 8 and decode.key == pool._kv.chain_key("a", "main", 2)
+    assert decode.tokens == 8 and _key(pool, decode) == pool._kv.chain_key("a", "main", 2)
 
 
 def test_a_run_ends_on_the_next_page_boundary_while_snapshots_are_on():
@@ -891,10 +989,10 @@ def test_a_decode_snapshot_is_filed_once_the_chain_keys_its_page():
     _reply(pool)
     pool._kv.add("a", A[:3])  # the reply's ids haven't reached the chain
     _decode(pool, "a", 1)
-    assert ("a", "main") in pool._unkeyed and not pool._snap_by_key
+    assert ("a", "main") in pool._unkeyed and not _filed(pool)
     pool._kv.add("a", A[:16])
     _decode(pool, "a", 1)
-    assert not pool._unkeyed and pool._decode[("a", "main")].key in pool._snap_by_key
+    assert not pool._unkeyed and _key(pool, pool._decode[("a", "main")]) in _filed(pool)
 
 
 def test_a_decode_that_crosses_a_boundary_replaces_the_previous_decode_snapshot():
@@ -903,9 +1001,9 @@ def test_a_decode_that_crosses_a_boundary_replaces_the_previous_decode_snapshot(
     _decode(pool, "a", 1)
     previous = pool._decode[("a", "main")]
     _decode(pool, "a", 4)
-    assert previous.key not in pool._snap_by_key, "a reply keeps a snapshot per page and fills the pool"
+    assert _key(pool, previous) not in _filed(pool), "a reply keeps a snapshot per page and fills the pool"
     assert pool._decode[("a", "main")].tokens == 8
-    assert len(pool._snap_free) == 1
+    assert _free(pool) == 1
 
 
 def test_a_replaced_decode_snapshot_a_probe_holds_stays_filed():
@@ -915,7 +1013,7 @@ def test_a_replaced_decode_snapshot_a_probe_holds_stays_filed():
     previous = pool._decode[("a", "main")]
     assert _probe(pool, "b", A[:8], hit=4).tokens == 4
     _decode(pool, "a", 4)
-    assert pool._snap_by_key[previous.key] == previous.slot, "a lease lost the snapshot it holds"
+    assert _filed(pool)[_key(pool, previous)] == previous.pages, "a lease lost the state it holds"
 
 
 def test_removal_frees_an_unfiled_decode_snapshot_and_keeps_a_filed_one():
@@ -925,11 +1023,31 @@ def test_removal_frees_an_unfiled_decode_snapshot_and_keeps_a_filed_one():
     pool._kv.add("b", A[:3])
     _decode(pool, "a", 1)
     _decode(pool, "b", 1)
-    filed = pool._decode[("a", "main")].key
+    filed = _key(pool, pool._decode[("a", "main")])
     pool.remove_request("a")
     pool.remove_request("b")
-    assert pool._snap_by_key.keys() == {filed}, "a finished reply left no snapshot for its next turn"
-    assert not pool._decode and not pool._unkeyed and len(pool._snap_free) == 1
+    assert _filed(pool).keys() == {filed}, "a finished reply left no snapshot for its next turn"
+    assert not pool._decode and not pool._unkeyed and _free(pool) == 1
+
+
+@pytest.mark.parametrize("wasted_step", [False, True])
+def test_removal_sends_the_states_a_next_turn_can_start_from_to_the_host(monkeypatch, wasted_step):
+    """The one at the prompt's end, for a client that edits the reply, and the last one of the reply."""
+    pool, sent = _pool(states=3), []
+    monkeypatch.setattr(pool._states, "copy_to_host", sent.append)
+    step = _prefill(pool, "a", A[:10], hit=None)
+    pool.plan(step, _ctx("a"))
+    pool.commit(step, _ctx("a"))
+    pool._kv.add("a", A[:15] if wasted_step else A[:16])
+    _decode(pool, "a", 2)
+    if wasted_step:
+        # ends a page the chain never keys, whose state is dropped
+        _decode(pool, "a", 4)
+    assert not sent, "a state went to the host while its request could still save one further on"
+
+    pool.remove_request("a")
+
+    assert sent == [pool._states.filed(pool._kv.chain_key("a", "main", at)) for at in (2, 3)]
 
 
 def test_a_decode_snapshot_the_chain_never_keys_leaves_the_one_it_replaces_filed():
@@ -942,34 +1060,36 @@ def test_a_decode_snapshot_the_chain_never_keys_leaves_the_one_it_replaces_filed
     pool._kv.add("a", A[:7])
     _decode(pool, "a", 4)
     pool.remove_request("a")
-    assert pool._snap_by_key.get(previous.key) == previous.slot, "the reply's snapshot went with the wasted step"
-    assert len(pool._snap_free) == 1
+    assert _filed(pool).get(_key(pool, previous)) == previous.pages, "the reply's snapshot went with the wasted step"
+    assert _free(pool) == 1
 
 
 def test_a_restored_request_places_its_decode_boundaries_from_the_restored_length():
-    pool = _pool(prefix_slots=3)
+    pool = _pool(states=3)
     _snapshot(pool, "a", A, 8, 1.0)
     step = _prefill(pool, "b", A[:10], hit=8)
     pool.plan(step, _ctx("b"))
     pool.commit(step, _ctx("b"))
+    pool._kv.add("b", A[:16])
     _decode(pool, "b", 2)
     decode = pool._decode[("b", "main")]
-    assert decode.tokens == 12 and decode.key == pool._kv.chain_key("b", "main", 3), "keyed by a page it never reached"
+    assert decode.tokens == 12, "the boundary was counted from the restored state's end"
+    assert _key(pool, decode) == pool._kv.chain_key("b", "main", 3), "keyed by a page it never reached"
 
 
 def test_a_restore_makes_its_snapshot_the_newest_to_evict():
-    pool = _pool(prefix_slots=3)
-    restored = _snapshot(pool, "a", A, 8, 1.0)
+    pool = _pool(states=3)
+    _snapshot(pool, "a", A, 8, 1.0)
     older = _snapshot(pool, "c", [5] * 20, 8, 2.0)
     _snapshot(pool, "d", [6] * 20, 8, 3.0)
     step = _prefill(pool, "b", A[:10], hit=8)
     pool.plan(step, _ctx("b"))
     pool.commit(step, _ctx("b"))
-    assert pool._reserve_snapshot() == older, "eviction took a snapshot a request just restored"
+    assert _next(pool) == sorted(older), "eviction took a state a request just restored"
 
 
 def test_a_decode_never_evicts_the_snapshot_a_prompt_restored_in_the_same_step():
-    pool = _pool(prefix_slots=2)
+    pool = _pool(states=2)
     _reply(pool, "r")
     restored = _snapshot(pool, "a", A, 8, 1.0)
     _snapshot(pool, "c", [5] * 20, 8, 2.0)
@@ -979,8 +1099,20 @@ def test_a_decode_never_evicts_the_snapshot_a_prompt_restored_in_the_same_step()
     assert pool.admit(step, ctx).ok
     pool.plan(step, ctx)
     pool.commit(step, ctx)
-    filed = (pool._kv.chain_key("a", "main", 2), False)
-    assert pool._snap_meta.get(restored) == filed, "r's decode evicted b's restore"
+    assert _filed(pool).get(pool._kv.chain_key("a", "main", 2)) == restored, "r's decode evicted b's restore"
+
+
+def test_the_next_turn_of_a_chat_leaves_the_state_it_restored_to_go_first():
+    pool = _pool(states=3)
+    _snapshot(pool, "other", [5] * 20, 8, 2.0)
+    restored = _snapshot(pool, "a", A, 8, 1.0)
+    step = _prefill(pool, "b", A[:19], hit=8)
+    pool.plan(step, _ctx("b"))
+    pool.commit(step, _ctx("b"))
+    assert pool._kv.chain_key("b", "main", 4) in _filed(pool)
+    pool.remove_request("b")
+    assert not pool._reached, "every finished request leaves an entry"
+    assert _next(pool) == sorted(restored), "another chat's only state goes before one b's next turn won't need"
 
 
 def test_a_commit_above_one_rank_takes_no_snapshot_slot_so_a_lease_beside_it_cant_split_the_ranks():
@@ -992,7 +1124,7 @@ def test_a_commit_above_one_rank_takes_no_snapshot_slot_so_a_lease_beside_it_can
         _reply(pool, "r")
         _snapshot(pool, "a", A, 8, 1.0)
         _snapshot(pool, "c", [5] * 20, 8, 2.0)
-    leased = ranks[0]._snap_by_key[ranks[0]._kv.chain_key("a", "main", 2)]
+    leased = _filed(ranks[0])[ranks[0]._kv.chain_key("a", "main", 2)]
     for rank, pool in enumerate(ranks):
         step, ctx = _step("r", 1), _ctx("r")  # 3 + 1 tokens, onto the first page's end
         assert pool.admit(step, ctx).ok
@@ -1001,56 +1133,20 @@ def test_a_commit_above_one_rank_takes_no_snapshot_slot_so_a_lease_beside_it_can
             with pool._lock:
                 pool._take_snapshot("b", "main", [pool._kv.chain_key("a", "main", 2)], 8)
         pool.commit(step, ctx)
-    assert ranks[0]._snap_by_key == ranks[1]._snap_by_key, "the ranks' commits filed apart"
-    assert ranks[0]._snap_free == ranks[1]._snap_free
-    assert ranks[0]._snap_by_key[ranks[0]._kv.chain_key("a", "main", 2)] == leased
+    assert _filed(ranks[0]) == _filed(ranks[1]), "the ranks' commits filed apart"
+    assert ranks[0]._kv._arena.free_pages() == ranks[1]._kv._arena.free_pages()
+    assert _filed(ranks[0])[ranks[0]._kv.chain_key("a", "main", 2)] == leased
 
 
-def _answered(pool: RecurrentStatePool, rid: str, prompt: list[int], reply: list[int]) -> None:
-    """Prefill ``prompt``, decode ``reply`` with the KV chain keying it, and finish the request."""
-    step = _prefill(pool, rid, prompt, hit=None)
-    pool.plan(step, _ctx(rid))
-    pool.commit(step, _ctx(rid))
-    pool._kv.add(rid, prompt + reply)
-    _decode(pool, rid, len(reply))
-    pool.remove_request(rid)
-
-
-def test_a_full_pool_keeps_a_prompt_per_slot_though_every_reply_files_a_snapshot():
-    """Three answered requests file six snapshots into four slots; every prompt still resends
-    from its snapshot."""
-    pool = _pool(prefix_slots=4)
-    prompts = [[100 * i + j for j in range(12)] for i in range(3)]
-    for i, prompt in enumerate(prompts):
-        _answered(pool, f"p{i}", prompt, [100 * i + 50 + j for j in range(4)])
-    for i, prompt in enumerate(prompts):
-        assert _probe(pool, f"again{i}", prompt, hit=8).tokens == 8, f"prompt {i}'s snapshot was evicted for a reply's"
-
-
-def test_a_prompt_filed_where_a_replaced_reply_snapshot_was_is_evicted_after_the_newer_reply():
-    """A reply's snapshot that a newer one replaced leaves nothing marking its
-    slot a reply's for a prompt's snapshot filed there next."""
-    pool = _pool(prefix_slots=2)
-    _reply(pool, "r")
-    _decode(pool, "r", 5)  # files a snapshot at 4, then one at 8 that replaces it
-    newer = pool._decode[("r", "main")].slot
-    _snapshot(pool, "a", [5] * 20, 8, 1.0)
-    assert pool._reserve_snapshot() == newer, "eviction took a prompt's snapshot for a reply's"
-
-
-def test_a_reply_snapshot_that_served_a_prompt_is_kept_like_a_prompts():
-    pool = _pool(prefix_slots=2)
+def test_a_full_pool_evicts_an_older_prompts_state_before_a_new_replys():
+    """A pool sized at boot is full most of the time. If a reply's state went first there, whatever its age, the
+    chat's next turn would never find it."""
+    pool = _pool(states=2)
+    older = _snapshot(pool, "a", [5] * 20, 8, 1.0)
     _reply(pool, "r")
     _decode(pool, "r", 1)
-    served = pool._decode[("r", "main")]
     pool.remove_request("r")
-    step = _prefill(pool, "b", A[:6], hit=4)
-    pool.plan(step, _ctx("b"))
-    pool.commit(step, _ctx("b"))
-    pool.remove_request("b")
-    # a newer reply crosses two pages, so the full pool evicts once
-    _answered(pool, "s", [7, 7, 7], [8] * 5)
-    assert pool._snap_by_key.get(served.key) == served.slot, "a reply's snapshot that a prompt restored went first"
+    assert _next(pool) == sorted(older)
 
 
 class _StubKeyedWalks:
@@ -1061,6 +1157,9 @@ class _StubKeyedWalks:
 
     def keyed_walks(self, label):
         return self.walks
+
+    def bind_snapshot_writer(self, *, buffered, chunk):
+        assert buffered and chunk == 64, "a page inside a chunk would only be refused at capture"
 
 
 def _gdn() -> tuple[GDNManager, list[tuple]]:
@@ -1119,7 +1218,7 @@ def test_an_eager_prefill_writes_the_checkpoint_buffer_the_graphs_share():
 def test_the_engine_keeps_a_node_shut_over_a_resource_that_refuses_to_restore(monkeypatch, refusal):
     """The same refusal from the spec, before any resource is built: the GDN layer over the pool
     can't restore a hit, so the pool and the KV cache on its node both stay shut."""
-    specs = _specs(2)
+    specs = _specs(True)
     monkeypatch.setattr(LinearAttnSpec, "restore_refusal", lambda self: refusal)
     opened = opening_prefix_caches(specs.values(), {"LLM": 1}, checkpoint_named=True)
     assert opened == (set() if refusal else {"kv", "state"})

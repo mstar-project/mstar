@@ -89,6 +89,7 @@ def _worker(**overrides):
     eng.land_rebuild = lambda node, rid: eng.landed.append(rid)
     eng.release_chunk_inputs = lambda rid, node: eng.released.append(rid)
     eng.release_cached_prefix = lambda batch: None
+    eng.after_output_copy = lambda batch: None
     tm = SimpleNamespace(get_tensor=None, get_tensors=None, cleanup_collectable=lambda *a: None)
     seen = []
     # keeps the rows the worker hands it in ``seen``, and holds no row, so any routing, stop or loop-count
@@ -688,6 +689,58 @@ def test_a_pass_that_runs_no_step_starts_the_queued_host_copies(monkeypatch):
     [record] = rebuilds._kept[NODE][R].records
     assert record.ready(), "the request would wait for its copies with no step to start them"
     assert waits == [0, 10], "the loop would wait its tick while copies are queued"
+
+
+def test_a_wait_for_a_step_copies_cached_pages_until_the_step_lands():
+    """A step's outputs copy to the host behind whatever the copy engine still runs, so the worker starts a piece
+    only once the last one landed, and none once the step has."""
+    log, running = [], iter([True, True, False])
+
+    def start_host_copy():
+        log.append("start")
+        return SimpleNamespace(synchronize=lambda: log.append("landed"))
+
+    w = make_worker(engine_manager=SimpleNamespace(engine=SimpleNamespace(start_host_copy=start_host_copy)))
+    w.executor.device = torch.device("cuda")
+    step = SimpleNamespace(node_batch=SimpleNamespace(completion_event=SimpleNamespace(
+        query=lambda: not next(running), synchronize=lambda: log.append("step"),
+    )))
+    w.executor.wait_for_step(step)
+
+    assert log == ["start", "landed"] * 2 + ["step"], "a piece started beside another, or after the step finished"
+
+
+def test_no_piece_starts_beside_a_rebuilds_copy():
+    """The two share one copy engine, and a step's outputs would wait for both."""
+    log = []
+    w = make_worker(engine_manager=SimpleNamespace(engine=SimpleNamespace(start_host_copy=lambda: log.append("piece"))))
+    landed = []
+    w._rebuilds._last_landed = SimpleNamespace(
+        query=lambda: bool(landed), synchronize=lambda: landed.append(True) or log.append("rebuild"),
+    )
+
+    assert w.executor.copy_to_host() and log == ["rebuild"]
+    assert not w.executor.copy_to_host() and log == ["rebuild", "piece"]
+
+
+def test_a_pass_that_runs_no_step_copies_cached_pages(monkeypatch):
+    from test_loop_turns import TURNS, _looping_worker, _Runtime, _scheduler, _StopLoopError
+
+    w = _looping_worker(monkeypatch, *_scheduler(_Runtime(), TURNS))
+    pieces = [True, False]
+    w.executor.copy_to_host = lambda: pieces.pop(0)
+    waits = []
+
+    def wait_for_work(timeout_ms):
+        waits.append(timeout_ms)
+        if len(waits) == 2:
+            raise _StopLoopError
+
+    w.communicator = w.pipeline.communicator = SimpleNamespace(send=lambda *a, **k: None, wait_for_work=wait_for_work)
+    with pytest.raises(_StopLoopError):
+        w.run()
+
+    assert waits == [0, 10], "the loop would wait its tick while cached pages wait for a copy"
 
 
 def test_the_scheduler_sees_the_rows_every_lane_holds():

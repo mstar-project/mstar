@@ -1,15 +1,16 @@
 model: "ripple_65b"
 max_seq_len: 131072
 
+# The KV pool takes what boot leaves of this share of the GPU. The rest is for what boot can't
+# measure.
+gpu_memory_fraction: 0.9
 resources:
   kv_cache:
     # What bounds a request; the checkpoint's own limit is 2M tokens. Its RoPE table follows.
     max_seq_len: 131072
-    # 80 layers x 8 KV heads x 128 dims x 2 (k, v) x bf16 = 320 KiB a token, so 80 GiB over
-    # the TP group (pages of 128 tokens of every layer, whatever page the window derives). A
-    # request holds every token of the 16 full layers but only the last ~1024 of the 64
-    # sliding ones (all of a prompt's until its prefill commits).
-    max_num_pages: 2048
+    # A token takes 320 KiB over the TP group. A request holds every token of the 16 full layers but
+    # only the last ~1024 of the 64 sliding ones (all of a prompt's until its prefill commits).
+    max_num_pages: auto
 
 node_groups:
   # ~130 GB of bf16 weights: two 141 GB GPUs

@@ -46,11 +46,6 @@ LAYOUTS = {
 }
 
 
-@pytest.fixture(autouse=True)
-def _small_workspaces(monkeypatch):
-    monkeypatch.setenv("MSTAR_WORKSPACE_BUFFER_MB", "64")
-
-
 def qkv(total: int, seed: int = 0):
     gen = torch.Generator(device=DEVICE).manual_seed(seed)
     return tuple(

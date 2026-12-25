@@ -29,7 +29,7 @@ The others: `MSTAR_PRE_PLAN_SPEC`, `MSTAR_MAX_CONSECUTIVE_SPEC_STEPS`, `MSTAR_SP
 
 The loop is circular, so this starts at an arbitrary point: **batch N is running on the GPU and postprocess for N-1 has just finished.** The code carries its own stage comments 1-3; the substages below are what they expand to.
 
-**0. Deferred teardown.** `StepPipeline._deferred_teardown`: the removes `RequestLifecycle.removes_ready` says are ready, then `_report_failures`, then the drains. A terminal refusal, in a readiness scan or in a step's admit (`Admission.requeue`), fails its request at once (`RequestLifecycle.fail`), so no later scan takes it; this is where the conductor hears of the refusals since last pass.
+**0. Deferred teardown.** `StepPipeline._deferred_teardown`: it waits for the step in flight to admit, and to commit where a commit frees pages that every rank has to free in the same order (`Resource.frees_at_commit`). Then the removes `RequestLifecycle.removes_ready` says are ready, then `_report_failures`, then the drains. A terminal refusal, in a readiness scan or in a step's admit (`Admission.requeue`), fails its request at once (`RequestLifecycle.fail`), so no later scan takes it; this is where the conductor hears of the refusals since last pass.
 
 **1. CPU preamble — overlaps GPU(N).** `InputIngest`: `process_messages` (ZMQ), `check_ready_tensors` (read tensors in from other ranks), `poll_stream_buffers`. Removes and drains are only recorded there; the pipeline runs the ready ones at the end of the preamble. Every NVTX range here uses `synchronize=False`, because a `torch.cuda.synchronize()` would drain the in-flight GPU work and destroy the overlap.
 
@@ -50,7 +50,7 @@ The loop is circular, so this starts at an arbitrary point: **batch N is running
 
 **6. Launch N+1.** Submit to the GPU thread, which starts queuing kernels. The main thread then blocks on the step's `launch_started_event` (set at launch, or on completion by `StepExecutor._submit_gpu_step`; timeout `MSTAR_LAUNCH_WAIT_MS`) so it holds off the GIL until the GPU thread reaches the forward launch. Staleness is checked on the GPU thread, after the plan future resolves and after prepare. From submission on, the GPU thread owns the pre-plan.
 
-**7. Postprocess N.** Now wait for the actual GPU work (`event_sync`), D2H the outputs, pre-materialize on the side stream, run `check_stop` to look for EOS, extend prefix hash chains from the host copy of sampled tokens, then route and send outputs. The side stream exists because the default stream has GPU(N+1) queued behind GPU(N)'s outputs by this point.
+**7. Postprocess N.** Now wait for the actual GPU work (`event_sync`), copying cached pages to the host meanwhile (`StepExecutor.copy_to_host`), D2H the outputs, pre-materialize on the side stream, run `check_stop` to look for EOS, extend prefix hash chains from the host copy of sampled tokens, then route and send outputs. The side stream exists because the default stream has GPU(N+1) queued behind GPU(N)'s outputs by this point.
 
 ## Steps beside the chain
 
