@@ -708,6 +708,35 @@ def test_kv_reads_keep_the_batched_sync_read():
         reader.shutdown()
 
 
+def test_starting_a_read_checks_no_other_read(monkeypatch):
+    """Checking every read in flight at each start makes a server that is
+    behind on its reads fall further behind."""
+    go, checked = threading.Event(), []
+    engine = SimpleNamespace(batch_transfer_sync_read=lambda *args: 0 if go.wait(5) else -1)
+    reader = AsyncMooncakeReader(engine, "cpu")
+    monkeypatch.setattr(Future, "done", lambda future: checked.append(future) or False)
+    try:
+        for i in range(8):
+            reader.submit([TransferReadInfo("peer", 1000 + i, 2000 + i, 1)])
+        assert checked == []
+    finally:
+        go.set()
+        reader.shutdown()
+
+
+def test_shutdown_waits_for_a_failed_read_and_does_not_raise():
+    """The KV transfer engine unregisters its cache after this, so an error
+    raised here would skip that."""
+    go = threading.Event()
+    engine = SimpleNamespace(batch_transfer_sync_read=lambda *args: -1 if go.wait(5) else 0)
+    reader = AsyncMooncakeReader(engine, "cpu")
+    read = reader.submit([TransferReadInfo("peer", 1000, 2000, 1)])
+    go.set()
+    reader.shutdown()
+    assert read.done(), "shutdown returned before the read finished"
+    assert "Status: -1" in str(read.exception())
+
+
 # ── real Mooncake TCP ─────────────────────────────────────────────────────
 
 
