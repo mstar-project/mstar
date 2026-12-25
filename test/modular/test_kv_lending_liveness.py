@@ -210,7 +210,7 @@ def test_a_borrower_ahead_in_the_step_doesnt_hold_off_a_request_turning_guarante
 
 def test_a_follower_replays_the_guarantee_preempt_makes():
     """Rank 0 alone turns p guaranteed in `preempt`. A follower, from the same counts, replays it from the journal."""
-    leader, follower = (_pool() for _ in range(2))
+    leader, follower = (_pool(growth_room=False) for _ in range(2))
     for kv in (leader, follower):
         kv._cpu_pool = host._HostPool(1)
         _running(kv, "g", 1, arrival=0, guaranteed=True, decodes=3 * PAGE_SIZE)
@@ -367,7 +367,7 @@ def test_a_follower_replays_a_wait_for_no_page_and_the_reservation_given_back(mo
     sweep reached."""
     cfg = PagedKVConfig(num_layers=1, num_kv_heads=2, head_dim=8, max_seq_len=4096, max_num_pages=12,
                         page_size=PAGE_SIZE)
-    ranks = [_pool_rank(monkeypatch, rank, cfg) for rank in (0, 1)]
+    ranks = [_pool_rank(monkeypatch, rank, cfg, growth_room=False) for rank in (0, 1)]
     (leader, lead), (follower, follow) = ranks
     refuses = _Refuses()
     for kv, engine in ranks:

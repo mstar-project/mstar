@@ -100,6 +100,8 @@ You can turn autocast off but not on, and add fp32 modules but not remove the mo
 
 When a running request needs KV pages that other requests hold, M\* can preempt one of them. A preempted request either moves to host memory, which `cpu_offload_pages` sizes, or gives up its pages and is rebuilt later from its token ids, which a host pool sized by `rebuild_host_mb` keeps. A streamed output listed in `unpausable_outputs` (`[audio]` by default) can't pause, so its request reserves every page it will grow into before it starts and is never preempted. A request that M\* can neither move nor rebuild is reserved the same way. The metrics call both kinds guaranteed requests. They lend reserved pages they aren't using yet and take them back when they need them. When tuning this, compare queue time, page use and preemptions on the [metrics](/reference/metrics#engine-workers) page.
 
+A request that isn't guaranteed starts once its prompt fits, with a KV page to spare for each running request that will need another.
+
 ### Set the prefill budget {#chunked-prefill}
 
 `max_batch_tokens` caps how many prompt tokens a node processes in one step, for nodes that can split a prompt into chunks. A lower budget keeps long prompts from stalling generation for other requests. This Qwen3.5 example sets one budget for the language model:
