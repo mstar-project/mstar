@@ -25,6 +25,7 @@ from mstar.engine.resources import Rebuild, SamplerStep, StepAllowance, StepCont
 from mstar.engine.resources.kv.config import KVReqConfig, KVStep, PrefixSpan, StreamLayout
 from mstar.engine.resources.sampler.resource import SamplerResource
 from mstar.engine.resources.step import Segment
+from mstar.engine.verify_cut import VERIFY_EMITTED, VERIFY_TOKENS
 from mstar.graph.base import GraphEdge, GraphNode, Loop
 from mstar.model.bagel.bagel_model import BagelModel
 from mstar.model.multimodal import vision_encoder
@@ -880,9 +881,13 @@ def test_the_vlm_scaffold_keeps_a_request_that_samples_a_pad_id_droppable():
     assert not model.rebuild_policies()[NODE].pad_ids
 
 
+@pytest.mark.parametrize("sampled", [
+    {"new_token": torch.tensor([91])},
+    {VERIFY_TOKENS: torch.tensor([[5, 91, 6]]), VERIFY_EMITTED: torch.tensor([2])},
+], ids=["one id", "a verify step's run"])
 @pytest.mark.parametrize("last, forgotten", [(VISION, True), (PREFILL, False)])
 def test_a_pad_id_sampled_after_several_steps_forgets_the_log_only_when_the_last_step_read_more_than_ids(
-    last, forgotten,
+    last, forgotten, sampled,
 ):
     """The samples go in the rebuild row of a request's last prefill step. A pad there reads an encoder row only
     when that step read an encoder's output, whatever the steps before it read."""
@@ -894,7 +899,7 @@ def test_a_pad_id_sampled_after_several_steps_forgets_the_log_only_when_the_last
         steps.reverse()
     rebuilds._kept[NODE][R] = KeptIds(tuple(LayoutRow(walk, 3) for walk, _ in steps), [r for _, r in steps])
 
-    forgot = rebuilds.keep_samples(_batch((R,)), {}, HostRows((R,), {"new_token": torch.tensor([91])}))
+    forgot = rebuilds.keep_samples(_batch((R,)), {}, HostRows((R,), sampled))
 
     assert (forgot == [R]) == forgotten and (R not in rebuilds._kept[NODE]) == forgotten, (
         "a rebuild row would give the pad an encoder row" if forgotten else "a request whose rebuild is exact was "
@@ -933,6 +938,21 @@ def test_a_drop_is_refused_unless_the_kept_ids_cover_the_kv(why, node, walk, sam
     assert why in rebuilds.refusal(R, node, walk, {"decode_loop": iters}, None)
     rebuilds._kept[NODE][R] = _kept([1, 2], 5, 6)
     assert rebuilds.refusal(R, NODE, DECODE, {"decode_loop": 1}, None) is None, "a request its ids cover was refused"
+
+
+def test_a_request_that_drafts_keeps_the_run_each_verify_step_emits():
+    """A verify step's block holds drafts its sampler refused and tokens past a stop, which the reply never had."""
+    rebuilds = _rebuilds()
+    rebuilds.record(_ran(PREFILL, _rows(R, A)))
+    rebuilds.keep_samples(_batch((R, A)), {}, HostRows((R, A), {"new_token": torch.tensor([5, 0])}))
+
+    rebuilds.keep_samples(_batch((R, A)), {}, HostRows((R, A), {
+        VERIFY_TOKENS: torch.tensor([[6, 7, 8, 9], [1, 2, 3, 4]]), VERIFY_EMITTED: torch.tensor([3, 1]),
+    }))
+
+    assert [list(rebuilds._kept[NODE][rid].sampled) for rid in (R, A)] == [[5, 6, 7, 8], [0, 1]]
+    assert rebuilds.refusal(R, NODE, DECODE, {"decode_loop": 1}, None) is None, "one step emits several ids"
+    assert rebuilds.tokens(R, NODE, None) == 3 + 3, "its rebuild writes the prompt and every id but the last"
 
 
 def test_a_drop_is_refused_until_the_kept_ids_reach_the_host():

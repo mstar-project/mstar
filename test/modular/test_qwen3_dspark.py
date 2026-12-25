@@ -23,6 +23,7 @@ from qwen3_dspark_cpu import (  # noqa: E402
     MASK,
     STOP,
     VOCAB,
+    Driver,
     build_node,
     decode,
     engine,
@@ -106,6 +107,26 @@ def test_greedy_output_is_plain_greedy_whatever_the_drafts(ckpt, k, first_wrong,
     assert set(accepted) <= set(range(want + 1)), accepted
     # only a row's last step, cut by its budget, accepts fewer
     assert accepted[want] >= len(driver.accepted) - len(PROMPTS), accepted
+
+
+def test_a_chat_dropped_before_every_step_writes_the_same_reply(ckpt):
+    """Its rebuild writes the prompt and the tokens its runs emitted, for the target and the drafter. The last of its
+    three drafts is always wrong, so each run ends inside its block."""
+    target, dspark = ckpt
+    refs = _references(target)
+    rid, prompt = next(iter(PROMPTS.items()))
+    model = make_model(target, dspark, 3)
+    eng, sub = engine(model)
+    driver = Driver(eng, model)
+    forced_drafts(refs, lambda j: j == 2)(sub, driver)
+    driver.add(rid, prompt, MAX)
+    driver.prefill([rid])
+    stopped = False
+    while not stopped:
+        driver.rebuild(rid)
+        stopped = driver.step([rid])[rid]
+    assert driver.out[rid] == _replies(refs)[rid]
+    assert set(driver.accepted[:-1]) == {2}, "every run was a whole block or one token"
 
 
 @pytest.mark.parametrize("mode", ["synchronous", "asynchronous"])
