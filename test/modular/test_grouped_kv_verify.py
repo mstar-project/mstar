@@ -23,13 +23,21 @@ from mstar.engine.resources.attn.config import (
 )
 from mstar.engine.resources.base import EngineResourceInfo
 from mstar.engine.resources.kv import manager as manager_mod
-from mstar.engine.resources.kv.config import KVLayout, KVSpec, KVStep, PagedKVConfig
+from mstar.engine.resources.kv.config import (
+    KVLayout,
+    KVReqConfig,
+    KVSpec,
+    KVStep,
+    PagedKVConfig,
+    PrefixSpan,
+    StreamLayout,
+)
 from mstar.engine.resources.kv.manager import KVManager
 from mstar.engine.resources.kv.plan import SINK_PAGE, KVPlanOutput, KVPlanOutputs, SequenceView, build_paged_indptrs
 from mstar.engine.resources.spec import resolve_spec_dependencies
-from mstar.engine.resources.step import BucketKey, SlotLease
+from mstar.engine.resources.step import ALL_SET, BucketKey, SlotLease
 from mstar.engine.state import Array, Attend, Causal, DraftBlock, KVEntry, Positions, Read, Window
-from mstar.engine.state.adapters import build_specs
+from mstar.engine.state.adapters import Rewind, build_specs
 from mstar.platforms import CpuPlatform
 
 
@@ -148,6 +156,39 @@ def test_sliding_window_verify_margin_prevents_premature_eviction_at_boundary():
     assert swa.stored_len == 1081 >= window
     assert stream.stored_len == 1145
     mgr.assert_pages_conserved()
+
+
+def test_a_guaranteed_request_has_room_for_every_verify_step():
+    """Nothing can move a guaranteed request, so its allotment holds all it needs. Its prompt ends on a page boundary,
+    where a verify step's block of 4 opens one page of the window. From 3 tokens short of a page's end it opens a second
+    before the window releases its oldest, and other requests may hold every page the allotment doesn't count."""
+    cfg = PagedKVConfig(num_layers=2, num_kv_heads=1, head_dim=4, max_seq_len=512, max_num_pages=32, page_size=16)
+    cfg.keep_window(32, (1,), verify_span=4)
+    cfg.max_chunk_tokens = {"walk": 16}
+    kv = KVManager(cfg=cfg, name="kv", joint_comm_group=None, transfer_engine_info=None, device=torch.device("cpu"),
+                   dtype=torch.float32)
+    kv.local_loops = {"loop"}
+    # as `Rewind.rows` lays a verified stream out: a block, and the next one already in flight
+    layout = StreamLayout((PrefixSpan(96, 96, "walk"),), growth=(("loop", 1),), scratch=Rewind.scratch(4))
+    kv.ingest_request("r", KVReqConfig(kv_layout={"main": layout}, loop_caps={"loop": 14}, rebuildable=False))
+    kv.ask("r", "LLM", "walk")
+    assert kv.reserve("r", "LLM", "walk", None) is None
+
+    def run(walk, span, after=0):
+        step = KVStep(segments=(Segment("r", "main", span),))
+        ctx = StepContext(("r",), walk, 0, False)
+        ctx.chunk_tokens_after, ctx.reserve_whole_prefill = {"r": after}, ALL_SET
+        assert kv.admit(step, ctx).ok
+        held, allotted = kv._held("r"), kv._allotments["r"].pages
+        assert held <= allotted, f"a step holds {held} pages, and the request was allotted {allotted}"
+        kv.plan(step, ctx)
+        kv.commit(step, ctx)
+
+    for after in range(80, -1, -16):
+        run("walk", 16, after)
+    for kept in (1, 2, 2, 2, 2, 2, 2, 1):
+        run("decode", 4)
+        kv.correct_len("r", "main", kept - 4)
 
 
 def test_keep_window_without_verify_margin_reproduces_underflow_and_validates_span():
