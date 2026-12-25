@@ -13,7 +13,13 @@ from typing import TYPE_CHECKING, NamedTuple
 import numpy as np
 import torch
 
-from mstar.engine.resources.attn.config import AttentionSpec, AttnBackend, SpExchange, VerifyBackend
+from mstar.engine.resources.attn.config import (
+    AttentionSpec,
+    AttnBackend,
+    SpExchange,
+    VerifyBackend,
+    mla_backend,
+)
 from mstar.engine.resources.attn.workspace import WorkspacePool
 from mstar.engine.resources.attn.wrappers import (
     FlashInferDecodeWrapper,
@@ -61,6 +67,7 @@ _BACKEND_KV_CONFIG: dict[AttnBackend, type[KVConfig]] = {
     AttnBackend.XPU_PAGED: PagedKVConfig,
     AttnBackend.AITER: PagedKVConfig,
     AttnBackend.REL_BIAS: PagedKVConfig,
+    AttnBackend.AITER_MLA: PagedKVConfig,
 }
 
 
@@ -189,7 +196,7 @@ def flashinfer_kwargs(kv_config: KVConfig, backend: str, decode_tensor_cores: bo
 # backends whose kernels take 16-bit floats only: FlashInfer, and FlashAttention-3
 # (AITER on ROCm), or FlashInfer where it can't run, for dense
 HALF_ONLY_BACKENDS = frozenset({
-    AttnBackend.FLASHINFER, AttnBackend.FLASHINFER_MLA, AttnBackend.DENSE, AttnBackend.REL_BIAS,
+    AttnBackend.FLASHINFER, AttnBackend.FLASHINFER_MLA, AttnBackend.AITER_MLA, AttnBackend.DENSE, AttnBackend.REL_BIAS,
 })
 
 
@@ -328,7 +335,7 @@ class AttentionManager(AttentionResource):
         """A backend that ignores ``sliding_window``, ``sm_scale``, ``hide_last``, ``position_bias``
         or ``sinks`` would attend with the wrong mask, scale or scores, and one that ignores
         ``verify_backend`` would run a kernel the deployment didn't name; refuse the spec instead."""
-        reads_scale = (AttnBackend.FLASHINFER, AttnBackend.FLASHINFER_MLA, AttnBackend.REL_BIAS)
+        reads_scale = (AttnBackend.FLASHINFER, AttnBackend.FLASHINFER_MLA, AttnBackend.AITER_MLA, AttnBackend.REL_BIAS)
         reads_bias = (AttnBackend.REL_BIAS,)
         for name, set_, readers in (
             ("sliding_window", spec.config.sliding_window is not None, (AttnBackend.FLASHINFER, AttnBackend.REL_BIAS)),
@@ -374,20 +381,25 @@ class AttentionManager(AttentionResource):
         # `shard` is idempotent so both builders can call it
         kv_config = info.dependency(spec.config.kv_cache).config
         windowed = isinstance(kv_config, PagedKVConfig) and len(kv_config.groups) > 1
-        # AUTO on ROCm picks by the cache's page size and by what AITER can't serve, once, so a
-        # declared window or scale resolves to FlashInfer before `_refuse_unread` reads it
-        flashinfer_for = None
-        if spec.config.backend is AttnBackend.AUTO and current_platform.is_rocm():
-            flashinfer_for = aiter_paged_refusal(spec, kv_config, info)
-            if flashinfer_for is not None:
-                logger.info(
-                    "attention %r: AUTO is FlashInfer on ROCm for %s, which AITER's manager can't serve",
-                    spec.resource_key, flashinfer_for,
-                )
-        backend = resolve_attn_backend(
-            spec.config.backend, info.device, getattr(kv_config, "tokens_per_page", None),
-            flashinfer_for=flashinfer_for,
-        )
+        mla = isinstance(kv_config, PagedKVConfig) and kv_config.layout == KVLayout.MLA
+        if spec.config.backend is AttnBackend.AUTO and mla:
+            # an MLA cache has one kernel family per platform, whatever its page size or scale
+            backend = mla_backend(info.device)
+        else:
+            # AUTO on ROCm picks by the cache's page size and by what AITER can't serve, once, so
+            # a declared window or scale resolves to FlashInfer before `_refuse_unread` reads it
+            flashinfer_for = None
+            if spec.config.backend is AttnBackend.AUTO and current_platform.is_rocm():
+                flashinfer_for = aiter_paged_refusal(spec, kv_config, info)
+                if flashinfer_for is not None:
+                    logger.info(
+                        "attention %r: AUTO is FlashInfer on ROCm for %s, which AITER's manager can't serve",
+                        spec.resource_key, flashinfer_for,
+                    )
+            backend = resolve_attn_backend(
+                spec.config.backend, info.device, getattr(kv_config, "tokens_per_page", None),
+                flashinfer_for=flashinfer_for,
+            )
         if spec.config.backend is AttnBackend.AUTO:
             cls._refuse_unread(spec, backend)
         keeps_window = isinstance(kv_config, PagedKVConfig) and window is not None and window < kv_config.max_seq_len
@@ -487,7 +499,34 @@ class AttentionManager(AttentionResource):
             )
             _warn_dense_fallback(reason, backend)
 
+        if backend == AttnBackend.AITER_MLA:
+            if not current_platform.is_rocm() or info.device.type == "cpu":
+                raise RuntimeError(
+                    "attention backend 'aiter_mla' runs on AMD GPUs (ROCm); this "
+                    f"resource targets {info.device} on {current_platform.name}"
+                )
+            # the kernels return no log-sum-exp to merge partials with
+            if kv_config.context_parallel or sp_split_ranks(spec, info) > 1:
+                raise ValueError(
+                    f"attention {spec.resource_key!r}: backend 'aiter_mla' serves neither a "
+                    "context-parallel pool nor steps split over SP ranks"
+                )
+            from mstar.engine.resources.attn.aiter_mla import AiterMLAManager
+
+            return AiterMLAManager(
+                kv_cache=spec.config.kv_cache,
+                device=info.device,
+                dtype=dtype,
+                kv_config=kv_config,
+                sm_scale=spec.config.sm_scale,
+            )
         if backend == AttnBackend.FLASHINFER_MLA:
+            if current_platform.is_rocm() and info.device.type != "cpu":
+                # FlashInfer's MLA kernels JIT-build for NVIDIA only (CPU uses its torch fallback)
+                raise RuntimeError(
+                    f"attention {spec.resource_key!r}: backend 'flashinfer_mla' runs on NVIDIA GPUs; "
+                    "on ROCm name 'auto' or 'aiter_mla'"
+                )
             from mstar.engine.resources.attn.flashinfer_mla import FlashInferMLAManager
 
             return FlashInferMLAManager(
