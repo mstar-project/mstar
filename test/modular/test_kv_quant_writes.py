@@ -75,14 +75,14 @@ def _quantized_bytes(fmt: Fp8KV, k: torch.Tensor, v: torch.Tensor, layer: int) -
 def test_a_plain_pool_writes_through_the_unquantized_scatter():
     """The plain scatter's launch takes no scale argument, so a plain pool's eager write costs what it did before."""
     cache = _cache(PlainKV(torch.bfloat16), 2, 8)
-    assert all(write is kv_cache._kv_scatter_eager for write in cache._kv_writes), (
+    assert all(write is kv_cache._kv_scatter_nhd_eager for write in cache._nhd_writes), (
         "a plain pool would launch the quantizing scatter"
     )
 
 
 def test_an_fp8_layers_write_takes_its_scale_rows_and_e4m3s_largest_value():
     fmt = _fp8(4)
-    write = _cache(fmt, 4, 8)._kv_writes[1]
+    write = _cache(fmt, 4, 8)._nhd_writes[1]
     assert write.func is kv_cache._kv_scatter_nhd_quant_eager and write.keywords["bound"] == 448.0
     k_scale, v_scale = write.keywords["k_scale"], write.keywords["v_scale"]
     assert torch.equal(k_scale, fmt.k_scale[1]) and torch.equal(v_scale, fmt.v_scale[1]), "it took another layer's rows"

@@ -37,12 +37,7 @@ logger = logging.getLogger(__name__)
 
 
 class KVLayout(Enum):
-    # ``[num_layers, max_num_pages, 2, page_size, num_kv_heads, head_dim]``: the keys of a page, then its values
     NHD = "NHD"
-    # ``[num_layers, max_num_pages, page_size, num_kv_heads, 2, head_dim]``: each slot and head's key, then its value.
-    # On SM10x vLLM's decode and verify kernel loads a slot's key and value as one row, for both the rel_bias
-    # backend and draft blocks (`derive_kv_groups`).
-    INTERLEAVED = "INTERLEAVED"
     # Multi-head Latent Attention: one compressed latent per token per layer,
     # ``[num_layers, max_num_pages, page_size, kv_lora_rank + qk_rope_head_dim]``.
     # No K/V axis and a single (replicated) KV head; only query heads shard.
@@ -219,49 +214,22 @@ class PagedKVConfig(KVConfig):
         if self.page_size is not None:
             check_sizes({"page_size": self.page_size})
 
-    @property
-    def context_limit(self) -> int:
-        """Positions a request can keep. The resident and captured block tables address all of max_seq_len."""
-        return self.max_seq_len - self.verify_scratch
-
-    def keep_window(
-        self, window: int | None, layers: tuple[int, ...], verify_span: int = 1, key_block: int | None = None,
-    ) -> None:
+    def keep_window(self, window: int | None, layers: tuple[int, ...]) -> None:
         """Keep about ``window`` tokens per request of ``layers``, some of the pool's, and every
         token of the rest; ``layers`` empty keeps every token of every layer.
 
         A page of either group is the same bytes, so both draw from one arena: with F full and
         S sliding layers, a page holds ``tokens_per_page`` tokens of the full layers or
         ``tokens_per_page·F/S`` of the sliding ones. Derived, it is (S/g)·k, g = gcd(F, S), for
-        the smallest k that puts at least MIN_GROUP_PAGE tokens in a page of either group.
-
-        ``key_block``: the keys a reading kernel loads from one page at a time, so each group's
-        page holds a whole number of them or divides them; a derived page grows k until both
-        groups' do, and a declared ``page_size`` whose groups' don't is refused.
-
-        ``verify_span`` adds a retention margin of ``2 * (verify_span - 1)`` tokens so a
-        speculative verify commit never evicts visible window pages before ``correct_len``
-        rewinds the rejected tail: a stream holds up to ``verify_span - 1`` unsettled entries of
-        each verify step whose correction isn't due yet, two of them where the steps are planned
-        ahead (`RewindRun.set_lag`), and a resident step reads its window off the device's
-        settled length while the host releases by its own (`kv.resident._WindowGroup`)."""
-        if type(verify_span) is not int or verify_span < 1:
-            raise ValueError(f"verify_span must be a positive int, got {verify_span!r}")
+        the smallest k that puts at least MIN_GROUP_PAGE tokens in a page of either group."""
         full = tuple(i for i in range(self.num_layers) if i not in layers)
         if layers and not full:
             raise ValueError("every layer keeps a window; a pool keeps one only beside layers that keep every token")
-
-        def whole_blocks(*pages: int) -> bool:
-            return key_block is None or all(page % key_block == 0 or key_block % page == 0 for page in pages)
-
         if self.page_size is not None:
             tokens = self.page_size
         elif layers:
             g = math.gcd(len(full), len(layers))
-            k = -(-MIN_GROUP_PAGE * g // min(len(full), len(layers)))
-            while not whole_blocks(len(layers) // g * k, len(full) // g * k):
-                k += 1
-            tokens = len(layers) // g * k
+            tokens = len(layers) // g * -(-MIN_GROUP_PAGE * g // min(len(full), len(layers)))
         else:
             tokens = DEFAULT_PAGE_SIZE
         groups = (KVGroup(full, tokens),)
@@ -274,16 +242,8 @@ class PagedKVConfig(KVConfig):
                     f"pages; use a multiple of {step}"
                 )
             page = tokens * len(full) // len(layers)
-            # the window plus the largest unsettled verify tails, in whole pages: a stream
-            # releases its front pages past it at commit
-            budget = window + 2 * max(verify_span - 1, 0)
-            groups += (KVGroup(tuple(layers), page, RetentionPolicy(context_budget=-(-budget // page) * page)),)
-        if not whole_blocks(*(group.page_size for group in groups)):
-            raise ValueError(
-                f"page_size {self.page_size} gives {'/'.join(str(group.page_size) for group in groups)}-token pages, "
-                f"and its attention's kernel loads a page {key_block} keys at a time, so each must be a multiple of "
-                f"{key_block} or divide it; leave page_size unset to derive one"
-            )
+            # the window in whole pages: a stream releases its front pages past it at commit
+            groups += (KVGroup(tuple(layers), page, RetentionPolicy(context_budget=-(-window // page) * page)),)
         self.groups = self._kept_groups = groups
 
     @property
@@ -481,10 +441,10 @@ class PagedKVConfig(KVConfig):
     def storable_formats(self, sp: int) -> frozenset[KVFormatName]:
         """The formats this pool's pages can store on a node of ``sp`` SP ranks.
 
-        A quantized format needs NHD pages, the only ones its scatter kernel writes, whose KV heads split over TP
-        alone, since each rank takes its TP rank's scale rows. They do on a node of one SP rank, or on a pool that
-        places positions over the SP ranks (``context_parallel``). Aux planes are written in the stored dtype with no
-        scale, so a pool with them stores plain formats only.
+        A quantized format needs NHD pages whose KV heads split over TP alone, since each rank takes its TP rank's
+        scale rows. They do on a node of one SP rank, or on a pool that places positions over the SP ranks
+        (``context_parallel``). Aux planes are written in the stored dtype with no scale, so a pool with them stores
+        plain formats only.
         """
         if self.layout == KVLayout.NHD and not self.aux_planes and (sp == 1 or self.context_parallel):
             return self._NHD_FORMATS
@@ -1153,13 +1113,6 @@ class KVSpec(NodeResourceSpec):
 
     def keeps_prefix_cache(self, world_size: int, checkpoint_named: bool) -> bool:
         return isinstance(self.config, PagedKVConfig) and self.config.keeps_prefix_cache(world_size, checkpoint_named)
-
-    @property
-    def restores_prefix(self) -> bool:
-        # a paged pool holds each token's KV, which it serves a hit only from its own cache: one that keeps none (a
-        # drafter's turned off, or off for its window beside a host tier) shuts every cache on its nodes
-        # (`unrestorable`), or a hit there would skip tokens it never saw
-        return isinstance(self.config, PagedKVConfig)
 
     def routing_mirror(self, ctx: RoutingContext):
         """A mirror of the prefix cache where it opens and a walk that keys it runs."""
