@@ -291,6 +291,7 @@ class StepPipeline:
         # ``_await_admit_settled``.
         self._await_admit_settled(self.pending)
         self._count_turn(self.pending)
+        self.lockstep.give_back_leases(self.pending)
         laps.skip()
         # removals held for the journal would otherwise wait out a chain of another node's steps
         self.lockstep.flush_moves(self.pending)

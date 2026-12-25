@@ -3,8 +3,9 @@ import math
 import os
 import threading
 from collections import Counter
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Collection, Iterator, Sequence
 from concurrent.futures import Future, wait
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from itertools import islice
 from typing import TYPE_CHECKING, Any, NamedTuple
@@ -1145,12 +1146,11 @@ class KVManager(AttentionResource):
             prompt = None if rid in self._dropped else sum(span.length for span in chain.spans)
             self._check_positions(step, chain.spans[cursor.done], graph_walk, inputs)
             cursor.custom_positions = inputs.custom_pos_ids is not None
-            if sum(span.length for span in step) != inputs.input_seq_len:
-                self._drop_layout(rid, label, stream, (
-                    f"{graph_walk} writes {inputs.input_seq_len} slots where its "
-                    f"layout's span {cursor.done} has {chain.spans[cursor.done].walk} "
-                    f"write {sum(span.length for span in step)}"
-                ))
+            if disagreement := self._disagreement(stream, graph_walk, inputs):
+                # above one rank, rank 0 also asks as it measures the prompt, so the step drops the layout on every
+                # rank (`apply_cached_prefix`)
+                if self._world_size == 1:
+                    self._drop_layout(rid, label, stream, disagreement)
                 return self._answer(label, cursor, step, 0, prompt)
             if stream.converted:
                 return self._answer(label, cursor, step, stream.stored_len, prompt)
@@ -1559,8 +1559,24 @@ class KVManager(AttentionResource):
         with self._lock:
             stream = self._streams.get(rid, {}).get(self._keyed_label(rid, node_name, graph_walk))
             if stream is not None and stream.span_cursor is not None and not stream.span_cursor.done:
-                self._release_lease(rid, stream)
-                self._recount(rid)
+                with self.giving_back(rid):
+                    self._release_lease(rid, stream)
+
+    @contextmanager
+    def giving_back(self, rid: str) -> Iterator[None]:
+        """Above one rank, for giving back what ``rid`` leased for a step that won't run it. Rank 0 can lease a prefix
+        and give it back before any other rank has held it, and the allotment gives up the pages that another request
+        holds by now. Rank 0 journals that change, and the other ranks take it from the journal alone."""
+        with self._lock:
+            allotment = self._allotments.get(rid)
+            pages = 0 if allotment is None else allotment.pages
+            yield
+            if allotment is not None and allotment.pages != pages:
+                if self.journal is not None:
+                    self.journal(MoveKind.ALLOT, rid, allotment.pages - pages)
+                else:
+                    allotment.pages = pages
+            self._recount(rid)
 
     def page_trail(self) -> tuple[int, ...] | None:
         """The arena's trail when it keeps one, then, when it carries the counts, the requests holding an allotment,
@@ -1608,6 +1624,20 @@ class KVManager(AttentionResource):
         # Otherwise a partly held step doesn't move the position: its walk still runs and advances it.
         cursor.probed = cursor.done
         return CachedPrefix(label, tokens, position, cursor.consumed, prompt)
+
+    @staticmethod
+    def _disagreement(stream: CacheStream, graph_walk: str, inputs) -> str | None:
+        """How the walk's length differs from the one its layout gives, if it does."""
+        chain, cursor = stream.chain, stream.span_cursor
+        if chain is None or cursor.done >= len(chain.spans):
+            return None
+        length = sum(span.length for span in cursor.next_step(graph_walk))
+        if length == inputs.input_seq_len:
+            return None
+        return (
+            f"{graph_walk} writes {inputs.input_seq_len} slots where its layout's span {cursor.done} has "
+            f"{chain.spans[cursor.done].walk} write {length}"
+        )
 
     def _drop_layout(
         self, rid: str, label: str, stream: CacheStream, disagreement: str,
@@ -1664,7 +1694,13 @@ class KVManager(AttentionResource):
                         cursor.next_step(graph_walk), chain.spans[cursor.done], graph_walk, inputs,
                     )
             stream = self._streams.get(rid, {}).get(label)
-            if stream is None or stream.lease is None or stream.stored_len:
+            if stream is None:
+                return
+            if self._world_size > 1 and prefix is not None:
+                if disagreement := self._disagreement(stream, graph_walk, inputs):
+                    self._drop_layout(rid, label, stream, disagreement)
+                    return
+            if stream.lease is None or stream.stored_len:
                 return
             if prefix is None:
                 self._drop_layout(rid, label, stream, f"{graph_walk} writes unprobed")
@@ -5015,7 +5051,8 @@ class KVManager(AttentionResource):
             unused = borrowable = 0
             for rid, allotment in self._allotments.items():
                 charged = sum(
-                    n for states in self._states.values() for (holder, _), n in states.held.items() if holder == rid
+                    hold.charged for states in self._states.values() for (holder, _), hold in states.held.items()
+                    if holder == rid and not hold.lent
                 )
                 assert allotment.for_state == charged, (
                     f"{rid}'s leases charged it {charged} pages for the states it holds, but its allotment counts "
@@ -6068,7 +6105,11 @@ class KVManager(AttentionResource):
                 else:
                     self._flip(rid, count)
             elif kind == MoveKind.ALLOT:
-                self._claim(rid, count)
+                if count > 0:
+                    self._claim(rid, count)
+                else:
+                    self._allotments[rid].pages += count
+                    self._recount(rid)
             elif kind == MoveKind.WAIT:
                 if rid not in self._allotments:
                     raise RuntimeError(

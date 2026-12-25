@@ -27,6 +27,7 @@ from mstar.engine.resources.base import (
 )
 from mstar.engine.resources.kv.keys import fingerprint
 from mstar.engine.resources.kv.manager import _DEBUG_ASSERTS
+from mstar.engine.resources.kv.state_pages import StateHold
 from mstar.engine.resources.recurrent.config import (
     RecurrentStateConfig,
     RecurrentStateSpec,
@@ -983,8 +984,8 @@ class RecurrentStatePool(Resource):
                 if not self._can_restore(rid, label):
                     return None
                 lease = self._take_snapshot(rid, label, keys, hit)
-            charged = 0 if lease.pages is None else self._states.held[rid, lease.pages[0]]
-        return CachedSnapshot(lease.pages, lease.tokens, lease.hit, charged)
+            held = StateHold(0) if lease.pages is None else self._states.held[rid, lease.pages[0]]
+        return CachedSnapshot(lease.pages, lease.tokens, lease.hit, *held)
 
     def adopt_cached_prefix(
         self, rid: str, node_name: str, graph_walk: str, lease: CachedSnapshot, caught_up: bool,
@@ -1014,7 +1015,7 @@ class RecurrentStatePool(Resource):
                     f"({tokens} tokens) for {rid}/{label}; this rank holds {found} under its key"
                 )
             if pages is not None:
-                self._states.hold(rid, pages, lease.charged)
+                self._states.hold(rid, pages, lease.charged, lease.lent)
             self._leases[rid] = SnapshotLease(label, pages, tokens, hit)
         return True
 
@@ -1031,7 +1032,8 @@ class RecurrentStatePool(Resource):
         with self._lock:
             lease = self._leases.get(rid)
             if lease is not None and lease.label == label:
-                self._drop_lease(rid, again=True)
+                with self._kv.giving_back(rid):
+                    self._drop_lease(rid, again=True)
 
     @staticmethod
     def _cut(prefix: CachedPrefix, tokens: int) -> CachedPrefix:

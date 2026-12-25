@@ -186,11 +186,12 @@ class CachedLease:
 class CachedSnapshot(CachedLease):
     """Rank 0's lease of the recurrent state under a stream's cached prefix, which a TP follower takes as given:
     the KV ``pages`` that hold it (None where none fits), the ``tokens`` it restores, the KV cache's ``hit`` it was
-    cut from, and how many of the pages were ``charged`` to the request's allotment."""
+    cut from, and what the lease costs the request (``charged`` and ``lent``, as in `StateHold`)."""
     pages: list[int] | None
     tokens: int
     hit: int
     charged: int = 0
+    lent: bool = False
 
 
 class Residency(IntEnum):

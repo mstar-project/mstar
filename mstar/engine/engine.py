@@ -2129,7 +2129,7 @@ class Engine:
     def release_cached_prefix(self, batch: ExecutingBatch) -> None:
         """Give back the leases of a step this rank built and won't run."""
         ctx = batch.step_context
-        for rid in batch.request_ids:
+        for rid in (*batch.request_ids, *batch.cached_rids):
             self._runner.release_cached_prefix(rid, batch.node_name, ctx.walk_of(rid))
 
     def drop_cached_prefix(self, head: ScheduleTPNode) -> None:
