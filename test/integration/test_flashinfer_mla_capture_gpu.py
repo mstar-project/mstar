@@ -88,9 +88,9 @@ def test_a_replan_for_fewer_tokens_replays_as_it_runs_eager(rows, tokens, lens):
 
     eager = _wrapper(rows, tokens, cuda_graph=False)
     _plan(eager, rows, lens)
-    want = eager.run(q_nope, q_pe, cache)
     real = sum(lens)
-    torch.testing.assert_close(out[:real], want[:real], atol=2e-2, rtol=2e-2)
+    want = eager.run(q_nope[:real], q_pe[:real], cache)  # an eager plan runs its queries alone
+    torch.testing.assert_close(out[:real], want, atol=2e-2, rtol=2e-2)
 
 
 def test_a_plan_past_the_captures_tokens_is_refused():

@@ -108,6 +108,9 @@ class LLMSubmodule(SampledTokenDecoder):
     # 4096 gives back most of the short-prompt TTFT gain and doubles decode
     # ITL p99 at c48
     MAX_BATCH_TOKENS = 2048
+    # up to that budget: a deployment that raises it sets a longer ladder with
+    # `prefill_token_buckets`
+    PREFILL_MEDIA_TOKEN_BUCKETS = [64, 128, 256, 512, 1024, 2048]
     # A mixed step captures only the ladder's powers of two and one slack
     # bucket, a decode batch's width above the default budget (2176): where a
     # step's decode rows leave its prompt less than `min_chunk_tokens` of the
@@ -188,7 +191,6 @@ class LLMSubmodule(SampledTokenDecoder):
         ``t * h' * w'`` tokens, so the cursor advances by the real amount and
         the position resource is handed the total.
         """
-        # built on the host: the scaffold moves them, and a chunk's cut rebuilds them
         return layout_position_ids(layout, self._merge_size, num_tokens, start)
 
     def resident_walks(self) -> frozenset[str]:
@@ -400,9 +402,8 @@ class VisionEncoderSubmodule(PackedBlockLoopEncoder):
     gets a step of its own (`cg_key_info`).
     """
 
-    # 16384 patches merge to the LLM's 4096 media-walk bucket; a larger step
-    # runs uncaptured. 12288 holds a 30 s video at 2 fps (~11.8k patches),
-    # which 16384 pads by 39%.
+    # 16384 patches are one 2048 x 2048 image, and a larger step runs uncaptured.
+    # 12288 holds a 30 s video at 2 fps (~11.8k patches), which 16384 pads by 39%.
     BLOCK_LOOP_PATCH_BUCKETS = [256, 512, 1024, 2048, 4096, 8192, 12288, 16384]
     # They share one replay, so a burst of image requests pays the per-step
     # host cost once per this many, not per image.

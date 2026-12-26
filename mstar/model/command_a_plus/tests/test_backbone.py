@@ -78,8 +78,10 @@ def attend_last(q, k, v, window=None):
         mask &= keys > queries - window
     repeats = q.shape[1] // k.shape[1]
     k, v = k.repeat_interleave(repeats, 1), v.repeat_interleave(repeats, 1)
+    # contiguous: on PyTorch 2.14 this runs on cuDNN, which needs 16-byte aligned rows, and the tiny
+    # config's fused projection leaves q's rows at 8
     return F.scaled_dot_product_attention(
-        q.transpose(0, 1), k.transpose(0, 1), v.transpose(0, 1), attn_mask=mask,
+        q.transpose(0, 1).contiguous(), k.transpose(0, 1), v.transpose(0, 1), attn_mask=mask,
     ).transpose(0, 1).contiguous()
 
 
