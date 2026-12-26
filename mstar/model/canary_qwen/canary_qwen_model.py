@@ -313,7 +313,8 @@ class CanaryQwenModel(Model):
         )}}
         layout = media_layout(pads)
         return ProcessPromptOutput(
-            {"audio": [samples], "text_inputs": [pads.ids]}, {MEDIA_LAYOUT: layout, "state_layout": state_layout},
+            {"audio_inputs": [], "audio": [samples], "text_inputs": [pads.ids]},
+            {MEDIA_LAYOUT: layout, "state_layout": state_layout},
         )
 
     def kv_labels(self) -> dict[str, dict[str, KVLabel]]:

@@ -1129,7 +1129,10 @@ class Model(ABC):
             NameToTensorList with tensors to MERGE into the request's
             tensor dict.  Typically includes ``text_inputs`` plus any
             model-specific derived tensors.  The returned dict is merged
-            into the existing ``tensors`` dict via ``dict.update``.
+            into the existing ``tensors`` dict via ``dict.update``.  Return
+            ``[]`` under an upload's name when no node reads it. It has to
+            go if a returned tensor shares its memory, since Mooncake refuses
+            to register the same memory twice.
         """
         pass
 

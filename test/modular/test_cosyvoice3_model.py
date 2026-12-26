@@ -269,7 +269,8 @@ def test_process_prompt_modes_and_token_limits(model):
     )
     tok = _Tokenizer()
     expected = torch.cat([tok(f"{SYSTEM_PROMPT}{END_OF_PROMPT}ref words"), tok("one two three")])
-    assert set(zero.new_input_tensors) == {TEXT_INPUTS, "ref_audio"}
+    assert set(zero.new_input_tensors) == {"audio_inputs", TEXT_INPUTS, "ref_audio"}
+    assert zero.new_input_tensors["audio_inputs"] == [], "the clip shares the upload's memory"
     assert torch.equal(zero.new_input_tensors[TEXT_INPUTS][0], expected)
     assert zero.new_input_tensors["ref_audio"][0].shape == clip.shape
     # 2x and 20x the text's 3 tokens; the voice key is the clip's content hash

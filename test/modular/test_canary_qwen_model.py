@@ -218,6 +218,7 @@ def test_prompt_ids():
     def ids(**kwargs):
         out = model.process_prompt(generic, ["audio", "text"], ["text"], tensors=tensors, **kwargs)
         row = out.new_input_tensors["text_inputs"][0].tolist()
+        assert out.new_input_tensors["audio_inputs"] == [], "the samples share the upload's memory"
         # the prompt holds the clip's frames, so it's laid out as rows (never keyed for prefix reuse)
         span, = out.metadata["state_layout"]["kv_cache"]["main"].spans
         assert (span.kind, span.walk, span.length) == ("rows", PREFILL_WALK, len(row))
