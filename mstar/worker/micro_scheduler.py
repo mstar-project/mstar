@@ -1130,11 +1130,13 @@ class MicroScheduler:
 
     def _waiting_rebuilds(self) -> Iterator[tuple[str, int, RebuildCursor]]:
         """(node, rid, cursor) of each rebuild whose next chunk could run now: its request isn't held, failed,
-        being removed, or in a step in flight."""
+        being removed, waiting for room, or in a step in flight."""
         now = time.monotonic()
         held, stopped, in_flight = self.admission.held_until, self.lifecycle.no_new_work(), self.in_flight_rids
+        parked = self.admission.parked
         for (node, rid), cursor in self._cursors_here():
-            if rid not in in_flight and rid not in stopped and held.get(rid, 0.0) <= now:
+            if (rid not in in_flight and rid not in stopped and held.get(rid, 0.0) <= now
+                    and rid not in parked.get(node, ())):
                 yield node, rid, cursor
 
     def _cursors_here(self) -> Iterator[tuple[tuple[str, int], RebuildCursor]]:
