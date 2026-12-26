@@ -308,6 +308,10 @@ class RecurrentStateConfig:
     # The KV cache whose hits this pool restores the state for. While that cache is open, prompts save their state at
     # its page boundaries, in its pages (`StatePages`). None where no kernel here can write a state to save.
     kv_cache: str | None = None
+    # The model's own kernels write the states to save, as they write the blocks themselves (`ShortConv`): each step's
+    # addressing stages their slots on the device (`RecurrentAddressing.snapshot_rows`), and no resource over the pool
+    # writes them.
+    caller_snapshots: bool = False
 
     # The pool this one takes its size from, unless the deployment sizes this one, for state every request holds
     # beside its state there: a paged KV pool, whose pages give this pool a slot per label for each request they could
@@ -413,6 +417,11 @@ class RecurrentStateSpec(NodeResourceSpec):
         # A captured step's padding rows write the states they save to the sink slot.
         del world_size, checkpoint_named
         return self.config.kv_cache is not None and not self.config.disable_sink_slot
+
+    @property
+    def writes_prefix_snapshots(self) -> bool:
+        # its own snapshots, which the model's kernels write beside its blocks
+        return self.config.caller_snapshots
 
     @property
     def restores_prefix(self) -> bool:
