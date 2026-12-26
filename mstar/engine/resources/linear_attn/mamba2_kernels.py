@@ -22,6 +22,8 @@ from __future__ import annotations
 
 import logging
 import math
+from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import Any
 
 import torch
@@ -35,6 +37,7 @@ logger = logging.getLogger(__name__)
 PAD_SLOT_ID = -1
 _MAMBA_CHUNK_SIZE = 256
 _TORCH_CHUNK_SIZE = 64
+MAMBA2_PREFILL_CHUNK = 128
 
 
 @triton.jit
@@ -419,3 +422,250 @@ def mamba2_scan_batched(
         return_final_states=True,
     )
     return y.to(x.dtype), final.float()
+
+
+
+
+# ---------------------------------------------------------------------------
+# CUDA-graph-capturable packed varlen Mamba-2 prefill (vendored vLLM SSD)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class Mamba2Varlen:
+    """Device view of a packed varlen Mamba-2 prefill layout (see ``mamba2_varlen_layout``)."""
+
+    num_spans: int
+    num_chunks: int
+    chunk: int
+    cu_seqlens: torch.Tensor            # [N + 1] int32
+    last_chunk_indices: torch.Tensor    # [N] int32
+    final_chunk_indices: torch.Tensor   # [N] int32 (-1 for 0-span rows)
+    cu_chunk_seqlens: torch.Tensor      # [num_chunks + 1] int32
+    seq_idx: torch.Tensor               # [num_chunks] int32
+    snap_chunk_idx: torch.Tensor | None = None  # [2 * N] int32 (-1: none)
+    snap_slot: torch.Tensor | None = None       # [2 * N] int32
+
+
+def mamba2_static_chunks(
+    num_spans: int,
+    num_tokens: int,
+    chunk: int = MAMBA2_PREFILL_CHUNK,
+    *,
+    has_snapshots: bool = False,
+) -> int:
+    """Chunk-table capacity holding any split of ``num_tokens`` across ``num_spans`` spans.
+
+    When prefix snapshots are enabled, up to two snapshot boundaries per row may split
+    chunks, adding at most two chunks per row.
+    """
+    per_span = 3 if has_snapshots else 1
+    return max(1, num_tokens // chunk + per_span * num_spans)
+
+
+def mamba2_varlen_layout(
+    spans: Sequence[int],
+    num_tokens: int | None = None,
+    chunk: int = MAMBA2_PREFILL_CHUNK,
+    snapshots: Sequence[tuple[int, int, int]] | None = None,
+    null_slot_id: int = PAD_SLOT_ID,
+) -> list[int]:
+    """Pack varlen chunk metadata and optional snapshot targets into one flat ``int32`` list.
+
+    Chunks never cross sequence boundaries and split at any requested snapshot offset so
+    every snapshot sits on a chunk end. When ``num_tokens`` is given (a capture bucket),
+    trailing chunks are padded with 0-length spans to ``mamba2_static_chunks(...)`` so a
+    captured graph replays any token split with fixed launch geometry.
+    """
+    n = len(spans)
+    has_snaps = snapshots is not None
+    row_snaps: dict[int, list[tuple[int, int]]] = {}
+    if snapshots:
+        for row_idx, offset, slot in snapshots:
+            row_snaps.setdefault(int(row_idx), []).append((int(offset), int(slot)))
+        for entries in row_snaps.values():
+            entries.sort(key=lambda item: item[0])
+
+    cu_seqlens: list[int] = [0]
+    last_chunk_indices: list[int] = []
+    final_chunk_indices: list[int] = []
+    cu_chunk_seqlens: list[int] = [0]
+    seq_idx: list[int] = []
+    snap_chunk_idx = [-1] * (2 * n) if has_snaps else []
+    snap_slot = [null_slot_id] * (2 * n) if has_snaps else []
+
+    pos = 0
+    for row_idx, raw_len in enumerate(spans):
+        length = max(int(raw_len), 0)
+        row_start = pos
+        pos += length
+        cu_seqlens.append(pos)
+
+        entries = row_snaps.get(row_idx, ())
+        if entries:
+            assert len(entries) <= 2, (row_idx, entries)
+            for off, _ in entries:
+                assert 0 < off <= length, (row_idx, off, length)
+
+        if length == 0:
+            last_chunk_indices.append(len(seq_idx) - 1)
+            final_chunk_indices.append(-1)
+            continue
+
+        by_off: dict[int, list[int]] = {}
+        for off, slot in entries:
+            by_off.setdefault(off, []).append(slot)
+        stops = sorted({*by_off.keys(), length})
+        cur = 0
+        snap_cursor = 0
+        for stop in stops:
+            while cur < stop:
+                nxt = min(cur + chunk, stop)
+                cu_chunk_seqlens.append(row_start + nxt)
+                seq_idx.append(row_idx)
+                cur = nxt
+            if stop in by_off:
+                chunk_id = len(seq_idx) - 1
+                for slot in by_off[stop]:
+                    at = 2 * row_idx + snap_cursor
+                    assert snap_cursor < 2, (row_idx, entries)
+                    snap_chunk_idx[at] = chunk_id
+                    snap_slot[at] = slot
+                    snap_cursor += 1
+        last_chunk_indices.append(len(seq_idx) - 1)
+        final_chunk_indices.append(len(seq_idx) - 1)
+
+    if num_tokens is not None:
+        cap = mamba2_static_chunks(n, num_tokens, chunk, has_snapshots=has_snaps)
+        cur_chunks = len(seq_idx)
+        assert cur_chunks <= cap and pos <= num_tokens, (cur_chunks, cap, pos, num_tokens)
+    else:
+        cap = max(1, len(seq_idx))
+
+    pad_seq = seq_idx[-1] if seq_idx else 0
+    while len(seq_idx) < cap:
+        cu_chunk_seqlens.append(pos)
+        seq_idx.append(pad_seq)
+
+    return [
+        *cu_seqlens,
+        *last_chunk_indices,
+        *final_chunk_indices,
+        *snap_chunk_idx,
+        *snap_slot,
+        *cu_chunk_seqlens,
+        *seq_idx,
+    ]
+
+
+def mamba2_varlen_view(
+    layout: torch.Tensor,
+    num_spans: int,
+    *,
+    chunk: int = MAMBA2_PREFILL_CHUNK,
+    has_snapshots: bool = False,
+) -> Mamba2Varlen:
+    """Slice a device ``layout`` tensor (from ``mamba2_varlen_layout``) into a :class:`Mamba2Varlen`."""
+    n = num_spans
+    s = 4 * n if has_snapshots else 0
+    num_chunks = (layout.numel() - (3 * n + 2) - s) // 2
+    p0 = n + 1
+    p1 = p0 + n
+    p2 = p1 + n
+    if has_snapshots:
+        snap_chunk_idx = layout[p2 : p2 + 2 * n]
+        snap_slot = layout[p2 + 2 * n : p2 + 4 * n]
+        p3 = p2 + 4 * n
+    else:
+        snap_chunk_idx = None
+        snap_slot = None
+        p3 = p2
+    p4 = p3 + num_chunks + 1
+    return Mamba2Varlen(
+        num_spans=n,
+        num_chunks=num_chunks,
+        chunk=chunk,
+        cu_seqlens=layout[0:p0],
+        last_chunk_indices=layout[p0:p1],
+        final_chunk_indices=layout[p1:p2],
+        cu_chunk_seqlens=layout[p3:p4],
+        seq_idx=layout[p4 : p4 + num_chunks],
+        snap_chunk_idx=snap_chunk_idx,
+        snap_slot=snap_slot,
+    )
+
+
+def mamba2_varlen_prefill(
+    x: torch.Tensor,
+    dt: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    c: torch.Tensor,
+    ssm_pool: torch.Tensor,
+    slot_indices: torch.Tensor,
+    has_state: torch.Tensor,
+    varlen: Mamba2Varlen,
+    *,
+    d: torch.Tensor | None = None,
+    dt_bias: torch.Tensor | None = None,
+    dt_softplus: bool = True,
+    time_step_limit: tuple[float, float] = (0.0, float("inf")),
+    pad_slot_id: int = PAD_SLOT_ID,
+    null_slot_id: int = PAD_SLOT_ID,
+    has_initial_states: bool = True,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """CUDA-graph-capturable packed varlen Mamba-2 (SSD) prefill over ``ssm_pool``.
+
+    Delegates to the vendored vLLM varlen SSD kernels in :mod:`mstar.utils.mamba_ssd`,
+    reading per-row initial states directly from ``ssm_pool``, updating final states in
+    place, and scattering any prefix-cache snapshots from chunk-boundary states.
+    """
+    from mstar.utils.mamba_ssd import (
+        mamba_chunk_scan_combined_varlen,
+        scatter_chunk_states,
+    )
+
+    if out is None:
+        out = x.new_zeros(x.shape)
+    need_snaps = varlen.snap_chunk_idx is not None and varlen.snap_slot is not None
+    states = mamba_chunk_scan_combined_varlen(
+        x=x,
+        dt=dt,
+        A=a.float(),
+        B=b,
+        C=c,
+        chunk_size=varlen.chunk,
+        cu_seqlens=varlen.cu_seqlens,
+        cu_chunk_seqlens=varlen.cu_chunk_seqlens,
+        last_chunk_indices=varlen.last_chunk_indices,
+        seq_idx=varlen.seq_idx,
+        out=out,
+        D=d,
+        z=None,
+        dt_bias=dt_bias,
+        initial_states=ssm_pool if has_initial_states else None,
+        initial_state_indices=slot_indices if has_initial_states else None,
+        has_initial_state=has_state if has_initial_states else None,
+        dt_softplus=dt_softplus,
+        dt_limit=time_step_limit,
+        return_intermediate_states=need_snaps,
+        state_dtype=ssm_pool.dtype,
+        final_states_out=ssm_pool,
+        final_state_indices=slot_indices,
+        final_chunk_indices=varlen.final_chunk_indices,
+        pad_slot_id=pad_slot_id,
+        null_slot_id=null_slot_id,
+    )
+    if need_snaps:
+        assert states is not None
+        assert varlen.snap_chunk_idx is not None and varlen.snap_slot is not None
+        scatter_chunk_states(
+            ssm_pool,
+            states,
+            varlen.snap_chunk_idx,
+            varlen.snap_slot,
+            pad_slot_id=pad_slot_id,
+            null_slot_id=null_slot_id,
+        )
+    return out

@@ -26,7 +26,7 @@ from mstar.utils.h2d import to_device_nonblocking
 
 # Must match `BLOCK_M` in mstar/utils/causal_conv1d/kernels.py, which passes it
 # as an explicit constexpr rather than autotuning it.
-_CONV_BLOCK_M = 8
+CONV_BLOCK_M = 8
 
 
 class GDNWrapper(ABC):
@@ -105,12 +105,12 @@ class ConvMetadata:
     token_chunk_offset_ptr: torch.Tensor
 
 
-def _conv_programs(spans: Sequence[int]) -> tuple[list[int], list[int]]:
-    """The varlen conv kernel's programs over rows ``spans``: one per ``_CONV_BLOCK_M`` chunk of each
+def conv_programs(spans: Sequence[int]) -> tuple[list[int], list[int]]:
+    """The varlen conv kernel's programs over rows ``spans``: one per ``CONV_BLOCK_M`` chunk of each
     row, as (row, chunk) pairs."""
     rows, offsets = [], []
     for row, span in enumerate(spans):
-        chunks = -(-span // _CONV_BLOCK_M)  # ceil
+        chunks = -(-span // CONV_BLOCK_M)  # ceil
         rows.extend([row] * chunks)
         offsets.extend(range(chunks))
     return rows, offsets
@@ -119,12 +119,12 @@ def _conv_programs(spans: Sequence[int]) -> tuple[list[int], list[int]]:
 def conv_metadata(spans: Sequence[int], device: torch.device) -> ConvMetadata:
     """``ConvMetadata`` for an eager conv over rows ``spans``, sized to them, uploaded in one copy:
     without it the kernel builds it in its grid lambda, a host sync per call."""
-    rows, offsets = _conv_programs(spans)
+    rows, offsets = conv_programs(spans)
     block = to_device_nonblocking(np.array(rows + offsets, dtype=np.int32), device)
     needed = len(rows)
     batch_ptr, offset_ptr = block[:needed], block[needed:]
     return ConvMetadata(
-        nums_dict={_CONV_BLOCK_M: {
+        nums_dict={CONV_BLOCK_M: {
             "tot": needed, "mlist_len": needed, "mlist": None, "offsetlist": None,
             "batch_ptr": batch_ptr, "token_chunk_offset_ptr": offset_ptr,
         }},
@@ -199,8 +199,8 @@ class GDNPrefillWrapper(GDNWrapper):
         self, spans: list[int],
     ):
         # Build Launch geometry for this step's conv; see `ConvMetadata`
-        block = _CONV_BLOCK_M
-        rows, offsets = _conv_programs(spans)
+        block = CONV_BLOCK_M
+        rows, offsets = conv_programs(spans)
 
         needed = len(rows)
         if self._accelerator_graph:

@@ -450,3 +450,243 @@ def test_plan_uses_host_addressing_without_device_readback(monkeypatch):
     y = manager.run(x, dt, b, c_in, layer, prm["a_log"], prm["d"], prm["dt_bias"])
     assert y.shape == x.shape
     pool.commit(rstep, c)
+
+
+def test_mamba2_varlen_layout_and_view():
+    """mamba2_varlen_layout packs chunk boundaries and snapshots with fixed capture capacity."""
+    from mstar.engine.resources.linear_attn.mamba2_kernels import (
+        MAMBA2_PREFILL_CHUNK,
+        mamba2_static_chunks,
+        mamba2_varlen_layout,
+        mamba2_varlen_view,
+    )
+
+    spans = [150, 0, 128, 17]
+    snaps = [(0, 48, 7), (0, 128, 8), (2, 128, 9)]
+    raw = mamba2_varlen_layout(
+        spans, num_tokens=384, chunk=MAMBA2_PREFILL_CHUNK, snapshots=snaps, null_slot_id=SINK_SLOT,
+    )
+    cap = mamba2_static_chunks(len(spans), 384, MAMBA2_PREFILL_CHUNK, has_snapshots=True)
+    assert len(raw) == (3 * 4 + 2) + 4 * 4 + 2 * cap
+
+    view = mamba2_varlen_view(torch.tensor(raw, dtype=torch.int32), len(spans), has_snapshots=True)
+    assert view.num_chunks == cap
+    assert view.cu_seqlens.tolist() == [0, 150, 150, 278, 295]
+    assert view.last_chunk_indices.tolist() == [2, 2, 3, 4]
+    assert view.final_chunk_indices.tolist() == [2, -1, 3, 4]
+    # Row 0 splits at 48, 128, 150. Row 2 is [150, 278), row 3 is [278, 295), and tail chunks are 0-len.
+    assert view.cu_chunk_seqlens[:6].tolist() == [0, 48, 128, 150, 278, 295]
+    assert all(x == 295 for x in view.cu_chunk_seqlens[6:].tolist())
+    assert view.seq_idx[:5].tolist() == [0, 0, 0, 2, 3]
+    assert view.snap_chunk_idx.tolist() == [0, 1, -1, -1, 3, -1, -1, -1]
+    assert view.snap_slot.tolist() == [7, 8, SINK_SLOT, SINK_SLOT, 9, SINK_SLOT, SINK_SLOT, SINK_SLOT]
+
+
+def test_mamba2_can_capture_step_rejects_small_snapshot_page():
+    """Prefill capture declines when prefix caching uses pages smaller than conv_width."""
+    from types import SimpleNamespace
+
+    from mstar.engine.resources.linear_attn.config import LinearAttnStep
+
+    geom = Mamba2Geometry(num_heads=4, head_dim=8, state_size=8, n_groups=2, conv_kernel_size=4)
+    mgr = Mamba2Manager(
+        config=LinearAttnConfig(variant="mamba2", recurrent_state="mamba_state"),
+        geometry=geom,
+        num_layers=1,
+        state_dtype=torch.float32,
+        has_sink=True,
+        device=torch.device("cuda"),
+    )
+    prefill = LinearAttnStep(segments=(Segment("r1", "main", 32),))
+    decode = LinearAttnStep(segments=(Segment("r1", "main", 1),))
+
+    mgr._pool = SimpleNamespace(
+        config=SimpleNamespace(prefix_slots=8),
+        keyed_walks=lambda label: frozenset({"predict"}),
+        chunk_alignment=2,
+    )
+    assert mgr.can_capture_step(prefill) is False
+    assert mgr.can_capture_step(decode) is True
+
+    mgr._pool = SimpleNamespace(
+        config=SimpleNamespace(prefix_slots=8),
+        keyed_walks=lambda label: frozenset({"predict"}),
+        chunk_alignment=16,
+    )
+    assert mgr.can_capture_step(prefill) is True
+
+    # Without a sink slot, padded snapshot indices would be negative.
+    mgr_no_sink = Mamba2Manager(
+        config=LinearAttnConfig(variant="mamba2", recurrent_state="mamba_state"),
+        geometry=geom,
+        num_layers=1,
+        state_dtype=torch.float32,
+        has_sink=False,
+        device=torch.device("cuda"),
+    )
+    mgr_no_sink._pool = mgr._pool
+    assert mgr_no_sink.can_capture_step(prefill) is False
+    assert mgr_no_sink.can_capture_step(decode) is True
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton varlen Mamba-2 prefill needs a GPU")
+def test_mamba2_varlen_prefill_matches_sequential_and_captures_cuda_graph():
+    """Triton varlen prefill matches sequential reference (with initial states, mid-chunk & chunk-end
+    snapshots, and padding rows) and replays accurately inside a captured CUDA graph."""
+    from mstar.engine.resources.linear_attn.mamba2_kernels import (
+        MAMBA2_PREFILL_CHUNK,
+        mamba2_varlen_layout,
+        mamba2_varlen_prefill,
+        mamba2_varlen_view,
+    )
+
+    torch.manual_seed(0)
+    dev, dtype = "cuda", torch.bfloat16
+    # TLP exact geometry: 96 heads x 80 head_dim (non-power-of-2), 8 groups, state_size=128.
+    h, p, g, n = 96, 80, 8, 128
+    a = -torch.exp(torch.randn(h, device=dev) * 0.5 - 1.0)
+    d = torch.randn(h, device=dev, dtype=dtype) * 0.1
+    dt_bias = torch.randn(h, device=dev) * 0.5 - 2.0
+
+    bucket_tokens = 384
+    bs = 4
+    max_slots = 16
+    x_buf = torch.zeros(bucket_tokens, h, p, device=dev, dtype=dtype)
+    dt_buf = torch.zeros(bucket_tokens, h, device=dev, dtype=dtype)
+    b_buf = torch.zeros(bucket_tokens, g, n, device=dev, dtype=dtype)
+    c_buf = torch.zeros(bucket_tokens, g, n, device=dev, dtype=dtype)
+    slots_buf = torch.zeros(bs, dtype=torch.int32, device=dev)
+    has_state_buf = torch.zeros(bs, dtype=torch.bool, device=dev)
+    pool = torch.zeros(max_slots, h, p, n, device=dev, dtype=torch.float32)
+
+    cap_layout = mamba2_varlen_layout(
+        [96, 96, 96, 96], num_tokens=bucket_tokens, chunk=MAMBA2_PREFILL_CHUNK, snapshots=(), null_slot_id=SINK_SLOT,
+    )
+    layout_buf = torch.tensor(cap_layout, dtype=torch.int32, device=dev)
+    varlen = mamba2_varlen_view(layout_buf, bs, chunk=MAMBA2_PREFILL_CHUNK, has_snapshots=True)
+
+    # Warmup + capture one CUDA graph over static buffers.
+    out_buf = mamba2_varlen_prefill(
+        x_buf, dt_buf, a, b_buf, c_buf, pool, slots_buf, has_state_buf, varlen,
+        d=d, dt_bias=dt_bias, null_slot_id=SINK_SLOT,
+    )
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out_buf = mamba2_varlen_prefill(
+            x_buf, dt_buf, a, b_buf, c_buf, pool, slots_buf, has_state_buf, varlen,
+            d=d, dt_bias=dt_bias, null_slot_id=SINK_SLOT,
+        )
+
+    # Replay with uneven spans, a 0-span padding row, mixed has_state, and mid-chunk (48, 144) + chunk-end (128) snaps.
+    spans = [160, 17, 128, 0]
+    row_slots = [1, 2, 3, SINK_SLOT]
+    row_has_state = [False, True, True, False]
+    snaps = [(0, 48, 10), (0, 144, 11), (2, 128, 12)]
+
+    pool.zero_()
+    init_states = [None, torch.randn(h, p, n, device=dev) * 0.1, torch.randn(h, p, n, device=dev) * 0.1, None]
+    for r, h0 in enumerate(init_states):
+        if h0 is not None:
+            pool[row_slots[r]].copy_(h0)
+
+    x_buf.zero_()
+    dt_buf.zero_()
+    b_buf.zero_()
+    c_buf.zero_()
+    refs = []
+    pos = 0
+    for r, span in enumerate(spans):
+        if span == 0:
+            refs.append(None)
+            continue
+        xr = torch.randn(span, h, p, device=dev, dtype=dtype) * 0.2
+        dtr = torch.randn(span, h, device=dev, dtype=dtype) * 0.5
+        br = torch.randn(span, g, n, device=dev, dtype=dtype) * 0.2
+        cr = torch.randn(span, g, n, device=dev, dtype=dtype) * 0.2
+        x_buf[pos : pos + span].copy_(xr)
+        dt_buf[pos : pos + span].copy_(dtr)
+        b_buf[pos : pos + span].copy_(br)
+        c_buf[pos : pos + span].copy_(cr)
+        refs.append(mamba2_scan_sequential(xr, dtr, a, br, cr, init_states[r], d=d, dt_bias=dt_bias))
+        pos += span
+
+    # Compute exact reference states at each snapshot offset.
+    snap_refs = {}
+    row_starts = [0, 160, 177, 305]
+    for row_idx, off, snap_slot in snaps:
+        s0 = row_starts[row_idx]
+        _, s_ref = mamba2_scan_sequential(
+            x_buf[s0 : s0 + off], dt_buf[s0 : s0 + off], a,
+            b_buf[s0 : s0 + off], c_buf[s0 : s0 + off], init_states[row_idx],
+            d=d, dt_bias=dt_bias,
+        )
+        snap_refs[snap_slot] = s_ref
+
+    slots_buf.copy_(torch.tensor(row_slots, dtype=torch.int32, device=dev))
+    has_state_buf.copy_(torch.tensor(row_has_state, dtype=torch.bool, device=dev))
+    replay_layout = mamba2_varlen_layout(
+        spans, num_tokens=bucket_tokens, chunk=MAMBA2_PREFILL_CHUNK, snapshots=snaps, null_slot_id=SINK_SLOT,
+    )
+    layout_buf.copy_(torch.tensor(replay_layout, dtype=torch.int32, device=dev))
+
+    graph.replay()
+    torch.cuda.synchronize()
+
+    for r, span in enumerate(spans):
+        if span == 0:
+            continue
+        y_ref, s_ref = refs[r]
+        s0 = row_starts[r]
+        torch.testing.assert_close(out_buf[s0 : s0 + span].float(), y_ref.float(), atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(pool[row_slots[r]].float(), s_ref.float(), atol=2e-2, rtol=2e-2)
+    for snap_slot, s_ref in snap_refs.items():
+        torch.testing.assert_close(pool[snap_slot].float(), s_ref.float(), atol=2e-2, rtol=2e-2)
+    assert torch.all(out_buf[pos:] == 0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton varlen Mamba-2 prefill needs a GPU")
+def test_mamba2_varlen_prefill_cold_autotune_multi_chunk_exact():
+    """First-launch autotuning on a multi-chunk non-zero input must not mutate inputs in place."""
+    from mstar.engine.resources.linear_attn.mamba2_kernels import (
+        MAMBA2_PREFILL_CHUNK,
+        mamba2_varlen_layout,
+        mamba2_varlen_prefill,
+        mamba2_varlen_view,
+    )
+    from mstar.utils.mamba_ssd.ssd_state_passing import _state_passing_fwd_kernel
+    from mstar.utils.mamba_ssd.triton_helpers import _autotuned_configs
+
+    _autotuned_configs.clear()
+    _state_passing_fwd_kernel.cache.clear()
+
+    torch.manual_seed(7)
+    dev, dtype = "cuda", torch.bfloat16
+    h, p, g, n, seqlen = 16, 32, 4, 32, 300
+    x = torch.randn(seqlen, h, p, device=dev, dtype=dtype) * 0.2
+    dt = torch.randn(seqlen, h, device=dev, dtype=dtype) * 0.5
+    b = torch.randn(seqlen, g, n, device=dev, dtype=dtype) * 0.2
+    c = torch.randn(seqlen, g, n, device=dev, dtype=dtype) * 0.2
+    a = -torch.exp(torch.randn(h, device=dev) * 0.5 - 1.0)
+    d = torch.randn(h, device=dev, dtype=dtype) * 0.1
+    dt_bias = torch.randn(h, device=dev) * 0.5 - 2.0
+    h0 = torch.randn(h, p, n, device=dev, dtype=torch.float32) * 0.2
+
+    y_ref, s_ref = mamba2_scan_sequential(x, dt, a, b, c, h0, d=d, dt_bias=dt_bias)
+
+    pool = torch.zeros(4, h, p, n, device=dev, dtype=torch.float32)
+    pool[1].copy_(h0)
+    slots = torch.tensor([1], dtype=torch.int32, device=dev)
+    has_state = torch.tensor([True], dtype=torch.bool, device=dev)
+    layout = torch.tensor(
+        mamba2_varlen_layout([seqlen], num_tokens=None, chunk=MAMBA2_PREFILL_CHUNK),
+        dtype=torch.int32,
+        device=dev,
+    )
+    varlen = mamba2_varlen_view(layout, 1, chunk=MAMBA2_PREFILL_CHUNK, has_snapshots=False)
+    y = mamba2_varlen_prefill(
+        x, dt, a, b, c, pool, slots, has_state, varlen,
+        d=d, dt_bias=dt_bias, null_slot_id=SINK_SLOT, has_initial_states=True,
+    )
+    torch.testing.assert_close(y.float(), y_ref.float(), atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(pool[1].float(), s_ref.float(), atol=2e-2, rtol=2e-2)
