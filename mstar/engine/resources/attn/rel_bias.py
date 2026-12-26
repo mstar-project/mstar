@@ -15,7 +15,7 @@ with, which adds the sheared bias on the key tiles at the diagonal. Upstream Fla
 has no bias input: through its generic ``score_mod``, which runs on every score in the softmax
 warps, it is about 3 times as slow as tml-fa4. tml-fa4 returns the log-sum-exp, from which the
 sinks join after the kernel. vLLM's plan picks its split (`rel_bias_vllm.plan_attention`).
-Decode steps run vLLM's decode and verify kernel (`rel_bias_vllm.rel_decode_attention`,
+Decode and verify steps run vLLM's decode and verify kernel (`rel_bias_vllm.rel_decode_attention`,
 `decode_refusal`), which loads a slot's key and value of a head as one row: the pool lays its
 pages out so for this backend (`KVLayout.INTERLEAVED`, `derive_kv_groups`). On other NVIDIA GPUs
 vLLM's Triton kernel (`rel_bias_vllm_sm90.rel_attention`) runs both in their place; it reads a
@@ -34,6 +34,9 @@ than the decode kernel's 128-key block, a row's table runs on in sink pages to i
 end, which the kernel reads whole, as vLLM's tables are 128 keys wide. A captured step
 stages into static buffers per (bucket, slot, label), as wide as a row of the bucket can be, and
 every replay runs the kernel and the tiling its capture recorded.
+
+On resident tables (`resident.py`) a captured step's graph fills the same buffers off the KV
+pool's tables instead (`kv.resident.gather_rows`), and the host plans nothing.
 """
 
 import inspect
@@ -52,6 +55,7 @@ from mstar.engine.resources.attn.aiter import (
     kernel_rows,
     single_query_rows,
     stage_plan,
+    staged_views,
 )
 from mstar.engine.resources.attn.base import AttentionManager, EagerSlotKey, vllm_decode_geometry_refusal
 from mstar.engine.resources.attn.config import (
@@ -60,6 +64,7 @@ from mstar.engine.resources.attn.config import (
     refuse_context_only,
 )
 from mstar.engine.resources.attn.rel_bias_vllm import (
+    block_decode_attention,
     gate_sink,
     plan_attention,
     plan_decode_attention,
@@ -69,8 +74,9 @@ from mstar.engine.resources.attn.rel_bias_vllm import (
 from mstar.engine.resources.attn.rel_bias_vllm_sm90 import MODE_OUT_LSE, rel_attention
 from mstar.engine.resources.base import CGSlotKey
 from mstar.engine.resources.kv.cache import kv_planes
-from mstar.engine.resources.kv.config import PagedKVConfig
-from mstar.engine.resources.kv.plan import KVPlanOutputs
+from mstar.engine.resources.kv.config import KVLayout, PagedKVConfig
+from mstar.engine.resources.kv.plan import KVPlanOutputs, PagedIndptrs
+from mstar.engine.resources.kv.resident import gather_rows
 from mstar.engine.resources.step import SlotLease, StepContext
 from mstar.platforms import current_platform
 from mstar.utils.h2d import PinnedStager
@@ -93,8 +99,8 @@ def window_first_page(kv_len, q_len, window: int, page: int):
 
 def window_rows(rows: _Rows, window: int, page: int) -> _Rows:
     """``rows`` with each row's pages and keys from the page of its first visible key under ``window``
-    (`window_first_page`). Every kernel here aligns a row's queries to the end of its keys, so no query-key distance
-    changes."""
+    (`window_first_page`), as `kv.resident.gather_rows` gathers them off resident tables. Every kernel here aligns
+    a row's queries to the end of its keys, so no query-key distance changes."""
     q_lens = np.diff(rows.qo_indptr)
     counts = np.diff(rows.kv_indptr)
     first = np.minimum(window_first_page(rows.kv_lens.astype(np.int64), q_lens, window, page), counts)
@@ -190,7 +196,7 @@ def decode_refusal(
     sinks: bool, gate: bool,
 ) -> str | None:
     """Why vLLM's decode and verify launch (`rel_bias_vllm.rel_decode_attention`: its tcgen05 kernel on SM100 and
-    SM103, its Triton kernel on other NVIDIA GPUs) can't run an attention's decode steps, or None: bf16
+    SM103, its Triton kernel on other NVIDIA GPUs) can't run an attention's decode and verify steps, or None: bf16
     pages, checked at head_dim 128, a sheared bias of 128-key tiles (its window is the bias's span), and sinks and a
     gate, which it applies on every row."""
     reason = vllm_decode_geometry_refusal(device, head_dim, dtype)
@@ -208,13 +214,74 @@ def resolve_decode_kernel(
     key: str, device: torch.device, head_dim: int, dtype: torch.dtype, position_bias: int | None,
     window: int | None, sinks: bool, gate: bool,
 ) -> bool:
-    """Whether attention ``key``'s decode steps run on vLLM's decode launch (`decode_refusal`), logged once."""
+    """Whether attention ``key``'s decode and verify steps run on vLLM's decode launch (`decode_refusal`), logged
+    once."""
     refusal = decode_refusal(device, head_dim, dtype, position_bias, window, sinks, gate)
     if refusal is None:
-        logger.info("attention %r: decode steps run on vLLM's decode and verify kernel", key)
+        logger.info("attention %r: decode and verify steps run on vLLM's decode and verify kernel", key)
     else:
-        logger.info("attention %r: decode steps run as prompt steps do, since %s", key, refusal)
+        logger.info("attention %r: decode and verify steps run as prompt steps do, since %s", key, refusal)
     return refusal is None
+
+
+class TritonBlockWrapper:
+    """A captured verify block whose queries see the same keys, one row per request. FlashInfer's manager runs
+    vLLM's draft launch on interleaved pages on SM10x and strided NHD pages on other NVIDIA GPUs."""
+
+    plans_in_graph = True
+    supports_repeats = True
+
+    def __init__(
+        self, kv: PagedKVConfig, device: torch.device, page: int, batch_size: int, span: int, window: int,
+        stager: PinnedStager,
+    ):
+        self.span, self._page, self._window = span, page, window
+        self._shape = (batch_size * span, kv.num_qo_heads, kv.head_dim)
+        self._splits = plan_decode_attention(bool(window), batch_size, span, kv.num_qo_heads,
+                                             kv.num_kv_heads, window, device)
+        # window_rows and gather_rows count from the first query. Counting back window - span + 1 reaches the
+        # block's first visible key, end - window. For a shorter window keep the block and let the kernel mask it.
+        self._first_window = max(1, window - span + 1) if window else 0
+        reach = min(kv.max_seq_len, max(window, span) + page - 1) if window else kv.max_seq_len
+        # SM10x loads whole 128-key blocks, even for a padding row with no pages and one sink key.
+        self._pad_cols = max(1, REL_BIAS_KEY_BLOCK // page) if use_sm100_kernels(device) else 1
+        self._width = -(-reach // page) + self._pad_cols
+        self._image = _PlanImage(_image_numel(batch_size, self._width), device, stager)
+        self._offsets = np.arange(batch_size + 1, dtype=np.int32) * span
+
+    def plan(self, indptrs: PagedIndptrs) -> torch.Tensor:
+        """Stage the bucket's rows, padding rows too. Return their query offsets for select_last_hidden."""
+        rows = kernel_rows(indptrs, self._page)._replace(qo_indptr=self._offsets)
+        if self._window:
+            # As in gather_rows, start at the first visible key's page. An odd 64-token page regroups vLLM's
+            # 128-key blocks, changing the summation order and bf16 rounding of P before P @ V for the same
+            # visible keys, scale and split count (H200: one bf16 ulp in 5% to 22% of elements, at most 4.9e-4).
+            rows = window_rows(rows, self._first_window, self._page)
+        self._plan = stage_plan(self._image, rows, self._width, self._pad_cols, self.span, self._width * self._page)
+        return self._plan.cu_seqlens_q
+
+    def gather_block(self, store: torch.Tensor, slots: torch.Tensor, kv_len: torch.Tensor, group) -> None:
+        """Fill the same rows in a resident step's graph, off this group's table."""
+        plan = self._plan
+        gather_rows(store, slots, kv_len, group.table, group.ring, self._page, self.span, self._first_window,
+                    plan.block_table, plan.seqused_k, plan.cu_seqlens_q, pad=self._pad_cols - 1)
+
+    def run(self, q: torch.Tensor, kv_cache_layer: torch.Tensor) -> torch.Tensor:
+        if q.shape != self._shape:
+            raise ValueError(f"TritonBlockWrapper: query of shape {tuple(q.shape)}, planned for {self._shape}")
+        plan = self._plan
+        # The SM10x kernel takes a token stride only. A view into a fused QKV projection already fits.
+        if q.stride(-1) != 1 or (use_sm100_kernels(q.device) and q.stride(1) != q.shape[2]):
+            q = q.contiguous()
+        out = q.new_empty(q.shape)
+        # interleaved pages come as their pair of views (`FlashInferManager.run`)
+        k, v = kv_cache_layer if isinstance(kv_cache_layer, tuple) else kv_planes(kv_cache_layer, KVLayout.NHD)
+        block_decode_attention(
+            q.to(k.dtype), k, v, out,
+            block_table=plan.block_table, cache_seqlens=plan.seqused_k, cu_seqlens_q=plan.cu_seqlens_q,
+            block=self.span, window=self._window, num_splits=self._splits,
+        )
+        return out
 
 
 def _sink_gate(
@@ -323,15 +390,18 @@ class RelBiasAttentionManager(AttentionManager):
         sliding_window: int | None = None,
         layers: tuple[int, ...] | None = None,
         sm_scale: float | None = None,
+        verify_span: int = 1,
         fa4=None,
         decode: bool = False,
     ):
         """``fa4``: tml-fa4's forward for prompt and mixed steps (`resolve_prefill_backend`), None to run them on
-        vLLM's Triton kernel. ``decode``: whether decode steps run on vLLM's decode launch
+        vLLM's Triton kernel. ``decode``: whether decode and verify steps run on vLLM's decode launch
         (`resolve_decode_kernel`), over a pool of interleaved keys and values."""
         self._fa4 = fa4
         self._decode = decode
         self._kv_cache_name = kv_cache
+        # the most queries a row of a verify step holds, its block, which the kernel reads whole off a resident table
+        self._verify_span = verify_span
         self._device = device
         self._dtype = dtype
         self._kv_config = kv_config
@@ -354,6 +424,41 @@ class RelBiasAttentionManager(AttentionManager):
         self._current_plans: dict[str, _Plan] = {}
         self._preplan_plans: dict[str, _Plan] = {}
         self._preplanned = False
+
+    def resident_refusal(self) -> str | None:
+        return None
+
+    def resident_span(self) -> int:
+        # the kernel reads a verify block a row off the tables (`resident_gather`)
+        return self._verify_span
+
+    def resident_gather(self, step) -> None:
+        """Record the fill of the capture's plan image off the KV pool's table of this attention's group. A step that
+        only reads the pool keeps its host plan."""
+        pool, stream = self._kv_cache_name, step.streams[self._kv_cache_name]
+        if stream.reads:
+            step.host_planned = True
+            return
+        key = CGSlotKey(bucket=step.bucket, slot=step.slot, label=stream.label)
+        image, kind = self._cg_images.get(key), self._cg_kinds.get(key)
+        if image is None:
+            raise ValueError(f"rel_bias attention: resident capture {step.bucket} slot {step.slot} at "
+                             f"{stream.label!r} has no plan image; its warm-up plans it first")
+        single = kind[0]
+        bs, span = step.bucket.bs, stream.span
+        if step.bucket.num_tokens != bs * span or (span == 1) != single:
+            raise ValueError(f"rel_bias attention: resident capture {step.bucket} appends {span} entries a row, and "
+                             f"its plan was captured with single_query_rows={single}")
+        group = step.group_tables[pool][self._group_idx]
+        if group.page_size != self._page_size:
+            raise ValueError(f"rel_bias attention over KV {pool!r}: its group's resident table has {group.page_size}"
+                             f"-token pages, and the attention reads {self._page_size}")
+        # the views the capture's own plan staged (`stage_plan`), which its forward reads
+        staged = staged_views(image, bs, self._row_width(step.bucket.num_tokens), 1, 1, bs * span)
+        gather_rows(step.store, step.slots, step.buffers.kv_len[pool], group.table, group.ring, group.page_size, span,
+                    self._window, staged.block_table, staged.seqused_k, staged.cu_seqlens_q,
+                    pad=self._pad_cols)
+        step.reads_tables = True
 
     @property
     def supports_preplan(self):
@@ -387,6 +492,9 @@ class RelBiasAttentionManager(AttentionManager):
         return width + self._pad_cols
 
     def plan(self, step: AttentionStep, ctx: StepContext):
+        if ctx.resident is not None and ctx.slot_lease.bucket in ctx.resident.host_plan_free:
+            # a replay of its graph, which fills the image off the tables (`resident_gather`)
+            return
         refuse_context_only(step, type(self).__name__)
         if not step.causal:
             raise ValueError("attention backend 'rel_bias' attends causally or through a window; the step is not "
@@ -419,12 +527,12 @@ class RelBiasAttentionManager(AttentionManager):
                 single = self._captured_single(rows, lease, ctx.force_prefill)
             else:
                 single = single_query_rows(rows.qo_indptr)
-            max_q = self._max_query_len(rows, lease, single)
-            kernel, splits = self._kernel(rows, lease, single, max_q)
+            max_q = self._max_query_len(rows, lease, single, step.verify)
+            kernel, splits = self._kernel(rows, lease, single or step.verify, max_q)
             if self._window:
                 rows = window_rows(rows, self._window, page)
             if lease is not None:
-                staged = self._stage_captured(label, rows, lease, (single, kernel, splits, max_q))
+                staged = self._stage_captured(label, rows, lease, (single, kernel, splits, max_q), step.verify)
             else:
                 staged = self._stage_eager(label, rows, ctx.slot)
             plans[label] = _Plan(staged, single, kernel, splits, max_q)
@@ -445,19 +553,19 @@ class RelBiasAttentionManager(AttentionManager):
                                "query token")
         return single
 
-    def _max_query_len(self, rows: _Rows, lease: SlotLease | None, single: bool) -> int:
-        """The most queries a row of the step holds: for a captured step, any of its replays' (a packed
-        bucket's tokens)."""
+    def _max_query_len(self, rows: _Rows, lease: SlotLease | None, single: bool, verify: bool) -> int:
+        """The most queries a row of the step holds: for a captured step, any of its replays' (a verify block, or a
+        packed bucket's tokens)."""
         if single:
             return 1
         if lease is not None:
-            return lease.bucket.num_tokens
+            return self._verify_span if verify else lease.bucket.num_tokens
         return int(np.diff(rows.qo_indptr).max()) if rows.qo_indptr.shape[0] > 1 else 0
 
     def _kernel(
         self, rows: _Rows, lease: SlotLease | None, decode: bool, max_query_len: int,
     ) -> tuple[_Kernel, int | tuple[int, bool]]:
-        """The kernel a label's rows run on, and its split. A ``decode`` step's rows run on vLLM's decode
+        """The kernel a label's rows run on, and its split. A ``decode`` or verify step's rows run on vLLM's decode
         launch where it can take them (`plan_decode_attention`), the rest as a prompt step's do: on tml-fa4, else on
         vLLM's Triton kernel in one split. Each split depends on the step's rows and their most queries alone, so a
         captured step's holds for every replay."""
@@ -489,7 +597,7 @@ class RelBiasAttentionManager(AttentionManager):
         return plan_attention(bool(self._window), q_lens, kv_lens, kv.num_qo_heads, kv.num_kv_heads, self._device)
 
     def _stage_captured(
-        self, label: str, rows, lease: SlotLease, kind: tuple[bool, _Kernel, int | tuple[int, bool], int],
+        self, label: str, rows, lease: SlotLease, kind: tuple[bool, _Kernel, int | tuple[int, bool], int], verify: bool,
     ) -> _Staged:
         num_rows = rows.qo_indptr.shape[0] - 1
         num_tokens = lease.bucket.num_tokens
@@ -499,6 +607,11 @@ class RelBiasAttentionManager(AttentionManager):
             raise RuntimeError(f"rel_bias attention: bucket {lease.bucket} label {label!r} was captured with "
                                f"(single_query_rows, kernel, splits)={first[:3]} and is now planned with {kind[:3]}")
         longest = int(np.diff(rows.qo_indptr).max()) if num_rows else 0
+        # a verify step's row holds its block, which the KV pool keeps a window's pages for at most verify_span of
+        # (`PagedKVConfig.keep_window`); the verify adapter checks an eager step's spans, and no replay's
+        if verify and longest > self._verify_span:
+            raise RuntimeError(f"rel_bias attention: bucket {lease.bucket} label {label!r} plans a verify row of "
+                               f"{longest} queries, and a verify block holds 1 to verify_span {self._verify_span}")
         # the queries of a row its launch covers, at least: tml-fa4's grid any of the bucket's (below), the other
         # kernels' the most a row held when it was captured (`_max_query_len`), which no replay's row may pass. Their
         # tiles may cover more (vLLM's Triton kernel rounds 8 queries of 3 query heads up to a tile of 10): a

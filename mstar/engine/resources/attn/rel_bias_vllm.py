@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Adapted from vLLM 01aeb8a vllm/models/inkling2/nvidia/ops/attention.py
 """vLLM's attention kernels for the rel_bias backend on NVIDIA: its decode and verify kernel, its gated epilogue and
-its split plans.
+its split plans. `block_decode_attention` runs the same launch for a draft block without bias, gate or sink. On
+SM100 and SM103 the launch needs interleaved pages. Other NVIDIA GPUs also accept NHD draft pages.
 
 `rel_decode_attention` runs a decode or verify step on vLLM's tcgen05 kernel (`_rel_verify_kernel`, SM100 and SM103):
 one CTA holds all of a row's queries for one KV head, TMA-loads each key block's keys and values as one row of the
@@ -24,7 +25,8 @@ The kernels and the plans are vLLM's as they are, but for these changes:
 - the plans count the SMs of the device they are given, where vLLM asks its platform;
 - a window's table starts at the first visible key's page (`window_rows`, `gather_rows`). On an odd 64-token page
   this changes which keys share a 128-key block relative to vLLM's absolute table, so the summation order and bf16
-  rounding of P before P @ V can differ. The visible keys, scale and split count agree.
+  rounding of P before P @ V can differ. The visible keys, scale and split count agree. On H200, 5% to 22% of the
+  draft output elements on those rows differed by one bf16 ulp (at most 4.9e-4). Even pages agreed bit for bit.
 - the decode kernel's TMA descriptor spans the layer's pages up to its last row, where vLLM's spans whole pages
   past it: a layer of a pool that keeps a window is one of several in a page (`KVCache._allocate_groups`), and a
   view past the buffer's end can't be made;
@@ -141,7 +143,8 @@ def plan_decode_attention(
     rel_extent: int,
     device: torch.device,
 ) -> int:
-    """Return the split count of `rel_decode_attention`, or 0 to use FA4.
+    """Return the split count of `rel_decode_attention` (or
+    `block_decode_attention`), or 0 to use FA4.
 
     Each CTA holds all queries of one request for one KV head. Local layers
     (`rel_extent`: the window) give each split one key block of the
@@ -1075,6 +1078,42 @@ def rel_decode_attention(
         max_query_len,
         softmax_scale,
         extent if is_local else 0,
+        num_splits,
+    )
+
+
+def block_decode_attention(
+    q: torch.Tensor,
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    out: torch.Tensor,
+    *,
+    block_table: torch.Tensor,
+    cache_seqlens: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    block: int,
+    window: int,
+    num_splits: int,
+) -> None:
+    """Write the bf16 `(T, H * D)` attention of each `block`-token request
+    to `out`: every query sees the request's keys up to its last one, or the
+    last `window` of them if `window` (the DSpark draft block attention).
+
+    Runs `_rel_verify_kernel` like `rel_decode_attention`, without the
+    relative logits, gate and sink.
+    """
+    _decode_attention(
+        q,
+        key_cache,
+        value_cache,
+        out,
+        None,
+        block_table,
+        cache_seqlens,
+        cu_seqlens_q,
+        block,
+        q.shape[2] ** -0.5,
+        window,
         num_splits,
     )
 

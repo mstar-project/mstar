@@ -454,6 +454,72 @@ def test_a_lease_is_cut_to_the_smallest_answer_and_the_rest_given_back():
     kv.assert_pages_conserved()
 
 
+@pytest.mark.parametrize("evicted", ["target", "draft"])
+def test_a_pool_that_lost_the_prompt_answers_0_so_no_pool_skips_it(evicted):
+    """Two pools one walk writes, a drafter's beside its target's, and a resource that serves only the first 32
+    tokens (a recurrent pool's snapshot). When one pool has evicted the prompt and the other still holds it, the miss
+    answers 0 tokens: the resend runs whole in both and files each page under its own key, so a third request, with no
+    cap, matches the whole prompt in both. Were the miss no answer, the holder would decide, the evicted pool would
+    write the suffix from its first slot and file it under the prompt's first keys, and the third request would
+    restore those pages for the prompt's start."""
+    pools = {"target": _manager(), "draft": _manager()}
+    tokens = list(range(100))
+    for pool in pools.values():
+        _write(pool, "a", tokens)
+        pool.remove_request("a")
+    pools[evicted]._evict(pools[evicted].config.num_units)
+    inputs = ARNodeInputs(input_seq_len=100)
+
+    def resend(rid: str, runner: StepRunner) -> int:
+        for pool in pools.values():
+            pool.ingest_request(rid, KVReqConfig(prefix_keys={"main": _keys(tokens)}, kv_layout=_layout(100)))
+        matched = runner.resolve_cached_prefix(rid, NODE, WALK, inputs)
+        runner.apply_cached_prefix(rid, NODE, WALK, inputs, matched)
+        skipped = matched.tokens if matched is not None else 0
+        for pool in pools.values():
+            _grow(pool, rid, 100 - skipped)
+        return skipped
+
+    capped = StepRunner({**pools, "snapshots": _Holding(32)}, node_resources={NODE: [*pools, "snapshots"]})
+    assert resend("b", capped) == 0, f"the resend skipped tokens the {evicted} pool no longer holds"
+    for name, pool in pools.items():
+        assert pool._streams["b"]["main"].stored_len == 100, f"the resend's {name} stream doesn't hold its prompt"
+        pool.remove_request("b")
+    assert resend("c", StepRunner(pools, node_resources={NODE: list(pools)})) == 96, (
+        "the third request doesn't match the whole prompt the resend filed in both pools"
+    )
+    for pool in pools.values():
+        pool.assert_pages_conserved()
+
+
+def test_a_pool_whose_layout_no_longer_describes_the_walk_answers_0_so_no_pool_skips_it():
+    """A drafter whose layout says the walk writes a slot more than it does drops the layout (`_drop_layout`) and
+    lets its lease go, so it holds nothing of the prompt. It answers 0 tokens, as a miss does: were it no answer, its
+    target would decide a skip of 96 and the drafter would write the last 4 tokens from its first slot (a 1,601-token
+    draft layout under a 1,280-token hit left the drafter 320 of a 1,600-token prompt)."""
+    pools = {"target": _manager(), "draft": _manager()}
+    tokens = list(range(100))
+    for pool in pools.values():
+        _write(pool, "a", tokens)
+        pool.remove_request("a")
+    for name, pool in pools.items():
+        layout = _layout(101 if name == "draft" else 100)
+        pool.ingest_request("b", KVReqConfig(prefix_keys={"main": _keys(tokens)}, kv_layout=layout))
+    runner = StepRunner(pools, node_resources={NODE: list(pools)})
+    inputs = ARNodeInputs(input_seq_len=100)
+
+    matched = runner.resolve_cached_prefix("b", NODE, WALK, inputs)
+    runner.apply_cached_prefix("b", NODE, WALK, inputs, matched)
+    skipped = matched.tokens if matched is not None else 0
+    for pool in pools.values():
+        _grow(pool, "b", 100 - skipped)
+
+    assert skipped == 0, "the node skipped tokens the drafter let go of"
+    assert [pool._streams["b"]["main"].stored_len for pool in pools.values()] == [100, 100]
+    for pool in pools.values():
+        pool.assert_pages_conserved()
+
+
 # ── a pool that keeps a window ──────────────────────────────────────────
 
 # Layer 0 keeps every token in pages of 16; layers 1 and 2 keep the last 24, three pages of 8.
