@@ -202,8 +202,8 @@ Results go to `prefix_cache.json` and `server.log` under `--out`.
 
 The CPU tests behind it are in `test/modular/test_lora_prefix_keys.py` (a real
 `KVManager` fed the preprocess worker's kwargs as the conductor hands them over) and
-the Orpheus test above. Above one rank the prefix cache is off unless
-`prefix_cache_tp: true` is set (`docs/mintlify/serving.mdx#resources`), which this phase does not cover.
+the Orpheus test above. This phase runs on one rank and doesn't cover the cache above
+one (`docs/mintlify/serving.mdx#resources`).
 
 ## 6. Loading and unloading adapters at runtime, under base traffic (about 15 minutes)
 

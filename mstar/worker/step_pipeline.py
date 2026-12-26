@@ -286,7 +286,8 @@ class StepPipeline:
         # Everything below moves pages: the removes and drains directly, the
         # preamble through a follower's delta, the readiness scans through
         # ``check_ready``'s reload. None of it may run while N's admit is
-        # outstanding. See ``_await_admit_settled``.
+        # outstanding, or its commit where that frees pages. See
+        # ``_await_admit_settled``.
         self._await_admit_settled(self.pending)
         self._count_turn(self.pending)
         laps.skip()
@@ -611,6 +612,11 @@ class StepPipeline:
         (``_submit_gpu_step``). On the per-request path later rows plan after
         it lifts; their plans read only their own in-flight rows.
 
+        Where a commit frees pages too (``Resource.frees_at_commit``), it waits
+        for the commit. One rank could otherwise free a removed request's pages
+        before the commit's and another after, and from then on they would hand
+        out different pages.
+
         It waits however long the admit takes: giving up lets the ranks split,
         and this thread blocks on the step's result later in the pass anyway.
         Separate from the submitter's ``MSTAR_LAUNCH_WAIT_MS`` wait on the same
@@ -619,6 +625,8 @@ class StepPipeline:
         if pending is None:
             return
         event = pending.node_batch.launch_started_event
+        if event is not None and self.engine_manager.get_engine(pending.node_name).frees_at_commit(pending.node_name):
+            event = pending.node_batch.commit_done
         if event is None or event.is_set():
             return
         waited = 0.0
@@ -626,7 +634,7 @@ class StepPipeline:
             while not event.wait(timeout=_ADMIT_FENCE_WARN_S):
                 waited += _ADMIT_FENCE_WARN_S
                 logger.warning(
-                    "Worker %s: still waiting for node=%s walk=%s to admit after "
+                    "Worker %s: still waiting for node=%s walk=%s to admit or commit after "
                     "%.0f s; scheduling and teardowns wait for it",
                     self.worker_id, pending.node_name, pending.graph_walk, waited,
                 )

@@ -10,6 +10,7 @@ up as pool exhaustion rather than as a scheduling bug.
 """
 
 import sys
+import threading
 
 sys.path.insert(0, ".")
 
@@ -230,7 +231,7 @@ def test_a_submitted_step_carries_its_nodes_chunk_loop_walks():
     executor = make_worker(chunk_loops=ChunkLoops({(NODE, "prefill")})).executor
     executor._body = lambda *a: None
     batch = _batch({1: "prefill"})
-    node_batch = type("_NodeBatch", (), {})()
+    node_batch = type("_NodeBatch", (), {"commit_done": threading.Event()})()
 
     class _Pool:
         def submit(self, fn, *args):

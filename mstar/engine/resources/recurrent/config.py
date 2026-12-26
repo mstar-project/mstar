@@ -409,8 +409,8 @@ class RecurrentStateSpec(NodeResourceSpec):
 
     def keeps_prefix_cache(self, world_size: int, checkpoint_named: bool) -> bool:
         # snapshots are keyed by `kv_cache`'s pages, so they keep only where that cache opens:
-        # above one rank, only where rank 0 decides its hits (`prefix_cache_tp`) and leases the
-        # snapshot with them
+        # above one rank, only where rank 0 decides its hits (`PagedKVConfig.shut_over_ranks`) and leases
+        # the snapshot with them
         del world_size, checkpoint_named
         return bool(self.config.prefix_slots) and self.config.kv_cache is not None
 
