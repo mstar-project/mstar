@@ -15,6 +15,7 @@ from mstar.engine.resources import (
     Segment,
     StepContext,
 )
+from mstar.engine.resources.attn.ragged import wrappers as ragged_wrappers
 from mstar.engine.resources.attn.ragged.dense import DenseRaggedManager
 from mstar.engine.resources.attn.ragged.dense_wrappers import DenseRaggedPrefillWrapper
 from mstar.engine.resources.attn.ragged.flashinfer import FlashInferRaggedCrossManager
@@ -29,6 +30,7 @@ from mstar.engine.resources.attn.wrappers import (
     FlashInferMixedWrapper,
     FlashInferPrefillWrapper,
 )
+from mstar.platforms.interface import CudaPlatform, RocmPlatform
 
 
 @pytest.mark.parametrize(
@@ -72,6 +74,23 @@ def test_accelerator_graph_flag_adapts_to_flashinfer_api(monkeypatch, wrapper_ty
     assert wrapper.accelerator_graph
     assert native.call_args.kwargs["use_cuda_graph"] is True
     assert "accelerator_graph" not in native.call_args.kwargs
+
+
+@pytest.mark.parametrize(("platform", "bounded"), [(CudaPlatform(), True), (RocmPlatform(), False)])
+def test_a_captured_ragged_plan_names_segment_ceilings_only_on_nvidia(monkeypatch, platform, bounded):
+    """FlashInfer's cuDNN backend needs a captured plan's longest segments; AMD's FlashInfer
+    refuses any value for them but the default, so its graph wrappers leave them out."""
+    native = Mock(return_value=SimpleNamespace(plan=Mock()))
+    monkeypatch.setitem(sys.modules, "flashinfer", SimpleNamespace(BatchPrefillWithRaggedKVCacheWrapper=native))
+    monkeypatch.setattr(ragged_wrappers, "current_platform", platform)
+    wrapper = FlashInferRaggedPrefillWrapper(
+        workspace_buffer=Workspace(torch.empty(8, dtype=torch.uint8), "test"),
+        num_qo_heads=2, num_kv_heads=2, head_dim=64, device=torch.device("cpu"), accelerator_graph=True,
+        max_num_segments=2, max_total_tokens=16,
+    )
+
+    ceilings = {"max_token_per_sequence", "max_sequence_kv"}
+    assert ceilings & wrapper.attn_wrapper.plan.call_args.kwargs.keys() == (ceilings if bounded else set())
 
 
 @pytest.mark.parametrize("accelerator_graph", [False, True])

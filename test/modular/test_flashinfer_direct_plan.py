@@ -18,20 +18,20 @@ from mstar.engine.resources.attn import wrappers  # noqa: E402
 from mstar.engine.resources.attn.workspace import Workspace  # noqa: E402
 from mstar.engine.resources.attn.wrappers import FlashInferDecodeWrapper  # noqa: E402
 
-PAGE, BS, QO, KV, HD, PAGES = 16, 8, 8, 2, 128, 512
+PAGE, BS, QO, KV, HD, PAGES = 16, 8, 8, 2, 128, 4096
 
 
-def _wrapper(use_tensor_cores=True, qo=QO, kv=KV, backend="auto"):
+def _wrapper(use_tensor_cores=True, qo=QO, kv=KV, backend="auto", bs=BS):
     ws = Workspace(torch.empty(128 * 1024 * 1024, dtype=torch.uint8, device="cuda"), "test")
     return FlashInferDecodeWrapper(
         ws, num_qo_heads=qo, num_kv_heads=kv, head_dim=HD, page_size=PAGE,
-        batch_size=BS, max_num_pages=PAGES, device=torch.device("cuda"), accelerator_graph=True,
+        batch_size=bs, max_num_pages=PAGES, device=torch.device("cuda"), accelerator_graph=True,
         use_tensor_cores=use_tensor_cores, backend=backend,
     )
 
 
-def _batch(rng):
-    lens = rng.integers(1, 300, BS)
+def _batch(rng, bs=BS):
+    lens = rng.integers(1, 300, bs)
     npages = (lens + PAGE - 1) // PAGE
     indptr = np.concatenate(([0], np.cumsum(npages))).astype(np.int32)
     indices = rng.permutation(PAGES)[: int(npages.sum())].astype(np.int32)
@@ -41,21 +41,24 @@ def _batch(rng):
                 paged_kv_last_page_len=t(last), kv_lens=t(lens.astype(np.int32)))
 
 
-@pytest.mark.parametrize("use_tensor_cores,qo,kv,backend", [
-    (True, QO, KV, "auto"),
+@pytest.mark.parametrize("use_tensor_cores,qo,kv,backend,bs", [
+    (True, QO, KV, "auto", BS),
+    # more query tiles than two per SM (a tile a request and KV head), where the
+    # tensor-core planner splits differently for a fixed query count
+    (True, QO, KV, "auto", 160),
     # CUDA-core decode: GQA, and MHA (Whisper), which keeps it for its kernel,
     # under "auto" and under "fa2" (a model that picks fa2 for its prefills)
-    (False, QO, KV, "auto"),
-    (False, QO, QO, "auto"),
-    (False, QO, QO, "fa2"),
+    (False, QO, KV, "auto", BS),
+    (False, QO, QO, "auto", BS),
+    (False, QO, QO, "fa2", BS),
 ])
-def test_direct_plan_matches_flashinfer_plan(use_tensor_cores, qo, kv, backend):
+def test_direct_plan_matches_flashinfer_plan(use_tensor_cores, qo, kv, backend, bs):
     rng = np.random.default_rng(0)
-    full = _wrapper(use_tensor_cores, qo, kv, backend)
-    direct = _wrapper(use_tensor_cores, qo, kv, backend)
+    full = _wrapper(use_tensor_cores, qo, kv, backend, bs)
+    direct = _wrapper(use_tensor_cores, qo, kv, backend, bs)
     cache = torch.randn(PAGES, 2, PAGE, kv, HD, dtype=torch.bfloat16, device="cuda")
     for step in range(12):
-        batch = _batch(rng)
+        batch = _batch(rng, bs)
         full._planner_args = None  # forget the direct planner: a full FlashInfer plan
         full.plan(dtype=torch.bfloat16, **batch)
         direct.plan(dtype=torch.bfloat16, **batch)
@@ -67,7 +70,7 @@ def test_direct_plan_matches_flashinfer_plan(use_tensor_cores, qo, kv, backend):
             assert torch.equal(getattr(a, name), getattr(b, name)), name
         n = batch["paged_kv_indices"].shape[0]
         assert torch.equal(a._paged_kv_indices_buf[:n], b._paged_kv_indices_buf[:n])
-        q = torch.randn(BS, qo, HD, dtype=torch.bfloat16, device="cuda")
+        q = torch.randn(bs, qo, HD, dtype=torch.bfloat16, device="cuda")
         assert torch.equal(full.run(q, cache), direct.run(q, cache))
 
 
@@ -106,8 +109,12 @@ def _prefill_batch(rng, short=False):
     )
 
 
-# fa2 is what "auto" resolves to before Hopper; it takes four more planner arguments than fa3
-@pytest.mark.parametrize("backend", ["auto", "fa2"])
+# fa2 takes five more planner arguments than fa3. "auto" resolves to fa2 before Hopper, and on Hopper
+# too when no row has more than 64 queries, as here, so fa3 is named
+@pytest.mark.parametrize("backend", [
+    "auto", "fa2",
+    pytest.param("fa3", marks=pytest.mark.skipif(torch.cuda.get_device_capability()[0] != 9, reason="SM90 only")),
+])
 def test_prefill_direct_plan_matches_flashinfer_plan(backend):
     rng = np.random.default_rng(1)
     full, direct = _prefill_wrapper(backend), _prefill_wrapper(backend)
@@ -123,7 +130,8 @@ def test_prefill_direct_plan_matches_flashinfer_plan(backend):
         assert list(a._plan_info) == list(b._plan_info)
         for name in ("_qo_indptr_buf", "_paged_kv_indptr_buf", "_paged_kv_last_page_len_buf"):
             assert torch.equal(getattr(a, name), getattr(b, name)), name
-        for name in ("_qo_indptr_last", "_max_q_len", "_max_kv_len"):
+        # _pin_buffer_idx: whose turn it is of the two page-locked staging buffers
+        for name in ("_qo_indptr_last", "_max_q_len", "_max_kv_len", "_pin_buffer_idx"):
             assert getattr(a, name) == getattr(b, name), name
         n = batch["paged_kv_indices"].shape[0]
         assert torch.equal(a._paged_kv_indices_buf[:n], b._paged_kv_indices_buf[:n])
@@ -134,14 +142,21 @@ def test_prefill_direct_plan_matches_flashinfer_plan(backend):
 
 def test_an_unchecked_flashinfer_version_plans_with_flashinfer(monkeypatch):
     monkeypatch.setattr(wrappers, "DIRECT_PLAN_FLASHINFER_VERSIONS", frozenset({"0.0.0"}))
-    wrappers._direct_plan_supported.cache_clear()
-    try:
-        w = _wrapper()
-        for batch in (_batch(np.random.default_rng(s)) for s in range(3)):
-            w.plan(dtype=torch.bfloat16, **batch)
-        assert w._planner_args is None
-    finally:
-        wrappers._direct_plan_supported.cache_clear()
+    w = _wrapper()
+    for batch in (_batch(np.random.default_rng(s)) for s in range(3)):
+        w.plan(dtype=torch.bfloat16, **batch)
+    assert w._planner_args is None
+
+
+def test_the_gate_answers_for_the_flashinfer_a_wrapper_comes_from():
+    """A stand-in's wrapper (CPU tests) and a real one, in one process and either order,
+    each get their own answer: the direct planner would restate private arguments a
+    stand-in doesn't have."""
+    from flashinfer_reference import reference_flashinfer
+
+    real = _wrapper().attn_wrapper
+    stand_in = reference_flashinfer().BatchDecodeWithPagedKVCacheWrapper(None)
+    assert [wrappers._direct_plan_supported(w) for w in (real, stand_in, real)] == [True, False, True]
 
 
 def test_direct_plan_only_takes_host_int32_lengths(monkeypatch):
@@ -161,3 +176,56 @@ def test_direct_plan_only_takes_host_int32_lengths(monkeypatch):
         wrapper._planner_args = []  # as if the first plan resolved to the direct path
         wrapper.plan(dtype=torch.bfloat16, **{**batch, "kv_lens": kv_lens})
         assert bool(calls) == direct, (kv_lens.dtype, kv_lens.device)
+
+
+@pytest.mark.skipif(torch.cuda.get_device_capability()[0] != 10, reason="Blackwell paged prefill")
+@pytest.mark.parametrize("backend", ["cudnn", "trtllm-gen"])
+@pytest.mark.parametrize("causal", [True, False])
+def test_prefill_replay_remaps_pages_and_grows_rows(backend, causal):
+    """A replay can grow either row past the first plan's Q and KV lengths."""
+    with torch.cuda.stream(torch.cuda.Stream()):
+        page = 128
+        ws = Workspace(torch.empty(128 << 20, dtype=torch.uint8, device="cuda"), "test")
+        w = wrappers.FlashInferPrefillWrapper(
+            ws, QO, KV, HD, page, batch_size=2, max_total_tokens=512, max_num_pages=16,
+            max_pages_per_row=8, accelerator_graph=True, backend=backend,
+        )
+        q = torch.zeros(512, QO, HD, dtype=torch.bfloat16, device="cuda")
+        cache = torch.zeros(16, 2, page, KV, HD, dtype=q.dtype, device="cuda")
+        # Zero scores make attention a prefix mean. Signs distinguish the two
+        # page ranges, and the rising values expose a stale KV length.
+        values = torch.arange(1, 9, device=q.device, dtype=torch.float32)
+        cache[:, 1] = torch.cat((values, -values))[:, None, None, None]
+        tokens = values.repeat_interleave(page)
+        means = tokens.cumsum(0) / torch.arange(1, len(tokens) + 1, device=q.device)
+
+        def row_mean(pages, queries):
+            end = pages * page
+            return means[end - queries:end] if causal else means[end - 1].expand(queries)
+
+        def plan(first, left, right, flip):
+            a, b = (8, 0) if flip else (0, 8)
+            w.plan(
+                torch.tensor([0, first, len(q)], dtype=torch.int32),
+                torch.tensor([0, left, left + right], dtype=torch.int32),
+                torch.tensor([*range(a, a + left), *range(b, b + right)], dtype=torch.int32),
+                torch.tensor([page, page], dtype=torch.int32), causal=causal,
+            )
+
+        plan(256, 2, 2, False)
+        for _ in range(3):
+            w.run(q, cache)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=torch.cuda.current_stream()):
+            out = w.run(q, cache)
+
+        for first, left, right, flip in [(256, 2, 2, True), (1, 3, 8, False), (499, 6, 1, True), (256, 2, 2, False)]:
+            plan(first, left, right, flip)
+            out.fill_(float("nan"))
+            graph.replay()
+            expected = torch.cat((row_mean(left, first), -row_mean(right, len(q) - first)))
+            if flip:
+                expected.neg_()
+            torch.testing.assert_close(
+                out.float(), expected[:, None, None].expand_as(out), atol=0, rtol=torch.finfo(q.dtype).eps,
+            )

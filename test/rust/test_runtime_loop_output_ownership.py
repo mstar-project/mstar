@@ -197,3 +197,37 @@ def test_abandoned_loop_keeps_its_holds_until_hard_cleanup(nested):
         store.remove_tensor(uuid)
     assert store.get_all_uuids(rid) == []
     assert all(book.get_info(u) is None for u in produced)
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_a_finished_loop_lets_go_of_what_came_from_outside(nested):
+    """Every iteration reads such an input again, so it stays until the last one. A prompt that prefills in chunks
+    reads its image embeddings this way, and kept them on the GPU for the whole reply."""
+    section = GraphNode(name="reader", input_names=["token", "image"],
+                        outputs=[GraphEdge(name="token", next_node="reader")])
+    if nested:
+        section = Loop(name="inner", section=section, max_iters=2,
+                       outputs=[GraphEdge(name="token", next_node="reader")])
+    section = Loop(name="outer", section=section, max_iters=2,
+                   outputs=[GraphEdge(name="token", next_node=EMIT_TO_CLIENT)])
+    runtime, book, store = _build(section)
+    rid = runtime.add_request("ownership", "default", "decode", [0], ParallelList([0], [[WORKER]]), _caps(section))
+    image = 1
+    store.put_tensor(rid, image, torch.tensor([0]), _info(image))
+    store.increment_ref(image)
+    block = ColumnarEdgeSpecs.empty()
+    block.add_edge(rid, GraphEdge(name="token", next_node="reader"))
+    block.add_edge(rid, GraphEdge(name="image", next_node="reader", tensor_info=[_info(image)]))
+    assert runtime.ingest_inputs_batch(block) == []
+    for uuid in range(100, 104 if nested else 102):
+        assert book.get_info(image) is not None, "an iteration is left, and it reads the image"
+        _finish_teardown(store, runtime.cleanup_consumed_inputs("reader", [rid], [0]))
+        store.put_tensor(rid, uuid, torch.tensor([uuid]), _info(uuid))
+        store.increment_ref(uuid)
+        result = runtime.complete_and_route_batch(RouteInput(
+            partition="default", graph_walk="decode", node_name="reader", output_signals=["token"],
+            wg_ids=ParallelList([rid], [0]), tensors=[uuid], num_tensors=[1],
+        ))
+        _finish_teardown(store, result.freed_inputs)
+    assert book.get_info(image) is None
+    runtime.remove_request(rid)

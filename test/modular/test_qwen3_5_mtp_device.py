@@ -276,6 +276,23 @@ def _recorded_logits(driver: _Driver) -> list[torch.Tensor]:
     return rows
 
 
+def _assert_plain_picks(plain: _Driver, prompts: dict[int, list[int]], got: dict[int, list[int]], max_tokens: int):
+    """Each token of ``got`` is the plain node's pick within MARGIN, the plain node fed ``got`` itself, so every token
+    after a near tie is still checked against the same history."""
+    logits = _recorded_logits(plain)
+    for rid, prompt in prompts.items():
+        logits.clear()
+        plain.add(rid, prompt, max_tokens)
+        plain.prefill({rid: prompt})
+        for token in got[rid][:-1]:
+            plain.runs[rid] = [token]
+            plain.step([rid])
+        assert len(logits) == len(got[rid])
+        for j, (row, token) in enumerate(zip(logits, got[rid], strict=True)):
+            logp = row.reshape(-1).log_softmax(-1)
+            assert float(logp.max() - logp[token]) <= MARGIN, (rid, j, got[rid])
+
+
 def _prompts() -> dict[int, list[int]]:
     gen = torch.Generator().manual_seed(0)
     return {rid: torch.randint(1, 400, (12 + 5 * rid,), generator=gen).tolist() for rid in range(1, 5)}
@@ -330,13 +347,16 @@ def test_a_greedy_stream_is_the_plain_nodes_whatever_the_drafts(plain_stream, tm
 
 
 @pytest.mark.parametrize("captured", [False, True])
-def test_the_mtp_layers_own_drafts_keep_the_plain_stream(plain_stream, tmp_path, monkeypatch, captured):
-    driver = _Driver(*_engine(monkeypatch, tmp_path, K, captured=captured))
+def test_the_mtp_layers_own_drafts_keep_the_plain_picks(tmp_path, monkeypatch, captured):
+    driver = _Driver(*_engine(monkeypatch, tmp_path / "mtp", K, captured=captured))
     replays = _replays(monkeypatch)
 
-    assert _decode(driver, _prompts(), MAX_TOKENS) == plain_stream
+    got = _decode(driver, _prompts(), MAX_TOKENS)
     # the prompt step replays the 4-row capture, and each decode step the bs=8 one
     assert len(replays) == (driver.steps + 1 if captured else 0)
+    assert {rid: len(reply) for rid, reply in got.items()} == dict.fromkeys(_prompts(), MAX_TOKENS)
+    plain = _Driver(*_engine(monkeypatch, tmp_path / "plain", 0, captured=False))
+    _assert_plain_picks(plain, _prompts(), got, MAX_TOKENS)
 
 
 def test_a_captured_prompt_step_seeds_as_an_eager_one(tmp_path, monkeypatch):
@@ -426,16 +446,7 @@ def test_a_request_at_the_contexts_end_gets_k_fewer_tokens(tmp_path, monkeypatch
 
     plain = _Driver(*_engine(monkeypatch, tmp_path / "plain", 0, captured=False))
     assert _fitted(plain.model, plain.kv, len(prompt[1]), 64)[0] == 33
-    logits = _recorded_logits(plain)
-    plain.add(1, prompt[1], 64)
-    plain.prefill(prompt)
-    for token in got[:-1]:
-        plain.runs[1] = [token]
-        plain.step([1])
-    assert len(logits) == len(got)
-    for j, (row, token) in enumerate(zip(logits, got, strict=True)):
-        logp = row.reshape(-1).log_softmax(-1)
-        assert float(logp.max() - logp[token]) <= MARGIN, (j, got)
+    _assert_plain_picks(plain, prompt, {1: got}, 64)
 
 
 def test_a_sampled_request_verifies_on_the_sampler_and_keeps_its_budget(tmp_path, monkeypatch):
