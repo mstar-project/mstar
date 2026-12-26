@@ -874,11 +874,17 @@ def _inkling2(name, model_kwargs, tmp_path, monkeypatch):
 
     # Let the constructor select the walks and draft mode for each deployment. Only the tokenizer
     # stands in for a download, with one token per byte of ordinary text.
+    vision = {
+        "text_hidden_size": 2304, "native_patch_size": 20, "adapter_merge_size": 2,
+        "hidden_size": 1024, "num_attention_heads": 16, "num_hidden_layers": 23,
+    }
     (tmp_path / "config.json").write_text(json.dumps(
-        {"text_config": _INKLING2_TEXT, "mtp_config": _INKLING2_MTP, "eos_token_id": 200006}
+        {"text_config": _INKLING2_TEXT, "mtp_config": _INKLING2_MTP, "vision_config": vision, "eos_token_id": 200006}
     ))
     prompt = InklingPrompt({t: 256 + i for i, t in enumerate(FRAMING)}, lambda texts: [list(t.encode()) for t in texts])
-    monkeypatch.setattr(AutoTokenizer, "from_pretrained", lambda *a, **kw: types.SimpleNamespace(eos_token_id=200006))
+    vocab = {"<|content_image|>": 200005, "<|unused_200054|>": 200054}
+    tokenizer = types.SimpleNamespace(eos_token_id=200006, convert_tokens_to_ids=vocab.get)
+    monkeypatch.setattr(AutoTokenizer, "from_pretrained", lambda *a, **kw: tokenizer)
     monkeypatch.setattr(InklingPrompt, "from_tokenizer", lambda *a: prompt)
     return _constructed(name, model_kwargs, model_path_hf=str(tmp_path))
 
@@ -1194,6 +1200,8 @@ def test_inkling2_window_groups_hold_a_prompt_chunk_past_the_window(config_name,
              if spec.resource_key in ("kv_cache", "draft_kv")}
     assert set(pools) == ({"kv_cache", "draft_kv"} if model._k else {"kv_cache"})
     walks = {LLMSubmodule.PREFILL_WALK}
+    if config.get("model_kwargs", {}).get("vision"):
+        walks.add("prefill_vision")
     for key, pool in pools.items():
         assert pool.max_chunk_tokens == dict.fromkeys(walks, LLMSubmodule.MAX_BATCH_TOKENS), key
 

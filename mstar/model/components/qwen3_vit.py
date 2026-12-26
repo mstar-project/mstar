@@ -132,8 +132,14 @@ def _align_corners_src(index: torch.Tensor, size: int, side: int) -> torch.Tenso
     return index.to(torch.float32) * (side - 1) / max(size - 1, 1)
 
 
+def half_pixel_src(index: torch.Tensor, size: int | torch.Tensor, side: int) -> torch.Tensor:
+    """Where positions on an axis of length ``size`` sample a ``side``-long
+    table: half-pixel centres (``align_corners=False``)."""
+    return (index.float() + 0.5) * side / size - 0.5
+
+
 def _frame_interpolation(
-    h: int, w: int, side: int, merge: int,
+    h: int, w: int, side: int, merge: int, align_corners: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """``[h * w, 4]`` gather indices and weights for one ``(h, w)`` frame, in
     spatial-merge-block order."""
@@ -146,14 +152,13 @@ def _frame_interpolation(
     row = block_row * merge + in_row
     col = block_col * merge + in_col
 
+    src = _align_corners_src if align_corners else half_pixel_src
     # border padding: a tap past the table reads its edge
-    return bilinear_table_taps(
-        _align_corners_src(row, h, side), _align_corners_src(col, w, side), side, zero_pad=False,
-    )
+    return bilinear_table_taps(src(row, h, side), src(col, w, side), side, zero_pad=False)
 
 
 def vision_interpolation(
-    grid: list[tuple[int, int, int]], num_grid_per_side: int, spatial_merge_size: int,
+    grid: list[tuple[int, int, int]], num_grid_per_side: int, spatial_merge_size: int, align_corners: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Gather indices and weights that resample the square learned position
     table onto each image's ``(h, w)`` grid, on the host.
@@ -166,7 +171,7 @@ def vision_interpolation(
     frames: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
     for _, h, w in grid:
         if (h, w) not in frames:
-            frames[h, w] = _frame_interpolation(h, w, num_grid_per_side, spatial_merge_size)
+            frames[h, w] = _frame_interpolation(h, w, num_grid_per_side, spatial_merge_size, align_corners)
     indices = _tile_frames([(frames[h, w][0], t) for t, h, w in grid])
     weights = _tile_frames([(frames[h, w][1], t) for t, h, w in grid])
     return indices, weights
@@ -336,6 +341,11 @@ class VisionAttention(nn.Module):
         """q and k per head before the rope: unchanged here; a tower with QK norm overrides it."""
         return q, k
 
+    def rotate(self, x: torch.Tensor) -> torch.Tensor:
+        """The rope's rotation of each head: the halves swapped, as Qwen's cos and sin are laid out; a tower whose
+        rope pairs adjacent channels overrides it."""
+        return _rotate_half(x)
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -360,8 +370,8 @@ class VisionAttention(nn.Module):
         dtype = q.dtype
         c, s = cos.unsqueeze(-2).float(), sin.unsqueeze(-2).float()
         qf, kf = q.float(), k.float()
-        q = ((qf * c) + (_rotate_half(qf) * s)).to(dtype)
-        k = ((kf * c) + (_rotate_half(kf) * s)).to(dtype)
+        q = ((qf * c) + (self.rotate(qf) * s)).to(dtype)
+        k = ((kf * c) + (self.rotate(kf) * s)).to(dtype)
 
         if self.state is not None:
             self.state.add(self.layer, k=k, v=v)

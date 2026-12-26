@@ -2,6 +2,7 @@
 import io
 import subprocess
 import sys
+import zlib
 
 import numpy as np
 import pytest
@@ -130,6 +131,37 @@ def test_corrupt_image_is_a_client_error_without_the_path(tmp_path, fmt):
     with pytest.raises(ValueError, match="corrupt or truncated") as info:
         Model.load_image(None, str(path), "cpu")
     assert "secret-name" not in str(info.value)
+
+
+@pytest.mark.parametrize("data", [
+    "474946383761030002008000000000003700002c0000000003001b000008060001081c18100021",  # an IndexError
+    "474946383761020005008000000000000000002c00000000020005000008070001081c483020002c",  # a struct.error
+])
+def test_a_gif_whose_frames_cant_be_counted_is_a_client_error(tmp_path, data):
+    """Pillow's error for these is neither an OSError nor a SyntaxError, so the server answered with a 500."""
+    path = tmp_path / "damaged.gif"
+    path.write_bytes(bytes.fromhex(data))
+    with pytest.raises(ValueError, match="not in a format"):
+        Model.load_image(None, str(path), "cpu")
+
+
+def test_a_png_with_a_damaged_chunk_name_is_a_client_error(tmp_path):
+    """Pillow raises a SyntaxError on reaching it among the pixels, which the server answered with a 500."""
+    buf = io.BytesIO()
+    Image.fromarray(RGB).save(buf, format="PNG")
+    data = buf.getvalue()
+    at = data.index(b"IDAT")
+    size = int.from_bytes(data[at - 4:at], "big")
+    pixels, half = data[at + 4:at + 4 + size], size // 2
+
+    def chunk(name: bytes, body: bytes) -> bytes:
+        return len(body).to_bytes(4, "big") + name + body + zlib.crc32(name + body).to_bytes(4, "big")
+
+    path = tmp_path / "damaged.png"
+    chunks = chunk(b"IDAT", pixels[:half]) + chunk(b"\x01DAT", pixels[half:]) + chunk(b"IEND", b"")
+    path.write_bytes(data[:at - 4] + chunks)
+    with pytest.raises(ValueError, match="corrupt or truncated"):
+        Model.load_image(None, str(path), "cpu")
 
 
 def test_a_flipped_bit_in_a_png_is_a_client_error(tmp_path):
