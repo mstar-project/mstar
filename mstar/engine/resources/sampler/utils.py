@@ -1182,6 +1182,12 @@ def samples_greedy(cfg: "SamplingConfig") -> bool:
     )
 
 
+def filters_softmax(cfg: "SamplingConfig") -> bool:
+    """Whether ``cfg``'s top-k, top-p or min-p can drop a token from its temperature softmax."""
+    _, top_k, top_p, min_p = canonical_sampling_values(cfg.temperature, cfg.top_k, cfg.top_p, cfg.min_p)
+    return top_k > 0 or top_p < 1 or min_p > 0
+
+
 def canonical_sampling_values(
     temperature, top_k, top_p, min_p,
 ) -> tuple[float, int, float, float]:

@@ -40,6 +40,7 @@ from mstar.engine.resources.kv.config import (
 )
 from mstar.engine.resources.kv.plan import KVPlanOutput, KVPlanOutputs, SequenceView, build_paged_indptrs
 from mstar.engine.resources.runner import StepRunner
+from mstar.engine.resources.sequence_shard import COPIED
 from mstar.engine.resources.spec import CombinedSplit, resolve_spec_dependencies
 from mstar.engine.resources.step import BucketKey, Segment, SlotLease, StepContext, SubmoduleStep
 from mstar.testing_utils.resource import StubResource
@@ -169,16 +170,34 @@ class SlidingWindowTests(unittest.TestCase):
                         self.assertEqual(wrapper.attn_wrapper.plan.call_count, 2)
 
     def test_noncausal_rejected_even_when_promoting_preplan(self):
-        manager = build_manager(4)
-        ctx = context([7, 5], [1, 1], captured=True, preplan=True)
-        manager.plan(AttentionStep(), ctx)
-        ctx.is_preplan = False
-        with self.assertRaisesRegex(ValueError, "causal"):
-            manager.plan(AttentionStep(causal=False), ctx)
-        planned = manager._preplan_states["main"]
-        manager.plan(AttentionStep(), ctx)
-        self.assertIs(manager._current_plan_states["main"], planned)
-        self.assertEqual(planned.attn_wrapper.plan.call_count, 1)
+        """A window FlashInfer counts back from each query would see later keys on a non-causal step: refused, ahead
+        of a pending pre-plan's promotion. A draft block's window (`block_queries`) plans each query as a row."""
+        for block_queries in (False, True):
+            with self.subTest(block_queries=block_queries):
+                manager = build_manager(4, block_queries=block_queries)
+                if block_queries:
+                    manager.plan(AttentionStep(causal=False), context([7, 5], [7, 5]))
+                    args = manager._current_plan_states["main"].attn_wrapper.plan.call_args.kwargs
+                    self.assertEqual(args["window_left"], 3)
+                    continue
+                ctx = context([7, 5], [1, 1], captured=True, preplan=True)
+                manager.plan(AttentionStep(), ctx)
+                ctx.is_preplan = False
+                with self.assertRaisesRegex(ValueError, "causal"):
+                    manager.plan(AttentionStep(causal=False), ctx)
+                planned = manager._preplan_states["main"]
+                manager.plan(AttentionStep(), ctx)
+                self.assertIs(manager._current_plan_states["main"], planned)
+                self.assertEqual(planned.attn_wrapper.plan.call_count, 1)
+
+    def test_a_draft_blocks_window_plans_a_copied_step_of_a_sharded_node(self):
+        """A step the node's sequence shard copies (`COPIED`) splits no label, so a draft block's window plans it."""
+        manager = build_manager(4, block_queries=True)
+        manager._shard_key, manager._shard = "shard", object()
+        ctx = context([7, 5], [7, 5])
+        ctx.plan_results["shard"] = COPIED
+        manager.plan(AttentionStep(causal=False), ctx)
+        self.assertIn("main", manager._current_plan_states)
 
     def test_unbounded_noncausal_prefill_still_supported(self):
         manager = build_manager(None)
@@ -308,6 +327,106 @@ class SlidingWindowTests(unittest.TestCase):
         self.assertEqual(free - kv._arena.num_free, 9)
         kv.rollback_admit(step, ctx)
         self.assertEqual(kv._arena.num_free, free)
+
+    def test_a_chunked_prompt_holds_its_window_and_a_chunk(self):
+        """Prompts of 48 tokens with 16 more to sample, in a pool of 17 pages. One that runs whole takes 3 pages of the
+        full layer and 6 of the window. One cut into chunks of 16 takes 4 of the window, so two run at once, and no
+        step of either is refused."""
+        for chunk, together in ((None, 1), (16, 2)):
+            with self.subTest(chunk=chunk):
+                kv, admit, run = self.window_requests(chunk, pages=6)
+                rids = admit()
+                self.assertEqual(len(rids), together)
+                for after in ((0,) if chunk is None else (32, 16, 0)):
+                    run(rids, chunk or 48, after)
+                for _ in range(16):
+                    run(rids, 1)
+                for rid in rids:
+                    kv.remove_request(rid)
+                self.assertEqual(kv._arena.num_free, kv.config.request_pages)
+
+    def test_a_guaranteed_request_has_room_for_its_next_token(self):
+        """Nothing can move a guaranteed request, so its allotment holds all it needs. A window that ends on a page
+        boundary, as after 48 tokens, opens a page for the next token before it releases its oldest. Without room for
+        that page, four requests are let in here and their first decode step is refused."""
+        kv, admit, run = self.window_requests(16, pages=8, rebuildable=False)
+        rids = []
+        while fresh := admit():
+            for after in (32, 16, 0):
+                run(fresh, 16, after)
+            rids += fresh
+        for _ in range(16):
+            run(rids, 1)
+        self.assertGreater(len(rids), 1)
+
+    def window_requests(self, chunk, pages, **request):
+        """A window pool, a call that admits 48-token prompts until one waits, and one that runs a step of some."""
+        from mstar.communication.tensors import LocalTransferEngine
+        from mstar.engine.resources.kv import manager as manager_mod
+        from mstar.engine.resources.kv.manager import KVManager
+        from mstar.engine.resources.kv.transfer import TransferEngineInfo
+        from mstar.engine.resources.step import ALL_SET
+
+        self.enterContext(patch.object(manager_mod, "_DEBUG_ASSERTS", True))
+        cfg = window_pool(num_qo_heads=1, num_kv_heads=1, head_dim=4, max_num_pages=pages)
+        cfg.max_chunk_tokens = {} if chunk is None else {"walk": chunk}
+        kv = KVManager(cfg=cfg, name="kv", joint_comm_group=None,
+                       transfer_engine_info=TransferEngineInfo("h", "h", LocalTransferEngine("h")),
+                       device=torch.device("cpu"), dtype=torch.float32)
+        kv.local_loops = {"loop"}
+        layout = StreamLayout((PrefixSpan(48, 48, "walk"),), growth=(("loop", 1),))
+        names = (f"r{i}" for i in itertools.count())
+
+        def admit():
+            rids = []
+            for rid in names:
+                kv.ingest_request(rid, KVReqConfig(kv_layout={"main": layout}, loop_caps={"loop": 16}, **request))
+                kv.ask(rid, "LLM", "walk")
+                if kv.reserve(rid, "LLM", "walk", None) is not None:
+                    kv.remove_request(rid)
+                    return rids
+                rids.append(rid)
+
+        def run(rids, span, after=0):
+            step = KVStep(segments=tuple(Segment(rid, "main", span) for rid in rids))
+            ctx = StepContext(tuple(rids), "walk", 0, False)
+            ctx.chunk_tokens_after, ctx.reserve_whole_prefill = dict.fromkeys(rids, after), ALL_SET
+            self.assertTrue(kv.admit(step, ctx).ok, f"{len(rids)} rows of {span} tokens")
+            kv.plan(step, ctx)
+            kv.commit(step, ctx)
+
+        return kv, admit, run
+
+    def test_a_deployment_bounds_a_window_pool_s_steps_by_its_chunk_budget(self):
+        """`bound_window_chunks` gives a window pool the most tokens a worker's step runs of one prompt: the larger
+        of the walk's budget and that of the combined walk it also runs in. None where the serving config or sequence
+        parallelism leaves prompts whole, on a pool another node admits for, or on a pool with no window."""
+        from mstar.model.base import bound_window_chunks
+        from mstar.model.submodule_base import ChunkingPolicy
+
+        graph = SimpleNamespace(get_nodes=lambda: {"LLM"})
+        model = SimpleNamespace(
+            chunking_policy_of=lambda: {
+                ("LLM", "prefill"): ChunkingPolicy(walks=("prefill",), chunkable=True, max_batch_tokens=64),
+                ("LLM", "mixed"): ChunkingPolicy(max_batch_tokens=96),
+            },
+            get_graph_walk_graphs=lambda: {"prefill": graph, "decode": graph},
+            combined_walk_of=lambda: {("LLM", "prefill"): "mixed", ("LLM", "decode"): "mixed"},
+        )
+        group = {"node_names": ["LLM"], "ranks": [0]}
+        for config, leader, pool, bounds in (
+            ({}, None, window_pool, {"prefill": 96}),
+            ({"max_batch_tokens": {"LLM": {"mixed": 32}}}, None, window_pool, {"prefill": 64}),
+            ({"max_batch_tokens": {"LLM": 32}}, None, window_pool, {"prefill": 32}),
+            ({"max_batch_tokens": {"LLM": None}}, None, window_pool, {}),
+            ({"node_groups": [{**group, "ranks": [0, 1], "sp_size": 2}]}, None, window_pool, {}),
+            ({}, "LLM", window_pool, {}),
+            ({}, None, geometry, {}),
+        ):
+            with self.subTest(config=config, leader=leader, pool=pool.__name__):
+                spec = KVSpec(resource_key="kv", nodes={"LLM"}, config=pool(), leader=leader)
+                bound_window_chunks(model, {"node_groups": [group], **config}, [spec])
+                self.assertEqual(spec.config.max_chunk_tokens, bounds)
 
     def test_capacity_benchmark_counts_what_admission_lets_in(self):
         """At one rank `benchmark/kv_capacity.py` stops at the request admission makes wait. A
