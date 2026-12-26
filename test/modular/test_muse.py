@@ -482,7 +482,7 @@ def test_passes_of_whole_images_embed_a_prompt_as_one_pass_does(monkeypatch):
 
     whole = embeds()
     encoder.max_pass_patches = 75
-    assert torch.equal(embeds(), whole)
+    torch.testing.assert_close(embeds(), whole)  # on some CPUs a product rounds by its number of rows
     assert [spans[VISION_FULL] for spans in planned[1:]] == [[24, 32], [36]]
     assert [sum(spans[VISION_WINDOW]) for spans in planned[1:]] == [56, 36], "a pass holds its images' windows"
 
