@@ -12,6 +12,7 @@ CPU-only: nothing here launches a kernel.
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -77,26 +78,29 @@ def _group(world_size: int) -> JointGroups | None:
 
 class _Chains(KVManager):
     """A KV cache that holds every whole page of each prompt given to `add`, and has room for ``states`` saved
-    states beside them."""
+    states beside them. A hit ends where every group's pages do, every ``unit`` tokens (`KVManager.hit_unit`): its
+    page unless it keeps windows in pages of other sizes."""
 
     NUM_KEYED = 64
 
-    def __init__(self, states: int, world_size: int = 1):
+    def __init__(self, states: int, world_size: int = 1, page: int = PAGE, unit: int | None = None):
         super().__init__(
             cfg=PagedKVConfig(
-                num_layers=1, num_kv_heads=1, head_dim=8, max_seq_len=4 * PAGE, page_size=PAGE, num_qo_heads=2,
+                num_layers=1, num_kv_heads=1, head_dim=8, max_seq_len=4 * page, page_size=page, num_qo_heads=2,
                 max_num_pages=1 + self.NUM_KEYED + states * PAGES_EACH,
             ),
             name="kv", joint_comm_group=_group(world_size), transfer_engine_info=None, device=torch.device("cpu"),
             dtype=torch.float32,
         )
+        self._hit_unit = unit or page
         self.enable_prefix_cache(b"root")
         self.own = self._arena.acquire(self.NUM_KEYED)
         self.keys: dict[str, list[bytes]] = {}
 
     def add(self, rid: str, tokens: list[int]) -> None:
-        whole = len(tokens) // PAGE * PAGE
-        self.keys[rid] = chain([tokens[at:at + PAGE] for at in range(0, whole, PAGE)])
+        page = self.config.tokens_per_page
+        whole = len(tokens) // page * page
+        self.keys[rid] = chain([tokens[at:at + page] for at in range(0, whole, page)])
         parent = None
         for key in self.keys[rid]:
             if self._index.page_for(key) is None:
@@ -140,8 +144,8 @@ def _build(
     ))
 
 
-def _pool(states: int = 2, world_size: int = 1, **kv) -> RecurrentStatePool:
-    pool = _build(_config(), world_size, **kv)
+def _pool(states: int = 2, world_size: int = 1, caller: bool = False, **kv) -> RecurrentStatePool:
+    pool = _build(replace(_config(), caller_snapshots=caller), world_size, **kv)
     pool.bind_dependencies({"kv": _Chains(states, world_size)})
     return pool
 
@@ -612,6 +616,24 @@ def test_a_value_each_prompt_rewrites_keeps_no_cache_shut(prefill_rewrites):
         assert len(problems) == 1 and "'seed' cannot serve a request" in problems[0], problems
 
 
+def test_a_short_conv_value_keeps_its_own_snapshots_keyed_by_the_array_on_its_node():
+    """A `ShortConv`'s caller writes the Value's blocks, so its kernels write the snapshots too (Inkling 2's SCONV):
+    the pool keys them by the paged array on its node, its cache opens, and the keyed node loads with no resource over
+    the pool."""
+    from mstar.engine.state import Array, Attend, Causal, Entry, KVEntry, Read, ShortConv, TensorType, Value
+    from mstar.engine.state.adapters import build_specs
+
+    kv = Array("kv", nodes={"LLM"}, layers=frozenset({0, 1}), entry=KVEntry(heads=1, head_dim=8), max_len=64,
+               reads={"attn": Read(mask=Causal(), op=Attend(q_heads=1))})
+    conv = Value("conv", nodes={"LLM"}, layers=frozenset({0, 1}),
+                 updates={"short": ShortConv(kernel=4, writes_snapshots=True)},
+                 entry=Entry({"conv": TensorType((1, 4, 8), dtype=torch.bfloat16)}))
+    specs = {spec.resource_key: spec for spec in build_specs([kv, conv])}
+    assert specs["conv"].config.kv_cache == "kv" and specs["conv"].writes_prefix_snapshots
+    assert {"kv", "conv"} <= opening_prefix_caches(specs.values(), {"LLM": 1}, checkpoint_named=True)
+    assert not list(_unskippable_resources(list(specs.values()), _Keyed()))
+
+
 @pytest.mark.parametrize("fields, cause", [
     ({"max_len": 4, "rewritable": False}, "only a Value"),
     ({"updates": "conv"}, "an update reads the version before it"),
@@ -769,8 +791,11 @@ def test_a_prefill_keeps_no_boundary_a_snapshot_already_holds():
     assert not pool._snap_writes and _free(pool) == free, "a duplicate took another state's room"
 
 
-def test_a_prefill_hands_its_kept_states_to_the_backend_and_commit_files_them():
-    pool = _pool()
+@pytest.mark.parametrize("caller", [False, True], ids=["backend", "caller"])
+def test_a_prefill_hands_its_kept_states_to_the_backend_and_commit_files_them(caller):
+    """Where the model's own kernels write the snapshots (`caller_snapshots`, a `ShortConv`'s), the targets also go to
+    the device, two a row, the rest (0, 0, the sink)."""
+    pool = _pool(caller=caller)
     step = _prefill(pool, "a", A[:19], hit=None)
     pool.plan(step, _ctx("a"))
     write = pool._snap_writes[("a", "main", 16)]
@@ -778,6 +803,8 @@ def test_a_prefill_hands_its_kept_states_to_the_backend_and_commit_files_them():
     assert write.slot not in pool._free, "another request could take the slot the kernel writes"
     assert pool.addressing().snapshots == (SnapshotTarget(0, 16, write.slot),)
     assert pool.addressing().snapshot_every == PAGE
+    rows = pool.addressing().snapshot_rows
+    assert (rows.tolist() == [[0, 16, write.slot], [0, 0, pool.pad_index]]) if caller else rows is None
     pool.block("state", 1)[write.slot] = 5.0
     pool.commit(step, _ctx("a"))
     assert _filed(pool)[pool._kv.chain_key("a", "main", 4)] == write.pages
@@ -882,6 +909,24 @@ def test_a_chunk_of_one_page_keeps_its_end_so_a_budget_of_a_page_still_keeps_sna
     pool = _pool(states=4)
     _chunks(pool, "a", A[:19], [PAGE] * 4 + [3])
     assert _probe(pool, "b", A[:19], hit=16).tokens == 16
+
+
+def test_snapshots_sit_where_a_hit_on_every_group_of_the_kv_pool_ends():
+    """A KV pool that keeps windows in 64-token pages beside its 184-token ones serves a hit only where both end,
+    every 1,472 tokens (`KVManager.hit_unit`). Snapshots on the 184-token pages kept a 1,800-token prompt at 1,656,
+    and its first resend, which the pool could serve to 1,472, restored nothing."""
+    pool = _build(_config())
+    pool.bind_dependencies({"kv": _Chains(states=2, page=184, unit=1472)})
+    tokens = list(range(1800))
+    step = _prefill(pool, "a", tokens, hit=None)
+    assert _kept(pool) == {1472: 1472}
+    pool.plan(step, _ctx("a"))
+    pool.commit(step, _ctx("a"))
+    pool.ingest_request("b")
+    pool._kv.add("b", tokens)
+    resources = {"kv": _StubHit(1472), "state": pool}
+    agreed = StepRunner(resources, node_resources={NODE: list(resources)}).resolve_cached_prefix("b", NODE, WALK, None)
+    assert agreed.tokens == 1472, "the first resend restores no snapshot the KV pool can serve"
 
 
 def test_a_chunk_that_starts_off_the_page_grid_keeps_no_boundary():

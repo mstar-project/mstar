@@ -50,14 +50,15 @@ def test_block_ceiling_counts_a_partial_block_per_row():
 
 
 def test_the_spec_runs_on_flashinfer_only_and_needs_a_block():
+    # its backend is refused where the specs derive, after a deployment's overrides may have named it
     config = AttentionConfig(kv_cache="kv")
     with pytest.raises(ValueError, match="block_size"):
         BlockCausalAttentionSpec(resource_key="a", nodes={"n"}, config=config)
-    with pytest.raises(ValueError, match="flashinfer"):
-        BlockCausalAttentionSpec(
-            resource_key="a", nodes={"n"}, block_size=BLOCK,
-            config=AttentionConfig(kv_cache="kv", backend=AttnBackend.DENSE),
-        )
+    spec = BlockCausalAttentionSpec(
+        resource_key="a", nodes={"n"}, block_size=BLOCK,
+        config=AttentionConfig(kv_cache="kv", backend=AttnBackend.DENSE),
+    )
+    assert spec.derive({"a": spec}) == ["block-causal attention runs on flashinfer, not dense"]
 
 
 def _keys(total, seed):

@@ -637,14 +637,41 @@ def declared_resources(
     model: "Model", model_config: dict, setup: "StateSetup | None" = None,
 ) -> list[NodeResourceSpec]:
     """The resource specs a deployment declares: ``enabled_resources`` with the YAML's
-    overrides applied. A ``per_node`` spec is whole here, as the API server checks
-    requests and adapters against it; ``serving_resources`` splits it."""
+    overrides applied, and each window pool's chunk bound (`bound_window_chunks`). A ``per_node``
+    spec is whole here, as the API server checks requests and adapters against it;
+    ``serving_resources`` splits it."""
     from mstar.engine.resources.spec import apply_yaml_overrides
     from mstar.engine.state.adapters import spec_overrides
 
     specs = enabled_resources(model, model_config, setup or deployment_setup(model, model_config))
     apply_yaml_overrides(specs, spec_overrides(model_config))
+    bound_window_chunks(model, model_config, specs)
     return specs
+
+
+def bound_window_chunks(model: "Model", model_config: dict, specs: list[NodeResourceSpec]) -> None:
+    """Set `PagedKVConfig.max_chunk_tokens` on each pool of ``specs`` that keeps a window: walk -> the most tokens a
+    step writes of one row, for each walk the deployment cuts on every node of the pool that runs it. A pool whose
+    nodes don't each admit for themselves (``leader``) is left out and counts whole prompts."""
+    from mstar.engine.chunking import deployment_chunking
+    from mstar.engine.resources.kv.config import KVSpec, PagedKVConfig
+
+    pools = [
+        spec for spec in specs
+        if isinstance(spec, KVSpec) and isinstance(spec.config, PagedKVConfig) and len(spec.config.groups) > 1
+        and spec.leader is None
+    ]
+    if not pools:
+        return
+    chunking = deployment_chunking(model, model_config)
+    walks = model.get_graph_walk_graphs()
+    for spec in pools:
+        bounds = {}
+        for walk, graph in walks.items():
+            chunks = [chunking.max_chunk_tokens(node, walk) for node in spec.nodes & set(graph.get_nodes())]
+            if chunks and None not in chunks:
+                bounds[walk] = max(chunks)
+        spec.config.max_chunk_tokens = bounds
 
 
 def built_resources(specs: list[NodeResourceSpec]) -> list[NodeResourceSpec]:
