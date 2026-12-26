@@ -40,7 +40,8 @@ class PrefixIndex:
         self._num_rest = 0
         # Pages ever inserted, and pages ever taken out of the evictable set by a request that holds
         # them: both can lower what a request waiting for room needs, and a waiting request is measured
-        # against them. ``taken`` counts evicted recurrent states too, whose pages such a request stops asking for.
+        # against them. ``taken`` counts evictions too while the index holds recurrent states. A request stops asking
+        # for the pages of a state once the state, or a page of the prompt before it, is gone.
         self.filed = 0
         self.taken = 0
 
@@ -311,7 +312,7 @@ class PrefixIndex:
         self._key[page] = None
         parent = self._parent[page]
         self._parent[page] = None
-        self.taken += page in self._rest
+        self.taken += bool(self._rest)
         rest = self._rest.pop(page, [])
         self._num_rest -= len(rest)
         self._evictable.difference_update(rest)
