@@ -79,7 +79,7 @@ try:  # rust/src/kv_plan.rs; an older build has none
     from mstar_rust import kv_packed_addressing as _rust_packed_addressing
 except ImportError:
     _rust_packed_addressing = None
-from mstar.utils.knobs import kv_chain_lazy_steps, kv_pinned_indptrs
+from mstar.utils.knobs import kv_pinned_indptrs
 from mstar.utils.logging_config import REQUEST_LOGGER
 from mstar.utils.profiler import PhaseLaps
 
@@ -769,16 +769,6 @@ class KVManager(AttentionResource):
         # (node, walk) -> (label, stop buffer name) per request, for the
         # decode-step chain extension; dropped with the request
         self._chain_lookup: dict[str, dict[tuple[str, str], tuple]] = {}
-        # decode steps of sampled tokens waiting to extend the chains (lazy)
-        self._chain_backlog: list[tuple] = []
-        self._chain_lazy_steps = kv_chain_lazy_steps()
-        # steps waiting per request, and the widest row among them: a
-        # commit tolerates a chain that lags by that many tokens
-        self._chain_pending: Counter = Counter()
-        self._chain_backlog_width = 0
-        # requests whose waiting tokens went out early (a removal): the next
-        # flush leaves them out
-        self._chain_drained: set[str] = set()
         # its entity id is the worker id, and one worker is one copy of a node
         self._replica = (
             transfer_engine_info.my_entity_id
@@ -1780,13 +1770,8 @@ class KVManager(AttentionResource):
             stream.chain = None
             return
         # what was here before this write, not after: a decode step can commit
-        # before the token it writes is read back and counted. the lazy chain
-        # extension holds back a few steps more (`extend_prefix_chains_batch`)
-        lag = self._run_lag + (
-            self._chain_pending.get(segment.request_id, 0) * self._chain_backlog_width
-            if self._chain_backlog else 0
-        )
-        if stream.released or stream.stored_len - span > chain.covered_len + lag:
+        # before the token it writes is read back and counted
+        if stream.released or stream.stored_len - span > chain.covered_len + self._run_lag:
             stream.chain = None
             return
         ended = None
@@ -2189,7 +2174,6 @@ class KVManager(AttentionResource):
         The ids come from the stop check's host copy, which can land after their
         step commits, so a later commit indexes the page.
         """
-        self.flush_chain_backlog()
         with self._lock:
             label = self._keyed_label(rid, node_name, graph_walk)
             if label is None:
@@ -2214,48 +2198,11 @@ class KVManager(AttentionResource):
     ) -> None:
         """``extend_prefix_chain`` for a step, from the stop check's row
         buffers (``HostRows``: row i of every buffer belongs to
-        ``host_rows.request_ids[i]``).
-
-        Lazy by default: the step's rows are copied aside and the chains are
-        extended once every ``MSTAR_KV_CHAIN_LAZY_STEPS`` steps, one extend per
-        request with all its tokens since the last flush, so the per-row Python
-        runs once per batch of steps instead of every step. A key can thus
-        appear a few steps late and is indexed by a later commit, as the
-        single-request path allows. Removals and resets flush first.
+        ``host_rows.request_ids[i]``): one lock, and one ``tolist`` per buffer
+        instead of one per request.
 
         The walk is per row, so a step mixing walks keys each row under its
-        own: a step carries its rows' walks, in ``request_ids`` order. A step
-        of one walk passes that walk rather than a function."""
-        if self._chain_lazy_steps <= 1:
-            self._extend_chains_eager(request_ids, node_name, walk_of, host_rows)
-            return
-        step = (
-            tuple(host_rows.request_ids), node_name,
-            (walk_of,) * len(request_ids) if isinstance(walk_of, str)
-            else tuple(walk_of(rid) for rid in request_ids),
-            tuple(request_ids),
-            {
-                name: buf.reshape(buf.shape[0], -1).cpu().numpy().copy()
-                for name, buf in host_rows.buffers.items()
-                if torch.is_tensor(buf) and buf.dim() != 0
-            },
-        )
-        width = max((a.shape[1] for a in step[4].values()), default=0)
-        with self._lock:
-            self._chain_backlog.append(step)
-            self._chain_pending.update(step[0])
-            self._chain_backlog_width = max(self._chain_backlog_width, width)
-            if len(self._chain_backlog) >= self._chain_lazy_steps:
-                self.flush_chain_backlog()
-
-    def _extend_chains_eager(
-        self, request_ids: list[str], node_name: str,
-        walk_of: Callable[[str], str] | str, host_rows,
-    ) -> None:
-        """The per-step extension (MSTAR_KV_CHAIN_LAZY_STEPS=1): one lock,
-        one ``tolist`` per buffer instead of one per request. The round-2
-        body, kept as it was: at c32 the step is GIL-bound and even the
-        few extra numpy calls of the lazy path's bookkeeping showed."""
+        own. A step of one walk passes that walk rather than a function."""
         row_of = {rid: i for i, rid in enumerate(host_rows.request_ids)}
         buffers = host_rows.buffers
         rows_of: dict[str, list] = {}
@@ -2300,123 +2247,6 @@ class KVManager(AttentionResource):
                     stream.chain = None
                     continue
                 stream.chain.extend(rows[i], page_size)
-
-    def flush_chain_backlog(self) -> None:
-        """Extend the chains with every step waiting in the backlog."""
-        if not self._chain_backlog:
-            return
-        with self._lock:
-            # the swap under the lock, so two flushing threads (the stop check
-            # and a removal) cannot both take the same steps
-            steps, self._chain_backlog = self._chain_backlog, []
-            self._chain_pending = Counter()
-            self._chain_backlog_width = 0
-            drained, self._chain_drained = self._chain_drained, set()
-            # runs of steps with the same rows and batch go out as one extend
-            # per request; a change of batch composition starts a new run
-            run: list = []
-            for st in steps:
-                if run and run[0][:4] != st[:4]:
-                    self._extend_chains_from(run, drained)
-                    run = []
-                run.append(st)
-            if run:
-                self._extend_chains_from(run, drained)
-
-    def _drain_chain_backlog(self, rid: str) -> None:
-        """Under the lock: extend one request's chain with its tokens waiting
-        in the backlog, and leave them out of the next flush. A removal does
-        this instead of a flush, which at high concurrency would come every
-        step or two."""
-        if not self._chain_backlog or rid in self._chain_drained:
-            return
-        self._chain_drained.add(rid)
-        self._chain_pending.pop(rid, None)
-        parts: list[tuple] = []
-        for st in self._chain_backlog:
-            try:
-                i = st[0].index(rid)
-            except ValueError:
-                continue
-            if rid in st[3]:
-                parts.append((st, i))
-        if not parts:
-            return
-        st0 = parts[0][0]
-        walk = st0[2][st0[3].index(rid)]  # the rid's own walk in that step
-        entry = self._chain_lookup.get(rid, {}).get((st0[1], walk))
-        if entry is None:
-            label = self._keyed_label(rid, st0[1], walk)
-            tensor = (
-                (self._overrides[rid].prefix_decode or {}).get(label)
-                if label is not None else None
-            )
-        else:
-            label, tensor = entry
-        if label is None or not tensor:
-            return
-        stream = self._streams.get(rid, {}).get(label)
-        if stream is None or stream.chain is None or stream.chain.unkeyed is None:
-            return
-        if stream.released:
-            stream.chain = None
-            return
-        tokens: list[int] = []
-        for st, i in parts:
-            arr = st[4].get(tensor)
-            if arr is not None and i < arr.shape[0]:
-                tokens.extend(arr[i].tolist())
-        if tokens:
-            stream.chain.extend(tokens, self.config.tokens_per_page)
-
-    def _extend_chains_from(self, steps: list, drained: set[str] = frozenset()) -> None:
-        """Under the lock: one extend per request with the tokens of
-        ``steps`` (same rows and batch) in step order."""
-        rows, node_name, walks, request_ids, _ = steps[0]
-        row_of = {rid: i for i, rid in enumerate(rows)}
-        page_size = self.config.tokens_per_page
-        lookup = self._chain_lookup
-        cols: dict[str, object] = {}
-        for rid, walk in zip(request_ids, walks, strict=True):
-            if rid in drained:
-                continue
-            # the label and buffer name do not change over a request's
-            # life (its overrides are set at ingest), so each is looked up
-            # once instead of on every decode step
-            per_rid = lookup.get(rid)
-            if per_rid is None:
-                per_rid = lookup[rid] = {}
-            key = (node_name, walk)
-            entry = per_rid.get(key)
-            if entry is None:
-                label = self._keyed_label(rid, node_name, walk)
-                tensor = (
-                    (self._overrides[rid].prefix_decode or {}).get(label)
-                    if label is not None else None
-                )
-                entry = per_rid[key] = (label, tensor)
-            label, tensor = entry
-            if label is None or not tensor:
-                continue
-            i = row_of.get(rid)
-            if i is None:
-                continue
-            col = cols.get(tensor)
-            if col is None:
-                parts = [st[4][tensor] for st in steps if tensor in st[4]]
-                if not parts or i >= parts[0].shape[0]:
-                    continue
-                # (steps * values per row) tokens for every row, in step order
-                col = cols[tensor] = np.concatenate(parts, axis=1)
-            if i >= col.shape[0]:
-                continue
-            stream = self._streams.get(rid, {}).get(label)
-            if stream is None or stream.chain is None or stream.chain.unkeyed is None:
-                continue
-            if stream.released:
-                stream.chain = None
-                continue
-            stream.chain.extend(col[i].tolist(), page_size)
 
     def _adopt(self, rid: str, stream: CacheStream, groups: list[list[int]], end: int) -> None:
         """Make ``groups``, each group's pages, the whole of a stream that has written nothing yet, as writing
@@ -2473,9 +2303,6 @@ class KVManager(AttentionResource):
 
     def ingest_request(self, rid, overrides: KVReqConfig | None=None):
         self._touch_plan_cache(rid)
-        if rid in self._chain_drained:
-            # the handle comes back while steps under its old name still wait
-            self.flush_chain_backlog()
         if overrides is None:
             overrides = KVReqConfig()
         # guards `_streams`/`_overrides` against a concurrent admit/plan/commit
@@ -5039,7 +4866,6 @@ class KVManager(AttentionResource):
 
     def reset_request(self, rid: str, free: bool=False):
         self._touch_plan_cache(rid)
-        self.flush_chain_backlog()
         streams = self._streams.get(rid)
         if streams is None:
             return
@@ -5079,9 +4905,6 @@ class KVManager(AttentionResource):
 
     def remove_request(self, rid: str):
         self._touch_plan_cache(rid)
-        with self._lock:
-            # its waiting tokens first, before the handle can name another request
-            self._drain_chain_backlog(rid)
         streams = self._streams.get(rid)
         if streams is not None:
             # drain in-flight reads outside the lock; see reset_request

@@ -14,7 +14,6 @@ KNOBS: dict[str, str] = {
     "sampler_ingraph_scatter": "MSTAR_SAMPLER_INGRAPH_SCATTER",
     "sampler_slots": "MSTAR_SAMPLER_SLOTS",
     "ingraph_decode_rope": "MSTAR_INGRAPH_DECODE_ROPE",
-    "kv_chain_lazy_steps": "MSTAR_KV_CHAIN_LAZY_STEPS",
     "kv_pinned_indptrs": "MSTAR_KV_PINNED_INDPTRS",
     "gc_gen0_threshold": "MSTAR_GC_GEN0_THRESHOLD",
     "pre_plan": "MSTAR_PRE_PLAN_SPEC",
@@ -159,19 +158,6 @@ def compile_deterministic() -> bool:
     server processes and the cold start shrinks, at the cost of one-row decode
     speed. Qwen3.5's text walks are the only reader."""
     return _setting("compile_deterministic", "0") == "1"
-
-
-def kv_chain_lazy_steps() -> int:
-    """``kv_chain_lazy_steps`` / ``MSTAR_KV_CHAIN_LAZY_STEPS`` (default 1): how
-    many decode steps of sampled tokens the KV manager batches before
-    extending the requests' prefix chains, one extend per request per batch
-    instead of one per step (the per-row Python of that extension was
-    0.3-0.4 ms a step at 128 rows). A page key then appears up to that many
-    steps late, and a later commit indexes it, which the single-request path
-    already allows for. ``1`` extends every step: 16 measured as noise at
-    c64/c128 on 0.8B (the extension is a small part of the stop check's
-    tail)."""
-    return max(1, int(_setting("kv_chain_lazy_steps", "1")))
 
 
 def kv_pinned_indptrs() -> bool:
