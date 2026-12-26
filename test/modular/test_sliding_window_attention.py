@@ -279,7 +279,7 @@ class SlidingWindowTests(unittest.TestCase):
         ctx = StepContext(("r",), "walk", 0, False)
         ctx.set_padded_rids(("r", *pads))
         self.assertTrue(kv.admit(step, ctx).ok)
-        named = sum(len(v.page_idxs) for v in kv._sequence_views(list(step.segments), ctx=ctx))
+        named = sum(len(v.page_idxs) for v in kv._planner._views(list(step.segments), {}, ctx, frozenset()))
         num_tokens = sum(s.span for s in step.segments)
         self.assertLessEqual(named, captured_page_capacity(len(step.segments), num_tokens, cfg, cfg.groups[0]))
 

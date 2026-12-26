@@ -10,7 +10,6 @@ from dataclasses import dataclass, field, replace
 from itertools import islice, takewhile
 from typing import TYPE_CHECKING, Any, NamedTuple
 
-import numpy as np
 import torch
 
 from mstar.distributed.communication import CommGroup, JointGroups
@@ -28,7 +27,8 @@ from mstar.engine.resources.base import (
     StepAllowance,
 )
 from mstar.engine.resources.corrections import Correction, HeldCorrections
-from mstar.engine.resources.kv.arena import PageArena, StreamPages, columns_from_raw, new_page_arena, plan_columns
+from mstar.engine.resources.kv.addressing import KVPlanState, WriteAddressing
+from mstar.engine.resources.kv.arena import PageArena, StreamPages, new_page_arena
 from mstar.engine.resources.kv.cache import GroupPages, KVCache, held_pages, on_pages
 from mstar.engine.resources.kv.config import (
     KVGroup,
@@ -48,15 +48,12 @@ from mstar.engine.resources.kv.host_writes import HostWrite, HostWrites
 from mstar.engine.resources.kv.keys import PageItem, fingerprint, page_items, page_key, page_names
 from mstar.engine.resources.kv.plan import (
     SINK_PAGE,
-    HostLens,
     KVPlanOutput,
     KVPlanOutputs,
-    PagedIndptrs,
-    PinnedIndexRing,
-    SequenceView,
-    build_paged_indptrs,
-    group_by_plan_label,
+    row_on_sink,
+    segment_on_sink,
 )
+from mstar.engine.resources.kv.planner import KVPlanner
 from mstar.engine.resources.kv.prefix_index import PrefixIndex
 from mstar.engine.resources.kv.state_pages import StatePages
 from mstar.engine.resources.kv.transfer import KVTransferInfo, KVTransferManager, TransferEngineInfo
@@ -73,13 +70,6 @@ from mstar.engine.resources.step import (
     StepContext,
 )
 from mstar.utils.client_errors import client_error_text
-from mstar.utils.h2d import PinnedStager
-
-try:  # rust/src/kv_plan.rs; an older build has none
-    from mstar_rust import kv_packed_addressing as _rust_packed_addressing
-except ImportError:
-    _rust_packed_addressing = None
-from mstar.utils.knobs import kv_pinned_indptrs
 from mstar.utils.logging_config import REQUEST_LOGGER
 from mstar.utils.profiler import PhaseLaps
 
@@ -603,35 +593,6 @@ class AllocResult:
     took_back: int = 0
 
 
-@dataclass
-class KVPlanState:
-    token_to_page: torch.Tensor
-    token_to_cache: torch.Tensor
-    total_tokens: int | None = None
-    # an eager-write state a pre-plan built on its own stream: the writer waits
-    # on it (the replay's plan-done wait comes after an eager write)
-    ready: Any = None
-    # a captured state: both arrays as one buffer (``token_to_page`` then
-    # ``token_to_cache``), staged in one copy, and the slot's buffer it is a
-    # view of (``KVManager._stage_static``)
-    staging: torch.Tensor | None = None
-    slot_buffer: "_SlotBuffer | None" = None
-
-
-class _SlotBuffer:
-    """A slot and label's captured write addressing, which every capture
-    length's state views: the device buffer, and how many of its leading
-    elements are known to be zero. ``SINK_PAGE`` is 0, so a step that writes
-    nothing needs its length's ``2 * capture_len`` prefix zero, whatever the
-    length; once the whole buffer is, such a step needs no copy at all."""
-
-    __slots__ = ("buffer", "zero_prefix")
-
-    def __init__(self, buffer: torch.Tensor) -> None:
-        self.buffer = buffer
-        self.zero_prefix = buffer.numel()  # allocated zeroed
-
-
 class KVManager(AttentionResource):
     prefix_skip_safe = True
     # written through an exchange (`sequence_shard`): the step's every token, or a ring's own ones
@@ -869,33 +830,8 @@ class KVManager(AttentionResource):
         self._device = device
         self._lock = threading.RLock()
 
-        # (slot, (label, group), capture_len) -> KVPlanState, a view of its slot's buffer
-        self._static_plan_states: dict[tuple[int, tuple[str, int], int], KVPlanState] = {}
-        # (slot, (label, group)) -> the buffer its states share
-        self._static_plan_buffers: dict[tuple[int, tuple[str, int]], _SlotBuffer] = {}
-        # copy-only H2D into those, see `_stage_decode_plan_state`
-        self._plan_stager = PinnedStager(torch.long)
-        self._cg_max_seq_len = 0
-        # FlashInfer's index arrays from page-locked memory (see PinnedIndexRing)
-        self._indptr_ring = (
-            PinnedIndexRing() if kv_pinned_indptrs() and torch.cuda.is_available() else None
-        )
-        # A read-only step (every segment span 0, e.g. a decoder attending an
-        # encoder context it wrote at prefill) plans the same as the last one
-        # on its slot with the same segments and bucket while nothing touched
-        # their streams: slot -> ((segments, bucket), epoch, plan). One entry
-        # per replay slot, as `_staged_outputs` keeps, so the slot count bounds
-        # the cache; replay slots pad with rows of their own, and an unpadded
-        # batch builds its plan once per slot. The epoch moves when a stream's
-        # pages or length change other than by a step's commit, and when a
-        # stream of a cached step's real row changes (`_readonly_rows`).
-        self._readonly_epoch = 0
-        self._readonly_plans: dict[int | None, tuple] = {}
-        self._readonly_rows: frozenset = frozenset()
-        # (slot, label) -> the plan output whose state that slot's static
-        # buffers hold, so a reused plan skips re-staging them
-        self._staged_outputs: dict[tuple[int, tuple[str, int]], KVPlanOutput] = {}
-        self._empty_locations: torch.Tensor | None = None
+        self._planner = KVPlanner(self._streams, self._groups, self._arena, self._lock)
+        self._addressing = WriteAddressing([group.page_size for group in self._groups], device, placement)
         # (label, group) -> its write addressing
         self._current_plan_states: dict[tuple[str, int], KVPlanState] = {}
         self.reset_default_cursors()
@@ -934,8 +870,6 @@ class KVManager(AttentionResource):
         # take SINK_PAGE out of circulation; the allocator is FIFO from 0
         sink = self._arena.acquire(1)
         assert sink == [SINK_PAGE], f"expected page {SINK_PAGE} first, got {sink}"
-        # the SINK_PAGE run a plan points its sink rows at
-        self._sink_pages = self._arena.new_stream()
 
     @property
     def sequence_bytes(self) -> int:
@@ -955,12 +889,12 @@ class KVManager(AttentionResource):
             [num_pages] = self._comm_group.agree([num_pages])
         with self._lock:
             assert self._arena.num_free == cfg.request_pages, f"KV {self.name}: grown with pages in use"
-            sink_run, trail = len(self._sink_pages), self._arena.trail
+            trail = self._arena.trail
             cfg.max_num_pages = num_pages
             self.kv_cache.allocate(self._device)
             self._open_arena()
             self._arena.trail = trail
-            self._extend_sink_pages(sink_run)
+            self._planner.reopen(self._arena)
             # capture rows keep an empty stream per label, which belongs to the old arena
             for streams in self._streams.values():
                 streams.update({label: self._new_stream() for label in streams})
@@ -1001,78 +935,10 @@ class KVManager(AttentionResource):
         self, slots: list[CGSlotSpec], max_bs: int, max_seq_len: int,
     ):
         del slots, max_bs
-        # the per-(slot, label) buffers themselves are built on first plan for
-        # that key (which labels a walk plans under is the step's to declare),
-        # all at this one max length so they outlive any single bucket. Every
-        # runner capturing against this node calls in, so keep the largest
-        self._cg_max_seq_len = max(self._cg_max_seq_len, max_seq_len)
+        # every runner capturing against this node calls in, and a slot's buffers are built on their first plan
+        self._addressing.reserve(max_seq_len)
         # sink rows' pages for any captured length, so a plan rarely grows them
-        self._extend_sink_pages(-(-max_seq_len // min(group.page_size for group in self._groups)))
-
-    def _extend_sink_pages(self, need: int) -> None:
-        # a plan on the plan thread reads the sink run, so it grows under the lock
-        with self._lock:
-            sink_pages = self._sink_pages
-            if len(sink_pages) < need:
-                sink_pages.extend([SINK_PAGE] * (need - len(sink_pages)))
-
-    def _static_plan_state(self, slot: int, label: tuple[str, int], capture_len: int) -> KVPlanState:
-        """The captured write addressing of a slot's ``capture_len``-token
-        buckets. A slot and label keep one buffer: each length's state is its
-        first ``2 * capture_len`` slots, the pages then the offsets, so a step
-        stages both in one copy. Only one step uses a slot at a time."""
-        state = self._static_plan_states.get((slot, label, capture_len))
-        if state is None:
-            if capture_len > self._cg_max_seq_len:
-                raise ValueError(
-                    f"a {capture_len}-token bucket is past the captured buffers' "
-                    f"{self._cg_max_seq_len} tokens"
-                )
-            base = self._static_plan_buffers.get((slot, label))
-            if base is None:
-                base = self._static_plan_buffers[(slot, label)] = _SlotBuffer(
-                    torch.zeros(2 * self._cg_max_seq_len, dtype=torch.long, device=self._device),
-                )
-            if 2 * capture_len > base.buffer.numel():
-                # sized by an earlier, shorter build_accelerator_graph_buffers
-                raise ValueError(
-                    f"a {capture_len}-token bucket is past slot {slot}'s "
-                    f"{base.buffer.numel() // 2}-token buffer"
-                )
-            # no fill here: only the stager writes the buffer, and every
-            # replay is staged first
-            both = base.buffer[:2 * capture_len]
-            state = self._static_plan_states[(slot, label, capture_len)] = KVPlanState(
-                token_to_page=both[:capture_len], token_to_cache=both[capture_len:],
-                staging=both, slot_buffer=base,
-            )
-        return state
-
-    def _stage_static(self, state: KVPlanState, pages, offsets, total: int) -> KVPlanState:
-        """Stage a step's write addressing into a captured state: its tokens'
-        pages and offsets, the rest SINK_PAGE / 0 (the slots the graph scatters
-        beyond the real tokens, else they hit another request's KV). One copy,
-        and none for a step that writes nothing into a buffer already zero
-        there (a decoder's read of a context label it wrote eagerly)."""
-        capture_len = state.token_to_page.shape[0]
-        n = len(pages)
-        if n > capture_len:
-            raise ValueError(f"{n} tokens staged into a {capture_len}-token bucket")
-        state.total_tokens = total
-        slot_buffer = state.slot_buffer
-        if n == 0:
-            if slot_buffer.zero_prefix < 2 * capture_len:
-                self._plan_stager.copy_(state.staging, (), pad_value=0)
-                slot_buffer.zero_prefix = 2 * capture_len
-            return state
-        host = np.empty(2 * capture_len, np.int64)
-        host[:n] = pages
-        host[n:capture_len] = SINK_PAGE
-        host[capture_len:capture_len + n] = offsets
-        host[capture_len + n:] = 0
-        self._plan_stager.copy_(state.staging, host)
-        slot_buffer.zero_prefix = 0
-        return state
+        self._planner.extend_sink(-(-max_seq_len // min(group.page_size for group in self._groups)))
 
     def enable_prefix_cache(self, root: bytes, walks: dict[str, KeyedWalks] | None = None) -> None:
         """Open the index under ``root``, the identity every key hangs from."""
@@ -2266,7 +2132,7 @@ class KVManager(AttentionResource):
         allotment = self._allotments.get(rid)
         if rid in self._guaranteed and allotment is not None:
             allotment.pages -= len(stream.lent.intersection(groups[0]))
-        self._readonly_epoch += 1
+        self._planner.forget()
 
     def _release_lease(self, rid: str, stream: CacheStream, refund: bool = True) -> None:
         """Give back a lease `admit` never converted; a converted one is released
@@ -2769,7 +2635,7 @@ class KVManager(AttentionResource):
             ahead = ctx.chunk_tokens_after \
                 if reserve_ahead.value is not SettingValue.UNSET else None
             # One pass for the reservations and the streams the in-flight mark
-            # below covers. A segment against the sink (`_sinks`) reserves
+            # below covers. A segment against the sink (`segment_on_sink`) reserves
             # nothing (`_reserves`) and is not marked.
             marked: list[tuple[Segment, CacheStream]] = []
             # In a pool of one group, the rows whose pages already cover their
@@ -2783,7 +2649,7 @@ class KVManager(AttentionResource):
                 ready, slow = self._arena.admit_rows(streams, rows, ctx.real_rows(), sink or None, page_size)
                 rows = [rows[i] for i in slow]
             for segment in rows:
-                if self._sinks(ctx, sink, segment):
+                if segment_on_sink(ctx, sink, segment):
                     continue
                 rid, label = segment.request_id, segment.label
                 if segment.span == 0:
@@ -2872,11 +2738,11 @@ class KVManager(AttentionResource):
         needed: dict[tuple[str, str, int], int] = {}
         for segment in step.segments:
             rid = segment.request_id
-            if self._on_sink(ctx, rid):
+            if row_on_sink(ctx, rid):
                 continue
             # a row with every label on the sink still counts as a row that fits
             rows_pages = held.setdefault(rid, set())
-            if self._sinks(ctx, sink, segment):
+            if segment_on_sink(ctx, sink, segment):
                 continue
             stream = self._streams.get(rid, {}).get(segment.label)
             # a label `admit` hasn't reached yet holds nothing
@@ -3044,419 +2910,6 @@ class KVManager(AttentionResource):
         elif before < after:
             self._cpu_pool.shrink(rid, before)
 
-    def _sequence_views(
-        self,
-        segments: list[Segment],
-        pending_forks: dict[tuple[str, str], tuple[int, int]] | None = None,
-        ctx: StepContext | None = None,
-        sink: frozenset[tuple[str, str]] = frozenset(),
-        group: int = 0,
-    ) -> list[SequenceView]:
-        """One view per segment, of its stream's pages in group ``group``."""
-        views = []
-        page_size = self._groups[group].page_size
-        pending_forks = pending_forks or {}
-        for s in segments:
-            if ctx is not None and (self._on_sink(ctx, s.request_id) or (sink and (s.request_id, s.label) in sink)):
-                # A padding row reads and writes SINK_PAGE; the engine
-                # discards its output.
-                views.append(SequenceView(
-                    request_id=s.request_id, label=s.label,
-                    # a sink page per page of span, not one: fewer and its writes spill into the previous row's pages
-                    page_idxs=[SINK_PAGE] * -(-s.span // page_size),
-                    length=s.span, to_compute=s.span,
-                ))
-                continue
-            stream = self._streams[s.request_id][s.label].group(group)
-            stored_len, generation = pending_forks.get(
-                (s.request_id, s.label), (stream.stored_len, stream.generation)
-            )
-            # `page_indices` is a high-water mark, so a stream can hold more
-            # pages than its tokens need (a refused admit, a reset that kept
-            # its pages). slice to the length or the view addresses token 0
-            # into the wrong page and reports the padding as resident context
-            length = s.span + stored_len
-            num_pages = -(-length // page_size)
-            views.append(SequenceView(
-                request_id=s.request_id,
-                label=s.label, page_idxs=stream.page_indices[:num_pages],
-                length=length,
-                to_compute=s.span,
-                generation=generation,
-            ))
-        return views
-
-    def _empty_plan_state(self) -> KVPlanState:
-        empty = self._empty_locations
-        if empty is None:
-            empty = self._empty_locations = torch.empty(0, dtype=torch.long, device=self._device)
-        return KVPlanState(token_to_page=empty, token_to_cache=empty, total_tokens=0)
-
-    def _decode_plan_state(
-        self, views: list[SequenceView] | None, page_size: int, pages=None, offsets=None, *,
-        placement: "ContextParallel | None",
-    ) -> KVPlanState:
-        """Write addressing for a step appending one token per request, at ``placement``'s slots
-        of a placed group (None for an unplaced one).
-
-        The packed path needs the indptrs on device and ~a dozen kernels to
-        unpack them per token. A decode step's slot is just the end of each
-        stream, so build it in the same CPU pass the views came from and send
-        it over as one page-locked H2D, as an eager packed write's is.
-        """
-        if pages is None or offsets is None:
-            pages, offsets = self._decode_locations(views, page_size)
-        if placement is not None:
-            pages, offsets = placement.write_slots(pages, offsets)
-        n = len(pages)
-        host = np.empty(2 * n, np.int64)
-        host[:n], host[n:] = pages, offsets
-        both = torch.empty(2 * n, dtype=torch.long, device=self._device)
-        self._plan_stager.copy_(both, host)
-        return KVPlanState(token_to_page=both[:n], token_to_cache=both[n:], total_tokens=n)
-
-    @staticmethod
-    def _decode_locations(
-        views: list[SequenceView], page_size: int,
-    ) -> tuple[list[int], list[int]]:
-        """Each decode row's (page, offset-in-page) for the token it writes.
-
-        Off the stream's page count, not its logical length: that is what
-        `build_paged_indptrs` hands attention, so a stream holding more pages
-        than its length needs stays self-consistent."""
-        pages = [view.page_idxs[-1] for view in views]
-        offsets = [(view.last_page_len(page_size) or page_size) - 1 for view in views]
-        return pages, offsets
-
-    def _stage_packed_plan_state(
-        self, indptrs: PagedIndptrs, static_state: KVPlanState, capture_len: int, page_size: int, *,
-        placement: "ContextParallel | None",
-    ) -> KVPlanState:
-        """``_packed_addressing`` staged into the captured state."""
-        total = int(indptrs.qo_indptr[-1])
-        if total == 0:
-            # every row reads without writing (a zero-span context label)
-            return self._stage_static(static_state, (), (), 0)
-        both = self._packed_addressing(indptrs, total, page_size, placement=placement)
-        return self._stage_static(static_state, both[:total], both[total:], total)
-
-    def _packed_addressing(
-        self, indptrs: PagedIndptrs, total: int, page_size: int, *, placement: "ContextParallel | None",
-    ) -> np.ndarray:
-        """Each new token's page, then each one's offset in it (``2 * total``
-        int64), from the plan's host indptrs: tokens are appended after each
-        row's stored length. One Rust call when the extension has it."""
-        qo = indptrs.qo_indptr.numpy()
-        if _rust_packed_addressing is not None:
-            both = np.empty(2 * total, np.int64)
-            _rust_packed_addressing(
-                qo, indptrs.paged_kv_indptr.numpy(), indptrs.paged_kv_indices.numpy(),
-                indptrs.paged_kv_last_page_len.numpy(), page_size, both,
-            )
-            return self._placed(both, total, placement)
-        kvp = indptrs.paged_kv_indptr.numpy()
-        spans = np.diff(qo)
-        seg = np.repeat(np.arange(len(spans)), spans)
-        # each token's position in its stream, after the append
-        last = indptrs.paged_kv_last_page_len.numpy()
-        kv_after = (np.diff(kvp) - 1) * page_size + last
-        # a writing row must hold its tokens in its own pages: a negative page
-        # would wrap in numpy and address another row's page
-        live = spans > 0
-        if not ((kv_after[live] >= spans[live]) & (last[live] <= page_size)).all():
-            raise RuntimeError(
-                "KV packed plan: a row writes past its own pages "
-                f"(spans {spans.tolist()}, kv indptr {kvp.tolist()}, last page lens {last.tolist()})"
-            )
-        pos = (kv_after - spans - qo[:-1])[seg] + np.arange(total)
-        both = np.empty(2 * total, np.int64)
-        page, both[total:] = np.divmod(pos, page_size)
-        both[:total] = indptrs.paged_kv_indices.numpy()[kvp[:-1][seg] + page]
-        return self._placed(both, total, placement)
-
-    @staticmethod
-    def _placed(both: np.ndarray, total: int, placement: "ContextParallel | None") -> np.ndarray:
-        """``both`` (``_packed_addressing``'s layout) at this rank's slots of a placed group
-        (``ContextParallel.write_slots``), in place."""
-        if placement is not None:
-            both[:total], both[total:] = placement.write_slots(both[:total], both[total:])
-        return both
-
-    def _host_plan_state(
-        self, indptrs: PagedIndptrs, total: int, page_size: int, *, placement: "ContextParallel | None",
-    ) -> KVPlanState:
-        """An eager write's addressing: computed on the host and uploaded in
-        one page-locked copy, rather than unpacked on the device from
-        uploaded indptrs (four copies and a dozen small kernels a step)."""
-        host = self._packed_addressing(indptrs, total, page_size, placement=placement)
-        both = torch.empty(2 * total, dtype=torch.long, device=self._device)
-        self._plan_stager.copy_(both, host)
-        return KVPlanState(token_to_page=both[:total], token_to_cache=both[total:], total_tokens=total)
-
-    def _stage_decode_plan_state(
-        self, views: list[SequenceView] | None, static_state: KVPlanState,
-        capture_len: int, page_size: int, pages=None, offsets=None, *, placement: "ContextParallel | None",
-    ) -> KVPlanState:
-        """``_decode_plan_state`` staged into the captured state, with no device
-        staging tensor."""
-        if pages is None or offsets is None:
-            pages, offsets = self._decode_locations(views, page_size)
-        if placement is not None:
-            pages, offsets = placement.write_slots(pages, offsets)
-        return self._stage_static(static_state, pages, offsets, len(pages))
-
-    def _setup_plan_states(
-        self, plan_output: dict[str, KVPlanOutput],
-        ctx: StepContext, lease, group: int = 0, eager_write: bool = False,
-    ):
-        """The write addressing of each plan label in group ``group``, keyed (label, group)."""
-        if eager_write:
-            # written outside the graph (KVStep.eager_write): never staged
-            lease = None
-        page_size = self._groups[group].page_size
-        # the placement stripes the first group alone; a window group is whole on every partner
-        placement = self.placement if group == 0 else None
-        for plan_label, indptrs in plan_output.items():
-            label = (plan_label, group)
-            if indptrs.is_decode and lease is not None:
-                # Straight into the captured buffers in one H2D per buffer:
-                # this runs in the pre-plan beside a live graph, where a
-                # device-side copy + fill would slow it (see mstar.utils.h2d).
-                # a plan built from columns hands its locations; reading
-                # `views` there would build them eagerly and defeat the lazy builder
-                located = indptrs.decode_pages is not None
-                plan_state = self._stage_decode_plan_state(
-                    None if located else indptrs.views,
-                    self._static_plan_state(lease.slot, label, lease.bucket.num_tokens),
-                    lease.bucket.num_tokens, page_size,
-                    pages=indptrs.decode_pages, offsets=indptrs.decode_offsets, placement=placement,
-                )
-                self._staged_outputs[(lease.slot, label)] = indptrs
-                if ctx.is_preplan:
-                    self._preplan_states[label] = plan_state
-                else:
-                    self._current_plan_states[label] = plan_state
-                continue
-            if lease is not None:
-                # a captured packed step (prefill, mixed): addressing off the
-                # host indptrs, staged as for decode, not unpacked on device
-                plan_state = self._stage_packed_plan_state(
-                    indptrs.cpu_indptrs,
-                    self._static_plan_state(lease.slot, label, lease.bucket.num_tokens),
-                    lease.bucket.num_tokens, page_size, placement=placement,
-                )
-                self._staged_outputs[(lease.slot, label)] = indptrs
-                if ctx.is_preplan:
-                    self._preplan_states[label] = plan_state
-                else:
-                    self._current_plan_states[label] = plan_state
-                continue
-            total_tokens = None if indptrs.is_decode else indptrs.get_total_len()
-            if indptrs.is_decode:
-                plan_state = self._decode_plan_state(
-                    None if indptrs.decode_pages is not None else indptrs.views, page_size,
-                    indptrs.decode_pages, indptrs.decode_offsets, placement=placement,
-                )
-            elif total_tokens == 0:
-                # every segment span 0 (a decoder reading the encoder context
-                # it wrote at prefill): nothing is written, so there is no
-                # addressing to upload and unpack
-                plan_state = self._empty_plan_state()
-            else:
-                plan_state = self._host_plan_state(indptrs.cpu_indptrs, total_tokens, page_size, placement=placement)
-            # (a leased step staged above: these are eager)
-            if eager_write and ctx.is_preplan and plan_state.token_to_page.is_cuda:
-                plan_state.ready = torch.cuda.Event()
-                plan_state.ready.record()
-            if ctx.is_preplan:
-                self._preplan_states[label] = plan_state
-            else:
-                self._current_plan_states[label] = plan_state
-
-
-    def _plan_output(
-        self, views: list[SequenceView], page_size: int, ring: PinnedIndexRing | None,
-    ) -> KVPlanOutput:
-        return KVPlanOutput(
-            cpu_indptrs=build_paged_indptrs(views, page_size, ring=ring),
-            views=views,
-        )
-
-    def _plan_label(
-        self, segments: list[Segment], pending: dict, ctx: StepContext,
-        sink: frozenset[tuple[str, str]], ring: PinnedIndexRing | None, group: int = 0,
-    ) -> KVPlanOutput:
-        """One plan label's output in group ``group``:
-        ``_plan_output(_sequence_views(...))``, built from columns. One pass
-        over the rows reads each stream's id, length and generation; the arrays
-        then come from one call (`arena.plan_columns`), and the views are built
-        only if a consumer asks. A step whose pre-forks are pending plans from
-        the views."""
-        page_size = self._groups[group].page_size
-        if pending:
-            return self._plan_output(self._sequence_views(segments, pending, ctx, sink, group), page_size, ring)
-        if not ctx.capture and group == 0 and ctx.repeats == 1:
-            return self._plan_label_rows(segments, ctx, sink, ring, page_size)
-        streams = self._streams
-        capture = ctx.capture
-        is_pad = ctx.is_padding_row
-        sids, lens, spans, gens = [], [], [], []
-        sink_rows = []
-        decode = bool(segments)
-        for i, s in enumerate(segments):
-            span = s.span
-            spans.append(span)
-            if span != 1:
-                decode = False
-            if capture or is_pad(s.request_id) or (sink and (s.request_id, s.label) in sink):
-                # a padding row reads and writes SINK_PAGE, a page per page of
-                # span; see `_sequence_views`
-                sink_rows.append(i)
-                sids.append(0)
-                lens.append(span)
-                gens.append(0)
-                continue
-            stream = streams[s.request_id][s.label].group(group)
-            sids.append(stream.page_indices.sid)
-            # a step that repeats plans its last replay: every page it reaches
-            lens.append(span * ctx.repeats + stream.stored_len)
-            gens.append(stream.generation)
-        if sink_rows:
-            sink_pages = self._sink_pages
-            need = -(-max(spans[i] for i in sink_rows) // page_size)
-            if len(sink_pages) < need:
-                self._extend_sink_pages(need)
-            # a row reads no more pages than its length needs
-            for i in sink_rows:
-                sids[i] = sink_pages.sid
-        cols = plan_columns(self._arena, sids, lens, spans, page_size)
-        indices, kv_indptr, last = cols.indices, cols.kv_indptr, cols.last_page_len
-        make = ring.take if ring is not None else torch.from_numpy
-        # a decode row writes the token after its last: the last page, at its
-        # last slot (`_decode_locations`); none without a page to write
-        write_at = decode and cols.all_have_pages
-
-        def build_views(segments=segments, indices=indices, kv_indptr=kv_indptr, lens=lens, gens=gens):
-            bounds = kv_indptr.tolist()
-            return [
-                SequenceView(
-                    s.request_id, s.label, indices[bounds[i]:bounds[i + 1]].tolist(),
-                    lens[i], s.span, 0, gens[i],
-                )
-                for i, s in enumerate(segments)
-            ]
-
-        return KVPlanOutput(
-            cpu_indptrs=PagedIndptrs(
-                qo_indptr=make(cols.qo_indptr),
-                paged_kv_indptr=make(kv_indptr),
-                paged_kv_indices=make(indices),
-                paged_kv_last_page_len=make(last),
-                kv_lens=torch.from_numpy(cols.kv_lens).as_subclass(HostLens),
-            ),
-            decode_pages=cols.decode_pages if write_at else None,
-            decode_offsets=cols.decode_offsets if write_at else None,
-            decode=decode,
-            rows=segments,
-            view_builder=build_views,
-            columns=cols,
-        )
-
-    def _plan_label_rows(
-        self, segments: list[Segment], ctx: StepContext, sink: frozenset[tuple[str, str]],
-        ring: PinnedIndexRing | None, page_size: int,
-    ) -> KVPlanOutput:
-        """`_plan_label` for a step that isn't a capture, in the first group,
-        every row read off its stream in one call (`PageArena.plan_rows`)."""
-        sink_pages = self._sink_pages
-        args = (self._streams, segments, ctx.real_rows(), sink or None, sink_pages.sid, page_size)
-        raw, total, all_have, lens_gens, max_sink, decode = self._arena.plan_rows(*args)
-        if max_sink and len(sink_pages) * page_size < max_sink:
-            self._extend_sink_pages(-(-max_sink // page_size))
-            raw, total, all_have, lens_gens, max_sink, decode = self._arena.plan_rows(*args)
-        n = len(segments)
-        cols = columns_from_raw((raw, total, all_have), n)
-        indices, kv_indptr, last = cols.indices, cols.kv_indptr, cols.last_page_len
-        make = ring.take if ring is not None else torch.from_numpy
-        write_at = decode and all_have
-
-        def build_views(segments=segments, indices=indices, kv_indptr=kv_indptr, lens_gens=lens_gens):
-            bounds = kv_indptr.tolist()
-            lg = np.frombuffer(lens_gens, np.int64).tolist()
-            return [
-                SequenceView(
-                    s.request_id, s.label, indices[bounds[i]:bounds[i + 1]].tolist(),
-                    lg[i], s.span, 0, lg[n + i],
-                )
-                for i, s in enumerate(segments)
-            ]
-
-        return KVPlanOutput(
-            cpu_indptrs=PagedIndptrs(
-                qo_indptr=make(cols.qo_indptr),
-                paged_kv_indptr=make(kv_indptr),
-                paged_kv_indices=make(indices),
-                paged_kv_last_page_len=make(last),
-                kv_lens=torch.from_numpy(cols.kv_lens).as_subclass(HostLens),
-            ),
-            decode_pages=cols.decode_pages if write_at else None,
-            decode_offsets=cols.decode_offsets if write_at else None,
-            decode=decode,
-            rows=segments,
-            view_builder=build_views,
-            columns=cols,
-        )
-
-    @staticmethod
-    def _is_readonly(step: KVStep, ctx: StepContext) -> bool:
-        # no sink rows: they change the views without changing the segments
-        # the reuse key holds; the read-only steps that repeat have none.
-        # Pre-planned steps too: a decoder that pre-plans gets most of its
-        # steps there.
-        return (
-            not ctx.capture and bool(step.segments)
-            and not step.pre_forks and not step.post_forks and not step.sink
-            and all(seg.span == 0 for seg in step.segments)
-        )
-
-    def _readonly_key(self, step: KVStep, ctx: StepContext) -> tuple[tuple, int]:
-        """(segments, bucket, eager_write), and the epoch a plan under that key
-        holds for: an eager-write plan is never staged, so it isn't another's."""
-        lease = ctx.slot_lease
-        return (
-            (tuple(step.segments), lease.bucket if lease is not None else None, step.eager_write),
-            self._readonly_epoch,
-        )
-
-    def _reuse_readonly_plan(self, res: "KVPlanOutputs", step: KVStep, ctx: StepContext) -> "KVPlanOutputs":
-        """A cached read-only plan for this step, its views and indptrs as they
-        are; a slot whose static buffers already hold it is not re-staged."""
-        lease = ctx.slot_lease
-        if lease is not None and all(
-            self._staged_outputs.get((lease.slot, (label, g))) is out
-            for g, outputs in enumerate(res.groups) for label, out in outputs.items()
-        ):
-            states = self._preplan_states if ctx.is_preplan else self._current_plan_states
-            for g, outputs in enumerate(res.groups):
-                for label in outputs:
-                    states[label, g] = self._static_plan_state(
-                        lease.slot, (label, g), lease.bucket.num_tokens,
-                    )
-        else:
-            for g, outputs in enumerate(res.groups):
-                self._setup_plan_states(outputs, ctx, lease, g, eager_write=step.eager_write)
-        self._mark_preplanned(step, ctx, res)
-        return res
-
-    def _drop_readonly_plans(self) -> None:
-        self._readonly_epoch += 1
-        # The epoch is what retires an entry: a plan thread mid-build stores
-        # the epoch it read before this bump, which never matches again. The
-        # dict is rebound rather than cleared only so that thread keeps a
-        # consistent one to write into.
-        self._readonly_plans = {}
-        self._readonly_rows = frozenset()
-
     def _touch_plan_cache(self, rid: str | None = None, row: bool = True) -> None:
         """A stream of ``rid`` (any stream, when None) changed other than by a
         commit: the read-only plans no longer describe the streams if they
@@ -3465,8 +2918,7 @@ class KVManager(AttentionResource):
         ``row`` also marks its resident row stale. A touch of every stream
         doesn't: those are refused admits and abandoned pre-plans, which leave
         only pages past the row's committed columns."""
-        if rid is None or rid in self._readonly_rows:
-            self._drop_readonly_plans()
+        self._planner.forget(rid)
         if row and rid is not None and self._resident is not None:
             self._resident.planner.mark_stale(rid)
 
@@ -3508,6 +2960,8 @@ class KVManager(AttentionResource):
         and the copy happens at promotion.
         """
         pending: dict[tuple[str, str], tuple[int, int]] = {}
+        if not step.pre_forks:
+            return pending
         with self._lock:
             for (from_label, to_label) in step.pre_forks:
                 for rid in self._forking_rids(step, ctx):
@@ -3571,21 +3025,6 @@ class KVManager(AttentionResource):
             # Undo the staged plan's side effects and plan inline.
             self.clear_preplan()
 
-        readonly = self._is_readonly(step, ctx)
-        if readonly:
-            key, epoch = self._readonly_key(step, ctx)
-            slot = ctx.slot_lease.slot if ctx.slot_lease is not None else None
-            cached = self._readonly_plans.get(slot)
-            if cached is not None and cached[0] == key and cached[1] == epoch:
-                return self._reuse_readonly_plan(cached[2], step, ctx)
-            # The epoch and rows before the views: a touch from here on moves
-            # the epoch, so a plan built across it is never reused. A pre-plan
-            # builds on the plan thread while the main thread can tear
-            # requests down.
-            self._readonly_rows = self._readonly_rows | frozenset(
-                seg.request_id for seg in step.segments if not ctx.is_padding_row(seg.request_id)
-            )
-
         # Forks run ahead of the views, which record length and generation;
         # staging only reads what the fork will land.
         if ctx.is_preplan:
@@ -3595,40 +3034,27 @@ class KVManager(AttentionResource):
             self._maybe_apply_forks(step, ctx)
             self._copy_image_ends()
 
-        # a cached read-only plan outlives the ring's turn, so it takes none
-        ring = None if readonly else self._indptr_ring
-        if ring is not None:
-            ring.begin_plan()
         laps.lap("forks")
-        by_label = group_by_plan_label(step.segments, step.combined_labels)
-        outputs = [
-            {
-                plan_label: self._plan_label(segments, pending, ctx, step.sink, ring, g)
-                for plan_label, segments in by_label.items()
-            }
-            for g in range(len(self._groups))
-        ]
-        res = KVPlanOutputs(
-            outputs[0],
-            pre_forks=step.pre_forks,
-            post_forks=step.post_forks,
-            fork_rids=step.fork_rids,
-            later_groups=tuple(outputs[1:]),
-        )
+        res = self._planner.plan(step, ctx, pending)
         laps.lap("full")
         if ctx.resident is None:
-            for g, outputs in enumerate(res.groups):
-                self._setup_plan_states(outputs, ctx, ctx.slot_lease, g, eager_write=step.eager_write)
+            self._build_addressing(res, step, ctx)
         else:
             # the replay fills the slot's addressing (a stream the step only
             # reads has none), so no reuse may skip re-staging it
             for label in res:
-                self._staged_outputs.pop((ctx.slot_lease.slot, (label, 0)), None)
+                self._addressing.forget(ctx.slot_lease.slot, (label, 0))
         laps.lap("setup_states")
-        if readonly:
-            self._readonly_plans[slot] = (key, epoch, res)
         self._mark_preplanned(step, ctx, res)
         return res
+
+    def _build_addressing(self, res: "KVPlanOutputs", step: KVStep, ctx: StepContext) -> None:
+        """Build where the step writes, into the pre-plan's states when it is pre-planned."""
+        states = self._preplan_states if ctx.is_preplan else self._current_plan_states
+        # an eager write runs outside the graph, so it is never staged
+        lease = None if step.eager_write else ctx.slot_lease
+        for g, outputs in enumerate(res.groups):
+            states.update(self._addressing.build(outputs, g, lease, fence=step.eager_write and ctx.is_preplan))
 
     def _mark_preplanned(self, step: KVStep, ctx: StepContext, res: "KVPlanOutputs") -> None:
         if ctx.is_preplan:
@@ -3652,31 +3078,15 @@ class KVManager(AttentionResource):
         """The step's real rows its forks apply to: all of them unless it names some."""
         return [
             rid for rid in ctx.padded_request_ids
-            if not KVManager._on_sink(ctx, rid)
+            if not row_on_sink(ctx, rid)
             and (step.fork_rids is None or rid in step.fork_rids)
         ]
-
-    @staticmethod
-    def _sinks(ctx: StepContext, sink: frozenset, segment: Segment) -> bool:
-        """Whether ``segment`` runs against SINK_PAGE: its row does (see
-        `_on_sink`), or the step puts its label there."""
-        return KVManager._on_sink(ctx, segment.request_id) or bool(
-            sink and (segment.request_id, segment.label) in sink
-        )
 
     @staticmethod
     def _reserves(ctx: StepContext, sink: frozenset, segment: Segment) -> bool:
         """Whether `admit` reserves pages for ``segment``: it writes tokens,
         and not against the sink. `_sized_refusal` counts the same ones."""
-        return bool(segment.span) and not KVManager._sinks(ctx, sink, segment)
-
-    @staticmethod
-    def _on_sink(ctx: StepContext, rid) -> bool:
-        """Whether ``rid`` runs against SINK_PAGE and holds no pages: a
-        replay's padding row, or any row of a capture. A capture's rows are the
-        padding rows its replays will run, so they run the same way, and no
-        bucket's sizing or capture depends on how many pages the pool has."""
-        return ctx.capture or ctx.is_padding_row(rid)
+        return bool(segment.span) and not segment_on_sink(ctx, sink, segment)
 
     def clear_preplan(self, promoted: bool = False):
         if not promoted:
@@ -3786,10 +3196,8 @@ class KVManager(AttentionResource):
         streams = self._streams
         kept = self._retentions
         if not step.commit:
-            self._readonly_epoch += 1
-        rows = self._readonly_rows
-        if rows and any(seg.span and seg.request_id in rows for seg in step.segments):
-            self._drop_readonly_plans()
+            self._planner.forget()
+        self._planner.note_writes(step.segments)
         # the index only sees real rows of a non-capture step; checked once
         index_on = self._index is not None and not ctx.capture
         windows = self._windows
@@ -4681,7 +4089,7 @@ class KVManager(AttentionResource):
         *,
         final: bool = False,
     ):
-        # remove_request can race this on another thread, so the snapshot and what is built from it share one hold
+        # Hold the lock across both, so a remove_request on another thread can't run between them.
         with self._lock:
             [snapshot] = self._publish_snapshots([request_id], node_name, graph_walk, final=final)
             return self.publish_from_snapshot(request_id, snapshot, node_name, graph_walk)
@@ -6480,7 +5888,7 @@ class KVManager(AttentionResource):
     def _assert_scratch(self, step: KVStep, ctx: StepContext) -> None:
         for segment in step.segments:
             layout = self._held_layout(segment.request_id, segment.label)
-            if layout is None or self._on_sink(ctx, segment.request_id) or (
+            if layout is None or row_on_sink(ctx, segment.request_id) or (
                 (segment.request_id, segment.label) in step.sink
             ):
                 continue
@@ -6620,7 +6028,7 @@ class KVManager(AttentionResource):
             tables.gather(step, None, None)
             return
         state, *later = (
-            self._static_plan_state(step.slot, (stream.label, g), step.bucket.num_tokens)
+            self._addressing.captured_state(step.slot, (stream.label, g), step.bucket.num_tokens)
             for g in range(len(self._groups))
         )
         tables.gather(step, state.token_to_page, state.token_to_cache,

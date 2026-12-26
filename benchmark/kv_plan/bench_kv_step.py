@@ -88,7 +88,7 @@ def run(regime: str, steps: int, device: str, seed: int) -> dict[str, list[float
         name="kv", joint_comm_group=None, transfer_engine_info=None,
         device=torch.device(device), dtype=torch.float32,
     )
-    kv._cg_max_seq_len = max(bucket, 64)
+    kv._addressing.reserve(max(bucket, 64))
     rids = [f"req{i}" for i in range(n_real)]
     for rid, n in zip(rids, lens, strict=True):
         kv.ingest_request(rid, KVReqConfig())

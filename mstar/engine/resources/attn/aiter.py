@@ -166,7 +166,7 @@ def _row_pages(kv_config: PagedKVConfig, num_tokens: int = 0) -> int:
 
     A request's stream holds at most ``max_seq_len`` tokens, and none more than the
     pool. A capture's own rows are sink rows of their span, one ``SINK_PAGE`` entry a
-    page and none of them from the pool (``KVManager._plan_label``), and one row of a
+    page and none of them from the pool (``KVPlanner``), and one row of a
     packed bucket can hold all of its tokens. The token ladder is trimmed by the step's
     token budget, not by ``max_seq_len`` or the pool, so that row can be the longer one.
     ``stage_plan`` refuses a row that doesn't fit, so this is a width the copy can trust."""

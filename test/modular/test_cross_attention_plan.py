@@ -319,7 +319,7 @@ def _unbuilt():
 
 
 def _columns_plan(rows, *, views: bool = False) -> KVPlanOutput:
-    """The context label's plan as ``KVManager._plan_label`` builds it, off
+    """The context label's plan as ``KVPlanner._plan_label`` builds it, off
     the arena's ``plan_columns``. ``rows``: (request id, held pages, written
     length); a padding row holds nothing and has length 0. With ``views``
     the output has no columns and the cross manager must read the views."""

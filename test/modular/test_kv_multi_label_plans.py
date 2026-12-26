@@ -43,9 +43,9 @@ def _manager(ring: bool = False) -> KVManager:
         cfg=cfg, name="kv", joint_comm_group=None, transfer_engine_info=None,
         device=torch.device("cpu"), dtype=torch.float32,
     )
-    kv._cg_max_seq_len = 64
+    kv._addressing.reserve(64)
     if ring:
-        kv._indptr_ring = PinnedIndexRing(numel=8)
+        kv._planner._ring = PinnedIndexRing(numel=8)
     return kv
 
 
@@ -159,7 +159,7 @@ def test_sink_pages_grow_under_the_managers_lock(monkeypatch):
     extend = arena_mod._ListStreamPages.extend
 
     def spy(pages, new):
-        if pages is kv._sink_pages:
+        if pages is kv._planner._sink_pages:
             owned.append(kv._lock._is_owned())
         extend(pages, new)
 
@@ -171,6 +171,6 @@ def test_sink_pages_grow_under_the_managers_lock(monkeypatch):
     owned.clear()
     kv.plan(step, ctx)
     assert owned and all(owned)
-    assert len(kv._sink_pages) >= -(-200 // PAGE)
+    assert len(kv._planner._sink_pages) >= -(-200 // PAGE)
     kv.build_accelerator_graph_buffers([], 4, 512)
-    assert len(kv._sink_pages) == 512 // PAGE
+    assert len(kv._planner._sink_pages) == 512 // PAGE

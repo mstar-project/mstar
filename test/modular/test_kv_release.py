@@ -198,7 +198,7 @@ def test_later_steps_plan_over_the_compacted_stream() -> None:
     step = KVStep(segments=(Segment("r", "main", 2 * PS),))
     ctx = _ctx("r")
     assert m.admit(step, ctx).ok
-    views = m._sequence_views(list(step.segments))
+    views = m._planner._views(list(step.segments), {}, ctx, frozenset())
     assert views[0].length == 6 * PS and views[0].to_compute == 2 * PS
     assert views[0].page_idxs[:len(kept)] == kept
     m.plan(step, ctx)
