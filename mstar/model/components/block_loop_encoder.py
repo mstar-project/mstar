@@ -334,16 +334,12 @@ class PackedBlockLoopEncoder(NodeSubmodule):
             (label,) = self.SEGMENT_LABELS
             patches, sizes = sum(segment_lengths[label]), {name: t.shape[0] for name, t in tensors.items()}
             assert set(sizes.values()) == {patches}, f"passes over {patches} patches can't cut tensors of {sizes} rows"
-            parts, start = [], 0
+            outputs, start = {}, 0
             for spans in passes:
                 stop = start + sum(spans[label])
                 rows = {name: t[start:stop] for name, t in tensors.items()}
-                parts.append(self._encode_pass(engine_inputs, spans, rows))
+                _write_pass(outputs, self._encode_pass(engine_inputs, spans, rows), start, stop, patches)
                 start = stop
-            outputs = {
-                name: [torch.cat(pieces) for pieces in zip(*(part[name] for part in parts), strict=True)]
-                for name in parts[0]
-            }
         return self._split_rows(engine_inputs.request_ids, outputs, row_patches)
 
     def _encode_pass(
@@ -374,3 +370,18 @@ class PackedBlockLoopEncoder(NodeSubmodule):
             out[rid] = {name: [t[start:start + n] for t in tensors] for name, tensors in outputs.items()}
             start += n
         return out
+
+
+def _write_pass(outputs: NameToTensorList, part: NameToTensorList, start: int, stop: int, patches: int) -> None:
+    """Write the outputs of patches ``start:stop`` at their place in the step's, which the first pass allocates. Kept
+    until the last pass and joined then, they would sit in memory twice."""
+    if not outputs:
+        # a merger shortens every pass alike
+        outputs.update({
+            name: [t.new_empty((t.shape[0] * patches // stop, *t.shape[1:])) for t in pieces]
+            for name, pieces in part.items()
+        })
+    for name, pieces in part.items():
+        for whole, piece in zip(outputs[name], pieces, strict=True):
+            rows = whole.shape[0]
+            whole[start * rows // patches:stop * rows // patches] = piece

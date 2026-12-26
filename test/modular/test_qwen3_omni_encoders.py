@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import math
 import sys
+import weakref
 from contextlib import contextmanager
 from types import SimpleNamespace
 
@@ -376,6 +377,26 @@ def test_the_served_encoder_runs_in_passes_of_the_largest_image(vision_pair, mon
     monkeypatch.setenv("MSTAR_MAX_IMAGE_PIXELS", str(256 * 256))
     served = model._create_vision_encoder_submodule("cpu", model.get_node_precision("vision_encoder"))
     assert served.max_pass_patches == served.BLOCK_LOOP_PATCH_BUCKETS[-1], "a pass would leave its graph half empty"
+
+
+def test_a_pass_lets_go_of_its_outputs_before_the_next_one_runs(vision_pair, monkeypatch):
+    """Kept until the end, the passes' outputs would sit in memory beside the step's, 850 MB more on a 90 s clip."""
+    _, sub, _ = vision_pair
+    monkeypatch.setattr(sub, "max_pass_patches", 16)
+    engine_inputs = _engine_inputs("v")
+    engine_inputs.piecewise_leases = {VISION_BLOCK_LOOP: object()}
+    earlier = []
+
+    def encode(engine_inputs, segment_lengths, tensors):
+        assert not any(ref() is not None for ref in earlier), "an earlier pass's output is still held"
+        merged = tensors["pixel_values"][::4].clone()
+        earlier.append(weakref.ref(merged))
+        return {"vision_embeds": [merged]}
+
+    monkeypatch.setattr(sub, "_encode_pass", encode)
+    pixels = torch.arange(48.0).unsqueeze(1)
+    out = sub.forward_batched("prefill_vision", engine_inputs, {"main": [16, 16, 16]}, (48,), pixel_values=pixels)
+    assert len(earlier) == 3 and torch.equal(out["v"]["vision_embeds"][0], pixels[::4])
 
 
 def test_passes_refuse_a_tensor_that_is_not_a_row_a_patch(vision_pair, monkeypatch):
