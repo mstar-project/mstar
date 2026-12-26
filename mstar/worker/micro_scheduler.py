@@ -702,6 +702,9 @@ class MicroScheduler:
         ), starts, resumed)
         if measured_past:
             self._give_back_cached_prefixes(node_walk, measured_past, scheduled)
+        # Keep the waiting rows reachable if building the speculation that takes them raises.
+        if self._lane(node_walk) == CHAIN_LANE:
+            self.building_batch = scheduled
         return scheduled
 
     def _give_back_cached_prefixes(
