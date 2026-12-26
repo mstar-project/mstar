@@ -186,6 +186,9 @@ class PagedKVConfig(KVConfig):
     groups: tuple["KVGroup", ...] = field(default=(), init=False, repr=False, compare=False)
     # the groups as `keep_window` derived them, which a placement re-pages (`placed_groups`)
     _kept_groups: tuple["KVGroup", ...] = field(default=(), init=False, repr=False, compare=False)
+    # walk -> the most tokens a step writes of one row of it, for each walk the deployment cuts into chunks
+    # (`model.base.bound_window_chunks`): a window group then holds its window and a chunk, not a whole prompt
+    max_chunk_tokens: dict[str, int] = field(default_factory=dict, init=False, repr=False, compare=False)
     # set from ``resources.<key>.quant``. None stores the pool in ``dtype``.
     quant: KVQuant | None = field(default=None, init=False)
 
@@ -384,7 +387,7 @@ class PagedKVConfig(KVConfig):
         every group, each window group's under that group's retention."""
         first, *later = self.groups
         return layout.pages(caps, first.page_size) + sum(
-            layout.pages(caps, group.page_size, group.retention) for group in later
+            layout.pages(caps, group.page_size, group.retention, self.max_chunk_tokens) for group in later
         )
 
     def capacity_problem(
@@ -1224,10 +1227,11 @@ class StreamLayout:
 
     def pages(
         self, caps: Mapping[str, int], page_size: int, retention: "RetentionPolicy | None" = None,
+        max_chunk_tokens: Mapping[str, int] | None = None,
     ) -> int:
         """The most pages the stream can hold, where ``caps`` gives each growth loop's iterations;
         under ``retention`` (the layout's own where None), its window with the largest step past
-        the prefix."""
+        the prefix, at most ``max_chunk_tokens`` of a walk it names (`PagedKVConfig.max_chunk_tokens`)."""
         if retention is None:
             retention = self.retention
         peak, end = self.slots(caps) + self.scratch, 0
@@ -1243,10 +1247,11 @@ class StreamLayout:
             # One step writes a span that opens a step and every span after it that doesn't.
             if span.opens_step:
                 start, scratch = end, 0
-            scratch = max(scratch, end - start + span.scratch)
+            chunk = (max_chunk_tokens or {}).get(span.walk, math.inf)
+            scratch = max(scratch, min(end - start, chunk) + span.scratch)
             end += span.length
             if max(end, start + scratch) > prefix:
-                step = max(step, end - start, scratch)
+                step = max(step, min(end - start, chunk), scratch)
         step = max([step, *(slots for _, slots in self.growth)])
         return min(pages, retention.max_pages(page_size, step))
 
