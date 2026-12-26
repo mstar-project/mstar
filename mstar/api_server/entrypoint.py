@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
 import torch
 
+from mstar.api_server import media_io
 from mstar.api_server.auth import (
     keep_api_key_from_children,
     resolve_api_key,
@@ -2004,6 +2005,7 @@ class APIServer:
         self._wake_message_loop()
         if hasattr(self, "_msg_thread") and self._msg_thread.is_alive():
             self._msg_thread.join(timeout=2)
+        media_io.flush_upload_cleanups()
 
 
 def _resolve_warmup_path(path: str, cache_dir: str | None = None) -> str:
