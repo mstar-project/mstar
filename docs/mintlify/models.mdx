@@ -170,7 +170,7 @@ Use the native client for Command A+, MiniCPM-o, TLP, π0.5, Waypoint, LingBot-W
 | GLM-5.2 / GLM-5.3-Flash | Eight 141 GB GPUs / eight 80 GB GPUs; GLM-5.3-Flash with images and video uses `glm5_next_tp2_vision.yaml` on two 288 GB GPUs |
 | MiniMax-H3 | Rank 0 needs 141 GB in the default four-GPU layout |
 | Command A+ | KV sized for GB200. On 141 GB GPUs, set `resources.kv_cache.max_num_pages` to 2,048 |
-| Inkling 2 Mini | One B300 for the full 1M-token context. On a smaller GPU, [resize the KV caches](/models/inkling2#serve) for a shorter context |
+| Inkling 2 Mini | One 80 GB H100 for the full 1M-token context. On a larger GPU, [raise the KV page counts](/models/inkling2#serve) to run more requests at once |
 
 ### Per-request LoRA adapters {#per-request-lora-adapters}
 
