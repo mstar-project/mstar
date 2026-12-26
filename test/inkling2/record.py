@@ -91,10 +91,17 @@ def redo_experts(model) -> None:
 
 
 def chunk_attention(rows: int = 2048) -> None:
-    """transformers' eager attention one block of query rows at a time, the same math per row: its fp32 softmax over a
-    ~10,000-token prompt's whole score matrix does not fit one GPU beside the weights."""
-    from transformers.models.inkling2_loop import modeling_inkling2_loop as m
+    """transformers' eager attention one block of query rows at a time, the same math per row, in the language
+    model and the vision tower: its fp32 softmax over a ~10,000-token prompt's whole score matrix, or a 12 MP
+    photo's 30,705 tower rows, does not fit one GPU beside the weights."""
+    from transformers.models.inkling2 import modeling_inkling2
+    from transformers.models.inkling2_loop import modeling_inkling2_loop
 
+    for m in (modeling_inkling2_loop, modeling_inkling2):
+        _chunk(m, rows)
+
+
+def _chunk(m, rows: int) -> None:
     whole = m.eager_attention_forward
 
     def chunked(module, query, key, value, attention_mask, scaling, dropout=0.0, position_bias=None, sinks=None,
