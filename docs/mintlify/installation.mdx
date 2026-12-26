@@ -68,12 +68,13 @@ Two models depend on the Python version. Kokoro turns text into phonemes with a 
 
 ### Packages the extras can't install {#manual-installs}
 
-Four models need a package that their extra can't pull in. Install it after the extra:
+Five models need a package that their extra can't pull in. Install it after the extra:
 
 - [OmniVoice](/models/omnivoice#serve): `uv pip install "git+https://github.com/k2-fsa/OmniVoice.git"`
 - [Qwen3-TTS](/models/qwen3-tts#serve): `uv pip install --no-deps "qwen-tts==0.1.1"`
 - [LingBot-World](/models/lingbot-world#lingbot-install): FlashAttention, for `reference_numerics: true`
 - [Waypoint](/models/waypoint#waypoint-install): a pinned TAEHV decoder, and FlashAttention-4 if you want it
+- [Inkling 2](/models/inkling2#serve) on NVIDIA SM100 and SM103 (B200, B300): tml-fa4, see [below](#tml-fa4)
 
 BAGEL's vision encoder uses FlashAttention when it's installed and PyTorch's SDPA when it isn't. If FlashAttention won't install or import, see [FlashAttention](#flash-attention) below.
 
@@ -93,6 +94,18 @@ python -c "from flash_attn_3.flash_attn_interface import flash_attn_with_kvcache
 <Accordion title="When verify steps run on FlashInfer instead">
 FlashAttention-3 runs a pool's verify steps only when the verify span is at most 8 (7 draft tokens), the verify span times the GQA group (query heads per KV head on a rank) is at most 128, and the pool has no `sm_scale` and isn't context-parallel. Otherwise verify steps run on FlashInfer, and startup logs why, as a warning on Hopper. The attention resource's `verify_backend` key picks the kernel: `auto`, the default, as above, `flashinfer` always, or `fa3`, which fails at startup where it can't run.
 </Accordion>
+
+### tml-fa4 for relative-bias prompt steps {#tml-fa4}
+
+Inkling 2's attention adds a learned bias per distance and a sink per query, which runs on M*'s `rel_bias` backend, on vLLM's kernels for Inkling 2. On an NVIDIA SM100 or SM103 GPU its prompt steps run on tml-fa4, the FlashAttention-4 fork that vLLM prefills Inkling 2 with; on other NVIDIA GPUs they run on vLLM's Triton kernel, as in vLLM. No extra installs tml-fa4, since it is not on PyPI. Install it at the commit vLLM builds:
+
+```bash
+uv pip install --no-deps "quack-kernels==0.6.5" \
+  "flash-attn-4-forward @ git+https://github.com/vllm-project/tml-fa4@2133206ae50288d266dd2b82edfc7cf0cca01006"
+python -c "from flash_attn.cute.interface import _flash_attn_fwd"
+```
+
+On those GPUs the server refuses to start without it. tml-fa4 installs as `flash_attn.cute`, as upstream FlashAttention-4 does for [Waypoint](/models/waypoint#waypoint-install), so one environment holds one of them.
 
 ## Build from source {#install-from-source}
 

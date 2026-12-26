@@ -22,3 +22,20 @@ def fp8_blockscale_gemm_sm90(input, weight, input_scale=None, weight_scale=None,
         return out
     dtype = out_dtype or (input.dtype if input.dtype in (torch.bfloat16, torch.float16) else torch.bfloat16)
     return torch.empty(*input.shape[:-1], weight.shape[0], dtype=dtype, device=input.device)
+
+
+def _mm_bf16_cost(a, b, *args, out_dtype=None, **kwargs):
+    k = a.shape[-1]
+    m = a.numel() // k if k else 0
+    n = b.shape[-1]
+    out_elem = (out_dtype or a.dtype).itemsize
+    return 2.0 * m * n * k, float(a.numel() * a.element_size() + b.numel() * b.element_size() + m * n * out_elem)
+
+
+@clock.kernel_fn("flashinfer.mm_bf16", cost=_mm_bf16_cost)
+def mm_bf16(a, b, bias=None, out=None, out_dtype=None, pdl=False, backend="auto", **kwargs):
+    """``a [M, K]`` times ``b [K, N]`` (bf16): ``[M, N]``."""
+    if out is not None:
+        return out
+    dtype = out_dtype or a.dtype
+    return torch.empty(*a.shape[:-1], b.shape[-1], dtype=dtype, device=a.device)
