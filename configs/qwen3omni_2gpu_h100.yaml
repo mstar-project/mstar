@@ -5,9 +5,7 @@ max_seq_len: 32768
 # the Thinker's GPU and its text ladder ran to 8192: beside 1,024 pages 27 Thinker
 # captures, all among those of 4096+ tokens (text and vision), ran eager, and 640 still
 # left two vision buckets out. Chunked prefill now caps a Thinker step at 1,024 tokens,
-# so the large buckets no longer replay, but they are still captured and still take
-# that memory; whether 1,024 pages fit with today's ladders and encoder placement is
-# unmeasured.
+# and no larger bucket is captured. Whether 1,024 pages fit now is unmeasured.
 # Host pages give a full pool a request to move; see the Qwen3-Omni notes in
 # docs/mintlify/models/qwen3-omni.mdx#options for when to set max_concurrent_requests.
 resources:

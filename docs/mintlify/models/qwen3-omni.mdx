@@ -122,7 +122,7 @@ Request knobs go in `model_kwargs` on `/generate` and in `extra_body` on the Ope
 | `resources.thinker_kv.max_num_pages`, `cpu_offload_pages` | per config | Thinker KV pool in 128-token pages, and host pages a full pool moves a request to. |
 | `max_concurrent_requests` | unset | A full GPU pool moves a running request to the host pages. Where that can free nothing (no host pages, as in `large_kv`, or full ones), requests wait until they time out, so set the cap to the GPU pages over the pages of the longest request. For requests of up to 32k tokens: 8 for `large_kv`, 4 for the default, 2 for the H100 config. |
 | `model_kwargs.thinker_capture_batch_sizes` | `[1, 2, 4, 8, 16, 32, 64, 128]` | The Thinker's captured batch sizes for decode and prefill. The largest is how many requests the Thinker batches. A smaller one leaves graph memory and startup time to the other nodes on a shared GPU. |
-| `prefill_token_buckets` | `{Thinker: {prefill_text: [128 ... 2048]}}` | The Thinker's captured text and audio prefill ladder. A longer step runs eagerly. See [Config reference](/reference/config). |
+| `prefill_token_buckets` | `{Thinker: {prefill_text: [128 ... 1024]}}` | The Thinker's captured text and audio prefill ladder. It follows `max_batch_tokens`, up to 2,048. See [Config reference](/reference/config). |
 | `resources.vision_attn.flashinfer_backend`, `resources.audio_attn.flashinfer_backend` | unset | The encoders' FlashInfer kernel, such as `cutlass`. Unset, the GPU's kernel table or FlashInfer's own `auto` picks. |
 
 </Accordion>

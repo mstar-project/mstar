@@ -90,7 +90,7 @@ Speculation in these keys means the worker starting step N+1 while step N still 
 
 ### prefill_token_buckets {#prefill-token-buckets}
 
-Set a token ladder per node and walk (or named capture region). A step pads to the smallest bucket that fits and runs eagerly above the largest. More buckets add startup time and graph memory. Use a minimum-batch-size mapping for different ladders at different batch sizes. The following example comes from `configs/qwen3_5_9b.yaml`.
+Set a token ladder per node and walk (or named capture region). A step pads to the smallest bucket that fits and runs eagerly above the largest. A ladder, the model's own too, stops at the first bucket that holds the most tokens a step can run, so on a walk with a token budget the larger ones aren't captured. More buckets add startup time and graph memory. Use a minimum-batch-size mapping for different ladders at different batch sizes. The following example is what Qwen3.5 captures by default.
 
 ```yaml
 prefill_token_buckets:
