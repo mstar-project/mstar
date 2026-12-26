@@ -2861,7 +2861,7 @@ impl GraphRuntime {
             let stride = input.loop_strides.as_ref().map_or(1, |s| s[i]);
             let completed = state.complete_strided(&g, node, &out_tensors, stride);
             let mut pre_shard_edges = completed.edges;
-            let freed_inputs = completed.freed;
+            let mut freed_inputs = completed.freed;
             let transferred = completed.transferred;
             // A loop that cached this node's outputs holds a reference on
             // each, as `Loop.maybe_cache_output` takes one. Applied before
@@ -2996,7 +2996,7 @@ impl GraphRuntime {
                 if !st.is_done {
                     continue;
                 }
-                st.reset();
+                freed_inputs.extend(st.reset());
                 completed_wgs
                     .entry(rid)
                     .or_default()
