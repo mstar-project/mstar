@@ -197,7 +197,7 @@ impl OpenAIAdapter for GlmChat {
                 "this model always reasons; enable_thinking cannot turn it off".to_string(),
             );
         }
-        let messages = template_messages(&req.messages)?;
+        let messages = template_messages(&req.messages, "system")?;
         if req.wide_integer.is_some() {
             // `glm_chat.check_numbers`: serde read it as a float, where Python keeps the integer, so the two
             // frontends would render it differently
@@ -424,16 +424,20 @@ pub fn tool_parameters(tools: &Value) -> Result<Offered, String> {
 /// The messages as the templates read them (`glm_chat.template_messages`): a
 /// call's `arguments` text checked and passed on as text, which the renderer
 /// reads (`multimodal.glm_messages`), no null fields (GLM-5.2's template
-/// prints `None`), and `developer` turns as `system`.
-pub fn template_messages(messages: &[crate::protocol::ChatMessage]) -> Result<Value, String> {
+/// prints `None`), and `developer` turns in the role `developer` names (GLM's
+/// templates have no such role; Inkling's prompt reads a developer turn's tools).
+pub fn template_messages(
+    messages: &[crate::protocol::ChatMessage],
+    developer: &str,
+) -> Result<Value, String> {
     let mut out = Vec::with_capacity(messages.len());
     for m in messages {
         let role = if m.role == "developer" {
-            "system"
+            developer
         } else {
             m.role.as_str()
         };
-        if !matches!(role, "system" | "user" | "assistant" | "tool") {
+        if !matches!(role, "system" | "developer" | "user" | "assistant" | "tool") {
             // the templates skip any other role: the model would answer without that turn
             return Err(format!(
                 "role {} is not supported; use system, user, assistant or tool",

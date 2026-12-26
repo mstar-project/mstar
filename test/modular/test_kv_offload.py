@@ -184,7 +184,7 @@ def _hook_host_copy(mgr: KVManager, hook):
 
 
 @requires_cuda
-@pytest.mark.parametrize("layout", [KVLayout.NHD, KVLayout.MLA])
+@pytest.mark.parametrize("layout", [KVLayout.NHD, KVLayout.INTERLEAVED, KVLayout.MLA])
 def test_offload_reload_round_trip(layout):
     mgr = _make_manager(layout=layout)
     mgr.ingest_request("r0")

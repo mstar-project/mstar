@@ -28,6 +28,15 @@ logger = logging.getLogger(__name__)
 DEFAULT_MIN_CHUNK_TOKENS = 128
 
 
+def deployment_chunking(model: "Model", model_config: Mapping[str, Any]) -> "ChunkingManagement":
+    """The chunking every worker serving ``model_config`` sets up (`ChunkingManagement.configure`), on every node,
+    for a process that loads no submodule, as the conductor counts requests' pages."""
+    groups = model_config.get("node_groups") or ()
+    chunking = ChunkingManagement(dict.fromkeys(node for group in groups for node in group.get("node_names", ())))
+    chunking.configure(model, model_config)
+    return chunking
+
+
 class ChunkRange(NamedTuple):
     """The tokens ``[start, end)`` a chunked row runs this step, of the
     ``total`` its whole input was measured at.
@@ -257,6 +266,16 @@ class ChunkingManagement:
                 if budget is not None:
                     out[key] = budget
         return out
+
+    def max_chunk_tokens(self, node_name: str, graph_walk: str) -> int | None:
+        """The most tokens a step runs of one prompt row of ``graph_walk`` on ``node_name``, None where its prompts
+        run whole. A step runs under its walk's budget, or that of the combined walk it belongs to, and the scheduler
+        cuts a chunkable row to what is left of that budget (`batch_builder._run_head`)."""
+        if not self.chunkable(node_name, graph_walk):
+            return None
+        walks = {graph_walk, self._combined_walk_of.get((node_name, graph_walk), graph_walk)}
+        budgets = [self.max_batch_tokens(node_name, walk) for walk in walks]
+        return None if None in budgets else max(budgets)
 
     def walk_caps(self, node_name: str, graph_walk: str) -> dict[str, int] | None:
         """Under a combined walk on a node with ``can_override_mixed_max_tokens``:
