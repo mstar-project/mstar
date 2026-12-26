@@ -78,6 +78,7 @@ SNAPSHOT = {
         ["scale", "KEYWORD_ONLY", 'None'],
         ["position_bias", "KEYWORD_ONLY", 'None'],
         ["sinks", "KEYWORD_ONLY", 'False'],
+        ["gate", "KEYWORD_ONLY", 'False'],
     ],
     "Bidirectional": [
         ["kept_window", "KEYWORD_ONLY", 'False'],

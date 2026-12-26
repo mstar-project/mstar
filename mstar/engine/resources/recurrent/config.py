@@ -309,6 +309,10 @@ class RecurrentStateConfig:
     # prompt reached at a page boundary of `kv_cache`, under that page's key.
     prefix_slots: int = 0
     kv_cache: str | None = None
+    # The model's own kernels fill the snapshot slots, as they write the blocks themselves (`ShortConv`): each step's
+    # addressing stages its snapshot targets on the device (`RecurrentAddressing.snapshot_rows`), and no resource over
+    # the pool writes them.
+    caller_snapshots: bool = False
 
     # The pool this one takes its size from, unless the deployment sizes this one, for state every request holds
     # beside its state there: a paged KV pool, whose pages give this pool a slot per label for each request they could
@@ -413,6 +417,11 @@ class RecurrentStateSpec(NodeResourceSpec):
         # snapshot with them
         del world_size, checkpoint_named
         return bool(self.config.prefix_slots) and self.config.kv_cache is not None
+
+    @property
+    def writes_prefix_snapshots(self) -> bool:
+        # its own snapshots, which the model's kernels write beside its blocks
+        return self.config.caller_snapshots
 
     @property
     def restores_prefix(self) -> bool:

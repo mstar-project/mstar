@@ -26,6 +26,8 @@ import triton
 import triton.language as tl
 
 from mstar.engine.resources.attn.workspace import Workspace
+from mstar.engine.resources.kv.cache import kv_planes
+from mstar.engine.resources.kv.config import KVLayout
 from mstar.platforms import current_platform
 
 logger = logging.getLogger(__name__)
@@ -1016,10 +1018,7 @@ class FmhaDecodeWrapper:
 
         return trtllm_batch_decode_with_kv_cache(
             query=q.to(self.dtype),
-            kv_cache=(
-                kv_cache_layer[:, 0].transpose(1, 2),
-                kv_cache_layer[:, 1].transpose(1, 2),
-            ),
+            kv_cache=tuple(plane.transpose(1, 2) for plane in kv_planes(kv_cache_layer, KVLayout.NHD)),
             workspace_buffer=self._workspace,
             block_tables=self._table,
             seq_lens=self._lens,
