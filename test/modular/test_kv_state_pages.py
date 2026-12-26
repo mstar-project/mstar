@@ -232,6 +232,25 @@ def test_a_pool_sized_at_boot_keeps_its_states_in_the_pages_it_grew_to():
     kv.assert_pages_conserved()
 
 
+def test_evicting_a_page_before_a_state_counts_for_the_requests_that_wait():
+    """The last page was filed while only the index held the page before it, so eviction can take that one first. A
+    waiting request's hit then ends before the state, whose pages it stops asking for."""
+    kv = _manager()
+    states = kv.keep_states("state", _rows())
+    keys = _cached(kv, list(range(3 * PAGE)))
+    kv._evict(1)
+    last = kv._arena.acquire(1)
+    kv._index.insert(keys[2], last[0], kv._index.page_for(keys[1]))
+    kv._arena.release(last)
+    _saved(kv, states, keys[2])
+    before = kv._index_counts()
+
+    kv._evict(1)
+
+    assert kv._index.page_for(keys[1]) is None and states.find(keys[2]) is not None
+    assert kv._index_counts() != before
+
+
 @pytest.mark.parametrize("rows", [_rows, lambda: [torch.arange(8.0)]], ids=["three pages", "one page"])
 def test_evicting_a_state_counts_for_the_requests_that_wait(rows):
     """A waiting request stops asking for an evicted state's pages, and the room doesn't move to show it."""

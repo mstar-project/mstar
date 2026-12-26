@@ -375,6 +375,7 @@ class FlashInferManager(PlacedAttention):
         elif split is not None:
             wrapper = FlashInferMixedWrapper(
                 workspace_buffer=workspace,
+                max_pages_per_row=self._kv_config.block_table_width(self._group.page_size),
                 batch_size=num_rows,
                 max_total_tokens=bucket.num_tokens,
                 max_prefill_rows=split.max_prefill_rows(
@@ -402,6 +403,7 @@ class FlashInferManager(PlacedAttention):
                 batch_size=num_rows,
                 max_total_tokens=bucket.num_tokens,
                 page_list=page_list((label, lease.slot)),
+                max_pages_per_row=self._kv_config.block_table_width(self._group.page_size),
                 accelerator_graph=True,
                 **kv_kwargs,
             )
