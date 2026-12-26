@@ -78,6 +78,9 @@ class Preemption:
         if victims.queued:
             for node in kv.nodes:
                 self._engine_manager.get_engine(node).readmit_request(node, reason.request_id)
+                if self._rebuilds.rebuilding(reason.request_id, node):
+                    # no readiness check parks a rebuild, and offered while it waits it would fail every step it joins
+                    self._scheduler.admission.parked.setdefault(node, set()).add(reason.request_id)
             self.counts[node_name].take_back_waits += victims.takes_back
             if victims.waits:
                 self._log(

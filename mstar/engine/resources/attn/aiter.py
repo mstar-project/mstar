@@ -32,7 +32,8 @@ from mstar.engine.resources.attn.base import AttentionManager, EagerSlotKey, fla
 from mstar.engine.resources.attn.config import AttentionStep, refuse_context_only
 from mstar.engine.resources.attn.cross import CrossAttentionManager
 from mstar.engine.resources.base import CGSlotKey
-from mstar.engine.resources.kv.config import PagedKVConfig
+from mstar.engine.resources.kv.cache import kv_planes
+from mstar.engine.resources.kv.config import KVLayout, PagedKVConfig
 from mstar.engine.resources.kv.plan import SINK_PAGE, KVPlanOutputs, PagedIndptrs
 from mstar.engine.resources.step import SlotLease, StepContext
 from mstar.utils.aiter import unavailable_reason as aiter_unavailable_reason
@@ -356,7 +357,7 @@ class _UnifiedPlans:
         out = torch.empty(qk.shape, dtype=self._dtype, device=qk.device)
         # a plain call: both managers' `_attend` is compiler-disabled, so nothing traced reaches it
         _aiter_unified_attention(
-            qk, kv_cache_layer[:, 0], kv_cache_layer[:, 1], out,
+            qk, *kv_planes(kv_cache_layer, KVLayout.NHD), out,
             plan.cu_seqlens_q, plan.seqused_k, plan.block_table,
             plan.max_seqlen_q, plan.max_seqlen_k, self._scale,
         )

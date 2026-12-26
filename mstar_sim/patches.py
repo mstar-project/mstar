@@ -125,14 +125,14 @@ def kv_scatter() -> None:
 
     cache = importlib.import_module("mstar.engine.resources.kv.cache")
 
-    # (layer, k, v, page_idx, cache_idx); older trees put the cache and a layer index first:
-    # either way k is the fourth from last
-    @clock.kernel_fn("triton._kv_scatter_nhd_kernel", writes_args=True,
+    # (k_cache, v_cache, k, v, page_idx, cache_idx); older trees put one layer, or the cache and a
+    # layer index, first: either way k is the fourth from last
+    @clock.kernel_fn("triton._kv_scatter_kernel", writes_args=True,
                      cost=lambda *a: (0.0, 4.0 * a[-4].numel() * a[-4].element_size()))
-    def scatter_nhd(*args):
+    def scatter(*args):
         return None  # in place
 
-    _replace(cache, "_kv_scatter_nhd_eager", scatter_nhd)
+    _replace(cache, "_kv_scatter_eager", scatter)
 
 
 def conv_kernels() -> None:

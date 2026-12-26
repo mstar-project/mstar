@@ -20,8 +20,9 @@ __all__ = ["ATTN_FULL", "ATTN_SWA", "KV_CACHE", "SAMPLER", "SCONV", "Inkling2Con
 # the reads of the KV of the full-attention visits and of the sliding-window ones
 ATTN_FULL = "attn_full"
 ATTN_SWA = "attn_swa"
-# each visit's short-convolution states: key, value, after attention, after the MLP
+# each visit's short-convolution inputs by position: key, value, after attention, after the MLP
 SCONV = "sconv"
+SHORT_CONV = "short_conv"  # SCONV's short convolutions, which the model's kernels run in place
 
 
 # text_config fields that select an architecture variant, and the one the port implements: no bias on the query
@@ -29,6 +30,22 @@ SCONV = "sconv"
 # the router's score-correction bias
 _FIXED = {"q_bias": False, "o_bias": False, "use_value_norm_no_gamma": True, "attn_res_normalize_values": True,
           "n_shared_experts": 0, "use_gate_bias": True}
+# the unembedding's weight, as hf_quant_config.json names it
+_UNEMBED = "model.llm.unembed.weight"
+
+
+def _unembed_fp32(quant: dict) -> bool:
+    """Whether ``hf_quant_config.json`` declares the unembedding's forward output fp32: its parameter group's
+    ``fwd_output_dtype`` (``output_dtype`` is the stored weight's). Without one the output is bf16, the model's."""
+    for group in quant.get("model", {}).get("parameter_groups", []):
+        if _UNEMBED not in group.get("tensors", ()):
+            continue
+        out = group.get("fwd_output_dtype", "bfloat16")
+        if out not in ("float32", "bfloat16"):
+            raise ValueError(f"hf_quant_config.json gives {_UNEMBED} a forward output of {out!r}; the port computes "
+                             "float32 or bfloat16 logits")
+        return out == "float32"
+    return False
 
 
 @dataclass(frozen=True)
@@ -65,21 +82,27 @@ class Inkling2Config:
     max_position_embeddings: int
     # config.json's eos, and the tokenizer's where the model adds it (`Inkling2Model.__init__`)
     stop_token_ids: tuple[int, ...]
+    # the unembedding's forward output is fp32 (bf16 operands), as hf_quant_config.json declares for it
+    # (`fwd_output_dtype`); bf16 for a checkpoint that declares none
+    unembed_fp32: bool = False
 
     @classmethod
     def from_hf(cls, local_dir: str | Path) -> "Inkling2Config":
         """The text stack's config from ``config.json``. The fields that size or shape the model are required
         (the sliding-window layers' head counts default to the full ones', as in the reference), and each field
         that selects an architecture variant must, where present, name the one the port implements (`_FIXED`):
-        another checkpoint fails here rather than loading into a model that computes something else."""
+        another checkpoint fails here rather than loading into a model that computes something else. The
+        unembedding's output precision comes from ``hf_quant_config.json`` where the checkpoint has one."""
         raw = json.loads((Path(local_dir) / "config.json").read_text())
+        quant = Path(local_dir) / "hf_quant_config.json"
+        unembed_fp32 = _unembed_fp32(json.loads(quant.read_text())) if quant.is_file() else False
         try:
-            return cls._from_raw(raw)
+            return cls._from_raw(raw, unembed_fp32=unembed_fp32)
         except KeyError as exc:
             raise ValueError(f"Inkling 2's config.json has no {exc.args[0]!r}, which the port reads") from None
 
     @classmethod
-    def _from_raw(cls, raw: dict) -> "Inkling2Config":
+    def _from_raw(cls, raw: dict, unembed_fp32: bool = False) -> "Inkling2Config":
         t = raw["text_config"]
         for key, want in _FIXED.items():
             if key in t and t[key] != want:
@@ -87,12 +110,18 @@ class Inkling2Config:
         loop = t["loop_config"]
         if loop.get("is_varloop"):
             raise ValueError("a variable-loop checkpoint (is_varloop) is not supported; serve Inkling-2-Mini")
+        if loop["num_passes"] > 1 and loop["core_start"] == 0:
+            raise ValueError("loop_config repeats layer 0, which reads the embeddings directly and has no attention "
+                             "residual to take the previous pass's messages; the port loops cores after layer 0")
         heads = (t["num_attention_heads"], t["num_key_value_heads"], t["head_dim"])
         swa_heads = (t.get("swa_num_attention_heads", heads[0]), t.get("swa_num_key_value_heads", heads[1]),
                      t.get("swa_head_dim", heads[2]))
         if heads != swa_heads:
             raise ValueError(f"sliding layers' heads {swa_heads} differ from the full layers' {heads}; the port "
                              "keeps both in one KV pool")
+        if t["hidden_size"] % heads[1]:
+            raise ValueError(f"hidden_size {t['hidden_size']} is not a multiple of the {heads[1]} KV heads, over "
+                             "which the port lays out each visit's convolution inputs")
         eos = raw.get("eos_token_id", t.get("eos_token_id"))
         if eos is None:
             raise KeyError("eos_token_id")
@@ -128,6 +157,7 @@ class Inkling2Config:
             loop_gate_rank=loop["gate_rank"],
             max_position_embeddings=t["model_max_length"],
             stop_token_ids=tuple(eos) if isinstance(eos, list) else (eos,),
+            unembed_fp32=unembed_fp32,
         )
 
     @property
@@ -160,6 +190,12 @@ class Inkling2Config:
     @property
     def num_visits(self) -> int:
         return len(self.visits)
+
+    @property
+    def sconv_width(self) -> int:
+        """Each KV head's columns of a visit's convolution inputs: its key and value head, then its share of the
+        attention and MLP streams (`SCONV`)."""
+        return 2 * self.head_dim + 2 * self.hidden_size // self.num_key_value_heads
 
     @property
     def full_visits(self) -> frozenset[int]:

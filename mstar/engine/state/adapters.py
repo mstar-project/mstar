@@ -73,6 +73,8 @@ from mstar.engine.resources.recurrent.config import (
     RecurrentStateSpec,
     RecurrentStep,
 )
+from mstar.engine.resources.recurrent.short_conv import ShortConvAddress
+from mstar.engine.resources.recurrent.short_conv import address as short_conv_ring_address
 from mstar.engine.resources.sampler.config import SamplerSpec, SamplerStep, SamplingReqConfig
 from mstar.engine.resources.sequence_shard import SeqShardSpec
 from mstar.engine.resources.sized import SizedField, SizedValueConfig, SizedValueSpec, SizedValueStep
@@ -135,6 +137,7 @@ from mstar.engine.state.contract import (
     SampleStep,
     Selected,
     SeqShard,
+    ShortConv,
     Size,
     TensorType,
     TopK,
@@ -784,6 +787,11 @@ class OpBinding:
     plans: ClassVar[bool] = True
     # whether it runs an `Attend` that declares a position bias or sinks; `_bindings` refuses one anywhere else
     takes_read_args: ClassVar[bool] = False
+    def writes_snapshots(self, op: Op) -> bool:
+        """Whether the model's kernels that run ``op`` on the pool's blocks write its prefix snapshots too
+        (`snapshot_rows`), where no resource of the update's own does."""
+        del op
+        return False
 
     @property
     def kept_window_binding(self) -> "OpBinding | None":
@@ -919,6 +927,7 @@ class PagedAttend(OpBinding):
                 verify_span=array.verify_span,
                 position_bias=read.op.position_bias,
                 sinks=read.op.sinks,
+                output_gate=read.op.gate,
             ),
         )]
 
@@ -1195,11 +1204,15 @@ class PagedRead(Protocol):
         self, q: torch.Tensor | None, label: str, kv_cache_layer: torch.Tensor, k=None, v=None, layer_idx: int = 0,
         **read_args: torch.Tensor,
     ) -> torch.Tensor | Reached:
-        """``read_args``: what the read's `Attend` declares each read passes, ``bias_query``, ``bias_table`` and
-        ``sinks``, for the one backend that takes them (`AttnBackend.REL_BIAS`)."""
+        """``read_args``: what the read's `Attend` declares each read passes, ``bias_logits``, ``sinks`` and
+        ``gate``, for the one backend that takes them (`AttnBackend.REL_BIAS`)."""
 
     @abstractmethod
     def select_last_hidden(self, x: torch.Tensor, label: str = "main") -> torch.Tensor: ...
+
+    def read_rows(self, label: str) -> tuple[torch.Tensor, torch.Tensor]:
+        """The rows the step's read attends, as its kernel sees them (`calls.read_rows`)."""
+        ...
 
 
 class PagedLatentAttend(OpBinding):
@@ -2281,6 +2294,33 @@ class ConvOnLinearAttn(OpBinding):
         return linear[0]
 
 
+class ShortConvOnValue(OpBinding):
+    """`ShortConv` on a Value. The caller's kernels run it on the pool's blocks in place, using the ring addressing
+    `short_conv_address` computes from the pool's slots, ring size, kernel width and (where `ShortConv.writes_snapshots`
+    is set) prefix snapshot targets. It settles a verify step by doing nothing: each row's entries are kept by position,
+    and a rejected token's lies past the row's length."""
+
+    def writes_snapshots(self, op: ShortConv) -> bool:
+        return op.writes_snapshots
+
+    def check(self, array: Array, key: str, op: ShortConv) -> None:
+        ring = array.entry.tensors["conv"].shape[1]
+        need = array.verify_span + op.kernel - 1
+        if ring < need:
+            raise _no_layout(array, f"updates[{key!r}] keeps {ring} entries a row, and a verify block of "
+                                    f"{array.verify_span} tokens and the {op.kernel - 1} taps before it take {need}, "
+                                    "so the block's writes would land on the taps it reads")
+
+    def resource(self, array: Array, key: str) -> str:
+        return array.name
+
+    def settles(self, array: Array) -> bool:
+        return array.verify_span > 1
+
+    def settle(self, run: Any, kept: torch.Tensor, label: str) -> None:
+        return
+
+
 # Handles
 
 
@@ -2320,7 +2360,7 @@ class PagedArrayHandle(ArrayHandle):
             layer: self.reads[key]
             for key, read in array.reads.items() for layer in read_layers(array, read)
         }
-        # the arguments a layer's read passes on to its kernel: its `Attend`'s position bias and sinks
+        # the arguments a layer's read passes on to its kernel: its `Attend`'s position bias, sinks and gate
         self._read_args: dict[int, frozenset[str]] = {
             layer: read.op.read_args
             for read in array.reads.values() if isinstance(read.op, Attend) and read.op.read_args
@@ -2511,6 +2551,12 @@ class PagedArrayHandle(ArrayHandle):
     def _last_token_read(self) -> Any:
         """The resource whose plan selects each segment's last token."""
         return self.first_read
+
+    def _read_rows(self, read: str) -> tuple[torch.Tensor, torch.Tensor]:
+        self._check_open("read_rows")
+        if read not in self.reads:
+            raise self._refusal(f"read_rows of {read!r}, and the array declares reads {sorted(self.reads)}")
+        return self.reads[read].read_rows(self.label)
 
     def _step_ops(self, walk: str | None) -> Sequence[tuple[str, BoundOp]]:
         return self._ops
@@ -3007,6 +3053,9 @@ class ValueHandle(ArrayHandle):
         # the updates' runs; the verify entry, under the array's own name, attaches the run of its verify steps
         runs = {bound.key: bound.binding.bind(array, resolved.resource_of[bound.key], resources) for bound in bindings}
         self._runners = {type(bound.declared): runs[bound.key] for bound in bindings if bound.key != array.name}
+        self._short_conv: ShortConv | None = next(
+            (bound.declared for bound in bindings if isinstance(bound.declared, ShortConv)), None,
+        )
         self._layouts = _field_layouts(array, bindings)
         # `_step_written` holds the fields a kept step writes itself, and `_written` those each layer's write set.
         self._step_written = written_by_step(array)
@@ -3126,6 +3175,24 @@ class ValueHandle(ArrayHandle):
         for field in kind.writes:
             self._record_update(field, layer)
         return runner, views
+
+    def _short_conv_address(
+        self, pos: torch.Tensor, *, span: int | None = None, last: torch.Tensor | None = None,
+    ) -> ShortConvAddress:
+        self._check_open("short_conv_address")
+        if self._short_conv is None:
+            raise self._refusal("short_conv_address, which addresses the blocks a ShortConv's caller runs on, and the "
+                                "array declares no ShortConv")
+        if (span is None) == (last is None):
+            raise self._refusal("short_conv_address requires exactly one of span or last")
+        ring = self.array.entry.tensors["conv"].shape[1]
+        rows = self._pool.addressing(self.label)
+        slots = rows.slot_indices[: rows.num_rows]
+        snapshots = rows.snapshot_rows if self._short_conv.writes_snapshots else None
+        return short_conv_ring_address(
+            pos, slots, self._pool.pad_index, ring, self._short_conv.kernel,
+            span=span, last=last, snapshots=snapshots,
+        )
 
     def _openable(self) -> int:
         return self._pool.num_free_slots
@@ -4278,11 +4345,13 @@ class ValueStorage(Storage):
     def _specs(self, array: Array, arrays: Sequence[Array]) -> tuple[list[NodeResourceSpec], tuple[BoundOp, ...]]:
         bound = _bindings(self, array)
         ops = _op_specs(array, bound)
+        # an update the model's kernels run on the blocks, which write its snapshots there too (`snapshot_rows`)
+        by_caller = any(each.binding.writes_snapshots(each.declared) for each in bound)
         kv_cache = None
-        if any(spec.writes_prefix_snapshots for spec in ops):
+        if by_caller or any(spec.writes_prefix_snapshots for spec in ops):
             # the snapshots its update kernels take are keyed by the pages of the one paged array on its nodes
             holders = [other for other in arrays if storage_of(other).holds_row_entries and other.nodes & array.nodes]
-            mamba_only = all(
+            mamba_only = not by_caller and all(
                 isinstance(spec, LinearAttnSpec) and spec.config.variant is LinearAttnVariant.MAMBA2
                 for spec in ops if spec.writes_prefix_snapshots
             )
@@ -4302,6 +4371,7 @@ class ValueStorage(Storage):
                 num_layers=len(array.layers),
                 blocks=blocks,
                 kv_cache=kv_cache,
+                caller_snapshots=by_caller,
                 labels=tuple(sorted(array.labels)),
                 prefill_rewrites=array.prefill_rewrites,
             ),
@@ -4592,6 +4662,7 @@ BINDINGS: dict[tuple[Storage, type[Op | Positions | Verify | None]], OpBinding] 
     (VALUE, Mamba2): SSD(),
     (VALUE, CausalConv): ConvOnLinearAttn(),
     (VALUE, KimiDelta): KDA(),
+    (VALUE, ShortConv): ShortConvOnValue(),
     (VALUE, Verify): UpdateSettle(),
 }
 
