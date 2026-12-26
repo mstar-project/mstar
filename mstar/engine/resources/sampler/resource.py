@@ -27,6 +27,7 @@ from mstar.engine.resources.sampler.utils import (
     SamplingConfig,
     SamplingRows,
     _rng_offset_stride,
+    filters_softmax,
     samples_greedy,
 )
 from mstar.engine.resources.sampler.verify import chain_verify, filtered_probs, greedy_verify
@@ -66,8 +67,10 @@ class SamplerResource(Resource):
         enable_processed_logprobs: bool = False,
         greedy_capture: bool | None = None,
         verify_draft_tokens: int = 0,
+        unfiltered_lean: bool = False,
     ):
         self.verify_draft_tokens = verify_draft_tokens
+        self._unfiltered_lean = unfiltered_lean
         self._track_seen_tokens = enable_repetition_penalty
         self._loopback_state = dict(loopback_state or {})
         self._enable_min_p = enable_min_p
@@ -138,12 +141,14 @@ class SamplerResource(Resource):
         # log-prob rows are copied to the host.
         self._logprob_rids: set[str] = set()
         self._logprobs_this_step = False
-        # Resident requests that don't sample greedily (`samples_greedy`), so
-        # a step over the rest runs lean. Kept like the two sets above, and read
-        # per step only when it isn't empty.
+        # Resident requests that don't sample greedily (`samples_greedy`), or with
+        # ``unfiltered_lean`` that filter (`filters_softmax`), so a step over the
+        # rest runs lean. Kept like the two sets above, and read per step only
+        # when it isn't empty.
         self._sampled_rids: set[str] = set()
-        # whether the step planned last runs lean, taking each row's argmax
+        # whether the step planned last runs lean: taking each row's argmax, or verifying with no filters
         self._greedy_this_step = False
+        self._unfiltered_this_step = False
         self._sampled_this_step = False
         self._device = device
         self._comm_group = comm_group
@@ -212,6 +217,7 @@ class SamplerResource(Resource):
             enable_processed_logprobs=spec.enable_processed_logprobs,
             greedy_capture=spec.greedy_capture,
             verify_draft_tokens=spec.verify_draft_tokens,
+            unfiltered_lean=spec.unfiltered_lean,
         )
 
     def build_accelerator_graph_buffers(
@@ -289,7 +295,7 @@ class SamplerResource(Resource):
             self._penalty_rids.add(rid)
         if resolved.return_logprobs:
             self._logprob_rids.add(rid)
-        if samples_greedy(resolved):
+        if not filters_softmax(resolved) if self._unfiltered_lean else samples_greedy(resolved):
             # a re-ingest replaces the request's config
             self._sampled_rids.discard(rid)
         else:
@@ -433,8 +439,10 @@ class SamplerResource(Resource):
 
     def lean_for(self, rids) -> bool:
         """Whether every one of ``rids`` samples greedily (``samples_greedy``),
-        so a step over them may take each row's argmax. From the configs set at
-        ingest, which are the same on every rank of a lockstep instance."""
+        so a step over them may take each row's argmax, or with
+        ``unfiltered_lean`` none filters, so a verify may leave the filters out.
+        From the configs set at ingest, which are the same on every rank of a
+        lockstep instance."""
         return not self._sampled_rids or self._sampled_rids.isdisjoint(rids)
 
     def lean_captures(self, config_type) -> bool:
@@ -447,18 +455,23 @@ class SamplerResource(Resource):
     def _set_greedy_flag(self, ctx: StepContext) -> None:
         """Whether this step takes each row's argmax: the engine names this
         sampler lean in it, from `lean_for`. Such a step also skips the
-        seen-token traffic, as its rows' penalties are all 1.0."""
-        self._greedy_this_step = greedy = self.resource_key in ctx.lean
-        if not greedy:
+        seen-token traffic, as its rows' penalties are all 1.0. With
+        ``unfiltered_lean`` it verifies with no filters instead."""
+        lean = self.resource_key in ctx.lean
+        self._greedy_this_step = lean and not self._unfiltered_lean
+        self._unfiltered_this_step = lean and self._unfiltered_lean
+        if not lean:
             return
         if not ctx.capture and not self.lean_for(ctx.request_ids):
-            # its sampled rows would take the argmax silently
+            # its sampled rows would take the argmax silently, or its filtering rows verify unfiltered
+            step, rows = ("an unfiltered", "filter") if self._unfiltered_lean else ("a greedy", "don't sample greedily")
             raise RuntimeError(
-                f"sampler: a greedy step "
-                f"({ctx.slot_lease.bucket if ctx.slot_lease is not None else 'eager'}) has rows that don't "
-                f"sample greedily: {sorted(self._sampled_rids.intersection(ctx.request_ids))}"
+                f"sampler: {step} step "
+                f"({ctx.slot_lease.bucket if ctx.slot_lease is not None else 'eager'}) has rows that {rows}: "
+                f"{sorted(self._sampled_rids.intersection(ctx.request_ids))}"
             )
-        self._penalty_needed_this_step = False
+        if self._greedy_this_step:
+            self._penalty_needed_this_step = False
 
     def _assert_penalty_inert(self, ctx: StepContext) -> None:
         """Skipping the mask is sound only while every penalty in the step is 1.0.
@@ -831,10 +844,12 @@ class SamplerResource(Resource):
                 return t[:, None].expand(-1, k + 1).contiguous().view(-1)
 
             order = settings.order
-            probs = filtered_probs(
-                logits, rows(settings.temperature), rows(settings.top_k), rows(settings.top_p),
-                None if settings.min_p is None else rows(settings.min_p),
-                None if order is None else FilterOrder(rows(order.top_p_first), rows(order.min_keep)),
+            probs = filtered_probs(logits, rows(settings.temperature), None, None) if self._unfiltered_this_step else (
+                filtered_probs(
+                    logits, rows(settings.temperature), rows(settings.top_k), rows(settings.top_p),
+                    None if settings.min_p is None else rows(settings.min_p),
+                    None if order is None else FilterOrder(rows(order.top_p_first), rows(order.min_keep)),
+                )
             )
             tokens, accepted = chain_verify(probs, drafts, settings.seed, offset)
         # one broadcast for the whole verdict, as `sample` broadcasts its token
