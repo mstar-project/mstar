@@ -76,7 +76,7 @@ class CPUPagePool:
         self.cpu_kv_cache = torch.empty(
             kv_cache.tensor.shape[0],
             arena.max_num_pages,
-            *kv_cache.tensor.shape[2:],  # one page: K/V axis under NHD, latent under MLA
+            *kv_cache.tensor.shape[2:],  # one page, as the cache's layout lays it out
             dtype=kv_cache.dtype,
             device="cpu",
             pin_memory=True,

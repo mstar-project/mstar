@@ -7,6 +7,7 @@ from mstar.engine.resources.position.config import (
     MAX_POSITION_KWARG,  # noqa: F401
     LongRoPE,
 )
+from mstar.engine.resources.recurrent.short_conv import ShortConvAddress  # noqa: F401
 from mstar.engine.resources.sampler.utils import FusedDrawArgs  # noqa: F401
 from mstar.engine.resources.step import (
     Segment,
@@ -29,11 +30,15 @@ from mstar.engine.state.calls import (
     openable,
     position,
     positions,
+    read_rows,  # noqa: F401
     rope,
     sample,
     scatter,
     selects,
     settle,
+    short_conv,  # noqa: F401
+    short_conv_address,  # noqa: F401
+    short_conv_store_tail,  # noqa: F401
     split_range,
     verify,
 )
@@ -75,6 +80,7 @@ from mstar.engine.state.contract import (
     SampleStep,
     Selected,
     SeqShard,
+    ShortConv,  # noqa: F401
     Size,
     TensorType,
     TopK,
@@ -89,7 +95,10 @@ from mstar.engine.state.state_op import state_op
 # `drew`, `draw_row` and `draw_row_layout`. They're frozen together once a second model draws in place, or a state op
 # on a sampler replaces `drew`. `MAX_POSITION_KWARG` stays out too: it names the prompt length a `LongRoPE` request
 # picks its table by, until the engine reads that length off the request's layout. `PREFILL_CHUNK_TOKENS` bounds
-# the rows of one sparse prefill step.
+# the rows of one sparse prefill step. One model lays a read's bias out by the rows its kernel attends, with
+# `read_rows`, frozen once a second does. `ShortConv`, `short_conv`, `ShortConvAddress`, `short_conv_address` and
+# `short_conv_store_tail` stay out beside `read_rows` until the engine owns a ring layout: one model's kernels read
+# and write the ring themselves.
 __all__ = [
     "Array",
     "ArrayStep",
