@@ -77,7 +77,7 @@ from mstar.engine.resources.step import (
 from mstar.engine.state.adapters import StateSetup, node_handles
 from mstar.engine.state.analysis import host_field_holders, split_read_problems
 from mstar.engine.state.calls import SamplerHandle
-from mstar.engine.state.contract import Array
+from mstar.engine.state.contract import Array, SampleStep
 from mstar.engine.state.state_op import bind_state_ops
 from mstar.engine.verify_cut import SpecCounts, VerifyCut
 from mstar.graph.runtime.base import GraphRuntime
@@ -520,6 +520,9 @@ class ExecutingBatch:
     # rids whose whole walk this node's resources already hold. They run no
     # forward, but their node still completes so the request reaches its next walk.
     cached_rids: set[str] = field(default_factory=set)
+    # rids whose sampled token the model throws away (`SampleStep.kept_rows`):
+    # each part of a prompt samples one, and only the last part's counts
+    discarded_rids: set[int] = field(default_factory=set)
     # rid -> error, for per-rid stages that raised. The rid leaves the batch;
     # the rest of it runs.
     failed_requests: dict[int, str] = field(default_factory=dict)
@@ -1993,14 +1996,14 @@ class Engine:
 
         ``skip_rids`` names rows whose sampled token is not a real sample -- a
         prompt's non-final chunk -- so keying the chain on it would key a
-        token the request never generated.
+        token the request never generated. ``batch.discarded_rids`` are skipped too.
         """
         keys = self._runner.prefix_chain_keys(batch.node_name)
         if not keys:
             return
         rids = batch.request_ids
-        if skip_rids:
-            rids = [rid for rid in rids if rid not in skip_rids]
+        if skip_rids or batch.discarded_rids:
+            rids = [rid for rid in rids if rid not in skip_rids and rid not in batch.discarded_rids]
             if not rids:
                 return
         # The batch call keys each row under its own walk, so a combined-walk
@@ -2765,6 +2768,9 @@ class Engine:
                 step.commit_calls()
                 self._runner.commit(step)
                 batch.committed = step
+                for declared in step.state.values():
+                    if isinstance(declared, SampleStep) and declared.kept_rows is not None:
+                        batch.discarded_rids.update(set(ctx.request_ids) - declared.kept_rows)
                 if submodule_mgmt.resident is not None:
                     submodule_mgmt.resident.commit(step, ctx)
                 else:

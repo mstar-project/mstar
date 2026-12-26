@@ -230,3 +230,14 @@ def test_a_decode_step_s_thinker_states_are_the_rows_the_engine_handed_out(think
     outputs = thinker.forward("thinker_decode", single, **_decode_inputs(1))
     thinker.postprocess("0", info, outputs)
     assert outputs["thinker_states"][0].shape == (1, HIDDEN)
+
+
+@pytest.mark.parametrize("step_walk,rows,batched", [
+    (THINKER_MIXED, 1, True), ("thinker_decode", 1, False), ("thinker_decode", 2, True),
+])
+def test_a_mixed_step_left_with_one_row_still_runs_batched(thinker, step_walk, rows, batched):
+    """The per-request forward samples a decode row only in a step of the decode walk. When the
+    prefix cache served the other rows, a mixed step's one decode row got no token and failed."""
+    row = _row(1, "thinker_decode")
+
+    assert thinker.can_batch(SimpleNamespace(graph_walk=step_walk), [row] * rows) is batched
