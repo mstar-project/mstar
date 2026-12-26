@@ -25,6 +25,7 @@ from mstar.model.components.qwen3_vit import (
     VisionBlock,
     VisionRotaryEmbedding,
     bilinear_table_taps,
+    half_pixel_src,
 )
 from mstar.model.keys import VISION_ATTN
 from mstar.model.muse.config import (
@@ -50,12 +51,6 @@ class TowerInputs(NamedTuple):
     frame_lengths: tuple[int, ...]
 
 
-def _half_pixel_src(index: torch.Tensor, size: torch.Tensor, side: int) -> torch.Tensor:
-    """Where positions on an axis of length ``size`` sample a ``side``-long
-    table: half-pixel centres (``align_corners=False``)."""
-    return (index.float() + 0.5) * side / size - 0.5
-
-
 def _interpolation(grid, side: int):
     """The learned table resampled onto each grid, with zero padding, as
     ``F.grid_sample(padding_mode="zeros")``: edges are attenuated."""
@@ -68,8 +63,8 @@ def _interpolation(grid, side: int):
         heights.append(torch.full_like(r, h))
         widths.append(torch.full_like(r, w))
     return bilinear_table_taps(
-        _half_pixel_src(torch.cat(rows), torch.cat(heights), side),
-        _half_pixel_src(torch.cat(cols), torch.cat(widths), side),
+        half_pixel_src(torch.cat(rows), torch.cat(heights), side),
+        half_pixel_src(torch.cat(cols), torch.cat(widths), side),
         side, zero_pad=True,
     )
 

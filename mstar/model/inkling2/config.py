@@ -13,9 +13,11 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 
-from mstar.model.keys import KV_CACHE, SAMPLER
+from mstar.model.keys import KV_CACHE, SAMPLER, VISION_ATTN, VISION_TOKENS
 
-__all__ = ["ATTN_FULL", "ATTN_SWA", "KV_CACHE", "SAMPLER", "SCONV", "Inkling2Config"]
+__all__ = [
+    "ATTN_FULL", "ATTN_SWA", "KV_CACHE", "SAMPLER", "SCONV", "VISION_ATTN", "VISION_TOKENS", "Inkling2Config",
+]
 
 # the reads of the KV of the full-attention visits and of the sliding-window ones
 ATTN_FULL = "attn_full"
