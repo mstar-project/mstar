@@ -686,6 +686,8 @@ class KVManager(AttentionResource):
                     "would take pages outside rank 0's order. Serve its walks from the same ranks "
                     "(replicas are fine) or set prefix_cache_tp to false."
                 )
+        # before the format is checked, since the layout decides what the pages store
+        cfg.select_draft_layout(device, dtype)
         if cfg.quant is None:
             fmt = PlainKV(dtype)
         else:
@@ -1055,6 +1057,11 @@ class KVManager(AttentionResource):
 
     def close_prefix_cache(self) -> None:
         self._index = None
+
+    @property
+    def hit_unit(self) -> int:
+        """Where a cache hit can end: a boundary of every group's pages, each window's included."""
+        return self._hit_unit
 
     def page_counts(self) -> KVPageCounts:
         """The pool's pages right now, without the manager lock: each count is
@@ -2695,22 +2702,25 @@ class KVManager(AttentionResource):
                         self._preplan_new_labels.append((rid, label))
                     stream = self._ensure_label(rid, label)
                 marked.append((segment, stream))
-                # a chunked row reserves the rest of its walk up front, in every group
+                # a chunked row reserves the rest of its walk up front, but in a window group only where
+                # its allotment counts that (`_window_span`)
                 span = segment.span * repeats
-                if ahead and reserve_ahead.holds_for(rid):
-                    span += ahead.get(rid, 0)
+                walk_ahead = ahead.get(rid, 0) if ahead and reserve_ahead.holds_for(rid) else 0
+                window_span = self._window_span(span, walk_ahead)
+                span += walk_ahead
                 seq_len = span + stream.stored_len
                 # the common decode row: its pages already cover the token it
                 # appends, so there is nothing to acquire and nothing to record
                 if (
                     not stream.offloaded
                     and stream.page_indices.n * page_size >= seq_len
-                    and (not stream.later or self._covers(stream, span))
+                    and (not stream.later or self._covers(stream, window_span))
                 ):
                     continue
                 for g in range(len(self._groups)):
                     before = self._host_reserved(rid)
-                    alloc_res = self._alloc(rid, label, span + stream.group(g).stored_len, group=g, undoable=undoable)
+                    tokens = (window_span if g else span) + stream.group(g).stored_len
+                    alloc_res = self._alloc(rid, label, tokens, group=g, undoable=undoable)
                     # before the refusal below, which a growth of the host reservation can come with
                     self._note_cover(rid, before, undoable)
                     if not alloc_res.success:
@@ -2781,8 +2791,9 @@ class KVManager(AttentionResource):
                 part = None if stream is None else stream.group(g)
                 pages = () if part is None else part.page_indices
                 stored = 0 if part is None else part.stored_len
-                # as `admit` reserves it: a chunked row's whole walk
-                more = -(-(stored + segment.span + walk_ahead) // group.page_size) - len(pages)
+                # as `admit` reserves it: a chunked row's whole walk, or a window's step (`_window_span`)
+                tokens = self._window_span(segment.span, walk_ahead) if g else segment.span + walk_ahead
+                more = -(-(stored + tokens) // group.page_size) - len(pages)
                 key = (rid, segment.label, g)
                 needed[key] = max(needed.get(key, 0), more)
         extra: dict[str, int] = {}
@@ -3624,9 +3635,6 @@ class KVManager(AttentionResource):
             stream = self._streams.get(rid, {}).get(label)
             if stream is None:
                 raise KeyError(f"KV {self.name}: no stream {label!r} for request {rid}")
-            if len(self._groups) > 1:
-                # each group would rewind its own pages; no grouped cache serves MTP yet
-                raise NotImplementedError(f"KV {self.name}: correct_len on a cache with KV groups")
             # an admitted step's addressing was planned from the old length
             assert not stream.step_in_flight, (
                 f"KV {self.name}: correct_len on {rid}/{label} between admit and commit"
@@ -3634,15 +3642,16 @@ class KVManager(AttentionResource):
             if delta == 0:
                 return
             before = stream.stored_len
-            stream.stored_len = max(0, before + delta)
-            stream.generation += 1
+            for part in stream.groups:
+                part.stored_len = max(0, part.stored_len + delta)
+                part.generation += 1
             # The read-only plans no longer describe the stream. Its resident row does, but for the host's copy of its
             # length: a resident verify step advanced the row's length on the device by what it kept, and a
             # host-planned one left the row to be written whole (`ResidentPlanner._note_host_step`).
             self._touch_plan_cache(rid, row=False)
             if self._resident is not None:
                 self._resident.correct(rid, stream.stored_len - before)
-            if delta < 0:
+            if delta < 0 and len(self._groups) == 1:
                 self._drop_sealed_tail(rid, label, stream)
             if _DEBUG_ASSERTS:
                 self.assert_pages_conserved()
@@ -3759,7 +3768,8 @@ class KVManager(AttentionResource):
                         part.generation += 1
                         # What the window's layers can no longer read goes back to the pool, as
                         # below. No touch: this commit already dropped the read-only plans of
-                        # the rows it writes, and a pool with window groups has no resident rows.
+                        # the rows it writes, and a resident row's ring of the group needs no write
+                        # for a release (`kv.resident._WindowGroup`).
                         self._apply_retention(segment.request_id, stream, group.retention, g, touch=False)
                     if windows and segment.request_id in self._allotments:
                         self._settle_window_allotment(segment, stream)
@@ -3880,8 +3890,9 @@ class KVManager(AttentionResource):
         the allotment to the pages they hold. The allotment covers the prompt, and the pages a window
         released while the prompt filled stayed in it for the prompt's later steps; past the prompt a
         window's pages only cycle, so what it doesn't hold (or need for the layout's scratch) is room
-        again. A growth loop that runs before the last span ends the prompt early here, as it does for
-        the first group's allotment. Under the lock."""
+        again. A guaranteed request also keeps the pages its largest later step may open before that step's
+        commit releases the window's oldest (`StreamLayout.tail_pages`). A growth loop that runs before the
+        last span ends the prompt early here, as it does for the first group's allotment. Under the lock."""
         rid = segment.request_id
         layout = self._held_layout(rid, segment.label)
         if layout is None:
@@ -3897,7 +3908,10 @@ class KVManager(AttentionResource):
         for g, group in self._windows:
             part = stream.group(g)
             kept = max(len(part.page_indices), -(-(part.stored_len + layout.scratch) // group.page_size))
-            excess += max(0, layout.pages(caps, group.page_size, group.retention) - kept)
+            if rid in self._guaranteed and layout.growth:
+                # a verify step's scratch can open a page more from another place in a page than it would from here
+                kept = max(kept, layout.tail_pages(group.page_size, group.retention))
+            excess += max(0, layout.pages(caps, group.page_size, group.retention, self.config.max_chunk_tokens) - kept)
         allotment.pages = max(0, allotment.pages - excess)
         self._recount(rid)
 
@@ -4053,6 +4067,17 @@ class KVManager(AttentionResource):
                 return f"KV {self.name}: {rid}'s rebuild would write {tokens} tokens, but its label holds {held}"
         return None
 
+    def _rebuild_pages(self, rid: str) -> int:
+        """The most pages ``rid``'s rebuild holds at once, at most what a request may take. It writes the prompt and the
+        ids sampled since in one step, and a window lets none of them go before that commits."""
+        pages = 0
+        for label, layout in (self._overrides[rid].kv_layout or {}).items():
+            if layout.spans:
+                slots = max(self._streams[rid][label].stored_len, sum(span.length for span in layout.spans))
+                ungrown = dict.fromkeys((loop for loop, _ in layout.growth), 0)
+                pages += self.config.stream_pages(layout.rebuilt(slots), ungrown)
+        return min(pages, self.config.request_pages)
+
     def _laid_out_tokens(self, rid: str) -> int:
         # `check_drop` allows at most one laid-out label
         laid_out = [label for label, layout in (self._overrides[rid].kv_layout or {}).items() if layout.spans]
@@ -4078,6 +4103,7 @@ class KVManager(AttentionResource):
             returns = max(
                 0 if allotment is None else allotment.asks_again,
                 sum(self._one_more(stream.groups, history, stream.footprint) for stream in streams),
+                self._rebuild_pages(rid),
             )
             held = self._laid_out_tokens(rid)
             self.reset_request(rid, free=True)
@@ -5020,6 +5046,12 @@ class KVManager(AttentionResource):
     def _new_stream(self) -> CacheStream:
         new = self._arena.new_stream
         return CacheStream(page_indices=new(), later=tuple(GroupPages(new()) for _ in self._windows))
+
+    def _window_span(self, span: int, ahead: int) -> int:
+        """The tokens a row reserves in a window group for a step that writes ``span`` with ``ahead`` more left of its
+        chunked walk. Where the allotments count a window and a chunk (`PagedKVConfig.max_chunk_tokens`) that is the
+        step alone: the next chunk takes the pages the window releases, which stay in the allotment (`_release`)."""
+        return span if self.config.max_chunk_tokens else span + ahead
 
     def _covers(self, stream: CacheStream, span: int) -> bool:
         """Whether the stream's pages in every group past the first already hold ``span`` more
@@ -6340,7 +6372,8 @@ class KVManager(AttentionResource):
         """What the pool can hand over covers, one page a row at most: a refused
         admit would break the chain for pages a shorter run doesn't need. Past
         a row's reach (its pages, or ``max_seq_len``) there is no table row."""
-        if ctx.resident is None:
+        if ctx.resident is None or len(self._groups) > 1:
+            # a window group's ring holds one step past its window (`_window_rings`)
             return 1
         step_rows = {(s.request_id, s.label) for s in step.segments if s.span and ctx.is_real_row(s.request_id)}
         with self._lock:
@@ -6355,10 +6388,19 @@ class KVManager(AttentionResource):
         reach = min(self.config.max_seq_len, self.config.request_pages * page_size)
         return max(1, min(page_size, reach - longest))
 
+    def _window_rings(self, max_span: int) -> list[tuple[int, int]]:
+        """Each window group's (page size, ring columns) for its resident table (`kv.resident._WindowGroup`): the
+        most pages its stream holds once the step's span of entries are on it, which its retention bounds."""
+        return [
+            (group.page_size, group.retention.max_pages(group.page_size, step=max_span))
+            for group in self._groups[1:]
+        ]
+
     def resident_refusal(self) -> str | None:
-        if len(self._groups) > 1:
-            return "a pool with sliding-window layers holds its pages per group, which a block table row can't"
-        if self.kv_cache.layout != KVLayout.NHD:
+        if any(group.retention is None or group.retention.protected_prefix for group in self._groups[1:]):
+            # a window group's ring addresses a page by its position less the window's releases
+            return "a group past the first keeps a prefix or every entry, which only the first group's row holds"
+        if self.kv_cache.layout is KVLayout.MLA:
             return f"the {self.kv_cache.layout.value} layout has no resident write path"
         if self._needs_remote_transfer:
             return "a pool read across nodes takes pages a resident row doesn't track"
@@ -6373,7 +6415,9 @@ class KVManager(AttentionResource):
         from mstar.engine.resources.kv.resident import KVResidentTables
 
         page_size = self._groups[0].page_size
-        self._resident = KVResidentTables(planner, key, page_size, self.config.block_table_width(page_size))
+        self._resident = KVResidentTables(
+            planner, key, page_size, self.config.block_table_width(page_size), self._window_rings(planner.max_span),
+        )
 
     def resident_row(self, rid: int, slot: int, row: list[int], writes: "ResidentWrites") -> None:
         tables = self._resident
@@ -6385,7 +6429,8 @@ class KVManager(AttentionResource):
                 "which a block table row can't address"
             )
         tables.row(stream.stored_len, stream.page_indices, slot, row, writes,
-                   keep_len=rid in writes.held.get(tables.key, ()))
+                   keep_len=rid in writes.held.get(tables.key, ()),
+                   windows=[(part.released, part.page_indices) for part in stream.later])
 
     def resident_held(self) -> frozenset[int]:
         if not self._deferred:
@@ -6403,12 +6448,17 @@ class KVManager(AttentionResource):
         tables, streams = self._resident, self._streams
         stream = plan.writes.streams[tables.key]
         label, planner = stream.label, tables.planner
+
+        def window_pages(rid: int, g: int) -> tuple[int, list[int]]:
+            part = streams[rid][label].later[g]
+            return part.released, part.page_indices
+
         if not stream.reads:
             for rid in plan.moved:
                 tables.refresh_len(streams[rid][label].stored_len, planner.slot_of(rid), plan.writes)
         tables.stage_step(
             plan, lambda rid: streams[rid][label].stored_len, lambda rid: streams[rid][label].page_indices,
-            planner.rewrite,
+            planner.rewrite, window_pages,
         )
         if _DEBUG_ASSERTS:
             for rid, slot in zip(plan.rids, plan.slots.tolist(), strict=True):
@@ -6421,8 +6471,12 @@ class KVManager(AttentionResource):
         if stream.reads:
             tables.gather(step, None, None)
             return
-        state = self._static_plan_state(step.slot, (stream.label, 0), step.bucket.num_tokens)
-        tables.gather(step, state.token_to_page, state.token_to_cache)
+        state, *later = (
+            self._static_plan_state(step.slot, (stream.label, g), step.bucket.num_tokens)
+            for g in range(len(self._groups))
+        )
+        tables.gather(step, state.token_to_page, state.token_to_cache,
+                      [(s.token_to_page, s.token_to_cache) for s in later])
 
     def resident_commit(self, step: "CapturedResidentStep") -> None:
         self._resident.commit(step)
