@@ -321,6 +321,14 @@ class SpeculationBuilder:
             ctx.scheduler.label_for(spec_node, request_walks) if request_walks
             else (spec_target.graph_walk, {})
         )
+        if not request_walks and label != spec_target.graph_walk:
+            # Only another walk's rows survived. Use its outputs and drop
+            # the original target's loop context.
+            spec_target = SpeculationOutput(
+                node_name=spec_node,
+                graph_walk=label,
+                output_signals=tuple(self._walk_output_signals(spec_node, label, spec_target)),
+            )
         spec_batch = ScheduledBatch(
             node_name=spec_node,
             graph_walk=label,
@@ -335,9 +343,7 @@ class SpeculationBuilder:
                 walk: self._walk_output_signals(spec_node, walk, spec_target)
                 for walk in set(request_walks.values())
             },
-            # Reported by whichever step chose the target -- speculate_node on
-            # the leader, get_spec_target on a follower -- so the hot path does
-            # not cross back into the runtime once per forward pass.
+            # Reuse the signals from target selection unless the walk changed above.
             output_signals=spec_target.output_signals,
             tp_seq=tp_seq,
         )
