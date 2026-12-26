@@ -208,6 +208,10 @@ class UndecodableMediaError(ValueError):
     """A request file its decoder refused: the client's error, a 400."""
 
 
+# what Pillow raises for a damaged file, in its header or its pixels (its UnidentifiedImageError is an OSError)
+_PILLOW_REFUSALS = (OSError, SyntaxError, IndexError, AssertionError, struct.error)
+
+
 def _out_of_memory(exc: BaseException) -> bool:
     # torch's CPU allocator raises a plain RuntimeError; it and FFmpeg put
     # ENOMEM's text in the message
@@ -220,13 +224,13 @@ def decoding_upload(filepath: str, what: str, *, ffmpeg: bool = False):
     client's error, raised as :class:`UndecodableMediaError`.
 
     Decoders raise RuntimeError (torchvision, torchcodec, libsndfile) or
-    OSError (Pillow) for a file they can't read, but also for the server's own
+    ``_PILLOW_REFUSALS`` for a file they can't read, but also for the server's own
     faults, which are re-raised: a failed allocation, an upload our cleanup
     removed and, with ``ffmpeg``, a torchcodec that has no FFmpeg.
     """
     try:
         yield
-    except (RuntimeError, OSError) as exc:
+    except (RuntimeError, *_PILLOW_REFUSALS) as exc:
         if _out_of_memory(exc) or not os.path.exists(filepath) or (ffmpeg and ffmpeg_unavailable()):
             raise
         # the decoder's message can name the server path
@@ -429,7 +433,7 @@ def _check_image_header(filepath: str, formats: tuple[str, ...]) -> tuple[str, b
     and a static WebP's EXIF orientation (1, upright, for any other file)."""
     import warnings
 
-    from PIL import ExifTags, Image, UnidentifiedImageError
+    from PIL import ExifTags, Image
 
     limit = max_image_pixels()
     try:
@@ -448,9 +452,8 @@ def _check_image_header(filepath: str, formats: tuple[str, ...]) -> tuple[str, b
                         pass
     except Image.DecompressionBombError:
         raise ValueError(f"image is too large to decode; the limit is {limit} pixels") from None
-    except (UnidentifiedImageError, OSError, SyntaxError, IndexError, struct.error):
-        # Pillow counts a GIF's frames to tell whether it moves, and a damaged one raises the last two there.
-        # The decoder's message can name the server path; the client needs only this.
+    except _PILLOW_REFUSALS:
+        # the decoder's message can name the server path; the client needs only this
         raise ValueError("the image is not in a format this server can read") from None
     if width * height > limit:
         raise ValueError(f"image is {width}x{height} ({width * height} pixels); the limit is {limit} pixels")
