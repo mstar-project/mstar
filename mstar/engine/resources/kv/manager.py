@@ -1151,6 +1151,9 @@ class KVManager(AttentionResource):
                 else:
                     matched = [self._retain_cached(rid, stream, matched[0])]
                     held = len(matched[0]) * self.config.tokens_per_page
+                if self._world_size == 1:
+                    # above one rank the owner counts `link` reads can differ between ranks
+                    self._index.link(matched[0])
                 # If an image ends inside the next page, look up its cached partial page. Not with windows: the
                 # hit would end inside a page of each window group too.
                 bound = total if dropped is None else min(total, limit * self.config.tokens_per_page)
@@ -1706,10 +1709,10 @@ class KVManager(AttentionResource):
         while chain.cursor < filled:
             key = fingerprint(self._prefix_root, chain.keys[chain.cursor])
             page = stream.page_indices[chain.cursor]
-            # The index files a page under a parent only something else holds. Above one rank the owner counts can
-            # differ between ranks, so only a parent this stream holds is offered there.
+            # Under a parent this stream holds only a copy of, `page` would keep that parent from being evicted
+            # until this stream ends.
             held = chain.cursor > 0 and stream.page_indices[chain.cursor - 1] == parent
-            inserted = self._index.insert(key, page, parent if self._world_size == 1 or held else None)
+            inserted = self._index.insert(key, page, parent if held else None)
             if not inserted:
                 # another request filled this page first and its copy is the
                 # one the index names; ours stays private to this stream
