@@ -45,16 +45,17 @@ pub fn flatten_messages(
         for part in content {
             let obj = match part.as_object() {
                 Some(o) => o,
-                None => continue,
+                None => return Err("a content part must be an object".to_string()),
             };
             let ptype = obj.get("type").and_then(Value::as_str).unwrap_or("");
             match ptype {
-                "text" => {
-                    if let Some(val) = obj.get("text") {
+                // an assistant's refusal, sent back as OpenAI returned it, is read as its text
+                "text" | "refusal" if ptype == "text" || role == "assistant" => {
+                    if let Some(val) = obj.get(ptype) {
                         if !val.is_null() {
                             let t = val
                                 .as_str()
-                                .ok_or_else(|| "a text part needs a string".to_string())?;
+                                .ok_or_else(|| format!("a {ptype} part needs a string"))?;
                             if !t.is_empty() {
                                 add_text(&mut parts, t, role);
                             }
@@ -79,7 +80,13 @@ pub fn flatten_messages(
                     let (m, p) = media::save_base64(data, fmt, "audio", upload_dir)?;
                     add_file(&mut parts, &mut saved.paths, m, p);
                 }
-                _ => {}
+                // dropped, the model would answer as if nothing was sent
+                _ => {
+                    return Err(
+                        "a content part's type must be text, image_url, video_url, audio_url or input_audio"
+                            .to_string(),
+                    )
+                }
             }
         }
     }

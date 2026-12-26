@@ -172,13 +172,14 @@ def flatten_messages(
                 continue
             for part in content:
                 if not isinstance(part, dict):
-                    continue
+                    raise ValueError("a content part must be an object")
                 ptype = part.get("type")
-                if ptype == "text":
-                    if part.get("text") is not None and not isinstance(part["text"], str):
-                        raise ValueError("a text part needs a string")
-                    if part.get("text"):
-                        add_text(part["text"], role)
+                # an assistant's refusal, sent back as OpenAI returned it, is read as its text
+                if ptype == "text" or (ptype == "refusal" and role == "assistant"):
+                    if part.get(ptype) is not None and not isinstance(part[ptype], str):
+                        raise ValueError(f"a {ptype} part needs a string")
+                    if part.get(ptype):
+                        add_text(part[ptype], role)
                 elif ptype in ("image_url", "video_url", "audio_url"):  # video and audio are extensions
                     url = _media_string(part, ptype, "url", "a URL string")
                     mod, path = media_io.resolve_media_ref(url, upload_dir, allow_remote=allow_remote)
@@ -191,6 +192,10 @@ def flatten_messages(
                         raise ValueError("input_audio's format must be a string")
                     mod, path = media_io.save_base64(data, "wav" if fmt is None else fmt, "audio", upload_dir)
                     add_file(mod, path)
+                else:  # dropped, the model would answer as if nothing was sent
+                    raise ValueError(
+                        "a content part's type must be text, image_url, video_url, audio_url or input_audio"
+                    )
     except BaseException:
         # A refused chat is never submitted, so no deferred cleanup covers
         # the attachments saved before the refusal.

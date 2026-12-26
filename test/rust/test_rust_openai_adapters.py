@@ -337,6 +337,7 @@ MALFORMED_PARTS = [
     *({"type": kind, kind: media} for kind, field in MEDIA_FIELDS.items() for media in (
         None, {}, [], 0, "", "https://example.com/a", {field: None}, {field: 123}, {field: ""})),
     {"type": "input_audio", "input_audio": {"data": "aGk=", "format": 5}},
+    "hi", None, {}, {"type": None}, {"type": "file", "file": {"file_id": "f"}}, {"type": "refusal", "refusal": "No."},
 ]
 
 

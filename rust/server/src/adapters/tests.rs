@@ -75,6 +75,39 @@ fn a_role_a_chat_cannot_render_is_refused() {
 }
 
 #[test]
+fn a_part_of_an_unknown_type_is_refused() {
+    for (part, err) in [
+        (r#""hi""#, "a content part must be an object"),
+        ("null", "a content part must be an object"),
+        ("{}", "a content part's type must be text, image_url, video_url, audio_url or input_audio"),
+        (
+            r#"{"type":"file","file":{"file_id":"f"}}"#,
+            "a content part's type must be text, image_url, video_url, audio_url or input_audio",
+        ),
+        // an assistant's only
+        (
+            r#"{"type":"refusal","refusal":"No."}"#,
+            "a content part's type must be text, image_url, video_url, audio_url or input_audio",
+        ),
+    ] {
+        let body =
+            format!(r#"[{{"role":"user","content":[{{"type":"text","text":"hi"}},{part}]}}]"#);
+        assert_eq!(flatten(&body, Path::new("/unused")).unwrap_err(), err, "{body}");
+    }
+}
+
+#[test]
+fn an_assistant_refusal_is_read_as_its_text() {
+    let (text, _, _, parts) = flatten(
+        r#"[{"role":"assistant","content":[{"type":"refusal","refusal":"No."}]}]"#,
+        Path::new("/unused"),
+    )
+    .unwrap();
+    assert_eq!(text.as_deref(), Some("No."));
+    assert_eq!(described(&parts), [("text", "assistant", Some("No."), 0)]);
+}
+
+#[test]
 fn malformed_text_and_media_url_parts_are_refused() {
     for body in [
         r#"[{"role":"user","content":[{"type":"text","text":123}]}]"#,
