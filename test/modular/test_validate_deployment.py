@@ -9,6 +9,7 @@ against the Rust graph runtime's own compiler.
 """
 import dataclasses
 import re
+from copy import deepcopy
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 
@@ -35,6 +36,7 @@ from mstar.engine.resources.attn.ragged.config import (
     RaggedAttentionSpec,
     RaggedCrossAttentionSpec,
 )
+from mstar.engine.resources.kv.bounded.config import BoundedKVConfig, BoundedKVSpec, SinkWindow
 from mstar.engine.resources.kv.config import KVLayout, KVSpec, PagedKVConfig, RingKVConfig, RingKVLayerConfig
 from mstar.engine.resources.linear_attn.config import (
     LinearAttnBackend,
@@ -42,7 +44,12 @@ from mstar.engine.resources.linear_attn.config import (
     LinearAttnSpec,
     LinearAttnVariant,
 )
-from mstar.engine.resources.recurrent.config import DeltaNetGeometry, RecurrentStateConfig, RecurrentStateSpec
+from mstar.engine.resources.recurrent.config import (
+    DeltaNetGeometry,
+    RecurrentBlockConfig,
+    RecurrentStateConfig,
+    RecurrentStateSpec,
+)
 from mstar.engine.resources.sequence_shard import SeqShardSpec, sequence_parallel_refusals
 from mstar.engine.resources.spec import NodeResourceSpec, apply_yaml_overrides, resolve_spec_dependencies
 from mstar.graph.base import GraphEdge, GraphNode, Sequential
@@ -791,10 +798,46 @@ def test_worker_graph_and_sharding_group_tp_mismatch_is_refused():
 _TP2 = {"ranks": [0, 1], "tp_size": 2}
 
 
-def _kv(key, nodes):
+def _kv(key, nodes, qo_heads=None, kv_heads=2):
     return KVSpec(resource_key=key, nodes=set(nodes), config=PagedKVConfig(
-        num_layers=1, num_kv_heads=2, head_dim=8, max_seq_len=64,
+        num_layers=1, num_qo_heads=qo_heads, num_kv_heads=kv_heads, head_dim=8, max_seq_len=64,
     ))
+
+
+def _recurrent(heads):
+    block = RecurrentBlockConfig(shape=(heads, 4), dtype=None, shard_dims=(0,))
+    return RecurrentStateSpec("state", {"llm"}, RecurrentStateConfig(num_layers=1, blocks={"state": block}))
+
+
+def _bounded():
+    return BoundedKVSpec("bounded", {"llm"}, BoundedKVConfig(
+        num_layers=1, num_heads=4, head_dim=8, rows_per_request=1, max_source_len=0, retention=SinkWindow(0, 4),
+    ))
+
+
+@pytest.mark.parametrize("spec,tp,refusal", [
+    (_kv("kv", ["llm"], 8, 1), 3, "1 KV and 8 query heads don't split 3 ways"),
+    (_kv("kv", ["llm"], 6, 3), 3, None),
+    (_kv("kv", ["llm"], 12, 6), 4, "6 KV and 12 query heads don't split 4 ways"),
+    (_kv("kv", ["llm"], 12, 3), 4, "3 KV and 12 query heads don't split 4 ways"),
+    (_kv("kv", ["llm"], 8, 2), 4, None),
+    (RaggedAttentionSpec("ragged", {"llm"}, RaggedAttentionConfig(6, 2, 8)), 3, "2 KV and 6 query heads don't split"),
+    (RaggedAttentionSpec("ragged", {"llm"}, RaggedAttentionConfig(6, 3, 8)), 3, None),
+    (_recurrent(8), 3, "recurrent state shape .* cannot be split over 3 head shards on axis 0"),
+    (_recurrent(6), 3, None),
+    (_bounded(), 2, "bounded KV does not shard heads"),
+    (_bounded(), 1, None),
+])
+def test_head_geometry_is_checked_before_workers_start(tmp_path, spec, tp, refusal):
+    original = deepcopy(spec.config)
+    labels = {"kv": {"main": KVLabel()}} if isinstance(spec, KVSpec) else None
+    model = _Model(specs=[spec], kv_labels=labels, tp_enabled_nodes=["llm"])
+    cfg = _cfg(tmp_path, [{"node_names": ["llm"], "ranks": list(range(tp)), "tp_size": tp}])
+    if refusal is None:
+        assert _validate(model, cfg).worker_graphs
+    else:
+        _refused(model, cfg, f"Resource {spec.resource_key}: {refusal}")
+    assert spec.config == original
 
 
 @pytest.mark.parametrize("groups", [
