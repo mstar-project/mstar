@@ -1974,6 +1974,11 @@ class Engine:
             self._runner.after_output_copy(batch.committed)
         self.host_allowance.refill()
 
+    def start_host_copy(self) -> torch.Event | None:
+        copy = self._runner.start_host_copy()
+        self.host_allowance.refill()
+        return copy
+
     def step_finished(
         self, batch: ExecutingBatch, outputs: dict[str, NameToTensorList],
         host_rows: HostRows | None = None, skip_rids: Collection[int] = (),

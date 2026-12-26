@@ -42,7 +42,7 @@ from mstar.engine.resources.kv.config import (
 )
 from mstar.engine.resources.kv.cpu_page_pool import CPUPagePool, PageCopies
 from mstar.engine.resources.kv.format import KV_FORMATS, PlainKV
-from mstar.engine.resources.kv.host_writes import HostWrites
+from mstar.engine.resources.kv.host_writes import HostWrite, HostWrites
 from mstar.engine.resources.kv.keys import PageItem, fingerprint, page_items, page_key, page_names
 from mstar.engine.resources.kv.plan import (
     SINK_PAGE,
@@ -1747,14 +1747,32 @@ class KVManager(AttentionResource):
 
     def after_output_copy(self, step: KVStep) -> None:
         """Copy up to a step's share of the queued pages to the host. The worker has seen ``step`` finish on the
-        device, so every page queued by its commit or an earlier one is final. Nothing waits on the copy."""
+        device, so every page queued by its commit or an earlier one is final."""
         writes = self._host_writes
-        if writes is None or not writes.queued:
+        if writes is None:
             return
+        writes.done = step.commits
+        self._write_to_host(writes)
+
+    def start_host_copy(self) -> torch.Event | None:
+        writes = self._host_writes
+        if writes is None or not (writes.queued or writes.landing) or self._cpu_pool.moving:
+            return None
         with self._lock:
-            write = writes.take(step.commits)
+            writes.land()
+            if writes.landing:
+                return writes.last_event
+        write = self._write_to_host(writes)
+        return None if write is None else write.event
+
+    def _write_to_host(self, writes: HostWrites) -> HostWrite | None:
+        if not writes.queued:
+            return None
+        with self._lock:
+            write = writes.take()
         if write is not None:
             writes.launch(write, self.kv_cache.tensor, self._lock)
+        return write
 
     def _cache_image_end(self, stream: CacheStream, chain: PrefixChain, end: int, key: bytes) -> None:
         """Cache the page up to the image's end. When the text after the image changes,
@@ -2528,8 +2546,7 @@ class KVManager(AttentionResource):
             self._add_host_copy(copy)
             stream.host_copy = copy
             self._recount(rid)
-        self._cpu_pool.copy_in(self.kv_cache.tensor, PageCopies(gpu=fresh, cpu=host))
-        copy.event = self._cpu_pool.record()
+        copy.event = self._cpu_pool.fetch(self.kv_cache.tensor, PageCopies(gpu=fresh, cpu=host))
         return label
 
     def _note_looked_up(self, rid: str) -> None:

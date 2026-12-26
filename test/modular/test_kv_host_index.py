@@ -37,6 +37,8 @@ class _Event:
 
 
 class _HostPool(CPUPagePool):
+    moving = False
+
     def __init__(self, max_cpu_pages: int):
         self.arena = new_page_arena(max_cpu_pages)
         self.index = PrefixIndex(self.arena)
@@ -57,6 +59,10 @@ class _HostPool(CPUPagePool):
 
     def copy_in(self, gpu_kv_cache, copies):
         self.copied_in.extend(copies.gpu)
+
+    def fetch(self, gpu_kv_cache, copies):
+        self.copy_in(gpu_kv_cache, copies)
+        return self.record()
 
     def write(self, gpu_kv_cache, copies):
         self.written_out.extend(copies.gpu)
