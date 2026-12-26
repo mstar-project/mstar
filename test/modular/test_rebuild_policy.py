@@ -28,10 +28,14 @@ from mstar.engine.resources.step import Segment
 from mstar.graph.base import GraphEdge, GraphNode, Loop
 from mstar.model.bagel.bagel_model import BagelModel
 from mstar.model.multimodal import vision_encoder
+from mstar.model.multimodal_decoder import MediaIntake
+from mstar.model.muse.glimmer_model import MuseGlimmerModel
 from mstar.model.orpheus.orpheus_model import OrpheusModel
 from mstar.model.qwen3_5.qwen3_5_model import Qwen3_5DenseModel
+from mstar.model.qwen3_asr.qwen3_asr_model import Qwen3ASRModel, audio_encoder
 from mstar.model.qwen3_omni.qwen3_omni_model import Qwen3OmniModel
 from mstar.model.rebuild import RebuildPolicy
+from mstar.model.ripple.ripple_model import RippleModel
 from mstar.model.submodule_base import HostRows, chunk_loop_name
 from mstar.worker.host_copies import _LazyHostOutputs
 from mstar.worker.host_pool import HostPool, HostSlice
@@ -173,6 +177,24 @@ def test_a_policy_passes_its_check_on_a_walk_that_chunks(model_class, attrs):
             "no walk runs a chunk Loop"
         )
         policy.check(node, graphs)
+
+
+@pytest.mark.parametrize("model_class, media, copied", [
+    (MuseGlimmerModel, (MediaIntake("image", vision_encoder(), 0, None),), {"prefill_vision": {"vision_embeds"}}),
+    (RippleModel, (), {}),
+    (Qwen3ASRModel, (MediaIntake("audio", audio_encoder(), 0, None),), {"prefill": {"audio_embeds"}}),
+], ids=["glimmer", "ripple", "qwen3_asr"])
+def test_a_sliding_window_or_captured_prefill_model_is_rebuilt_from_its_prompt_walks(model_class, media, copied):
+    """Glimmer and Ripple read most layers' KV through a window, and Qwen3-ASR's prefill is captured. Each rebuilds
+    its LLM by the scaffold's policy, copying what a media walk reads besides the ids."""
+    model = model_class.__new__(model_class)
+    vars(model).update(config=SimpleNamespace(max_position_embeddings=4096, hidden_size=64), media=media,
+                       verify_draft_tokens=0)
+    policies = model.rebuild_policies()
+
+    assert "LLM" in policies, "the LLM is never dropped"
+    reads = policies["LLM"].check("LLM", model.get_graph_walk_graphs())
+    assert {walk: set(names) for walk, names in reads.items() if names} == copied, "a rebuild row would miss a copy"
 
 
 def test_higgs_is_rebuilt_from_its_audio_step_with_the_encoders_output_copied():

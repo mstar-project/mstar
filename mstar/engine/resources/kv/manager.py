@@ -5085,12 +5085,23 @@ class KVManager(AttentionResource):
         """The pages ``rid`` would hold once the loops this worker runs reach their caps."""
         if rid not in self._footprints:
             overrides = self._overrides[rid]
-            caps = {loop: cap if loop in self.local_loops else 0 for loop, cap in (overrides.loop_caps or {}).items()}
-            self._footprints[rid] = overrides.pages(self._nodes, caps, self.config)
+            self._footprints[rid] = overrides.pages(self._nodes, self._caps(overrides), self.config)
         return self._footprints[rid]
 
     def bind_oldest_return(self, is_oldest_return: Callable[[str], bool]) -> None:
         self._oldest_return = is_oldest_return
+
+    def _caps(self, overrides: KVReqConfig) -> dict[str, int]:
+        """Each of the request's loops at its cap where this worker runs it, else at 0."""
+        return {loop: cap if loop in self.local_loops else 0 for loop, cap in (overrides.loop_caps or {}).items()}
+
+    def rebuild_fits(self, overrides: KVReqConfig) -> bool:
+        """Whether this pool can hold the rebuild of a request opened with ``overrides`` and dropped at its caps. A
+        rebuild takes the pages of the whole history at once, a window's too, so it can need more than the request's
+        footprint."""
+        if len(self.config.groups) == 1:
+            return True
+        return overrides.rebuilt_pages(self._nodes, self._caps(overrides), self.config) <= self.config.request_pages
 
     def reserve(
         self, rid: str, node_name: str, graph_walk: str, published: PublishedKVInfo | None,
