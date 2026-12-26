@@ -22,12 +22,21 @@ from mstar.engine.resources import StepContext
 from mstar.engine.resources.attn.base import AttentionManager
 from mstar.engine.resources.attn.config import AttentionConfig, AttentionSpec, AttentionStep
 from mstar.engine.resources.attn.rel_bias import TritonBlockWrapper
+from mstar.engine.resources.attn.workspace import Workspace
 from mstar.engine.resources.base import EngineResourceInfo
 from mstar.engine.resources.kv.config import KVLayout, KVSpec, PagedKVConfig
 from mstar.engine.resources.kv.plan import SINK_PAGE, KVPlanOutput, KVPlanOutputs, SequenceView, build_paged_indptrs
 from mstar.engine.resources.spec import resolve_spec_dependencies
 from mstar.engine.resources.step import BucketKey, SlotLease
 from mstar.platforms import CpuPlatform
+
+
+@pytest.fixture(autouse=True)
+def _empty_workspace(monkeypatch):
+    """These tests build managers for a GPU this box may not have, and none of them plans on the workspace there."""
+    if not torch.cuda.is_available():
+        empty = Workspace(torch.empty(0, dtype=torch.uint8), "test")
+        monkeypatch.setattr(Workspace, "for_device", lambda *args, **kwargs: empty)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="vLLM's Triton kernel")
