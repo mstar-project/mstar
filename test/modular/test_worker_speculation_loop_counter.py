@@ -122,3 +122,28 @@ def test_a_transition_into_the_loop_starts_at_its_first_iteration():
 
     assert spec.node_batch.per_request_info_wrapped[1].dynamic_loop_iter_counts == {LOOP: 0}
     assert spec.is_new_iter is False
+
+
+def test_a_step_left_with_only_another_walks_rows_is_that_walks_step():
+    ctx = _context({1: _info(1, 0), 2: _info(2, 0)})
+    ctx.graph_runtime.get_output_signals = lambda node, walk: {("LLM", "prefill_text"): ["new_token"]}[node, walk]
+    target = SpeculationOutput(
+        node_name="LLM", graph_walk="decode", is_new_loop_iter=True,
+        loop_name="decode", output_signals=("text_inputs",),
+    )
+
+    spec = SpeculationBuilder(ctx).assemble(
+        SimpleNamespace(node_name="LLM", graph_walk="decode", partition=PARTITION),
+        target,
+        request_to_worker_graph={1: 0, 2: 0},
+        per_request_inputs={1: {}, 2: {}},
+        consumed_streaming_edges={},
+        continuing=[],
+        fresh_final_edges={},
+        is_same_node=True,
+        request_walks={1: "prefill_text", 2: "prefill_text"},
+    )
+
+    assert spec.scheduled_batch.graph_walk == "prefill_text"
+    assert tuple(spec.scheduled_batch.output_signals) == ("new_token",)
+    assert (spec.is_new_iter, spec.loop_name) == (False, None)
