@@ -1099,6 +1099,11 @@ class KVManager(AttentionResource):
         self._index = None
         self._states.clear()
 
+    @property
+    def hit_unit(self) -> int:
+        """Where a cache hit can end: a boundary of every group's pages, each window's included."""
+        return self._hit_unit
+
     def page_counts(self) -> KVPageCounts:
         """The pool's pages right now, without the manager lock: each count is
         read whole, though the three may straddle an allocation. In pages of every
