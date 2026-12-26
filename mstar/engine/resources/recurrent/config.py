@@ -309,6 +309,10 @@ class RecurrentStateConfig:
     # prompt reached at a page boundary of `kv_cache`, under that page's key.
     prefix_slots: int = 0
     kv_cache: str | None = None
+    # The other paged pools on its nodes, a drafter's beside `kv_cache`. A hit skips its tokens in each of them too,
+    # so the length they agree on ends a page of each only every least common multiple of their pages and
+    # `kv_cache`'s: snapshots sit there, still keyed by `kv_cache`'s pages.
+    kv_peers: tuple[str, ...] = ()
     # The model's own kernels fill the snapshot slots, as they write the blocks themselves (`ShortConv`): each step's
     # addressing stages its snapshot targets on the device (`RecurrentAddressing.snapshot_rows`), and no resource over
     # the pool writes them.
@@ -328,6 +332,9 @@ class RecurrentStateConfig:
             raise ValueError("a recurrent state pool must declare a block")
         if not self.labels:
             raise ValueError("a recurrent state pool must declare a label")
+        if self.kv_peers and (self.kv_cache is None or self.kv_cache in self.kv_peers):
+            raise ValueError(f"kv_peers={self.kv_peers} are the paged pools beside kv_cache={self.kv_cache!r}, "
+                             "which must name another")
         for name, block in self.blocks.items():
             # Only a per-layer block of a pool with no layers is never read, so only it may hold an axis of 0.
             smallest = 1 if self.num_layers or not block.per_layer else 0
@@ -380,7 +387,7 @@ class RecurrentStateSpec(NodeResourceSpec):
         return RecurrentStatePool
 
     def depends_on(self) -> set[str]:
-        return {self.config.kv_cache} if self.config.kv_cache else set()
+        return {self.config.kv_cache, *self.config.kv_peers} if self.config.kv_cache else set()
 
     def kv_formats(self, key: str, pool: "PagedKVConfig") -> None:
         # its snapshots are keyed by the pool's pages, whose values it never reads
