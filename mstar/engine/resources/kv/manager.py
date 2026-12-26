@@ -4673,21 +4673,6 @@ class KVManager(AttentionResource):
         """What `reclaimable` counts, the most reclaimable first."""
         return float(self.reclaimable(rid))
 
-    def _own_transfer_info(
-        self,
-        request_id: str,
-        label: str,
-        stream: CacheStream,
-    ):
-        """This cache's transfer descriptor, as `publish` stamps it."""
-        return self._transfer.get_kv_transfer_info(
-            request_id=request_id,
-            label=label,
-            page_indices=stream.page_indices,
-            seq_len=stream.stored_len,
-            reset_generation=stream.reset_generation,
-        )
-
     def publish(
         self,
         request_id: str,
@@ -4696,36 +4681,10 @@ class KVManager(AttentionResource):
         *,
         final: bool = False,
     ):
+        # remove_request can race this on another thread, so the snapshot and what is built from it share one hold
         with self._lock:
-            # remove_request can race finalize on another thread. Resolve the
-            # request and build its descriptor in this one critical section.
-            streams = self._streams.get(request_id)
-            overrides = self._overrides.get(request_id)
-            if streams is None or overrides is None:
-                return None
-            labels = overrides.get_publish_labels(
-                node_name, graph_walk, list(streams), final=final,
-            )
-            if not labels:
-                return None
-            seq_info = {
-                label: KVSequenceInfo(
-                    seq_len=stream.stored_len,
-                    latest_kv_transfer_info=self._own_transfer_info(
-                        request_id=request_id,
-                        label=label,
-                        stream=stream,
-                    ),
-                    page_indices=list(stream.page_indices),
-                    reset_generation=stream.reset_generation,
-                ) for label in labels
-                if (stream := streams.get(label)) is not None
-            }
-            if not seq_info:
-                return None
-        return PublishedKVInfo.build_for_rank(
-            rank=self._rank, world_size=self._world_size, seq_info=seq_info,
-        )
+            [snapshot] = self._publish_snapshots([request_id], node_name, graph_walk, final=final)
+            return self.publish_from_snapshot(request_id, snapshot, node_name, graph_walk)
 
     def publish_for_step(
         self,
@@ -4743,8 +4702,23 @@ class KVManager(AttentionResource):
         node_name: str | None,
         graph_walk: str | None,
     ) -> list:
-        """``publish_snapshot_for_step`` for a batch: one lock acquisition and
-        a plain loop, which is what the gpu thread can afford per row."""
+        return self._publish_snapshots(request_ids, node_name, graph_walk, final=False)
+
+    def publish_snapshot_for_step(
+        self,
+        request_id: str,
+        node_name: str | None,
+        graph_walk: str | None,
+    ):
+        return self._publish_snapshots([request_id], node_name, graph_walk, final=False)[0]
+
+    def _publish_snapshots(
+        self, request_ids: list[str], node_name: str | None, graph_walk: str | None, *, final: bool,
+    ) -> list:
+        """For each request, the length, page count and generation of each label it would publish now, or None. The
+        page lists are copied only when a publication is finished, which in a steady decode loop is never.
+
+        One lock and a plain loop, since this runs for every request on every step."""
         out = []
         append = out.append
         streams_of = self._streams.get
@@ -4757,7 +4731,7 @@ class KVManager(AttentionResource):
                     append(None)
                     continue
                 labels = overrides.get_publish_labels(
-                    node_name, graph_walk, list(streams), final=False,
+                    node_name, graph_walk, list(streams), final=final,
                 )
                 if not labels:
                     append(None)
@@ -4772,35 +4746,6 @@ class KVManager(AttentionResource):
                         ))
                 append(tuple(snap) if snap else None)
         return out
-
-    def publish_snapshot_for_step(
-        self,
-        request_id: str,
-        node_name: str | None,
-        graph_walk: str | None,
-    ):
-        """Per label the length, page count and generation ``publish`` would
-        export now. The page list itself is copied only when the publication
-        is finished, which in a steady decode loop is never: this ran for every
-        request on every step and was a quarter of the gpu thread's host time.
-        """
-        with self._lock:
-            streams = self._streams.get(request_id)
-            overrides = self._overrides.get(request_id)
-            if streams is None or overrides is None:
-                return None
-            labels = overrides.get_publish_labels(
-                node_name, graph_walk, list(streams), final=False,
-            )
-            if not labels:
-                return None
-            snap = tuple(
-                (label, stream.stored_len, len(stream.page_indices),
-                 stream.reset_generation)
-                for label in labels
-                if (stream := streams.get(label)) is not None
-            )
-        return snap or None
 
     def publish_from_snapshot(
         self,
