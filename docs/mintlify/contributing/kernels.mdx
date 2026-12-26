@@ -108,5 +108,5 @@ Served shapes come from `benchmark/kernels/trace/`: `proftrigger` opens a profil
 
 1. Declare and `register()` the `KernelOp` (or add a factory/arch override to an existing one) and list its module in `_OP_MODULES` in `mstar/kernels/registry.py`.
 2. Have the resource calling it check `unavailable_reason()` at build time and refuse configurations it cannot serve.
-3. Run the CPU tests (`test/modular/test_kernel_registry.py`, `test/modular/test_kernel_ops.py`, `test/modular/test_kernel_numerics.py`, `test/modular/test_jit_extension.py`, `benchmark/kernels/test_kernel_harness.py`) and, on each GPU platform touched, `test/modular/test_kernel_ops_parity.py`.
+3. Run the CPU tests (`test/modular/test_kernel_registry.py`, `test/modular/test_kernel_ops.py`, `test/modular/test_kernel_numerics.py`, `test/modular/test_jit*.py`, `benchmark/kernels/test_kernel_harness.py`) and, on each GPU platform touched, `test/modular/test_kernel_ops_parity.py`.
 4. Measure candidates with the harness on target hardware; promote a table entry only after a model-level A/B on an exclusive node.

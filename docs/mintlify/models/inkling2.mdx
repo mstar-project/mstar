@@ -12,7 +12,7 @@ import { ModelGraphFigure } from "/snippets/fig-model-graph.jsx";
 
 Inkling 2 Mini is a looped mixture-of-experts model with 26.4B parameters, 3.4B of them active per token. It stores 24 layers and runs the middle 12 three times for each token. Its attention uses a learned bias over the distance between tokens in place of rotary position embeddings. M* serves it as text in and text out. The checkpoint also takes images, and M* does not serve its vision tower yet.
 
-The checkpoint stores its experts in NVFP4 and MXFP8. M* expands them to BF16 while loading, so the model takes about 53 GB of GPU memory.
+The checkpoint stores its experts in NVFP4 and MXFP8, and M* keeps them that way, so the weights take less GPU memory than the 20 GB checkpoint. On Blackwell GPUs (B200, B300) the experts compute as the checkpoint requires: their activations are quantized to NVFP4 and MXFP8 too, and the products run on FP4 and FP8 tensor cores. Hopper GPUs (H100, H200) have no FP4 tensor cores, so there the experts take BF16 activations, as vLLM computes them on Hopper.
 
 <ModelGraphFigure
   nodes={[
@@ -23,7 +23,7 @@ The checkpoint stores its experts in NVFP4 and MXFP8. M* expands them to BF16 wh
 
 ## Deploy {#serve}
 
-The default config runs on one 80 GB GPU.
+Use one Blackwell or Hopper GPU. On Hopper install the [humming extra](/installation#humming-cuda12).
 
 <a id="run-inkling2-mini"></a>
 <a id="configs"></a>
