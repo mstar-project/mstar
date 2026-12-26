@@ -40,6 +40,7 @@ from mstar.engine.resources.recurrent.config import (
     RecurrentStep,
 )
 from mstar.engine.resources.recurrent.pool import RecurrentAddressing, RecurrentStatePool, SnapshotTarget
+from mstar.engine.resources.resident_hooks import ANY_REPEATS
 from mstar.engine.resources.runner import StepRunner
 from mstar.engine.resources.spec import CombinedSplit, NodeResourceSpec
 from mstar.engine.resources.step import Segment, StepContext
@@ -484,6 +485,16 @@ _SHAPES = {
         [_kv_spec("kv", {"LLM"}), _kv_spec("kv2", {"LLM"}), *_pool_specs({"LLM"}, kv_cache="kv2")],
         {"kv", "kv2"}, {"LLM": 1}, {"kv", "kv2", "state"},
     ),
+    # a drafter's pool beside the target's keeps no cache, so a hit would skip tokens it never saw: none opens
+    "a_kv_pool_shut_beside_an_open_one": (
+        [_kv_spec("kv", {"LLM"}), _kv_spec("draft", {"LLM"}, prefix_cache=False), *_pool_specs({"LLM"})],
+        {"kv", "draft"}, {"LLM": 1}, set(),
+    ),
+    # the same with no recurrent pool to name the drafter as its peer: the shut pool alone shuts the node
+    "a_kv_pool_shut_beside_an_open_one_and_no_pool": (
+        [_kv_spec("kv", {"LLM"}), _kv_spec("draft", {"LLM"}, prefix_cache=False)],
+        {"kv", "draft"}, {"LLM": 1}, set(),
+    ),
     # the pool's cache is on a node another engine holds, so nothing here keys its snapshots
     "cross_engine_pool": (
         [_kv_spec("kv", {"Y"}), _kv_spec("kv2", {"X"}), *_pool_specs({"X"})], {"kv2"}, {"X": 1}, set(),
@@ -571,22 +582,25 @@ def test_a_value_each_prompt_rewrites_keeps_no_cache_shut(prefill_rewrites):
         assert len(problems) == 1 and "'seed' cannot serve a request" in problems[0], problems
 
 
-def test_a_short_conv_value_keeps_its_own_snapshots_keyed_by_the_array_on_its_node():
+def test_a_short_conv_value_keeps_its_own_snapshots_keyed_by_the_array_over_its_layers():
     """A `ShortConv`'s caller writes the Value's blocks, so its kernels write the snapshots too (Inkling 2's SCONV):
-    the pool keys them by the paged array on its node, its cache opens, and the keyed node loads with no resource over
-    the pool."""
+    the pool keys them by the paged array over its own layers, not a drafter's beside it, whose pages it still places
+    its snapshots on, its cache opens, and the keyed node loads with no resource over the pool."""
     from mstar.engine.state import Array, Attend, Causal, Entry, KVEntry, Read, ShortConv, TensorType, Value
     from mstar.engine.state.adapters import build_specs
 
-    kv = Array("kv", nodes={"LLM"}, layers=frozenset({0, 1}), entry=KVEntry(heads=1, head_dim=8), max_len=64,
-               reads={"attn": Read(mask=Causal(), op=Attend(q_heads=1))})
+    def paged(name: str, layers: set[int]) -> Array:
+        return Array(name, nodes={"LLM"}, layers=frozenset(layers), entry=KVEntry(heads=1, head_dim=8), max_len=64,
+                     reads={f"{name}_attn": Read(mask=Causal(), op=Attend(q_heads=1))})
+
     conv = Value("conv", nodes={"LLM"}, layers=frozenset({0, 1}),
                  updates={"short": ShortConv(kernel=4, writes_snapshots=True)},
                  entry=Entry({"conv": TensorType((1, 4, 8), dtype=torch.bfloat16)}))
-    specs = {spec.resource_key: spec for spec in build_specs([kv, conv])}
+    specs = {spec.resource_key: spec for spec in build_specs([paged("kv", {0, 1}), paged("draft", {0}), conv])}
     assert specs["conv"].config.kv_cache == "kv" and specs["conv"].writes_prefix_snapshots
+    assert specs["conv"].config.kv_peers == ("draft",)
     specs["conv"].config.prefix_slots = 2
-    assert {"kv", "conv"} <= opening_prefix_caches(specs.values(), {"LLM": 1}, checkpoint_named=True)
+    assert {"kv", "draft", "conv"} <= opening_prefix_caches(specs.values(), {"LLM": 1}, checkpoint_named=True)
     assert not list(_unskippable_resources(list(specs.values()), _Keyed()))
 
 
@@ -823,16 +837,43 @@ def test_a_chunk_of_one_page_keeps_its_end_so_a_budget_of_a_page_still_keeps_sna
     )
 
 
-def test_snapshots_sit_where_a_hit_on_every_group_of_the_kv_pool_ends():
-    """A KV pool that keeps windows in 64-token pages beside its 184-token ones serves a hit only where both end,
-    every 1,472 tokens (`KVManager.hit_unit`). Snapshots on the 184-token pages kept a 1,800-token prompt at 1,656,
-    and its first resend, which the pool could serve to 1,472, restored nothing."""
+@pytest.mark.parametrize("caller", [False, True], ids=["backend", "caller"])
+def test_snapshots_sit_where_every_kv_pool_on_the_node_ends_a_page(caller):
+    """Inkling 2's shipped pages: 320 tokens for the target's KV, 128 for the drafter's beside it. A hit skips its
+    tokens in both, so the length they agree on ends a page of each only every 640 tokens. Snapshots on the target's
+    pages alone would keep a 1000-token prompt at 960, past the 896 the drafter holds, and its resend would restore
+    nothing."""
     config = RecurrentStateConfig(
         num_layers=2, blocks={"state": RecurrentBlockConfig(shape=(3,), dtype=torch.float32)},
-        max_slots=4, prefix_slots=2, kv_cache="kv",
+        max_slots=4, prefix_slots=2, kv_cache="kv", kv_peers=("draft",), caller_snapshots=caller,
+    )
+    assert RecurrentStateSpec(resource_key="state", nodes={NODE}, config=config).depends_on() == {"kv", "draft"}
+    pool = RecurrentStatePool(torch.device("cpu"), config, name="state")
+    pool.bind_dependencies({"kv": _StubChains(320), "draft": _StubChains(128)})
+    tokens = list(range(1000))
+    step = _prefill(pool, "a", tokens, hit=None)
+    assert _kept(pool) == {640: 640}
+    pool.plan(step, _ctx("a"))
+    assert pool.addressing().snapshot_every == 640
+    pool.commit(step, _ctx("a"))
+    pool.ingest_request("b")
+    pool._kv.add("b", tokens)
+    resources = {"kv": _StubHit(960), "draft": _StubHit(896), "state": pool}
+    agreed = StepRunner(resources, node_resources={NODE: list(resources)}).resolve_cached_prefix("b", NODE, WALK, None)
+    assert agreed.tokens == 640, "the resend restores no snapshot both KV pools can serve"
+    assert pool.chunk_alignment == 640, "the scheduler would cut chunks off the grid both pools' pages share"
+
+
+def test_snapshots_sit_where_a_hit_on_every_group_of_each_kv_pool_ends():
+    """A KV pool that keeps windows in 64-token pages beside its 184-token ones serves a hit only where both end,
+    every 1,472 tokens (`KVManager.hit_unit`). Snapshots on the 184-token pages kept a 1,800-token prompt at 1,656,
+    and its first resend, which both pools could serve to 1,472, restored nothing."""
+    config = RecurrentStateConfig(
+        num_layers=2, blocks={"state": RecurrentBlockConfig(shape=(3,), dtype=torch.float32)},
+        max_slots=4, prefix_slots=2, kv_cache="kv", kv_peers=("draft",),
     )
     pool = RecurrentStatePool(torch.device("cpu"), config, name="state")
-    pool.bind_dependencies({"kv": _StubChains(184, unit=1472)})
+    pool.bind_dependencies({"kv": _StubChains(184, unit=1472), "draft": _StubChains(184, unit=1472)})
     tokens = list(range(1800))
     step = _prefill(pool, "a", tokens, hit=None)
     assert _kept(pool) == {1472: 1472}
@@ -840,9 +881,9 @@ def test_snapshots_sit_where_a_hit_on_every_group_of_the_kv_pool_ends():
     pool.commit(step, _ctx("a"))
     pool.ingest_request("b")
     pool._kv.add("b", tokens)
-    resources = {"kv": _StubHit(1472), "state": pool}
+    resources = {"kv": _StubHit(1472), "draft": _StubHit(1472), "state": pool}
     agreed = StepRunner(resources, node_resources={NODE: list(resources)}).resolve_cached_prefix("b", NODE, WALK, None)
-    assert agreed.tokens == 1472, "the first resend restores no snapshot the KV pool can serve"
+    assert agreed.tokens == 1472, "the first resend restores no snapshot the KV pools can serve"
 
 
 def test_a_chunk_that_starts_off_the_page_grid_keeps_no_boundary():
@@ -928,10 +969,14 @@ def test_a_step_that_repeats_snapshots_the_length_its_replays_reach():
 
 def test_a_run_ends_on_the_next_page_boundary_while_snapshots_are_on():
     """A replay can't stop to copy the state mid-run, so a run that crossed a
-    boundary would skip that page's snapshot."""
+    boundary would skip that page's snapshot. A walk the KV cache doesn't key
+    (a verify step's, whose keys stop at the prompt) snapshots nothing, so its
+    runs aren't cut."""
     pool = _pool()
     _reply(pool)
     assert pool.max_repeats(_step("a", 1), _ctx("a")) == 1  # at 3 of a 4-token page
+    unkeyed = StepContext(request_ids=("a",), graph_walk="decode", slot=0, capture=False)
+    assert pool.max_repeats(_step("a", 1), unkeyed) == ANY_REPEATS
     _decode(pool, "a", 1)
     assert pool.max_repeats(_step("a", 1), _ctx("a")) == PAGE
 
