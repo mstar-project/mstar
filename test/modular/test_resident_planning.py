@@ -8,6 +8,7 @@ set of resources plans the same requests on the host as the reference.
 """
 from __future__ import annotations
 
+import dataclasses
 import random
 import sys
 from types import SimpleNamespace
@@ -732,7 +733,7 @@ def test_the_captured_kernels_match_the_torch_ops():
         advance_column(store, slots, 7, 1)
         tables = SimpleNamespace(
             planner=SimpleNamespace(store=store), page_size=4, key="kv",
-            block_table=SimpleNamespace(stride=7, col=3), kv_len=SimpleNamespace(stride=7, col=1),
+            block_table=SimpleNamespace(stride=7, col=3), kv_len=SimpleNamespace(stride=7, col=1), windows=(),
         )
         store[slots * 7 + 1] = torch.tensor([9, 5, 0, 0], device=device)
         pages = torch.zeros(4, dtype=torch.long, device=device)
@@ -740,13 +741,37 @@ def test_the_captured_kernels_match_the_torch_ops():
         step = SimpleNamespace(
             slots=slots, bucket=SimpleNamespace(bs=4), buffers=SimpleNamespace(
                 cells=torch.zeros((2, 8), dtype=torch.long, device=device), kv_len={"kv": out},
-            ), streams={"kv": resident_mod.ResidentStream("main", reads=False)}, block_tables={},
+            ), streams={"kv": resident_mod.ResidentStream("main", reads=False)}, block_tables={}, group_tables={},
         )
         KVResidentTables.gather(tables, step, pages, offsets)
         return [t.tolist() for t in (store, out, small, pages, offsets)]
 
     assert run(torch.device("cuda")) == run(CPU)
 
+
+
+@pytest.mark.parametrize(("ring", "window"), [(0, 0), (0, 9), (5, 9)])
+def test_a_row_gather_pads_each_row_with_the_sink_page(ring, window):
+    """``pad`` columns past each row's pages hold the sink page, off a block table, a windowed one and a window group's
+    ring, and the rest what they held (`test_resident_verify.py` checks the pages)."""
+    from mstar.engine.resources.kv.resident import gather_rows
+    from mstar.engine.resources.resident import ResidentTable
+
+    def run(pad):
+        store = torch.arange(1000, 1000 + 6 * 24, dtype=torch.long)
+        store[:24] = 0  # the trash row
+        table = ResidentTable(ring or 12)
+        table.col, table.stride = 6, 24
+        out = torch.full((4, 7), -1, dtype=torch.int32)
+        gather_rows(store, torch.tensor([4, 1, 2, 0]), torch.tensor([3, 30, 17, 0]), table, ring, 4, 4, window, out,
+                    torch.empty(4, dtype=torch.int32), torch.empty(5, dtype=torch.int32), pad=pad)
+        return out.tolist()
+
+    want = run(0)
+    for row in want:
+        held = sum(v != -1 for v in row)
+        row[held:held + 2] = [SINK_PAGE] * len(row[held:held + 2])
+    assert run(2) == want
 
 
 def test_the_host_lengths_of_a_graph_indexed_step_match_the_host_plan():
@@ -1867,7 +1892,7 @@ def _fmha_manager(pool: str, wrapper):
     from mstar.engine.resources.attn.flashinfer import FlashInferManager
 
     manager = FlashInferManager.__new__(FlashInferManager)
-    manager._kv_cache_name, manager._hide_last = pool, 0
+    manager._kv_cache_name, manager._hide_last, manager._block_launch = pool, 0, False
     manager._cg_plan_states = {CGSlotKey(bucket=BucketKey(WALK, 2, 2), slot=0, label="main"): wrapper}
     return manager
 
@@ -2093,18 +2118,25 @@ def test_the_mla_layout_refuses():
     assert planner is None and "MLA" in why
 
 
-def test_a_sliding_window_pool_refuses():
+def _sliding_window_pool() -> KVManager:
     cfg = PagedKVConfig(num_layers=3, num_kv_heads=1, head_dim=8, max_seq_len=512, max_num_pages=64, page_size=8)
     resolve_spec_dependencies([
         KVSpec(resource_key="kv", nodes={"n"}, config=cfg),
         AttentionSpec(resource_key="local", nodes={"n"}, config=AttentionConfig("kv", sliding_window=6, layers=(1, 2))),
         AttentionSpec(resource_key="full", nodes={"n"}, config=AttentionConfig("kv")),
     ])
-    kv = KVManager(
+    return KVManager(
         cfg=cfg, name="kv", joint_comm_group=None, transfer_engine_info=None, device=CPU, dtype=torch.float32,
     )
+
+
+def test_a_window_group_keeping_a_prefix_refuses():
+    kv = _sliding_window_pool()
+    full, window = kv._groups
+    prefixed = dataclasses.replace(window.retention, protected_prefix=4)
+    kv._groups = (full, dataclasses.replace(window, retention=prefixed))
     planner, why = _build({"kv": kv})
-    assert planner is None and "sliding-window" in why
+    assert planner is None and "keeps a prefix" in why
 
 
 def test_block_positions_refuse():
@@ -2141,6 +2173,7 @@ def test_flashinfer_refuses_a_sliding_window():
 
     manager = FlashInferManager.__new__(FlashInferManager)
     manager._window_left, manager._hide_last, manager._verify_span, manager._verify_fa3 = 5, 0, 1, False
+    manager._block_launch, manager._group_idx = False, 0
     assert "sliding window" in manager.resident_refusal()
     manager._window_left = -1
     assert manager.resident_refusal() is None

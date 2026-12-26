@@ -103,13 +103,16 @@ def _gif(path, canvas, frame_sides):
 
 @pytest.fixture
 def no_decode(monkeypatch):
-    """Fail the test if the loader reaches torchvision's decoder."""
+    """Fail the test if the loader reaches torchvision's decoder or the PNG reader."""
     import torchvision
 
+    from mstar.model import media_limits
+
     def refuse(*_args, **_kwargs):
-        raise AssertionError("torchvision decoded a file that should not have reached it")
+        raise AssertionError("decoded a file that should not have reached the decoder")
 
     monkeypatch.setattr(torchvision.io, "decode_image", refuse)
+    monkeypatch.setattr(media_limits, "_read_png", refuse)
 
 
 def test_small_image_loads(tmp_path):
@@ -689,16 +692,16 @@ def _image_request(paths):
 
 @pytest.fixture
 def decoded(monkeypatch):
-    """Stand in for torchvision's decoder and record each file it is given."""
-    import torchvision
+    """Stand in for the PNG reader and record each file it is given."""
+    from mstar.model import media_limits
 
     paths = []
 
-    def decode(path, mode=None, apply_exif_orientation=False):
+    def decode(path, *, rgb, transparent):
         paths.append(path)
         return torch.zeros(3, 1, 1, dtype=torch.uint8)
 
-    monkeypatch.setattr(torchvision.io, "decode_image", decode)
+    monkeypatch.setattr(media_limits, "_read_png", decode)
     return paths
 
 
@@ -803,8 +806,8 @@ def test_probe_reads_torchcodec_metadata_without_a_scan(monkeypatch):
 
 @pytest.mark.parametrize("color_type,channels", [(2, 3), (0, 1)])
 def test_a_16_bit_png_reads_as_uint8(tmp_path, color_type, channels):
-    """torchvision decodes a 16-bit PNG to uint16; read_image keeps the high
-    byte, so the base loader's divide by 255 stays in [0, 1]."""
+    """read_image keeps the high byte of a 16-bit PNG, so the base loader's
+    divide by 255 stays in [0, 1]."""
     import numpy as np
     from PIL import Image
 

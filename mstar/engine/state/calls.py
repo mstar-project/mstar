@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, overload
 
 import torch
 
+from mstar.engine.resources.recurrent.short_conv import ShortConvAddress, store_tail
 from mstar.engine.resources.sampler.utils import FUSED_DRAW_MAX_VOCAB, FusedDrawArgs
 from mstar.engine.resources.step import PIECEWISE_WALK, Segment, StepHandle
 from mstar.engine.state.contract import (
@@ -27,6 +28,7 @@ from mstar.engine.state.contract import (
     Reached,
     Sampler,
     SeqShard,
+    ShortConv,
     read_layers,
 )
 from mstar.engine.verify_cut import SpecCounts
@@ -498,6 +500,14 @@ class ArrayHandle(StepHandle):
         resource that runs it and the fields' views, in the order of ``kind.writes``."""
         raise self._unsupported(f"an update of type {kind.__name__}")
 
+    def _short_conv_address(
+        self, pos: torch.Tensor, *, span: int | None = None, last: torch.Tensor | None = None,
+    ) -> ShortConvAddress:
+        raise self._unsupported("short_conv_address")
+
+    def _read_rows(self, read: str) -> tuple[torch.Tensor, torch.Tensor]:
+        raise self._unsupported("read_rows")
+
     def _openable(self) -> int:
         raise self._unsupported("openable")
 
@@ -668,6 +678,41 @@ def mamba2(
     head_dim), ``dt`` (tokens, heads) before its bias and softplus, and ``b`` and ``c`` (tokens, groups, state_size)."""
     run, (ssm,) = h._update(Mamba2, h._layer_id(layer))
     return run.run(x, dt, b, c, ssm_layer=ssm, a_log=a_log, d=d, dt_bias=dt_bias, label=h.label)
+
+
+@torch.compiler.disable
+def short_conv(h: ArrayHandle, layer: int | torch.Tensor) -> torch.Tensor:
+    """The declared `ShortConv`'s ``conv`` block of ``layer``, (slots, heads, ring, width), which the caller's kernels
+    read and write in place using the addressing from `short_conv_address`."""
+    _, (conv,) = h._update(ShortConv, h._layer_id(layer))
+    return conv
+
+
+@torch.compiler.disable
+def short_conv_address(
+    h: ArrayHandle, pos: torch.Tensor, *, span: int | None = None, last: torch.Tensor | None = None,
+) -> ShortConvAddress:
+    """Ring-buffer addressing for this step's `ShortConv` kernels on ``h``: pass ``span`` for a fixed-span decode or
+    verify step, or ``last`` (each row's last token, from `at_last_token`) for a prompt or mixed step. Includes prefix
+    snapshot tail copies when the declared `ShortConv` sets ``writes_snapshots``."""
+    return h._short_conv_address(pos, span=span, last=last)
+
+
+def short_conv_store_tail(
+    cache: torch.Tensor, *, x: torch.Tensor, tail: torch.Tensor | None, offset: int, width: int,
+) -> None:
+    """Copy a prompt or mixed step's ring-tail inputs (and any prefix snapshot tails) from ``x`` into ``cache`` at
+    ``offset : offset + width`` per head, using ``tail`` from `short_conv_address`."""
+    store_tail(cache, x=x, tail=tail, offset=offset, width=width)
+
+
+@torch.compiler.disable
+def read_rows(h: ArrayHandle, read: str) -> tuple[torch.Tensor, torch.Tensor]:
+    """The rows this step's read ``read`` attends, as its kernel attends them: the query offsets ``cu_seqlens_q``
+    (rows + 1,) and each row's key count, this step's tokens included (rows,), int32 on the device, for a model that
+    writes a read argument laid out by row (`Attend.position_bias`). Under a graph lease they are the capture's
+    buffers, which each replay's plan refills."""
+    return h._read_rows(read)
 
 
 def scatter(h: ShardHandle, *xs: torch.Tensor | None, dim: int | None = None):

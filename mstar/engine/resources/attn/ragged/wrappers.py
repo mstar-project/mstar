@@ -13,6 +13,7 @@ import triton
 import triton.language as tl
 
 from mstar.engine.resources.attn.workspace import Workspace
+from mstar.platforms import current_platform
 
 # Head dims the FlashInfer prefill kernels are instantiated for. An unsupported
 # one fails to BUILD (SM90: static_assert in hopper/prefill_sm90.cuh).
@@ -395,6 +396,13 @@ class _FlashInferRaggedPrefillBase(_RaggedPrefillBase):
     def _plan_kernel(
         self, cu: torch.Tensor, kv_cu: torch.Tensor, total_tokens: int, causal: bool,
     ) -> None:
+        # FlashInfer's cuDNN backend (auto's pick on Blackwell) sizes its kernel by the longest
+        # segments, which a captured launch keeps: under a graph every plan names the bucket's,
+        # so a replay over longer segments than the capture's still reads them all. AMD's
+        # FlashInfer has no cuDNN backend and refuses any value for them but the default.
+        bounds = dict(
+            max_token_per_sequence=self.max_total_tokens, max_sequence_kv=self.max_total_kv_tokens,
+        ) if self.accelerator_graph and current_platform.is_cuda() else {}
         self._workspace.plan(
             self.attn_wrapper.plan,
             cu,
@@ -405,6 +413,7 @@ class _FlashInferRaggedPrefillBase(_RaggedPrefillBase):
             causal=causal,
             sm_scale=self.sm_scale,
             q_data_type=self.q_data_type,
+            **bounds,
         )
 
     def _pad_head_dim(self, t: torch.Tensor) -> torch.Tensor:
