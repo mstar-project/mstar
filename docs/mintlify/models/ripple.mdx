@@ -79,7 +79,7 @@ print(text.decode())
 | `resources.kv_cache.max_seq_len` | 131072 in the shipped configs | The longest request the deployment serves. |
 | `resources.kv_cache.max_num_pages` | [`auto`](/reference/config#auto-pools) in the shipped configs | KV pool size in 128-token pages. |
 
-A prompt holds all 80 layers' K/V until its prefill commits. On two 141 GB GPUs the pool holds about 388K tokens of prompts in flight, enough for two 128K prompts to prefill at once.
+A prompt runs in chunks of up to 2048 tokens. It takes pages for all its tokens in the 16 global layers, and in the 64 sliding ones for only its last 1024 tokens or so and one chunk. On two 141 GB GPUs the pool holds about 14 prompts near the 128K limit at once.
 
 ## Limits {#limits}
 
