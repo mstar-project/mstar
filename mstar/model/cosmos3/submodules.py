@@ -3370,7 +3370,6 @@ class Cosmos3ReasonerSubmodule(SampledTokenDecoder):
     # A long prompt (a video, many images) runs in chunks of at most this many
     # tokens, a step's decode rows included, rather than as one step that
     # stops every decode stream for its length: the top of the prefill ladders.
-    CHUNKS_MEDIA = True
     MAX_BATCH_TOKENS = 2048
 
     def __init__(self, transformer, config, encoders: Sequence[MediaEncoder] = ()):
@@ -3405,7 +3404,6 @@ class Cosmos3ReasonerSubmodule(SampledTokenDecoder):
     # ------------------------------------------------------------------
 
     def prompt_positions(self, start: int, layout: dict, num_tokens: int) -> tuple[torch.Tensor, int]:
-        # built on the host: the scaffold moves them, and a chunk's cut rebuilds them
         return layout_position_ids(layout, self.config.reasoner.vision.spatial_merge_size, num_tokens, start)
 
     def resident_walks(self) -> frozenset[str]:

@@ -72,7 +72,7 @@ For model components, start with the [FLUX.2 submodules](https://github.com/msta
 
 ## Qwen3.5 interleaves images and text {#worked-example-a-vision-language-model-on-the-vlm-scaffold}
 
-[Qwen3.5](https://github.com/mstar-project/mstar/blob/main/mstar/model/qwen3_5/qwen3_5_model.py) uses a vision encoder and a decoder LLM. A text-only prompt goes straight to the LLM. A prompt with images runs the vision encoder first, then prefills the **whole prompt in one row** with the image embeddings in their original positions. Both paths finish in the same decode loop.
+[Qwen3.5](https://github.com/mstar-project/mstar/blob/main/mstar/model/qwen3_5/qwen3_5_model.py) uses a vision encoder and a decoder LLM. A text-only prompt goes straight to the LLM. A prompt with images runs the vision encoder first, then prefills the **whole prompt in one row** with the image embeddings in their original positions. Either prompt can run in [chunks](/serving#chunked-prefill), so that no step passes 2,048 tokens. Both paths finish in the same decode loop.
 
 <ModelGraphFigure
   nodes={[

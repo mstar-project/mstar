@@ -179,6 +179,27 @@ def test_a_capture_past_one_sparse_plan_is_refused_before_it_runs():
                                             max_seq_len=2 * MAX_ROWS)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="pins host memory")
+def test_the_pinned_slots_graph_plans_share_are_sized_when_the_buffers_are_built():
+    """Capture goes by batch size first, so a decode bucket's plan takes its view of the pinned
+    slots before the longest prefill's: they are sized for the largest bucket that plans at
+    build, so no later plan replaces the allocation an earlier one holds. A prefill bucket of no
+    more rows than topk attends densely under ``dense_below_topk`` and plans nothing."""
+    from mstar.engine.resources.base import CGSlotSpec
+
+    def pinned(length: int, **config) -> int:
+        dsa = _manager(device="cuda", **config)
+        buckets = (BucketKey("decode", bs=2, num_tokens=2), BucketKey("prefill", bs=1, num_tokens=length))
+        dsa.build_accelerator_graph_buffers([CGSlotSpec(bucket=b, slot=0, config=None) for b in buckets],
+                                            2, length)
+        assert dsa._planned_slots.is_pinned()
+        return dsa._planned_slots.numel()
+
+    assert pinned(64) == 64 * TOPK
+    assert pinned(TOPK) == TOPK * TOPK
+    assert pinned(TOPK, dense_below_topk=True) == 2 * TOPK
+
+
 def test_an_eager_prefill_plans_its_rows_and_pages():
     """Each request's new rows and its pages, flat, from the KV plan, as the layers read them:
     the plan of the step's ``DSAStep``, with nothing from preprocess."""

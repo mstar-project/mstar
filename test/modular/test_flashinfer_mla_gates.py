@@ -88,8 +88,8 @@ HEADS, PAGE, SMS = 8, 16, 132  # GLM-5.2's heads a rank at TP8; an H200's SMs
 
 
 class _Planner:
-    """FlashInfer 0.7.2's MLA wrapper as a captured plan meets it. Its planner (scheduler.cuh, `MLAPlan`) runs pairs
-    of CTAs where the planned rows average more than 64 queries (tokens x heads) and single CTAs otherwise, and
+    """FlashInfer 0.7.6.post1's MLA wrapper as a captured plan meets it. Its planner (scheduler.cuh, `MLAPlan`) runs
+    pairs of CTAs where the planned rows average more than 64 queries (tokens x heads) and single CTAs otherwise, and
     reports that grid first in its plan info. Under a CUDA graph the buffers it was built on must have the planned
     shapes."""
 
