@@ -83,7 +83,9 @@ EXT = JitExtension(
 EXT.unavailable_reason()  # builds once per process; None when loaded
 ```
 
-CUDA sources are hipified on ROCm. Code objects target the visible device's architecture on ROCm (or explicit `archs`, e.g. `archs=("gfx942", "gfx950")` for a fat binary). The extension name and staged source directory are keyed by a hash of sources, headers, flags, target architectures, and the PyTorch/toolkit version, so multiple checkouts share one build and any edit rebuilds cleanly. Stale `FileBaton` locks from killed builds are swept before compiling, and `TORCH_EXTENSIONS_DIR` controls where builds live.
+CUDA sources are hipified on ROCm. Code objects target the visible device's architecture on ROCm (or explicit `archs`, e.g. `archs=("gfx942", "gfx950")` for a fat binary). The extension name and staged source directory are keyed by a hash of sources, headers, flags, target architectures, and the PyTorch/toolkit version, so multiple checkouts share one build and any edit rebuilds cleanly.
+
+Set `TORCH_EXTENSIONS_DIR` to choose where builds live. PyTorch 2.14 uses an OS lock that the kernel releases if a builder dies. M* leaves lock files alone unless it recognizes PyTorch's legacy `FileBaton`. Those builds get a separate cache key so they cannot remove a live baton held by an older checkout. M* takes an exclusive `flock` before removing an abandoned baton and holds it until the extension loads and passes its checks.
 
 ## Tuned tables {#tuned-tables}
 
@@ -106,5 +108,5 @@ Served shapes come from `benchmark/kernels/trace/`: `proftrigger` opens a profil
 
 1. Declare and `register()` the `KernelOp` (or add a factory/arch override to an existing one) and list its module in `_OP_MODULES` in `mstar/kernels/registry.py`.
 2. Have the resource calling it check `unavailable_reason()` at build time and refuse configurations it cannot serve.
-3. Run the CPU tests (`test/modular/test_kernel_registry.py`, `test/modular/test_kernel_ops.py`, `test/modular/test_kernel_numerics.py`, `test/modular/test_jit_extension.py`, `benchmark/kernels/test_kernel_harness.py`) and, on each GPU platform touched, `test/modular/test_kernel_ops_parity.py`.
+3. Run the CPU tests (`test/modular/test_kernel_registry.py`, `test/modular/test_kernel_ops.py`, `test/modular/test_kernel_numerics.py`, `test/modular/test_jit*.py`, `benchmark/kernels/test_kernel_harness.py`) and, on each GPU platform touched, `test/modular/test_kernel_ops_parity.py`.
 4. Measure candidates with the harness on target hardware; promote a table entry only after a model-level A/B on an exclusive node.
