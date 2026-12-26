@@ -221,8 +221,9 @@ def test_a_hidden_row_needs_a_non_causal_attention_of_whole_blocks():
     for hidden in (-1, True):
         with pytest.raises(ValueError, match="hide_last must be an int >= 0"):
             AttentionConfig(kv_cache="kv", hide_last=hidden)
-    with pytest.raises(ValueError, match="a sliding_window attends causally"):
-        AttentionConfig(kv_cache="kv", hide_last=1, sliding_window=8)
+    assert AttentionConfig(kv_cache="kv", hide_last=1, sliding_window=8).sliding_window == 8
+    with pytest.raises(ValueError, match="sliding_window .* must be greater than hide_last"):
+        AttentionConfig(kv_cache="kv", hide_last=4, sliding_window=4)
     with pytest.raises(ValueError, match="takes no hide_last"):
         BlockCausalAttentionSpec(resource_key="bc", nodes={"node"}, config=AttentionConfig(kv_cache="kv", hide_last=1),
                                  block_size=4)

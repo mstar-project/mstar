@@ -25,15 +25,15 @@ logger = logging.getLogger(__name__)
 
 
 class VerifyBackend(Enum):
-    """The kernel a verify step (``AttentionStep.verify``) runs on (`AttentionConfig.verify_backend`): a causal
-    one, or a draft block's (``hide_last``) over the keys FlashInfer's host plan cut."""
-    # FA3's wherever it can run the pool's verify steps (on an H200, 1.1 to 9 times as fast per layer as FlashInfer's
-    # default prefill kernel at spans 2 to 8), FlashInfer's elsewhere
+    """The kernel a verify step (``AttentionStep.verify``) runs on (`AttentionConfig.verify_backend`)."""
+    # FA3 for causal reads and blocks hiding keys where it can run them (on an H200, 1.1 to 9 times as fast per
+    # layer as FlashInfer's default prefill kernel at spans 2 to 8), vLLM's draft launch for fixed blocks hiding none
+    # (`FlashInferManager._launches_blocks`), FlashInfer's paged kernels elsewhere
     AUTO = "auto"
     # FlashAttention-3's paged kernel (`FA3PagedWrapper`): Hopper and the ``flash_attn_3`` wheel, refused at load
     # where it can't run
     FA3 = "fa3"
-    # FlashInfer's prefill wrapper, as any other step of more than one query a row
+    # FlashInfer's paged kernels
     FLASHINFER = "flashinfer"
 
     @classmethod
@@ -109,6 +109,12 @@ class AttentionConfig:
     # The most queries a row of a verify step holds: its pool's `Array.verify_span`, which the
     # state contract's binding copies here. 1: the attention runs no verify step.
     verify_span: int = 1
+    # Its steps aren't causal: every query of a row sees the same keys, the ones its row holds
+    # once the step's are on it (the state contract's `Bidirectional`, or `DraftBlock` with its
+    # window counted back from the row's end), as a drafter's block reads them. A fixed block
+    # can run on vLLM's draft launch. The state contract sets it only where it changes the plan: a
+    # window, or a verify block.
+    block_queries: bool = False
     # FlashInfer only: the kernel its verify steps (``AttentionStep.verify``) run on.
     verify_backend: VerifyBackend = VerifyBackend.AUTO
     # The distances of the bias each call passes, sheared as tml-fa4 reads it (``bias_logits``); the
@@ -131,8 +137,10 @@ class AttentionConfig:
             raise ValueError("sliding_window must be a positive integer or None")
         if type(self.hide_last) is not int or self.hide_last < 0:
             raise ValueError(f"hide_last must be an int >= 0, got {self.hide_last!r}")
-        if self.hide_last and self.sliding_window is not None:
-            raise ValueError("hide_last cuts a non-causal step's keys, and a sliding_window attends causally")
+        if self.hide_last and self.sliding_window is not None and self.sliding_window <= self.hide_last:
+            raise ValueError(
+                f"sliding_window ({self.sliding_window}) must be greater than hide_last ({self.hide_last})"
+            )
         if self.layers is not None:
             self.layers = tuple(self.layers)
             if self.sliding_window is None:
@@ -280,6 +288,19 @@ WINDOW_POOL_BACKENDS = (AttnBackend.AUTO, AttnBackend.FLASHINFER, AttnBackend.RE
 REL_BIAS_KEY_BLOCK = 128
 
 
+def _draft_reader(reader: "AttentionSpec | CrossAttentionSpec", head_dim: int) -> bool:
+    """A verify block whose fixed captures can use vLLM and whose other reads can use strided FA2 pages."""
+    if type(reader) is not AttentionSpec or reader.runs_rel_bias:
+        return False
+    config = reader.config
+    return (
+        config.block_queries and config.verify_span > 1 and not config.hide_last
+        and config.backend in (AttnBackend.AUTO, AttnBackend.FLASHINFER)
+        and config.verify_backend is VerifyBackend.AUTO and config.flashinfer_backend in ("auto", "fa2")
+        and not config.decode_fmha and config.sm_scale in (None, head_dim ** -0.5)
+    )
+
+
 def derive_kv_groups(name: str, cfg: KVConfig, specs: Mapping[str, NodeResourceSpec]) -> list[str]:
     """Pool ``name``'s layout and groups (`PagedKVConfig.keep_window`), from the attentions over
     it, and what about them no pool can serve, before anything builds or sizes from it. A pool
@@ -336,14 +357,23 @@ def derive_kv_groups(name: str, cfg: KVConfig, specs: Mapping[str, NodeResourceS
     if not paged:
         return problems
     window, layers = (windows[0], tuple(sorted(window_of))) if window_of and not problems else (None, ())
+    verify_span = max((getattr(reader.config, "verify_span", 1) for reader in readers.values()), default=1)
     try:
-        cfg.keep_window(window, layers, key_block=REL_BIAS_KEY_BLOCK if rel_bias else None)
+        cfg.keep_window(window, layers, verify_span=verify_span, key_block=REL_BIAS_KEY_BLOCK if rel_bias else None)
     except ValueError as e:
         problems.append(str(e))
         cfg.keep_window(None, ())
         return problems
+    # Never re-page a pool to fit a block kernel. A windowed pool stays on one instance, and its FlashInfer
+    # reads already use FA2 on SM10x, which accepts strided K and V for eager and variable-length steps.
+    draft = (
+        window is not None and cfg.head_dim == 128 and not cfg.context_parallel
+        and all(_draft_reader(reader, cfg.head_dim) for reader in readers.values())
+        and all(g.page_size % REL_BIAS_KEY_BLOCK == 0 or REL_BIAS_KEY_BLOCK % g.page_size == 0 for g in cfg.groups)
+    )
+    cfg.draft_span = verify_span if draft else 0
     apart = ", ".join(repr(key) for key in readers if key not in rel_bias)
-    if apart and cfg.layout is KVLayout.INTERLEAVED:
+    if apart and cfg.layout is KVLayout.INTERLEAVED and not draft:
         why = f"the rel_bias backend ({', '.join(map(repr, rel_bias))}) reads" if rel_bias else "its layout declares"
         problems.append(f"has pages that interleave keys and values, as {why}, and is read by {apart}, whose backends "
                         "read them apart")
@@ -453,7 +483,7 @@ class AttentionStep(ResourceStep):
     # bucket plans the layout the bucket was captured with (a DiT's denoise step,
     # where every row, padding rows included, spans its bucket's tokens). Lets a
     # ragged resource capture a kernel that bakes the layout into the graph; the
-    # other attention resources ignore it.
+    # same holds for a draft block whose queries see the same keys (`block_queries`).
     fixed_layout: bool = False
     # A verify step (`ArrayStep.verify`): each row's block of at most the config's ``verify_span``
     # queries. Its mask is ``causal``'s; FlashInfer runs it on its ``verify_backend``, and the

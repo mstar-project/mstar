@@ -40,8 +40,8 @@ class KVLayout(Enum):
     # ``[num_layers, max_num_pages, 2, page_size, num_kv_heads, head_dim]``: the keys of a page, then its values
     NHD = "NHD"
     # ``[num_layers, max_num_pages, page_size, num_kv_heads, 2, head_dim]``: each slot and head's key, then its value.
-    # On SM10x vLLM's decode and verify kernel loads a slot's key and value as one row, for the rel_bias backend
-    # (`derive_kv_groups`).
+    # On SM10x vLLM's decode and verify kernel loads a slot's key and value as one row, for both the rel_bias
+    # backend and draft blocks (`derive_kv_groups`).
     INTERLEAVED = "INTERLEAVED"
     # Multi-head Latent Attention: one compressed latent per token per layer,
     # ``[num_layers, max_num_pages, page_size, kv_lora_rank + qk_rope_head_dim]``.
@@ -189,6 +189,8 @@ class PagedKVConfig(KVConfig):
     # is kept for first (`keep_window`, which `derive_kv_groups` calls as the specs resolve,
     # before anything builds or sizes from the pool). One group of every layer until then.
     groups: tuple["KVGroup", ...] = field(default=(), init=False, repr=False, compare=False)
+    # A pool read only as draft blocks can interleave K/V on SM10x (`derive_kv_groups`).
+    draft_span: int = field(default=0, init=False, repr=False, compare=False)
     # the groups as `keep_window` derived them, which a placement re-pages (`placed_groups`)
     _kept_groups: tuple["KVGroup", ...] = field(default=(), init=False, repr=False, compare=False)
     # walk -> the most tokens a step writes of one row of it, for each walk the deployment cuts into chunks
@@ -210,13 +212,29 @@ class PagedKVConfig(KVConfig):
         super().__post_init__()
         self.keep_window(None, ())
 
+    def select_draft_layout(self, device: torch.device, dtype: torch.dtype) -> None:
+        """Called by both builders, in either order. Only Blackwell needs K and V adjacent for draft blocks, and a
+        quantized pool stays NHD, the only pages that store it (`storable_formats`)."""
+        if self.quant is not None or not self.draft_span or dtype != torch.bfloat16 or device.type != "cuda":
+            return
+        from mstar.platforms import current_platform
+
+        capability = current_platform.cuda_capability(device)
+        if capability is not None and capability[0] == 10:
+            from mstar.engine.resources.attn.rel_bias_vllm import decode_tile_fits
+
+            if decode_tile_fits(self.draft_span, self.num_qo_heads // self.num_kv_heads):
+                self.layout = KVLayout.INTERLEAVED
+
     def _check_sizes(self) -> None:
         check_sizes({"max_seq_len": self.max_seq_len, "max_num_pages": self.max_num_pages})
         check_sizes({"cpu_offload_pages": self.cpu_offload_pages, "lookahead": self.lookahead}, smallest=0)
         if self.page_size is not None:
             check_sizes({"page_size": self.page_size})
 
-    def keep_window(self, window: int | None, layers: tuple[int, ...], key_block: int | None = None) -> None:
+    def keep_window(
+        self, window: int | None, layers: tuple[int, ...], verify_span: int = 1, key_block: int | None = None,
+    ) -> None:
         """Keep about ``window`` tokens per request of ``layers``, some of the pool's, and every
         token of the rest; ``layers`` empty keeps every token of every layer.
 
@@ -227,7 +245,16 @@ class PagedKVConfig(KVConfig):
 
         ``key_block``: the keys a reading kernel loads from one page at a time, so each group's
         page holds a whole number of them or divides them; a derived page grows k until both
-        groups' do, and a declared ``page_size`` whose groups' don't is refused."""
+        groups' do, and a declared ``page_size`` whose groups' don't is refused.
+
+        ``verify_span`` adds a retention margin of ``2 * (verify_span - 1)`` tokens so a
+        speculative verify commit never evicts visible window pages before ``correct_len``
+        rewinds the rejected tail: a stream holds up to ``verify_span - 1`` unsettled entries of
+        each verify step whose correction isn't due yet, two of them where the steps are planned
+        ahead (`RewindRun.set_lag`), and a resident step reads its window off the device's
+        settled length while the host releases by its own (`kv.resident._WindowGroup`)."""
+        if type(verify_span) is not int or verify_span < 1:
+            raise ValueError(f"verify_span must be a positive int, got {verify_span!r}")
         full = tuple(i for i in range(self.num_layers) if i not in layers)
         if layers and not full:
             raise ValueError("every layer keeps a window; a pool keeps one only beside layers that keep every token")
@@ -255,8 +282,10 @@ class PagedKVConfig(KVConfig):
                     f"pages; use a multiple of {step}"
                 )
             page = tokens * len(full) // len(layers)
-            # the window in whole pages: a stream releases its front pages past it at commit
-            groups += (KVGroup(tuple(layers), page, RetentionPolicy(context_budget=-(-window // page) * page)),)
+            # the window plus the largest unsettled verify tails, in whole pages: a stream
+            # releases its front pages past it at commit
+            budget = window + 2 * max(verify_span - 1, 0)
+            groups += (KVGroup(tuple(layers), page, RetentionPolicy(context_budget=-(-budget // page) * page)),)
         if not whole_blocks(*(group.page_size for group in groups)):
             raise ValueError(
                 f"page_size {self.page_size} gives {'/'.join(str(group.page_size) for group in groups)}-token pages, "
@@ -1113,6 +1142,13 @@ class KVSpec(NodeResourceSpec):
     def keeps_prefix_cache(self, world_size: int, checkpoint_named: bool) -> bool:
         return isinstance(self.config, PagedKVConfig) and self.config.keeps_prefix_cache(world_size, checkpoint_named)
 
+    @property
+    def restores_prefix(self) -> bool:
+        # a paged pool holds each token's KV, which it serves a hit only from its own cache: one that keeps none (a
+        # drafter's turned off, or off for its window beside a host tier) shuts every cache on its nodes
+        # (`unrestorable`), or a hit there would skip tokens it never saw
+        return isinstance(self.config, PagedKVConfig)
+
     def routing_mirror(self, ctx: RoutingContext):
         """A mirror of the prefix cache where it opens and a walk that keys it runs."""
         labels = [label for label, walks in ctx.keyed.items() if ctx.walks.intersection(walks)]
@@ -1246,6 +1282,10 @@ class StreamLayout:
         grown = slots - sum(span.length for span in self.spans)
         *spans, last = self.spans
         return replace(self, spans=(*spans, replace(last, length=last.length + grown, advance=last.advance + grown)))
+
+    def tail_pages(self, page_size: int, retention: RetentionPolicy) -> int:
+        """The window plus the largest growth step or scratch write past the prompt."""
+        return retention.max_pages(page_size, max([self.scratch, *(slots for _, slots in self.growth)]))
 
     def pages(
         self, caps: Mapping[str, int], page_size: int, retention: "RetentionPolicy | None" = None,

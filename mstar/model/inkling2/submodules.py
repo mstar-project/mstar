@@ -14,8 +14,16 @@ from typing import Any
 import torch
 
 from mstar.engine.accelerator_graph_config import DETERMINISTIC_COMPILE_MODE
-from mstar.engine.state import ArrayStep, SampleStep, Segment, SubmoduleStep, openable
+from mstar.engine.state import (
+    ArrayStep,
+    SampleStep,
+    Segment,
+    SubmoduleStep,
+    openable,
+    settle,
+)
 from mstar.model.components.sampled_token_decoder import SampledTokenDecoder
+from mstar.model.inkling2.components.dspark import DRAFT_KV
 from mstar.model.inkling2.config import SCONV
 from mstar.model.submodule_base import ModelInputsFromEngine
 
@@ -27,6 +35,12 @@ class LLMSubmodule(SampledTokenDecoder):
     # The tokens a prompt or mixed step carries (`Inkling2Model.get_chunking_policies`): the largest captured
     # prompt bucket, so every prompt step replays, and a step's memory stays below what one 30k-token step took
     MAX_BATCH_TOKENS = 8192
+
+    def resident_walks(self) -> frozenset[str]:
+        # an asynchronous verify step's rows read their positions, KV pages (both groups' of each pool) and state
+        # slots off the resources' tables, so the engine can plan it while the last one runs
+        # (`Engine._plan_verify_ahead`); a synchronous one's host plans them
+        return frozenset({self.DECODE_WALK}) if self._asynchronous else super().resident_walks()
 
     def bind_state(self, handles: Mapping[str, Any]) -> None:
         super().bind_state(handles)
@@ -45,16 +59,51 @@ class LLMSubmodule(SampledTokenDecoder):
     def node_step(
         self, segments: list[Segment], prefill_tokens: Mapping[int, torch.Tensor], advance: tuple[int, ...] | None,
     ) -> SubmoduleStep:
+        sampled = SampleStep(apply_penalty=False) if self._drafts else SampleStep(prompt_tokens=prefill_tokens)
+        state: dict[str, Any] = {
+            self.KV_CACHE: ArrayStep(advance=advance),
+            SCONV: ArrayStep(),
+            self.SAMPLER: sampled,
+            **self._drafter_state(),
+        }
+        if self._drafts:
+            state[DRAFT_KV] = ArrayStep(advance=advance)
+        return SubmoduleStep(segments=segments, state=state)
+
+    def declare_step(
+        self, graph_walk: str, request_ids: list[str], inputs: list[Any],
+        per_request_info: Mapping[int, Any] | None = None, **kwargs,
+    ) -> SubmoduleStep:
+        if not self._drafts or graph_walk != self.DECODE_WALK:
+            return super().declare_step(graph_walk, request_ids, inputs, per_request_info, **kwargs)
         return SubmoduleStep(
-            segments=segments,
+            segments=[
+                Segment(request_id=rid, label="main", span=inp.input_seq_len)
+                for rid, inp in zip(request_ids, inputs, strict=True)
+            ],
             state={
-                self.KV_CACHE: ArrayStep(advance=advance),
-                SCONV: ArrayStep(),
-                self.SAMPLER: SampleStep(prompt_tokens=prefill_tokens),
+                self.KV_CACHE: ArrayStep(verify=True),
+                # every row a block of k + 1, a capture's padding rows too (`_decode_capture_row`), so the drafter's
+                # full and window reads can plan their blocks off the resident tables
+                DRAFT_KV: ArrayStep(verify=True, fixed_layout=True),
+                SCONV: ArrayStep(verify=True),
+                self.SAMPLER: SampleStep(apply_penalty=False),
+                **self._drafter_state(),
             },
         )
 
     def decoder_kwargs(
         self, graph_walk: str, engine_inputs: ModelInputsFromEngine, num_tokens: int, **tensors: torch.Tensor,
     ) -> dict[str, Any]:
+        if self._drafts and graph_walk == self.DECODE_WALK:
+            return {"decode": False, "verify_span": self._drafts + 1}
         return {"decode": graph_walk == self.DECODE_WALK}
+
+    def _verify(
+        self, engine_inputs: ModelInputsFromEngine, input_ids: torch.Tensor, **tensors: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        tokens, accepted = super()._verify(engine_inputs, input_ids, **tensors)
+        # the drafter's own pool and the convolution states keep what the target's KV keeps
+        settle(self.state_handles[DRAFT_KV], accepted + 1)
+        settle(self.model.sconv, accepted + 1)
+        return tokens, accepted

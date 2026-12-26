@@ -87,13 +87,25 @@ class _Node:
     """One node's KV pools (``kv`` and any ``extra`` ones, each an array the step verifies), position counter and
     planner, verifying every decode step at ``lag``."""
 
-    def __init__(self, lag: int, max_bs: int = 4, max_num_pages: int = 128, page: int = PAGE, extra: tuple = ()):
+    def __init__(self, lag: int, max_bs: int = 4, max_num_pages: int = 128, page: int = PAGE, extra: tuple = (),
+                 window: int | None = None):
         self.page = page
+        # with a window, ``kv`` is a pool of two groups: layer 0 keeps every entry, layer 1 the window
+        self.window = window
+
+        def config(name: str) -> PagedKVConfig:
+            if window is None or name != "kv":
+                return PagedKVConfig(num_layers=1, num_kv_heads=1, head_dim=8, max_seq_len=256,
+                                     max_num_pages=max_num_pages, page_size=page)
+            cfg = PagedKVConfig(num_layers=2, num_kv_heads=1, head_dim=8, max_seq_len=256,
+                                max_num_pages=max_num_pages, page_size=page)
+            cfg.keep_window(window, (1,), verify_span=SPAN)
+            return cfg
+
         self.pools = {
             name: KVManager(
-                cfg=PagedKVConfig(num_layers=1, num_kv_heads=1, head_dim=8, max_seq_len=256,
-                                  max_num_pages=max_num_pages, page_size=page),
-                name=name, joint_comm_group=None, transfer_engine_info=None, device=CPU, dtype=torch.float32,
+                cfg=config(name), name=name, joint_comm_group=None, transfer_engine_info=None, device=CPU,
+                dtype=torch.float32,
             )
             for name in ("kv", *extra)
         }
@@ -191,6 +203,8 @@ class _Node:
         # as the graph runner records a resident step's forward
         with self.planner.recording(captured):
             self._check_addressing(rids, bucket, slot)
+            if self.window is not None:
+                self._check_attention_images(rids, captured)
             if settle:
                 for name, pool in self.pools.items():
                     pool.resident_settle(torch.tensor([kept_in[name].get(r, 1) for r in padded]))
@@ -222,6 +236,58 @@ class _Node:
             assert pages[i].tolist() == [stream[a // self.page] for a in at], f"row {rid}'s write pages"
             assert offsets[i].tolist() == [a % self.page for a in at], f"row {rid}'s write offsets"
             assert positions[i].tolist() == at, f"row {rid}'s positions"
+        if self.window is not None:
+            self._check_window(rids, bucket, slot)
+
+    def _check_window(self, rids, bucket: BucketKey, slot: int) -> None:
+        """The window group's writes off its ring, and every page of the window the block's first query sees (from
+        its row's device length, the last ``window`` entries up to it) held by the host's stream and at its column
+        of the ring."""
+        state = self.kv._static_plan_state(slot, ("main", 1), bucket.num_tokens)
+        pages = state.token_to_page[: bucket.num_tokens].view(bucket.bs, SPAN)
+        offsets = state.token_to_cache[: bucket.num_tokens].view(bucket.bs, SPAN)
+        group = self.kv._resident.windows[0]
+        page = group.page_size
+        for i, rid in enumerate(rids):
+            part = self.kv._streams[rid]["main"].group(1)
+            first = part.released // page
+            at = [self.truth[rid] + j for j in range(SPAN)]
+            seen = max(0, self.truth[rid] + 1 - self.window)
+            assert seen // page >= first, f"row {rid}: its window starts at {seen}, released up to {part.released}"
+            assert pages[i].tolist() == [part.page_indices[a // page - first] for a in at], f"row {rid}'s window pages"
+            assert offsets[i].tolist() == [a % page for a in at], f"row {rid}'s window offsets"
+            ring = group.table.view[self.planner.slot_of(rid)].tolist()
+            for p in range(seen // page, (at[-1] // page) + 1):
+                assert ring[p % group.ring] == part.page_indices[p - first], f"row {rid}'s ring at page {p}"
+
+    def _check_attention_images(self, rids, captured) -> None:
+        """What a rel-bias attention's graph fills its plan image with off each group's table
+        (`kv.resident.gather_rows`): every row's block offsets, the pages from its first visible key's (the full
+        group's from its first) to its last, and its key count with the block from that first page on, as a host plan
+        of the settled lengths would give them (`rel_bias.window_rows`)."""
+        from mstar.engine.resources.kv.resident import gather_rows
+
+        bs = captured.bucket.bs
+        for g, table in enumerate(captured.group_tables["kv"]):
+            window = self.window if g else 0
+            cu = torch.full((bs + 1,), -1, dtype=torch.int32)
+            lens = torch.full((bs,), -1, dtype=torch.int32)
+            rows = torch.full((bs, table.ring or table.table.width), -1, dtype=torch.int32)
+            gather_rows(self.planner.store, captured.slots, captured.buffers.kv_len["kv"], table.table, table.ring,
+                        table.page_size, SPAN, window, rows, lens, cu)
+            assert cu.tolist() == [i * SPAN for i in range(bs + 1)]
+            page = table.page_size
+            for i, rid in enumerate(rids):
+                n = self.truth[rid]
+                part = self.kv._streams[rid]["main"].group(g)
+                first = max(n - window + 1, 0) // page if window else 0
+                assert int(lens[i]) == n + SPAN - first * page, f"group {g}: row {rid}'s key count"
+                held = part.released // page if g else 0
+                want = [part.page_indices[p - held] for p in range(first, -(-(n + SPAN) // page))]
+                assert rows[i, : len(want)].tolist() == want, f"group {g}: row {rid}'s block table"
+            for i in range(len(rids), bs):
+                # a padding row: the sink's page, one block of keys
+                assert int(lens[i]) == SPAN and int(rows[i, 0]) == 0
 
     def device_len(self, rid: int, pool: str = "kv") -> int:
         tables = self.pools[pool]._resident
@@ -261,6 +327,26 @@ def test_random_acceptance_addresses_every_entry_from_the_device_length(lag, see
 
 
 @pytest.mark.parametrize("lag", [1, 2])
+@pytest.mark.parametrize("seed", range(3))
+def test_a_window_groups_ring_addresses_every_entry_and_its_window_from_the_device_length(lag, seed):
+    """A pool of a full and a window group, its window releasing pages behind the host's commits, which run ahead of
+    the device's lengths by the unsettled blocks: each step writes both groups' entries where a host plan of the
+    settled lengths would, and the window its first query sees is still held and at its columns of the ring."""
+    rng = random.Random(seed)
+    node = _Node(lag, max_num_pages=512, window=12)
+    for rid, n in ((1, 3), (2, 17), (3, 9)):
+        node.prefill(rid, n)
+    rids = [1, 2, 3]
+    released = 0
+    for _ in range(40):
+        node.step(rids, {r: rng.randint(1, SPAN) for r in rids}, bs=4)
+        node.check_lengths()
+        released = max(released, min(node.kv._streams[r]["main"].group(1).released for r in rids))
+    # the window released pages behind every row, which the ring reused
+    assert released > node.kv._resident.windows[0].ring * PAGE
+
+
+@pytest.mark.parametrize("lag", [1, 2])
 def test_two_verifying_pools_each_advance_their_rows_by_what_they_kept(lag):
     """Two arrays a step verifies, each keeping its own counts: each pool's settle has its own advance buffer, so
     neither pool's rows move by the other's."""
@@ -297,11 +383,13 @@ def test_a_rewrite_keeps_a_rows_device_length_only_in_the_pool_holding_its_corre
     assert (node.device_len(1), node.device_len(1, "draft")) == (5 + 2 + 1, 5 + 3 + 3 + 4)
 
 
-def test_a_rewrite_of_a_row_holding_a_correction_keeps_its_device_length():
+@pytest.mark.parametrize("window", [None, 12])
+def test_a_rewrite_of_a_row_holding_a_correction_keeps_its_device_length(window):
     """At lag 2 a row runs a step while the last one's correction is held: a rewrite of it then (its pages moved,
-    say) writes everything but its length, which only the device holds."""
-    node = _Node(lag=2)
-    node.prefill(1, 5)
+    say) writes everything but its length, which only the device holds, and a window group's ring from its first page
+    on."""
+    node = _Node(lag=2, window=window)
+    node.prefill(1, 5 if window is None else 45)
     node.step([1], {1: 1})
     node.step([1], {1: 2})
     assert node.kv.resident_held() == {1}
@@ -359,7 +447,7 @@ def test_flashinfer_runs_a_resident_verify_step_only_on_fa3():
     from mstar.engine.resources.attn.flashinfer import FlashInferManager
 
     manager = FlashInferManager.__new__(FlashInferManager)
-    manager._window_left, manager._verify_span = -1, SPAN
+    manager._window_left, manager._verify_span, manager._block_launch, manager._group_idx = -1, SPAN, False, 0
     for hide_last, fa3, refused in ((0, False, "verify steps of 4"), (1, False, "verify steps of 4"),
                                     (0, True, None), (1, True, None)):
         manager._hide_last, manager._verify_fa3 = hide_last, fa3
@@ -456,14 +544,14 @@ def test_the_span_kernels_match_the_torch_ops():
         gather_column(store, slots, stride, 1, positions, plus=torch.tensor([10, 20, 30, 0], device=device), span=SPAN)
         tables = SimpleNamespace(
             planner=SimpleNamespace(store=store), page_size=4, key="kv",
-            block_table=SimpleNamespace(stride=stride, col=3), kv_len=SimpleNamespace(stride=stride, col=1),
+            block_table=SimpleNamespace(stride=stride, col=3), kv_len=SimpleNamespace(stride=stride, col=1), windows=(),
         )
         kv_len = torch.zeros(4, dtype=torch.long, device=device)
         pages = torch.zeros(4 * SPAN, dtype=torch.long, device=device)
         offsets = torch.zeros(4 * SPAN, dtype=torch.long, device=device)
         step = SimpleNamespace(
             slots=slots, bucket=SimpleNamespace(bs=4), buffers=SimpleNamespace(kv_len={"kv": kv_len}),
-            streams={"kv": SimpleNamespace(reads=False, span=SPAN)}, block_tables={},
+            streams={"kv": SimpleNamespace(reads=False, span=SPAN)}, block_tables={}, group_tables={},
         )
         KVResidentTables.gather(tables, step, pages, offsets)
         advance_column(store, slots, stride, 1, by=torch.tensor([2, SPAN, 1, 5], device=device))

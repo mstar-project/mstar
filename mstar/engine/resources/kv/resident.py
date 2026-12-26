@@ -1,16 +1,20 @@
 """The KV pool's resident tables: each request's block table row and stored length."""
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+
 import numpy as np
 import torch
 import triton
 import triton.language as tl
 
-from mstar.engine.resources.kv.plan import PagedIndptrs
+from mstar.engine.resources.kv.plan import SINK_PAGE, PagedIndptrs
 from mstar.engine.resources.resident import (
     CapturedResidentStep,
     ResidentPlan,
     ResidentPlanner,
+    ResidentTable,
     ResidentWrites,
     advance_column,
     gather_column,
@@ -29,6 +33,99 @@ def _gather_write_slots_kernel(
     n = tl.load(kv_len_ptr + i) + t % SPAN
     tl.store(page_ptr + t, tl.load(store_ptr + tl.load(slots_ptr + i) * STRIDE + BLOCK + n // PAGE))
     tl.store(offset_ptr + t, n % PAGE)
+
+
+def gather_rows(
+    store: torch.Tensor, slots: torch.Tensor, kv_len: torch.Tensor, table: ResidentTable, ring: int, page_size: int,
+    span: int, window: int, out_table: torch.Tensor, out_lens: torch.Tensor, out_cu: torch.Tensor, pad: int = 0,
+) -> None:
+    """An attention's rows of a resident step appending ``span`` entries a row, off the device's lengths and a group's
+    ``table`` (logical page ``p`` of a row at column ``p``, or with ``ring`` at ``p % ring``): each row's pages from the
+    one holding the first key it sees, ``window`` keys back (0: every key) from its first query, its key count with its
+    entries from that page on, and in ``out_cu``, ``rows + 1`` long, its queries' offsets. ``pad`` columns past a
+    row's pages hold ``SINK_PAGE``, for a kernel whose last key block reads past them; later columns keep what they
+    held, which no kernel reads."""
+    rows, width = out_table.shape
+    end = kv_len[:rows] + span
+    first = torch.clamp(kv_len[:rows] - window + 1, min=0) // page_size if window else torch.zeros_like(end)
+    out_lens.copy_(end - first * page_size)
+    out_cu.copy_(torch.arange(rows + 1, device=store.device) * span)
+    j = torch.arange(width, device=store.device)
+    col = first[:, None] + j
+    pages = (end[:, None] + page_size - 1) // page_size - first[:, None]
+    keep = j < pages
+    if ring:
+        col = col % ring
+    else:
+        keep &= col < table.width
+    cells = slots[:rows, None] * table.stride + table.col + torch.where(keep, col, 0)
+    sink = (j >= pages) & (j < pages + pad)
+    out_table.copy_(torch.where(keep, store[cells], torch.where(sink, SINK_PAGE, out_table.long())))
+
+
+@dataclass(frozen=True, slots=True)
+class GroupTable:
+    """One group's block table of a pool, as an attention reading that group addresses it: the table of its pages in
+    ``page_size`` pages, logical page ``p`` of a row at column ``p``, or with ``ring`` at ``p % ring``."""
+    table: ResidentTable
+    page_size: int
+    ring: int = 0
+
+
+class _WindowGroup:
+    """A later group of a pool (`PagedKVConfig.groups`), which keeps a window: its pages in a ring of ``ring``
+    columns a row, logical page ``p`` (a page of the row's absolute positions) at column ``p % ring``.
+
+    The window releases the front of its stream at each commit, and the host's commit runs ahead of the
+    device under a verify planned ahead, so a row addressed from its first held page would shift under the graph.
+    By logical page, a release writes nothing: a released page's column is only overwritten by the page
+    ``ring`` further, which no step stages while a step still reads it, since a step reads and stages
+    only pages from the row's first held page (the host's, which no device read precedes: the window's retention
+    keeps the unsettled tails, `PagedKVConfig.keep_window`) to its last, at most ``ring`` of them. The released page
+    itself goes back to the pool at once: that relies on whatever writes a page next (a later step, a prefill)
+    running on the compute stream behind the steps that still read it."""
+
+    __slots__ = ("page_size", "ring", "table", "host_end", "new_cols")
+
+    def __init__(self, planner: ResidentPlanner, page_size: int, ring: int):
+        self.page_size = page_size
+        self.ring = ring
+        self.table = planner.table(ring)
+        # one past the last logical page each row holds in its ring
+        self.host_end = np.zeros(planner.max_slots, dtype=np.int64)
+        self.new_cols = (planner.max_span + page_size - 2) // page_size + 1
+
+    def held(self, released: int, pages: Sequence[int], last: int) -> int:
+        """The logical page a stream that released ``released`` tokens holds first in ``pages``, once they are known
+        to reach page ``last`` and to fit the ring."""
+        first = released // self.page_size
+        if last - first > min(self.ring, len(pages)):
+            raise ValueError(f"a window group's row needs logical pages {first} to {last - 1}, and its stream holds "
+                             f"{len(pages)} in a ring of {self.ring} columns")
+        return first
+
+    def write_slots(
+        self, store: torch.Tensor, slots: torch.Tensor, kv_len: torch.Tensor, span: int, token_to_page: torch.Tensor,
+        token_to_cache: torch.Tensor,
+    ) -> None:
+        """Where entry ``j`` of row ``i`` goes, at the row's length plus ``j``: its page, off the row's ring, and its
+        offset in the page."""
+        at = (kv_len[:, None] + torch.arange(span, device=kv_len.device)).reshape(-1)
+        col = torch.div(at, self.page_size, rounding_mode="floor") % self.ring + self.table.col
+        torch.index_select(store, 0, slots.repeat_interleave(span) * self.table.stride + col,
+                           out=token_to_page[: at.numel()])
+        token_to_cache[: at.numel()].copy_(at % self.page_size)
+
+    def row(self, slot: int, end: int, released: int, pages: Sequence[int], writes: ResidentWrites) -> None:
+        """``slot``'s ring whole, up to the page of entry ``end - 1``: a run of its columns, two where they wrap."""
+        last = -(-end // self.page_size)
+        at = first = self.held(released, pages, last)
+        while at < last:
+            col = at % self.ring
+            stop = min(last, at + self.ring - col)
+            writes.run(slot, self.table.col + col, list(pages[at - first: stop - first]))
+            at = stop
+        self.host_end[slot] = last
 
 
 class KVResidentTables:
@@ -51,16 +148,24 @@ class KVResidentTables:
     (`correct`). Until then ``host_len`` runs ahead of the device's, so the
     columns it stages cover every entry the device writes, and a rewrite of
     the row keeps the device's length cell (`ResidentWrites.held`).
+
+    A pool of several groups (sliding-window layers beside full ones) keeps one length a row, which every group
+    shares, and a block table a group: the first group's as above, and each window group's as a ring
+    (`_WindowGroup`), ``windows`` giving each one's (page size, ring columns).
     """
 
-    def __init__(self, planner: ResidentPlanner, key: str, page_size: int, max_pages: int):
+    def __init__(
+        self, planner: ResidentPlanner, key: str, page_size: int, max_pages: int,
+        windows: Sequence[tuple[int, int]] = (),
+    ):
         self.planner = planner
         self.key = key
         self.page_size = page_size
         self.block_table = planner.table(max_pages)
         # a row's entries of one step reach at most this many columns past the one it holds last
         self.new_cols = (planner.max_span + page_size - 2) // page_size + 1
-        self.kv_len = planner.length_table(key, self.new_cols)
+        self.windows = tuple(_WindowGroup(planner, page, ring) for page, ring in windows)
+        self.kv_len = planner.length_table(key, self.new_cols + sum(w.new_cols for w in self.windows))
         self.host_len = np.zeros(planner.max_slots, dtype=np.int64)
         self.host_cols = np.zeros(planner.max_slots, dtype=np.int64)
         self._qo_indptr: dict[int, torch.Tensor] = {}
@@ -70,19 +175,21 @@ class KVResidentTables:
 
     def row(
         self, stored_len: int, pages: list[int], slot: int, row: list[int], writes: ResidentWrites,
-        keep_len: bool = False,
+        keep_len: bool = False, windows: Sequence[tuple[int, Sequence[int]]] = (),
     ) -> None:
         """The cells of a stream about to append its step's span a row, or to
         be read. Its host mirrors move here, not at the flush: a plan that never
         runs leaves the row stale. With ``keep_len`` the device's length cell
         stays as it is: a row holding a verify correction, which only it holds
-        the length after."""
+        the length after. ``windows``: its (tokens released, pages) in each
+        window group."""
         if len(pages) > self.block_table.width:
             raise ValueError(f"{len(pages)} pages of a stream don't fit a block table row of {self.block_table.width}")
         page = self.page_size
         stream = writes.streams[self.key]
         # a stream that appends holds the pages its next entries go to, too: its span each replay
-        cols = -(-stored_len // page) if stream.reads else (stored_len + stream.span * writes.repeats - 1) // page + 1
+        end = stored_len + (0 if stream.reads else stream.span * writes.repeats)
+        cols = -(-end // page)
         if keep_len:
             writes.kept.append(self.kv_len.col)
         else:
@@ -90,6 +197,8 @@ class KVResidentTables:
         writes.kv_len[self.key] = stored_len
         if cols:
             writes.run(slot, self.block_table.col, pages[:cols])
+        for group, (released, held) in zip(self.windows, windows, strict=True):
+            group.row(slot, end, released, held, writes)
         self.host_len[slot] = stored_len
         self.host_cols[slot] = cols
 
@@ -115,7 +224,10 @@ class KVResidentTables:
             if slot is not None:
                 self.host_len[slot] += delta
 
-    def stage_step(self, plan: ResidentPlan, stream_len, stream_pages, rewrite) -> None:
+    def stage_step(
+        self, plan: ResidentPlan, stream_len, stream_pages, rewrite,
+        window_pages: Callable[[int, int], tuple[int, Sequence[int]]] | None = None,
+    ) -> None:
         """Bring each row's columns up to this step. The usual case, one new
         column, rides the graph's scatter, ahead of its gather: only columns
         past the row's length change, so a step still replaying reads none of
@@ -124,7 +236,10 @@ class KVResidentTables:
 
         A stream the step only reads moves only under a host-planned step, so
         just the rows one moved are compared, and one that changed is
-        rewritten whole."""
+        rewritten whole.
+
+        ``window_pages(rid, g)``: window group ``g``'s (tokens released, pages) of ``rid``'s stream, whose ring takes
+        each new logical page at its column."""
         if plan.writes.streams[self.key].reads:
             slot_of = self.planner.slot_of
             for rid in plan.moved:
@@ -140,8 +255,6 @@ class KVResidentTables:
         span = plan.writes.streams[self.key].span
         need = (self.host_len[slots] + span * plan.repeats - 1) // self.page_size + 1
         rows = np.flatnonzero(need > cols)
-        if not rows.size:
-            return
         for i in rows.tolist():
             rid, slot, first, last = plan.rids[i], int(slots[i]), int(cols[i]), int(need[i]) - 1
             if last >= self.block_table.width:
@@ -153,7 +266,27 @@ class KVResidentTables:
                 pages = stream_pages(rid)
                 for col in range(first, last + 1):
                     plan.writes.put(self.block_table.cell(slot, col), pages[col])
-        plan.crossed[self.key] = (rows, need[rows])
+        if rows.size:
+            plan.crossed[self.key] = (rows, need[rows])
+        for g, group in enumerate(self.windows):
+            # a row rewritten above holds its rings already
+            cols = group.host_end[slots]
+            need = -(-(self.host_len[slots] + span * plan.repeats) // group.page_size)
+            rows = np.flatnonzero(need > cols)
+            for i in rows.tolist():
+                rid, slot, last = plan.rids[i], int(slots[i]), int(need[i])
+                released, pages = window_pages(rid, g)
+                held = group.held(released, pages, last)
+                # pages the window released before the row's first are no step's
+                first = max(int(cols[i]), held)
+                if last - first > group.new_cols:
+                    plan.taken.add(rid)
+                    rewrite(rid, slot, plan.writes)
+                    continue
+                for page in range(first, last):
+                    plan.writes.put(group.table.cell(slot, page % group.ring), pages[page - held])
+            if rows.size:
+                plan.crossed[(self.key, g)] = (rows, need[rows])
 
     def decode_indptrs(self, plan: ResidentPlan, bs: int) -> PagedIndptrs:
         """The host half of a step whose graph builds the page arrays: each
@@ -195,16 +328,24 @@ class KVResidentTables:
         if crossed is not None:
             rows, need = crossed
             self.host_cols[plan.slots[rows]] = need
+        for g, group in enumerate(self.windows):
+            crossed = plan.crossed.get((self.key, g))
+            if crossed is not None:
+                rows, need = crossed
+                group.host_end[plan.slots[rows]] = need
 
     def gather(
         self, step: CapturedResidentStep, token_to_page: torch.Tensor | None, token_to_cache: torch.Tensor | None,
+        windows: Sequence[tuple[torch.Tensor, torch.Tensor]] = (),
     ) -> None:
         """The rows' stored lengths, and where each of their entries goes
-        unless the step only reads. The planner has scattered the step's single
-        cells already."""
+        unless the step only reads: in the first group's pages, and in each window group's (``windows``, its pages and
+        offsets of each entry). The planner has scattered the step's single cells already."""
         store, table = self.planner.store, self.block_table
         stride, page_size = table.stride, self.page_size
         step.block_tables[self.key] = table
+        step.group_tables[self.key] = (GroupTable(table, page_size),
+                                       *(GroupTable(w.table, w.page_size, w.ring) for w in self.windows))
         kv_len = step.buffers.kv_len[self.key]
         gather_column(store, step.slots, stride, self.kv_len.col, kv_len)
         stream = step.streams[self.key]
@@ -212,6 +353,8 @@ class KVResidentTables:
         if stream.reads:
             return
         span, bs = stream.span, step.bucket.bs
+        for group, (pages, offsets) in zip(self.windows, windows, strict=True):
+            group.write_slots(store, step.slots, kv_len, span, pages, offsets)
         if store.is_cuda:
             _gather_write_slots_kernel[(bs * span,)](
                 step.slots, kv_len, store, token_to_page, token_to_cache,

@@ -8,6 +8,7 @@ a linear-attention resource is the wrapper planned against it.
 from __future__ import annotations
 
 import logging
+import math
 import threading
 from collections import OrderedDict
 from collections.abc import Collection, Mapping, Sequence
@@ -264,7 +265,8 @@ class RecurrentStatePool(Resource):
 
         # Snapshots:
         # `_kv` is the KV cache whose page keys name them, None while they are off.
-        # `_grid` is the tokens between them: where a hit on `_kv` can end (`KVManager.hit_unit`).
+        # `_grid` is the tokens between them: the least common multiple of `_kv`'s pages and every peer's
+        #   (`RecurrentStateConfig.kv_peers`), where the length a hit agrees on ends a page of each.
         # `_snap_meta` maps a filed slot to its key and whether it is a decode snapshot (a reply's),
         # least recently filed or restored first. Eviction takes a reply's first.
         # `_snap_refs` counts the leases and restores holding a slot, which eviction skips.
@@ -835,18 +837,19 @@ class RecurrentStatePool(Resource):
 
     def bind_dependencies(self, resources: Mapping[str, Resource]) -> None:
         if self.config.kv_cache in resources:
-            self.bind_kv(resources[self.config.kv_cache])
+            self.bind_kv(resources[self.config.kv_cache], [resources[key] for key in self.config.kv_peers])
 
     def keyed_walks(self, label: str) -> frozenset[str]:
         """The walks the KV cache keys under ``label``, none while snapshots are off."""
         return self._kv.keyed_walks(label) if self._kv is not None else frozenset()
 
-    def bind_kv(self, kv: "KVManager") -> None:
+    def bind_kv(self, kv: "KVManager", peers: Sequence["KVManager"] = ()) -> None:
         """Key snapshots by the page chains of ``kv``, the cache `config.kv_cache` names, and place them where a hit
-        on it can end: a boundary of every group's pages (`KVManager.hit_unit`), which is its page unless it keeps
-        windows in pages of other sizes. A pool with no snapshot slots keys none."""
+        on it and on each of ``peers`` (`config.kv_peers`) can end: a boundary of every group's pages in each
+        (`KVManager.hit_unit`), which is its page unless it keeps windows in pages of other sizes. A pool with no
+        snapshot slots keys none."""
         self._kv = kv if self.config.prefix_slots else None
-        self._grid = kv.hit_unit
+        self._grid = math.lcm(kv.hit_unit, *(peer.hit_unit for peer in peers))
         if self._kv is not None:
             kv.bind_snapshots(self)
         self._check_snapshot_chunk()
@@ -1477,8 +1480,9 @@ class RecurrentStatePool(Resource):
 
     def max_repeats(self, step, ctx) -> int:
         """A row's state is updated in place, at its slot. While prefix snapshots
-        are on, a run ends on each keyed row's next snapshot grid point, where commit
-        snapshots it: a replay can't stop to copy the state mid-run."""
+        are on, a run ends on the next snapshot grid point of each keyed row whose walk
+        the KV cache keys, where commit snapshots it: a replay can't stop to copy
+        the state mid-run. Keys that stop at the prompt (a verify step's) cut none."""
         if self._kv is None:
             return ANY_REPEATS
         page = self._grid
@@ -1487,7 +1491,8 @@ class RecurrentStatePool(Resource):
             for segment in step.segments or ():
                 labels = self._slots.get(segment.request_id)
                 slot = labels.get(segment.label) if labels else None
-                if slot is not None and (segment.request_id, segment.label) in self._keyed:
+                if (slot is not None and (segment.request_id, segment.label) in self._keyed
+                        and ctx.walk_of(segment.request_id) in self.keyed_walks(segment.label)):
                     room = min(room, page - slot.tokens % page)
         return room
 

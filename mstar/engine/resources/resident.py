@@ -258,6 +258,8 @@ class CapturedResidentStep:
     streams: Mapping[str, ResidentStream]
     # each KV pool's block table, by resource key, for attention that reads a row's pages itself
     block_tables: dict[str, ResidentTable] = field(default_factory=dict)
+    # and the table of each of the pool's groups (`kv.resident.GroupTable`), the first one's among them
+    group_tables: dict[str, tuple] = field(default_factory=dict)
     # How each attention read its pages: off the tables alone, or through a
     # host plan of the step. Nothing plans the bucket only if none needed one.
     reads_tables: bool = False

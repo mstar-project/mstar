@@ -113,6 +113,9 @@ class SamplerSpec(NodeResourceSpec):
     # The drafts each verify step checks per row (`SamplerResource.verify`), 0 on a node that doesn't verify. Fixed
     # per node, so every rank moves a row's offsets by the same stride.
     verify_draft_tokens: int = 0
+    # On a node that verifies, the lean twin holds the steps whose rows use no top-k, top-p or min-p, and leaves out
+    # those kernels, instead of the steps whose rows all sample greedily (`Model.kernel_settings`).
+    unfiltered_lean: bool = False
 
     def apply_yaml_overrides(
         self, enable_logprobs: bool | None = None, enable_processed_logprobs: bool | None = None,

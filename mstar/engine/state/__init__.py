@@ -97,8 +97,8 @@ from mstar.engine.state.state_op import state_op
 # picks its table by, until the engine reads that length off the request's layout. `PREFILL_CHUNK_TOKENS` bounds
 # the rows of one sparse prefill step. One model lays a read's bias out by the rows its kernel attends, with
 # `read_rows`, frozen once a second does. `ShortConv`, `short_conv`, `ShortConvAddress`, `short_conv_address` and
-# `short_conv_store_tail` stay out beside `read_rows` until the engine owns a ring layout: one model's kernels read
-# and write the ring themselves.
+# `short_conv_store_tail` stay out beside `read_rows` until the engine owns a ring layout: one model's kernels read and
+# write the ring themselves.
 __all__ = [
     "Array",
     "ArrayStep",
