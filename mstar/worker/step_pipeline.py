@@ -128,6 +128,8 @@ class StepPipeline:
         # row in it.
         self.in_flight_rids: set[int] = set()
         scheduler.in_flight_rids = self.in_flight_rids
+        # Rows off their queues until this pipeline has the batch or the speculation that owns them.
+        scheduler.building_batch: ScheduledBatch | None = None
 
     # -- the loop --------------------------------------------------------------
 
@@ -197,6 +199,7 @@ class StepPipeline:
         # to the fresh path below for a step that can't (not AR, loop ended).
         speculation, yield_away_from_target = self.speculator.build(self.pending)
         self._speculation = speculation
+        self.scheduler.building_batch = None
         self._decided = self.pending
         if speculation is not None and speculation.tp_seq >= 0 and not self.is_tp_follower:
             self._committed = speculation.tp_seq
@@ -232,6 +235,7 @@ class StepPipeline:
         with profiler.span("worker.schedule"):
             batch = self._next_batch(yield_away_from_target)
         self._batch = batch
+        self.scheduler.building_batch = None
         if batch is None or batch.node_name not in self.lockstep.led:
             self.lockstep.flush_moves()
         if batch is None:
@@ -860,6 +864,10 @@ class StepPipeline:
                     "Worker %s discarding failed batch for node %s",
                     self.worker_id, stale.node_name,
                 )
+        # A raise inside Speculator.build leaves the waiting rows off their queues
+        # before it can return a speculation. Fail them as on the fresh path.
+        if batch is None:
+            batch, self.scheduler.building_batch = self.scheduler.building_batch, None
         if batch is not None:
             failed_rids.update(batch.request_to_worker_graph)
             self.executor.clear_in_flight(batch)
