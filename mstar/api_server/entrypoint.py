@@ -67,7 +67,7 @@ from mstar.utils.gc_freeze import freeze_after_setup
 from mstar.utils.generation_kwargs import normalize_generation_kwargs
 from mstar.utils.logging_config import REQUEST_LOGGER, configure_request_log, log_off_thread, quiet_noisy_loggers
 from mstar.utils.orphan import watch_parent
-from mstar.utils.threads import Thread, pin_thread
+from mstar.utils.threads import Thread, pin_thread, warn_if_cpu_governor_scales
 from mstar.validation import positive_int
 
 if TYPE_CHECKING:
@@ -2262,17 +2262,18 @@ def _stop_with(proc, bridge) -> None:
 
 
 def install_deployment_cpus(config: dict) -> None:
-    """Install the deployment's CPU plan for this process, and take the PM QoS
-    hold ``knobs: idle_hold: qos`` asks for. Run once, by the process that
-    starts the conductor (this server, or the Dynamo worker in its place),
-    before any pool thread: the pools are sized from the CPUs it leaves
-    unpinned."""
+    """Install the deployment's CPU plan for this process, take the PM QoS
+    hold ``knobs: idle_hold: qos`` asks for, and warn about a CPU governor
+    that slows idle cores. Run once, by the process that starts the conductor
+    (this server, or the Dynamo worker in its place), before any pool thread:
+    the pools are sized from the CPUs it leaves unpinned."""
     try:
         cpus.install(deployment_cpu_plan(config))
     except cpus.CpuPlanError as e:
         raise SystemExit(f"mstar: {e}") from None
     if knobs.idle_hold() == "qos":
         logger.info(cpus.hold_idle())
+    warn_if_cpu_governor_scales()
 
 
 def _ws_max_size(config: dict) -> int:

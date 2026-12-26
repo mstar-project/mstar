@@ -16,18 +16,58 @@ theirs on the process mask; ruff refuses a bare ``threading.Thread`` or
 """
 from __future__ import annotations
 
+import logging
 import os
+import sys
 import threading
+from collections import Counter
 from collections.abc import Callable, Collection
 from concurrent.futures import Future, ThreadPoolExecutor
+from pathlib import Path
 
 from mstar.utils.cpus import PINNABLE
+
+logger = logging.getLogger(__name__)
 
 # ATen splits an op into chunks of at least this many elements per thread
 _INTRA_OP_GRAIN = 32768
 
 # the process mask, recorded by the first pin, for the threads started later
 _process_mask: frozenset[int] | None = None
+
+# set by the first ``warn_if_cpu_governor_scales`` call of the process
+_governor_checked = False
+
+
+def warn_if_cpu_governor_scales(sysfs_root: Path = Path("/sys/devices/system/cpu")) -> None:
+    """Warn, once per process, when a CPU's frequency governor is not
+    ``performance``. The step threads sleep between handoffs, so another
+    governor can see their cores as idle and lower the clock. Silent where
+    sysfs lists no governor (a VM, a container that hides it, not Linux)."""
+    global _governor_checked
+    if _governor_checked or sys.platform != "linux":
+        return
+    _governor_checked = True
+    try:
+        paths = list(sysfs_root.glob("cpu[0-9]*/cpufreq/scaling_governor"))
+    except OSError:
+        return
+    cores: Counter[str] = Counter()
+    for path in paths:
+        try:
+            governor = path.read_text().strip()
+        except OSError:  # an offline CPU
+            continue
+        if governor:
+            cores[governor] += 1
+    scaling = sorted(cores.keys() - {"performance"})
+    if scaling:
+        logger.warning(
+            "CPU frequency governor %s on %d of %d cores: it can lower the clock of cores it sees as idle, which "
+            "raises latency and cuts throughput. Set `performance` on the host (`cpupower frequency-set -g "
+            "performance`), or under schedutil raise the server's minimum utilization clamp (uclamp_min)",
+            ", ".join(scaling), sum(cores[governor] for governor in scaling), cores.total(),
+        )
 
 
 def pin_thread(cpus: Collection[int], process_mask: Collection[int]) -> None:
