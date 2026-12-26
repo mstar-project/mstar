@@ -4,7 +4,8 @@ model: "glm5_next"
 max_seq_len: 2048
 max_concurrent_requests: 64
 tp_allreduce: "flashinfer"
-tp_allreduce_max_kb: 32768
+# 4x H200, FlashInfer 0.7.6.post1: its all-reduce beats NCCL to 4 MiB (59 vs 65 us), NCCL from 5 MiB (68 vs 75 us)
+tp_allreduce_max_kb: 4096
 model_kwargs:
   moe_quant_kernel: "auto"
   prefill_graphs: true
