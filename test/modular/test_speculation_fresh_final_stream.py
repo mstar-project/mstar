@@ -26,6 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import torch  # noqa: E402
 
 from mstar.conductor.request_info import CurrentForwardPassInfo  # noqa: E402
+from mstar.engine.chunking import ChunkRange  # noqa: E402
 from mstar.graph.runtime.base import (  # noqa: E402
     ColumnarEdgeSpecs,
     SpeculationOutput,
@@ -33,7 +34,7 @@ from mstar.graph.runtime.base import (  # noqa: E402
 )
 from mstar.streaming.chunk_policy import FixedChunkPolicy  # noqa: E402
 from mstar.testing_utils.worker import make_services  # noqa: E402
-from mstar.worker.batch_builder import StepPick  # noqa: E402
+from mstar.worker.batch_builder import StepPick, fill_token_budget_in_start_order  # noqa: E402
 from mstar.worker.micro_scheduler import (  # noqa: E402
     ChainPick,
     MicroScheduler,
@@ -193,3 +194,48 @@ def test_fresh_rid_without_a_final_chunk_keeps_its_stream_open():
         assert FRESH in spec.scheduled_batch.request_to_worker_graph
         assert not spec.node_batch.final_stream_rids
         assert not spec.node_batch.partition_done_rids
+
+
+def _mid_prefill_speculation(fresh):
+    pending = _pending()
+    pending.graph_walk = pending.batch.graph_walk = "prefill"
+    pending.batch.incomplete_node_rids = {CONTINUING}
+    pending.batch.chunk_ranges = {CONTINUING: ChunkRange(start=0, end=2, total=6, stride=2)}
+
+    def pick_chain_step(target, continuing, mid_prefill, next_iter_of):
+        taken = [row.request_id for row in mid_prefill] + [FRESH]
+        pick = StepPick(taken=taken, continuing=continuing, room=None, held_back=set(), ordered=False)
+        return ChainPick(target, pick, [], mid_prefill)
+
+    scheduler = SimpleNamespace(
+        backlog_splits_from=lambda *a: False,
+        pick_chain_step=pick_chain_step,
+        take_chain_step=lambda chain, *_: fresh,
+        label_for=lambda node, walks: (WALK, {}),
+        rebuilds=Rebuilds({}, {}),
+    )
+    runtime, target = _runtime()
+    runtime.prep_spec_rids = lambda inp: SpeculationPrepOutput([], [], [], ColumnarEdgeSpecs.empty())
+    speculator = _speculator(scheduler, runtime)
+    speculator.chunk_loops.speculated = frozenset({(NODE, pending.graph_walk)})
+    speculator.request_state.get_partition_for_node = lambda node: PART
+    target = target._replace(graph_walk=pending.graph_walk)
+    return speculator._try_speculate_next(pending, SpeculationTarget(target, [CONTINUING]))
+
+
+def test_a_step_the_budget_leaves_with_no_row_of_its_parent_runs_on_its_own():
+    # The decode row takes one token, leaving less than the minimum prefill chunk.
+    taken, dropped = fill_token_budget_in_start_order(
+        [CONTINUING, FRESH], {CONTINUING: 4, FRESH: 1}, {CONTINUING}, budget=2, min_chunk=2,
+    )
+    assert dropped == {CONTINUING}
+    fresh = ScheduledBatch(NODE, WALK, request_to_worker_graph=dict.fromkeys(taken, 0), output_signals=["token"])
+
+    spec = _mid_prefill_speculation(fresh)
+
+    assert spec.is_yield_away and spec.scheduled_batch is fresh
+    assert spec.gave_way
+
+
+def test_a_mid_prefill_step_with_no_scheduled_rows_does_not_speculate():
+    assert _mid_prefill_speculation(None) is None
