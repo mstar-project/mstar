@@ -1349,11 +1349,9 @@ class Conductor:
     def _admit_request(self, body: NewRequestConductor):
         """Dispatch ``body``; if that raises, fail the request instead of dropping it.
 
-        An exception here would otherwise reach the run loop, which only logs
-        it, and the client would wait for its timeout. Before any worker heard
-        of the request, a ``ValueError`` is the client's fault, a 400; an
-        ``APIError`` carries its own status; anything else, a plan the
-        conductor can't run included, is a 500.
+        A queued request is admitted outside the handling of its own message,
+        so nothing else would answer it, and the client would wait for its
+        timeout.
         """
         try:
             self._do_ingest_request(body)
@@ -1361,17 +1359,7 @@ class Conductor:
         except Exception as exc:  # noqa: BLE001
             request_data = self.requests.get(body.request_id)
             if request_data is None or not request_data.dispatched:
-                self._drop_request(body.request_id)
-                if isinstance(exc, ValueError):
-                    self._reject_request(body.request_id, scrub_paths(str(exc)), status=400)
-                    return
-                if isinstance(exc, APIError):
-                    self._reject_request(body.request_id, exc.detail, status=exc.status_code)
-                    return
-                text, _ = client_error_text(
-                    exc, f"Ingest failed for request {body.request_id}", log=logger,
-                )
-                self._reject_request(body.request_id, f"Ingest failed: {text}", status=500)
+                self._refuse_undispatched(body.request_id, exc)
             elif body.request_id not in self.draining:
                 text, _ = client_error_text(
                     exc, f"Ingest failed for request {body.request_id}", log=logger,
@@ -1380,6 +1368,25 @@ class Conductor:
                 self._remove_request(
                     body.request_id, request_data, failure_error=f"Ingest failed: {text}",
                 )
+
+    def _refuse_undispatched(self, request_id: str, exc: Exception) -> None:
+        """Drop a request that no worker heard of, and tell its client why.
+
+        A ``ValueError`` is the client's fault, a 400; an ``APIError`` carries
+        its own status; anything else, a plan the conductor can't run
+        included, is a 500.
+        """
+        self._drop_request(request_id)
+        if isinstance(exc, ValueError):
+            self._reject_request(request_id, scrub_paths(str(exc)), status=400)
+            return
+        if isinstance(exc, APIError):
+            self._reject_request(request_id, exc.detail, status=exc.status_code)
+            return
+        text, _ = client_error_text(
+            exc, f"Ingest failed for request {request_id}", log=logger,
+        )
+        self._reject_request(request_id, f"Ingest failed: {text}", status=500)
 
     def _reject_request(self, request_id: str, error: str, status: int):
         """Fail a request that was never dispatched to any worker.
@@ -2554,8 +2561,21 @@ class Conductor:
                         self._route_message(message, done_partition_forwards)
                     except Exception as exc:
                         step = f"handling {_message_name(message)}"
+                        # getattr: a raise in this handler would drop the
+                        # rest of the batch.
+                        new_request = (
+                            getattr(message, "message_type", None)
+                            == ConductorMessageType.NEW_REQUEST
+                        )
                         for request_id in _message_request_ids(message):
-                            self._fail_after_error(request_id, step, exc)
+                            if not new_request or request_id in self.requests:
+                                self._fail_after_error(request_id, step, exc)
+                                continue
+                            # Not registered, so there is nothing to drain.
+                            try:
+                                self._refuse_undispatched(request_id, exc)
+                            except Exception:
+                                logger.exception("Could not fail request %s", request_id)
 
                 completed_requests = []
 

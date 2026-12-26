@@ -293,6 +293,35 @@ def test_a_drain_send_that_raises_is_finished_by_the_drain_ttl(monkeypatch):
     ]
 
 
+@pytest.mark.parametrize(
+    ("error", "status", "message"),
+    [
+        (RuntimeError, 500, r"Ingest failed: internal error \(error id [0-9a-f]{12}\)"),
+        (ValueError, 400, r"cannot read x\.bin"),
+    ],
+)
+def test_new_request_error_before_registration_reaches_client(error, status, message):
+    new = ConductorMessage(
+        message_type=ConductorMessageType.NEW_REQUEST,
+        body=SimpleNamespace(request_id="new"),
+    )
+    c = _conductor([new, _done("good")], requests={"good": _request()})
+
+    def _raise(body):
+        raise error("cannot read /srv/models/x.bin")
+    c._ingest_request = _raise
+    _run(c)
+    failed = _to_client(c, "request_failed")
+    assert set(failed) == {"new"}
+    assert failed["new"].status == status
+    assert re.fullmatch(message, failed["new"].error_message)
+    assert (PREPROCESS, "new") in [
+        (entity, m.body.request_id) for entity, m in c.sent
+        if m.message_type == WorkerMessageType.REMOVE_REQUEST
+    ]
+    assert "good" in _to_client(c, "request_complete")
+
+
 def test_a_base_exception_is_not_swallowed():
     c = _conductor(
         [_done("bad"), _done("good")],
