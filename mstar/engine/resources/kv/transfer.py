@@ -788,7 +788,12 @@ class KVTransferManager:
         # the engines read the KV tensor's pages alone (``PagedKVConfig.aux_planes`` stay behind)
         self._aux_planes = sorted(kv_cache.aux)
 
-        if isinstance(
+        if not needs_remote_transfer:
+            # Neither registered nor shared: the storage moves when the pool grows at boot, and Mooncake would
+            # refuse whatever the allocator puts at the old address. A freed IPC-shared cache stays allocated in
+            # torch's IPC limbo, whose destructor makes CUDA calls after c10's statics are gone.
+            self._kv_transfer_engine = LocalOnlyKVTransferEngine()
+        elif isinstance(
             transfer_engine_info.transfer_engine, MooncakeTransferEngine
         ):
             self._kv_transfer_engine = MooncakeKVTransferEngine(
@@ -799,11 +804,7 @@ class KVTransferManager:
         elif isinstance(
             transfer_engine_info.transfer_engine, LocalTransferEngine
         ):
-            if not needs_remote_transfer:
-                # not shared: a freed IPC-shared cache stays allocated in torch's IPC
-                # limbo, whose destructor makes CUDA calls after c10's statics are gone
-                self._kv_transfer_engine = LocalOnlyKVTransferEngine()
-            elif kv_cache.device.type == "cuda":
+            if kv_cache.device.type == "cuda":
                 self._kv_transfer_engine = CudaIpcKVTransferEngine(kv_cache)
             else:
                 shm_dir = transfer_engine_info.get_shm_dir()

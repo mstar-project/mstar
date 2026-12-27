@@ -1,5 +1,6 @@
 """Cross-attention over a context written once and never extended."""
 
+from functools import partial
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import numpy as np
@@ -20,7 +21,7 @@ from mstar.engine.resources.attn.config import (
     CrossAttentionSpec,
     refuse_context_only,
 )
-from mstar.engine.resources.attn.workspace import Workspace, WorkspacePool
+from mstar.engine.resources.attn.workspace import Workspace
 from mstar.engine.resources.attn.wrappers import (
     FlashInferDecodeWrapper,
     FlashInferPrefillWrapper,
@@ -347,7 +348,8 @@ class FlashInferCrossManager(CrossAttentionManager):
             backend=backend
         )
 
-        self._workspaces = WorkspacePool(device, owner=kv_cache)
+        self._workspace = Workspace.for_device(
+            device, kv_cache, group=kv_config.num_qo_heads // kv_config.num_kv_heads)
 
     def resident_refusal(self) -> str | None:
         if self._query_kv_cache_name == self._kv_cache_name:
@@ -389,10 +391,7 @@ class FlashInferCrossManager(CrossAttentionManager):
         refuse_context_only(step, type(self).__name__)
         self.reset_default_cursors()
         lease = ctx.slot_lease
-        assert not ctx.is_preplan or lease is not None, (
-            "preplan requires a captured graph step: an eager wrapper shares its "
-            "workspace with the captured one on the same slot"
-        )
+        assert not ctx.is_preplan or lease is not None, "preplan requires a captured graph step"
         assert not (self._preplanned and ctx.is_preplan), (
             "cross attention preplan is already pending; clear_preplan before "
             "planning a different step ahead"
@@ -408,8 +407,8 @@ class FlashInferCrossManager(CrossAttentionManager):
         context_out = self._context_output(ctx)
         context_views = None
         context_rids = None
-        # a preplan leases a different cg slot, so its wrappers and workspaces
-        # are disjoint from the ones the in-flight forward reads
+        # a preplan leases a different cg slot, so its wrappers are disjoint
+        # from the ones the in-flight forward reads
         plan_states = self._preplan_states if ctx.is_preplan else self._current_plan_states
 
         plan_states.clear()
@@ -513,30 +512,34 @@ class FlashInferCrossManager(CrossAttentionManager):
                 )
             else:
                 # built on first plan for the key; see FlashInferManager._cg_wrapper
-                workspace = self._workspaces.get(plan_label, lease.slot)
+                workspace = self._workspace
                 # rows with one cached context (a prefix hit, a fork) each name its pages, so the
                 # step's index list can outgrow the pool
-                max_num_pages = captured_page_capacity(num_rows, lease.bucket.num_tokens, self._kv_config)
-                kv_kwargs = {**self._wrapper_kv_kwargs, "max_num_pages": max_num_pages}
+                capacity = partial(captured_page_capacity, num_rows, lease.bucket.num_tokens, self._kv_config)
+                kv_kwargs = {**self._wrapper_kv_kwargs, "max_num_pages": capacity()}
+                # One list per bucket. A step whose rows didn't change skips its plan and reads the page ids its
+                # bucket's last plan wrote.
+                page_list = workspace.page_list((plan_label, lease.slot, lease.bucket), num_rows, capacity)
                 if decode:
-                    wrapper = self._decode_wrapper(workspace, kv_kwargs, batch_size=num_rows, accelerator_graph=True)
+                    wrapper = self._decode_wrapper(
+                        workspace, kv_kwargs, batch_size=num_rows, page_list=page_list, accelerator_graph=True,
+                    )
                 else:
                     wrapper = FlashInferPrefillWrapper(
                         workspace_buffer=workspace,
                         batch_size=num_rows,
                         max_total_tokens=lease.bucket.num_tokens,
+                        page_list=page_list,
                         accelerator_graph=True,
                         **kv_kwargs,
                     )
                 self._cg_plan_states[key] = wrapper
             return key, wrapper
 
-        # slotted like the captured one, and on the same workspace; see
-        # `FlashInferManager._eager_wrapper`
         key = EagerSlotKey(label=plan_label, slot=slot, is_decode=decode)
         wrapper = self._eager_plan_states.get(key)
         if wrapper is None:
-            workspace = self._workspaces.get(plan_label, slot)
+            workspace = self._workspace
             if decode:
                 wrapper = self._decode_wrapper(workspace, self._wrapper_kv_kwargs)
             else:

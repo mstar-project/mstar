@@ -16,14 +16,15 @@ node_groups:
   # encoder runs once per request, then idles.
   - node_names: [LLM, vision_encoder]
     ranks: [0]
+# The KV pool takes what boot leaves of this share of the GPU. The rest is for what boot can't
+# measure, mostly images.
+gpu_memory_fraction: 0.9
 resources:
+  kv_cache:
+    # shared by KV and the GDN states prompts save for the prefix cache, 13 pages each
+    max_num_pages: auto
   gdn_state:
     max_slots: 129
-    # GDN state snapshots at page boundaries for the prefix cache, kept across requests and
-    # evicted oldest first, replies before prompts. A prefill keeps up to two, plus one per
-    # chunk the step budget cuts (each earlier one evicted first), and each takes a request
-    # slot's memory.
-    prefix_slots: 128
     # state_dtype: bfloat16  # default: the checkpoint's mamba_ssm_dtype (float32)
 
 # The vision regions compile at start-up; these two sizes (64 and 608 image

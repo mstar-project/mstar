@@ -390,7 +390,7 @@ def _engine(rank, group, kv, prefix_cache, graph_runtime):
         kv.journal = partial(engine._journal, pool=KV)
     else:
         engine._tp_follower_nodes = {NODE}
-    engine._resources = {KV: kv}
+    engine._resources, engine._resource_nodes = {KV: kv}, {KV: frozenset({NODE})}
     engine._runner = StepRunner(engine._resources, node_resources={NODE: [KV]})
     engine._submodules = {NODE: SubmoduleManagement(
         submodule=sub, forward=sub.forward, forward_batched=sub.forward_batched,
@@ -673,7 +673,7 @@ def _worker(rank, scenario, comm, graph, engine, tm, group):
         get_instance_world_size_for_node=lambda node: 2,
     )
     engine_manager = SimpleNamespace(
-        get_engine=lambda node: engine, warmup_all=lambda: None,
+        get_engine=lambda node: engine, warmup_all=lambda: None, boot_memory=lambda: None,
         remove_request=engine.remove_request,
     )
     w = make_worker(

@@ -73,7 +73,7 @@ class _FakeEngineManager:
         return types.SimpleNamespace(
             check_ready=lambda *a: FULL_ADMIT_OK, drop_cached_prefix=lambda head: None,
             prefix_cache_open=lambda node: self.cache_open, apply_resident_delta=self._apply,
-            residency=lambda node, rid: Residency.RESIDENT,
+            residency=lambda node, rid: Residency.RESIDENT, frees_at_commit=lambda node: False,
         )
 
     def _apply(self, delta, rebuilding, caught_up):
@@ -289,6 +289,7 @@ def _tp_loop(monkeypatch, forward_raises=()):
     loop_sched, state = _scheduler(runtime, StepOrder.TURNS)
     engine = loop_sched.engine_manager.get_engine(LOOP_NODE)
     engine.owes_moves = lambda: False  # the journal holds no moves, so no step with no rows goes out
+    engine.order_host_copies = lambda: None
     sched = make_scheduler(
         engine_manager=types.SimpleNamespace(get_engine=lambda name: engine),
         parallel_leader_nodes={LOOP_NODE}, parallel_nodes={LOOP_NODE},

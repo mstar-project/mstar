@@ -12,6 +12,9 @@ from __future__ import annotations
 
 import random
 import sys
+from array import array
+from collections.abc import Callable
+from dataclasses import replace
 
 sys.path.insert(0, ".")
 
@@ -39,7 +42,7 @@ from test_sampler_admission import _resource as _sampler
 
 from mstar.distributed.communication import CommGroup, JointGroups
 from mstar.engine.resources import StepRunner
-from mstar.engine.resources.base import CachedPrefix, EngineResourceInfo, Resource
+from mstar.engine.resources.base import CachedPrefix, EngineResourceInfo, Rebuild, Resource
 from mstar.engine.resources.kv import manager as manager_mod
 from mstar.engine.resources.kv.arena import new_page_arena
 from mstar.engine.resources.kv.config import (
@@ -61,7 +64,7 @@ from mstar.engine.resources.recurrent.config import (
     RecurrentStep,
 )
 from mstar.engine.resources.recurrent.pool import RecurrentStatePool
-from mstar.engine.resources.step import ASKS, AdmitRuntimeError, Segment, StepContext
+from mstar.engine.resources.step import ASKS, AdmitRuntimeError, Segment, StepContext, SubmoduleStep
 from mstar.model.submodule_base import ARNodeInputs
 
 SEED = 20261022
@@ -191,7 +194,8 @@ def _passing(free: int, head: int, kv=None):
 def _decoding(kv, rid: str, tokens: list[int], cap: int) -> None:
     """A request on ``tokens``, decoding up to ``cap`` tokens."""
     kv.ingest_request(rid, KVReqConfig(
-        prefix_keys={"main": _keys(tokens)}, loop_caps={"decode_loop": cap},
+        prefix_keys={"main": _keys(tokens)}, prefix_tail={"main": tokens[len(tokens) // PAGE_SIZE * PAGE_SIZE:]},
+        loop_caps={"decode_loop": cap},
         kv_layout={"main": StreamLayout(
             (PrefixSpan(len(tokens), len(tokens), WALK),), (("decode_loop", 1),), keyed_spans=1,
         )},
@@ -324,20 +328,28 @@ def test_a_filed_page_remeasures_a_waiting_request_whose_output_fits(monkeypatch
     assert "p" in measured, "a filed page could have raised the hit of a request refused on it, and it wasn't measured"
 
 
-def _with_snapshots(kv) -> RecurrentStatePool:
+def _with_snapshots(kv, shape=(3,)) -> RecurrentStatePool:
     """A Qwen3.5-shaped node: ``kv`` beside a recurrent pool whose snapshots key off ``kv``'s chains."""
     state = RecurrentStatePool(device=torch.device("cpu"), name="state", config=RecurrentStateConfig(
-        num_layers=1, blocks={"state": RecurrentBlockConfig(shape=(3,), dtype=torch.float32)}, max_slots=8,
-        prefix_slots=4, kv_cache="kv",
+        num_layers=1, blocks={"state": RecurrentBlockConfig(shape=shape, dtype=torch.float32)}, max_slots=8,
+        kv_cache="kv",
     ))
     state.bind_kv(kv)
     _RUNNERS[id(kv)] = (kv, StepRunner({"kv": kv, "state": state}, node_resources={NODE: ["kv", "state"]}))
     return state
 
 
+def _saving(state: RecurrentStatePool, kv, rid: str, pages: int) -> Callable[[], bool]:
+    """Take the pages of a state at ``rid``'s chain key ``pages`` pages in, as the admit of a prefill that saves it
+    does. The call it returns files the state, as that step's commit does."""
+    key = kv.chain_key(rid, "main", pages)
+    name = state._states.unfiled(key)
+    taken = state._states.reserve(name)
+    return lambda: state._states.file(name, taken, key)
+
+
 def _snapshot(state: RecurrentStatePool, kv, rid: str, pages: int) -> None:
-    """File a snapshot at ``rid``'s chain key ``pages`` pages in, as a prefill that kept that boundary would."""
-    assert state._index(state._reserve_snapshot(), kv.chain_key(rid, "main", pages))
+    assert _saving(state, kv, rid, pages)()
 
 
 def test_a_passer_stays_inside_its_allotment_when_the_recurrent_pool_cuts_its_hit():
@@ -365,7 +377,202 @@ def test_a_head_is_allotted_the_part_of_its_hit_past_its_newest_snapshot():
     _laid_out(kv, "h", HELD + list(range(2000, 2008)), keyed=True)
 
     assert _ready(kv, "h")
-    assert kv._allotments["h"].pages == 3, "the head's allotment left out hit pages the recurrent pool can't restore"
+    assert kv._allotments["h"].pages == 3 + state._states.pages_each, (
+        "the head's allotment left out hit pages the recurrent pool can't restore, or the state it holds until its "
+        "prefill loads it")
+    state.ingest_request("h")
+    prefix = CachedPrefix("main", len(HELD), len(HELD))
+    assert state.cap_cached_prefix("h", NODE, WALK, prefix).tokens == PAGE_SIZE
+    _laid_out(kv, "next", HELD + list(range(3000, 3008)), keyed=True)
+    assert _ready(kv, "next") and kv._allotments["next"].pages == 3 + state._states.pages_each, (
+        "h lets go of the state once it has loaded it, and next would find no room to hold it")
+
+
+def test_a_declined_hit_leaves_a_request_the_pages_it_was_allotted():
+    """The hit's state keeps the hit's pages from eviction. Given back first, they would look like another request's,
+    and h would lose the pages it now has to write itself."""
+    kv = _manager(max_num_pages=24)
+    state = _with_snapshots(kv)
+    prompt = HELD + list(range(4000, 4008))
+    _laid_out(kv, "h", prompt, keyed=True)
+    state.ingest_request("h")
+    assert _ready(kv, "h")
+    allotted = kv._allotments["h"].pages
+    _prefill(kv, "r", HELD + list(range(1000, 1008)))
+    _snapshot(state, kv, "r", 3)
+    kv.remove_request("r")
+    runner, inputs = _runner(kv), ARNodeInputs(input_seq_len=len(prompt))
+    prefix = runner.resolve_cached_prefix("h", NODE, WALK, inputs)
+    assert prefix.tokens == len(HELD)
+
+    runner.apply_cached_prefix("h", NODE, WALK, inputs, prefix._replace(tokens=0, position=0))
+
+    assert kv._allotments["h"].remaining == allotted
+    kv.assert_pages_conserved()
+
+
+def test_a_state_gets_only_the_pages_left_once_the_kv_hit_is_cut_to_it():
+    """The KV hit can run past the state, onto a page another request holds. The runner cuts the hit to the state, and
+    h then writes that page itself."""
+    kv = _manager(max_num_pages=24)
+    _prefill(kv, "r", HELD + list(range(1000, 1008)))
+    kv.remove_request("r")
+    _laid_out(kv, "h", HELD + list(range(2000, 2008)), keyed=True)
+    assert _ready(kv, "h") and kv._allotments["h"].pages == 4
+    kv.lease_cached_prefix("h", NODE, WALK)
+    stream = kv._streams["h"]["main"]
+    assert len(stream.lease.groups[0]) == 3
+    stream.lent = {stream.lease.groups[0][2]}
+    kv._recount("h")
+
+    assert kv.spare_allotment("h", 3) == 1
+    assert kv.spare_allotment("h", 2) == 0, "h would have two pages to write and one left to write them in"
+    stream.lent = set()
+    kv._recount("h")
+    assert kv.spare_allotment("h", 2) == 0
+    kv._allotments["h"].pages += 1
+    kv._recount("h")
+    assert kv.spare_allotment("h", 2) == 1, "the page the cut gives back is h's to write in"
+
+
+def test_a_request_waiting_for_its_states_pages_is_asked_again_once_the_state_is_evicted():
+    kv = _manager(max_num_pages=32)
+    state = _with_snapshots(kv, shape=(13 * 256,))
+    _prefill(kv, "r", HELD + list(range(1000, 1008)))
+    _snapshot(state, kv, "r", 3)
+    _laid_out(kv, "g", list(range(9000, 9000 + 16 * PAGE_SIZE)))
+    assert _ready(kv, "g")
+    _laid_out(kv, "h", HELD + list(range(2000, 2008)), keyed=True)
+    assert not _ready(kv, "h")
+
+    _grow(kv, "g", 16 * PAGE_SIZE)
+
+    assert state._states.find(kv._streams["r"]["main"].chain.rooted[2]) is None
+    assert _ready(kv, "h"), "h waits for the pages of a state that is gone"
+
+
+def test_a_hit_no_request_holds_still_asks_for_its_state():
+    """A full pool would otherwise admit h with no room to hold the state, and compute a cached prompt again."""
+    kv = _manager(max_num_pages=24)
+    state = _with_snapshots(kv)
+    _prefill(kv, "r", HELD + list(range(1000, 1008)))
+    _snapshot(state, kv, "r", 3)
+    kv.remove_request("r")
+    _laid_out(kv, "h", HELD + list(range(2000, 2008)), keyed=True)
+    assert _ready(kv, "h") and kv._allotments["h"].pages == 4 + state._states.pages_each
+
+
+def test_a_guaranteed_request_holds_its_state_out_of_the_pools_room():
+    """Its allotment is for the pages its walks write, which take no cache hit off it."""
+    kv = _manager(max_num_pages=24)
+    state = _with_snapshots(kv)
+    _prefill(kv, "r", HELD + list(range(1000, 1008)))
+    _snapshot(state, kv, "r", 3)
+    _laid_out(kv, "h", HELD + list(range(2000, 2008)), keyed=True)
+    kv._overrides["h"] = replace(kv._overrides["h"], rebuildable=False)
+    state.ingest_request("h")
+    assert _ready(kv, "h") and "h" in kv._guaranteed
+    prefix = _runner(kv).resolve_cached_prefix("h", NODE, WALK, ARNodeInputs(input_seq_len=len(HELD) + 8))
+    assert prefix.tokens == len(HELD) and state._states.holds("h")
+    assert kv._allotments["h"].for_state == 0, "h would run short of the pages it writes"
+
+
+def test_a_request_that_fills_the_pool_is_admitted_without_room_for_its_state():
+    kv = _manager(max_num_pages=1 + 8)
+    state = _with_snapshots(kv)
+    _prefill(kv, "r", HELD + list(range(1000, 1008)))
+    _snapshot(state, kv, "r", 3)
+    kv.remove_request("r")
+    _laid_out(kv, "h", HELD + list(range(2000, 2000 + 5 * PAGE_SIZE)), keyed=True)
+    assert _ready(kv, "h"), "h asks for more than an empty pool holds, so it would wait for good"
+
+
+def test_a_request_holding_a_state_is_not_moved():
+    """The state keeps the KV under it from eviction, so a request on the host would still hold its prefix here."""
+    kv = _manager(max_num_pages=16)
+    state = _with_snapshots(kv)
+    _prefill(kv, "r", HELD + list(range(1000, 1008)))
+    _snapshot(state, kv, "r", 3)
+    _prefill(kv, "h", list(range(2000, 2008)))
+    assert kv._movable("h")
+    pages = state._states.find(kv._streams["r"]["main"].chain.rooted[2])
+    state._states.hold("h", pages, 0)
+    assert not kv._movable("h")
+    state._states.release("h", pages)
+    assert kv._movable("h")
+
+
+def _restore(kv, rid: str, tokens: int) -> int:
+    """Probe ``rid``'s prompt of ``tokens`` and run the rest of it, and return the tokens it skipped."""
+    runner, inputs = _runner(kv), ARNodeInputs(input_seq_len=tokens)
+    prefix = runner.resolve_cached_prefix(rid, NODE, WALK, inputs)
+    runner.apply_cached_prefix(rid, NODE, WALK, inputs, prefix)
+    step = SubmoduleStep(
+        steps={"kv": KVStep(), "state": RecurrentStep()}, segments=[Segment(rid, "main", tokens - prefix.tokens)],
+    )
+    step.set_ctx(_ctx(rid))
+    assert runner.admit(step).ok
+    runner.plan(step)
+    runner.commit(step)
+    return prefix.tokens
+
+
+@pytest.mark.parametrize("how", ["in order", "past the head", "after a drop"])
+def test_a_request_admitted_on_a_hit_can_hold_its_state_in_a_full_pool(how):
+    """No eviction takes a state between its request's probe and its prefill, so its pages come out of that request's
+    allotment. Out of the room of others, a full pool would refuse the hit, and the request would then write more of
+    its prompt than its allotment covers."""
+    kv = _manager(max_num_pages=24)
+    state = _with_snapshots(kv)
+    prompt = HELD + list(range(4000, 4008))
+    if how == "past the head":
+        _passing(free=6, head=7, kv=kv)
+        _short_chat(kv, "h", prompt[len(HELD):])
+    else:
+        _prefill(kv, "r", HELD + list(range(1000, 1008)))
+        _decoding(kv, "h", prompt, cap=16)
+    state.ingest_request("h")
+    if how == "after a drop":
+        # h's own prefill saves the state its rebuild restores
+        assert _ready(kv, "h") and not _restore(kv, "h", len(prompt))
+        kv.drop("h", len(prompt))
+        state.drop("h", len(prompt))
+        _runner(kv).readmit("h", NODE)
+        kv.prepare_rebuild("h", Rebuild(array("i", [1])))
+    else:
+        _snapshot(state, kv, "r", 3)
+    assert _ready(kv, "h")
+    assert kv._allotments["h"].passed == (how == "past the head")
+    if how != "past the head":
+        _laid_out(kv, "full", list(range(5000, 5000 + kv._room() * PAGE_SIZE)))
+        assert _ready(kv, "full")
+    room = kv.unowed_pages()
+    allotted = kv._allotments["h"].pages
+
+    assert _restore(kv, "h", len(prompt)) == len(HELD), "h admitted on a hit it can't take"
+
+    assert kv._allotments["h"].pages == allotted - state._states.pages_each, "h keeps the state's pages after its load"
+    assert kv.unowed_pages() == room + state._states.pages_each
+    kv.assert_pages_conserved()
+
+
+def test_a_state_saved_after_a_request_passed_the_head_takes_none_of_its_pages():
+    """A request that passes the head never grows its allotment, so every page of it is for the request's own KV."""
+    kv = _manager(max_num_pages=24)
+    state = _with_snapshots(kv)
+    prompt = HELD + list(range(4000, 4008))
+    _passing(free=6, head=7, kv=kv)
+    _short_chat(kv, "h", prompt[len(HELD):])
+    state.ingest_request("h")
+    assert _ready(kv, "h") and kv._allotments["h"].passed
+    allotted = kv._allotments["h"].pages
+    _snapshot(state, kv, "r", 3)
+    kv.remove_request("r")
+
+    assert _restore(kv, "h", len(prompt)) == len(HELD)
+
+    assert kv._allotments["h"].pages == allotted, "h paid for the state with pages its reply still needs"
+    kv.assert_pages_conserved()
 
 
 def test_a_snapshot_filed_under_a_waiting_heads_hit_retries_it():
@@ -373,10 +580,11 @@ def test_a_snapshot_filed_under_a_waiting_heads_hit_retries_it():
     state = _with_snapshots(kv)
     _prefill(kv, "r", HELD + list(range(1000, 1008)))
     _prefill(kv, "fill", list(range(5000, 5000 + (kv._room() - 2) * PAGE_SIZE)))
+    file = _saving(state, kv, "r", 3)
     _laid_out(kv, "h", HELD + list(range(2000, 2008)), keyed=True)
     assert not _ready(kv, "h")
 
-    _snapshot(state, kv, "r", 3)
+    assert file()
 
     assert _ready(kv, "h"), "a snapshot lowered what the head needs, and nothing its mark reads moved"
 
@@ -387,13 +595,13 @@ def test_a_snapshot_filed_while_the_head_is_measured_retries_it(monkeypatch):
     _prefill(kv, "r", HELD + list(range(1000, 1008)))
     _prefill(kv, "fill", list(range(5000, 5000 + (kv._room() - 2) * PAGE_SIZE)))
     _laid_out(kv, "h", HELD + list(range(2000, 2008)), keyed=True)
-    need, filed = kv._need, []
+    need, filed, file = kv._need, [], _saving(state, kv, "r", 3)
 
     def need_then_snapshot(*args):
         pages = need(*args)
         if not filed:
             # filed under the recurrent pool's own lock, after the head's need was read
-            filed.append(_snapshot(state, kv, "r", 3))
+            filed.append(file())
         return pages
 
     monkeypatch.setattr(kv, "_need", need_then_snapshot)
@@ -1431,6 +1639,28 @@ def test_a_reload_counts_the_evictable_index_pages_it_keeps_as_room():
     assert _ready(kv, "r1") and kv._room() == 5
 
     assert not (kv.can_reload("a") or kv.reload("a")) and kv.is_offloaded("a"), "a reload went past the room"
+
+
+def test_a_return_leaves_the_pages_it_grows_into_once_no_one_else_holds_its_prefix():
+    """"a" is allotted its return while "b" holds "a"'s first six pages, which take no room then. Once "b" ends they
+    do, and a reload that also took the page "a" grows into would leave that page promised and nowhere to come from."""
+    kv = host._manager(max_num_pages=20)
+    kv.local_loops = {"loop"}
+    host._serve(kv, "b", prompt := host.A_PROMPT + [1, 2])
+    replies = replace(kv._overrides["b"].kv_layout["main"], growth=(("loop", 1),))
+    kv.ingest_request("a", replace(kv._overrides["b"], kv_layout={"main": replies}, loop_caps={"loop": 40}))
+    host._serve(kv, "a", prompt)
+    assert kv.offload("a") > 0 and _ready(kv, "a")
+    grows = kv._allotments["a"].returning
+    _remove(kv, "b")
+    host._ingest(kv, "r1", list(range(500, 500 + (kv._room() - 6) * host.PAGE_SIZE + 1)))
+    assert grows and _ready(kv, "r1") and kv._room() == 5
+
+    assert not kv.reload("a"), "the reload took the page \"a\" grows into"
+
+    _remove(kv, "r1")
+    assert kv.reload("a") and kv._allotments["a"].remaining == grows
+    kv.assert_pages_conserved()
 
 
 def test_a_grant_that_evicts_counts_the_pages_the_host_has_no_copy_of():

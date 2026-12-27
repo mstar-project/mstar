@@ -75,7 +75,7 @@ from mstar.model.base import (
 from mstar.model.components import MoeParallelConfig
 from mstar.model.components.code_predictor_kernels import ResidualCodePredictor
 from mstar.model.components.lora.modules import PER_SEGMENT, LoraRoot
-from mstar.model.media_limits import VideoBudget, probe_video
+from mstar.model.media_limits import VideoBudget, largest_image_patches, probe_video
 from mstar.model.multimodal import (
     TEXT,
     PromptPart,
@@ -393,18 +393,11 @@ class Qwen3OmniModel(Model):
 
         audio = self.config.audio_encoder
         return {
-            AUDIO_ATTN: {
-                "max_segments_per_request": AuTEncoderSubmodule.max_windows_per_replay(audio),
-                # The 512 MB default costs 2 GB across both encoders and slots. FA3 plans take none of it; FA2's
-                # captured plans split KV at the bucket's segment ceiling, ~230 MB here at bs=8.
-                "workspace_mb": 256,
-            },
+            AUDIO_ATTN: {"max_segments_per_request": AuTEncoderSubmodule.max_windows_per_replay(audio)},
             VISION_ATTN: {
-                # Frames of 256 patches or more fill the largest captured bucket at this many; a step with more
-                # frames runs the block loop eagerly (`PackedBlockLoopEncoder._fits_capture`).
+                # Frames of 256 patches or more fill the largest captured bucket at this many; a pass with more
+                # frames runs the block loop eagerly (`PackedBlockLoopEncoder._fits_replay`).
                 "max_segments_per_step": VisionEncoderSubmodule.BLOCK_LOOP_PATCH_BUCKETS[-1] // 256,
-                # FA2's split-KV partials at the 8192-patch bucket: ~95 MB.
-                "workspace_mb": 128,
             },
         }
 
@@ -1024,11 +1017,13 @@ class Qwen3OmniModel(Model):
         as one signal (``text_inputs.N``), each attachment's tensors as signals
         of their own (``pixel_values.N``, ...).
         """
-        result: NameToTensorList = {}
-
         attached = tensors is not None
         if tensors is None:
             tensors = {}
+        # the raw attachments are spent once prepared: don't hold them for the request's life
+        result: NameToTensorList = {
+            name: [] for name in ("image_inputs", "audio_inputs", "video_inputs") if tensors.get(name)
+        }
 
         # ----- Convert raw modality tensors to PIL/numpy form for HF -----
         raw_image_inputs = tensors.get("image_inputs", [])
@@ -1522,4 +1517,9 @@ class Qwen3OmniModel(Model):
         weights = iter_safetensors_shards(self.local_dir, device=device, prefix=prefix)
         loaded = load_hf_weights(tower, ((k.removeprefix(prefix), v) for k, v in weights))
         check_loaded(tower, loaded, "Qwen3-Omni vision tower")
-        return VisionEncoderSubmodule(tower.eval(), self.config)
+        max_pass_patches = None
+        if self._processor is None:
+            logger.warning("With no image processor, Qwen3-Omni's vision encoder runs a video whole, however long")
+        else:
+            max_pass_patches = largest_image_patches(self._processor.image_processor)  # an image can't be cut
+        return VisionEncoderSubmodule(tower.eval(), self.config, max_pass_patches)

@@ -1,16 +1,13 @@
 model: "qwen3_omni"
 max_seq_len: 32768
-# The Thinker's KV pool holds 1,024 GPU pages (128k tokens; its default 2,048, 24 GiB at
-# 12 MiB a page, doesn't fit beside the weights on an 80 GB GPU) plus 1,024 host pages
-# that give a full pool a request to move. Its text prefill ladder stays at the default
-# 128-2048. Whether every capture fits beside this pool on an 80 GB GPU such as the
-# H100 is unmeasured; qwen3omni_2gpu_h100.yaml is the H100 placement. On H200-class
-# GPUs, when concurrent requests hold more than 128k tokens of Thinker KV, serve
-# qwen3omni_2gpu_large_kv.yaml, which keeps 2,048 pages (256k tokens) on the GPU; see
-# the Qwen3-Omni notes in docs/mintlify/models/qwen3-omni.mdx#configs for its caveats.
+# The Thinker's KV pool takes what boot leaves of this share of its GPU, 590k tokens on an H200. The
+# rest is mostly for images and video, whose requests wait until there is room. The host pages give a
+# full pool a request to move. On 80 GB GPUs such as the H100, serve qwen3omni_2gpu_h100.yaml. See
+# docs/mintlify/models/qwen3-omni.mdx#options for when to set max_concurrent_requests.
+gpu_memory_fraction: 0.9
 resources:
   thinker_kv:
-    max_num_pages: 1024
+    max_num_pages: auto
     cpu_offload_pages: 1024
 node_groups:
   - node_names: [audio_encoder, vision_encoder]

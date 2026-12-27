@@ -389,10 +389,10 @@ def test_every_kept_latent_row_gets_its_key_in_the_same_step():
 
 
 def test_the_box_tunes_the_dsa_resource_through_the_key_array():
-    settings = {"keys": {"shard_prefill": True, "workspace_mb": 64, "shard_min_rows": 32}}
+    settings = {"keys": {"shard_prefill": True, "shard_min_rows": 32}}
     specs = {spec.resource_key: spec for spec in build_specs([_latent(), _keys()], kernel_settings=settings)}
     config = specs["keys"].config
-    assert (config.shard_prefill, config.workspace_mb, config.shard_min_rows) == (True, 64, 32)
+    assert (config.shard_prefill, config.shard_min_rows) == (True, 32)
     with pytest.raises(ValueError, match="shard_prefill must be true or false"):
         build_specs([_latent(), _keys()], kernel_settings={"keys": {"shard_prefill": "false"}})
 

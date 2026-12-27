@@ -270,9 +270,9 @@ def test_the_checkpoint_loads_into_this_rank_s_heads(model_dir, rank):
     assert torch.equal(attn.v_proj.weight, rows("v_proj", kv))
 
 
-def test_the_shipped_pool_holds_nine_prompts_near_the_context(model_dir):
-    """configs/ripple_65b_tp2.yaml at the checkpoint's layers and window. Counting all of a prompt's pages in the 64
-    sliding layers, though it runs in 2048-token chunks, left room for five."""
+def test_a_pool_of_2048_pages_holds_nine_prompts_near_the_context(model_dir):
+    """configs/ripple_65b_tp2.yaml at the checkpoint's layers and window, in a pool of 80 GiB. Counting all of a
+    prompt's pages in the 64 sliding layers, though it runs in 2048-token chunks, left room for five."""
     from pathlib import Path
 
     import yaml
@@ -286,6 +286,7 @@ def test_the_shipped_pool_holds_nine_prompts_near_the_context(model_dir):
         "max_position_embeddings": 131072,
     }))
     serving = yaml.safe_load((Path(__file__).parents[2] / "configs/ripple_65b_tp2.yaml").read_text())
+    serving["resources"]["kv_cache"]["max_num_pages"] = 2048
     pool = next(spec for spec in serving_resources(get_model_class("ripple_65b")(str(model_dir)), serving)
                 if spec.resource_key == KV_CACHE)
 

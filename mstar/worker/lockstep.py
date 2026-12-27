@@ -227,6 +227,20 @@ class Lockstep:
         """Whether the journal of the lockstep instance this rank leads holds moves no step has carried."""
         return any(self._engine_manager.get_engine(node).owes_moves() for node in self._led)
 
+    def order_host_copies(self) -> None:
+        """Rank 0, between two steps: order the copies between its nodes' KV pools and the host for every rank."""
+        if self._led:
+            self._engine_manager.get_engine(min(self._led)).order_host_copies()
+
+    def give_back_leases(self, pending: PendingBatch | None) -> None:
+        """On every rank, before it moves any page, once admit refused ``pending``. Rank 0 can leave a row out of the
+        retry and give its lease back then, which the other ranks wouldn't know."""
+        if (
+            pending is not None and pending.node_batch.admit_error is not None
+            and pending.node_name in self._parallel_nodes
+        ):
+            self._engine_manager.get_engine(pending.node_name).release_cached_prefix(pending.node_batch)
+
     def flush_moves(self, pending: PendingBatch | None = None) -> None:
         """Send the instance's followers a step with no rows while the journal holds moves, unless ``pending``
         is a step of the instance's own. That step still waits for its speculation decision, which a step with no

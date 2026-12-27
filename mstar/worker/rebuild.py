@@ -451,6 +451,11 @@ class Rebuilds:
     def copies_queued(self) -> bool:
         return bool(self._queued)
 
+    @property
+    def copying(self) -> torch.Event | None:
+        """The event the last started copy lands at, None once it has landed."""
+        return None if self._last_landed is None or self._last_landed.query() else self._last_landed
+
     def _trim(self, node: str, rid: int, used: int) -> None:
         """Give back what ``rid``'s slice on ``node`` holds past its first ``used`` bytes."""
         piece = self._keeps_ids[node][rid]

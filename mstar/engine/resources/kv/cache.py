@@ -289,11 +289,20 @@ class KVCache:
             _KV_WRITES[type(format)](format, layer) for layer in range(cfg.num_layers)
         ] if cfg.layout is not KVLayout.MLA else []
         self.placement = placement
-        slots = self.page_slots
-        # layer -> its view; set only when the pool has groups of two page sizes
-        self._layers: list[torch.Tensor] | None = None
+        # each layer's view of its pages. State handles keep these tensors, so `allocate` moves their storage and
+        # not the tensors.
+        self._layers: list[torch.Tensor] = []
+        self.allocate(device)
+
+    def allocate(self, device: torch.device) -> None:
+        """Take the storage of ``config``'s pages, zeroed, in place of any this cache holds."""
+        cfg, slots = self.config, self.page_slots
+        self.tensor = self.aux = None
+        for view in self._layers:
+            view.data = view.new_empty(0)
+        layers = None
         if len(cfg.groups) > 1:
-            self._allocate_groups(cfg, device, self.format.stored_dtype)
+            layers = self._allocate_groups(cfg, device, self.format.stored_dtype)
         elif cfg.layout in (KVLayout.NHD, KVLayout.INTERLEAVED):
             self.tensor = torch.zeros(
                 cfg.num_layers, cfg.max_num_pages, *_kv_page(cfg.layout, slots, cfg.num_kv_heads, cfg.head_dim),
@@ -311,6 +320,10 @@ class KVCache:
             raise NotImplementedError(
                 f"KV layout {cfg.layout} is not recognized."
             )
+        layers = layers or self.tensor.unbind(0)
+        self._layers = self._layers or [layer.data for layer in layers]
+        for view, layer in zip(self._layers, layers, strict=True):
+            view.data = layer
         # per-token planes on the same pages: [layer, page, token, width] each
         if cfg.aux_planes:
             self._check_ungrouped("aux_planes")
@@ -327,8 +340,8 @@ class KVCache:
             for name, planes in cfg.aux_planes.items()
         }
 
-    def _allocate_groups(self, cfg: PagedKVConfig, device: torch.device, dtype) -> None:
-        """One buffer of ``num_units`` equal pages, each holding one page of a group's layers
+    def _allocate_groups(self, cfg: PagedKVConfig, device: torch.device, dtype) -> list[torch.Tensor]:
+        """Each layer's view of one buffer of ``num_units`` equal pages, each holding one page of a group's layers
         (`PagedKVConfig.groups`). Each group sees it layer-major (``[layers, pages, ...]``, a
         layer's page as `_kv_page` lays it out), so a layer's view is a page-strided tensor the
         kernels take as they take any other, and ``tensor`` is ``[1, pages, page_bytes]``, so a
@@ -342,16 +355,17 @@ class KVCache:
             raise ValueError(f"a KV page of {unit} elements is past the kernels' 32-bit page stride")
         buf = torch.zeros(cfg.num_units, unit, dtype=dtype, device=device)
         self.tensor = buf.unsqueeze(0)
-        self._layers = [None] * cfg.num_layers
+        layers = [None] * cfg.num_layers
         for g, group in enumerate(cfg.groups):
             slots = self.page_slots if g == 0 else group.page_size
             view = buf.view(cfg.num_units, len(group.layers), *_kv_page(cfg.layout, slots, heads, dim)).transpose(0, 1)
             for j, layer in enumerate(group.layers):
-                self._layers[layer] = view[j]
+                layers[layer] = view[j]
+        return layers
 
     def _check_ungrouped(self, what: str) -> None:
         # these index ``tensor`` by layer and token, which a page of two groups doesn't have
-        if self._layers is not None:
+        if len(self.config.groups) > 1:
             raise NotImplementedError(f"{what} is not implemented for a cache with full and sliding layers")
 
     @property
@@ -428,9 +442,7 @@ class KVCache:
         head_dim]. INTERLEAVED: [max_num_pages, page_size, num_kv_heads, 2,
         head_dim]. MLA: [max_num_pages, page_size, latent_dim]. A kernel
         takes the keys and values as `kv_planes` of it."""
-        if self._layers is not None:
-            return self._layers[layer_idx]
-        return self.tensor[layer_idx]
+        return self._layers[layer_idx]
 
     def aux_view(self, name: str, layer_idx: int) -> torch.Tensor:
         """One layer of the aux planes ``name``: [max_num_pages, page_size, width]."""

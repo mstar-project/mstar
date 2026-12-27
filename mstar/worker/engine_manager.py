@@ -26,6 +26,7 @@ from mstar.model.base import Model, deployment_setup, node_moe_parallel_configs,
 from mstar.model.submodule_base import NodeSubmodule
 from mstar.platforms.compile import start_compile_pool
 from mstar.utils.device import DeviceCapability
+from mstar.utils.ipc_format import BootMemory
 from mstar.utils.streams import reset_device_scheduling
 
 logger = logging.getLogger(__name__)
@@ -313,6 +314,8 @@ def _side_lane_keys(
         if on_chain:
             raise refuse(f"it also runs {on_chain} on the chain, whose graphs would share its capture "
                          "stream and pool with the side walks' and could run beside them")
+        # a resource it shares with the chain would have runs on two streams over one scratch buffer
+        # (`attn.workspace.Workspace`)
         held = sorted(spec.resource_key for spec in specs if name in spec.nodes)
         if held:
             raise refuse(f"it holds resources {held}, and the lane neither admits nor plans a step ahead")
@@ -535,13 +538,19 @@ class EngineManager:
             inline_streams=inline_streams,
         )
 
-    def warmup_all(self) -> None:
-        """CUDA graph capture, for the whole forward and any piecewise region."""
+    def warmup_all(self) -> dict[str, int]:
+        """CUDA graph capture, for the whole forward and any piecewise region. Returns the pages of
+        each KV pool that sized itself on the way, by resource key."""
         with torch.no_grad():
             self.engine.warmup()
         # warmup ran side-stream work beside graph replays; start serving from
         # a clean scheduling state (see reset_device_scheduling)
         reset_device_scheduling(self.engine._device)
+        return self.engine.grown_pools()
+
+    def boot_memory(self) -> BootMemory | None:
+        """What `warmup_all` left on the GPU, None where it didn't measure the largest step."""
+        return self.engine.boot_memory()
 
     def get_engine(self, node_name: str) -> Engine:
         del node_name  # one engine serves every node

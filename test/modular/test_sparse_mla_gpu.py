@@ -5,7 +5,7 @@ import time
 import pytest
 import torch
 
-from mstar.engine.resources.attn.workspace import WorkspacePool
+from mstar.engine.resources.attn.workspace import Workspace
 from mstar.engine.resources.dsa import sparse_mla
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
@@ -26,8 +26,8 @@ def _case(rows, kpe, seed):
     return latent, lens, slots.to(DEV), q_nope, q_pe
 
 
-def _workspaces() -> WorkspacePool:
-    return WorkspacePool(DEV, size_mb=128, owner="dsa")
+def _workspace() -> Workspace:
+    return Workspace.for_device(DEV, "dsa")
 
 
 def _reference(latent, lens, slots, q_nope, q_pe, scale):
@@ -40,7 +40,7 @@ def test_eager_plan_matches_the_reference(kpe, max_rows, monkeypatch):
     monkeypatch.setattr(sparse_mla, "MAX_ROWS", max_rows)
     latent, lens, slots, q_nope, q_pe = _case(7, kpe, seed=1)
     scale = 192 ** -0.5
-    plan = sparse_mla.EagerSparsePlans(_workspaces()).plan(lens, WIDTH, HEADS, CKV, kpe, scale)
+    plan = sparse_mla.EagerSparsePlans(_workspace()).plan(lens, WIDTH, HEADS, CKV, kpe, scale)
     for flip in (False, True):  # a second layer refills the same plan's indices
         layer_slots = slots.flip(1) if flip else slots
         layer_slots = torch.stack([
@@ -55,16 +55,16 @@ def test_graph_plan_replays_each_steps_lengths(kpe):
     rows, scale = 5, 192 ** -0.5
     latent, _, _, _, _ = _case(rows, kpe, seed=2)
     # short of the planner's partials, so the first plan reads FlashInfer's own shortfall and grows it
-    workspaces = WorkspacePool(DEV, size_mb=1, owner="dsa")
-    plan = sparse_mla.SparseGraphPlan(rows, WIDTH, workspaces.get("decode", 0))
+    workspace = Workspace(torch.empty(1 << 20, dtype=torch.uint8, device=DEV), "dsa")
+    plan = sparse_mla.SparseGraphPlan(rows, WIDTH, workspace)
     q_nope = torch.zeros(rows, HEADS, CKV, dtype=torch.bfloat16, device=DEV)
     q_pe = torch.zeros(rows, HEADS, kpe, dtype=torch.bfloat16, device=DEV)
     slots = torch.zeros(rows, WIDTH, dtype=torch.int32, device=DEV)
     plan.plan([1] * rows, HEADS, CKV, kpe, scale)
-    assert workspaces.get("decode", 0).tensor.numel() > 1 << 20
+    assert workspace.tensor.numel() > 1 << 20
     plan.attend(q_nope, q_pe, latent, slots)  # warm up before capture
     torch.cuda.synchronize()
-    workspaces.seal()  # as the engine does: the graph holds the workspace's address
+    workspace.seal()  # as the engine does: the graph holds the workspace's address
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         out = plan.attend(q_nope, q_pe, latent, slots)
@@ -87,7 +87,7 @@ def test_reused_eager_plans_keep_each_windows_plan(max_rows, monkeypatch):
     monkeypatch.setattr(sparse_mla, "MAX_ROWS", max_rows)
     cases = [_case(rows, 64, seed) for rows, seed in ((4, 7), (2, 8), (5, 9))]
     scale = 192 ** -0.5
-    plans = sparse_mla.EagerSparsePlans(_workspaces())
+    plans = sparse_mla.EagerSparsePlans(_workspace())
 
     def windows(waits):
         got = []

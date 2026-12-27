@@ -622,7 +622,7 @@ def test_the_audio_tower_attends_through_its_nodes_array():
     assert tokens.calls == [(call, layer, (5, 2, 8)) for layer in range(2) for call in ("add", "read")], tokens.calls
 
 
-def a_deployment(cap: int | None = 32, tts_pages: int = 32 * 32 + 1, **resources) -> dict:
+def a_deployment(cap: int | None = 32, tts_pages: int | str = 32 * 32 + 1, **resources) -> dict:
     """A YAML whose tts_kv holds ``cap`` full spoken replies (32 pages each) and its sink page."""
     from mstar.model.minicpm_o.config import TTS_KV
 
@@ -661,6 +661,7 @@ def test_tts_kv_must_hold_every_admitted_spoken_reply():
 
     model.validate_config_yaml(a_deployment(), "minicpm_o.yaml")
     model.validate_config_yaml(a_deployment(cap=8, tts_pages=8 * 32 + 1), "minicpm_o.yaml")
+    model.validate_config_yaml(a_deployment(tts_pages="auto"), "minicpm_o.yaml")  # checked at the size it grows to
     for config in (a_deployment(tts_pages=32 * 32), a_deployment(cap=None)):
         with pytest.raises(ValueError, match="tts_kv"):
             model.validate_config_yaml(config, "minicpm_o.yaml")

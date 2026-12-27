@@ -455,6 +455,14 @@ def test_each_vision_step_carries_its_own_attachments_grid(model):
     )
 
 
+def test_a_request_holds_no_attachment_as_the_client_sent_it(model):
+    sent = {"image_inputs": [_image()], "video_inputs": [_VIDEO], "audio_inputs": [_CLIP]}
+    out = _prompt(model, ["image", "video", "audio", "text"], sent, **_VIDEO_INPUTS)
+    assert {name: out.new_input_tensors[name] for name in sent} == dict.fromkeys(sent, []), (
+        "a decoded file stays in shared memory until the reply ends, and no step reads it"
+    )
+
+
 def test_a_prompt_without_images_or_video_carries_no_grids(model):
     out = _prompt(model, ["audio", "text"], {"audio_inputs": [_CLIP]})
     assert VISION_GRIDS not in out.metadata

@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from mstar.engine.resources.attn.workspace import WorkspacePool
+from mstar.engine.resources.attn.workspace import Workspace
 from mstar.engine.resources.base import CGSlotSpec, EngineResourceInfo, Resource
 from mstar.engine.resources.dsa import paged, sparse_mla
 from mstar.engine.resources.dsa.config import INDEX_PLANES, DSAConfig, DSASpec, DSAStep
@@ -107,8 +107,7 @@ class DSAManager(Resource):
         self._int_stager = PinnedStager(torch.int32)
         # (bucket, slot) -> the int32 rows a captured graph reads: pos, row_req, page_start, pages
         self._cg_rows: dict[tuple[BucketKey, int], torch.Tensor] = {}
-        # FlashInfer's workspaces: one per (walk, capture slot), one for eager steps
-        self._workspaces = WorkspacePool(device, config.workspace_mb, owner=name)
+        self._workspace = Workspace.for_device(device, name)
         # (walk, capture slot, rows) -> its sparse-attention plan under CUDA graphs
         self._sparse_plans: dict[tuple[str, int, int], sparse_mla.SparseGraphPlan] = {}
         # (walk, capture slot) -> the index buffer its plans share
@@ -117,7 +116,7 @@ class DSAManager(Resource):
         # allocation for all of them: at 8192 rows x 2048 slots it is 64 MiB of page-locked memory
         self._planned_slots: torch.Tensor | None = None
         # an eager step's sparse plans, reused
-        self._eager = (sparse_mla.EagerSparsePlans(self._workspaces)
+        self._eager = (sparse_mla.EagerSparsePlans(self._workspace)
                        if device.type == "cuda" else None)
 
     def depends_on(self) -> set[str]:
@@ -192,7 +191,7 @@ class DSAManager(Resource):
 
     def seal_capture_buffers(self) -> None:
         # a workspace a plan outgrew would move, and a captured graph holds its address
-        self._workspaces.seal()
+        self._workspace.seal()
 
     # -- the step ----------------------------------------------------------------------------
 
@@ -296,7 +295,7 @@ class DSAManager(Resource):
                 raise RuntimeError(f"DSA: a graph plan of {rows} rows past the pinned slots "
                                    "build_accelerator_graph_buffers sized for its buckets")
             sparse_plan = self._sparse_plans[key] = sparse_mla.SparseGraphPlan(
-                rows, width, self._workspaces.get(walk, slot), indices, self._planned_slots)
+                rows, width, self._workspace, indices, self._planned_slots)
         sparse_plan.plan(lens, self.num_heads, self.kv_lora_rank, self.kpe, self.config.sm_scale)
         return sparse_plan
 

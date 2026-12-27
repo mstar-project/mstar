@@ -12,6 +12,8 @@ from collections.abc import Callable, Collection, Mapping
 from dataclasses import replace
 from typing import Any
 
+import torch
+
 from mstar.engine.resources.admission import Admission, Refusal
 from mstar.engine.resources.base import (
     CachedLease,
@@ -126,6 +128,9 @@ class StepRunner:
             key for key in self._order
             if type(self._resources[key]).after_output_copy is not Resource.after_output_copy
         )
+        self._host_copy_order = [
+            key for key in self._order if type(self._resources[key]).start_host_copy is not Resource.start_host_copy
+        ]
         # publisher key -> every node of the deployment that declares it
         # (``declared_by``): a replica on another worker, under another node
         # name, reads what this one publishes. This runner's own nodes when
@@ -194,7 +199,8 @@ class StepRunner:
         prefix, and as skipped the furthest into it any prefix reached. So its
         later walks and a step prepared again add only what they skip past that.
         """
-        for key in self._sweep(self._node_order, self._order, node_name):
+        # the reverse of how they were leased, since a recurrent state's lease keeps the KV under it from eviction
+        for key in reversed(self._sweep(self._node_order, self._order, node_name)):
             self._resources[key].apply_cached_prefix(
                 rid, node_name, graph_walk, inputs, prefix,
             )
@@ -229,7 +235,8 @@ class StepRunner:
         return ready
 
     def release_cached_prefix(self, rid: str, node_name: str, graph_walk: str) -> None:
-        for key in self._sweep(self._node_order, self._order, node_name):
+        # the reverse of how they were leased, as in `apply_cached_prefix`
+        for key in reversed(self._sweep(self._node_order, self._order, node_name)):
             self._resources[key].release_cached_prefix(rid, node_name, graph_walk)
 
     def page_trails(self, node_name: str) -> dict[str, tuple[int, ...]]:
@@ -299,6 +306,10 @@ class StepRunner:
         for key in self._keys_for(step):
             if key in self._after_output_copy_keys:
                 self._resources[key].after_output_copy(step.get(key))
+
+    def start_host_copy(self) -> torch.Event | None:
+        copies = (self._resources[key].start_host_copy() for key in self._host_copy_order)
+        return next((copy for copy in copies if copy is not None), None)
 
     def complete_cached_walk(self, rid: str, node_name: str, graph_walk: str) -> None:
         """Tell the node's resources that the cache served this walk whole."""

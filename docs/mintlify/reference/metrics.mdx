@@ -81,7 +81,7 @@ Counter. HTTP requests the frontend answered with an error without submitting th
 <a id="conductor"></a>
 <Accordion title="Conductor">
 `mstar_conductor_requests{model_name, state}` <br />
-Gauge. Requests held by the conductor. `waiting` counts queued requests, `running` counts dispatched requests and `draining` counts finished requests waiting for readers to release outputs. Draining requests still occupy a slot.
+Gauge. Requests held by the conductor. `waiting` counts requests queued at `max_concurrent_requests` or [for room for their images, video or audio](/serving#kv-admission), `running` counts dispatched requests and `draining` counts finished requests waiting for readers to release outputs. Draining requests still occupy a slot.
 
 `mstar_component_in_flight{model_name, component}` <br />
 Gauge. Running requests with an outstanding graph pass on this node. A decode loop counts once for the pass.
@@ -104,7 +104,7 @@ Gauge. Pages held by requests or the prefix cache. Query by `component` and `res
 Gauge. Device KV pages available to requests in this cache.
 
 `mstar_kv_pages_cached{model_name, component, resource}` <br />
-Gauge. Pages referenced by the prefix cache, including some also held by active requests. Pages held solely by the cache can be evicted.
+Gauge. Pages referenced by the prefix cache, a recurrent model's saved states included. Active requests also hold some of them. Pages held solely by the cache can be evicted.
 
 `mstar_kv_pages_lent{model_name, component, resource}` <br />
 Gauge. Pages that guaranteed requests reserved and lent to other requests, and that are in use.
@@ -137,7 +137,7 @@ Histogram. Engine steps: rows the step's forward ran.
 Counter. Prompt tokens looked up in the prefix cache: a request's whole keyed prompt, counted at its first lookup, once per component, however many walks and KV pools it has. A step tried again and the rebuild of a dropped request add nothing. A request that opted out (`prefix_cache: false`) isn't counted. In a tensor-parallel instance only the lead rank counts.
 
 `mstar_prefix_cache_hit_tokens_total{model_name, component}` <br />
-Counter. Of those, the tokens the request skipped: the prefix every KV and state pool on the component could restore, so a recurrent-state snapshot or a drafter's KV that holds less shortens it. When a refused step is tried again and skips more, only the difference is added. The rebuild of a dropped request adds nothing, though it can reuse its own pages.
+Counter. Of those, the tokens the request skipped: the prefix every KV and state pool on the component could restore, so a saved recurrent state or a drafter's KV that holds less shortens it. When a refused step is tried again and skips more, only the difference is added. The rebuild of a dropped request adds nothing, though it can reuse its own pages.
 
 `mstar_kv_preemptions_total{model_name, component}` <br />
 Counter. Requests selected for host offload or drop when pages are needed.

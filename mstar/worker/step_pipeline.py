@@ -239,8 +239,9 @@ class StepPipeline:
                 self._finish_side(block=True)
                 return
             self._rebuilds.flush_idle()
+            copied = self.executor.copy_to_host()
             # the next pass's `flush_idle` waits for the copies just started, so it needn't wait the tick too
-            self.communicator.wait_for_work(0 if self._rebuilds.copies_queued else 10)
+            self.communicator.wait_for_work(0 if copied or self._rebuilds.copies_queued else 10)
             return
 
         if self.enable_nvtx:
@@ -286,9 +287,11 @@ class StepPipeline:
         # Everything below moves pages: the removes and drains directly, the
         # preamble through a follower's delta, the readiness scans through
         # ``check_ready``'s reload. None of it may run while N's admit is
-        # outstanding. See ``_await_admit_settled``.
+        # outstanding, or its commit where that frees pages. See
+        # ``_await_admit_settled``.
         self._await_admit_settled(self.pending)
         self._count_turn(self.pending)
+        self.lockstep.give_back_leases(self.pending)
         laps.skip()
         # removals held for the journal would otherwise wait out a chain of another node's steps
         self.lockstep.flush_moves(self.pending)
@@ -298,6 +301,7 @@ class StepPipeline:
         self._report_failures()
         self._apply_drains(self.in_flight_rids)
         self.preemption.make_room()
+        self.lockstep.order_host_copies()
         laps.lap("teardown")
 
     def _preamble(self, laps: PhaseLaps) -> None:
@@ -611,6 +615,11 @@ class StepPipeline:
         (``_submit_gpu_step``). On the per-request path later rows plan after
         it lifts; their plans read only their own in-flight rows.
 
+        Where a commit frees or indexes pages in an order the ranks share
+        (``Resource.frees_at_commit``), it waits for the commit. One rank could
+        otherwise free a removed request's pages before the commit and another
+        after, and from then on they would hand out different pages.
+
         It waits however long the admit takes: giving up lets the ranks split,
         and this thread blocks on the step's result later in the pass anyway.
         Separate from the submitter's ``MSTAR_LAUNCH_WAIT_MS`` wait on the same
@@ -619,6 +628,8 @@ class StepPipeline:
         if pending is None:
             return
         event = pending.node_batch.launch_started_event
+        if event is not None and self.engine_manager.get_engine(pending.node_name).frees_at_commit(pending.node_name):
+            event = pending.node_batch.commit_done
         if event is None or event.is_set():
             return
         waited = 0.0
@@ -626,7 +637,7 @@ class StepPipeline:
             while not event.wait(timeout=_ADMIT_FENCE_WARN_S):
                 waited += _ADMIT_FENCE_WARN_S
                 logger.warning(
-                    "Worker %s: still waiting for node=%s walk=%s to admit after "
+                    "Worker %s: still waiting for node=%s walk=%s to admit or commit after "
                     "%.0f s; scheduling and teardowns wait for it",
                     self.worker_id, pending.node_name, pending.graph_walk, waited,
                 )

@@ -1123,9 +1123,7 @@ def test_qwen3_5s_prefix_caches_open_beside_its_sequence_shard(tmp_path, monkeyp
     specs = enabled_resources(_qwen3_5("qwen3_5_9b", {}, tmp_path, monkeypatch), {}, StateSetup())
     # FlashInfer's GDN kernels keep the state checkpoints these caches open over. AITER's (AUTO on
     # a ROCm torch build) refuse them, so the node's caches stay shut there
-    apply_yaml_overrides(specs, {"resources": {
-        GDN_STATE: {"prefix_slots": 8}, LINEAR_ATTN: {"backend": "flashinfer"},
-    }})
+    apply_yaml_overrides(specs, {"resources": {LINEAR_ATTN: {"backend": "flashinfer"}}})
     assert LLM_SHARD in resolve_spec_dependencies(specs)[LINEAR_ATTN].depends_on()
     assert {KV_CACHE, GDN_STATE} <= opening_prefix_caches(specs, {"LLM": 1}, checkpoint_named=True)
 
@@ -1208,9 +1206,8 @@ def test_inkling2_window_groups_hold_a_prompt_chunk_past_the_window(config_name,
 
 @pytest.mark.parametrize("config_name", _INKLING2_CONFIGS)
 def test_inkling2_shipped_configs_open_the_prefix_cache(config_name, tmp_path, monkeypatch, _drop_stubbed_imports):
-    """Each Inkling 2 deployment serves a shared text prefix from the cache: its KV pools and the SCONV snapshots
-    open, and nothing on the node refuses a hit. Without ``sconv.prefix_slots`` the pool keeps no snapshots and every
-    cache on the node stays shut, with no error."""
+    """Each Inkling 2 deployment serves a shared text prefix from the cache: its KV pools and SCONV open, and
+    nothing on the node refuses a hit."""
     from mstar.engine.resources.kv.config import opening_prefix_caches
     from mstar.model.base import declared_resources
     from mstar.validation.resources import _unskippable_resources
@@ -1220,7 +1217,7 @@ def test_inkling2_shipped_configs_open_the_prefix_cache(config_name, tmp_path, m
     opened = opening_prefix_caches(specs, {"LLM": 1}, checkpoint_named=True)
     assert opened >= ({"kv_cache", "draft_kv", "sconv"} if model._k else {"kv_cache", "sconv"}), sorted(opened)
     assert not list(_unskippable_resources(specs, model))
-    # its snapshots sit where the drafter's pages end too, as a hit skips its tokens there
+    # its states are saved where the drafter's pages end too, as a hit skips its tokens there
     sconv = next(spec for spec in specs if spec.resource_key == "sconv")
     assert sconv.config.kv_peers == (("draft_kv",) if model._k else ())
 
