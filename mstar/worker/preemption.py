@@ -13,7 +13,7 @@ from mstar.worker.worker_metrics import PreemptionCounts
 
 if TYPE_CHECKING:
     from mstar.engine.engine import Engine, ExecutingBatch, PagedKVCache
-    from mstar.engine.resources.kv.manager import Victims
+    from mstar.engine.resources.kv.admission import Victims
     from mstar.worker.engine_manager import EngineManager
     from mstar.worker.micro_scheduler import MicroScheduler
     from mstar.worker.node_manager_utils import RequestStateManager
@@ -61,18 +61,20 @@ class Preemption:
         self._walked: tuple | None = None
 
     def preempt(self, node_batch: ExecutingBatch) -> bool:
-        """`KVManager.preempt` chooses victims for the request that hit KV OOM. Move each victim to the host or
+        """`KVAdmission.preempt` chooses victims for the request that hit KV OOM. Move each victim to the host or
         drop it, or, when no move covers the shortage, move the request itself to the host or queue it for its
         shortage, and return True. Return False, so the offload and the hold run, when the failed resource isn't a
         paged KV cache, when the node rebuilds no request here and the cache has no host pool or isn't the node's
-        only one, or when `KVManager.preempt` returns None."""
+        only one, or when `KVAdmission.preempt` returns None."""
         kv = self._caches.get(node_batch.failed_resource)
         node_name = node_batch.node_name
         if kv is None or not self._moves(kv, node_name):
             return False
         reason, engine = node_batch.admit_error, self._engine_manager.get_engine(node_name)
         newer, older = engine.newer_than(reason.request_id), engine.older_than(reason.request_id)
-        victims = kv.cache.preempt(reason.request_id, reason.pages_short, newer, older, self._droppable(kv, engine))
+        victims = kv.cache.admission.preempt(
+            reason.request_id, reason.pages_short, newer, older, self._droppable(kv, engine),
+        )
         if victims is None:
             return False
         if victims.queued:
@@ -102,7 +104,7 @@ class Preemption:
 
     def make_room(self) -> None:
         """Move the newer requests that wait holding pages for the oldest waiting request a paged KV pool refused
-        that such moves can let in, as `KVManager.make_room` chooses them. No step of theirs runs short to move
+        that such moves can let in, as `KVAdmission.make_room` chooses them. No step of theirs runs short to move
         them, since none of them runs. An older request stuck on something no move frees, another resource or a
         pool that doesn't move, holds up no younger one, and one the room now fits moves nothing, so no younger one
         takes that room.
@@ -110,11 +112,12 @@ class Preemption:
         A walk that moved nothing runs again only once the refusals or what the pools can move have changed. A
         refusal's mark changes once its room grows, but a request becomes droppable when its ids land, which grows
         nothing."""
-        if not any(kv.cache.any_stalled() for kv in self._caches.values()):
+        if not any(kv.cache.admission.any_stalled() for kv in self._caches.values()):
             return
         engine = self._engine_manager.engine
         refusals = engine.refusals()
-        walked = (refusals, [kv.cache.stalled_moves(self._droppable(kv, engine)) for kv in self._caches.values()])
+        moves = [kv.cache.admission.stalled_moves(self._droppable(kv, engine)) for kv in self._caches.values()]
+        walked = (refusals, moves)
         if walked == self._walked:
             return
         self._walked = None
@@ -123,7 +126,7 @@ class Preemption:
             if kv is None or not self._moves(kv, refusal.node_name):
                 continue
             newer = engine.newer_than(refusal.rid)
-            victims = None if newer is None else kv.cache.make_room(
+            victims = None if newer is None else kv.cache.admission.make_room(
                 refusal.mark, newer, engine.older_than(refusal.rid), self._droppable(kv, engine),
             )
             if victims is not None:

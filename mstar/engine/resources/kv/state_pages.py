@@ -91,7 +91,7 @@ class StatePages:
                 return 0, None
             charged = min(len(pages), kv.spare_allotment(rid, length))
             lent = pages[0] not in kv._index.evictable()
-            if not lent and len(pages) - charged > max(0, kv.unowed_pages()):
+            if not lent and len(pages) - charged > max(0, kv.admission.unowed_pages()):
                 return 0, None
             self.hold(rid, pages, charged, lent)
             return length, pages

@@ -44,6 +44,7 @@ from mstar.distributed.communication import CommGroup, JointGroups
 from mstar.engine.resources import StepRunner
 from mstar.engine.resources.base import CachedPrefix, EngineResourceInfo, Rebuild, Resource
 from mstar.engine.resources.kv import manager as manager_mod
+from mstar.engine.resources.kv.admission import PassMark
 from mstar.engine.resources.kv.arena import new_page_arena
 from mstar.engine.resources.kv.config import (
     KVReqConfig,
@@ -55,7 +56,7 @@ from mstar.engine.resources.kv.config import (
     StreamLayout,
 )
 from mstar.engine.resources.kv.keys import chain, fingerprint
-from mstar.engine.resources.kv.manager import KVManager, KVSequenceInfo, PassMark, PublishedKVInfo
+from mstar.engine.resources.kv.manager import KVManager, KVSequenceInfo, PublishedKVInfo
 from mstar.engine.resources.kv.prefix_index import PrefixIndex
 from mstar.engine.resources.recurrent.config import (
     RecurrentBlockConfig,
@@ -142,7 +143,7 @@ def test_a_page_filed_after_a_lost_race_keeps_the_winners_pages_evictable():
 def _queued(max_num_pages: int = 9):
     """"a" fits in 8 pages, "long" doesn't fit beside it, and "short"'s prompt would but its output wouldn't."""
     kv = _manager(max_num_pages=max_num_pages)
-    kv.local_loops = {"decode_loop"}
+    kv.admission.local_loops = {"decode_loop"}
     for rid, n in (("a", 80), ("long", 64)):
         _laid_out(kv, rid, list(range(n)))
     kv.ingest_request("short", KVReqConfig(loop_caps={"decode_loop": 48}, kv_layout={
@@ -183,7 +184,7 @@ def _passing(free: int, head: int, kv=None):
     """"r" runs on ``HELD``, "fill" runs on tokens from 2000 and leaves ``free`` pages, and "head" waits."""
     kv = _manager(max_num_pages=16) if kv is None else kv
     kv._cpu_pool = host._HostPool(64)
-    kv.local_loops = {"decode_loop"}
+    kv.admission.local_loops = {"decode_loop"}
     _prefill(kv, "r", HELD + list(range(1000, 1008)))
     _prefill(kv, "fill", list(range(2000, 2000 + (kv.pool.room() - free) * PAGE_SIZE)))
     _laid_out(kv, "head", list(range(3000, 3000 + head * PAGE_SIZE)))
@@ -494,12 +495,12 @@ def test_a_request_holding_a_state_is_not_moved():
     _prefill(kv, "r", HELD + list(range(1000, 1008)))
     _snapshot(state, kv, "r", 3)
     _prefill(kv, "h", list(range(2000, 2008)))
-    assert kv._movable("h")
+    assert kv.admission._movable("h")
     pages = state._states.find(kv._streams["r"]["main"].chain.rooted[2])
     state._states.hold("h", pages, 0)
-    assert not kv._movable("h")
+    assert not kv.admission._movable("h")
     state._states.release("h", pages)
-    assert kv._movable("h")
+    assert kv.admission._movable("h")
 
 
 def _restore(kv, rid: str, tokens: int) -> int:
@@ -542,11 +543,11 @@ def test_a_request_admitted_on_a_hit_can_hold_its_state_in_a_full_pool(how):
     else:
         _snapshot(state, kv, "r", 3)
     assert _ready(kv, "h")
-    assert kv.pool.allotments["h"].passed == (how == "past the head")
+    assert kv.admission._admitted["h"].passed == (how == "past the head")
     if how != "past the head":
         _laid_out(kv, "full", list(range(5000, 5000 + kv.pool.room() * PAGE_SIZE)))
         assert _ready(kv, "full")
-    room = kv.unowed_pages()
+    room = kv.admission.unowed_pages()
     allotted = kv.pool.allotments["h"].pages
 
     assert _restore(kv, "h", len(prompt)) == len(HELD), "h admitted on a hit it can't take"
@@ -554,7 +555,7 @@ def test_a_request_admitted_on_a_hit_can_hold_its_state_in_a_full_pool(how):
     assert kv.pool.allotments["h"].pages == allotted - state._states.pages_each, (
         "h keeps the state's pages after its load"
     )
-    assert kv.unowed_pages() == room + state._states.pages_each
+    assert kv.admission.unowed_pages() == room + state._states.pages_each
     kv.assert_pages_conserved()
 
 
@@ -566,7 +567,7 @@ def test_a_state_saved_after_a_request_passed_the_head_takes_none_of_its_pages()
     _passing(free=6, head=7, kv=kv)
     _short_chat(kv, "h", prompt[len(HELD):])
     state.ingest_request("h")
-    assert _ready(kv, "h") and kv.pool.allotments["h"].passed
+    assert _ready(kv, "h") and kv.admission._admitted["h"].passed
     allotted = kv.pool.allotments["h"].pages
     _snapshot(state, kv, "r", 3)
     kv.remove_request("r")
@@ -597,7 +598,7 @@ def test_a_snapshot_filed_while_the_head_is_measured_retries_it(monkeypatch):
     _prefill(kv, "r", HELD + list(range(1000, 1008)))
     _prefill(kv, "fill", list(range(5000, 5000 + (kv.pool.room() - 2) * PAGE_SIZE)))
     _laid_out(kv, "h", HELD + list(range(2000, 2008)), keyed=True)
-    need, filed, file = kv._need, [], _saving(state, kv, "r", 3)
+    need, filed, file = kv.admission._need, [], _saving(state, kv, "r", 3)
 
     def need_then_snapshot(*args):
         pages = need(*args)
@@ -606,7 +607,7 @@ def test_a_snapshot_filed_while_the_head_is_measured_retries_it(monkeypatch):
             filed.append(file())
         return pages
 
-    monkeypatch.setattr(kv, "_need", need_then_snapshot)
+    monkeypatch.setattr(kv.admission, "_need", need_then_snapshot)
     assert not _ready(kv, "h")
 
     assert _ready(kv, "h"), "the head's mark counted a snapshot its need didn't, so nothing tried it again"
@@ -623,7 +624,9 @@ def test_the_pages_a_request_that_passed_frees_go_to_the_head(leave):
 
     assert not _ready(kv, "q"), "a request passed a head that the room now covers"
     assert _ready(kv, "head"), "the head waits though the room, the page kept for it included, covers it"
-    assert kv._kept == 0, "the pages kept for the head outlived its admission, so the next head's passers wait"
+    assert kv.admission._kept == 0, (
+        "the pages kept for the head outlived its admission, so the next head's passers wait"
+    )
 
 
 @pytest.mark.parametrize("slots, passes", [(5, True), (4, False)], ids=["a slot left for the head", "none left"])
@@ -695,7 +698,7 @@ def test_a_request_that_passed_goes_back_behind_the_head_when_another_pool_holds
     _laid_out(kv, "p", HELD + list(range(4000, 4008)), keyed=True)
 
     assert not _ready(kv, "p"), "p passed though the other pool had no slot for it"
-    assert "p" not in kv.pool.allotments and "p" in kv._asks, (
+    assert "p" not in kv.pool.allotments and "p" in kv.admission.asks, (
         "the KV kept what it gave a request another pool held back"
     )
 
@@ -703,7 +706,7 @@ def test_a_request_that_passed_goes_back_behind_the_head_when_another_pool_holds
 def _returning_passer(*, passer="p", keeper="keeper", keeper_age=4, ahead=None, picky=None):
     """The passer took seven pages past a head that has since left. Its drop keeps them for a new head."""
     kv = _manager(max_num_pages=11)
-    kv.local_loops = {"decode"}
+    kv.admission.local_loops = {"decode"}
     if picky is not None:
         _RUNNERS[id(kv)] = (kv, StepRunner({"kv": kv, "picky": picky}, node_resources={NODE: ["kv", "picky"]}))
     runner = _runner(kv)
@@ -720,7 +723,7 @@ def _returning_passer(*, passer="p", keeper="keeper", keeper_age=4, ahead=None, 
     assert ask("fill", 5, 3)
     assert not ask("head", 0, 8)
     assert ask(passer, 2, 3, growth=4)
-    assert kv.pool.allotments[passer].passed
+    assert kv.admission._admitted[passer].passed
     _grow(kv, passer, 3 * PAGE_SIZE)
     _remove(kv, "head")
     assert not ask(keeper, keeper_age, 8)
@@ -731,8 +734,8 @@ def _returning_passer(*, passer="p", keeper="keeper", keeper_age=4, ahead=None, 
     if picky is not None:
         picky.unreserve(passer)
     runner.readmit(passer, NODE)
-    assert passer in runner._admission._returns and passer in kv._passers
-    assert (kv.pool.room(), kv._keeper, kv._kept) == (7, keeper, 7)
+    assert passer in runner._admission._returns and passer in kv.admission._passers
+    assert (kv.pool.room(), kv.admission._keeper, kv.admission._kept) == (7, keeper, 7)
     kv.assert_pages_conserved()
     return kv
 
@@ -742,18 +745,18 @@ def test_oldest_returning_passer_takes_only_the_shortfall_from_the_younger_keepe
     _remove(kv, "fill")
     admission = _runner(kv)._admission
     assert admission._oldest_return("kv") == "p" and admission._held_back("keeper") == {"kv"}
-    room, kept = kv.pool.room(), kv._kept
-    pages = kv._need("p", NODE, WALK, None)
-    assert room - kept < pages <= room and kv._need("keeper", NODE, WALK, None) <= room
+    room, kept = kv.pool.room(), kv.admission._kept
+    pages = kv.admission._need("p", NODE, WALK, None)
+    assert room - kept < pages <= room and kv.admission._need("keeper", NODE, WALK, None) <= room
     debit = min(kept, pages, max(0, pages - (room - kept)))
     assert debit == 2
 
     assert _ready(kv, "p")
-    assert (kv.pool.allotments["p"].pages, kv.pool.allotments["p"].kept) == (pages, debit)
-    assert (kv._keeper, kv._kept) == ("keeper", kept - debit)
+    assert (kv.pool.allotments["p"].pages, kv.admission._admitted["p"].kept) == (pages, debit)
+    assert (kv.admission._keeper, kv.admission._kept) == ("keeper", kept - debit)
     assert not _ready(kv, "keeper")
     _remove(kv, "p")
-    assert _ready(kv, "keeper") and kv._kept == 0
+    assert _ready(kv, "keeper") and kv.admission._kept == 0
     kv.assert_pages_conserved()
 
 
@@ -761,7 +764,7 @@ def test_oldest_return_holds_back_both_the_new_head_and_the_keeper_behind_it():
     kv = _returning_passer(passer="r_old", keeper="g_keep", ahead=("g_mid", 3))
     _remove(kv, "fill")
     admission = _runner(kv)._admission
-    assert admission._queues["kv"] == ["g_mid", "g_keep"] and kv._keeper == "g_keep"
+    assert admission._queues["kv"] == ["g_mid", "g_keep"] and kv.admission._keeper == "g_keep"
     assert admission._oldest_return("kv") == "r_old"
     assert admission._held_back("g_mid") == admission._held_back("g_keep") == {"kv"}
 
@@ -772,15 +775,15 @@ def test_oldest_return_holds_back_both_the_new_head_and_the_keeper_behind_it():
         _grow(kv, rid, 8 * PAGE_SIZE)
         _remove(kv, rid)
     assert not admission._returns and not admission._queues["kv"]
-    assert kv.pool.room() == 10 and kv._kept == 0
+    assert kv.pool.room() == 10 and kv.admission._kept == 0
     kv.assert_pages_conserved()
 
 
 def test_younger_returning_passer_cannot_spend_an_older_keepers_pages():
     kv = _returning_passer(keeper_age=1)
-    assert kv.pool.room() - kv._kept < kv._need("p", NODE, WALK, None) <= kv.pool.room()
+    assert kv.pool.room() - kv.admission._kept < kv.admission._need("p", NODE, WALK, None) <= kv.pool.room()
     assert not _ready(kv, "p")
-    assert "p" in kv._passers and kv._kept == 7
+    assert "p" in kv.admission._passers and kv.admission._kept == 7
     _remove(kv, "fill")
     assert _ready(kv, "keeper") and not _ready(kv, "p")
     _remove(kv, "keeper")
@@ -793,11 +796,11 @@ def test_return_wakes_when_the_oldest_asker_leaves_at_unchanged_room():
     assert not _ready(kv, "p")
     key, mark = runner._admission._returns["p"]
     assert key == "kv" and isinstance(mark, manager_mod.RoomMark)
-    assert mark.room == kv.pool.room() - kv._kept and not kv.grew_since(mark)
-    before = kv.pool.room(), kv._kept, kv.pool.index_counts()
+    assert mark.room == kv.pool.room() - kv.admission._kept and not kv.grew_since(mark)
+    before = kv.pool.room(), kv.admission._kept, kv.pool.index_counts()
 
     _remove(kv, "g_oldest")
-    assert (kv.pool.room(), kv._kept, kv.pool.index_counts()) == before
+    assert (kv.pool.room(), kv.admission._kept, kv.pool.index_counts()) == before
     assert runner._admission._oldest_return("kv") == "p" and kv.grew_since(mark)
     assert runner.admit_waiting(lambda rid, node: None) == [(NODE, "p")]
     assert "p" not in runner._admission._returns and _ready(kv, "p")
@@ -809,25 +812,25 @@ def test_another_pool_refusing_the_oldest_return_restores_the_passer_and_the_kep
     kv = _returning_passer(picky=picky)
     _remove(kv, "fill")
     picky.refused.add("p")
-    before = kv._keeper, kv._kept, "p" in kv._passers
+    before = kv.admission._keeper, kv.admission._kept, "p" in kv.admission._passers
     unreserve = kv.unreserve
     debits = []
 
     def undo(rid):
-        debits.append((rid, kv._kept, kv.pool.allotments[rid].kept))
+        debits.append((rid, kv.admission._kept, kv.admission._admitted[rid].kept))
         unreserve(rid)
 
     monkeypatch.setattr(kv, "unreserve", undo)
     assert not _ready(kv, "p")
     assert debits == [("p", 5, 2)]
-    assert (kv._keeper, kv._kept, "p" in kv._passers) == before
+    assert (kv.admission._keeper, kv.admission._kept, "p" in kv.admission._passers) == before
     assert "p" not in kv.pool.allotments and _runner(kv)._admission._returns["p"] == ("picky", picky.moved)
     kv.assert_pages_conserved()
 
     picky.moved += 1
     picky.refused.clear()
     assert _ready(kv, "p") and "p" in picky.held
-    assert kv._kept == 5 and "p" not in kv._passers
+    assert kv.admission._kept == 5 and "p" not in kv.admission._passers
     kv.assert_pages_conserved()
 
 
@@ -887,7 +890,7 @@ def test_a_prompt_bigger_than_the_pool_fails_as_it_joins():
     outcome = _runner(kv).admit_retrieve("a", NODE, WALK)
 
     assert isinstance(outcome.reason, AdmitRuntimeError), "a request that can never fit holds the queue"
-    assert not _runner(kv)._admission._waiting and not kv._asks
+    assert not _runner(kv)._admission._waiting and not kv.admission.asks
 
 
 def _cached(kv, tokens: list[int], held: bool) -> None:
@@ -1066,7 +1069,7 @@ def test_a_repeat_is_allotted_the_cached_image_end_its_probe_will_take():
 def test_a_guaranteed_repeat_whose_footprint_fills_the_pool_is_admitted_to_an_idle_pool():
     node = _LayoutNode([TEXT, IMAGE, ASK], [TEXT, IMAGE, OTHER_ASK])
     node.runner.remove_request("seed")
-    overrides, node.kv.local_loops = node.kv._overrides[RID], {"decode_loop"}
+    overrides, node.kv.admission.local_loops = node.kv._overrides[RID], {"decode_loop"}
     prompt = sum(span.length for span in overrides.kv_layout["main"].spans)
     overrides.unpausable, overrides.loop_caps = True, {"decode_loop": node.kv.config.request_pages * PAGE_SIZE - prompt}
 
@@ -1084,7 +1087,7 @@ def _fill(kv, rid: str, spare: int = 0) -> None:
 def test_a_guaranteed_repeat_that_copies_an_image_end_grows_to_its_cap_in_a_full_pool(other):
     node = _LayoutNode([TEXT, IMAGE, ASK], [TEXT, IMAGE, OTHER_ASK])
     kv, cap, walks = node.kv, 3 * PAGE_SIZE, _walks([TEXT, IMAGE, OTHER_ASK])
-    overrides, kv.local_loops = kv._overrides[RID], {"decode_loop"}
+    overrides, kv.admission.local_loops = kv._overrides[RID], {"decode_loop"}
     overrides.unpausable, overrides.loop_caps = True, {"decode_loop": cap}
     # "c" probes the cached image end before the repeat leases it, or while the repeat holds it
     kv.ingest_request("c", _config([TEXT, IMAGE, list(range(400, 405))]))
@@ -1274,8 +1277,8 @@ def test_a_lease_takes_the_window_at_its_walk_starts_only_while_the_room_lasts()
 
 
 def test_guaranteed_window_hit_survives_active_borrowers_and_conserves_shared_pages():
-    """With borrowers taking pages a guaranteed request lent (`_room() < 0` while `_borrowable > 0`), a guaranteed
-    request on a window pool still gets its prefix hit through `_hit_allowance`/`_window_allowance`, keeps `Pool.shared`
+    """With borrowers taking pages a guaranteed request lent (`room() < 0` while `borrowable > 0`), a guaranteed
+    request on a window pool still gets its prefix hit through `hit_allowance`/`window_allowance`, keeps `Pool.shared`
     and `Pool.borrowable` conserved, and never over-promises walk-start pages."""
     kv = _window_manager(max_num_pages=24)
     shared = list(range(96))
@@ -1289,7 +1292,7 @@ def test_guaranteed_window_hit_survives_active_borrowers_and_conserves_shared_pa
     for length in (48, 48, 16):
         _probe(kv, "seed", length)
         _grow(kv, "seed", length)
-    # Keep another live holder h on the cached window pages so `_shared > 0` when g leases them.
+    # Keep another live holder h on the cached window pages so `shared > 0` when g leases them.
     h_tokens = shared + list(range(600, 616))
     kv.ingest_request("h", KVReqConfig(
         prefix_keys={"main": _keys(h_tokens)}, kv_layout=layout, loop_caps={"decode": 4}, rebuildable=True,
@@ -1303,7 +1306,7 @@ def test_guaranteed_window_hit_survives_active_borrowers_and_conserves_shared_pa
     _grow(kv, "h", 16)
     _remove(kv, "seed")
 
-    # Guaranteed request g reserves a large decode footprint, lending unused pages (`_borrowable > 0`).
+    # Guaranteed request g reserves a large decode footprint, lending unused pages (`borrowable > 0`).
     g_tokens = shared + list(range(700, 716))
     kv.ingest_request("g", KVReqConfig(
         prefix_keys={"main": _keys(g_tokens)}, kv_layout=layout, loop_caps={"decode": 128}, unpausable=True,
@@ -1341,7 +1344,7 @@ def test_guaranteed_window_hit_survives_active_borrowers_and_conserves_shared_pa
 
 
 def test_guaranteed_window_lease_before_admission_ignores_reclaimable_preemptible_pages():
-    """`_window_allowance` excludes pages moves could free (`reclaim=False`), so an unadmitted guaranteed request
+    """`window_allowance` excludes pages moves could free (`reclaim=False`), so an unadmitted guaranteed request
     probing a window pool filled by preemptible requests cannot overcommit `Pool.shared` past live room."""
     kv = _window_manager(max_num_pages=8)
     shared = list(range(64))
@@ -1367,7 +1370,7 @@ def test_guaranteed_window_lease_before_admission_ignores_reclaimable_preemptibl
         prefix_keys={"main": _keys(g_tokens)}, kv_layout=g_layout, loop_caps={"decode": 96}, unpausable=True,
     ))
     assert not _ready(kv, "g")
-    assert kv._allowance("g") > 0 and kv._window_allowance("g") == 0
+    assert kv.admission.allowance("g") > 0 and kv.admission.window_allowance("g") == 0
     prefix = _probe(kv, "g", len(g_tokens))
     assert prefix is None or prefix.tokens == 0
     kv.assert_pages_conserved()
@@ -1425,7 +1428,7 @@ def test_only_the_leaders_pool_on_rank_0_holds_a_request_back():
             _laid_out(kv, rid, list(range(80)))
 
         assert _ready(kv, "a") and _ready(kv, "b") is not holds, f"{node}'s pool on rank {rank} of {world_size}"
-        assert holds or not (kv.pool.allotments or kv._asks), "a pool that doesn't decide kept admission state"
+        assert holds or not (kv.pool.allotments or kv.admission.asks), "a pool that doesn't decide kept admission state"
 
 
 def test_an_allotment_covers_only_the_labels_its_workers_nodes_open():
@@ -1578,7 +1581,7 @@ def test_a_copy_from_the_host_waits_for_the_join_and_comes_out_of_the_allotment(
     host._ingest(kv, "big", list(range(500, 500 + (room + 1) * host.PAGE_SIZE)))
     assert not _ready(kv, "big")
     # only the host holds "b"'s prefix, and its output doesn't fit beside "c", so it can't pass "big"
-    kv.local_loops = {"decode_loop"}
+    kv.admission.local_loops = {"decode_loop"}
     tokens, page = host.A_PROMPT + [7, 8], host.PAGE_SIZE
     kv.ingest_request("b", KVReqConfig(
         prefix_keys={"main": chain([tokens[at:at + page] for at in range(0, len(tokens), page)])},
@@ -1655,13 +1658,13 @@ def test_a_return_leaves_the_pages_it_grows_into_once_no_one_else_holds_its_pref
     """"a" is allotted its return while "b" holds "a"'s first six pages, which take no room then. Once "b" ends they
     do, and a reload that also took the page "a" grows into would leave that page promised and nowhere to come from."""
     kv = host._manager(max_num_pages=20)
-    kv.local_loops = {"loop"}
+    kv.admission.local_loops = {"loop"}
     host._serve(kv, "b", prompt := host.A_PROMPT + [1, 2])
     replies = replace(kv._overrides["b"].kv_layout["main"], growth=(("loop", 1),))
     kv.ingest_request("a", replace(kv._overrides["b"], kv_layout={"main": replies}, loop_caps={"loop": 40}))
     host._serve(kv, "a", prompt)
     assert kv.offload("a") > 0 and _ready(kv, "a")
-    grows = kv.pool.allotments["a"].returning
+    grows = kv.admission._admitted["a"].returning
     _remove(kv, "b")
     host._ingest(kv, "r1", list(range(500, 500 + (kv.pool.room() - 6) * host.PAGE_SIZE + 1)))
     assert grows and _ready(kv, "r1") and kv.pool.room() == 5

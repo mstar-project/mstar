@@ -360,7 +360,7 @@ class PagedKVConfig(KVConfig):
 
     def reserves_footprint(self, rebuilds: bool) -> bool:
         """Where no drop can free a request's pages (no node rebuilds) and no host pool can take them, as
-        `KVManager._ask` decides it. Unpausable output only adds to what reserves, so this asks about a request that
+        `KVAdmission._ask` decides it. Unpausable output only adds to what reserves, so this asks about a request that
         streams none."""
         return KVReqConfig(rebuildable=rebuilds).reserves_footprint(host_pages=self.cpu_offload_pages > 0)
 
@@ -806,7 +806,7 @@ class KVReqConfig(ResourceReqConfig):
     def reserves_footprint(self, host_pages: bool) -> bool:
         """Whether this request reserves at admission the pages it grows into, not only its prompt's. A request that
         streams an output that can't pause, or that no drop here can free and no host pool (``host_pages``) can take,
-        would otherwise wait holding its pages once it ran short, so it waits at admission instead. `KVManager._ask`
+        would otherwise wait holding its pages once it ran short, so it waits at admission instead. `KVAdmission._ask`
         decides each request by this, and `check_kv_pools_fit` sizes a deployment's pools by it."""
         return self.unpausable or not (self.rebuildable or host_pages)
 

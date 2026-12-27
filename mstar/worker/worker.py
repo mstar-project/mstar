@@ -473,16 +473,16 @@ class Worker:
         # key -> node -> its `NodeWrites`
         self._kv_writes, self._kv_pools = {}, {}
         for kv in self.engine_manager.engine.paged_kv_caches():
-            self._kv_writes[kv.key] = node_writes(labels.get(kv.key, {}), kv.nodes, my_walks)
+            writes = self._kv_writes[kv.key] = node_writes(labels.get(kv.key, {}), kv.nodes, my_walks)
             self._kv_pools[kv.key] = kv.cache
-            kv.cache.local_loops = {loop for writes in self._kv_writes[kv.key].values() for loop in writes.loops}
+            kv.cache.admission.local_loops = {loop for node in writes.values() for loop in node.loops}
 
     def _set_rebuildable(self, request_id: int, configs: dict[str, ResourceReqConfig]) -> frozenset[str]:
         kv_configs = {key: config for key, config in configs.items() if isinstance(config, KVReqConfig)}
         layouts = {key: config.keyed_layouts() for key, config in kv_configs.items()}
         unpausable = any(config.unpausable for config in kv_configs.values())
         unfit = [key for key, config in kv_configs.items() if key in self._kv_pools
-                 and not self._kv_pools[key].rebuild_fits(config)]
+                 and not self._kv_pools[key].admission.rebuild_fits(config)]
         ingested = self._rebuilds.ingest_request(request_id, self._kv_writes, layouts, unpausable, unfit)
         for key, rebuildable in ingested.rebuildable.items():
             if key in configs:

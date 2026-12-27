@@ -181,7 +181,7 @@ def test_a_request_whose_rebuild_its_pool_cant_hold_keeps_no_log_and_isnt_rebuil
     """Dropping a request fails it when its pool can't hold the rebuild, so intake marks it not rebuildable and keeps
     no log of it."""
     w, _ = _worker()
-    w._kv_pools = {"kv": SimpleNamespace(rebuild_fits=lambda config: fits)}
+    w._kv_pools = {"kv": SimpleNamespace(admission=SimpleNamespace(rebuild_fits=lambda config: fits))}
     configs = _config()
 
     w._set_rebuildable(R, configs)
@@ -247,7 +247,7 @@ def test_a_request_with_images_that_samples_a_pad_id_never_leaves_an_older_one_w
         outcome = _kv_step(kv, A, PAGE_SIZE)
         if not outcome.ok:
             # R borrowed what A lends, and A takes it back
-            assert kv.preempt(A, outcome.reason.pages_short, [], [R], lambda rid: True).to_drop == [R]
+            assert kv.admission.preempt(A, outcome.reason.pages_short, [], [R], lambda rid: True).to_drop == [R]
             kv.drop(R, kv._laid_out_tokens(R))
             outcome = _kv_step(kv, A, PAGE_SIZE)
         assert outcome.ok, "A ran short beside an older request that can't move it, and each waits for the other"

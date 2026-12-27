@@ -171,9 +171,9 @@ def test_a_lease_never_takes_the_room_kept_for_the_head():
     states = kv.keep_states("state", _rows())
     keys = _cached(kv, list(range(PAGE)))
     _saved(kv, states, keys[0])
-    kv._kept = kv.pool.room() - states.pages_each + 1
+    kv.admission._kept = kv.pool.room() - states.pages_each + 1
     assert states.lease("r", keys) == (0, None)
-    kv._kept -= 1
+    kv.admission._kept -= 1
     assert states.lease("r", keys)[0] == 1
 
 
@@ -182,7 +182,7 @@ def test_a_request_allotted_a_states_pages_leases_it_in_a_pool_others_are_owed(m
     states = kv.keep_states("state", _rows())
     keys = _cached(kv, list(range(PAGE)))
     _saved(kv, states, keys[0])
-    kv._kept = kv.pool.room() + 1
+    kv.admission._kept = kv.pool.room() + 1
     monkeypatch.setattr(kv, "spare_allotment", lambda rid, hit: states.pages_each)
     assert states.lease("r", keys)[0] == 1
 
@@ -438,16 +438,16 @@ def test_a_pool_that_owes_its_pages_doesnt_fetch_a_state_no_hit_could_lease():
     kv, states = _with_host()
     _chat_on_host(kv, states, {6: 1.0})
     kv._evict(40)
-    kv._kept = kv.pool.room() - states.pages_each + 1
+    kv.admission._kept = kv.pool.room() - states.pages_each + 1
     test_kv_host_index._ingest(kv, "b", PROMPT + [7] * HOST_PAGE)
     assert test_kv_host_index._ready(kv, "b") and not kv._cpu_pool.copied_in
 
-    kv._kept -= 1
+    kv.admission._kept -= 1
     test_kv_host_index._ingest(kv, "c", PROMPT + [7] * HOST_PAGE)
     assert not test_kv_host_index._ready(kv, "c")
     kv._cpu_pool.land()
     assert test_kv_host_index._ready(kv, "c")
-    kv._kept = 0
+    kv.admission._kept = 0
     assert states.lease("c", kv.chain_keys("c", "main", 6))[0] == 6
 
 

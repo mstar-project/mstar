@@ -17,64 +17,48 @@ if TYPE_CHECKING:
 class Allotment:
     """Pages an admitted request may take from free and evictable pages: the pages it asked for, less the
     cache hits another request holds, and less what a window doesn't hold once its prompt is written. A
-    guaranteed request's hits come off when it adopts its lease. ``next_pages`` counts the pages the request takes next
-    past it (`KVManager._takes_next`). ``remaining`` is its share of `Pool.unused`, and
-    ``asks_again`` is the least the request asks for once it gives the allotment back, which `KVManager.unreserve`
-    puts back in `_asks`: the pages it asked for, or what its grant needed once it has waited for a shortage. An
-    allotment for a request on the host covers its reload, and ``returning`` is set while the request returns from the
-    host: the pages it may take beyond its reload. ``passed`` is set for a request admitted past a head that doesn't
-    fit, and its allotment then covers its growth too. ``kept`` is the count of `KVManager._kept` the last reservation
-    took, and ``was_passer`` records membership in `KVManager._passers` before it for `KVManager.unreserve`.
-    ``grown`` is the shortage `KVManager.reserve` last granted an allotment its request waited holding, 0 included, or
-    None unless the last reservation grew it, ``grown_from`` the allotment's pages before and ``grown_took`` the pages
-    of the shortage it took back from what it lent. `KVManager.unreserve` puts back ``kept``, ``grown_from`` and
-    ``grown_took``.
-    ``taken_back`` counts the pages of ``remaining`` a guaranteed request took back from borrowers, which it writes
-    first and lends no more, and ``lends`` is its share of `Pool.borrowable`: the rest of ``remaining`` for a
-    guaranteed request in a pool whose requests the worker moves (`Pool.lending`), and none otherwise. ``for_state``
-    counts the pages of it that stand for a recurrent state the request holds until its prefill loads it
-    (`StatePages.hold`)."""
+    guaranteed request's hits come off when it adopts its lease.
+
+    ``next_pages`` counts the pages the request takes next past it (`Pool.takes_next`).
+    ``remaining`` is its share of `Pool.unused`. ``taken_back`` counts the pages of ``remaining`` a guaranteed request
+    took back from borrowers, which it writes first and lends no more, and ``lends`` is its share of `Pool.borrowable`:
+    the rest of ``remaining`` for a guaranteed request in a pool whose requests the worker moves (`Pool.lending`), and
+    none otherwise. ``for_state`` counts the pages of it that stand for a recurrent state the request holds until its
+    prefill loads it (`StatePages.hold`). ``grown_from`` and ``grown_took`` are for `Pool.undo_growth`: the allotment's
+    pages before its last undoable growth, and how many pages of that growth it took back from what it lent."""
     pages: int
     next_pages: int = 0
     remaining: int = 0
-    asks_again: int = 0
-    returning: int | None = None
-    passed: bool = False
-    kept: int = 0
-    was_passer: bool = False
-    grown: int | None = None
-    grown_from: int = 0
-    grown_took: int = 0
     taken_back: int = 0
     lends: int = 0
     for_state: int = 0
+    grown_from: int = 0
+    grown_took: int = 0
 
 
 class Pool:
     """The counts of one KV cache's pages, which only this class changes.
 
-    It reads the requests' streams and never changes them. A caller that changes what a stream holds calls `recount`
-    after. Every caller holds the manager's lock, except to read `room` or a count.
+    It reads the requests' streams, and changes only `CacheStream.lent`, when it releases a page. A caller that changes
+    what a stream holds calls `recount` after. Callers hold the manager's lock to change a count or walk the streams.
     """
 
     def __init__(
-        self, streams: "Mapping[str, Mapping[str, CacheStream]]", arena: PageArena, *, counts: bool,
-        takes_next: Callable[[str, int], int], check: Callable[[], None] | None,
+        self, streams: "Mapping[str, Mapping[str, CacheStream]]", arena: PageArena, *, leads: bool,
+        check: Callable[[], None] | None,
     ):
-        """``counts`` is whether this rank keeps allotments. ``takes_next`` gives the pages a request takes next past
-        what remains of its allotment, and ``check``, if given, runs after every recount."""
+        """``leads`` is whether this instance keeps allotments, and ``check``, if given, runs after every recount."""
         self._streams = streams
         self._arena = arena
         self._index: PrefixIndex | None = None
-        self._counts = counts
-        self._takes_next = takes_next
+        self._leads = leads
+        # the pages a request takes next past what remains of its allotment, which `KVAdmission` sets
+        self.takes_next: Callable[[str, int], int] = lambda _rid, _remaining: 0
         self._check = check
         self.allotments: dict[str, Allotment] = {}
         # The requests that reserve what they grow into and are never preempted once they start.
         self.guaranteed: set[str] = set()
-        # Whether the worker moves requests off the device when one runs short. Only a move takes back what a
-        # guaranteed request lent, so without it none lends.
-        self.lending = True
+        self._lending = True
         # `unused` counts the pages admitted requests were allotted and haven't used yet.
         # `borrowable` counts the pages of `unused` that guaranteed requests lend.
         # `next_pages` counts the pages admitted requests take next past their allotments.
@@ -92,6 +76,21 @@ class Pool:
 
     def reopen(self, arena: PageArena, index: PrefixIndex | None) -> None:
         self._arena, self._index = arena, index
+
+    @property
+    def lending(self) -> bool:
+        """Whether guaranteed requests lend what they haven't written. Only a move takes it back, so they do where the
+        worker moves requests off the device when one runs short."""
+        return self._lending
+
+    @lending.setter
+    def lending(self, lending: bool) -> None:
+        lenders = sorted(rid for rid in self.allotments if rid in self.guaranteed)
+        assert lending == self._lending or not lenders, (
+            f"whether the worker moves requests changed after guaranteed {lenders} were admitted, and what their "
+            "allotments lend still follows the old answer"
+        )
+        self._lending = lending
 
     # Room
 
@@ -132,7 +131,7 @@ class Pool:
         pages = sum(owners == released[page] for page, owners in zip(held, self._arena.owners_of(held), strict=True))
         if self._index is not None:
             pages += self._index.evictable_after(released)
-            if self._counts and windows:
+            if self._leads and windows:
                 # each release takes one page off a page's holders past the first, until one holder is left
                 pages += sum(
                     max(0, holders - 1) - max(0, holders - times - 1)
@@ -164,16 +163,15 @@ class Pool:
 
     # Allotments
 
-    def open(self, rid: str, allotment: Allotment) -> None:
-        self.allotments[rid] = allotment
+    def open(self, rid: str, pages: int) -> None:
+        self.allotments[rid] = Allotment(pages)
         self.recount(rid)
 
-    def close(self, rid: str) -> Allotment | None:
-        """Take ``rid``'s allotment away, so that the pages it hasn't used are room again."""
+    def close(self, rid: str) -> None:
+        """Take ``rid``'s allotment away, if it holds one, so that the pages it hasn't used are room again."""
         allotment = self.allotments.pop(rid, None)
         if allotment is not None:
             self._set(rid, allotment, 0, 0)
-        return allotment
 
     def classify(self, rid: str, guaranteed: bool) -> None:
         if guaranteed:
@@ -182,25 +180,25 @@ class Pool:
             self.guaranteed.discard(rid)
         self._changes += 1
 
-    def grow(self, rid: str, pages: int) -> int:
-        """Grow ``rid``'s allotment by ``pages`` and return how many of them it took back from what it lends."""
-        # A request past its allotment holds more than ``allotment.pages``, so ``pages`` add to what it holds. A
-        # guaranteed request takes back what it lends first.
+    def grow(self, rid: str, pages: int, undoable: bool = False) -> None:
+        """Let ``rid`` take ``pages`` more, first out of what it lends. `undo_growth` can undo the last ``undoable``
+        one."""
+        # A request past its allotment holds more than ``allotment.pages``, so ``pages`` add to what it holds.
         allotment = self.allotments[rid]
         taken = min(pages, allotment.lends)
+        if undoable:
+            allotment.grown_from, allotment.grown_took = allotment.pages, taken
         allotment.pages = max(allotment.pages, self.held(rid)) + pages - taken
         self.recount(rid, took_back=taken)
-        return taken
 
     def undo_growth(self, rid: str) -> None:
-        """Undo the last growth a reservation gave ``rid``'s allotment, so it lends again what that growth took
-        back."""
+        """Undo the last undoable growth of ``rid``'s allotment, so it lends again what that growth took back."""
         allotment = self.allotments[rid]
         allotment.pages = allotment.grown_from
         remaining = max(0, allotment.pages - self.held(rid))
         # not `recount`, which would read the pages given back as pages written
         self._set(rid, allotment, remaining, allotment.taken_back - allotment.grown_took)
-        allotment.grown, allotment.grown_took = None, 0
+        allotment.grown_took = 0
 
     def cover(self, rid: str, pages: int) -> None:
         """Make ``rid``'s allotment what it holds and ``pages`` more."""
@@ -208,7 +206,8 @@ class Pool:
         self.recount(rid)
 
     def resize(self, rid: str, by: int) -> None:
-        """Change ``rid``'s allotment by the pages its streams gain or lose. The caller recounts once they have."""
+        """Change ``rid``'s allotment by the pages its streams gain or lose. The caller recounts once they have,
+        unless both changed alike."""
         allotment = self.allotments[rid]
         allotment.pages = max(0, allotment.pages + by)
 
@@ -284,7 +283,7 @@ class Pool:
         """Set ``allotment``'s ``remaining`` and ``taken_back``, and what it lends and takes next, `unused`,
         `borrowable` and `next_pages` with them."""
         lends = remaining - taken_back if rid in self.guaranteed and self.lending else 0
-        next_pages = self._takes_next(rid, remaining) if rid in self.allotments else 0
+        next_pages = self.takes_next(rid, remaining) if rid in self.allotments else 0
         self._changes += 1
         self.unused += remaining - allotment.remaining
         self.borrowable += lends - allotment.lends
@@ -297,13 +296,13 @@ class Pool:
     def share(self, pages: list[int]) -> None:
         """Keep room (`shared`) for each of the window pages ``pages`` a stream is about to take that another stream
         holds already."""
-        if self._counts and self._index is not None and pages:
+        if self._leads and self._index is not None and pages:
             self.shared += sum(holders > 0 for holders in self._holders(pages))
 
     def _unshare(self, pages: Collection[int]) -> None:
         """Before a stream releases its window pages ``pages``, give back the room `shared` kept for each one another
         stream still holds. That room now covers the page that replaces it."""
-        if not self._counts or self._index is None or not pages:
+        if not self._leads or self._index is None or not pages:
             return
         self.shared -= sum(holders > 1 for holders in self._holders(list(pages)))
 
@@ -326,7 +325,7 @@ class Pool:
         assert unused == self.unused, (
             f"the streams leave {unused} allotted pages unused, but the pool counts {self.unused}"
         )
-        next_pages = sum(self._takes_next(rid, allotment.remaining) for rid, allotment in self.allotments.items())
+        next_pages = sum(self.takes_next(rid, allotment.remaining) for rid, allotment in self.allotments.items())
         assert next_pages == self.next_pages, (
             f"admitted requests take {next_pages} pages next, but the pool counts {self.next_pages}"
         )
@@ -334,7 +333,7 @@ class Pool:
             f"guaranteed requests lend {borrowable} pages, but the pool counts {self.borrowable}"
         )
         shared = 0
-        if self._counts and self._index is not None:
+        if self._leads and self._index is not None:
             shared = sum(holders - 1 for holders in Counter(windows).values())
         assert shared == self.shared, (
             f"streams hold window pages {shared} times past their first holder, but the pool keeps room for "

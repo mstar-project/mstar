@@ -311,7 +311,7 @@ def _sessions(monkeypatch, key: str, labels: tuple[str, ...], loop: str):
         name=key, joint_comm_group=None, transfer_engine_info=None,
         device=torch.device("cpu"), dtype=torch.float32,
     )
-    kv.local_loops = {loop}
+    kv.admission.local_loops = {loop}
     runner = StepRunner({key: kv}, node_resources={"node": [key]})
     for session in range(model.DEFAULT_SESSIONS):
         config = KVReqConfig(needed_labels=list(labels), unpausable=True)

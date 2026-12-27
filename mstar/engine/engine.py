@@ -4040,7 +4040,7 @@ class Engine:
 
         Returns what was reclaimed, in whatever each resource counts (pages,
         today); 0 means nothing moved and the caller should pick another
-        victim. A victim `KVManager.preempt` chose is the exception: it can
+        victim. A victim `KVAdmission.preempt` chose is the exception: it can
         move with 0 reclaimed.
         """
         if node_name in self._tp_follower_nodes:
@@ -4227,7 +4227,9 @@ class Engine:
                     if kv.key in refused:
                         kv.cache.refuse_rebuild(rid)
             elif kind == MoveKind.OFFLOAD:
-                hosted = any(kv.cache.moves_to_host(rid) for kv in self.paged_kv_caches() if node_name in kv.nodes)
+                hosted = any(
+                    kv.cache.admission.moves_to_host(rid) for kv in self.paged_kv_caches() if node_name in kv.nodes
+                )
                 if self.residency(node_name, rid) is Residency.ON_HOST:
                     logger.debug(
                         "Replay: %s already off %s", wire_rid, node_name,

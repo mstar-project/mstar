@@ -436,7 +436,7 @@ def test_a_pre_plan_rank_0_throws_away_evicts_no_cached_page_a_follower_keeps():
     assert sorted(leader._index.pages()) == sorted(follower._index.pages()), (
         "rank 0 evicted a cached page for a stage it threw away, which the follower still holds"
     )
-    assert "r" not in leader._ran_short, "a refused pre-admit counted as a grant that ran short"
+    assert "r" not in leader.admission._ran_short, "a refused pre-admit counted as a grant that ran short"
 
 
 def test_a_served_walks_lease_stays_when_the_next_walk_wont_run():
@@ -668,6 +668,7 @@ def test_ranks_count_a_shared_window_page_alike_whichever_of_its_holders_events_
             kv.pool.allotments["c"].pages = kv.pool.held("c") + held
             kv.pool.recount("c")
         assert leader.pool.allotments["c"] == follower.pool.allotments["c"]
+        assert leader.admission._admitted["c"] == follower.admission._admitted["c"]
     for event in there:
         land(leader, event)
     for event in here:
@@ -681,6 +682,9 @@ def test_ranks_count_a_shared_window_page_alike_whichever_of_its_holders_events_
         assert follower._streams[rid]["main"].lent == leader._streams[rid]["main"].lent, f"{rid} lends other pages"
         assert follower.pool.allotments[rid] == leader.pool.allotments[rid], (
             f"{rid}'s allotment differs between the ranks"
+        )
+        assert follower.admission._admitted[rid] == leader.admission._admitted[rid], (
+            f"{rid} asks again for other pages on the follower"
         )
     assert (follower.pool.unused, follower.pool.room()) == (leader.pool.unused, leader.pool.room()), (
         "the follower's room differs from rank 0's"

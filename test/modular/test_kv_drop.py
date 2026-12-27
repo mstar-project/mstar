@@ -429,14 +429,16 @@ def test_the_startup_pool_check_holds_a_pool_to_what_its_admission_reserves(rebu
                  page_size=PAGE_SIZE)
     kv = KVManager(cfg=PagedKVConfig(**sizes), name="kv", joint_comm_group=None, device=CPU, dtype=torch.float32,
                    transfer_engine_info=TransferEngineInfo("h", "h", LocalTransferEngine("h")))
-    kv.local_loops = {"decode_loop"}
+    kv.admission.local_loops = {"decode_loop"}
     request = _config(list(range(PAGE_SIZE)), cap=7 * PAGE_SIZE)
     request.rebuildable = rebuilds
     kv.ingest_request("r", request)
     kv._cpu_pool = SimpleNamespace() if host else None
     assert kv.ask("r", NODE, WALK) is ASKS
     reserves = "r" in kv.pool.guaranteed
-    assert kv._asks["r"] == (8 if reserves else 1), "a reserving request asks for its footprint, another its prompt"
+    assert kv.admission.asks["r"] == (8 if reserves else 1), (
+        "a reserving request asks for its footprint, another its prompt"
+    )
 
     spec = KVSpec(resource_key="kv", nodes={NODE}, config=PagedKVConfig(**sizes, cpu_offload_pages=64 * host))
     # the spec answers as the pool's admission decided

@@ -22,7 +22,7 @@ _reached, _decode, _unkeyed, _admit_restores, _admit_snaps, _admit_taken,
 _preplan_taken, _reserved}, StatePages.held, KDAManager._verifying, KVManager.{_deferred, _admit_covers, _unsent},
 RingKVManager._committed_frames, RollingKVManager.{_requests, _admit_taken, _wants, _reserved} and
 SizedValueStore._requests
-(purged by remove_request), KVManager._ended (purged by its remove_request), ResidentPlanner.{_slot_of, _stale, _moved}
+(purged by remove_request), KVAdmission._ended (purged by its removing), ResidentPlanner.{_slot_of, _stale, _moved}
 (purged by release), StepRunner._prefix_counted (purged by StepRunner.remove_request),
 SamplerCells._cells and SamplerResource._sampled_rids (purged by the
 sampler's remove_request), HostFields._fields (purged by the engine's

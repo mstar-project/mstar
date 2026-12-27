@@ -69,14 +69,14 @@ Why this shape:
 
 ## 2. Reservations
 
-`KVManager._alloc` ([manager.py](../../mstar/engine/resources/kv/manager.py)) checks every one of the grants against the reservations, under the KV lock which it already holds. A grant is `_alloc` giving a request the next page to write into. Each pool gains:
+`KVManager._alloc` ([manager.py](../../mstar/engine/resources/kv/manager.py)) checks every one of the grants against the reservations, under the KV lock which it already holds. A grant is `_alloc` giving a request the next page to write into. `Pool` ([pool.py](../../mstar/engine/resources/kv/pool.py)) keeps the counts, and `KVAdmission` ([admission.py](../../mstar/engine/resources/kv/admission.py)) decides from them. Each pool has:
 
 ```python
 # per pool, under the KV lock
-_allotments   # each admitted request's Allotment, its reservation
-_unused       # pages reserved but not yet used, summed over requests
-_asks         # the pages each request that asked and has no reservation asks for
-_next_pages   # the pages admitted requests take next past their reservations, by one iteration of the loops they grow in
+Pool.allotments      # each admitted request's Allotment, its reservation
+Pool.unused          # pages reserved but not yet used, summed over requests
+KVAdmission.asks     # the pages each request that asked and has no reservation asks for
+Pool.next_pages      # the pages admitted requests take next past their reservations, by one iteration of the loops they grow in
 ```
 
 The code calls a reservation an `Allotment`, since `manager.py` already uses "reservation" for an admit's unwind record.
@@ -96,7 +96,7 @@ Rules:
 - **Across pools.** A request takes its reservation in every pool its node asks, the recurrent pool's slot and the sampler's in-graph row included, or in none, and nothing is retrieved for it before then. A waiting request is asked again only after a pool it waits on has grown.
 
 ```
-room = free + evictable - _unused
+room = free + evictable - unused
 lent = what guaranteed requests were allotted and haven't written, less what they took back
 
 a rebuildable preemptible request's room = room + lent, or room while a guaranteed request waits to take back
@@ -108,7 +108,7 @@ a guaranteed request's room              = room + what moving every preemptible 
                                          = the smaller of room + lent and what it lends plus the room, once admitted
 
 invariant, after every grant, reservation, lease and release:
-    _unused - lent <= free + evictable
+    unused - lent <= free + evictable
 ```
 
 What a cache hit costs:
@@ -166,9 +166,9 @@ Then:
 1. If the victims free enough, `preempt` earmarks what R's grant needed past its reservation, or for a guaranteed R at least what it lent (§3.3), and moves each victim to the host or drops it (§4).
 2. Otherwise, R asks the pool for every page its grant needed past its reservation. When the host pool can hold all of R's pages, R moves there, as today's offload-and-hold moves a request that can't grow, and returns once its history and those pages fit. Otherwise R keeps its reservation and its pages, and waits, parked as a new prompt is, until the room covers them.
 
-A waiting request chooses victims too. Once each step's admit has settled, the worker walks the waiting requests the pools have refused, oldest first, whether a new prompt, a request that asks again or one waiting for its shortage. It helps the first whose pool chooses victims for it among the newer requests that wait holding pages, newest first, as for a short grant (`KVManager.make_room`), so an older request stuck on another resource's slot, or in a pool that doesn't move, holds up no younger one. A guaranteed request waiting to take back what it lent chooses among the older preemptible requests that wait holding pages too, and one waiting to be admitted moves none, since its room already counts what they would free. It takes the room their moves free as they land (§3.3). The walk stops at the first refused request the room now fits, so no younger request takes that room. The next admission pass tries it, and admits it unless another resource refuses it or a request that asks again holds its queue back. While no request waits holding pages, the worker skips the walk without taking a lock, and a walk that moved nothing runs again only once the refusals, the requests the pools could move or the room moving them would make change.
+A waiting request chooses victims too. Once each step's admit has settled, the worker walks the waiting requests the pools have refused, oldest first, whether a new prompt, a request that asks again or one waiting for its shortage. It helps the first whose pool chooses victims for it among the newer requests that wait holding pages, newest first, as for a short grant (`KVAdmission.make_room`), so an older request stuck on another resource's slot, or in a pool that doesn't move, holds up no younger one. A guaranteed request waiting to take back what it lent chooses among the older preemptible requests that wait holding pages too, and one waiting to be admitted moves none, since its room already counts what they would free. It takes the room their moves free as they land (§3.3). The walk stops at the first refused request the room now fits, so no younger request takes that room. The next admission pass tries it, and admits it unless another resource refuses it or a request that asks again holds its queue back. While no request waits holding pages, the worker skips the walk without taking a lock, and a walk that moved nothing runs again only once the refusals, the requests the pools could move or the room moving them would make change.
 
-The choice is one `KVManager.preempt` call under the pool's lock.
+The choice is one `KVAdmission.preempt` call under the pool's lock.
 
 Why this shape:
 
@@ -278,7 +278,7 @@ need(V) = the larger of V's prompt and, for each label, the pages
           less the whole prompt pages another request holds, up to a
           page under what V's KV held
 
-return when _unused + need(V) <= free + evictable, less the pages running requests take next (§2)
+return when unused + need(V) <= free + evictable, less the pages running requests take next (§2)
 ```
 
 A page another request holds can't be evicted, so the rebuild's probe takes it for nothing, as a prompt's probe does (§2), and the probe takes at most a page under what V's KV held (§5.3). Any other hit is charged as fresh.

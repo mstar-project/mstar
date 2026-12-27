@@ -435,11 +435,11 @@ def test_ranks_count_a_held_state_alike(_ranks):
         node.ingest("b", b)
     leader.kv.journal = lambda move, rid, count, victims=(): follower.kv.replay(move, rid, count, list(victims))
     assert leader.runner.admit_retrieve("b", NODE, WALK, None).ready
-    room = leader.kv.unowed_pages()
+    room = leader.kv.admission.unowed_pages()
     assert _follow(follower, _send(leader, "b"))
     held = [node.kv.pool.allotments["b"].for_state for node in _ranks]
     assert held[0] == held[1] == leader.pool._states.pages_each
-    assert leader.kv.unowed_pages() == room, "the state was charged to its request and to the pool's room"
+    assert leader.kv.admission.unowed_pages() == room, "the state was charged to its request and to the pool's room"
     for node in _ranks:
         node.step({"b": b[node.probe("b", b):]})
         assert node.kv.pool.allotments["b"].for_state == node.kv.pool.allotments["b"].remaining == 0
@@ -463,7 +463,8 @@ def test_a_lease_rank_0_gives_back_leaves_every_ranks_counts_alike(_ranks):
         assert leader.kv.pool.allotments["b"] == follower.kv.pool.allotments["b"], (
             "b's later pages are refused on one rank"
         )
-        assert leader.kv.unowed_pages() == follower.kv.unowed_pages()
+        assert leader.kv.admission._admitted == follower.kv.admission._admitted
+        assert leader.kv.admission.unowed_pages() == follower.kv.admission.unowed_pages()
 
 
 def test_a_state_two_requests_lease_is_paid_for_once(_ranks):
@@ -479,9 +480,11 @@ def test_a_state_two_requests_lease_is_paid_for_once(_ranks):
     assert all(leader.runner.admit_retrieve(rid, NODE, WALK, None).ready for rid in "bc")
     pages, allotted = leader.pool._states.pages_each, leader.kv.pool.allotments["b"].pages
     for rid in "bc":
-        room = leader.kv.unowed_pages()
+        room = leader.kv.admission.unowed_pages()
         assert leader.runner.lease_cached_prefix(rid, NODE, WALK)["state"].pages
-        assert leader.kv.unowed_pages() == room, "the lease took room other requests are owed, or gave them some"
+        assert leader.kv.admission.unowed_pages() == room, (
+            "the lease took room other requests are owed, or gave them some"
+        )
     assert [hold.lent for hold in leader.pool._states.held.values()] == [False, True]
 
     leader.runner.release_cached_prefix("b", NODE, WALK)
@@ -489,6 +492,7 @@ def test_a_state_two_requests_lease_is_paid_for_once(_ranks):
     leader.runner.release_cached_prefix("c", NODE, WALK)
 
     assert leader.kv.pool.allotments == follower.kv.pool.allotments
+    assert leader.kv.admission._admitted == follower.kv.admission._admitted
     for node in _ranks:
         node.kv.assert_pages_conserved()
 
@@ -505,6 +509,7 @@ def test_a_follower_charges_a_state_as_rank_0_did(_ranks):
     leader.kv.spare_allotment = lambda rid, hit: 0
     assert _follow(follower, _send(leader, "b"))
     assert follower.pool._states.held and follower.kv.pool.allotments["b"] == leader.kv.pool.allotments["b"]
+    assert follower.kv.admission._admitted == leader.kv.admission._admitted
 
 
 def test_a_state_is_saved_whatever_name_its_pool_goes_by():

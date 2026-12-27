@@ -796,7 +796,9 @@ def test_hit_realigns_and_rechecks_windows_after_snapshot_truncation():
     kv.ingest_request("b", KVReqConfig(prefix_keys={"main": _keys(tokens)}, kv_layout=_layout(100)))
     kv._root_chain(kv._streams["b"]["main"].chain)
     kv.ask("b", NODE, WALK)
-    assert kv._hit("b", NODE, WALK, None)[0] == 4, "snapshot truncation skipped checking window pages at 80"
+    assert kv._hit("b", kv.admission.asks["b"], NODE, WALK, None)[0] == 4, (
+        "snapshot truncation skipped checking window pages at 80"
+    )
 
     # Case 2: non-divisible _hit_unit=24 (page_size=12, window_page=8); snapshot cap of 3 pages (36) realigns to 24.
     cfg = PagedKVConfig(
@@ -818,7 +820,9 @@ def test_hit_realigns_and_rechecks_windows_after_snapshot_truncation():
     kv2.ingest_request("b", KVReqConfig(prefix_keys={"main": k2}, kv_layout=_layout(len(t2))))
     kv2._root_chain(kv2._streams["b"]["main"].chain)
     kv2.ask("b", NODE, WALK)
-    assert kv2._hit("b", NODE, WALK, None)[0] == 2, "snapshot truncation did not realign to _hit_unit"
+    assert kv2._hit("b", kv2.admission.asks["b"], NODE, WALK, None)[0] == 2, (
+        "snapshot truncation did not realign to _hit_unit"
+    )
 
 
 # ── what is done with the lock down ─────────────────────────────────────
