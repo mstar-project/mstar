@@ -368,6 +368,10 @@ class RecurrentStateConfig:
         for block in self.blocks.values():
             block.shard(num_shards)
 
+    def size_for(self, requests: int) -> None:
+        """A slot per label for each of ``requests`` requests, and the sink."""
+        self.max_slots = requests * len(self.labels) + (0 if self.disable_sink_slot else 1)
+
 
 # the blocks holding a pool's recurrent state, which ``state_dtype`` in YAML retypes
 STATE_BLOCKS = ("state", "ssm")
@@ -408,7 +412,7 @@ class RecurrentStateSpec(NodeResourceSpec):
                 return [f"max_slots_of names {key!r}, which sizes itself at boot (max_num_pages: auto); give this pool "
                         f"a max_slots, or {key!r} a page count"]
             # a request holds at least one of its pages
-            state.max_slots = other.config.max_num_pages * len(state.labels) + (0 if state.disable_sink_slot else 1)
+            state.size_for(other.config.max_num_pages)
         elif isinstance(other, RecurrentStateSpec):
             follows, seen = other.config.max_slots_of, {self.resource_key, key}
             while isinstance(specs.get(follows), RecurrentStateSpec):
@@ -438,6 +442,9 @@ class RecurrentStateSpec(NodeResourceSpec):
     @property
     def restores_prefix(self) -> bool:
         return not self.config.prefill_rewrites
+
+    def size_for(self, requests: int) -> None:
+        self.config.size_for(requests)
 
     def capacity_problem(
         self, requests: int, request: ResourceReqConfig | None, axis_sizes: Sequence[Mapping[str, int]] = (),
