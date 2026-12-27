@@ -84,7 +84,6 @@ if _HAS_TRITON:
         f_a = tl.load(row + 3 * P + H + d).to(tl.float32)
         fb = tl.load(f_b + (h * D + d)[:, None] * D + d[None, :]).to(tl.float32)
         g_a = tl.load(row + 3 * P + H + D + d).to(tl.float32)
-        gb = tl.load(g_b + (h * D + d)[:, None] * D + d[None, :]).to(tl.float32)
         bias = tl.load(dt_bias + h * D + d)
         a_exp = tl.exp(tl.load(a_log + h))
         norm = tl.load(norm_w + d).to(tl.float32)
@@ -92,6 +91,8 @@ if _HAS_TRITON:
         g = tl.sum(fb * f_a[None, :], 1).to(tl.bfloat16).to(tl.float32)
         g = g + bias
         decay = tl.exp(lower_bound * tl.sigmoid(a_exp * g))
+        # loaded beside its one use: held from the first loads, gb spills registers on Blackwell with Triton 3.8
+        gb = tl.load(g_b + (h * D + d)[:, None] * D + d[None, :]).to(tl.float32)
         gate = tl.sum(gb * g_a[None, :], 1).to(tl.bfloat16).to(tl.float32)
         beta = tl.sigmoid(b)
         beta = beta.to(tl.bfloat16).to(tl.float32)

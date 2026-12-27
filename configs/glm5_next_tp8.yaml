@@ -11,6 +11,7 @@ max_seq_len: 2048
 max_concurrent_requests: 64
 # FlashInfer's one-kernel all-reduce: 3.7-5.9 us a decode call on 8x H200, against
 # symm_multimem's 5.8-9.6. Messages past 32 MiB (a 4096-token step) go to NCCL.
+# 8x H200, FlashInfer 0.7.6.post1: beats NCCL to 32 MiB (210 vs 226 us), ties at 48, NCCL from 64 (354 vs 380)
 tp_allreduce: "flashinfer"
 tp_allreduce_max_kb: 32768
 model_kwargs:
