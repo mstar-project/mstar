@@ -4,6 +4,7 @@ device for whom."""
 from collections.abc import Callable, Collection, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from enum import Enum, auto
 from typing import TYPE_CHECKING, NamedTuple
 
 from mstar.engine.resources.base import MoveKind
@@ -38,6 +39,14 @@ class PassMark(NamedTuple):
     room: int
     filed: int | None
     taken: int | None
+
+
+class Leave(Enum):
+    """How a request leaves the device: with its pages copied to the host, dropped and rebuilt later, or, holding no
+    page of its own, by giving back its allotment."""
+    HOST = auto()
+    DROP = auto()
+    ASK = auto()
 
 
 class Victims(NamedTuple):
@@ -75,13 +84,13 @@ class ShortGrant(NamedTuple):
 class Admitted:
     """How a request that holds an allotment was admitted, for when it gives the allotment back.
 
-    ``asks_again`` is the least it asks for then: the pages it asked for, or what its grant needed once it has waited
-    for a shortage. An allotment for a request on the host covers its reload, and ``returning`` is set while the
-    request returns from the host: the pages it may take beyond its reload. ``passed`` is set for a request admitted
-    past a head that doesn't fit, and its allotment then covers its growth too. The rest is for `unreserve` to undo the
-    last reservation: ``kept`` is what `KVAdmission._kept` held for it, ``was_passer`` whether the request was in
-    `KVAdmission._passers` before it, and ``grown`` the shortage it granted, 0 included, to a request that waited
-    holding its allotment, or None when it granted none."""
+    ``asks_again`` is the least it asks for then (`KVAdmission.vacate`): the pages it asked for, or what its grant
+    needed once it has waited for a shortage. An allotment for a request on the host covers its reload, and
+    ``returning`` is set while the request returns from the host: the pages it may take beyond its reload. ``passed``
+    is set for a request admitted past a head that doesn't fit, and its allotment then covers its growth too. The rest
+    is for `unreserve` to undo the last reservation: ``kept`` is what `KVAdmission._kept` held for it, ``was_passer``
+    whether the request was in `KVAdmission._passers` before it, and ``grown`` the shortage it granted, 0 included, to
+    a request that waited holding its allotment, or None when it granted none."""
     asks_again: int
     returning: int | None
     passed: bool
@@ -666,9 +675,7 @@ class KVAdmission:
             if victims is None:
                 self._wait(rid, asks)
                 self._tell(MoveKind.WAIT, rid, asks)
-                pages = self._kv.host_pages(rid)
-                fits = pages is not None and pages <= self._cpu_pool.room()
-                if fits and self._movable(rid) and self._pool.frees([rid]):
+                if self._way_out(rid, self._host_room(), lambda _: False) is Leave.HOST and self._pool.frees([rid]):
                     self._host(rid, [rid])
                     return Victims([rid], [], [], takes_back=self._takes_back(rid))
                 return Victims([], [], [], waits=asks, takes_back=self._takes_back(rid), queued=True)
@@ -705,15 +712,9 @@ class KVAdmission:
         """What `make_room` can move. It chooses no differently for a refusal whose mark is the same until this
         changes."""
         with self._lock:
-            host = 0 if self._cpu_pool is None else self._cpu_pool.room()
-            rids = set()
-            for rid in self._stalled:
-                if not (self._holds(rid) and self._movable(rid)):
-                    continue
-                pages = self._kv.host_pages(rid)
-                if self.unwritten(rid) or (pages is not None and pages <= host) or droppable(rid):
-                    rids.add(rid)
-            return StalledMoves(frozenset(rids), host, self._pool.frees(rids))
+            host = self._host_room()
+            rids = frozenset(rid for rid in self._stalled if self._way_out(rid, host, droppable) is not None)
+            return StalledMoves(rids, host, self._pool.frees(rids))
 
     def make_room(
         self, mark: RoomMark, newer: Collection[str], older: Collection[str], droppable: Callable[[str], bool],
@@ -753,36 +754,27 @@ class KVAdmission:
     ) -> Victims | None:
         """The fewest leading requests of ``candidates`` whose moves free ``pages_short`` pages, or None when moving
         every one a move can take frees less. Caller holds the lock."""
-        left = 0 if self._cpu_pool is None else self._cpu_pool.room()
-        hosted, asking = set(), set()
-        victims: list[str] = []
+        left = self._host_room()
+        ways: dict[str, Leave] = {}
         for other in candidates:
-            if not self._holds(other):
+            way = self._way_out(other, left, droppable)
+            if way is None:
                 continue
-            if not self._movable(other):
-                continue
-            if self.unwritten(other):
-                asking.add(other)
-            elif (pages := self._kv.host_pages(other)) is not None and pages <= left:
-                left -= pages
-                hosted.add(other)
-            elif not droppable(other):
-                continue
-            victims.append(other)
-            if self._pool.frees(victims) >= pages_short:
+            if way is Leave.HOST:
+                left -= self._kv.host_pages(other)
+            ways[other] = way
+            if self._pool.frees(ways) >= pages_short:
                 break
         else:
             return None
+        victims = list(ways)
         freed = self._pool.frees(victims)
         for victim in list(victims):
             rest = [other for other in victims if other != victim]
             if self._pool.frees(rest) == freed:
                 victims = rest
-        return Victims(
-            [victim for victim in victims if victim in hosted],
-            [victim for victim in victims if victim not in hosted and victim not in asking],
-            [victim for victim in victims if victim in asking],
-        )
+        chosen = {way: [victim for victim in victims if ways[victim] is way] for way in Leave}
+        return Victims(chosen[Leave.HOST], chosen[Leave.DROP], chosen[Leave.ASK])
 
     def _earmark(self, earmark: Earmark, victims: Victims) -> Victims:
         """Set aside what ``victims`` free for ``earmark.rid``. Caller holds the lock."""
@@ -837,13 +829,25 @@ class KVAdmission:
             stream.pages() or stream.lease for stream in self._streams[rid].values()
         )
 
-    def _movable(self, rid: str) -> bool:
-        """Whether a move can take ``rid`` as soon as it is chosen: its pages can leave the device
-        (`KVManager.can_leave`), and it isn't guaranteed, unless it waits holding its allotment with no page written,
-        when moving it only undoes its admission."""
-        if rid in self._pool.guaranteed and not (rid in self._stalled and self.unwritten(rid)):
-            return False
-        return self._kv.can_leave(rid)
+    def _host_room(self) -> int:
+        return 0 if self._cpu_pool is None else self._cpu_pool.room()
+
+    def _way_out(self, rid: str, host_room: int, droppable: Callable[[str], bool]) -> Leave | None:
+        """How a move can take ``rid`` off the device now, with ``host_room`` pages free on the host, or None when none
+        can: it holds nothing, its pages can't leave (`KVManager.can_leave`), neither the host nor a drop can take it,
+        or it is guaranteed. A guaranteed request that waits holding its allotment with no page written can still give
+        that back, which only undoes its admission."""
+        unwritten = self.unwritten(rid)
+        if not self._holds(rid) or (rid in self._pool.guaranteed and not (unwritten and rid in self._stalled)):
+            return None
+        if not self._kv.can_leave(rid):
+            return None
+        if unwritten:
+            return Leave.ASK
+        pages = self._kv.host_pages(rid)
+        if pages is not None and pages <= host_room:
+            return Leave.HOST
+        return Leave.DROP if droppable(rid) else None
 
     def unwritten(self, rid: str) -> bool:
         return not any(stream.pages() for stream in self._streams[rid].values())
@@ -888,12 +892,15 @@ class KVAdmission:
             self._kept[rid] = kept + more
         return more
 
-    def vacate(self, rid: str, room: int) -> None:
+    def vacate(self, rid: str, room: int, returns: int = 0) -> None:
         """Give up ``rid``'s allotment, so that ``rid`` asks again, once a drop or a move to the host has freed its
-        pages. ``room`` is `Pool.spare` as it was before the drop or the move."""
+        pages. ``room`` is `Pool.spare` as it was before the drop or the move, and ``returns`` what ``rid``'s history
+        and a page more take, which it asks for if that is more than its `Admitted.asks_again`."""
         admitted = self._unreserve(rid)
-        if admitted is not None and admitted.passed:
-            self._passers.add(rid)
+        if admitted is not None:
+            self.asks[rid] = max(self.asks[rid], returns)
+            if admitted.passed:
+                self._passers.add(rid)
         self._ran_short.pop(rid, None)
         self.settle(rid, self._pool.spare() - room, admitted)
         self._forget_earmark(rid)

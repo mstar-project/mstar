@@ -496,12 +496,16 @@ def test_a_request_holding_a_state_is_not_moved():
     _prefill(kv, "r", HELD + list(range(1000, 1008)))
     _snapshot(state, kv, "r", 3)
     _prefill(kv, "h", list(range(2000, 2008)))
-    assert kv.admission._movable("h")
+
+    def moves() -> bool:
+        return kv.admission._way_out("h", host_room=0, droppable=lambda rid: True) is not None
+
+    assert moves()
     pages = state._states.find(kv._streams["r"]["main"].chain.rooted[2])
     state._states.hold("h", pages, 0)
-    assert not kv.admission._movable("h")
+    assert not moves()
     state._states.release("h", pages)
-    assert kv.admission._movable("h")
+    assert moves()
 
 
 def _restore(kv, rid: str, tokens: int) -> int:
@@ -1632,8 +1636,12 @@ def test_a_return_leaves_the_pages_it_grows_into_once_no_one_else_holds_its_pref
     host._serve(kv, "b", prompt := host.A_PROMPT + [1, 2])
     replies = replace(kv._overrides["b"].kv_layout["main"], growth=(("loop", 1),))
     kv.ingest_request("a", replace(kv._overrides["b"], kv_layout={"main": replies}, loop_caps={"loop": 40}))
+    assert _ready(kv, "a")
     host._serve(kv, "a", prompt)
-    assert kv.offload("a") > 0 and _ready(kv, "a")
+    kv.admission._host("a", ["a"])
+    assert kv.offload("a") > 0
+    _runner(kv).readmit("a", NODE)
+    assert _ready(kv, "a")
     grows = kv.admission._admitted["a"].returning
     _remove(kv, "b")
     host._ingest(kv, "r1", list(range(500, 500 + (kv.pool.room() - 6) * host.PAGE_SIZE + 1)))

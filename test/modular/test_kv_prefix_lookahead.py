@@ -177,7 +177,7 @@ def test_a_dropped_request_is_spared_only_the_pages_its_rebuild_leases(lookahead
     _serve(kv, "writer", WRITER)
     kv.ingest_request("reader", _config(READER))
     kv.prefix_cache.root_chain(kv._streams["reader"]["main"].chain)
-    assert kv.prefix_cache.lent_hits("reader", manager_mod.Dropped(returns=7, held=len(READER))) == lent
+    assert kv.prefix_cache.lent_hits("reader", 7, len(READER)) == lent
 
 
 def _mirror(kv: KVManager):

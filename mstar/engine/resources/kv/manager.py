@@ -118,13 +118,6 @@ class HostCover(NamedTuple):
     before: int | None
 
 
-class Dropped(NamedTuple):
-    """A dropped request until its rebuild lands: the pages it asks to return with, and the tokens its
-    laid-out label held, which its rebuild must write again."""
-    returns: int
-    held: int
-
-
 @dataclass
 class ClaimedStream:
     """A stream an in-progress offload has taken ownership of, and the state
@@ -311,8 +304,8 @@ class KVManager(AttentionResource):
         # each verify step's correction of its streams, which waits for the admit it falls due at, or its request's
         # offload or drop
         self._deferred = HeldCorrections()
-        # dropped request -> what it returns with, until its rebuild lands
-        self._dropped: dict[str, Dropped] = {}
+        # dropped request -> the tokens its laid-out label held, which its rebuild writes again, until that lands
+        self._dropped: dict[str, int] = {}
         # rebuilt request -> the tokens it had written when its rebuild landed
         self._rebuilt: dict[str, int] = {}
         # A stream holds its pages in group g at `CacheStream.groups[g]`, and a plan's at
@@ -2111,14 +2104,13 @@ class KVManager(AttentionResource):
             written = self._written(rid)
             history = -(-(written + 1) // self.config.tokens_per_page)
             returns = max(
-                self.admission.asks_again(rid),
                 sum(self._one_more(stream.groups, history, stream.footprint) for stream in streams),
                 self._rebuild_pages(rid),
             )
             held = self._laid_out_tokens(rid)
             self.reset_request(rid, free=True)
-            self._dropped[rid] = Dropped(returns, held)
-            self.admission.vacate(rid, room)
+            self._dropped[rid] = held
+            self.admission.vacate(rid, room, returns)
             return self._arena.num_free - free
 
     def prepare_rebuild(self, rid: str, rebuild: Rebuild) -> None:
@@ -2135,7 +2127,7 @@ class KVManager(AttentionResource):
         if not laid_out:
             return
         (label,) = laid_out
-        layout, held = overrides.kv_layout[label], self._dropped[rid].held
+        layout, held = overrides.kv_layout[label], self._dropped[rid]
         rebuilt, grown = layout.rebuilt(held), held - sum(span.length for span in layout.spans)
         assert len(rebuild.sampled) - 1 == grown, (
             f"KV {self.name}: {rid}'s rebuild writes {len(rebuild.sampled) - 1} ids past its layout, but its drop "
@@ -2357,7 +2349,10 @@ class KVManager(AttentionResource):
                     self._cpu_pool.insert_keys(rid, claim.label)
             # a stream the host couldn't take keeps its pages, and so its allotment
             if self.admission.moves_to_host(rid) and self.admission.unwritten(rid):
-                self.admission.vacate(rid, room)
+                self.admission.vacate(rid, room, sum(
+                    self._one_more(state.groups, len(state.groups[0].page_indices), streams[label].footprint)
+                    for label, state in self._cpu_pool.offloaded[rid].items()
+                ))
             else:
                 self.pool.recount(rid)
                 self.admission.settle(rid, self.pool.spare() - room)
@@ -2420,14 +2415,8 @@ class KVManager(AttentionResource):
         return needed
 
     def return_pages(self, rid: str, asked: int) -> int:
-        """Pages a request asking for ``asked`` to return from the host may take beyond its reload: the larger of
-        ``asked`` and its reload plus a page per stream (`_one_more`, as a drop counts a history), less the reload."""
-        reloaded = grown = 0
-        for label, state in self._cpu_pool.offloaded[rid].items():
-            reloaded += len(state.host_pages)
-            first = len(state.groups[0].page_indices)
-            grown += self._one_more(state.groups, first, self._streams[rid][label].footprint)
-        return max(asked, grown, reloaded) - reloaded
+        """Pages a request asking for ``asked`` to return from the host may take beyond its reload."""
+        return max(0, asked - sum(len(state.host_pages) for state in self._cpu_pool.offloaded[rid].values()))
 
     @staticmethod
     def _one_more(groups: Sequence[GroupPages], first: int, footprint: int | None) -> int:
@@ -3052,10 +3041,9 @@ class KVManager(AttentionResource):
         self, rid: str, asked: int, node_name: str, graph_walk: str, published: PublishedKVInfo | None,
     ) -> int:
         """The pages ``rid``, which holds no allotment and asked for ``asked``, would take now: less the cached pages
-        another request holds, or what it returns with from a drop or the host. Caller holds the lock."""
-        dropped = self._dropped.get(rid)
-        if dropped is not None:
-            return dropped.returns - self.prefix_cache.lent_hits(rid, dropped)
+        another request holds, or with its reload when it is on the host. Caller holds the lock."""
+        if rid in self._dropped:
+            return asked - self.prefix_cache.lent_hits(rid, asked, self._dropped[rid])
         if self.on_host(rid):
             return self._reload_pages(rid) + self.return_pages(rid, asked)
         whole, charged = self.prefix_cache.hits(rid, asked, node_name, graph_walk, published)
@@ -3086,7 +3074,7 @@ class KVManager(AttentionResource):
         allotment = self.pool.allotments.get(rid)
         if allotment is None or rid in self.pool.guaranteed:
             return 0
-        writes = self._dropped[rid].returns if rid in self._dropped else self.admission.allotted_for(rid)
+        writes = self.admission.asks_again(rid) if rid in self._dropped else self.admission.allotted_for(rid)
         remaining, written = allotment.remaining, 0
         for stream in self._streams[rid].values():
             written += len(stream.pages())

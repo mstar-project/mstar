@@ -415,7 +415,7 @@ def test_a_request_dropped_before_its_victim_lands_returns_with_what_its_drop_re
     _drop(kv, "b")
     _drop(kv, "v")
 
-    assert "b" not in kv.pool.allotments or kv.pool.allotments["b"].pages >= kv._dropped["b"].returns, (
+    assert "b" not in kv.pool.allotments or kv.pool.allotments["b"].pages >= kv.admission.asks["b"], (
         "v's move admitted b with the shortage it ran short by, not what it returns with"
     )
 
@@ -435,7 +435,7 @@ def test_a_request_with_nothing_newer_to_move_waits_for_room(then):
     assert _returns(kv) == ["r"] and not _admitted(kv, "r"), "r didn't wait for its shortage"
     if then == "waits, then is dropped":
         _drop(kv, "r")
-        returns = kv._dropped["r"].returns
+        returns = kv.admission.asks["r"]
         assert kv.admission._need("r", NODE, WALK, None) == returns, "r's wait for its shortage outlived its drop"
         _remove(kv, "older")
         assert _admitted(kv, "r"), "r didn't return once its history and a page fit"
@@ -930,7 +930,7 @@ def test_a_request_dropped_partway_through_its_prompt_returns_with_its_whole_pro
 
     kv.drop("v", 2 * PAGE_SIZE)
 
-    assert kv._dropped["v"].returns == 5, "v would return with room for the pages it wrote and run short on the rest"
+    assert kv.admission.asks["v"] == 5, "v would return with room for the pages it wrote and run short on the rest"
 
 
 def test_a_request_dropped_on_a_pool_that_keeps_a_window_returns_with_its_window_pages_too():
@@ -949,7 +949,7 @@ def test_a_request_dropped_on_a_pool_that_keeps_a_window_returns_with_its_window
     kv.drop("r", kv._laid_out_tokens("r"))
 
     # its rebuild writes all 32 tokens in one step: 4 pages of the first group and 8 of the window's
-    assert 0 < window < 8 and kv._dropped["r"].returns == 12, "r would return without room for its window's pages"
+    assert 0 < window < 8 and kv.admission.asks["r"] == 12, "r would return without room for its window's pages"
 
 
 def test_a_dropped_request_on_a_window_pool_returns_only_once_its_whole_rebuild_fits():
@@ -1064,7 +1064,7 @@ def test_lent_hits_on_a_window_pool_respects_missing_window_pages_and_hit_unit()
     # a holds all 6 full pages (tokens 0-96) and window pages 9-12 (72-100); remove window page 10 (80-88) from index.
     rooted = kv._streams["v"]["main"].chain.rooted
     kv._index._remove(kv._index.page_for(kv.prefix_cache._window_key(rooted[kv.prefix_cache._ends_on(1, 10)], 1, 10)))
-    assert kv.prefix_cache.lent_hits("v", manager_mod.Dropped(returns=10, held=100)) == 5, (
+    assert kv.prefix_cache.lent_hits("v", 10, 100) == 5, (
         "lent_hits counted full page 5 whose window page 10 was missing"
     )
 
@@ -1095,7 +1095,7 @@ def test_lent_hits_on_a_window_pool_respects_missing_window_pages_and_hit_unit()
     _grow_kv(kv2, "a", 40)
     kv2.ingest_request("v", KVReqConfig(prefix_keys={"main": k2}, kv_layout=layout2))
     kv2.prefix_cache.root_chain(kv2._streams["v"]["main"].chain)
-    assert kv2.prefix_cache.lent_hits("v", manager_mod.Dropped(returns=6, held=40)) == 2, (
+    assert kv2.prefix_cache.lent_hits("v", 6, 40) == 2, (
         "lent_hits counted 3 full pages (36 tokens) instead of flooring to hit_unit=24 (2 full pages)"
     )
 
@@ -1162,7 +1162,7 @@ def test_a_dropped_request_refused_before_its_rebuild_is_measured_on_the_chain_t
     kv.prepare_rebuild("v", Rebuild(array("i", [0])))
 
     assert _make_room(kv, droppable=lambda rid: True) is None, "moving w frees less than v's return needs"
-    assert kv.admission._need("v", NODE, WALK, None) == kv._dropped["v"].returns - 3, "v paid for the 3 pages a holds"
+    assert kv.admission._need("v", NODE, WALK, None) == kv.admission.asks["v"] - 3, "v paid for the 3 pages a holds"
 
 
 @pytest.mark.usefixtures("backend")
@@ -1195,7 +1195,7 @@ def test_a_waiting_request_whose_victim_held_its_hits_is_charged_for_them_once_t
 
     _drop(kv, "h")
 
-    returns = kv._dropped["v"].returns
+    returns = kv.admission.asks["v"]
     assert "v" not in kv.pool.allotments or kv.pool.allotments["v"].pages == returns, "v came back short of its hits"
 
 
