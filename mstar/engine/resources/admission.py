@@ -15,14 +15,23 @@ from mstar.engine.resources.step import FULL_ADMIT_QUEUED, FullAdmitOutcome
 logger = logging.getLogger(__name__)
 
 
+class Held(NamedTuple):
+    """The resource that refused a waiting request, the mark it returned, and whether the request was passing the first
+    one in its queue there. The request isn't tried again until that mark has grown."""
+    key: str
+    mark: object
+    passing: bool = False
+
+
 @dataclass(slots=True)
 class _Waiting:
     """A waiting request: the node and walk that asked each resource it waits for, and every node
     whose readiness check waits on it, with that check's walk and what the request had published for
-    that node then."""
+    that node then. ``held`` is why it waits, or None until it has been tried."""
     asked: dict[str, tuple[str, str]] = field(default_factory=dict)
     nodes: dict[str, str] = field(default_factory=dict)
     published: dict[str, Mapping[str, PublishedInfo] | None] = field(default_factory=dict)
+    held: Held | None = None
 
 
 class Refusal(NamedTuple):
@@ -51,35 +60,29 @@ class Admission:
         self._resources = resources
         # `_arrival` orders the requests: by the conductor's arrival number, then, for a request without
         # one, in the order it first asked. `_numbered` lists the requests with a number, in that order.
-        # `_waiting` holds what each waiting request asked.
+        # `_waiting` holds what each waiting request asked, and what refused it.
         # `_queues` holds, per resource, the requests waiting for it in arrival order.
         # `_askers` holds, per resource, every request that has asked it, waiting or admitted, in arrival order.
-        # `_returns` maps each waiting request that asks again to the resource and the mark it didn't fit
-        # against, or to None until `admit_waiting` tries it. Such a request is in no queue.
-        # `_short` maps each resource whose first waiting request didn't fit to the mark it didn't fit
-        # against, until that request leaves the front of the queue.
+        # `_returns` holds the waiting requests that ask again, which are in no queue.
         # `_untried` is set when a queue has a new first request that `admit_waiting` hasn't tried.
         # `_admitted` holds the nodes each request was admitted on, with the walk each was admitted for.
         # `_started` holds, for a request admitted during one node's check, the other nodes waiting on
         # it, which `admit_waiting` reports so their parked checks resume.
         # `_passes` holds the resources that override `Resource.reserve_past`, whose queues a request may pass.
-        # `_refused` maps each waiting request a resource refused while it passed to that resource and the mark it
-        # didn't fit against. It can't start until that mark grows, so the requests behind it may pass it.
-        # `_refusals` maps each such resource and mark to the requests refused against it.
+        # `_refused` maps each `Held` that is ``passing`` to the requests refused against it, which can share one. They
+        # can't start until its mark grows, so the requests behind them may pass them.
         self._arrivals = itertools.count()
         self._arrival: dict[str, tuple[bool, int]] = {}
         self._numbered: list[str] = []
         self._waiting: dict[str, _Waiting] = {}
         self._queues: dict[str, list[str]] = {key: [] for key in ask_order}
         self._askers: dict[str, list[str]] = {key: [] for key in ask_order}
-        self._returns: dict[str, tuple[str, object] | None] = {}
-        self._short: dict[str, object] = {}
+        self._returns: dict[str, None] = {}
         self._untried = False
         self._admitted: dict[str, dict[str, str]] = {}
         self._started: dict[str, set[str]] = {}
         self._passes = {key for key in ask_order if type(resources[key]).reserve_past is not Resource.reserve_past}
-        self._refused: dict[str, tuple[str, object]] = {}
-        self._refusals: dict[tuple[str, object], set[str]] = {}
+        self._refused: dict[Held, set[str]] = {}
 
         askers, returns, waiting = self._askers, self._returns, self._waiting
 
@@ -139,8 +142,7 @@ class Admission:
                 logger.warning("Admission for resource %s failed with error: %s", key, asked.reason.message)
                 if entry is not None:
                     # a request a resource can't serve waits in no queue
-                    del self._waiting[rid]
-                    self._leave(rid, entry.asked)
+                    self._leave(rid)
                 return FullAdmitOutcome(asked, key)
             entry = self._park_request(rid, key, node_name, graph_walk)
             waits = True
@@ -166,6 +168,8 @@ class Admission:
         # a return moved again asks for something else, so `admit_waiting` tries it again
         if rid in self._returns or (walk is not None and rid not in self._waiting):
             self._returns[rid] = None
+            if (entry := self._waiting.get(rid)) is not None:
+                entry.held = None
         if walk is not None:
             self.admit(rid, node_name, walk, None, keys)
         if rid not in self._waiting:
@@ -173,12 +177,12 @@ class Admission:
 
     def refusals(self) -> list[Refusal]:
         """The waiting requests that have been tried and didn't fit, oldest first."""
-        refused = [(rid, *held) for rid, held in self._returns.items() if held is not None]
-        refused += [(self._queues[key][0], key, mark) for key, mark in self._short.items()]
-        return sorted(
-            (Refusal(rid, key, self._waiting[rid].asked[key][0], mark) for rid, key, mark in refused),
-            key=lambda refusal: self._arrival[refusal.rid],
-        )
+        refusals = []
+        for rid in sorted((*self._returns, *self._held_firsts()), key=self._arrival.__getitem__):
+            entry = self._waiting[rid]
+            if entry.held is not None:
+                refusals.append(Refusal(rid, entry.held.key, entry.asked[entry.held.key][0], entry.held.mark))
+        return refusals
 
     def admit_waiting(
         self, published_of: Callable[[str, str], Mapping[str, PublishedInfo] | None],
@@ -199,18 +203,13 @@ class Admission:
             self._started.clear()
         if not self._waiting:
             return started
-        grown = [key for key, mark in self._short.items() if self._resources[key].grew_since(mark)]
-        returns = [
-            rid for rid, held in self._returns.items() if held is None or self._resources[held[0]].grew_since(held[1])
-        ]
-        unblocked = [held for held in self._refusals if self._resources[held[0]].grew_since(held[1])]
+        grown = [rid for rid in self._held_firsts() if self._grew(self._waiting[rid].held)]
+        returns = [rid for rid in self._returns if (held := self._waiting[rid].held) is None or self._grew(held)]
+        unblocked = [held for held in self._refused if self._grew(held)]
         if not grown and not returns and not unblocked and not self._untried:
             return started
-        for key in grown:
-            del self._short[key]
-        for held in unblocked:
-            for rid in self._refusals.pop(held):
-                del self._refused[rid]
+        for rid in (*grown, *(rid for held in unblocked for rid in self._refused.pop(held))):
+            self._waiting[rid].held = None
         for rid in sorted(returns, key=self._arrival.__getitem__):
             nodes = self._reserve(rid, lambda node, rid=rid: published_of(rid, node))
             if nodes:
@@ -224,7 +223,7 @@ class Admission:
                 rid = queue[0]
                 entry = self._waiting[rid]
                 held = self._held_back(rid)
-                if any(self._queues[key][0] != rid or key in self._short or key in held for key in entry.asked):
+                if entry.held is not None or any(self._queues[key][0] != rid or key in held for key in entry.asked):
                     continue
                 nodes = self._reserve(rid, lambda node, rid=rid: published_of(rid, node))
                 if nodes:
@@ -236,7 +235,10 @@ class Admission:
             return started
         blocked = self._blocked(queue[0] for key, queue in self._queues.items() if key in self._passes and queue)
         # a request a resource refused while it passed waits for its mark, so the sweep skips it
-        waiting = self._waiting.keys() - self._refused.keys() - self._returns.keys()
+        waiting = [
+            rid for rid, entry in self._waiting.items()
+            if rid not in self._returns and not (entry.held is not None and entry.held.passing)
+        ]
         for rid in sorted(waiting, key=self._arrival.__getitem__):
             if rid in self._waiting:
                 nodes = self._pass(rid, lambda node, rid=rid: published_of(rid, node), blocked)
@@ -244,9 +246,8 @@ class Admission:
         return started
 
     def remove_request(self, rid: str) -> None:
-        entry = self._waiting.pop(rid, None)
-        if entry is not None:
-            self._leave(rid, entry.asked)
+        if rid in self._waiting:
+            self._leave(rid)
         self._admitted.pop(rid, None)
         self._started.pop(rid, None)
         for askers in self._askers.values():
@@ -274,7 +275,9 @@ class Admission:
         if queue[0] == rid and len(queue) > 1:
             # An earlier arrival goes ahead of the request the mark measured. That request may now pass it, and once
             # the mark is gone nothing else tries it again.
-            self._short.pop(key, None)
+            behind = self._waiting[queue[1]]
+            if behind.held is not None and behind.held.key == key:
+                behind.held = None
             self._untried = True
         return entry
 
@@ -286,7 +289,7 @@ class Admission:
         nothing and return None. ``published_of`` gives what ``rid`` published for a node's
         resources, and ``passing`` names the resources where ``rid`` passes the first request."""
         entry = self._waiting[rid]
-        self._unrefuse(rid)
+        self._forget_refusal(rid, entry)
         taken: list[str] = []
         for key, (node_name, graph_walk) in entry.asked.items():
             published = published_of(node_name)
@@ -296,17 +299,12 @@ class Admission:
             if mark is not None:
                 for done in taken:
                     self._resources[done].unreserve(rid)
-                if rid in self._returns:
-                    self._returns[rid] = (key, mark)
-                elif key in passing:
-                    self._refused[rid] = (key, mark)
-                    self._refusals.setdefault((key, mark), set()).add(rid)
-                else:
-                    self._short[key] = mark
+                entry.held = Held(key, mark, key in passing)
+                if entry.held.passing:
+                    self._refused.setdefault(entry.held, set()).add(rid)
                 return None
             taken.append(key)
-        del self._waiting[rid]
-        self._leave(rid, entry.asked)
+        self._leave(rid)
         self._admitted.setdefault(rid, {}).update(entry.nodes)
         return entry.nodes
 
@@ -317,23 +315,21 @@ class Admission:
         whose resource lets requests pass, in a queue no return holds back, or anywhere where such a resource asks
         nothing more of ``rid``. Return the nodes waiting on it, or None, and add ``rid`` to ``blocked`` when a
         resource refuses it."""
-        if rid in self._refused:
+        entry = self._waiting[rid]
+        if entry.held is not None:
             return None
         held = self._held_back(rid)
         passing, reserved = [], []
-        for key, (node_name, graph_walk) in self._waiting[rid].asked.items():
+        for key, (node_name, graph_walk) in entry.asked.items():
             first = self._queues[key][0]
             if key in held:
                 return None
             if key in self._passes and self._resources[key].ask(rid, node_name, graph_walk) is None:
                 reserved.append(key)
-            elif first == rid:
-                if key in self._short:
+            elif first != rid:
+                if key not in self._passes or first not in blocked:
                     return None
-            elif key in self._passes and first in blocked:
                 passing.append(key)
-            else:
-                return None
         # `Resource.reserve_past` leaves a first request what it needs only at the resource ``blocked`` names for it,
         # so ``rid`` passes a first request only if it also passes, or takes nothing, there.
         if any(blocked[self._queues[key][0]] not in passing + reserved for key in passing):
@@ -349,16 +345,23 @@ class Admission:
         or while it passed, and hasn't grown since."""
         blocked = {}
         for rid in rids:
-            back = self._held_back(rid)
-            if key := next((key for key in self._waiting[rid].asked if key in back), None):
+            back, entry = self._held_back(rid), self._waiting[rid]
+            if key := next((key for key in entry.asked if key in back), None):
                 blocked[rid] = key
-                continue
-            held = self._refused.get(rid) or next(
-                ((key, mark) for key, mark in self._short.items() if self._queues[key][0] == rid), None,
-            )
-            if held is not None and not self._resources[held[0]].grew_since(held[1]):
-                blocked[rid] = held[0]
+            elif entry.held is not None and not self._grew(entry.held):
+                blocked[rid] = entry.held.key
         return blocked
+
+    def _grew(self, held: Held) -> bool:
+        return self._resources[held.key].grew_since(held.mark)
+
+    def _held_firsts(self) -> list[str]:
+        """The first request of each queue whose resource refused it there."""
+        firsts = [(key, queue[0]) for key, queue in self._queues.items() if queue]
+        return [
+            rid for key, rid in firsts
+            if (held := self._waiting[rid].held) is not None and held.key == key and not held.passing
+        ]
 
     def _held_back(self, rid: str) -> set[str]:
         """The resources waiting ``rid`` asked whose oldest asker waits for them as a return, other than those that
@@ -370,29 +373,30 @@ class Admission:
             and self._resources[key].ask(rid, node_name, graph_walk) is not None
         }
 
-    def _leave(self, rid: str, keys: Collection[str]) -> None:
-        """Take ``rid`` out of the queues of ``keys``. A queue it was first in drops its mark,
-        which measured ``rid``, and its next request is left for `admit_waiting` to try as a first
-        request, even if a resource refused it while it passed, as are the first requests ``rid`` held back."""
+    def _leave(self, rid: str) -> None:
+        """Take ``rid`` out of the queues it waits in. The next request of a queue it was first in is left for
+        `admit_waiting` to try as a first request, even if a resource refused it while it passed, as are the first
+        requests ``rid`` held back."""
+        entry = self._waiting.pop(rid)
         if rid in self._returns:
             del self._returns[rid]
-            if any(self._askers[key][:1] == [rid] for key in keys):
+            if any(self._askers[key][:1] == [rid] for key in entry.asked):
                 self._untried = True
             return
-        self._unrefuse(rid)
-        for key in keys:
+        self._forget_refusal(rid, entry)
+        for key in entry.asked:
             queue = self._queues[key]
-            if queue[0] == rid:
-                self._short.pop(key, None)
-                if len(queue) > 1:
-                    self._untried = True
-                    self._unrefuse(queue[1])
+            if queue[0] == rid and len(queue) > 1:
+                self._untried = True
+                behind = self._waiting[queue[1]]
+                if behind.held is not None and behind.held.passing:
+                    self._forget_refusal(queue[1], behind)
             queue.remove(rid)
 
-    def _unrefuse(self, rid: str) -> None:
-        held = self._refused.pop(rid, None)
-        if held is not None:
-            rids = self._refusals[held]
+    def _forget_refusal(self, rid: str, entry: _Waiting) -> None:
+        held, entry.held = entry.held, None
+        if held is not None and held.passing:
+            rids = self._refused[held]
             rids.discard(rid)
             if not rids:
-                del self._refusals[held]
+                del self._refused[held]

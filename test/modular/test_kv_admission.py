@@ -795,7 +795,7 @@ def test_return_wakes_when_the_oldest_asker_leaves_at_unchanged_room():
     kv = _returning_passer(ahead=("g_oldest", 1))
     runner = _runner(kv)
     assert not _ready(kv, "p")
-    key, mark = runner._admission._returns["p"]
+    key, mark, _ = runner._admission._waiting["p"].held
     assert key == "kv" and isinstance(mark, manager_mod.RoomMark)
     assert mark.room == kv.pool.room() - kv.admission._kept and not kv.grew_since(mark)
     before = kv.pool.room(), kv.admission._kept, kv.pool.index_counts()
@@ -825,7 +825,7 @@ def test_another_pool_refusing_the_oldest_return_restores_the_passer_and_the_kep
     assert not _ready(kv, "p")
     assert debits == [("p", 5, 2)]
     assert (kv.admission._keeper, kv.admission._kept, "p" in kv.admission._passers) == before
-    assert "p" not in kv.pool.allotments and _runner(kv)._admission._returns["p"] == ("picky", picky.moved)
+    assert "p" not in kv.pool.allotments and _runner(kv)._admission._waiting["p"].held[:2] == ("picky", picky.moved)
     kv.assert_pages_conserved()
 
     picky.moved += 1
