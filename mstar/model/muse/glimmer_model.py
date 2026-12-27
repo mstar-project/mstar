@@ -57,7 +57,7 @@ from mstar.model.muse.processing import (
     preprocess_image,
 )
 from mstar.model.rebuild import RebuildPolicy
-from mstar.model.submodule_base import NodeSubmodule
+from mstar.model.submodule_base import ChunkingPolicy, NodeSubmodule
 from mstar.utils.fast_tokenize import encode_ids
 
 logger = logging.getLogger(__name__)
@@ -179,13 +179,18 @@ class MuseGlimmerModel(MultimodalDecoderModel):
             tokens(VISION_FRAME_TOKENS, VISION_FRAME_ATTN, VISION_FULL, tower - windowed),
         ]
 
+    def get_chunking_policies(self) -> dict[str, tuple[ChunkingPolicy, ...]]:
+        from mstar.model.muse.submodules import LLMSubmodule
+
+        return {"LLM": LLMSubmodule.prompt_chunks(self.encoders)}
+
     def kernel_settings(self) -> dict[str, dict]:
         # Segments a captured block-loop replay plans under each label
         # (windows, frames). Every replay plans for this many, so it is sized
         # to real prompts rather than the worst case: the top bucket's patches
         # in whole windows, four times over for partial edge windows and
-        # several images. A step with more runs the block loop eagerly
-        # (`PackedBlockLoopEncoder._fits_capture`); YAML can raise it.
+        # several images. A pass with more runs the block loop eagerly
+        # (`PackedBlockLoopEncoder._fits_replay`); YAML can raise it.
         from mstar.model.muse.submodules import VisionEncoderSubmodule
 
         top_bucket = VisionEncoderSubmodule.BLOCK_LOOP_PATCH_BUCKETS[-1]
@@ -274,6 +279,9 @@ class MuseGlimmerModel(MultimodalDecoderModel):
             logger.info("Loaded Muse Glimmer vision encoder onto %s", device)
             return VisionEncoderSubmodule(
                 tower, self.vision_config, self.encoder(node_name).output,
+                # Two of the largest images. At one, every pass replays a graph, and one of several smaller
+                # images is padded up to it
+                max_pass_patches=2 * self._processor["max_tokens"] * self.vision_config.merge_size ** 2,
             )
 
         from mstar.model.muse.components.text import MuseGlimmerForCausalLM

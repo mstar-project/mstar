@@ -92,7 +92,7 @@ Per-model knobs, read when the model or its submodule is built.
 
 | Variable | Default | Meaning |
 |----|----|----|
-| `MSTAR_QWEN35_DECODE_BUCKETS` | `MSTAR_DECODE_BUCKETS`, else `1,2,4,8,16,32,48,64,96,128` | Qwen3.5 decode capture batch sizes. |
+| `MSTAR_QWEN35_DECODE_BUCKETS` | `MSTAR_DECODE_BUCKETS`, else `1,2,4,8,16,32,48,64,96,128,160,192,256,384,512` | Qwen3.5 decode capture batch sizes. |
 | `MSTAR_QWEN35_PREFILL_TOKEN_BUCKETS` | unset | Retired. Qwen3.5 warns when this is set. Use the config’s `prefill_token_buckets` for `LLM`. |
 | `MSTAR_VIT_ACCELERATOR_GRAPH_TOKEN_BUCKETS` | unset | Retired. BAGEL warns when this is set. Use `prefill_token_buckets` for `vit_encoder.vit_block_loop`. |
 | `MSTAR_VIT_BATCHING` | `0` | Batch BAGEL vision inputs. Packed bf16 computation can change a greedy token. |
@@ -146,7 +146,7 @@ In these rows, speculation means the worker starting step N+1 while step N still
 | `MSTAR_STEP_THREADS` | config's `knobs: step_threads`, else `threaded` | `threaded` divides step work between GPU and plan threads. `serial` performs host work on the main thread. |
 | `MSTAR_STEP_THREAD_CORE` | config's `knobs: step_thread_core`, else `auto` | Pins each worker's main, GPU and plan threads, and the API server's message thread and bridge, on CPUs of their own, so handoffs do not wait for a core to wake from deep idle. `off` pins nothing. `always`: three cores per worker, one for the API server. `siblings`: a worker's threads on one core's hardware threads. `auto` pins nothing and logs why. A number names the first worker's core. Servers sharing `/tmp` take different cores.  |
 | `MSTAR_IDLE_HOLD` | config's `knobs: idle_hold`, else `off` | `qos` holds `/dev/cpu_dma_latency` open at 10 µs for the server’s lifetime. This host-wide setting can increase idle power use. If the device is unavailable, startup continues. |
-| `MSTAR_DECODE_BUCKETS` | `1,2,4,8,16,32,48,64,96,128` | Comma-separated decode batch sizes for compatible sampled-token decoders. Smaller ladders save graph memory. `MSTAR_QWEN35_DECODE_BUCKETS` overrides this setting for Qwen3.5. The Cosmos3 reasoner defaults to `1,2,4,8,16,24,32,48,64`. |
+| `MSTAR_DECODE_BUCKETS` | `1,2,4,8,16,32,48,64,96,128,160,192,256,384,512` | Comma-separated decode batch sizes for compatible sampled-token decoders. The largest is the most requests a decode step takes. Sizes past the first that holds [the requests that can run at once](/reference/config#admission) aren't captured, nor those past the first that holds 128 where the model verifies drafts. A shorter ladder saves graph memory. `MSTAR_QWEN35_DECODE_BUCKETS` overrides this setting for Qwen3.5. The Cosmos3 reasoner defaults to `1,2,4,8,16,24,32,48,64`. |
 | `MSTAR_LAZY_PUBLISH` | `1` | Publish resource state only on frames or completions that require it. `0` builds publication data on every step. |
 | `MSTAR_MAX_CONSECUTIVE_SPEC_STEPS` | `1024` | Cap on back-to-back speculative steps before the leader yields to other ready work. `0` turns speculation off. A non-integer value is ignored with a warning. |
 | `MSTAR_SPEC_PEEK_FOR_FAIRNESS` | `1` | Yield the speculation chain only when another (node, walk) is ready right now. `0` uses the consecutive-step cap alone. |

@@ -232,15 +232,8 @@ class Qwen3_5DenseModel(MultimodalDecoderModel):
     def get_chunking_policies(self) -> dict[str, tuple[ChunkingPolicy, ...]]:
         from mstar.model.qwen3_5.submodules import LLMSubmodule
 
-        budget = LLMSubmodule.MAX_BATCH_TOKENS
-        prompts = ChunkingPolicy(
-            walks=(LLMSubmodule.PREFILL_WALK, *media_walk_names(self.encoders)),
-            chunkable=True, max_batch_tokens=budget,
-        )
-        if self.mtp_k:
-            return {"LLM": (prompts,)}
-        # the mixed policy carries the budget for the steps that mix a chunk with decode rows
-        return {"LLM": (prompts, ChunkingPolicy(walks=(MIXED,), max_batch_tokens=budget))}
+        prompts, mixed = LLMSubmodule.prompt_chunks(self.encoders)
+        return {"LLM": (prompts,) if self.mtp_k else (prompts, mixed)}
 
     # ------------------------------------------------------------------
     # Model ABC: I/O

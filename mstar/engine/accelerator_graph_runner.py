@@ -29,6 +29,7 @@ from mstar.engine.accelerator_graph_config import (
     PiecewiseCallInputs,
     PiecewiseCaptureShape,
     PiecewiseConfigType,
+    apply_batch_ladders,
     apply_token_ladders,
 )
 from mstar.engine.resources import BucketKey, CGSlotSpec, KVStep, Resource, SlotLease, StepContext, StepRunner
@@ -771,12 +772,15 @@ class AcceleratorGraphRunner:
         capture_stream: Any = None,
         token_ladders: Mapping[str, Any] | None = None,
         step_tokens: Callable[[str, int], int | None] = lambda walk, max_rows: None,
+        max_requests: int | None = None,
     ):
         """``head_shards`` is the node's `EngineResourceInfo.head_shards`.
         ``token_ladders``: the serving config's ``prefill_token_buckets``
-        for this node, applied to its packed captures under ``step_tokens``
+        for this node. Its packed captures run to ``step_tokens`` at most
         ((walk, the capture's widest batch) -> the most tokens the scheduler
-        gives such a step, None for no budget; `apply_token_ladders`)."""
+        gives such a step, None for no budget; `apply_token_ladders`).
+        ``max_requests``: the most this node can run at once, None for no
+        limit (`apply_batch_ladders`)."""
         self._submodule_name = submodule_name
         self._capture_stream = capture_stream
         self._submodule = submodule
@@ -790,10 +794,11 @@ class AcceleratorGraphRunner:
             check_capture(
                 getattr(submodule, "state_handles", {}), {config.capture_graph_walk, *config.replay_graph_walks},
             )
-        if token_ladders:
-            apply_token_ladders(
-                submodule_name, self._capture_configs, token_ladders, step_tokens, self._batch_sizes,
-            )
+        # before the token ladders, which follow the widest batch
+        apply_batch_ladders(submodule_name, self._capture_configs, max_requests, self._batch_sizes)
+        apply_token_ladders(
+            submodule_name, self._capture_configs, token_ladders or {}, step_tokens, self._batch_sizes,
+        )
         self._resources = resources
         self._step_runner = step_runner
         self._device = device

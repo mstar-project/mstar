@@ -104,6 +104,16 @@ def test_one_media_walk_per_subset_of_encoders():
     assert set(llm.input_names) == {"text_inputs", "vision_embeds", "audio_embeds"}
 
 
+def test_a_nodes_prompt_chunks_cover_every_prompt_walk_and_the_mixed_step():
+    from mstar.model.components.sampled_token_decoder import SampledTokenDecoder
+
+    prompts, mixed = SampledTokenDecoder.prompt_chunks([VISION, AUDIO])
+    assert prompts.chunkable
+    assert {*prompts.walks, "decode"} == set(media_walks(8, [VISION, AUDIO])), "a walk left out runs its prompt whole"
+    assert mixed.walks == (MIXED,)
+    assert prompts.max_batch_tokens == mixed.max_batch_tokens == SampledTokenDecoder.MAX_BATCH_TOKENS
+
+
 def _signals(**counts: int) -> dict[str, list[str]]:
     # the conductor passes tensor handles; their identity is all that matters
     return {name: [f"{name}{i}" for i in range(n)] for name, n in counts.items()}

@@ -6,7 +6,6 @@ import torch
 
 from mstar.engine.precision import NodePrecision
 from mstar.engine.state import Array, Attend, Causal, KVEntry, Positions, Read, Rope, Sampler, Window
-from mstar.model.keys import MIXED
 from mstar.model.loader.base import StackedParamRule, load_weights_into
 from mstar.model.loader.iterators import iter_safetensors_shards
 from mstar.model.multimodal import PromptPart, chat_turns
@@ -87,12 +86,7 @@ class RippleModel(MultimodalDecoderModel):
     def get_chunking_policies(self) -> dict[str, tuple[ChunkingPolicy, ...]]:
         from mstar.model.ripple.submodules import RippleLLMSubmodule
 
-        budget = RippleLLMSubmodule.MAX_BATCH_TOKENS
-        return {"LLM": (
-            ChunkingPolicy(walks=("prefill_text",), chunkable=True, max_batch_tokens=budget),
-            # carries the budget for the steps that mix a chunk with decode rows
-            ChunkingPolicy(walks=(MIXED,), max_batch_tokens=budget),
-        )}
+        return {"LLM": RippleLLMSubmodule.prompt_chunks()}
 
     def _prompt_ids(
         self, parts: list[PromptPart], raw: dict[str, list[torch.Tensor]], **kwargs,

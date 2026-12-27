@@ -162,12 +162,7 @@ class OrpheusModel(Model):
     def get_chunking_policies(self) -> dict[str, tuple[ChunkingPolicy, ...]]:
         from mstar.model.orpheus.submodules import OrpheusLLMSubmodule
 
-        budget = OrpheusLLMSubmodule.MAX_BATCH_TOKENS
-        return {"LLM": (
-            ChunkingPolicy(walks=(OrpheusLLMSubmodule.PREFILL_WALK,), chunkable=True, max_batch_tokens=budget),
-            # carries the budget for the steps that mix a chunk with decode rows
-            ChunkingPolicy(walks=(MIXED,), max_batch_tokens=budget),
-        )}
+        return {"LLM": OrpheusLLMSubmodule.prompt_chunks()}
 
     def rebuild_policies(self) -> dict[str, RebuildPolicy]:
         return {"LLM": RebuildPolicy(walks=frozenset({"prefill"}), ids_input="text_inputs", sample_output="new_token",

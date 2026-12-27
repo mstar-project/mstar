@@ -1,6 +1,6 @@
 model: "qwen3_omni"
 max_seq_len: 32768
-# The Thinker's KV pool takes what boot leaves of this share of its GPU, 590k tokens on an H200. The
+# The Thinker's KV pool takes what boot leaves of this share of its GPU, 646k tokens on an H200. The
 # rest is mostly for images and video, whose requests wait until there is room. The host pages give a
 # full pool a request to move. On 80 GB GPUs such as the H100, serve qwen3omni_2gpu_h100.yaml. See
 # docs/mintlify/models/qwen3-omni.mdx#options for when to set max_concurrent_requests.
