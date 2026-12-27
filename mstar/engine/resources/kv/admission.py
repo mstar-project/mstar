@@ -87,13 +87,12 @@ class Admitted:
     ``asks_again`` is the least it asks for then (`KVAdmission.vacate`): the pages it asked for, or what its grant
     needed once it has waited for a shortage. An allotment for a request on the host covers its reload, and
     ``returning`` is set while the request returns from the host: the pages it may take beyond its reload. ``passed``
-    is set for a request admitted past a head that doesn't fit, whose allotment covers its growth too. The rest is for
-    `unreserve` to undo the last reservation: ``kept`` is what `KVAdmission._kept` held for it, and ``grown`` the
-    shortage it granted, 0 included, to a request that waited holding its allotment, or None when it granted none."""
+    is set for a request admitted past a head that doesn't fit, whose allotment covers its growth too. ``grown`` is the
+    shortage the last reservation granted, 0 included, to a request that waited holding its allotment, or None when it
+    granted none."""
     asks_again: int
     returning: int | None
     passed: bool
-    kept: int
     grown: int | None = None
 
 
@@ -138,7 +137,8 @@ class KVAdmission:
         # `_prompts` and `_footprints` hold the pages of each request's prompt and its `footprint` as they were at
         #   intake, since a rebuild lays the request out again.
         # `_kept` holds the room kept for each waiting request, up to what it asks for: the pages moves freed for it,
-        #   and those that newer requests freed as they left. `room_for` says who leaves it alone.
+        #   those that newer requests freed as they left, or all it needs when another resource refused it. `room_for`
+        #   says who leaves it alone.
         # `_ended` holds the requests whose reply ended, which take no more pages.
         self.asks: dict[str, int] = {}
         self._admitted: dict[str, Admitted] = {}
@@ -316,17 +316,16 @@ class KVAdmission:
         """Allot ``rid`` ``pages``, or grow the allotment it holds by them, so the moves still to land for an
         earmark ``rid`` holds add nothing. A request on the host is allotted its reload as well, which then leaves
         `KVManager.return_pages` on top of what it holds."""
-        kept = self._kept.pop(rid, 0)
+        self._kept.pop(rid, None)
         if rid in self._pool.allotments:
             del self.asks[rid]
             self._stalled.discard(rid)
-            admitted = self._admitted[rid]
-            admitted.kept, admitted.grown = kept, pages
+            self._admitted[rid].grown = pages
             self._pool.grow(rid, pages, undoable=True)
         else:
             asked = self.asks.pop(rid)
             returning = self._kv.return_pages(rid, asked) if self._kv.on_host(rid) else None
-            self._admitted[rid] = Admitted(asked, returning, passed, kept)
+            self._admitted[rid] = Admitted(asked, returning, passed)
             self._pool.open(rid, pages)
         earmark = self._earmarks.get(rid)
         if earmark is not None:
@@ -338,20 +337,21 @@ class KVAdmission:
         return self._pool.allotments[rid].pages if grown is None else grown
 
     def unreserve(self, rid: str) -> None:
-        """`Resource.unreserve`"""
+        """`Resource.unreserve`. The pages stay kept for ``rid``, unless it was passing an older request."""
         with self._lock:
-            admitted = self._admitted[rid]
-            kept = admitted.kept
+            admitted, pages = self._admitted[rid], self.reserved(rid)
             if admitted.grown is not None:
                 # it waits holding its allotment again, for the same shortage
                 self.asks[rid] = admitted.grown
-                admitted.kept, admitted.grown = 0, None
+                admitted.grown = None
                 self._stalled.add(rid)
                 self._pool.undo_growth(rid)
             else:
                 self._unreserve(rid)
-            if kept:
-                self._kept[rid] = kept
+                if admitted.passed:
+                    pages = 0
+            if pages:
+                self._kept[rid] = pages
             if self._check is not None:
                 self._check()
 

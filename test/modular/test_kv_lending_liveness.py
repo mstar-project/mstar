@@ -257,7 +257,7 @@ def _state(kv) -> tuple:
     admission = kv.admission
     return (
         {rid: replace(allotment, grown_from=0) for rid, allotment in kv.pool.allotments.items()},
-        {rid: replace(admitted, kept=0) for rid, admitted in admission._admitted.items()},
+        {rid: replace(admitted) for rid, admitted in admission._admitted.items()},
         kv.pool.unused, kv.pool.borrowable, kv.pool.room(), dict(admission.asks),
         set(admission._stalled),
         set(kv.pool.guaranteed), set(admission._hosted), dict(kv._cpu_pool.reserved),

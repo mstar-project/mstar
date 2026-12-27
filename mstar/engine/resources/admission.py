@@ -294,18 +294,24 @@ class Admission:
         self._forget_refusal(rid, entry)
         taken: list[str] = []
         for key, (node_name, graph_walk) in entry.asked.items():
+            # Once a resource refuses ``rid``, still try those that let requests pass, so that the KV cache keeps the
+            # pages ``rid`` needs.
+            if entry.held is not None and key not in self._passes:
+                continue
             published = published_of(node_name)
             resource = self._resources[key]
             reserve = resource.reserve_past if key in passing else resource.reserve
             mark = reserve(rid, node_name, graph_walk, None if published is None else published.get(key))
-            if mark is not None:
-                for done in taken:
-                    self._resources[done].unreserve(rid)
+            if mark is None:
+                taken.append(key)
+            elif entry.held is None:
                 entry.held = Held(key, mark, key in passing)
-                if entry.held.passing:
-                    self._refused.setdefault(entry.held, set()).add(rid)
-                return None
-            taken.append(key)
+        if entry.held is not None:
+            for key in taken:
+                self._resources[key].unreserve(rid)
+            if entry.held.passing:
+                self._refused.setdefault(entry.held, set()).add(rid)
+            return None
         # Journal only once every resource has reserved, since the other ranks can't undo a reservation.
         for key in taken:
             resource = self._resources[key]
@@ -316,7 +322,7 @@ class Admission:
         return entry.nodes
 
     def _pass(
-        self, rid: str, published_of: Callable[[str], Mapping[str, PublishedInfo] | None], blocked: dict[str, str],
+        self, rid: str, published_of: Callable[[str], Mapping[str, PublishedInfo] | None], blocked: set[str],
     ) -> dict[str, str] | None:
         """Admit waiting ``rid`` where it stands in each queue: first, or behind a first request in ``blocked``
         whose resource lets requests pass, in a queue no return holds back. Return the nodes waiting on it, or None,
@@ -327,27 +333,17 @@ class Admission:
         if self._held_back(rid):
             return None
         passing = [key for key in entry.asked if self._queues[key][0] != rid]
-        # `Resource.reserve_past` leaves a first request what it needs only at the resource ``blocked`` names for it,
-        # so ``rid`` passes a first request only if it also passes there.
-        if any(key not in self._passes or blocked.get(self._queues[key][0]) not in passing for key in passing):
+        if any(key not in self._passes or self._queues[key][0] not in blocked for key in passing):
             return None
         nodes = self._reserve(rid, published_of, passing)
         if nodes is None:
             blocked.update(self._blocked([rid]))
         return nodes
 
-    def _blocked(self, rids: Iterable[str]) -> dict[str, str]:
-        """Those of the waiting ``rids`` that can't start now and may be passed, each with the resource that keeps it
-        waiting. That is a resource whose queue a return holds back for it, or one that refused it, as a first request
-        or while it passed, and hasn't grown since."""
-        blocked = {}
-        for rid in rids:
-            entry = self._waiting[rid]
-            if back := self._held_back(rid):
-                blocked[rid] = back[0]
-            elif entry.held is not None and not self._grew(entry.held):
-                blocked[rid] = entry.held.key
-        return blocked
+    def _blocked(self, rids: Iterable[str]) -> set[str]:
+        """Those of the waiting ``rids`` that can't start now and may be passed: a resource refused each, as a first
+        request or while it passed, and hasn't grown since."""
+        return {rid for rid in rids if (held := self._waiting[rid].held) is not None and not self._grew(held)}
 
     def _grew(self, held: Held) -> bool:
         return self._resources[held.key].grew_since(held.mark)

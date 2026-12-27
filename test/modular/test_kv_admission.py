@@ -704,6 +704,26 @@ def test_a_request_that_passed_goes_back_behind_the_head_when_another_pool_holds
     assert "p" not in kv.pool.allotments and "p" in kv.admission.asks, (
         "the KV kept what it gave a request another pool held back"
     )
+    assert not kv.admission._kept, "pages were kept for a request that was only passing the head"
+
+    picky.refused.clear()
+    picky.moved += 1
+    assert _ready(kv, "p"), "p waited for room it had itself been kept out of"
+
+
+def test_the_kv_keeps_every_page_of_a_request_another_resource_refuses():
+    kv, slots = _manager(max_num_pages=10), _Picky()
+    runner = StepRunner({"kv": kv, "slots": slots}, node_resources={NODE: ["kv", "slots"], "solo": ["kv"]})
+    slots.refused.add("head")
+    for rid, start, pages in (("head", 1000, 6), ("p", 3000, 4), ("q", 5000, 3)):
+        _laid_out(kv, rid, list(range(start, start + pages * PAGE_SIZE)))
+    assert runner.admit_retrieve("head", NODE, WALK).queued
+
+    assert runner.admit_retrieve("p", "solo", WALK).queued, "p took pages kept for the head"
+    assert runner.admit_retrieve("q", "solo", WALK).ready, "q waited though it fits beside the kept pages"
+    slots.refused.clear()
+    slots.moved += 1
+    assert runner.admit_waiting(lambda rid, node: None) == [(NODE, "head")], "the head's pages were gone"
 
 
 def _returning_passer(*, passer="p", keeper="keeper", keeper_age=4, ahead=None, picky=None):
