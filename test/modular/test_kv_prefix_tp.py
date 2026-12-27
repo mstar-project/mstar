@@ -256,7 +256,7 @@ def test_ranks_keep_the_walks_a_window_lease_served_when_a_later_walk_drops_it(h
         _ingest(kv, "b", *parts)
     assert _follow(follower, _send(leader, "b"))
     for kv in ranks:
-        assert kv._shared == (3 if holder else 0), "the pool keeps no room for the window pages b's lease shares"
+        assert kv.pool.shared == (3 if holder else 0), "the pool keeps no room for the window pages b's lease shares"
         for walk, length in _walks(parts)[:2]:
             assert _step(kv, "b", length, walk) is None, "the cache didn't serve the first two walks whole"
 
@@ -271,7 +271,7 @@ def test_ranks_keep_the_walks_a_window_lease_served_when_a_later_walk_drops_it(h
     for kv in ranks:
         for rid in ("b", "c") if holder else ("b",):
             kv.remove_request(rid)
-        assert kv._shared == 0
+        assert kv.pool.shared == 0
 
 
 @pytest.mark.parametrize("made, cached, frees", [
@@ -631,7 +631,7 @@ def test_ranks_count_a_shared_window_page_alike_whichever_of_its_holders_events_
         _ingest(kv, "a", shared, rest)
         kv.ingest_request("c", _config([prompt], decode=4 * PAGE_SIZE))
     assert runner.admit_retrieve("a", NODE, WALK).ready
-    follower.replay(MoveKind.RESERVE, "a", leader._allotments["a"].pages, [])
+    follower.replay(MoveKind.RESERVE, "a", leader.pool.allotments["a"].pages, [])
     rolls = {}
     for kv in ranks:
         kv.commit(_step(kv, "a", len(shared)), _ctx("a"))
@@ -639,7 +639,7 @@ def test_ranks_count_a_shared_window_page_alike_whichever_of_its_holders_events_
         # a's next step rolls the window pages c leases out of a's window
         rolls[kv] = _step(kv, "a", len(rest))
     assert runner.admit_retrieve("c", NODE, WALK).ready
-    follower.replay(MoveKind.RESERVE, "c", leader._allotments["c"].pages, [])
+    follower.replay(MoveKind.RESERVE, "c", leader.pool.allotments["c"].pages, [])
 
     def land(kv: KVManager, event: str) -> None:
         if event == "L":
@@ -665,9 +665,9 @@ def test_ranks_count_a_shared_window_page_alike_whichever_of_its_holders_events_
             if "G" in there:
                 kv.commit(_step(kv, "c", len(prompt)), _ctx("c"))
             held = len(set(kv._streams["c"]["main"].pages()) & window) if "G" in there else 0
-            kv._allotments["c"].pages = kv._held("c") + held
-            kv._recount("c")
-        assert leader._allotments["c"] == follower._allotments["c"]
+            kv.pool.allotments["c"].pages = kv.pool.held("c") + held
+            kv.pool.recount("c")
+        assert leader.pool.allotments["c"] == follower.pool.allotments["c"]
     for event in there:
         land(leader, event)
     for event in here:
@@ -679,8 +679,10 @@ def test_ranks_count_a_shared_window_page_alike_whichever_of_its_holders_events_
     assert not window & set(leader._streams["a"]["main"].later[0].page_indices), "a still holds c's window"
     for rid in "ac":
         assert follower._streams[rid]["main"].lent == leader._streams[rid]["main"].lent, f"{rid} lends other pages"
-        assert follower._allotments[rid] == leader._allotments[rid], f"{rid}'s allotment differs between the ranks"
-    assert (follower._unused, follower._room()) == (leader._unused, leader._room()), (
+        assert follower.pool.allotments[rid] == leader.pool.allotments[rid], (
+            f"{rid}'s allotment differs between the ranks"
+        )
+    assert (follower.pool.unused, follower.pool.room()) == (leader.pool.unused, leader.pool.room()), (
         "the follower's room differs from rank 0's"
     )
     for kv in ranks:
@@ -698,13 +700,13 @@ def test_a_hit_counts_alike_on_rank_0_and_on_the_follower_that_adopts_it(guarant
     for kv in ranks:
         kv.ingest_request("b", replace(_config([prompt]), unpausable=guaranteed))
     assert StepRunner({"kv": leader}, node_resources={NODE: ["kv"]}).admit_retrieve("b", NODE, WALK).ready
-    follower.replay(MoveKind.RESERVE, "b", leader._allotments["b"].pages, [])
+    follower.replay(MoveKind.RESERVE, "b", leader.pool.allotments["b"].pages, [])
 
     assert _follow(follower, _send(leader, "b"))
 
     assert leader._streams["b"]["main"].lent, "rank 0 lent nothing, so the test checks nothing"
     assert follower._streams["b"]["main"].lent == leader._streams["b"]["main"].lent
-    assert follower._unused == leader._unused, "the follower's room differs from rank 0's after the hit"
+    assert follower.pool.unused == leader.pool.unused, "the follower's room differs from rank 0's after the hit"
 
 
 def test_a_follower_lends_the_pages_rank_0_lent_whatever_its_own_owner_counts(monkeypatch):
@@ -723,14 +725,14 @@ def test_a_follower_lends_the_pages_rank_0_lent_whatever_its_own_owner_counts(mo
         kv.ingest_request("b", _config([prompt]))
     follower._arena.retain([first])
     assert StepRunner({"kv": leader}, node_resources={NODE: ["kv"]}).admit_retrieve("b", NODE, WALK).ready
-    follower.replay(MoveKind.RESERVE, "b", leader._allotments["b"].pages, [])
+    follower.replay(MoveKind.RESERVE, "b", leader.pool.allotments["b"].pages, [])
 
     assert _follow(follower, _send(leader, "b"))
 
     assert follower._streams["b"]["main"].lent == leader._streams["b"]["main"].lent == set(), (
         "the follower lent a page rank 0 charged to b's allotment"
     )
-    assert follower._unused == leader._unused, "the follower's room differs from rank 0's after the hit"
+    assert follower.pool.unused == leader.pool.unused, "the follower's room differs from rank 0's after the hit"
 
 
 @pytest.mark.parametrize("rank", [0, 1])
@@ -745,11 +747,11 @@ def test_a_commit_above_one_rank_keeps_the_room_when_it_files_under_a_page_only_
     steps = _step(kv, "x", len(x)), _step(kv, "z", len(z))
     kv.commit(steps[0], _ctx("x"))
     kv.remove_request("x")
-    room = kv._room()
+    room = kv.pool.room()
 
     kv.commit(steps[1], _ctx("z"))
 
-    assert kv._room() == room, "the commit pinned cached pages the room counted"
+    assert kv.pool.room() == room, "the commit pinned cached pages the room counted"
 
 
 def test_a_chunked_row_starts_past_the_prefix_rank_0_measured_on_every_rank():
@@ -802,7 +804,7 @@ def test_a_follower_keys_a_dropped_request_as_rank_0_did_before_it_takes_rank_0s
         _write(kv, "v", len(reply) - 1, "decode")
         kv.drop("v", len(prompt) + len(reply) - 1)
     assert StepRunner({"kv": leader}, node_resources={NODE: ["kv"]}).admit_retrieve("v", NODE, WALK).ready
-    follower.replay(MoveKind.RESERVE, "v", leader._allotments["v"].pages, [])
+    follower.replay(MoveKind.RESERVE, "v", leader.pool.allotments["v"].pages, [])
     # as rank 0's readiness check starts the rebuild
     leader.prepare_rebuild("v", Rebuild(array("i", reply)))
     lead = _engine(leader)
@@ -956,7 +958,7 @@ def test_dropped_window_rebuild_under_tp_preserves_hit_when_dropped_held_is_belo
     for kv in ranks:
         kv.remove_request("a")
     assert StepRunner({"kv": leader}, node_resources={NODE: ["kv"]}).admit_retrieve("v", NODE, WALK).ready
-    follower.replay(MoveKind.RESERVE, "v", leader._allotments["v"].pages, [])
+    follower.replay(MoveKind.RESERVE, "v", leader.pool.allotments["v"].pages, [])
 
     head = _send(leader, "v")
     assert _follow(follower, head)
@@ -1045,9 +1047,9 @@ def test_tp_measure_time_window_lease_give_back_and_re_lease_conserves_pages():
         _ingest(kv, "b", prompt)
 
     lease = leader.lease_cached_prefix("b", NODE, WALK)
-    assert lease is not None and lease.end == 6 * PAGE_SIZE and leader._shared > 0
+    assert lease is not None and lease.end == 6 * PAGE_SIZE and leader.pool.shared > 0
     leader.release_cached_prefix("b", NODE, WALK)
-    assert leader._streams["b"]["main"].lease is None and leader._shared == 0
+    assert leader._streams["b"]["main"].lease is None and leader.pool.shared == 0
     leader.assert_pages_conserved()
 
     assert _follow(follower, _send(leader, "b"))

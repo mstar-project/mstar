@@ -130,7 +130,7 @@ def test_a_drop_frees_only_the_pages_the_request_held_alone():
 def test_a_refused_drop_changes_nothing(refusal):
     kv = _manager()
     _prefill(kv, "r", PAGE_SIZE)
-    kv._guaranteed.update({"r"} if refusal == "guaranteed" else ())
+    kv.pool.guaranteed.update({"r"} if refusal == "guaranteed" else ())
     kv._overrides["r"].rebuildable = refusal != "not rebuildable"
     assert refusal != "step" or kv.admit(*_step("r", 1)).ok
     kv._streams["r"]["main"].read_pending = refusal == "read"
@@ -234,7 +234,7 @@ def test_a_refusal_by_any_resource_leaves_every_resource_alone():
     rope.ingest_request("r")
     _prefill(kv, "r", PAGE_SIZE)
     _prefill(cross, "r", PAGE_SIZE, kind="rows")
-    cross._guaranteed.add("r")
+    cross.pool.guaranteed.add("r")
     rope._counters["r"]["main"] = PAGE_SIZE
 
     with pytest.raises(RuntimeError):
@@ -435,7 +435,7 @@ def test_the_startup_pool_check_holds_a_pool_to_what_its_admission_reserves(rebu
     kv.ingest_request("r", request)
     kv._cpu_pool = SimpleNamespace() if host else None
     assert kv.ask("r", NODE, WALK) is ASKS
-    reserves = "r" in kv._guaranteed
+    reserves = "r" in kv.pool.guaranteed
     assert kv._asks["r"] == (8 if reserves else 1), "a reserving request asks for its footprint, another its prompt"
 
     spec = KVSpec(resource_key="kv", nodes={NODE}, config=PagedKVConfig(**sizes, cpu_offload_pages=64 * host))

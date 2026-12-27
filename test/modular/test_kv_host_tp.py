@@ -176,7 +176,7 @@ class _Ranks:
                 "the device's index": _entries(kv._index), "the host's index": _entries(host.index),
                 "the queue for the host": list(writes.queued),
                 "the copies under way": {key: key in write.cancelled for key, write in writes._writing.items()},
-                "the allotments": {rid: (a.pages, a.remaining) for rid, a in kv._allotments.items()},
+                "the allotments": {rid: (a.pages, a.remaining) for rid, a in kv.pool.allotments.items()},
             }
 
         ours, theirs = map(held, self.ranks)
@@ -303,7 +303,7 @@ def test_a_lease_rank_0_gives_back_leaves_every_rank_the_same_counts_and_queue()
         _ingest(kv, "b", _chat(1) + [7])
         _ingest(kv, "c", _chat(1) + [8])
     assert ranks.ready("b") and ranks.ready("c")
-    allotted = ranks.leader._allotments["b"].pages
+    allotted = ranks.leader.pool.allotments["b"].pages
     for rid in "bc":
         assert ranks.leader.lease_cached_prefix(rid, NODE, WALK)
 
@@ -311,7 +311,7 @@ def test_a_lease_rank_0_gives_back_leaves_every_rank_the_same_counts_and_queue()
     ranks.leader.release_cached_prefix("c", NODE, WALK)
     ranks.send()
 
-    assert ranks.leader._allotments["b"].pages == allotted - 4
+    assert ranks.leader.pool.allotments["b"].pages == allotted - 4
     ranks.assert_alike()
 
 

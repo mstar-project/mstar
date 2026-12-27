@@ -1406,10 +1406,10 @@ def _ingest(kvs, rid: str, pages: int, arrival: int, rebuildable: bool = True, g
 def _counts(kv) -> tuple:
     """What the next admit reads, and the order the next grant takes free pages in."""
     return (
-        kv._unused,
+        kv.pool.unused,
         {
             rid: (a.pages, a.remaining, a.asks_again, a.grown, a.grown_from, a.taken_back)
-            for rid, a in kv._allotments.items()
+            for rid, a in kv.pool.allotments.items()
         },
         # a request the moves set aside waits holding only on rank 0, which alone moves it
         sorted(kv._stalled & kv._asks.keys()),
@@ -1615,7 +1615,7 @@ def test_a_follower_replays_the_oldest_passers_return_through_rollback_and_prepl
     for arrival, (rid, pages) in enumerate([("fill", 3), ("head", 8), ("p", 3), ("q", 5), ("keeper", 8)]):
         _ingest(pools, rid, pages, arrival)
     assert _admits(leader, "fill") and not _admits(leader, "head") and _admits(leader, "p")
-    assert leader._allotments["p"].passed
+    assert leader.pool.allotments["p"].passed
     replay()
     for kv in pools:
         assert _step(kv, "p", 3 * PAGE_SIZE).ok
@@ -1626,9 +1626,9 @@ def test_a_follower_replays_the_oldest_passers_return_through_rollback_and_prepl
     replay()
     for engine in (lead, follow):
         engine.remove_request("fill")
-    assert (leader._room(), leader._kept, leader._keeper) == (10, 7, "keeper")
+    assert (leader.pool.room(), leader._kept, leader._keeper) == (10, 7, "keeper")
     assert _returns(leader, "p")
-    assert (leader._allotments["p"].kept, leader._kept) == (2, 5)
+    assert (leader.pool.allotments["p"].kept, leader._kept) == (2, 5)
     assert replay() == [(MoveKind.RESERVE, "p", 5)]
 
     # q asks ahead of the keeper and fills the other five pages. Its next token runs short after p's grant.
@@ -1742,7 +1742,7 @@ def test_a_drop_whose_victim_is_in_a_step_here_waits_and_nothing_behind_it_jumps
 
     assert not follow.apply_resident_delta(delta, _rebuilds_none)
     assert delta.kinds == [MoveKind.DROP, MoveKind.RESERVE], "the drop or the return behind it moved early"
-    assert "v" not in follower._dropped and "v" in follower._allotments
+    assert "v" not in follower._dropped and "v" in follower.pool.allotments
 
     follower.rollback_admit(step, ctx)
     assert follow.apply_resident_delta(delta, _rebuilds_none)
@@ -1773,7 +1773,7 @@ def test_a_follower_moves_rank_0s_victim_to_the_host_and_takes_it_back_as_rank_0
         assert not follow.apply_resident_delta(delta, _rebuilds_none), (
             "the follower moved a victim its step holds"
         )
-        assert "v" in follower._allotments, "a refused move gave up the victim's allotment"
+        assert "v" in follower.pool.allotments, "a refused move gave up the victim's allotment"
         follower._streams["v"]["main"].step_in_flight = False
 
     assert follow.apply_resident_delta(delta, _rebuilds_none)
@@ -1857,12 +1857,12 @@ def test_a_follower_takes_the_host_room_rank_0_set_aside_and_so_each_requests_cl
     _ingest((leader, follower), "b", 1, arrival=1, rebuildable=False)
     _ingest((leader, follower), "x", 1, arrival=2, rebuildable=False)
     assert _admits(leader, "b") and _admits(leader, "x")
-    assert "x" in leader._guaranteed and leader._cpu_pool.reserved == {"b": 1}, "the host had room for both"
+    assert "x" in leader.pool.guaranteed and leader._cpu_pool.reserved == {"b": 1}, "the host had room for both"
 
     assert follow.apply_resident_delta(lead.take_resident_delta(), _rebuilds_none)
 
     assert follower._cpu_pool.reserved == leader._cpu_pool.reserved, "the follower set other host room aside"
-    assert follower._guaranteed == leader._guaranteed, "a request rank 0 never preempts is preemptible here"
+    assert follower.pool.guaranteed == leader.pool.guaranteed, "a request rank 0 never preempts is preemptible here"
     assert _counts(follower) == _counts(leader), "x's allotment here isn't the footprint rank 0 allotted it"
 
 
@@ -1880,9 +1880,9 @@ def test_a_follower_holds_the_class_and_allotment_rank_0_gave_a_request_as_its_s
     for tokens in (2 * PAGE_SIZE, 1):
         assert _step(leader, "r", tokens).ok and _step(follower, "r", tokens).ok
 
-    assert "r" in leader._guaranteed and "r" not in leader._cpu_pool.reserved
+    assert "r" in leader.pool.guaranteed and "r" not in leader._cpu_pool.reserved
     assert not lead.take_resident_delta(), "rank 0 journaled a move from inside the admit"
-    assert follower._guaranteed == leader._guaranteed, "r is preemptible here and never preempted on rank 0"
+    assert follower.pool.guaranteed == leader.pool.guaranteed, "r is preemptible here and never preempted on rank 0"
     assert follower._cpu_pool.reserved == leader._cpu_pool.reserved, "the follower keeps host room r no longer needs"
     assert _counts(follower) == _counts(leader), "r grows into pages here that rank 0 never allotted it"
 
@@ -1934,7 +1934,7 @@ def test_a_flip_to_guaranteed_is_counted_and_logged_on_rank_0_alone(monkeypatch,
         assert _admits(leader, "b") and _admits(leader, "x")
         assert follow.apply_resident_delta(lead.take_resident_delta(), _rebuilds_none)
 
-    assert "x" in follower._guaranteed and (leader._cpu_pool.guaranteed, follower._cpu_pool.guaranteed) == (1, 0)
+    assert "x" in follower.pool.guaranteed and (leader._cpu_pool.guaranteed, follower._cpu_pool.guaranteed) == (1, 0)
     assert caplog.text.count("no room to set aside for x's move") == 1, "every rank logged rank 0's flip"
 
 
@@ -2093,8 +2093,8 @@ def test_a_follower_replays_rank_0s_admit_of_the_request_it_moved_a_newer_one_fo
 
     assert _make_room(leader).to_host == ["v"]
     lead.offload_request(NODE, "v")
-    assert "o" in leader._allotments, "v's move didn't make room for o"
-    assert ("o" in leader._guaranteed) is not rebuildable, "the host had room for o's prompt"
+    assert "o" in leader.pool.allotments, "v's move didn't make room for o"
+    assert ("o" in leader.pool.guaranteed) is not rebuildable, "the host had room for o's prompt"
     delta = lead.take_resident_delta()
     admit = [MoveKind.RESERVE] if rebuildable else [MoveKind.GUARANTEE, MoveKind.RESERVE]
     assert delta.kinds == [MoveKind.WAIT, MoveKind.RESERVE, MoveKind.OFFLOAD, MoveKind.OFFLOAD, *admit], (
@@ -2103,7 +2103,7 @@ def test_a_follower_replays_rank_0s_admit_of_the_request_it_moved_a_newer_one_fo
     assert follow.apply_resident_delta(delta, _rebuilds_none)
 
     assert _counts(follower) == _counts(leader), "o's allotment here isn't the one rank 0 admitted it with"
-    assert follower._guaranteed == leader._guaranteed, "o is preemptible here and never preempted on rank 0"
+    assert follower.pool.guaranteed == leader.pool.guaranteed, "o is preemptible here and never preempted on rank 0"
     assert follower._cpu_pool.reserved == leader._cpu_pool.reserved, "the follower set other host room aside"
 
 
@@ -2150,7 +2150,7 @@ def test_a_follower_replays_rank_0s_admit_of_the_request_it_moved_a_newer_one_fo
 
     assert _make_room(leader).to_host == ["v"]
     lead.offload_request(NODE, "v")
-    assert "o" in leader._allotments, "v's move didn't make room for o"
+    assert "o" in leader.pool.allotments, "v's move didn't make room for o"
     assert follow.apply_resident_delta(lead.take_resident_delta(), _rebuilds_none)
     follower.commit(step, ctx)
 
@@ -2291,14 +2291,14 @@ def test_a_waiting_request_admitted_before_its_last_victim_lands_takes_no_more_r
     past its 3 pages, on every rank."""
     (leader, lead), (follower, follow) = _v1_hosted_and_v2_dropped_for_o(monkeypatch, rebuildable=True)
     lead.offload_request(NODE, "v1")
-    assert "o" in leader._allotments, "v1's move didn't admit o"
+    assert "o" in leader.pool.allotments, "v1's move didn't admit o"
     assert follow.apply_resident_delta(lead.take_resident_delta(), _rebuilds_none)
     assert _counts(follower) == _counts(leader), "o's allotment here isn't the one rank 0 admitted it with"
 
     lead.drop_request(NODE, "v2", 2 * PAGE_SIZE)
     assert follow.apply_resident_delta(lead.take_resident_delta(), _rebuilds_none)
 
-    assert leader._allotments["o"].pages == 3, "v2's drop grew the allotment of a request v1's move admitted"
+    assert leader.pool.allotments["o"].pages == 3, "v2's drop grew the allotment of a request v1's move admitted"
     assert _counts(follower) == _counts(leader), "o's allotment here isn't the one rank 0 left it with"
 
 
@@ -2310,16 +2310,16 @@ def test_a_waiting_request_that_turns_guaranteed_as_one_victim_lands_takes_its_f
     every rank admitted o, guaranteed, with 3 pages."""
     (leader, lead), (follower, follow) = _v1_hosted_and_v2_dropped_for_o(monkeypatch, rebuildable=False)
     lead.offload_request(NODE, "v1")
-    assert "o" in leader._guaranteed and leader._allotments["o"].pages == 7
+    assert "o" in leader.pool.guaranteed and leader.pool.allotments["o"].pages == 7
     assert follow.apply_resident_delta(lead.take_resident_delta(), _rebuilds_none)
-    assert follower._guaranteed == leader._guaranteed, "o is preemptible here and guaranteed on rank 0"
+    assert follower.pool.guaranteed == leader.pool.guaranteed, "o is preemptible here and guaranteed on rank 0"
     assert _counts(follower) == _counts(leader), "o's earmark here waits for other than its footprint"
 
     lead.drop_request(NODE, "v2", 2 * PAGE_SIZE)
     assert follow.apply_resident_delta(lead.take_resident_delta(), _rebuilds_none)
 
     for kv in (leader, follower):
-        assert kv._allotments["o"].pages == 7, "o was admitted guaranteed with other than its footprint"
+        assert kv.pool.allotments["o"].pages == 7, "o was admitted guaranteed with other than its footprint"
     assert _counts(follower) == _counts(leader), "the follower holds other room for o than rank 0"
 
 
@@ -2392,7 +2392,9 @@ def test_a_follower_admits_a_request_rank_0s_rebuild_pool_couldnt_hold_in_rank_0
     assert _admits(leader, "x")
     assert follow.apply_resident_delta(lead.take_resident_delta(), _Forgets(["kv"]))
 
-    assert follower._guaranteed == leader._guaranteed == {"x"}, "x is preemptible here and never preempted on rank 0"
+    assert follower.pool.guaranteed == leader.pool.guaranteed == {"x"}, (
+        "x is preemptible here and never preempted on rank 0"
+    )
     assert _counts(follower) == _counts(leader)
 
 

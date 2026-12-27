@@ -342,4 +342,6 @@ def test_a_session_reserves_what_its_frames_write_and_no_page_for_its_loop_caps_
     prefix = model.TALKER_WARMUP_POSITIONS if key == TALKER_KV else model.max_prompt_tokens
     per_stream = -(-(prefix + model.max_session_frames + 1) // DEFAULT_PAGE_SIZE)
 
-    assert kv._allotments["s0"].pages == len(labels) * per_stream, "a session reserved pages for its loop caps' margin"
+    assert kv.pool.allotments["s0"].pages == len(labels) * per_stream, (
+        "a session reserved pages for its loop caps' margin"
+    )

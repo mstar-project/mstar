@@ -132,9 +132,9 @@ def test_saving_a_state_takes_no_room_from_requests():
     kv = _manager(max_num_pages=1 + 8)
     states = kv.keep_states("state", _rows())
     _cached(kv, list(range(4 * PAGE)))
-    room = kv._room()
+    room = kv.pool.room()
     pages = states.reserve(states.unfiled(b"writer"))
-    assert kv._room() == room, "the pages reserved for a state are room a request can't take"
+    assert kv.pool.room() == room, "the pages reserved for a state are room a request can't take"
     kv._evict(8)
     assert kv._arena.num_free == 8
     # the forward that was writing the state commits after eviction took its pages
@@ -158,11 +158,11 @@ def test_a_lease_never_takes_pages_that_requests_are_owed():
     states = kv.keep_states("state", _rows())
     keys = _cached(kv, list(range(PAGE)))
     pages = _saved(kv, states, keys[0])
-    kv._unused = kv._arena.num_free + 2
+    kv.pool.unused = kv._arena.num_free + 2
     assert states.lease("r", keys) == (0, None), "the lease took pages an admitted request is owed"
-    kv._unused -= 1
+    kv.pool.unused -= 1
     assert states.lease("r", keys) == (1, pages)
-    kv._unused += states.pages_each
+    kv.pool.unused += states.pages_each
     assert states.lease("s", keys) == (1, pages), "a state another request holds costs no more room to lease"
 
 
@@ -171,7 +171,7 @@ def test_a_lease_never_takes_the_room_kept_for_the_head():
     states = kv.keep_states("state", _rows())
     keys = _cached(kv, list(range(PAGE)))
     _saved(kv, states, keys[0])
-    kv._kept = kv._room() - states.pages_each + 1
+    kv._kept = kv.pool.room() - states.pages_each + 1
     assert states.lease("r", keys) == (0, None)
     kv._kept -= 1
     assert states.lease("r", keys)[0] == 1
@@ -182,7 +182,7 @@ def test_a_request_allotted_a_states_pages_leases_it_in_a_pool_others_are_owed(m
     states = kv.keep_states("state", _rows())
     keys = _cached(kv, list(range(PAGE)))
     _saved(kv, states, keys[0])
-    kv._kept = kv._room() + 1
+    kv._kept = kv.pool.room() + 1
     monkeypatch.setattr(kv, "spare_allotment", lambda rid, hit: states.pages_each)
     assert states.lease("r", keys)[0] == 1
 
@@ -243,12 +243,12 @@ def test_evicting_a_page_before_a_state_counts_for_the_requests_that_wait():
     kv._index.insert(keys[2], last[0], kv._index.page_for(keys[1]))
     kv._arena.release(last)
     _saved(kv, states, keys[2])
-    before = kv._index_counts()
+    before = kv.pool.index_counts()
 
     kv._evict(1)
 
     assert kv._index.page_for(keys[1]) is None and states.find(keys[2]) is not None
-    assert kv._index_counts() != before
+    assert kv.pool.index_counts() != before
 
 
 @pytest.mark.parametrize("rows", [_rows, lambda: [torch.arange(8.0)]], ids=["three pages", "one page"])
@@ -259,12 +259,12 @@ def test_evicting_a_state_counts_for_the_requests_that_wait(rows):
     keys = _cached(kv, list(range(2 * PAGE)))
     name = states.unfiled(keys[1])
     states.file(name, states.reserve(name), keys[1])
-    before = kv._index_counts()
+    before = kv.pool.index_counts()
     kv._evict(states.pages_each)
-    assert kv._index_counts() != before
-    before = kv._index_counts()
+    assert kv.pool.index_counts() != before
+    before = kv.pool.index_counts()
     kv._evict(1)
-    assert kv._index_counts() == before, "a KV page's eviction can only raise what a request asks for"
+    assert kv.pool.index_counts() == before, "a KV page's eviction can only raise what a request asks for"
 
 
 def test_a_state_still_being_saved_stays_off_the_host_and_eviction_still_finds_every_page():
@@ -438,7 +438,7 @@ def test_a_pool_that_owes_its_pages_doesnt_fetch_a_state_no_hit_could_lease():
     kv, states = _with_host()
     _chat_on_host(kv, states, {6: 1.0})
     kv._evict(40)
-    kv._kept = kv._room() - states.pages_each + 1
+    kv._kept = kv.pool.room() - states.pages_each + 1
     test_kv_host_index._ingest(kv, "b", PROMPT + [7] * HOST_PAGE)
     assert test_kv_host_index._ready(kv, "b") and not kv._cpu_pool.copied_in
 
@@ -484,7 +484,7 @@ def test_the_states_of_two_chats_can_land_together(monkeypatch):
     kv._cpu_pool.land()
 
     # as a pool that decides admission checks its pages, with the first chat's released and the second's still held
-    monkeypatch.setattr(kv, "_recount", lambda rid: kv.assert_pages_conserved())
+    monkeypatch.setattr(kv.pool, "recount", lambda rid: kv.assert_pages_conserved())
     assert test_kv_host_index._ready(kv, "b") and test_kv_host_index._ready(kv, "c")
     assert None not in [states.find(key) for key in keys]
 

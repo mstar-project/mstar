@@ -101,10 +101,8 @@ class StatePages:
         with self._kv._lock:
             self.held[rid, pages[0]] = StateHold(charged, lent)
             self._kv._arena.retain(pages[:1])
-            allotment = self._kv._allotments.get(rid)
-            if allotment is not None and not lent:
-                allotment.for_state += charged
-                self._kv._recount(rid)
+            if not lent:
+                self._kv.pool.hold_state(rid, charged)
 
     def release(self, rid: str, pages: list[int], again: bool = False) -> None:
         """End the lease. The request's allotment gives up the state's pages. It keeps them when the request will lease
@@ -112,13 +110,8 @@ class StatePages:
         with self._kv._lock:
             charged, lent = self.held.pop((rid, pages[0]))
             self._kv._arena.release(pages[:1])
-            allotment = self._kv._allotments.get(rid)
-            if allotment is not None:
-                if not lent:
-                    allotment.for_state -= charged
-                if not again or (not lent and pages[0] not in self._kv._index.evictable()):
-                    allotment.pages -= charged
-                self._kv._recount(rid)
+            gives_up = not again or (not lent and pages[0] not in self._kv._index.evictable())
+            self._kv.pool.drop_state(rid, 0 if lent else charged, charged if gives_up else 0)
 
     def holds(self, rid: str) -> bool:
         return any(holder == rid for holder, _ in self.held)
