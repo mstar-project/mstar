@@ -21,7 +21,7 @@ sys.path.insert(0, ".")
 
 import pytest
 import test_kv_host_index as host
-from test_kv_admission import _RUNNERS, _remove, _runner
+from test_kv_admission import _RUNNERS, _Picky, _remove, _runner
 from test_kv_prefix_layout_lease import IMAGE, IMAGE_WALK, RID, TAIL, TEXT, TEXT_WALK
 from test_kv_prefix_layout_lease import _Node as _LayoutNode
 from test_kv_prefix_lease import NODE, PAGE_SIZE, WALK, _ctx, _keys, _manager, _StubTransfer
@@ -402,9 +402,9 @@ def test_a_passer_moved_for_an_older_request_keeps_for_the_head_what_the_earmark
 
 
 def test_a_request_dropped_before_its_victim_lands_returns_with_what_its_drop_recorded():
-    """b runs short and moves v, then o runs short and moves b before v lands. v's move then admitted b for the
-    shortage b ran short by, not the history b returns with."""
-    kv = _pool()
+    """b runs short and moves v, then o runs short and moves b before v lands. b returns with its history, not with the
+    shortage it ran short by."""
+    kv = _pool(growth_room=False)
     _running(kv, "o", 2, arrival=0)
     _running(kv, "b", 3, arrival=1)
     _running(kv, "v", 4, arrival=2)
@@ -413,10 +413,11 @@ def test_a_request_dropped_before_its_victim_lands_returns_with_what_its_drop_re
     assert _preempt(kv, "o", short, droppable=lambda rid: rid == "b").to_drop == ["b"]
 
     _drop(kv, "b")
+    returns = kv.admission.asks["b"]
     _drop(kv, "v")
 
-    assert "b" not in kv.pool.allotments or kv.pool.allotments["b"].pages >= kv.admission.asks["b"], (
-        "v's move admitted b with the shortage it ran short by, not what it returns with"
+    assert _admitted(kv, "b") and kv.pool.allotments["b"].pages == returns, (
+        "v's move let b back with the shortage it ran short by, not what it returns with"
     )
 
 
@@ -530,6 +531,111 @@ def _make_room(kv, droppable) -> Victims | None:
         if victims is not None:
             return victims
     return None
+
+
+def test_two_waiting_requests_each_have_room_kept_for_them():
+    """What o2's drop frees is kept for o1, which no moves cover, and then b is moved for o2. A pool kept room for one
+    request at a time, so a newer prompt could take what one of them waits for."""
+    kv = _pool(growth_room=False)
+    for rid, pages, arrival in (("o2", 2, 2), ("x", 3, 3), ("b", 5, 4)):
+        _running(kv, rid, pages, arrival=arrival)
+    assert _preempt(kv, "b", _short(kv, "b"), droppable=lambda rid: False).waits
+    _runner(kv).readmit("b", NODE)
+    _request(kv, "o1", 9, arrival=1)
+    assert not _admitted(kv, "o1")
+    _drop(kv, "o2")
+    assert not _admitted(kv, "o2") and kv.admission._kept == {"o1": 2}
+
+    assert _make_room(kv, droppable=lambda rid: True).to_drop == ["b"]
+    _drop(kv, "b")
+
+    assert kv.admission._kept == {"o1": 3, "o2": 4} and kv.pool.room() == 7
+    _request(kv, "n", 1, arrival=5)
+    assert not _admitted(kv, "n"), "n took a page kept for o1 or o2"
+    assert _admitted(kv, "o2") and kv.admission._kept == {"o1": 3}
+
+
+def test_a_return_that_holds_what_an_older_request_waits_for_takes_the_room_kept_for_it():
+    """w asks late and is refused, so x and y are dropped for it. x keeps its slot in another pool while it is dropped,
+    and w then waits for that slot. With the pages still kept for w, x never came back to give the slot up."""
+    kv, slots = _pool(), _Picky()
+    _RUNNERS[id(kv)] = (kv, StepRunner({"kv": kv, "slots": slots}, node_resources={NODE: ["kv", "slots"]}))
+    for arrival, rid in enumerate(("x", "y"), start=1):
+        _running(kv, rid, 5, arrival=arrival)
+    slots.refused.add("w")
+    _request(kv, "w", 8, arrival=0)
+    assert not _admitted(kv, "w")
+    for rid in ("y", "x"):
+        _drop(kv, rid)
+    assert kv.admission._kept == {"w": 8}
+
+    assert not _admitted(kv, "w") and _runner(kv).refusals()[0].key == "slots"
+
+    assert _admitted(kv, "x"), "x waits for the pages kept for w, and w for the slot x holds"
+
+
+def test_room_kept_for_a_request_that_waits_its_turn_holds_back_no_return():
+    """p has pages kept for it when w, older, asks. w then waits for the slot that x, dropped, still holds, and p for
+    its turn behind w. x never came back, since it left p's pages alone."""
+    kv, slots = _pool(), _Picky()
+    _RUNNERS[id(kv)] = (kv, StepRunner({"kv": kv, "slots": slots}, node_resources={NODE: ["kv", "slots"]}))
+    for rid, arrival in (("x", 2), ("y", 3)):
+        _running(kv, rid, 5, arrival=arrival)
+    slots.refused |= {"p", "w"}
+    _request(kv, "p", 4, arrival=1)
+    assert not _admitted(kv, "p")
+    _drop(kv, "y")
+    _request(kv, "w", 5, arrival=0)
+    assert not _admitted(kv, "w") and not _admitted(kv, "p")
+    _drop(kv, "x")
+    assert kv.admission._kept == {"p": 4, "w": 5}
+
+    assert _admitted(kv, "x")
+
+
+@pytest.mark.parametrize("waiting, kept", [
+    ({"w1": 1, "w2": 2}, {"w1": 4}),
+    ({"n": 5}, {}),
+], ids=["two older", "one newer"])
+def test_what_a_finished_request_frees_is_kept_for_the_oldest_one_ahead_of_it(waiting, kept):
+    kv = _pool()
+    _running(kv, "r", 4, arrival=3)
+    _running(kv, "x", 4, arrival=4)
+    for rid, arrival in waiting.items():
+        _request(kv, rid, 8, arrival=arrival)
+        assert not _admitted(kv, rid)
+
+    _remove(kv, "r")
+
+    assert kv.admission._kept == kept
+
+
+def test_a_running_request_grows_into_room_kept_for_a_waiting_one():
+    """Only rank 0 knows what is kept, so refusing r the page there would set the ranks apart."""
+    kv = _pool()
+    _running(kv, "r", 3, arrival=2)
+    _running(kv, "x", 4, arrival=3)
+    _request(kv, "o", 8, arrival=1)
+    assert not _admitted(kv, "o")
+    _remove(kv, "x")
+    assert kv.admission._kept == {"o": 4} and kv.pool.room() == 7
+
+    assert _step(kv, "r", 5 * PAGE_SIZE).ok
+
+
+def test_a_guaranteed_request_that_waits_takes_back_what_it_lent_and_leaves_what_is_kept_for_an_older_one():
+    kv = _pool()
+    _running(kv, "g", 1, arrival=2, guaranteed=True)
+    _running(kv, "x", 2, arrival=3)
+    _request(kv, "o", 8, arrival=1)
+    assert not _admitted(kv, "o")
+    _remove(kv, "x")
+    assert kv.pool.allotments["g"].lends == 4 and kv.admission._kept == {"o": 2} and kv.pool.room() == 5
+
+    with kv._lock:
+        kv.admission._wait("g", 5)
+
+    assert kv.admission.room_for("g") == 4 + (5 - 2)
 
 
 def test_an_older_waiting_request_moves_a_newer_one_that_waits_holding_pages():
@@ -1002,6 +1108,31 @@ def test_a_window_pool_runs_a_rebuild_step_exactly_where_it_says_the_rebuild_fit
     assert _step(kv, "r", 2 * page + 100).ok == fits, "rebuild_fits disagrees with r's rebuild step"
 
 
+def test_a_rebuilt_request_moved_to_the_host_asks_for_what_it_holds_then():
+    """A rebuild on a window pool holds the whole history at once, and the request a window of it afterwards. It asked
+    for the rebuild's pages at each later return too, and kept what it didn't use."""
+    kv = _window_manager()
+    kv.admission.local_loops = {"decode"}
+    kv._cpu_pool = host._HostPool(64)
+    layout = StreamLayout(spans=(PrefixSpan(64, 64, WALK),), growth=(("decode", 1),))
+    _runner(kv).ingest_request("r", {"kv": KVReqConfig(kv_layout={"main": layout}, loop_caps={"decode": 160})}, 0)
+    assert _ready(kv, "r") and _step(kv, "r", 64).ok
+    for _ in range(100):
+        assert _step(kv, "r", 1).ok
+    held = kv._laid_out_tokens("r")
+    _drop(kv, "r")
+    rebuild = kv.admission.asks["r"]
+    assert _admitted(kv, "r") and _step(kv, "r", held).ok
+    kv.land_rebuild("r")
+    assert _step(kv, "r", 1).ok
+    pages = kv.pool.held("r")
+
+    kv.admission._host("r", ["r"])
+    _offload(kv, "r")
+
+    assert kv.admission.asks["r"] == pages + 1 < rebuild
+
+
 @pytest.mark.parametrize("dropped", ["a", "b"])
 def test_a_drop_of_a_request_sharing_cached_window_pages_keeps_the_count_and_its_rebuild_hits_the_window(
     monkeypatch, dropped,
@@ -1195,8 +1326,8 @@ def test_a_waiting_request_whose_victim_held_its_hits_is_charged_for_them_once_t
 
     _drop(kv, "h")
 
-    returns = kv.admission.asks["v"]
-    assert "v" not in kv.pool.allotments or kv.pool.allotments["v"].pages == returns, "v came back short of its hits"
+    assert kv.admission._need("v", NODE, WALK, None) == kv.admission.asks["v"], "v isn't charged for the hits h held"
+    assert not _admitted(kv, "v"), "v came back short of its hits"
 
 
 def test_a_rollback_puts_back_the_allotment_of_a_request_past_it():

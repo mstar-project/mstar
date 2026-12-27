@@ -267,11 +267,10 @@ class WhisperModel(Model):
         })
 
     def validate_config_yaml(self, config: dict, config_path: str) -> None:
-        """Refuse a request cap the decoder caches cannot hold: a request keeps
-        its encoder context from prefill to its last token, so nothing frees
-        cross-attention pages but a finished request. Also note the decoder's
-        tensor-parallel size, which word timestamps need to be 1, and refuse a
-        placement that splits the decoder's walks across ranks."""
+        """Refuse a decoder cache that can't hold one request, and a request cap past
+        the decoder state's slots. Also note the decoder's tensor-parallel size, which
+        word timestamps need to be 1, and refuse a placement that splits the decoder's
+        walks across ranks."""
         decoder_groups = [
             group for group in config.get("node_groups") or []
             if DECODER_NODE in (group.get("node_names") or [])

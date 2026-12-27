@@ -565,9 +565,12 @@ class Resource(ResidentHooks, ABC):
         override it admits in order."""
         return 0
 
-    def bind_arrivals(self, arrival: Callable[[str], tuple], is_oldest: Callable[[str], bool]) -> None:
-        """Provide what orders two requests by arrival, for a resource that keeps room for the older one, and whether a
-        request is the oldest live one to have asked this resource."""
+    def bind_queue(
+        self, arrival: Callable[[str], tuple], waits_here: Callable[[str], bool], is_oldest: Callable[[str], bool],
+    ) -> None:
+        """Provide what orders two requests by arrival, whether this resource is what a waiting request waits for, which
+        a request it refused past an earlier one isn't, and whether a request is the oldest live one to have asked this
+        resource, for a resource that keeps room for a request."""
         return
 
     def unreserve(self, rid: str) -> None:

@@ -806,9 +806,9 @@ class KVReqConfig(ResourceReqConfig):
 
     def reserves_footprint(self, host_moves: bool) -> bool:
         """Whether this request reserves at admission the pages it grows into, not only its prompt's. A request that
-        streams an output that can't pause, or that no drop here can free and no move to the host (``host_moves``),
-        would otherwise wait holding its pages once it ran short, so it waits at admission instead. `KVAdmission._ask`
-        decides each request by this, and `check_kv_pools_fit` sizes a deployment's pools by it."""
+        streams an output that can't pause, or that neither a drop here nor a move to the host (``host_moves``) can
+        free, would otherwise wait holding its pages once it ran short, so it waits at admission instead.
+        `KVAdmission._ask` decides each request by this, and `check_kv_pools_fit` sizes a deployment's pools by it."""
         return self.unpausable or not (self.rebuildable or host_moves)
 
     def apply_conductor_config(

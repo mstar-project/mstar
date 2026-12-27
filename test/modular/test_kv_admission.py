@@ -738,7 +738,7 @@ def _returning_passer(*, passer="p", keeper="keeper", keeper_age=4, ahead=None, 
     if picky is not None:
         picky.unreserve(passer)
     runner.readmit(passer, NODE)
-    assert passer in runner._admission._returns and passer in kv.admission._passers
+    assert passer in runner._admission._returns
     older = [rid for rid, arrival in ((keeper, keeper_age), ahead or (None, 9)) if arrival < 2]
     assert (kv.pool.room(), kv.admission._kept) == (7, dict.fromkeys(older, 7))
     kv.assert_pages_conserved()
@@ -767,7 +767,7 @@ def test_younger_returning_passer_cannot_spend_an_older_keepers_pages():
     kv = _returning_passer(keeper_age=1)
     assert kv.admission.unowed_pages() < kv.admission._need("p", NODE, WALK, None) <= kv.pool.room()
     assert not _ready(kv, "p")
-    assert "p" in kv.admission._passers and kv.admission._kept == {"keeper": 7}
+    assert kv.admission._kept == {"keeper": 7}
     _remove(kv, "fill")
     assert _ready(kv, "keeper") and not _ready(kv, "p")
     _remove(kv, "keeper")
@@ -791,20 +791,19 @@ def test_return_wakes_when_the_oldest_asker_leaves_at_unchanged_room():
     kv.assert_pages_conserved()
 
 
-def test_another_pool_refusing_the_oldest_return_leaves_it_a_passer():
+def test_another_pool_refusing_the_oldest_return_gives_back_its_reservation():
     picky = _Picky()
     kv = _returning_passer(picky=picky)
     _remove(kv, "fill")
     picky.refused.add("p")
     assert not _ready(kv, "p")
-    assert "p" in kv.admission._passers and "p" not in kv.pool.allotments
+    assert "p" not in kv.pool.allotments
     assert _runner(kv)._admission._waiting["p"].held[:2] == ("picky", picky.moved)
     kv.assert_pages_conserved()
 
     picky.moved += 1
     picky.refused.clear()
     assert _ready(kv, "p") and "p" in picky.held
-    assert "p" not in kv.admission._passers and kv.admission._admitted["p"].passed
     kv.assert_pages_conserved()
 
 

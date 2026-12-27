@@ -308,6 +308,21 @@ def test_a_pool_where_no_move_can_take_back_lends_nothing():
     assert not _ready(kv, "g2"), "g2 was admitted against what moving o would free, which no move can"
 
 
+def test_a_request_no_move_can_take_reserves_its_footprint_though_the_pool_has_host_pages():
+    """NODE rebuilds nothing and has another pool, as Whisper's decoder does. r was admitted on its prompt, and ran
+    short with no move that could free it."""
+    kv = _pool()
+    kv._cpu_pool = host._HostPool(64)
+    cross = PagedKVCache("cross", frozenset({NODE}), _pool())
+    engine = _Engine(paged_kv_caches=lambda: [PagedKVCache("kv", frozenset({NODE}), kv), cross])
+    Preemption(SimpleNamespace(engine=engine), Rebuilds({}, _graphs()), None, None, None, str)
+    _request(kv, "r", 1, arrival=0, rebuildable=False, decodes=4 * PAGE_SIZE)
+
+    assert _ready(kv, "r")
+
+    assert "r" in kv.pool.guaranteed and kv.pool.allotments["r"].pages == 1 + 4
+
+
 def test_whether_a_pool_moves_requests_cant_change_once_one_is_admitted():
     """g's allotment lends by whether the pool moves requests. Changing that after g was admitted left the count of
     what guaranteed requests lend at the old answer."""

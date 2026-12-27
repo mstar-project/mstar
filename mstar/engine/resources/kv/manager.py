@@ -2184,6 +2184,7 @@ class KVManager(AttentionResource):
         with self._lock:
             if self._dropped.pop(rid, None) is not None:
                 self._rebuilt[rid] = self._written(rid)
+                self.admission.land_rebuild(rid)
 
     def _written(self, rid: str) -> int:
         """The tokens ``rid``'s longest stream has written, released ones included."""
@@ -2349,10 +2350,7 @@ class KVManager(AttentionResource):
                     self._cpu_pool.insert_keys(rid, claim.label)
             # a stream the host couldn't take keeps its pages, and so its allotment
             if self.admission.moves_to_host(rid) and self.admission.unwritten(rid):
-                self.admission.vacate(rid, room, sum(
-                    self._one_more(state.groups, len(state.groups[0].page_indices), streams[label].footprint)
-                    for label, state in self._cpu_pool.offloaded[rid].items()
-                ))
+                self.admission.vacate(rid, room, self.returns_from_host(rid))
             else:
                 self.pool.recount(rid)
                 self.admission.settle(rid, self.pool.spare() - room)
@@ -2413,6 +2411,13 @@ class KVManager(AttentionResource):
             # the reload retains these, so an evictable one takes room as a copied page does
             needed += len(state.host_pages) - len(run) + sum(page in evictable for page in run)
         return needed
+
+    def returns_from_host(self, rid: str) -> int:
+        """The pages ``rid``'s copy on the host and a page more per stream take on the device."""
+        return sum(
+            self._one_more(state.groups, len(state.groups[0].page_indices), self._streams[rid][label].footprint)
+            for label, state in self._cpu_pool.offloaded[rid].items()
+        )
 
     def return_pages(self, rid: str, asked: int) -> int:
         """Pages a request asking for ``asked`` to return from the host may take beyond its reload."""
@@ -2996,8 +3001,10 @@ class KVManager(AttentionResource):
     def grew_since(self, mark: RoomMark | PassMark) -> bool:
         return self.admission.grew_since(mark)
 
-    def bind_arrivals(self, arrival: Callable[[str], tuple], is_oldest: Callable[[str], bool]) -> None:
-        self.admission.bind_arrivals(arrival, is_oldest)
+    def bind_queue(
+        self, arrival: Callable[[str], tuple], waits_here: Callable[[str], bool], is_oldest: Callable[[str], bool],
+    ) -> None:
+        self.admission.bind_queue(arrival, waits_here, is_oldest)
 
     def stop_growing(self, rid: str) -> None:
         self.admission.stop_growing(rid)

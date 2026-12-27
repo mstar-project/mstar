@@ -1411,8 +1411,7 @@ def _counts(kv) -> tuple:
             rid: (a.pages, a.remaining, a.grown_from, a.taken_back) for rid, a in kv.pool.allotments.items()
         },
         {rid: (a.asks_again, a.grown) for rid, a in kv.admission._admitted.items()},
-        # a request the moves set aside waits holding only on rank 0, which alone moves it
-        sorted(kv.admission._stalled & kv.admission.asks.keys()),
+        sorted(kv.admission._stalled),
         {rid: (e.pages, sorted(e.victims), e.granted) for rid, e in kv.admission._earmarks.items()},
         sorted(rid for rid, earmark in kv.admission._victims.items() if earmark is not None), sorted(kv._dropped),
         kv._arena.free_pages(),
@@ -2100,13 +2099,15 @@ def test_a_follower_replays_rank_0s_admit_of_the_request_it_moved_a_newer_one_fo
 
     assert _make_room(leader).to_host == ["v"]
     lead.offload_request(NODE, "v")
+    moved = lead.take_resident_delta()
+    assert moved.kinds == [MoveKind.WAIT, MoveKind.EARMARK, MoveKind.OFFLOAD, MoveKind.OFFLOAD]
+    assert follow.apply_resident_delta(moved, _rebuilds_none)
+    assert leader.admission._kept and not follower.admission._kept, "only rank 0 admits, so only it keeps room"
+
     assert _admits(leader, "o"), "v's move didn't make room for o"
     assert ("o" in leader.pool.guaranteed) is not rebuildable, "the host had room for o's prompt"
     delta = lead.take_resident_delta()
-    admit = [MoveKind.RESERVE] if rebuildable else [MoveKind.GUARANTEE, MoveKind.RESERVE]
-    assert delta.kinds == [MoveKind.WAIT, MoveKind.EARMARK, MoveKind.OFFLOAD, MoveKind.OFFLOAD, *admit], (
-        "rank 0 journaled o's admit ahead of v's move, which a follower replays before v's pages come free"
-    )
+    assert delta.kinds == ([MoveKind.RESERVE] if rebuildable else [MoveKind.GUARANTEE, MoveKind.RESERVE])
     assert follow.apply_resident_delta(delta, _rebuilds_none)
 
     assert _counts(follower) == _counts(leader), "o's allotment here isn't the one rank 0 admitted it with"

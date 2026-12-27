@@ -253,14 +253,13 @@ def test_a_follower_replays_the_guarantee_preempt_makes():
 
 
 def _state(kv) -> tuple:
-    """Every count a rank's next admit, preempt or replay reads, raw. A stalled request counts only while it asks
-    again: rank 0 alone sets aside a request its moves made room for."""
+    """Every count a rank's next admit, preempt or replay reads, raw, but for the room rank 0 alone keeps."""
     admission = kv.admission
     return (
         {rid: replace(allotment) for rid, allotment in kv.pool.allotments.items()},
-        {rid: replace(admitted) for rid, admitted in admission._admitted.items()},
-        kv.pool.unused, kv.pool.borrowable, kv.pool.room(), admission._kept, dict(admission.asks),
-        admission._stalled & admission.asks.keys(),
+        {rid: replace(admitted, kept=0) for rid, admitted in admission._admitted.items()},
+        kv.pool.unused, kv.pool.borrowable, kv.pool.room(), dict(admission.asks),
+        set(admission._stalled),
         set(kv.pool.guaranteed), set(admission._hosted), dict(kv._cpu_pool.reserved),
         {rid: (earmark.pages, set(earmark.victims), earmark.granted) for rid, earmark in admission._earmarks.items()},
         {rid for rid, earmark in admission._victims.items() if earmark is not None}, set(kv._dropped),
@@ -396,6 +395,7 @@ def test_a_follower_replays_a_wait_for_no_page_and_the_reservation_given_back(mo
         moves = list(zip(delta.kinds, delta.rids, delta.counts, strict=True))
         assert follow.apply_resident_delta(delta, _rebuilds_none)
         assert _state(follower) == _state(leader), f"the follower's counts left rank 0's on {moves}"
+        assert not follower.admission._kept, "only rank 0 admits, so only it keeps room"
         return moves
 
     rows = {"g": 1, "p": 1, "r": 1, "v": 3}
@@ -498,7 +498,8 @@ def test_a_returning_passer_and_a_newer_prompt_both_finish(pool, host_pages, dec
     returned = []
 
     def observe(n, rows, ready):
-        if "r2" in ready and kv.admission._admitted["r2"].was_passer:
+        # its first reservation passed g1, and covered its growth
+        if "r2" in ready and not kv.admission._admitted["r2"].passed:
             returned.append(n)
 
     _drive(kv, {}, _PASSER_ARRIVALS, batched, decode=decode, on_ready=observe)

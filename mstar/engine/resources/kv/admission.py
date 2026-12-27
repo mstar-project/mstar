@@ -87,15 +87,13 @@ class Admitted:
     ``asks_again`` is the least it asks for then (`KVAdmission.vacate`): the pages it asked for, or what its grant
     needed once it has waited for a shortage. An allotment for a request on the host covers its reload, and
     ``returning`` is set while the request returns from the host: the pages it may take beyond its reload. ``passed``
-    is set for a request admitted past a head that doesn't fit, and its allotment then covers its growth too. The rest
-    is for `unreserve` to undo the last reservation: ``kept`` is what `KVAdmission._kept` held for it, ``was_passer``
-    whether the request was in `KVAdmission._passers` before it, and ``grown`` the shortage it granted, 0 included, to
-    a request that waited holding its allotment, or None when it granted none."""
+    is set for a request admitted past a head that doesn't fit, whose allotment covers its growth too. The rest is for
+    `unreserve` to undo the last reservation: ``kept`` is what `KVAdmission._kept` held for it, and ``grown`` the
+    shortage it granted, 0 included, to a request that waited holding its allotment, or None when it granted none."""
     asks_again: int
     returning: int | None
     passed: bool
     kept: int
-    was_passer: bool
     grown: int | None = None
 
 
@@ -137,20 +135,20 @@ class KVAdmission:
         # `asks` holds the pages each waiting request asks for: what `ask` counted for one with no allotment yet,
         #   which its allotment is sized from, or the shortage one that holds its allotment waits on (`_wait`).
         # `_admitted` holds how each request that holds an allotment was admitted.
-        # `_footprints` holds each request's `footprint` as it was at intake.
-        # `_kept` holds the room kept for each waiting request, up to what it asks for: the pages its moves freed, and
-        #   those that requests which passed it freed. No newer request is admitted into it.
-        # `_passers` holds the requests admitted past the first one that a drop or a move to the host sent back to
-        #   ask again.
+        # `_prompts` and `_footprints` hold the pages of each request's prompt and its `footprint` as they were at
+        #   intake, since a rebuild lays the request out again.
+        # `_kept` holds the room kept for each waiting request, up to what it asks for: the pages moves freed for it,
+        #   and those that newer requests freed as they left. `room_for` says who leaves it alone.
         # `_ended` holds the requests whose reply ended, which take no more pages.
         self.asks: dict[str, int] = {}
         self._admitted: dict[str, Admitted] = {}
+        self._prompts: dict[str, int] = {}
         self._footprints: dict[str, int] = {}
         self._kept: dict[str, int] = {}
-        self._passers: set[str] = set()
         self._ended: set[str] = set()
         self._pool.takes_next = self._takes_next
         self._arrival: Callable[[str], tuple] = lambda _rid: ()
+        self._waits_here: Callable[[str], bool] = lambda _rid: False
         self._oldest: Callable[[str], bool] = lambda _rid: False
         # Preemption state.
         # `_earmarks`: request -> the earmark it holds until its victims have moved.
@@ -192,7 +190,9 @@ class KVAdmission:
         if rid in self.asks:
             return None
         overrides = self._overrides[rid]
-        prompt = overrides.pages(self._nodes, dict.fromkeys(overrides.loop_caps or (), 0), self._config)
+        prompt = self._prompts[rid] = overrides.pages(
+            self._nodes, dict.fromkeys(overrides.loop_caps or (), 0), self._config,
+        )
         if overrides.reserves_footprint(host_moves=self._cpu_pool is not None and self._pool.lending):
             self._pool.classify(rid, guaranteed=True)
         pages = self.footprint(rid) if rid in self._pool.guaranteed else prompt
@@ -233,8 +233,10 @@ class KVAdmission:
             return True
         return overrides.rebuilt_pages(self._nodes, self._caps(overrides), self._config) <= self._config.request_pages
 
-    def bind_arrivals(self, arrival: Callable[[str], tuple], is_oldest: Callable[[str], bool]) -> None:
-        self._arrival, self._oldest = arrival, is_oldest
+    def bind_queue(
+        self, arrival: Callable[[str], tuple], waits_here: Callable[[str], bool], is_oldest: Callable[[str], bool],
+    ) -> None:
+        self._arrival, self._waits_here, self._oldest = arrival, waits_here, is_oldest
 
     def reserve(
         self, rid: str, node_name: str, graph_walk: str, published: "PublishedKVInfo | None",
@@ -294,7 +296,6 @@ class KVAdmission:
     def _admit(self, rid: str, pages: int, *, passing: bool = False) -> bool:
         """Allot ``rid`` the pages it asks for if they fit. ``passing`` is True from `reserve_past`.
         Rank 0 journals the reservation and any flip to guaranteed. Caller holds the lock."""
-        passed = passing or rid in self._passers
         room = self.room_for(rid, passing=passing)
         if pages > room:
             return False
@@ -308,7 +309,7 @@ class KVAdmission:
             room = self.room_for(rid, passing=passing)
             if pages > room:
                 return False
-        self._reserve(rid, pages, passed)
+        self._reserve(rid, pages, passing)
         self._tell(MoveKind.RESERVE, rid, pages)
         return True
 
@@ -317,19 +318,17 @@ class KVAdmission:
         earmark ``rid`` holds add nothing. A request on the host is allotted its reload as well, which then leaves
         `KVManager.return_pages` on top of what it holds."""
         kept = self._kept.pop(rid, 0)
-        was_passer = rid in self._passers
         if rid in self._pool.allotments:
             del self.asks[rid]
             self._stalled.discard(rid)
             admitted = self._admitted[rid]
-            admitted.kept, admitted.was_passer, admitted.grown = kept, was_passer, pages
+            admitted.kept, admitted.grown = kept, pages
             self._pool.grow(rid, pages, undoable=True)
         else:
             asked = self.asks.pop(rid)
             returning = self._kv.return_pages(rid, asked) if self._kv.on_host(rid) else None
-            self._admitted[rid] = Admitted(asked, returning, passed, kept, was_passer)
+            self._admitted[rid] = Admitted(asked, returning, passed, kept)
             self._pool.open(rid, pages)
-        self._passers.discard(rid)
         earmark = self._earmarks.get(rid)
         if earmark is not None:
             earmark.granted = earmark.pages
@@ -339,12 +338,10 @@ class KVAdmission:
         with self._lock:
             admitted = self._admitted[rid]
             kept, made = admitted.kept, admitted.grown is None
-            if admitted.was_passer:
-                self._passers.add(rid)
             if admitted.grown is not None:
                 # it waits holding its allotment again, for the same shortage
                 self.asks[rid] = admitted.grown
-                admitted.kept, admitted.was_passer, admitted.grown = 0, False, None
+                admitted.kept, admitted.grown = 0, None
                 self._stalled.add(rid)
                 self._pool.undo_growth(rid)
             else:
@@ -459,11 +456,15 @@ class KVAdmission:
         """The room ``rid`` may take past what its allotment holds back from borrowers. A guaranteed request that holds
         an allotment takes back what it lends, and past it only the room. Any other request takes the room of its
         class, with what moves could free only when ``reclaim``. A request that waits leaves out what is kept for
-        older ones, and one that is ``passing`` all that is kept."""
+        older ones, and one that is ``passing`` all that is kept. One that comes back may hold what an older request
+        waits for in another resource, so it leaves out only what is kept for those that wait here."""
         kept = 0
         if self._kept and rid in self.asks:
             arrival = self._arrival(rid)
-            kept = sum(pages for other, pages in self._kept.items() if passing or self._arrival(other) < arrival)
+            kept = sum(
+                pages for other, pages in self._kept.items()
+                if passing or (self._waits_here(other) and self._arrival(other) < arrival)
+            )
         allotment = self._pool.allotments.get(rid)
         if rid not in self._pool.guaranteed or allotment is None:
             guaranteed = rid in self._pool.guaranteed
@@ -506,7 +507,7 @@ class KVAdmission:
         that grow its labels writes, up to its footprint, and none once its reply ended."""
         admitted = self._admitted[rid]
         # Until its first write, `_grows` also counts the cache hits of a request that reserved its whole reply.
-        reserved = admitted.asks_again >= self.footprint(rid) or (admitted.passed and not admitted.was_passer)
+        reserved = admitted.asks_again >= self.footprint(rid) or admitted.passed
         if rid in self._ended or (reserved and self.unwritten(rid)):
             return 0
         iteration = sum(
@@ -590,6 +591,12 @@ class KVAdmission:
         admitted = self._admitted[rid]
         self._pool.cover(rid, admitted.returning)
         admitted.returning = None
+
+    def land_rebuild(self, rid: str) -> None:
+        """Forget what ``rid`` returned from its drop with. A window's rebuild takes more pages than the request holds
+        after it, which a later move to the host would ask for again."""
+        if (admitted := self._admitted.get(rid)) is not None:
+            admitted.asks_again = self.footprint(rid) if rid in self._pool.guaranteed else self._prompts[rid]
 
     def earmarked(self) -> int:
         return sum(earmark.pages for earmark in self._earmarks.values())
@@ -801,7 +808,8 @@ class KVAdmission:
         self._earmarks[earmark.rid] = earmark
         for victim in victims:
             if self.unwritten(victim):
-                self.vacate(victim, self._pool.spare())
+                returns = self._kv.returns_from_host(victim) if self._kv.on_host(victim) else 0
+                self.vacate(victim, self._pool.spare(), returns)
 
     def _host(self, rid: str, victims: list[str]) -> None:
         self._hosted.update(victims)
@@ -852,13 +860,12 @@ class KVAdmission:
     def unwritten(self, rid: str) -> bool:
         return not any(stream.pages() for stream in self._streams[rid].values())
 
-    def settle(self, rid: str, freed: int, admitted: Admitted | None = None) -> None:
+    def settle(self, rid: str, freed: int) -> None:
         """Take ``rid`` off the earmark it is a victim of, now that its move or removal made ``freed`` room. The
         request that ran short grows its allotment by that room, up to what its shortage still lacks, and for one that
         waits the room is kept until the queue admits it.
 
-        When ``rid`` passed the first request in the queue, what the earmark doesn't take is kept for the oldest
-        request that waits ahead of ``rid``. ``admitted`` is ``rid``'s record if it was taken away already."""
+        What the earmark doesn't take is kept for the oldest waiting request, if that arrived before ``rid``."""
         self._hosted.discard(rid)
         earmark = self._victims.pop(rid, None)
         if earmark is not None:
@@ -873,13 +880,10 @@ class KVAdmission:
                     earmark.granted += granted
                     self._pool.grow(earmark.rid, granted)
                 freed -= granted
-        admitted = admitted or self._admitted.get(rid)
-        if freed > 0 and self.decides and admitted is not None and admitted.passed:
-            arrival = self._arrival(rid)
-            ahead = [other for other in self.asks if self._arrival(other) < arrival]
-            if ahead:
-                head = min(ahead, key=self._arrival)
-                self._keep(head, freed, self.asks[head])
+        if freed > 0 and self.decides and self.asks:
+            oldest = min(self.asks, key=self._arrival)
+            if self._arrival(oldest) < self._arrival(rid):
+                self._keep(oldest, freed, self.asks[oldest])
 
     def _keep(self, rid: str, pages: int, needs: int) -> int:
         """Keep up to ``pages`` more of the room for ``rid``, which waits for ``needs`` in all, and return how many.
@@ -899,10 +903,8 @@ class KVAdmission:
         admitted = self._unreserve(rid)
         if admitted is not None:
             self.asks[rid] = max(self.asks[rid], returns)
-            if admitted.passed:
-                self._passers.add(rid)
         self._ran_short.pop(rid, None)
-        self.settle(rid, self._pool.spare() - room, admitted)
+        self.settle(rid, self._pool.spare() - room)
         self._forget_earmark(rid)
 
     @contextmanager
@@ -916,12 +918,12 @@ class KVAdmission:
         self._stalled.discard(rid)
         # before the caller's part, since the handle is used again even if that raises
         self._pool.classify(rid, guaranteed=False)
+        self._prompts.pop(rid, None)
         self._footprints.pop(rid, None)
         yield
-        self.settle(rid, self._pool.spare() - room, admitted)
+        self.settle(rid, self._pool.spare() - room)
         self._forget_earmark(rid)
         self._ran_short.pop(rid, None)
-        self._passers.discard(rid)
         self._ended.discard(rid)
 
     def replay(self, kind: MoveKind, rid: str, count: int, victims: list[str]) -> None:
@@ -936,7 +938,6 @@ class KVAdmission:
                         f"KV {self._name}: rank 0 earmarked {count} pages for {rid} on victims {victims}, but here "
                         f"{stale} aren't live or hold nothing"
                     )
-            if kind == MoveKind.EARMARK:
                 self._mark_victims(Earmark(rid, count, set()), victims)
             elif kind == MoveKind.RESERVE:
                 # a request that holds an allotment asks only for the shortage its WAIT set
@@ -993,9 +994,8 @@ class KVAdmission:
         for rid in self._victims:
             assert rid not in self._pool.guaranteed, f"{rid} is guaranteed and was chosen as a victim"
         stalled = {rid for rid in self.asks if rid in self._pool.allotments}
-        assert stalled <= self._stalled <= self._pool.allotments.keys(), (
-            f"`_stalled` lists {sorted(self._stalled)}, but {sorted(stalled)} wait holding "
-            f"and {sorted(self._pool.allotments)} hold an allotment"
+        assert stalled == self._stalled, (
+            f"`_stalled` lists {sorted(self._stalled)}, but {sorted(stalled)} wait holding an allotment"
         )
         assert self._kept.keys() <= self.asks.keys() and all(self._kept.values()), (
             f"pages are kept as {self._kept}, and only {sorted(self.asks)} wait"

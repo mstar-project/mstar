@@ -421,9 +421,10 @@ class StepRunner:
 
     def remove_request(self, rid: str) -> None:
         self._prefix_counted.pop(rid, None)
-        self._admission.remove_request(rid)
         for key in self._order:
             self._resources[key].remove_request(rid)
+        # after the resources, which may ask when ``rid`` arrived as they give back what it held
+        self._admission.remove_request(rid)
         for rids in self._unpublished.values():
             rids.discard(rid)
 

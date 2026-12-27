@@ -893,7 +893,7 @@ def test_registry_cli_config_and_benchmark_entries_agree(key, repo, yaml_name):
     serving = yaml.safe_load((REPO / "configs" / yaml_name).read_text())
     assert serving["model"] == key
     assert serving["node_groups"][0]["node_names"] == [ENCODER_NODE, DECODER_NODE]
-    assert set(serving["resources"]) <= {KV_CACHE, CROSS_KV_CACHE}
+    assert set(serving.get("resources", ())) <= {KV_CACHE, CROSS_KV_CACHE}
     bench = ModelType(key).inst()
     assert bench.get_hf_url() == repo and bench.get_supported_modalities() == {RequestType.A2T}
     assert "transcribe(" in _next_steps(key, "0.0.0.0", 8000)

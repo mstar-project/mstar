@@ -75,7 +75,7 @@ class Admission:
         self._waiting: dict[str, _Waiting] = {}
         self._queues: dict[str, list[str]] = {key: [] for key in ask_order}
         self._askers: dict[str, list[str]] = {key: [] for key in ask_order}
-        self._returns: dict[str, None] = {}
+        self._returns: set[str] = set()
         self._untried = False
         self._admitted: dict[str, dict[str, str]] = {}
         self._started: dict[str, set[str]] = {}
@@ -83,10 +83,16 @@ class Admission:
         self._refused: dict[Held, set[str]] = {}
 
         # a request the conductor gave no number, and that hasn't asked yet, comes after every other
-        arrivals, askers = self._arrival, self._askers
+        arrivals, askers, waiting = self._arrival, self._askers, self._waiting
+
+        def refused(rid: str, key: str) -> bool:
+            held = waiting[rid].held if rid in waiting else None
+            return held is not None and held.key == key and not held.passing
+
         for key in ask_order:
-            resources[key].bind_arrivals(
-                lambda rid: arrivals.get(rid, (True, float("inf"))), lambda rid, key=key: askers[key][:1] == [rid],
+            resources[key].bind_queue(
+                lambda rid: arrivals.get(rid, (True, float("inf"))), lambda rid, key=key: refused(rid, key),
+                lambda rid, key=key: askers[key][:1] == [rid],
             )
 
     def set_arrival(self, rid: str, arrival: int) -> None:
@@ -157,13 +163,13 @@ class Admission:
         walk = self._admitted.get(rid, {}).pop(node_name, None)
         # a return moved again asks for something else, so `admit_waiting` tries it again
         if rid in self._returns or (walk is not None and rid not in self._waiting):
-            self._returns[rid] = None
+            self._returns.add(rid)
             if (entry := self._waiting.get(rid)) is not None:
                 entry.held = None
         if walk is not None:
             self.admit(rid, node_name, walk, None, keys)
         if rid not in self._waiting:
-            self._returns.pop(rid, None)
+            self._returns.discard(rid)
 
     def refusals(self) -> list[Refusal]:
         """The waiting requests that have been tried and didn't fit, oldest first, but for those that a return holds
@@ -181,8 +187,8 @@ class Admission:
     ) -> list[tuple[str, str]]:
         """Admit each return that now fits, oldest first, then each waiting request that is now first
         in every queue it is in, held back by no return, and fits, then each that passes a first request that can't
-        start, or waits where a resource holds what it asked for, in arrival order, and return the (node, rid) pairs
-        that may start. ``published_of(rid, node)`` gives what the request published for that node's resources.
+        start, in arrival order, and return the (node, rid) pairs that may start.
+        ``published_of(rid, node)`` gives what the request published for that node's resources.
 
         Nothing is tried until a resource whose first waiting request didn't fit has grown, a mark that
         requests passing were refused against has grown, or a queue has a new first request, and a return
@@ -200,12 +206,13 @@ class Admission:
         unblocked = [held for held in self._refused if self._grew(held)]
         if not grown and not returns and not unblocked and not self._untried:
             return started
-        for rid in (*grown, *(rid for held in unblocked for rid in self._refused.pop(held))):
-            self._waiting[rid].held = None
         for rid in sorted(returns, key=self._arrival.__getitem__):
             nodes = self._reserve(rid, lambda node, rid=rid: published_of(rid, node))
             if nodes:
                 started.extend((node, rid) for node in nodes)
+        # after the returns, which leave the room a resource keeps for an older request it refused
+        for rid in (*grown, *(rid for held in unblocked for rid in self._refused.pop(held, ()))):
+            self._waiting[rid].held = None
         admitted = True
         while admitted:
             admitted = False
@@ -214,8 +221,8 @@ class Admission:
                     continue
                 rid = queue[0]
                 entry = self._waiting[rid]
-                held = self._held_back(rid)
-                if entry.held is not None or any(self._queues[key][0] != rid or key in held for key in entry.asked):
+                back = self._held_back(rid)
+                if entry.held is not None or any(self._queues[key][0] != rid or key in back for key in entry.asked):
                     continue
                 nodes = self._reserve(rid, lambda node, rid=rid: published_of(rid, node))
                 if nodes:
@@ -360,7 +367,7 @@ class Admission:
         requests ``rid`` held back."""
         entry = self._waiting.pop(rid)
         if rid in self._returns:
-            del self._returns[rid]
+            self._returns.remove(rid)
             if any(self._askers[key][:1] == [rid] for key in entry.asked):
                 self._untried = True
             return
