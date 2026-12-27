@@ -401,7 +401,7 @@ class CosyVoice3Model(Model):
         return arrays
 
     def kernel_settings(self) -> dict[str, dict[str, Any]]:
-        settings: dict[str, dict[str, Any]] = {LM_ATTN: {"decode_fmha": True}}
+        settings: dict[str, dict[str, Any]] = {}
         if self.config.flow_cache_frames:
             settings[FLOW_KV] = {
                 "max_num_pages": self._flow_kv_pages(DEFAULT_FLOW_REQUESTS), "page_size": FLOW_KV_PAGE_FRAMES,

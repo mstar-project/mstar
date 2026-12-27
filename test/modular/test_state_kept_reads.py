@@ -226,20 +226,12 @@ def test_a_kept_cross_read_with_no_layout_yet_is_refused_by_name(arrays, cause):
         build_specs(arrays)
 
 
-def test_a_kept_cross_read_takes_only_decode_tensor_cores():
+def test_a_kept_cross_read_takes_no_setting_and_its_array_takes_a_pool_size():
     arrays = [_self_array(), _context_array()]
-    with pytest.raises(ValueError, match=r"kernel_settings\['cross'\] sets \['decode_fmha'\]; it may set only "
-                                         r"\['decode_tensor_cores'\]"):
-        build_specs(arrays, kernel_settings={"cross": {"decode_fmha": True}})
-    built = build_specs(arrays, kernel_settings={"cross": {"decode_tensor_cores": False}})
-    assert next(spec for spec in built if spec.resource_key == "cross").config.decode_tensor_cores is False
+    with pytest.raises(ValueError, match=r"kernel_settings\['cross'\] names no read or update"):
+        build_specs(arrays, kernel_settings={"cross": {"splits": ()}})
     built = build_specs(arrays, kernel_settings={"context": {"max_num_pages": 9}})
     assert next(spec for spec in built if spec.resource_key == "context").config.max_num_pages == 9
-
-
-def test_a_kept_cross_reads_setting_takes_the_same_checks_as_under_resources():
-    with pytest.raises(ValueError, match=r"kernel_settings\['cross'\]: decode_tensor_cores must be true or false"):
-        build_specs([_self_array(), _context_array()], kernel_settings={"cross": {"decode_tensor_cores": "false"}})
 
 
 def test_a_max_len_0_read_over_a_kept_array_plans_todays_cross_step():

@@ -133,9 +133,7 @@ def _asr_reference(model) -> list:
                 max_num_pages=model.KV_PAGES,
             ),
         ),
-        AttentionSpec(
-            resource_key="attn", nodes={"LLM"}, config=AttentionConfig(kv_cache="kv_cache", decode_tensor_cores=False),
-        ),
+        AttentionSpec(resource_key="attn", nodes={"LLM"}, config=AttentionConfig(kv_cache="kv_cache")),
         PositionSpec(
             resource_key="rope", nodes={"LLM"}, config=PositionConfig(kv_cache="kv_cache", rope_theta=text.rope_theta),
         ),
@@ -247,7 +245,7 @@ def _tts_reference(model) -> list:
         ),
         AttentionSpec(
             resource_key="talker_attn", nodes={"Talker"},
-            config=AttentionConfig(kv_cache="talker_kv", decode_tensor_cores=False),
+            config=AttentionConfig(kv_cache="talker_kv"),
         ),
         PositionSpec(
             resource_key="talker_pos", nodes={"Talker"},
