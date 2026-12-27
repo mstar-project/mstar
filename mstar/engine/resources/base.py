@@ -257,7 +257,6 @@ class MoveKind(IntEnum):
     OFFLOAD = 0
     RELOAD = 1
     RESERVE = 2
-    UNRESERVE = 3
     EARMARK = 4
     DROP = 5
     LAND = 6
@@ -274,6 +273,9 @@ class MoveKind(IntEnum):
 
 
 class Resource(ResidentHooks, ABC):
+    # Records a move for the other ranks to `replay`. Set by the engine on rank 0 of a TP node, and None elsewhere.
+    journal: Callable[..., None] | None = None
+
     @classmethod
     @abstractmethod
     def build(
@@ -541,7 +543,8 @@ class Resource(ResidentHooks, ABC):
 
     # Admission. A resource with limited capacity answers for it, and the runner decides who
     # gets it and when: one order across resources, a request takes all it asks or none, and
-    # nothing is retrieved for it before then.
+    # nothing is retrieved for it before then. On a TP node only rank 0 asks, and the other
+    # ranks take what it did.
 
     def ask(self, rid: str, node_name: str, graph_walk: str) -> AdmitOutcome | None:
         """`ASKS` while ``rid`` waits for this resource's capacity to start on ``node_name``, None
@@ -581,6 +584,22 @@ class Resource(ResidentHooks, ABC):
         """``rid``'s reply ended before its loop's cap, so it takes no more here. It keeps what it holds until
         `remove_request`, which another partition's work can put off."""
         return
+
+    def reserved(self, rid: str) -> int:
+        """How much `reserve` just took for ``rid``, for `replay` to take on the other ranks. 0 where they can count
+        it themselves."""
+        return 0
+
+    def replay(self, kind: MoveKind, rid: str | None, count: int, victims: list[str], label: str = "") -> None:
+        """Make rank 0's ``kind`` move on this rank, or raise if the move doesn't fit it."""
+        if kind != MoveKind.RESERVE:
+            raise NotImplementedError(f"{type(self).__name__} makes no {kind.name}")
+        self.take_reserved(rid)
+
+    def take_reserved(self, rid: str) -> None:
+        """Take for ``rid`` what `reserve` took on rank 0. The room isn't checked, since a step still running on this
+        rank may hold what rank 0 already got back. A resource that asks above one rank overrides this or `replay`."""
+        raise NotImplementedError(f"{type(self).__name__} can't repeat what rank 0 reserved")
 
     def grew_since(self, mark: object) -> bool:
         """Whether a request that didn't fit against ``mark`` may fit now."""

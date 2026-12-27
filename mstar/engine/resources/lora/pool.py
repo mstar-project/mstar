@@ -26,8 +26,8 @@ admit picks follows from the slot table alone, and the reservations never promis
 slots than exist, so every reserved row finds one at its admit. A row whose adapter
 failed to read and is in no slot is the exception: it is let through at once, and its
 admit fails it before handing out any slot, so it takes none that a counted row needs.
-Only the rank that chooses batches decides (a lockstep instance's leader), so no other
-rank keeps reservations; the admit refusal stays as a backstop.
+Only the rank that chooses batches (a lockstep instance's leader) keeps reservations, and
+the admit refusal stays as a backstop.
 
 A spec over several nodes (an LLM and its vision encoder) builds a pool per node
 (``LoraSpec.for_node``), and each admits only its own node's rows. A request holds a slot in each until it
@@ -356,7 +356,7 @@ class LoraAdapterPool(Resource):
 
     @classmethod
     def build(cls, spec: LoraSpec, info: EngineResourceInfo) -> "LoraAdapterPool":
-        rank, world_size, agree, decides = 0, 1, None, True
+        rank, world_size, agree = 0, 1, None
         joint = info.joint_comm_group
         if joint is not None:
             # its rows are laid out per request over the whole batch, which each CFG rank runs only
@@ -373,12 +373,10 @@ class LoraAdapterPool(Resource):
             rank, world_size = joint.tp_group.rank, joint.tp_group.world_size
             if joint.world_size > 1:
                 agree = joint.agree  # MIN
-                # the instance's leader picks every batch; the others run what it picked
-                decides = joint.rank == 0
         return cls(
             spec, info.device, rank=rank, world_size=world_size,
             dtype=info.resolve_dtype(spec.dtype, spec.resource_key),
-            agree=agree, decides=decides,
+            agree=agree,
         )
 
     def __init__(
@@ -390,13 +388,10 @@ class LoraAdapterPool(Resource):
         backend: LoraBackend | None = None,
         dtype: torch.dtype | None = None,
         agree: Callable[[list[int]], list[int]] | None = None,
-        decides: bool = True,
     ):
         """``dtype`` is the slot weights' dtype, as ``build`` resolves it: the spec's,
         else the nodes' compute dtype. ``agree`` takes the lowest of each value across the pool's lockstep
-        instance (a collective); None on a single rank. ``decides`` says whether this rank
-        chooses batches, and so admits requests (``ask``): False on a lockstep instance's
-        followers."""
+        instance (a collective); None on a single rank."""
         self.spec = spec
         self.resource_key = spec.resource_key
         self._device = torch.device(device)
@@ -408,7 +403,6 @@ class LoraAdapterPool(Resource):
             )
         self.backend = backend if backend is not None else make_backend(spec.backend, self._device)
         self._agree = agree
-        self._decides = decides
         self.targets = {name: t.shard(world_size) for name, t in spec.targets.items()}
         num_slots, max_rank = spec.num_slots, spec.max_rank
         # the row groupings the targets read; per token always, first
@@ -701,12 +695,12 @@ class LoraAdapterPool(Resource):
 
     def ask(self, rid, node_name, graph_walk) -> AdmitOutcome | None:
         """`ASKS` for a row that will need a slot, or the outcome that fails a row whose
-        adapter failed to read. None on a rank that doesn't decide, and for a base row, a
-        row that holds its slot or a reservation (asked again by another node the pool
-        serves), and an adapter with nothing for this pool."""
+        adapter failed to read. None for a base row, a row that holds its slot or a
+        reservation (asked again by another node the pool serves), and an adapter with
+        nothing for this pool."""
         del node_name, graph_walk
         # the steady state: a set check
-        if not self._decides or rid not in self._awaiting or rid in self._reserved:
+        if rid not in self._awaiting or rid in self._reserved:
             return None
         with self._lock:
             name = self._adapter_of.get(rid)
@@ -742,6 +736,9 @@ class LoraAdapterPool(Resource):
     def unreserve(self, rid) -> None:
         with self._lock:
             self._unreserve(rid)
+
+    def take_reserved(self, rid) -> None:
+        """Does nothing. Only rank 0 reserves, and a reservation only counts against later ones."""
 
     def grew_since(self, mark: int) -> bool:
         return self._changes != mark

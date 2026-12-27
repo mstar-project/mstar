@@ -256,7 +256,7 @@ def _state(kv) -> tuple:
     """Every count a rank's next admit, preempt or replay reads, raw, but for the room rank 0 alone keeps."""
     admission = kv.admission
     return (
-        {rid: replace(allotment) for rid, allotment in kv.pool.allotments.items()},
+        {rid: replace(allotment, grown_from=0) for rid, allotment in kv.pool.allotments.items()},
         {rid: replace(admitted, kept=0) for rid, admitted in admission._admitted.items()},
         kv.pool.unused, kv.pool.borrowable, kv.pool.room(), dict(admission.asks),
         set(admission._stalled),
@@ -365,7 +365,7 @@ def test_a_reservation_given_back_after_a_wait_for_no_page_keeps_the_allotment()
 
 @pytest.mark.parametrize("drop", [False, True], ids=["alone", "a drop between"])
 @pytest.mark.parametrize("to_host", [False, True], ids=["queued", "moved to the host"])
-def test_a_follower_replays_a_wait_for_no_page_and_the_reservation_given_back(monkeypatch, to_host, drop):
+def test_a_follower_replays_a_wait_for_no_page_and_no_reservation_given_back(monkeypatch, to_host, drop):
     """Rank 0's preempt has p, whose grant ran short turning guaranteed while borrowers hold the room that takes, claim
     the room the grant counted and wait for 0 pages, or move itself to the host when the host takes it whole. Another
     resource refuses p's next reservation: one of no page for p waiting holding its allotment, which p keeps, or p's
@@ -437,10 +437,9 @@ def test_a_follower_replays_a_wait_for_no_page_and_the_reservation_given_back(mo
 
     held = None if to_host else replace(leader.pool.allotments["p"])
     assert not ready("p")
-    moves = replay()
+    assert not any(kind == MoveKind.RESERVE for kind, *_ in replay()), "a reservation rank 0 gave back went out"
     if not to_host:
         allotment = leader.pool.allotments.get("p")
-        assert moves[:2] == [(MoveKind.RESERVE, "p", 0), (MoveKind.UNRESERVE, "p", 0)]
         assert allotment is not None, "giving back a reservation of no page gave back p's allotment"
         assert (allotment.pages, allotment.remaining, leader.admission.asks["p"]) == (held.pages, held.remaining, 0)
 

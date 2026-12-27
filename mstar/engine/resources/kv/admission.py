@@ -310,7 +310,6 @@ class KVAdmission:
             if pages > room:
                 return False
         self._reserve(rid, pages, passing)
-        self._tell(MoveKind.RESERVE, rid, pages)
         return True
 
     def _reserve(self, rid: str, pages: int, passed: bool = False) -> None:
@@ -333,11 +332,16 @@ class KVAdmission:
         if earmark is not None:
             earmark.granted = earmark.pages
 
+    def reserved(self, rid: str) -> int:
+        """The pages ``rid``'s last reservation took: its allotment, or what it grew by."""
+        grown = self._admitted[rid].grown
+        return self._pool.allotments[rid].pages if grown is None else grown
+
     def unreserve(self, rid: str) -> None:
         """`Resource.unreserve`"""
         with self._lock:
             admitted = self._admitted[rid]
-            kept, made = admitted.kept, admitted.grown is None
+            kept = admitted.kept
             if admitted.grown is not None:
                 # it waits holding its allotment again, for the same shortage
                 self.asks[rid] = admitted.grown
@@ -350,8 +354,6 @@ class KVAdmission:
                 self._kept[rid] = kept
             if self._check is not None:
                 self._check()
-            # 1 when the last reservation made the allotment, which `Engine._journal` then cancels
-            self._tell(MoveKind.UNRESERVE, rid, int(made))
 
     def _unreserve(self, rid: str) -> Admitted | None:
         """Take ``rid``'s allotment away, so that it asks again, and return how it was admitted."""
@@ -955,12 +957,6 @@ class KVAdmission:
                 if stale:
                     raise RuntimeError(f"KV {self._name}: rank 0 moves {victims} to the host, and {stale} left here")
                 self._host(rid, victims)
-            elif kind == MoveKind.UNRESERVE:
-                if rid not in self._pool.allotments:
-                    raise RuntimeError(
-                        f"KV {self._name}: rank 0 gave back {rid}'s allotment, which this rank doesn't hold"
-                    )
-                self.unreserve(rid)
             elif kind == MoveKind.GUARANTEE:
                 # Rank 0 journals it only for a request it doesn't guarantee yet: one that asks with no allotment
                 # (`_admit`), or one that holds its allotment (`preempt`).

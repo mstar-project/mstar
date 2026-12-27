@@ -72,7 +72,7 @@ def _verdict(outcome):
 class _Rank:
     def __init__(self, paths, rank: int, agree, seed: int):
         self.pool = LoraAdapterPool(make_spec(paths, max_slots=2, cpu_capacity=1), "cpu", rank=rank,
-                                    world_size=2, agree=agree, decides=rank == 0)
+                                    world_size=2, agree=agree)
         self.rng = random.Random(seed * 2 + rank)
         self.log: list = []  # (seq, rows, verdict, slot table) per admit
         self.pending: list = []
@@ -232,8 +232,7 @@ def test_the_host_tier_follows_the_ingests_not_when_reads_land(tmp_path):
     Ingested and removed in the same order, each rank holds the same adapters whenever its
     reads land, so the leader does not reserve on a copy a follower dropped."""
     paths = _write_adapters(tmp_path, ("a1", "a2", "a3"))
-    fast, slow = (LoraAdapterPool(make_spec(paths, cpu_capacity=1), "cpu", rank=r, world_size=2,
-                                  decides=r == 0) for r in (0, 1))
+    fast, slow = (LoraAdapterPool(make_spec(paths, cpu_capacity=1), "cpu", rank=r, world_size=2) for r in (0, 1))
     gate, read = threading.Event(), slow.store.read
     slow.store.read = lambda name, path, digest: gate.wait(10) and read(name, path, digest)
     for pool in (fast, slow):
@@ -256,7 +255,7 @@ def test_no_rank_waits_on_a_retry_once_a_load_has_failed(tmp_path):
     barrier = _Barrier(2, timeout=5.0)
     leader, follower = ranks = [
         LoraAdapterPool(make_spec(paths, cpu_capacity=1), "cpu", rank=r, world_size=2,
-                        agree=barrier.for_rank(r), decides=r == 0)
+                        agree=barrier.for_rank(r))
         for r in (0, 1)
     ]
     first, retry = threading.Event(), threading.Event()
@@ -358,7 +357,7 @@ def test_a_teardown_inside_a_two_miss_admit_does_not_split_the_ranks(tmp_path, p
 
     leader, follower = ranks = [
         pool_cls(make_spec(paths, max_slots=2, cpu_capacity=1), "cpu", rank=r, world_size=2,
-                 agree=agree, decides=r == 0)
+                 agree=agree)
         for r, agree in ((0, leader_agree), (1, barrier.for_rank(1)))
     ]
 

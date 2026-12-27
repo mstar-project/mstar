@@ -75,7 +75,9 @@ class StepRunner:
         node_resources: Mapping[str, Collection[str]] | None = None,
         enable_nvtx: bool = False,
         declared_by: Mapping[str, Collection[str]] | None = None,
+        follows: Collection[str] = (),
     ):
+        """``follows`` are the nodes whose steps rank 0 of a TP instance decides for this rank."""
         # Per-resource NVTX. `engine.plan.promoted` only reports that the sweep
         # was slow; these say WHICH resource ate it. Gated because range_push
         # is a real CUDA call even with no profiler attached.
@@ -113,6 +115,9 @@ class StepRunner:
         self._node_retrieve_order = self._per_node(node_resources, self._retrieve_order)
         self._ask_order = [key for key in self._order if type(self._resources[key]).ask is not Resource.ask]
         self._node_ask_order = self._per_node(node_resources, self._ask_order)
+        if follows:
+            # rank 0 asks for every rank
+            self._node_ask_order = {**(self._node_ask_order or {}), **dict.fromkeys(follows, ())}
         self._admission = Admission(self._resources, self._ask_order)
         self._node_publish_order = self._per_node(node_resources, self._publish_order)
         self._trail_order = [

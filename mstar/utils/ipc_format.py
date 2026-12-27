@@ -192,11 +192,10 @@ class StopLoops(MessageBody):
 class Move(NamedTuple):
     rid: str
     kind: MoveKind
-    # A move applies to the KV resource keyed `pool`, or, when `pool` is empty, to the whole of node `node`.
-    # `count` is the number of pages of a RESERVE, an EARMARK or an ALLOT (below zero for pages given up), the pages a
-    # GUARANTEE or a WAIT asks for, 1 for an UNRESERVE whose RESERVE made the allotment rather than grew it, the tokens
-    # a DROP's rebuild writes, the pages of the stream `label` a FETCH ends at, the pages of a TAKE, and the copies of a
-    # FILE or an ARRIVE. Those last three name no request.
+    # A move applies to the resource keyed `pool`, or, when `pool` is empty, to the whole of node `node`.
+    # `count` is the number of pages of an EARMARK, an ALLOT (below zero for pages given up) or a KV cache's RESERVE,
+    # the pages a GUARANTEE or a WAIT asks for, the tokens a DROP's rebuild writes, the pages of the stream `label` a
+    # FETCH ends at, the pages of a TAKE, and the copies of a FILE or an ARRIVE. Those last three name no request.
     pool: str = ""
     count: int = 0
     victims: tuple[str, ...] = ()
@@ -250,14 +249,6 @@ class OffloadDelta:
         self.victims.insert(at, list(victims))
         self.nodes.insert(at, node)
         self.labels.insert(at, label)
-
-    def cancel(self, rid: str, kind: MoveKind, pool: str) -> bool:
-        """Drop the last move if it is ``kind`` on ``rid`` in ``pool``, and return whether a move was dropped."""
-        if not (self.rids and (self.rids[-1], self.kinds[-1], self.pools[-1]) == (rid, kind, pool)):
-            return False
-        for column in self._columns():
-            column.pop()
-        return True
 
     def __len__(self):
         return len(self.rids)

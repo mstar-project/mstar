@@ -230,11 +230,8 @@ class RecurrentStatePool(Resource):
         self._admit_taken: dict[tuple[str, str], tuple[int, bool]] = {}
         # the part of it the pre-plan pass took: all `clear_preplan` gives back
         self._preplan_taken: set[tuple[str, str]] = set()
-        # Admission, as `KVManager` decides it: only at one rank, since a
-        # reservation held on rank 0 alone would make the ranks refuse different
-        # allocations. `_reserved` holds, per admitted request, the slots kept
+        # Admission. `_reserved` holds, per admitted request, the slots kept
         # for labels it hasn't taken yet, and `_kept` their sum.
-        self._decides = world_size == 1
         self._reserved: dict[str, int] = {}
         self._kept = 0
         # Bumped by every change to which slot a (rid, label) holds or to its
@@ -540,8 +537,6 @@ class RecurrentStatePool(Resource):
     # Admission: a slot for each declared label, for a request that holds none
 
     def ask(self, rid: str, node_name: str, graph_walk: str) -> AdmitOutcome | None:
-        if not self._decides:
-            return None
         with self._lock:
             if self._slots.get(rid) or rid in self._reserved:
                 return None
@@ -560,9 +555,14 @@ class RecurrentStatePool(Resource):
             need, room = len(self.config.labels), self.num_free_slots - self._kept
             if need * requests > room:
                 return room
+            self.take_reserved(rid)
+            return None
+
+    def take_reserved(self, rid: str) -> None:
+        need = len(self.config.labels)
+        with self._lock:
             self._reserved[rid] = need
             self._kept += need
-            return None
 
     def unreserve(self, rid: str) -> None:
         with self._lock:

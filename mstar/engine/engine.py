@@ -942,14 +942,15 @@ class Engine:
             # absent node would fall back to the full sweep
             node_resources={n: node_to_resources.get(n, []) for n in node_names},
             enable_nvtx=self._enable_nvtx,
-            declared_by=declared_by,
+            declared_by=declared_by, follows=self._tp_follower_nodes,
         )
 
+        for node_name in self._tp_leader_nodes:
+            for key in node_to_resources.get(node_name, []):
+                self._resources[key].journal = partial(self._journal, pool=key)
         for kv in self.paged_kv_caches():
             if self._graph_runtime is not None:
                 kv.cache.rid_str = self._graph_runtime.get_rid_string
-            if kv.nodes & self._tp_leader_nodes:
-                kv.cache.journal = partial(self._journal, pool=kv.key)
 
         self._open_prefix_caches(specs_by_key, model, instance, prefix_caches, checkpoint)
 
@@ -4146,14 +4147,8 @@ class Engine:
         """``at``, the journal's length before a node's move, puts the move ahead of what its pools journaled as it
         freed room, which a follower can replay only after the move. A move of a whole pool names no request."""
         wire_rid = "" if request_id is None else self._graph_runtime.get_rid_string(request_id)
-        journal = self._resident_delta
-        # An UNRESERVE right after the RESERVE that made the allotment cancels it, so the followers don't replay both
-        # moves at every `check_ready` where a second KV cache on the node keeps the request not ready. Both moves
-        # stay when the RESERVE grew an allotment, since the followers have to take that growth back too.
-        if kind == MoveKind.UNRESERVE and count and journal.cancel(wire_rid, MoveKind.RESERVE, pool):
-            return
         wire_victims = [self._graph_runtime.get_rid_string(victim) for victim in victims]
-        journal.add(kind, wire_rid, pool, count, wire_victims, node, at, label)
+        self._resident_delta.add(kind, wire_rid, pool, count, wire_victims, node, at, label)
         if kind in (MoveKind.EARMARK, MoveKind.DROP):
             # matched against the followers' replay lines to compare the ranks' victims
             logger.debug("Journaled %s of request %s on %s (%d, victims %s)", kind.name, wire_rid, node or pool, count,
