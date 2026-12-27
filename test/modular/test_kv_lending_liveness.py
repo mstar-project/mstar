@@ -144,7 +144,7 @@ def _drive(kv, rows: dict[str, _Row], arrivals=(), batched: bool = True, passes:
         assert idle < 30, (
             f"stalled at pass {n} with {({rid: row.left for rid, row in rows.items()})} left: "
             f"asks {kv.admission.asks}, room {kv.pool.room()}, lent {kv.pool.borrowable}, "
-            f"kept {kv.admission._kept} for {kv.admission._keeper}, "
+            f"kept {kv.admission._kept}, "
             f"request pages {kv.config.request_pages}"
         )
     raise AssertionError(f"not done after {passes} passes")
@@ -475,7 +475,7 @@ def test_requests_arriving_over_passes_all_finish(pool, host_pages, rows, batche
 
 
 # Four-row reproducer for #1584, in _drive arrival order. r2 passes g1 using pages g0 lends. Once g1
-# takes its own pages back, r2 returns ahead of g6, which keeps part of what r2 just gave up.
+# takes its own pages back, r2 returns ahead of g6, a newer prompt.
 _PASSER_ARRIVALS = [
     (0, "g0", 1, 10, True, False),
     (1, "g1", 2, 5, True, False),
@@ -491,22 +491,19 @@ _PASSER_ARRIVALS = [
     pytest.param(13, 0, 4, id="170-pool13-empty-host"),
     pytest.param(13, None, 4, id="170-pool13-no-host"),
 ])
-def test_a_returning_passer_and_the_younger_keeper_both_finish(pool, host_pages, decode, batched):
+def test_a_returning_passer_and_a_newer_prompt_both_finish(pool, host_pages, decode, batched):
     kv = _manager(max_num_pages=pool + 1)
     kv.admission.local_loops = {"decode"}
     kv._cpu_pool = None if host_pages is None else host._HostPool(host_pages)
-    debits = set()
+    returned = []
 
     def observe(n, rows, ready):
-        if "r2" in ready and "g6" in ready:
-            admitted = kv.admission._admitted
-            if admitted["r2"].was_passer and admitted["r2"].kept:
-                # Both reservations landed in the same sweep. g6 took the rest of the kept pages.
-                debits.add((admitted["r2"].kept, admitted["g6"].kept))
+        if "r2" in ready and kv.admission._admitted["r2"].was_passer:
+            returned.append(n)
 
     _drive(kv, {}, _PASSER_ARRIVALS, batched, decode=decode, on_ready=observe)
 
-    assert debits == ({(3, 4)} if pool == 14 else {(2, 4)})
+    assert returned, "r2 never returned past g1, so this checks nothing"
     assert kv.pool.room() == pool and not kv.pool.allotments and not kv.admission.asks
     kv.assert_pages_conserved()
 

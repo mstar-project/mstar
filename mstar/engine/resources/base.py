@@ -560,17 +560,14 @@ class Resource(ResidentHooks, ABC):
     ) -> object | None:
         """`reserve` for ``rid`` ahead of an earlier request that can't start: take what ``rid`` asked for, or
         return a mark. When this resource refused that request and hasn't grown since, it leaves that request what
-        it needs. The runner calls it only while ``rid`` passes, or takes nothing, at the resource that refused that
-        request, or whose queue the oldest request holds back while it waits to return. The base refuses, so a
-        resource that doesn't override it admits in order.
-
-        A resource that overrides it asks nothing more of a waiting request (`ask` returns None) only once `reserve`
-        would take nothing for it, and the request may then start wherever it stands in this resource's queue."""
+        it needs. The runner calls it only while ``rid`` passes at the resource that refused that request, or whose
+        queue the oldest request holds back while it waits to return. The base refuses, so a resource that doesn't
+        override it admits in order."""
         return 0
 
-    def bind_oldest(self, is_oldest: Callable[[str], bool], is_oldest_return: Callable[[str], bool]) -> None:
-        """Provide the predicates for the oldest live request to have asked this resource, and for that request while
-        it waits to return."""
+    def bind_arrivals(self, arrival: Callable[[str], tuple], is_oldest: Callable[[str], bool]) -> None:
+        """Provide what orders two requests by arrival, for a resource that keeps room for the older one, and whether a
+        request is the oldest live one to have asked this resource."""
         return
 
     def unreserve(self, rid: str) -> None:

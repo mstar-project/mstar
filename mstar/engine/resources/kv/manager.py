@@ -3007,8 +3007,8 @@ class KVManager(AttentionResource):
     def grew_since(self, mark: RoomMark | PassMark) -> bool:
         return self.admission.grew_since(mark)
 
-    def bind_oldest(self, is_oldest: Callable[[str], bool], is_oldest_return: Callable[[str], bool]) -> None:
-        self.admission.bind_oldest(is_oldest, is_oldest_return)
+    def bind_arrivals(self, arrival: Callable[[str], tuple], is_oldest: Callable[[str], bool]) -> None:
+        self.admission.bind_arrivals(arrival, is_oldest)
 
     def stop_growing(self, rid: str) -> None:
         self.admission.stop_growing(rid)

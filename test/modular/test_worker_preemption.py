@@ -566,34 +566,9 @@ def test_make_room_moves_nothing_once_the_oldest_refused_request_fits():
     assert _admitted(kv, "x") and not _admitted(kv, "y"), "y took the room x fit in"
 
 
-def test_a_request_its_moves_admitted_starts_while_an_older_return_holds_its_pools_queue_back():
-    """make_room dropped w for b, and the drop admitted b. a, older than b, was dropped after that and became the
-    oldest request in the pool, which held b's queue back. b never started, and a waited for the pages b's allotment
-    holds."""
-    kv = _pool(growth_room=False)
-    _running(kv, "x", 1, arrival=0)
-    _running(kv, "a", 6, arrival=1)
-    _running(kv, "w", 3, arrival=3)
-    assert _preempt(kv, "w", _short(kv, "w"), droppable=lambda rid: True).waits
-    _runner(kv).readmit("w", NODE)
-    _request(kv, "b", 3, arrival=2)
-    assert not _admitted(kv, "b")
-    w = _worker(kv)
-    w._rebuilds._kept[NODE]["w"] = _kept(3 * PAGE_SIZE)
-    w.preemption.make_room()
-    assert kv.residency("w") is Residency.DROPPED and "b" in kv.pool.allotments
-    _drop(kv, "a")
-    _remove(kv, "x")
-
-    started = _runner(kv).admit_waiting(lambda rid, node: None)
-
-    assert (NODE, "b") in started, "b waited behind a, and a for the pages b's allotment holds"
-
-
-def test_an_older_return_moves_a_request_its_moves_admitted_while_it_waits_for_another_resource():
-    """make_room dropped w for b, and the drop admitted b. a, older than b, was dropped after that and waits to return
-    into the pages b's allotment holds. b waits at the LoRA pool behind f, and a holds f back at the KV pool. b holds
-    pages it hasn't started on, but it wasn't counted as waiting holding pages, so make_room never moved it and
+def test_an_older_return_takes_the_room_make_room_kept_for_a_request_that_waits_for_another_resource():
+    """make_room dropped w for b. a, older than b, was dropped after that and waits to return into the pages kept for b.
+    b waits at the LoRA pool behind f, and a holds f back at the KV pool. While b held those pages as its allotment,
     nothing ran with pages free."""
     kv = _pool(growth_room=False)
     _RUNNERS[id(kv)] = (kv, StepRunner({"kv": kv, "lora": _StubPool(8)}, node_resources={NODE: ["kv", "lora"]}))
@@ -607,7 +582,7 @@ def test_an_older_return_moves_a_request_its_moves_admitted_while_it_waits_for_a
     w = _worker(kv)
     w._rebuilds._kept[NODE]["w"] = _kept(3 * PAGE_SIZE)
     w.preemption.make_room()
-    assert kv.residency("w") is Residency.DROPPED and "b" in kv.pool.allotments
+    assert kv.residency("w") is Residency.DROPPED and kv.admission._kept == {"b": 3}
     _drop(kv, "a")
     _remove(kv, "x")
     _remove(kv, "w")
@@ -615,11 +590,8 @@ def test_an_older_return_moves_a_request_its_moves_admitted_while_it_waits_for_a
     assert _runner(kv).admit_request("f", NODE, WALK).queued
 
     started = _runner(kv).admit_waiting(lambda rid, node: None)
-    w.preemption.make_room()
-    started += _runner(kv).admit_waiting(lambda rid, node: None)
 
     assert (NODE, "a") in started and (NODE, "f") in started, "a waited for b's pages, b for f, and f for a"
-    assert "b" in kv.admission.asks, "b gave back its allotment and asks again"
 
 
 def test_make_room_walks_again_only_once_a_refusal_or_a_request_it_could_move_changes():

@@ -1626,9 +1626,7 @@ def test_a_follower_replays_the_oldest_passers_return_through_rollback_and_prepl
     replay()
     for engine in (lead, follow):
         engine.remove_request("fill")
-    assert (leader.pool.room(), leader.admission._kept, leader.admission._keeper) == (10, 7, "keeper")
-    assert _returns(leader, "p")
-    assert (leader.admission._admitted["p"].kept, leader.admission._kept) == (2, 5)
+    assert leader.pool.room() == 10 and _returns(leader, "p")
     assert replay() == [(MoveKind.RESERVE, "p", 5)]
 
     # q asks ahead of the keeper and fills the other five pages. Its next token runs short after p's grant.
@@ -1686,7 +1684,7 @@ def test_a_follower_settles_a_passer_dropped_for_an_older_request_into_rank_0s_c
     lead.drop_request(NODE, "p", PAGE_SIZE)
     assert follow.apply_resident_delta(lead.take_resident_delta(), _rebuilds_none)
     assert _counts(leader) == _counts(follower), "a rank settled the drop of the request that passed another way"
-    assert leader.admission._kept == 4, "rank 0 left a passer the pages p freed past r's shortage"
+    assert leader.admission._kept == {"head": 4}, "rank 0 left a passer the pages p freed past r's shortage"
     assert not _returns(leader, "p"), "p, which passed the head, returned into the pages kept for it"
     assert follow.apply_resident_delta(lead.take_resident_delta(), _rebuilds_none)
     assert _counts(leader) == _counts(follower), "p's return took the kept pages into its allotment on one rank"
@@ -2082,7 +2080,7 @@ def test_a_follower_replays_rank_0s_admit_of_the_request_it_moved_a_newer_one_fo
     monkeypatch, rebuildable,
 ):
     """o, older, first asks once v holds the rest of the pool, and v, with nothing newer to move, waits holding its
-    pages. Rank 0 moves v to the host for o, and o takes the room as v's move lands. Only rank 0 knows o waits, so a
+    pages. Rank 0 moves v to the host for o, and o takes the room once v's move lands. Only rank 0 knows o waits, so a
     follower that replayed v's earmark as a short grant's had no allotment of o's to grow. An o no drop can free then
     finds the host full, and turns guaranteed on every rank."""
     (leader, lead), (follower, follow) = _pool_rank(monkeypatch, 0), _pool_rank(monkeypatch, 1)
@@ -2102,11 +2100,11 @@ def test_a_follower_replays_rank_0s_admit_of_the_request_it_moved_a_newer_one_fo
 
     assert _make_room(leader).to_host == ["v"]
     lead.offload_request(NODE, "v")
-    assert "o" in leader.pool.allotments, "v's move didn't make room for o"
+    assert _admits(leader, "o"), "v's move didn't make room for o"
     assert ("o" in leader.pool.guaranteed) is not rebuildable, "the host had room for o's prompt"
     delta = lead.take_resident_delta()
     admit = [MoveKind.RESERVE] if rebuildable else [MoveKind.GUARANTEE, MoveKind.RESERVE]
-    assert delta.kinds == [MoveKind.WAIT, MoveKind.RESERVE, MoveKind.OFFLOAD, MoveKind.OFFLOAD, *admit], (
+    assert delta.kinds == [MoveKind.WAIT, MoveKind.EARMARK, MoveKind.OFFLOAD, MoveKind.OFFLOAD, *admit], (
         "rank 0 journaled o's admit ahead of v's move, which a follower replays before v's pages come free"
     )
     assert follow.apply_resident_delta(delta, _rebuilds_none)
@@ -2159,7 +2157,7 @@ def test_a_follower_replays_rank_0s_admit_of_the_request_it_moved_a_newer_one_fo
 
     assert _make_room(leader).to_host == ["v"]
     lead.offload_request(NODE, "v")
-    assert "o" in leader.pool.allotments, "v's move didn't make room for o"
+    assert _admits(leader, "o"), "v's move didn't make room for o"
     assert follow.apply_resident_delta(lead.take_resident_delta(), _rebuilds_none)
     follower.commit(step, ctx)
 
@@ -2259,7 +2257,7 @@ def test_a_follower_grows_a_request_waiting_for_its_shortage_once_as_rank_0s_mov
 
     assert _make_room(leader).to_host == ["v"]
     lead.offload_request(NODE, "v")
-    assert "o" not in leader.admission.asks, "v's move didn't cover o's page"
+    assert _admits(leader, "o"), "v's move didn't cover o's page"
     assert follow.apply_resident_delta(lead.take_resident_delta(), _rebuilds_none)
 
     assert _counts(follower) == _counts(leader), "o's allotment here isn't the one rank 0 grew it to"
@@ -2300,7 +2298,7 @@ def test_a_waiting_request_admitted_before_its_last_victim_lands_takes_no_more_r
     past its 3 pages, on every rank."""
     (leader, lead), (follower, follow) = _v1_hosted_and_v2_dropped_for_o(monkeypatch, rebuildable=True)
     lead.offload_request(NODE, "v1")
-    assert "o" in leader.pool.allotments, "v1's move didn't admit o"
+    assert _admits(leader, "o"), "v1's move didn't cover o"
     assert follow.apply_resident_delta(lead.take_resident_delta(), _rebuilds_none)
     assert _counts(follower) == _counts(leader), "o's allotment here isn't the one rank 0 admitted it with"
 
@@ -2319,7 +2317,7 @@ def test_a_waiting_request_that_turns_guaranteed_as_one_victim_lands_takes_its_f
     every rank admitted o, guaranteed, with 3 pages."""
     (leader, lead), (follower, follow) = _v1_hosted_and_v2_dropped_for_o(monkeypatch, rebuildable=False)
     lead.offload_request(NODE, "v1")
-    assert "o" in leader.pool.guaranteed and leader.pool.allotments["o"].pages == 7
+    assert _admits(leader, "o") and "o" in leader.pool.guaranteed and leader.pool.allotments["o"].pages == 7
     assert follow.apply_resident_delta(lead.take_resident_delta(), _rebuilds_none)
     assert follower.pool.guaranteed == leader.pool.guaranteed, "o is preemptible here and guaranteed on rank 0"
     assert _counts(follower) == _counts(leader), "o's earmark here waits for other than its footprint"
@@ -2330,15 +2328,6 @@ def test_a_waiting_request_that_turns_guaranteed_as_one_victim_lands_takes_its_f
     for kv in (leader, follower):
         assert kv.pool.allotments["o"].pages == 7, "o was admitted guaranteed with other than its footprint"
     assert _counts(follower) == _counts(leader), "the follower holds other room for o than rank 0"
-
-
-def test_an_unreserve_cancels_no_reservation_that_moves_victims():
-    """A reservation `make_room` journals names the victims it moves, and the followers have to move them even when
-    the request's next pool refuses it in the same pass."""
-    delta = OffloadDelta.new()
-    delta.add(MoveKind.RESERVE, "o", "kv", 2, ["v"])
-
-    assert not delta.cancel("o", MoveKind.RESERVE, "kv"), "the followers would never move v"
 
 
 def test_an_unreserve_cancels_no_reservation_that_grew_an_allotment(monkeypatch):
