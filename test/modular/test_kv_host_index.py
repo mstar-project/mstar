@@ -102,7 +102,7 @@ def _manager(max_num_pages: int = 128, host_pages: int = 64) -> KVManager:
     kv.enable_prefix_cache(ROOT)
     kv._cpu_pool = _HostPool(host_pages)
     # `enable_prefix_cache` opens the writes only when the host pool exists, and the stub comes after it
-    kv._open_host_writes()
+    kv._open_index()
     return kv
 
 
@@ -302,7 +302,7 @@ def test_a_prompt_rooted_before_its_readiness_check_still_copies_its_prefix_back
     _on_the_host_only(kv)
     _ingest(kv, "b", A_PROMPT + [7, 8])
     chain = kv._streams["b"]["main"].chain
-    chain.rooted, chain.rooted_ends = kv._root(list(chain.keys), chain.spans)
+    chain.rooted, chain.rooted_ends = kv.prefix_cache._root_keys(list(chain.keys), chain.spans)
 
     assert not _ready(kv, "b"), "a prompt rooted before its readiness check skipped its copy from the host"
     kv._cpu_pool.land()
@@ -372,4 +372,4 @@ def test_a_host_pool_needs_the_engines_allowance():
     kv._cpu_pool = _HostPool(8)
 
     with pytest.raises(AssertionError, match="StepAllowance"):
-        kv._open_host_writes()
+        kv._open_index()

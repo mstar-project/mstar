@@ -10,14 +10,14 @@ from mstar.engine.resources.kv.cache import held_pages
 from mstar.engine.resources.kv.prefix_index import PrefixIndex
 
 if TYPE_CHECKING:
-    from mstar.engine.resources.kv.manager import CacheStream
+    from mstar.engine.resources.kv.stream import CacheStream
 
 
 @dataclass(slots=True)
 class Allotment:
     """Pages an admitted request may take from free and evictable pages: the pages it asked for, less the
     cache hits another request holds, and less what a window doesn't hold once its prompt is written. A
-    guaranteed request's hits come off when it adopts its lease.
+    guaranteed request's hits come off when its lease is converted.
 
     ``next_pages`` counts the pages the request takes next past it (`Pool.takes_next`).
     ``remaining`` is its share of `Pool.unused`. ``taken_back`` counts the pages of ``remaining`` a guaranteed request

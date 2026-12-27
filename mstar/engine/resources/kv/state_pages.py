@@ -183,7 +183,7 @@ class StatePages:
             page = index.page_for(key)
             if page is None or self.find(key) != pages:
                 return
-            states = [entry for states in kv._states.values() if (entry := states.find(key)) is not None]
+            states = [entry for states in kv.prefix_cache.states.values() if (entry := states.find(key)) is not None]
             if index.children(page) - len(states) <= 1:
                 index.put_first(pages[0])
                 if kv._host_writes is not None:

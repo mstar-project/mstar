@@ -789,7 +789,7 @@ class RecurrentStatePool(Resource):
             # only: above one, rank 0 leases the next step's states while this commit runs
             # (`Engine.unserved_len`) and a follower adopts them before or after its own, so a page evicted
             # for here could differ between the ranks. There only admit takes pages for states, with every
-            # rank holding the same leases, and no growth walk is keyed (`KVManager.enable_prefix_cache`).
+            # rank holding the same leases, and no growth walk is keyed (`PrefixCache.open`).
             page = self._grid if self._kv is not None and self._world_size == 1 else 0
             slots, is_pad, repeats = self._slots, ctx.is_padding_row, ctx.repeats
             for segment in step.segments or ():
@@ -858,20 +858,21 @@ class RecurrentStatePool(Resource):
 
     def keyed_walks(self, label: str) -> frozenset[str]:
         """The walks the KV cache keys under ``label``, none while snapshots are off."""
-        return self._kv.keyed_walks(label) if self._kv is not None else frozenset()
+        return self._kv.prefix_cache.keyed_walks(label) if self._kv is not None else frozenset()
 
     def bind_kv(self, kv: "KVManager", peers: Sequence["KVManager"] = ()) -> None:
         """Save states in the pages of ``kv``, the cache `config.kv_cache` names, keyed by its page chains, and place
         them where a hit on it and on each of ``peers`` (`config.kv_peers`) can end: a boundary of every group's pages
-        in each (`KVManager.hit_unit`), which is its page unless it keeps windows in pages of other sizes."""
+        in each (`PrefixCache.hit_unit`), which is its page unless it keeps windows in pages of other sizes."""
         self._kv = kv
-        self._grid = math.lcm(kv.hit_unit, *(peer.hit_unit for peer in peers))
+        self._grid = math.lcm(kv.prefix_cache.hit_unit, *(peer.prefix_cache.hit_unit for peer in peers))
         self._open_states()
         self._check_snapshot_chunk()
 
     def _open_states(self) -> None:
         if self._kv is not None:
-            self._states = self._kv.keep_states(self._name, list(self._slot_rows(0, self._snapshot_blocks)))
+            rows = list(self._slot_rows(0, self._snapshot_blocks))
+            self._states = self._kv.prefix_cache.keep_states(self._name, rows)
 
     def bind_snapshot_writer(
         self, *, buffered: bool, blocks: Sequence[str] | None = None, chunk: int = 1,
@@ -935,7 +936,7 @@ class RecurrentStatePool(Resource):
         kv = self._kv
         if kv is None:
             return None
-        label = kv.keyed_label(rid, node_name, graph_walk)
+        label = kv.prefix_cache.keyed_label(rid, node_name, graph_walk)
         if label is not None:
             with self._lock:
                 if rid in self._slots:
@@ -952,7 +953,7 @@ class RecurrentStatePool(Resource):
         if self._kv is None or not prefix.tokens:
             return prefix
         label, page = prefix.label, self._kv.config.tokens_per_page
-        keys = self._kv.chain_keys(rid, label, prefix.tokens // page) if self._world_size == 1 else []
+        keys = self._kv.prefix_cache.chain_keys(rid, label, prefix.tokens // page) if self._world_size == 1 else []
         with self._lock:
             if not self._can_restore(rid, label):
                 return self._cut(prefix, 0)
@@ -989,12 +990,12 @@ class RecurrentStatePool(Resource):
         kv = self._kv
         if kv is None or self._world_size == 1:
             return None
-        label = kv.keyed_label(rid, node_name, graph_walk)
+        label = kv.prefix_cache.keyed_label(rid, node_name, graph_walk)
         # the KV cache leases once however often it's asked, so whichever the runner sweeps first
         if label is None or not kv.lease_cached_prefix(rid, node_name, graph_walk):
             return None
-        hit = kv.lease_tokens(rid, label)
-        keys = kv.chain_keys(rid, label, hit // kv.config.tokens_per_page)
+        hit = kv.prefix_cache.lease_tokens(rid, label)
+        keys = kv.prefix_cache.chain_keys(rid, label, hit // kv.config.tokens_per_page)
         with self._lock:
             lease = self._leases.get(rid)
             if lease is None:
@@ -1012,13 +1013,13 @@ class RecurrentStatePool(Resource):
         missing state, or one filed in other pages, means the pools diverged, and it raises."""
         kv = self._kv
         pages, tokens, hit = lease.pages, lease.tokens, lease.hit
-        label = kv.keyed_label(rid, node_name, graph_walk) if kv is not None else None
+        label = kv.prefix_cache.keyed_label(rid, node_name, graph_walk) if kv is not None else None
         if label is None:
             raise RuntimeError(
                 f"recurrent state pool {self._name!r}: rank 0 leased a snapshot for {rid}, whose "
                 "walk this rank's pool keeps none for"
             )
-        key = kv.chain_key(rid, label, tokens // kv.config.tokens_per_page) if pages is not None else None
+        key = kv.prefix_cache.chain_key(rid, label, tokens // kv.config.tokens_per_page) if pages is not None else None
         with self._lock:
             if rid in self._leases or (rid, label) in self._restores:
                 return True
@@ -1043,13 +1044,13 @@ class RecurrentStatePool(Resource):
         rank, from this snapshot."""
         if self._world_size == 1 or self._kv is None:
             return
-        label = self._kv.keyed_label(rid, node_name, graph_walk)
-        if label is None or self._kv.prefix_converted(rid, label):
+        label = self._kv.prefix_cache.keyed_label(rid, node_name, graph_walk)
+        if label is None or self._kv.prefix_cache.converted(rid, label):
             return
         with self._lock:
             lease = self._leases.get(rid)
             if lease is not None and lease.label == label:
-                with self._kv.giving_back(rid):
+                with self._kv.prefix_cache.giving_back(rid):
                     self._drop_lease(rid, again=True)
 
     @staticmethod
@@ -1141,7 +1142,7 @@ class RecurrentStatePool(Resource):
 
     def _reserve_write(self, rid: str, label: str, boundary: int, offset: int) -> None:
         """Give a state a slot for the kernels to write and the pages it goes to. Caller holds the lock."""
-        key = self._kv.chain_key(rid, label, boundary // self._kv.config.tokens_per_page)
+        key = self._kv.prefix_cache.chain_key(rid, label, boundary // self._kv.config.tokens_per_page)
         if key is None or self._states.find(key) is not None or any(
             write.key == key for write in self._snap_writes.values()
         ):
@@ -1176,7 +1177,7 @@ class RecurrentStatePool(Resource):
             write, (rid, label, boundary) = self._snap_writes.pop(stream), stream
             page = boundary // self._kv.config.tokens_per_page
             if _DEBUG_ASSERTS:
-                assert write.key == self._kv.chain_key(rid, label, page), (
+                assert write.key == self._kv.prefix_cache.chain_key(rid, label, page), (
                     f"recurrent state: the state of {rid}/{label} at {boundary} tokens is keyed "
                     "apart from the KV chain's key there"
                 )
@@ -1210,7 +1211,7 @@ class RecurrentStatePool(Resource):
                     self._version += 1
                     self._states.touch(restore.pages)
                     page = restore.tokens // self._kv.config.tokens_per_page
-                    self._reached[key] = self._kv.chain_key(*key, page), restore.pages
+                    self._reached[key] = self._kv.prefix_cache.chain_key(*key, page), restore.pages
                 self._states.release(key[0], restore.pages)
 
     def _save_decode(self, rid: str, label: str, slot: SlotState) -> None:
@@ -1241,7 +1242,7 @@ class RecurrentStatePool(Resource):
         page = self._kv.config.tokens_per_page
         for stream in list(self._unkeyed):
             decode = self._decode[stream]
-            key = self._kv.chain_key(*stream, decode.tokens // page)
+            key = self._kv.prefix_cache.chain_key(*stream, decode.tokens // page)
             if key is None or not self._states.can_file(key):
                 continue
             self._unkeyed.discard(stream)

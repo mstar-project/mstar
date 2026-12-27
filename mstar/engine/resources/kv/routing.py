@@ -37,7 +37,7 @@ when it is placed and its end, and is approximate for that reason:
   (window pages share the same arena on the worker, and a hit ends where both
   groups hold their pages), so it estimates hits and eviction from full pages.
 - above one rank the worker caches no page up to an item's end
-  (`KVManager._cache_image_end`), so a hit there is over-predicted by up to a page.
+  (`PrefixCache._cache_image_end`), so a hit there is over-predicted by up to a page.
 
 Only the GPU pool is modelled. With a host pool (``cpu_offload_pages``) a
 cached page the GPU evicted can come back from the host, so it under-predicts
@@ -134,7 +134,7 @@ class KVRoutingMirror:
                 total += span.length
                 if span.end_key is not None and not self._lookahead:
                     ends.append((total, span.end_key))
-            # `KVManager._seed_keys`: the names of the pages, and how many of them are whole
+            # `PrefixCache.seed`: the names of the pages, and how many of them are whole
             keys = page_names(keys, total, self._page_size, self._lookahead)
             whole = min(total // self._page_size, len(keys))
             if layout.retention is not None:
@@ -143,18 +143,18 @@ class KVRoutingMirror:
         return keyed
 
     def _image_end(self, keyed: _Keyed, held: int) -> tuple[int, bytes] | None:
-        """`KVManager._image_end`: the last item that ends inside the page after ``held`` positions."""
+        """`PrefixCache._image_end`: the last item that ends inside the page after ``held`` positions."""
         for end, key in reversed(keyed.ends):
             if held < end < min(held + self._page_size, keyed.total):
                 return end, key
         return None
 
     def _takeable(self, keys: Sequence[bytes]) -> int:
-        """`KVManager._takeable`: how many of a prompt's page names a hit may take."""
+        """`PrefixCache.takeable`: how many of a prompt's page names a hit may take."""
         return len(keys) if self._lookahead else len(keys) - 1
 
     def _hit(self, index: PrefixIndex, keyed: _Keyed) -> int:
-        """The positions `KVManager._lease` would hold: the matched pages that leave
+        """The positions `PrefixCache._take_lease` would hold: the matched pages that leave
         the walk input (`_takeable`), then up to the end of an item cached inside
         the next page."""
         held = min(len(index.pages_for(keyed.keys)), self._takeable(keyed.keys)) * self._page_size
@@ -184,7 +184,7 @@ class KVRoutingMirror:
         for label, total in pages.items():
             prompt = keyed.get(label, _Keyed((), 0, 0, []))
             keys = prompt.keys
-            # `KVManager._lease`, then its `_alloc`, `_index_filled_pages` and `_cache_image_end`
+            # `PrefixCache._take_lease`, `KVManager._alloc`, then `PrefixCache.file_pages`
             leased = index.lookup(keys)[:self._takeable(keys)] if keys else []
             end = self._image_end(prompt, len(leased) * self._page_size)
             if end is not None:
@@ -208,7 +208,7 @@ class KVRoutingMirror:
         return _Placed(replica, held, indexed)
 
     def _file_item_end(self, index: PrefixIndex, arena: PageArena, prompt: _Keyed) -> list[tuple[bytes, int]]:
-        """`KVManager._cache_image_end` for the prompt's last item that ends inside
+        """`PrefixCache._cache_image_end` for the prompt's last item that ends inside
         a page: that page up to the item's end, in a free page, never an evicted
         one, filed under the page before it. Returns the entry it filed."""
         end, key = prompt.ends[-1]

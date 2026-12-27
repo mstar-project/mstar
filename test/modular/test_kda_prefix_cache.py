@@ -200,7 +200,7 @@ class _Node:
 
     def snapshot(self, rid: str, boundary: int) -> list[int]:
         """The KV pages holding the state saved at ``boundary``."""
-        return self.pool._states.find(self.kv.chain_key(rid, "main", boundary // PAGE))
+        return self.pool._states.find(self.kv.prefix_cache.chain_key(rid, "main", boundary // PAGE))
 
     def saved(self, rid: str, boundary: int) -> tuple[torch.Tensor, torch.Tensor]:
         rows = {name: torch.empty_like(self.pool._blocks[name][:, 0]) for name in self.pool._snapshot_blocks}

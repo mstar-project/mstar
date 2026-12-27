@@ -25,7 +25,7 @@ from mstar.api_server.request_types import PreprocessInput  # noqa: E402
 from mstar.api_server.served_models import ServedModels  # noqa: E402
 from mstar.engine.resources.kv.config import KVReqConfig, KVSpec, PagedKVConfig, PrefixSpan  # noqa: E402
 from mstar.engine.resources.kv.keys import chain, page_key, variant_root  # noqa: E402
-from mstar.engine.resources.kv.manager import PrefixChain  # noqa: E402
+from mstar.engine.resources.kv.stream import PrefixChain  # noqa: E402
 from mstar.engine.resources.lora import (  # noqa: E402
     LORA_ADAPTER_KWARG,
     LORA_DIGEST_KWARG,

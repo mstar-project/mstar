@@ -19,9 +19,9 @@ engine's and tensor manager's per-request state (including ChunkingManagement.pr
 -> uuids ownership, held in the Rust bookkeeper under RustTensorStore; purged by
 force_cleanup_request), RecurrentStatePool.{_keyed, _leases, _restores, _snap_writes,
 _reached, _decode, _unkeyed, _admit_restores, _admit_snaps, _admit_taken,
-_preplan_taken, _reserved}, StatePages.held, KDAManager._verifying, KVManager.{_deferred, _admit_covers, _unsent},
-RingKVManager._committed_frames, RollingKVManager.{_requests, _admit_taken, _wants, _reserved} and
-SizedValueStore._requests
+_preplan_taken, _reserved}, StatePages.held, KDAManager._verifying, KVManager.{_deferred, _admit_covers},
+PrefixCache.{_chain_lookup, unsent}, RingKVManager._committed_frames, RollingKVManager.{_requests,
+_admit_taken, _wants, _reserved} and SizedValueStore._requests
 (purged by remove_request), KVAdmission._ended (purged by its removing), ResidentPlanner.{_slot_of, _stale, _moved}
 (purged by release), StepRunner._prefix_counted (purged by StepRunner.remove_request),
 SamplerCells._cells and SamplerResource._sampled_rids (purged by the

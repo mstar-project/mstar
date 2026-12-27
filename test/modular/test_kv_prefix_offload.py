@@ -26,6 +26,7 @@ import torch
 from mstar.engine.resources import StepAllowance
 from mstar.engine.resources.kv import manager as manager_mod
 from mstar.engine.resources.kv import page_copier
+from mstar.engine.resources.kv import prefix_cache as prefix_cache_mod
 from mstar.engine.resources.kv.config import KVLayout, KVReqConfig, KVStep, PagedKVConfig, PrefixSpan, StreamLayout
 from mstar.engine.resources.kv.cpu_page_pool import PageCopies
 from mstar.engine.resources.kv.keys import chain
@@ -205,7 +206,8 @@ def test_a_read_in_hashes_the_prompt_with_the_lock_down(monkeypatch):
         assert free, "a key was hashed with the manager's lock held"
         return real(*fields)
 
-    monkeypatch.setattr(manager_mod, "fingerprint", _fingerprint)
+    for module in (manager_mod, prefix_cache_mod):
+        monkeypatch.setattr(module, "fingerprint", _fingerprint)
 
     assert kv.admit_retrieve(
         "b", NODE, WALK, _published(kv, "b", 64, list(range(4))),

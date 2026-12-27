@@ -200,8 +200,11 @@ def test_chain_key_is_the_key_the_index_files_each_page_under():
     _decode(kv, "r0", 9999)
     assert _indexed(kv) == 2
     for pages in (1, 2):
-        assert kv._index.page_for(kv.chain_key("r0", "main", pages)) is not None, f"page {pages} is keyed apart"
-    assert kv.chain_keys("r0", "main", 3) == [kv.chain_key("r0", "main", 1), kv.chain_key("r0", "main", 2)]
+        assert kv._index.page_for(kv.prefix_cache.chain_key("r0", "main", pages)) is not None, (
+            f"page {pages} is keyed apart"
+        )
+    cache = kv.prefix_cache
+    assert cache.chain_keys("r0", "main", 3) == [cache.chain_key("r0", "main", pages) for pages in (1, 2)]
 
 
 # ── nodes that cannot chain what they generate ──────────────────────────

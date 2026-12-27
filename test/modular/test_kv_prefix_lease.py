@@ -21,6 +21,7 @@ import torch
 from mstar.engine.resources import StepAllowance, StepRunner
 from mstar.engine.resources.base import CachedPrefix
 from mstar.engine.resources.kv import manager as manager_mod
+from mstar.engine.resources.kv import prefix_cache as prefix_cache_mod
 from mstar.engine.resources.kv.config import KVReqConfig, KVStep, PagedKVConfig, PrefixSpan, StreamLayout
 from mstar.engine.resources.kv.keys import chain, fingerprint
 from mstar.engine.resources.kv.manager import KVManager
@@ -614,7 +615,7 @@ def test_a_window_page_missing_from_the_cache_moves_the_hit_back_below_it():
     _write(kv, "a", tokens)
     kv.remove_request("a")
     rooted = [fingerprint(ROOT, key) for key in _keys(tokens)]
-    kv._index._remove(kv._index.page_for(kv._window_key(rooted[kv._ends_on(1, 10)], 1, 10)))
+    kv._index._remove(kv._index.page_for(kv.prefix_cache._window_key(rooted[kv.prefix_cache._ends_on(1, 10)], 1, 10)))
     kv.ingest_request("b", KVReqConfig(prefix_keys={"main": _keys(tokens)}, kv_layout=_layout(100)))
 
     # tokens 80-88 are gone from the window, so the hit ends at 80, whose window (56-80) is whole
@@ -670,7 +671,8 @@ def test_a_window_lease_cut_below_its_end_serves_what_the_index_holds_there(othe
         _write(kv, "c", tokens[:80] + [9999])
     if gone is not None:
         rooted = [fingerprint(ROOT, key) for key in _keys(tokens)]
-        kv._index._remove(kv._index.page_for(kv._window_key(rooted[kv._ends_on(1, gone)], 1, gone)))
+        key = kv.prefix_cache._window_key(rooted[kv.prefix_cache._ends_on(1, gone)], 1, gone)
+        kv._index._remove(kv._index.page_for(key))
     kv.ingest_request("b", KVReqConfig(prefix_keys={"main": _keys(tokens)}, kv_layout=_layout(100)))
     runner = StepRunner({"kv": kv, "other": other}, node_resources={NODE: ["kv", "other"]})
     inputs = ARNodeInputs(input_seq_len=100)
@@ -696,7 +698,7 @@ def test_a_window_page_whose_full_page_collided_is_filed_at_the_root_and_reused(
     kv.remove_request("a")
     rooted = [fingerprint(ROOT, key) for key in _keys(tokens)]
     # Drop window page 11 (tokens 88-96, ending on full page 5), leaving full page 5 indexed alone.
-    wkey = kv._window_key(rooted[5], 1, 11)
+    wkey = kv.prefix_cache._window_key(rooted[5], 1, 11)
     kv._index._remove(kv._index.page_for(wkey))
     full_5 = kv._index.page_for(rooted[5])
     assert full_5 is not None and kv._arena.owners(full_5) == 1
@@ -715,7 +717,7 @@ def test_a_window_page_whose_full_page_collided_is_filed_at_the_root_and_reused(
 
 
 def test_a_window_pool_with_non_divisible_group_pages_hits_on_their_lcm():
-    """8 full and 23 sliding layers at page_size=184 give 64-token window pages and _hit_unit=1472 (8 full = 23 window
+    """8 full and 23 sliding layers at page_size=184 give 64-token window pages and hit_unit=1472 (8 full = 23 window
     pages): hits align to 1472, not to 184."""
     page_size = 184
     cfg = PagedKVConfig(
@@ -727,7 +729,7 @@ def test_a_window_pool_with_non_divisible_group_pages_hits_on_their_lcm():
         device=torch.device("cpu"), dtype=torch.float32,
     )
     kv.enable_prefix_cache(ROOT)
-    assert kv._groups[1].page_size == 64 and kv._hit_unit == 1472
+    assert kv._groups[1].page_size == 64 and kv.prefix_cache.hit_unit == 1472
 
     def keys(tokens: list[int]) -> list[bytes]:
         return chain([tokens[at:at + page_size] for at in range(0, len(tokens), page_size)])
@@ -772,7 +774,7 @@ def test_match_scans_window_pages_backward_so_missing_windows_probe_once_per_ste
         return real_page_for(key)
 
     kv._index.page_for = counting
-    end, _ = kv._match(rooted, 19)
+    end, _ = kv.prefix_cache._match(rooted, 19)
 
     assert end == 0
     # 19 boundaries, 1 probe at the last kept window page each (NOT 19 * 3 = 57).
@@ -780,7 +782,7 @@ def test_match_scans_window_pages_backward_so_missing_windows_probe_once_per_ste
 
 
 def test_hit_realigns_and_rechecks_windows_after_snapshot_truncation():
-    """When a bound snapshot pool truncates a match, _hit re-aligns to _hit_unit and verifies the window pages at
+    """When a bound snapshot pool truncates a match, the hit re-aligns to `hit_unit` and verifies the window pages at
     the shorter boundary."""
     from types import SimpleNamespace
 
@@ -791,16 +793,16 @@ def test_hit_realigns_and_rechecks_windows_after_snapshot_truncation():
     kv.remove_request("a")
     rooted = [fingerprint(ROOT, key) for key in _keys(tokens)]
     # Drop window page 8 (tokens 64-72), needed at 80 tokens but NOT at 96 tokens (window 72-96).
-    kv._index._remove(kv._index.page_for(kv._window_key(rooted[kv._ends_on(1, 8)], 1, 8)))
-    kv._states["state"] = SimpleNamespace(longest=lambda keys: min(len(keys), 5), find=lambda key: None)
+    kv._index._remove(kv._index.page_for(kv.prefix_cache._window_key(rooted[kv.prefix_cache._ends_on(1, 8)], 1, 8)))
+    kv.prefix_cache.states["state"] = SimpleNamespace(longest=lambda keys: min(len(keys), 5), find=lambda key: None)
     kv.ingest_request("b", KVReqConfig(prefix_keys={"main": _keys(tokens)}, kv_layout=_layout(100)))
-    kv._root_chain(kv._streams["b"]["main"].chain)
+    kv.prefix_cache.root_chain(kv._streams["b"]["main"].chain)
     kv.ask("b", NODE, WALK)
-    assert kv._hit("b", kv.admission.asks["b"], NODE, WALK, None)[0] == 4, (
+    assert kv.prefix_cache.hits("b", kv.admission.asks["b"], NODE, WALK, None)[0] == 4, (
         "snapshot truncation skipped checking window pages at 80"
     )
 
-    # Case 2: non-divisible _hit_unit=24 (page_size=12, window_page=8); snapshot cap of 3 pages (36) realigns to 24.
+    # Case 2: non-divisible hit_unit=24 (page_size=12, window_page=8); snapshot cap of 3 pages (36) realigns to 24.
     cfg = PagedKVConfig(
         num_layers=5, num_kv_heads=1, head_dim=4, max_seq_len=512, max_num_pages=64, page_size=12,
     )
@@ -810,18 +812,18 @@ def test_hit_realigns_and_rechecks_windows_after_snapshot_truncation():
         device=torch.device("cpu"), dtype=torch.float32,
     )
     kv2.enable_prefix_cache(ROOT)
-    assert kv2._hit_unit == 24
+    assert kv2.prefix_cache.hit_unit == 24
     t2 = list(range(52))
     k2 = chain([t2[at:at + 12] for at in range(0, len(t2), 12)])
     kv2.ingest_request("a", KVReqConfig(prefix_keys={"main": k2}, kv_layout=_layout(len(t2))))
     _grow(kv2, "a", len(t2))
     kv2.remove_request("a")
-    kv2._states["state"] = SimpleNamespace(longest=lambda keys: min(len(keys), 3), find=lambda key: None)
+    kv2.prefix_cache.states["state"] = SimpleNamespace(longest=lambda keys: min(len(keys), 3), find=lambda key: None)
     kv2.ingest_request("b", KVReqConfig(prefix_keys={"main": k2}, kv_layout=_layout(len(t2))))
-    kv2._root_chain(kv2._streams["b"]["main"].chain)
+    kv2.prefix_cache.root_chain(kv2._streams["b"]["main"].chain)
     kv2.ask("b", NODE, WALK)
-    assert kv2._hit("b", kv2.admission.asks["b"], NODE, WALK, None)[0] == 2, (
-        "snapshot truncation did not realign to _hit_unit"
+    assert kv2.prefix_cache.hits("b", kv2.admission.asks["b"], NODE, WALK, None)[0] == 2, (
+        "snapshot truncation did not realign to hit_unit"
     )
 
 
@@ -849,7 +851,8 @@ def _assert_hashed_with_the_lock_down(kv: KVManager, monkeypatch) -> None:
         )
         return real(*fields)
 
-    monkeypatch.setattr(manager_mod, "fingerprint", _fingerprint)
+    for module in (manager_mod, prefix_cache_mod):
+        monkeypatch.setattr(module, "fingerprint", _fingerprint)
 
 
 def test_a_probe_hashes_the_prompt_with_the_lock_down(monkeypatch):
@@ -869,7 +872,7 @@ def test_a_probe_hashes_the_prompt_with_the_lock_down(monkeypatch):
 def _removed_in_the_window(kv: KVManager, monkeypatch, rid: str) -> None:
     """Remove ``rid`` from another thread once its label has been looked up,
     whenever that thread can take the manager's lock at that moment."""
-    real = kv._keyed_label
+    real = kv.prefix_cache._keyed_label
 
     def _keyed_label(*args):
         label = real(*args)
@@ -886,7 +889,7 @@ def _removed_in_the_window(kv: KVManager, monkeypatch, rid: str) -> None:
         remover.join()
         return label
 
-    monkeypatch.setattr(kv, "_keyed_label", _keyed_label)
+    monkeypatch.setattr(kv.prefix_cache, "_keyed_label", _keyed_label)
 
 
 def test_a_probe_raced_by_a_remove_raises_nothing(monkeypatch):

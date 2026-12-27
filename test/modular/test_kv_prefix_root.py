@@ -171,7 +171,7 @@ def _root(kv=None, rope=None, model=None, instance=None, precisions=None) -> byt
         ),
     }
     _open_caches(engine, specs, model or _Model(), instance or {"LLM": 1})
-    return kv._prefix_root
+    return kv.prefix_cache.root
 
 
 # ── what moves the root ─────────────────────────────────────────────────
@@ -255,7 +255,7 @@ def test_a_cache_kept_shut_above_one_rank_says_why(caplog):
     with caplog.at_level(logging.INFO, logger=Engine.__module__):
         _root(kv=kv, model=_Declaring(), instance={"LLM": 2})
 
-    assert kv._index is None and kv._prefix_root is None, (
+    assert kv._index is None and kv.prefix_cache.root is None, (
         "the index opened at a world size that cannot agree on a match length"
     )
     line, = (r.getMessage() for r in caplog.records if "prefix cache off" in r.getMessage())
@@ -267,7 +267,7 @@ def test_a_deployment_can_turn_the_cache_off():
 
     _root(kv=kv)
 
-    assert kv._index is None and kv._prefix_root is None, (
+    assert kv._index is None and kv.prefix_cache.root is None, (
         "a deployment that turned the cache off opened an index anyway"
     )
 
@@ -278,7 +278,7 @@ def test_a_model_naming_no_checkpoint_keeps_its_cache_shut(caplog):
     with caplog.at_level(logging.INFO, logger=Engine.__module__):
         _root(kv=kv, model=_Declaring())
 
-    assert kv._index is None and kv._prefix_root is None, (
+    assert kv._index is None and kv.prefix_cache.root is None, (
         "the cache opened under a root without the weights, so two builds that "
         "differ only in their weights would share every key"
     )
@@ -404,7 +404,7 @@ def test_a_label_the_request_did_not_key_carries_none():
     kv = _kv()
     kv.ingest_request("r0", KVReqConfig(prefix_keys={"main": [b"k0"]}, kv_layout=_LAYOUT))
 
-    stream = kv._ensure_label("r0", "cfg_text")
+    stream = kv.ensure_label("r0", "cfg_text")
 
     assert stream.chain is None, "an unkeyed label was given another label's keys"
 
@@ -425,7 +425,7 @@ def test_the_engine_hands_each_cache_the_walks_its_streams_name():
     kv = _kv(prefix_cache_salt="deployment")
     _root(kv=kv, model=_Declaring())
 
-    assert kv._keyed_walks == {"main": {"prefill_text", "decode"}}, (
+    assert kv.prefix_cache._keyed_walks == {"main": {"prefill_text", "decode"}}, (
         "the cache was opened without the walks its keys describe, so every "
         "walk's pages would be filed under them"
     )

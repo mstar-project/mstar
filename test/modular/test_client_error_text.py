@@ -299,7 +299,8 @@ def test_a_failed_kv_retrieve_reaches_the_client_without_its_path(caplog):
     from concurrent.futures import Future
 
     from mstar.engine.resources.kv.arena import new_page_arena
-    from mstar.engine.resources.kv.manager import CacheStream, KVManager
+    from mstar.engine.resources.kv.manager import KVManager
+    from mstar.engine.resources.kv.stream import CacheStream
 
     snapshot = "/srv/private/alice/kv-worker-12345.pt"
     future = Future()

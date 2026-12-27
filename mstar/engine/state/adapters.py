@@ -1470,7 +1470,7 @@ def _refuse_keyed_rows(handle: ArrayHandle, kv: Any, segments: Sequence[Segment]
     keys would name, after its commit has published their full pages."""
     for segment in segments:
         walk = ctx.walk_of(segment.request_id)
-        if ctx.is_real_row(segment.request_id) and walk in kv.keyed_walks(segment.label):
+        if ctx.is_real_row(segment.request_id) and walk in kv.prefix_cache.keyed_walks(segment.label):
             raise handle._refusal(f"a verify step on walk {walk!r}, whose adds under label {segment.label!r} the "
                                   "prefix cache keys, and a settle drops some of them; keys stop at the prompt")
 

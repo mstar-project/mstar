@@ -57,6 +57,7 @@ from mstar.engine.resources.kv.config import (
 )
 from mstar.engine.resources.kv.keys import chain, fingerprint
 from mstar.engine.resources.kv.manager import KVManager, KVSequenceInfo, PublishedKVInfo
+from mstar.engine.resources.kv.prefix_cache import PrefixCache
 from mstar.engine.resources.kv.prefix_index import PrefixIndex
 from mstar.engine.resources.recurrent.config import (
     RecurrentBlockConfig,
@@ -320,8 +321,8 @@ def test_a_filed_page_remeasures_a_waiting_request_whose_output_fits(monkeypatch
     _short_chat(kv, "p", list(range(7000, 7000 + 3 * PAGE_SIZE)))
     assert not _ready(kv, "p")
     measured = []
-    hit = KVManager._hit
-    monkeypatch.setattr(KVManager, "_hit", lambda self, rid, *args: measured.append(rid) or hit(self, rid, *args))
+    hits = PrefixCache.hits
+    monkeypatch.setattr(PrefixCache, "hits", lambda self, rid, *args: measured.append(rid) or hits(self, rid, *args))
     kv._index.filed += 1
 
     _runner(kv).admit_waiting(lambda rid, node: None)
@@ -343,7 +344,7 @@ def _with_snapshots(kv, shape=(3,)) -> RecurrentStatePool:
 def _saving(state: RecurrentStatePool, kv, rid: str, pages: int) -> Callable[[], bool]:
     """Take the pages of a state at ``rid``'s chain key ``pages`` pages in, as the admit of a prefill that saves it
     does. The call it returns files the state, as that step's commit does."""
-    key = kv.chain_key(rid, "main", pages)
+    key = kv.prefix_cache.chain_key(rid, "main", pages)
     name = state._states.unfiled(key)
     taken = state._states.reserve(name)
     return lambda: state._states.file(name, taken, key)
@@ -1545,7 +1546,7 @@ def test_allotments_never_exceed_the_free_and_evictable_pages(monkeypatch):
     kv = _manager(max_num_pages=20)
     kv._cpu_pool = host._HostPool(64)
     # the stub comes after `enable_prefix_cache`, so open the writes here
-    kv._open_host_writes()
+    kv._open_index()
 
     log = _drive(kv, random.Random(SEED), ops=10_000)
 

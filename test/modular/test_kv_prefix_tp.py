@@ -222,7 +222,8 @@ def test_ranks_cut_a_window_lease_alike_when_one_index_has_dropped_a_page():
     assert _follow(follower, _send(leader, "b"))
     # the follower's index has dropped the window page of tokens 64-72, which a cut to 80 needs
     rooted = follower._streams["b"]["main"].chain.rooted
-    follower._index._remove(follower._index.page_for(follower._window_key(rooted[follower._ends_on(1, 8)], 1, 8)))
+    key = follower.prefix_cache._window_key(rooted[follower.prefix_cache._ends_on(1, 8)], 1, 8)
+    follower._index._remove(follower._index.page_for(key))
 
     answers = [
         StepRunner({"kv": kv, "other": _Holding(80)}, node_resources={NODE: ["kv", "other"]})
@@ -458,8 +459,10 @@ def test_a_served_walks_lease_stays_when_the_next_walk_wont_run():
 
 
 def test_under_tp_a_stream_keys_its_prompt_only():
-    assert _manager(0, world_size=1)._keyed_walks["main"] == {WALK, IMAGE_WALK, "decode"}
-    assert _manager(1)._keyed_walks["main"] == {WALK, IMAGE_WALK}, "every keyed walk stays keyed above one rank"
+    assert _manager(0, world_size=1).prefix_cache._keyed_walks["main"] == {WALK, IMAGE_WALK, "decode"}
+    assert _manager(1).prefix_cache._keyed_walks["main"] == {WALK, IMAGE_WALK}, (
+        "every keyed walk stays keyed above one rank"
+    )
 
 
 def test_above_one_rank_a_commit_caches_no_image_end():
@@ -856,7 +859,7 @@ def test_window_page_on_colliding_full_page_keeps_tp_ranks_in_lockstep_and_reusa
     for kv in ranks:
         kv.remove_request("a")
     # Drop middle window page 5 (tokens 40-48, ends on full page 2) on both ranks, as LRU eviction does.
-    w5 = leader._window_key(rooted[leader._ends_on(1, 5)], 1, 5)
+    w5 = leader.prefix_cache._window_key(rooted[leader.prefix_cache._ends_on(1, 5)], 1, 5)
     for kv in ranks:
         kv._index._remove(kv._index.page_for(w5))
 
@@ -917,7 +920,7 @@ def test_follower_exits_when_window_group_or_walk_start_pages_diverge():
     rooted = [fingerprint(ROOT, key) for key in leader._streams["a"]["main"].chain.keys]
     for kv in ranks:
         kv.remove_request("a")
-    w11 = follower._window_key(rooted[5], 1, 11)
+    w11 = follower.prefix_cache._window_key(rooted[5], 1, 11)
     follower._index._remove(follower._index.page_for(w11))
     other = follower._arena.acquire(1)[0]
     follower._index.insert(w11, other, None)
@@ -936,7 +939,7 @@ def test_follower_exits_when_window_group_or_walk_start_pages_diverge():
     rooted = [fingerprint(ROOT, key) for key in leader._streams["a"]["main"].chain.keys]
     for kv in ranks:
         kv.remove_request("a")
-    w5 = follower._window_key(rooted[follower._ends_on(1, 5)], 1, 5)
+    w5 = follower.prefix_cache._window_key(rooted[follower.prefix_cache._ends_on(1, 5)], 1, 5)
     follower._index._remove(follower._index.page_for(w5))
     for kv in ranks:
         _ingest(kv, "b", *parts)
@@ -976,8 +979,8 @@ def test_dropped_window_rebuild_under_tp_preserves_hit_when_dropped_held_is_belo
     assert answers[0].tokens == 3 * PAGE_SIZE and answers[0] == answers[1]
     assert leader._streams["v"]["main"].lease.end == 3 * PAGE_SIZE
     assert leader._streams["v"]["main"].lease == follower._streams["v"]["main"].lease
-    assert leader.rebuild_pages[NODE] == 3
-    assert follower.rebuild_pages.get(NODE, 0) == 0
+    assert leader.prefix_cache.rebuild_pages[NODE] == 3
+    assert follower.prefix_cache.rebuild_pages.get(NODE, 0) == 0
     for kv in ranks:
         kv.assert_pages_conserved()
 

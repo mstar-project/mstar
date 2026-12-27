@@ -162,12 +162,12 @@ def test_the_admission_estimate_counts_the_pages_the_hit_takes(lookahead, prompt
     _serve(kv, "writer", WRITER)
     kv.ingest_request("reader", _config(prompt))
     # the keys are hashed under the root outside the lock, before admission estimates
-    kv._root_chain(kv._streams["reader"]["main"].chain)
+    kv.prefix_cache.root_chain(kv._streams["reader"]["main"].chain)
     published = PublishedKVInfo.build_for_rank(0, 1, {"main": KVSequenceInfo(
         seq_len=96, latest_kv_transfer_info=PEER, page_indices=list(range(6)),
     )}) if read_in else None
     kv.ask("reader", NODE, WALK)
-    assert kv._hit("reader", kv.admission.asks["reader"], NODE, WALK, published)[0] == whole
+    assert kv.prefix_cache.hits("reader", kv.admission.asks["reader"], NODE, WALK, published)[0] == whole
 
 
 @pytest.mark.parametrize("lookahead, lent", [(0, 3), (1, 2)])
@@ -176,8 +176,8 @@ def test_a_dropped_request_is_spared_only_the_pages_its_rebuild_leases(lookahead
     kv = _manager(lookahead)
     _serve(kv, "writer", WRITER)
     kv.ingest_request("reader", _config(READER))
-    kv._root_chain(kv._streams["reader"]["main"].chain)
-    assert kv._lent_hits("reader", manager_mod.Dropped(returns=7, held=len(READER))) == lent
+    kv.prefix_cache.root_chain(kv._streams["reader"]["main"].chain)
+    assert kv.prefix_cache.lent_hits("reader", manager_mod.Dropped(returns=7, held=len(READER))) == lent
 
 
 def _mirror(kv: KVManager):
@@ -235,7 +235,7 @@ def test_no_image_end_is_cached_where_entries_read_past_it(layout, lookahead, hi
     since the page after differs."""
     kv = _manager(lookahead)
     assert _mirrored(kv, [(rid, layout(after), 3 * PAGE) for rid, after in [("a", b"A"), ("b", b"B")]]) == hit
-    cached = kv._index.page_for(fingerprint(kv._prefix_root, b"image end"))
+    cached = kv._index.page_for(fingerprint(kv.prefix_cache.root, b"image end"))
     assert (cached is None) == bool(lookahead), "a pool whose entries read past their position cached an image end"
     kv.assert_pages_conserved()
 

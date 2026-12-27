@@ -14,12 +14,8 @@ from mstar.engine.resources.kv.arena import new_page_arena
 from mstar.engine.resources.kv.cache import KVCache
 from mstar.engine.resources.kv.config import KVReqConfig, PagedKVConfig
 from mstar.engine.resources.kv.format import PlainKV
-from mstar.engine.resources.kv.manager import (
-    CacheStream,
-    KVManager,
-    KVSequenceInfo,
-    PublishedKVInfo,
-)
+from mstar.engine.resources.kv.manager import KVManager, KVSequenceInfo, PublishedKVInfo
+from mstar.engine.resources.kv.stream import CacheStream
 from mstar.engine.resources.kv.transfer import (
     KVReadInfo,
     KVTransferManager,

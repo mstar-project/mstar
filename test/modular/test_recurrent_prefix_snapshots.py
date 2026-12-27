@@ -25,6 +25,7 @@ from mstar.engine.resources.kv import manager as manager_mod
 from mstar.engine.resources.kv.config import KVSpec, PagedKVConfig, opening_prefix_caches
 from mstar.engine.resources.kv.keys import chain
 from mstar.engine.resources.kv.manager import KVManager
+from mstar.engine.resources.kv.prefix_cache import PrefixCache
 from mstar.engine.resources.linear_attn.config import (
     LinearAttnBackend,
     LinearAttnConfig,
@@ -77,9 +78,26 @@ def _group(world_size: int) -> JointGroups | None:
     return JointGroups(tp_group=tp, sp_group=CommGroup.trivial(), instance=tp) if world_size > 1 else None
 
 
+class _Keys(PrefixCache):
+    """Answers for the prompts given to `_Chains.add`."""
+
+    def keyed_label(self, rid, node_name, graph_walk):
+        return "main" if rid in self._kv.keys else None
+
+    def chain_key(self, rid, label, pages):
+        keys = self._kv.keys.get(rid, [])
+        return keys[pages - 1] if 0 < pages <= len(keys) else None
+
+    def chain_keys(self, rid, label, pages):
+        return self._kv.keys.get(rid, [])[:pages]
+
+    def keyed_walks(self, label):
+        return frozenset({WALK})
+
+
 class _Chains(KVManager):
     """A KV cache that holds every whole page of each prompt given to `add`, and has room for ``states`` saved
-    states beside them. A hit ends where every group's pages do, every ``unit`` tokens (`KVManager.hit_unit`): its
+    states beside them. A hit ends where every group's pages do, every ``unit`` tokens (`PrefixCache.hit_unit`): its
     page unless it keeps windows in pages of other sizes."""
 
     NUM_KEYED = 64
@@ -93,7 +111,8 @@ class _Chains(KVManager):
             name="kv", joint_comm_group=_group(world_size), transfer_engine_info=None, device=torch.device("cpu"),
             dtype=torch.float32,
         )
-        self._hit_unit = unit or page
+        self.prefix_cache = _Keys(self)
+        self.prefix_cache.hit_unit = unit or page
         self.enable_prefix_cache(b"root")
         self.own = self._arena.acquire(self.NUM_KEYED)
         self.keys: dict[str, list[bytes]] = {}
@@ -107,19 +126,6 @@ class _Chains(KVManager):
             if self._index.page_for(key) is None:
                 self._index.insert(key, self.own.pop(), parent)
             parent = self._index.page_for(key)
-
-    def keyed_label(self, rid, node_name, graph_walk):
-        return "main" if rid in self.keys else None
-
-    def chain_key(self, rid, label, pages):
-        keys = self.keys.get(rid, [])
-        return keys[pages - 1] if 0 < pages <= len(keys) else None
-
-    def chain_keys(self, rid, label, pages):
-        return self.keys.get(rid, [])[:pages]
-
-    def keyed_walks(self, label):
-        return frozenset({WALK})
 
 
 def _config(**overrides) -> RecurrentStateConfig:
@@ -182,7 +188,7 @@ def _step(rid: str, span: int) -> RecurrentStep:
 def _snapshot(pool: RecurrentStatePool, rid: str, tokens: list[int], at: int, value: float) -> list[int]:
     """File a state of ``value`` under the chain key of ``tokens`` at boundary ``at``."""
     pool._kv.add(rid, tokens)
-    key = pool._kv.chain_key(rid, "main", at // PAGE)
+    key = pool._kv.prefix_cache.chain_key(rid, "main", at // PAGE)
     name = pool._states.unfiled(key)
     pages = pool._states.reserve(name)
     pool._states.save(name, pages, [torch.full((2, 40), value)])
@@ -301,7 +307,9 @@ def test_a_pool_keeps_its_snapshots_beside_a_kv_pool_placed_over_its_ranks(place
     assert (kv.placement is not None) == placed
     pool = _build(_config(), world_size=2)
     pool.bind_kv(kv)
-    assert pool._kv is kv and kv._states == {"state": pool._states}, "the pool saves no states in a placed cache"
+    assert pool._kv is kv and kv.prefix_cache.states == {"state": pool._states}, (
+        "the pool saves no states in a placed cache"
+    )
 
 
 def test_a_pool_has_slots_to_lend_only_for_a_cache_the_engine_opens():
@@ -781,7 +789,7 @@ def test_a_prefill_whose_kv_hit_runs_past_its_snapshot_keeps_the_hit_end_too(hit
     assert _kept(pool) == {12: 8, 16: 12}
     pool.plan(step, _ctx("b"))
     pool.commit(step, _ctx("b"))
-    assert pool._reached["b", "main"][0] == pool._kv.chain_key("b", "main", 4), (
+    assert pool._reached["b", "main"][0] == pool._kv.prefix_cache.chain_key("b", "main", 4), (
         "b's next chunk would send the shared prefix's state to the front of the line, not b's own")
 
 
@@ -821,7 +829,7 @@ def test_a_prefill_hands_its_kept_states_to_the_backend_and_commit_files_them(ca
     assert (rows.tolist() == [[0, 16, write.slot], [0, 0, pool.pad_index]]) if caller else rows is None
     pool.block("state", 1)[write.slot] = 5.0
     pool.commit(step, _ctx("a"))
-    assert _filed(pool)[pool._kv.chain_key("a", "main", 4)] == write.pages
+    assert _filed(pool)[pool._kv.prefix_cache.chain_key("a", "main", 4)] == write.pages
     assert write.slot in pool._free, "the slot is lost to the requests after this one"
     assert not pool.block("state", 1)[write.slot].any(), "the next request in the slot starts from another's state"
     kept = torch.empty(2, 40)
@@ -913,7 +921,7 @@ def test_a_chunk_leaves_the_state_before_it_to_go_ahead_of_other_prompts():
     pool = _pool(states=3)
     _snapshot(pool, "p", list(range(100, 119)), 8, 1.0)
     _chunks(pool, "x", A[:19], [8, 11])
-    first = _filed(pool)[pool._kv.chain_key("x", "main", 2)]
+    first = _filed(pool)[pool._kv.prefix_cache.chain_key("x", "main", 2)]
     assert _next(pool) == sorted(first), "an older prompt's only state goes before one no resend needs"
 
 
@@ -951,7 +959,7 @@ def test_snapshots_sit_where_every_kv_pool_on_the_node_ends_a_page(caller):
 
 def test_snapshots_sit_where_a_hit_on_every_group_of_each_kv_pool_ends():
     """A KV pool that keeps windows in 64-token pages beside its 184-token ones serves a hit only where both end,
-    every 1,472 tokens (`KVManager.hit_unit`). Snapshots on the 184-token pages kept a 1,800-token prompt at 1,656,
+    every 1,472 tokens (`PrefixCache.hit_unit`). Snapshots on the 184-token pages kept a 1,800-token prompt at 1,656,
     and its first resend, which both pools could serve to 1,472, restored nothing."""
     pool = RecurrentStatePool(torch.device("cpu"), _config(kv_peers=("draft",)), name="state")
     pool.bind_dependencies({"kv": _Chains(states=2, page=184, unit=1472), "draft": _Chains(0, page=184, unit=1472)})
@@ -1023,7 +1031,7 @@ def test_a_decode_step_onto_a_page_boundary_saves_its_state():
     _reply(pool)
     _decode(pool, "a", 1, value=3.0)
     decode = pool._decode[("a", "main")]
-    assert decode.tokens == 4 and _key(pool, decode) == pool._kv.chain_key("a", "main", 1)
+    assert decode.tokens == 4 and _key(pool, decode) == pool._kv.prefix_cache.chain_key("a", "main", 1)
     assert _filed(pool)[_key(pool, decode)] == decode.pages
     kept = torch.empty(2, 40)
     pool._states.load([kept], decode.pages)
@@ -1054,7 +1062,7 @@ def test_a_step_that_repeats_snapshots_the_length_its_replays_reach():
     pool.plan(step, ctx)
     pool.commit(step, ctx)
     decode = pool._decode[("a", "main")]
-    assert decode.tokens == 8 and _key(pool, decode) == pool._kv.chain_key("a", "main", 2)
+    assert decode.tokens == 8 and _key(pool, decode) == pool._kv.prefix_cache.chain_key("a", "main", 2)
 
 
 def test_a_run_ends_on_the_next_page_boundary_while_snapshots_are_on():
@@ -1134,7 +1142,7 @@ def test_removal_sends_the_states_a_next_turn_can_start_from_to_the_host(monkeyp
 
     pool.remove_request("a")
 
-    assert sent == [pool._states.filed(pool._kv.chain_key("a", "main", at)) for at in (2, 3)]
+    assert sent == [pool._states.filed(pool._kv.prefix_cache.chain_key("a", "main", at)) for at in (2, 3)]
 
 
 def test_a_decode_snapshot_the_chain_never_keys_leaves_the_one_it_replaces_filed():
@@ -1161,7 +1169,7 @@ def test_a_restored_request_places_its_decode_boundaries_from_the_restored_lengt
     _decode(pool, "b", 2)
     decode = pool._decode[("b", "main")]
     assert decode.tokens == 12, "the boundary was counted from the restored state's end"
-    assert _key(pool, decode) == pool._kv.chain_key("b", "main", 3), "keyed by a page it never reached"
+    assert _key(pool, decode) == pool._kv.prefix_cache.chain_key("b", "main", 3), "keyed by a page it never reached"
 
 
 def test_a_restore_makes_its_snapshot_the_newest_to_evict():
@@ -1186,7 +1194,9 @@ def test_a_decode_never_evicts_the_snapshot_a_prompt_restored_in_the_same_step()
     assert pool.admit(step, ctx).ok
     pool.plan(step, ctx)
     pool.commit(step, ctx)
-    assert _filed(pool).get(pool._kv.chain_key("a", "main", 2)) == restored, "r's decode evicted b's restore"
+    assert _filed(pool).get(pool._kv.prefix_cache.chain_key("a", "main", 2)) == restored, (
+        "r's decode evicted b's restore"
+    )
 
 
 def test_the_next_turn_of_a_chat_leaves_the_state_it_restored_to_go_first():
@@ -1196,7 +1206,7 @@ def test_the_next_turn_of_a_chat_leaves_the_state_it_restored_to_go_first():
     step = _prefill(pool, "b", A[:19], hit=8)
     pool.plan(step, _ctx("b"))
     pool.commit(step, _ctx("b"))
-    assert pool._kv.chain_key("b", "main", 4) in _filed(pool)
+    assert pool._kv.prefix_cache.chain_key("b", "main", 4) in _filed(pool)
     pool.remove_request("b")
     assert not pool._reached, "every finished request leaves an entry"
     assert _next(pool) == sorted(restored), "another chat's only state goes before one b's next turn won't need"
@@ -1211,18 +1221,18 @@ def test_a_commit_above_one_rank_takes_no_snapshot_slot_so_a_lease_beside_it_can
         _reply(pool, "r")
         _snapshot(pool, "a", A, 8, 1.0)
         _snapshot(pool, "c", [5] * 20, 8, 2.0)
-    leased = _filed(ranks[0])[ranks[0]._kv.chain_key("a", "main", 2)]
+    leased = _filed(ranks[0])[ranks[0]._kv.prefix_cache.chain_key("a", "main", 2)]
     for rank, pool in enumerate(ranks):
         step, ctx = _step("r", 1), _ctx("r")  # 3 + 1 tokens, onto the first page's end
         assert pool.admit(step, ctx).ok
         pool.plan(step, ctx)
         if rank == 0:
             with pool._lock:
-                pool._take_snapshot("b", "main", [pool._kv.chain_key("a", "main", 2)], 8)
+                pool._take_snapshot("b", "main", [pool._kv.prefix_cache.chain_key("a", "main", 2)], 8)
         pool.commit(step, ctx)
     assert _filed(ranks[0]) == _filed(ranks[1]), "the ranks' commits filed apart"
     assert ranks[0]._kv._arena.free_pages() == ranks[1]._kv._arena.free_pages()
-    assert _filed(ranks[0])[ranks[0]._kv.chain_key("a", "main", 2)] == leased
+    assert _filed(ranks[0])[ranks[0]._kv.prefix_cache.chain_key("a", "main", 2)] == leased
 
 
 def test_a_full_pool_evicts_an_older_prompts_state_before_a_new_replys():

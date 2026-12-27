@@ -86,7 +86,7 @@ def kv_configs(config, model_path=None):
 
 def manager(cfg, shards=1, device="cuda"):
     # Built at one rank, so above one it is told not to lead: like a pool there, it then
-    # doesn't decide admission (`KVManager._decides`).
+    # doesn't decide admission (`KVAdmission.decides`).
     return KVManager(
         cfg=cfg, name="kv", joint_comm_group=None,
         transfer_engine_info=TransferEngineInfo("h", "h", LocalTransferEngine("h")),

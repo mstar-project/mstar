@@ -86,7 +86,7 @@ class _Ranks:
         for kv in self.ranks:
             kv._cpu_pool = _LateHost(host_pages, kv.kv_cache.tensor)
             kv._arena.trail = kv._cpu_pool.arena.trail = (0, 0)
-            kv._open_host_writes()
+            kv._open_index()
         self._sender, engine = _engine(self.leader), _engine(self.follower)
         self._sender._tp_leader_nodes, self._sender._resident_delta = {NODE}, OffloadDelta.new()
         self.leader.journal = partial(self._sender._journal, pool="kv")

@@ -857,6 +857,9 @@ class KVReqConfig(ResourceReqConfig):
         """``label``'s prefix keys, or None when the request keys nothing there, as with ``prefix_cache`` off."""
         return (self.prefix_keys or {}).get(label) if self.prefix_cache else None
 
+    def layout_of(self, label: str) -> "StreamLayout | None":
+        return (self.kv_layout or {}).get(label)
+
     def keyed_layouts(self) -> list["StreamLayout"]:
         """Its layouts, each keying none of its spans where the request has no keys for the label, as with the prefix
         cache off for the request or for the server."""

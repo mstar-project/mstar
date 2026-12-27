@@ -15,6 +15,7 @@ from mstar.engine.resources.base import EngineResourceInfo
 from mstar.engine.resources.kv import manager as manager_mod
 from mstar.engine.resources.kv.config import KVSpec, PagedKVConfig
 from mstar.engine.resources.kv.manager import KVManager
+from mstar.engine.resources.kv.prefix_cache import PrefixCache
 from mstar.engine.resources.linear_attn import LinearAttnConfig, LinearAttnManager, LinearAttnSpec, LinearAttnStep
 from mstar.engine.resources.linear_attn.config import LinearAttnVariant
 from mstar.engine.resources.recurrent import (
@@ -41,17 +42,8 @@ def _no_transfer(monkeypatch):
     monkeypatch.setattr(manager_mod, "KVTransferManager", lambda *args, **kwargs: None)
 
 
-class _Chains(KVManager):
-    """A KV cache that holds every whole page of every request, keyed by the request and the page's index."""
-
-    def __init__(self, device):
-        super().__init__(
-            cfg=PagedKVConfig(
-                num_layers=1, num_kv_heads=1, head_dim=64, max_seq_len=4 * PAGE, page_size=PAGE, max_num_pages=256,
-            ),
-            name="kv", joint_comm_group=None, transfer_engine_info=None, device=device, dtype=torch.float32,
-        )
-        self.enable_prefix_cache(b"root")
+class _Keys(PrefixCache):
+    """Names every request's pages by the request and the page's index."""
 
     def keyed_label(self, rid, node_name, graph_walk):
         return "main"
@@ -69,6 +61,20 @@ class _Chains(KVManager):
 
     def chain_keys(self, rid, label, pages):
         return [f"{rid}/{n}".encode() for n in range(1, pages + 1)]
+
+
+class _Chains(KVManager):
+    """A KV cache that holds every whole page of every request, keyed by the request and the page's index."""
+
+    def __init__(self, device):
+        super().__init__(
+            cfg=PagedKVConfig(
+                num_layers=1, num_kv_heads=1, head_dim=64, max_seq_len=4 * PAGE, page_size=PAGE, max_num_pages=256,
+            ),
+            name="kv", joint_comm_group=None, transfer_engine_info=None, device=device, dtype=torch.float32,
+        )
+        self.prefix_cache = _Keys(self)
+        self.enable_prefix_cache(b"root")
 
 
 def _build(device):

@@ -65,7 +65,7 @@ def _saved(kv: KVManager, states, key: bytes, seed: int = 0) -> list[int]:
 
 def test_a_state_comes_back_with_the_bits_it_was_saved_with():
     kv = _manager()
-    states = kv.keep_states("state", _rows())
+    states = kv.prefix_cache.keep_states("state", _rows())
     assert states.pages_each > 1, "a state of one page wouldn't test how the copy lays out several"
     keys = _cached(kv, list(range(2 * PAGE)))
     _saved(kv, states, keys[0], seed=1)
@@ -79,7 +79,7 @@ def test_a_state_comes_back_with_the_bits_it_was_saved_with():
 
 def test_a_state_is_evicted_whole_and_before_the_kv_page_it_ends_on():
     kv = _manager()
-    states = kv.keep_states("state", _rows())
+    states = kv.prefix_cache.keep_states("state", _rows())
     keys = _cached(kv, list(range(3 * PAGE)))
     _saved(kv, states, keys[2])
     # the prompt is read again and its state is not, so the state is the older of the two
@@ -97,7 +97,7 @@ def test_a_state_left_behind_goes_first_unless_several_prompts_continue_from_its
     """The next turn of a chat saves a state further on, and its old one would only take room from other chats. A
     system prompt's state is restored again and again."""
     kv = _manager(max_num_pages=32)
-    states = kv.keep_states("state", _rows())
+    states = kv.prefix_cache.keep_states("state", _rows())
     shared = list(range(PAGE))
     for n in range(prompts):
         keys = _cached(kv, shared + [1000 + n] * PAGE)
@@ -114,7 +114,7 @@ def test_a_state_left_behind_goes_first_unless_several_prompts_continue_from_its
 
 def test_a_kv_page_under_a_leased_state_cannot_be_evicted():
     kv = _manager()
-    states = kv.keep_states("state", _rows())
+    states = kv.prefix_cache.keep_states("state", _rows())
     keys = _cached(kv, list(range(3 * PAGE)))
     _saved(kv, states, keys[1])
     length, pages = states.lease("r", keys)
@@ -130,7 +130,7 @@ def test_a_kv_page_under_a_leased_state_cannot_be_evicted():
 def test_saving_a_state_takes_no_room_from_requests():
     """A state still being saved is cached data too. Held back from eviction, it would make a live request run short."""
     kv = _manager(max_num_pages=1 + 8)
-    states = kv.keep_states("state", _rows())
+    states = kv.prefix_cache.keep_states("state", _rows())
     _cached(kv, list(range(4 * PAGE)))
     room = kv.pool.room()
     pages = states.reserve(states.unfiled(b"writer"))
@@ -146,7 +146,7 @@ def test_saving_a_state_takes_no_room_from_requests():
 
 def test_a_save_that_never_ran_leaves_its_pages_to_the_next_one():
     kv = _manager()
-    states = kv.keep_states("state", _rows())
+    states = kv.prefix_cache.keep_states("state", _rows())
     pages = states.reserve(states.unfiled(b"writer"))
     assert states.reserve(states.unfiled(b"writer")) == pages, "each failed step would leave its pages behind"
 
@@ -155,7 +155,7 @@ def test_a_lease_never_takes_pages_that_requests_are_owed():
     """A lease keeps the state's pages from eviction. An admitted request counts on evicting them, and its step would
     raise when it couldn't."""
     kv = _manager()
-    states = kv.keep_states("state", _rows())
+    states = kv.prefix_cache.keep_states("state", _rows())
     keys = _cached(kv, list(range(PAGE)))
     pages = _saved(kv, states, keys[0])
     kv.pool.unused = kv._arena.num_free + 2
@@ -168,7 +168,7 @@ def test_a_lease_never_takes_pages_that_requests_are_owed():
 
 def test_a_lease_never_takes_the_room_kept_for_the_head():
     kv = _manager()
-    states = kv.keep_states("state", _rows())
+    states = kv.prefix_cache.keep_states("state", _rows())
     keys = _cached(kv, list(range(PAGE)))
     _saved(kv, states, keys[0])
     kv.admission._kept = kv.pool.room() - states.pages_each + 1
@@ -179,7 +179,7 @@ def test_a_lease_never_takes_the_room_kept_for_the_head():
 
 def test_a_request_allotted_a_states_pages_leases_it_in_a_pool_others_are_owed(monkeypatch):
     kv = _manager()
-    states = kv.keep_states("state", _rows())
+    states = kv.prefix_cache.keep_states("state", _rows())
     keys = _cached(kv, list(range(PAGE)))
     _saved(kv, states, keys[0])
     kv.admission._kept = kv.pool.room() + 1
@@ -190,15 +190,15 @@ def test_a_request_allotted_a_states_pages_leases_it_in_a_pool_others_are_owed(m
 def test_a_hit_that_needs_a_state_never_ends_at_an_image_inside_a_page():
     kv = _manager()
     ends = [(PAGE + 1, b"image")]
-    assert kv._image_end(ends, held=PAGE, total=2 * PAGE)
-    kv.keep_states("state", _rows())
-    assert kv._image_end(ends, held=PAGE, total=2 * PAGE) is None
+    assert kv.prefix_cache._image_end(ends, held=PAGE, total=2 * PAGE)
+    kv.prefix_cache.keep_states("state", _rows())
+    assert kv.prefix_cache._image_end(ends, held=PAGE, total=2 * PAGE) is None
 
 
 def test_the_first_state_filed_at_a_page_stays():
     """Two chats can end a reply on the same page, and a request may hold the first one's state."""
     kv = _manager()
-    states = kv.keep_states("state", _rows())
+    states = kv.prefix_cache.keep_states("state", _rows())
     keys = _cached(kv, list(range(PAGE)))
     first = _saved(kv, states, keys[0])
     second = states.reserve(states.unfiled(b"another"))
@@ -209,20 +209,20 @@ def test_the_first_state_filed_at_a_page_stays():
 
 def test_two_pools_keep_their_states_apart_and_a_hit_stops_where_both_have_one():
     kv = _manager(max_num_pages=32)
-    first, second = kv.keep_states("gdn", _rows()), kv.keep_states("seed", _rows())
+    first, second = kv.prefix_cache.keep_states("gdn", _rows()), kv.prefix_cache.keep_states("seed", _rows())
     keys = _cached(kv, list(range(3 * PAGE)))
     for at in range(3):
         _saved(kv, first, keys[at])
     _saved(kv, second, keys[1])
     assert second.find(keys[2]) is None
-    end, groups = kv._match_capped(keys, 3)
+    end, groups = kv.prefix_cache._match_capped(keys, 3)
     assert (end, len(groups[0])) == (2 * PAGE, 2), "a hit past the shorter pool's state would skip tokens it never saw"
 
 
 def test_a_pool_sized_at_boot_keeps_its_states_in_the_pages_it_grew_to():
     kv = _manager()
     kv.config.grows_at_boot = True
-    states = kv.keep_states("state", _rows())
+    states = kv.prefix_cache.keep_states("state", _rows())
     kv.grow(4)
     keys = _cached(kv, list(range(PAGE)))
     pages = _saved(kv, states, keys[0], seed=3)
@@ -236,7 +236,7 @@ def test_evicting_a_page_before_a_state_counts_for_the_requests_that_wait():
     """The last page was filed while only the index held the page before it, so eviction can take that one first. A
     waiting request's hit then ends before the state, whose pages it stops asking for."""
     kv = _manager()
-    states = kv.keep_states("state", _rows())
+    states = kv.prefix_cache.keep_states("state", _rows())
     keys = _cached(kv, list(range(3 * PAGE)))
     kv._evict(1)
     last = kv._arena.acquire(1)
@@ -255,7 +255,7 @@ def test_evicting_a_page_before_a_state_counts_for_the_requests_that_wait():
 def test_evicting_a_state_counts_for_the_requests_that_wait(rows):
     """A waiting request stops asking for an evicted state's pages, and the room doesn't move to show it."""
     kv = _manager()
-    states = kv.keep_states("state", rows())
+    states = kv.prefix_cache.keep_states("state", rows())
     keys = _cached(kv, list(range(2 * PAGE)))
     name = states.unfiled(keys[1])
     states.file(name, states.reserve(name), keys[1])
@@ -271,9 +271,9 @@ def test_a_state_still_being_saved_stays_off_the_host_and_eviction_still_finds_e
     """Its name changes once it's filed, so nothing would find the copy. Evicting a state also leaves its KV page in the
     leaf heap twice, and a page whose copy to the host is still queued is passed over at first."""
     kv = test_kv_host_index._manager(max_num_pages=40, host_pages=64)
-    states = kv.keep_states("state", [torch.zeros(3 * test_kv_host_index.PAGE_SIZE * 2 * 4)])
+    states = kv.prefix_cache.keep_states("state", [torch.zeros(3 * test_kv_host_index.PAGE_SIZE * 2 * 4)])
     test_kv_host_index._serve(kv, "a", list(range(5 * test_kv_host_index.PAGE_SIZE + 2)))
-    key = kv.chain_key("a", "main", 5)
+    key = kv.prefix_cache.chain_key("a", "main", 5)
     name = states.unfiled(b"reply")
     pages = states.reserve(name)
     assert states.file(name, pages, key)
@@ -303,7 +303,7 @@ def _with_host(**pages) -> tuple[KVManager, object]:
         kv._cpu_pool.copied_in.extend(copies.gpu)
 
     kv._cpu_pool.write, kv._cpu_pool.copy_in = write, copy_in
-    return kv, kv.keep_states("state", [torch.zeros(3 * HOST_PAGE * 2 * 4)])
+    return kv, kv.prefix_cache.keep_states("state", [torch.zeros(3 * HOST_PAGE * 2 * 4)])
 
 
 def _filled(states, value: float) -> list[torch.Tensor]:
@@ -314,7 +314,7 @@ def _chat_on_host(kv: KVManager, states, saved_at: dict[int, float], prompt=PROM
     """Serve ``prompt``, save a state of each value at its page, end the request and copy it all to the host. Returns
     the keys of those pages."""
     test_kv_host_index._serve(kv, "a", prompt)
-    keys = {at: kv.chain_key("a", "main", at) for at in saved_at}
+    keys = {at: kv.prefix_cache.chain_key("a", "main", at) for at in saved_at}
     for at, value in saved_at.items():
         name = states.unfiled(keys[at])
         pages = states.reserve(name)
@@ -352,7 +352,7 @@ def test_a_chat_comes_back_from_the_host_with_its_recurrent_state():
     states.load(back, states.find(key))
 
     assert torch.equal(back[0], _filled(states, 5.0)[0]), "the state came back with other bytes"
-    assert states.longest(kv.chain_keys("b", "main", 6)) == 6, "a hit can't end where the state came back"
+    assert states.longest(kv.prefix_cache.chain_keys("b", "main", 6)) == 6, "a hit can't end where the state came back"
 
 
 @pytest.mark.parametrize("on_device, copied", [(0, 4), (6, 0)])
@@ -386,7 +386,7 @@ def test_a_second_request_waits_for_the_state_another_brings_back():
 def test_a_state_goes_to_the_host_whole():
     kv, states = _with_host()
     test_kv_host_index._serve(kv, "a", PROMPT)
-    key = kv.chain_key("a", "main", 6)
+    key = kv.prefix_cache.chain_key("a", "main", 6)
     kv._host_writes._allowance = allowance = StepAllowance(2 * kv.kv_cache.tensor[:, 0].nbytes)
     pages = states.reserve(states.unfiled(key))
     assert states.file(states.unfiled(key), pages, key)
@@ -448,14 +448,14 @@ def test_a_pool_that_owes_its_pages_doesnt_fetch_a_state_no_hit_could_lease():
     kv._cpu_pool.land()
     assert test_kv_host_index._ready(kv, "c")
     kv.admission._kept = 0
-    assert states.lease("c", kv.chain_keys("c", "main", 6))[0] == 6
+    assert states.lease("c", kv.prefix_cache.chain_keys("c", "main", 6))[0] == 6
 
 
 @pytest.mark.parametrize("ends", ["evicted mid-copy", "no room on the host"])
 def test_a_state_that_never_reaches_the_host_gives_its_pages_there_back(ends):
     kv, states = _with_host(host_pages=64 if ends == "evicted mid-copy" else 7)
     test_kv_host_index._serve(kv, "a", PROMPT)
-    key = kv.chain_key("a", "main", 6)
+    key = kv.prefix_cache.chain_key("a", "main", 6)
     pages = states.reserve(states.unfiled(key))
     assert states.file(states.unfiled(key), pages, key)
     states.copy_to_host(states.filed(key))
