@@ -104,7 +104,7 @@ Request fields on `/v1/audio/transcriptions`. Fields that are not OpenAI's go in
 
 Behind the [Dynamo worker](/reference/cli#dynamo), only `language`, `prompt`, `response_format`, `temperature` and `timestamp_granularities` reach the model, so the other fields above have no effect there.
 
-Deployment keys: `max_concurrent_requests` (64, or 12 in `qwen3_asr_split.yaml`), `resources.kv_cache.max_num_pages` and `cpu_offload_pages`, and `knobs: step_threads` ([Tuning](/asr#tuning)).
+Deployment keys: `max_concurrent_requests` (64, or 12 in `qwen3_asr_split.yaml`), `resources.kv_cache.max_num_pages`, `cpu_offload_pages` (Qwen3-ASR only, since a Whisper request reserves its pages before it starts), and `knobs: step_threads` ([Tuning](/asr#tuning)).
 
 ## Limits {#limits}
 

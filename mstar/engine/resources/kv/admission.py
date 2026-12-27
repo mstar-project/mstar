@@ -184,7 +184,7 @@ class KVAdmission:
             return None
         overrides = self._overrides[rid]
         prompt = overrides.pages(self._nodes, dict.fromkeys(overrides.loop_caps or (), 0), self._config)
-        if overrides.reserves_footprint(host_pages=self._cpu_pool is not None):
+        if overrides.reserves_footprint(host_moves=self._cpu_pool is not None and self._pool.lending):
             self._pool.classify(rid, guaranteed=True)
         pages = self.footprint(rid) if rid in self._pool.guaranteed else prompt
         capacity = self._config.request_pages
