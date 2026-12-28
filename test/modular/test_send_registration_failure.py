@@ -180,7 +180,7 @@ def _postprocess_worker(refuse, follower=False, **fields):
     """A worker whose postprocess runs for real, with the engine, graph runtime
     and transfer engine faked around it. The transfer engine refuses every
     tensor of the rids in ``refuse``, step after step."""
-    log = SimpleNamespace(stop_checked=[], routed=[], registered=[], sent=[], conductor=[])
+    log = SimpleNamespace(stop_checked=[], routed=[], registered=[], sent=[], conductor=[], ended=[])
 
     def check_stop(node_batch, cpu_outputs, host_rows=None):
         log.stop_checked.append(list(node_batch.request_ids))
@@ -194,6 +194,7 @@ def _postprocess_worker(refuse, follower=False, **fields):
         # like the engine's, reads each stopped rid's info
         finalize_stopped_requests=lambda nb, rids: [nb.per_request_info[r] for r in rids],
         step_finished=lambda batch, outputs, **kwargs: None,
+        stop_growing=lambda node, rids: log.ended.append((node, rids)),
     )
 
     def store(rids, outputs, signals, **kwargs):
@@ -240,6 +241,7 @@ def _postprocess_worker(refuse, follower=False, **fields):
         complete_and_route_batch=route,
         update_dynamic_loop_iters=lambda *a: None,
         send_outputs=send,
+        mark_partition_done=lambda rid, partition: None,
         get_rid_string=lambda rid: f"r{rid}",
         supports_inline_emit=False,
     )

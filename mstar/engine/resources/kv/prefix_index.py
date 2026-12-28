@@ -14,6 +14,7 @@ of this takes one of its own.
 import copy
 import heapq
 from collections.abc import Callable, Mapping, Sequence
+from itertools import pairwise
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -116,16 +117,24 @@ class PrefixIndex:
 
     def insert_run(self, keys: Sequence[bytes], pages: Sequence[int], parent: int | None) -> int:
         """Name ``pages`` by ``keys``, each under the one before and the first
-        under ``parent``. A key already indexed keeps its page, and the next key
-        goes under that page. Returns how many pages were inserted."""
+        under ``parent``. A key already indexed keeps its page. Where that isn't
+        the caller's, the caller doesn't hold it, so the next page is filed with
+        no parent. Returns how many pages were inserted."""
         inserted = 0
         for key, page in zip(keys, pages, strict=True):
-            if self.insert(key, page, parent):
-                inserted += 1
-            else:
-                page = self._by_key[key]
-            parent = page
+            inserted += self.insert(key, page, parent)
+            parent = page if self._by_key[key] == page else None
         return inserted
+
+    def link(self, pages: Sequence[int]) -> None:
+        """File each of ``pages``, a run one request holds, under the one before it where it has no parent, so
+        `evict` drops the end of the run first. A page another request holds too is left as it is, since it would
+        keep the one before it from being evicted once this request lets both go."""
+        for parent, page in pairwise(pages):
+            if self._parent[page] is None and self._arena.owners(page) == 2:
+                self._parent[page] = parent
+                self._children[parent] += 1
+                self._held_below[parent] += 1
 
     def page_for(self, key: bytes) -> int | None:
         # not `lookup`: this is not a hit, and must not re-stamp the page

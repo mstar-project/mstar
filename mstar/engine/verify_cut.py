@@ -4,8 +4,9 @@ A verify step emits a run of tokens per row: the ``accepted`` drafts its sampler
 (`mstar.engine.state.verify`). The model hands over the whole block, ``[n, k + 1]``, under its ``TokenStop.buffer``
 and as the stop check's `VERIFY_TOKENS`, with `VERIFY_ACCEPTED`. On the host, once the step has landed, the cut ends
 each row's run at its first stop id (unless the request's sampler sets ``ignore_eos``) and at the request's token
-budget, cuts the row's output to the run, and hands the stop check a `VERIFY_STOPPED` column. The budget is in
-tokens, while the decode loop counts steps, so the cut keeps each request's emitted count until its teardown.
+budget, cuts the row's output to the run, and adds two columns: `VERIFY_STOPPED` for the stop check and
+`VERIFY_EMITTED`, each run's length, for the log a dropped request is rebuilt from. The budget is in tokens, while the
+decode loop counts steps, so the cut keeps each request's emitted count until its teardown.
 
 The cut is the model's emitted output only. The arrays settle by ``accepted + 1`` in the step itself
 (`mstar.engine.state.settle`), whatever the cut emits: a row the cut stops is torn down.
@@ -29,9 +30,11 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# the stop check's buffers of a verify step: the block, the drafts kept per row, and the cut's verdict
+# the stop check's buffers of a verify step: the block, the drafts kept per row, and the cut's two columns, how many
+# tokens each row emits and whether it stops
 VERIFY_TOKENS = "verify_tokens"
 VERIFY_ACCEPTED = "verify_accepted"
+VERIFY_EMITTED = "verify_emitted"
 VERIFY_STOPPED = "verify_stopped"
 
 # seconds between acceptance log lines
@@ -140,8 +143,8 @@ class VerifyCut:
 
     def cut(self, host_rows: HostRows, request_infos: Mapping[int, object]) -> np.ndarray:
         """Each row's run: ``accepted + 1`` tokens, cut at its first stop id and at the budget its request has left.
-        Adds the `VERIFY_STOPPED` column to ``host_rows`` and returns the counts. A row whose request left the step
-        (no info) keeps its whole run and counts toward nothing."""
+        Returns the counts, and adds them to ``host_rows`` as `VERIFY_EMITTED`, beside `VERIFY_STOPPED`. A row whose
+        request left the step (no info) keeps its whole run and counts toward nothing."""
         request_ids = host_rows.request_ids
         n = len(request_ids)
         tokens = host_rows.buffers[VERIFY_TOKENS].reshape(-1, self.k + 1)[:n].numpy()
@@ -169,6 +172,7 @@ class VerifyCut:
         for i in live:
             rid = request_ids[i]
             emitted[rid] = emitted.get(rid, 0) + int(counts[i])
+        host_rows.buffers[VERIFY_EMITTED] = torch.from_numpy(counts)
         host_rows.buffers[VERIFY_STOPPED] = torch.from_numpy(stopped)
         self.spec.count(accepted[live] if len(live) < n else accepted)
         return counts

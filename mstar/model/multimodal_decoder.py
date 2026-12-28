@@ -211,9 +211,9 @@ def media_intake(
 
 
 class MultimodalDecoderModel(Model):
-    """An LLM whose sampler verifies drafts (`Sampler.verify`) takes the walks, rebuild policy and loop caps a verify
-    step needs from that declaration (`verify_draft_tokens`) and from when its steps are planned (`asynchronous`),
-    so a drafting model doesn't restate them."""
+    """An LLM whose sampler verifies drafts (`Sampler.verify`) takes the walks and loop caps a verify step needs
+    from that declaration (`verify_draft_tokens`) and from when its steps are planned (`asynchronous`), so a drafting
+    model doesn't restate them."""
 
     DECODE_LOOP = "decode_loop"
 
@@ -313,10 +313,6 @@ class MultimodalDecoderModel(Model):
                            text=self.TEXT_PROMPTS, async_scheduling=self.asynchronous)
 
     def rebuild_policies(self) -> dict[str, RebuildPolicy]:
-        # a rebuild row reprefills one sampled id a decode step, and a verify step emits a run: a drafting LLM never
-        # drops a request, and moves it to the host or asks again instead
-        if self.verify_draft_tokens:
-            return {}
         # A media prompt is rebuilt from host copies of its encoders' outputs, one embedding per pad. Its layout
         # places them, so a pad id sampled into the rebuild row's tail takes none and needs no `pad_ids`.
         media = media_walk_names(self.encoders)
