@@ -379,7 +379,7 @@ def test_a_newer_request_that_wrote_nothing_gives_back_its_allotment_before_an_o
     """Without a host pool, a newer request admitted but not yet prefilled holds an allotment and no pages. It
     keeps no ids, so it can't be dropped, and the older decode dropped itself for a page the newer one could give
     back by asking again."""
-    kv = _pool()
+    kv = _pool(growth_room=False)
     _running(kv, "r", 5, arrival=1)
     _request(kv, "n", 5, arrival=2)
     assert _ready(kv, "n") and kv._allotments["n"].remaining == 5
@@ -570,7 +570,7 @@ def test_a_request_its_moves_admitted_starts_while_an_older_return_holds_its_poo
     """make_room dropped w for b, and the drop admitted b. a, older than b, was dropped after that and became the
     oldest request in the pool, which held b's queue back. b never started, and a waited for the pages b's allotment
     holds."""
-    kv = _pool()
+    kv = _pool(growth_room=False)
     _running(kv, "x", 1, arrival=0)
     _running(kv, "a", 6, arrival=1)
     _running(kv, "w", 3, arrival=3)
@@ -595,7 +595,7 @@ def test_an_older_return_moves_a_request_its_moves_admitted_while_it_waits_for_a
     into the pages b's allotment holds. b waits at the LoRA pool behind f, and a holds f back at the KV pool. b holds
     pages it hasn't started on, but it wasn't counted as waiting holding pages, so make_room never moved it and
     nothing ran with pages free."""
-    kv = _pool()
+    kv = _pool(growth_room=False)
     _RUNNERS[id(kv)] = (kv, StepRunner({"kv": kv, "lora": _StubPool(8)}, node_resources={NODE: ["kv", "lora"]}))
     _running(kv, "x", 1, arrival=0)
     _running(kv, "a", 6, arrival=1)
@@ -658,7 +658,7 @@ def test_make_room_walks_again_once_a_running_request_lets_go_of_a_page_a_waitin
     while h holds them. h's removal leaves the room as it was, since s still holds every page h held, but moving s
     now frees them. The walk read only the refusals, the requests it could move and the host's room, none of which
     changed, so o waited until something else did."""
-    kv = _pool()
+    kv = _pool(growth_room=False)
     shared = list(range(3 * PAGE_SIZE))
     _running(kv, "x", 2, arrival=0)
     _running(kv, "o", 3, arrival=1)
