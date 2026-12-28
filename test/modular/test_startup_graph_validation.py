@@ -1190,8 +1190,8 @@ _INKLING2_CONFIGS = [p.name for p in SHIPPED_CONFIGS if p.name.startswith("inkli
 def test_inkling2_window_groups_hold_a_prompt_chunk_past_the_window(config_name, tmp_path, monkeypatch,
                                                                      _drop_stubbed_imports):
     """Inkling 2's sliding visits keep ~1,100 tokens of a 1M-token prompt that fills in chunks: its pools count one
-    chunk past each window (`PagedKVConfig.max_chunk_tokens`), so the shipped pools hold ~6 such prompts, where counting
-    the whole prompt in every window group would hold one."""
+    chunk past each window (`PagedKVConfig.max_chunk_tokens`), so the shipped pools hold one such prompt, where counting
+    the whole prompt in every window group would refuse it."""
     from mstar.model.base import declared_resources
     from mstar.model.inkling2.submodules import LLMSubmodule
 
