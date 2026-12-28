@@ -155,6 +155,30 @@ def vision_pair():
     return hf, sub, ragged
 
 
+def test_each_vision_block_is_a_compile_region_the_engine_finds(monkeypatch):
+    """The vision node compiles each block on its own (`compile_regions`), not its whole forward, and the
+    engine resolves every path it names to that block."""
+    from mstar.testing_utils.engine import make_engine, make_mgmt
+
+    config = VisionEncoderConfig.from_dict(VISION)
+    tower = Qwen3OmniVisionTower(config, attn_key=VISION_ATTN, array=VISION_TOKENS)
+    sub = VisionEncoderSubmodule(tower, Qwen3OmniModelConfig(vision=config))
+    regions = sub.compile_regions()
+    assert list(regions) == [f"model.blocks.{i}" for i in range(VISION["depth"])]
+    # no examples: a block needs a planned attention step, so it compiles in the capture warm-up
+    assert all(examples == [] for examples in regions.values())
+    assert sub.disable_torch_compile
+
+    forwards = [block.forward for block in tower.blocks]
+    compiled = []
+    monkeypatch.setattr(torch, "compile", lambda fn, **kwargs: compiled.append(fn) or fn)
+    engine = make_engine(
+        _device_capability=SimpleNamespace(is_available=True), _submodules={"vision_encoder": make_mgmt(sub)},
+    )
+    engine._compile_regions()
+    assert compiled == forwards
+
+
 def test_encoders_declare_ragged_attention():
     """Each encoder node gets one ragged resource with its tower's heads, and
     the Thinker and Talker keep their paged attention."""
