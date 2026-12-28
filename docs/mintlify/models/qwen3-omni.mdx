@@ -122,7 +122,7 @@ Request knobs go in `model_kwargs` on `/generate` and in `extra_body` on the Ope
 | `resources.thinker_kv.max_num_pages`, `cpu_offload_pages` | per config | Thinker KV pool in 128-token pages, and host pages a full pool moves a request to. |
 | `max_concurrent_requests` | unset | A full GPU pool moves a running request to the host pages. Where that can free nothing (no host pages, as in `large_kv`, or full ones), requests wait until they time out, so set the cap to the GPU pages over the pages of the longest request. For requests of up to 32k tokens: 8 for `large_kv`, 4 for the default, 2 for the H100 config. |
 | `model_kwargs.thinker_capture_batch_sizes` | `[1, 2, 4, 8, 16, 32, 64, 128]` | The Thinker's captured batch sizes for decode, prefill and mixed steps. The largest is how many requests the Thinker batches. A smaller one leaves graph memory and startup time to the other nodes on a shared GPU. |
-| `prefill_token_buckets` | `{Thinker: {prefill_text: [128 ... 2048], thinker_mixed: [128 ... 2048]}}` | The Thinker's captured token ladders: `prefill_text` for text and audio prefill steps, `thinker_mixed` for steps that carry decode rows beside a prompt chunk. A longer step runs eagerly, so a config that raises the Thinker's `max_batch_tokens` raises both. See [Config reference](/reference/config). |
+| `prefill_token_buckets` | `{Thinker: {prefill_text: [128 ... 2048], thinker_mixed: [128 ... 2048]}}` | The Thinker's captured token ladders: `prefill_text` for text and audio prefill steps, `thinker_mixed` for steps that carry decode rows beside a prompt chunk. Each ends at the first size that holds the Thinker's `max_batch_tokens`, so a config that raises it past 2,048 raises both ladders too. A longer step runs eagerly. See [Config reference](/reference/config). |
 | `resources.vision_attn.flashinfer_backend`, `resources.audio_attn.flashinfer_backend` | unset | The encoders' FlashInfer kernel, such as `cutlass`. Unset, the GPU's kernel table or FlashInfer's own `auto` picks. |
 
 </Accordion>
@@ -132,6 +132,6 @@ Request knobs go in `model_kwargs` on `/generate` and in `extra_body` on the Ope
 - `/v1/audio/speech` returns the audio of the model's spoken reply to `input`, not `input` read aloud. Use a TTS model to read text.
 - The Thinker batches at most 128 requests by default (`thinker_capture_batch_sizes`). Past that, requests queue.
 - The Talker batches at most 32 requests. Past that, requests queue, and a request's playback can pause when the Talker falls below real time.
-- An encoder step past its largest captured bucket (8192 vision patches, about one 1920x1080 image, or 4096 audio tokens) runs eagerly.
+- An encoder step past its largest captured bucket (8192 vision patches, about one 1920x1080 image, or 4096 audio tokens) runs eagerly. A video with more patches than the largest image (50176, or as few as 8192 under a lower `MSTAR_MAX_IMAGE_PIXELS`) is encoded in passes of at most that many, cut between its frames.
 - A clip under 1 s is zero-padded to a full chunk before the encoder's convolutions, so its embeddings differ from Hugging Face's for a clip encoded alone.
 - The Thinker's fused q/k norm and RoPE run in fp32 and round once, so outputs are close to Hugging Face's but not bit-exact.

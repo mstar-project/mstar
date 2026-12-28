@@ -72,8 +72,6 @@ def _stub_wrapper(monkeypatch):
     _RecordingWrapper.built = []
     monkeypatch.setattr(cross_mod, "FlashInferPrefillWrapper", _RecordingWrapper)
     monkeypatch.setattr(cross_mod, "FlashInferDecodeWrapper", _RecordingDecodeWrapper)
-    # WorkspacePool allocates this many MB per (label, slot)
-    monkeypatch.setenv("MSTAR_WORKSPACE_BUFFER_MB", "1")
 
 
 def _manager() -> cross_mod.FlashInferCrossManager:

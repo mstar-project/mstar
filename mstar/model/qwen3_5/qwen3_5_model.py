@@ -27,7 +27,7 @@ from mstar.model.base import KVLabel, ProcessPromptOutput, TensorAndMetadata
 from mstar.model.components.lora.modules import LoraRoot
 from mstar.model.components.mrope import image_position_advance
 from mstar.model.keys import MIXED, PREFILL_TEXT
-from mstar.model.media_limits import read_image
+from mstar.model.media_limits import largest_image_patches, read_image
 from mstar.model.multimodal import (
     VIDEO,
     BytePatchNormalizer,
@@ -217,8 +217,8 @@ class Qwen3_5DenseModel(MultimodalDecoderModel):
 
     def _vision_segment_ceiling(self) -> int:
         """Segments a captured block loop's plan holds. A segment per image, not per request: the resize floors each
-        image at `shortest_edge` pixels. A video frame group has no floor; a step with more segments runs the block
-        loop eagerly (`PackedBlockLoopEncoder._fits_capture`)."""
+        image at `shortest_edge` pixels. A video frame group has no floor; a pass with more segments runs the block
+        loop eagerly (`PackedBlockLoopEncoder._fits_replay`)."""
         from mstar.model.qwen3_5.submodules import VisionEncoderSubmodule
 
         processor = self.image_processor
@@ -441,10 +441,10 @@ class Qwen3_5DenseModel(MultimodalDecoderModel):
     # A decode step verifies k drafts and emits a run of 1 to k + 1 tokens,
     # which the engine's token cut ends at a stop id and the budget
     # (`TokenStop.verify_walk`); the next step's anchor is the run's last
-    # token, routed. No mixed step, no prefix keys and no rebuild: a verify step
-    # runs one block on every row, and a cached page's last MTP row was written
+    # token, routed. No mixed step and no prefix keys: a verify step runs one
+    # block on every row, and a cached page's last MTP row was written
     # with the token after the page, which a hit's prompt may not share. The
-    # walks, rebuild policy and loop caps follow from the sampler's `verify`
+    # walks and loop caps follow from the sampler's `verify`
     # (`MultimodalDecoderModel.verify_draft_tokens`); the prefix keys are here.
 
     def kv_labels(self) -> dict[str, dict[str, KVLabel]]:
@@ -523,6 +523,8 @@ class Qwen3_5DenseModel(MultimodalDecoderModel):
             logger.info("Loaded Qwen3.5 vision tower onto %s", device)
             return VisionEncoderSubmodule(
                 tower, self.vision_config, self.encoder(node_name).output, self.pixel_normalizer(),
+                # an image can't be cut
+                max_pass_patches=largest_image_patches(self.image_processor),
             )
 
         from mstar.model.qwen3_5.weight_loader import load_qwen3_5_weights

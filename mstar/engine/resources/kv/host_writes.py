@@ -1,9 +1,9 @@
 """Copying cached device pages to the host before the device evicts them.
 
-A page is queued once a release leaves it to the device's prefix index alone. After a step's outputs are
-sent, up to a step's share of queued pages is copied to the host, each page's missing ancestors first, so
-every page lands on the host under its parent. Eviction takes queued pages last, and cancels the copy of a
-page it reuses mid-copy.
+A page is queued once a release leaves it to the device's prefix index alone. The queued pages are copied in
+pieces: one after a step's outputs are sent, then one after another while the worker waits for the device. Each
+page's missing ancestors go first, so every page lands on the host under its parent. Eviction takes queued pages
+last, and cancels the copy of a page it reuses mid-copy.
 
 Every method but `launch` runs under the manager's lock.
 """
@@ -20,9 +20,9 @@ from mstar.engine.resources.kv.prefix_index import PrefixIndex
 
 logger = logging.getLogger(__name__)
 
-# `_WRITE_PAGES_PER_STEP` bounds the copies a step launches from the host for cached pages, one per page at most (about
+# `_WRITE_PAGES` bounds the copies launched from the host at once for cached pages, one per page at most (about
 # 0.1 ms of host time at 16).
-_WRITE_PAGES_PER_STEP = 16
+_WRITE_PAGES = 16
 
 
 @dataclass
@@ -59,6 +59,8 @@ class HostWrites:
         self._image_ends: set[bytes] = set()
         self._writing: dict[bytes, HostWrite] = {}
         self._in_flight: list[HostWrite] = []
+        # `commits` at the newest step the worker has seen finish
+        self.done = 0
 
     def queue(self, key: bytes | None) -> None:
         if key is not None and key not in self._image_ends:
@@ -81,17 +83,17 @@ class HostWrites:
             if write is not None and (write.event is None or not write.event.query()):
                 write.cancelled.add(key)
 
-    def take(self, done: int) -> HostWrite | None:
-        """Queued pages to copy, as many as the step's allowance has room for, among those queued by commit ``done``
+    def take(self) -> HostWrite | None:
+        """Queued pages to copy, as many as the allowance has room for, among those queued by commit ``done``
         or earlier. Each page comes after its ancestors that have no copy on the host and none on the way."""
         left = self._allowance.left
-        per_step = min(_WRITE_PAGES_PER_STEP, max(1, left // self._page_bytes)) if left else 0
+        per_step = min(_WRITE_PAGES, max(1, left // self._page_bytes)) if left else 0
         keys: list[bytes] = []
         taken: set[bytes] = set()
         anchors: set[int] = set()
         while self.queued and len(keys) < per_step:
             key, commits = next(iter(self.queued.items()))
-            if commits > done:
+            if commits > self.done:
                 break
             chain, anchor = self._unwritten_chain(key, taken)
             room = per_step - len(keys)
@@ -179,6 +181,10 @@ class HostWrites:
     @property
     def landing(self) -> bool:
         return bool(self._in_flight)
+
+    @property
+    def last_event(self) -> torch.cuda.Event:
+        return self._in_flight[-1].event
 
     def host_pages_held(self) -> list[int]:
         """The host pages the writes in flight hold, once per reference."""

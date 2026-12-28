@@ -493,7 +493,6 @@ def test_rocm_flashinfer_splits_a_combined_walk_with_its_decode_kernel_choice(ro
     assert type(manager) is FlashInferManager
     built = {}
     monkeypatch.setattr(flashinfer_module, "FlashInferMixedWrapper", lambda **kw: built.update(kw))
-    manager._workspaces = types.SimpleNamespace(get=lambda label, slot: None)
     bucket = BucketKey(graph_walk="mixed", bs=4, num_tokens=16)
     manager._cg_wrapper(SlotLease(slot=0, bucket=bucket), "main", 4, force_prefill=True)
     assert (built["use_tensor_cores"], built["backend"], built["max_prefill_rows"]) == (False, "fa2", 2)

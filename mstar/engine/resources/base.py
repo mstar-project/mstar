@@ -23,7 +23,7 @@ if TYPE_CHECKING:
         PiecewiseAcceleratorGraphConfig,
         PiecewiseConfigType,
     )
-    from mstar.engine.resources.attn.workspace import WorkspacePool
+    from mstar.engine.resources.attn.workspace import Workspace
     from mstar.engine.resources.context_parallel import ContextParallel
     from mstar.engine.resources.kv.transfer import TransferEngineInfo
     from mstar.model.submodule_base import NodeInputs
@@ -215,20 +215,20 @@ class Rebuild(NamedTuple):
     sampled: Sequence[int]
 
 
-# What a step may queue for the host. The device has one device-to-host copy engine, which runs copies in the order
-# they were queued whatever their stream or priority, and the copies queue behind the step's own output copy. This
-# bounds how long a step's copies to the host hold the copy engine before the next step's output copy can run (about
+# What may be queued for the host at once. The device has one device-to-host copy engine, which runs one copy at a
+# time, whatever their streams' priorities. This bounds how long a step's output copy waits behind the others (about
 # 1 ms on an H100).
-_WRITE_BYTES_PER_STEP = 32 << 20
+_WRITE_BYTES = 32 << 20
 
 
 class StepAllowance:
     """What a step may still queue for the host once its outputs are sent, shared by every copy to the host on the
     device: the worker's host copies for rebuilds first, then each pool's cached pages. The engine refills it once
     the pools have taken theirs, and the worker refills it for its host copies on a pass of its loop that runs no
-    step, once its last copy has landed."""
+    step, once its last copy has landed. While the worker waits for the device, cached pages go on in pieces of the
+    same size (`Resource.start_host_copy`)."""
 
-    def __init__(self, nbytes: int = _WRITE_BYTES_PER_STEP) -> None:
+    def __init__(self, nbytes: int = _WRITE_BYTES) -> None:
         self._per_step = nbytes
         self.left = nbytes
 
@@ -430,9 +430,15 @@ class Resource(ResidentHooks, ABC):
         return False
 
     def after_output_copy(self, step: ResourceStep) -> None:
-        """Called on the worker's main thread once ``step`` has finished on the device and its outputs are
-        sent. A copy to the host queued here runs behind that step's own output copy."""
+        """Called on the worker's main thread once ``step`` has finished on the device and its outputs, if any
+        leave, are sent. A copy to the host queued here runs behind that step's own output copy."""
         return
+
+    def start_host_copy(self) -> torch.Event | None:
+        """Called on the worker's main thread while it waits for the device or has no step to run. Start the next
+        piece of the copies to the host that wait, unless one is still running, and return the event the running
+        piece lands at. None when none waits, or when a piece would wait for more than itself."""
+        return None
 
     def complete_cached_walk(self, rid: str, node_name: str, graph_walk: str) -> None:
         """Called for a walk the cache served whole, since that walk never admits or commits."""
@@ -539,12 +545,18 @@ class Resource(ResidentHooks, ABC):
         would take nothing for it, and the request may then start wherever it stands in this resource's queue."""
         return 0
 
-    def bind_oldest_return(self, is_oldest_return: Callable[[str], bool]) -> None:
-        """Provide the predicate for the oldest asker waiting to return on this resource."""
+    def bind_oldest(self, is_oldest: Callable[[str], bool], is_oldest_return: Callable[[str], bool]) -> None:
+        """Provide the predicates for the oldest live request to have asked this resource, and for that request while
+        it waits to return."""
         return
 
     def unreserve(self, rid: str) -> None:
         """Give back what `reserve` took, because another resource ``rid`` asks didn't fit."""
+        return
+
+    def stop_growing(self, rid: str) -> None:
+        """``rid``'s reply ended before its loop's cap, so it takes no more here. It keeps what it holds until
+        `remove_request`, which another partition's work can put off."""
         return
 
     def grew_since(self, mark: object) -> bool:
@@ -683,8 +695,11 @@ class Resource(ResidentHooks, ABC):
         ``supports_preplan``; this flag extends that to a runner that has no
         pre-plan path but still replays such a resource — notably the piecewise
         runner — and makes ``_exec_per_request`` fence before it reuses a slot,
-        since its sub-steps all run inside one step. Off by default; a resource
-        opts in only if it has this hazard.
+        since its sub-steps all run inside one step. A forward that calls a region
+        several times in one step has it planned on the same slot each time, with
+        no fence: there the resource waits for its last copy itself, as the
+        FlashInfer wrappers do. Off by default; a resource opts in only if it has
+        this hazard.
         """
         return False
 
@@ -792,9 +807,8 @@ class Resource(ResidentHooks, ABC):
         what a captured graph reads keeps its address. Called once, by the engine."""
         # A no-op is safe for a resource that never reallocates what a graph reads once it
         # is allocated (at build, in `build_accelerator_graph_buffers`, or at a bucket's first
-        # plan during sizing). The one kind a plan grows is a FlashInfer workspace:
-        # `AttentionResource` seals the pools they come from, and the dense backend's own,
-        # outside a pool, is never captured.
+        # plan during sizing). The one kind a plan grows is a FlashInfer workspace, which
+        # `AttentionResource` and the DSA resource seal.
         return
 
     def post_warmup_validate(self):
@@ -825,10 +839,9 @@ class AttentionResource(Resource):
 
     _default_label: str = "main"
     _default_layer_idx: int | None = None
-    # FlashInfer's float workspaces, on a resource that plans FlashInfer. Kept here so the
-    # seal is too: a workspace grows at a plan that overflows it, which past capture would
-    # free memory a graph reads.
-    _workspaces: WorkspacePool | None = None
+    # FlashInfer's float workspace, on a resource that plans FlashInfer. `seal_capture_buffers`
+    # below seals it for every subclass.
+    _workspace: Workspace | None = None
 
     @property
     def default_label(self) -> str:
@@ -847,8 +860,8 @@ class AttentionResource(Resource):
         self._default_layer_idx = None
 
     def seal_capture_buffers(self) -> None:
-        if self._workspaces is not None:
-            self._workspaces.seal()
+        if self._workspace is not None:
+            self._workspace.seal()
 
 
 class PublishedInfo(ABC):

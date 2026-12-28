@@ -38,7 +38,9 @@ from test_kv_prefix_offload import _commit, _step
 from mstar.engine.resources import StepAllowance
 from mstar.engine.resources.kv.config import KVReqConfig
 from mstar.engine.resources.kv.manager import KVManager
+from mstar.engine.resources.runner import StepRunner
 from mstar.model.submodule_base import ARNodeInputs
+from mstar.testing_utils.engine import make_engine
 
 B_PROMPT = SHARED + list(range(500, 500 + 2 * PAGE_SIZE))
 # shares no page with `_offloaded`'s prompt
@@ -211,6 +213,65 @@ def test_a_step_writes_at_most_its_share_and_the_rest_waits_for_later_steps():
     assert kv._cpu_pool.written_out == pages[:4], "the pages over a step's share didn't wait for the next step"
 
 
+def test_the_rest_goes_in_pieces_while_the_worker_waits_for_the_device():
+    kv = _manager()
+    kv._host_writes._allowance = allowance = StepAllowance(2 * kv.kv_cache.tensor[:, 0].nbytes)
+    keys = _cached(kv, "a", A_PROMPT)
+    written = kv._cpu_pool.written_out
+    assert kv.start_host_copy() is kv._cpu_pool.events[-1] and len(written) == 2, (
+        "a step's output copy could wait behind two pieces"
+    )
+
+    for total in (4, 6):
+        kv._cpu_pool.land()
+        allowance.refill()
+        assert kv.start_host_copy() is kv._cpu_pool.events[-1] and len(written) == total
+    kv._cpu_pool.land()
+
+    assert kv.start_host_copy() is None and _on_host(kv, keys) == 6, "a landed piece wasn't filed on the host"
+
+
+def test_the_engine_starts_each_piece_with_a_full_allowance():
+    kv = _manager()
+    allowance = StepAllowance(2 * kv.kv_cache.tensor[:, 0].nbytes)
+    kv._host_writes._allowance = allowance
+    engine = make_engine(host_allowance=allowance, _runner=StepRunner({"kv": kv, "other": _manager()}))
+    _cached(kv, "a", A_PROMPT)
+    allowance.refill()
+
+    for total in (4, 6):
+        kv._cpu_pool.land()
+        assert engine.start_host_copy() is kv._cpu_pool.events[-1] and len(kv._cpu_pool.written_out) == total
+
+
+@pytest.mark.parametrize("copying", [False, True])
+def test_no_piece_starts_while_a_request_moves(monkeypatch, copying):
+    """A write waits for the copies of a move, a whole request's pages, so waiting for a piece would hold up a step's
+    outputs for all of them."""
+    kv = _manager()
+    if copying:
+        _cached(kv, "a", A_PROMPT)
+    else:
+        _serve(kv, "a", A_PROMPT + [1, 2])
+        kv.remove_request("a")
+        kv._host_writes.done = kv._host_writes.commits
+    monkeypatch.setattr(type(kv._cpu_pool), "moving", True)
+    assert kv.start_host_copy() is None
+
+    monkeypatch.setattr(type(kv._cpu_pool), "moving", False)
+    assert kv.start_host_copy() is not None
+
+
+def test_a_step_that_finds_nothing_to_copy_still_counts_as_finished():
+    kv = _manager()
+    _serve(kv, "a", A_PROMPT + [1, 2])
+    step = _commit(kv)
+    kv.after_output_copy(step)
+    kv.remove_request("a")
+
+    assert kv.start_host_copy() is not None, "the pages a finished step wrote waited for one more step"
+
+
 def test_a_page_is_copied_only_once_a_step_committed_after_it_has_finished():
     kv = _manager()
     _cached(kv, "x", C_PROMPT)
@@ -220,6 +281,8 @@ def test_a_page_is_copied_only_once_a_step_committed_after_it_has_finished():
     kv.remove_request("a")
 
     kv.after_output_copy(earlier)
+    _land(kv)
+    assert kv.start_host_copy() is None, "a wait copied a page that a step still running may write"
     assert len(kv._cpu_pool.written_out) == written, "a page was copied once a step committed before it finished"
     _step(kv)
 

@@ -349,6 +349,8 @@ class _FlashInferRaggedPrefillBase(_RaggedPrefillBase):
         super().__init__(num_qo_heads, num_kv_heads, head_dim, **kwargs)
         self.padded_head_dim = padded_head_dim(head_dim)
         self._workspace = workspace_buffer
+        # recorded once the last plan's copy out of FlashInfer's page-locked buffer is queued
+        self._staged = torch.cuda.Event() if torch.device(self.device).type == "cuda" else None
 
         import flashinfer
 
@@ -396,6 +398,10 @@ class _FlashInferRaggedPrefillBase(_RaggedPrefillBase):
     def _plan_kernel(
         self, cu: torch.Tensor, kv_cu: torch.Tensor, total_tokens: int, causal: bool,
     ) -> None:
+        if self._staged is not None:
+            # A plan writes the one page-locked buffer FlashInfer keeps per wrapper. The last
+            # plan's copy out of it is long done, unless one step plans the wrapper twice.
+            self._staged.synchronize()
         # FlashInfer's cuDNN backend (auto's pick on Blackwell) sizes its kernel by the longest
         # segments, which a captured launch keeps: under a graph every plan names the bucket's,
         # so a replay over longer segments than the capture's still reads them all. AMD's
@@ -415,6 +421,8 @@ class _FlashInferRaggedPrefillBase(_RaggedPrefillBase):
             q_data_type=self.q_data_type,
             **bounds,
         )
+        if self._staged is not None:
+            self._staged.record(torch.cuda.current_stream(self.device))
 
     def _pad_head_dim(self, t: torch.Tensor) -> torch.Tensor:
         if t.shape[-1] == self.padded_head_dim:

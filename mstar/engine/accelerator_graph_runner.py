@@ -767,7 +767,7 @@ class AcceleratorGraphRunner:
     ):
         """``head_shards`` is the node's `EngineResourceInfo.head_shards`.
         ``token_ladders``: the serving config's ``prefill_token_buckets``
-        for this node, applied to its packed captures under ``step_tokens``
+        for this node. Its packed captures run to ``step_tokens`` at most
         ((walk, the capture's widest batch) -> the most tokens the scheduler
         gives such a step, None for no budget; `apply_token_ladders`)."""
         self._submodule_name = submodule_name
@@ -783,10 +783,9 @@ class AcceleratorGraphRunner:
             check_capture(
                 getattr(submodule, "state_handles", {}), {config.capture_graph_walk, *config.replay_graph_walks},
             )
-        if token_ladders:
-            apply_token_ladders(
-                submodule_name, self._capture_configs, token_ladders, step_tokens, self._batch_sizes,
-            )
+        apply_token_ladders(
+            submodule_name, self._capture_configs, token_ladders or {}, step_tokens, self._batch_sizes,
+        )
         self._resources = resources
         self._step_runner = step_runner
         self._device = device
@@ -1040,9 +1039,8 @@ class AcceleratorGraphRunner:
         Every bucket is warmed rather than the first in capture order: that
         order leads with batch size, so it can open on a decode bucket while a
         one-row prefill of thousands of tokens peaks far higher. And every slot: a
-        slot's first plan builds state of its own (FlashInfer's graph wrappers
-        and their workspace, 750 MiB for the Talker's second slot), which has
-        to be spent before free memory is read.
+        slot's first plan builds state of its own (FlashInfer's graph wrappers),
+        which has to be spent before free memory is read.
         """
         # walk -> the buckets of it captured so far
         captured: dict[tuple, list[CaptureCost]] = {}
@@ -2665,12 +2663,14 @@ class PiecewiseAcceleratorGraphRunner:
         """The bucket this batch would replay on, asked before the forward.
 
         Same question ``run`` settles per call, answered early so the outer
-        ``declare_step`` can plan the region's resources against it.
+        ``declare_step`` can plan the region's resources against it. A region
+        with ``eager_fallback`` plans its own step with no graph too, so it
+        takes the slot without a bucket.
         """
         data = self._resolve(batch_size, total_tokens)
-        return None if data is None else SlotLease(
-            slot=self._current_slot, bucket=data.bucket
-        )
+        if data is None and not self._config.eager_fallback:
+            return None
+        return SlotLease(slot=self._current_slot, bucket=None if data is None else data.bucket)
 
     def run(
         self,
@@ -2679,6 +2679,7 @@ class PiecewiseAcceleratorGraphRunner:
         seq_lens: list[int] | None = None,
         real_bs: int | None = None,
         label_seq_lens: dict[str, list[int]] | None = None,
+        eager: bool = False,
     ) -> PiecewiseOutput:
         """Replay the captured region for these real inputs.
 
@@ -2694,10 +2695,11 @@ class PiecewiseAcceleratorGraphRunner:
         With no captured graph for the shape and ``config.eager_fallback``, the
         region runs eagerly on ``static_inputs`` as given, its step declared,
         planned and committed over the real rows alone: the caller's path is the
-        same either way.
+        same either way. ``eager`` asks for that whatever graph fits, for rows a
+        replay's plan can't hold.
 
-        A ``one_row_per_step`` region replays the step as one row named by its
-        first request, however many requests or segments it is passed, with its lean
+        A ``one_row_per_step`` region replays what it is given as one row named by the
+        first request, however many requests or segments that holds, with its lean
         resources lean (``can_lease``): every row must let them.
 
         ``label_seq_lens`` is for a region whose step plans several ragged
@@ -2735,7 +2737,7 @@ class PiecewiseAcceleratorGraphRunner:
 
         is_packed = self._config.get_config_type() == PiecewiseConfigType.PACKED
         real_total_tokens = sum(seq_lens) if seq_lens is not None else None
-        data = self._resolve(real_bs, real_total_tokens if is_packed else None)
+        data = None if eager else self._resolve(real_bs, real_total_tokens if is_packed else None)
         if data is None:
             if not self._config.eager_fallback:
                 raise RuntimeError(

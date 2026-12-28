@@ -35,9 +35,7 @@ def manager(monkeypatch):
         num_layers=1, head_dim=8, num_qo_heads=1, num_kv_heads=1, page_size=16, max_num_pages=4,
         max_seq_len=64,
     )
-    manager = flashinfer.FlashInferManager("kv", torch.device("cpu"), torch.float32, kv_config)
-    manager._workspaces = types.SimpleNamespace(get=lambda label, slot: None)
-    return manager
+    return flashinfer.FlashInferManager("kv", torch.device("cpu"), torch.float32, kv_config)
 
 
 def _lease(walk: str, bs: int, num_tokens: int) -> SlotLease:
