@@ -160,6 +160,30 @@ def vision_pair():
     return hf, sub, ragged
 
 
+def test_each_vision_block_is_a_compile_region_the_engine_finds(monkeypatch):
+    """The vision node compiles each block on its own (`compile_regions`), not its whole forward, and the
+    engine resolves every path it names to that block."""
+    from mstar.testing_utils.engine import make_engine, make_mgmt
+
+    config = VisionEncoderConfig.from_dict(VISION)
+    tower = Qwen3OmniVisionTower(config, attn_key=VISION_ATTN, array=VISION_TOKENS)
+    sub = VisionEncoderSubmodule(tower, Qwen3OmniModelConfig(vision=config))
+    regions = sub.compile_regions()
+    assert list(regions) == [f"model.blocks.{i}" for i in range(VISION["depth"])]
+    # no examples: a block needs a planned attention step, so it compiles in the capture warm-up
+    assert all(examples == [] for examples in regions.values())
+    assert sub.disable_torch_compile
+
+    forwards = [block.forward for block in tower.blocks]
+    compiled = []
+    monkeypatch.setattr(torch, "compile", lambda fn, **kwargs: compiled.append(fn) or fn)
+    engine = make_engine(
+        _device_capability=SimpleNamespace(is_available=True), _submodules={"vision_encoder": make_mgmt(sub)},
+    )
+    engine._compile_regions()
+    assert compiled == forwards
+
+
 def test_encoders_declare_ragged_attention():
     """Each encoder node gets one ragged resource with its tower's heads, and
     the Thinker and Talker keep their paged attention."""
@@ -423,12 +447,13 @@ def test_a_vision_row_refuses_pixels_its_grid_does_not_count(vision_pair):
         sub.prepare_inputs("prefill_vision", _fwd(grid=[1, 4, 6]), {"pixel_values": [torch.randn(20, patch_numel)]})
 
 
-def test_two_requests_in_one_vision_step_each_get_their_rows(vision_pair):
+@pytest.mark.parametrize("replayed", [False, True], ids=["eager", "replayed"])
+def test_two_requests_in_one_vision_step_each_get_their_rows(vision_pair, replayed):
     """Packed in one step, each request gets its own slice of the embeddings
-    and of every deepstack feature. Qwen3-Omni serves one request a step; this
-    pins the shared encoder's split (Qwen3.5 packs eight) on the outputs a
-    tower with deepstack adds."""
+    and of every deepstack feature, the block loop run eagerly or replayed
+    once for both."""
     hf, sub, ragged = vision_pair
+    assert sub.max_batch_size("prefill_vision") > 1
     patch_numel = 3 * VISION["temporal_patch_size"] * VISION["patch_size"] ** 2
     grids = [[1, 4, 6], [3, 4, 4]]
     pixels = [torch.randn(math.prod(g), patch_numel) for g in grids]
@@ -440,12 +465,27 @@ def test_two_requests_in_one_vision_step_each_get_their_rows(vision_pair):
     ragged.plan(step)
     with torch.no_grad(), _opened(sub, step, "ab"):
         packed = sub.preprocess("prefill_vision", None, rows)
-        out = sub.forward_batched("prefill_vision", _engine_inputs("ab"), **packed)
+        engine_inputs, runner = _engine_inputs("ab"), RegionRunner(sub)
+        engine_inputs.piecewise_runners = {VISION_BLOCK_LOOP: runner}
+        if replayed:
+            engine_inputs.piecewise_leases = {VISION_BLOCK_LOOP: object()}
+        out = sub.forward_batched("prefill_vision", engine_inputs, **packed)
+        assert [c["request_ids"] for c in runner.calls] == ([["a", "b"]] if replayed else [])
         for rid, p, g in zip("ab", pixels, grids, strict=True):
             want = hf(p, grid_thw=torch.tensor([g]))
             torch.testing.assert_close(out[rid]["vision_embeds"][0], want.pooler_output, atol=1e-4, rtol=1e-4)
             for got, ref in zip(out[rid]["deepstack"], want.deepstack_features, strict=True):
                 torch.testing.assert_close(got, ref, atol=1e-4, rtol=1e-4)
+
+
+def test_vision_requests_share_a_step_up_to_what_one_replay_takes(vision_pair):
+    """The scheduler's patches and frames of a step are a replay's, and a request's are what it runs."""
+    _, sub, ragged = vision_pair
+    patches, frames = sub.step_capacity("prefill_vision")
+    assert patches == sub.BLOCK_LOOP_PATCH_BUCKETS[-1] and frames == ragged.max_segments_per_step
+    assert sub.step_load("prefill_vision", _fwd(grid=[2, 4, 6])) == (48, 2)
+    row = SimpleNamespace(input_seq_len=patches // 2, resource_step_info={"main": (patches // 2,)})
+    assert sub._fits_capture([row] * 2) and not sub._fits_capture([row] * 3)
 
 
 def test_vision_capture_refuses_more_frames_than_a_replay_plans(vision_pair):
