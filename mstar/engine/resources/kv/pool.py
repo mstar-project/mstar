@@ -15,17 +15,18 @@ if TYPE_CHECKING:
 
 @dataclass(slots=True)
 class Allotment:
-    """Pages an admitted request may take from free and evictable pages: the pages it asked for, less the
-    cache hits another request holds, and less what a window doesn't hold once its prompt is written. A
-    guaranteed request's hits come off when its lease is converted.
-
-    ``next_pages`` counts the pages the request takes next past it (`Pool.takes_next`).
-    ``remaining`` is its share of `Pool.unused`. ``taken_back`` counts the pages of ``remaining`` a guaranteed request
-    took back from borrowers, which it writes first and lends no more, and ``lends`` is its share of `Pool.borrowable`:
-    the rest of ``remaining`` for a guaranteed request in a pool whose requests the worker moves (`Pool.lending`), and
-    none otherwise. ``for_state`` counts the pages of it that stand for a recurrent state the request holds until its
-    prefill loads it (`StatePages.hold`). ``grown_from`` and ``grown_took`` are for `Pool.undo_growth`: the allotment's
-    pages before its last undoable growth, and how many pages of that growth it took back from what it lent."""
+    """The pages an admitted request may take from the free and evictable ones: what it asked for, less the cache hits
+    another request holds, and less what a window no longer holds once its prompt is written. A guaranteed request's
+    hits come off only once its lease becomes its stream's pages."""
+    # `next_pages` counts the pages the request takes next past the allotment (`Pool.takes_next`).
+    # `remaining` is its share of `Pool.unused`.
+    # `taken_back` counts the pages of `remaining` a guaranteed request took back from borrowers. It writes them first
+    #   and lends them no more.
+    # `lends` is its share of `Pool.borrowable`: the rest of `remaining`, for a guaranteed request in a pool that lends.
+    # `for_state` counts the pages that stand for a recurrent state the request holds until its prefill loads it
+    #   (`StatePages.hold`).
+    # `grown_from` and `grown_took` are for `Pool.undo_growth`: `pages` before the last undoable growth, and how many
+    #   pages of that growth it took back.
     pages: int
     next_pages: int = 0
     remaining: int = 0
@@ -95,7 +96,7 @@ class Pool:
     # Room
 
     def room(self) -> int:
-        """The free and evictable pages that no allotment and no shared window page keeps. Below 0 once pages that
+        """The free and evictable pages that no allotment and no shared window page keeps. Below 0 while pages that
         guaranteed requests lent are taken."""
         evictable = 0 if self._index is None else len(self._index.evictable())
         return self._arena.num_free + evictable - self.unused - self.shared
@@ -112,15 +113,13 @@ class Pool:
     def held(self, rid: str) -> int:
         """The pages of ``rid``'s allotment that it holds."""
         allotment = self.allotments.get(rid)
-        return sum(
-            len(stream.pages()) + len(stream.leased()) + len(stream.hold or ()) - len(stream.lent)
-            for stream in self._streams.get(rid, {}).values()
-        ) + (0 if allotment is None else allotment.for_state)
+        streams = self._streams.get(rid, {}).values()
+        held = sum(stream.num_held() - len(stream.lent) for stream in streams)
+        return held + (0 if allotment is None else allotment.for_state)
 
     def frees(self, rids: Collection[str]) -> int:
-        """The room moving ``rids`` off the device would make: the pages of their streams that would reach the free
-        list or the evictable set, what their unused allotments hold back from borrowers, and the room `shared` kept
-        for the window pages they release that another stream still holds."""
+        """The room moving ``rids`` off the device would make: their pages that would become free or evictable, what
+        their unused allotments hold back from borrowers, and the room `shared` kept for window pages they share."""
         released: Counter = Counter()
         windows: Counter = Counter()
         for rid in rids:
@@ -181,8 +180,8 @@ class Pool:
         self._changes += 1
 
     def grow(self, rid: str, pages: int, undoable: bool = False) -> None:
-        """Let ``rid`` take ``pages`` more, first out of what it lends. `undo_growth` can undo the last ``undoable``
-        one."""
+        """Let ``rid`` take ``pages`` more, first out of what it lends. `undo_growth` undoes the last ``undoable``
+        growth."""
         # A request past its allotment holds more than ``allotment.pages``, so ``pages`` add to what it holds.
         allotment = self.allotments[rid]
         taken = min(pages, allotment.lends)
@@ -206,8 +205,8 @@ class Pool:
         self.recount(rid)
 
     def resize(self, rid: str, by: int) -> None:
-        """Change ``rid``'s allotment by the pages its streams gain or lose. The caller recounts once they have,
-        unless both changed alike."""
+        """Change ``rid``'s allotment by ``by`` pages. The caller recounts after, unless ``rid``'s streams gained or
+        lost as many."""
         allotment = self.allotments[rid]
         allotment.pages = max(0, allotment.pages + by)
 
@@ -222,16 +221,15 @@ class Pool:
     def release(
         self, rid: str, stream: "CacheStream", pages: list[int], refund: bool = True, *, windows: Collection[int],
     ) -> None:
-        """Release ``pages`` of ``stream``. The caller takes them off the stream (or drops it) and recounts.
+        """Release ``pages`` of ``stream``. The caller takes them off the stream, or drops it, and recounts.
 
-        A page not in ``stream.lent`` shrinks the allotment by one when its release leaves
-        the page neither free nor evictable, and always when ``refund`` is False. Otherwise
-        the allotment keeps the page for the walk that writes it again.
+        Each page that isn't lent shrinks the allotment by one when its release leaves it neither free nor evictable,
+        or always when ``refund`` is False (an offload, or a cached image end once it is copied). Otherwise the
+        allotment keeps room for the walk that writes the page again.
 
-        ``windows`` are the window pages among ``pages``. They give back the room `shared` kept for the ones
-        another stream still holds. With ``refund`` none shrinks the allotment, since a window's pages
-        only cycle: the page is still held, or only the index holds it, as a leaf that can be evicted, and a page
-        replaces it. Without ``refund`` (an offload) they leave the allotment like any other page.
+        ``windows`` are the window pages among ``pages``. They give back the room `shared` kept for those another
+        stream still holds. With ``refund`` they never shrink the allotment, since a new page replaces each one that
+        rolls out of a window.
         """
         windows = set(windows)
         self._unshare(windows)
@@ -280,8 +278,7 @@ class Pool:
             self._check()
 
     def _set(self, rid: str, allotment: Allotment, remaining: int, taken_back: int) -> None:
-        """Set ``allotment``'s ``remaining`` and ``taken_back``, and what it lends and takes next, `unused`,
-        `borrowable` and `next_pages` with them."""
+        """Set ``allotment``'s ``remaining`` and ``taken_back``, and every count that follows from them."""
         lends = remaining - taken_back if rid in self.guaranteed and self.lending else 0
         next_pages = self.takes_next(rid, remaining) if rid in self.allotments else 0
         self._changes += 1
