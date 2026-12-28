@@ -37,11 +37,21 @@ class PrefixCache:
     """
 
     def __init__(self, kv: "KVManager"):
-        self._kv, self._name, self._config, self._kv_cache = kv, kv.name, kv.config, kv.kv_cache
-        self._pool, self._admission, self._planner, self._lock = kv.pool, kv.admission, kv._planner, kv._lock
-        self._streams, self._overrides, self._dropped = kv._streams, kv._overrides, kv._dropped
-        self._rank, self._world_size = kv._rank, kv._world_size
-        self._groups, self._windows = kv._groups, kv._windows
+        self._kv = kv
+        self._name = kv.name
+        self._config = kv.config
+        self._kv_cache = kv.kv_cache
+        self._pool = kv.pool
+        self._admission = kv.admission
+        self._planner = kv._planner
+        self._lock = kv._lock
+        self._streams = kv._streams
+        self._overrides = kv._overrides
+        self._dropped = kv._dropped
+        self._rank = kv._rank
+        self._world_size = kv._world_size
+        self._groups = kv._groups
+        self._windows = kv._windows
         # Where a hit can end: a boundary of every group's pages.
         self.hit_unit = math.lcm(*(group.page_size for group in self._groups))
         self._arena = kv._arena
@@ -129,11 +139,8 @@ class PrefixCache:
         return None
 
     def _warn_unkeyed(self, rid: str, node_name: str, graph_walk: str) -> None:
-        """Say once per node that a stream the model declared arrived with no keys or no layout.
-
-        Nothing else would: an unkeyed request is served in full and never
-        reported, so the cache stays empty while every other line looks healthy.
-        """
+        """Warn once per node that a stream the model declared arrived with no keys or no layout. Its requests run
+        in full, so nothing else would show that the cache stays empty."""
         overrides = self._overrides.get(rid)
         if (
             self._index is None
@@ -237,25 +244,19 @@ class PrefixCache:
         self, request_ids: list[str], node_name: str,
         walk_of: Callable[[str], str] | str, host_rows,
     ) -> None:
-        """``extend`` for a step, from the stop check's row
-        buffers (``HostRows``: row i of every buffer belongs to
-        ``host_rows.request_ids[i]``): one lock, and one ``tolist`` per buffer
-        instead of one per request.
+        """`extend` for a whole step, under one lock and with one ``tolist`` per row buffer of the stop check. Row i of
+        a buffer belongs to ``host_rows.request_ids[i]``.
 
-        The walk is per row, so a step mixing walks keys each row under its
-        own. A step of one walk passes that walk rather than a function."""
+        ``walk_of`` gives each row's walk, or is the walk itself when every row runs the same one."""
         row_of = {rid: i for i, rid in enumerate(host_rows.request_ids)}
         buffers = host_rows.buffers
         rows_of: dict[str, list] = {}
         page_size = self._config.tokens_per_page
         lookup = self._chain_lookup
-        # a step of one walk keys every row alike
         step_key = (node_name, walk_of) if isinstance(walk_of, str) else None
         with self._lock:
             for rid in request_ids:
-                # the label and buffer name do not change over a request's
-                # life (its overrides are set at ingest), so each is looked up
-                # once instead of on every decode step
+                # a request's label and buffer name never change for a walk, so they are looked up once per walk
                 per_rid = lookup.get(rid)
                 if per_rid is None:
                     per_rid = lookup[rid] = {}
@@ -292,9 +293,8 @@ class PrefixCache:
     def _root_keys(
         self, keys: list[bytes], spans: list[PrefixSpan],
     ) -> tuple[list[bytes], list[tuple[int, bytes]]]:
-        """The prompt's keys, and the keys of images ending inside a page, hashed
-        under the root. Called outside the lock: one SHA-256 per page, and
-        admit, commit and remove would wait on it."""
+        """The prompt's keys, and the keys of images ending inside a page, hashed under the root. Called outside the
+        lock, since admit, commit and remove would wait on one SHA-256 for every page."""
         rooted = [fingerprint(self.root, key) for key in keys]
         ends, at = [], 0
         for span in spans:
@@ -326,9 +326,9 @@ class PrefixCache:
             self.root_chain(chain)
 
     def takeable(self, rooted: list[bytes]) -> int:
-        """How many of a prompt's page names a hit may take. Matching the whole prompt would leave the walk an empty
-        input, since it skips every matched page, so all but the last; where entries read past their position the
-        names already stop short of the prompt's end (`page_names`), so all."""
+        """How many of a prompt's page names a hit may take: all but the last. Matching the whole prompt would leave
+        the walk an empty input, since it skips every matched page. Where entries read past their position it may take
+        all, since the names already stop short of the prompt's end (`page_names`)."""
         return len(rooted) if self._config.lookahead else len(rooted) - 1
 
     def _held_at(self, g: int, end: int) -> list[int]:
@@ -345,19 +345,25 @@ class PrefixCache:
 
     @staticmethod
     def _window_key(key: bytes, g: int, page: int) -> bytes:
-        """The key of group ``g``'s page ``page``: ``key``, the first group's rooted key of the page it ends on
-        (`_ends_on`), which commits to every token up to there, then ``g`` and ``page``. No hash, since a match
-        looks up a window's worth of these under the lock."""
+        """The key of group ``g``'s page ``page``: ``key``, the rooted key of the first group's page it ends on
+        (`_ends_on`), which covers every token up to there, then ``g`` and ``page``. Not hashed, since a match looks up
+        a whole window of them under the lock."""
         return key + bytes((g,)) + page.to_bytes(4, "little")
+
+    def _window_page(self, rooted: list[bytes], g: int, i: int, among: Collection[int] | None) -> int | None:
+        """The indexed page ``i`` of window group ``g``, or None if there is none, or ``among`` is given without it."""
+        page = self._index.page_for(self._window_key(rooted[self._ends_on(g, i)], g, i))
+        return page if among is None or page in among else None
 
     def _match(
         self, rooted: list[bytes], limit: int, among: Collection[int] | None = None,
     ) -> tuple[int, list[list[int]]]:
-        """The longest boundary within the first ``limit`` of ``rooted``'s pages at which the index holds every
-        page each group keeps (`_held_at`), with those pages, group by group. Walks back from the first group's
-        run: a window page missing at ``i`` puts the boundary at or below that page's start, scanning backward so
-        each window page is probed at most once. With ``among``, a window page outside it counts as missing.
-        Doesn't stamp."""
+        """The longest boundary within the first ``limit`` of ``rooted``'s pages at which the index holds every page
+        each group keeps (`_held_at`), and those pages by group. With ``among``, a window page outside it counts as
+        missing.
+
+        Walks back from the end of the first group's run. A missing window page moves the boundary to its start or
+        below, so each window page is looked up at most once. Doesn't stamp the pages as used."""
         index, page_size, unit = self._index, self._config.tokens_per_page, self.hit_unit
         run = index.pages_for(rooted[:limit])
         end = len(run) * page_size // unit * unit
@@ -367,8 +373,8 @@ class PrefixCache:
                 kept = self._held_at(g, end)
                 held: list[int] = []
                 for i in reversed(kept):
-                    page = index.page_for(self._window_key(rooted[self._ends_on(g, i)], g, i))
-                    if page is None or (among is not None and page not in among):
+                    page = self._window_page(rooted, g, i, among)
+                    if page is None:
                         lower = min(lower, i * group.page_size // unit * unit)
                         break
                     held.append(page)
@@ -395,16 +401,15 @@ class PrefixCache:
         return end, groups
 
     def _window_at(self, rooted: list[bytes], at: int, among: Collection[int] | None = None) -> list[int] | None:
-        """Every window group's pages a stream holds once it has written ``at`` tokens, when ``at`` is a hit boundary
-        and the index holds them all (with ``among``, all among it too), else None. A lease whose first group reaches
-        past ``at`` serves a cut there only then."""
+        """The window pages a stream holds once it has written ``at`` tokens, or None unless ``at`` is a hit boundary
+        and the index holds them all. With ``among``, a page outside it counts as missing."""
         if at % self.hit_unit:
             return None
         pages: list[int] = []
         for g, _ in self._windows:
             for i in self._held_at(g, at):
-                page = self._index.page_for(self._window_key(rooted[self._ends_on(g, i)], g, i))
-                if page is None or (among is not None and page not in among):
+                page = self._window_page(rooted, g, i, among)
+                if page is None:
                     return None
                 pages.append(page)
         return pages
@@ -413,11 +418,12 @@ class PrefixCache:
         self, chain: PrefixChain, end: int, groups: list[list[int]],
         among: Collection[int] | None = None, room: int | None = None,
     ) -> list[int]:
-        """The window pages past ``groups`` kept at each walk start under ``end`` the index holds the window at
-        (`_window_at`, with ``among``). With ``room``, only the starts whose new pages fit in it, in order. A lease
-        holds them too: a later walk the lease doesn't serve (`_drop_layout`, a declined hit) cuts it to the walks
-        it did, which must outlive eviction, and above one rank a cut re-matches among the lease's own pages only
-        (`_recut`). A walk ending at a start skipped here is cut there (`cap`)."""
+        """The window pages a lease also holds, past those in ``groups``, for each walk that starts under ``end`` where
+        the index holds the whole window (`_window_at`, with ``among``).
+
+        A walk the lease turns out not to serve cuts it back to that walk's start (`_recut`), so the window there must
+        not be evicted meanwhile. With ``room``, a start whose new pages don't fit is skipped, and `cap` cuts a walk
+        that would end there."""
         if not self._windows:
             return []
         pages, leased, at = [], {page for group in groups for page in group}, 0
@@ -486,11 +492,13 @@ class PrefixCache:
         return whole, charged
 
     def _hit_discount(self, asked: int, keys: list[bytes], pages: list[int]) -> int:
-        """The pages a prefill hit on ``pages``, the first of a prompt with ``keys``, takes off what the request
-        asks for: those another request holds, less the recurrent state at the hit's end, which the request holds
-        until it has loaded it. A state counts even while another request holds it, since that request lets go as
-        soon as it has loaded the state. The result can be below 0, though never so far that a request asking for
-        ``asked`` pages could no longer fit the pool."""
+        """What a prefill hit on ``pages``, the first of a prompt with ``keys``, takes off the pages the request asks
+        for: the pages another request holds, less the recurrent state at the hit's end, which the request holds until
+        its prefill loads it.
+
+        The state counts even while another request holds it, since that request lets go once it has loaded the state.
+        The result can be below 0, but never so far that a request asking for ``asked`` pages no longer fits the
+        pool."""
         evictable = self._index.evictable()
         lent = sum(page not in evictable for page in pages)
         states = [states.find(keys[len(pages) - 1]) for states in self.states.values()] if pages else []
@@ -498,10 +506,9 @@ class PrefixCache:
         return lent - min(for_state, max(0, self._config.request_pages - asked + lent))
 
     def lent_hits(self, rid: str, asked: int, held: int) -> int:
-        """The first group's pages of dropped ``rid``'s prompt that another request holds, where ``rid`` asks for
-        ``asked`` pages and its KV held ``held`` tokens, up to the lease its rebuild's probe can take (`_take_lease`,
-        `_lease_reach`). They can't be evicted, so the probe takes them for nothing, as a prompt's does (`hits`). A
-        recurrent state at their end is counted against them (`_hit_discount`)."""
+        """The pages the rebuild of a dropped ``rid``, which asks for ``asked`` pages and held ``held`` tokens, takes
+        for nothing: the first group's pages of its prompt that another request holds, up to the lease its probe can
+        take (`_lease_reach`), less a recurrent state at their end (`_hit_discount`)."""
         if self._index is None:
             return 0
         pages = max(held - 1, 0) // self._config.tokens_per_page
@@ -518,14 +525,12 @@ class PrefixCache:
     ) -> CachedPrefix | None:
         """Match this request's prefix against the index and hold what matched.
 
-        The first probe takes one lease for the whole layout, and each walk's
-        probe answers its own share of it. A probe is repeated whenever a step
-        is prepared again, so it answers the same every time it is asked and
-        takes one reference however often that is. A keyed stream the index
-        holds nothing of answers 0 tokens, not None, as does one whose layout
-        no longer describes the walk: the runner takes the smallest answer,
-        and another pool on the node that holds the prompt would otherwise
-        have the step skip tokens this one never kept.
+        The first probe takes one lease for the whole layout, and each walk's probe answers its share of it. A step
+        that is prepared again probes again, gets the same answer and takes no second lease.
+
+        A keyed stream with nothing in the index answers 0 tokens, not None, and so does one whose layout no longer
+        describes the walk. The runner takes the smallest answer of the node's pools, so a None would let another pool's
+        hit skip tokens this one doesn't have.
         """
         with self._lock:
             label = self._keyed_label(rid, node_name, graph_walk)
@@ -701,11 +706,12 @@ class PrefixCache:
     def _retain_window_match(
         self, rid: str, stream: CacheStream, rooted: list[bytes], end: int, groups: list[list[int]],
     ) -> tuple[int, list[list[int]]]:
-        """`retain` for a pool with windows: retain the longest match ``rid`` can take, and return its end
-        and pages. The first group's pages are taken as `retain` takes them. A window's are never lent: the
-        allotment counts a window's pages as the stream's own (`hits`), since they roll out as it writes and pages it
-        takes replace them, so each comes out of `KVAdmission.window_allowance`, a page another stream holds through
-        `Pool.shared`."""
+        """`_retain_hit` for a pool with windows: retain the longest match ``rid`` can take, and return its end and
+        pages.
+
+        A window's pages are never lent. The allotment counts them as the stream's own (`hits`), since a new page
+        replaces each one that rolls out, so every one comes out of `KVAdmission.window_allowance`. For one that another
+        stream holds too, `Pool.share` keeps the room its replacement will take."""
         windows = [page for group in groups[1:] for page in group]
         if self._admission.decides:
             page_size, unit = self._config.tokens_per_page, self.hit_unit
@@ -714,7 +720,7 @@ class PrefixCache:
             allowance, hit_allowance = self._admission.window_allowance(rid), self._admission.hit_allowance(rid)
 
             def over(first: int, window: int) -> bool:
-                # a guaranteed request's first-group pages stay lent until `convert`, so they come out of
+                # a guaranteed request's first-group pages stay lent until its lease is converted, so they come out of
                 # `hit_allowance` alone, while window pages can use what its allotment holds back from borrowers
                 return first + window > allowance or (guaranteed and first > hit_allowance)
 
@@ -736,13 +742,13 @@ class PrefixCache:
         return end, groups
 
     def _recut(self, rid: str, stream: CacheStream, held: int, least: int) -> int:
-        """Cut the stream's lease to the longest boundary at or under ``held`` the cache serves, matched again
-        there, and return it. A window keeps other pages at a shorter boundary than at the lease's end, which
-        the index may still hold. Above one rank only the lease's own pages count: every rank holds the same
-        lease, but this rank's index may be ahead of rank 0's. The lease also holds the window at walk starts under
-        its end (`_start_pages`), and a walk is served whole only up to one (`cap`), so a cut falls at
-        worst to the walk start below it, unless the walks served end where no cut can keep them. Raises if that
-        boundary is under ``least``."""
+        """Cut the stream's lease to the longest boundary at or under ``held`` that the cache serves, and return that
+        boundary. Raises if it is under ``least``.
+
+        The pages are matched again, since a window keeps other pages at a shorter boundary. Above one rank only the
+        lease's own pages count, since every rank holds the same lease but this rank's index may be ahead of rank 0's.
+        The lease also holds the window at the walk starts under its end where the index had it whole and it fit
+        (`_start_pages`), so a cut can end at one of them."""
         lease = stream.lease
         among = None if self._world_size == 1 else set(lease.pages())
         end, groups = self._match(stream.chain.rooted, held // self._config.tokens_per_page, among)
@@ -772,11 +778,12 @@ class PrefixCache:
     def cap(
         self, rid: str, node_name: str, graph_walk: str, prefix: CachedPrefix,
     ) -> CachedPrefix:
-        """Cut ``prefix`` to the longest the cache serves at or under it, and the lease with it (`_recut`): a
-        window pool's lease holds a window's pages only at its own end and its walk starts. A walk the lease serves
-        whole is left alone when it ends where the lease holds the window, or inside a page (which `_drop_layout`
-        refuses to cut), since the walks after it use the rest. On another page boundary a later cut could not keep
-        the walk, so the lease is cut at or under it now, unless no cut keeps the walks served before it either."""
+        """Cut ``prefix``, and the lease with it, to the longest the cache serves at or under it. In a pool with
+        windows, the lease holds a window's pages only at its own end and at its walk starts.
+
+        A walk the lease serves whole keeps the lease for the walks after it, if it ends where the lease holds the
+        window, or inside a page, where `_drop_layout` refuses to cut. If it ends on another page boundary, a later cut
+        couldn't keep it, so the lease is cut now, unless no cut keeps the walks served before it either."""
         if not self._windows:
             # every page boundary under the lease is served, so `apply` cuts it
             return prefix
@@ -833,10 +840,11 @@ class PrefixCache:
     def adopt(
         self, rid: str, node_name: str, graph_walk: str, lease: Lease, caught_up: bool,
     ) -> bool:
-        """False while some pages are missing and ``caught_up`` is False, since this rank's commit of
-        the step that wrote them can lag rank 0's. Once ``caught_up`` nothing will index a missing
-        page, so it raises. It raises too if the index holds other pages under those keys,
-        since a sharded prefill gathers cache slots across ranks."""
+        """Hold the pages of the ``lease`` rank 0 sent. Returns False only while this rank's index lacks some of them,
+        since its commit of the step that wrote them can lag rank 0's.
+
+        Once ``caught_up`` nothing will index a missing page, so it raises. It raises too if the index holds other
+        pages under those keys, since a sharded prefill gathers cache slots across ranks."""
         with self._lock:
             label = self._keyed_label(rid, node_name, graph_walk)
             if label is None:
@@ -881,8 +889,9 @@ class PrefixCache:
             return True
 
     def release(self, rid: str, node_name: str, graph_walk: str) -> None:
-        """Does nothing at one rank, where preparing the step again reuses the lease. A lease also
-        stays once the cache has served one of the stream's walks, whose KV lives only in the lease."""
+        """Above one rank, give back the lease ``rid`` holds for a step that won't run. A lease that has served a walk
+        stays, since that walk's KV lives only in it. At one rank this does nothing, since preparing the step again
+        reuses the lease."""
         if self._world_size == 1:
             return
         with self._lock:
@@ -1117,15 +1126,11 @@ class PrefixCache:
 
     def file_pages(
         self, segment: Segment, stream: CacheStream, ctx: StepContext,
-        touched: list[tuple[int, int]], span: int,
+        touched: list[tuple[int, int]], written: int,
     ) -> None:
-        """Offer every page this commit filled to the index. ``touched`` holds
-        ``(index, end)`` for each span of the layout this commit wrote into.
-
-        Only whole pages, because the tail is still being written into and a
-        second owner would be reading bytes that are still moving. A dummy or
-        padded row is left out: its pages hold whatever the capture wrote.
-        """
+        """Offer the pages this commit filled to the index, but not a page that is partly full, since the stream still
+        writes it. ``touched`` holds ``(index, end)`` for each span of the layout the commit wrote into. A padding row
+        is left out, since its pages hold whatever the capture wrote."""
         chain = stream.chain
         if (
             self._index is None
@@ -1142,7 +1147,7 @@ class PrefixCache:
             return
         # what was here before this write, not after: a decode step can commit
         # before the token it writes is read back and counted
-        if stream.released or stream.stored_len - span > chain.covered_len + self.run_lag:
+        if stream.released or stream.stored_len - written > chain.covered_len + self.run_lag:
             stream.chain = None
             return
         ended = None
@@ -1188,11 +1193,13 @@ class PrefixCache:
             self._cache_image_end(stream, chain, *ended)
 
     def _index_window_pages(self, stream: CacheStream, start: int, filed: list[tuple[bytes, int | None]]) -> None:
-        """Offer the index each window page that ends on the first group's pages from ``start`` just filed, as
-        ``(rooted key, indexed page or None)``, while the stream still holds it. Before the window's release this
-        commit, which then leaves the index its owner. Each goes under the first-group page its last token is on
-        when this stream filed it, else at the root so every TP rank builds the same tree regardless of that page's
-        owner count."""
+        """Offer the index each window page that ends on one of the first group's pages from ``start`` on, which this
+        commit has just ``filed`` as ``(rooted key, indexed page or None)``. It runs before the commit releases what
+        left the window, so the index keeps those pages.
+
+        A window page goes under the first group's page it ends on if this stream filed that one, else at the root.
+        `insert` would keep another stream's page as the parent only while a request holds it, which can differ between
+        TP ranks."""
         page_size = self._config.tokens_per_page
         stop = start + len(filed)
         for g, group in self._windows:
