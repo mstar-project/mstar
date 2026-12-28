@@ -78,7 +78,7 @@ def _subclasses(cls):
 
 
 def _ragged_config() -> RaggedAttentionConfig:
-    return RaggedAttentionConfig(num_qo_heads=HEADS, num_kv_heads=HEADS, head_dim=HEAD_DIM, workspace_mb=1)
+    return RaggedAttentionConfig(num_qo_heads=HEADS, num_kv_heads=HEADS, head_dim=HEAD_DIM)
 
 
 def _ctx(rids, slot: int = 0, lease: SlotLease | None = None, is_preplan: bool = False, **kwargs) -> StepContext:

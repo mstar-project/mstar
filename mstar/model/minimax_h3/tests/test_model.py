@@ -535,7 +535,7 @@ def _sp_resources(model: H3Model, keys, group) -> dict:
     res = {}
     for key in keys:
         if isinstance(getattr(specs[key], "config", None), RaggedAttentionConfig):
-            specs[key].config.dtype, specs[key].config.workspace_mb = torch.float32, 1
+            specs[key].config.dtype = torch.float32
         deps = {dep: specs[dep] for dep in specs[key].depends_on()}
         res[key] = build_resource(specs[key], dataclasses.replace(info, dependencies=deps))
     for key in keys:

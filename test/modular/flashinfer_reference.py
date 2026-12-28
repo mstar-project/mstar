@@ -88,6 +88,8 @@ def reference_flashinfer() -> types.ModuleType:
             self.causal = False
 
     class Ragged:
+        _backend = "fa3"
+
         def __init__(self, *args, qo_indptr_buf=None, kv_indptr_buf=None, **kwargs):
             self.bufs = (qo_indptr_buf, kv_indptr_buf)
 

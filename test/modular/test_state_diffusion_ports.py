@@ -480,7 +480,7 @@ def _ltx_reference() -> list:
             resource_key=key, nodes={"dit"}, **labels,
             config=RaggedAttentionConfig(
                 num_qo_heads=heads, num_kv_heads=heads, head_dim=head_dim, max_segments_per_request=1,
-                dtype=torch.bfloat16, workspace_mb=128,
+                dtype=torch.bfloat16,
             ),
         )
         for spec_class, key, heads, head_dim, labels in (
@@ -596,7 +596,7 @@ def _h3_reference() -> list:
             resource_key=key, nodes={node}, labels={label},
             config=RaggedAttentionConfig(
                 num_qo_heads=t.num_attention_heads, num_kv_heads=t.num_attention_heads, head_dim=t.attention_head_dim,
-                max_segments_per_request=segments, dtype=torch.bfloat16, workspace_mb=128,
+                max_segments_per_request=segments, dtype=torch.bfloat16,
             ),
         )
         for key, node, label, segments in ((H3_ATTN, "dit", "main", 2), (REFINER_ATTN, "text_encoder", "text", 1))

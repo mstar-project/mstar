@@ -67,9 +67,6 @@ class DSAConfig:
     shard_prefill: bool = False
     # a prefill's selection shards across TP ranks from this many rows per rank
     shard_min_rows: int = 64
-    # MiB each FlashInfer workspace of its sparse plans starts at (one per walk and capture
-    # slot, one for eager steps); a plan that needs more grows it until captures are sealed
-    workspace_mb: int = 128
 
     @property
     def row(self) -> IndexRow:
@@ -92,20 +89,17 @@ class DSASpec(NodeResourceSpec):
 
         return DSAManager
 
-    def apply_yaml_overrides(self, workspace_mb: int | None = None,
-                             prefill_score_bytes: int | None = None,
+    def apply_yaml_overrides(self, prefill_score_bytes: int | None = None,
                              shard_min_rows: int | None = None,
                              shard_prefill: bool | None = None):
-        """What the box decides, not the model: the memory its plans and score chunks may
-        take, whether a prefill's selection splits across ranks, and the rows from which that
-        pays."""
+        """What the box decides, not the model: the memory its score chunks may take, whether
+        a prefill's selection splits across ranks, and the rows from which that pays."""
         if shard_prefill is not None:
             # bool("false") is True
             if not isinstance(shard_prefill, bool):
                 raise ValueError(f"shard_prefill must be true or false, got {shard_prefill!r}")
             self.config.shard_prefill = shard_prefill
-        for name, value in (("workspace_mb", workspace_mb),
-                            ("prefill_score_bytes", prefill_score_bytes),
+        for name, value in (("prefill_score_bytes", prefill_score_bytes),
                             ("shard_min_rows", shard_min_rows)):
             if value is None:
                 continue

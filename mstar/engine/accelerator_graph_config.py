@@ -328,13 +328,13 @@ def apply_token_ladders(
     checked) as the ``capture_token_lengths`` of the node's packed captures of
     that walk.
 
-    A ladder runs to the first rung that holds the most tokens the scheduler
-    gives a step its capture replays (``step_tokens`` of each replay walk and
-    the capture's widest batch, of the ``batch_sizes`` the runner captures it
-    at: its token budget, or a little past it beside
-    decode rows; none where any walk's steps have no bound): a rung beyond
-    would never replay. A larger batch size's ladder also runs at least as far
-    as a smaller one's, which share its static buffers.
+    Every ladder, the model's own included, runs to the first rung that holds
+    the most tokens the scheduler gives a step its capture replays
+    (``step_tokens`` of each replay walk and the capture's widest batch, of the
+    ``batch_sizes`` the runner captures it at: its token budget, or a little
+    past it beside decode rows; none where any walk's steps have no bound): a
+    rung beyond would never replay. A larger batch size's ladder also runs at
+    least as far as a smaller one's, which share its static buffers.
 
     A walk whose steps only replay another walk's capture is refused, naming
     that walk, as is one the node captures by batch size alone. A walk the
@@ -363,20 +363,22 @@ def apply_token_ladders(
             )
             continue
         for config in targets:
-            rows = max(batch_sizes(config))
-            bounds = [step_tokens(w, rows) for w in config.replay_graph_walks]
-            bound = None if None in bounds else max(bounds)
-            trimmed, top, dropped = {}, 0, []
-            for k, rungs in sorted(ladders_by_batch_size(ladder).items()):
-                trimmed[k] = _trim(rungs, bound, top)
-                top = trimmed[k][-1]
-                dropped += sorted(set(rungs) - set(trimmed[k]))
-            if dropped:
-                logger.info(
-                    "%s/%s: drops prefill_token_buckets %s, past the first that holds the "
-                    "%d tokens its steps run at most", node, walk, dropped, bound,
-                )
-            config.capture_token_lengths = trimmed
+            config.capture_token_lengths = ladders_by_batch_size(ladder)
+    for config in packed:
+        rows = max(batch_sizes(config), default=0)
+        bounds = [step_tokens(w, rows) for w in config.replay_graph_walks]
+        bound = None if None in bounds else max(bounds)
+        trimmed, top, dropped = {}, 0, []
+        for k, rungs in sorted(config.capture_token_lengths.items()):
+            trimmed[k] = _trim(rungs, bound, top)
+            top = max(trimmed[k], default=top)
+            dropped += sorted(set(rungs) - set(trimmed[k]))
+        if dropped:
+            logger.info(
+                "%s/%s: drops token buckets %s, past the first that holds the %d tokens its steps "
+                "run at most", node, config.capture_graph_walk, dropped, bound,
+            )
+        config.capture_token_lengths = trimmed
 
 
 def _overrides(cls: type, hook: str) -> bool:
