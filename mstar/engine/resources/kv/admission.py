@@ -16,8 +16,8 @@ if TYPE_CHECKING:
 
 
 class RoomMark(NamedTuple):
-    """A request `reserve` couldn't fit, and what it was measured against: the room, and the pages the
-    index had filed and requests had taken out of the evictable set, or None for both when no page the index
+    """A request `reserve` couldn't fit, and what it was measured against: the room, and the pages the index had filed
+    and requests had taken out of the evictable set (`Pool.index_counts`). Both counts are None when no page the index
     files can lower what the request needs."""
     rid: str
     node_name: str
@@ -29,10 +29,10 @@ class RoomMark(NamedTuple):
 
 
 class PassMark(NamedTuple):
-    """What `reserve_past` refused a request against: the room of its class less `KVAdmission._kept`, and the index
-    counts when a page the index files could still make the request fit. A class is whether the request is guaranteed
-    and, for one that isn't, whether it may borrow (`KVAdmission._borrows`). Passers of one class refused against the
-    same room share a mark."""
+    """What `reserve_past` refused a request against: the room of its class less every kept page, and the index counts
+    when a page the index files could still make it fit. A class is whether the request is guaranteed and, if not,
+    whether it may borrow (`KVAdmission._borrows`). Requests of one class refused against the same room share a
+    mark."""
     guaranteed: bool
     borrows: bool
     room: int
@@ -41,11 +41,14 @@ class PassMark(NamedTuple):
 
 
 class Victims(NamedTuple):
-    """The requests `KVAdmission.preempt` chose to move off the device: to the host, dropped, or, holding no page of
-    their own, already given back their allotment to ask again. When no move covers the shortage, ``to_host``
-    holds the request that ran short if the host takes it whole, and otherwise ``queued`` is set and ``waits`` is
-    the pages it asks the pool for instead: 0 when it waits only for room borrowers took. ``takes_back`` is set
-    when the request lends pages, so the moves take back what it lent (`KVAdmission._takes_back`)."""
+    """The requests `KVAdmission.preempt` chose to move off the device, or what the request that ran short does when no
+    move covers its shortage."""
+    # `to_host` move to the host and `to_drop` are dropped. `to_ask` held no page of their own, and have already given
+    #   back their allotment to ask again.
+    # `takes_back` is set when the request lent pages, which the moves take back, or its wait when it is `queued`
+    #   (`KVAdmission._takes_back`).
+    # When no move covers the shortage, `to_host` holds the request itself if the host takes it whole. Otherwise
+    #   `queued` is set, and `waits` is what it asks the pool for: 0 when it waits only for room borrowers took.
     to_host: list[str]
     to_drop: list[str]
     to_ask: list[str]
@@ -55,9 +58,9 @@ class Victims(NamedTuple):
 
 
 class StalledMoves(NamedTuple):
-    """The requests that wait holding pages which a move can take now, the host's room, which decides how many
-    of them fit there, and the room moving them all would make, which grows when another request lets go of a page
-    they share."""
+    """What `KVAdmission.make_room` can move now: the requests that wait holding pages, the host's room, which decides
+    how many of them fit there, and the room moving them all would make, which also grows when another request lets go
+    of a page they share."""
     rids: frozenset[str]
     host_room: int
     frees: int
@@ -73,15 +76,16 @@ class ShortGrant(NamedTuple):
 
 @dataclass(slots=True)
 class Admitted:
-    """How a request that holds an allotment was admitted, for when it gives the allotment back.
-
-    ``asks_again`` is the least it asks for then: the pages it asked for, or what its grant needed once it has waited
-    for a shortage. An allotment for a request on the host covers its reload, and ``returning`` is set while the
-    request returns from the host: the pages it may take beyond its reload. ``passed`` is set for a request admitted
-    past a head that doesn't fit, and its allotment then covers its growth too. The rest is for `unreserve` to undo the
-    last reservation: ``kept`` is what it took of `KVAdmission._kept`, ``was_passer`` whether the request was in
-    `KVAdmission._passers` before it, and ``grown`` the shortage it granted, 0 included, to a request that waited
-    holding its allotment, or None when it granted none."""
+    """How a request that holds an allotment was admitted."""
+    # `asks_again` is the least it asks for once it gives the allotment back: what it asked for, or what its grant
+    #   needed once it has waited for a shortage.
+    # `returning` is set while it returns from the host, when its allotment covers its reload too: the pages it may
+    #   take beyond that.
+    # `passed` is set when it was admitted past the first request in the queue, with its growth in the allotment.
+    # The rest is for `KVAdmission.unreserve` to undo the last reservation.
+    # `kept` is what that reservation took of `KVAdmission._kept`.
+    # `was_passer` is whether the request was in `KVAdmission._passers` before it.
+    # `grown` is the shortage it granted, 0 included, to a request that waited holding its allotment, else None.
     asks_again: int
     returning: int | None
     passed: bool
@@ -92,10 +96,11 @@ class Admitted:
 
 @dataclass(slots=True)
 class Earmark:
-    """The pages the moves of ``victims`` add to ``rid``'s allotment, past the room its grant counted, which went in
-    when it ran short. ``granted`` counts the pages added so far. For a request that waits, ``pages`` is all it asks
-    for, which it takes whole, ``granted`` counts the pages kept for it until then, and ``mark`` is the refusal
-    `make_room` chose the victims for."""
+    """The pages that moving ``victims`` adds to ``rid``'s allotment. The room its grant counted isn't among them,
+    since the allotment got that when the grant ran short. ``granted`` counts the pages added so far.
+
+    For a request that waits, ``pages`` is all it asks for, ``granted`` counts the pages kept for it until it takes
+    them, and ``mark`` is the refusal `make_room` chose the victims for."""
     rid: str
     pages: int
     victims: set[str]
@@ -119,11 +124,17 @@ class KVAdmission:
         check: Callable[[], None] | None,
     ):
         """``leads`` is whether this instance keeps allotments, and ``decides`` whether this rank makes its moves."""
-        self._kv, self._name, self._config = kv, kv.name, kv.config
-        self._pool, self._lock = kv.pool, kv._lock
-        self._streams, self._overrides = kv._streams, kv._overrides
+        self._kv = kv
+        self._name = kv.name
+        self._config = kv.config
+        self._pool = kv.pool
+        self._lock = kv._lock
+        self._streams = kv._streams
+        self._overrides = kv._overrides
         self._nodes = nodes
-        self._leads, self._decides, self._check = leads, decides, check
+        self._leads = leads
+        self._decides = decides
+        self._check = check
         # the loops that grow KV on ``nodes`` in a walk this worker runs, set by the worker
         self.local_loops: Collection[str] = frozenset()
         # An allotment covers the labels ``nodes`` open.
@@ -172,6 +183,11 @@ class KVAdmission:
         if self._kv.journal is not None:
             self._kv.journal(*move)
 
+    def bind_oldest(self, is_oldest: Callable[[str], bool], is_oldest_return: Callable[[str], bool]) -> None:
+        self._oldest, self._oldest_return = is_oldest, is_oldest_return
+
+    # Asking
+
     def ask(self, rid: str, node_name: str, graph_walk: str) -> AdmitOutcome | None:
         """`ASKS` until ``rid`` has an allotment, or while it waits on a shortage `preempt` asked for, or why
         it can never be admitted.
@@ -204,15 +220,6 @@ class KVAdmission:
         self.asks[rid] = pages
         return None
 
-    def _sets_aside(self, rid: str) -> bool:
-        """Whether the host has the room ``rid`` needs to be admitted. A request that can move only there, and has
-        neither an allotment nor room set aside, gets room for its prompt set aside now."""
-        pool = self._cpu_pool
-        return (
-            rid in self._pool.allotments or self._overrides[rid].rebuildable or rid in self._pool.guaranteed
-            or (pool is not None and (rid in pool.reserved or pool.reserve(rid, self.asks[rid])))
-        )
-
     def footprint(self, rid: str) -> int:
         """The pages ``rid`` would hold once the loops this worker runs reach their caps."""
         if rid not in self._footprints:
@@ -232,8 +239,27 @@ class KVAdmission:
             return True
         return overrides.rebuilt_pages(self._nodes, self._caps(overrides), self._config) <= self._config.request_pages
 
-    def bind_oldest(self, is_oldest: Callable[[str], bool], is_oldest_return: Callable[[str], bool]) -> None:
-        self._oldest, self._oldest_return = is_oldest, is_oldest_return
+    # Reserving
+
+    def _need(
+        self, rid: str, node_name: str, graph_walk: str, published: "PublishedKVInfo | None",
+    ) -> int:
+        """The pages ``rid``'s allotment would take now. Caller holds the lock. No hit covers the
+        shortage a request that holds an allotment asks for."""
+        fixed = self._fixed_need(rid)
+        if fixed is not None:
+            return fixed
+        return self._kv.pages_needed(rid, self.asks[rid], node_name, graph_walk, published)
+
+    def _fixed_need(self, rid: str) -> int | None:
+        """What `_need` gives for a request no newly filed page can help, or None for any other."""
+        if rid in self._pool.allotments:
+            return self.asks[rid]
+        if rid in self._pool.guaranteed and not self._kv.on_host(rid):
+            # A guaranteed request takes no cache hit off its allotment, since the request holding a hit page can
+            # release it and the index evict it before the lease.
+            return self.asks[rid]
+        return None
 
     def reserve(
         self, rid: str, node_name: str, graph_walk: str, published: "PublishedKVInfo | None",
@@ -253,7 +279,7 @@ class KVAdmission:
                     counts = None, None
                 if self._keeper not in self.asks and rid not in self._passers:
                     self._keeper = rid
-                # read again, since `_admit` may have turned ``rid`` guaranteed, whose room is another
+                # `_admit` may have turned ``rid`` guaranteed, so its room is measured again
                 return RoomMark(rid, node_name, graph_walk, published, self.room_for(rid), *counts)
             return None
 
@@ -273,8 +299,8 @@ class KVAdmission:
     def reserve_past(
         self, rid: str, node_name: str, graph_walk: str, published: "PublishedKVInfo | None",
     ) -> PassMark | None:
-        """Allot ``rid`` past the first request in the queue, when what its own admission would take and the
-        growth that admission leaves to the room fit in the room less `_kept`."""
+        """Allot ``rid`` what `reserve` would and the rest of its footprint, past the first request in the queue, if
+        that fits in the room less every kept page."""
         with self._lock:
             # before `_need`, as in `reserve`
             counts = self._pool.index_counts()
@@ -295,6 +321,15 @@ class KVAdmission:
         borrows = guaranteed or self._borrows(rid)
         return PassMark(guaranteed, borrows, self._class_room(guaranteed, passing=True, borrows=borrows), filed, taken)
 
+    def _sets_aside(self, rid: str) -> bool:
+        """Whether the host has the room ``rid`` needs to be admitted. Sets room for its prompt aside there when it can
+        move only to the host and has neither an allotment nor room set aside yet."""
+        pool = self._cpu_pool
+        return (
+            rid in self._pool.allotments or self._overrides[rid].rebuildable or rid in self._pool.guaranteed
+            or (pool is not None and (rid in pool.reserved or pool.reserve(rid, self.asks[rid])))
+        )
+
     def _admit(self, rid: str, pages: int, *, passing: bool = False) -> bool:
         """Allot ``rid`` the pages it asks for if they fit. ``passing`` is True from `reserve_past`.
         Rank 0 journals the reservation and any flip to guaranteed. Caller holds the lock."""
@@ -307,7 +342,7 @@ class KVAdmission:
         if not self._sets_aside(rid):
             pages = self.footprint(rid)
             self._flip(rid, pages)
-            # the other ranks replay the flip, since it can come passes before the reservation they replay
+            # the other ranks replay the flip now, since the reservation may follow only several passes later
             self._tell(MoveKind.GUARANTEE, rid, pages)
             room = self.room_for(rid, passing=passing)
             if pages > room:
@@ -344,6 +379,13 @@ class KVAdmission:
         earmark = self._earmarks.get(rid)
         if earmark is not None:
             earmark.granted, earmark.mark = earmark.pages, None
+
+    def allotted_for(self, rid: str) -> int:
+        """The pages ``rid``'s allotment was made for, or 0 when it holds none."""
+        admitted = self._admitted.get(rid)
+        if admitted is None:
+            return 0
+        return self.footprint(rid) if admitted.passed else admitted.asks_again
 
     def unreserve(self, rid: str) -> None:
         """`Resource.unreserve`. When moves that `make_room` chose for ``rid`` admitted it (`settle`), `reserve`
@@ -382,66 +424,13 @@ class KVAdmission:
             self._cpu_pool.unreserve(rid)
         return admitted
 
-    def _guarantee(self, rid: str) -> None:
-        """Make ``rid`` guaranteed, since no host has room to set aside for its move."""
-        self._pool.classify(rid, guaranteed=True)
-        if self._cpu_pool is not None:
-            self._cpu_pool.unreserve(rid)
-            if self._decides:
-                self._cpu_pool.count_guaranteed(rid)
-
-    def _flip(self, rid: str, pages: int) -> None:
-        """Guarantee ``rid``, which waits for room, so that it asks for its footprint of ``pages``."""
-        self._guarantee(rid)
-        self.asks[rid] = pages
-
-    def cover_move(self, rid: str, n: int, undoable: bool) -> int:
-        """Grow the room the host sets aside for ``rid``, a request no drop here can free, by the ``n`` pages it is
-        about to take, or guarantee ``rid`` when the host has no room for them. Returns the pages its guarantee is
-        short of, before which ``rid`` takes nothing.
-
-        ``undoable`` changes neither, as `_grant` with it evicts nothing, and returns ``n`` when one was due."""
-        if not self._leads or self._overrides[rid].rebuildable or rid in self._pool.guaranteed:
-            return 0
-        # a lease, and the pages held for a copy from the host, become a stream's pages without a grant
-        held = sum(
-            len(stream.pages()) + len(stream.leased()) + len(stream.hold or ())
-            for stream in self._streams[rid].values()
-        )
-        reserved = None if self._cpu_pool is None else self._cpu_pool.reserved.get(rid)
-        if reserved is not None and held + n <= reserved:
-            return 0
-        if undoable:
-            return n
-        if self._cpu_pool is not None and self._cpu_pool.reserve(rid, held + n):
-            return 0
-        grows = self._grows(rid)
-        short = grows - self._pool.allotments[rid].remaining - self._pool.room()
-        if short > 0:
-            return short
-        self._guarantee_allotted(rid, grows)
-        return 0
-
-    def _grows(self, rid: str) -> int:
-        """The pages ``rid`` grows into, which turning it guaranteed puts in its allotment."""
-        streams = self._streams[rid].values()
-        held = sum(len(stream.pages()) + len(stream.leased()) + len(stream.hold or ()) for stream in streams)
-        # a lease's lent pages stay in a guaranteed allotment until `_adopt` takes them off
-        return max(0, self.footprint(rid) - held) + sum(
-            len(stream.lent.intersection(stream.leased())) for stream in streams
-        )
-
-    def _guarantee_allotted(self, rid: str, grows: int) -> None:
-        """Guarantee ``rid``, which holds an allotment, with every page it ``grows`` into in the allotment."""
-        self._guarantee(rid)
-        self._pool.cover(rid, grows)
-
     def grew_since(self, mark: RoomMark | PassMark) -> bool:
-        """A newly filed page can raise a waiting request's hit, a hit page another request
-        takes from the evictable set comes out of that request's allotment, not this one's, and a
-        recurrent state that is evicted is no longer asked for. None of these moves the room, so the
-        index counts them. The counts only rise, so two changes between passes can't cancel out. A
-        request that moves admitted (`settle`) asks for nothing more."""
+        """Whether the request ``mark`` refused may fit now: its room has grown, or the index counts have moved.
+
+        A newly filed page can raise its hit. An evictable page of its hit no longer counts against it once another
+        request takes that page. A recurrent state the index evicts is no longer asked for. None of these moves the
+        room. The counts only rise, so two changes between passes can't cancel out. A request that moves
+        admitted (`settle`) asks for nothing more."""
         if self._check is None:
             return self._grew_since(mark)
         # under the lock, so a page freed on the GPU thread between the two reads can't trip it
@@ -468,6 +457,8 @@ class KVAdmission:
             room = self.room_for(mark.rid)
         return room > mark.room or (mark.filed is not None and (mark.filed, mark.taken) != self._pool.index_counts())
 
+    # Room
+
     def _return_uses_kept(self, rid: str) -> bool:
         return self._decides and rid in self._passers and rid in self.asks and self._oldest_return(rid)
 
@@ -490,10 +481,10 @@ class KVAdmission:
     def _class_room(
         self, guaranteed: bool, passing: bool, reclaim: bool = True, *, borrows: bool, leaves_growth: bool = True,
     ) -> int:
-        """`room_for` a request that holds no guaranteed allotment. A preemptible request that ``borrows`` (`_borrows`)
-        also borrows what guaranteed requests lend, unless one of them waits to take pages back. One that
-        ``leaves_growth`` leaves `_growth_room`. Where moves happen, a guaranteed request that asks to be admitted
-        counts what moving every preemptible request would free, since it can take that back."""
+        """The room of one class of request that holds no guaranteed allotment. A preemptible one that ``borrows`` also
+        takes what guaranteed requests lend, unless one of them waits to take pages back, and one that
+        ``leaves_growth`` leaves `_growth_room`. Where moves happen, a guaranteed one counts what moving every
+        preemptible request would free, since it can take that back."""
         if not guaranteed:
             lent = self._pool.borrowable if borrows and self._pool.borrowable and not self._taking_back() else 0
             room = self._pool.room() + lent - (self._growth_room() if leaves_growth else 0)
@@ -507,10 +498,9 @@ class KVAdmission:
         return room - (self._kept if passing else 0)
 
     def _growth_room(self) -> int:
-        """The pages running requests take next. With them taken, the first one to need its page would preempt the
-        newest request, usually the one just admitted. The oldest request leaves none, since it isn't preempted for
-        another preemptible one. A request that waits holding pages isn't counted, since it may be moved for the one
-        that asks."""
+        """The pages running requests take next, left free so that the first one to need its page doesn't preempt the
+        request just admitted. One that waits holding pages isn't counted, since it may be moved itself. The oldest
+        request leaves none, since no preemptible request preempts it."""
         return self._pool.next_pages - sum(self._pool.allotments[rid].next_pages for rid in self._stalled)
 
     def _takes_next(self, rid: str, remaining: int) -> int:
@@ -537,47 +527,88 @@ class KVAdmission:
     def _borrows(self, rid: str) -> bool:
         """Whether preemptible ``rid`` may borrow what guaranteed requests lend: only when a drop can always give the
         pages back. Any other may have to turn guaranteed (`cover_move`), which takes room no one lends, so it is
-        measured against that room alone, and what it asks for never counts lent pages. A host reservation that covers
-        its footprint doesn't make it borrow, so the host's room never decides whose grant fits."""
+        measured against that room alone. That holds even when the host has set aside its whole footprint, so the
+        host's room never decides whose grant fits."""
         return self._overrides[rid].rebuildable
 
     def _taking_back(self) -> bool:
         """Whether a guaranteed request waits holding its allotment. Nothing more is lent until it has what it waits
-        for, so a borrower that needs another page runs short instead, and moves newer requests or waits where
-        `make_room` can move it."""
+        for, so a borrower that needs another page runs short instead."""
         return any(rid in self._pool.guaranteed and rid in self.asks for rid in self._stalled)
 
     def allowance(self, rid: str) -> int:
-        """Pages ``rid`` can take from free and evictable pages: what its allotment holds back from borrowers,
-        then `room_for`. Until `Pool.recount` runs, a page taken lowers the room instead of
-        ``remaining``, so the allowance is the same before and after `Pool.recount`."""
+        """The free and evictable pages ``rid`` can take: what its allotment holds back from borrowers, then
+        `room_for`. A page it took counts against one or the other, so the sum is right before `Pool.recount` too."""
         return self._pool.held_back(rid) + self.room_for(rid)
 
     def window_allowance(self, rid: str) -> int:
-        """Pages ``rid``'s window cache hits may take: what its allotment holds back from borrowers, then
-        `room_for` without what moves could free (which isn't room yet). Equal to `allowance` for a preemptible
-        request, and to ``taken_back + hit_allowance`` for a guaranteed one."""
+        """`allowance` for ``rid``'s window cache hits, without what moves could free, which isn't room yet."""
         return self._pool.held_back(rid) + self.room_for(rid, reclaim=False)
 
     def hit_allowance(self, rid: str) -> int:
-        """The pages ``rid``'s cache hits on evictable pages may take: `allowance`, or for a guaranteed request
-        `room_for` alone, without what moves could free, which isn't room yet. Its allotment keeps every page the
-        request's walks write until the request adopts its lease, since a cut leaves the walk to write the cut pages
-        again."""
+        """`allowance` for ``rid``'s cache hits on evictable pages. For a guaranteed request it is `room_for` alone,
+        with what it lends and without what moves could free. Its allotment keeps every page its walks write until the
+        lease becomes the stream's pages, since a cut leaves the walk to write the cut pages again."""
         return self.allowance(rid) if rid not in self._pool.guaranteed else self.room_for(rid, reclaim=False)
 
     def unowed_pages(self) -> int:
         """The free and evictable pages that no request is owed or kept."""
         return self._pool.room() - self._kept
 
-    # What the manager reads of a request it admitted
+    # Requests that turn guaranteed
 
-    def allotted_for(self, rid: str) -> int:
-        """The pages ``rid``'s allotment was made for, or 0 when it holds none."""
-        admitted = self._admitted.get(rid)
-        if admitted is None:
+    def _guarantee(self, rid: str) -> None:
+        """Make ``rid`` guaranteed, since no host has room to set aside for its move."""
+        self._pool.classify(rid, guaranteed=True)
+        if self._cpu_pool is not None:
+            self._cpu_pool.unreserve(rid)
+            if self._decides:
+                self._cpu_pool.count_guaranteed(rid)
+
+    def _flip(self, rid: str, pages: int) -> None:
+        """Guarantee ``rid``, which waits for room, so that it asks for its footprint of ``pages``."""
+        self._guarantee(rid)
+        self.asks[rid] = pages
+
+    def cover_move(self, rid: str, n: int, undoable: bool) -> int:
+        """Cover the ``n`` pages ``rid`` is about to take, when no drop here can free it: grow the room the host sets
+        aside for it, or guarantee it when the host has no more. Returns how many pages the guarantee is short, in
+        which case ``rid`` takes nothing.
+
+        With ``undoable`` it changes nothing, and returns ``n`` when a change was due."""
+        if not self._leads or self._overrides[rid].rebuildable or rid in self._pool.guaranteed:
             return 0
-        return self.footprint(rid) if admitted.passed else admitted.asks_again
+        # a lease, and the pages held for a copy from the host, become a stream's pages without a grant
+        held = sum(stream.num_held() for stream in self._streams[rid].values())
+        reserved = None if self._cpu_pool is None else self._cpu_pool.reserved.get(rid)
+        if reserved is not None and held + n <= reserved:
+            return 0
+        if undoable:
+            return n
+        if self._cpu_pool is not None and self._cpu_pool.reserve(rid, held + n):
+            return 0
+        grows = self._grows(rid)
+        short = grows - self._pool.allotments[rid].remaining - self._pool.room()
+        if short > 0:
+            return short
+        self._guarantee_allotted(rid, grows)
+        return 0
+
+    def _grows(self, rid: str) -> int:
+        """The pages ``rid`` grows into, which turning it guaranteed puts in its allotment."""
+        streams = self._streams[rid].values()
+        held = sum(stream.num_held() for stream in streams)
+        # a lease's lent pages stay in a guaranteed allotment until the lease becomes the stream's pages
+        return max(0, self.footprint(rid) - held) + sum(
+            len(stream.lent.intersection(stream.leased())) for stream in streams
+        )
+
+    def _guarantee_allotted(self, rid: str, grows: int) -> None:
+        """Guarantee ``rid``, which holds an allotment, with every page it ``grows`` into in the allotment."""
+        self._guarantee(rid)
+        self._pool.cover(rid, grows)
+
+    # Requests that come back
 
     def asks_again(self, rid: str) -> int:
         """The least ``rid`` asks for once it gives its allotment back, or 0 when it holds none."""
@@ -590,21 +621,18 @@ class KVAdmission:
         return None if admitted is None else admitted.returning
 
     def reload_room(self, rid: str) -> int:
-        """The room ``rid``'s reload may take: its allotment as well when it was allotted for the reload, less what
-        it keeps past the reload, and otherwise the room alone, since the offload took the pages off the allotment
-        and the reload puts them back."""
+        """The room ``rid``'s reload may take. An allotment made for the reload counts too, less what it keeps past the
+        reload. Any other doesn't, since the offload took the pages off it and the reload puts them back."""
         returning = self.returning(rid)
         return self.room_for(rid) if returning is None else self.allowance(rid) - returning
 
     def land_reload(self, rid: str) -> None:
-        """Count the pages ``rid``'s reload has just brought back. The allotment then covers them and what the request
-        may take beyond them."""
+        """Make ``rid``'s allotment the pages its reload has just brought back and what it may take beyond them."""
         admitted = self._admitted[rid]
         self._pool.cover(rid, admitted.returning)
         admitted.returning = None
 
-    def earmarked(self) -> int:
-        return sum(earmark.pages for earmark in self._earmarks.values())
+    # Moving requests off the device
 
     def ran_short(self, rid: str, pages_short: int, flip: bool) -> None:
         """Record for `preempt` that a grant for ``rid`` was short of ``pages_short`` pages, or, with ``flip``, of the
@@ -615,48 +643,27 @@ class KVAdmission:
 
     def measure_again(self) -> None:
         """Record the room again after a rollback. Otherwise `preempt` would count the pages the rollback gave back as
-        released since a grant ran short. Run row by row, that grant's row has already rolled back on its own."""
+        released since the grant ran short."""
         for rid, short in self._ran_short.items():
             self._ran_short[rid] = short._replace(room=self.room_for(rid))
-
-    def _need(
-        self, rid: str, node_name: str, graph_walk: str, published: "PublishedKVInfo | None",
-    ) -> int:
-        """The pages ``rid``'s allotment would take now. Caller holds the lock. No hit covers the
-        shortage a request that holds an allotment asks for."""
-        fixed = self._fixed_need(rid)
-        if fixed is not None:
-            return fixed
-        return self._kv.pages_needed(rid, self.asks[rid], node_name, graph_walk, published)
-
-    def _fixed_need(self, rid: str) -> int | None:
-        """`_need` for a request whose need no page the index files can lower, or None."""
-        if rid in self._pool.allotments:
-            return self.asks[rid]
-        if rid in self._pool.guaranteed and not self._kv.on_host(rid):
-            # A guaranteed request takes no cache hit off its allotment, since the request holding a hit page can
-            # release it and the index evict it before the lease.
-            return self.asks[rid]
-        return None
 
     def preempt(
         self, rid: str, pages_short: int, newer: Collection[str] | None, older: Collection[str],
         droppable: Callable[[str], bool],
     ) -> Victims | None:
-        """Choose requests that arrived after ``rid``, ``newer``, newest first, to move off the device for ``rid``'s
-        shortage of ``pages_short`` pages, and earmark what they free for ``rid``. A guaranteed ``rid`` also chooses
-        from ``older``, the requests that arrived before it, newest first (`_movers`), and its earmark takes back
-        everything it lent that the moves free. The room its grant counted goes into its allotment with them, so its
-        next grant can't fail. A victim the host can take whole moves there, and any other is dropped, once
-        ``droppable`` says its launched steps allow it.
+        """Choose requests to move off the device for ``rid``, whose grant ran short of ``pages_short`` pages, and
+        earmark what they free for it.
 
-        Returns the victims, or none once the room covers its grant. In a pool that lends, a grant that ran short
-        turning ``rid`` guaranteed (`cover_move`) is covered only once ``rid`` is guaranteed, which happens here when
-        the room covers it. When no move covers the shortage, ``rid`` asks for every page its grant needed past its
-        allotment. It moves itself to the host when the host takes it whole, as main's offload-and-hold does, and
-        returns once its history and those pages fit. Otherwise it keeps its allotment and waits for them once the
-        runner asks again.
-        None when the pool doesn't decide or ``newer`` is None, as it is for a request the conductor gave no number.
+        ``newer`` are the requests that arrived after ``rid`` and ``older`` those before it, both newest first. Only a
+        guaranteed ``rid`` chooses from ``older`` too, and its earmark also takes back what it lent. A victim moves to
+        the host if that takes it whole, and is dropped otherwise, once ``droppable`` says its launched steps allow it.
+        The room the grant counted goes into ``rid``'s allotment at once, and what the moves free as they land, so its
+        next grant after that can't fail.
+
+        No victims when the room covers the grant by now. When no move covers it, ``rid`` waits for what the grant
+        needed past its allotment, on the host if that takes it whole and otherwise holding its allotment.
+
+        None when this rank doesn't decide, or when ``newer`` is None, for a request the conductor gave no number.
         """
         if not self._decides or newer is None:
             return None
@@ -672,9 +679,9 @@ class KVAdmission:
                 if not (short.flip and self._pool.borrowable and rid not in self._pool.guaranteed):
                     self._claim(rid, claim)
                     return Victims([], [], [])
-                # A claim can't cover a flip. Turn guaranteed here if the room covers it, which allots every page
-                # ``rid`` grows into, so nothing is claimed first. Otherwise wait for 0 pages, only for the room
-                # borrowers took.
+                # The grant ran short turning ``rid`` guaranteed (`cover_move`), which a claim can't cover. Turn it
+                # guaranteed here if the room allows, which allots every page it grows into. Otherwise it waits for 0
+                # pages, only for the room borrowers took.
                 grows = self._grows(rid)
                 if grows - self._pool.allotments[rid].remaining <= self._pool.room():
                     self._guarantee_allotted(rid, grows)
@@ -698,11 +705,11 @@ class KVAdmission:
 
     def _wait(self, rid: str, pages: int) -> None:
         """Make ``rid``, which holds its allotment, ask for the ``pages`` its grant needed past what the allotment holds
-        back. Any move of ``rid`` from here on returns it with those of them past the allotment, since back with a page
-        alone it would run short again at once. A return counts every page its streams hold, lent ones included. The
-        pages a guaranteed request lends are inside its allotment, so it still returns with its footprint."""
+        back. If it is moved while it waits, it returns with those pages as well, since with only one more it would run
+        short again at once. A return counts every page its streams hold, lent ones included."""
         allotment = self._pool.allotments[rid]
         lent = sum(len(stream.lent) for stream in self._streams[rid].values())
+        # what a guaranteed request lends is in its allotment already
         past = max(0, pages - allotment.lends)
         admitted = self._admitted[rid]
         admitted.asks_again = max(admitted.asks_again, max(allotment.pages, self._pool.held(rid)) + lent + past)
@@ -718,13 +725,12 @@ class KVAdmission:
         self._tell(MoveKind.ALLOT, rid, pages)
 
     def any_stalled(self) -> bool:
-        """Whether a request waits holding its allotment in a pool that decides, as `make_room` needs. Read without
-        the lock."""
+        """Whether `make_room` may have a request to move. Read without the lock."""
         return self._decides and bool(self._stalled)
 
     def stalled_moves(self, droppable: Callable[[str], bool]) -> StalledMoves:
-        """What `make_room` can move. It chooses no differently for a refusal whose mark is the same until this
-        changes."""
+        """What `make_room` can move. Until this changes, `make_room` gives the same answer for a refusal whose mark
+        hasn't changed."""
         with self._lock:
             host = 0 if self._cpu_pool is None else self._cpu_pool.room()
             rids = set()
@@ -757,10 +763,9 @@ class KVAdmission:
             return None if victims is None else self._earmark(Earmark(mark.rid, pages, set(), mark=mark), victims)
 
     def _movers(self, rid: str, newer: Collection[str], older: Collection[str], running: bool) -> list[str]:
-        """The requests whose moves can make room for ``rid``, newest first, only those that wait holding pages unless
-        ``running``. A preemptible request moves newer ones. A guaranteed request takes back from older ones too,
-        since any of them may hold what it lent, and one that asks to be admitted moves none, since its room already
-        counts what they would free."""
+        """The requests whose moves can make room for ``rid``, newest first, and only those that wait holding pages
+        unless ``running``. A preemptible request moves newer ones. A guaranteed one moves older ones too, which may
+        hold what it lent, but none while it asks to be admitted, since its room already counts what they would free."""
         if rid not in self._pool.guaranteed:
             movers = list(newer)
         elif rid not in self._pool.allotments:
@@ -773,7 +778,7 @@ class KVAdmission:
         self, pages_short: int, candidates: Collection[str], droppable: Callable[[str], bool],
     ) -> Victims | None:
         """The fewest leading requests of ``candidates`` whose moves free ``pages_short`` pages, or None when moving
-        every one a move can take frees less. Caller holds the lock."""
+        all of them that can move frees too little. Caller holds the lock."""
         left = 0 if self._cpu_pool is None else self._cpu_pool.room()
         hosted, asking = set(), set()
         victims: list[str] = []
@@ -805,6 +810,23 @@ class KVAdmission:
             [victim for victim in victims if victim in asking],
         )
 
+    def _holds(self, rid: str) -> bool:
+        allotment = self._pool.allotments.get(rid)
+        return (allotment is not None and allotment.remaining > 0) or any(
+            stream.pages() or stream.lease for stream in self._streams[rid].values()
+        )
+
+    def _movable(self, rid: str) -> bool:
+        """Whether a move can take ``rid`` as soon as it is chosen: its pages can leave the device
+        (`KVManager.can_leave`), and it isn't guaranteed, unless it waits holding its allotment with no page written,
+        when moving it only undoes its admission."""
+        if rid in self._pool.guaranteed and not (rid in self._stalled and self.unwritten(rid)):
+            return False
+        return self._kv.can_leave(rid)
+
+    def unwritten(self, rid: str) -> bool:
+        return not any(stream.pages() for stream in self._streams[rid].values())
+
     def _earmark(self, earmark: Earmark, victims: Victims) -> Victims:
         """Set aside what ``victims`` free for ``earmark.rid``. Caller holds the lock."""
         moving = [*victims.to_host, *victims.to_drop, *victims.to_ask]
@@ -819,8 +841,7 @@ class KVAdmission:
         return victims._replace(takes_back=takes_back)
 
     def _takes_back(self, rid: str) -> bool:
-        """Whether moves made for ``rid`` now take back pages it lent. A guaranteed request that lends nothing runs
-        short only past its footprint, and the pages the moves free go first to what it lent (`Pool.grow`)."""
+        """Whether moves made for ``rid`` now take back pages it lent, which come first (`Pool.grow`)."""
         allotment = self._pool.allotments.get(rid)
         return allotment is not None and allotment.lends > 0
 
@@ -847,10 +868,12 @@ class KVAdmission:
     def moves_to_host(self, rid: str) -> bool:
         return rid in self._hosted
 
+    def earmarked(self) -> int:
+        return sum(earmark.pages for earmark in self._earmarks.values())
+
     def _forget_earmark(self, rid: str) -> None:
-        """Take down ``rid``'s earmark, and the room `_kept` keeps for it, once ``rid`` is removed or gives back its
-        allotment. A request that asks again then asks for what its move recorded, not the shortage the earmark
-        holds. Caller holds the lock."""
+        """Take down ``rid``'s earmark and the room kept for it, once ``rid`` is removed or gives back its allotment,
+        since it then asks for more than the earmark was made for. Caller holds the lock."""
         if rid == self._keeper:
             self._keeper, self._kept = None, 0
         earmark = self._earmarks.pop(rid, None)
@@ -860,22 +883,7 @@ class KVAdmission:
                 del self._victims[victim]
                 self._hosted.discard(victim)
 
-    def _holds(self, rid: str) -> bool:
-        allotment = self._pool.allotments.get(rid)
-        return (allotment is not None and allotment.remaining > 0) or any(
-            stream.pages() or stream.lease for stream in self._streams[rid].values()
-        )
-
-    def _movable(self, rid: str) -> bool:
-        """Whether a move can take ``rid`` as soon as it is chosen: its pages can leave the device
-        (`KVManager.can_leave`), and it isn't guaranteed, unless it waits holding its allotment with no page written,
-        when moving it only undoes its admission."""
-        if rid in self._pool.guaranteed and not (rid in self._stalled and self.unwritten(rid)):
-            return False
-        return self._kv.can_leave(rid)
-
-    def unwritten(self, rid: str) -> bool:
-        return not any(stream.pages() for stream in self._streams[rid].values())
+    # When a move lands or a request leaves
 
     def settle(self, rid: str, freed: int, admitted: Admitted | None = None) -> None:
         """Take ``rid`` off the earmark it is a victim of, now that its move or removal made ``freed`` room, and
@@ -957,6 +965,8 @@ class KVAdmission:
         self._passers.discard(rid)
         self._ended.discard(rid)
 
+    # On the other ranks
+
     def replay(self, kind: MoveKind, rid: str, count: int, victims: list[str]) -> None:
         """Make rank 0's ``kind`` move on ``rid`` in this rank's counts, or raise if the move doesn't fit them."""
         with self._lock:
@@ -1004,7 +1014,6 @@ class KVAdmission:
                         f"KV {self._name}: rank 0 turned {rid} guaranteed, which this rank already guarantees"
                     )
                 if rid in self._pool.allotments:
-                    # `preempt` turned a request that holds an allotment guaranteed, with ``count`` pages to grow into
                     self._guarantee_allotted(rid, count)
                 else:
                     self._flip(rid, count)
@@ -1020,6 +1029,8 @@ class KVAdmission:
                         f"KV {self._name}: rank 0 made {rid} wait holding an allotment, which this rank doesn't hold"
                     )
                 self._wait(rid, count)
+
+    # Checks
 
     def assert_consistent(self) -> None:
         """Check who waits and what is kept for whom against the pool's allotments."""

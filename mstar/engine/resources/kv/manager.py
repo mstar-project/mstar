@@ -307,6 +307,10 @@ class CacheStream:
         """Every page its lease holds."""
         return [] if self.lease is None else self.lease.pages()
 
+    def num_held(self) -> int:
+        """How many pages it has, with its lease's and those held for its copy from the host."""
+        return len(self.pages()) + len(self.leased()) + len(self.hold or ())
+
     def restore(self, groups: "tuple[GroupPages, ...]") -> None:
         """Take back each group's pages and lengths from a copy (`on_pages`), as a reload does."""
         for part, back in zip(self.groups, groups, strict=True):
