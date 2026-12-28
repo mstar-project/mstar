@@ -108,9 +108,6 @@ class LLMSubmodule(SampledTokenDecoder):
     # 4096 gives back most of the short-prompt TTFT gain and doubles decode
     # ITL p99 at c48
     MAX_BATCH_TOKENS = 2048
-    # up to that budget: a deployment that raises it sets a longer ladder with
-    # `prefill_token_buckets`
-    PREFILL_MEDIA_TOKEN_BUCKETS = [64, 128, 256, 512, 1024, 2048]
     # A mixed step captures only the ladder's powers of two and one slack
     # bucket, a decode batch's width above the default budget (2176): where a
     # step's decode rows leave its prompt less than `min_chunk_tokens` of the

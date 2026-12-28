@@ -16,8 +16,8 @@ resources:
     # KV heads); 32-token pages, as the one-GPU config
     page_size: 32
     max_num_pages: 4096
-    # ~5.1 GiB of pinned host memory a rank: a drafting node never drops a request, so with
-    # none every request reserves its whole footprint at admission
+    # ~5.1 GiB of pinned host memory a rank, where a preempted request waits and comes back
+    # unchanged. Without it, or once it's full, the request is computed again.
     cpu_offload_pages: 2048
 node_groups:
   - node_names: [LLM]

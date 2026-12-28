@@ -51,27 +51,28 @@ def _shipped_prefill_ladders():
     return ladders
 
 
-def _captured_ladders(submodule, ladders) -> dict[str, PackedAcceleratorGraphConfig]:
+def _captured_ladders(submodule, ladders, budget) -> dict[str, PackedAcceleratorGraphConfig]:
     """Each packed capture walk's config once the engine has applied the
-    serving config's ``ladders`` under the LLM's budget."""
+    serving config's ``ladders`` under a step budget of ``budget`` tokens."""
     from mstar.engine.accelerator_graph_config import apply_token_ladders
     configs = submodule.get_accelerator_graph_configs(torch.device("cpu"))
-    if ladders:
-        # at the default min_chunk_tokens no step passes the budget
-        apply_token_ladders(
-            "LLM", configs, ladders, lambda walk, max_rows: submodule.MAX_BATCH_TOKENS,
-            lambda config: config.capture_batch_sizes,
-        )
+    # at the default min_chunk_tokens no step passes the budget
+    apply_token_ladders(
+        "LLM", configs, ladders or {}, lambda walk, max_rows: budget,
+        lambda config: config.capture_batch_sizes,
+    )
     return {c.capture_graph_walk: c for c in configs if isinstance(c, PackedAcceleratorGraphConfig)}
 
 
+# without chunking a node captures its whole ladder
+@pytest.mark.parametrize("chunked", [True, False], ids=["chunked", "whole prompts"])
 @pytest.mark.parametrize("ladders", _shipped_prefill_ladders().values(), ids=_shipped_prefill_ladders().keys())
-def test_shipped_ladders_stay_inside_dynamos_recompile_limit(monkeypatch, ladders):
+def test_shipped_ladders_stay_inside_dynamos_recompile_limit(monkeypatch, ladders, chunked):
     monkeypatch.delenv("MSTAR_QWEN35_DECODE_BUCKETS", raising=False)
     monkeypatch.delenv("MSTAR_DECODE_BUCKETS", raising=False)
     m = _reload(monkeypatch, "MSTAR_QWEN35_DECODE_BUCKETS", None)
     s = m.LLMSubmodule(None, SimpleNamespace(stop_token_ids=(1,)))
-    captured = _captured_ladders(s, ladders)
+    captured = _captured_ladders(s, ladders, s.MAX_BATCH_TOKENS if chunked else None)
 
     def pairs(rows, tokens):
         return sum(t >= r for r in rows for t in tokens)
