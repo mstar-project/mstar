@@ -194,6 +194,21 @@ def test_an_eager_writes_host_addressing_matches_the_reference(addressing):
         assert torch.equal(got.token_to_cache, offsets)
 
 
+def test_a_buffer_a_graph_wrote_is_staged_again():
+    """A resident step's graph writes the slot's buffer itself, so nothing staged there before may be reused."""
+    writes = _writes()
+    i32 = lambda v: torch.tensor(v, dtype=torch.int32)  # noqa: E731
+    reads = _packed(PagedIndptrs(
+        qo_indptr=i32([0, 0]), paged_kv_indptr=i32([0, 1]), paged_kv_indices=i32([5]),
+        paged_kv_last_page_len=i32([4]), kv_lens=None,
+    ))
+    state = writes.build(reads, 1, LEASE)["main", 1]
+    state.token_to_page[0] = 9
+    writes.forget(LEASE.slot, ("main", 1))
+    got = writes.build(reads, 1, LEASE)["main", 1]
+    assert got.token_to_page.tolist() == [SINK_PAGE] * CAPTURE, "the next step writes a page the graph left there"
+
+
 def test_a_zeroed_buffer_takes_no_copy_for_a_step_that_writes_nothing():
     """Once a zero-write step has zeroed a slot's buffer, another one at any
     capture length up to it is not staged; a write makes the next one copy."""
