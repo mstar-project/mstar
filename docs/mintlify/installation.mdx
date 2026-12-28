@@ -104,12 +104,13 @@ The attention resource's `verify_backend` key defaults to `auto`, which picks th
 Inkling 2's attention adds a learned bias per distance and a sink per query, which runs on M*'s `rel_bias` backend, on vLLM's kernels for Inkling 2. On an NVIDIA SM100 or SM103 GPU its prompt steps run on tml-fa4, the FlashAttention-4 fork that vLLM prefills Inkling 2 with; on other NVIDIA GPUs they run on vLLM's Triton kernel, as in vLLM. No extra installs tml-fa4, since it is not on PyPI. Install it at the commit vLLM builds:
 
 ```bash
-uv pip install --no-deps "quack-kernels==0.6.5" \
+uv pip install "quack-kernels==0.6.5" \
   "flash-attn-4-forward @ git+https://github.com/vllm-project/tml-fa4@2133206ae50288d266dd2b82edfc7cf0cca01006"
+uv pip check
 python -c "from flash_attn.cute.interface import _flash_attn_fwd"
 ```
 
-On those GPUs the server refuses to start without it. tml-fa4 installs as `flash_attn.cute`, as upstream FlashAttention-4 does for [Waypoint](/models/waypoint#waypoint-install), so one environment holds one of them.
+On those GPUs the server refuses to start without tml-fa4. Both tml-fa4 and upstream FlashAttention-4 for [Waypoint](/models/waypoint#waypoint-install) install as `flash_attn.cute`. Use separate environments for the two packages.
 
 ## Build from source {#install-from-source}
 
