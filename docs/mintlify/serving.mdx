@@ -65,6 +65,8 @@ resources:
     cpu_offload_pages: 1024
 ```
 
+The host pages hold requests that a full GPU pool moves out, and copies of cached prefixes. A chat that comes back after its pages left the GPU reads them from the host instead of computing them again, so a host pool pays off once it holds the chats you expect back.
+
 A pool of slots, such as a recurrent state's `max_slots`, keeps one slot spare for the padding rows that fill out a [captured batch](/contributing/batching-and-placement#capture).
 
 A replica reuses prompt prefixes it has already cached, on one GPU or several. Above one GPU, rank 0 decides each hit for the others, so the cache stays off where it can't: with `cpu_offload_pages` above 0, or when the nodes that use the cache run on different ranks, as prefill and decode can. It also stays off when a recurrent model splits its steps over SP ranks, since a split step saves no state. The startup log gives the reason. `prefix_cache_tp: false` turns it off above one GPU. `true` makes startup refuse these deployments, unless another setting already keeps the cache off. A recurrent model's saved states sit in the KV cache's pages and follow it there: rank 0 leases a request's state with its KV pages, and the other ranks restore the same one. With `cpu_offload_pages` set, evicted KV pages are copied to host memory but states are not, so a recurrent model cannot reuse a prefix from there. With [replicas](#data-parallelism), each one keeps its own cache.
@@ -101,6 +103,8 @@ You can turn autocast off but not on, and add fp32 modules but not remove the mo
 Requests with images, video or audio can also wait in that queue, where the config sets `gpu_memory_fraction`. A request starts once its media, and the embeddings made of it, fit in what boot left on each of its GPUs, beside those of the requests whose prompts are still running. So a burst of long videos takes longer instead of running a GPU out of memory, and text requests don't wait behind it. Requests with media start in order, so one that waits holds back the media behind it, on every replica. A GPU whose nodes declare no graphs has no such limit, since boot doesn't measure their steps. Media that waits stays in `/dev/shm`, 1.2 GiB for 90 seconds of 720p video on Qwen3-Omni, and requests fail once that is full. The wait counts toward the request's timeout.
 
 When a running request needs KV pages that other requests hold, M\* can preempt one of them. A preempted request either moves to host memory, which `cpu_offload_pages` sizes, or gives up its pages and is rebuilt later from its token ids, which a host pool sized by `rebuild_host_mb` keeps. A streamed output listed in `unpausable_outputs` (`[audio]` by default) can't pause, so its request reserves every page it will grow into before it starts and is never preempted. A request that M\* can neither move nor rebuild is reserved the same way. The metrics call both kinds guaranteed requests. They lend reserved pages they aren't using yet and take them back when they need them. When tuning this, compare queue time, page use and preemptions on the [metrics](/reference/metrics#engine-workers) page.
+
+A request that isn't guaranteed starts once its prompt fits, with a KV page to spare for each running request that will need another.
 
 ### Set the prefill budget {#chunked-prefill}
 

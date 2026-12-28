@@ -1146,10 +1146,20 @@ class Engine:
     def _check_rebuild_policies(self, model: "Model") -> None:
         """Raise for a node here whose rebuild policy a rebuild row couldn't run under."""
         combined = model.combined_walk_of()
+        verifies = {
+            node for array in model.declare_state() if isinstance(array, Array) and array.verify_span > 1
+            for node in array.nodes
+        }
         for node, policy in model.rebuild_policies().items():
             mgmt = self._submodules.get(node)
             if mgmt is None:
                 continue
+            if node in verifies and node not in self._verify_cuts:
+                raise ValueError(
+                    f"{type(model).__name__}: {node!r} declares a rebuild policy, but cuts the runs of its verify "
+                    "steps itself. Only the engine's cut (TokenStop.verify_walk) records how many ids each emitted, "
+                    "which the rebuild log needs"
+                )
             refusing = sorted(key for key, resource in mgmt.resources.items() if not resource.supports_drop)
             if refusing:
                 raise ValueError(
@@ -1352,7 +1362,9 @@ class Engine:
                 head_shards=submodule_mgmt.head_shards,
                 capture_stream=capture_stream,
                 token_ladders=submodule_mgmt.token_ladders,
-                step_tokens=functools.partial(self._chunking.max_step_tokens, node_name),
+                step_tokens=functools.partial(
+                    self._chunking.max_step_tokens, node_name, align=self.chunk_alignment(node_name),
+                ),
             )
             self._build_resident_planner(node_name, runner)
             piecewise[node_name] = self._build_piecewise_runners(
@@ -2029,6 +2041,11 @@ class Engine:
         if batch.committed is not None:
             self._runner.after_output_copy(batch.committed)
         self.host_allowance.refill()
+
+    def start_host_copy(self) -> torch.Event | None:
+        copy = self._runner.start_host_copy()
+        self.host_allowance.refill()
+        return copy
 
     def step_finished(
         self, batch: ExecutingBatch, outputs: dict[str, NameToTensorList],
@@ -3078,6 +3095,10 @@ class Engine:
             info = batch.per_request_info.get(rid)
             if info is not None and per_key:
                 info.update_publish_info(per_key)
+
+    def stop_growing(self, node_name: str, request_ids: Collection[int]) -> None:
+        """`Resource.stop_growing` for requests whose reply on ``node_name`` ended."""
+        self._runner.stop_growing(request_ids, node_name)
 
     def finalize_stopped_requests(
         self,

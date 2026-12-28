@@ -441,10 +441,10 @@ class Qwen3_5DenseModel(MultimodalDecoderModel):
     # A decode step verifies k drafts and emits a run of 1 to k + 1 tokens,
     # which the engine's token cut ends at a stop id and the budget
     # (`TokenStop.verify_walk`); the next step's anchor is the run's last
-    # token, routed. No mixed step, no prefix keys and no rebuild: a verify step
-    # runs one block on every row, and a cached page's last MTP row was written
+    # token, routed. No mixed step and no prefix keys: a verify step runs one
+    # block on every row, and a cached page's last MTP row was written
     # with the token after the page, which a hit's prompt may not share. The
-    # walks, rebuild policy and loop caps follow from the sampler's `verify`
+    # walks and loop caps follow from the sampler's `verify`
     # (`MultimodalDecoderModel.verify_draft_tokens`); the prefix keys are here.
 
     def kv_labels(self) -> dict[str, dict[str, KVLabel]]:
