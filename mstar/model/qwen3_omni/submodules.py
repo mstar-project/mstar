@@ -273,11 +273,28 @@ class VisionEncoderSubmodule(PackedBlockLoopEncoder):
         embeds, deepstack = tower.merge(*encoded)
         return {self.output: [embeds], "deepstack": deepstack}
 
-    def _embed(self, pixel_values: torch.Tensor, **tensors: torch.Tensor):
+    def _normalize(self, pixel_values: torch.Tensor) -> torch.Tensor:
         # an image's patches come as bytes, and a video's normalized
-        if pixel_values.dtype == torch.uint8:
-            pixel_values = normalize_byte_patches(pixel_values, self._pixel_normalizer)
-        return self.model.embed(pixel_values, **tensors)
+        if pixel_values.dtype != torch.uint8:
+            return pixel_values
+        return normalize_byte_patches(pixel_values, self._pixel_normalizer)
+
+    def preprocess(
+        self, graph_walk: str, engine_inputs: ModelInputsFromEngine, inputs: list[NodeInputs],
+    ) -> dict[str, Any]:
+        pixels = [inp.tensor_inputs["pixel_values"] for inp in inputs]
+        if len({p.dtype for p in pixels}) > 1:
+            # Packing would cast an image's bytes to the dtype of a video's patches, and `_embed` would take them for
+            # normalized. A step this size fits one replay, so the pixels needn't wait for their pass.
+            pixels = [self._normalize(to_device_nonblocking(p, self.get_device())) for p in pixels]
+            inputs = [
+                replace(inp, tensor_inputs={**inp.tensor_inputs, "pixel_values": p})
+                for inp, p in zip(inputs, pixels, strict=True)
+            ]
+        return super().preprocess(graph_walk, engine_inputs, inputs)
+
+    def _embed(self, pixel_values: torch.Tensor, **tensors: torch.Tensor):
+        return self.model.embed(self._normalize(pixel_values), **tensors)
 
 
 # ===================================================================
