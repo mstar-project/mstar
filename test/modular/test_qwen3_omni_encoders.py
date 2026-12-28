@@ -382,6 +382,39 @@ def test_an_image_sent_as_bytes_encodes_as_its_processors_pixels(vision_pair, mo
     assert torch.equal(*embeds)
 
 
+def test_an_image_encodes_the_same_beside_a_video(vision_pair, monkeypatch):
+    """Requests share an encoder step. Joined with a video's patches, an image's bytes would become floats that
+    nothing normalizes."""
+    _, sub, ragged = vision_pair
+    columns = 3 * VISION["temporal_patch_size"] * VISION["patch_size"] ** 2
+    monkeypatch.setattr(sub, "_pixel_normalizer", BytePatchNormalizer(
+        torch.full((columns,), 127.5), torch.full((columns,), 127.5),
+    ))
+    rows = [
+        sub.prepare_inputs("prefill_vision", _fwd(grid=grid), {"pixel_values": [patches]})
+        for grid, patches in (
+            ([1, 4, 6], torch.randint(0, 256, (24, columns), dtype=torch.uint8)),
+            ([3, 4, 4], torch.randn(48, columns, dtype=torch.bfloat16)),
+        )
+    ]
+
+    def encode(rids, inputs):
+        step = sub.declare_step("prefill_vision", list(rids), inputs)
+        ragged.plan(step)
+        with torch.no_grad(), _opened(sub, step, rids):
+            packed = sub.preprocess("prefill_vision", None, inputs)
+            return sub.forward_batched("prefill_vision", _engine_inputs(rids), **packed)
+
+    together = encode("ab", rows)
+    for rid, row in zip("ab", rows, strict=True):
+        alone = encode(rid, [row])[rid]
+        for got, want in zip(
+            [*together[rid]["vision_embeds"], *together[rid]["deepstack"]],
+            [*alone["vision_embeds"], *alone["deepstack"]], strict=True,
+        ):
+            torch.testing.assert_close(got, want, atol=1e-4, rtol=1e-4)
+
+
 def test_the_served_encoder_runs_in_passes_of_the_largest_image(vision_pair, monkeypatch):
     _, sub, _ = vision_pair
     model = object.__new__(Qwen3OmniModel)
