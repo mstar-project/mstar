@@ -172,8 +172,8 @@ class Admission:
             self._returns.discard(rid)
 
     def refusals(self) -> list[Refusal]:
-        """The waiting requests that have been tried and didn't fit, oldest first, but for those that a return holds
-        back, which couldn't start in the room made for them."""
+        """The waiting requests that have been tried and didn't fit, oldest first, without those a return holds back,
+        which wouldn't start even with room made for them."""
         firsts = [rid for rid in self._held_firsts() if not self._held_back(rid)]
         refusals = []
         for rid in sorted((*self._returns, *firsts), key=self._arrival.__getitem__):
@@ -314,9 +314,7 @@ class Admission:
         whose resource lets requests pass, in a queue no return holds back. Return the nodes waiting on it, or None,
         and add ``rid`` to ``blocked`` when a resource refuses it."""
         entry = self._waiting[rid]
-        if entry.held is not None:
-            return None
-        if self._held_back(rid):
+        if entry.held is not None or self._held_back(rid):
             return None
         passing = [key for key in entry.asked if self._queues[key][0] != rid]
         # `Resource.reserve_past` leaves a first request what it needs only at the resource ``blocked`` names for it,

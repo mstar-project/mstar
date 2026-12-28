@@ -85,14 +85,15 @@ class ShortGrant(NamedTuple):
 
 @dataclass(slots=True)
 class Admitted:
-    """How a request that holds an allotment was admitted, for when it gives the allotment back.
-
-    ``asks_again`` is the least it asks for then (`KVAdmission.vacate`): the pages it asked for, or what its grant
-    needed once it has waited for a shortage. An allotment for a request on the host covers its reload, and
-    ``returning`` is set while the request returns from the host: the pages it may take beyond its reload. ``passed``
-    is set for a request admitted past a head that doesn't fit, whose allotment covers its growth too. The rest is for
-    `unreserve` to undo the last reservation: ``kept`` is what `KVAdmission._kept` held for it, and ``grown`` the
-    shortage it granted, 0 included, to a request that waited holding its allotment, or None when it granted none."""
+    """How a request that holds an allotment was admitted."""
+    # `asks_again` is the least it asks for once it gives the allotment back (`KVAdmission.vacate`): what it asked for,
+    #   or what its grant needed once it has waited for a shortage.
+    # `returning` is set while it returns from the host, when its allotment covers its reload too: the pages it may
+    #   take beyond that.
+    # `passed` is set when it was admitted past the first request in the queue, with its growth in the allotment.
+    # The rest is for `KVAdmission.unreserve` to undo the last reservation.
+    # `kept` is what `KVAdmission._kept` held for the request before it.
+    # `grown` is the shortage it granted, 0 included, to a request that waited holding its allotment, else None.
     asks_again: int
     returning: int | None
     passed: bool
@@ -314,8 +315,11 @@ class KVAdmission:
         # as in `room_for`: a guaranteed room counts no lent pages, so every guaranteed passer is of one class
         guaranteed = rid in self._pool.guaranteed
         borrows = guaranteed or self._borrows(rid)
-        room = self._class_room(guaranteed, borrows=borrows) - self._kept_pages()
-        return PassMark(guaranteed, borrows, room, filed, taken)
+        return PassMark(guaranteed, borrows, self._pass_room(guaranteed, borrows), filed, taken)
+
+    def _pass_room(self, guaranteed: bool, borrows: bool) -> int:
+        """The room a passer of this class may take. Pages kept for a waiting request are no room for it."""
+        return self._class_room(guaranteed, borrows=borrows) - self._kept_pages()
 
     def _sets_aside(self, rid: str) -> bool:
         """Whether the host has the room ``rid`` needs to be admitted. Sets room for its prompt aside there when it can
@@ -347,9 +351,8 @@ class KVAdmission:
         return True
 
     def _reserve(self, rid: str, pages: int, passed: bool = False) -> None:
-        """Allot ``rid`` ``pages``, or grow the allotment it holds by them, so the moves still to land for an
-        earmark ``rid`` holds add nothing. A request on the host is allotted its reload as well, which then leaves
-        `KVManager.return_pages` on top of what it holds."""
+        """Allot ``rid`` ``pages``, or grow the allotment it holds by them. The moves still to land for its earmark then
+        add nothing. A request on the host has its reload in the allotment, with `KVManager.return_pages` on top."""
         kept = self._kept.pop(rid, 0)
         if rid in self._pool.allotments:
             del self.asks[rid]
@@ -429,8 +432,7 @@ class KVAdmission:
             # a mark at the pool's size is a holder's, which no room ever reaches
             if mark.room >= self._config.request_pages:
                 return False
-            # pages kept for a waiting request are no room for a passer
-            room = self._class_room(mark.guaranteed, borrows=mark.borrows) - self._kept_pages()
+            room = self._pass_room(mark.guaranteed, mark.borrows)
         else:
             room = self.room_for(mark.rid)
         return room > mark.room or (mark.filed is not None and (mark.filed, mark.taken) != self._pool.index_counts())
@@ -442,10 +444,12 @@ class KVAdmission:
 
     def room_for(self, rid: str, passing: bool = False, reclaim: bool = True) -> int:
         """The room ``rid`` may take past what its allotment holds back from borrowers. A guaranteed request that holds
-        an allotment takes back what it lends, and past it only the room. Any other request takes the room of its
-        class, with what moves could free only when ``reclaim``. A request that waits leaves out what is kept for
-        older ones, and one that is ``passing`` all that is kept. One that comes back may hold what an older request
-        waits for in another resource, so it leaves out only what is kept for those that wait here."""
+        an allotment takes back what it lends, and past that only the room. Any other takes the room of its class
+        (`_class_room`), with what moves could free only when ``reclaim``.
+
+        A waiting ``rid`` leaves out kept pages: all of them when it is ``passing``, its own included, and otherwise
+        those of older requests that wait here. An older one that waits in another resource may be waiting for what
+        ``rid`` holds there, so its pages don't hold ``rid`` back."""
         kept = 0
         if self._kept and rid in self.asks:
             arrival = self._arrival(rid)
@@ -918,7 +922,7 @@ class KVAdmission:
         request ``rid`` was a victim of. Caller holds the lock."""
         room = self._pool.spare()
         self._pool.close(rid)
-        admitted = self._admitted.pop(rid, None)
+        self._admitted.pop(rid, None)
         self.asks.pop(rid, None)
         self._stalled.discard(rid)
         # before the caller's part, since the handle is used again even if that raises
