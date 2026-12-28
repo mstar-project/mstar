@@ -29,6 +29,7 @@ from mstar.engine.accelerator_graph_config import (
     BatchedAcceleratorGraphConfig,
     PackedAcceleratorGraphConfig,
     PiecewiseCallInputs,
+    decode_rows_then_prompt,
 )
 from mstar.engine.engine import ExecutingBatch
 from mstar.engine.state import (
@@ -163,16 +164,20 @@ class VisionEncoderSubmodule(PackedBlockLoopEncoder):
     A request's images (or one video's frames) go through packed, in one
     call. Grid maths runs in ``prepare_inputs`` and each frame is one segment
     of the node's ragged-attention step, so the only size the tower sees
-    change is its patch count. The block loop is captured (eager, the tower
-    is launch-bound), one request per replay; a request with more frames than
-    a replay plans runs it eagerly. On top of the shared encoder, the
-    captured region also returns the hidden states after each deepstack block.
+    change is its patch count. The block loop is captured, its blocks compiled
+    (`compile_regions`), as many requests as fit packed in one replay
+    (`step_capacity`). One too large for a replay runs its block loop
+    uncaptured. On top of the shared encoder, the captured region also returns
+    the hidden states after each deepstack block.
     """
 
-    # Patch-count buckets, one request per replay. A larger request runs eagerly.
+    # Patch-count buckets of one replay. A larger request runs eagerly.
     # 8192 covers 1920x1080; sizing a 16384 or 32768 graph doesn't fit beside
     # the Thinker on an 80 GB GPU.
     BLOCK_LOOP_PATCH_BUCKETS = [256, 512, 1024, 2048, 4096, 8192]
+    # Requests share one replay, as Qwen3.5's encoder: a burst of image requests
+    # pays the tower's per-step cost once per this many, not per image.
+    MAX_BATCH_SIZE = 8
     # Not compiled: the block loop is captured, and around it the forward
     # takes the frame lengths, so a compiled wrapper would recompile per
     # frame count while the prefix cache holds what earlier graphs computed.
@@ -181,9 +186,25 @@ class VisionEncoderSubmodule(PackedBlockLoopEncoder):
     def __init__(self, vision_encoder: Qwen3OmniVisionTower, config: Qwen3OmniModelConfig):
         super().__init__(vision_encoder, config.vision, "vision_embeds")
 
+    def compile_regions(self) -> dict[str, list[tuple]]:
+        """Each block compiles on its own, dynamic in the patch count, as Qwen3.5's blocks do: uncompiled, the
+        captured block loop replays the fp32 rope, norms and activations one kernel at a time. The blocks take no
+        example (they need a planned attention step), so they compile in the block loop's capture warm-up, or on
+        the first image when capture is off."""
+        return {f"model.blocks.{i}": [] for i in range(len(self.model.blocks))}
+
     def grids(self, fwd_info: CurrentForwardPassInfo) -> list[tuple[int, int, int]]:
         """The step's one image or video grid, off its metadata (``VISION_GRID``)."""
         return [tuple(fwd_info.step_metadata[VISION_GRID])]
+
+    def step_capacity(self, graph_walk: str) -> tuple[int, int]:
+        """One replay's patches and frames: a step past it runs its requests back to back (`can_batch`), which holds
+        every request's embeddings until the last one is encoded."""
+        return self._replay_limits()
+
+    def step_load(self, graph_walk: str, request_info: CurrentForwardPassInfo) -> tuple[int, int]:
+        grids = self.grids(request_info)
+        return sum(t * h * w for t, h, w in grids), sum(t for t, _, _ in grids)
 
     def prepare_inputs(
         self,
@@ -556,7 +577,9 @@ class ThinkerSubmodule(ARNodeSubmodule):
             },
         )
 
-    MAX_BATCH_TOKENS = 1024
+    # Tokens per prefill chunk and per mixed step, and so per Talker prefill row. 2,048 fills the largest text
+    # bucket; a deployment sets its own with the serving config's `max_batch_tokens`.
+    MAX_BATCH_TOKENS = 2048
 
     def split_inputs(
         self,
@@ -913,6 +936,10 @@ class ThinkerSubmodule(ARNodeSubmodule):
     def can_batch(self, batch: ExecutingBatch, model_inputs: list[NodeInputs]) -> bool:
         return len(model_inputs) > 1
 
+    def max_batch_size(self, graph_walk: str) -> int:
+        # the captures' cap, which a deployment capped at one row leaves the mixed walk without
+        return (self.config.thinker_capture_batch_sizes or self.CAPTURE_BATCH_SIZES)[-1]
+
     # A deployment sets its own with the serving config's `prefill_token_buckets`.
     PREFILL_TOKEN_BUCKETS = [128, 256, 512, 1024, 2048]
     # The largest bucket of each ladder is the scheduler's batch cap for the
@@ -926,15 +953,26 @@ class ThinkerSubmodule(ARNodeSubmodule):
     PREFILL_VISION_TOKEN_BUCKETS = [128, 256, 512, 1024, 2048, 4096, 8192, 16384]
     # the rungs of the ladder the vision captures keep, padded host-side
     VISION_CAPTURE_RUNGS = frozenset({1, 4, 16, 32, 64, 128})
+    # A mixed step's rungs, sparser still: each of its buckets plans two wrappers per slot. Its rows past the
+    # decode run pad to a rung on the sink page.
+    MIXED_CAPTURE_RUNGS = frozenset({4, 16, 64, 128})
     DEEPSTACK_KEY = "deepstack"
 
     def get_accelerator_graph_configs(
         self, device: torch.device, tp_world_size: int = 1,
     ) -> list[AcceleratorGraphConfig]:
         vision_input = functools.partial(self._vision_capture_input, device)
+        text_input = functools.partial(self._text_capture_input, device)
         batch_sizes = self.config.thinker_capture_batch_sizes or self.CAPTURE_BATCH_SIZES
         vision_batch_sizes = [b for b in batch_sizes if b in self.VISION_CAPTURE_RUNGS or b == batch_sizes[-1]]
-        return [
+        # a mixed step has two rows at least
+        mixed_batch_sizes = [
+            b for b in batch_sizes if b > 1 and (b in self.MIXED_CAPTURE_RUNGS or b == batch_sizes[-1])
+        ]
+        mixed_vision_batch_sizes = [b for b in mixed_batch_sizes if b in vision_batch_sizes]
+        # one-token rows first, then the prompt rows
+        mixed = {"capture_token_lengths": self.PREFILL_TOKEN_BUCKETS, "token_layout": decode_rows_then_prompt}
+        configs = [
             *(BatchedAcceleratorGraphConfig(
                 capture_graph_walk=walk,
                 # a text row, as a decode row is, so padded steps keep the broadcast positions
@@ -946,37 +984,43 @@ class ThinkerSubmodule(ARNodeSubmodule):
             ) for walk in (THINKER_TEXT_DECODE, "thinker_decode")),
             PackedAcceleratorGraphConfig(
                 capture_graph_walk="prefill_text",
-                replay_graph_walks=["prefill_text", "prefill_audio", THINKER_MIXED],
-                # text rows, so padded text and mixed steps keep the broadcast
-                # positions; an audio row brings its own
-                make_node_input=lambda n: ARNodeInputs(
-                    input_seq_len=n,
-                    input_ids=torch.zeros((n,), dtype=torch.long, device=device),
-                    input_embeds=torch.zeros(
-                        (n, self.config.thinker_hidden_size),
-                        device=device, dtype=self._embed_dtype,
-                    ),
-                    tensor_inputs={
-                        "masks_for_talker": torch.zeros(
-                            (2, n),
-                            dtype=torch.float,
-                            device=device,
-                        ),
-                    }
-                ),
+                replay_graph_walks=["prefill_text", "prefill_audio"],
+                make_node_input=text_input,
                 capture_token_lengths=self.PREFILL_TOKEN_BUCKETS,
                 capture_batch_sizes=batch_sizes,
             ),
             # any step holding a vision row: the packed forward plus deepstack
             PackedAcceleratorGraphConfig(
                 capture_graph_walk="prefill_vision",
-                replay_graph_walks=["prefill_vision", THINKER_MIXED],
                 additional_key_info=self.DEEPSTACK_KEY,
                 capture_token_lengths=self.PREFILL_VISION_TOKEN_BUCKETS,
                 capture_batch_sizes=vision_batch_sizes,
                 make_node_input=vision_input,
             ),
         ]
+        # Mixed steps replay captures of their own, laid out as decode rows then a prompt: the attention resource
+        # plans `THINKER_MIXED_SPLIT` by the capture's walk, so a mixed step replaying a prefill capture would run
+        # its decode rows on the prefill kernel. A deployment whose cap is one row has none.
+        if mixed_batch_sizes:
+            configs.append(PackedAcceleratorGraphConfig(
+                capture_graph_walk=THINKER_MIXED, make_node_input=text_input,
+                capture_batch_sizes=mixed_batch_sizes, **mixed,
+            ))
+        if mixed_vision_batch_sizes:
+            configs.append(PackedAcceleratorGraphConfig(
+                capture_graph_walk=THINKER_MIXED, additional_key_info=self.DEEPSTACK_KEY, make_node_input=vision_input,
+                capture_batch_sizes=mixed_vision_batch_sizes, **mixed,
+            ))
+        return configs
+
+    def _text_capture_input(self, device: torch.device, n: int) -> ARNodeInputs:
+        # a text row, so padded text and mixed steps keep the broadcast positions; an audio row brings its own
+        return ARNodeInputs(
+            input_seq_len=n,
+            input_ids=torch.zeros((n,), dtype=torch.long, device=device),
+            input_embeds=torch.zeros((n, self.config.thinker_hidden_size), device=device, dtype=self._embed_dtype),
+            tensor_inputs={"masks_for_talker": torch.zeros((2, n), dtype=torch.float, device=device)},
+        )
 
     def cg_key_info(
         self, graph_walk: str,
@@ -1660,7 +1704,9 @@ class TalkerSubmodule(ARNodeSubmodule):
     def max_batch_size(self, graph_walk):
         return self.MAX_BATCH_SIZE
 
-    TALKER_PREFILL_TOKEN_BUCKETS = [128, 256, 512, 1024]
+    # Each Thinker prefill chunk is one Talker prefill row, so this ladder reaches the Thinker's `MAX_BATCH_TOKENS`.
+    # Rows that pass its top together run eagerly.
+    TALKER_PREFILL_TOKEN_BUCKETS = [128, 256, 512, 1024, 2048]
     TALKER_PREFILL_CAPTURE_BATCH_SIZES = [1, 2, 4]
 
     # Fixed assistant prefix per request: pad*4 + bos + projected_thinker = 6.
