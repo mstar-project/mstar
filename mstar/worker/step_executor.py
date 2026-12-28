@@ -697,12 +697,33 @@ class StepExecutor:
         device when it has none."""
         if self.device.type == "cpu":
             return
-        if batch_N.node_batch.completion_event is not None:
+        event = batch_N.node_batch.completion_event
+        if event is not None:
             with span("worker.postprocess.event_sync"):
-                batch_N.node_batch.completion_event.synchronize()
+                while not event.query() and self.copy_to_host():
+                    pass
+                event.synchronize()
         else:
             with span("worker.postprocess.device_sync"):
                 torch.accelerator.synchronize(self.device)
+
+    def copy_to_host(self) -> bool:
+        """Copy the next piece of the cached pages that wait for a copy on the host, while the main thread has nothing
+        else to do. It waits for a rebuild's copy still running before it starts a piece, and for the piece to land,
+        so a step's outputs or a new request wait behind one at most. False when no piece can start."""
+        copy = self._rebuilds.copying or self.engine_manager.engine.start_host_copy()
+        if copy is None:
+            return False
+        copy.synchronize()
+        return True
+
+    def _end_without_outputs(self, batch_N: PendingBatch) -> None:
+        """End the postprocess of a step none of whose outputs leave. Its kernels may still run in the capture slot a
+        later step reuses, and the pages it wrote are final once they have run."""
+        self.wait_for_step(batch_N)
+        self.engine_manager.get_engine(batch_N.node_name).after_output_copy(batch_N.node_batch)
+        if self.enable_nvtx:
+            range_pop(synchronize=False)
 
     def _finish_rebuild_rows(self, batch_N: PendingBatch, outputs: BatchedModelOutput) -> None:
         """Take the step's rebuild rows off it and advance their rebuilds. A row's last chunk moves its rebuild to
@@ -811,11 +832,7 @@ class StepExecutor:
             rid for rid in batch_N.node_batch.request_ids if rid in valid_rids
         ]
         if not valid_rids:
-            # no outputs leave, but the step's kernels may still be running
-            # in the slot a later step reuses
-            self.wait_for_step(batch_N)
-            if self.enable_nvtx:
-                range_pop(synchronize=False)
+            self._end_without_outputs(batch_N)
             return
 
         # pending stops are only needed for one iteration of the chain, so can
@@ -838,11 +855,7 @@ class StepExecutor:
                 self.drop_failed_rids(batch_N, outputs, torn_down)
                 valid_rids -= torn_down
                 if not valid_rids:
-                    # no outputs leave, but the step's kernels may still be
-                    # running in the capture slot a later step reuses
-                    self.wait_for_step(batch_N)
-                    if self.enable_nvtx:
-                        range_pop(synchronize=False)
+                    self._end_without_outputs(batch_N)
                     return
 
         # An engine can drop rids that were skipped during execution (a
