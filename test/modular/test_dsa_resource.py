@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from mstar import platforms
 from mstar.engine.resources.base import EngineResourceInfo, build_resource
 from mstar.engine.resources.dsa.config import INDEX_PLANES, DSAConfig, DSASpec, DSAStep
 from mstar.engine.resources.dsa.manager import DSAManager
@@ -85,6 +86,22 @@ def test_the_resource_plans_this_ranks_query_heads():
     assert _manager(world_size=2).num_heads == HEADS // 2
 
 
+def test_dsa_build_refused_on_rocm_and_allowed_on_cuda(monkeypatch):
+    """DSA's FlashInfer sparse MLA kernels are NVIDIA-only: ROCm GPU builds are refused cleanly."""
+    from mstar.engine.resources.attn import flashinfer_mla
+
+    monkeypatch.setattr(flashinfer_mla, "_flashinfer_at_least", lambda version: True)
+    monkeypatch.setattr(platforms, "resolve_platform", platforms.RocmPlatform)
+    with pytest.raises(RuntimeError, match="not supported on ROCm.*FlashInfer sparse MLA"):
+        _manager(device="cuda")
+    # CPU stand-ins still build on a ROCm host
+    assert isinstance(_manager(device="cpu"), DSAManager)
+
+    monkeypatch.setattr(platforms, "resolve_platform", platforms.CudaPlatform)
+    mgr = _manager(device="cuda")
+    assert isinstance(mgr, DSAManager) and mgr._device == torch.device("cuda")
+
+
 @pytest.mark.parametrize("kpool, width, head_dim", [
     (1, 3 * D, D),      # kpool 1: a row is one key
     (4, D, D),          # kpool 4: [key | gate | pool key]
@@ -115,7 +132,13 @@ def test_a_page_size_the_pools_cannot_take_is_refused_at_build(kpool, page_size,
         _manager(kpool=kpool, page_size=page_size)
 
 
-def test_a_non_bf16_cache_on_cuda_is_refused_at_build():
+@pytest.fixture
+def nvidia_build(monkeypatch):
+    """Both CUDA and ROCm use torch.device("cuda"). Test the NVIDIA kernel checks on either host."""
+    monkeypatch.setattr(platforms, "resolve_platform", platforms.CudaPlatform)
+
+
+def test_a_non_bf16_cache_on_cuda_is_refused_at_build(nvidia_build):
     """The DSA kernels take a bf16 cache; on another the torch paths sync with the host and
     nothing captures, so the resource refuses it at load rather than serving slow."""
     with pytest.raises(ValueError, match="bf16"):
@@ -130,7 +153,7 @@ def test_a_non_bf16_cache_on_cuda_is_refused_at_build():
     (dict(index_head_dim=8), "index_head_dim"),
     (dict(index_head_dim=24), "index_head_dim"),
 ])
-def test_a_shape_the_score_kernels_cannot_take_is_refused_at_build_on_cuda(config, refused):
+def test_a_shape_the_score_kernels_cannot_take_is_refused_at_build_on_cuda(nvidia_build, config, refused):
     """On CUDA every step runs the kernels, so a reduced model's 4 index heads are refused at load rather than
     scored by the torch math. CPU runs the torch math at any shape."""
     _manager(**config)
@@ -139,7 +162,7 @@ def test_a_shape_the_score_kernels_cannot_take_is_refused_at_build_on_cuda(confi
 
 
 @pytest.mark.parametrize("version, refused", [("0.6.17", True), ("0.6.18", False)])
-def test_a_flashinfer_without_page_size_is_refused_at_build_on_cuda(monkeypatch, version, refused):
+def test_a_flashinfer_without_page_size_is_refused_at_build_on_cuda(nvidia_build, monkeypatch, version, refused):
     """FlashInfer's top-k transform takes ``page_size`` from 0.6.18. Only the CUDA paths call
     it, so a CPU build never asks."""
     from mstar.engine.resources.attn import flashinfer_mla

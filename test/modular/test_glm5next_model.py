@@ -464,12 +464,15 @@ def test_glm5next_model_constructs_from_config():
     assert kv.layout == KVLayout.MLA
     assert kv.num_layers == len(model.config.full_attn_layer_indices) == 11
     assert kv.num_kv_heads == 1
-    # NoPE: no rope slot in the cache unless MTP needs it
-    assert (kv.kv_lora_rank, kv.qk_rope_head_dim, kv.head_dim) == (512, 0, 512)
+    # NoPE: no rope slot in the cache off ROCm unless MTP needs it (16-wide zero slot on ROCm)
+    from mstar.engine.resources.attn.config import mla_rope_slot
+
+    rope_slot = mla_rope_slot(0)
+    assert (kv.kv_lora_rank, kv.qk_rope_head_dim, kv.head_dim) == (512, rope_slot, 512 + rope_slot)
     assert kv.max_seq_len == model.config.index_topk == 2048
-    assert kv.tokens_per_page == 128  # the FlashInfer MLA kernel's page size
+    assert kv.tokens_per_page == 128  # the MLA kernel's page size
     attn = specs[ATTN].config
-    assert attn.backend == AttnBackend.FLASHINFER_MLA
+    assert attn.backend == AttnBackend.AUTO
     assert attn.sm_scale == pytest.approx(256 ** -0.5)
 
     pool = specs[KDA_STATE].config

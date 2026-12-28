@@ -54,6 +54,7 @@ class _StubLatentKV:
     """Holds real MLA pages per layer and records writes instead of touching a plan."""
 
     def __init__(self, width=RANK + ROPE):
+        self.config = SimpleNamespace(qk_rope_head_dim=width - RANK)
         self.pages = torch.zeros(LAYERS, SLOTS, width)
         self.writes = []
 
@@ -166,8 +167,21 @@ def test_a_latent_array_builds_the_mla_pool_and_attention_glm_writes():
         layout=KVLayout.MLA, kv_lora_rank=RANK, qk_rope_head_dim=ROPE,
     )), "the pool should be the MLA config GLM-5.2 writes by hand"
     assert specs["attn"] == AttentionSpec(resource_key="attn", nodes=frozenset({"LLM"}), config=AttentionConfig(
-        kv_cache="kv", backend=AttnBackend.FLASHINFER_MLA, sm_scale=SCALE,
-    )), "the read should run FlashInfer's MLA attention at the declared scale"
+        kv_cache="kv", backend=AttnBackend.AUTO, sm_scale=SCALE,
+    )), "the read should select the platform's MLA backend at the declared scale"
+
+
+def test_a_nope_latent_pads_zero_rope_slot_when_pool_has_one():
+    kv = _StubLatentKV(RANK + 16)
+    attn = _StubMLA()
+    h = _handle(_latent(rope_dim=0), kv=kv, attn=attn)
+    _begin(h)
+    ckv = torch.randn(TOKENS, RANK)
+    h.add(0, ckv=ckv)
+    assert torch.equal(kv.pages[0, :TOKENS, :RANK], ckv)
+    assert torch.all(kv.pages[0, :TOKENS, RANK:] == 0)
+    h.read(0, torch.randn(TOKENS, HEADS, RANK))
+    assert attn.runs == [("main", torch.Size([TOKENS, HEADS, 16]))]
 
 
 def test_a_latent_s_dtype_is_its_pool_s():
@@ -243,9 +257,9 @@ class _StubMLAPages(_StubLatentKV):
     """Pages in the MLA layout, (pages, page_size, rank + rope_dim) per layer, where a step writes token t to page 0,
     slot t."""
 
-    def __init__(self):
-        super().__init__()
-        self.pages = torch.zeros(LAYERS, 2, SLOTS, RANK + ROPE)
+    def __init__(self, rope_slot=ROPE):
+        super().__init__(RANK + rope_slot)
+        self.pages = torch.zeros(LAYERS, 2, SLOTS, RANK + rope_slot)
         self.kv_cache = SimpleNamespace(layout=KVLayout.MLA, format=PlainKV(self.pages.dtype), device=self.pages.device,
                                         tensor=self.pages)
 
@@ -304,6 +318,13 @@ def test_the_latent_handle_takes_the_fused_prep_on_mla_pages(_op):
     )
     h.fused_target(0, False)
     assert 0 in h._scratch and 0 not in h._kept, "a fused op with keep=False is layer 0's scratch add"
+
+
+def test_nope_prep_writes_fused_only_without_padding(_op):
+    write = _op(PagedLatent())
+    for width in (0, 16):
+        h = _handle(_latent(rope_dim=0), kv=_StubMLAPages(rope_slot=width))
+        assert h.takes_fused(write.op) is (width == 0)
 
 
 def test_a_latent_handle_takes_no_nhd_format(_op):

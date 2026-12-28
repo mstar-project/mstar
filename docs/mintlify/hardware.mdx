@@ -41,7 +41,11 @@ On Blackwell `sm_100` or `sm_103`, if Triton's bundled ptxas predates 13.1.115, 
 
 ## AMD Instinct {#amd}
 
-AMD support is being built on main and isn't in the 0.3.0 release, so install from a checkout of main. It needs a ROCm build of PyTorch and AMD's attention libraries. The [source installation guide](/installation#rocm-flashinfer) covers both. M\* uses AITER for the paged, cross and ragged attention it supports, and AMD's FlashInfer fork for windowed attention and some page sizes.
+AMD support is being built on main and isn't in the 0.3.0 release, so install from a checkout of main. It needs a ROCm build of PyTorch and AMD's attention libraries. The [source installation guide](/installation#rocm-flashinfer) covers both. M\* uses AITER for paged, cross, ragged and multi-head latent attention where supported. AMD's FlashInfer fork handles windowed attention and some page sizes.
+
+On ROCm, GLM-5.2 and GLM-5.3 select AITER's Triton MLA kernels with `backend: auto`. A NoPE model such as GLM-5.3-Flash gets a zero-filled, 16-column RoPE slot to meet the kernel's minimum width. Choose a page size of 16 or a multiple of 32.
+
+Keep context within `index_topk` and leave `dsa_long_context` off. The sparse MLA kernels require NVIDIA hardware, so enabling DSA on ROCm fails at startup. Multi-token prediction with holed latent arrays is untested on ROCm.
 
 Configs that set `colocate_workers: true` (or its alias `mps: true`, such as the default `minicpm_o` config) start on ROCm without an MPS daemon: each worker submits to the GPU's hardware queues directly. Whether sharing a GPU between workers improves throughput is unmeasured on AMD.
 

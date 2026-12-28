@@ -78,6 +78,9 @@ class _Pages:
     """Latent planes and their aux planes on ``PAGES`` pages, written at the step's slots."""
 
     def __init__(self):
+        self.config = SimpleNamespace(
+            tokens_per_page=PAGE, max_seq_len=SLOTS, num_qo_heads=HEADS, kv_lora_rank=RANK, qk_rope_head_dim=ROPE,
+        )
         self.latents = torch.randn(LAYERS, PAGES, PAGE, RANK + ROPE)
         self.aux = torch.zeros(LAYERS, PAGES, PAGE, DIM)
         self.slots = None  # this step's (page, offset) per token
@@ -111,10 +114,10 @@ class _StubMLA:
 
 
 def _dsa(pages: _Pages) -> DSAManager:
-    kv = SimpleNamespace(tokens_per_page=PAGE, max_seq_len=SLOTS, num_qo_heads=HEADS, kv_lora_rank=RANK,
-                         qk_rope_head_dim=ROPE)
-    dsa = DSAManager(DSAConfig(kv_cache="kv", topk=COUNT, sm_scale=SCALE, dense_below_topk=True, index_head_dim=DIM),
-                     kv, torch.device("cpu"))
+    dsa = DSAManager(
+        DSAConfig(kv_cache="kv", topk=COUNT, sm_scale=SCALE, dense_below_topk=True, index_head_dim=DIM),
+        pages.config, torch.device("cpu"),
+    )
     dsa.bind_dependencies({"kv": pages})
     return dsa
 
