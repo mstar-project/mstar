@@ -418,15 +418,12 @@ class KVPlanOutputs(dict[str, KVPlanOutput]):
 SINK_PAGE = 0
 
 
-def row_on_sink(ctx: StepContext, rid) -> bool:
-    """Whether ``rid`` runs against SINK_PAGE and holds no pages: a
-    replay's padding row, or any row of a capture. A capture's rows are the
-    padding rows its replays will run, so they run the same way, and no
-    bucket's sizing or capture depends on how many pages the pool has."""
+def row_on_sink(ctx: StepContext, rid: str) -> bool:
+    """Whether ``rid`` runs against SINK_PAGE and holds no pages: a replay's padding row, or any row of a capture, so
+    that no bucket's capture depends on how many pages the pool has."""
     return ctx.capture or ctx.is_padding_row(rid)
 
 
 def segment_on_sink(ctx: StepContext, sink: frozenset[tuple[str, str]], segment: Segment) -> bool:
-    """Whether ``segment`` runs against SINK_PAGE: its row does, or the step
-    puts its label there."""
+    """Whether ``segment`` runs against SINK_PAGE: its row does, or the step puts its label there."""
     return row_on_sink(ctx, segment.request_id) or bool(sink and (segment.request_id, segment.label) in sink)

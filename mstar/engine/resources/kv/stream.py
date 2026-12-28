@@ -122,14 +122,17 @@ class SpanCursor:
 
 @dataclass(slots=True)
 class Lease(CachedLease):
-    """The pages the index matched for a stream and holds for it, from the probe until `PrefixCache.admit_lease`
-    converts them: in each group of its pool, the first group's first, the pages a stream holds once it has written
-    ``end`` tokens (`PrefixCache._held_at`), whole pages only. In a pool of one group, a hit past a cached image end
-    ends at that image, inside a page: ``image_page`` is the cached partial page, and ``copy_page`` the page it is
-    copied onto. A converted lease holds only ``image_page``, until `PrefixCache.copy_image_ends` copies it.
-    ``starts`` holds the window pages kept at each later walk's start under ``end`` (`PrefixCache._start_pages`), and
-    the lease rank 0 sends names in ``lent`` the first group's pages of it that another request holds, which take no
-    room (`CacheStream.lent`), for each follower to count as rank 0 does."""
+    """The cached pages the index matched for a stream and holds for it, from the probe until `PrefixCache.admit_lease`
+    makes them the stream's own."""
+    # `end` is the tokens the hit covers.
+    # `groups` holds, for each group of the pool, the whole pages a stream holds once it has written those tokens
+    #   (`PrefixCache._held_at`).
+    # `image_page` and `copy_page` are for a hit that ends at a cached image end, inside a page: the cached partial
+    #   page, and the page it is copied onto. Only a pool of one group has them. After `admit_lease` the lease holds
+    #   `image_page` alone, until `PrefixCache.copy_image_ends` has copied it.
+    # `starts` holds the window pages kept at the start of each later walk under `end` (`PrefixCache._start_pages`).
+    # `lent` is set in the lease rank 0 sends: the first group's pages that take no room there (`CacheStream.lent`), so
+    #   that each follower counts them alike.
     end: int
     groups: list[list[int]]
     image_page: int | None = None
@@ -138,7 +141,7 @@ class Lease(CachedLease):
     lent: list[int] = field(default_factory=list)
 
     def pages(self) -> list[int]:
-        """Every page it holds, group by group, then its image end's and its walk starts' window pages."""
+        """Every page it holds: each group's, its image end's, then those at its walk starts."""
         image = (page for page in (self.image_page, self.copy_page) if page is not None)
         return [*(page for group in self.groups for page in group), *image, *self.starts]
 
@@ -224,6 +227,10 @@ class CacheStream:
     def leased(self) -> list[int]:
         """Every page its lease holds."""
         return [] if self.lease is None else self.lease.pages()
+
+    def num_held(self) -> int:
+        """How many pages it has, with its lease's and those held for its copy from the host."""
+        return len(self.pages()) + len(self.leased()) + len(self.hold or ())
 
     def restore(self, groups: "tuple[GroupPages, ...]") -> None:
         """Take back each group's pages and lengths from a copy (`on_pages`), as a reload does."""

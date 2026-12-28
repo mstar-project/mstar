@@ -1537,7 +1537,8 @@ class KVManager(AttentionResource):
             # the replay fills the slot's addressing (a stream the step only
             # reads has none), so no reuse may skip re-staging it
             for label in res:
-                self._addressing.forget(ctx.slot_lease.slot, (label, 0))
+                for group in range(len(self._groups)):
+                    self._addressing.forget(ctx.slot_lease.slot, (label, group))
         laps.lap("setup_states")
         self._mark_preplanned(step, ctx, res)
         return res

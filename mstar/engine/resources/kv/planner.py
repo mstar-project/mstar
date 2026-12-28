@@ -1,8 +1,8 @@
-"""Builds what `KVManager.plan` hands its dependents: for each plan label, the pages of each row's stream."""
+"""Builds a step's plan over a paged KV cache: for each plan label, the pages of each row's stream."""
 
 import threading
 from collections.abc import Callable, Mapping, Sequence
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
 import torch
@@ -28,6 +28,12 @@ if TYPE_CHECKING:
     from mstar.engine.resources.kv.stream import CacheStream
 
 
+class _ReadonlyPlan(NamedTuple):
+    key: tuple
+    epoch: int
+    outputs: KVPlanOutputs
+
+
 class KVPlanner:
     """Builds a step's plan from the pool's streams, which it only reads."""
 
@@ -38,22 +44,17 @@ class KVPlanner:
         self._streams = streams
         self._groups = groups
         self._lock = lock
-        # FlashInfer's index arrays from page-locked memory (see PinnedIndexRing)
+        # page-locked memory for FlashInfer's index arrays
         self._ring = PinnedIndexRing() if kv_pinned_indptrs() and torch.cuda.is_available() else None
         self._arena = arena
-        # the SINK_PAGE run a plan points its sink rows at
+        # a run of SINK_PAGE, which plans point their sink rows at
         self._sink_pages = arena.new_stream()
-        # A read-only step (every segment span 0, e.g. a decoder attending an
-        # encoder context it wrote at prefill) plans the same as the last one
-        # on its slot with the same segments and bucket while nothing touched
-        # their streams: slot -> ((segments, bucket, eager write), epoch, plan).
-        # One entry per replay slot, so the slot count bounds the cache; replay
-        # slots pad with rows of their own, and an unpadded batch builds its
-        # plan once per slot. The epoch moves when a stream's pages or length
-        # change other than by a step's commit, and when a stream of a cached
-        # step's real row changes (`_readonly_rows`).
+        # The last read-only plan built on each replay slot, since each slot pads with rows of its own. A step that
+        # writes nothing (a decoder attending an encoder context, say) plans the same as the last one on its slot with
+        # the same segments and bucket, until a stream it reads changes. `_readonly_epoch` moves when one may have,
+        # and `_readonly_rows` holds the requests these plans read.
+        self._readonly_plans: dict[int | None, _ReadonlyPlan] = {}
         self._readonly_epoch = 0
-        self._readonly_plans: dict[int | None, tuple] = {}
         self._readonly_rows: frozenset[str] = frozenset()
 
     def reopen(self, arena: PageArena) -> None:
@@ -63,7 +64,7 @@ class KVPlanner:
         self.extend_sink(run)
 
     def extend_sink(self, need: int) -> None:
-        # a plan on the plan thread reads the sink run, so it grows under the lock
+        # every change to the arena is made under the lock
         with self._lock:
             sink_pages = self._sink_pages
             if len(sink_pages) < need:
@@ -78,48 +79,43 @@ class KVPlanner:
         if readonly:
             lease = ctx.slot_lease
             slot, bucket = (None, None) if lease is None else (lease.slot, lease.bucket)
-            # an eager-write plan is never staged, so it isn't another's
+            # an eager write is never staged on the slot, so its plan is kept apart
             key = tuple(step.segments), bucket, step.eager_write
             cached = self._readonly_plans.get(slot)
-            if cached is not None and cached[0] == key and cached[1] == self._readonly_epoch:
-                return cached[2]
-            # The epoch and rows before the views: a touch from here on moves
-            # the epoch, so a plan built across it is never reused. A pre-plan
-            # builds on the plan thread while the main thread can tear
-            # requests down.
+            if cached is not None and (cached.key, cached.epoch) == (key, self._readonly_epoch):
+                return cached.outputs
+            # Read before any stream. The main thread can remove a request while a pre-plan builds on the plan thread.
+            # That moves the epoch, so the plan isn't reused.
             epoch = self._readonly_epoch
             self._readonly_rows = self._readonly_rows | frozenset(
                 seg.request_id for seg in step.segments if not ctx.is_padding_row(seg.request_id)
             )
-        # a cached read-only plan outlives the ring's turn, so it takes none
+        # the ring reuses its memory two plans later, and a read-only plan is kept for longer
         ring = None if readonly else self._ring
         if ring is not None:
             ring.begin_plan()
         by_label = group_by_plan_label(step.segments, step.combined_labels)
-        first, *later = (
+        by_group = [
             {
                 plan_label: self._plan_label(segments, pending, ctx, step.sink, ring, g)
                 for plan_label, segments in by_label.items()
             }
             for g in range(len(self._groups))
-        )
-        res = KVPlanOutputs(
-            first,
+        ]
+        outputs = KVPlanOutputs(
+            by_group[0],
             pre_forks=step.pre_forks,
             post_forks=step.post_forks,
             fork_rids=step.fork_rids,
-            later_groups=tuple(later),
+            later_groups=tuple(by_group[1:]),
         )
         if readonly:
-            self._readonly_plans[slot] = (key, epoch, res)
-        return res
+            self._readonly_plans[slot] = _ReadonlyPlan(key, epoch, outputs)
+        return outputs
 
     @staticmethod
     def _is_readonly(step: KVStep, ctx: StepContext) -> bool:
-        # no sink rows: they change the views without changing the segments
-        # the reuse key holds; the read-only steps that repeat have none.
-        # Pre-planned steps too: a decoder that pre-plans gets most of its
-        # steps there.
+        # labels on the sink change a plan, and the key in `plan` doesn't hold them
         return (
             not ctx.capture and bool(step.segments)
             and not step.pre_forks and not step.post_forks and not step.sink
@@ -130,11 +126,8 @@ class KVPlanner:
         """Drop the read-only plans, or with ``rid``, only if one of them reads that request."""
         if rid is not None and rid not in self._readonly_rows:
             return
-        # The epoch is what retires an entry: a plan thread mid-build stores
-        # the epoch it read before this bump, which never matches again. The
-        # rows are cleared first, since a build that reads the new epoch adds
-        # its own. The dict is rebound rather than cleared only so that thread
-        # keeps a consistent one to write into.
+        # The plan thread may be building one now. It stores that plan with the epoch it read before this, which never
+        # matches again. The rows are cleared before the epoch moves, since a build that reads the new one adds its own.
         self._readonly_rows = frozenset()
         self._readonly_epoch += 1
         self._readonly_plans = {}
@@ -146,7 +139,7 @@ class KVPlanner:
             self.forget()
 
     def _views(
-        self, segments: list[Segment], pending_forks: dict[tuple[str, str], tuple[int, int]], ctx: StepContext,
+        self, segments: list[Segment], pending: dict[tuple[str, str], tuple[int, int]], ctx: StepContext,
         sink: frozenset[tuple[str, str]], group: int = 0,
     ) -> list[SequenceView]:
         """One view per segment, of its stream's pages in group ``group``."""
@@ -154,23 +147,20 @@ class KVPlanner:
         page_size = self._groups[group].page_size
         for s in segments:
             if segment_on_sink(ctx, sink, s):
-                # A padding row reads and writes SINK_PAGE; the engine
-                # discards its output.
+                # a padding row reads and writes SINK_PAGE, and the engine discards its output
                 views.append(SequenceView(
                     request_id=s.request_id, label=s.label,
-                    # a sink page per page of span, not one: fewer and its writes spill into the previous row's pages
+                    # one entry for each page of span, or the row would write past its own pages
                     page_idxs=[SINK_PAGE] * -(-s.span // page_size),
                     length=s.span, to_compute=s.span,
                 ))
                 continue
             stream = self._streams[s.request_id][s.label].group(group)
-            stored_len, generation = pending_forks.get(
+            stored_len, generation = pending.get(
                 (s.request_id, s.label), (stream.stored_len, stream.generation)
             )
-            # `page_indices` is a high-water mark, so a stream can hold more
-            # pages than its tokens need (a refused admit, a reset that kept
-            # its pages). slice to the length or the view addresses token 0
-            # into the wrong page and reports the padding as resident context
+            # A stream can hold more pages than its tokens need, after a refused admit or a reset that kept its pages.
+            # Cut to the length, or the view takes the spare pages for context.
             length = s.span + stored_len
             num_pages = -(-length // page_size)
             views.append(SequenceView(
@@ -186,11 +176,10 @@ class KVPlanner:
         self, segments: list[Segment], pending: dict, ctx: StepContext,
         sink: frozenset[tuple[str, str]], ring: PinnedIndexRing | None, group: int = 0,
     ) -> KVPlanOutput:
-        """One plan label's output in group ``group``: `_views` and their
-        indptrs, built from columns. One pass over the rows reads each
-        stream's id, length and generation; the arrays then come from one call
-        (`arena.plan_columns`), and the views are built only if a consumer
-        asks. A step whose pre-forks are pending plans from the views."""
+        """One plan label's output in group ``group``. Its arrays are built in one call from the rows' columns, and its
+        views only if a consumer asks for them.
+
+        A step with pending forks plans from `_views`, since its streams don't hold the forked lengths yet."""
         page_size = self._groups[group].page_size
         if pending:
             views = self._views(segments, pending, ctx, sink, group)
@@ -209,8 +198,7 @@ class KVPlanner:
             if span != 1:
                 decode = False
             if capture or is_pad(s.request_id) or (sink and (s.request_id, s.label) in sink):
-                # a padding row reads and writes SINK_PAGE, a page per page of
-                # span; see `_views`
+                # `segment_on_sink`, written out since this runs for every row
                 sink_rows.append(i)
                 sids.append(0)
                 lens.append(span)
@@ -236,8 +224,8 @@ class KVPlanner:
         self, segments: list[Segment], ctx: StepContext, sink: frozenset[tuple[str, str]],
         ring: PinnedIndexRing | None, page_size: int,
     ) -> KVPlanOutput:
-        """`_plan_label` for a step that isn't a capture, in the first group,
-        every row read off its stream in one call (`PageArena.plan_rows`)."""
+        """`_plan_label` in the first group for a step that neither captures nor repeats. Every row is read off its
+        stream in one call (`PageArena.plan_rows`)."""
         sink_pages = self._sink_pages
         args = (self._streams, segments, ctx.real_rows(), sink or None, sink_pages.sid, page_size)
         raw, total, all_have, lens_gens, max_sink, decode = self._arena.plan_rows(*args)
@@ -246,7 +234,7 @@ class KVPlanner:
             raw, total, all_have, lens_gens, max_sink, decode = self._arena.plan_rows(*args)
         n = len(segments)
 
-        def read(lens_gens=lens_gens):
+        def read() -> tuple[list[int], list[int]]:
             both = np.frombuffer(lens_gens, np.int64).tolist()
             return both[:n], both[n:]
 
@@ -260,8 +248,7 @@ def _plan_output(
     """A label's plan from its columns. ``lens_gens`` gives each row's length and generation, for its views."""
     indices, kv_indptr = cols.indices, cols.kv_indptr
     make = ring.take if ring is not None else torch.from_numpy
-    # a decode row writes the token after its last: the last page, at its
-    # last slot (`addressing._locate`); none without a page to write
+    # A decode row writes its token into its last page (`addressing._locate`), so every row needs a page.
     write_at = decode and cols.all_have_pages
 
     def build_views():

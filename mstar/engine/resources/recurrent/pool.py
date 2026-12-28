@@ -789,7 +789,7 @@ class RecurrentStatePool(Resource):
             # only: above one, rank 0 leases the next step's states while this commit runs
             # (`Engine.unserved_len`) and a follower adopts them before or after its own, so a page evicted
             # for here could differ between the ranks. There only admit takes pages for states, with every
-            # rank holding the same leases, and no growth walk is keyed (`PrefixCache.open`).
+            # rank holding the same leases, and no growth walk is keyed (`PrefixCache.set_root`).
             page = self._grid if self._kv is not None and self._world_size == 1 else 0
             slots, is_pad, repeats = self._slots, ctx.is_padding_row, ctx.repeats
             for segment in step.segments or ():
