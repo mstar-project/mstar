@@ -45,6 +45,7 @@ from mstar.engine.resources.sampler.config import SamplingReqConfig
 from mstar.engine.resources.sampler.resource import SamplerResource
 from mstar.engine.resources.sequence_shard import SequenceShard
 from mstar.engine.resources.step import ASKS, FULL_ADMIT_NOT_READY, FULL_ADMIT_REBUILD, Segment, StepContext
+from mstar.engine.state.contract import Array, KVEntry
 from mstar.model.base import LabelLayout, Span
 from mstar.testing_utils.engine import make_engine, make_mgmt
 from mstar.testing_utils.model import StubModel, make_model
@@ -398,6 +399,21 @@ def test_a_rebuild_policy_on_a_node_with_a_resource_that_cant_drop_is_refused_at
 def test_a_rebuild_policy_whose_steps_split_by_capture_key_is_refused_at_load(split, combined):
     with pytest.raises(ValueError, match="capture key"):
         _boot_engine({"kv": _manager()}, frozenset(split))._check_rebuild_policies(_model(combined))
+
+
+def test_a_rebuild_policy_on_a_node_that_cuts_its_own_verify_runs_is_refused_at_load():
+    """The rebuild log reads each run's length from the engine's cut. On a node the engine doesn't cut, the log would
+    keep one id a step, and a request admitted as droppable could never be dropped."""
+    engine = _boot_engine({"kv": _manager()})
+    model = _model()
+    model.declare_state = lambda: [
+        Array("kv", nodes={NODE}, layers={0}, entry=KVEntry(heads=1, head_dim=8), max_len=16, verify_span=4),
+    ]
+    with pytest.raises(ValueError, match="cuts the runs of its verify steps itself"):
+        engine._check_rebuild_policies(model)
+
+    engine._verify_cuts = {NODE: SimpleNamespace()}
+    engine._check_rebuild_policies(model)
 
 
 @pytest.mark.parametrize("rebuilds, host", [(False, False), (True, False), (False, True)])
