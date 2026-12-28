@@ -37,6 +37,8 @@ RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("AGENTS.md", ()),
     ("CONTRIBUTING.md", ()),
     ("test/ci/", ()),
+    # test_launch_script_socket_prefix.py scans every shell script under test/
+    ("test/**/*.sh", (CPU,)),
     # suites CI doesn't run (NOT_CPU_CORE in select_cpu_tests.py)
     ("test/integration/", ()),
     ("test/rocm/", ()),
@@ -64,6 +66,14 @@ RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
 
 def matches(path: str, pattern: str) -> bool:
     parts, want = PurePosixPath(path).parts, PurePosixPath(pattern).parts
+    if "**" in want:
+        idx = want.index("**")
+        head, tail = want[:idx], want[idx + 1 :]
+        if len(parts) < len(head) + len(tail):
+            return False
+        return all(PurePosixPath(p).match(g) for p, g in zip(parts[: len(head)], head, strict=True)) and all(
+            PurePosixPath(p).match(g) for p, g in zip(parts[len(parts) - len(tail) :], tail, strict=True)
+        )
     if len(parts) != len(want) and not (pattern.endswith("/") and len(parts) > len(want)):
         return False
     return all(PurePosixPath(part).match(glob) for part, glob in zip(parts, want, strict=False))

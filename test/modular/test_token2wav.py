@@ -388,6 +388,20 @@ TINY_FAMILIES = {
 }
 
 
+def test_production_cache_families_match_model_dimensions():
+    """The tiny fixture replaces both model constants and CACHE_FAMILIES, so keep one fast unpatched check that the
+    production cache declarations stay aligned with the real model depths and heads."""
+    assert CACHE_FAMILIES["enc1"].num_layers == token2wav_model.ENC_BLOCKS
+    assert CACHE_FAMILIES["enc1"].num_heads == token2wav_model.ENC_HEADS
+    assert CACHE_FAMILIES["enc1"].head_dim == token2wav_model.ENC_HEAD_DIM
+    assert CACHE_FAMILIES["enc2"].num_layers == token2wav_model.ENC_UP_BLOCKS
+    assert CACHE_FAMILIES["enc2"].num_heads == token2wav_model.ENC_HEADS
+    assert CACHE_FAMILIES["enc2"].head_dim == token2wav_model.ENC_HEAD_DIM
+    assert CACHE_FAMILIES["dit"].num_layers == token2wav_model.N_TIMESTEPS * token2wav_model.DIT_DEPTH
+    assert CACHE_FAMILIES["dit"].num_heads == token2wav_model.DIT_HEADS
+    assert CACHE_FAMILIES["dit"].head_dim == token2wav_model.DIT_HEAD_DIM
+
+
 @contextlib.contextmanager
 def _tiny_sizes():
     """Token2wav at ``TINY``'s sizes, which its modules read by name when they build and when they run."""

@@ -271,6 +271,13 @@ class TestRules(unittest.TestCase):
             for path in re.findall(r"include(?:_str|_bytes)?!\(\"([^\"]+)\"", source.read_text()):
                 self.assertTrue((source.parent / path).resolve().is_relative_to(rust), f"{source} reads {path}")
 
+    def test_every_shell_script_under_test_selects_cpu(self):
+        """`test_launch_script_socket_prefix.py` scans every shell script under `test/`, including `test/asr/`."""
+        scripts = sorted(p.relative_to(REPO_ROOT).as_posix() for p in (REPO_ROOT / "test").rglob("*.sh"))
+        self.assertIn("test/asr/run_asr_node_test.sh", scripts)
+        for path in scripts:
+            self.assertIn("cpu", JOBS_OF(path), f"shell script {path} must trigger cpu")
+
     def test_every_rule_covers_something(self):
         listed = subprocess.run(["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"], cwd=REPO_ROOT,
                                 capture_output=True, text=True, check=True).stdout.split("\0")

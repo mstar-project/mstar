@@ -114,9 +114,11 @@ class _StubAPIServer:
 def _worker_ports():
     """This pytest worker's own ports, round and round from a random one. They are below the range the kernel picks from
     for outgoing connections and ``bind(0)`` (32768 up, on Linux), so nothing else of the run takes one between
-    ``_free_port`` letting it go and mstar-server binding it."""
-    worker = int(os.environ.get("PYTEST_XDIST_WORKER", "gw0").removeprefix("gw"))
-    share = 20000 // int(os.environ.get("PYTEST_XDIST_WORKER_COUNT", "1"))
+    ``_free_port`` letting it go and mstar-server binding it. Replacement xdist workers (`gwN` with N >= count) wrap
+    into the same bounded range instead of spilling into ephemeral or invalid ports."""
+    count = max(1, int(os.environ.get("PYTEST_XDIST_WORKER_COUNT", "1")))
+    worker = int(os.environ.get("PYTEST_XDIST_WORKER", "gw0").removeprefix("gw")) % count
+    share = max(1, 20000 // count)
     first = random.randrange(share)
     return (12000 + worker * share + (first + i) % share for i in itertools.count())
 
