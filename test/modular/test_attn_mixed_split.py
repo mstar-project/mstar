@@ -243,3 +243,35 @@ def test_later_plans_match_a_first_plan(tensor_cores):
         )
         err = (out[:real].float() - ref.run(q[:real], cache).float()).abs().max().item()
         assert err <= 2e-2, f"step {step}: max err {err}"
+
+
+@requires_gpu
+@pytest.mark.parametrize("tensor_cores", [True, False])
+def test_both_halves_on_one_workspace_attend_as_on_two(tensor_cores):
+    """The engine gives both halves its slot's one workspace (`FlashInferAttentionManager`): they run one after
+    the other on one stream, so sharing it changes no output, step after step."""
+    device = torch.device("cuda")
+    rng = np.random.default_rng(1)
+
+    def mixed(decode_ws, prefill_ws):
+        return FlashInferMixedWrapper(
+            decode_workspace=decode_ws, prefill_workspace=prefill_ws,
+            batch_size=BUCKET_BS, max_total_tokens=BUCKET_TOKENS,
+            max_prefill_rows=MAX_PROMPTS, use_tensor_cores=tensor_cores, **_kw(device),
+        )
+
+    def workspace():
+        return Workspace(torch.empty(WS, dtype=torch.uint8, device=device), "test")
+
+    shared_ws = workspace()
+    shared, apart = mixed(shared_ws, shared_ws), mixed(workspace(), workspace())
+    torch.manual_seed(1)
+    cache = torch.randn(BUCKET_BS * 16, 2, PAGE, KV_HEADS, DIM, device=device, dtype=torch.bfloat16)
+    for step in range(16):
+        rows = _random_rows(rng, prompts=step % (MAX_PROMPTS + 1))
+        plan, _ = _layout(rows)
+        q = torch.randn(BUCKET_TOKENS, QO_HEADS, DIM, device=device, dtype=torch.bfloat16)
+        shared.plan(causal=True, dtype=torch.bfloat16, **plan)
+        apart.plan(causal=True, dtype=torch.bfloat16, **plan)
+        real = int(plan["qo_indptr"][len(rows)])
+        assert torch.equal(shared.run(q, cache)[:real], apart.run(q, cache)[:real]), f"step {step}"
