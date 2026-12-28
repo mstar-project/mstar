@@ -332,7 +332,7 @@ class KVAdmission:
 
     def _admit(self, rid: str, pages: int, *, passing: bool = False) -> bool:
         """Allot ``rid`` the pages it asks for if they fit. ``passing`` is True from `reserve_past`.
-        Rank 0 journals the reservation and any flip to guaranteed. Caller holds the lock."""
+        Rank 0 journals a flip to guaranteed here, and the queue journals the reservation. Caller holds the lock."""
         room = self.room_for(rid, passing=passing)
         if pages > room:
             return False
