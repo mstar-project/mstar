@@ -22,25 +22,23 @@ if TYPE_CHECKING:
 
 @dataclass
 class KVPlanState:
+    """Where one plan label's new tokens go."""
     token_to_page: torch.Tensor
     token_to_cache: torch.Tensor
     total_tokens: int | None = None
-    # an eager-write state a pre-plan built on its own stream: the writer waits
-    # on it (the replay's plan-done wait comes after an eager write)
+    # The event an eager write waits on when a pre-plan built its addressing on the plan stream. The replay's own wait
+    # comes after that write.
     ready: Any = None
-    # a captured state: both arrays as one buffer (``token_to_page`` then
-    # ``token_to_cache``), staged in one copy, and the slot's buffer it is a
-    # view of (``WriteAddressing``)
+    # For a captured state, both arrays as one tensor, so that a step stages them in one copy, and the slot's buffer
+    # it is a view of.
     staging: torch.Tensor | None = None
     slot_buffer: "_SlotBuffer | None" = None
 
 
 class _SlotBuffer:
-    """A slot and label's captured write addressing, which every capture
-    length's state views: the device buffer, and how many of its leading
-    elements are known to be zero. ``SINK_PAGE`` is 0, so a step that writes
-    nothing needs its length's ``2 * capture_len`` prefix zero, whatever the
-    length; once the whole buffer is, such a step needs no copy at all."""
+    """The device buffer of one slot and label, which the captured states of every length view, and how many of its
+    leading elements are known to be zero. A step that writes nothing needs its state's elements zero, since
+    `SINK_PAGE` is 0, so it needs no copy where they are."""
 
     __slots__ = ("buffer", "zero_prefix")
 
@@ -68,7 +66,7 @@ class WriteAddressing:
         self._states: dict[tuple[int, tuple[str, int], int], KVPlanState] = {}
         self._staged: dict[tuple[int, tuple[str, int]], KVPlanOutput] = {}
         self._stager = PinnedStager(torch.long)
-        self._empty: torch.Tensor | None = None
+        self._empty = torch.empty(0, dtype=torch.long, device=device)
 
     def reserve(self, num_tokens: int) -> None:
         """Build every later buffer with room for a bucket of ``num_tokens``."""
@@ -77,9 +75,9 @@ class WriteAddressing:
     def build(
         self, outputs: Mapping[str, KVPlanOutput], group: int, lease: SlotLease | None, *, fence: bool = False,
     ) -> dict[tuple[str, int], KVPlanState]:
-        """The addressing of each plan label's writes in ``group``, staged into ``lease``'s buffers, or in new tensors
-        without one. A buffer already staged from the same plan is left as it is. ``fence`` puts an event on each
-        label's, for a writer on another stream to wait on."""
+        """The addressing of each plan label's writes in ``group``, staged into the buffers of ``lease``'s slot, or in
+        new tensors without a lease. A buffer last staged from the same plan is left as it is. With ``fence``, each
+        state carries an event for a writer on another stream to wait on."""
         page_size = self._page_sizes[group]
         # the placement stripes the first group alone; a window group is whole on every partner
         placement = self._placement if group == 0 else None
@@ -90,25 +88,16 @@ class WriteAddressing:
             if captured is not None and self._staged.get((lease.slot, label)) is out:
                 states[label] = captured
                 continue
-            # computed on the host and sent over in one page-locked copy. Unpacking the indptrs on the device takes
-            # four copies and a dozen small kernels, beside a live graph when the step is pre-planned.
+            # Computed on the host and sent over in one page-locked copy. Unpacking the indptrs on the device takes
+            # four copies and a dozen small kernels, which run beside a live graph when the step is pre-planned.
             pages, offsets = _locate(out, page_size)
-            total = len(pages)
-            if placement is not None and total:
+            if placement is not None and len(pages):
                 pages, offsets = placement.write_slots(pages, offsets)
-            if captured is not None:
+            if captured is None:
+                state = self._upload(pages, offsets)
+            else:
                 state = self._stage(captured, pages, offsets)
                 self._staged[lease.slot, label] = out
-            elif total:
-                host = np.empty(2 * total, np.int64)
-                host[:total], host[total:] = pages, offsets
-                both = torch.empty(2 * total, dtype=torch.long, device=self._device)
-                self._stager.copy_(both, host)
-                state = KVPlanState(token_to_page=both[:total], token_to_cache=both[total:], total_tokens=total)
-            else:
-                if self._empty is None:
-                    self._empty = torch.empty(0, dtype=torch.long, device=self._device)
-                state = KVPlanState(token_to_page=self._empty, token_to_cache=self._empty, total_tokens=0)
             if fence and state.token_to_page.is_cuda:
                 state.ready = torch.cuda.Event()
                 state.ready.record()
@@ -116,10 +105,9 @@ class WriteAddressing:
         return states
 
     def captured_state(self, slot: int, label: tuple[str, int], capture_len: int) -> KVPlanState:
-        """The captured write addressing of a slot's ``capture_len``-token
-        buckets. A slot and label keep one buffer: each length's state is its
-        first ``2 * capture_len`` slots, the pages then the offsets, so a step
-        stages both in one copy. Only one step uses a slot at a time."""
+        """The state that ``slot``'s buckets of ``capture_len`` tokens read. A slot and label keep one buffer, and each
+        length's state is its first ``2 * capture_len`` elements, the pages and then the offsets. Only one step uses
+        a slot at a time."""
         state = self._states.get((slot, label, capture_len))
         if state is None:
             if capture_len > self._max_tokens:
@@ -132,13 +120,11 @@ class WriteAddressing:
                     torch.zeros(2 * self._max_tokens, dtype=torch.long, device=self._device),
                 )
             if 2 * capture_len > base.buffer.numel():
-                # sized by an earlier, shorter `build_accelerator_graph_buffers`
+                # built before `reserve` made room for this bucket
                 raise ValueError(
                     f"a {capture_len}-token bucket is past slot {slot}'s "
                     f"{base.buffer.numel() // 2}-token buffer"
                 )
-            # no fill here: only the stager writes the buffer, and every
-            # replay is staged first
             both = base.buffer[:2 * capture_len]
             state = self._states[(slot, label, capture_len)] = KVPlanState(
                 token_to_page=both[:capture_len], token_to_cache=both[capture_len:],
@@ -146,12 +132,21 @@ class WriteAddressing:
             )
         return state
 
+    def _upload(self, pages: Sequence[int], offsets: Sequence[int]) -> KVPlanState:
+        """A step's write addressing in new tensors."""
+        n = len(pages)
+        if not n:
+            return KVPlanState(token_to_page=self._empty, token_to_cache=self._empty, total_tokens=0)
+        host = np.empty(2 * n, np.int64)
+        host[:n], host[n:] = pages, offsets
+        both = torch.empty(2 * n, dtype=torch.long, device=self._device)
+        self._stager.copy_(both, host)
+        return KVPlanState(token_to_page=both[:n], token_to_cache=both[n:], total_tokens=n)
+
     def _stage(self, state: KVPlanState, pages: Sequence[int], offsets: Sequence[int]) -> KVPlanState:
-        """Stage a step's write addressing into a captured state: its tokens'
-        pages and offsets, the rest SINK_PAGE / 0 (the slots the graph scatters
-        beyond the real tokens, else they hit another request's KV). One copy,
-        and none for a step that writes nothing into a buffer already zero
-        there (a decoder's read of a context label it wrote eagerly)."""
+        """Write a step's addressing into a captured state, in one copy or none (`_SlotBuffer`). The graph scatters the
+        whole bucket, so the elements past the step's tokens get `SINK_PAGE`, or it would write over another request's
+        KV."""
         capture_len = state.token_to_page.shape[0]
         n = len(pages)
         if n > capture_len:
@@ -182,11 +177,10 @@ def _locate(out: KVPlanOutput, page_size: int) -> tuple[Sequence[int], Sequence[
         both = _packed_addressing(out.cpu_indptrs, page_size)
         return both[:len(both) // 2], both[len(both) // 2:]
     if out.decode_pages is not None:
-        # a plan built from columns hands its locations. Reading ``views`` would build them eagerly.
+        # reading ``views`` would build them
         return out.decode_pages, out.decode_offsets
-    # Off the stream's page count, not its logical length: that is what
-    # `build_paged_indptrs` hands attention, so a stream holding more pages
-    # than its length needs stays self-consistent.
+    # The last page the view lists, as `build_paged_indptrs` takes for attention, so the two agree for a stream that
+    # holds more pages than its length needs.
     return (
         [view.page_idxs[-1] for view in out.views],
         [(view.last_page_len(page_size) or page_size) - 1 for view in out.views],
@@ -194,14 +188,12 @@ def _locate(out: KVPlanOutput, page_size: int) -> tuple[Sequence[int], Sequence[
 
 
 def _packed_addressing(indptrs: PagedIndptrs, page_size: int) -> np.ndarray:
-    """Each new token's page, then each one's offset in it (``2 * n``
-    int64), from the plan's host indptrs: tokens are appended after each
-    row's stored length. One Rust call when the extension has it."""
+    """Each new token's page, then each one's offset in it, from the plan's host indptrs. A row's tokens go after the
+    ones it holds. One Rust call when the extension has it."""
     qo = indptrs.qo_indptr.numpy()
     total = int(qo[-1])
     both = np.empty(2 * total, np.int64)
     if not total:
-        # every row reads without writing (a zero-span context label)
         return both
     if _rust_packed_addressing is not None:
         _rust_packed_addressing(
@@ -215,8 +207,7 @@ def _packed_addressing(indptrs: PagedIndptrs, page_size: int) -> np.ndarray:
     # each token's position in its stream, after the append
     last = indptrs.paged_kv_last_page_len.numpy()
     kv_after = (np.diff(kvp) - 1) * page_size + last
-    # a writing row must hold its tokens in its own pages: a negative page
-    # would wrap in numpy and address another row's page
+    # A row with more new tokens than its pages hold would get a page before its own here, which is another row's.
     live = spans > 0
     if not ((kv_after[live] >= spans[live]) & (last[live] <= page_size)).all():
         raise RuntimeError(
