@@ -195,7 +195,7 @@ def _image(fmt):
 
 
 FILES = {
-    "image.png": lambda: _image("PNG"),
+    "image.jpg": lambda: _image("JPEG"),
     # the header survives, the pixels don't
     "truncated.png": lambda: _image("PNG")[:4000],
     "truncated.jpg": lambda: _image("JPEG")[:2000],
@@ -258,8 +258,8 @@ def _path(tmp_path, name):
 
 
 @pytest.mark.parametrize(("model", "modality", "name"), [
-    ("base", "image", "truncated.png"),  # torchvision
-    ("waypoint", "image", "truncated.jpg"),
+    ("base", "image", "truncated.png"),  # Pillow
+    ("waypoint", "image", "truncated.jpg"),  # torchvision
     ("flux2_klein", "image", "truncated.jpg"),  # Pillow
     ("lingbot_world", "image", "truncated.png"),
     ("base", "audio", "garbage.m4a"),  # libsndfile, then torchcodec
@@ -290,7 +290,7 @@ def test_an_upload_that_will_not_decode_is_a_400(tmp_path, monkeypatch, model, m
     ("base", "audio", "garbage.m4a", _no_ffmpeg_at_decode),
     ("vjepa2", "video", "garbage.mp4", _no_ffmpeg_at_decode),
     ("omnilingual_asr", "audio", "garbage.wav", _no_ffmpeg_at_decode),
-    ("base", "image", "image.png", _allocation_fails),
+    ("base", "image", "image.jpg", _allocation_fails),
     ("base", "audio", "garbage.m4a", _allocation_fails),
     ("chatterbox", "audio", "garbage.m4a", _allocation_fails),
     ("omnilingual_asr", "audio", "garbage.wav", _allocation_fails),

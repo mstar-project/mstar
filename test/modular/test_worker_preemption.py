@@ -751,6 +751,35 @@ def test_a_dropped_request_that_waits_for_room_is_unparked_and_rebuilt():
     assert "v" not in admission.parked[NODE], "v's rebuild landed, but v stays parked and never runs again"
 
 
+def test_a_rebuild_that_runs_short_leaves_the_steps_until_it_fits():
+    """A request came back from a drop with the pages it had held, while its rebuild writes its whole prompt in one step
+    and a window needs more of them until that commits. The refused rebuild was offered to every next step, which failed
+    whole, so no request on the server got another token."""
+    kv, w = _preempting()
+    engine = w.engine_manager.get_engine(NODE)
+    engine._runner, engine.residency = _runner(kv), lambda node, rid: kv.residency(rid)
+    engine.prepare_rebuild = lambda node, rid, rebuild: None
+    engine.check_ready = lambda node, rid, info, allow_reload=True: Engine.check_ready(engine, node, rid, info)
+    admission = w.scheduler.admission = w.admission
+    info = w.request_state.get_fwd_info("v", "p")
+    admission.check_ready(NODE, "v", info)
+    _remove(kv, "r")
+    admission.let_rows_back()
+    admission.check_ready(NODE, "v", info)
+    assert w._rebuilds.rebuilding("v", NODE)
+    _running(kv, "o", 3, arrival=0)
+    short = _step(kv, "v", 8 * PAGE_SIZE).reason
+    batch = ScheduledBatch(node_name=NODE, graph_walk="prefill", request_to_worker_graph={"v": 0, "o": 0})
+
+    w.pipeline._handle_admit_failure(batch, _refused(batch, short))
+    admission.let_rows_back()
+    assert admission.parked[NODE] == {"v"}, "the next step takes v's rebuild again, and fails for o too"
+    _remove(kv, "o")
+    admission.let_rows_back()
+
+    assert not admission.parked[NODE] and _step(kv, "v", 8 * PAGE_SIZE).ok, "v's rebuild never runs"
+
+
 def test_a_request_on_the_host_without_a_step_of_its_own_holds_back_no_newer_request():
     """A request on the host may have no next step left on its node. It is admitted from the queue once it fits,
     so a newer request waits for that and not for the request's REMOVE."""

@@ -918,6 +918,11 @@ class MicroScheduler:
         capture_group = None
         if engine.splits_by_capture_key(node, walk):
             capture_group = self._chain_capture_group(node, walk, continuing, next_iter_of)
+        capacity = engine.step_capacity(node, walk)
+        load_of = None
+        if capacity is not None:
+            fwd_info, partition = self.request_state.get_fwd_info, self.request_state.get_partition_for_node(node)
+            load_of = lambda rid: engine.step_load(node, walk, fwd_info(rid, partition))  # noqa: E731
         return StepCandidates(
             graph_walk=walk,
             continuing=continuing, own_walk=own_walk,
@@ -926,6 +931,7 @@ class MicroScheduler:
             one_walk=one_walk,
             ready=ready,
             capture_group=capture_group,
+            capacity=capacity, load_of=load_of,
             walk_caps=self._walk_caps(key),
             walk_row_caps=self._walk_row_caps(key),
             line_order=functools.partial(self._line_order, key),
@@ -1130,11 +1136,13 @@ class MicroScheduler:
 
     def _waiting_rebuilds(self) -> Iterator[tuple[str, int, RebuildCursor]]:
         """(node, rid, cursor) of each rebuild whose next chunk could run now: its request isn't held, failed,
-        being removed, or in a step in flight."""
+        being removed, waiting for room, or in a step in flight."""
         now = time.monotonic()
         held, stopped, in_flight = self.admission.held_until, self.lifecycle.no_new_work(), self.in_flight_rids
+        parked = self.admission.parked
         for (node, rid), cursor in self._cursors_here():
-            if rid not in in_flight and rid not in stopped and held.get(rid, 0.0) <= now:
+            if (rid not in in_flight and rid not in stopped and held.get(rid, 0.0) <= now
+                    and rid not in parked.get(node, ())):
                 yield node, rid, cursor
 
     def _cursors_here(self) -> Iterator[tuple[tuple[str, int], RebuildCursor]]:
