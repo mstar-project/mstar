@@ -486,8 +486,9 @@ def test_rp_and_suite_facts(tmp_path):
 # ---------------------------------------------------------------- the e2e suite and the CLI
 
 FAKE_SERVE = r'''
-import argparse, json, sys, time
+import argparse, json, signal, sys, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+signal.signal(signal.SIGINT, signal.default_int_handler)   # as `mstar serve`: a background shell passes it on ignored
 
 DELAY, SUFFIX, DONE = {delay}, {suffix!r}, {done}
 p = argparse.ArgumentParser()
