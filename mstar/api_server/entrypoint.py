@@ -2262,17 +2262,18 @@ def _stop_with(proc, bridge) -> None:
 
 
 def install_deployment_cpus(config: dict) -> None:
-    """Install the deployment's CPU plan for this process, and take the PM QoS
-    hold ``knobs: idle_hold: qos`` asks for. Run once, by the process that
-    starts the conductor (this server, or the Dynamo worker in its place),
-    before any pool thread: the pools are sized from the CPUs it leaves
-    unpinned."""
+    """Install the deployment's CPU plan for this process, take the PM QoS
+    hold ``knobs: idle_hold: qos`` asks for, and warn about a CPU governor
+    that slows idle cores. Run once, by the process that starts the conductor
+    (this server, or the Dynamo worker in its place), before any pool thread:
+    the pools are sized from the CPUs it leaves unpinned."""
     try:
         cpus.install(deployment_cpu_plan(config))
     except cpus.CpuPlanError as e:
         raise SystemExit(f"mstar: {e}") from None
     if knobs.idle_hold() == "qos":
         logger.info(cpus.hold_idle())
+    cpus.warn_if_cpu_governor_scales()
 
 
 def _ws_max_size(config: dict) -> int:
