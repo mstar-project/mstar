@@ -153,35 +153,6 @@ def test_a_rewind_ending_inside_a_sealed_page_keeps_a_copy():
     assert _stream(mgr).stored_len == 6
 
 
-@pytest.mark.parametrize("sealed", [False, True])
-@pytest.mark.parametrize("back", [1, 3, 4, 6])
-def test_a_rewind_zeroes_what_it_takes_back_for_a_kernel_that_reads_it(sealed, back):
-    """A pool that keeps the slots past a stream's end zero does so for an end that moves back, and leaves a page
-    another request reads as it is."""
-    mgr = _make_manager()
-    mgr.clear_grants()
-    _step(mgr, 9)  # two pages and a slot
-    pages = list(_stream(mgr).page_indices)
-    held, end = mgr.layer_view(0), 9 - back
-    for at in range(9):
-        held[pages[at // PAGE_SIZE], :, at % PAGE_SIZE] = 7.0 if at < end else float("nan")
-    shared = pages[1:2] if sealed else []
-    mgr._arena.retain(shared)
-    mgr._arena.seal(shared)
-    before = held[pages[1]].nan_to_num(-1)
-
-    mgr.correct_len("r", "main", -back)
-
-    kept = _stream(mgr).page_indices
-    slots = held[list(kept)].transpose(0, 1).flatten(1, 2)
-    assert slots[:, :end].eq(7.0).all(), "a kept token was lost"
-    assert slots[:, end:].eq(0).all(), "a taken-back entry stayed"
-    if sealed:
-        assert torch.equal(held[pages[1]].nan_to_num(-1), before), "the other owner's page was written"
-        mgr._arena.release(shared)
-    mgr.assert_pages_conserved()
-
-
 def test_a_reserved_rewind_over_a_lent_sealed_page_keeps_the_counts():
     """A rewind over a sealed page held as lent drops the lent mark with it, and the pool's
     count of unused allotted pages follows."""

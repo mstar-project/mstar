@@ -628,7 +628,7 @@ class KVManager(AttentionResource):
     supports_split_steps = True
     # the node's sequence shard, which refuses a write outside an exchange (`check_bypass`)
     _sequence_shard = None
-    # whether the slots past a stream's end are kept zero (`clear_grants`)
+    # whether a grant's unwritten slots are zeroed (`clear_grants`)
     _clears_grants = False
     # this pool's resident tables, once a node's planner bound them
     _resident: "KVResidentTables | None" = None
@@ -958,36 +958,23 @@ class KVManager(AttentionResource):
         )
 
     def clear_grants(self) -> None:
-        """From now on, keep the slots between a stream's end and its page's end zero. An attention asks for this when
-        its kernel multiplies the values there by zero: a NaN or inf that an earlier owner left, or a write taken back,
-        would make the row NaN. Once asked, it holds for every attention over the pool.
+        """From now on, never show a request what an earlier owner of its pages left past its end. An attention asks for
+        this when its kernel multiplies the values there by zero, since a NaN or inf among them would make the row NaN.
+        It asks at capture, before any request holds a page, and it then holds for every attention over the pool.
 
-        A step writes in order, so only the first write to a page, or an end that moves back, can leave anything there:
+        A step writes in order, so an earlier owner can only show in the page a stream ends inside:
 
         - `admit` zeroes the last page of a grant, the one its request may not fill;
-        - a remote transfer and a cached image copy clear only the slots the copy does not fill;
         - `admit` zeroes the page a prompt's chunk stops inside, when the rest of the prompt has the pages past it;
-        - `_clear_past` follows an end that moves back, or lands on pages the stream kept.
+        - a remote transfer and a cached image copy clear only the slots the copy does not fill.
 
-        It changes no page's owner, so ranks that differ in it still hand out the same pages."""
+        A copy from the host overwrites its pages whole, tails included. What a rewind, a reset or a fork uncovers is
+        the request's own, and a finite value there changes nothing."""
         with self._lock:
-            if self._clears_grants:
-                return
-            # compiles the kernel, and one that can't launch fails the capture and not a request
-            self.kv_cache.clear_slots(SINK_PAGE)
-            for streams in self._streams.values():
-                for stream in streams.values():
-                    self._clear_past(stream, stream.stored_len)
-            self._clears_grants = True
-
-    def _clear_past(self, stream: CacheStream, end: int) -> None:
-        """Zero what ``stream``'s pages hold past its first ``end`` tokens, on a pool that keeps it zero. A sealed page
-        stays as it is, since its other owners read it. Caller holds the lock."""
-        whole, start = divmod(end, self.config.tokens_per_page)
-        for page in stream.page_indices[whole:]:
-            if not self._arena.is_sealed(page):
-                self.kv_cache.clear_slots(page, start)
-            start = 0
+            if not self._clears_grants:
+                # compiles the kernel, and one that can't launch fails the capture and not a request
+                self.kv_cache.clear_slots(SINK_PAGE)
+                self._clears_grants = True
 
     def read_refusal(self, spec: "NodeResourceSpec") -> str | None:
         """Why ``spec``, a resource that depends on this pool, can't read the format the pool is stored in, or None.
@@ -2467,9 +2454,6 @@ class KVManager(AttentionResource):
                         # before the reset, which clears the lists ``pages`` may alias
                         self._release(rid, stream, pages, windows=held_pages(stream.later))
                     stream.reset(freed=drop)
-                    if not drop and self._clears_grants:
-                        # the new contents can be shorter, and then fit the pages kept with nothing granted
-                        self._clear_past(stream, seq_info.seq_len)
                     stream.forget_chain()
                     self._recount(rid)
                 if not own and remote_reset_generation is not None:
@@ -2623,8 +2607,6 @@ class KVManager(AttentionResource):
             self._looked_up.add(rid)
 
     def _record_grant(self, grant: Reservation) -> None:
-        # Record before launching. If a pre-admit raises, rollback_admit returns the pages and host
-        # cover together before the worker retries inline. The first group's last page may go unfilled.
         self._admit_reserved_pages.append(grant)
         if self._clears_grants and not grant.group:
             self.kv_cache.clear_slots(grant.pages[-1])
@@ -3741,12 +3723,8 @@ class KVManager(AttentionResource):
             self._touch_plan_cache(rid, row=False)
             if self._resident is not None:
                 self._resident.correct(rid, stream.stored_len - before)
-            if delta < 0:
-                if len(self._groups) == 1:
-                    self._drop_sealed_tail(rid, label, stream)
-                # A mixed FMHA step may read values a verify step just rejected.
-                if self._clears_grants:
-                    self._clear_past(stream, stream.stored_len)
+            if delta < 0 and len(self._groups) == 1:
+                self._drop_sealed_tail(rid, label, stream)
             if _DEBUG_ASSERTS:
                 self.assert_pages_conserved()
 
@@ -4867,8 +4845,6 @@ class KVManager(AttentionResource):
                     # before the reset, which clears the lists ``pages`` may alias
                     self._release(rid, stream, pages, windows=held_pages(stream.later))
                 stream.reset(freed=drop)
-                if not drop and self._clears_grants:
-                    self._clear_past(stream, 0)
                 # a stale cursor or generated key would misfile what the rerun writes
                 stream.forget_chain()
             self._recount(rid)
@@ -6364,10 +6340,6 @@ class KVManager(AttentionResource):
                 from_stream.page_indices[:n], to_stream.page_indices[:n],
             )
             to_stream.stored_len = from_stream.stored_len
-            # copy_pages copied the source's whole last page, including its clean tail.
-            # A target that reserved more pages can grow into those without a new grant.
-            if self._clears_grants and to_stream.page_indices.n > n:
-                self._clear_past(to_stream, n * self.config.tokens_per_page)
             to_stream.generation += 1
             to_stream.reset_generation += 1
 

@@ -1,4 +1,4 @@
-"""A pool whose attention reads past a row's end keeps the slots between a stream's end and its page's end at zero.
+"""A pool whose attention reads past a row's end never shows a request what an earlier owner of its pages left there.
 
 trtllm-gen's fmha kernel masks the scores past a row's end and still multiplies the values there by zero, and
 0 * NaN is NaN. So one request that went NaN used to spoil whoever got its pages next.
@@ -11,6 +11,7 @@ import pytest
 import torch
 from test_kv_prefix_layout_lease import ASK, IMAGE, OTHER_ASK, RID, TEXT, _Node, _walks
 
+from mstar.engine.accelerator_graph_runner import DummyRowPool
 from mstar.engine.resources import StepRunner
 from mstar.engine.resources.attn import flashinfer as fi_mod
 from mstar.engine.resources.attn.flashinfer import FlashInferManager
@@ -150,21 +151,30 @@ def test_a_chunk_that_fills_its_page_launches_nothing(monkeypatch):
     assert not cleared
 
 
-def test_a_request_run_over_on_its_own_pages_finds_them_zeroed():
+def test_a_replays_padding_rows_launch_nothing(monkeypatch):
+    """A batched region's padding rows carry a token each and run on SINK_PAGE, so neither their admit nor the reset
+    after each replay has a page to clear."""
     kv = _pool()
+    pads = DummyRowPool(prefix="node", step_runner=SimpleNamespace(ingest_capture_row=kv.ingest_request),
+                        resources={"kv": kv})
+    padding = pads.ensure("region", 3)
     kv.ingest_request("r")
-    _admit(kv, "r", 2 * PAGE)
-    pages = _pages(kv, "r")
-    kv.kv_cache.tensor[:, pages] = NAN
+    _admit(kv, "r", PAGE - 1)
+    cleared = []
+    monkeypatch.setattr(kv.kv_cache, "clear_slots", lambda *args: cleared.append(args))
+    for _ in range(3):
+        rows = ("r", *padding)
+        step, ctx = KVStep(segments=tuple(Segment(rid, "main", 1) for rid in rows)), _ctx("r")
+        ctx.set_padded_rids(rows)
+        assert kv.admit(step, ctx).ok
+        kv.commit(step, ctx)
+        pads.reset(padding)
 
-    kv.reset_request("r")
-    _admit(kv, "r", 3)
-
-    assert _pages(kv, "r") == pages, "the reset keeps the pages, so nothing is granted"
-    assert (_past(kv, "r") == 0).all()
+    assert cleared == [(_pages(kv, "r")[1],)], "only the page r's reply grew into"
+    assert not any(stream.pages() for rid in padding for stream in kv._streams[rid].values())
 
 
-def test_a_fork_onto_a_longer_stream_zeroes_what_it_held_past_the_fork():
+def test_a_fork_onto_a_longer_stream_shows_nothing_of_another_request():
     kv = _pool()
     kv.ingest_request("r")
     for label, span in (("main", 3), ("branch", 2 * PAGE)):
@@ -173,20 +183,21 @@ def test_a_fork_onto_a_longer_stream_zeroes_what_it_held_past_the_fork():
         kv.commit(step, _ctx("r"))
     main, branch = (list(kv._streams["r"][label].page_indices) for label in ("main", "branch"))
     kv.kv_cache.tensor[:, main, :, :3] = 1
-    kv.kv_cache.tensor[:, branch] = NAN
+    kv.kv_cache.tensor[:, branch] = 2
 
     step = KVStep(segments=(), pre_forks=(("main", "branch"),))
     assert kv.admit(step, _ctx("r")).ok
     kv._maybe_apply_forks(step, _ctx("r"))
 
     held = kv.kv_cache.tensor[:, branch]
-    assert (held[:, 0, :, :3] == 1).all() and (held[:, 0, :, 3:] == 0).all() and (held[:, 1] == 0).all()
+    assert (held[:, 0, :, :3] == 1).all() and (held[:, 0, :, 3:] == 0).all() and (held[:, 1] == 2).all()
 
 
 @pytest.mark.parametrize("seed", range(20))
-def test_no_order_of_steps_leaves_anything_past_a_streams_end(seed):
-    """Chunked prompts, decode, verify steps taken back, runs started over, refused steps and requests that leave, in
-    a random order over a few pages. Whatever the pool hands out is NaN, and so is each entry a verify step rejects."""
+def test_no_order_of_steps_shows_a_request_what_another_left(seed):
+    """Chunked prompts, decode, verify steps taken back, requests dropped and run over, refused steps and requests that
+    leave, in a random order over a few pages. Whatever the pool hands out is NaN, and what a verify step rejects is
+    the request's own."""
     rng = random.Random(seed)
     kv = _pool(24)
     held = kv.kv_cache.tensor
@@ -206,12 +217,12 @@ def test_no_order_of_steps_leaves_anything_past_a_streams_end(seed):
             held[:, kv._arena.free_pages()] = NAN
         assert kv.admit(work, ctx).ok
         kv.commit(work, ctx)
-        assert (_past(kv, rid) == 0).all(), f"{span} tokens after {start}"
+        assert _past(kv, rid).isfinite().all(), f"{span} tokens after {start}"
         write(rid, start, start + span)
         if keep is not None:
-            write(rid, start + keep, start + span, NAN)
+            write(rid, start + keep, start + span, 2.0)
             kv.correct_len(rid, "main", keep - span)
-            assert (_past(kv, rid) == 0).all(), f"kept {keep} of {span} tokens after {start}"
+            assert _past(kv, rid).isfinite().all(), f"kept {keep} of {span} tokens after {start}"
 
     for i in range(120):
         held[:, kv._arena.free_pages()] = NAN
@@ -228,8 +239,7 @@ def test_no_order_of_steps_leaves_anything_past_a_streams_end(seed):
             kv.remove_request(rid)
             del left[rid]
         elif rng.random() < 0.1:
-            held[:, _pages(kv, rid)] = NAN
-            kv.reset_request(rid)
+            kv.reset_request(rid, free=True)
             left[rid] = rng.randint(1, 2 * PAGE)
         elif rng.random() < 0.4:
             step(rid, 4, keep=rng.randint(1, 4))
@@ -425,17 +435,6 @@ def test_a_pool_keeps_clearing_when_another_attention_over_it_has_no_kernel(monk
     assert (_past(kv, "r") == 0).all()
 
 
-def test_streams_that_hold_pages_already_are_cleared_when_an_attention_asks():
-    kv = _pool(clears=False)
-    kv.ingest_request("r")
-    _admit(kv, "r", PAGE + 3)
-    kv.clear_grants()
-    first, last = _pages(kv, "r")
-    held = kv.kv_cache.tensor
-    assert (held[:, last, :, 3:] == 0).all()
-    assert held[:, first].isnan().all() and held[:, last, :, :3].isnan().all(), "its own tokens stay"
-
-
 @pytest.mark.parametrize("page, start", [(-1, 0), (4, 0), (1, -1), (1, PAGE + 1)])
 def test_a_clear_outside_the_pool_is_refused(page, start):
     cfg = PagedKVConfig(num_layers=1, num_kv_heads=1, head_dim=8, max_seq_len=64, max_num_pages=4, page_size=PAGE)
@@ -548,9 +547,10 @@ def test_fmha_on_recycled_pages_answers_as_on_fresh_ones(heads, kv_heads, dim):
     assert torch.equal(_decode_recycled(True, NAN, heads, kv_heads, dim, lengths), fresh)
 
 
-def _mixed_step(clears, stale, heads, kv_heads, dim) -> torch.Tensor:
+def _mixed_step(clears, stale, rejected, heads, kv_heads, dim) -> torch.Tensor:
     """A mixed step's one-token rows: a decode row, two one-token chunks of prompts that hold their later pages too (one
-    a prompt's first token, one past a page's end), and a row whose verify step was taken back."""
+    a prompt's first token, one past a page's end), and a row whose verify step was taken back, which left ``rejected``
+    in the tile its next token is read from."""
     kv = _fmha_pool(clears, stale, kv_heads, dim)
     for rid in ("decode", "first", "later", "back", "prompt"):
         kv.ingest_request(rid)
@@ -560,8 +560,8 @@ def _mixed_step(clears, stale, heads, kv_heads, dim) -> torch.Tensor:
     _write(kv, "later", 0, 128)
     _admit(kv, "back", 130)
     _write(kv, "back", 0, 126)
-    kv.kv_cache.layer_view(0)[_pages(kv, "back")[0], :, 126:] = stale
-    kv.kv_cache.layer_view(0)[_pages(kv, "back")[1], :, :2] = stale
+    kv.kv_cache.layer_view(0)[_pages(kv, "back")[0], :, 126:] = rejected
+    kv.kv_cache.layer_view(0)[_pages(kv, "back")[1], :, :2] = rejected
     kv.correct_len("back", "main", -10)
 
     spans = {"decode": 1, "first": 1, "later": 1, "back": 1, "prompt": 60}
@@ -591,9 +591,9 @@ def _mixed_step(clears, stale, heads, kv_heads, dim) -> torch.Tensor:
 def test_a_mixed_step_on_recycled_pages_decodes_as_on_fresh_ones(heads, kv_heads, dim):
     if not fmha_decode_applies(_CUDA):
         pytest.skip("needs Blackwell")
-    fresh = _mixed_step(False, 0.0, heads, kv_heads, dim)
+    fresh = _mixed_step(False, 0.0, 0.0, heads, kv_heads, dim)
     assert fresh.isfinite().all()
-    assert torch.equal(_mixed_step(True, NAN, heads, kv_heads, dim), fresh)
+    assert torch.equal(_mixed_step(True, NAN, 3e38, heads, kv_heads, dim), fresh)
 
 
 @_needs_gpu
@@ -620,30 +620,6 @@ def test_only_nhd_pages_are_cleared():
         KVCache(cfg, torch.device("cpu")).clear_slots(1)
 
 
-def test_clear_grants_is_not_sticky_when_backfill_raises(monkeypatch):
-    kv = _pool(clears=False)
-    kv.ingest_request("r")
-    _admit(kv, "r", 3)
-    real_clear = kv.kv_cache.clear_slots
-    calls = 0
-
-    def _fail_second(page, start=0):
-        nonlocal calls
-        calls += 1
-        if calls == 2:
-            raise RuntimeError("boom during backfill")
-        return real_clear(page, start)
-
-    monkeypatch.setattr(kv.kv_cache, "clear_slots", _fail_second)
-    with pytest.raises(RuntimeError, match="boom during backfill"):
-        kv.clear_grants()
-    assert not kv._clears_grants
-    monkeypatch.setattr(kv.kv_cache, "clear_slots", real_clear)
-    kv.clear_grants()
-    assert kv._clears_grants
-    assert (kv.kv_cache.tensor[:, _pages(kv, "r")[0], :, 3:] == 0).all()
-
-
 def test_rollback_of_a_failed_clear_restores_the_host_reservation(monkeypatch):
     from dataclasses import replace
 
@@ -668,33 +644,6 @@ def test_rollback_of_a_failed_clear_restores_the_host_reservation(monkeypatch):
     kv.rollback_admit(step, _ctx("r"))
     assert kv._host_reserved("r") == before
     assert len(_pages(kv, "r")) == 1
-
-
-def test_a_deferred_rewind_clears_rejected_values_once():
-    from mstar.engine.resources.corrections import HeldCorrections
-
-    class _Corr:
-        label = "main"
-        rids = ("r",)
-
-        def delta(self, rid):
-            return -2
-
-        def due(self):
-            return True
-
-    kv = _pool()
-    kv.ingest_request("r")
-    _admit(kv, "r", PAGE - 1)
-    kv.kv_cache.tensor[:, _pages(kv, "r")[0], :, :PAGE - 1] = 1.0
-    kv.kv_cache.tensor[:, _pages(kv, "r")[0], :, PAGE - 3:PAGE - 1] = NAN
-    held = HeldCorrections()
-    held.hold(_Corr())
-    held.apply_due(kv.correct_len)
-    held.apply_due(kv.correct_len)
-    assert kv._streams["r"]["main"].stored_len == PAGE - 3
-    assert "r" not in held.rids()
-    assert (kv.kv_cache.tensor[:, _pages(kv, "r")[0], :, PAGE - 3:] == 0).all()
 
 
 @pytest.mark.parametrize("failure_mode", ["constructor", "has_kernel", "clear"])
