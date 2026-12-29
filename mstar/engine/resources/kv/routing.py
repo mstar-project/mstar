@@ -37,6 +37,8 @@ when it is placed and its end, and is approximate for that reason:
 - on a pool that keeps a sliding window the mirror tracks full-page keys only
   (window pages share the same arena on the worker, and a hit ends where both
   groups hold their pages), so it estimates hits and eviction from full pages.
+- above one rank the worker caches no page up to an item's end
+  (`KVManager._cache_image_end`), so a hit there is over-predicted by up to a page.
 
 Only the GPU pool is modelled. With a host pool (``cpu_offload_pages``) a
 cached page the GPU evicted can come back from the host, so it under-predicts
@@ -116,7 +118,7 @@ class KVRoutingMirror:
         self._arenas = [PythonPageArena(num_pages, _FreePages(num_pages)) for _ in range(num_replicas)]
         self._indexes = [PrefixIndex(arena) for arena in self._arenas]
         for arena, index in zip(self._arenas, self._indexes, strict=True):
-            # as `KVManager.enable_prefix_cache` at one rank, the only size a mirror is built for
+            # as `KVManager.enable_prefix_cache`
             arena.index = index
 
     def _keyed(self, config: "KVReqConfig") -> dict[str, _Keyed]:

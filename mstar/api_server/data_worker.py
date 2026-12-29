@@ -57,6 +57,7 @@ from mstar.engine.state.contract import Array
 from mstar.model.base import (
     KEEP_ADAPTER,
     ClientChunk,
+    KVLabel,
     Model,
     PrefixKeys,
     ProcessPromptOutput,
@@ -719,8 +720,8 @@ class PreprocessWorkerThread:
     # None (a thread built without __init__) leaves a refused request's uploads to the
     # HTTP layer's deferred cleanup
     upload_dir: str | os.PathLike | None = None
-    # resources naming a per-request KV variant; none for a thread built without __init__
-    _variant_specs: tuple[NodeResourceSpec, ...] = ()
+    # None (a thread built without __init__) keys no prompt
+    _model_config: dict | None = None
     # the model's client streams by edge name; none for a thread built without __init__
     _client_edges: frozenset[str] = frozenset()
 
@@ -755,20 +756,6 @@ class PreprocessWorkerThread:
         # what an adapter process_prompt sets is checked against; none without the API server's
         self._served_models = served_models or ServedModels(base=())
         self._prompt_adapters = model.prompt_lora_adapters() if model is not None else frozenset()
-        # keying a label needs the deployment's page size as well as the
-        # model's declaration, so a worker built without a config keys no label
-        declared = keyed_labels(model) if model is not None and model_config else {}
-        # the specs the conductor builds requests' configs from (``serving_resources``)
-        specs = serving_resources(model, model_config) if declared else []
-        # resolved as the worker does at load, so both split a prompt into the same pages
-        self._prefix_page_sizes = _kv_page_sizes(model, model_config, specs) if declared else {}
-        # those that name a per-request KV variant, in declaration order
-        self._variant_specs = tuple(
-            spec for spec in specs if type(spec).prefix_variant is not NodeResourceSpec.prefix_variant
-        )
-        self._keyed_labels = {
-            key: by_label for key, by_label in declared.items() if key in self._prefix_page_sizes
-        }
         # client stream edge -> its declaration: the partition it flows into,
         # which its items and ends name, and its ClientAudio; the consuming
         # node comes in the conductor's route
@@ -976,7 +963,7 @@ class PreprocessWorkerThread:
     def _prepare_input(self, input: PreprocessInput) -> PreparedInput:
         """Decode the request's media and run the model's prompt processing.
         Runs on the prepare pool when there is one, so it reads only what
-        ``__init__`` fixed and writes nothing the thread owns."""
+        ``__init__`` or the first prompt fixed and writes nothing the thread owns."""
         file_states: dict[str, list[tuple[int, int, int]]] = {}
 
         # First, load raw modality tensors from file_paths (images, audio, video)
@@ -1370,6 +1357,33 @@ class PreprocessWorkerThread:
                 request_id=request_id, inputs=[], request_info=None, partition_name=partition,
                 producer_done={CLIENT}, producer_done_items=counts,
             )))
+
+    # The next four are read at the first prompt, not at startup. BAGEL's specs follow the placement, and this process
+    # calls `get_worker_graphs` only once the workers are up.
+
+    @cached_property
+    def _specs(self) -> list[NodeResourceSpec]:
+        """The specs the conductor builds requests' configs from (``serving_resources``), none where no label is keyed.
+        Keying a label needs the deployment's page size as well as the model's declaration, so a worker built without a
+        config keys none."""
+        if self.model is None or not self._model_config or not keyed_labels(self.model):
+            return []
+        return serving_resources(self.model, self._model_config)
+
+    @cached_property
+    def _prefix_page_sizes(self) -> dict[str, int]:
+        """Resolved as the worker does at load, so both split a prompt into the same pages."""
+        return _kv_page_sizes(self.model, self._model_config, self._specs) if self._specs else {}
+
+    @cached_property
+    def _keyed_labels(self) -> dict[str, dict[str, KVLabel]]:
+        sizes = self._prefix_page_sizes
+        return {key: by_label for key, by_label in keyed_labels(self.model).items() if key in sizes} if sizes else {}
+
+    @cached_property
+    def _variant_specs(self) -> tuple[NodeResourceSpec, ...]:
+        """The specs that name a per-request KV variant, in declaration order."""
+        return tuple(spec for spec in self._specs if type(spec).prefix_variant is not NodeResourceSpec.prefix_variant)
 
     @cached_property
     def _declarations(self) -> list:
