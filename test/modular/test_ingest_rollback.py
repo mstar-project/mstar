@@ -47,11 +47,13 @@ def _raise(err):
     raise err
 
 
-@pytest.mark.parametrize("raises_in", ["runtime_add", "stop_limits", "rebuild_room", "engine_add", "input_read"])
+@pytest.mark.parametrize("raises_in", [
+    "runtime_add", "runtime_add_after_handle", "stop_limits", "rebuild_room", "engine_add", "input_read",
+])
 def test_the_worker_fails_only_the_request_whose_ingest_raised(raises_in):
     """A failure during registration, rebuild allocation, engine ingest or
     the initial read fails only the incoming request."""
-    registered, processed, reads, sent = [], [], [], []
+    registered, processed, reads, sent, removed = [], [], [], [], []
     parked = SimpleNamespace(body=SimpleNamespace(request_id="wire"))
     handles = {"other": 6}
 
@@ -59,12 +61,19 @@ def test_the_worker_fails_only_the_request_whose_ingest_raised(raises_in):
         if raises_in == "runtime_add":
             raise RuntimeError("registration failed")
         handles[kw["request_id"]] = 5
+        if raises_in == "runtime_add_after_handle":
+            raise RuntimeError("registration failed")
         return 5
+
+    def remove_request(rid):
+        removed.append(rid)
+        del handles["wire"]
 
     w = make_worker(
         communicator=SimpleNamespace(send=lambda to, msg: sent.append((to, msg))),
         graph_runtime=SimpleNamespace(
             add_request=add_request, get_rid_handle=handles.get, get_sharding_config=lambda rid: None,
+            remove_request=remove_request,
             register_stop_limits=lambda rid, info: (
                 _raise(RuntimeError("registration failed")) if raises_in == "stop_limits" else None
             ),
@@ -102,7 +111,9 @@ def test_the_worker_fails_only_the_request_whose_ingest_raised(raises_in):
     w.ingest._add_new_request(body)
     failed = w.lifecycle.take_failures()
     assert 6 in w.lifecycle.arrivals and 6 not in w.lifecycle.failed_rids
-    if raises_in == "runtime_add":
+    assert removed == ([5] if raises_in == "runtime_add_after_handle" else [])
+    assert handles == ({"other": 6} if raises_in.startswith("runtime_add") else {"other": 6, "wire": 5})
+    if raises_in.startswith("runtime_add"):
         assert not failed
         [(to, msg)] = sent
         assert to == "conductor" and msg.message_type == ConductorMessageType.FAIL_REQUESTS
@@ -111,7 +122,7 @@ def test_the_worker_fails_only_the_request_whose_ingest_raised(raises_in):
     else:
         assert not sent and list(failed) == [5]
         error = failed[5]
-    assert registered == ([] if raises_in in ("runtime_add", "stop_limits") else [5])
+    assert registered == ([] if raises_in in ("runtime_add", "runtime_add_after_handle", "stop_limits") else [5])
     assert reads == ([5] if raises_in == "input_read" else [])  # the read itself raised
     assert error.startswith("Error in worker: internal error (error id ")
     # messages parked before the NEW still go through (a parked REMOVE among them)

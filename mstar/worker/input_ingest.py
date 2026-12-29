@@ -249,6 +249,10 @@ class InputIngest:
                 # tears down what else the request has here
                 self._fail_intake([rid], err, what)
             else:
+                if rid is not None:
+                    # add_request raised after it made the handle. A TP follower ignores the conductor's
+                    # remove for a handle it holds, so nothing else would free it.
+                    runtime.remove_request(rid)
                 # Before lifecycle.add, only the wire id can identify the failure to the conductor.
                 text, _ = client_error_text(err, f"Worker {self._worker_id}: {what}", log=logger)
                 self._communicator.send("conductor", ConductorMessage(
