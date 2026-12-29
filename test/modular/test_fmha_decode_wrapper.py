@@ -9,12 +9,14 @@ import torch
 
 from mstar.engine.resources.attn import flashinfer as fi_mod
 from mstar.engine.resources.attn import wrappers as wrappers_mod
-from mstar.engine.resources.attn.config import AttentionConfig, AttentionSpec
+from mstar.engine.resources.attn.config import AttentionConfig, AttentionSpec, AttentionStep
 from mstar.engine.resources.attn.flashinfer import FlashInferManager
 from mstar.engine.resources.attn.workspace import Workspace
 from mstar.engine.resources.attn.wrappers import FmhaDecodeWrapper, fmha_decode_applies
+from mstar.engine.resources.base import CGSlotKey
 from mstar.engine.resources.kv.config import PagedKVConfig
-from mstar.engine.resources.step import BucketKey, SlotLease
+from mstar.engine.resources.kv.plan import PagedIndptrs
+from mstar.engine.resources.step import BucketKey, SlotLease, StepContext
 
 _CUDA = torch.device("cuda")
 _needs_gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
@@ -197,6 +199,29 @@ def test_captured_decode_takes_fmha_when_asked(monkeypatch):
     # a config that leaves page_size to the pool still hands the wrapper the pool's page
     assert wrapper.kwargs["page_size"] == manager._kv_config.tokens_per_page
     assert built == {"clears": True}
+
+
+def test_a_lengths_only_step_schedules_only_the_slot_whose_kernel_needs_it(monkeypatch):
+    """Each slot's capture picks its own kernel, so a bucket's two slots can differ: the paged one takes its schedule
+    from the host each step, and the fmha one's graph plans it whole."""
+    manager, _ = _manager(monkeypatch, decode_fmha=True)
+    bucket, scheduled = _decode_lease(bs=2).bucket, []
+    wrappers = [
+        SimpleNamespace(plans_in_graph=True),  # as `FmhaDecodeWrapper`, which has no `plan_schedule`
+        SimpleNamespace(plans_in_graph=False, plan_schedule=lambda *args: scheduled.append(args)),
+    ]
+    indptrs = PagedIndptrs(*(torch.tensor(x, dtype=torch.int32) for x in ([0, 1, 2], [0, 1, 2], [3, 4], [5, 6])),
+                           kv_lens=torch.tensor([5, 6], dtype=torch.int32))
+    for slot, wrapper in enumerate(wrappers):
+        manager._cg_plan_states[CGSlotKey(bucket=bucket, slot=slot, label="main")] = wrapper
+        ctx = StepContext(
+            request_ids=(1, 2), graph_walk="decode", slot=slot, capture=False,
+            slot_lease=SlotLease(bucket=bucket, slot=slot),
+            resident=SimpleNamespace(host_plan_free=set(), lengths_only={(bucket, "kv")}),
+            plan_results={"kv": {"main": SimpleNamespace(cpu_indptrs=indptrs)}},
+        )
+        manager.plan(AttentionStep(), ctx)
+        assert manager._current_plan_states == {"main": wrapper} and len(scheduled) == slot
 
 
 def _fmha_on_100_sms(monkeypatch, **config):

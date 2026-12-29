@@ -539,8 +539,8 @@ class FlashInferManager(PlacedAttention):
         )
         if not wrapper.has_kernel(config.head_dim, config.num_qo_heads):
             return None
-        # This kernel masks scores, but still multiplies masked values by zero. Arm the pool only
-        # once a capture takes it. A startup error must reach the caller on every TP rank.
+        # It masks the scores past a row's end and still multiplies the values there by zero, and 0 * NaN is NaN
+        assert self._group_idx == 0, "clear_grants covers the pool's first group alone"
         self._pool.clear_grants()
         return wrapper
 

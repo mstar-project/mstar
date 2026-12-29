@@ -348,6 +348,15 @@ def test_a_pool_clears_from_the_first_capture_that_takes_the_kernel(monkeypatch,
     assert (_past(kv, "r") == 0).all() == clears
 
 
+def test_an_attention_over_a_later_group_cant_take_the_kernel(monkeypatch):
+    kv = _pool(clears=False, num_qo_heads=1)
+    manager = _attention(monkeypatch, kv, True)
+    manager._group_idx = 1
+    with pytest.raises(AssertionError, match="first group"):
+        _capture_decode(manager)
+    assert not kv._clears_grants
+
+
 def test_a_placed_pool_is_never_asked(monkeypatch):
     kv = _pool(clears=False, num_qo_heads=1)
     manager = _attention(monkeypatch, kv, True)
