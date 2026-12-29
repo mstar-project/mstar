@@ -8,8 +8,9 @@ formats FFmpeg can't. The choice is made once per process.
 Layouts and metadata keys match torchcodec's: float32 [channels, samples] audio,
 uint8 [frames, 3, H, W] RGB video, and video metadata under torchcodec's
 VideoStreamMetadata field names. Video frames convert through a libavfilter
-``format=rgb24`` graph (matching torchcodec's filter path, though decoded pixels
-and AAC end-trimming can still differ slightly across FFmpeg versions).
+``format=rgb24`` graph, which matched torchcodec on the 8-bit formats tested but
+not on 10-bit HEVC (see ``_RgbConverter``). Decoded pixels and AAC end-trimming
+can also differ slightly across FFmpeg versions.
 """
 
 from __future__ import annotations
@@ -647,8 +648,10 @@ class _RgbConverter:
     """Convert PyAV frames to rgb24 through a libavfilter ``format=rgb24`` graph.
 
     PyAV's ``to_ndarray(format="rgb24")`` calls swscale directly with bilinear
-    interpolation, which diverges from torchcodec on 10-bit video. Routing
-    through libavfilter's ``format=rgb24`` matches torchcodec's filter path.
+    interpolation, which gives other colors than this graph's bicubic at sharp
+    edges in 10-bit video. On an H200 host with torchcodec 1.0.0, the graph
+    matched torchcodec exactly on 8-bit H.264, VP9 and MJPEG. 10-bit HEVC
+    differed by about 1 of 255 on average, and by up to 98.
     """
 
     def __init__(self, time_base: Fraction | None):
