@@ -155,3 +155,20 @@ def test_no_checkpoint_download_fetches_the_training_state(monkeypatch):
     for call in calls[1:]:
         assert all(fetched(f, call) for f in ["config.json", "model.safetensors.index.json",
                                                "model-00001-of-00004.safetensors"]), call
+
+
+def test_snac_download_asks_for_only_the_files_it_reads(monkeypatch):
+    """A cache filled with just SNAC's config and weights must still start offline."""
+    import huggingface_hub
+
+    from mstar.model.orpheus import orpheus_model, submodules
+    from mstar.model.orpheus.components.snac import SNAC
+
+    calls = []
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", lambda repo_id, **kw: calls.append(kw) or "/snap")
+    monkeypatch.setattr(orpheus_model.AutoTokenizer, "from_pretrained", lambda *a, **k: None)
+    monkeypatch.setattr(SNAC, "from_pretrained", lambda *a, **k: torch.nn.Identity())
+    monkeypatch.setattr(submodules, "SNACDecoderSubmodule", lambda **kw: None)
+    OrpheusModel("canopylabs/orpheus-3b-0.1-ft")._create_snac_submodule("cpu")
+
+    assert calls[-1]["allow_patterns"] == ["config.json", "pytorch_model.bin"]

@@ -92,6 +92,7 @@ def _checkpoint_sampling_defaults(model_path_hf: str, cache_dir: str | None) -> 
 # The Orpheus repos also ship optimizer and FSDP state, ~72 GB nobody reads.
 LLM_FILES = ["*.json", "*.safetensors"]
 TOKENIZER_FILES = ["*.json"]
+SNAC_FILES = ["config.json", "pytorch_model.bin"]
 
 
 class OrpheusModel(Model):
@@ -451,6 +452,7 @@ class OrpheusModel(Model):
         snac_source = str(resolve_snapshot_dir(
             self.config.snac_model_id,
             cache_dir=self.cache_dir,
+            allow_patterns=SNAC_FILES,
         ))
         snac_model = SNAC.from_pretrained(snac_source).eval().to(device)
         return SNACDecoderSubmodule(
