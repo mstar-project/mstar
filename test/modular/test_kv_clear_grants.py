@@ -487,10 +487,14 @@ def test_the_launch_takes_a_slot_of_any_size(heads, dim, dtype):
     assert torch.equal(got, cleared("cpu")) and (got[:, 2, :, 5:] == 0).all()
 
 
-def _fmha(heads, kv_heads, dim, rows, page=128):
+def _scratch():
+    return Workspace(torch.zeros(128 << 20, dtype=torch.uint8, device=_CUDA), "test")
+
+
+def _fmha(heads, kv_heads, dim, rows, space):
     return FmhaDecodeWrapper(
-        workspace_buffer=Workspace(torch.zeros(128 << 20, dtype=torch.uint8, device=_CUDA), "test"),
-        num_qo_heads=heads, num_kv_heads=kv_heads, head_dim=dim, page_size=page, batch_size=rows,
+        workspace_buffer=space,
+        num_qo_heads=heads, num_kv_heads=kv_heads, head_dim=dim, page_size=128, batch_size=rows,
         max_seq_len=4096, device=_CUDA,
     )
 
@@ -522,7 +526,7 @@ def _decode_recycled(clears, stale, heads, kv_heads, dim, lengths) -> torch.Tens
         _write(kv, str(i), 0, n)
         pages += _pages(kv, str(i))
         indptr.append(len(pages))
-    wrapper = _fmha(heads, kv_heads, dim, len(lengths))
+    wrapper = _fmha(heads, kv_heads, dim, len(lengths), _scratch())
     assert wrapper.has_kernel(dim, heads)
     wrapper.plan(
         torch.tensor(indptr, dtype=torch.int32), torch.tensor(pages, dtype=torch.int32),
@@ -569,8 +573,8 @@ def _mixed_step(clears, stale, heads, kv_heads, dim) -> torch.Tensor:
         start = kv._streams[rid]["main"].stored_len
         _write(kv, rid, start, start + span)
 
-    space = Workspace(torch.zeros(128 << 20, dtype=torch.uint8, device=_CUDA), "test")
-    fmha = _fmha(heads, kv_heads, dim, len(spans))
+    space = _scratch()
+    fmha = _fmha(heads, kv_heads, dim, len(spans), space)
     assert fmha.has_kernel(dim, heads)
     mixed = FlashInferMixedWrapper(
         workspace_buffer=space, num_qo_heads=heads, num_kv_heads=kv_heads, head_dim=dim,
