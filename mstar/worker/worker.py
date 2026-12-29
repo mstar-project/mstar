@@ -41,7 +41,6 @@ from mstar.utils.ipc_format import (
 from mstar.utils.profiler import (
     nvtx_enabled,
 )
-from mstar.utils.threads import warn_if_cpu_governor_scales
 from mstar.worker.admission import Admission
 from mstar.worker.engine_manager import EngineManager
 from mstar.worker.host_pool import HostPool
@@ -531,7 +530,6 @@ class Worker:
                     self.worker_id,
                     switch_interval,
                 )
-        warn_if_cpu_governor_scales()
 
         # Bound the load-time asymmetry between workers before any
         # subgroup NCCL collective fires inside the per-bs CUDA-graph
