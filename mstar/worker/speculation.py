@@ -322,9 +322,19 @@ class SpeculationBuilder:
             else (spec_target.graph_walk, {})
         )
         if not request_walks and label != spec_target.graph_walk:
-            # Only another walk's rows survived. Use its outputs and drop
-            # the original target's loop context.
-            spec_target = SpeculationOutput(
+            # Like the TP follower, ask for the surviving walk's loop using
+            # a row of N mid-prefill. Rebuilds have no node in the runtime.
+            batch_N = pending.batch
+            target = None
+            for rid in request_ids:
+                if (
+                    rid in batch_N.request_to_worker_graph
+                    and rid in batch_N.incomplete_node_rids
+                    and rid not in rebuild_rids
+                ):
+                    target = ctx.graph_runtime.get_spec_target(pending.node_name, spec_node, label, rid)
+                    break
+            spec_target = target or SpeculationOutput(
                 node_name=spec_node,
                 graph_walk=label,
                 output_signals=tuple(self._walk_output_signals(spec_node, label, spec_target)),
@@ -343,7 +353,8 @@ class SpeculationBuilder:
                 walk: self._walk_output_signals(spec_node, walk, spec_target)
                 for walk in set(request_walks.values())
             },
-            # Reuse the signals from target selection unless the walk changed above.
+            # Carry the signals from target selection so the hot path avoids
+            # a runtime call per forward pass unless the walk collapsed above.
             output_signals=spec_target.output_signals,
             tp_seq=tp_seq,
         )
