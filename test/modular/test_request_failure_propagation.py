@@ -179,7 +179,7 @@ def test_error_handler_also_fails_the_batch_built_this_iteration():
 
 
 def test_a_failed_forward_frees_its_tensors_without_waiting_for_gc():
-    """The failed future can outlive the forward, but its tensors must be free for a retry."""
+    """The failed future can outlive the forward, but its tensors must be free for the next step."""
     import gc
     import weakref
 

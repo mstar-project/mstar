@@ -59,7 +59,11 @@ _ADMIT_FENCE_WARN_S = 10.0
 
 
 def _failure_text(exc: BaseException, what: str) -> str:
-    """Log the failure, then release tensors held by the failed step's traceback."""
+    """Log the failure, then clear the frames of its traceback.
+
+    The frames hold the tensors of the failed step. The next step needs that
+    memory now, not at the next gc.
+    """
     err, _ = client_error_text(exc, what, log=logger)
     traceback.clear_frames(exc.__traceback__)
     return err
