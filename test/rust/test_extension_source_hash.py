@@ -153,3 +153,19 @@ def test_a_server_from_before_the_check_is_used_only_when_named(
         monkeypatch.setenv("MSTAR_SERVER_BIN", str(old))
         assert find_server_binary(rust_dir=rust_copy) == str(old)
     assert caplog.text.count(f"{old}, which predates the source check") == 2
+
+
+def test_conftest_refuses_a_stale_extension_at_startup(rust_copy):
+    import importlib.util
+
+    conftest_path = Path(__file__).resolve().parents[1] / "conftest.py"
+    spec = importlib.util.spec_from_file_location("test_root_conftest", conftest_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    mod.check_rust_extension_fresh(rust_copy)
+    with (rust_copy / "src" / "graph" / "runtime.rs").open("a") as f:
+        f.write("// stale\n")
+    with pytest.raises(pytest.UsageError, match="maturin develop --release"):
+        mod.check_rust_extension_fresh(rust_copy)
+

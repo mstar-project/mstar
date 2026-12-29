@@ -10,7 +10,28 @@ of only the model packages' own tests (``pytest mstar/model/<name>/tests``)
 gets no defaults from it; export them for such a run.
 """
 
+import importlib.util
 import os
+from pathlib import Path
+
+import pytest
+
+
+def check_rust_extension_fresh(rust_dir: Path | None = None) -> None:
+    """Fail fast at pytest startup if an installed ``mstar_rust`` was built from
+    other sources than this checkout's ``rust/`` (instead of failing hundreds of
+    unrelated tests mid-run). No-op when ``mstar_rust`` is absent or outside a
+    checkout."""
+    if importlib.util.find_spec("mstar_rust") is None:
+        return
+    try:
+        from mstar.graph.runtime.utils import CHECKOUT_RUST, require_rust_extension
+    except ImportError:
+        return
+    try:
+        require_rust_extension(CHECKOUT_RUST if rust_dir is None else rust_dir)
+    except ImportError as exc:
+        raise pytest.UsageError(str(exc)) from exc
 
 
 def apply_rocm_env_defaults() -> None:
@@ -37,5 +58,7 @@ def apply_rocm_env_defaults() -> None:
 
 
 def pytest_configure(config):
+    # fail fast on a stale mstar_rust build before collection runs
+    check_rust_extension_fresh()
     # before collection, which imports test modules that may touch the device
     apply_rocm_env_defaults()
