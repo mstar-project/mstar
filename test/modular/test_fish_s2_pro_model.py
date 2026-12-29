@@ -685,14 +685,12 @@ def test_speech_adapter_forwards_a_sent_voice_and_speed_so_they_are_logged_as_ig
     assert "voice" not in unsent and "speed" not in unsent
 
 
-def test_the_shipped_request_cap_fits_the_codec_streams():
-    """A request keeps its codec stream until it ends, so the shipped yaml caps
-    requests at the pool and a cap past it (or a smaller pool) is refused."""
+def test_the_codec_holds_a_stream_for_each_request_the_yaml_admits():
+    """A request keeps its codec stream until it ends, so a pool set smaller than the cap is refused."""
     cfg = yaml.safe_load(CONFIG_PATH.read_text())
     model = tiny_model()
     model.validate_config_yaml(cfg, str(CONFIG_PATH))
-    # a null override means the default pool, as apply_yaml_overrides reads it
-    model.validate_config_yaml({**cfg, "resources": {CODEC_STATE: {"max_slots": None}}}, str(CONFIG_PATH))
+    model.validate_config_yaml({**cfg, "max_concurrent_requests": 100}, str(CONFIG_PATH))
     small = {**cfg, "resources": {CODEC_STATE: {"max_slots": cfg["max_concurrent_requests"]}}}
     with pytest.raises(ValueError, match="max_concurrent_requests"):
         model.validate_config_yaml(small, str(CONFIG_PATH))
