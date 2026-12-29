@@ -544,6 +544,7 @@ def test_the_launch_takes_a_slot_of_any_size(heads, dim, dtype):
         )
         cache = KVCache(cfg, torch.device(device))
         cache.tensor = torch.ones_like(cache.tensor, dtype=dtype)
+        cache._layers = list(cache.tensor.unbind(0))
         cache.clear_slots(2, 5)
         return cache.tensor.cpu()
 
