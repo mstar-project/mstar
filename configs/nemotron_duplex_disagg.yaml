@@ -16,15 +16,11 @@ model: "nemotron_duplex"
 max_seq_len: 12288
 
 # Sessions at once; a live call past it gets a 503 (only one-shot requests
-# queue). Each session holds a slot in resources mamba_state, encoder_state,
-# encoder_front, codec_state, talker_prev and encoder_kv, and its pages in
-# nano_kv and talker_kv, all sized for 32 (DEFAULT_SESSIONS); to
-# raise the cap, raise their max_slots (cap + 1 for the recurrent pools, for the
-# sink; cap for encoder_kv) and the KV pools' max_num_pages with it.
-# The server refuses to start with a cap one of them cannot hold.
+# queue). Each session's recurrent state and encoder cache are sized for it. The
+# KV pools (nano_kv and talker_kv) hold 32 sessions (DEFAULT_SESSIONS). Past that
+# a session waits for pages, so raise their max_num_pages with the cap.
 # 16 is conservative: 32 live calls kept real time on recent H200 runs, but not
-# on every run, while 16 always has. The pools are sized for 32, so raising the
-# cap to 32 needs no other change.
+# on every run, while 16 always has.
 max_concurrent_requests: 16
 
 # A live call's input files over its whole life; past it the call ends with a

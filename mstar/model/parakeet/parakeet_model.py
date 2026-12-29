@@ -42,7 +42,7 @@ from mstar.model.parakeet.config import (
     check_detected_language,
 )
 from mstar.model.submodule_base import NodeSubmodule
-from mstar.model.utils import SentencePieceDetokenizer, TextOutput
+from mstar.model.utils import SentencePieceDetokenizer, TextOutput, check_kv_pools_fit
 from mstar.utils.hf_snapshot import resolve_snapshot_dir
 
 logger = logging.getLogger(__name__)
@@ -56,7 +56,7 @@ class ParakeetModel(Model):
     # full attention, whose position scores grow with the clip's square: the route
     # windows at 600 s, plus slack for containers that decode longer than their header said
     MAX_AUDIO_SECONDS = 610.0
-    # requests the default state pool holds; the YAMLs cap max_concurrent_requests here
+    # requests the state pool holds where the YAML sets no max_concurrent_requests
     MAX_CONCURRENT_REQUESTS = 128
     # a few tiny ops per upload; see docs/mintlify/adding_models.mdx#preprocessing-threads
     PREPROCESS_TORCH_THREADS = 1
@@ -98,35 +98,16 @@ class ParakeetModel(Model):
         return {TRANSDUCER_STATE: {"max_slots": self.MAX_CONCURRENT_REQUESTS + 1}}
 
     def validate_config_yaml(self, config: dict, config_path: str) -> None:
-        """Refuse a ``max_concurrent_requests`` the state pool can't hold. A
-        request holds its slot from its first decode iteration until it is torn down;
-        past the pool, a decode step's admit waits for a slot while the
-        request's frames sit on the GPU, where the conductor would have
-        queued the request."""
-        slots = ((config.get("resources") or {}).get(TRANSDUCER_STATE) or {}).get(
-            "max_slots", self.MAX_CONCURRENT_REQUESTS + 1,
-        )
-        # the pool's own check runs before YAML overrides land, so it can't see this
-        if not isinstance(slots, int) or isinstance(slots, bool) or slots < 2:
-            raise ValueError(
-                f"{config_path}: resources.{TRANSDUCER_STATE}.max_slots must be an int >= 2 "
-                f"(slot 0 is the sink); got {slots!r}"
-            )
-        cap = config.get("max_concurrent_requests")
-        if cap is None:
+        """Refuse a ``max_concurrent_requests`` the state pool can't hold. A request holds its slot from its first
+        decode iteration until it is torn down, and one waiting for a slot keeps its frames on the GPU, where the
+        conductor would have queued it."""
+        if config.get("max_concurrent_requests") is None:
             logger.warning(
-                "%s sets no max_concurrent_requests: past the %d requests resources.%s holds, "
-                "decode steps wait for a slot", config_path, slots - 1, TRANSDUCER_STATE,
+                "%s sets no max_concurrent_requests: past the requests resources.%s holds, decode steps wait for a "
+                "slot", config_path, TRANSDUCER_STATE,
             )
             return
-        if not isinstance(cap, int) or isinstance(cap, bool) or cap < 1:
-            raise ValueError(f"{config_path}: max_concurrent_requests must be a positive int; got {cap!r}")
-        if cap > slots - 1:
-            raise ValueError(
-                f"{config_path}: {cap} concurrent requests (max_concurrent_requests) need "
-                f"{cap + 1} slots of resources.{TRANSDUCER_STATE} (one each and the sink), which has "
-                f"{slots}; raise max_slots or lower max_concurrent_requests"
-            )
+        check_kv_pools_fit(self, config, config_path, logger)
 
     def get_graph_walk_graphs(self) -> dict[str, GraphSection]:
         decode = Loop(
