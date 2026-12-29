@@ -511,12 +511,12 @@ class PiecewiseAcceleratorGraphConfig(ABC):
     # not express, such as how many attention segments a replay's plan holds.
     # A batch it rejects gets no lease, so its forward runs the region eagerly
     # (`ModelInputsFromEngine.piecewise_leases` is what tells it so).
-    # None: every batch that fits a bucket.
+    # None: every batch that fits a bucket, or with ``eager_fallback`` every batch.
     can_lease: Callable[[list[NodeInputs]], bool] | None = None
-    # The region replays a whole step as ONE row, however many requests the
-    # step carries (a vision tower packing every request's images as segments
-    # of one ragged batch), so the runner leases, checks and replays it at batch
-    # size 1, under the step's first request. Only for a packed
+    # The region replays a whole step, or each part a forward cuts it into, as ONE
+    # row, however many requests it carries (a vision tower packing every request's
+    # images as segments of one ragged batch), so the runner leases, checks and
+    # replays it at batch size 1, under the step's first request. Only for a packed
     # `lease_before_step` region captured at batch size 1 alone.
     one_row_per_step: bool = False
     # static kwargs threaded into capture_fn (e.g. cond_tokens, is_causal)
@@ -525,7 +525,8 @@ class PiecewiseAcceleratorGraphConfig(ABC):
     capture_batch_sizes: list[int] | None = None
     # A shape with no captured graph runs the region eagerly through ``run``, its
     # step declared, planned and committed over the real rows, rather than raising;
-    # the caller then has one path for both. Off: the caller checks ``can_run``.
+    # the caller then has one path for both. A `lease_before_step` region takes its
+    # slot for such a shape too. Off: the caller checks ``can_run``.
     eager_fallback: bool = False
     # Whether to torch.compile capture_fn before capture. Default off; the
     # block loop already benefits from graph capture alone.

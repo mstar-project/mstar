@@ -588,6 +588,16 @@ def test_vision_block_loop_leases_only_what_a_replay_holds():
     assert not config.can_lease([request(2), request(3)])
 
 
+def test_a_tower_that_runs_in_passes_leases_every_step():
+    """Its region plans each pass, so it takes the step whatever its size, and runs what no replay holds eagerly."""
+    from mstar.model.components.block_loop_encoder import VISION_BLOCK_LOOP
+
+    encoder = _encoder(max_segments=4)
+    encoder.max_pass_patches = 64
+    config = encoder.get_piecewise_accelerator_graph_configs(torch.device("cpu"), torch.bfloat16)[VISION_BLOCK_LOOP]
+    assert config.can_lease is None and config.eager_fallback
+
+
 def test_vision_block_loop_replays_exactly_when_leased():
     """The forward replays when its step leased the region and runs eagerly
     otherwise, whatever the runner's buckets allow: ``can_lease`` may have
@@ -614,6 +624,21 @@ def test_vision_block_loop_replays_exactly_when_leased():
     assert replay({VISION_BLOCK_LOOP: object()}).get_view("hidden") == "replayed"
     assert runner.ran["seq_lens"] == [4, 4]
     assert runner.ran["label_seq_lens"] == {"main": [4, 4]}
+    assert not runner.ran["eager"]
+
+
+def test_a_pass_with_more_segments_than_a_replay_plans_runs_eagerly():
+    """Its patches fit a captured bucket, so the region would otherwise replay it."""
+    from mstar.model.components.block_loop_encoder import VISION_BLOCK_LOOP
+
+    encoder, ran = _encoder(max_segments=4), {}
+    hidden = torch.zeros(10, 32)
+    engine_inputs = SimpleNamespace(
+        piecewise_runners={VISION_BLOCK_LOOP: SimpleNamespace(run=lambda **kwargs: ran.update(kwargs))},
+        piecewise_leases={VISION_BLOCK_LOOP: object()}, request_ids=["r"],
+    )
+    encoder._replay_block_loop(engine_inputs, hidden, hidden, hidden, {"main": (2,) * 5})
+    assert ran["eager"]
 
 
 def test_the_replayed_region_declares_what_the_eager_step_would():
@@ -821,6 +846,15 @@ def test_an_image_a_few_pixels_tall_is_read_as_height_width_channels(model, heig
     out = model.process_prompt("Describe.", ["image", "text"], ["text"], tensors={"image_inputs": [image]})
     (_, rows, cols), = out.metadata[MEDIA_LAYOUT]["grid"]
     assert rows < cols, "a wide image's patch grid is wide"
+
+
+def test_the_served_encoder_runs_in_passes_of_the_largest_image(model, monkeypatch):
+    from mstar.model.qwen3_5 import weight_loader
+
+    monkeypatch.setattr(model, "_resolve_weights", lambda: None)
+    monkeypatch.setattr(weight_loader, "load_qwen3_5_vision_weights", lambda *args, **kwargs: None)
+    served = model._create_submodule("vision_encoder", "cpu", model.get_node_precision("vision_encoder"), None)
+    assert served.max_pass_patches == 65536
 
 
 def test_the_model_pickles_for_its_workers(model):
