@@ -517,6 +517,8 @@ class Speculator:
         self._peek = peek
         self._max_consecutive = max_consecutive
         self._consecutive = 0
+        # Keep waiting rows reachable by StepPipeline._handle_error if build raises.
+        self.popped: ScheduledBatch | None = None
 
     def note_launched(self, speculation: Speculation) -> None:
         """A speculated step went to the GPU thread: a step that continues the
@@ -775,6 +777,7 @@ class Speculator:
         if chain.pick.room == 0 and not mid_prefill:
             # the waiting rows take the whole step, as a step of their own
             batch = self.scheduler.take_chain_step(chain)
+            self.popped = batch
             return None if batch is None else self._yield_away_speculation(batch, gave_way=True)
         if prompt_lens is not None and not self._leaves_room(chain, graph_walk, prompt_lens):
             return None
@@ -804,6 +807,7 @@ class Speculator:
                 spec_node_name == batch_N.node_name,
             ) if prompt_lens is None else [prompt_lens[r] for r in continuing],
         )
+        self.popped = fresh_batch
         laps.lap("fresh_schedule")
 
         # The budget can drop every mid-prefill row. A step without a row of N
@@ -1282,6 +1286,7 @@ class Speculator:
                 yield_away_from_target = chain_key if must_yield_away else None
                 with profiler.span("worker.schedule_yield_away"):
                     batch = self.scheduler.next_batch(exclude_target=yield_away_from_target)
+                    self.popped = batch
                 if batch is not None:
                     speculation = self._yield_away_speculation(batch)
             if speculation is not None and speculation.is_yield_away:
@@ -1290,6 +1295,7 @@ class Speculator:
                 ya_seq = self.lockstep.broadcast(speculation.node_batch)
                 speculation.tp_seq = ya_seq if ya_seq >= 0 else speculation.scheduled_batch.tp_seq
 
+        self.popped = None
         return speculation, yield_away_from_target
 
     def _yield_away_speculation(

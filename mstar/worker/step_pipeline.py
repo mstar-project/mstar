@@ -861,6 +861,10 @@ class StepPipeline:
                     "Worker %s discarding failed batch for node %s",
                     self.worker_id, stale.node_name,
                 )
+        # A raise inside Speculator.build leaves the waiting rows off their queues
+        # before it can return a speculation. Fail them as on the fresh path.
+        if batch is None:
+            batch, self.speculator.popped = self.speculator.popped, None
         if batch is not None:
             failed_rids.update(batch.request_to_worker_graph)
             self.executor.clear_in_flight(batch)
