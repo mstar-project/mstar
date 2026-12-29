@@ -256,6 +256,7 @@ class CanaryModel(Model):
             )},
         }
         return ProcessPromptOutput({
+            "audio_inputs": [],
             "audio": [samples],
             "text_inputs": [torch.tensor(prompt_ids, dtype=torch.long)],
         }, {"state_layout": state_layout})

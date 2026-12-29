@@ -390,7 +390,6 @@ class AsyncMooncakeReader:
         self._engine = engine
         self.max_batch_size = max_batch_size
         self._executor = ThreadPool(max_workers=max_workers)
-        self._pending: list[Future] = []
         # none on the host: host buffers have no GPU work to wait for, and a stream or event would
         # create a CUDA context on a GPU that other processes may have filled
         self._copy_stream = torch.cuda.Stream(device=device) if torch.device(device).type == "cuda" else None
@@ -404,11 +403,7 @@ class AsyncMooncakeReader:
         if not read_info:
             return
         event = torch.cuda.current_stream().record_event() if self._copy_stream is not None else None
-        future = self._executor.submit(self._do_read, read_info, event)
-        self._pending.append(future)
-        # Prune completed futures to avoid unbounded growth
-        self._pending = [f for f in self._pending if not f.done()]
-        return future
+        return self._executor.submit(self._do_read, read_info, event)
 
     def _do_read(self, read_info: list["TransferReadInfo"], event: torch.cuda.Event | None):
         """Worker thread: wait for GPU data via CUDA event, then PUT."""
@@ -444,15 +439,9 @@ class AsyncMooncakeReader:
                 if status < 0:
                     raise RuntimeError(f"Mooncake read failed. Status: {status}")
 
-    def wait_all(self):
-        """Block until all pending writes complete. Re-raises exceptions."""
-        for f in self._pending:
-            f.result()
-        self._pending.clear()
-
     def shutdown(self):
-        """Wait for pending writes and shut down the thread pool."""
-        self.wait_all()
+        """Wait for every submitted read and shut down the thread pool. A failed
+        read's error stays on its future."""
         self._executor.shutdown(wait=True)
 
 
@@ -1834,7 +1823,7 @@ class TensorCommunicationManager(ABC):
             "Freed %d bytes of read buffers kept for request %s: its transfers "
             "stopped", kept.nbytes, kept.request,
         )
-        # the reader may still hold this read's future and its error
+        # the failed read's traceback can still refer to them
         kept.buffers.clear()
 
     def get_ready_tensors(self, graph_walk: str | None=None) -> dict[Rid, list[GraphEdge]]:
