@@ -18,7 +18,7 @@ import yaml
 sys.path.insert(0, ".")
 
 from mstar.conductor.request_info import FINAL_PREFILL  # noqa: E402
-from mstar.engine.resources import KVSpec, RaggedAttentionSpec, SlotLease  # noqa: E402
+from mstar.engine.resources import KVSpec, RaggedAttentionSpec, SlotLease, StepAllowance  # noqa: E402
 from mstar.engine.state import ArrayStep  # noqa: E402
 from mstar.engine.state.adapters import node_handles, node_resources  # noqa: E402
 from mstar.model.base import WalkStep  # noqa: E402
@@ -49,6 +49,7 @@ from mstar.model.submodule_base import (  # noqa: E402
     ModelInputsFromEngine,
     NodeInputs,
 )
+from mstar.worker.host_pool import HostPool  # noqa: E402
 from mstar.worker.rebuild import Rebuilds  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[2]
@@ -557,8 +558,8 @@ def test_graph_resources_and_walk_plan():
     model = _make_model()
     walks = model.get_graph_walk_graphs()
     assert set(walks) == {PREFILL_WALK, DECODE_WALK} and model.nodes == [LLM_NODE, ENCODER_NODE]
-    # no text walk to rebuild a dropped request on, so the worker starts with no rebuild policy
-    Rebuilds(model.rebuild_policies(), walks)
+    # a dropped request is rebuilt on the prefill walk, from a host copy of its audio embeddings
+    Rebuilds(model.rebuild_policies(), walks, HostPool(1 << 20, torch.device("cpu")), StepAllowance())
     specs = node_resources(model)
     ragged = next(s for s in specs if isinstance(s, RaggedAttentionSpec))
     assert ragged.nodes == {ENCODER_NODE} and ragged.config.num_qo_heads == 4 and ragged.config.head_dim == 16

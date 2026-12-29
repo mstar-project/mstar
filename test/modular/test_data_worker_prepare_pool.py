@@ -445,7 +445,8 @@ def test_a_speech_model_prepares_each_upload_on_the_pool(kind, tmp_path, monkeyp
         out = want if isinstance(want, ProcessPromptOutput) else ProcessPromptOutput(want, {})
         tensors, metadata = out.new_input_tensors, out.metadata
         for name, values in tensors.items():
-            assert torch.equal(wt.tensor_manager.tensors[rid][name][0], values[0]), (rid, name)
+            stored = wt.tensor_manager.tensors[rid][name]
+            assert len(stored) == len(values) and all(map(torch.equal, stored, values)), (rid, name)
         for key, value in metadata.items():
             assert wt.request_model_kwargs[rid][key] == value, (rid, key)
 
