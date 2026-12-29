@@ -176,6 +176,21 @@ def test_a_request_no_rebuild_can_write_again_isnt_rebuildable_in_its_pools(monk
     )
 
 
+@pytest.mark.parametrize("fits", [True, False])
+def test_a_request_whose_rebuild_its_pool_cant_hold_keeps_no_log_and_isnt_rebuildable(fits):
+    """Dropping a request fails it when its pool can't hold the rebuild, so intake marks it not rebuildable and keeps
+    no log of it."""
+    w, _ = _worker()
+    w._kv_pools = {"kv": SimpleNamespace(rebuild_fits=lambda config: fits)}
+    configs = _config()
+
+    w._set_rebuildable(R, configs)
+
+    assert configs["kv"].rebuildable == fits and (w._rebuilds.kept(R, NODE) is not None) == fits, (
+        "r could be dropped and then fail its rebuild"
+    )
+
+
 def test_postprocess_appends_kept_samples_and_lands_a_rebuild_row_beside_them():
     from test_dropped_row_stream_stop import _engine, _ReachedRoutingError, _Runtime, _Sub, _worker
 
@@ -405,6 +420,7 @@ def test_intake_journals_each_log_rank_0s_pool_couldnt_hold_once_the_engine_hold
     w.engine_manager.add_request = add_request
     w._graph_runtime.add_request, w._graph_runtime.get_sharding_config = lambda request_id, **kw: int(request_id), id
     w._graph_runtime.register_stop_limits = lambda rid, info: None
+    w._graph_runtime.get_rid_handle = int
     w.request_state.add_request, w.request_state.per_request_info = lambda rid, info: None, defaultdict(dict)
     w.tensor_manager.register_request, w.tensor_manager.start_read_tensors = lambda *a: None, lambda *a, **k: []
 

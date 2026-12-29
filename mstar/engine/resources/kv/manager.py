@@ -800,8 +800,11 @@ class KVManager(AttentionResource):
         self._trails_counts = _DEBUG_ASSERTS and leads and self._world_size > 1
         # set by the engine on rank 0 of a TP node
         self.journal: Callable[..., None] | None = None
-        # set by the engine on every rank so request-log lines print the wire id, not the worker's handle
+        # set by the engine on every rank so request-log lines print the wire id, not the worker's handle.
+        # Main thread only: the graph runtime releases the GIL inside a call and raises on a second caller meanwhile.
         self.rid_str: Callable[[Any], str] = str
+        # handle -> wire id, resolved at ingest for the admission line, which the GPU thread writes
+        self._wire_rids: dict[Any, str] = {}
         # An allotment covers the labels `_nodes` open.
         # `_asks` holds the pages each waiting request asks for: what `ask` counted for one with no allotment yet,
         #   which its allotment is sized from, or the shortage one that holds its allotment waits on (`_wait`).
@@ -1871,7 +1874,7 @@ class KVManager(AttentionResource):
         request_log.debug(
             "KV %s: %s/%s matched %d of its %d pages, %d from the host, whole "
             "prompt already cached %s, replica %s",
-            self.name, self.rid_str(segment.request_id), segment.label,
+            self.name, self._wire_rids.get(segment.request_id, segment.request_id), segment.label,
             matched, chain.keyed_pages, chain.from_host,
             bool(matched) and matched == chain.keyed_pages,
             self._replica,
@@ -2329,6 +2332,9 @@ class KVManager(AttentionResource):
             self.flush_chain_backlog()
         if overrides is None:
             overrides = KVReqConfig()
+        # only a request with keys gets an admission line
+        if overrides.prefix_keys and request_log.isEnabledFor(logging.DEBUG):
+            self._wire_rids[rid] = self.rid_str(rid)
         # guards `_streams`/`_overrides` against a concurrent admit/plan/commit
         # or reset/remove on another thread (see `_lock`)
         with self._lock:
@@ -4891,6 +4897,7 @@ class KVManager(AttentionResource):
             self._dropped.pop(rid, None)
             self._rebuilt.pop(rid, None)
             self._chain_lookup.pop(rid, None)
+            self._wire_rids.pop(rid, None)
             self._transfer.remove_request(rid)
             self._settle(rid, self._spare() - room, allotment)
             self._forget_earmark(rid)
@@ -5191,12 +5198,23 @@ class KVManager(AttentionResource):
         """The pages ``rid`` would hold once the loops this worker runs reach their caps."""
         if rid not in self._footprints:
             overrides = self._overrides[rid]
-            caps = {loop: cap if loop in self.local_loops else 0 for loop, cap in (overrides.loop_caps or {}).items()}
-            self._footprints[rid] = overrides.pages(self._nodes, caps, self.config)
+            self._footprints[rid] = overrides.pages(self._nodes, self._caps(overrides), self.config)
         return self._footprints[rid]
 
     def bind_oldest(self, is_oldest: Callable[[str], bool], is_oldest_return: Callable[[str], bool]) -> None:
         self._oldest, self._oldest_return = is_oldest, is_oldest_return
+
+    def _caps(self, overrides: KVReqConfig) -> dict[str, int]:
+        """Each of the request's loops at its cap where this worker runs it, else at 0."""
+        return {loop: cap if loop in self.local_loops else 0 for loop, cap in (overrides.loop_caps or {}).items()}
+
+    def rebuild_fits(self, overrides: KVReqConfig) -> bool:
+        """Whether this pool can hold the rebuild of a request opened with ``overrides`` and dropped at its caps. A
+        rebuild takes the pages of the whole history at once, a window's too, so it can need more than the request's
+        footprint."""
+        if len(self.config.groups) == 1:
+            return True
+        return overrides.rebuilt_pages(self._nodes, self._caps(overrides), self.config) <= self.config.request_pages
 
     def reserve(
         self, rid: str, node_name: str, graph_walk: str, published: PublishedKVInfo | None,

@@ -397,10 +397,6 @@ def test_each_gpu_platform_registers_through_its_own_runtime(monkeypatch, platfo
     assert platform.host_register(0x1000, 8192)
     assert platform.host_unregister(0x1000)
     assert calls == [("register", 0x1000, 8192, 0), ("unregister", 0x1000)]
-def test_only_rocm_builds_inductors_compile_pool_without_its_quiesce():
-    assert RocmPlatform().compile_pool_overrides() == {"quiesce_async_compile_pool": False}
-    for platform in (CudaPlatform(), XpuPlatform(), CpuPlatform()):
-        assert platform.compile_pool_overrides() == {}
 
 
 def test_the_compile_pool_keeps_its_settings_out_of_the_cache_key():
@@ -408,11 +404,10 @@ def test_the_compile_pool_keeps_its_settings_out_of_the_cache_key():
     code = """
 import torch._inductor.config as config
 from torch._inductor.async_compile import AsyncCompile
-from mstar.platforms import RocmPlatform, compile as platform_compile
+from mstar.platforms.compile import start_compile_pool
 
 key = config.save_config_portable()
-platform_compile.current_platform = RocmPlatform()
-platform_compile.start_compile_pool()
+start_compile_pool()
 pool = AsyncCompile.process_pool()
 assert pool.timer is None, "the pool would still quiesce"
 assert config.save_config_portable() == key, "a graph's cache key moved"
@@ -421,11 +416,8 @@ pool.shutdown()
     subprocess.run([sys.executable, "-c", code], env={**os.environ, "TORCHINDUCTOR_COMPILE_THREADS": "2"}, check=True)
 
 
-@pytest.mark.parametrize(
-    ("platform", "available", "built"),
-    [("RocmPlatform", True, True), ("RocmPlatform", False, False), ("CudaPlatform", True, False)],
-)
-def test_a_worker_builds_the_compile_pool_before_it_touches_the_model(platform, available, built):
+@pytest.mark.parametrize("available", [True, False])
+def test_a_worker_builds_the_compile_pool_before_it_touches_the_model(available):
     # a model can compile at load, and the first compile builds the pool under inductor's defaults
     code = f"""
 from types import SimpleNamespace
@@ -433,8 +425,6 @@ from types import SimpleNamespace
 import torch
 from torch._inductor.async_compile import AsyncCompile
 
-from mstar import platforms
-from mstar.platforms import compile as platform_compile
 from mstar.worker.engine_manager import EngineManager
 
 
@@ -447,7 +437,6 @@ class Model:
         raise ModelTouched
 
 
-platform_compile.current_platform = platforms.{platform}()
 try:
     EngineManager.build(
         node_names={{"node"}}, device=torch.device("cpu"), model_config={{}}, parallel_groups=None,
@@ -457,8 +446,8 @@ try:
     )
 except ModelTouched:
     pass
-assert AsyncCompile.process_pool.cache_info().currsize == {int(built)}
-if {built}:
+assert AsyncCompile.process_pool.cache_info().currsize == {int(available)}
+if {available}:
     pool = AsyncCompile.process_pool()
     assert pool.timer is None, "the pool would still quiesce"
     pool.shutdown()

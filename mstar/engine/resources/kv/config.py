@@ -23,6 +23,7 @@ from mstar.engine.resources.spec import (
     check_sizes,
     parse_yaml_dtype,
     require_unscaled_dtype,
+    split_heads,
 )
 from mstar.engine.resources.step import ResourceStep
 
@@ -89,22 +90,15 @@ class KVConfig(ABC):
         attention resources planned against it, and each shards on construction;
         a second count is an error, since the cache was sized by the first.
         """
-        from mstar.distributed.utils import divide, kv_head_replicas
-
         if self._head_shards not in (None, num_shards):
             raise ValueError(
                 f"KV heads already sharded {self._head_shards} ways, and a resource over the pool "
                 f"shards them {num_shards} ways: its builders disagree on the node's head shards"
             )
-        kv, qo = self._unsharded_kv_heads, self._unsharded_qo_heads
-        if (num_shards % kv if num_shards >= kv else kv % num_shards) or qo % num_shards:
-            raise ValueError(
-                f"{kv} KV and {qo} query heads don't split {num_shards} ways: the node's head shards "
-                "must divide the query heads, and divide or be a multiple of the KV heads"
-            )
+        self.num_qo_heads, self.num_kv_heads = split_heads(
+            self._unsharded_qo_heads, self._unsharded_kv_heads, num_shards,
+        )
         self._head_shards = num_shards
-        self.num_kv_heads = kv_head_replicas(kv, num_shards)[0]
-        self.num_qo_heads = divide(self._unsharded_qo_heads, num_shards)
 
     @abstractmethod
     def apply_yaml_overrides(self, **kwargs) -> None:
@@ -936,6 +930,16 @@ class KVReqConfig(ResourceReqConfig):
         layouts = self.kv_layout or {}
         return sum(pool.stream_pages(layouts[label], caps) for label in self.opened_labels(nodes) if label in layouts)
 
+    def rebuilt_pages(self, nodes: Collection[str] | None, caps: Mapping[str, int], pool: PagedKVConfig) -> int:
+        """`pages` for the request's rebuild when it is dropped at ``caps``, which writes what the request grew by as
+        part of its last span (`StreamLayout.rebuilt`)."""
+        layouts, done = self.kv_layout or {}, dict.fromkeys(caps, 0)
+        return sum(
+            pool.stream_pages(layout.rebuilt(layout.slots(caps)), done) if layout.spans
+            else pool.stream_pages(layout, caps)
+            for label, layout in layouts.items() if label in self.opened_labels(nodes)
+        )
+
     def get_publish_labels(
         self,
         node: str | None,
@@ -1099,6 +1103,9 @@ class KVSpec(NodeResourceSpec):
     leader: str | None = None
     # A read attends through a window the pool keeps, which only a retention on each label's layout sizes.
     kept_window: bool = False
+
+    def check_head_shards(self, shards: int) -> None:
+        copy.copy(self.config).shard(shards)
 
     @property
     def resource_class(self) -> "type[Resource]":

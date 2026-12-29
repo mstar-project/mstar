@@ -643,10 +643,22 @@ class _UploadReaper:
                 while not self._due or (wait := self._due[0][0] - time.monotonic()) > 0:
                     self._cv.wait(wait if self._due else None)
                 _, _, file_paths, upload_dir = heapq.heappop(self._due)
-            try:
-                remove_uploads(file_paths, upload_dir)
-            except Exception:  # noqa: BLE001 — the other requests' cleanups still run
-                logger.exception("Deleting a request's uploads failed")
+            self._remove(file_paths, upload_dir)
+
+    def flush(self) -> None:
+        """Do all the cleanups that wait, now, in the thread of the caller."""
+        with self._cv:
+            due, self._due = self._due, []
+        # Delete outside the lock: file I/O must not block schedule().
+        for _, _, file_paths, upload_dir in due:
+            self._remove(file_paths, upload_dir)
+
+    @staticmethod
+    def _remove(file_paths: dict[str, list[str]], upload_dir: Path) -> None:
+        try:
+            remove_uploads(file_paths, upload_dir)
+        except Exception:  # noqa: BLE001 — the other requests' cleanups still run
+            logger.exception("Deleting a request's uploads failed")
 
 
 _REAPER = _UploadReaper()
@@ -658,6 +670,12 @@ def schedule_upload_cleanup(file_paths: dict[str, list[str]] | None, upload_dir:
     if not file_paths:
         return
     _REAPER.schedule(file_paths, upload_dir, UPLOAD_CLEANUP_DELAY_S)
+
+
+def flush_upload_cleanups() -> None:
+    """Delete the uploads that wait for their delay. Call this at shutdown:
+    the cleanup thread is a daemon, and it stops when the process exits."""
+    _REAPER.flush()
 
 
 # ---------------------------------------------------------------------------

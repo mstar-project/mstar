@@ -60,6 +60,7 @@ from mstar.model.lingbot_world.submodules import (
 )
 from mstar.model.media_limits import PILLOW_IMAGE_FORMATS, check_image_size, decoding_upload, open_upright_image
 from mstar.model.submodule_base import NodeSubmodule
+from mstar.utils.hf_snapshot import resolve_snapshot_dir
 
 logger = logging.getLogger(__name__)
 
@@ -200,9 +201,9 @@ class LingBotWorldModel(Model):
         if self.tokenizer is None:
             from transformers import AutoTokenizer
 
-            self.tokenizer = AutoTokenizer.from_pretrained(
-                UMT5_DIFFUSERS_REPO, subfolder="tokenizer", cache_dir=self.cache_dir,
-            )
+            # a local folder: by hub id, AutoTokenizer also looks for a config.json the repo lacks, which fails offline
+            snapshot = resolve_snapshot_dir(UMT5_DIFFUSERS_REPO, self.cache_dir, allow_patterns=["tokenizer/*"])
+            self.tokenizer = AutoTokenizer.from_pretrained(str(snapshot / "tokenizer"))
 
     def geometry(self, image_hw: tuple[int, int], height: int, width: int) -> tuple[int, int]:
         """The reference's output size: the image's aspect at ``height * width``
