@@ -166,6 +166,8 @@ def test_specs_equal_the_hand_written_ones_on_every_published_config(path, tmp_p
     # the LM's dtype, which neither config sets
     kv_dtype = torch.bfloat16
     expected = _reference_specs(model)
+    for spec in expected:
+        spec.size_for(deployment["max_concurrent_requests"])
     apply_yaml_overrides(expected, deployment)
     _assert_equal_to_main(serving_resources(model, deployment), expected, kv_dtype)
 
