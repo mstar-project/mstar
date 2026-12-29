@@ -227,6 +227,30 @@ def test_the_next_turn_starts_past_the_reply_s_pages():
     assert got.tokens == ref.tokens, "a hit on the reply's pages changed the greedy output"
 
 
+@pytest.mark.parametrize("kept", [True, False])
+def test_a_token_the_model_throws_away_is_not_keyed(monkeypatch, kept):
+    """Qwen3-Omni runs a prompt in one part per image, and each part samples a token. Only the last part's is the
+    reply's, so one more in the chain files the reply's pages where the next turn doesn't look."""
+    model = _model(long_context=False)
+    engine, sub = _engine(model, prefix_slots=4)
+    declare = sub.declare_step
+
+    def declare_step(*args, **kwargs):
+        step = declare(*args, **kwargs)
+        sample = dataclasses.replace(step.state[SAMPLER], kept_rows=None if kept else frozenset())
+        return dataclasses.replace(step, state={**step.state, SAMPLER: sample})
+
+    monkeypatch.setattr(sub, "declare_step", declare_step)
+    ids = _request(model, engine, "a", OTHER)
+    out = _step(engine, "prefill", {"a": {"text_inputs": [ids]}})
+
+    kv = engine._resources[KV_CACHE]
+    kv.flush_chain_backlog()
+    sampled = out["a"]["new_token"][0].reshape(-1).tolist()
+    page = kv.config.tokens_per_page
+    assert kv._streams["a"]["main"].chain.unkeyed == ids.tolist()[len(ids) // page * page:] + (sampled if kept else [])
+
+
 @_PATHS
 def test_only_a_dsa_prefill_past_a_cached_prefix_leaves_its_captures(long_context):
     """The suffix fits a prefill bucket but its positions exceed it. Only DSA refuses replay."""

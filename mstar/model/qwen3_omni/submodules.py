@@ -959,7 +959,9 @@ class ThinkerSubmodule(ARNodeSubmodule):
 
     # ---- batching ----
     def can_batch(self, batch: ExecutingBatch, model_inputs: list[NodeInputs]) -> bool:
-        return len(model_inputs) > 1
+        # `forward` takes a step of one walk. A mixed step can be left with one row, when the
+        # prefix cache holds the other rows' whole walks.
+        return len(model_inputs) > 1 or batch.graph_walk == THINKER_MIXED
 
     def max_batch_size(self, graph_walk: str) -> int:
         # the captures' cap, which a deployment capped at one row leaves the mixed walk without

@@ -442,7 +442,7 @@ def shm_entries(root: str, namespaces: set[str], pids: set[int]) -> int:
 
 def helper_process(pid: int) -> bool:
     """A process the server's group holds that is not part of the server: Torch Inductor's compile-worker pool,
-    which a cold start spawns (one per core) and which exits once compiles go quiet, so its exit is no crash."""
+    one process per core. Torch starts a new pool when one breaks, so an exit there is no crash."""
     try:
         return b"/torch/_inductor/compile_worker/" in Path(f"/proc/{pid}/cmdline").read_bytes()
     except OSError:
