@@ -231,6 +231,7 @@ class FlashInferManager(PlacedAttention):
         self._group = self._kv_config.groups[self._group_idx]
         self._wrapper_kv_kwargs["page_size"] = self._group.page_size
         super().bind_dependencies(resources)
+        self._pool = resources[self._kv_cache_name]
         # every attention over the pool: a window's layers are whole on every partner, so not placed,
         # but they prefill in the same node's lockstep steps
         if isinstance(resources[self._kv_cache_name].placement, SPPlacement):
@@ -536,7 +537,12 @@ class FlashInferManager(PlacedAttention):
             device=self._device,
             sm_scale=self._sm_scale,
         )
-        return wrapper if wrapper.has_kernel(config.head_dim, config.num_qo_heads) else None
+        if not wrapper.has_kernel(config.head_dim, config.num_qo_heads):
+            return None
+        # This kernel masks scores, but still multiplies masked values by zero. Arm the pool only
+        # once a capture takes it. A startup error must reach the caller on every TP rank.
+        self._pool.clear_grants()
+        return wrapper
 
     def _ring_wrapper(self, label: str, slot: int):
         """The eager ``RingAttentionWrapper`` a split step of ``label`` plans on ``slot`` under the
@@ -725,7 +731,9 @@ class FlashInferManager(PlacedAttention):
                 continue
             # a placed pool never runs resident (`KVManager.resident_refusal`)
             if ctx.resident is not None and (lease.bucket, self._kv_cache_name) in ctx.resident.lengths_only:
-                wrapper.plan_schedule(indptrs.paged_kv_indptr, indptrs.kv_lens)
+                # the bucket's other slot can be the one that needs the schedule, and this one's graph plan it whole
+                if not wrapper.plans_in_graph:
+                    wrapper.plan_schedule(indptrs.paged_kv_indptr, indptrs.kv_lens)
                 laps.lap("schedule")
                 plan_states[label] = wrapper
                 continue

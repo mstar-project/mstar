@@ -112,6 +112,18 @@ def test_a_kernel_that_will_not_launch_says_no(monkeypatch):
     assert not wrapper.has_kernel(256, 16)
 
 
+@pytest.mark.parametrize("error", [torch.OutOfMemoryError, torch.AcceleratorError])
+def test_a_failed_device_does_not_look_like_a_missing_kernel(monkeypatch, error):
+    wrapper = _cpu_wrapper(monkeypatch)
+
+    def fail(self, q, kv_cache_layer):
+        raise error("device failure")
+
+    monkeypatch.setattr(FmhaDecodeWrapper, "run", fail)
+    with pytest.raises(error, match="device failure"):
+        wrapper.has_kernel(256, 16)
+
+
 class _Recorder:
     def __init__(self, has_kernel=True, **kwargs):
         self.kwargs = kwargs
@@ -143,6 +155,9 @@ def _manager(monkeypatch, decode_fmha, has_kernel=True, applies=True, dtype=torc
         sliding_window=window,
         sm_scale=sm_scale,
     )
+    # what `bind_dependencies` reads off the pool, and whether the attention asked it to clear
+    pool = SimpleNamespace(placement=None, clear_grants=lambda: built.update(clears=True))
+    manager.bind_dependencies({"kv": pool})
     return manager, built
 
 
@@ -157,7 +172,7 @@ def test_captured_decode_takes_fmha_when_asked(monkeypatch):
     assert wrapper.kwargs["batch_size"] == 16 and wrapper.kwargs["max_seq_len"] == 1024
     # a config that leaves page_size to the pool still hands the wrapper the pool's page
     assert wrapper.kwargs["page_size"] == manager._kv_config.tokens_per_page
-    assert not built
+    assert built == {"clears": True}
 
 
 def _fmha_on_100_sms(monkeypatch, **config):
@@ -195,7 +210,7 @@ def test_fmha_reserves_the_scratch_its_kernel_never_checks(monkeypatch):
 def test_captured_decode_keeps_the_paged_kernel_otherwise(monkeypatch, decode_fmha, has_kernel, applies):
     manager, built = _manager(monkeypatch, decode_fmha, has_kernel, applies)
     wrapper = manager._cg_wrapper(_decode_lease(), "main", 16, False)
-    assert wrapper.kind == "paged" and built
+    assert wrapper.kind == "paged" and built.keys() == {"paged"}
 
 
 @pytest.mark.parametrize("kwargs", [dict(dtype=torch.float16), dict(window=8)])
