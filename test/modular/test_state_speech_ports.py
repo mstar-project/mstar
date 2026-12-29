@@ -467,7 +467,8 @@ def test_higgs_layout_converts_to_the_scaffolds_with_no_keys():
 @pytest.fixture
 def tiny_voxcpm2(tmp_path, monkeypatch) -> VoxCPM2Model:
     (tmp_path / "config.json").write_text(json.dumps(TINY))
-    monkeypatch.setattr(transformers.LlamaTokenizerFast, "from_pretrained", classmethod(lambda cls, path: _Tokenizer()))
+    monkeypatch.setattr(transformers.PreTrainedTokenizerFast, "from_pretrained",
+                        classmethod(lambda cls, path: _Tokenizer()))
     return VoxCPM2Model(model_path_hf=str(tmp_path))
 
 
