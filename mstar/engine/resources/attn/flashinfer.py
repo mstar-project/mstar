@@ -540,6 +540,8 @@ class FlashInferManager(PlacedAttention):
         if not wrapper.has_kernel(config.head_dim, config.num_qo_heads):
             return None
         # It masks the scores past a row's end and still multiplies the values there by zero, and 0 * NaN is NaN
+        # (upstream flashinfer-ai/flashinfer#6246; no fix in trtllm-gen cubins yet, revisit if cubins stop failing
+        # the poisoned-page test).
         assert self._group_idx == 0, "clear_grants covers the pool's first group alone"
         self._pool.clear_grants()
         return wrapper
