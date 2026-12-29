@@ -128,6 +128,7 @@ def _transcribe(server, seconds=1.0, raw_request=None, model="whisper_large", **
     return req, asyncio.run(go())
 
 
+@requires_audio_duration
 def test_a_short_upload_is_one_window_and_both_bodies_read_its_transcript(tmp_path):
     server = _Server(tmp_path, [_text("<|en|>", "<|0.00|>", " Hello.", "<|1.00|>")])
     req, result = _transcribe(server, response_format="verbose_json")

@@ -393,6 +393,7 @@ def _speech_model(kind, path):
         model = OmnilingualASRModel.__new__(OmnilingualASRModel)
         model.dtype = torch.float32
         return model
+    pytest.importorskip("soundfile")  # Omnilingual reads a WAV without it; these don't
     from mstar.model.parakeet.parakeet_model import ParakeetModel
 
     return ParakeetModel(str(_snapshot(path, nemotron=kind == "nemotron")))

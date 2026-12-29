@@ -245,6 +245,7 @@ def _wav_bytes(seconds: float = 0.5, rate: int = 24000) -> bytes:
 
 
 def test_speech_adapter_fetches_a_reference_url_only_when_the_server_allows(tmp_path, monkeypatch):
+    pytest.importorskip("soundfile")  # reads the reference clip
     from mstar.api_server import media_io
     from mstar.api_server.openai.adapters import ChatterboxAdapter
 
@@ -293,6 +294,7 @@ def test_speech_adapter_refuses_server_paths(tmp_path):
 
 
 def test_speech_adapter_maps_voice_and_reference_audio(tmp_path):
+    pytest.importorskip("soundfile")  # reads the reference clip
     from mstar.api_server.openai.adapters import ChatterboxAdapter
 
     req = SimpleNamespace(
