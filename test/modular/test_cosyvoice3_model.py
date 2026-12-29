@@ -225,9 +225,10 @@ def test_registry_yaml_and_adapter_agree(model, caplog):
     # past what the page pools hold at full length, requests reserve their pages at admission and wait there
     model.validate_config_yaml({**deployment, "max_concurrent_requests": 48}, str(CONFIG_PATH))
     assert "wait there for pages" in caplog.text
-    # a slot pool still holds every request
+    # a slot pool holds every request, so one set smaller is refused
+    small = {**deployment["resources"], "flow_tails": {"max_slots": 32}}
     with pytest.raises(ValueError, match="resources.flow_tails"):
-        model.validate_config_yaml({**deployment, "max_concurrent_requests": 64}, str(CONFIG_PATH))
+        model.validate_config_yaml({**deployment, "resources": small}, str(CONFIG_PATH))
     # a pool left at its declared page size
     model.validate_config_yaml({**deployment, "resources": {"lm_kv": {"max_num_pages": 1792}}}, str(CONFIG_PATH))
     # the flow packs its rows and sizes its cache by its frame buckets, so the region
@@ -241,7 +242,7 @@ def test_registry_yaml_and_adapter_agree(model, caplog):
         model.validate_config_yaml({**deployment, "prefill_token_buckets": malformed}, str(CONFIG_PATH))
     with pytest.raises(ValueError, match="resources.flow_tails"):
         model.validate_config_yaml(
-            {**deployment, "prefill_token_buckets": {"flow": 64}, "max_concurrent_requests": 64}, str(CONFIG_PATH),
+            {**deployment, "prefill_token_buckets": {"flow": 64}, "resources": small}, str(CONFIG_PATH),
         )
     assert isinstance(adapters.get_adapter("cosyvoice3"), adapters.CosyVoice3Adapter)
 

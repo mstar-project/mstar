@@ -14,17 +14,8 @@ model_kwargs:
 # conductor's config check and matches one frame's token count.
 max_seq_len: 512
 
-# Primary bound on the world pool; must be a positive int <= resources.kv.num_sessions.
+# Worlds in GPU memory at once, one per request: ~816 MiB of ring each at 720P.
 max_concurrent_requests: 2
-
-resources:
-  kv:
-    # ~816 MiB of ring per world at 720P. Raise together with
-    # max_concurrent_requests; the two are checked against each other.
-    num_sessions: 2
-  decoder:
-    # The decoder's histories: a slot per world and the pool's sink slot.
-    max_slots: 3
 
 # Single-GPU colocated: vae_encoder + dit on rank 0 (TAEHV decode is fused into the dit forward).
 node_groups:

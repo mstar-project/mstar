@@ -122,7 +122,7 @@ prefill_token_buckets:
 
 ## Resource keys {#resource-keys}
 
-Each declaration in a model's `declare_state` becomes a resource. A deployment tunes it under `resources:`, keyed by the name in the Key column.
+Each declaration in a model's `declare_state` becomes a resource. A deployment tunes it under `resources:`, keyed by the name in the Key column. Where it sets no `max_slots` or `num_sessions`, `max_concurrent_requests` sizes the pool, except LoRA's and one that follows another pool (`max_slots_of`).
 
 | Declaration | Resource | Key | `resources:` keys |
 |----|----|----|----|

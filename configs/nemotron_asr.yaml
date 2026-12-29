@@ -1,12 +1,9 @@
 model: "nemotron_asr"
 max_seq_len: 8192
 # A request holds one decoder state slot from its first decode iteration until
-# it is torn down; the pool holds max_concurrent_requests of them plus its sink
-# slot, and the conductor queues the rest.
+# it is torn down. The pool is sized for max_concurrent_requests of them, and
+# the conductor queues the rest.
 max_concurrent_requests: 128
-resources:
-  transducer_state:
-    max_slots: 129
 node_groups:
   - node_names: [audio_encoder, transducer]
     ranks: [0]
