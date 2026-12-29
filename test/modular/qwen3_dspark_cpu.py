@@ -10,6 +10,8 @@ asserts that gap (`MARGIN`), so a near tie fails loudly instead of flipping a to
 from __future__ import annotations
 
 import json
+from array import array
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -18,6 +20,7 @@ import torch
 from mstar.distributed.communication import WorkerParallelGroups
 from mstar.engine.engine import Engine, ExecutingBatch
 from mstar.engine.precision import NodePrecision
+from mstar.engine.resources.base import Rebuild
 from mstar.engine.resources.kv.config import KVReqConfig, KVSpec
 from mstar.engine.resources.sampler.config import SamplingReqConfig
 from mstar.engine.resources.step import StepContext
@@ -248,6 +251,7 @@ class Driver:
         self.verifies = model.drafter is not None
         # each verify row's accepted drafts, in step order
         self.accepted: list[int] = []
+        self.laid_out: dict[int, int] = {}
 
     def add(self, rid: int, prompt: list[int], max_tokens: int, ignore_eos: bool = False, keys=None) -> None:
         layout = self.model.kv_layout({}, len(prompt))["kv_cache"]["main"]
@@ -342,6 +346,21 @@ class Driver:
         if self.verifies:
             self.accepted += host.buffers["verify_accepted"].tolist()[: len(rids)]
         return stopped
+
+    def rebuild(self, rid: int) -> None:
+        """Drop the row, then write its prompt and its reply so far in one prompt step."""
+        sampled = self.out[rid]
+        self.eng.drop_request(NODE, rid, len(self.prompts[rid]) + len(sampled) - 1)
+        # the layout already holds what the row's last rebuild wrote
+        self.eng.prepare_rebuild(NODE, rid, Rebuild(array("i", sampled[self.laid_out.get(rid, 0):])))
+        self.laid_out[rid] = len(sampled) - 1
+        batch = self._batch(PREFILL, {rid: self.prompts[rid] + sampled[:-1]})
+        batch.step_context = replace(batch.step_context, rebuild_rids=frozenset({rid}))
+        self.eng.prepare_inputs(batch)
+        outputs = self.eng.exec_and_postprocess(batch)
+        assert batch.admit_error is None, batch.admit_error
+        self._finish(batch, outputs)
+        self.eng.land_rebuild(NODE, rid)
 
     def run(self, rids: list[int], max_steps: int = 400, remove: bool = True) -> dict[int, list[int]]:
         live = [rid for rid in rids if not (self.out[rid][-1] == STOP or len(self.out[rid]) >= self.max[rid])]

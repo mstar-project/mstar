@@ -21,8 +21,8 @@ resources:
     # last full page instead of 127. Same token capacity as 1024 pages of 128.
     page_size: 32
     max_num_pages: 4096
-    # host pages to preempt into, ~10.25 GiB of pinned host memory: a drafting node never drops
-    # a request, so with none every request reserves its whole footprint at admission
+    # ~10.25 GiB of pinned host memory, where a preempted request waits and comes back unchanged.
+    # Without it, or once it's full, the request is computed again.
     cpu_offload_pages: 2048
 node_groups:
   - node_names: [LLM]
