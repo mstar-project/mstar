@@ -83,7 +83,7 @@ qwen3 = [
     "flashinfer-python==0.7.6.post1",
     "huggingface-hub>=1.5",
     "ninja",
-    "Pillow>=12.3.0",  # Inkling 2 vision uploads
+    "Pillow>=13.0.0",  # Inkling 2 vision uploads
     "safetensors",
     "transformers>=5.17",
 ]
@@ -125,7 +125,7 @@ eval = [
     "datasets",
     "huggingface-hub",
     "matplotlib",
-    "Pillow>=12.3.0",
+    "Pillow>=13.0.0",
     "soundfile",
     "transformers",
     "websockets",
@@ -161,7 +161,7 @@ dynamo = [
 minicpm_o = [
     "flashinfer-python==0.7.6.post1",
     "huggingface-hub",
-    "Pillow>=12.3.0",
+    "Pillow>=13.0.0",
     "safetensors",
     "soundfile",
     "torchaudio",
@@ -174,7 +174,7 @@ bagel = [
     "flashinfer-python==0.7.6.post1",
     "huggingface-hub",
     "mooncake-transfer-engine>=0.3.14",
-    "Pillow>=12.3.0",
+    "Pillow>=13.0.0",
     "regex",
     "safetensors",
     "torchvision",
@@ -187,7 +187,7 @@ bagel_xpu = [
     "einops",
     "huggingface-hub",
     "mooncake-transfer-engine>=0.3.14",
-    "Pillow>=12.3.0",
+    "Pillow>=13.0.0",
     "regex",
     "safetensors",
     "torchvision",
@@ -214,7 +214,7 @@ cosmos3 = [
     "flashinfer-python==0.7.6.post1",
     "huggingface-hub",
     "mooncake-transfer-engine>=0.3.14",
-    "Pillow>=12.3.0",
+    "Pillow>=13.0.0",
     "safetensors",
     "torchvision",
     "torchcodec>=0.12",
@@ -226,7 +226,7 @@ qwen3_omni = [
     "flashinfer-python==0.7.6.post1",
     "huggingface-hub",
     "mooncake-transfer-engine>=0.3.14",
-    "Pillow>=12.3.0",
+    "Pillow>=13.0.0",
     "regex",
     "qwen-omni-utils",
     # qwen-omni-utils imports audioread for a video's audio track but does not
@@ -413,7 +413,7 @@ flux2_klein = [
     "diffusers>=0.39",
     "flashinfer-python==0.7.6.post1",
     "huggingface-hub",
-    "Pillow>=12.3.0",
+    "Pillow>=13.0.0",
     "safetensors",
     "torchvision",
     "transformers",
@@ -451,7 +451,7 @@ glm = [
     "mooncake-transfer-engine>=0.3.14",
     "ninja",  # speeds up the first-use JIT build of the vendored MoE align kernel
     # GLM-5.3-Flash decodes uploaded images with it; the floor the other image extras carry
-    "Pillow>=12.3.0",
+    "Pillow>=13.0.0",
     "safetensors",
     # GLM-5.3-Flash's image and video processors, which the API process runs
     "transformers>=5.17",
@@ -486,7 +486,7 @@ all = [
     "flashinfer-python==0.7.6.post1",
     "huggingface-hub",
     "mooncake-transfer-engine>=0.3.14",
-    "Pillow>=12.3.0",
+    "Pillow>=13.0.0",
     "regex",
     "safetensors",
     "torchvision",
