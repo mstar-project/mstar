@@ -231,3 +231,39 @@ def test_a_finished_loop_lets_go_of_what_came_from_outside(nested):
         _finish_teardown(store, result.freed_inputs)
     assert book.get_info(image) is None
     runtime.remove_request(rid)
+
+
+def test_a_late_input_neither_reruns_a_finished_loop_nor_leaks():
+    """Finishing a loop clears its body, so an input that arrives afterwards finds an empty slot."""
+    body = GraphNode(name="body", input_names=["token"], outputs=[GraphEdge(name="token", next_node="body")])
+    post = GraphNode(name="post", input_names=["token"], outputs=[])
+    section = Sequential(sections=[
+        Loop(name="loop", section=body, max_iters=1, outputs=[GraphEdge(name="token", next_node="post")]), post,
+    ])
+    runtime, book, store = _build(section)
+    rid = runtime.add_request("late", "default", "decode", [0], ParallelList([0], [[WORKER]]), _caps(section))
+
+    def ingest(uuids):
+        block = ColumnarEdgeSpecs.empty()
+        block.add(rid, "token", uuids, False, next_node="body")
+        return runtime.ingest_inputs_batch(block)
+
+    def run(node, uuids):
+        _finish_teardown(store, runtime.cleanup_consumed_inputs(node, [rid], [0]))
+        result = runtime.complete_and_route_batch(RouteInput(
+            partition="default", graph_walk="decode", node_name=node, output_signals=["token"] if uuids else [],
+            wg_ids=ParallelList([rid], [0]), tensors=uuids, num_tensors=[1] if uuids else [],
+        ))
+        _finish_teardown(store, result.freed_inputs)
+
+    for uuid in (100, 200):
+        store.put_tensor(rid, uuid, torch.tensor([uuid]), _info(uuid))
+        store.increment_ref(uuid)
+    assert ingest([]) == []
+    run("body", [100])
+    assert ingest([200]) == []
+    assert [r.node_name for r in runtime.get_ready_nodes(set())] == ["post"], "the finished loop runs again"
+
+    run("post", [])
+    assert book.get_info(200) is None or book.can_gc(200), "nothing releases the late input"
+    runtime.remove_request(rid)

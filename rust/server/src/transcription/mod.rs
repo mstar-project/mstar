@@ -14,6 +14,7 @@
 
 mod drive;
 pub use drive::remove_local_uploads;
+pub(crate) use drive::{remove_local_upload, track_local_upload};
 mod format;
 mod request;
 mod zlib;

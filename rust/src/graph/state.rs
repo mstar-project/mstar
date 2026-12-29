@@ -325,8 +325,11 @@ impl RequestState {
         let name = g.node(node).inputs[slot as usize];
         // What reaches a loop member after it ran this iteration is for the next one. Its
         // current slot looks free once the worker clears the consumed inputs, but the loop
-        // drops that slot when it advances.
-        let ran = g.node(node).loop_id.is_some() && self.nodes[node as usize].completed;
+        // drops that slot when it advances. Finishing a loop clears its members, so there the
+        // loop is what says they ran.
+        let loop_done = self.in_finished_loop(g, node);
+        let ran = loop_done
+            || g.node(node).loop_id.is_some() && self.nodes[node as usize].completed;
         let in_next = {
             let st = &mut self.nodes[node as usize];
             if !st.cur.has(slot) && !ran {
@@ -339,6 +342,9 @@ impl RequestState {
                 return None;
             }
         };
+        if loop_done {
+            return Some(in_next); // no iteration left to record it for, or to run
+        }
         // An ingest bubbles through every enclosing loop, each recording it if
         // it is external at that level (Loop.ingest_external_input recursing
         // via _managing_registry), then reaches the root's ready sets.
@@ -346,6 +352,18 @@ impl RequestState {
         self.refresh_ready(node);
         self.note_ingested_for_streaming(node);
         Some(in_next)
+    }
+
+    /// Whether a loop around `node` finished and hasn't started over.
+    fn in_finished_loop(&self, g: &CompiledGraph, node: NodeId) -> bool {
+        let mut cur = g.node(node).loop_id;
+        while let Some(lid) = cur {
+            if self.loops[lid as usize].done {
+                return true;
+            }
+            cur = g.lp(lid).parent;
+        }
+        false
     }
 
     fn record_external(
@@ -513,6 +531,9 @@ impl RequestState {
         let prev_done = self.is_done;
         let mut out: Vec<RoutedEdge> = Vec::with_capacity(spec.outputs.len() + 2);
 
+        // A node counts once per iteration, and not at all in a finished loop. Counted again,
+        // it would stand in for an entity that hasn't run, or finish the loop a second time.
+        let counts = !self.nodes[node as usize].completed && !self.in_finished_loop(g, node);
         let mut freed: Vec<u64> = Vec::new();
         {
             let st = &mut self.nodes[node as usize];
@@ -543,6 +564,7 @@ impl RequestState {
         }
 
         match spec.loop_id {
+            _ if !counts => {}
             None => self.root_entity_done(),
             Some(lid) => self.entity_completed(g, lid, 0, &mut out, loop_stride),
         }
@@ -904,8 +926,15 @@ impl RequestState {
     // -- lifecycle -----------------------------------------------------------
 
     /// Python's `WorkerGraphIO.clear()` — end of a full forward pass.
-    pub fn reset(&mut self) {
+    ///
+    /// Returns the uuids to dereference: what arrived too late to be used. That includes a
+    /// loop's external inputs, since a finished loop no longer holds any.
+    pub fn reset(&mut self) -> Vec<u64> {
+        let mut freed = Vec::new();
         for n in self.nodes.iter_mut() {
+            for t in n.cur.tensors.iter().chain(&n.next.tensors).flatten() {
+                freed.extend(t.iter().map(|x| x.uuid));
+            }
             n.clear();
         }
         for l in self.loops.iter_mut() {
@@ -917,6 +946,7 @@ impl RequestState {
         self.is_done = false;
         self.spec_dirty.clear();
         self.seed_streaming_ready();
+        freed
     }
 }
 
@@ -1175,6 +1205,123 @@ mod tests {
         st.ingest(&g, enc, 0, &[t(1)], false, false);
         st.set_in_flight(enc, true);
         assert!(st.is_ready(enc), "marking does not withdraw a queued node");
+    }
+
+    /// enc -> [loop L: dec], one iteration, -> post. `post` keeps the worker
+    /// graph from being done when the loop finishes.
+    fn loop_then_post() -> (StrToId, GraphRef) {
+        let mut it = StrToId::default();
+        let nodes = vec![
+            node("enc", &["x"], &[], vec![edge("h", "dec"), edge("tok", "dec")]),
+            node("dec", &["h", "tok"], &[], vec![edge("tok", "dec")]),
+            node("post", &["tok"], &[], vec![edge("y", "emit_to_client")]),
+        ];
+        let loops = vec![LoopArg {
+            name: "L".into(), max_iters: 1, parent: None,
+            member_nodes: vec!["dec".into()],
+            outputs: vec![edge("tok", "post")],
+            accumulated: vec![],
+            loop_back: vec![("tok".into(), "dec".into())],
+            external_inputs: vec![("h".into(), "dec".into())],
+        }];
+        let g = compile_one(&mut it, &nodes, &loops).unwrap();
+        (it, g)
+    }
+
+    /// `loop_then_post` with the loop finished and `post` still to run.
+    fn finished_loop() -> (StrToId, GraphRef, RequestState) {
+        let (it, g) = loop_then_post();
+        let mut st = RequestState::new(g.clone());
+        st.complete(&g, 0, &[vec![t(2)], vec![t(3)]]);
+        st.ingest(&g, 1, 0, &[t(2)], true, false);
+        st.ingest(&g, 1, 1, &[t(3)], true, false);
+        st.clear_consumed_inputs(&g, 1);
+        st.complete(&g, 1, &[vec![t(10)]]);
+        assert!(st.loop_finished(0) && !st.is_done);
+        (it, g, st)
+    }
+
+    #[test]
+    fn a_late_input_does_not_run_a_finished_loop_again() {
+        // Finishing clears the body, so its slots look free and its nodes unrun.
+        let (_, g, mut st) = finished_loop();
+        let (dec, post) = (1, 2);
+        assert_eq!(st.ingest(&g, dec, 0, &[t(4)], true, false), Some(true));
+        assert_eq!(st.ingest(&g, dec, 1, &[t(5)], true, false), Some(true));
+        assert!(!st.is_ready(dec), "the body of a finished loop was queued");
+
+        st.complete(&g, post, &[vec![t(11)]]);
+        assert!(st.is_done);
+        // No loop holds the late inputs, so `reset` is what lets go of them.
+        assert_eq!(st.reset(), vec![4, 5]);
+    }
+
+    #[test]
+    fn a_late_completion_does_not_finish_a_loop_again() {
+        let (_, g, mut st) = finished_loop();
+        let late = st.complete(&g, 1, &[vec![t(20)]]);
+        assert!(late.edges.iter().all(|e| e.dest != Dest::Local(2)),
+            "the loop sent its outputs a second time");
+        assert!(late.taken.is_empty(), "the finished loop cached an output");
+        assert!(!st.is_done, "`post` has not run");
+    }
+
+    #[test]
+    fn a_node_that_completes_twice_counts_once() {
+        // Two entities at the root, and two in a loop that runs twice.
+        let mut it = StrToId::default();
+        let nodes = vec![
+            node("a", &["x"], &[], vec![edge("y", "emit_to_client")]),
+            node("b", &["u"], &[], vec![edge("v", "c")]),
+            node("c", &["v"], &[], vec![edge("u", "b")]),
+        ];
+        let loops = vec![LoopArg {
+            name: "L".into(), max_iters: 2, parent: None,
+            member_nodes: vec!["b".into(), "c".into()],
+            outputs: vec![], accumulated: vec![],
+            loop_back: vec![("u".into(), "b".into())],
+            external_inputs: vec![],
+        }];
+        let g = compile_one(&mut it, &nodes, &loops).unwrap();
+        let (a, b, c) = (0, 1, 2);
+        let mut st = RequestState::new(g.clone());
+
+        st.complete(&g, a, &[vec![t(1)]]);
+        st.complete(&g, a, &[vec![t(1)]]);
+        assert!(!st.is_done, "`a` counted for the loop, which has not run");
+
+        st.complete(&g, b, &[vec![t(2)]]);
+        st.complete(&g, b, &[vec![t(2)]]);
+        assert_eq!(st.loop_iter(0), 0, "`b` counted for `c`, which has not run");
+        st.complete(&g, c, &[vec![t(3)]]);
+        assert_eq!(st.loop_iter(0), 1);
+    }
+
+    #[test]
+    fn an_input_for_a_finished_inner_loop_waits_for_the_outer_one() {
+        // outer { inner { a }, b }: `a` sends itself `u` for the outer loop's
+        // next iteration, which starts only once `b` has run.
+        let mut it = StrToId::default();
+        let nodes = vec![
+            node("a", &["u"], &[], vec![edge("w", "b")]),
+            node("b", &["w"], &[], vec![edge("z", "emit_to_client")]),
+        ];
+        let lp = |name: &str, max_iters, parent: Option<&str>, members: &[&str]| LoopArg {
+            name: name.into(), max_iters, parent: parent.map(Into::into),
+            member_nodes: members.iter().map(|m| m.to_string()).collect(),
+            outputs: vec![], accumulated: vec![], loop_back: vec![], external_inputs: vec![],
+        };
+        let loops = vec![lp("outer", 2, None, &["b"]), lp("inner", 1, Some("outer"), &["a"])];
+        let g = compile_one(&mut it, &nodes, &loops).unwrap();
+        let (a, b) = (0, 1);
+        let mut st = RequestState::new(g.clone());
+        st.ingest(&g, a, 0, &[t(1)], true, false);
+        st.complete(&g, a, &[vec![t(2)]]);
+
+        assert_eq!(st.ingest(&g, a, 0, &[t(3)], true, false), Some(true));
+        assert!(!st.is_ready(a), "the inner loop ran twice in one outer iteration");
+        st.complete(&g, b, &[vec![t(4)]]);
+        assert!(st.is_ready(a), "the outer loop advanced without the waiting input");
     }
 
     #[test]

@@ -235,7 +235,7 @@ def _server(args, engine: str, kind: str, log: Path, extra_env: dict[str, str] |
     slots = _slots(args, kind)
     adapters = [f"{n}={d}" for n, d in _kind_dirs(args, kind).items()]
     if engine == "mstar":
-        env = {"MSTAR_SHM_ARENA": "1", "MSTAR_REQUIRE_ACCELERATOR_GRAPHS": "1", "HF_HUB_OFFLINE": "1",
+        env = {"MSTAR_REQUIRE_ACCELERATOR_GRAPHS": "1", "HF_HUB_OFFLINE": "1",
                **(extra_env or {})}
         return ManagedServer(
             args.model, config=str(_mstar_config(args, kind)), env=env, log_path=log,
