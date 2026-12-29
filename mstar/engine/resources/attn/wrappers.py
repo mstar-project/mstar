@@ -1049,9 +1049,11 @@ class FmhaDecodeWrapper:
         try:
             self.run(q, page)
         except (torch.OutOfMemoryError, torch.AcceleratorError):
-            # These are runtime failures, not a missing kernel for this geometry.
             raise
         except (RuntimeError, ValueError, AssertionError) as exc:
+            if device.type == "cuda":
+                # FlashInfer raises the same bare RuntimeError on a device that has faulted, and this raises there
+                torch.cuda.synchronize(device)
             logger.warning(
                 "no trtllm-gen fmha decode kernel for head_dim %d, %d q heads, %d kv "
                 "heads, page %d, batch %d (%s); this bucket keeps the paged decode kernel",

@@ -124,6 +124,30 @@ def test_a_failed_device_does_not_look_like_a_missing_kernel(monkeypatch, error)
         wrapper.has_kernel(256, 16)
 
 
+def test_a_faulted_device_whose_launch_raises_a_bare_error_does_not_either(monkeypatch):
+    """FlashInfer checks its descriptors with an error of its own (``Check failed: false``), which says nothing of the
+    fault behind it."""
+    wrapper = _cpu_wrapper(monkeypatch)
+    zeros = torch.zeros
+
+    def launch(self, q, kv_cache_layer):
+        raise RuntimeError("Check failed: false")
+
+    def on_the_cpu(*args, device, **kwargs):
+        return zeros(*args, **kwargs)
+
+    def faulted(device):
+        raise torch.AcceleratorError("an illegal memory access was encountered")
+
+    monkeypatch.setattr(FmhaDecodeWrapper, "run", launch)
+    assert not wrapper.has_kernel(256, 16), "with nothing wrong on the device it is a missing kernel"
+    wrapper._table = SimpleNamespace(device=_CUDA)
+    monkeypatch.setattr(torch, "zeros", on_the_cpu)
+    monkeypatch.setattr(torch.cuda, "synchronize", faulted)
+    with pytest.raises(torch.AcceleratorError, match="illegal memory access"):
+        wrapper.has_kernel(256, 16)
+
+
 class _Recorder:
     def __init__(self, has_kernel=True, **kwargs):
         self.kwargs = kwargs
