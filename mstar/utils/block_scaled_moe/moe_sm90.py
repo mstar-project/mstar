@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Adapted from vLLM 01aeb8a vllm/models/inkling2/nvidia/ops/moe_sm90.py
-"""Inkling2 routed experts on Hopper: Humming expert GEMMs (bf16
+"""The routed experts on Hopper: Humming expert GEMMs (bf16
 activations, NVFP4 / MXFP8 weights) in place of the TRT-LLM-gen ones.
 
 Rows stay in the flat (token * topk + slot) order: the gate/up GEMM
