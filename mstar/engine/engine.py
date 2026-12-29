@@ -1350,7 +1350,9 @@ class Engine:
                 head_shards=submodule_mgmt.head_shards,
                 capture_stream=capture_stream,
                 token_ladders=submodule_mgmt.token_ladders,
-                step_tokens=functools.partial(self._chunking.max_step_tokens, node_name),
+                step_tokens=functools.partial(
+                    self._chunking.max_step_tokens, node_name, align=self.chunk_alignment(node_name),
+                ),
             )
             self._build_resident_planner(node_name, runner)
             piecewise[node_name] = self._build_piecewise_runners(
