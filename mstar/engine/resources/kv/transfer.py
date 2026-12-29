@@ -223,7 +223,6 @@ class CudaIpcKVTransferEngine(KVTransferEngine):
         self._copier = make_page_copier()
         self._copy_stream = torch.cuda.Stream(device=self._device)
 
-        self._pending: list[Future] = []
         self._executor = ThreadPool(
             max_workers=max_workers, initializer=self._bind_device,
         )
@@ -271,11 +270,7 @@ class CudaIpcKVTransferEngine(KVTransferEngine):
         if not read_info:
             return
         event = torch.cuda.current_stream().record_event()
-        future = self._executor.submit(self._do_read, remote_kv_info, read_info, event)
-        self._pending.append(future)
-        # Prune completed futures to avoid unbounded growth
-        self._pending = [f for f in self._pending if not f.done()]
-        return future
+        return self._executor.submit(self._do_read, remote_kv_info, read_info, event)
 
     def _do_read(
         self, remote_kv_info: CudaIpcKVTransferInfo,
@@ -337,8 +332,6 @@ class CudaIpcKVTransferEngine(KVTransferEngine):
         stream.record_event().synchronize()
 
     def shutdown(self):
-        for fut in self._pending:
-            fut.result()
         self._executor.shutdown(wait=True)
 
 
