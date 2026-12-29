@@ -32,7 +32,6 @@ from __future__ import annotations
 
 import logging
 import math
-from typing import Any
 
 import torch
 
@@ -246,11 +245,6 @@ class LTX25Model(Model):
             within(VIDEO_FOR_AUDIO, *audio, VIDEO_TO_AUDIO, VIDEO_SPAN, queries=AUDIO),
             SeqShard(VIDEO_SHARD, nodes={DIT_NODE}, labels={VIDEO_SPAN}),
         ]
-
-    def kernel_settings(self) -> dict[str, dict[str, Any]]:
-        # six labels x two slots: 6 GB at the 512 MB default. A floor; the labels whose plans want more than this grow
-        # to what they ask for.
-        return {read: {"workspace_mb": 128} for read in (VIDEO_SELF, AUDIO_SELF, VIDEO_TEXT, AUDIO_TEXT)}
 
     def get_graph_walk_graphs(self) -> dict[str, GraphSection]:
         encode_text = GraphNode(

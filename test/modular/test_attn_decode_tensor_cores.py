@@ -50,7 +50,6 @@ class _Mixed(_Recorder):
 
 @pytest.fixture(autouse=True)
 def _recorders(monkeypatch):
-    monkeypatch.setenv("MSTAR_WORKSPACE_BUFFER_MB", "1")
     for cls in (_Decode, _Prefill, _Mixed):
         cls.built = []
     for mod in (fi_mod, cross_mod):

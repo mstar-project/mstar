@@ -105,8 +105,7 @@ def test_mixed_split_attends_as_the_packed_prefill_does(window_left, layout, ten
     ref_out = ref.run(q[:real], cache)
 
     mixed = FlashInferMixedWrapper(
-        decode_workspace=Workspace(torch.empty(WS, dtype=torch.uint8, device=device), "test"),
-        prefill_workspace=Workspace(torch.empty(WS, dtype=torch.uint8, device=device), "test"),
+        workspace_buffer=Workspace(torch.empty(WS, dtype=torch.uint8, device=device), "test"),
         batch_size=BUCKET_BS, max_total_tokens=BUCKET_TOKENS,
         max_prefill_rows=MAX_PROMPTS, use_tensor_cores=tensor_cores, **_kw(device),
     )
@@ -145,8 +144,7 @@ def test_a_replay_of_another_layout_attends_as_the_packed_prefill_does():
     cache = torch.randn(num_pages, 2, PAGE, KV_HEADS, DIM, device=device, dtype=torch.bfloat16)
     q = torch.randn(BUCKET_TOKENS, QO_HEADS, DIM, device=device, dtype=torch.bfloat16)
     mixed = FlashInferMixedWrapper(
-        decode_workspace=Workspace(torch.empty(WS, dtype=torch.uint8, device=device), "test"),
-        prefill_workspace=Workspace(torch.empty(WS, dtype=torch.uint8, device=device), "test"),
+        workspace_buffer=Workspace(torch.empty(WS, dtype=torch.uint8, device=device), "test"),
         batch_size=BUCKET_BS, max_total_tokens=BUCKET_TOKENS,
         max_prefill_rows=MAX_PROMPTS, **_kw(device),
     )
@@ -204,8 +202,7 @@ def test_later_plans_match_a_first_plan(tensor_cores):
 
     def mixed():
         return FlashInferMixedWrapper(
-            decode_workspace=Workspace(torch.empty(WS, dtype=torch.uint8, device=device), "test"),
-            prefill_workspace=Workspace(torch.empty(WS, dtype=torch.uint8, device=device), "test"),
+            workspace_buffer=Workspace(torch.empty(WS, dtype=torch.uint8, device=device), "test"),
             batch_size=BUCKET_BS, max_total_tokens=BUCKET_TOKENS,
             max_prefill_rows=MAX_PROMPTS, use_tensor_cores=tensor_cores, **_kw(device),
         )
@@ -248,23 +245,20 @@ def test_later_plans_match_a_first_plan(tensor_cores):
 @requires_gpu
 @pytest.mark.parametrize("tensor_cores", [True, False])
 def test_both_halves_on_one_workspace_attend_as_on_two(tensor_cores):
-    """The engine gives both halves its slot's one workspace (`FlashInferAttentionManager`): they run one after
-    the other on one stream, so sharing it changes no output, step after step."""
+    """Both halves plan against the resource's one workspace: they run one after the other on one stream, so
+    sharing it changes no output, step after step."""
     device = torch.device("cuda")
     rng = np.random.default_rng(1)
 
-    def mixed(decode_ws, prefill_ws):
+    def mixed():
         return FlashInferMixedWrapper(
-            decode_workspace=decode_ws, prefill_workspace=prefill_ws,
+            workspace_buffer=Workspace(torch.empty(WS, dtype=torch.uint8, device=device), "test"),
             batch_size=BUCKET_BS, max_total_tokens=BUCKET_TOKENS,
             max_prefill_rows=MAX_PROMPTS, use_tensor_cores=tensor_cores, **_kw(device),
         )
 
-    def workspace():
-        return Workspace(torch.empty(WS, dtype=torch.uint8, device=device), "test")
-
-    shared_ws = workspace()
-    shared, apart = mixed(shared_ws, shared_ws), mixed(workspace(), workspace())
+    shared, apart = mixed(), mixed()
+    apart._prefill = mixed()._prefill  # planned against a workspace of its own
     torch.manual_seed(1)
     cache = torch.randn(BUCKET_BS * 16, 2, PAGE, KV_HEADS, DIM, device=device, dtype=torch.bfloat16)
     for step in range(16):

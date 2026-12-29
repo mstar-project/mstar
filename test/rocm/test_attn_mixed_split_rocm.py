@@ -26,9 +26,6 @@ DEV = torch.device("cuda")
 QO_HEADS, KV_HEADS, DIM, PAGE = 8, 2, 256, 16
 BUCKET_BS, BUCKET_TOKENS, MAX_PROMPTS = 8, 64, 4
 NUM_PAGES = 64
-# the engine's default workspace (MSTAR_WORKSPACE_BUFFER_MB); fa2's split-KV
-# scratch does not fit the 128 MB the NVIDIA test uses
-WS = 512 << 20
 
 # (new tokens, cached tokens before this step), real rows only: the bucket's
 # other rows are zero-span padding on the sink page. Decode rows, a
@@ -106,8 +103,7 @@ def _mixed():
     )
     platform = flashinfer_kwargs(kv, "auto")
     return FlashInferMixedWrapper(
-        decode_workspace=Workspace(torch.empty(WS, dtype=torch.uint8, device=DEV), "decode"),
-        prefill_workspace=Workspace(torch.empty(WS, dtype=torch.uint8, device=DEV), "prefill"),
+        workspace_buffer=Workspace.for_device(DEV, "test", group=QO_HEADS // KV_HEADS),
         num_qo_heads=QO_HEADS, num_kv_heads=KV_HEADS, head_dim=DIM, page_size=PAGE,
         batch_size=BUCKET_BS, max_total_tokens=BUCKET_TOKENS,
         max_num_pages=BUCKET_BS * 16, max_prefill_rows=MAX_PROMPTS, device=DEV,

@@ -1104,7 +1104,7 @@ def _wan_step(rank, world, grid):
     specs = resolve_spec_dependencies(node_resources(model))
     for spec in specs.values():
         if isinstance(getattr(spec, "config", None), RaggedAttentionConfig):
-            spec.config.dtype, spec.config.workspace_mb = torch.float32, 1
+            spec.config.dtype = torch.float32
     group = _group(rank, world)
     info = EngineResourceInfo(
         device=torch.device("cpu"), compute_dtype=torch.float32,

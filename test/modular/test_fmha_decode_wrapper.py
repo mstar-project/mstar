@@ -143,7 +143,6 @@ def _manager(monkeypatch, decode_fmha, has_kernel=True, applies=True, dtype=torc
         sliding_window=window,
         sm_scale=sm_scale,
     )
-    monkeypatch.setattr(manager, "_workspaces", SimpleNamespace(get=lambda *a: Workspace(torch.zeros(1), "test")))
     return manager, built
 
 
@@ -161,9 +160,7 @@ def test_captured_decode_takes_fmha_when_asked(monkeypatch):
     assert not built
 
 
-def test_fmha_attends_at_the_resources_softmax_scale(monkeypatch):
-    """A model's own scale (Muse Glimmer's) reaches the captured fmha kernel, as
-    it does the paged one."""
+def _fmha_on_100_sms(monkeypatch, **config):
     pytest.importorskip("flashinfer")
     import flashinfer.utils as fi_utils
 
@@ -171,11 +168,24 @@ def test_fmha_attends_at_the_resources_softmax_scale(monkeypatch):
     monkeypatch.setattr(
         fi_utils, "_get_trtllm_gen_multi_ctas_kv_counter_buffer", lambda *args: torch.zeros(4, dtype=torch.uint8),
     )
-    manager, _ = _manager(monkeypatch, decode_fmha=True, sm_scale=0.5)
+    manager, _ = _manager(monkeypatch, decode_fmha=True, **config)
     monkeypatch.setattr(fi_mod, "FmhaDecodeWrapper", FmhaDecodeWrapper)
     monkeypatch.setattr(FmhaDecodeWrapper, "has_kernel", lambda self, head_dim, num_qo_heads: True)
-    wrapper = manager._cg_wrapper(_decode_lease(), "main", 16, False)
+    return manager, manager._cg_wrapper(_decode_lease(), "main", 16, False)
+
+
+def test_fmha_attends_at_the_resources_softmax_scale(monkeypatch):
+    """A model's own scale (Muse Glimmer's) reaches the captured fmha kernel, as
+    it does the paged one."""
+    _, wrapper = _fmha_on_100_sms(monkeypatch, sm_scale=0.5)
     assert wrapper._scale == 0.5
+
+
+def test_fmha_reserves_the_scratch_its_kernel_never_checks(monkeypatch):
+    manager, _ = _fmha_on_100_sms(monkeypatch)
+    head_dim = 256
+    held = manager._workspace.tensor.numel()
+    assert held >= 100 * 256 * (8 + 2 * head_dim), "the kernel would write past it"
 
 
 @pytest.mark.parametrize(
@@ -237,3 +247,30 @@ def test_fmha_matches_the_paged_kernel(batch):
     got = fmha.run(q, arena).float()
     ref = paged.run(q, arena).float()
     assert (got - ref).abs().max() < 2e-3
+
+
+@_needs_gpu
+@pytest.mark.parametrize("dim", [64, 128, 256])
+def test_the_kernel_stays_inside_the_scratch_it_reserves(dim):
+    """FlashInfer never checks this kernel's scratch, so one that outgrew it would write over other tensors."""
+    if not fmha_decode_applies(_CUDA):
+        pytest.skip("needs Blackwell")
+    pattern, page, pages = 0xA5, 128, 256
+    workspace = Workspace(torch.empty(1 << 20, dtype=torch.uint8, device=_CUDA), "test")
+    # the most queries a KV head is shared by, over KV long enough to split across the SMs
+    fmha = FmhaDecodeWrapper(
+        workspace_buffer=workspace, num_qo_heads=128, num_kv_heads=1, head_dim=dim,
+        page_size=page, batch_size=4, max_seq_len=page * pages, device=_CUDA,
+    )
+    reserved = workspace.tensor.numel()
+    workspace.tensor.data = torch.full((4 * reserved,), pattern, dtype=torch.uint8, device=_CUDA)
+    indptr = torch.arange(5, dtype=torch.int32) * pages
+    fmha.plan(
+        indptr, torch.arange(pages, dtype=torch.int32).repeat(4), torch.full((4,), page, dtype=torch.int32),
+        kv_lens=torch.full((4,), page * pages, dtype=torch.int32),
+    )
+    arena = torch.randn(pages, 2, page, 1, dim, dtype=torch.bfloat16, device=_CUDA)
+    fmha.run(torch.randn(4, 128, dim, dtype=torch.bfloat16, device=_CUDA), arena)
+    touched = (workspace.tensor != pattern).nonzero()
+    assert len(touched), "the kernel splits this KV, so it uses its scratch"
+    assert touched.max() < reserved

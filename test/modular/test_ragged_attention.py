@@ -65,13 +65,6 @@ TOL = 3e-2                      # bf16 vs an fp32 reference; observed ~8e-3
 ATTN = "ragged"
 
 
-@pytest.fixture(autouse=True)
-def _small_workspaces(monkeypatch):
-    # WorkspacePool allocates this many MB per (label, slot); the default 512
-    # would be ~half a gigabyte per wrapper for tests that build several.
-    monkeypatch.setenv("MSTAR_WORKSPACE_BUFFER_MB", "64")
-
-
 # --- helpers ---------------------------------------------------------------
 
 def cu(seg_lens: list[int]) -> torch.Tensor:
@@ -511,7 +504,6 @@ def test_preplan_promotes_on_the_next_plan():
 
 
 def test_preplan_requires_a_capture_slot():
-    """Eager wrappers share one workspace per label with the in-flight forward."""
     mgr = manager()
     with pytest.raises(AssertionError, match="preplan requires a captured graph step"):
         mgr.plan(step(8), ctx(["r0"], is_preplan=True))
