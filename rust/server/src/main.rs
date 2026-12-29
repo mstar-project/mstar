@@ -721,20 +721,26 @@ impl Drop for DeferredCleanup {
 /// Delete a request's persisted media 60 s after translation, matching
 /// mstar's deferred upload cleanup. Only files under `upload_dir` are deleted.
 fn schedule_upload_cleanup(upload_dir: &std::path::Path, args: &SubmitArgs) {
-    let files: Vec<PathBuf> = args
-        .file_paths
+    schedule_file_cleanup(upload_dir, &args.file_paths);
+}
+
+fn schedule_file_cleanup(upload_dir: &std::path::Path, file_paths: &BTreeMap<String, Vec<String>>) {
+    let files: Vec<String> = file_paths
         .values()
         .flatten()
-        .map(PathBuf::from)
-        .filter(|p| p.starts_with(upload_dir))
+        .filter(|p| std::path::Path::new(p).starts_with(upload_dir))
+        .cloned()
         .collect();
     if files.is_empty() {
         return;
     }
+    for path in &files {
+        transcription::track_local_upload(path);
+    }
     tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_secs(60)).await;
-        for f in files {
-            let _ = std::fs::remove_file(f);
+        for path in files {
+            transcription::remove_local_upload(&path);
         }
     });
 }
@@ -2138,8 +2144,12 @@ fn ndjson_line(c: &ResultChunk) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    // Shutdown drains the process-wide set, including other tests' pending timers.
+    pub(crate) static UPLOAD_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     #[tokio::test(start_paused = true)]
     async fn a_speech_clip_is_removed_once_the_last_piece_is_done_with_it() {
+        let _guard = UPLOAD_TEST_LOCK.lock().await;
         let dir = std::env::temp_dir().join(format!("mstar_cleanup_{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir).unwrap();
         let clip = dir.join("ref.wav");
