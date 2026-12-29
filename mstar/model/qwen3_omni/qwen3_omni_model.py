@@ -944,16 +944,18 @@ class Qwen3OmniModel(Model):
         self, filepath: str, device: str
     ) -> TensorAndMetadata:
         # TODO: support audio in video
-        from qwen_omni_utils.v2_5.vision_process import VIDEO_READER_BACKENDS, fetch_video, smart_nframes
+        import importlib
 
-        install_budgeted_readers(VIDEO_READER_BACKENDS)
+        vp = importlib.import_module("qwen_omni_utils.v2_5.vision_process")
+
+        install_budgeted_readers(vp.VIDEO_READER_BACKENDS, vp)
         # the sampled readers decode the frames fetch_video samples, at full size before resizing them
         probe = probe_video(filepath)
         if probe is not None:
             total, fps, height, width = probe
-            VideoBudget().add(height, width, smart_nframes({"video": filepath}, total_frames=total, video_fps=fps))
+            VideoBudget().add(height, width, vp.smart_nframes({"video": filepath}, total_frames=total, video_fps=fps))
         with header_charged(probe is not None):
-            video_input, video_sample_fps = fetch_video(
+            video_input, video_sample_fps = vp.fetch_video(
                 {"video": filepath},
                 return_video_sample_fps=True,
                 image_patch_size=14,
