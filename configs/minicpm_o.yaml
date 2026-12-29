@@ -11,9 +11,9 @@ rank_devices: {0: 0, 1: 0, 2: 0}
 # The three workers' kernels overlap as clients of one MPS daemon, rather than
 # time-slicing the GPU.
 mps: true
-# Requests past 32 in flight queue here. Nothing else caps the spoken replies
-# the TTS holds at once (the vocoder's slots gate only the vocoder), so tts_kv
-# is sized for this many; startup refuses a tts_kv that can't hold them.
+# Requests past 32 in flight queue here. Nothing else caps the spoken replies the
+# server holds at once, so tts_kv is sized for this many (startup refuses one that
+# can't hold them), and so is the vocoder's state, ~0.4 GiB per reply.
 max_concurrent_requests: 32
 # Text and spoken replies decode in one step (`decode_mixed`) rather than taking
 # turns. Mixing is on by default only where the LLM has a token budget, and it
@@ -43,19 +43,3 @@ resources:
   # burst of long replies fills the pool and stalls.
   tts_kv:
     max_num_pages: 1025
-  # The vocoder holds a slot in each of these per spoken reply, ~0.4 GiB in all
-  # (each slot Value has one more, its sink; startup refuses counts that disagree).
-  # A reply waits for slots before its first audio, so they cap the replies being
-  # voiced at once.
-  t2w_conv:
-    max_slots: 33
-  t2w_vocoder:
-    max_slots: 33
-  t2w_tail:
-    max_slots: 33
-  t2w_enc1_kv:
-    max_slots: 32
-  t2w_enc2_kv:
-    max_slots: 32
-  t2w_dit_kv:
-    max_slots: 32

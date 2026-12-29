@@ -188,7 +188,7 @@ Request knobs (on `/v1/audio/speech`, all but `voice`, `instructions`, `temperat
 | `model_kwargs.depth_kernel` | `false` | Runs the code predictor's loop as one persistent kernel on a Hopper GPU with 128 or more SMs and Triton 3.7 or later, outside MPS. Otherwise startup logs the reason and runs the loop. Codes can differ from the loop's at near-ties. |
 | `model_kwargs.audio_watermark` | off | `{enabled: true, message: 0xBEEF, alpha: 1.0}` marks the output with AudioSeal. The codec marks each chunk inside its own step, and a stream's state takes about 63 KiB in the `watermark_state` pool, whose `max_slots` follows `codec_state`'s, a size `codec_state` takes from another pool included. Needs the `audioseal` extra. Check files with `python -m mstar.model.audio_watermark detect --message 0xBEEF out.wav` (needs the `audio` extra). |
 | `resources.talker_attn.decode_tensor_cores` | `false` | Decode rows use FlashInfer's CUDA-core kernel, since every checkpoint has two query heads per KV head. `true` selects the tensor-core kernel. |
-| `resources.codec_state.max_slots` | 257 | Codec streams plus one spare. A new stream past it waits for a slot. |
+| `resources.codec_state.max_slots` | `max_concurrent_requests` plus one, or 257 without a cap | Codec streams plus one spare. A new stream past it waits for a slot. |
 | `resources.talker_kv.max_num_pages` | model default | Talker KV pool in pages of 128 tokens. |
 
 </Accordion>

@@ -122,11 +122,13 @@ def test_the_specs_equal_the_hand_written_ones(variant):
     }
 
 
-@pytest.mark.parametrize(("resources", "sessions"), [({}, 1), ({"kv": {"num_sessions": 3}}, 3)],
-                         ids=["no_yaml", "yaml"])
-def test_a_deployment_sizes_the_ring_s_sessions(resources, sessions):
-    (ring, _, _) = serving_resources(_model(), {"resources": resources})
-    assert ring.config.num_sessions == sessions, "resources.kv.num_sessions should size the ring as it did"
+@pytest.mark.parametrize(("config", "sessions"), [
+    ({}, 1), ({"max_concurrent_requests": 4}, 4),
+    ({"max_concurrent_requests": 4, "resources": {"kv": {"num_sessions": 3}}}, 3),
+], ids=["no_yaml", "cap", "yaml"])
+def test_a_deployment_sizes_the_ring_s_sessions(config, sessions):
+    (ring, _, _) = serving_resources(_model(), config)
+    assert ring.config.num_sessions == sessions, "a world per request, unless resources.kv.num_sessions is set"
 
 
 @pytest.mark.parametrize("walk", [PRIME_WALK, ROLLOUT_WALK])
