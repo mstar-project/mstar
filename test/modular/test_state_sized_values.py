@@ -241,7 +241,7 @@ def test_the_store_holds_nothing_at_load_and_keeps_its_budget_from_the_capture_p
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (10_000, 20_000))
     plans = []
 
-    def plan_captures(pools, free, reusable):
+    def plan_captures(pools, free, reusable, floor):
         plans.append(free)
         return SimpleNamespace(floor=0)
 

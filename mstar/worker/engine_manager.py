@@ -26,6 +26,7 @@ from mstar.model.base import Model, deployment_setup, node_moe_parallel_configs,
 from mstar.model.submodule_base import NodeSubmodule
 from mstar.platforms.compile import start_compile_pool
 from mstar.utils.device import DeviceCapability
+from mstar.utils.ipc_format import BootMemory
 from mstar.utils.streams import reset_device_scheduling
 
 logger = logging.getLogger(__name__)
@@ -546,6 +547,10 @@ class EngineManager:
         # a clean scheduling state (see reset_device_scheduling)
         reset_device_scheduling(self.engine._device)
         return self.engine.grown_pools()
+
+    def boot_memory(self) -> BootMemory | None:
+        """What `warmup_all` left on the GPU, None where it didn't measure the largest step."""
+        return self.engine.boot_memory()
 
     def get_engine(self, node_name: str) -> Engine:
         del node_name  # one engine serves every node
