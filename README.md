@@ -135,6 +135,8 @@ MStarClient("http://localhost:8000").tts("Hello there", voice="af_heart").to_wav
 The PyPI package is `mstar-ai` (`mstar-project` and `mstar-serve` install the same thing). The import package and the CLI
 are `mstar`. This README describes `main`, which can be ahead of the release. To run `main`, install from a checkout with
 `uv pip install --torch-backend=auto -e '.[bagel]'` and build the [Rust extension and HTTP frontend](#rust-extension).
+FlashAttention is recommended for BAGEL. It publishes no wheel for `main`'s torch 2.14, so
+[build it from source](https://docs.m-star.org/installation#flash-attention).
 
 Runnable scripts and `curl` examples live in [`examples/`](https://github.com/mstar-project/mstar/tree/main/examples). Power users can launch any
 deployment with an explicit config: `mstar-serve --config configs/<model>.yaml`.
