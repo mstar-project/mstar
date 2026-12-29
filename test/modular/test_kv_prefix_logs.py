@@ -18,13 +18,18 @@ from __future__ import annotations
 
 import logging
 import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 sys.path.insert(0, ".")
 
 import pytest
 import torch
+from mstar_rust import ZmqCommunicator
+from rust_runtime import Inboxes, build_runtime
 
+from mstar.distributed.base import ShardingConfig
 from mstar.engine.engine import Engine
 from mstar.engine.resources.base import KeyedWalks
 from mstar.engine.resources.kv import manager as manager_mod
@@ -40,8 +45,14 @@ from mstar.engine.resources.kv.keys import chain
 from mstar.engine.resources.kv.manager import KVManager
 from mstar.engine.resources.kv.transfer import TransferEngineInfo
 from mstar.engine.resources.step import Segment, StepContext
+from mstar.graph.base import GraphEdge, GraphNode, Loop
+from mstar.graph.runtime.base import ColumnarEdgeSpecs, InlineColumn, PostprocessNeed, PostprocessRequest
+from mstar.graph.runtime.rust import RustGraphRuntime
+from mstar.graph.special_destinations import EMIT_TO_CLIENT
+from mstar.model.base import WorkerGraph
 from mstar.model.submodule_base import ARNodeInputs, NodeSubmodule
 from mstar.testing_utils.model import make_model
+from mstar.utils.containers import ParallelList
 from mstar.utils.logging_config import REQUEST_LOGGER, configure_request_log
 from mstar.worker.rid_table import RidTable
 
@@ -358,7 +369,7 @@ class _DummySubmodule(NodeSubmodule):
         return {}
 
 
-def _loaded_rank(rank: int, world_size: int = 2) -> tuple[Engine, KVManager, RidTable]:
+def _loaded_rank(rank: int, world_size: int = 2, graph_runtime=None) -> tuple[Engine, KVManager, RidTable]:
     rids = RidTable()
     group = SimpleNamespace(
         rank=rank,
@@ -392,7 +403,7 @@ def _loaded_rank(rank: int, world_size: int = 2) -> tuple[Engine, KVManager, Rid
         my_entity_id=f"{REPLICA}-r{rank}", my_session_id="s", transfer_engine=None,
     )
     engine = Engine(
-        graph_runtime=SimpleNamespace(get_rid_string=rids.name, get_rid_handle=rids.handle),
+        graph_runtime=graph_runtime or SimpleNamespace(get_rid_string=rids.name, get_rid_handle=rids.handle),
     )
     engine.load_model(
         {NODE: _DummySubmodule()},
@@ -469,10 +480,9 @@ def test_load_model_wires_wire_rid_logging_on_tp_leader_and_follower(caplog):
     assert (leader_handle, follower_handle) == (1, 0)
 
     tokens = list(range(64))
-    _ingest(leader_kv, leader_handle, tokens)
-    _ingest(follower_kv, follower_handle, tokens)
-
     with _requests(caplog):
+        _ingest(leader_kv, leader_handle, tokens)
+        _ingest(follower_kv, follower_handle, tokens)
         _run(leader_kv, leader_handle, len(tokens))
         _run(follower_kv, follower_handle, len(tokens))
 
@@ -480,3 +490,70 @@ def test_load_model_wires_wire_rid_logging_on_tp_leader_and_follower(caplog):
     assert len(lines) == 2, lines
     assert "KV kv: client-req-42/main matched 0 of its 4 pages" in lines[0], lines[0]
     assert "KV kv: client-req-42/main matched 0 of its 4 pages" in lines[1], lines[1]
+
+
+def _sending_runtime(inboxes: Inboxes) -> RustGraphRuntime:
+    """One node that loops on its own token and streams it to the client."""
+    section = Loop(
+        name="decode_loop",
+        section=GraphNode(
+            name=NODE, input_names=["token"],
+            outputs=[
+                GraphEdge(next_node=NODE, name="token"),
+                GraphEdge(next_node=EMIT_TO_CLIENT, name="token", output_modality="text"),
+            ],
+        ),
+        max_iters=4, outputs=[],
+    )
+    return build_runtime(
+        my_worker_id=REPLICA, inboxes=inboxes,
+        my_worker_graphs=[WorkerGraph(section=section, graph_walks={WALK}, ranks=[0], worker_graph_id=0)],
+        all_wg_ids_to_graph_walks={0: {WALK}}, all_wg_ids_to_dyn_loops={0: {"decode_loop"}},
+        all_wg_ids_to_nodes={0: {NODE}}, node_to_partition={NODE: "default"},
+        sharding_config=ShardingConfig(groups=[], tp_enabled_nodes=set(), shard_dim={}),
+    )
+
+
+def test_a_step_admits_while_the_graph_runtime_sends(tmp_path, caplog):
+    """The GPU thread admits a step while the main thread postprocesses the one before, and the
+    graph runtime raises on any other caller until that postprocess has sent its frames."""
+    inboxes = Inboxes(REPLICA, tmp_path, peers=())
+    runtime = _sending_runtime(inboxes)
+    _, kv, _ = _loaded_rank(rank=0, world_size=1, graph_runtime=runtime)
+    tokens = list(range(64))
+    running, admitted = (
+        runtime.add_request(wire_rid, "default", WALK, [0], ParallelList([0], [[REPLICA]]), {})
+        for wire_rid in ("client-running", "client-admitted")
+    )
+    edges = ColumnarEdgeSpecs.empty()
+    edges.add(running, "token", [], False, next_node=NODE)
+    runtime.ingest_inputs_batch(edges)
+    assert runtime.pop_rids(NODE, WALK, [running]) is not None
+    column = torch.tensor([5])
+
+    # no API server is up to read, so once its queue is full the next send waits for one
+    while inboxes.communicator._inner.try_send("api_server", b""):
+        pass
+    with ThreadPoolExecutor(1) as main_thread, _requests(caplog):
+        _ingest(kv, admitted, tokens)
+        sending = main_thread.submit(runtime.begin_postprocess, PostprocessRequest(
+            partition="default", node_name=NODE, graph_walk=WALK, output_signals=["token"],
+            wg_ids=ParallelList([running], [0]), stops={}, tokens=column, row_rids=[running],
+            inline=InlineColumn(("token",), column),
+        ))
+        try:
+            with pytest.raises(RuntimeError, match="Already mutably borrowed"):
+                while not sending.done():
+                    runtime.get_rid_handle("client-running")
+                    time.sleep(0.001)
+            assert _run(kv, admitted, len(tokens)).ok
+            assert not sending.done(), "the send ended before the step was admitted"
+        finally:
+            api_server = ZmqCommunicator("api_server", str(tmp_path))
+            while not sending.done():
+                api_server.recv_timeout(100)
+        assert sending.result().need is PostprocessNeed.DONE
+
+    lines = _lines(caplog)
+    assert len(lines) == 1, lines
+    assert "KV kv: client-admitted/main matched 0 of its 4 pages" in lines[0], lines[0]

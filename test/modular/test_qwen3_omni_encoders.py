@@ -46,6 +46,7 @@ from mstar.model.components.aut_encoder import AuTEncoder, AuTEncoderConfig  # n
 from mstar.model.components.aut_submodule import AuTEncoderSubmodule  # noqa: E402
 from mstar.model.components.block_loop_encoder import VISION_BLOCK_LOOP  # noqa: E402
 from mstar.model.loader import iterators, load_hf_weights  # noqa: E402
+from mstar.model.multimodal import BytePatchNormalizer, normalize_byte_patches  # noqa: E402
 from mstar.model.qwen3_omni.components.vision import Qwen3OmniVisionTower  # noqa: E402
 from mstar.model.qwen3_omni.config import (  # noqa: E402
     AUDIO_ATTN,
@@ -353,18 +354,83 @@ def test_a_step_encoded_in_passes_matches_hf(vision_pair, monkeypatch):
                 torch.testing.assert_close(got, ref, atol=1e-4, rtol=1e-4)
 
 
+def test_an_image_sent_as_bytes_encodes_as_its_processors_pixels(vision_pair, monkeypatch):
+    """The API server sends an image's patches as bytes, and the encoder normalizes them. A video's come normalized."""
+    _, sub, ragged = vision_pair
+    processor = transformers.Qwen2VLImageProcessor(
+        patch_size=VISION["patch_size"], temporal_patch_size=VISION["temporal_patch_size"], merge_size=2,
+        image_mean=[0.5] * 3, image_std=[0.5] * 3, size={"shortest_edge": 64, "longest_edge": 4096},
+    )
+    image = torch.randint(0, 256, (24, 40, 3), dtype=torch.uint8).numpy()
+    args = {"images": [image], "return_tensors": "pt", "input_data_format": "channels_last"}
+    pixels = processor(**args)["pixel_values"]
+    sent = processor(**args, do_rescale=False, do_normalize=False)
+    normalizer = BytePatchNormalizer.from_processor(processor)
+    assert sent["pixel_values"].dtype == torch.uint8
+    assert torch.equal(normalize_byte_patches(sent["pixel_values"], normalizer), pixels)
+
+    monkeypatch.setattr(sub, "_pixel_normalizer", normalizer)
+    embeds = []
+    for patches in (sent["pixel_values"], pixels):
+        row = sub.prepare_inputs("prefill_vision", _fwd(grid=sent["image_grid_thw"][0].tolist()),
+                                 {"pixel_values": [patches]})
+        step = sub.declare_step("prefill_vision", ["r"], [row])
+        ragged.plan(step)
+        with torch.no_grad(), _opened(sub, step, "r"):
+            packed = sub.preprocess("prefill_vision", None, [row])
+            embeds.append(sub.forward("prefill_vision", _engine_inputs("r"), **packed)["vision_embeds"][0])
+    assert torch.equal(*embeds)
+
+
+def test_an_image_encodes_the_same_beside_a_video(vision_pair, monkeypatch):
+    """Requests share an encoder step. Joined with a video's patches, an image's bytes would become floats that
+    nothing normalizes."""
+    _, sub, ragged = vision_pair
+    columns = 3 * VISION["temporal_patch_size"] * VISION["patch_size"] ** 2
+    monkeypatch.setattr(sub, "_pixel_normalizer", BytePatchNormalizer(
+        torch.full((columns,), 127.5), torch.full((columns,), 127.5),
+    ))
+    rows = [
+        sub.prepare_inputs("prefill_vision", _fwd(grid=grid), {"pixel_values": [patches]})
+        for grid, patches in (
+            ([1, 4, 6], torch.randint(0, 256, (24, columns), dtype=torch.uint8)),
+            ([3, 4, 4], torch.randn(48, columns, dtype=torch.bfloat16)),
+        )
+    ]
+
+    def encode(rids, inputs):
+        step = sub.declare_step("prefill_vision", list(rids), inputs)
+        ragged.plan(step)
+        with torch.no_grad(), _opened(sub, step, rids):
+            packed = sub.preprocess("prefill_vision", None, inputs)
+            return sub.forward_batched("prefill_vision", _engine_inputs(rids), **packed)
+
+    together = encode("ab", rows)
+    for rid, row in zip("ab", rows, strict=True):
+        alone = encode(rid, [row])[rid]
+        for got, want in zip(
+            [*together[rid]["vision_embeds"], *together[rid]["deepstack"]],
+            [*alone["vision_embeds"], *alone["deepstack"]], strict=True,
+        ):
+            torch.testing.assert_close(got, want, atol=1e-4, rtol=1e-4)
+
+
 def test_the_served_encoder_runs_in_passes_of_the_largest_image(vision_pair, monkeypatch):
     _, sub, _ = vision_pair
     model = object.__new__(Qwen3OmniModel)
     model.config, model.local_dir = Qwen3OmniModelConfig(vision=sub.config), ""
     model._processor = SimpleNamespace(
-        image_processor=SimpleNamespace(size={"longest_edge": 4096 * 4096}, patch_size=16),
+        image_processor=SimpleNamespace(
+            size={"longest_edge": 4096 * 4096}, patch_size=16, temporal_patch_size=2, rescale_factor=1 / 255,
+            image_mean=[0.5] * 3, image_std=[0.5] * 3,
+        ),
     )
     monkeypatch.setattr(iterators, "iter_safetensors_shards", lambda *args, prefix, **kwargs: (
         (prefix + name, value) for name, value in sub.model.state_dict().items()
     ))
     served = model._create_vision_encoder_submodule("cpu", model.get_node_precision("vision_encoder"))
     assert served.max_pass_patches == 65536
+    assert served._pixel_normalizer.mean.unique().tolist() == [127.5], "an image's bytes would go in as they are"
     monkeypatch.setenv("MSTAR_MAX_IMAGE_PIXELS", str(256 * 256))
     served = model._create_vision_encoder_submodule("cpu", model.get_node_precision("vision_encoder"))
     assert served.max_pass_patches == served.BLOCK_LOOP_PATCH_BUCKETS[-1], "a pass would leave its graph half empty"

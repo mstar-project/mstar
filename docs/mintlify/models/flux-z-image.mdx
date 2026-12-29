@@ -121,6 +121,7 @@ Compiled output is not bit-exact with eager, since a 4- or 8-step sampler amplif
 
 ## Limits {#limits}
 
+- klein takes up to four reference images. An audio or video file gets a 400.
 - Z-Image refuses reference images and sides over 8192 px.
 - `/v1/images/edits` takes one image and no mask. Send several reference images through the SDK or `/generate`.
 - klein's `lora` is a merge at load, not a per-request adapter, and a DoRA adapter is refused. Neither model serves [per-request LoRA](/models/lora).
