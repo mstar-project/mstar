@@ -275,8 +275,9 @@ class _Processor:
         return turns + "<|im_start|>assistant\n"
 
     @staticmethod
-    def image_processor(images, return_tensors, input_data_format):
+    def image_processor(images, return_tensors, input_data_format, do_rescale, do_normalize):
         assert input_data_format == "channels_last"
+        assert not do_rescale and not do_normalize, "the vision encoder would normalize its patches again"
         height, width, _ = images[0].shape
         return {"pixel_values": torch.zeros(1), "image_grid_thw": torch.tensor([[1, height // 16, width // 16]])}
 
@@ -478,6 +479,12 @@ def test_a_videos_walk_moves_the_counter_as_far_as_the_layout_says(thinker, mode
     assert int(row.tensor_inputs["mrope_pos_advance"]) == video.advance != rows + 2, (
         "the video's walk and the layout move the position by different amounts"
     )
+
+
+def test_a_videos_patches_are_sent_in_the_encoders_dtype(model):
+    out = _prompt(model, ["video", "text"], {"video_inputs": [_VIDEO]}, **_VIDEO_INPUTS)
+    (patches,) = [t for name, sent in out.new_input_tensors.items() if name.startswith("pixel_values") for t in sent]
+    assert patches.dtype == model.get_node_precision("vision_encoder").param_dtype, "a clip takes twice the memory"
 
 
 def test_a_step_writes_its_talker_rows_as_one_span(model):

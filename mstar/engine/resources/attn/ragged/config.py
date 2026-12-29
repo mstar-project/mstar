@@ -5,13 +5,14 @@ a submodule can declare a step without pulling FlashInfer in behind it.
 """
 
 from collections.abc import Collection, Mapping
+from copy import copy
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING, Literal
 
 import torch
 
-from mstar.engine.resources.spec import NodeResourceSpec, parse_yaml_dtype
+from mstar.engine.resources.spec import NodeResourceSpec, parse_yaml_dtype, split_heads
 from mstar.engine.resources.step import ResourceStep
 
 if TYPE_CHECKING:
@@ -124,14 +125,9 @@ class RaggedAttentionConfig:
 
         Idempotent, so a rebuild (or a second manager over one config) is free.
         """
-        from mstar.distributed.utils import divide
-
-        if num_shards >= self._unsharded_kv_heads:
-            # fewer KV heads than ranks — every rank replicates one
-            self.num_kv_heads = 1
-        else:
-            self.num_kv_heads = divide(self._unsharded_kv_heads, num_shards)
-        self.num_qo_heads = divide(self._unsharded_qo_heads, num_shards)
+        self.num_qo_heads, self.num_kv_heads = split_heads(
+            self._unsharded_qo_heads, self._unsharded_kv_heads, num_shards,
+        )
 
     def max_segments_for(self, bs: int) -> int:
         if self.max_segments_per_step is not None:
@@ -154,6 +150,9 @@ class _RaggedSpecBase(NodeResourceSpec):
     # how a split label's tokens reach the heads: derived from the spec's `labels` and the node's
     # shard (`derive`)
     sp_exchange = "none"
+
+    def check_head_shards(self, shards: int) -> None:
+        copy(self.config).shard(shards)
 
     def depends_on(self) -> set[str]:
         return set() if self.shard_key is None else {self.shard_key}

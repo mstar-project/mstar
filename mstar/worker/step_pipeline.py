@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import time as _time
+import traceback
 from collections.abc import Collection, Iterable, Mapping
 from functools import partial
 from types import MappingProxyType
@@ -55,6 +56,17 @@ logger = logging.getLogger(__name__)
 # How often the admit fence reports the step it is waiting for. The fence itself
 # never gives up; see ``StepPipeline._await_admit_settled``.
 _ADMIT_FENCE_WARN_S = 10.0
+
+
+def _failure_text(exc: BaseException, what: str) -> str:
+    """Log the failure, then clear the frames of its traceback.
+
+    The frames hold the tensors of the failed step. The next step needs that
+    memory now, not at the next gc.
+    """
+    err, _ = client_error_text(exc, what, log=logger)
+    traceback.clear_frames(exc.__traceback__)
+    return err
 
 
 def repoll_nodes(consumers: frozenset[str], node_names: frozenset[str], parallel: frozenset[str]) -> frozenset[str]:
@@ -553,7 +565,7 @@ class StepPipeline:
         """Fail a side step's rows alone: the chain's rows in flight have nothing
         to do with it, so this doesn't go through ``_handle_error``."""
         self.executor.clear_in_flight(batch)
-        err, _ = client_error_text(exc, f"Worker {self.worker_id} error in a side step", log=logger)
+        err = _failure_text(exc, f"Worker {self.worker_id} error in a side step")
         self._fail_requests(dict.fromkeys(batch.request_to_worker_graph, err))
 
     def _launch_side(self) -> None:
@@ -742,9 +754,8 @@ class StepPipeline:
         try:
             return pending.future.result()
         except Exception as exc:
-            err, _ = client_error_text(
+            err = _failure_text(
                 exc, f"Worker {self.worker_id} step {pending.node_name}/{pending.graph_walk} failed",
-                log=logger,
             )
             failed = pending.node_batch.failed_requests
             for rid in pending.batch.request_to_worker_graph:
@@ -834,9 +845,7 @@ class StepPipeline:
         """
         # Report the leaf exception to the client and keep the full chain in
         # the log. A forward's own raise doesn't come here (``_step_result``).
-        err, _ = client_error_text(
-            exc, f"Worker {self.worker_id} error in main loop", log=logger,
-        )
+        err = _failure_text(exc, f"Worker {self.worker_id} error in main loop")
 
         # the chain's rows: a side lane's step fails on its own (``_fail_side``)
         failed_rids: set[int] = set(self._rows_by_lane.get(CHAIN_LANE, ()))
@@ -861,6 +870,10 @@ class StepPipeline:
                     "Worker %s discarding failed batch for node %s",
                     self.worker_id, stale.node_name,
                 )
+        # A raise inside Speculator.build leaves the waiting rows off their queues
+        # before it can return a speculation. Fail them as on the fresh path.
+        if batch is None:
+            batch, self.speculator.popped = self.speculator.popped, None
         if batch is not None:
             failed_rids.update(batch.request_to_worker_graph)
             self.executor.clear_in_flight(batch)

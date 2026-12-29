@@ -65,7 +65,7 @@ from mstar.streaming.topology import CLIENT, ClientStream, find_client_streams
 from mstar.utils import knobs
 from mstar.utils.client_errors import client_error_text, scrub_paths
 from mstar.utils.config_yaml import load_config
-from mstar.utils.exitcode import describe_exitcode
+from mstar.utils.exitcode import describe_exitcode, leave_worker_error
 from mstar.utils.gc_freeze import freeze_after_setup
 from mstar.utils.generation_kwargs import check_seed
 from mstar.utils.ipc_format import (
@@ -378,9 +378,14 @@ def _worker_process_target(
         raise  # the graceful exit above (SIGTERM, or the watchdog), not a failure
     except BaseException as e:
         logger.exception("Worker %s failed to initialize: %s", worker_id, str(e))
+        leave_worker_error(socket_path_prefix, worker_id, e)
         raise e
     built.append(worker)
-    _run_worker(worker)
+    try:
+        _run_worker(worker)  # warms up and captures before it serves
+    except Exception as e:
+        leave_worker_error(socket_path_prefix, worker_id, e)
+        raise
 
 
 @dataclass
