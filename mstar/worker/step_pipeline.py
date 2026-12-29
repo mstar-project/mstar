@@ -239,8 +239,9 @@ class StepPipeline:
                 self._finish_side(block=True)
                 return
             self._rebuilds.flush_idle()
+            copied = self.executor.copy_to_host()
             # the next pass's `flush_idle` waits for the copies just started, so it needn't wait the tick too
-            self.communicator.wait_for_work(0 if self._rebuilds.copies_queued else 10)
+            self.communicator.wait_for_work(0 if copied or self._rebuilds.copies_queued else 10)
             return
 
         if self.enable_nvtx:
