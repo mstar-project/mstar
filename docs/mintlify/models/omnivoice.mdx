@@ -98,6 +98,7 @@ Deployment knobs:
 ## Limits {#limits}
 
 - No built-in speakers.
+- A request takes one reference clip. A second clip, an image or a video gets a 400.
 - A request whose estimated speech is over 30 s gets a 400. Split the text or pass a shorter `duration`.
 - `num_step` may be at most 64.
 - `temperature` and `top_p` are not mapped: OmniVoice ranks the whole canvas by confidence instead of sampling one token per position.

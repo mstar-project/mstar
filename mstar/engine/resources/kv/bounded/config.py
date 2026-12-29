@@ -115,6 +115,10 @@ class BoundedKVConfig:
 class BoundedKVSpec(NodeResourceSpec):
     config: BoundedKVConfig
 
+    def check_head_shards(self, shards: int) -> None:
+        if shards > 1:
+            raise ValueError("bounded KV does not shard heads across ranks yet")
+
     @property
     def resource_class(self) -> "type[Resource]":
         from mstar.engine.resources.kv.bounded.manager import BoundedKVManager

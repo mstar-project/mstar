@@ -144,7 +144,7 @@ class VoxCPM2Model(Model):
     REF_ENCODER_INPUTS = ("audio_inputs",)
 
     def __init__(self, model_path_hf: str, cache_dir: str | None = None, **kwargs: Any) -> None:
-        from transformers import LlamaTokenizerFast
+        from transformers import PreTrainedTokenizerFast
 
         self.model_path_hf = model_path_hf
         self.cache_dir = cache_dir
@@ -179,7 +179,9 @@ class VoxCPM2Model(Model):
         self.max_text_tokens = limit
         # The reference tokenizer: the checkpoint's Llama tokenizer, with
         # multi-character CJK tokens split into characters (``mask_multichar_chinese_tokens``).
-        self.tokenizer = LlamaTokenizerFast.from_pretrained(self.local_dir)
+        # transformers 5 rebuilds LlamaTokenizerFast without tokenizer.json's normalizer, which drops
+        # a leading space's token; this class reads the file as it is.
+        self.tokenizer = PreTrainedTokenizerFast.from_pretrained(self.local_dir)
         self._multichar_cjk = {tok for tok in self.tokenizer.get_vocab() if _CJK.match(tok)}
         self._submodule_cache: dict[str, NodeSubmodule | None] = {}
 
