@@ -321,6 +321,24 @@ class SpeculationBuilder:
             ctx.scheduler.label_for(spec_node, request_walks) if request_walks
             else (spec_target.graph_walk, {})
         )
+        if not request_walks and label != spec_target.graph_walk:
+            # Like the TP follower, ask for the surviving walk's loop using
+            # a row of N mid-prefill. Rebuilds have no node in the runtime.
+            batch_N = pending.batch
+            target = None
+            for rid in request_ids:
+                if (
+                    rid in batch_N.request_to_worker_graph
+                    and rid in batch_N.incomplete_node_rids
+                    and rid not in rebuild_rids
+                ):
+                    target = ctx.graph_runtime.get_spec_target(pending.node_name, spec_node, label, rid)
+                    break
+            spec_target = target or SpeculationOutput(
+                node_name=spec_node,
+                graph_walk=label,
+                output_signals=tuple(self._walk_output_signals(spec_node, label, spec_target)),
+            )
         spec_batch = ScheduledBatch(
             node_name=spec_node,
             graph_walk=label,
@@ -335,9 +353,8 @@ class SpeculationBuilder:
                 walk: self._walk_output_signals(spec_node, walk, spec_target)
                 for walk in set(request_walks.values())
             },
-            # Reported by whichever step chose the target -- speculate_node on
-            # the leader, get_spec_target on a follower -- so the hot path does
-            # not cross back into the runtime once per forward pass.
+            # Carry the signals from target selection so the hot path avoids
+            # a runtime call per forward pass unless the walk collapsed above.
             output_signals=spec_target.output_signals,
             tp_seq=tp_seq,
         )
