@@ -187,9 +187,9 @@ class Glm5NextModel(GlmPrompt, ByteLevelTextOutput, Model):
             self.config.dsa_long_context = True
             self.config.max_seq_len = int(kwargs.get("max_seq_len", self.config.max_seq_len))
         self.config.check_long_context()
-        # Requests that may hold KDA state at once (the decode batch cap). The
-        # pool holds one more slot, its sink; a serve YAML sets the pool's
-        # size, sink included, under ``resources: kda_state: {max_slots: N}``.
+        # Requests that may hold KDA state at once where the serve YAML sets no
+        # ``max_concurrent_requests``. The pool holds one more slot, its sink; the YAML can
+        # set its size, sink included, under ``resources: kda_state: {max_slots: N}``.
         self.kda_max_requests = int(kwargs.get("kda_max_requests", 32))
         # the KDA conv tail's dtype, which must match the projections' (bf16 at serve; CPU
         # tests pass fp32)
