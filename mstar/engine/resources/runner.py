@@ -692,7 +692,7 @@ class StepRunner:
         the later full `admit` covers the rest; these resources see their own
         state as already reserved and no-op
 
-        Unwound on refusal exactly as ``admit`` is, and on a raise: exec admits the step again.
+        Unwound on refusal exactly as ``admit`` is.
         """
         if step.ctx.repeats != 1:
             self._settle_repeats(step)
@@ -704,10 +704,6 @@ class StepRunner:
             t0 = phase_start()
             try:
                 outcome = self._resources[key].admit(step.get(key), step.ctx)
-            except Exception:
-                # _preplan_spec retries inline. No stage records this sweep yet for clear_preplan.
-                self._unwind(step, [*admitted, key])
-                raise
             finally:
                 if t0 is not None:
                     phase_end(f"res.pre_admit.{key}", t0)

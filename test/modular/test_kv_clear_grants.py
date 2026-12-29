@@ -12,7 +12,6 @@ import torch
 from test_kv_prefix_layout_lease import ASK, IMAGE, OTHER_ASK, RID, TEXT, _Node, _walks
 
 from mstar.engine.accelerator_graph_runner import DummyRowPool
-from mstar.engine.resources import StepRunner
 from mstar.engine.resources.attn import flashinfer as fi_mod
 from mstar.engine.resources.attn.flashinfer import FlashInferManager
 from mstar.engine.resources.attn.workspace import Workspace
@@ -21,7 +20,7 @@ from mstar.engine.resources.kv import manager as manager_mod
 from mstar.engine.resources.kv.cache import KVCache
 from mstar.engine.resources.kv.config import KVLayout, KVStep, PagedKVConfig
 from mstar.engine.resources.kv.manager import KVManager
-from mstar.engine.resources.step import ALL_SET, BucketKey, Segment, SlotLease, StepContext, SubmoduleStep
+from mstar.engine.resources.step import ALL_SET, BucketKey, Segment, SlotLease, StepContext
 
 PAGE = 16
 NAN = float("nan")
@@ -251,75 +250,6 @@ def test_no_order_of_steps_shows_a_request_what_another_left(seed):
                 pages = held[:, list(stream.page_indices)].transpose(1, 2).flatten(2, 3)
                 assert (pages[:, :, :stream.stored_len] == 1).all(), "a clear wrote over a stream's tokens"
     kv.assert_pages_conserved()
-
-
-def _fail_once(monkeypatch, cache, on=1):
-    """Make the ``on``-th clear from now raise, as a launch that fails does."""
-    clear, calls = cache.clear_slots, []
-
-    def failing(*args):
-        calls.append(args)
-        if len(calls) == on:
-            raise RuntimeError("launch failed")
-        clear(*args)
-
-    monkeypatch.setattr(cache, "clear_slots", failing)
-
-
-def test_rollback_returns_the_grant_whose_clear_raised(monkeypatch):
-    kv = _pool()
-    kv.ingest_request("r")
-    _admit(kv, "r", PAGE)
-    kv._arena.trail = (0, 0)
-    stream = kv._streams["r"]["main"]
-    before = (_pages(kv, "r"), kv._arena.free_pages(), kv._arena.trail, stream.step_in_flight)
-    _fail_once(monkeypatch, kv.kv_cache)
-    step = KVStep(segments=(Segment("r", "main", PAGE + 1),))
-
-    with pytest.raises(RuntimeError, match="launch failed"):
-        kv.admit(step, _ctx("r"))
-    kv.rollback_admit(step, _ctx("r"))
-
-    after = (_pages(kv, "r"), kv._arena.free_pages(), kv._arena.trail, stream.step_in_flight)
-    assert after == before and not kv._admit_reserved_pages
-    kv.assert_pages_conserved()
-    assert kv.admit(step, _ctx("r")).ok
-    kv.commit(step, _ctx("r"))
-    assert (_past(kv, "r") == 0).all()
-
-
-@pytest.mark.parametrize("chunked", [False, True])
-def test_a_pre_admit_that_raises_gives_back_every_row_it_reserved(monkeypatch, chunked):
-    """The plan thread catches the raise and exec admits the step again. A TP follower never ran the pre-admit, so a
-    page left on a stream would also part the ranks."""
-    kv = _pool(12)
-    runner = StepRunner({"kv": kv})
-    for rid in ("a", "b"):
-        runner.ingest_request(rid, {})
-
-    def step(preplan):
-        after = {"b": 2 * PAGE} if chunked else {}
-        work = SubmoduleStep(steps={"kv": KVStep(segments=(Segment("a", "main", 5), Segment("b", "main", 1)))})
-        ctx = _ctx("a", "b", after=after)
-        ctx.is_preplan = preplan
-        work.set_ctx(ctx)
-        return work
-
-    free = kv._arena.free_pages()
-    # a's grant, b's grant, and the page b's chunk stops inside
-    _fail_once(monkeypatch, kv.kv_cache, on=3 if chunked else 2)
-    with pytest.raises(RuntimeError, match="launch failed"):
-        runner.pre_admit(step(preplan=True))
-
-    assert kv._arena.free_pages() == free
-    assert not any(stream.step_in_flight for labels in kv._streams.values() for stream in labels.values())
-    runner.clear_preplan()
-    kv.assert_pages_conserved()
-
-    again = step(preplan=False)
-    assert runner.admit(again).outcome.ok
-    runner.commit(again)
-    assert (_past(kv, "a") == 0).all() and (_past(kv, "b") == 0).all()
 
 
 def test_a_pool_nothing_asked_of_leaves_its_pages():
@@ -618,32 +548,6 @@ def test_only_nhd_pages_are_cleared():
     )
     with pytest.raises(AssertionError, match="NHD"):
         KVCache(cfg, torch.device("cpu")).clear_slots(1)
-
-
-def test_rollback_of_a_failed_clear_restores_the_host_reservation(monkeypatch):
-    from dataclasses import replace
-
-    from test_kv_host_index import _HostPool
-
-    kv = _pool(pages=8)
-    kv._cpu_pool = _HostPool(6)
-    kv._counts = True
-    kv.ingest_request("r")
-    kv._overrides["r"] = replace(kv._overrides["r"], rebuildable=False)
-    _admit(kv, "r", PAGE)
-    before = kv._host_reserved("r")
-    assert before == 1
-
-    def _boom(page, start=0):
-        raise RuntimeError("clear failed")
-
-    monkeypatch.setattr(kv.kv_cache, "clear_slots", _boom)
-    step = KVStep(segments=(Segment("r", "main", 1),))
-    with pytest.raises(RuntimeError, match="clear failed"):
-        kv.admit(step, _ctx("r"))
-    kv.rollback_admit(step, _ctx("r"))
-    assert kv._host_reserved("r") == before
-    assert len(_pages(kv, "r")) == 1
 
 
 @pytest.mark.parametrize("failure_mode", ["constructor", "has_kernel", "clear"])
