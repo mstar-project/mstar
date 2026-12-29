@@ -567,6 +567,10 @@ class CapturePlan(NamedTuple):
     outside: dict[str, int]
     # bytes the largest eager step on the device takes
     floor: int
+    # bytes free beside the floor and every planned graph
+    room: int = 0
+    # the graph pools with at least one sized step. ``floor`` covers no step of the others
+    sized: frozenset[str] = frozenset()
 
 
 def plan_captures(
@@ -639,7 +643,7 @@ def plan_captures(
         candidate for candidate in candidates
         if (plain := _plain_twin(candidate[2])) is not None and plain in plan.buckets[candidate[0]]
     ])
-    return plan
+    return plan._replace(room=max(room, 0), sized=frozenset(pool for pool, costs in pools.items() if costs))
 
 
 class DummyRowPool:

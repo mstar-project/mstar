@@ -79,15 +79,18 @@ class Workspace:
     It starts with room for any eager plan (`for_device`), and a captured one can need more. What
     that takes depends only on its bucket, so boot plans every bucket and the workspace grows to
     the largest. ``tensor`` keeps its identity, so every wrapper on it moves too. Once `seal`ed it
-    can't grow, since a captured graph records its address.
+    can't grow, since a captured graph records its address. The page lists of the captured plans
+    are kept and sealed with it (`page_list`).
     """
 
-    __slots__ = ("tensor", "name", "sealed")
+    __slots__ = ("tensor", "name", "sealed", "_page_lists")
 
     def __init__(self, tensor: torch.Tensor, name: str):
         self.tensor = tensor
         self.name = name
         self.sealed = False
+        # key -> its page list, and the rows and the capacity of each bucket on it
+        self._page_lists: dict[tuple, tuple[torch.Tensor, list[tuple[int, Callable[[], int]]]]] = {}
 
     @classmethod
     def for_device(cls, device: torch.device, name: str, group: int = 1) -> Workspace:
@@ -96,7 +99,10 @@ class Workspace:
         return cls(torch.empty(eager_bytes(device, group), dtype=torch.uint8, device=device), name)
 
     def seal(self) -> None:
-        """Fix the buffer at its address, for the graphs about to be captured over it."""
+        """Fix the buffer and the page lists at their addresses, for the graphs about to be captured over them."""
+        for pages, buckets in self._page_lists.values():
+            # the pool may have grown since these buckets were sized
+            self._fit(pages, buckets)
         self.sealed = True
         logger.info("FlashInfer workspace of %s: %d MiB", self.name, self.tensor.numel() // _MIB)
 
@@ -150,3 +156,27 @@ class Workspace:
             f"FlashInfer workspace {self.name} needs {asked} bytes ({_mib(asked) // _MIB} MiB) "
             f"and holds {self.tensor.numel()} bytes; {why}"
         )
+
+    def page_list(self, key: tuple, rows: int, capacity: Callable[[], int]) -> torch.Tensor:
+        """The buffer a captured plan of ``rows`` rows puts its page ids in: ``capacity()`` of them, and a sink page a
+        row. Every plan at ``key`` shares it, so buckets may share a key only if one step uses it at a time and none of
+        them skips a plan."""
+        assert not self.sealed, f"a captured graph reads {key}'s page list, so it can't move"
+        if key not in self._page_lists:
+            self._page_lists[key] = torch.empty(0, dtype=torch.int32, device=self.tensor.device), []
+        pages, buckets = self._page_lists[key]
+        buckets.append((rows, capacity))
+        self._fit(pages, buckets)
+        return pages
+
+    @staticmethod
+    def _fit(pages: torch.Tensor, buckets: list[tuple[int, Callable[[], int]]]) -> None:
+        size = max(capacity() + rows for rows, capacity in buckets)
+        if size > pages.numel():
+            pages.data = pages.new_zeros(size)
+
+    @property
+    def page_list_rows(self) -> int:
+        """How many ids longer the lists get for each page the pool gains, one a row. An upper bound where the pool
+        keeps a window."""
+        return sum(max(rows for rows, _ in buckets) for _, buckets in self._page_lists.values())

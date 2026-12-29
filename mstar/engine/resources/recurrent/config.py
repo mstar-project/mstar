@@ -412,6 +412,9 @@ class RecurrentStateSpec(NodeResourceSpec):
             return []
         other = specs.get(key)
         if isinstance(other, KVSpec) and isinstance(other.config, PagedKVConfig):
+            if other.config.grows_at_boot:
+                return [f"max_slots_of names {key!r}, which sizes itself at boot (max_num_pages: auto); give this pool "
+                        f"a max_slots, or {key!r} a page count"]
             # a request holds at least one of its pages
             state.size_for(other.config.max_num_pages)
         elif isinstance(other, RecurrentStateSpec):
