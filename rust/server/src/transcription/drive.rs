@@ -161,7 +161,7 @@ impl Planner {
         if let Some(seconds) = wav_seconds.filter(|&seconds| shape.plans_whole(seconds)) {
             planner.duration = Some(seconds);
             planner.bridge = None;
-            LOCAL_UPLOADS.lock().expect("local uploads lock").insert(planner.audio_path.clone());
+            track_local_upload(&planner.audio_path);
             return Ok(planner);
         }
         let op = json!({
@@ -240,10 +240,7 @@ impl Drop for Planner {
             Some(bridge) => bridge.close_windows(&self.id, &self.audio_path),
             None => {
                 let path = std::mem::take(&mut self.audio_path);
-                let remove = move || {
-                    let _ = std::fs::remove_file(&path);
-                    LOCAL_UPLOADS.lock().expect("local uploads lock").remove(&path);
-                };
+                let remove = move || remove_local_upload(&path);
                 // an unlink can stall on a slow volume: off the async workers, as the save is
                 match tokio::runtime::Handle::try_current() {
                     Ok(runtime) => drop(runtime.spawn_blocking(remove)),
@@ -257,13 +254,21 @@ impl Drop for Planner {
 /// The planner's cap on an upload's length (`MAX_DURATION_SECONDS`).
 const MAX_DURATION_SECONDS: f64 = 30.0 * 60.0;
 
-/// Uploads planned here and not yet deleted. An exit that skips their `Drop`
-/// (the drain deadline), or a shutdown that drops it after the runtime's
-/// blocking pool has stopped, deletes them with `remove_local_uploads`.
+/// Local transcription uploads and files awaiting deferred cleanup. Shutdown
+/// can skip a planner's Drop or stop the runtime before a timer fires.
 static LOCAL_UPLOADS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
     std::sync::LazyLock::new(Default::default);
 
-/// Delete the uploads planned here that are still held (`LOCAL_UPLOADS`).
+pub(crate) fn track_local_upload(path: &str) {
+    LOCAL_UPLOADS.lock().expect("local uploads lock").insert(path.to_owned());
+}
+
+pub(crate) fn remove_local_upload(path: &str) {
+    let _ = std::fs::remove_file(path);
+    LOCAL_UPLOADS.lock().expect("local uploads lock").remove(path);
+}
+
+/// Delete any uploads still held at shutdown.
 pub fn remove_local_uploads() {
     for path in LOCAL_UPLOADS.lock().expect("local uploads lock").drain() {
         let _ = std::fs::remove_file(path);
@@ -853,6 +858,7 @@ mod tests {
 
     #[test]
     fn local_uploads_left_at_exit_are_deleted() {
+        let _guard = crate::tests::UPLOAD_TEST_LOCK.blocking_lock();
         let path = std::env::temp_dir().join(format!("local-upload-{}.wav", std::process::id()));
         std::fs::write(&path, b"RIFF").unwrap();
         let path = path.to_string_lossy().into_owned();
@@ -860,6 +866,30 @@ mod tests {
         remove_local_uploads();
         assert!(!std::path::Path::new(&path).exists());
         assert!(!LOCAL_UPLOADS.lock().unwrap().contains(&path));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn deferred_uploads_are_deleted_and_untracked_on_expiry_or_shutdown() {
+        let _guard = crate::tests::UPLOAD_TEST_LOCK.lock().await;
+        let dir = std::env::temp_dir();
+        for shutdown in [false, true] {
+            let file = dir.join(format!("upload-{}.png", uuid::Uuid::new_v4()));
+            std::fs::write(&file, b"x").unwrap();
+            let path = file.to_string_lossy().into_owned();
+            let mut args = crate::SubmitArgs::default();
+            args.file_paths.insert("image".into(), vec![path.clone()]);
+            crate::schedule_upload_cleanup(&dir, &args);
+            assert!(file.exists());
+            assert!(LOCAL_UPLOADS.lock().unwrap().contains(&path));
+            if shutdown {
+                remove_local_uploads();
+            } else {
+                tokio::time::sleep(Duration::from_secs(61)).await;
+                tokio::task::yield_now().await;
+            }
+            assert!(!file.exists());
+            assert!(!LOCAL_UPLOADS.lock().unwrap().contains(&path));
+        }
     }
 
     #[test]

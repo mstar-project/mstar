@@ -372,6 +372,33 @@ def _raises(*a, **k):
     raise RuntimeError("boom")
 
 
+@pytest.mark.parametrize("path", ["gave-way", "yield-away", "merge"])
+def test_a_leader_fails_the_waiting_rows_if_building_their_step_raises(monkeypatch, path):
+    from test_loop_turns import _TARGET
+
+    w, sched, state, rec = _tp_loop(monkeypatch)
+    del w.speculator.build, w.pipeline._handle_error  # exercise the real build and error handler
+    sched.engine_manager.get_engine(LOOP_NODE).get_max_batch_size = lambda *_: 2
+    waiting = (2,) if path == "merge" else (2, 3)
+    for rid in waiting:
+        state.per_request_info[rid] = None
+        sched.lifecycle.add(rid, str(rid))
+        sched.runtime.ready.add(rid)
+    w.speculator._graph_runtime.speculate_node = lambda *_: [] if path == "yield-away" else [_TARGET]
+    if path == "merge":
+        w.speculator._spec_preparer = types.SimpleNamespace(prepare=lambda *_: types.SimpleNamespace(ready_rids=[0]))
+        w.speculator.streams = types.SimpleNamespace(input_tensors=_raises)
+    else:
+        monkeypatch.setattr(speculation_mod, "build_executing_batch", _raises)
+
+    with pytest.raises(_StopLoopError):
+        w.run()
+
+    assert rec.ran == [[0, 1]]
+    assert set(rec.failed) == {0, 1, *waiting}
+    assert 0 in rec.markers
+
+
 def _raises_once(after=0):
     """Raises on call ``after + 1`` only."""
     calls = []

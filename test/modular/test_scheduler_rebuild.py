@@ -26,6 +26,7 @@ from test_scheduler_room import _Runtime as _RoomRuntime
 from test_scheduler_room import _State as _RoomState
 
 from mstar.engine.chunking import ChunkRange
+from mstar.engine.resources import Residency
 from mstar.engine.resources.step import FULL_ADMIT_OK, FULL_ADMIT_REBUILD
 from mstar.model.submodule_base import InputSeqLenInfo
 from mstar.testing_utils.worker import make_scheduler
@@ -33,6 +34,7 @@ from mstar.worker.chunk_loops import ChunkLoops
 from mstar.worker.host_pool import HostPool
 from mstar.worker.micro_scheduler import MidPrefillRow
 from mstar.worker.rebuild import PlannedRow, RebuildCursor, Rebuilds
+from mstar.worker.scheduled_batch import ScheduledBatch
 
 (PREFILL,), DECODE, MIXED = POLICY.walks, "decode", "mixed"
 R = "r"
@@ -44,6 +46,13 @@ class _Runtime(_RoomRuntime):
 
     def pop_rids(self, node_name, graph_walk, request_ids, check_ready=False):
         return super().pop_rids(node_name, graph_walk, request_ids, check_ready)._replace(output_signals=SIGNALS)
+
+    def pop_walk_rids(self, node_name, rows):
+        popped = super().pop_rids(node_name, None, rows.rids)
+        return popped._replace(
+            rid_walk_idx=[rows.walks.index(self.walks[rid]) for rid in popped.wg_ids.keys],
+            walk_output_signals=[SIGNALS] * len(rows.walks),
+        )
 
     def get_output_signals(self, node_name, graph_walk):
         return list(SIGNALS)
@@ -57,13 +66,20 @@ class _State(_RoomState):
 
 
 class _Engine(_RoomEngine):
-    """Readiness that answers ``dropped`` with a rebuild, a token budget, and ``cached`` tokens of every rebuild
-    in the prefix cache."""
+    """Readiness that answers ``dropped`` with a rebuild, a token budget, ``cached`` tokens of every rebuild in the
+    prefix cache, and at most ``prompts`` prompt rows in a step beside decode rows."""
 
-    def __init__(self, max_bs=8, budget=None, chunkable=True, cached=0, dropped=()):
+    def __init__(self, max_bs=8, budget=None, chunkable=True, cached=0, dropped=(), prompts=None):
         super().__init__(max_bs)
         self.budget, self.chunkable, self.cached, self.dropped = budget, chunkable, cached, set(dropped)
+        self.prompts = prompts
         self.readied, self.prepared = [], []
+
+    def get_max_rows_in_combined(self, node_name, graph_walk):
+        return self.prompts if graph_walk == PREFILL else None
+
+    def residency(self, node_name, rid):
+        return Residency.DROPPED if rid in self.dropped else Residency.RESIDENT
 
     def get_max_batch_tokens(self, node_name, graph_walk):
         return self.budget
@@ -347,3 +363,126 @@ def test_a_chain_takes_a_rebuild_and_leaves_the_requests_parked_decode_row_queue
 
     assert _rids(batch) == ["d0", "d1"] and batch.rebuild_rids == {"d0"}
     assert "d0" in runtime.ready, "the parked decode row would be popped into its own rebuild's step"
+
+
+def _mixing_chain(prompts, dropped=(R,), room=1):
+    """A decode chain over ``c0`` whose mixed steps have ``room`` for prompt rows, with ``prompts`` waiting in arrival
+    order, all mid-prefill, those in ``dropped`` out of the KV. ``step`` builds the chain's next step."""
+    sched, runtime, _, engine = _scheduler(
+        {"c0": DECODE, **dict.fromkeys(prompts, PREFILL)}, combined=True, runtime_type=_Prefilling,
+        chunk_loops=ChunkLoops({(NODE, PREFILL)}), budget=64, dropped=dropped, prompts=room,
+    )
+    queues = runtime.get_ready_nodes
+    runtime.get_ready_nodes = lambda exclude, target=None, exclude_target=None: queues(exclude)  # all one mixed key
+    runtime.ready.discard("c0")  # in flight
+    for rid in ("c0", *prompts):
+        sched.lifecycle.add(rid, rid)
+    for rid in dropped:
+        sched.rebuilds._kept[NODE][rid] = _kept(range(10))
+    sched.note_ran(ScheduledBatch(NODE, DECODE, request_to_worker_graph={"c0": "wg0"}))  # it holds the step
+
+    def step():
+        chain = sched.pick_chain_step((NODE, DECODE), ["c0"])
+        return sched.take_chain_step(chain, pre_existing_batch_size=1)
+    return sched, runtime, engine, step
+
+
+def _parked(sched):
+    return [rid for batch in sched.backlog.values() for rid in batch.request_to_worker_graph]
+
+
+def _land(sched, engine, batch):
+    """``batch``'s rebuild rows have run, as `StepExecutor` lands them."""
+    for rid in batch.rebuild_rids:
+        sched.rebuilds.land_chunk(rid, NODE, batch.chunk_ranges.get(rid))
+        if not sched.rebuilds.rebuilding(rid, NODE):
+            engine.dropped.discard(rid)
+
+
+def test_a_dropped_prompt_a_mixed_step_has_no_room_for_is_not_parked_beside_its_rebuild():
+    """A Qwen3.5-9B server with a full KV pool failed all of its 120 running requests at once. A mixed step takes four
+    prompt rows, and the chain parked the ones past them without asking if they were ready. For a dropped prompt, the
+    next readiness check started a rebuild, and the step after held the request twice, from the log and the backlog."""
+    sched, runtime, engine, step = _mixing_chain(["p0", R])
+
+    assert _rids(step()) == ["p0"]
+    assert step() is None and sched.rebuilds.rebuilding(R, NODE), "nothing started the rebuild"
+    rebuild = step()  # raised "a rid is in both halves of a merge"
+
+    assert _rids(rebuild) == [R] and rebuild.rebuild_rids == {R}
+    assert R in runtime.ready and not _parked(sched), "the prompt's row left its queue before its rebuild landed"
+    _land(sched, engine, rebuild)
+
+    prompt = step()
+    assert _rids(prompt) == [R] and not prompt.rebuild_rids, "the prompt never went on from where it stood"
+    assert R not in runtime.ready and not _parked(sched), "the prompt would run its next chunk twice"
+
+
+def test_a_step_built_after_the_chain_ends_takes_a_left_out_prompts_rebuild_once():
+    sched, runtime, engine, step = _mixing_chain(["p0", R])
+    step()  # leaves R out
+
+    batch = sched.next_batch() or sched.next_batch()  # raised "a rid is in both halves of a merge"
+
+    assert _rids(batch) == [R] and batch.rebuild_rids == {R}
+    assert R in runtime.ready and not _parked(sched), "the prompt's row left its queue before its rebuild landed"
+
+
+def test_a_prompt_whose_rebuild_chunk_is_in_flight_is_not_parked():
+    """The log doesn't offer a rebuild whose chunk is in flight, so the scan sees the request's queued row."""
+    sched, runtime, engine, step = _mixing_chain(["p0", R])
+    rows = tuple(PlannedRow(PREFILL, 4, 4, _record(range(4))) for _ in range(2))
+    sched.rebuilds._cursors[(NODE, R)] = RebuildCursor(rows, array("i"))
+    sched.in_flight_rids.add(R)
+
+    assert _rids(step()) == ["p0"]
+    sched.rebuilds.land_chunk(R, NODE, None)  # its first row, of two
+    sched.in_flight_rids.clear()
+    batch = step()  # raised "a rid is in both halves of a merge"
+
+    assert _rids(batch) == [R] and batch.rebuild_rids == {R}
+    assert R in runtime.ready and not _parked(sched), "the prompt's row left its queue before its rebuild landed"
+
+
+def test_a_chains_step_takes_its_own_parked_fresh_and_rebuild_rows_once_each():
+    sched, runtime, engine, step = _mixing_chain(["p0", "p1", R, "p2"], room=2)
+    assert _rids(step()) == ["p0", "p1"] and _parked(sched) == ["p2"], "a prompt with its KV still waits in line"
+    assert not sched._readiness(NODE)(R) and sched.rebuilds.rebuilding(R, NODE)
+    runtime.walks["d0"] = DECODE
+    runtime.ready.add("d0")
+    sched.request_state.per_request_info["d0"] = object()
+    sched.lifecycle.add("d0", "d0")
+
+    batch = step()
+
+    assert sorted(_rids(batch)) == ["d0", "p2", R] and batch.rebuild_rids == {R}
+    assert not _parked(sched) and runtime.ready == {R}, "a row was lost, or left where it would run again"
+
+
+def test_a_rebuilt_prompt_is_parked_like_any_other():
+    sched, runtime, engine, step = _mixing_chain([R, "p0"])
+    assert _rids(step()) == ["p0"], "a dropped prompt held up the ones behind it"
+    _land(sched, engine, step())
+    runtime.walks["p1"] = PREFILL
+    runtime.ready.add("p1")
+    sched.chunk_started[("p1", NODE)] = -1  # an older prompt
+
+    assert _rids(step()) == ["p1"] and _parked(sched) == [R]
+    assert _rids(step()) == [R] and not _parked(sched), "its prompt never went on"
+
+
+@pytest.mark.parametrize("steps", [1, 2, 3], ids=["left out of a step", "its rebuild waiting", "its rebuild run"])
+def test_a_dropped_prompt_cancelled_midway_leaves_nothing_behind(steps):
+    sched, runtime, engine, step = _mixing_chain(["p0", R])
+    for _ in range(steps):
+        batch = step()
+    if steps == 3:
+        _land(sched, engine, batch)
+
+    sched.rebuilds.remove_request(R)
+    sched.clear_rid(R)
+    sched.admission.clear(R)
+    runtime.ready.discard(R)
+
+    assert not _parked(sched) and not sched.rebuilds.cursors() and not sched.pending_rows()[NODE]
+    assert (R, NODE) not in sched.chunk_started and step() is None, "a cancelled request would run"
