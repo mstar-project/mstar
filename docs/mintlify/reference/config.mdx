@@ -20,7 +20,7 @@ Copy the model’s [shipped YAML](/models#matrix) before changing settings. The 
 | `node_names` | required | Nodes this entry places. The names come from the model's graph walks, the paths a request takes through its nodes ([How a request runs](/architecture)). |
 | `ranks` | required | Worker ranks that run them. Rank `n` runs on device `n` unless `rank_devices` maps it. |
 | `graph_walks` | every walk | Only these walks of the nodes run on these ranks. |
-| `tp_size` | `1` | Tensor-parallel degree. The model must declare the node TP-enabled. |
+| `tp_size` | `1` | Tensor-parallel degree. The model must declare the node TP-enabled. Query heads must divide evenly across TP ranks. KV heads must split evenly or, if fewer than the ranks, replicate equally. |
 | `sp_size` | `1` | Number of sequence-parallel ranks per instance. The [`SeqShard` exchange setting](#resource-keys) selects `auto`, `ulysses`, `all_gather`, `ring` or `none`. |
 | `cfg_size` | `1` | Ranks the node's guidance branches are split over. It must divide the branch count. |
 | `ep_config` | experts TP-sharded | How MoE experts split over the group (table below). |

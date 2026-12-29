@@ -656,9 +656,11 @@ def _chatterbox(name, model_kwargs, tmp_path, monkeypatch):
 
 
 def _command_a_plus(name, model_kwargs, tmp_path, monkeypatch):
-    # The tiny test config stands in for the pinned checkpoint metadata; the graph doesn't depend on its sizes.
+    # Keep the fixture's head dimension while allowing the shipped eight-way TP split.
     fixture = ROOT / "mstar/model/command_a_plus/tests/fixtures/tiny_config.json"
-    (tmp_path / "config.json").write_text(fixture.read_text())
+    config = json.loads(fixture.read_text())
+    config["text_config"].update(num_attention_heads=8, hidden_size=64)
+    (tmp_path / "config.json").write_text(json.dumps(config))
     return _constructed(name, model_kwargs, checkpoint_dir=str(tmp_path), max_seq_len=64)
 
 
@@ -969,7 +971,7 @@ def _voxcpm2(name, model_kwargs, tmp_path, monkeypatch):
     from mstar.model.voxcpm2.config import VoxCPM2Config
     monkeypatch.setattr(voxcpm2_model, "_resolve_metadata", lambda repo_id, cache_dir: str(tmp_path))
     monkeypatch.setattr(VoxCPM2Config, "from_pretrained", classmethod(lambda cls, path: cls()))
-    monkeypatch.setattr(transformers.LlamaTokenizerFast, "from_pretrained",
+    monkeypatch.setattr(transformers.PreTrainedTokenizerFast, "from_pretrained",
                         classmethod(lambda cls, path: types.SimpleNamespace(get_vocab=dict)))
     return _constructed(name, model_kwargs)
 
