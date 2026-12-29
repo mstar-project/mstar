@@ -789,6 +789,14 @@ class Speculator:
         )
         laps.lap("fresh_schedule")
 
+        # The budget can drop every mid-prefill row. A step without a row of N
+        # needs its own output signals and cannot be followed as a TP speculation.
+        if not continuing and (
+            fresh_batch is None
+            or fresh_batch.request_to_worker_graph.keys().isdisjoint(batch_N.request_to_worker_graph)
+        ):
+            return None if fresh_batch is None else self._yield_away_speculation(fresh_batch, gave_way=True)
+
         if fresh_batch is not None:
             # The merge below relabels these node objects with the spec
             # target's name/walk, so a batch for any other node must not be
