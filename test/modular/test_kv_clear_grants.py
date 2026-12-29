@@ -9,18 +9,22 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from test_kv_host_index import _HostPool
 from test_kv_prefix_layout_lease import ASK, IMAGE, OTHER_ASK, RID, TEXT, _Node, _walks
 
 from mstar.engine.accelerator_graph_runner import DummyRowPool
+from mstar.engine.resources import StepAllowance
 from mstar.engine.resources.attn import flashinfer as fi_mod
 from mstar.engine.resources.attn.flashinfer import FlashInferManager
 from mstar.engine.resources.attn.workspace import Workspace
 from mstar.engine.resources.attn.wrappers import FlashInferMixedWrapper, FmhaDecodeWrapper, fmha_decode_applies
 from mstar.engine.resources.kv import manager as manager_mod
 from mstar.engine.resources.kv.cache import KVCache
-from mstar.engine.resources.kv.config import KVLayout, KVStep, PagedKVConfig
+from mstar.engine.resources.kv.config import KVLayout, KVReqConfig, KVStep, PagedKVConfig, PrefixSpan, StreamLayout
+from mstar.engine.resources.kv.keys import chain
 from mstar.engine.resources.kv.manager import KVManager
 from mstar.engine.resources.step import ALL_SET, BucketKey, Segment, SlotLease, StepContext
+from mstar.model.submodule_base import ARNodeInputs
 
 PAGE = 16
 NAN = float("nan")
@@ -297,6 +301,128 @@ def test_the_page_a_cached_image_end_is_copied_onto_is_zeroed_past_it(monkeypatc
     node.kv.assert_pages_conserved()
 
 
+class _CpuCopies(_HostPool):
+    """The host pool with its copies made on the CPU, where it can't pin memory."""
+
+    def __init__(self, pages: int, pool: torch.Tensor):
+        super().__init__(pages)
+        self.cpu_kv_cache = torch.full((pool.shape[0], pages, *pool.shape[2:]), NAN, dtype=pool.dtype)
+
+    def copy_out(self, gpu_kv_cache, copies):
+        self.cpu_kv_cache[:, copies.cpu] = gpu_kv_cache[:, copies.gpu]
+
+    write = copy_out
+
+    def copy_in(self, gpu_kv_cache, copies):
+        super().copy_in(gpu_kv_cache, copies)
+        gpu_kv_cache[:, copies.gpu] = self.cpu_kv_cache[:, copies.cpu]
+
+
+def _hosted_pool(device: str, prefix_cache: bool = False, **config) -> KVManager:
+    """`_pool` with 16 host pages: the real ones and their copy engine on a GPU."""
+    cuda = device == "cuda"
+    kv = _pool(16, device=device, cpu_offload_pages=16 if cuda else 0, **config)
+    kv._host_allowance = StepAllowance()
+    if cuda:
+        kv._cpu_pool.cpu_kv_cache.fill_(NAN)
+    else:
+        kv._cpu_pool = _CpuCopies(16, kv.kv_cache.tensor)
+    if prefix_cache:
+        kv.enable_prefix_cache(b"root")
+    return kv
+
+
+def _to_the_host_and_back(kv: KVManager, rid: str) -> None:
+    """Every page the pool can hand out for the reload holds another request's NaN."""
+    before = _pages(kv, rid)
+    assert kv.offload(rid) == len(before)
+    if kv.kv_cache.tensor.is_cuda:
+        torch.cuda.synchronize()
+    kv.kv_cache.tensor[:, kv._arena.free_pages()] = NAN
+    assert kv.reload(rid) and len(_pages(kv, rid)) == len(before)
+
+
+_DEVICES = pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=_needs_gpu)])
+
+
+@_DEVICES
+def test_a_reload_brings_a_partial_page_back_with_the_tail_it_left_with(device):
+    kv = _hosted_pool(device)
+    kv.ingest_request("r")
+    _admit(kv, "r", PAGE + 3)
+    first, last = _pages(kv, "r")
+    kv.kv_cache.tensor[:, first] = 1
+    kv.kv_cache.tensor[:, last, :, :3] = 1
+
+    for _ in range(2):  # the second trip leaves from pages a copy filled
+        _to_the_host_and_back(kv, "r")
+        first, last = _pages(kv, "r")
+        held = kv.kv_cache.tensor
+        assert (held[:, first] == 1).all() and (held[:, last, :, :3] == 1).all()
+        assert (held[:, last, :, 3:] == 0).all()
+
+    for _ in range(PAGE):  # and the reply it goes on with, into a page the reload didn't fill
+        _admit(kv, "r", 1)
+        assert (_past(kv, "r") == 0).all()
+    kv.assert_pages_conserved()
+
+
+@_DEVICES
+def test_a_prompt_moved_between_its_chunks_still_clears_the_pages_it_stops_inside(device):
+    """The pages it reserved and hasn't reached go to the host and back with another request's NaN in them."""
+    kv = _hosted_pool(device)
+    kv.ingest_request("r")
+    _admit(kv, "r", 1, after=3 * PAGE)
+    assert len(_pages(kv, "r")) == 4 and kv.kv_cache.tensor[:, _pages(kv, "r")[1:3]].isnan().all()
+
+    for span, after in ((PAGE + 1, 2 * PAGE - 1), (1, 2 * PAGE - 2), (PAGE, PAGE - 2), (PAGE - 2, 0)):
+        _to_the_host_and_back(kv, "r")
+        _admit(kv, "r", span, after=after)
+        assert (_past(kv, "r") == 0).all(), f"{span} tokens, {after} to come"
+    kv.assert_pages_conserved()
+
+
+@_DEVICES
+def test_a_cached_prefix_fetched_from_the_host_overwrites_its_pages_whole(device):
+    kv = _hosted_pool(device, prefix_cache=True)
+    prompt = list(range(2 * PAGE + 3))
+
+    def ask(rid):
+        kv.ingest_request(rid, KVReqConfig(
+            prefix_keys={"main": chain([prompt[:PAGE], prompt[PAGE:2 * PAGE], prompt[2 * PAGE:]])},
+            prefix_tail={"main": prompt[2 * PAGE:]},
+            kv_layout={"main": StreamLayout(spans=(PrefixSpan(len(prompt), len(prompt), "w"),), keyed_spans=1)},
+        ))
+
+    ask("a")
+    _admit(kv, "a", len(prompt))
+    kv.kv_cache.tensor[:, _pages(kv, "a")[:2]] = 1
+    # a's move files its two full pages on the host, and then the device forgets them
+    assert kv.offload("a")
+    if device == "cuda":
+        torch.cuda.synchronize()
+    kv._evict(kv._index.num_pages())
+    kv.remove_request("a")
+    kv.kv_cache.tensor[:, kv._arena.free_pages()] = NAN
+
+    ask("b")
+    assert not kv.admit_retrieve("b", "LLM", "w", None).ready, "nothing was fetched"
+    if device == "cuda":
+        torch.cuda.synchronize()
+    else:
+        kv._cpu_pool.land()
+    assert kv.admit_retrieve("b", "LLM", "w", None).ready
+    inputs = ARNodeInputs(input_seq_len=len(prompt))
+    prefix = kv.resolve_cached_prefix("b", "LLM", "w", inputs)
+    kv.apply_cached_prefix("b", "LLM", "w", inputs, prefix)
+    assert prefix.tokens == 2 * PAGE
+    _admit(kv, "b", 3)
+
+    held = kv.kv_cache.tensor[:, _pages(kv, "b")]
+    assert (held[:, :2] == 1).all() and (_past(kv, "b") == 0).all()
+    kv.assert_pages_conserved()
+
+
 def test_a_window_pool_zeroes_the_layers_that_keep_every_token():
     cfg = PagedKVConfig(
         num_layers=3, num_kv_heads=1, head_dim=8, max_seq_len=4096, max_num_pages=6, page_size=PAGE,
@@ -484,6 +610,32 @@ def test_fmha_on_recycled_pages_answers_as_on_fresh_ones(heads, kv_heads, dim):
     fresh = _decode_recycled(False, 0.0, heads, kv_heads, dim, lengths)
     assert fresh.isfinite().all()
     assert torch.equal(_decode_recycled(True, NAN, heads, kv_heads, dim, lengths), fresh)
+
+
+@_needs_gpu
+@_SHAPES
+def test_fmha_answers_the_same_after_a_move_to_the_host_and_back(heads, kv_heads, dim):
+    if not fmha_decode_applies(_CUDA):
+        pytest.skip("needs Blackwell")
+    torch.manual_seed(0)
+    kv = _hosted_pool("cuda", num_layers=1, num_kv_heads=kv_heads, head_dim=dim, page_size=128)
+    kv.ingest_request("r")
+    _admit(kv, "r", 133)
+    _write(kv, "r", 0, 133)
+    wrapper = _fmha(heads, kv_heads, dim, 1, _scratch())
+    assert wrapper.has_kernel(dim, heads)
+    q = torch.randn(1, heads, dim, dtype=torch.bfloat16, device=_CUDA)
+
+    def answer():
+        wrapper.plan(
+            torch.tensor([0, 2], dtype=torch.int32), torch.tensor(_pages(kv, "r"), dtype=torch.int32),
+            torch.tensor([5], dtype=torch.int32), kv_lens=torch.tensor([133], dtype=torch.int32),
+        )
+        return wrapper.run(q, kv.kv_cache.layer_view(0)).clone()
+
+    stayed = answer()
+    _to_the_host_and_back(kv, "r")
+    assert stayed.isfinite().all() and torch.equal(answer(), stayed)
 
 
 def _mixed_step(clears, stale, rejected, heads, kv_heads, dim) -> torch.Tensor:
