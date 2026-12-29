@@ -11,7 +11,6 @@ from mstar.model.loader.base import StackedParamRule, load_weights_into
 from mstar.model.loader.iterators import iter_safetensors_shards
 from mstar.model.multimodal import PromptPart, chat_turns
 from mstar.model.multimodal_decoder import MIXED_SPLIT, MultimodalDecoderModel
-from mstar.model.rebuild import RebuildPolicy
 from mstar.model.ripple.config import ATTN_FULL, ATTN_SLIDING, KV_CACHE, SAMPLER, RippleConfig
 from mstar.model.submodule_base import ChunkingPolicy, NodeSubmodule
 from mstar.utils.fast_tokenize import encode_ids
@@ -47,10 +46,6 @@ class RippleModel(MultimodalDecoderModel):
     def request_kwargs(self) -> frozenset[str]:
         # chat_template.jinja reads no enable_thinking: the reasoning stays on, so a request asking it off is ignored
         return super().request_kwargs() - {"enable_thinking"}
-
-    def rebuild_policies(self) -> dict[str, RebuildPolicy]:
-        # not yet dropped: no drop and rebuild has run through its sliding-window KV pool
-        return {}
 
     def get_node_precision(self, node_name: str) -> NodePrecision:
         """bf16 under bf16 autocast, as the model has served."""

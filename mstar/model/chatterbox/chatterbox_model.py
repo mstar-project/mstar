@@ -676,6 +676,7 @@ class ChatterboxModel(Model):
             wav = self.load_audio(str(self._preset_voice_path(str(voice))), "cpu").data
         if wav is not None:
             wav = self._prepare_reference(wav)
+            out["audio_inputs"] = []
             out[REF_AUDIO] = [wav]
             out[VOICE_KEY] = [voice_key_for(wav)]
         layout = self._t3_layout(*self._t3_prompt(wav), text_ids.numel())
