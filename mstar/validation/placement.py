@@ -636,7 +636,7 @@ def _sequence_parallel(
     worker_graphs: Sequence[WorkerGraph], specs: Sequence[NodeResourceSpec] | None,
     moe_parallel: "Mapping[str, MoeParallelConfig]",
 ) -> Iterator[str]:
-    """What a node group's SP ranks can't run (`sequence_parallel_refusals`, which the engine
+    """How the group's TP ranks split heads, what its SP ranks can't run (`sequence_parallel_refusals`, which the engine
     checks again at load), whether each KV pool placed over a group's ranks can stripe over
     them, and that no resource spans nodes that split heads different ways (the engine refuses
     it at load too). Without ``specs`` (the model's resources failed to resolve, which is
@@ -646,10 +646,17 @@ def _sequence_parallel(
     groups: dict[int, tuple[int, int, set[str]]] = {}
     for wg in worker_graphs:
         groups.setdefault(wg._group_id, (wg.tp_size, wg.sp_size, set()))[2].update(wg.section.get_nodes())
-    placed_pools = [spec for spec in specs if spec.storage == "by_position"]
     for i, (tp, sp, nodes) in sorted(groups.items()):
-        for spec in placed_pools:
-            if spec.nodes & nodes:
+        for spec in specs:
+            if not spec.nodes & nodes:
+                continue
+            # Every head split must work over TP. Where SP splits heads too, split_step_refusals
+            # below already requires both query and KV heads to divide over TP x SP without replication.
+            try:
+                spec.check_head_shards(tp)
+            except ValueError as e:
+                yield f"node_groups[{i}]: Resource {spec.resource_key}: {e}"
+            if spec.storage == "by_position":
                 try:
                     spec.config.paged_for(spec.resource_key, tp, sp)
                 except ValueError as e:
