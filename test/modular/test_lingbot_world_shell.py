@@ -235,8 +235,8 @@ def test_one_chunk_needs_thirteen_poses(model, monkeypatch):
 
 @pytest.mark.parametrize("num_frames,num_poses", [(13, 13), (93, 269), (361, 269)])
 def test_the_rollout_loop_is_capped_at_the_chunks_process_prompt_lays_out(model, monkeypatch, num_frames, num_poses):
-    pytest.importorskip("ftfy")  # cleans the prompt
     """The cap alone ends the rollout: one iteration per chunk of the poses the DiT reads."""
+    pytest.importorskip("ftfy")  # cleans the prompt
     monkeypatch.setattr(model, "_ensure_tokenizer", lambda: None)
     monkeypatch.setattr(model, "tokenizer", lambda text, **kwargs: type("Ids", (), {"input_ids": [0, 1]})())
     poses = np.tile(np.eye(4), (num_poses, 1, 1))
@@ -327,9 +327,9 @@ def test_the_parity_gate_fails_on_any_differing_point():
 
 
 def test_poses_may_drop_the_constant_bottom_row(model, monkeypatch):
-    pytest.importorskip("ftfy")  # cleans the prompt
     """``[F, 3, 4]`` poses fit 4,077 frames in the 1 MiB ``model_kwargs`` form
     part; they must give the same request as the ``[F, 4, 4]`` ones."""
+    pytest.importorskip("ftfy")  # cleans the prompt
     class Tok:
         def __call__(self, text, **kwargs):
             return type("Ids", (), {"input_ids": [0, 1]})()

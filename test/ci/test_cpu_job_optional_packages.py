@@ -40,6 +40,12 @@ class CpuJobOptionalPackageTests(unittest.TestCase):
         self.assertEqual(self.commands[index], 'uv pip install "audioseal>=0.2,<0.3"')
         self.assertLess(index, self.pip_check)
 
+    def test_the_packages_that_only_skip_a_test_are_installed(self):
+        # Without one of these its tests skip and the job stays green, so nothing else would say it is gone.
+        for package in ("aiohttp", "ftfy", "soundfile"):
+            with self.subTest(package):
+                self.assertLess(self.only_install_of(package), self.pip_check)
+
 
 if __name__ == "__main__":
     unittest.main()
