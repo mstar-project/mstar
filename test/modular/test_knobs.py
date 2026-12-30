@@ -46,6 +46,14 @@ def test_the_in_graph_sampler_scatter_is_on_by_default(monkeypatch):
     assert knobs.sampler_ingraph_scatter() is True
 
 
+@pytest.mark.parametrize("value", [0, -1, True, "512"])
+def test_a_decode_step_holds_a_positive_number_of_requests(value):
+    knobs.configure({"decode_step_requests": 512})
+    assert knobs.decode_step_requests() == 512
+    with pytest.raises(ValueError, match="positive integer"):
+        knobs.check({"decode_step_requests": value})
+
+
 def test_step_thread_core_from_the_config_and_the_environment(monkeypatch):
     assert knobs.step_thread_core() == "auto"
     # yaml reads a bare off as False

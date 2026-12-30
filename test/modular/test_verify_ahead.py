@@ -46,6 +46,7 @@ def _engine(reads=True, resident=True, hosted=(), capped=True, ahead=True, dropp
         resident=planner,
         accelerator_graph_runner=SimpleNamespace(
             max_batch_size_for=lambda walk: 8 if capped else None,
+            select_batched_bucket=lambda walk, bs: None if (walk, bs) in dropped else BucketKey(walk, bs, bs * 8),
             dropped_buckets=[BucketKey(graph_walk=walk, bs=bs, num_tokens=bs * 8) for walk, bs in dropped],
         ),
     )
@@ -63,10 +64,11 @@ def test_a_verify_walk_scheduled_ahead_on_resident_host_free_captures_settles_tw
     engine, run = _engine()
     Engine._plan_verify_ahead(engine)
     assert run.lag == 2
-    # another walk's failed capture leaves the verify walk's batches on theirs
-    engine, run = _engine(dropped=[("prefill_text", 8)])
-    Engine._plan_verify_ahead(engine)
-    assert run.lag == 2
+    # another walk's failed capture, or one of a size past the cap, leaves the verify walk's batches on theirs
+    for dropped in ("prefill_text", 8), (WALK, 16):
+        engine, run = _engine(dropped=[dropped])
+        Engine._plan_verify_ahead(engine)
+        assert run.lag == 2
 
 
 def test_a_verify_walk_planned_once_the_last_step_is_cut_keeps_lag_one():
@@ -86,7 +88,7 @@ REFUSALS = [
     # every rank refuses with it, rather than set the lag and wait in a collective for the rank that raised
     (dict(peer=False), "another rank of its lockstep instance can't"),
     # the scheduler admits up to the sizes configured, and a batch of 5 to 8 rows would find no capture
-    (dict(dropped=[(WALK, 8)]), r"its captures \[.*bs=8.*\] failed, so a batch of their size runs eager"),
+    (dict(dropped=[(WALK, 8)]), r"its captures \[.*bs=8.*\] failed, so a batch of 8 runs eager"),
     # tp_async_sched off: the leader plans no step early, and each correction would wait a commit for nothing
     (dict(serial=True), r"tp_async_sched is off for it.*turn tp_async_sched on, or use synchronous verify"),
 ]

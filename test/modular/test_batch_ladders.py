@@ -9,7 +9,7 @@ from mstar.communication.tensors import LocalTransferEngine
 from mstar.distributed.communication import WorkerParallelGroups
 from mstar.engine import engine as engine_mod
 from mstar.engine.accelerator_graph_config import BatchedAcceleratorGraphConfig
-from mstar.engine.accelerator_graph_runner import AcceleratorGraphRunner
+from mstar.engine.accelerator_graph_runner import AcceleratorGraphBucket, AcceleratorGraphRunner
 from mstar.engine.engine import Engine
 from mstar.engine.resources.kv.bounded import BoundedKVConfig, SinkWindow
 from mstar.engine.resources.kv.bounded.manager import BoundedKVManager
@@ -17,12 +17,14 @@ from mstar.engine.resources.kv.config import RingKVConfig, RingKVLayerConfig
 from mstar.engine.resources.kv.ring import RingKVManager
 from mstar.engine.resources.kv.transfer import TransferEngineInfo
 from mstar.engine.resources.recurrent import RecurrentStatePool
+from mstar.engine.resources.step import BucketKey
 from mstar.engine.state import Entry, TensorType, Value
 from mstar.engine.state.adapters import build_specs
 from mstar.graph.base import GraphNode
 from mstar.model.qwen3.submodules import Qwen3LMSubmodule
 from mstar.model.submodule_base import ARNodeInputs, NodeSubmodule
 from mstar.testing_utils.model import make_model
+from mstar.utils import knobs
 from mstar.worker.engine_manager import EngineManager
 
 
@@ -37,11 +39,49 @@ def _captured_sizes(max_requests, drafter=None, step_tokens=lambda walk, rows: N
     return {config.capture_graph_walk: config.capture_batch_sizes for config in runner.capture_configs}, runner
 
 
-@pytest.mark.parametrize(("max_requests", "largest"), [(None, 512), (256, 256), (100, 128), (1, 1)])
-def test_the_ladders_end_at_the_requests_a_node_can_run(max_requests, largest):
+@pytest.mark.parametrize(("max_requests", "decode", "mixed"), [
+    (None, 256, 384), (256, 256, 256), (100, 128, 128), (1, 1, 4),
+])
+def test_the_ladders_end_at_the_requests_a_node_can_run(max_requests, decode, mixed):
     sizes, runner = _captured_sizes(max_requests)
-    assert (sizes["decode"][-1], sizes["mixed"][-1]) == (largest, max(largest, 4))
-    assert runner.max_batch_size_for("decode") == largest, "a full step would be split"
+    assert (sizes["decode"][-1], sizes["mixed"][-1]) == (decode, mixed)
+    assert runner.max_batch_size_for("decode") == decode, "a full step would be split"
+
+
+def test_a_deployment_can_ask_for_decode_steps_of_512_requests():
+    knobs.configure({"decode_step_requests": 512})
+    try:
+        sizes, _ = _captured_sizes(None)
+    finally:
+        knobs.configure(None)
+    assert (sizes["decode"][-1], sizes["mixed"][-1]) == (512, 512)
+
+
+def _capture(runner, walk, sizes):
+    (config,) = [config for config in runner.capture_configs if config.capture_graph_walk == walk]
+    runner._buckets.update({BucketKey(walk, bs, bs): AcceleratorGraphBucket(config, 0) for bs in sizes})
+
+
+@pytest.mark.parametrize(("captured", "cap"), [
+    ([1, 2, 4, 8, 16, 32, 64, 128], 128), ([1, 2, 4, 8, 16, 32, 64], 64), ([1, 2, 4, 8, 16, 32], 256), ([], 256),
+])
+def test_a_decode_step_holds_no_more_requests_than_the_largest_size_captured(captured, cap):
+    """Boot leaves out the sizes it has no memory for. On Qwen3-8B, 256 chats got 7,400 to 8,300 tokens a second in
+    eager steps, 13,300 over graphs of 128 and 9,100 over graphs of 64, but only 5,500 over graphs of 32."""
+    _, runner = _captured_sizes(None)
+    _capture(runner, "decode", captured)
+
+    assert runner.max_batch_size_for("decode") == cap
+
+
+def test_a_mixed_step_can_hold_a_prompt_beside_every_decode_row_whatever_was_captured():
+    """A prompt joins a mixed step only while its decode rows are under the cap, so with a lower one it would wait for
+    chats to finish."""
+    _, runner = _captured_sizes(None)
+    _capture(runner, "decode", [1, 16, 128])
+    _capture(runner, "mixed", [4, 16, 64])
+
+    assert runner.max_batch_size_for("mixed") == 384 > runner.max_batch_size_for("decode") == 128
 
 
 @pytest.mark.parametrize(("ladder", "decode"), [([1, 64, 128, 256], 128), ([256], 256)])
