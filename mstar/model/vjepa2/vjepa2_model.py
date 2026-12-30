@@ -660,6 +660,9 @@ class VJepa2Model(Model):
         step = total / target_frames
         return torch.arange(0, total, step).to(torch.int64)[:target_frames].tolist()
 
+    def max_input_files(self) -> dict[str, int]:
+        return {"image": 0, "audio": 0, "video": 1}
+
     def process_prompt(
         self,
         prompt: str | None,

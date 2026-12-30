@@ -962,6 +962,10 @@ class Cosmos3Model(Model):
     # Model ABC: I/O
     # ------------------------------------------------------------------
 
+    def max_input_files(self) -> dict[str, int]:
+        # The reasoner accepts multiple images and videos in one prompt.
+        return {"audio": 0}
+
     def process_prompt(
         self,
         prompt: str | None,

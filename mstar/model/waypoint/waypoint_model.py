@@ -284,6 +284,9 @@ class WaypointModel(Model):
     # Model ABC: I/O
     # ------------------------------------------------------------------
 
+    def max_input_files(self) -> dict[str, int]:
+        return {"image": 1, "audio": 0, "video": 0}
+
     def process_prompt(
         self,
         prompt: str | None,

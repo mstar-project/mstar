@@ -12,6 +12,7 @@ import torch
 
 from mstar.model.base import TensorAndMetadata
 from mstar.model.media_limits import UNKNOWN_FRAMES, RequestMediaBudget, check_media_limits
+from mstar.model.registry import MODEL_REGISTRY
 from mstar.testing_utils.model import make_model
 
 RATE = 16_000
@@ -98,6 +99,27 @@ def _fake_model(loaded, seconds, max_input_files=None):
 def _status(wt, error):
     wt._fail_request("r1", error, "preprocessing", abort=False, intake=True)
     return wt.out_queue.get_nowait().metadata["status"]
+
+
+@pytest.mark.parametrize("name, expected", [
+    ("bagel", {"audio": 0, "video": 0}),
+    ("command_a_plus", {"audio": 0, "video": 0}),
+    ("cosmos3", {"audio": 0}),
+    ("glm52", {"image": 0, "audio": 0, "video": 0}),
+    ("lingbot_world_1_3b", {"image": 1, "audio": 0, "video": 0}),
+    ("ltx2_5", {"image": 0, "audio": 0, "video": 0}),
+    ("minicpm_o", {"video": 0}),
+    ("nemotron_duplex", {"image": 0, "video": 0}),
+    ("qwen3_omni", {}),
+    ("vjepa2", {"image": 0, "audio": 0, "video": 1}),
+    ("vjepa2_ac", {"image": 0, "audio": 0, "video": 1}),
+    ("wan22", {"image": 1, "audio": 0, "video": 0}),
+    ("waypoint", {"image": 1, "audio": 0, "video": 0}),
+])
+def test_max_input_files(name, expected):
+    module, cls = MODEL_REGISTRY[name]
+    model = object.__new__(getattr(pytest.importorskip(module), cls))
+    assert model.max_input_files() == expected
 
 
 ONE_CLIP_MODELS = [

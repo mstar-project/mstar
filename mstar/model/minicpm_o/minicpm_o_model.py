@@ -484,6 +484,9 @@ class MiniCPMOModel(Model):
             enable_thinking=enable_thinking,
         )
 
+    def max_input_files(self) -> dict[str, int]:
+        return {"video": 0}
+
     def process_prompt(
         self,
         prompt: str | None,
