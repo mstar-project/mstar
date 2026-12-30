@@ -160,6 +160,83 @@ def test_agreement_wrapper_alias_dedup_and_multiaxis_subgroup_propagation():
     assert tp0.calls == [1, 1] and tp1.calls == [1, 1] and world.calls == [1, 1, 1, 1]
 
 
+def test_agreement_retry_inside_except_wrapped_and_swallow_then_raise():
+    # 1. Retry inside an except handler (both raises_together and standalone node_refusal OOM retry):
+    #    must cast a fresh -1 vote on the second attempt instead of skipping due to __context__.
+    for fail_second_on in (0, 1):
+        fake = _FakeTwoRankGroup(members=(0, 1))
+        g = [fake.rank_group(0), fake.rank_group(1)]
+
+        def retry_raises_together(rank: int, second: int = fail_second_on, groups=g):
+            try:
+                with raises_together(groups[rank]):
+                    if rank == 0:
+                        raise RuntimeError("first failure")
+            except (RuntimeError, PeerRaisedError):
+                with raises_together(groups[rank]):
+                    if rank == second:
+                        raise ValueError("retry failure")  # noqa: B904 - intentionally test implicit __context__
+
+        r0, r1 = _run_two_ranks(lambda: retry_raises_together(0), lambda: retry_raises_together(1))
+        if fail_second_on == 0:
+            assert r0[0] == "err" and isinstance(r0[1], ValueError)
+            assert r1[0] == "err" and isinstance(r1[1], PeerRaisedError)
+        else:
+            assert r0[0] == "err" and isinstance(r0[1], PeerRaisedError)
+            assert r1[0] == "err" and isinstance(r1[1], ValueError)
+        assert fake.calls == [2, 2]
+
+    # 2. Standalone node_refusal OOM retry inside except handler casts a fresh vote on the retry too.
+    fake_oom = _FakeTwoRankGroup(members=(0, 1))
+    g_oom = [fake_oom.rank_group(0), fake_oom.rank_group(1)]
+
+    def retry_oom(rank: int):
+        def oom1():
+            if rank == 0:
+                raise torch.OutOfMemoryError("oom1")
+
+        def oom2():
+            if rank == 1:
+                raise torch.OutOfMemoryError("oom2")
+
+        try:
+            node_refusal(g_oom[rank], oom1)
+        except (torch.OutOfMemoryError, PeerRaisedError):
+            node_refusal(g_oom[rank], oom2)
+
+    r0, r1 = _run_two_ranks(lambda: retry_oom(0), lambda: retry_oom(1))
+    assert r0[0] == "err" and isinstance(r0[1], PeerRaisedError)
+    assert r1[0] == "err" and isinstance(r1[1], torch.OutOfMemoryError)
+    assert fake_oom.calls == [2, 2]
+
+    # 3. Wrapping a voted exception (`raise X from exc`) or swallowing then raising inside the SAME raises_together
+    #    must NOT cast a second -1 vote.
+    for mode in ("explicit_wrap", "swallow_then_raise"):
+        fake_w = _FakeTwoRankGroup(members=(0, 1))
+        g_w = [fake_w.rank_group(0), fake_w.rank_group(1)]
+
+        def same_scope(rank: int, m: str = mode, groups=g_w):
+            with raises_together(groups[rank]):
+                try:
+                    node_refusal(
+                        groups[rank],
+                        (lambda: (_ for _ in ()).throw(GpuFaultError("inner"))) if rank == 0 else (lambda: None),
+                    )
+                except (GpuFaultError, PeerRaisedError) as exc:
+                    if m == "explicit_wrap":
+                        raise RuntimeError("wrapped") from exc
+                    if rank == 1:
+                        pass  # swallow PeerRaisedError
+                    else:
+                        raise
+                if m == "swallow_then_raise" and rank == 1:
+                    raise RuntimeError("later unrelated error")
+
+        r0, r1 = _run_two_ranks(lambda: same_scope(0), lambda: same_scope(1))
+        assert r0[0] == "err" and r1[0] == "err"
+        assert fake_w.calls == [1, 1]
+
+
 @pytest.mark.parametrize("exc_type", [GpuFaultError, torch.OutOfMemoryError])
 @pytest.mark.parametrize("wrap", [False, True])
 def test_node_refusal_gpu_fault_and_oom_safe_standalone_and_in_raises_together(exc_type, wrap):

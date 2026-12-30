@@ -240,9 +240,10 @@ def test_gather_clamps_lengths_and_packed_plan_uses_same_stager(launches):
     slot_buf = torch.full((rows * WIDTH,), -1, dtype=torch.int32)
     graph = trtllm_mla.TrtllmGraphPlan(rows, WIDTH, heads, SCALE, pool, stager, slots=slot_buf)
 
-    # gather clamps <= 0 -> 1 and > width -> width, maps -1 slot 0 of empty rows to sink slot 0,
+    # gather clamps <= 0 -> 1 and > width -> width, maps empty rows' slot 0 (even positive stale or -1) to sink slot 0,
     # and masks empty rows' LSE to -inf so merge_mla_banks gives them zero weight.
     raw_slots = torch.full((rows, WIDTH), -1, dtype=torch.int32)
+    raw_slots[0, 0] = 99  # stale positive index on an empty row must also become sink slot 0
     raw_slots[1, :3] = torch.tensor([10, 11, 12], dtype=torch.int32)
     raw_slots[2, :] = torch.arange(WIDTH, dtype=torch.int32)
     graph.gather(torch.tensor([0, 3, WIDTH + 9, -5], dtype=torch.int32), raw_slots)
@@ -253,7 +254,17 @@ def test_gather_clamps_lengths_and_packed_plan_uses_same_stager(launches):
     assert torch.isneginf(lse[0]).all() and torch.isneginf(lse[3]).all()
     assert torch.isfinite(lse[1]).all() and torch.isfinite(lse[2]).all()
 
-    # External slots passed to attend() on a gathered plan also clamp -1 slot 0 without mutating caller's tensor.
+    # An owned-slots gathered plan given an explicit external slots override also sanitizes empty rows' slot 0.
+    override_slots = torch.full((rows, WIDTH), -1, dtype=torch.int32)
+    override_slots[1, :3] = torch.tensor([20, 21, 22], dtype=torch.int32)
+    override_slots[2, :] = torch.arange(1, WIDTH + 1, dtype=torch.int32)
+    launches.clear()
+    _, ov_lse = graph.attend(q_nope, q_pe, latent, slots=override_slots, return_lse=True)
+    assert launches[0]["slots_first"] == [0, 20, 1, 0]
+    assert override_slots[0, 0].item() == -1
+    assert torch.isneginf(ov_lse[0]).all() and torch.isneginf(ov_lse[3]).all()
+
+    # External slots passed to attend() on a gathered plan without owned slots also clamp without mutating caller.
     ext_graph = trtllm_mla.TrtllmGraphPlan(rows, WIDTH, heads, SCALE, pool, stager, slots=None)
     ext_graph.gather(torch.tensor([0, 2, 1, -1], dtype=torch.int32))
     ext_slots = torch.full((rows, WIDTH), -1, dtype=torch.int32)
@@ -320,11 +331,11 @@ def test_preflight_effective_capacity_lse_oom_and_gpu_fault_voting(monkeypatch):
     large_pool = SimpleNamespace(
         num_qo_heads=32, kv_lora_rank=512, qk_rope_head_dim=64, tokens_per_page=32, max_num_pages=2048,
     )
-    # 1. Small pool (128 entries) with lse=True probes BOTH current (128) and post-growth full width (2048)
-    #    in BOTH non-LSE and LSE modes; large pool (65536) bounds probe to width (2048) (already cached).
+    # 1. Small pool (128 entries) with lse=True probes current (128), intermediate power-of-2 growth thresholds
+    #    (256, 512, 1024), and full width (2048) in BOTH non-LSE and LSE modes; large pool hits cache.
     assert trtllm_mla.usable(small_pool, CPU, width=2048, owner="dsa", lse=True) is True
     assert {(cap, has_lse) for _, cap, has_lse, _ in seen} == {
-        (128, False), (128, True), (2048, False), (2048, True),
+        (cap, has_lse) for cap in (128, 256, 512, 1024, 2048) for has_lse in (False, True)
     }
     seen.clear()
     assert trtllm_mla.usable(large_pool, CPU, width=2048, owner="dsa", lse=False) is True

@@ -6,6 +6,7 @@ collectives it makes. One that fell back or raised alone would leave the others 
 from __future__ import annotations
 
 import logging
+import threading
 from collections.abc import Callable, Sequence
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, NoReturn
@@ -16,6 +17,9 @@ if TYPE_CHECKING:
     from mstar.distributed.communication import CommGroup, JointGroups
 
 logger = logging.getLogger(__name__)
+# Per-thread counter of -1 failure votes cast or received per rank-set key, so `raises_together` scopes
+# deduplication to its own entry..exit region rather than an exception's `__context__` chain across retries.
+_FAIL_COUNTS = threading.local()
 
 
 class PeerRaisedError(RuntimeError):
@@ -35,39 +39,39 @@ def _group_key(group: CommGroup | JointGroups) -> object:
     return tuple(members) if members is not None else id(base)
 
 
-def _already_voted(exc: BaseException, group: CommGroup | JointGroups) -> bool:
-    key = _group_key(group)
-    stack: list[BaseException | None] = [exc]
-    seen: set[int] = set()
-    while stack:
-        cur = stack.pop()
-        if cur is None or id(cur) in seen:
-            continue
-        seen.add(id(cur))
-        if key in getattr(cur, "_voted_group_keys", ()):
-            return True
-        stack.append(cur.__cause__)
-        stack.append(cur.__context__)
-    return False
+def _fail_count(key: object) -> int:
+    counts = getattr(_FAIL_COUNTS, "by_key", None)
+    return 0 if counts is None else counts.get(key, 0)
 
 
-def _mark_voted(exc: BaseException, group: CommGroup | JointGroups) -> None:
+def _bump_fail_count(key: object) -> None:
+    counts = getattr(_FAIL_COUNTS, "by_key", None)
+    if counts is None:
+        counts = _FAIL_COUNTS.by_key = {}
+    counts[key] = counts.get(key, 0) + 1
+
+
+def _mark_self_voted(exc: BaseException, key: object) -> None:
     keys = getattr(exc, "_voted_group_keys", None)
     if keys is None:
         keys = set()
         exc._voted_group_keys = keys  # type: ignore[attr-defined]
-    keys.add(_group_key(group))
+    keys.add(key)
 
 
 def vote_fault(group: CommGroup | JointGroups | None, exc: BaseException) -> NoReturn:
     """Broadcast a failure vote (-1) on ``group`` once for ``exc`` and raise ``exc``.
 
-    Marks ``exc`` by ``group``'s rank-set identity so an enclosing ``raises_together`` over the same collective does
-    not cast a second failure vote, while a wider enclosing group (e.g. TP inside TPxCFG) still casts its own vote."""
-    if group is not None and not _already_voted(exc, group):
-        logger.error("broadcasting failure vote on rank group %s", _group_key(group), exc_info=exc)
-        group.agree([-1])
-        _mark_voted(exc, group)
+    Checks only ``exc`` itself (never its ``__context__`` chain) so a retry inside an ``except`` block casts a fresh
+    vote, while bumping the per-thread rank-set failure counter so an enclosing ``raises_together`` over the same
+    collective does not cast a second vote even if the exception is wrapped."""
+    if group is not None:
+        key = _group_key(group)
+        if key not in getattr(exc, "_voted_group_keys", ()):
+            logger.error("broadcasting failure vote on rank group %s", key, exc_info=exc)
+            group.agree([-1])
+            _mark_self_voted(exc, key)
+            _bump_fail_count(key)
     raise exc
 
 
@@ -76,38 +80,36 @@ def agreed(group: CommGroup | JointGroups | None, yes: bool) -> bool:
     `vote_fault`), which casts it in whichever vote its peers reach next, and they raise there too."""
     least = int(yes) if group is None else group.agree([int(yes)])[0]
     if least < 0:
-        err = PeerRaisedError("another rank of the node raised, and its log says why")
         if group is not None:
-            _mark_voted(err, group)
-        raise err
+            _bump_fail_count(_group_key(group))
+        raise PeerRaisedError("another rank of the node raised, and its log says why")
     return bool(least)
 
 
 def agreed_all(group: CommGroup | JointGroups | None, votes: Sequence[bool]) -> list[bool]:
     """Elementwise ``agreed`` over a sequence of booleans, safe inside ``raises_together(group)``.
 
-    Starts with a single-element health vote so any peer that raised earlier (casting ``[-1]``) surfaces as
-    `PeerRaisedError`, then agrees on vector length via ``[n, -n]`` before the ``n``-element collective so unequal
-    lengths (including empty vs non-empty) never mismatch all-reduce sizes."""
+    Converts ``votes`` first, runs a single-element health vote so any peer that raised earlier (casting ``[-1]``)
+    surfaces as `PeerRaisedError`, then agrees on vector length via ``[n, -n]`` before the ``n``-element collective so
+    unequal lengths (including empty vs non-empty) never mismatch all-reduce sizes."""
+    ints = [int(bool(v)) for v in votes]
     agreed(group, True)
-    n = len(votes)
+    n = len(ints)
     if group is None:
-        return [bool(v) for v in votes]
+        return [bool(v) for v in ints]
     min_n, min_neg_n = group.agree([n, -n])
     if min_n < 0:
-        err = PeerRaisedError("another rank of the node raised, and its log says why")
-        _mark_voted(err, group)
-        raise err
+        _bump_fail_count(_group_key(group))
+        raise PeerRaisedError("another rank of the node raised, and its log says why")
     max_n = -min_neg_n
     if min_n != max_n:
         raise ValueError(f"agreed_all vector length mismatch across ranks: min={min_n}, max={max_n}")
     if n == 0:
         return []
-    least = group.agree([int(bool(v)) for v in votes])
+    least = group.agree(ints)
     if min(least) < 0:
-        err = PeerRaisedError("another rank of the node raised, and its log says why")
-        _mark_voted(err, group)
-        raise err
+        _bump_fail_count(_group_key(group))
+        raise PeerRaisedError("another rank of the node raised, and its log says why")
     return [bool(v) for v in least]
 
 
@@ -117,12 +119,15 @@ def raises_together(group: CommGroup | JointGroups | None):
     next vote of the body (`agreed`) or in the one it ends on. So none goes on to a collective that rank won't reach,
     and all have entered as many votes. Not to be nested over the same group: a rank that raises casts one vote per
     distinct rank set."""
+    key = None if group is None else _group_key(group)
+    start = 0 if key is None else _fail_count(key)
     try:
         yield
     except Exception as exc:
-        if group is not None and not _already_voted(exc, group):
+        if group is not None and key is not None and _fail_count(key) == start:
+            logger.error("broadcasting failure vote on rank group %s", key, exc_info=exc)
             group.agree([-1])
-            _mark_voted(exc, group)
+            _bump_fail_count(key)
         raise
     agreed(group, True)
 

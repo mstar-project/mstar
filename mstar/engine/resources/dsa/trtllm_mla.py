@@ -116,8 +116,9 @@ def _load_error(device: torch.device, heads: int, width: int, dtype: torch.dtype
         latent = torch.zeros(probe_pages, PAGE, RANK + ROPE, dtype=dtype, device=device)
         for rows in _PROBE_ROWS:
             query = torch.zeros(rows, heads, RANK + ROPE, dtype=dtype, device=device)
-            slots, lens = (torch.full(shape, value, dtype=torch.int32, device=device)
-                           for shape, value in (((rows, width), 0), ((rows,), 1)))
+            slots = torch.full((rows, width), -1, dtype=torch.int32, device=device)
+            slots[:, 0] = 0
+            lens = torch.ones((rows,), dtype=torch.int32, device=device)
             out = torch.empty(rows, heads, RANK, dtype=torch.bfloat16, device=device)
             lse_buf = torch.empty(rows, heads, dtype=torch.float32, device=device) if lse else None
             _launch(query, latent, slots, lens, workspace, counters, 1.0, out, lse=lse_buf)
@@ -148,11 +149,22 @@ def _probe_capacities(pool: PagedKVConfig, width: int, dtype: torch.dtype) -> tu
     """Bounded probe cache sizes (in 32-entry pages) to preflight.
 
     Covers the pool's current effective capacity ``min(pool_entries, width)`` and, when the pool starts smaller than
-    ``width`` (for example before ``KVManager.grow`` expands an ``auto`` pool), also covers the full ``width``
-    regime so post-growth launches cannot hit an unloaded kernel."""
+    ``width`` (for example before ``KVManager.grow`` expands an ``auto`` pool), also covers every power-of-two
+    effective-capacity threshold up to ``width`` so post-growth launches cannot hit an unloaded kernel."""
     now = _probe_pages(pool, width, dtype)
     full = -(-max(MIN_ENTRIES[dtype], width) // PAGE)
-    return (now,) if now == full else (now, full)
+    if now >= full:
+        return (now,)
+    pages = [now]
+    cap = 1 << (now * PAGE).bit_length()
+    while cap < full * PAGE:
+        p = -(-cap // PAGE)
+        if p > pages[-1]:
+            pages.append(p)
+        cap <<= 1
+    if full > pages[-1]:
+        pages.append(full)
+    return tuple(pages)
 
 
 def _preflight_load(device: torch.device, heads: int, width: int, dtype: torch.dtype,
@@ -300,11 +312,11 @@ class TrtllmPlan:
             )
         out = query.new_empty(rows, heads, RANK)
         lse = query.new_empty(rows, heads, dtype=torch.float32) if return_lse else None
-        if self._has_gathered and self._empty_rows is not None and self._slots is None:
-            # External slots for a gathered plan may hold -1 on zero-length rows whose length was clamped to 1;
-            # point column 0 at sink slot 0 without mutating the caller's buffer (capture-safe, no host sync).
+        if self._has_gathered and self._empty_rows is not None and slots is not self._slots:
+            # External slots for a gathered plan may hold -1 or stale indices on zero-length rows whose length was
+            # clamped to 1; point column 0 at sink slot 0 without mutating the caller's buffer (capture-safe).
             slots = slots.clone()
-            slots[:, 0].copy_(torch.where(self._empty_rows, slots[:, 0].clamp_min(0), slots[:, 0]))
+            slots[:, 0].copy_(torch.where(self._empty_rows, 0, slots[:, 0]))
         if latent.dtype == FP8_DTYPE:
             query = to_e4m3(query)
         step = self._lse_rows if return_lse else MAX_ROWS
@@ -392,7 +404,8 @@ class TrtllmGraphPlan(TrtllmPlan):
         self._lens.copy_(lens.clamp(1, self.width))
         if slots is not None:
             self._slots.copy_(slots)
-            self._slots[:, 0].copy_(torch.where(empty, self._slots[:, 0].clamp_min(0), self._slots[:, 0]))
+        if self._slots is not None:
+            self._slots[:, 0].copy_(torch.where(empty, 0, self._slots[:, 0]))
 
 
 class TrtllmEagerPlans:
