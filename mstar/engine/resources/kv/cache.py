@@ -574,6 +574,22 @@ class KVCache:
             WORDS=size, BLOCK=triton.next_power_of_2(size), num_warps=4,
         )
 
+    def poison(self, pages: list[int]) -> None:
+        """Fill whole pages with bytes that read as NaN in every format, for `MSTAR_KV_POISON_FREE_PAGES`. Waits for the
+        GPU, since the pages' next writer can be on another stream."""
+        rows = torch.tensor(pages, device=self.device)
+        for layer in self.config.groups[0].layers:
+            self.layer_view(layer).flatten(1).view(torch.uint8)[rows] = 0xFF
+        if self.tensor.is_cuda:
+            torch.cuda.current_stream(self.device).synchronize()
+
+    def holds_poison(self, page: int, start: int) -> bool:
+        """Whether a token from ``start`` on in one of the first group's NHD pages is still as `poison` left it."""
+        return any(
+            (self.layer_view(layer)[page, :, start:].flatten(2).view(torch.uint8) == 0xFF).all(-1).any()
+            for layer in self.config.groups[0].layers
+        )
+
     def chunk_view(
         self, layer_idx: int, page_idx: int,
         token_start: int, token_end: int,
