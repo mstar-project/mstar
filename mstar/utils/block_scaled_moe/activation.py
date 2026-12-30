@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Adapted from vLLM 01aeb8a vllm/models/inkling2/nvidia/ops/activation.py
-"""Softcapped SwiGLU of the Inkling2 experts, fused with the down-projection
+"""Softcapped SwiGLU of the experts, fused with the down-projection
 input quantization."""
 
 import torch
