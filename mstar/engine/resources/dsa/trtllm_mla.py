@@ -184,12 +184,13 @@ def usable(pool: PagedKVConfig, device: torch.device, width: int, owner: str, gr
            dtype: torch.dtype = torch.bfloat16, lse: bool = False) -> bool:
     """Whether ``owner``'s plans of ``width`` slots a row over ``pool``'s cache, in ``dtype``, run here and on every
     other rank of ``group``, with every kernel they may take loaded (non-LSE launches always, plus LSE launches when
-    ``lse`` is true). Covers both the pool's current effective capacity and the full-``width`` post-growth regime; if
-    ``KVManager.grow`` later lands at a distinct intermediate capacity below ``width``, re-call ``usable`` after
-    growth. The ranks all call this at the same point, before one builds what only one of the two kernels needs. Safe
-    both standalone and inside ``raises_together(group)``: GPU faults and OOMs cast a failure vote on ``group`` before
-    raising so peers never hang. Where the GPUs should run them and one can't, or the pool is too small for them, it
-    says so, and FlashInfer's kernel serves on all. That one reads no fp8 cache, so there this raises instead."""
+    ``lse`` is true). Preflights ``min(pool_entries, width)`` and power-of-two capacity thresholds up to ``width``;
+    when ``pool`` grows later via ``KVManager.grow`` to a final capacity below ``width``, callers must re-call
+    ``usable`` at the final grown capacity before capture. The ranks all call this at the same point, before one builds
+    what only one of the two kernels needs. Safe both standalone and inside ``raises_together(group)``: GPU faults and
+    OOMs cast a failure vote on ``group`` before raising so peers never hang. Where the GPUs should run them and one
+    can't, or the pool is too small for them, it says so, and FlashInfer's kernel serves on all. That one reads no fp8
+    cache, so there this raises instead."""
     heads = pool.num_qo_heads
     why = node_refusal(
         group, lambda: refusal(device, heads, pool.kv_lora_rank, pool.qk_rope_head_dim, pool.tokens_per_page))
@@ -395,9 +396,10 @@ class TrtllmGraphPlan(TrtllmPlan):
 
     def gather(self, lens: torch.Tensor, slots: torch.Tensor | None = None) -> None:
         """What ``plan`` sets, from tensors on the device: each row's length, clamped to ``[1, width]`` so a
-        zero-length row never produces NaN, and a window's slots. For any row with ``lens <= 0``, points slot 0 at
-        sink slot 0 (never ``-1``) and records it so ``attend(..., return_lse=True)`` masks its LSE to ``-inf``.
-        A resident step's graph records it, so its replays need no plan."""
+        zero-length row never produces NaN, and a window's slots. For any row with ``lens <= 0``, overwrites owned
+        slot 0 with sink slot 0 (callers reusing the owned buffer on a later non-empty step must refill ``slots``)
+        and records it so ``attend(..., return_lse=True)`` masks its LSE to ``-inf``. A resident step's graph records
+        it, so its replays need no plan."""
         empty = lens <= 0
         self._has_gathered = True
         self._empty_rows.copy_(empty)

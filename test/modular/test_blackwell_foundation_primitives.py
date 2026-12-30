@@ -186,18 +186,20 @@ def test_agreement_retry_inside_except_wrapped_and_swallow_then_raise():
             assert r1[0] == "err" and isinstance(r1[1], ValueError)
         assert fake.calls == [2, 2]
 
-    # 2. Standalone node_refusal OOM retry inside except handler casts a fresh vote on the retry too.
+    # 2. Standalone node_refusal OOM retry inside except handler casts a fresh vote even when reusing the same
+    #    exception instance.
     fake_oom = _FakeTwoRankGroup(members=(0, 1))
     g_oom = [fake_oom.rank_group(0), fake_oom.rank_group(1)]
+    shared_oom = torch.OutOfMemoryError("reused oom")
 
     def retry_oom(rank: int):
         def oom1():
             if rank == 0:
-                raise torch.OutOfMemoryError("oom1")
+                raise shared_oom
 
         def oom2():
-            if rank == 1:
-                raise torch.OutOfMemoryError("oom2")
+            if rank == 0:
+                raise shared_oom
 
         try:
             node_refusal(g_oom[rank], oom1)
@@ -205,13 +207,13 @@ def test_agreement_retry_inside_except_wrapped_and_swallow_then_raise():
             node_refusal(g_oom[rank], oom2)
 
     r0, r1 = _run_two_ranks(lambda: retry_oom(0), lambda: retry_oom(1))
-    assert r0[0] == "err" and isinstance(r0[1], PeerRaisedError)
-    assert r1[0] == "err" and isinstance(r1[1], torch.OutOfMemoryError)
+    assert r0[0] == "err" and r0[1] is shared_oom
+    assert r1[0] == "err" and isinstance(r1[1], PeerRaisedError)
     assert fake_oom.calls == [2, 2]
 
-    # 3. Wrapping a voted exception (`raise X from exc`) or swallowing then raising inside the SAME raises_together
-    #    must NOT cast a second -1 vote.
-    for mode in ("explicit_wrap", "swallow_then_raise"):
+    # 3. Wrapping, swallowing-then-raising, AND swallowing-then-exiting-normally inside the SAME raises_together
+    #    must never cast a second vote or enter the closing agreed(group, True) alone.
+    for mode in ("explicit_wrap", "swallow_then_raise", "swallow_normal_exit"):
         fake_w = _FakeTwoRankGroup(members=(0, 1))
         g_w = [fake_w.rank_group(0), fake_w.rank_group(1)]
 
@@ -234,6 +236,8 @@ def test_agreement_retry_inside_except_wrapped_and_swallow_then_raise():
 
         r0, r1 = _run_two_ranks(lambda: same_scope(0), lambda: same_scope(1))
         assert r0[0] == "err" and r1[0] == "err"
+        if mode == "swallow_normal_exit":
+            assert isinstance(r1[1], PeerRaisedError)
         assert fake_w.calls == [1, 1]
 
 

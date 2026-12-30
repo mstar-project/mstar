@@ -51,27 +51,17 @@ def _bump_fail_count(key: object) -> None:
     counts[key] = counts.get(key, 0) + 1
 
 
-def _mark_self_voted(exc: BaseException, key: object) -> None:
-    keys = getattr(exc, "_voted_group_keys", None)
-    if keys is None:
-        keys = set()
-        exc._voted_group_keys = keys  # type: ignore[attr-defined]
-    keys.add(key)
-
-
 def vote_fault(group: CommGroup | JointGroups | None, exc: BaseException) -> NoReturn:
-    """Broadcast a failure vote (-1) on ``group`` once for ``exc`` and raise ``exc``.
+    """Broadcast a failure vote (-1) on ``group`` for ``exc`` and raise ``exc``.
 
-    Checks only ``exc`` itself (never its ``__context__`` chain) so a retry inside an ``except`` block casts a fresh
-    vote, while bumping the per-thread rank-set failure counter so an enclosing ``raises_together`` over the same
-    collective does not cast a second vote even if the exception is wrapped."""
+    Bumps the per-thread rank-set failure counter so an enclosing ``raises_together`` over the same collective does
+    not cast a second vote even if ``exc`` is wrapped. Does not mutate ``exc``, so retrying with the same exception
+    instance still casts a fresh vote."""
     if group is not None:
         key = _group_key(group)
-        if key not in getattr(exc, "_voted_group_keys", ()):
-            logger.error("broadcasting failure vote on rank group %s", key, exc_info=exc)
-            group.agree([-1])
-            _mark_self_voted(exc, key)
-            _bump_fail_count(key)
+        logger.error("broadcasting failure vote on rank group %s", key, exc_info=exc)
+        group.agree([-1])
+        _bump_fail_count(key)
     raise exc
 
 
@@ -118,7 +108,8 @@ def raises_together(group: CommGroup | JointGroups | None):
     """Around what every rank of ``group`` does at the same point: where it raises on one rank, it raises on all, in the
     next vote of the body (`agreed`) or in the one it ends on. So none goes on to a collective that rank won't reach,
     and all have entered as many votes. Not to be nested over the same group: a rank that raises casts one vote per
-    distinct rank set."""
+    distinct rank set. A failed vote ends the region (put retries outside ``raises_together``, never continue past a
+    caught peer failure inside it)."""
     key = None if group is None else _group_key(group)
     start = 0 if key is None else _fail_count(key)
     try:
@@ -129,6 +120,8 @@ def raises_together(group: CommGroup | JointGroups | None):
             group.agree([-1])
             _bump_fail_count(key)
         raise
+    if group is not None and key is not None and _fail_count(key) != start:
+        raise PeerRaisedError("another rank of the node raised, and its log says why")
     agreed(group, True)
 
 
@@ -137,6 +130,8 @@ def node_refusal(group: CommGroup | JointGroups | None, refusal: Callable[[], st
     has one. A rank whose answer raises can't, except for `GpuFaultError`, `torch.AcceleratorError`, or
     `torch.OutOfMemoryError`: those cast a -1 vote on ``group`` immediately via `vote_fault` so healthy peers raise
     `PeerRaisedError` instead of blocking, both standalone and inside `raises_together(group)`."""
+    key = None if group is None else _group_key(group)
+    start = 0 if key is None else _fail_count(key)
     fault: BaseException | None = None
     try:
         reason = refusal()
@@ -153,5 +148,7 @@ def node_refusal(group: CommGroup | JointGroups | None, refusal: Callable[[], st
         logger.warning("a check of what this rank runs raised, so its node does without", exc_info=True)
         reason = f"{type(exc).__name__}: {str(exc)[:200]}"
     if fault is not None:
-        vote_fault(group, fault)
+        if group is not None and key is not None and _fail_count(key) == start:
+            vote_fault(group, fault)
+        raise fault
     return None if agreed(group, reason is None) else reason or "another rank of the node can't run it"
