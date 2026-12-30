@@ -383,7 +383,7 @@ def test_a_step_that_wont_run_gives_its_snapshot_back_on_every_rank(_ranks):
     for node in _ranks:
         assert node.pool._states.held
         _engine(node).release_cached_prefix(SimpleNamespace(
-            node_name=NODE, request_ids=("b",),
+            node_name=NODE, request_ids=("b",), cached_rids=set(),
             step_context=StepContext(request_ids=("b",), graph_walk=WALK, slot=0, capture=False),
         ))
         assert not node.pool._states.held and not node.pool._leases, "the snapshot stays held for good"
