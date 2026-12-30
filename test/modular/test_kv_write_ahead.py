@@ -380,6 +380,18 @@ def test_a_full_host_evicts_cached_pages_for_a_write_and_never_an_offloaded_requ
     assert _on_host(kv, keys) == 0 and _on_host(kv, other) == 1, "the write did not evict the host's cached page"
 
 
+def test_a_prompt_the_host_has_no_room_for_is_dropped_in_one_walk_up_its_chain(monkeypatch):
+    """The drain holds the manager's lock. A walk for each of a 1,000-page prompt's pages held it for 170 ms."""
+    kv = _manager(host_pages=7)
+    _offloaded(kv, "x")
+    walks, walk = [], kv._host_writes._unwritten_chain
+    monkeypatch.setattr(kv._host_writes, "_unwritten_chain", lambda key, taken: walks.append(key) or walk(key, taken))
+    keys = _cached(kv, "a", C_PROMPT)
+
+    assert kv._cpu_pool.room() == 0 and not kv._host_writes.queued
+    assert [key in keys for key in walks].count(True) == 1
+
+
 def test_a_heads_host_run_survives_a_drain_while_its_copy_is_in_flight():
     kv = _manager(host_pages=7)
     _serve(kv, "a", A_PROMPT + [1, 2])
