@@ -44,3 +44,9 @@ extension-module = ["python", "pyo3/extension-module"]
 [profile.release]
 opt-level = 3
 lto = true
+
+# What .github/workflows/ci.yml builds and tests: release without the whole-program link, which takes more than half of
+# a rebuild. The published wheels keep it, and release.yml runs test/rust against them.
+[profile.ci]
+inherits = "release"
+lto = false
