@@ -12,6 +12,7 @@ import pytest
 import torch
 
 from mstar.model.base import Model
+from mstar.model.components import media_io as model_media
 
 # the declarations the base loader reads, at their defaults
 BASE = types.SimpleNamespace(AUDIO_INPUT_RATE=Model.AUDIO_INPUT_RATE, MAX_AUDIO_SECONDS=Model.MAX_AUDIO_SECONDS)
@@ -34,6 +35,11 @@ def video_only_ffmpeg(monkeypatch):
     package.decoders = decoders
     monkeypatch.setitem(sys.modules, "torchcodec", package)
     monkeypatch.setitem(sys.modules, "torchcodec.decoders", decoders)
+    # media_io's FFmpeg decoders take it, as where torchcodec loads
+    monkeypatch.setattr(
+        model_media, "_decoders",
+        lambda: model_media._Decoders(model_media._TorchcodecAudio(), model_media._TorchcodecVideo()),
+    )
     return _VideoOnlyFFmpegDecoder
 
 

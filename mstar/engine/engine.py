@@ -104,7 +104,7 @@ from mstar.profile.worker import ExecTimings
 from mstar.utils import knobs
 from mstar.utils.client_errors import client_error_text
 from mstar.utils.device import DeviceCapability
-from mstar.utils.ipc_format import MoveKind, OffloadDelta, ScheduleTPNode
+from mstar.utils.ipc_format import BootMemory, MoveKind, OffloadDelta, ScheduleTPNode
 from mstar.utils.profiler import (
     PhaseLaps,
     mark,
@@ -737,6 +737,8 @@ class Engine:
         # the share of the device this worker's allocations may hold once
         # capture is done, None for whatever is free
         self._gpu_memory_fraction = gpu_memory_fraction
+        # bytes the largest step takes, None until boot has measured it, and for good without ``gpu_memory_fraction``
+        self._largest_step: int | None = None
         # node -> `chunk_alignment`, filled on first ask
         self._chunk_alignment: dict[str, int] = {}
         self._resources: dict[str, Resource] = {}
@@ -1388,6 +1390,8 @@ class Engine:
         # every bucket sized before any is captured, so one plan weighs them all
         # against the largest eager step on the device
         plan = self._plan_captures(ag_runners, piecewise)
+        if plan is not None and plan.sized and self._gpu_memory_fraction is not None:
+            self._largest_step = plan.floor
         self._grow_pools(plan)
         for resource in self._resources.values():
             resource.seal_capture_buffers()
@@ -1485,6 +1489,8 @@ class Engine:
         """
         if self._device is None or self._device.type != "cuda":
             return None
+        largest_pass = self._largest_pass(piecewise)
+
         def planned(size: Callable[[Any], dict]) -> tuple[dict[str, dict], int, CapturePlan]:
             """A plan over what ``size`` says each runner's buckets cost."""
             pools: dict[str, dict] = {}
@@ -1513,7 +1519,7 @@ class Engine:
                 reusable = max(capped - free, 0)
                 free = min(free, capped)
             free = max(free - sum(resource.deferred_bytes for resource in self._resources.values()), 0)
-            return pools, free, plan_captures(pools, free, reusable)
+            return pools, free, plan_captures(pools, free, reusable, floor=largest_pass)
 
         pools, free, plan = planned(lambda runner: runner.size_captures())
         # a walk's smaller buckets were sized by its largest, which is enough
@@ -1545,6 +1551,17 @@ class Engine:
                 )
         return plan
 
+    def _largest_pass(self, piecewise: dict[str, dict[str, PiecewiseAcceleratorGraphRunner]]) -> int:
+        """Bytes the largest step takes of those a region runs with no graph, as an encoder does on a large image.
+        0 without ``gpu_memory_fraction``, where the graphs may take everything that is free."""
+        if self._gpu_memory_fraction is None:
+            return 0
+        largest = 0
+        for node_name, runners in piecewise.items():
+            with fp32_precision_scope(self._submodules[node_name].fp32_precision):
+                largest = max([largest, *(runner.eager_peak() for runner in runners.values())])
+        return largest
+
     def _grow_pools(self, plan: CapturePlan | None) -> None:
         """Give the resources sized at boot what ``plan`` leaves beside the graphs and the largest eager step. Each
         takes the same number of full-length sequences, since a request holds one in every pool it uses."""
@@ -1562,6 +1579,19 @@ class Engine:
         for resource in self._resources.values():
             resource.grow(plan.room / sum(need.values()))
         torch.cuda.empty_cache()
+
+    def boot_memory(self) -> BootMemory | None:
+        """What boot left on the GPU. None where it didn't measure the largest step."""
+        if self._largest_step is None:
+            return None
+        torch.cuda.empty_cache()
+        free, _ = torch.cuda.mem_get_info(self._device)
+        runners = (submodule_mgmt.capture_runner for submodule_mgmt in self._submodules.values())
+        return BootMemory(
+            free=free,
+            held=self._largest_step + sum(resource.deferred_bytes for resource in self._resources.values()),
+            token=max((runner.token_bytes() for runner in runners if runner is not None), default=0),
+        )
 
     def grown_pools(self) -> dict[str, int]:
         """The page count of each pool that sized itself at boot, by resource key."""

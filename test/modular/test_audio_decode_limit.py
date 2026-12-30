@@ -8,6 +8,7 @@ the real-decoder cases skip when those are not installed.
 
 import sys
 import types
+import wave
 from pathlib import Path
 
 import numpy as np
@@ -17,6 +18,7 @@ import torch
 from mstar.api_server import media_io
 from mstar.api_server.media_io import MAX_AUDIO_SECONDS, AudioTooLongError
 from mstar.api_server.openai.audio_windows import WindowPlanner, audio_duration_seconds
+from mstar.model.components import media_io as model_media
 
 # a minute past the limit
 TOO_LONG = MAX_AUDIO_SECONDS + 60
@@ -65,7 +67,9 @@ class _FakeSoundfile(types.ModuleType):
         self.SoundFile = SoundFile
 
     def info(self, path):
-        return types.SimpleNamespace(frames=self.header_frames, samplerate=self.rate, channels=self.channels)
+        return types.SimpleNamespace(
+            frames=self.header_frames, samplerate=self.rate, channels=self.channels, format="WAV", subtype="PCM_16",
+        )
 
     def read(self, path, dtype="float64", always_2d=False, **k):
         # the whole-file read main used: hands out every frame
@@ -121,12 +125,26 @@ def _fake_torchcodec(monkeypatch, seconds, header_seconds=None):
     pkg.decoders = decoders
     monkeypatch.setitem(sys.modules, "torchcodec", pkg)
     monkeypatch.setitem(sys.modules, "torchcodec.decoders", decoders)
+    # and the loaders' FFmpeg decoders take it, as where torchcodec works
+    monkeypatch.setattr(
+        model_media, "_decoders",
+        lambda: model_media._Decoders(model_media._TorchcodecAudio(), model_media._TorchcodecVideo()),
+    )
     return calls
 
 
 def _use_soundfile(monkeypatch, fake):
     monkeypatch.setitem(sys.modules, "soundfile", fake)
     return fake
+
+
+def _without_torchcodec(monkeypatch):
+    """The loaders' FFmpeg decoders where torchcodec does not load (ROCm, no FFmpeg): PyAV."""
+    monkeypatch.setitem(sys.modules, "torchcodec.decoders", None)
+    monkeypatch.setattr(
+        model_media, "_decoders",
+        lambda: model_media._Decoders(model_media._FallbackAudio(), model_media._PyAVVideo()),
+    )
 
 
 @pytest.fixture
@@ -172,6 +190,20 @@ def test_a_soundfile_rate_past_the_range_is_refused_before_any_read(monkeypatch,
         assert calls["all"] == 0 and not calls["stops"]
 
 
+@pytest.mark.parametrize("rate, target, channels", [
+    (media_io.MAX_SAMPLE_RATE + 1, None, None),  # read as is
+    (media_io.MAX_SAMPLE_RATE + 1, 16000, 1),
+    (48_001, 24_000, 1),  # in range, but torchaudio's kernel for it holds 1.15G floats
+])
+def test_the_fallback_decoders_refuse_a_rate_before_reading(monkeypatch, clip, rate, target, channels):
+    """Where torchcodec does not load (and PyAV cannot open this clip), the
+    refusal is raised as such before any read, not swallowed into "could not decode"."""
+    sf = _use_soundfile(monkeypatch, _FakeSoundfile(1, rate=rate))
+    with pytest.raises(media_io.AudioRefusedError, match=f"unsupported sample rate {rate} Hz"):
+        model_media._FallbackAudio().decode_capped(clip, MAX_AUDIO_SECONDS, target, channels)
+    assert sf.frames_read == 0
+
+
 def test_decode_audio_stops_a_torchcodec_decode_at_the_limit(monkeypatch, clip):
     _use_soundfile(monkeypatch, _NoSoundfile())
     calls = _fake_torchcodec(monkeypatch, TOO_LONG)
@@ -200,7 +232,7 @@ def test_torchcodec_counts_decoded_samples_not_play_time(monkeypatch, clip):
 
     monkeypatch.setattr(sys.modules["torchcodec.decoders"], "AudioDecoder", Overfull)
     with pytest.raises(AudioTooLongError):
-        media_io.decode_torchcodec_capped(clip, 16000, max_seconds=10)
+        media_io.decode_media_capped(clip, 16000, max_seconds=10)
 
 
 @pytest.mark.parametrize("play, refused", [(60, False), (MAX_AUDIO_SECONDS, False), (MAX_AUDIO_SECONDS + 1, True)])
@@ -224,9 +256,9 @@ def test_torchcodec_play_time_counts_from_the_first_timestamp(monkeypatch, clip,
     monkeypatch.setattr(sys.modules["torchcodec.decoders"], "AudioDecoder", Offset)
     if refused:
         with pytest.raises(AudioTooLongError):
-            media_io.decode_torchcodec_capped(clip, 16000)
+            media_io.decode_media_capped(clip, 16000)
     else:
-        assert media_io.decode_torchcodec_capped(clip, 16000).numel() == play * 16000
+        assert media_io.decode_media_capped(clip, 16000).numel() == play * 16000
     assert calls["stops"] == [(1800.0, 1800.0 + MAX_AUDIO_SECONDS + 1.0)]
 
 
@@ -249,6 +281,47 @@ def test_base_load_audio_is_capped(monkeypatch, clip):
     model.MAX_AUDIO_SECONDS = 10
     with pytest.raises(AudioTooLongError, match="10 s"):
         Model.load_audio(model, clip, "cpu")
+
+
+@pytest.mark.parametrize("seconds", [12, TOO_LONG])
+def test_loaders_without_torchcodec_are_capped(monkeypatch, clip, seconds):
+    """Where torchcodec does not load, PyAV decodes up to a second past the
+    limit and the decoded samples are held to it the same way."""
+    from mstar.model.base import Model
+    from mstar.model.chatterbox.chatterbox_model import ChatterboxModel
+    from mstar.model.components.audio_features import load_speech_file
+    from mstar.model.omnivoice.omnivoice_model import OmniVoiceModel
+
+    _without_torchcodec(monkeypatch)
+    _use_soundfile(monkeypatch, _NoSoundfile())
+    asked = []
+
+    def decode(self, source, sample_rate, num_channels, max_seconds=None):
+        asked.append(max_seconds)
+        played = min(seconds, max_seconds)
+        return model_media.AudioSamples(torch.zeros(num_channels, int(played * sample_rate)), sample_rate)
+
+    monkeypatch.setattr(model_media._FallbackAudio, "decode", decode)
+    base_model = types.SimpleNamespace(AUDIO_INPUT_RATE=16_000, MAX_AUDIO_SECONDS=media_io.MAX_AUDIO_SECONDS)
+    omnivoice = types.SimpleNamespace(
+        AUDIO_INPUT_RATE=24_000,
+        MAX_AUDIO_SECONDS=media_io.MAX_AUDIO_SECONDS,
+        config=types.SimpleNamespace(sample_rate=24000),
+    )
+    loads = (
+        lambda: media_io.decode_audio(clip, 16000),
+        lambda: load_speech_file(clip, 16000, media_io.MAX_AUDIO_SECONDS),
+        lambda: Model.load_audio(base_model, clip, "cpu"),
+        lambda: ChatterboxModel._decode_audio(clip),
+        lambda: OmniVoiceModel.load_audio(omnivoice, clip, "cpu"),
+    )
+    for load in loads:
+        if seconds > MAX_AUDIO_SECONDS:
+            with pytest.raises(AudioTooLongError):
+                load()
+        else:
+            load()
+    assert asked == [MAX_AUDIO_SECONDS + 1.0] * len(loads)
 
 
 def test_soundfile_loaders_are_capped(monkeypatch, clip):
@@ -409,6 +482,20 @@ def test_real_soundfile_decode_stops_at_the_limit(tmp_path):
     assert rate == 8000 and np.array_equal(audio, whole.mean(axis=1))
 
 
+def test_real_pyav_decode_stops_at_the_limit(tmp_path, monkeypatch):
+    pytest.importorskip("av")
+    _without_torchcodec(monkeypatch)
+    path = tmp_path / "a.wav"
+    with wave.open(str(path), "wb") as w:
+        w.setnchannels(2)
+        w.setsampwidth(2)
+        w.setframerate(8000)
+        w.writeframes(bytes(2 * 2 * 8000 * 3))
+    with pytest.raises(AudioTooLongError):
+        media_io.decode_media_capped(str(path), 16000, max_seconds=2)
+    assert media_io.decode_media_capped(str(path), 16000, max_seconds=3).shape == (3 * 16000,)
+
+
 def test_blockwise_mp3_decode_equals_one_read(tmp_path, monkeypatch):
     """A read that splits an MPEG frame glitches the samples after it (0.027
     on a 45 s, 44.1 kHz speech upload with 10 s blocks), so blocks are whole frames."""
@@ -444,12 +531,13 @@ def _flac_without_length(path: Path, seconds: float, rate: int = 16000) -> None:
 
 def test_flac_without_a_length_is_measured_by_decoding_it(tmp_path):
     # main read libsndfile's "unknown" frame count as a duration of about
-    # 5.8e14 s and refused a 2 minute clip with a 413
+    # 5.8e14 s and refused a 2 minute clip with a 413. libsndfile raises at the
+    # end of such a FLAC, so FFmpeg (torchcodec, else PyAV) decodes it.
+    from mstar.model.media_limits import ffmpeg_unavailable
+
     pytest.importorskip("soundfile")
-    try:
-        import torchcodec.decoders  # noqa: F401
-    except Exception as exc:  # noqa: BLE001 — needs FFmpeg's shared libraries too
-        pytest.skip(f"torchcodec cannot load here: {exc}")
+    if reason := ffmpeg_unavailable("audio"):
+        pytest.skip(f"no FFmpeg audio decoder here: {reason}")
     path = tmp_path / "speech.flac"
     _flac_without_length(path, 120)
     assert audio_duration_seconds(str(path)) is None

@@ -116,9 +116,9 @@ def _conductor(model, node_groups, tmp_path, monkeypatch) -> Conductor:
     return c
 
 
-def _run(c: Conductor, batches):
-    """Run the real ``Conductor.run`` over ``batches``, one per iteration."""
-    setup = [_msg(ConductorMessageType.SETUP_DONE, SetupDone(w)) for w in c.worker_ids]
+def _run(c: Conductor, batches, **boot):
+    """Run the real ``Conductor.run`` over ``batches``, one per iteration, once every worker has reported ``boot``."""
+    setup = [_msg(ConductorMessageType.SETUP_DONE, SetupDone(w, **boot)) for w in c.worker_ids]
     c.comm.batches.extend([setup, *batches])
 
     def poll():

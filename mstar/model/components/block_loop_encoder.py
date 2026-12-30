@@ -211,6 +211,7 @@ class PackedBlockLoopEncoder(NodeSubmodule):
             can_lease=self._fits_capture if self.max_pass_patches is None else None,
             eager_fallback=self.max_pass_patches is not None,
             total_tokens=self.BLOCK_LOOP_PATCH_BUCKETS,
+            max_eager_tokens=self.max_pass_patches,
             capture_batch_sizes=[1],
         )
         return {VISION_BLOCK_LOOP: self._block_loop}

@@ -451,14 +451,14 @@ def check_nemo_preprocessor(preprocessor: dict[str, Any], **model_settings: Any)
 def _decode(path: str, sample_rate: int, max_seconds: float) -> tuple[torch.Tensor, int]:
     """The waveform and its rate: libsndfile at the file's own rate, else
     FFmpeg, which decodes straight to ``sample_rate``."""
-    from mstar.api_server.media_io import AudioRefusedError, decode_torchcodec_capped, read_soundfile_capped
+    from mstar.api_server.media_io import AudioRefusedError, decode_media_capped, read_soundfile_capped
 
     try:
         audio, sr = read_soundfile_capped(path, max_seconds)
     except AudioRefusedError:
         raise
     except Exception:  # noqa: BLE001 — not a libsndfile container; try FFmpeg
-        return decode_torchcodec_capped(path, sample_rate, max_seconds).to(torch.float32), sample_rate
+        return decode_media_capped(path, sample_rate, max_seconds).to(torch.float32), sample_rate
     return torch.from_numpy(audio), sr
 
 
@@ -481,7 +481,7 @@ def load_speech_file(path: str, sample_rate: int, max_seconds: float) -> torch.T
     (HTTP 400). A missing decoder or memory, and anything after the decode, is
     the server's, and stays as it is."""
     # decoded at its own rate, so a resampling failure isn't blamed on the file
-    with decoding_upload(path, "the audio", ffmpeg=True):
+    with decoding_upload(path, "the audio", ffmpeg="audio"):
         waveform, rate = _decode(path, sample_rate, max_seconds)
     return _resample(waveform, rate, sample_rate)
 
@@ -497,9 +497,9 @@ def speech_file_rate(path: str) -> int | None:
     except Exception:  # noqa: BLE001 — not a libsndfile container; ask FFmpeg
         pass
     try:
-        from torchcodec.decoders import AudioDecoder
+        from mstar.model.components.media_io import audio_header
 
-        rate = AudioDecoder(path).metadata.sample_rate
+        rate = audio_header(path).sample_rate
     except Exception:  # noqa: BLE001 — undecodable: the decode reports it
         return None
     return None if rate is None else int(rate)

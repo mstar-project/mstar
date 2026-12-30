@@ -147,6 +147,30 @@ def test_run_eager_leaves_the_graph_that_fits():
     assert not graph.graph.replay.called
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="reads CUDA's allocator")
+def test_boot_measures_the_largest_run_a_region_takes_with_no_graph(caplog):
+    from unittest import mock
+
+    from mstar.engine.accelerator_graph_config import PiecewisePackedConfig
+
+    device, tokens = torch.device("cuda"), 64 * 1024
+    config = PiecewisePackedConfig(
+        capture_fn=lambda call: {"y": call.static_inputs["x"].repeat(1, 4).sum(1)},
+        make_static_inputs=lambda shape: {"x": torch.zeros(shape.total_tokens, 256, device=device)},
+        total_tokens=[16], eager_fallback=True, max_eager_tokens=tokens,
+    )
+    runner = PiecewiseAcceleratorGraphRunner(
+        label="r", config=config, resources={}, step_runner=mock.Mock(), device=device, autocast_dtype=None,
+        num_slots=1,
+    )
+    # 1 KiB of input a token, and four times that in the forward
+    assert runner.eager_peak() == pytest.approx(5 * tokens * 1024, rel=0.05)
+    config.max_eager_tokens = 2**33
+    assert runner.eager_peak() == 0 and "doesn't fit in the memory free" in caplog.text
+    config.max_eager_tokens = None
+    assert runner.eager_peak() == 0
+
+
 def test_run_without_a_graph_raises_unless_the_region_falls_back():
     from unittest import mock
 

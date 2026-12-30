@@ -27,7 +27,7 @@ never changes outputs: a wrong one makes a request slower.
 import hashlib
 import logging
 from collections import Counter
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from typing import Any, NamedTuple
 
 from mstar.engine.resources.kv.config import prefix_caches_by_rank
@@ -209,9 +209,12 @@ class ReplicaRouter:
         configs: Mapping[str, ResourceReqConfig],
         groups_run: frozenset[int],
         session: tuple[str, str] | None = None,
+        has_room: Callable[[Instance], bool] | None = None,
     ) -> Placement:
         """Each node group's replica for a new request that runs ``groups_run``
-        and opens its resources with ``configs``. Records nothing."""
+        and opens its resources with ``configs``. A replica that ``has_room``
+        turns down is picked only if every other is too, or if ``session``
+        pins it. Records nothing."""
         pinned = None if session is None else self.session_replica(*session)
         replicas: dict[int, int] = {}
         picked: dict[int, RoutingFacts] = {}
@@ -232,9 +235,12 @@ class ReplicaRouter:
                     + (0.0 if row is None else routing_cost(row[i], self._weights))
                     for i in range(len(unit.instances))
                 ]
-                least = min(cost)
+                open_replicas = range(len(cost))
+                if has_room is not None:
+                    open_replicas = [i for i in open_replicas if has_room(unit.instances[i])] or open_replicas
+                least = min(cost[i] for i in open_replicas)
                 choice = min(
-                    (i for i, c in enumerate(cost) if c == least), key=lambda i: self._last_pick[(u, i)],
+                    (i for i in open_replicas if cost[i] == least), key=lambda i: self._last_pick[(u, i)],
                 )
             if row is not None:
                 picked[u] = row[choice]
