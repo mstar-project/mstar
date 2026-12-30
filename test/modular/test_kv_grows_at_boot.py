@@ -122,6 +122,21 @@ def test_pools_share_the_room_by_sequences():
     assert engine.grown_pools() == {"thinker": 11 * 8 + 1, "talker": 11 * 4 + 1}
 
 
+def test_a_windowed_pool_is_counted_at_its_window_beside_another_pool():
+    """Counted at every token, a window group would take the memory of requests the other pool then has no room for."""
+    kv, other = _pool(window=512, num_layers=8, max_seq_len=8192), _pool("other", max_seq_len=8192)
+    kv.config.max_chunk_tokens = {"prefill": 1024}
+    full, window = kv.config.groups
+    running = [-(-8192 // full.page_size) + window.retention.max_pages(window.page_size, 1024), 8192 // 128]
+    assert running[0] < kv.config.sequence_units / 2
+    opened = [pool.config.request_pages for pool in (kv, other)]
+
+    _engine(kv, other)._grow_pools(SimpleNamespace(room=10 * (kv.sequence_bytes + other.sequence_bytes), sized={"LLM"}))
+
+    more = [pool.config.request_pages - pages for pool, pages in zip((kv, other), opened, strict=True)]
+    assert [round(pages / each, 1) for pages, each in zip(more, running, strict=True)] == [10, 10]
+
+
 @pytest.mark.parametrize("plan", [None, SimpleNamespace(room=2**30, sized={"vocoder"})], ids=["cpu", "no captures"])
 def test_a_pool_whose_steps_were_never_sized_is_refused(plan):
     """The pool would take the memory of a step boot knows nothing about."""
