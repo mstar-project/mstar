@@ -102,6 +102,10 @@ request_log = logging.getLogger(REQUEST_LOGGER)
 # an admitted request's pages.
 _DEBUG_ASSERTS = os.environ.get("MSTAR_KV_DEBUG_ASSERTS", "0") == "1"
 
+# Off by default: fills the pages of every grant with NaN and waits for it, to
+# find a place that `clear_grants` misses.
+_POISON_PAGES = os.environ.get("MSTAR_KV_POISON_FREE_PAGES", "0") == "1"
+
 
 class RoomMark(NamedTuple):
     """A request `reserve` couldn't fit, and what it was measured against: the room, and the pages the
@@ -3969,6 +3973,21 @@ class KVManager(AttentionResource):
                     self._apply_fork(rid, from_label, to_label)
             if _DEBUG_ASSERTS:
                 self.assert_pages_conserved()
+            if _POISON_PAGES and self._clears_grants and not ctx.capture:
+                self._assert_ends_clear(step, ctx)
+
+    def _assert_ends_clear(self, step: KVStep, ctx: StepContext) -> None:
+        """The step showed no row what an earlier owner left past its end (`clear_grants`)."""
+        for segment in step.segments:
+            stream = self._streams.get(segment.request_id, {}).get(segment.label)
+            if stream is None or self._sinks(ctx, step.sink, segment):
+                continue
+            page, end = divmod(stream.stored_len, self.config.tokens_per_page)
+            if end and self.kv_cache.holds_poison(stream.page_indices[page], end):
+                raise AssertionError(
+                    f"KV {self.name}: {segment.request_id}/{segment.label} ends at token {end} of page "
+                    f"{stream.page_indices[page]}, and the pool never cleared what follows"
+                )
 
     def _assert_layout(
         self, segment: Segment, stream: CacheStream, touched: list[tuple[int, int]], ctx: StepContext,
@@ -6576,20 +6595,26 @@ class KVManager(AttentionResource):
         stage it throws away, which a follower may never have planned."""
         if past and self._counts and past > self._room_for(rid):
             return None
-        pages = self._arena.acquire(n)
+        pages = self._acquire(n)
         if undoable:
             return pages
         if pages is None and self._index is not None:
             # cached pages are the only ones that can be given back
             # without failing a request that is already running
             self._evict(n - self._arena.num_free)
-            pages = self._arena.acquire(n)
+            pages = self._acquire(n)
         if pages is None and self._counts:
             raise RuntimeError(
                 f"KV {self.name}: {rid}/{label} could not take {n} pages that its allotment and the room "
                 f"covered, so the allotments count pages the pool can't reach: {self._arena.num_free} free, "
                 f"{len(self._index.evictable()) if self._index else 0} evictable, {self._unused} allotted but unused"
             )
+        return pages
+
+    def _acquire(self, n: int) -> list[int] | None:
+        pages = self._arena.acquire(n)
+        if _POISON_PAGES and pages:
+            self.kv_cache.poison(pages)
         return pages
 
     def _assert_scratch(self, step: KVStep, ctx: StepContext) -> None:
