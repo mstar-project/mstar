@@ -99,17 +99,23 @@ class HostWrites:
         state goes whole, so one larger than the room goes alone.
 
         A key the host has no room for waits for the copies under way, whose pages can be evicted once they land. With
-        none under way, requests hold the host's pages, and the key is dropped."""
+        none under way it is dropped, and so is every key below it."""
         left = self._allowance.left
         room = min(_WRITE_PAGES, max(1, left // self._page_bytes)) if left else 0
         keys: list[bytes] = []
         pages: list[list[int]] = []
         taken: set[bytes] = set()
         anchors: list[int] = []
+        refused: set[bytes] = set()
         while self.queued and room > 0:
             key, commits = next(iter(self.queued.items()))
             if commits > self.done:
                 break
+            if key in refused or self._index.parent_key(self._index.page_for(key)) in refused:
+                # without a walk up its chain, which for each page of a long prompt would hold the lock for long
+                refused.add(key)
+                del self.queued[key]
+                continue
             chain, anchor = self._unwritten_chain(key, taken)
             anchored = [anchor] if chain and anchor is not None and anchor not in anchors else []
             # held while the host's room is counted, so making that room never evicts it
@@ -130,9 +136,10 @@ class HostWrites:
             keys += chain[:fits]
             pages += entries[:fits]
             taken.update(chain[:fits])
-            no_room = fits < len(chain) and len(entries[fits]) > host_room
-            if fits == len(chain) or no_room and not pages and not self._in_flight:
+            if fits == len(chain):
                 del self.queued[key]
+            elif len(entries[fits]) > host_room and not pages and not self._in_flight:
+                refused.update(chain)
             else:
                 # the ancestors that fit go now, and the key waits for a later piece
                 break
