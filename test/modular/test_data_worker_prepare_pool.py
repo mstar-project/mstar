@@ -395,7 +395,7 @@ def _speech_model(kind, path):
         model.dtype = torch.float32
         return model
     if WAV_DECODER is None:
-        pytest.skip("needs soundfile or torchcodec")  # Omnilingual reads a WAV with neither
+        pytest.skip("needs soundfile, av, or torchcodec")  # Omnilingual reads a WAV with none of them
     from mstar.model.parakeet.parakeet_model import ParakeetModel
 
     return ParakeetModel(str(_snapshot(path, nemotron=kind == "nemotron")))

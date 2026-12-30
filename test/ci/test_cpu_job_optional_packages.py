@@ -17,7 +17,7 @@ def _normalize(name: str) -> str:
 
 
 def _installed_packages(command: str) -> list[str]:
-    tokens = shlex.split(command)
+    tokens = shlex.split(command, comments=True)
     if tokens[:3] != ["uv", "pip", "install"]:
         return []
     packages: list[str] = []
