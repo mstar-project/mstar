@@ -251,7 +251,7 @@ class HostWrites:
                     del self._writing[key]
             self._pool.file_writes(write.keys, write.host_pages, write.parents, write.cancelled)
             self._pool.arena.release(write.anchors)
-        return count
+        return len(landed)
 
     def oldest(self, count: int) -> list[HostWrite]:
         return self._in_flight[:count]
