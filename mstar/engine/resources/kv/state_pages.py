@@ -15,7 +15,7 @@ may still save one further on.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import torch
 
@@ -23,6 +23,13 @@ from mstar.utils.h2d import PinnedStager
 
 if TYPE_CHECKING:
     from mstar.engine.resources.kv.manager import KVManager
+
+
+class StateHold(NamedTuple):
+    """A request's lease on a saved state. ``charged`` is the pages the request's allotment has for the state. ``lent``
+    means another request already held it, so it takes no more room."""
+    charged: int
+    lent: bool = False
 
 
 class StatePages:
@@ -50,8 +57,8 @@ class StatePages:
             at += rows[i].nbytes
         self._pages = torch.empty(self.pages_each, dtype=torch.long, device=pool.device)
         self._stager = PinnedStager(torch.long)
-        # the leases, by request and the page that stands for the state: the pages of the request's allotment it takes
-        self.held: dict[tuple[str, int], int] = {}
+        # the leases, by request and the page that stands for the state
+        self.held: dict[tuple[str, int], StateHold] = {}
 
     def filed(self, key: bytes) -> bytes:
         """The name of the state at the KV page ``key`` names."""
@@ -83,30 +90,33 @@ class StatePages:
             if pages is None:
                 return 0, None
             charged = min(len(pages), kv.spare_allotment(rid, length))
-            if pages[0] in kv._index.evictable() and len(pages) - charged > max(0, kv.unowed_pages()):
+            lent = pages[0] not in kv._index.evictable()
+            if not lent and len(pages) - charged > max(0, kv.unowed_pages()):
                 return 0, None
-            self.hold(rid, pages, charged)
+            self.hold(rid, pages, charged, lent)
             return length, pages
 
-    def hold(self, rid: str, pages: list[int], charged: int) -> None:
-        """Lease the state, ``charged`` of whose pages come out of ``rid``'s allotment."""
+    def hold(self, rid: str, pages: list[int], charged: int, lent: bool = False) -> None:
+        """Lease the state, as `StateHold` says."""
         with self._kv._lock:
-            self.held[rid, pages[0]] = charged
+            self.held[rid, pages[0]] = StateHold(charged, lent)
             self._kv._arena.retain(pages[:1])
             allotment = self._kv._allotments.get(rid)
-            if allotment is not None:
+            if allotment is not None and not lent:
                 allotment.for_state += charged
                 self._kv._recount(rid)
 
     def release(self, rid: str, pages: list[int], again: bool = False) -> None:
-        """End the lease. The request's allotment gives up the state's pages, unless it will lease one ``again``."""
+        """End the lease. The request's allotment gives up the state's pages. It keeps them when the request will lease
+        a state ``again``, unless another request still holds pages this one paid for."""
         with self._kv._lock:
-            charged = self.held.pop((rid, pages[0]))
+            charged, lent = self.held.pop((rid, pages[0]))
             self._kv._arena.release(pages[:1])
             allotment = self._kv._allotments.get(rid)
             if allotment is not None:
-                allotment.for_state -= charged
-                if not again:
+                if not lent:
+                    allotment.for_state -= charged
+                if not again or (not lent and pages[0] not in self._kv._index.evictable()):
                     allotment.pages -= charged
                 self._kv._recount(rid)
 

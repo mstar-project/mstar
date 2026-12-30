@@ -36,6 +36,7 @@ from mstar.utils.ipc_format import (  # noqa: E402
     ScheduleTPNode,
     WorkerMessageType,
 )
+from mstar.utils.profiler import PhaseLaps  # noqa: E402
 from mstar.worker import step_pipeline as pipeline_mod  # noqa: E402
 from mstar.worker import worker as worker_mod  # noqa: E402
 from mstar.worker.micro_scheduler import ScheduledBatch  # noqa: E402
@@ -432,6 +433,31 @@ def test_a_follower_that_drops_a_step_tears_down_before_it_takes_the_next(monkey
     _run(w)
 
     assert log.index(("teardown", "gone")) < log.index(("admit", 2)), log
+
+
+@pytest.mark.parametrize("tp_rank", [0, 1], ids=["rank_0", "follower"])
+def test_every_rank_gives_back_a_refused_steps_leases_before_it_moves_a_page(monkeypatch, tp_rank):
+    """Rank 0 measures the rows again for the retry, and gives back the lease of one it leaves out. A follower that kept
+    its own would hold pages rank 0 can evict. The followers replay rank 0's next moves after they give theirs back, so
+    rank 0 does it before those moves too."""
+    w, log = _rank(monkeypatch, tp_rank=tp_rank, inbox=[])
+    engine = SimpleNamespace(
+        owes_moves=lambda: False, frees_at_commit=lambda node: False,
+        release_cached_prefix=lambda node_batch: log.append(("leases", node_batch.request_ids)),
+    )
+    w.engine_manager.get_engine = lambda node: engine
+    w.lockstep._parallel_nodes = frozenset({NODE})
+    w.lockstep._led = frozenset({NODE} if tp_rank == 0 else ())
+    w.pipeline._apply_removes = lambda in_flight: log.append(("removals",))
+    scheduled, executing = _batch(0, STEP_N)
+    executing.admit_error = RuntimeError("out of pages")
+    w.pipeline.pending = SimpleNamespace(
+        node_name=NODE, graph_walk=WALK, batch=scheduled, node_batch=executing, tp_seq=0,
+    )
+
+    w.pipeline._deferred_teardown(PhaseLaps())
+
+    assert log == [("leases", STEP_N), ("removals",)]
 
 
 def test_the_admit_fence_waits_out_a_slow_admit(monkeypatch):

@@ -3,8 +3,9 @@ import math
 import os
 import threading
 from collections import Counter
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Collection, Iterator, Sequence
 from concurrent.futures import Future, wait
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from itertools import islice
 from typing import TYPE_CHECKING, Any, NamedTuple
@@ -101,6 +102,10 @@ request_log = logging.getLogger(REQUEST_LOGGER)
 # request after each admit, commit, reset and remove, and after each change to
 # an admitted request's pages.
 _DEBUG_ASSERTS = os.environ.get("MSTAR_KV_DEBUG_ASSERTS", "0") == "1"
+
+# Off by default: fills the pages of every grant with NaN and waits for it, to
+# find a place that `clear_grants` misses.
+_POISON_PAGES = os.environ.get("MSTAR_KV_POISON_FREE_PAGES", "0") == "1"
 
 
 class RoomMark(NamedTuple):
@@ -1183,12 +1188,11 @@ class KVManager(AttentionResource):
             prompt = None if rid in self._dropped else sum(span.length for span in chain.spans)
             self._check_positions(step, chain.spans[cursor.done], graph_walk, inputs)
             cursor.custom_positions = inputs.custom_pos_ids is not None
-            if sum(span.length for span in step) != inputs.input_seq_len:
-                self._drop_layout(rid, label, stream, (
-                    f"{graph_walk} writes {inputs.input_seq_len} slots where its "
-                    f"layout's span {cursor.done} has {chain.spans[cursor.done].walk} "
-                    f"write {sum(span.length for span in step)}"
-                ))
+            if disagreement := self._disagreement(stream, graph_walk, inputs):
+                # above one rank, rank 0 also asks as it measures the prompt, so the step drops the layout on every
+                # rank (`apply_cached_prefix`)
+                if self._world_size == 1:
+                    self._drop_layout(rid, label, stream, disagreement)
                 return self._answer(label, cursor, step, 0, prompt)
             if stream.converted:
                 return self._answer(label, cursor, step, stream.stored_len, prompt)
@@ -1600,8 +1604,24 @@ class KVManager(AttentionResource):
         with self._lock:
             stream = self._streams.get(rid, {}).get(self._keyed_label(rid, node_name, graph_walk))
             if stream is not None and stream.span_cursor is not None and not stream.span_cursor.done:
-                self._release_lease(rid, stream)
-                self._recount(rid)
+                with self.giving_back(rid):
+                    self._release_lease(rid, stream)
+
+    @contextmanager
+    def giving_back(self, rid: str) -> Iterator[None]:
+        """Above one rank, for giving back what ``rid`` leased for a step that won't run it. Rank 0 can lease a prefix
+        and give it back before any other rank has held it, and the allotment gives up the pages that another request
+        holds by now. Rank 0 journals that change, and the other ranks take it from the journal alone."""
+        with self._lock:
+            allotment = self._allotments.get(rid)
+            pages = 0 if allotment is None else allotment.pages
+            yield
+            if allotment is not None and allotment.pages != pages:
+                if self.journal is not None:
+                    self.journal(MoveKind.ALLOT, rid, allotment.pages - pages)
+                else:
+                    allotment.pages = pages
+            self._recount(rid)
 
     def page_trail(self) -> tuple[int, ...] | None:
         """The arena's trail when it keeps one, then, when it carries the counts, the requests holding an allotment,
@@ -1649,6 +1669,20 @@ class KVManager(AttentionResource):
         # Otherwise a partly held step doesn't move the position: its walk still runs and advances it.
         cursor.probed = cursor.done
         return CachedPrefix(label, tokens, position, cursor.consumed, prompt)
+
+    @staticmethod
+    def _disagreement(stream: CacheStream, graph_walk: str, inputs) -> str | None:
+        """How the walk's length differs from the one its layout gives, if it does."""
+        chain, cursor = stream.chain, stream.span_cursor
+        if chain is None or cursor.done >= len(chain.spans):
+            return None
+        length = sum(span.length for span in cursor.next_step(graph_walk))
+        if length == inputs.input_seq_len:
+            return None
+        return (
+            f"{graph_walk} writes {inputs.input_seq_len} slots where its layout's span {cursor.done} has "
+            f"{chain.spans[cursor.done].walk} write {length}"
+        )
 
     def _drop_layout(
         self, rid: str, label: str, stream: CacheStream, disagreement: str,
@@ -1705,7 +1739,13 @@ class KVManager(AttentionResource):
                         cursor.next_step(graph_walk), chain.spans[cursor.done], graph_walk, inputs,
                     )
             stream = self._streams.get(rid, {}).get(label)
-            if stream is None or stream.lease is None or stream.stored_len:
+            if stream is None:
+                return
+            if self._world_size > 1 and prefix is not None:
+                if disagreement := self._disagreement(stream, graph_walk, inputs):
+                    self._drop_layout(rid, label, stream, disagreement)
+                    return
+            if stream.lease is None or stream.stored_len:
                 return
             if prefix is None:
                 self._drop_layout(rid, label, stream, f"{graph_walk} writes unprobed")
@@ -3967,6 +4007,21 @@ class KVManager(AttentionResource):
                     self._apply_fork(rid, from_label, to_label)
             if _DEBUG_ASSERTS:
                 self.assert_pages_conserved()
+            if _POISON_PAGES and self._clears_grants and not ctx.capture:
+                self._assert_ends_clear(step, ctx)
+
+    def _assert_ends_clear(self, step: KVStep, ctx: StepContext) -> None:
+        """The step showed no row what an earlier owner left past its end (`clear_grants`)."""
+        for segment in step.segments:
+            stream = self._streams.get(segment.request_id, {}).get(segment.label)
+            if stream is None or self._sinks(ctx, step.sink, segment):
+                continue
+            page, end = divmod(stream.stored_len, self.config.tokens_per_page)
+            if end and self.kv_cache.holds_poison(stream.page_indices[page], end):
+                raise AssertionError(
+                    f"KV {self.name}: {segment.request_id}/{segment.label} ends at token {end} of page "
+                    f"{stream.page_indices[page]}, and the pool never cleared what follows"
+                )
 
     def _assert_layout(
         self, segment: Segment, stream: CacheStream, touched: list[tuple[int, int]], ctx: StepContext,
@@ -5092,7 +5147,8 @@ class KVManager(AttentionResource):
             unused = borrowable = 0
             for rid, allotment in self._allotments.items():
                 charged = sum(
-                    n for states in self._states.values() for (holder, _), n in states.held.items() if holder == rid
+                    hold.charged for states in self._states.values() for (holder, _), hold in states.held.items()
+                    if holder == rid and not hold.lent
                 )
                 assert allotment.for_state == charged, (
                     f"{rid}'s leases charged it {charged} pages for the states it holds, but its allotment counts "
@@ -6180,7 +6236,11 @@ class KVManager(AttentionResource):
                 else:
                     self._flip(rid, count)
             elif kind == MoveKind.ALLOT:
-                self._claim(rid, count)
+                if count > 0:
+                    self._claim(rid, count)
+                else:
+                    self._allotments[rid].pages += count
+                    self._recount(rid)
             elif kind == MoveKind.WAIT:
                 if rid not in self._allotments:
                     raise RuntimeError(
@@ -6575,20 +6635,26 @@ class KVManager(AttentionResource):
         stage it throws away, which a follower may never have planned."""
         if past and self._counts and past > self._room_for(rid):
             return None
-        pages = self._arena.acquire(n)
+        pages = self._acquire(n)
         if undoable:
             return pages
         if pages is None and self._index is not None:
             # cached pages are the only ones that can be given back
             # without failing a request that is already running
             self._evict(n - self._arena.num_free)
-            pages = self._arena.acquire(n)
+            pages = self._acquire(n)
         if pages is None and self._counts:
             raise RuntimeError(
                 f"KV {self.name}: {rid}/{label} could not take {n} pages that its allotment and the room "
                 f"covered, so the allotments count pages the pool can't reach: {self._arena.num_free} free, "
                 f"{len(self._index.evictable()) if self._index else 0} evictable, {self._unused} allotted but unused"
             )
+        return pages
+
+    def _acquire(self, n: int) -> list[int] | None:
+        pages = self._arena.acquire(n)
+        if _POISON_PAGES and pages:
+            self.kv_cache.poison(pages)
         return pages
 
     def _assert_scratch(self, step: KVStep, ctx: StepContext) -> None:

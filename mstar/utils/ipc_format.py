@@ -193,8 +193,9 @@ class Move(NamedTuple):
     rid: str
     kind: MoveKind
     # A move applies to the KV resource keyed `pool`, or, when `pool` is empty, to the whole of node `node`.
-    # `count` is the number of pages of a RESERVE, an EARMARK or an ALLOT, the pages a GUARANTEE or a WAIT asks for,
-    # 1 for an UNRESERVE whose RESERVE made the allotment rather than grew it, and the tokens a DROP's rebuild writes.
+    # `count` is the number of pages of a RESERVE, an EARMARK or an ALLOT (below zero for pages given up), the pages a
+    # GUARANTEE or a WAIT asks for, 1 for an UNRESERVE whose RESERVE made the allotment rather than grew it, and the
+    # tokens a DROP's rebuild writes.
     pool: str = ""
     count: int = 0
     victims: tuple[str, ...] = ()
