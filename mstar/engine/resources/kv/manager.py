@@ -961,7 +961,7 @@ class KVManager(AttentionResource):
         if not self.config.grows_at_boot:
             return 0
         held = self.kv_cache.nbytes + sum(planes.nbytes for planes in self.kv_cache.aux.values())
-        return held // self.config.num_units * self.config.sequence_units
+        return held // self.config.num_units * self.config.running_units
 
     def grow(self, sequences: float) -> None:
         """Reopen the pool with new storage, at the fewest pages any rank of the instance has room for."""
@@ -969,7 +969,7 @@ class KVManager(AttentionResource):
         if not cfg.grows_at_boot:
             return
         # `pages_of` rounds down, and the pool opened with a page count rounded up
-        num_pages = max(cfg.max_num_pages, cfg.pages_of(cfg.num_units + int(sequences * cfg.sequence_units)))
+        num_pages = max(cfg.max_num_pages, cfg.pages_of(cfg.num_units + int(sequences * cfg.running_units)))
         if self._comm_group is not None:
             [num_pages] = self._comm_group.agree([num_pages])
         with self._lock:
@@ -987,7 +987,7 @@ class KVManager(AttentionResource):
                 self._open_index()
         logger.info(
             "KV %s: %d pages, %.2f GiB, or %d sequences of %d tokens", self.name, num_pages,
-            self.kv_cache.nbytes / 2**30, cfg.request_pages // cfg.sequence_units, cfg.max_seq_len,
+            self.kv_cache.nbytes / 2**30, cfg.request_pages // cfg.running_units, cfg.max_seq_len,
         )
 
     @classmethod
