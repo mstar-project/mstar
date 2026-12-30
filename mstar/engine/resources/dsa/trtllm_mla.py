@@ -46,7 +46,7 @@ logger = logging.getLogger(__name__)
 RANK, ROPE, PAGE = 512, 64, 32
 # The entries of a cache, by its dtype, that the kernels load from its start whatever a row attends. They use none of
 # them, but over a smaller cache they read past its end, which faults where nothing is mapped there. Measured, at 8 to
-# 64 heads and from one row on. The load probe's cache holds eight times the larger.
+# 64 heads and from one row on. ``_probe_pages`` bounds the load probe's cache to at most ``max(MIN_ENTRIES, width)``.
 # Upstream: flashinfer-ai/flashinfer#6484, fixed on FlashInfer main by #10669 (not yet in v0.7.6.post1..v0.7.8.post1).
 # Drop MIN_ENTRIES / too_small once a FlashInfer release ships #10669 and the guard-page test passes without it.
 MIN_ENTRIES = {torch.bfloat16: 128, FP8_DTYPE: 256}
@@ -144,12 +144,38 @@ def too_small(pool: PagedKVConfig, dtype: torch.dtype) -> str | None:
             f"{pool.tokens_per_page} hold {held} (max_num_pages: {-(-least // pool.tokens_per_page)} is enough)")
 
 
+def _probe_capacities(pool: PagedKVConfig, width: int, dtype: torch.dtype) -> tuple[int, ...]:
+    """Bounded probe cache sizes (in 32-entry pages) to preflight.
+
+    Covers the pool's current effective capacity ``min(pool_entries, width)`` and, when the pool starts smaller than
+    ``width`` (for example before ``KVManager.grow`` expands an ``auto`` pool), also covers the full ``width``
+    regime so post-growth launches cannot hit an unloaded kernel."""
+    now = _probe_pages(pool, width, dtype)
+    full = -(-max(MIN_ENTRIES[dtype], width) // PAGE)
+    return (now,) if now == full else (now, full)
+
+
+def _preflight_load(device: torch.device, heads: int, width: int, dtype: torch.dtype,
+                    capacities: tuple[int, ...], lse: bool) -> str | None:
+    """Run ``_load_error`` across every required capacity and LSE mode (non-LSE always, plus LSE when ``lse`` is
+    true)."""
+    modes = (False, True) if lse else (False,)
+    for pages in capacities:
+        for with_lse in modes:
+            err = _load_error(device, heads, width, dtype, pages, lse=with_lse)
+            if err is not None:
+                return err
+    return None
+
+
 def usable(pool: PagedKVConfig, device: torch.device, width: int, owner: str, group: JointGroups | None = None,
            dtype: torch.dtype = torch.bfloat16, lse: bool = False) -> bool:
     """Whether ``owner``'s plans of ``width`` slots a row over ``pool``'s cache, in ``dtype``, run here and on every
-    other rank of ``group``, with every kernel they may take loaded (including LSE launches when ``lse`` is true).
-    The ranks all call this at the same point, before one builds what only one of the two kernels needs. Safe both
-    standalone and inside ``raises_together(group)``: GPU faults and OOMs cast a failure vote on ``group`` before
+    other rank of ``group``, with every kernel they may take loaded (non-LSE launches always, plus LSE launches when
+    ``lse`` is true). Covers both the pool's current effective capacity and the full-``width`` post-growth regime; if
+    ``KVManager.grow`` later lands at a distinct intermediate capacity below ``width``, re-call ``usable`` after
+    growth. The ranks all call this at the same point, before one builds what only one of the two kernels needs. Safe
+    both standalone and inside ``raises_together(group)``: GPU faults and OOMs cast a failure vote on ``group`` before
     raising so peers never hang. Where the GPUs should run them and one can't, or the pool is too small for them, it
     says so, and FlashInfer's kernel serves on all. That one reads no fp8 cache, so there this raises instead."""
     heads = pool.num_qo_heads
@@ -159,8 +185,8 @@ def usable(pool: PagedKVConfig, device: torch.device, width: int, owner: str, gr
     # the device with its index
     error = why or node_refusal(
         group,
-        lambda: small or _load_error(
-            torch.empty(0, device=device).device, heads, width, dtype, _probe_pages(pool, width, dtype), lse=lse,
+        lambda: small or _preflight_load(
+            torch.empty(0, device=device).device, heads, width, dtype, _probe_capacities(pool, width, dtype), lse=lse,
         ),
     )
     if error is not None and dtype == FP8_DTYPE:
@@ -232,6 +258,8 @@ class TrtllmPlan:
         self._lens, self._heads, self._width = lens, heads, width
         self._workspace, self._counters = workspace, counters
         self._sm_scale, self._slots = sm_scale, slots
+        self._empty_rows: torch.Tensor | None = None
+        self._has_gathered = False
         self._lse_split_warned = [False] if _lse_split_warned is None else _lse_split_warned
         # the rows whose log-sum-exps fit one launch's workspace beside the partials
         lse_row = _LSE_BYTES * heads
@@ -272,6 +300,11 @@ class TrtllmPlan:
             )
         out = query.new_empty(rows, heads, RANK)
         lse = query.new_empty(rows, heads, dtype=torch.float32) if return_lse else None
+        if self._has_gathered and self._empty_rows is not None and self._slots is None:
+            # External slots for a gathered plan may hold -1 on zero-length rows whose length was clamped to 1;
+            # point column 0 at sink slot 0 without mutating the caller's buffer (capture-safe, no host sync).
+            slots = slots.clone()
+            slots[:, 0].copy_(torch.where(self._empty_rows, slots[:, 0].clamp_min(0), slots[:, 0]))
         if latent.dtype == FP8_DTYPE:
             query = to_e4m3(query)
         step = self._lse_rows if return_lse else MAX_ROWS
@@ -292,6 +325,10 @@ class TrtllmPlan:
             part = slice(start, start + step)
             _launch(query[part], latent, slots[part], self._lens[part], self._workspace.tensor, self._counters,
                     self._sm_scale, out[part], None if lse is None else lse[part])
+        if lse is not None and self._has_gathered and self._empty_rows is not None:
+            # Rows whose gathered length was <= 0 attended sink slot 0; mask their LSE to -inf so bank merges
+            # (`merge_mla_banks`) assign them zero weight rather than a finite score from sink slot 0.
+            lse.masked_fill_(self._empty_rows[:, None], float("-inf"))
         return (out, lse) if return_lse else out
 
 
@@ -324,14 +361,17 @@ class TrtllmGraphPlan(TrtllmPlan):
                          _counters(min(rows, MAX_ROWS), heads, device), sm_scale,
                          None if slots is None else slots[:rows * width].view(rows, width), rows, lse=lse,
                          width=width)
+        self._empty_rows = torch.zeros(rows, dtype=torch.bool, device=device)
         self.rows, self.width, self._stager = rows, width, stager
         self._planned_as = (heads, RANK, ROPE, sm_scale)
 
     def plan(self, lens: Sequence[int], heads: int, kv_lora_rank: int, kpe: int, sm_scale: float,
              packed: np.ndarray | None = None) -> None:
-        """The step's row lengths, and with ``packed`` a window's rows of ``width`` slots. Both are staged through
-        this plan's ``PinnedStager`` (do not pass a buffer held by ``self._stager.lend``)."""
+        """The step's row lengths, and with ``packed`` a window's rows of ``width`` slots (padded with ``-1`` past
+        each row's length). Both are staged through this plan's ``PinnedStager`` (do not pass a buffer held by
+        ``self._stager.lend``)."""
         assert len(lens) == self.rows and (heads, kv_lora_rank, kpe, sm_scale) == self._planned_as
+        self._has_gathered = False
         self._stager.copy_(self._lens, _checked(lens, self.width))
         if packed is not None:
             if self._slots is None:
@@ -343,11 +383,16 @@ class TrtllmGraphPlan(TrtllmPlan):
 
     def gather(self, lens: torch.Tensor, slots: torch.Tensor | None = None) -> None:
         """What ``plan`` sets, from tensors on the device: each row's length, clamped to ``[1, width]`` so a
-        zero-length padding row never produces NaN, and a window's slots. A resident step's graph records it, so its
-        replays need no plan."""
+        zero-length row never produces NaN, and a window's slots. For any row with ``lens <= 0``, points slot 0 at
+        sink slot 0 (never ``-1``) and records it so ``attend(..., return_lse=True)`` masks its LSE to ``-inf``.
+        A resident step's graph records it, so its replays need no plan."""
+        empty = lens <= 0
+        self._has_gathered = True
+        self._empty_rows.copy_(empty)
         self._lens.copy_(lens.clamp(1, self.width))
         if slots is not None:
             self._slots.copy_(slots)
+            self._slots[:, 0].copy_(torch.where(empty, self._slots[:, 0].clamp_min(0), self._slots[:, 0]))
 
 
 class TrtllmEagerPlans:

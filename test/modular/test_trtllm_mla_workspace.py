@@ -240,12 +240,35 @@ def test_gather_clamps_lengths_and_packed_plan_uses_same_stager(launches):
     slot_buf = torch.full((rows * WIDTH,), -1, dtype=torch.int32)
     graph = trtllm_mla.TrtllmGraphPlan(rows, WIDTH, heads, SCALE, pool, stager, slots=slot_buf)
 
-    # gather clamps 0 -> 1 and > width -> width without host sync
-    graph.gather(torch.tensor([0, 3, WIDTH + 9, -5], dtype=torch.int32))
+    # gather clamps <= 0 -> 1 and > width -> width, maps -1 slot 0 of empty rows to sink slot 0,
+    # and masks empty rows' LSE to -inf so merge_mla_banks gives them zero weight.
+    raw_slots = torch.full((rows, WIDTH), -1, dtype=torch.int32)
+    raw_slots[1, :3] = torch.tensor([10, 11, 12], dtype=torch.int32)
+    raw_slots[2, :] = torch.arange(WIDTH, dtype=torch.int32)
+    graph.gather(torch.tensor([0, 3, WIDTH + 9, -5], dtype=torch.int32), raw_slots)
     assert graph._lens.tolist() == [1, 3, WIDTH, 1]
+    assert graph._slots[:, 0].tolist() == [0, 10, 0, 0]
+    latent, q_nope, q_pe, _ = _inputs(rows, heads)
+    _, lse = graph.attend(q_nope, q_pe, latent, return_lse=True)
+    assert torch.isneginf(lse[0]).all() and torch.isneginf(lse[3]).all()
+    assert torch.isfinite(lse[1]).all() and torch.isfinite(lse[2]).all()
 
-    # plan with packed array stages both lens and slots through the same stager cleanly
-    packed = np.arange(rows * WIDTH, dtype=np.int32).reshape(rows, WIDTH)
+    # External slots passed to attend() on a gathered plan also clamp -1 slot 0 without mutating caller's tensor.
+    ext_graph = trtllm_mla.TrtllmGraphPlan(rows, WIDTH, heads, SCALE, pool, stager, slots=None)
+    ext_graph.gather(torch.tensor([0, 2, 1, -1], dtype=torch.int32))
+    ext_slots = torch.full((rows, WIDTH), -1, dtype=torch.int32)
+    ext_slots[1, :2] = torch.tensor([4, 5], dtype=torch.int32)
+    ext_slots[2, 0] = 7
+    launches.clear()
+    _, ext_lse = ext_graph.attend(q_nope, q_pe, latent, slots=ext_slots, return_lse=True)
+    assert launches[0]["slots_first"] == [0, 4, 7, 0]
+    assert ext_slots[0, 0].item() == -1  # caller buffer was not mutated
+    assert torch.isneginf(ext_lse[0]).all() and torch.isneginf(ext_lse[3]).all()
+
+    # plan with packed array (-1 padded past lens) stages both lens and slots through the same stager cleanly
+    packed = np.full((rows, WIDTH), -1, dtype=np.int32)
+    for r, length in enumerate((1, 2, WIDTH, 3)):
+        packed[r, :length] = np.arange(length, dtype=np.int32)
     graph.plan([1, 2, WIDTH + 4, 3], *geometry, packed=packed)
     assert graph._lens.tolist() == [1, 2, WIDTH, 3]
     assert torch.equal(graph._slots, torch.from_numpy(packed))
@@ -259,6 +282,23 @@ def test_gather_clamps_lengths_and_packed_plan_uses_same_stager(launches):
     # _checked rejects non-positive lengths
     with pytest.raises(ValueError, match="answers with NaN"):
         trtllm_mla._checked([1, 0], WIDTH)
+
+
+def test_partial_bytes_scales_with_device_sm_count(monkeypatch):
+    """On GPUs whose SM count exceeds the 48 MiB floor (190 SMs), `_partial_bytes` scales with SM count."""
+    import sys
+    import types
+
+    fake_utils = types.ModuleType("flashinfer.utils")
+    fake_utils.get_device_sm_count = lambda dev: 240
+    fake_pkg = types.ModuleType("flashinfer")
+    fake_pkg.utils = fake_utils
+    monkeypatch.setitem(sys.modules, "flashinfer", fake_pkg)
+    monkeypatch.setitem(sys.modules, "flashinfer.utils", fake_utils)
+    want = 240 * 256 * (2 * 4 + 2 * trtllm_mla.RANK)
+    assert want > trtllm_mla._PARTIAL_BYTES
+    assert trtllm_mla._partial_bytes(SimpleNamespace(type="cuda")) == want
+    assert trtllm_mla._partial_bytes(CPU) == trtllm_mla._PARTIAL_BYTES
 
 
 def test_preflight_effective_capacity_lse_oom_and_gpu_fault_voting(monkeypatch):
@@ -280,12 +320,15 @@ def test_preflight_effective_capacity_lse_oom_and_gpu_fault_voting(monkeypatch):
     large_pool = SimpleNamespace(
         num_qo_heads=32, kv_lora_rank=512, qk_rope_head_dim=64, tokens_per_page=32, max_num_pages=2048,
     )
-    # 1. Small pool (128 entries) probes with 128 entries, not 2048; large pool (65536) bounds probe to width (2048).
+    # 1. Small pool (128 entries) with lse=True probes BOTH current (128) and post-growth full width (2048)
+    #    in BOTH non-LSE and LSE modes; large pool (65536) bounds probe to width (2048) (already cached).
     assert trtllm_mla.usable(small_pool, CPU, width=2048, owner="dsa", lse=True) is True
-    assert all(cap == 128 and has_lse for _, cap, has_lse, _ in seen)
+    assert {(cap, has_lse) for _, cap, has_lse, _ in seen} == {
+        (128, False), (128, True), (2048, False), (2048, True),
+    }
     seen.clear()
     assert trtllm_mla.usable(large_pool, CPU, width=2048, owner="dsa", lse=False) is True
-    assert all(cap == 2048 and not has_lse for _, cap, has_lse, _ in seen)
+    assert seen == []  # (2048, False) was already covered and cached by the preflight above
 
     # 2. Unsupported dtype in too_small returns a refusal string instead of KeyError.
     assert "float16" in (trtllm_mla.too_small(small_pool, torch.float16) or "")

@@ -26,34 +26,38 @@ from mstar.utils.quant_fp8 import to_e4m3
 
 
 class _FakeTwoRankGroup:
-    """Two-rank in-process collective enforcing matching vector lengths on every ``agree`` call."""
+    """In-process N-rank collective enforcing matching vector lengths on every ``agree`` call."""
 
-    def __init__(self) -> None:
-        self._barrier = threading.Barrier(2)
-        self._votes: list[list[int] | None] = [None, None]
-        self.calls = [0, 0]
+    def __init__(self, members: tuple[int, ...] = (0, 1)) -> None:
+        self.members = members
+        self._barrier = threading.Barrier(len(members))
+        self._votes: list[list[int] | None] = [None] * len(members)
+        self.calls = [0] * len(members)
 
     def rank_group(self, rank: int):
         group = self
 
         class _Rank:
+            group_members = list(group.members)
+
             def agree(self, votes: list[int]) -> list[int]:
                 group.calls[rank] += 1
                 group._votes[rank] = list(votes)
                 group._barrier.wait(timeout=5.0)
-                a, b = group._votes
-                assert a is not None and b is not None
-                if len(a) != len(b):
-                    raise AssertionError(f"agree length mismatch: rank0={len(a)} rank1={len(b)}")
-                out = [min(x, y) for x, y in zip(a, b, strict=True)]
+                all_votes = list(group._votes)
+                assert all(v is not None for v in all_votes)
+                lengths = {len(v) for v in all_votes}
+                if len(lengths) != 1:
+                    raise AssertionError(f"agree length mismatch across ranks: {[len(v) for v in all_votes]}")
+                out = [min(col) for col in zip(*all_votes, strict=True)]
                 group._barrier.wait(timeout=5.0)
                 return out
 
         return _Rank()
 
 
-def _run_two_ranks(fn0, fn1):
-    results: list[tuple[str, object]] = [("empty", None), ("empty", None)]
+def _run_ranks(*fns):
+    results: list[tuple[str, object]] = [("empty", None) for _ in fns]
 
     def run(idx, fn):
         try:
@@ -61,14 +65,17 @@ def _run_two_ranks(fn0, fn1):
         except BaseException as exc:  # noqa: BLE001
             results[idx] = ("err", exc)
 
-    t0 = threading.Thread(target=run, args=(0, fn0))
-    t1 = threading.Thread(target=run, args=(1, fn1))
-    t0.start()
-    t1.start()
-    t0.join(timeout=5.0)
-    t1.join(timeout=5.0)
-    assert not t0.is_alive() and not t1.is_alive(), "two-rank test deadlocked"
-    return results[0], results[1]
+    threads = [threading.Thread(target=run, args=(i, fn)) for i, fn in enumerate(fns)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5.0)
+    assert all(not t.is_alive() for t in threads), "multi-rank test deadlocked"
+    return tuple(results)
+
+
+def _run_two_ranks(fn0, fn1):
+    return _run_ranks(fn0, fn1)
 
 
 def test_agreement_agreed_all_and_raises_together_no_length_mismatch():
@@ -99,6 +106,58 @@ def test_agreement_agreed_all_and_raises_together_no_length_mismatch():
     assert r0[0] == "err" and isinstance(r0[1], RuntimeError)
     assert r1[0] == "err" and isinstance(r1[1], PeerRaisedError)
     assert fake2.calls == [1, 1]
+
+    # Unequal vector lengths across ranks (including empty vs non-empty) raise ValueError on both without hanging.
+    for v0, v1 in (([], [True, True]), ([True], [True, False])):
+        fake_len = _FakeTwoRankGroup()
+        r0, r1 = _run_two_ranks(
+            lambda v=v0, g=fake_len.rank_group(0): agreed_all(g, v),
+            lambda v=v1, g=fake_len.rank_group(1): agreed_all(g, v),
+        )
+        assert r0[0] == "err" and isinstance(r0[1], ValueError)
+        assert r1[0] == "err" and isinstance(r1[1], ValueError)
+
+
+def test_agreement_wrapper_alias_dedup_and_multiaxis_subgroup_propagation():
+    from types import SimpleNamespace
+
+    # 1. Single-axis TP: wrapper alias (`joint` wrapping `instance`) shares collective identity (0, 1) -> 1 vote total.
+    tp = _FakeTwoRankGroup(members=(0, 1))
+    inst = [tp.rank_group(0), tp.rank_group(1)]
+    joints = [SimpleNamespace(instance=inst[r], agree=inst[r].agree) for r in (0, 1)]
+
+    def single_axis(rank: int):
+        def check():
+            if rank == 0:
+                raise GpuFaultError("boom")
+
+        with raises_together(joints[rank]):
+            return node_refusal(inst[rank], check)
+
+    r0, r1 = _run_ranks(lambda: single_axis(0), lambda: single_axis(1))
+    assert r0[0] == "err" and isinstance(r0[1], GpuFaultError)
+    assert r1[0] == "err" and isinstance(r1[1], PeerRaisedError)
+    assert tp.calls == [1, 1]
+
+    # 2. Multi-axis TPxCFG: tp0=(0,1), tp1=(2,3) inside joint=(0,1,2,3). Rank 0 faults in tp0 -> rank 1 raises
+    #    PeerRaisedError marked for (0,1), BOTH ranks 0 & 1 cast -1 on joint (0,1,2,3), and ranks 2 & 3 exit cleanly.
+    tp0 = _FakeTwoRankGroup(members=(0, 1))
+    tp1 = _FakeTwoRankGroup(members=(2, 3))
+    world = _FakeTwoRankGroup(members=(0, 1, 2, 3))
+    tp_groups = [tp0.rank_group(0), tp0.rank_group(1), tp1.rank_group(0), tp1.rank_group(1)]
+    world_groups = [world.rank_group(r) for r in range(4)]
+
+    def multi_axis(rank: int):
+        with raises_together(world_groups[rank]):
+            node_refusal(
+                tp_groups[rank],
+                (lambda: (_ for _ in ()).throw(GpuFaultError("tp0 boom"))) if rank == 0 else (lambda: None),
+            )
+
+    res = _run_ranks(*(lambda r=r: multi_axis(r) for r in range(4)))
+    assert res[0][0] == "err" and isinstance(res[0][1], GpuFaultError)
+    assert all(res[r][0] == "err" and isinstance(res[r][1], PeerRaisedError) for r in (1, 2, 3))
+    assert tp0.calls == [1, 1] and tp1.calls == [1, 1] and world.calls == [1, 1, 1, 1]
 
 
 @pytest.mark.parametrize("exc_type", [GpuFaultError, torch.OutOfMemoryError])
@@ -174,6 +233,38 @@ def test_low_row_gemm_take_agreement_and_gpu_fault_isolation(monkeypatch):
     assert r0[0] == "err" and isinstance(r0[1], GpuFaultError)
     assert r1[0] == "err" and isinstance(r1[1], PeerRaisedError)
     assert fake2.calls == [1, 1]
+
+
+def test_low_row_gemm_clones_unaligned_activation_before_mm_bf16(monkeypatch):
+    """A contiguous view with a non-32-byte-aligned address is materialized via `.clone()` so mm_bf16 still runs."""
+    import sys
+    import types
+
+    seen_ptrs: list[int] = []
+
+    def fake_mm_bf16(x, w_t, *, backend, pdl):
+        seen_ptrs.append(x.data_ptr())
+        assert x.data_ptr() % low_row_gemm._ALIGN_BYTES == 0
+        return torch.nn.functional.linear(x, w_t.T)
+
+    fake_gemm = types.ModuleType("flashinfer.gemm")
+    fake_gemm.mm_bf16 = fake_mm_bf16
+    fake_pkg = types.ModuleType("flashinfer")
+    fake_pkg.gemm = fake_gemm
+    monkeypatch.setitem(sys.modules, "flashinfer", fake_pkg)
+    monkeypatch.setitem(sys.modules, "flashinfer.gemm", fake_gemm)
+
+    # Create a 32-byte-aligned weight and a deliberately 2-byte-offset (unaligned) contiguous bf16 activation view.
+    base_w = torch.randn(32, 128, dtype=torch.bfloat16)
+    if base_w.data_ptr() % low_row_gemm._ALIGN_BYTES != 0:
+        pytest.skip("CPU allocator did not return a 32-byte-aligned weight buffer")
+    backing = torch.randn(1 + 2 * 128, dtype=torch.bfloat16)
+    unaligned_x = backing[1:].view(2, 128)
+    assert unaligned_x.is_contiguous() and unaligned_x.data_ptr() % low_row_gemm._ALIGN_BYTES != 0
+
+    out = low_row_gemm._low_row_gemm(unaligned_x, base_w)
+    assert seen_ptrs and seen_ptrs[0] != unaligned_x.data_ptr()
+    assert torch.allclose(out, torch.nn.functional.linear(unaligned_x, base_w))
 
 
 def test_merge_mla_banks_cpu_correctness_and_empty_banks():
