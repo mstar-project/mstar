@@ -1945,7 +1945,9 @@ class KVManager(AttentionResource):
             if filed := writes.land():
                 self.journal(MoveKind.FILE, None, filed)
             if writes.queued and not writes.backlog:
-                self.journal(MoveKind.TAKE, None, writes.take_all())
+                queued, taken = len(writes.queued), writes.take_all()
+                if taken or len(writes.queued) < queued:
+                    self.journal(MoveKind.TAKE, None, taken)
 
     def _replay_host_copies(self, kind: MoveKind, rid: str | None, label: str, count: int) -> None:
         """`order_host_copies` and `_fetch_from_host` as rank 0 ran them. This rank's own copies can be behind rank
