@@ -34,8 +34,7 @@ RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("docs/", ()),
     (".github/", ()),
     (".claude/", ()),
-    ("AGENTS.md", ()),
-    ("CONTRIBUTING.md", ()),
+    ("**/*.md", ()),
     ("test/ci/", ()),
     # test_launch_script_socket_prefix.py scans every shell script under test/
     ("test/**/*.sh", (CPU,)),
@@ -49,8 +48,15 @@ RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("test/modular/tp_read_check_sim.py", (TP_SIM,)),
     ("test/modular/conftest.py", (CPU, DYNAMO)),
     ("test/modular/test_dynamo_registration_smoke.py", (CPU, DYNAMO)),
-    # test/rust shares some of its helpers and scenarios
-    ("test/modular/", (CPU, INTEROP)),
+    # test/rust imports these helpers and scenarios from test/modular and benchmark
+    ("test/modular/api_server_helpers.py", (CPU, INTEROP)),
+    ("test/modular/rust_runtime.py", (CPU, INTEROP)),
+    ("test/modular/test_conductor_input_merge.py", (CPU, INTEROP)),
+    ("test/modular/test_delivery_chunk_counts.py", (CPU, INTEROP)),
+    ("test/modular/test_graph_runtime.py", (CPU, INTEROP)),
+    ("test/modular/test_partition_bookkeeping.py", (CPU, INTEROP)),
+    ("test/modular/test_transfer_metrics.py", (CPU, INTEROP)),
+    ("test/modular/", (CPU,)),
     ("test/distributed/", (CPU,)),
     ("test/chatterbox/", (CPU,)),
     ("test/kokoro/", (CPU,)),
@@ -58,7 +64,9 @@ RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("test/sampling_test/", (CPU,)),
     ("test/rust/", (INTEROP,)),
     ("mstar/model/*/tests/", (CPU,)),
-    ("benchmark/", (CPU, INTEROP)),
+    ("benchmark/__init__.py", (CPU, INTEROP)),
+    ("benchmark/glm5_next/bench_vision.py", (CPU, INTEROP)),
+    ("benchmark/", (CPU,)),
     ("mstar/", (CPU, DYNAMO, INTEROP)),
     ("rust/", (CPU, CARGO, INTEROP)),
 )

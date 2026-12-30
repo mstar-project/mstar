@@ -17,8 +17,8 @@ from mstar.distributed import communication
 from mstar.engine.resources.kv import manager
 
 
-def _leaves_everything(rank, world, pids, original_mb):
-    os.environ["MSTAR_WORKSPACE_BUFFER_MB"] = "2" if original_mb == "1" else "1"
+def _leaves_everything(rank, world, pids, original_env):
+    os.environ["_MSTAR_GLOO_POOL_TEST_ENV"] = "2" if original_env == "1" else "1"
     sys.modules["flashinfer"] = types.ModuleType("flashinfer")
     dist.all_to_all_single = communication._all_gather_into_tensor = manager.KVTransferManager = None
     torch.set_default_dtype(torch.float64)
@@ -31,9 +31,9 @@ def _leaves_everything(rank, world, pids, original_mb):
         time.sleep(0.01)
 
 
-def _finds_nothing(rank, world, pids, original_mb):
+def _finds_nothing(rank, world, pids, original_env):
     assert (pids / str(rank)).read_text() == str(os.getpid()), "in another process there is nothing to find"
-    assert os.environ.get("MSTAR_WORKSPACE_BUFFER_MB") == original_mb and "flashinfer" not in sys.modules
+    assert os.environ.get("_MSTAR_GLOO_POOL_TEST_ENV") == original_env and "flashinfer" not in sys.modules
     assert None not in (dist.all_to_all_single, communication._all_gather_into_tensor, manager.KVTransferManager)
     assert (torch.get_default_dtype(), torch.get_num_threads()) == (torch.float32, 1)
     fresh = torch.rand(3, generator=torch.Generator().manual_seed(torch.default_generator.initial_seed()))
@@ -47,9 +47,9 @@ def _finds_nothing(rank, world, pids, original_mb):
 
 
 def test_a_body_finds_nothing_the_last_one_left(tmp_path):
-    original_mb = os.environ.get("MSTAR_WORKSPACE_BUFFER_MB")
-    run_gloo(_leaves_everything, 2, tmp_path, original_mb)
-    run_gloo(_finds_nothing, 2, tmp_path, original_mb)
+    original_env = os.environ.get("_MSTAR_GLOO_POOL_TEST_ENV")
+    run_gloo(_leaves_everything, 2, tmp_path, original_env)
+    run_gloo(_finds_nothing, 2, tmp_path, original_env)
 
 
 def _one_rank_fails(rank, world, how):

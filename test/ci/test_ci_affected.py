@@ -84,10 +84,17 @@ class TestChoosingJobs(unittest.TestCase):
     def test_a_pull_request_runs_what_its_files_can_affect(self):
         for changed, jobs in (
             (["docs/mintlify/index.mdx"], set()),
+            (["README.md"], set()),
+            (["PACKAGING.md", "benchmark/kernels/README.md", "mstar_sim/README.md", "test/e2e/README.md"], set()),
             (["docs/mintlify/index.mdx", "test/ci/test_x.py", ".github/review/bot.py", "AGENTS.md"], set()),
             (["docs/mintlify/models.mdx"], {"cpu"}),
             (["mstar/worker/worker.py"], {"cpu", "dynamo", "rust_interop"}),
             (["mstar/model/bagel/tests/test_x.py"], {"cpu"}),
+            (["test/modular/test_token2wav.py"], {"cpu"}),
+            (["test/modular/api_server_helpers.py"], {"cpu", "rust_interop"}),
+            (["benchmark/eval/cli.py"], {"cpu"}),
+            (["benchmark/__init__.py"], {"cpu", "rust_interop"}),
+            (["benchmark/glm5_next/bench_vision.py"], {"cpu", "rust_interop"}),
             (["rust/src/lib.rs"], {"cpu", "rust_cargo", "rust_interop"}),
             (["rust/server/Cargo.toml", "docs/mintlify/index.mdx"], {"cpu", "rust_cargo", "rust_interop"}),
             (["test/rust/test_x.py"], {"rust_interop"}),
@@ -100,7 +107,7 @@ class TestChoosingJobs(unittest.TestCase):
         for path in (".github/workflows/ci.yml", "scripts/ci/shard_plugin.py", "scripts/ci/affected.py",
                      "pyproject.toml", "rust-toolchain.toml", ".cargo/config.toml", "setup.py", "uv.lock",
                      "configs/bagel.yaml", "test/conftest.py", "a_new_directory/file.py",
-                     "test/a_new_directory/test_x.py", "mstar.py", "docs.md", "docs-old/page.mdx"):
+                     "test/a_new_directory/test_x.py", "mstar.py", "docs.txt", "docs-old/page.mdx"):
             self.assertEqual(self.choose(path), ALL, path)
             self.assertEqual(self.choose(path, "docs/mintlify/index.mdx"), ALL, path)
 
@@ -251,6 +258,9 @@ class TestRules(unittest.TestCase):
         self.assertEqual(read_by(self.ENTRIES["tp_sim"]), {
             f"test/modular/{name}.py" for name in ("test_tp_async_lockstep_sim", "tp_async_sim", "tp_read_check_sim")})
 
+    # error messages that point a human reader at a doc without opening it
+    HUMAN_POINTERS = {("benchmark/kernels/sweep.py", "benchmark/kernels/README.md")}
+
     def test_a_job_runs_for_every_file_its_tests_name(self):
         """Paths in the tests' strings, a page of the docs or a config say, whole or joined with ``/``. One with an
         anchor (``page.mdx#section``) only points a reader there."""
@@ -259,9 +269,10 @@ class TestRules(unittest.TestCase):
         prose = re.compile(r"\"\"\".*?\"\"\"|^\s*#.*?$|\s# .*?$|reason=.*?$", re.S | re.M)
         for job in ("cpu", "rust_interop"):
             for entry in self.ENTRIES[job]:
+                rel = entry.relative_to(REPO_ROOT).as_posix()
                 for path in names.findall(re.sub(r"\" / \"", "/", prose.sub("", entry.read_text()))):
-                    if (REPO_ROOT / path).is_file():
-                        self.assertIn(job, JOBS_OF(path), f"{entry.relative_to(REPO_ROOT)} reads {path}")
+                    if (REPO_ROOT / path).is_file() and (rel, path) not in self.HUMAN_POINTERS:
+                        self.assertIn(job, JOBS_OF(path), f"{rel} reads {path}")
 
     def test_the_cargo_tests_read_nothing_outside_rust(self):
         rust = REPO_ROOT / "rust"

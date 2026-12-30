@@ -61,6 +61,7 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && (needs.changes.outputs.cpu != 'false' || needs.changes.outputs.rust_interop != 'false') }}
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - name: Install the pinned Rust toolchain (rust-toolchain.toml)
