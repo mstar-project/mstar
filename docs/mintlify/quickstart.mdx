@@ -10,8 +10,8 @@ This page starts BAGEL, a unified multimodal model (UMM) that answers questions 
 
 You need:
 
-- A Linux machine with one NVIDIA GPU that has more than 30 GB of memory. BAGEL's [weights](https://huggingface.co/ByteDance-Seed/BAGEL-7B-MoT) are about 30 GB, so a 24 GB GPU is too small.
-- Python 3.12, [uv](https://docs.astral.sh/uv/), and a [CUDA toolkit compatible with your PyTorch](/installation#cuda-toolkit). Building `main` from source also needs [rustup](https://rustup.rs/) and a C/C++ compiler.
+- A Linux machine with one NVIDIA GPU that has more than 55 GB of memory. With its default settings, BAGEL uses about 55 GB, of which the KV cache takes 14 GB.
+- Python 3.12, [uv](https://docs.astral.sh/uv/), and a [CUDA toolkit](/installation#cuda-toolkit-install). Building `main` from source also needs [rustup](https://rustup.rs/) and a C/C++ compiler.
 - About 30 GB of disk for the weights, plus space for dependencies and compiled kernels.
 
 For AMD and Intel GPUs, see [hardware support](/hardware).
