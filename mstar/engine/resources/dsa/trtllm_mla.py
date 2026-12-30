@@ -47,6 +47,8 @@ RANK, ROPE, PAGE = 512, 64, 32
 # The entries of a cache, by its dtype, that the kernels load from its start whatever a row attends. They use none of
 # them, but over a smaller cache they read past its end, which faults where nothing is mapped there. Measured, at 8 to
 # 64 heads and from one row on. The load probe's cache holds eight times the larger.
+# Upstream: flashinfer-ai/flashinfer#6484, fixed on FlashInfer main by #10669 (not yet in v0.7.6.post1..v0.7.8.post1).
+# Drop MIN_ENTRIES / too_small once a FlashInfer release ships #10669 and the guard-page test passes without it.
 MIN_ENTRIES = {torch.bfloat16: 128, FP8_DTYPE: 256}
 _PROBE_PAGES = 8 * max(MIN_ENTRIES.values()) // PAGE
 # rows of one launch, as ``sparse_mla.MAX_ROWS``
@@ -55,6 +57,10 @@ MAX_ROWS = 8192
 # guard after them (FlashInfer's launcher). For the partials of a row split over CTAs, at most a CTA an SM of 64 query
 # rows by 512 channels, twice 2 bytes each: 20 MiB at 160 SMs.
 _LSE_BYTES, _GUARD_BYTES, _PARTIAL_BYTES = 256 * 8, 1 << 20, 32 << 20
+# Floor held by eager LSE plans (`TrtllmEagerPlans(..., lse=True)`): beside the 33 MiB of partials and guard, the
+# remaining 95 MiB holds 6,080 rows at 8 heads (3,040 at 16, 760 at 64). `Workspace` starts with what FlashInfer's own
+# kernels take (~22 MiB), and non-LSE plans hold only one row's LSE scratch (34 MiB).
+_EAGER_BYTES = 128 << 20
 
 
 def refusal(device: torch.device, heads: int, rank: int, rope: int, page_size: int) -> str | None:
@@ -138,9 +144,9 @@ def usable(pool: PagedKVConfig, device: torch.device, width: int, owner: str, gr
 def keep_readable(pool: PagedKVConfig, device: torch.device, dtype: torch.dtype, name: str,
                   group: JointGroups | None) -> None:
     """Take ``quant`` off ``pool``, whose pages hold latents, where the node's GPUs have no kernel that attends
-    quantized ones: it stores ``dtype`` there, as without the setting. The pool and the resource of the picks share this
-    config and are built in either order, so each asks before it reads ``quant``. All ranks of ``group`` build in one
-    order, so they ask together, and take it off together."""
+    quantized ones: it stores ``dtype`` there, as without the setting. The pool, its attention and the resource of the
+    picks share this config and are built in any order, so each asks before it reads ``quant``. All ranks of ``group``
+    build in one order, so they ask together, and take it off together."""
     if pool.quant is None or device.type != "cuda":
         return
     why = node_refusal(group, lambda: refusal(
@@ -184,12 +190,17 @@ class TrtllmPlan:
     ``sparse_mla.SparseGraphPlan.attend``."""
 
     def __init__(self, lens: torch.Tensor, heads: int, workspace: Workspace, counters: torch.Tensor, sm_scale: float,
-                 slots: torch.Tensor | None = None):
+                 slots: torch.Tensor | None = None, rows: int = 1, lse: bool = False,
+                 _lse_split_warned: list[bool] | None = None):
+        """``rows``: how many a launch should hold with their log-sum-exps when ``lse`` is true and the workspace can
+        still grow."""
         self._lens, self._workspace, self._counters = lens, workspace, counters
         self._sm_scale, self._slots = sm_scale, slots
+        self._lse_split_warned = [False] if _lse_split_warned is None else _lse_split_warned
         # the rows whose log-sum-exps fit one launch's workspace beside the partials
         lse_row, rest = _LSE_BYTES * heads, _GUARD_BYTES + _PARTIAL_BYTES
-        workspace.reserve(rest + lse_row)
+        want_rows = max(1, min(rows, MAX_ROWS)) if lse and not workspace.sealed else 1
+        workspace.reserve(rest + lse_row * want_rows)
         self._lse_rows = min((workspace.tensor.numel() - rest) // lse_row, MAX_ROWS)
 
     def attend(self, q_nope, q_pe, latent, slots=None, return_lse: bool = False):
@@ -217,6 +228,19 @@ class TrtllmPlan:
         if latent.dtype == FP8_DTYPE:
             query = to_e4m3(query)
         step = self._lse_rows if return_lse else MAX_ROWS
+        if return_lse and self._lse_rows < min(rows, MAX_ROWS) and not self._lse_split_warned[0]:
+            self._lse_split_warned[0] = True
+            logger.warning(
+                "TRT-LLM sparse MLA workspace %s (%d MiB%s) fits %d of %d rows with LSE at %d heads; "
+                "splitting into %d launches",
+                self._workspace.name,
+                self._workspace.tensor.numel() >> 20,
+                ", sealed" if self._workspace.sealed else "",
+                self._lse_rows,
+                rows,
+                heads,
+                -(-rows // self._lse_rows),
+            )
         for start in range(0, rows, step):
             part = slice(start, start + step)
             _launch(query[part], latent, slots[part], self._lens[part], self._workspace.tensor, self._counters,
@@ -244,12 +268,14 @@ class TrtllmGraphPlan(TrtllmPlan):
     packs = False
 
     def __init__(self, rows: int, width: int, heads: int, sm_scale: float, workspace: Workspace, stager: PinnedStager,
-                 slots: torch.Tensor | None = None):
-        """``slots``: room for a window's, which other buckets' plans on the capture slot may share."""
+                 slots: torch.Tensor | None = None, lse: bool = False):
+        """``slots``: room for a window's, which other buckets' plans on the capture slot may share. ``lse``: whether
+        this resource reads log-sum-exps, reserving room for all ``rows`` in one launch before the workspace is
+        sealed."""
         device = workspace.tensor.device
         super().__init__(torch.ones(rows, dtype=torch.int32, device=device), heads, workspace,
                          _counters(min(rows, MAX_ROWS), heads, device), sm_scale,
-                         None if slots is None else slots[:rows * width].view(rows, width))
+                         None if slots is None else slots[:rows * width].view(rows, width), rows, lse=lse)
         self.rows, self.width, self._stager = rows, width, stager
         self._planned_as = (heads, RANK, ROPE, sm_scale)
 
@@ -275,11 +301,14 @@ class TrtllmEagerPlans:
 
     packs = False
 
-    def __init__(self, workspace: Workspace, stager: PinnedStager, heads: int = 1):
-        self._workspace, self._stager = workspace, stager
+    def __init__(self, workspace: Workspace, stager: PinnedStager, heads: int = 1, lse: bool = False):
+        self._workspace, self._stager, self._lse = workspace, stager, lse
         self._counters: torch.Tensor | None = None
-        # Reserve eager scratch before Workspace.seal() freezes sizes after graph capture.
-        workspace.reserve(_GUARD_BYTES + _PARTIAL_BYTES + _LSE_BYTES * heads)
+        self._lse_split_warned = [False]
+        # Reserve eager scratch before Workspace.seal() freezes sizes after graph capture. Only resources that request
+        # log-sum-exps hold the larger `_EAGER_BYTES` floor; non-LSE callers stay at one row's scratch (34 MiB).
+        floor = _GUARD_BYTES + _PARTIAL_BYTES + _LSE_BYTES * heads
+        workspace.reserve(max(_EAGER_BYTES, floor) if lse else floor)
 
     def plan(self, lens: Sequence[int], width: int, heads: int, kv_lora_rank: int, kpe: int, sm_scale: float,
              packed: np.ndarray | None = None) -> TrtllmPlan:
@@ -293,4 +322,5 @@ class TrtllmEagerPlans:
         slots = None
         if packed is not None:
             slots = torch.from_numpy(packed).view(len(lens), width).to(device, non_blocking=True)
-        return TrtllmPlan(held, heads, workspace, self._counters, sm_scale, slots)
+        return TrtllmPlan(held, heads, workspace, self._counters, sm_scale, slots, rows=len(lens), lse=self._lse,
+                          _lse_split_warned=self._lse_split_warned)
