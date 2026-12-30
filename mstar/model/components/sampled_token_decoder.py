@@ -103,6 +103,7 @@ from mstar.model.submodule_base import (
     splice_loopback_ids,
 )
 from mstar.utils.h2d import to_device_nonblocking
+from mstar.utils.knobs import decode_step_requests
 from mstar.utils.profiler import PHASE_PERIOD, PhaseLaps, phase_record
 
 # How far a media prompt through each of its tokens moves the position counter,
@@ -147,7 +148,8 @@ class SampledTokenDecoder(TokenStepNode, ARNodeSubmodule):
     MIXED_CAPTURE_BATCH_SIZES = [4, 16, 64, 128, 192, 256, 384, 512]
     # The largest is also the scheduler's cap on rows per decode step, and a
     # step pads to the next bucket. 512 is as many requests as the Rust frontend
-    # lets in by default. MSTAR_DECODE_BUCKETS replaces the ladder.
+    # lets in by default, and steps end at 256 unless `decode_step_requests` is
+    # raised. MSTAR_DECODE_BUCKETS replaces the ladder.
     DECODE_CAPTURE_BATCH_SIZES = [
         int(x) for x in os.environ.get(
             "MSTAR_DECODE_BUCKETS", "1,2,4,8,16,32,48,64,96,128,160,192,256,384,512",
@@ -384,7 +386,9 @@ class SampledTokenDecoder(TokenStepNode, ARNodeSubmodule):
                 },
             )
 
-        decode_sizes = trim_ladder(self.DECODE_CAPTURE_BATCH_SIZES, self.MAX_VERIFY_ROWS if self._drafts else None)
+        decode_sizes = trim_ladder(
+            self.DECODE_CAPTURE_BATCH_SIZES, self.MAX_VERIFY_ROWS if self._drafts else decode_step_requests(),
+        )
         configs: list[AcceleratorGraphConfig] = [
             BatchedAcceleratorGraphConfig(
                 capture_graph_walk=self.DECODE_WALK,
