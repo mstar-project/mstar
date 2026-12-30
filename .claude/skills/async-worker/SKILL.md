@@ -29,7 +29,7 @@ The others: `MSTAR_PRE_PLAN_SPEC`, `MSTAR_MAX_CONSECUTIVE_SPEC_STEPS`, `MSTAR_SP
 
 The loop is circular, so this starts at an arbitrary point: **batch N is running on the GPU and postprocess for N-1 has just finished.** The code carries its own stage comments 1-3; the substages below are what they expand to.
 
-**0. Deferred teardown.** `StepPipeline._deferred_teardown`: the removes `RequestLifecycle.removes_ready` says are ready, then `_report_failures`, then the drains. A terminal refusal, in a readiness scan or in a step's admit (`Admission.requeue`), fails its request at once (`RequestLifecycle.fail`), so no later scan takes it; this is where the conductor hears of the refusals since last pass.
+**0. Deferred teardown.** `StepPipeline._deferred_teardown`: it waits for the step in flight to admit, and to commit where a commit frees pages that every rank has to free in the same order (`Resource.frees_at_commit`). Then the removes `RequestLifecycle.removes_ready` says are ready, then `_report_failures`, then the drains. A terminal refusal, in a readiness scan or in a step's admit (`Admission.requeue`), fails its request at once (`RequestLifecycle.fail`), so no later scan takes it; this is where the conductor hears of the refusals since last pass.
 
 **1. CPU preamble — overlaps GPU(N).** `InputIngest`: `process_messages` (ZMQ), `check_ready_tensors` (read tensors in from other ranks), `poll_stream_buffers`. Removes and drains are only recorded there; the pipeline runs the ready ones at the end of the preamble. Every NVTX range here uses `synchronize=False`, because a `torch.cuda.synchronize()` would drain the in-flight GPU work and destroy the overlap.
 

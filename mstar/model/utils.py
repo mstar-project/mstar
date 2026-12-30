@@ -774,7 +774,7 @@ def check_kv_pools_fit(
     from mstar.engine.resources import KVReqConfig, KVSpec, PagedKVConfig
     from mstar.engine.state import Array, Layout, Span
     from mstar.engine.state.adapters import kv_layouts
-    from mstar.model.base import serving_resources
+    from mstar.model.base import declared_resources
 
     cap = config.get("max_concurrent_requests")
     if cap is None:
@@ -789,7 +789,7 @@ def check_kv_pools_fit(
         raise ValueError(f"{config_path}: max_concurrent_requests must be a positive int; got {cap!r}")
     try:
         # as a server builds them: the deployment's overrides, and what the pools derive
-        specs = serving_resources(model, config)
+        specs = declared_resources(model, config)
     except ValueError:
         return  # a `resources:` block the validation's resource checks report
     declared = model.declare_state()
