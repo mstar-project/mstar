@@ -873,7 +873,7 @@ class AttentionResource(Resource):
         if self._workspace is None or self._kv_config is None or not self._kv_config.grows_at_boot:
             return 0
         # a row can name every page of the pool, an int32 each
-        return 4 * self._workspace.page_list_rows * self._kv_config.sequence_units
+        return 4 * self._workspace.page_list_rows * self._kv_config.running_units
 
     @property
     def default_label(self) -> str:

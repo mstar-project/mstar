@@ -343,6 +343,24 @@ def test_removal_gives_back_the_lease_or_the_restore_its_plan_never_ran(admitted
     assert not held, "the snapshot is held for good"
 
 
+def test_a_restore_whose_copy_fails_holds_its_state_until_the_request_is_removed(monkeypatch):
+    pool = _pool()
+    _snapshot(pool, "a", A, 8, 1.0)
+    _probe(pool, "b", A[:12], hit=8)
+    step, ctx = _step("b", 4), _ctx("b")
+    assert pool.admit(step, ctx).ok
+
+    def fails(rows, pages):
+        raise RuntimeError("copy failed")
+
+    monkeypatch.setattr(pool._states, "load", fails)
+    with pytest.raises(RuntimeError, match="copy failed"):
+        pool.plan(step, ctx)
+    assert pool._states.holds("b"), "the state could be evicted under a copy that did launch"
+    pool.remove_request("b")
+    assert not pool._states.held and not pool._restores, "the state is held for good"
+
+
 def test_a_refused_admit_turns_the_restore_back_into_a_lease():
     pool = _pool()
     _snapshot(pool, "a", A, 8, 1.0)
