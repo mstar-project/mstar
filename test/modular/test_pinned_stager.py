@@ -38,3 +38,18 @@ def test_more_values_than_the_destination_holds_are_refused():
     with pytest.raises(ValueError):
         PinnedStager(torch.int64).copy_(buf[:4], np.arange(1, 9, dtype=np.int64))
     assert buf.tolist() == [0] * 16
+
+
+def test_a_lent_segment_is_not_rewritten_under_a_queued_copy():
+    # each block fills a segment, so the third is back at the first one's
+    stager = PinnedStager(torch.int32, depth=2)
+    n = PinnedStager.MIN_SEGMENT_BYTES // 4
+    dsts = [torch.zeros(n, dtype=torch.int32, device="cuda") for _ in range(5)]
+    torch.cuda._sleep(500_000_000)
+    for i, dst in enumerate(dsts):
+        with stager.lend(n, dst.device) as values:
+            values[:] = i + 1
+            dst.copy_(torch.from_numpy(values), non_blocking=True)
+        if i < 2:
+            assert not torch.cuda.current_stream().query(), "the copy is done: nothing is in flight to overwrite"
+    assert [dst.unique().tolist() for dst in dsts] == [[1], [2], [3], [4], [5]]

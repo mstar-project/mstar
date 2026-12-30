@@ -10,7 +10,8 @@ values a destination already holds, as in a steady decode batch.
 from __future__ import annotations
 
 import threading
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 
 import numpy as np
 import torch
@@ -241,6 +242,33 @@ class PinnedStager:
             if stream not in streams:
                 streams.append(stream)
             self.copies += len(dsts)
+
+    @contextmanager
+    def lend(self, numel: int, device: torch.device) -> Iterator[np.ndarray]:
+        """``numel`` values of the arena to write, for copies the stager doesn't
+        issue itself (a library's). Inside the ``with``, fill them and queue the
+        copies on ``device``'s current stream, or on one it then waits for: the
+        segment isn't rewritten until that stream has passed them. The lock is
+        held throughout, so the block can't use this stager.
+        """
+        with self._lock:
+            at = self._claim(numel)
+            try:
+                yield self._view[at:at + numel]
+            finally:
+                stream = self._current_stream(torch.device(device))
+                if stream is not None and stream not in self._streams[self._seg]:
+                    self._streams[self._seg].append(stream)
+
+    def _current_stream(self, device: torch.device):
+        """``device``'s current stream as ``_streams`` holds it, None where a
+        copy is done when it returns."""
+        if self._memcpy is not None and device.type == "cuda":
+            index = torch.cuda.current_device() if device.index is None else device.index
+            return torch._C._cuda_getCurrentRawStream(index)
+        if self._pinned and DeviceCapability.of(device).is_accelerator:
+            return torch.accelerator.current_stream(device)
+        return None
 
 
 _H2D = 1  # cudaMemcpyHostToDevice

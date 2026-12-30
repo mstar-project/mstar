@@ -7,6 +7,8 @@ GEMMs (the fused MoE experts today).  Adapted from sglang's
 Block-scaled, for cuBLASLt's MXFP8 and NVFP4 GEMMs (``quant_mxfp8``,
 ``quant_nvfp4``): the same idea with the scales in the GEMM's format and
 swizzled layout. ``model.components.block_scaled`` holds the formats.
+
+``to_e4m3`` takes no scale: values an e4m3 already holds, as a normed latent's.
 """
 
 from __future__ import annotations
@@ -106,6 +108,27 @@ def per_token_group_quant_fp8(
         GROUPS=GROUPS_PER_PROGRAM,
     )
     return x_q, x_s
+
+
+@triton.jit
+def _to_e4m3_kernel(out_ptr, x_ptr, numel, BOUND: tl.constexpr, BLOCK: tl.constexpr):
+    offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < numel
+    x = tl.load(x_ptr + offs, mask=mask).to(tl.float32)
+    x = tl.clamp(x, -BOUND, BOUND, propagate_nan=tl.PropagateNan.ALL)
+    tl.store(out_ptr + offs, x.to(out_ptr.dtype.element_ty), mask=mask)
+
+
+@torch.compiler.disable
+def to_e4m3(x: torch.Tensor) -> torch.Tensor:
+    """``x`` in e4m3, each value past its largest, 448, at 448. torch's cast stores NaN past 464."""
+    bound = torch.finfo(FP8_DTYPE).max
+    if not (x.is_cuda and x.is_contiguous() and x.numel()):
+        return x.float().clamp(-bound, bound).to(FP8_DTYPE)
+    out = torch.empty_like(x, dtype=FP8_DTYPE)
+    block = 2048
+    _to_e4m3_kernel[(triton.cdiv(x.numel(), block),)](out, x, x.numel(), BOUND=bound, BLOCK=block, num_warps=4)
+    return out
 
 
 # Rows per program of the block quantizers: a scale tile's rows come in fours of these.
